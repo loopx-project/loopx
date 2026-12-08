@@ -17,7 +17,7 @@ import {
 import { EFFECTIVE_ACTIONS, EffectiveAction } from "./effective_action.generated.ts";
 import { scopedOrdinaryWorkYardstick, scopedReplanMetaGoalMeasurements, scopedReplanYardstickReversal } from "./progressive_context.ts";
 import { resolveSettlementWorkspaceRequirement } from "./settlement_workspace_causality.ts";
-import { capturedSuggestedOutcomeIds } from "./turn_envelope_scoping.ts";
+import { capturedSuggestedOutcomeIds, SCOPED_OUTCOME_THRESHOLD } from "./turn_envelope_scoping.ts";
 import {
   CLI_VISION_AUDIT_REFERENCE, COMPLETE_TURN_DECISION_VERSION, COMPLETE_TURN_HASH_CODEC, canonicalHash, canonicalValue,
   cliVisionAuditView,
@@ -402,17 +402,38 @@ function summaryOutcomeIndexRow(ref: string, outcome: JsonObject): JsonObject | 
   };
 }
 
-/** Only a bound periodic review with a complete, matching relationship source
- * can defer independent work detail. Other reviews retain the complete index. */
-function periodicReviewOutcomeScope(payload: JsonObject, outcomes: ReadonlyMap<string, JsonObject>,
+/** Only an exact work or Agent review scope with a complete, matching
+ * relationship source can defer independent work detail. */
+function replanReviewOutcomeScope(payload: JsonObject, outcomes: ReadonlyMap<string, JsonObject>,
     precision?: ReplanReadPrecision): Set<string> | null {
   const receipt = object(payload.heartbeat_receipt);
   const selectedTodoId = selectedWorkTodoId(payload);
   const identity = object(receipt.settlement_identity);
-  const triggers = object(payload.autonomous_replan_obligation).triggers;
-  if (!selectedTodoId || identity.todo_id !== selectedTodoId ||
+  const obligation = object(payload.autonomous_replan_obligation);
+  const triggers = obligation.triggers;
+  if (!Array.isArray(triggers) || !triggers.length ||
       object(object(payload.interaction_contract).cli_channel).selection_required === true ||
-      !Array.isArray(triggers) || triggers.length !== 1 || object(triggers[0]).kind !== "periodic_review_due") return null;
+      !Object.keys(identity).length) return null;
+  const periodicTodoReview = selectedTodoId !== null && identity.todo_id === selectedTodoId &&
+    triggers.length === 1 && object(triggers[0]).kind === "periodic_review_due";
+  const agentId = payload.agent_id ?? object(payload.agent_identity).agent_id;
+  const replanId = object(payload.replan_action_packet).obligation_id;
+  const agentGapReview = outcomes.size > SCOPED_OUTCOME_THRESHOLD &&
+    payload.selected_todo == null && payload.planning_horizon == null &&
+    payload.action_portfolio == null && payload.effective_action === EffectiveAction.AUTONOMOUS_REPLAN_REQUIRED &&
+    typeof agentId === "string" && agentId.length > 0 && identity.agent_id === agentId &&
+    identity.goal_id === payload.goal_id && typeof replanId === "string" && replanId.length > 0 &&
+    identity.binding_kind === "autonomous_replan" && identity.todo_id == null &&
+    identity.binding_id === replanId && identity.replan_obligation_id === replanId &&
+    typeof receipt.turn_instance_id === "string" && receipt.turn_instance_id.length > 0 &&
+    identity.turn_instance_id === receipt.turn_instance_id &&
+    receipt.semantic_replan_obligation_id === replanId &&
+    triggers.every(raw => {
+      const trigger = object(raw);
+      return trigger.agent_id === agentId &&
+        (trigger.kind === "vision_acceptance_gap" || trigger.kind === "goal_outcome_uncovered");
+    });
+  if (!periodicTodoReview && !agentGapReview) return null;
   const sources = object(object(object(payload.interaction_contract).agent_channel).work_context).sources;
   if (!Array.isArray(sources)) return null;
   const owners = sources.map(object).filter(source => source.source === "goal_acceptance");
@@ -421,19 +442,30 @@ function periodicReviewOutcomeScope(payload: JsonObject, outcomes: ReadonlyMap<s
   const owner = owners[0]!;
   const content = object(owner.content), contract = object(content.goal_acceptance_contract);
   const requirements = object(contract.outcome_requirements);
-  const scope = capturedSuggestedOutcomeIds(payload, owner, requirements);
+  const scope = capturedSuggestedOutcomeIds(payload, owner, requirements, agentGapReview);
   const limitations = object(content.outcome_context).limitations;
   const ownerOutcomes = requirements.outcomes;
   if (!scope?.size || !Array.isArray(limitations) || limitations.length !== 0 ||
       object(contract.scope).kind === "all_advancement" ||
       Array.isArray(contract.criteria) && contract.criteria.length > 0 ||
       !Array.isArray(ownerOutcomes) || ownerOutcomes.length !== outcomes.size) return null;
+  if (agentGapReview && (scope.size === outcomes.size || triggers.some(raw => {
+    const trigger = object(raw);
+    return trigger.kind === "goal_outcome_uncovered" &&
+      (typeof trigger.outcome_id !== "string" || !scope.has(trigger.outcome_id));
+  }) || [...outcomes.values()].some(outcome => outcome.owner_agent_id === agentId &&
+    (typeof outcome.id !== "string" || !scope.has(outcome.id))))) return null;
 
   // Another carrier can disagree with the provider under the same outcome ID.
   // Only exact body equality permits the shorter presentation.
+  const ownerRows = ownerOutcomes.map(value => requireJsonObject(value, "captured acceptance outcome"));
+  const sameObjects = new Set(ownerRows);
+  if (sameObjects.size === outcomes.size && [...outcomes.values()].every(row => sameObjects.has(row))) {
+    return scope;
+  }
   const identityKey = (value: JsonObject) => precision?.identity(value, []) ?? canonicalHash(value);
   const captured = new Set([...outcomes.values()].map(identityKey));
-  const owned = new Set(ownerOutcomes.map(value => identityKey(requireJsonObject(value, "captured acceptance outcome"))));
+  const owned = new Set(ownerRows.map(identityKey));
   return owned.size === captured.size && [...owned].every(ref => captured.has(ref)) ? scope : null;
 }
 
@@ -707,7 +739,7 @@ export function deferredReplanWriteback(writeback: JsonObject): JsonObject {
  * executor envelope, indexing cumulative outcome details by exact content.
  */
 export function replanGoalContext(payload: JsonObject, reads: JsonObject | null, coreRef = "$.core_goal",
-    precision?: ReplanReadPrecision, scopePeriodicReview = false) {
+    precision?: ReplanReadPrecision, scopeReview = false) {
   const context = object(object(payload.autonomous_replan_obligation).replan_context);
   const retain = precision?.retain ?? ((view: JsonObject) => view);
   function resolvedGoal(value: unknown): JsonObject {
@@ -792,7 +824,7 @@ export function replanGoalContext(payload: JsonObject, reads: JsonObject | null,
       horizon.core_goal_ref = coreRef;
     } else horizon.core_goal = horizonCore;
   }
-  const reviewScope = complete && scopePeriodicReview ? periodicReviewOutcomeScope(payload, outcomes, precision) : null;
+  const reviewScope = complete && scopeReview ? replanReviewOutcomeScope(payload, outcomes, precision) : null;
   const acceptanceIndex = outcomes.size ? {
     read_action_template: `${reads!.acceptance} --outcome-ref {outcome_ref}`,
     ...(reviewScope ? {instruction: "Use the exact captured outcome read for criteria, evidence or work links needed for the decision. " +

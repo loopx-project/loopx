@@ -18,6 +18,7 @@ from ..effect_runtime import (
 from ..coordination.local_authority import LOCAL_COORDINATION_TODO_LIST_TIMEOUT_SECONDS
 from ..goals.acceptance import inspect_goal_acceptance
 from ..goals.state_resolution import resolve_goal_state
+from ..quota.effective_action import EffectiveAction
 from ..todos.list_readback import list_goal_todos
 from ..todos.machine_region import find_todo_regions, visible_markdown_lines
 from ..todos.machine_section_projection import is_sqlite_archive_summary_pointer
@@ -184,14 +185,18 @@ def attach_work_context(payload: dict[str, Any], *, registry_path: Path,
     if isinstance(selected, dict) and isinstance(selected_text_snapshot, str):
         selected["_context_text_sha256"] = selected_text_snapshot
     results = [dict(item) for item in (hook_dispatch or {}).get("contexts", [])]
+    todo_id = plan.get("todo_id")
+    acceptance_navigation = context_navigation and (
+        todo_id is not None or payload.get("effective_action") == EffectiveAction.AUTONOMOUS_REPLAN_REQUIRED
+    )
     for read in reads:
         if read.get("source") not in {"goal_state", "goal_acceptance"}:
             continue
         result = {"command": read["command"]}
         try:
             result["content"] = _source_content(read, registry_path=registry_path,
-                runtime_root=runtime_root, goal_id=goal_id, todo_id=plan.get("todo_id"),
-                agent_id=agent_id if context_navigation else None, inline_goal_source=inline_goal_source)
+                runtime_root=runtime_root, goal_id=goal_id, todo_id=todo_id,
+                agent_id=agent_id if acceptance_navigation else None, inline_goal_source=inline_goal_source)
         except (OSError, ValueError, RuntimeError):
             result["error_code"] = "context_source_unavailable"
         results.append(result)

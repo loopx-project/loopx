@@ -345,10 +345,10 @@ function replaceInlineOutcomeRequirements(
   };
 }
 
-/** Relationship navigation applies only to the captured provider, revision and
- * selected work. Callers keep their complete projection when it cannot apply. */
+/** Bind navigation to the captured provider, revision and work scope.
+ * Only a caller with a separately verified Agent review may use null Todo scope. */
 export function capturedSuggestedOutcomeIds(payload: JsonObject, source: JsonObject,
-    requirements: JsonObject | undefined): Set<string> | null {
+    requirements: JsonObject | undefined, agentScopedReview = false): Set<string> | null {
   const content = object(source.content);
   const navigation = object(content.outcome_context);
   const identityAgent = object(payload.agent_identity).agent_id;
@@ -364,7 +364,9 @@ export function capturedSuggestedOutcomeIds(payload: JsonObject, source: JsonObj
     && typeof payload.goal_id === "string" && navigation.goal_id === payload.goal_id
     && typeof agentId === "string" && agentId.length > 0 && navigation.agent_id === agentId
     && (payload.agent_id === undefined || identityAgent === undefined || payload.agent_id === identityAgent)
-    && typeof todoId === "string" && navigation.todo_id === todoId
+    && (agentScopedReview
+      ? payload.selected_todo == null && navigation.todo_id === null
+      : typeof todoId === "string" && navigation.todo_id === todoId)
     && navigation.outcome_revision === requirements.revision
     && typeof content.provider_revision === "string" && navigation.provider_revision === content.provider_revision
     && Array.isArray(outcomes) && Array.isArray(suggested)
