@@ -592,3 +592,24 @@ def test_resolve_due_and_target_transport_characterization(
         execute=True,
         goal_ref=None,
     ) == ("todo_watch_1", effect_id)
+
+
+def test_monitor_poll_lease_transport_streaming_index_digest_parity(tmp_path) -> None:
+    import hashlib
+
+    from loopx.control_plane.quota import monitor_poll_lease_transport as transport
+
+    missing = tmp_path / "missing.jsonl"
+    assert transport._index_digest(missing) is None
+
+    empty = tmp_path / "empty.jsonl"
+    empty.write_bytes(b"")
+    assert transport._index_digest(empty) == f"sha256:{hashlib.sha256(b'').hexdigest()}"
+
+    multi_chunk = tmp_path / "multi-chunk.jsonl"
+    payload = (b'{"classification":"seed","pad":"' + b"x" * 4096 + b'"}\n') * 160
+    multi_chunk.write_bytes(payload)
+    assert (
+        transport._index_digest(multi_chunk)
+        == f"sha256:{hashlib.sha256(payload).hexdigest()}"
+    )

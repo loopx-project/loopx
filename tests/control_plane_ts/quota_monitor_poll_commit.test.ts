@@ -10,6 +10,7 @@ import test from "node:test";
 import {
   evaluateQuotaMonitorPollCommit,
   hasMonitorPollTransaction,
+  quotaMonitorPollIndexDigest,
   QUOTA_MONITOR_POLL_COMMIT_REQUEST_SCHEMA,
   QUOTA_LEASED_MONITOR_POLL_COMMIT_REQUEST_SCHEMA,
 } from "../../loopx/control_plane/quota/monitor_poll_commit.ts";
@@ -1526,4 +1527,158 @@ test("monitor-poll commit does not append through a hard-linked run index", asyn
   );
   assert.equal(await readFile(outside, "utf8"), sentinel);
   assert.equal(await readFile(indexPath, "utf8"), sentinel);
+});
+
+test("streaming monitor-poll commit handles multi-chunk UTF-8, CRLF, missing trailing newline, and bit-exact digests", async (t) => {
+  const runtimeRoot = await tempRuntime(t);
+  const runs = join(runtimeRoot, "goals", goalId, "runs");
+  await mkdir(runs, { recursive: true });
+  const indexPath = join(runs, "index.jsonl");
+  const chunkSize = 256 * 1024;
+  // Place a multi-byte UTF-8 character ("流" = 3 bytes) across the first 256 KiB chunk boundary.
+  const utf8Prefix = '{"classification":"seed-utf8","pad":"';
+  const utf8PadLen = chunkSize - Buffer.byteLength(utf8Prefix, "utf8") - 1;
+  const line1 = `${utf8Prefix}${"a".repeat(utf8PadLen)}流"}\n`;
+  assert.ok(Buffer.byteLength(line1, "utf8") > chunkSize);
+  // Place a CRLF sequence across the second 256 KiB chunk boundary (\r at 2*chunkSize - 1, \n at 2*chunkSize).
+  const crlfPrefix = '{"classification":"seed-crlf","pad":"';
+  const crlfSuffix = '"}\r\n';
+  const crlfTargetBytes = 2 * chunkSize - Buffer.byteLength(line1, "utf8") + 1;
+  const crlfPadLen = crlfTargetBytes - Buffer.byteLength(crlfPrefix, "utf8") - Buffer.byteLength(crlfSuffix, "utf8");
+  const line2 = `${crlfPrefix}${"b".repeat(crlfPadLen)}${crlfSuffix}`;
+  assert.equal(Buffer.byteLength(line1 + line2, "utf8"), 2 * chunkSize + 1);
+  // Omit the trailing newline on line 3 to verify streaming newline-insertion digest parity.
+  const line3 = '{"classification":"seed-no-nl","seq":3}';
+  const seed = Buffer.from(line1 + line2 + line3, "utf8");
+  await writeFile(indexPath, seed);
+
+  const expectedSeedDigest = sha256(seed);
+  assert.equal(await quotaMonitorPollIndexDigest(indexPath), expectedSeedDigest);
+
+  const params = request({
+    phase: "commit",
+    runtime_root: runtimeRoot,
+    execute: true,
+    expected_index_digest: expectedSeedDigest,
+    effect_id: "quota-monitor-poll:streaming-multi-chunk",
+    turn_instance_id: "streaming-turn-1",
+  });
+  const written = await evaluateQuotaMonitorPollCommit(params);
+  assert.equal(written.status, "written");
+  const afterBytes = await readFile(indexPath);
+  const actualAfterDigest = sha256(afterBytes);
+  assert.equal(written.index_digest, actualAfterDigest);
+  assert.equal(await quotaMonitorPollIndexDigest(indexPath), actualAfterDigest);
+  const lines = afterBytes.toString("utf8").split(/\r?\n/).filter((line) => line.length > 0);
+  assert.equal(lines.length, 4);
+  assert.equal(JSON.parse(lines[0]!).pad.endsWith("流"), true);
+  assert.equal(JSON.parse(lines[1]!).classification, "seed-crlf");
+  assert.equal(JSON.parse(lines[2]!).seq, 3);
+  assert.equal(JSON.parse(lines[3]!).quota_monitor_poll_commit.effect_id, params.effect_id);
+
+  const replayed = await evaluateQuotaMonitorPollCommit(params);
+  assert.equal(replayed.status, "replayed");
+  assert.equal(replayed.index_digest, actualAfterDigest);
+
+  // Malformed JSON after multi-chunk boundaries still fails closed with exact line numbering.
+  await writeFile(indexPath, Buffer.concat([afterBytes, Buffer.from("{broken-json\n", "utf8")]));
+  await assert.rejects(
+    () => evaluateQuotaMonitorPollCommit(request({
+      phase: "commit",
+      runtime_root: runtimeRoot,
+      execute: true,
+      expected_index_digest: sha256(Buffer.concat([afterBytes, Buffer.from("{broken-json\n", "utf8")])),
+      effect_id: "quota-monitor-poll:streaming-malformed",
+      turn_instance_id: "streaming-turn-2",
+    })),
+    (error: unknown) => {
+      assert.ok(error instanceof EffectRuntimeRequestError);
+      assert.equal(error.code, "malformed_run_index");
+      assert.match(error.message, /line 5 is malformed/);
+      return true;
+    },
+  );
+});
+
+test("streaming pending prefix check honors exact chunk boundaries and rejects mutated prefix", async (t) => {
+  const runtimeRoot = await tempRuntime(t);
+  const runs = join(runtimeRoot, "goals", goalId, "runs");
+  await mkdir(runs, { recursive: true });
+  const indexPath = join(runs, "index.jsonl");
+  const chunkSize = 256 * 1024;
+  const prefixHead = '{"classification":"seed-boundary","pad":"';
+  const prefixTail = '"}\n';
+  const exactChunkLine = `${prefixHead}${"x".repeat(chunkSize - Buffer.byteLength(prefixHead + prefixTail, "utf8"))}${prefixTail}`;
+  assert.equal(Buffer.byteLength(exactChunkLine, "utf8"), chunkSize);
+  await writeFile(indexPath, exactChunkLine, "utf8");
+  const initialDigest = sha256(Buffer.from(exactChunkLine, "utf8"));
+
+  const pending = request({
+    phase: "preflight",
+    runtime_root: runtimeRoot,
+    execute: true,
+    expected_index_digest: initialDigest,
+    effect_id: "quota-monitor-poll:streaming-pending-ok",
+    turn_instance_id: "streaming-pending-1",
+    observation: observation({ todo_id: "todo_public_monitor", result_hash: "unchanged-stream" }),
+  });
+  assert.equal((await evaluateQuotaMonitorPollCommit(pending)).status, "provider_required");
+
+  // Grow index.jsonl across another chunk boundary with an unrelated append-only commit.
+  const unrelated = await evaluateQuotaMonitorPollCommit(request({
+    phase: "commit",
+    runtime_root: runtimeRoot,
+    execute: true,
+    expected_index_digest: initialDigest,
+    effect_id: "quota-monitor-poll:streaming-unrelated",
+    turn_instance_id: "streaming-unrelated-1",
+  }));
+  assert.equal(unrelated.status, "written");
+
+  const receipt = {
+    schema_version: "monitor_poll_todo_writeback_v0",
+    monitor_effect_id: "quota-monitor-poll:streaming-pending-ok",
+    dry_run: false,
+    goal_id: goalId,
+    todo_id: "todo_public_monitor",
+    target_key: null,
+    result_hash: "unchanged-stream",
+    material_change: false,
+    material_change_generation: 0,
+    consecutive_no_change: 1,
+    last_checked_at: pending.generated_at,
+    next_due_at: null,
+    cadence: null,
+    todo_update: { ok: true },
+    next_todos: [],
+    successor_receipts: [],
+  };
+  const settled = await evaluateQuotaMonitorPollCommit({ ...pending, phase: "commit", provider_receipt: receipt });
+  assert.equal(settled.status, "written");
+  assert.equal(settled.index_digest, sha256(await readFile(indexPath)));
+
+  // Second pending preflight on >256 KiB prefix must reject if any prefix byte is mutated.
+  const beforeMutate = await readFile(indexPath);
+  const pendingMutated = request({
+    phase: "preflight",
+    runtime_root: runtimeRoot,
+    execute: true,
+    expected_index_digest: sha256(beforeMutate),
+    effect_id: "quota-monitor-poll:streaming-pending-mutated",
+    turn_instance_id: "streaming-pending-2",
+    observation: observation({ todo_id: "todo_public_monitor", result_hash: "unchanged-stream-2" }),
+  });
+  assert.equal((await evaluateQuotaMonitorPollCommit(pendingMutated)).status, "provider_required");
+  const mutated = Buffer.from(beforeMutate);
+  const padOffset = mutated.indexOf("xxx");
+  assert.ok(padOffset > 0);
+  mutated[padOffset] = "y".charCodeAt(0);
+  await writeFile(indexPath, mutated);
+  const conflict = await evaluateQuotaMonitorPollCommit({
+    ...pendingMutated,
+    phase: "commit",
+    provider_receipt: { ...receipt, monitor_effect_id: "quota-monitor-poll:streaming-pending-mutated", result_hash: "unchanged-stream-2" },
+  });
+  assert.equal(conflict.status, "conflict");
+  assert.equal(conflict.reason_code, "index_digest_conflict");
 });
