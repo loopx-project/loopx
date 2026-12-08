@@ -955,7 +955,8 @@ function reviewTodoMetaGoals(payload: JsonObject, entries: unknown): unknown[] |
     const entry = jsonObject(value);
     if (!entry || entry === bound || !Array.isArray(entry.evidence)
       || !entry.evidence.some(row => (object(row).measurement_preview || object(row).verification_result))) return value;
-    return {...entry, evidence: entry.evidence.map(value => {
+    const {current_passing_verification_ref: _passingRef, ...summary} = entry;
+    return {...summary, evidence: entry.evidence.map(value => {
       const {measurement_preview: _measurements, verification_result: _verification, ...evidence} = object(value);
       return evidence;
     })};

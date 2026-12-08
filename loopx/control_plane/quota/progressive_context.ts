@@ -1414,6 +1414,9 @@ export function scopedReplanYardstickComparison(decision: JsonObject) {
   const explore = jsonObject(scope?.review.explore_basis);
   if (!scope || explore?.availability !== "available" || !Array.isArray(explore.work_yardsticks)) return undefined;
   const question = openQuestion(scope);
+  // The settlement projection already pinned a current passing result for this
+  // question. Leave the sampled comparison readable from the original capture.
+  if (typeof question?.entry.current_passing_verification_ref === "string") return undefined;
   const index = explore.work_yardsticks.findIndex(value => {
     const cue = jsonObject(value);
     const rejected = jsonObject(cue?.rejected_candidate);
@@ -1645,6 +1648,7 @@ function initialContextReadGroups(context: JsonObject, decisionFields: readonly 
     include(...metaGoal.path, "meta_goal");
     include(...metaGoal.path, "decision_ref");
     if (metaGoal.entry.question_ref) include(...metaGoal.path, "question_ref");
+    if (metaGoal.entry.current_passing_verification_ref) include(...metaGoal.path, "current_passing_verification_ref");
     const evidence = metaGoal.entry.evidence as JsonObject[];
     evidence.forEach((row, index) => {
       if (row.verification_result) {

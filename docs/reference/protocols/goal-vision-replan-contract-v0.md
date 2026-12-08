@@ -865,6 +865,10 @@ When a candidate for the open question has a current settled verification that
 passes the original threshold, the opening prioritizes that proof even when the
 comparison points to another candidate. The comparison and its general
 guidance remain available from the original capture.
+The bound review also puts the settled proof first. Its
+`current_passing_verification_ref` identifies the current passing settlement
+in the evidence preview. Read the sampled comparison from the original
+capture if it helps explain the result.
 Ordinary Host input also defers a comparison covered by current settled proof
 when the digest-bound reader is unavailable. It retains inline guidance and
 other comparisons in that case. With a digest-bound reader, the original
@@ -948,6 +952,8 @@ criterion that allows a negative conclusion.
 其他提示仍可从 Explore 读取。有未决问题时，首读仅在存在匹配提示时优先交付通用指南。
 当当前问题已有候选通过原阈值下的已结算核验时，首读优先交付这份证据，即使比较指向另一候选。
 候选比较和通用指南可从原捕获按需回读。
+已绑定复盘同样优先交付达标证据，`current_passing_verification_ref` 指向预览内当前达标的结算。
+需要解释采样排序时，可从原捕获读回比较。
 宿主暂时无法按摘要读取原捕获时，普通执行轮也延后当前达标证据已覆盖的比较，
 其余比较和内联指南仍可读。宿主支持按摘要读取原捕获时，可按需回读延后的通用指南、
 较长的可选写回模板和跨 Todo 查询。看到 `guidance_ref`、`template_ref` 或

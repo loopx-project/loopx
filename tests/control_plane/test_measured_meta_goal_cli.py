@@ -26,7 +26,7 @@ def test_yardstick_follows_question_and_settled_candidate(tmp_path, monkeypatch,
     config = json.loads(registry.read_text())
     goal = config["goals"][0]
     goal.update(status="active", explore_graph={"enabled": True})
-    goal["quota"]["allowed_slots"] = 42
+    goal["quota"]["allowed_slots"] = 43
     goal.setdefault("execution_profile", {})["yardstick_enabled"] = True
     manifest = project / goal["state_file"]
     manifest.write_text(manifest.read_text().replace("status: active-read-only", "status: active", 1))
@@ -369,7 +369,7 @@ def test_yardstick_follows_question_and_settled_candidate(tmp_path, monkeypatch,
     assert cue["proxy_order_reversed"] is False and cue["next_probe_candidate"] == remaining
     assert "another-build" in page
     save("formal-link", packet, dict(todo_id=todo, previous_decision_ref=entry["decision_ref"]))
-    cli("configure-goal", "--goal-id", g, "--execution-replan-after-turns", "3", "--execute")
+    cli("configure-goal", "--goal-id", g, "--execution-replan-after-turns", "4", "--execute")
     verified("no-measurement", question, [], build="over-budget", expected_reversal=True,
              previous_result=("second-over-budget", 125),
              expected_cue={"rejected_candidate": rejected, "comparison_candidate_ref": None, "next_probe_candidate": remaining})
@@ -380,6 +380,8 @@ def test_yardstick_follows_question_and_settled_candidate(tmp_path, monkeypatch,
                              expected_reversal=False, previous_result=("qualifying-build", 95),
                              expected_cue={"rejected_candidate": None, "comparison_candidate_ref": rejected["candidate_ref"],
                                            "next_probe_candidate": None})
+    sample_leader = build_ref("unverified-build")
+    previous = choice("competing-sample", question, profile, previous, sample_leader)
     packet, view, page = review("compare-builds")
     [entry] = view["todo_meta_goals"]
     by_result = {row["verification_result"]["result_ref"]: row for row in entry["evidence"] if "verification_result" in row}
@@ -388,6 +390,17 @@ def test_yardstick_follows_question_and_settled_candidate(tmp_path, monkeypatch,
     assert earlier["verification_result"]["value"] == 96
     assert passed["verification_result"]["candidate_ref"] != earlier["verification_result"]["candidate_ref"]
     assert passed["verification_result"]["value"] == 95 and "method:batch" in page
+    assert entry["current_passing_verification_ref"] == earlier["evidence_ref"]
+    assert "current_passing_verification_ref" in page and "proxy_order_reversed" not in page
+    assert "work_yardstick_reversal" not in view["capabilities"]["explore"]
+    capture = tmp_path / "compare-builds.json"
+    comparison = "/autonomous_replan_obligation/replan_context/explore_basis/work_yardsticks/0"
+    raw = cli("quota", "context-read", "--capture-file", str(capture), "--capture-sha256",
+              sha256(capture.read_bytes()).hexdigest(), "--select", comparison, "--page-bytes", "6200")
+    [selected] = json.loads(raw["content"])["selections"]
+    raw_cue = selected["value"]
+    assert raw_cue["source_finding_id"] == previous and raw_cue["proxy_order_reversed"] is True
+    assert raw_cue["comparison_candidate_ref"] == sample_leader
     save("compare-builds", packet, dict(todo_id=todo, previous_decision_ref=entry["decision_ref"], evidence_refs=[]))
     retained = detail()
     assert retained["decision_ref"] != entry["decision_ref"] and retained["question_ref"] == question
@@ -396,7 +409,7 @@ def test_yardstick_follows_question_and_settled_candidate(tmp_path, monkeypatch,
 
     cli("configure-goal", "--goal-id", g, "--execution-replan-after-turns", "6", "--execute")
     verified("failed-retest", question, [103, 114], build="retested-build", expected_reversal=False,
-             previous_result=("earlier-pass", 96), passing=passed, result_name="earlier-pass", check_host=True)
+             previous_result=("earlier-pass", 96), result_name="earlier-pass", check_host=True)
     failed_receipt = detail()["latest_verification"]
     assert failed_receipt["verification_result"]["value"] == 114
     verified("other-0", "acceptance:different-question", [70], expected_reversal=False,
@@ -434,6 +447,8 @@ def test_yardstick_follows_question_and_settled_candidate(tmp_path, monkeypatch,
     assert carried["evidence_ref"] == passed["evidence_ref"]
     assert carried["verification_result"] == passed["verification_result"]
     assert "result:earlier-pass" in page and "result:qualifying-build" in page
+    proof_ref = entry["current_passing_verification_ref"]
+    assert proof_ref == carried["evidence_ref"] and "work_yardstick_reversal" not in view["capabilities"]["explore"]
     current = detail()
     assert current["latest_verification"]["evidence_ref"] == later["evidence_ref"]
     assert [row["evidence_ref"] for row in current["subsequent_evidence"]] == [row["evidence_ref"] for row in entry["evidence"]]
@@ -446,9 +461,9 @@ def test_yardstick_follows_question_and_settled_candidate(tmp_path, monkeypatch,
             "resolution": "Adopt the retested build."}, "original threshold")
     resolution = {**continuation, "resolution": "Adopt the independently verified 95 MiB build."}
     if provider == "file":
-        save("resolve", packet, {**resolution, "evidence_refs": [passed["evidence_ref"]]})
+        save("resolve", packet, {**resolution, "evidence_refs": [proof_ref]})
     else:
-        save("resolve", packet, resolution, shared_ref=passed["evidence_ref"])
+        save("resolve", packet, resolution, shared_ref=proof_ref)
     closed = detail()
     assert closed["meta_goal"]["resolution_criterion"] == criterion
     assert closed["evidence"][0]["verification_result"] == passed["verification_result"]
@@ -463,6 +478,7 @@ def test_yardstick_follows_question_and_settled_candidate(tmp_path, monkeypatch,
     packet, view, page = review("separate-questions")
     [entry] = view["todo_meta_goals"]
     assert entry["question_ref"] != question and "proxy_order_reversed" not in page
+    assert "current_passing_verification_ref" not in entry
     assert "work_yardstick_reversal" not in view["capabilities"]["explore"]
     [unrelated] = entry["evidence"]
     assert "verification_result" not in unrelated
@@ -516,6 +532,7 @@ def test_yardstick_follows_question_and_settled_candidate(tmp_path, monkeypatch,
     assert "candidate_labels" not in expanded
 
     [measured_question] = view["todo_meta_goals"]
+    assert "current_passing_verification_ref" not in measured_question
     save("retained-leader-review", packet,
          dict(todo_id=todo, previous_decision_ref=measured_question["decision_ref"]))
     cli("configure-goal", "--goal-id", g, "--no-execution-yardstick-enabled",
@@ -538,6 +555,7 @@ def test_yardstick_follows_question_and_settled_candidate(tmp_path, monkeypatch,
     cli("configure-goal", "--goal-id", g, "--execution-replan-after-turns", "1", "--execute")
     packet, view, _ = review("resolve-independent-retest")
     [measured_question] = view["todo_meta_goals"]
+    assert measured_question["current_passing_verification_ref"] == current["evidence_ref"]
     save("resolve-independent-retest", packet, dict(todo_id=todo, previous_decision_ref=measured_question["decision_ref"],
         evidence_refs=[current["evidence_ref"]], resolution="The independent retest meets the original memory limit."))
     assert detail()["meta_goal"]["resolution"] == "The independent retest meets the original memory limit."

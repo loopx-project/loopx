@@ -562,9 +562,10 @@ function settledMeasurementPreview(
 function metaGoalEvidencePreview(
   recorded: MetaGoalDecision, scoped: JsonObject[], settled: SettledTodoWork | undefined, measurements?: ExploreMeasurements,
   verifications = settledQuestionVerifications(recorded, scoped, settled),
-): JsonObject[] {
-  if (recorded.goal.resolution) return [];
+): {evidence: JsonObject[]; passingRef?: string} {
+  if (recorded.goal.resolution) return {evidence: []};
   let remainingBytes = META_GOAL_MEASUREMENT_BYTES;
+  let passingRef: string | undefined;
   const limit = 6;
   let visible: MetaGoalWork[] = [];
   for (const item of metaGoalWorkEvidence(scoped, recorded.goal.todo_id, recorded.row, settled)) {
@@ -574,8 +575,9 @@ function metaGoalEvidencePreview(
   const basis = recorded.goal.measurement_basis as MetaGoalMeasurementBasis | undefined;
   if (basis && verifications.size) {
     const selected = new Map<string, MetaGoalWork>();
-    for (const {item} of latestAndPassingVerifications(verifications.values(), basis)) {
+    for (const {item, result} of latestAndPassingVerifications(verifications.values(), basis)) {
       selected.set(item.ref, item);
+      if (!passingRef && passesMetaGoalVerification(result, basis)) passingRef = item.ref;
     }
     for (const item of visible) {
       if (selected.size === limit) break;
@@ -584,7 +586,7 @@ function metaGoalEvidencePreview(
     visible = [...selected.values()].sort((a, b) => b.position - a.position);
   }
   const latestDecision = Number(objectOrNull(recorded.row._source_facts)?.history_position);
-  return visible.map(({ref, row, writeback, position}) => {
+  const evidence = visible.map(({ref, row, writeback, position}) => {
     const preview: JsonObject = {evidence_ref: ref, generated_at: row.generated_at, delivery_outcome: row.delivery_outcome,
       result_class: objectOrNull(row.progress_observation)?.result_class ?? null};
     const result = verifications.get(ref)?.result;
@@ -599,6 +601,7 @@ function metaGoalEvidencePreview(
     }
     return preview;
   });
+  return {evidence, passingRef};
 }
 
 function metaGoalView(recorded: MetaGoalDecision): JsonObject {
@@ -725,7 +728,7 @@ function todoMetaGoal(
         return {evidence_ref: ref, generated_at: row.generated_at, summary: row.recommended_action ?? row.health_check ?? row.classification ?? null,
           ...(verification ? {verification_result: verification} : {})};
       });
-      current.subsequent_evidence = metaGoalEvidencePreview(previous, scoped, settled, undefined, verifications);
+      current.subsequent_evidence = metaGoalEvidencePreview(previous, scoped, settled, undefined, verifications).evidence;
       if (!settled && !previous.goal.resolution) current.evidence_unavailable = true;
     }
     const workYardsticks = qualifyYardstickComparisons(request.work_yardsticks, current, verifications);
@@ -774,8 +777,9 @@ function projectTodoMetaGoals(
     const entry = metaGoalView(recorded);
     const verifications = settledQuestionVerifications(recorded, scoped, settled);
     qualified = qualifyYardstickComparisons(qualified ?? workYardsticks, entry, verifications) ?? qualified;
-    return {...entry,
-      evidence: metaGoalEvidencePreview(recorded, scoped, settled, measurements, verifications),
+    const {evidence, passingRef} = metaGoalEvidencePreview(recorded, scoped, settled, measurements, verifications);
+    return {...entry, evidence,
+      ...(passingRef ? {current_passing_verification_ref: passingRef} : {}),
       ...(!settled && !recorded.goal.resolution ? {evidence_unavailable: true} : {})};
   });
   return {entries, workYardsticks: qualified};
@@ -1362,7 +1366,7 @@ export function projectReplanContext(
   const todoMetaGoals = metaGoalProjection?.entries ?? [];
   // The selected review's source can add compact numerical readback. Keep the
   // decision identity on its existing question and qualified history refs.
-  const metaGoalBasis = todoMetaGoals.map(entry => ({...entry,
+  const metaGoalBasis = todoMetaGoals.map(({current_passing_verification_ref: _passingRef, ...entry}) => ({...entry,
     evidence: (entry.evidence as JsonObject[]).map(({measurement_preview: _measurements, verification_result: _verification, ...evidence}) => evidence)}));
   const contextId = "replan-context-" + digest({goal, agent, obligationId, core, ledger, shown, frontier,
     ...(evidenceReadTemplate ? {evidence_read_action_template: evidenceReadTemplate} : {}),
