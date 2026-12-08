@@ -1,20 +1,71 @@
 """Scoped source codec for the TypeScript-owned replan evidence view."""
 from __future__ import annotations
 
-from typing import Any, Literal, cast
-
-from ..goals.acceptance_readback import configured_checks
-
-from collections.abc import Iterable, Mapping
-from pathlib import Path
 import hashlib
 import json
 import shlex
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Literal, cast
 
-from ..effect_runtime import EffectRuntimeRejected, effect_runtime_result
-from ..runtime.time import parse_timestamp
-from ..runtime.agent_evidence_history import goal_history_runs
 from ...paths import validate_goal_id_path_segment
+from ..effect_runtime import EffectRuntimeRejected, effect_runtime_result
+from ..goals.acceptance_readback import configured_checks
+from ..runtime.agent_evidence_history import goal_history_runs
+from ..runtime.time import parse_timestamp
+
+if TYPE_CHECKING:
+    from ..runtime.run_index_source import RunIndexSnapshot, RunIndexSourceRevision
+
+
+_BLOCKED_REVIEW_ACK_FIELDS = (
+    "goal_id", "agent_id", "generated_at", "goal_ref", "todo_id", "turn_instance_id",
+    "settlement_identity", "replan_obligation_id", "autonomous_replan_ack",
+)
+
+
+def _blocked_review_ack_rows(
+    runs: Iterable[Mapping[str, Any]], *, goal_id: str, agent_id: str,
+) -> Iterable[dict[str, Any]]:
+    for run in runs:
+        if (run.get("goal_id", goal_id) == goal_id and run.get("agent_id") == agent_id
+                and "autonomous_replan_ack" in run and "settlement_identity" in run):
+            yield {key: run[key] for key in _BLOCKED_REVIEW_ACK_FIELDS if key in run}
+
+
+@dataclass(frozen=True, slots=True)
+class BlockedReviewHistory:
+    """Compact transport of the current status read's complete scoped ACKs."""
+
+    goal_id: str
+    agent_id: str
+    index_path: Path
+    revision: RunIndexSourceRevision
+    rows: tuple[dict[str, Any], ...]
+
+    @classmethod
+    def from_index(
+        cls, goal_id: str, agent_id: str, path: Path,
+        revision: RunIndexSourceRevision, snapshot: RunIndexSnapshot,
+    ) -> BlockedReviewHistory:
+        rows = tuple(_blocked_review_ack_rows(snapshot.records, goal_id=goal_id, agent_id=agent_id))
+        return cls(goal_id, agent_id, path, revision, rows)
+
+
+class ReplanRunHistory(dict[str, Any]):
+    """Carry local ACK evidence alongside the JSON-serializable status view."""
+
+    __slots__ = ("blocked_review",)
+
+    def __init__(self, payload: Mapping[str, Any], blocked_review: BlockedReviewHistory) -> None:
+        super().__init__(payload)
+        self.blocked_review = blocked_review
+
+
+def _goal_index_path(status: Mapping[str, Any], goal_id: str) -> Path:
+    goal = validate_goal_id_path_segment(goal_id)
+    return Path(str(status["runtime_root"])) / "goals" / goal / "runs" / "index.jsonl"
 
 
 def _source_text(value: Any) -> str | None:
@@ -33,9 +84,7 @@ def replan_history_from_status(status: Mapping[str, Any], goal_id: str) -> list[
     if status.get("registry") and status.get("runtime_root"):
         from ...history import load_index_snapshot
 
-        goal = validate_goal_id_path_segment(goal_id)
-        path = Path(str(status["runtime_root"])) / "goals" / goal / "runs" / "index.jsonl"
-        return load_index_snapshot(path, include_artifact_status=False).records
+        return load_index_snapshot(_goal_index_path(status, goal_id), include_artifact_status=False).records
     return snapshot
 
 
@@ -207,18 +256,21 @@ def project_blocked_backlog_trigger(
         goal = load_goal_from_registry(Path(str(source_status["registry"])), goal_id)
         if goal and goal.get("goal_instance_id"):
             goal_ref = {"goal_id": goal_id, "goal_instance_id": goal["goal_instance_id"]}
-    # The idle fallback needs coverage beyond the latest displayed ACK. Keep
-    # this evidence read off the normal admission path.
-    runs = replan_history_from_status(source_status, goal_id)
-    fields = (
-        "goal_id", "agent_id", "generated_at", "goal_ref", "todo_id", "turn_instance_id",
-        "settlement_identity", "replan_obligation_id", "autonomous_replan_ack",
-    )
-    rows = replan_evidence_rows(
-        ({key: run[key] for key in fields if key in run}
-         for run in runs if "autonomous_replan_ack" in run and "settlement_identity" in run),
-        goal_id=goal_id, agent_id=agent_id, include_decisions=True,
-    )
+    history = source_status["run_history"]
+    receipts: Iterable[Mapping[str, Any]] | None = None
+    if isinstance(history, ReplanRunHistory) and source_status.get("registry") and source_status.get("runtime_root"):
+        from ..runtime.run_index_source import run_index_source_revision
+
+        snapshot = history.blocked_review
+        path = _goal_index_path(source_status, goal_id)
+        if ((snapshot.goal_id, snapshot.agent_id, snapshot.index_path) == (goal_id, agent_id, path)
+                and snapshot.revision == run_index_source_revision(path)):
+            receipts = snapshot.rows
+    if receipts is None:
+        receipts = _blocked_review_ack_rows(
+            replan_history_from_status(source_status, goal_id), goal_id=goal_id, agent_id=agent_id,
+        )
+    rows = replan_evidence_rows(receipts, goal_id=goal_id, agent_id=agent_id, include_decisions=True)
     try:
         return cast(dict[str, Any] | None, project_replan_request({
             "operation": "blocked_backlog_review", "goal_id": goal_id, "agent_id": agent_id,

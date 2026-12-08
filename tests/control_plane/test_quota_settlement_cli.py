@@ -4285,7 +4285,7 @@ def test_admitted_replan_reviews_a_bounded_scope_of_unconditioned_blocked_work(
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 @pytest.mark.parametrize("candidate_count", [1, 8])
 def test_blocked_backlog_reviews_once_per_candidate_revision(
-    tmp_path: Path, provider: str, candidate_count: int,
+    tmp_path: Path, provider: str, candidate_count: int, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     project, runtime, registry = _write_fixture(tmp_path)
     state = project / f".codex/goals/{GOAL_ID}/ACTIVE_GOAL_STATE.md"
@@ -4404,6 +4404,40 @@ def test_blocked_backlog_reviews_once_per_candidate_revision(
     assert rc == 0 and next_turn["effective_action"] == "agent_scope_wait", next_turn.get("reason")
     assert not next_turn.get("autonomous_replan_obligation")
     assert _spend_run_count(runtime) == settled_batches
+    if candidate_count == 1:
+        from loopx.control_plane.work_items import replan_context_codec as codec
+        from loopx.history import append_run_index_record
+        from loopx.status import collect_status
+
+        status = collect_status(
+            registry_path=registry, runtime_root_override=str(runtime), limit=0,
+            goal_id=GOAL_ID, agent_lane_id=AGENT_ID, include_presentation_projections=False,
+        )
+        assert isinstance(status["run_history"], codec.ReplanRunHistory)
+        assert status["run_history"].blocked_review.rows
+        assert "blocked_review" not in json.loads(json.dumps(status["run_history"]))
+        reads: list[str] = []
+        original_history = codec.replan_history_from_status
+
+        def read_current_history(payload, goal_id):
+            reads.append(goal_id)
+            return original_history(payload, goal_id)
+
+        with monkeypatch.context() as scoped:
+            scoped.setattr(codec, "replan_history_from_status", read_current_history)
+            trigger_input = {
+                "goal_id": GOAL_ID, "agent_id": AGENT_ID,
+                "source_status": status, "todo_items": source_rows,
+            }
+            assert codec.project_blocked_backlog_trigger(**trigger_input) is None
+            assert reads == []
+            path = runtime / "goals" / GOAL_ID / "runs" / "index.jsonl"
+            append_run_index_record(path, {
+                "goal_id": GOAL_ID, "agent_id": AGENT_ID,
+                "generated_at": "2000-01-02T00:00:00Z", "classification": "quota_scheduler_ack",
+            })
+            assert codec.project_blocked_backlog_trigger(**trigger_input) is None
+            assert reads == [GOAL_ID]
     update_source(TODO_ID, "2001-01-01T00:00:00Z", "backlog-review-fixture-source-changed")
     rc, updated = _check_codex_quota(registry, runtime, "changed-blocked-frontier")
     assert rc == 0 and updated["effective_action"] == "autonomous_replan_required", updated.get("reason")
