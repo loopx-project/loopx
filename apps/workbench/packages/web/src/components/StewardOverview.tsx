@@ -60,6 +60,7 @@ export function StewardOverview({
   stewardMonitorGoal: parentStewardMonitorGoal,
   onPeekSession,
   onOpenLarkBridge,
+  onOpenStewardNotify,
   onOpenGoalDetail,
   activeGoalDetailId,
 }: {
@@ -84,6 +85,7 @@ export function StewardOverview({
   stewardMonitorGoal?: LoopxGoal | null;
   onPeekSession?: (target: StewardLedgerItem['jumpTarget'], title?: string) => void;
   onOpenLarkBridge?: () => void;
+  onOpenStewardNotify?: () => void;
   /** Opens full Goal details in the docked right sidebar instead of inline inside the 340px dock. */
   onOpenGoalDetail?: (goal: LoopxGoal, opts?: { section?: GoalSection | null; reportId?: string | null }) => void;
   activeGoalDetailId?: string | null;
@@ -267,7 +269,11 @@ export function StewardOverview({
       </div>
 
       {bridgeSnap && (bridgeSnap.connections.length > 0 || bridgeSnap.goalConnections.length > 0 || bridgeSnap.stopRecoveries.length > 0) && (
-        <StewardBridgeStrip snap={bridgeSnap} onManage={onOpenLarkBridge} />
+        <StewardBridgeStrip
+          snap={bridgeSnap}
+          onManage={onOpenLarkBridge}
+          onOpenStewardNotify={onOpenStewardNotify ?? onOpenLarkBridge}
+        />
       )}
 
       {showGoals && !failure && stewardMonitorGoal && (
@@ -800,13 +806,34 @@ function StewardMonitorGroup({
   );
 }
 
-function StewardBridgeStrip({ snap, onManage }: { snap: LarkBridgeSnapshot; onManage?: () => void }) {
+function StewardBridgeStrip({
+  snap,
+  onManage,
+  onOpenStewardNotify,
+}: {
+  snap: LarkBridgeSnapshot;
+  onManage?: () => void;
+  onOpenStewardNotify?: () => void;
+}) {
   const total = snap.connections.length;
   const live = snap.connections.filter(c => isBridgeListenerLive(c.listenerStatus)).length;
   const stewardConn = snap.connections.find(c => c.bindingId === snap.appStewardBindingId)
     ?? snap.connections.find(c => c.contextKind === 'steward')
     ?? null;
   const monitor = stewardConn?.managedSteward?.monitor ?? null;
+  const ownerAttn = stewardConn?.ownerAttention ?? null;
+  const ownerAttnEnabled = ownerAttn?.available ? ownerAttn.enabled : stewardConn?.ownerAttentionEnabled ?? null;
+  const ownerAttnWarn = Boolean(
+    ownerAttn?.available && ownerAttn.enabled && (ownerAttn.failedCount > 0 || ownerAttn.errorCode),
+  );
+  const ownerNotifyLabel =
+    ownerAttnEnabled === null
+      ? null
+      : ownerAttnWarn
+        ? t('loopx.bridge.stripOwnerNotifyWarn')
+        : ownerAttnEnabled
+          ? t('loopx.bridge.stripOwnerNotifyOn')
+          : t('loopx.bridge.stripOwnerNotifyOff');
   return (
     <div className="steward-bridge-strip" data-testid="steward-bridge-strip">
       <div className="steward-bridge-strip-main">
@@ -815,6 +842,29 @@ function StewardBridgeStrip({ snap, onManage }: { snap: LarkBridgeSnapshot; onMa
             <span className={`loopx-bridge-dot is-${live > 0 ? 'live' : 'muted'}`} aria-hidden="true" />
             <span>{t('loopx.bridge.openSummary', live, total)}</span>
           </span>
+        )}
+        {ownerNotifyLabel && (
+          onOpenStewardNotify ? (
+            <button
+              type="button"
+              className={`steward-bridge-notify-btn${ownerAttnWarn ? ' is-warn' : ownerAttnEnabled ? ' is-on' : ''}`}
+              data-testid="steward-bridge-owner-notify"
+              onClick={onOpenStewardNotify}
+            >
+              <span
+                className={`loopx-bridge-dot is-${ownerAttnWarn ? 'warn' : ownerAttnEnabled ? 'live' : 'muted'}`}
+                aria-hidden="true"
+              />
+              <span>{ownerNotifyLabel}</span>
+            </button>
+          ) : (
+            <span
+              className={`steward-bridge-strip-sub${ownerAttnWarn ? ' personal-warning' : ''}`}
+              data-testid="steward-bridge-owner-notify"
+            >
+              {ownerNotifyLabel}
+            </span>
+          )
         )}
         {monitor?.nextDueAt && Number.isFinite(Date.parse(monitor.nextDueAt)) && (
           <span className="steward-bridge-strip-sub">

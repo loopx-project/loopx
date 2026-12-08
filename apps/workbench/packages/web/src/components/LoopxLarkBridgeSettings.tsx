@@ -14,6 +14,7 @@ import {
   type LarkListenerStatus,
 } from '../loopx/lark-bridge';
 import { SettingsSection } from './PageNavigation';
+import { StewardLarkNotifyControls } from './StewardLarkNotifyControls';
 
 function listenerTone(status: LarkListenerStatus): 'live' | 'warn' | 'muted' {
   if (status === 'listening') return 'live';
@@ -51,6 +52,7 @@ function PrivateConnectionRow({
   onBusy,
   onSnapshot,
   onError,
+  currentGoalState,
 }: {
   conn: LarkBridgeConnection;
   revision: number;
@@ -60,6 +62,10 @@ function PrivateConnectionRow({
   onBusy: (v: boolean) => void;
   onSnapshot: (snap: LarkBridgeSnapshot) => void;
   onError: (msg: string | null) => void;
+  currentGoalState: {
+    goalConnections: GoalTopicConnection[];
+    goalConnectionsError: { code: string; message: string } | null;
+  };
 }) {
   const [confirmDisconnect, setConfirmDisconnect] = useState(false);
   const steward = conn.managedSteward;
@@ -127,9 +133,21 @@ function PrivateConnectionRow({
           </span>
           {monitor?.nextDueAt && <span>{t('loopx.bridge.nextWakeup', formatTimestamp(monitor.nextDueAt))}</span>}
           {report?.configured && report.enabled && (
-            <span>{t('loopx.bridge.stewardReport', report.scheduleText ?? 'active')}</span>
+            <span>{t('loopx.bridge.stewardReport', report.scheduleText ?? t('loopx.bridge.reportControl.enabled'))}</span>
           )}
         </p>
+      )}
+
+      {conn.contextKind === 'steward' && conn.audience === 'owner' && (
+        <StewardLarkNotifyControls
+          conn={conn}
+          revision={revision}
+          token={token}
+          busy={busy}
+          onBusy={onBusy}
+          onSnapshot={onSnapshot}
+          currentGoalState={currentGoalState}
+        />
       )}
 
       {confirmDisconnect ? (
@@ -207,7 +225,15 @@ function GoalConnectionRow({ conn }: { conn: GoalTopicConnection }) {
 }
 
 /** Settings → Lark Bridge: unified readback and lifecycle controls over Core's native bridge APIs. */
-export function LoopxLarkBridgeSettings({ token, failed }: { token: string | undefined; failed: boolean }) {
+export function LoopxLarkBridgeSettings({
+  token,
+  failed,
+  embedded = false,
+}: {
+  token: string | undefined;
+  failed: boolean;
+  embedded?: boolean;
+}) {
   const [snapshot, setSnapshot] = useState<LarkBridgeSnapshot | null>(null);
   const [options, setOptions] = useState<LarkBridgeOptions | null>(null);
   const [loading, setLoading] = useState(true);
@@ -285,28 +311,22 @@ export function LoopxLarkBridgeSettings({ token, failed }: { token: string | und
   };
 
   const liveCount = snapshot?.connections.filter((c) => isBridgeListenerLive(c.listenerStatus)).length ?? 0;
-
-  return (
-    <SettingsSection
-      title={t('loopx.bridge.title')}
-      hint={t('loopx.bridge.hint')}
-      className="loopx-bridge-settings"
-      actions={
-        !failed ? (
-          <button
-            type="button"
-            className="ghost"
-            disabled={loading || busy}
-            onClick={() => {
-              setOptions(null);
-              void load();
-            }}
-          >
-            {t('overview.refresh')}
-          </button>
-        ) : undefined
-      }
+  const refreshButton = !failed ? (
+    <button
+      type="button"
+      className="ghost"
+      disabled={loading || busy}
+      onClick={() => {
+        setOptions(null);
+        void load();
+      }}
     >
+      {t('loopx.bridge.refresh')}
+    </button>
+  ) : null;
+
+  const content = (
+    <>
       {failed && <p className="personal-warning" role="alert">{t('loopx.bridge.coreDown')}</p>}
       {!failed && loadError && (
         <p className="personal-warning" role="alert">
@@ -327,11 +347,14 @@ export function LoopxLarkBridgeSettings({ token, failed }: { token: string | und
                 <span className="loopx-bridge-count"> · {liveCount}/{snapshot.connections.length}</span>
               )}
             </h3>
-            {!connectOpen && (
-              <button type="button" className="ghost" onClick={() => setConnectOpen(true)}>
-                {t('loopx.bridge.connectOpen')}
-              </button>
-            )}
+            <div className="settings-actions-inline">
+              {!connectOpen && (
+                <button type="button" className="ghost" onClick={() => setConnectOpen(true)}>
+                  {t('loopx.bridge.connectOpen')}
+                </button>
+              )}
+              {embedded && refreshButton}
+            </div>
           </div>
 
           {snapshot.stopRecoveries.length > 0 && (
@@ -353,6 +376,10 @@ export function LoopxLarkBridgeSettings({ token, failed }: { token: string | und
                   onBusy={setBusy}
                   onSnapshot={setSnapshot}
                   onError={setActionError}
+                  currentGoalState={{
+                    goalConnections: snapshot.goalConnections,
+                    goalConnectionsError: snapshot.goalConnectionsError,
+                  }}
                 />
               ))}
             </ul>
@@ -462,6 +489,20 @@ export function LoopxLarkBridgeSettings({ token, failed }: { token: string | und
           )}
         </>
       )}
+    </>
+  );
+
+  if (embedded) {
+    return <div className="loopx-bridge-settings is-embedded">{content}</div>;
+  }
+
+  return (
+    <SettingsSection
+      title={t('loopx.bridge.title')}
+      className="loopx-bridge-settings"
+      actions={refreshButton ?? undefined}
+    >
+      {content}
     </SettingsSection>
   );
 }

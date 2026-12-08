@@ -1309,9 +1309,43 @@ export interface TodoNote { text: string; updatedAt: string | null; threadId: st
 export interface PetStatus { id: string; commit: string; installed: boolean; installing: boolean; error: string | null; clips: Record<string, number>; frameMs: number }
 export interface TodoSummaryStatus { threadId: string | null; running: boolean; days: number | null; startedAt: string | null }
 export interface Wish { id: string; threadId: string; text: string; createdAt: string }
-export interface PushSettings { enabled: boolean; recipient: string; baseUrl: string; waiting: boolean; failure: boolean; notice: boolean; scheduled: boolean }
-export interface PushRecord { key: string; at: string; kind: string; title: string; result: 'queued' | 'sent' | 'failed' | 'dropped'; reason: string | null }
-export interface PushStatus { cli: boolean; botReady: boolean; recipient: string; reason: string | null; records: PushRecord[]; dropped: number }
+export interface PushQuietHours {
+  enabled: boolean;
+  start: string;
+  end: string;
+  timeZone?: string;
+  allowP0?: boolean;
+}
+export interface PushSettings {
+  enabled: boolean;
+  recipient: string;
+  baseUrl: string;
+  waiting: boolean;
+  failure: boolean;
+  notice: boolean;
+  scheduled: boolean;
+  quietHours?: PushQuietHours;
+}
+export interface PushHeldRecord {
+  key: string;
+  at: string;
+  kind: string;
+  threadId?: string | null;
+  title: string;
+  reason?: string | null;
+  summary?: string | null;
+}
+export interface PushRecord { key: string; at: string; kind: string; title: string; result: 'queued' | 'sent' | 'failed' | 'dropped' | 'held'; reason: string | null }
+export interface PushStatus {
+  cli: boolean;
+  botReady: boolean;
+  recipient: string;
+  reason: string | null;
+  records: PushRecord[];
+  dropped: number;
+  held?: PushHeldRecord[];
+  heldCount?: number;
+}
 export interface FeishuSettings { enabled: boolean; agent: string; cwd: string; owner: string; echoWeb: boolean }
 export type FeishuRealtime = 'off' | 'connecting' | 'live' | 'console-off' | 'busy-elsewhere' | 'unavailable' | 'error';
 export interface FeishuRecord { key: string; at: string; direction: 'in' | 'out'; threadId: string | null; title: string; result: 'received' | 'sent' | 'failed' | 'dropped'; reason: string | null }
