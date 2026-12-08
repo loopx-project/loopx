@@ -585,7 +585,13 @@ def capture_context_projection(
     }
 
 
-def capture_context_recovery(value: PayloadView, *, runtime_root: Path, index_and_select: bool = True) -> Payload:
+def capture_context_recovery(
+    value: PayloadView,
+    *,
+    runtime_root: Path,
+    index_and_select: bool = True,
+    before_allocate: Callable[[Path, Path, PayloadView], None] | None = None,
+) -> Payload:
     """Publish exact write-time facts through the existing generic file reader.
 
     This does not present a delta, advance a native baseline or rerun admission.
@@ -609,6 +615,11 @@ def capture_context_recovery(value: PayloadView, *, runtime_root: Path, index_an
                 raise ValueError("machine context transport requires a private physical directory owned by this user") from error
         else:
             protect_private_path(root, directory=True)
+        if before_allocate is not None:
+            try:
+                before_allocate(root, runtime_root, value)
+            except Exception:  # noqa: BLE001 - best-effort pre-allocation pruning is non-blocking.
+                pass
         directory = Path(tempfile.mkdtemp(prefix="recovery-", dir=root))
         protect_private_path(directory, directory=True)
         reference = capture_context_projection(value, directory=directory, filename="required-context.json")

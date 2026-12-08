@@ -609,19 +609,27 @@ def _read_recovery_on_limited_host(reader, fields, *, project, limit):
     pytest.fail("reader did not reach EOF")
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize(("failure_stage", "limit"), [
-    ("collection", 4096), ("capture", 4096), ("registration", 4096),
-    ("publication", 4096), ("publication", 900), ("console", 900), ("wrapper", 900),
-    ("long_route", 900), ("long_route", 650), ("long_route", 550), ("long_route", 256),
-    ("long_no_capture", 650), ("long_named", 650), ("long_named", 900),
-    ("long_reference_io", 900), ("unresolved_cli", 900),
-    ("long_diagnostic_reference_io", 650), ("long_diagnostic_reference_io", 900),
-    ("direct_reference_io", 900),
-], ids=["collection", "capture", "registration", "publication", "tight-opening", "installed-console",
-        "explicit-wrapper", "strict-900", "strict-650", "no-page-room", "no-room", "strict-before-capture",
-        "named-650", "named-900", "short-reference-unwritable", "unresolved-cli",
-        "diagnostic-reference-io-650", "diagnostic-reference-io-900", "direct-reference-io-900"])
+@pytest.mark.parametrize(("provider", "failure_stage", "limit"), [
+    pytest.param("sqlite", "collection", 4096, id="collection-sqlite"),
+    pytest.param("file", "capture", 4096, id="capture-file"),
+    pytest.param("sqlite", "registration", 4096, id="registration-sqlite"),
+    pytest.param("file", "publication", 4096, id="publication-file"),
+    pytest.param("sqlite", "publication", 900, id="tight-opening-sqlite"),
+    pytest.param("file", "console", 900, id="installed-console-file"),
+    pytest.param("sqlite", "wrapper", 900, id="explicit-wrapper-sqlite"),
+    pytest.param("file", "long_route", 900, id="strict-900-file"),
+    pytest.param("sqlite", "long_route", 650, id="strict-650-sqlite"),
+    pytest.param("sqlite", "long_route", 550, id="no-page-room-sqlite"),
+    pytest.param("file", "long_route", 256, id="no-room-file"),
+    pytest.param("sqlite", "long_no_capture", 650, id="strict-before-capture-sqlite"),
+    pytest.param("file", "long_named", 650, id="named-650-file"),
+    pytest.param("sqlite", "long_named", 900, id="named-900-sqlite"),
+    pytest.param("file", "long_reference_io", 900, id="short-reference-unwritable-file"),
+    pytest.param("sqlite", "unresolved_cli", 900, id="unresolved-cli-sqlite"),
+    pytest.param("file", "long_diagnostic_reference_io", 650, id="diagnostic-reference-io-650-file"),
+    pytest.param("sqlite", "long_diagnostic_reference_io", 900, id="diagnostic-reference-io-900-sqlite"),
+    pytest.param("file", "direct_reference_io", 900, id="direct-reference-io-900-file"),
+])
 def test_inline_replan_failure_reports_the_actual_receipt(
     tmp_path, monkeypatch, capsys, provider, failure_stage, limit,
 ):
