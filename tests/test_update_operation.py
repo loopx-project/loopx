@@ -318,3 +318,136 @@ def test_windows_console_guard_runs_in_original_process_before_detaching(tmp_pat
         output_format=lambda _: "json")
     assert code == 1
     assert values[0]["error"] == "original_console_refusal"
+
+
+def test_non_tty_human_progress_is_throttled_deduplicated_and_readable():
+    import io
+    from loopx.cli_commands.support_control_update_progress import ProgressEmitter
+
+    clock = [0.0]
+    stream = io.StringIO()
+    emitter = ProgressEmitter(json_output=False, stream=stream, is_tty=False, monotonic=lambda: clock[0])
+    target = {"channel": "main", "revision": "f1b90897504c6f07f885a425aa99b4bd0d272c63", "version": "2.4.2", "distribution": "runtime"}
+    total = 20 * 1024 * 1024
+
+    emitter.emit({"operation_id": "8c7c53e1" + "0" * 24, "stage": "resolve", "status": "running", "elapsed_seconds": 0.1, "stalled": False})
+    clock[0] = 1.0
+    emitter.emit({"operation_id": "8c7c53e1" + "0" * 24, "stage": "target", "status": "running", "target": target, "elapsed_seconds": 1.0, "stalled": False})
+    # Frequent download updates (1s apart) + duplicate unchanged byte tick should collapse into milestones / 10s cadence.
+    for sec, mib in [(2.0, 1), (3.0, 2), (4.0, 2), (5.0, 3), (6.0, 4), (7.0, 5), (17.0, 6), (20.0, 20)]:
+        clock[0] = sec
+        emitter.emit({
+            "operation_id": "8c7c53e1" + "0" * 24, "stage": "download", "status": "running",
+            "target": target, "received": mib * 1024 * 1024, "total": total,
+            "bytes_per_second": 512 * 1024, "elapsed_seconds": sec, "stalled": False,
+        })
+    # Silent stage heartbeats every 5s: emit once on enter, once on stalled flip, then calm 30s cadence.
+    clock[0] = 21.0
+    emitter.emit({"operation_id": "8c7c53e1" + "0" * 24, "stage": "copy", "status": "running", "elapsed_seconds": 21.0, "stalled": False})
+    clock[0] = 26.0
+    emitter.emit({"operation_id": "8c7c53e1" + "0" * 24, "stage": "copy", "status": "running", "elapsed_seconds": 26.0, "stalled": False})
+    clock[0] = 31.0
+    emitter.emit({"operation_id": "8c7c53e1" + "0" * 24, "stage": "copy", "status": "running", "elapsed_seconds": 31.0, "stalled": True})
+    clock[0] = 36.0
+    emitter.emit({"operation_id": "8c7c53e1" + "0" * 24, "stage": "copy", "status": "running", "elapsed_seconds": 36.0, "stalled": True})
+    clock[0] = 62.0
+    emitter.emit({"operation_id": "8c7c53e1" + "0" * 24, "stage": "copy", "status": "running", "elapsed_seconds": 62.0, "stalled": True})
+    clock[0] = 65.0
+    emitter.finish({"operation_id": "8c7c53e1" + "0" * 24, "stage": "copy", "status": "succeeded", "elapsed_seconds": 65.0, "stalled": False})
+
+    lines = stream.getvalue().splitlines()
+    assert lines[0] == "loopx update [8c7c53e1]"
+    assert any("Resolving update source" in line for line in lines)
+    assert any("Target loopx 2.4.2 (main @ f1b9089)" in line for line in lines)
+    download_lines = [line for line in lines if "Downloading" in line]
+    # 1 MiB (enter), 4 MiB (20% milestone), 6 MiB (>=10s elapsed), 20 MiB (100% complete)
+    assert len(download_lines) == 4, download_lines
+    assert all("MiB" in line and "bytes" not in line for line in download_lines)
+    assert any("100%" in line for line in download_lines)
+    copy_lines = [line for line in lines if "Installing release snapshot" in line]
+    # enter (21s), stalled flip (31s), calm 30s heartbeat (62s); 26s and 36s suppressed
+    assert len(copy_lines) == 3, copy_lines
+    assert "no new progress for >=10s" in copy_lines[1]
+    assert "Done succeeded (1m 05s)" in lines[-1]
+
+
+def test_tty_human_progress_uses_inplace_bar_and_seals_on_stage_change():
+    import io
+    from loopx.cli_commands.support_control_update_progress import ProgressEmitter
+
+    clock = [0.0]
+    stream = io.StringIO()
+    emitter = ProgressEmitter(json_output=False, stream=stream, is_tty=True, monotonic=lambda: clock[0])
+    total = 10 * 1024 * 1024
+
+    emitter.emit({"operation_id": "abcd1234" + "0" * 24, "stage": "download", "status": "running",
+                  "received": 2 * 1024 * 1024, "total": total, "bytes_per_second": 1024 * 1024, "elapsed_seconds": 2.0})
+    clock[0] = 0.1
+    emitter.emit({"operation_id": "abcd1234" + "0" * 24, "stage": "download", "status": "running",
+                  "received": 3 * 1024 * 1024, "total": total, "bytes_per_second": 1024 * 1024, "elapsed_seconds": 2.1})
+    clock[0] = 0.5
+    emitter.emit({"operation_id": "abcd1234" + "0" * 24, "stage": "download", "status": "running",
+                  "received": 5 * 1024 * 1024, "total": total, "bytes_per_second": 1024 * 1024, "elapsed_seconds": 2.5})
+    clock[0] = 1.0
+    emitter.emit({"operation_id": "abcd1234" + "0" * 24, "stage": "verify", "status": "running", "elapsed_seconds": 3.0})
+    emitter.finish({"operation_id": "abcd1234" + "0" * 24, "stage": "verify", "status": "succeeded", "elapsed_seconds": 4.0})
+
+    raw = stream.getvalue()
+    assert "\r\x1b[K" in raw
+    assert "50%" in raw and "[" in raw and "1.0 MiB/s" in raw
+    assert "30%" not in raw  # suppressed by 0.25s TTY refresh rate limit
+    assert raw.endswith("\n")
+    assert "Done succeeded (4.0s)" in raw
+
+
+def test_json_progress_stream_throttles_and_omits_repeated_static_bloat():
+    import io
+    from loopx.cli_commands.support_control_update_progress import ProgressEmitter
+
+    clock = [0.0]
+    stream = io.StringIO()
+    emitter = ProgressEmitter(json_output=True, stream=stream, monotonic=lambda: clock[0])
+    target = {"channel": "main", "revision": "f1b90897504c6f07f885a425aa99b4bd0d272c63", "version": "2.4.2"}
+    durations = {"resolve": 0.1, "download": 5.0}
+    total = 10 * 1024 * 1024
+
+    emitter.emit({"operation_id": "1" * 32, "stage": "target", "status": "running", "target": target,
+                  "elapsed_seconds": 0.5, "last_progress_at": 100.0, "updated_at": 100.5, "stalled": False, "stage_durations": durations})
+    # Rapid 1s ticks + 0.4s unchanged-byte duplicate should be throttled.
+    for sec, mib in [(1.0, 1), (1.4, 1), (2.0, 1), (3.0, 2), (6.5, 3), (7.0, 10)]:
+        clock[0] = sec
+        emitter.emit({
+            "operation_id": "1" * 32, "stage": "download", "status": "running", "target": target,
+            "received": mib * 1024 * 1024, "total": total, "bytes_per_second": 200_000,
+            "elapsed_seconds": sec, "last_progress_at": 100.0 + sec, "updated_at": 100.0 + sec,
+            "stalled": False, "stage_durations": durations,
+        })
+    clock[0] = 8.0
+    emitter.finish({
+        "operation_id": "1" * 32, "stage": "download", "status": "succeeded", "target": target,
+        "elapsed_seconds": 8.0, "last_progress_at": 108.0, "updated_at": 108.0,
+        "stalled": False, "stage_durations": durations,
+    })
+
+    events = [json.loads(line) for line in stream.getvalue().splitlines()]
+    # target (0s), download 10% (1s), download 20% milestone (3s), download 100% (7s), succeeded (8s)
+    # Note: 1.4s duplicate, 2.0s unchanged, and 6.5s (3.5s after 3s, same 20% bucket) are all suppressed.
+    assert len(events) == 5, events
+    assert events[0]["target"] == target
+    assert all("target" not in event for event in events[1:])
+    assert all("stage_durations" not in event for event in events[:-1])
+    assert events[-1]["stage_durations"] == durations
+    assert events[1]["percent"] == 10.0 and events[3]["percent"] == 100.0
+
+
+def test_detached_background_update_has_no_null_operation_stderr_spam(tmp_path):
+    own_root = Path(operations.__file__).resolve().parents[2]
+    env = dict(os.environ, LOOPX_UPDATE_STATE_DIR=str(tmp_path / "state"),
+        LOOPX_BIN_DIR=str(tmp_path / "bin"), LOOPX_USAGE_PING="0",
+        PATH=str(own_root / "scripts") + os.pathsep + os.environ.get("PATH", ""))
+    env.pop("LOOPX_RELEASE_ROOT", None)
+    command = [sys.executable, "-m", "loopx.cli", "--registry", str(tmp_path / "registry.json"),
+        "--format", "json", "update", "apply", "--background", "--source", "--ref", "main"]
+    started = subprocess.run(command, env=env, text=True, capture_output=True, timeout=30, check=True)
+    assert started.stderr == ""
+    assert len(json.loads(started.stdout)["operation_id"]) == 32
