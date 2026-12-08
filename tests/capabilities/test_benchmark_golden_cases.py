@@ -851,3 +851,48 @@ def test_dsh_redacted_observation_board_reproduces_catalog_pair_counts_and_roles
     cli_doc = json.loads(cli_res.stdout)
     assert cli_doc["total_board_runs"] == 37
     assert cli_doc["role_mismatches"] == []
+
+    # Recompute secondary metric deltas directly from comparison_anchor_run_id per treatment arm:
+    rows_by_id = {str(r["run_id"]): r for r in dsh_rows}
+    dispatch_ctx_savings: dict[str, list[float]] = {}
+    resamp_ctx_savings: dict[str, list[float]] = {}
+    tier3a_wall_deltas: dict[str, float] = {}
+    for row in dsh_rows:
+        if row["arm_role"] != "treatment":
+            continue
+        anchor = rows_by_id[str(row["comparison_anchor_run_id"])]
+        arm = str(row["arm_id"])
+        cid = str(row["case_id"])
+        row_metrics = cast(dict[str, dict[str, Any]], row["metrics"])
+        anc_metrics = cast(dict[str, dict[str, Any]], anchor["metrics"])
+        if cid == "dispatch_routing_plateau_and_yardstick_5todo":
+            assert arm in {"hwm_fold", "hwm_fold_h2"}
+            base_ctx = float(anc_metrics["peak_context_tokens"]["value"])
+            treat_ctx = float(row_metrics["peak_context_tokens"]["value"])
+            dispatch_ctx_savings.setdefault(arm, []).append(
+                round((base_ctx - treat_ctx) / base_ctx * 100.0, 2)
+            )
+        elif cid == "image_resampler_kernel_speedup_5todo":
+            base_ctx = float(anc_metrics["peak_context_tokens"]["value"])
+            treat_ctx = float(row_metrics["peak_context_tokens"]["value"])
+            resamp_ctx_savings.setdefault(arm, []).append(
+                round((base_ctx - treat_ctx) / base_ctx * 100.0, 2)
+            )
+        elif cid == "tier3a_4todo_python_fix_and_e2e":
+            base_sec = float(anc_metrics["wall_clock_sec"]["value"])
+            treat_sec = float(row_metrics["wall_clock_sec"]["value"])
+            tier3a_wall_deltas[arm] = round((treat_sec - base_sec) / base_sec * 100.0, 2)
+
+    assert min(dispatch_ctx_savings["hwm_fold"]) == 13.23
+    assert max(dispatch_ctx_savings["hwm_fold"]) == 25.35
+    assert min(dispatch_ctx_savings["hwm_fold_h2"]) == 40.85
+    assert max(dispatch_ctx_savings["hwm_fold_h2"]) == 50.97
+    assert min(resamp_ctx_savings["hwm_fold"]) == 38.37
+    assert max(resamp_ctx_savings["hwm_fold"]) == 41.00
+    assert min(resamp_ctx_savings["hwm_fold_h2"]) == 43.80
+    assert max(resamp_ctx_savings["hwm_fold_h2"]) == 45.45
+    assert tier3a_wall_deltas == {
+        "hwm_fold": 1.07,
+        "hwm_fold_h2": 1.55,
+        "hwm_fold_late_maint": 24.00,
+    }

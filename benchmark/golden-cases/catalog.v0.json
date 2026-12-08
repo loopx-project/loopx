@@ -64,8 +64,8 @@
         "run_count": 11,
         "matched_pair_count": 7,
         "observed_outcome_pattern": "positive_lift",
-        "summary": "Pre-board 2026-12-07..08 same-model 2x2 waves (11 countable runs, 7 matched pairs: 7 improved / 0 flat / 0 regressed on primary heldout_score, 71.18 to 74.50 pts) ranked High-Watermark Fold + 5-Stage H2 above KeepRaw while cutting secondary peak context by 13% to 51%.",
-        "limitations": "Exploratory pre-board calibration (raw trajectories remain local/unarchived); secondary guardrail showed KeepRaw + 5-Stage H2 without folding hit an OOD batch-latency SLA cliff when local proxy checks omitted batch runtime penalties.",
+        "summary": "Pre-board 2026-12-07..08 same-model waves (11 countable runs, 7 matched pairs: 7 improved / 0 flat / 0 regressed on primary heldout_score, 71.18 to 74.50 pts): 4 hwm_fold_h2 pairs reached 73.85..74.50 pts with 40.85%..50.97% secondary peak_context_tokens savings, while 3 hwm_fold pairs reached 72.40..72.95 pts with 13.23%..25.35% savings.",
+        "limitations": "Exploratory pre-board calibration (raw trajectories remain local/unarchived). A separate unrecorded diagnostic observation (not present in dsh-multi-todo-observations-202612.board.json, which contains no keep_raw_h2 row or OOD latency metric) noted an OOD batch-latency cliff when running unfolded 5-Stage H2 without batch runtime proxy penalties.",
         "evidence_refs": [
           "doc:benchmark/golden-cases/dsh-multi-todo-observations-202612.md",
           "board:benchmark/golden-cases/dsh-multi-todo-observations-202612.board.json",
@@ -132,7 +132,7 @@
         "run_count": 13,
         "matched_pair_count": 9,
         "observed_outcome_pattern": "mixed_or_neutral",
-        "summary": "Pre-board 2026-12-07..08 same-model waves (13 countable runs, 9 matched pairs: 6 improved / 0 flat / 3 regressed on primary heldout_score, 3.92x to 8.39x vs 4.38x baseline) span 3 fixed-threshold regressions and 6 MAD-calibrated 5-Stage H2 + Fold improvements (-44.6% secondary peak context).",
+        "summary": "Pre-board 2026-12-07..08 same-model waves (13 countable runs, 9 matched pairs: 6 improved / 0 flat / 3 regressed on primary heldout_score, 3.92x to 8.39x vs 4.36x..4.41x anchors) span 3 fixed-threshold regressions and 6 MAD-calibrated improvements (3 hwm_fold pairs at 5.84x..6.12x with 38.37%..41.00% peak_context_tokens savings; 3 hwm_fold_h2 pairs at 7.92x..8.39x with 43.80%..45.45% savings).",
         "limitations": "Exploratory pre-board calibration (raw trajectories remain local/unarchived); retained as a regression_sentinel so any future loss of scale-free noise calibration or stdlib-only probe parity surfaces immediately.",
         "evidence_refs": [
           "doc:benchmark/golden-cases/dsh-multi-todo-observations-202612.md",
