@@ -38,14 +38,24 @@ def assert_help_surfaces() -> None:
     assert_contains(todo_help.stdout, "archive-completed", "todo help")
     assert_contains(todo_help.stdout, "--self-merged", "todo help")
     assert_contains(todo_help.stdout, "--next-agent-todo", "todo help")
+    assert_contains(
+        todo_help.stdout,
+        "The options below are the union for every todo command",
+        "todo help",
+    )
 
     complete_help = run_cli("todo", "complete", "--help")
     assert complete_help.returncode == 0, complete_help.stderr
     assert_contains(
         complete_help.stdout,
-        "The options below are the union for every todo command",
+        "Options for this action",
         "todo complete help",
     )
+    assert "todo complete" in complete_help.stdout.splitlines()[0]
+    assert not any(
+        line.strip().startswith("--cadence ")
+        for line in complete_help.stdout.splitlines()
+    ), "todo complete help includes monitor-only option declarations"
     assert_contains(
         complete_help.stdout,
         "lifecycle actor; registered multi-agent goals require",

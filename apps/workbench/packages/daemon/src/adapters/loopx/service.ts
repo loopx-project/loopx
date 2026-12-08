@@ -13,7 +13,7 @@ import { goalContextBlock } from './context.js';
 import { applyProposal, boundedVisibleText, CoreError, coreJson, goalLocale, grantedWorkspaces, loadProposal, previewGoalCreate, registeredGoalRoot, workspaceRef, type GoalDraft } from './core.js';
 import { coreUrl } from './proxy.js';
 import { cliFromEnv, ControllerProfileContextConflict, GoalStateCache, GoalStatusUnavailable, previewControllerProfile, readControllerLaunch, readControllerTurn, readGoalState, startControllerRole, submitControllerInput, type ControllerProfileInput, type ControllerTurnSubject, type GoalState, type LoopxCli } from './status.js';
-import type { LoopxLookup, SessionLoopx } from '../../session-enrich.js';
+import { isSessionLoopxCleared, type LoopxLookup, type SessionLoopx } from '../../session-enrich.js';
 
 export interface LoopxDeps {
   dataDir: string;
@@ -194,6 +194,15 @@ export class LoopxService implements LoopxHooks {
     if (!manager) return;
     const titles = new Map<string, string>();
     for (const s of sessions) if (s.loopx && !s.loopx.missing) titles.set(s.loopx.goalId, s.loopx.goalTitle);
+    // A failed or partial scan says nothing about a previously bound session.
+    for (const session of sessions) {
+      if (session.loopx || !isSessionLoopxCleared(session)) continue;
+      const thread = manager.threadOfSession(session.agent, session.sessionId);
+      if (thread && this.bindings.get(thread.id)?.basis === 'content') {
+        this.bindings.delete(thread.id);
+        manager.announceLoopx(thread.id);
+      }
+    }
     // Bindings made here or earlier follow the core: a renamed Goal is renamed, a deleted one is marked.
     for (const [threadId, binding] of this.bindings.entries()) {
       const found = await this.lookup().goal(binding.goalId);

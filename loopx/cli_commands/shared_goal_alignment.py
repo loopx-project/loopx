@@ -9,14 +9,98 @@ drift, and conflict facts using typed source data only.
 from __future__ import annotations
 
 import argparse
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
+from typing import Any
 
-from ..control_plane.goals.shared_goal_alignment import (
-    project_shared_goal_alignment,
+from ..control_plane.coordination.local_authority import (
+    CanonicalAuthorityRequired,
+    LocalCoordinationAuthorityUnavailable,
 )
-from ..control_plane.coordination.local_authority import CanonicalAuthorityRequired
+from ..control_plane.effect_runtime import EffectRuntimeRejected, effect_runtime_result
+from ..control_plane.goals.goal_frontier import (
+    autonomous_replan_is_required,
+    select_autonomous_replan_obligation,
+)
+from ..control_plane.todos.contract import normalize_todo_claimed_by
 from ..control_plane.todos.path_resolution import resolve_todo_state_path
+
+
+def call_shared_goal_governance(
+    method: str,
+    params: dict[str, Any],
+    *,
+    goal_id: str,
+    result_key: str,
+) -> Any:
+    try:
+        result = effect_runtime_result(method, params)
+    except EffectRuntimeRejected as exc:
+        raise ValueError(str(exc)) from None
+    if not isinstance(result, Mapping):
+        raise RuntimeError(f"TypeScript {method} returned an invalid payload")
+    if result.get("ok") is False:
+        reason_code = str(result.get("reason_code") or "")
+        if reason_code == "canonical_authority_required":
+            raise CanonicalAuthorityRequired(
+                goal_id=goal_id, operation="todo_read", payload=dict(result),
+            )
+        raise LocalCoordinationAuthorityUnavailable(
+            str(
+                result.get("error")
+                or result.get("reason")
+                or "canonical Todo authority is unavailable"
+            ),
+            code=reason_code or "local_authority_todo_list_unavailable",
+            payload=dict(result),
+        )
+    if result_key not in result:
+        raise RuntimeError(f"TypeScript {method} omitted {result_key}")
+    return result[result_key]
+
+
+def project_shared_goal_alignment(
+    *,
+    goal_id: str,
+    agent_id: str | None,
+    project: Path,
+    registry_path: Path | None = None,
+    runtime_root: Path | None = None,
+    status_item: Mapping[str, Any] | None = None,
+    project_asset: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Read-only Stage 1 alignment executed in-process in TypeScript."""
+    normalized_goal_id = str(goal_id or "").strip()
+    if not normalized_goal_id:
+        raise ValueError("goal_id must be a non-empty registered goal id")
+    normalized_agent_id = normalize_todo_claimed_by(agent_id)
+    if not normalized_agent_id:
+        raise ValueError("agent_id must be a public-safe agent id")
+    replan_obligation = select_autonomous_replan_obligation(
+        dict(status_item) if isinstance(status_item, Mapping) else {},
+        dict(project_asset) if isinstance(project_asset, Mapping) else None,
+        agent_id=normalized_agent_id,
+    )
+    payload: dict[str, Any] = {
+        "goal_id": normalized_goal_id,
+        "agent_id": normalized_agent_id,
+        "project": str(project),
+        "open_lane_replan_obligation_required": autonomous_replan_is_required(
+            replan_obligation
+        ),
+    }
+    if registry_path is not None:
+        payload["registry_path"] = str(registry_path)
+    if runtime_root is not None:
+        payload["runtime_root"] = str(runtime_root)
+    return dict(
+        call_shared_goal_governance(
+            "goal.shared_goal_alignment.read",
+            payload,
+            goal_id=normalized_goal_id,
+            result_key="projection",
+        )
+    )
 
 PrintPayload = Callable[
     [dict[str, object], str, Callable[[dict[str, object]], str]],

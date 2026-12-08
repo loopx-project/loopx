@@ -32,6 +32,10 @@ from .request_action import (
     request_entry_for_intent,
     settle_periodic_report_request,
 )
+from .goal_configuration import (
+    managed_session_report_destination,
+    uses_default_review_destination,
+)
 from .machine_defaults import build_periodic_report_delivery_authority
 from .runtime_hooks import (
     CAPABILITY_ID as CAPABILITY_ID,
@@ -210,7 +214,7 @@ def _load_consumption_receipt(
         not isinstance(receipt, Mapping)
         or receipt.get("schema_version") != CONSUMPTION_RECEIPT_SCHEMA
         or receipt.get("intent_digest") != intent_digest
-        or receipt.get("status") not in {"approval_pending", "delivery_ready"}
+        or receipt.get("status") not in {"approval_pending", "delivery_ready", "review_delivered"}
     ):
         return None
     return receipt
@@ -313,6 +317,15 @@ def pending_periodic_report_intents(
 
     if not REPORT_IDENTITY_PATTERN.fullmatch(goal_id) or not REPORT_IDENTITY_PATTERN.fullmatch(agent_id):
         return []
+    subscription = _active_delivery_subscription(
+        registry_path=registry_path, runtime_root=runtime_root, goal_id=goal_id,
+    )
+    if subscription is not None and uses_default_review_destination(subscription):
+        # This Goal explicitly enrolled a calendar. Other report triggers
+        # retain their old destinations and cannot consume this authority.
+        cadence = _pending_goal_cadence(registry_path=registry_path, runtime_root=runtime_root,
+            goal_id=goal_id, agent_id=agent_id, subscription=subscription)
+        return [cadence] if cadence is not None else []
     pending: list[dict[str, Any]] = []
     for intent in periodic_report_request_intents(
         runtime_root=runtime_root,
@@ -368,31 +381,42 @@ def pending_periodic_report_intents(
             if actionable:
                 pending.append(sidecar_intent)
     # Explicit requests and validated stage reports precede automatic calendars.
-    subscription = _active_delivery_subscription(registry_path=registry_path,
-        runtime_root=runtime_root, goal_id=goal_id)
-    cadence = None
-    if subscription and subscription.get("schedule") is not None:
-        try:
-            cadence = read_cadence_journal(runtime_root=runtime_root, goal_id=goal_id)
-        except (OSError, ValueError):
-            if not pending:
-                raise
-            # Turn-start still reports the failure; other valid work can run.
-    if cadence is not None and cadence["publication"] is None and cadence["window"]["agent_id"] == agent_id:
-        if subscription and subscription.get("schedule") is not None and (
-            subscription["effective_revision"] == cadence["window"]["subscription_revision"]
-        ):
-            intent = cadence_intent(cadence["window"])
-            actionable, _revision = _next_attempt_revision(registry_path=registry_path,
-                runtime_root=runtime_root, goal_id=goal_id, agent_id=agent_id, intent=intent)
-            # A delivery-ready window already has a delivery Todo. Do not
-            # regenerate it or project a consume command that masks that Todo.
-            if actionable:
-                pending.append(intent)
+    try:
+        cadence = _pending_goal_cadence(registry_path=registry_path, runtime_root=runtime_root,
+            goal_id=goal_id, agent_id=agent_id, subscription=subscription)
+    except (OSError, ValueError):
+        if not pending:
+            raise
+        # Turn-start still reports the failure; other valid work can run.
+        cadence = None
+    if cadence is not None:
+        pending.append(cadence)
     deduplicated: dict[str, dict[str, Any]] = {}
     for intent in pending:
         deduplicated.setdefault(str(intent.get("idempotency_key") or ""), intent)
     return list(deduplicated.values())
+
+
+def _pending_goal_cadence(
+    *, registry_path: Path, runtime_root: Path, goal_id: str, agent_id: str,
+    subscription: Mapping[str, Any] | None,
+) -> dict[str, Any] | None:
+    if not subscription or subscription.get("schedule") is None:
+        return None
+    journal = read_cadence_journal(runtime_root=runtime_root, goal_id=goal_id)
+    if (
+        journal is None
+        or journal["publication"] is not None
+        or journal["window"]["agent_id"] != agent_id
+        or subscription["effective_revision"] != journal["window"]["subscription_revision"]
+    ):
+        return None
+    intent = cadence_intent(journal["window"])
+    actionable, _ = _next_attempt_revision(
+        registry_path=registry_path, runtime_root=runtime_root,
+        goal_id=goal_id, agent_id=agent_id, intent=intent,
+    )
+    return intent if actionable else None
 
 
 def _progress_facts(
@@ -925,10 +949,11 @@ def _build_authored_source(
 def consume_pending_periodic_report_intent(
     *, registry_path: Path, runtime_root: Path, goal_id: str, agent_id: str,
     execute: bool, provider_request_ports: PeriodicReportRequestPorts | None = None,
+    chat_url: str | None = None,
 ) -> dict[str, Any]:
     kwargs = dict(registry_path=registry_path, runtime_root=runtime_root,
                   goal_id=goal_id, agent_id=agent_id, execute=execute,
-                  provider_request_ports=provider_request_ports)
+                  provider_request_ports=provider_request_ports, chat_url=chat_url)
     # Leave effect-free/empty reads unchanged. Re-read under the same lock as
     # calendar admission before any preparation, generation, or Todo write.
     if not execute:
@@ -953,6 +978,7 @@ def _consume_pending_periodic_report_intent(
     agent_id: str,
     execute: bool,
     provider_request_ports: PeriodicReportRequestPorts | None = None,
+    chat_url: str | None = None,
 ) -> dict[str, Any]:
     intents = pending_periodic_report_intents(
         registry_path=registry_path,
@@ -979,7 +1005,6 @@ def _consume_pending_periodic_report_intent(
             "status": "subscription_disabled",
             "external_writes_performed": False,
         }
-    from .goal_configuration import managed_session_report_destination
     if subscription.get("profile_preset") == "portfolio-progress" or managed_session_report_destination(subscription) is not None:
         # A CLI caller cannot manufacture the original conversation's reader
         # or private destination. Its host supplies those under the live grant.
@@ -1002,6 +1027,9 @@ def _consume_pending_periodic_report_intent(
     )
     stage = payload.get("stage_completion")
     cadence_window = payload.get("cadence_window")
+    steward_review = uses_default_review_destination(subscription)
+    if steward_review and not isinstance(cadence_window, dict):
+        raise ValueError("Default Steward delivery only accepts the Goal's calendar window")
     completed_at = str(
         report_request.get("requested_at")
         if isinstance(report_request, Mapping)
@@ -1110,20 +1138,21 @@ def _consume_pending_periodic_report_intent(
         intent_digest=intent_digest,
         goal_id=goal_id,
         agent_id=agent_id,
-    ) or _build_editorial_request(
-        intent=intent,
-        runtime_root=runtime_root,
-        goal_id=goal_id,
-        agent_id=agent_id,
-        completed_at=completed_at,
-        facts=facts,
-        incremental_baseline=(
-            project_progress.get("incremental_baseline")
-            if isinstance(project_progress, Mapping)
-            and isinstance(project_progress.get("incremental_baseline"), Mapping)
-            else None
-        ),
     )
+    if editorial_request is None:
+        baseline = project_progress.get("incremental_baseline") if isinstance(project_progress, Mapping) else None
+        if steward_review:
+            from .incremental import periodic_report_incremental_baseline, read_periodic_report_publication_cursor
+
+            cursor = read_periodic_report_publication_cursor(runtime_root=runtime_root, goal_id=goal_id, agent_id=agent_id)
+            baseline = periodic_report_incremental_baseline(cursor) if cursor else None
+        editorial_request = _build_editorial_request(
+            intent=intent, runtime_root=runtime_root, goal_id=goal_id, agent_id=agent_id,
+            completed_at=completed_at, facts=facts,
+            incremental_baseline=baseline if isinstance(baseline, Mapping) else None,
+        )
+    if steward_review:
+        facts = editorial_request["facts"]
     if not response_path.is_file():
         editorial_result = {
             "ok": True,
@@ -1181,7 +1210,7 @@ def _consume_pending_periodic_report_intent(
         document=document, artifacts=[markdown, html]
     )
     generation = bundle["generation_receipt"]
-    delivery_authority = build_periodic_report_delivery_authority(subscription)
+    delivery_authority = None if steward_review else build_periodic_report_delivery_authority(subscription)
     result: dict[str, Any] = {
         "ok": True,
         "schema_version": CONSUMPTION_RECEIPT_SCHEMA,
@@ -1203,8 +1232,8 @@ def _consume_pending_periodic_report_intent(
             "evidence_lineage_validated": True,
             "external_writes_performed": False,
         },
-        "external_delivery_authorized": True,
-        "delivery_authority": delivery_authority,
+        "external_delivery_authorized": not steward_review,
+        **({"delivery_authority": delivery_authority} if delivery_authority is not None else {}),
         "external_writes_performed": False,
     }
     if not execute:
@@ -1248,6 +1277,8 @@ def _consume_pending_periodic_report_intent(
         and isinstance(project_progress.get("incremental_baseline"), Mapping)
         else None
     )
+    if steward_review:
+        incremental_baseline = editorial_request.get("incremental_baseline")
     publication_candidate = build_periodic_report_publication_candidate(
         goal_id=goal_id,
         agent_id=agent_id,
@@ -1261,6 +1292,28 @@ def _consume_pending_periodic_report_intent(
         path=publication_candidate_path,
         candidate=publication_candidate,
     )
+    artifacts = {
+        "html_path": str(html_path),
+        "html_digest": html["content_digest"],
+        "markdown_path": str(markdown_path),
+        "markdown_digest": markdown["content_digest"],
+        "generation_bundle_path": str(generation_bundle_path),
+        "publication_candidate_path": str(publication_candidate_path),
+        "workspace_projection_path": str(workspace_projection_path),
+        "workspace_projection_sha256": workspace_projection["content_sha256"],
+    }
+    result.update({"artifacts": artifacts, "incremental_baseline": publication_candidate.get("incremental_baseline")})
+    if steward_review:
+        from .scheduled_review import publish_scheduled_review
+
+        delivery = publish_scheduled_review(registry_path=registry_path, runtime_root=runtime_root,
+            goal_id=goal_id, agent_id=agent_id, window=cadence_window, bundle=bundle,
+            publication_candidate=publication_candidate, chat_url=chat_url)
+        result.update(delivery)
+        if delivery["status"] == "review_delivered":
+            atomic_write_json(receipt_path, result)
+        return result
+
     from ...control_plane.todos.mutation_api import add_goal_todo
 
     delivery = add_goal_todo(
@@ -1295,17 +1348,6 @@ def _consume_pending_periodic_report_intent(
         **result,
         "status": "delivery_ready",
         "delivery_todo_id": delivery.get("todo_id"),
-        "artifacts": {
-            "html_path": str(html_path),
-            "html_digest": html["content_digest"],
-            "markdown_path": str(markdown_path),
-            "markdown_digest": markdown["content_digest"],
-            "generation_bundle_path": str(generation_bundle_path),
-            "publication_candidate_path": str(publication_candidate_path),
-            "workspace_projection_path": str(workspace_projection_path),
-            "workspace_projection_sha256": workspace_projection["content_sha256"],
-        },
-        "incremental_baseline": publication_candidate.get("incremental_baseline"),
     }
     atomic_write_json(receipt_path, durable)
     if request_entry is not None:
