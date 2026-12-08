@@ -349,8 +349,19 @@ def reconcile_steering_delivery(controller, session, receipt) -> dict[str, Any] 
     return turn
 
 
+def enqueue_report_feedback(controller: "ChatRuntimeController", *, session_id: str, binding_id: str,
+                            goal_id: str, client_turn_id: str, message: str) -> tuple[dict[str, Any], bool]:
+    """Admit report feedback through the currently selected private Steward."""
+    session = controller.store.load_session(session_id)
+    if session is None or session.get("status") == "closed" or not isinstance(session.get("steward_context"), dict):
+        raise ValueError("the report feedback conversation is unavailable")
+    return _enqueue_bound(controller, session, client_turn_id, message, None, "web",
+                          report_feedback=(goal_id, binding_id))
+
+
 def _enqueue_bound(controller: Any, session: dict[str, Any], client_turn_id: str, message: str,
-                   attachments: list[dict[str, Any]] | None, origin: str) -> tuple[dict[str, Any], bool]:
+                   attachments: list[dict[str, Any]] | None, origin: str, *,
+                   report_feedback: tuple[str, str] | None = None) -> tuple[dict[str, Any], bool]:
     contexts = controller.project_contexts
     bindings = contexts.conversation_bindings
     if bindings is None:
@@ -363,6 +374,12 @@ def _enqueue_bound(controller: Any, session: dict[str, Any], client_turn_id: str
         for key in ("project_context", "steward_context", "channel_id", "goal_id", "agent_id"):
             if fresh.get(key) != session.get(key):
                 raise ValueError("bound Session changed before input admission")
+        if report_feedback is not None:
+            goal_id, binding_id = report_feedback
+            context_scope = selected["context"]
+            if (saved.get("binding_id") != binding_id or bindings.read().get("app_steward_binding_id") != binding_id
+                    or context_scope.get("audience") != "bound_owner" or goal_id not in context_scope.get("goal_ids", [])):
+                raise ValueError("the report feedback authorization changed")
         context = contexts.runtime_context(fresh, selected)
         if fresh.get("project_context") is not None:
             project_context_policy.validate_project_executor_scope(str(fresh["agent_id"]),
