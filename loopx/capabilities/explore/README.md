@@ -1637,6 +1637,37 @@ id to the candidate history and preview again; recovery selects that latest
 record without rewriting its older evidence. Unrelated remote orphans retain
 their existing classification and status suffix.
 
+## 5-Stage Methodology & Meta-Decision Operators
+
+Explore exposes advisory, browser-safe TypeScript methodology operators over one
+5-stage kernel (`loopx/control_plane/capabilities/stage_methodology_operator.ts`;
+see [`stage_methodology_operator_catalog_v0`](../../../docs/reference/protocols/stage-methodology-operator-contract-v0.md)):
+
+- `loopx explore methodology-operators [--stage <stage>]`: inspect registered
+  operators (`work_yardstick`, `stride_review`, `scoped_yardstick_fidelity`,
+  `budgeted_continuation`, `counterfactual_continuation`,
+  `evolutionary_population`, `trajectory_plateau`, `checkpoint_ratchet`), their
+  quiet-turn policies, and non-escalation invariants.
+- `loopx explore yardstick-fidelity --goal-id <goal>`: multi-point Kendall
+  $\tau_b$ / Spearman $\rho$ rank concordance, top-$K$ `frontier_bias_cliff`
+  detection, and unconfirmed proxy-winner auditing.
+- `loopx explore plateau-gate --goal-id <goal> [--theoretical-bound <B>]`:
+  self-calibrating trajectory plateau, remaining-gap reduction, marginal
+  Token-ROI, and direction-normalized incumbent ratchet diagnostics without
+  hardcoded percentage floors.
+- `loopx explore checkpoint-ratchet --goal-id <goal> --profiles-json <profiles.json> --checkpoint-id <id> [--execute]`:
+  preview-by-default multi-file Git-tree incumbent checkpoint ratcheting,
+  bounded dead-end exclusion ledger updates, and counterfactual fork briefs
+  (consumed natively by `dsh-loopx-plugin` `todoUnitMetaDecision`).
+- `loopx explore evolutionary-plan --goal-id <goal>`: mechanism-island elitism,
+  orthogonal crossover pairs, bottleneck mutations, and Goodhart proxy quarantine.
+- `loopx explore budgeted-plan --document <plan.json>` and
+  `loopx explore counterfactual-eval --document <pairs.json>`: confirmation
+  back-scheduling ($p^*$) and same-checkpoint counterfactual attribution ($\tau_B$).
+
+All advisory planning outputs enforce `advisory_only: true` and
+`grants_execution_authority: false`.
+
 历史兼容：执行与测量的一致性约束限制新写入，不能阻断旧记录及其后续更正的读取。
 当前 finding 若有归因矛盾，会返回 `measurement_error` 并排除该数量比较；历史仍保留
 生产者的原始声明。正确更正可恢复当前比较，不能删改旧行。显式按顺序恢复归档前缀也

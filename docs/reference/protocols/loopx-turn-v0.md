@@ -530,6 +530,8 @@ selects an isolated source preview that starts with fresh sessions. Use
 `--codex-sandbox workspace-write`, a finite positive `--timeout-seconds`, and
 the existing independent validation command. The
 physical subdirectory must match the admitted Goal and Todo write scopes.
+The validation executable must resolve outside that subdirectory. Core checks
+the resolved executable again before postcondition validation.
 Both roles use that directory. The Controller receives the complete C1 input;
 the Worker receives the scoped instruction and returns findings and relative
 artifact references. The existing project permission profile limits both roles
@@ -544,7 +546,30 @@ observed for its Host attempt. `turn inspect-journal` projects the attempt and
 observed roles without session IDs. `codex_role_configuration` reports the
 effective host, execution mode, whether the pair started fresh or continued,
 and whether operator input was enabled at launch. Workbench reads the same
-configuration with the original Controller's native history. The CLI reads the most recent atomic checkpoint
+configuration with the original Controller's native history.
+A role dry run of `turn run-once` returns the same configuration as a
+prospective profile. In Workbench, open the Goal details of a writable Codex
+conversation and choose **Check Controller/Worker configuration**. Select a
+Todo with an independent validation executable declared by its owner. Enter the
+Worker subdirectory and a positive time limit, then check the configuration.
+The dry run verifies the same Goal, Todo, executable and write scope used at
+launch. It starts no session and changes no Goal, Turn journal or quota.
+Confirming starts the reviewed Turn. The original receipt appears at the top of
+the section and is read again when the section is reopened.
+
+| Operator choice | CLI equivalent |
+| --- | --- |
+| Todo and its declared validator | `--todo-id <todo-id> --validation-from-task` |
+| Worker directory and time limit | `--codex-controller-worker-preview <subdir> --timeout-seconds <seconds>` |
+| Turn-only retry with automatic context off | `--context-strategy-mode off` |
+| Confirm the reviewed launch | `--execute --expect-role-launch-fingerprint <value>` with the same `--turn-instance-id` |
+
+With an explicit instance and Todo validator, the dry run supplies
+`role_launch_fingerprint`. Confirm with those same inputs. Core rejects a
+changed review before Turn preparation. Workbench shows this refusal and allows a
+new check. For readback, use `turn inspect-journal
+--turn-instance-id <id>` with the original Goal and Agent. Existing CLI callers
+may still pass their own independent validator. The CLI reads the most recent atomic checkpoint
 while execution retains the mutation lock. `--watch` also emits changes to
 `codex_role_preview.native_calls` within a phase. Each role entry exposes
 the sequence of its latest recorded call and whether its result was observed.
@@ -595,12 +620,29 @@ input with the same operation ID and content returns its original receipt.
 `turn run-once --host codex-cli` 入口启动新的隔离会话，需要显式 workspace-write、
 有限正数超时和独立校验。共享子目录须与原准入 Goal 和 Todo 的写入范围一致。Controller 接收
 完整 C1 输入。Worker 接收有范围的指令，返回发现和工作区相对产物引用。
+校验程序的可执行文件须解析到该子目录之外。Core 在执行后置校验前重新核对该文件的解析结果。
 新的双角色预览与 CLI 或 Goal 配置的自动上下文策略互斥，CLI 在 Turn 启动钩子前拒绝。
 Goal 已配置自动策略时，可用 `--context-strategy-mode off` 启动双角色预览。
 原 Turn 日志保存 profile 和本次 Host 尝试观察到的原生会话。`turn inspect-journal` 可以
 读回尝试序号与角色，省略会话 ID。`codex_role_configuration` 展示实际宿主、执行模式、
 新建或沿用角色会话，以及启动时是否开启补充消息。Workbench 在原 Controller 的原生记录中
-读回同一配置。执行者持有修改锁期间，查看命令可读最近一次原子提交的
+读回同一配置。双角色 `turn run-once` 的只读预检以相同格式返回拟采用的配置。在 Workbench
+打开有写权限的 Codex 对话的目标详情，选择 **检查 Controller/Worker 配置**。选择由负责人声明了
+独立校验程序的待办，填写 Worker 子目录和正数执行上限，再检查配置。预检核对启动会使用的
+Goal、待办、独立校验程序和写入范围。检查不会启动会话、写入 Goal 或 Turn 日志，也不会扣额。
+确认后启动已检查的 Turn。原回执显示在该栏顶部，重新打开时会再次读取。
+
+| 操作项 | CLI 对应参数 |
+| --- | --- |
+| 待办及其声明的校验程序 | `--todo-id <todo-id> --validation-from-task` |
+| Worker 目录与执行上限 | `--codex-controller-worker-preview <subdir> --timeout-seconds <seconds>` |
+| 仅关闭本次 Turn 的自动上下文并重试 | `--context-strategy-mode off` |
+| 确认启动已检查的 Turn | 沿用同一 `--turn-instance-id`，传入 `--execute --expect-role-launch-fingerprint <value>` |
+
+预检在显式提供 Turn 实例和待办校验程序时返回 `role_launch_fingerprint`。确认时沿用相同的输入。
+配置已变更时，Core 会在准备 Turn 前拒绝启动。Workbench 会说明拒绝原因，并允许重新检查。可用原 Goal、Agent 和 `turn inspect-journal
+--turn-instance-id <id>` 读回。旧 CLI 调用仍可直接提供独立校验程序。执行者持有修改锁期间，
+查看命令可读最近一次原子提交的
 检查点。`--watch` 会在同一阶段内发出 `codex_role_preview.native_calls` 的变化，各角色仅
 展示最近一次已记录调用的序号和是否观察到结果。记录先于启动，结果未观测时，调用是否启动
 或仍在运行均无法从该记录确定。旧日志可以省略这些条目。每次角色调用恢复自己的会话。Core 中断后，用

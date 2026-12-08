@@ -19,6 +19,10 @@ Existing tests cover lost read responses, process termination during a page, dam
 
 Use a two-agent exchange as the unit of acceptance. A requests an independent review. B adopts the request and returns a finding that requires revision. A opens a new client process, reads the reply with its original request identity, revises the work and starts a second review. B returns its conclusion. A consumes it and reports to the original conversation. Verify distinct request IDs across rounds, a stable ID on retry, disappearance of the consumed result after duplicate acknowledgement, and one final delivery to the original conversation. Restart clients after publication, after result creation and before acknowledgement, verifying the addressed agent at each step. Also exercise B reconnecting after absence, two recipients with concurrent work, and competing turn-bound acknowledgements. Count and explain any manual status checks, resends or context restatements.
 
+An enabled local Host watchdog checks for work requiring assessment and unconsumed results before waking the bound Agent conversation. Within the bounded agenda scan, requests awaiting assessment stay discoverable behind already adopted work. When no wake signal is observed and coverage is incomplete, the watchdog preserves the previous wake receipt and checks again on a later tick. This covers a scan that reaches the end while a committed native child result has unreadable content. Restoring the content preserves the existing wake identity. The watchdog clears the receipt only after a complete, readable scan finds no wake signal.
+
+The watchdog, Goal Inbox and Turn-bound return list isolate a malformed outgoing peer request or result history from other requests. They report affected histories as unavailable and keep verified incoming requests and results on independent requests actionable. Only verified results receive a Turn-bound read token. After repairing a history, start a fresh result scan. Exact disposition checks still validate the original result and its receipt.
+
 The existing two-round review uses real CLI subprocesses and local conversation storage with scripted review responses. It qualifies transport semantics. Agent decision quality, automatic wake after absence and end-to-end latency require separate measurements. [Two-round review scenario](../../../tests/test_peer_collaboration.py)
 
 After reconnect, the ordinary Core CLI and MCP inbox recheck the input versions for outstanding adopted peer requests. A changed, unavailable or out-of-scope input switches the next action to evidence recovery. Inputs above the 4 MiB preflight limit remain visible as unchecked and keep the original work review action. The expected digest remains available for verification outside the inbox read. The original decision and work linkage remain visible. Restoring the expected input resumes review of that same commitment. For a new input version, the requester revises the request or sends a new request on profiles without revisions. This is a recovery prompt. Execution, claims and acceptance retain their existing authority rules. [Restart regression](../../../tests/test_collaboration_mcp.py)
@@ -68,7 +72,71 @@ Trusted Chat registration and original-conversation route readback use their Fil
 
 An adopted request keeps its original receiver and linked Todo after the Todo changes owners. Readback identifies confirmed handoffs on the linked Todo IDs and distinguishes open work from completed work without exposing the successor or private Todo text. When other linked work remains with the original receiver, the handoff action calls for a progress result with remaining work. Unavailable evidence keeps the recovery action. The original return obligation stays open until the receiver reports the final conclusion. The current assignee can take a newly addressed request linked to the same Todo. The Todo owner grants takeover after expiry and rejects the old lease's completion attempt. The successor validates the actual artifact before completion, while the requester reviews the result before consuming it. [File and SQLite Goal regression](../../../tests/control_plane/test_peer_lease_handoff.py)
 
+An installed macOS App rehearsal used the existing hard-lease Todo entry points
+with each of the File and SQLite Goal providers and a SQLite peer mailbox. The
+bound receiver accepted the request, linked the existing Todo and was terminated.
+The replacement's claim was rejected before the 18-second lease expired. After
+expiry, it took the same Todo at the next lease epoch. The old witness failed
+completion against a valid artifact while the new lease and open Todo remained
+intact. The replacement's own completion required the independent artifact
+validator to pass.
+
+On restart, the former receiver read the handoff on the original request and
+returned it through its own route. The replacement returned the verified artifact
+digest through its separately addressed request. The requester checked the
+artifact and consumed both results with the matching Turn tokens. It then reported
+to the original App Turn while the peer SQLite directory was suspended. The App
+was terminated between transcript append and receipt settlement. Both runs
+recovered one original message and two terminal peer receipts. The fixture used
+real CLI, Codex app-server, MCP and the App HTTP surface with synthetic local
+inference and a registry that supports the hard-lease commands.
+
+## Evolution of the team runtime
+
+The default local team uses SQLite for new Core peer mail. A peer exchange starts with an explicitly addressed request. Registered identity, current Goal authority and the original return destination govern the exchange. An idle Agent can pick up its pending request after reconnect. Work that needs an exclusive claim uses the existing Todo and lease owner. A result is evidence for the requester's acceptance decision. Reading, deferring or receiving it leaves that decision open.
+
+| Sequence | Default behavior to deliver | Evidence required |
+|---|---|---|
+| R3 · Keep a two-Agent exchange reachable | Page outstanding results from the ordinary Inbox. The cursor binds the runtime, exact Goal when present, requester, and current Turn when known. Continue without confirming earlier results. A new Turn starts a fresh scan so deferrals remain eligible. | With more than 20 results in the live backlog, the CLI and MCP can read the tail without consuming the head. The same Turn resumes its original cursor after the MCP process restarts. A foreign requester or a later Turn cannot reuse the old cursor. |
+| R2/R3 · Adopt, resume and return real work | Keep mailbox delivery, Todo ownership and independent acceptance separate. Bind adoption to the approved request revision and actual dependency artifacts. Continue the same commitment after reconnect. Recover an expired claim through the existing lease owner, with a stale holder fenced out. Wake only the registered bound receiver when its execution authority and scheduler budget permit. Coalesce duplicate wake signals and reconcile missed signals by readback. | Two Agents deliver dependent artifacts across a restart and a correction. Exercise a competing claim, a stale result, Stop, rejected or deferred work and original-route return. Show who independently accepted the artifact and whether manual restatement was needed. |
+| R7 · Qualify one runtime under load | Make both inbox queries advance in bounded batches, using the recipient and live work state to avoid scanning completed history. Remove compatibility I/O from hot paths once the corresponding read and restore paths qualify. Retain short SQLite transactions and meter wake and work admission at the existing scheduler. Shrink the Goal lock only where commit-time authority remains fenced. | Compare 2, 10, 30 and 100 active Agents under fixed and growing backlog. Record pending-to-adoption latency, result-to-acceptance latency, Goal-lock and SQLite writer waits, throughput, backlog growth, duplicate effects and human interventions. Keep limits per target device and workload. |
+| R5/R7 · Qualify additional hosts | Give each independent team or Goal ownership domain one authoritative runtime. Hosts submit to that authority using the original operation key. Bound retry during disconnect. Introduce shared storage or partition independent teams when the measured write or availability limit justifies it. Require fencing and an explicit recovery procedure before enabling failover. | Lose and restore a host during delegation and return. Prove that a stale claimant cannot write, the recovered owner can resume and a reconnect cannot produce a second protected side effect. Keep external delivery verification against the original frozen route. |
+
+The ordinary Core CLI and MCP use the existing adoption and consumption rules when paging. An ordinary read in a bound Turn records the receipt for `consume_peer_result`. If the focused result reader has already issued a read token for that result and Turn, an ordinary read returns the same token. Automatic work acceptance, broader backlog queries, host wake and fleet capacity have separate acceptance criteria. Packaged App and Lark journeys need their own readback and recovery evidence before promotion. [Core roadmap and milestones](loopx-overall-roadmap-v0.md#r7-hundred-agent-qualification)
+
+A receiver resuming a known request uses `read_context(request_id=<id>)` or
+the CLI's `manager-inbox read --request-id <id>`. Both select the same addressed
+entry and receipts after rechecking the current Goal and Agent. Use cursors to
+discover pending work. A known request can be read after an MCP restart even
+when it falls beyond the first page.
+
+In a local installed build with 120 pending SQLite requests, selecting the
+last request took one MCP call, with a 21.2 ms median across five warm reads.
+Reaching that same request through ordinary pagination took six calls and a
+276.6 ms median over five interleaved runs. The receiver recovered its original
+adoption after restarting the MCP process. A different Agent was denied that read.
+
+### Requester Inbox at 100,000 results
+
+A local rehearsal used the same 100,000 results and 99,900 terminal consumption receipts across File and SQLite. The 100 pending results followed the history in operation order. Both layouts retained the original routing and compatibility records. The ordinary requester Inbox on File reached its response deadline on three independent CLI reads. No File latency percentile was available. On SQLite, six warm CLI reads completed at 1.72/3.25 s p50/p95. Five pages returned all 100 expected result identities in order.
+
+On that SQLite store, three successive bound MCP stdio processes exercised restart and acknowledgement. The replayed read in the same Turn returned the original read token. A terminal acknowledgement added exactly one SQLite consumption receipt. After restarting again, the repeated acknowledgement replayed and the next page returned the first 20 remaining results in order.
+
 ## Failure acceptance
+
+The standalone Core distribution ships the Antigravity Language Server RPC, trajectory paging and host error contract used by the watchdog. Workspace uses the same transport and keeps the existing error import available.
+
+Where a bound Antigravity watchdog is active, it checks the addressed Agent's mailbox when the conversation is idle and asks Core for scheduler admission. With pending mail, a Language Server restart and an inbox wake use the same durable reservation. One wake may be in flight per conversation. A successful send response or an exact Host receipt resolves it against the original Goal and Agent. A lost or malformed response, an empty trajectory, and changes to pending mail leave the attempt open for verification. A connection refused before the request reaches the Host releases the reservation for a later admitted attempt. The ordinary Inbox remains readable on reconnect. [Antigravity watchdog](../../../loopx/hosts/agy/host_runtime.py)
+
+The watchdog resolves its registry and runtime through the same rules as the CLI, including `@host-global`. It uses the same project registry reader as Core collaboration, including `source_session_v1`. Every new wake, including restart and idle recovery, requires a current conversation binding to a registered Agent whose Goal permits continuation. Once admitted, re-read the Inbox under the conversation wake lock and recheck the binding before reserving the send. Pending mail that arrived during admission is covered by the same reservation. Existing in-flight attempts can still be reconciled against their saved scope after a binding changes.
+
+An ambiguous wake checks the latest Host steps and advances one historical page per tick. It saves the scan position with the original reservation and applies the observation only if that reservation is still current. Read failures leave the position unchanged. This lets the watchdog find an exact original receipt outside the latest 128 steps while the trajectory grows. The provider's lack of a matching receipt leaves the original attempt pending. A loopback Host test recovers a receipt behind multiple pages and sends the next wake once.
+
+A failed or unreadable scheduler observation leaves new mail pending and creates no wake reservation. A later tick can retry admission against the same Inbox. The `source_session_v1` registry supports lifecycle readback. Its generic governed scheduler continues to refuse execution for that profile.
+
+Two installed Core rehearsals used a real SQLite mailbox and scheduler with a loopback Antigravity Language Server. A committed the request while B's host was offline. Once the bound conversation was idle and reachable, the next watchdog tick woke it without a resend. One run received the send acknowledgement. In the other, a malformed acknowledgement left a pending wake until a new watchdog process read the exact Host receipt. Each run sent one wake, carried the original request through adoption and return, and recorded one terminal consumption in A's original Turn. The loopback exercises the Host protocol and scheduler. A live Antigravity client and model-driven follow-through still need qualification.
+
+The watchdog saves opaque, scoped signal keys with the original wake attempt and promotes them only on confirmed delivery. An Inbox observation covered by the retained wake receipts adds no new Inbox wake, even when some previously visible results are temporarily absent. Newly observed mail can still wake the Agent while another result is unavailable. A confirmed empty Inbox clears the matching deduplication keys, and older receipts without keys use the existing page digest. The existing eight-delivery history bounds this suppression window.
 
 | Injection | Required observation after restart |
 |---|---|
@@ -85,6 +153,7 @@ An adopted request keeps its original receiver and linked Todo after the Todo ch
 | The existing mailbox file is unreadable as SQLite or a database page is corrupt | Inbox and publication give an explicit storage recovery error and preserve the damaged file. Cold conversion fails before publishing a destination, even if the snapshot has no compatibility records. After restoring the original mailbox, the same operation recovers the existing request ID. |
 | A writer exits after spilling uncommitted changes to the database | The next read lets SQLite roll back the interrupted transaction on the existing database. The Inbox reads the previous committed state and retains the original identities. |
 | Contend for a write lock, fill the disk, damage a receipt or revoke the original route | Bound the wait or return an explicit failure. No false success, silently empty inbox or retargeting. Use the same key to recover the local transaction or verify an in-flight attempt after storage recovers. |
+| Damage the prior read receipt of one ordinary peer result on a bound page | Both Inbox and the focused result reader report the unavailable result and return only results whose delivery could be recorded. Preserve the damaged receipt. After restoring its original bytes, reopen the result list and read it under the same request and result keys. |
 
 Inbox opens the existing SQLite database even when recording a read receipt. Peer publication initializes a new mailbox. Restore the original database before retrying an unreadable mailbox.
 
