@@ -685,7 +685,9 @@ def _iter_reverse_rollout_candidate_lines(
             last_nl = chunk.rfind(b"\n")
             yield b"".join([chunk[last_nl + 1 :], *reversed(fragments)])
             fragments.clear()
-            if last_nl > first_nl and (not marker or marker in chunk or b"\\u" in chunk):
+            if last_nl > first_nl and (
+                not marker or marker in chunk or (b"\\" in chunk and b"\\u" in chunk)
+            ):
                 yield from reversed(chunk[first_nl + 1 : last_nl].split(b"\n"))
             fragments.append(chunk[:first_nl])
         if fragments:
@@ -718,7 +720,7 @@ def iter_reverse_rollout_events_by_kind(
                 )
             )
             for encoded in raw_lines:
-                if marker and b"\\u" not in encoded and marker not in encoded:
+                if marker and marker not in encoded and (b"\\" not in encoded or b"\\u" not in encoded):
                     continue
                 try:
                     line = encoded.decode("utf-8")
