@@ -114,6 +114,7 @@ def _handle_turn_command_scoped(
             output_format=output_format, print_payload=print_payload,
         )
     payload: dict[str, Any] = {}
+    role_launch_fingerprint = None
     turn_start_hook_dispatch: dict[str, Any] = {}
     preparation_state_written: bool | None = False
 
@@ -218,6 +219,15 @@ def _handle_turn_command_scoped(
 
         goal_ref = capture_first_party_host_goal_ref(registry_path=registry_path, goal_id=args.goal_id)
         resume_instance = getattr(args, "resume_turn_instance_id", None)
+        if getattr(args, "codex_controller_worker_preview", None) is None:
+            if args.iteration_context is None:
+                args.iteration_context = "resume"
+        elif not args.resume_turn_key and resume_instance is None:
+            from .turn_host_request import codex_role_iteration_context
+
+            args.iteration_context = codex_role_iteration_context(
+                args.iteration_context, args.codex_controller_worker_continue_from,
+            )
         cli_start_sha256 = None
         cli_start_replay = None
         if (args.turn_command == "run-once" and args.execute and args.turn_instance_id
@@ -246,22 +256,47 @@ def _handle_turn_command_scoped(
             or any(getattr(args, key, None) for key in ("resume_goal_id", "resume_agent_id", "resume_todo_id"))
         ):
             raise ValueError("--todo-id selects fresh work and cannot retarget a resumed Turn or session")
+        expected_role_launch = getattr(args, "expect_role_launch_fingerprint", None)
+        if expected_role_launch is not None and (
+            not getattr(args, "validation_from_task", False) or not args.execute
+            or not args.turn_instance_id or getattr(args, "resume_turn_key", None)
+        ):
+            raise ValueError("role launch confirmation requires a new exact Turn with the original Task validator")
+        if getattr(args, "validation_from_task", False) and not getattr(args, "resume_turn_key", None):
+            from .turn_host_request import bind_role_task_validation
+
+            bind_role_task_validation(args, registry_path=registry_path, runtime_root=runtime_root, todo_id=args.todo_id)
         if (
-            args.host == "codex-cli"
-            and getattr(args, "codex_controller_worker_preview", None) is not None
+            getattr(args, "codex_controller_worker_preview", None) is not None
             and not getattr(args, "resume_turn_key", None)
         ):
             # A fresh request with a known incompatible policy must stop
             # before the start hooks, context freeze, or execution claim.
             from ..capabilities.context_strategy import resolve_context_strategy_config
-            from .turn_host_request import require_codex_role_preview_context_strategy
+            from ..control_plane.turn_driver.command_validation import CodexRoleValidatorUnavailable
+            from .turn_host_request import (
+                CodexRoleContextStrategyError,
+                CodexRoleReviewChangedError,
+                preflight_codex_role_launch,
+                require_codex_role_preview_context_strategy,
+            )
 
-            require_codex_role_preview_context_strategy(resolve_context_strategy_config(
-                cli_mode=args.context_strategy_mode,
-                cli_json=args.context_strategy_json,
-                registry_path=registry_path,
-                goal_id=args.goal_id,
-            ))
+            try:
+                require_codex_role_preview_context_strategy(resolve_context_strategy_config(
+                    cli_mode=args.context_strategy_mode,
+                    cli_json=args.context_strategy_json,
+                    registry_path=registry_path,
+                    goal_id=args.goal_id,
+                ))
+                if args.execute or getattr(args, "validation_from_task", False) and args.turn_instance_id:
+                    role_launch_fingerprint = preflight_codex_role_launch(
+                        args, registry_path=registry_path, runtime_root=runtime_root)
+            except (CodexRoleContextStrategyError, CodexRoleValidatorUnavailable) as exc:
+                if expected_role_launch is not None:
+                    raise CodexRoleReviewChangedError(str(exc)) from exc
+                raise
+            if expected_role_launch is not None and expected_role_launch != role_launch_fingerprint:
+                raise CodexRoleReviewChangedError("the reviewed role launch changed before execution")
         delegated_context = None
         if cli_start_replay is None and getattr(args, "delegation_context_json", None) is not None:
             if getattr(args, "resume_turn_key", None):
@@ -329,6 +364,11 @@ def _handle_turn_command_scoped(
             )
             if cli_start_replay is not None:
                 cli_start_replay.require_plan(payload)
+            if getattr(args, "validation_from_task", False):
+                from .turn_host_request import bind_role_task_validation
+
+                bind_role_task_validation(args, registry_path=registry_path, runtime_root=runtime_root,
+                    todo_id=recorded_execution_context["selected_todo"].get("todo_id"))
             goal_admission = FirstPartyHostGoalAdmission.for_plan(
                 registry_path=registry_path,
                 goal_id=args.goal_id,
@@ -394,10 +434,20 @@ def _handle_turn_command_scoped(
             from ..capabilities.decision_context.turn_start_hook import (
                 extend_turn_start_dispatch as extend_decision_context,
             )
+            from ..capabilities.machine_configuration.verify_tree_packs import (
+                extend_turn_start_dispatch as extend_verify_tree_packs,
+            )
             from ..capabilities.semantic_preference.agent_preferences import extend_turn_start_dispatch as extend_preferences
             turn_start_hook_dispatch = extend_preferences(turn_start_hook_dispatch, runtime_root=runtime_root,
                 registry_path=registry_path, goal_id=args.goal_id, agent_id=args.agent_id)
             turn_start_hook_dispatch = extend_decision_context(
+                turn_start_hook_dispatch,
+                runtime_root=runtime_root,
+                registry_path=registry_path,
+                goal_id=args.goal_id,
+                agent_id=args.agent_id,
+            )
+            turn_start_hook_dispatch = extend_verify_tree_packs(
                 turn_start_hook_dispatch,
                 runtime_root=runtime_root,
                 registry_path=registry_path,
@@ -752,6 +802,8 @@ def _handle_turn_command_scoped(
                 native_task_validator=native_task_validator,
                 cli_start_replay=cli_start_replay,
             )
+            if payload.get("status") == "preview" and role_launch_fingerprint is not None:
+                payload["role_launch_fingerprint"] = role_launch_fingerprint
         else:
             raise ValueError("turn requires the `plan` or `run-once` subcommand")
     except Exception as exc:  # noqa: BLE001 - CLI boundary renders typed JSON failure

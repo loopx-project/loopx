@@ -75,23 +75,75 @@ jobs:
           python -m twine check dist/split-release-candidate/packages/*
       - name: Stage dependency wheels for the isolated installation
         shell: bash
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
         run: |
           package_dir="$PWD/dist/split-release-candidate/packages"
+          wheelhouse="$RUNNER_TEMP/split-release-wheelhouse"
+          release_pins="$RUNNER_TEMP/split-release-sources/loopx/requires-release.txt"
+          python -m pip download --disable-pip-version-check --no-index --no-deps --only-binary=:all: \
+            --find-links "$package_dir" --dest "$wheelhouse" "loopx==${RELEASE_TAG#v}" --requirement "$release_pins"
           python -m pip download --disable-pip-version-check --only-binary=:all: \
-            --dest "$RUNNER_TEMP/split-release-wheelhouse" "$package_dir"/*.whl
-      - name: Qualify an isolated installation of the verified wheels
+            --dest "$wheelhouse" "$wheelhouse"/*.whl
+      - name: Qualify an isolated installation from the verified metapackage
         shell: bash
         env:
           LOOPX_USAGE_PING: "0"
+          RELEASE_TAG: ${{ inputs.tag }}
         run: |
-          package_dir="$PWD/dist/split-release-candidate/packages"
+          release_dir="$PWD/dist/split-release-candidate"
           install_dir="$RUNNER_TEMP/split-release-install"
+          install_report="$RUNNER_TEMP/split-install-report.json"
+          version="${RELEASE_TAG#v}"
           python -m venv "$install_dir"
           "$install_dir/bin/python" -m pip install --disable-pip-version-check --no-index --only-binary=:all: \
-            --find-links "$RUNNER_TEMP/split-release-wheelhouse" "$package_dir"/*.whl
+            --find-links "$RUNNER_TEMP/split-release-wheelhouse" --report "$install_report" "loopx==$version"
+          "$install_dir/bin/python" - "$install_report" "$release_dir/SHA256SUMS" "$version" <<'PY'
+          import json
+          import re
+          import sys
+          from pathlib import Path
+
+          report_path, manifest_path = map(Path, sys.argv[1:3])
+          version = sys.argv[3]
+          report = json.loads(report_path.read_text(encoding="utf-8"))
+          if report.get("version") != "1":
+              raise SystemExit("Unsupported pip installation report version")
+          installed = report["install"]
+          requested = [
+              (entry["metadata"]["name"].lower(), entry["metadata"]["version"])
+              for entry in installed if entry["requested"]
+          ]
+          if requested != [("loopx", version)]:
+              raise SystemExit("Expected the verified loopx metapackage as the only requested distribution")
+
+          verified_wheels = {}
+          for line in manifest_path.read_text(encoding="ascii").splitlines():
+              digest, filename = line.split("  ", 1)
+              if filename.endswith(".whl"):
+                  name = filename.split("-", 1)[0].replace("_", "-")
+                  verified_wheels.setdefault(name, set()).add(digest)
+          if not verified_wheels:
+              raise SystemExit("The split candidate manifest does not list any wheels")
+          verified_installs = set()
+          for entry in installed:
+              metadata = entry["metadata"]
+              name = re.sub(r"[-_.]+", "-", metadata["name"]).lower()
+              if name not in verified_wheels:
+                  continue
+              digest = entry["download_info"].get("archive_info", {}).get("hashes", {}).get("sha256")
+              if metadata["version"] != version or digest not in verified_wheels[name] or name in verified_installs:
+                  raise SystemExit(f"The offline install did not use a verified wheel for {name}")
+              verified_installs.add(name)
+          missing = sorted(verified_wheels.keys() - verified_installs)
+          if missing:
+              raise SystemExit("The offline install omitted these verified distributions: " + ", ".join(missing))
+          PY
           "$install_dir/bin/python" -m pip check
           cd "$RUNNER_TEMP"
           "$install_dir/bin/loopx" --format json doctor --installation-only --deep
+          "$install_dir/bin/loopx" --format json preset list > "$RUNNER_TEMP/split-presets.json"
+          "$install_dir/bin/python" -c 'import json, sys; reply = json.load(open(sys.argv[1])); assert reply["ok"] is True and reply["schema_version"] == "loopx_beginner_preset_picker_v0" and reply["presets"]' "$RUNNER_TEMP/split-presets.json"
       - name: Save the verified split candidate for review
         uses: actions/upload-artifact@v7
         with:

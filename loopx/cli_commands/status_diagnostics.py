@@ -61,8 +61,8 @@ def _annotate_status_collection_error(
         payload["error_code"] = exc.code
         payload["authority_read"] = exc.payload
     elif isinstance(exc, StaleCanonicalQuotaSourceError):
-        payload["code"] = "quota_canonical_source_changed"
-        payload["error_code"] = "quota_canonical_source_changed"
+        payload["code"] = exc.code
+        payload["error_code"] = exc.code
         payload["retry_attempts"] = _STATUS_CANONICAL_SOURCE_MAX_ATTEMPTS
 
 

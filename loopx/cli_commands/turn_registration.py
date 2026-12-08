@@ -59,7 +59,12 @@ def register_turn_commands(
     add_subcommand_format(inspect_journal)
     inspect_journal.add_argument("--goal-id")
     inspect_journal.add_argument("--agent-id")
-    inspect_journal.add_argument("--turn-key")
+    journal_address = inspect_journal.add_mutually_exclusive_group()
+    journal_address.add_argument("--turn-key")
+    journal_address.add_argument(
+        "--turn-instance-id",
+        help="Read the original Turn by its exact request identity, even if its reply was lost.",
+    )
     inspect_journal.add_argument(
         "--match-codex-controller-session",
         help="Read the exact Turn, or discover it from its original Controller session.",
@@ -195,6 +200,7 @@ def register_turn_commands(
         host_choices=list(RUN_ONCE_TURN_HOST_CHOICES),
         execution_mode_choices=["isolated-headless"],
         default_execution_mode="isolated-headless",
+        default_iteration_context=None,
     )
     run_once.add_argument("--project", required=True)
     run_once.add_argument(
@@ -225,12 +231,21 @@ def register_turn_commands(
         choices=[LOOPX_TURN_HOST_REQUEST_SCHEMA, COMPLETE_TURN_HOST_REQUEST_SCHEMA],
         help="Request schema supported by the generic CLI adapter. Required for a v1 Host invocation.",
     )
-    run_once.add_argument(
+    validation_source = run_once.add_mutually_exclusive_group()
+    validation_source.add_argument(
         "--validation-command-json",
         help=(
             "Trusted JSON argv array for independent task/postcondition validation. "
             "The normalized host result is provided on stdin; shell parsing is never used."
         ),
+    )
+    validation_source.add_argument(
+        "--validation-from-task", action="store_true",
+        help="Use the selected Todo's existing independent executable for a scoped Codex role Turn.",
+    )
+    run_once.add_argument(
+        "--expect-role-launch-fingerprint",
+        help="When executing a fresh reviewed role launch, require the same exact preview.",
     )
     run_once.add_argument(
         "--validation-command-scope",
@@ -355,7 +370,7 @@ def register_turn_commands(
         "--codex-controller-worker-preview",
         type=Path,
         metavar="WORKSPACE_SUBDIR",
-        help="Preview two native roles in a scoped project subdirectory on one isolated Codex Turn.",
+        help="Preview two native roles in a scoped project subdirectory. Starts fresh unless a predecessor Turn is selected.",
     )
     run_once.add_argument(
         "--codex-controller-worker-continue-from", metavar="TURN_KEY",
@@ -392,6 +407,7 @@ def _add_turn_decision_arguments(
     host_choices: list[str] | None = None,
     execution_mode_choices: list[str] | None = None,
     default_execution_mode: str | None = "interactive-visible",
+    default_iteration_context: str | None = "resume",
     allow_todo_selection: bool = True,
 ) -> None:
     parser.add_argument("--goal-id", required=True)
@@ -444,7 +460,7 @@ def _add_turn_decision_arguments(
     parser.add_argument(
         "--iteration-context",
         choices=sorted(SUPPORTED_ITERATION_CONTEXT_POLICIES),
-        default="resume",
+        default=default_iteration_context,
         help=(
             "Host context policy for this iteration. fresh starts a clean "
             "session even when a compatible prior session exists; "

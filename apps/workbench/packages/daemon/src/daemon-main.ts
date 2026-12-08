@@ -37,6 +37,7 @@ import { Workdirs } from './workdirs.js';
 import { BorrowingService } from './borrowing.js';
 import { borrowingServer } from './borrowing-server.js';
 import { StewardLedgerService, stewardServer } from './steward-ledger.js';
+import { parseMainWakeEnvEnabled } from './steward-main-wake.js';
 import { VoiceService } from './voice-service.js';
 import { displayForDesktop, PersonalBrowser } from './personal-browser.js';
 import { WorkerReports } from './worker-reports.js';
@@ -162,7 +163,7 @@ async function main(): Promise<void> {
   manager.hiddenSessionDirs = config.hiddenSessionDirs;
   localSessions.start();
   machineUsage?.start();
-  manager.recoverInterrupted();
+  const interruptedTurns = manager.recoverInterrupted();
   manager.personal.proactive.recover();
   // Started after recovery: turns a restart cut off are not news from a Worker.
   const workerReports = new WorkerReports(manager);
@@ -196,10 +197,17 @@ async function main(): Promise<void> {
     loopx,
     coreUrl: loopx.coreEndpoint,
     dataDir: config.dataDir,
+    wakeEnabled: parseMainWakeEnvEnabled(process.env),
+    feishuBridge: feishu,
   });
   const stewardSocketServer = stewardServer(stewardLedger);
   if (!await listenPrivate(stewardSocketServer, stewardLedger.socketPath)) throw new Error('Steward socket is already in use');
   manager.mainConversationEnv = (threadId) => stewardLedger.mainConversationEnvironment(threadId);
+  // Queue and reconcile any human queries interrupted by the daemon restart so every query receives a closing reply.
+  stewardLedger.replyRecovery.enqueueInterrupted(interruptedTurns);
+  void stewardLedger.replyRecovery.reconcilePending().catch((err) => {
+    console.warn(`[steward-reply-recovery] startup reconcile failed: ${err instanceof Error ? err.message : String(err)}`);
+  });
   // Extensions start after recovery, scheduling and collaboration, and before anything is served,
   // so the first thing they hear is a machine that is ready.
   const extensions = new ExtensionHost({

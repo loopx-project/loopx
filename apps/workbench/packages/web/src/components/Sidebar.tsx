@@ -1115,7 +1115,7 @@ export function Sidebar({
         ) : (
           <>
             <span className="brand">
-              <span className="brand-mobius" aria-hidden="true"><LoopCycleIcon state={brandLoopState} size={18} /></span>
+              <span className="brand-orbital" aria-hidden="true"><LoopCycleIcon state={brandLoopState} size={18} /></span>
               <span>{t('app.name')}</span>
             </span>
             <span className="sidebar-top-actions">
@@ -1226,7 +1226,7 @@ export function Sidebar({
               )}
             </div>
             {showWsChips && (
-              <div className="sidebar-ws-block" role="group" aria-label={t('sidebar.workspaces')}>
+              <div className="sidebar-ws-block" data-no-list-swipe="true" role="group" aria-label={t('sidebar.workspaces')}>
                 <div className="sidebar-ws-strip" data-testid="sidebar-ws-strip">
                   <div className="sidebar-ws-track">
                     <button

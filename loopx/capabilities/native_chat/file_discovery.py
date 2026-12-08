@@ -35,6 +35,7 @@ from .file_discovery_media import (
     reply_image_attachment as reply_image_attachment,
     reply_image_directory as reply_image_directory,
     reply_image_workspace as reply_image_workspace,
+    strip_turn_attachment_bytes as strip_turn_attachment_bytes,
 )
 
 

@@ -1231,6 +1231,7 @@ def spend_quota_slot(
 ) -> dict[str, object]:
     from .control_plane.quota.slot_accounting import record_quota_slot_spend_from_preview
     from .control_plane.quota.spend_commit import replay_quota_spend_by_effect_ref
+    from .control_plane.todos.quota_selection import StaleCanonicalQuotaSourceError
 
     safe_goal_id = _validate_goal_id_path_segment(str(goal_id or ""))
     normalized_effect_ref = str(effect_ref or "").strip()
@@ -1343,17 +1344,33 @@ def spend_quota_slot(
                 receipt_repair_required=bool(execute), **spend_request,
                 reason="quota spend run exists; repair its missing settlement receipt",
             )
-    preview = build_quota_slot_preview(
-        status_payload, goal_id=safe_goal_id, slots=slots, agent_id=agent_id,
-        workspace_path=workspace_path, available_capabilities=available_capabilities,
-        scheduler_execution_context=scheduler_execution_context,
-        operator_inbox_urgency_projector=operator_inbox_urgency_projector,
-        todo_id=todo_id, replan_obligation_id=replan_obligation_id,
-        turn_instance_id=turn_instance_id, effect_ref=normalized_effect_ref or None,
-        source=source, registry_path=registry_path, goal_ref=goal_ref,
-    )
+    identity = settlement_readback.identity.value if settlement_readback else None
+    try:
+        preview = build_quota_slot_preview(
+            status_payload, goal_id=safe_goal_id, slots=slots, agent_id=agent_id,
+            workspace_path=workspace_path, available_capabilities=available_capabilities,
+            scheduler_execution_context=scheduler_execution_context,
+            operator_inbox_urgency_projector=operator_inbox_urgency_projector,
+            todo_id=todo_id, replan_obligation_id=replan_obligation_id,
+            turn_instance_id=turn_instance_id, effect_ref=normalized_effect_ref or None,
+            source=source, registry_path=registry_path, goal_ref=goal_ref,
+        )
+    except StaleCanonicalQuotaSourceError:
+        # Preview has not entered the debit writer. A later exception cannot make that claim.
+        return _spend_slot_reply(
+            ok=False, execute=execute, goal_id=safe_goal_id, goal_ref=goal_ref, identity=identity,
+            error_code=StaleCanonicalQuotaSourceError.code,
+            reason="The canonical source changed during the spend preview.",
+            recommended_action=(
+                "Rerun quota should-run with the original Turn identity. "
+                "Execute only its current settlement_owed command, if present."
+                if identity is not None and execute
+                else "Repeat the preview with fresh status and the original request parameters."
+            ),
+            **({"effect_ref": normalized_effect_ref} if normalized_effect_ref else {}),
+        )
     return record_quota_slot_spend_from_preview(
         preview, status_payload, goal_id=safe_goal_id, execute=execute,
         source=source, registry_path=registry_path, goal_ref=goal_ref,
-        settlement_identity=settlement_readback.identity.value if settlement_readback else None,
+        settlement_identity=identity,
     )

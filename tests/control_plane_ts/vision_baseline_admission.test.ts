@@ -84,11 +84,21 @@ test("real obligations and unknown or runnable frontiers preserve their owner de
       Object.assign(request.vision_initialization_context as JsonObject, patch);
       assert.equal((await admitQuotaRunDecision(request)).effective_action, "autonomous_replan_required");
     }
-    for (const patch of [{inbox_reply_due: true}, {workspace_guard: {reason: "Repair workspace"}},
+    for (const patch of [{inbox_reply_due: true},
       {automation_prompt_upgrade_required: true}, {replan_required: false}]) {
       const result = await admitQuotaRunDecision({...facts(root, "fresh"), ...patch});
       assert.notEqual(result.effective_action, "agent_scope_wait");
     }
+    // workspace_guard does not withhold replanning, so an already-initialized
+    // missing-baseline wait still bounds cleanly to agent_scope_wait instead of spinning.
+    const guarded = await admitQuotaRunDecision({
+      ...facts(root, "fresh"),
+      workspace_guard: {reason: "Repair workspace"},
+    });
+    assert.equal(guarded.effective_action, "agent_scope_wait");
+    assert.equal(guarded.should_run, false);
+    assert.equal(guarded.normal_delivery_allowed, false);
+    assert.equal(guarded.workspace_repair_allowed, false);
   } finally { await rm(root, {recursive: true, force: true}); }
 });
 

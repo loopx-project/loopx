@@ -6,11 +6,13 @@ import { goalConversation, type GoalSection } from '../loopx/goal-navigation';
 import { statusWord } from '../loopx/launch';
 import { formatDateTime, t } from '../i18n';
 import { GoalTasks } from './GoalTasks';
+import { GoalControllerProfile } from './GoalControllerProfile';
 import { OriginalConversations } from './OriginalConversations';
 import { GoalFiles } from './GoalFiles';
 import { GoalAcceptance } from './GoalAcceptance';
 import { GoalResearch } from './GoalResearch';
 import { GoalReports } from './GoalReports';
+import { GoalGovernance } from './GoalGovernance';
 import { IconChevron } from './icons';
 
 /** Heavy readers mount only after their section is opened, and stop reading when it closes. */
@@ -99,7 +101,7 @@ export function GoalDetails({ token, goalId, goal, threads, refreshKey = 0, onBr
   const [localRefresh, setLocalRefresh] = useState(0);
   const [selectedReportId, setSelectedReportId] = useState<string | null>(reportId ?? null);
   const [reportsFocused, setReportsFocused] = useState(section === 'reports' || Boolean(reportId));
-  const [activeSection, setActiveSection] = useState<GoalSection>(reportId ? 'reports' : section ?? 'conversations');
+  const [activeSection, setActiveSection] = useState<GoalSection | 'controller-profile'>(reportId ? 'reports' : section ?? 'conversations');
   const [reportOpenNonce, setReportOpenNonce] = useState(0);
   useEffect(() => {
     setSelectedReportId(reportId ?? null);
@@ -110,10 +112,17 @@ export function GoalDetails({ token, goalId, goal, threads, refreshKey = 0, onBr
     setLocalRefresh(v => v + 1);
     onChanged?.();
   };
-  const sections: { id: GoalSection; label: string; open: boolean; body: ReactNode }[] = [
+  const showControllerProfile = Boolean(bound?.loopx && (bound.agent === 'codex' || bound.loopx.goalAgentId === 'codex'));
+  const sections: { id: GoalSection | 'controller-profile'; label: string; open: boolean; body: ReactNode }[] = [
     { id: 'overview', label: t('loopx.tabOverview'), open: section === 'overview', body: (
       <GoalOverviewRead token={token} goalId={goalId} goal={goal} />
     ) },
+    ...(showControllerProfile && bound?.loopx ? [{
+      id: 'controller-profile' as const,
+      label: t('loopx.controller.profile.title'),
+      open: false,
+      body: <GoalControllerProfile key={bound.id} token={token} goalId={goalId} threadId={bound.id} writable={bound.loopx.permission === 'workspace_auto'} />,
+    }] : []),
     { id: 'tasks', label: t('loopx.tabTasks'), open: section === 'tasks', body: (
       <GoalTasks token={token} goalId={goalId} refreshKey={refreshKey + localRefresh} readOnly={!bound} allowMonitorRunNow={Boolean(token) && goal?.activationState !== 'stopped'} onOpenReport={todoId => { setSelectedReportId(todoId); setReportsFocused(true); setActiveSection('reports'); setReportOpenNonce(n => n + 1); onSelectReport?.(todoId); }} onChanged={handleMutated} />
     ) },
@@ -142,16 +151,20 @@ export function GoalDetails({ token, goalId, goal, threads, refreshKey = 0, onBr
         }}
         onChanged={handleMutated}
       />
-    ) }
+    ) },
+    { id: 'governance', label: t('loopx.tabGovernance'), open: section === 'governance', body: (
+      <GoalGovernance token={token} goalId={goalId} readOnly={!bound} onChanged={handleMutated} />
+    ) },
   ];
+  const activePanel = sections.find(item => item.id === activeSection) ?? sections[0];
   return <div className="goal-details" data-goal-detail={goalId}>
     {directReader ? <>
-      <nav className="managed-goal-sections" aria-label={t('loopx.tabOverview')}>
+      <nav className="managed-goal-sections" aria-label={t('loopx.tabs')}>
         {sections.map(item => <button type="button" key={item.id}
-          aria-current={activeSection === item.id ? 'page' : undefined}
+          aria-current={activePanel?.id === item.id ? 'page' : undefined}
           onClick={() => setActiveSection(item.id)}>{item.label}</button>)}
       </nav>
-      {sections.find(item => item.id === activeSection)?.body}
+      {activePanel?.body}
     </> : sections.map(item => <GoalDetailSection key={item.id} label={item.label} initiallyOpen={item.open}
       forceOpenSignal={item.id === 'reports' ? reportOpenNonce : 0}>{item.body}</GoalDetailSection>)}
   </div>;

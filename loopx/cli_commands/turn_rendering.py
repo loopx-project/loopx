@@ -310,12 +310,18 @@ def _codex_role_preview_lines(payload: dict[str, object]) -> list[str]:
     roles = ", ".join(role for role in observed if role in ("controller", "worker")) if isinstance(observed, list) else ""
     lines = [f"- native_role_attempt: {role_preview.get('attempt') or 'not started'}",
              f"- native_roles_observed: {roles or 'none'}"]
+    configuration = payload.get("codex_role_configuration")
+    if isinstance(configuration, dict):
+        lines.append(f"- native_iteration_context: {configuration['iteration_context']}")
+        lines.append(f"- native_operator_input: {'enabled' if configuration['operator_input'] else 'disabled'}")
     native_calls = role_preview.get("native_calls")
     if isinstance(native_calls, dict):
         for role in ("controller", "worker"):
             call = native_calls.get(role)
             if isinstance(call, dict):
                 status = "returned" if call.get("returned") else "result unobserved"
+                if call.get("receipt_correction") is True:
+                    status += ", receipt correction"
                 lines.append(f"- {role}_native_call: {call.get('sequence')} ({status})")
     token_usage = role_preview.get("token_usage")
     if isinstance(token_usage, dict):

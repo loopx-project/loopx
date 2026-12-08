@@ -63,10 +63,10 @@ PROJECT_LIFECYCLE_COMMANDS = {
 _REGISTRY_INSPECTION_COMMANDS = frozenset({"registry", "registry-boundary"})
 _SELECTED_COMMANDS = _STATUS_COMMANDS | GLOBAL_READ_COMMANDS | PROJECT_LIFECYCLE_COMMANDS | _REGISTRY_INSPECTION_COMMANDS | {
 	"todo", "quota", "task-lease", "change-window", "delegation", "turn", "doctor", "commands", "version",
-	"bootstrap", "connect", "configure-goal", "start-goal", "bootstrap-command-pack",
+	"bootstrap", "connect", "configure-goal", "start-goal", "bootstrap-command-pack", "agent-onboard",
 	"register-agent", "bind-agent-thread",
 	"authority-archive", "remote-authority", "coordination-shadow", "extension", "slash-commands", "workflow-skills",
-	"manager-inbox",
+	"manager-inbox", "lark-inbox",
 	"agent-context", "agent-directory", "agent-capabilities",
 	"handoff", "handoff-mode",
 	"performance-diagnosis",
@@ -495,7 +495,7 @@ def _build_selected_parser(command: str) -> LoopXArgumentParser:
 		from .cli_commands.start_goal import register_start_goal_command
 
 		register_start_goal_command(subparsers)
-	elif command == "bootstrap-command-pack":
+	elif command in {"bootstrap-command-pack", "agent-onboard"}:
 		from .cli_commands.starter_bootstrap_registration import register_starter_bootstrap_commands
 
 		register_starter_bootstrap_commands(subparsers)
@@ -561,6 +561,10 @@ def _build_selected_parser(command: str) -> LoopXArgumentParser:
 		from .cli_commands.manager_inbox import register_manager_inbox
 
 		register_manager_inbox(subparsers, add_subcommand_format)
+	elif command == "lark-inbox":
+		from .cli_commands.lark_inbox import register_lark_inbox_commands
+
+		register_lark_inbox_commands(subparsers, add_subcommand_format)
 	elif command == "agent-context":
 		from .cli_commands.agent_context import register_agent_context
 
@@ -899,8 +903,10 @@ def _dispatch_common_command(
 			build_command_reference_payload, render_command_reference_markdown,
 		)
 
+		from .python_install_owner import split_cli_compatibility_ready
+
 		available_commands: frozenset[str] | None = None
-		if _standalone_core():
+		if _standalone_core() and not split_cli_compatibility_ready():
 			selected = set(_available_selected_commands())
 			if _workspace_installed():
 				selected |= _WORKSPACE_COMMANDS
@@ -1132,6 +1138,13 @@ def _dispatch_selected_body(args: argparse.Namespace, raw_argv: list[str]) -> in
 		result = handle_version_command(
 			args, output_format=output_format, print_payload=print_payload,
 		)
+	elif args.command == "lark-inbox":
+		from .cli_commands.lark_inbox import handle_lark_inbox_command
+
+		result = handle_lark_inbox_command(
+			args, registry_path=registry_path, runtime_root_arg=args.runtime_root,
+			output_format=output_format, print_payload=print_payload,
+		)
 	elif args.command == "capability":
 		from .cli_commands.capability import handle_capability_command
 
@@ -1287,23 +1300,9 @@ def _available_selected_commands() -> frozenset[str]:
 
 
 def _standalone_core() -> bool:
-	if sys.modules.get("loopx.cli") is not None:
-		return False
-	from importlib.machinery import PathFinder
+	from .python_install_owner import active_core_distribution
 
-	package = sys.modules.get(__package__ or "loopx")
-	search_path = list(getattr(package, "__path__", ())) or [
-		str(Path(__file__).resolve().parent)
-	]
-	if PathFinder.find_spec("loopx.cli", search_path) is not None:
-		return False
-	from importlib.metadata import PackageNotFoundError, distribution
-	from .python_install_owner import installed_loopx_distribution
-
-	try:
-		return installed_loopx_distribution(distribution).name == "loopx-core"
-	except PackageNotFoundError:
-		return False
+	return active_core_distribution() is not None
 
 
 def inspect_workspace_distribution(*, builtin_cli_present: bool | None = None) -> dict[str, Any]:
@@ -1363,17 +1362,16 @@ def _wants_attached_worker_bridge(raw_argv: list[str]) -> bool:
 
 
 def _run_full_cli(raw_argv: list[str]) -> int:
-	try:
-		from .cli import main as cli_main
-	except ModuleNotFoundError as exc:
-		if exc.name != "loopx.cli" or not _standalone_core():
-			raise
-		# Only the omitted full CLI is optional; never hide a broken dependency.
+	from .python_install_owner import split_cli_compatibility_ready
+
+	if _standalone_core() and not split_cli_compatibility_ready():
 		parser, _ = build_cli_parser()
 		parser.error(
 			"this command or argument is unavailable in the standalone core; "
 			"use its supported CLI options or the ordinary LoopX installation"
 		)
+	from .cli import main as cli_main
+
 	return cli_main(raw_argv)
 
 
@@ -1386,7 +1384,9 @@ def main(argv: list[str] | None = None) -> int:
 	from .help_surface import render_concise_help, top_level_help_requested
 
 	if top_level_help_requested(raw_argv):
-		standalone = _standalone_core()
+		from .python_install_owner import split_cli_compatibility_ready
+
+		standalone = _standalone_core() and not split_cli_compatibility_ready()
 		print(render_concise_help(sys.argv[0] if argv is None else "loopx",
 			standalone_core=standalone, workspace_installed=standalone and _workspace_installed()), end="")
 		return 0
@@ -1556,7 +1556,9 @@ def _run_command(command: str | None, raw_argv: list[str]) -> int:
 	):
 		try:
 			args = parse_cli_args(_build_selected_parser(command), raw_argv)
-		except _SelectedParseRejected:
+		except _SelectedParseRejected as exc:
+			if command == "lark-inbox" and _standalone_core():
+				LoopXArgumentParser.error(exc.parser, str(exc))
 			return _run_full_cli(raw_argv)
 		if command == "capability" and args.capability_command == "inspect" and _standalone_core():
 			return _dispatch_selected(args, raw_argv)

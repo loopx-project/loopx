@@ -108,6 +108,7 @@ Read linked owners **only when their trigger applies**:
 | Automation & recurring watch Todos | [prompt layers](docs/heartbeat-automation-prompt.md#two-prompt-layers) | Keep generic heartbeat prompts free of one-off monitor policy; store watches in canonical `continuous_monitor` Todos (`claimed_by`, `unblocks_todo_id`, evidence); edit saved prompts only for lifecycle contract changes or explicit scheduler requests. |
 | Display / projection sinks | [projection contract](docs/product/core-control-plane/state-machine.md#7-projection-sink-machine) | Project bounded public-safe state with lineage; redact multi-user sinks; require explicit user auth for owner-only boards. A sink displays state; it never becomes authority. |
 | Smokes & benchmarks | [good smokes](docs/development/good-smokes.md), [benchmark boundaries](docs/development/good-smokes.md#benchmark-boundaries), [archives](benchmark/README.md#archive-placement) | Protect shipped contracts with independent semantic oracles and public-safe fixtures; review smokes over ~500 lines; keep raw tasks/trajectories/logs/credentials/private paths and archives out of CI. |
+| VerifyTree invariants or core control-plane/host state machines | [VerifyTree RFC](docs/architecture/rfcs/verify-tree-v0.md) | Keep public L0/L1 checks and `tests/verify_tree/` fixtures free of private paths; any mounted external L2/L3 packs remain machine-private (`loopx machine-config`) and never grant Goal or merge authority. |
 
 ## Pinned Root Contracts
 

@@ -1,7 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { applyManagerEvent, parseManagerHistory, parseSseFrame, proxyPathOfCorePath, streamManagerEvents, type ManagerTurn } from '../src/loopx/manager.js';
+import {
+  applyManagerEvent, buildManagerTurnEventsPath, openManagerSession, parseManagerActiveTurn,
+  parseManagerHistory, parseSseFrame, proxyPathOfCorePath, readManagerSessionSnapshot,
+  streamManagerEvents, switchManagerAgent, type ManagerTurn,
+} from '../src/loopx/manager.js';
 
 test('the Steward requests terminal recovery only when resuming and stops at the first terminal', async t => {
   const oldLocation = Object.getOwnPropertyDescriptor(globalThis, 'location');
@@ -141,4 +145,102 @@ test('live details are bounded and terminal events hand back to stored history',
     assert.deepEqual(applyManagerEvent(turn, { id: 'end', kind, payload: {} }).workSteps, []);
   }
   assert.equal('workSteps' in parseManagerHistory([{ role: 'agent', text: 'Stored answer' }])[0], false);
+});
+
+test('parseManagerActiveTurn parses active_turn and session.active_turn_id while excluding terminal statuses', () => {
+  const running = parseManagerActiveTurn('sess-1', {
+    session: { session_id: 'sess-1', status: 'busy', active_turn_id: 'turn-live' },
+    active_turn: {
+      turn_id: 'turn-live',
+      status: 'running',
+      started_at: '2026-12-08T01:00:00Z',
+      created_at: '2026-12-08T00:59:55Z',
+    },
+  });
+  assert.deepEqual(running, {
+    turnId: 'turn-live',
+    status: 'running',
+    eventsPath: buildManagerTurnEventsPath('sess-1', 'turn-live'),
+    startedAt: '2026-12-08T01:00:00.000Z',
+  });
+
+  // Custom events_path / events_url are proxied and created_at is used when started_at is null.
+  const queued = parseManagerActiveTurn('sess-1', {
+    active_turn: {
+      turn_id: 'turn-queued',
+      status: 'queued',
+      events_path: '/api/chat/sessions/sess-1/turns/turn-queued/events',
+      started_at: null,
+      created_at: '2026-12-08T01:02:00Z',
+    },
+  });
+  assert.deepEqual(queued, {
+    turnId: 'turn-queued',
+    status: 'queued',
+    eventsPath: '/api/loopx/api/chat/sessions/sess-1/turns/turn-queued/events',
+    startedAt: '2026-12-08T01:02:00.000Z',
+  });
+
+  // Numeric epoch ms timestamps normalize cleanly to ISO strings.
+  const numericStartedAt = Date.parse('2026-12-08T01:03:00Z');
+  const fromNumeric = parseManagerActiveTurn('sess-1', {
+    active_turn: { turn_id: 'turn-num', status: 'running', started_at: numericStartedAt },
+  });
+  assert.equal(fromNumeric?.startedAt, '2026-12-08T01:03:00.000Z');
+
+  // Falls back to session.active_turn_id when active_turn object is absent.
+  const fromSessionOnly = parseManagerActiveTurn('sess-1', {
+    session: { session_id: 'sess-1', status: 'busy', active_turn_id: 'turn-sess' },
+    active_turn: null,
+  });
+  assert.deepEqual(fromSessionOnly, {
+    turnId: 'turn-sess',
+    status: 'running',
+    eventsPath: buildManagerTurnEventsPath('sess-1', 'turn-sess'),
+    startedAt: null,
+  });
+
+  // Excludes all terminal turn statuses and does NOT fall back to a stale session.active_turn_id.
+  for (const terminal of ['completed', 'failed', 'cancelled', 'interrupted', 'timed_out']) {
+    assert.equal(
+      parseManagerActiveTurn('sess-1', {
+        session: { session_id: 'sess-1', status: 'busy', active_turn_id: 'turn-done' },
+        active_turn: { turn_id: 'turn-done', status: terminal },
+      }),
+      null,
+      `terminal active_turn status ${terminal} must be excluded`,
+    );
+  }
+  assert.equal(parseManagerActiveTurn('sess-1', { session: { status: 'ready', active_turn_id: null }, active_turn: null }), null);
+  assert.equal(parseManagerActiveTurn('sess-1', null), null);
+});
+
+test('readManagerSessionSnapshot, openManagerSession and switchManagerAgent surface activeTurn alongside messages', async t => {
+  t.mock.method(globalThis, 'fetch', async (input: RequestInfo | URL) => {
+    const path = new URL(String(input), 'http://localhost').pathname;
+    if (path.endsWith('/api/chat/sessions')) {
+      return new Response(JSON.stringify({ session_id: 'mgr-1' }));
+    }
+    if (path.endsWith('/api/chat/sessions/mgr-1')) {
+      return new Response(JSON.stringify({
+        session: { session_id: 'mgr-1', status: 'busy', active_turn_id: 't-active' },
+        messages: [{ message_id: 'm1', role: 'user', text: '报告所有 goal 进度', turn_id: 't-active' }],
+        active_turn: { turn_id: 't-active', status: 'running', started_at: '2026-12-08T01:10:00Z' },
+      }));
+    }
+    throw new Error(`unexpected fetch: ${path}`);
+  });
+  const snap = await readManagerSessionSnapshot('tok', 'mgr-1');
+  assert.equal(snap.messages.length, 1);
+  assert.equal(snap.activeTurn?.turnId, 't-active');
+  assert.equal(snap.activeTurn?.startedAt, '2026-12-08T01:10:00.000Z');
+
+  const opened = await openManagerSession('tok');
+  assert.equal(opened.sessionId, 'mgr-1');
+  assert.equal(opened.messages.length, 1);
+  assert.equal(opened.activeTurn?.turnId, 't-active');
+
+  const switched = await switchManagerAgent('tok', 'codex', null);
+  assert.equal(switched.sessionId, 'mgr-1');
+  assert.equal(switched.activeTurn?.turnId, 't-active');
 });
