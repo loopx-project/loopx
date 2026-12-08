@@ -44,7 +44,7 @@ from ..control_plane.work_items.replan_semantics_codec import receipt_bound_succ
 from ..control_plane.work_items.semantic_replan_writeback import (
     qualify_replan_writeback,
 )
-from ..history import load_index, load_registry
+from ..history import load_index_snapshot, load_registry
 from ..paths import resolve_runtime_root
 from ..registry import registry_goals
 from .post_writeback import (
@@ -399,9 +399,12 @@ def _validated_replan_successor_obligation(
     )
     todo_fields = canonical["_todo_fields"]
     state_text = ""
-    existing_runs, _ = load_index(
-        runtime_root / "goals" / args.goal_id / "runs" / "index.jsonl"
-    )
+    # Qualification uses recorded decision history. Artifact availability is
+    # a separate read-time observation and cannot validate a replan obligation.
+    existing_runs = load_index_snapshot(
+        runtime_root / "goals" / args.goal_id / "runs" / "index.jsonl",
+        include_artifact_status=False,
+    ).records
     newest_first_runs = [
         run
         for _, run in sorted(

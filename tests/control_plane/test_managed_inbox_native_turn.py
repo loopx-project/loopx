@@ -4,7 +4,6 @@ import json
 import subprocess
 import sys
 import time
-from pathlib import Path
 
 import pytest
 
@@ -614,3 +613,242 @@ def test_live_group_mention_steers_running_turn_and_deduplicates_idle_fallback(
         project=project, config_path=config, events=[event], execute=True
     )
     assert duplicate["duplicate_count"] == 1 and duplicate["accepted_count"] == 0
+
+
+@pytest.mark.parametrize("storage_provider", ["file", "sqlite"])
+def test_live_steering_completing_while_immediate_post_in_flight_settles_final_answer(
+    environment, cart_host, storage_provider, monkeypatch
+):
+    """If the steered Turn finishes while the immediate receipt post is paused, final answer, OnIt cleanup, and ACK still settle."""
+    import threading
+
+    from loopx.extensions.lark import inbox_reply
+    from loopx.extensions.lark.event_inbox import is_lark_event_inbox_processed
+
+    configure, *_ = environment
+    configure(storage_provider)
+    actions, request, controller, capture, project, runtime = cart_host
+    binary = runtime / "synthetic-codex"
+    marker = '        if "typed terminal failure" in json.dumps'
+    code = binary.read_text()
+    assert code.count(marker) == 1
+    binary.write_text(
+        code.replace(
+            marker,
+            f'        if __import__("pathlib").Path({str(project / "hold-turn")!r}).exists():\n            continue\n'
+            + marker,
+        )
+    )
+    _, ids, _ = create_cart(cart_host)
+    sid = ids["session_id"]
+    (check,) = [
+        p
+        for p in actions.list(goal_id="cart-repair", context_kind="goal")
+        if p["action_kind"] == "goal.acceptance.check"
+    ]
+    assert request(f"/api/actions/{check['proposal_id']}/apply", {})[0] == 200
+    config = configure_inbox(controller, runtime, project, "cart-repair")
+    cfg = json.loads(config.read_text())
+    cfg["reply"]["bot_app_id"] = "cli_test"
+    cfg["reply"]["received_reaction_emoji"] = "Get"
+    cfg["reply"]["processing_reaction_emoji"] = "OnIt"
+    chat_id = str(cfg["reply"]["chat_id"])
+    bot_name = str(cfg["reply"]["bot_display_name"])
+    config.write_text(json.dumps(cfg))
+    endpoint = f"/api/chat/sessions/{sid}/native-turn"
+    assert (
+        request(
+            endpoint,
+            {"agent_id": "codex", "continue_goal": True, "reply_route": "default"},
+        )[0]
+        == 200
+    )
+
+    immediate_post_entered = threading.Event()
+    release_immediate_post = threading.Event()
+    lock = threading.Lock()
+    state: dict[str, object] = {
+        "seq": 0,
+        "created_reactions": [],
+        "deleted_reactions": [],
+        "sent_replies": [],
+        "messages": {},
+    }
+
+    def controlled_runner(args):
+        call = list(args)
+        if call[3:6] == ["auth", "status", "--verify"]:
+            return {
+                "returncode": 0,
+                "stdout": json.dumps(
+                    {
+                        "identities": {
+                            "bot": {
+                                "available": True,
+                                "verified": True,
+                                "appName": bot_name,
+                            }
+                        }
+                    }
+                ),
+                "stderr": "",
+            }
+        if call[3:6] == ["im", "chats", "get"]:
+            return {"returncode": 0, "stdout": "{}", "stderr": ""}
+        if call[3:6] == ["im", "reactions", "create"]:
+            message_id = call[call.index("--message-id") + 1]
+            data = json.loads(call[call.index("--data") + 1])
+            emoji = data["reaction_type"]["emoji_type"]
+            with lock:
+                state["seq"] = int(state["seq"]) + 1
+                rid = f"react_{state['seq']}_{emoji}"
+                state["created_reactions"].append((message_id, emoji, rid))
+            return {
+                "returncode": 0,
+                "stdout": json.dumps({"ok": True, "data": {"reaction_id": rid}}),
+                "stderr": "",
+            }
+        if call[3:6] == ["im", "reactions", "delete"]:
+            message_id = call[call.index("--message-id") + 1]
+            rid = call[call.index("--reaction-id") + 1]
+            with lock:
+                state["deleted_reactions"].append((message_id, rid))
+            return {"returncode": 0, "stdout": json.dumps({"ok": True}), "stderr": ""}
+        if "+messages-reply" in call or "+messages-send" in call:
+            msg_type = call[call.index("--msg-type") + 1] if "--msg-type" in call else "text"
+            content = call[call.index("--content") + 1] if "--content" in call else ""
+            if "--dry-run" in call:
+                return {
+                    "returncode": 0,
+                    "stdout": json.dumps(
+                        {"data": {"api": [{"body": {"msg_type": msg_type, "content": content}}]}},
+                        ensure_ascii=False,
+                    ),
+                    "stderr": "",
+                }
+            text = ""
+            if msg_type == "post" and content:
+                text = json.loads(content)["zh_cn"]["content"][0][0]["text"]
+            if text == "已送达当前回合。":
+                immediate_post_entered.set()
+                assert release_immediate_post.wait(timeout=15)
+            with lock:
+                state["seq"] = int(state["seq"]) + 1
+                reply_id = f"om_reply_{state['seq']}"
+                source_id = call[call.index("--message-id") + 1] if "--message-id" in call else None
+                state["sent_replies"].append(
+                    {
+                        "reply_id": reply_id,
+                        "source_message_id": source_id,
+                        "msg_type": msg_type,
+                        "text": text,
+                    }
+                )
+                state["messages"][reply_id] = {
+                    "message_id": reply_id,
+                    "chat_id": chat_id,
+                    "msg_type": msg_type,
+                    "content": text,
+                }
+            return {"returncode": 0, "stdout": json.dumps({"message_id": reply_id}), "stderr": ""}
+        if "+messages-mget" in call:
+            mid = call[call.index("--message-ids") + 1]
+            with lock:
+                row = state["messages"].get(mid)
+            return {
+                "returncode": 0,
+                "stdout": json.dumps({"items": [row] if row else []}, ensure_ascii=False),
+                "stderr": "",
+            }
+        raise AssertionError(f"unexpected lark-cli call: {call}")
+
+    monkeypatch.setattr(inbox_reply, "_default_runner", controlled_runner)
+
+    (project / "execute-native").write_text("read-only")
+    (project / "hold-turn").touch()
+    offset = capture.stat().st_size
+    status, accepted = request(
+        endpoint,
+        {
+            "agent_id": "codex",
+            "operation_id": "cart-race",
+            "todo_id": ids["todo_ids"][0],
+        },
+    )
+    assert status == 202, accepted
+    tid = accepted["turn"]["turn_id"]
+    for _ in range(150):
+        turn = controller.store.load_turn(sid, tid)
+        if turn.get("upstream_turn_id") and turn["status"] == "running":
+            break
+        time.sleep(0.05)
+    assert turn.get("upstream_turn_id")
+
+    stamp = str(int(time.time() * 1000))
+    event = {
+        "schema_version": "lark_event_inbox_event_v0",
+        "message_id": "om_live_race",
+        "event_id": "evt_live_race",
+        "route_key": "default",
+        "content": "Please report cart verification result.",
+        "sender_type": "user",
+        "sender_id": "ou_reader",
+        "create_time": stamp,
+        "mentions": [{"name": bot_name, "id": {"open_id": "cli_test"}}],
+    }
+    assert (
+        ingest_lark_event_inbox(
+            project=project,
+            config_path=config,
+            events=[event],
+            live_received_at_ms=int(stamp),
+            execute=True,
+        )["accepted_count"]
+        == 1
+    )
+
+    pump_errors: list[Exception] = []
+
+    def _run_pump() -> None:
+        try:
+            pump_managed_session_monitors(controller)
+        except Exception as exc:  # pragma: no cover - surfaced below
+            pump_errors.append(exc)
+
+    pump_thread = threading.Thread(target=_run_pump, daemon=True)
+    pump_thread.start()
+    try:
+        # Pause while immediate "已送达当前回合。" post is in flight.
+        assert immediate_post_entered.wait(timeout=10), "immediate receipt post did not start"
+        if (project / "hold-turn").exists():
+            (project / "hold-turn").unlink()
+        # Turn completes BEFORE immediate receipt post is released.
+        finished = controller.wait_for_turn(session_id=sid, turn_id=tid, timeout_sec=10)
+        assert finished["status"] == "completed", finished.get("error")
+    finally:
+        release_immediate_post.set()
+        pump_thread.join(timeout=10)
+        if (project / "hold-turn").exists():
+            (project / "hold-turn").unlink()
+
+    assert not pump_thread.is_alive()
+    assert not pump_errors
+
+    calls = [json.loads(line) for line in capture.read_bytes()[offset:].splitlines()]
+    steers = [c["params"] for c in calls if c.get("method") == "turn/steer"]
+    assert len(steers) == 1
+
+    sent_replies = list(state["sent_replies"])
+    immediate_replies = [r for r in sent_replies if r["text"] == "已送达当前回合。"]
+    final_replies = [r for r in sent_replies if r["text"] != "已送达当前回合。"]
+    assert len(immediate_replies) == 1
+    assert len(final_replies) == 1
+    assert final_replies[0]["msg_type"] == "post"
+    assert final_replies[0]["text"].strip()
+
+    created_pairs = [(m, e) for m, e, _r in state["created_reactions"]]
+    assert ("om_live_race", "Get") in created_pairs
+    assert ("om_live_race", "OnIt") in created_pairs
+    deleted_onit = [m for m, r in state["deleted_reactions"] if "OnIt" in r]
+    assert deleted_onit == ["om_live_race"]
+    assert is_lark_event_inbox_processed(project=project, config_path=config, message_id="om_live_race") is True

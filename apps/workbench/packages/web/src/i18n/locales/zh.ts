@@ -3203,6 +3203,8 @@ export const zh = {
   'loopx.research.exportedNotice': (count: number) => `已导出 ${count} 条规范记录（JSON 快照）。`,
   'loopx.research.exportError': (detail: string) => `导出研究快照失败：${detail}`,
   'loopx.tabReports': '战报审阅',
+  'loopx.reports.downloadMarkdown': '下载 Markdown',
+  'loopx.reports.downloadFailed': '下载未能开始，请重试。',
   'loopx.reports.title': '战报审阅',
   'loopx.reports.refresh': '刷新',
   'loopx.reports.loading': '正在读取战报审阅队列…',

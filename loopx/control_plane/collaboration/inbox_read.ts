@@ -1,4 +1,4 @@
-import {peerMessage, peerMessageNames, peerReturnRoute, updatePeerReceiver, withPeerMailbox} from "./inbox_sqlite_reader.ts";
+import {assertFiniteJsonNumbers, peerMessage, peerMessageNames, peerReturnRoute, updatePeerReceiver, withPeerMailbox} from "./inbox_sqlite_reader.ts";
 import deliveryContract from "./return_delivery_contract.json" with {type: "json"};
 /** Local Inbox read transactions; provider observations remain explicit Host IO. */
 import {createHash, randomBytes} from "node:crypto";
@@ -43,7 +43,15 @@ type InboxSource = Readonly<{root: string; goal: string; agent: string; scope: J
   turnStartCandidates?: {incoming: string[]; outgoing: string[]; returning: string[]}}>;
 type ReturnDelivery = Readonly<{key: string; request: JsonObject; reply: JsonObject}>;
 type PeerReturnPage = Readonly<{scope: string; afterOperation: string; afterResult: string}>;
-type ResultReads = {keys?: string[]; replies: Map<string, JsonObject>};
+type ResultReads = {
+  keys?: string[];
+  diskFiles?: ReadonlySet<string>;
+  replies: Map<string, JsonObject>;
+  observations?: Map<string, JsonObject>;
+  decision?: JsonObject;
+};
+const STRICT_UTF8 = new TextDecoder("utf-8", {fatal: true, ignoreBOM: true});
+const EMPTY_DISK_FILES: ReadonlySet<string> = new Set();
 
 function fail(message: string): never { throw new EffectRuntimeRequestError(message); }
 function missing(error: unknown): boolean { return (error as NodeJS.ErrnoException)?.code === "ENOENT"; }
@@ -94,10 +102,8 @@ function readFileRecord(path: string): JsonObject {
     const bytes = buffer.subarray(0, size);
     let parsed: unknown;
     try {
-      parsed = JSON.parse(new TextDecoder("utf-8", {fatal: true, ignoreBOM: true}).decode(bytes), (_key, value) => {
-        if (typeof value === "number" && !Number.isFinite(value)) throw new SyntaxError("non-finite record value");
-        return value;
-      });
+      parsed = JSON.parse(STRICT_UTF8.decode(bytes));
+      assertFiniteJsonNumbers(parsed);
     }
     catch (error) {
       if (!(error instanceof SyntaxError || error instanceof TypeError)) throw error;
@@ -106,10 +112,14 @@ function readFileRecord(path: string): JsonObject {
     return requireJsonObject(parsed, "manager context record");
   } finally { closeSync(fd); }
 }
+function readDirJsonNames(folder: string): string[] | null {
+  try { return readdirSync(toNamespacedPath(folder)).filter(name => name.endsWith(".json")); }
+  catch (error) { if (missing(error)) return null; throw error; }
+}
 function names(folder: string, resultsAfter?: string): string[] {
   const messages = peerMessageNames(folder, resultsAfter);
-  try { return [...new Set([...readdirSync(toNamespacedPath(folder)).filter(name => name.endsWith(".json")), ...messages])].sort(); }
-  catch (error) { if (missing(error)) return messages.sort(); throw error; }
+  const disk = readDirJsonNames(folder);
+  return disk === null ? messages.sort() : [...new Set([...disk, ...messages])].sort();
 }
 function candidateNames(folder: string, resultsAfter?: string): string[] {
   return names(folder, resultsAfter).filter(name => name.endsWith(".json") && BARE_SHA256_PATTERN.test(name.slice(0, -5)));
@@ -191,9 +201,9 @@ function observe(path: string): JsonObject {
     return {state: "unavailable"};
   }
 }
-function resultKeys(folder: string, includeDeliveryFiles = false): string[] {
+function resultKeysFromNames(entries: readonly string[], includeDeliveryFiles = false): string[] {
   const keys = new Set<string>();
-  for (const name of names(folder)) {
+  for (const name of entries) {
     if (!name.endsWith(".json")) continue;
     const key = includeDeliveryFiles && name.endsWith(".delivery.json")
       ? name.slice(0, -".delivery.json".length) : name.slice(0, -5);
@@ -204,9 +214,28 @@ function resultKeys(folder: string, includeDeliveryFiles = false): string[] {
       return rank(left) - rank(right) || (left < right ? -1 : left > right ? 1 : 0);
     });
 }
+function resultKeys(folder: string, includeDeliveryFiles = false): string[] {
+  return resultKeysFromNames(names(folder), includeDeliveryFiles);
+}
 function observedResultKeys(folder: string, reads?: ResultReads): string[] {
   if (!reads) return resultKeys(folder);
-  return reads.keys ??= resultKeys(folder);
+  if (reads.keys !== undefined) return reads.keys;
+  const messages = peerMessageNames(folder);
+  const disk = readDirJsonNames(folder);
+  reads.diskFiles = disk === null ? EMPTY_DISK_FILES : new Set(disk);
+  const all = disk === null ? messages : [...new Set([...disk, ...messages])];
+  reads.keys = resultKeysFromNames(all, false);
+  return reads.keys;
+}
+function observedResultObservation(key: string, reply: JsonObject, reads?: ResultReads): JsonObject {
+  const cached = reads?.observations?.get(key);
+  if (cached) return cached;
+  const obs = resultObservation(key, reply);
+  if (reads) {
+    reads.observations ??= new Map();
+    reads.observations.set(key, obs);
+  }
+  return obs;
 }
 function readResult(folder: string, key: string, reads?: ResultReads): JsonObject {
   const observed = reads?.replies.get(key);
@@ -228,25 +257,31 @@ function resultObservation(key: string, reply: JsonObject): JsonObject {
 function receiptState(root: string, row: JsonObject, reads?: ResultReads): JsonObject {
   const id = requestId(row.request_id), folder = join(root, "replies", id);
   const route = join(root, "roundtrips", id + ".json");
+  const keys = observedResultKeys(folder, reads);
+  const decision = observe(join(root, "decisions", id + ".json"));
+  if (reads) reads.decision = decision;
+  const conclusion = reads?.diskFiles !== undefined && !keys.includes("conclusion")
+    ? {state: "absent"}
+    : observe(join(folder, "conclusion.json"));
   const observation: JsonObject = {request: Object.fromEntries(["request_id", "goal_id", "agent_id", "source_id", "goal_ref"]
     .filter(key => Object.hasOwn(row, key)).map(key => [key, row[key]])),
   route_present: present(route) || (row.source_kind === "peer" && row.recipient === undefined && peerReturnRoute(id) !== null),
-  decision: observe(join(root, "decisions", id + ".json")), conclusion: observe(join(folder, "conclusion.json"))};
+  decision, conclusion};
   if (Object.hasOwn(row, "request_control")) {
     observation.request = row;
     observation.read = observe(join(root, "reads", id + ".json"));
   }
   // Later conclusions may retain an explicit remainder, also on legacy requests.
   // Read their existing immutable chain; never infer scope from reply prose or Todos.
-  observation.results = observedResultKeys(folder, reads).map(key => {
+  observation.results = keys.map(key => {
     try {
       const initial = jsonObject(observation.conclusion);
       if (key === "conclusion" && initial?.state === "read") {
         const reply = requireJsonObject(initial.value, "initial conclusion");
         reads?.replies.set(key, reply);
-        return resultObservation(key, reply);
+        return observedResultObservation(key, reply, reads);
       }
-      return resultObservation(key, readResult(folder, key, reads));
+      return observedResultObservation(key, readResult(folder, key, reads), reads);
     }
     catch (error) { if (!recordFailure(error)) throw error; return {unavailable: true}; }
   });
@@ -417,13 +452,13 @@ async function pendingPage(source: InboxSource, params: JsonObject, boundReader:
       "The end of a page sequence is not work completion."};
 }
 function inspectResult(root: string, row: JsonObject, key: string, reply: JsonObject,
-    observations?: JsonObject[]): JsonObject | null {
+    observations?: JsonObject[], reads?: ResultReads): JsonObject | null {
   const folder = join(root, "replies", requestId(row.request_id));
   try {
     const results = observations ?? (reply.update_id != null || reply.phase === "decision" ? resultKeys(folder).map(candidate =>
       resultObservation(candidate, readRecord(join(folder, candidate + ".json")))) : [resultObservation(key, reply)]);
     const legacy = Object.hasOwn(row, "request_control") || Object.hasOwn(reply, "request_revision")
-      ? observe(join(root, "decisions", String(row.request_id) + ".json")) : {};
+      ? (reads?.decision ?? observe(join(root, "decisions", String(row.request_id) + ".json"))) : {};
     const inspected = planCollaborationResult({request: row, phase: reply.phase, text: reply.text,
       decision: reply.decision, update_id: reply.update_id, attachments: reply.attachments,
       remaining_work: reply.remaining_work,
@@ -431,9 +466,15 @@ function inspectResult(root: string, row: JsonObject, key: string, reply: JsonOb
     return (reply.result_key ?? reply.phase) === key ? inspected : null;
   } catch (error) { if (!recordFailure(error)) throw error; return null; }
 }
-function returnConsumed(root: string, key: string, row: JsonObject, reply: JsonObject, agent: unknown): boolean {
-  const path = join(root, "replies", requestId(row.request_id), key + ".consumed.json");
-  const saved = present(path) ? readRecord(path) : peerMessage(path);
+function readFileRecordIfPresent(path: string): JsonObject | null {
+  try { return readFileRecord(path); }
+  catch (error) { if (missing(error)) return null; throw error; }
+}
+function returnConsumed(root: string, key: string, row: JsonObject, reply: JsonObject, agent: unknown, reads?: ResultReads): boolean {
+  const fileName = key + ".consumed.json";
+  const path = join(root, "replies", requestId(row.request_id), fileName);
+  const saved = peerMessage(path) ?? (reads?.diskFiles !== undefined && !reads.diskFiles.has(fileName)
+    ? null : readFileRecordIfPresent(path));
   if (!saved) return false;
   const expected: JsonObject = {request_id: row.request_id,
     ...(row.recipient ? {recipient: row.recipient, requester: row.requester} : {goal_id: row.goal_id,
@@ -481,7 +522,7 @@ async function collectReturns(source: InboxSource, page: PeerReturnPage | null =
   const folder = join(source.root, "peer-operations", digest(target(source)));
   const paths = source.turnStartCandidates?.returning ?? names(folder, page?.afterOperation ?? "");
   for (const [index, name] of paths.entries()) {
-    if (index > 0 && index % 128 === 0) await yieldToRuntime();
+    if (index > 0 && index % 16 === 0) await yieldToRuntime();
     const operationId = name.slice(0, -5);
     if (!name.endsWith(".json") || !BARE_SHA256_PATTERN.test(operationId) || operationId < (page?.afterOperation ?? "")) continue;
     const path = join(folder, name);
@@ -609,9 +650,17 @@ function replyStatuses(root: string, row: JsonObject, reconciliation = false, re
     const unreadable = {...identity, status: "explicit_unverified", created_at: null, delivered_at: null, error: "delivery_state_unreadable"};
     try {
       reply = readResult(folder, key, reads);
-      const path = join(folder, key + ".delivery.json");
-      const hasReceipt = present(path);
-      state = hasReceipt ? readRecord(path) : {};
+      const deliveryName = key + ".delivery.json";
+      const path = join(folder, deliveryName);
+      let hasReceipt: boolean;
+      if (!reconciliation && reads?.diskFiles !== undefined && !reads.diskFiles.has(deliveryName)) {
+        hasReceipt = false;
+        state = {};
+      } else {
+        const loaded = readFileRecordIfPresent(path);
+        hasReceipt = loaded !== null;
+        state = loaded ?? {};
+      }
       if (reconciliation && hasReceipt && !Object.hasOwn(state, "status")) fail("return receipt missing status");
       if (reconciliation && (["request_id", "goal_id", "agent_id", "source_id", "goal_ref"].some(
         field => !equal(row[field], reply[field])) || reply.phase !== phase || (reply.result_key ?? phase) !== key ||
@@ -675,7 +724,7 @@ async function returnReconciliation(source: InboxSource, params: JsonObject): Pr
   const rows: JsonObject[] = [];
   let open = 0, unknownAge = 0, unreadable = 0, due = 0, oldestKnown: number | null = null;
   for (const [i, name] of files.entries()) {
-    if (i > 0 && i % 128 === 0) await yieldToRuntime();
+    if (i > 0 && i % 16 === 0) await yieldToRuntime();
     if (!name.endsWith(".json") || !BARE_SHA256_PATTERN.test(name.slice(0, -5))) continue;
     try {
       const row = entry(source, name.slice(0, -5));
@@ -714,14 +763,14 @@ function agendaResults(root: string, row: JsonObject, returns?: JsonObject[], re
   const replies = observedResultKeys(folder, reads).map(key => ({key, reply: readResult(folder, key, reads)}));
   // Reuse immutable request-local observations; each result still goes through
   // the publication validator and its current delivery/consumption readback.
-  const observations = replies.map(({key, reply}) => resultObservation(key, reply));
+  const observations = replies.map(({key, reply}) => observedResultObservation(key, reply, reads));
   return replies.flatMap(({key, reply}) => {
     if (reply.phase !== "conclusion") return [];
-    if (!inspectResult(root, row, key, reply, observations)) fail("delegation result identity unavailable");
+    if (!inspectResult(root, row, key, reply, observations, reads)) fail("delegation result identity unavailable");
     const delivery = statuses.get(key);
     return [{result_key: key, request_revision: reply.request_revision ?? 1, status: delivery?.status,
       ...(delivery?.error === "manager_return_payload_conflict" ? {error: delivery.error} : {}),
-      consumed: row.source_kind === "peer" && returnConsumed(root, key, row, reply, row.source_agent_id)}];
+      consumed: row.source_kind === "peer" && returnConsumed(root, key, row, reply, row.source_agent_id, reads)}];
   });
 }
 function linksReceipt(root: string, row: JsonObject): {value: JsonObject; unavailable: boolean} {
@@ -758,9 +807,10 @@ function agendaEntry(source: InboxSource, direction: "incoming" | "outgoing", pa
 }
 
 function observeDelegation(source: InboxSource, direction: "incoming" | "outgoing", row: JsonObject): JsonObject {
-  const state = receiptState(source.root, row), links = linksReceipt(source.root, row);
+  const reads: ResultReads = {replies: new Map()};
+  const state = receiptState(source.root, row, reads), links = linksReceipt(source.root, row);
   let results: JsonObject[] = [], evidenceUnavailable = links.unavailable;
-  try { results = agendaResults(source.root, row); }
+  try { results = agendaResults(source.root, row, undefined, reads); }
   catch (error) { if (!recordFailure(error)) throw error; evidenceUnavailable = true; }
   return delegationObservation(direction, row, state, links, results, evidenceUnavailable);
 }
@@ -769,7 +819,7 @@ async function outgoingSummaryPage(source: InboxSource, scope: string, after: st
   const folder = join(source.root, "peer-operations", digest(target(source))), items: JsonObject[] = [];
   let unavailableCount = 0, cursorAfter = after;
   for (const [index, name] of names(folder).entries()) {
-    if (index > 0 && index % 128 === 0) await yieldToRuntime();
+    if (index > 0 && index % 16 === 0) await yieldToRuntime();
     const key = name.slice(0, -5);
     if (!name.endsWith(".json") || !BARE_SHA256_PATTERN.test(key) || key <= after) continue;
     let row: JsonObject | null;
@@ -801,7 +851,7 @@ async function turnContext(source: InboxSource, params: JsonObject): Promise<Jso
     const paths = source.turnStartCandidates?.[direction] ?? candidateNames(folder);
     complete &&= paths.length <= 2000;
     for (const [index, name] of paths.slice(0, 2000).entries()) {
-      if (index > 0 && index % 128 === 0) await yieldToRuntime();
+      if (index > 0 && index % 16 === 0) await yieldToRuntime();
       let row: JsonObject | null;
       try { row = agendaEntry(source, direction, join(folder, name)); }
       catch (error) { if (!recordFailure(error)) throw error; unavailable++; continue; }

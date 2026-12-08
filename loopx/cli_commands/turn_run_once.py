@@ -116,6 +116,7 @@ def execute_turn_run_once(
     turn_start_hook_dispatch: Mapping[str, Any] | None = None,
     native_host_runner: Callable[..., dict[str, Any]] | None = None,
     native_session_binding_resolver: Callable[[Mapping[str, Any]], dict[str, Any]] | None = None,
+    native_host_usage_readback: Callable[[], Mapping[str, Any] | None] | None = None,
     native_completion_lease_resolver: Callable[[], Mapping[str, Any]] | None = None,
     native_task_validator: Callable[[Mapping[str, Any], Mapping[str, Any]], Mapping[str, Any]] | None = None,
     recorded_execution_context: dict[str, Any] | None = None,
@@ -898,6 +899,7 @@ def execute_turn_run_once(
                 operator_inbox_urgency_projector=operator_inbox_urgency_projector,
                 turn_start_hook_dispatch=turn_start_hook_dispatch, goal_ref=goal_ref,
                 fresh_dispatch=dispatch_operation is not None,
+                native_in_process_host=bool(args.host == "oar" and native_host_runner is not None),
             )
             if dispatch_operation is not None:
                 current = launch["current"]
@@ -966,7 +968,7 @@ def execute_turn_run_once(
             host_argv=raw_argv,
             host_adapter_request_schema=getattr(args, "host_adapter_request_schema", None),
             host_runner=wiring.host_runner,
-            host_usage_readback=wiring.read_host_usage if wiring.observe_codex_usage else None,
+            host_usage_readback=wiring.read_host_usage if wiring.observe_codex_usage else native_host_usage_readback,
             session_binding_resolver=wiring.session_binding_resolver,
             project=project,
             runtime_root=runtime_root,

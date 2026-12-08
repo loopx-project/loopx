@@ -20,7 +20,10 @@ from ..effect_runtime import (
 )
 from ..runtime.time import now_utc_iso
 from .goal_ref_validation import exact_goal_ref
-from .goal_amendment_proposal import (_derive_open_replan_obligation_inventory, _open_replan_obligation_inventory)
+from ..status.autonomous_replan_projection import (
+    derive_open_replan_obligation_inventory as _derive_open_replan_obligation_inventory,
+    open_replan_obligation_inventory as _open_replan_obligation_inventory,
+)
 from .source_session_registry_state import current_goal_ref
 from .source_session_turn_effects import source_turn_effect_gate_path
 from .goal_frontier.ack_policy import replan_successor_transition_ack, autonomous_replan_ack_satisfies_obligation

@@ -323,10 +323,13 @@ def load_receipt_replan_ack_candidates(
     admission_event_id: str | None = None,
 ) -> list[AckObject]:
     """Read exact recovery candidates without widening ordinary status history."""
-    from ...history import load_index
+    from ...history import load_index_snapshot
     from ..runtime.time import chronology_key
 
-    runs, _ = load_index(runtime_root / "goals" / goal_id / "runs" / "index.jsonl")
+    runs = load_index_snapshot(
+        runtime_root / "goals" / goal_id / "runs" / "index.jsonl",
+        include_artifact_status=False,
+    ).records
     newest_first = [run for _, run in sorted(enumerate(runs),
         key=lambda item: (*chronology_key(item[1].get("generated_at")), item[0]), reverse=True)]
     return historical_ack_candidates_with_writeback_order(

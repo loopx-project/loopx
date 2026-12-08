@@ -121,6 +121,13 @@ Use `review_execution_contract.verdict_policy` for formal `REQUEST_CHANGES`,
 `APPROVE`, author-owned `COMMENTED` fallbacks and post-merge audit publication.
 Publish the complete checked body using the policy's action and fallback title;
 non-blocking suggestions and merge holds are not automatically review blockers.
+Applying `verdict_policy.finding_proportionality`, do not turn synthetic or
+transient edge cases into blockers when `minimum_repair` violates an
+established single-track repository convention or costs more than the risk;
+when an author posts an evidence-backed `won't fix` reply on an unchanged head,
+reassess that evidence directly (downgrade to non-blocking `APPROVE` or escalate
+with counterevidence for maintainer decision per
+`verdict_policy.author_wont_fix_dispute`).
 Avoid duplicating an equivalent exact-head result.
 
 Build public text from the exact reviewed head; remove local paths, private context, raw

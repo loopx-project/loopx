@@ -50,6 +50,16 @@ export interface ReportReviewDetail {
   markdownArtifact: ReportArtifact | null;
 }
 
+/** A local copy of the already-read edition, never a fresh read or an acceptance receipt. */
+export function reportMarkdownDownload(detail: ReportReviewDetail): { name: string; text: string } | null {
+  if (!detail.markdownArtifact) return null;
+  const stem = (detail.documentTitle ?? detail.row.title).normalize('NFC')
+    .replace(/[^\p{L}\p{N}_-]+/gu, '-').replace(/^-+|-+$/g, '').slice(0, 80) || 'report';
+  const edition = /^[a-f0-9]{64}$/i.test(detail.row.bundleSha256)
+    ? detail.row.bundleSha256.slice(0, 12).toLowerCase() : 'readback';
+  return { name: `report-${stem}-${edition}.md`, text: detail.markdownArtifact.content };
+}
+
 const rec = (value: unknown): Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value)
     ? value as Record<string, unknown>

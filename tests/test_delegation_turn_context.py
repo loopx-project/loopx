@@ -668,8 +668,20 @@ def test_unbound_cli_first_read_leaves_inbox_rows_to_its_required_read(
     path = Path(reference["path"])
     original = path.read_bytes()
     channel = json.loads(original)["interaction_contract"]["agent_channel"]
-    index, = (i for i, row in enumerate(channel["work_context"]["sources"]) if row.get("kind") == "operator_inbox")
-    address = f"/interaction_contract/agent_channel/work_context/sources/{index}/content/unfinished_delegations"
+    work_context = channel["work_context"]
+    sources = work_context.get("sources")
+    if sources is not None:
+        index, = (i for i, row in enumerate(sources) if row.get("kind") == "operator_inbox")
+        address = f"/interaction_contract/agent_channel/work_context/sources/{index}/content/unfinished_delegations"
+    else:
+        # A missing hook response is projected as an unavailable context, not
+        # fabricated empty sources. The same-Turn required read remains usable.
+        assert work_context.get("complete") is False
+        assert any(
+            hook.get("hook_id") == "manager.context_inbox" and hook.get("status") == "partial"
+            for hook in work_context["unavailable_context"]["affected_hooks"]
+        )
+        address = None
     _, first = read_selection(view["first_read_command"])
     if "remaining_read_command" in view:
         _, remaining = read_selection(view["remaining_read_command"])
@@ -678,12 +690,15 @@ def test_unbound_cli_first_read_leaves_inbox_rows_to_its_required_read(
     assert first[cli + "/selection_required"] is True
     assert first[cli + "/spend_allowed_now"] is False
     assert first["/interaction_contract/agent_channel/delivery_allowed"] is False
-    agenda_summary = first.get(address, {})
-    assert isinstance(agenda_summary, dict) and "items" not in agenda_summary
-    items_address = address + "/items"
-    assert not any(key == items_address or key.startswith(items_address + "/") for key in first)
-    assert first[address + "/incoming_count"] == len(request_ids) == 23
-    assert first[address + "/omitted_count"] > 0
+    if address is not None:
+        agenda_summary = first.get(address, {})
+        assert isinstance(agenda_summary, dict) and "items" not in agenda_summary
+        items_address = address + "/items"
+        assert not any(key == items_address or key.startswith(items_address + "/") for key in first)
+        assert first[address + "/incoming_count"] == len(request_ids) == 23
+        assert first[address + "/omitted_count"] > 0
+    else:
+        assert not any("/unfinished_delegations" in key for key in first)
     read, = (row for row in first["/interaction_contract/agent_channel/required_reads"] if row.get("kind") == "operator_inbox")
     command = shlex.split(read["command"])
     assert command[0] == str(console)
@@ -776,8 +791,9 @@ def test_unbound_cli_first_read_leaves_inbox_rows_to_its_required_read(
         # The 23-request fixture fits in a handful of declared large pages.
         assert captured_pages <= 8
     assert (largest_reader_output > 5_000) is (reader_output_bytes > 5_000)
-    _, saved = read_selection(view["recovery"]["command"] + " --select " + shlex.quote(address))
-    assert saved[address] == channel["work_context"]["sources"][index]["content"]["unfinished_delegations"]
+    if address is not None:
+        _, saved = read_selection(view["recovery"]["command"] + " --select " + shlex.quote(address))
+        assert saved[address] == sources[index]["content"]["unfinished_delegations"]
     assert path.read_bytes() == original
     assert _heartbeat_receipt_count(runtime, TURN_ID) == 1 and _spend_run_count(runtime) == 0
 

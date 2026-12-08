@@ -12,7 +12,9 @@ import stat
 from typing import Any
 
 from ..control_plane.turn_driver.codex_context import context_delivery_for_arguments
-from ..control_plane.turn_driver.decision_capture import capture_context_recovery as capture_context_recovery
+from ..control_plane.turn_driver.decision_capture import (
+    capture_context_recovery as _capture_context_recovery,
+)
 
 
 def has_explicit_context_read_source(args: argparse.Namespace) -> bool:
@@ -42,6 +44,32 @@ def _private_transport_root(runtime_root: Path) -> str:
     return str(root)
 
 
+def prune_context_delivery_before_allocate(
+    root: Path, runtime_root: Path, value: object = None
+) -> None:
+    """Run bounded opportunistic retention pruning before allocating a new capture directory."""
+    from .context_delivery_retention import (
+        maybe_prune_context_delivery_root,
+        protected_context_delivery_names,
+    )
+
+    maybe_prune_context_delivery_root(
+        root,
+        runtime_root=runtime_root,
+        protected_names=protected_context_delivery_names(root, value),
+    )
+
+
+def capture_context_recovery(
+    value: dict[str, Any], *, runtime_root: Path, index_and_select: bool = True
+) -> dict[str, Any]:
+    """Publish exact write-time facts through the existing generic file reader."""
+    return _capture_context_recovery(
+        value,
+        runtime_root=runtime_root,
+        index_and_select=index_and_select,
+        before_allocate=prune_context_delivery_before_allocate,
+    )
 def apply_context_machine_options(
     args: argparse.Namespace, *, registry_path: Path, runtime_root_arg: str | None,
     heartbeat: bool = False,
