@@ -1376,6 +1376,13 @@ class CodexChatAgentSession:
         from .capabilities.native_chat.codex_adapter import compact_native_history
         return compact_native_history(self, check=check)
 
+    def revert_before_turn(self, before_turn_id: str) -> dict[str, Any]:
+        self._primed_turn_prompt_mode = None
+        if self.oar_backend is not None and self._oar_session_key is not None:
+            raise self._runtime_error("Codex OAR backend does not support thread/revert.")
+        from .capabilities.native_chat.codex_adapter import revert_native_thread_before_turn
+        return revert_native_thread_before_turn(self, before_turn_id)
+
     def steer(self, user_message: str, *, expected_turn_id: str,
               client_message_id: str | None = None) -> str:
         """Inject one user message into the exact active Codex Turn."""

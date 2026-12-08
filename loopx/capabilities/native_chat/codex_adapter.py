@@ -530,6 +530,31 @@ def _compacted_history_headroom(usage: object) -> int | None:
     return max(0, window * 4 // 5 - occupied)
 
 
+def revert_native_thread_before_turn(
+    session: CodexChatAgentSession,
+    before_turn_id: str,
+) -> dict[str, object]:
+    """Replace a Codex app-server thread's persisted history with the prefix before ``before_turn_id``."""
+    target_turn_id = str(before_turn_id or "").strip()
+    if not target_turn_id:
+        raise ValueError("before_turn_id must be a non-empty string")
+    if not session.thread_id:
+        raise session._runtime_error("Codex thread is not bound for thread/revert.")
+    deadline = time.monotonic() + session.response_timeout_sec
+    result = session._request(
+        "thread/revert",
+        {"threadId": session.thread_id, "beforeTurnId": target_turn_id},
+        deadline=deadline,
+    )
+    thread = result.get("thread")
+    if not isinstance(thread, dict):
+        raise session._runtime_error("Codex thread/revert returned an invalid thread payload.")
+    reverted_thread_id = thread.get("id")
+    if isinstance(reverted_thread_id, str) and reverted_thread_id and reverted_thread_id != session.thread_id:
+        raise session._runtime_error("Codex thread/revert returned a mismatched thread id.")
+    return dict(result)
+
+
 def compact_native_history(session: CodexChatAgentSession, *, check: Callable[[], None] | None = None) -> int | None:
     """Finish native history compaction and return observed import headroom."""
     if check is not None:

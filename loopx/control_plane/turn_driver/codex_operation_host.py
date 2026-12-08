@@ -44,6 +44,61 @@ TRANSPORT = "app-server-operation-tools-v0"
 _RUNNING_GOAL_CHECK_SECONDS = 1.0
 
 
+def _downgrade_fold_to_keep_raw(
+    request: Mapping[str, Any],
+    fold: Mapping[str, Any],
+    *,
+    reason: str,
+) -> dict[str, Any]:
+    downgraded = {
+        **dict(fold),
+        "operator": "KeepRaw",
+        "status": "fallback_keep_raw",
+        "fallback_reason": reason,
+        "preserves_raw_state": True,
+        "preserves_prefix_kv": True,
+        "history_erasure_mode": "retain_native_keep_raw",
+        "host_capabilities": list(CODEX_APP_SERVER_HOST_CAPABILITIES.supported_capabilities),
+        "replacement_text": None,
+        "bytes_saved": 0,
+        "net_savings_tokens": None,
+        "error_observation": f"Codex app-server semantic-unit fold kept raw history ({reason}).",
+    }
+    return {**dict(request), "semantic_unit_fold": downgraded}
+
+
+def _apply_in_session_semantic_unit_fold_revert(
+    session: CodexChatAgentSession,
+    request: Mapping[str, Any],
+    *,
+    binding_resumed: bool,
+) -> Mapping[str, Any]:
+    """Execute real ``thread/revert(beforeTurnId)`` for committed in-session folds, failing open to KeepRaw."""
+    raw_fold = request.get("semantic_unit_fold")
+    if not (
+        binding_resumed
+        and isinstance(raw_fold, Mapping)
+        and raw_fold.get("operator") == "FoldToReceipt"
+        and raw_fold.get("history_erasure_mode") == "in_session_surface_replace"
+    ):
+        return request
+    reclaim_bounds = raw_fold.get("reclaim_bounds")
+    raw_before_turn = (
+        raw_fold.get("before_turn_id")
+        or raw_fold.get("anchor_turn_id")
+        or (reclaim_bounds.get("before_turn_id") if isinstance(reclaim_bounds, Mapping) else None)
+    )
+    before_turn_id = raw_before_turn.strip() if isinstance(raw_before_turn, str) else ""
+    if not before_turn_id:
+        return _downgrade_fold_to_keep_raw(request, raw_fold, reason="missing_revert_anchor")
+    try:
+        session.revert_before_turn(before_turn_id)
+    except (CodexChatAgentError, ValueError):
+        return _downgrade_fold_to_keep_raw(request, raw_fold, reason="host_revert_failed")
+    updated_fold = {**dict(raw_fold), "reverted_before_turn_id": before_turn_id}
+    return {**dict(request), "semantic_unit_fold": updated_fold}
+
+
 def run_codex_operation_host(
     request: Mapping[str, Any],
     *,
@@ -250,6 +305,11 @@ def run_codex_operation_host(
             admission.require_running(operation="codex_operation_turn_continue")
             next_goal_check = time.monotonic() + _RUNNING_GOAL_CHECK_SECONDS
 
+        request = _apply_in_session_semantic_unit_fold_revert(
+            session,
+            request,
+            binding_resumed=binding is not None,
+        )
         input_text, result_schema = prepare_codex_cli_input(request)
         result = session.send(
             input_text

@@ -1429,7 +1429,12 @@ export function buildSemanticUnitFoldSwap(rawRequest: JsonObject): JsonObject {
     amortized_net_savings_tokens: tokenGate.amortized_net_savings_tokens,
     min_net_savings_tokens: tokenGate.min_net_savings_tokens,
     tokenizer: tokenGate.tokenizer,
-    ...(erasureSafety !== null ? {history_erasure_mode: erasureSafety.executionMode} : {}),
+    ...(erasureSafety !== null
+      ? {
+          history_erasure_mode: erasureSafety.executionMode,
+          host_capabilities: [...erasureSafety.hostCapabilities],
+        }
+      : {}),
   };
 
   if (fallbackReason !== null) {
