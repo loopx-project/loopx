@@ -22,7 +22,7 @@ import { isOptimisticThreadId, mergeOptimisticEvents, mergeServerThreads, runOpt
 import { cachedRouterThreadId, rememberRouterThreadId } from './history-cache';
 import { useReadingPosition } from './use-reading-position';
 import type { WorkMode, WritingStage } from './api';
-import { forkBlocked, useThreadActions } from './components/ThreadActions';
+import { forkBlocked, isGoalMainConversationThread, useThreadActions } from './components/ThreadActions';
 import { HandoffComposer, type HandoffTarget } from './components/HandoffComposer';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent, type ComponentProps, type ReactNode } from 'react';
 import { DEFAULT_APPEARANCE, type Theme } from './appearance';
@@ -114,8 +114,10 @@ import { AccessSettings } from './components/AccessSettings';
 import { PwaInstallPromotion, PwaInstallSettings } from './components/PwaInstall';
 import { LinkLoginNotice, useAuthKind } from './components/LinkLoginNotice';
 import { StewardPage } from './components/StewardPage';
+import { StewardBoard } from './components/StewardBoard';
 import { StewardSignalReview } from './components/StewardSignalReview';
 import { StewardOverview } from './components/StewardOverview';
+import { buildStewardBoardModel, useStewardSurface, type StewardBoardLaneId } from './loopx/steward-board';
 import { useLoopxStatus } from './loopx/use-status';
 import { needsYouGoalIds, resolveStewardMonitorGoal, sortGoalTree } from './loopx/status';
 import { fetchLarkBridgeSnapshot, resolveBoundStewardGoalId, type LarkBridgeSnapshot } from './loopx/lark-bridge';
@@ -971,6 +973,9 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   }, []);
   const onNotesChange = useCallback((notes: DraftNote[]) => onNotesChangeFor(composerDraftKey, notes), [composerDraftKey, onNotesChangeFor]);
   useEffect(() => () => onNotesChangeFor(composerDraftKey, []), [composerDraftKey, onNotesChangeFor]);
+  const stewardDraftKey = hostId ? `host:${hostId}:steward` : 'steward';
+  const onStewardNotesChange = useCallback((notes: DraftNote[]) => onNotesChangeFor(stewardDraftKey, notes), [stewardDraftKey, onNotesChangeFor]);
+  useEffect(() => () => onNotesChangeFor(stewardDraftKey, []), [stewardDraftKey, onNotesChangeFor]);
   // The passage a side chat was opened for, if one is open.
   const [sideAsk, setSideAsk] = useState<{ text: string; nonce: number; source?: Thread } | null>(null);
   // A message waiting for the user to confirm sending into a session the terminal also used.
@@ -1266,6 +1271,26 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     }
     return { dispatchedChildren: byParent, dispatchedParentByChild: parentByChild };
   }, [stewardTasks, threads]);
+
+  // Typed set of Goal main-conversation thread IDs (never inferred from thread titles/prose).
+  const baseGoalMainThreadIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const thread of threads) {
+      if (dispatchedParentByChild.has(thread.id)) continue;
+      if (isGoalMainConversationThread(thread)) ids.add(thread.id);
+    }
+    for (const task of stewardTasks) {
+      const parentId = task.returnRoute?.parentThreadId
+        ?? (task.returnRoute?.channel === 'main_conversation' ? task.returnRoute.originId : undefined);
+      if (parentId && task.returnRoute?.goalId && !dispatchedParentByChild.has(parentId)) {
+        ids.add(parentId);
+      }
+    }
+    return ids;
+  }, [threads, stewardTasks, dispatchedParentByChild]);
+  const isGoalMainThreadRef = useRef<(thread: Thread) => boolean>(
+    (thread) => isGoalMainConversationThread(thread, baseGoalMainThreadIds),
+  );
 
   const topLevelThreads = useMemo(() => ownRows(threads), [threads]);
   // Her conversation is reached through her, from the sidebar's own row and the desk, not listed twice.
@@ -1953,6 +1978,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   const [gitOpen, setGitOpen] = useState(false);
   const [referenceId, setReferenceId] = useState<string | null>(null);
   const [entityDetail, setEntityDetail] = useState<EntityTarget | null>(null);
+  const [entityFromStewardBoard, setEntityFromStewardBoard] = useState(false);
   const [externalPeek, setExternalPeek] = useState<ExternalPeekTarget | null>(null);
   const referenceOrigin = useRef<{ focus: HTMLElement | null; top: number; offset: number } | null>(null);
   const entityOrigin = useRef<{ focus: HTMLElement | null; top: number } | null>(null);
@@ -1988,15 +2014,17 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     setFiles(null); setTraceOpen(false); setGitOpen(false); setAgentsOpen(false); setOverviewDetail(null); setPreview(null); setDiffFile(null); setPicture(null); setTermOpen(false); setExternalPeek(null); setEntityDetail(null);
     setReferenceId(resolvedId);
   };
-  const openEntityDetail = useCallback((target: EntityTarget) => {
+  const openEntityDetail = useCallback((target: EntityTarget, fromBoard = false) => {
     const focus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     entityOrigin.current ??= { focus, top: scrollerRef.current?.scrollTop ?? 0 };
     stickToBottom.current = false;
     setFiles(null); setTraceOpen(false); setGitOpen(false); setAgentsOpen(false); setOverviewDetail(null); setExternalPeek(null); setReferenceId(null);
+    setEntityFromStewardBoard(fromBoard);
     setEntityDetail(target);
   }, []);
   const closeEntityDetail = useCallback(() => {
     setEntityDetail(null);
+    setEntityFromStewardBoard(false);
   }, []);
   useLayoutEffect(() => {
     const origin = entityOrigin.current;
@@ -2041,7 +2069,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     return () => { main.inert = false; };
   }, [referenceId, externalPeek, referenceOverlay]);
   useLayoutEffect(() => { setReferenceId(null); setExternalPeek(null); referenceOrigin.current = null; }, [api, selectedId, onPage]);
-  useEffect(() => { if (!onSteward) setExternalPeek(null); }, [onSteward]);
+  useEffect(() => { if (!onSteward) { setExternalPeek(null); setEntityFromStewardBoard(false); } }, [onSteward]);
   useEffect(() => { if (files || traceOpen || agentsOpen || gitOpen) { setReferenceId(null); setExternalPeek(null); } }, [files, traceOpen, agentsOpen, gitOpen]);
   useLayoutEffect(() => { setGitOpen(false); }, [selectedId, api]);
   useEffect(() => { if (files || traceOpen || agentsOpen) setGitOpen(false); }, [files, traceOpen, agentsOpen]);
@@ -2052,9 +2080,13 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   // conversation on a wide one. Ordinary threads remember their switch and start open; the steward
   // stays calm and chat-first until opened on demand or targeted by a Goal deep link.
   const overviewDock = useMinWidth(OVERVIEW_DOCK_MIN_WIDTH) && (!onPage || onSteward);
+  const stewardBoardDesktop = useMinWidth(900);
   const [overviewOpen, setOverviewOpen] = useStoredFlag(OVERVIEW_OPEN_KEY, false);
   const [rightRailCollapsed, setRightRailCollapsed] = useStoredFlag(RIGHT_RAIL_COLLAPSED_KEY, true);
   const [stewardOverviewOpen, setStewardOverviewOpen] = useState(() => Boolean(goalRequest));
+  const [stewardBoardLane, setStewardBoardLane] = useState<StewardBoardLaneId | null>(null);
+  const [stewardBoardLaneSeq, setStewardBoardLaneSeq] = useState(0);
+  const stewardBoardTriggerRef = useRef<HTMLElement | null>(null);
   const activeOverviewOpen = onSteward ? stewardOverviewOpen : overviewOpen;
   const setActiveOverviewOpen = onSteward ? setStewardOverviewOpen : setOverviewOpen;
   const [overviewDetail, setOverviewDetail] = useState<{ api: Api; threadId: string; section: OverviewSection; returnToPreview: boolean } | null>(null);
@@ -2062,10 +2094,12 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   const [workerOverviewRequest, setWorkerOverviewRequest] = useState<Api | null>(null);
   useEffect(() => {
     if (onSteward && workerOverviewRequest === api) {
-      if (!overviewDock) setOverviewSignal(n => n + 1);
+      setStewardBoardLane('ledger_monitors');
+      setStewardBoardLaneSeq((n) => n + 1);
+      setStewardOverviewOpen(true);
       setWorkerOverviewRequest(null);
     }
-  }, [onSteward, api, overviewDock, workerOverviewRequest]);
+  }, [onSteward, api, workerOverviewRequest]);
   const [goalDetailsExpanded, setGoalDetailsExpanded] = useState<GoalDetailsExpandedState | null>(null);
   const onGoalDetailsChange = useCallback((threadId: string, expanded: boolean) => {
     setGoalDetailsExpanded(current => {
@@ -2108,8 +2142,9 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     wasSide.current = sideKeys; wasDock.current = dockOpen;
   }, [sideKeys, dockOpen]);
   const sideOpen = sideKeys || dockOpen;
-  const overviewRoom = overviewDock && activeOverviewOpen && !sideOpen && !activeOverviewDetail && (onSteward || (Boolean(selected || threadPending) && hostUp));
-  const overviewShown = overviewRoom && (onSteward || (Boolean(selected) && !isOptimisticThreadId(selected?.id)));
+  const stewardBoardShown = onSteward && stewardOverviewOpen && !sideOpen;
+  const overviewRoom = !onSteward && overviewDock && activeOverviewOpen && !sideOpen && !activeOverviewDetail && Boolean(selected || threadPending) && hostUp;
+  const overviewShown = overviewRoom && Boolean(selected) && !isOptimisticThreadId(selected?.id);
   function clearOverviewPanels() {
     if (desktop === 'open') setDesktop('minimized');
     setFiles(null);
@@ -2117,6 +2152,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     setGitOpen(false);
     setAgentsOpen(false);
     setReferenceId(null);
+    setExternalPeek(null);
     setOverviewDetail(null);
     setPreview(null);
     setDiffFile(null);
@@ -2125,6 +2161,30 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     setTerminalTarget(null);
     setTerminalClient(null);
   }
+  const openStewardBoard = useCallback((lane?: StewardBoardLaneId) => {
+    if (typeof document !== 'undefined' && document.activeElement instanceof HTMLElement && !stewardOverviewOpen) {
+      stewardBoardTriggerRef.current = document.activeElement;
+    }
+    if (desktop === 'open' || sideOpen) clearOverviewPanels();
+    setEntityDetail(null);
+    setEntityFromStewardBoard(false);
+    setStewardBoardLane(lane ?? null);
+    setStewardBoardLaneSeq((n) => n + 1);
+    setStewardOverviewOpen(true);
+  }, [desktop, sideOpen, stewardOverviewOpen]);
+  const closeStewardBoard = useCallback(() => {
+    setStewardOverviewOpen(false);
+    setEntityFromStewardBoard(false);
+    const trigger = stewardBoardTriggerRef.current;
+    stewardBoardTriggerRef.current = null;
+    if (trigger?.isConnected) {
+      if (typeof requestAnimationFrame === 'function') {
+        requestAnimationFrame(() => { if (trigger.isConnected) trigger.focus({ preventScroll: true }); });
+      } else {
+        trigger.focus({ preventScroll: true });
+      }
+    }
+  }, []);
   /** Only the person turns the standing panel off; the switch above remembers it. */
   const closeOverview = useCallback(() => { if (overviewDock) setActiveOverviewOpen(false); }, [overviewDock, setActiveOverviewOpen]);
   // A page the agent wrote, rendered in a sandboxed iframe.
@@ -2327,6 +2387,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     api,
     autotitle: Boolean(autotitleExt?.source === 'builtin' && autotitleExt.installed && autotitleExt.enabled),
     board: Boolean(boardExt?.source === 'builtin' && boardExt.installed && boardExt.enabled),
+    isGoalMainThread: (thread) => !api?.demo && isGoalMainThreadRef.current(thread),
     agents,
     sections,
     todos,
@@ -3086,7 +3147,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
       ? [
           { id: 'rename', label: t('actions.rename'), hint: t('app.cmd.rename'), keywords: ['rename', 'name'] },
           { id: 'pin', label: selected.pinned ? t('actions.unpin') : t('actions.pin'), hint: t('app.cmd.pin'), keywords: ['pin'] },
-          ...(!selected.archivedAt
+          ...(!selected.archivedAt && !(!api?.demo && isGoalMainConversationThread(selected, baseGoalMainThreadIds))
             ? [
                 { id: 'fork', label: t('sidebar.fork'), hint: t('app.cmd.fork'), keywords: ['fork', 'branch', 'clone', 'worktree', '分叉'] },
                 { id: 'handoff', label: t('actions.handoffContinue'), hint: t('app.cmd.handoff'), keywords: ['handoff', 'handover', 'continue', 'relay', 'switch', '接力', '续跑', '交接'] },
@@ -3324,25 +3385,84 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
       setStewardLedger(null);
       return;
     }
-    void api.stewardLedger({ limit: 40 }).then(setStewardLedger).catch(() => undefined);
+    void api.stewardLedger({ limit: 60 }).then(setStewardLedger).catch(() => undefined);
   }, [api, token]);
   useEffect(() => {
     reloadStewardLedger();
   }, [reloadStewardLedger, threads.length, externalSessions.length, externalNonce, onSteward]);
 
-  const waitingOnUser = loopxStatus?.attention.filter(item => loopxNeedsYou.has(item.goalId)) ?? [];
+  const stewardSurfaceState = useStewardSurface(
+    api && !api.demo ? api : null,
+    onSteward,
+    todosKey,
+  );
+  const stewardWaitingGoals = useMemo(
+    () =>
+      (loopxStatus?.goals ?? [])
+        .filter((goal) => goal.activationState !== 'stopped' && loopxNeedsYou.has(goal.goalId))
+        .map((goal) => {
+          const att = loopxStatus?.attention.find((item) => item.goalId === goal.goalId);
+          return {
+            goalId: goal.goalId,
+            title: goal.title,
+            summary: att?.topTodo?.text ?? att?.recommendedAction ?? att?.nextAction ?? null,
+            threadId: goalConversation(goal.goalId, threads)?.id ?? null,
+            updatedAt: goal.updatedAt ?? null,
+          };
+        }),
+    [loopxStatus, loopxNeedsYou, threads],
+  );
+  const stewardMonitorCount = stewardMonitorGoal
+    ? loopxStatus?.attention.find((item) => item.goalId === stewardMonitorGoal.goalId)?.monitorSummary?.count
+    : undefined;
+
   const workerReviewAvailable = !showcase && !api.demo && hostUp;
   const workerReviewFailed = workerReviewAvailable && todoRead?.api === api && todoRead.failed;
   const workerReviewMatters = workerReviewAvailable
     ? todos.filter(todo => (todo.unconfirmedWorkerDeliveries ?? 0) > 0) : [];
   const workerReviewCount = workerReviewMatters.reduce((sum, todo) => sum + (todo.unconfirmedWorkerDeliveries ?? 0), 0);
-  const stewardLocalNeeds = stewardLedger?.ledgerCapture === false
-    ? 0
-    : (stewardLedger?.items ?? []).filter(item => !item.goalId && item.phase === 'needs_user').length;
+  const stewardHasBridge = Boolean(
+    stewardBridge.snap &&
+      (stewardBridge.snap.connections.length > 0 ||
+        stewardBridge.snap.goalConnections.length > 0 ||
+        stewardBridge.snap.stopRecoveries.length > 0),
+  );
+  const stewardBoardModel = useMemo(
+    () =>
+      buildStewardBoardModel({
+        surface: stewardSurfaceState.surface,
+        waitingGoals: stewardWaitingGoals,
+        goals: loopxStatus?.goals ?? [],
+        attention: loopxStatus?.attention ?? [],
+        threads,
+        ledger: stewardLedger,
+        stewardMonitorCount,
+        hasBridge: stewardHasBridge,
+        hasWorkerReview: workerReviewCount > 0 || workerReviewFailed,
+        hasCoreFailure: loopxRead.failure !== null,
+      }),
+    [
+      stewardSurfaceState.surface,
+      stewardWaitingGoals,
+      loopxStatus,
+      threads,
+      stewardLedger,
+      stewardMonitorCount,
+      stewardHasBridge,
+      workerReviewCount,
+      workerReviewFailed,
+      loopxRead.failure,
+    ],
+  );
   const goalNeeds = selected?.loopxInfo && !selected.loopxInfo.missing && loopxNeedsYou.has(selected.loopxInfo.goalId) ? 1 : 0;
-  const overviewNeeds = onSteward ? waitingOnUser.length + stewardLocalNeeds + workerReviewMatters.length : teamNeeds + goalNeeds;
-  const overviewBusy = onSteward ? loopxRead.loading : overviewLoading;
-  const goalsChanged = () => { loopxRead.reload(); reloadStewardLedger(); void refreshThreads(); };
+  const overviewNeeds = onSteward ? (stewardBoardModel.topbarBadge?.count ?? 0) : teamNeeds + goalNeeds;
+  const overviewBusy = onSteward ? (loopxRead.loading || stewardSurfaceState.loading) : overviewLoading;
+  const goalsChanged = () => {
+    loopxRead.reload();
+    reloadStewardLedger();
+    stewardSurfaceState.reload();
+    void refreshThreads();
+  };
   // The conversation's turns, for naming the section each change belongs to in the diff dialog.
   const turnOrder = useMemo(() => {
     const seen = new Set<string>();
@@ -3370,6 +3490,25 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
         : null);
     return resolveMainConversationGoalId(controller, candidateGoalId);
   }, [selected, api, controllerSuppressed]);
+  const goalMainThreadIds = useMemo(() => {
+    const ids = new Set<string>(baseGoalMainThreadIds);
+    for (const item of stewardLedger?.items ?? []) {
+      if (item.kind !== 'core_goal') continue;
+      const target = item.jumpTarget;
+      const targetThreadId = target?.kind === 'thread' || target?.kind === 'goal' ? target.threadId ?? null : null;
+      if (targetThreadId && !dispatchedParentByChild.has(targetThreadId)) {
+        ids.add(targetThreadId);
+      }
+    }
+    if (selected && selectedMainGoalId) ids.add(selected.id);
+    return ids;
+  }, [baseGoalMainThreadIds, stewardLedger, dispatchedParentByChild, selected, selectedMainGoalId]);
+  const isSelectedGoalMain = Boolean(
+    selected && !api?.demo && !dispatchedParentByChild.has(selected.id) &&
+    (selectedMainGoalId || isGoalMainConversationThread(selected, goalMainThreadIds)),
+  );
+  isGoalMainThreadRef.current = (thread) =>
+    !dispatchedParentByChild.has(thread.id) && isGoalMainConversationThread(thread, goalMainThreadIds);
   const [mainDockTab, setMainDockTab] = useState<MainDockTab | null>(null);
   const [dispatchPresets, setDispatchPresets] = useState<DispatchPresetSettings>(EMPTY_DISPATCH_PRESET_SETTINGS);
   const [draftPlan, setDraftPlan] = useState<{ threadId: string; id: string; initialTitle: string; createdAt: string } | null>(null);
@@ -3433,8 +3572,22 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     for (const item of loopMatter.surface?.stewardReviewing ?? []) {
       if (item.taskId) ids.add(item.taskId);
     }
+    for (const item of stewardSurfaceState.surface?.stewardReviewing ?? []) {
+      if (item.taskId) ids.add(item.taskId);
+    }
     return ids;
-  }, [loopMatter.surface]);
+  }, [loopMatter.surface, stewardSurfaceState.surface]);
+
+  const entitySurfaceItem = useMemo(() => {
+    if (!entityDetail || entityDetail.kind !== 'task') return null;
+    const pools = [
+      ...(stewardSurfaceState.surface?.stewardReviewing ?? []),
+      ...(stewardSurfaceState.surface?.inProgress ?? []),
+      ...(loopMatter.surface?.stewardReviewing ?? []),
+      ...(loopMatter.surface?.inProgress ?? []),
+    ];
+    return pools.find((item) => item.taskId === entityDetail.id || item.id === entityDetail.id) ?? null;
+  }, [entityDetail, stewardSurfaceState.surface, loopMatter.surface]);
 
   const handlePlanCardConfirm = useCallback(async (payload: TimelinePlanCardSubmit) => {
     if (!api || !selected || !selectedMainGoalId) return;
@@ -3959,6 +4112,35 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
               {/* The thread at a glance: one panel for the team, the plan, the changes, the pictures
                   and the files. On the steward, quiet glass circles keep the chat unobstructed. */}
               {!showRightRail && (onSteward || api && hostUp) && (overviewDock ? (
+                onSteward ? (
+                  <button
+                    type="button"
+                    className={`steward-board-entry${stewardBoardShown ? ' active' : ''}${stewardBoardModel.topbarBadge ? ` is-${stewardBoardModel.topbarBadge.tone}` : ''}`}
+                    data-testid="steward-board-entry"
+                    data-board-badge-lane={stewardBoardModel.topbarBadge?.lane ?? 'none'}
+                    data-board-badge-count={stewardBoardModel.topbarBadge?.count ?? 0}
+                    aria-label={t('loopx.stewardBoard.entryAria', stewardBoardModel.topbarBadge?.count ?? 0)}
+                    aria-expanded={stewardBoardShown}
+                    aria-busy={overviewBusy}
+                    onClick={() => {
+                      if (stewardBoardShown) closeStewardBoard();
+                      else openStewardBoard();
+                    }}
+                  >
+                    {stewardBoardModel.topbarBadge ? (
+                      <span
+                        className={`steward-board-entry-dot is-${stewardBoardModel.topbarBadge.tone}`}
+                        aria-hidden="true"
+                      />
+                    ) : null}
+                    <span>{t('loopx.stewardBoard.entryLabel')}</span>
+                    {stewardBoardModel.topbarBadge && stewardBoardModel.topbarBadge.count > 0 && (
+                      <span className="steward-board-entry-count">
+                        {stewardBoardModel.topbarBadge.count}
+                      </span>
+                    )}
+                  </button>
+                ) : (
                 <button
                   type="button"
                   className={`icon-btn topbar-overview${overviewShown ? ' on' : ''}${overviewNeeds ? ' attention' : ''}`}
@@ -3976,13 +4158,42 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
                   }}
                 >
                   <IconOverview />
-                  {overviewNeeds > 0 && (onSteward ? <span className="steward-entry-dot" aria-hidden="true" /> : <span className="topbar-badge">{overviewNeeds}</span>)}
+                  {overviewNeeds > 0 && <span className="topbar-badge">{overviewNeeds}</span>}
+                </button>
+                )
+              ) : onSteward ? (
+                <button
+                  type="button"
+                  className={`steward-board-entry${stewardBoardShown ? ' active' : ''}${stewardBoardModel.topbarBadge ? ` is-${stewardBoardModel.topbarBadge.tone}` : ''}`}
+                  data-testid="steward-board-entry"
+                  data-board-badge-lane={stewardBoardModel.topbarBadge?.lane ?? 'none'}
+                  data-board-badge-count={stewardBoardModel.topbarBadge?.count ?? 0}
+                  aria-label={t('loopx.stewardBoard.entryAria', stewardBoardModel.topbarBadge?.count ?? 0)}
+                  aria-expanded={stewardBoardShown}
+                  aria-busy={overviewBusy}
+                  onClick={() => {
+                    if (stewardBoardShown) closeStewardBoard();
+                    else openStewardBoard();
+                  }}
+                >
+                  {stewardBoardModel.topbarBadge ? (
+                    <span
+                      className={`steward-board-entry-dot is-${stewardBoardModel.topbarBadge.tone}`}
+                      aria-hidden="true"
+                    />
+                  ) : null}
+                  <span>{t('loopx.stewardBoard.entryLabel')}</span>
+                  {stewardBoardModel.topbarBadge && stewardBoardModel.topbarBadge.count > 0 && (
+                    <span className="steward-board-entry-count">
+                      {stewardBoardModel.topbarBadge.count}
+                    </span>
+                  )}
                 </button>
               ) : (
                 <Popover
-                  key={onSteward ? 'steward' : `${hostId ?? ''}:${selected!.id}`}
+                  key={`${hostId ?? ''}:${selected!.id}`}
                   label={t('overview.label')}
-                  prepare={onSteward ? undefined : () => prepareOverview(api!, selected!.id, selected!.updatedAt)}
+                  prepare={() => prepareOverview(api!, selected!.id, selected!.updatedAt)}
                   openSignal={overviewSignal}
                   triggerBusy={overviewBusy}
                   triggerClassName={`icon-btn topbar-overview${overviewNeeds ? ' attention' : ''}`}
@@ -3991,8 +4202,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
                   align="end"
                   placement="below"
                   panelClassName="overview-panel"
-                  suspendDismissal={onSteward && Boolean(goalDirAsk)}
-                  trigger={<><IconOverview />{overviewNeeds > 0 && (onSteward ? <span className="steward-entry-dot" aria-hidden="true" /> : <span className="topbar-badge">{overviewNeeds}</span>)}</>}
+                  trigger={<><IconOverview />{overviewNeeds > 0 && <span className="topbar-badge">{overviewNeeds}</span>}</>}
                 >
                   {(close) => overviewBody(close, false)}
                 </Popover>
@@ -4227,29 +4437,24 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
               api={api}
               ledger={stewardLedger}
               ledgerCapture={stewardLedger ? stewardLedger.ledgerCapture : startupSettings?.ledgerCapture !== false}
+              surface={stewardSurfaceState.surface}
+              onRefreshSurface={stewardSurfaceState.reload}
+              boardModel={stewardBoardModel}
+              boardOpen={stewardBoardShown}
+              onOpenBoard={(lane) => openStewardBoard(lane)}
               onPeekSession={peekStewardSession}
-              waitingGoals={overviewShown ? [] : (loopxStatus?.goals ?? [])
-                .filter(goal => goal.activationState !== 'stopped' && loopxNeedsYou.has(goal.goalId))
-                .map(goal => {
-                  const att = loopxStatus?.attention.find(item => item.goalId === goal.goalId);
-                  return {
-                    goalId: goal.goalId,
-                    title: goal.title,
-                    summary: att?.topTodo?.text ?? att?.recommendedAction ?? att?.nextAction ?? null,
-                    threadId: goalConversation(goal.goalId, threads)?.id ?? null,
-                  };
-                })}
+              waitingGoals={stewardWaitingGoals}
               stewardGoalId={stewardMonitorGoal?.goalId ?? null}
-              stewardMonitorCount={
-                stewardMonitorGoal
-                  ? loopxStatus?.attention.find(item => item.goalId === stewardMonitorGoal.goalId)?.monitorSummary?.count
-                  : undefined
-              }
+              stewardMonitorCount={stewardMonitorCount}
               onOpenGoal={(goalId) => openGoal(goalId)}
               onOpenThread={openThreadById}
               entities={activeEntities}
-              onOpenEntity={openEntityDetail}
-              onOpenGoalsOverview={() => { if (overviewDock) setStewardOverviewOpen(true); else setOverviewSignal(signal => signal + 1); }}
+              onOpenEntity={(target) => openEntityDetail(target, false)}
+              onOpenGoalsOverview={() => openStewardBoard('ledger_monitors')}
+              noteTargetKey={stewardDraftKey}
+              note={noteSignal?.draftKey === stewardDraftKey ? noteSignal.note : null}
+              onNoteConsumed={consumeNote}
+              onNotesChange={onStewardNotesChange}
             />
           </div>
         ) : onActivity ? (
@@ -4277,7 +4482,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
                 const value = await api.createReference({ kind: 'message', ...source });
                 if (composerScopeRef.current === scope) setMessageReference({ scope, value, nonce: Date.now() });
               } : undefined}
-              onHandToAssistant={!controller.turn && !demo ? async (text, turnId, threadId) => setAssistantMessage(await messageSnapshot(text, turnId, threadId)) : undefined}
+              onHandToAssistant={!controller.turn && !demo && !isSelectedGoalMain ? async (text, turnId, threadId) => setAssistantMessage(await messageSnapshot(text, turnId, threadId)) : undefined}
               historyThreadId={selected.id}
               historyTitle={selected.title}
               items={threadItems}
@@ -4327,15 +4532,15 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
               // The button appears the moment the log says a turn is over; the thread list hears of it
               // a beat later, so the log's word on whether a turn is running is the one to go by.
               onFork={
-                !controller.turn && !selected.archivedAt
+                !controller.turn && !selected.archivedAt && !isSelectedGoalMain
                   ? (turnId) => threadActions.forkAt(
                       { ...selected, status: timeline.running || (!historyReady && selected.status === 'running') ? 'running' : 'idle' },
                       turnId,
                     )
                   : undefined
               }
-              onHandoff={!controller.turn && !selected.archivedAt ? () => threadActions.handoff(selected) : undefined}
-              forkAnyTurn={Boolean(activeCaps?.forkAt)}
+              onHandoff={!controller.turn && !selected.archivedAt && !isSelectedGoalMain ? () => threadActions.handoff(selected) : undefined}
+              forkAnyTurn={!isSelectedGoalMain && Boolean(activeCaps?.forkAt)}
               revision={historyRevision}
               onEdit={
                 !controller.turn && selected.agentSessionId && activeCaps?.editMessage
@@ -4580,6 +4785,60 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
         {activeOverviewDetail && compact && overviewBody(closeOverviewDetail, true, activeOverviewDetail.section)}
       </main>
 
+      {stewardBoardShown && (
+        <StewardBoard
+          mode={stewardBoardDesktop ? 'dock' : 'sheet'}
+          model={stewardBoardModel}
+          initialLane={stewardBoardLane}
+          laneSignal={stewardBoardLaneSeq}
+          coveredByDrawer={Boolean(entityDetail && entityFromStewardBoard)}
+          api={api.demo ? undefined : api}
+          token={token}
+          goals={loopxStatus?.goals ?? []}
+          attention={loopxStatus?.attention ?? []}
+          failure={loopxRead.failure}
+          loading={loopxRead.loading || stewardSurfaceState.loading}
+          threads={threads}
+          defaultAgent={goalCaps.length ? offeredAgent(agents, draftAgent, goalAgent) : ''}
+          pickDirectory={pickGoalDir}
+          focusedGoal={goalDetailFocus?.api === api && goalDetailFocus.threadId === null ? goalDetailFocus : undefined}
+          ledger={stewardLedger}
+          bridgeSnap={stewardBridge.snap}
+          stewardMonitorGoal={stewardMonitorGoal}
+          workerReview={workerReviewCount || workerReviewFailed ? { api, matters: workerReviewMatters, retry: workerReviewFailed ? reloadTodos : undefined } : undefined}
+          onOpenLarkBridge={() => openSettings('loopx-lark-bridge')}
+          onClose={closeStewardBoard}
+          onRefresh={() => {
+            loopxRead.reload();
+            reloadStewardLedger();
+            stewardSurfaceState.reload();
+          }}
+          onChanged={goalsChanged}
+          onOpenEntity={(target) => openEntityDetail(target, true)}
+          onOpenGoal={(gid) => {
+            if (!stewardBoardDesktop) closeStewardBoard();
+            openGoal(gid);
+          }}
+          onOpenThread={(id) => {
+            if (!stewardBoardDesktop) closeStewardBoard();
+            openThreadById(id);
+          }}
+          onPeekSession={(target, title) => {
+            if (!stewardBoardDesktop) closeStewardBoard();
+            peekStewardSession(target, title);
+          }}
+          onBrowseFiles={(threadId) => {
+            if (!stewardBoardDesktop) closeStewardBoard();
+            setFilesThreadId(threadId);
+            setFiles({ path: null, seq: ++filesSeq.current });
+          }}
+          onOpenAll={showcase ? undefined : () => {
+            if (!stewardBoardDesktop) closeStewardBoard();
+            openGoalsBoard();
+          }}
+        />
+      )}
+
       {/* The overview standing beside the conversation: a layer of its own with a direct close
           button, sitting below the top bar clear of the right-edge tool rail. */}
       {overviewShown && (
@@ -4710,6 +4969,14 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
           goals={loopxStatus?.goals ?? []}
           attention={loopxStatus?.attention ?? []}
           reviewingTaskIds={reviewingTaskIdSet}
+          surfaceItem={entitySurfaceItem}
+          supervisionEnabled={
+            onSteward
+              ? stewardSurfaceState.surface?.supervisionEnabled
+              : loopMatter.surface?.supervisionEnabled
+          }
+          backLabel={entityFromStewardBoard ? t('entity.drawer.backToBoard') : undefined}
+          fullScreenOnMobile={entityFromStewardBoard}
           onClose={closeEntityDetail}
           onOpenThread={openThreadById}
           onOpenGoal={(gid) => openGoal(gid)}
