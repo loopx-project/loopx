@@ -5,6 +5,7 @@ import {exploreResultWritebackAffordance} from "../../loopx/control_plane/capabi
 import {contextReadSectionDigests, initialContextReadPointers, inlineNormalWorkOpening, pendingInboxSettlementSelectors,
   prepareProgressiveContextDelivery, progressiveContextPlan} from "../../loopx/control_plane/quota/progressive_context.ts";
 import {evaluateTurnEnvelope} from "../../loopx/control_plane/quota/turn_envelope.ts";
+import {validateTurnContextContribution} from "../../loopx/control_plane/turn_driver/capability_context.ts";
 import {expandCliVisionAuditForRead, referenceExploreGuidance}
   from "../../loopx/control_plane/quota/turn_envelope_references.ts";
 import {FULL_OUTCOME_READ_GUIDANCE, PROGRESSIVE_OUTCOME_READ_GUIDANCE} from "../../loopx/control_plane/work_items/interaction_contract.ts";
@@ -16,6 +17,60 @@ const outcome = {id: "o", objective: "Keep all requirements.", revision: 1, owne
 const source = {source: "goal_acceptance", reason: "Adopt the current objective. " + FULL_OUTCOME_READ_GUIDANCE,
   content: {status: "loaded", goal_acceptance_contract: {outcome_requirements: {
     schema_version: "loopx_goal_outcomes_v0", outcomes: [outcome]}}}};
+
+test("initial navigation carries only validated context for the bound Todo", () => {
+  const identity = {goal_id: "fixture-goal", agent_id: "agent-a", todo_id: "todo-a",
+    effect_id: "fixture-effect", turn_instance_id: "fixture-turn"};
+  const agent = {agent_id: identity.agent_id, registered: true};
+  const result = {
+    context_fields: {fixture_advice: {guidance: ["Check the validation result."]}},
+    instructions: ["Advisory only."], result_fields: {}, readback: {fixture_status: {ok: true}},
+  };
+  const context = {
+    schema_version: "loopx_turn_envelope_v1", ok: true, should_run: true,
+    goal_id: identity.goal_id, agent_identity: agent, effective_action: "normal_run", normal_delivery_allowed: true,
+    selected_todo: {todo_id: identity.todo_id, text: "Verify the artifact."},
+    scheduler_hint: {action: "run_now", app_automation: {host_action: "none"}},
+    heartbeat_receipt: {turn_instance_id: identity.turn_instance_id, status: "committed", settlement_identity: identity},
+    interaction_contract: {
+      schema_version: "loopx_interaction_contract_v0", mode: "bounded_delivery",
+      user_channel: {action_required: false, notify: "DONT_NOTIFY"},
+      agent_channel: {delivery_allowed: true, must_attempt: true, quiet_noop_allowed: false, required_reads: [],
+        work_context: {complete: true, selected_todo_text_verified: true, selected_todo_ref: "selected_todo"}},
+      cli_channel: {
+        settlement_plan: {schema_version: "quota_settlement_plan_v2", identity, ordered_steps: [
+          {kind: "durable_writeback", owner: "agent", semantic_closeout_command_template: "settle the original Turn"},
+        ]},
+        execution_preparation: {state: "ready", todo_id: identity.todo_id},
+      },
+    },
+    ...result.readback,
+  };
+  const contribution = validateTurnContextContribution({
+    source: {...context, agent_id: agent.agent_id}, result,
+    registration: {capability_id: "fixture-context", hook_id: "fixture.context", readback_slots: ["fixture_status"],
+      max_result_bytes: 4096},
+  });
+  const admitted = {...context, turn_context_contributions: [contribution]};
+  const path = "/turn_context_contributions/";
+  const contributionPointers = (value: Record<string, unknown>) =>
+    initialContextReadPointers(value, []).filter(pointer => pointer.startsWith(path));
+
+  assert.deepEqual(contributionPointers(admitted),
+    [path + "0/context_fields", path + "0/instructions"]);
+  assert.ok(inlineNormalWorkOpening(context, {}));
+  assert.equal(inlineNormalWorkOpening(admitted, {}), undefined);
+  for (const unbound of [
+    context,
+    {...admitted, normal_delivery_allowed: false},
+    {...admitted, selected_todo: {todo_id: "todo-b"}},
+    {...admitted, agent_identity: {...agent, agent_id: "agent-b"}},
+    {...admitted, heartbeat_receipt: {...context.heartbeat_receipt, settlement_binding_owed: true}},
+    {...admitted, heartbeat_receipt: {...context.heartbeat_receipt, settlement_identity: {...identity, effect_id: "other"}}},
+    {...admitted, fixture_status: {ok: false}},
+    {...admitted, turn_context_contributions: [{...contribution, basis_digest: "damaged"}]},
+  ]) assert.deepEqual(contributionPointers(unbound), []);
+});
 
 test("observed opening reuses the verified CLI audit view without consuming a reference as text", () => {
   const identity = {goal_id: "goal", agent_id: "agent", todo_id: "todo", effect_id: "next-effect"};

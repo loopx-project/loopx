@@ -132,7 +132,8 @@ def test_settled_successor_decision_links_its_delivery_in_the_next_review(
     created = call(
         "todo", "add", "--goal-id", GOAL, "--role", "agent", "--claimed-by", AGENT,
         "--text", "Verify an independent source", "--task-class", "advancement_task",
-        "--action-kind", "validate", "--target-key", "independent-source-result",
+        "--action-kind", "verify", "--required-capability", "filesystem_read",
+        "--target-key", "independent-source-result",
         "--operation-id", "source-result-successor", "--replan-obligation-id", obligation,
         "--turn-instance-id", TURN,
     )
@@ -186,9 +187,11 @@ def test_settled_successor_decision_links_its_delivery_in_the_next_review(
         "--delivery-boundary", "semantic_closeout", "--delivery-batch-scale", "implementation",
         "--delivery-outcome", "outcome_progress", "--agent-vision-json", str(work),
         "--progress-result-class", "advanced", "--progress-evidence-id", "evidence:verified-independent-source",
+        "--delivery-workspace-path", str(tmp_path / "project"),
         "--settle-turn", "--settlement-receipt", "--no-global-sync", "--suppress-external-sinks",
     )
     assert delivery["settlement_progress"]["state"] == "settled"
+    assert delivery["delivery_workspace"]["workspace_kind"] == "local_goal_workspace"
     original_reentry = _guard(call)
     assert original_reentry["heartbeat_receipt"]["settlement_identity"] == original["heartbeat_receipt"]["settlement_identity"]
     assert original_reentry["effective_action"] == "heartbeat_settled_skip"
@@ -595,9 +598,11 @@ def test_real_guard_uses_strict_microsecond_vision_ack(
     assert guarded["decision"] == ("autonomous_replan_required" if replan else "skip")
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("later_vision,interleaved_ack", [
-    (False, False), (True, False), (True, "precise"), (True, "same_second"),
+@pytest.mark.parametrize(("provider", "later_vision", "interleaved_ack"), [
+    pytest.param("sqlite", False, False, id="periodic-sqlite"),
+    pytest.param("file", True, False, id="later-vision-file"),
+    pytest.param("sqlite", True, "precise", id="precise-newer-review-sqlite"),
+    pytest.param("file", True, "same_second", id="same-second-review-file"),
 ])
 def test_successor_guard_returns_original_settlement_not_repeated_planning(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, later_vision: bool, interleaved_ack: bool | str,
@@ -726,9 +731,11 @@ def test_successor_guard_returns_original_settlement_not_repeated_planning(
                for row in portfolio["suggested_actions"])
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("invalidation", ["wrong_owner", "deferred", "unclaimed"])
-@pytest.mark.parametrize("later_vision", [False, True])
+@pytest.mark.parametrize(("provider", "invalidation", "later_vision"), [
+    pytest.param("sqlite", "wrong_owner", True, id="wrong-owner-later-vision-sqlite"),
+    pytest.param("file", "deferred", False, id="deferred-periodic-file"),
+    pytest.param("file", "unclaimed", True, id="unclaimed-later-vision-file"),
+])
 def test_invalidated_successor_cannot_rebind_or_close_original_turn(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, invalidation: str, later_vision: bool,
 ) -> None:

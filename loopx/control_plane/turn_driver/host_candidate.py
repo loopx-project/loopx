@@ -6,7 +6,7 @@ boundaries. DSH and optional cloud hosts share this exact result contract.
 """
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from copy import deepcopy
 from hashlib import sha256
 import json
@@ -60,6 +60,16 @@ PUBLIC_SAFE_HOST_RESULT_EVIDENCE_GUIDANCE = (
     "validation_evidence public-safe. Replace absolute local paths with workspace-relative paths "
     "or logical artifact labels. Omit raw transcripts, credentials, private network addresses, "
     "raw SSH targets and file:// URLs. Verified ordinary public URLs required by the task are allowed."
+)
+
+HOST_RESULT_VISION_DELTA_GUIDANCE = (
+    "If the Goal path is unchanged and no Vision update is needed, use vision_unchanged_reason "
+    "and leave agent_vision_json empty. For a nonempty agent_vision_json, include a supported, "
+    "nonempty Vision field such as vision_patch.last_patch_summary. Put path_delta beside "
+    "vision_patch. path_delta must contain outcome, "
+    "nonempty prior_assumption and observed_reality, and at least one nonempty item "
+    "in retained, changed or stopped. When path_delta_mode is unchanged, "
+    "path_delta.outcome must be continue or no_change."
 )
 
 GOAL_ACCEPTANCE_READ_RULE = (
@@ -159,6 +169,28 @@ class TurnHostReplayRequest:
         if encode_rpc_json(wire) == self.checked_wire:
             return captured_turn_host_input(request)
         return _complete_loopx_turn_host_request(request)
+
+
+def validate_turn_preview_request(
+    plan: Mapping[str, Any], transaction: Mapping[str, Any], *,
+    resume_existing_turn: bool,
+    role_write_scope: Callable[[Mapping[str, Any]], str | None] | None,
+) -> None:
+    route = plan.get("route")
+    boundary = plan.get("boundary")
+    turn_key = transaction.get("turn_key")
+    if (
+        not resume_existing_turn and role_write_scope is not None
+        and plan.get("ok") is True
+        and isinstance(boundary, Mapping) and boundary.get("inspection_only") is not True
+        and isinstance(turn_key, str) and TURN_KEY_RE.fullmatch(turn_key) is not None
+        and isinstance(route, Mapping) and route.get("kind") in ("blocked", "wait")
+        and route.get("would_invoke_host") is False and route.get("selected_todo") is None
+    ):
+        return
+    request = TurnHostReplayRequest(explicit_replay=False).initial(plan)
+    if role_write_scope is not None and isinstance(route, Mapping) and route.get("would_invoke_host") is True:
+        complete_turn_host_source(request, required_write_scope=role_write_scope(request))
 
 
 def _bounded(value: Any, *, limit: int) -> str:
@@ -677,7 +709,8 @@ def render_prompt(
         "Reuse the current checkpoint with vision_unchanged_reason and no "
         "agent_vision_json, or record new progress/completion evidence in a fresh "
         "agent_vision_json packet with path_delta.outcome continue or no_change "
-        "and no vision_unchanged_reason. These fields "
+        "and no vision_unchanged_reason. "
+        f"{HOST_RESULT_VISION_DELTA_GUIDANCE} These fields "
         "describe the result only; they grant no authority. For stop results "
         "(wait, user_action_required, iteration_failed), omit both "
         "path_delta_mode and agent_vision_json.\n"

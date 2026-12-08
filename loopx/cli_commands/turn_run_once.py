@@ -143,6 +143,36 @@ def execute_turn_run_once(
             runtime_root=runtime_root, registry_path=registry_path, has_validator=task_validator is not None,
             goal_admission=goal_admission if args.execute else None)
         selected_todo = execution_context["selected_todo"]
+        owned_validation = getattr(args, "role_task_validation", None)
+        if owned_validation is not None:
+            from .turn_host_request import read_role_task_validation
+
+            validation_todo = owned_validation["todo_id"]
+            if selected_todo.get("todo_id") != validation_todo or task_validator is None:
+                raise ValueError("the selected Todo does not match the original role validation")
+            approved_basis = owned_validation["observation"]["basis_sha256"]
+
+            def read_original_validation():
+                current = read_role_task_validation(args, registry_path=registry_path,
+                    runtime_root=runtime_root, todo_id=validation_todo)
+                if current["observation"]["basis_sha256"] != approved_basis:
+                    raise ValueError("the original role validation declaration changed")
+                return current
+
+            # The execution claim may change between preflight and the admitted
+            # plan. Fence work and its current claim after that claim is read.
+            admitted_task_basis = read_original_validation()["task_basis_sha256"]
+            validate_role_result = task_validator
+
+            def validate_owned_role_result(plan: Mapping[str, Any], result: Mapping[str, Any]) -> Mapping[str, Any]:
+                if read_original_validation()["task_basis_sha256"] != admitted_task_basis:
+                    raise ValueError("the selected role task or claim changed before validation")
+                receipt = validate_role_result(plan, result)
+                if read_original_validation()["task_basis_sha256"] != admitted_task_basis:
+                    raise ValueError("the selected role task or claim changed during validation")
+                return receipt
+
+            task_validator = validate_owned_role_result
         expected_todo_text_sha256 = execution_context["sha256"]
         initial_lease_proof = execution_context.get("task_lease_proof") or None
         initial_lease_epoch = execution_context.get("task_lease_epoch")
@@ -343,7 +373,7 @@ def execute_turn_run_once(
                 retain_pending_completion=isinstance(payload.get("delegation_operation_locator"), Mapping),
             )
         if (
-            args.host == "generic-cli"
+            (args.host == "generic-cli" or owned_validation is not None)
             and task_validator is not None
             and initial_lease_proof
             and selected_todo.get("todo_id")
@@ -528,6 +558,8 @@ def execute_turn_run_once(
                 raise ValueError(
                     "validated_completion requires one selected todo for lifecycle writeback"
                 )
+            if owned_validation is not None:
+                read_original_validation()
             completion = write_turn_validated_completion(
                 registry_path=registry_path,
                 runtime_root_arg=runtime_root_arg,
