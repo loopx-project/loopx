@@ -511,3 +511,42 @@ def _add_turn_decision_arguments(
         default=None,
         help="Optional context-strategy threshold and policy parameters JSON (default-off).",
     )
+    parser.add_argument(
+        "--fold-mode",
+        choices=["off", "high_watermark"],
+        default=None,
+        help=(
+            "Opt-in Todo semantic-unit fold mode (default off; high_watermark "
+            "activates shared FoldAndPrefetch settlement folding across all hosts, "
+            "overriding Goal policy.turn_execution.fold_mode when explicit)."
+        ),
+    )
+    research_mode_group = parser.add_mutually_exclusive_group()
+    research_mode_group.add_argument(
+        "--research-mode",
+        dest="research_mode",
+        action="store_true",
+        default=None,
+        help=(
+            "Opt-in 5-stage H2 research mode (checkpoint-ratchet probe, multi-file "
+            "Git tree restore, automatic clean-session fork, and bounded dead_end_ledger "
+            "injection). Uses Goal policy or --research-mode-json parameters."
+        ),
+    )
+    research_mode_group.add_argument(
+        "--no-research-mode",
+        dest="research_mode",
+        action="store_false",
+        help="Explicitly disable H2 research mode, overriding Goal policy.",
+    )
+    parser.add_argument(
+        "--research-mode-json",
+        type=json.loads,
+        default=None,
+        help=(
+            "Opt-in 5-stage H2 research-mode JSON configuration (profiles_path or "
+            "inline authoritative/proxy profile, shell=False eval_cmd argv, "
+            "eval_timeout_seconds, node_id, min_stall_steps, theoretical_bound, "
+            "settle_trigger; default-off)."
+        ),
+    )

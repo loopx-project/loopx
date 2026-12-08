@@ -187,6 +187,7 @@ def _resolve_codex_role_launch(
         )
     if any(getattr(args, key, None) for key in (
         "codex_operation_tools", "codex_mcp_server_json", "quiet_turn", "epoch_prefetch_json", "semantic_unit_fold_json",
+        "fold_mode", "research_mode", "research_mode_json",
     )):
         raise ValueError("Codex role preview cannot combine with another native tool or context strategy")
     from ..control_plane.turn_driver.codex_sessions import codex_session_profile_digest
