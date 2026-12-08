@@ -1381,14 +1381,87 @@ class OarSessionClient:
                 "OAR prompt timed out waiting for turn completion",
                 failure_kind="executor_timeout",
             ) from exc
+        except OarHostError as exc:
+            if timed_out and dispatched_target is not None:
+                _close_quietly(sock)
+                session_key, turn_id = dispatched_target
+                dispatched_target = None
+                self._confirm_timed_out_turn_stopped(session_key, turn_id, timeout_error=exc)
+            raise
         finally:
             _close_quietly(sock)
             if timed_out and dispatched_target is not None:
                 session_key, turn_id = dispatched_target
-                try:
-                    self.abort(session_key, expected_turn_id=turn_id, timeout=0.25)
-                except Exception:
-                    pass
+                self._confirm_timed_out_turn_stopped(session_key, turn_id)
+
+    def _cleanup_status_telemetry(self, session_key: str, *, timeout: float) -> dict[str, object]:
+        telemetry_attr = getattr(self, "session_telemetry", None)
+        if getattr(telemetry_attr, "__func__", None) is not OarSessionClient.session_telemetry and callable(telemetry_attr):
+            return telemetry_attr(session_key, status_only=True, timeout=timeout)
+        return self._timed_cleanup(
+            "oar.session_telemetry",
+            {"session_key": session_key, "status_only": True},
+            timeout,
+        )
+
+    def _confirm_timed_out_turn_stopped(
+        self,
+        session_key: str,
+        turn_id: str,
+        *,
+        timeout_error: BaseException | None = None,
+    ) -> None:
+        """Confirm fenced cancellation or terminal idle state for an expired stream."""
+        abort_accepted = False
+        abort_reason = "abort_unconfirmed"
+        try:
+            reply = self.abort(session_key, expected_turn_id=turn_id, timeout=0.5)
+        except OarHostError as exc:
+            if exc.code == "oar_turn_mismatch" or exc.code in OAR_TERMINAL_SESSION_REJECTIONS:
+                return
+            abort_reason = exc.code or "abort_rpc_failed"
+        except (TimeoutError, OSError) as exc:
+            abort_reason = type(exc).__name__
+        else:
+            outcome = reply.get("outcome") if isinstance(reply, dict) else None
+            if isinstance(outcome, dict) and outcome.get("kind") == "accepted":
+                abort_accepted = True
+            else:
+                abort_reason = (
+                    str(outcome.get("code") or outcome.get("kind"))
+                    if isinstance(outcome, dict)
+                    else "invalid_abort_response"
+                )
+        poll_deadline = time.monotonic() + (0.5 if abort_accepted else 0.0)
+        while True:
+            try:
+                telemetry = self._cleanup_status_telemetry(session_key, timeout=0.25)
+            except OarHostError as exc:
+                if exc.code in OAR_TERMINAL_SESSION_REJECTIONS or abort_accepted:
+                    return
+                break
+            except (TimeoutError, OSError):
+                if abort_accepted:
+                    return
+                break
+            live_status = _bound_live_status(telemetry, session_key)
+            if live_status is None:
+                if telemetry.get("exited") is True:
+                    return
+                break
+            if live_status.get("kind") == "idle":
+                return
+            if not abort_accepted or time.monotonic() >= poll_deadline:
+                break
+            time.sleep(0.01)
+        unconfirmed = OarHostError(
+            "oar_abort_unconfirmed",
+            f"OAR did not confirm cancellation of timed-out turn '{turn_id}' ({abort_reason})",
+            failure_kind="transport_lost",
+        )
+        if timeout_error is not None:
+            raise unconfirmed from timeout_error
+        raise unconfirmed
 
     def run_guarded_turn(
         self,

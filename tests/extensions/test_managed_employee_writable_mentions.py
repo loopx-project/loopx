@@ -378,3 +378,111 @@ def test_oar_chat_adapter_uses_idle_timeout_without_hard_wall_clock_guillotine(t
         lost_adapter.start_turn("Disconnected turn.")
     assert not isinstance(lost_exc.value, CodexChatTimeoutError)
     assert lost_adapter._unhealthy is True
+
+
+def test_real_oar_daemon_distinguishes_confirmed_idle_abort_from_unconfirmed_abort_rpc_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Paired check on one isolated local OAR daemon: confirmed idle abort permits same-session reuse, whereas an abort RPC timeout surfaces oar_abort_unconfirmed and preserves the original turn link."""
+    from loopx.hosts.oar_client import OarSessionClient
+
+    client = OarSessionClient(runtime_dir=tmp_path / "oar_daemon", allow_scripted_runtime=True)
+    try:
+        # Arm 1: Confirmed idle abort stops the native turn and allows continuing in the same session.
+        confirmed_adapter = OarChatAdapter.start(
+            runtime_id="scripted",
+            display_name="Antigravity",
+            work_dir=tmp_path,
+            permission_mode="unrestricted_explicit",
+            idle_timeout_sec=0.1,
+            oar_client=client,
+            oar_scripted_turns=[
+                {"delayMs": 3000, "text": "stalled-first"},
+                {"text": "recovered-same-session"},
+            ],
+        )
+        confirmed_key = confirmed_adapter._oar_session_key
+        assert confirmed_key is not None
+        with pytest.raises(CodexChatTimeoutError) as confirmed_exc:
+            confirmed_adapter.start_turn("Slow turn 1")
+        assert confirmed_exc.value.error_code == "idle_timeout"
+        telemetry_after_confirmed = client.session_telemetry(confirmed_key, status_only=True)
+        assert telemetry_after_confirmed["status"]["kind"] == "idle"
+        assert confirmed_adapter.healthcheck() is True
+        assert confirmed_adapter._turns.current_id() is None
+
+        resumed_reply = confirmed_adapter.start_turn("Follow-up turn")
+        assert resumed_reply["message"] == "recovered-same-session"
+        assert confirmed_adapter._oar_session_key == confirmed_key
+
+        # Arm 2: On the same daemon, a single abort RPC timeout leaves the native turn running;
+        # the adapter must surface oar_abort_unconfirmed, mark non-reusable, and preserve original turn association.
+        unconfirmed_adapter = OarChatAdapter.start(
+            runtime_id="scripted",
+            display_name="Antigravity",
+            work_dir=tmp_path,
+            permission_mode="unrestricted_explicit",
+            idle_timeout_sec=0.1,
+            oar_client=client,
+            oar_scripted_turns=[
+                {"delayMs": 3000, "text": "still-running-turn"},
+                {"text": "after-explicit-interrupt"},
+            ],
+        )
+        unconfirmed_key = unconfirmed_adapter._oar_session_key
+        assert unconfirmed_key is not None
+        started_events: list[dict[str, object]] = []
+
+        real_abort = client.abort
+        fault_remaining = True
+
+        def fault_abort_once(
+            session_key: str, *, expected_turn_id: str | None = None, timeout: float | None = None
+        ) -> dict[str, object]:
+            nonlocal fault_remaining
+            if fault_remaining and session_key == unconfirmed_key:
+                fault_remaining = False
+                raise TimeoutError("simulated abort control RPC timeout")
+            return real_abort(session_key, expected_turn_id=expected_turn_id, timeout=timeout)
+
+        monkeypatch.setattr(client, "abort", fault_abort_once)
+
+        with pytest.raises(CodexChatAgentError) as unconfirmed_exc:
+            unconfirmed_adapter.start_turn(
+                "Slow turn with abort fault",
+                lambda kind, payload: started_events.append(dict(payload)) if kind == "turn.started" else None,
+            )
+        assert not isinstance(unconfirmed_exc.value, CodexChatTimeoutError)
+        assert unconfirmed_exc.value.error_code == "oar_abort_unconfirmed"
+        assert "cancellation" in str(unconfirmed_exc.value).lower()
+        assert "unconfirmed" in str(unconfirmed_exc.value).lower()
+        gate = unconfirmed_exc.value.gate or {}
+        assert "retry in the same session" not in str(gate.get("next_action") or "").lower()
+
+        telemetry_while_unconfirmed = client.session_telemetry(unconfirmed_key, status_only=True)
+        assert telemetry_while_unconfirmed["status"]["kind"] == "running"
+        assert unconfirmed_adapter.healthcheck() is False
+
+        assert len(started_events) == 1
+        original_turn_id = str(started_events[0]["upstream_turn_id"])
+        assert original_turn_id
+        assert original_turn_id in str(unconfirmed_exc.value)
+        assert unconfirmed_adapter._turns.current_id() == original_turn_id
+
+        # Bare retry in the same session is blocked while cancellation remains unconfirmed.
+        with pytest.raises(CodexChatAgentError) as retry_exc:
+            unconfirmed_adapter.start_turn("Premature bare retry")
+        assert retry_exc.value.error_code == "oar_abort_unconfirmed"
+        assert original_turn_id in str(retry_exc.value)
+
+        # Explicit interrupt against the preserved original turn ID confirms stop and restores session health.
+        unconfirmed_adapter.interrupt_turn(original_turn_id)
+        assert client.session_telemetry(unconfirmed_key, status_only=True)["status"]["kind"] == "idle"
+        assert unconfirmed_adapter._turns.current_id() is None
+        assert unconfirmed_adapter.healthcheck() is True
+
+        recovered_reply = unconfirmed_adapter.start_turn("Follow-up after confirmed interrupt")
+        assert recovered_reply["message"] == "after-explicit-interrupt"
+    finally:
+        client.shutdown()
+        client.close_transport()

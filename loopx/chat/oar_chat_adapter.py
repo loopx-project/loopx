@@ -23,6 +23,7 @@ from ..hosts.oar_client import (
     OAR_TERMINAL_SESSION_REJECTIONS,
     OarHostError,
     OarSessionClient,
+    _bound_live_status,
     default_oar_client,
     is_oar_root_event,
     oar_session_is_live,
@@ -448,9 +449,16 @@ class OarChatAdapter:
                 launch_guard=launch_guard,
             )
         except OarHostError as exc:
+            if exc.code == "oar_abort_unconfirmed":
+                self._unhealthy = True
+                raise self._unconfirmed_timeout_error(turn.id, cause=exc)
             if exc.code in {"oar_prompt_timeout", "oar_idle_timeout"} or exc.failure_kind == "executor_timeout":
-                # The streaming client has already handled cancellation for this turn;
-                # keep the persistent OAR session healthy for subsequent turns.
+                if not self._confirm_session_turn_stopped(client, session_key):
+                    turn.mark_unconfirmed(client, session_key)
+                    self._unhealthy = True
+                    raise self._unconfirmed_timeout_error(turn.id, cause=exc)
+                # Cancellation/terminal state is confirmed; keep the persistent
+                # OAR session healthy for subsequent turns.
                 hard_expired = exc.code != "oar_idle_timeout" and self.hard_timeout_sec is not None
                 error_code = "hard_timeout" if hard_expired else "idle_timeout"
                 summary = (
@@ -550,8 +558,41 @@ class OarChatAdapter:
         emit("answer.final", {"response": response})
         return response
 
+    def _confirm_session_turn_stopped(self, client: OarSessionClient, session_key: str) -> bool:
+        telemetry_fn = getattr(client, "session_telemetry", None)
+        if not callable(telemetry_fn):
+            return True
+        try:
+            telemetry = telemetry_fn(session_key, status_only=True, timeout=0.5)
+        except OarHostError as exc:
+            return exc.code in OAR_TERMINAL_SESSION_REJECTIONS
+        except (TimeoutError, OSError):
+            return False
+        if not isinstance(telemetry, dict):
+            return False
+        live = _bound_live_status(telemetry, session_key)
+        return (live is not None and live.get("kind") == "idle") or telemetry.get("exited") is True
+
+    def _unconfirmed_timeout_error(self, turn_id: str, *, cause: BaseException) -> CodexChatAgentError:
+        summary = (
+            f"{self.display_name} turn timed out and cancellation of turn '{turn_id}' remains unconfirmed."
+        )
+        err = _oar_chat_error(
+            self.display_name,
+            summary,
+            error_code="oar_abort_unconfirmed",
+            action="Inspect or interrupt the active turn before sending a new prompt; do not retry in this session until it stops.",
+        )
+        err.__cause__ = cause
+        return err
+
     def interrupt_turn(self, turn_id: str | None = None) -> None:
+        was_unconfirmed = self._turns.has_unconfirmed(turn_id)
         self._turns.interrupt(turn_id)
+        if was_unconfirmed and not self._turns.has_unconfirmed():
+            with self.lock:
+                if self._oar_session_key is not None:
+                    self._unhealthy = False
 
     def close_session(self) -> None:
         with self.lock:
