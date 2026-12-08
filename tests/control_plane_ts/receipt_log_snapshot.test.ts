@@ -7,8 +7,11 @@ import fs from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 
 import {
+  DEFAULT_MAX_RETAINED_BYTES,
+  DEFAULT_MAX_RETAINED_LOGS,
   isDeeplyFrozenReceiptLogRecords,
   readReceiptLogSnapshot as read,
+  readReceiptLogSnapshotWithStat as readWithStat,
 } from "../../loopx/control_plane/runtime/receipt_log_snapshot.ts";
 
 async function fixture(run: (path: string) => Promise<void>): Promise<void> {
@@ -248,14 +251,15 @@ test("eviction and concurrent cold readers affect cost, never evidence", async (
   await fixture(async (path) => {
     const row = JSON.stringify({payload: "x".repeat(2048)}) + "\n";
     await writeFile(path, row.repeat(1024));
-    const [a, b] = await Promise.all([read(path), read(path)]);
+    const opts = { maxRetainedLogs: 4 };
+    const [a, b] = await Promise.all([read(path, undefined, [], opts), read(path, undefined, [], opts)]);
     assert.deepEqual(a!.records, b!.records);
     for (let index = 0; index < 5; index++) {
       const other = path + index;
       await writeFile(other, '{"other":true}\n');
-      await read(other);
+      await read(other, undefined, [], opts);
     }
-    const evicted = (await read(path))!;
+    const evicted = (await read(path, undefined, [], opts))!;
     assert.deepEqual(evicted.records, a!.records);
     assert.notEqual(evicted.records, a!.records);
   });
@@ -305,7 +309,7 @@ test("alternating large logs reuse verified records and still reread both sides 
 
 test("peer-preserving retention keeps alternating logs warm without thrashing or hiding rewrites", async () => {
   await fixture(async (path) => {
-    for (let i = 0; i < 4; i++) {
+    for (let i = 0; i < DEFAULT_MAX_RETAINED_LOGS; i++) {
       const clearPath = `${path}.clear-${i}`;
       await writeFile(clearPath, `{"clear":${i}}\n`);
       await read(clearPath);
@@ -339,7 +343,7 @@ test("peer-preserving retention keeps alternating logs warm without thrashing or
     // peer (~2.5 MiB) exceed the cap, peer fits into the 1.5 MiB headroom
     // instead of evicting primary; appends remain immediately visible.
     const tight = { maxRetainedBytes: 4 * 1024 * 1024 };
-    for (let i = 0; i < 4; i++) {
+    for (let i = 0; i < DEFAULT_MAX_RETAINED_LOGS; i++) {
       const resetPath = `${path}.tight-reset-${i}`;
       await writeFile(resetPath, `{"reset":${i}}\n`);
       await read(resetPath, undefined, [], tight);
@@ -380,5 +384,98 @@ test("certifies only reader-owned deeply frozen record arrays", async () => {
     assert.equal(withTail.unterminatedRecordLine, 2);
     assert.equal(isDeeplyFrozenReceiptLogRecords(withTail.records), true);
     assert.equal(Object.isFrozen(withTail.records[1].code_refs), true);
+  });
+});
+
+test("multi-goal LRU keeps hot logs resident and evicts the least-recently-used log", async () => {
+  await fixture(async (path) => {
+    assert.ok(DEFAULT_MAX_RETAINED_LOGS >= 8);
+    assert.ok(DEFAULT_MAX_RETAINED_BYTES >= 384 * 1024 * 1024);
+    const hotPaths = Array.from({ length: 8 }, (_, index) => `${path}.hot-${index}`);
+    const firstReads: NonNullable<Awaited<ReturnType<typeof read>>>[] = [];
+    for (const [index, target] of hotPaths.entries()) {
+      await writeFile(target, JSON.stringify({ goal: index }) + "\n");
+      firstReads.push((await read(target))!);
+    }
+    for (const [index, target] of hotPaths.entries()) {
+      const warm = (await read(target))!;
+      assert.equal(warm.records, firstReads[index]!.records);
+    }
+
+    // Under a bounded slot limit of 3, touching 0 promotes it ahead of 1 and 2,
+    // so adding slot 3 evicts slot 1 (oldest) rather than slot 0.
+    const bounded = { maxRetainedLogs: 3 };
+    const slotPaths = Array.from({ length: 4 }, (_, index) => `${path}.lru-${index}`);
+    for (const [index, target] of slotPaths.entries()) {
+      await writeFile(target, JSON.stringify({ slot: index }) + "\n");
+    }
+    const s0 = (await read(slotPaths[0]!, undefined, [], bounded))!;
+    const s1 = (await read(slotPaths[1]!, undefined, [], bounded))!;
+    const s2 = (await read(slotPaths[2]!, undefined, [], bounded))!;
+    assert.equal((await read(slotPaths[0]!, undefined, [], bounded))!.records, s0.records);
+    await read(slotPaths[3]!, undefined, [], bounded);
+    assert.equal((await read(slotPaths[0]!, undefined, [], bounded))!.records, s0.records);
+    assert.equal((await read(slotPaths[2]!, undefined, [], bounded))!.records, s2.records);
+    const s1Rebuilt = (await read(slotPaths[1]!, undefined, [], bounded))!;
+    assert.deepEqual(s1Rebuilt.records, s1.records);
+    assert.notEqual(s1Rebuilt.records, s1.records);
+  });
+});
+
+test("warm streaming fast path avoids fs.readFile while preserving incremental append, stat, and rewrite checks", async (t) => {
+  await fixture(async (path) => {
+    const opts = { warmStreamThresholdBytes: 1 };
+    await writeFile(path, '{"turn":"t1","nested":{"v":1}}\n');
+    const cold = (await read(path, undefined, [], opts))!;
+    assert.deepEqual(cold.records, [{ turn: "t1", nested: { v: 1 } }]);
+
+    let readFileCalls = 0;
+    const originalReadFile = fs.readFile;
+    const hook = t.mock.method(fs, "readFile", async (...args: Parameters<typeof originalReadFile>) => {
+      readFileCalls += 1;
+      return originalReadFile(...args);
+    });
+    syncBuiltinESMExports();
+    try {
+      // Unchanged warm read streams without fs.readFile and returns the exact frozen snapshot.
+      const warmSame = (await read(path, undefined, [], opts))!;
+      assert.equal(warmSame.records, cold.records);
+      assert.equal(readFileCalls, 0);
+
+      // Incremental append + readWithStat verifies suffix parsing, stat binding, and zero fs.readFile.
+      await appendFile(path, '{"turn":"t2"}\n');
+      const expectedStat = await stat(path);
+      const warmWithStat = await readWithStat(path, undefined, [], opts);
+      assert.equal(warmWithStat.stable, true);
+      assert.equal(warmWithStat.stat.size, expectedStat.size);
+      assert.equal(warmWithStat.snapshot!.records[0], cold.records[0]);
+      assert.deepEqual(warmWithStat.snapshot!.records.map((r) => r.turn), ["t1", "t2"]);
+      assert.equal(readFileCalls, 0);
+
+      // Same-size prefix rewrite with restored mtime triggers digest mismatch fallback to cold decode.
+      const meta = await stat(path);
+      await writeFile(path, '{"turn":"xx","nested":{"v":1}}\n{"turn":"t2"}\n');
+      await utimes(path, meta.atime, meta.mtime);
+      const rewritten = (await read(path, undefined, [], opts))!;
+      assert.deepEqual(rewritten.records.map((r) => r.turn), ["xx", "t2"]);
+      assert.equal(readFileCalls, 1);
+
+      // Truncation falls back cleanly and updates cached snapshot.
+      await writeFile(path, '{"turn":"small"}\n');
+      const truncated = (await read(path, undefined, [], opts))!;
+      assert.deepEqual(truncated.records.map((r) => r.turn), ["small"]);
+      assert.equal(readFileCalls, 2);
+
+      // Unterminated valid JSON tail via streaming append preserves prior frozen record.
+      await appendFile(path, '{"turn":"tail"}');
+      const unterminated = (await read(path, undefined, [], opts))!;
+      assert.equal(unterminated.unterminatedRecordLine, 2);
+      assert.equal(unterminated.records[0], truncated.records[0]);
+      assert.equal(isDeeplyFrozenReceiptLogRecords(unterminated.records), true);
+      assert.equal(readFileCalls, 2);
+    } finally {
+      hook.mock.restore();
+      syncBuiltinESMExports();
+    }
   });
 });
