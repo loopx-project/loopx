@@ -580,6 +580,7 @@ export class Store {
       CREATE INDEX IF NOT EXISTS idx_events_conversation_starts ON events(thread_id, seq) WHERE type IN ('turn.started', 'voice.message');
       CREATE INDEX IF NOT EXISTS idx_events_turn_lifecycle ON events(thread_id, seq) WHERE type IN ('turn.started', 'turn.done', 'turn.error');
       CREATE INDEX IF NOT EXISTS idx_events_tool_starts ON events(ts) WHERE type = 'tool.start';
+      CREATE INDEX IF NOT EXISTS idx_events_tool_updates ON events(thread_id, turn_id, seq) WHERE type = 'tool.update';
       DROP INDEX IF EXISTS idx_events_tool_ids;
     `);
     // Migration: add pinned column if it doesn't exist
@@ -1856,15 +1857,17 @@ export class Store {
       if (turnId && type === 'turn.started') {
         this.turnStarts.set(turnId, seq);
         const text = typeof data.displayText === 'string' ? data.displayText : data.text;
-        if (typeof text === 'string' && !data.handover && !data.coordination) this.saveText(threadId, turnId, 'user', ts, text);
+        if (typeof text === 'string' && !data.handover && !data.coordination && !data.childTaskReport) this.saveText(threadId, turnId, 'user', ts, text);
       } else if (turnId && (type === 'turn.done' || type === 'turn.error')) {
         // Without the start (the daemon was restarted mid-turn) the whole thread is read for it.
-        this.indexText(threadId, turnId, (this.turnStarts.get(turnId) ?? 1) - 1);
+        if (!(type === 'turn.done' && data.silent === true)) {
+          this.indexText(threadId, turnId, (this.turnStarts.get(turnId) ?? 1) - 1);
+        }
         this.turnStarts.delete(turnId);
       }
       // The sidebar's preview line is the newest ask, whatever wrote it — a live turn, an import, a
-      // sync from the terminal. Hub-injected handover turns are not the user asking.
-      if (type === 'turn.started' && typeof data.text === 'string' && data.text.trim() && !data.handover && !data.coordination) {
+      // sync from the terminal. Hub-injected handover/system turns are not the user asking.
+      if (type === 'turn.started' && typeof data.text === 'string' && data.text.trim() && !data.handover && !data.coordination && !data.childTaskReport) {
         this.db.prepare('UPDATE threads SET preview = ? WHERE id = ?').run(askedText(typeof data.displayText === 'string' ? data.displayText : data.text).slice(0, 80), threadId);
       }
       const event = { threadId, seq, turnId, type, ts, data };
@@ -1898,9 +1901,9 @@ export class Store {
     this.transaction(() => {
       this.db.prepare('UPDATE events SET data=? WHERE thread_id=? AND seq=?').run(JSON.stringify(event.data), threadId, seq);
       this.history.record(event);
-      if (event.turnId && !event.data.handover && !event.data.coordination) {
+      if (event.turnId && !event.data.handover && !event.data.coordination && !event.data.childTaskReport) {
         this.saveText(threadId, event.turnId, 'user', event.ts, displayText);
-        const latest = this.db.prepare("SELECT MAX(seq) AS seq FROM events WHERE thread_id=? AND type='turn.started' AND json_extract(data, '$.handover') IS NULL AND json_extract(data, '$.coordination') IS NULL").get(threadId);
+        const latest = this.db.prepare("SELECT MAX(seq) AS seq FROM events WHERE thread_id=? AND type='turn.started' AND json_extract(data, '$.handover') IS NULL AND json_extract(data, '$.coordination') IS NULL AND json_extract(data, '$.childTaskReport') IS NULL").get(threadId);
         if (latest?.seq === seq) this.db.prepare('UPDATE threads SET preview=? WHERE id=?').run(askedText(displayText).slice(0, 80), threadId);
       }
     });

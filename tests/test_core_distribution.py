@@ -237,6 +237,61 @@ finally:
     assert checked.returncode == 0, (checked.stdout, checked.stderr)
 
 
+def test_installed_core_antigravity_watchdog_uses_the_packaged_transport(core_python, tmp_path):
+    script = """
+import argparse, json, sys, threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from loopx.hosts.agy import host_runtime
+from loopx.paths import global_registry_path
+
+host_runtime._discover_endpoint = lambda: None
+assert host_runtime.heartbeat_tick(argparse.Namespace())['reason'] == 'language_server_unavailable'
+
+runtime = Path.cwd() / 'runtime'
+runtime.mkdir()
+registry = global_registry_path(runtime)
+registry.write_text(json.dumps({'goals': [{'id': 'review', 'repo': str(Path.cwd()), 'coordination': {
+    'registered_agents': ['reviewer'],
+    'thread_agent_bindings': [{'host_surface': 'agy', 'thread_id': 'fixture-thread', 'agent_id': 'reviewer'}],
+}}]}), encoding='utf-8')
+args = argparse.Namespace(registry='@host-global', runtime_root=str(runtime), goal_id='review',
+                          agent_id='reviewer', conversation_id='fixture-thread')
+route = host_runtime._watchdog_route(args)
+assert route.registry == registry and route.runtime_root == runtime
+args.conversation_id = 'unbound-thread'
+assert host_runtime._watchdog_route(args) is None
+
+received = []
+
+class LanguageServer(BaseHTTPRequestHandler):
+    def do_POST(self):
+        assert self.path.endswith('/SendUserCascadeMessage')
+        received.append(json.loads(self.rfile.read(int(self.headers['Content-Length']))))
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b'{}')
+
+with ThreadingHTTPServer(('127.0.0.1', 0), LanguageServer) as server:
+    worker = threading.Thread(target=server.serve_forever, daemon=True)
+    worker.start()
+    try:
+        host_runtime._send_wake_message(f'http://127.0.0.1:{server.server_port}',
+                                        'synthetic-csrf', 'fixture-thread', 'fixture wake')
+    finally:
+        server.shutdown()
+        worker.join(timeout=5)
+assert received == [{'cascadeId': 'fixture-thread', 'items': [{'text': 'fixture wake'}]}]
+assert 'loopx.chat_agent' not in sys.modules
+assert 'loopx.chat' not in sys.modules
+"""
+    checked = subprocess.run(
+        [core_python, "-I", "-c", script], cwd=tmp_path,
+        env=_environment(core_python), capture_output=True, text=True, timeout=15,
+    )
+    assert checked.returncode == 0, (checked.stdout, checked.stderr)
+
+
 @pytest.fixture
 def core_python(tmp_path):
     value = os.environ.get("LOOPX_CORE_TEST_PYTHON")
@@ -280,6 +335,14 @@ def _command(python, arguments):
         # CLI and replay rather than inferring their closure from helper tests.
         source += ("assert 'loopx.capabilities.reward_memory.runtime_hooks' not in sys.modules;"
                    "assert 'loopx.capabilities.reward_memory.read_authority' not in sys.modules;")
+        # The same fixture has no report subscription. The original Turn and replay
+        # must both finish without loading report scheduling or delivery.
+        report_modules = tuple(
+            f"loopx.capabilities.periodic_report.{module}"
+            for module in ("cadence_runtime", "pending_intent", "post_writeback_hook")
+        )
+        source += f"loaded_report_modules = set({report_modules!r}).intersection(sys.modules);"
+        source += "assert not loaded_report_modules, sorted(loaded_report_modules);"
     return [python, "-I", "-c", source + "raise SystemExit(code)", json.dumps(arguments)]
 
 
@@ -330,10 +393,10 @@ def test_installed_core_inspects_remote_authority_without_checkout(core_python, 
         assert before == {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()}
 
 
-def _run(python, arguments, cwd, *, environment=None, expected=0):
+def _run(python, arguments, cwd, *, environment=None, expected=0, stdin=None):
     result = subprocess.run(_command(python, arguments), cwd=cwd,
         env=_environment(python, environment),
-        capture_output=True, text=True, timeout=90)
+        input=stdin, capture_output=True, text=True, timeout=90)
     assert result.returncode == expected, (result.stdout, result.stderr)
     return result
 
@@ -470,6 +533,78 @@ print(json.dumps({'package':str(Path(loopx.__file__).resolve())}))
     reader_help = _run(core_python, ["explore", "turn-context", "--help"], tmp_path)
     assert "--result-revision" in reader_help.stdout
     assert not list(tmp_path.iterdir())
+
+
+def test_installed_core_lark_inbox_uses_local_provider_authority(core_python, tmp_path):
+    registry = tmp_path / "registry.json"
+    registry.write_text('{"goals": []}', encoding="utf-8")
+    route = ["--registry", str(registry), "--runtime-root", str(tmp_path / "runtime")]
+    config = tmp_path / ".loopx" / "config" / "lark-inbox.json"
+    config.parent.mkdir(parents=True)
+    config.write_text(json.dumps({
+        "schema_version": "lark_event_inbox_config_v0",
+        "enabled": True,
+        "inbox_dir": ".loopx/inbox/feedback",
+        "capture_scope": "configured_chat_all",
+        "reply": {
+            "enabled": True,
+            "sender_profile": "fixture-bot",
+            "sender_identity": "bot",
+            "bot_display_name": "Fixture Bot",
+            "chat_id": "oc_topic_fixture",
+            "placement_policy": "source_context",
+            "received_reaction_emoji": "",
+        },
+    }), encoding="utf-8")
+
+    def run(*args, expected=0, stdin=None):
+        result = _run(core_python, [*route, "--format", "json", *args], tmp_path,
+                      expected=expected, stdin=stdin)
+        return json.loads(result.stdout)
+
+    def inbox(action, *args, expected=0, stdin=None):
+        return run("lark-inbox", action, "--project", str(tmp_path),
+                   "--config", str(config), *args, expected=expected, stdin=stdin)
+
+    invalid = _run(core_python, [*route, "lark-inbox", "drain", "--limit", "invalid"],
+                   tmp_path, expected=2)
+    assert "argument --limit: invalid int value" in invalid.stderr
+    event_id = "om_message_fixture"
+    event = json.dumps({
+        "schema_version": "lark_event_inbox_event_v0",
+        "message_id": event_id,
+        "chat_id": "oc_topic_fixture",
+        "parent_id": "om_topic_root_fixture",
+        "root_id": "om_topic_root_fixture",
+        "content": "Please review this example.",
+    })
+    stored = tmp_path / ".loopx" / "inbox" / "feedback" / f"{event_id}.json"
+    refusal = inbox("ingest", "--execute", expected=1, stdin=event)
+    assert "not installed" in refusal["error"]
+    assert not stored.exists()
+
+    install = run("extension", "install", "--bundled", "loopx-lark", "--execute")
+    assert install["doctor"]["verified"] is True
+    first = inbox("ingest", "--execute", stdin=event)
+    assert first["accepted_count"] == 1 and first["write_performed"] is True
+    replay = inbox("ingest", "--execute", stdin=event)
+    assert replay["duplicate_count"] == 1 and replay["write_performed"] is False
+    assert [item["message_id"] for item in inbox("drain")["items"]] == [event_id]
+    original = stored.read_bytes()
+
+    reply_args = ("--message-id", event_id, "--text", "Reviewed the example.")
+    preview = inbox("reply", *reply_args)
+    assert preview["placement"] == "source_thread"
+    assert preview["status"] == "preview_ready"
+    assert preview["extension_activation"]["required_permissions"] == ["lark.reply.send"]
+    assert preview["provider_preview_performed"] is False
+    assert preview["external_write_performed"] is False
+    assert stored.read_bytes() == original
+
+    run("extension", "disable", "loopx-lark", "--execute")
+    assert "disabled" in inbox("reply", *reply_args, expected=1)["error"]
+    run("extension", "enable", "loopx-lark", "--execute")
+    assert inbox("reply", *reply_args) == preview
 
 
 def test_installed_core_lists_benchmark_as_unavailable(core_python, tmp_path):
@@ -691,6 +826,25 @@ def test_installed_core_catalog_entries_have_executable_parsers(core_python, tmp
                         break
                     prefix.append(token)
                 _run(core_python, [*prefix, "--help"], tmp_path)
+
+
+def test_installed_core_agent_onboard_lists_types_and_previews_setup(core_python, tmp_path, tmp_path_factory):
+    from tests.control_plane.canonical_authority_fixture import managed_module_sqlite_runtime
+
+    project = tmp_path / "project"
+    project.mkdir()
+    command = ["--runtime-root", str(tmp_path / "runtime"), "--format", "json", "agent-onboard"]
+
+    catalogue = json.loads(_run(core_python, [*command, "--list-agent-types"], project).stdout)
+    assert "claude-code" in {entry["agent_type"] for entry in catalogue["canonical_agent_types"]}
+
+    with managed_module_sqlite_runtime(tmp_path_factory, "core-agent-onboard-effect"):
+        setup = json.loads(_run(core_python, [
+            *command, "--project", str(project), "--agent-type", "claude-code",
+        ], project).stdout)
+    assert setup["ok"] is True
+    assert setup["agent_type"] == "claude-code"
+    assert not (project / ".loopx" / "registry.json").exists()
 
 
 def test_installed_core_delivers_workflow_skills_without_node(core_python, tmp_path, without_node):

@@ -1144,6 +1144,30 @@ export function createHttpServer(deps: HttpDeps): Server {
       }));
     }
 
+    if (method === 'GET' && path === '/api/steward/escalations') {
+      if (!deps.stewardLedger) throw new HttpError(404, 'steward escalations unavailable');
+      return sendJson(res, 200, { proposals: deps.stewardLedger.escalations.list({
+        status: url.searchParams.get('status'),
+        goalId: url.searchParams.get('goalId'),
+        parentThreadId: url.searchParams.get('parentThreadId'),
+      }) });
+    }
+
+    const escalationDecisionMatch = /^\/api\/steward\/escalations\/([^/]+)\/decide$/.exec(path);
+    if (method === 'POST' && escalationDecisionMatch) {
+      // Trusted local transport is not owner approval; require a valid owner login on this route.
+      if (!tokenMatches(bearer, token) && !deps.linkTokens?.check(bearer)?.ok) throw new HttpError(401, 'unauthorized');
+      if (!deps.stewardLedger) throw new HttpError(404, 'steward escalations unavailable');
+      const body = await readJson(req);
+      if (body.decision !== 'approve' && body.decision !== 'reject') {
+        throw new HttpError(400, 'invalid_escalation_decision');
+      }
+      if (body.note !== undefined && typeof body.note !== 'string') throw new HttpError(400, 'invalid_escalation_note');
+      return sendJson(res, 200, await deps.stewardLedger.escalations.decide(
+        decodeURIComponent(escalationDecisionMatch[1]!), body.decision, body.note,
+      ));
+    }
+
     if (method === 'GET' && path === '/api/steward/tasks') {
       if (!deps.stewardLedger) throw new HttpError(404, 'steward tasks unavailable');
       const limit = url.searchParams.has('limit') ? Number(url.searchParams.get('limit')) : undefined;
@@ -1332,6 +1356,30 @@ export function createHttpServer(deps: HttpDeps): Server {
       return sendJson(res, 200, deps.stewardLedger.supervision.status());
     }
 
+    if (method === 'GET' && path === '/api/steward/budget') {
+      if (!deps.stewardLedger) throw new HttpError(404, 'steward budget unavailable');
+      const threadId = url.searchParams.get('threadId')?.trim() || '';
+      const taskId = url.searchParams.get('taskId')?.trim() || '';
+      const planId = url.searchParams.get('planId')?.trim() || '';
+      const provided = [threadId, taskId, planId].filter(Boolean);
+      if (provided.length !== 1) {
+        throw new HttpError(400, 'specify exactly one of threadId, taskId, or planId');
+      }
+      const guard = deps.stewardLedger.budget;
+      if (planId) {
+        const plan = guard.inspectPlan(planId);
+        if (!plan) throw new HttpError(404, `plan not found: ${planId}`);
+        return sendJson(res, 200, plan);
+      }
+      if (taskId) {
+        const task = guard.inspectTask(taskId);
+        if (!task) throw new HttpError(404, `task not found: ${taskId}`);
+        return sendJson(res, 200, task);
+      }
+      if (!guard.hasThread(threadId)) throw new HttpError(404, `thread not found: ${threadId}`);
+      return sendJson(res, 200, guard.inspectThread(threadId));
+    }
+
     if (method === 'GET' && path === '/api/steward/supervision/grants') {
       if (!deps.stewardLedger) throw new HttpError(404, 'steward supervision unavailable');
       return sendJson(res, 200, {
@@ -1452,6 +1500,14 @@ export function createHttpServer(deps: HttpDeps): Server {
           acceptLanguage: typeof req.headers['accept-language'] === 'string' ? req.headers['accept-language'] : undefined,
         }),
       );
+    }
+
+    if (method === 'POST' && path === '/api/steward/tasks/review/batch') {
+      if (!deps.stewardLedger) throw new HttpError(404, 'steward review unavailable');
+      const body = await readJson(req);
+      return sendJson(res, 200, await deps.stewardLedger.supervision.reviewTasksBatch({
+        taskIds: body.taskIds, action: body.action, reason: body.reason,
+      }));
     }
 
     const stewardTaskReviewMatch = /^\/api\/steward\/tasks\/([^/]+)\/(review|reviews)$/.exec(path);

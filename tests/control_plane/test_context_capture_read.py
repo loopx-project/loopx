@@ -123,3 +123,45 @@ def test_recovery_page_keeps_invocation_executable_and_resets_afterwards(tmp_pat
     assert shlex.split(page["next_command"])[:3] == [executable, "--cli-bin", executable]
     plain = read_context_capture(_args(path, raw))
     assert shlex.split(plain["next_command"])[:3] == ["loopx", "--format", "json"]
+
+
+def test_read_context_capture_file_distinguishes_oversized_vs_mid_read_truncation(tmp_path, monkeypatch):
+    from loopx.control_plane.effect_runtime import MAX_REQUEST_BYTES
+    from loopx.control_plane.turn_driver import decision_capture
+
+    oversized = tmp_path / "oversized.json"
+    oversized_raw = b'{"x":"' + (b"a" * MAX_REQUEST_BYTES) + b'"}'
+    oversized.write_bytes(oversized_raw)
+    with pytest.raises(ValueError, match="within the existing transport size limit"):
+        decision_capture.read_context_capture_file(str(oversized), hashlib.sha256(oversized_raw).hexdigest())
+
+    truncated = tmp_path / "truncated.json"
+    original_raw = json.dumps({"requirements": "preserve original integrity diagnostic"}).encode("utf-8")
+    truncated.write_bytes(original_raw)
+    digest = hashlib.sha256(original_raw).hexdigest()
+
+    real_fdopen = decision_capture.os.fdopen
+
+    class _TruncatedReader:
+        def __init__(self, stream):
+            self._stream = stream
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            self._stream.close()
+
+        def fileno(self):
+            return self._stream.fileno()
+
+        def read(self, _limit):
+            return self._stream.read(10)
+
+    def truncating_fdopen(fd, mode="r", *args, **kwargs):
+        stream = real_fdopen(fd, mode, *args, **kwargs)
+        return _TruncatedReader(stream) if mode == "rb" else stream
+
+    monkeypatch.setattr(decision_capture.os, "fdopen", truncating_fdopen)
+    with pytest.raises(ValueError, match="capture digest mismatch"):
+        decision_capture.read_context_capture_file(str(truncated), digest)

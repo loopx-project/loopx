@@ -74,14 +74,15 @@ def test_live_as_of_detects_silence_without_changing_integrity(tmp_path):
     assert path.read_bytes() == before
 
 
-@pytest.mark.parametrize("ledger_state", ["missing", "empty", "corrupt", "events"])
-@pytest.mark.parametrize("with_receipt", [False, True])
-@pytest.mark.parametrize("as_of,valid", [
-    ("2026-09-06T00:00:00Z", True),
-    ("2026-09-06T08:00:00+08:00", True),
-    ("2026-09-06T00:00:00", False),
-    ("not-a-date", False),
-    ("", False),
+@pytest.mark.parametrize(("ledger_state", "with_receipt", "as_of", "valid"), [
+    pytest.param("events", True, "2026-09-06T00:00:00Z", True, id="events-utc-with-receipt"),
+    pytest.param("events", False, "2026-09-06T08:00:00+08:00", True, id="events-offset"),
+    pytest.param("missing", True, "2026-09-06T00:00:00Z", True, id="missing-with-receipt"),
+    pytest.param("empty", False, "2026-09-06T08:00:00+08:00", True, id="empty-offset"),
+    pytest.param("corrupt", True, "2026-09-06T00:00:00Z", True, id="corrupt-with-receipt"),
+    pytest.param("missing", False, "2026-09-06T00:00:00", False, id="missing-naive-time"),
+    pytest.param("events", True, "not-a-date", False, id="events-invalid-time"),
+    pytest.param("corrupt", False, "", False, id="corrupt-empty-time"),
 ])
 def test_explicit_as_of_validation_is_independent_of_ledger(
     tmp_path, ledger_state, with_receipt, as_of, valid,

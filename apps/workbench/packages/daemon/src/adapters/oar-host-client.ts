@@ -256,7 +256,7 @@ function ensurePrivateRuntimeDir(runtimeDir: string): void {
   requirePrivateDir(runtimeDir);
 }
 
-function readLocator(infoPath: string, expectedFingerprint: string): OarHostEndpoint | null {
+export function readOarHostLocator(infoPath: string, expectedFingerprint: string): OarHostEndpoint | null {
   requirePrivateDir(dirname(infoPath));
   const openFlags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0);
   let fd: number;
@@ -295,15 +295,16 @@ function readLocator(infoPath: string, expectedFingerprint: string): OarHostEndp
     raw.schema_version !== OAR_HOST_INFO_SCHEMA ||
     raw.fingerprint !== expectedFingerprint ||
     typeof raw.host !== 'string' ||
-    !raw.host ||
+    !['127.0.0.1', 'localhost', '::1'].includes(raw.host) ||
     typeof raw.port !== 'number' ||
     !Number.isInteger(raw.port) ||
     raw.port < 1 ||
     raw.port > 65535 ||
     typeof raw.token !== 'string' ||
-    !raw.token ||
+    !raw.token.trim() ||
     typeof raw.pid !== 'number' ||
-    !Number.isInteger(raw.pid)
+    !Number.isSafeInteger(raw.pid) ||
+    raw.pid <= 0
   ) {
     return null;
   }
@@ -560,7 +561,7 @@ export class OarHostClient {
     const resolved = resolveOarHostLocatorPath(this.options, this.fingerprintValue);
     ensurePrivateRuntimeDir(resolved.runtimeDir);
 
-    const existing = readLocator(resolved.infoPath, this.fingerprintValue);
+    const existing = readOarHostLocator(resolved.infoPath, this.fingerprintValue);
     if (existing) {
       try {
         await pingEndpoint(existing, Math.min(HEALTH_PING_TIMEOUT_MS, timeoutMs));
@@ -572,7 +573,7 @@ export class OarHostClient {
 
     const lockTimeout = Math.min(STARTUP_LOCK_WAIT_MS, Math.max(timeoutMs, STARTUP_WAIT_MS));
     return withStartupLock(this.options.sourceRoot, resolved.infoPath, lockTimeout, async () => {
-      const raced = readLocator(resolved.infoPath, this.fingerprintValue);
+      const raced = readOarHostLocator(resolved.infoPath, this.fingerprintValue);
       if (raced) {
         try {
           await pingEndpoint(raced, Math.min(HEALTH_PING_TIMEOUT_MS, timeoutMs));
@@ -635,7 +636,7 @@ export class OarHostClient {
               `OAR Session Host exited during startup (code=${String(child.exitCode ?? child.signalCode)}): ${detail.slice(-300)}`,
             );
           }
-          const published = readLocator(resolved.infoPath, this.fingerprintValue);
+          const published = readOarHostLocator(resolved.infoPath, this.fingerprintValue);
           if (published && published.token === authNonce) {
             try {
               await pingEndpoint(published, Math.min(HEALTH_PING_TIMEOUT_MS, Math.max(200, startupDeadline - Date.now())));

@@ -328,6 +328,21 @@ progress references. This read-only history projection also applies with stride
 及其后续进展。stride 为 `off` 时也保留这一只读历史投影，不会启用 stride 策略或
 其 Explore 上下文。
 
+When the admitted Turn closes with `new_runnable_successor`, the next
+review can read its evidence-linked Vision decision. The original
+`refresh-state` settlement ACK supplies the exact successor, including a
+predecessor that the settlement already verified. The ACK links only that Todo
+and its later result. The path must be readable and any attached Stride decision
+must reference the settled obligation. Incomplete or conflicting records leave
+the latest qualified decision available. The readback preserves the original
+satisfying outcome and conveys neither execution authority nor goal gain.
+
+原回合以 `new_runnable_successor` 结算时，下一次审阅可回读关联了证据的 Vision
+决策。原 `refresh-state` 结算回执给出确切后继，包括结算已核验的前序义务所建
+后继。回执只关联该 Todo 及其后续结果。路径须可读取，附带的 Stride 决策须引用
+本次已结算义务。记录缺失或冲突时保留最近一项通过资格检查的决策。读回保留原
+义务满足结果，无需授予执行权限，也不据此推断目标收益。
+
 The projection uses the existing Goal/Agent/Turn binding and immutable
 history source order; timestamps do not decide causality. The full local index
 supplies append positions. Compact newest-first carriers and the named
@@ -1839,6 +1854,18 @@ priority owner 移除准确匹配的优先级格式前缀。有限样本改成�
 `todo_source` 精确核验 store、provider revision 和 cursor，并在一次有界历史读取中
 证明旧 checkpoint 与当前 owner 契约身份相同。来源缺失、不可读、异源或 owner 修改
 契约均不能借此继承 ACK；投影不改写原持久 ACK、receipt、结果或配额扣账。
+
+A Turn admitted for a mixed Vision and incoming delegation review retains the
+original delegation revision and any represented outcome checkpoint in its
+receipt. If returning the delegation result changes the frontier before
+writeback, the original Turn can recover those checkpoints and its original
+stop condition. It still needs a qualifying review outcome. A newly arrived
+delegation or a newer revision remains eligible for its own replan.
+
+Vision 与待承接委派共同触发重规划时，准入收据保留原委派 revision 和已覆盖的结果
+checkpoint。若回传委派结果先改变了 frontier，同一个 Turn 可按收据恢复原
+checkpoint 和停止条件，并继续提交符合要求的重规划结果。新委派或更新的 revision
+仍可独立触发下一次重规划。
 
 The Agent-lane claimed advancement total comes from the evaluated full-source
 frontier index, before bounded claimant/status display. Adding peer Todos or

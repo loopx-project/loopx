@@ -195,6 +195,7 @@ def register_turn_commands(
         host_choices=list(RUN_ONCE_TURN_HOST_CHOICES),
         execution_mode_choices=["isolated-headless"],
         default_execution_mode="isolated-headless",
+        default_iteration_context=None,
     )
     run_once.add_argument("--project", required=True)
     run_once.add_argument(
@@ -363,7 +364,7 @@ def register_turn_commands(
         "--codex-controller-worker-preview",
         type=Path,
         metavar="WORKSPACE_SUBDIR",
-        help="Preview two native roles in a scoped project subdirectory on one isolated Codex Turn.",
+        help="Preview two native roles in a scoped project subdirectory. Starts fresh unless a predecessor Turn is selected.",
     )
     run_once.add_argument(
         "--codex-controller-worker-continue-from", metavar="TURN_KEY",
@@ -400,6 +401,7 @@ def _add_turn_decision_arguments(
     host_choices: list[str] | None = None,
     execution_mode_choices: list[str] | None = None,
     default_execution_mode: str | None = "interactive-visible",
+    default_iteration_context: str | None = "resume",
     allow_todo_selection: bool = True,
 ) -> None:
     parser.add_argument("--goal-id", required=True)
@@ -452,7 +454,7 @@ def _add_turn_decision_arguments(
     parser.add_argument(
         "--iteration-context",
         choices=sorted(SUPPORTED_ITERATION_CONTEXT_POLICIES),
-        default="resume",
+        default=default_iteration_context,
         help=(
             "Host context policy for this iteration. fresh starts a clean "
             "session even when a compatible prior session exists; "

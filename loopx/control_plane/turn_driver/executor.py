@@ -104,6 +104,7 @@ from .recovery import (
     assess_locked_turn_recovery,
     build_turn_recovery_audit,
     host_attempt_requirements,
+    host_result_contract_retry_remediation,
     inspect_loopx_turn_journal as inspect_loopx_turn_journal,
     require_turn_recovery_continuation,
 )
@@ -192,6 +193,7 @@ TerminalCloseout = Callable[..., dict[str, Any]]
 Spend = Callable[..., dict[str, Any]]
 Scheduler = Callable[[dict[str, Any]], dict[str, Any]]
 HostRunner = Callable[[Mapping[str, Any]], dict[str, Any]]
+RoleReceiptRemediation = Callable[[Mapping[str, Any]], str | None]
 JournalPersist = Callable[[Mapping[str, Any]], None]
 
 
@@ -209,7 +211,10 @@ class LaunchFinalizingHostRunner:
 class JournaledRoleHostRunner:
     """The native role adapter reports its process observations to the Turn owner."""
 
-    run: Callable[[Mapping[str, Any], Callable[[Mapping[str, Any]], None]], dict[str, Any]]
+    run: Callable[
+        [Mapping[str, Any], Callable[[Mapping[str, Any]], None], RoleReceiptRemediation],
+        dict[str, Any],
+    ]
     profile_digest: str | None
     write_scope: str | None
     recover: Callable[[Mapping[str, Any], Mapping[str, Any]], dict[str, Any] | None]
@@ -351,6 +356,7 @@ def _normalize_host_path_delta(
         errors.append("path_delta_mode must be unchanged or material_replan")
 
     agent_vision: dict[str, Any] | None = None
+    submitted_path_delta = None
     if from_journal and "agent_vision" in result:
         # Keep one decoded packet for Goal fields and capability attachments.
         # Revalidate Goal semantics through their owner; capability owners
@@ -361,6 +367,7 @@ def _normalize_host_path_delta(
             packet = result["agent_vision"]
             if not isinstance(packet, dict):
                 raise TypeError("cached agent_vision must be a JSON object")
+            submitted_path_delta = packet.get("path_delta")
             lineage = turn_host_lineage(plan)
             goal_vision = normalize_goal_vision_packet(
                 packet, goal_id=lineage["goal_id"], agent_id=lineage["agent_id"] or None,
@@ -381,6 +388,7 @@ def _normalize_host_path_delta(
                 packet = json.loads(agent_vision_json)
                 if not isinstance(packet, dict):
                     raise TypeError("agent_vision_json must decode to a JSON object")
+                submitted_path_delta = packet.get("path_delta")
                 lineage = turn_host_lineage(plan)
                 goal_vision = normalize_goal_vision_packet(
                     packet, goal_id=lineage["goal_id"], agent_id=lineage["agent_id"] or None,
@@ -391,16 +399,19 @@ def _normalize_host_path_delta(
             except (json.JSONDecodeError, TypeError, ValueError, RuntimeError) as exc:
                 errors.append(f"invalid agent_vision_json: {exc}")
 
+    # The mode and outcome can disagree even when other vision fields fail
+    # normalization. Report that inconsistency in the same rejection.
+    path_delta = agent_vision.get("path_delta") if agent_vision is not None else submitted_path_delta
     if path_delta_mode == "material_replan":
         if agent_vision is None:
             errors.append(
                 "material_replan requires agent_vision_json with goal_path_delta_v0"
             )
-        elif not isinstance(agent_vision.get("path_delta"), dict):
+        elif not isinstance(path_delta, dict):
             errors.append(
                 "material_replan agent_vision_json requires goal_path_delta_v0"
             )
-        elif agent_vision["path_delta"].get("outcome") != (
+        if isinstance(path_delta, dict) and path_delta.get("outcome") != (
             "stop" if allow_stop_outcome else "replan"
         ):
             errors.append(
@@ -410,14 +421,11 @@ def _normalize_host_path_delta(
         if unchanged_reason:
             errors.append("material_replan cannot also declare vision_unchanged_reason")
     elif path_delta_mode == "unchanged":
+        if isinstance(path_delta, dict) and path_delta.get("outcome") not in ("continue", "no_change"):
+            errors.append("unchanged goal_path_delta_v0 outcome must be continue or no_change")
         if agent_vision is not None:
-            path_delta = agent_vision.get("path_delta")
             if not isinstance(path_delta, dict):
                 errors.append("unchanged agent_vision_json requires goal_path_delta_v0")
-            elif path_delta.get("outcome") not in {"continue", "no_change"}:
-                errors.append(
-                    "unchanged goal_path_delta_v0 outcome must be continue or no_change"
-                )
             if unchanged_reason:
                 errors.append("fresh agent_vision cannot also declare vision_unchanged_reason")
         elif not agent_vision_json and not unchanged_reason:
@@ -831,11 +839,13 @@ def _run_host_runner(
     runner: HostRunner,
     finalize_request: HostRequestFinalizer | None = None,
     record_role_observation: Callable[[Mapping[str, Any]], None] | None = None,
+    role_receipt_remediation: RoleReceiptRemediation | None = None,
 ) -> dict[str, Any]:
     if isinstance(runner, JournaledRoleHostRunner):
-        if finalize_request is not None or record_role_observation is None:
+        if (finalize_request is not None or record_role_observation is None
+                or role_receipt_remediation is None):
             raise ValueError("native role preview requires the original captured Turn and journal")
-        invoke = partial(runner.run, request, record_role_observation)
+        invoke = partial(runner.run, request, record_role_observation, role_receipt_remediation)
     elif isinstance(runner, LaunchFinalizingHostRunner):
         invoke = partial(runner.run, request, finalize_request)
     else:
@@ -916,6 +926,7 @@ def _host_result_stage(
         else None
     )
     candidate = None
+    checked_role_receipt: tuple[dict[str, Any], dict[str, Any]] | None = None
     if "typed_result" not in completed_phases:
         journal.pop("host_session_candidate", None)
         journal["host_attempt_count"] = int(journal.get("host_attempt_count") or 0) + 1
@@ -952,6 +963,19 @@ def _host_result_stage(
             observation.update(fields)
             persist_journal(journal)
 
+        def role_receipt_remediation(value: Mapping[str, Any]) -> str | None:
+            nonlocal checked_role_receipt
+            validation = validate_loopx_turn_host_result(
+                plan, value, completion_lifecycle_configured=completion_lifecycle_configured,
+            )
+            checked_role_receipt = (dict(value), validation)
+            if validation["ok"]:
+                return None
+            return host_result_contract_retry_remediation({
+                "plan": plan, "validation_stage": "host_result_contract",
+                "reason": "; ".join(validation["errors"]),
+            })
+
         try:
             with observe_goal_execution(
                 usage_runtime_root or project,
@@ -963,8 +987,10 @@ def _host_result_stage(
                         request,
                         runner=host_runner,
                         finalize_request=finalize_request,
-                        **({"record_role_observation": record_role_observation}
-                           if isinstance(host_runner, JournaledRoleHostRunner) else {}),
+                        **({
+                            "record_role_observation": record_role_observation,
+                            "role_receipt_remediation": role_receipt_remediation,
+                        } if isinstance(host_runner, JournaledRoleHostRunner) else {}),
                     )
                     if host_runner is not None
                     else _run_host(
@@ -1029,12 +1055,15 @@ def _host_result_stage(
         completed_phases = list(TRANSACTION_PHASES[:2])
 
     recorded_plan = journal.get("plan")
-    validation = validate_loopx_turn_host_result(
-        recorded_plan if from_journal and isinstance(recorded_plan, Mapping) else plan,
-        result or {},
-        completion_lifecycle_configured=completion_lifecycle_configured,
-        from_journal=from_journal,
-    )
+    if checked_role_receipt is not None and result == checked_role_receipt[0]:
+        validation = checked_role_receipt[1]
+    else:
+        validation = validate_loopx_turn_host_result(
+            recorded_plan if from_journal and isinstance(recorded_plan, Mapping) else plan,
+            result or {},
+            completion_lifecycle_configured=completion_lifecycle_configured,
+            from_journal=from_journal,
+        )
     if not validation.get("ok"):
         failure = _host_failure(
             plan,

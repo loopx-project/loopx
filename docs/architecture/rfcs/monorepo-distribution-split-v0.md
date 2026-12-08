@@ -896,6 +896,19 @@ diaries in this RFC.
    bundle a pinned Node runtime as a platform wheel; (c) both, with (a) as
    default. Recommendation: (c). Evidence needed: wheel size and platform
    matrix from the package-smoke lane. Deadline: before M3.
+
+   Effect and OAR currently require Node.js 24.21.0 or newer. The Split Release
+   Candidate workflow builds from an existing Python prerelease tag and uploads
+   a verified artifact to GitHub Actions. The public Release Artifacts workflow
+   builds the monolithic Python distribution. The split verifier requires one
+   wheel and one sdist per distribution. Publishing a bundled runtime as
+   multiple platform wheels requires updated artifact validation and platform
+   evidence before M3.
+   [Runtime policy](../../../loopx/control_plane/runtime/node_version.ts),
+   [candidate workflow](../../../.github/workflows/split-release-candidate.yml),
+   [public release workflow](../../../.github/workflows/release-artifacts.yml),
+   [artifact verifier](../../../scripts/release_artifacts.py)
+
 2. **D2 — Which capabilities remain in core.** Owner: kernel + capability
    maintainers. Input: the 52 kernel-side import sites. Recommendation: keep
    only capabilities that the Turn driver, quota or heartbeat prompt require at

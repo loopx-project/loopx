@@ -8,6 +8,25 @@ import { ActionError } from './actions';
 import {
   parseExploreHistoryPage as parseCoreExploreHistoryPage,
 } from '../../../../../../loopx/control_plane/presentation/explore_history.ts';
+export {
+  collectResearchStatuses,
+  exportResearchRecords,
+  researchRecordSnapshot,
+  searchResearchRecords,
+  validResearchDate,
+  validResearchDateRange,
+  type ResearchDateRange,
+  type ResearchRecordDisplay,
+  type ResearchRecordExport,
+  type ResearchRecordSnapshot,
+} from '../../../../../../loopx/control_plane/presentation/explore_record_query.ts';
+
+/** Build a filesystem-safe portable JSON snapshot filename for a Goal's research records. */
+export function researchSnapshotFilename(goalId: string, exportedAt: string): string {
+  const safeGoal = goalId.replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '') || 'goal';
+  const day = /^\d{4}-\d{2}-\d{2}/.test(exportedAt) ? exportedAt.slice(0, 10) : 'snapshot';
+  return `loopx-research-${safeGoal}-${day}.json`;
+}
 
 export const EXPLORE_EVENT_SCHEMA_VERSION = 'loopx_explore_result_event_v0' as const;
 
@@ -360,45 +379,59 @@ function collectEventMeasurements(event: ExploreHistoryEvent): RawExploreMeasure
 
 function buildChain<T extends { eventId: string; resultId: string; supersedes: string; superseded: boolean }>(
   records: T[],
+  visibleEventIds?: ReadonlySet<string>,
 ): (T & { revisions: T[] })[] {
-  const { supersededBy } = resolveSupersessionMap(records);
+  const { supersededBy, supersededEventIds } = resolveSupersessionMap(records);
   const latestRoots: T[] = [];
   const childrenByLatest = new Map<T, T[]>();
-  const headOf = (item: T): T => {
+  const latestVisibleOf = (item: T): T => {
     let curr = item;
+    let latestVisible = item;
     const visited = new Set<T>([curr]);
     while (supersededBy.has(curr)) {
       const next = supersededBy.get(curr)!;
       if (visited.has(next)) break;
       visited.add(next);
       curr = next;
+      if (!visibleEventIds || visibleEventIds.has(curr.eventId)) {
+        latestVisible = curr;
+      }
     }
-    return curr;
+    return latestVisible;
   };
   for (const record of records) {
-    const head = headOf(record);
+    if (visibleEventIds && !visibleEventIds.has(record.eventId)) continue;
+    const head = latestVisibleOf(record);
+    const isSuperseded = supersededEventIds.has(record.eventId);
     if (head === record) {
       latestRoots.push(record);
     } else {
-      childrenByLatest.set(head, [...(childrenByLatest.get(head) ?? []), { ...record, superseded: true }]);
+      childrenByLatest.set(head, [...(childrenByLatest.get(head) ?? []), { ...record, superseded: isSuperseded }]);
     }
   }
-  return latestRoots.map(head => ({
-    ...head,
-    superseded: false,
-    revisions: [...(childrenByLatest.get(head) ?? []), { ...head, superseded: false }],
-  }));
+  return latestRoots.map(head => {
+    const headSuperseded = supersededEventIds.has(head.eventId);
+    return {
+      ...head,
+      superseded: headSuperseded,
+      revisions: [...(childrenByLatest.get(head) ?? []), { ...head, superseded: headSuperseded }],
+    };
+  });
 }
 
 /**
  * Project deduplicated Explore history events into:
  * - strictly compatible multi-arm comparison groups (never mixing scopes/inputs/evaluations/units/directions)
  * - findings & node progression preserving superseded revisions and negative/blocked arms visibly
+ *
+ * When `visibleEventIds` is provided, supersession and current-version leadership are derived from
+ * the full loaded `events` first, and only matching events are projected into visible groups/records.
  */
 export function projectExploreComparison(
   events: readonly ExploreHistoryEvent[],
   goalId: string,
   totalEvents?: number,
+  visibleEventIds?: ReadonlySet<string>,
 ): ExploreComparisonProjection {
   const uniqueEvents = mergeExploreHistoryEvents([], events, goalId);
   const candidateRefSet = new Set<string>();
@@ -418,6 +451,9 @@ export function projectExploreComparison(
       .map(e => ({ eventId: e.event_id, resultId: e.result_id, supersedes: e.supersedes })),
   ).supersededEventIds;
 
+  type PendingArm = Omit<ExploreComparisonArm, 'deltaFromBest' | 'isLeader' | 'isTiedLeader'> & {
+    eventId: string;
+  };
   type PendingGroup = {
     meta: {
       key: string;
@@ -428,7 +464,7 @@ export function projectExploreComparison(
       inputRevision: string;
       evaluationRef: string;
     };
-    arms: Omit<ExploreComparisonArm, 'deltaFromBest' | 'isLeader' | 'isTiedLeader'>[];
+    arms: PendingArm[];
   };
   const groups = new Map<string, PendingGroup>();
 
@@ -469,13 +505,15 @@ export function projectExploreComparison(
         superseded: isSuperseded,
       });
     } else if (event.event_kind === 'edge') {
-      edges.push({
-        eventId: event.event_id,
-        fromNode: event.from_node,
-        toNode: event.to_node,
-        edgeType: event.edge_type,
-        recordedAt: event.recorded_at,
-      });
+      if (!visibleEventIds || visibleEventIds.has(event.event_id)) {
+        edges.push({
+          eventId: event.event_id,
+          fromNode: event.from_node,
+          toNode: event.to_node,
+          edgeType: event.edge_type,
+          recordedAt: event.recorded_at,
+        });
+      }
     }
 
     if (event.event_kind === 'finding' || event.event_kind === 'node') {
@@ -487,7 +525,6 @@ export function projectExploreComparison(
         const m = measurements[index];
         const key = measurementComparisonKey(m);
         const candidateRef = m.candidate_ref || event.title || event.result_id || event.event_id;
-        candidateRefSet.add(candidateRef);
         if (!groups.has(key)) {
           groups.set(key, {
             meta: {
@@ -503,6 +540,7 @@ export function projectExploreComparison(
           });
         }
         groups.get(key)!.arms.push({
+          eventId: event.event_id,
           armId: `${event.event_id}:${index}`,
           candidateRef,
           value: m.value,
@@ -523,57 +561,64 @@ export function projectExploreComparison(
     }
   }
 
-  const comparisonGroups: ExploreComparisonGroup[] = Array.from(groups.values()).map(({ meta, arms }) => {
-    const activeNumericValues = arms
-      .filter(a => !a.superseded)
-      .map(a => a.value)
-      .filter((v): v is number => v !== null && Number.isFinite(v));
-    const bestValue = activeNumericValues.length > 0
-      ? (meta.higherIsBetter ? Math.max(...activeNumericValues) : Math.min(...activeNumericValues))
-      : null;
-
-    const scoredArms: ExploreComparisonArm[] = arms.map(arm => {
-      const hasNumeric = arm.value !== null && Number.isFinite(arm.value) && bestValue !== null;
-      const isLeader = !arm.superseded && hasNumeric && arm.value === bestValue;
-      const deltaFromBest = hasNumeric && bestValue !== null
-        ? (meta.higherIsBetter ? arm.value! - bestValue : bestValue - arm.value!)
+  const comparisonGroups: ExploreComparisonGroup[] = Array.from(groups.values())
+    .map(({ meta, arms }) => {
+      const activeNumericValues = arms
+        .filter(a => !a.superseded)
+        .map(a => a.value)
+        .filter((v): v is number => v !== null && Number.isFinite(v));
+      const bestValue = activeNumericValues.length > 0
+        ? (meta.higherIsBetter ? Math.max(...activeNumericValues) : Math.min(...activeNumericValues))
         : null;
-      return {
-        ...arm,
-        deltaFromBest,
-        isLeader,
-        isTiedLeader: false,
-      };
-    });
 
-    const leaderCount = new Set(scoredArms.filter(arm => arm.isLeader).map(arm => arm.candidateRef)).size;
-    const hasTie = leaderCount > 1;
-    const finalizedArms = scoredArms
-      .map(arm => ({
-        ...arm,
-        isTiedLeader: arm.isLeader && hasTie,
-      }))
-      .sort((a, b) => {
-        if (a.superseded !== b.superseded) return a.superseded ? 1 : -1;
-        if (a.value !== null && b.value !== null) {
-          return meta.higherIsBetter ? b.value - a.value : a.value - b.value;
-        }
-        if (a.value !== null) return -1;
-        if (b.value !== null) return 1;
-        return 0;
+      const scoredArms = arms.map(arm => {
+        const hasNumeric = arm.value !== null && Number.isFinite(arm.value) && bestValue !== null;
+        const isLeader = !arm.superseded && hasNumeric && arm.value === bestValue;
+        const deltaFromBest = hasNumeric && bestValue !== null
+          ? (meta.higherIsBetter ? arm.value! - bestValue : bestValue - arm.value!)
+          : null;
+        return {
+          ...arm,
+          deltaFromBest,
+          isLeader,
+          isTiedLeader: false,
+        };
       });
 
-    return {
-      ...meta,
-      bestValue,
-      hasTie,
-      leaderCount,
-      measuredCount: activeNumericValues.length,
-      unmeasuredCount: arms.filter(arm => !arm.superseded && (arm.value === null || !Number.isFinite(arm.value))).length,
-      historicalBestNotAccepted: true,
-      arms: finalizedArms,
-    };
-  });
+      const leaderCount = new Set(scoredArms.filter(arm => arm.isLeader).map(arm => arm.candidateRef)).size;
+      const hasTie = leaderCount > 1;
+      const visibleArms: ExploreComparisonArm[] = scoredArms
+        .filter(arm => !visibleEventIds || visibleEventIds.has(arm.eventId))
+        .map(({ eventId: _eventId, ...arm }) => ({
+          ...arm,
+          isTiedLeader: arm.isLeader && hasTie,
+        }))
+        .sort((a, b) => {
+          if (a.superseded !== b.superseded) return a.superseded ? 1 : -1;
+          if (a.value !== null && b.value !== null) {
+            return meta.higherIsBetter ? b.value - a.value : a.value - b.value;
+          }
+          if (a.value !== null) return -1;
+          if (b.value !== null) return 1;
+          return 0;
+        });
+
+      for (const arm of visibleArms) {
+        candidateRefSet.add(arm.candidateRef);
+      }
+
+      return {
+        ...meta,
+        bestValue,
+        hasTie,
+        leaderCount,
+        measuredCount: activeNumericValues.length,
+        unmeasuredCount: arms.filter(arm => !arm.superseded && (arm.value === null || !Number.isFinite(arm.value))).length,
+        historicalBestNotAccepted: true as const,
+        arms: visibleArms,
+      };
+    })
+    .filter(group => group.arms.length > 0);
 
   const resolvedTotal = totalEvents ?? uniqueEvents.length;
   return {
@@ -583,8 +628,8 @@ export function projectExploreComparison(
     complete: uniqueEvents.length >= resolvedTotal,
     historicalBestNotAccepted: true,
     comparisonGroups,
-    findings: buildChain(rawFindings),
-    nodes: buildChain(rawNodes),
+    findings: buildChain(rawFindings, visibleEventIds),
+    nodes: buildChain(rawNodes, visibleEventIds),
     edges,
     candidateRefs: Array.from(candidateRefSet).sort((a, b) => a.localeCompare(b)),
   };

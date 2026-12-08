@@ -434,7 +434,7 @@ def _handle_context_hook(args: argparse.Namespace, *, activation: dict[str, Any]
     from ..control_plane.turn_driver.codex_context import (
         CONTEXT_LIFECYCLE_HOOKS, codex_context_directory, codex_context_hook,
         native_context_event_eligible, native_execution_preparation_request,
-        record_native_execution_preparation, record_native_preparation_settlement,
+        record_native_execution_preparation,
     )
     from ..control_plane.turn_driver.codex_execution_preparation import (
         LegacyNativePreparationCapture,
@@ -474,9 +474,7 @@ def _handle_context_hook(args: argparse.Namespace, *, activation: dict[str, Any]
                     if "claim_source_sha256" not in request or not request.get("turn_instance_id"):
                         raise LegacyNativePreparationCapture()
                     if request.get("readback_only") is True:
-                        if native_preparation_turn_is_settled(request):
-                            record_native_preparation_settlement(directory, event, request)
-                        else:
+                        if not native_preparation_turn_is_settled(request):
                             preparation_context = codex_execution_preparation_readback_context(
                                 request, scenario=scenario, context_directory=directory,
                                 progressive_enabled=progressive_enabled,

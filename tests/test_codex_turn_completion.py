@@ -17,6 +17,7 @@ from loopx.cli_commands import turn_run_once
 from loopx.cli_commands.turn import handle_turn_command
 from loopx.control_plane.quota.heartbeat_receipt import find_heartbeat_receipt
 from loopx.control_plane.todos.mutation_api import add_goal_todo
+from loopx.control_plane.turn_driver import codex_operation_host
 from loopx.control_plane.turn_driver.codex_cli import codex_cli_result_schema
 from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
 from tests.test_loopx_turn_codex_cli import _fake_codex
@@ -53,6 +54,7 @@ def _cli(registry: Path, runtime: Path, *args: str) -> tuple[int, dict]:
         "progress",
         "independent_validation",
         "declared_validation",
+        "renewed_lease",
         "stale_lease",
         "stop_after_progress_validation",
         "stop_after_completion_validation",
@@ -158,7 +160,8 @@ def test_builtin_codex_completes_before_accountable_writeback(
             }
         ),
     )
-    if scenario == "stale_lease":
+    operation_tools = scenario in {"renewed_lease", "stale_lease"}
+    if operation_tools:
         code, inspection = _cli(
             registry,
             runtime,
@@ -171,16 +174,18 @@ def test_builtin_codex_completes_before_accountable_writeback(
         )
         assert code == 0 and inspection["active"] is True, inspection
         lease = inspection["lease"]
-        run_codex = turn_run_once.run_codex_cli_host
+        run_codex = codex_operation_host.run_codex_operation_host
 
         def host(request, **kwargs):
-            # Renew after launch capture. A newer generation of the same owner
-            # still cannot authorize this result.
+            result = run_codex(request, **kwargs)
+            # The live supervisor may advance the version while the Host is
+            # running. The same owner may also obtain a separate generation.
+            action = "renew" if scenario == "renewed_lease" else "release"
             code, renewed = _cli(
                 registry,
                 runtime,
                 "task-lease",
-                "renew",
+                action,
                 "--goal-id",
                 "loopx-turn-fixture",
                 "--todo-id",
@@ -193,9 +198,16 @@ def test_builtin_codex_completes_before_accountable_writeback(
                 str(lease["version"]),
             )
             assert code == 0, renewed
-            return run_codex(request, **kwargs)
+            if action == "release":
+                code, claimed = _cli(
+                    registry, runtime, "todo", "claim", "--goal-id", "loopx-turn-fixture",
+                    "--todo-id", todo_id, "--agent-id", "codex-fixture", "--claimed-by",
+                    "codex-fixture", "--claim-operation-id", "claim-new-generation-after-result",
+                )
+                assert code == 0 and claimed["lease"]["lease_epoch"] > lease["lease_epoch"], claimed
+            return result
 
-        monkeypatch.setattr(turn_run_once, "run_codex_cli_host", host)
+        monkeypatch.setattr(codex_operation_host, "run_codex_operation_host", host)
     if stopped_after_validation:
         build_validator = turn_run_once.build_loopx_turn_command_validator
 
@@ -230,6 +242,7 @@ def test_builtin_codex_completes_before_accountable_writeback(
         todo_id,
         "--host",
         "codex-cli",
+        *(["--codex-operation-tools"] if operation_tools else []),
         "--project",
         str(project),
         "--codex-bin",

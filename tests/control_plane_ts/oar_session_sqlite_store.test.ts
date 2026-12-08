@@ -23,6 +23,52 @@ async function tempDir(t: test.TestContext, prefix = "oar-sqlite-"): Promise<str
   return dir;
 }
 
+test("a failed open does not discard a legacy identity, another writer's claim or a degraded archive", async t => {
+  const dir = await tempDir(t);
+  const dbPath = path.join(dir, "sessions.sqlite");
+  const owner = new OarSessionSqliteStore(dbPath);
+  const other = new OarSessionSqliteStore(dbPath);
+  t.after(() => { other.close(); owner.close(); });
+  const base = { runtimeId: "scripted", nativeSessionId: "native", cwd: dir, permissionMode: "read_only" };
+  const healthy = { degraded: false, failedRecordCount: 0, failedRecordSeqs: [], lastError: null };
+
+  owner.upsertSession({ ...base, sessionKey: "foreign", openStream: true });
+  // Verify both an unleased reader and an active second writer (different owner_slot) cannot release owner's row.
+  assert.equal(other.releaseFailedOpen("foreign", healthy), false);
+  other.upsertSession({ ...base, sessionKey: "other-own", openStream: true });
+  assert.equal(other.releaseFailedOpen("foreign", healthy), false);
+  assert.equal(owner.getSession("foreign")?.status, "open");
+  assert.equal(other.releaseFailedOpen("other-own", healthy), true);
+  assert.equal(other.getSession("other-own"), null);
+
+  owner.upsertSession({ ...base, sessionKey: "legacy", legacySessionId: "legacy" });
+  owner.upsertSession({ ...base, sessionKey: "legacy", openStream: true });
+  assert.equal(owner.releaseFailedOpen("legacy", healthy), true);
+  assert.equal(owner.getSession("legacy")?.legacy_session_id, "legacy");
+  assert.equal(owner.getSession("legacy")?.status, "closed");
+
+  owner.upsertSession({ ...base, sessionKey: "with-record", openStream: true });
+  owner.appendRecord("with-record", "native", {
+    seq: 0, receivedAt: 0, sessionId: "native", agentPath: [], kind: "frame",
+    body: { type: "frame", native: {}, events: [] },
+  } as never);
+  assert.equal(owner.releaseFailedOpen("with-record", healthy), true);
+  assert.equal(owner.getSession("with-record")?.status, "closed");
+  assert.equal(owner.readRecords("with-record").records.length, 1);
+
+  owner.upsertSession({ ...base, sessionKey: "degraded", openStream: true });
+  const degraded = { degraded: true, failedRecordCount: 1, failedRecordSeqs: [0], lastError: "write failed" };
+  assert.equal(owner.releaseFailedOpen("degraded", degraded), true);
+  assert.deepEqual(owner.archiveHealth("degraded"), degraded);
+
+  // Already-persisted failure evidence must not be deleted even if a caller passes healthy.
+  owner.upsertSession({ ...base, sessionKey: "persisted-health", openStream: true });
+  owner.savePersistenceFailure("persisted-health", degraded);
+  assert.equal(owner.releaseFailedOpen("persisted-health", healthy), true);
+  assert.equal(owner.getSession("persisted-health")?.status, "closed");
+  assert.deepEqual(owner.archiveHealth("persisted-health"), degraded);
+});
+
 test("OarSessionSqliteStore persists sessions, records, tolerates legacy steering tables, and dual-reads legacy JSONL", async (t) => {
   const dir = await tempDir(t);
   const dbPath = path.join(dir, "state", "sessions.sqlite");
