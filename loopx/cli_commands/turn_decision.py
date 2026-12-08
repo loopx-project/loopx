@@ -452,6 +452,7 @@ def current_turn_host_launch_decision(
     turn_start_hook_dispatch: Mapping[str, Any] | None = None,
     goal_ref: Mapping[str, object] | None = None,
     fresh_dispatch: bool = False,
+    native_in_process_host: bool = False,
 ) -> dict[str, Any]:
     """Re-read the original Turn's eligibility inside its launch lifetime.
 
@@ -538,6 +539,7 @@ def current_turn_host_launch_decision(
             expected_turn_instance_id=identity.turn_instance_id,
             expected_replan_obligation_id=identity.replan_obligation_id,
             expected_work_lane_obligation_id=identity.work_lane_obligation_id,
+            native_in_process_host=native_in_process_host,
         )
         plan = build_loopx_turn_plan(
             current_contract, host=args.host, execution_mode=args.execution_mode,
@@ -545,6 +547,7 @@ def current_turn_host_launch_decision(
             iteration_context_policy=getattr(args, "iteration_context", "resume"),
             session_scope=session_scope,
             goal_ref=goal_ref, include_selected_work_basis=planned_selected_work_basis is not None,
+            **({"native_in_process_host": True} if native_in_process_host else {}),
         )
         route = plan["route"]
         if route.get("would_invoke_host") is not True:
