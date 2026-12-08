@@ -1325,3 +1325,168 @@ def test_turn_start_sync_requires_an_agent_material_triage_lane(
 
     with pytest.raises(ValueError, match="Agent triage lane"):
         load_lark_event_collector_config(project=project, config_path=config)
+
+
+def test_turn_start_sync_mixed_routes_acknowledges_addressed_only_and_skips_readonly(
+    tmp_path: Path,
+) -> None:
+    from loopx.extensions.lark.event_collector_routes import (
+        reconcile_lark_event_collector_route,
+    )
+    from loopx.extensions.lark.inbox_reactions import mark_lark_event_inbox_processing
+
+    project, config = _project(tmp_path, material_review=False, received_reaction=True)
+    collab_inbox_config = project / ".loopx/config/inbox.json"
+    collab_payload = json.loads(collab_inbox_config.read_text(encoding="utf-8"))
+    collab_payload["reply"]["processing_reaction_emoji"] = "OnIt"
+    collab_inbox_config.write_text(json.dumps(collab_payload), encoding="utf-8")
+
+    readonly_inbox_config = project / ".loopx/config/inbox-readonly.json"
+    readonly_inbox_config.write_text(
+        json.dumps(
+            {
+                "schema_version": "lark_event_inbox_config_v0",
+                "enabled": True,
+                "inbox_dir": ".loopx/inbox/readonly",
+                "capture_scope": "configured_chat_all",
+                "material_review": {"enabled": False, "drain_limit": 20},
+                "reply": {"enabled": False},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Reconciling a passive read-only route onto a turn_start_sync collector
+    # with an existing reply-enabled route succeeds cleanly.
+    reconciled = reconcile_lark_event_collector_route(
+        project=project,
+        config_path=config,
+        route_key="readonly",
+        chat_id="oc_fixture_readonly",
+        event_inbox_config=".loopx/config/inbox-readonly.json",
+        execute=True,
+    )
+    assert reconciled["ok"] is True
+    assert reconciled["status"] == "applied"
+
+    loaded = load_lark_event_collector_config(project=project, config_path=config)
+    assert len(loaded["routes"]) == 2
+
+    # First turn: unaddressed chatter on the reply-only route is persisted for
+    # thread context without Get reaction or false agent_read_required, while
+    # a direct mention receives Get and triggers agent_read_required.
+    first_runner = ReactionPageRunner(
+        [
+            _page(
+                {
+                    "message_id": "om_unaddressed_chatter",
+                    "create_time": "2026-08-26T09:58:00Z",
+                    "content": "Unrelated chatter between teammates.",
+                    "mentions": [],
+                    "deleted": False,
+                },
+                {
+                    "message_id": "om_direct_mention",
+                    "create_time": "2026-08-26T09:59:00Z",
+                    "content": "@Fixture Bot please check the latest diff.",
+                    "mentions": [{"name": "Fixture Bot"}],
+                    "deleted": False,
+                },
+            )
+        ]
+    )
+    first = _sync_first_turn_inbox(project, config, first_runner)
+    assert first["status"] == "observed"
+    assert first["observation_count"] == 1
+    assert first["agent_read_required"] is True
+    assert first["received_reaction_count"] == 1
+    # Passive read-only route must never be polled by turn_start_sync.
+    history_calls = [call for call in first_runner.calls if "reactions" not in call and "whoami" not in call]
+    assert len(history_calls) == 1
+    assert "oc_fixture_readonly" not in " ".join(history_calls[0])
+
+    inbox = project / ".loopx/inbox/requirements"
+    assert (inbox / "om_unaddressed_chatter.json").is_file()
+    assert (inbox / "om_direct_mention.json").is_file()
+    assert lark_inbox_reaction_receipts(inbox=inbox, message_id="om_unaddressed_chatter") == {}
+    assert (
+        lark_inbox_reaction_receipts(inbox=inbox, message_id="om_direct_mention")["received"]["emoji_type"]
+        == "Get"
+    )
+
+    # Second turn: simulate a WS-captured Feishu root_id-only thread reply to a
+    # bot-authored message that does not appear in top-level chat history.
+    (inbox / "om_ws_topic_reply.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "lark_event_inbox_event_v0",
+                "event_id": "om_ws_topic_reply",
+                "message_id": "om_ws_topic_reply",
+                "route_key": "requirements",
+                "root_id": "om_bot_root",
+                "thread_id": "omt_bot_topic",
+                "create_time": "2026-08-26T10:02:00Z",
+                "content": "Go ahead with option B.",
+                "sender_type": "user",
+                "reply_context_verified": True,
+                "reply_to_bot": True,
+                "addressed_to_bot": True,
+                "addressing_source": "verified_reply",
+            }
+        ),
+        encoding="utf-8",
+    )
+    second_runner = ReactionPageRunner([_page()])
+    second = sync_lark_turn_start_inbox(
+        project=project,
+        config_path=config,
+        runner=second_runner,
+        now=SECOND_NOW,
+    )
+    assert second["status"] == "observed"
+    assert second["observation_count"] == 1
+    assert second["agent_read_required"] is True
+    assert second["received_reaction_count"] == 1
+    assert (
+        lark_inbox_reaction_receipts(inbox=inbox, message_id="om_ws_topic_reply")["received"]["emoji_type"]
+        == "Get"
+    )
+
+    # Third turn: idempotent — no duplicate observation or reaction.
+    third_runner = ReactionPageRunner([_page()])
+    third = sync_lark_turn_start_inbox(
+        project=project,
+        config_path=config,
+        runner=third_runner,
+        now=datetime(2026, 8, 26, 10, 10, tzinfo=UTC),
+    )
+    assert third["status"] == "empty"
+    assert third["observation_count"] == 0
+    assert third["agent_read_required"] is False
+    assert third["received_reaction_count"] == 0
+    assert not any("reactions" in call for call in third_runner.calls)
+
+    # Processing lifecycle transitions Get -> OnIt cleanly on the WS-captured reply.
+    processing_calls: list[list[str]] = []
+
+    def processing_runner(argv: Sequence[str]) -> dict[str, object]:
+        call = list(argv)
+        processing_calls.append(call)
+        if "create" in call:
+            return {"returncode": 0, "stdout": json.dumps({"ok": True, "data": {"reaction_id": "reaction_OnIt"}}), "stderr": ""}
+        if "delete" in call:
+            return {"returncode": 0, "stdout": json.dumps({"ok": True}), "stderr": ""}
+        return {"returncode": 1, "stdout": "", "stderr": ""}
+
+    proc = mark_lark_event_inbox_processing(
+        project=project,
+        config_path=collab_inbox_config,
+        message_id="om_ws_topic_reply",
+        execute=True,
+        runner=processing_runner,
+    )
+    assert proc["ok"] is True
+    assert proc["status"] == "processing"
+    assert proc["created_count"] == 1
+    assert proc["deleted_count"] == 1
+    assert set(lark_inbox_reaction_receipts(inbox=inbox, message_id="om_ws_topic_reply")) == {"processing"}

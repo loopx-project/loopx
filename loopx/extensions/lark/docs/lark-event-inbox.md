@@ -101,9 +101,16 @@ as an empty inbox. Hook failure is isolated from ordinary Goal state, but it is
 visible in `turn_start_capability_hook_dispatch` and does not claim that Agent
 reading occurred.
 
-The feature is default-off. Enable it only with `configured_chat_all` and
-`material_review.enabled=true` on every route, so every newly accepted message
-enters an Agent semantic-triage lane rather than being synchronized and ignored:
+The feature is default-off. Enable it with `configured_chat_all` when at least
+one collector route enables `material_review.enabled=true` or
+`reply.enabled=true`, so synced messages enter an Agent semantic-triage or
+reply lane rather than being synchronized and ignored. On mixed multi-route
+collectors, routes with `material_review.enabled=true` triage and acknowledge
+every non-self message, routes with `reply.enabled=true` (and
+`material_review.enabled=false`) acknowledge and trigger Agent reads only for
+addressed messages (mentions or verified replies to the bot, including
+thread/topic replies under a bot-authored root message), and passive read-only
+routes with both disabled are skipped by turn-start sync:
 
 ```json
 {

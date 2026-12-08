@@ -543,7 +543,8 @@ def enrich_lark_event_reply_context(
     enriched["message_context_status"] = "message_context_verified"
     enriched["reply_to_bot"] = bool(
         current_sender_type == "user"
-        and source_id == parent_id
+        and source_id != message_id
+        and source_id in {parent_id, root_id}
         and parent_sender_type == "app"
         and parent_sender_id == profile_app_id
     )
@@ -727,9 +728,14 @@ def _operation_transport_runner(
 def lark_event_requires_reply_context_lookup(
     event: Mapping[str, Any], *, bot_display_name: str
 ) -> bool:
-    """A parent-bearing mention still needs its provider source context."""
+    """A parent- or thread-root-bearing mention still needs provider source context."""
 
-    if MESSAGE_ID_PATTERN.fullmatch(str(event.get("parent_id") or "")):
+    message_id = str(event.get("message_id") or "").strip()
+    parent_id = str(event.get("parent_id") or "").strip()
+    root_id = str(event.get("root_id") or "").strip()
+    if MESSAGE_ID_PATTERN.fullmatch(parent_id) or (
+        MESSAGE_ID_PATTERN.fullmatch(root_id) and root_id != message_id
+    ):
         return True
 
     provider_fields = {

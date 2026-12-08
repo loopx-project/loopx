@@ -8,7 +8,7 @@ import os
 import re
 import subprocess
 from bisect import bisect_right
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -19,7 +19,11 @@ from ...file_lock import (
     LockAcquisitionPolicy,
     exclusive_file_lock,
 )
-from .event_collector import _executable_prefix, load_lark_event_collector_config
+from .event_collector import (
+    _executable_prefix,
+    load_lark_event_collector_config,
+    route_supports_turn_start_sync,
+)
 from .event_collector_runtime import (
     _create_lark_event_received_reaction,
     _delete_lark_event_reaction,
@@ -29,6 +33,8 @@ from .event_collector_runtime import (
 from .event_inbox import (
     MESSAGE_ID_PATTERN,
     ROUTE_KEY_PATTERN,
+    _event_attention_kind,
+    _pending_events,
     load_lark_event_inbox_config,
 )
 from .goal_channel_contracts import LarkTopicEventDecisionReason
@@ -202,6 +208,55 @@ def _events_for_route(
         )
         is LarkTopicEventDecisionReason.MATCHED
     ]
+
+
+def _route_requires_attention_for_turn_start_read(
+    *, config: Mapping[str, Any], route: Mapping[str, Any]
+) -> bool:
+    # Direct Goal Topic inboxes explicitly opt their single route into
+    # turn-start sync (including chat-wide configured_chat_all context).
+    # Multi-route collectors may mix material_review routes with reply-only
+    # routes: on a collector route without material_review, only messages
+    # addressed to this bot enter the Agent reply lane and receive Get.
+    return (
+        config.get("schema_version") != "lark_turn_start_direct_inbox_v0"
+        and route["inbox"]["material_review"].get("enabled") is not True
+    )
+
+
+def _turn_start_read_candidate_ids(
+    *,
+    config: Mapping[str, Any],
+    route: Mapping[str, Any],
+    page_events: Sequence[Mapping[str, Any]],
+    historical_context_only: bool,
+) -> list[str]:
+    if historical_context_only:
+        return [str(event["message_id"]) for event in page_events]
+    inbox_config = route["inbox"]
+    pending_events, _, _ = _pending_events(inbox_config)
+    require_attention = _route_requires_attention_for_turn_start_read(
+        config=config,
+        route=route,
+    )
+    bot_display_name = str(inbox_config["reply"].get("bot_display_name") or "")
+    capture_scope = str(inbox_config["capture_scope"])
+    candidates: list[str] = []
+    for event in pending_events:
+        if event.get("historical_context_only") is True:
+            continue
+        if (
+            require_attention
+            and _event_attention_kind(
+                event,
+                bot_display_name=bot_display_name,
+                capture_scope=capture_scope,
+            )
+            is None
+        ):
+            continue
+        candidates.append(str(event["message_id"]))
+    return candidates
 
 
 def _dispatch_cursor_path(project: Path, *, source_fingerprint: str) -> Path:
@@ -564,14 +619,20 @@ def _route_receipt(
                     "local_private_state_mutated": bool(ingest["write_performed"]),
                 }
             try:
+                candidate_message_ids = _turn_start_read_candidate_ids(
+                    config=config,
+                    route=route,
+                    page_events=events,
+                    historical_context_only=historical_context_only,
+                )
                 first_read_count = sum(
                     int(
                         record_lark_inbox_turn_start_read(
                             inbox=route["inbox"]["inbox_path"],
-                            message_id=str(event["message_id"]),
+                            message_id=message_id,
                         )
                     )
-                    for event in events
+                    for message_id in candidate_message_ids
                 )
                 reaction_enabled = emit_received_reactions and bool(
                     route["inbox"]["reply"].get("received_reaction_emoji")
@@ -658,6 +719,7 @@ def _route_receipt(
                     "status": "cursor_readback_failed",
                     "error_code": "cursor_readback_failed",
                     "accepted_count": int(ingest["accepted_count"]),
+                    "first_read_count": first_read_count,
                     "external_read_performed": True,
                     "local_private_state_mutated": bool(ingest["write_performed"]),
                 }
@@ -749,8 +811,13 @@ def _dispatch_route_receipts(
                 )
             except (OSError, TypeError, ValueError):
                 return [_dispatch_failure("dispatch_cursor_unreadable")]
+            eligible_routes = [
+                route
+                for route in config["routes"]
+                if route_supports_turn_start_sync(route)
+            ]
             routes = _rotate_routes_after(
-                list(config["routes"]),
+                eligible_routes,
                 last_route_key=(cursor or {}).get("last_route_key"),
             )
             reaction_budget = _ReactionAttemptBudget(
@@ -861,7 +928,11 @@ def sync_lark_turn_start_inbox(
     # independent of optional provider reactions, so it remains the sole
     # authority for whether this turn newly placed content in the Agent chain.
     observation_count = sum(
-        int(receipt.get("first_read_count") or receipt.get("accepted_count") or 0)
+        int(
+            receipt["first_read_count"]
+            if "first_read_count" in receipt
+            else receipt.get("accepted_count") or 0
+        )
         for receipt in receipts
     )
     agent_read_required = bool(observation_count)
