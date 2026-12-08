@@ -5,6 +5,7 @@ import { captureReadingAnchor, restoreReadingAnchor, type ReadingAnchor } from '
 import { MessageActionButton, MessageMore, PointMessageMenu, SelectMessage, useMessageGestures, type MessageAction } from './MessageActions';
 import { SentNotes } from './NoteMarks';
 import { channelRows, hydrateHistoryFiles } from '../timeline';
+import { normalizeUserQuestions } from '../user-questions';
 import { ApiError, type AgentInfo, type Api, type ModelOption, type StewardSupervisionEventRecord } from '../api';
 import type { DispatchPresetSettings } from '../../../daemon/src/dispatch-presets';
 import { hydrateWork, HistoryClient, type HistoryDetail, type HistoryWork, type ResourceKind, type WorkFiles } from '../history';
@@ -1510,8 +1511,9 @@ function questionTrace(item: Extract<Item, { kind: 'input' }>): Trace {
     const asked = item.questions[0]?.question ?? item.title ?? '';
     return { icon: 'hand', text: 'ended' in answer ? t('trace.ended', asked) : t('trace.skipped', asked) };
   }
-  const parts = item.questions.map((q) => {
-    const said = (answer.answers[q.id] ?? []).map((value) => q.options.find((o) => o.value === value)?.label ?? value).join(' · ');
+  const parts = normalizeUserQuestions(item.questions).map((q) => {
+    const picks = (answer.answers[q.id] ?? []).map(value => q.options.find(o => o.value === value)?.label ?? value);
+    const said = [...picks, ...(q.customFieldId ? answer.answers[q.customFieldId] ?? [] : [])].join(' · ');
     return `${q.header || q.question}：${said}`;
   });
   return { icon: 'check', text: t('trace.answered', parts) };

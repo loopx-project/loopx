@@ -137,7 +137,7 @@ function callUnixSocket(
 }
 
 async function createInboxHarness() {
-  const dir = mkdtempSync(join(tmpdir(), 'steward-inbox-'));
+  const dir = mkdtempSync(join(tmpdir(), 'in-'));
   const workdir = join(dir, 'repo-one');
   mkdirSync(workdir, { recursive: true });
   const adapter = new InteractiveAdapter();
@@ -274,6 +274,62 @@ test('steward surface separates needsYou inline cards (plan/approval/input) from
   } finally {
     await h.cleanup();
   }
+});
+
+test('legacy companion fields coalesce for inbox display without rewriting persisted evidence', async () => {
+  const h = await createInboxHarness();
+  try {
+    const thread = await h.manager.createThread({ agent: 'codex', cwd: h.workdir, title: 'Export' });
+    const questions = [
+      { id: 'fmt', question: 'Export format?', required: true, freeText: false, options: [{ value: 'csv', label: 'CSV' }] },
+      { id: 'fmt_custom', question: '自由回答', required: false, freeText: true, options: [] },
+      { id: 'notes', question: 'Independent notes', required: false, freeText: true, options: [] },
+    ];
+    const answerPromise = h.manager.inputs.request(thread.id, 'legacy-turn', { title: 'Export', questions });
+    const surface = await fetch(`http://127.0.0.1:${h.port}/api/steward/surface`).then(r => r.json() as Promise<any>);
+    const card = surface.inlineCards.find((c: any) => c.kind === 'thread_input');
+    assert.deepEqual(card.questions.map((q: any) => q.id), ['fmt', 'fmt_custom', 'notes']);
+    assert.equal(card.questions[0].customFieldId, undefined);
+    assert.equal(card.questions[0].freeText, false);
+    assert.equal(questions.length, 3, 'source list must remain unchanged');
+    const result = await fetch(`http://127.0.0.1:${h.port}/api/inputs/${card.inputId}`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ answers: { fmt: ['csv'], fmt_custom: ['自定义导出'], notes: ['独立文字'] } }),
+    });
+    assert.equal(result.status, 204);
+    assert.deepEqual(JSON.parse(JSON.stringify(await answerPromise)), {
+      answers: { fmt: ['csv'], fmt_custom: ['自定义导出'], notes: ['独立文字'] },
+    });
+    const resolved = h.store.listEvents(thread.id).find(e => e.type === 'input.resolved')!;
+    assert.equal(resolved.data.userOrigin, 'person');
+    assert.equal(resolved.data.userInput, 'Export format?\nCSV\n\n自由回答\n自定义导出\n\nIndependent notes\n独立文字');
+    assert.equal((await fetch(`http://127.0.0.1:${h.port}/api/steward/surface`).then(r => r.json()) as any).inlineCards.length, 0);
+  } finally { await h.cleanup(); }
+});
+
+test('typed companion-only HTTP answer preserves custom text in person readback and retires the card', async () => {
+  const h = await createInboxHarness();
+  try {
+    const thread = await h.manager.createThread({ agent: 'codex', cwd: h.workdir, title: 'Export' });
+    const answerPromise = h.manager.inputs.request(thread.id, 'typed-turn', { title: 'Export', questions: [
+      { id: 'fmt', customFieldId: 'fmt_custom', question: 'Export format?', required: true, freeText: true,
+        options: [{ value: 'csv', label: 'CSV' }] },
+    ] });
+    const surface = await fetch(`http://127.0.0.1:${h.port}/api/steward/surface`).then(r => r.json() as Promise<any>);
+    const card = surface.inlineCards.find((c: any) => c.kind === 'thread_input');
+    assert.equal(card.questions.length, 1);
+    assert.equal(card.questions[0].customFieldId, 'fmt_custom');
+    const result = await fetch(`http://127.0.0.1:${h.port}/api/inputs/${card.inputId}`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ answers: { fmt_custom: ['自定义导出'] } }),
+    });
+    assert.equal(result.status, 204);
+    assert.deepEqual(JSON.parse(JSON.stringify(await answerPromise)), { answers: { fmt: [], fmt_custom: ['自定义导出'] } });
+    const resolved = h.store.listEvents(thread.id).find(e => e.type === 'input.resolved')!;
+    assert.equal(resolved.data.userOrigin, 'person');
+    assert.equal(resolved.data.userInput, 'Export format?\n自定义导出');
+    assert.equal((await fetch(`http://127.0.0.1:${h.port}/api/steward/surface`).then(r => r.json()) as any).inlineCards.length, 0);
+  } finally { await h.cleanup(); }
 });
 
 test('historical acknowledged follow-ups and concerns never crowd out active due reminders or unacknowledged receipts', async () => {

@@ -1349,6 +1349,32 @@ test('child waiting on approval wakes Main Conversation when pending, and drops 
   }
 });
 
+test('pending question wake summary omits legacy companions and keeps independent questions', async () => {
+  const h = await createWakeHarness({ wakeEnabled: true, wakeDebounceMs: 0, supervisionEnabled: false });
+  try {
+    const main = await h.bindMainThread('question-summary', 'Question summary');
+    h.workerAdapter.enqueue(async (_input, hooks) => {
+      await hooks.requestInput!({ title: 'Export choices', questions: [
+        { id: 'fmt', question: 'Export format?', options: [{ value: 'csv', label: 'CSV' }], required: true, freeText: false },
+        { id: 'fmt_custom', question: '伴随冗余文字', options: [], required: false, freeText: true },
+        { id: 'notes', question: 'Independent notes', options: [], required: false, freeText: true },
+      ] });
+      return { stopReason: 'end_turn' };
+    });
+    const child = await h.ledger.dispatch.sessionHandoff({
+      mode: 'spawn', agent: 'codex', cwd: h.ws, title: 'Export worker', objective: 'Choose format',
+      doneWhen: ['format chosen'], returnRoute: { channel: 'main_conversation', goalId: 'question-summary', parentThreadId: main.id, originId: main.id },
+    });
+    await waitFor(() => h.turnStartsFor(main.id).length === 1);
+    const summary = String(h.turnStartsFor(main.id)[0].data.text);
+    assert.match(summary, /Export format/);
+    assert.match(summary, /Independent notes/);
+    assert.doesNotMatch(summary, /伴随冗余文字/);
+    const original = h.store.listEvents(child.threadId).find(e => e.type === 'input.request')!;
+    assert.equal((original.data.questions as any[]).length, 3, 'persisted request remains evidence');
+  } finally { await h.close(); }
+});
+
 test('persistent idempotency across daemon restart and pre-migration historical settled tasks never replay wakes', async () => {
   const sharedDir = mkdtempSync(join(tmpdir(), 'steward-main-wake-restart-'));
   try {
