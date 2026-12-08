@@ -640,8 +640,10 @@ R0 可以先于目录移动交付，但不代表内核合格。R3/R4 可选，�
 
    当前 Effect 和 OAR 的 Node.js 最低版本为 24.21.0。Split Release Candidate 从已有
    Python 预发布标签构建，将校验后的制品上传到 GitHub Actions。公开的 Release Artifacts
-   流程构建单体 Python 发行物。拆包校验要求每个发行物恰好有一个 wheel 和一个 sdist。
-   若以多个平台 wheel 发布捆绑运行时，M3 前需更新制品校验并补齐平台验证证据。
+   流程构建单体 Python 发行物。拆包候选要求每个发行物有一个 sdist，元包只有一个
+   纯元数据 wheel。每个固定版本的伴包可以有多个 tag 互不重叠的 wheel。隔离安装按
+   发布摘要核对每个发行物在本机选用的兼容 wheel。若捆绑运行时，M3 前仍需补齐
+   各支持平台的实装证据。
    [运行时要求](../../../loopx/control_plane/runtime/node_version.ts)、
    [候选制品流程](../../../.github/workflows/split-release-candidate.yml)、
    [公开发布流程](../../../.github/workflows/release-artifacts.yml)、
