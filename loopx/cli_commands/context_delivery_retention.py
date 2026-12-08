@@ -49,6 +49,7 @@ from .context_delivery_session_retention import (
     cached_entry_still_unsettled,
     collect_sweep_continuity_state,
     effective_sweep_interval,
+    filter_top_targets_against_auxiliary_trees,
     load_protected_witness_cache,
     run_auxiliary_prune_after_top_sweep,
     save_protected_witness_cache,
@@ -133,25 +134,19 @@ def _resolve_min_age_seconds(value: float | None) -> float:
 
 def _resolve_keep_recent_per_prefix(value: int | None) -> int:
     if value is None:
-        return _read_env_non_negative_int(
-            ENV_KEEP_RECENT_PER_PREFIX, DEFAULT_KEEP_RECENT_PER_PREFIX
-        )
+        return _read_env_non_negative_int(ENV_KEEP_RECENT_PER_PREFIX, DEFAULT_KEEP_RECENT_PER_PREFIX)
     return _validate_non_negative_int(value, label="keep_recent_per_prefix")
 
 
 def _resolve_max_delete_per_sweep(value: int | None) -> int:
     if value is None:
-        return _read_env_non_negative_int(
-            ENV_MAX_DELETE_PER_SWEEP, DEFAULT_MAX_DELETE_PER_SWEEP
-        )
+        return _read_env_non_negative_int(ENV_MAX_DELETE_PER_SWEEP, DEFAULT_MAX_DELETE_PER_SWEEP)
     return _validate_non_negative_int(value, label="max_delete_per_sweep")
 
 
 def _resolve_min_sweep_interval_seconds(value: float | None) -> float:
     if value is None:
-        return _read_env_non_negative_float(
-            ENV_MIN_SWEEP_INTERVAL_SECONDS, DEFAULT_MIN_SWEEP_INTERVAL_SECONDS
-        )
+        return _read_env_non_negative_float(ENV_MIN_SWEEP_INTERVAL_SECONDS, DEFAULT_MIN_SWEEP_INTERVAL_SECONDS)
     return _validate_non_negative_float(value, label="min_sweep_interval_seconds")
 
 
@@ -651,6 +646,7 @@ def _verify_targets_via_ref_scan(
                 mtime=shallow.mtime, mtime_ns=shallow.mtime_ns, uid=uid,
                 abs_root=abs_root, resolved_root=resolved_root,
                 measured=(entries, total_bytes), read_json=read_json,
+                allow_cross_root_reader=True,
             )
             if owned is None:
                 invalid_found += 1
@@ -844,7 +840,15 @@ def _select_prune_targets(
     if verified is None:
         return [], invalid_aged, 0, None
     final_targets, invalid_scanned, ref_scan_after_top = verified
-    return final_targets[:max_delete_per_sweep], invalid_aged + invalid_scanned, ref_scan_after_top, continuity_state
+    aux_filtered = filter_top_targets_against_auxiliary_trees(
+        final_targets, inspected_by_name=inspected_by_name, protected=protected,
+        non_ephemeral_dirs=non_ephemeral_dirs, uid=uid,
+        ref_scan_remaining=ref_scan_after_top, read_json=active_reader,
+    )
+    if aux_filtered is None:
+        return [], invalid_aged, 0, None
+    filtered_targets, ref_scan_after_aux = aux_filtered
+    return filtered_targets[:max_delete_per_sweep], invalid_aged + invalid_scanned, ref_scan_after_aux, continuity_state
 
 
 def _skipped_result(reason: str, *, failed: int = 0) -> ContextDeliveryPruneResult:

@@ -717,14 +717,14 @@ def test_session_sibling_refscan_respects_budget_and_streams_chunks(
     assert sum(sz for _, sz in read_chunks) <= 65_536
     monkeypatch.delenv("LOOPX_CONTEXT_DELIVERY_MAX_REF_SCAN_BYTES")
 
-    # 3. Cumulative budget across top-level + session sweeps: top-level refscan spending ~50 KiB
-    # of a 65,536-byte budget leaves <16 KiB for session siblings, failing closed on a 24 KiB sibling!
-    top_exp = _make_small_settled_capture(root, "context-top-exp", mtime=very_old)
+    # 3a. When a 2 MiB surviving session capture exists in `root`, even top-level pruning fails closed
+    # under a 65,536-byte budget rather than deleting `top_blocked` before scanning `kept_huge`!
+    top_blocked = _make_small_settled_capture(root, "context-top-blocked", mtime=very_old)
     top_kept = _make_small_settled_capture(root, "context-top-kept", mtime=now - 2.0)
     top_kept_proj = top_kept / "projection.json"
     top_kept_dig = _write_json(
         top_kept_proj,
-        {"ok": True, "goals": [], "pad": "t" * 50_000},
+        {"ok": True, "goals": [], "pad": "t" * 16_000},
         mtime=now - 2.0,
     )
     _write_json(
@@ -757,7 +757,7 @@ def test_session_sibling_refscan_respects_budget_and_streams_chunks(
     os.utime(kept_s2, (now - 2.0, now - 2.0))
 
     read_chunks.clear()
-    res_shared = maybe_prune_context_delivery_root(
+    res_blocked = maybe_prune_context_delivery_root(
         root,
         runtime_root=runtime_root,
         min_age_seconds=86400.0,
@@ -766,12 +766,59 @@ def test_session_sibling_refscan_respects_budget_and_streams_chunks(
         min_sweep_interval_seconds=0.0,
         now=time.time() + 10.0,
     )
-    assert res_shared.swept is True
-    assert not top_exp.exists()  # Top-level used ~50 KiB <= 64 KiB and deleted top_exp
-    assert exp_s2.is_dir()  # Session 2 had <16 KiB remaining (< 24 KiB sibling), so preserved!
+    assert res_blocked.swept is True
+    assert res_blocked.deleted == 0
+    assert top_blocked.is_dir()
+    assert exp_s2.is_dir()
+    for child in top_blocked.iterdir():
+        child.unlink()
+    top_blocked.rmdir()
 
-    # 4. With sufficient refscan budget (4 MiB), streaming scans the >2 MiB payload in <=64 KiB chunks,
-    # protects the chunk-boundary-referenced sibling `exp_boundary`, and deletes `exp_unref` + `exp_s2`!
+    # 3b. Cumulative budget split across top-level + session sweeps in an isolated root:
+    # Phase 1 scans 36 KiB top-level + 16 KiB session (~52 KiB <= 64 KiB) and deletes `shared_top_exp`,
+    # leaving <14 KiB so Phase 2 fails closed when scanning surviving trees for `shared_exp_s2`!
+    shared_rt = tmp_path / "shared-budget-rt"
+    shared_root = shared_rt / "context-delivery"
+    shared_root.mkdir(parents=True, mode=0o700)
+    shared_top_exp = _make_small_settled_capture(shared_root, "context-shared-top-exp", mtime=very_old)
+    shared_top_kept = _make_small_settled_capture(shared_root, "context-shared-top-kept", mtime=now - 2.0)
+    st_proj = shared_top_kept / "projection.json"
+    st_dig = _write_json(st_proj, {"ok": True, "goals": [], "pad": "t" * 36_000}, mtime=now - 2.0)
+    _write_json(
+        shared_top_kept / "projection.reader.json",
+        {"schema_version": "context_capture_read_reference_v1", "path": str(st_proj), "sha256": st_dig},
+        mtime=now - 2.0,
+    )
+    os.utime(shared_top_kept, (now - 2.0, now - 2.0))
+    shared_sess = shared_root / sha256(b"shared-budget-sess").hexdigest()
+    shared_sess.mkdir(mode=0o700)
+    _write_json(shared_sess / "session.json", {"session_id": "shared-sess"}, mtime=now)
+    shared_exp_s2 = _make_small_settled_capture(shared_sess, "context-shared-exp", mtime=very_old)
+    shared_kept_s2 = _make_small_settled_capture(shared_sess, "context-shared-kept", mtime=now - 2.0)
+    ss_proj = shared_kept_s2 / "projection.json"
+    ss_dig = _write_json(ss_proj, {"ok": True, "pad": "m" * 16_000}, mtime=now - 2.0)
+    _write_json(
+        shared_kept_s2 / "projection.reader.json",
+        {"schema_version": "context_capture_read_reference_v1", "path": str(ss_proj), "sha256": ss_dig},
+        mtime=now - 2.0,
+    )
+    os.utime(shared_kept_s2, (now - 2.0, now - 2.0))
+
+    res_shared = maybe_prune_context_delivery_root(
+        shared_root,
+        runtime_root=shared_rt,
+        min_age_seconds=86400.0,
+        keep_recent_per_prefix=1,
+        max_ref_scan_bytes_per_sweep=65_536,
+        min_sweep_interval_seconds=0.0,
+        now=time.time() + 12.0,
+    )
+    assert res_shared.swept is True
+    assert not shared_top_exp.exists()
+    assert shared_exp_s2.is_dir()
+
+    # 4. With sufficient refscan budget (4 MiB), unified multi-session closure streams the >2 MiB payload
+    # ONCE in <=64 KiB chunks, protects `exp_boundary`, and deletes `exp_unref` + `exp_s2`!
     read_chunks.clear()
     res_ample = maybe_prune_context_delivery_root(
         root,
@@ -1019,3 +1066,406 @@ def test_session_sibling_sha256_only_references_preserved_under_auto_and_drain(
         ]
     )
     assert post_rdr.returncode == 0, post_rdr.stderr
+
+
+def test_cross_session_shared_and_older_captures_protected_across_path_and_sha256(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Older captures in Session A or top-level referenced by Session B/C remain readable after prune."""
+    runtime_root = tmp_path / "runtime"
+    runtime_root.mkdir(mode=0o700)
+    registry_path = tmp_path / "registry.json"
+    registry_path.write_text(
+        json.dumps({"version": 1, "runtime_root": str(runtime_root), "goals": {}}),
+        encoding="utf-8",
+    )
+    root = runtime_root / "context-delivery"
+    root.mkdir(mode=0o700)
+    now = time.time()
+    very_old = now - 300_000.0
+
+    sess_a = root / sha256(b"cross-session-alpha").hexdigest()
+    sess_b = root / sha256(b"cross-session-beta").hexdigest()
+    sess_c = root / sha256(b"cross-session-gamma").hexdigest()
+    for sdir, label in ((sess_a, "alpha"), (sess_b, "beta"), (sess_c, "gamma")):
+        sdir.mkdir(mode=0o700)
+        _write_json(sdir / "session.json", {"session_id": label}, mtime=now)
+
+    # 1. Session A expired capture referenced by path+SHA (`source_recovery`) in Session B's retained capture
+    # (note: Session B itself has NO expired captures, only 1 retained capture!).
+    a_path_sha = sess_a / "prepared-cross-path-sha"
+    (a_path_sha / "ready").mkdir(parents=True, mode=0o700)
+    a_ps_dec = a_path_sha / "ready" / "decision.json"
+    a_ps_dig = _write_json(a_ps_dec, {"ok": True, "decision": "wait", "id": "a-path-sha"}, mtime=very_old)
+    a_ps_rdr = a_path_sha / "ready" / "decision.reader.json"
+    _write_json(
+        a_ps_rdr,
+        {"schema_version": "context_capture_read_reference_v1", "path": str(a_ps_dec), "sha256": a_ps_dig},
+        mtime=very_old,
+    )
+    os.utime(a_path_sha / "ready", (very_old, very_old))
+    os.utime(a_path_sha, (very_old, very_old))
+
+    # 2. Session A expired capture referenced ONLY by SHA-256 (`source_recovery.sha256`, no path/dir name)
+    # in Session B's retained capture!
+    a_sha_only = sess_a / "context-cross-sha-only"
+    a_sha_only.mkdir(mode=0o700)
+    a_so_proj = a_sha_only / "projection.json"
+    a_so_dig = _write_json(a_so_proj, {"ok": True, "id": "a-sha-only"}, mtime=very_old + 1)
+    a_so_rdr = a_sha_only / "projection.reader.json"
+    _write_json(
+        a_so_rdr,
+        {"schema_version": "context_capture_read_reference_v1", "path": str(a_so_proj), "sha256": a_so_dig},
+        mtime=very_old + 1,
+    )
+    os.utime(a_sha_only, (very_old + 1, very_old + 1))
+
+    # 3. 3-session transitive chain: Session B retained -> Session C expired `context-c-hop1` -> Session A
+    # expired `context-a-hop2` (both hops SHA-256 only!).
+    a_hop2 = sess_a / "context-a-hop2"
+    a_hop2.mkdir(mode=0o700)
+    a_h2_proj = a_hop2 / "projection.json"
+    a_h2_dig = _write_json(a_h2_proj, {"ok": True, "id": "a-hop2"}, mtime=very_old + 2)
+    _write_json(
+        a_hop2 / "projection.reader.json",
+        {"schema_version": "context_capture_read_reference_v1", "path": str(a_h2_proj), "sha256": a_h2_dig},
+        mtime=very_old + 2,
+    )
+    os.utime(a_hop2, (very_old + 2, very_old + 2))
+
+    c_hop1 = sess_c / "context-c-hop1"
+    c_hop1.mkdir(mode=0o700)
+    c_h1_proj = c_hop1 / "projection.json"
+    c_h1_dig = _write_json(
+        c_h1_proj,
+        {"ok": True, "source_recovery": {"sha256": a_h2_dig}},
+        mtime=very_old + 3,
+    )
+    _write_json(
+        c_hop1 / "projection.reader.json",
+        {"schema_version": "context_capture_read_reference_v1", "path": str(c_h1_proj), "sha256": c_h1_dig},
+        mtime=very_old + 3,
+    )
+    os.utime(c_hop1, (very_old + 3, very_old + 3))
+
+    # 4. Session A expired capture referenced directly by path in Session C's `session.json`, plus a
+    # top-level expired `recovery-cross-top` referenced ONLY by SHA-256 in Session B's retained capture!
+    a_from_c_sess = _make_small_settled_capture(sess_a, "context-from-c-session", mtime=very_old + 4)
+    _write_json(
+        sess_c / "session.json",
+        {
+            "session_id": "gamma",
+            "source_recovery": {"path": str(a_from_c_sess / "projection.json")},
+        },
+        mtime=now,
+    )
+    top_from_b = root / "recovery-cross-top"
+    top_from_b.mkdir(mode=0o700)
+    top_b_file = top_from_b / "required-context.json"
+    top_b_dig = _write_json(top_b_file, {"ok": True, "id": "top-from-session-b"}, mtime=very_old + 5)
+    os.utime(top_from_b, (very_old + 5, very_old + 5))
+
+    # 5. Unreferenced expired controls in Session A, Session C, and top-level (must be pruned!).
+    a_unref_ctx = _make_small_settled_capture(sess_a, "context-unref-a", mtime=very_old + 6)
+    a_unref_prep = sess_a / "prepared-unref-a"
+    (a_unref_prep / "ready").mkdir(parents=True, mode=0o700)
+    _write_json(a_unref_prep / "ready" / "decision.json", {"ok": True, "decision": "wait"}, mtime=very_old + 7)
+    os.utime(a_unref_prep / "ready", (very_old + 7, very_old + 7))
+    os.utime(a_unref_prep, (very_old + 7, very_old + 7))
+    c_unref_ctx = _make_small_settled_capture(sess_c, "context-unref-c", mtime=very_old + 8)
+    top_unref = _make_small_settled_capture(root, "recovery-unref-top", mtime=very_old + 9)
+
+    # Recent kept items so `keep_recent=1` triggers expiration on older siblings.
+    _make_small_settled_capture(sess_a, "context-kept-a", mtime=now - 1.0)
+    a_kept_prep = sess_a / "prepared-kept-a"
+    (a_kept_prep / "ready").mkdir(parents=True, mode=0o700)
+    _write_json(a_kept_prep / "ready" / "decision.json", {"ok": True, "decision": "wait"}, mtime=now - 1.0)
+    os.utime(a_kept_prep / "ready", (now - 1.0, now - 1.0))
+    os.utime(a_kept_prep, (now - 1.0, now - 1.0))
+    _make_small_settled_capture(sess_c, "context-kept-c", mtime=now - 1.0)
+    _make_small_settled_capture(root, "recovery-kept-top", mtime=now - 1.0)
+
+    # Session B has ONLY 1 retained capture referencing Session A & Session C & top-level!
+    b_kept = sess_b / "context-b-retained"
+    b_kept.mkdir(mode=0o700)
+    b_proj = b_kept / "projection.json"
+    b_dig = _write_json(
+        b_proj,
+        {
+            "ok": True,
+            "source_recovery": {"path": str(a_ps_dec), "sha256": a_ps_dig},
+            "secondary_sha_only": {"sha256": a_so_dig},
+            "transitive_hop1_sha": c_h1_dig,
+            "top_recovery_sha": top_b_dig,
+            "pad": "b" * 4096,
+        },
+        mtime=now - 1.0,
+    )
+    _write_json(
+        b_kept / "projection.reader.json",
+        {"schema_version": "context_capture_read_reference_v1", "path": str(b_proj), "sha256": b_dig},
+        mtime=now - 1.0,
+    )
+    os.utime(b_kept, (now - 1.0, now - 1.0))
+
+    # Tight budget (1,024B < 4,096B `b_proj`) fails closed and deletes nothing.
+    tight = maybe_prune_context_delivery_root(
+        root,
+        runtime_root=runtime_root,
+        min_age_seconds=86400.0,
+        keep_recent_per_prefix=1,
+        max_ref_scan_bytes_per_sweep=1024,
+        min_sweep_interval_seconds=0.0,
+        now=now,
+    )
+    assert tight.swept is True and tight.deleted == 0
+    assert a_unref_ctx.is_dir() and top_unref.is_dir()
+
+    # Real CLI `loopx quota context-prune --execute --drain` prunes all 4 unreferenced controls while
+    # preserving every cross-session referenced capture!
+    drained = run_source_cli(
+        [
+            "--registry", str(registry_path), "--runtime-root", str(runtime_root),
+            "--format", "json", "quota", "context-prune",
+            "--execute", "--drain", "--prune-keep-recent", "1",
+        ]
+    )
+    assert drained.returncode == 0, drained.stderr
+    assert json.loads(drained.stdout)["deleted"] == 4
+
+    assert not a_unref_ctx.exists()
+    assert not a_unref_prep.exists()
+    assert not c_unref_ctx.exists()
+    assert not top_unref.exists()
+
+    for preserved in (a_path_sha, a_sha_only, a_hop2, c_hop1, a_from_c_sess, top_from_b, b_kept):
+        assert preserved.is_dir(), f"Expected {preserved} to stay protected"
+
+    for cfile, csha in (
+        (a_ps_dec, a_ps_dig),
+        (a_so_proj, a_so_dig),
+        (a_h2_proj, a_h2_dig),
+        (c_h1_proj, c_h1_dig),
+        (top_b_file, top_b_dig),
+    ):
+        rd = run_source_cli(
+            [
+                "--registry", str(registry_path), "--runtime-root", str(runtime_root),
+                "--format", "json", "quota", "context-read",
+                "--capture-file", str(cfile), "--capture-sha256", csha,
+            ]
+        )
+        assert rd.returncode == 0, rd.stderr
+    for rfile in (a_ps_rdr, a_so_rdr):
+        rd_ref = run_source_cli(
+            [
+                "--registry", str(registry_path), "--runtime-root", str(runtime_root),
+                "--format", "json", "quota", "context-read",
+                "--reference-file", str(rfile),
+            ]
+        )
+        assert rd_ref.returncode == 0, rd_ref.stderr
+
+
+def test_retained_top_level_recovery_and_reader_protect_manager_and_nested_captures(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Retained top-level recovery/context captures and `.reader.json` files protect manager & nested captures."""
+    runtime_root = tmp_path / "runtime"
+    runtime_root.mkdir(mode=0o700)
+    registry_path = tmp_path / "registry.json"
+    registry_path.write_text(
+        json.dumps({"version": 1, "runtime_root": str(runtime_root), "goals": {}}),
+        encoding="utf-8",
+    )
+    root = runtime_root / "context-delivery"
+    root.mkdir(mode=0o700)
+    now = time.time()
+    very_old = now - 300_000.0
+
+    # 1. Expired `manager-context-*` referenced by path+SHA (`source_recovery` & `read_reference.command`)
+    # inside a retained top-level `recovery-*`.
+    mgr_path_sha = root / "manager-context-path-sha"
+    mgr_path_sha.mkdir(mode=0o700)
+    mps_proj = mgr_path_sha / "projection.json"
+    mps_dig = _write_json(mps_proj, {"ok": True, "goals": [{"id": "g-path-sha"}]}, mtime=very_old)
+    mps_rdr = mgr_path_sha / "projection.reader.json"
+    _write_json(
+        mps_rdr,
+        {"schema_version": "context_capture_read_reference_v1", "path": str(mps_proj), "sha256": mps_dig},
+        mtime=very_old,
+    )
+    os.utime(mgr_path_sha, (very_old, very_old))
+
+    # 2. Expired `manager-context-*` referenced ONLY by SHA-256 (`source_recovery.sha256`, no directory name)
+    # inside a retained top-level `recovery-*`.
+    mgr_sha_only = root / "manager-context-sha-only"
+    mgr_sha_only.mkdir(mode=0o700)
+    mso_proj = mgr_sha_only / "projection.json"
+    mso_dig = _write_json(mso_proj, {"ok": True, "goals": [{"id": "g-sha-only"}]}, mtime=very_old + 1)
+    mso_rdr = mgr_sha_only / "projection.reader.json"
+    _write_json(
+        mso_rdr,
+        {"schema_version": "context_capture_read_reference_v1", "path": str(mso_proj), "sha256": mso_dig},
+        mtime=very_old + 1,
+    )
+    os.utime(mgr_sha_only, (very_old + 1, very_old + 1))
+
+    # 3. Expired `manager-context-*` referenced ONLY inside a retained top-level `.reader.json` extra field!
+    mgr_from_rdr = root / "manager-context-from-reader"
+    mgr_from_rdr.mkdir(mode=0o700)
+    mfr_proj = mgr_from_rdr / "projection.json"
+    mfr_dig = _write_json(mfr_proj, {"ok": True, "goals": [{"id": "g-from-reader"}]}, mtime=very_old + 2)
+    mfr_rdr = mgr_from_rdr / "projection.reader.json"
+    _write_json(
+        mfr_rdr,
+        {"schema_version": "context_capture_read_reference_v1", "path": str(mfr_proj), "sha256": mfr_dig},
+        mtime=very_old + 2,
+    )
+    os.utime(mgr_from_rdr, (very_old + 2, very_old + 2))
+
+    # 4. Transitive chain: retained top-level `recovery-top-kept` -> expired `manager-context-mid` ->
+    # expired top-level `recovery-nested-leaf` AND expired session child `sess_m/context-nested-leaf`!
+    rec_nested_leaf = root / "recovery-nested-leaf"
+    rec_nested_leaf.mkdir(mode=0o700)
+    rnl_file = rec_nested_leaf / "required-context.json"
+    rnl_dig = _write_json(rnl_file, {"ok": True, "leaf": "top-recovery-leaf"}, mtime=very_old + 3)
+    os.utime(rec_nested_leaf, (very_old + 3, very_old + 3))
+
+    sess_m = root / sha256(b"manager-transitive-session").hexdigest()
+    sess_m.mkdir(mode=0o700)
+    _write_json(sess_m / "session.json", {"session_id": "sess-m"}, mtime=now)
+    sess_nested_leaf = sess_m / "context-nested-leaf"
+    sess_nested_leaf.mkdir(mode=0o700)
+    snl_proj = sess_nested_leaf / "projection.json"
+    snl_dig = _write_json(snl_proj, {"ok": True, "leaf": "session-context-leaf"}, mtime=very_old + 4)
+    _write_json(
+        sess_nested_leaf / "projection.reader.json",
+        {"schema_version": "context_capture_read_reference_v1", "path": str(snl_proj), "sha256": snl_dig},
+        mtime=very_old + 4,
+    )
+    os.utime(sess_nested_leaf, (very_old + 4, very_old + 4))
+    sess_unref = _make_small_settled_capture(sess_m, "context-unref-sess-m", mtime=very_old + 5)
+    _make_small_settled_capture(sess_m, "context-kept-sess-m", mtime=now - 1.0)
+
+    mgr_mid = root / "manager-context-mid"
+    mgr_mid.mkdir(mode=0o700)
+    mm_proj = mgr_mid / "projection.json"
+    mm_dig = _write_json(
+        mm_proj,
+        {
+            "ok": True,
+            "goals": [
+                {
+                    "recent_delivery_history": {
+                        "read_reference": {"command": f"loopx quota context-read --capture-file {rnl_file} --capture-sha256 {rnl_dig}"}
+                    }
+                }
+            ],
+            "nested_session_sha": snl_dig,
+        },
+        mtime=very_old + 6,
+    )
+    _write_json(
+        mgr_mid / "projection.reader.json",
+        {"schema_version": "context_capture_read_reference_v1", "path": str(mm_proj), "sha256": mm_dig},
+        mtime=very_old + 6,
+    )
+    os.utime(mgr_mid, (very_old + 6, very_old + 6))
+
+    # 5. Unreferenced expired controls (`manager-context-*` and top-level `recovery-*`).
+    mgr_unref_0 = _make_small_settled_capture(root, "manager-context-unref-00", mtime=very_old + 7)
+    mgr_unref_1 = _make_small_settled_capture(root, "manager-context-unref-01", mtime=very_old + 8)
+    rec_unref = _make_small_settled_capture(root, "recovery-unref-ctrl", mtime=very_old + 9)
+    _make_small_settled_capture(root, "manager-context-kept-recent", mtime=now - 1.0)
+
+    # Retained top-level `recovery-top-kept` & `context-top-kept` (with `.reader.json` navigation!).
+    rec_top_kept = root / "recovery-top-kept"
+    rec_top_kept.mkdir(mode=0o700)
+    _write_json(
+        rec_top_kept / "required-context.json",
+        {
+            "ok": True,
+            "source_recovery": {"path": str(mps_proj), "sha256": mps_dig},
+            "sha_only_manager": {"sha256": mso_dig},
+            "mid_manager": {"sha256": mm_dig},
+            "pad": "r" * 4096,
+        },
+        mtime=now - 1.0,
+    )
+    os.utime(rec_top_kept, (now - 1.0, now - 1.0))
+
+    ctx_top_kept = root / "context-top-kept"
+    ctx_top_kept.mkdir(mode=0o700)
+    ctk_proj = ctx_top_kept / "projection.json"
+    ctk_dig = _write_json(ctk_proj, {"ok": True, "summary": "top-ctx"}, mtime=now - 1.0)
+    _write_json(
+        ctx_top_kept / "projection.reader.json",
+        {
+            "schema_version": "context_capture_read_reference_v1",
+            "path": str(ctk_proj),
+            "sha256": ctk_dig,
+            "navigation": {"sha256": mfr_dig},
+        },
+        mtime=now - 1.0,
+    )
+    os.utime(ctx_top_kept, (now - 1.0, now - 1.0))
+
+    # Tight refscan budget (1,024B < 4,096B `rec_top_kept`) fails closed and preserves manager candidates.
+    tight = maybe_prune_context_delivery_root(
+        root,
+        runtime_root=runtime_root,
+        min_age_seconds=86400.0,
+        keep_recent_per_prefix=1,
+        max_ref_scan_bytes_per_sweep=1024,
+        min_sweep_interval_seconds=0.0,
+        now=now,
+    )
+    assert tight.swept is True and tight.deleted == 0
+    assert mgr_unref_0.is_dir() and mgr_unref_1.is_dir()
+
+    # Real CLI `loopx quota context-prune --execute --drain` prunes all 4 unreferenced controls while
+    # preserving every manager & transitively referenced nested capture!
+    drained = run_source_cli(
+        [
+            "--registry", str(registry_path), "--runtime-root", str(runtime_root),
+            "--format", "json", "quota", "context-prune",
+            "--execute", "--drain", "--prune-keep-recent", "1",
+        ]
+    )
+    assert drained.returncode == 0, drained.stderr
+    assert json.loads(drained.stdout)["deleted"] == 4
+
+    assert not mgr_unref_0.exists()
+    assert not mgr_unref_1.exists()
+    assert not rec_unref.exists()
+    assert not sess_unref.exists()
+
+    for preserved in (mgr_path_sha, mgr_sha_only, mgr_from_rdr, mgr_mid, rec_nested_leaf, sess_nested_leaf):
+        assert preserved.is_dir(), f"Expected {preserved} to stay protected"
+
+    for cfile, csha in (
+        (mps_proj, mps_dig),
+        (mso_proj, mso_dig),
+        (mfr_proj, mfr_dig),
+        (mm_proj, mm_dig),
+        (rnl_file, rnl_dig),
+        (snl_proj, snl_dig),
+    ):
+        rd = run_source_cli(
+            [
+                "--registry", str(registry_path), "--runtime-root", str(runtime_root),
+                "--format", "json", "quota", "context-read",
+                "--capture-file", str(cfile), "--capture-sha256", csha,
+            ]
+        )
+        assert rd.returncode == 0, rd.stderr
+    for rfile in (mps_rdr, mso_rdr, mfr_rdr):
+        rd_ref = run_source_cli(
+            [
+                "--registry", str(registry_path), "--runtime-root", str(runtime_root),
+                "--format", "json", "quota", "context-read",
+                "--reference-file", str(rfile),
+            ]
+        )
+        assert rd_ref.returncode == 0, rd_ref.stderr

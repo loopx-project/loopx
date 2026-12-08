@@ -1,7 +1,7 @@
 """Atomic checkpoint persistence for resumable context-delivery reference scans."""
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 import json
 import os
@@ -770,3 +770,212 @@ def cached_entry_still_unsettled(
         )
         for adm in entry.admissions
     )
+
+
+def _scan_surviving_reader_file(
+    fpath: Path, *, curr_dir: Path, sibling_names: frozenset[str],
+    active_needles: tuple[bytes, ...], uid: int | None,
+    expected_size: int, budget_remaining: int, matched_out: set[bytes],
+    read_json: _JsonObjectReader,
+) -> tuple[bool, int]:
+    """Scan a surviving `.reader.json`, ignoring its self-target digest when pointing inside curr_dir."""
+    from .context_delivery_retention_scan import (
+        _MAX_CAPTURE_JSON_BYTES,
+        _compile_needle_groups,
+        _reader_reference_is_valid,
+        _scan_window_needles,
+    )
+
+    if expected_size > budget_remaining or budget_remaining < 0:
+        return False, 0
+    loaded = read_json(fpath, uid=uid, max_bytes=min(_MAX_CAPTURE_JSON_BYTES, budget_remaining))
+    if loaded is None:
+        return False, 0
+    parsed, raw = loaded
+    used = len(raw)
+    if used > budget_remaining:
+        return False, used
+    try:
+        curr_resolved = curr_dir.resolve(strict=True)
+    except (OSError, RuntimeError):
+        return False, used
+    if _reader_reference_is_valid(parsed, candidate_resolved=curr_resolved, data_filenames=sibling_names):
+        extra = {k: v for k, v in parsed.items() if k not in ("schema_version", "path", "sha256")}
+        if not extra:
+            return True, used
+        buf = json.dumps(extra, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    else:
+        buf = raw
+    groups, hex_set, hex_buckets, other = _compile_needle_groups(active_needles)
+    _scan_window_needles(buf, groups, hex_set, hex_buckets, other, matched_out)
+    return True, used
+
+
+def _scan_surviving_sibling_tree_for_needles(
+    surviving_paths: Sequence[Path], *, pending_needles: tuple[bytes, ...],
+    uid: int | None, budget_remaining: int, read_json: _JsonObjectReader | None = None,
+) -> tuple[bool, set[bytes], int]:
+    """Stream regular files under surviving directories for candidate names and SHA-256 digests."""
+    from .context_delivery_retention_scan import (
+        _MAX_CAPTURE_JSON_BYTES,
+        _REF_SCAN_OVERLAP_MIN_BYTES,
+        _is_reader_filename,
+        _read_regular_json_object,
+        _scan_file_for_needle_matches,
+    )
+
+    if not pending_needles or not surviving_paths:
+        return True, set(), 0
+    if budget_remaining < 0:
+        return False, set(), 0
+    active_reader = _read_regular_json_object if read_json is None else read_json
+    matched_bytes: set[bytes] = set()
+    bytes_used = 0
+
+    for spath in surviving_paths:
+        active_needles = tuple(n for n in pending_needles if n not in matched_bytes)
+        if not active_needles:
+            break
+        dir_stack: list[tuple[Path, int]] = [(spath, 0)]
+        while dir_stack:
+            curr_dir, depth = dir_stack.pop()
+            if depth > 8:
+                return False, set(), bytes_used
+            try:
+                with os.scandir(curr_dir) as it:
+                    entries = sorted(it, key=lambda e: e.name)
+            except OSError:
+                return False, set(), bytes_used
+            subdirs: list[tuple[Path, int]] = []
+            reg_names = frozenset(e.name for e in entries if not _is_reader_filename(e.name))
+            for entry in entries:
+                try:
+                    if entry.is_symlink():
+                        continue
+                    est = entry.stat(follow_symlinks=False)
+                except OSError:
+                    return False, set(), bytes_used
+                if stat.S_ISLNK(est.st_mode):
+                    continue
+                if uid is not None and est.st_uid != uid:
+                    return False, set(), bytes_used
+                if stat.S_ISDIR(est.st_mode):
+                    subdirs.append((Path(entry.path), depth + 1))
+                    continue
+                if not stat.S_ISREG(est.st_mode):
+                    return False, set(), bytes_used
+                if est.st_size <= 0:
+                    continue
+                if est.st_size > _MAX_CAPTURE_JSON_BYTES:
+                    return False, set(), bytes_used
+                active_needles = tuple(n for n in active_needles if n not in matched_bytes)
+                if not active_needles:
+                    subdirs.clear()
+                    dir_stack.clear()
+                    break
+                rem = budget_remaining - bytes_used
+                fpath = Path(entry.path)
+                if _is_reader_filename(entry.name):
+                    ok_rdr, used = _scan_surviving_reader_file(
+                        fpath, curr_dir=curr_dir, sibling_names=reg_names,
+                        active_needles=active_needles, uid=uid, expected_size=est.st_size,
+                        budget_remaining=rem, matched_out=matched_bytes, read_json=active_reader,
+                    )
+                    bytes_used += used
+                    if not ok_rdr or bytes_used > budget_remaining:
+                        return False, set(), bytes_used
+                    continue
+                overlap = max(_REF_SCAN_OVERLAP_MIN_BYTES, max(len(n) for n in active_needles) - 1)
+                status, used = _scan_file_for_needle_matches(
+                    fpath, needles=active_needles, overlap=overlap, uid=uid,
+                    expected_size=est.st_size, budget_remaining=rem, matched_out=matched_bytes,
+                )
+                bytes_used += used
+                if status in ("budget_exceeded", "unreadable", "not_capture") or bytes_used > budget_remaining:
+                    return False, set(), bytes_used
+            for sub in reversed(subdirs):
+                dir_stack.append(sub)
+    return True, matched_bytes, bytes_used
+
+
+def _run_unified_cross_dir_closure(
+    cand_by_key: Mapping[str, _CandidateDirectory],
+    *,
+    surviving_roots: Sequence[Path],
+    active_digests: set[str],
+    uid: int | None,
+    ref_scan_remaining: int,
+    read_json: _JsonObjectReader,
+) -> tuple[bool, set[str], int]:
+    """Compute cross-directory protection closure across all verified sessions, top-level, and manager captures."""
+    name_to_keys: dict[str, set[str]] = {}
+    digest_to_keys: dict[str, set[str]] = {}
+    for ckey, cand in cand_by_key.items():
+        name_to_keys.setdefault(cand.name, set()).add(ckey)
+        for dig in cand.data_digests | cand.reader_digests:
+            digest_to_keys.setdefault(dig.lower(), set()).add(ckey)
+    protected_keys: set[str] = set()
+    protected_digests = set(active_digests)
+
+    def _propagate() -> list[Path]:
+        added: list[Path] = []
+        changed = True
+        while changed:
+            changed = False
+            for ckey, cand in cand_by_key.items():
+                c_refs = {d.lower() for d in cand.referenced_digests}
+                if ckey in protected_keys:
+                    if not (c_refs <= protected_digests):
+                        protected_digests.update(c_refs)
+                        changed = True
+                    for rname in cand.referenced_names:
+                        for tkey in name_to_keys.get(rname, ()):
+                            if tkey not in protected_keys:
+                                protected_keys.add(tkey)
+                                added.append(cand_by_key[tkey].path)
+                                changed = True
+                elif {d.lower() for d in (cand.data_digests | cand.reader_digests)} & protected_digests:
+                    protected_keys.add(ckey)
+                    added.append(cand.path)
+                    protected_digests.update(c_refs)
+                    changed = True
+        return added
+
+    ref_used = 0
+    scanned_roots: set[Path] = set()
+    pending_roots: list[Path] = [*surviving_roots, *_propagate()]
+    while pending_roots:
+        batch = [p for p in pending_roots if p not in scanned_roots]
+        scanned_roots.update(batch)
+        pending_roots = []
+        unprot_cands = [cand for ckey, cand in cand_by_key.items() if ckey not in protected_keys]
+        if not unprot_cands or not batch:
+            break
+        name_bytes_map = {cand.name.encode("utf-8"): cand.name for cand in unprot_cands}
+        dig_bytes_map = {
+            d.lower().encode("ascii"): d.lower()
+            for cand in unprot_cands
+            for d in (cand.data_digests | cand.reader_digests)
+        }
+        needles = tuple(sorted(set(name_bytes_map) | set(dig_bytes_map)))
+        scan_ok, matched_raw, scan_bytes = _scan_surviving_sibling_tree_for_needles(
+            batch, pending_needles=needles, uid=uid,
+            budget_remaining=ref_scan_remaining - ref_used, read_json=read_json,
+        )
+        ref_used += scan_bytes
+        if not scan_ok or ref_used > ref_scan_remaining:
+            return False, protected_keys, ref_used
+        for hit_b in matched_raw:
+            if (m_name := name_bytes_map.get(hit_b)) is not None:
+                for tkey in name_to_keys.get(m_name, ()):
+                    if tkey not in protected_keys:
+                        protected_keys.add(tkey)
+                        pending_roots.append(cand_by_key[tkey].path)
+            if (m_dig := dig_bytes_map.get(hit_b)) is not None:
+                protected_digests.add(m_dig)
+                for tkey in digest_to_keys.get(m_dig, ()):
+                    if tkey not in protected_keys:
+                        protected_keys.add(tkey)
+                        pending_roots.append(cand_by_key[tkey].path)
+        pending_roots.extend(_propagate())
+    return True, protected_keys, ref_used

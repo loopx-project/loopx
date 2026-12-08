@@ -62,19 +62,11 @@ _CAPTURE_REFERENCE_LEAF_KEYS: frozenset[str] = frozenset(
         "digest", "capture_digest", "selection_sha256", "baseline_sha256",
     }
 )
-_CAPTURE_REFERENCE_CONTAINER_KEYS: frozenset[str] = frozenset(
-    {
-        "baseline", "baseline_reference", "candidate", "capture",
-        "captured_decision", "captured_recovery", "claim_binding", "cli_channel",
-        "comparison_base", "context_details", "context_recovery", "detail_ref",
-        "execution_preparation", "first_read", "host_execution_preparation",
-        "interaction_contract", "navigation", "observed_first_read",
-        "pending", "ready_capture", "recovery", "references", "required",
-        "result_details", "retired_context_readback", "selection",
-        "selection_command", "session", "source_recovery",
-    }
-)
 _PREFIXED_HEX64_RE = re.compile(r"(?:^|[:=])([0-9a-fA-F]{64})$")
+
+
+def _is_bare_sha256(value: str) -> bool:
+    return BARE_SHA256_PATTERN.fullmatch(value) is not None
 
 
 class _JsonObjectReader(Protocol):
@@ -275,7 +267,10 @@ def _extract_dir_name_from_path_token(
                 rel = target.relative_to(base_root)
             except ValueError:
                 continue
-            if rel.parts and _matching_ephemeral_prefix(rel.parts[0]) is not None:
+            if rel.parts and (
+                _matching_ephemeral_prefix(rel.parts[0]) is not None
+                or rel.parts[0].startswith("manager-context-")
+            ):
                 return rel.parts[0]
     return None
 
@@ -339,11 +334,6 @@ def _extract_capture_names_and_digests(
                 if not in_detail_replan:
                     continue
             is_detail_ref = key == "detail_ref"
-            in_container = key in _CAPTURE_REFERENCE_CONTAINER_KEYS or (
-                in_detail_replan and key in ("replan_action_packet", "review", "writeback")
-            )
-            if not in_container:
-                continue
             next_detail_replan = is_detail_ref or (
                 in_detail_replan and key in ("replan_action_packet", "review", "writeback")
             )
@@ -535,6 +525,7 @@ def _inspect_owned_capture_dir(
     uid: int | None, abs_root: Path | None = None, resolved_root: Path | None = None,
     measured: tuple[list[_MeasuredEntry], int] | None = None,
     read_json: _JsonObjectReader = _read_regular_json_object,
+    allow_cross_root_reader: bool = False,
 ) -> _CandidateDirectory | None:
     """Verify strict LoopX capture ownership and release JSON dicts immediately."""
     try:
@@ -551,9 +542,10 @@ def _inspect_owned_capture_dir(
     if abs_root is None or resolved_root is None:
         abs_root, resolved_root = _resolved_variants(candidate_path.parent)
 
+    expected_data_names = frozenset(item.name for item in measured_entries if not item.is_reader)
     data_flags: dict[str, tuple[bool, bool, bool]] = {}
     reader_digests: set[str] = set()
-    reader_meta: list[tuple[bool, object, object]] = []
+    has_verified_reader = False
     data_digests: set[str] = set()
     admissions: list[_AdmissionIdentity] = []
     referenced_names: set[str] = set()
@@ -564,28 +556,23 @@ def _inspect_owned_capture_dir(
         if loaded is None:
             return None
         parsed, raw = loaded
-        extract_src = (
-            {k: v for k, v in parsed.items() if k not in ("schema_version", "path", "sha256")}
-            if item.is_reader else parsed
-        )
-        found_names, found_digests = _extract_capture_names_and_digests(
-            extract_src, abs_root=abs_root, resolved_root=resolved_root
-        )
-        referenced_names.update(found_names)
-        referenced_digests.update(found_digests)
         if item.is_reader:
+            is_self_reader = _reader_reference_is_valid(
+                parsed, candidate_resolved=candidate_resolved, data_filenames=expected_data_names
+            )
+            if not is_self_reader and not allow_cross_root_reader:
+                return None
+            if is_self_reader:
+                has_verified_reader = True
+                extract_src = {k: v for k, v in parsed.items() if k not in ("schema_version", "path", "sha256")}
+            else:
+                extract_src = parsed
             reader_digests.add(hashlib.sha256(raw).hexdigest())
             sha = parsed.get("sha256")
             if isinstance(sha, str) and BARE_SHA256_PATTERN.fullmatch(sha.lower()) is not None:
                 reader_digests.add(sha.lower())
-            reader_meta.append(
-                (
-                    parsed.get("schema_version") == "context_capture_read_reference_v1",
-                    parsed.get("sha256"),
-                    parsed.get("path"),
-                )
-            )
         else:
+            extract_src = parsed
             data_flags[item.name] = (
                 bool(parsed),
                 any(key in parsed for key in _DECISION_OWNERSHIP_KEYS),
@@ -595,20 +582,14 @@ def _inspect_owned_capture_dir(
             identity = _extract_admission_identity(parsed)
             if identity is not None:
                 admissions.append(identity)
+        found_names, found_digests = _extract_capture_names_and_digests(
+            extract_src, abs_root=abs_root, resolved_root=resolved_root
+        )
+        referenced_names.update(found_names)
+        referenced_digests.update(found_digests)
 
-    data_names = frozenset(data_flags)
-    for valid_schema, digest_val, raw_target in reader_meta:
-        reader_stub: dict[str, object] = {
-            "schema_version": "context_capture_read_reference_v1" if valid_schema else "",
-            "sha256": digest_val,
-            "path": raw_target,
-        }
-        if not _reader_reference_is_valid(
-            reader_stub, candidate_resolved=candidate_resolved, data_filenames=data_names
-        ):
-            return None
     if not _prefix_ownership_summary_matches(
-        prefix, data_flags=data_flags, has_verified_reader=bool(reader_meta)
+        prefix, data_flags=data_flags, has_verified_reader=has_verified_reader
     ):
         return None
     return _CandidateDirectory(
@@ -828,21 +809,43 @@ def _scan_file_for_needle_matches(
     )
 
 
+def _reader_entry_matches_needles(
+    item: _MeasuredEntry, *, data_names: frozenset[str], needles: tuple[bytes, ...], uid: int | None,
+) -> bool:
+    loaded = _read_regular_json_object(item.path, uid=uid, max_bytes=_MAX_CAPTURE_JSON_BYTES)
+    if loaded is None:
+        return True
+    parsed, raw = loaded
+    try:
+        cand_res = item.path.parent.resolve(strict=True)
+    except (OSError, RuntimeError):
+        return True
+    if _reader_reference_is_valid(parsed, candidate_resolved=cand_res, data_filenames=data_names):
+        extra = {k: v for k, v in parsed.items() if k not in ("schema_version", "path", "sha256")}
+        if not extra:
+            return False
+        buf = json.dumps(extra, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    else:
+        buf = raw
+    groups, hex_set, hex_buckets, other = _compile_needle_groups(needles)
+    return _scan_window_needles(buf, groups, hex_set, hex_buckets, other, None)
+
+
 def _scan_dir_entries_for_needles(
     entries: list[_MeasuredEntry], *, needles: tuple[bytes, ...], overlap: int,
     uid: int | None, budget_remaining: int,
 ) -> tuple[str, int]:
     scanned_bytes = 0
-    reader_needles = tuple(
-        n for n in needles if not (len(n) == 64 and all(b in _HEX_LOWER_BYTES for b in n))
-    )
+    data_names = frozenset(e.name for e in entries if not e.is_reader)
     for item in entries:
-        item_needles = reader_needles if item.is_reader else needles
         file_status, used = _file_contains_any_needle(
-            item.path, needles=item_needles, overlap=overlap, uid=uid,
+            item.path, needles=needles, overlap=overlap, uid=uid,
             expected_size=item.size, budget_remaining=budget_remaining - scanned_bytes,
         )
         scanned_bytes += used
+        if file_status == "match" and item.is_reader:
+            if not _reader_entry_matches_needles(item, data_names=data_names, needles=needles, uid=uid):
+                continue
         if file_status != "miss":
             return file_status, scanned_bytes
     return "miss", scanned_bytes
