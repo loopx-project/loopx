@@ -735,6 +735,69 @@ def _module_ceiling_colocation_check(
     return check
 
 
+def _pseudo_refactor_guardrail_check(
+    *,
+    changed_files: list[str],
+    base_ref: str,
+    execute: bool,
+    repo_root: Path = REPO_ROOT,
+) -> dict[str, Any] | None:
+    if not changed_files:
+        return None
+    base = (base_ref or "origin/main").strip() or "origin/main"
+    reason = (
+        "blocks mechanical Mixin/helper glue splits that net-grow lines, additive-only "
+        "refactor commits without file retirement, and un-squashed branch-history pollution"
+    )
+    if not execute:
+        return {
+            "id": "pseudo_refactor_guardrail",
+            "kind": "direct_import",
+            "command": "python3 examples/control_plane/control-plane-maintainability-ratchet-smoke.py",
+            "reason": reason,
+            "status": "ready",
+            "ok": True,
+        }
+    from loopx.canary.maintainability_ratchet import diff_scoped_pseudo_refactor_violations
+
+    violations = diff_scoped_pseudo_refactor_violations(
+        repo_root, changed_files, base_ref=base
+    )
+    ok = not violations
+    check: dict[str, Any] = {
+        "id": "pseudo_refactor_guardrail",
+        "kind": "direct_import",
+        "command": "python3 examples/control_plane/control-plane-maintainability-ratchet-smoke.py",
+        "reason": reason,
+        "status": "passed" if ok else "failed",
+        "ok": ok,
+    }
+    if violations:
+        details: list[str] = []
+        for item in violations:
+            category = item.get("category")
+            if category == "mechanical_mixin_glue_split":
+                details.append(
+                    f"{item['path']}: mechanical Mixin/helper split added {item['added_files']} "
+                    f"while net-growing package {item['dir_base_lines']} -> {item['dir_head_lines']} "
+                    f"(+{item['net_glue_lines']} glue lines)"
+                )
+            elif category == "branch_history_pollution":
+                details.append(
+                    f"HEAD: un-squashed branch history ({item['commit_count']} commits, "
+                    f"{item['merge_commit_count']} merge commits, {item['changed_files']} files, "
+                    f"{item['total_churn']} churn); rebase/squash to minimal exact scope"
+                )
+            else:
+                details.append(
+                    f"HEAD: additive-only pseudo-refactor (+{item.get('production_additions')}/"
+                    f"-{item.get('production_deletions')}, net +{item.get('net_production_lines')}, "
+                    "0 deleted production files); retire old entrypoints or reclassify scope"
+                )
+        check["detail"] = details
+    return check
+
+
 def _py_compile_check(
     *,
     python_files: list[str],
@@ -1357,6 +1420,15 @@ def build_premerge_validation_gate(
     )
     if module_colocation is not None:
         direct_checks.append(module_colocation)
+
+    pseudo_refactor_check = _pseudo_refactor_guardrail_check(
+        changed_files=files,
+        base_ref=base_ref,
+        execute=execute,
+        repo_root=target_repo_root,
+    )
+    if pseudo_refactor_check is not None:
+        direct_checks.append(pseudo_refactor_check)
 
     catalog_run: dict[str, Any]
     risk_profiles = list(classification["risk_profiles"])

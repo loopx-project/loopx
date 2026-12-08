@@ -32,6 +32,11 @@ from .capabilities.pr_review_queue.selection_execution import normalize_merge_co
 from .capabilities.pr_review_queue.github_source import (
     attach_pr_review_details_concurrently as _attach_pr_review_details_concurrently,
 )
+from .capabilities.pr_review_queue.architecture_assessment import (
+    assess_pr_pseudo_refactor_signals,
+    normalize_file_change_type,
+    resolve_git_exact_head_change_types,
+)
 from .capabilities.pr_review_queue.check_attempts import latest_check_attempts
 from .capabilities.pr_review_queue.scheduling import is_owner_authored
 from .capabilities.pr_review_queue.visual_assessment import (
@@ -461,9 +466,12 @@ def _files(
     pr: dict[str, Any],
     *,
     repository_profile: Mapping[str, object] | None = None,
+    cwd: Path | None = None,
 ) -> list[dict[str, Any]]:
     files: list[dict[str, Any]] = []
+    missing_status = False
     for item in _as_list(pr.get("files")):
+        change_type: str | None = None
         if isinstance(item, str):
             path = item
             additions = None
@@ -472,18 +480,31 @@ def _files(
             path = str(item.get("path") or item.get("filename") or "")
             additions = item.get("additions")
             deletions = item.get("deletions")
+            change_type = normalize_file_change_type(item.get("changeType") or item.get("status"))
         else:
             continue
         if not path:
             continue
-        files.append(
-            {
-                "path": _redact_text(path, limit=180),
-                "area": _file_area(path, repository_profile=repository_profile),
-                "additions": additions,
-                "deletions": deletions,
-            }
-        )
+        entry = {
+            "path": _redact_text(path, limit=180),
+            "area": _file_area(path, repository_profile=repository_profile),
+            "additions": additions,
+            "deletions": deletions,
+        }
+        if change_type is not None:
+            entry["changeType"] = change_type
+        else:
+            missing_status = True
+        files.append(entry)
+    if missing_status and files:
+        git_statuses = resolve_git_exact_head_change_types(pr, cwd=cwd)
+        if git_statuses:
+            for entry in files:
+                if "changeType" in entry:
+                    continue
+                resolved = git_statuses.get(str(entry.get("path") or "").replace("\\", "/"))
+                if resolved is not None:
+                    entry["changeType"] = resolved
     return files
 
 
@@ -582,7 +603,13 @@ def _metadata_risk_hint(pr: dict[str, Any], files: list[dict[str, Any]], checks:
     }
 
 
-def _main_regression_analysis(pr: dict[str, Any], files: list[dict[str, Any]], *, wait_for_ci: bool = True) -> dict[str, Any]:
+def _main_regression_analysis(
+    pr: dict[str, Any],
+    files: list[dict[str, Any]],
+    *,
+    wait_for_ci: bool = True,
+    pseudo_refactor_signals: Mapping[str, object] | None = None,
+) -> dict[str, Any]:
     areas = _area_counts(files)
     checks = _checks(pr)
     state = str(pr.get("state") or "").upper()
@@ -670,6 +697,20 @@ def _main_regression_analysis(pr: dict[str, Any], files: list[dict[str, Any]], *
         level = "medium"
     else:
         level = "low"
+    pseudo_refactor = (
+        pseudo_refactor_signals
+        if pseudo_refactor_signals is not None
+        else assess_pr_pseudo_refactor_signals(pr, files)
+    )
+    if pseudo_refactor.get("status") == "flagged":
+        level = "high"
+        for sig in _as_list(pseudo_refactor.get("signals")):
+            if isinstance(sig, Mapping):
+                bug_risks.insert(0, str(sig.get("reason") or ""))
+        verification_focus.insert(
+            0,
+            "Verify real entrypoint/code retirement, reject glue-adding Mixin splits, and require squashed exact-scope history before approving.",
+        )
 
     return {
         "schema_version": "main_regression_analysis_v0",
@@ -756,7 +797,13 @@ def _checks(pr: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _risk_notes(pr: dict[str, Any], files: list[dict[str, Any]], *, wait_for_ci: bool = True) -> list[str]:
+def _risk_notes(
+    pr: dict[str, Any],
+    files: list[dict[str, Any]],
+    *,
+    wait_for_ci: bool = True,
+    pseudo_refactor_signals: Mapping[str, object] | None = None,
+) -> list[str]:
     notes: list[str] = []
     state = str(pr.get("state") or "").upper()
     if state == "MERGED" or pr.get("mergedAt") or pr.get("merged_at"):
@@ -777,6 +824,15 @@ def _risk_notes(pr: dict[str, Any], files: list[dict[str, Any]], *, wait_for_ci:
     checks = _checks(pr)
     if wait_for_ci and checks.get("failures"):
         notes.append("Failing status checks block a clean merge decision.")
+    pseudo_refactor = (
+        pseudo_refactor_signals
+        if pseudo_refactor_signals is not None
+        else assess_pr_pseudo_refactor_signals(pr, files)
+    )
+    if pseudo_refactor.get("status") == "flagged":
+        for sig in _as_list(pseudo_refactor.get("signals")):
+            if isinstance(sig, Mapping):
+                notes.append(f"Pseudo-refactor guardrail [{sig.get('id')}]: {sig.get('reason')}")
     return notes
 
 
@@ -1002,13 +1058,15 @@ def _normalize_pr(
     reviewer_model_family: str | None = None,
     private_verify_tree_mount: Mapping[str, object] | None = None,
     repository_profiles: Mapping[tuple[str | None, str], Mapping[str, object] | None] | None = None,
+    cwd: Path | None = None,
 ) -> dict[str, Any]:
     repository_profile = resolve_pr_base_review_profile(
         pr,
         repository=repository,
         repository_profiles=repository_profiles,
     )
-    files = _files(pr, repository_profile=repository_profile)
+    files = _files(pr, repository_profile=repository_profile, cwd=cwd)
+    pseudo_refactor_signals = assess_pr_pseudo_refactor_signals(pr, files)
     governance_profile_change = pr_touches_review_profile(
         [str(entry.get("path") or "") for entry in files]
     )
@@ -1048,7 +1106,12 @@ def _normalize_pr(
     independent = conclusion.pop("independent_review", None)
     cross_model_review_needed = conclusion.pop("cross_model_review_needed", False)
     selected_review_body = conclusion.pop("selected_review_body", None)
-    risk_notes = _risk_notes(pr, files, wait_for_ci=wait_for_ci)
+    risk_notes = _risk_notes(
+        pr,
+        files,
+        wait_for_ci=wait_for_ci,
+        pseudo_refactor_signals=pseudo_refactor_signals,
+    )
     if governance_profile_change:
         risk_notes.append(
             f"Governance contract change: modifies {REPOSITORY_REVIEW_PROFILE_PATH}; "
@@ -1100,6 +1163,7 @@ def _normalize_pr(
         "key_files": files[:10],
         **({"repository_review_profile": repository_profile} if repository_profile is not None else {}),
         **({"governance_profile_change": True} if governance_profile_change else {}),
+        "pseudo_refactor_signals": pseudo_refactor_signals,
         "pr_body_visual_evidence": assess_pr_body_visual_evidence(
             pr.get("body"),
             [str(entry.get("path") or "") for entry in files],
@@ -1111,7 +1175,12 @@ def _normalize_pr(
         "review_depth": _review_depth(files),
         "risk_notes": risk_notes,
         "metadata_risk_hint": _metadata_risk_hint(pr, files, checks, wait_for_ci=wait_for_ci),
-        "main_regression_analysis": _main_regression_analysis(pr, files, wait_for_ci=wait_for_ci),
+        "main_regression_analysis": _main_regression_analysis(
+            pr,
+            files,
+            wait_for_ci=wait_for_ci,
+            pseudo_refactor_signals=pseudo_refactor_signals,
+        ),
     }
     if "scope_budget" in pr:
         item["scope_budget"] = pr["scope_budget"]
@@ -1170,6 +1239,7 @@ def build_pr_review_packet(
     repositories: Sequence[str] = (),
     private_verify_tree_mount: Mapping[str, object] | None = None,
     repository_profiles: Mapping[tuple[str | None, str], Mapping[str, object] | None] | None = None,
+    cwd: Path | None = None,
 ) -> dict[str, Any]:
     normalized_state_filter = normalize_pr_state_filter(state_filter)
     normalized_priority = normalize_review_priority(review_priority)
@@ -1197,6 +1267,7 @@ def build_pr_review_packet(
             reviewer_model_family=reviewer_model_family,
             private_verify_tree_mount=private_verify_tree_mount,
             repository_profiles=repository_profiles,
+            cwd=cwd,
         )
         for index, item in enumerate(pull_requests)
     ]

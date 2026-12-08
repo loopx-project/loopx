@@ -314,6 +314,9 @@ def _fetch_complete_pr_files(
                 if additions < 0 or deletions < 0:
                     return None
                 row = {"path": path, "additions": additions, "deletions": deletions}
+                raw_status = item.get("status")
+                if isinstance(raw_status, str) and raw_status.strip():
+                    row["status"] = raw_status.strip()
                 files.append(row)
                 observed.append(row | {"status": item.get("status"),
                                        "previous_filename": item.get("previous_filename")})

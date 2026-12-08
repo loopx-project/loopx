@@ -32,6 +32,9 @@ from .review_body import (
 from .architecture_assessment import (
     architecture_publication_errors,
     check_architecture_assessment,
+    check_pseudo_refactor_gate,
+    merge_pseudo_refactor_signals,
+    pseudo_refactor_publication_errors,
 )
 from .visual_assessment import check_visual_assessment, visual_publication_errors
 
@@ -499,6 +502,7 @@ def check_review_result(
         )
     # Rebuild policy from this installed capability, not caller-supplied plans.
     plan = build_review_plan(matches[0])
+    pseudo_refactor_signals = merge_pseudo_refactor_signals(matches[0])
     applicability = plan.get("applicability")
     if not isinstance(applicability, Mapping):
         applicability = {}
@@ -553,6 +557,12 @@ def check_review_result(
                 _check_compatibility_assessment(blockers, row.get("compatibility_assessment"))
             if key == "change_proportionality":
                 blockers.extend(check_architecture_assessment(row.get("architecture_assessment")))
+                blockers.extend(
+                    check_pseudo_refactor_gate(
+                        row.get("architecture_assessment"),
+                        pseudo_refactor_signals,
+                    )
+                )
             if key == "observable_semantics":
                 _check_scope_coverage(blockers, row.get("scope_coverage"))
                 _check_decision_text(blockers, row.get("decision_text_assessment"))
@@ -681,6 +691,11 @@ def check_review_result(
     if isinstance(proportionality, Mapping):
         errors.extend(architecture_publication_errors(
             proportionality.get("architecture_assessment"), body_text))
+        errors.extend(pseudo_refactor_publication_errors(
+            proportionality.get("architecture_assessment"),
+            pseudo_refactor_signals,
+            body_text,
+        ))
     errors.extend(_unpublished_problem_explanation(problem_context, body_text))
     errors.extend(_unpublished_spec_references(
         problem_context.get("spec_basis") if isinstance(problem_context, Mapping) else None,

@@ -16,7 +16,10 @@ from .review_body import (
     review_body_requirements,
 )
 from .approval_closeout import approval_closeout_contract
-from .architecture_assessment import ARCHITECTURE_ASSESSMENT
+from .architecture_assessment import (
+    ARCHITECTURE_ASSESSMENT,
+    merge_pseudo_refactor_signals,
+)
 from .repository_profile import (
     apply_repository_profile_to_review_plan,
     area_classification,
@@ -1651,6 +1654,19 @@ def build_review_plan(
     head_oid = str(item.get("head_oid") or "").strip()
     target_key = f"{number}@{head_oid}" if number and head_oid else None
     item_repository = str(item.get("repository") or "").strip() or None
+    raw_pseudo_refactor = merge_pseudo_refactor_signals(item)
+    pseudo_refactor_flagged = raw_pseudo_refactor["status"] == "flagged"
+    pseudo_refactor_signals = (
+        raw_pseudo_refactor
+        if pseudo_refactor_flagged
+        else {
+            "schema_version": raw_pseudo_refactor["schema_version"],
+            "status": "clear",
+            "coverage": raw_pseudo_refactor.get("coverage", "full"),
+            "blocking_signal_count": 0,
+            "signals": [],
+        }
+    )
     mount_status = (
         dict(private_verify_tree_mount)
         if isinstance(private_verify_tree_mount, Mapping)
@@ -1669,8 +1685,10 @@ def build_review_plan(
             "exact_head_key": target_key,
         },
         "private_verify_tree_mount": mount_status,
+        "pseudo_refactor_signals": pseudo_refactor_signals,
         "applicability": {
             "areas": sorted(areas),
+            "pseudo_refactor_flagged": pseudo_refactor_flagged,
             "code_change": code_change,
             "behavioral_policy_change": behavioral_policy_change,
             "behavior_bearing_change": behavior_bearing_change,
