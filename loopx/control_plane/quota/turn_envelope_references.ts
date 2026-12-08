@@ -982,7 +982,7 @@ function compactReviewYardstickCue(
   const matches = bound.evidence.map(jsonObject).filter(row => row?.evidence_ref === ref);
   const visibleResult = jsonObject(matches[0]?.verification_result);
   if (matches.length !== 1 || !visibleResult || !isDeepStrictEqual(result, visibleResult) ||
-      !(precision?.equalProjection(result, visibleResult) ?? true)) return view;
+      (precision && precision.identity(result, []) !== precision.identity(visibleResult, []))) return view;
 
   const {latest_verification: _receipt, ...candidate} = probe;
   const reference = {...candidate, latest_verification_ref: ref};
