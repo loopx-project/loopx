@@ -135,6 +135,80 @@ test("progressive-read same-epoch compaction captures handoff and only stages un
   assert.equal(h3.fold_count, 1);
   assert.match(String(h3.additional_context), /Todo 2 folded summary/);
   assert.equal(String(h3.additional_context).includes("Todo 1 folded summary"), false);
+
+  // Round 3: Mark Todo 2 delivered, then compact again with NO new folds.
+  // Todo 1 must remain recognized as already delivered (no A -> B -> A loop).
+  const deliveredRound2 = {
+    ...s3New,
+    compaction_fold_handoff: {...h3, delivered: true},
+  };
+  const s4NoNew = updateNativeContextLifecycle({
+    state: deliveredRound2,
+    event: {session_id: "sess-prog", cwd: "/repo", hook_event_name: "PreCompact"},
+    new_epoch: "epoch-unused-4",
+    pages: [],
+  });
+  assert.equal((s4NoNew.compaction_fold_handoff as Record<string, unknown>).delivered, true);
+
+  // Round 4: Adding Todo 3 stages ONLY Todo 3 (neither Todo 1 nor Todo 2).
+  const withTodo3 = {
+    ...s4NoNew,
+    semantic_unit_folds: {
+      ...(s4NoNew.semantic_unit_folds as Record<string, unknown>),
+      "todo_3:turn_3:cqr_3:epoch-prog-1": {
+        operator: "FoldToReceipt",
+        todo_id: "todo_3",
+        turn_instance_id: "turn_3",
+        completion_receipt_id: "cqr_3",
+        replacement_text: "Todo 3 folded summary",
+      },
+    },
+  };
+  const s5Todo3 = updateNativeContextLifecycle({
+    state: withTodo3,
+    event: {session_id: "sess-prog", cwd: "/repo", hook_event_name: "PreCompact"},
+    new_epoch: "epoch-unused-5",
+    pages: [],
+  });
+  const h5 = s5Todo3.compaction_fold_handoff as Record<string, unknown>;
+  assert.equal(h5.delivered, false);
+  assert.equal(h5.fold_count, 1);
+  assert.match(String(h5.additional_context), /Todo 3 folded summary/);
+  assert.equal(String(h5.additional_context).includes("Todo 1 folded summary"), false);
+  assert.equal(String(h5.additional_context).includes("Todo 2 folded summary"), false);
+});
+
+test("same-epoch compaction does not resurrect older folds evicted by the 4-fold cap", () => {
+  const folds: Record<string, unknown> = {};
+  for (let i = 0; i < 6; i += 1) {
+    folds[`todo_${i}:t${i}:c${i}:ep`] = {
+      operator: "FoldToReceipt",
+      todo_id: `todo_${i}`,
+      turn_instance_id: `t${i}`,
+      completion_receipt_id: `c${i}`,
+      replacement_text: `Summary ${i}`,
+    };
+  }
+  const s1 = updateNativeContextLifecycle({
+    state: {
+      session_id: "sess-evict",
+      cwd: "/repo",
+      context_epoch: "ep",
+      semantic_unit_folds: folds,
+    },
+    event: {session_id: "sess-evict", cwd: "/repo", hook_event_name: "PreCompact"},
+    new_epoch: "ep-unused",
+    pages: [],
+  });
+  const h1 = s1.compaction_fold_handoff as Record<string, unknown>;
+  assert.equal(h1.fold_count, 4);
+  const s2 = updateNativeContextLifecycle({
+    state: {...s1, compaction_fold_handoff: {...h1, delivered: true}},
+    event: {session_id: "sess-evict", cwd: "/repo", hook_event_name: "PreCompact"},
+    new_epoch: "ep-unused-2",
+    pages: [],
+  });
+  assert.equal((s2.compaction_fold_handoff as Record<string, unknown>).delivered, true);
 });
 
 test("compaction handoff bounds fold count to 4 and total additional_context to 4096 chars", () => {

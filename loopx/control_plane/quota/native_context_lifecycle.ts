@@ -9,6 +9,33 @@ const COMPACTION_FOLD_HANDOFF_SCHEMA = "native_compaction_fold_handoff_v0";
 const MAX_COMPACTION_HANDOFF_FOLDS = 4;
 const MAX_COMPACTION_HANDOFF_ENTRY_CHARS = 2048;
 const MAX_COMPACTION_HANDOFF_TOTAL_CHARS = 4096;
+const MAX_TRACKED_DELIVERED_FOLD_TOKENS = 64;
+
+function foldDeliveryToken(replayKey: string, fold: JsonObject): string {
+  const receiptId = typeof fold.completion_receipt_id === "string" ? fold.completion_receipt_id : "";
+  const turnId = typeof fold.turn_instance_id === "string" ? fold.turn_instance_id : "";
+  return JSON.stringify([replayKey, receiptId, turnId]);
+}
+
+function collectDeliveredFoldTokens(handoff: JsonObject): Set<string> {
+  const tokens = new Set<string>();
+  for (const field of ["prior_delivered_tokens", "covered_tokens"] as const) {
+    const raw = handoff[field];
+    if (!Array.isArray(raw)) continue;
+    for (const item of raw) {
+      if (typeof item === "string" && item) tokens.add(item);
+    }
+  }
+  if (Array.isArray(handoff.folds)) {
+    for (const rawEntry of handoff.folds) {
+      const entry = jsonObject(rawEntry);
+      if (entry && typeof entry.replay_key === "string" && entry.replay_key) {
+        tokens.add(foldDeliveryToken(entry.replay_key, entry));
+      }
+    }
+  }
+  return tokens;
+}
 
 function cleanBoundedStrings(value: unknown, maxItems = 16, maxChars = 256): string[] {
   if (!Array.isArray(value)) return [];
@@ -27,15 +54,18 @@ function buildCompactionFoldHandoff(
   rawFolds: unknown,
   sourceEpoch: unknown,
   targetEpoch: string,
+  priorDeliveredTokens: readonly string[] = [],
 ): JsonObject | null {
   const foldsObj = jsonObject(rawFolds);
   if (!foldsObj) return null;
   const verified: JsonObject[] = [];
+  const coveredTokens: string[] = [];
   for (const [replayKey, rawValue] of Object.entries(foldsObj)) {
     const fold = jsonObject(rawValue);
     if (!fold || fold.operator !== "FoldToReceipt") continue;
     const rawText = typeof fold.replacement_text === "string" ? fold.replacement_text.trim() : "";
     if (!rawText) continue;
+    coveredTokens.push(foldDeliveryToken(replayKey, fold));
     const boundedText = rawText.length > MAX_COMPACTION_HANDOFF_ENTRY_CHARS
       ? `${rawText.slice(0, MAX_COMPACTION_HANDOFF_ENTRY_CHARS - 16).trimEnd()}...[truncated]`
       : rawText;
@@ -70,6 +100,8 @@ function buildCompactionFoldHandoff(
     target_epoch: targetEpoch,
     fold_count: retained.length,
     folds: retained,
+    covered_tokens: coveredTokens.slice(-MAX_TRACKED_DELIVERED_FOLD_TOKENS),
+    prior_delivered_tokens: priorDeliveredTokens.slice(-MAX_TRACKED_DELIVERED_FOLD_TOKENS),
     additional_context: combined,
     delivered: false,
   };
@@ -150,19 +182,29 @@ export function updateNativeContextLifecycle(request: JsonObject): JsonObject {
         );
         if (handoff) state.compaction_fold_handoff = handoff;
       } else if (existingHandoff?.delivered === true) {
-        const deliveredKeys = new Set(
-          Array.isArray(existingHandoff.folds)
-            ? existingHandoff.folds
-                .map(entry => jsonObject(entry)?.replay_key)
-                .filter((key): key is string => typeof key === "string")
-            : [],
-        );
+        const deliveredTokens = collectDeliveredFoldTokens(existingHandoff);
         const currentFolds = jsonObject(state.semantic_unit_folds);
-        const unseenFolds = currentFolds
-          ? Object.fromEntries(Object.entries(currentFolds).filter(([key]) => !deliveredKeys.has(key)))
-          : null;
-        const nextHandoff = unseenFolds
-          ? buildCompactionFoldHandoff(unseenFolds, state.context_epoch, state.context_epoch)
+        const liveFoldTokens = new Set<string>();
+        const unseenFolds: JsonObject = {};
+        if (currentFolds) {
+          for (const [key, rawValue] of Object.entries(currentFolds)) {
+            const fold = jsonObject(rawValue);
+            if (!fold) continue;
+            const token = foldDeliveryToken(key, fold);
+            liveFoldTokens.add(token);
+            if (!deliveredTokens.has(token)) {
+              unseenFolds[key] = rawValue;
+            }
+          }
+        }
+        const retainedDeliveredTokens = Array.from(deliveredTokens).filter(token => liveFoldTokens.has(token));
+        const nextHandoff = Object.keys(unseenFolds).length > 0
+          ? buildCompactionFoldHandoff(
+              unseenFolds,
+              state.context_epoch,
+              state.context_epoch,
+              retainedDeliveredTokens,
+            )
           : null;
         if (nextHandoff) state.compaction_fold_handoff = nextHandoff;
       }

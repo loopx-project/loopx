@@ -169,3 +169,84 @@ def test_default_off_session_without_folds_emits_no_compaction_handoff(tmp_path:
     )
     assert out == {}
     assert "compaction_fold_handoff" not in codex_context._state(ctx_dir)
+
+
+def test_same_epoch_multi_round_compaction_never_reemits_earlier_delivered_folds(tmp_path: Path) -> None:
+    """Three+ consecutive same-epoch compactions emit A, then B, then nothing, then C (never A -> B -> A)."""
+    ctx_dir = _seed_session_with_verified_fold(tmp_path, with_recovery=False, with_candidate=False)
+    epoch = codex_context._state(ctx_dir)["context_epoch"]
+
+    def _run_compaction_cycle() -> dict[str, object]:
+        assert (
+            codex_context.codex_context_hook(
+                str(ctx_dir),
+                {"session_id": "sess-real-compact", "cwd": str(tmp_path), "hook_event_name": "PreCompact"},
+            )
+            == {}
+        )
+        assert (
+            codex_context.codex_context_hook(
+                str(ctx_dir),
+                {"session_id": "sess-real-compact", "cwd": str(tmp_path), "hook_event_name": "PostCompact"},
+            )
+            == {}
+        )
+        return codex_context.codex_context_hook(
+            str(ctx_dir),
+            {
+                "session_id": "sess-real-compact",
+                "cwd": str(tmp_path),
+                "hook_event_name": "SessionStart",
+                "source": "compact",
+            },
+        )
+
+    # Round 1: delivers Todo 1 (A).
+    r1 = _run_compaction_cycle()
+    assert codex_context._state(ctx_dir)["context_epoch"] == epoch
+    r1_out = r1["hookSpecificOutput"]
+    assert "Verified Todo 1 fold receipt" in r1_out["additionalContext"]
+    assert [f["todo_id"] for f in r1_out["semanticUnitCompactionHandoff"]["folds"]] == ["todo_1"]
+
+    # Round 2: add Todo 2 (B) in the same epoch -> delivers ONLY B.
+    state = codex_context._state(ctx_dir)
+    state["semantic_unit_folds"][f"todo_2:turn_2:cqr_2:{epoch}"] = {
+        "operator": "FoldToReceipt",
+        "todo_id": "todo_2",
+        "turn_instance_id": "turn_2",
+        "completion_receipt_id": "cqr_2",
+        "replacement_text": "Verified Todo 2 fold receipt: PR #10659 multi-round check.",
+    }
+    codex_context._save(ctx_dir, state)
+    r2 = _run_compaction_cycle()
+    assert codex_context._state(ctx_dir)["context_epoch"] == epoch
+    r2_out = r2["hookSpecificOutput"]
+    assert "Verified Todo 2 fold receipt" in r2_out["additionalContext"]
+    assert "Verified Todo 1 fold receipt" not in r2_out["additionalContext"]
+    assert [f["todo_id"] for f in r2_out["semanticUnitCompactionHandoff"]["folds"]] == ["todo_2"]
+
+    # Round 3: no new folds -> must emit NOTHING (never re-emit A).
+    r3 = _run_compaction_cycle()
+    assert codex_context._state(ctx_dir)["context_epoch"] == epoch
+    assert r3 == {}
+
+    # Round 4: add Todo 3 (C) -> delivers ONLY C (neither A nor B).
+    state = codex_context._state(ctx_dir)
+    state["semantic_unit_folds"][f"todo_3:turn_3:cqr_3:{epoch}"] = {
+        "operator": "FoldToReceipt",
+        "todo_id": "todo_3",
+        "turn_instance_id": "turn_3",
+        "completion_receipt_id": "cqr_3",
+        "replacement_text": "Verified Todo 3 fold receipt: bounded delivery preserved.",
+    }
+    codex_context._save(ctx_dir, state)
+    r4 = _run_compaction_cycle()
+    assert codex_context._state(ctx_dir)["context_epoch"] == epoch
+    r4_out = r4["hookSpecificOutput"]
+    assert "Verified Todo 3 fold receipt" in r4_out["additionalContext"]
+    assert "Verified Todo 1 fold receipt" not in r4_out["additionalContext"]
+    assert "Verified Todo 2 fold receipt" not in r4_out["additionalContext"]
+    assert [f["todo_id"] for f in r4_out["semanticUnitCompactionHandoff"]["folds"]] == ["todo_3"]
+
+    # Round 5: no new folds again -> emits NOTHING.
+    assert _run_compaction_cycle() == {}
