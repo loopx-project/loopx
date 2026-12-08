@@ -355,7 +355,7 @@ function admitReportSelectionRecovery(params: JsonObject, request: JsonObject, s
       && JSON.stringify(requireJsonObject(observed.response, "probe response").native_loopx) === JSON.stringify(result))
     || journal.schema_version !== "loopx_turn_journal_v0" || !ENVELOPED_SHA256_PATTERN.test(String(journal.turn_key))
     || journal.goal_id !== envelope.goal_id || journal.host_attempt_count !== 1
-    || host.kind !== "codex-app-server" || host.executable !== "built-in"
+    || host.kind !== request.host || host.executable !== "built-in"
     || inspection.schema_version !== "loopx_turn_journal_inspection_v1" || inspection.ok !== true
     || inspection.goal_matches !== true || inspection.owner_matches !== true || inspection.turn_key_matches !== true
     || inspection.journal_consistent !== true
@@ -410,6 +410,27 @@ function admitReportSelectionRecovery(params: JsonObject, request: JsonObject, s
   }
 }
 
+const OAR_MANAGED_AGENT_ENDPOINTS = new Set(["agy-cli"]);
+
+function managedSessionHostForSession(session: JsonObject): "codex-app-server" | "oar" | null {
+  if (
+    session.agent_id === "codex"
+    && session.executor_endpoint_id === "codex"
+    && session.adapter_kind === "codex_app_server"
+  ) {
+    return "codex-app-server";
+  }
+  if (
+    typeof session.agent_id === "string"
+    && OAR_MANAGED_AGENT_ENDPOINTS.has(session.agent_id)
+    && session.executor_endpoint_id === session.agent_id
+    && session.adapter_kind === "oar_runtime"
+  ) {
+    return "oar";
+  }
+  return null;
+}
+
 /** Registration and current Goal lifetime are observed by the host, never by
  * a message or the selected executor/model. This creates no scheduling grant. */
 export function admitManagedSessionIdentity(params: JsonObject): JsonObject {
@@ -429,10 +450,11 @@ export function admitManagedSessionIdentity(params: JsonObject): JsonObject {
   }
   if (params.session != null) {
     const session = requireJsonObject(params.session, "original managed Session");
+    const sessionHost = managedSessionHostForSession(session);
     if (resolveConversationScope(session).kind !== "owner_goal"
         || session.project_context != null || session.steward_context != null
-        || session.session_mode !== "managed_runtime" || session.agent_id !== "codex" || session.executor_endpoint_id !== "codex"
-        || session.adapter_kind !== "codex_app_server" || session.upstream_mode === "goal"
+        || session.session_mode !== "managed_runtime" || sessionHost === null
+        || session.upstream_mode === "goal"
         || session.status === "closed" || session.goal_id !== goal.goal_id
         || (session.goal_instance_id ?? null) !== goal.goal_instance_id
         || session.managed_agent_id !== identity.managed_agent_id
@@ -454,6 +476,10 @@ export function admitManagedSessionTurn(params: JsonObject): JsonObject {
   const actor = requireJsonObject(request.actor, "managed Session actor");
   const turn = params.turn == null ? null : requireJsonObject(params.turn, "current Chat Turn");
   admitManagedSessionIdentity({...params, managed_agent_id: actor.agent_id, workspace_path: goal.workspace_path});
+  const expectedHost = managedSessionHostForSession(session);
+  if (expectedHost === null) {
+    throw new EffectRuntimeRequestError("the original managed Agent Session identity is unavailable");
+  }
   const fields = ["schema_version", "goal_id", "goal_instance_id", "agent_id", "session_id", "workspace_path"];
   if (Object.keys(actor).some(key => !fields.includes(key))
       || actor.schema_version !== "loopx_managed_session_actor_v0"
@@ -473,7 +499,7 @@ export function admitManagedSessionTurn(params: JsonObject): JsonObject {
     ...(reportWork ? ["report_window_id", "report_subscription_revision", "report_quota_recovery", "report_timeout_recovery"] : []),
     ...(scheduledWork ? ["schedule_window_id", "schedule_subscription_revision"] : [])];
   if (Object.keys(request).some(key => !requestFields.includes(key))
-      || request.operation !== "native_turn" || request.host !== "codex-app-server" || !["native_turn", "monitor", "report", "scheduled_task"].includes(String(request.work_kind))
+      || request.operation !== "native_turn" || request.host !== expectedHost || !["native_turn", "monitor", "report", "scheduled_task"].includes(String(request.work_kind))
       || request.validation_command !== null
       || typeof request.turn_instance_id !== "string" || !/^[A-Za-z0-9._:-]{1,160}$/.test(request.turn_instance_id)
       || request.todo_id !== null && (typeof request.todo_id !== "string" || !/^todo_[A-Za-z0-9_-]{1,100}$/.test(request.todo_id))) {
@@ -573,7 +599,7 @@ export function admitManagedSessionTurn(params: JsonObject): JsonObject {
   admitReportSelectionRecovery(params, request, session.session_id);
   admitReportQuotaRecovery(params, request, session);
   admitReportTimeoutRecovery(params, request, session);
-  return {actor, workspace_path: goal.workspace_path, host: "codex-app-server", observation_only: observationOnly};
+  return {actor, workspace_path: goal.workspace_path, host: expectedHost, observation_only: observationOnly};
 }
 
 /** Both original conversation hosts use the native journal's no-model recovery. */
@@ -756,10 +782,11 @@ export function admitStewardManagedTurn(params: JsonObject): JsonObject {
     throw new EffectRuntimeRequestError("the original prepared steward Goal must be active");
   }
   const request = requireJsonObject(params.request, "native steward Turn request");
+  const expectedHost = managedSessionHostForSession(current.session) ?? "codex-app-server";
   const fields = ["operation", "host", "actor", "turn_instance_id", "todo_id", "validation_command", "work_kind",
     "monitor_deadline", "monitor_lease_version", "monitor_restart_recovery", "report_window_id", "report_subscription_revision", "resume_turn_key", "report_quota_recovery", "report_timeout_recovery"];
   if (Object.keys(request).some(key => !fields.includes(key))
-      || request.operation !== "native_turn" || request.host !== "codex-app-server"
+      || request.operation !== "native_turn" || request.host !== expectedHost
       || ![undefined, "native_turn", "monitor", "report"].includes(request.work_kind as string | undefined)
       || JSON.stringify(normalizeStewardManagedActor(request.actor)) !== JSON.stringify(current.actor)
       || typeof request.turn_instance_id !== "string" || !/^[A-Za-z0-9._:-]{1,160}$/.test(request.turn_instance_id)
@@ -916,7 +943,7 @@ export function admitStewardManagedTurn(params: JsonObject): JsonObject {
       refreshScope = Boolean(knownSelfRegistration);
     }
   }
-  return {actor: current.actor, workspace_path: current.workspace, host: "codex-app-server",
+  return {actor: current.actor, workspace_path: current.workspace, host: expectedHost,
     refresh_original_scope: refreshScope, observation_only: observationOnly,
     ...(rebindContext ? {context_rebind_required: true} : {})};
 }
@@ -1748,7 +1775,8 @@ export function canonicalNativeTaskSandboxPolicy(params: JsonObject): JsonObject
   const undeclaredTask = validation.state === "unbound" && validation.reason === "no_declaration"
     && validation.source === null && validation.canonical_done === false
     && Array.isArray(validation.effects) && validation.effects.length === 0;
-  if (!(params.host === "codex-app-server" && actor.schema_version === "loopx_managed_session_actor_v0"
+  const hostSupported = params.host === "codex-app-server" || params.host === "oar";
+  if (!(hostSupported && actor.schema_version === "loopx_managed_session_actor_v0"
     && typeof actor.workspace_path === "string" && actor.workspace_path.length > 0
     && identity.goal_id === actor.goal_id && identity.agent_id === actor.agent_id
     && identity.todo_id === validation.todo_id && preparation.todo_id === validation.todo_id
@@ -1758,6 +1786,38 @@ export function canonicalNativeTaskSandboxPolicy(params: JsonObject): JsonObject
     throw new EffectRuntimeRequestError("native host policy requires the original admitted Task, validation and execution lease");
   }
   const approval = jsonObject(projectTurnBoundary(authority).checkpointed_boundary_authority);
+  if (params.host === "oar") {
+    // OAR Antigravity cannot enforce Codex readOnly/workspaceWrite sandboxes;
+    // require the exact active execution lease and disclose unrestricted_explicit honestly.
+    if (params.oar_runtime_id !== "antigravity") {
+      throw new EffectRuntimeRequestError("native OAR host policy requires antigravity unrestricted_explicit runtime");
+    }
+    const lease = requireJsonObject(params.task_lease, "current original Task write lease");
+    if (lease.schema_version !== "task_lease_v0" || lease.status !== "active"
+        || lease.goal_id !== actor.goal_id || lease.todo_id !== validation.todo_id || lease.owner !== actor.agent_id
+        || !Number.isSafeInteger(lease.version) || Number(lease.version) < 1
+        || !Array.isArray(lease.write_scopes)) {
+      throw new EffectRuntimeRequestError("native Task writes require the same current execution lease");
+    }
+    const paths = actor.workspace_path.startsWith("/") ? posix : win32;
+    if (!paths.isAbsolute(actor.workspace_path)) {
+      throw new EffectRuntimeRequestError("native filesystem policy requires the original absolute workspace");
+    }
+    const workspace = paths.resolve(actor.workspace_path);
+    const hasWorkspaceWriteGrant = approval?.schema_version === "checkpointed_boundary_authority_v0"
+      && Array.isArray(approval.active_write_scope)
+      && approval.active_write_scope.includes("**")
+      && (lease.write_scopes.length === 0 || lease.write_scopes.includes("**"));
+    return {
+      type: "unrestricted_explicit",
+      permissionMode: "unrestricted_explicit",
+      oarRuntimeId: "antigravity",
+      sandboxEnforced: false,
+      readOnlyEnforced: false,
+      workspacePath: workspace,
+      admittedWriteScope: hasWorkspaceWriteGrant ? "workspace_write" : "read_only_advisory",
+    };
+  }
   const readonly = {type: "readOnly", networkAccess: false};
   if (!undeclaredTask && (approval?.schema_version !== "checkpointed_boundary_authority_v0"
       || !Array.isArray(approval.active_write_scope) || approval.active_write_scope.length === 0)) return readonly;

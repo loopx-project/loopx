@@ -51,16 +51,19 @@ def _should_run_guard(
 
 
 def advance_idle_session(service: Any, monitor: Any, actor: dict[str, Any]) -> dict[str, Any] | None:
+    from ...extensions.lark.conversation_interaction import (
+        authorized_continuation_reply_routes,
+    )
+
     agent = actor["agent_id"]
     session = actor["session_id"]
     row = service.store.load_session(session) or {}
-    raw_route = row.get("continuation_reply_route") if isinstance(row, dict) else None
-    reply_route = raw_route if isinstance(raw_route, str) and raw_route else None
+    reply_routes = authorized_continuation_reply_routes(row if isinstance(row, dict) else None)
     guard = _should_run_guard(
         service.controller,
         goal_id=actor["goal_id"],
         agent_id=agent,
-        allowed_reply_routes=(reply_route,) if reply_route else (),
+        allowed_reply_routes=reply_routes,
     )
     if guard.get("should_run") is not True:
         return None
@@ -69,12 +72,13 @@ def advance_idle_session(service: Any, monitor: Any, actor: dict[str, Any]) -> d
         return None
     action = guard.get("effective_action")
     if action == "lark_inbox_reply_due":
-        if reply_route:
+        if reply_routes:
             from ...extensions.lark.managed_inbox_steering import deliver_idle_mention
 
-            delivered = deliver_idle_mention(service, actor, reply_route)
-            if delivered is not None:
-                return delivered
+            for reply_route in reply_routes:
+                delivered = deliver_idle_mention(service, actor, reply_route)
+                if delivered is not None:
+                    return delivered
         # All pending enrolled-route mentions were already delivered once (via live
         # steering or idle enqueue). Re-evaluate without reply preemption so Goal
         # advancement is never deadlocked while the native Turn inbox hook still

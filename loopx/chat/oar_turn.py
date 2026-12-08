@@ -5,7 +5,7 @@ from __future__ import annotations
 import threading
 import uuid
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 
 from ..chat_agent import CodexChatAgentError
 from ..hosts.oar_client import (
@@ -25,6 +25,7 @@ class OarChatTurn:
     def prompt(
         self, client: OarSessionClient, key: str, params: Callable[[], dict[str, object]],
         *, on_event: StreamEventCallback, timeout: float | None,
+        launch_guard: Callable[[], AbstractContextManager[object]] | None = None,
     ) -> dict[str, object]:
         done = threading.Event()
 
@@ -38,7 +39,10 @@ class OarChatTurn:
                 return {**payload, "turn_id": self.id}
 
         try:
-            return client.prompt_stream(prepare, on_event=on_event, timeout=timeout)
+            kwargs: dict[str, object] = {"on_event": on_event, "timeout": timeout}
+            if launch_guard is not None:
+                kwargs["launch_guard"] = launch_guard
+            return client.prompt_stream(prepare, **kwargs)
         finally:
             with self._lock:
                 self._dispatch = None
@@ -70,6 +74,10 @@ class OarChatTurns:
         finally:
             with self._lock:
                 self._current = None
+
+    def current_id(self) -> str | None:
+        with self._lock:
+            return self._current.id if self._current is not None else None
 
     def interrupt(self, turn_id: str | None) -> None:
         with self._lock:

@@ -117,3 +117,40 @@ test("undeclared check absence inherits approved workspace writes while keeping 
   assert.throws(() => canonicalNativeTaskSandboxPolicy({...input, validation,
     task_lease: {...input.task_lease, owner: "another-agent"}}));
 });
+
+test("OAR antigravity native Task policy discloses unrestricted_explicit and never claims Codex sandboxes", () => {
+  const input = {...policyInput(), host: "oar", oar_runtime_id: "antigravity"};
+  const advisory = canonicalNativeTaskSandboxPolicy(input);
+  assert.deepEqual(advisory, {
+    type: "unrestricted_explicit",
+    permissionMode: "unrestricted_explicit",
+    oarRuntimeId: "antigravity",
+    sandboxEnforced: false,
+    readOnlyEnforced: false,
+    workspacePath: "/exercise",
+    admittedWriteScope: "read_only_advisory",
+  });
+  const writableInput = {...policyInput(), host: "oar", oar_runtime_id: "antigravity"};
+  writableInput.authority.goal_boundary = {checkpointed_boundary_authority: {
+    schema_version: "checkpointed_boundary_authority_v0", active_count: 1, active_write_scope: ["**"]}};
+  const writable = canonicalNativeTaskSandboxPolicy(writableInput);
+  assert.deepEqual(writable, {
+    type: "unrestricted_explicit",
+    permissionMode: "unrestricted_explicit",
+    oarRuntimeId: "antigravity",
+    sandboxEnforced: false,
+    readOnlyEnforced: false,
+    workspacePath: "/exercise",
+    admittedWriteScope: "workspace_write",
+  });
+  for (const invalid of [
+    {...policyInput(), host: "oar"},
+    {...policyInput(), host: "oar", oar_runtime_id: "kimi"},
+    {...policyInput(), host: "oar", oar_runtime_id: "grok"},
+    {...input, task_lease: {...input.task_lease, status: "released"}},
+    {...input, task_lease: {...input.task_lease, owner: "other"}},
+    {...input, actor: {...input.actor, workspace_path: "relative/path"}},
+  ]) {
+    assert.throws(() => canonicalNativeTaskSandboxPolicy(invalid));
+  }
+});

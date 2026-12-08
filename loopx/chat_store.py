@@ -534,7 +534,8 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
                 "manager_executor_allocation", "agent_model_id", "agent_reasoning_effort", "agent_service_tier",
                 "requested_agent_model_id", "requested_agent_reasoning_effort", "goal_id",
                 "agent_id", "executor_endpoint_id", "adapter_kind", "manager_quota_block",
-                "answer_review", "parked_native_working", "native_working_checkpoint", "continue_goal", "continuation_reply_route",
+                "answer_review", "parked_native_working", "native_working_checkpoint", "continue_goal",
+                "continuation_reply_route", "continuation_reply_routes",
             }
             unknown = set(changes) - allowed
             if unknown:

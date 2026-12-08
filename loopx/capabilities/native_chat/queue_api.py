@@ -23,7 +23,12 @@ class ChatQueueRequestMixin:
         try:
             if execute:
                 body = self._read_json()
-                if set(body) in ({"agent_id", "continue_goal"}, {"agent_id", "continue_goal", "reply_route"}):
+                if set(body) in (
+                    {"agent_id", "continue_goal"},
+                    {"agent_id", "continue_goal", "reply_route"},
+                    {"agent_id", "continue_goal", "reply_routes"},
+                    {"agent_id", "continue_goal", "reply_route", "reply_routes"},
+                ):
                     return self._send_json(service.configure_continuation(session_id, **body))
                 if set(body) - {"agent_id", "operation_id", "todo_id"}:
                     raise ValueError("unsupported managed Turn arguments")
