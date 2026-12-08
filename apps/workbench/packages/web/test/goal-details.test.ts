@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import * as React from 'react';
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import { GoalDetails } from '../src/components/GoalDetails';
+import { GoalDetailPanel } from '../src/components/GoalDetailPanel';
 import { LoopxGoalGroup } from '../src/components/LoopxGoalGroup';
 import { StewardOverview } from '../src/components/StewardOverview';
 import type { LoopxGoal } from '../src/loopx/status';
@@ -67,17 +68,41 @@ test('a section a link named opens on arrival and reads only that section', asyn
   } finally { await act(async () => renderer?.unmount()); globalThis.fetch = saved; }
 });
 
-test('Open Goal expands in place and switching conversations resets the Goal disclosures', async () => {
+test('Open Goal delegates to the right sidebar instead of expanding inline inside LoopxGoalGroup', async () => {
   let renderer: ReactTestRenderer | undefined;
-  const p = { token: undefined, thread, goal, onChanged() {}, onBrowseFiles() {} };
+  let opened = 0;
+  const p = { token: undefined, thread, goal, onChanged() {}, detailOpen: false, onOpenDetail() { opened += 1; } };
   try {
     await act(async () => { renderer = create(React.createElement(LoopxGoalGroup, p)); });
     assert.equal(renderer!.root.findAllByProps({ 'data-goal-detail': 'g' }).length, 0);
-    await act(async () => renderer!.root.findByProps({ className: 'overview-more loopx-group-open' }).props.onClick());
+    const btn = renderer!.root.findByProps({ 'data-testid': 'goal-overview-expand' });
+    assert.equal(btn.props['aria-expanded'], false);
+    await act(async () => btn.props.onClick());
+    assert.equal(opened, 1);
+    assert.equal(renderer!.root.findAllByProps({ 'data-goal-detail': 'g' }).length, 0, 'GoalDetails never renders inline in the overview dock');
+    await act(async () => renderer!.update(React.createElement(LoopxGoalGroup, { ...p, detailOpen: true })));
+    assert.equal(renderer!.root.findByProps({ 'data-testid': 'goal-overview-expand' }).props['aria-expanded'], true);
+    await act(async () => renderer!.unmount());
+
+    // GoalDetailPanel mounts GoalDetails lazily inside the docked right sidebar.
+    await act(async () => {
+      renderer = create(React.createElement(GoalDetailPanel, {
+        token: undefined,
+        goalId: 'g',
+        title: goal.title,
+        goal,
+        threads: [thread],
+        docked: true,
+        onClose() {},
+        onBrowseFiles() {},
+        onChanged() {},
+      }));
+    });
     assert.equal(renderer!.root.findAllByProps({ 'data-goal-detail': 'g' }).length, 1);
-    assert.equal(renderer!.root.findByProps({ className: 'overview-more loopx-group-open' }).props['aria-expanded'], true);
-    await act(async () => renderer!.update(React.createElement(LoopxGoalGroup, { ...p, thread: { ...thread, id: 'next' } })));
-    assert.equal(renderer!.root.findAllByProps({ 'data-goal-detail': 'g' }).length, 0);
+    assert.deepEqual(
+      renderer!.root.findAllByProps({ className: 'goal-detail-toggle' }).map(button => button.props['aria-expanded']),
+      [false, false, false, false, false, false, false, false],
+    );
   } finally { await act(async () => renderer?.unmount()); }
 });
 
