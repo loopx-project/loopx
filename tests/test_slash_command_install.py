@@ -1446,8 +1446,10 @@ def test_default_all_surfaces_install_antigravity_skills_into_default_config_hom
     assert user_skill.read_text(encoding="utf-8") == "# Custom user loopx skill\n"
 
 
+@pytest.mark.parametrize("cli_bin", ["loopx", "/opt/loopx/bin/loopx-isolated"])
 def test_antigravity_workflow_skills_and_default_slash_commands_stay_in_parity(
     tmp_path: Path,
+    cli_bin: str,
 ) -> None:
     from loopx.skill_install_readback import (
         ARK_MANAGED_AGENT_REQUIRED_SKILL_IDS,
@@ -1461,6 +1463,7 @@ def test_antigravity_workflow_skills_and_default_slash_commands_stay_in_parity(
         execute=True,
         host_surface="antigravity-app",
         agy_home=str(agy_first),
+        cli_bin=cli_bin,
     )
     assert wf_first["ok"] is True
     sc_after_wf = install_slash_commands(
@@ -1489,6 +1492,16 @@ def test_antigravity_workflow_skills_and_default_slash_commands_stay_in_parity(
         host_surface="antigravity-app",
     )
     assert facades_1["loopx"]["readback_status"] == "ready"
+    assert facades_1["loopx"]["cli_bin"] == cli_bin
+    assert facades_1["loopx-global-summary"]["cli_bin"] == cli_bin
+    removal = install_slash_commands(
+        execute=True, uninstall=True, surfaces=["antigravity-app"], agy_home=str(agy_first),
+    )
+    assert removal["ok"] is True
+    assert not (agy_first / "skills" / "loopx-global-summary" / "SKILL.md").exists()
+    assert inspect_skill_install_readback(
+        skills_dir=agy_first / "skills", required_skill_ids=ARK_MANAGED_AGENT_REQUIRED_SKILL_IDS,
+    )["integrity_ok"] is True
 
     # Order 2: default slash-commands first, then workflow-skills.
     agy_second = tmp_path / "agy-sc-first"
@@ -1498,6 +1511,7 @@ def test_antigravity_workflow_skills_and_default_slash_commands_stay_in_parity(
         claude_home=str(tmp_path / "claude2"),
         opencode_home=str(tmp_path / "opencode2"),
         agy_home=str(agy_second),
+        cli_bin=cli_bin,
     )
     assert sc_first["ok"] is True
     wf_after_sc = workflow_skill_install(
@@ -1513,3 +1527,11 @@ def test_antigravity_workflow_skills_and_default_slash_commands_stay_in_parity(
         host_surface="antigravity-app",
     )
     assert facades_2["loopx"]["readback_status"] == "ready"
+    assert facades_2["loopx"]["cli_bin"] == cli_bin
+    explicit_reset = workflow_skill_install(
+        execute=True, host_surface="antigravity-app", agy_home=str(agy_second), cli_bin="loopx",
+    )
+    assert explicit_reset["after"]["integrity_ok"] is True
+    assert slash_command_install.inspect_skill_facades(
+        agy_second / "skills", host_surface="antigravity-app",
+    )["loopx"]["cli_bin"] == "loopx"

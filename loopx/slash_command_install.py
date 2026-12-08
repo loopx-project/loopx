@@ -455,6 +455,29 @@ def inspect_skill_facades(
     return summaries
 
 
+def agy_entry_cli_bin(skills_dir: Path) -> str | None:
+    """Read the configured executable from the managed Antigravity entry."""
+    path = skills_dir / "loopx" / "SKILL.md"
+    try:
+        with path.open("rb") as handle:
+            content = handle.read(_MAX_SKILL_FACADE_READ_BYTES + 1)
+        if len(content) > _MAX_SKILL_FACADE_READ_BYTES:
+            return None
+        text = content.decode("utf-8")
+    except (OSError, UnicodeError):
+        return None
+    # Both generations emit these invocations with the same executable. The
+    # exact host name on the legacy start command and other prose can differ.
+    if not any(
+        _managed_marker(command="/loopx", surface=surface) in text
+        for surface in ("claude-skills", "codex-skills")
+    ):
+        return None
+    start = re.search(r"`([^`\r\n]+) start-goal --guided --project \. --slash-command-arguments=", text)
+    bind = re.search(r"`([^`\r\n]+) bind-agent-thread --goal-id <goal-id>", text)
+    return start[1] if start and bind and start[1] == bind[1] else None
+
+
 def materialize_loopx_entry_skill(
     *,
     skills_dir: Path,
@@ -856,11 +879,6 @@ def install_slash_commands(
     pi_user_home: str | None = None,
 ) -> dict[str, object]:
     facade_specs = _command_prompt_specs(cli_bin=cli_bin, include_legacy_aliases=True)
-    agy_facade_specs = _command_prompt_specs(
-        cli_bin=cli_bin,
-        include_legacy_aliases=True,
-        host_surface="antigravity-app",
-    )
     canonical_specs = [spec for spec in facade_specs if "alias_for" not in spec]
     legacy_alias_specs = [spec for spec in facade_specs if "alias_for" in spec]
     specs = facade_specs if include_legacy_aliases else canonical_specs
@@ -944,14 +962,11 @@ def install_slash_commands(
         )
 
     if "agy" in effective_surfaces:
-        # Antigravity CLI discovers global skills from the fixed
-        # ~/.gemini/antigravity-cli/skills root using the documented flat
-        # layout (one <name>.md per skill). When --agy-home is not explicitly
-        # overriding the root, also populate Antigravity 2.0's directory-based
-        # ~/.gemini/config/skills/<name>/SKILL.md root so both Antigravity App
-        # and legacy CLI work out of the box.
+        # The legacy CLI uses flat skills under ~/.gemini/antigravity-cli.
         _install_skill_facade(
-            specs=agy_facade_specs,
+            specs=_command_prompt_specs(
+                cli_bin=cli_bin, include_legacy_aliases=True, host_surface="antigravity-app",
+            ),
             installed=installed,
             skills_dir=agy_root / "skills",
             surface="agy",
@@ -961,30 +976,26 @@ def install_slash_commands(
             uninstall=uninstall,
             flat=True,
         )
-        if agy_home is None and "antigravity-app" not in effective_surfaces:
-            _install_skill_facade(
-                specs=agy_facade_specs,
-                installed=installed,
-                skills_dir=agy_config_root / "skills",
-                surface="antigravity-app",
-                host_surfaces=["antigravity-app", "agy"],
-                mechanism="antigravity_app_skills",
-                execute=execute,
-                uninstall=uninstall,
-                invoke_prefix="/",
-            )
 
-    if "antigravity-app" in effective_surfaces:
+    if "antigravity-app" in effective_surfaces or ("agy" in effective_surfaces and agy_home is None):
+        from .skill_install_readback import workflow_install_owns_entry
+
+        skills_dir = agy_config_root / "skills"
+        workflow_owned_entry = workflow_install_owns_entry(skills_dir)
+        app_cli_bin = agy_entry_cli_bin(skills_dir) if workflow_owned_entry or cli_bin == "loopx" else None
         _install_skill_facade(
-            specs=agy_facade_specs,
+            specs=_command_prompt_specs(
+                cli_bin=app_cli_bin or cli_bin, include_legacy_aliases=True, host_surface="antigravity-app",
+            ),
             installed=installed,
-            skills_dir=agy_config_root / "skills",
+            skills_dir=skills_dir,
             surface="antigravity-app",
             host_surfaces=["antigravity-app", "agy"],
             mechanism="antigravity_app_skills",
             execute=execute,
             uninstall=uninstall,
             invoke_prefix="/",
+            workflow_owned_entry=workflow_owned_entry,
         )
 
     agy_selected = "antigravity-app" in effective_surfaces or "agy" in effective_surfaces

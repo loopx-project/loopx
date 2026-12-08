@@ -164,6 +164,7 @@ def install_skill_facade(
     uninstall: bool,
     invoke_prefix: str = "",
     flat: bool = False,
+    workflow_owned_entry: bool = False,
 ) -> None:
     """Install canonical skills and retire catalog aliases in every layout."""
     for spec in specs:
@@ -185,6 +186,21 @@ def install_skill_facade(
                     "invoke_as": [],
                     "replacement_command": spec["alias_for"],
                 })
+            continue
+        if workflow_owned_entry and spec["name"] == "loopx" and path.is_file():
+            status = (
+                "unchanged" if not uninstall and path.read_text(encoding="utf-8") == skill_facade_content(spec)
+                else "preserved_existing_loopx_skill"
+            )
+            installed.append({
+                "surface": surface,
+                "host_surfaces": list(host_surfaces),
+                "mechanism": mechanism,
+                "command": spec["command"],
+                "path": str(path),
+                "status": status,
+                "invoke_as": [f"{invoke_prefix}loopx"],
+            })
             continue
         if uninstall:
             installed.append(

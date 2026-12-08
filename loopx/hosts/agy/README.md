@@ -42,6 +42,13 @@ one `<name>.md` file per skill. LoopX reaches an `agy` session through the
 generated `/loopx` skill facade, and the activation binds the objective with
 the native `/goal <task_body>` command.
 
+An existing managed Antigravity entry keeps its configured executable on a
+default workflow refresh. To change it, run
+`loopx workflow-skills --install --host-surface antigravity-app --cli-bin <command>`
+and refresh the slash commands. If workflow-skills owns the entry, removing the
+slash commands leaves that entry in place. Use `workflow-skills --uninstall`
+with the same host surface to remove the managed workflow installation.
+
 Two honest limits, stated in the activation packet:
 
 - **Quota pacing is advisory.** LoopX installs no AGY hook that intercepts

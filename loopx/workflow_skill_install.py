@@ -28,7 +28,7 @@ from .skill_install_readback import (
     retire_duplicate_managed_skills,
     write_skill_install_readback,
 )
-from .slash_command_install import materialize_loopx_entry_skill
+from .slash_command_install import agy_entry_cli_bin, materialize_loopx_entry_skill
 from .workflow_skills.ego_delivery import reconcile_ego_browser_skill
 
 
@@ -287,7 +287,7 @@ def workflow_skill_install(
     skills_dir: Path | None = None,
     execute: bool = False,
     uninstall: bool = False,
-    cli_bin: str = "loopx",
+    cli_bin: str | None = None,
     host_surface: str | None = None,
     agy_home: str | None = None,
 ) -> dict[str, Any]:
@@ -360,10 +360,13 @@ def workflow_skill_install(
             "reason": source["reason"],
         }
 
+    reuse_agy_entry = cli_bin is None and host_surface in {"agy", "antigravity-app"}
+    prior_cli_bin = agy_entry_cli_bin(target_root) if reuse_agy_entry else None
+    effective_cli_bin = cli_bin or prior_cli_bin or "loopx"
     entry_preview = materialize_loopx_entry_skill(
         skills_dir=target_root,
         execute=False,
-        cli_bin=cli_bin,
+        cli_bin=effective_cli_bin,
         host_surface=host_surface,
     )
     ego_preview = reconcile_ego_browser_skill(skills_dir=target_root)
@@ -424,6 +427,8 @@ def workflow_skill_install(
 
     installed: dict[str, str] = {}
     with _exclusive_install_lock(target_root):
+        if reuse_agy_entry:
+            effective_cli_bin = agy_entry_cli_bin(target_root) or "loopx"
         for skill_id in PACKAGED_HOST_SKILL_IDS:
             installed[skill_id] = _install_one_skill(
                 Path(source["skills_root"]) / skill_id,
@@ -432,7 +437,7 @@ def workflow_skill_install(
         entry = materialize_loopx_entry_skill(
             skills_dir=target_root,
             execute=True,
-            cli_bin=cli_bin,
+            cli_bin=effective_cli_bin,
             host_surface=host_surface,
         )
         if entry["status"] not in MANAGED_ENTRY_STATUSES:

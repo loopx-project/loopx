@@ -132,6 +132,16 @@ def _read_target_skill_manifest(manifest_path: Path) -> tuple[object, object]:
     return manifest, items
 
 
+def workflow_install_owns_entry(skills_dir: Path) -> bool:
+    manifest, items = _read_target_skill_manifest(skills_dir / SKILL_INSTALL_READBACK_FILENAME)
+    return (
+        isinstance(manifest, dict)
+        and manifest.get("owner") in SKILL_INSTALL_OWNERS
+        and isinstance(items, dict)
+        and "loopx" in items
+    )
+
+
 def retire_duplicate_managed_skills(
     skills_dir: Path,
     *,
