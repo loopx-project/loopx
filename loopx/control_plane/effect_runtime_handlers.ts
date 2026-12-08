@@ -918,6 +918,8 @@ export function createEffectRuntimeHandlers(
     ["explore.evolutionary_population.evaluate", lazyHandler(() => import("./capabilities/evolutionary_search.ts"), ({evaluateEvolutionaryPopulation}) => evaluateEvolutionaryPopulation)],
     ["explore.trajectory_plateau.evaluate", lazyHandler(() => import("./capabilities/trajectory_plateau.ts"), ({evaluateTrajectoryPlateau}) => evaluateTrajectoryPlateau)],
     ["explore.checkpoint_ratchet.evaluate", lazyHandler(() => import("./capabilities/checkpoint_ratchet.ts"), ({evaluateCheckpointRatchetDecision}) => evaluateCheckpointRatchetDecision)],
+    ["turn_driver.execution_config.resolve", lazyHandler(() => import("./turn_driver/turn_execution_config.ts"), ({resolveTurnExecutionConfig}) => resolveTurnExecutionConfig)],
+    ["turn_driver.research_mode.project_context", lazyHandler(() => import("./turn_driver/turn_execution_config.ts"), ({projectResearchModeContextSlot}) => projectResearchModeContextSlot)],
     ["methodology.operators.catalog", lazyHandler(() => import("./capabilities/stage_methodology_operator.ts"), ({listStageMethodologyOperators}) => listStageMethodologyOperators)],
     ["methodology.operator.verify_output", lazyHandler(() => import("./capabilities/stage_methodology_operator.ts"), ({verifyMethodologyOperatorOutputHandler}) => verifyMethodologyOperatorOutputHandler)],
   ["work_item.replan_history.project", lazyHandler(() => import("./work_items/replan_history_settlement.ts"), ({projectSettledReplanHistory}) => projectSettledReplanHistory)],
