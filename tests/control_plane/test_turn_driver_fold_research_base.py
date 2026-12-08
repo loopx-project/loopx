@@ -543,3 +543,121 @@ def test_research_mode_skips_non_matching_result_kind_and_handles_restore_confli
 def test_resolve_turn_execution_config_rejects_invalid_fold_mode(bad_mode: str) -> None:
     with pytest.raises(ValueError, match="fold_mode"):
         resolve_turn_execution_config_for_goal(cli_fold_mode=bad_mode)
+
+
+def test_research_mode_checkpoint_id_preserves_full_turn_digest_to_git_ref_boundary(
+    tmp_path: Path,
+) -> None:
+    """Distinct sha256 turns sharing a long prefix must not alias checkpoints or replace the incumbent."""
+    from loopx.capabilities.explore.checkpoint_ratchet import (
+        _load_ratchet_store,
+        _sanitize_ref_segment,
+    )
+
+    repo = tmp_path / "workspace"
+    _init_git_workspace(repo)
+    runtime_root = tmp_path / "runtime"
+    registry_path = repo / ".loopx" / "registry.json"
+    _write_registry(registry_path, repo)
+
+    probe_counter = tmp_path / "probe_count.txt"
+    eval_cmd = _write_probe_script(tmp_path / "probe.py", probe_counter)
+    # Turn 1 scores 20, Turn 2 scores 10 (both pass verification).
+    turn_key_1 = "sha256:" + "abcde" + ("0" * 58) + "1"
+    turn_key_2 = "sha256:" + "abcde" + ("0" * 58) + "2"
+
+    rm_cfg = resolve_turn_execution_config_for_goal(
+        cli_research_mode_json={
+            "enabled": True,
+            "node_id": "node:prefix-collision",
+            "authoritative": _VALID_PROFILE,
+            "eval_cmd": eval_cmd,
+            "fork_on_incumbent_regression": False,
+        },
+        registry_path=registry_path,
+        goal_id="demo-goal",
+    )["research_mode"]
+
+    reg = research_mode_settlement_registration(
+        {},
+        runtime_root=runtime_root,
+        goal_id="demo-goal",
+        agent_id="antigravity",
+        project=repo,
+        research_mode_config=rm_cfg,
+    )
+    assert reg is not None
+
+    (repo / "src" / "solver.py").write_text("SCORE = 20.0\n", encoding="utf-8")
+    r1 = reg.callback(
+        {
+            "transaction": {"turn_key": turn_key_1},
+            "route": {"selected_todo": {"todo_id": "todo_2513283b01b9043f32e8eba0"}},
+            "session": {"cwd": str(repo)},
+        },
+        {"result_kind": "validated_completion", "summary": "score 20 candidate"},
+        {"writeback": {"ok": True}, "quota_spend": {"ok": True}},
+    )
+    assert r1["ok"] is True
+    assert r1["incumbent_checkpoint_id"] == r1["checkpoint_id"]
+
+    # Second distinct turn for the exact same Todo whose sha256 shares the first 63 hex digits.
+    (repo / "src" / "solver.py").write_text("SCORE = 10.0\n", encoding="utf-8")
+    r2 = reg.callback(
+        {
+            "transaction": {"turn_key": turn_key_2},
+            "route": {"selected_todo": {"todo_id": "todo_2513283b01b9043f32e8eba0"}},
+            "session": {"cwd": str(repo)},
+        },
+        {"result_kind": "validated_completion", "summary": "score 10 candidate"},
+        {"writeback": {"ok": True}, "quota_spend": {"ok": True}},
+    )
+    assert r2["ok"] is True
+
+    cp1 = str(r1["checkpoint_id"])
+    cp2 = str(r2["checkpoint_id"])
+    assert cp1 != cp2
+    assert len(cp1) <= 80 and _sanitize_ref_segment(cp1) == cp1
+    assert len(cp2) <= 80 and _sanitize_ref_segment(cp2) == cp2
+    # Higher-scoring Turn 1 remains the incumbent (score 20), not replaced by Turn 2 (score 10).
+    assert r2["incumbent_checkpoint_id"] == cp1
+
+    store = _load_ratchet_store(runtime_root, "demo-goal")
+    node_state = store["nodes"]["node:prefix-collision"]
+    cp_by_id = {row["checkpoint_id"]: row for row in node_state["checkpoints"]}
+    assert {cp1, cp2}.issubset(cp_by_id)
+    assert node_state["latest_decision"]["incumbent_checkpoint_id"] == cp1
+    assert cp_by_id[cp1]["authoritative_value"] == 20.0
+    assert cp_by_id[cp2]["authoritative_value"] == 10.0
+
+    # Both distinct Git refs exist and are pinned without aliasing.
+    ref1 = subprocess.run(
+        ["git", "rev-parse", "--verify", f"refs/loopx/checkpoints/demo-goal/{cp1}"],
+        cwd=str(repo),
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    ref2 = subprocess.run(
+        ["git", "rev-parse", "--verify", f"refs/loopx/checkpoints/demo-goal/{cp2}"],
+        cwd=str(repo),
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    assert ref1 != ref2
+
+    # Replaying Turn 1 is idempotent and returns the identical checkpoint_id without rerunning the probe.
+    calls_before = int(probe_counter.read_text(encoding="utf-8").strip())
+    r1_replay = reg.callback(
+        {
+            "transaction": {"turn_key": turn_key_1},
+            "route": {"selected_todo": {"todo_id": "todo_2513283b01b9043f32e8eba0"}},
+            "session": {"cwd": str(repo)},
+        },
+        {"result_kind": "validated_completion", "summary": "score 20 candidate"},
+        {"writeback": {"ok": True}, "quota_spend": {"ok": True}},
+    )
+    assert r1_replay["replayed"] is True
+    assert r1_replay["checkpoint_id"] == cp1
+    assert int(probe_counter.read_text(encoding="utf-8").strip()) == calls_before
