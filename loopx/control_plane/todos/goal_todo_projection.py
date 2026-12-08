@@ -502,7 +502,7 @@ def legacy_lineage_facts(items: Any) -> tuple[list[dict[str, Any]], list[dict[st
 def prepare_todo_source_text(goal: dict[str, Any] | None, state_text: str, state_path: Path, *, todo_id: str | None = None, retained: bool = False) -> dict[str, Any]:
     from .active_state_todo_parser import parse_todo_source
     from .todo_summary import _structured_resume_source_items
-    from .standing_decision import standing_decision_source_items
+    from .active_state_todo_parser import standing_decision_source_items
     from .active_state_editing import TODO_SECTION_HEADINGS
     from .contract import normalize_todo_id
 

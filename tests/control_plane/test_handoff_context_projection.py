@@ -43,7 +43,7 @@ def test_summary_and_index_use_batches_without_mutating_the_source(monkeypatch, 
 
 def test_planning_source_context_is_one_batch(monkeypatch):
     from loopx.control_plane import effect_runtime
-    from loopx.control_plane.work_items.planning_inventory import compact_planning_candidates
+    from loopx.control_plane.work_items.action_portfolio import compact_planning_candidates
     calls, original = [], effect_runtime.effect_runtime_result
 
     def track(method, request, **kwargs):

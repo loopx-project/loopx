@@ -310,7 +310,7 @@ def test_catalog_contains_only_fresh_lifecycle_action(
     activation_state: str,
     expected_action: str,
 ) -> None:
-    from loopx.control_plane.goals.operator_actions import build_goal_action_catalog
+    from loopx.cli_commands.goal_actions import build_goal_action_catalog
 
     _project, registry_path = _write_registry(tmp_path, activation_state=activation_state)
 
@@ -336,7 +336,7 @@ def test_catalog_contains_only_fresh_lifecycle_action(
 def test_global_projection_observes_fresh_then_recreated_source_in_one_runtime(
     tmp_path: Path,
 ) -> None:
-    from loopx.control_plane.goals.operator_actions import build_goal_action_catalog
+    from loopx.cli_commands.goal_actions import build_goal_action_catalog
 
     _project, source_registry = _write_registry(
         tmp_path,
@@ -422,7 +422,7 @@ def test_orphaned_global_projection_preserves_authoritative_source_status(
     expected_kind: str,
     expected_issues: list[dict[str, str]] | None,
 ) -> None:
-    from loopx.control_plane.goals.operator_actions import build_goal_action_catalog
+    from loopx.cli_commands.goal_actions import build_goal_action_catalog
 
     _source, global_registry = _write_orphaned_global_registry(
         tmp_path,
@@ -450,7 +450,7 @@ def test_goal_binding_observation_preserves_registry_bytes(
     tmp_path: Path,
     strict_envelope: bool,
 ) -> None:
-    from loopx.control_plane.goals.operator_actions import build_goal_action_catalog
+    from loopx.cli_commands.goal_actions import build_goal_action_catalog
 
     _project, registry_path = _write_registry(
         tmp_path,
@@ -474,7 +474,7 @@ def test_goal_binding_observation_preserves_registry_bytes(
 
 
 def test_goal_binding_observation_does_not_change_markdown() -> None:
-    from loopx.control_plane.goals.operator_actions import (
+    from loopx.cli_commands.goal_actions import (
         render_goal_action_catalog_markdown,
     )
 

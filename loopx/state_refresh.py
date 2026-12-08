@@ -23,7 +23,7 @@ from .control_plane.quota.codex_session_usage import (
     book_codex_session_usage as book_codex_session_usage,
 )
 from .control_plane.quota.execution_preparation import guard_first_writeback_execution
-from .control_plane.quota.refresh_external_delivery import (
+from .refresh_state.admission import (
     finish_external_delivery_refresh,
     persist_external_delivery_pause,
 )

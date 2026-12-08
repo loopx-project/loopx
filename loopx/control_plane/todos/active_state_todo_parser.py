@@ -6,7 +6,12 @@ from typing import Any
 from ...materials import extract_review_materials
 from ...orchestration import compact_orchestration_policy
 from .contract import (
+    normalize_todo_blocks_agent,
+    normalize_todo_decision_outcome,
+    normalize_todo_decision_scope,
+    normalize_todo_global_gate,
     normalize_todo_id,
+    normalize_todo_status,
     TODO_TASK_PATTERN,
 )
 from .machine_region import find_todo_source_regions, visible_markdown_lines
@@ -110,7 +115,6 @@ def parse_active_state_todos(
     )
     items, archive_items, source_sections = parse_todo_source(state_text, goal=goal, state_path=state_path)
     from .goal_todo_projection import source_todo_fields
-    from .standing_decision import standing_decision_source_items
 
     lineage = [*items["user"], *items["agent"],
         *[item for item in archive_items if normalize_todo_id(item.get("todo_id"))]]
@@ -126,3 +130,67 @@ def parse_active_state_todos(
         include_task_orchestration_authority=include_task_orchestration_authority,
         vision_runs=(goal or {}).get("latest_runs"))
     return result
+
+
+def standing_decision_source_items(user_items: Any, *, canonical_records: bool = False) -> list[dict[str, Any]]:
+    """Decode source metadata for the composed typed Todo read projection."""
+    items = []
+    for item in user_items or []:
+        if not isinstance(item, dict):
+            continue
+        if canonical_records:
+            items.append(
+                {
+                    key: item.get(key)
+                    for key in (
+                        "schema_version",
+                        "todo_id",
+                        "role",
+                        "status",
+                        "task_class",
+                        "index",
+                        "source_section",
+                        "completed_at",
+                        "updated_at",
+                        "decision_scope",
+                        "decision_outcome",
+                        "global_gate",
+                        "blocks_agent",
+                        "unblocks_todo_id",
+                    )
+                }
+            )
+            continue
+        items.append(
+            {
+                **{
+                    key: item.get(key)
+                    for key in (
+                        "schema_version",
+                        "index",
+                        "source_section",
+                        "task_class",
+                        "completed_at",
+                        "updated_at",
+                    )
+                },
+                "todo_id": normalize_todo_id(item.get("todo_id")),
+                "role": item.get("role") or "user",
+                "status": normalize_todo_status(
+                    item.get("status") or ("done" if item.get("done") else "open")
+                ),
+                "decision_scope": normalize_todo_decision_scope(
+                    item.get("decision_scope")
+                ),
+                "decision_outcome": normalize_todo_decision_outcome(
+                    item.get("decision_outcome")
+                ),
+                "global_gate": bool(
+                    normalize_todo_global_gate(item.get("global_gate"))
+                ),
+                "blocks_agent": normalize_todo_blocks_agent(item.get("blocks_agent")),
+                # Even a malformed exact link is not an unlinked broad decision.
+                "unblocks_todo_id": item.get("unblocks_todo_id"),
+            }
+        )
+    return items

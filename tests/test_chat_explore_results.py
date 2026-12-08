@@ -256,7 +256,7 @@ def test_populated_history_preserves_pages_and_original_comparisons(tmp_path, mo
     from tests.control_plane.canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime
     from loopx.control_plane import effect_runtime
     from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
-    from loopx.control_plane.work_items import yardstick_decision as transport
+    from loopx.capabilities.explore import measurements as transport
 
     fixture_path = Path(__file__).resolve().parents[1] / "apps/presentation/dashboard/smoke/research-verification-fixture.py"
     fixture = run_path(str(fixture_path))
@@ -350,7 +350,7 @@ def test_server_source_snapshot_keeps_legacy_capture_wire_shape(tmp_path, provid
         node_id=receipt["explore_result_delivery"]["node_id"], finding_id="finding-presentation-2",
         title="Another captured declaration", evidence_refs=attachment()["evidence_refs"], work_yardstick=capture))
     original = log.read_bytes()
-    import loopx.control_plane.work_items.yardstick_decision as transport
+    import loopx.capabilities.explore.measurements as transport
     invoke, batches = transport.effect_runtime_projection_result, []
     def observe(operation, params):
         if operation == "work_item.yardstick.presentation":

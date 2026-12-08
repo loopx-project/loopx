@@ -12,7 +12,7 @@ from loopx.control_plane.todos.decision_scope import (
     build_required_decision_scope_repair_hint,
     standing_decision_authority_for_agent,
 )
-from loopx.control_plane.todos.standing_decision import standing_decision_source_items
+from loopx.control_plane.todos.active_state_todo_parser import standing_decision_source_items
 from loopx.quota import build_quota_should_run
 
 AGENT_ID = "codex-quality-qualification"

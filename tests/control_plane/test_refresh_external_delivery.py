@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import pytest
 
 from loopx import cli
-from loopx.control_plane.quota import refresh_external_delivery as bridge
+from loopx.refresh_state import admission as bridge
 from loopx.control_plane.quota.settlement import SettlementIdentity
 from loopx.state_refresh import refresh_state_run
 from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime

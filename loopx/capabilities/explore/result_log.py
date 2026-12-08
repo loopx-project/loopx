@@ -353,7 +353,7 @@ def build_explore_finding_event(
         event["measurements"] = measured
     yardstick: dict[str, object] | None = None
     if work_yardstick is not None:
-        from ...control_plane.work_items.yardstick_decision import normalize_work_yardstick_capture
+        from .measurements import normalize_work_yardstick_capture
 
         yardstick = normalize_work_yardstick_capture(
             work_yardstick, goal_id=safe_goal_id, agent_id=str(agent_id or ""),
@@ -737,7 +737,7 @@ def explore_history_rows(events: Sequence[PayloadView], *, goal_id: str | None =
         "edge_type", "agent_id", "run_id", "evidence_refs", "supersedes", "confidence",
         "execution_observation", "measurements", "work_yardstick", "work_binding",
     )
-    from ...control_plane.work_items.yardstick_decision import project_work_yardstick_presentations
+    from .measurements import project_work_yardstick_presentations
 
     rows: list[Payload] = [{key: event[key] for key in fields if key in event} for event in events]
     projected = project_work_yardstick_presentations(

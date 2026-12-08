@@ -300,7 +300,7 @@ def test_explore_results_api_skips_double_validation_matches_goal_and_returns_40
         "build_explore_result_projection",
         lambda events, goal_id, finding_limit: {"nodes": [], "findings": []},
     )
-    import loopx.control_plane.work_items.yardstick_decision as ydec
+    import loopx.capabilities.explore.measurements as ydec
 
     monkeypatch.setattr(ydec, "project_work_yardstick_presentations", lambda rows, goal_id: [])
 

@@ -25,7 +25,7 @@ from loopx.control_plane.todos.decision_scope import (  # noqa: E402
     build_required_decision_scope_consistency,
     standing_decision_authority_for_agent,
 )
-from loopx.control_plane.todos.standing_decision import (  # noqa: E402
+from loopx.control_plane.todos.active_state_todo_parser import (  # noqa: E402
     standing_decision_source_items,
 )
 from loopx.quota import build_quota_should_run  # noqa: E402

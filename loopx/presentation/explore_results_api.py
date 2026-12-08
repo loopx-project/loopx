@@ -40,7 +40,7 @@ def _result_rows(runtime_root, goal_id, registry_path):
 
 def _finding_rows(events, todos, *, goal_id, validated: bool = False):
     """Same Explore projection and task associations for every physical source."""
-    from ..control_plane.work_items.yardstick_decision import project_work_yardstick_presentations
+    from ..capabilities.explore.measurements import project_work_yardstick_presentations
     if not validated:
         events = [validate_explore_result_event(event, expected_goal_id=goal_id) for event in events]
     projection = build_explore_result_projection(

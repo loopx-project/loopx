@@ -160,7 +160,7 @@ def test_m1_observation_claims_are_bounded_to_the_selected_lifecycle() -> None:
                 "optional_instance_observation"
             )
             assert owner["effect_boundary"] == (
-                "loopx/control_plane/goals/operator_actions.py::"
+                "loopx/cli_commands/goal_actions.py::"
                 "build_goal_action_catalog"
             )
             assert owner["target_milestone"] == "M2"

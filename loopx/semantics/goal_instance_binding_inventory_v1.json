@@ -86,9 +86,9 @@
         "loopx/global_registry.py::sync_project_registry_to_global"
       ],
       "consumer_sites": [
-        "loopx/control_plane/goals/operator_actions.py::build_goal_action_catalog"
+        "loopx/cli_commands/goal_actions.py::build_goal_action_catalog"
       ],
-      "effect_boundary": "loopx/control_plane/goals/operator_actions.py::build_goal_action_catalog",
+      "effect_boundary": "loopx/cli_commands/goal_actions.py::build_goal_action_catalog",
       "authority_role": "derived_projection",
       "current_identity_strength": "optional_instance_observation",
       "cleanup_support": "global_goal_retirement",
@@ -163,9 +163,9 @@
         "loopx/control_plane/projects/registry.py::register_project_goal"
       ],
       "consumer_sites": [
-        "loopx/control_plane/goals/operator_actions.py::build_goal_action_catalog"
+        "loopx/cli_commands/goal_actions.py::build_goal_action_catalog"
       ],
-      "effect_boundary": "loopx/control_plane/goals/operator_actions.py::build_goal_action_catalog",
+      "effect_boundary": "loopx/cli_commands/goal_actions.py::build_goal_action_catalog",
       "authority_role": "source_authority",
       "current_identity_strength": "optional_instance_observation",
       "cleanup_support": "source_registry_transactional_delete",

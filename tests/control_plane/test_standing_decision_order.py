@@ -27,7 +27,7 @@ from loopx.control_plane.todos.decision_scope import (
     build_required_decision_scope_consistency,
     build_required_decision_scope_repair_hint,
 )
-from loopx.control_plane.todos.standing_decision import (
+from loopx.control_plane.todos.active_state_todo_parser import (
     standing_decision_source_items,
 )
 
