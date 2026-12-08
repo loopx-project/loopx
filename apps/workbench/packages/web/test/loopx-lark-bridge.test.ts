@@ -21,6 +21,7 @@ import {
 import { LoopxLarkBridgeSettings } from '../src/components/LoopxLarkBridgeSettings';
 import { NotificationsSettings } from '../src/components/NotificationsSettings';
 import { StewardOverview } from '../src/components/StewardOverview';
+import { StewardLarkNotifyControls } from '../src/components/StewardLarkNotifyControls';
 import { ApiError, type Api } from '../src/api';
 import { formatDateTime, t } from '../src/i18n';
 
@@ -146,7 +147,7 @@ test('the Steward settings dialog suggests defaults only before the first config
       if (url.endsWith('/api/chat/lark/private-conversations')) return Response.json({
         revision: 1, app_steward_binding_id: 'steward', connections: [{
           binding_id: 'steward', app_ref: 'bot', project_ref: 'steward',
-          context_kind: 'steward', audience: 'owner', managed_steward: {
+          context_kind: 'steward', audience: 'owner', context_available: true, managed_steward: {
             available: true, prepared: true, goal_active: true, goal_id: 'goal', presets: [
               'steward-portfolio-watch', 'steward-delegation-followthrough', 'steward-stalled-pr-followthrough',
             ].map((preset_id, index) => {
@@ -161,10 +162,16 @@ test('the Steward settings dialog suggests defaults only before the first config
       });
       throw new Error(`unexpected ${url}`);
     };
-    await act(async () => {
-      renderer = create(React.createElement(LoopxLarkBridgeSettings, { token: 'tok', failed: false }));
-      await tick();
-    });
+    const mountControls = async () => {
+      const snapshot = await fetchLarkBridgeSnapshot('tok');
+      await act(async () => {
+        renderer = create(React.createElement(StewardLarkNotifyControls, {
+          conn: snapshot.connections[0]!, revision: snapshot.revision!, token: 'tok', busy: false,
+          onBusy: () => {}, onReload: () => {}, onSnapshot: () => {},
+        }));
+      });
+    };
+    await mountControls();
     const button = (label: string) => renderer!.root.findAllByType('button').find(row => textOf(row) === label)!;
     await act(async () => button(t('loopx.bridge.configurePresets')).props.onClick());
     const inputs = (type: string) => renderer!.root.findAllByType('input').filter(el => el.props.type === type);
@@ -180,10 +187,7 @@ test('the Steward settings dialog suggests defaults only before the first config
 
     await act(async () => renderer!.unmount());
     configured = true;
-    await act(async () => {
-      renderer = create(React.createElement(LoopxLarkBridgeSettings, { token: 'tok', failed: false }));
-      await tick();
-    });
+    await mountControls();
     await act(async () => button(t('loopx.bridge.configurePresets')).props.onClick());
     assert.deepEqual(inputs('checkbox').map(el => el.props.checked), [true, false, true]);
     assert.equal(button(t('loopx.bridge.savePresets')).props.disabled, true);
@@ -908,7 +912,7 @@ test('owner notification recovery, read-only legacy monitors and unconfirmed rep
     assert.equal(health().includes(t('loopx.bridge.ownerNotify.enableRefused')), false, health());
 
     const monitorPanel = byTestId(root, `steward-monitor-controls-${BINDING}`)[0]!;
-    assert.ok(textOf(monitorPanel).includes(t('loopx.bridge.monitorControl.notEnabled')));
+    assert.ok(textOf(monitorPanel).includes(t('loopx.bridge.stewardMonitorPaused')));
     assert.equal(monitorPanel.findAllByType('input').length, 0);
     assert.equal(monitorPanel.findAllByType('button').length, 0);
     assert.equal(core.state.monitorBodies.length, 0);

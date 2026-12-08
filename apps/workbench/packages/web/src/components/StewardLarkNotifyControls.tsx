@@ -79,7 +79,9 @@ export function stewardScheduleStateText(steward: LarkManagedStewardHealth | nul
 
 export function stewardMonitorStatusText(steward: LarkManagedStewardHealth): string {
   if (steward.presets !== null) {
-    const running = steward.goalActive ? steward.presets.filter(preset => preset.available === true && preset.enabled === true) : [];
+    const running = steward.goalActive
+      ? steward.presets.filter(preset => preset.available === true && preset.enabled === true && preset.status === 'open')
+      : [];
     if (running.length === 0) return steward.presets.length ? t('loopx.monitors.empty') : t('common.unknown');
     const due = running.reduce<number>((soonest, preset) => {
       const next = preset.nextDueAt ? Date.parse(preset.nextDueAt) : NaN;
