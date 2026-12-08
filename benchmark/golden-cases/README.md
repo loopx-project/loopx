@@ -9,18 +9,23 @@ catalog (`catalog.v0.json`), validated and queried through `benchmark-toolkit`:
 
 ## Design rules
 
-1. **Multi-benchmark & multi-domain diversity:** Cases span seven benchmark
-   families (`edgebench`, `frontiercs2`, `lhtb`, `swe-marathon`, `deepswe`,
-   `widesearch`, `microbench`) across systems optimization, discrete planning,
-   quantitative modeling, formal verification, multi-crate Rust reconstruction,
-   large-repo refactoring, protocol implementation, database internals,
-   terminal research, and multi-source table synthesis.
+1. **Multi-benchmark & multi-domain diversity:** Cases span eight benchmark
+   families (`dsh-loopx-plugin`, `edgebench`, `frontiercs2`, `lhtb`,
+   `swe-marathon`, `deepswe`, `widesearch`, `microbench`) across systems and
+   numerical kernel optimization, discrete and combinatorial dispatch planning,
+   graph motif/cut search, saturated multi-Todo Python bugfix, quantitative
+   modeling, formal verification, multi-crate Rust reconstruction, large-repo
+   refactoring, protocol implementation, database internals, terminal research,
+   and multi-source table synthesis.
 2. **Anti-cherry-picking by construction:** Every non-smoke `matched_study`
    slice pairs `uplift_discriminator` and `capability_probe` tasks with explicit
-   `regression_sentinel` tasks (`frontiercs2:batch_local_counting`,
-   `lhtb:duckdb-optimizer-closure`, `swe-marathon:excel-clone`,
-   `edgebench:vliw_kernel_optimization`) where naive harness overhead or
-   unproductive continuation historically degraded outcomes or caused idle churn.
+   `regression_sentinel` tasks (`dsh-loopx-plugin:graph_motif_and_cut_search_5todo`,
+   `dsh-loopx-plugin:image_resampler_kernel_speedup_5todo`,
+   `dsh-loopx-plugin:tier3a_4todo_python_fix_and_e2e`,
+   `frontiercs2:batch_local_counting`, `lhtb:duckdb-optimizer-closure`,
+   `swe-marathon:excel-clone`, `edgebench:vliw_kernel_optimization`) where naive
+   harness overhead, fixed-unit plateau thresholds, or unproductive continuation
+   historically degraded outcomes or caused idle churn.
 3. **Evolving from evidence without hiding losses:** When `golden-cases-curate`
    observes new countable regressions or concentration drift on an experiment
    board, update `catalog.v0.json` by adding or reclassifying sentinels rather

@@ -1,8 +1,8 @@
 {
   "schema_version": "benchmark_golden_cases_catalog_v0",
   "catalog_id": "loopx-cross-benchmark-golden-cases",
-  "version": 1,
-  "updated_at": "2026-12-05T06:55:00Z",
+  "version": 2,
+  "updated_at": "2026-12-08T05:25:00Z",
   "title": "LoopX Cross-Benchmark Golden Cases Portfolio",
   "selection_policy": "Stratify candidate waves across multiple benchmarks, domains, and budget tiers while pairing uplift_discriminator and capability_probe tasks with regression_sentinel tasks so overhead tax, premature stopping, and idle churn remain jointly audited.",
   "privacy_classification": "public_safe",
@@ -37,6 +37,134 @@
         "limitations": "Feature coverage is a process signal rather than full hidden test pass; post-hoc duration quartile selection is descriptive.",
         "evidence_refs": [
           "doc:benchmark/deepswe/behavior-discovery/README.md"
+        ]
+      }
+    },
+    {
+      "benchmark_id": "dsh-loopx-plugin",
+      "case_id": "dispatch_routing_plateau_and_yardstick_5todo",
+      "domain_axis": "combinatorial_dispatch_routing",
+      "selection_role": "uplift_discriminator",
+      "budget_tiers": [
+        "medium"
+      ],
+      "harness_signal_axes": [
+        "context_compaction",
+        "yardstick_cliff_guard",
+        "ood_latency_budget_alignment"
+      ],
+      "primary_metric": {
+        "name": "heldout_score",
+        "unit": "pts",
+        "higher_is_better": true
+      },
+      "rationale": "Evaluates 5-Todo multi-regime dispatch optimization where proxy urban scores diverge from tighter time-window regimes and unpruned local search risks batch-runtime cliffs at larger order counts.",
+      "historical_basis": {
+        "status": "empirical",
+        "run_count": 11,
+        "matched_pair_count": 7,
+        "observed_outcome_pattern": "positive_lift",
+        "summary": "Countable matched pairs (7/7 improved across independent 2x2 waves, 71.18 to 74.50) consistently ranked combined High-Watermark Fold + 5-Stage H2 Checkpoint Ratchet above Fold-only and KeepRaw while cutting peak context by 13% to 51%.",
+        "limitations": "Running 5-Stage H2 without context folding hit an out-of-distribution batch-latency SLA cliff when the validation probe omitted batch runtime penalties; pair with latency-aware probes or regression sentinels.",
+        "evidence_refs": [
+          "doc:packages/dsh-loopx-plugin/README.md",
+          "doc:docs/reference/protocols/stage-methodology-operator-contract-v0.md"
+        ]
+      }
+    },
+    {
+      "benchmark_id": "dsh-loopx-plugin",
+      "case_id": "graph_motif_and_cut_search_5todo",
+      "domain_axis": "combinatorial_graph_search",
+      "selection_role": "regression_sentinel",
+      "budget_tiers": [
+        "medium"
+      ],
+      "harness_signal_axes": [
+        "plateau_noise_calibration",
+        "counterfactual_checkpoint_fork",
+        "combinatorial_landscape_exploration"
+      ],
+      "primary_metric": {
+        "name": "heldout_score",
+        "unit": "pts",
+        "higher_is_better": true
+      },
+      "rationale": "Guards checkpoint-ratchet and counterfactual-fork policies against premature rollback on high-variance combinatorial motif and cut search landscapes.",
+      "historical_basis": {
+        "status": "empirical",
+        "run_count": 8,
+        "matched_pair_count": 6,
+        "observed_outcome_pattern": "regression_or_churn",
+        "summary": "Observed wide score dispersion (48.55 to 79.45 across 8 countable runs, 2 improved vs 4 regressed matched pairs) when aggressive early rollback discarded exploratory intermediate graph heuristics.",
+        "limitations": "High combinatorial variance across heuristic seeds; requires repeat-measurement noise calibration rather than fixed percentage thresholds.",
+        "evidence_refs": [
+          "doc:packages/dsh-loopx-plugin/README.md",
+          "doc:docs/reference/protocols/stage-methodology-operator-contract-v0.md"
+        ]
+      }
+    },
+    {
+      "benchmark_id": "dsh-loopx-plugin",
+      "case_id": "image_resampler_kernel_speedup_5todo",
+      "domain_axis": "numerical_kernel_optimization",
+      "selection_role": "regression_sentinel",
+      "budget_tiers": [
+        "medium"
+      ],
+      "harness_signal_axes": [
+        "scale_free_plateau_calibration",
+        "context_compaction",
+        "numerical_fidelity_ratchet"
+      ],
+      "primary_metric": {
+        "name": "heldout_score",
+        "unit": "speedup_x",
+        "higher_is_better": true
+      },
+      "rationale": "Audits scale-invariance and PSNR fidelity protection across 5-Todo pure-stdlib kernel vectorization where fixed-unit stall thresholds previously caused false plateau rollbacks.",
+      "historical_basis": {
+        "status": "empirical",
+        "run_count": 13,
+        "matched_pair_count": 9,
+        "observed_outcome_pattern": "mixed_or_neutral",
+        "summary": "Cumulative 9 countable pairs span 3 early regressions under a fixed-unit stall threshold and 6 improvements after switching to MAD-calibrated 5-Stage H2 + High-Watermark Fold (reaching 8.39x vs 4.38x baseline, +91.7%, -44.6% peak context).",
+        "limitations": "Retained as a regression_sentinel so any future loss of scale-free noise calibration or stdlib-only probe parity surfaces immediately.",
+        "evidence_refs": [
+          "doc:packages/dsh-loopx-plugin/README.md",
+          "doc:docs/reference/protocols/stage-methodology-operator-contract-v0.md"
+        ]
+      }
+    },
+    {
+      "benchmark_id": "dsh-loopx-plugin",
+      "case_id": "tier3a_4todo_python_fix_and_e2e",
+      "domain_axis": "saturated_multi_todo_bugfix",
+      "selection_role": "regression_sentinel",
+      "budget_tiers": [
+        "short",
+        "medium"
+      ],
+      "harness_signal_axes": [
+        "overhead_tax_ceiling",
+        "quiescent_todo_settlement",
+        "requirement_retention"
+      ],
+      "primary_metric": {
+        "name": "todos_done",
+        "unit": "count",
+        "higher_is_better": true
+      },
+      "rationale": "Verifies zero task-completion degradation and bounded driver overhead on saturated 4-Todo Python bugfix and E2E test-authoring workflows where baseline completion is already near ceiling.",
+      "historical_basis": {
+        "status": "empirical",
+        "run_count": 5,
+        "matched_pair_count": 3,
+        "observed_outcome_pattern": "mixed_or_neutral",
+        "summary": "All 5 countable runs completed 4/4 seeded Todos with passing E2E suites (2 flat completion pairs and 1 wall-clock overhead regression when extra fold maintenance fired near closeout).",
+        "limitations": "Ceiling completion task designed to audit latency/cost overhead and post-completion quiescence rather than positive score lift.",
+        "evidence_refs": [
+          "doc:packages/dsh-loopx-plugin/README.md"
         ]
       }
     },

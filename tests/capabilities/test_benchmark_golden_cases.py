@@ -100,10 +100,11 @@ def test_shipped_seed_golden_cases_catalog_is_valid_and_balanced() -> None:
     summary = normalized["summary"]
     assert isinstance(summary, dict)
     assert summary["anti_cherry_pick_balanced"] is True
-    assert summary["case_count"] == 20
-    assert summary["benchmark_count"] == 7
+    assert summary["case_count"] == 24
+    assert summary["benchmark_count"] == 8
     assert set(summary["benchmarks"]) == {
         "deepswe",
+        "dsh-loopx-plugin",
         "edgebench",
         "frontiercs2",
         "lhtb",
@@ -112,10 +113,24 @@ def test_shipped_seed_golden_cases_catalog_is_valid_and_balanced() -> None:
         "widesearch",
     }
     roles = summary["role_counts"]
-    assert roles["uplift_discriminator"] >= 4
-    assert roles["regression_sentinel"] >= 4
+    assert roles["uplift_discriminator"] >= 5
+    assert roles["regression_sentinel"] >= 7
     assert roles["capability_probe"] >= 6
     assert roles["fast_gate"] >= 1
+
+    dsh_cases = {
+        item["case_id"]: item
+        for item in normalized["cases"]
+        if item["benchmark_id"] == "dsh-loopx-plugin"
+    }
+    assert set(dsh_cases) == {
+        "dispatch_routing_plateau_and_yardstick_5todo",
+        "graph_motif_and_cut_search_5todo",
+        "image_resampler_kernel_speedup_5todo",
+        "tier3a_4todo_python_fix_and_e2e",
+    }
+    assert dsh_cases["dispatch_routing_plateau_and_yardstick_5todo"]["selection_role"] == "uplift_discriminator"
+    assert dsh_cases["image_resampler_kernel_speedup_5todo"]["selection_role"] == "regression_sentinel"
 
 
 def test_catalog_validation_rejects_duplicates_private_paths_and_unbalanced_cherry_picking() -> None:
@@ -294,8 +309,8 @@ def test_selection_maximizes_cross_benchmark_diversity_and_enforces_sentinel_bal
     cov = short_wave["coverage_summary"]
     assert cov["selected_count"] == 6
     assert cov["regression_sentinel_included"] is True
-    # Must span all 5 benchmarks that have short-tier cases (deepswe, edgebench, frontiercs2, lhtb, widesearch):
-    assert cov["distinct_benchmark_count"] == 5
+    # Must span all 6 benchmarks that have short-tier cases (deepswe, dsh-loopx-plugin, edgebench, frontiercs2, lhtb, widesearch):
+    assert cov["distinct_benchmark_count"] == 6
 
     # Filtering to uplift_discriminator only with max_cases=3 fails closed unless allow_unbalanced_diagnostic=True:
     with pytest.raises(ValueError, match="requires at least one regression_sentinel"):
