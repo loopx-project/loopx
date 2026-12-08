@@ -4,7 +4,7 @@ import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
-import { startDaemon, openUi, launchBrowser } from '../harness.mjs';
+import { startDaemon, openUi, launchBrowser, api } from '../harness.mjs';
 
 async function findSub12pxText(page, rootSelector = '.main, .steward-work-steps') {
   return page.evaluate((sel) => {
@@ -321,6 +321,7 @@ test('Slice 5: denoises 16 status lines and renders 24-step compact timeline on 
           }
           const statusOnly = page.locator('[data-steward-progress-bar="status-only"]');
           await statusOnly.waitFor({ timeout: 10000 });
+          await statusOnly.getByText('正在读取授权范围内的 Goal 状态').waitFor({ timeout: 10000 });
           assert.match(await statusOnly.innerText(), /处理中 · \d+ 秒\s*· 正在读取授权范围内的 Goal 状态/);
           assert.equal(await page.locator('.steward-steps').count(), 0);
           const statusOnlyHeight = await page.locator('.steward-work-steps').evaluate(el => el.getBoundingClientRect().height);
@@ -465,5 +466,366 @@ test('Slice 5: denoises 16 status lines and renders 24-step compact timeline on 
     for (const response of streams.values()) response.end();
     core.closeAllConnections();
     await new Promise(resolve => core.close(resolve));
+  }
+});
+
+test('Slice 8: reattaching to active_turn on reopen, instant 0-step bar on send, and foreground recovery across mobile/desktop light/dark', { timeout: 120_000 }, async () => {
+  let messages = [];
+  let activeTurn = null;
+  let sequence = 0;
+  let eventId = 0;
+  let holdNextTurnPost = false;
+  let releaseTurnPost = null;
+  const streams = new Map();
+  const core = createServer(async (req, res) => {
+    const path = new URL(req.url, 'http://localhost').pathname;
+    const json = value => { res.setHeader('Content-Type', 'application/json'); res.end(JSON.stringify(value)); };
+    if (path === '/status.json') return json({ run_history: { goals: [] }, served_at: new Date().toISOString() });
+    if (path === '/api/chat/sessions') return json({ session_id: 's8-session' });
+    if (path === '/api/chat/sessions/s8-session') {
+      return json({
+        session: {
+          session_id: 's8-session',
+          status: activeTurn ? 'busy' : 'ready',
+          active_turn_id: activeTurn ? activeTurn.turn_id : null,
+        },
+        messages,
+        active_turn: activeTurn,
+      });
+    }
+    if (path.endsWith('/turns')) {
+      let body = ''; for await (const chunk of req) body += chunk;
+      const text = JSON.parse(body).message;
+      const id = `turn-${++sequence}`;
+      const finishPost = () => {
+        messages.push({ message_id: `user-${sequence}`, role: 'user', text, turn_id: id });
+        activeTurn = { turn_id: id, status: 'running', started_at: new Date().toISOString() };
+        json({ turn_id: id, events_url: `/api/chat/sessions/s8-session/turns/${id}/events` });
+      };
+      if (holdNextTurnPost) {
+        holdNextTurnPost = false;
+        releaseTurnPost = finishPost;
+        return;
+      }
+      return finishPost();
+    }
+    const match = path.match(/\/turns\/([^/]+)\/events$/);
+    if (match) {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
+      res.write(': ready\n\n');
+      streams.set(match[1], res);
+      return;
+    }
+    res.statusCode = 404; json({ error: 'not_found' });
+  });
+  core.listen(0, '127.0.0.1'); await once(core, 'listening');
+
+  let hub, browser;
+  const emit = (response, kind, payload) => response.write(`id: ${++eventId}\nevent: ${kind}\ndata: ${JSON.stringify({ payload })}\n\n`);
+  const waitForStream = async (turnId) => {
+    const deadline = Date.now() + 10000;
+    while (!streams.has(turnId) && Date.now() < deadline) await new Promise(r => setTimeout(r, 20));
+    assert.ok(streams.has(turnId), `expected SSE stream for ${turnId}`);
+    return streams.get(turnId);
+  };
+  const shotDir = process.env.LOOCHAT_S8_SHOTS;
+  if (shotDir) await mkdir(shotDir, { recursive: true });
+
+  try {
+    hub = await startDaemon({
+      LOOPX_WORKBENCH_LOOPX_CORE_URL: `http://127.0.0.1:${core.address().port}`,
+      ...(process.env.LOOCHAT_S8_WEB_DIR ? { LOOPX_WORKBENCH_WEB_DIR: process.env.LOOCHAT_S8_WEB_DIR } : {}),
+    });
+    browser = await launchBrowser();
+
+    for (const [width, height] of [[390, 844], [1280, 800]]) {
+      for (const theme of ['light', 'dark']) {
+        streams.clear();
+        const reattachId = `turn-reattach-${++sequence}`;
+        messages = [{ message_id: `u-${sequence}`, role: 'user', text: '报告一下所有 goal 进度', turn_id: reattachId }];
+        activeTurn = {
+          turn_id: reattachId,
+          status: 'running',
+          started_at: new Date(Date.now() - 18_200).toISOString(),
+        };
+
+        const context = await browser.newContext({ viewport: { width, height }, colorScheme: theme });
+        try {
+          const page = await context.newPage();
+          await page.addInitScript(t => localStorage.setItem('calli.appearance', JSON.stringify({ mode: t, palette: 'codex' })), theme);
+          await openUi(page, hub);
+          await page.goto(hub.base + '/#/steward');
+
+          // 1) Reopen with active_turn already running on Core -> auto-reattach SSE, show 0-step bar + elapsed + stop button.
+          const stream = await waitForStream(reattachId);
+          await page.locator('.steward-composer .send-btn.stop').waitFor({ timeout: 10000 });
+          const zeroStepBar = page.locator('[data-steward-progress-bar="status-only"]');
+          await zeroStepBar.waitFor({ timeout: 10000 });
+          const zeroText = (await zeroStepBar.textContent())?.trim() ?? '';
+          assert.match(zeroText, /^正在思考… · 1[89] 秒$/);
+          const zeroHeight = await page.locator('.steward-work-steps').evaluate(el => el.getBoundingClientRect().height);
+          assert.ok(zeroHeight < 52, `reattached 0-step bar height ${zeroHeight}px must stay < 52px`);
+
+          // Replay realistic Goal progress steps and verify ThreadView-aligned borderless bar + left hairline expanded timeline.
+          emit(stream, 'agent.phase', {
+            label: '正在读取 Goal 状态',
+            step: { id: 'g1', kind: 'tool', state: 'completed', title: 'loopx · loopx_manager_read', detail: '{"scope":"goals"}' },
+          });
+          emit(stream, 'agent.phase', {
+            label: '正在读取 Goal 状态',
+            step: { id: 'g2', kind: 'tool', state: 'completed', title: 'loopx · loopx_manager_read', detail: '{"scope":"todos"}' },
+          });
+          emit(stream, 'agent.phase', {
+            label: '正在读取 Goal 状态',
+            step: { id: 'g3', kind: 'command', verb: 'read', state: 'completed', title: 'SKILL.md', detail: 'cat [local-path]/SKILL.md', exit_code: 0 },
+          });
+          emit(stream, 'agent.phase', {
+            label: '正在读取 Goal 状态',
+            step: { id: 'g4', kind: 'command', verb: 'run', state: 'running', title: 'git status --short --branch', detail: 'git status --short --branch' },
+          });
+
+          const stepsBar = page.locator('[data-steward-progress-bar="steps"]');
+          await stepsBar.waitFor({ timeout: 10000 });
+          await page.waitForFunction(() =>
+            document.querySelector('[data-steward-progress-bar="steps"]')?.textContent?.includes('检查工作区状态'),
+          );
+          const stepsBarText = (await stepsBar.textContent())?.trim() ?? '';
+          assert.match(stepsBarText, /^处理中 · (?:1[89]|2\d) 秒\s*· 运行中：检查工作区状态$/);
+          const barHeight = await page.locator('.steward-work-steps').evaluate(el => el.getBoundingClientRect().height);
+          assert.ok(barHeight < 52, `steps bar height ${barHeight}px must stay < 52px`);
+          assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'zero horizontal overflow collapsed');
+          assert.deepEqual(await findSub12pxText(page), [], `zero < 12px UI text collapsed (${width} ${theme})`);
+
+          if (shotDir) {
+            await page.screenshot({ path: join(shotDir, `steward-reattach-collapsed-${width}-${theme}.png`) });
+          }
+
+          await stepsBar.click();
+          await page.locator('[data-steward-steps-panel="true"]').waitFor();
+          assert.match((await stepsBar.textContent())?.trim() ?? '', /^处理中 · (?:1[89]|2\d) 秒\s*· 4 步$/);
+          assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'zero horizontal overflow expanded');
+          assert.deepEqual(await findSub12pxText(page), [], `zero < 12px UI text expanded (${width} ${theme})`);
+          if (shotDir) {
+            await page.screenshot({ path: join(shotDir, `steward-reattach-expanded-${width}-${theme}.png`) });
+          }
+
+          // Complete reattached turn -> progress bar clears, stop reverts to send, stored answer renders (no fork/handoff).
+          activeTurn = null;
+          messages.push({
+            message_id: `a-${sequence}`,
+            role: 'agent',
+            text: '所有 Goal 进度汇总：2 个推进中，0 个阻塞。',
+            created_at: '2026-12-08T01:12:00.000Z',
+            turn_id: reattachId,
+          });
+          emit(stream, 'turn.completed', { response: { message: 'Temporary streamed summary' } });
+          stream.end();
+          await page.locator('.steward-chat .row.assistant').getByText('所有 Goal 进度汇总：2 个推进中，0 个阻塞。').waitFor({ timeout: 10000 });
+          assert.equal(await page.locator('.steward-work-steps').count(), 0);
+          assert.equal(await page.locator('.steward-composer .send-btn.stop').count(), 0);
+          assert.equal(await page.locator('.steward-message-actions button[aria-label="分叉"]').count(), 0);
+
+          // 2) Instant 0-step progress bar during sending (POST pending) -> streaming (0 SSE events yet).
+          holdNextTurnPost = true;
+          releaseTurnPost = null;
+          const nextTurnId = `turn-${sequence + 1}`;
+          await page.locator('.steward-composer textarea').fill('检查一下待审批事项');
+          await page.locator('.steward-composer .send-btn').click();
+
+          const sendingBar = page.locator('[data-steward-progress-bar="status-only"][data-turn-state="sending"]');
+          await sendingBar.waitFor({ timeout: 10000 });
+          assert.match((await sendingBar.textContent())?.trim() ?? '', /^正在发送给管家…/);
+          const sendingHeight = await page.locator('.steward-work-steps').evaluate(el => el.getBoundingClientRect().height);
+          assert.ok(sendingHeight < 52, `sending bar height ${sendingHeight}px must stay < 52px`);
+          if (shotDir && theme === 'light') {
+            await page.screenshot({ path: join(shotDir, `steward-sending-0step-${width}-${theme}.png`) });
+          }
+
+          assert.ok(releaseTurnPost, 'POST /turns must be in flight');
+          releaseTurnPost();
+          const secondStream = await waitForStream(nextTurnId);
+          const thinkingBar = page.locator('[data-steward-progress-bar="status-only"][data-turn-state="streaming"]');
+          await thinkingBar.waitFor({ timeout: 10000 });
+          assert.match((await thinkingBar.textContent())?.trim() ?? '', /^正在思考…/);
+          await page.locator('.steward-composer .send-btn.stop').waitFor({ timeout: 10000 });
+
+          activeTurn = null;
+          messages.push({ message_id: `a-${sequence}`, role: 'agent', text: '当前无待审批阻塞项。', turn_id: nextTurnId });
+          emit(secondStream, 'turn.completed', {});
+          secondStream.end();
+          await page.locator('.steward-chat .row.assistant').getByText('当前无待审批阻塞项。').waitFor({ timeout: 10000 });
+
+          // 3) Foreground recovery via window focus when another device started a turn while idle.
+          const bgTurnId = `turn-bg-${++sequence}`;
+          messages.push({ message_id: `u-${sequence}`, role: 'user', text: '手机端触发的后台巡检', turn_id: bgTurnId });
+          activeTurn = { turn_id: bgTurnId, status: 'running', started_at: new Date(Date.now() - 4000).toISOString() };
+          await new Promise(r => setTimeout(r, 1100));
+          await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+          const bgStream = await waitForStream(bgTurnId);
+          await page.locator('.steward-composer .send-btn.stop').waitFor({ timeout: 10000 });
+          await page.locator('[data-steward-progress-bar="status-only"]').waitFor({ timeout: 10000 });
+          activeTurn = null;
+          messages.push({ message_id: `a-${sequence}`, role: 'agent', text: '后台巡检完成。', turn_id: bgTurnId });
+          emit(bgStream, 'turn.completed', {});
+          bgStream.end();
+          await page.locator('.steward-chat .row.assistant').getByText('后台巡检完成。').waitFor({ timeout: 10000 });
+        } finally {
+          await context.close();
+        }
+      }
+    }
+  } finally {
+    await browser?.close();
+    await hub?.stop();
+    for (const response of streams.values()) response.end();
+    core.closeAllConnections();
+    await new Promise(resolve => core.close(resolve));
+  }
+});
+
+test('Slice 8: Goal main conversation hides fork/handoff/assistant in message bar and menus while ordinary coding threads keep them', { timeout: 120_000 }, async () => {
+  let hub, browser;
+  const shotDir = process.env.LOOCHAT_S8_SHOTS;
+  if (shotDir) await mkdir(shotDir, { recursive: true });
+
+  try {
+    hub = await startDaemon({
+      FAKE_PI_VISIBLE_ECHO: '1',
+      ...(process.env.LOOCHAT_S8_WEB_DIR ? { LOOPX_WORKBENCH_WEB_DIR: process.env.LOOCHAT_S8_WEB_DIR } : {}),
+    });
+    browser = await launchBrowser();
+
+    const createReadyThread = async (title, prompt) => {
+      const made = await api(hub, '/api/threads', {
+        method: 'POST',
+        body: JSON.stringify({ agent: 'pi', cwd: hub.workdir, title }),
+      });
+      assert.equal(made.status, 201);
+      const thread = await made.json();
+      const sent = await api(hub, `/api/threads/${thread.id}/turns`, {
+        method: 'POST',
+        body: JSON.stringify({ text: prompt }),
+      });
+      assert.equal(sent.status, 202);
+      const deadline = Date.now() + 15000;
+      while (Date.now() < deadline) {
+        const current = await (await api(hub, `/api/threads/${thread.id}`)).json();
+        if (current.status === 'idle') return current;
+        await new Promise(r => setTimeout(r, 80));
+      }
+      throw new Error(`thread ${thread.id} did not settle to idle`);
+    };
+
+    const goalMainThread = await createReadyThread('Release readiness goal', '汇总本次发布准备状态。');
+    // Ordinary coding thread deliberately includes steward/goal words in its title to prove typed binding only.
+    const ordinaryThread = await createReadyThread('LoopX 管家 Goal 调试子线程', '检查工作树改动与单测结果。');
+
+    const enrichGoalBinding = (item) =>
+      item && item.id === goalMainThread.id
+        ? {
+            ...item,
+            loopxInfo: {
+              goalId: 'goal-s8-demo',
+              goalTitle: 'Release readiness goal',
+              basis: 'workbench',
+              source: 'launch',
+            },
+          }
+        : item;
+
+    for (const [width, height] of [[390, 844], [1280, 800]]) {
+      for (const theme of ['light', 'dark']) {
+        const context = await browser.newContext({ viewport: { width, height }, colorScheme: theme });
+        try {
+          const page = await context.newPage();
+          await page.addInitScript(t => localStorage.setItem('calli.appearance', JSON.stringify({ mode: t, palette: 'codex' })), theme);
+
+          // Enrich only the Goal main conversation thread with its typed LoopX Goal binding
+          // across both list/detail GET and mark-read PATCH responses (matching daemon sessionInfo()).
+          await page.route('**/api/threads**', async (route) => {
+            const url = new URL(route.request().url());
+            const method = route.request().method();
+            if ((method !== 'GET' && method !== 'PATCH') || !/^\/api\/threads(?:\/[^/]+)?$/.test(url.pathname)) {
+              return route.continue();
+            }
+            const res = await route.fetch();
+            const ct = res.headers()['content-type'] ?? '';
+            if (!ct.includes('application/json')) return route.fulfill({ response: res });
+            const body = await res.json();
+            const patched = Array.isArray(body)
+              ? body.map(enrichGoalBinding)
+              : body && Array.isArray(body.threads)
+                ? { ...body, threads: body.threads.map(enrichGoalBinding) }
+                : enrichGoalBinding(body);
+            await route.fulfill({ response: res, json: patched });
+          });
+
+          await openUi(page, hub);
+
+          // 1) Goal main conversation: zero fork/handoff/assistant buttons in action bar, message More menu, and header "..." menu.
+          await page.goto(`${hub.base}/#/thread/${goalMainThread.id}`);
+          await page.locator('.topbar-title').filter({ hasText: 'Release readiness goal' }).waitFor({ timeout: 10000 });
+          const goalActions = page.locator('.row.message-actions').last();
+          await goalActions.waitFor({ timeout: 10000 });
+          assert.equal(await goalActions.locator('button[aria-label="分叉"]').count(), 0, 'Goal main chat hides fork button');
+          assert.equal(await goalActions.locator('button[aria-label="交给助手"]').count(), 0, 'Goal main chat hides hand-to-assistant button');
+          assert.equal(await goalActions.locator('button[aria-label="复制回答"]').count(), 1, 'Goal main chat keeps copy');
+          assert.equal(await goalActions.locator('button[aria-label="引用整条回复"]').count(), 1, 'Goal main chat keeps quote');
+          assert.equal(await goalActions.locator('button[aria-label="作为上下文"]').count(), 1, 'Goal main chat keeps context');
+          assert.equal(await goalActions.locator('time.message-time').count(), 1, 'Goal main chat keeps timestamp');
+
+          // Open message More popover -> verify no handoff/assistant entries.
+          await goalActions.locator('button[aria-label="更多消息操作"]').click();
+          const goalMsgMenu = page.locator('[role="menu"]').last();
+          await goalMsgMenu.waitFor();
+          assert.equal(await goalMsgMenu.getByRole('menuitem', { name: '接力继续' }).count(), 0);
+          assert.equal(await goalMsgMenu.getByRole('menuitem', { name: '交给助手' }).count(), 0);
+          await page.keyboard.press('Escape');
+
+          // Open topbar "..." page menu -> verify no fork/handoff, while Rename/Pin/Archive stay.
+          await page.locator('.topbar-more').click();
+          const goalPageMenu = page.locator('[role="menu"]').last();
+          await goalPageMenu.waitFor();
+          assert.equal(await goalPageMenu.getByRole('menuitem', { name: '分叉' }).count(), 0, 'Goal main page menu hides fork');
+          assert.equal(await goalPageMenu.getByRole('menuitem', { name: '接力继续' }).count(), 0, 'Goal main page menu hides handoff');
+          assert.equal(await goalPageMenu.getByRole('menuitem', { name: '重命名' }).count(), 1, 'Goal main page menu keeps rename');
+          assert.equal(await goalPageMenu.getByRole('menuitem', { name: '归档' }).count(), 1, 'Goal main page menu keeps archive');
+          if (shotDir) {
+            await page.screenshot({ path: join(shotDir, `goal-main-actions-${width}-${theme}.png`) });
+          }
+          await page.keyboard.press('Escape');
+
+          // 2) Ordinary coding thread (with Goal/steward lookalike title): keeps fork, handoff, and hand-to-assistant intact.
+          await page.goto(`${hub.base}/#/thread/${ordinaryThread.id}`);
+          await page.locator('.topbar-title').filter({ hasText: 'LoopX 管家 Goal 调试子线程' }).waitFor({ timeout: 10000 });
+          const ordActions = page.locator('.row.message-actions').last();
+          await ordActions.waitFor({ timeout: 10000 });
+          assert.equal(await ordActions.locator('button[aria-label="分叉"]').count(), 1, 'Ordinary coding thread keeps fork button');
+          assert.equal(await ordActions.locator('button[aria-label="交给助手"]').count(), 1, 'Ordinary coding thread keeps hand-to-assistant button');
+
+          await ordActions.locator('button[aria-label="更多消息操作"]').click();
+          const ordMsgMenu = page.locator('[role="menu"]').last();
+          await ordMsgMenu.waitFor();
+          assert.equal(await ordMsgMenu.getByRole('menuitem', { name: '接力继续' }).count(), 1, 'Ordinary message menu keeps handoff');
+          assert.equal(await ordMsgMenu.getByRole('menuitem', { name: '交给助手' }).count(), 1, 'Ordinary message menu keeps assistant');
+          await page.keyboard.press('Escape');
+
+          await page.locator('.topbar-more').click();
+          const ordPageMenu = page.locator('[role="menu"]').last();
+          await ordPageMenu.waitFor();
+          assert.equal(await ordPageMenu.getByRole('menuitem', { name: '分叉' }).count(), 1, 'Ordinary page menu keeps fork');
+          assert.equal(await ordPageMenu.getByRole('menuitem', { name: '接力继续' }).count(), 1, 'Ordinary page menu keeps handoff');
+          if (shotDir && theme === 'light') {
+            await page.screenshot({ path: join(shotDir, `ordinary-thread-actions-${width}-${theme}.png`) });
+          }
+          await page.keyboard.press('Escape');
+        } finally {
+          await context.close();
+        }
+      }
+    }
+  } finally {
+    await browser?.close();
+    await hub?.stop();
   }
 });

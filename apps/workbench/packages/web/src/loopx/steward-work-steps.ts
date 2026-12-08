@@ -3,6 +3,7 @@ import {
   STEWARD_NOISE_STATUS_LABELS,
   stripStewardStatusActorPrefix,
 } from '../i18n/steward-status-noise';
+import type { ManagerTurnState } from './manager';
 import type { ManagerWorkStep } from './manager-steps';
 
 export type WorkStepVisualState = 'running' | 'completed' | 'failed' | 'unknown';
@@ -100,13 +101,16 @@ export function resolveStewardProgressLabel({
   workSteps = [],
   live,
   stopping = false,
+  turnState,
 }: {
   statusSteps?: readonly string[];
   workSteps?: readonly ManagerWorkStep[];
   live: boolean;
   stopping?: boolean;
+  turnState?: ManagerTurnState;
 }): string | null {
-  if (stopping) return t('loopx.stopping');
+  if (stopping || turnState === 'stopping') return t('loopx.stopping');
+  if (turnState === 'sending') return t('loopx.stewardSending');
   if (!live) {
     if (workSteps.some(step => step.state === 'running')) {
       return t('loopx.workSteps.unknown');
@@ -121,6 +125,9 @@ export function resolveStewardProgressLabel({
   }
   if (statusSteps.length > 0) {
     return t('loopx.workSteps.working');
+  }
+  if (turnState === 'streaming') {
+    return t('loopx.stewardThinking');
   }
   return null;
 }

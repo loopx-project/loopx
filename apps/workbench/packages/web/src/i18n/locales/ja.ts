@@ -3045,6 +3045,8 @@ export const ja: Messages = {
   'loopx.workSteps.toolTodoRead': 'タスク一覧を読み取り',
   'loopx.workSteps.toolMemoryRecall': '記憶コンテキストを検索',
   'loopx.stewardSteps': '執事の作業',
+  'loopx.stewardSending': '執事へ送信中…',
+  'loopx.stewardThinking': '思考中…',
   'loopx.stopping': '停止しています…',
   'loopx.queueFull': 'キューがいっぱいで、このメッセージは送られませんでした。',
   'loopx.stewardExecutableNotFound': (agent: string, cmd: string) => `このマシンで管家が使っている ${agent}（${cmd}）が見つかりません。インストールして再試行するか、利用可能な Agent に切り替えてください。`,

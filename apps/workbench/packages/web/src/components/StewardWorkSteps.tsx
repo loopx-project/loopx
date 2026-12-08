@@ -1,6 +1,7 @@
 import { useEffect, useId, useMemo, useState } from 'react';
 import { t } from '../i18n';
 import { durationLabel } from '../timeline';
+import type { ManagerTurnState } from '../loopx/manager';
 import type { ManagerWorkStep } from '../loopx/manager-steps';
 import {
   groupStewardWorkSteps,
@@ -16,23 +17,26 @@ function StewardWorkLabel({
   hasUnconfirmed,
   startedAt,
   endedAt,
+  phaseLabel,
 }: {
   live: boolean;
   stopping: boolean;
   hasUnconfirmed: boolean;
   startedAt?: string | null;
   endedAt?: string | null;
+  phaseLabel?: string;
 }) {
-  const [now, setNow] = useState(() => new Date().toISOString());
+  const [now, setNow] = useState(() => new Date(Date.now()).toISOString());
   useEffect(() => {
-    if (!live || !startedAt || typeof window === 'undefined') return;
-    const tick = () => setNow(new Date().toISOString());
+    if (!live || !startedAt) return;
+    const tick = () => setNow(new Date(Date.now()).toISOString());
     tick();
-    const timer = window.setInterval(tick, 1000);
-    if (typeof document !== 'undefined') document.addEventListener('visibilitychange', tick);
+    const timer = setInterval(tick, 1000);
+    const hasDoc = typeof document !== 'undefined' && typeof document.addEventListener === 'function';
+    if (hasDoc) document.addEventListener('visibilitychange', tick);
     return () => {
-      window.clearInterval(timer);
-      if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', tick);
+      clearInterval(timer);
+      if (hasDoc) document.removeEventListener('visibilitychange', tick);
     };
   }, [live, startedAt]);
 
@@ -40,6 +44,8 @@ function StewardWorkLabel({
   let label: string;
   if (stopping) {
     label = time ? `${t('loopx.stopping')} · ${time}` : t('loopx.stopping');
+  } else if (phaseLabel) {
+    label = time ? `${phaseLabel} · ${time}` : phaseLabel;
   } else if (live) {
     label = time ? `${t('loopx.workSteps.working')} · ${time}` : t('loopx.workSteps.working');
   } else if (hasUnconfirmed) {
@@ -57,6 +63,8 @@ export interface StewardWorkStepsProps {
   steps: readonly ManagerWorkStep[];
   live: boolean;
   stopping?: boolean;
+  /** Turn lifecycle phase so 0-step sending/streaming/stopping windows show immediate progress. */
+  turnState?: ManagerTurnState;
   startedAt?: string | null;
   endedAt?: string | null;
 }
@@ -70,16 +78,18 @@ export function StewardWorkSteps({
   steps,
   live,
   stopping = false,
+  turnState,
   startedAt = null,
   endedAt = null,
 }: StewardWorkStepsProps) {
   const [open, setOpen] = useState(false);
   const [expandedIds, setExpandedIds] = useState<ReadonlySet<string>>(() => new Set());
   const panelId = useId();
+  const isStopping = stopping || turnState === 'stopping';
 
   const headline = useMemo(
-    () => resolveStewardProgressLabel({ statusSteps, workSteps: steps, live, stopping }),
-    [statusSteps, steps, live, stopping],
+    () => resolveStewardProgressLabel({ statusSteps, workSteps: steps, live, stopping: isStopping, turnState }),
+    [statusSteps, steps, live, isStopping, turnState],
   );
   const groups = useMemo(() => groupStewardWorkSteps(steps, live), [steps, live]);
   const { activeCount, activeTitle } = useMemo(
@@ -89,21 +99,31 @@ export function StewardWorkSteps({
 
   if (steps.length === 0) {
     if (!headline) return null;
-    const isGenericWorking = headline === t('loopx.workSteps.working') || headline === t('loopx.stopping');
+    const isDirectPhase =
+      headline === t('loopx.workSteps.working') ||
+      headline === t('loopx.stopping') ||
+      headline === t('loopx.stewardSending') ||
+      headline === t('loopx.stewardThinking');
     return (
       <section className="row work steward-work-steps is-status-only" aria-label={t('loopx.stewardSteps')}>
-        <div className="work-toggle steward-work-steps-bar" role="status" data-steward-progress-bar="status-only">
+        <div
+          className="work-toggle steward-work-steps-bar"
+          role="status"
+          data-steward-progress-bar="status-only"
+          {...(turnState ? { 'data-turn-state': turnState } : {})}
+        >
           {live ? <span className="steward-work-breath-dot" aria-hidden="true" /> : null}
-          {isGenericWorking || startedAt ? (
+          {isDirectPhase || startedAt ? (
             <StewardWorkLabel
               live={live}
-              stopping={stopping}
+              stopping={isStopping}
               hasUnconfirmed={!live}
               startedAt={startedAt}
               endedAt={endedAt}
+              phaseLabel={isDirectPhase ? headline : undefined}
             />
           ) : null}
-          {!isGenericWorking ? (
+          {!isDirectPhase ? (
             <span className="work-active" title={headline}>
               {startedAt ? `· ${headline}` : headline}
             </span>
@@ -133,6 +153,7 @@ export function StewardWorkSteps({
         type="button"
         className={`work-toggle steward-work-steps-trigger${open ? ' is-open' : ''}`}
         data-steward-progress-bar="steps"
+        {...(turnState ? { 'data-turn-state': turnState } : {})}
         aria-expanded={open}
         aria-controls={panelId}
         onClick={() => setOpen(value => !value)}
@@ -140,7 +161,7 @@ export function StewardWorkSteps({
         {live ? <span className="steward-work-breath-dot" aria-hidden="true" /> : null}
         <StewardWorkLabel
           live={live}
-          stopping={stopping}
+          stopping={isStopping}
           hasUnconfirmed={hasUnconfirmed}
           startedAt={startedAt}
           endedAt={endedAt}

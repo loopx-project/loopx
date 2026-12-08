@@ -901,3 +901,292 @@ test('stored messages support ThreadView notes, selection comments, quote action
     if (oldLocation) Object.defineProperty(globalThis, 'location', oldLocation); else Reflect.deleteProperty(globalThis, 'location');
   }
 });
+
+test('mounting StewardConversation with an active_turn immediately attaches SSE, shows progress bar and stop button, then yields to stored history', async () => {
+  const saved = globalThis.fetch;
+  const oldLocation = Object.getOwnPropertyDescriptor(globalThis, 'location');
+  Object.defineProperty(globalThis, 'location', { configurable: true, value: { origin: 'http://localhost' } });
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  let renderer: ReactTestRenderer | undefined;
+  let streamController!: ReadableStreamDefaultController<Uint8Array>;
+  const eventUrls: string[] = [];
+  let finished = false;
+  const startedAtIso = new Date(Date.now() - 18_200).toISOString();
+  const emit = (id: string, kind: string, payload = {}) =>
+    streamController.enqueue(new TextEncoder().encode(`id: ${id}\nevent: ${kind}\ndata: ${JSON.stringify({ payload })}\n\n`));
+
+  globalThis.fetch = async (input) => {
+    const url = new URL(String(input), 'http://localhost');
+    const path = url.pathname;
+    if (path.endsWith('/sessions')) return json({ session_id: 's8-reattach' });
+    if (path.endsWith('/sessions/s8-reattach')) {
+      if (!finished) {
+        return json({
+          session: { session_id: 's8-reattach', status: 'busy', active_turn_id: 'turn-live-8' },
+          messages: [{ message_id: 'u1', role: 'user', text: '报告一下所有 goal 进度', turn_id: 'turn-live-8' }],
+          active_turn: { turn_id: 'turn-live-8', status: 'running', started_at: startedAtIso },
+        });
+      }
+      return json({
+        session: { session_id: 's8-reattach', status: 'ready', active_turn_id: null },
+        messages: [
+          { message_id: 'u1', role: 'user', text: '报告一下所有 goal 进度', turn_id: 'turn-live-8' },
+          { message_id: 'a1', role: 'agent', text: '所有 Goal 进度已整理完毕。', created_at: '2026-12-08T01:12:00.000Z', turn_id: 'turn-live-8' },
+        ],
+        active_turn: null,
+      });
+    }
+    if (path.endsWith('/turns/turn-live-8/events')) {
+      eventUrls.push(path + url.search);
+      return new Response(new ReadableStream({ start(controller) { streamController = controller; } }));
+    }
+    throw new Error(`unexpected request: ${path}`);
+  };
+
+  try {
+    await act(async () => {
+      renderer = create(createElement(StewardConversation, { token: 's8-tok', failure: null }), { createNodeMock: () => ({ scrollIntoView() {} }) });
+      await tick();
+      await tick();
+    });
+
+    // Immediately enters streaming with 0-step bar, elapsed timer, and Stop button before any SSE arrives.
+    assert.deepEqual(eventUrls, ['/api/loopx/api/chat/sessions/s8-reattach/turns/turn-live-8/events']);
+    assert.equal(renderer!.root.findAllByProps({ className: 'send-btn stop' }).length, 1, 'stop button appears immediately on reattach');
+    const statusBar = renderer!.root.findByProps({ 'data-steward-progress-bar': 'status-only' });
+    assert.equal(statusBar.props['data-turn-state'], 'streaming');
+    const initialJson = JSON.stringify(renderer!.toJSON());
+    assert.match(initialJson, /正在思考…/);
+    assert.match(initialJson, /1[89] 秒/);
+
+    // Replayed SSE step updates ThreadView-aligned bar cleanly, then completion swaps to authoritative stored answer.
+    await act(async () => {
+      emit('1', 'agent.phase', {
+        label: '正在读取 Goal 状态',
+        step: { id: 'g1', kind: 'tool', state: 'running', title: 'loopx · loopx_goal_status', detail: '{}' },
+      });
+      await tick();
+    });
+    assert.equal(renderer!.root.findAllByProps({ 'data-steward-progress-bar': 'steps' }).length, 1);
+    const stepJson = JSON.stringify(renderer!.toJSON());
+    assert.match(stepJson, /处理中 · 1[89] 秒/);
+    assert.match(stepJson, /运行中：读取 Goal 状态/);
+
+    finished = true;
+    await act(async () => {
+      emit('2', 'turn.completed', { response: { message: 'streamed' } });
+      streamController.close();
+      await tick();
+      await tick();
+    });
+    assert.equal(renderer!.root.findAllByProps({ className: 'send-btn stop' }).length, 0);
+    assert.equal(renderer!.root.findAllByProps({ 'data-steward-progress-bar': 'steps' }).length, 0);
+    assert.match(JSON.stringify(renderer!.toJSON()), /所有 Goal 进度已整理完毕。/);
+    // Stored steward message keeps ThreadView-aligned Copy / Quote / More actions without fork or handoff.
+    const actions = renderer!.root.findAllByProps({ className: 'row message-actions steward-message-actions' });
+    assert.equal(actions.length, 1);
+    assert.equal(actions[0]!.findAllByType('button').length, 3);
+  } finally {
+    await act(async () => renderer?.unmount());
+    globalThis.fetch = saved;
+    if (oldLocation) Object.defineProperty(globalThis, 'location', oldLocation); else Reflect.deleteProperty(globalThis, 'location');
+  }
+});
+
+test('sending immediately renders 0-step progress bar across sending -> streaming -> stopping transitions', async () => {
+  const saved = globalThis.fetch;
+  const oldLocation = Object.getOwnPropertyDescriptor(globalThis, 'location');
+  Object.defineProperty(globalThis, 'location', { configurable: true, value: { origin: 'http://localhost' } });
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  let renderer: ReactTestRenderer | undefined;
+  let resolvePost!: (value: Response) => void;
+  let streamController!: ReadableStreamDefaultController<Uint8Array>;
+  let interrupted = 0;
+
+  globalThis.fetch = async (input) => {
+    const path = new URL(String(input), 'http://localhost').pathname;
+    if (path.endsWith('/sessions')) return json({ session_id: 's8-instant' });
+    if (path.endsWith('/sessions/s8-instant')) return json({ messages: [] });
+    if (path.endsWith('/turns')) return new Promise<Response>(resolve => { resolvePost = resolve; });
+    if (path.endsWith('/events')) return new Response(new ReadableStream({ start(c) { streamController = c; } }));
+    if (path.endsWith('/interrupt')) { interrupted++; return json({ ok: true }); }
+    throw new Error(`unexpected request: ${path}`);
+  };
+
+  try {
+    await act(async () => {
+      renderer = create(createElement(StewardConversation, { token: 's8-tok', failure: null }), { createNodeMock: () => ({ scrollIntoView() {} }) });
+      await tick();
+    });
+    await act(async () => { renderer!.root.findByType('textarea').props.onChange({ target: { value: '查一下当前进展' } }); });
+    await act(async () => { renderer!.root.findByType('form').props.onSubmit({ preventDefault() {} }); await tick(); });
+
+    // 1) POST /turns in flight -> sending bar visible immediately with 0 steps.
+    const sendingBar = renderer!.root.findByProps({ 'data-steward-progress-bar': 'status-only' });
+    assert.equal(sendingBar.props['data-turn-state'], 'sending');
+    assert.match(JSON.stringify(renderer!.toJSON()), /正在发送给管家…/);
+
+    // 2) POST /turns returns 202, SSE open with 0 events -> streaming bar + Stop button immediately visible.
+    await act(async () => {
+      resolvePost(json({ turn_id: 't-instant', events_url: '/api/chat/sessions/s8-instant/turns/t-instant/events' }));
+      await tick();
+      await tick();
+    });
+    const thinkingBar = renderer!.root.findByProps({ 'data-steward-progress-bar': 'status-only' });
+    assert.equal(thinkingBar.props['data-turn-state'], 'streaming');
+    assert.match(JSON.stringify(renderer!.toJSON()), /正在思考…/);
+    const stopBtn = renderer!.root.findByProps({ className: 'send-btn stop' });
+    assert.equal(stopBtn.props.disabled, false);
+
+    // 3) Click stop -> stopping bar visible immediately.
+    await act(async () => { stopBtn.props.onClick(); await tick(); });
+    assert.equal(interrupted, 1);
+    const stoppingBar = renderer!.root.findByProps({ 'data-steward-progress-bar': 'status-only' });
+    assert.equal(stoppingBar.props['data-turn-state'], 'stopping');
+    assert.match(JSON.stringify(renderer!.toJSON()), /正在停止…/);
+    streamController.close();
+  } finally {
+    await act(async () => renderer?.unmount());
+    globalThis.fetch = saved;
+    if (oldLocation) Object.defineProperty(globalThis, 'location', oldLocation); else Reflect.deleteProperty(globalThis, 'location');
+  }
+});
+
+test('visibilitychange and window focus silently recover active turns or completed background messages with throttle protection', async () => {
+  const saved = globalThis.fetch;
+  const oldLocation = Object.getOwnPropertyDescriptor(globalThis, 'location');
+  const oldDocument = Object.getOwnPropertyDescriptor(globalThis, 'document');
+  const oldWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  const docListeners = new Map<string, Set<() => void>>();
+  const winListeners = new Map<string, Set<() => void>>();
+  let visibilityState: 'visible' | 'hidden' = 'visible';
+  Object.defineProperty(globalThis, 'location', { configurable: true, value: { origin: 'http://localhost' } });
+  Object.defineProperty(globalThis, 'document', {
+    configurable: true,
+    value: {
+      get visibilityState() { return visibilityState; },
+      addEventListener(name: string, fn: () => void) { (docListeners.get(name) ?? docListeners.set(name, new Set()).get(name)!).add(fn); },
+      removeEventListener(name: string, fn: () => void) { docListeners.get(name)?.delete(fn); },
+    },
+  });
+  Object.defineProperty(globalThis, 'window', {
+    configurable: true,
+    value: {
+      addEventListener(name: string, fn: () => void) { (winListeners.get(name) ?? winListeners.set(name, new Set()).get(name)!).add(fn); },
+      removeEventListener(name: string, fn: () => void) { winListeners.get(name)?.delete(fn); },
+    },
+  });
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+
+  let renderer: ReactTestRenderer | undefined;
+  let snapshotPhase: 'initial' | 'bg_completed' | 'bg_running' = 'initial';
+  let snapshotFetches = 0;
+  let surfaceRefreshes = 0;
+  let streamController!: ReadableStreamDefaultController<Uint8Array>;
+  const origDateNow = Date.now;
+  let fakeNow = 1_700_000_000_000;
+  Date.now = () => fakeNow;
+
+  globalThis.fetch = async (input) => {
+    const path = new URL(String(input), 'http://localhost').pathname;
+    if (path.endsWith('/sessions')) return json({ session_id: 's8-vis' });
+    if (path.endsWith('/sessions/s8-vis')) {
+      snapshotFetches++;
+      if (snapshotPhase === 'initial') return json({ messages: [] });
+      if (snapshotPhase === 'bg_completed') {
+        return json({
+          session: { session_id: 's8-vis', status: 'ready', active_turn_id: null },
+          messages: [
+            { message_id: 'm1', role: 'user', text: '后台问题', turn_id: 't-bg-1' },
+            { message_id: 'm2', role: 'agent', text: '后台已完成回复', turn_id: 't-bg-1' },
+          ],
+          active_turn: null,
+        });
+      }
+      return json({
+        session: { session_id: 's8-vis', status: 'busy', active_turn_id: 't-bg-2' },
+        messages: [
+          { message_id: 'm1', role: 'user', text: '后台问题', turn_id: 't-bg-1' },
+          { message_id: 'm2', role: 'agent', text: '后台已完成回复', turn_id: 't-bg-1' },
+          { message_id: 'm3', role: 'user', text: '第二轮后台问题', turn_id: 't-bg-2' },
+        ],
+        active_turn: { turn_id: 't-bg-2', status: 'running', started_at: new Date(fakeNow - 5000).toISOString() },
+      });
+    }
+    if (path.endsWith('/turns/t-bg-2/events')) {
+      return new Response(new ReadableStream({ start(c) { streamController = c; } }));
+    }
+    throw new Error(`unexpected request: ${path}`);
+  };
+
+  const fireVisibility = (state: 'visible' | 'hidden') => {
+    visibilityState = state;
+    for (const fn of docListeners.get('visibilitychange') ?? []) fn();
+  };
+  const fireFocus = () => {
+    for (const fn of winListeners.get('focus') ?? []) fn();
+  };
+
+  try {
+    await act(async () => {
+      renderer = create(createElement(StewardConversation, {
+        token: 's8-tok',
+        failure: null,
+        onRefreshSurface: () => { surfaceRefreshes++; },
+      }), {
+        createNodeMock: () => ({
+          scrollIntoView() {},
+          getBoundingClientRect: () => ({ top: 0, bottom: 0 }),
+          style: { setProperty() {}, getPropertyValue: () => '0' },
+        }),
+      });
+      await tick();
+    });
+    assert.equal(snapshotFetches, 1);
+
+    // 1) Hidden event does nothing; returning visible + immediate focus triggers only ONE throttled fetch.
+    snapshotPhase = 'bg_completed';
+    await act(async () => { fireVisibility('hidden'); await tick(); });
+    assert.equal(snapshotFetches, 1);
+
+    fakeNow += 2000;
+    await act(async () => {
+      fireVisibility('visible');
+      fireFocus(); // within throttle window -> ignored
+      await tick();
+      await tick();
+    });
+    assert.equal(snapshotFetches, 2, 'visibilitychange + immediate focus are throttled into one snapshot read');
+    assert.equal(surfaceRefreshes, 1, 'updated history refreshes surface');
+    assert.match(JSON.stringify(renderer!.toJSON()), /后台已完成回复/);
+
+    // 2) Next return after throttle sees an active_turn and attaches SSE immediately.
+    snapshotPhase = 'bg_running';
+    fakeNow += 2000;
+    await act(async () => {
+      fireFocus();
+      await tick();
+      await tick();
+    });
+    assert.equal(snapshotFetches, 3);
+    assert.equal(renderer!.root.findAllByProps({ className: 'send-btn stop' }).length, 1, 'active turn reattached on foreground');
+    assert.match(JSON.stringify(renderer!.toJSON()), /正在思考…/);
+
+    // 3) While stream is active, another visibility/focus does NOT poll or disrupt the live stream.
+    fakeNow += 5000;
+    await act(async () => {
+      fireVisibility('visible');
+      fireFocus();
+      await tick();
+    });
+    assert.equal(snapshotFetches, 3, 'active stream suppresses redundant foreground snapshot polling');
+    streamController.close();
+  } finally {
+    Date.now = origDateNow;
+    await act(async () => renderer?.unmount());
+    globalThis.fetch = saved;
+    if (oldLocation) Object.defineProperty(globalThis, 'location', oldLocation); else Reflect.deleteProperty(globalThis, 'location');
+    if (oldDocument) Object.defineProperty(globalThis, 'document', oldDocument); else Reflect.deleteProperty(globalThis, 'document');
+    if (oldWindow) Object.defineProperty(globalThis, 'window', oldWindow); else Reflect.deleteProperty(globalThis, 'window');
+  }
+});
