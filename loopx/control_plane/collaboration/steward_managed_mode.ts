@@ -18,6 +18,7 @@ import {EffectiveAction} from "../quota/effective_action.generated.ts";
 import {projectTurnBoundary, turnPlanWorkSource} from "../quota/turn_envelope.ts";
 import {projectGoalCreationExecutionRequest} from "../goals/creation_execution.ts";
 import {
+  headBindingExplicitlyBindsCurrentHead,
   isCommentedRequestChangesObjection,
   parseHeadCommitTime,
 } from "../capabilities/pr_review_approval_closeout.ts";
@@ -1192,6 +1193,10 @@ function actionableExactHeadReviewVerdict(
       : null;
     coversHeadCommit = submittedMs !== null && submittedMs >= headCommitTime;
   }
+  const explicitHeadBinding = headBindingExplicitlyBindsCurrentHead(review.head_binding);
+  const explicitlyBindsHead = explicitHeadBinding !== null
+    ? explicitHeadBinding
+    : review.explicitly_binds_head === true;
   if (
     isCommentedRequestChangesObjection({
       state,
@@ -1199,7 +1204,7 @@ function actionableExactHeadReviewVerdict(
       isPrAuthor: review.author_is_pr_author === true,
       reviewerDeclaration: review.reviewer_declaration,
       coversHeadCommit,
-      explicitlyBindsHead: review.explicitly_binds_head === true,
+      explicitlyBindsHead,
     })
   ) {
     return "REQUEST_CHANGES";

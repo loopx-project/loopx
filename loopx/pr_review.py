@@ -872,6 +872,7 @@ def _review_conclusion(
             "reviewer": review_author or reviewer_login,
             "submitted_at": review.get("submittedAt"),
             "invalid_reasons": reasons,
+            "head_binding": body_check["head_binding"],
         }, body_check["valid"] is True, reviewer_declaration
 
     evaluations = [evaluate(review) for review in reviews]

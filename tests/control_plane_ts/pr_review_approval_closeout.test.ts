@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
+  headBindingExplicitlyBindsCurrentHead,
   isCommentedRequestChangesObjection,
   planPrReviewApprovalCloseout,
   selectPrReviewConclusion,
@@ -770,6 +771,7 @@ test("reattributed pre-head short COMMENTED objection retains historical attribu
     invalidReasons?: string[];
     reviewerDeclaration?: string;
     explicitlyBindsHead?: boolean;
+    headBindingSource?: string;
   };
 
   function runScenario(
@@ -777,6 +779,10 @@ test("reattributed pre-head short COMMENTED objection retains historical attribu
     reviews: readonly TimedReview[],
     reviewDecision: string | null,
   ) {
+    const headBindingFor = (row: TimedReview) => ({
+      exact_head_mentioned: row.explicitlyBindsHead === true || row.valid,
+      source: row.headBindingSource ?? "review_body_visible_text",
+    });
     const newestFirst = [...reviews].sort(
       (a, b) => Date.parse(b.submittedAt) - Date.parse(a.submittedAt) || b.id - a.id,
     );
@@ -802,6 +808,7 @@ test("reattributed pre-head short COMMENTED objection retains historical attribu
           reviewer: row.login,
           state: row.state,
           submitted_at: row.submittedAt,
+          head_binding: headBindingFor(row),
           ...(row.invalidReasons ? {invalid_reasons: row.invalidReasons} : {}),
         },
       })),
@@ -837,6 +844,7 @@ test("reattributed pre-head short COMMENTED objection retains historical attribu
         reviewer: row.login,
         state: row.state,
         submitted_at: row.submittedAt,
+        head_binding: headBindingFor(row),
         ...(row.invalidReasons ? {invalid_reasons: row.invalidReasons} : {}),
         ...(row.reviewerDeclaration ? {reviewer_declaration: row.reviewerDeclaration} : {}),
       })),
@@ -874,6 +882,7 @@ test("reattributed pre-head short COMMENTED objection retains historical attribu
                     ? "REQUEST_CHANGES"
                     : null,
               valid_verdict_review: row.valid,
+              head_binding: headBindingFor(row),
               explicitly_binds_head: row.explicitlyBindsHead === true || row.valid,
               reviewer_declaration: row.reviewerDeclaration ?? null,
               author_login: row.login,
@@ -980,7 +989,7 @@ test("reattributed pre-head short COMMENTED objection retains historical attribu
   assert.equal(currentShort.stewardRcCount, 1);
   assert.equal(currentShort.stewardApproveCount, 0);
 
-  // (3) Pre-head timestamp with explicit current-head SHA binding (clock skew) still blocks HEAD.
+  // (3a) Pre-head timestamp with explicit current-head SHA binding on a short comment (clock skew) blocks HEAD.
   const explicitHeadBound = runScenario(
     "pr-author",
     [
@@ -1013,6 +1022,91 @@ test("reattributed pre-head short COMMENTED objection retains historical attribu
   assert.equal(explicitHeadBound.selectedReview.id, 721);
   assert.equal(explicitHeadBound.closeout.status, "verification_required");
   assert.equal(explicitHeadBound.stewardRcCount, 1);
+
+  // (3b) Pre-head timestamp with full compliant bilingual body explicitly bound to HEAD (only formal_review_state_required,
+  // zero review_body:* failures) MUST block HEAD identically across all consumers.
+  const explicitHeadFullBilingual = runScenario(
+    "pr-author",
+    [
+      {
+        id: 723,
+        login: "peer-reviewer",
+        state: "COMMENTED",
+        head: HEAD,
+        submittedAt: PRE_HEAD_AT,
+        valid: false,
+        verdict: "REQUEST_CHANGES",
+        invalidReasons: ["formal_review_state_required"],
+        explicitlyBindsHead: true,
+      },
+      {
+        id: 724,
+        login: "approver",
+        state: "APPROVED",
+        head: HEAD,
+        submittedAt: POST_HEAD_APPROVE_AT,
+        valid: true,
+        verdict: "APPROVE",
+      },
+    ],
+    "APPROVED",
+  );
+  assert.equal(explicitHeadFullBilingual.selectedReview.id, 723);
+  assert.equal(explicitHeadFullBilingual.closeout.status, "verification_required");
+  assert.deepEqual(
+    (explicitHeadFullBilingual.closeout.blocking_reviews as Array<{review_id: number; on_approved_head: boolean}>).map(
+      (row) => ({review_id: row.review_id, on_approved_head: row.on_approved_head}),
+    ),
+    [{review_id: 723, on_approved_head: true}],
+  );
+  assert.equal(explicitHeadFullBilingual.stewardRcCount, 1);
+  assert.equal(explicitHeadFullBilingual.stewardApproveCount, 0);
+
+  // (3c) Untrusted head_binding provenance fails closed under clock skew across all consumers.
+  assert.equal(
+    headBindingExplicitlyBindsCurrentHead({exact_head_mentioned: true, source: "review_body_visible_text"}),
+    true,
+  );
+  assert.equal(
+    headBindingExplicitlyBindsCurrentHead({exact_head_mentioned: false, source: "review_body_visible_text"}),
+    false,
+  );
+  assert.equal(
+    headBindingExplicitlyBindsCurrentHead({exact_head_mentioned: true, source: "untrusted"}),
+    false,
+  );
+  const untrustedBinding = runScenario(
+    "pr-author",
+    [
+      {
+        id: 725,
+        login: "peer-reviewer",
+        state: "COMMENTED",
+        head: HEAD,
+        submittedAt: PRE_HEAD_AT,
+        valid: false,
+        verdict: "REQUEST_CHANGES",
+        invalidReasons: ["formal_review_state_required"],
+        explicitlyBindsHead: true,
+        headBindingSource: "untrusted",
+      },
+      {
+        id: 726,
+        login: "approver",
+        state: "APPROVED",
+        head: HEAD,
+        submittedAt: POST_HEAD_APPROVE_AT,
+        valid: true,
+        verdict: "APPROVE",
+      },
+    ],
+    "APPROVED",
+  );
+  assert.equal(untrustedBinding.selectedReview.id, 726);
+  assert.equal(untrustedBinding.closeout.status, "clear");
+  assert.deepEqual(untrustedBinding.closeout.blocking_reviews, []);
+  assert.equal(untrustedBinding.stewardRcCount, 0);
+  assert.equal(untrustedBinding.stewardApproveCount, 1);
 
   // (4) Existing formal CHANGES_REQUESTED on OLD head is NOT overwritten by either a reattributed
   // pre-head short COMMENTED review or a genuine current-head short COMMENTED review by the same reviewer.

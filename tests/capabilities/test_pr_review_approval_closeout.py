@@ -705,7 +705,7 @@ def test_cross_entrypoint_reattributed_pre_head_short_objection_vs_current_short
         (44, True),
     ]
 
-    # (3) Pre-head timestamp with explicit full HEAD SHA in body (clock skew) still blocks HEAD.
+    # (3a) Pre-head timestamp (5s clock skew) with short comment explicitly bound to full HEAD SHA blocks all 4 entrypoints.
     explicit_head_short = review(45, "COMMENTED", login="peer-reviewer", head=HEAD) | {
         "author_association": "MEMBER",
         "body": f"Blocking issue at {HEAD}.\n\nEnglish verdict: REQUEST_CHANGES - fix required.\n",
@@ -719,12 +719,77 @@ def test_cross_entrypoint_reattributed_pre_head_short_objection_vs_current_short
         reviews=[explicit_head_short, valid_approve],
     )
     assert out_explicit["steward_signal"]["review_summary"]["effective_verdict"] == "REQUEST_CHANGES"
+    assert len(out_explicit["steward_rc_items"]) == 1
+    assert len(out_explicit["steward_approve_items"]) == 0
+    assert out_explicit["direct_conclusion"]["valid"] is False
     assert out_explicit["direct_conclusion"]["verdict"] == "REQUEST_CHANGES"
+    assert out_explicit["direct_conclusion"]["head_binding"] == {
+        "exact_head_mentioned": True,
+        "source": "review_body_visible_text",
+    }
     assert out_explicit["readiness"]["ready"] is False
     assert out_explicit["closeout"]["status"] == "verification_required"
     assert [(row["review_id"], row["on_approved_head"]) for row in out_explicit["closeout"]["blocking_reviews"]] == [
         (45, True),
     ]
+
+    # (3b) Pre-head timestamp (5s clock skew) with full compliant bilingual body explicitly bound to HEAD
+    # (only formal_review_state_required, zero review_body:* failures) MUST ALSO block all 4 entrypoints.
+    explicit_head_bilingual = review(46, "COMMENTED", login="peer-reviewer", head=HEAD) | {
+        "author_association": "MEMBER",
+        "body": _valid_bilingual_body(HEAD, verdict="REQUEST_CHANGES"),
+        "submitted_at": "2026-12-08T04:59:55Z",
+    }
+    out_explicit_bilingual = _run_all_four_entrypoints(
+        monkeypatch,
+        pr_author="contributor",
+        reviewer_login="maintainer",
+        review_decision="APPROVED",
+        reviews=[explicit_head_bilingual, valid_approve],
+    )
+    assert out_explicit_bilingual["steward_signal"]["review_summary"]["effective_verdict"] == "REQUEST_CHANGES"
+    assert len(out_explicit_bilingual["steward_rc_items"]) == 1
+    assert len(out_explicit_bilingual["steward_approve_items"]) == 0
+    assert out_explicit_bilingual["direct_conclusion"]["valid"] is False
+    assert out_explicit_bilingual["direct_conclusion"]["verdict"] == "REQUEST_CHANGES"
+    assert out_explicit_bilingual["direct_conclusion"]["invalid_reasons"] == ["formal_review_state_required"]
+    assert out_explicit_bilingual["direct_conclusion"]["head_binding"] == {
+        "exact_head_mentioned": True,
+        "source": "review_body_visible_text",
+    }
+    assert out_explicit_bilingual["readiness"]["ready"] is False
+    assert out_explicit_bilingual["closeout"]["status"] == "verification_required"
+    assert [
+        (row["review_id"], row["on_approved_head"])
+        for row in out_explicit_bilingual["closeout"]["blocking_reviews"]
+    ] == [(46, True)]
+
+    # (3c) Pre-head timestamp (5s clock skew) with unbound stale bilingual body (references OLD, or hides HEAD
+    # in an HTML comment) MUST be filtered consistently across all 4 entrypoints.
+    for review_id, stale_body in (
+        (47, _valid_bilingual_body(OLD, verdict="REQUEST_CHANGES")),
+        (48, f"<!-- {HEAD} -->\n" + _valid_bilingual_body(OLD, verdict="REQUEST_CHANGES")),
+    ):
+        unbound_stale = review(review_id, "COMMENTED", login="peer-reviewer", head=HEAD) | {
+            "author_association": "MEMBER",
+            "body": stale_body,
+            "submitted_at": "2026-12-08T04:59:55Z",
+        }
+        out_unbound = _run_all_four_entrypoints(
+            monkeypatch,
+            pr_author="contributor",
+            reviewer_login="maintainer",
+            review_decision="APPROVED",
+            reviews=[unbound_stale, valid_approve],
+        )
+        assert out_unbound["steward_signal"]["review_summary"]["effective_verdict"] == "APPROVE"
+        assert len(out_unbound["steward_rc_items"]) == 0
+        assert len(out_unbound["steward_approve_items"]) == 1
+        assert out_unbound["direct_conclusion"]["valid"] is True
+        assert out_unbound["direct_conclusion"]["verdict"] == "APPROVE"
+        assert out_unbound["readiness"]["ready"] is True
+        assert out_unbound["closeout"]["status"] == "clear"
+        assert out_unbound["closeout"]["blocking_reviews"] == []
 
     # (4) Existing formal CHANGES_REQUESTED on OLD head is NOT overwritten by a reattributed pre-head
     # short COMMENTED review OR by a genuine current-head short COMMENTED review from the same reviewer.

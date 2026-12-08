@@ -73,16 +73,25 @@ function coversHeadCommit(
   return submittedTimeMs !== null && submittedTimeMs >= headCommitTime;
 }
 
+export function headBindingExplicitlyBindsCurrentHead(value: unknown): boolean | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const binding = value as JsonObject;
+  if (binding.source !== "review_body_visible_text") return false;
+  return binding.exact_head_mentioned === true;
+}
+
 function conclusionExplicitlyBindsHead(conclusion: JsonObject): boolean {
-  if (conclusion.valid === true || conclusion.exact_head_mentioned === true) return true;
-  if (!Array.isArray(conclusion.invalid_reasons)) return false;
-  const reasons = conclusion.invalid_reasons.filter((item): item is string => typeof item === "string");
-  const bodyChecked = reasons.some(
-    (reason) => reason === "review_body_missing_standalone_bilingual_format" || reason.startsWith("review_body:"),
-  );
-  return bodyChecked
-    && !reasons.includes("review_not_bound_to_current_head")
-    && !reasons.includes("review_body:missing_exact_head");
+  const reasons = Array.isArray(conclusion.invalid_reasons)
+    ? conclusion.invalid_reasons.filter((item): item is string => typeof item === "string")
+    : [];
+  if (reasons.includes("review_not_bound_to_current_head")) {
+    return false;
+  }
+  const explicitBinding = headBindingExplicitlyBindsCurrentHead(conclusion.head_binding);
+  if (explicitBinding !== null) {
+    return explicitBinding;
+  }
+  return conclusion.valid === true;
 }
 
 /** Explicit COMMENTED REQUEST_CHANGES objection from a non-author reviewer
@@ -130,7 +139,7 @@ function isEffectiveCommentedOpinion(
   const authorFallback = isPrAuthor
     && conclusion.valid === true
     && (verdict === "APPROVE" || verdict === "REQUEST_CHANGES");
-  const commentedObjection = isCommentedRequestChangesObjection({
+  const commentedObjection = row.head === head && isCommentedRequestChangesObjection({
     state: row.state,
     verdict: conclusion.verdict,
     isPrAuthor,

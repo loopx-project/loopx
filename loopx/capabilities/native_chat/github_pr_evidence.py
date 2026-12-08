@@ -20,7 +20,6 @@ from ..pr_review_queue.review_body import (
     check_review_body,
     english_review_verdict,
     reviewer_declaration_lines,
-    visible_review_text,
 )
 from ...control_plane.runtime.time import chronology_key, parse_timestamp
 from ...control_plane.todos.list_readback import list_goal_todos
@@ -313,8 +312,9 @@ def _extract_review_record(
         and state == "COMMENTED"
         and author_owned_review_title_matches(body, verdict)
     )
+    body_check_behavior = check_review_body(body, head_oid=head_oid, behavior_bearing=True)
     bilingual_valid = bool(
-        check_review_body(body, head_oid=head_oid, behavior_bearing=True)["valid"]
+        body_check_behavior["valid"]
         or check_review_body(body, head_oid=head_oid, behavior_bearing=False)["valid"]
     )
     formal_matches_verdict = (
@@ -356,9 +356,8 @@ def _extract_review_record(
         if head_commit_ts is None
         else (submitted_ts is not None and submitted_ts[0] >= head_commit_ts[0])
     )
-    body_mentions_head = bool(
-        head_oid and head_oid.casefold() in visible_review_text(body).casefold()
-    )
+    head_binding = body_check_behavior["head_binding"]
+    body_mentions_head = head_binding["exact_head_mentioned"] is True
     record: dict[str, Any] = {
         "id": str(review.get("id") or review.get("node_id") or "").strip() or None,
         "url": str(review.get("url") or review.get("html_url") or "").strip() or None,
@@ -378,6 +377,7 @@ def _extract_review_record(
     }
     if not covers_head_commit:
         record["covers_head_commit"] = False
+        record["head_binding"] = head_binding
         if valid_verdict_review or body_mentions_head:
             record["explicitly_binds_head"] = True
     return record

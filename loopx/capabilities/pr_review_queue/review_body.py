@@ -317,7 +317,10 @@ def check_review_body(body: str, *, head_oid: str, behavior_bearing: bool) -> di
             reasons.append(f"missing_section:{label}")
         elif sizes[label] < floor:
             reasons.append(f"section_too_short:{label}:{sizes[label]}<{floor}")
-    if not head_oid or head_oid.casefold() not in "\n".join(visible_lines).casefold():
+    exact_head_mentioned = bool(
+        head_oid and head_oid.casefold() in "\n".join(visible_lines).casefold()
+    )
+    if not exact_head_mentioned:
         reasons.append("missing_exact_head")
     verdicts = _english_verdicts(body)
     verdict = verdicts[0] if len(verdicts) == 1 else None
@@ -327,4 +330,8 @@ def check_review_body(body: str, *, head_oid: str, behavior_bearing: bool) -> di
         reasons.append("missing_english_verdict")
     return {"valid": not reasons, "invalid_reasons": reasons,
             "section_lengths": sizes, "minimum_prose_characters": floors,
-            "verdict": verdict, "evidence_truth_verified": False}
+            "verdict": verdict, "evidence_truth_verified": False,
+            "head_binding": {
+                "exact_head_mentioned": exact_head_mentioned,
+                "source": "review_body_visible_text",
+            }}
