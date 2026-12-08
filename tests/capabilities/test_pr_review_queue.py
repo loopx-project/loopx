@@ -1056,7 +1056,7 @@ def test_cross_family_coverage_preserves_dissent_and_lifecycle_boundaries():
     assert row["review_conclusion"] == _model_queue_row(pr, family=None)["review_conclusion"]
     assert row["review_conclusion"]["verdict"] == "REQUEST_CHANGES"
     assert row["review_action_kind"] == "rereview_pull_request_exact_head"
-    for changes in ({"isDraft": True}, {"state": "MERGED"}, {"state": "CLOSED"}, {"reviews_complete": False}):
+    for changes in ({"isDraft": True}, {"state": "MERGED"}, {"state": "CLOSED"}):
         updated = pr | changes
         assert _model_queue_row(updated) == _model_queue_row(updated, family=None)
 

@@ -56,6 +56,7 @@ from .executor import (
 )
 from .host_binding import HostResultWithSessionCandidate
 from .host_candidate import (
+    HOST_RESULT_VISION_DELTA_GUIDANCE,
     PUBLIC_SAFE_HOST_RESULT_EVIDENCE_GUIDANCE,
     assert_turn_host_request_version,
     execution_profile_present,
@@ -827,6 +828,7 @@ def _render_prompt(
 
         instructions.append(replan_prompt_instruction(
             _mapping(model_request.get("detail_ref")), packet_path="detail_ref.replan_action_packet"))
+    instructions.append(HOST_RESULT_VISION_DELTA_GUIDANCE)
     instructions.extend(request.get("capability_instructions") or ())
     checkpointed_approval = (checked["checkpointed_write_approval"] if checked is not None
         else _mapping(envelope.get("boundary")).get("checkpointed_boundary_authority"))

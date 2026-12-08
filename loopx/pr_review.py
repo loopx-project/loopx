@@ -986,9 +986,10 @@ def _normalize_pr(
         if ready_at is not None
         else 0.0
     )
+    active_model_family = reviewer_model_family if raw_state == "OPEN" and not pr.get("isDraft") else None
     conclusion = _review_conclusion(pr, reviewer_login=reviewer_login,
         behavior_bearing=bool({item["area"] for item in files} & (CODE_AREAS | BEHAVIORAL_POLICY_AREAS)),
-        reviewer_model_family=reviewer_model_family if raw_state == "OPEN" and not pr.get("isDraft") else None)
+        reviewer_model_family=active_model_family)
     independent = conclusion.pop("independent_review", None)
     cross_model_review_needed = conclusion.pop("cross_model_review_needed", False)
     item: dict[str, Any] = {
@@ -1056,6 +1057,7 @@ def _normalize_pr(
             repository=effective_repository,
             review_threads=_as_dict(pr.get("review_thread_summary")),
             cross_model_review_needed=cross_model_review_needed,
+            review_history_incomplete=bool(active_model_family) and pr.get("reviews_complete") is False,
             private_verify_tree_mount=private_verify_tree_mount,
         )
     )
