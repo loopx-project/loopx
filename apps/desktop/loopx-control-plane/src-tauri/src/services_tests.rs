@@ -2498,6 +2498,19 @@ fn declared_machine_source_remains_authoritative_while_unloaded() {
 #[cfg(unix)]
 fn runtime_alignment_requires_exact_identity_and_keeps_recovery_codes() {
     use std::os::unix::process::ExitStatusExt;
+    assert_eq!(
+        managed_runtime_alignment_args("/abs/loopx"),
+        [
+            "--format",
+            "json",
+            "update",
+            "activate",
+            "--service",
+            "chat",
+            "--runtime-executable",
+            "/abs/loopx",
+        ]
+    );
     let identity = serde_json::json!({"release_id":"selected"});
     let output = |payload: serde_json::Value, exit| {
         Some(std::process::Output {
@@ -2507,9 +2520,17 @@ fn runtime_alignment_requires_exact_identity_and_keeps_recovery_codes() {
         })
     };
     let mut payload = serde_json::json!({"schema_version":"loopx_runtime_service_activation_v1",
-        "service":"all", "ok":true, "status":"aligned", "readiness_verified":true, "runtime_identity":identity});
+        "service":"chat", "ok":true, "status":"aligned", "readiness_verified":true, "runtime_identity":identity});
     assert!(managed_runtime_alignment_result(output(payload.clone(), 0), Some(&identity)).is_ok());
     assert!(managed_runtime_alignment_result(output(payload.clone(), 1), Some(&identity)).is_err());
+    let mut wrong_service = payload.clone();
+    wrong_service["service"] = "all".into();
+    assert_eq!(
+        managed_runtime_alignment_result(output(wrong_service, 0), Some(&identity))
+            .unwrap_err()
+            .to_string(),
+        "service_runtime_alignment_unavailable"
+    );
     payload["readiness_verified"] = false.into();
     assert!(managed_runtime_alignment_result(output(payload.clone(), 0), Some(&identity)).is_err());
     payload["readiness_verified"] = true.into();

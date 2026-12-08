@@ -237,13 +237,16 @@ cannot qualify a broken executable. Core also qualifies non-editable wheel
 fingerprints: a local reuse fence, not publisher or source attestation. Older
 CLIs without that readback can use the automatic App-owned fallback.
 
-When the App selects a different runtime, the standard macOS status and Chat
-LaunchAgents must load that executable too. Restarting an unchanged LaunchAgent
+When the App selects a different runtime, the standard macOS Core Chat
+LaunchAgent must load that executable too. Restarting an unchanged LaunchAgent
 only starts its previous runtime again. Before opening the workspace, the App
-uses Core's existing `update activate` owner to align the pair, preserving their
-registry, runtime root, accounts, tool arguments and log configuration. The
-user's CLI command and installation remain unchanged. Already matching services
-are reused without another activation command or restart.
+uses Core's existing `update activate --service chat --runtime-executable` owner
+to align Core without requiring or restarting an optional standalone Status
+LaunchAgent, preserving its registry, runtime root, accounts, tool arguments
+and log configuration. The user's CLI command and installation remain
+unchanged. Already matching services are reused without another activation
+command or restart. Full-service CLI upgrades continue to use `--service all`
+for both status and Chat.
 
 The transition holds the existing Chat ingress fence and waits for accepted
 work before changing either service. It verifies the loaded manager arguments,
@@ -278,8 +281,8 @@ apply the same role and unchanged-data-route checks before restoring services.
 可验证，已有请求仍受保护；检查更新、安装重启和显式运行时选择保留原有边界。旧 Core
 尚不支持对齐时会继续检测可用运行时，不回退到反复终止旧服务。
 
-开发诊断可使用 `loopx --format json update activate --service all
---runtime-executable /absolute/path/to/loopx`：这是会切换服务的操作，保留原工作区和
+开发诊断可使用 `loopx --format json update activate --service chat
+--runtime-executable /absolute/path/to/loopx`（或 `--service all` 对齐全部托管服务）：这是会切换服务的操作，保留原工作区和
 请求保护，不安装软件或更改终端 CLI。结果中的 `runtime_identity` 与
 `readiness_verified` 分别表示目标身份与真实 HTTP 验证；安装检查成功不等于工作区
 资源齐全。`service_runtime_route_unverified` 表示配置来源无法验证，

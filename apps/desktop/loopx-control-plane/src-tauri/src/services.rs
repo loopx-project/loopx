@@ -405,6 +405,20 @@ pub(crate) fn parse_workbench_launch_url(
     Ok(parsed)
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn managed_runtime_alignment_args(executable: &str) -> [&str; 8] {
+    [
+        "--format",
+        "json",
+        "update",
+        "activate",
+        "--service",
+        "chat",
+        "--runtime-executable",
+        executable,
+    ]
+}
+
 #[cfg(target_os = "macos")]
 fn align_managed_runtime(
     runtime: &SelectedRuntime,
@@ -423,16 +437,7 @@ fn align_managed_runtime(
     }
     let mut command = Command::new(&runtime.executable);
     configure_runtime_environment(&mut command);
-    command.args([
-        "--format",
-        "json",
-        "update",
-        "activate",
-        "--service",
-        "all",
-        "--runtime-executable",
-        &runtime.executable,
-    ]);
+    command.args(managed_runtime_alignment_args(&runtime.executable));
     managed_runtime_alignment_result(
         timed_output_with_timeout(command, Duration::from_secs(60)),
         runtime.identity.as_ref(),
@@ -449,7 +454,7 @@ fn managed_runtime_alignment_result(
         .and_then(|result| serde_json::from_slice::<serde_json::Value>(&result.stdout).ok());
     let Some(payload) = payload.filter(|value| {
         value["schema_version"] == "loopx_runtime_service_activation_v1"
-            && value["service"] == "all"
+            && value["service"] == "chat"
     }) else {
         return Err(ServiceError("service_runtime_alignment_unavailable".into()));
     };

@@ -128,7 +128,7 @@ def register_update_command(
     update_parser.add_argument("--port", type=int,
         help="With update activate --service chat, select its loopback port (default: 8767).")
     update_parser.add_argument("--runtime-executable",
-        help="With update activate --service all, align managed services with this qualified runtime while retaining their data and account routes.")
+        help="With update activate (--service all or --service chat), align managed services with this qualified runtime while retaining their data and account routes.")
     update_parser.add_argument(
         "--archive-url",
         help="Explicit tarball URL passed to the installer as LOOPX_ARCHIVE_URL.",
@@ -175,8 +175,8 @@ def handle_update_command(
                 raise ValueError("use update activate only with --service, --port and --runtime-executable; no installation is performed")
             if args.port is not None and args.service != "chat":
                 raise ValueError("--port requires update activate --service chat")
-            if args.runtime_executable is not None and args.service == "chat":
-                raise ValueError("--runtime-executable requires update activate --service all")
+            if args.runtime_executable is not None and args.port is not None:
+                raise ValueError("--runtime-executable cannot be combined with --port")
             from ..runtime_activation import activate_runtime_services
             options = {"runtime_executable": args.runtime_executable} if args.runtime_executable is not None else {}
             payload = activate_runtime_services(service=args.service or "all", port=args.port if args.port is not None else 8767, **options)
