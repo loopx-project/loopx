@@ -6,7 +6,7 @@ boundaries. DSH and optional cloud hosts share this exact result contract.
 """
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from copy import deepcopy
 from hashlib import sha256
 import json
@@ -159,6 +159,28 @@ class TurnHostReplayRequest:
         if encode_rpc_json(wire) == self.checked_wire:
             return captured_turn_host_input(request)
         return _complete_loopx_turn_host_request(request)
+
+
+def validate_turn_preview_request(
+    plan: Mapping[str, Any], transaction: Mapping[str, Any], *,
+    resume_existing_turn: bool,
+    role_write_scope: Callable[[Mapping[str, Any]], str | None] | None,
+) -> None:
+    route = plan.get("route")
+    boundary = plan.get("boundary")
+    turn_key = transaction.get("turn_key")
+    if (
+        not resume_existing_turn and role_write_scope is not None
+        and plan.get("ok") is True
+        and isinstance(boundary, Mapping) and boundary.get("inspection_only") is not True
+        and isinstance(turn_key, str) and TURN_KEY_RE.fullmatch(turn_key) is not None
+        and isinstance(route, Mapping) and route.get("kind") in ("blocked", "wait")
+        and route.get("would_invoke_host") is False and route.get("selected_todo") is None
+    ):
+        return
+    request = TurnHostReplayRequest(explicit_replay=False).initial(plan)
+    if role_write_scope is not None and isinstance(route, Mapping) and route.get("would_invoke_host") is True:
+        complete_turn_host_source(request, required_write_scope=role_write_scope(request))
 
 
 def _bounded(value: Any, *, limit: int) -> str:

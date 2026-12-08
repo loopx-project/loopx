@@ -92,15 +92,17 @@ interface CodexRoleConfiguration {
   operator_input: boolean;
 }
 
-export function resolveCodexRoleIterationContext(
-  predecessor: unknown,
-  requested: unknown,
-): Pick<CodexRoleConfiguration, "iteration_context"> {
+export function resolveCodexRoleConfiguration(
+  predecessor: unknown, requested: unknown, operatorInput: unknown,
+): CodexRoleConfiguration {
   const iteration_context = predecessor == null ? "fresh" : "resume";
   if (requested != null && requested !== iteration_context) {
     throw new EffectRuntimeRequestError(`Codex role preview requires ${iteration_context} context`);
   }
-  return { iteration_context };
+  return {
+    host: "codex-cli", execution_mode: "isolated-headless", iteration_context,
+    operator_input: operatorInput === true,
+  };
 }
 
 export interface TurnJournalInspection {
@@ -910,12 +912,9 @@ export function interpretTurnJournal(
   const result = projectTurnJournalInspection(interpretTurnJournalEffect(request));
   const host = asObject(asObject(request.journal.plan).host);
   if (result.journal_consistent && Object.hasOwn(host, "codex_role_preview")) {
-    result.codex_role_configuration = {
-      host: "codex-cli",
-      execution_mode: "isolated-headless",
-      ...resolveCodexRoleIterationContext(host.codex_role_predecessor, null),
-      operator_input: host.codex_role_operator_input === true,
-    };
+    result.codex_role_configuration = resolveCodexRoleConfiguration(
+      host.codex_role_predecessor, null, host.codex_role_operator_input,
+    );
   }
   return result;
 }

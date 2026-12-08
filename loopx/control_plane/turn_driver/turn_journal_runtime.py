@@ -111,6 +111,17 @@ def _validate_codex_role_configuration(value: Any) -> bool:
     )
 
 
+def resolve_codex_role_configuration(
+    *, predecessor: str | None, requested: str | None, operator_input: bool = False,
+) -> dict[str, Any]:
+    profile = effect_runtime_result("turn.codex_role_context", {
+        "predecessor": predecessor, "requested": requested, "operator_input": operator_input,
+    })
+    if not isinstance(profile, dict) or not _validate_codex_role_configuration(profile):
+        raise ValueError("TypeScript Codex role configuration shape mismatch")
+    return profile
+
+
 def interpret_turn_journal_projection(
     journal: Mapping[str, Any],
     *,

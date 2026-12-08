@@ -4,6 +4,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from io import BytesIO, TextIOWrapper
 import json
+import os
 import runpy
 import subprocess
 import sys
@@ -47,7 +48,8 @@ def test_codex_role_fingerprint_resolves_default_home_before_reading_config(tmp_
 
 
 def _codex_fixture(root: Path, *, marker: str, expected: str, collide: bool, reset_usage: bool,
-                   queue_probe: Path | None = None, correction: str | None = None) -> Path:
+                   queue_probe: Path | None = None, complete: bool = False,
+                   correction: str | None = None) -> Path:
     source = r'''
 import json
 import os
@@ -117,7 +119,8 @@ elif prompt.startswith(("Worker return:", "Correct the original Turn receipt."))
         fields = fields["anyOf"][0]
     final = {key: "" for key in fields["properties"]}
     final.update(schema_version="loopx_turn_result_v0", turn_key=Path(__TURN_KEY__).read_text(),
-        result_kind="validated_progress", completed_phases=["host_execute", "typed_result"],
+        result_kind="validated_completion" if __COMPLETE__ else "validated_progress",
+        completed_phases=["host_execute", "typed_result"],
         classification="role_preview_fixture", summary="Read the artifact", recommended_action="Continue",
         next_action="Read the accepted artifact", path_delta_mode="unchanged",
         delivery_batch_scale="single_surface", delivery_outcome="outcome_progress",
@@ -171,6 +174,7 @@ print(json.dumps({"type": "turn.completed", "usage": tokens}), flush=True)
     replacements = {
         "__COLLIDE__": collide,
         "__RESET_USAGE__": reset_usage,
+        "__COMPLETE__": complete,
         "__CORRECTION__": correction,
         "__ACTIVITY__": str(root / "native-actions.jsonl"),
         "__MARKER__": marker,
@@ -187,6 +191,7 @@ print(json.dumps({"type": "turn.completed", "usage": tokens}), flush=True)
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 @pytest.mark.parametrize("case", [
     "accepted", "rejected", "aliased_session", "scope_mismatch", "recovered", "usage_reset",
+    "no_selected_work", "validator_workspace", "invalid_before_preparation", "canonical_validator",
     "corrected", "correction_rejected", "recover_correction",
 ])
 def test_c3_uses_first_party_codex_role_preview(tmp_path, monkeypatch, provider, case):
@@ -201,22 +206,204 @@ def test_c3_uses_first_party_codex_role_preview(tmp_path, monkeypatch, provider,
         goal_state.read_text().replace(marker, "work/" + marker)
         .replace(" priority=P0 -->", f" priority=P0 required_write_scopes={todo_scope} -->")
     )
+    if case == "no_selected_work":
+        goal_state.write_text(goal_state.read_text().replace("- [ ] [P0]", "- [x] [P0]").replace("status=open", "status=done"))
     registry.write_text(registry.read_text().replace('"docs/**"', '"work/**"'))
     smoke["initialize_canonical_source_fixture"](runtime, goal, state_path=goal_state, provider=provider)
     native_marker = smoke["_marker_value"](1)
     correction = {"corrected": "accepted", "correction_rejected": "rejected",
                   "recover_correction": "accepted"}.get(case)
     executable = _codex_fixture(tmp_path, marker=marker, expected=native_marker, collide=case == "aliased_session",
-        reset_usage=case == "usage_reset", correction=correction)
+        reset_usage=case == "usage_reset", complete=case == "canonical_validator", correction=correction)
     validator_marker = smoke["_marker_value"](2) if case == "rejected" else native_marker
     argv = smoke["_base_argv"](registry=registry, runtime=runtime, workspace=workspace, codex_bin=executable,
         model=None, timeout_seconds=25, expected_marker=validator_marker, turn_instance_id="first-party-roles")
     index = argv.index("--validation-command-json") + 1
     argv[index] = argv[index].replace(marker, "work/" + marker)
     preview = ["--codex-controller-worker-preview", "work"]
+    if case == "canonical_validator":
+        from loopx.control_plane.goals.acceptance import inspect_goal_acceptance
+        from loopx.control_plane.todos.mutation_api import add_goal_todo, update_goal_todo
+
+        evidence = tmp_path / "owned-validation.txt"
+        checker = write_python_host_fixture(tmp_path / "owned-checker",
+            f"#!{sys.executable}\nfrom pathlib import Path\n"
+            f"assert Path({'work/' + marker!r}).read_text() == {native_marker!r}\n"
+            f"Path({str(evidence)!r}).write_text('checked')\n")
+        todo = add_goal_todo(registry_path=registry, runtime_root_arg=str(runtime), goal_id=goal,
+            role="agent", text="Write the independently checked marker.", agent_id=smoke["AGENT_ID"],
+            claimed_by=smoke["AGENT_ID"], task_class="advancement_task", action_kind="advance",
+            required_write_scopes=["work/**"], validation_command_json=json.dumps([str(checker)]),
+            operation_id="fixture-role-verified-task")
+        assert todo["ok"], todo
+        base = [*argv[:index - 1], *argv[index + 1:], *preview]
+        code, invalid = smoke["_run_cli"]([*base, "--validation-from-task", "--execute"])
+        assert code == 1 and "requires an exact Todo" in invalid["error"]
+        code, invalid = smoke["_run_cli"]([*base, "--validation-from-task", "--todo-id", smoke["TODO_ID"], "--execute"])
+        assert code == 1 and "existing independent argv validation declaration" in invalid["error"]
+        assert all(value is False for value in invalid["effects"].values())
+        assert not (tmp_path / "native-actions.jsonl").exists() and not evidence.exists()
+        selected = [*base, "--todo-id", todo["todo_id"], "--validation-from-task"]
+        code, profile = smoke["_run_cli"](selected)
+        assert code == 0 and profile["route"]["selected_todo_id"] == todo["todo_id"], profile
+        assert all(value is False for value in profile["effects"].values())
+        assert not (tmp_path / "native-actions.jsonl").exists() and not evidence.exists()
+        fingerprint = profile["role_launch_fingerprint"]
+        assert len(fingerprint) == 64
+        confirm = [*selected, "--execute", "--expect-role-launch-fingerprint"]
+        code, stale = smoke["_run_cli"]([*confirm, "0" * 64])
+        assert code == 1 and stale["error_code"] == "codex_role_review_changed", stale
+        assert not any(stale["effects"].values())
+        assert not (tmp_path / "native-actions.jsonl").exists() and not evidence.exists()
+        assert smoke["_quota_spend_count"](runtime) == 0
+
+        registry_before_review = registry.read_bytes()
+        changed_registry = json.loads(registry_before_review)
+        changed_registry["goals"][0].setdefault("policy", {})["context_strategy"] = {"mode": "auto"}
+        registry.write_text(json.dumps(changed_registry))
+        code, rejected = smoke["_run_cli"]([*confirm, fingerprint])
+        assert code == 1 and rejected["error_code"] == "codex_role_review_changed", rejected
+        assert "automatic context strategy" in rejected["error"]
+        assert rejected["effects_scope"] == "current_invocation"
+        assert all(value is False for value in rejected["effects"].values())
+        registry.write_bytes(registry_before_review)
+
+        saved_checker = checker.with_suffix(".saved")
+        checker.rename(saved_checker)
+        code, rejected = smoke["_run_cli"]([*confirm, fingerprint])
+        assert code == 1 and rejected["error_code"] == "codex_role_review_changed", rejected
+        assert "validator executable is unavailable" in rejected["error"]
+        assert rejected["effects_scope"] == "current_invocation"
+        assert all(value is False for value in rejected["effects"].values())
+        assert not (tmp_path / "native-actions.jsonl").exists() and not evidence.exists()
+        assert not list((runtime / "goals" / goal / "turns").glob("*.json"))
+        assert smoke["_quota_spend_count"](runtime) == 0
+        saved_checker.rename(checker)
+
+        def revise_validator(operation_id, **declaration):
+            basis = inspect_goal_acceptance(registry_path=registry, runtime_root=str(runtime),
+                goal_id=goal, agent_id=smoke["AGENT_ID"], todo_id=todo["todo_id"])
+            result = update_goal_todo(registry_path=registry, runtime_root_arg=str(runtime),
+                goal_id=goal, todo_id=todo["todo_id"], role="agent", agent_id=smoke["AGENT_ID"],
+                update_expected_provider_revision=basis["provider_revision"],
+                update_operation_id=operation_id, **declaration)
+            assert result["status"] == "applied", result
+
+        revise_validator("fixture-legacy-validator", validation_command=str(checker))
+        code, rejected = smoke["_run_cli"]([*confirm, fingerprint])
+        assert code == 1 and rejected.get("error_code") == "codex_role_review_changed", rejected
+        assert "independent executable without arguments" in rejected["error"]
+        assert rejected["effects_scope"] == "current_invocation"
+        assert all(value is False for value in rejected["effects"].values())
+        assert not (tmp_path / "native-actions.jsonl").exists() and not evidence.exists()
+        assert not list((runtime / "goals" / goal / "turns").glob("*.json"))
+        assert smoke["_quota_spend_count"](runtime) == 0
+        code, invalid = smoke["_run_cli"](selected)
+        assert code == 1 and "independent executable without arguments" in invalid["error"], invalid
+        assert invalid.get("error_code") != "codex_role_review_changed"
+
+        revise_validator("fixture-restore-argv-validator", validation_command_json=json.dumps([str(checker)]),
+            validation_timeout_seconds=15)
+        code, profile = smoke["_run_cli"](selected)
+        assert code == 0 and profile["role_launch_fingerprint"] != fingerprint, profile
+        fingerprint = profile["role_launch_fingerprint"]
+        code, completed = smoke["_run_cli"]([*confirm, fingerprint])
+        assert code == 0 and completed["status"] == "committed", completed.get("error", completed)
+        assert completed["validation"]["status"] == "passed" and evidence.read_text() == "checked"
+        activity = tmp_path / "native-actions.jsonl"
+        before = activity.read_bytes()
+        index = base.index("--turn-instance-id")
+        retry = [*base[:index], *base[index + 2:], "--resume-turn-key", completed["resume_turn_key"], "--execute"]
+        code, rejected = smoke["_run_cli"]([*retry, "--validation-command-json", json.dumps([str(checker)])])
+        assert code == 1 and "differ from the original Turn" in rejected["error"], rejected
+        code, returned = smoke["_run_cli"]([*retry, "--validation-from-task"])
+        assert code == 0 and returned["replayed"] and not any(returned["effects"].values()), returned
+        assert activity.read_bytes() == before and smoke["_quota_spend_count"](runtime) == 1
+        return
+    if case == "invalid_before_preparation":
+        from loopx.control_plane.turn_driver import replan_successor_publication
+
+        preparation = []
+        monkeypatch.setattr(replan_successor_publication, "reconcile_settled_replan_successors",
+                            lambda **_: preparation.append("turn-start"))
+        checker = write_python_host_fixture(workspace / "work/checker", f"#!{sys.executable}\nprint('checked')\n")
+        for invalid, expected in (
+            (["--timeout-seconds", "0"], "positive deadline"),
+            (["--codex-sandbox", "read-only"], "workspace-write"),
+            (["--quiet-turn"], "another native tool or context strategy"),
+            (["--codex-controller-worker-preview", "missing"], "must exist outside"),
+            (["--codex-bin", str(tmp_path / "missing-codex")], "executable is unavailable"),
+            (["--validation-command-json", json.dumps([str(checker)])], "outside the role workspace"),
+        ):
+            code, result = smoke["_run_cli"]([*argv, *preview, *invalid, "--execute"])
+            assert code == 1 and expected in result.get("error", ""), result.get("error")
+            assert all(value is False for value in result["effects"].values())
+            assert not preparation
+        assert not (tmp_path / "native-actions.jsonl").exists()
+        assert not list((runtime / "goals" / goal / "turns").glob("*.json"))
+        assert smoke["_quota_spend_count"](runtime) == 0
+        return
+    if case == "validator_workspace":
+        checker = write_python_host_fixture(workspace / "work/checker", f"#!{sys.executable}\nprint('checked')\n")
+        validator_link = workspace / "checker-link"
+        try:
+            validator_link.symlink_to(checker)
+        except OSError:
+            validator_link = None
+        candidates = [str(checker), f"./{checker.relative_to(workspace).as_posix()}"]
+        if validator_link is not None:
+            candidates.append(str(validator_link))
+        monkeypatch.setenv("PATH", str(checker.parent) + os.pathsep + os.environ["PATH"])
+        candidates.append(checker.name)
+        for command in candidates:
+            argv[index] = json.dumps([command])
+            preview_code, refused = smoke["_run_cli"]([*argv, *preview])
+            assert preview_code == 1, refused.get("status")
+            assert "validator executable must be outside the role workspace" in refused.get("error", "")
+        assert not (tmp_path / "native-actions.jsonl").exists()
+        assert not list((runtime / "goals" / goal / "turns").glob("*.json"))
+        assert smoke["_quota_spend_count"](runtime) == 0
+        return
+    if case == "no_selected_work":
+        instance_flag = argv.index("--turn-instance-id")
+        read_args = [*argv[:instance_flag], *argv[instance_flag + 2:], *preview]
+        preview_code, planned = smoke["_run_cli"](read_args)
+        assert preview_code == 0, planned.get("error")
+        assert planned["status"] == "preview" and planned["dry_run"] is True
+        assert planned["route"] == {"kind": "blocked", "selected_todo_id": None, "would_invoke_host": False}
+        assert planned["codex_role_configuration"]["iteration_context"] == "fresh"
+        assert all(value is False for value in planned["effects"].values())
+        execute_code, refused = smoke["_run_cli"]([*read_args, "--execute"])
+        assert execute_code == 1 and "route is not host executable" in refused.get("error", ""), refused.get("error")
+        assert not (tmp_path / "native-actions.jsonl").exists()
+        assert not list((runtime / "goals" / goal / "turns").glob("*.json"))
+        assert smoke["_quota_spend_count"](runtime) == 0
+        return
     if case == "accepted":
         bad_code, invalid = smoke["_run_cli"]([*argv, *preview, "--iteration-context", "resume", "--execute"])
         assert bad_code == 1 and "requires fresh context" in invalid["error"]
+        assert not (tmp_path / "native-actions.jsonl").exists()
+        assert not list((runtime / "goals" / goal / "turns").glob("*.json"))
+        assert smoke["_quota_spend_count"](runtime) == 0
+        ordinary_code, ordinary = smoke["_run_cli"](argv)
+        assert ordinary_code == 0 and ordinary["dry_run"] is True, ordinary
+        assert "codex_role_configuration" not in ordinary
+        preview_code, planned = smoke["_run_cli"]([*argv, *preview])
+        assert preview_code == 0 and planned["status"] == "preview", planned
+        assert planned["dry_run"] is True
+        assert planned["codex_role_configuration"] == {
+            "host": "codex-cli", "execution_mode": "isolated-headless",
+            "iteration_context": "fresh", "operator_input": False,
+        }
+        assert all(value is False for value in planned["effects"].values())
+        assert "- native_iteration_context: fresh" in render_loopx_turn_execution_markdown(planned)
+        assert "- native_roles_observed: none" in render_loopx_turn_execution_markdown(planned)
+        assert not (tmp_path / "native-actions.jsonl").exists()
+        assert not list((runtime / "goals" / goal / "turns").glob("*.json"))
+        assert smoke["_quota_spend_count"](runtime) == 0
+    if case == "scope_mismatch":
+        preview_code, invalid = smoke["_run_cli"]([*argv, *preview])
+        assert preview_code == 1 and "must match the admitted task and goal scope" in invalid["error"]
         assert not (tmp_path / "native-actions.jsonl").exists()
         assert not list((runtime / "goals" / goal / "turns").glob("*.json"))
         assert smoke["_quota_spend_count"](runtime) == 0
@@ -272,6 +459,8 @@ def test_c3_uses_first_party_codex_role_preview(tmp_path, monkeypatch, provider,
         "host": "codex-cli", "execution_mode": "isolated-headless",
         "iteration_context": "fresh", "operator_input": False,
     }
+    if case == "accepted":
+        assert planned["codex_role_configuration"] == inspection["codex_role_configuration"]
     assert "host_attempt_usage" not in inspection and "host_attempt_usage" not in json.loads(first)
     calls = [json.loads(line) for line in activity.read_text().splitlines()]
     if case == "aliased_session":
@@ -370,10 +559,17 @@ def test_codex_role_context_strategy_preflight_avoids_turn_start(tmp_path, monke
     preview = [*argv, "--iteration-context", "fresh", "--codex-controller-worker-preview", "work", "--execute"]
     code, rejected = smoke["_run_cli"]([*preview, *strategy])
     assert code == 1 and "cannot adopt an automatic context strategy" in rejected["error"]
+    assert rejected.get("error_code") == "codex_role_context_strategy_incompatible"
     assert starts == []
     assert not (tmp_path / "native-actions.jsonl").exists()
     assert not list((runtime / "goals" / goal / "turns").glob("*.json"))
     assert smoke["_quota_spend_count"](runtime) == 0
+
+    before_retry = registry.read_bytes()
+    code, previewed = smoke["_run_cli"]([*preview[:-1], "--context-strategy-mode", "off"])
+    assert code == 0 and previewed["status"] == "preview", previewed
+    assert all(value is False for value in previewed["effects"].values())
+    assert registry.read_bytes() == before_retry
 
     code, accepted = smoke["_run_cli"]([*preview, "--context-strategy-mode", "off"])
     assert code == 0 and accepted["status"] == "committed", accepted
