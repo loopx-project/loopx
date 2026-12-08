@@ -57,6 +57,17 @@ In [test_verify_tree_release_invariants.py](../../../../../tests/control_plane/t
    - **Verified through production CLI (`quota should-run --agent-id agent-a`):** `blocked_successor_wait_candidates == []`, `effective_action == "autonomous_replan_required"`, `should_run is True`, and `autonomous_replan_obligation` carries `vision_acceptance_gap`.
    - **Positive control (TS owner `resume_planning.test.ts`):** When `agent-a` explicitly claims a dependent successor waiting on `todo_peer_c1`, `blocked_successor_items` retains that successor.
 
+An acknowledged open Vision with `as_needed` or an omitted advancement
+policy gets a one-hour recheck deadline from the accepted review's timestamp
+when it has no causal wait. Explicit `repeat_until_closed` keeps its existing
+handling. During this window the
+scheduler can wait for the deadline or an earlier known transition, without
+opening a model Turn for the unchanged Vision. At the deadline an outstanding
+gap can again require replan. A linked wait keeps its original condition, and
+independent ready work and newer evidence remain available earlier. File and
+SQLite coverage exercises the Codex entrypoint before and after the deadline,
+including an unrelated monitor, an exact wait, and original Turn replay.
+
 ## 3. Loop 3 Rewrite Subtraction Contract (For the Next Rewrite)
 
 When refactoring or rewriting the control plane toward a single TypeScript core (Issue #9852 / Loop 3), any candidate implementation MUST preserve these four properties against the frozen Verify Tree before deleting legacy Python projections:

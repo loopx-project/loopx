@@ -40,6 +40,23 @@ from .spend_sources import TURN_SCOPED_SLOT_SPEND_SOURCES
 HEARTBEAT_RECEIPT_SCHEMA_VERSION = "heartbeat_quota_receipt_v0"
 
 
+def turn_context_heartbeat_receipt(
+    payload: Mapping[str, object],
+) -> Mapping[str, object] | None:
+    """Recognize a current heartbeat receipt after required action selection."""
+    receipt = payload.get("heartbeat_receipt")
+    if (
+        payload.get("ok") is not True
+        or payload.get("should_run") is not True
+        or not isinstance(receipt, Mapping)
+        or receipt.get("status") not in ("committed", "replayed", "upgraded")
+        or receipt.get("selection_required") is True
+        or receipt.get("settlement_binding_owed") is True
+    ):
+        return None
+    return receipt
+
+
 def _expected_goal_ref(
     goal_id: str,
     goal_ref: Mapping[str, object] | None,
@@ -966,6 +983,8 @@ def heartbeat_receipt_view(
     }
     if details.get("closeout_required") is True:
         receipt["closeout_required"] = True
+    if "admitted_directory_sha256" in details:
+        receipt["native_inbox_directory_bound"] = True
     if details.get("takeover_original_event_id"):
         completed_takeover = (
             details.get("settlement_receipt_revision") == "completed_lease_takeover"

@@ -21,9 +21,21 @@ OUTPUTS = (
     "presentation_tests",
 )
 CHANGE_KINDS = ("docs", "presentation", "backend", "mixed", "full")
-PRESENTATION_ROOTS = ("apps/presentation/dashboard/src/", "apps/presentation/dashboard/public/", "loopx/web/chat/")
+PRESENTATION_ROOTS = (
+    "apps/presentation/dashboard/src/",
+    "apps/presentation/dashboard/public/",
+    "deprecated/dashboard/src/",
+    "deprecated/dashboard/public/",
+    "loopx/web/chat/",
+)
 PRESENTATION_SUFFIXES = {".ts", ".tsx", ".js", ".mjs", ".css", ".html", ".svg", ".png", ".jpg", ".jpeg", ".webp", ".ico", ".woff", ".woff2"}
-FRONTEND_ROOTS = ("apps/presentation/", "loopx/web/chat/", "loopx/presentation/", "examples/personal-workspace-browser/")
+FRONTEND_ROOTS = (
+    "apps/presentation/",
+    "deprecated/dashboard/",
+    "loopx/web/chat/",
+    "loopx/presentation/",
+    "examples/personal-workspace-browser/",
+)
 FRONTEND_SCRIPTS = ("scripts/chat_bundle.py", "scripts/chat_bundle_launcher.mjs", "scripts/verify_installed_chat.py")
 FULL_EXACT_PATHS = {
     "pyproject.toml",
@@ -36,7 +48,12 @@ FULL_EXACT_PATHS = {
     "sonar-project.properties",
     "apps/presentation/dashboard/package.json",
     "apps/presentation/dashboard/package-lock.json",
+    "apps/presentation/dashboard/repo-root-anchor.mjs",
     "apps/presentation/dashboard/vite.config.ts",
+    "deprecated/dashboard/package.json",
+    "deprecated/dashboard/package-lock.json",
+    "deprecated/dashboard/repo-root-anchor.mjs",
+    "deprecated/dashboard/vite.config.ts",
 }
 FULL_PREFIXES = (
     "scripts/ci/",
@@ -45,7 +62,7 @@ FULL_PREFIXES = (
     "packages/loopx-core/",
     "tests/requirements-",
 )
-FULL_MANIFEST_PREFIXES = ("packages/", "apps/", "examples/")
+FULL_MANIFEST_PREFIXES = ("packages/", "apps/", "deprecated/", "examples/")
 FULL_MANIFEST_NAMES = {
     "pyproject.toml",
     "setup.py",

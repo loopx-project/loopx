@@ -37,7 +37,7 @@ from ..chat_manager import (
     open_manager_session,
     steward_machine_defaults,
 )
-from ..chat_store import RESUMABLE_SESSION_STATES
+from ..chat_store import RESUMABLE_SESSION_STATES, attached_live_steering_unavailable
 from ..extensions.lark.goal_channel_contracts import binding_for_goal, goal_from_registry
 from ..extensions.lark.goal_channel_targets import goal_channel_target_for_name
 from ..history import load_registry
@@ -896,6 +896,8 @@ class LarkChatRequestMixin:
                         raise ValueError(
                             f"{ingress_mode} requires an existing working session for this Goal and Agent"
                         )
+                    if ingress_mode == "live_steering" and attached_live_steering_unavailable(session):
+                        raise ValueError("The selected attached session does not support live steering.")
                     session_ids_by_agent[str(session_agent_id)] = str(
                         session["session_id"]
                     )

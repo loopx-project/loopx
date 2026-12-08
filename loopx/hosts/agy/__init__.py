@@ -22,6 +22,9 @@ from ..capabilities import (
     _register_builtin_host_capabilities,
 )
 
+AGY_STOP_HOOK_TIMEOUT_SECONDS = 30
+
+
 AGY_HOST_CAPABILITIES: HostHarnessCapabilities = _register_builtin_host_capabilities(
     HostHarnessCapabilities(
         host_id="agy",
@@ -739,7 +742,10 @@ def build_antigravity_hooks_template(
             "enabled": bool(
                 conversation_id and agent_id and goal_id and goal_id != "<goal-id>"
             ),
-            "Stop": [{"type": "command", "command": shlex.join(args), "timeout": 30}],
+            "Stop": [{
+                "type": "command", "command": shlex.join(args),
+                "timeout": AGY_STOP_HOOK_TIMEOUT_SECONDS,
+            }],
         }
     }
 

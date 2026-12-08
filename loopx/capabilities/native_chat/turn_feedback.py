@@ -53,8 +53,11 @@ def project_native_turn_feedback(
     projected = []
     for row in rows:
         turn_id = row.get("turn_id")
-        if row.get("role") == "agent" and row.get("text") == LEGACY_FALLBACK and isinstance(turn_id, str):
-            turn = load_turn(session_id, turn_id)
+        if row.get("role") == "agent" and row.get("text") == LEGACY_FALLBACK and isinstance(turn_id, str) and turn_id:
+            try:
+                turn = load_turn(session_id, turn_id)
+            except ValueError:
+                turn = None
             if (turn and turn.get("session_id") == session_id and turn.get("turn_id") == turn_id
                     and turn.get("origin") == "native_loopx" and turn.get("loopx_execution") is True):
                 response = turn.get("response")

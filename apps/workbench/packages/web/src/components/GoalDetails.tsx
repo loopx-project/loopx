@@ -6,6 +6,7 @@ import { goalConversation, type GoalSection } from '../loopx/goal-navigation';
 import { statusWord } from '../loopx/launch';
 import { formatDateTime, t } from '../i18n';
 import { GoalTasks } from './GoalTasks';
+import { GoalControllerProfile } from './GoalControllerProfile';
 import { OriginalConversations } from './OriginalConversations';
 import { GoalFiles } from './GoalFiles';
 import { GoalAcceptance } from './GoalAcceptance';
@@ -110,6 +111,9 @@ export function GoalDetails({ token, goalId, goal, threads, refreshKey = 0, onBr
   };
   return <div className="goal-details" data-goal-detail={goalId}>
     <GoalDetailSection label={t('loopx.tabOverview')} initiallyOpen={section === 'overview'}><GoalOverviewRead token={token} goalId={goalId} goal={goal} /></GoalDetailSection>
+    {bound?.loopx && (bound.agent === 'codex' || bound.loopx.goalAgentId === 'codex') && <GoalDetailSection label={t('loopx.controller.profile.title')}>
+      <GoalControllerProfile key={bound.id} token={token} goalId={goalId} threadId={bound.id} writable={bound.loopx.permission === 'workspace_auto'} />
+    </GoalDetailSection>}
     <GoalDetailSection label={t('loopx.tabTasks')} initiallyOpen={section === 'tasks'}><GoalTasks token={token} goalId={goalId} refreshKey={refreshKey + localRefresh} readOnly={!bound} allowMonitorRunNow={Boolean(token) && goal?.activationState !== 'stopped'} onOpenReport={todoId => { setSelectedReportId(todoId); setReportsFocused(true); setReportOpenNonce(n => n + 1); onSelectReport?.(todoId); }} onChanged={handleMutated} /></GoalDetailSection>
     <GoalDetailSection label={t('loopx.original.title')} initiallyOpen={section === 'conversations'}>
       <OriginalConversations binding={bound?.loopx} key={goalId} token={token} goalId={goalId} agents={goal?.registeredAgents} />

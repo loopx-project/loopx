@@ -14,20 +14,31 @@ from loopx.control_plane.content_digest import BARE_SHA256_PATTERN
 
 MANIFEST = "bundle-manifest.json"
 CHAT_BUNDLE_SCHEMA_VERSION = "loopx_chat_bundle_v1"
-SOURCE_ROOTS = (
-    "apps/presentation/dashboard/src",
-    "apps/presentation/dashboard/chat",
-    "apps/presentation/dashboard/public",
+LEGACY_DASHBOARD_CANDIDATES = (
+    "deprecated/dashboard",
+    "apps/presentation/dashboard",
 )
-SOURCE_FILES = (
-    "apps/presentation/dashboard/package.json",
-    "apps/presentation/dashboard/package-lock.json",
-    "apps/presentation/dashboard/vite.chat.config.ts",
-    "apps/presentation/dashboard/tsconfig.json",
+_DASHBOARD_SUBROOTS = ("src", "chat", "public")
+_DASHBOARD_FILES = (
+    "package.json",
+    "package-lock.json",
+    "repo-root-anchor.mjs",
+    "vite.chat.config.ts",
+    "tsconfig.json",
+)
+_SHARED_CONTRACT_FILES = (
     "loopx/zcode_goal_mode/contract.ts",
     "loopx/zcode_goal_mode/contract.json",
 )
-BUILD_HELP = "Run npm ci and npm run build:chat in apps/presentation/dashboard (or reinstall a complete LoopX package)."
+SOURCE_ROOTS = tuple(f"apps/presentation/dashboard/{sub}" for sub in _DASHBOARD_SUBROOTS)
+SOURCE_FILES = (
+    *(f"apps/presentation/dashboard/{name}" for name in _DASHBOARD_FILES),
+    *_SHARED_CONTRACT_FILES,
+)
+BUILD_HELP = (
+    "Run npm ci and npm run build:chat in the legacy dashboard directory "
+    "(apps/presentation/dashboard or deprecated/dashboard), or reinstall a complete LoopX package."
+)
 # The OAR npm runtime is a build-owned distribution payload verified separately by
 # ``loopx.hosts.oar_distribution.validate_oar_bundle`` against its own manifest.
 # Installed releases carry it and checkouts may not; hashing it as Chat source
@@ -38,6 +49,14 @@ PACKAGED_DEPENDENCY_MANIFEST = "loopx/control_plane/oar/npm-runtime-manifest.jso
 
 def _is_packaged_dependency(name: str) -> bool:
     return name == PACKAGED_DEPENDENCY_MANIFEST or name.startswith(PACKAGED_DEPENDENCY_PREFIX)
+
+
+def legacy_dashboard_relpath(root: Path) -> str:
+    """Resolve the legacy dashboard directory across its active and deprecated locations."""
+    for candidate in LEGACY_DASHBOARD_CANDIDATES:
+        if (root / candidate / "package.json").is_file():
+            return candidate
+    return LEGACY_DASHBOARD_CANDIDATES[-1]
 
 
 def digest(path: Path) -> str:
@@ -64,8 +83,14 @@ def source_digest(path: Path, content: bytes | None = None) -> str:
 
 
 def source_inputs(root: Path) -> dict[str, str]:
-    paths = [root / name for name in SOURCE_FILES]
-    for name in SOURCE_ROOTS:
+    dashboard_rel = legacy_dashboard_relpath(root)
+    source_files = (
+        *(f"{dashboard_rel}/{name}" for name in _DASHBOARD_FILES),
+        *_SHARED_CONTRACT_FILES,
+    )
+    source_roots = tuple(f"{dashboard_rel}/{sub}" for sub in _DASHBOARD_SUBROOTS)
+    paths = [root / name for name in source_files]
+    for name in source_roots:
         paths.extend(
             path
             for path in (root / name).rglob("*")
@@ -197,7 +222,7 @@ def validate_bundle(bundle: Path, *, source_root: Path | None = None) -> dict:
             raise ValueError("entry references missing assets")
         if (
             source_root is not None
-            and (source_root / "apps/presentation/dashboard/package.json").is_file()
+            and (source_root / legacy_dashboard_relpath(source_root) / "package.json").is_file()
         ):
             if manifest.get("source_files") != source_inputs(source_root):
                 raise ValueError("frontend source changed since the last build")

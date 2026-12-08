@@ -1206,7 +1206,7 @@ export function Sidebar({
               )}
             </div>
             {showWsChips && (
-              <div className="sidebar-ws-block" role="group" aria-label={t('sidebar.workspaces')}>
+              <div className="sidebar-ws-block" data-no-list-swipe="true" role="group" aria-label={t('sidebar.workspaces')}>
                 <div className="sidebar-ws-strip" data-testid="sidebar-ws-strip">
                   <div className="sidebar-ws-track">
                     <button

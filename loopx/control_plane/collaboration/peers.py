@@ -354,7 +354,7 @@ def returns(root, goal_id, agent_id, *, mark_read=False, scope=None, turn_instan
         query["turn_instance_id"] = turn_instance_id
     if cursor is not None:
         query["cursor"] = cursor
-    return read_inbox_transaction(root, query, scope=scope)
+    return read_inbox_transaction(root, query, scope=scope, protect_receipt_write=mark_read and scope is not None)
 
 
 @effect_runtime_request_scope()
@@ -742,11 +742,12 @@ def read_inbox(
         read_scope = {"goal_id": goal_id, "agent_id": agent_id,
             "goal_ref": dict(goal_scope.caller_goal_ref or {}) if goal_scope.exact else None}
         try:
+            defer_recording = operation_cursor is not None or (root / "chat" / "actions" / "actions.json").is_file()
             snapshot = read_inbox_transaction(root, {
                 "operation": "receiver_read", "goal_id": goal_id, "agent_id": agent_id,
                 **read_arguments, "read_command": read_command,
-                "defer_recording": operation_cursor is not None or (root / "chat" / "actions" / "actions.json").is_file(),
-            }, scope=goal_scope)
+                "defer_recording": defer_recording,
+            }, scope=goal_scope, protect_receipt_write=True)
         except EffectRuntimeResponseAmbiguous as exc:
             raise InboxReadResponseAmbiguous(exc, stage="receiver_read", scope=read_scope,
                 read_arguments=read_arguments) from exc
@@ -789,11 +790,20 @@ def read_inbox(
                     "native_child_result_ids": snapshot.get("native_child_result_ids", []),
                     **({"turn_instance_id": turn_instance_id} if turn_instance_id else {}),
                     "include_context": include_context, "read_command": read_command,
-                }, scope=goal_scope)
+                }, scope=goal_scope, protect_receipt_write=True)
             except EffectRuntimeResponseAmbiguous as exc:
                 raise InboxReadResponseAmbiguous(exc, stage="record_read", scope=read_scope,
                     read_arguments=read_arguments, items=result["items"], deliveries=snapshot["deliveries"],
                     native_child_result_ids=snapshot.get("native_child_result_ids", [])) from exc
+        if unavailable := final.get("unavailable_peer_reads"):
+            addresses = set(unavailable["addresses"])
+            returns = result["peer_returns"]
+            returns["items"] = [
+                item for item in returns["items"]
+                if f"{item['request_id']}:{item.get('result_key', 'conclusion')}" not in addresses
+            ]
+            returns["unavailable_count"] = returns.get("unavailable_count", 0) + len(addresses)
+            returns["instruction"] = unavailable["instruction"]
     else:
         final = snapshot
         for item in result["items"]:
@@ -834,6 +844,8 @@ def read_inbox(
         "Finish the original request with return_result, including evidence and remaining gaps. "
         "Adoption, file hashes and returned opinions are not independent acceptance or Todo completion."
     )
+    if snapshot.get("peer_return_continuation"):
+        result["followthrough"] = "Review these peer results against the original work and actual evidence."
     if result.get("peer_returns", {}).get("items"):
         if turn_instance_id:
             result["followthrough"] += (
@@ -847,8 +859,8 @@ def read_inbox(
             )
     if result.get("peer_returns", {}).get("next_cursor"):
         result["followthrough"] += (
-            " Continue with peer_returns.next_cursor as --cursor on the same Inbox read in this Turn "
-            "to review later peer results."
+            " Continue with peer_returns.next_cursor as --cursor on the same Inbox read"
+            + (" in this Turn" if turn_instance_id else "") + " to review later peer results."
         )
     if result.get("native_child_results", {}).get("items"):
         result["followthrough"] += (

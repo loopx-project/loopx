@@ -860,41 +860,20 @@ class ManagedSessionTurn:
             agent_delivery_allowed=agent.get("delivery_allowed"))
         return admitted
 
-    def _validation_source(self, request: dict[str, Any], todo_id: str) -> dict[str, Any]:
-        from ...control_plane.effect_runtime import (
-            effect_runtime_request_scope,
-            effect_runtime_result,
-        )
-        from ...control_plane.goals.acceptance import inspect_goal_acceptance, validation_effect_files_current
-        from ...control_plane.todos.completion_validation import resolve_private_completion_validation_declaration
-        from ...materials import goal_state_path
+    def _validation_source(
+        self, request: dict[str, Any], todo_id: str, *, allow_observation: bool = False,
+    ) -> dict[str, Any]:
+        from ...control_plane.goals.acceptance import TaskValidationUnavailable, read_task_validation_source
         from .steward_commands import native_goal_source
-        with effect_runtime_request_scope():
-            actor = request["actor"]
-            workspace = Path(actor["workspace_path"])
-            registry_path, runtime_root = native_goal_source(self.controller, actor["goal_id"])
-            basis = inspect_goal_acceptance(registry_path=registry_path,
-                runtime_root=str(runtime_root), goal_id=actor["goal_id"],
-                agent_id=actor["agent_id"], todo_id=todo_id, validation_workspace_path=workspace)
-            todo = basis.get("todo")
-            goal = load_goal_from_registry(registry_path, actor["goal_id"])
-            if not isinstance(todo, dict) or goal is None:
-                raise ManagedTaskValidationUnavailable("the selected task's canonical validation source is unavailable")
-            declaration = resolve_private_completion_validation_declaration(canonical_todo=todo,
-                state_file=goal_state_path(goal), runtime_root=runtime_root,
-                registry_path=registry_path, goal_id=actor["goal_id"], todo_id=todo_id,
-                role=todo.get("role"), persist_if_resolved=False)
-            # Only the existing owner can resolve acceptance to explicit null.
-            # Applicable unbound/stale checks and failed reads must never fall back.
-            plan = effect_runtime_result("goal.task.validation_plan", {
-                "todo_id": todo_id, "basis": basis, "declaration": declaration})
-            if plan["state"] != "ready":
-                raise ManagedTaskValidationUnavailable("the selected task needs its existing independent argv validation declaration")
-            if not validation_effect_files_current(effects=plan["effects"],
-                    registry_path=registry_path, goal_id=actor["goal_id"],
-                    validation_workspace_path=workspace):
-                raise ManagedTaskValidationUnavailable("the selected task's declared verifier files changed or are unavailable")
-            return {**todo, "plan": plan}
+
+        actor = request["actor"]
+        registry_path, runtime_root = native_goal_source(self.controller, actor["goal_id"])
+        try:
+            return read_task_validation_source(registry_path=registry_path, runtime_root=runtime_root,
+                goal_id=actor["goal_id"], agent_id=actor["agent_id"], todo_id=todo_id,
+                workspace=Path(actor["workspace_path"]), allow_observation=allow_observation)
+        except TaskValidationUnavailable as exc:
+            raise ManagedTaskValidationUnavailable(str(exc)) from exc
 
     def prepare_validation(self, request: dict[str, Any], native_request: dict[str, Any], *,
                            _checked_work_identity: dict[str, str] | None = None) -> None:
@@ -911,11 +890,16 @@ class ManagedSessionTurn:
             selected = selected_turn_todo(native_request.get("turn_envelope") or {})
         if not selected.get("todo_id"):
             raise ManagedTaskValidationUnavailable("select an existing native task with independent validation")
-        self.validation_basis = self._validation_source(request, selected["todo_id"])
+        self.validation_basis = self._validation_source(request, selected["todo_id"],
+            allow_observation=request.get("work_kind") == "native_turn" and not request.get("creation_request"))
         if re.fullmatch(r"cadence_[a-f0-9]{64}", self.validation_basis.get("target_key") or "") and request.get("work_kind") != "scheduled_task":
             raise ValueError("the original calendar Task must execute through its scheduled Session admission")
         actor = request["actor"]
         workspace = Path(actor["workspace_path"])
+        if self.validation_basis["plan"]["state"] == "unbound":
+            # A read-only observation cannot authorize a material result.
+            self.task_validator = None
+            return
         validators = []
         for effect in self.validation_basis["plan"]["effects"]:
             if "criterion_id" not in effect:
@@ -948,6 +932,15 @@ class ManagedSessionTurn:
             return failed or {**receipts[-1], "summary": f"{len(receipts)} independent task checks passed"}
 
         self.task_validator = validate_checks
+
+    @property
+    def observing_undeclared_task(self) -> bool:
+        return bool(self.validation_basis and self.validation_basis["plan"].get("reason") == "no_declaration")
+
+    def recheck_observation(self, request: dict[str, Any]) -> None:
+        basis = self.validation_basis
+        if basis is None or self._validation_source(request, basis["todo_id"], allow_observation=True) != basis:
+            raise ValueError("the observed original task or its acceptance changed")
 
     def validator(self, request: dict[str, Any], *, turn_id: str):
         """Execute the current owner-resolved Goal and required Todo checks.

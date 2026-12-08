@@ -902,36 +902,21 @@ def _review_conclusion(
     ), None)
     if head_committed_at is not None:
         history["head_committed_at"] = head_committed_at
-    model_reports: list[tuple[str, str] | None] = []
     if include_model_coverage:
         from .capabilities.pr_review_queue.model_coverage import published_review_model
 
-        model_reports = [published_review_model(review.get("body")) for review in reviews]
         history["include_independent_coverage"] = True
-        for row, report in zip(review_rows, model_reports, strict=True):
-            row["review_model_family"] = report[0] if report else None
+        history["reviewer_model_family"] = reviewer_model_family
+        for row, review in zip(review_rows, reviews, strict=True):
+            report = published_review_model(review.get("body"))
+            if report is not None:
+                row["review_model_family"], row["review_model_declaration_source"] = report
     selection = select_review_history(history)
     index = cast(int, selection["index"])
     independent = selection.get("independent_review")
     conclusion = evaluations[index][0]
-    coverage_ids = selection.get("independent_coverage_review_ids")
-    activity_ids = selection.get("independent_review_activity_ids")
-    if (
-        reviewer_model_family
-        and isinstance(coverage_ids, list)
-        and isinstance(activity_ids, list)
-        and (conclusion["valid"] or independent)
-    ):
-        from .capabilities.pr_review_queue.model_coverage import needs_cross_model_review
-
-        if needs_cross_model_review(
-            family=reviewer_model_family,
-            history=history,
-            independent_coverage_ids=coverage_ids,
-            independent_activity_ids=activity_ids,
-            model_reports=model_reports,
-        ):
-            conclusion["cross_model_review_needed"] = True
+    if selection.get("cross_model_review_needed") is True:
+        conclusion["cross_model_review_needed"] = True
     return conclusion | ({"independent_review": independent} if independent else {})
 
 
@@ -1001,9 +986,10 @@ def _normalize_pr(
         if ready_at is not None
         else 0.0
     )
+    active_model_family = reviewer_model_family if raw_state == "OPEN" and not pr.get("isDraft") else None
     conclusion = _review_conclusion(pr, reviewer_login=reviewer_login,
         behavior_bearing=bool({item["area"] for item in files} & (CODE_AREAS | BEHAVIORAL_POLICY_AREAS)),
-        reviewer_model_family=reviewer_model_family if raw_state == "OPEN" and not pr.get("isDraft") else None)
+        reviewer_model_family=active_model_family)
     independent = conclusion.pop("independent_review", None)
     cross_model_review_needed = conclusion.pop("cross_model_review_needed", False)
     item: dict[str, Any] = {
@@ -1071,6 +1057,7 @@ def _normalize_pr(
             repository=effective_repository,
             review_threads=_as_dict(pr.get("review_thread_summary")),
             cross_model_review_needed=cross_model_review_needed,
+            review_history_incomplete=bool(active_model_family) and pr.get("reviews_complete") is False,
             private_verify_tree_mount=private_verify_tree_mount,
         )
     )

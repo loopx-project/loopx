@@ -208,12 +208,14 @@ def deliver(
                 path.with_suffix(".lock"),
             ):
                 plan = publication_plan()
-                _register_unlocked(runtime_root, value, session, turn, source_store=source_store)
+                _register_unlocked(runtime_root, value, session, turn, source_store=source_store,
+                                   new_request=not plan["replayed"])
                 exists = persist_entry(plan)
         else:
             with exclusive_file_lock(path.with_suffix(".lock")):
                 plan = publication_plan()
-                register(runtime_root, value, session, turn, source_store=source_store)
+                register(runtime_root, value, session, turn, source_store=source_store,
+                         new_request=not plan["replayed"])
                 exists = persist_entry(plan)
         return {
             "request_id": request_id,

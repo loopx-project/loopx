@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal, Protocol, overload
 
 from ...chat_manager import MANAGER_AGENT_OBJECTIVE
+from ...chat_store import attached_live_steering_unavailable
 from ...control_plane.collaboration import conversation_reply_context
 from ...control_plane.effect_runtime import effect_runtime_request_scope
 from ...file_lock import exclusive_file_lock
@@ -745,6 +746,7 @@ def _bound_topic_session(
     channel_id = str(route.get("manager_channel_id") or "") if manager else f"goal.{goal_id}"
     if (
         not isinstance(session, Mapping) or session.get("status") == "closed"
+        or (route.get("ingress_mode") == "live_steering" and attached_live_steering_unavailable(session))
         or (not manager and session.get("goal_id") != goal_id)
         or session.get("agent_id") != agent_id or session.get("channel_id") != channel_id
     ):
@@ -1231,7 +1233,7 @@ def _process_lark_goal_topic_event(
         )
     if manager and authority_mode is ManagerAuthorityMode.TURN_AUTHORIZED:
         promote_lark_event_inbox_co_addressed_item(
-            project=root, config_path=config_path, message_id=source_message_id,
+            project=root, config_path=config_path, message_id=source_message_id, observed_event=canonical,
         )
         _record_source_assignment(
             root, chat_id=chat_id, message_id=source_message_id,
