@@ -48,6 +48,15 @@ test('the manager history keeps user and agent text and drops blank rows', () =>
   assert.equal(messages[1]!.turnId, 't1');
 });
 
+test('native task authorship comes from the stored origin even when two prompts match', () => {
+  const prompt = { role: 'user', text: 'Run the next task.' };
+  const rows = parseManagerHistory([
+    { ...prompt, message_id: 'spoken' },
+    { ...prompt, message_id: 'scheduled', origin: 'native_loopx' },
+  ]);
+  assert.deepEqual(rows.map(row => row.origin), [undefined, 'native_loopx']);
+});
+
 test('the history of an unknown shape is empty, not a crash', () => {
   assert.deepEqual(parseManagerHistory(undefined), []);
   assert.deepEqual(parseManagerHistory({}), []);

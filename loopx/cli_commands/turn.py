@@ -59,6 +59,7 @@ def handle_turn_command(
     native_execution_preparer: Callable[[Mapping[str, Any]], str | None] | None = None,
     native_completion_lease_resolver: Callable[[], Mapping[str, Any]] | None = None,
     native_task_validator: Callable[[Mapping[str, Any], Mapping[str, Any]], Mapping[str, Any]] | None = None,
+    native_operator_inbox_urgency_projector: Callable[..., dict[str, Any]] | None = None,
 ) -> int | None:
     if args.command != "turn":
         return None
@@ -74,6 +75,7 @@ def handle_turn_command(
             native_execution_preparer=native_execution_preparer,
             native_completion_lease_resolver=native_completion_lease_resolver,
             native_task_validator=native_task_validator,
+            native_operator_inbox_urgency_projector=native_operator_inbox_urgency_projector,
         )
 
 
@@ -89,6 +91,7 @@ def _handle_turn_command_scoped(
     native_execution_preparer: Callable[[Mapping[str, Any]], str | None] | None = None,
     native_completion_lease_resolver: Callable[[], Mapping[str, Any]] | None = None,
     native_task_validator: Callable[[Mapping[str, Any], Mapping[str, Any]], Mapping[str, Any]] | None = None,
+    native_operator_inbox_urgency_projector: Callable[..., dict[str, Any]] | None = None,
 ) -> int | None:
     if args.turn_command == "submit-controller-input":
         from .turn_controller_input import handle_controller_input
@@ -386,8 +389,12 @@ def _handle_turn_command_scoped(
             )
             from .lark_inbox import build_lark_operator_inbox_urgency_projector
 
-            operator_inbox_urgency_projector = build_lark_operator_inbox_urgency_projector(
-                runtime_root_arg=runtime_root,
+            operator_inbox_urgency_projector = (
+                native_operator_inbox_urgency_projector
+                if native_operator_inbox_urgency_projector is not None
+                else build_lark_operator_inbox_urgency_projector(
+                    runtime_root_arg=runtime_root,
+                )
             )
             operator_environ = operator_provider_environ(bound_runtime_root=runtime_root)
         else:
@@ -431,28 +438,12 @@ def _handle_turn_command_scoped(
                     available=args.available_capabilities,
                 )
 
-            from ..capabilities.decision_context.turn_start_hook import (
-                extend_turn_start_dispatch as extend_decision_context,
-            )
-            from ..capabilities.machine_configuration.verify_tree_packs import (
-                extend_turn_start_dispatch as extend_verify_tree_packs,
-            )
-            from ..capabilities.semantic_preference.agent_preferences import extend_turn_start_dispatch as extend_preferences
-            turn_start_hook_dispatch = extend_preferences(turn_start_hook_dispatch, runtime_root=runtime_root,
-                registry_path=registry_path, goal_id=args.goal_id, agent_id=args.agent_id)
-            turn_start_hook_dispatch = extend_decision_context(
-                turn_start_hook_dispatch,
-                runtime_root=runtime_root,
-                registry_path=registry_path,
-                goal_id=args.goal_id,
-                agent_id=args.agent_id,
-            )
-            turn_start_hook_dispatch = extend_verify_tree_packs(
-                turn_start_hook_dispatch,
-                runtime_root=runtime_root,
-                registry_path=registry_path,
-                goal_id=args.goal_id,
-                agent_id=args.agent_id,
+            from ..capabilities.turn_start import observe_agent_turn_context
+
+            # Narrowly delegated work receives context from its original request.
+            turn_start_hook_dispatch = observe_agent_turn_context(
+                turn_start_hook_dispatch, registry_path=registry_path, runtime_root=runtime_root,
+                goal_id=args.goal_id, agent_id=args.agent_id, read_inbox=not delegated_context,
             )
             if delegated_context:
                 # Invocation material shares normal capture/delivery. It is not a
@@ -484,6 +475,7 @@ def _handle_turn_command_scoped(
                     ),
                     goal_ref=goal_ref,
                     request_subject=delegated_context.get("request_subject") if delegated_context else None,
+                    operator_inbox_urgency_projector=native_operator_inbox_urgency_projector,
                 )
 
             decision_owner = read_decision_owner()
@@ -611,13 +603,14 @@ def _handle_turn_command_scoped(
                     resolved_binding = native_session_binding_resolver(decision)
                 if (args.host == "oar" and not resume_requested
                         and not getattr(args, "resume_turn_key", None) and iter_ctx != "fresh"
-                        and decision.get("selected_todo")
+                        and (decision.get("selected_todo") or session_scope == "agent")
                         and decision.get("effective_action") != EffectiveAction.GOVERNED_CAPABILITY_INTENT.value):
                     from ..control_plane.turn_driver.oar_turn_host import oar_turn_session_binding
 
                     resolved_binding = oar_turn_session_binding(
                         runtime_root, runtime_id=args.oar_runtime, work_contract=decision,
-                        goal_admission=strict_goal_admission, read_only=args.turn_command == "plan",
+                        goal_admission=strict_goal_admission, session_scope=session_scope,
+                        read_only=args.turn_command == "plan",
                     )
                 if (
                     (
@@ -651,6 +644,7 @@ def _handle_turn_command_scoped(
                     iteration_context_policy=iter_ctx,
                     session_scope=session_scope,
                     goal_ref=goal_ref,
+                    inspect_material=args.turn_command == "plan",
                     inspect_plan=(args.turn_command == "plan" and not args.include_transaction_detail
                                   and output_format(args) == "json"),
                 )
@@ -740,7 +734,8 @@ def _handle_turn_command_scoped(
                 # Bind the adapter handoff to this invocation, while leaving the
                 # signed, provider-neutral intent untouched. This only projects
                 # argv; the Turn driver never executes a projected shell string.
-                command = shlex.split(capability_action["intent"]["command"])
+                intent = capability_action["intent"]
+                command = shlex.split(intent["command"])
                 capability_action["command_argv"] = [command[0], "--registry", str(registry_path),
                     "--runtime-root", str(runtime_root), *command[1:]]
                 capability_action["command"] = shlex.join(capability_action["command_argv"])

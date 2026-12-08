@@ -265,6 +265,21 @@ def test_formatted_lookup_preserves_event_ancestry_and_thread_context() -> None:
     assert direct["reply_context"]["content"] == "Review the draft."
     assert direct["parent_id"] == "om_root"
 
+    formatted = {**current, "reply_to": "om_root"}
+    alias = enrich_lark_event_reply_context({"message_id": "om_current"}, **{**options, "current_message": formatted})
+    assert alias["parent_id"] == "om_root"
+    assert alias["reply_context"] == direct["reply_context"]
+    assert not alias["reply_to_bot"]
+    unconfirmed = enrich_lark_event_reply_context({"message_id": "om_current", "reply_to": "om_root"}, **options)
+    assert not unconfirmed.get("parent_id")
+    assert "reply_context" not in unconfirmed
+    conflict = enrich_lark_event_reply_context({"message_id": "om_current", "parent_id": "om_other"},
+                                               **{**options, "current_message": formatted})
+    assert not conflict["reply_context_verified"]
+    assert conflict["message_context_status"] == "message_context_unavailable"
+    assert "reply_context" not in conflict
+
+
 
 def _operation_callback_project(tmp_path: Path) -> tuple[Path, Path]:
     project = tmp_path / "project"

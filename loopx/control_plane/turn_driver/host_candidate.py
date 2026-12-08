@@ -62,6 +62,16 @@ PUBLIC_SAFE_HOST_RESULT_EVIDENCE_GUIDANCE = (
     "raw SSH targets and file:// URLs. Verified ordinary public URLs required by the task are allowed."
 )
 
+HOST_RESULT_VISION_DELTA_GUIDANCE = (
+    "If the Goal path is unchanged and no Vision update is needed, use vision_unchanged_reason "
+    "and leave agent_vision_json empty. For a nonempty agent_vision_json, include a supported, "
+    "nonempty Vision field such as vision_patch.last_patch_summary. Put path_delta beside "
+    "vision_patch. path_delta must contain outcome, "
+    "nonempty prior_assumption and observed_reality, and at least one nonempty item "
+    "in retained, changed or stopped. When path_delta_mode is unchanged, "
+    "path_delta.outcome must be continue or no_change."
+)
+
 GOAL_ACCEPTANCE_READ_RULE = (
     "Read vision_continuation_audit before judging Goal acceptance or proposing "
     "closeout; preserve its ordered required_before_closeout, evidence requirements "
@@ -699,7 +709,8 @@ def render_prompt(
         "Reuse the current checkpoint with vision_unchanged_reason and no "
         "agent_vision_json, or record new progress/completion evidence in a fresh "
         "agent_vision_json packet with path_delta.outcome continue or no_change "
-        "and no vision_unchanged_reason. These fields "
+        "and no vision_unchanged_reason. "
+        f"{HOST_RESULT_VISION_DELTA_GUIDANCE} These fields "
         "describe the result only; they grant no authority. For stop results "
         "(wait, user_action_required, iteration_failed), omit both "
         "path_delta_mode and agent_vision_json.\n"
