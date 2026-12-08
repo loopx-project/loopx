@@ -272,7 +272,7 @@ export function projectExploreTurnContext(params: JsonObject, yardstick?: Yardst
   const currentWorkCues = evaluation ? workTodos.map(todo => evaluation.projectWorkYardstickCue({enabled: true, goal_id: goal, agent_id: agent, todo_id: todo.todo_id,
       findings: findings.filter(row => (todo.explore_result_node_refs as unknown[] ?? []).includes(row.node_id)),
       cited_sources: params.yardstick_sources,
-      measurement_feedback: measurementFeedback}))
+      measurement_feedback: measurementFeedback}, resultNode === null && todo.todo_id === params.preferred_yardstick_todo_id))
     .filter((cue): cue is JsonObject => cue !== null) : [];
   const workCues = currentWorkCues.filter(cue => resultNode === null || cue.node_id === resultNode);
   // A first decision may use measurements recorded before any Yardstick
@@ -305,6 +305,7 @@ export function projectExploreTurnContext(params: JsonObject, yardstick?: Yardst
         ...(workCues.length ? {work_yardsticks: workCues.slice(0, 3).map(cue => {
           if (resultNode !== null) return cue;
           const comparison = cue.search_comparison as JsonObject | undefined;
+          const labeledPoints = comparison?.labeled_comparison_points ?? cue.labeled_comparison_points;
           const goalPair = comparison?.goal as JsonObject | undefined;
           const proxyPair = comparison?.proxy as JsonObject | undefined;
           const supportingFindings = comparison?.proxy_order_reversed === true && goalPair && proxyPair
@@ -316,9 +317,8 @@ export function projectExploreTurnContext(params: JsonObject, yardstick?: Yardst
             ...((cue.binding as JsonObject).todo_id === params.preferred_yardstick_todo_id ? {
               acceptance_ref: (cue.target as JsonObject).acceptance_ref, authoritative: cue.authoritative,
               method_id: (cue.next_action as JsonObject).method_id,
-              ...(Array.isArray(comparison?.labeled_comparison_points)
-                ? {candidate_labels: cue.candidate_labels,
-                  labeled_comparison_points: comparison.labeled_comparison_points} : {})} : {}),
+              ...(Array.isArray(labeledPoints)
+                ? {candidate_labels: cue.candidate_labels, labeled_comparison_points: labeledPoints} : {})} : {}),
             cue: (cue.next_action as JsonObject).reason, counterevidence_refs: cue.counterevidence_refs,
             ...(comparison ? {comparison_cue: comparison.guidance,
               comparison_candidate_ref: goalPair?.preferred_candidate_ref,

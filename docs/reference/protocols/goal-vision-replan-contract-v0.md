@@ -912,7 +912,9 @@ the same question. When collecting comparison samples, keep the exact label
 and digest of a candidate already excluded by the settled check and sample
 the candidates still awaiting that check. The opening and review use the
 settled receipt to cite the exclusion and actual samples to rank the pending
-candidates. For a failure on another labeled candidate, the cue keeps
+candidates. A sole comparable pending sample is enough to suggest its full
+check, with no comparison leader or reversal. Tied best samples produce no
+suggested candidate. For a failure on another labeled candidate, the cue keeps
 the sample leader in `comparison_candidate_ref` and cites the failed candidate
 in `rejected_candidate`. When a current passing verification is available, use
 that evidence. A suggested next check remains within the existing scope and
@@ -972,6 +974,8 @@ Yardstick 提示用 `rejected_candidate` 给出这个候选和原证据引用。
 `next_probe_candidate` 交付一个下一候选及其标签、确切引用、采样发现、数值和证据引用。
 候选从同一问题下待完整核验且有标签的可比采样中选取唯一最佳值。采集可比样本时，保留已被结算核验
 排除的候选标签和确切摘要，只测待核验候选。首读和复盘引用原失败回执，并按实际采样排序。
+只剩一个可比的待核验样本时，可建议对该候选做完整核验，此时没有采样首选或排序分歧。
+最佳采样值并列时不给出下一候选建议。
 若超限的是另一个有标签的候选，
 `comparison_candidate_ref` 仍指向采样首选，`rejected_candidate` 引用实际超限的候选。已有当前达标证据时先用
 该证据。建议的下一次核验受原作用域和预算约束，仍按原完整核验决定验收。

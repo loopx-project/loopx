@@ -120,10 +120,11 @@ def _reuse_review_yardstick_corrections(
         candidate = rejected.get("candidate_ref") if isinstance(rejected, dict) else None
         if not isinstance(candidate, str) or correction.get("todo_id") != todo_id:
             continue
-        original_candidate = correction.get("comparison_candidate_ref", candidate)
-        removed = {"cue"} if "comparison_candidate_ref" in correction else {"comparison_candidate_ref", "cue"}
+        keeps_leader = "comparison_candidate_ref" in correction
+        original_candidates = (correction["comparison_candidate_ref"],) if keeps_leader else (candidate, None)
+        removed = {"cue"} if keeps_leader else {"comparison_candidate_ref", "cue"}
         for index, cue in enumerate(cues):
-            if (isinstance(cue, dict) and cue.get("comparison_candidate_ref") == original_candidate
+            if (isinstance(cue, dict) and cue.get("comparison_candidate_ref") in original_candidates
                     and all(cue.get(key) == correction.get(key) for key in keys)
                     and all(key not in cue or cue[key] == correction.get(key) for key in optional_scope)):
                 cues[index] = {key: value for key, value in cue.items() if key not in removed}

@@ -650,9 +650,9 @@ function qualifyYardstickComparisons(
   let changed = false;
   const qualified = cues.map(raw => {
     const cue = objectOrNull(raw);
-    if (!cue || cue.todo_id !== goal?.todo_id || typeof cue.comparison_candidate_ref !== "string"
-        || !matchesQuestionYardstick(question, cue)) return raw;
-    const rejectedLeader = rejected.find(({result}) => result.candidate_ref === cue.comparison_candidate_ref);
+    if (!cue || cue.todo_id !== goal?.todo_id || !matchesQuestionYardstick(question, cue)) return raw;
+    const leader = typeof cue.comparison_candidate_ref === "string" ? cue.comparison_candidate_ref : undefined;
+    const rejectedLeader = leader ? rejected.find(({result}) => result.candidate_ref === leader) : undefined;
     // A complete failed check remains sufficient for an exact declared
     // candidate. Sample points supply rank only for the pending probes.
     const labels = cue.candidate_labels ?? cue.labeled_comparison_points;
@@ -663,9 +663,9 @@ function qualifyYardstickComparisons(
     const {item, result} = observed;
     const next = nextYardstickProbe(cue, verifications, basis);
     if (!rejectedLeader && !next) return raw;
-    const {comparison_candidate_ref, comparison_cue: _comparison, cue: _action, ...source} = cue;
+    const {comparison_candidate_ref: _leader, comparison_cue: _comparison, cue: _action, ...source} = cue;
     changed = true;
-    return {...source, ...(!rejectedLeader ? {comparison_candidate_ref} : {}),
+    return {...source, ...(leader && !rejectedLeader ? {comparison_candidate_ref: leader} : {}),
       rejected_candidate: {candidate_ref: result.candidate_ref, evidence_ref: item.ref},
       comparison_cue: next
         ? `Try ${JSON.stringify(next.label)} for the next bounded full check. It leads the labeled samples still awaiting a full check. The original threshold decides acceptance.`

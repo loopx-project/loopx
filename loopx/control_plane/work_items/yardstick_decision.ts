@@ -296,7 +296,7 @@ function workYardstickFollowthrough(findings: JsonObject[], source: JsonObject, 
   return null;
 }
 
-function measuredSearchComparison(
+function measuredSearchEvidence(
   scopedFindings: readonly JsonObject[],
   decision: WorkYardstickDecision,
   cited: ReadonlySet<string>,
@@ -316,8 +316,10 @@ function measuredSearchComparison(
   const labels = decision.candidate_labels?.length
     ? new Map(decision.candidate_labels.map(row => [row.candidate_ref, row.label])) : undefined;
   const goalFeedback = feedbackFor(decision.authoritative, undefined, labels && new Set(labels.keys()));
+  const labeledPoints = labels && goalFeedback?.candidate_points?.map(point => ({...point, label: labels.get(point.candidate_ref)!}));
   const goal = measuredPair(goalFeedback);
-  if (!goal) return null;
+  // Settled failures can leave a single pending sample, which has no pair to display.
+  if (!goal) return {unpairedPoints: labeledPoints};
   // Both comparisons have two distinct candidates. Scope the proxy lookup to
   // the two goal candidates so a rejected sibling proxy false-positive or a
   // later proxy-only screening row cannot displace their paired comparison.
@@ -329,13 +331,13 @@ function measuredSearchComparison(
     ? "Observed goal results tie under this scope. Check remaining headroom before another evaluation. "
     : (reversed ? "The proxy reverses the observed goal order. " : "") +
       "Use the better-scoring candidate under this scope as a comparison base when available. ";
-  const labeledPoints = goalFeedback?.candidate_points?.map(point => ({...point, label: labels!.get(point.candidate_ref)!}));
-  return {goal, ...(proxy ? {proxy, proxy_order_reversed: reversed} : {}),
+  const comparison = {goal, ...(proxy ? {proxy, proxy_order_reversed: reversed} : {}),
     ...(labeledPoints?.length ? {labeled_comparison_points: labeledPoints} : {}),
     guidance: opening + workYardstickChoiceGuidance()};
+  return {comparison};
 }
 
-export function projectWorkYardstickCue(params: JsonObject): JsonObject | null {
+export function projectWorkYardstickCue(params: JsonObject, includeUnpairedSamples = false): JsonObject | null {
   if (params.enabled !== true || !params.todo_id) return null;
   const findings = (params.findings ?? []) as JsonObject[];
   const source = currentWorkYardstickFinding(findings, params);
@@ -366,11 +368,12 @@ export function projectWorkYardstickCue(params: JsonObject): JsonObject | null {
       || row.work_binding !== undefined && committedInWorkWindow(row, workObservationStart, decisionTime)),
     ...plainFindings.filter(row => row.work_yardstick === undefined)]
     .filter(row => sameDecisionScope(row, source, capture, cited));
-  const searchComparison = measuredSearchComparison(scopedFindings, decision, cited, sourceOrder, workObservationStart, decisionTime);
+  const {comparison, unpairedPoints} = measuredSearchEvidence(scopedFindings, decision, cited, sourceOrder, workObservationStart, decisionTime);
   return {source_finding_id: source.finding_id, node_id: source.node_id, binding: capture.binding, ...decision,
     ...(capture.source_snapshot ? {source_snapshot: capture.source_snapshot} : {}),
     measurement_feedback: feedback,
-    ...(searchComparison ? {search_comparison: searchComparison} : {}),
+    ...(comparison ? {search_comparison: comparison} : {}),
+    ...(includeUnpairedSamples && unpairedPoints?.length ? {labeled_comparison_points: unpairedPoints} : {}),
     ...(followthrough ? {previous_decision_followthrough: followthrough} : {}),
     guidance: counter.length
       ? "Counterevidence is recorded for this scoped proxy. Reassess its use at the next concrete choice; a local screening heuristic cannot veto an informative authoritative check by itself. Preserve accepted correctness, authorization and budget constraints."
@@ -388,7 +391,7 @@ export function projectExploreFindingReceipt(params: JsonObject): JsonObject {
     row.status === "confirmed" && belongsToWork(row, params)));
   const latest = feedback.filter(group => group.latest.finding_id === written.finding_id);
   const cue = projectWorkYardstickCue({...params, findings: question, measurement_feedback: feedback});
-  const comparison = cue?.search_comparison as ReturnType<typeof measuredSearchComparison> | undefined;
+  const comparison = cue?.search_comparison as ReturnType<typeof measuredSearchEvidence>["comparison"];
   const participates = comparison && [comparison.goal, comparison.proxy].some(pair =>
     pair?.latest.finding_id === written.finding_id || pair?.previous_best.finding_id === written.finding_id);
   const route = params.route === undefined ? undefined : requireStringArray(params.route, "Explore read route");

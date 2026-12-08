@@ -26,7 +26,7 @@ def test_yardstick_follows_question_and_settled_candidate(tmp_path, monkeypatch,
     config = json.loads(registry.read_text())
     goal = config["goals"][0]
     goal.update(status="active", explore_graph={"enabled": True})
-    goal["quota"]["allowed_slots"] = 38
+    goal["quota"]["allowed_slots"] = 42
     goal.setdefault("execution_profile", {})["yardstick_enabled"] = True
     manifest = project / goal["state_file"]
     manifest.write_text(manifest.read_text().replace("status: active-read-only", "status: active", 1))
@@ -151,6 +151,13 @@ def test_yardstick_follows_question_and_settled_candidate(tmp_path, monkeypatch,
         exact = cli("history", "--goal-id", g, "--agent-id", a, "--evidence-ref", latest["evidence_ref"])["evidence"]
         assert exact["progress_observation"]["evidence_ids"] == [f"check:{name}"]
 
+    def work_yardstick(packet):
+        sources = packet["interaction_contract"]["agent_channel"]["work_context"]["sources"]
+        [graph] = [source["content"]["graph"] for source in sources if source.get("kind") == "explore_turn_context"]
+        [cue] = graph["work_yardsticks"]
+        assert cue["todo_id"] == todo and "labeled_comparison_points" not in cue
+        return cue
+
     def work(turn, attachment, expected_reversal=None, previous_result=None, passing=None, expected_cue=None,
              *, check_host=False):
         packet = cli("quota", "should-run", "--codex-app", *identity, "--turn-instance-id", turn)
@@ -165,10 +172,7 @@ def test_yardstick_follows_question_and_settled_candidate(tmp_path, monkeypatch,
                 check_native_comparison(capture, turn, expected_reversal)
         if expected_reversal is not None:
             context = packet["interaction_contract"]["agent_channel"]["work_context"]
-            graph = next(row["content"]["graph"] for row in context["sources"] if row.get("kind") == "explore_turn_context")
-            [cue] = graph["work_yardsticks"]
-            assert cue["todo_id"] == todo
-            assert "labeled_comparison_points" not in cue
+            cue = work_yardstick(packet)
             assert ("proxy_order_reversed" in page) is expected_reversal
             if expected_cue:
                 assert {field: cue.get(field) for field in expected_cue} == expected_cue
@@ -222,7 +226,7 @@ def test_yardstick_follows_question_and_settled_candidate(tmp_path, monkeypatch,
         return "sha256:" + sha256(build_file(name).read_bytes()).hexdigest()
 
     def choice(turn, target, measured, previous=None, first_candidate="candidate:one", *,
-               reverse=True, sampled_values=None, sample_first=True):
+               reverse=True, sampled_values=None, sample_first=True, sample_last=True):
         proxy = {**measured, "evaluation_ref": "evaluator:screen"}
         candidates = [first_candidate, "candidate:two"]
         labels = {}
@@ -235,10 +239,10 @@ def test_yardstick_follows_question_and_settled_candidate(tmp_path, monkeypatch,
             sampled, screened = (92, 97, 119), (4, 2, 3) if reverse else (2, 4, 3)
         if sampled_values is not None:
             sampled = sampled_values
+        start, stop = int(not sample_first), len(candidates) - int(not sample_last)
         rows = [{**p, "candidate_ref": candidate, "value": value, "evidence_ref": f"pair:{turn}"}
                 for p, scores in [(proxy, screened), (measured, sampled)]
-                for candidate, value in zip(candidates, scores, strict=True)
-                if sample_first or candidate != first_candidate]
+                for candidate, value in zip(candidates[start:stop], scores[start:stop], strict=True)]
         return work(turn, dict(measurements=rows, evidence_refs=[f"pair:{turn}"],
             work_yardstick_decision=dict(schema_version="work_yardstick_decision_v0", target=dict(
                 summary="Choose a build", scope="batch", acceptance_ref=target), authoritative=measured, proxy=proxy,
@@ -294,6 +298,37 @@ def test_yardstick_follows_question_and_settled_candidate(tmp_path, monkeypatch,
     save("reconsider", packet, carry)
 
     rejected = {"candidate_ref": failed["verification_result"]["candidate_ref"], "evidence_ref": failed["evidence_ref"]}
+    previous = choice("pending-tie", basis["acceptance_ref"], profile, previous, rejected["candidate_ref"],
+                      reverse=False, sampled_values=(92, 119, 119), sample_first=False)
+    packet, view, page = review("tied-samples")
+    [entry] = view["todo_meta_goals"]
+    assert "work_yardstick_next_probe" not in view["capabilities"]["explore"]
+    assert "next_probe_candidate" not in work_yardstick(packet)
+    assert failed["evidence_ref"] in page
+    save("tied-samples", packet, dict(todo_id=todo, previous_decision_ref=entry["decision_ref"]))
+
+    previous = choice("only-pending-sample", question, profile, previous, rejected["candidate_ref"],
+                      reverse=False, sample_first=False, sample_last=False)
+    packet, view, page = review("one-candidate-left")
+    [entry] = view["todo_meta_goals"]
+    probe = dict(candidate_ref=build_ref("second-over-budget"), label="second-build",
+                 finding_id=previous, evidence_ref="pair:only-pending-sample", value=97)
+    for cue in (view["capabilities"]["explore"]["work_yardstick_next_probe"], work_yardstick(packet)):
+        assert cue["next_probe_candidate"] == probe and cue["rejected_candidate"] == rejected
+        assert "comparison_candidate_ref" not in cue and "proxy_order_reversed" not in cue
+    assert failed["evidence_ref"] in page and "second-build" in page
+    save("one-candidate-left", packet, dict(todo_id=todo, previous_decision_ref=entry["decision_ref"]))
+
+    guard = cli("quota", "should-run", "--codex-app", *identity, "--turn-instance-id", "memory")
+    capture, read = opening("memory", guard)
+    assert guard["effective_action"] == "normal_run"
+    check_latest(guard, read["content"], ("over-budget", 114))
+    ordinary = work_yardstick(guard)
+    assert ordinary["next_probe_candidate"] == probe and ordinary["rejected_candidate"] == rejected
+    assert "comparison_candidate_ref" not in ordinary and "proxy_order_reversed" not in ordinary
+    assert "second-build" in read["next_probe_instruction"]
+    check_native_probe(capture, "memory", read["sha256"], read["next_probe_instruction"])
+
     previous = choice("memory", question, profile, previous, rejected["candidate_ref"])
     packet, view, page = review("confirm")
     [entry] = view["todo_meta_goals"]
@@ -304,11 +339,9 @@ def test_yardstick_follows_question_and_settled_candidate(tmp_path, monkeypatch,
     next_build = dict(candidate_ref=build_ref("second-over-budget"), label="second-build",
                       finding_id=previous, evidence_ref="pair:memory", value=97)
     assert cue["proxy_order_reversed"] is True and cue["next_probe_candidate"] == next_build
-    sources = packet["interaction_contract"]["agent_channel"]["work_context"]["sources"]
-    [graph] = [source["content"]["graph"] for source in sources if source.get("kind") == "explore_turn_context"]
-    [expanded] = graph["work_yardsticks"]
+    expanded = work_yardstick(packet)
     assert expanded["rejected_candidate"] == rejected and "comparison_candidate_ref" not in expanded
-    assert expanded["next_probe_candidate"] == next_build and "labeled_comparison_points" not in expanded
+    assert expanded["next_probe_candidate"] == next_build
     assert criterion in page and "second-build" in page
 
     original = packet["autonomous_replan_obligation"]["replan_context"]["explore_basis"]["work_yardsticks"]
