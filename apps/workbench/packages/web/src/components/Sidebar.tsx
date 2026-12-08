@@ -9,7 +9,7 @@ import { clockLabel, deliveredPreview } from '../timeline';
 import { useInTitlebar, useLongPress, useStoredFlag, useStoredSet } from '../hooks';
 import { threadMark, waitingLabel, type ThreadMark } from '../notices';
 import { folderName } from '../paths';
-import { buildActivity, buildMerged, buildSidebar, buildWorkspaceChips, compareBranches, filterThreadsByKind, forkGroupsByRoot, isHotFork, isHotTeamMember, isLoopxRow, layoutWorkspaceStrip, locateThreadInSidebar, markTerms, navOverflow, ownRows, partitionSidebarStatusGroups, projectDir, resolveSidebarTabKind, savedKindFilter, SEARCH_MIN, sidebarAttentionCount, sliceParallelBranches, snoozed, snoozeTimeLabel, taggedAgents, teamMembersByRoot, threadSidebarKind, withExternalSessions, type ForkSubchatItem, type HostSource, type SidebarKindFilter, type SidebarTabKind } from '../sidebar';
+import { buildActivity, buildCoreGoalLabels, buildMerged, buildSidebar, buildWorkspaceChips, compareBranches, filterThreadsByKind, forkGroupsByRoot, isHotFork, isHotTeamMember, isLoopxRow, layoutWorkspaceStrip, locateThreadInSidebar, markTerms, navOverflow, ownRows, partitionSidebarStatusGroups, projectDir, resolveSidebarTabKind, savedKindFilter, SEARCH_MIN, sidebarAttentionCount, sliceParallelBranches, snoozed, snoozeTimeLabel, taggedAgents, teamMembersByRoot, threadSidebarKind, withExternalSessions, type ForkSubchatItem, type HostSource, type SidebarKindFilter, type SidebarTabKind } from '../sidebar';
 import { timeAgo } from '../sessions';
 import { DialogSurface } from './Dialog';
 import { HostSwitcher } from './Hosts';
@@ -259,6 +259,9 @@ export function Sidebar({
   // Finished work folds away closed on arrival — it is storage, not news — the count still saying
   // how much is in there, and the choice sticking per device. Like T3's Settled shelf.
   const [doneOpen, setDoneOpen] = useStoredFlag(`${storagePrefix}.doneOpen`);
+  // Managed Core Goals follow smart defaults (collapsed when local Loop threads exist, expanded
+  // otherwise or on search/selection); an explicit click overrides until another Core Goal opens.
+  const [coreGoalsOpenPref, setCoreGoalsOpenPref] = useState<boolean | null>(null);
   const [storedKind, setStoredKind] = useState<SidebarTabKind | null>(() => {
     try {
       return savedKindFilter(localStorage.getItem(`${storagePrefix}.kindFilter`));
@@ -325,7 +328,10 @@ export function Sidebar({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [draftNav?.seq, draftNav?.kind]);
   useEffect(() => {
-    if (coreDirectory?.selectedGoalId) chooseKindFilter('main');
+    if (coreDirectory?.selectedGoalId) {
+      chooseKindFilter('main');
+      setCoreGoalsOpenPref(null);
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [coreDirectory?.selectedGoalId]);
   useEffect(() => {
@@ -873,10 +879,24 @@ export function Sidebar({
 
   const directory = !merged && !hostId && !down && !stewardActive && !activeWsFilter
     && activeKindFilter !== 'ordinary' ? coreDirectory : undefined;
-  const coreGoals = directory?.goals.filter(goal =>
-    goal.activationState === 'active' && goal.registeredAgents?.length
-    && (!query || [goal.title, goal.goalId, ...goal.registeredAgents].some(value => value.toLowerCase().includes(query.toLowerCase())))
+  const allCoreGoals = directory?.goals.filter(goal =>
+    goal.activationState === 'active' && goal.registeredAgents?.length,
   ) ?? [];
+  const coreGoals = query
+    ? allCoreGoals.filter(goal =>
+        [goal.title, goal.goalId, ...(goal.registeredAgents ?? [])].some(value =>
+          value.toLowerCase().includes(query.toLowerCase()),
+        ),
+      )
+    : allCoreGoals;
+  const coreGoalLabels = coreGoals.length > 0 ? buildCoreGoalLabels(allCoreGoals) : null;
+  const hasLocalLoopRows = everyRow.some(isLoopxRow);
+  const selectedCoreGoal = Boolean(
+    directory?.selectedGoalId && coreGoals.some(goal => goal.goalId === directory.selectedGoalId),
+  );
+  const coreGoalsOpen =
+    Boolean(query) ||
+    (coreGoalsOpenPref !== null ? coreGoalsOpenPref : (!hasLocalLoopRows || selectedCoreGoal));
   const empty = coreGoals.length || directory?.failure || directory?.pending ? null : (
     <p className="group-empty top" role={loading ? 'status' : undefined}>
       {loading
@@ -1358,18 +1378,63 @@ export function Sidebar({
             )}
           </div>
         )}
-        {coreGoals.length > 0 && <nav aria-label={t('loopx.goalsGroup')} className="thread-groups">
-          <div className="group-label">{t('loopx.goalsGroup')}</div>
-          {coreGoals.map(goal => <button type="button" className="goal-files-row sidebar-core-goal" key={goal.goalId}
-            data-core-goal={goal.goalId} aria-current={directory?.selectedGoalId === goal.goalId ? 'page' : undefined} onClick={() => directory?.open(goal.goalId)}>
-            <strong>{goal.title || goal.goalId}</strong>{goal.title && goal.title !== goal.goalId && <small>{goal.goalId}</small>}
-          </button>)}
-        </nav>}
-        {directory?.pending && <p className="group-empty top" role="status">{t('sidebar.loading')}</p>}
+        {!down && groups}
+        {coreGoals.length > 0 && (
+          <nav aria-label={t('loopx.goalsGroup')} className="thread-groups sidebar-core-goals" data-testid="sidebar-core-goals">
+            <section className="thread-group">
+              <div className="group-head-row">
+                <button
+                  type="button"
+                  className="group-head"
+                  data-testid="sidebar-core-goals-toggle"
+                  aria-expanded={coreGoalsOpen}
+                  onClick={() => setCoreGoalsOpenPref(!coreGoalsOpen)}
+                >
+                  <span className="group-name">{t('loopx.goalsGroup')}</span>
+                  <span className="group-count">{coreGoals.length}</span>
+                  <span className="group-chevron" aria-hidden="true">
+                    <IconChevron size={11} open={coreGoalsOpen} />
+                  </span>
+                </button>
+              </div>
+              {coreGoalsOpen && coreGoals.map(goal => {
+                const selected = directory?.selectedGoalId === goal.goalId;
+                const display = coreGoalLabels?.get(goal.goalId) ?? {
+                  title: goal.title.trim() || goal.goalId,
+                  suffix: null,
+                  tooltip: goal.title.trim() || goal.goalId,
+                };
+                return (
+                  <div
+                    key={goal.goalId}
+                    className={`thread-row sidebar-core-goal-row${selected ? ' active' : ''}`}
+                  >
+                    <button
+                      type="button"
+                      className="thread-item sidebar-core-goal"
+                      data-core-goal={goal.goalId}
+                      aria-current={selected ? 'page' : undefined}
+                      title={display.tooltip}
+                      onClick={() => directory?.open(goal.goalId)}
+                    >
+                      <span className="thread-text">
+                        <span className="thread-head">
+                          <span className="thread-row-loop is-core" aria-hidden="true"><LooMark size={10} /></span>
+                          <span className="thread-title">{display.title}</span>
+                          {display.suffix && <span className="sidebar-core-goal-suffix">{display.suffix}</span>}
+                        </span>
+                      </span>
+                    </button>
+                  </div>
+                );
+              })}
+            </section>
+          </nav>
+        )}
+        {directory?.pending && <p className={`group-empty${hasLocalLoopRows ? '' : ' top'}`} role="status">{t('sidebar.loading')}</p>}
         {directory?.failure && <p className="group-empty external-error" role="alert">{directory.failure}{' '}
           <button type="button" className="ghost" onClick={directory.retry}>{t('common.retry')}</button>
         </p>}
-        {!down && groups}
         {/* Reading the machine's sessions, or importing one, went wrong: said here, where the rows
             are, with a way to try again. Cleared by the next attempt. */}
         {!down && !mergedModel && externalError && (

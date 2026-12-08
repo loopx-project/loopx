@@ -8,7 +8,7 @@ import type { LoopxAttention, LoopxGoal } from '../loopx/status';
 import { DockPanel } from './DockPanel';
 import { GoalDetails } from './GoalDetails';
 import { GoalLifecycle } from './GoalLifecycle';
-import { IconBack, IconClose, IconCrab } from './icons';
+import { IconAgents, IconBack, IconClose, IconCrab } from './icons';
 
 export const GOAL_PANEL_WIDTH_KEY = 'calli.goalPanel.width';
 export const GOAL_PANEL_DEFAULT_WIDTH = 448;
@@ -31,6 +31,8 @@ export interface GoalDetailPanelProps {
   onBack?: () => void;
   onBrowseFiles: (threadId: string) => void;
   onOpenConversation?: () => void;
+  /** Opens the main-screen managed employee conversations view when the Goal has registered employees. */
+  onOpenManagedConversations?: () => void;
   onChanged: () => void;
 }
 
@@ -56,6 +58,7 @@ export function GoalDetailPanel({
   onBack,
   onBrowseFiles,
   onOpenConversation,
+  onOpenManagedConversations,
   onChanged,
 }: GoalDetailPanelProps) {
   const [localRevision, setLocalRevision] = useState(0);
@@ -142,6 +145,18 @@ export function GoalDetailPanel({
             )}
           </div>
           <div className="goal-sidebar-controls">
+            {!missing && onOpenManagedConversations && (
+              <button
+                type="button"
+                className="icon-btn goal-sidebar-conversations"
+                data-testid="goal-sidebar-open-conversations"
+                aria-label={t('loopx.original.openInMain')}
+                title={t('loopx.original.openInMain')}
+                onClick={onOpenManagedConversations}
+              >
+                <IconAgents size={15} />
+              </button>
+            )}
             {goal && (goal.activationState === 'active' || goal.activationState === 'stopped') && (
               <GoalLifecycle token={token} goal={goal} onChanged={handleChanged} placement="below" />
             )}

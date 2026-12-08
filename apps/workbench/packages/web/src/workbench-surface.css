@@ -696,6 +696,50 @@
 }
 .thread-row-loop.is-waiting { color: var(--wb-amber-dot); }
 .thread-row-loop.is-running { color: var(--wb-accent); animation: wb-dot-breathe 2.2s ease-in-out infinite; }
+.thread-row-loop.is-core { color: var(--muted); opacity: 0.72; }
+.thread-row.active .thread-row-loop.is-core { color: var(--text); opacity: 0.92; }
+
+.sidebar-core-goals .group-count {
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--faint);
+}
+
+.sidebar-core-goals .group-chevron {
+  display: inline-flex;
+  align-items: center;
+  color: var(--faint);
+}
+
+.sidebar-core-goal {
+  color: var(--text);
+  cursor: pointer;
+}
+
+.sidebar-core-goal .thread-title {
+  flex: 0 1 auto;
+}
+
+.sidebar-core-goal-suffix {
+  flex: none;
+  margin-left: auto;
+  max-width: 42%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--faint);
+  font-size: 11.5px;
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+}
+
+.compact .sidebar-core-goals .group-count {
+  font-size: 13px;
+}
+
+.compact .sidebar-core-goal-suffix {
+  font-size: 12.5px;
+}
 
 @keyframes wb-dot-breathe {
   0%, 100% { opacity: 1; transform: scale(1); }
@@ -6024,6 +6068,7 @@
 
 .overview-goal-actions.loopx-card-actions .goal-lifecycle:focus-visible,
 .overview-goal-actions.loopx-card-actions .loopx-group-open:focus-visible,
+.goal-sidebar-conversations:focus-visible,
 .goal-sidebar-close:focus-visible,
 .goal-sidebar-back:focus-visible,
 .goal-sidebar-controls .goal-lifecycle:focus-visible {
@@ -6111,6 +6156,7 @@
   color: var(--text);
 }
 
+.goal-sidebar-conversations,
 .goal-sidebar-close,
 .goal-sidebar-back {
   width: 28px;
@@ -6120,6 +6166,7 @@
   flex: none;
 }
 
+.goal-sidebar-conversations:hover,
 .goal-sidebar-close:hover,
 .goal-sidebar-back:hover {
   background: var(--hover);
@@ -6277,6 +6324,7 @@
   padding: 12px 16px calc(24px + var(--safe-bottom, env(safe-area-inset-bottom, 0px)));
 }
 
+.goal-sidebar-drawer .goal-sidebar-conversations,
 .goal-sidebar-drawer .goal-sidebar-close,
 .goal-sidebar-drawer .goal-sidebar-back {
   width: 36px;

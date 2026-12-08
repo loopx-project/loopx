@@ -934,3 +934,82 @@ export function buildMerged(sources: HostSource[], search: string, now: Date, se
     notes: sources.filter((s) => s.state === 'loading' || s.state === 'failed' || s.state === 'offline'),
   };
 }
+
+export interface CoreGoalRowInput {
+  goalId: string;
+  title: string;
+  registeredAgents?: readonly string[];
+}
+
+export interface CoreGoalDisplayLabel {
+  /** Primary single-line title (never embeds raw UUIDs unless the Goal itself has no title). */
+  title: string;
+  /** Short disambiguator shown only when another active Goal shares the exact same title. */
+  suffix: string | null;
+  /** Full accessible tooltip (`title` attribute). */
+  tooltip: string;
+}
+
+function coreGoalAgentHint(goal: CoreGoalRowInput): string | null {
+  const agents = (goal.registeredAgents ?? []).map((a) => a.trim()).filter(Boolean);
+  if (agents.length === 0) return null;
+  return agents.length === 1 ? agents[0] : `${agents[0]} +${agents.length - 1}`;
+}
+
+function coreGoalShortId(goalId: string, rivals: readonly CoreGoalRowInput[]): string {
+  const strip = (id: string) => {
+    const trimmed = id.replace(/^goal[-_]/i, '');
+    return trimmed.length >= 6 ? trimmed : id;
+  };
+  const core = strip(goalId);
+  const rivalCores = rivals.map((r) => strip(r.goalId));
+  const distinct = (pick: (s: string) => string) => new Set(rivalCores.map(pick)).size === rivalCores.length;
+  if (rivalCores.every((s) => s.length <= 8) && distinct((s) => s)) return core;
+  const tailToken = (s: string) => s.split(/[-_]/).at(-1) ?? '';
+  if (rivalCores.every((s) => { const token = tailToken(s); return token.length > 0 && token.length <= 8; }) && distinct(tailToken)) {
+    return tailToken(core);
+  }
+  for (const len of [6, 8]) {
+    if (distinct((s) => s.slice(0, len))) return core.slice(0, len);
+  }
+  for (const len of [6, 8]) {
+    if (distinct((s) => s.slice(-len))) return core.slice(-len);
+  }
+  return core.slice(0, 8);
+}
+
+/**
+ * Formats Core Goals for compact single-line sidebar rows: unique titles render cleanly with no
+ * UUID suffix; exact duplicate titles receive either a distinct registered employee label or a
+ * compact 6–8 character ID disambiguator.
+ */
+export function buildCoreGoalLabels(goals: readonly CoreGoalRowInput[]): Map<string, CoreGoalDisplayLabel> {
+  const byTitle = new Map<string, CoreGoalRowInput[]>();
+  for (const goal of goals) {
+    const base = goal.title.trim() || goal.goalId;
+    const list = byTitle.get(base);
+    if (list) list.push(goal);
+    else byTitle.set(base, [goal]);
+  }
+  const labels = new Map<string, CoreGoalDisplayLabel>();
+  for (const [base, rivals] of byTitle) {
+    if (rivals.length <= 1) {
+      const only = rivals[0];
+      labels.set(only.goalId, { title: base, suffix: null, tooltip: base });
+      continue;
+    }
+    const agentHints = rivals.map(coreGoalAgentHint);
+    const useAgents =
+      agentHints.every((hint): hint is string => Boolean(hint && hint.length <= 24)) &&
+      new Set(agentHints).size === rivals.length;
+    rivals.forEach((goal, index) => {
+      const suffix = useAgents ? agentHints[index]! : coreGoalShortId(goal.goalId, rivals);
+      labels.set(goal.goalId, {
+        title: base,
+        suffix,
+        tooltip: `${base} · ${suffix}`,
+      });
+    });
+  }
+  return labels;
+}

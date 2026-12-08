@@ -350,3 +350,85 @@ test('useThreadActions hides fork/handoff/fork-tag from list and page menus on G
   assert.ok(ordPageIds.includes('fork'));
   assert.ok(ordPageIds.includes('handoff'));
 });
+
+test('useThreadActions offers a zero-footprint direct entry to main-screen employee conversations only for active bound managed Goals', async () => {
+  let actionsApi!: ReturnType<typeof useThreadActions>;
+  let latestLayer: React.ReactNode = null;
+  const openedGoals: string[] = [];
+  function Harness() {
+    actionsApi = useThreadActions({
+      api: null,
+      agents: [CAPABLE_AGENT],
+      sections: [],
+      todos: [],
+      onTodosChange: () => {},
+      onThreadChange: () => {},
+      onThreadRemove: () => {},
+      onThreadOpen: () => {},
+      onMarkedUnread: () => {},
+      onSectionsChange: () => {},
+      onOpenTerminal: () => {},
+      onOpenFiles: () => {},
+      onError: () => {},
+      onBusy: () => {},
+      onArchived: () => {},
+      markdownOf: async () => '',
+      managedGoalIdOf: (thread) => (thread.loopxInfo?.goalId === 'g-active-managed' ? 'g-active-managed' : null),
+      onOpenManagedConversations: (goalId) => { openedGoals.push(goalId); },
+    });
+    latestLayer = actionsApi.layer;
+    return null;
+  }
+
+  let renderer!: ReactTestRenderer;
+  await act(async () => { renderer = create(createElement(Harness)); });
+  renderers.push(renderer);
+
+  const menuEntries = () => {
+    const fragment = latestLayer as React.ReactElement<{ children: React.ReactNode[] }>;
+    const menuEl = fragment.props.children.find(
+      (child): child is React.ReactElement<{ items: MenuEntry[] }> =>
+        React.isValidElement(child) && child.type === Menu,
+    );
+    assert.ok(menuEl);
+    return menuEl.props.items.filter((entry): entry is Exclude<MenuEntry, 'separator'> => entry !== 'separator');
+  };
+
+  const managedLoop = makeThread({
+    id: 'th-managed',
+    title: 'Managed release loop',
+    loopxInfo: { goalId: 'g-active-managed', goalTitle: 'Managed release loop', basis: 'core', source: 'binding' },
+  });
+  const plainLoop = makeThread({
+    id: 'th-unmanaged',
+    title: 'No registered agent loop',
+    loopxInfo: { goalId: 'g-no-agents', goalTitle: 'No registered agent loop', basis: 'core', source: 'binding' },
+  });
+  const archivedLoop = makeThread({
+    id: 'th-archived',
+    title: 'Archived managed loop',
+    archivedAt: '2026-12-01T00:00:00Z',
+    loopxInfo: { goalId: 'g-active-managed', goalTitle: 'Archived managed loop', basis: 'core', source: 'binding' },
+  });
+
+  // Sidebar row menu exposes the direct entry and routes to openGoal(goalId, 'conversations').
+  await act(async () => { actionsApi.openThreadMenu(managedLoop, 10, 10); });
+  const listShortcut = menuEntries().find((item) => item.id === 'goal-conversations');
+  assert.ok(listShortcut, 'active managed Goal thread exposes sidebar menu shortcut');
+  assert.equal(listShortcut.label, t('loopx.original.openInMain'));
+  listShortcut.onSelect?.();
+  assert.deepEqual(openedGoals, ['g-active-managed']);
+
+  // Page header menu also exposes the shortcut.
+  await act(async () => { actionsApi.openPageMenu(managedLoop, 10, 10); });
+  const pageShortcut = menuEntries().find((item) => item.id === 'goal-conversations');
+  assert.ok(pageShortcut, 'active managed Goal thread exposes page menu shortcut');
+  pageShortcut.onSelect?.();
+  assert.deepEqual(openedGoals, ['g-active-managed', 'g-active-managed']);
+
+  // Unmanaged Goal thread and archived thread omit the shortcut.
+  await act(async () => { actionsApi.openThreadMenu(plainLoop, 10, 10); });
+  assert.equal(menuEntries().some((item) => item.id === 'goal-conversations'), false);
+  await act(async () => { actionsApi.openThreadMenu(archivedLoop, 10, 10); });
+  assert.equal(menuEntries().some((item) => item.id === 'goal-conversations'), false);
+});

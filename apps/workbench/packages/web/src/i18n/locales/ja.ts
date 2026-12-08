@@ -2974,7 +2974,7 @@ export const ja: Messages = {
   'overview.diffWindow': (shown: number, older: number) => `最新 ${shown} 件の変更を表示、それ以前の ${older} 件は非表示`,
 
   // LoopX: goals, steward, goal work page
-  'loopx.goalsGroup': 'Goals',
+  'loopx.goalsGroup': '管理対象目標',
   'loopx.needsYouShort': 'あなた',
   'loopx.needsYouCount': (n: number) => `${n} 件があなた待ち`,
   'loopx.needsYou': 'あなたの対応待ち',
@@ -3442,6 +3442,7 @@ export const ja: Messages = {
   'loopx.original.taskDeclined': 'このタスクは受理されませんでした。再試行するか、別のタスクを選択してください。',
   'loopx.original.taskError': 'タスクを確認できません。更新して状態を確認してください。',
   'loopx.original.title': '元の会話',
+  'loopx.original.openInMain': '社員の会話をメイン画面で見る',
   'loopx.original.noAgents': '登録済みのエージェントはありません',
   'loopx.original.empty': '元の会話はありません',
   'loopx.original.noMessages': 'テキストメッセージはありません',
