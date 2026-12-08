@@ -3666,3 +3666,15 @@
 @media (prefers-reduced-motion: reduce) {
   .steward-board-disclosure-chevron { transition: none; }
 }
+
+.report-schedule { margin: 12px 0; }
+.report-schedule summary { cursor: pointer; padding: 8px 0; }
+.goal-report-schedule-body { display: grid; gap: 10px; overflow-wrap: anywhere; }
+.goal-report-schedule-body fieldset { min-width: 0; border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 12px; display: grid; gap: 10px; }
+.report-schedule-days { display: flex; flex-wrap: wrap; gap: 4px; }
+.report-schedule-days [aria-pressed="true"] { font-weight: 700; border-color: currentColor; }
+.goal-report-schedule-body input { max-width: 100%; min-width: 0; }
+
+.report-schedule-frequency { display: flex; gap: 16px; }
+.goal-report-schedule-body p { margin: 0; }
+.report-schedule .goal-task-btn.is-primary:hover:not(:disabled) { background: var(--text); color: var(--surface); }
