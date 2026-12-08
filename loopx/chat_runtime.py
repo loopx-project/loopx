@@ -984,7 +984,24 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                 validate_goal_chat(session, attachments)
                 if scope["kind"] != "owner_goal":
                     raise ValueError("/goal continuation requires the local owner's Goal conversation.")
-            if scope["kind"] in {"owner_goal", "owner_portfolio", "external_audience"} and (native_command is None or loopx_execution):
+            context: dict[str, Any] = {}
+            single_goal_managed_employee_direct = (
+                not native_loopx
+                and session.get("session_mode") == "managed_runtime"
+                and bool(session.get("managed_agent_id"))
+                and scope.get("bound_steward") is not True
+                and not (
+                    isinstance(adapter, CodexAppServerAdapter)
+                    and current_turn.get("origin") == "web"
+                    and scope["kind"] == "owner_goal"
+                    and session.get("upstream_mode") == "chat"
+                )
+            )
+            if (
+                not single_goal_managed_employee_direct
+                and scope["kind"] in {"owner_goal", "owner_portfolio", "external_audience"}
+                and (native_command is None or loopx_execution)
+            ):
                 adapter, context = prepare_turn_context(self, adapter, session, turn_id, event_sink, scope=scope,
                     **({"preserve_original_thread": not report_context_rebind} if native_loopx else {}))
                 # Recheck current scope above, but keep the retry's model input stable.

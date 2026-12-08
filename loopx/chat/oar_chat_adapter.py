@@ -103,6 +103,7 @@ class OarChatAdapter:
     _oar_session_key: str | None = field(default=None, init=False, repr=False)
     _turns: OarChatTurns = field(default_factory=OarChatTurns, init=False, repr=False)
     _unhealthy: bool = field(default=False, init=False, repr=False)
+    _turn_prompt_primed: bool = field(default=False, init=False, repr=False)
     _launch_guard: Callable[[], AbstractContextManager[None]] | None = field(default=None, init=False, repr=False)
     lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
 
@@ -415,7 +416,21 @@ class OarChatAdapter:
                     visible_delta_count += 1
                     emit("answer.delta", {"text": visible})
 
-        prompt = message if raw_prompt else _turn_prompt(message, context_summary=self.context_summary)
+        runtime_profile = (
+            "trusted_owner"
+            if self.permission_mode == "unrestricted_explicit"
+            else "restricted"
+        )
+        prompt = (
+            message
+            if raw_prompt
+            else _turn_prompt(
+                message,
+                context_summary=self.context_summary,
+                runtime_profile=runtime_profile,
+                session_primed=self._turn_prompt_primed,
+            )
+        )
         try:
             prompt_result = turn.prompt(
                 client, session_key, lambda: {"sessionKey": session_key, "input": prompt},
@@ -486,6 +501,8 @@ class OarChatAdapter:
                 f"{self.display_name} completed without returning an answer.",
                 error_code="provider_empty_response",
             )
+        if not raw_prompt:
+            self._turn_prompt_primed = True
         if not parts and result_text:
             visible = display_filter.feed(result_text)
             if visible:
