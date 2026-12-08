@@ -857,12 +857,13 @@ launch using either option below:
 The shell:
 
 1. immediately renders an embedded startup surface instead of a blank WebView;
-2. verifies or starts `loopx serve-status` on `127.0.0.1:8766`;
-3. verifies or starts `loopx chat` on `127.0.0.1:8767`;
-4. loads the versioned LoopX Chat workspace only after its lightweight
-   capabilities endpoint is readable, retrying transient service replacement;
-5. opens the existing personal workspace in one native window;
-6. terminates only the service process groups it started when the window exits.
+2. verifies or starts the unified Core service (`loopx chat`) on `127.0.0.1:8767`
+   (serving both `/status.json` and Chat APIs) and, on the default Workbench
+   surface, starts the Workbench daemon on `127.0.0.1:8796`;
+3. loads the versioned LoopX workspace only after Core readiness is verified,
+   retrying transient service replacement;
+4. opens the existing personal workspace in one native window;
+5. terminates only the service process groups it started when the window exits.
 
 On macOS, the shell retries a failed workspace navigation until WebKit commits
 the workspace document. A committed slow document can finish without repeated
@@ -877,9 +878,8 @@ top-level JSON fingerprint and the same installed release identity as the
 selected `loopx` command. Marker-like text in headers or nested values is not
 accepted. A service left running by an older installation is reported as stale
 and is replaced automatically only after the shell resolves the listener PID
-and confirms that its command is the expected `loopx serve-status` or
-`loopx chat` invocation on the matching port. If process ownership cannot be
-confirmed, startup fails closed without sending a termination signal. Unknown
+and confirms that its command is the expected `loopx chat` invocation on the
+matching port. If process ownership cannot be confirmed, startup fails closed without sending a termination signal. Unknown
 services remain a hard error. Windows currently keeps this owner-facing error
 path instead of terminating an existing process automatically.
 
@@ -889,7 +889,7 @@ fixed-CLI and lightweight-entrypoint launcher shapes, so upgrading LoopX can
 replace an already-running older service without asking the operator to find
 and stop it manually.
 
-On macOS, when the standard `com.loopx.status` or `com.loopx.chat` LaunchAgent
+On macOS, when the standard `com.loopx.chat` LaunchAgent
 is loaded, Desktop keeps launchd as the single service owner. After replacing a
 stale listener it requests a launchd wake and waits through the throttle
 interval instead of racing a second Desktop-owned process onto the same port.
@@ -900,8 +900,9 @@ restricted to loopback CORS and the existing preview/apply authority boundary.
 
 ## Coexistence With `loopx dashboard`
 
-The normal packaged App and `loopx dashboard` use the same machine Status and
-Chat endpoints on `8766` and `8767`. The supervisor first qualifies the existing
+The normal packaged App and `loopx dashboard` share the single machine Core
+endpoint on `8767` (with Workbench on `8796` for the default surface). The
+supervisor first qualifies the existing
 LoopX listener and its exact runtime identity. It reuses a matching service and
 keeps a loaded standard LaunchAgent as its owner; opening a window does not
 create another Chat store or external-message consumer. A foreign or
