@@ -88,7 +88,8 @@ function readMonitors(raw: unknown): GoalMonitorItem[] {
       status: typeof item.status === 'string' ? item.status : 'open',
       owner: typeof item.claimed_by === 'string' && item.claimed_by.trim() ? item.claimed_by.trim() : null,
       cadence: typeof item.cadence === 'string' && item.cadence.trim() ? item.cadence.trim() : null,
-      nextDueAt: typeof item.next_due_at === 'string' && Number.isFinite(Date.parse(item.next_due_at)) ? item.next_due_at : null,
+      nextDueAt: (item.status === 'open' || item.status == null)
+        && typeof item.next_due_at === 'string' && Number.isFinite(Date.parse(item.next_due_at)) ? item.next_due_at : null,
       lastCheckedAt: typeof item.last_checked_at === 'string' && Number.isFinite(Date.parse(item.last_checked_at)) ? item.last_checked_at : null,
       watchOnly: item.watch_only === true || item.watch_only === 'true',
     }))

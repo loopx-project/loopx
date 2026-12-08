@@ -278,6 +278,7 @@ export function StewardOverview({
 
       {showGoals && !failure && stewardMonitorGoal && (
         <StewardMonitorGroup
+          key={stewardMonitorGoal.goalId}
           token={token}
           goal={stewardMonitorGoal}
           onChanged={onChanged}
@@ -717,8 +718,12 @@ function StewardMonitorGroup({
   const monitors = monitorState && monitorState.goalId === goal.goalId ? monitorState.items : null;
   const boundGoalId = monitorState && monitorState.goalId === goal.goalId ? monitorState.goalId : null;
 
-  const runNow = async (task: Task) => {
-    if (!boundGoalId || boundGoalId !== goal.goalId) return;
+  const changeMonitor = async (task: Task, kind: 'run_now' | 'block') => {
+    if (!boundGoalId || boundGoalId !== goal.goalId || busyId) return;
+    const isCustom = !isStandardStewardMonitor(task.targetKey);
+    if (task.state !== 'open') return;
+    if (kind === 'block' && (!task.owner || !isCustom)) return;
+    const actionLabel = t(kind === 'block' ? 'loopx.stewardMonitors.pause' : 'loopx.monitors.runNow');
     setBusyId(task.id);
     setRowError((prev) => {
       const next = { ...prev };
@@ -731,15 +736,25 @@ function StewardMonitorGroup({
         todoId: task.id,
         role: task.role,
         taskClass: task.taskClass,
-        kind: 'run_now',
-        summary: `${t('loopx.monitors.runNow')}: ${task.text}`,
+        kind,
+        summary: `${actionLabel}: ${task.text}`,
         ...(task.owner ? { agentId: task.owner } : {}),
+        ...(kind === 'block' ? { note: t('loopx.stewardMonitors.pauseReason') } : {}),
       });
-      if (res.error || res.status === 'failed' || res.status === 'gated') {
+      if (res.error || res.status !== 'applied') {
         throw new Error(res.error ?? t('loopx.coreAction.gatedNotice'));
       }
-      setTriggered((prev) => ({ ...prev, [task.id]: true }));
-      setRev((v) => v + 1);
+      if (kind === 'block') {
+        const latest = monitorTasks(await fetchGoalTasks(token, boundGoalId));
+        setMonitorState({ goalId: boundGoalId, items: latest });
+        if (latest.find((item) => item.id === task.id)?.state !== 'blocked') {
+          throw new Error(t('loopx.stewardMonitors.pauseUnconfirmed'));
+        }
+        setTriggered((prev) => ({ ...prev, [task.id]: false }));
+      } else {
+        setTriggered((prev) => ({ ...prev, [task.id]: true }));
+        setRev((v) => v + 1);
+      }
       onChanged();
     } catch (err) {
       setRowError((prev) => ({
@@ -752,32 +767,44 @@ function StewardMonitorGroup({
   };
 
   const renderMonitorRow = (task: Task) => {
+    const isCustom = !isStandardStewardMonitor(task.targetKey);
+    const canPause = isCustom && task.state === 'open' && Boolean(task.owner);
     const nextText = task.nextDueAt && Number.isFinite(Date.parse(task.nextDueAt))
       ? (Date.parse(task.nextDueAt) <= Date.now()
           ? `${t('loopx.monitors.dueNow')} · ${formatDateTime(task.nextDueAt)}`
           : formatDateTime(task.nextDueAt))
       : t('loopx.monitors.unscheduled');
     return (
-      <div key={task.id} className="overview-goal" data-steward-monitor-row={task.id}>
+      <div key={task.id} className="overview-goal" data-steward-monitor-row={task.id} aria-busy={busyId === task.id}>
         <div className="overview-goal-heading">
           <span className="overview-goal-title" title={task.text}>{task.text}</span>
         </div>
         <div className="overview-goal-vitals">
           {task.cadence && <span>{task.cadence}</span>}
-          <span>{nextText}</span>
-          {triggered[task.id] && <span>{t('loopx.stewardMonitors.triggered')}</span>}
+          <span>{task.state !== 'open' ? t(`loopx.tasks.state.${task.state}`) : nextText}</span>
+          {task.state === 'open' && triggered[task.id] && <span>{t('loopx.stewardMonitors.triggered')}</span>}
         </div>
         <div className="overview-goal-actions">
           <button
             type="button"
             className="overview-more"
             data-monitor-run-now={task.id}
-            disabled={busyId === task.id}
-            aria-busy={busyId === task.id}
-            onClick={() => void runNow(task)}
+            disabled={busyId !== null || task.state !== 'open'}
+            onClick={() => void changeMonitor(task, 'run_now')}
           >
             {t('loopx.monitors.runNow')}
           </button>
+          {canPause && (
+            <button
+              type="button"
+              className="overview-more"
+              data-monitor-pause={task.id}
+              disabled={busyId !== null}
+              onClick={() => void changeMonitor(task, 'block')}
+            >
+              {t('loopx.stewardMonitors.pause')}
+            </button>
+          )}
           <button type="button" className="overview-more" onClick={onExpandGoal}>
             {t('loopx.stewardMonitors.openGoal')}
           </button>
