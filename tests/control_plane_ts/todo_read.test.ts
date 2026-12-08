@@ -6,7 +6,8 @@ import {tmpdir} from "node:os";
 import {join} from "node:path";
 import test from "node:test";
 import {gunzipSync} from "node:zlib";
-import {readTodo, TODO_READ_REQUEST} from "../../loopx/control_plane/todos/read_projection.ts";
+import {monitorChangeScopeDigest} from "../../loopx/control_plane/todos/monitor_scope.ts";
+import {projectCanonicalTodoFields, readTodo, TODO_READ_REQUEST} from "../../loopx/control_plane/todos/read_projection.ts";
 import {readTodoRuntime} from "../../loopx/control_plane/todos/read_transport.ts";
 import {projectCanonicalQuotaBatch, readCanonicalTodoProjection, verifyCanonicalTodoAuthorityWitness} from "../../loopx/control_plane/todos/read_transaction.ts";
 import {goalRolloutEventLogPath} from "../../loopx/control_plane/rollout_receipt_log.ts";
@@ -991,4 +992,111 @@ test("single-role todo.read query preserves cross-role lineage, full text, empty
     readTodo(makeQuery({role: "bogus"})),
     /Todo read roles must be user or agent/,
   );
+});
+
+test("resume lineage projection preserves monitor/archived parity, exact detail narrowing, and fail-closed unselected validation", async () => {
+  const todos: JsonObject[] = [
+    row("todo_archived_done", {
+      index: 1,
+      role: "agent",
+      status: "done",
+      done: true,
+      archive_state: "archive",
+      source_section: "Completed Work Archive",
+      text: "Completed prerequisite task",
+    }),
+    row("todo_legacy_monitor", {
+      index: 2,
+      role: "agent",
+      status: "open",
+      done: false,
+      task_class: undefined,
+      text: "Watch PR status lane",
+      claimed_by: " Agent-Watch ",
+      task_repository: "owner/repo",
+      material_change_generation: "3",
+      material_change_scope_generations: `${monitorChangeScopeDigest("pr")}:3`,
+    }),
+    row("todo_wait_monitor", {
+      index: 3,
+      role: "agent",
+      status: "open",
+      done: false,
+      text: "Resume after monitor generation advances",
+      resume_when: "monitor_changed:todo_legacy_monitor@pr",
+      resume_monitor_generation: "2",
+      updated_at: "2026-10-19T06:00:00Z",
+    }),
+    row("todo_user_wait_archived", {
+      index: 4,
+      role: "user",
+      status: "open",
+      done: false,
+      task_class: "user_action",
+      text: "Follow up after archived task completes",
+      resume_when: "todo_done:todo_archived_done",
+      updated_at: "2026-10-19T06:05:00Z",
+    }),
+  ];
+
+  const full = await projectCanonicalTodoFields({
+    kind: "fields",
+    todos,
+    rollout_events: [],
+    observed_at: Date.parse(now) / 1000,
+    evaluated_at: now,
+  });
+  const agentItems = ((full.fields as JsonObject).agent_todos as JsonObject).items as JsonObject[];
+  const userItems = ((full.fields as JsonObject).user_todos as JsonObject).items as JsonObject[];
+  const waitMonitor = agentItems.find(item => item.todo_id === "todo_wait_monitor")!;
+  assert.equal(waitMonitor.resume_ready, true);
+  assert.equal((waitMonitor.resume_condition as JsonObject).kind, "monitor_changed");
+  const userWait = userItems.find(item => item.todo_id === "todo_user_wait_archived")!;
+  assert.equal(userWait.resume_ready, true);
+  assert.equal((userWait.resume_condition as JsonObject).kind, "todo_done");
+
+  // Exact single-todo_id query narrows presentation while preserving resume and succession parity.
+  const exact = await projectCanonicalTodoFields({
+    kind: "query",
+    todos,
+    rollout_events: [],
+    observed_at: Date.parse(now) / 1000,
+    evaluated_at: now,
+    query: {todo_id: "todo_wait_monitor"},
+  });
+  const exactAgentItems = ((exact.fields as JsonObject).agent_todos as JsonObject).items as JsonObject[];
+  assert.equal(exactAgentItems.length, 1);
+  assert.deepEqual(exactAgentItems[0], waitMonitor);
+  assert.deepEqual((((exact.fields as JsonObject).user_todos as JsonObject).items as JsonObject[]), []);
+
+  // Unselected active row with corrupt claimant must still fail closed on exact todo_id query.
+  const corruptClaimTodos = todos.map(item =>
+    item.todo_id === "todo_legacy_monitor" ? {...item, claimed_by: "bad/claim!!"} : item,
+  );
+  await assert.rejects(
+    () => projectCanonicalTodoFields({
+      kind: "query",
+      todos: corruptClaimTodos,
+      rollout_events: [],
+      observed_at: Date.parse(now) / 1000,
+      evaluated_at: now,
+      query: {todo_id: "todo_wait_monitor"},
+    }),
+    /summary claimant facts disagree/,
+  );
+
+  // Duplicate active succession identity must still reject on exact todo_id query.
+  const duplicateIdTodos = [
+    ...todos,
+    row("todo_legacy_monitor", {index: 5, role: "agent", status: "open", text: "Duplicate active row"}),
+  ];
+  const duplicateResult = await projectCanonicalTodoFields({
+    kind: "query",
+    todos: duplicateIdTodos,
+    rollout_events: [],
+    observed_at: Date.parse(now) / 1000,
+    evaluated_at: now,
+    query: {todo_id: "todo_missing_999"},
+  });
+  assert.equal((duplicateResult.rejection as JsonObject | undefined)?.phase, "succession");
 });

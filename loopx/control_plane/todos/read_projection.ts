@@ -17,6 +17,7 @@ import {projectTodoHandoffContext} from "./handoff_projection.ts";
 import {projectStandingDecisions} from "./standing_decision.ts";
 import {observeOutcomePrWaits} from "../goals/outcome_requirements.ts";
 import {configuredGoalChecks} from "../goals/acceptance_contract.ts";
+import {normalizeTodoRepository} from "./work_requirements.ts";
 import codec from "./read_legacy_codec.json" with {type: "json"};
 
 export const TODO_READ_REQUEST = "todo_read_request_v0";
@@ -82,10 +83,85 @@ function readScheduleTime(value: unknown): number | null {
 }
 
 function frontierFacts(items: JsonObject[]): JsonObject[] {
-  return items.map(item => ({id: stripPythonWhitespace(text(item.todo_id)), claim: readAgent(item.claimed_by),
-    excluded: readExcludedAgents(item.excluded_agents), updated: stripPythonWhitespace(text(item.updated_at || item.completed_at)),
-    advancement: taskClass(item) === "advancement_task", actionable: item.done !== true && item.status === "open" && (!readResume(item.resume_when) || item.resume_ready === true) && object(item.goal_acceptance_guard).allowed !== false,
-    serialized: pythonJson(Object.fromEntries(codec.frontier_fields.filter(key => item[key] != null).map(key => [key, item[key]!])))}));
+  return items.map(item => {
+    const advancement = taskClass(item) === "advancement_task";
+    return {id: stripPythonWhitespace(text(item.todo_id)), claim: readAgent(item.claimed_by),
+      excluded: readExcludedAgents(item.excluded_agents), updated: stripPythonWhitespace(text(item.updated_at || item.completed_at)),
+      advancement, actionable: item.done !== true && item.status === "open" && (!readResume(item.resume_when) || item.resume_ready === true) && object(item.goal_acceptance_guard).allowed !== false,
+      serialized: advancement
+        ? pythonJson(Object.fromEntries(codec.frontier_fields.filter(key => item[key] != null).map(key => [key, item[key]!]))): ""};
+  });
+}
+
+function lineageSelectionKey(row: JsonObject): string {
+  const todoId = id(row.todo_id);
+  const role = row.role == null ? "\0null"
+    : typeof row.role === "string" ? `s:${row.role}` : `j:${JSON.stringify(row.role)}`;
+  const archiveState = row.archive_state
+    ? (typeof row.archive_state === "string" ? `s:${row.archive_state}` : `j:${JSON.stringify(row.archive_state)}`)
+    : "s:active";
+  return `${todoId ?? "\0null"}\x1f${role}\x1f${archiveState}`;
+}
+
+/** Lightweight resume-lineage projection covering the exact fields consumed by
+ * `evaluateTodoResumeConditionsFromSource` without text hashing or full metadata
+ * normalization across retained history rows. */
+function resumeLineageItem(row: JsonObject, fallbackSection: string): JsonObject {
+  const normalizedStatus = stripPythonWhitespace(text(row.status)).toLowerCase();
+  const status = normalizedStatus === "open" || normalizedStatus === "blocked" ||
+    normalizedStatus === "done" || normalizedStatus === "deferred"
+    ? normalizedStatus : row.done ? "done" : "open";
+  const explicitTaskClass = text(row.task_class).trim().toLowerCase();
+  const normalizedTaskClass = (
+    explicitTaskClass === "advancement_task" ||
+    explicitTaskClass === "continuous_monitor" ||
+    explicitTaskClass === "user_gate" ||
+    explicitTaskClass === "user_action" ||
+    explicitTaskClass === "blocker"
+  ) ? explicitTaskClass : taskClass({...row, text: compactTodoReadText(text(row.text), 500)});
+  const result: JsonObject = {
+    todo_id: row.todo_id,
+    role: row.role ?? null,
+    status,
+    task_class: normalizedTaskClass,
+    archive_state: row.archive_state ?? "active",
+    source_section: row.source_section ?? fallbackSection,
+  };
+  const claimedBy = readAgent(row.claimed_by);
+  if (claimedBy !== null) result.claimed_by = claimedBy;
+  else if (row.claimed_by !== undefined) result.claimed_by = row.claimed_by;
+  if (row.task_repository) {
+    try {
+      const repository = normalizeTodoRepository(row.task_repository);
+      result.task_repository = repository || row.task_repository;
+    } catch (error) {
+      if (!(error instanceof EffectRuntimeRequestError)) throw error;
+      result.task_repository = row.task_repository;
+    }
+  } else if (row.task_repository !== undefined) {
+    result.task_repository = row.task_repository;
+  }
+  if (row.next_due_at !== undefined) result.next_due_at = row.next_due_at;
+  if (row.expires_at !== undefined) result.expires_at = row.expires_at;
+  const resume = readResume(row.resume_when);
+  if (resume !== null) result.resume_when = resume;
+  else if (row.resume_when !== undefined) result.resume_when = row.resume_when;
+  for (const key of ["resume_monitor_generation", "material_change_generation"] as const) {
+    const value = row[key];
+    if (value != null && value !== "" && (typeof value === "number" || typeof value === "boolean" ||
+        (typeof value === "string" && /^[+-]?\d+$/.test(value.trim())))) {
+      const number = Math.trunc(Number(value));
+      if (Number.isSafeInteger(number) && number >= 0) {
+        result[key] = number;
+        continue;
+      }
+    }
+    if (value !== undefined) result[key] = value;
+  }
+  if (row.material_change_scope_generations !== undefined) {
+    result.material_change_scope_generations = row.material_change_scope_generations;
+  }
+  return result;
 }
 
 function handoffGates(items: JsonObject[], evaluations: JsonObject[]): JsonObject[] {
@@ -178,13 +254,16 @@ export async function projectTodoReadGroup(
   if (!Array.isArray(input.items) || !Array.isArray(input.lineage)) throw new EffectRuntimeRequestError("Todo read requires complete source arrays");
   const items = input.items.map(value => ({...requireJsonObject(value, "Todo read item")}));
   const lineage = input.lineage.map(value => requireJsonObject(value, "Todo read lineage"));
-  const lineageFacts = input.lineage_facts == null ? lineage.map(successionFacts) : input.lineage_facts;
-  if (!Array.isArray(lineageFacts) || lineageFacts.length !== lineage.length) throw new EffectRuntimeRequestError("Todo lineage fact cardinality mismatch");
-  for (const [index, value] of lineageFacts.entries()) {
-    const fact = requireJsonObject(value, "Todo lineage facts");
-    if (fact.todo_id !== id(lineage[index]!.todo_id) || fact.active !== ((lineage[index]!.archive_state || "active") === "active")) {
-      throw new EffectRuntimeRequestError("Todo lineage facts disagree with source identity");
+  let lineageFacts: unknown[] | null = null;
+  if (input.lineage_facts != null) {
+    if (!Array.isArray(input.lineage_facts) || input.lineage_facts.length !== lineage.length) throw new EffectRuntimeRequestError("Todo lineage fact cardinality mismatch");
+    for (const [index, value] of input.lineage_facts.entries()) {
+      const fact = requireJsonObject(value, "Todo lineage facts");
+      if (fact.todo_id !== id(lineage[index]!.todo_id) || fact.active !== ((lineage[index]!.archive_state || "active") === "active")) {
+        throw new EffectRuntimeRequestError("Todo lineage facts disagree with source identity");
+      }
     }
+    lineageFacts = input.lineage_facts;
   }
   const evaluated = requireBoolean(input.evaluated, "evaluated");
   if (evaluated && items.some(item => !resumeEvaluated(item))) {
@@ -213,14 +292,18 @@ export async function projectTodoReadGroup(
     const evaluations = input.evaluations;
     decisions = facts.map((row, i) => validateTodoSuccession(row, evaluations[i]));
   } else {
+    const resolvedLineageFacts = lineageFacts ?? lineage.map(successionFacts);
     const selected = new Map<string, number>();
-    const key = (row: JsonObject) => JSON.stringify([id(row.todo_id), row.role ?? null, row.archive_state || "active"]);
-    for (const item of items) selected.set(key(item), (selected.get(key(item)) ?? 0) + 1);
+    for (const item of items) {
+      const selectionKey = lineageSelectionKey(item);
+      selected.set(selectionKey, (selected.get(selectionKey) ?? 0) + 1);
+    }
     const source: JsonObject[] = [];
     lineage.forEach((row, index) => {
-      const count = selected.get(key(row)) ?? 0;
-      if (!count) source.push(requireJsonObject(lineageFacts[index], "Todo lineage facts"));
-      else selected.set(key(row), count - 1);
+      const selectionKey = lineageSelectionKey(row);
+      const count = selected.get(selectionKey) ?? 0;
+      if (!count) source.push(requireJsonObject(resolvedLineageFacts[index], "Todo lineage facts"));
+      else selected.set(selectionKey, count - 1);
     });
     try {
       decisions = evaluateTodoSuccession([...source, ...facts], source.length);
@@ -292,7 +375,10 @@ export async function projectCanonicalTodoFields(
   const decisions = input.kind === "query" ? [] : original.filter(row => row.role === "user");
   const standing = decisions.length ? projectStandingDecisions(decisions, false) : null;
   const all = input.presentation_ready === true ? original : canonicalTodoReadItems(original);
-  const archived = new Set(all.filter(row => row.archive_state === "archive").map(row => row.todo_id));
+  const archived = new Set<unknown>();
+  for (const row of all) {
+    if (row.archive_state === "archive") archived.add(row.todo_id);
+  }
   const acceptance = object(input.goal_acceptance_contract), guards = object(input.goal_acceptance_work_guards);
   const checksConfigured = configuredGoalChecks(acceptance) !== null;
   const lineage = Array.isArray(input.lineage) ? input.lineage.map(value => requireJsonObject(value, "Todo lineage")) : all;
@@ -301,19 +387,67 @@ export async function projectCanonicalTodoFields(
   const includeArchived = input.include_archived === true || input.retained === true;
   const includeAcceptance = includeTodoAcceptance(input, query);
   const detailId = query.agent_id == null && query.limit == null ? query.todo_id : null;
+  const detailTodoId = typeof detailId === "string" ? detailId.trim() : "";
+  let canNarrowDetail = input.kind === "query" && input.selection == null &&
+    detailTodoId !== "" && !Array.isArray(input.lineage);
+  if (canNarrowDetail) {
+    const seenGenerations = new Set<string>();
+    for (const row of all) {
+      const todoId = id(row.todo_id);
+      if (todoId === null) continue;
+      const generation = `${todoId}:${(row.archive_state || "active") === "active" ? "active" : "archive"}`;
+      if (seenGenerations.has(generation)) {
+        canNarrowDetail = false;
+        break;
+      }
+      seenGenerations.add(generation);
+    }
+  }
+  const resumeLineageBySection = new Map<string, JsonObject[]>();
+  const resolveResumeLineage = (section: string): JsonObject[] => {
+    let projected = resumeLineageBySection.get(section);
+    if (projected === undefined) {
+      projected = all.map(row => resumeLineageItem(row, section));
+      resumeLineageBySection.set(section, projected);
+    }
+    return projected;
+  };
   const fields: JsonObject = {}, evaluations: JsonObject = {};
   for (const role of targetRoles) {
     const section = role === "agent" ? "Agent Todo" : "User Todo / Owner Review Reading Queue";
-    const items = all.filter(row => (row.role === "user" ? "user" : "agent") === role && (includeArchived || !archived.has(row.todo_id)))
-      .map(row => structureCanonicalTodo({...row,
-        ...(input.retained !== true && checksConfigured && guards[text(row.todo_id)] ? {goal_acceptance_guard: guards[text(row.todo_id)]} : {})}, role, section,
-        input.retained === true ? null : 500, input.retained !== true));
     const projectAcceptance = role === "agent" && input.retained !== true && includeAcceptance &&
       (checksConfigured || Object.keys(object(acceptance.outcome_requirements)).length || acceptance.goal_objective);
+    const narrowForDetail = canNarrowDetail &&
+      (!projectAcceptance || object(acceptance.outcome_requirements).current_lifetime !== true);
+    const roleRows = all.filter(row =>
+      (row.role === "user" ? "user" : "agent") === role &&
+      (includeArchived || !archived.has(row.todo_id))
+    );
+    const items = (narrowForDetail
+      ? roleRows.filter(row => {
+        if (id(row.todo_id) === detailTodoId) return true;
+        // Source validation precedes every selection: preserve fail-closed checks
+        // on unselected active rows before skipping their full presentation build.
+        if (Boolean(row.claimed_by) !== Boolean(readAgent(row.claimed_by))) {
+          throw new EffectRuntimeRequestError("summary claimant facts disagree");
+        }
+        const completedAt = row.completed_at || null;
+        const updatedAt = row.updated_at || null;
+        if ((completedAt !== null && typeof completedAt !== "string") ||
+            (updatedAt !== null && typeof updatedAt !== "string") ||
+            !Number.isSafeInteger(Number(row.index || 0))) {
+          throw new EffectRuntimeRequestError("invalid summary completion coordinates");
+        }
+        return false;
+      })
+      : roleRows
+    ).map(row => structureCanonicalTodo({...row,
+      ...(input.retained !== true && checksConfigured && guards[text(row.todo_id)] ? {goal_acceptance_guard: guards[text(row.todo_id)]} : {})}, role, section,
+      input.retained === true ? null : 500, input.retained !== true));
     const grouped = await projectTodoReadGroup({...input, items, lineage, lineage_facts: items.length > 0 || input.kind !== "query" ? resolveLineageFacts() : undefined, evaluated: false, role, source_section: section,
       selection: typeof detailId === "string" && detailId ? {role, todo_id: detailId, status: null, agent_id: null} : input.selection ?? null,
       item_limit: null, full_selection: true, resume_lineage: items.some(row => readResume(row.resume_when))
-        ? all.map(row => structureCanonicalTodo(row, row.role ?? null, row.source_section ?? section)) : []}, projectAcceptance ? {...options, acceptance} : options);
+        ? resolveResumeLineage(section) : []}, projectAcceptance ? {...options, acceptance} : options);
     if (grouped.rejection) return grouped;
     const summary = requireJsonObject(grouped.summary, "canonical Todo summary");
     if (role === "agent" && input.retained !== true) {
