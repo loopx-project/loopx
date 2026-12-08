@@ -425,6 +425,103 @@ test("HostCapabilities native-history-erasure gate distinguishes DSH/hooks/fresh
   assert.equal(deniedWithSurfaceReplace.net_savings_tokens, null);
   assert.equal(deniedWithSurfaceReplace.amortized_net_savings_tokens, null);
   assert.equal(deniedWithSurfaceReplace.bytes_saved, 0);
+  assert.equal(deniedWithSurfaceReplace.history_erasure_mode, "retain_native_keep_raw");
+  assert.deepEqual(deniedWithSurfaceReplace.host_capabilities, [
+    "epoch_reset",
+    "quiet_turn",
+    "managed_thread_resume",
+    "local_file_pointer_read",
+    "session_identity_binding",
+  ]);
+});
+
+test("single-authority HostCapabilities registry routes every host tier and records receipt flags", () => {
+  const dshAuto = evaluateHostHistoryErasureSafety({
+    hostId: "dsh",
+    sessionAction: "resume",
+    iterationContext: "resume",
+  });
+  assert.equal(dshAuto.erasesNativeHistory, true);
+  assert.equal(dshAuto.executionMode, "in_session_surface_replace");
+  assert.equal(dshAuto.fallbackReason, null);
+  assert.equal(dshAuto.hostCapabilities.includes("in_tree_span_fold"), true);
+
+  const appServerAuto = evaluateHostHistoryErasureSafety({
+    hostId: "codex-app-server",
+    sessionAction: "resume",
+    iterationContext: "resume",
+  });
+  assert.equal(appServerAuto.erasesNativeHistory, true);
+  assert.equal(appServerAuto.executionMode, "in_session_surface_replace");
+  assert.equal(appServerAuto.fallbackReason, null);
+  assert.equal(appServerAuto.hostCapabilities.includes("in_tree_span_fold"), true);
+
+  const hooksAuto = evaluateHostHistoryErasureSafety({
+    hostId: "codex-cli-hooks",
+    sessionAction: "resume",
+    iterationContext: "resume",
+  });
+  assert.equal(hooksAuto.erasesNativeHistory, true);
+  assert.equal(hooksAuto.executionMode, "hook_span_fold");
+  assert.equal(hooksAuto.fallbackReason, null);
+  assert.equal(hooksAuto.hostCapabilities.includes("fold_and_prefetch"), true);
+
+  const codexResumeAuto = evaluateHostHistoryErasureSafety({
+    hostId: "codex-cli",
+    sessionAction: "resume",
+    iterationContext: "resume",
+  });
+  assert.equal(codexResumeAuto.erasesNativeHistory, false);
+  assert.equal(codexResumeAuto.executionMode, "retain_native_keep_raw");
+  assert.equal(codexResumeAuto.fallbackReason, "native_resume_retains_history");
+  assert.equal(codexResumeAuto.hostCapabilities.includes("in_tree_span_fold"), false);
+
+  const codexFreshAuto = evaluateHostHistoryErasureSafety({
+    hostId: "codex-cli",
+    sessionAction: "start_new",
+    iterationContext: "fresh",
+  });
+  assert.equal(codexFreshAuto.erasesNativeHistory, true);
+  assert.equal(codexFreshAuto.executionMode, "fresh_session_boundary");
+  assert.equal(codexFreshAuto.fallbackReason, null);
+
+  const sourceRef = {path: "receipts/receipt.json", sha256: sha256Hex("receipt-tier")};
+  const anchor = recordSemanticUnitAnchor({
+    todo_id: "todo_tier_1",
+    turn_instance_id: "turn_tier_1",
+    anchor_step_index: 1,
+    prefix_digest: "c".repeat(64),
+    context_epoch: "epoch-tier-1",
+  });
+  const appServerSwap = buildSemanticUnitFoldSwap({
+    enabled: true,
+    anchor,
+    todo_id: "todo_tier_1",
+    turn_instance_id: "turn_tier_1",
+    context_epoch: "epoch-tier-1",
+    prefix_digest: "c".repeat(64),
+    now_step_index: 3,
+    baseline_tokens: 2000,
+    replacement_tokens: 180,
+    tokenizer: {name: "tiktoken", encoding: "o200k_base"},
+    host_id: "codex-app-server",
+    session_action: "resume",
+    iteration_context: "resume",
+    completion_receipt: {
+      todo_id: "todo_tier_1",
+      completion_receipt_id: "rec-tier-1",
+      exit_code: 0,
+      sha256: "d".repeat(64),
+      source_ref: sourceRef,
+    },
+  });
+  assert.equal(appServerSwap.operator, "FoldToReceipt");
+  assert.equal(appServerSwap.history_erasure_mode, "in_session_surface_replace");
+  assert.equal(appServerSwap.fallback_reason, null);
+  assert.equal(
+    (appServerSwap.host_capabilities as string[]).includes("in_tree_span_fold"),
+    true,
+  );
 });
 
 test("legacy Python float canonical encoding (1.0 / 1e-05) preserves v0 prefix and covered digests while rejecting tamper", () => {

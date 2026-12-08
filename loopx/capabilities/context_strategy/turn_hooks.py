@@ -103,9 +103,6 @@ def resolve_host_supported_capabilities(
     descriptor = DEFAULT_HOST_CAPABILITIES_REGISTRY.get(normalized)
     if descriptor is not None:
         return tuple(descriptor.supported_capabilities)
-    if normalized == "dsh":
-        # In-tree DSH supports clean epoch reset and in-tree span fold (#9503).
-        return ("epoch_reset", "in_tree_span_fold")
     if normalized == "generic-cli":
         return ("epoch_reset",)
     return ()

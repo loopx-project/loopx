@@ -2,7 +2,6 @@
 
 import type {JsonObject} from "../effect_program.ts";
 import {EffectRuntimeRequestError} from "../effect_runtime_errors.ts";
-import {getHostCapabilities} from "../hosts/host_harness_capabilities.ts";
 import {
   jsonObject,
   optionalNonEmptyString,
@@ -19,6 +18,7 @@ import {
   indexSourceNumberTokens,
   partitionExploratoryContextForFold,
   partitionForCoveredFoldSpan,
+  resolveHostCapabilitiesForFold,
   sha256Hex,
   stableJsonStringify,
   stripInternalSemanticUnitFoldAuditFields,
@@ -82,11 +82,9 @@ export function resolveSemanticUnitSupportedCapabilities(
 ): readonly string[] {
   if (Array.isArray(explicitCapabilities)) {
     const valid = explicitCapabilities.filter((item): item is string => typeof item === "string" && item.length > 0);
-    if (valid.length > 0) return valid;
+    return resolveHostCapabilitiesForFold(hostId, valid);
   }
-  if (!hostId) return [];
-  const descriptor = getHostCapabilities(hostId);
-  return descriptor ? [...descriptor.supported_capabilities] : [];
+  return resolveHostCapabilitiesForFold(hostId, null);
 }
 
 /**
@@ -157,6 +155,7 @@ function buildKeepRawProjectionPayload(params: {
   readonly openObligations: string[];
   readonly reason: string;
   readonly historyErasureMode?: string | undefined;
+  readonly hostCapabilities?: readonly string[] | undefined;
   readonly verifierGate?: JsonObject | null | undefined;
 }): JsonObject {
   const receiptMu = asJsonRecord(params.latestFold.receipt_mu);
@@ -190,6 +189,9 @@ function buildKeepRawProjectionPayload(params: {
     net_savings_tokens: null,
     ...(params.historyErasureMode !== undefined
       ? {history_erasure_mode: params.historyErasureMode}
+      : {}),
+    ...(params.hostCapabilities !== undefined
+      ? {host_capabilities: [...params.hostCapabilities]}
       : {}),
     ...(verifierGateOutcome !== null ? {verifier_gate: verifierGateOutcome} : {}),
     error_observation: `Todo semantic-unit fold kept raw context (${params.reason}).`,
@@ -237,7 +239,19 @@ export function planNextTurnSemanticUnitFoldProjection(rawInput: JsonObject): Js
     reason: string,
     historyErasureMode?: string,
     verifierGateOverride?: JsonObject | null,
+    hostCapabilities?: readonly string[],
   ): JsonObject => {
+    const effectiveMode =
+      historyErasureMode
+      ?? (typeof latestFold.history_erasure_mode === "string"
+        ? latestFold.history_erasure_mode
+        : undefined);
+    const effectiveCaps =
+      hostCapabilities !== undefined
+        ? hostCapabilities
+        : supportedCapabilities.length > 0
+          ? supportedCapabilities
+          : undefined;
     const foldPayload = buildKeepRawProjectionPayload({
       latestFold,
       contextEpoch,
@@ -245,7 +259,8 @@ export function planNextTurnSemanticUnitFoldProjection(rawInput: JsonObject): Js
       failureFacts,
       openObligations,
       reason,
-      historyErasureMode,
+      historyErasureMode: effectiveMode,
+      hostCapabilities: effectiveCaps,
       verifierGate: verifierGateOverride,
     });
     return {
@@ -317,12 +332,19 @@ export function planNextTurnSemanticUnitFoldProjection(rawInput: JsonObject): Js
     return failKeepRaw(
       erasureSafety.fallbackReason ?? "native_resume_retains_history",
       erasureSafety.executionMode,
+      undefined,
+      erasureSafety.hostCapabilities,
     );
   }
 
   const replaceInline = foldCfg.replace_exploratory_context !== false;
   if (partition.hasFoldedInline && !replaceInline) {
-    return failKeepRaw("negative_net_savings", erasureSafety.executionMode);
+    return failKeepRaw(
+      "negative_net_savings",
+      erasureSafety.executionMode,
+      undefined,
+      erasureSafety.hostCapabilities,
+    );
   }
 
   const receiptMu = asJsonRecord(latestFold.receipt_mu);
@@ -359,6 +381,7 @@ export function planNextTurnSemanticUnitFoldProjection(rawInput: JsonObject): Js
     receipt_sha256: latestFold.receipt_sha256 ?? null,
     replayed: true,
     history_erasure_mode: erasureSafety.executionMode,
+    host_capabilities: [...erasureSafety.hostCapabilities],
     ...(committedVerifierGate !== null ? {verifier_gate: committedVerifierGate} : {}),
   };
 
@@ -398,6 +421,7 @@ export function planNextTurnSemanticUnitFoldProjection(rawInput: JsonObject): Js
       openObligations,
       reason: "negative_net_savings",
       historyErasureMode: erasureSafety.executionMode,
+      hostCapabilities: erasureSafety.hostCapabilities,
     }),
   };
 }
