@@ -77,7 +77,11 @@ for (const theme of ['light', 'dark']) {
     assert.equal(await chip.getAttribute('aria-pressed'), 'true', 'chips remain tappable');
     await page.getByTestId('sidebar-ws-all').tap();
     const row = await page.locator('.sidebar .thread-row').first().boundingBox();
-    await swipe(page, cdp, row.x + row.width - 40, row.y + row.height / 2, -80);
+    const rowStart = { x: row.x + row.width - 40, y: row.y + row.height / 2 };
+    assert.ok(await page.evaluate(({ x, y }) => Boolean(document.elementFromPoint(x, y)?.closest('.thread-row')), rowStart));
+    // Deliver control swipes before Chromium can cancel touch delivery for native vertical panning.
+    // The strip gesture above stays incremental so its real native scrolling is still exercised.
+    await swipe(page, cdp, rowStart.x, rowStart.y, -80, 0, 1);
     assert.equal(await drawer.count(), 0, 'a normal row still closes the sidebar');
     // Deliver the full edge movement before Chromium takes over panning the main scroller.
     await swipe(page, cdp, 20, 400, 80, 0, 1);
