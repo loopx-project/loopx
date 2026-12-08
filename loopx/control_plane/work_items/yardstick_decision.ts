@@ -2,7 +2,6 @@
  * The declaration records a research method, not acceptance or execution authority.
  * Stride's replan-only v2 contract remains unchanged. */
 import {parseTodoTimestampMicros} from "../runtime_timestamp.ts";
-import {BARE_SHA256_PATTERN} from "../content_digest.ts";
 import {EffectRuntimeRequestError} from "../effect_runtime_errors.ts";
 import {jsonObject, requireJsonObject, requireStringArray, type JsonObject} from "../runtime_decode.ts";
 import {yardstickObject as object, yardstickText as text, yardstickRef as ref, normalizeWorkYardstickProfile as profile,
@@ -10,6 +9,8 @@ import {yardstickObject as object, yardstickText as text, yardstickRef as ref, n
 export type {WorkYardstickProfile} from "./yardstick_profile.ts";
 import {projectExploreMeasurementFeedback, type ExploreMeasurementFeedback,
   type ExploreMeasurement, type ExploreMeasurementPoint} from "../capabilities/explore_measurements.ts";
+import {evaluateMethodologyActivation, normalizeCanonicalSourceSnapshot} from "../capabilities/stage_methodology_operator.ts";
+import {evaluateScopedYardstickFidelity} from "../capabilities/yardstick_fidelity.ts";
 
 export const WORK_YARDSTICK_DECISION_SCHEMA = "work_yardstick_decision_v0";
 export type WorkYardstickDecision = {schema_version: typeof WORK_YARDSTICK_DECISION_SCHEMA;
@@ -62,16 +63,12 @@ export function projectWorkYardstickPresentation(params: JsonObject): Pick<WorkY
   return {decision, binding};
 }
 export function normalizeWorkYardstickSourceSnapshot(value: unknown): NonNullable<WorkYardstickCapture["source_snapshot"]> {
-  const row = object(value, ["event_count", "event_ids_sha256"], "yardstick source snapshot");
-  if (!Number.isSafeInteger(row.event_count) || Number(row.event_count) < 0
-    || typeof row.event_ids_sha256 !== "string" || !BARE_SHA256_PATTERN.test(row.event_ids_sha256)) {
-    throw new EffectRuntimeRequestError("yardstick source snapshot requires its original event count and digest");
-  }
-  return {event_count: Number(row.event_count), event_ids_sha256: row.event_ids_sha256};
+  return normalizeCanonicalSourceSnapshot(value, "yardstick source snapshot");
 }
 /** Share current-work eligibility between the read plan and its final projection. */
 export function workYardstickTodos(params: JsonObject): JsonObject[] {
-  const todos = params.yardstick_enabled === true && Array.isArray(params.work_todos) ? (params.work_todos as JsonObject[])
+  const active = evaluateMethodologyActivation({enabled: params.yardstick_enabled}).active;
+  const todos = active && Array.isArray(params.work_todos) ? (params.work_todos as JsonObject[])
     .filter(todo => todo.role === "agent" && !todo.done && todo.claimed_by === params.agent_id
       && ["open", "pending", "in_progress", "blocked"].includes(String(todo.status))
       && (params.todo_id == null || todo.todo_id === params.todo_id)) : [];
@@ -281,6 +278,7 @@ function measuredSearchComparison(
 ) {
   const pairFor = (profile: WorkYardstickProfile, candidates?: ReadonlySet<string>) => {
     const feedback = projectExploreMeasurementFeedback(scopedFindings, (row, measurement) =>
+      matchesProfile(measurement, profile) &&
       (row.work_yardstick !== undefined || (cited.has(measurement.evidence_ref)
         ? recordedBefore(row, sourceOrder) : row.work_binding !== undefined
           && committedInWorkWindow(row, workObservationStart, decisionTime)))
@@ -305,7 +303,8 @@ function measuredSearchComparison(
 }
 
 export function projectWorkYardstickCue(params: JsonObject): JsonObject | null {
-  if (params.enabled !== true || !params.todo_id) return null;
+  if (!evaluateMethodologyActivation({enabled: params.enabled, quiet_turn_policy: "silent_when_untriggered",
+      required_scope: {todo_id: params.todo_id}}).active) return null;
   const findings = (params.findings ?? []) as JsonObject[];
   const source = currentWorkYardstickFinding(findings, params);
   if (!source) return null;
@@ -335,11 +334,39 @@ export function projectWorkYardstickCue(params: JsonObject): JsonObject | null {
       || row.work_binding !== undefined && committedInWorkWindow(row, workObservationStart, decisionTime)),
     ...plainFindings.filter(row => row.work_yardstick === undefined)]
     .filter(row => sameDecisionScope(row, source, capture, cited));
+  const includeMeasurement = (row: JsonObject, measurement: ExploreMeasurement) =>
+    row.work_yardstick !== undefined || (cited.has(measurement.evidence_ref)
+      ? recordedBefore(row, sourceOrder)
+      : row.work_binding !== undefined && committedInWorkWindow(row, workObservationStart, decisionTime));
   const searchComparison = measuredSearchComparison(scopedFindings, decision, cited, sourceOrder, workObservationStart, decisionTime);
+  const multiPointFidelity = decision.proxy
+    ? evaluateScopedYardstickFidelity({
+        node_id: source.node_id,
+        findings: scopedFindings,
+        authoritative: decision.authoritative as unknown as JsonObject,
+        proxy: decision.proxy as unknown as JsonObject,
+      }, includeMeasurement)
+    : null;
+  const frontier = multiPointFidelity?.calibration_tier === "multi_point"
+    ? multiPointFidelity.frontier_neighborhood : null;
+  let fidelityGuidance: string | undefined;
+  if (frontier && (frontier.best_candidate_agrees === false ||
+      multiPointFidelity?.fidelity_status === "frontier_bias_cliff" ||
+      multiPointFidelity?.fidelity_status === "order_reversed")) {
+    fidelityGuidance = "This scoped proxy has misranked accepted results. Use it to generate candidates.";
+  } else if (frontier?.authoritative_best_candidate_ref && frontier.proxy_best_paired_candidate_ref === null) {
+    fidelityGuidance = "This scoped proxy leaves the best candidates tied.";
+  }
+  if (fidelityGuidance) {
+    fidelityGuidance += " If a candidate would change the next route, use one eligible authoritative comparison before selecting or discarding it.";
+  }
   return {source_finding_id: source.finding_id, node_id: source.node_id, binding: capture.binding, ...decision,
     ...(capture.source_snapshot ? {source_snapshot: capture.source_snapshot} : {}),
     measurement_feedback: feedback,
     ...(searchComparison ? {search_comparison: searchComparison} : {}),
+    ...(multiPointFidelity && multiPointFidelity.calibration_tier === "multi_point"
+      ? {yardstick_fidelity: multiPointFidelity as unknown as JsonObject} : {}),
+    ...(fidelityGuidance ? {fidelity_guidance: fidelityGuidance} : {}),
     ...(followthrough ? {previous_decision_followthrough: followthrough} : {}),
     guidance: counter.length
       ? "Counterevidence is recorded for this scoped proxy. Reassess its use at the next concrete choice; a local screening heuristic cannot veto an informative authoritative check by itself. Preserve accepted correctness, authorization and budget constraints."

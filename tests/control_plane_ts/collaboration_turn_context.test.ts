@@ -58,6 +58,26 @@ test("a returned peer result stays in bounded turn attention even beyond the vis
   assert.equal(attention.items[0].step, "consume_peer_result");
 });
 
+test("watchdog agenda retains an assessment from a later batch without changing the ordinary agenda", () => {
+  const adopted = Array.from({length: 150}, (_, index) =>
+    observation({request: {...request, request_id: index.toString(16).padStart(64, "0")}}));
+  const pending = observation({receipt: {kind: "pending", recorded_decision: null}});
+  const agenda = (prioritize: boolean) => projectDelegationTurnContext({
+    batches: [adopted.slice(0, 128), [...adopted.slice(128), pending]].map(observations =>
+      projectDelegationTurnItems({observations, prioritize_assessments: prioritize})),
+    scan_complete: true, unavailable_count: 0, prioritize_assessments: prioritize,
+    read_command: "loopx manager-inbox read", observed_at: "2026-01-01T00:00:00Z",
+  }).unfinished_delegations as {items: {request_id: string; step: string}[]; incoming_count: number};
+
+  const ordinary = agenda(false), watchdog = agenda(true);
+  assert.equal(ordinary.items[0].step, "review_request_work");
+  assert.equal(ordinary.items.some(row => row.request_id === request.request_id), false);
+  assert.equal(watchdog.items[0].request_id, request.request_id);
+  assert.equal(watchdog.items[0].step, "assess_request");
+  assert.equal(watchdog.items.length, ordinary.items.length);
+  assert.equal(watchdog.incoming_count, 151);
+});
+
 test("an original conversation retains its typed address instead of inventing a Goal receiver", () => {
   const recipient = {schema_version: "collaboration_original_conversation_recipient_v0",
     binding_id: "b".repeat(24), session_id: "original-session", identity_sha256: "c".repeat(64)};
@@ -166,4 +186,41 @@ test("return attention aggregation rejects inconsistent bounded counts", () => {
     return_attention: {count: 2, items: [item], omitted_count: 0}}], scan_complete: true,
     unavailable_count: 0};
   assert.throws(() => projectDelegationTurnContext(params), /invalid delegation return attention/);
+});
+
+test("only independent incoming work reaches planning, including beyond the visible agenda", () => {
+  for (const patch of [{}, {direction: "outgoing", todo_ids: []},
+    {receipt: {kind: "awaiting_conclusion", recorded_decision: "defer"}, todo_ids: []},
+    {evidence_unavailable: true, todo_ids: []}]) {
+    assert.equal(projectDelegationTurnItems({observations: [observation(patch)]}).planning_request, undefined);
+  }
+  const last = {...request, request_id: "b".repeat(64)};
+  const observations = [...Array.from({length: 20}, () => observation()), observation({request: last, todo_ids: []})];
+  const batch = projectDelegationTurnItems({observations});
+  const context = projectDelegationTurnContext({batches: [batch], scan_complete: true, unavailable_count: 0});
+  assert.deepEqual((context.unfinished_delegations as Record<string, unknown>).planning_request,
+    {agent_id: "worker", request_id: last.request_id, request_revision: 1});
+  assert.throws(() => projectDelegationTurnContext({batches: [{...batch, planning_request: {}}]}));
+});
+
+test("waiting requests remain visible while fresh intake takes precedence across batches", () => {
+  const remainingWork = {summary: "Verify the second artifact", resume_when: "The requester sends it"};
+  const waiting = observation({todo_ids: [], receipt: {kind: "awaiting_conclusion", recorded_decision: "adopt",
+    remaining_work: remainingWork}});
+  const adopted = observation({todo_ids: [], request: {...request, request_id: "b".repeat(64)}});
+  const fresh = observation({todo_ids: [], request: {...request, request_id: "c".repeat(64)},
+    receipt: {kind: "pending", recorded_decision: null}});
+  const batch = (observations: object[]) => projectDelegationTurnItems({observations});
+  const context = (batches: object[]) => projectDelegationTurnContext({batches})
+    .unfinished_delegations as Record<string, unknown>;
+  const waitingOnly = context([batch([waiting])]);
+  assert.equal(waitingOnly.planning_request, undefined);
+  assert.deepEqual((waitingOnly.items as Record<string, unknown>[])[0].remaining_work, remainingWork);
+  assert.equal((context([batch([adopted])]).planning_request as Record<string, unknown>).request_id,
+    adopted.request.request_id);
+  const expected = {request_id: fresh.request.request_id, request_revision: 1, agent_id: "worker"};
+  assert.deepEqual(context([batch([waiting, adopted, fresh])]).planning_request, expected);
+  assert.deepEqual(context([batch([fresh, adopted, waiting])]).planning_request, expected);
+  assert.deepEqual(context([batch([waiting, adopted]), batch([fresh])]).planning_request, expected);
+  assert.deepEqual(context([batch([fresh]), batch([adopted, waiting])]).planning_request, expected);
 });

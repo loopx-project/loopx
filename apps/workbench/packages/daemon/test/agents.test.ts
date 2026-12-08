@@ -286,9 +286,9 @@ function fakeClaudeBin(home: string): string {
 
 test('account discovery offers signed-in accounts no instance uses', async () => {
   const home = fakeClaudeHome();
-  const oldBin = process.env.LOOCHAT_CLAUDE_BIN;
+  const oldBin = process.env.LOOPX_WORKBENCH_CLAUDE_BIN;
   const oldHome = process.env.HOME;
-  process.env.LOOCHAT_CLAUDE_BIN = fakeClaudeBin(home);
+  process.env.LOOPX_WORKBENCH_CLAUDE_BIN = fakeClaudeBin(home);
   process.env.HOME = home;
   try {
     // The built-in claude has no env of its own, so it claims the default account (~/.claude);
@@ -311,8 +311,8 @@ test('account discovery offers signed-in accounts no instance uses', async () =>
       },
     ]);
   } finally {
-    if (oldBin === undefined) delete process.env.LOOCHAT_CLAUDE_BIN;
-    else process.env.LOOCHAT_CLAUDE_BIN = oldBin;
+    if (oldBin === undefined) delete process.env.LOOPX_WORKBENCH_CLAUDE_BIN;
+    else process.env.LOOPX_WORKBENCH_CLAUDE_BIN = oldBin;
     if (oldHome === undefined) delete process.env.HOME;
     else process.env.HOME = oldHome;
   }
@@ -320,9 +320,9 @@ test('account discovery offers signed-in accounts no instance uses', async () =>
 
 test('account discovery still sees an adapter after every instance of it is removed', async () => {
   const home = fakeClaudeHome();
-  const oldBin = process.env.LOOCHAT_CLAUDE_BIN;
+  const oldBin = process.env.LOOPX_WORKBENCH_CLAUDE_BIN;
   const oldHome = process.env.HOME;
-  process.env.LOOCHAT_CLAUDE_BIN = fakeClaudeBin(home);
+  process.env.LOOPX_WORKBENCH_CLAUDE_BIN = fakeClaudeBin(home);
   process.env.HOME = home;
   try {
     const registry = new AgentRegistry(defaults.filter((i) => i.adapter !== 'claude'), null, defaults);
@@ -331,8 +331,8 @@ test('account discovery still sees an adapter after every instance of it is remo
     assert.equal(found.find((a) => a.id === 'claude')?.label, 'Claude Code');
     assert.equal(found.find((a) => a.id === 'claude-3')?.label, 'Claude Code 3');
   } finally {
-    if (oldBin === undefined) delete process.env.LOOCHAT_CLAUDE_BIN;
-    else process.env.LOOCHAT_CLAUDE_BIN = oldBin;
+    if (oldBin === undefined) delete process.env.LOOPX_WORKBENCH_CLAUDE_BIN;
+    else process.env.LOOPX_WORKBENCH_CLAUDE_BIN = oldBin;
     if (oldHome === undefined) delete process.env.HOME;
     else process.env.HOME = oldHome;
   }
@@ -342,9 +342,9 @@ test('account discovery recognises an account linked through a symlinked spellin
   const home = fakeClaudeHome();
   const alias = `${home}-alias`; // as /home/me and /data00/home/me are one directory
   symlinkSync(home, alias);
-  const oldBin = process.env.LOOCHAT_CLAUDE_BIN;
+  const oldBin = process.env.LOOPX_WORKBENCH_CLAUDE_BIN;
   const oldHome = process.env.HOME;
-  process.env.LOOCHAT_CLAUDE_BIN = fakeClaudeBin(home);
+  process.env.LOOPX_WORKBENCH_CLAUDE_BIN = fakeClaudeBin(home);
   process.env.HOME = home;
   try {
     const instances: AgentInstance[] = [
@@ -355,8 +355,8 @@ test('account discovery recognises an account linked through a symlinked spellin
     assert.deepEqual(await new AgentRegistry(instances, null).discoverAccounts(), []);
   } finally {
     rmSync(alias, { force: true });
-    if (oldBin === undefined) delete process.env.LOOCHAT_CLAUDE_BIN;
-    else process.env.LOOCHAT_CLAUDE_BIN = oldBin;
+    if (oldBin === undefined) delete process.env.LOOPX_WORKBENCH_CLAUDE_BIN;
+    else process.env.LOOPX_WORKBENCH_CLAUDE_BIN = oldBin;
     if (oldHome === undefined) delete process.env.HOME;
     else process.env.HOME = oldHome;
   }
@@ -364,9 +364,9 @@ test('account discovery recognises an account linked through a symlinked spellin
 
 test('account discovery skips accounts an instance already links, and ids keep counting', async () => {
   const home = fakeClaudeHome();
-  const oldBin = process.env.LOOCHAT_CLAUDE_BIN;
+  const oldBin = process.env.LOOPX_WORKBENCH_CLAUDE_BIN;
   const oldHome = process.env.HOME;
-  process.env.LOOCHAT_CLAUDE_BIN = fakeClaudeBin(home);
+  process.env.LOOPX_WORKBENCH_CLAUDE_BIN = fakeClaudeBin(home);
   process.env.HOME = home;
   try {
     const instances: AgentInstance[] = [
@@ -386,8 +386,8 @@ test('account discovery skips accounts an instance already links, and ids keep c
       },
     ]);
   } finally {
-    if (oldBin === undefined) delete process.env.LOOCHAT_CLAUDE_BIN;
-    else process.env.LOOCHAT_CLAUDE_BIN = oldBin;
+    if (oldBin === undefined) delete process.env.LOOPX_WORKBENCH_CLAUDE_BIN;
+    else process.env.LOOPX_WORKBENCH_CLAUDE_BIN = oldBin;
     if (oldHome === undefined) delete process.env.HOME;
     else process.env.HOME = oldHome;
   }
@@ -416,26 +416,26 @@ test('supported lists all built-in adapters with labels and install guides', () 
 test('AgentRegistry.fromEnv supports an explicitly empty agents array', () => {
   const registry = AgentRegistry.fromEnv({
     dataDir: dir,
-    env: { LOOCHAT_AGENTS_JSON: JSON.stringify({ agents: [] }) },
+    env: { LOOPX_WORKBENCH_AGENTS_JSON: JSON.stringify({ agents: [] }) },
     defaults,
   });
   assert.deepEqual(registry.list(), []);
 });
 
-/** A machine with only what the test put there: PATH holds one bin directory plus the system's
- *  own (shell stubs need coreutils; agent CLIs live elsewhere, so discovery sees only the test's),
- *  HOME is empty, and the claude CLI is a stub that does not exist, so accounts find nothing. */
+/** Only fixture CLIs and the shell utilities their stubs need are discoverable.
+ *  System bin directories can contain real agent CLIs, so they must not enter this fake machine. */
 function isolatedMachine(): { dataDir: string; bin: string; restore: () => void } {
   const dataDir = mkdtempSync(join(tmpdir(), 'loochat-autojoin-'));
   const home = mkdtempSync(join(tmpdir(), 'loochat-autojoin-home-'));
   const bin = join(dataDir, 'bin');
   mkdirSync(bin);
+  for (const command of ['basename', 'tr']) symlinkSync(`/usr/bin/${command}`, join(bin, command));
   const oldPath = process.env.PATH;
   const oldHome = process.env.HOME;
-  const oldBin = process.env.LOOCHAT_CLAUDE_BIN;
-  process.env.PATH = `${bin}:/usr/bin:/bin`;
+  const oldBin = process.env.LOOPX_WORKBENCH_CLAUDE_BIN;
+  process.env.PATH = bin;
   process.env.HOME = home;
-  process.env.LOOCHAT_CLAUDE_BIN = join(home, 'no-such-claude');
+  process.env.LOOPX_WORKBENCH_CLAUDE_BIN = join(home, 'no-such-claude');
   return {
     dataDir,
     bin,
@@ -443,8 +443,8 @@ function isolatedMachine(): { dataDir: string; bin: string; restore: () => void 
       process.env.PATH = oldPath;
       if (oldHome === undefined) delete process.env.HOME;
       else process.env.HOME = oldHome;
-      if (oldBin === undefined) delete process.env.LOOCHAT_CLAUDE_BIN;
-      else process.env.LOOCHAT_CLAUDE_BIN = oldBin;
+      if (oldBin === undefined) delete process.env.LOOPX_WORKBENCH_CLAUDE_BIN;
+      else process.env.LOOPX_WORKBENCH_CLAUDE_BIN = oldBin;
       rmSync(dataDir, { recursive: true, force: true });
       rmSync(home, { recursive: true, force: true });
     },
@@ -493,9 +493,9 @@ test('a removed CLI is not auto-joined back, not even after a restart', async ()
 test('auto-join links signed-in accounts, and a removed account stays out', async () => {
   const machine = isolatedMachine();
   const home = fakeClaudeHome();
-  const oldBin = process.env.LOOCHAT_CLAUDE_BIN;
+  const oldBin = process.env.LOOPX_WORKBENCH_CLAUDE_BIN;
   const oldHome = process.env.HOME;
-  process.env.LOOCHAT_CLAUDE_BIN = fakeClaudeBin(home);
+  process.env.LOOPX_WORKBENCH_CLAUDE_BIN = fakeClaudeBin(home);
   process.env.HOME = home;
   try {
     const registry = AgentRegistry.fromEnv({ dataDir: machine.dataDir, env: {}, defaults });
@@ -513,8 +513,8 @@ test('auto-join links signed-in accounts, and a removed account stays out', asyn
     const reloaded = AgentRegistry.fromEnv({ dataDir: machine.dataDir, env: {}, defaults });
     assert.deepEqual(await reloaded.autoJoin(), []);
   } finally {
-    if (oldBin === undefined) delete process.env.LOOCHAT_CLAUDE_BIN;
-    else process.env.LOOCHAT_CLAUDE_BIN = oldBin;
+    if (oldBin === undefined) delete process.env.LOOPX_WORKBENCH_CLAUDE_BIN;
+    else process.env.LOOPX_WORKBENCH_CLAUDE_BIN = oldBin;
     if (oldHome === undefined) delete process.env.HOME;
     else process.env.HOME = oldHome;
     rmSync(home, { recursive: true, force: true });
@@ -522,7 +522,7 @@ test('auto-join links signed-in accounts, and a removed account stays out', asyn
   }
 });
 
-test('an inline LOOCHAT_AGENTS_JSON hub joins nothing, and LOOCHAT_AUTO_JOIN=off turns it off too', async () => {
+test('an inline LOOPX_WORKBENCH_AGENTS_JSON hub joins nothing, and LOOPX_WORKBENCH_AUTO_JOIN=off turns it off too', async () => {
   const machine = isolatedMachine();
   // Each registry gets its own data dir: one hub's agents.json must not feed the next.
   const dirs = [mkdtempSync(join(tmpdir(), 'loochat-autojoin-')), mkdtempSync(join(tmpdir(), 'loochat-autojoin-'))];
@@ -539,7 +539,7 @@ test('an inline LOOCHAT_AGENTS_JSON hub joins nothing, and LOOCHAT_AUTO_JOIN=off
     // An inline hub owns its agent list: the machine's real CLIs and accounts never join it.
     const inline = AgentRegistry.fromEnv({
       dataDir: dirs[0],
-      env: { LOOCHAT_AGENTS_JSON: JSON.stringify({ agents: defaults }) },
+      env: { LOOPX_WORKBENCH_AGENTS_JSON: JSON.stringify({ agents: defaults }) },
       defaults,
     });
     inline.startAutoJoin(60_000, {});
@@ -550,7 +550,7 @@ test('an inline LOOCHAT_AGENTS_JSON hub joins nothing, and LOOCHAT_AUTO_JOIN=off
 
     // The switch turns the joining off for a hub of its own too.
     const off = AgentRegistry.fromEnv({ dataDir: dirs[1], env: {}, defaults });
-    off.startAutoJoin(60_000, { LOOCHAT_AUTO_JOIN: 'off' });
+    off.startAutoJoin(60_000, { LOOPX_WORKBENCH_AUTO_JOIN: 'off' });
     await new Promise((r) => setTimeout(r, 300));
     assert.ok(!off.list().some((i) => i.id === 'agy2'));
     off.dispose();
@@ -563,7 +563,7 @@ test('an inline LOOCHAT_AGENTS_JSON hub joins nothing, and LOOCHAT_AUTO_JOIN=off
 test('a removed account instance is remembered by its env, never by the binary its adapter runs', async () => {
   const machine = isolatedMachine();
   const home = fakeClaudeHome();
-  const oldBin = process.env.LOOCHAT_CLAUDE_BIN;
+  const oldBin = process.env.LOOPX_WORKBENCH_CLAUDE_BIN;
   const oldHome = process.env.HOME;
   // One claude binary, on PATH, both probing accounts and named as the adapter's command.
   const claudeBin = join(machine.bin, 'claude');
@@ -576,7 +576,7 @@ test('a removed account instance is remembered by its env, never by the binary i
     "  *) printf '{\"loggedIn\":true,\"email\":\"%s@%s\"}\\n' \"$name\" \"$(echo \"$name\" | tr -d .)\" ;;",
     'esac',
   ].join('\n'), { mode: 0o755 });
-  process.env.LOOCHAT_CLAUDE_BIN = claudeBin;
+  process.env.LOOPX_WORKBENCH_CLAUDE_BIN = claudeBin;
   process.env.HOME = home;
   try {
     // A hub whose claude is one linked account, not the default instance.
@@ -597,8 +597,8 @@ test('a removed account instance is remembered by its env, never by the binary i
     // And the removed account itself still stays out.
     assert.ok(!added.some((i) => i.env?.CLAUDE_CONFIG_DIR === join(home, '.claude-2')));
   } finally {
-    if (oldBin === undefined) delete process.env.LOOCHAT_CLAUDE_BIN;
-    else process.env.LOOCHAT_CLAUDE_BIN = oldBin;
+    if (oldBin === undefined) delete process.env.LOOPX_WORKBENCH_CLAUDE_BIN;
+    else process.env.LOOPX_WORKBENCH_CLAUDE_BIN = oldBin;
     if (oldHome === undefined) delete process.env.HOME;
     else process.env.HOME = oldHome;
     rmSync(home, { recursive: true, force: true });

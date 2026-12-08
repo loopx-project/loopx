@@ -10,9 +10,11 @@ import {readReplanSnapshot} from "./replan_history_snapshot.ts";
 import {parseExactGoalRef} from "../goals/goal_instance_identity.ts";
 import {normalizeGoalPathDelta} from "../goals/vision_checkpoint.ts";
 import {readQuotaSettlementSnapshot, settledTodoWritebackFromSnapshot, validateQuotaSettlementScope} from "../quota/settlement_readback.ts";
+import {normalizeHeartbeatReplanObligationId, normalizeHeartbeatTodoId} from "../quota/heartbeat_receipt_identity.ts";
 import type {QuotaProjectionScope} from "../quota/source_admission.ts";
 import {LIVE_STRIDE_STRATEGY, normalizeRecordedStrideDecision, normalizeStrideStrategy, projectStrideExploreBasis, STRIDE_REVIEW_REFERENCE_LIMIT} from "./stride_policy.ts";
-import {passesMetaGoalVerification, settledMetaGoalVerification, type MetaGoalMeasurementBasis} from "./meta_goal_measurements.ts";
+import {passesMetaGoalVerification, selectOrdinaryWorkYardstick, settledMetaGoalVerification,
+  type MetaGoalMeasurementBasis} from "./meta_goal_measurements.ts";
 import {PROGRESS_RESULT_CLASSES} from "./replan_history.ts";
 import {MATERIAL_DELIVERY_OUTCOMES} from "./delivery_outcome.ts";
 import {EXPLORE_RESULT_ATTACHMENT_SCHEMA} from "../capabilities/explore_context_delivery.ts";
@@ -189,6 +191,30 @@ function recordedDecisionBindingMatches(row: JsonObject, source: JsonObject, del
   return Object.entries(expected).every(([key, value]) => identity[key] === value);
 }
 
+function settledSuccessorTodo(source: JsonObject): string | null {
+  const ack = objectOrNull(source.autonomous_replan_ack);
+  const delta = objectOrNull(ack?.semantic_delta);
+  if (objectOrNull(source.settlement_identity)?.binding_kind !== "autonomous_replan" ||
+      ack?.source !== "refresh_state" || !Array.isArray(delta?.outcomes) ||
+      !delta.outcomes.includes("new_runnable_successor") || !Array.isArray(delta.satisfying_outcomes) ||
+      !delta.satisfying_outcomes.includes("new_runnable_successor")) return null;
+  const todo = normalizeHeartbeatTodoId(delta.successor_todo_id);
+  const origin = normalizeHeartbeatReplanObligationId(delta.successor_origin_obligation_id);
+  const binding = objectOrNull(delta.successor_binding);
+  const boundTarget = typeof binding?.target_key === "string" && binding.target_key.trim();
+  const refs = binding?.explore_result_node_refs;
+  const boundExplore = Array.isArray(refs) && refs.length &&
+    refs.every(ref => typeof ref === "string" && ref.trim());
+  return todo && todo === delta.successor_todo_id && origin && origin === delta.successor_origin_obligation_id &&
+    typeof binding?.action_kind === "string" && binding.action_kind.trim() && (boundTarget || boundExplore)
+    ? todo : null;
+}
+
+function hasFreshPathOutcome(source: JsonObject): boolean {
+  const delta = objectOrNull(objectOrNull(source.autonomous_replan_ack)?.semantic_delta);
+  return Array.isArray(delta?.satisfying_outcomes) && delta.satisfying_outcomes.includes("fresh_vision_path_outcome");
+}
+
 function recordedDecisionSource(row: JsonObject): boolean {
   const source = objectOrNull(row._source_facts);
   const vision = objectOrNull(source?.agent_vision);
@@ -200,12 +226,14 @@ function recordedDecisionSource(row: JsonObject): boolean {
     (vision.goal_id == null || vision.goal_id === row.goal_id) &&
     ack?.schema_version === "autonomous_replan_ack_v0" && ack.recorded === true &&
     delta?.schema_version === "replan_semantic_delta_v0" && delta.accepted === true &&
-    Array.isArray(delta.satisfying_outcomes) && delta.satisfying_outcomes.includes("fresh_vision_path_outcome");
+    (hasFreshPathOutcome(source) || (!isAccountingRow(row) && settledSuccessorTodo(source) !== null));
 }
 
 function acceptedDecisionSource(row: JsonObject): boolean {
-  // History can resolve a recorded decision whose effect is ineligible for a new review.
-  return recordedDecisionSource(row) && !hasConflictingTodoSettlement(row);
+  if (!recordedDecisionSource(row) || hasConflictingTodoSettlement(row)) return false;
+  // A prior path review keeps its original precedence. A successor receipt
+  // without a readable decision is work evidence only.
+  return hasFreshPathOutcome(objectOrNull(row._source_facts)!) || recordedDecision(row) !== null;
 }
 
 function recordedDecision(row: JsonObject): JsonObject | null {
@@ -225,6 +253,8 @@ function recordedDecision(row: JsonObject): JsonObject | null {
   catch { return null; }
   const identity = objectOrNull(source.settlement_identity)!;
   const autonomous = identity.binding_kind === "autonomous_replan";
+  const successor = hasFreshPathOutcome(source) ? null : settledSuccessorTodo(source);
+  if (successor && stride && stride.reference_obligation_id !== source.replan_obligation_id) return null;
   const metaGoal = objectOrNull(stride?.meta_goal);
   const todoDelta = objectOrNull(source.agent_vision)?.todo_delta;
   if (metaGoal && ((!autonomous && metaGoal.todo_id !== row.todo_id) ||
@@ -238,7 +268,7 @@ function recordedDecision(row: JsonObject): JsonObject | null {
     path_delta: path, ...(stride ? {stride_decision: stride} : {})};
   // Existing history refs keep their identity. This derived ref additionally
   // binds the path itself, so a changed decision cannot resolve old evidence.
-  return {evidence_ref: "replan-decision-" + digest(decision), ...decision};
+  return {evidence_ref: "replan-decision-" + digest(successor ? [decision, successor] : decision), ...decision};
 }
 
 /** Return a recorded decision to the next review, without judging its utility.
@@ -263,6 +293,8 @@ function inGoalScope(current: JsonObject | null, recorded: unknown): boolean {
 }
 
 function plannedTodoIds(source: JsonObject): string[] {
+  const successor = hasFreshPathOutcome(source) ? null : settledSuccessorTodo(source);
+  if (successor) return [successor];
   // todo_delta predates typed work links and permits descriptive text. A
   // legacy description remains unresolved; it must not poison later reads.
   const declared = Array.isArray(source.planned_todo_ids) ? source.planned_todo_ids : [];
@@ -555,12 +587,20 @@ function todoMetaGoal(
     const showVerification = request.include_evidence === "latest_verification" || request.include_evidence === true;
     if (showVerification && !previous.goal.resolution && previous.question && basis?.verification) {
       if (!settled) current.evidence_unavailable = true;
-      for (const {ref, writeback} of metaGoalWorkEvidence(scoped, todoId, previous.question.row, settled)) {
-        const result = settledMetaGoalVerification(writeback, previous.question.ref, basis, settled?.readExecutedMeasurements);
-        if (result) {
-          current.latest_verification = {evidence_ref: ref, verification_result: result};
-          break;
-        }
+      const candidate = request.include_evidence === "latest_verification" && agent
+        ? selectOrdinaryWorkYardstick(request.yardstick_sources, {goalId: goal, agentId: agent, todoId}, current)
+          ?.comparisonCandidateRef
+        : undefined;
+      const work = metaGoalWorkEvidence(scoped, todoId, previous.question.row, settled);
+      for (const {item, result} of currentCandidateVerifications(work, previous.question.ref, basis, settled)) {
+        const verification = {evidence_ref: item.ref, verification_result: result};
+        const latest = current.latest_verification === undefined;
+        if (latest) current.latest_verification = verification;
+        if (request.include_evidence === true) break;
+        if (candidate && result.candidate_ref !== candidate) continue;
+        const passing = passesMetaGoalVerification(result, basis);
+        if (passing && !latest) current.current_passing_verification = verification;
+        if (candidate || passing) break;
       }
     }
     if (request.include_evidence === true) {

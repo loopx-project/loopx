@@ -820,8 +820,11 @@ test("completed truncated text adopts only its anchored original final, never a 
   assert.equal(planBoundConversationRequest(packet).operation, "adopt_native_result");
   assert.equal(planBoundConversationRequest(packet).recovery_eligible, true);
   assert.equal(planBoundConversationRequest(packet).client_turn_id, undefined);
+  assert.equal(planBoundConversationRequest({...packet,
+    context_recovery: {...recovery, attachments_present: true}}).recovery_eligible, true);
   for (const change of [{native_input: null}, {response_literal_open: false}, {queued_input_present: true},
-    {source_verified: false}, {stop_observed: true}, {steering_observed: true}, {attachments_present: true},
+    {source_verified: false}, {stop_observed: true}, {steering_observed: true},
+    {attachments_present: null}, {attachments_present: undefined},
     {native_input: {...anchor, thread_id: "later"}}, {native_input: {...anchor, input_sha256: "3".repeat(64)}},
     ...[{start_step_index: 5}, {end_step_index: 12}, {end_step_index: 5}, {end_step_index: null},
       {normal_terminal_verified: false}, {input_created_at: "2026-01-02T00:00:00Z"},
@@ -902,8 +905,36 @@ test("native terminal recovery adopts a result without Turn admission or lost fa
     assert.equal(planBoundConversationRequest({...packet, context_recovery: {...packet.context_recovery,
       native_observation: {...proof, [field]: "abcdef0123456789".repeat(4)}}}).recovery_eligible, true);
   }
+  for (const errorCode of ["server_restarted", "upstream_transport_failure"]) {
+    const withAttachments = {...packet, context_recovery: {...packet.context_recovery,
+      failed_turn: {...failed, error_code: errorCode}, attachments_present: true}};
+    const candidatePlan = planBoundConversationRequest({...withAttachments,
+      context_recovery: {...withAttachments.context_recovery, native_observation: null}});
+    assert.equal(candidatePlan.operation, "adopt_native_result");
+    assert.equal(candidatePlan.recovery_candidate, true);
+    assert.equal(candidatePlan.recovery_eligible, false);
+    assert.equal(candidatePlan.client_turn_id, undefined);
+    const verifiedPlan = planBoundConversationRequest(withAttachments);
+    assert.equal(verifiedPlan.operation, "adopt_native_result");
+    assert.equal(verifiedPlan.recovery_eligible, true);
+    assert.equal(verifiedPlan.client_turn_id, undefined);
+    const anchoredWithAttachments = {...withAttachments, context_recovery: {
+      ...withAttachments.context_recovery, native_input: anchor,
+      native_observation: {...proof, latest_input_verified: false, end_step_index: 6}}};
+    assert.equal(planBoundConversationRequest(anchoredWithAttachments).recovery_eligible, true);
+    for (const neg of [{stop_observed: true}, {steering_observed: true}, {source_verified: false},
+      {failed_turn: {...failed, error_code: errorCode, session_id: "other"}},
+      {failed_turn: {...failed, error_code: errorCode, turn_id: "other"}},
+      {failed_turn: {...failed, error_code: errorCode, message: "Different input"}},
+      {native_observation: {...proof, thread_id: "other"}},
+      {native_observation: {...proof, request_ref: "a".repeat(24)}}]) {
+      assert.equal(planBoundConversationRequest({...withAttachments,
+        context_recovery: {...withAttachments.context_recovery, ...neg}}).recovery_eligible, false,
+      `${errorCode} with attachments must reject ${JSON.stringify(neg)}`);
+    }
+  }
   for (const change of [{source_verified: false}, {stop_observed: true}, {steering_observed: true},
-    {attachments_present: true}, {native_observation: {...proof, thread_id: "other"}},
+    {attachments_present: null}, {attachments_present: undefined}, {native_observation: {...proof, thread_id: "other"}},
     {native_observation: {...proof, request_ref: "a".repeat(24)}},
     {native_observation: {...proof, normal_terminal_verified: false}},
     {native_observation: {...proof, latest_input_verified: false}},
@@ -956,6 +987,7 @@ test("native terminal recovery adopts a result without Turn admission or lost fa
   assert.deepEqual(review.metadata_handoffs, handoffs);
   assert.ok(String(review.client_turn_id).endsWith("-metadata-1"));
   for (const change of [{source_verified: false}, {stop_observed: true}, {steering_observed: true},
+    {attachments_present: true},
     {native_observation: {...frozen, raw_response: raw + "changed"}},
     {native_observation: {...frozen, raw_response: raw, total_steps: 9}}]) {
     assert.equal(planBoundConversationRequest({...metadata, context_recovery: {...metadata.context_recovery, ...change}}).recovery_eligible, false);
@@ -1002,7 +1034,7 @@ test("native terminal recovery adopts a result without Turn admission or lost fa
         answer_sha256: createHash("sha256").update(invalidRaw).digest("hex")}}}).recovery_eligible, false);
   }
   for (const change of [{source_verified: false}, {queued_input_present: true}, {stop_observed: true},
-    {steering_observed: true}, {native_input: null}, {metadata_capacity: null},
+    {steering_observed: true}, {attachments_present: true}, {native_input: null}, {metadata_capacity: null},
     {native_observation: {...historical, raw_response: objectRaw, latest_input_verified: false, end_step_index: 8}},
     {native_observation: {...historical, raw_response: objectRaw, execution_id: ""}},
     {native_observation: {...historical, raw_response: objectRaw, input_sha256: "9".repeat(64)}},
@@ -2257,4 +2289,101 @@ test("antigravity steward pre-dispatch active-cascade resume_failed after manage
   assert.equal(planBoundConversationRequest({...packet,
     context_recovery: {...packet.context_recovery,
       preparation_observation: {...proof, events: [proof.events[0], proof.events[1], proof.events[2], proof.events[4]]}}}).recovery_candidate, true);
+  // Attachments, later equivalent input, or exhausted 3-attempt lineage disqualify auto-recovery.
+  assert.equal(planBoundConversationRequest({...packet,
+    context_recovery: {...packet.context_recovery, attachments_present: true}}).recovery_candidate, false);
+  assert.equal(planBoundConversationRequest({...packet,
+    context_recovery: {...packet.context_recovery,
+      failed_turn: {...failed, attachments: [{id: "img-1", mime_type: "image/png"}]}}}).recovery_candidate, false);
+  assert.equal(planBoundConversationRequest({...packet,
+    context_recovery: {...packet.context_recovery, later_equivalent_input_present: true}}).recovery_candidate, false);
+  assert.equal(planBoundConversationRequest({...packet,
+    request: {
+      ...packet.request,
+      context_recovery: {
+        version: 23,
+        failed_turn_id: "older-failed",
+        preparation_attempt: 3,
+        client_turn_id: `external-${ref}-recovery-23-preparation-3`,
+      },
+    },
+    context_recovery: {
+      ...packet.context_recovery,
+      failed_turn: {...failed, client_turn_id: `external-${ref}-recovery-23-preparation-3`},
+    },
+  }).recovery_candidate, false);
+});
+
+test("reconcile_steward_executor adopts flexible machine primary endpoint for idle owner steward", () => {
+  const codexBinding = {...row, context_kind: "steward", grant: "portfolio_read", goal_ids: [], executor_endpoint_id: "codex"};
+  const configured = planConversationBinding({...request, binding: codexBinding}).state;
+  const source = {source_ref: "e".repeat(24), sender_ref: row.operator_ref, private_human_message: true};
+  const resolved = resolveBoundConversation({
+    current: configured, binding_id: row.binding_id, observation, available_projects: [project], ...source,
+  });
+  const rev = `sha256:${"a".repeat(64)}`;
+  const defaults = {
+    schema_version: "steward_executor_effective_defaults_v0",
+    status: "ready",
+    source: "machine_configuration",
+    configuration_revision: rev,
+    executor_endpoint: "antigravity",
+    executor_model: "gemini-4-carbon-high",
+    executor_reasoning_effort: "high",
+    selection_policy: "flexible",
+    eligible_endpoints: ["antigravity", "codex"],
+  };
+  const allocation = {
+    schema_version: "manager_executor_allocation_v0",
+    selection_policy: "flexible",
+    allocation_reason: "flexible_primary_available",
+    executor_endpoint: "antigravity",
+    configured_endpoint: "antigravity",
+    eligible_endpoints: ["antigravity", "codex"],
+    configuration_revision: rev,
+    available: true,
+    model: "gemini-4-carbon-high",
+    reasoning_effort: "high",
+  };
+  const session = {
+    session_id: "original",
+    goal_id: "loopx-manager",
+    agent_id: "antigravity",
+    executor_endpoint_id: "antigravity",
+    agent_model_id: "gemini-4-carbon-high",
+    agent_reasoning_effort: "high",
+    session_mode: "managed_runtime",
+    status: "ready",
+    active_turn_id: null,
+    channel_id: resolved.channel_id,
+    steward_context: resolved.context,
+    manager_executor_allocation: allocation,
+  };
+  const reconciled = planConversationBinding({
+    current: configured,
+    expected_revision: configured.revision,
+    operation: "reconcile_steward_executor",
+    binding_id: row.binding_id,
+    observation,
+    available_projects: [project],
+    available_goal_ids: [],
+    machine_defaults: defaults,
+    session,
+    queue_empty: true,
+  });
+  assert.equal(reconciled.changed, true);
+  assert.equal(reconciled.state.bindings[0].executor_endpoint_id, "antigravity");
+
+  assert.throws(() => planConversationBinding({
+    current: configured,
+    expected_revision: configured.revision,
+    operation: "reconcile_steward_executor",
+    binding_id: row.binding_id,
+    observation,
+    available_projects: [project],
+    available_goal_ids: [],
+    machine_defaults: defaults,
+    session: {...session, active_turn_id: "busy-turn"},
+    queue_empty: true,
+  }), /reconciliation requires the idle original steward/);
 });

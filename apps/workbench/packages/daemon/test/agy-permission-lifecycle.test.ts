@@ -58,7 +58,7 @@ for (const [event, expected] of cases) {
       assert.equal(next.stopReason, 'end_turn');
       assert.equal(requests, 2);
       const log = join(cwd, 'fixture-approval-replies.jsonl');
-      const evidence = process.env.LOOCHAT_ACP_LIFECYCLE_EVIDENCE;
+      const evidence = process.env.LOOPX_WORKBENCH_ACP_LIFECYCLE_EVIDENCE;
       if (evidence) copyFileSync(log, join(evidence, `${event}.jsonl`));
       const records = readFileSync(log, 'utf8').trim().split('\n').map(line => JSON.parse(line));
       assert.equal(new Set(records.map(record => record.id)).size, 2);

@@ -1,12 +1,19 @@
 import { useEffect, useRef, useState } from 'react';
 import type { Api } from '../api';
 import { t } from '../i18n';
-import { discoveryErrorText, discoveryIsRunning, stepReasonText, visibleCandidates } from '../loopx/discovery';
+import { discoveryErrorText, discoveryIsRunning, visibleCandidates } from '../loopx/discovery';
 import { LoopDiscoverySession, type DiscoveryView } from '../loopx/discovery-session';
 import type { GoalPermission } from '../loopx/launch';
 import { createLoopOneClick, OneClickError, type CreatedLoop, type OneClickAttempt, type OneClickSource } from '../loopx/one-click';
-import { boundedSchedule, cadenceLabel, goalPrefill, starterTemplates, type GoalPrefill } from '../loopx/starter-templates';
-import { IconActivity, IconPalette, IconSearch, IconTarget } from './icons';
+import { goalPrefill, starterTemplates, type GoalPrefill } from '../loopx/starter-templates';
+import { IconActivity, IconClose, IconEdit, IconPalette, IconSparkle, IconTarget } from './icons';
+
+const COMPACT_DISCOVERY_LIMIT = 3;
+
+/** Strip raw UTC ISO timestamps from tooltip evidence strings so hover text stays human-readable. */
+function cleanEvidenceTooltip(text: string): string {
+  return text.replace(/\s*·?\s*\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z/g, '').trim();
+}
 
 interface Props {
   api: Api;
@@ -23,11 +30,15 @@ interface Props {
   onCustomize: (prefill: GoalPrefill) => void;
 }
 
-/** The create button creates at once; the quiet customize / adjust-first entry opens the full dialog with the same card prefilled. */
+/**
+ * Minimal 2x2 single-line starter pills (icon + short label only; zero verbose descriptions).
+ * Clicking the 4th pill reveals a feather-light single-line discovery list directly underneath.
+ */
 export function LoopStarters({ api, cwd, token, agent, model, effort, permissionFor, onCreated, onCustomize }: Props) {
   const session = useRef<LoopDiscoverySession | null>(null);
   const [view, setView] = useState<DiscoveryView>({ status: null, expanded: false, busy: false, error: null, dismissed: new Set() });
   const [demoNotice, setDemoNotice] = useState(false);
+  const [showAllCandidates, setShowAllCandidates] = useState(false);
   // One creation at a time; the ref closes the door before the state has repainted.
   const [busy, setBusy] = useState<{ key: string; phase: 'drafting' | 'creating' } | null>(null);
   const busyRef = useRef(false);
@@ -45,7 +56,14 @@ export function LoopStarters({ api, cwd, token, agent, model, effort, permission
   }, [api, cwd]);
   const candidates = visibleCandidates(view.status, view.dismissed);
   const scanning = discoveryIsRunning(view.status);
+  const shownCandidates = showAllCandidates ? candidates : candidates.slice(0, COMPACT_DISCOVERY_LIMIT);
+  const hiddenCount = Math.max(0, candidates.length - shownCandidates.length);
   const icons = { feedback: IconActivity, ui: IconPalette, launch: IconTarget };
+  const shortTitles = {
+    feedback: t('loopStarter.short.feedback'),
+    ui: t('loopStarter.short.ui'),
+    launch: t('loopStarter.short.launch'),
+  };
   const phaseLabel = (key: string) => busy?.key === key ? (busy.phase === 'drafting' ? t('loopStarter.generating') : t('loopx.goal.creating')) : null;
   const create = async (key: string, source: OneClickSource, permission: GoalPermission) => {
     if (busyRef.current) return;
@@ -68,48 +86,111 @@ export function LoopStarters({ api, cwd, token, agent, model, effort, permission
       {starterTemplates().map(template => {
         const Icon = icons[template.id];
         const prefill = goalPrefill(template, cwd);
+        const label = phaseLabel(template.id) ?? shortTitles[template.id];
         return <div className="loop-starter" key={template.id}>
-          <button type="button" className="loop-starter-card" disabled={busy !== null} aria-busy={busy?.key === template.id || undefined}
-            onClick={() => api.demo ? setDemoNotice(true) : void create(template.id, { template: template.id, row: template, cwd }, permissionFor(prefill))}>
-            <Icon size={19} /><span><strong>{template.title}</strong><span>{template.summary}</span>
-              <span className="loop-starter-cadence">{phaseLabel(template.id) ?? cadenceLabel(template.schedule!)}</span></span>
+          <button
+            type="button"
+            className="loop-starter-card"
+            disabled={busy !== null}
+            aria-busy={busy?.key === template.id || undefined}
+            title={template.summary}
+            onClick={() => api.demo ? setDemoNotice(true) : void create(template.id, { template: template.id, row: template, cwd }, permissionFor(prefill))}
+          >
+            <span className="loop-starter-ico" aria-hidden="true">
+              <Icon size={14} />
+            </span>
+            <span className="loop-starter-name">{label}</span>
           </button>
-          <div className="loop-starter-tools">
-            <button type="button" className="loop-discovery-action" disabled={busy !== null} onClick={() => api.demo ? setDemoNotice(true) : onCustomize(prefill)}>{t('loopStarter.customize')}</button>
-          </div>
+          <button
+            type="button"
+            className="loop-starter-tune"
+            disabled={busy !== null}
+            aria-label={t('loopStarter.customize')}
+            title={t('loopStarter.customize')}
+            onClick={() => api.demo ? setDemoNotice(true) : onCustomize(prefill)}
+          >
+            <IconEdit size={12} />
+          </button>
           {failure(template.id)}
         </div>;
       })}
-      <button type="button" className="loop-starter-card loop-starter-discover" aria-expanded={view.expanded || demoNotice} aria-controls="loop-discovery-panel"
-        onClick={() => api.demo ? setDemoNotice(true) : session.current?.open()}>
-        <IconSearch size={19} /><span><strong>{t('loopDiscovery.title')}</strong><span>{candidates.length ? t('loopDiscovery.cached', candidates.length) : t('loopDiscovery.hint')}</span></span>
-      </button>
+      <div className="loop-starter">
+        <button
+          type="button"
+          className={`loop-starter-card loop-starter-discover${view.expanded ? ' is-open' : ''}`}
+          aria-expanded={view.expanded || demoNotice}
+          aria-controls="loop-discovery-panel"
+          onClick={() => api.demo ? setDemoNotice(true) : session.current?.open()}
+        >
+          <span className="loop-starter-ico" aria-hidden="true">
+            <IconSparkle size={14} />
+          </span>
+          <span className="loop-starter-name">
+            {scanning ? t(`loopDiscovery.state.${view.status!.state}`) : t('loopDiscovery.shortTitle')}
+          </span>
+        </button>
+      </div>
     </div>
     {demoNotice && <p id="loop-discovery-panel" className="loop-discovery-note" role="status">{t('loopDiscovery.demo')}</p>}
-    {view.expanded && <section id="loop-discovery-panel" className="loop-discovery-panel" aria-label={t('loopDiscovery.panel')}>
-      <header><h3>{t('loopDiscovery.panel')}</h3><button type="button" className="loop-discovery-action" disabled={view.busy || scanning} onClick={() => session.current?.open(true)}>{t('loopDiscovery.rescan')}</button></header>
-      <p className="loop-discovery-note" role="status">{view.busy && !view.status ? t('loopDiscovery.loading') : view.status ? t(`loopDiscovery.state.${view.status.state}`) : t('loopDiscovery.state.idle')}</p>
-      {view.status?.steps.length ? <ul className="loop-discovery-steps">{view.status.steps.map(step => <li key={step.source} data-state={step.state}>
-        <span><strong>{t(`loopDiscovery.source.${step.source}`)}</strong><span>{t(`loopDiscovery.step.${step.state}`)}</span></span>
-        {step.count != null && <p>{t('loopDiscovery.stepCount', step.count)}</p>}{step.reason && <p>{stepReasonText(step.reason)}</p>}
-      </li>)}</ul> : null}
+    {view.expanded && <section id="loop-discovery-panel" className="loop-discovery-panel is-minimal-list" aria-label={t('loopDiscovery.panel')}>
+      {(scanning || (view.busy && !view.status)) && (
+        <p className="loop-discovery-note" role="status">
+          {view.busy && !view.status ? t('loopDiscovery.loading') : t(`loopDiscovery.state.${view.status!.state}`)}
+        </p>
+      )}
       {scanError && <div className="loop-discovery-error" role="alert"><p>{scanError}</p>
         <button type="button" className="loop-discovery-action" disabled={view.busy} onClick={() => session.current?.open(true)}>{t('loopDiscovery.retry')}</button></div>}
-      <div className="loop-discovery-candidates">{candidates.map(candidate => {
-        const schedule = boundedSchedule(candidate.schedule);
+      {shownCandidates.length > 0 && <div className="loop-discovery-candidates">{shownCandidates.map(candidate => {
         const prefill = goalPrefill(candidate, cwd);
-        return <article className="loop-discovery-candidate" key={candidate.id}>
-          <span className="loop-discovery-category">{t(`loopDiscovery.category.${candidate.category}`)}</span>
-          <h4>{candidate.title}</h4><p>{candidate.summary}</p>
-          <blockquote><span>{t('loopDiscovery.evidence')}</span>{candidate.evidence}</blockquote>
-          {schedule && <p className="loop-discovery-note">{cadenceLabel(schedule)}</p>}
-          <footer><button type="button" className="loop-discovery-create" disabled={busy !== null} aria-busy={busy?.key === candidate.id || undefined}
-              onClick={() => void create(candidate.id, { row: candidate, cwd }, permissionFor(prefill))}>{phaseLabel(candidate.id) ?? t('loopDiscovery.create')}</button>
-            <button type="button" className="loop-discovery-action" disabled={busy !== null} onClick={() => onCustomize(prefill)}>{t('loopDiscovery.adjust')}</button>
-            <button type="button" className="loop-discovery-action" disabled={busy !== null} onClick={() => void session.current?.dismiss(candidate.id)}>{t('loopDiscovery.dismiss')}</button></footer>
+        const evidenceTip = cleanEvidenceTooltip(candidate.evidence);
+        return <article className="loop-discovery-candidate is-compact-row" key={candidate.id} title={evidenceTip || undefined}>
+          <button
+            type="button"
+            className="loop-discovery-row-link"
+            disabled={busy !== null}
+            onClick={() => onCustomize(prefill)}
+          >
+            <span className="loop-discovery-row-icon" aria-hidden="true">
+              <span className={`loop-discovery-dot${busy?.key === candidate.id ? ' is-running' : ''}`} />
+            </span>
+            <span className="loop-discovery-row-title">{candidate.title}</span>
+          </button>
+          <div className="loop-discovery-row-actions">
+            <button
+              type="button"
+              className="loop-discovery-create"
+              disabled={busy !== null}
+              aria-busy={busy?.key === candidate.id || undefined}
+              onClick={() => void create(candidate.id, { row: candidate, cwd }, permissionFor(prefill))}
+            >
+              {phaseLabel(candidate.id) ?? t('loopDiscovery.createShort')}
+            </button>
+            <button
+              type="button"
+              className="loop-discovery-dismiss"
+              disabled={busy !== null}
+              aria-label={t('loopDiscovery.dismiss')}
+              title={t('loopDiscovery.dismiss')}
+              onClick={() => void session.current?.dismiss(candidate.id)}
+            >
+              <IconClose size={12} />
+            </button>
+          </div>
           {failure(candidate.id)}
         </article>;
-      })}</div>
+      })}</div>}
+      {(hiddenCount > 0 || (view.status?.state === 'ready' && candidates.length > 0)) && (
+        <div className="loop-discovery-foot-row">
+          {hiddenCount > 0 ? (
+            <button type="button" className="loop-discovery-action" onClick={() => setShowAllCandidates(true)}>
+              {t('loopDiscovery.more', hiddenCount)}
+            </button>
+          ) : <span />}
+          <button type="button" className="loop-discovery-action" disabled={view.busy || scanning} onClick={() => { setShowAllCandidates(false); session.current?.open(true); }}>
+            {t('loopDiscovery.rescan')}
+          </button>
+        </div>
+      )}
       {view.status?.state === 'ready' && !candidates.length && <p className="loop-discovery-note">{t('loopDiscovery.empty')}</p>}
     </section>}
   </section>;

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 import errno
 import os
 from pathlib import Path
@@ -62,3 +63,58 @@ def probe_registry_write_path(path: Path, *, create_parent: bool = True) -> dict
                     candidate.unlink()
             except OSError:
                 pass
+
+
+def global_write_denied_payload(
+    *,
+    registry_path: Path,
+    global_path: Path,
+    runtime_root: Path,
+    dry_run: bool,
+    goals: Sequence[Mapping[str, object]],
+    merged_goals: Sequence[object],
+    actions: Sequence[str],
+    attempted_goal_ids: Sequence[str],
+    route_collisions: Sequence[Mapping[str, object]],
+    allow_route_replacement: bool,
+    backup_path: str | None,
+    synced_at: str,
+    exc: BaseException,
+    writability: Mapping[str, object] | None = None,
+) -> dict[str, object]:
+    writability_dict = dict(writability) if writability else {}
+    return {
+        "ok": False,
+        "dry_run": dry_run,
+        "skipped": False,
+        "registry": str(registry_path),
+        "global_registry": str(global_path),
+        "runtime_root": str(runtime_root),
+        "source_goal_count": len(goals),
+        "global_goal_count": len(merged_goals),
+        "synced_goal_ids": [],
+        "attempted_goal_ids": list(attempted_goal_ids),
+        "actions": list(actions),
+        "route_collisions": [dict(collision) for collision in route_collisions],
+        "route_replacement_allowed": allow_route_replacement,
+        "backup_path": backup_path,
+        "updated_at": synced_at,
+        "wrote": False,
+        "write_denied": True,
+        "error_kind": "global_registry_write_denied",
+        "errno": getattr(exc, "errno", None),
+        "error": str(exc),
+        "project_registry_usable": True,
+        "fallback_registry": str(registry_path),
+        "global_registry_writability": writability_dict,
+        "requires_global_registry_repair": True,
+        "requires_host_permission": bool(
+            writability_dict.get("requires_host_permission") or is_write_denied_error(exc)
+        ),
+        "recommended_action": (
+            f"Fix write access for `{global_path}` and rerun `loopx sync-global` "
+            f"from `{registry_path}`. Project-local state is still available through "
+            f"`loopx --registry {registry_path} ...`, but shared status/quota is not healthy "
+            "until the global registry can be written."
+        ),
+    }

@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import json
 import shlex
-import stat
 import subprocess
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
@@ -22,6 +21,7 @@ if TYPE_CHECKING:
 
 from ...command_invocation import command_argv, current_loopx_cli_argv
 from ...turn_identity import mint_turn_instance_id, normalize_turn_instance_id
+from ..quota.execution_preparation import native_preparation_workspace
 from ..agents.capability_gate import runtime_capabilities_for_cli_projection
 from ..content_digest import BARE_SHA256_PATTERN
 
@@ -50,13 +50,6 @@ class NativePreparationTurnUnavailable(ValueError):
 
 class NativeClaimRejected(ValueError):
     """This provider declined the exact managed operation before commit."""
-
-
-def native_preparation_workspace(path: Path) -> dict[str, str | int]:
-    info = path.stat()
-    if not path.is_absolute() or path.resolve(strict=True) != path or not stat.S_ISDIR(info.st_mode):
-        raise ValueError("Native execution preparation requires a physical workspace")
-    return {"path": str(path), "device": info.st_dev, "inode": info.st_ino}
 
 
 def _original_claim_workspace(binding: object) -> Path:
@@ -180,17 +173,16 @@ def _run_json(
     if exclude_workdir_imports and route[1:] == ["-m", "loopx.entrypoint"]:
         # Keep the caller's Python installation when launching from the admitted checkout.
         route = [route[0], "-P", *route[1:]]
-    command = command_argv(
+    command_prefix = command_argv(
         Path(route[0]),
         [
             *route[1:],
             "--registry", str(registry_path),
             *(["--runtime-root", str(runtime_root)] if runtime_root is not None else []),
             "--format", "json",
-            *arguments,
         ],
     )
-    completed = runner(command, cwd=cwd, timeout=timeout)
+    completed = runner([*command_prefix, *arguments], cwd=cwd, timeout=timeout)
     try:
         payload = json.loads(completed.stdout or "{}")
     except json.JSONDecodeError as exc:
@@ -218,10 +210,24 @@ def _run_json(
                     "or in an independent authorized worktree if the work can be isolated"
                 ),
             }.get(decision["reason_code"], "after the blocking condition changes")
+            inspection = ""
+            conflict = decision.get("own_conflicting_lease")
+            if (decision["reason_code"] == "workspace_lease_conflict" and isinstance(conflict, dict)
+                    and conflict.get("owner") == holder == claim_identity["actor_agent_id"]):
+                from ..todos.text import normalize_todo_id
+
+                conflicting_todo = conflict.get("todo_id")
+                if (isinstance(conflicting_todo, str) and conflicting_todo != claim_identity["todo_id"]
+                        and normalize_todo_id(conflicting_todo) == conflicting_todo):
+                    inspect_command = shlex.join([
+                        *command_prefix, "task-lease", "inspect", "--goal-id", claim_identity["goal_id"],
+                        "--todo-id", conflicting_todo,
+                    ])
+                    inspection = f"\nInspect your conflicting Todo lease with: {inspect_command}"
             raise NativeClaimRejected(
                 f"Claim for {claim_identity['todo_id']} declined ({decision['reason_code']}): "
                 f"{decision['reason'].rstrip('.')}.{ownership} Continue other eligible work. "
-                f"Retry this Todo with a fresh eligible guard {condition}."
+                f"Retry this Todo with a fresh eligible guard {condition}.{inspection}"
             )
     if (
         completed.returncode != 0
@@ -430,6 +436,7 @@ def builtin_execution_preparation_claim(
                 semantic_replan_obligation_id=None,
                 prepared_lease_required=True,
                 selected_todo_at_admission=decision.get("selected_todo"),
+                agent_lane_at_admission=decision.get("agent_lane_next_action"),
                 goal_ref=goal_ref,
                 **({"before_bind": before_bind} if admit_start is not None else {}),
             )
@@ -478,7 +485,7 @@ def unconsumed_preparation_refusal(
     return UnconsumedExecutionPreparationClaim(recovery)
 
 
-def _native_claim_operation_id(request: Mapping[str, Any]) -> str:
+def native_claim_operation_id(request: Mapping[str, Any]) -> str:
     """Reuse the captured managed claim identity on an authorized retry."""
     digest = request.get("claim_source_sha256")
     if not isinstance(digest, str) or BARE_SHA256_PATTERN.fullmatch(digest) is None:
@@ -607,6 +614,37 @@ def guard_native_recovery_publication(
         yield
 
 
+def native_preparation_turn_is_settled(request: Mapping[str, Any]) -> bool:
+    """Read the original bound settlement before offering preparation recovery."""
+    from ..quota.effect_program import ReceiptBoundReplayPhase
+    from ..quota.settlement import read_heartbeat_settlement
+
+    goal, agent, todo, turn = (_exact_identity(request.get(key)) for key in
+                               ("goal_id", "agent_id", "todo_id", "turn_instance_id"))
+    route = request.get("authority_route")
+    if not goal or not agent or not todo or not turn or not isinstance(route, Mapping):
+        return False
+    root = _exact_identity(route.get("runtime_root"))
+    registry = _exact_identity(route.get("registry_path"))
+    goal_ref = request.get("goal_ref")
+    if (normalize_turn_instance_id(turn) != turn or not root or not registry
+            or not Path(root).is_absolute() or not Path(registry).is_absolute()
+            or (goal_ref is not None and not isinstance(goal_ref, Mapping))):
+        return False
+    try:
+        original = read_heartbeat_settlement(
+            Path(root), goal_id=goal, agent_id=agent, todo_id=todo, turn_instance_id=turn,
+            registry_path=Path(registry), goal_ref=goal_ref, include_record_bodies=False,
+        )
+    except (OSError, RuntimeError, ValueError, TypeError):
+        return False  # An unavailable settlement keeps the exact recovery route.
+    if original is None or original.replay_phase is not ReceiptBoundReplayPhase.SETTLED:
+        return False
+    identity = original.identity.value
+    return (identity is not None and (identity.goal_id, identity.agent_id, identity.todo_id,
+            identity.turn_instance_id) == (goal, agent, todo, turn))
+
+
 def codex_execution_preparation_readback_context(
     request: Mapping[str, Any], *, scenario: str, context_directory: str | None, progressive_enabled: bool,
 ) -> str | None:
@@ -624,7 +662,7 @@ def codex_execution_preparation_readback_context(
         return None
     operation_id = request.get("claim_operation_id")
     if not isinstance(operation_id, str) or not operation_id:
-        operation_id = _native_claim_operation_id(request)
+        operation_id = native_claim_operation_id(request)
     base = [*current_loopx_cli_argv(), "--registry", registry_path,
             "--runtime-root", runtime_root, "--format", "json"]
     facts: dict[str, Any] = {
@@ -652,7 +690,7 @@ def codex_execution_preparation_readback_context(
         and scenario in {"codex_app_heartbeat", "codex_app_ssh_goal"}
         and context_directory is not None
         and (session_directory := Path(context_directory)).is_absolute()
-        and operation_id == _native_claim_operation_id(request)
+        and operation_id == native_claim_operation_id(request)
     ):
         if "claim_workspace" in request:
             try:
@@ -804,7 +842,7 @@ def execute_codex_execution_preparation(
         or not isinstance(source_sha256, str) or BARE_SHA256_PATTERN.fullmatch(source_sha256) is None
     ):
         raise ValueError("Native execution preparation requires a bound captured Turn")
-    claim_operation_id = _native_claim_operation_id(request)
+    claim_operation_id = native_claim_operation_id(request)
     expected_claim += ["--claim-operation-id", claim_operation_id]
     if request.get("claim_args") != expected_claim:
         raise ValueError("invalid Codex execution-preparation claim arguments")
@@ -916,15 +954,17 @@ def codex_execution_preparation_context(receipt: Mapping[str, Any]) -> str:
 
     context = receipt.get("context")
     guidance = ""
+    if isinstance(context, Mapping) and context.get("ok") is False:
+        return (
+            "The original claim and readiness check completed, but ready context was not published. "
+            "Follow the recovery instructions for this Turn and retain the original claim reference. "
+            "Receipt: " + json.dumps(dict(receipt), ensure_ascii=False, separators=(",", ":"))
+        )
     if isinstance(context, Mapping):
-        if context.get("ok") is False:
-            guidance = ("Ready context delivery failed. Follow the recovery instructions in this receipt. "
-                        "Use verified context for this Turn before work. Retain the original claim reference. ")
-        else:
-            guidance = ("Read the ready context in this receipt for current work and settlement, "
-                        "replacing the earlier pre-claim view. Retain its original claim reference "
-                        "for managed progress or completion. A saved context is not proof of "
-                        "model consumption. ")
+        guidance = ("Read the ready context in this receipt for current work and settlement, "
+                    "replacing the earlier pre-claim view. Retain its original claim reference "
+                    "for managed progress or completion. A saved context is not proof of "
+                    "model consumption. ")
     return (
         "LoopX Host automatically restored the exact selected Todo lease and "
         "rechecked the same Todo/Turn before this model step. Treat the earlier "

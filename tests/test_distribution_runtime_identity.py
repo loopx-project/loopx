@@ -55,20 +55,22 @@ def test_generated_bytecode_does_not_retag_the_installed_artifact(owned_package)
     assert manifest.release_runtime_identity() == before
 
 
-def test_real_pip_compiled_and_uncompiled_wheel_have_the_same_identity(tmp_path: Path):
-    # Use the production identity module in a small valid wheel. pip, rather
-    # than this fixture, generates bytecode and its installed RECORD entries.
+@pytest.fixture
+def runtime_identity_wheel(tmp_path: Path) -> Path:
+    # Use the production identity module and its imports in a small real wheel.
     version = manifest.__version__
     metadata = f"loopx-{version}.dist-info"
+    package_root = Path(manifest.__file__).parent
     contents = {
-        "loopx/__init__.py": Path(manifest.__file__).with_name("__init__.py").read_text(),
-        "loopx/release_manifest.py": Path(manifest.__file__).read_text(),
-        "loopx/doctor_git.py": Path(manifest.__file__).with_name("doctor_git.py").read_text(),
-        "loopx/python_install_owner.py": Path(manifest.__file__).with_name("python_install_owner.py").read_text(),
+        "loopx/__init__.py": (package_root / "__init__.py").read_text(),
+        "loopx/release_manifest.py": (package_root / "release_manifest.py").read_text(),
+        "loopx/doctor_git.py": (package_root / "doctor_git.py").read_text(),
+        "loopx/repository_identity.py": (package_root / "repository_identity.py").read_text(),
+        "loopx/python_install_owner.py": (package_root / "python_install_owner.py").read_text(),
+        "loopx/control_plane/__init__.py": "",
+        "loopx/control_plane/content_digest.py": (package_root / "control_plane/content_digest.py").read_text(),
         "loopx/extensions/__init__.py": "",
-        "loopx/extensions/process_runtime.py": Path(manifest.__file__).with_name(
-            "extensions"
-        ).joinpath("process_runtime.py").read_text(),
+        "loopx/extensions/process_runtime.py": (package_root / "extensions/process_runtime.py").read_text(),
         f"{metadata}/METADATA": f"Metadata-Version: 2.1\nName: loopx\nVersion: {version}\n",
         f"{metadata}/WHEEL": "Wheel-Version: 1.0\nGenerator: test\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
     }
@@ -77,6 +79,14 @@ def test_real_pip_compiled_and_uncompiled_wheel_have_the_same_identity(tmp_path:
     with zipfile.ZipFile(wheel, "w") as archive:
         for name, content in contents.items():
             archive.writestr(name, content)
+    return wheel
+
+
+def test_real_pip_compiled_and_uncompiled_wheel_have_the_same_identity(
+    tmp_path: Path,
+    runtime_identity_wheel: Path,
+):
+    # pip generates the bytecode and its installed RECORD entries.
     identities = []
     for compile_bytecode in (True, False):
         environment = tmp_path / ("compiled" if compile_bytecode else "uncompiled")
@@ -84,7 +94,7 @@ def test_real_pip_compiled_and_uncompiled_wheel_have_the_same_identity(tmp_path:
         python = environment / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
         subprocess.run([str(python), "-I", "-m", "pip", "install", "--no-index", "--no-deps",
                         "--disable-pip-version-check", *([] if compile_bytecode else ["--no-compile"]),
-                        str(wheel)], check=True, capture_output=True, text=True, timeout=60)
+                        str(runtime_identity_wheel)], check=True, capture_output=True, text=True, timeout=60)
         observed = subprocess.run([str(python), "-I", "-c",
             "import json; from importlib.metadata import distribution; "
             "from loopx.release_manifest import release_runtime_identity; "
@@ -136,31 +146,15 @@ def test_record_root_alias_keeps_exact_physical_ownership(owned_package):
     assert manifest.release_runtime_identity() == before
 
 
-def test_missing_record_declared_file_refuses_runtime_identity_in_real_wheel(tmp_path: Path):
-    version = manifest.__version__
-    metadata = f"loopx-{version}.dist-info"
-    contents = {
-        "loopx/__init__.py": Path(manifest.__file__).with_name("__init__.py").read_text(),
-        "loopx/release_manifest.py": Path(manifest.__file__).read_text(),
-        "loopx/doctor_git.py": Path(manifest.__file__).with_name("doctor_git.py").read_text(),
-        "loopx/python_install_owner.py": Path(manifest.__file__).with_name("python_install_owner.py").read_text(),
-        "loopx/extensions/__init__.py": "",
-        "loopx/extensions/process_runtime.py": Path(manifest.__file__).with_name(
-            "extensions"
-        ).joinpath("process_runtime.py").read_text(),
-        f"{metadata}/METADATA": f"Metadata-Version: 2.1\nName: loopx\nVersion: {version}\n",
-        f"{metadata}/WHEEL": "Wheel-Version: 1.0\nGenerator: test\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
-    }
-    contents[f"{metadata}/RECORD"] = "".join(f"{name},,\n" for name in [*contents, f"{metadata}/RECORD"])
-    wheel = tmp_path / f"loopx-{version}-py3-none-any.whl"
-    with zipfile.ZipFile(wheel, "w") as archive:
-        for name, content in contents.items():
-            archive.writestr(name, content)
+def test_missing_record_declared_file_refuses_runtime_identity_in_real_wheel(
+    tmp_path: Path,
+    runtime_identity_wheel: Path,
+):
     environment = tmp_path / "env"
     venv.EnvBuilder(with_pip=True, symlinks=os.name != "nt").create(environment)
     python = environment / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
     subprocess.run([str(python), "-I", "-m", "pip", "install", "--no-index", "--no-deps",
-                    "--disable-pip-version-check", "--no-compile", str(wheel)],
+                    "--disable-pip-version-check", "--no-compile", str(runtime_identity_wheel)],
                    check=True, capture_output=True, text=True, timeout=60)
     probe = subprocess.check_output([str(python), "-I", "-c",
         "import json; from importlib.metadata import distribution; "
@@ -301,6 +295,7 @@ def test_builtin_capability_requires_every_recorded_artifact(owned_package, monk
     workspace = SimpleNamespace(
         name=install_owner.WORKSPACE_DISTRIBUTION,
         version=manifest.__version__,
+        metadata={"Version": manifest.__version__},
         files=[asset, store_item],
         read_text=lambda _name: None,
     )
@@ -451,3 +446,30 @@ def test_core_research_companion_extends_and_fences_runtime_identity(
     research_dist.read_text = lambda _name: None
     core_dist.files.append(research_item)
     assert "package_fingerprint" not in manifest.release_runtime_identity()
+
+
+@pytest.mark.parametrize("origin", ["archive", "dirty", "missing_digest", "checkout", "foreign"])
+def test_attempt_source_identity_requires_bound_installed_snapshot(tmp_path, monkeypatch, origin):
+    root = tmp_path / "fixture-release"
+    root.mkdir()
+    (root / "release.json").write_text(json.dumps({
+        "schema_version": "loopx_release_manifest_v0",
+        "release_id": root.name,
+        "package": {"version": manifest.__version__},
+        "source": {"kind": "github_archive", "git_commit": "a" * 40,
+                   "git_dirty": True if origin == "dirty" else None,
+                   "archive_sha256": None if origin == "missing_digest" else "b" * 64},
+    }), encoding="utf-8")
+    loaded_root = tmp_path / "different-root" if origin == "foreign" else root
+    if origin == "checkout":
+        (root / ".git").mkdir()
+    monkeypatch.setattr(manifest, "__file__", str(loaded_root / "loopx" / "release_manifest.py"))
+    monkeypatch.setenv("LOOPX_RELEASE_ROOT", str(root))
+    identity = manifest.installed_source_runtime_identity()
+    if origin == "archive":
+        assert identity == {
+            "schema_version": "loopx_runtime_identity_v1", "release_id": root.name,
+            "package_version": manifest.__version__, "source_revision": "a" * 40,
+        }
+    else:
+        assert identity is None

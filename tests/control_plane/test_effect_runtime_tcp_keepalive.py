@@ -19,13 +19,18 @@ from loopx.control_plane import effect_runtime
 from loopx.control_plane.runtime import tcp_pool
 
 
+@pytest.mark.parametrize("idle_ms", [None, "0" * 5000 + "120000"], ids=["default", "padded-decimal"])
 def test_keepalive_pool_reuses_single_tcp_connection_and_cleans_up_on_shutdown(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    idle_ms: str | None,
 ) -> None:
     monkeypatch.setattr(effect_runtime, "_runtime_dir", lambda: tmp_path)
     monkeypatch.delenv("LOOPX_EFFECT_RUNTIME_TRANSPORT", raising=False)
-    monkeypatch.delenv("LOOPX_EFFECT_RUNTIME_IDLE_MS", raising=False)
+    if idle_ms is None:
+        monkeypatch.delenv("LOOPX_EFFECT_RUNTIME_IDLE_MS", raising=False)
+    else:
+        monkeypatch.setenv("LOOPX_EFFECT_RUNTIME_IDLE_MS", idle_ms)
 
     created_sockets: list[socket.socket] = []
     real_create_connection = tcp_pool._DEFAULT_CREATE_CONNECTION
@@ -69,6 +74,26 @@ def test_short_idle_timeout_disables_tcp_keepalive_pooling(
         method="runtime.shutdown",
         connect_fn=tcp_pool._DEFAULT_CREATE_CONNECTION,
     ) is False
+
+
+@pytest.mark.parametrize(("raw", "expected_age"), [
+    pytest.param(None, 30.0, id="default"),
+    pytest.param("1999", 0.0, id="short-timeout"),
+    pytest.param("0" * 5000 + "2000", 0.5, id="zero-padded-threshold"),
+    pytest.param("2147483647", 30.0, id="max-server-timeout"),
+    pytest.param("2147483648", 0.0, id="outside-server-range"),
+    pytest.param("9" * 400, 0.0, id="above-float-range"),
+    pytest.param("２０００", 0.0, id="non-ascii-decimal"),
+    pytest.param("²", 0.0, id="non-decimal-digit"),
+])
+def test_client_pool_bounds_follow_server_idle_timer(
+    monkeypatch: pytest.MonkeyPatch, raw: str | None, expected_age: float,
+) -> None:
+    if raw is None:
+        monkeypatch.delenv("LOOPX_EFFECT_RUNTIME_IDLE_MS", raising=False)
+    else:
+        monkeypatch.setenv("LOOPX_EFFECT_RUNTIME_IDLE_MS", raw)
+    assert tcp_pool._max_idle_age_seconds() == expected_age
 
 
 def test_request_scope_memoizes_runtime_info_and_invalidates_on_shutdown(
@@ -118,7 +143,10 @@ def test_non_retryable_request_refreshes_cached_endpoint_after_idle_exit(
         with effect_runtime.effect_runtime_request_scope():
             first = effect_runtime.effect_runtime_result("runtime.ping", {})
             deadline = time.monotonic() + 5
-            while effect_runtime._pid_is_alive(first["pid"]) and time.monotonic() < deadline:
+            while time.monotonic() < deadline:
+                effect_runtime._reap_exited_runtime_child(first)
+                if not effect_runtime._pid_is_alive(first["pid"]):
+                    break
                 time.sleep(0.02)
             assert not effect_runtime._pid_is_alive(first["pid"])
             second = effect_runtime.effect_runtime_result("runtime.ping", {}, retry_safe=False)

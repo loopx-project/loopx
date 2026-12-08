@@ -183,11 +183,15 @@ function successorWaits(resumeBlocked: readonly Item[], deferredItems: readonly 
         (condition?.target_status ?? entry.targetStatus) === "blocked" &&
         (condition?.target_task_class ?? entry.targetClass) === "advancement_task" &&
         (targetClaim === null || targetClaim === agent);
+      const unclaimedWaitingOnOtherPeer = lane === "unclaimed" &&
+        entry.diagnosis?.kind === "todo_done" &&
+        targetClaim !== null && targetClaim !== agent;
       return entry.payload.task_class === "advancement_task" &&
         (lane === "current_agent" || lane === "unclaimed") && entry.resume !== null &&
         condition?.satisfied === false && entry.diagnosis?.state === "pending" &&
         entry.diagnosis.kind !== "pr_merged" &&
         !selfBlockedAdvancementTarget &&
+        !unclaimedWaitingOnOtherPeer &&
         (entry.diagnosis.kind !== "monitor_changed" ||
           resumeConditionHasKnownPendingTarget(condition, entry.payload));
     }).map((entry) => ({ ...entry, payload: {
@@ -253,7 +257,10 @@ function decodeSources(value: unknown, records: Item[] | null = null): Record<So
 function deferredPlan(sources: Record<SourceKey, Item[]>, capabilities: unknown, observed: Item[]) {
   let deferredItems = deferred(sources.deferred_items.length ? sources.deferred_items : sources.items);
   const projectedCandidates = deferred(sources.deferred_resume_candidates);
-  let candidates = projectedCandidates.filter((entry) => entry.payload.resume_ready === true);
+  let candidates = ordered(unique([
+    ...projectedCandidates,
+    ...deferredItems,
+  ])).filter((entry) => entry.payload.resume_ready === true);
   let capacityFields: JsonObject | null = null;
   let countSource = observed;
   if (capabilities !== null) {
@@ -323,12 +330,34 @@ interface DisplayOptions {
   count: JsonObject[string];
 }
 
+function fairBoundedItems(items: readonly Item[], baseLimit: number): Item[] {
+  if (baseLimit <= 0) return [];
+  if (items.length <= baseLimit) return [...items];
+  const buckets = new Map<string, number[]>();
+  for (const [index, entry] of items.entries()) {
+    const key = entry.claim ? `agent:${entry.claim}` : "__unclaimed__";
+    const bucket = buckets.get(key) ?? [];
+    bucket.push(index); buckets.set(key, bucket);
+  }
+  const effectiveLimit = Math.max(baseLimit, buckets.size);
+  if (items.length <= effectiveLimit) return [...items];
+  const perBucket = Math.max(1, Math.floor(effectiveLimit / buckets.size));
+  const selected = new Set<number>();
+  for (const bucket of buckets.values()) {
+    for (const idx of bucket.slice(0, perBucket)) {
+      if (selected.size < effectiveLimit) selected.add(idx);
+    }
+  }
+  for (let idx = 0; idx < items.length; idx++) if (selected.size < effectiveLimit) selected.add(idx);
+  return items.filter((_, idx) => selected.has(idx));
+}
+
 function deferredVisibility(items: Item[], candidates: Item[], options: DisplayOptions): JsonObject {
   const { agent, limit, hasCount, hasVisibleCount, count } = options;
   return items.length || candidates.length || hasVisibleCount ? {
     deferred_count: hasCount ? count : items.length,
     deferred_visibility_limit: limit, deferred_items: payloads(items, limit),
-    deferred_resume_candidates: payloads(candidates, limit),
+    deferred_resume_candidates: payloads(fairBoundedItems(candidates, limit)),
     ...(agent ? claimLanes(candidates, agent, limit, "deferred_resume") : {}),
   } : {};
 }

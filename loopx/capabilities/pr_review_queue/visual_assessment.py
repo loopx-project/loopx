@@ -4,10 +4,97 @@ Declarations and capture references cannot prove readability or inspected pixels
 This helper owns no rendering, scoring, execution or approval authority.
 """
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any
 
+from .markdown_images import extract_markdown_image_refs
 from .review_body import normalized_review_prose, review_section_text
+
+PR_BODY_VISUAL_EVIDENCE_SCHEMA_VERSION = "pr_body_visual_evidence_v0"
+_UI_PRESENTATION_PREFIXES = ("apps/", "deprecated/dashboard/", "frontend/", "web/", "ui/")
+_UI_PRESENTATION_SUFFIXES = (
+    ".tsx",
+    ".jsx",
+    ".css",
+    ".scss",
+    ".sass",
+    ".less",
+    ".html",
+    ".vue",
+    ".svelte",
+)
+_UI_TEST_PATH_MARKERS = (
+    "/test/",
+    "/tests/",
+    "/__tests__/",
+    "/fixtures/",
+    ".test.",
+    ".spec.",
+    ".stories.",
+)
+
+
+def ui_presentation_paths(paths: Sequence[str]) -> list[str]:
+    """Return changed rendered-UI source paths that require first-screen visual evidence."""
+    matched: list[str] = []
+    seen: set[str] = set()
+    for raw in paths:
+        norm = str(raw or "").strip().replace("\\", "/")
+        if not norm or norm in seen:
+            continue
+        lowered = norm.lower()
+        if not lowered.startswith(_UI_PRESENTATION_PREFIXES):
+            continue
+        if not lowered.endswith(_UI_PRESENTATION_SUFFIXES):
+            continue
+        if any(marker in lowered for marker in _UI_TEST_PATH_MARKERS):
+            continue
+        seen.add(norm)
+        matched.append(norm)
+    return matched
+
+
+def extract_pr_body_image_refs(body: object) -> list[str]:
+    """Extract visible rendered image references from a PR description (GFM inline, reference, and HTML img)."""
+    return extract_markdown_image_refs(body)
+
+
+def assess_pr_body_visual_evidence(
+    pr_body: object,
+    changed_paths: Sequence[str],
+    *,
+    body_present: bool = True,
+) -> dict[str, Any]:
+    """Check whether a PR modifying rendered UI files embeds visual evidence in its description."""
+    ui_paths = ui_presentation_paths(changed_paths)
+    refs = extract_pr_body_image_refs(pr_body) if body_present else []
+    if not ui_paths:
+        return {
+            "schema_version": PR_BODY_VISUAL_EVIDENCE_SCHEMA_VERSION,
+            "required": False,
+            "status": "not_required",
+            "satisfied": True,
+            "ui_presentation_paths": [],
+            "embedded_image_count": len(refs),
+        }
+    if not body_present:
+        return {
+            "schema_version": PR_BODY_VISUAL_EVIDENCE_SCHEMA_VERSION,
+            "required": True,
+            "status": "not_inspected",
+            "satisfied": True,
+            "ui_presentation_paths": ui_paths[:10],
+            "embedded_image_count": 0,
+        }
+    present = len(refs) > 0
+    return {
+        "schema_version": PR_BODY_VISUAL_EVIDENCE_SCHEMA_VERSION,
+        "required": True,
+        "status": "present" if present else "missing",
+        "satisfied": present,
+        "ui_presentation_paths": ui_paths[:10],
+        "embedded_image_count": len(refs),
+    }
 
 
 VISUAL_ASSESSMENT: dict[str, Any] = {

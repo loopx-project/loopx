@@ -1,6 +1,6 @@
 {
   "schema_version": "loopx_release_evaluation_v0",
-  "rubric_version": "rubric_v0",
+  "rubric_version": "rubric_v1",
   "generation_status": "eol",
   "evaluation_mode": "retrospective_git_audit",
   "semver": {
@@ -33,7 +33,7 @@
     ]
   },
   "a_scale": {
-    "score": 16.8,
+    "score": 16.7,
     "delta_from_prior": 2.7,
     "domain_scores": {
       "D1": 21.0,
@@ -52,10 +52,36 @@
     "score": null,
     "delta_from_prior": null,
     "domain_scores": null,
-    "note": "Retrospective git audit calibrated on the unified 41-battleline a-Scale; formal 30-line 2.x b-Scale started at v2.3.0."
+    "note": "Retrospective git audit calibrated on the unified 41-battleline a-Scale; formal 31-line 2.x b-Scale started at v2.3.0."
   },
   "battleline_breakdown_scope": "domain_aggregate",
   "battlelines": [],
+  "archived_assessments": {
+    "rubric_v0": {
+      "a_scale": {
+        "score": 16.8,
+        "delta_from_prior": 2.7,
+        "domain_scores": {
+          "D1": 21.0,
+          "D2": 13.5,
+          "D3": 13.0,
+          "D4": 13.0,
+          "D5": 21.0,
+          "D6": 17.0,
+          "D7": 15.0,
+          "D8": 25.0
+        }
+      },
+      "b_scale": {
+        "generation_major": 0,
+        "battleline_count": null,
+        "score": null,
+        "delta_from_prior": null,
+        "domain_scores": null,
+        "note": "Retrospective git audit calibrated on the unified 41-battleline a-Scale; formal 30-line 2.x b-Scale started at v2.3.0."
+      }
+    }
+  },
   "summary": "Dashboard browser readiness suite (#3378) and early PostgreSQL authority tenant RLS exploration through v0.5.4 (#3839/#3864).",
   "summary_zh": "建立 Dashboard 浏览器就绪套件（#3378）并完成早期 PostgreSQL 租户 RLS 探索至 v0.5.4（#3839/#3864）。"
 }

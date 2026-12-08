@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-from importlib.util import find_spec
 from pathlib import Path
 from typing import Any
 
@@ -722,9 +721,15 @@ def _inspect_bootstrap_connection(
         "registry": str(registry_path),
     }
 
+    def shared_registry_path() -> Path:
+        return global_registry_path(resolve_runtime_root(
+            registry or {}, override=runtime_root, registry_path=registry_path,
+        ))
+
     if registry_error:
         return absent_goal_connection(
             base_connection=base_connection,
+            shared_registry=shared_registry_path(),
             goal_id=inferred_goal_id,
             state_file=state_file,
             registry_exists=registry_exists,
@@ -735,6 +740,7 @@ def _inspect_bootstrap_connection(
     if not registry:
         return absent_goal_connection(
             base_connection=base_connection,
+            shared_registry=shared_registry_path(),
             goal_id=inferred_goal_id,
             state_file=state_file,
             registry_exists=False,
@@ -756,6 +762,7 @@ def _inspect_bootstrap_connection(
     if selected_goal is None:
         return absent_goal_connection(
             base_connection=base_connection,
+            shared_registry=shared_registry_path(),
             goal_id=resolved_goal_id,
             state_file=state_file,
             registry_exists=True,
@@ -899,7 +906,9 @@ def _selected_goal_capability_route(
 def _goal_issue_fix_commands(
     *, capability_route: str | None, cli_bin: str, goal_id: str, agent_id: str = "<agent-id>",
 ) -> dict[str, str]:
-    if capability_route is None and find_spec("loopx.cli") is None:
+    from .python_install_owner import monolithic_cli_available
+
+    if capability_route is None and not monolithic_cli_available():
         return {}
     return build_issue_fix_goal_command_templates(cli_bin=cli_bin, goal_id=goal_id, agent_id=agent_id)
 
@@ -1010,6 +1019,7 @@ def build_loopx_bootstrap_command_pack(
         available_capabilities=available_capabilities,
         fresh_agent_default=fresh_agent_default,
         thread_binding=thread_binding,
+        resolve_local_executable=True,
     )
     selected_agent_id = host_loop_activation.get("agent_id")
     thread_binding_projection = {"status": thread_binding.get("status")}
@@ -1523,7 +1533,9 @@ def build_start_goal_guided_packet(
     display_name: str | None = None,
     runtime_root_arg: str | None = None,
 ) -> dict[str, Any]:
-    snapshot = _inspect_bootstrap_connection(project, goal_id=goal_id, resolve_linked_worktree_alias=False)
+    _, snapshot = resolve_bootstrap_project_route(
+        project, goal_id=goal_id, resolve_linked_worktree_alias=False, runtime_root_arg=runtime_root_arg,
+    )
     if goal_id is None:
         selection_packet = _build_multi_goal_start_selection_packet(
             connection_snapshot=snapshot,

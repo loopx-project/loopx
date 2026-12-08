@@ -14,13 +14,17 @@ from ..control_plane.turn_driver.host_binding import (
     MANAGED_TURN_HOST,
     resolve_default_turn_host,
 )
-from ..control_plane.turn_driver.execution_profile import REASONING_EFFORTS
+from ..control_plane.turn_driver.execution_profile import (
+    OAR_TURN_RUNTIME_CHOICES,
+    REASONING_EFFORTS,
+)
 from .turn_dsh_options import register_dsh_turn_options
 
 # Explicit host choices stay per-command: planning may name any host the Turn
-# driver routes, while run-once only ships built-in adapters for these three.
-PLANNED_TURN_HOST_CHOICES = ["codex-cli", "claude-code", "dsh", "generic-cli"]
-RUN_ONCE_TURN_HOST_CHOICES = ["codex-cli", "dsh", "generic-cli"]
+# driver routes, while run-once ships built-in adapters for codex-cli, dsh,
+# unified OAR runtimes, and generic-cli.
+PLANNED_TURN_HOST_CHOICES = ["codex-cli", "claude-code", "dsh", "oar", "generic-cli"]
+RUN_ONCE_TURN_HOST_CHOICES = ["codex-cli", "dsh", "oar", "generic-cli"]
 
 AddFormat = Callable[[argparse.ArgumentParser], None]
 
@@ -28,7 +32,7 @@ AddFormat = Callable[[argparse.ArgumentParser], None]
 def turn_cli_execution_mode(host: str, requested: str | None) -> str:
     """Resolve the mode from the selected public host before planning."""
     if requested is None:
-        return "isolated-headless" if host in (MANAGED_TURN_HOST, "generic-cli") else "interactive-visible"
+        return "isolated-headless" if host in (MANAGED_TURN_HOST, "oar", "generic-cli") else "interactive-visible"
     if (requested == "isolated-headless" and host in PLANNED_TURN_HOST_CHOICES
             and host not in RUN_ONCE_TURN_HOST_CHOICES):
         raise ValueError(
@@ -55,7 +59,12 @@ def register_turn_commands(
     add_subcommand_format(inspect_journal)
     inspect_journal.add_argument("--goal-id")
     inspect_journal.add_argument("--agent-id")
-    inspect_journal.add_argument("--turn-key")
+    journal_address = inspect_journal.add_mutually_exclusive_group()
+    journal_address.add_argument("--turn-key")
+    journal_address.add_argument(
+        "--turn-instance-id",
+        help="Read the original Turn by its exact request identity, even if its reply was lost.",
+    )
     inspect_journal.add_argument(
         "--match-codex-controller-session",
         help="Read the exact Turn, or discover it from its original Controller session.",
@@ -191,6 +200,7 @@ def register_turn_commands(
         host_choices=list(RUN_ONCE_TURN_HOST_CHOICES),
         execution_mode_choices=["isolated-headless"],
         default_execution_mode="isolated-headless",
+        default_iteration_context=None,
     )
     run_once.add_argument("--project", required=True)
     run_once.add_argument(
@@ -221,12 +231,21 @@ def register_turn_commands(
         choices=[LOOPX_TURN_HOST_REQUEST_SCHEMA, COMPLETE_TURN_HOST_REQUEST_SCHEMA],
         help="Request schema supported by the generic CLI adapter. Required for a v1 Host invocation.",
     )
-    run_once.add_argument(
+    validation_source = run_once.add_mutually_exclusive_group()
+    validation_source.add_argument(
         "--validation-command-json",
         help=(
             "Trusted JSON argv array for independent task/postcondition validation. "
             "The normalized host result is provided on stdin; shell parsing is never used."
         ),
+    )
+    validation_source.add_argument(
+        "--validation-from-task", action="store_true",
+        help="Use the selected Todo's existing independent executable for a scoped Codex role Turn.",
+    )
+    run_once.add_argument(
+        "--expect-role-launch-fingerprint",
+        help="When executing a fresh reviewed role launch, require the same exact preview.",
     )
     run_once.add_argument(
         "--validation-command-scope",
@@ -254,6 +273,16 @@ def register_turn_commands(
         "--codex-bin",
         default="codex",
         help="Codex CLI executable used by the built-in codex-cli host.",
+    )
+    run_once.add_argument(
+        "--oar-executable",
+        help="Optional explicit CLI executable path passed to the selected OAR runtime.",
+    )
+    run_once.add_argument(
+        "--oar-sandbox",
+        choices=["read-only", "workspace-write"],
+        default="workspace-write",
+        help="Permission posture enforced by LoopX session policy for --host oar (default: workspace-write).",
     )
     run_once.add_argument("--codex-model")
     run_once.add_argument(
@@ -341,7 +370,7 @@ def register_turn_commands(
         "--codex-controller-worker-preview",
         type=Path,
         metavar="WORKSPACE_SUBDIR",
-        help="Preview two native roles in a scoped project subdirectory on one isolated Codex Turn.",
+        help="Preview two native roles in a scoped project subdirectory. Starts fresh unless a predecessor Turn is selected.",
     )
     run_once.add_argument(
         "--codex-controller-worker-continue-from", metavar="TURN_KEY",
@@ -378,14 +407,29 @@ def _add_turn_decision_arguments(
     host_choices: list[str] | None = None,
     execution_mode_choices: list[str] | None = None,
     default_execution_mode: str | None = "interactive-visible",
+    default_iteration_context: str | None = "resume",
     allow_todo_selection: bool = True,
 ) -> None:
     parser.add_argument("--goal-id", required=True)
     parser.add_argument("--agent-id", required=True)
     parser.add_argument(
         "--host",
-        choices=host_choices or ["codex-cli", "claude-code", "generic-cli"],
+        choices=host_choices or ["codex-cli", "claude-code", "oar", "generic-cli"],
         default=default_host,
+    )
+    parser.add_argument(
+        "--oar-runtime",
+        choices=list(OAR_TURN_RUNTIME_CHOICES),
+        help="OAR built-in runtime ID to execute when --host oar is selected.",
+    )
+    parser.add_argument(
+        "--oar-model",
+        help="Optional explicit model identifier passed to the selected OAR runtime.",
+    )
+    parser.add_argument(
+        "--oar-reasoning-effort",
+        choices=list(REASONING_EFFORTS),
+        help="Optional reasoning effort passed to the selected OAR runtime.",
     )
     parser.add_argument(
         "--execution-mode",
@@ -416,7 +460,7 @@ def _add_turn_decision_arguments(
     parser.add_argument(
         "--iteration-context",
         choices=sorted(SUPPORTED_ITERATION_CONTEXT_POLICIES),
-        default="resume",
+        default=default_iteration_context,
         help=(
             "Host context policy for this iteration. fresh starts a clean "
             "session even when a compatible prior session exists; "

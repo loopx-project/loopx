@@ -342,6 +342,548 @@ def test_chat_server_closes_lark_goal_topic_runtime() -> None:
     assert closed == ["topics", "setup", "chat"]
 
 
+def test_material_lookup_recommends_doctor_only_for_a_bound_inbox(tmp_path, monkeypatch):
+    from loopx.extensions import runtime
+
+    registry = tmp_path / "registry.json"
+    inbox = {"enabled": True, "config_path": "inbox.json"}
+    goal = {"control_plane": {"lark_event_inboxes": {"reviewer": inbox}}}
+    route = {"source_registry": str(registry), "source_runtime_root": str(tmp_path)}
+    monkeypatch.setattr(
+        "loopx.control_plane.runtime.goal_project_route.resolve_goal_project_route",
+        lambda **kwargs: (goal, tmp_path, route),
+    )
+    checked = []
+
+    def stale(extension_id, *, state_file, required_permissions):
+        checked.append((extension_id, state_file, required_permissions))
+        raise runtime.ExtensionDoctorNotReadyError("stale receipt")
+
+    monkeypatch.setattr(runtime, "resolve_extension_activation", stale)
+    override = tmp_path / "selected-runtime"
+    responses = []
+    body = {"goal_id": "research", "message_id": "example"}
+
+    class Handler(LarkChatRequestMixin):
+        server = SimpleNamespace(
+            server_address=("127.0.0.1", 0), registry_path=registry, runtime_root_override=override,
+        )
+
+        def _read_json(self):
+            return body
+
+        def _send_error(self, message, *, status, error_code):
+            responses.append((status, error_code))
+
+    handler = Handler()
+    handler._lark_material_read()
+    assert checked == []
+    body["agent_id"] = "reviewer"
+    handler._lark_material_read()
+    assert responses == [(409, "inbox_unavailable"), (409, "extension_doctor_not_ready")]
+    assert checked == [("loopx-lark", runtime.default_extension_state_file(override), ("lark.inbox.read",))]
+
+
+def test_material_lookup_reports_unavailable_when_bound_config_missing_and_recovers_on_restore(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    from loopx.extensions import runtime
+
+    registry = tmp_path / "registry.json"
+    config_file = tmp_path / ".loopx/config/lark/inbox.json"
+    config_payload = json.dumps(
+        {
+            "schema_version": "lark_event_inbox_config_v0",
+            "enabled": True,
+            "inbox_dir": ".loopx/inbox/lark",
+            "capture_scope": "configured_chat_all",
+            "material_review": {"enabled": True},
+        },
+        sort_keys=True,
+    )
+    goal = {
+        "control_plane": {
+            "lark_event_inboxes": {
+                "reviewer": {
+                    "enabled": True,
+                    "config_path": ".loopx/config/lark/inbox.json",
+                }
+            }
+        }
+    }
+    route = {"source_registry": str(registry), "source_runtime_root": str(tmp_path)}
+    monkeypatch.setattr(
+        "loopx.control_plane.runtime.goal_project_route.resolve_goal_project_route",
+        lambda **kwargs: (goal, tmp_path, route),
+    )
+    monkeypatch.setattr(runtime, "resolve_extension_activation", lambda *args, **kwargs: None)
+
+    responses: list[tuple[int, str, Any]] = []
+    request_body: dict[str, str] = {
+        "goal_id": "research",
+        "agent_id": "reviewer",
+        "message_id": "om_valid_missing_cfg",
+    }
+
+    class Handler(LarkChatRequestMixin):
+        server = SimpleNamespace(
+            server_address=("127.0.0.1", 0),
+            registry_path=registry,
+            runtime_root_override=None,
+        )
+
+        def _read_json(self) -> dict[str, str]:
+            return request_body
+
+        def _send_json(self, payload: dict[str, Any], *, status: int = 200) -> None:
+            responses.append((status, str(payload.get("status") or ""), payload))
+
+        def _send_error(self, message: str, *, status: int, error_code: str) -> None:
+            responses.append((status, error_code, message))
+
+    handler = Handler()
+    # 1. Missing bound config with a valid message_id -> 409 inbox_unavailable (zero mutations).
+    handler._lark_material_read()
+    assert not config_file.exists()
+    # 2. Invalid message_id still returns 400 invalid_inbox_lookup even when config is missing.
+    request_body = {
+        "goal_id": "research",
+        "agent_id": "reviewer",
+        "message_id": "../bad id!",
+    }
+    handler._lark_material_read()
+    # 3. Restoring the exact config makes the same valid request return 200 not_captured.
+    config_file.parent.mkdir(parents=True, exist_ok=True)
+    config_file.write_text(config_payload, encoding="utf-8")
+    request_body = {
+        "goal_id": "research",
+        "agent_id": "reviewer",
+        "message_id": "om_valid_missing_cfg",
+    }
+    handler._lark_material_read()
+    # 4. Unknown explicit route_key against restored config still returns 400 invalid_inbox_lookup.
+    request_body = {
+        "goal_id": "research",
+        "agent_id": "reviewer",
+        "message_id": "om_valid_missing_cfg",
+        "route_key": "unknown-route",
+    }
+    handler._lark_material_read()
+
+    assert [(s, code) for s, code, _ in responses] == [
+        (409, "inbox_unavailable"),
+        (400, "invalid_inbox_lookup"),
+        (200, "not_captured"),
+        (400, "invalid_inbox_lookup"),
+    ]
+
+
+def _setup_goal_runtime_material_fixture(
+    tmp_path: Path, monkeypatch: Any
+) -> tuple[Path, Path, Path, Path]:
+    from loopx.extensions.bundled import bundled_extension_manifest
+    from loopx.extensions.lark.event_inbox import (
+        ingest_lark_event_inbox,
+        settle_lark_event_inbox_material_review,
+    )
+    from loopx.extensions.runtime import (
+        default_extension_state_file,
+        doctor_installed_extension,
+        install_extension,
+    )
+
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "active.md").write_text("# active\n", encoding="utf-8")
+    goal_runtime = tmp_path / "goal-runtime"
+    default_runtime = tmp_path / "default-runtime"
+    other_runtime = tmp_path / "other-runtime"
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("LOOPX_RUNTIME_ROOT", str(default_runtime))
+
+    state_file = default_extension_state_file(goal_runtime)
+    install_extension(
+        bundled_extension_manifest("loopx-lark"),
+        state_file=state_file,
+        execute=True,
+    )
+    assert doctor_installed_extension("loopx-lark", state_file=state_file, execute=True)["verified"] is True
+
+    inbox_rel = ".loopx/config/lark/inbox.json"
+    inbox_cfg = project / inbox_rel
+    inbox_cfg.parent.mkdir(parents=True, exist_ok=True)
+    inbox_cfg.write_text(
+        json.dumps(
+            {
+                "schema_version": "lark_event_inbox_config_v0",
+                "enabled": True,
+                "inbox_dir": ".loopx/inbox/lark",
+                "capture_scope": "configured_chat_all",
+                "material_review": {"enabled": True},
+            },
+            sort_keys=True,
+        ),
+        encoding="utf-8",
+    )
+    ingest_lark_event_inbox(
+        project=project,
+        config_path=inbox_cfg,
+        events=[
+            {
+                "schema_version": "lark_event_inbox_event_v0",
+                "message_id": "om_goal_runtime_read",
+                "content": "Material: goal runtime read",
+                "sender_type": "user",
+            }
+        ],
+        execute=True,
+    )
+    settle_lark_event_inbox_material_review(
+        project=project,
+        config_path=inbox_cfg,
+        message_id="om_goal_runtime_read",
+        no_follow_up_reason="Settled for parity check.",
+        execute=True,
+    )
+
+    registry = project / ".loopx/registry.json"
+    registry.parent.mkdir(parents=True, exist_ok=True)
+    registry.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "common_runtime_root": str(goal_runtime),
+                "goals": [
+                    {
+                        "id": "g-runtime",
+                        "repo": str(project),
+                        "state_file": str(project / "active.md"),
+                        "source_registry": str(registry),
+                        "control_plane": {
+                            "lark_event_inboxes": {
+                                "reviewer": {"enabled": True, "config_path": inbox_rel}
+                            }
+                        },
+                    }
+                ],
+            },
+            sort_keys=True,
+        ),
+        encoding="utf-8",
+    )
+    return project, registry, inbox_cfg, other_runtime
+
+
+def test_cli_material_read_uses_goal_runtime_root_without_flag_and_matches_chat_effect_ref(
+    tmp_path: Path, monkeypatch: Any, capsys: Any
+) -> None:
+    import argparse
+    from loopx.cli import main as cli_main
+    from loopx.cli_commands import lark_inbox as cli
+
+    _project, registry, _inbox_cfg, other_runtime = _setup_goal_runtime_material_fixture(
+        tmp_path, monkeypatch
+    )
+
+    chat_responses: list[dict[str, Any]] = []
+
+    class Handler(LarkChatRequestMixin):
+        server = SimpleNamespace(
+            server_address=("127.0.0.1", 0),
+            registry_path=registry,
+            runtime_root_override=None,
+        )
+
+        def _read_json(self) -> dict[str, str]:
+            return {
+                "goal_id": "g-runtime",
+                "agent_id": "reviewer",
+                "message_id": "om_goal_runtime_read",
+            }
+
+        def _send_json(self, payload: dict[str, Any], *, status: int = 200) -> None:
+            assert status == 200
+            chat_responses.append(payload)
+
+        def _send_error(self, message: str, *, status: int, error_code: str) -> None:
+            raise AssertionError(f"unexpected chat error {status} {error_code}: {message}")
+
+    Handler()._lark_material_read()
+    assert len(chat_responses) == 1
+    assert chat_responses[0]["status"] == "committed"
+    chat_effect_ref = chat_responses[0]["receipt"]["effect_ref"]
+
+    cli_payloads: list[dict[str, Any]] = []
+    args = argparse.Namespace(
+        command="lark-inbox",
+        lark_inbox_command="material-read",
+        goal_id="g-runtime",
+        agent_id="reviewer",
+        message_id="om_goal_runtime_read",
+        route_key=None,
+        config=None,
+        project=None,
+    )
+    exit_code = cli.handle_lark_inbox_command(
+        args,
+        registry_path=registry,
+        runtime_root_arg=None,
+        output_format=lambda _a: "json",
+        print_payload=lambda payload, _fmt, _render: cli_payloads.append(payload),
+    )
+    assert exit_code == 0
+    assert len(cli_payloads) == 1
+    assert cli_payloads[0]["status"] == "committed"
+    assert cli_payloads[0]["receipt"]["effect_ref"] == chat_effect_ref
+
+    capsys.readouterr()
+    default_exit = cli_main(
+        [
+            "--registry",
+            str(registry),
+            "lark-inbox",
+            "material-read",
+            "--goal-id",
+            "g-runtime",
+            "--agent-id",
+            "reviewer",
+            "--message-id",
+            "om_goal_runtime_read",
+        ]
+    )
+    default_out = capsys.readouterr().out
+    assert default_exit == 0
+    assert "# Lark material review" in default_out
+    assert "\ncommitted\n" in default_out
+    assert f"- effect_ref: {chat_effect_ref}" in default_out
+
+    explicit_errors: list[dict[str, Any]] = []
+    explicit_exit = cli.handle_lark_inbox_command(
+        args,
+        registry_path=registry,
+        runtime_root_arg=str(other_runtime),
+        output_format=lambda _a: "json",
+        print_payload=lambda payload, _fmt, _render: explicit_errors.append(payload),
+    )
+    assert explicit_exit == 1
+    assert explicit_errors[0]["ok"] is False
+
+
+def test_cli_material_read_default_format_reports_invalid_message_id_reason(
+    tmp_path: Path, monkeypatch: Any, capsys: Any
+) -> None:
+    from loopx.cli import main as cli_main
+    from loopx.cli_commands import lark_inbox as cli
+
+    _project, registry, _inbox_cfg, _other_runtime = _setup_goal_runtime_material_fixture(
+        tmp_path, monkeypatch
+    )
+    capsys.readouterr()
+    exit_code = cli_main(
+        [
+            "--registry",
+            str(registry),
+            "lark-inbox",
+            "material-read",
+            "--goal-id",
+            "g-runtime",
+            "--agent-id",
+            "reviewer",
+            "--message-id",
+            "../bad id!",
+        ]
+    )
+    out = capsys.readouterr().out
+    assert exit_code == 1
+    assert "# LoopX Lark Event Inbox Error" in out
+    assert "- ok: `False`" in out
+    assert "- error:" in out
+    assert "valid Lark message id" in out
+    assert "Lark inbox config" not in out
+    assert "enabled: None" not in out
+    assert "pending_count: None" not in out
+    assert "write_performed: None" not in out
+
+    rendered = cli._render(
+        {
+            "ok": False,
+            "schema_version": "lark_event_inbox_error_v0",
+            "status": "inbox_unavailable",
+            "error_code": "inbox_unavailable",
+            "error": "line1\n\x1bline2",
+        }
+    )
+    assert "- status: `inbox_unavailable`" in rendered
+    assert "- error_code: `inbox_unavailable`" in rendered
+    assert "- error: line1 line2" in rendered
+
+
+def test_cli_and_chat_material_read_distinguish_direct_ack_from_material_ack(
+    tmp_path: Path, monkeypatch: Any, capsys: Any
+) -> None:
+    from loopx.cli import main as cli_main
+    from loopx.extensions.lark.event_inbox import (
+        acknowledge_lark_event_inbox,
+        ingest_lark_event_inbox,
+    )
+
+    project, registry, inbox_cfg, _other_runtime = _setup_goal_runtime_material_fixture(
+        tmp_path, monkeypatch
+    )
+    cfg_payload = json.loads(inbox_cfg.read_text(encoding="utf-8"))
+    cfg_payload["reply"] = {
+        "enabled": True,
+        "sender_profile": "fixture-bot",
+        "sender_identity": "bot",
+        "bot_display_name": "Context Bot",
+        "chat_id": "oc_public_fixture",
+    }
+    inbox_cfg.write_text(json.dumps(cfg_payload, sort_keys=True), encoding="utf-8")
+
+    ingest_lark_event_inbox(
+        project=project,
+        config_path=inbox_cfg,
+        events=[
+            {
+                "schema_version": "lark_event_inbox_event_v0",
+                "event_id": "evt_direct_ack",
+                "message_id": "om_direct_ack",
+                "content": "@Context Bot reply directly",
+                "mentions": [{"name": "Context Bot"}],
+                "sender_type": "user",
+            },
+            {
+                "schema_version": "lark_event_inbox_event_v0",
+                "event_id": "evt_material_ack",
+                "message_id": "om_material_ack",
+                "content": "Unaddressed material note",
+                "sender_type": "user",
+            },
+        ],
+        execute=True,
+    )
+
+    def read_both(message_id: str) -> tuple[str, str]:
+        chat_responses: list[dict[str, Any]] = []
+
+        class Handler(LarkChatRequestMixin):
+            server = SimpleNamespace(
+                server_address=("127.0.0.1", 0),
+                registry_path=registry,
+                runtime_root_override=None,
+            )
+
+            def _read_json(self) -> dict[str, str]:
+                return {
+                    "goal_id": "g-runtime",
+                    "agent_id": "reviewer",
+                    "message_id": message_id,
+                }
+
+            def _send_json(self, payload: dict[str, Any], *, status: int = 200) -> None:
+                assert status == 200
+                chat_responses.append(payload)
+
+            def _send_error(self, message: str, *, status: int, error_code: str) -> None:
+                raise AssertionError(f"unexpected chat error {status} {error_code}: {message}")
+
+        Handler()._lark_material_read()
+        capsys.readouterr()
+        cli_exit = cli_main(
+            [
+                "--registry",
+                str(registry),
+                "--format",
+                "json",
+                "lark-inbox",
+                "material-read",
+                "--goal-id",
+                "g-runtime",
+                "--agent-id",
+                "reviewer",
+                "--message-id",
+                message_id,
+            ]
+        )
+        assert cli_exit == 0
+        cli_payload = json.loads(capsys.readouterr().out)
+        assert chat_responses[0]["status"] == cli_payload["status"]
+        return str(chat_responses[0]["status"]), str(cli_payload["status"])
+
+    # Before ordinary ACK: direct message is not_material_review, unaddressed material is pending.
+    assert read_both("om_direct_ack") == ("not_material_review", "not_material_review")
+    assert read_both("om_material_ack") == ("pending", "pending")
+
+    acknowledge_lark_event_inbox(
+        project=project,
+        config_path=inbox_cfg,
+        message_ids=["om_direct_ack", "om_material_ack"],
+        execute=True,
+    )
+
+    # After ordinary ACK: direct message remains not_material_review; unaddressed material reports processed_without_receipt.
+    assert read_both("om_direct_ack") == ("not_material_review", "not_material_review")
+    assert read_both("om_material_ack") == ("processed_without_receipt", "processed_without_receipt")
+
+
+def test_cli_material_read_default_format_reports_missing_inbox_config_reason(
+    tmp_path: Path, monkeypatch: Any, capsys: Any
+) -> None:
+    from loopx.cli import main as cli_main
+
+    _project, registry, inbox_cfg, _other_runtime = _setup_goal_runtime_material_fixture(
+        tmp_path, monkeypatch
+    )
+    inbox_cfg.unlink()
+
+    capsys.readouterr()
+    exit_code = cli_main(
+        [
+            "--registry",
+            str(registry),
+            "lark-inbox",
+            "material-read",
+            "--goal-id",
+            "g-runtime",
+            "--agent-id",
+            "reviewer",
+            "--message-id",
+            "om_goal_runtime_read",
+        ]
+    )
+    out = capsys.readouterr().out
+    assert exit_code == 1
+    assert "# LoopX Lark Event Inbox Error" in out
+    assert "- ok: `False`" in out
+    assert "- error: Lark inbox config must be readable inside the project" in out
+    assert "valid Lark message id" not in out
+    assert "enabled: None" not in out
+    assert "pending_count: None" not in out
+    assert "write_performed: None" not in out
+
+    json_exit = cli_main(
+        [
+            "--format",
+            "json",
+            "--registry",
+            str(registry),
+            "lark-inbox",
+            "material-read",
+            "--goal-id",
+            "g-runtime",
+            "--agent-id",
+            "reviewer",
+            "--message-id",
+            "om_goal_runtime_read",
+        ]
+    )
+    json_payload = json.loads(capsys.readouterr().out)
+    assert json_exit == 1
+    assert json_payload["ok"] is False
+    assert json_payload["schema_version"] == "lark_event_inbox_error_v0"
+    assert "Lark inbox config must be readable inside the project" in json_payload["error"]
+
+
 def test_lark_apps_reports_safe_missing_cli_diagnostic() -> None:
     responses: list[dict[str, Any]] = []
 
@@ -720,9 +1262,17 @@ def test_connect_batch_preview_and_full_failure_do_not_refresh_runtime(
     assert [response["http_status"] for response in responses] == [200, 400]
 
 
+@pytest.mark.parametrize(("mode", "advertised", "execute", "allowed"), [
+    ("session_queue", False, True, True),
+    ("live_steering", True, True, True),
+    ("live_steering", False, False, False),
+    ("live_steering", False, True, False),
+    ("live_steering", None, True, False),
+])
 def test_session_ingress_resolves_the_exact_goal_agent_session(
     monkeypatch: Any,
     tmp_path: Path,
+    mode: str, advertised: bool | None, execute: bool, allowed: bool,
 ) -> None:
     import loopx.chat.lark_api as api
 
@@ -736,11 +1286,18 @@ def test_session_ingress_resolves_the_exact_goal_agent_session(
     )
     latest_calls: list[dict[str, Any]] = []
 
+    session = {
+        "session_id": "session-alpha", "session_mode": "attached_host", "goal_id": "goal-alpha",
+        "agent_id": "agent-alpha", "channel_id": "goal.goal-alpha", "status": "ready",
+        "attached_capabilities": {"session_queue": True, "live_steering": advertised},
+    }
+    errors = []
+
     class Handler(LarkChatRequestMixin):
         server = SimpleNamespace(
             chat_store=SimpleNamespace(
                 latest_session=lambda **kwargs: (
-                    latest_calls.append(kwargs) or {"session_id": "session-alpha"}
+                    latest_calls.append(kwargs) or session
                 )
             ),
             lark_goal_topic_runtime=SimpleNamespace(refresh=lambda: None),
@@ -753,8 +1310,8 @@ def test_session_ingress_resolves_the_exact_goal_agent_session(
                 "chat_id": "oc_public_fixture",
                 "chat_name": "Product",
                 "agent_id": "agent-alpha",
-                "ingress_mode": "session_queue",
-                "execute": True,
+                "ingress_mode": mode,
+                "execute": execute,
             }
 
         def _goal_channel_context(self, _goal_id: str):
@@ -770,7 +1327,7 @@ def test_session_ingress_resolves_the_exact_goal_agent_session(
             assert status == 200
 
         def _send_error(self, message: str, **_kwargs: Any) -> None:
-            raise AssertionError(message)
+            errors.append(message)
 
     Handler()._lark_connect()
 
@@ -781,8 +1338,18 @@ def test_session_ingress_resolves_the_exact_goal_agent_session(
             "channel_id": "goal.goal-alpha",
         }
     ]
+    from loopx.extensions.lark.goal_topic_runtime import capture_topic_mention
+
+    route = {"session_id": "session-alpha", "goal_id": "goal-alpha", "agent_id": "agent-alpha", "ingress_mode": mode}
+    controller = SimpleNamespace(store=SimpleNamespace(load_session=lambda sid: session))
+    assert capture_topic_mention(route, controller)["binding_matches"] is allowed
+    if not allowed:
+        assert errors == ["The selected attached session does not support live steering."]
+        assert not connect_calls
+        return
+    assert not errors
     assert connect_calls[0]["session_id"] == "session-alpha"
-    assert connect_calls[0]["ingress_mode"] == "session_queue"
+    assert connect_calls[0]["ingress_mode"] == mode
 
 
 def test_manager_route_reconciliation_opens_before_atomic_binding_swap(

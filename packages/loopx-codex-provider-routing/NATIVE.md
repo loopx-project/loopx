@@ -581,8 +581,11 @@ background checks do not repeatedly retry the same rejected credential. A new
 native login or an explicit check permits one new attempt. This refusal stays
 visible as a sign-in requirement, rather than aging into usable allowance.
 
-The selector prefers App Server `rateLimitsByLimitId.codex` over the legacy
-bucket. Review/other product buckets cannot establish Codex availability.
+When App Server returns `rateLimitsByLimitId`, the selector uses the Codex
+bucket for both quota windows and the plan. If the Codex bucket omits the
+plan, the response-level or account-level plan can supply it. Legacy-only
+responses retain their existing plan sources. Review and other product
+buckets cannot establish Codex availability.
 Missing/invalid/future-dated or older-than-two-minute samples stay unknown. A
 past reset invalidates an old exhausted sample; it does not grant new allowance.
 100% subscription use with positive credits stays available; absent credit facts

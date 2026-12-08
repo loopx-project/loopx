@@ -79,8 +79,8 @@ export class PushService {
   }
   private run(args: string[], input = ''): Promise<string> {
     const env = { ...(this.options.env ?? process.env) };
-    const executable = this.options.executable ?? env.LOOCHAT_LARK_CLI ?? 'lark-cli';
-    for (const key of Object.keys(env)) if (key === 'LOOCHAT_TOKEN' || key.startsWith('LOOCHAT_')) delete env[key];
+    const executable = this.options.executable ?? env.LOOPX_WORKBENCH_LARK_CLI ?? env.LOOCHAT_LARK_CLI ?? 'lark-cli';
+    for (const key of Object.keys(env)) if (key.startsWith('LOOPX_WORKBENCH_') || key.startsWith('LOOCHAT_')) delete env[key];
     return new Promise((resolve, reject) => {
       const child = execFile(executable, args, { env, timeout: this.options.timeoutMs ?? 15000, killSignal: 'SIGKILL', maxBuffer: 256 * 1024, signal: this.abort.signal }, (error, stdout) => {
         // Never expose CLI output or the execFile error message: either may contain credentials.
@@ -135,6 +135,7 @@ export class PushService {
     // completions never push. A failure still does — that is worth hearing about.
     const proactive = started?.data.proactive === true || ev.data.proactive === true;
     const origin = turnOrigin(started ?? { data: ev.data });
+    if (ev.data.silent === true) return;
     if (origin.imported || origin.fromTerminal || origin.control || ev.data.imported || ev.data.fromTerminal || end?.imported || end?.fromTerminal) return;
     const settings = this.settings();
     if (!settings.enabled) return;

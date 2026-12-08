@@ -481,9 +481,17 @@ def test_attach_turn_context_integration(
         **intent,
     }
 
+    registry = tmp_path / "registry.json"
+    registry.write_text(
+        json.dumps({
+            "common_runtime_root": str(tmp_path / "runtime"),
+            "goals": [{"id": "g-1", "repo": str(tmp_path)}],
+        }),
+        encoding="utf-8",
+    )
     attach_turn_context(
         payload,
-        registry_path=tmp_path,
+        registry_path=registry,
         goal_id="g-1",
         agent_id="a-1",
         decision={},
@@ -849,7 +857,7 @@ def test_shared_turn_context_composition_still_injects_explicit_task(
     tmp_path: Path,
 ) -> None:
     """Removing the Goal gate must not remove the turn-context hook itself."""
-    from loopx.capabilities.turn_context import attach_turn_context
+    from loopx.capabilities.turn_context import attach_turn_context, configured_post_settlement
 
     payload = {
         "goal_id": "g1",
@@ -857,9 +865,17 @@ def test_shared_turn_context_composition_still_injects_explicit_task(
         "retirement_basis": {"target_symbols": ["old_api"]},
         "workspace": str(tmp_path),
     }
+    registry = tmp_path / "registry.json"
+    registry.write_text(
+        json.dumps({
+            "common_runtime_root": str(tmp_path / "runtime"),
+            "goals": [{"id": "g1", "repo": str(tmp_path)}],
+        }),
+        encoding="utf-8",
+    )
     attach_turn_context(
         payload,
-        registry_path=tmp_path,
+        registry_path=registry,
         goal_id="g1",
         agent_id="a1",
         decision={},
@@ -871,6 +887,13 @@ def test_shared_turn_context_composition_still_injects_explicit_task(
         "anti_entropy_context" in item.get("context_fields", {})
         for item in contributions
     )
+    # Default-off context strategy must also stay isolated in post-settlement.
+    assert configured_post_settlement(
+        payload,
+        registry_path=tmp_path,
+        goal_id="g1",
+        agent_id="a1",
+    ) is None
 
 
 def test_heartbeat_should_run_routes_into_shared_turn_context(

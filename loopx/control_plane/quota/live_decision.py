@@ -64,6 +64,7 @@ from .live_decision_turn_reads import (
     _fresh_operator_inbox_read_required as _fresh_operator_inbox_read_required,
     _fresh_read_covers_all_pending_material as _fresh_read_covers_all_pending_material,
     _fresh_read_covers_pending_count,
+    manager_planning_request,
     _turn_start_required_reads,
     merge_turn_start_required_reads,
 )
@@ -182,7 +183,11 @@ def _project_turn_start_required_reads(
     payload["required_reads"] = merge_turn_start_required_reads(
         payload.get("required_reads"), projected
     )
-    if _fresh_operator_inbox_read_required(dispatch):
+    # Admitted work already requires the Agent to read its durable local Inbox.
+    # Notify for fresh provider observations, or preserve the notice if no work can run.
+    if _fresh_operator_inbox_read_required(
+        dispatch, external_only=payload.get("normal_delivery_allowed") is True,
+    ):
         recommendation = dict(mapping_or_empty(payload.get("heartbeat_recommendation")))
         recommendation.update({"notify": "NOTIFY"})
         payload["heartbeat_recommendation"] = recommendation
@@ -406,6 +411,9 @@ def build_live_quota_should_run_decision(
             progress_review_context_reader=progress_review_context_reader,
         )
     )
+    planning_request = manager_planning_request(turn_start_hook_dispatch, agent_id)
+    if planning_request:
+        decision_status_payload["delegation_planning_request"] = planning_request
     app_scheduler_state: dict[str, object] | None = None
 
     def observe_app_scheduler_state(readback: Mapping[str, object]) -> None:

@@ -6,7 +6,7 @@ boundaries. DSH and optional cloud hosts share this exact result contract.
 """
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from copy import deepcopy
 from hashlib import sha256
 import json
@@ -16,19 +16,27 @@ from ..quota.turn_envelope import (
     COMPLETE_TURN_HOST_REQUEST_SCHEMA as COMPLETE_TURN_HOST_REQUEST_SCHEMA,
     LOOPX_TURN_HOST_REQUEST_SCHEMA as LOOPX_TURN_HOST_REQUEST_SCHEMA,
     assert_turn_envelope_consumer_version, turn_envelope_action_signature_document,
-    captured_turn_host_input, complete_turn_host_source, projected_host_model_input,
+    COMPLETE_TURN_PLAN_SCHEMA_VERSION, captured_turn_host_input, complete_turn_host_source,
+    projected_host_model_input, turn_host_source_check_wire, turn_plan_host_source,
     assert_turn_host_request_version as assert_turn_host_request_version,
 )
 from ..work_items.delivery_batch_scale import DELIVERY_BATCH_SCALE_CHOICES
 from ..work_items.delivery_outcome import DELIVERY_OUTCOME_CHOICES
 from .driver import selected_turn_todo
-from ..capability_hooks import capability_result_fields, host_context_projection
-from .executor import (
-    HOST_RESULT_EVIDENCE_LIMITS,
-)
+from ..capability_hooks import host_context_projection, project_turn_context
+from ..runtime.tcp_pool import encode_rpc_json
+from . import subagent_execution_topology as subagent
+from .journal_store import TURN_KEY_RE
+from .transaction import LOOPX_TURN_RESULT_SCHEMA_VERSION, TRANSACTION_PHASES
 
-LOOPX_TURN_RESULT_SCHEMA = "loopx_turn_result_v0"
+LOOPX_TURN_HOST_REQUEST_SCHEMA_VERSION = LOOPX_TURN_HOST_REQUEST_SCHEMA
+LOOPX_TURN_RESULT_SCHEMA = LOOPX_TURN_RESULT_SCHEMA_VERSION
 COMPLETED_PHASES = ["host_execute", "typed_result"]
+
+HOST_RESULT_EVIDENCE_LIMITS = {
+    "work_evidence": (8, 240, 1_200),
+    "validation_evidence": (8, 240, 1_200),
+}
 
 ACCEPTED_RESULT_KINDS = {
     "validated_progress",
@@ -47,6 +55,23 @@ TURN_EXECUTION_BOUNDARY_RULE = (
     "Obey execution_policy and task_orchestration_contract when supplied. "
 )
 
+PUBLIC_SAFE_HOST_RESULT_EVIDENCE_GUIDANCE = (
+    "Keep summary, recommended_action, next_action, vision_unchanged_reason, work_evidence and "
+    "validation_evidence public-safe. Replace absolute local paths with workspace-relative paths "
+    "or logical artifact labels. Omit raw transcripts, credentials, private network addresses, "
+    "raw SSH targets and file:// URLs. Verified ordinary public URLs required by the task are allowed."
+)
+
+HOST_RESULT_VISION_DELTA_GUIDANCE = (
+    "If the Goal path is unchanged and no Vision update is needed, use vision_unchanged_reason "
+    "and leave agent_vision_json empty. For a nonempty agent_vision_json, include a supported, "
+    "nonempty Vision field such as vision_patch.last_patch_summary. Put path_delta beside "
+    "vision_patch. path_delta must contain outcome, "
+    "nonempty prior_assumption and observed_reality, and at least one nonempty item "
+    "in retained, changed or stopped. When path_delta_mode is unchanged, "
+    "path_delta.outcome must be continue or no_change."
+)
+
 GOAL_ACCEPTANCE_READ_RULE = (
     "Read vision_continuation_audit before judging Goal acceptance or proposing "
     "closeout; preserve its ordered required_before_closeout, evidence requirements "
@@ -60,6 +85,113 @@ TEXT_LIMITS = {
     "vision_unchanged_reason": 240,
     "summary": 400,
 }
+
+def build_loopx_turn_host_request(plan: Mapping[str, Any]) -> dict[str, Any]:
+    """Deliver the plan's original source; decode saved v0 plans as recorded."""
+    return _complete_loopx_turn_host_request(_assemble_loopx_turn_host_request(plan))
+
+
+def _assemble_loopx_turn_host_request(plan: Mapping[str, Any]) -> dict[str, Any]:
+    boundary = plan.get("boundary")
+    if isinstance(boundary, Mapping) and boundary.get("inspection_only") is True:
+        raise ValueError("LoopX Turn CLI inspection requires the explicit run-once execution surface")
+    transaction = (
+        plan.get("transaction") if isinstance(plan.get("transaction"), dict) else {}
+    )
+    turn_key = str(transaction.get("turn_key") or "")
+    if not TURN_KEY_RE.fullmatch(turn_key):
+        raise ValueError("LoopX Turn plan has no valid transaction turn_key")
+    route = plan.get("route") if isinstance(plan.get("route"), dict) else {}
+    if route.get("would_invoke_host") is not True:
+        raise ValueError(str(plan.get("error") or "LoopX Turn route is not host executable"))
+    request = {
+        "schema_version": LOOPX_TURN_HOST_REQUEST_SCHEMA_VERSION,
+        "turn_key": turn_key,
+        "route": route.get("kind"),
+        "session": plan.get("session"),
+        "turn_envelope": plan.get("turn_envelope"),
+        "result_contract": {
+            "schema_version": LOOPX_TURN_RESULT_SCHEMA_VERSION,
+            "completed_phases": list(TRANSACTION_PHASES[:2]),
+            "stdout": "one public-safe JSON object",
+        },
+    }
+    if plan.get("schema_version") == COMPLETE_TURN_PLAN_SCHEMA_VERSION:
+        request.pop("turn_envelope")
+        request.update(turn_plan_host_source(plan))
+    if "work_contract" in plan:
+        # Presence selects the current reader, including malformed values.
+        # The checked source below must refuse them, never select legacy input.
+        contract = plan["work_contract"]
+        request["work_contract"] = dict(contract) if isinstance(contract, Mapping) else contract
+    goal_ref = plan.get("goal_ref")
+    if isinstance(goal_ref, Mapping):
+        request["goal_ref"] = dict(goal_ref)
+    request.update(project_turn_context(plan))
+    request.update(subagent.subagent_host_request_projection(plan))
+    from ...extensions.codex_native_child import configured_native_child_limit
+
+    if configured_native_child_limit(request) is not None:
+        request["turn_instance_id"] = transaction.get("turn_instance_id") or turn_key
+    return request
+
+
+def _complete_loopx_turn_host_request(request: dict[str, Any]) -> dict[str, Any]:
+    if "work_contract" in request:
+        return complete_host_input(request)
+    return request
+
+
+class TurnHostReplayRequest:
+    """Reuse one verified source only within an explicit terminal replay."""
+
+    def __init__(self, *, explicit_replay: bool) -> None:
+        self.explicit_replay = explicit_replay
+        self.checked_wire: bytes | None = None
+
+    def initial(self, plan: Mapping[str, Any]) -> dict[str, Any]:
+        if not self.explicit_replay or plan.get("schema_version") != COMPLETE_TURN_PLAN_SCHEMA_VERSION:
+            return build_loopx_turn_host_request(plan)
+        # Do not retain caller-owned nested mappings as the checked source.
+        request = deepcopy(_assemble_loopx_turn_host_request(plan))
+        wire = encode_rpc_json(turn_host_source_check_wire(request, operation="host_context"))
+        checked = _complete_loopx_turn_host_request(request)
+        self.checked_wire = wire
+        return checked
+
+    def recorded(self, plan: Mapping[str, Any], *, stopped: bool) -> dict[str, Any]:
+        if not stopped or self.checked_wire is None or plan.get("schema_version") != COMPLETE_TURN_PLAN_SCHEMA_VERSION:
+            return build_loopx_turn_host_request(plan)
+        # Assemble under the journal lock, keeping the live context projection.
+        request = _assemble_loopx_turn_host_request(plan)
+        assert_turn_host_request_version(request)
+        wire = turn_host_source_check_wire(request, operation="host_context")
+        if encode_rpc_json(wire) == self.checked_wire:
+            return captured_turn_host_input(request)
+        return _complete_loopx_turn_host_request(request)
+
+
+def validate_turn_preview_request(
+    plan: Mapping[str, Any], transaction: Mapping[str, Any], *,
+    resume_existing_turn: bool,
+    role_write_scope: Callable[[Mapping[str, Any]], str | None] | None,
+) -> None:
+    route = plan.get("route")
+    boundary = plan.get("boundary")
+    turn_key = transaction.get("turn_key")
+    if (
+        not resume_existing_turn and role_write_scope is not None
+        and plan.get("ok") is True
+        and isinstance(boundary, Mapping) and boundary.get("inspection_only") is not True
+        and isinstance(turn_key, str) and TURN_KEY_RE.fullmatch(turn_key) is not None
+        and isinstance(route, Mapping) and route.get("kind") in ("blocked", "wait")
+        and route.get("would_invoke_host") is False and route.get("selected_todo") is None
+    ):
+        return
+    request = TurnHostReplayRequest(explicit_replay=False).initial(plan)
+    if role_write_scope is not None and isinstance(route, Mapping) and route.get("would_invoke_host") is True:
+        complete_turn_host_source(request, required_write_scope=role_write_scope(request))
+
 
 def _bounded(value: Any, *, limit: int) -> str:
     text = str(value or "").strip()
@@ -399,8 +531,8 @@ def render_prompt(
         elif raw_fold.get("operator") == "KeepRaw":
             fold_instruction = (
                 f"Todo semantic-unit fold kept raw context intact (KeepRaw: reason={raw_fold.get('fallback_reason')}; "
-                f"failure_facts={json.dumps(raw_fold.get('preserved_failure_facts', []), ensure_ascii=False)}; "
-                f"open_obligations={json.dumps(raw_fold.get('preserved_open_obligations', []), ensure_ascii=False)}).\n\n"
+                f"failure_facts={json.dumps(raw_fold.get('preserved_failure_facts', []), ensure_ascii=False, sort_keys=True)}; "
+                f"open_obligations={json.dumps(raw_fold.get('preserved_open_obligations', []), ensure_ascii=False, sort_keys=True)}).\n\n"
             )
     authority_json = json.dumps(
         model_input if model_input is not None else dict(authority),
@@ -577,7 +709,8 @@ def render_prompt(
         "Reuse the current checkpoint with vision_unchanged_reason and no "
         "agent_vision_json, or record new progress/completion evidence in a fresh "
         "agent_vision_json packet with path_delta.outcome continue or no_change "
-        "and no vision_unchanged_reason. These fields "
+        "and no vision_unchanged_reason. "
+        f"{HOST_RESULT_VISION_DELTA_GUIDANCE} These fields "
         "describe the result only; they grant no authority. For stop results "
         "(wait, user_action_required, iteration_failed), omit both "
         "path_delta_mode and agent_vision_json.\n"
@@ -586,7 +719,7 @@ def render_prompt(
         "wait/user_action_required when no material write is safe, and "
         "iteration_failed when this iteration failed without authorizing a "
         "retry or successor. "
-        "Do not include raw transcripts, credentials, or absolute local paths."
+        f"{PUBLIC_SAFE_HOST_RESULT_EVIDENCE_GUIDANCE}"
         + (
             " Because execution_profile is present, every material result must "
             "also return work_evidence and validation_evidence as separate arrays "
@@ -825,10 +958,12 @@ def build_result(
             # Preserve the structured executor input verbatim. The executor
             # owns type, size, JSON and semantic validation.
             result[field] = candidate[field]
-    for field in capability_result_fields(request):
-        if field in candidate:
-            # Preserve optional values verbatim for the owning validator.
-            result[field] = candidate[field]
+    raw_capability_fields = request.get("capability_result_fields") if isinstance(request, Mapping) else None
+    if isinstance(raw_capability_fields, Mapping):
+        for field_name in sorted(str(field) for field in raw_capability_fields):
+            if field_name in candidate:
+                # Preserve optional values verbatim for the owning validator.
+                result[field_name] = candidate[field_name]
     for field in HOST_RESULT_EVIDENCE_LIMITS:
         if field in candidate:
             # Preserve the bounded evidence value for the executor's typed

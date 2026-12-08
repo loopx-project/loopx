@@ -29,13 +29,18 @@
       "lines": 1401
     },
     "loopx/capabilities/catalog.py": {
-      "any_count": 8,
+      "any_count": 9,
       "dict_any_count": 0
     },
     "loopx/capabilities/content_ops/surface.py": {
       "any_count": 0,
       "dict_any_count": 0,
       "lines": 1700
+    },
+    "loopx/capabilities/explore/result_log.py": {
+      "any_count": 0,
+      "dict_any_count": 0,
+      "lines": 1191
     },
     "loopx/capabilities/issue_fix/cli.py": {
       "any_count": 0,
@@ -89,6 +94,23 @@
       "lines": 826
     },
     "loopx/control_plane/goals/goal_frontier/__init__.py": {
+      "any_count": 0,
+      "dict_any_count": 0,
+      "lines": 1000
+    },
+    "loopx/control_plane/goals/goal_frontier/acceptance.py": {
+      "any_count": 0,
+      "dict_any_count": 0
+    },
+    "loopx/control_plane/goals/goal_frontier/ack_policy.py": {
+      "any_count": 0,
+      "dict_any_count": 0
+    },
+    "loopx/control_plane/goals/goal_frontier/projection.py": {
+      "any_count": 0,
+      "dict_any_count": 0
+    },
+    "loopx/control_plane/goals/goal_frontier/replan_rules.py": {
       "any_count": 0,
       "dict_any_count": 0
     },
@@ -176,6 +198,11 @@
       "any_count": 0,
       "dict_any_count": 0,
       "lines": 1427
+    },
+    "loopx/self_update.py": {
+      "any_count": 0,
+      "dict_any_count": 0,
+      "lines": 1799
     },
     "loopx/slash_command_install.py": {
       "any_count": 0,

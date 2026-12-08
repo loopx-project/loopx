@@ -188,8 +188,10 @@ class QuotaSettlementReadback:
     replan_execution_pending: bool = False
     admission_recorded_at: str | None = None
     admission_event_id: str | None = None
+    admission_next_action_basis: str | None = None
     prepared_lease: dict[str, Any] | None = None
     prepared_lease_required: bool = False
+    native_inbox_directory_matches: bool | None = None
 
 
 def render_owed_host_command(argv: list[str]) -> str:
@@ -201,6 +203,59 @@ def _absolute_command_path(path: Path | None) -> Path | None:
         return None
     expanded = path.expanduser()
     return expanded if expanded.is_absolute() else expanded.resolve()
+
+
+def receipt_bound_execution_preparation(
+    readback: QuotaSettlementReadback, *, runtime_root: Path | None,
+) -> dict[str, Any] | None:
+    """Resolve live proof only against the generation admitted by this receipt."""
+    from .execution_preparation import matching_active_task_lease_preparation
+
+    identity = readback.identity.value
+    if runtime_root is None or identity is None or not identity.todo_id or not readback.prepared_lease:
+        return None
+    return matching_active_task_lease_preparation(
+        runtime_root=runtime_root, goal_id=identity.goal_id,
+        todo_id=identity.todo_id, agent_id=identity.agent_id,
+        prepared_lease=readback.prepared_lease,
+    )
+
+
+def build_receipt_bound_cli_settlement_plan(
+    readback: QuotaSettlementReadback,
+    *,
+    runtime_root: Path | None,
+    command_prefix: str,
+    goal_ref: Mapping[str, object] | None,
+    available_capabilities: object = None,
+    lifecycle_actor_args: str = "",
+    writeback_path_args: str = "",
+    composed_settlement: bool = True,
+    auxiliary_monitor_poll_committed: bool = False,
+) -> SettlementPlan:
+    """Render the original effect and its current proof through the typed plan owner."""
+    from ..agents.capability_gate import runtime_capabilities_for_cli_projection
+
+    identity, progress = readback.identity.value, readback.progress
+    if identity is None or progress is None:
+        raise RuntimeError("original settlement identity and progress are required to render its plan")
+    return build_turn_scoped_cli_settlement_plan(
+        goal_id=identity.goal_id, agent_id=identity.agent_id, todo_id=identity.todo_id,
+        replan_obligation_id=identity.replan_obligation_id, request_subject=identity.request_subject,
+        turn_instance_id=identity.turn_instance_id,
+        command_prefix=command_prefix, goal_ref=goal_ref,
+        scoped_cli_args="".join(
+            f" --available-capability {shlex.quote(capability)}"
+            for capability in runtime_capabilities_for_cli_projection(available_capabilities)
+        ),
+        lifecycle_actor_args=lifecycle_actor_args, writeback_path_args=writeback_path_args,
+        quota_spend_source=progress["quota_spend_source"], composed_settlement=composed_settlement,
+        execution_preparation=(
+            receipt_bound_execution_preparation(readback, runtime_root=runtime_root)
+            if progress["next_step"] == SettlementStepKind.DURABLE_WRITEBACK.value else None
+        ),
+        auxiliary_monitor_poll_committed=auxiliary_monitor_poll_committed,
+    )
 
 
 def attach_settlement_progress(
@@ -231,8 +286,11 @@ def attach_settlement_progress(
         argv.extend([
             "--format", "json", "checkpoint-context", "--goal-id", identity.goal_id,
             "--agent-id", identity.agent_id, "--turn-instance-id", identity.turn_instance_id,
-            "--replan-obligation-id", str(identity.replan_obligation_id),
         ])
+        if identity.todo_id:
+            argv.extend(["--todo-id", identity.todo_id])
+        else:
+            argv.extend(["--replan-obligation-id", str(identity.replan_obligation_id)])
         if goal_ref is not None:
             argv.extend(["--goal-instance-id", str(goal_ref["goal_instance_id"])])
         payload["settlement_progress"]["checkpoint_context_command"] = render_owed_host_command(argv)
@@ -245,17 +303,9 @@ def attach_settlement_progress(
         prefix += f" --registry {shlex.quote(str(resolved_registry))}"
     if resolved_runtime is not None:
         prefix += f" --runtime-root {shlex.quote(str(resolved_runtime))}"
-    plan = build_turn_scoped_cli_settlement_plan(
-        goal_id=identity.goal_id,
-        agent_id=identity.agent_id,
-        todo_id=identity.todo_id,
-        replan_obligation_id=identity.replan_obligation_id,
-        turn_instance_id=identity.turn_instance_id,
-        command_prefix=prefix,
-        scoped_cli_args="",
-        lifecycle_actor_args="",
-        quota_spend_source=progress["quota_spend_source"],
-        goal_ref=goal_ref,
+    plan = build_receipt_bound_cli_settlement_plan(
+        readback, runtime_root=resolved_runtime, command_prefix=prefix,
+        goal_ref=goal_ref, composed_settlement=False,
     )
     command = settlement_step_command(plan.as_dict(), SettlementStepKind.QUOTA_SPEND)
     owed = {
@@ -291,8 +341,6 @@ def attach_auxiliary_monitor_settlement_resume(
     # The open-work readback may now select another Todo. Render the
     # original receipt's closeout separately; never borrow that selection
     # to construct this Turn's refresh/spend commands.
-    from ..agents.capability_gate import runtime_capabilities_for_cli_projection
-
     readback = read_heartbeat_settlement(
         cast(Path, runtime_root), goal_id=goal_id, agent_id=agent_id, todo_id=todo_id,
         turn_instance_id=turn_instance_id, registry_path=registry_path, goal_ref=goal_ref,
@@ -305,16 +353,9 @@ def attach_auxiliary_monitor_settlement_resume(
     identity, progress = readback.identity.value, readback.progress
     prefix = "loopx" + (f" --registry {shlex.quote(str(registry_path))}" if registry_path is not None else "")
     prefix += f" --runtime-root {shlex.quote(str(runtime_root))}"
-    scoped_args = "".join(
-        f" --available-capability {shlex.quote(capability)}"
-        for capability in runtime_capabilities_for_cli_projection(available_capabilities)
-    )
-    plan = build_turn_scoped_cli_settlement_plan(
-        goal_id=identity.goal_id, agent_id=identity.agent_id, todo_id=identity.todo_id,
-        turn_instance_id=identity.turn_instance_id, replan_obligation_id=identity.replan_obligation_id,
-        command_prefix=prefix, scoped_cli_args=scoped_args, lifecycle_actor_args="",
-        quota_spend_source=str(progress["quota_spend_source"]), goal_ref=goal_ref, composed_settlement=True,
-        auxiliary_monitor_poll_committed=True,
+    plan = build_receipt_bound_cli_settlement_plan(
+        readback, runtime_root=runtime_root, command_prefix=prefix, goal_ref=goal_ref,
+        available_capabilities=available_capabilities, auxiliary_monitor_poll_committed=True,
     )
     ordered_steps = plan.as_dict().get("ordered_steps")
     if not isinstance(ordered_steps, list):
@@ -597,6 +638,7 @@ def read_heartbeat_settlement(
     heartbeat_reentry_guard: dict[str, Any] | None = None,
     include_record_bodies: bool = True,
     tolerate_malformed_history: bool = False,
+    inbox_observed_directory_sha256: str | None = None,
 ) -> QuotaSettlementReadback | None:
     """Read one complete heartbeat settlement through the TS domain owner."""
 
@@ -622,6 +664,8 @@ def read_heartbeat_settlement(
             ),
             **({"resolve_original_binding": True} if resolve_original_binding else {}),
             **({"pending_closeout": True} if pending_closeout else {}),
+            **({"inbox_observed_directory_sha256": inbox_observed_directory_sha256}
+               if inbox_observed_directory_sha256 is not None else {}),
             **({"refresh_retry": refresh_retry} if refresh_retry is not None else {}),
             **({"borrow_source_admission": True} if borrow_source_admission else {}),
             **(
@@ -687,6 +731,9 @@ def read_heartbeat_settlement(
         ),
         admission_recorded_at=_optional_readback_text(payload.get("admission_recorded_at")),
         admission_event_id=_optional_readback_text(payload.get("admission_event_id")),
+        admission_next_action_basis=_optional_readback_text(payload.get("admission_next_action_basis")),
         prepared_lease=_optional_readback_record(payload.get("prepared_lease")),
         prepared_lease_required=payload.get("prepared_lease_required") is True,
+        native_inbox_directory_matches=payload["native_inbox_directory_matches"] is True
+        if "native_inbox_directory_matches" in payload else None,
     )

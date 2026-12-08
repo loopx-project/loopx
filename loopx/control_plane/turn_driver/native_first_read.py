@@ -7,17 +7,20 @@ from pathlib import Path
 from typing import Any
 
 from .decision_capture import read_context_read_reference, write_initial_context_read_reference
+from .native_context_profile import NATIVE_CONTEXT_FIRST_READ_FALLBACK_BYTES
 
 
 def observed_first_read_reference(directory: str, target: dict[str, Any], recovery: dict[str, Any],
                                   context: dict[str, Any], plan: dict[str, Any],
                                   initial_read_plan: dict[str, Any] | None = None,
+                                  *, prefix_layout_minimum_bytes: int | None = None,
                                   ) -> tuple[dict[str, Any], dict[str, Any] | None] | None:
     """Pin the reduced view and its ordinary fallback from the same capture."""
     initial = initial_read_plan if initial_read_plan and initial_read_plan.get("initial") is True else {}
     opening_instruction = initial.get("opening_context_instruction")
     pinned = _pin_observed_selection(directory, target, recovery, context, plan, initial.get("plan"),
-        opening_context_instruction=opening_instruction)
+        opening_context_instruction=opening_instruction,
+        prefix_layout_minimum_bytes=prefix_layout_minimum_bytes)
     if pinned is None:
         return None
     reference, content = pinned
@@ -36,7 +39,7 @@ def observed_first_read_reference(directory: str, target: dict[str, Any], recove
 def observed_remaining_read_reference(directory: str, target: dict[str, Any], recovery: dict[str, Any],
                                       context: dict[str, Any], opening: dict[str, Any],
                                       ordinary_remaining: dict[str, Any]) -> Path | None:
-    """Bind the smaller remainder to the original observation and fallback."""
+    """Bind the observed remainder and pack repeated pointers on large reads."""
     remaining, reused = opening["remaining"], opening["reused"]
     if "text_append" in opening and "text_append" not in remaining:
         reused = {pointer: proof for pointer, proof in reused.items()
@@ -45,7 +48,8 @@ def observed_remaining_read_reference(directory: str, target: dict[str, Any], re
         return None
     pinned = _pin_observed_selection(directory, target, recovery, context,
         {**remaining, "reused": reused}, ordinary_remaining,
-        opening_context_instruction=opening.get("opening_context_instruction"))
+        opening_context_instruction=opening.get("opening_context_instruction"),
+        prefix_layout_minimum_bytes=NATIVE_CONTEXT_FIRST_READ_FALLBACK_BYTES)
     return Path(pinned[0]["path"]) if pinned is not None else None
 
 
@@ -53,6 +57,7 @@ def _pin_observed_selection(directory: str, target: dict[str, Any], recovery: di
                             context: dict[str, Any], plan: dict[str, Any],
                             ordinary_plan: dict[str, Any] | None, *,
                             opening_context_instruction: str | None = None,
+                            prefix_layout_minimum_bytes: int | None = None,
                             ) -> tuple[dict[str, Any], bytes] | None:
     try:
         path, digest = Path(recovery["path"]), recovery["sha256"]
@@ -82,13 +87,15 @@ def _pin_observed_selection(directory: str, target: dict[str, Any], recovery: di
                     cursor = end
                 selections.extend(ordinary[cursor:])
             fallback, body = write_initial_context_read_reference(path, digest, context, ordinary,
-                opening_context_instruction=opening_context_instruction)
+                opening_context_instruction=opening_context_instruction,
+                prefix_layout_minimum_bytes=prefix_layout_minimum_bytes)
             observation["fallback_reference"] = {"filename": fallback.name,
                 "selection_sha256": hashlib.sha256(body).hexdigest()}
         if selections is None:
             return None
         reference, content = write_initial_context_read_reference(path, digest, context, selections,
-            observed_read=observation, opening_context_instruction=opening_context_instruction)
+            observed_read=observation, opening_context_instruction=opening_context_instruction,
+            prefix_layout_minimum_bytes=prefix_layout_minimum_bytes)
         return ({"path": str(reference), "pointer_bytes": sum(len(key.encode()) + 4 for key in plan["reused"])}, content)
     except (OSError, ValueError, KeyError, TypeError):
         return None  # The ordinary first read remains available.

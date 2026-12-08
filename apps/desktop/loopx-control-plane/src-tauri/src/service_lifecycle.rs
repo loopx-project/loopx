@@ -66,10 +66,10 @@ impl ServiceLifecycle {
     /// rejected by an active update handoff records the restore debt for the
     /// stopped runtime; a live set settles the restore a released handoff
     /// still owed.
-    pub(crate) fn adopt(&self, services: ServiceSet) -> Result<(), ServiceSet> {
+    pub(crate) fn adopt(&self, services: ServiceSet) -> Result<(), Box<ServiceSet>> {
         let mut current = self.services();
         if self.should_stop() {
-            return Err(services);
+            return Err(Box::new(services));
         }
         if self.handoff_active() {
             // The caller stops this late set instead of adopting it. Record
@@ -77,7 +77,7 @@ impl ServiceLifecycle {
             // installer launch still leaves the same restore debt as a set
             // reclaimed through the ownership slot.
             self.0.reclaimed.store(true, Ordering::Release);
-            return Err(services);
+            return Err(Box::new(services));
         }
         self.0.reclaimed.store(false, Ordering::Release);
         self.0.restore_pending.store(false, Ordering::Release);

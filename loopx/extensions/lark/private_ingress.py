@@ -60,16 +60,19 @@ def recovery_source_matches(record: Mapping[str, Any], source: Mapping[str, Any]
     message_type = record["event"].get("message_type")
     if source.get("msg_type", source.get("message_type")) != message_type:
         return False
-    if message_type == "post":
-        # Posts froze their rendering at intake. Text-only input must also equal
-        # the admitted text. For image input Core separately verifies the saved
-        # attachment bytes against the original Turn.
+    if message_type in {"image", "post"}:
+        # Posts and image messages froze their rendering at intake. Text-only
+        # posts must also equal the admitted text. For image input Core
+        # separately verifies the saved attachment bytes against the original Turn.
         frozen = record.get("source_content")
         images = record.get("attachments")
         frozen_images = (isinstance(images, list) and bool(images)
-            and images == native.get("attachments") and record.get("message") == native.get("message"))
+            and images == native.get("attachments")
+            and record.get("message") == expected
+            and record.get("reply_context_message", record.get("message")) == native.get("message"))
         if (record.get("attachment_notice") or not isinstance(frozen, str)
-                or (not frozen_images and (images != [] or native.get("attachments")
+                or (not frozen_images and (message_type == "image" or images != []
+                                          or native.get("attachments")
                                           or frozen.strip() != expected))):
             return False
         expected = frozen
@@ -269,6 +272,13 @@ def _project_capture(_path: Path, row: Any) -> dict[str, Any]:
     if not isinstance(row, dict) or not isinstance(row.get("event"), dict) or not isinstance(row.get("binding_id"), str):
         raise ValueError("private capture read is incomplete")
     return row
+
+
+def _base_private_source(source: object) -> dict[str, Any]:
+    """Compare private p2p source identity across top-level and topic/auto-topic lanes."""
+    if not isinstance(source, Mapping):
+        return {}
+    return {key: value for key, value in source.items() if key != "topic_ref"}
 
 
 class PrivateIngressObserver:
@@ -575,12 +585,14 @@ class PrivateIngressObserver:
                    and row.get("sender", {}).get("id") in bot_ids}
         # Live admission can complete while the provider read is in flight.
         # Re-read journals before declaring a gap, not the earlier snapshot.
+        carrier_base_source = _base_private_source(carrier["source"])
         captured = set()
         for row in self._records():
             # A prior context binding can have captured this same provider
             # source. Receipt existence is not current execution authority.
             original = row["event"]
-            if (row.get("profile") == profile and row.get("source") == carrier["source"]
+            if (row.get("profile") == profile
+                    and _base_private_source(row.get("source")) == carrier_base_source
                     and original.get("chat_type") == "p2p"
                     and original.get("chat_id") == chat and original.get("sender_id") == owner):
                 captured.add(row["event"]["message_id"])

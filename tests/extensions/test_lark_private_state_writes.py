@@ -35,15 +35,19 @@ def test_concurrent_inbox_retries_commit_complete_events(tmp_path, monkeypatch):
         "create_time": "2026-08-26T00:00:00Z",
         "content": "可重试的材料",
     }
-    replace = os.replace
+    from loopx.extensions.lark import event_inbox as event_inbox_module
+
+    real_lock = event_inbox_module.exclusive_file_lock
     ready = Barrier(2)
 
-    def concurrent_replace(source, destination):
-        # Both collectors have accepted the same event before either commits.
+    @contextmanager
+    def concurrent_lock(*args, **kwargs):
+        # Both collectors pass the pre-lock scan and race on the settlement lock.
         ready.wait(timeout=10)
-        return replace(source, destination)
+        with real_lock(*args, **kwargs):
+            yield
 
-    monkeypatch.setattr(os, "replace", concurrent_replace)
+    monkeypatch.setattr(event_inbox_module, "exclusive_file_lock", concurrent_lock)
     with ThreadPoolExecutor(max_workers=2) as pool:
         futures = [pool.submit(
             ingest_lark_event_inbox,
@@ -53,12 +57,14 @@ def test_concurrent_inbox_retries_commit_complete_events(tmp_path, monkeypatch):
             execute=True,
         ) for _ in range(2)]
         results = [future.result(timeout=15) for future in futures]
-    assert all(result["write_performed"] for result in results)
+    assert sum(1 for result in results if result["write_performed"]) == 1
+    assert sum(result["accepted_count"] for result in results) == 1
+    assert sum(result["duplicate_count"] for result in results) == 1
     projection = inspect_lark_event_inbox(project=tmp_path, config_path=config)
     assert projection["pending_count"] == 1
     assert projection["items"][0]["content"] == event["content"]
     inbox = tmp_path / ".loopx/inbox/fixture"
-    assert [path.name for path in inbox.iterdir()] == ["om_retry.json"]
+    assert [path.name for path in inbox.iterdir() if path.is_file()] == ["om_retry.json"]
 
 
 @pytest.mark.parametrize("writer", [

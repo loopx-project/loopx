@@ -21,7 +21,7 @@ For named PRs, resolve heads and run repeatable `--target-exact-head NUMBER@HEAD
 
 Translate only explicit filters:
 
-- `--repo owner/repo`
+- `--repo owner/repo` (only for single-repository filtering, standalone non-Goal runs, or disambiguating `--target-exact-head` / `--check-merge-readiness`; omit on Goal-managed scans when the Goal configures `pull_request_review.repositories`)
 - `--since ISO`
 - `--state open|merged|all`
 - `--limit N`; `--target-exact-head NUMBER@HEAD_OID` (repeatable direct read)
@@ -74,13 +74,14 @@ or substantive conclusion follows the normal review workflow.
 ## Execute One Review Plan
 
 Receive pending current-session requests through `review_execution_contract.decision_procedure.establish_goal` before generic queue selection, including other agents sharing a GitHub account; task intake and claimed action authority are separate judgments. Resolve the selected requests with repeatable `--target-exact-head NUMBER@HEAD_OID`. Follow `scheduling_policy` and its ranked actionable `review_sequence`; explicit current-request PR selection may override ordering only, never `pull_requests[].review_action_kind` or exact-head idempotency. Generic `re-review`, `重新review`, and `复审` wording selects the named PR; it is not a force-refresh token. Todo/monitor prose may not select work.
-When `review_action_kind` is null, the row stays in `pull_requests` inventory but must not appear in `review_sequence`; its `review_plan` and `review_template` are null and `evidence_commands` is empty. Read the packet's actual no-action reason and read back the relevant lifecycle/draft state or conclusion once; null action does not imply an existing conclusion. If the caller is also the authorized author and its proposal is complete, mark Draft ready and read back its state and unchanged head, then regenerate the packet. Reserve Draft for unfinished author work with a concrete remaining implementation or integration step. Missing review or held CI/merge qualification does not require Draft. A reviewer alone has no authority to change another author's submission state or invent a review action. Run a fresh audit only when the user explicitly requests fresh evidence despite an existing conclusion, or supplies a concrete new concern; regenerate with `--fresh-audit-exact-head NUMBER@HEAD_OID`, then execute the complete current plan and never inherit the earlier approval. Fresh audit is not a Draft bypass. For every actionable PR:
 
-When the capability supplies `independent_review` and a null action, read back
-that submitted review and skip duplicate full review. Its source-bound coverage
-does not require this agent's bilingual body format, grant approval or merge
-authority, or clear blockers. Unknown provenance does not establish coverage.
-An explicitly authorized fresh audit uses the same exact-head override above.
+- **Null-action inventory & Draft boundaries:** When `review_action_kind` is null, the row stays in `pull_requests` inventory but must not appear in `review_sequence`; its `review_plan` and `review_template` are null and `evidence_commands` is empty. Read the packet's actual no-action reason and read back the relevant lifecycle/draft state or conclusion once; null action does not imply an existing conclusion.
+- **Author Draft-to-ready vs. reviewer authority:** If the caller is also the authorized author and its proposal is complete, mark Draft ready and read back its state and unchanged head, then regenerate the packet. Reserve Draft for unfinished author work with a concrete remaining implementation or integration step; missing review or held CI/merge qualification does not require Draft. A reviewer alone has no authority to change another author's submission state or invent a review action.
+- **Fresh audit:** Run a fresh audit only when the user explicitly requests fresh evidence despite an existing conclusion, or supplies a concrete new concern; regenerate with `--fresh-audit-exact-head NUMBER@HEAD_OID`, then execute the complete current plan and never inherit the earlier approval. Fresh audit is not a Draft bypass.
+
+When the capability supplies `independent_review` and a null action, read back that submitted review and skip duplicate full review. Its source-bound coverage does not require this agent's bilingual body format, grant approval or merge authority, or clear blockers. Unknown provenance does not establish coverage. An explicitly authorized fresh audit uses the same exact-head override above.
+
+For every actionable PR:
 
 1. Record the packet's exact head, then follow `review_execution_contract.decision_procedure`:
    the current goal and `problem_context` delivery judgment first, including on re-review,
@@ -106,15 +107,11 @@ An explicitly authorized fresh audit uses the same exact-head override above.
 
 Each PR needs independent evidence and a standalone card; a queue table is a preface only.
 
-For managed review (including inside worktrees or subagents), pass explicit
-`--registry` and `--goal-id GOAL` to apply `validation_matrix` (`wait_for_ci`,
-`validation_source`, `failure_attribution`); omitting them silently falls back
-to `wait_for_ci=true`. With `wait_for_ci=false`, never fetch, poll or wait for
-CI. Keep review verdict and merge readiness separate; never substitute CI metadata
-for changed-invariant evidence or invent CI-success rules on unknown/red CI.
-Configure `wait_for_ci=false` via `configure-goal --goal-id GOAL
---no-pr-review-wait-for-ci --execute` (`--clear-pr-review-configuration --execute`
-to clear).
+For managed review (including inside worktrees or subagents), pass explicit `--registry` and `--goal-id GOAL` to apply `validation_matrix` (`wait_for_ci`, `validation_source`, `failure_attribution`); omitting them silently falls back to `wait_for_ci=true`. With `wait_for_ci=false`, never fetch, poll or wait for CI. Keep review verdict and merge readiness separate; never substitute CI metadata for changed-invariant evidence or invent CI-success rules on unknown/red CI. Configure `wait_for_ci=false` via `configure-goal --goal-id GOAL --no-pr-review-wait-for-ci --execute` (`--clear-pr-review-configuration --execute` to clear).
+
+## Adversarial Invariant & Deletion Pass
+
+On non-trivial diffs, read and apply the optional lenses in [adversarial review lenses](references/adversarial-review-lenses.md) during `falsify_claims`, reuse/simplification, and validation: check implicit invariants (proving them or producing a minimal executable counterexample), apply deletion pressure (what can be deleted without breaking callers or contracts), check bug fixes for property or mutation tests, and run the 100x structural cost check on hot paths. These optional lenses sharpen evidence gathering inside `review_execution_contract`; they add no required packet fields or verdict states, never hold a review that satisfies the capability's current plan and `completion_gate`, override no null-action rule, and grant no merge or submission authority.
 
 ## Publish And Read Back
 For an open PR, publish validated actionable findings by default unless the user
@@ -171,10 +168,7 @@ Do not approve from a passing smoke or a public-safe artifact alone.
 
 ## Autonomous Queue
 
-For recurring observation, keep one ignored checkpoint and use `loopx --format
-json pr-review --repo owner/repo --state open --autonomous-observation
---observation-state-file .local/pr-review-monitor.json` with the projected or handled
-exact-head flags when those durable receipts exist.
+For Goal-managed recurring observation (`--goal-id GOAL`), keep one ignored scope-bound checkpoint and omit `--repo` when the Goal configures `pull_request_review.repositories` so multi-repository priority tiers (e.g., private VerifyTree pack repo ahead of public core repo) are scanned and ordered automatically: `loopx --format json pr-review --goal-id GOAL --state open --autonomous-observation --observation-state-file .local/pr-review-monitor.json` with the projected or handled exact-head flags when those durable receipts exist. Pass `--repo owner/repo` only for single-repository filtering, standalone (non-Goal) runs, or disambiguating `--target-exact-head` / `--check-merge-readiness`. Reordering the same configured repository set reuses that checkpoint; changing repository membership (such as migrating a single-repository monitor to a multi-repository Goal queue) is rejected on the old checkpoint by design—start a new scope-bound `--observation-state-file` path, preserve the prior checkpoint file as audit evidence instead of deleting it, omit `--projected-exact-head` and `--handled-exact-head` on the initial run in the new scope (the CLI rejects both until that scope already knows the exact head as its prior candidate or persisted cursor), and submit those flags only for candidates subsequently observed in that new scope after durable Todo/review readback.
 
 Treat `candidate` as a preview, not a durable projection. Follow this order: durable
 Todo target-key readback -> `--projected-exact-head` -> exact-head review/comment

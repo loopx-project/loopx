@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Callable, Mapping
 from typing import Any, cast
 
 from datetime import datetime, timezone
@@ -28,6 +29,8 @@ from .install_contract import (
 from .paths import configured_runtime_route, default_runtime_route, global_registry_path
 from .python_install_owner import (
     PythonInstallOwner,
+    SPLIT_UPDATE_GUIDANCE,
+    core_upgrade_requires_matched_release,
     distribution_record_path,
     installed_loopx_distribution,
     python_distribution_upgrade_command,
@@ -95,6 +98,27 @@ REQUIRED_INSTALLED_SKILL_PHRASES = {
 }
 
 
+def _safe_path_check(path: Path, predicate: Callable[[Path], bool]) -> bool:
+    try:
+        return predicate(path)
+    except OSError:
+        return False
+
+
+def _path_exists(path: Path) -> bool:
+    """``Path.exists()`` that reports an unsearchable parent as absent instead of raising.
+
+    Doctor diagnoses broken environments (for example a host sandbox that denies
+    ``~/.codex`` or a project ``.loopx``); one unreadable path must not abort the run.
+    """
+    return _safe_path_check(path, Path.exists)
+
+
+def _path_is_file(path: Path) -> bool:
+    """``Path.is_file()`` that reports an unsearchable parent as absent instead of raising."""
+    return _safe_path_check(path, Path.is_file)
+
+
 def user_local_bin() -> Path:
     return Path.home() / ".local" / "bin"
 
@@ -130,6 +154,11 @@ def _current_invocation(*, inspect_distribution_launcher: bool) -> tuple[Path | 
     if not sys.argv or not sys.argv[0]:
         return None, False
     path = Path(sys.argv[0]).expanduser()
+    if os.name == "nt" and path.name.lower() == "loopx" and len(sys.orig_argv) > 1:
+        # pip's Windows console wrapper strips .exe from sys.argv[0].
+        original = Path(sys.orig_argv[1])
+        if original.suffix.lower() == ".exe" and original.with_suffix("") == path:
+            path = original
     if not path.is_absolute():
         path = Path.cwd() / path
     try:
@@ -197,6 +226,7 @@ def python_distribution_install(module_path: Path) -> dict[str, Any]:
         return {"available": False}
     installer = (installed.read_text("INSTALLER") or "").strip() or "unknown"
     owner = resolve_python_install_owner(default_installer=installer, prefix=Path(sys.prefix))
+    is_core = getattr(installed, "name", "loopx") == "loopx-core"
     return {
         "available": True,
         "kind": "python_distribution",
@@ -204,8 +234,8 @@ def python_distribution_install(module_path: Path) -> dict[str, Any]:
         "installer": owner.manager,
         "installer_environment": owner.environment,
         "root": str(Path(cast(Path, installed.locate_file(""))).resolve()),
-        **({"distribution_name": "loopx-core"}
-           if getattr(installed, "name", "loopx") == "loopx-core" else {}),
+        **({"distribution_name": "loopx-core",
+            "requires_matched_release": core_upgrade_requires_matched_release()} if is_core else {}),
     }
 
 
@@ -350,12 +380,18 @@ def build_install_freshness(
         str(distribution_install.get("installer") or "unknown"),
         distribution_install.get("installer_environment"),
     ) if distribution_install else None
-    upgrade_command = python_distribution_upgrade_command(
-        owner=distribution_owner,
-        python_executable=sys.executable,
-        doctor_command=f"loopx doctor{doctor_agent_arg}",
-        distribution_name=str((distribution_install or {}).get("distribution_name") or "loopx"),
-    ) if distribution_owner else no_clone_command
+    distribution_name = str((distribution_install or {}).get("distribution_name") or "loopx")
+    matched_release = (distribution_install or {}).get("requires_matched_release")
+    requires_matched_release = matched_release is True
+    upgrade_command: str | None = no_clone_command
+    if distribution_owner:
+        upgrade_command = None if requires_matched_release else python_distribution_upgrade_command(
+            owner=distribution_owner,
+            python_executable=sys.executable,
+            doctor_command=f"loopx doctor{doctor_agent_arg}",
+            distribution_name=distribution_name,
+            standalone_core_qualified=matched_release is False,
+        )
     manifest_source_git_commit = manifest_source.get("git_commit")
     manifest_source_revision = (
         manifest_source_git_commit
@@ -420,6 +456,8 @@ def build_install_freshness(
         "release_id": release_id,
         "release_age_hours": age_hours,
         "upgrade_command": upgrade_command,
+        **({"upgrade_guidance": SPLIT_UPDATE_GUIDANCE + " Keep the current environment for rollback."}
+           if requires_matched_release else {}),
         "no_clone_upgrade_command": no_clone_command,
         "contributor_upgrade_command": contributor_upgrade_command,
         "doctor_after_upgrade": f"loopx doctor{doctor_agent_arg}",
@@ -547,9 +585,10 @@ def add_promotion_readiness_freshness(
 
 
 def skill_has_required_phrases(skill_path: Path, phrases: tuple[str, ...]) -> bool:
-    if not skill_path.exists():
+    try:
+        text = " ".join(skill_path.read_text(encoding="utf-8").split())
+    except OSError:
         return False
-    text = " ".join(skill_path.read_text(encoding="utf-8").split())
     return all(phrase in text for phrase in phrases)
 
 
@@ -563,7 +602,7 @@ def installed_skill_summary(skills_roots: tuple[Path, ...]) -> dict[str, dict[st
         candidates = [
             (root, root / skill_name / "SKILL.md")
             for root in skills_roots
-            if (root / skill_name / "SKILL.md").exists()
+            if _path_exists(root / skill_name / "SKILL.md")
         ]
         selected = candidates[0] if len(candidates) == 1 else None
         selected_root = selected[0] if selected else None
@@ -667,7 +706,9 @@ def _promotion_artifact_exists(
 def latest_promotion_readiness_event(runtime_root: Path, goal_id: str | None = None) -> dict[str, Any]:
     goals_dir = runtime_root / "goals"
     runtime_index = runtime_root / PROMOTION_READINESS_RUNTIME_INDEX
-    if not goals_dir.exists() and not runtime_index.is_file():
+    goals_exists = _path_exists(goals_dir)
+    runtime_index_is_file = _path_is_file(runtime_index)
+    if not goals_exists and not runtime_index_is_file:
         return {
             "available": False,
             "runtime_root": str(runtime_root),
@@ -677,9 +718,9 @@ def latest_promotion_readiness_event(runtime_root: Path, goal_id: str | None = N
     runtime_matches: list[dict[str, Any]] = []
     legacy_matches: list[dict[str, Any]] = []
     indexes: list[tuple[Path, str | None, str]] = []
-    if runtime_index.is_file():
+    if runtime_index_is_file:
         indexes.append((runtime_index, None, "runtime_release_ledger"))
-    if goals_dir.exists():
+    if goals_exists:
         index_glob = f"{goal_id}/runs/index.jsonl" if goal_id else "*/runs/index.jsonl"
         indexes.extend(
             (path, path.parent.parent.name, "goal_run_history_legacy")
@@ -758,6 +799,117 @@ def latest_promotion_readiness_event(runtime_root: Path, goal_id: str | None = N
     latest = matches[0]
     latest["runtime_root"] = str(runtime_root)
     return latest
+
+
+def _oar_runtime_from_effect_readiness(
+    typescript_control_plane: Mapping[str, object],
+) -> dict[str, object]:
+    """Derive OAR runtime readiness from the single Node observation made for Effect."""
+    from .control_plane.runtime.node_probe import (
+        MINIMUM_NODE_VERSION_TEXT,
+        _parse_node_version,
+        is_supported_node_version,
+    )
+    from .hosts.oar_client import (
+        legacy_execution_engine_env_error,
+        oar_package_manifest_path,
+    )
+
+    has_detected_key = "detected_node_version" in typescript_control_plane
+    raw_detected = typescript_control_plane.get("detected_node_version")
+    detected_node_version = (
+        raw_detected if isinstance(raw_detected, str) and raw_detected else None
+    )
+    raw_status = str(typescript_control_plane.get("status") or "")
+    if raw_status == "probe_failed":
+        node_status = "probe_failed"
+        node_ready = False
+    elif detected_node_version is not None:
+        if _parse_node_version(detected_node_version) is None:
+            node_status = "probe_failed"
+            node_ready = False
+        elif is_supported_node_version(detected_node_version):
+            node_status = "ready"
+            node_ready = True
+        else:
+            node_status = "unsupported"
+            node_ready = False
+    elif not has_detected_key and raw_status == "ready":
+        node_status = "ready"
+        node_ready = True
+    elif raw_status in {"missing", "unsupported", "probe_failed"}:
+        node_status = raw_status
+        node_ready = False
+    else:
+        node_status = "probe_failed" if raw_status else "missing"
+        node_ready = False
+
+    pkg_path = oar_package_manifest_path()
+    oar_version: str | None = None
+    if pkg_path.is_file():
+        try:
+            oar_version = (
+                str(json.loads(pkg_path.read_text(encoding="utf-8")).get("version") or "")
+                or None
+            )
+        except (OSError, json.JSONDecodeError):
+            oar_version = None
+
+    legacy_error = legacy_execution_engine_env_error()
+    result: dict[str, object] = {
+        "schema_version": "loopx_oar_readiness_v0",
+        "ready": node_ready and oar_version is not None and legacy_error is None,
+        "engine_selected": True,
+        "node_status": node_status,
+        "detected_node_version": detected_node_version,
+        "minimum_node_version": MINIMUM_NODE_VERSION_TEXT,
+        "oar_package_installed": oar_version is not None,
+        "oar_version": oar_version,
+        "process_containment": (
+            "windows_job_object" if os.name == "nt" else "posix_process_group"
+        ),
+    }
+    if legacy_error is not None:
+        result["legacy_engine_error"] = legacy_error
+    return result
+
+
+def _oar_runtime_doctor_check(
+    oar_runtime: Mapping[str, object], effect_readiness: Mapping[str, object],
+) -> dict[str, object]:
+    if oar_runtime.get("ready"):
+        detail = (
+            f"ready (node={oar_runtime.get('detected_node_version')}, "
+            f"@botiverse/oar={oar_runtime.get('oar_version')})"
+        )
+    else:
+        parts: list[str] = []
+        from .control_plane.runtime.node_probe import MINIMUM_NODE_VERSION_TEXT
+
+        min_node = str(oar_runtime.get("minimum_node_version") or MINIMUM_NODE_VERSION_TEXT)
+        node_status = oar_runtime.get("node_status")
+        if node_status != "ready":
+            detected = oar_runtime.get("detected_node_version")
+            if node_status == "unsupported" and detected:
+                parts.append(f"node {detected} < {min_node} (unsupported)")
+            elif node_status == "probe_failed":
+                lifecycle = effect_readiness.get("runtime_lifecycle")
+                code = lifecycle.get("diagnostic_code") if isinstance(lifecycle, Mapping) else None
+                parts.append(f"node probe_failed ({code})" if code else "node probe_failed")
+            else:
+                parts.append(f"node {node_status} (requires >={min_node})")
+        if not oar_runtime.get("oar_package_installed"):
+            parts.append("@botiverse/oar not installed")
+        legacy_error = oar_runtime.get("legacy_engine_error")
+        if isinstance(legacy_error, str) and legacy_error:
+            parts.append(legacy_error)
+        detail = "; ".join(parts) or "unavailable"
+    return {
+        "id": "oar_runtime",
+        "required": True,
+        "ok": bool(oar_runtime.get("ready")),
+        "detail": detail,
+    }
 
 
 def collect_doctor(
@@ -878,11 +1030,11 @@ def collect_doctor(
         from .slash_command_install import inspect_skill_facades
 
         agy_cfg_skills = antigravity_config_home() / "skills"
-        if (agy_cfg_skills / "loopx-project" / "SKILL.md").exists():
+        if _path_exists(agy_cfg_skills / "loopx-project" / "SKILL.md"):
             skill_roots = (agy_cfg_skills,)
             skills = installed_skill_summary(skill_roots)
             project_skill = skills["loopx-project"]
-        elif (agy_cfg_skills / "loopx" / "SKILL.md").exists():
+        elif _path_exists(agy_cfg_skills / "loopx" / "SKILL.md"):
             skill_roots = (agy_cfg_skills,)
             skills = inspect_skill_facades(agy_cfg_skills, host_surface="antigravity-app")
             project_skill = skills["loopx"]
@@ -901,7 +1053,7 @@ def collect_doctor(
     globally_visible_project_skills = [
         skill_name
         for skill_name in project_scoped_skill_ids
-        if any((root / skill_name).exists() for root in skill_roots)
+        if any(_path_exists(root / skill_name) for root in skill_roots)
     ]
     default_release = command_root_summary(
         command_path,
@@ -1060,7 +1212,7 @@ def collect_doctor(
             registry_path=diagnostic_registry_path,
             runtime_root=selected_runtime_root,
         )
-        if diagnostic_registry_path.exists()
+        if _path_exists(diagnostic_registry_path)
         and local_state_route["status"] not in {"conflict", "invalid"}
         else {
             "schema_version": "runtime_projection_route_diagnostics_v0",
@@ -1079,6 +1231,9 @@ def collect_doctor(
         capture_host_diagnostics_detail,
         collect_capture_host_diagnostics,
     )
+    from .capabilities.machine_configuration.verify_tree_packs import (
+        collect_verify_tree_pack_doctor_diagnostics,
+    )
     from .control_plane.agents.host_delivery_diagnosis import (
         collect_host_delivery_diagnosis_route,
         host_delivery_diagnosis_check,
@@ -1090,7 +1245,12 @@ def collect_doctor(
     )
 
     decision_context_capture = collect_capture_host_diagnostics(selected_runtime_root)
+    verify_tree_packs_check, verify_tree_packs = collect_verify_tree_pack_doctor_diagnostics(
+        selected_runtime_root,
+        repo_root=repo_root,
+    )
     typescript_control_plane = collect_effect_runtime_readiness(deep=deep)
+    oar_runtime = _oar_runtime_from_effect_readiness(typescript_control_plane)
     typescript_runtime_required = True
     deep_validation = None
     if deep:
@@ -1243,6 +1403,7 @@ def collect_doctor(
             "ok": bool(decision_context_capture["healthy"]),
             "detail": capture_host_diagnostics_detail(decision_context_capture),
         },
+        verify_tree_packs_check,
         {
             "id": "typescript_effect_runtime_ready",
             "required": typescript_runtime_required,
@@ -1250,6 +1411,7 @@ def collect_doctor(
             "detail": str(typescript_control_plane.get("status")),
         },
     ]
+    checks.append(_oar_runtime_doctor_check(oar_runtime, typescript_control_plane))
     from .desktop_installation import desktop_installation_status
 
     desktop_installation = desktop_installation_status(release_manifest_source.get("git_commit"))
@@ -1314,6 +1476,7 @@ def collect_doctor(
         "decision_context_capture": decision_context_capture,
         "host_prompt_delivery": host_delivery_diagnosis,
         "typescript_control_plane": typescript_control_plane,
+        "oar_runtime": oar_runtime,
         "install_freshness": install_freshness,
         "upgrade_hint": install_freshness,
         "skill": {
@@ -1351,8 +1514,11 @@ def collect_doctor(
                     else (
                         "Run `loopx workflow-skills --install`, then "
                         "`loopx slash-commands --install`, and rerun doctor. "
-                        "Use the original package manager "
-                        f"({python_distribution.get('installer') or 'unknown installer'}) to upgrade this installation."
+                        + (
+                            install_freshness.get("upgrade_guidance")
+                            or "Use the original package manager "
+                            f"({python_distribution.get('installer') or 'unknown installer'}) to upgrade this installation."
+                        )
                     )
                 )
                 if python_distribution.get("available")
@@ -1373,6 +1539,8 @@ def collect_doctor(
     }
     if companions:
         payload["companion_distributions"] = companions
+    if verify_tree_packs is not None:
+        payload["verify_tree_packs"] = verify_tree_packs
     if companion_fix:
         payload["fix"] = f"{companion_fix}\n{payload['fix']}"
     if canonical_agent_type == "zcode":
@@ -1421,7 +1589,7 @@ def collect_doctor(
             item.get("required_phrases") or name in workflow_skill_ids
             for name, item in agy_facades.items()
         )
-        legacy_loopx_exists = (legacy_agy_home / "skills" / "loopx.md").is_file()
+        legacy_loopx_exists = _path_is_file(legacy_agy_home / "skills" / "loopx.md")
         agy_ready = bool(
             agy_workflow_readback.get("ready")
             or agy_facades_ready
@@ -1437,17 +1605,17 @@ def collect_doctor(
             "command_facades_ready": agy_facades_ready,
             "legacy_cli_loopx_skill_exists": legacy_loopx_exists,
             "mcp_config_path": str(agy_cfg_home / ANTIGRAVITY_MCP_CONFIG_FILENAME),
-            "mcp_config_exists": (
+            "mcp_config_exists": _path_is_file(
                 agy_cfg_home / ANTIGRAVITY_MCP_CONFIG_FILENAME
-            ).is_file(),
+            ),
             "hooks_config_path": str(agy_cfg_home / ANTIGRAVITY_HOOKS_CONFIG_FILENAME),
-            "hooks_config_exists": (
+            "hooks_config_exists": _path_is_file(
                 agy_cfg_home / ANTIGRAVITY_HOOKS_CONFIG_FILENAME
-            ).is_file(),
+            ),
             "sidecar_config_path": str(agy_cfg_home / "sidecars" / "loopx-antigravity-heartbeat" / ANTIGRAVITY_SIDECAR_FILENAME),
-            "sidecar_config_exists": (
+            "sidecar_config_exists": _path_is_file(
                 agy_cfg_home / "sidecars" / "loopx-antigravity-heartbeat" / ANTIGRAVITY_SIDECAR_FILENAME
-            ).is_file(),
+            ),
             "repair_commands": [
                 "loopx workflow-skills --install --host-surface antigravity-app",
                 "loopx slash-commands --install --surface antigravity-app --with-agy-mcp --with-agy-hooks",
@@ -1536,6 +1704,9 @@ def render_doctor_markdown(payload: dict[str, Any]) -> str:
         f"- user_local_bin_on_path: `{(payload.get('path') or {}).get('user_local_bin_on_path')}`",
         f"- python: `{(payload.get('python') or {}).get('executable')}`",
         f"- typescript_control_plane: `{typescript_control_plane.get('status')}`",
+        f"- oar_runtime: `ready={(payload.get('oar_runtime') or {}).get('ready')}`"
+        f" (version=`{(payload.get('oar_runtime') or {}).get('oar_version')}`,"
+        f" engine_selected=`{(payload.get('oar_runtime') or {}).get('engine_selected')}`)",
         f"- typescript_runtime_state: `{typescript_runtime_lifecycle.get('state')}`",
         f"- typescript_runtime_diagnostic: `{typescript_runtime_lifecycle.get('diagnostic_code')}`",
         "- typescript_runtime_locator_state: "
@@ -1558,6 +1729,17 @@ def render_doctor_markdown(payload: dict[str, Any]) -> str:
                 f"- {item.get('distribution')}: version=`{item.get('version')}`, "
                 f"core_version=`{item.get('core_version')}`, ready=`{item.get('ready')}`, "
                 f"reason=`{item.get('reason')}`"
+            )
+    verify_tree_packs = payload.get("verify_tree_packs")
+    if isinstance(verify_tree_packs, list) and verify_tree_packs:
+        lines.extend(["", "## VerifyTree Packs"])
+        for pack in verify_tree_packs:
+            if not isinstance(pack, dict):
+                continue
+            lines.append(
+                f"- `{pack.get('pack_id')}` (`{pack.get('repository')}`): "
+                f"status=`{pack.get('status')}`, access_mode=`{pack.get('access_mode')}`, "
+                f"tiers=`{','.join(pack.get('tiers') or [])}`"
             )
     provenance = cast(dict[str, Any], payload.get("release_provenance")) if isinstance(payload.get("release_provenance"), dict) else {}
     if provenance:
@@ -1641,12 +1823,17 @@ def render_doctor_markdown(payload: dict[str, Any]) -> str:
                 f"- manifest_source_freshness_relation: `{freshness.get('manifest_source_freshness_relation')}`",
                 f"- manifest_archive_sha256: `{freshness.get('manifest_archive_sha256')}`",
                 f"- manifest_skills_digest: `{freshness.get('manifest_skills_digest')}`",
+            ]
+        )
+        if freshness.get("upgrade_guidance"):
+            lines.append(f"- Upgrade: {freshness['upgrade_guidance']}")
+        else:
+            lines.extend([
                 "- upgrade_command:",
                 "```bash",
                 str(freshness.get("upgrade_command") or ""),
                 "```",
-            ]
-        )
+            ])
     if typescript_control_plane:
         lines.extend(
             [

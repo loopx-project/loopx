@@ -7,6 +7,7 @@ from collections import Counter
 from datetime import datetime
 from email.parser import HeaderParser
 import json
+import math
 from pathlib import Path
 import re
 import subprocess
@@ -50,6 +51,9 @@ _KNOWN_BOT_LOGINS = frozenset(
     {"mergify", "codecov", "codecov-commenter", "github-actions", "dependabot"}
 )
 _MAINTAINER_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
+_REPOSITORY_REVIEWER_ASSOCIATIONS = frozenset(
+    {"OWNER", "MEMBER", "COLLABORATOR", "CONTRIBUTOR"}
+)
 _NON_MAINTAINER_ASSOCIATIONS = frozenset(
     {"NONE", "CONTRIBUTOR", "FIRST_TIMER", "FIRST_TIME_CONTRIBUTOR", "MANNEQUIN"}
 )
@@ -217,7 +221,7 @@ def is_steward_repository_authorized(
     return repository.casefold() in {slug.casefold() for slug in allowed}
 
 
-def _summarize_checks(rollup: Any) -> dict[str, int]:
+def _summarize_checks(rollup: Any, *, truncated: bool = False) -> dict[str, Any]:
     items = [row for row in (rollup or []) if isinstance(row, Mapping)]
     pass_count = fail_count = pending_count = 0
     for item in items:
@@ -230,12 +234,15 @@ def _summarize_checks(rollup: Any) -> dict[str, int]:
             pending_count += 1
         elif conclusion in _CHECK_PASS_CONCLUSIONS or state == "SUCCESS":
             pass_count += 1
-    return {
+    result: dict[str, Any] = {
         "total": len(items),
         "pass_count": pass_count,
         "fail_count": fail_count,
         "pending_count": pending_count,
     }
+    if truncated:
+        result["truncated"] = True
+    return result
 
 
 def _extract_review_record(
@@ -245,15 +252,37 @@ def _extract_review_record(
     author_login = str(
         raw_author.get("login") if isinstance(raw_author, Mapping) else ""
     ).strip()
+    author_association = (
+        str(review.get("authorAssociation") or review.get("author_association") or "")
+        .strip()
+        .upper()
+        or None
+    )
+    author_is_bot = _is_bot_actor(raw_author, author_login)
     state = str(review.get("state") or "").strip().upper()
     body = str(review.get("body") or "")
     verdict = english_review_verdict(body)
     author_is_pr_author = bool(
         author_login and pr_author and author_login.casefold() == pr_author.casefold()
     )
+    # Align independent_review identity with pr_review_approval_closeout.ts:
+    # OWNER/MEMBER/COLLABORATOR/CONTRIBUTOR, non-PR-author, non-bot.
+    independent_reviewer = bool(
+        author_login
+        and not author_is_pr_author
+        and not author_is_bot
+        and author_association in _REPOSITORY_REVIEWER_ASSOCIATIONS
+    )
+    formal_approve_disqualified = bool(
+        author_is_bot
+        or (
+            author_association is not None
+            and author_association not in _REPOSITORY_REVIEWER_ASSOCIATIONS
+        )
+    )
     formal_github_verdict = (
         "APPROVE"
-        if state == "APPROVED" and not author_is_pr_author
+        if state == "APPROVED" and not author_is_pr_author and not formal_approve_disqualified
         else "REQUEST_CHANGES"
         if state == "CHANGES_REQUESTED" and not author_is_pr_author
         else None
@@ -268,20 +297,44 @@ def _extract_review_record(
         or check_review_body(body, head_oid=head_oid, behavior_bearing=False)["valid"]
     )
     formal_matches_verdict = (
-        (state == "APPROVED" and verdict == "APPROVE")
+        (state == "APPROVED" and verdict == "APPROVE" and formal_github_verdict == "APPROVE")
         or (state == "CHANGES_REQUESTED" and verdict == "REQUEST_CHANGES")
+    )
+    independent_commented_review = bool(
+        independent_reviewer
+        and state == "COMMENTED"
+        and bilingual_valid
+        and verdict in {"APPROVE", "REQUEST_CHANGES"}
     )
     valid_verdict_review = bool(
         bilingual_valid
         and verdict in {"APPROVE", "REQUEST_CHANGES"}
-        and ((not author_is_pr_author and formal_matches_verdict) or author_owned_fallback)
+        and (
+            (not author_is_pr_author and formal_matches_verdict)
+            or author_owned_fallback
+            or independent_commented_review
+        )
+    )
+    has_formal_body_conflict = bool(
+        formal_github_verdict and verdict and formal_github_verdict != verdict
+    )
+    independent_review = bool(
+        independent_reviewer
+        and not has_formal_body_conflict
+        and (
+            formal_github_verdict == "APPROVE"
+            or (independent_commented_review and verdict == "APPROVE")
+        )
     )
     decls = reviewer_declaration_lines(body)
     return {
         "id": str(review.get("id") or review.get("node_id") or "").strip() or None,
         "url": str(review.get("url") or review.get("html_url") or "").strip() or None,
         "author_login": author_login or None,
+        "author_association": author_association,
+        "author_is_bot": author_is_bot,
         "author_is_pr_author": author_is_pr_author,
+        "independent_review": independent_review,
         "state": state or None,
         "verdict": verdict,
         "formal_github_verdict": formal_github_verdict,
@@ -306,6 +359,67 @@ def _actor_actionable_verdict(record: Mapping[str, Any]) -> str | None:
     if formal in {"APPROVE", "REQUEST_CHANGES"}:
         return str(formal)
     return None
+
+
+def _classify_approval_sources(record: Mapping[str, Any]) -> list[str]:
+    sources: set[str] = set()
+    decl = str(record.get("reviewer_declaration") or "").strip().casefold()
+    if decl:
+        if "gpt" in decl or "openai" in decl:
+            sources.add("declared_gpt_openai")
+        elif "gemini" in decl or "google" in decl or "antigravity" in decl:
+            sources.add("declared_gemini_antigravity")
+        else:
+            sources.add("declared_other")
+        if record.get("independent_review") is True:
+            sources.add("independent_review")
+        return sorted(sources)
+    if record.get("independent_review") is True:
+        return ["independent_review"]
+    if record.get("valid_verdict_review") is True:
+        return ["legacy_bilingual_no_declaration"]
+    if record.get("author_is_pr_author") is not True and record.get("formal_github_verdict") == "APPROVE":
+        return ["formal_github_approved_no_declaration"]
+    return ["other_approved"]
+
+
+def _classify_approval_source(record: Mapping[str, Any]) -> str:
+    return _classify_approval_sources(record)[0]
+
+
+def _review_commit_oid(review: Mapping[str, Any]) -> str:
+    commit = review.get("commit")
+    if isinstance(commit, Mapping):
+        return str(commit.get("oid") or "").strip()
+    return str(review.get("commit_id") or "").strip()
+
+
+def _reviews_coverage_incomplete(
+    row: Mapping[str, Any],
+    *,
+    raw_reviews: Sequence[Mapping[str, Any]],
+    head_oid: str,
+) -> bool:
+    if row.get("latestReviewsHasNextPage") is True:
+        return True
+    if row.get("reviewsHasPreviousPage") is not True:
+        return False
+    raw_page_nodes = row.get("reviewsPageNodes")
+    page_reviews = (
+        [item for item in raw_page_nodes if isinstance(item, Mapping)]
+        if isinstance(raw_page_nodes, list)
+        else list(raw_reviews)
+    )
+    if not page_reviews or not head_oid:
+        return True
+    head_cf = head_oid.casefold()
+    # If the chronological reviews page already crossed into a prior commit before head_oid,
+    # every exact-head review is contained within the observed suffix.
+    for item in page_reviews:
+        oid = _review_commit_oid(item)
+        if oid and oid.casefold() != head_cf:
+            return False
+    return True
 
 
 def _post_reply_role(
@@ -435,23 +549,44 @@ def summarize_github_pr_signal(row: Mapping[str, Any]) -> dict[str, Any]:
 
     latest_by_actor: dict[tuple[str, str], str | None] = {}
     latest_record_by_actor: dict[tuple[str, str], tuple[str, dict[str, Any]]] = {}
+    formal_verdict_by_login: dict[str, str] = {}
     inconsistent_verdict = False
     for record in exact_reviews:
         actionable = _actor_actionable_verdict(record)
         if actionable is None:
             continue
+        login_key = (record["author_login"] or "").casefold()
         actor_key = (
-            (record["author_login"] or "").casefold(),
+            login_key,
             (record["reviewer_declaration"] or "").casefold(),
         )
+        state = str(record.get("state") or "").upper()
+        is_non_author = record.get("author_is_pr_author") is not True
         if actionable == "DISMISSED":
             latest_by_actor.pop(actor_key, None)
             latest_record_by_actor.pop(actor_key, None)
+            if is_non_author and login_key:
+                formal_verdict_by_login.pop(login_key, None)
         elif actionable == "CONFLICT":
             inconsistent_verdict = True
             latest_by_actor[actor_key] = "REQUEST_CHANGES"
             latest_record_by_actor[actor_key] = ("REQUEST_CHANGES", record)
+            if is_non_author and login_key and state in {"APPROVED", "CHANGES_REQUESTED"}:
+                formal_verdict_by_login[login_key] = "REQUEST_CHANGES"
         else:
+            # Align with pr_review_approval_closeout.ts effectiveOpinions:
+            # a non-author COMMENTED review cannot displace that reviewer's
+            # still-active formal CHANGES_REQUESTED opinion on the same head.
+            if (
+                is_non_author
+                and state == "COMMENTED"
+                and actionable == "APPROVE"
+                and login_key
+                and formal_verdict_by_login.get(login_key) == "REQUEST_CHANGES"
+            ):
+                continue
+            if is_non_author and login_key and state in {"APPROVED", "CHANGES_REQUESTED"}:
+                formal_verdict_by_login[login_key] = actionable
             latest_by_actor[actor_key] = actionable
             latest_record_by_actor[actor_key] = (actionable, record)
 
@@ -481,7 +616,25 @@ def summarize_github_pr_signal(row: Mapping[str, Any]) -> dict[str, Any]:
     else:
         effective_verdict = "NONE"
 
-    checks_summary = _summarize_checks(row.get("statusCheckRollup"))
+    approval_sources: list[str] = []
+    if effective_verdict == "APPROVE" and not has_conflict:
+        source_set: set[str] = set()
+        for verdict_val, rec in latest_record_by_actor.values():
+            if verdict_val == "APPROVE":
+                source_set.update(_classify_approval_sources(rec))
+        if not source_set and review_decision == "APPROVED":
+            source_set.add("formal_github_approved_no_declaration")
+        approval_sources = sorted(source_set) if source_set else ["other_approved"]
+
+    reviews_coverage_incomplete = _reviews_coverage_incomplete(
+        row,
+        raw_reviews=raw_reviews,
+        head_oid=head_oid,
+    )
+    checks_summary = _summarize_checks(
+        row.get("statusCheckRollup"),
+        truncated=bool(row.get("statusCheckRollupTruncated") is True),
+    )
     merge_state = str(row.get("mergeStateStatus") or "").strip().upper()
     bypassed_gates: list[str] = []
     if review_decision == "REVIEW_REQUIRED":
@@ -517,6 +670,7 @@ def summarize_github_pr_signal(row: Mapping[str, Any]) -> dict[str, Any]:
         "stalled_since": stalled_since,
         "author_replied_after_request_changes": author_replied_after_rc,
         "comments_coverage_incomplete": comments_coverage_incomplete,
+        "reviews_coverage_incomplete": reviews_coverage_incomplete,
         "checks_summary": checks_summary,
         "review_summary": {
             "effective_verdict": effective_verdict,
@@ -526,6 +680,8 @@ def summarize_github_pr_signal(row: Mapping[str, Any]) -> dict[str, Any]:
             "stalled_since": stalled_since,
             "author_replied_after_request_changes": author_replied_after_rc,
             "comments_coverage_incomplete": comments_coverage_incomplete,
+            "reviews_coverage_incomplete": reviews_coverage_incomplete,
+            "approval_sources": approval_sources,
             "exact_head_reviews": exact_reviews,
         },
         "bypassed_gates": bypassed_gates,
@@ -538,9 +694,41 @@ def summarize_github_pr_signal(row: Mapping[str, Any]) -> dict[str, Any]:
     return summary
 
 
-_GITHUB_PR_LIST_PAGE_SIZE = 20
+_GITHUB_PR_LIST_PAGE_SIZE = 50
+_GITHUB_OPEN_PRS_PAGE_SIZES = (50, 25, 15, 10)
+_TRANSIENT_GITHUB_GATEWAY_RE = re.compile(
+    r"(?:HTTP\s+50[234]\b|502\s+Bad\s+Gateway|503\s+Service\s+Unavailable|504\s+Gateway\s+Timeout)",
+    re.IGNORECASE,
+)
 _GITHUB_PR_LIST_MAX_PAGES = 25
 _GITHUB_PR_COMMENT_MAX_BACKFILL_PAGES = 3
+_GITHUB_PR_REVIEW_MAX_BACKFILL_PAGES = 3
+_GITHUB_PR_REVIEWS_PAGE_QUERY = """query($owner: String!, $name: String!, $number: Int!, $before: String!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      reviews(last: 50, before: $before) {
+        pageInfo {
+          hasPreviousPage
+          startCursor
+        }
+        nodes {
+          id
+          state
+          submittedAt
+          body
+          authorAssociation
+          author {
+            __typename
+            login
+          }
+          commit {
+            oid
+          }
+        }
+      }
+    }
+  }
+}"""
 _GITHUB_PR_COMMENTS_PAGE_QUERY = """query($owner: String!, $name: String!, $number: Int!, $before: String!) {
   repository(owner: $owner, name: $name) {
     pullRequest(number: $number) {
@@ -565,7 +753,7 @@ _GITHUB_OPEN_PRS_GRAPHQL_QUERY = """query($owner: String!, $name: String!, $curs
   repository(owner: $owner, name: $name) {
     pullRequests(
       states: OPEN,
-      first: 20,
+      first: 50,
       after: $cursor,
       orderBy: {field: UPDATED_AT, direction: DESC}
     ) {
@@ -602,7 +790,30 @@ _GITHUB_OPEN_PRS_GRAPHQL_QUERY = """query($owner: String!, $name: String!, $curs
             }
           }
         }
+        latestReviews(first: 20) {
+          pageInfo {
+            hasNextPage
+          }
+          nodes {
+            id
+            state
+            submittedAt
+            body
+            authorAssociation
+            author {
+              __typename
+              login
+            }
+            commit {
+              oid
+            }
+          }
+        }
         reviews(last: 20) {
+          pageInfo {
+            hasPreviousPage
+            startCursor
+          }
           nodes {
             id
             state
@@ -625,7 +836,10 @@ _GITHUB_OPEN_PRS_GRAPHQL_QUERY = """query($owner: String!, $name: String!, $curs
               committedDate
               pushedDate
               statusCheckRollup {
-                contexts(first: 30) {
+                contexts(first: 100) {
+                  pageInfo {
+                    hasNextPage
+                  }
                   nodes {
                     __typename
                     ... on CheckRun {
@@ -649,14 +863,57 @@ _GITHUB_OPEN_PRS_GRAPHQL_QUERY = """query($owner: String!, $name: String!, $curs
 }"""
 
 
+def _merge_unique_reviews(
+    page_reviews: Sequence[Mapping[str, Any]],
+    latest_reviews: Sequence[Mapping[str, Any]],
+) -> list[Mapping[str, Any]]:
+    seen_ids: set[str] = set()
+    merged: list[Mapping[str, Any]] = []
+    for item in page_reviews:
+        rid = str(item.get("id") or item.get("node_id") or "").strip()
+        if rid:
+            if rid in seen_ids:
+                continue
+            seen_ids.add(rid)
+        merged.append(item)
+    for item in latest_reviews:
+        rid = str(item.get("id") or item.get("node_id") or "").strip()
+        if rid:
+            if rid in seen_ids:
+                continue
+            seen_ids.add(rid)
+        merged.append(item)
+    return merged
+
+
 def _normalize_graphql_pr_node(node: Mapping[str, Any]) -> dict[str, Any]:
     raw_reviews = node.get("reviews")
+    reviews_page_info: Mapping[str, Any] = {}
     if isinstance(raw_reviews, Mapping) and isinstance(raw_reviews.get("nodes"), list):
-        reviews = [item for item in raw_reviews["nodes"] if isinstance(item, Mapping)]
+        page_reviews = [item for item in raw_reviews["nodes"] if isinstance(item, Mapping)]
+        raw_reviews_page_info = raw_reviews.get("pageInfo")
+        if isinstance(raw_reviews_page_info, Mapping):
+            reviews_page_info = raw_reviews_page_info
     elif isinstance(raw_reviews, list):
-        reviews = [item for item in raw_reviews if isinstance(item, Mapping)]
+        page_reviews = [item for item in raw_reviews if isinstance(item, Mapping)]
     else:
-        reviews = []
+        page_reviews = []
+    reviews_has_previous_page = bool(reviews_page_info.get("hasPreviousPage") is True)
+    reviews_start_cursor = str(reviews_page_info.get("startCursor") or "").strip() or None
+
+    raw_latest_reviews = node.get("latestReviews")
+    latest_reviews_page_info: Mapping[str, Any] = {}
+    if isinstance(raw_latest_reviews, Mapping) and isinstance(raw_latest_reviews.get("nodes"), list):
+        latest_reviews = [item for item in raw_latest_reviews["nodes"] if isinstance(item, Mapping)]
+        raw_latest_page_info = raw_latest_reviews.get("pageInfo")
+        if isinstance(raw_latest_page_info, Mapping):
+            latest_reviews_page_info = raw_latest_page_info
+    elif isinstance(raw_latest_reviews, list):
+        latest_reviews = [item for item in raw_latest_reviews if isinstance(item, Mapping)]
+    else:
+        latest_reviews = []
+    latest_reviews_has_next_page = bool(latest_reviews_page_info.get("hasNextPage") is True)
+    reviews = _merge_unique_reviews(page_reviews, latest_reviews)
 
     raw_comments = node.get("comments")
     comments_page_info: Mapping[str, Any] = {}
@@ -692,10 +949,14 @@ def _normalize_graphql_pr_node(node: Mapping[str, Any]) -> dict[str, Any]:
                 head_pushed_at = first_commit.get("pushedDate")
 
     rollup = node.get("statusCheckRollup")
+    rollup_truncated = bool(node.get("statusCheckRollupTruncated") is True)
     if rollup is None:
         raw_rollup = first_commit.get("statusCheckRollup") if isinstance(first_commit, Mapping) else None
         raw_contexts = raw_rollup.get("contexts") if isinstance(raw_rollup, Mapping) else None
         context_nodes = raw_contexts.get("nodes") if isinstance(raw_contexts, Mapping) else None
+        context_page_info = raw_contexts.get("pageInfo") if isinstance(raw_contexts, Mapping) else None
+        if isinstance(context_page_info, Mapping) and context_page_info.get("hasNextPage") is True:
+            rollup_truncated = True
         rollup = [item for item in context_nodes if isinstance(item, Mapping)] if isinstance(context_nodes, list) else []
 
     return {
@@ -717,8 +978,92 @@ def _normalize_graphql_pr_node(node: Mapping[str, Any]) -> dict[str, Any]:
         "commentsHasPreviousPage": comments_has_previous_page,
         "commentsStartCursor": comments_start_cursor,
         "reviews": reviews,
+        "reviewsPageNodes": page_reviews,
+        "latestReviewNodes": latest_reviews,
+        "reviewsHasPreviousPage": reviews_has_previous_page,
+        "reviewsStartCursor": reviews_start_cursor,
+        "latestReviewsHasNextPage": latest_reviews_has_next_page,
         "statusCheckRollup": rollup,
+        "statusCheckRollupTruncated": rollup_truncated,
     }
+
+
+def _backfill_pr_reviews_if_needed(
+    norm_node: dict[str, Any],
+    summary: dict[str, Any],
+    *,
+    owner: str,
+    name: str,
+    number: int,
+    runner: Callable[..., Any],
+) -> dict[str, Any]:
+    """Boundedly backfill older PR review pages when exact-head review coverage is truncated."""
+    attempts = 0
+    while (
+        summary.get("reviews_coverage_incomplete") is True
+        and norm_node.get("reviewsHasPreviousPage") is True
+        and attempts < _GITHUB_PR_REVIEW_MAX_BACKFILL_PAGES
+    ):
+        review_cursor = str(norm_node.get("reviewsStartCursor") or "").strip()
+        if not review_cursor:
+            break
+        attempts += 1
+        try:
+            completed = runner(
+                [
+                    "gh",
+                    "api",
+                    "graphql",
+                    "-f",
+                    f"query={_GITHUB_PR_REVIEWS_PAGE_QUERY}",
+                    "-f",
+                    f"owner={owner}",
+                    "-f",
+                    f"name={name}",
+                    "-F",
+                    f"number={number}",
+                    "-f",
+                    f"before={review_cursor}",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=20,
+            )
+        except (OSError, ValueError, TypeError, subprocess.TimeoutExpired):
+            break
+        if completed.returncode != 0:
+            break
+        try:
+            payload = json.loads(completed.stdout or "{}")
+        except (ValueError, TypeError):
+            break
+        if not isinstance(payload, Mapping) or payload.get("errors"):
+            break
+        data = payload.get("data")
+        repo = data.get("repository") if isinstance(data, Mapping) else None
+        pr_data = repo.get("pullRequest") if isinstance(repo, Mapping) else None
+        reviews_conn = pr_data.get("reviews") if isinstance(pr_data, Mapping) else None
+        older_nodes = reviews_conn.get("nodes") if isinstance(reviews_conn, Mapping) else None
+        page_info = reviews_conn.get("pageInfo") if isinstance(reviews_conn, Mapping) else None
+        if not isinstance(older_nodes, list) or not isinstance(page_info, Mapping):
+            break
+        older_reviews = [item for item in older_nodes if isinstance(item, Mapping)]
+        next_has_prev = page_info.get("hasPreviousPage") is True
+        next_cursor = str(page_info.get("startCursor") or "").strip() or None
+        stalled_cursor = next_has_prev and (not next_cursor or next_cursor == review_cursor)
+        updated_page_nodes = [*older_reviews, *norm_node.get("reviewsPageNodes", [])]
+        norm_node["reviewsPageNodes"] = updated_page_nodes
+        norm_node["reviews"] = _merge_unique_reviews(
+            updated_page_nodes,
+            norm_node.get("latestReviewNodes", []),
+        )
+        norm_node["reviewsHasPreviousPage"] = next_has_prev
+        norm_node["reviewsStartCursor"] = None if stalled_cursor else next_cursor
+        summary = summarize_github_pr_signal(norm_node)
+        if stalled_cursor:
+            break
+    return summary
 
 
 def _backfill_pr_comments_if_needed(
@@ -793,6 +1138,16 @@ def _backfill_pr_comments_if_needed(
     return summary
 
 
+def _is_transient_github_graphql_gateway_error(completed: Any) -> bool:
+    if getattr(completed, "returncode", 0) == 0:
+        return False
+    diagnostic = (
+        f"{getattr(completed, 'stderr', '') or ''}\n"
+        f"{getattr(completed, 'stdout', '') or ''}"
+    )
+    return bool(_TRANSIENT_GITHUB_GATEWAY_RE.search(diagnostic))
+
+
 def observe_github_repository_prs(
     repo_slug: str,
     *,
@@ -808,16 +1163,36 @@ def observe_github_repository_prs(
         return {"status": "unavailable", "repository": repo_slug}
     owner, name = normalized.split("/", 1)
     raw_nodes_by_number: dict[int, Mapping[str, Any]] = {}
+    seen_cursors: set[str] = set()
     cursor: str | None = None
     truncated = False
+    size_index = 0
+    pages_fetched = 0
     try:
-        for page_index in range(max_pages):
+        while True:
+            page_size = _GITHUB_OPEN_PRS_PAGE_SIZES[size_index]
+            effective_max_pages = (
+                max_pages
+                if page_size == _GITHUB_PR_LIST_PAGE_SIZE
+                else min(
+                    max_pages * 5,
+                    math.ceil(max_pages * (_GITHUB_PR_LIST_PAGE_SIZE / page_size)),
+                )
+            )
+            if pages_fetched >= effective_max_pages:
+                truncated = True
+                break
+            query = (
+                _GITHUB_OPEN_PRS_GRAPHQL_QUERY
+                if page_size == _GITHUB_PR_LIST_PAGE_SIZE
+                else _GITHUB_OPEN_PRS_GRAPHQL_QUERY.replace("first: 50,", f"first: {page_size},", 1)
+            )
             cmd = [
                 "gh",
                 "api",
                 "graphql",
                 "-f",
-                f"query={_GITHUB_OPEN_PRS_GRAPHQL_QUERY}",
+                f"query={query}",
                 "-f",
                 f"owner={owner}",
                 "-f",
@@ -825,14 +1200,26 @@ def observe_github_repository_prs(
             ]
             if cursor is not None:
                 cmd.extend(["-f", f"cursor={cursor}"])
-            completed = runner(
-                cmd,
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=20,
-            )
+            try:
+                completed = runner(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=20,
+                )
+            except subprocess.TimeoutExpired:
+                if size_index + 1 < len(_GITHUB_OPEN_PRS_PAGE_SIZES):
+                    size_index += 1
+                    continue
+                return {"status": "unavailable", "repository": repo_slug}
             if completed.returncode != 0:
+                if (
+                    _is_transient_github_graphql_gateway_error(completed)
+                    and size_index + 1 < len(_GITHUB_OPEN_PRS_PAGE_SIZES)
+                ):
+                    size_index += 1
+                    continue
                 return {"status": "unavailable", "repository": repo_slug}
             payload = json.loads(completed.stdout or "{}")
             if not isinstance(payload, Mapping) or payload.get("errors"):
@@ -843,29 +1230,38 @@ def observe_github_repository_prs(
             nodes = pull_requests.get("nodes") if isinstance(pull_requests, Mapping) else None
             if not isinstance(nodes, list):
                 return {"status": "unavailable", "repository": repo_slug}
-            for node in nodes:
-                if not isinstance(node, Mapping):
-                    continue
-                number = int(node.get("number") or 0)
-                if number > 0:
-                    raw_nodes_by_number[number] = node
             page_info = pull_requests.get("pageInfo")
-            if not isinstance(page_info, Mapping) or page_info.get("hasNextPage") is not True:
-                break
-            next_cursor = str(page_info.get("endCursor") or "").strip()
-            if not next_cursor or next_cursor == cursor:
-                if page_index < max_pages - 1:
+            has_next_page = page_info.get("hasNextPage") if isinstance(page_info, Mapping) else None
+            if not isinstance(has_next_page, bool):
+                return {"status": "unavailable", "repository": repo_slug}
+            for node in nodes:
+                number = node.get("number") if isinstance(node, Mapping) else None
+                if type(number) is not int or number <= 0:
                     return {"status": "unavailable", "repository": repo_slug}
+                raw_nodes_by_number[number] = node
+            pages_fetched += 1
+            if not has_next_page:
+                break
+            next_cursor = page_info.get("endCursor")
+            if not isinstance(next_cursor, str) or not next_cursor.strip() or next_cursor in seen_cursors:
+                return {"status": "unavailable", "repository": repo_slug}
+            if pages_fetched >= effective_max_pages:
                 truncated = True
                 break
-            if page_index == max_pages - 1:
-                truncated = True
-                break
+            seen_cursors.add(next_cursor)
             cursor = next_cursor
         items: list[dict[str, Any]] = []
         for number in sorted(raw_nodes_by_number):
             norm_node = _normalize_graphql_pr_node(raw_nodes_by_number[number])
             summary = summarize_github_pr_signal(norm_node)
+            summary = _backfill_pr_reviews_if_needed(
+                norm_node,
+                summary,
+                owner=owner,
+                name=name,
+                number=number,
+                runner=runner,
+            )
             if backfill_comments:
                 summary = _backfill_pr_comments_if_needed(
                     norm_node,

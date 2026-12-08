@@ -24,17 +24,17 @@ export const AgentMark = ({ path, size = 16 }: { path: string; size?: number }) 
     so the theme's ink carries it at rest and white takes over on the active black pill — no bitmap
     filtering, no per-theme variants, nothing solid behind the mark. */
 export const LooMark = ({ size = 18 }: { size?: number }) => (
-  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true">
+  <svg width={size} height={size} viewBox="0 0 800 800" fill="none" aria-hidden="true">
     <path
-      d="M 3.6 12 C 3.6 7.3, 8.9 7.3, 12 12 C 15.1 16.7, 20.4 16.7, 20.4 12 C 20.4 7.3, 15.1 7.3, 12 12 C 8.9 16.7, 3.6 16.7, 3.6 12 Z"
+      d="M 148 400 C 148 250, 320 250, 400 400 C 480 550, 652 550, 652 400 C 652 250, 480 250, 400 400 C 320 550, 148 550, 148 400 Z"
       stroke="currentColor"
-      strokeWidth={2.15}
+      strokeWidth={68}
       strokeLinecap="round"
       strokeLinejoin="round"
     />
-    <circle cx={12} cy={12} r={1.25} fill="currentColor" />
-    <circle cx={5.7} cy={9.3} r={0.95} fill="currentColor" />
-    <circle cx={18.3} cy={14.7} r={0.95} fill="currentColor" />
+    <circle cx={400} cy={400} r={22} fill="currentColor" />
+    <circle cx={212} cy={316} r={15} fill="currentColor" />
+    <circle cx={588} cy={484} r={15} fill="currentColor" />
   </svg>
 );
 
@@ -121,6 +121,12 @@ export const IconChevron = (p: { size?: number; open?: boolean }) => (
 export const IconBack = (p: { size?: number }) => (
   <Svg {...p}>
     <path d="M15 5l-7 7 7 7" />
+  </Svg>
+);
+export const IconCornerUpLeft = (p: { size?: number }) => (
+  <Svg {...p}>
+    <path d="M9 14L4 9l5-5" />
+    <path d="M20 20v-7a4 4 0 0 0-4-4H4" />
   </Svg>
 );
 export const IconTerminal = (p: { size?: number }) => (
@@ -522,6 +528,17 @@ export const IconSettings = (p: { size?: number }) => (
     <circle cx="12" cy="12" r="3" />
     <path d="M12 3.5l1.6 2.3 2.7-.6.8 2.7 2.6 1-1 2.6 1 2.6-2.6 1-.8 2.7-2.7-.6L12 20.5l-1.6-2.3-2.7.6-.8-2.7-2.6-1 1-2.6-1-2.6 2.6-1 .8-2.7 2.7.6z" />
   </Svg>
+);
+/** Two fine horizontal sliders: quiet settings trigger. */
+export const IconSliders = ({ size = 16 }: { size?: number }) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.55} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+    <line x1="4" y1="8.5" x2="11.5" y2="8.5" />
+    <circle cx="13.8" cy="8.5" r="2.3" />
+    <line x1="16.1" y1="8.5" x2="20" y2="8.5" />
+    <line x1="4" y1="15.5" x2="7.9" y2="15.5" />
+    <circle cx="10.2" cy="15.5" r="2.3" />
+    <line x1="12.5" y1="15.5" x2="20" y2="15.5" />
+  </svg>
 );
 /** A git worktree: the fork's branch, ending in a checkout of its own. */
 export const IconWorktree = (p: { size?: number }) => (

@@ -5,6 +5,7 @@ from __future__ import annotations
 import pytest
 
 from loopx.cli import build_parser
+from loopx.cli_commands.turn_registration import turn_cli_execution_mode
 from loopx.control_plane import operator_provider
 from loopx.control_plane.operator_credential import configured_operator_credential
 from loopx.control_plane.turn_driver.host_binding import (
@@ -165,8 +166,8 @@ def test_default_execution_mode_follows_the_selected_host(command, monkeypatch):
     # interactive mode would make that default unschedulable.
     # run-once ships only the isolated-headless mode, so it keeps that either way.
     assert managed.host == MANAGED_TURN_HOST
-    assert managed.execution_mode == "isolated-headless"
+    assert turn_cli_execution_mode(managed.host, managed.execution_mode) == "isolated-headless"
     assert individual_default.host == INDIVIDUAL_TURN_HOST
-    assert individual_default.execution_mode == (
+    assert turn_cli_execution_mode(individual_default.host, individual_default.execution_mode) == (
         "interactive-visible" if command == "plan" else "isolated-headless"
     )

@@ -8,6 +8,7 @@ if (process.argv.includes('--version')) { process.stdout.write('fixture 1.2.3\n'
 // at all (resume is session/resume), model options grouped by provider with opaque route ids as
 // values, a reasoning_effort option with an empty "provider default" value, permission options
 // named allow-once/reject-once with a toolCall that names only the call id, and no usage cost.
+import assert from 'node:assert/strict';
 import { claudeUsage } from './live-usage.mjs';
 import { personalFixture } from './personal.mjs';
 import { coordinationFixture } from './coordination.mjs';
@@ -45,7 +46,32 @@ const dsh = process.env.FAKE_ACP_FLAVOR === 'dsh';
 const HIST_MESSAGE_IDS = ['m1a', 'm1b', 'm2'];
 
 const rl = createInterface({ input: process.stdin });
-const out = (obj) => process.stdout.write(JSON.stringify(obj) + '\n');
+const out = (obj) => {
+  if (obj.method === 'elicitation/create') awaitingInput.get(obj.id).schema = obj.params.requestedSchema;
+  process.stdout.write(JSON.stringify(obj) + '\n');
+};
+
+// An independent wire oracle: only values admitted by the requested form may come back.
+function validateFormContent(schema, content) {
+  for (const key of schema.required ?? []) {
+    if (!(key in content)) throw new Error(`Missing required field: ${key}`);
+  }
+  const validateValue = (field, value) => {
+    if (field.type === 'array') {
+      assert(Array.isArray(value));
+      for (const item of value) validateValue(field.items, item);
+    } else if (field.type) {
+      assert(typeof value === field.type);
+    }
+    if (field.enum) assert(field.enum.includes(value));
+    if (field.oneOf) assert(field.oneOf.filter(option => option.const === value).length === 1);
+    if (field.anyOf) assert(field.anyOf.some(option => option.const === value));
+  };
+  for (const [key, value] of Object.entries(content)) {
+    assert(Boolean(schema.properties[key]));
+    validateValue(schema.properties[key], value);
+  }
+}
 let sessionId = process.env.FAKE_ACP_SESSION ?? 'acp-session-1';
 let pendingPrompt = null; // { id, cancelled }
 let backgroundWork; // the timer of work the agent started on its own
@@ -166,6 +192,14 @@ rl.on('line', (line) => {
     const input = awaitingInput.get(msg.id);
     if (input) {
       awaitingInput.delete(msg.id);
+      if (input.schema && msg.result?.action === 'accept') {
+        try { validateFormContent(input.schema, msg.result.content); }
+        catch (error) {
+          out({ jsonrpc: '2.0', id: input.prompt, error: { code: -32602, message: error.message } });
+          pendingPrompt = null;
+          return;
+        }
+      }
       if (input.kind === 'plan' && msg.result?.outcome?.outcome === 'selected') {
         const modes = { 'exit-plan-default': 'default', 'exit-plan-auto': 'auto', 'exit-plan-accept-edits': 'acceptEdits', 'exit-plan-bypass': 'bypassPermissions' };
         currentMode = modes[msg.result.outcome.optionId];
@@ -358,10 +392,10 @@ rl.on('line', (line) => {
       const blocks = msg.params.prompt;
       let text = blocks.filter((p) => p.type === 'text').map((p) => p.text).join('');
       // Fixture commands belong to the current ask, not the interrupted request or fork context envelopes.
-      if (text.includes('[Loochat interrupted-turn context]\n')) text = text.split('\nCurrent user message:\n').at(-1);
+      if (text.includes('[LoopX interrupted-turn context]\n') || text.includes('[Loochat interrupted-turn context]\n')) text = text.split('\nCurrent user message:\n').at(-1);
       const askBody = text
-        .replace(/<loochat-fork-anchor>[\s\S]*?<\/loochat-fork-anchor>/g, '')
-        .replace(/<loochat-forks>[\s\S]*?<\/loochat-forks>/g, '');
+        .replace(/<loopx-context kind="(?:fork-anchor|forks)">[\s\S]*?<\/loopx-context>/g, '')
+        .replace(/<loochat-(?:fork-anchor|forks)>[\s\S]*?<\/loochat-(?:fork-anchor|forks)>/g, '');
       const lifecycle = text.match(/approval lifecycle (after-cancel|error|end|exit)/)?.[1];
       if (lifecycle) {
         if (lifecycle === 'after-cancel') {
@@ -438,18 +472,32 @@ rl.on('line', (line) => {
         if (planCommand === 'plan-approval') {
           const options = ['exit-plan-default', 'exit-plan-accept-edits', 'exit-plan-bypass'].map(optionId => ({ optionId, name: optionId, kind: 'allow_once' }));
           out({ jsonrpc: '2.0', id, method: 'session/request_permission', params: { sessionId, options, toolCall: { toolCallId: callId('plan'), title: 'ExitPlanMode', rawInput: { plan: '## 实施计划\n\n1. 阅读代码\n2. 完成验证' } } } });
-        } else out({ jsonrpc: '2.0', id, method: 'elicitation/create', params: { sessionId, mode: 'form', toolCallId: 'ask', message: '优先支持哪一端？', requestedSchema: { type: 'object', properties: { question_0: { type: 'string', oneOf: [{ const: '桌面和手机', title: '桌面和手机' }, { const: '先做桌面', title: '先做桌面' }] }, question_0_custom: { type: 'string', title: '补充回答' } } } } });
+        } else out({ jsonrpc: '2.0', id, method: 'elicitation/create', params: { sessionId, mode: 'form', toolCallId: 'ask', message: '优先支持哪一端？', requestedSchema: { type: 'object', properties: { question_0: { type: 'string', oneOf: [{ const: '桌面和手机', title: '桌面和手机' }, { const: '先做桌面', title: '先做桌面' }] }, question_0_custom: { type: 'string', title: 'Other', description: 'Type your own...' } } } } });
         return;
       }
-      if (planCommand === 'plan-question-steps') {
+      if (planCommand === 'plan-question-steps' || planCommand === 'form-steps') {
         pendingPrompt = msg;
         const id = nextAgentRequestId++;
         awaitingInput.set(id, { prompt: msg.id, kind: 'question' });
         out({ jsonrpc: '2.0', id, method: 'elicitation/create', params: { sessionId, mode: 'form', toolCallId: 'ask', message: '分步表单', requestedSchema: { type: 'object', properties: {
           question_0: { type: 'string', description: '先做哪一端', oneOf: [{ const: '桌面和手机', title: '桌面和手机' }, { const: '先做桌面', title: '先做桌面' }] },
-          question_0_custom: { type: 'string', title: '补充说明' },
+          question_0_custom: { type: 'string', title: 'Other', description: 'Type your own...' },
           question_1: { type: 'string', description: '要不要截图', oneOf: [{ const: '需要截图', title: '需要截图' }, { const: '不用截图', title: '不用截图' }] },
+          question_1_custom: { type: 'string', title: 'Other', description: 'Type your own...' },
         } } } });
+        return;
+      }
+      if (planCommand === 'form-multiple') {
+        pendingPrompt = msg;
+        const id = nextAgentRequestId++;
+        awaitingInput.set(id, { prompt: msg.id, kind: 'question' });
+        out({ jsonrpc: '2.0', id, method: 'elicitation/create', params: { sessionId, mode: 'form', toolCallId: 'ask', message: '选择验证项目', requestedSchema: {
+          type: 'object', properties: {
+            checks: { type: 'array', description: '需要哪些验证', items: { type: 'string', anyOf: [{ const: 'unit', title: '单元测试' }, { const: 'build', title: '构建' }] } },
+            checks_custom: { type: 'string', title: '自定义验证' },
+            notes: { type: 'string', title: '独立备注' },
+          },
+        } } });
         return;
       }
       if (process.env.FAKE_LIVE_USAGE && text.includes('live usage')) {
@@ -495,7 +543,7 @@ rl.on('line', (line) => {
       // With the board's consent a turn is asked for a `[进度]` line; "report 待验收 …" writes one.
       const progress = /^report (进行中|待验收|需要你)\s*(.*)/.exec(text.split('\n')[0]);
       if (progress) {
-        const asked = text.includes('<loochat-progress>');
+        const asked = text.includes('<loopx-context kind="progress">') || text.includes('<loochat-progress>');
         update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: asked ? `已处理。\n\n[进度] ${progress[1]}：${progress[2]}` : '已处理。' } });
         out({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
         return;
@@ -514,7 +562,7 @@ rl.on('line', (line) => {
         return;
       }
       if (text.split('\n')[0] === 'borrow-image') {
-        const cli = (...args) => JSON.parse(execFileSync(process.execPath, [join(process.env.LOOCHAT_BIN_DIR, 'loochat'), ...args], {
+        const cli = (...args) => JSON.parse(execFileSync(process.execPath, [join(process.env.LOOPX_WORKBENCH_BIN_DIR ?? process.env.LOOCHAT_BIN_DIR, 'loopx-context'), ...args], {
           input: JSON.stringify({ prompt: 'a paper fox' }), encoding: 'utf8',
         }));
         const tool = cli('tools', 'search', '生图')[0];
@@ -523,12 +571,12 @@ rl.on('line', (line) => {
         update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: JSON.stringify(result) } });
         out({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } }); return;
       }
-      const mainDispatchMatch = /(?:^|\n)model-dispatch\s+([^\s]+)\s+([^|]+)\|([^\n]+)/.exec(text.replace(/<loochat-loopx>[\s\S]*?<\/loochat-loopx>\s*/g, ''));
+      const mainDispatchMatch = /(?:^|\n)model-dispatch\s+([^\s]+)\s+([^|]+)\|([^\n]+)/.exec(text.replace(/<loopx-context kind="loop">[\s\S]*?<\/loopx-context>\s*|<loochat-loopx>[\s\S]*?<\/loochat-loopx>\s*/g, ''));
       if (mainDispatchMatch) {
         const [, targetAgent, rawTitle, rawObjective] = mainDispatchMatch;
-        const binDir = process.env.LOOCHAT_BIN_DIR;
+        const binDir = process.env.LOOPX_WORKBENCH_BIN_DIR ?? process.env.LOOCHAT_BIN_DIR;
         const cliArgs = [
-          join(binDir || '', 'loochat'),
+          join(binDir || '', 'loopx-context'),
           'main-dispatch',
           '--agent', targetAgent.trim(),
           '--title', rawTitle.trim(),
@@ -611,7 +659,7 @@ rl.on('line', (line) => {
       if (!dsh || !text.includes('approve')) update({ sessionUpdate: 'tool_call_update', toolCallId: callId('t1'), status: 'completed', rawOutput: 'a.txt' });
       let visibleReplyText = text;
       if (process.env.FAKE_ACP_VISIBLE_ECHO === '1') {
-        const stripped = text.replace(/<loochat-loopx>[\s\S]*?<\/loochat-loopx>\s*/g, '').split(/\n\n<loochat-/)[0].trim();
+        const stripped = text.replace(/<loopx-context kind="loop">[\s\S]*?<\/loopx-context>\s*|<loochat-loopx>[\s\S]*?<\/loochat-loopx>\s*/g, '').split(/\n\n<(?:loopx-context|loochat-)/)[0].trim();
         const delegatedObjective = stripped.includes('Acceptance criteria (done_when)') || stripped.includes('<steward_report') || stripped.startsWith('[Read-only task]')
           ? /(?:^|\n)Task:\s*[^\n]+\n([^\n]+)/.exec(stripped)?.[1]?.trim()
           : null;

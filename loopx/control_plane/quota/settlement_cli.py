@@ -8,7 +8,11 @@ from collections.abc import Mapping
 from pathlib import Path
 
 from ..agents.agent_scope_frontier import AgentScopeFrontierAction
-from ..scheduler.execution_context import SchedulerExecutionContextResolution
+from ..scheduler.execution_context import (
+    SchedulerExecutionContextResolution,
+    SchedulerRuntimeProfile,
+    scheduler_runtime_profile_for_execution_context,
+)
 from ..todos.contract import (
     normalize_todo_id,
     normalize_todo_replan_obligation_id,
@@ -22,8 +26,13 @@ from ..work_items.autonomous_replan_obligation import (
 from .effect_program import SettlementIdentity
 from .effective_action import EffectiveAction
 from .error_codes import HeartbeatReceiptIdentityConflictError
-from .execution_preparation import quota_prepared_lease_receipt_fields
+from .execution_preparation import (
+    native_preparation_workspace,
+    native_workspace_digest,
+    quota_prepared_lease_receipt_fields,
+)
 from .heartbeat_receipt import (
+    heartbeat_admission_next_action_details,
     heartbeat_admission_resume_details,
     heartbeat_receipt_view,
     requalify_bound_heartbeat_receipt,
@@ -447,6 +456,87 @@ def _cli_rollout_details(
     return details
 
 
+def _replan_review_rollout_details(
+    payload: Mapping[str, object],
+    args: argparse.Namespace,
+    semantic_replan_obligation_id: str | None,
+) -> dict[str, object]:
+    obligation = payload.get("autonomous_replan_obligation")
+    if (
+        not semantic_replan_obligation_id
+        or not isinstance(obligation, Mapping)
+        or obligation.get("obligation_id") != semantic_replan_obligation_id
+    ):
+        return {}
+    from ...rollout_event_log import _safe_details
+    from ..work_items.replan_semantics_codec import project_replan_semantics
+
+    source = project_replan_semantics({
+        "operation": "receipt_review_source",
+        "agent_id": getattr(args, "agent_id", None),
+        "obligation": {key: value for key, value in obligation.items() if key != "replan_context"},
+    })
+    review = source["review_source"] if isinstance(source, Mapping) else None
+    if not isinstance(review, Mapping):
+        return {}
+    # Retain a short public stop clause verbatim.  A longer clause can
+    # still preserve its semantic identity through a digest, but only
+    # when the public metadata serializer accepts the entire source
+    # without private markers or whitespace normalization.  Unsafe or
+    # otherwise lossy sources keep legacy strict recovery.
+    try:
+        safe = _safe_details({
+            "semantic_replan_review_kind": review["kind"],
+            "semantic_replan_review_stop_condition": review["stop_condition"],
+            **({"semantic_replan_review_frontier_revision": review["frontier_revision"]}
+               if "frontier_revision" in review else {}),
+            **({"semantic_replan_review_trigger_checkpoints": review["trigger_checkpoints"]}
+               if "trigger_checkpoints" in review else {}),
+        })
+    except ValueError:
+        safe = {}
+    stop_condition = review.get("stop_condition")
+    frontier_revision = review.get("frontier_revision")
+    checkpoints = review.get("trigger_checkpoints")
+    companions_preserved = (
+        safe.get("semantic_replan_review_frontier_revision") == frontier_revision
+        and safe.get("semantic_replan_review_trigger_checkpoints") == checkpoints
+    )
+    if companions_preserved and safe.get("semantic_replan_review_stop_condition") == stop_condition:
+        return dict(safe)
+    if not (
+        companions_preserved
+        and safe.get("semantic_replan_review_kind") == review.get("kind")
+        and isinstance(stop_condition, str)
+        and len(stop_condition) > 240
+        and " ".join(stop_condition.split()) == stop_condition
+    ):
+        return {}
+    stop_details: dict[str, object] = {
+        "semantic_replan_review_kind": safe["semantic_replan_review_kind"],
+        # Older readers require the scalar stop field.  Keep them
+        # fail-closed on this path while a current reader verifies
+        # the full clause through its digest (and known contract,
+        # when available).
+        "semantic_replan_review_stop_condition": (
+            AUTONOMOUS_REPLAN_DIGEST_COMPATIBILITY_STOP_CONDITION
+        ),
+        "semantic_replan_review_stop_condition_sha256": hashlib.sha256(
+            stop_condition.encode("utf-8")
+        ).hexdigest(),
+        **({"semantic_replan_review_frontier_revision":
+            safe["semantic_replan_review_frontier_revision"]}
+           if "semantic_replan_review_frontier_revision" in safe else {}),
+    }
+    if stop_condition == AUTONOMOUS_REPLAN_DEFAULT_STOP_CONDITION:
+        stop_details["semantic_replan_review_stop_contract_id"] = (
+            AUTONOMOUS_REPLAN_DEFAULT_STOP_CONTRACT_ID
+        )
+    if isinstance(checkpoints, str):
+        stop_details["semantic_replan_review_trigger_checkpoints"] = checkpoints
+    return stop_details
+
+
 def quota_rollout_details(
     payload: Mapping[str, object],
     args: argparse.Namespace,
@@ -537,6 +627,9 @@ def quota_rollout_details(
     }
     if closeout_required:
         details.update(heartbeat_admission_resume_details(todo_id=todo_id, selected_todo=selected_todo))
+        details.update(heartbeat_admission_next_action_details(
+            todo_id=todo_id, agent_id=getattr(args, "agent_id", None), lane=payload.get("agent_lane_next_action"),
+        ))
     recovery = payload.get("unsettled_host_turn_recovery")
     if (
         not getattr(args, "scheduler_observation", False)
@@ -547,53 +640,9 @@ def quota_rollout_details(
         if isinstance(checkpoint, Mapping):
             details.update(checkpoint)
     replan_packet = payload.get("replan_action_packet")
-    obligation = payload.get("autonomous_replan_obligation")
-    if semantic_replan_obligation_id and isinstance(obligation, Mapping) and obligation.get("obligation_id") == semantic_replan_obligation_id:
-        from ...rollout_event_log import _safe_details
-        from ..work_items.replan_semantics_codec import project_replan_semantics
-
-        source = project_replan_semantics({"operation": "receipt_review_source",
-            "agent_id": getattr(args, "agent_id", None),
-            "obligation": {key: value for key, value in obligation.items() if key != "replan_context"}})
-        review = source["review_source"]
-        if isinstance(review, Mapping):
-            # Retain a short public stop clause verbatim.  A longer clause can
-            # still preserve its semantic identity through a digest, but only
-            # when the public metadata serializer accepts the entire source
-            # without private markers or whitespace normalization.  Unsafe or
-            # otherwise lossy sources keep legacy strict recovery.
-            try:
-                safe = _safe_details({"semantic_replan_review_kind": review["kind"],
-                    "semantic_replan_review_stop_condition": review["stop_condition"]})
-            except ValueError:
-                safe = {}
-            stop_condition = review.get("stop_condition")
-            if safe.get("semantic_replan_review_stop_condition") == stop_condition:
-                details.update(safe)
-            elif (
-                safe.get("semantic_replan_review_kind") == review.get("kind")
-                and isinstance(stop_condition, str)
-                and len(stop_condition) > 240
-                and " ".join(stop_condition.split()) == stop_condition
-            ):
-                stop_details = {
-                    "semantic_replan_review_kind": safe["semantic_replan_review_kind"],
-                    # Older readers require the scalar stop field.  Keep them
-                    # fail-closed on this path while a current reader verifies
-                    # the full clause through its digest (and known contract,
-                    # when available).
-                    "semantic_replan_review_stop_condition": (
-                        AUTONOMOUS_REPLAN_DIGEST_COMPATIBILITY_STOP_CONDITION
-                    ),
-                    "semantic_replan_review_stop_condition_sha256": hashlib.sha256(
-                        stop_condition.encode("utf-8")
-                    ).hexdigest(),
-                }
-                if stop_condition == AUTONOMOUS_REPLAN_DEFAULT_STOP_CONDITION:
-                    stop_details["semantic_replan_review_stop_contract_id"] = (
-                        AUTONOMOUS_REPLAN_DEFAULT_STOP_CONTRACT_ID
-                    )
-                details.update(stop_details)
+    details.update(
+        _replan_review_rollout_details(payload, args, semantic_replan_obligation_id)
+    )
     receipt = payload.get("heartbeat_receipt")
     capability_guard = (
         replan_packet.get("capability_guard")
@@ -648,8 +697,22 @@ def quota_rollout_details(
         )
     if workspace_causality:
         details.update(delivery_workspace_causality_event_fields(workspace_causality))
+    preparation = agent_channel.get("execution_preparation")
+    if (
+        todo_id
+        and (closeout_required or (isinstance(preparation, Mapping) and preparation.get("state") == "claim_required"))
+        and scheduler_runtime_profile_for_execution_context(scheduler_execution_context) in {
+            SchedulerRuntimeProfile.CODEX_APP_HEARTBEAT,
+            SchedulerRuntimeProfile.CODEX_APP_SSH_VISIBLE,
+            SchedulerRuntimeProfile.ANTIGRAVITY_APP,
+        }
+    ):
+        try:
+            details["admitted_directory_sha256"] = native_workspace_digest(native_preparation_workspace(Path.cwd()))
+        except (OSError, ValueError):
+            pass  # No exact-directory proof can be published for this admission.
     details.update(quota_prepared_lease_receipt_fields(
-        agent_channel.get("execution_preparation"),
+        preparation,
         todo_id=todo_id,
         selected_todo_id=details["selected_todo_id"],
         agent_id=getattr(args, "agent_id", None),

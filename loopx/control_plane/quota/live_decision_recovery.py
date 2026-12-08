@@ -22,7 +22,6 @@ from .live_decision_contracts import (
     HostObservationResolver,
     LoadAppSchedulerStateFn,
     ReadHeartbeatSettlementFn,
-    as_json_map,
 )
 from .live_decision_replan import (
     _original_replan_settlement_required,
@@ -207,13 +206,8 @@ def apply_live_decision_post_hooks_recovery(
                 if receipt_bound_monitor_phase
                 else None
             ),
-            settlement_progress=as_json_map(settlement_readback.progress)
-            if settlement_readback
-            else None,
+            readback=settlement_readback,
             replay_phase=receipt_bound_replay_phase,
-            heartbeat_receipt=settlement_readback.heartbeat_receipt
-            if settlement_readback
-            else None,
         )
     if wait_before_bound_closeout and check_prior and not (prior_recovered or wait_recovered):
         recover_prior(None)
@@ -370,9 +364,8 @@ def run_remote_authority_wait_preflight(
                 monitor_phase=(
                     readback.monitor_phase.value if readback.monitor_phase else None
                 ),
-                settlement_progress=as_json_map(readback.progress),
+                readback=readback,
                 replay_phase=readback.replay_phase,
-                heartbeat_receipt=readback.heartbeat_receipt,
             ):
                 return payload, payload, scope_matches, settled
         if apply_recovery_fn(

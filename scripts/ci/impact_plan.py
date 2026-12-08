@@ -21,9 +21,21 @@ OUTPUTS = (
     "presentation_tests",
 )
 CHANGE_KINDS = ("docs", "presentation", "backend", "mixed", "full")
-PRESENTATION_ROOTS = ("apps/presentation/dashboard/src/", "apps/presentation/dashboard/public/", "loopx/web/chat/")
+PRESENTATION_ROOTS = (
+    "apps/presentation/dashboard/src/",
+    "apps/presentation/dashboard/public/",
+    "deprecated/dashboard/src/",
+    "deprecated/dashboard/public/",
+    "loopx/web/chat/",
+)
 PRESENTATION_SUFFIXES = {".ts", ".tsx", ".js", ".mjs", ".css", ".html", ".svg", ".png", ".jpg", ".jpeg", ".webp", ".ico", ".woff", ".woff2"}
-FRONTEND_ROOTS = ("apps/presentation/", "loopx/web/chat/", "loopx/presentation/", "examples/personal-workspace-browser/")
+FRONTEND_ROOTS = (
+    "apps/presentation/",
+    "deprecated/dashboard/",
+    "loopx/web/chat/",
+    "loopx/presentation/",
+    "examples/personal-workspace-browser/",
+)
 FRONTEND_SCRIPTS = ("scripts/chat_bundle.py", "scripts/chat_bundle_launcher.mjs", "scripts/verify_installed_chat.py")
 FULL_EXACT_PATHS = {
     "pyproject.toml",
@@ -36,7 +48,12 @@ FULL_EXACT_PATHS = {
     "sonar-project.properties",
     "apps/presentation/dashboard/package.json",
     "apps/presentation/dashboard/package-lock.json",
+    "apps/presentation/dashboard/repo-root-anchor.mjs",
     "apps/presentation/dashboard/vite.config.ts",
+    "deprecated/dashboard/package.json",
+    "deprecated/dashboard/package-lock.json",
+    "deprecated/dashboard/repo-root-anchor.mjs",
+    "deprecated/dashboard/vite.config.ts",
 }
 FULL_PREFIXES = (
     "scripts/ci/",
@@ -45,7 +62,7 @@ FULL_PREFIXES = (
     "packages/loopx-core/",
     "tests/requirements-",
 )
-FULL_MANIFEST_PREFIXES = ("packages/", "apps/", "examples/")
+FULL_MANIFEST_PREFIXES = ("packages/", "apps/", "deprecated/", "examples/")
 FULL_MANIFEST_NAMES = {
     "pyproject.toml",
     "setup.py",
@@ -203,25 +220,38 @@ def declared_python_shards(checkout_sha: str) -> int:
     return len(shards)
 
 
-def plan(base: str, head: str, *, pull_request: bool = True, force_full: bool = False) -> dict:
+def plan(
+    base: str, head: str, *, pull_request: bool = True, force_full: bool = False,
+    tested_merge: str | None = None,
+) -> dict:
     base_sha, head_sha = revision(base), revision(head)
-    merge_base = git("merge-base", base_sha, head_sha).decode().strip()
-    changes = diff_changes(merge_base, head_sha)
+    checkout_sha = revision("HEAD")
+    policy_base, compared_head = base_sha, head_sha
+    if tested_merge is not None:
+        if not pull_request or revision(tested_merge) != checkout_sha:
+            raise ValueError("the tested PR merge must be the current checkout")
+        parents = git("show", "-s", "--format=%P", checkout_sha).decode().split()
+        if len(parents) != 2 or parents[1] != head_sha:
+            raise ValueError("the tested PR merge must have the exact source head as its second parent")
+        policy_base, compared_head = parents[0], checkout_sha
+        if git("merge-base", base_sha, policy_base).decode().strip() != base_sha:
+            raise ValueError("the tested PR base does not descend from the event base")
+    merge_base = git("merge-base", policy_base, compared_head).decode().strip()
+    changes = diff_changes(merge_base, compared_head)
     kind, reason = candidate(changes, pull_request=pull_request)
     presentation = kind in {"presentation", "mixed"}
     policy_change = any(item.path.startswith("scripts/ci/") or item.path == POLICY_PATHS[-1] for item in changes)
     if kind != "full":
         for item in changes:
-            for sha in (merge_base, head_sha):
+            for sha in (merge_base, compared_head):
                 mode = git("ls-tree", "--format=%(objectmode)", sha, "--", item.path).decode().strip()
                 if mode and mode not in {"100644", "100755"}:
                     kind, reason = "full", "symlinks and nonregular Git objects cannot grant an exemption"
     if force_full:
         kind, reason = "full", "explicit force-full override"
-    elif kind in {"presentation", "backend", "mixed"} and not trusted_policy(base_sha, head_sha):
+    elif kind in {"presentation", "backend", "mixed"} and not trusted_policy(policy_base, compared_head):
         kind, reason = "full", "CI exemption policy is not already trusted on the target branch"
     flags = job_flags(kind, presentation=presentation or policy_change)
-    checkout_sha = revision("HEAD")
     coverage_scope = (
         "full Python suite"
         if flags["python_tests"]

@@ -17,7 +17,10 @@ from runpy import run_path
 REPOSITORY = Path(__file__).resolve().parents[2]
 # These are distribution exclusions, not an authority or activation policy.
 EXCLUDED_TREES = ("loopx/web/", "loopx/canary/")
+CORE_METER_WORKER = Path("loopx/control_plane/measure-worker.cjs")
+CORE_METER_ASSETS = Path("loopx/control_plane/meter_assets")
 META_SOURCE_PACKAGE = "loopx-meta"
+CLI_COMPAT_DISTRIBUTION = "loopx-cli-compat"
 WORKSPACE_DISTRIBUTION = "loopx-workspace"
 WORKSPACE_MODULES = {
     "loopx/chat.py",
@@ -175,7 +178,11 @@ def prepare_core_source(output: Path, *, repository: Path = REPOSITORY) -> Path:
     repository = repository.resolve()
     sources = _tracked_loopx_sources(repository)
     optional = set().union(*_optional_capability_sources(sources).values())
-    sources = [path for path in sources if path.suffix in SOURCE_SUFFIXES
+    sources = [path for path in sources if (
+                   path.suffix in SOURCE_SUFFIXES
+                   or path == CORE_METER_WORKER
+                   or path.is_relative_to(CORE_METER_ASSETS)
+               )
                and path not in optional
                and path.as_posix() != "loopx/cli.py"
                and not _workspace_source(path)
@@ -190,6 +197,13 @@ def prepare_core_source(output: Path, *, repository: Path = REPOSITORY) -> Path:
     }
     skill_sources = {Path(filename) for files in skill_data_files.values() for filename in files}
     output = _stage_source(output, repository, "loopx-core", sorted(set(sources) | skill_sources))
+    # Core starts the same OAR host as the ordinary distribution. Keep staging
+    # cheap; the shared build-time helper prepares or verifies its locked bundle.
+    shutil.copyfile(repository / "packages/loopx-core/setup.py", output / "setup.py")
+    for name in ("package.json", "package-lock.json"):
+        shutil.copyfile(repository / name, output / name)
+    with (output / "MANIFEST.in").open("a", encoding="utf-8") as manifest:
+        manifest.write("include package.json package-lock.json\n")
     # The normal release and Core deliver the same declared host skill data.
     with (output / "pyproject.toml").open("a", encoding="utf-8") as project:
         project.write("\n[tool.setuptools.data-files]\n")
@@ -227,6 +241,10 @@ def _stage_source(output: Path, repository: Path, distribution: str, sources: li
         manifest = "include VERSION requires-release.txt\n"
     elif distribution == WORKSPACE_DISTRIBUTION:
         manifest += "graft loopx/web/chat\n"
+    elif distribution == "loopx-core":
+        manifest += f"include {CORE_METER_WORKER.as_posix()}\ngraft {CORE_METER_ASSETS.as_posix()}\n"
+    elif distribution == CLI_COMPAT_DISTRIBUTION:
+        manifest += "include VERSION requires-release.txt\n"
     (output / "MANIFEST.in").write_text(manifest, encoding="utf-8")
     return output
 
@@ -278,16 +296,35 @@ def prepare_research_source(output: Path, *, repository: Path = REPOSITORY) -> P
     return prepare_capability_source(output, RESEARCH_DISTRIBUTION, repository=repository)
 
 
-def prepare_meta_source(output: Path, *, repository: Path = REPOSITORY) -> Path:
-    repository = repository.resolve()
+SPLIT_RUNTIME_DISTRIBUTIONS = ("loopx-core", WORKSPACE_DISTRIBUTION, *sorted(CAPABILITY_ENTRY_MODULES))
+
+
+def _pin_release_dependencies(output: Path, repository: Path, distributions: tuple[str, ...]) -> None:
     version = run_path(str(repository / "loopx/__init__.py"))["__version__"]
-    output = _stage_source(output, repository, META_SOURCE_PACKAGE, [])
-    companions = ("loopx-core", WORKSPACE_DISTRIBUTION, *sorted(CAPABILITY_ENTRY_MODULES))
     (output / "VERSION").write_text(f"{version}\n", encoding="utf-8")
     (output / "requires-release.txt").write_text(
-        "".join(f"{distribution}=={version}\n" for distribution in companions),
+        "".join(f"{distribution}=={version}\n" for distribution in distributions),
         encoding="utf-8",
     )
+
+
+def prepare_cli_compat_source(output: Path, *, repository: Path = REPOSITORY) -> Path:
+    repository = repository.resolve()
+    sources = sorted(
+        path for path in _tracked_loopx_sources(repository)
+        if path == Path("loopx/cli.py") or (path.is_relative_to("loopx/canary") and path.suffix in SOURCE_SUFFIXES)
+    )
+    if not {Path("loopx/cli.py"), Path("loopx/canary/__init__.py")} <= set(sources):
+        raise ValueError("the complete LoopX CLI source is required")
+    output = _stage_source(output, repository, CLI_COMPAT_DISTRIBUTION, sources)
+    _pin_release_dependencies(output, repository, SPLIT_RUNTIME_DISTRIBUTIONS)
+    return output
+
+
+def prepare_meta_source(output: Path, *, repository: Path = REPOSITORY) -> Path:
+    repository = repository.resolve()
+    output = _stage_source(output, repository, META_SOURCE_PACKAGE, [])
+    _pin_release_dependencies(output, repository, (*SPLIT_RUNTIME_DISTRIBUTIONS, CLI_COMPAT_DISTRIBUTION))
     return output
 
 
@@ -296,7 +333,7 @@ def main() -> int:
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument(
         "--distribution",
-        choices=["loopx", "loopx-core", WORKSPACE_DISTRIBUTION, *CAPABILITY_ENTRY_MODULES],
+        choices=["loopx", *SPLIT_RUNTIME_DISTRIBUTIONS, CLI_COMPAT_DISTRIBUTION],
         default="loopx-core",
     )
     args = parser.parse_args()
@@ -306,6 +343,8 @@ def main() -> int:
         output = prepare_core_source(args.output)
     elif args.distribution == WORKSPACE_DISTRIBUTION:
         output = prepare_workspace_source(args.output)
+    elif args.distribution == CLI_COMPAT_DISTRIBUTION:
+        output = prepare_cli_compat_source(args.output)
     else:
         output = prepare_capability_source(args.output, args.distribution)
     print(output)

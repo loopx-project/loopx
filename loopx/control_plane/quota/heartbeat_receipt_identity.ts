@@ -236,11 +236,11 @@ export function projectHeartbeatReceiptSelection(value: unknown): JsonObject {
 }
 
 /**
- * The first bound receipt for one Turn, used only as the admission clock.
+ * The first bound receipt for one Turn, used for immutable admission facts.
  *
  * `selectEffectiveHeartbeatReceipt` still returns the latest bound receipt so
  * review and work content stay current. A later same-Turn upgrade must not
- * move the historical-ACK admission time or log position. Callers pass the
+ * move the historical-ACK admission time, log position, or Inbox directory. Callers pass the
  * GoalRef-filtered receipt list; this reduction does not widen that scope.
  * Conflicting bindings fail closed, the same way the effective reduction does.
  */
@@ -553,7 +553,7 @@ export function heartbeatWorkRequalification(
   // The first positive work admission owns these facts. A repair-only
   // receipt's earlier selection cannot describe the newly admitted work.
   for (const field of ["ok", "should_run", "must_attempt_work", "delivery_allowed", "quiet_noop_allowed",
-    "interaction_mode", "admission_resume_when", "admission_resume_ready"]) {
+    "interaction_mode", "admission_resume_when", "admission_resume_ready", "admission_next_action_basis"]) {
     if (currentDetails[field] !== undefined) qualified[field] = currentDetails[field]!;
     else delete qualified[field];
   }

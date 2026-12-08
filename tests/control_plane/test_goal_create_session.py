@@ -357,9 +357,10 @@ def test_created_session_adopts_original_task_only_with_independent_owner_check(
         "work_evidence": ["report.txt"], "validation_evidence": ["The independent checker reads both original sections"]}
     binary = Path(controller.codex_bin)
     source = binary.read_text().replace('"message": "Runtime response."', '"message": ' + repr(json.dumps(candidate)))
-    artifact_content = expected if checks != "failed" else "Introduction\n"
-    source = source.replace('        turn_count += 1',
-        f'        open({str(artifact)!r}, "w").write({artifact_content!r})\n        turn_count += 1')
+    if checks != "missing":
+        artifact_content = expected if checks == "valid" else "Introduction\n"
+        source = source.replace('        turn_count += 1',
+            f'        open({str(artifact)!r}, "w").write({artifact_content!r})\n        turn_count += 1')
     binary.write_text(source)
     controller.adapters.pop(sid).close_session()
     before = capture.read_bytes()
@@ -374,7 +375,12 @@ def test_created_session_adopts_original_task_only_with_independent_owner_check(
     authority = read_canonical_todos_if_promoted(runtime_root=runtime, goal_id="report", include_leases=True)
     assert next(row for row in authority["todos"] if row["todo_id"] == todo)["status"] == ("done" if checks == "valid" else "open")
     calls = [json.loads(line) for line in capture.read_bytes()[len(before):].splitlines()]
-    assert sum(row["method"] == "turn/start" for row in calls) == (0 if checks == "missing" else 1)
+    native_calls = [row["params"] for row in calls if row["method"] == "turn/start"]
+    assert len(native_calls) == 1 and result["effects"]["host_invoked"] is True
+    if checks == "missing":
+        assert native_calls[0]["sandboxPolicy"] == {"type": "readOnly", "networkAccess": False}
+        assert "runtimeWorkspaceRoots" not in native_calls[0]
+        assert result["result_kind"] == "wait" and not artifact.exists()
     assert not [row for row in calls if row["method"] == "thread/start"]
     assert controller.store.messages(sid)[:len(history)] == history
     assert controller.store.load_session(sid)["upstream_thread_id"] == original["upstream_thread_id"]

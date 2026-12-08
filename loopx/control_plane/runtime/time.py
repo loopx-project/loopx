@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 from math import isfinite
 import re
 import time
@@ -8,9 +9,9 @@ from typing import Any
 
 
 _MIN_TIMESTAMP = datetime.min.replace(tzinfo=timezone.utc)
+_ISO_DATE = r"\d{4}-W\d{2}(?:-[1-7])?|\d{4}W\d{2}[1-7]?|\d{4}-\d{2}-\d{2}|\d{8}"
 _ISO_DATE_WITH_SEPARATOR = re.compile(
-    r"^(?P<date>\d{4}-W\d{2}(?:-[1-7])?|\d{4}W\d{2}[1-7]?|"
-    r"\d{4}-\d{2}-\d{2}|\d{8})(?P<separator>[^Zz])(?P<clock>.+)$"
+    rf"^(?P<date>{_ISO_DATE})(?P<separator>[\s\S])(?P<clock>.*)$"
 )
 _ISO_CLOCK = re.compile(r"^(\d{2})(?:(:?)(\d{2})(?:\2(\d{2}))?)?([.,]\d+)?$")
 
@@ -27,15 +28,24 @@ def _stable_iso_timestamp_text(text: str) -> str | None:
     match = _ISO_DATE_WITH_SEPARATOR.fullmatch(text)
     if match is None:
         return text
+    if match.group("separator") in ("Z", "z"):
+        return None
 
     clock = match.group("clock")
+    if not clock:
+        return text
     zone_suffix = ""
     if clock.endswith(("Z", "z")):
-        clock, zone_suffix = clock[:-1], clock[-1:]
+        clock, zone_suffix = clock[:-1], "+00:00"
     else:
         zone_index = next((i for i, char in enumerate(clock) if i and char in "+-"), None)
         if zone_index is not None:
             clock, zone_suffix = clock[:zone_index], clock[zone_index:]
+    if "Z" in clock or "z" in clock:
+        # A zone designator stranded inside the clock means the input carried
+        # more than one zone marker. Version-specific readers may still rescue
+        # it, so reject during normalization before the lenient downstream.
+        return None
 
     def normalize_component(component: str, *, local: bool) -> str | None:
         parsed = _ISO_CLOCK.fullmatch(component)
@@ -67,24 +77,53 @@ def _stable_iso_timestamp_text(text: str) -> str | None:
     )
 
 
+def _try_parse_fast_utc_timestamp(text: str) -> datetime | None:
+    # Fast path the overwhelmingly common UTC ISO form without regex overhead,
+    # keeping hour 24 and non-ASCII/extended forms on the full normalizer.
+    length = len(text)
+    if (
+        length < 20
+        or text[4] != "-"
+        or text[7] != "-"
+        or text[10] != "T"
+        or text[13] != ":"
+        or text[16] != ":"
+        or (text[-1] != "Z" and text[-1] != "z")
+        or text[11:13] == "24"
+    ):
+        return None
+    if length == 20 or (text[19] == "." and text[20:-1].isdigit()):
+        try:
+            return datetime.fromisoformat(text[:-1]).replace(tzinfo=timezone.utc)
+        except (ValueError, OverflowError):
+            return None
+    return None
+
+
+@lru_cache(maxsize=32768)
+def _parse_timestamp_text(text: str) -> datetime | None:
+    fast = _try_parse_fast_utc_timestamp(text)
+    if fast is not None:
+        return fast
+    stable_text = _stable_iso_timestamp_text(text)
+    if stable_text is None:
+        return None
+    try:
+        parsed = datetime.fromisoformat(stable_text)
+        if parsed.tzinfo is None:
+            return parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(timezone.utc)
+    except (ValueError, OverflowError):
+        return None
+
+
 def parse_timestamp(value: Any) -> datetime | None:
     if not value:
         return None
     text = str(value).strip()
     if not text:
         return None
-    stable_text = _stable_iso_timestamp_text(text)
-    if stable_text is None:
-        return None
-    try:
-        parsed = datetime.fromisoformat(
-            stable_text.replace("Z", "+00:00").replace("z", "+00:00")
-        )
-        if parsed.tzinfo is None:
-            return parsed.replace(tzinfo=timezone.utc)
-        return parsed.astimezone(timezone.utc)
-    except (ValueError, OverflowError):
-        return None
+    return _parse_timestamp_text(text)
 
 
 def timestamp_age_at_least(value: object, duration_seconds: int, *, now: float | None) -> bool:

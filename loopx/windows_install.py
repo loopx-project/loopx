@@ -12,6 +12,7 @@ import tempfile
 from typing import Any, Sequence
 
 from .file_lock import exclusive_file_lock
+from .hosts.oar_distribution import stage_installed_oar
 from .control_plane.runtime.file_paths import windows_extended_path
 from .release_manifest import write_release_manifest
 from .skill_install_readback import (
@@ -90,9 +91,22 @@ def _ensure_chat_bundle(
 def _copy_release(source_root: Path, target: Path) -> None:
     source_root = windows_extended_path(source_root)
     target = windows_extended_path(target)
-    ignored = shutil.ignore_patterns(
+    development_files = shutil.ignore_patterns(
         "__pycache__", "*.pyc", "node_modules", ".next", "dist", "build", "coverage"
     )
+    npm_bundle = source_root / "loopx/control_plane/oar/node_modules"
+
+    def ignored(directory: str, names: list[str]) -> list[str]:
+        # The archive's qualified OAR runtime is shipped product data, including
+        # its dist/ assets and licenses. Other npm/build trees remain excluded.
+        current = Path(directory)
+        if current.is_relative_to(npm_bundle):
+            return []
+        excluded = development_files(directory, names)
+        if current == npm_bundle.parent:
+            excluded.discard("node_modules")
+        return list(excluded)
+
     for name in COPY_DIRECTORIES:
         source = source_root / name
         if source.exists():
@@ -101,6 +115,7 @@ def _copy_release(source_root: Path, target: Path) -> None:
         source = source_root / name
         if source.exists():
             shutil.copy2(source, target / name)
+    stage_installed_oar(source_root, target, prebuilt=os.environ.get("LOOPX_PREBUILT_RUNTIME") == "1")
 
 
 def _entry_command(release_root: Path, python: Path, args: Sequence[str]) -> list[str]:

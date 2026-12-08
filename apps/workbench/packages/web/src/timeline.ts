@@ -5,7 +5,7 @@
 import type { ContextReference } from './context-references';
 import { diffStats } from './diff';
 import { IMAGE_FILE, relativePath } from './paths';
-import type { TurnChannel, TurnPart, VideoRef } from './api';
+import type { ChildTaskReport, ChildTaskReportEntry, ChildTaskReportStatus, TurnChannel, TurnPart, VideoRef } from './api';
 import { formatDate, formatList, t } from './i18n';
 import { withVoiceItems, type VoiceTranscript } from './voice-timeline';
 
@@ -200,7 +200,122 @@ export function withoutProgress(text: string): string {
     .trim();
 }
 
-export type { TurnChannel, TurnPart };
+export type { ChildTaskReport, ChildTaskReportEntry, ChildTaskReportStatus, TurnChannel, TurnPart };
+
+/** Exact sentinel the Main Conversation agent outputs to silently digest a routine child-task report. */
+export const CHILD_TASK_REPORT_SILENT_SENTINEL = 'NO_REPLY';
+
+export function isExactChildTaskSilentReply(text: string): boolean {
+  return text.trim() === CHILD_TASK_REPORT_SILENT_SENTINEL;
+}
+
+/**
+ * True while streamed text on a typed child-task-report turn could still turn out to be exact `NO_REPLY`.
+ * Prevents the UI from briefly flashing `N` / `NO` / `NO_REPLY` before hiding a silent turn.
+ */
+export function isPendingChildTaskSilentPrefix(text: string): boolean {
+  const trimmedStart = text.trimStart();
+  if (trimmedStart.length === 0) return true;
+  if (trimmedStart.length <= CHILD_TASK_REPORT_SILENT_SENTINEL.length) {
+    return CHILD_TASK_REPORT_SILENT_SENTINEL.startsWith(trimmedStart);
+  }
+  return trimmedStart.trimEnd() === CHILD_TASK_REPORT_SILENT_SENTINEL;
+}
+
+function normalizeChildTaskReportStatus(raw: unknown): ChildTaskReportStatus {
+  if (raw === 'completed' || raw === 'idle' || raw === 'failed' || raw === 'needs_user') return raw;
+  return 'idle';
+}
+
+export function parseChildTaskReport(raw: unknown): ChildTaskReport | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const record = raw as Record<string, unknown>;
+  const rawItems = Array.isArray(record.items) ? record.items : [];
+  const items: ChildTaskReportEntry[] = [];
+  for (const entry of rawItems) {
+    if (!entry || typeof entry !== 'object') continue;
+    const item = entry as Record<string, unknown>;
+    const taskId = typeof item.taskId === 'string' && item.taskId.trim() ? item.taskId.trim() : '';
+    const title = typeof item.title === 'string' && item.title.trim() ? item.title.trim() : taskId;
+    if (!title) continue;
+    items.push({
+      taskId: taskId || title,
+      title,
+      status: normalizeChildTaskReportStatus(item.status),
+      ...(typeof item.reason === 'string' && item.reason ? { reason: item.reason } : {}),
+      ...(typeof item.threadId === 'string' && item.threadId ? { threadId: item.threadId } : {}),
+    });
+  }
+  const count = typeof record.count === 'number' && Number.isFinite(record.count) && record.count >= 0
+    ? Math.max(Math.trunc(record.count), items.length)
+    : items.length;
+  if (count === 0 && items.length === 0) return null;
+  return { count, items };
+}
+
+const LEGACY_CHILD_TASK_REPORT_ENVELOPE_RE =
+  /<loopx-context\s+kind=["']child-task-report["']\s*>([\s\S]*?)<\/loopx-context>/i;
+
+/**
+ * Reconstruct typed `ChildTaskReport` metadata for legacy daemon-originated child-task-report turns
+ * persisted before `ev.data.childTaskReport` was introduced. Strictly requires `userOrigin === 'hub'`
+ * and `hiddenPrompt === true` plus the exact `<loopx-context kind="child-task-report">` protocol
+ * envelope so ordinary human messages are never misclassified.
+ */
+export function parseLegacyChildTaskReport(data: Record<string, any> | null | undefined): ChildTaskReport | null {
+  if (!data || data.userOrigin !== 'hub' || data.hiddenPrompt !== true || typeof data.text !== 'string') {
+    return null;
+  }
+  const match = LEGACY_CHILD_TASK_REPORT_ENVELOPE_RE.exec(data.text);
+  if (!match) return null;
+
+  const body = match[1] ?? '';
+  const blocks = body.split(/\r?\n(?=\[\d+\]\s+)/).slice(1);
+  const items: ChildTaskReportEntry[] = [];
+  for (let i = 0; i < blocks.length; i += 1) {
+    const block = blocks[i]!;
+    const headingTitle = /^\[\d+\][^「\r\n]*「([^」\r\n]+)」/.exec(block)?.[1]?.trim() ?? '';
+    const taskId = /^- taskId:\s*(.+)$/m.exec(block)?.[1]?.trim() ?? '';
+    const title = /^- title:\s*(.+)$/m.exec(block)?.[1]?.trim() || headingTitle || taskId;
+    const rawStatus = /^- status:\s*([a-z_]+)/m.exec(block)?.[1]?.trim() ?? 'idle';
+    const threadId = /^- threadId:\s*(.+)$/m.exec(block)?.[1]?.trim() || '';
+    if (!title) continue;
+    items.push({
+      taskId: taskId || `legacy-child-report-${i + 1}`,
+      title,
+      status: normalizeChildTaskReportStatus(rawStatus),
+      ...(threadId ? { threadId } : {}),
+    });
+  }
+  if (items.length > 0) {
+    return { count: items.length, items };
+  }
+
+  return { count: 1, items: [] };
+}
+
+export function childTaskReportStatusLabel(status: ChildTaskReportStatus): string {
+  switch (status) {
+    case 'completed': return t('view.childTaskReportStatus.completed');
+    case 'failed': return t('view.childTaskReportStatus.failed');
+    case 'needs_user': return t('view.childTaskReportStatus.needs_user');
+    default: return t('view.childTaskReportStatus.idle');
+  }
+}
+
+export function childTaskReportSummary(report: ChildTaskReport): string {
+  const { items, count } = report;
+  if (items.length === 1) {
+    const only = items[0]!;
+    return `${t('view.childTaskReportTag')} · ${only.title} · ${childTaskReportStatusLabel(only.status)}`;
+  }
+  if (items.length > 1) {
+    const shown = items.slice(0, 2).map((entry) => entry.title).join(t('view.childTaskReportSep'));
+    const extra = items.length > 2 ? ` ${t('view.childTaskReportMore', items.length - 2)}` : '';
+    return `${t('view.childTaskReportMulti', count)} · ${shown}${extra}`;
+  }
+  return count > 1 ? t('view.childTaskReportMulti', count) : t('view.childTaskReportTag');
+}
 
 function turnPart(raw: unknown): TurnPart | null {
   if (!raw || typeof raw !== 'object') return null;
@@ -247,7 +362,7 @@ export type Item =
    */
   | { kind: 'input'; key: string; turnId: string; inputId: string; title: string; inputKind?: string; plan?: string; questions: import('./api').UserQuestion[]; answer: import('./api').UserInputAnswer | { cancelled: true; ended: true } | null; auto?: boolean }
   | { kind: 'voice-recap'; key: string; turnId: null; sessionId: string; seconds: number; count: number }
-  | { kind: 'user'; voice?: boolean; background?: boolean; streaming?: boolean; optimistic?: boolean; handoverCollapsed?: boolean; workMode?: string; key: string; turnId: string; text: string; images: ImageRef[]; videos?: VideoRef[]; fromTerminal?: boolean; scheduled?: boolean; coordination?: CoordinationNote; channel?: TurnChannel }
+  | { kind: 'user'; voice?: boolean; background?: boolean; streaming?: boolean; optimistic?: boolean; handoverCollapsed?: boolean; workMode?: string; key: string; turnId: string; text: string; images: ImageRef[]; videos?: VideoRef[]; fromTerminal?: boolean; scheduled?: boolean; coordination?: CoordinationNote; channel?: TurnChannel; childTaskReport?: ChildTaskReport; at?: string }
   /** The turn's answer: the text after everything the agent did. */
   | { kind: 'assistant'; key: string; turnId: string; text: string; done: boolean }
   /**
@@ -268,6 +383,8 @@ export type Item =
       /** From the turn's start to its end; until it ends, to the last thing that happened. */
       startedAt: string;
       endedAt: string | null;
+      /** Precomputed local image paths observed in this work block (for collapsed history folds). */
+      images?: string[];
       done: boolean;
       /** False for turns imported from the agent's history: their events were all written at once. */
       timed: boolean;
@@ -385,8 +502,8 @@ const NOTE_HEAD = /^\[注释 (\d+)\]$/;
 const NOTE_FILE = '文件：';
 const NOTE_COMMENT = '评论：';
 const NOTE_ELSEWHERE = '另一个会话';
-const NOTE_SOURCE_LINE = /^来源：(交接前的会话|另一个会话)，原文和上下文用 loochat history (\S+) --turn (\S+) 读$/;
-const sourceLine = (source: NoteSource) => `来源：${source.elsewhere ? NOTE_ELSEWHERE : '交接前的会话'}，原文和上下文用 loochat history ${source.threadId} --turn ${source.turnId} 读`;
+const NOTE_SOURCE_LINE = /^来源：(交接前的会话|另一个会话)，原文和上下文用 (?:loopx-context|loochat|calli) history (\S+) --turn (\S+) 读$/;
+const sourceLine = (source: NoteSource) => `来源：${source.elsewhere ? NOTE_ELSEWHERE : '交接前的会话'}，原文和上下文用 loopx-context history ${source.threadId} --turn ${source.turnId} 读`;
 
 /**
  * A message with numbered notes in front, in plain text any agent reads and can refer back to
@@ -394,7 +511,7 @@ const sourceLine = (source: NoteSource) => `来源：${source.elsewhere ? NOTE_E
  *
  *   [注释 1]
  *   文件：writing/题目.md
- *   来源：交接前的会话，原文和上下文用 loochat history THREAD --turn TURN 读
+ *   来源：交接前的会话，原文和上下文用 loopx-context history THREAD --turn TURN 读
  *   > the passage
  *   评论：what the user says about it
  *
@@ -519,6 +636,8 @@ export function buildTimeline(events: StoredEvent[], speech: readonly VoiceTrans
   // or fork from: the agent may not have kept the turn at all.
   const stopped = new Set<string>();
   const imported = new Set<string>();
+  const childReportTurns = new Set<string>();
+  const silentTurns = new Set<string>();
   let lastSeq = 0;
   let running = false;
   let usage: Usage | null = null;
@@ -649,6 +768,8 @@ export function buildTimeline(events: StoredEvent[], speech: readonly VoiceTrans
         if (ev.data.imported) imported.add(turn);
         const shown = String(ev.data.displayText ?? ev.data.text ?? '');
         const delivered = ev.data.coordination ? coordinationNote(shown) : null;
+        const childTaskReport = parseChildTaskReport(ev.data.childTaskReport) ?? parseLegacyChildTaskReport(ev.data);
+        if (childTaskReport && turn) childReportTurns.add(turn);
         items.push({
           kind: 'user',
           ...(ev.data.voiceSummary ? { handoverCollapsed: true } : {}),
@@ -665,6 +786,8 @@ export function buildTimeline(events: StoredEvent[], speech: readonly VoiceTrans
           ...(ev.data.source === 'background' ? { background: true } : {}),
           ...(delivered ? { coordination: delivered.note } : {}),
           ...(turnChannel(ev.data.channel) ? { channel: turnChannel(ev.data.channel)! } : {}),
+          ...(childTaskReport ? { childTaskReport } : {}),
+          ...(ev.ts ? { at: ev.ts } : {}),
         });
         break;
       }
@@ -768,6 +891,7 @@ export function buildTimeline(events: StoredEvent[], speech: readonly VoiceTrans
         block.deferred = { turnId: turn, id: ev.seq, version: ev.data.version };
         block.count = ev.data.count;
         block.files = ev.data.files;
+        if (Array.isArray(ev.data.images) && ev.data.images.length) block.images = ev.data.images;
         block.liveEvents = [...(ev.data.liveEvents ?? [])];
         // A deferred stretch that no turn ending ever closes — events that arrived after their
         // turn's ending — still knows how long it ran; the placeholder carries its last timestamp.
@@ -905,7 +1029,8 @@ export function buildTimeline(events: StoredEvent[], speech: readonly VoiceTrans
         break;
       }
 
-      case 'turn.done':
+      case 'turn.done': {
+        const isChildReport = Boolean(turn && childReportTurns.has(turn));
         if (ev.data.stopReason === 'cancelled') {
           stopped.add(turn);
           if (open.work) open.work.stopped = true;
@@ -917,10 +1042,22 @@ export function buildTimeline(events: StoredEvent[], speech: readonly VoiceTrans
             else items.push(line);
           }
         }
+        const hasBlockingOrNotes = isChildReport && items.some((it) => {
+          if (it.turnId !== turn) return false;
+          if (it.kind === 'approval' || it.kind === 'input' || it.kind === 'proposal' || it.kind === 'notice' || it.kind === 'error') return true;
+          if (it.kind === 'work') return it.entries.some((entry) => entry.kind === 'note' && entry.text.trim() !== '');
+          return false;
+        });
+        const isSilentDigest = isChildReport
+          && ev.data.stopReason !== 'cancelled'
+          && !hasBlockingOrNotes
+          && (ev.data.silent === true || (open.answer !== null && isExactChildTaskSilentReply(open.answer.text)));
         closeTurn(ev.ts, Boolean(ev.data.workDetail));
-        finished.set(turn, ev.data.imported || ev.data.fromTerminal ? undefined : ev.ts);
+        if (isSilentDigest) silentTurns.add(turn);
+        else finished.set(turn, ev.data.imported || ev.data.fromTerminal ? undefined : ev.ts);
         running = false;
         break;
+      }
 
       case 'voice.summary.error':
         items.push({ kind: 'error', key, turnId: null, message: t('voice.summaryFailed') });
@@ -952,10 +1089,38 @@ export function buildTimeline(events: StoredEvent[], speech: readonly VoiceTrans
     for (const step of item.steps) if (stepActive(step)) step.status = 'interrupted';
   }
 
+  // While a typed child-task-report turn is still streaming and has only empty/NO_REPLY-prefix text
+  // (no confirmed non-sentinel output or interactive request), hold the turn off-screen so silent
+  // NO_REPLY digestion never flickers a strip, spinner, or partial "NO_REPLY" text.
+  let suppressedActiveTurn: string | null = null;
+  if (running && open.turn && childReportTurns.has(open.turn)) {
+    const activeTurn = open.turn;
+    const hasConfirmedVisibleOutput = items.some((it) => {
+      if (it.turnId !== activeTurn) return false;
+      if (it.kind === 'approval' || it.kind === 'input' || it.kind === 'proposal' || it.kind === 'notice' || it.kind === 'error') return true;
+      if (it.kind === 'work') return it.entries.some((entry) => entry.kind === 'note' && entry.text.trim() !== '');
+      if (it.kind === 'assistant') return !isPendingChildTaskSilentPrefix(it.text);
+      return false;
+    });
+    if (!hasConfirmedVisibleOutput) suppressedActiveTurn = activeTurn;
+  }
+
+  const visibleItems = silentTurns.size > 0 || suppressedActiveTurn !== null
+    ? items.filter((it) => !it.turnId || (!silentTurns.has(it.turnId) && it.turnId !== suppressedActiveTurn))
+    : items;
+
   // Acknowledgements and usage do not count as output; tool/approval/history rows do.
-  if (running && waiting && !items.some(it => it.turnId === waiting!.turnId && it.kind !== 'user')) items.push(waiting);
-  const withSummaries = addTurnSummaries(items, finished, stopped);
-  const awaitingApproval = running && items.some((it) => (it.kind === 'approval' && it.decision === null) || (it.kind === 'input' && it.answer === null));
+  if (
+    running &&
+    waiting &&
+    !silentTurns.has(waiting.turnId) &&
+    waiting.turnId !== suppressedActiveTurn &&
+    !visibleItems.some(it => it.turnId === waiting!.turnId && it.kind !== 'user')
+  ) {
+    visibleItems.push(waiting);
+  }
+  const withSummaries = addTurnSummaries(visibleItems, finished, stopped);
+  const awaitingApproval = running && visibleItems.some((it) => (it.kind === 'approval' && it.decision === null) || (it.kind === 'input' && it.answer === null));
   return {
     items: withVoiceItems(withSummaries, events, speech),
     lastSeq,
@@ -975,7 +1140,7 @@ export function usageSummary(usage: Usage): { percent: number; high: boolean; de
   return { percent, high: percent >= 80, detail: t('timeline.contextUsed', compactTokens(usage.used), compactTokens(usage.size)) + cost };
 }
 
-const MAX_IMAGE_PATHS = 6;
+const MAX_IMAGE_PATHS = 16;
 
 /**
  * Local image files an answer points at: Markdown images, and paths written out in the text.
@@ -1358,7 +1523,10 @@ export function turnPreviews(items: Item[]): Map<string, TurnPreview> {
       .filter(Boolean)
       .join('\n')
       .slice(0, 140);
-    out.set(group.turnId, { question: question.text.trim(), answer });
+    out.set(group.turnId, {
+      question: question.childTaskReport ? childTaskReportSummary(question.childTaskReport) : question.text.trim(),
+      answer,
+    });
   }
   return out;
 }
@@ -1385,6 +1553,10 @@ export function toMarkdown(title: string, items: Item[]): string {
   for (const it of items) {
     switch (it.kind) {
       case 'user': {
+        if (it.childTaskReport) {
+          parts.push(`> ${childTaskReportSummary(it.childTaskReport)}`);
+          break;
+        }
         const images = it.images.length ? `\n\n${t('markdown.images', it.images.length)}` : '';
         parts.push(`## ${t('markdown.you')}\n\n${it.text}${images}`.trimEnd());
         break;

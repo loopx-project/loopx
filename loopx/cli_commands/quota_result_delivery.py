@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import sys
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -100,8 +101,15 @@ def _emit_and_prune_result(
     context: QuotaCommandContext | None,
     capture_directory: Path | None,
     exit_code: int,
+    on_delivered: Callable[[Mapping[str, object]], None] | None = None,
 ) -> int:
     print_payload(payload, args.format, renderer)
+    if exit_code == 0 and on_delivered is not None:
+        sys.stdout.flush()
+        try:
+            on_delivered(payload)
+        except Exception:  # noqa: BLE001 - best-effort cursor commit never breaks delivered output.
+            pass
     try:
         _prune_ephemeral_context_delivery(
             args,
@@ -225,6 +233,7 @@ def emit_quota_result(
     capture_directory: Path | None,
     detail_sections: frozenset[str],
     print_payload: PrintPayload,
+    on_delivered: Callable[[Mapping[str, object]], None] | None = None,
 ) -> int:
     """Capture the full decision before projecting and printing the CLI view."""
     capture_sha256: str | None = None
@@ -249,6 +258,7 @@ def emit_quota_result(
             detail_sections=detail_sections,
             print_payload=print_payload,
             record_capture=record_capture,
+            on_delivered=on_delivered,
         )
     except Exception as exc:  # noqa: BLE001 - publication cannot revoke a durable guard.
         receipt = payload.get("heartbeat_receipt")
@@ -282,6 +292,7 @@ def _publish_quota_result(
     detail_sections: frozenset[str],
     print_payload: PrintPayload,
     record_capture: Callable[[dict[str, object], str | None], None],
+    on_delivered: Callable[[Mapping[str, object]], None] | None = None,
 ) -> int:
     from ..command_invocation import current_loopx_cli_argv
 
@@ -363,20 +374,28 @@ def _publish_quota_result(
         )
     assert activation is not None
     context_delivery_enabled = activation["enabled"]
+    reader_output_bytes = getattr(args, "max_page_output_bytes", None)
     if (
         args.quota_command == "should-run"
         and args.format == "json"
         and activation["progressive_enabled"]
-        and getattr(args, "max_page_output_bytes", None) is None
+        and reader_output_bytes is None
     ):
         # The shell limits each reader response even without a Delta cursor.
+        # Keep this implicit cap on reader/projection pages rather than mutating
+        # args into an explicit guard option on selection_command.
         profile = (
             scheduler_runtime_profile_for_execution_context(context.scheduler_context)
             if context is not None else activation.get("scenario")
         )
         if profile == SchedulerRuntimeProfile.ANTIGRAVITY_APP:
-            args.max_page_output_bytes = ANTIGRAVITY_CONTEXT_PAGE_OUTPUT_BYTES
-    bind_capture_selection_transport(payload, args, capture_directory=capture_directory)
+            reader_output_bytes = ANTIGRAVITY_CONTEXT_PAGE_OUTPUT_BYTES
+    bind_capture_selection_transport(
+        payload,
+        args,
+        capture_directory=capture_directory,
+        selection_output_limit_allowed=context_delivery_enabled,
+    )
     delivery_request = None
     if capture_directory is not None and payload.get("replan_action_packet"):
         payload = {
@@ -412,7 +431,7 @@ def _publish_quota_result(
             if isinstance(existing_detail_ref, Mapping)
             else {}
         )
-        page_bytes, output_bytes = native_context_page_budget(getattr(args, "max_page_output_bytes", None))
+        page_bytes, output_bytes = native_context_page_budget(reader_output_bytes)
         payload = {**payload, "detail_ref": {
             **detail_ref,
             "full_decision": context_capture_read_command(source, "",
@@ -472,6 +491,7 @@ def _publish_quota_result(
             context=context,
             capture_directory=capture_directory,
             exit_code=0,
+            on_delivered=on_delivered,
         )
     if (
         payload.get("ok") is False
@@ -484,7 +504,7 @@ def _publish_quota_result(
             quota_module._export("captured_quota_failure_view")(
                 payload,
                 capture_directory=capture_directory,
-                max_page_output_bytes=getattr(args, "max_page_output_bytes", None),
+                max_page_output_bytes=reader_output_bytes,
             ),
             args,
             renderer=_quota_renderer(args, failure=True),
@@ -564,6 +584,7 @@ def _publish_quota_result(
             else Path(args._progressive_context_runtime),
             directory=capture_directory,
             reader_argv=reader_argv,
+            max_page_output_bytes=reader_output_bytes,
         )
     if (
         not deferred_context
@@ -583,6 +604,7 @@ def _publish_quota_result(
                 progressive_enabled=activation["progressive_enabled"],
                 reader_argv=reader_argv,
                 captured_file_host=captured_file_host,
+                max_page_output_bytes=reader_output_bytes,
             )
         except (OSError, ValueError) as exc:
             raise QuotaDecisionTransportError(
@@ -596,4 +618,5 @@ def _publish_quota_result(
         context=context,
         capture_directory=capture_directory,
         exit_code=0 if succeeded else 1,
+        on_delivered=on_delivered,
     )

@@ -63,10 +63,10 @@ PROJECT_LIFECYCLE_COMMANDS = {
 _REGISTRY_INSPECTION_COMMANDS = frozenset({"registry", "registry-boundary"})
 _SELECTED_COMMANDS = _STATUS_COMMANDS | GLOBAL_READ_COMMANDS | PROJECT_LIFECYCLE_COMMANDS | _REGISTRY_INSPECTION_COMMANDS | {
 	"todo", "quota", "task-lease", "change-window", "delegation", "turn", "doctor", "commands", "version",
-	"bootstrap", "connect", "configure-goal", "start-goal", "bootstrap-command-pack",
+	"bootstrap", "connect", "configure-goal", "start-goal", "bootstrap-command-pack", "agent-onboard",
 	"register-agent", "bind-agent-thread",
-	"authority-archive", "coordination-shadow", "extension", "slash-commands", "workflow-skills",
-	"manager-inbox",
+	"authority-archive", "remote-authority", "coordination-shadow", "extension", "slash-commands", "workflow-skills",
+	"manager-inbox", "lark-inbox",
 	"agent-context", "agent-directory", "agent-capabilities",
 	"handoff", "handoff-mode",
 	"performance-diagnosis",
@@ -94,11 +94,13 @@ _FULL_INSTALL_SELECTED_COMMANDS: frozenset[str] = frozenset(
 		"deepresearch",
 		"external-evidence",
 		"agent-turn-recall",
+		"upgrade-plan",
 	}
 ) | _WORKSPACE_CHAT_COMMANDS
 # Existing CLI vocabulary; this set chooses loading, not operation authority.
 _CAPABILITY_DISCOVERY_COMMANDS = frozenset({"list", "show"})
 _CORE_UPDATE_COMMANDS = frozenset({"update", "upgrade"})
+_CORE_BACKUP_COMMANDS = frozenset({"backup-state", "configuration-backup"})
 
 
 class LoopXArgumentParser(argparse.ArgumentParser):
@@ -146,9 +148,9 @@ def print_payload(
 	if fmt == "json":
 		# JSON is the machine contract; retain every value and remove only
 		# presentation whitespace. Human-readable output remains Markdown.
-		print(report_json_text(payload))
+		print(report_json_text(payload), flush=True)
 	else:
-		print(markdown_renderer(payload))
+		print(markdown_renderer(payload), flush=True)
 
 
 def add_subcommand_format(arg_parser: argparse.ArgumentParser) -> None:
@@ -260,7 +262,7 @@ def resolve_cli_registry(
 	if (
 		args.command == "resolve-agent-thread"
 		and not registry_was_configured
-		and not registry_path.exists()
+		and not _registry_path_exists(registry_path)
 	):
 		try:
 			runtime_root = (
@@ -291,7 +293,7 @@ def resolve_cli_registry(
 		and not (args.command == "canary" and not getattr(args, "goal_id", None))
 		and not project_register_uses_default_registry
 		and not registry_was_configured
-		and not registry_path.exists()
+		and not _registry_path_exists(registry_path)
 	):
 		try:
 			runtime_root = (
@@ -305,6 +307,23 @@ def resolve_cli_registry(
 		if fallback_registry.exists():
 			registry_path = fallback_registry
 	return registry_path, registry_was_configured
+
+
+def _registry_path_exists(registry_path: Path) -> bool:
+	"""Stop on an unsearchable registry directory instead of falling back to another registry.
+
+	Path.exists() raises for it before Python 3.14 and returns False from 3.14 on, so ask stat().
+	"""
+	try:
+		registry_path.stat()
+	except (FileNotFoundError, NotADirectoryError):
+		return False
+	except OSError as exc:
+		raise SystemExit(
+			f"Cannot inspect registry {registry_path} ({exc.strerror}). "
+			"Allow read access to it, or pass --registry explicitly."
+		) from exc
+	return True
 
 
 def enforce_native_controller_guard(args: argparse.Namespace) -> int | None:
@@ -476,7 +495,7 @@ def _build_selected_parser(command: str) -> LoopXArgumentParser:
 		from .cli_commands.start_goal import register_start_goal_command
 
 		register_start_goal_command(subparsers)
-	elif command == "bootstrap-command-pack":
+	elif command in {"bootstrap-command-pack", "agent-onboard"}:
 		from .cli_commands.starter_bootstrap_registration import register_starter_bootstrap_commands
 
 		register_starter_bootstrap_commands(subparsers)
@@ -542,6 +561,10 @@ def _build_selected_parser(command: str) -> LoopXArgumentParser:
 		from .cli_commands.manager_inbox import register_manager_inbox
 
 		register_manager_inbox(subparsers, add_subcommand_format)
+	elif command == "lark-inbox":
+		from .cli_commands.lark_inbox import register_lark_inbox_commands
+
+		register_lark_inbox_commands(subparsers, add_subcommand_format)
 	elif command == "agent-context":
 		from .cli_commands.agent_context import register_agent_context
 
@@ -554,6 +577,10 @@ def _build_selected_parser(command: str) -> LoopXArgumentParser:
 		from .cli_commands.agent_capabilities import register_agent_capabilities
 
 		register_agent_capabilities(subparsers, add_subcommand_format)
+	elif command == "remote-authority":
+		from .cli_commands.remote_authority import register_remote_authority_command
+
+		register_remote_authority_command(subparsers, add_subcommand_format)
 	elif command == "authority-archive":
 		from .cli_commands.authority_archive import register_authority_archive_command
 
@@ -646,6 +673,10 @@ def _build_selected_parser(command: str) -> LoopXArgumentParser:
 		from .capabilities.external_research.cli import register_external_evidence_commands
 
 		register_external_evidence_commands(subparsers, add_subcommand_format)
+	elif command == "upgrade-plan":
+		from .cli_commands.support_control_promotion import register_promotion_control_commands
+
+		register_promotion_control_commands(subparsers, add_subcommand_format)
 	elif command in _WORKSPACE_COMMANDS:
 		from .cli_commands.support_control_chat import register_chat_and_dashboard_commands
 
@@ -789,20 +820,18 @@ def _dispatch_common_command(
 				args, registry_path=registry_path, print_payload=print_payload,
 				output_format=output_format, append_cli_rollout_event=append_cli_rollout_event,
 			)
-		from .capabilities.periodic_report.post_writeback_hook import (
-			build_periodic_report_post_writeback_projection,
-			periodic_report_post_writeback_hooks_for_goal,
-		)
+		from .capabilities.periodic_report.runtime_hooks import periodic_report_post_writeback_for_goal
 		from .paths import effective_runtime_root
 
+		post_writeback_hooks, post_writeback_projection_builder = periodic_report_post_writeback_for_goal(
+			registry_path=registry_path, goal_id=args.goal_id,
+			runtime_root=effective_runtime_root(registry_path, args.runtime_root),
+		)
 		return handle_project_lifecycle_command(
 			args, registry_path=registry_path, print_payload=print_payload,
 			output_format=output_format, append_cli_rollout_event=append_cli_rollout_event,
-			post_writeback_hooks=periodic_report_post_writeback_hooks_for_goal(
-				registry_path=registry_path, goal_id=args.goal_id,
-				runtime_root=effective_runtime_root(registry_path, args.runtime_root),
-			),
-			post_writeback_projection_builder=build_periodic_report_post_writeback_projection,
+			post_writeback_hooks=post_writeback_hooks,
+			post_writeback_projection_builder=post_writeback_projection_builder,
 		)
 	if args.command == "manager-inbox":
 		from .cli_commands.manager_inbox import handle_manager_inbox
@@ -827,6 +856,12 @@ def _dispatch_common_command(
 		return handoff_handler(
 			args, registry_path=registry_path, runtime_root_arg=args.runtime_root,
 			output_format=output_format, print_payload=print_payload,
+		)
+	if args.command == "remote-authority":
+		from .cli_commands.remote_authority import handle_remote_authority_command
+
+		return handle_remote_authority_command(
+			args, registry_path=registry_path, output_format=output_format, print_payload=print_payload,
 		)
 	if args.command == "authority-archive":
 		from .cli_commands.authority_archive import handle_authority_archive_command
@@ -868,8 +903,10 @@ def _dispatch_common_command(
 			build_command_reference_payload, render_command_reference_markdown,
 		)
 
+		from .python_install_owner import split_cli_compatibility_ready
+
 		available_commands: frozenset[str] | None = None
-		if _standalone_core():
+		if _standalone_core() and not split_cli_compatibility_ready():
 			selected = set(_available_selected_commands())
 			if _workspace_installed():
 				selected |= _WORKSPACE_COMMANDS
@@ -985,21 +1022,13 @@ def _dispatch_common_command(
 		from .cli_commands.todo import handle_todo_command
 		from .cli_rollout import append_cli_rollout_event
 		if args.todo_command == "complete":
-			from .capabilities.periodic_report.post_writeback_hook import (
-				build_periodic_report_post_writeback_projection,
-				periodic_report_post_writeback_hooks_for_goal,
-			)
+			from .capabilities.periodic_report.runtime_hooks import periodic_report_post_writeback_for_goal
 			from .paths import effective_runtime_root
 
-			post_writeback_hooks = periodic_report_post_writeback_hooks_for_goal(
-				registry_path=registry_path,
-				goal_id=args.goal_id,
-				runtime_root=effective_runtime_root(
-					registry_path,
-					args.runtime_root,
-				),
+			post_writeback_hooks, post_writeback_projection_builder = periodic_report_post_writeback_for_goal(
+				registry_path=registry_path, goal_id=args.goal_id,
+				runtime_root=effective_runtime_root(registry_path, args.runtime_root),
 			)
-			post_writeback_projection_builder = build_periodic_report_post_writeback_projection
 		else:
 			post_writeback_hooks = ()
 			post_writeback_projection_builder = None
@@ -1085,7 +1114,8 @@ def _dispatch_selected_body(args: argparse.Namespace, raw_argv: list[str]) -> in
 	if args.command == "workbench":
 		from .cli_commands.workbench import handle_workbench_command
 
-		result = handle_workbench_command(args, print_payload=print_payload, output_format=output_format)
+		result = handle_workbench_command(args, print_payload=print_payload, output_format=output_format,
+			explicit_registry=registry_path if registry_was_configured else None)
 	elif args.command == "workflow-skills":
 		from .cli_commands.workflow_skills import handle_workflow_skills_command
 
@@ -1107,6 +1137,13 @@ def _dispatch_selected_body(args: argparse.Namespace, raw_argv: list[str]) -> in
 
 		result = handle_version_command(
 			args, output_format=output_format, print_payload=print_payload,
+		)
+	elif args.command == "lark-inbox":
+		from .cli_commands.lark_inbox import handle_lark_inbox_command
+
+		result = handle_lark_inbox_command(
+			args, registry_path=registry_path, runtime_root_arg=args.runtime_root,
+			output_format=output_format, print_payload=print_payload,
 		)
 	elif args.command == "capability":
 		from .cli_commands.capability import handle_capability_command
@@ -1133,6 +1170,13 @@ def _dispatch_selected_body(args: argparse.Namespace, raw_argv: list[str]) -> in
 			registry_was_supplied=user_supplied_registry(raw_argv),
 			output_format=output_format, print_payload=print_payload,
 		)
+	elif args.command == "machine-config":
+		from .capabilities.machine_configuration.cli import handle_machine_configuration_command
+
+		result = handle_machine_configuration_command(
+			args, runtime_root_arg=args.runtime_root, registry_path=registry_path,
+			output_format=output_format, print_payload=print_payload,
+		)
 	elif args.command == "history":
 		from .cli_commands.history import handle_history_command
 
@@ -1140,6 +1184,15 @@ def _dispatch_selected_body(args: argparse.Namespace, raw_argv: list[str]) -> in
 		result = handle_history_command(
 			args, registry_path=registry_path, runtime_root_arg=args.runtime_root,
 			print_payload=print_payload,
+		)
+	elif args.command in _CORE_BACKUP_COMMANDS:
+		if args.command == "backup-state":
+			from .cli_commands.support_control_backup import handle_backup_state_command as handle_backup
+		else:
+			from .cli_commands.configuration_backup import handle_configuration_backup as handle_backup
+
+		result = handle_backup(
+			args, registry_path=registry_path, print_payload=print_payload, output_format=output_format,
 		)
 	elif args.command == "benchmark":
 		from .cli_commands.benchmark_dispatch import handle_benchmark_command
@@ -1171,6 +1224,18 @@ def _dispatch_selected_body(args: argparse.Namespace, raw_argv: list[str]) -> in
 		result = handle_pr_review_command(
 			args, registry_path=registry_path, output_format=output_format, print_payload=print_payload,
 			runtime_root=effective_runtime_root(registry_path, args.runtime_root) if registry_path.exists() else None,
+		)
+	elif args.command == "upgrade-plan":
+		from .cli_commands.support_control_promotion import handle_promotion_control_command
+
+		result = handle_promotion_control_command(
+			args, registry_path=registry_path, output_format=output_format, print_payload=print_payload,
+		)
+	elif args.command == "worker-bridge":
+		from .cli_commands.worker_bridge import handle_worker_bridge_command
+
+		result = handle_worker_bridge_command(
+			args, registry_path=registry_path, print_payload=print_payload, output_format=output_format,
 		)
 	elif args.command in _WORKSPACE_COMMANDS:
 		from .cli_commands.support_control import handle_support_control_command
@@ -1220,7 +1285,7 @@ def _available_selected_commands() -> frozenset[str]:
 	from .capabilities.issue_fix.catalog_entry import issue_fix_workflow_installed
 	from .capabilities.pr_review_queue.catalog_entry import pull_request_review_installed
 
-	commands = set(_SELECTED_COMMANDS | _CORE_UPDATE_COMMANDS)
+	commands = set(_SELECTED_COMMANDS | _CORE_UPDATE_COMMANDS | {"machine-config"})
 	if benchmark_toolkit_installed(builtin_cli_present=False):
 		commands.add("benchmark")
 	if agent_turn_recall_installed(builtin_cli_present=False):
@@ -1235,23 +1300,9 @@ def _available_selected_commands() -> frozenset[str]:
 
 
 def _standalone_core() -> bool:
-	if sys.modules.get("loopx.cli") is not None:
-		return False
-	from importlib.machinery import PathFinder
+	from .python_install_owner import active_core_distribution
 
-	package = sys.modules.get(__package__ or "loopx")
-	search_path = list(getattr(package, "__path__", ())) or [
-		str(Path(__file__).resolve().parent)
-	]
-	if PathFinder.find_spec("loopx.cli", search_path) is not None:
-		return False
-	from importlib.metadata import PackageNotFoundError, distribution
-	from .python_install_owner import installed_loopx_distribution
-
-	try:
-		return installed_loopx_distribution(distribution).name == "loopx-core"
-	except PackageNotFoundError:
-		return False
+	return active_core_distribution() is not None
 
 
 def inspect_workspace_distribution(*, builtin_cli_present: bool | None = None) -> dict[str, Any]:
@@ -1295,18 +1346,32 @@ def _workspace_installed() -> bool:
 	return bool(inspect_workspace_distribution(builtin_cli_present=False)["ready"])
 
 
+def _wants_attached_worker_bridge(raw_argv: list[str]) -> bool:
+	from .worker_bridge import ATTACHED_SESSION_BRIDGE_COMMANDS
+
+	subcommand = _command_argv(raw_argv)[1:2]
+	if subcommand and subcommand[0] in ATTACHED_SESSION_BRIDGE_COMMANDS:
+		return True
+	if subcommand not in ([], ["-h"], ["--help"]):
+		return False
+
+	# A complete CLI keeps its full Worker Bridge help and legacy commands.
+	from importlib.util import find_spec
+
+	return find_spec("loopx.cli") is None
+
+
 def _run_full_cli(raw_argv: list[str]) -> int:
-	try:
-		from .cli import main as cli_main
-	except ModuleNotFoundError as exc:
-		if exc.name != "loopx.cli" or not _standalone_core():
-			raise
-		# Only the omitted full CLI is optional; never hide a broken dependency.
+	from .python_install_owner import split_cli_compatibility_ready
+
+	if _standalone_core() and not split_cli_compatibility_ready():
 		parser, _ = build_cli_parser()
 		parser.error(
 			"this command or argument is unavailable in the standalone core; "
 			"use its supported CLI options or the ordinary LoopX installation"
 		)
+	from .cli import main as cli_main
+
 	return cli_main(raw_argv)
 
 
@@ -1319,7 +1384,9 @@ def main(argv: list[str] | None = None) -> int:
 	from .help_surface import render_concise_help, top_level_help_requested
 
 	if top_level_help_requested(raw_argv):
-		standalone = _standalone_core()
+		from .python_install_owner import split_cli_compatibility_ready
+
+		standalone = _standalone_core() and not split_cli_compatibility_ready()
 		print(render_concise_help(sys.argv[0] if argv is None else "loopx",
 			standalone_core=standalone, workspace_installed=standalone and _workspace_installed()), end="")
 		return 0
@@ -1356,6 +1423,12 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _run_command(command: str | None, raw_argv: list[str]) -> int:
+	if command == "machine-config" and _standalone_core():
+		from .capabilities.machine_configuration.cli import register_machine_configuration_commands
+
+		parser, subparsers = build_cli_parser()
+		register_machine_configuration_commands(subparsers, add_subcommand_format)
+		return _dispatch_selected(parse_cli_args(parser, raw_argv), raw_argv)
 	if command == "benchmark" and _standalone_core():
 		from .capabilities.benchmark_toolkit.catalog_entry import (
 			BENCHMARK_TOOLKIT_INSTALL_HINT, benchmark_toolkit_installed,
@@ -1425,14 +1498,21 @@ def _run_command(command: str | None, raw_argv: list[str]) -> int:
 
 			register_external_evidence_commands(subparsers, add_subcommand_format)
 		return _dispatch_selected(parse_cli_args(parser, raw_argv), raw_argv)
-	if command in _WORKSPACE_COMMANDS and _standalone_core():
+	attached_worker_bridge = (
+		command == "worker-bridge" and _standalone_core() and _wants_attached_worker_bridge(raw_argv)
+	)
+	if attached_worker_bridge or (command in _WORKSPACE_COMMANDS and _standalone_core()):
 		parser, subparsers = build_cli_parser()
 		if not _workspace_installed():
 			parser.error(
 				"this command is unavailable in the standalone core; "
 				"install the matching loopx-workspace wheel in this environment"
 			)
-		if command == "serve-status":
+		if attached_worker_bridge:
+			from .cli_commands.worker_bridge import register_worker_bridge_commands
+
+			register_worker_bridge_commands(subparsers, add_subcommand_format, attached_only=True)
+		elif command == "serve-status":
 			from .cli_commands.support_control import register_serve_status_command
 
 			register_serve_status_command(subparsers)
@@ -1440,6 +1520,20 @@ def _run_command(command: str | None, raw_argv: list[str]) -> int:
 			from .cli_commands.support_control_chat import register_chat_and_dashboard_commands
 
 			register_chat_and_dashboard_commands(subparsers, add_subcommand_format)
+		return _dispatch_selected(parse_cli_args(parser, raw_argv), raw_argv)
+	if command in _CORE_BACKUP_COMMANDS and _standalone_core():
+		from importlib.util import find_spec
+
+		# A complete CLI supplied alongside Core still owns its grammar and diagnostics.
+		if find_spec("loopx.cli") is not None:
+			return _run_full_cli(raw_argv)
+		parser, subparsers = build_cli_parser()
+		if command == "backup-state":
+			from .cli_commands.support_control_backup import register_backup_state_command as register_backup
+		else:
+			from .cli_commands.configuration_backup import register_configuration_backup as register_backup
+
+		register_backup(subparsers, add_subcommand_format)
 		return _dispatch_selected(parse_cli_args(parser, raw_argv), raw_argv)
 	if command == "version":
 		version_exports = sys.modules.get("loopx.cli_commands")
@@ -1462,7 +1556,9 @@ def _run_command(command: str | None, raw_argv: list[str]) -> int:
 	):
 		try:
 			args = parse_cli_args(_build_selected_parser(command), raw_argv)
-		except _SelectedParseRejected:
+		except _SelectedParseRejected as exc:
+			if command == "lark-inbox" and _standalone_core():
+				LoopXArgumentParser.error(exc.parser, str(exc))
 			return _run_full_cli(raw_argv)
 		if command == "capability" and args.capability_command == "inspect" and _standalone_core():
 			return _dispatch_selected(args, raw_argv)

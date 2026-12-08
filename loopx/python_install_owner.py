@@ -7,29 +7,125 @@ string literal rather than a command; POSIX keeps shell quoting.
 
 from __future__ import annotations
 
+import base64
 import csv
+import hashlib
 from dataclasses import dataclass
 from collections.abc import Callable
-from importlib.metadata import Distribution, PackageNotFoundError, PackagePath, distribution
+from importlib.metadata import Distribution, PackageNotFoundError, PackagePath, distribution, distributions
 from importlib.util import find_spec
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 from typing import Any
 
 
-def installed_loopx_distribution(lookup: Callable[[str], Distribution]) -> Distribution:
-    """Select the existing distribution, or the standalone core when absent.
+CLI_COMPAT_DISTRIBUTION = "loopx-cli-compat"
 
-    Callers still verify that its RECORD owns their actual imported file.
-    Missing metadata, redirected records and content checks keep their original
-    failure behavior.
-    """
+
+def active_core_distribution() -> Distribution | None:
+    """Identify Core from the active package location, including meta installs."""
     try:
-        return lookup("loopx")
+        core = distribution("loopx-core")
+        installed = Path(core.locate_file("loopx/python_install_owner.py")).resolve()
+    except (PackageNotFoundError, OSError, RuntimeError):
+        return None
+    return core if installed == Path(__file__).resolve() else None
+
+
+def monolithic_cli_available() -> bool:
+    """The full parser can also be supplied by a separate split distribution."""
+    return active_core_distribution() is None and find_spec("loopx.cli") is not None
+
+
+def inspect_cli_compatibility_distribution(
+    *, builtin_cli_present: bool | None = False,
+) -> dict[str, Any]:
+    """Inspect the fallback and the exact release assembly that can run it."""
+    state = inspect_builtin_capability_distribution(
+        CLI_COMPAT_DISTRIBUTION,
+        ("loopx.cli", "loopx.canary"),
+        builtin_cli_present=builtin_cli_present,
+        resources=("loopx/cli.py", "loopx/canary/planner.py", "loopx/canary/premerge.py", "loopx/canary/runner.py"),
+    )
+    if not state["ready"] or state["core_version"] is None:
+        return state
+
+    version = state["core_version"]
+    names = ("loopx-core", *CORE_RUNTIME_COMPANION_DISTRIBUTIONS)
+    expected = {f"{name}=={version}" for name in names}
+    try:
+        declared = set(distribution(CLI_COMPAT_DISTRIBUTION).requires or ())
+    except (PackageNotFoundError, OSError, UnicodeError):
+        declared = set()
+    if declared != expected:
+        state.update(ready=False, reason="invalid_companion_metadata", reasons=["invalid_companion_metadata"])
+        return state
+
+    unavailable = []
+    for name in names:
+        try:
+            if distribution(name).version == version:
+                continue
+        except (PackageNotFoundError, OSError, UnicodeError):
+            pass
+        unavailable.append(f"{name}=={version}")
+    if unavailable:
+        state.update(
+            ready=False, reason="release_dependency_unavailable", reasons=["release_dependency_unavailable"],
+            unavailable_dependencies=unavailable,
+        )
+    return state
+
+
+def split_cli_compatibility_ready() -> bool:
+    return bool(inspect_cli_compatibility_distribution()["ready"])
+
+
+@dataclass(frozen=True)
+class PythonRuntimeDistribution:
+    distribution: Distribution
+    matched_meta_requirements: frozenset[str] = frozenset()
+
+
+def installed_loopx_distribution(lookup: Callable[[str], Distribution]) -> Distribution:
+    """Select the runtime distribution whose RECORD callers can verify."""
+    return resolve_loopx_distribution(lookup).distribution
+
+
+def resolve_loopx_distribution(lookup: Callable[[str], Distribution]) -> PythonRuntimeDistribution:
+    """Resolve the runtime owner and any matching dependency-only Meta requirements."""
+    try:
+        installed = lookup("loopx")
     except PackageNotFoundError:
-        return lookup("loopx-core")
+        return PythonRuntimeDistribution(lookup("loopx-core"))
+
+    # The split release's loopx wheel contains only metadata and pins its Core
+    # owner. A full loopx wheel or an editable source install owns its own code.
+    try:
+        declared = getattr(installed, "requires", None)
+        if not declared:
+            return PythonRuntimeDistribution(installed)
+        version = installed.version
+        requirements = frozenset(requirement.replace(" ", "") for requirement in declared)
+        if f"loopx-core=={version}" not in requirements:
+            return PythonRuntimeDistribution(installed)
+        info = Path(f"loopx-{version}.dist-info")
+        records = distribution_recorded_files(installed)
+        if not records or any(
+            not path.is_relative_to(info) or ".." in path.parts or path in (info, info / "entry_points.txt")
+            for path in (Path(name) for name, _ in records)
+        ):
+            return PythonRuntimeDistribution(installed)
+        core = lookup("loopx-core")
+        if core.name == "loopx-core" and core.version == version:
+            return PythonRuntimeDistribution(core, requirements)
+    except (PackageNotFoundError, OSError, ValueError):
+        # Missing dependencies or unreadable metadata cannot establish ownership.
+        pass
+    return PythonRuntimeDistribution(installed)
 
 
 def distribution_record_path(item: PackagePath) -> Path:
@@ -125,7 +221,7 @@ def inspect_builtin_capability_distribution(
 ) -> dict[str, Any]:
     """Inspect companion capability installation, version, and file ownership."""
     if builtin_cli_present is None:
-        builtin_cli_present = find_spec("loopx.cli") is not None
+        builtin_cli_present = monolithic_cli_available()
     if builtin_cli_present:
         return {
             "distribution": distribution_name,
@@ -144,9 +240,17 @@ def inspect_builtin_capability_distribution(
         core_version: str | None = distribution("loopx-core").version
     except PackageNotFoundError:
         core_version = None
+    metadata_unreadable = False
     try:
         implementation = distribution(distribution_name)
     except PackageNotFoundError:
+        implementation = None
+    except (OSError, UnicodeError):
+        # Python 3.15 can read metadata while selecting a distribution.
+        # Discovery confirms installation without requiring readable metadata.
+        implementation = next(iter(Distribution.discover(name=distribution_name)), None)
+        metadata_unreadable = True
+    if implementation is None:
         return {
             "distribution": distribution_name,
             "installed": False,
@@ -161,8 +265,14 @@ def inspect_builtin_capability_distribution(
             "unowned_resources": [],
         }
 
+    version = None
+    if not metadata_unreadable:
+        try:
+            version = implementation.metadata.get("Version") or None
+        except (OSError, UnicodeError):
+            pass
     editable_flag = read_editable_direct_url(implementation)
-    invalid_metadata = editable_flag is None
+    invalid_metadata = version is None or editable_flag is None
     editable = bool(editable_flag)
     entries = distribution_recorded_files(implementation)
     package_parent = Path(__file__).resolve().parent.parent
@@ -204,7 +314,7 @@ def inspect_builtin_capability_distribution(
     reasons: list[str] = []
     if core_version is None:
         reasons.append("core_distribution_missing")
-    elif implementation.version != core_version:
+    elif version is not None and version != core_version:
         reasons.append("version_mismatch")
     if invalid_metadata:
         reasons.append("invalid_companion_metadata")
@@ -218,7 +328,7 @@ def inspect_builtin_capability_distribution(
         "distribution": distribution_name,
         "installed": True,
         "ready": not reasons,
-        "version": implementation.version,
+        "version": version,
         "core_version": core_version,
         "reason": reasons[0] if reasons else None,
         "reasons": reasons,
@@ -250,6 +360,92 @@ def builtin_capability_installed(
 WORKSPACE_DISTRIBUTION = "loopx-workspace"
 RESEARCH_DISTRIBUTION = "loopx-capability-research"
 BENCHMARK_TOOLKIT_DISTRIBUTION = "loopx-capability-benchmark-toolkit"
+CORE_RUNTIME_COMPANION_DISTRIBUTIONS = (
+    WORKSPACE_DISTRIBUTION,
+    BENCHMARK_TOOLKIT_DISTRIBUTION,
+    "loopx-capability-agent-turn-recall",
+    "loopx-capability-pull-request-review",
+    "loopx-capability-issue-fix",
+    RESEARCH_DISTRIBUTION,
+)
+
+_CORE_DEPENDENCY_CONSTRAINT = re.compile(
+    r"^\s*loopx[-_.]+core\s*(?:\[[^\]]+\]\s*)?\(?\s*(?:==|!=|<=?|>=?|~=|@)",
+    re.IGNORECASE,
+)
+
+
+def core_upgrade_requires_matched_release() -> bool:
+    """Preserve installed Core constraints that can apply to this environment."""
+    try:
+        for installed in distributions():
+            metadata = installed.metadata
+            if metadata is None or any(
+                not isinstance(value, str) or not value.strip()
+                for value in (metadata.get("Metadata-Version"), metadata.get("Name"), metadata.get("Version"))
+            ):
+                return True
+            if any(
+                _CORE_DEPENDENCY_CONSTRAINT.match(requirement) and _core_constraint_applies(requirement, installed)
+                for requirement in installed.requires or ()
+            ):
+                return True
+            if not _recorded_metadata_matches(installed):
+                return True
+        return False
+    except (OSError, ValueError, csv.Error):
+        # Unreadable peer metadata may contain a constraint on Core.
+        return True
+
+
+def _recorded_metadata_matches(installed: Distribution) -> bool:
+    # A truncated METADATA can still contain every required header. Check
+    # available wheel RECORD evidence before trusting an absent dependency.
+    record = installed.read_text("RECORD")
+    if record is None:
+        return True
+    for row in csv.reader(record.splitlines()):
+        if not row:
+            continue
+        # RECORD can use either separator on Windows.
+        name = row[0].replace("\\", "/")
+        if not name.endswith(".dist-info/METADATA"):
+            continue
+        _, checksum, size = row
+        if checksum or size:
+            content = installed.locate_file(name).read_bytes()
+            if size and len(content) != int(size):
+                return False
+            if checksum:
+                algorithm, expected = checksum.split("=", 1)
+                digest = hashlib.new(algorithm, content)
+                if not digest.digest_size:
+                    return False
+                if base64.urlsafe_b64encode(digest.digest()).rstrip(b"=").decode("ascii") != expected:
+                    return False
+    return True
+
+
+def _core_constraint_applies(requirement: str, installed: Distribution) -> bool:
+    if ";" not in requirement:
+        return True
+    try:
+        from packaging.requirements import Requirement
+
+        marker = Requirement(requirement).marker
+        if marker is None:
+            return True
+        provided_extras = installed.metadata.get_all("Provides-Extra")
+        if not provided_extras:
+            # Legacy metadata can reference an extra without declaring it.
+            return marker.evaluate(context="requirement")
+        # Installed metadata records possible extras, not the selected ones.
+        return any(marker.evaluate(environment={"extra": extra}) for extra in ("", *provided_extras))
+    except (KeyError, ModuleNotFoundError, ValueError):
+        # An unreadable condition cannot justify a standalone Core upgrade.
+        return True
+
+
 @dataclass(frozen=True)
 class PythonInstallOwner:
     manager: str
@@ -321,10 +517,10 @@ def python_distribution_upgrade_command(
     python_executable: str,
     doctor_command: str,
     distribution_name: str = "loopx",
+    standalone_core_qualified: bool = False,
 ) -> str | None:
-    if distribution_name == "loopx-core":
-        # Core may share its version with installed peers that pin it exactly.
-        # An unqualified package upgrade can break that composition.
+    if distribution_name == "loopx-core" and not standalone_core_qualified:
+        # Doctor qualifies its installed Core and checks for companion constraints.
         return None
     if owner.manager == "pipx":
         package_command = f"pipx upgrade {shlex.quote(owner.environment or distribution_name)}"

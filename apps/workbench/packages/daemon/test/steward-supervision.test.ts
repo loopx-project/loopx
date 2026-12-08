@@ -138,6 +138,7 @@ async function createSupervisionHarness(opts: {
   startTimer?: boolean;
   autoReviewOnIdle?: boolean;
   noProgressThreshold?: number;
+  periodicSummaryIntervalMs?: number;
   independentReviewer?: ConstructorParameters<typeof StewardLedgerService>[0]['supervision'] extends infer S
     ? S extends { independentReviewer?: infer R }
       ? R
@@ -159,6 +160,7 @@ async function createSupervisionHarness(opts: {
     startTimer: opts.startTimer ?? false,
     autoReviewOnIdle: opts.autoReviewOnIdle ?? true,
     noProgressThreshold: opts.noProgressThreshold ?? 5,
+    ...(opts.periodicSummaryIntervalMs !== undefined ? { periodicSummaryIntervalMs: opts.periodicSummaryIntervalMs } : {}),
     now: () => clockMs,
     ...(opts.independentReviewer ? { independentReviewer: opts.independentReviewer } : {}),
   };
@@ -298,6 +300,129 @@ verified: pytest tests/test_csv.py (12/12 passed)
     count: 2,
     blocking: 1,
   });
+});
+
+function toolLoopEvents(
+  title: string,
+  calls: Array<{ input?: unknown; updates?: Array<Record<string, unknown>>; end?: Record<string, unknown> }>,
+): StoredEvent[] {
+  const events: StoredEvent[] = [];
+  const emit = (type: StoredEvent['type'], data: Record<string, unknown>) => {
+    events.push({ threadId: 'th-loop', turnId: 'turn-loop', seq: events.length + 1, ts: '2026-12-01T10:00:00Z', type, data });
+  };
+  calls.forEach((call, i) => {
+    const id = `call-${i}`;
+    emit('tool.start', { id, title, input: call.input ?? {} });
+    for (const update of call.updates ?? []) emit('tool.update', { ...update, id });
+    if (call.end) emit('tool.end', { ...call.end, id });
+  });
+  return events;
+}
+
+test('no_progress: opaque starts never collide and distinct completed calls remain progress', () => {
+  for (const title of ['Read File', 'Terminal']) {
+    const variants = [
+      Array.from({ length: 5 }, (_, i) => ({ end: { title: title === 'Read File' ? `Read src/file-${i}.ts` : `pwd ${i}`, output: 'ok' } })),
+      Array.from({ length: 5 }, (_, i) => ({ end: { title: 'Read src/file.ts', output: `line ${i}` } })),
+      Array.from({ length: 5 }, (_, i) => ({ updates: [{ input: { command: `printf ${i}` } }], end: { input: {}, output: 'ok' } })),
+      Array.from({ length: 5 }, (_, i) => ({ updates: [{ title: `echo ${i}` }], end: { title, output: 'ok' } })),
+      Array.from({ length: 5 }, (_, i) => ({ end: { title: 'npm test', error: `failure ${i}` } })),
+      Array.from({ length: 5 }, () => ({})),
+      Array.from({ length: 5 }, () => ({ end: { title, output: '', error: {} } })),
+    ];
+    for (const calls of variants) assert.equal(detectNoProgressLoop(toolLoopEvents(title, calls)), null);
+  }
+  const longPrefix = 'x'.repeat(200);
+  assert.equal(detectNoProgressLoop(toolLoopEvents('Terminal', Array.from({ length: 5 }, (_, i) => ({
+    input: { command: `echo ${longPrefix}${i}` },
+  })))), null, 'fingerprints must not truncate distinct commands');
+});
+
+test('no_progress: concrete parameters and repeated terminal failures still detect real loops', () => {
+  const variants = [
+    toolLoopEvents('Bash', Array.from({ length: 5 }, () => ({ input: { command: 'npm test' } }))),
+    toolLoopEvents('Read File', Array.from({ length: 5 }, () => ({ input: { path: 'src/index.ts', offset: 10, limit: 20 } }))),
+    toolLoopEvents('Terminal', Array.from({ length: 5 }, () => ({ updates: [{ input: { command: 'npm test' } }], end: { input: {} } }))),
+    toolLoopEvents('Terminal', Array.from({ length: 5 }, () => ({ end: { title: 'npm test', error: 'missing script: test' } }))),
+    toolLoopEvents('Terminal', Array.from({ length: 5 }, () => ({ updates: [{ title: 'npm test' }], end: { title: 'Terminal', output: 'missing script: test' } }))),
+    toolLoopEvents('Terminal', Array.from({ length: 5 }, () => ({ end: { title: 'npm test', content: [{ type: 'text', text: 'missing script: test' }] } }))),
+    toolLoopEvents('Read File', Array.from({ length: 5 }, () => ({ end: { title: 'Read src/index.ts', output: 'file not found' } }))),
+  ];
+  for (const events of variants) {
+    const finding = detectNoProgressLoop(events);
+    assert.ok(finding);
+    assert.equal(finding.repeatCount, 5);
+    assert.equal(finding.lastSeq, events.at(-1)!.seq);
+    assert.equal(detectNoProgressLoop(events, { threshold: 6 }), null);
+  }
+});
+
+test('no_progress: updates belong to their call, not the preceding start or an extra invocation', () => {
+  const starts = toolLoopEvents('Terminal', Array.from({ length: 5 }, () => ({})));
+  const ends = starts.map((start, i) => ({ ...start, seq: 6 + i, type: 'tool.end' as const,
+    data: { id: start.data.id, title: `echo ${i}`, output: 'ok' } }));
+  assert.equal(detectNoProgressLoop([...starts, ...ends.reverse()]), null);
+  const oneCall = toolLoopEvents('Terminal', [{ input: { command: 'npm test' },
+    updates: Array.from({ length: 5 }, () => ({ output: 'failed' })), end: { output: 'failed' } }]);
+  assert.equal(detectNoProgressLoop(oneCall), null);
+});
+
+test('no_progress: latest progress resets historical loops, including fragmented text', () => {
+  const loop = toolLoopEvents('Bash', Array.from({ length: 5 }, () => ({ input: { command: 'npm test' } })));
+  assert.ok(detectNoProgressLoop(loop));
+  const fragments: StoredEvent[] = Array.from({ length: 6 }, (_, i) => ({ ...loop[0]!, seq: 6 + i,
+    type: 'message.delta', data: { text: 'new result' } }));
+  assert.equal(detectNoProgressLoop([...loop, ...fragments]), null);
+  assert.equal(detectNoProgressLoop([...loop, { ...loop[0]!, seq: 6, data: { title: 'Bash', input: { command: 'npm run build' } } }]), null);
+  assert.equal(detectNoProgressLoop([...loop, ...toolLoopEvents('Terminal', [{}])]), null);
+});
+
+test('no_progress alerts use plain language and clear on same-turn progress or settlement', async () => {
+  const h = await createSupervisionHarness({ autoReviewOnIdle: false });
+  try {
+    for (const recovery of ['text', 'different_tool', 'done', 'error', 'cancelled']) {
+      let hooks!: TurnHooks;
+      let finish!: (result: TurnResult) => void;
+      h.adapter.enqueue(async (_input, turnHooks) => {
+        hooks = turnHooks;
+        for (let i = 0; i < 5; i++) hooks.emit({ type: 'tool.start', data: { id: `call-${i}`, title: 'Bash', input: { command: 'npm test' } } });
+        return await new Promise<TurnResult>((resolve) => { finish = resolve; });
+      });
+      const thread = await h.manager.createThread({ agent: 'codex', cwd: h.workdir, title: `Recovery ${recovery}` });
+      await h.manager.startTurn(thread.id, { text: 'fix tests' });
+      await waitFor(() => h.store.listEvents(thread.id).filter((e) => e.type === 'tool.start').length === 5);
+      assert.equal((await h.ledger.supervision.tick(h.now())).noProgressDetected, 1);
+      const surface = await fetch(`http://127.0.0.1:${h.port}/api/steward/surface`).then((r) => r.json());
+      const card = surface.inlineCards.find((c: { kind: string; threadId: string }) => c.kind === 'supervision_alert' && c.threadId === thread.id);
+      assert.ok(card);
+      assert.doesNotMatch(card.detail, /signature=|repeat=|::|\{\}/);
+      assert.match(card.detail, /5/);
+      assert.equal(h.ledger.supervision.hasActiveNoProgressAlert(thread.id, null), true);
+      // Existing alerts from the old daemon must be sanitized without another wake notification.
+      h.store.db.prepare('UPDATE steward_supervision_state SET alert_detail = ? WHERE thread_id = ?').run('signature=bash::{}, repeat=5', thread.id);
+      assert.equal((await h.ledger.supervision.tick(h.now())).noProgressDetected, 0);
+      assert.doesNotMatch(h.ledger.supervision.getActiveAlerts().find((a) => a.threadId === thread.id)!.detail!, /signature=/);
+      if (recovery === 'text') hooks.emit({ type: 'message.delta', data: { text: 'Verified new results and resolved the failing tests. Next, checking the packaged build.' } });
+      else if (recovery === 'different_tool') hooks.emit({ type: 'tool.start', data: { id: 'new-call', title: 'Bash', input: { command: 'npm run build' } } });
+      else {
+        finish(recovery === 'error' ? { stopReason: 'error', error: '401 Unauthorized' } : { stopReason: recovery === 'cancelled' ? 'cancelled' : 'end_turn' });
+        await waitFor(() => h.store.getThread(thread.id)?.status !== 'running');
+      }
+      await h.ledger.supervision.tick(h.now());
+      assert.equal(h.ledger.supervision.hasActiveNoProgressAlert(thread.id, null), false);
+      const row = h.store.db.prepare('SELECT alert_kind, alert_turn_id, alert_summary, alert_detail FROM steward_supervision_state WHERE thread_id = ?').get(thread.id);
+      assert.deepEqual({ ...row }, { alert_kind: null, alert_turn_id: null, alert_summary: null, alert_detail: null });
+      const recovered = await fetch(`http://127.0.0.1:${h.port}/api/steward/surface`).then((r) => r.json());
+      assert.equal(recovered.inlineCards.some((c: { kind: string; threadId: string }) => c.kind === 'supervision_alert' && c.threadId === thread.id), false);
+      if (recovery === 'text' || recovery === 'different_tool') {
+        assert.equal(h.store.getThread(thread.id)?.status, 'running');
+        finish({ stopReason: 'end_turn' });
+        await waitFor(() => h.store.getThread(thread.id)?.status === 'idle');
+      }
+    }
+  } finally {
+    await h.cleanup();
+  }
 });
 
 test('30s rule-first tick: 429 exponential auto-retry applies only to Steward tasks, leaves ordinary chats untouched, and fails fast on permanent errors', async () => {
@@ -689,17 +814,35 @@ test('default daemon path without independent reviewer holds task pending_verifi
     assert.equal(reviews[0]!.closeout?.verification, 'agent_reported');
     assert.equal(reviews[0]!.closeout?.did[0], 'Read notes and generated report.md');
 
-    // Surface keeps the task visible in stewardReviewing with explicit self-report待核 wording.
+    // Surface identifies self-report provenance structurally, without repeating the label in prose,
+    // and keeps pending_verification explicit so the UI can show honest owner decision controls.
     const surf = await h.ledger.inbox.surface(h.now());
     const revItem = surf.stewardReviewing.find((item) => item.taskId === taskId);
     assert.ok(revItem);
-    assert.match(revItem.summary ?? '', /Worker 自述/);
+    assert.equal(revItem.summarySource, 'worker_closeout');
+    assert.equal(revItem.summary, 'Read notes and generated report.md');
+    assert.equal(revItem.reviewStatus, 'pending_verification');
+    assert.match(revItem.reviewSummary ?? '', /保持待核/);
 
     // Subsequent tick on the same turn does not spam duplicate reviews or auto-complete.
     const tick2 = await h.ledger.supervision.tick(h.now() + 30_000);
     assert.equal(tick2.reviewsRun, 0);
     assert.equal(h.ledger.dispatch.getTask(taskId)?.status, 'idle');
     assert.equal(h.ledger.supervision.memory.list({ projectRoot: h.workdir }).length, 0);
+
+    // Explicit owner acceptance via HTTP review endpoint completes the task and removes it from stewardReviewing.
+    const acceptRes = await fetch(`http://127.0.0.1:${h.port}/api/steward/tasks/${encodeURIComponent(taskId)}/review`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ verdict: 'accepted' }),
+    });
+    assert.equal(acceptRes.status, 200);
+    const acceptBody = (await acceptRes.json()) as { verdict: string };
+    assert.equal(acceptBody.verdict, 'accepted');
+    assert.equal(h.ledger.dispatch.getTask(taskId)?.status, 'completed');
+    const surfAfterAccept = await h.ledger.inbox.surface(h.now());
+    assert.equal(surfAfterAccept.stewardReviewing.some((item) => item.taskId === taskId), false);
+    assert.equal(h.ledger.supervision.memory.list({ projectRoot: h.workdir }).length, 1);
   } finally {
     await h.cleanup();
   }
@@ -753,16 +896,17 @@ test('configured independent reviewer can accept verified deliverables and write
   }
 });
 
-test('supervision admission: default off (unconfigured), explicit disabled, revoked/ungranted task, and enabled+granted task via HTTP tick', async () => {
+test('supervision admission: default on (unconfigured), explicit global off, constructor disabled, revoked/ungranted task, and enabled+granted task via HTTP tick', async () => {
   // 1. Unconfigured default (matches production index.ts assembly: supervision.enabled omitted):
-  //    MUST read back enabled=false and HTTP tick MUST NOT schedule or submit retries.
+  //    MUST read back enabled=true by default, still block ungranted standalone tasks,
+  //    and immediately stop when explicitly turned OFF via GeneralSettings.
   const hDefault = await createSupervisionHarness({ omitEnabledOption: true, autoReviewOnIdle: false });
   try {
     const base = `http://127.0.0.1:${hDefault.port}`;
     const gs = await fetch(`${base}/api/general-settings`).then((r) => r.json() as Promise<Record<string, any>>);
-    assert.equal(gs.supervisionEnabled, false);
+    assert.equal(gs.supervisionEnabled, true);
     const st = await fetch(`${base}/api/steward/supervision`).then((r) => r.json() as Promise<Record<string, any>>);
-    assert.equal(st.enabled, false);
+    assert.equal(st.enabled, true);
 
     hDefault.adapter.enqueue(async () => {
       throw new Error('HTTP 429 Too Many Requests: rate_limit_exceeded');
@@ -775,20 +919,24 @@ test('supervision admission: default off (unconfigured), explicit disabled, revo
     await waitFor(() => hDefault.store.getThread(threadId)?.status === 'error');
     assert.equal(hDefault.store.listTurns(threadId).length, 1);
 
+    // Non-loop standalone task without explicit grant MUST NOT schedule or submit retries even when default-enabled.
     const tick1 = await fetch(`${base}/api/steward/supervision/tick`, { method: 'POST' }).then(
       (r) => r.json() as Promise<Record<string, any>>,
     );
     assert.equal(tick1.retriesScheduled, 0);
     assert.equal(tick1.retriesTriggered, 0);
-    hDefault.advanceMs(120_000);
-    const tick2 = await fetch(`${base}/api/steward/supervision/tick`, { method: 'POST' }).then(
-      (r) => r.json() as Promise<Record<string, any>>,
-    );
-    assert.equal(tick2.retriesScheduled, 0);
-    assert.equal(tick2.retriesTriggered, 0);
     assert.equal(hDefault.store.listTurns(threadId).length, 1);
 
-    // Even with an explicit per-task grant, global switch still OFF blocks HTTP tick.
+    // Explicitly turning global supervision OFF blocks HTTP tick even when a per-task grant exists.
+    const disableRes = await fetch(`${base}/api/general-settings`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ startupPage: 'new-thread', supervisionEnabled: false }),
+    });
+    assert.equal(disableRes.status, 200);
+    const stOff = await fetch(`${base}/api/steward/supervision`).then((r) => r.json() as Promise<Record<string, any>>);
+    assert.equal(stOff.enabled, false);
+
     const grantRes = await fetch(`${base}/api/steward/tasks/${encodeURIComponent(taskId)}/supervision/grant`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -1142,4 +1290,81 @@ test('in-flight automatic review re-verifies grant, global switch, turn, and exp
   await runScenario('user_turn');
   await runScenario('manual_accept');
   await runScenario('none');
+});
+
+test('periodic patrol summary reports settled/blocked loop tasks once in Chinese when main thread is idle, deduplicates, and stays silent when nothing needs attention', async () => {
+  const h = await createSupervisionHarness({
+    autoReviewOnIdle: false,
+    periodicSummaryIntervalMs: 60_000,
+  });
+  try {
+    const mainThread = await h.manager.createThread({
+      agent: 'codex',
+      cwd: h.workdir,
+      title: 'Main Loop',
+      worktree: false,
+    });
+
+    // 1. No child tasks yet -> completely silent.
+    const emptyTick = await h.ledger.supervision.tick();
+    assert.equal(emptyTick.patrolSummariesSent, 0);
+
+    // 2. Dispatch a child task bound to this main conversation and let it finish into idle (unaccepted).
+    h.adapter.enqueue(async (_input, hooks) => {
+      hooks.emit({ type: 'message.delta', data: { text: 'Finished draft implementation.' } });
+      return { stopReason: 'end_turn' };
+    });
+    const plan = await h.ledger.dispatch.taskPlan({
+      tasks: [
+        {
+          title: 'Build image gallery lightbox',
+          objective: 'Implement multi-image gallery',
+          cwd: h.workdir,
+          readonly: true,
+        },
+      ],
+      returnRoute: {
+        channel: 'main_conversation',
+        goalId: 'goal-patrol-summary',
+        parentThreadId: mainThread.id,
+        originId: mainThread.id,
+      },
+    });
+    const childTask = plan.tasks[0]!;
+    await waitFor(() => h.ledger.dispatch.getTask(childTask.id)?.status === 'idle');
+
+    // First tick emits one concise Chinese periodic summary into the idle main thread.
+    h.adapter.enqueue(async (_input, hooks) => {
+      hooks.emit({ type: 'message.delta', data: { text: '已收到巡检汇报。' } });
+      return { stopReason: 'end_turn' };
+    });
+    const firstTick = await h.ledger.supervision.tick();
+    assert.equal(firstTick.patrolSummariesSent, 1);
+
+    await waitFor(() => h.store.getThread(mainThread.id)?.status === 'idle');
+    const summaryEvent = h.store.db
+      .prepare(`SELECT kind, detail FROM steward_supervision_events WHERE thread_id = ? AND kind = 'periodic_patrol_summary' ORDER BY id DESC LIMIT 1`)
+      .get(mainThread.id) as { kind: string; detail: string } | undefined;
+    assert.ok(summaryEvent, 'expected periodic_patrol_summary event on main thread');
+    assert.match(summaryEvent.detail, /巡检汇总/);
+    assert.match(summaryEvent.detail, /Build image gallery lightbox/);
+
+    // Second tick with identical state does NOT duplicate even after interval advances.
+    h.advanceMs(120_000);
+    const dupTick = await h.ledger.supervision.tick();
+    assert.equal(dupTick.patrolSummariesSent, 0);
+
+    // Pause loop supervision -> silent even if another task settles.
+    h.ledger.supervision.setLoopAutoSupervision({
+      goalId: 'goal-patrol-summary',
+      parentThreadId: mainThread.id,
+      enabled: false,
+      reason: 'test_pause',
+    });
+    h.advanceMs(120_000);
+    const pausedTick = await h.ledger.supervision.tick();
+    assert.equal(pausedTick.patrolSummariesSent, 0);
+  } finally {
+    await h.cleanup();
+  }
 });

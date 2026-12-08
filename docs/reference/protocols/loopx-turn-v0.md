@@ -267,15 +267,15 @@ the adapter, use a v0-compatible adapter and omit the declaration or pass
 `loopx_turn_host_request_v0`. Recovery with a saved typed result continues
 without launching an adapter.
 
-New generic and built-in Codex CLI v1 Turns on POSIX bind the original
-capture's byte digest in
+New generic, built-in Codex CLI, and managed Codex App Server v1 Turns on
+POSIX bind the original capture's byte digest in
 `detail_ref.captured_decision.sha256`. The shared model renderer exposes
 `detail_ref.context_read` for details needed during the Turn. Add one
 `--select '<pointer>'` per known field in the same command. If a pointer is
 rejected, use `recovery_command` to locate it in the same capture and correct
 the selection. Follow `next_command` through the remaining pages when needed.
-In a restricted built-in Codex CLI session, the shell uses the existing local
-stdio transport for the reader and its continuation commands.
+Restricted built-in Codex CLI sessions and managed App Server shells use the
+existing local stdio transport for the reader and its continuation commands.
 The reader checks the digest on every read. If the capture is missing or its
 digest differs, restore the original before dependent work. The v1 adapter
 still receives its complete inline `work_contract`, and
@@ -283,11 +283,12 @@ still receives its complete inline `work_contract`, and
 For a journal-bound `cat` reader, the Windows Host prompt uses a literal
 PowerShell read of that same UTF-8 file.
 
-POSIX 上新建的 generic 与内置 Codex CLI v1 Turn 会在 `detail_ref.captured_decision.sha256` 里
-绑定原始快照的字节摘要。共享模型呈现通过 `detail_ref.context_read` 补读本轮所需
+POSIX 上新建的 generic、内置 Codex CLI 与受管理 Codex App Server v1 Turn 会在
+`detail_ref.captured_decision.sha256` 里绑定原始快照的字节摘要。共享模型呈现通过 `detail_ref.context_read` 补读本轮所需
 细节。在同一命令中为每个已知字段加一个 `--select '<pointer>'`。路径定位失败时，
 按 `recovery_command` 在同一份捕获中查找并修正选择。必要时沿 `next_command`
-读取余页。受沙箱限制的内置 Codex CLI shell 用现有的本地 stdio 传输运行读命令和续读命令。
+读取余页。受沙箱限制的内置 Codex CLI 会话和受管理 App Server shell 都用现有的本地 stdio
+传输运行读命令和续读命令。
 读入口逐页校验摘要。快照丢失或摘要不符时，先恢复原始快照，再推进依赖它的工作。
 v1 适配器继续接收完整的内联 `work_contract`，现有调用方也可通过
 `detail_ref.full_decision` 读取原始 JSON。
@@ -496,9 +497,12 @@ incomplete. UTF-8 characters split across byte chunks remain intact. Raw Host
 output is not written to LoopX state.
 
 Generic results require complete output and zero exit status. Codex retains its
-existing separate typed result-file contract: incomplete diagnostics do not
-invent a failure category, and a validated result file remains usable. Timeout
-still preserves the observed opaque session for the existing retry path. No
+separate typed result contract. Timeout preserves the observed opaque session
+for the existing retry path. A completed native Codex turn can also use that path
+when the returned text fails JSON decoding, contains a non-object, or lacks
+required native evidence, provided the original session binding was saved.
+Its recovery record binds that session by digest. Explicit retry rechecks that
+proof before dispatch and at launch. The digest stays out of the model input. No
 process observation certifies Todo completion, refunds spend or rolls back an
 external effect; independent validation and settlement keep their owners.
 
@@ -522,18 +526,50 @@ Other host contracts are unchanged.
 ### Repeatable Codex CLI Qualification
 
 `turn run-once --host codex-cli --codex-controller-worker-preview <subdir>`
-selects an isolated source preview. Use `--execution-mode isolated-headless`,
-`--iteration-context fresh`, `--codex-sandbox workspace-write`, a finite
-`--timeout-seconds`, and the existing independent validation command. The
+selects an isolated source preview that starts with fresh sessions. Use
+`--codex-sandbox workspace-write`, a finite positive `--timeout-seconds`, and
+the existing independent validation command. The
 physical subdirectory must match the admitted Goal and Todo write scopes.
+The validation executable must resolve outside that subdirectory. Core checks
+the resolved executable again before postcondition validation.
 Both roles use that directory. The Controller receives the complete C1 input;
 the Worker receives the scoped instruction and returns findings and relative
 artifact references. The existing project permission profile limits both roles
-and disables native MCP tools for the preview.
+and disables native MCP tools for the preview. An automatic context strategy
+from the CLI or Goal policy is incompatible with a new role preview. The CLI
+rejects that combination before the Turn's start hooks. Use
+`--context-strategy-mode off` for a role preview on a Goal with automatic
+strategy configured.
 
 The original Turn journal records the profile and the opaque native sessions
 observed for its Host attempt. `turn inspect-journal` projects the attempt and
-observed roles without session IDs. It reads the most recent atomic checkpoint
+observed roles without session IDs. `codex_role_configuration` reports the
+effective host, execution mode, whether the pair started fresh or continued,
+and whether operator input was enabled at launch. Workbench reads the same
+configuration with the original Controller's native history.
+A role dry run of `turn run-once` returns the same configuration as a
+prospective profile. In Workbench, open the Goal details of a writable Codex
+conversation and choose **Check Controller/Worker configuration**. Select a
+Todo with an independent validation executable declared by its owner. Enter the
+Worker subdirectory and a positive time limit, then check the configuration.
+The dry run verifies the same Goal, Todo, executable and write scope used at
+launch. It starts no session and changes no Goal, Turn journal or quota.
+Confirming starts the reviewed Turn. The original receipt appears at the top of
+the section and is read again when the section is reopened.
+
+| Operator choice | CLI equivalent |
+| --- | --- |
+| Todo and its declared validator | `--todo-id <todo-id> --validation-from-task` |
+| Worker directory and time limit | `--codex-controller-worker-preview <subdir> --timeout-seconds <seconds>` |
+| Turn-only retry with automatic context off | `--context-strategy-mode off` |
+| Confirm the reviewed launch | `--execute --expect-role-launch-fingerprint <value>` with the same `--turn-instance-id` |
+
+With an explicit instance and Todo validator, the dry run supplies
+`role_launch_fingerprint`. Confirm with those same inputs. Core rejects a
+changed review before Turn preparation. Workbench shows this refusal and allows a
+new check. For readback, use `turn inspect-journal
+--turn-instance-id <id>` with the original Goal and Agent. Existing CLI callers
+may still pass their own independent validator. The CLI reads the most recent atomic checkpoint
 while execution retains the mutation lock. `--watch` also emits changes to
 `codex_role_preview.native_calls` within a phase. Each role entry exposes
 the sequence of its latest recorded call and whether its result was observed.
@@ -558,7 +594,8 @@ read-only measurement evidence for the CLI and benchmark worker. Replay and
 recovery reuse it without repricing tokens or booking usage.
 
 For a new Turn, keep the preview workspace and Codex profile and supply
-`--iteration-context resume --codex-controller-worker-continue-from <turn-key>`.
+`--codex-controller-worker-continue-from <turn-key>`. Existing callers can still
+pass an explicit `--iteration-context` that matches the selected profile.
 The predecessor must be committed for the same Goal creation, Agent and session
 scope. Both role histories must still end at their matching native completions.
 The journal records the Worker delivery and the Controller input together
@@ -580,11 +617,32 @@ An observed executor loss closes intake for new inputs. Retrying an accepted
 input with the same operation ID and content returns its original receipt.
 
 `--codex-controller-worker-preview <subdir>` 是显式选择的隔离源码预览。通过现有
-`turn run-once --host codex-cli` 入口，使用 isolated-headless、fresh、workspace-write、
-有限超时和独立校验。共享子目录须与原准入 Goal 和 Todo 的写入范围一致。Controller 接收
+`turn run-once --host codex-cli` 入口启动新的隔离会话，需要显式 workspace-write、
+有限正数超时和独立校验。共享子目录须与原准入 Goal 和 Todo 的写入范围一致。Controller 接收
 完整 C1 输入。Worker 接收有范围的指令，返回发现和工作区相对产物引用。
+校验程序的可执行文件须解析到该子目录之外。Core 在执行后置校验前重新核对该文件的解析结果。
+新的双角色预览与 CLI 或 Goal 配置的自动上下文策略互斥，CLI 在 Turn 启动钩子前拒绝。
+Goal 已配置自动策略时，可用 `--context-strategy-mode off` 启动双角色预览。
 原 Turn 日志保存 profile 和本次 Host 尝试观察到的原生会话。`turn inspect-journal` 可以
-读回尝试序号与角色，省略会话 ID。执行者持有修改锁期间，查看命令可读最近一次原子提交的
+读回尝试序号与角色，省略会话 ID。`codex_role_configuration` 展示实际宿主、执行模式、
+新建或沿用角色会话，以及启动时是否开启补充消息。Workbench 在原 Controller 的原生记录中
+读回同一配置。双角色 `turn run-once` 的只读预检以相同格式返回拟采用的配置。在 Workbench
+打开有写权限的 Codex 对话的目标详情，选择 **检查 Controller/Worker 配置**。选择由负责人声明了
+独立校验程序的待办，填写 Worker 子目录和正数执行上限，再检查配置。预检核对启动会使用的
+Goal、待办、独立校验程序和写入范围。检查不会启动会话、写入 Goal 或 Turn 日志，也不会扣额。
+确认后启动已检查的 Turn。原回执显示在该栏顶部，重新打开时会再次读取。
+
+| 操作项 | CLI 对应参数 |
+| --- | --- |
+| 待办及其声明的校验程序 | `--todo-id <todo-id> --validation-from-task` |
+| Worker 目录与执行上限 | `--codex-controller-worker-preview <subdir> --timeout-seconds <seconds>` |
+| 仅关闭本次 Turn 的自动上下文并重试 | `--context-strategy-mode off` |
+| 确认启动已检查的 Turn | 沿用同一 `--turn-instance-id`，传入 `--execute --expect-role-launch-fingerprint <value>` |
+
+预检在显式提供 Turn 实例和待办校验程序时返回 `role_launch_fingerprint`。确认时沿用相同的输入。
+配置已变更时，Core 会在准备 Turn 前拒绝启动。Workbench 会说明拒绝原因，并允许重新检查。可用原 Goal、Agent 和 `turn inspect-journal
+--turn-instance-id <id>` 读回。旧 CLI 调用仍可直接提供独立校验程序。执行者持有修改锁期间，
+查看命令可读最近一次原子提交的
 检查点。`--watch` 会在同一阶段内发出 `codex_role_preview.native_calls` 的变化，各角色仅
 展示最近一次已记录调用的序号和是否观察到结果。记录先于启动，结果未观测时，调用是否启动
 或仍在运行均无法从该记录确定。旧日志可以省略这些条目。每次角色调用恢复自己的会话。Core 中断后，用
@@ -599,8 +657,8 @@ input with the same operation ID and content returns its original receipt.
 从原回执读取这份测量。恢复和重放沿用快照，额度结算沿用原路径。
 
 新 Turn 沿用预览工作区和 Codex profile，并提供
-`--iteration-context resume --codex-controller-worker-continue-from <turn-key>`。
-前驱已结算，且须匹配 Goal 原创建回执、Agent 与会话范围。两个会话末尾都须保留匹配的
+`--codex-controller-worker-continue-from <turn-key>`。旧调用仍可显式传入与实际模式一致的
+`--iteration-context`。前驱已结算，且须匹配 Goal 原创建回执、Agent 与会话范围。两个会话末尾都须保留匹配的
 原生完成记录。日志在发送 Controller 输入前一并写下 Worker 交接和 Controller 输入的指纹。
 最终用量丢失时，已恢复的 Turn 仍可凭两份完成记录作为前驱。新 Turn 通过原工作、额度和
 范围检查后独立结算。接续时显式指定模型，用量
@@ -782,6 +840,20 @@ Boolean values mean checkpointed execution or no recorded attempt; `null` means
 unknown. A saved Host attempt precedes launch confirmation; a `prepared` writeback
 or spend is not a commit receipt. Inconsistent/foreign identity or phase lineage
 supplies only unknown effect facts. A scheduler phase does not imply host acknowledgement.
+
+`host_attempt_runtime` reports the LoopX release identity captured with each
+Host reservation. Join its `identities` to `host_attempt_usage` using the attempt
+number from the same Turn. A verified installed snapshot can have an identity
+before launch and even when usage is unavailable. Earlier or unqualified
+reservations count as `unidentified_attempts` when the section is present. The
+section is absent when no identities were captured. Inspection and replay use
+only the saved identities. A retry records its own runtime release.
+
+`host_attempt_runtime` 随 Host 尝试预留记录当时运行的 LoopX 发布标识。通过同一 Turn
+的尝试编号，可将 `identities` 与 `host_attempt_usage` 关联。来自已核验安装快照的标识
+可先于启动落盘，也可在用量缺失时回读。该字段出现时，旧尝试或来源无法核验的尝试计入
+`unidentified_attempts`。没有采集到发布标识时省略该字段。检查和回放使用已保存的标识，
+重试记录自己的运行版本。
 
 `host_attempt_usage` reports the numbered Host attempts with observed token
 counts. The Codex CLI path requires an explicit model and one complete Turn with
@@ -1338,6 +1410,14 @@ writeback ordering.
 
 ## Cross-Iteration Context Policy
 
+For a ready Codex CLI Turn, `turn plan --include-transaction-detail` observes
+the same scoped native binding as `turn run-once`. Planning is read-only.
+Execution rechecks the Goal lifetime and binding before dispatch.
+
+对已就绪的 Codex CLI Turn，`turn plan --include-transaction-detail` 和
+`turn run-once` 查询同一范围内的原生会话绑定。计划查询只读。执行在启动宿主前
+复核 Goal 实例和会话绑定。
+
 Each `turn plan` or `turn run-once` invocation declares an iteration context
 policy independently from the Todo and Goal lifecycle:
 
@@ -1348,8 +1428,19 @@ policy independently from the Todo and Goal lifecycle:
   isolates conversations per Todo. These scopes use separate persistence keys;
   existing Todo-scoped bindings are not automatically adopted into agent scope.
 - `fresh` starts a clean session. After a native ID is observed, that session
-  replaces the binding for the selected scope, including on timeout. It implies
-  no new Todo, successor, retry, progress or Goal.
+  normally replaces the binding for the selected scope, including on timeout.
+  It implies no new Todo, successor, retry, progress or Goal.
+
+When a qualified `EpochReset` supplies fresh context for a Codex exec or an
+ordinary OAR-backed DSH Turn, the observed session remains a candidate until
+independent validation passes and the original Turn settles. A failed Turn keeps
+the previous binding. The final write compares that binding with the original
+snapshot. If a newer binding exists, it wins. `session_binding_updated` reports
+the result of an attempted adoption.
+
+经核验的 `EpochReset` 为 Codex exec 或使用 OAR 的普通 DSH Turn 提供新会话上下文时，
+独立验收通过并完成原 Turn 结算后才采用候选会话。失败时保留原绑定。写入时对比原绑定
+快照，已有更新的绑定优先。`session_binding_updated` 回报采用尝试的结果。
 
 The Codex exec binding includes the exact Goal lifetime where available and a
 profile digest for agent scope: workspace, Codex home/settings, executable,
@@ -1423,11 +1514,22 @@ the unique journal for the original Goal, Agent and instance before entering
 that same path. Missing, unreadable or ambiguous history stops recovery before
 Host invocation. Use a fresh instance ID for a new admission.
 
+Resending an executing CLI command that includes the original Turn instance ID
+can return its recorded terminal result through the same recovery path. The
+dispatch receipt, original start arguments and journal settlement identity
+must agree. Contradictory terminal receipts stop recovery before a capability
+callback. Use explicit resume for older journals without start evidence or
+for an unfinished dispatched Turn.
+
 中文：显式 resume 先读原计划，不为恢复另建一次选任务、TurnEnvelope 或 Turn-start
 上下文、inbox 同步和 recall。原身份／Goal 生命周期、journal／Session 恢复、provider
 当前校验与写回后恢复流程保持；失败重试仍受既有有界策略约束。若包含 key 的回包丢失，可用
 `--resume-turn-instance-id ID` 按原 Goal、Agent 和轮次定位唯一 journal，再进入相同
 恢复流程。历史缺失、不可读或不唯一时停在 Host 调用前。新准入使用新轮次 ID。
+
+带原轮次 ID 的执行命令按原参数重发时，可沿同一恢复路径取回已终结结果。派发回执、
+原启动参数和 journal 结算身份必须一致。终态回执矛盾时在能力回调前停止。旧 journal
+缺少启动参数证据，或已派发轮次尚未终结时，使用显式 resume。
 
 When opted in with `--context-strategy-mode auto` (default `off`; an explicit `off`
 from the CLI or benchmark worker overrides any Goal-level policy), the
@@ -1450,6 +1552,17 @@ if the source moved—and failed-candidate rollback restores the backed-up
 binding under the native session lock only if the persisted binding is still
 that candidate. The backup belongs to the Turn that staged it and is retired
 after rollback. A later explicit `fresh` Turn owns its observed native binding.
+
+Context-strategy telemetry reports the last cumulative provider token snapshot
+from the same complete rollout capture used to measure source size. A matching
+native session header and a unique source file establish the binding. Duplicate
+requests or repeated equal snapshots do not add usage. Missing or inconsistent
+counters remain unknown. A changed, ambiguous or unreadable source invalidates
+a staged handoff when the native source is checked before dispatch.
+
+上下文策略从同一份完整的原生 rollout 读取体积和最后一条累计 token 快照。文件需唯一，
+且会话头与已绑定的原生会话一致。重复的请求记录和同值快照不会重复计入用量。用量缺失
+或计数不一致时保留未知。投递前发现原生来源已变更、不唯一或不可读时，暂存交接失效。
 
 中文：显式启用 `--context-strategy-mode auto`（默认 `off`，且 CLI 或 benchmark worker
 显式传入的 `off` 优先于 Goal 级配置）时，接续／结算回合会在既有宿主返回结构上顺带承载可选的

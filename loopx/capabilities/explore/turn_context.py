@@ -20,11 +20,6 @@ from ...control_plane.capability_hooks import (
 from ...control_plane.effect_runtime import effect_runtime_request_scope, effect_runtime_result
 from ...explore_graph import compact_explore_graph_policy
 from ...control_plane.todos.list_readback import list_goal_todos
-from .result_log import (
-    build_explore_result_projection,
-    explore_result_log_path,
-    load_explore_result_events_strict,
-)
 from .harness_gate import resolve_todo_branch_plan_gate
 
 
@@ -79,6 +74,8 @@ def project_work_yardstick_sources(
     """
     if not enabled:
         return []
+    from .result_log import build_explore_result_projection
+
     requests = effect_runtime_result("work_item.yardstick.sources", {
         "yardstick_enabled": enabled, "work_todos": work_todos,
         "goal_id": goal_id, "agent_id": agent_id, "todo_id": todo_id, "result_node": result_node,
@@ -124,11 +121,18 @@ def explore_turn_context(
         from ..deep_research.catalog_entry import research_workflows_installed
 
         research_ready = research_workflows_installed()
-    projection, focus, todos = {}, {}, {}
+    projection: Mapping[str, object] = {}
+    focus, todos = {}, {}
     plan: Mapping[str, object] = {}
     page_tasks = {row["todo_id"] for row in review_pages
                   if isinstance(row, Mapping) and isinstance(row.get("todo_id"), str)} if isinstance(review_pages, list) else set()
     if graph or gate["enabled"]:
+        from .result_log import (
+            build_explore_result_projection,
+            explore_result_log_path,
+            load_explore_result_events_strict,
+        )
+
         events = load_explore_result_events_strict(
             explore_result_log_path(runtime_root, goal_id), goal_id=goal_id
         )

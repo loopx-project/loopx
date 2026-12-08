@@ -11,10 +11,17 @@ from typing import Any
 
 from ...file_lock import LOCK_HOLDER_DEAD, LOCK_HOLDER_RELEASED, lock_holder_liveness
 from ...runtime import validate_goal_id_path_segment
+from ..quota.error_codes import HeartbeatReceiptIdentityConflictError
 from .decision_capture import stage_turn_decision_capture
 from .execution_readback import project_codex_role_observation
-from .journal_store import load_turn_journal, project_host_attempt_usage, turn_journal_path
-from .replan_successor import is_todoless_autonomous_replan_plan
+from ..quota.turn_envelope import COMPLETE_TURN_PLAN_SCHEMA_VERSION
+from .journal_store import (
+    load_turn_journal,
+    project_host_attempt_runtime,
+    project_host_attempt_usage,
+    turn_journal_path,
+)
+from .replan_successor import is_todoless_autonomous_replan_plan, validation_retry_reinvokes_host
 from .session_recovery import (
     SessionBindingResolver,
     assess_failed_turn_retry_request,
@@ -23,6 +30,28 @@ from .turn_journal_runtime import interpret_turn_journal_projection
 
 
 LOOPX_TURN_RECOVERY_AUDIT_SCHEMA_VERSION = "loopx_turn_recovery_audit_v0"
+CLI_START_REPLAY_GUIDANCE = "Use --resume-turn-instance-id to inspect or recover the original Turn."
+
+
+@dataclass(frozen=True)
+class CliStartReplay:
+    turn_key: str
+    identity: Mapping[str, object]
+    start_sha256: str
+
+    def require_plan(self, plan: object) -> None:
+        if not isinstance(plan, Mapping) or not plan.get("cli_start_sha256"):
+            raise ValueError(f"The original CLI start cannot be verified. {CLI_START_REPLAY_GUIDANCE}")
+        transaction = plan.get("transaction")
+        if not isinstance(transaction, Mapping) or transaction.get("turn_key") != self.turn_key:
+            raise HeartbeatReceiptIdentityConflictError("Host dispatch key and Turn journal disagree")
+        settlement = transaction.get("settlement_plan")
+        if not isinstance(settlement, Mapping) or settlement.get("identity") != self.identity:
+            raise HeartbeatReceiptIdentityConflictError("Host dispatch journal and Turn receipt disagree")
+        if plan["cli_start_sha256"] != self.start_sha256:
+            raise HeartbeatReceiptIdentityConflictError(
+                f"This Turn instance belongs to a different CLI invocation. {CLI_START_REPLAY_GUIDANCE}"
+            )
 
 
 class TurnRecoveryBlockedError(ValueError):
@@ -41,6 +70,26 @@ class TurnRecoveryAssessment:
     decision: dict[str, Any]
     request: dict[str, Any]
     error: ValueError | None
+
+
+def host_attempt_requirements(
+    journal: Mapping[str, Any] | None,
+) -> tuple[bool, bool, Mapping[str, Any] | None]:
+    """Choose the Host attempt, result retry and recorded complete input."""
+    if journal is None:
+        return True, False, None
+    receipt = journal.get("receipt")
+    retry_validation = (
+        journal.get("status") == "failed"
+        and isinstance(receipt, Mapping)
+        and receipt.get("failed_phase") == "validation"
+        and validation_retry_reinvokes_host(journal)
+    )
+    needs_host = retry_validation or "typed_result" not in list(journal.get("completed_phases") or [])
+    recorded = journal.get("plan")
+    if isinstance(recorded, Mapping) and recorded.get("schema_version") == COMPLETE_TURN_PLAN_SCHEMA_VERSION:
+        return needs_host, retry_validation, recorded
+    return needs_host, retry_validation, None
 
 
 def assess_existing_turn_recovery(
@@ -234,6 +283,9 @@ def inspect_loopx_turn_journal(
             host_usage = project_host_attempt_usage(journal)
             if host_usage is not None:
                 inspected["host_attempt_usage"] = host_usage
+            host_runtime = project_host_attempt_runtime(journal)
+            if host_runtime is not None:
+                inspected["host_attempt_runtime"] = host_runtime
         return inspected
     except json.JSONDecodeError:
         raise ValueError("LoopX Turn journal contains malformed JSON") from None
@@ -271,11 +323,14 @@ def _is_autonomous_replan_plan(plan: Mapping[str, Any]) -> bool:
 
 
 def _redact_remediation_detail(raw: object, *, limit: int = 240) -> str:
+    from ...public_safe_text import TEXT_OWNER_CATEGORIES, classify_private_text
     from ..runtime.public_safety import PUBLIC_SAFE_LOCAL_PATH_PATTERNS, compact_text
 
     text = str(raw or "").strip()
     for pattern in PUBLIC_SAFE_LOCAL_PATH_PATTERNS:
         text = pattern.sub("<local-path-redacted>", text)
+    if classify_private_text(text, categories=TEXT_OWNER_CATEGORIES, include_path_gaps=True):
+        return "private diagnostic omitted"
     return compact_text(text, limit=limit)
 
 
@@ -296,13 +351,15 @@ def host_result_contract_retry_remediation(
                 f"Prior host_result_contract failed on a Todo-less autonomous_replan Turn{detail}. "
                 "Set result_kind='replan_required' and supply a valid replan_successor_json "
                 "(mode='create_successor' with concise text <= 600 chars, or mode='settle_no_followup' "
-                "with agent_vision.state='no_followup' and path_delta.outcome='stop')."
+                "with agent_vision.state='no_followup' and path_delta.outcome='stop'; when supplying "
+                "agent_vision_json leave vision_unchanged_reason='' and omit unsupported previous_review "
+                "fields, or leave agent_vision_json='' and set vision_unchanged_reason)."
             )
         return (
             f"Prior host_result_contract failed{detail}. "
             "Do not replay the rejected JSON unchanged: fix the rejected fields "
-            "(keep summary, work_evidence, and validation_evidence public-safe without "
-            "raw host/temp paths or secrets) before returning the JSON result."
+            "before returning the JSON result. Replace absolute local paths in evidence "
+            "with workspace-relative paths or logical artifact labels."
         )
     receipt = journal.get("receipt")
     failed_phase = receipt.get("failed_phase") if isinstance(receipt, Mapping) else None

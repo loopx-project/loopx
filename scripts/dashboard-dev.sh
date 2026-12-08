@@ -4,7 +4,11 @@ set -u
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
-DASHBOARD_DIR="${REPO_ROOT}/apps/presentation/dashboard"
+if [[ -f "${REPO_ROOT}/deprecated/dashboard/package.json" ]]; then
+  DASHBOARD_DIR="${REPO_ROOT}/deprecated/dashboard"
+else
+  DASHBOARD_DIR="${REPO_ROOT}/apps/presentation/dashboard"
+fi
 STATUS_PID=""
 CHAT_PID=""
 PYTHON_BIN=""
@@ -53,7 +57,7 @@ select_node_runtime() {
     fi
   done
 
-  echo "LoopX dashboard requires Node.js 22.22.3 or newer for its control plane." >&2
+  echo "LoopX dashboard requires Node.js 24.21.0 or newer for its control plane." >&2
   echo "Activate a compatible Node.js runtime, then retry: loopx dashboard" >&2
   return 1
 }

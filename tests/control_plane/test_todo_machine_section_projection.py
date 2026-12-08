@@ -898,3 +898,254 @@ def test_archived_monitor_retains_numeric_material_generation(generation, native
     assert _parsed_archive_records(rendered.markdown)[0]['material_change_generation'] == generation
     assert record == before
     assert render_canonical_todo_sections(rendered.markdown, [record], provider_revision='revision:monitor').changed is False
+
+
+def test_projection_document_reexport_identity_parity() -> None:
+    from loopx.control_plane.todos import (
+        machine_section_projection as msp,
+        projection_document as doc,
+    )
+
+    moved_symbols = (
+        "BOUNDED_ACTIVE_VIEW_MAX_ACTIVE_NOTE_CHARS",
+        "BOUNDED_ACTIVE_VIEW_MAX_DONE_ITEMS",
+        "BOUNDED_ACTIVE_VIEW_MAX_SCOPE_CHARS",
+        "BOUNDED_ACTIVE_VIEW_OMITTED_PROSE_FIELDS",
+        "BOUNDED_ACTIVE_VIEW_TEXT_LIMIT",
+        "SQLITE_ARCHIVE_POINTER_COMMENT",
+        "TODO_SECTION_PROJECTION_SCHEMA_VERSION",
+        "TodoProjectionDocument",
+        "TodoSectionProjectionError",
+        "TodoSectionProjectionResult",
+        "_ACTIVE_OMISSION_POINTER_PATTERN",
+        "_MARKER_PATTERN",
+        "_SQLITE_ARCHIVE_OMITTABLE_FIELDS",
+        "_SQLITE_ARCHIVE_POINTER_PREFIX",
+        "_active_referenced_todo_ids",
+        "_compact_record_for_bounded_active_view",
+        "_compact_record_for_bounded_active_view_with_omissions",
+        "_extract_frontmatter_goal_id",
+        "_select_bounded_active_role_records",
+        "format_sqlite_active_omission_pointer_comment",
+        "format_sqlite_archive_pointer_comment",
+        "inspect_todo_section_projection",
+        "is_sqlite_archive_summary_pointer",
+    )
+    for name in moved_symbols:
+        assert getattr(msp, name) is getattr(doc, name), name
+
+
+def test_sqlite_archive_pointer_comment_positive_and_negative_cases() -> None:
+    from loopx.control_plane.todos import projection_document as doc
+
+    assert doc.is_sqlite_archive_summary_pointer(
+        doc.SQLITE_ARCHIVE_POINTER_COMMENT,
+        goal_id="goal-a",
+    )
+    assert doc.is_sqlite_archive_summary_pointer(
+        doc.SQLITE_ARCHIVE_POINTER_COMMENT.replace(" --goal-id <goal-id>", ""),
+        goal_id="goal-a",
+    )
+
+    scoped = doc.format_sqlite_archive_pointer_comment(
+        archived_count=4,
+        active_done_omitted=2,
+        active_fields_omitted=1,
+        omitted_fields=("text", "note"),
+        omitted_todo_ids=("todo_alpha",),
+        goal_id="goal-a",
+    )
+    assert doc.is_sqlite_archive_summary_pointer(scoped + "\r\n", goal_id="goal-a")
+    assert not doc.is_sqlite_archive_summary_pointer(scoped, goal_id="goal-other")
+
+    legacy_unscoped = doc.format_sqlite_archive_pointer_comment(
+        archived_count=3,
+        active_done_omitted=1,
+    )
+    assert doc.is_sqlite_archive_summary_pointer(legacy_unscoped, goal_id="goal-a")
+    assert doc.is_sqlite_archive_summary_pointer(
+        legacy_unscoped.replace(" --goal-id <goal-id>", ""),
+        goal_id="goal-a",
+    )
+
+    # Negative cases: malformed prefix/suffix, negative counts, mismatched counts,
+    # invalid todo id, and out-of-order omitted fields.
+    assert not doc.is_sqlite_archive_summary_pointer("not a pointer", goal_id="goal-a")
+    assert not doc.is_sqlite_archive_summary_pointer(
+        doc.format_sqlite_archive_pointer_comment(archived_count=-1),
+        goal_id="goal-a",
+    )
+    assert not doc.is_sqlite_archive_summary_pointer(
+        doc.format_sqlite_archive_pointer_comment(
+            archived_count=1,
+            active_done_omitted=0,
+            active_fields_omitted=2,
+            omitted_fields=("note",),
+            omitted_todo_ids=("todo_alpha",),
+            goal_id="goal-a",
+        ),
+        goal_id="goal-a",
+    )
+    assert not doc.is_sqlite_archive_summary_pointer(
+        doc.format_sqlite_archive_pointer_comment(
+            archived_count=1,
+            active_done_omitted=0,
+            active_fields_omitted=1,
+            omitted_fields=("note", "text"),
+            omitted_todo_ids=("todo_alpha",),
+            goal_id="goal-a",
+        ),
+        goal_id="goal-a",
+    )
+    assert not doc.is_sqlite_archive_summary_pointer(
+        doc.format_sqlite_archive_pointer_comment(
+            archived_count=1,
+            active_done_omitted=0,
+            active_fields_omitted=1,
+            omitted_fields=("note",),
+            omitted_todo_ids=("INVALID ID!",),
+            goal_id="goal-a",
+        ),
+        goal_id="goal-a",
+    )
+
+
+def test_active_omission_pointer_and_inspection_role_scoping() -> None:
+    from loopx.control_plane.todos import projection_document as doc
+
+    default_goal_comment = doc.format_sqlite_active_omission_pointer_comment(
+        goal_id="   ",
+        role="agent",
+        todo_id="todo_a",
+        omitted_fields=("text", "note"),
+    )
+    assert "goal_id=<goal-id>" in default_goal_comment
+    assert 'query="loopx todo list --goal-id <goal-id> --todo-id todo_a"' in default_goal_comment
+
+    matching_comment = doc.format_sqlite_active_omission_pointer_comment(
+        goal_id="goal-x",
+        role="agent",
+        todo_id="todo_a",
+        omitted_fields=("text", "evidence"),
+    )
+    mismatched_role_comment = doc.format_sqlite_active_omission_pointer_comment(
+        goal_id="goal-x",
+        role="user",
+        todo_id="todo_wrong_role",
+        omitted_fields=("note",),
+    )
+    digest = "a" * 64
+    markdown = (
+        "## Agent Todo\n"
+        "<!-- loopx:todo-region-v0 role=agent begin -->\n"
+        f"<!-- loopx:todo-section-projection-v0 role=agent provider_revision=rev:1 records_sha256={digest} -->\n"
+        f"<!-- loopx:todo-section-projection-v0 role=user provider_revision=rev:1 records_sha256={digest} -->\n"
+        f"{matching_comment}\n"
+        f"{mismatched_role_comment}\n"
+        "\n"
+        "- [ ] Active item\n"
+        "  <!-- loopx:todo todo_id=todo_a status=open -->\n"
+        "<!-- loopx:todo-region-v0 role=agent end -->\n"
+    )
+    inspected = doc.inspect_todo_section_projection(markdown)
+    assert inspected["schema_version"] == doc.TODO_SECTION_PROJECTION_SCHEMA_VERSION
+    assert inspected["section_count"] == 1
+    assert inspected["active_fields_omitted"] == 1
+    assert inspected["omitted_active_records"] == [
+        {
+            "todo_id": "todo_a",
+            "role": "agent",
+            "goal_id": "goal-x",
+            "omitted_fields": ["text", "evidence"],
+            "query": "loopx todo list --goal-id goal-x --todo-id todo_a",
+        }
+    ]
+
+
+def test_bounded_active_view_selection_compaction_and_frontmatter_helpers() -> None:
+    from loopx.control_plane.todos import projection_document as doc
+
+    referenced = doc._active_referenced_todo_ids(
+        [
+            {"todo_id": "t1", "resume_when": "todo_done:todo_old_1, pr_merged:9; todo_done:todo_old_2; todo_done:"},
+            {"todo_id": "t2", "resume_when": None},
+        ]
+    )
+    assert referenced == {"todo_old_1", "todo_old_2"}
+
+    role_records: list[dict[str, object]] = [
+        {"todo_id": "todo_open", "status": "open", "done": False},
+        {"todo_id": "todo_old_1", "status": "done", "done": True},
+        {"todo_id": "todo_old_drop", "status": "done", "done": True},
+        {"todo_id": "todo_recent", "status": "done", "done": True},
+    ]
+    selected, omitted = doc._select_bounded_active_role_records(
+        role_records,
+        referenced_ids={"todo_old_1"},
+        max_done_items=1,
+    )
+    assert [row["todo_id"] for row in selected] == ["todo_open", "todo_old_1", "todo_recent"]
+    assert omitted == 1
+
+    # Below threshold: no done items omitted.
+    all_kept, zero_omitted = doc._select_bounded_active_role_records(
+        role_records,
+        referenced_ids=set(),
+        max_done_items=5,
+    )
+    assert len(all_kept) == len(role_records) and zero_omitted == 0
+
+    # Zero tail budget: keeps open + referenced done only.
+    zero_tail, omitted_zero_tail = doc._select_bounded_active_role_records(
+        role_records,
+        referenced_ids={"todo_old_1"},
+        max_done_items=0,
+    )
+    assert [row["todo_id"] for row in zero_tail] == ["todo_open", "todo_old_1"]
+    assert omitted_zero_tail == 2
+
+    # Compaction: short open note retained; oversized text/scopes and other prose omitted in canonical order.
+    open_short_note = {
+        "todo_id": "todo_c1",
+        "status": "open",
+        "done": False,
+        "archive_state": "active",
+        "text": "[P0] " + ("Long task detail " * 15),
+        "note": "short active note",
+        "evidence": "verbose evidence",
+        "reason": "verbose reason",
+        "completion_result": "verbose result",
+        "required_write_scopes": [f"loopx/pkg_{i}/mod.py" for i in range(10)],
+    }
+    compacted, omitted_fields = doc._compact_record_for_bounded_active_view_with_omissions(open_short_note)
+    assert compacted["note"] == "short active note"
+    assert compacted["priority"] == "P0"
+    assert str(compacted["text"]).endswith("...")
+    assert len(str(compacted["text"])) <= doc.BOUNDED_ACTIVE_VIEW_TEXT_LIMIT
+    assert "required_write_scopes" not in compacted
+    assert omitted_fields == ("text", "evidence", "reason", "completion_result", "required_write_scopes")
+    assert doc._compact_record_for_bounded_active_view(open_short_note) == compacted
+
+    # Compaction on done record omits even a short note and clears priority/title when text has no priority.
+    done_record = {
+        "todo_id": "todo_c2",
+        "status": "done",
+        "done": True,
+        "archive_state": "active",
+        "text": "Plain long done summary " * 12,
+        "priority": "P1",
+        "title": "stale title",
+        "note": "short done note",
+    }
+    compacted_done, done_omitted = doc._compact_record_for_bounded_active_view_with_omissions(done_record)
+    assert "note" not in compacted_done
+    assert "priority" not in compacted_done
+    assert "title" not in compacted_done
+    assert done_omitted == ("text", "note")
+
+    # Frontmatter extraction: valid goal_id/adapter_id vs missing/invalid values.
+    assert doc._extract_frontmatter_goal_id("---\ngoal_id: \"goal-1.2\"\n---\n# Body\n") == "goal-1.2"
+    assert doc._extract_frontmatter_goal_id("---\nadapter_id: 'adapter_ok'\n---\n") == "adapter_ok"
+    assert doc._extract_frontmatter_goal_id("# No frontmatter\ngoal_id: nope\n") is None
+    assert doc._extract_frontmatter_goal_id("---\ngoal_id: invalid space\n---\n") is None
+    assert doc._extract_frontmatter_goal_id("---\nstatus: active\n---\ngoal_id: after-fence\n") is None

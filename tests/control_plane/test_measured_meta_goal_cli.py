@@ -1,6 +1,7 @@
 """A bound review promotes evidence for the current question and returns actual verification."""
 
 import json
+import shlex
 import subprocess
 import sys
 from copy import deepcopy
@@ -9,6 +10,7 @@ from hashlib import sha256
 import pytest
 
 from canonical_authority_fixture import isolate_sqlite_runtime
+from loopx.control_plane.turn_driver.codex_context import codex_context_hook
 from loopx.control_plane.turn_driver.decision_capture import write_decision_capture
 from research_comparison_fixture import vision
 import test_quota_settlement_cli as fixture
@@ -54,6 +56,20 @@ def test_yardstick_follows_question_and_settled_candidate(tmp_path, monkeypatch,
                    "--initial-read", "--page-bytes", "6200", "--max-page-output-bytes", "12000")
         return capture, page["content"]
 
+    def check_native_comparison(capture, turn, show_comparison):
+        journal = tmp_path / f"native-reader-{turn}"
+        journal.mkdir(mode=0o700)
+        with monkeypatch.context() as host:
+            host.setenv("CODEX_THREAD_ID", "fixture-yardstick")
+            codex_context_hook(str(journal), {"session_id": "fixture-yardstick", "cwd": str(project),
+                "hook_event_name": "SessionStart", "source": "startup"})
+            navigation = cli("quota", "context-project", "--codex-app", "--context-delivery", "on", *identity,
+                "--codex-context-dir", str(journal), "--turn-instance-id", turn, "--capture-file", str(capture),
+                "--capture-sha256", sha256(capture.read_bytes()).hexdigest(), "--max-page-output-bytes", "12000")
+            completed = subprocess.run(shlex.split(navigation["first_read_command"]), cwd=project, capture_output=True, text=True)
+            assert completed.returncode == 0, completed.stderr
+            assert ("proxy_order_reversed" in completed.stdout) is show_comparison
+
     def review(turn):
         packet = fixture._bind_selected_replan_guard(registry, state, project, turn, goal_id=g, agent_id=a, todo_id=todo)
         capture, page = opening(turn, packet)
@@ -97,12 +113,17 @@ def test_yardstick_follows_question_and_settled_candidate(tmp_path, monkeypatch,
         exact = cli("history", "--goal-id", g, "--agent-id", a, "--evidence-ref", latest["evidence_ref"])["evidence"]
         assert exact["progress_observation"]["evidence_ids"] == [f"check:{name}"]
 
-    def work(turn, attachment, expected_reversal=None, previous_result=None):
+    def work(turn, attachment, expected_reversal=None, previous_result=None, *, passing=None, check_host=False):
         packet = cli("quota", "should-run", "--codex-app", *identity, "--turn-instance-id", turn)
         if expected_reversal is not None or previous_result is not None:
             assert packet["effective_action"] == "normal_run"
-            _, page = opening(turn, packet)
+            capture, page = opening(turn, packet)
             check_latest(packet, page, previous_result)
+            if passing is not None:
+                work_context = packet["interaction_contract"]["agent_channel"]["work_context"]
+                assert work_context["stride_meta_goal"]["current_passing_verification"] == passing
+            if check_host:
+                check_native_comparison(capture, turn, expected_reversal)
         if expected_reversal is not None:
             context = packet["interaction_contract"]["agent_channel"]["work_context"]
             graph = next(row["content"]["graph"] for row in context["sources"] if row.get("kind") == "explore_turn_context")
@@ -122,23 +143,27 @@ def test_yardstick_follows_question_and_settled_candidate(tmp_path, monkeypatch,
         spend(saved)
         return saved["explore_result_delivery"]["finding_id"]
 
-    def choice(turn, target, measured, previous=None):
+    def choice(turn, target, measured, previous=None, *, leader="candidate:one"):
         proxy = {**measured, "evaluation_ref": "evaluator:screen"}
         rows = [{**p, "candidate_ref": candidate, "value": value, "evidence_ref": f"pair:{turn}"}
                 for p, scores in [(proxy, (4, 3)), (measured, (92, 119))]
-                for candidate, value in zip(("candidate:one", "candidate:two"), scores, strict=True)]
+                for candidate, value in zip((leader, "candidate:two"), scores, strict=True)]
         return work(turn, dict(measurements=rows, evidence_refs=[f"pair:{turn}"],
             work_yardstick_decision=dict(schema_version="work_yardstick_decision_v0", target=dict(
                 summary="Choose a build", scope="batch", acceptance_ref=target), authoritative=measured, proxy=proxy,
                 prior_finding_id=previous, counterevidence_refs=[], next_action=dict(method_id="method:replay",
                     reason="Confirm on independent input.", cost_bound="One bounded replay."))))
 
-    def verified(turn, question_ref, samples, *, build=None, expected_reversal=None, previous_result=None):
+    def build_file(build):
         # The executable identifies the candidate. Repeat runs can observe different samples.
-        build = build or turn
         candidate = tmp_path / f"{build}.py"
         candidate.write_text(f"# Synthetic build {build}\nimport json, sys\n"
                              "print(max(json.loads(line)['rss_mib'] for line in sys.stdin))\n")
+        return candidate
+
+    def verified(turn, question_ref, samples, *, build=None, expected_reversal=None, previous_result=None,
+                 passing=None, check_host=False):
+        candidate = build_file(build or turn)
         replay = subprocess.run([sys.executable, str(candidate)],
             input="\n".join(json.dumps({"rss_mib": n}) for n in samples), text=True, capture_output=True, check=True)
         peak = int(replay.stdout)
@@ -151,7 +176,7 @@ def test_yardstick_follows_question_and_settled_candidate(tmp_path, monkeypatch,
             result_ref=result, result_candidate_sha256=digest)
         work(turn, dict(execution_observation=execution, evidence_refs=[question_ref, result], measurements=[
             {**profile, "evaluation_ref": "evaluator:independent", "candidate_ref": f"sha256:{digest}", "evidence_ref": result, "value": peak}]),
-            expected_reversal, previous_result)
+            expected_reversal, previous_result, passing=passing, check_host=check_host)
         return peak
 
     cli("configure-goal", "--goal-id", g, "--execution-replan-after-turns", "1", "--execute")
@@ -198,17 +223,22 @@ def test_yardstick_follows_question_and_settled_candidate(tmp_path, monkeypatch,
     continuation = dict(todo_id=todo, previous_decision_ref=entry["decision_ref"], evidence_refs=[second["evidence_ref"]])
     save("keep-open", packet, {**continuation, "resolution": "Both candidates exceed 100 MiB."}, "original threshold")
     save("keep-open", packet, continuation)
-    choice("formal-memory", basis["acceptance_ref"], profile, previous)
+    candidate = "sha256:" + sha256(build_file("qualifying-build").read_bytes()).hexdigest()
+    previous = choice("formal-memory", basis["acceptance_ref"], profile, previous, leader=candidate)
     packet, view, _ = review("formal-link")
     [entry] = view["todo_meta_goals"]
     assert view["capabilities"]["explore"]["work_yardstick_reversal"]["acceptance_ref"] == basis["acceptance_ref"]
     save("formal-link", packet, dict(todo_id=todo, previous_decision_ref=entry["decision_ref"]))
-    cli("configure-goal", "--goal-id", g, "--execution-replan-after-turns", "2", "--execute")
+    cli("configure-goal", "--goal-id", g, "--execution-replan-after-turns", "3", "--execute")
     verified("qualifying-build", basis["acceptance_ref"], [89, 95, 90], expected_reversal=True, previous_result=("second-over-budget", 125))
+    compared_pass = detail()["latest_verification"]
+    assert compared_pass["verification_result"]["candidate_ref"] == candidate
     verified("earlier-pass", question, [89, 96], build="retested-build", previous_result=("qualifying-build", 95))
+    verified("after-other-pass", "acceptance:different-question", [70], expected_reversal=False,
+             previous_result=("earlier-pass", 96), passing=compared_pass, check_host=True)
     packet, view, page = review("compare-builds")
     [entry] = view["todo_meta_goals"]
-    by_result = {row["verification_result"]["result_ref"]: row for row in entry["evidence"]}
+    by_result = {row["verification_result"]["result_ref"]: row for row in entry["evidence"] if "verification_result" in row}
     earlier = by_result["result:earlier-pass"]
     passed = by_result["result:qualifying-build"]
     assert earlier["verification_result"]["value"] == 96
@@ -222,7 +252,10 @@ def test_yardstick_follows_question_and_settled_candidate(tmp_path, monkeypatch,
 
     cli("configure-goal", "--goal-id", g, "--execution-replan-after-turns", "6", "--execute")
     verified("failed-retest", question, [103, 114], build="retested-build", previous_result=("earlier-pass", 96))
-    for probe in range(5):
+    verified("other-0", "acceptance:different-question", [70], expected_reversal=False,
+             previous_result=("failed-retest", 114), passing={key: passed[key] for key in ("evidence_ref", "verification_result")},
+             check_host=True)
+    for probe in range(1, 5):
         verified(f"other-{probe}", "acceptance:different-question", [70 + probe])
     packet, view, page = review("resolve")
     [entry] = view["todo_meta_goals"]
@@ -270,9 +303,14 @@ def test_yardstick_follows_question_and_settled_candidate(tmp_path, monkeypatch,
     save("separate-questions", packet, dict(todo_id=todo, previous_decision_ref=entry["decision_ref"],
         evidence_refs=[unrelated["evidence_ref"]], resolution="Use the previous verification."), "original threshold")
     save("separate-questions", packet, dict(todo_id=todo, previous_decision_ref=entry["decision_ref"]))
-    cli("configure-goal", "--goal-id", g, "--execution-replan-after-turns", "3", "--execute")
-    verified("current-build", entry["question_ref"], [90, 93], expected_reversal=False)
-    verified("current-retest", entry["question_ref"], [104], build="current-build", expected_reversal=False, previous_result=("current-build", 93))
+    cli("configure-goal", "--goal-id", g, "--execution-replan-after-turns", "5", "--execute")
+    candidate = "sha256:" + sha256(build_file("current-build").read_bytes()).hexdigest()
+    choice("current-comparison", entry["question_ref"], profile, previous, leader=candidate)
+    verified("current-build", entry["question_ref"], [90, 93], expected_reversal=True)
+    verified("current-retest", entry["question_ref"], [104], build="current-build", expected_reversal=False,
+             previous_result=("current-build", 93), check_host=True)
+    verified("after-current-failure", "acceptance:different-question", [70], expected_reversal=True,
+             previous_result=("current-retest", 104), check_host=True)
     cli("configure-goal", "--goal-id", g, "--no-execution-yardstick-enabled", "--execute")
     guard = cli("quota", "should-run", "--codex-app", *identity, "--turn-instance-id", "after-retest")
     assert guard["effective_action"] == "normal_run"

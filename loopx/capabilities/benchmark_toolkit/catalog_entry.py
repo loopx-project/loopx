@@ -20,6 +20,7 @@ BENCHMARK_TOOLKIT_STARTUP_MODULES = (
     "loopx.cli_commands.benchmark_concurrency",
     "loopx.cli_commands.benchmark_continuation",
     "loopx.cli_commands.benchmark_experiment_board",
+    "loopx.cli_commands.benchmark_golden_cases",
     "loopx.cli_commands.benchmark_rebalance",
     "loopx.cli_commands.benchmark_study",
     "loopx.cli_commands.benchmark_token_capacity",
@@ -103,15 +104,45 @@ BENCHMARK_TOOLKIT_CATALOG_ENTRY: dict[str, Any] = {
                 "--source-checkout <clean-source> "
                 "--expected-revision <pin> "
                 "--observed-reference-revision <observed-head> "
+                "[--companion-checkout <clean-pack-source> "
+                "--expected-companion-revision <pack-pin> "
+                "--observed-companion-reference-revision <pack-observed-head> "
+                "[--companion-manifest-relpath <manifest.json> "
+                "--expected-companion-manifest-sha256 <sha256>]] "
                 "--require-admitted --format json"
             ),
             "purpose": (
-                "Fail closed before a new run when the installed source no "
-                "longer matches the caller-observed reference head."
+                "Fail closed before a new run when the installed source (or "
+                "optional companion VerifyTree benchmark-pack checkout and "
+                "pack manifest digest) no longer matches its pinned revision."
             ),
             "write_boundary": (
-                "local Git readback only; caller owns reference observation, "
+                "local Git and optional pack-manifest readback only; emits no "
+                "paths or revision values, and caller owns reference observation, "
                 "fetch, installation, and launch"
+            ),
+        },
+        {
+            "command": (
+                "loopx benchmark cost-attribution "
+                "--model <model-or-alias> "
+                "--input-tokens <n> --cache-read-tokens <n> "
+                "[--cache-write-tokens <n>] --output-tokens <n> "
+                "[--input-accounting <cache_miss_only|total_prompt>] "
+                "[--billing-window <peak|off_peak|standard|auto>] "
+                "[--pricing-catalog-json <catalog.json>] "
+                "[--baseline-usage-json <baseline.json> "
+                "--baseline-metric <x> --treatment-metric <y>] --format json"
+            ),
+            "purpose": (
+                "Compute deterministic API token-to-cost attribution, KV-cache "
+                "discount savings against the uncached counterfactual, and "
+                "optional paired marginal cost per direction-adjusted metric gain."
+            ),
+            "write_boundary": (
+                "read-only deterministic calculator; records no file paths, "
+                "performs no network call or state write, and grants no runner "
+                "or billing authority"
             ),
         },
         {
@@ -1200,6 +1231,16 @@ BENCHMARK_TOOLKIT_CATALOG_ENTRY: dict[str, Any] = {
             "doc": "loopx/capabilities/benchmark_toolkit/README.md",
         },
         {
+            "schema_version": "benchmark_cost_attribution_v0",
+            "module": "loopx.capabilities.benchmark_toolkit.cost_attribution",
+            "doc": "loopx/capabilities/benchmark_toolkit/README.md",
+        },
+        {
+            "schema_version": "benchmark_pricing_catalog_v0",
+            "module": "loopx.capabilities.benchmark_toolkit.cost_attribution",
+            "doc": "loopx/capabilities/benchmark_toolkit/README.md",
+        },
+        {
             "schema_version": "benchmark_experiment_board_row_v0",
             "module": "loopx.capabilities.benchmark_toolkit.experiment_board",
             "doc": "loopx/capabilities/benchmark_toolkit/README.md",
@@ -1279,6 +1320,21 @@ BENCHMARK_TOOLKIT_CATALOG_ENTRY: dict[str, Any] = {
             "module": "loopx.capabilities.benchmark_toolkit.catalog_entry",
             "doc": "loopx/capabilities/benchmark_toolkit/README.md",
         },
+        {
+            "schema_version": "benchmark_golden_cases_catalog_v0",
+            "module": "loopx.capabilities.benchmark_toolkit.golden_cases",
+            "doc": "loopx/capabilities/benchmark_toolkit/README.md",
+        },
+        {
+            "schema_version": "benchmark_golden_cases_curation_v0",
+            "module": "loopx.capabilities.benchmark_toolkit.golden_cases",
+            "doc": "loopx/capabilities/benchmark_toolkit/README.md",
+        },
+        {
+            "schema_version": "benchmark_golden_cases_selection_v0",
+            "module": "loopx.capabilities.benchmark_toolkit.golden_cases",
+            "doc": "loopx/capabilities/benchmark_toolkit/README.md",
+        },
     ],
     "smokes": [
         (
@@ -1286,7 +1342,9 @@ BENCHMARK_TOOLKIT_CATALOG_ENTRY: dict[str, Any] = {
             "tests/capabilities/test_benchmark_concurrency_envelope.py "
             "tests/capabilities/test_benchmark_token_capacity.py "
             "tests/capabilities/test_benchmark_experiment_board.py "
-            "tests/capabilities/test_benchmark_source_revision_fence.py -q"
+            "tests/capabilities/test_benchmark_golden_cases.py "
+            "tests/capabilities/test_benchmark_source_revision_fence.py "
+            "tests/capabilities/test_benchmark_dual_fence_and_cost_attribution.py -q"
         )
     ],
     "docs": ["loopx/capabilities/benchmark_toolkit/README.md"],

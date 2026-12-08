@@ -1617,6 +1617,7 @@ def test_project_filesystem_scope_is_verified_on_start_resume_and_pinned_per_tur
     monkeypatch.setenv("LOOPX_CHAT_PUBLIC_SOURCE_READ", "on" if public_reader else "off")
     toolchain, _ = _system_toolchain_fixture(monkeypatch, **tool_options)
     safe_toolchain = not tool_options
+    verify_managed_reader = safe_toolchain and not public_reader and grant == "workspace_read" and os.name == "posix"
     profile = "loopx_workspace_only_" + ("write" if grant == "workspace_write" else "read")
     previous_reader = {"loopx_public_source_read": {"enabled": True}} if resume and not public_reader else {}
     process = _FakeAppServerProcess(config_response={"config": {
@@ -1638,6 +1639,7 @@ def test_project_filesystem_scope_is_verified_on_start_resume_and_pinned_per_tur
     session = chat_agent.CodexChatAgentSession.start(codex_bin="codex", work_dir=tmp_path,
         goal_id=None, objective="project", project_context=context, codex_home=tmp_path / "account-codex",
         resume_thread_id="thread-loopx-chat" if resume else None,
+        managed_context_reader=verify_managed_reader,
         model="synthetic-model", reasoning_effort="high",
         host_config={"skills": {"include_instructions": True}, "project_doc_max_bytes": 32768,
                      "features": {"apps": True, "shell_tool": True},
@@ -1680,7 +1682,11 @@ def test_project_filesystem_scope_is_verified_on_start_resume_and_pinned_per_tur
         assert Path(env["CODEX_HOME"]) != tmp_path / "account-codex"
         environment = params["config"]["shell_environment_policy"]
         assert environment["inherit"] == "none"
-        assert environment["include_only"] == ["PATH", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM"]
+        transport_key = "LOOPX_EFFECT_RUNTIME_TRANSPORT"
+        assert environment["include_only"] == ["PATH", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM"] + (
+            [transport_key] if verify_managed_reader else []
+        )
+        assert environment["set"].get(transport_key) == ("stdio" if verify_managed_reader else None)
         assert environment["experimental_use_profile"] is False
         expected_path = "/usr/bin:/bin:/usr/sbin:/sbin"
         if safe_toolchain:
@@ -1961,44 +1967,52 @@ def test_owner_git_permissions_require_valid_configuration_and_native_readback(m
     assert process.returncode == 0
 
 
-class _FakeClaudeProcess:
-    def __init__(self, stdout: str) -> None:
-        self.stdout = io.StringIO(stdout)
-
-    def wait(self) -> int:
-        return 0
-
-
 @pytest.mark.parametrize(
-    "stdout",
+    "scripted_turns",
     [
-        "",
-        "not-json\n[]\n",
-        json.dumps({"type": "result", "result": ""}) + "\n",
+        [{"text": ""}],
+        [{"text": "   "}],
     ],
 )
 def test_claude_code_rejects_successful_process_without_a_response(
-    monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
-    stdout: str,
+    scripted_turns: list[dict[str, object]],
 ) -> None:
-    monkeypatch.setattr(
-        chat_providers.subprocess,
-        "Popen",
-        lambda *args, **kwargs: _FakeClaudeProcess(stdout),
+    from loopx.hosts.oar_client import OarSessionClient
+
+    client = OarSessionClient(
+        runtime_dir=tmp_path / "oar-host",
+        idle_ms=30_000,
+        allow_scripted_runtime=True,
+    )
+    opened = client.open_session(
+        {
+            "runtimeId": "scripted",
+            "cwd": str(tmp_path),
+            "permissionMode": "read_only",
+            "scriptedTurns": scripted_turns,
+        }
     )
     adapter = chat_providers.ClaudeCodeAdapter(
         claude_bin="claude",
         work_dir=tmp_path,
         session_id="session-fixture",
+        oar_client=client,
+        oar_runtime_id="scripted",
     )
+    adapter._oar_session_key = str(opened["session_key"])
     events: list[tuple[str, dict[str, object]]] = []
 
-    with pytest.raises(chat_agent.CodexChatAgentError) as caught:
-        adapter.start_turn(
-            "Reply briefly.",
-            lambda kind, payload: events.append((kind, payload)),
-        )
+    try:
+        with pytest.raises(chat_agent.CodexChatAgentError) as caught:
+            adapter.start_turn(
+                "Reply briefly.",
+                lambda kind, payload: events.append((kind, payload)),
+            )
+    finally:
+        adapter.close_session()
+        client.shutdown()
+        client.close_transport()
 
     assert caught.value.error_code == "provider_empty_response"
     assert not any(kind == "answer.final" for kind, _ in events)
@@ -2006,44 +2020,55 @@ def test_claude_code_rejects_successful_process_without_a_response(
 
 
 @pytest.mark.parametrize(
-    "payload",
+    "scripted_turns",
     [
-        {"type": "result", "result": "Completed."},
-        {
-            "type": "stream_event",
-            "event": {
-                "type": "content_block_delta",
-                "delta": {"type": "text_delta", "text": "Completed."},
-            },
-        },
+        [{"text": "Completed."}],
+        [{"chunks": ["Comp", "leted."]}],
     ],
 )
 def test_claude_code_accepts_a_nonempty_response_event(
-    monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
-    payload: dict[str, object],
+    scripted_turns: list[dict[str, object]],
 ) -> None:
-    stdout = json.dumps({**payload, "session_id": "upstream-session"})
-    monkeypatch.setattr(
-        chat_providers.subprocess,
-        "Popen",
-        lambda *args, **kwargs: _FakeClaudeProcess(stdout + "\n"),
+    from loopx.hosts.oar_client import OarSessionClient
+
+    client = OarSessionClient(
+        runtime_dir=tmp_path / "oar-host",
+        idle_ms=30_000,
+        allow_scripted_runtime=True,
     )
+    opened = client.open_session(
+        {
+            "runtimeId": "scripted",
+            "cwd": str(tmp_path),
+            "permissionMode": "read_only",
+            "scriptedTurns": scripted_turns,
+        }
+    )
+    expected_native_id = str(opened["native_session_id"])
     adapter = chat_providers.ClaudeCodeAdapter(
         claude_bin="claude",
         work_dir=tmp_path,
         session_id="session-fixture",
+        oar_client=client,
+        oar_runtime_id="scripted",
     )
+    adapter._oar_session_key = str(opened["session_key"])
     events: list[tuple[str, dict[str, object]]] = []
 
-    response = adapter.start_turn(
-        "Reply briefly.",
-        lambda kind, payload: events.append((kind, payload)),
-    )
+    try:
+        response = adapter.start_turn(
+            "Reply briefly.",
+            lambda kind, payload: events.append((kind, payload)),
+        )
+    finally:
+        adapter.close_session()
+        client.shutdown()
+        client.close_transport()
 
     assert response["message"] == "Completed."
     assert sum(kind == "answer.final" for kind, _ in events) == 1
-    assert adapter.session_id == "upstream-session"
+    assert adapter.session_id == expected_native_id
     assert adapter.resumed is True
 
 
@@ -2383,6 +2408,11 @@ def test_trusted_manager_profile_reaches_app_server_and_turn_prompt(
     public_reader,
 ):
     monkeypatch.setenv("LOOPX_CHAT_PUBLIC_SOURCE_READ", "on" if public_reader else "off")
+    monkeypatch.setenv("LOOPX_EXECUTION_ENGINE", "oar")
+    monkeypatch.setenv("LOOPX_OAR_CODEX_CHAT", "1")
+    monkeypatch.setattr("loopx.chat.oar_codex_chat._codex_binary_supports_oar", lambda *a, **kw: True)
+    monkeypatch.setattr("loopx.chat.oar_codex_chat.default_oar_client",
+                        lambda: pytest.fail("trusted-owner Chat needs its native sandbox"))
     process = _FakeAppServerProcess()
     monkeypatch.setattr(chat_agent.shutil, "which", lambda _: "codex")
     monkeypatch.setattr(chat_agent.subprocess, "Popen", lambda *a, **k: process)
@@ -2810,6 +2840,20 @@ def test_unstructured_upstream_error_stays_generic() -> None:
     )
     assert error.error_code == "host_gate"
     assert "private upstream" not in str(error) + json.dumps(error.gate)
+
+
+def test_typed_bad_request_error_classifies_without_leaking_prose() -> None:
+    error = chat_agent._terminal_turn_error(
+        {
+            "codexErrorInfo": "badRequest",
+            "message": "private model entitlement detail",
+        },
+        "generic fallback",
+    )
+    assert error.error_code == "upstream_invalid_request"
+    assert "private model" not in str(error) + json.dumps(error.gate)
+    assert "模型" in error.gate["next_action"]
+    assert "不会自动重放" in error.gate["next_action"]
 
 
 @pytest.mark.parametrize("retry_info", [

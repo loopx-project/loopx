@@ -8,8 +8,8 @@ import { WorkspaceSelect } from "./workspace-select";
 import { useComposerMenuSpace } from "./use-composer-menu-space";
 
 /** Reported models stay visible; missing observations belong in the settings disclosure. */
-export function ChatModelMenu({ agentId, goalId, ordinary, model = "", effort, readback, onModel, onEffort, onOpenDefaults }: {
-  agentId: string; goalId?: string; ordinary: boolean; model?: string; effort?: string;
+export function ChatModelMenu({ agentId, goalId, projectRef, ordinary, model = "", effort, readback, onModel, onEffort, onOpenDefaults }: {
+  agentId: string; goalId?: string; projectRef?: string; ordinary: boolean; model?: string; effort?: string;
   readback?: ChatSessionSummary; onModel?: (value: string) => void | Promise<void>; onEffort?: (value: string) => void | Promise<void>;
   onOpenDefaults?: () => void;
 }) {
@@ -29,7 +29,7 @@ export function ChatModelMenu({ agentId, goalId, ordinary, model = "", effort, r
   const editable = ordinary && readback?.model_settings_supported !== false;
   useEffect(() => {
     saveAttempt.current += 1; retrySave.current = null; setSaveError(null); setSaving(false);
-  }, [agentId, goalId, readback?.session_id]);
+  }, [agentId, goalId, projectRef, readback?.session_id]);
   async function save(change: () => void | Promise<void>) {
     const attempt = ++saveAttempt.current;
     retrySave.current = change;
@@ -42,13 +42,13 @@ export function ChatModelMenu({ agentId, goalId, ordinary, model = "", effort, r
     if (!open || !editable) return;
     const controller = new AbortController();
     setDiscovery(null); setLoading(true); setError(null);
-    void discoverAgentModelOptions(agentId, controller.signal, goalId, model)
+    void discoverAgentModelOptions(agentId, controller.signal, goalId, model, projectRef)
       .then(result => { if (!controller.signal.aborted) { setDiscovery(result); setLoading(false); } })
       .catch(cause => { if (!controller.signal.aborted) {
         setError(cause instanceof Error ? cause.message : (zh ? "配置读取失败" : "Settings unavailable")); setLoading(false);
       } });
     return () => controller.abort();
-  }, [open, editable, agentId, goalId, model, retry, zh]);
+  }, [open, editable, agentId, goalId, projectRef, model, retry, zh]);
   useEffect(() => {
     const close = (event: PointerEvent | KeyboardEvent) => {
       if (!root.current?.open) return;
@@ -62,13 +62,14 @@ export function ChatModelMenu({ agentId, goalId, ordinary, model = "", effort, r
     document.addEventListener("keydown", close);
     return () => { document.removeEventListener("pointerdown", close); document.removeEventListener("keydown", close); };
   }, []);
-  const controls = chatModelControls(discovery, model, effort, readback);
+  const activeDiscovery = discovery?.agent_id === agentId ? discovery : null;
+  const controls = chatModelControls(activeDiscovery, model, effort, readback);
   const observed = controls.observedModel ?? (zh ? "模型设置" : "Model settings");
   const observedSettings = controls.observedModel ? [controls.observedEffort,
     controls.observedTier ? (["priority", "fast"].includes(controls.observedTier) ? "Fast" : controls.observedTier) : null,
   ].filter(Boolean).join(" · ") : "";
-  const nextModel = ordinary ? readback?.requested_agent_model_id : null;
-  const nextEffort = ordinary ? readback?.requested_agent_reasoning_effort : null;
+  const nextModel = editable ? readback?.requested_agent_model_id : null;
+  const nextEffort = editable ? readback?.requested_agent_reasoning_effort : null;
   const pending = Boolean(nextModel && (nextModel !== controls.observedModel || nextEffort && nextEffort !== controls.observedEffort));
   const summarySettings = pending ? nextEffort ?? "" : observedSettings;
   return <details className="personal-chat-model-menu" ref={root} onToggle={event => setOpen(event.currentTarget.open)}>
@@ -110,9 +111,9 @@ export function ChatModelMenu({ agentId, goalId, ordinary, model = "", effort, r
             ? "当前会话不支持所选模型或思考深度，已保存配置未更改。" : "配置保存未确认，请重试；当前配置以运行时回读为准。")
           : saveError.message}<ContextHelp label={zh ? "保存失败原因" : "Settings error details"}><p>{saveError.message}</p></ContextHelp>
           <button className="personal-action-button" type="button" disabled={saving} onClick={() => retrySave.current && void save(retrySave.current)}>{zh ? "重试保存" : "Retry save"}</button></p> : null}
-        {discovery && controls.modelOptions.length > 0 && !controls.reasoningOptions.length && model
+        {activeDiscovery && controls.modelOptions.length > 0 && !controls.reasoningOptions.length && model
           ? <p>{zh ? "运行时未提供思考深度选项" : "Runtime provides no reasoning choices"}</p> : null}
-        {discovery?.supported === false ? <p>{zh ? "执行器未提供可选模型与思考深度" : "Executor provides no model or reasoning choices"}</p> : null}
+        {activeDiscovery?.supported === false ? <p>{zh ? "执行器未提供可选模型与思考深度" : "Executor provides no model or reasoning choices"}</p> : null}
         {loading ? <p role="status">{zh ? "正在读取可选配置…" : "Reading available settings…"}</p> : null}
         {error ? <><p role="alert">{error}</p><button className="personal-action-button" type="button" onClick={() => setRetry(value => value + 1)}>{zh ? "配置读取失败，重试" : "Settings unavailable · Retry"}</button></> : null}
         {onOpenDefaults ? <button className="personal-action-button" type="button" onClick={onOpenDefaults}>

@@ -8,6 +8,7 @@ from . import subagent_execution_topology as subagent
 from .epoch_prefetch import project_epoch_prefetch_receipt
 from .host_binding import managed_executor_payload_entry, managed_executor_remediation_projection
 from .host_failure import project_host_failure
+from .journal_store import LOOPX_TURN_JOURNAL_SCHEMA_VERSION
 from .lane_fence import turn_lane_in_flight_projection
 from .transaction import LOOPX_TURN_EXECUTION_SCHEMA_VERSION, TRANSACTION_PHASES
 from .turn_contract_generated import LoopXTurnResultKind
@@ -31,6 +32,7 @@ def project_codex_role_observation(journal: Mapping[str, Any], plan: Mapping[str
             native_calls[role] = {
                 "sequence": call["sequence"],
                 "returned": call["returned"] or (role == "controller" and "typed_result" in (journal.get("completed_phases") or [])),
+                **({"receipt_correction": True} if role == "controller" and call.get("receipt_correction") is True else {}),
             }
     return {"codex_role_preview": {
         "attempt": observation.get("attempt"),
@@ -61,6 +63,20 @@ def deferred_progress_payload(
     return execution_payload(plan, journal, execute=True, replayed=False, effects=effects)
 
 
+def preview_execution_payload(
+    plan: Mapping[str, Any], host_projection: Mapping[str, Any], effects: Mapping[str, bool],
+) -> dict[str, Any]:
+    preview = {
+        "schema_version": LOOPX_TURN_JOURNAL_SCHEMA_VERSION,
+        "status": "preview",
+        "host": host_projection,
+        "result_kind": None,
+        "receipt": None,
+        "scheduler": {"disposition": "not_evaluated"},
+    }
+    return execution_payload(plan, preview, execute=False, replayed=False, effects=effects)
+
+
 def execution_payload(
     plan: Mapping[str, Any],
     journal: Mapping[str, Any],
@@ -74,6 +90,15 @@ def execution_payload(
     )
     turn_key = str(transaction.get("turn_key") or "")
     planned_host = plan.get("host") if isinstance(plan.get("host"), dict) else {}
+    role_configuration = {}
+    if not execute and journal.get("status") == "preview" and planned_host.get("codex_role_preview"):
+        from .turn_journal_runtime import resolve_codex_role_configuration
+
+        role_configuration["codex_role_configuration"] = resolve_codex_role_configuration(
+            predecessor=planned_host.get("codex_role_predecessor"),
+            requested=None,
+            operator_input=planned_host.get("codex_role_operator_input") is True,
+        )
     writeback = _mapping(journal.get("writeback"))
     todo_completion = _mapping(writeback.get("completion"))
     quota_spent = effects.get("quota_spent") is True or "quota_spend" in list(
@@ -106,6 +131,7 @@ def execution_payload(
         "host": journal.get("host"),
         **managed_executor_payload_entry(plan),
         **project_codex_role_observation(journal, plan),
+        **role_configuration,
         # Preview admission is an observation; execution receipts stay unchanged.
         **({"route": {
             "kind": plan["route"]["kind"],
@@ -116,6 +142,8 @@ def execution_payload(
         **({"host_evidence": host_evidence} if host_evidence else {}),
         "validation": journal.get("task_validation"),
         **({"validation_stage": journal["validation_stage"]} if journal.get("validation_stage") else {}),
+        **({"session_binding_updated": journal["session_binding_updated"]}
+           if "session_binding_updated" in journal else {}),
         "receipt": journal.get("receipt"),
         "scheduler": journal.get("scheduler"),
         **subagent.subagent_execution_payload_projection(journal),

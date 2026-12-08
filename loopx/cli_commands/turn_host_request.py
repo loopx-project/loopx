@@ -16,7 +16,9 @@ from pathlib import Path
 from typing import Any, cast
 
 from ..control_plane.goals.first_party_host_admission import FirstPartyHostGoalAdmission
-from ..control_plane.turn_driver.executor import JournaledRoleHostRunner, LaunchFinalizingHostRunner
+from ..control_plane.turn_driver.executor import (
+    JournaledRoleHostRunner, LaunchFinalizingHostRunner, RoleReceiptRemediation,
+)
 from ..control_plane.turn_driver.host_process_transport import HostRequestFinalizer
 
 
@@ -69,11 +71,13 @@ def prepare_turn_host_arguments(
                 "--validation-command-json must be a JSON string array"
             )
         if task_validator is None:
+            role_directory = getattr(args, "codex_controller_worker_preview", None)
             task_validator = validator_builder(
                 raw_validation_argv,
                 project=project,
                 timeout_seconds=args.validation_timeout_seconds,
                 failure_recovery_kind=args.validation_failure_kind,
+                **({"role_workspace": project / role_directory} if role_directory is not None else {}),
             )
     return project, raw_argv, task_validator
 
@@ -84,6 +88,7 @@ def prepare_turn_host_request(
     native_session_binding_resolver: Callable[[Mapping[str, Any]], dict[str, Any]] | None,
     native_task_validator: Callable[[Mapping[str, Any], Mapping[str, Any]], Mapping[str, Any]] | None,
     validator_builder: Callable[..., Callable[..., Mapping[str, Any]]],
+    recorded_execution_context: dict[str, Any] | None = None,
 ) -> tuple[Path, list[str] | None, Callable[..., Mapping[str, Any]] | None, dict[str, Any]]:
     planned_host = (
         cast(dict[str, Any], payload.get("host")) if isinstance(payload.get("host"), dict) else {}
@@ -97,7 +102,142 @@ def prepare_turn_host_request(
     )
     from ..control_plane.turn_driver.driver import read_turn_execution_context
 
-    return project, raw_argv, task_validator, read_turn_execution_context(payload)
+    context = recorded_execution_context if recorded_execution_context is not None else read_turn_execution_context(payload)
+    return project, raw_argv, task_validator, context
+
+
+def codex_role_iteration_context(requested: str | None, predecessor: str | None) -> str:
+    from ..control_plane.turn_driver.turn_journal_runtime import resolve_codex_role_configuration
+
+    profile = resolve_codex_role_configuration(requested=requested, predecessor=predecessor)
+    return str(profile["iteration_context"])
+
+
+def resolve_codex_role_workspace(
+    project: Path, directory: Path, runtime_root: Path, registry_path: Path, home: Path,
+) -> tuple[Path, str]:
+    from ..control_plane.turn_driver.codex_cli import codex_project_write_scope
+
+    workspace, scope = codex_project_write_scope(project, directory, runtime_root)
+    if (not workspace.is_dir() or registry_path.resolve().is_relative_to(workspace)
+            or home.is_relative_to(workspace) or workspace.is_relative_to(home)):
+        raise ValueError("native role workspace must exist outside Core and native profile state")
+    return workspace, scope
+
+
+class CodexRoleValidationIncompatible(ValueError):
+    """The canonical validation plan is known and cannot run in scoped Codex roles."""
+
+
+def read_role_task_validation(
+    args: argparse.Namespace, *, registry_path: Path, runtime_root: Path, todo_id: str,
+) -> dict[str, Any]:
+    from ..control_plane.goals.acceptance import read_task_validation_source
+
+    project = Path(args.project).expanduser().resolve()
+    source = read_task_validation_source(registry_path=registry_path, runtime_root=runtime_root,
+        goal_id=args.goal_id, agent_id=args.agent_id, todo_id=todo_id, workspace=project, allow_observation=True)
+    plan: dict[str, Any] = source["plan"]
+    if plan["state"] == "unbound" and plan.get("reason") == "no_declaration":
+        raise CodexRoleValidationIncompatible("the selected task needs its existing independent argv validation declaration")
+    effects = plan["effects"]
+    if plan["source"] == "todo_validation" and len(effects) == 1:
+        argv = effects[0]["validation_argv"]
+        if argv is not None:
+            if not isinstance(argv, list) or not all(isinstance(argument, str) for argument in argv):
+                raise ValueError("the canonical role validation plan returned invalid argv")
+            if len(argv) == 1:
+                return plan
+    # An argv argument can itself be a program under the Worker's writable root.
+    raise CodexRoleValidationIncompatible(
+        "the scoped Codex role requires one owner-declared independent executable without arguments"
+    )
+
+
+def bind_role_task_validation(
+    args: argparse.Namespace, *, registry_path: Path, runtime_root: Path, todo_id: str | None,
+) -> None:
+    if args.host != "codex-cli" or args.codex_controller_worker_preview is None or not todo_id:
+        raise ValueError("--validation-from-task requires an exact Todo and scoped Codex role workspace")
+    try:
+        plan = read_role_task_validation(args, registry_path=registry_path, runtime_root=runtime_root, todo_id=todo_id)
+    except CodexRoleValidationIncompatible as exc:
+        if args.expect_role_launch_fingerprint is not None:
+            raise CodexRoleReviewChangedError(str(exc)) from exc
+        raise
+    effect = plan["effects"][0]
+    args.role_task_validation = plan
+    args.validation_command_json = json.dumps(effect["validation_argv"])
+    args.validation_timeout_seconds = effect["validation_timeout_seconds"] or 20
+
+
+def _resolve_codex_role_launch(
+    args: argparse.Namespace, *, project: Path, runtime_root: Path,
+    registry_path: Path, has_validator: bool,
+) -> dict[str, Any]:
+    timeout = args.timeout_seconds
+    if (args.host != "codex-cli" or args.execution_mode != "isolated-headless"
+            or args.codex_sandbox != "workspace-write"
+            or timeout is None or not math.isfinite(timeout) or timeout <= 0
+            or not has_validator):
+        raise ValueError(
+            "Codex role preview requires the isolated Codex host, workspace-write, a positive deadline and a validator"
+        )
+    if any(getattr(args, key, None) for key in (
+        "codex_operation_tools", "codex_mcp_server_json", "quiet_turn", "epoch_prefetch_json", "semantic_unit_fold_json",
+    )):
+        raise ValueError("Codex role preview cannot combine with another native tool or context strategy")
+    from ..control_plane.turn_driver.codex_sessions import codex_session_profile_digest
+    from ..registry import find_registry_goal, load_registry, resolve_state_file
+
+    home = Path(os.environ.get("CODEX_HOME") or "~/.codex").expanduser().resolve()
+    workspace, scope = resolve_codex_role_workspace(
+        project, args.codex_controller_worker_preview, runtime_root, registry_path, home,
+    )
+    executable = shutil.which(args.codex_bin)
+    if executable is None:
+        raise ValueError("Codex CLI executable is unavailable")
+    executable = str(Path(executable).resolve())
+    goal = find_registry_goal(load_registry(registry_path), args.goal_id)
+    if goal is None:
+        raise ValueError("native role preview requires the original registered Goal")
+    state = resolve_state_file(Path(goal["repo"]), goal.get("state_file"))
+    if state is not None and state.resolve().is_relative_to(workspace):
+        raise ValueError("native role workspace overlaps the original Goal state")
+    native_profile = codex_session_profile_digest(project=workspace, codex_bin=executable, home=home,
+        model=args.codex_model, reasoning_effort=args.codex_reasoning_effort, sandbox="workspace_only")
+    return {"workspace": workspace, "write_scope": scope, "codex_bin": executable, "model": args.codex_model,
+        "profile_digest": native_profile, "reasoning_effort": args.codex_reasoning_effort, "timeout_seconds": timeout,
+        "goal_identity": (goal.get("goal_instance_id"), goal.get("creation_operation_id"))}
+
+
+def preflight_codex_role_launch(args: argparse.Namespace, *, registry_path: Path, runtime_root: Path) -> str | None:
+    """Reject invalid fresh profile inputs before any Turn start effects."""
+    from ..control_plane.turn_driver.command_validation import build_loopx_turn_command_validator
+
+    # Binding reads the same sources again after the hooks and work selection.
+    options = _resolve_codex_role_launch(
+        args, project=Path(args.project).expanduser().resolve(), runtime_root=runtime_root,
+        registry_path=registry_path, has_validator=bool(args.validation_command_json),
+    )
+    prepare_turn_host_arguments(
+        args, native_host_runner=None, native_session_binding_resolver=None, native_task_validator=None,
+        validator_builder=build_loopx_turn_command_validator,
+    )
+    validation = getattr(args, "role_task_validation", None)
+    if validation is None or not args.turn_instance_id:
+        return None
+    from ..turn_identity import normalize_turn_instance_id
+
+    args.reviewed_role_profile = (options["profile_digest"], options["goal_identity"])
+    return hashlib.sha256(json.dumps([
+        str(registry_path.resolve()), str(runtime_root.resolve()), args.goal_id,
+        options["goal_identity"], args.agent_id,
+        normalize_turn_instance_id(args.turn_instance_id), validation["todo_id"],
+        validation["task_basis_sha256"], validation["observation"]["basis_sha256"],
+        options["profile_digest"], options["write_scope"], options["timeout_seconds"],
+        args.context_strategy_mode, args.codex_controller_worker_continue_from, args.codex_controller_input,
+    ], separators=(",", ":")).encode()).hexdigest()
 
 
 def bind_codex_role_preview(
@@ -129,46 +269,20 @@ def bind_codex_role_preview(
         raise ValueError("Native role continuation requires an exact predecessor Turn key")
     if predecessor is not None and predecessor == plan["transaction"]["turn_key"]:
         raise ValueError("Native role continuation requires a new Turn identity")
-    context = "resume" if predecessor is not None else "fresh"
-    timeout = args.timeout_seconds
-    if (args.host != "codex-cli" or args.execution_mode != "isolated-headless"
-            or args.iteration_context != context or args.codex_sandbox != "workspace-write"
-            or timeout is None or not math.isfinite(timeout) or timeout <= 0
-            or not has_validator):
-        raise ValueError(
-            f"Codex role preview requires isolated-headless, {context} context, workspace-write, a positive deadline and a validator"
-        )
-    if any(getattr(args, key, None) for key in (
-        "codex_operation_tools", "codex_mcp_server_json", "quiet_turn", "epoch_prefetch_json", "semantic_unit_fold_json",
-    )):
-        raise ValueError("Codex role preview cannot combine with another native tool or context strategy")
-    from ..control_plane.turn_driver.codex_cli import codex_project_write_scope
-    from ..control_plane.turn_driver.codex_sessions import codex_session_profile_digest
-
-    workspace, scope = codex_project_write_scope(project, directory, runtime_root)
-    home = Path(os.environ.get("CODEX_HOME") or "~/.codex").expanduser().resolve()
-    registry = registry_path.resolve()
-    if (not workspace.is_dir() or registry.is_relative_to(workspace)
-            or home.is_relative_to(workspace) or workspace.is_relative_to(home)):
-        raise ValueError("native role workspace must exist outside Core and native profile state")
-    executable = shutil.which(args.codex_bin)
-    if executable is None:
-        raise ValueError("Codex CLI executable is unavailable")
-    executable = str(Path(executable).resolve())
-    from ..registry import find_registry_goal, load_registry, resolve_state_file
-
-    goal = find_registry_goal(load_registry(registry_path), args.goal_id)
-    if goal is None:
-        raise ValueError("native role preview requires the original registered Goal")
-    state = resolve_state_file(Path(goal["repo"]), goal.get("state_file"))
-    if state is not None and state.resolve().is_relative_to(workspace):
-        raise ValueError("native role workspace overlaps the original Goal state")
-    native_profile = codex_session_profile_digest(project=workspace, codex_bin=executable, home=home,
-        model=args.codex_model, reasoning_effort=args.codex_reasoning_effort, sandbox="workspace_only")
-    options = {"workspace": workspace, "write_scope": scope, "codex_bin": executable, "model": args.codex_model,
-        "profile_digest": native_profile,
-        "reasoning_effort": args.codex_reasoning_effort, "timeout_seconds": timeout}
-    digest = hashlib.sha256(f"{native_profile}:{timeout}".encode()).hexdigest()
+    if getattr(args, "resume_turn_key", None):
+        codex_role_iteration_context(args.iteration_context, predecessor)
+    options = _resolve_codex_role_launch(args, project=project, runtime_root=runtime_root,
+        registry_path=registry_path, has_validator=has_validator)
+    native_profile = options["profile_digest"]
+    goal_identity = options.pop("goal_identity")
+    reviewed = getattr(args, "reviewed_role_profile", None)
+    if reviewed is not None and reviewed != (native_profile, goal_identity):
+        raise ValueError("the reviewed native profile or Goal changed during Turn preparation")
+    identity = f'{native_profile}:{options["timeout_seconds"]}'
+    owned_validation = getattr(args, "role_task_validation", None)
+    if owned_validation is not None:
+        identity += ":" + owned_validation["observation"]["basis_sha256"]
+    digest = hashlib.sha256(identity.encode()).hexdigest()
     if pinned is not None and digest != pinned:
         raise ValueError("native role preview options differ from the original Turn")
     creation_binding = host.get("codex_role_creation_binding")
@@ -197,6 +311,19 @@ def bind_codex_role_preview(
         **({"operator_input_root": runtime_root} if operator_input else {}), **options}
 
 
+class CodexRoleReviewChangedError(ValueError):
+    code = "codex_role_review_changed"
+
+
+class CodexRoleContextStrategyError(ValueError):
+    code = "codex_role_context_strategy_incompatible"
+
+
+def require_codex_role_preview_context_strategy(strategy: Mapping[str, object]) -> None:
+    if strategy.get("mode") != "off":
+        raise CodexRoleContextStrategyError("Codex role preview cannot adopt an automatic context strategy")
+
+
 def build_codex_role_host_runner(
     options: dict[str, Any], admission: FirstPartyHostGoalAdmission, *, runtime_root: Path,
 ) -> JournaledRoleHostRunner:
@@ -214,11 +341,11 @@ def build_codex_role_host_runner(
             workspace=options["workspace"], home=home, profile=options["profile_digest"],
             creation_binding=options["creation_binding"])
 
-    def run(request, record_observation):
+    def run(request, record_observation, receipt_remediation: RoleReceiptRemediation):
         if predecessor is not None and inherited_sessions is None:
             raise ValueError("The original native role pair was not qualified for this Turn")
         return run_codex_roles(request, admission=admission, record_observation=record_observation,
-            inherited_sessions=inherited_sessions,
+            receipt_remediation=receipt_remediation, inherited_sessions=inherited_sessions,
             **{key: value for key, value in options.items() if key not in {"digest", "predecessor", "creation_binding"}})
 
     def recover(request, observation):
@@ -282,12 +409,28 @@ def build_codex_cli_host_runner(
             )
         if (directory := getattr(args, "codex_write_dir", None)) is not None:
             options["write_directory"] = directory
-        callbacks = {
+        optional_options = {
             "on_session_stored": on_session_stored,
             "on_usage_observed": on_usage_observed,
             "finalize_request": finalize_request,
         }
-        if any(callback is not None for callback in callbacks.values()):
+        strategy = request.get("context_strategy_contract") or {}
+        handoff = strategy.get("handoff_receipt") or {}
+        if handoff.get("adopted_operator") == "EpochReset":
+            from ..capabilities.context_strategy import read_context_strategy_state
+            from ..control_plane.turn_driver.driver import turn_host_lineage
+
+            lineage = turn_host_lineage(request)
+            session = request.get("session") or {}
+            policy = session.get("context_policy") or {}
+            if policy.get("mode") == "fresh":
+                state = read_context_strategy_state(
+                    runtime_root, **lineage, session_scope=str(policy.get("binding_scope") or "todo"),
+                )
+                backup = state.get("prior_session_binding_backup") or {}
+                if backup and backup.get("candidate_turn_key") == request.get("turn_key"):
+                    optional_options["epoch_binding_backup"] = backup
+        if any(option is not None for option in optional_options.values()):
             import inspect
 
             try:
@@ -296,9 +439,9 @@ def build_codex_cli_host_runner(
             except (TypeError, ValueError):
                 parameters = {"finalize_request": None}
                 accepts_keywords = False
-            for name, callback in callbacks.items():
-                if callback is not None and (name in parameters or accepts_keywords):
-                    options[name] = callback
+            for name, option in optional_options.items():
+                if option is not None and (name in parameters or accepts_keywords):
+                    options[name] = option
         return run_codex_cli_host(request, registry_path=registry_path, **options)
 
     return run_built_in_host if operation_tools else LaunchFinalizingHostRunner(run_built_in_host)

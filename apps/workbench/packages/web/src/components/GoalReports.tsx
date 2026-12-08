@@ -15,15 +15,9 @@ import {
   type ReportReviewPage,
   type ReportReviewRow,
 } from '../loopx/report-reviews';
-import { applyTodoMutation, previewTodoMutation, type TodoActionProposal } from '../loopx/tasks';
+import { executeTodoMutationOneClick } from '../loopx/tasks';
 
 type ViewMode = 'html' | 'markdown';
-
-interface PendingDecision {
-  kind: 'accept' | 'reject';
-  note?: string;
-  proposal: TodoActionProposal;
-}
 
 function reportStatusLabel(status: string): string {
   return status === 'done' ? t('loopx.reports.status.accepted') : t('loopx.reports.status.pending');
@@ -67,7 +61,6 @@ export function GoalReports({
   const [error, setError] = useState<string | null>(null);
 
   const [feedbackByKey, setFeedbackByKey] = useState<Record<string, string>>({});
-  const [pending, setPending] = useState<PendingDecision | null>(null);
   const [actionBusy, setActionBusy] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
 
@@ -83,7 +76,6 @@ export function GoalReports({
     setBusy(true);
     setError(null);
     setActionError(null);
-    setPending(null);
     setPreviewUrl(null);
     setPreviewFallbackNotice(false);
     try {
@@ -159,7 +151,6 @@ export function GoalReports({
     autoOpenedId.current = null;
     setPage(null);
     setDetail(null);
-    setPending(null);
     setActionError(null);
     let active = true;
     void (async () => {
@@ -194,7 +185,6 @@ export function GoalReports({
     setDetail(null);
     setPreviewUrl(null);
     setPreviewFallbackNotice(false);
-    setPending(null);
     setActionError(null);
     onSelectReport?.(null);
   };
@@ -215,10 +205,9 @@ export function GoalReports({
     }
   };
 
-  const startDecision = async (kind: 'accept' | 'reject') => {
+  const submitDecision = async (kind: 'accept' | 'reject') => {
     if (!detail || readOnly) return;
     setActionError(null);
-    setPending(null);
     const actor = selectReportActorAgent(detail.row, availableAgents);
     if (!actor) {
       setActionError(t('loopx.reports.actorMissing'));
@@ -237,7 +226,7 @@ export function GoalReports({
       const summary = kind === 'accept'
         ? `${t('loopx.reports.summary.accept')}: ${detail.row.title}`
         : `${t('loopx.reports.summary.reject')}: ${detail.row.title}`;
-      const proposal = await previewTodoMutation(token, {
+      const applied = await executeTodoMutationOneClick(token, {
         goalId,
         todoId: detail.row.todoId,
         role: 'user',
@@ -247,35 +236,14 @@ export function GoalReports({
         agentId: actor,
         ...(note ? { note } : {}),
       });
-      if (proposal.error || proposal.status === 'failed') {
-        setActionError(proposal.error ?? t('loopx.reports.editionChanged'));
-        return;
-      }
-      setPending({ kind, note, proposal });
-    } catch (cause) {
-      setActionError(cause instanceof Error ? cause.message : String(cause));
-    } finally {
-      setActionBusy(false);
-    }
-  };
-
-  const confirmDecision = async () => {
-    if (!detail || !pending) return;
-    setActionBusy(true);
-    setActionError(null);
-    try {
-      const applied = await applyTodoMutation(token, pending.proposal.proposalId);
-      if (applied.error || applied.status === 'failed' || applied.status === 'stale') {
+      if (applied.error || applied.status === 'failed' || applied.status === 'stale' || applied.status === 'gated') {
         setActionError(applied.error ?? t('loopx.reports.editionChanged'));
-        setPending(null);
         return;
       }
-      const completedKey = reportDraftKey(goalId, detail.row);
-      setPending(null);
-      if (pending.kind === 'reject') {
+      if (kind === 'reject') {
         setFeedbackByKey(prev => {
           const next = { ...prev };
-          delete next[completedKey];
+          delete next[draftKey];
           return next;
         });
       }
@@ -424,58 +392,24 @@ export function GoalReports({
 
               {actionError ? <p className="goal-failure" role="alert">{actionError}</p> : null}
 
-              {pending ? (
-                <div className="goal-task-preview-box goal-report-confirm" data-report-confirm={pending.kind}>
-                  <p>
-                    {pending.kind === 'accept'
-                      ? t('loopx.reports.confirmAccept')
-                      : t('loopx.reports.confirmReject')}
-                  </p>
-                  {pending.note ? <p className="goal-report-confirm-note">{pending.note}</p> : null}
-                  {pending.proposal.evidence.map((line, idx) => <p key={idx}>{line}</p>)}
-                  <div className="goal-task-action-row">
-                    <button
-                      type="button"
-                      className="goal-task-btn is-primary"
-                      disabled={actionBusy}
-                      onClick={() => void confirmDecision()}
-                    >
-                      {actionBusy
-                        ? t('loopx.reports.applying')
-                        : pending.kind === 'accept'
-                          ? t('loopx.reports.confirmAcceptBtn')
-                          : t('loopx.reports.confirmRejectBtn')}
-                    </button>
-                    <button
-                      type="button"
-                      className="goal-task-btn"
-                      disabled={actionBusy}
-                      onClick={() => setPending(null)}
-                    >
-                      {t('loopx.reports.cancel')}
-                    </button>
-                  </div>
-                </div>
-              ) : (
-                <div className="goal-task-action-row">
-                  <button
-                    type="button"
-                    className="goal-task-btn is-primary"
-                    disabled={actionBusy}
-                    onClick={() => void startDecision('accept')}
-                  >
-                    {t('loopx.reports.action.accept')}
-                  </button>
-                  <button
-                    type="button"
-                    className="goal-task-btn"
-                    disabled={actionBusy}
-                    onClick={() => void startDecision('reject')}
-                  >
-                    {t('loopx.reports.action.reject')}
-                  </button>
-                </div>
-              )}
+              <div className="goal-task-action-row">
+                <button
+                  type="button"
+                  className="goal-task-btn is-primary"
+                  disabled={actionBusy}
+                  onClick={() => void submitDecision('accept')}
+                >
+                  {actionBusy ? t('loopx.reports.applying') : t('loopx.reports.action.accept')}
+                </button>
+                <button
+                  type="button"
+                  className="goal-task-btn"
+                  disabled={actionBusy}
+                  onClick={() => void submitDecision('reject')}
+                >
+                  {actionBusy ? t('loopx.reports.applying') : t('loopx.reports.action.reject')}
+                </button>
+              </div>
             </div>
           )}
         </div>

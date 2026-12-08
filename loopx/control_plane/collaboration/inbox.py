@@ -8,10 +8,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
+from collections.abc import Sequence
+from bisect import bisect_right
 from contextlib import contextmanager
 from datetime import datetime, timezone
+from itertools import chain
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from ...file_lock import (
@@ -675,15 +679,21 @@ def result_paths(folder: Path, *, include_peer: bool = True):
                                           path.stem != "decision", path.stem))
 
 
-def inspect_result_identity(reply, row, path, *, include_peer=True):
+def inspect_result_identity(reply, row, path, *, include_peer=True,
+                            observed_paths: Sequence[Path] | None = None):
+    """Inspect a receipt against the request and the reader's observed result set."""
     from ..effect_runtime import EffectRuntimeRejected, effect_runtime_result
 
     try:
         observations = [_result_observation(path.stem, reply)]
         if reply.get("update_id") is not None or reply.get("phase") == "decision":
             read = _read if include_peer else _read_file
+            candidates = (
+                result_paths(path.parent, include_peer=include_peer)
+                if observed_paths is None else observed_paths
+            )
             observations = [_result_observation(candidate.stem, read(candidate))
-                            for candidate in result_paths(path.parent, include_peer=include_peer)]
+                            for candidate in candidates]
         legacy = _observe_receipt(path.parent.parent.parent / "decisions" / (row["request_id"] + ".json"),
                                   include_peer=include_peer) if (
             "request_control" in row or "request_revision" in reply) else {}
@@ -721,10 +731,24 @@ def _result_observation(key, value):
     }
 
 
-def iter_result_paths(folder: Path):
-    for request_folder in sorted(folder.glob("*")):
-        if request_folder.is_dir():
-            # The external return pump never sends peer-to-peer results.
+def iter_result_paths(folder: Path, *, after_request_id: str | None = None):
+    # A Chat return needs a registered File route even when its peer database
+    # is unavailable. Route-less peer history cannot be delivered by this pump.
+    routes = {path.stem for path in (folder.parent / "roundtrips").glob("*.json")}
+    folders = sorted(path for path in folder.glob("*") if path.name in routes)
+    request_ids = [path.name for path in folders if BARE_SHA256_PATTERN.fullmatch(path.name)]
+    peer_requests = set()
+    if request_ids:
+        try:
+            peer_requests = peer_mailbox.matching_request_ids(folder.parent, request_ids)
+        except (OSError, ValueError):
+            # The original route checks still apply when ownership cannot be read.
+            logging.getLogger(__name__).warning("Peer mailbox unavailable during return scan")
+    start = bisect_right(folders, folder / after_request_id) if after_request_id is not None else 0
+    for index in chain(range(start, len(folders)), range(start)):
+        request_folder = folders[index]
+        if request_folder.name not in peer_requests and request_folder.is_dir():
+            # SQLite peer results are available to their requester in the mailbox.
             yield from result_paths(request_folder, include_peer=False)
 
 

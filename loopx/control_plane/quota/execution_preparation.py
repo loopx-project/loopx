@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import shlex
+import stat
 from collections.abc import Iterator, Mapping
 from contextlib import ExitStack, nullcontext, contextmanager
 from pathlib import Path
@@ -35,6 +37,18 @@ if TYPE_CHECKING:
     from .settlement import QuotaSettlementReadback
 
 
+def native_preparation_workspace(path: Path) -> dict[str, str | int]:
+    info = path.stat()
+    if not path.is_absolute() or path.resolve(strict=True) != path or not stat.S_ISDIR(info.st_mode):
+        raise ValueError("Native execution preparation requires a physical workspace")
+    return {"path": str(path), "device": info.st_dev, "inode": info.st_ino}
+
+
+def native_workspace_digest(workspace: Mapping[str, str | int]) -> str:
+    """Keep raw local directory names out of the durable admission receipt."""
+    return hashlib.sha256(json.dumps(workspace, sort_keys=True).encode("ascii")).hexdigest()
+
+
 def _unavailable_facts(*, goal_id: str, todo_id: str, agent_id: str) -> dict[str, Any]:
     return {
         "schema_version": "execution_preparation_facts_v0",
@@ -55,6 +69,7 @@ def project_selected_todo_execution_preparation(
     selected_todo: Mapping[str, Any],
     agent_id: str | None,
     registry_path: Path | None = None,
+    workspace_path: Path | None = None,
 ) -> dict[str, Any] | None:
     """Read the selected Todo's canonical lease and project one preparation step.
 
@@ -68,7 +83,9 @@ def project_selected_todo_execution_preparation(
     if not todo_id or not safe_agent_id or runtime_root is None:
         return None
     try:
-        snapshot = _read_execution_snapshot(runtime_root, goal_id, todo_id)
+        snapshot = _read_execution_snapshot(
+            runtime_root, goal_id, todo_id, workspace_path=workspace_path or Path.cwd(),
+        )
         facts = _execution_facts(
             snapshot,
             goal_id,
@@ -85,12 +102,14 @@ def project_selected_todo_execution_preparation(
 
 def _read_execution_snapshot(
     runtime_root: str | Path, goal_id: str, todo_id: str, *, include_takeover_basis: bool = False,
+    workspace_path: Path | None = None,
 ) -> dict[str, Any] | None:
     response = effect_runtime_result(
         "todo.read",
         {"schema_version": "todo_read_request_v0", "kind": "execution_preparation_source",
          "source": {"runtime_root": str(Path(runtime_root).expanduser().resolve(strict=False)),
-                    "goal_id": goal_id},
+                    "goal_id": goal_id,
+                    **({"workspace_path": str(workspace_path.absolute())} if workspace_path is not None else {})},
          "todo_id": todo_id, **({"include_takeover_basis": True} if include_takeover_basis else {})},
         timeout=LOCAL_COORDINATION_TODO_LIST_TIMEOUT_SECONDS,
     )
@@ -154,6 +173,7 @@ def _execution_facts(
             "lease_proof": {"idempotency_key": lease.get("idempotency_key"),
                             "expected_version": lease.get("version")},
             "lease_epoch": lease.get("lease_epoch"),
+            **({"workspace_matches": lease["workspace_matches"] is True} if "workspace_matches" in lease else {}),
         })
     return {
         "schema_version": "execution_preparation_facts_v0",
@@ -334,6 +354,17 @@ def _clamp_admitted_lease_version(
         fields["prepared_lease_version"] = admitted_version
 
 
+def agent_holds_live_hard_lease(
+    *, runtime_root: Path, goal_id: str, todo_id: str, agent_id: str,
+) -> bool:
+    """Whether the agent currently holds the Todo's live hard lease."""
+    snapshot = _read_execution_snapshot(runtime_root, goal_id, todo_id)
+    if snapshot is None or snapshot.get("handoff_mode") != "hard_lease":
+        return False
+    current = _project_execution_facts(_execution_facts(snapshot, goal_id, todo_id, agent_id))
+    return current.get("state") == "ready"
+
+
 def active_task_lease_matches_prepared_receipt(
     *,
     runtime_root: Path,
@@ -342,21 +373,62 @@ def active_task_lease_matches_prepared_receipt(
     agent_id: str,
     prepared_lease: Mapping[str, Any] | None,
     allow_same_generation_lease_renewal: bool = True,
+    workspace_path: Path | None = None,
 ) -> bool:
     """Check that the admitted generation still grants live execution."""
-    if not prepared_lease:
-        return False
-    snapshot = _read_execution_snapshot(runtime_root, goal_id, todo_id)
+    return matching_active_task_lease_preparation(
+        runtime_root=runtime_root, goal_id=goal_id, todo_id=todo_id,
+        agent_id=agent_id, prepared_lease=prepared_lease,
+        allow_same_generation_lease_renewal=allow_same_generation_lease_renewal,
+        workspace_path=workspace_path,
+    ) is not None
+
+
+def matching_active_task_lease_preparation(
+    *,
+    runtime_root: Path,
+    goal_id: str,
+    todo_id: str,
+    agent_id: str,
+    prepared_lease: Mapping[str, Any] | None,
+    allow_same_generation_lease_renewal: bool = True,
+    workspace_path: Path | None = None,
+) -> dict[str, Any] | None:
+    """Recover the original generation, checking its canonical worktree if supplied."""
+    snapshot = (_read_execution_snapshot(runtime_root, goal_id, todo_id, workspace_path=workspace_path)
+                if prepared_lease else None)
     if snapshot is None or snapshot.get("handoff_mode") != "hard_lease":
-        return False
+        return None
     current = _project_execution_facts(_execution_facts(snapshot, goal_id, todo_id, agent_id))
-    if current.get("state") != "ready":
-        return False
-    epoch = current.get("lease_epoch") if "prepared_lease_epoch" in prepared_lease else None
-    observed = prepared_lease_receipt_fields(current["lease_proof"], lease_epoch=epoch)
+    return (
+        current
+        if prepared_task_lease_proof(
+            current,
+            prepared_lease,
+            allow_same_generation_lease_renewal=allow_same_generation_lease_renewal,
+        )
+        is not None
+        else None
+    )
+
+
+def prepared_task_lease_proof(
+    preparation: Mapping[str, Any] | None,
+    prepared_lease: Mapping[str, Any] | None,
+    *,
+    allow_same_generation_lease_renewal: bool = True,
+) -> dict[str, Any] | None:
+    """Return the current proof only for the original admitted lease generation."""
+    if not prepared_lease or not preparation or preparation.get("state") != "ready":
+        return None
+    proof = preparation.get("lease_proof")
+    if not isinstance(proof, Mapping):
+        return None
+    epoch = preparation.get("lease_epoch") if "prepared_lease_epoch" in prepared_lease else None
+    observed = prepared_lease_receipt_fields(proof, lease_epoch=epoch)
     if allow_same_generation_lease_renewal:
         _clamp_admitted_lease_version(observed, prepared_lease=prepared_lease)
-    return observed == prepared_lease
+    return dict(proof) if observed == prepared_lease else None
 
 
 def _recovery_lease_bound(
@@ -492,6 +564,11 @@ def _hard_lease_execution_bound(
         _clamp_admitted_lease_version(observed, prepared_lease=prepared_lease)
         if prepared_lease == observed:
             return True
+    if snapshot["todo"].get("status") == "done" and prepared_lease is None:
+        # Admitted with claim_required, so there is no prepared generation to
+        # compare. The completed-Todo check below requires this Turn's own
+        # completion receipt, which needed the Todo's lease to be written.
+        return True
     if not todo_open and _recovery_lease_bound(
         prepared_lease=prepared_lease,
         requested_proof=requested_proof,
@@ -609,6 +686,7 @@ def apply_selected_todo_execution_preparation(
     runtime_root: str | Path | None,
     goal_id: str,
     agent_id: str | None,
+    workspace_path: Path | None = None,
     obligation: dict[str, Any] | None = None,
     recommendation: dict[str, Any] | None = None,
     receipt_bound: bool = False,
@@ -657,6 +735,7 @@ def apply_selected_todo_execution_preparation(
         selected_todo=selected,
         agent_id=agent_id,
         registry_path=Path(raw_registry) if isinstance(raw_registry, str) and raw_registry else None,
+        workspace_path=workspace_path,
     )
     # Existing receipt-bound recovery predates this projection and may be
     # reconstructed without canonical lease authority in synthetic/legacy

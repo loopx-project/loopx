@@ -313,20 +313,20 @@ read the complete original plan at `/interaction_contract/cli_channel/settlement
 from the original recovery reference before acting. Delivery and spend require
 their existing separate authorization.
 
-The generated `first_read_command` and its paging cursor default to a 12,000-byte
+The generated `first_read_command` and its paging cursor default to a 10,000-byte
 serialized UTF-8 output limit when the caller supplied no tool budget. This
 applies after explicit Todo selection as well. An explicit output limit still
 controls the opening, and the ordinary bulk and recovery commands keep their
 existing budgets.
 
 中文：调用方未指定工具预算时，生成的 `first_read_command` 与续页默认每次最多
-返回 12,000 个序列化 UTF-8 字节。显式选择 Todo 后的首读也适用。调用方可以显式
+返回 10,000 个序列化 UTF-8 字节。显式选择 Todo 后的首读也适用。调用方可以显式
 指定首读预算，完整读取与恢复命令继续使用原有预算。
 
 For a saved benchmark preflight, the ordinary wake prompt carries the command for
 the first page: native JSON `quota context-project --initial-read` publishes the
 saved decision and reads it in one call. Replace `--initial-read` with repeated
-`--select` for known fields. The opening defaults to 12,000 serialized UTF-8
+`--select` for known fields. The opening defaults to 10,000 serialized UTF-8
 bytes including navigation. With a known tool and retained-history budget,
 set `--max-page-output-bytes` to a compatible byte limit, up to 64,000. A byte
 limit is not a model-token or retention guarantee. An optional `--page-bytes`
@@ -374,7 +374,7 @@ and read its complete current scopes before editing. This presentation changes
 neither admission nor the explicit off view.
 
 中文：对于已保存的 benchmark 准入结果，唤醒正文直接给出首读命令。一次调用即可
-取得首屏，已知字段可改用多个 `--select`。首读默认最多 12,000 个 UTF-8 字节，含导航。
+取得首屏，已知字段可改用多个 `--select`。首读默认最多 10,000 个 UTF-8 字节，含导航。
 已知工具直出与历史保留上限时，可用 `--max-page-output-bytes` 指定匹配的字节预算，最高
 64,000。字节数不能保证模型实际收到的 token 数或历史保留。附带页及续读也可用
 `--page-bytes` 限制正文的 UTF-8 字节数，沿用 `context-read` 的窗口规则。
@@ -1506,6 +1506,15 @@ Admission and accounting retain their registry/runtime route checks.
 The existing page envelope keeps the original `sha256` and adds
 `selected_pointers` and `selection_sha256`. Concatenated `content` is a
 `context_capture_selection_v1` object with `selections: [{pointer, value}]`.
+Large, unsplit native work openings can use `context_capture_selection_v2` when
+its encoding is smaller. Each selection carries a prefix index, the rest of the
+absolute pointer, its value, and any presentation metadata. The observed view
+and its same-capture fallback choose their layouts independently against the
+opening threshold. Each reference pins its own encoding and view digest.
+Explicit selections and list
+reads keep their existing formats. For a reader that cannot open the packed
+reference, use `recovery.command --select` on the original capture from offset
+zero.
 Its offsets, total bytes and EOF describe only that derived view. Follow
 `next_command`, which retains both hashes and the exact selection; a nonzero
 offset requires `--selection-sha256`. The reader verifies both hashes, preserves

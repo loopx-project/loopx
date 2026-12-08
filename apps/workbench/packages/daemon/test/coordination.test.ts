@@ -80,7 +80,7 @@ test('coordination preserves slash commands and their arguments while enriching 
       await h.manager.startTurn(thread.id, { text: 'hello' });
       await wait(() => h.manager.threadView(thread.id).status !== 'running');
       const started = h.store.listEvents(thread.id, 0, -1).filter(e => e.type === 'turn.started').at(-1)!;
-      assert.match(String(started.data.text), /<loochat-coordination>/);
+      assert.match(String(started.data.text), /<loopx-context kind="coordination">/);
       assert.equal(started.data.displayText, 'hello');
     }
   } finally { await h.close(); }
@@ -125,7 +125,7 @@ test('Codex writes a file, Claude reviews it, and peer feedback resumes the orig
     await wait(() => h.team.view(h.root.id)!.members[0].latest?.state === 'returned');
     // A member's line in the sidebar says what it came back with; the lead's carries no such line.
     const first = h.team.view(h.root.id)!.members[0];
-    assert.equal(h.manager.threadView(first.id).coordination!.doing, first.latest!.result.split('<loochat-coordination>')[0].trim().slice(0, 200));
+    assert.equal(h.manager.threadView(first.id).coordination!.doing, first.latest!.result.split('<loopx-context kind="coordination">')[0].trim().slice(0, 200));
     assert.ok(h.manager.threadView(first.id).coordination!.doing);
     assert.equal(h.manager.threadView(h.root.id).coordination!.doing, undefined);
     await h.team.command(h.root.id, spawn('writer', 'codex', 'LOOCHAT_WRITE'));
@@ -692,7 +692,7 @@ test('the loochat CLI carries a local handoff file to the member machine', async
     await h.team.enable(h.root.id);
     const file = join(h.dir, 'task.md');
     writeFileSync(file, '# CLI 交接\n\nCLI_RULE 请按文件执行\n');
-    // The same directive the fake agent's CLI runs: the flag is read by bin/loochat, not by the hub.
+    // The same directive the fake agent's CLI runs: the flag is read by bin/loopx-context, not by the hub.
     const directive = Buffer.from(JSON.stringify({
       args: ['spawn', '--agent', 'pi@devbox', '--name', 'cli-far', '--cwd', far.cwd, '--handoff-file', file, '--request-id', 'cli-far'],
       text: '',
@@ -962,7 +962,7 @@ test('a key whose seat moved with a handover says where the seat went', async ()
   const h = await setup();
   try {
     await h.team.enable(h.root.id);
-    const key = h.team.environment(h.root.id)!.LOOCHAT_TEAM_KEY;
+    const key = h.team.environment(h.root.id)!.LOOPX_WORKBENCH_TEAM_KEY;
     assert.equal(h.team.caller(key), h.root.id);
     (h.team as any).forgetSeat(h.root.id, h.root.id.replace(/^./, 'f'));
     assert.throws(() => h.team.caller(key), (error: any) => error.status === 409 && /协作已随交接转到/.test(error.message));

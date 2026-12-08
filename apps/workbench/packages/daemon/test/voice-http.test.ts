@@ -58,8 +58,8 @@ async function fixture(t: TestContext, supported = true) {
   const server = createHttpServer({ manager, extensions, voice, token: 'test-token', webDir: null, version: 'test' });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-  const request = (path: string, method = 'GET', body?: unknown, ownerId = owner, auth = 'test-token') => fetch(base + '/api/' + path, {
-    method, headers: { authorization: `Bearer ${auth}`, 'content-type': 'application/json', 'x-loochat-voice-owner': ownerId },
+  const request = (path: string, method = 'GET', body?: unknown, ownerId = owner, auth = 'test-token', ownerHeader = 'x-loopx-voice-owner') => fetch(base + '/api/' + path, {
+    method, headers: { authorization: `Bearer ${auth}`, 'content-type': 'application/json', [ownerHeader]: ownerId },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   });
   const install = () => request('extensions/voice/install', 'POST', { granted: ['voice.control'] });
@@ -93,6 +93,8 @@ test('voice HTTP requires explicit installation, owner header and an existing bo
   assert.equal((await h.request('voice', 'POST', { extensionId: 'voice', threadId: 'other', offer: 'sdp' })).status, 404);
   assert.equal((await h.request('voice', 'POST', { extensionId: 'other', threadId: 'thread', offer: 'sdp' })).status, 400);
   assert.equal((await h.request('voice', 'POST', { extensionId: 'voice', threadId: 'thread', offer: 'x'.repeat(65537) })).status, 400);
+  // Legacy X-LooChat-Voice-Owner header from older clients is still accepted.
+  assert.equal((await h.request('voice', 'POST', { extensionId: 'voice', threadId: 'other', offer: 'sdp' }, owner, 'test-token', 'x-loochat-voice-owner')).status, 404);
   assert.equal(h.transports.length, 0);
 });
 
