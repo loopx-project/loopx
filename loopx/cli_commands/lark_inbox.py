@@ -273,7 +273,12 @@ def register_lark_inbox_commands(
     history_catch_up.add_argument("--goal-id")
     history_catch_up.add_argument("--agent-id")
     history_catch_up.add_argument("--route-key", required=True)
-    history_catch_up.add_argument("--start", required=True)
+    source = history_catch_up.add_mutually_exclusive_group(required=True)
+    source.add_argument("--start")
+    source.add_argument(
+        "--root-message-id",
+        help="Revisit a retained topic root on this route for late replies, using a separate cursor.",
+    )
     history_catch_up.add_argument("--page-size", type=int, default=50)
     history_catch_up.add_argument("--lark-cli-executable", default="lark-cli")
     history_catch_up.add_argument("--node-executable")
@@ -801,6 +806,7 @@ def handle_lark_inbox_command(
                 config_path=config_path,
                 route_key=args.route_key,
                 start=args.start,
+                **({"root_message_id": args.root_message_id} if getattr(args, "root_message_id", None) else {}),
                 page_size=args.page_size,
                 execute=args.execute,
                 lark_cli_executable=args.lark_cli_executable,
