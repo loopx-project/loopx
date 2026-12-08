@@ -18,6 +18,7 @@ import {passesMetaGoalVerification, selectOrdinaryWorkYardstick, settledMetaGoal
 import {PROGRESS_RESULT_CLASSES} from "./replan_history.ts";
 import {MATERIAL_DELIVERY_OUTCOMES} from "./delivery_outcome.ts";
 import {EXPLORE_RESULT_ATTACHMENT_SCHEMA} from "../capabilities/explore_context_delivery.ts";
+import {projectUnconditionedBlockedReview} from "../todos/backlog_hygiene.ts";
 
 const CONTEXT_SCHEMA = "replan_context_v0";
 // Replan is an infrequent decision, not the ordinary guard's display window.
@@ -1245,6 +1246,10 @@ export function projectReplanContext(
     ? decisionFollowthrough(rows, request.goal_facts, request.from_full_index === true, request.todo_items) : null;
   const todoMetaGoals = agent && request.todo_items != null
     ? projectTodoMetaGoals(rows, request, goal, agent, settled, measurements) : [];
+  const backlogReview = obligation && agent && Array.isArray(request.todo_items) &&
+    typeof request.backlog_observed_at === "string"
+    ? projectUnconditionedBlockedReview(request.todo_items, agent, request.backlog_observed_at)
+    : null;
   // The selected review's source can add compact numerical readback. Keep the
   // decision identity on its existing question and qualified history refs.
   const metaGoalBasis = todoMetaGoals.map(entry => ({...entry,
@@ -1269,6 +1274,7 @@ export function projectReplanContext(
   context.stride_strategy = strideStrategy;
   if (followthrough) context.decision_followthrough = followthrough;
   if (todoMetaGoals.length) context.todo_meta_goals = todoMetaGoals;
+  if (backlogReview) context.backlog_hygiene = backlogReview;
   if (exploreBasis) context.explore_basis = exploreBasis;
   // Source-replayed supplemental pages qualify a proposal, not a new admission
   // context. They must not change the original context or bounded basis IDs.

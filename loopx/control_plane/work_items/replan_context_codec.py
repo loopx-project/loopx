@@ -197,6 +197,19 @@ def project_replan_context(
         for field, option in (("registry", "--registry"), ("runtime_root", "--runtime-root")):
             if source_status.get(field):
                 prefix.extend([option, str(source_status[field])])
+    todo_fields = (
+        "todo_id", "goal_id", "role", "status", "claimed_by", "task_class", "action_kind",
+    )
+    envelope = source_status.get("projection_envelope") if source_status is not None else None
+    backlog_observed_at = None
+    if evidence_ref is None and obligation and agent_id and isinstance(envelope, Mapping):
+        observed_at = envelope.get("observed_at")
+        if envelope.get("fresh") is True and envelope.get("complete") is True and isinstance(observed_at, str):
+            backlog_observed_at = observed_at
+            todo_fields += (
+                "priority", "reason", "archive_state", "resume_when", "resume_condition",
+                "updated_at", "created_at", "excluded_agents",
+            )
     try:
         return cast(dict[str, Any], project_replan_request({
             "operation": "resolve" if evidence_ref is not None else "project",
@@ -209,9 +222,9 @@ def project_replan_context(
                if evidence_ref is None and source_status and source_status.get("runtime_root") and source_status.get("registry") else {}),
             # Canonical caller-owned facts only. TypeScript joins the declared
             # work with the accepted decision and causally later observations.
-            **({"todo_items": [{key: item[key] for key in (
-                "todo_id", "goal_id", "role", "status", "claimed_by", "task_class", "action_kind",
-            ) if key in item} for item in todo_items]} if agent_id and todo_items is not None else {}),
+            **({"todo_items": [{key: item[key] for key in todo_fields if key in item} for item in todo_items]}
+               if agent_id and todo_items is not None else {}),
+            **({"backlog_observed_at": backlog_observed_at} if backlog_observed_at is not None else {}),
             **({"preferred_todo_id": preferred_todo_id} if preferred_todo_id is not None else {}),
             **({"explore_context": explore_context} if explore_context is not None else {}),
             "evidence_ref": evidence_ref,

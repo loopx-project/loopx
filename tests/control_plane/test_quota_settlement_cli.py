@@ -4185,6 +4185,65 @@ def test_receipt_bound_advancement_turn_records_multiple_due_monitors(
     )
 
 
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_admitted_replan_reviews_a_bounded_scope_of_unconditioned_blocked_work(
+    tmp_path: Path, provider: str,
+) -> None:
+    project, runtime, registry_path = _write_fixture(tmp_path)
+    _configure_autonomous_replan_fixture(project, runtime, registry_path)
+    _write_dead_monitor_replan_runs(runtime)
+    registry = json.loads(registry_path.read_text())
+    peer = "codex-settlement-peer"
+    registry["goals"][0]["coordination"]["registered_agents"].append(peer)
+    registry_path.write_text(json.dumps(registry))
+    state = project / f".codex/goals/{GOAL_ID}/ACTIVE_GOAL_STATE.md"
+    candidates = {f"todo_fixture_scope_{index}" for index in range(7)}
+    rows = [
+        f"- [ ] [P1] Review public fixture {todo}.\n"
+        f"  <!-- loopx:todo todo_id={todo} status=blocked task_class=advancement_task -->\n"
+        for todo in sorted(candidates)
+    ]
+    stale = "todo_fixture_stale_owned"
+    candidates.add(stale)
+    rows.extend((
+        "- [ ] [P1] Review an old block in this lane.\n"
+        f"  <!-- loopx:todo todo_id={stale} status=blocked task_class=advancement_task "
+        f"claimed_by={AGENT_ID} reason=previously_blocked updated_at=2000-01-01T00%3A00%3A00Z -->\n",
+        "- [ ] [P0] Respect another owner's work.\n"
+        f"  <!-- loopx:todo todo_id=todo_fixture_peer_blocked status=blocked "
+        f"task_class=advancement_task claimed_by={peer} -->\n",
+        "- [ ] [P0] Respect an explicit lane exclusion.\n"
+        "  <!-- loopx:todo todo_id=todo_fixture_excluded status=blocked "
+        f"task_class=advancement_task excluded_agents={AGENT_ID} -->\n",
+        "- [ ] [P1] Respect the deadline of an existing wait.\n"
+        "  <!-- loopx:todo todo_id=todo_fixture_valid_wait status=blocked "
+        "task_class=advancement_task resume_when=resume_at:2999-01-01T00%3A00%3A00Z -->\n",
+    ))
+    state.write_text(state.read_text() + "".join(rows))
+    _initialize_fixture_authority(project, runtime, provider=provider, handoff_mode="hard_lease")
+    rc, guard = _check_codex_quota(registry_path, runtime, "backlog-review-native-fixture")
+    assert rc == 0 and guard["decision"] == "autonomous_replan_required", guard.get("reason")
+    context = guard["autonomous_replan_obligation"]["replan_context"]
+    review = context["backlog_hygiene"]
+    found = {item["todo_id"] for item in review["findings"]}
+    assert len(found) == 5 and found <= candidates
+    assert review["findings"][0]["todo_id"] == stale
+    assert review["findings"][0]["finding_code"] == "stale_unconditioned_blocked"
+    assert review["truncated_finding_count"] == 3
+    capture = tmp_path / "backlog-replan.json"
+    capture.write_text(json.dumps(guard))
+    rc, staged = _run_cli(
+        registry_path, runtime, "quota", "replan-view",
+        "--decision-file", str(capture), "--source-hash", guard["contract_binding"]["content_hash"],
+        "--replan-stage", "review",
+    )
+    assert rc == 0 and staged["backlog_hygiene"] == review, staged.get("reason")
+    assert _spend_run_count(runtime) == 0
+    rc, unchanged = _run_cli(registry_path, runtime, "todo", "list",
+                             "--goal-id", GOAL_ID, "--todo-id", sorted(found)[0])
+    assert rc == 0 and unchanged["todo"]["status"] == "blocked"
+
+
 def test_todoless_blocked_replan_settles_read_only_external_evidence_without_worktree(
     tmp_path: Path,
 ) -> None:

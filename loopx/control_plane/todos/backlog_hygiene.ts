@@ -312,6 +312,7 @@ function positiveBound(value: unknown, fallback: number, min: number, max: numbe
 
 export function triageTodoBacklogHygiene(
   input: TodoBacklogHygieneInput,
+  includeFinding?: (finding: TodoBacklogHygieneFinding) => boolean,
 ): TodoBacklogHygieneReport {
   const observedAtRaw = optionalTrimmedString(input.options?.observed_at);
   const observedMicros = observedAtRaw ? parseTodoTimestampMicros(observedAtRaw) : null;
@@ -385,6 +386,7 @@ export function triageTodoBacklogHygiene(
   const allFindings: TodoBacklogHygieneFinding[] = [];
 
   const addFinding = (finding: TodoBacklogHygieneFinding): void => {
+    if (includeFinding && !includeFinding(finding)) return;
     allFindings.push(finding);
     countsByFinding[finding.finding_code] += 1;
     recordOwner(finding.claimed_by, finding.status, finding.severity);
@@ -672,6 +674,35 @@ export function triageTodoBacklogHygiene(
   return {
     ...reportBody,
     summary_digest: sha256Hex(canonicalJson(reportBody)),
+  };
+}
+
+/** Read-only evidence for an admitted Agent review, before the display cap. */
+export function projectUnconditionedBlockedReview(
+  todos: readonly unknown[], agent: string, observedAt: string,
+) {
+  const candidates = new Set<string>();
+  for (const raw of todos) {
+    if (!isRecord(raw) || raw.role !== "agent" || raw.task_class !== "advancement_task" ||
+        raw.status !== "blocked" || (raw.archive_state != null && raw.archive_state !== "active") ||
+        raw.resume_when != null || raw.resume_condition != null ||
+        (raw.claimed_by != null && raw.claimed_by !== agent) ||
+        (Array.isArray(raw.excluded_agents) && raw.excluded_agents.includes(agent))) continue;
+    const todoId = optionalTrimmedString(raw.todo_id);
+    if (todoId) candidates.add(todoId.toLowerCase());
+  }
+  if (!candidates.size) return null;
+
+  const report = triageTodoBacklogHygiene(
+    {todos, options: {agent_id: agent, observed_at: observedAt, max_findings: 5}},
+    finding => candidates.has(finding.todo_id) && finding.severity === "high",
+  );
+  if (!report.findings.length) return null;
+  return {
+    observed_at: report.observed_at,
+    findings: report.findings,
+    truncated_finding_count: report.truncated_finding_count,
+    guidance: "Review current Todo and authority before changing lifecycle. This evidence does not reopen, transfer, or archive work.",
   };
 }
 
