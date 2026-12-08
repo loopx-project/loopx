@@ -828,6 +828,7 @@ def _review_conclusion(
     reviewer_login: str | None,
     behavior_bearing: bool = True,
     reviewer_model_family: str | None = None,
+    include_selected_review_body: bool = False,
 ) -> dict[str, Any]:
     head_oid = str(pr.get("headRefOid") or pr.get("head_oid") or "").strip()
     pr_author = str(
@@ -900,7 +901,10 @@ def _review_conclusion(
 
     evaluations = [evaluate(review) for review in reviews]
     if len(reviews) == 1 and pr.get("reviews_complete") is not True:
-        return evaluations[0][0]
+        selected = dict(evaluations[0][0])
+        if include_selected_review_body:
+            selected["selected_review_body"] = str(reviews[0].get("body") or "")
+        return selected
     from .capabilities.pr_review_queue.approval_closeout import select_review_history
     include_model_coverage = bool(reviewer_model_family and pr.get("reviews_complete") is True)
     review_rows: list[dict[str, object]] = [
@@ -941,9 +945,11 @@ def _review_conclusion(
     selection = select_review_history(history)
     index = cast(int, selection["index"])
     independent = selection.get("independent_review")
-    conclusion = evaluations[index][0]
+    conclusion = dict(evaluations[index][0])
     if selection.get("cross_model_review_needed") is True:
         conclusion["cross_model_review_needed"] = True
+    if include_selected_review_body:
+        conclusion["selected_review_body"] = str(reviews[index].get("body") or "")
     return conclusion | ({"independent_review": independent} if independent else {})
 
 
@@ -974,24 +980,6 @@ def _review_sequence_entry(item: dict[str, Any], *, rank: int) -> dict[str, Any]
         ),
         "why_now": _review_why_now(item),
     }
-
-
-def _latest_exact_head_review_body(pr: Mapping[str, object]) -> str | None:
-    head_oid = str(pr.get("headRefOid") or pr.get("head_oid") or "").strip().casefold()
-    if not head_oid:
-        return None
-    reviews = [item for item in _as_list(pr.get("reviews")) if isinstance(item, dict)]
-    reviews.sort(
-        key=lambda item: _parse_updated_epoch(item.get("submittedAt")),
-        reverse=True,
-    )
-    for review in reviews:
-        commit_oid = str(_as_dict(review.get("commit")).get("oid") or "").strip().casefold()
-        if commit_oid == head_oid:
-            body = review.get("body")
-            if isinstance(body, str) and body.strip():
-                return body
-    return None
 
 
 def _normalize_pr(
@@ -1049,9 +1037,11 @@ def _normalize_pr(
             repository_profile,
         ),
         reviewer_model_family=active_model_family,
+        include_selected_review_body=repository_profile is not None,
     )
     independent = conclusion.pop("independent_review", None)
     cross_model_review_needed = conclusion.pop("cross_model_review_needed", False)
+    selected_review_body = conclusion.pop("selected_review_body", None)
     risk_notes = _risk_notes(pr, files, wait_for_ci=wait_for_ci)
     if governance_profile_change:
         risk_notes.append(
@@ -1127,7 +1117,7 @@ def _normalize_pr(
             cross_model_review_needed=cross_model_review_needed,
             review_history_incomplete=bool(active_model_family) and pr.get("reviews_complete") is False,
             private_verify_tree_mount=private_verify_tree_mount,
-            prior_review_body=_latest_exact_head_review_body(pr) if repository_profile is not None else None,
+            prior_review_body=selected_review_body if repository_profile is not None else None,
         )
     )
     if owner_authored is not None:

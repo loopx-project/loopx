@@ -113,6 +113,30 @@ def build_merge_readiness(
     ):
         blockers.append("missing_ui_visual_evidence_in_pr_body")
 
+    repository_profile = _mapping(item.get("repository_review_profile"))
+    profile_status = _mapping(item.get("review_profile_status"))
+    if repository_profile or profile_status:
+        active_digest = _text(
+            profile_status.get("active_profile_digest")
+            or repository_profile.get("profile_digest")
+        )
+        if active_digest and conclusion.get("valid") is True:
+            if profile_status.get("prior_review_matches_profile") is not True:
+                binding_status = _text(
+                    profile_status.get("observed_profile_binding_status")
+                )
+                observed_digest = _text(
+                    profile_status.get("observed_profile_digest")
+                )
+                if (
+                    binding_status == "bound"
+                    and observed_digest
+                    and observed_digest != active_digest
+                ):
+                    blockers.append("review_profile_digest_stale")
+                else:
+                    blockers.append("review_profile_digest_missing_or_invalid")
+
     blockers = list(dict.fromkeys(blockers))
     admin_bypass_overrides_this_gate = not any(
         blocker not in _ADMIN_BYPASS_OVERRIDABLE_BLOCKERS for blocker in blockers
@@ -142,6 +166,11 @@ def build_merge_readiness(
         **(
             {"pr_body_visual_evidence": dict(pr_body_visual_evidence)}
             if pr_body_visual_evidence
+            else {}
+        ),
+        **(
+            {"review_profile_status": dict(profile_status)}
+            if profile_status
             else {}
         ),
         "author_owned_commented_approval": author_owned_fallback,

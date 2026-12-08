@@ -9,8 +9,16 @@ from typing import Any
 
 import pytest
 
+import loopx.cli as cli_module
+import loopx.cli_commands.pr_review as pr_review_cli_module
 import loopx.pr_review as pr_review_module
+import loopx.pr_review_merge_readiness as merge_readiness_module
 from loopx.capabilities.pr_review_queue.github_source import scan_github_pull_request_targets
+from loopx.capabilities.pr_review_queue.readiness_observation import (
+    observation_key,
+    record_readiness_observation,
+    read_readiness_observations,
+)
 from loopx.capabilities.pr_review_queue.repository_profile import (
     REPOSITORY_REVIEW_PROFILE_APPLIED_SCHEMA,
     REPOSITORY_REVIEW_PROFILE_PATH,
@@ -22,6 +30,7 @@ from loopx.capabilities.pr_review_queue.repository_profile import (
     parse_repository_review_profile,
 )
 from loopx.capabilities.pr_review_queue.result_check import check_review_result
+from loopx.capabilities.pr_review_queue.review_body import REVIEW_PROFILE_DIGEST_MARKER
 from loopx.capabilities.pr_review_queue.review_contract import REVIEW_POLICY_REVISION, build_review_plan
 
 HEAD_A = "a" * 40
@@ -782,12 +791,626 @@ def test_check_review_result_and_fresh_audit_enforce_profile_digest_and_added_sl
     assert "review_profile_digest:stale_or_missing" in recheck_old["approval_blockers"]
     assert "mutation_resistance_check:missing" in recheck_old["approval_blockers"]
 
-    # Updated v2 result passes against v2 fresh-audit packet.
+    # Updated v2 result with obsolete v1 body or missing body digest MUST fail check_review_result.
     result_v2 = json.loads(json.dumps(base_result))
     result_v2["review_profile_digest"] = profile_v2["profile_digest"]
     result_v2["evidence"]["mutation_resistance_check"] = {
         "status": "verified",
         "counterexample_ref": "Inverting exit-code check fails test_contract.py",
     }
+    recheck_stale_body = check_review_result(fresh_packet, result_v2)
+    assert recheck_stale_body["ok"] is False
+    assert "review_body:review_profile_digest_mismatch" in recheck_stale_body["errors"]
+
+    result_v2_missing_body = json.loads(json.dumps(result_v2))
+    result_v2_missing_body["review_body"] = _valid_bilingual_body(HEAD_A)
+    recheck_missing_body = check_review_result(fresh_packet, result_v2_missing_body)
+    assert recheck_missing_body["ok"] is False
+    assert "review_body:review_profile_digest_missing" in recheck_missing_body["errors"]
+
+    # Updated v2 result with explicit current v2 body binding passes.
+    body_v2 = _valid_bilingual_body(
+        HEAD_A,
+        extra_text=f"{REVIEW_PROFILE_DIGEST_MARKER} {profile_v2['profile_digest']}",
+    )
+    result_v2["review_body"] = body_v2
     recheck_new = check_review_result(fresh_packet, result_v2)
     assert recheck_new["ok"] is True, recheck_new
+    assert fresh_item["review_plan"]["repository_profile"]["required_body_line"] == (
+        f"{REVIEW_PROFILE_DIGEST_MARKER} {profile_v2['profile_digest']}"
+    )
+    assert fresh_item["review_template"]["required_profile_digest_line"] == (
+        f"{REVIEW_PROFILE_DIGEST_MARKER} {profile_v2['profile_digest']}"
+    )
+
+
+def _merge_ready_profile_pr(
+    *,
+    profile: dict[str, Any] | None,
+    reviews: list[dict[str, Any]],
+    base_oid: str = BASE_B,
+) -> dict[str, Any]:
+    pr = _sample_pr(
+        number=42,
+        files=[{"path": "suites/core/cases/test_contract.py", "additions": 45, "deletions": 0}],
+        base_oid=base_oid,
+        head_oid=HEAD_A,
+        base_review_profile=profile,
+        reviews=reviews,
+    )
+    pr["reviewDecision"] = "APPROVED"
+    pr["reviews_complete"] = True
+    pr["review_thread_summary"] = {
+        "schema_version": "github_review_thread_summary_v0",
+        "complete": True,
+        "total_count": 0,
+        "unresolved_count": 0,
+    }
+    return pr
+
+
+def _setup_no_ci_goal(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> tuple[Path, Path]:
+    runtime_root = tmp_path / "runtime"
+    registry_path = tmp_path / "registry.json"
+    registry_path.write_text(
+        json.dumps(
+            {
+                "common_runtime_root": str(runtime_root),
+                "goals": [
+                    {
+                        "id": "profile-goal",
+                        "repo": str(tmp_path),
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert (
+        cli_module.main(
+            [
+                "--registry",
+                str(registry_path),
+                "--runtime-root",
+                str(runtime_root),
+                "configure-goal",
+                "--goal-id",
+                "profile-goal",
+                "--no-pr-review-wait-for-ci",
+                "--execute",
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+    return registry_path, runtime_root
+
+
+def test_cli_profile_digest_binding_across_check_result_readback_and_merge_readiness(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Real CLI regression for obsolete v1, missing, current v2, invalid/ambiguous, and no-profile parity."""
+    monkeypatch.delenv("CODEX_THREAD_ID", raising=False)
+    profile_v1 = parse_repository_review_profile(_sample_profile(revision=1))
+    profile_v2 = parse_repository_review_profile(_sample_profile(revision=2, extra_slot=True))
+    registry_path, runtime_root = _setup_no_ci_goal(tmp_path, capsys)
+    common = ["--registry", str(registry_path), "--runtime-root", str(runtime_root)]
+
+    # Build an actionable v2 packet via the real CLI so --check-result uses the real packet shape.
+    actionable_fixture = tmp_path / "actionable_v2.json"
+    actionable_fixture.write_text(
+        json.dumps(
+            {
+                "repository": "example-org/verification-repo",
+                "reviewer_login": "reviewer",
+                "pull_requests": [_merge_ready_profile_pr(profile=profile_v2, reviews=[])],
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert (
+        cli_module.main(
+            [
+                *common,
+                "pr-review",
+                "--goal-id",
+                "profile-goal",
+                "--fixture",
+                str(actionable_fixture),
+                "--target-exact-head",
+                f"42@{HEAD_A}",
+                "--format",
+                "json",
+            ]
+        )
+        == 0
+    )
+    packet_path = tmp_path / "packet_v2.json"
+    packet_path.write_text(capsys.readouterr().out, encoding="utf-8")
+
+    base_v2_result: dict[str, Any] = {
+        "schema_version": "pull_request_review_result_v1",
+        "review_policy_revision": REVIEW_POLICY_REVISION,
+        "target_repository": "example-org/verification-repo",
+        "target_exact_head": f"42@{HEAD_A}",
+        "review_profile_digest": profile_v2["profile_digest"],
+        "reviewer": {
+            "actor_kind": "model_agent",
+            "declaration_source": "self_reported",
+            "declared_model": "Gemini",
+            "declared_provider": "Google",
+        },
+        "evidence": {
+            **_smoke_only_verified_evidence(HEAD_A),
+            "blackbox_invariant_integrity": {
+                "status": "verified",
+                "checked_invariants": ["public CLI output contract"],
+                "anti_rewrite_basis": "Asserts only public JSON schema and exit code.",
+                "verdict": "verified_blackbox",
+            },
+            "mutation_resistance_check": {
+                "status": "verified",
+                "counterexample_ref": "Inverting exit-code check fails test_contract.py",
+            },
+        },
+        "findings": [],
+        "residual_risk": "Low risk.",
+        "verdict": "APPROVE",
+    }
+
+    cases = [
+        (
+            "obsolete_v1",
+            _valid_bilingual_body(
+                HEAD_A,
+                extra_text=f"{REVIEW_PROFILE_DIGEST_MARKER} {profile_v1['profile_digest']}",
+            ),
+            False,
+            "review_body:review_profile_digest_mismatch",
+            "bound",
+            profile_v1["profile_digest"],
+            "review_profile_digest_stale",
+        ),
+        (
+            "missing_digest",
+            _valid_bilingual_body(HEAD_A),
+            False,
+            "review_body:review_profile_digest_missing",
+            "missing",
+            None,
+            "review_profile_digest_missing_or_invalid",
+        ),
+        (
+            "current_v2",
+            _valid_bilingual_body(
+                HEAD_A,
+                extra_text=f"{REVIEW_PROFILE_DIGEST_MARKER} {profile_v2['profile_digest']}",
+            ),
+            True,
+            None,
+            "bound",
+            profile_v2["profile_digest"],
+            None,
+        ),
+        (
+            "code_fenced_only",
+            _valid_bilingual_body(
+                HEAD_A,
+                extra_text=f"```text\n{REVIEW_PROFILE_DIGEST_MARKER} {profile_v2['profile_digest']}\n```",
+            ),
+            False,
+            "review_body:review_profile_digest_missing",
+            "missing",
+            None,
+            "review_profile_digest_missing_or_invalid",
+        ),
+        (
+            "unmarked_prose_only",
+            _valid_bilingual_body(
+                HEAD_A,
+                extra_text=f"Mentioning {profile_v2['profile_digest']} without an explicit binding line.",
+            ),
+            False,
+            "review_body:review_profile_digest_missing",
+            "missing",
+            None,
+            "review_profile_digest_missing_or_invalid",
+        ),
+        (
+            "ambiguous_two_lines",
+            _valid_bilingual_body(
+                HEAD_A,
+                extra_text=(
+                    f"{REVIEW_PROFILE_DIGEST_MARKER} {profile_v1['profile_digest']}\n"
+                    f"{REVIEW_PROFILE_DIGEST_MARKER} {profile_v2['profile_digest']}"
+                ),
+            ),
+            False,
+            "review_body:review_profile_digest_ambiguous",
+            "ambiguous",
+            None,
+            "review_profile_digest_missing_or_invalid",
+        ),
+    ]
+
+    for (
+        case_name,
+        body_text,
+        should_pass,
+        expected_check_error,
+        expected_binding_status,
+        expected_observed_digest,
+        expected_readiness_blocker,
+    ) in cases:
+        result_path = tmp_path / f"result_{case_name}.json"
+        result_path.write_text(
+            json.dumps(base_v2_result | {"review_body": body_text}),
+            encoding="utf-8",
+        )
+        # 1. --check-result
+        check_rc = cli_module.main(
+            [
+                *common,
+                "pr-review",
+                "--check-result",
+                str(result_path),
+                "--packet",
+                str(packet_path),
+                "--format",
+                "json",
+            ]
+        )
+        check_payload = json.loads(capsys.readouterr().out)
+        assert check_rc == (0 if should_pass else 1), (case_name, check_payload)
+        assert check_payload["ok"] is should_pass, (case_name, check_payload)
+        assert check_payload["approval_consistent"] is should_pass, (case_name, check_payload)
+        if expected_check_error:
+            assert expected_check_error in check_payload["errors"], (case_name, check_payload)
+
+        # 2. Same-head queue readback
+        concluded_fixture = tmp_path / f"concluded_{case_name}.json"
+        concluded_fixture.write_text(
+            json.dumps(
+                {
+                    "repository": "example-org/verification-repo",
+                    "reviewer_login": "reviewer",
+                    "pull_requests": [
+                        _merge_ready_profile_pr(
+                            profile=profile_v2,
+                            reviews=[
+                                {
+                                    "id": "PRR_1",
+                                    "state": "APPROVED",
+                                    "body": body_text,
+                                    "author": {"login": "reviewer"},
+                                    "submittedAt": "2026-12-08T12:00:00Z",
+                                    "commit": {"oid": HEAD_A},
+                                }
+                            ],
+                        )
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        readback_rc = cli_module.main(
+            [
+                *common,
+                "pr-review",
+                "--goal-id",
+                "profile-goal",
+                "--fixture",
+                str(concluded_fixture),
+                "--target-exact-head",
+                f"42@{HEAD_A}",
+                "--format",
+                "json",
+            ]
+        )
+        readback_payload = json.loads(capsys.readouterr().out)
+        assert readback_rc == 0, (case_name, readback_payload)
+        status = readback_payload["pull_requests"][0]["review_profile_status"]
+        assert status["active_profile_digest"] == profile_v2["profile_digest"]
+        assert status["observed_profile_binding_status"] == expected_binding_status
+        assert status["observed_profile_digest"] == expected_observed_digest
+        assert status["prior_review_matches_profile"] is should_pass
+        assert status["fresh_audit_recommended"] is (not should_pass)
+
+        # 3. --check-merge-readiness
+        readiness_rc = cli_module.main(
+            [
+                *common,
+                "pr-review",
+                "--goal-id",
+                "profile-goal",
+                "--fixture",
+                str(concluded_fixture),
+                "--check-merge-readiness",
+                f"42@{HEAD_A}",
+                "--format",
+                "json",
+            ]
+        )
+        readiness_payload = json.loads(capsys.readouterr().out)
+        assert readiness_rc == (0 if should_pass else 1), (case_name, readiness_payload)
+        assert readiness_payload["ready"] is should_pass, (case_name, readiness_payload)
+        assert readiness_payload["review_profile_status"]["prior_review_matches_profile"] is should_pass
+        if expected_readiness_blocker:
+            assert expected_readiness_blocker in readiness_payload["blocking_reasons"]
+            assert readiness_payload["authority"]["admin_bypass_overrides_this_gate"] is False
+        else:
+            assert readiness_payload["blocking_reasons"] == []
+
+    # 4. Default-off parity when no repository profile exists on base ref:
+    # A review body without any profile digest passes check-result, queue readback, and merge readiness.
+    no_profile_body = _valid_bilingual_body(HEAD_A)
+    plain_pr = _merge_ready_profile_pr(
+        profile=None,
+        reviews=[
+            {
+                "id": "PRR_PLAIN",
+                "state": "APPROVED",
+                "body": no_profile_body,
+                "author": {"login": "reviewer"},
+                "submittedAt": "2026-12-08T12:00:00Z",
+                "commit": {"oid": HEAD_A},
+            }
+        ],
+    )
+    plain_pr["files"] = [{"path": "tests/test_contract.py", "additions": 45, "deletions": 0}]
+    no_profile_fixture = tmp_path / "no_profile.json"
+    no_profile_fixture.write_text(
+        json.dumps(
+            {
+                "repository": "example-org/plain-repo",
+                "reviewer_login": "reviewer",
+                "pull_requests": [plain_pr],
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert (
+        cli_module.main(
+            [
+                *common,
+                "pr-review",
+                "--goal-id",
+                "profile-goal",
+                "--fixture",
+                str(no_profile_fixture),
+                "--target-exact-head",
+                f"42@{HEAD_A}",
+                "--format",
+                "json",
+            ]
+        )
+        == 0
+    )
+    plain_readback = json.loads(capsys.readouterr().out)
+    assert "review_profile_status" not in plain_readback["pull_requests"][0]
+
+    assert (
+        cli_module.main(
+            [
+                *common,
+                "pr-review",
+                "--goal-id",
+                "profile-goal",
+                "--fixture",
+                str(no_profile_fixture),
+                "--check-merge-readiness",
+                f"42@{HEAD_A}",
+                "--format",
+                "json",
+            ]
+        )
+        == 0
+    )
+    plain_readiness = json.loads(capsys.readouterr().out)
+    assert plain_readiness["ready"] is True
+    assert plain_readiness["blocking_reasons"] == []
+    assert "review_profile_status" not in plain_readiness
+    assert "review_profile_status" not in plain_readiness["material_state"]
+
+
+def test_selected_conclusion_binding_ignores_unrelated_comment_and_live_readiness_loads_base_profile(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Selected conclusion reader owns digest binding; unrelated newer comments cannot spoof v2."""
+    monkeypatch.delenv("CODEX_THREAD_ID", raising=False)
+    profile_v1 = parse_repository_review_profile(_sample_profile(revision=1))
+    profile_v2 = parse_repository_review_profile(_sample_profile(revision=2, extra_slot=True))
+    body_v1 = _valid_bilingual_body(
+        HEAD_A,
+        extra_text=f"{REVIEW_PROFILE_DIGEST_MARKER} {profile_v1['profile_digest']}",
+    )
+    body_v2 = _valid_bilingual_body(
+        HEAD_A,
+        extra_text=f"{REVIEW_PROFILE_DIGEST_MARKER} {profile_v2['profile_digest']}",
+    )
+
+    # A valid APPROVED review bound to v1, followed by a newer non-conclusion COMMENTED review
+    # carrying v2's digest: readback and merge readiness MUST bind to the selected APPROVED review.
+    reviews_with_spoof_comment = [
+        {
+            "id": "PRR_APPROVED_V1",
+            "state": "APPROVED",
+            "body": body_v1,
+            "author": {"login": "reviewer"},
+            "submittedAt": "2026-12-08T12:00:00Z",
+            "commit": {"oid": HEAD_A},
+        },
+        {
+            "id": "PRR_NOISE_COMMENT",
+            "state": "COMMENTED",
+            "body": f"LGTM follow-up note\n{REVIEW_PROFILE_DIGEST_MARKER} {profile_v2['profile_digest']}",
+            "author": {"login": "contributor"},
+            "submittedAt": "2026-12-08T12:05:00Z",
+            "commit": {"oid": HEAD_A},
+        },
+    ]
+    pr_spoof = _merge_ready_profile_pr(
+        profile=profile_v2,
+        reviews=reviews_with_spoof_comment,
+    )
+    packet = pr_review_module.build_pr_review_packet(
+        pull_requests=[pr_spoof],
+        repository="example-org/verification-repo",
+        limit=5,
+        source="fixture",
+        reviewer_login="reviewer",
+        wait_for_ci=False,
+    )
+    item = packet["pull_requests"][0]
+    assert item["review_conclusion"]["valid"] is True
+    assert item["review_conclusion"]["verdict"] == "APPROVE"
+    assert item["review_profile_status"]["prior_review_matches_profile"] is False
+    assert item["review_profile_status"]["observed_profile_digest"] == profile_v1["profile_digest"]
+
+    readiness_spoof = merge_readiness_module.build_pr_merge_readiness_packet(
+        pull_request=pr_spoof,
+        repository="example-org/verification-repo",
+        expected_exact_head=f"42@{HEAD_A}",
+        reviewer_login="reviewer",
+        review_threads=pr_spoof["review_thread_summary"],
+        source="fixture",
+        wait_for_ci=False,
+    )
+    assert readiness_spoof["ready"] is False
+    assert "review_profile_digest_stale" in readiness_spoof["blocking_reasons"]
+    assert readiness_spoof["authority"]["admin_bypass_overrides_this_gate"] is False
+
+    # Readiness observation detects material_transition when Base upgrades from Profile v1 to v2.
+    registry_path, runtime_root = _setup_no_ci_goal(tmp_path, capsys)
+    pr_v1_ready = _merge_ready_profile_pr(
+        profile=profile_v1,
+        base_oid=BASE_A,
+        reviews=[reviews_with_spoof_comment[0]],
+    )
+    readiness_v1 = merge_readiness_module.build_pr_merge_readiness_packet(
+        pull_request=pr_v1_ready,
+        repository="example-org/verification-repo",
+        expected_exact_head=f"42@{HEAD_A}",
+        reviewer_login="reviewer",
+        review_threads=pr_v1_ready["review_thread_summary"],
+        source="fixture",
+        wait_for_ci=False,
+    )
+    assert readiness_v1["ready"] is True
+    record_readiness_observation(
+        runtime_root=runtime_root,
+        goal_id="profile-goal",
+        readiness=readiness_v1,
+    )
+    observations = read_readiness_observations(
+        runtime_root=runtime_root,
+        goal_id="profile-goal",
+    )
+    assert observation_key("example-org/verification-repo", f"42@{HEAD_A}") in observations
+    upgraded_packet = pr_review_module.build_pr_review_packet(
+        pull_requests=[pr_spoof],
+        repository="example-org/verification-repo",
+        limit=5,
+        source="fixture",
+        reviewer_login="reviewer",
+        wait_for_ci=False,
+        readiness_observations=observations,
+    )
+    upgraded_item = upgraded_packet["pull_requests"][0]
+    assert upgraded_item["merge_readiness_observation"]["observation_state"] == "material_transition"
+    assert upgraded_item["review_action_kind"] == "qualify_pull_request_merge_readiness"
+
+    # Live GitHub CLI --check-merge-readiness loads .loopx/pr-review-profile.json strictly from baseRefOid.
+    encoded_v2 = base64.b64encode(
+        json.dumps(_sample_profile(revision=2, extra_slot=True)).encode("utf-8")
+    ).decode("ascii")
+    live_calls: list[list[str]] = []
+    active_reviews: list[dict[str, Any]] = list(reviews_with_spoof_comment)
+
+    def fake_live_gh(args: list[str], *, cwd: Path | None = None) -> Any:
+        del cwd
+        live_calls.append(args)
+        if args[:2] == ["pr", "view"]:
+            raw_pr = _merge_ready_profile_pr(profile=None, reviews=active_reviews, base_oid=BASE_B)
+            raw_pr.pop("review_thread_summary", None)
+            return raw_pr
+        if args[:1] == ["api"] and f"contents/{REPOSITORY_REVIEW_PROFILE_PATH}?ref={BASE_B}" in args[1]:
+            assert HEAD_A not in args[1]
+            return {"type": "file", "content": encoded_v2}
+        raise AssertionError(f"unexpected gh call: {args}")
+
+    monkeypatch.setattr(merge_readiness_module, "_run_gh_json", fake_live_gh)
+    monkeypatch.setattr(pr_review_cli_module, "resolve_current_github_login", lambda: "reviewer")
+    monkeypatch.setattr(
+        pr_review_cli_module,
+        "fetch_github_review_thread_summary",
+        lambda *, repo, number: {
+            "schema_version": "github_review_thread_summary_v0",
+            "complete": True,
+            "total_count": 0,
+            "unresolved_count": 0,
+        },
+    )
+    common = ["--registry", str(registry_path), "--runtime-root", str(runtime_root)]
+
+    # Live check with obsolete v1 conclusion -> blocked.
+    rc_stale = cli_module.main(
+        [
+            *common,
+            "pr-review",
+            "--goal-id",
+            "profile-goal",
+            "--repo",
+            "example-org/verification-repo",
+            "--check-merge-readiness",
+            f"42@{HEAD_A}",
+            "--format",
+            "json",
+        ]
+    )
+    live_stale = json.loads(capsys.readouterr().out)
+    assert rc_stale == 1
+    assert live_stale["ready"] is False
+    assert "review_profile_digest_stale" in live_stale["blocking_reasons"]
+    assert any(
+        call[:1] == ["api"] and f"ref={BASE_B}" in call[1]
+        for call in live_calls
+    )
+
+    # Live check after publishing a valid v2 APPROVED conclusion -> ready.
+    active_reviews.append(
+        {
+            "id": "PRR_APPROVED_V2",
+            "state": "APPROVED",
+            "body": body_v2,
+            "author": {"login": "reviewer"},
+            "submittedAt": "2026-12-08T12:10:00Z",
+            "commit": {"oid": HEAD_A},
+        }
+    )
+    rc_ready = cli_module.main(
+        [
+            *common,
+            "pr-review",
+            "--goal-id",
+            "profile-goal",
+            "--repo",
+            "example-org/verification-repo",
+            "--check-merge-readiness",
+            f"42@{HEAD_A}",
+            "--format",
+            "json",
+        ]
+    )
+    live_ready = json.loads(capsys.readouterr().out)
+    assert rc_ready == 0, live_ready
+    assert live_ready["ready"] is True
+    assert live_ready["blocking_reasons"] == []
+    assert live_ready["review_profile_status"]["prior_review_matches_profile"] is True
+    assert live_ready["review_profile_status"]["observed_profile_digest"] == profile_v2["profile_digest"]

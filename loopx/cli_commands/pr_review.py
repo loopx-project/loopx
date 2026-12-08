@@ -438,6 +438,7 @@ def handle_pr_review_command(
                         pull_request = fetch_github_pull_request(
                             repo=repository,
                             number=number,
+                            load_base_profile=True,
                             **ci_options,
                         )
                     else:
@@ -450,6 +451,8 @@ def handle_pr_review_command(
                                 candidate_pr = fetch_github_pull_request(
                                     repo=candidate_repo,
                                     number=number,
+                                    load_base_profile=True,
+                                    expected_head_oid=expected_head,
                                     **ci_options,
                                 )
                             except GitHubPullRequestNotFoundError:
@@ -497,6 +500,7 @@ def handle_pr_review_command(
                     pull_request = fetch_github_pull_request(
                         repo=repository,
                         number=number,
+                        load_base_profile=True,
                         **ci_options,
                     )
                 review_threads = fetch_github_review_thread_summary(

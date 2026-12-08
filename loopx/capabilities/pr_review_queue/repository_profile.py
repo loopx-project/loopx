@@ -17,6 +17,11 @@ import subprocess
 from typing import Any
 from urllib.parse import quote
 
+from .review_body import (
+    REVIEW_PROFILE_DIGEST_MARKER,
+    parse_published_review_profile_digest,
+)
+
 REPOSITORY_REVIEW_PROFILE_PATH = ".loopx/pr-review-profile.json"
 REPOSITORY_REVIEW_PROFILE_SCHEMA = "pr_review_repository_profile_v1"
 REPOSITORY_REVIEW_PROFILE_APPLIED_SCHEMA = "pr_review_repository_profile_applied_v1"
@@ -902,6 +907,8 @@ def apply_repository_profile_to_review_plan(
         "profile_id": profile["profile_id"],
         "profile_revision": profile["profile_revision"],
         "profile_digest": profile_digest,
+        "body_marker": REVIEW_PROFILE_DIGEST_MARKER,
+        "required_body_line": f"{REVIEW_PROFILE_DIGEST_MARKER} {profile_digest}",
         **({"source_ref": profile["source_ref"]} if profile.get("source_ref") else {}),
         "profile_path": REPOSITORY_REVIEW_PROFILE_PATH,
         "governance_contract_change": governance_change,
@@ -943,6 +950,21 @@ def check_profile_review_result(
         observed_digest = result.get("review_profile_digest")
         if observed_digest != expected_digest:
             blockers.append("review_profile_digest:stale_or_missing")
+        body_binding = parse_published_review_profile_digest(
+            str(result.get("review_body") or "")
+        )
+        if body_binding.status == "missing":
+            errors.append("review_body:review_profile_digest_missing")
+        elif body_binding.status == "ambiguous":
+            errors.append("review_body:review_profile_digest_ambiguous")
+        elif body_binding.status == "invalid":
+            errors.append("review_body:review_profile_digest_invalid")
+        elif body_binding.digest != expected_digest or (
+            isinstance(observed_digest, str)
+            and observed_digest
+            and body_binding.digest != observed_digest
+        ):
+            errors.append("review_body:review_profile_digest_mismatch")
     raw_contracts = profile_block.get("added_evidence_contracts")
     if not isinstance(raw_contracts, Mapping):
         return set()
@@ -985,15 +1007,15 @@ def evaluate_prior_review_profile_status(
     exact_head: str | None,
     prior_review_body: str | None = None,
 ) -> dict[str, Any] | None:
-    """Detect whether an active Base-branch profile digest differs from a concluded review."""
+    """Detect whether the selected exact-head review explicitly binds the active Base-branch profile."""
     profile = item.get("repository_review_profile")
     if not isinstance(profile, Mapping):
         return None
     active_digest = str(profile.get("profile_digest") or "").strip()
     if not active_digest:
         return None
-    body = str(prior_review_body or "")
-    matches_active = active_digest in body
+    binding = parse_published_review_profile_digest(str(prior_review_body or ""))
+    matches_active = binding.status == "bound" and binding.digest == active_digest
     repo_flag = f" --repo {repository}" if repository else ""
     fresh_cmd = (
         f"loopx --format json pr-review{repo_flag} --target-exact-head {exact_head} "
@@ -1006,6 +1028,8 @@ def evaluate_prior_review_profile_status(
         "profile_id": profile.get("profile_id"),
         "profile_revision": profile.get("profile_revision"),
         "active_profile_digest": active_digest,
+        "observed_profile_digest": binding.digest,
+        "observed_profile_binding_status": binding.status,
         "prior_review_matches_profile": matches_active,
         "fresh_audit_recommended": not matches_active,
         **({"fresh_audit_command": fresh_cmd} if fresh_cmd and not matches_active else {}),

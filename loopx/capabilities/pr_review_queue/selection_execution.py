@@ -98,13 +98,33 @@ def materialize_review_execution(
     key = exact_head_key(item)
     item_repository = str(item.get("repository") or "").strip() or None
     effective_repository = item_repository or repository
+    fresh_audit_requested = not review_history_incomplete and key in fresh_audit_exact_heads
+    conclusion = item.get("review_conclusion")
+    conclusion = conclusion if isinstance(conclusion, Mapping) else {}
+    profile_status = (
+        evaluate_prior_review_profile_status(
+            item,
+            repository=effective_repository,
+            exact_head=key,
+            prior_review_body=prior_review_body,
+        )
+        if not fresh_audit_requested
+        and conclusion.get("valid") is True
+        and action_kind in {None, "qualify_pull_request_merge_readiness"}
+        else None
+    )
     readiness_observation: dict[str, Any] | None = None
     if action_kind == "qualify_pull_request_merge_readiness" and key and effective_repository:
         observed = (readiness_observations or {}).get(observation_key(effective_repository, key))
         if observed:
+            item_for_readiness = (
+                dict(item) | {"review_profile_status": profile_status}
+                if profile_status is not None
+                else item
+            )
             material_state = readiness_material_state(
                 repository=effective_repository,
-                item=item,
+                item=item_for_readiness,
                 review_threads=review_threads or {},
                 wait_for_ci=item.get("wait_for_ci") is not False,
             )
@@ -119,9 +139,6 @@ def materialize_review_execution(
             }
             if matched:
                 action_kind = None
-    fresh_audit_requested = not review_history_incomplete and key in fresh_audit_exact_heads
-    conclusion = item.get("review_conclusion")
-    conclusion = conclusion if isinstance(conclusion, Mapping) else {}
     if fresh_audit_requested:
         if action_kind not in {None, "qualify_pull_request_merge_readiness"}:
             raise ValueError(f"fresh audit exact head {key} is already actionable")
@@ -131,18 +148,6 @@ def materialize_review_execution(
             raise ValueError(f"fresh audit exact head {key} requires a valid prior conclusion or independent review")
         action_kind = "audit_pull_request_exact_head"
 
-    profile_status = (
-        evaluate_prior_review_profile_status(
-            item,
-            repository=effective_repository,
-            exact_head=key,
-            prior_review_body=prior_review_body,
-        )
-        if not fresh_audit_requested
-        and conclusion.get("valid") is True
-        and action_kind in {None, "qualify_pull_request_merge_readiness"}
-        else None
-    )
     result: dict[str, Any] = {
         "review_action_kind": action_kind,
         "fresh_audit_requested": fresh_audit_requested,

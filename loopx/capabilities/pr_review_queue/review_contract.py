@@ -11,6 +11,7 @@ from .review_body import (
     AUTHOR_OWNED_REQUEST_CHANGES_FALLBACK_TITLE,
     REQUIRED_FINAL_SECTIONS,
     REVIEWER_DECLARATION_SOURCES,
+    REVIEW_PROFILE_DIGEST_MARKER,
     REVIEW_SECTION_TITLES,
     review_body_requirements,
 )
@@ -510,10 +511,25 @@ def build_review_template(item: Mapping[str, Any]) -> dict[str, Any]:
         for candidate in _as_sequence(item.get("key_files"))
         if isinstance(candidate, Mapping)
     ]
+    profile_digest = (
+        str(profile.get("profile_digest") or "").strip()
+        if profile is not None
+        else ""
+    )
+    required_profile_digest_line = (
+        f"{REVIEW_PROFILE_DIGEST_MARKER} {profile_digest}"
+        if profile_digest
+        else ""
+    )
     return {
         "schema_version": "pr_review_five_block_template_v0",
         "purpose": "Empty scaffold only; fill it from the verified review evidence, not PR metadata.",
         "visual_explanation": deepcopy(VISUAL_EXPLANATION_PUBLICATION),
+        **(
+            {"required_profile_digest_line": required_profile_digest_line}
+            if required_profile_digest_line
+            else {}
+        ),
         "sections": [
             _section(
                 "动机",
@@ -558,6 +574,11 @@ def build_review_template(item: Mapping[str, Any]) -> dict[str, Any]:
             "This is writing guidance, not a new language quota or an exception to any evidence gate. "
             "The capability-owned review_execution_contract is the evidence and completeness authority. Save the exact final Markdown in result.review_body before check-result; publish that checked body and read it back. Section floors reject empty shells, not certify reasoning. Explain concrete paths and counterexamples; do not pad or duplicate evidence to meet a floor."
             " Follow visual_explanation when a diagram or table improves understanding; retain the complete prose review."
+            + (
+                f" Include exactly one visible `{required_profile_digest_line}` line binding this review to the active repository profile."
+                if required_profile_digest_line
+                else ""
+            )
         ),
     }
 
