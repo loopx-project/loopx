@@ -813,3 +813,309 @@ test('observed external host threads stay visible when directReader auto-opens a
     await act(async () => ui?.unmount());
   }
 });
+
+test('OriginalConversations starts a managed session from empty state with chosen executor and launches first turn', async ctx => {
+  const React = await import('react');
+  const { act, create } = await import('react-test-renderer');
+  const { OriginalConversations } = await import('../src/components/OriginalConversations');
+  Object.assign(globalThis, { React });
+
+  const oldLocation = Object.getOwnPropertyDescriptor(globalThis, 'location');
+  Object.defineProperty(globalThis, 'location', { configurable: true, value: new URL('http://127.0.0.1:8796/') });
+  ctx.after(() => {
+    if (oldLocation) Object.defineProperty(globalThis, 'location', oldLocation);
+    else Reflect.deleteProperty(globalThis, 'location');
+  });
+
+  const origSetTimeout = globalThis.setTimeout;
+  const flush = () => new Promise<void>(resolve => origSetTimeout(resolve, 0));
+  const posts: { url: string; body: Record<string, unknown> }[] = [];
+  let created = false;
+  const openedSession = {
+    ...session,
+    session_id: 'managed-new-1',
+    agent_id: 'agy-cli',
+    executor_endpoint_id: 'agy-cli',
+    transcript_revision: 'rev0',
+  };
+
+  ctx.mock.method(globalThis, 'fetch', async (input: string | URL, init?: RequestInit) => {
+    const url = String(input);
+    if (init?.method === 'POST') {
+      const body = JSON.parse(String(init.body ?? '{}')) as Record<string, unknown>;
+      posts.push({ url, body });
+      if (url === '/api/loopx/api/chat/sessions') {
+        created = true;
+        return Response.json({ ok: true, session: openedSession }, { status: 201 });
+      }
+      if (url === '/api/loopx/api/chat/sessions/managed-new-1/native-turn') {
+        return Response.json({
+          ok: true,
+          session_id: 'managed-new-1',
+          created: true,
+          turn: { turn_id: 'turn-launch-1', session_id: 'managed-new-1', status: 'running' },
+        }, { status: 202 });
+      }
+    }
+    if (url === '/api/loopx/api/chat/capabilities') {
+      return Response.json({
+        ok: true,
+        adapters: [
+          { agent_id: 'codex', display_name: 'Codex', available: true, steering: true },
+          { agent_id: 'agy-cli', display_name: 'AGY CLI', available: true, steering: true, managed_unrestricted_available: true },
+        ],
+      });
+    }
+    if (url.includes('/events')) {
+      const encoder = new TextEncoder();
+      const stream = new ReadableStream({
+        start(controller) {
+          controller.enqueue(encoder.encode('id: 1\nevent: turn.completed\ndata: {"payload":{"response":{"message":"Bootstrapped"}}}\n\n'));
+          controller.close();
+        },
+      });
+      return new Response(stream, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+    }
+    if (url.endsWith('/oar-status')) {
+      return Response.json({ ok: true, session_id: 'managed-new-1', goal_id: 'goal', managed_agent_id: 'writer', goal_instance_id: 'lifetime', observation: null });
+    }
+    if (url.includes('/native-turn?')) {
+      return Response.json({ ok: true, session_id: 'managed-new-1', managed_agent_id: 'writer', available: true, continue_goal: false, reply_routes: [] });
+    }
+    if (url.includes('/api/loopx/api/chat/sessions?')) {
+      return Response.json({ ...directory, sessions: created ? [openedSession] : [] });
+    }
+    return Response.json({
+      ...snapshot,
+      session: openedSession,
+      messages: [{ role: 'agent', text: 'Bootstrapped', message_id: 'm-boot', turn_id: 'turn-launch-1' }],
+    });
+  });
+
+  let ui!: ReturnType<typeof create>;
+  await act(async () => {
+    ui = create(React.createElement(OriginalConversations, {
+      goalId: 'goal',
+      agents: ['writer'],
+      token: 'tok',
+      directReader: true,
+      active: true,
+    }));
+    await flush();
+    await flush();
+  });
+  ctx.after(() => act(() => ui.unmount()));
+
+  // Select agy-cli executor and click Start managed turn.
+  const select = ui.root.findByType('select');
+  await act(async () => {
+    select.props.onChange({ target: { value: 'agy-cli' } });
+  });
+  const startBtn = ui.root.findByProps({ 'data-managed-start': 'true' });
+  await act(async () => {
+    startBtn.props.onClick();
+    await flush();
+    await flush();
+    await flush();
+  });
+
+  assert.equal(posts.length, 2);
+  assert.equal(posts[0]!.url, '/api/loopx/api/chat/sessions');
+  assert.deepEqual(posts[0]!.body, { goal_id: 'goal', managed_agent_id: 'writer', agent_id: 'agy-cli', mode: 'resume_latest' });
+  assert.equal(posts[1]!.url, '/api/loopx/api/chat/sessions/managed-new-1/native-turn');
+  assert.equal(posts[1]!.body.agent_id, 'writer');
+  assert.equal(typeof posts[1]!.body.operation_id, 'string');
+});
+
+test('OriginalConversations streams active turns live via SSE, steers running turns, toggles auto-continue preserving reply_routes, and recovers from errors', async ctx => {
+  const React = await import('react');
+  const { act, create } = await import('react-test-renderer');
+  const { OriginalConversations } = await import('../src/components/OriginalConversations');
+  Object.assign(globalThis, { React });
+
+  const oldLocation = Object.getOwnPropertyDescriptor(globalThis, 'location');
+  Object.defineProperty(globalThis, 'location', { configurable: true, value: new URL('http://127.0.0.1:8796/') });
+  ctx.after(() => {
+    if (oldLocation) Object.defineProperty(globalThis, 'location', oldLocation);
+    else Reflect.deleteProperty(globalThis, 'location');
+  });
+
+  const oldStorage = Object.getOwnPropertyDescriptor(globalThis, 'sessionStorage');
+  const storageMap = new Map<string, string>();
+  Object.defineProperty(globalThis, 'sessionStorage', {
+    configurable: true,
+    value: {
+      getItem: (k: string) => storageMap.get(k) ?? null,
+      setItem: (k: string, v: string) => { storageMap.set(k, v); },
+      removeItem: (k: string) => { storageMap.delete(k); },
+    },
+  });
+  ctx.after(() => {
+    if (oldStorage) Object.defineProperty(globalThis, 'sessionStorage', oldStorage);
+    else Reflect.deleteProperty(globalThis, 'sessionStorage');
+  });
+
+  const origSetTimeout = globalThis.setTimeout;
+  const flush = () => new Promise<void>(resolve => origSetTimeout(resolve, 0));
+
+  let continueGoal = true;
+  let replyRoutes = ['group_a', 'group_b'];
+  let streamControllerRef: ReadableStreamDefaultController<Uint8Array> | null = null;
+  let completedTranscript = false;
+  let failNextAdvance = false;
+  const encoder = new TextEncoder();
+  const posts: { url: string; body: Record<string, unknown> }[] = [];
+
+  const liveSession = { ...session, updated_at: '2026-12-08T10:00:00Z', transcript_revision: 'rev1' };
+  const doneSession = { ...session, updated_at: '2026-12-08T10:01:00Z', transcript_revision: 'rev2' };
+
+  ctx.mock.method(globalThis, 'fetch', async (input: string | URL, init?: RequestInit) => {
+    const url = String(input);
+    if (init?.method === 'POST') {
+      const body = JSON.parse(String(init.body ?? '{}')) as Record<string, unknown>;
+      posts.push({ url, body });
+      if (url.endsWith('/native-turn') && 'continue_goal' in body) {
+        continueGoal = body.continue_goal === true;
+        replyRoutes = continueGoal
+          ? (Array.isArray(body.reply_routes) ? body.reply_routes.map(String) : typeof body.reply_route === 'string' ? [body.reply_route] : [])
+          : [];
+        return Response.json({
+          ok: true,
+          continue_goal: continueGoal,
+          reply_route: replyRoutes[0] ?? null,
+          reply_routes: replyRoutes,
+        });
+      }
+      if (url.endsWith('/native-turn')) {
+        if (failNextAdvance) {
+          failNextAdvance = false;
+          return Response.json({ ok: false, error_code: 'managed_turn_unavailable', error: 'quota_paused' }, { status: 409 });
+        }
+        return Response.json({
+          ok: true,
+          session_id: 'second',
+          created: true,
+          turn: { turn_id: 'turn-live-99', session_id: 'second', status: 'running' },
+        }, { status: 202 });
+      }
+      if (url.endsWith('/turns/turn-live-99/steer')) {
+        return Response.json({ ok: true, turn_id: 'turn-live-99', status: 'delivered', created: true });
+      }
+    }
+    if (url.includes('/turns/turn-live-99/events')) {
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          streamControllerRef = controller;
+          controller.enqueue(encoder.encode('id: 1\nevent: agent.phase\ndata: {"payload":{"label":"Running tests"}}\n\n'));
+          controller.enqueue(encoder.encode('id: 2\nevent: answer.delta\ndata: {"payload":{"text":"Streaming partial output"}}\n\n'));
+        },
+      });
+      return new Response(stream, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+    }
+    if (url.endsWith('/oar-status')) {
+      return Response.json({ ok: true, session_id: 'second', goal_id: 'goal', managed_agent_id: 'writer', goal_instance_id: 'lifetime', observation: null });
+    }
+    if (url.includes('/native-turn?')) {
+      return Response.json({
+        ok: true,
+        session_id: 'second',
+        managed_agent_id: 'writer',
+        available: true,
+        continue_goal: continueGoal,
+        reply_route: replyRoutes[0] ?? null,
+        reply_routes: replyRoutes,
+      });
+    }
+    if (url.includes('?')) {
+      return Response.json({ ...directory, sessions: [completedTranscript ? doneSession : liveSession] });
+    }
+    return Response.json({
+      ...snapshot,
+      session: completedTranscript ? doneSession : liveSession,
+      messages: completedTranscript
+        ? [
+            { role: 'user', text: 'Initial prompt', message_id: 'm1', turn_id: 't0' },
+            { role: 'agent', text: 'Final persisted output', message_id: 'm2', turn_id: 'turn-live-99' },
+          ]
+        : [{ role: 'user', text: 'Initial prompt', message_id: 'm1', turn_id: 't0' }],
+    });
+  });
+
+  const textOf = (node: unknown): string => {
+    if (typeof node === 'string' || typeof node === 'number') return String(node);
+    if (!node || typeof node !== 'object') return '';
+    const children = (node as { children?: unknown[] }).children;
+    return Array.isArray(children) ? children.map(textOf).join('') : '';
+  };
+
+  let ui!: ReturnType<typeof create>;
+  await act(async () => {
+    ui = create(React.createElement(OriginalConversations, {
+      goalId: 'goal',
+      agents: ['writer'],
+      token: 'tok',
+      directReader: true,
+      active: true,
+    }));
+    await flush();
+    await flush();
+    await flush();
+  });
+  ctx.after(() => act(() => ui.unmount()));
+
+  // 1. Control strip displays bound reply routes and auto-continue switch ON.
+  const routeTags = ui.root.findByProps({ 'data-managed-routes': 'true' });
+  assert.match(textOf(routeTags), /group_a/);
+  assert.match(textOf(routeTags), /group_b/);
+  const toggleBtn = () => ui.root.findByProps({ 'data-managed-continue': 'true' });
+  assert.equal(toggleBtn().props['aria-checked'], true);
+
+  // Toggle auto-continue OFF then ON: preserves reply_routes ['group_a', 'group_b'].
+  await act(async () => { toggleBtn().props.onClick(); await flush(); });
+  assert.equal(toggleBtn().props['aria-checked'], false);
+  await act(async () => { toggleBtn().props.onClick(); await flush(); });
+  assert.equal(toggleBtn().props['aria-checked'], true);
+  const reenablePost = posts.at(-1)!;
+  assert.deepEqual(reenablePost.body, { agent_id: 'writer', continue_goal: true, reply_routes: ['group_a', 'group_b'] });
+
+  // 2. Transient refusal on advance shows inline alert without losing transcript.
+  failNextAdvance = true;
+  await act(async () => { ui.root.findByProps({ 'data-managed-advance': 'true' }).props.onClick(); await flush(); });
+  assert.match(textOf(ui.root.findByProps({ role: 'alert' })), /quota_paused/);
+  assert.equal(ui.root.findAll(node => node.type === 'li').length, 1);
+
+  // 3. Advance turn succeeds -> attaches SSE stream immediately without 10s wait.
+  await act(async () => {
+    ui.root.findByProps({ 'data-managed-advance': 'true' }).props.onClick();
+    await flush();
+    await flush();
+    await flush();
+  });
+  const liveBox = ui.root.findByProps({ 'data-live-turn': 'turn-live-99' });
+  assert.match(textOf(liveBox), /Running tests/);
+  assert.match(textOf(liveBox), /Streaming partial output/);
+
+  // 4. Composer switches to steer mode during active turn and posts to /turns/:tid/steer.
+  const form = ui.root.findByProps({ 'data-original-composer-mode': 'steer' });
+  const textarea = ui.root.findByType('textarea');
+  await act(async () => { textarea.props.onChange({ target: { value: 'Prioritize regression tests' } }); });
+  await act(async () => { form.props.onSubmit({ preventDefault() {} }); await flush(); });
+  const steerPost = posts.find(p => p.url.endsWith('/turns/turn-live-99/steer'));
+  assert.ok(steerPost, 'active turn message must call /steer endpoint');
+  assert.equal(steerPost.body.message, 'Prioritize regression tests');
+  assert.equal(ui.root.findByType('textarea').props.value, '');
+
+  // 5. SSE emits turn.completed -> live box clears and canonical history reloads immediately.
+  completedTranscript = true;
+  await act(async () => {
+    streamControllerRef!.enqueue(encoder.encode('id: 3\nevent: turn.completed\ndata: {"payload":{"response":{"message":"Final persisted output"}}}\n\n'));
+    streamControllerRef!.close();
+    await flush();
+    await flush();
+    await flush();
+  });
+  assert.equal(ui.root.findAllByProps({ 'data-live-turn': 'turn-live-99' }).length, 0);
+  const items = ui.root.findAll(node => node.type === 'li');
+  assert.equal(items.length, 2);
+  assert.match(textOf(items[0]), /Final persisted output/);
+});

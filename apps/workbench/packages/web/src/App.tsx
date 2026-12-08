@@ -5315,6 +5315,15 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
                   }
                 : undefined
             }
+            onOpenManagedSession={
+              panelGoal?.registeredAgents?.length && token && !api.demo && !hostId
+                ? () => {
+                    setGoalPanel(null);
+                    setOverviewDetail(null);
+                    openGoal(activeGoalPanel.goalId, 'conversations');
+                  }
+                : undefined
+            }
             onChanged={goalsChanged}
           />
         );

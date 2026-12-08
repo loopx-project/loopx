@@ -59,10 +59,12 @@ async function managedManagerWorkspace(cwd: string): Promise<boolean> {
   }
 }
 
-/** The two things this needs from the LoopX adapter, so the scan never depends on how it asks the core. */
+/** The things this needs from the LoopX adapter, so the scan never depends on how it asks the core. */
 export interface LoopxLookup {
   /** The core's bindings by host session id. Throws when the core cannot be asked. */
   bindings(): Promise<Map<string, { goalId: string; goalTitle: string | null; hostSurface: string }>>;
+  /** Upstream host session ids already owned by Core managed_runtime sessions (never auto-imported). */
+  managedUpstreamIds?(): Promise<ReadonlySet<string>> | ReadonlySet<string>;
   /** The Goal's name, `'missing'` when the core has no such Goal, null when it could not be asked. */
   goal(goalId: string): Promise<{ title: string } | 'missing' | null>;
 }
@@ -95,6 +97,10 @@ export class SessionEnricher {
 
     let core: Awaited<ReturnType<LoopxLookup['bindings']>> | null = null;
     if (this.loopx) core = await this.loopx.bindings().catch(() => null);
+    let managedUpstream: ReadonlySet<string> = new Set();
+    if (this.loopx?.managedUpstreamIds) {
+      managedUpstream = await Promise.resolve(this.loopx.managedUpstreamIds()).catch(() => new Set<string>());
+    }
     const titles = new Map<string, Awaited<ReturnType<LoopxLookup['goal']>>>();
     const goal = async (goalId: string) => {
       if (!titles.has(goalId)) titles.set(goalId, await this.loopx!.goal(goalId).catch(() => null));
@@ -106,6 +112,9 @@ export class SessionEnricher {
       delete session.loopx;
       setSessionLoopxCleared(session, false);
       if (!this.loopx) continue;
+      // Core-owned managed_runtime upstream sessions belong exclusively to Core;
+      // never tag them for Workbench auto-import (would create a dual writer).
+      if (managedUpstream.has(session.sessionId)) continue;
       const bound = core?.get(session.sessionId);
       const clue = read?.clue ?? null;
       const goalId = bound?.goalId ?? clue?.goalId;

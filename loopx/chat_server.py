@@ -1532,12 +1532,41 @@ class ChatRequestHandler(
             return
         if path == "/api/attached-sessions":
             # Read-only list of the external-session bindings the registry
-            # accepts (host, session id, Goal, Agent); it opens nothing.
+            # accepts (host, session id, Goal, Agent) plus Core-owned managed
+            # upstream session IDs so local session scanners suppress them from
+            # ordinary chat lists and never auto-import/dual-write them.
             try:
                 goals = registry_goals(load_registry(self.server.registry_path))
             except (OSError, ValueError):
                 goals = []
-            self._send_json({"ok": True, "bindings": list_attached_session_bindings(goals)})
+            managed_upstream: list[dict[str, str | None]] = []
+            try:
+                for _, row in self.server.chat_store.iter_session_metadata():
+                    if row.get("status") == "closed":
+                        continue
+                    if row.get("session_mode") != "managed_runtime":
+                        continue
+                    upstream = str(row.get("upstream_thread_id") or "").strip()
+                    if not upstream:
+                        continue
+                    managed_upstream.append(
+                        {
+                            "session_id": upstream,
+                            "core_session_id": str(row.get("session_id") or ""),
+                            "goal_id": str(row.get("goal_id") or "") or None,
+                            "managed_agent_id": str(row.get("managed_agent_id") or "") or None,
+                            "adapter_kind": str(row.get("adapter_kind") or "") or None,
+                        }
+                    )
+            except (OSError, ValueError):
+                managed_upstream = []
+            self._send_json(
+                {
+                    "ok": True,
+                    "bindings": list_attached_session_bindings(goals),
+                    "managed_upstream_sessions": managed_upstream,
+                }
+            )
             return
         if path == CHAT_READINESS_PATH:
             # Readiness pairs the frontend with this loaded service artifact.
