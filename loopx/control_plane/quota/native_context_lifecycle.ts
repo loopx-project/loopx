@@ -5,6 +5,75 @@ import type {JsonObject} from "../effect_program.ts";
 import {jsonObject, requireJsonObject, requireNonEmptyString} from "../runtime_decode.ts";
 
 export const NATIVE_CONTEXT_BASIS = "native_hook_assumption";
+const COMPACTION_FOLD_HANDOFF_SCHEMA = "native_compaction_fold_handoff_v0";
+const MAX_COMPACTION_HANDOFF_FOLDS = 4;
+const MAX_COMPACTION_HANDOFF_ENTRY_CHARS = 2048;
+const MAX_COMPACTION_HANDOFF_TOTAL_CHARS = 4096;
+
+function cleanBoundedStrings(value: unknown, maxItems = 16, maxChars = 256): string[] {
+  if (!Array.isArray(value)) return [];
+  const out: string[] = [];
+  for (const item of value) {
+    if (typeof item !== "string") continue;
+    const trimmed = item.trim();
+    if (!trimmed) continue;
+    out.push(trimmed.length > maxChars ? trimmed.slice(0, maxChars) : trimmed);
+    if (out.length >= maxItems) break;
+  }
+  return out;
+}
+
+function buildCompactionFoldHandoff(
+  rawFolds: unknown,
+  sourceEpoch: unknown,
+  targetEpoch: string,
+): JsonObject | null {
+  const foldsObj = jsonObject(rawFolds);
+  if (!foldsObj) return null;
+  const verified: JsonObject[] = [];
+  for (const [replayKey, rawValue] of Object.entries(foldsObj)) {
+    const fold = jsonObject(rawValue);
+    if (!fold || fold.operator !== "FoldToReceipt") continue;
+    const rawText = typeof fold.replacement_text === "string" ? fold.replacement_text.trim() : "";
+    if (!rawText) continue;
+    const boundedText = rawText.length > MAX_COMPACTION_HANDOFF_ENTRY_CHARS
+      ? `${rawText.slice(0, MAX_COMPACTION_HANDOFF_ENTRY_CHARS - 16).trimEnd()}...[truncated]`
+      : rawText;
+    verified.push({
+      replay_key: replayKey,
+      todo_id: typeof fold.todo_id === "string" ? fold.todo_id : null,
+      turn_instance_id: typeof fold.turn_instance_id === "string" ? fold.turn_instance_id : null,
+      completion_receipt_id: typeof fold.completion_receipt_id === "string" ? fold.completion_receipt_id : null,
+      replacement_text: boundedText,
+      preserved_failure_facts: cleanBoundedStrings(fold.preserved_failure_facts),
+      preserved_open_obligations: cleanBoundedStrings(fold.preserved_open_obligations),
+    });
+  }
+  if (verified.length === 0) return null;
+  const retained = verified.slice(-MAX_COMPACTION_HANDOFF_FOLDS);
+  const srcEpochStr = typeof sourceEpoch === "string" && sourceEpoch ? sourceEpoch : null;
+  const header = srcEpochStr && srcEpochStr !== targetEpoch
+    ? `LoopX verified Todo semantic-unit fold handoff across compaction (${srcEpochStr} -> ${targetEpoch}):`
+    : `LoopX verified Todo semantic-unit fold handoff across compaction (${targetEpoch}):`;
+  const parts = [header];
+  for (const entry of retained) {
+    parts.push(String(entry.replacement_text));
+  }
+  let combined = parts.join("\n\n");
+  if (combined.length > MAX_COMPACTION_HANDOFF_TOTAL_CHARS) {
+    const suffix = "\n...[bounded handoff]";
+    combined = `${combined.slice(0, MAX_COMPACTION_HANDOFF_TOTAL_CHARS - suffix.length).trimEnd()}${suffix}`;
+  }
+  return {
+    schema_version: COMPACTION_FOLD_HANDOFF_SCHEMA,
+    source_epoch: srcEpochStr,
+    target_epoch: targetEpoch,
+    fold_count: retained.length,
+    folds: retained,
+    additional_context: combined,
+    delivered: false,
+  };
+}
 
 function mergedRanges(value: unknown, start: number, end: number): number[][] {
   const ranges = Array.isArray(value) ? value.filter((range): range is number[] =>
@@ -50,6 +119,8 @@ export function updateNativeContextLifecycle(request: JsonObject): JsonObject {
   const recoveryFile = jsonObject(state.recovery);
   const fileEpochCurrent = recoveryFile?.continuity_basis === "captured_file"
     && jsonObject(recoveryFile.target)?.context_epoch === state.context_epoch;
+  const isCompactionBoundary = name === "PreCompact" || name === "PostCompact"
+    || (name === "SessionStart" && event.source === "compact");
   const invalidate = () => {
     delete state.heartbeat_wake;
     // Reset is idempotent while already invalid. Pre/PostCompact and the
@@ -58,11 +129,45 @@ export function updateNativeContextLifecycle(request: JsonObject): JsonObject {
       const previousEpoch = state.context_epoch;
       state.context_epoch = requireNonEmptyString(request.new_epoch, "new native context epoch");
       if (state.context_epoch !== previousEpoch) {
+        const handoff = isCompactionBoundary
+          ? buildCompactionFoldHandoff(state.semantic_unit_folds, previousEpoch, String(state.context_epoch))
+          : null;
         delete state.epoch_prefetch;
         delete state.quiet_turn;
         delete state.semantic_unit_anchors;
         delete state.semantic_unit_folds;
+        if (handoff) state.compaction_fold_handoff = handoff;
+        else delete state.compaction_fold_handoff;
       }
+    } else if (isCompactionBoundary && typeof state.context_epoch === "string" && state.context_epoch) {
+      const existingHandoff = jsonObject(state.compaction_fold_handoff);
+      const sameEpochHandoff = existingHandoff?.target_epoch === state.context_epoch;
+      if (!sameEpochHandoff) {
+        const handoff = buildCompactionFoldHandoff(
+          state.semantic_unit_folds,
+          state.context_epoch,
+          state.context_epoch,
+        );
+        if (handoff) state.compaction_fold_handoff = handoff;
+      } else if (existingHandoff?.delivered === true) {
+        const deliveredKeys = new Set(
+          Array.isArray(existingHandoff.folds)
+            ? existingHandoff.folds
+                .map(entry => jsonObject(entry)?.replay_key)
+                .filter((key): key is string => typeof key === "string")
+            : [],
+        );
+        const currentFolds = jsonObject(state.semantic_unit_folds);
+        const unseenFolds = currentFolds
+          ? Object.fromEntries(Object.entries(currentFolds).filter(([key]) => !deliveredKeys.has(key)))
+          : null;
+        const nextHandoff = unseenFolds
+          ? buildCompactionFoldHandoff(unseenFolds, state.context_epoch, state.context_epoch)
+          : null;
+        if (nextHandoff) state.compaction_fold_handoff = nextHandoff;
+      }
+    } else if (!isCompactionBoundary) {
+      delete state.compaction_fold_handoff;
     }
     delete state.candidate;
     delete state.pending;
