@@ -452,6 +452,46 @@ test('Notifications & Feishu Integrations settings work across 390x844 and 1280x
         await page.locator('.settings-topbar').getByRole('button', { name: '返回', exact: true }).click();
         await page.waitForFunction(() => location.hash === '#/settings/feishu-integrations');
 
+        // 5. Mobile legacy `#/settings/push` draft guard & save check (390x844 light)
+        if (mobile && theme === 'light') {
+          await page.evaluate(() => {
+            location.hash = '#/settings/push';
+          });
+          const push = page.getByRole('region', { name: '推送', exact: true });
+          const failToggle = push.getByRole('switch', { name: '一轮失败', exact: true });
+          await failToggle.waitFor();
+          const beforeChecked = await failToggle.getAttribute('aria-checked');
+          await failToggle.click();
+          await page.locator('.settings-topbar').getByRole('button', { name: '返回', exact: true }).click();
+          const warning = page.getByRole('dialog', { name: '保留这次修改？', exact: true });
+          await warning.getByRole('button', { name: '取消', exact: true }).click();
+          assert.notEqual(await failToggle.getAttribute('aria-checked'), beforeChecked);
+          await push.getByRole('button', { name: '保存', exact: true }).click();
+          await push.getByRole('status').filter({ hasText: '已保存' }).waitFor();
+        }
+
+        // 6. Steward overview bridge strip displays synced steward auto-notify state and clicks through to notifications/steward
+        if (!mobile && theme === 'dark') {
+          await page.evaluate(() => {
+            location.hash = '#/steward';
+          });
+          const board = page.locator('[data-testid="steward-board"]');
+          if ((await board.count()) === 0) {
+            const entry = page.locator('[data-testid="steward-board-entry"]');
+            await entry.waitFor({ timeout: 10000 });
+            await entry.click();
+          }
+          await board.waitFor({ timeout: 10000 });
+          const ledgerTab = board.locator('[data-board-jump="ledger_monitors"]');
+          if (await ledgerTab.count()) await ledgerTab.click();
+          const notifyBtn = page.locator('[data-testid="steward-bridge-owner-notify"]');
+          await notifyBtn.waitFor({ timeout: 10000 });
+          assert.ok((await notifyBtn.innerText()).includes('管家自动提醒：已开'));
+          await notifyBtn.click();
+          await page.locator('[data-settings-group="steward"].is-focused').waitFor();
+          assert.equal(await page.evaluate(() => location.hash), '#/settings/notifications/steward');
+        }
+
         assert.deepEqual(errors, []);
         await context.close();
       }
