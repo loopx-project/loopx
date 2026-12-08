@@ -3049,6 +3049,8 @@ export const en: Messages = {
   'loopx.workSteps.toolTodoRead': 'Read task list',
   'loopx.workSteps.toolMemoryRecall': 'Recall memory context',
   'loopx.stewardSteps': 'What the steward is doing',
+  'loopx.stewardSending': 'Sending to steward…',
+  'loopx.stewardThinking': 'Thinking…',
   'loopx.stopping': 'Stopping…',
   'loopx.queueFull': 'The queue is full; this message was not sent.',
   'loopx.stewardExecutableNotFound': (agent: string, cmd: string) => `The steward's current Agent ${agent} (${cmd}) was not found on this machine. Install it and retry, or switch to an available Agent.`,
