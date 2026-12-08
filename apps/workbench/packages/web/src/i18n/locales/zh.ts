@@ -3047,6 +3047,8 @@ export const zh = {
   'loopx.workSteps.toolTodoRead': '读取任务列表',
   'loopx.workSteps.toolMemoryRecall': '检索记忆上下文',
   'loopx.stewardSteps': '管家正在做',
+  'loopx.stewardSending': '正在发送给管家…',
+  'loopx.stewardThinking': '正在思考…',
   'loopx.stopping': '正在停止…',
   'loopx.queueFull': '队列已满，这条没有送出。',
   'loopx.stewardExecutableNotFound': (agent: string, cmd: string) => `本机未找到管家当前使用的 ${agent}（${cmd}）。请安装后重试，或切换为本机已就绪的 Agent。`,

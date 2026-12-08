@@ -386,3 +386,95 @@ test('English locale formats progress summary and humanized steps cleanly', () =
     setLocale('zh');
   }
 });
+
+test('0-step sending/streaming/stopping progress labels work across zh/en/ja and render ThreadView-aligned elapsed bar', async () => {
+  const expectedByLocale = [
+    ['zh', '正在发送给管家…', '正在思考…', '正在停止…'],
+    ['en', 'Sending to steward…', 'Thinking…', 'Stopping…'],
+    ['ja', '執事へ送信中…', '思考中…', '停止しています…'],
+  ] as const;
+
+  for (const [loc, sending, thinking, stopping] of expectedByLocale) {
+    setLocale(loc);
+    try {
+      assert.equal(resolveStewardProgressLabel({ statusSteps: [], workSteps: [], live: true, turnState: 'sending' }), sending);
+      assert.equal(resolveStewardProgressLabel({ statusSteps: [], workSteps: [], live: true, turnState: 'streaming' }), thinking);
+      assert.equal(resolveStewardProgressLabel({ statusSteps: [], workSteps: [], live: true, stopping: true, turnState: 'stopping' }), stopping);
+    } finally {
+      setLocale('zh');
+    }
+  }
+
+  let renderer: ReactTestRenderer | undefined;
+  try {
+    const startedAt = new Date(Date.now() - 18_200).toISOString();
+
+    // 1) 0-step sending state renders breathing dot + direct sending phase + elapsed duration.
+    await act(async () => {
+      renderer = create(createElement(StewardWorkSteps, {
+        statusSteps: [],
+        steps: [],
+        live: true,
+        turnState: 'sending',
+        startedAt,
+      }));
+    });
+    const sendingBar = renderer!.root.findByProps({ 'data-steward-progress-bar': 'status-only' });
+    assert.equal(sendingBar.props['data-turn-state'], 'sending');
+    assert.match(sendingBar.props.className, /\bwork-toggle\b/);
+    assert.equal(renderer!.root.findAllByProps({ className: 'steward-work-breath-dot' }).length, 1);
+    assert.match(textOf(sendingBar.children), /^正在发送给管家… · 1[89] 秒$/);
+
+    // 2) 0-step streaming state (e.g. reopened active_turn before SSE replay) renders thinking + elapsed.
+    await act(async () => {
+      renderer!.update(createElement(StewardWorkSteps, {
+        statusSteps: [],
+        steps: [],
+        live: true,
+        turnState: 'streaming',
+        startedAt,
+      }));
+    });
+    const thinkingBar = renderer!.root.findByProps({ 'data-steward-progress-bar': 'status-only' });
+    assert.equal(thinkingBar.props['data-turn-state'], 'streaming');
+    assert.match(textOf(thinkingBar.children), /^正在思考… · 1[89] 秒$/);
+
+    // 3) 0-step stopping state renders stopping + elapsed.
+    await act(async () => {
+      renderer!.update(createElement(StewardWorkSteps, {
+        statusSteps: [],
+        steps: [],
+        live: true,
+        stopping: true,
+        turnState: 'stopping',
+        startedAt,
+      }));
+    });
+    const stoppingBar = renderer!.root.findByProps({ 'data-steward-progress-bar': 'status-only' });
+    assert.equal(stoppingBar.props['data-turn-state'], 'stopping');
+    assert.match(textOf(stoppingBar.children), /^正在停止… · 1[89] 秒$/);
+
+    // 4) Once steps arrive, switches cleanly into ThreadView-aligned steps trigger with elapsed time.
+    await act(async () => {
+      renderer!.update(createElement(StewardWorkSteps, {
+        statusSteps: ['正在读取 Goal 状态'],
+        steps: [
+          { id: 's1', kind: 'tool', state: 'completed', title: 'loopx · loopx_manager_read', detail: '{}' },
+          { id: 's2', kind: 'tool', state: 'completed', title: 'loopx · loopx_manager_read', detail: '{}' },
+          { id: 's3', kind: 'command', verb: 'read', state: 'completed', title: 'README.md', detail: 'cat README.md', exit_code: 0 },
+          { id: 's4', kind: 'command', verb: 'run', state: 'running', title: 'git status', detail: 'git status' },
+        ],
+        live: true,
+        turnState: 'streaming',
+        startedAt,
+      }));
+    });
+    const trigger = renderer!.root.findByProps({ 'data-steward-progress-bar': 'steps' });
+    assert.equal(trigger.props['data-turn-state'], 'streaming');
+    assert.match(textOf(trigger.children), /^处理中 · 1[89] 秒· 运行中：检查工作区状态$/);
+    await act(async () => { trigger.props.onClick(); });
+    assert.match(textOf(trigger.children), /^处理中 · 1[89] 秒· 4 步$/);
+  } finally {
+    await act(async () => renderer?.unmount());
+  }
+});

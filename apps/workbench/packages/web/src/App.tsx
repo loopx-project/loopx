@@ -22,7 +22,7 @@ import { isOptimisticThreadId, mergeOptimisticEvents, mergeServerThreads, runOpt
 import { cachedRouterThreadId, rememberRouterThreadId } from './history-cache';
 import { useReadingPosition } from './use-reading-position';
 import type { WorkMode, WritingStage } from './api';
-import { forkBlocked, useThreadActions } from './components/ThreadActions';
+import { forkBlocked, isGoalMainConversationThread, useThreadActions } from './components/ThreadActions';
 import { HandoffComposer, type HandoffTarget } from './components/HandoffComposer';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent, type ComponentProps, type ReactNode } from 'react';
 import { DEFAULT_APPEARANCE, type Theme } from './appearance';
@@ -1272,6 +1272,26 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     return { dispatchedChildren: byParent, dispatchedParentByChild: parentByChild };
   }, [stewardTasks, threads]);
 
+  // Typed set of Goal main-conversation thread IDs (never inferred from thread titles/prose).
+  const baseGoalMainThreadIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const thread of threads) {
+      if (dispatchedParentByChild.has(thread.id)) continue;
+      if (isGoalMainConversationThread(thread)) ids.add(thread.id);
+    }
+    for (const task of stewardTasks) {
+      const parentId = task.returnRoute?.parentThreadId
+        ?? (task.returnRoute?.channel === 'main_conversation' ? task.returnRoute.originId : undefined);
+      if (parentId && task.returnRoute?.goalId && !dispatchedParentByChild.has(parentId)) {
+        ids.add(parentId);
+      }
+    }
+    return ids;
+  }, [threads, stewardTasks, dispatchedParentByChild]);
+  const isGoalMainThreadRef = useRef<(thread: Thread) => boolean>(
+    (thread) => isGoalMainConversationThread(thread, baseGoalMainThreadIds),
+  );
+
   const topLevelThreads = useMemo(() => ownRows(threads), [threads]);
   // Her conversation is reached through her, from the sidebar's own row and the desk, not listed twice.
   // Dispatched child threads of an active Goal main conversation nest under their parent row.
@@ -2367,6 +2387,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     api,
     autotitle: Boolean(autotitleExt?.source === 'builtin' && autotitleExt.installed && autotitleExt.enabled),
     board: Boolean(boardExt?.source === 'builtin' && boardExt.installed && boardExt.enabled),
+    isGoalMainThread: (thread) => !api?.demo && isGoalMainThreadRef.current(thread),
     agents,
     sections,
     todos,
@@ -3126,7 +3147,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
       ? [
           { id: 'rename', label: t('actions.rename'), hint: t('app.cmd.rename'), keywords: ['rename', 'name'] },
           { id: 'pin', label: selected.pinned ? t('actions.unpin') : t('actions.pin'), hint: t('app.cmd.pin'), keywords: ['pin'] },
-          ...(!selected.archivedAt
+          ...(!selected.archivedAt && !(!api?.demo && isGoalMainConversationThread(selected, baseGoalMainThreadIds))
             ? [
                 { id: 'fork', label: t('sidebar.fork'), hint: t('app.cmd.fork'), keywords: ['fork', 'branch', 'clone', 'worktree', '分叉'] },
                 { id: 'handoff', label: t('actions.handoffContinue'), hint: t('app.cmd.handoff'), keywords: ['handoff', 'handover', 'continue', 'relay', 'switch', '接力', '续跑', '交接'] },
@@ -3469,6 +3490,25 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
         : null);
     return resolveMainConversationGoalId(controller, candidateGoalId);
   }, [selected, api, controllerSuppressed]);
+  const goalMainThreadIds = useMemo(() => {
+    const ids = new Set<string>(baseGoalMainThreadIds);
+    for (const item of stewardLedger?.items ?? []) {
+      if (item.kind !== 'core_goal') continue;
+      const target = item.jumpTarget;
+      const targetThreadId = target?.kind === 'thread' || target?.kind === 'goal' ? target.threadId ?? null : null;
+      if (targetThreadId && !dispatchedParentByChild.has(targetThreadId)) {
+        ids.add(targetThreadId);
+      }
+    }
+    if (selected && selectedMainGoalId) ids.add(selected.id);
+    return ids;
+  }, [baseGoalMainThreadIds, stewardLedger, dispatchedParentByChild, selected, selectedMainGoalId]);
+  const isSelectedGoalMain = Boolean(
+    selected && !api?.demo && !dispatchedParentByChild.has(selected.id) &&
+    (selectedMainGoalId || isGoalMainConversationThread(selected, goalMainThreadIds)),
+  );
+  isGoalMainThreadRef.current = (thread) =>
+    !dispatchedParentByChild.has(thread.id) && isGoalMainConversationThread(thread, goalMainThreadIds);
   const [mainDockTab, setMainDockTab] = useState<MainDockTab | null>(null);
   const [dispatchPresets, setDispatchPresets] = useState<DispatchPresetSettings>(EMPTY_DISPATCH_PRESET_SETTINGS);
   const [draftPlan, setDraftPlan] = useState<{ threadId: string; id: string; initialTitle: string; createdAt: string } | null>(null);
@@ -4442,7 +4482,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
                 const value = await api.createReference({ kind: 'message', ...source });
                 if (composerScopeRef.current === scope) setMessageReference({ scope, value, nonce: Date.now() });
               } : undefined}
-              onHandToAssistant={!controller.turn && !demo ? async (text, turnId, threadId) => setAssistantMessage(await messageSnapshot(text, turnId, threadId)) : undefined}
+              onHandToAssistant={!controller.turn && !demo && !isSelectedGoalMain ? async (text, turnId, threadId) => setAssistantMessage(await messageSnapshot(text, turnId, threadId)) : undefined}
               historyThreadId={selected.id}
               historyTitle={selected.title}
               items={threadItems}
@@ -4492,15 +4532,15 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
               // The button appears the moment the log says a turn is over; the thread list hears of it
               // a beat later, so the log's word on whether a turn is running is the one to go by.
               onFork={
-                !controller.turn && !selected.archivedAt
+                !controller.turn && !selected.archivedAt && !isSelectedGoalMain
                   ? (turnId) => threadActions.forkAt(
                       { ...selected, status: timeline.running || (!historyReady && selected.status === 'running') ? 'running' : 'idle' },
                       turnId,
                     )
                   : undefined
               }
-              onHandoff={!controller.turn && !selected.archivedAt ? () => threadActions.handoff(selected) : undefined}
-              forkAnyTurn={Boolean(activeCaps?.forkAt)}
+              onHandoff={!controller.turn && !selected.archivedAt && !isSelectedGoalMain ? () => threadActions.handoff(selected) : undefined}
+              forkAnyTurn={!isSelectedGoalMain && Boolean(activeCaps?.forkAt)}
               revision={historyRevision}
               onEdit={
                 !controller.turn && selected.agentSessionId && activeCaps?.editMessage
