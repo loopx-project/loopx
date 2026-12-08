@@ -51,6 +51,34 @@ export function buildGiscusAttributes({ slug, lang }) {
   };
 }
 
+const RECOVERABLE_SESSION_ERROR_FRAGMENTS = Object.freeze([
+  "bad credentials",
+  "invalid state value",
+  "state has expired",
+]);
+
+const KNOWN_EMBED_UNAVAILABLE_ERROR_FRAGMENTS = Object.freeze([
+  "giscus is not installed",
+  "failed fetching access token",
+  "discussions are not enabled",
+  "unable to fetch discussion",
+  "origin is not allowed",
+  "not allowed to use giscus",
+]);
+
+export function classifyGiscusError(errorMessage) {
+  const normalized = typeof errorMessage === "string" ? errorMessage.trim().toLowerCase() : "";
+  if (!normalized) return "ignore";
+  if (normalized.includes("discussion not found")) return "discussion_not_found";
+  if (RECOVERABLE_SESSION_ERROR_FRAGMENTS.some((fragment) => normalized.includes(fragment))) {
+    return "recoverable_session";
+  }
+  if (KNOWN_EMBED_UNAVAILABLE_ERROR_FRAGMENTS.some((fragment) => normalized.includes(fragment))) {
+    return "embed_unavailable";
+  }
+  return "widget_handled";
+}
+
 function unavailableMessageFor(lang) {
   return giscusLanguageFor(lang) === "zh-CN"
     ? "嵌入式评论暂不可用（请确认仓库已启用 giscus 应用或网络可访问 giscus.app），可点击右上角前往 GitHub Discussions 使用 GitHub 账号评论。"
@@ -79,6 +107,14 @@ export function mountBlogComments(
   }
   script.async = true;
 
+  const markReady = () => {
+    container.dataset.commentsState = "ready";
+    if (statusEl) {
+      statusEl.textContent = "";
+      statusEl.hidden = true;
+    }
+  };
+
   const markUnavailable = () => {
     container.dataset.commentsState = "unavailable";
     if (statusEl) {
@@ -97,13 +133,26 @@ export function mountBlogComments(
       const payload = event.data?.giscus;
       if (!payload || typeof payload !== "object") return;
       if (typeof payload.error === "string" && payload.error.trim().length > 0) {
-        markUnavailable();
-      } else if (payload.discussion) {
-        container.dataset.commentsState = "ready";
-        if (statusEl) {
-          statusEl.textContent = "";
-          statusEl.hidden = true;
+        const category = classifyGiscusError(payload.error);
+        if (category === "embed_unavailable") {
+          markUnavailable();
+        } else if (
+          category === "discussion_not_found" &&
+          container.dataset.commentsState !== "unavailable"
+        ) {
+          // New articles emit "Discussion not found" until the first comment or reaction creates the thread.
+          markReady();
         }
+        // Recoverable session errors (Bad credentials / Invalid state value / State has expired)
+        // and other widget-handled errors are left to giscus client.js without showing a site fallback.
+      } else if (
+        typeof payload.resizeHeight === "number" &&
+        Number.isFinite(payload.resizeHeight) &&
+        payload.resizeHeight > 0 &&
+        container.dataset.commentsState !== "unavailable"
+      ) {
+        // Under data-emit-metadata="0", giscus emits resizeHeight rather than discussion metadata.
+        markReady();
       }
     };
     windowRef.addEventListener("message", onMessage);
