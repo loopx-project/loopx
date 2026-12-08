@@ -347,17 +347,24 @@ def _extract_review_record(
 
 
 def _actor_actionable_verdict(record: Mapping[str, Any]) -> str | None:
-    if record.get("state") == "DISMISSED":
+    state = str(record.get("state") or "").strip().upper()
+    if state == "DISMISSED":
         return "DISMISSED"
+    verdict = record.get("verdict")
     if record.get("valid_verdict_review"):
-        verdict = record.get("verdict")
         return str(verdict) if verdict in {"APPROVE", "REQUEST_CHANGES"} else None
     formal = record.get("formal_github_verdict")
-    verdict = record.get("verdict")
     if formal and verdict and formal != verdict:
         return "CONFLICT"
     if formal in {"APPROVE", "REQUEST_CHANGES"}:
         return str(formal)
+    has_reviewer_declaration = bool(str(record.get("reviewer_declaration") or "").strip())
+    if (
+        state == "COMMENTED"
+        and verdict == "REQUEST_CHANGES"
+        and (record.get("author_is_pr_author") is not True or has_reviewer_declaration)
+    ):
+        return "REQUEST_CHANGES"
     return None
 
 
@@ -499,7 +506,9 @@ def _summarize_request_changes_stall(
         parsed_ts = _parse_iso_timestamp(review.get("submittedAt") or review.get("submitted_at"))
         if parsed_ts is None or parsed_ts[0] <= stalled_anchor_dt:
             continue
-        if _extract_review_record(review, head_oid=head_oid, pr_author=pr_author)["valid_verdict_review"]:
+        if _actor_actionable_verdict(
+            _extract_review_record(review, head_oid=head_oid, pr_author=pr_author)
+        ) is not None:
             continue
         role_info = _post_reply_role(review, pr_author=pr_author, rc_reviewer_logins=rc_reviewer_logins)
         if role_info is not None:
@@ -697,7 +706,15 @@ def summarize_github_pr_signal(row: Mapping[str, Any]) -> dict[str, Any]:
 _GITHUB_PR_LIST_PAGE_SIZE = 50
 _GITHUB_OPEN_PRS_PAGE_SIZES = (50, 25, 15, 10)
 _TRANSIENT_GITHUB_GATEWAY_RE = re.compile(
-    r"(?:HTTP\s+50[234]\b|502\s+Bad\s+Gateway|503\s+Service\s+Unavailable|504\s+Gateway\s+Timeout)",
+    r"(?:HTTP\s+50[234]\b"
+    r"|502\s+Bad\s+Gateway"
+    r"|503\s+Service\s+Unavailable"
+    r"|504\s+Gateway\s+Timeout"
+    r"|unexpected\s+EOF"
+    r"|\bEOF\b"
+    r"|connection\s+reset\s+by\s+peer"
+    r"|TLS\s+handshake\s+timeout"
+    r"|i/o\s+timeout)",
     re.IGNORECASE,
 )
 _GITHUB_PR_LIST_MAX_PAGES = 25

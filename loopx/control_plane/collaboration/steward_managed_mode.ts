@@ -1153,7 +1153,8 @@ function isIndependentRepositoryReview(review: JsonObject): boolean {
 function actionableExactHeadReviewVerdict(
   review: JsonObject,
 ): "DISMISSED" | "CONFLICT" | "APPROVE" | "REQUEST_CHANGES" | null {
-  if (review.state === "DISMISSED") return "DISMISSED";
+  const state = String(review.state ?? "").trim().toUpperCase();
+  if (state === "DISMISSED") return "DISMISSED";
   const verdict = review.verdict === "APPROVE" || review.verdict === "REQUEST_CHANGES" ? review.verdict : null;
   if (review.valid_verdict_review === true) {
     if (verdict === "APPROVE" && review.author_is_pr_author !== true && isDisqualifiedIndependentApprover(review)) {
@@ -1171,6 +1172,15 @@ function actionableExactHeadReviewVerdict(
   }
   if (formal !== null && verdict !== null && formal !== verdict) return "CONFLICT";
   if (formal !== null) return formal;
+  const hasReviewerDeclaration = typeof review.reviewer_declaration === "string"
+    && review.reviewer_declaration.trim() !== "";
+  if (
+    state === "COMMENTED"
+    && verdict === "REQUEST_CHANGES"
+    && (review.author_is_pr_author !== true || hasReviewerDeclaration)
+  ) {
+    return "REQUEST_CHANGES";
+  }
   return null;
 }
 
