@@ -327,15 +327,29 @@ function normalizeAncestorHops(raw: unknown): AncestorHop[] {
   return hops;
 }
 
+function normalizeOptionalBoolean(value: unknown, label: string): boolean {
+  if (value === undefined || value === null) return false;
+  if (typeof value !== "boolean") {
+    throw new EffectRuntimeRequestError(
+      `${label} must be a boolean`,
+      "invalid_delegation_dag_guard_input",
+    );
+  }
+  return value;
+}
+
 /** Fail-closed transitive delegation DAG cycle and max_hop_depth circuit breaker.
  * Reconstructs causal agent ancestry from canonical stored parent hops (nearest-parent-first)
  * and rejects self-loops, multi-hop cycles (A->B->A, A->B->C->A), disconnected lineage,
  * and hop depths exceeding max_hop_depth before any inbox write or wakeup occurs.
+ * When already_committed is true, tightened max_hop_depth ceilings do not block idempotent
+ * receipt recovery for an already-committed identical operation.
  */
 export function evaluateDelegationDagGuard(params: JsonObject): JsonObject {
   const sourceAgent = requireAgentId(params.source_agent_id, "source_agent_id");
   const targetAgent = requireAgentId(params.target_agent_id, "target_agent_id");
   const maxHopDepth = normalizeOptionalHopDepth(params.max_hop_depth);
+  const alreadyCommitted = normalizeOptionalBoolean(params.already_committed, "already_committed");
   const hops = normalizeAncestorHops(params.ancestor_hops);
 
   if (sourceAgent === targetAgent) {
@@ -410,7 +424,7 @@ export function evaluateDelegationDagGuard(params: JsonObject): JsonObject {
     );
   }
 
-  if (nextHopDepth > maxHopDepth) {
+  if (!alreadyCommitted && nextHopDepth > maxHopDepth) {
     const proposedChain = [...agentChain, targetAgent];
     throw new EffectRuntimeRequestError(
       `delegation hop depth ${nextHopDepth} exceeds max_hop_depth ${maxHopDepth}`,

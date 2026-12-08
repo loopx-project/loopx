@@ -261,4 +261,58 @@ assert.throws(
   }),
   /lineage is disconnected/,
 );
+
+// Tightened max_hop_depth allows already_committed replay recovery while rejecting new operations and cycles.
+const hop1Ancestor = [
+  { request_id: "req-1", source_kind: "peer", source_agent_id: "agent-a", agent_id: "agent-b", parent_request_id: null },
+];
+assert.deepEqual(
+  evaluateDelegationDagGuard({
+    source_agent_id: "agent-b",
+    target_agent_id: "agent-c",
+    ancestor_hops: hop1Ancestor,
+    max_hop_depth: 1,
+    already_committed: true,
+  }),
+  {
+    schema_version: DELEGATION_DAG_GUARD_SCHEMA_VERSION,
+    admitted: true,
+    hop_depth: 2,
+    max_hop_depth: 1,
+    agent_chain: ["agent-a", "agent-b", "agent-c"],
+    request_chain: ["req-1"],
+  },
+);
+assert.throws(
+  () => evaluateDelegationDagGuard({
+    source_agent_id: "agent-b",
+    target_agent_id: "agent-c",
+    ancestor_hops: hop1Ancestor,
+    max_hop_depth: 1,
+    already_committed: false,
+  }),
+  /delegation hop depth 2 exceeds max_hop_depth 1/,
+);
+assert.throws(
+  () => evaluateDelegationDagGuard({
+    source_agent_id: "agent-b",
+    target_agent_id: "agent-a",
+    ancestor_hops: hop1Ancestor,
+    max_hop_depth: 1,
+    already_committed: true,
+  }),
+  /delegation DAG cycle detected: agent-a -> agent-b -> agent-a/,
+);
+for (const badFlag of ["true", 1, {}]) {
+  assert.throws(
+    () => evaluateDelegationDagGuard({
+      source_agent_id: "agent-b",
+      target_agent_id: "agent-c",
+      ancestor_hops: hop1Ancestor,
+      max_hop_depth: 1,
+      already_committed: badFlag,
+    }),
+    /already_committed must be a boolean/,
+  );
+}
 console.log("delegation DAG circuit breaker contract passed");

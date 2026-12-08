@@ -308,3 +308,120 @@ def test_invalid_goal_max_hop_depth_config_fails_closed(tmp_path: Path) -> None:
             "op-bad-cfg",
             _make_brief(tmp_path, "Bad config"),
         )
+
+
+def test_tightened_max_hop_depth_preserves_idempotent_replay_and_rejects_new_or_conflicting(
+    tmp_path: Path,
+) -> None:
+    agents = ["agent-a", "agent-b", "agent-c", "agent-d"]
+    registry = _make_registry(tmp_path, agents, max_delegation_hop_depth=2)
+    hop1_brief = _make_brief(tmp_path, "Hop 1")
+    hop2_brief = _make_brief(tmp_path, "Hop 2")
+
+    r1 = request(tmp_path, registry, "delivery", "agent-a", "agent-b", "op-1", hop1_brief)
+    r2 = request(
+        tmp_path,
+        registry,
+        "delivery",
+        "agent-b",
+        "agent-c",
+        "op-2",
+        hop2_brief,
+        parent_request_id=r1["request_id"],
+    )
+    assert r2["ok"] is True
+    assert r2["replayed"] is False
+    assert r2["delegation_dag"]["hop_depth"] == 2
+    assert r2["delegation_dag"]["max_hop_depth"] == 2
+
+    # Tighten the Goal's max_delegation_hop_depth ceiling from 2 to 1.
+    _make_registry(tmp_path, agents, max_delegation_hop_depth=1)
+
+    # Identical retry of the already-committed hop-2 operation recovers its original receipt.
+    r2_replay = request(
+        tmp_path,
+        registry,
+        "delivery",
+        "agent-b",
+        "agent-c",
+        "op-2",
+        hop2_brief,
+        parent_request_id=r1["request_id"],
+    )
+    assert r2_replay["ok"] is True
+    assert r2_replay["replayed"] is True
+    assert r2_replay["request_id"] == r2["request_id"]
+    assert r2_replay["delegation_dag"]["admitted"] is True
+    assert r2_replay["delegation_dag"]["hop_depth"] == 2
+    assert r2_replay["delegation_dag"]["max_hop_depth"] == 1
+    c_items = read_inbox(tmp_path, registry, "delivery", "agent-c")["items"]
+    assert [item["request_id"] for item in c_items] == [r2["request_id"]]
+
+    # A new hop-2 operation (different operation_id) is rejected under the tightened ceiling.
+    with pytest.raises(ValueError, match="delegation hop depth 2 exceeds max_hop_depth 1"):
+        request(
+            tmp_path,
+            registry,
+            "delivery",
+            "agent-b",
+            "agent-c",
+            "op-2-new",
+            hop2_brief,
+            parent_request_id=r1["request_id"],
+        )
+    with pytest.raises(ValueError, match="delegation hop depth 2 exceeds max_hop_depth 1"):
+        request(
+            tmp_path,
+            registry,
+            "delivery",
+            "agent-b",
+            "agent-d",
+            "op-2-other-target",
+            hop2_brief,
+            parent_request_id=r1["request_id"],
+        )
+    assert [
+        item["request_id"]
+        for item in read_inbox(tmp_path, registry, "delivery", "agent-c")["items"]
+    ] == [r2["request_id"]]
+    assert read_inbox(tmp_path, registry, "delivery", "agent-d")["items"] == []
+
+    # Same operation_id with mismatched payload, target, or parent still fails closed.
+    with pytest.raises(ValueError, match="identity conflict"):
+        request(
+            tmp_path,
+            registry,
+            "delivery",
+            "agent-b",
+            "agent-c",
+            "op-2",
+            _make_brief(tmp_path, "Hop 2 mutated"),
+            parent_request_id=r1["request_id"],
+        )
+    with pytest.raises(ValueError, match="identity conflict"):
+        request(
+            tmp_path,
+            registry,
+            "delivery",
+            "agent-b",
+            "agent-d",
+            "op-2",
+            hop2_brief,
+            parent_request_id=r1["request_id"],
+        )
+    with pytest.raises(ValueError, match="identity conflict"):
+        request(
+            tmp_path,
+            registry,
+            "delivery",
+            "agent-b",
+            "agent-c",
+            "op-2",
+            hop2_brief,
+            parent_request_id=None,
+        )
+    assert [
+        item["request_id"]
+        for item in read_inbox(tmp_path, registry, "delivery", "agent-c")["items"]
+    ] == [r2["request_id"]]
+    assert read_inbox(tmp_path, registry, "delivery", "agent-d")["items"] == []
