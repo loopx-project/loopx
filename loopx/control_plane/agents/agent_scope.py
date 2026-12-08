@@ -414,10 +414,22 @@ def _selected_candidate_priority_frontier(
     *, agent_id: str, summary: Mapping[str, object], selected: dict[str, object]
 ) -> dict[str, object] | None:
     candidates = _agent_scope_deferred_resume_candidates(summary, agent_id=agent_id)
-    if not candidates or todo_presentation_sort_key(candidates[0])[0] >= todo_presentation_sort_key(selected)[0]:
+    if not candidates:
         return None
-    candidate_todo_id = _todo_label(candidates[0], fallback="<todo_id>")
+    preempting = project_todo_resume_planning(
+        {"deferred_resume_candidates": candidates},
+        agent_id=agent_id,
+        competing_priority=todo_presentation_sort_key(selected)[0],
+    )["preempting_deferred_candidates"]
+    if not preempting:
+        return None
+    candidate_todo_id = _todo_label(preempting[0], fallback="<todo_id>")
     selected_todo_id = _todo_label(selected, fallback="<open_todo_id>")
+    selected_lane = (
+        "selected due monitor"
+        if _todo_task_class(selected) == TODO_TASK_CLASS_MONITOR
+        else "selected open advancement"
+    )
     return build_agent_scope_frontier_payload(
         agent_id=agent_id,
         action=AgentScopeFrontierAction.SUCCESSOR_REPLAN_REQUIRED,
@@ -425,7 +437,7 @@ def _selected_candidate_priority_frontier(
         spend_policy="spend once after validated priority successor replan/todo writeback",
         reason=(
             f"ready deferred successor {candidate_todo_id} has higher priority than "
-            f"selected open advancement {selected_todo_id}; its lifecycle must be "
+            f"{selected_lane} {selected_todo_id}; its lifecycle must be "
             "resolved before lower-priority delivery"
         ),
         recommended_action=(
@@ -435,7 +447,7 @@ def _selected_candidate_priority_frontier(
         requires_replan=True,
         candidate_counts={"deferred_resume_candidate_count": len(candidates), "preempted_open_candidate_count": 1},
         extra_fields={
-            "deferred_resume_candidates": candidates[:3],
+            "deferred_resume_candidates": preempting[:3],
             "preempted_open_candidate": compact_todo_summary_item(selected, text=str(selected.get("text") or "").strip()),
             "priority_preemption": True,
         },
@@ -741,6 +753,7 @@ def _agent_scope_no_candidate_frontier(
     work_lane_contract: dict[str, object] | None,
     candidate_should_run: bool,
     vision_wait_state: Mapping[str, object] | None = None,
+    due_monitor_can_be_preempted: bool = False,
 ) -> dict[str, object] | None:
     if not candidate_should_run or not _agent_identity_has_scoped_lane(agent_identity):
         return None
@@ -748,7 +761,18 @@ def _agent_scope_no_candidate_frontier(
     if not agent_id or not isinstance(agent_todo_summary, dict):
         return None
     if work_lane_contract_is_due_monitor_attempt(work_lane_contract):
-        return None
+        if not due_monitor_can_be_preempted:
+            return None
+        monitor_id = normalize_todo_id(work_lane_contract.get("selected_todo_id"))
+        monitor = next((
+            item for item in _dict_items(work_lane_contract.get("monitor_due_items"))
+            if monitor_id and normalize_todo_id(item.get("todo_id")) == monitor_id
+        ), None)
+        return (
+            _selected_candidate_priority_frontier(
+                agent_id=agent_id, summary=agent_todo_summary, selected=monitor,
+            ) if monitor is not None else None
+        )
     if isinstance(agent_lane_next_action, dict):
         # Eligibility and real delivery gates are already qualified by the typed
         # action-selection owner; priority must not replace an explicit selection.

@@ -368,6 +368,43 @@ def _delivery_preemptions_for_route(
     return preemptions
 
 
+def _due_monitor_can_yield(
+    prepared: _QuotaDecisionPreparation,
+    *,
+    state: str,
+    effective_action: str,
+    normal_delivery_allowed: bool,
+    external_evidence_observation: dict[str, Any] | None,
+) -> bool:
+    """Allow priority comparison only for automatic, otherwise admitted delivery."""
+    return (
+        normal_delivery_allowed
+        and effective_action == EffectiveAction.NORMAL_RUN.value
+        and state == "eligible"
+        and prepared.goal_health_ok
+        and not prepared.requested_action_todo_id
+        and not prepared.receipt_bound_todo_id
+        and not prepared.scoped_user_gate_fallback
+        and not prepared.inbox_priority_due
+        and not prepared.capability_monitor_fallback
+        and not external_evidence_observation
+        and not task_orchestration_contract_is_actionable(prepared.task_orchestration_contract)
+    )
+
+
+def _frontier_delivery_projection(
+    agent_scope_frontier: dict[str, Any] | None,
+    agent_lane_next_action: dict[str, Any] | None,
+    work_lane_contract: dict[str, Any] | None,
+    *,
+    due_monitor_attempt: bool,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    if agent_scope_frontier and agent_scope_frontier.get("priority_preemption") is True:
+        # The monitor remains due. Only this Turn's selection changes.
+        return None, None if due_monitor_attempt else work_lane_contract
+    return agent_lane_next_action, work_lane_contract
+
+
 def _resolve_agent_lane_delivery_route(
     prepared: _QuotaDecisionPreparation,
     *,
@@ -966,6 +1003,7 @@ def _resolve_quota_should_run_route(
     agent_lane_next_action = _with_lane_recommendation(prepared, agent_lane_next_action)
     agent_scope_frontier = None
     agent_lane_frontier_hint = None
+    routed_work_lane_contract = prepared.work_lane_contract
     if receipt_bound_deferred:
         # The no-spend route and its public next action must describe the
         # same committed binding, even when summaries offer independent work.
@@ -1001,20 +1039,24 @@ def _resolve_quota_should_run_route(
                     or (ready_deferred_resume_candidates
                         and prepared.goal_health_ok and state == "eligible")
                 )),
+                due_monitor_can_be_preempted=_due_monitor_can_yield(
+                    prepared, state=state, effective_action=effective_action,
+                    normal_delivery_allowed=normal_delivery_allowed,
+                    external_evidence_observation=external_evidence_observation,
+                ),
             )
         )
-        if (
-            isinstance(agent_scope_frontier, dict)
-            and agent_scope_frontier.get("priority_preemption") is True
-        ):
-            agent_lane_next_action = None
+        agent_lane_next_action, routed_work_lane_contract = _frontier_delivery_projection(
+            agent_scope_frontier, agent_lane_next_action, routed_work_lane_contract,
+            due_monitor_attempt=due_monitor_attempt,
+        )
         agent_lane_frontier_hint = _agent_lane_frontier_hint(
             goal_id=prepared.safe_goal_id,
             agent_identity=prepared.agent_identity,
             agent_todo_summary=prepared.agent_todo_summary,
             agent_lane_next_action=agent_lane_next_action,
             agent_scope_frontier=agent_scope_frontier,
-            work_lane_contract=prepared.work_lane_contract,
+            work_lane_contract=routed_work_lane_contract,
         )
         if agent_scope_frontier and agent_lane_frontier_hint:
             agent_scope_frontier["frontier_hint"] = agent_lane_frontier_hint
@@ -1104,7 +1146,7 @@ def _resolve_quota_should_run_route(
     )
     goal_route_hint = apply_task_route_hint_override(goal_route_hint, route_hint_override)
     payload_work_lane_contract = _payload_work_lane_contract(
-        prepared.work_lane_contract,
+        routed_work_lane_contract,
         effective_action=effective_action,
         recovery_allowed=recovery_allowed,
         agent_scope_frontier=agent_scope_frontier,

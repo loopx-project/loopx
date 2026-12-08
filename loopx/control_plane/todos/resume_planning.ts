@@ -436,6 +436,18 @@ export function projectTodoResumePlanning(value: unknown): JsonObject {
     ? {...row, ready: null, claim: null} : row);
   const {deferredItems, candidates, capacityFields, countSource} =
     deferredPlan(sources, request.available_capabilities, observed);
+  const priorityCeiling = request.competing_priority == null
+    ? null : requireInteger(request.competing_priority, "competing_priority");
+  const agent = display.agent;
+  const preempting = priorityCeiling === null || agent === null ? []
+    : candidates.filter(entry => {
+      const lane = claimLane(entry, agent);
+      return !entry.done && entry.priority < priorityCeiling &&
+        entry.payload.task_class === "advancement_task" &&
+        (entry.payload.archive_state == null || entry.payload.archive_state === "active") &&
+        !conflicting.has(itemIdentity(entry)) &&
+        (lane === "current_agent" || lane === "unclaimed");
+    });
   const counts = request.deferred_work_counts != null && request.available_capabilities === null
     ? readDeferredTodoWorkCounts(request.deferred_work_counts, request.deferred_count)
     : countDeferredTodoWork(countSource.map(row => ({
@@ -464,6 +476,7 @@ export function projectTodoResumePlanning(value: unknown): JsonObject {
     deferred_items: payloads(deferredItems), monitor_blocked_items: payloads(monitorItems),
     blocked_successor_items: waits,
     blocked_wait_items: payloads(blockedWaitItems),
+    ...(priorityCeiling === null ? {} : {preempting_deferred_candidates: payloads(preempting)}),
     ...(pending ? {automatic_resume_todo: {todo_id: pending.todo_id, status: pending.status,
       claimed_by: pending.claimed_by ?? null, ...automaticResumeFields(pending)}} : {}),
     dependency_cycle_replan: dependencyCycleReplan([...resumeBlocked, ...deferredItems], display.agent),
