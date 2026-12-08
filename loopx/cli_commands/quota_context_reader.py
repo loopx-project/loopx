@@ -352,9 +352,12 @@ def _validate_context_page_window(offset: int, size: int, output_limit: int | No
 
 
 def _validate_pinned_selection(selection: dict[str, Any]) -> None:
+    selectors = selection.get("select")
     if (set(selection) - {"present_goal_narrative", "opening_context_instruction"}
             != {"select", "initial_read", "list_fields", "list_depth", "sha256"}
             or type(selection["initial_read"]) is not bool or type(selection["list_fields"]) is not bool
+            or (selectors is not None and (not isinstance(selectors, list)
+                or any(not isinstance(pointer, str) for pointer in selectors)))
             or ("present_goal_narrative" in selection and (
                 selection["present_goal_narrative"] is not True
                 or selection["list_fields"] or selection["initial_read"]))
@@ -424,7 +427,7 @@ def read_context_capture(args: argparse.Namespace, *, presentation: dict[str, An
         reference_file = getattr(args, "reference_file", None)
         pinned_selection = None
         bound_route = None
-        model_opening = False
+        model_opening_selectors: list[str] | None = None
         if reference_file:
             requested_reference = Path(reference_file).expanduser().absolute()
             if value or digest or getattr(args, "codex_context_dir", None) or getattr(args, "codex_context_root", None):
@@ -432,10 +435,12 @@ def read_context_capture(args: argparse.Namespace, *, presentation: dict[str, An
             reference_file, reference = read_context_read_reference(reference_file)
             value, digest = reference["path"], reference["sha256"]
             pinned_selection = reference.get("selection")
-            model_opening = (args.format == "markdown" and args.offset == 0
-                and pinned_selection is not None and not pinned_selection["list_fields"]
-                and "observed_read" not in reference)
-            if args.format != "json" and not model_opening:
+            if pinned_selection is not None:
+                _validate_pinned_selection(pinned_selection)
+                if (args.format == "markdown" and args.offset == 0 and not pinned_selection["initial_read"]
+                        and not pinned_selection["list_fields"] and "observed_read" not in reference):
+                    model_opening_selectors = pinned_selection["select"]
+            if args.format != "json" and not model_opening_selectors:
                 raise ValueError("reference-file requires JSON output")
             if bound_route := reference.get("reader_argv"):
                 if not same_context_reader_route(reader_argv or current_loopx_cli_argv(), bound_route):
@@ -445,10 +450,10 @@ def read_context_capture(args: argparse.Namespace, *, presentation: dict[str, An
         offset, size = args.offset, args.page_bytes
         output_limit = getattr(args, "max_page_output_bytes", None)
         if output_limit is not None and (type(output_limit) is not int or output_limit <= 0
-                or (args.format != "json" and not model_opening)):
+                or (args.format != "json" and not model_opening_selectors)):
             raise ValueError("max-page-output-bytes requires JSON output and a positive integer")
         if size is None:
-            if args.format == "json" or model_opening:
+            if args.format == "json" or model_opening_selectors:
                 if output_limit is None:
                     output_limit = NATIVE_CONTEXT_PAGE_OUTPUT_BYTES
                 size = max(8192, min(NATIVE_CONTEXT_PAGE_BYTES, output_limit))
@@ -469,7 +474,7 @@ def read_context_capture(args: argparse.Namespace, *, presentation: dict[str, An
             raise ValueError("context-read requires the original capture file and its exact SHA-256")
         _validate_context_page_window(offset, size, output_limit)
         path, raw, payload = _read_capture(value, digest)
-        if model_opening and _selected_probe_instruction(payload, pinned_selection["select"]) is None:
+        if model_opening_selectors and _selected_probe_instruction(payload, model_opening_selectors) is None:
             raise ValueError("reference-file requires JSON output")
         list_fields = getattr(args, "list_fields", False)
         list_depth = getattr(args, "list_depth", None)
@@ -482,7 +487,6 @@ def read_context_capture(args: argparse.Namespace, *, presentation: dict[str, An
         if pinned_selection is not None:
             if selectors is not None or initial_read or list_fields or list_depth is not None or selection_digest is not None:
                 raise ValueError("a pinned selection reference cannot change selectors; use the original capture reference")
-            _validate_pinned_selection(pinned_selection)
             if observation := reference.get("observed_read"):
                 from ..control_plane.turn_driver.native_first_read import observation_current, observed_first_read_fallback
 
@@ -528,7 +532,7 @@ def read_context_capture(args: argparse.Namespace, *, presentation: dict[str, An
         if selectors is None and not initial_read and selection_digest is not None:
             raise ValueError("selection-sha256 requires --select")
         if selectors is not None or initial_read:
-            if args.format != "json" and not model_opening:
+            if args.format != "json" and not model_opening_selectors:
                 raise ValueError("selected context-read requires JSON output")
             if offset > 0 and selection_digest is None:
                 raise ValueError("selected continuation requires selection-sha256; follow next_command")

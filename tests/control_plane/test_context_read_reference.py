@@ -14,7 +14,7 @@ from loopx.cli_commands.quota_capture import model_context_reference, native_con
 from loopx.cli_commands.quota_context_reader import _contains_complete_selection_rows
 from loopx.control_plane.turn_driver.codex_context import _context_pages, _verified_context_pages
 from loopx.control_plane.turn_driver.decision_capture import (
-    capture_page_range, read_context_read_reference, write_context_read_reference,
+    capture_page_range, read_context_read_reference, write_context_read_reference, write_decision_capture,
 )
 from tests.control_plane.codex_checkpoint_fixture import read_cli_policy_payload
 
@@ -651,6 +651,24 @@ def test_reference_damage_fails_closed(tmp_path, damage):
         reference.chmod(0o644)
     rejected = read(model["command"], reference_file=str(reference))
     assert rejected["ok"] is False and "content" not in rejected
+
+
+@pytest.mark.parametrize(("selection", "reason"), [
+    ({}, "reader selection reference is incomplete or unsupported"),
+    ({"list_fields": False, "list_depth": None, "initial_read": False, "select": 1},
+     "reader selection reference is incomplete or unsupported"),
+    ({"list_fields": False, "list_depth": None, "initial_read": True, "select": None},
+     "reference-file requires JSON output"),
+])
+def test_markdown_probe_requires_a_valid_resolved_selection(tmp_path, selection, reason):
+    capture = tmp_path / "decision.json"
+    digest = write_decision_capture(capture, {"normal_delivery_allowed": True,
+        "interaction_contract": {"agent_channel": {"work_context": {"next_probe_instruction": {
+            "source_pointer": "/probe", "text": "Try the next bounded check."}}}}})
+    reference = write_context_read_reference(capture, digest, selection={**selection, "sha256": "0" * 64})
+    rejected = read(shlex.join(["loopx", "--format", "markdown", "quota", "context-read",
+        "--reference-file", str(reference)]))
+    assert rejected["ok"] is False and rejected["reason"] == reason and "content" not in rejected
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Private reader references require POSIX")
