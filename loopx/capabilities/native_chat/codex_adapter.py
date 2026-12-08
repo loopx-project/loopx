@@ -35,6 +35,7 @@ from ...hosts.codex_capabilities import (
 
 if TYPE_CHECKING:
     from ...chat_runtime import ChatRuntimeController
+    from ...extensions.lark.private_ingress import NativeReplyContext
     from .external_conversations import ChatExternalConversations
 
 JsonDict = dict[str, object]
@@ -1126,9 +1127,12 @@ class CodexAppServerAdapter:
         attachments: list[JsonDict] | None = None,
         reply_image_turn_id: str | None = None,
         reply_documents: bool = False,
+        reply_context: NativeReplyContext | None = None,
     ) -> JsonDict:
         check = self._managed_read_turn_guard
         if check is None and not attachments and reply_image_turn_id is None and not reply_documents:
+            if reply_context is not None:
+                return self.session.send(message, on_event=event_sink, reply_context=reply_context)
             return self.session.send(message, on_event=event_sink)
         policy: JsonDict | None = {"type": "readOnly", "networkAccess": False} if check is not None else None
         previous_guard = self.session._launch_guard
@@ -1162,6 +1166,7 @@ class CodexAppServerAdapter:
             turn_start_guard=turn_guard,
             reply_image_turn_id=reply_image_turn_id,
             reply_documents=reply_documents,
+            reply_context=reply_context,
         )
 
     def start_turn(
@@ -1172,6 +1177,7 @@ class CodexAppServerAdapter:
         reply_image_turn_id: str | None = None,
         attachments: list[JsonDict] | None = None,
         reply_documents: bool = False,
+        reply_context: NativeReplyContext | None = None,
     ) -> JsonDict:
         return self._send_ordinary_turn(
             message,
@@ -1179,6 +1185,7 @@ class CodexAppServerAdapter:
             reply_image_turn_id=reply_image_turn_id,
             attachments=attachments,
             reply_documents=reply_documents,
+            reply_context=reply_context,
         )
 
     def start_native_task_turn(self, message: str, event_sink: EventSink, policy: JsonDict) -> JsonDict:

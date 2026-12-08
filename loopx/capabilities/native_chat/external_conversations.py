@@ -15,7 +15,7 @@ import re
 import threading
 import time
 from datetime import datetime as datetime, timezone as timezone
-from typing import Any
+from typing import Any, cast
 
 from ...chat.attachments import normalize_chat_image_attachments
 
@@ -1246,9 +1246,18 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
                                                 message, event_sink)
             if response is not None:
                 return response
+        def start_ordinary() -> dict[str, Any]:
+            if isinstance(adapter, CodexAppServerAdapter) and turn.get("origin") == "lark":
+                from ...extensions.lark.private_ingress import native_reply_context
+
+                context = native_reply_context(controller.store, session, turn, message)
+                if context is not None:
+                    return adapter.start_turn(message, event_sink, reply_context=context)
+            return cast(dict[str, Any], adapter.start_turn(message, event_sink))
+
         if (session.get("agent_id") not in {"antigravity", "codex"} or session.get("steward_context") is None
                 or controller.project_contexts.conversation_bindings is None):
-            return adapter.start_turn(message, event_sink)
+            return start_ordinary()
         external = ChatExternalConversations(controller)
         answer_review = external._checked_answer_review(session, turn, observe_native=True)
         if answer_review is not None:
@@ -1294,7 +1303,7 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
             return response
         review_input = external.prepare_metadata_review_input(session, turn)
         if review_input is None:
-            return adapter.start_turn(message, event_sink)
+            return start_ordinary()
         from .antigravity_adapter import AntigravityAdapter
         continuation = external._checked_metadata_review(session, turn)
         codex_format = continuation.get("metadata_executor") == "codex"

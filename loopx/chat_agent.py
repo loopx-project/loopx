@@ -13,7 +13,7 @@ import time
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Iterator, Mapping
+from typing import TYPE_CHECKING, Any, Callable, Iterator, Mapping
 
 from .control_plane.turn_driver.codex_worker_identity import CodexWorkerIdentity
 from .control_plane.turn_driver.native_context_profile import (
@@ -28,6 +28,10 @@ from .chat import (
     VisibleResponseStreamFilter,
     _turn_prompt,
 )
+
+
+if TYPE_CHECKING:
+    from .extensions.lark.private_ingress import NativeReplyContext
 
 
 class CodexChatTimeoutError(CodexChatAgentError):
@@ -524,6 +528,7 @@ class CodexChatAgentSession:
     _backend_route: Any = field(default=None, repr=False)
     workspace_instructions_loaded: bool = False
     _primed_turn_prompt_mode: tuple[bool, str, bool] | None = field(default=None, repr=False)
+    _native_reply_context: tuple[str, NativeReplyContext] | None = field(default=None, repr=False)
 
     @property
     def uses_oar_backend(self) -> bool:
@@ -1660,10 +1665,12 @@ class CodexChatAgentSession:
         check_running: Callable[[], None] | None = None,
         reply_image_turn_id: str | None = None,
         reply_documents: bool = False,
+        reply_context: NativeReplyContext | None = None,
         envelope_intents: dict[str, bool] | None = None,
         _native_task: bool = False,
         sandbox_policy: dict[str, object] | None = None,
     ) -> dict[str, Any]:
+        previous_reply, self._native_reply_context = self._native_reply_context, None
         if not _native_task and (self._native_task_policy_used or self._managed_goal_read_default) and sandbox_policy is None:
             sandbox_policy = {"type": "readOnly", "networkAccess": False}
         if (backend := self.oar_backend) is not None and self._oar_session_key is not None:
@@ -1706,6 +1713,8 @@ class CodexChatAgentSession:
             and not _native_task
             and self._primed_turn_prompt_mode == prompt_mode
         )
+        if is_primed and reply_context is not None and previous_reply is not None and self.thread_id == previous_reply[0]:
+            text = reply_context.compact(text, previous_reply[1])
         # Native task messages already carry the signed Turn prompt and result
         # contract. The ordinary Chat review envelope belongs to interactive Chat.
         if output_schema is None and not _native_task:
@@ -1814,13 +1823,16 @@ class CodexChatAgentSession:
                 native_item = params.get("item")
                 if isinstance(native_item, dict) and native_item.get("type") == "collabAgentToolCall":
                     on_native_item(native_item)
+            item = params.get("item") if isinstance(params, dict) else None
+            if (method in {"item/started", "item/completed"} and isinstance(item, dict)
+                    and item.get("type") == "contextCompaction"):
+                saw_context_compaction = True
             if on_event:
                 phase = {
                     "turn/started": "Agent 已开始处理",
                     "item/completed": "Agent 返回了处理状态",
                     "turn/completed": "Agent 回合已结束",
                 }.get(method)
-                item = params.get("item") if isinstance(params, dict) else None
                 step = None
                 if method == "item/completed":
                     step = steps.completed(item)
@@ -1860,8 +1872,6 @@ class CodexChatAgentSession:
                         "webSearch": "Agent 正在检索",
                         "fileChange": "Agent 正在修改文件",
                     }.get(item_type, "Agent 正在处理")
-                    if item_type == "contextCompaction":
-                        saw_context_compaction = True
                 if phase:
                     on_event("agent.phase", {"label": phase, "method": method, **({"step": step} if step else {})})
             if method == "item/agentMessage/delta" and isinstance(params, dict):
@@ -1939,6 +1949,10 @@ class CodexChatAgentSession:
             self._primed_turn_prompt_mode = None
         elif output_schema is None and not _native_task and not self.read_only_review:
             self._primed_turn_prompt_mode = prompt_mode
+            if reply_context is not None:
+                # Any fields elided from this input are already in this native
+                # thread. A failed send or reported compaction drops the proof.
+                self._native_reply_context = (self.thread_id, reply_context)
         self.current_turn_id = ""
         return response
 

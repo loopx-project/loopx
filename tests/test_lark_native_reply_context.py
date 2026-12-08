@@ -268,148 +268,69 @@ def test_original_source_can_continue_after_ancestry_verification_recovers(ordin
         assert "local reading preview" in row["message"]
 
 
-def test_continuing_session_deduplicates_already_delivered_reply_and_thread_context(ordinary):  # noqa: F811
-    store, runtime, provider, transport = connect(ordinary)
-    _, _, _, request_http, _, _, _ = ordinary
-
-    # Build a thread with a long root message and an earlier thread reply.
-    root_id = "om_thread_root"
-    earlier_id = "om_thread_earlier"
-    thread_id = "omt_dedup_thread"
-    turn1 = provider.event("notes-app", "turn1", "First follow-up")
-    chat_id = turn1["chat_id"]
-    turn1.update(parent_id=root_id, root_id=root_id, thread_id=thread_id)
-    provider.messages[turn1["message_id"]].update(
-        parent_id=root_id, root_id=root_id, thread_id=thread_id, thread_message_position="1",
-    )
-    provider.messages[earlier_id] = {
-        "message_id": earlier_id,
-        "chat_id": chat_id,
-        "thread_id": thread_id,
-        "thread_message_position": "0",
-        "msg_type": "text",
-        "sender": {"id": "ou_owner", "sender_type": "user"},
-        "content": "Earlier thread context already visible on turn 1.",
-    }
-    provider.messages[root_id] = {
-        "message_id": root_id,
-        "chat_id": chat_id,
-        "thread_id": thread_id,
-        "thread_message_position": "-1",
-        "msg_type": "text",
+def test_native_continuation_compacts_exact_repeats_and_preserves_original_history(ordinary):  # noqa: F811
+    _, runtime, provider, transport = connect(ordinary)
+    request_http, capture = ordinary[3:5]
+    root_id, thread_id = "om_thread_root", "omt_dedup_thread"
+    chat_id = provider.event("notes-app", "setup", "Setup")["chat_id"]
+    brief = "Original thread brief " + "R" * 2000
+    root = {
+        "message_id": root_id, "chat_id": chat_id, "msg_type": "text",
         "sender": {"id": provider.profile_apps["notes-app"], "sender_type": "app"},
-        "content": "Long root brief: " + ("R" * 2000),
-        "thread_replies": [
-            provider.messages[earlier_id],
-            provider.messages[turn1["message_id"]],
-        ],
+        "content": brief, "thread_id": thread_id, "thread_message_position": "-1", "thread_replies": [],
     }
+    provider.messages[root_id] = root
+
+    def thread_message(label, text, position, *, reply):
+        event = provider.event("notes-app", label, text)
+        event.update(root_id=root_id, thread_id=thread_id)
+        if reply:
+            event["parent_id"] = root_id
+        provider.messages[event["message_id"]].update(event, thread_message_position=str(position))
+        root["thread_replies"].append(provider.messages[event["message_id"]])
+        return event
+
+    def dispatch(event):
+        assert transport.admit("notes-app", event)["status"] == "durably_accepted"
+        row = native_request(transport, event)
+        assert runtime.wait_for_turn(session_id=row["session_id"], turn_id=row["turn_id"],
+                                     timeout_sec=10)["status"] == "completed"
+        calls = [json.loads(line) for line in capture.read_text().splitlines()]
+        payload = [call["params"] for call in calls if call["method"] == "turn/start"][-1]
+        native = "".join(block.get("text", "") for block in payload["input"])
+        return row, native
 
     with closing(runtime):
-        # Turn 1 (fresh session): receives full referenced root + earlier thread history.
-        assert transport.admit("notes-app", turn1)["status"] == "durably_accepted"
-        row1 = native_request(transport, turn1)
-        assert "Long root brief:" in row1["message"]
-        assert "Earlier thread context already visible on turn 1." in row1["message"]
-        assert runtime.wait_for_turn(
-            session_id=row1["session_id"], turn_id=row1["turn_id"], timeout_sec=10,
-        )["status"] == "completed"
-        transport.reconcile()
+        earlier = thread_message("earlier", "Earlier participant note", 0, reply=False)
+        first, native_first = dispatch(thread_message("first", "First source", 1, reply=True))
+        assert brief in native_first and "Earlier participant note" in native_first
 
-        # Simulate the bot's delivered Turn 1 reply appearing in Feishu thread_replies.
-        turn1_record = json.loads((transport.root / f"{row1['request_ref']}.json").read_text())
-        bot_reply_id = next(
-            phase["attempt"]["message_ref"]
-            for phase in turn1_record["deliveries"].values()
-            if isinstance(phase, dict) and phase.get("verified") is True
-            and isinstance(phase.get("attempt"), dict) and phase["attempt"].get("message_ref")
-        )
-        bot_reply_row = {
-            "message_id": bot_reply_id,
-            "chat_id": chat_id,
-            "thread_id": thread_id,
-            "thread_message_position": "2",
-            "msg_type": "text",
-            "sender": {"id": provider.profile_apps["notes-app"], "sender_type": "app"},
-            "content": "Assistant reply already in session from turn 1.",
-        }
-        provider.messages[bot_reply_id] = bot_reply_row
+        thread_message("unseen", "New participant note", 2, reply=False)
+        second, native_second = dispatch(thread_message("second", "Second source", 3, reply=True))
+        assert second["session_id"] == first["session_id"]
+        assert '"already_in_session":true' in native_second
+        assert brief not in native_second and "Earlier participant note" not in native_second
+        assert "New participant note" in native_second and "Second source" in native_second
+        assert len(native_first) - len(native_second) > 2000
+        assert brief in second["message"] and "Earlier participant note" in second["message"]
+        status, history = request_http(f"/api/chat/sessions/{second['session_id']}?message_limit=200")
+        assert status == 200
+        user_rows = [row for row in history["messages"] if row["role"] == "user"]
+        assert user_rows[-1]["reply_context"]["parent"]["content"] == brief
 
-        # Turn 2 (continuing the exact same primed session): root, earlier, turn1, and bot reply
-        # are all already in session -> compact parent anchor, zero repeated thread block!
-        turn2 = provider.event("notes-app", "turn2", "Second concise follow-up")
-        turn2.update(parent_id=root_id, root_id=root_id, thread_id=thread_id)
-        provider.messages[turn2["message_id"]].update(
-            parent_id=root_id, root_id=root_id, thread_id=thread_id, thread_message_position="3",
-        )
-        provider.messages[root_id]["thread_replies"] = [
-            provider.messages[earlier_id],
-            provider.messages[turn1["message_id"]],
-            bot_reply_row,
-            provider.messages[turn2["message_id"]],
-        ]
-        assert transport.admit("notes-app", turn2)["status"] == "durably_accepted"
-        row2 = native_request(transport, turn2)
-        assert row2["session_id"] == row1["session_id"]
-        assert '"already_in_session":true' in row2["message"]
-        assert "Long root brief:" not in row2["message"]
-        assert "Earlier messages in this same thread" not in row2["message"]
-        assert "Assistant reply already in session from turn 1." not in row2["message"]
-        assert row2["message"].endswith("Current user message:\nSecond concise follow-up")
-        assert len(row2["message"]) < 300
-        assert runtime.wait_for_turn(
-            session_id=row2["session_id"], turn_id=row2["turn_id"], timeout_sec=10,
-        )["status"] == "completed"
+        edited = "Edited brief with the same message ID"
+        root["content"] = edited + "E" * 5000
+        provider.messages[earlier["message_id"]]["content"] = "Edited participant note"
+        _, native_third = dispatch(thread_message("third", "Third source", 4, reply=True))
+        assert edited in native_third and "Edited participant note" in native_third
+        assert '"complete":false' in native_third
 
-        # Workbench/Chat HTTP history projection decodes the compact parent cleanly.
-        status, inventory = request_http(f"/api/chat/sessions/{row2['session_id']}?message_limit=200")
-        assert status == 200, inventory
-        user_msgs = [item for item in inventory["messages"] if item["role"] == "user"]
-        assert len(user_msgs) == 2
-        assert user_msgs[1]["reply_context"]["source_text"] == "Second concise follow-up"
-        assert user_msgs[1]["reply_context"]["parent"]["message_id"] == root_id
-        assert user_msgs[1]["reply_context"]["parent"]["already_in_session"] is True
+        _, native_fourth = dispatch(thread_message("fourth", "Repeat truncated brief", 5, reply=True))
+        assert edited in native_fourth and '"complete":false' in native_fourth
+        assert "Edited participant note" not in native_fourth
 
-        # Turn 3 with an intervening unseen message in the thread delivers ONLY that unseen delta.
-        unseen_id = "om_thread_unseen"
-        unseen_row = {
-            "message_id": unseen_id,
-            "chat_id": chat_id,
-            "thread_id": thread_id,
-            "thread_message_position": "4",
-            "msg_type": "text",
-            "sender": {"id": "ou_teammate", "sender_type": "user"},
-            "content": "Unseen teammate note posted between turns.",
-        }
-        provider.messages[unseen_id] = unseen_row
-        turn3 = provider.event("notes-app", "turn3", "Third follow-up")
-        turn3.update(parent_id=root_id, root_id=root_id, thread_id=thread_id)
-        provider.messages[turn3["message_id"]].update(
-            parent_id=root_id, root_id=root_id, thread_id=thread_id, thread_message_position="5",
-        )
-        provider.messages[root_id]["thread_replies"].extend([unseen_row, provider.messages[turn3["message_id"]]])
-        assert transport.admit("notes-app", turn3)["status"] == "durably_accepted"
-        row3 = native_request(transport, turn3)
-        assert row3["session_id"] == row1["session_id"]
-        assert "Unseen teammate note posted between turns." in row3["message"]
-        assert "Long root brief:" not in row3["message"]
-        assert "Earlier thread context already visible on turn 1." not in row3["message"]
-        assert '"already_in_session_message_count":' in row3["message"]
-        assert runtime.wait_for_turn(
-            session_id=row3["session_id"], turn_id=row3["turn_id"], timeout_sec=10,
-        )["status"] == "completed"
-
-        # After /new (fresh session), Turn 4 receives full context again (fail closed on new session).
-        reset_evt = provider.event("notes-app", "reset", "/new")
-        assert transport.admit("notes-app", reset_evt)["status"] == "command_recorded"
-        turn4 = provider.event("notes-app", "turn4", "Fresh session follow-up")
-        turn4.update(parent_id=root_id, root_id=root_id, thread_id=thread_id)
-        provider.messages[turn4["message_id"]].update(
-            parent_id=root_id, root_id=root_id, thread_id=thread_id, thread_message_position="6",
-        )
-        provider.messages[root_id]["thread_replies"].append(provider.messages[turn4["message_id"]])
-        assert transport.admit("notes-app", turn4)["status"] == "durably_accepted"
-        row4 = native_request(transport, turn4)
-        assert row4["session_id"] != row1["session_id"]
-        assert "Long root brief:" in row4["message"]
-        assert "Unseen teammate note posted between turns." in row4["message"]
+        session_id = second["session_id"]
+        runtime._drop_owned_adapter(session_id, runtime.adapters[session_id])
+        resumed, native_resumed = dispatch(thread_message("resumed", "Resumed source", 6, reply=True))
+        assert resumed["session_id"] == session_id
+        assert edited in native_resumed and "Edited participant note" in native_resumed
