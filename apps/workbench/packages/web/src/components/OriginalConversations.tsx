@@ -194,19 +194,7 @@ function AgentConversations({ goalId, agentId, token, binding, directReader, act
   }
 
   return <div className="goal-files-reader">
-    {selected && <div className="original-selection">
-      <button type="button" className="ghost" onClick={() => choose(null)}>{t('common.back')}</button>
-      <small>{selected.sessionId}</small>
-    </div>}
-    {view.kind === 'loading' && <p role="status" className="goal-empty">{t('common.loading')}</p>}
-    {view.kind === 'error' && <p role="alert" className="goal-failure">{t('loopx.original.error')} <button type="button" className="ghost" onClick={() => retry(n => n + 1)}>{t('common.retry')}</button></p>}
-    {view.kind === 'history' && refreshError && <p role="alert" className="goal-failure" data-original-refresh-error="true">{t('loopx.original.error')} <button type="button" className="ghost" onClick={() => manualRefreshRef.current?.()}>{t('common.retry')}</button></p>}
-    {view.kind === 'list' && (view.rows.length || externalThreads.length ? <ul className="goal-files-list">
-      {view.rows.map(row =>
-        <li key={row.sessionId}><button type="button" className="goal-files-row" onClick={() => choose(row)}>
-          <strong>{row.updatedAt && Number.isFinite(Date.parse(row.updatedAt)) ? formatDateTime(row.updatedAt) : row.agentId}</strong>
-          <small>{row.sessionId}</small>
-        </button></li>)}
+    {externalThreads.length > 0 && <ul className="goal-files-list" data-external-conversations="true">
       {externalThreads.map((row, index) => {
         const observedTime = formatExternalThreadTime(row);
         const meta = [t('loopx.original.externalReadOnly'), observedTime].filter(Boolean).join(' · ');
@@ -217,7 +205,21 @@ function AgentConversations({ goalId, agentId, token, binding, directReader, act
           </div>
         </li>;
       })}
-    </ul> : <p className="goal-empty">{t('loopx.original.empty')}</p>)}
+    </ul>}
+    {selected && <div className="original-selection">
+      <button type="button" className="ghost" onClick={() => choose(null)}>{t('common.back')}</button>
+      <small>{selected.sessionId}</small>
+    </div>}
+    {view.kind === 'loading' && <p role="status" className="goal-empty">{t('common.loading')}</p>}
+    {view.kind === 'error' && <p role="alert" className="goal-failure">{t('loopx.original.error')} <button type="button" className="ghost" onClick={() => retry(n => n + 1)}>{t('common.retry')}</button></p>}
+    {view.kind === 'history' && refreshError && <p role="alert" className="goal-failure" data-original-refresh-error="true">{t('loopx.original.error')} <button type="button" className="ghost" onClick={() => manualRefreshRef.current?.()}>{t('common.retry')}</button></p>}
+    {view.kind === 'list' && (view.rows.length ? <ul className="goal-files-list">
+      {view.rows.map(row =>
+        <li key={row.sessionId}><button type="button" className="goal-files-row" onClick={() => choose(row)}>
+          <strong>{row.updatedAt && Number.isFinite(Date.parse(row.updatedAt)) ? formatDateTime(row.updatedAt) : row.agentId}</strong>
+          <small>{row.sessionId}</small>
+        </button></li>)}
+    </ul> : !externalThreads.length ? <p className="goal-empty">{t('loopx.original.empty')}</p> : null)}
     {view.kind === 'history' && (view.messages.length ? <ol className="original-messages">{(directReader ? newestTurnsFirst(view.messages) : view.messages).map(message =>
       <li key={message.id}>
         <header className="original-message-meta">

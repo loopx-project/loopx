@@ -708,3 +708,108 @@ test('bound external host threads render honestly as read-only rows alongside or
     await act(async () => ui?.unmount());
   }
 });
+
+test('observed external host threads stay visible when directReader auto-opens a Core session and when Core directory returns 502', async ctx => {
+  const React = await import('react');
+  const { act, create } = await import('react-test-renderer');
+  const { OriginalConversations } = await import('../src/components/OriginalConversations.js');
+  const { t: tr } = await import('../src/i18n/index.js');
+  Object.assign(globalThis, { React });
+
+  const origSetTimeout = globalThis.setTimeout;
+  const flush = () => new Promise<void>(resolve => origSetTimeout(resolve, 0));
+  ctx.mock.method(globalThis, 'setTimeout', ((_fn: () => void, _delay = 0) => ({ cleared: false }) as unknown as ReturnType<typeof setTimeout>) as typeof setTimeout);
+  ctx.mock.method(globalThis, 'clearTimeout', (() => {}) as typeof clearTimeout);
+
+  const parsed = parseLoopxStatus({
+    run_history: {
+      goals: [{
+        id: 'goal',
+        display_name: 'Goal',
+        status: 'running',
+        activation_state: 'active',
+        coordination: { registered_agents: ['writer'] },
+        host_thread_activity: {
+          schema_version: 'loopx_host_thread_activity_v0',
+          observed_at: '2026-12-08T10:45:03Z',
+          completeness: 'complete',
+          threads: [{
+            agent_id: 'writer',
+            host_surface: 'agy',
+            state: 'turn_open',
+            thread_id: 'opaque-external-secret',
+            last_event_at: '2026-12-08T10:44:59Z',
+          }],
+        },
+      }],
+    },
+  }).goals[0]!;
+
+  // Case 1: directReader auto-opens the sole Core session into history view -> external thread row stays visible on first screen.
+  const singleSession = { ...session, updated_at: '2026-12-08T10:00:00Z', transcript_revision: 'rev1' };
+  let mode: 'auto-open' | 'core-502' = 'auto-open';
+  ctx.mock.method(globalThis, 'fetch', async (url: string) => {
+    if (mode === 'core-502') {
+      return new Response('Bad Gateway', { status: 502 });
+    }
+    if (url.includes('/oar-status')) {
+      return Response.json({ ok: true, session_id: singleSession.session_id, goal_id: 'goal', managed_agent_id: 'writer', goal_instance_id: 'lifetime', observation: null });
+    }
+    if (url.includes('/api/chat/sessions/second')) {
+      return Response.json({
+        ...snapshot,
+        session: singleSession,
+        messages: [{ role: 'agent', text: 'Core managed answer', message_id: 'm1', turn_id: 't1' }],
+      });
+    }
+    return Response.json({ ...directory, sessions: [singleSession] });
+  });
+
+  let ui!: ReturnType<typeof create>;
+  try {
+    await act(async () => {
+      ui = create(React.createElement(OriginalConversations, {
+        goalId: 'goal',
+        agents: ['writer'],
+        hostTurns: parsed.hostTurns,
+        token: 'tok',
+        directReader: true,
+      }));
+      await flush();
+      await flush();
+      await flush();
+    });
+    const externalInHistory = ui.root.findAllByProps({ 'data-external-conversation': 'true' });
+    assert.equal(externalInHistory.length, 1, 'external thread stays visible on first screen even when directReader auto-opens Core history');
+    assert.equal(externalInHistory[0]!.type, 'div');
+    const historyRendered = JSON.stringify(ui.toJSON());
+    assert.ok(historyRendered.includes('Core managed answer'), 'auto-opened Core session history is rendered');
+    assert.ok(historyRendered.includes(tr('loopx.original.externalReadOnly')));
+    assert.ok(!historyRendered.includes('opaque-external-secret'), 'opaque thread_id stays redacted');
+
+    // Case 2: Core directory returns 502 -> both the read-only external thread row AND the real Core error remain visible.
+    mode = 'core-502';
+    await act(async () => {
+      ui.unmount();
+      ui = create(React.createElement(OriginalConversations, {
+        goalId: 'goal',
+        agents: ['writer'],
+        hostTurns: parsed.hostTurns,
+        token: 'tok',
+        directReader: true,
+      }));
+      await flush();
+      await flush();
+    });
+    const externalOn502 = ui.root.findAllByProps({ 'data-external-conversation': 'true' });
+    assert.equal(externalOn502.length, 1, 'external thread stays visible when Core directory returns 502');
+    const alerts = ui.root.findAllByProps({ role: 'alert' });
+    assert.equal(alerts.length, 1, 'real Core error remains visible alongside external thread');
+    const errorRendered = JSON.stringify(ui.toJSON());
+    assert.ok(errorRendered.includes(tr('loopx.original.error')));
+    assert.ok(errorRendered.includes(tr('loopx.original.externalReadOnly')));
+    assert.ok(!errorRendered.includes('opaque-external-secret'));
+  } finally {
+    await act(async () => ui?.unmount());
+  }
+});
