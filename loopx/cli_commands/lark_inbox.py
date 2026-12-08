@@ -52,6 +52,8 @@ _LAZY_HOST_EXPORTS = {
     "acknowledge_routed_lark_event_inbox": "loopx.extensions.lark.routed_inbox",
     "ingest_routed_lark_event_inbox": "loopx.extensions.lark.routed_inbox",
     "read_routed_material_review": "loopx.extensions.lark.routed_inbox",
+    "verify_material_review_page": "loopx.extensions.lark.routed_inbox",
+    "material_review_page": "loopx.extensions.lark.routed_inbox",
     "inspect_routed_lark_event_inbox": "loopx.extensions.lark.routed_inbox",
     "project_routed_lark_event_inbox_urgency": "loopx.extensions.lark.routed_inbox",
     "resolve_routed_lark_inbox_config": "loopx.extensions.lark.routed_inbox",
@@ -135,6 +137,8 @@ def register_lark_inbox_commands(
     drain.add_argument("--goal-id")
     drain.add_argument("--agent-id")
     drain.add_argument("--limit", type=int, default=20)
+    drain.add_argument("--expect-material-page", metavar="REF",
+                       help="Read only the material review page bound by the current quota decision.")
     lookup = sub.add_parser("material-read", help="Read the disposition of one captured message.")
     add_subcommand_format(lookup)
     lookup.add_argument("--project")
@@ -143,6 +147,13 @@ def register_lark_inbox_commands(
     lookup.add_argument("--agent-id")
     lookup.add_argument("--message-id", required=True)
     lookup.add_argument("--route-key", help="Limit the lookup to this collector route.")
+    verify = sub.add_parser("material-verify", help="Verify receipts and ACKs for the original JSON drain on stdin.")
+    add_subcommand_format(verify)
+    verify.add_argument("--project")
+    verify.add_argument("--config")
+    verify.add_argument("--goal-id")
+    verify.add_argument("--agent-id")
+    verify.add_argument("--expect-material-page", metavar="REF", required=True)
     ack = sub.add_parser(
         "ack",
         help="Acknowledge events only after their actionable feedback is written back.",
@@ -344,7 +355,7 @@ def _read_stdin_events() -> list[object]:
 
 
 def _required_extension_permissions(command: str) -> tuple[str, ...]:
-    if command in {"drain", "material-read"}:
+    if command in {"drain", "material-read", "material-verify"}:
         return (LARK_INBOX_READ_PERMISSION,)
     if command in {"ack", "material-review", "ingest"}:
         return (LARK_INBOX_WRITE_PERMISSION,)
@@ -579,6 +590,8 @@ def _render(payload: dict[str, object]) -> str:
                 lines.append(f"- {key}: `{value}`")
         lines.append(f"- error: {_safe_error_text(payload.get('error'))}")
         return "\n".join(lines) + "\n"
+    if payload.get("schema_version") == "lark_material_review_page_verification_v0":
+        return f"Material events with a receipt and ACK: {payload['settled_count']}/{payload['item_count']}\n"
     if payload.get("schema_version") == "lark_material_review_readback_v0":
         lines = ["# Lark material review", "", str(payload["status"])]
         receipt = payload.get("receipt")
@@ -646,6 +659,7 @@ def handle_lark_inbox_command(
             "ack",
             "material-review",
             "material-read",
+            "material-verify",
             "reply",
             "send",
             "processing",
@@ -653,6 +667,7 @@ def handle_lark_inbox_command(
             "ingest",
             "history-catch-up",
         }
+        expected = getattr(args, "expect_material_page", None)
         goal_runtime_root: str | None = None
         project: Path | None = None
         config_path: str | None = None
@@ -666,6 +681,8 @@ def handle_lark_inbox_command(
             if config_path is None:
                 if args.lark_inbox_command != "drain":
                     raise ValueError("goal does not configure a Lark event inbox")
+                if expected is not None:
+                    raise ValueError("material review page changed; read a fresh quota decision")
                 payload = _disabled_inbox_projection()
                 print_payload(payload, output_format(args), _render)
                 return 0
@@ -677,11 +694,14 @@ def handle_lark_inbox_command(
             ),
         )
         if args.lark_inbox_command == "drain":
-            payload = _host_export("inspect_routed_lark_event_inbox")(
-                project=project,
-                config_path=config_path,
-                limit=args.limit,
-            )
+            if expected is None:
+                payload = _host_export("inspect_routed_lark_event_inbox")(
+                    project=project, config_path=config_path, limit=args.limit,
+                )
+            else:
+                payload = _host_export("material_review_page")(
+                    project=project, config_path=config_path, limit=args.limit, expected=expected,
+                )
             if (
                 payload.get("enabled") is True
                 and payload.get("items")
@@ -697,6 +717,10 @@ def handle_lark_inbox_command(
                 )
                 if hint is not None:
                     payload["reward_memory_feedback_review"] = hint
+        elif args.lark_inbox_command == "material-verify":
+            payload = _host_export("verify_material_review_page")(
+                project=project, config_path=config_path, page=json.load(sys.stdin), expected=args.expect_material_page,
+            )
         elif args.lark_inbox_command == "material-read":
             payload = _host_export("read_routed_material_review")(
                 project=project, config_path=config_path, message_id=args.message_id, route_key=args.route_key,
