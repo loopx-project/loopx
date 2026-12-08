@@ -2592,28 +2592,9 @@
   background: var(--surface);
 }
 
-/* Quoted assistant snippet inside steward composer */
-.steward-quote-chip {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  margin: 8px 12px 0;
-  padding: 5px 8px 5px 10px;
-  border-left: 2px solid var(--border-strong);
-  border-radius: 0 7px 7px 0;
-  background: var(--surface-2);
-  color: var(--muted);
-  font-size: 12.5px;
-  line-height: 1.4;
-}
-
-.steward-quote-chip-text {
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+/* Keep composer/sent note numbering strictly >= 12px inside Steward views */
+.steward-chat .note-num {
+  font-size: 12px;
 }
 
 @media (max-width: 640px) {

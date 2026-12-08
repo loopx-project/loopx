@@ -1,13 +1,16 @@
 import React, { Fragment, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { t } from '../i18n';
 import { copyText } from '../clipboard';
-import { clockLabel } from '../timeline';
+import { clockLabel, splitNotes, splitUserQuote, withNotes } from '../timeline';
 import { buildEntityLinkIndex, type EntityLinkItem } from '../markdown-links';
 import { EntityMarkdown, type EntityTarget } from './EntityMarkdown';
 import { LoopCycleIcon } from './LoopCycleIcon';
+import type { DraftNote } from './Composer';
+import { MessageMore, PointMessageMenu, SelectMessage, useMessageGestures, type MessageAction } from './MessageActions';
+import { SentNotes } from './NoteMarks';
 import type { Api, StewardLedgerItem, StewardLedgerPhase, StewardLedgerSnapshot, StewardSessionFindHit, StewardSessionsFindResult, StewardSurfaceSnapshot } from '../api';
 import { mentionAt } from '../mentions';
-import { IconCheck, IconClose, IconCopy, IconQuote, IconSend, IconStop } from './icons';
+import { IconCheck, IconClose, IconCopy, IconQuote, IconRead, IconSend, IconStop } from './icons';
 import {
   EscalationReceiptBar,
   groupStewardMessages,
@@ -67,10 +70,12 @@ function StewardMessageActions({
   text,
   createdAt,
   onQuote,
+  moreActions,
 }: {
   text: string;
   createdAt: string | null;
   onQuote: (snippet: string) => void;
+  moreActions: MessageAction[];
 }) {
   const [copyState, setCopyState] = useState<'idle' | 'done' | 'failed'>('idle');
   useEffect(() => {
@@ -100,6 +105,7 @@ function StewardMessageActions({
       >
         <IconQuote size={15} />
       </button>
+      <MessageMore actions={moreActions} />
       {timeText && createdAt ? (
         <time className="message-time" dateTime={createdAt} title={new Date(createdAt).toLocaleString()}>
           {timeText}
@@ -136,6 +142,10 @@ export function StewardConversation({
   onOpenGoal,
   onOpenThread,
   onOpenGoalsOverview,
+  noteTargetKey,
+  note,
+  onNoteConsumed,
+  onNotesChange,
 }: {
   token: string | undefined;
   failure: LoopxStatusFailure | null;
@@ -157,6 +167,10 @@ export function StewardConversation({
   onOpenGoal?: (goalId: string) => void;
   onOpenThread?: (threadId: string) => void;
   onOpenGoalsOverview?: () => void;
+  noteTargetKey?: string;
+  note?: (DraftNote & { nonce: number }) | null;
+  onNoteConsumed?: (id: string) => void;
+  onNotesChange?: (notes: DraftNote[]) => void;
 }) {
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [messages, setMessages] = useState<ManagerMessage[] | null>(() => deferSessionOpen ? [] : null);
@@ -165,7 +179,15 @@ export function StewardConversation({
   const [switchingAgent, setSwitchingAgent] = useState<string | null>(null);
   const [turn, setTurn] = useState<ManagerTurn | null>(null);
   const [draft, setDraft] = useState('');
-  const [quotedReply, setQuotedReply] = useState<string | null>(null);
+  const [notes, setNotes] = useState<DraftNote[]>([]);
+  const notesRef = useRef<DraftNote[]>([]);
+  notesRef.current = notes;
+  const noteSeqRef = useRef(0);
+  const consumedNoteRef = useRef<number | null>(null);
+  const onNotesChangeRef = useRef(onNotesChange);
+  onNotesChangeRef.current = onNotesChange;
+  const [selectionSheetText, setSelectionSheetText] = useState<string | null>(null);
+  const [contextMenu, setContextMenu] = useState<{ text: string; x: number; y: number; nonce: number } | null>(null);
   const [mentionRange, setMentionRange] = useState<{ start: number; end: number; query: string } | null>(null);
   const [pickerOpen, setPickerOpen] = useState(false);
   const [pickerQuery, setPickerQuery] = useState('');
@@ -229,6 +251,45 @@ export function StewardConversation({
   const messagesRef = useRef<HTMLDivElement>(null);
   const composerSlotRef = useRef<HTMLDivElement>(null);
 
+  const updateNotes = React.useCallback((next: DraftNote[]) => {
+    notesRef.current = next;
+    setNotes(next);
+    onNotesChangeRef.current?.(next);
+  }, []);
+
+  const addLocalNote = React.useCallback((quote: string, comment = '') => {
+    const trimmedQuote = quote.trim();
+    if (!trimmedQuote) return;
+    unconfirmedPost.current = null;
+    const id = `steward-note-${Date.now()}-${++noteSeqRef.current}`;
+    updateNotes([...notesRef.current, { id, quote: trimmedQuote, comment }]);
+    textareaRef.current?.focus?.();
+  }, [updateNotes]);
+
+  const removeNote = React.useCallback((id: string) => {
+    unconfirmedPost.current = null;
+    updateNotes(notesRef.current.filter(item => item.id !== id));
+  }, [updateNotes]);
+
+  useEffect(() => () => onNotesChangeRef.current?.([]), []);
+
+  useEffect(() => {
+    if (!note || consumedNoteRef.current === note.nonce) return;
+    consumedNoteRef.current = note.nonce;
+    unconfirmedPost.current = null;
+    const incoming: DraftNote = {
+      id: note.id,
+      quote: note.quote,
+      comment: note.comment,
+      ...(note.file ? { file: note.file } : {}),
+      ...(note.source ? { source: note.source } : {}),
+      ...(note.reference ? { reference: note.reference } : {}),
+    };
+    updateNotes([...notesRef.current.filter(item => item.id !== incoming.id), incoming]);
+    onNoteConsumed?.(note.id);
+    textareaRef.current?.focus?.();
+  }, [note, onNoteConsumed, updateNotes]);
+
   turnRef.current = turn;
   /** Sets the live turn and its ref together, so code that runs before the next render sees it. */
   const showTurn = (next: ManagerTurn | null) => { turnRef.current = next; setTurn(next); };
@@ -263,7 +324,7 @@ export function StewardConversation({
       openedFor.current = null;
       setSessionId(null);
       selectedAgentRef.current = undefined;
-      setDraft(''); setQuotedReply(null); setError(null); setCapabilities(null);
+      setDraft(''); updateNotes([]); setSelectionSheetText(null); setContextMenu(null); setError(null); setCapabilities(null);
       setMessages(deferSessionOpen ? [] : null);
       showTurn(null);
     }
@@ -472,8 +533,8 @@ export function StewardConversation({
 
   const sendInSession = async (text: string) => {
     const trimmed = text.trim();
-    const quotePrefix = quotedReply ? `${quotedReply.split('\n').map(line => `> ${line}`).join('\n')}\n\n` : '';
-    const body = trimmed ? `${quotePrefix}${trimmed}` : '';
+    const pendingNotes = notesRef.current;
+    const body = pendingNotes.length > 0 ? withNotes(pendingNotes, trimmed) : trimmed;
     const active = turnRef.current;
     const activeBusy = active !== null && active.state !== 'idle';
     const id = sessionRef.current ?? sessionId;
@@ -497,7 +558,7 @@ export function StewardConversation({
     const startedAt = new Date().toISOString();
     showTurn({ turnId: clientTurnId, eventsPath: '', state: 'sending', startedAt, steps: [], answer: '', error: null });
     setDraft('');
-    setQuotedReply(null);
+    updateNotes([]);
     setMessages(current => [...(current ?? []), { id: localId, role: 'user', text: body, createdAt: startedAt, turnId: null }]);
     const postController = new AbortController();
     sendAbort.current = postController;
@@ -514,6 +575,7 @@ export function StewardConversation({
         // This message was not sent: it goes back to the draft for after that turn.
         setMessages(current => (current ?? []).filter(m => m.id !== localId));
         setDraft(trimmed);
+        updateNotes(pendingNotes);
         const turnId = cause.body.active_turn_id;
         const eventsPath = `/api/loopx/api/chat/sessions/${encodeURIComponent(id)}/turns/${encodeURIComponent(turnId)}/events`;
         showTurn({ turnId, eventsPath, state: 'streaming', startedAt, steps: [], answer: '', error: null });
@@ -530,6 +592,7 @@ export function StewardConversation({
       setError(message);
       setMessages(current => (current ?? []).filter(m => m.id !== localId));
       setDraft(trimmed);
+      updateNotes(pendingNotes);
     } finally {
       if (sendAbort.current === postController) sendAbort.current = null;
     }
@@ -538,7 +601,7 @@ export function StewardConversation({
   /** Goal-reader entry does not create a chat session until the person actually sends. */
   const send = async (text: string) => {
     const active = turnRef.current;
-    if (!text.trim() || failure || openingSession.current || (active && active.state !== 'idle')) return;
+    if ((!text.trim() && notesRef.current.length === 0) || failure || openingSession.current || (active && active.state !== 'idle')) return;
     if (sessionRef.current ?? sessionId) { await sendInSession(text); return; }
     if (!deferSessionOpen) return;
     const controller = new AbortController();
@@ -676,6 +739,34 @@ export function StewardConversation({
       onOpenGoal(target.id);
     }
   };
+  const messageActionsFor = (text: string): MessageAction[] => [
+    {
+      key: 'copy',
+      label: t('view.copyAnswer'),
+      icon: IconCopy,
+      run: async () => {
+        if (!(await copyText(text))) throw new Error(t('view.copyFailed'));
+      },
+    },
+    {
+      key: 'quote',
+      label: t('references.quote'),
+      icon: IconQuote,
+      run: () => addLocalNote(text),
+    },
+    {
+      key: 'select',
+      label: t('messageActions.select'),
+      icon: IconRead,
+      run: () => setSelectionSheetText(text),
+    },
+  ];
+  const gestures = useMessageGestures((element, x, y) => {
+    const key = element.dataset.messageKey;
+    const match = messages?.find(m => m.id === key);
+    if (!match || !match.text.trim()) return;
+    setContextMenu({ text: match.text, x, y, nonce: Date.now() });
+  });
   return <div className="steward-chat">
     {empty ? <div className="steward-greeting">
       <span className="steward-greeting-mark" aria-hidden="true">
@@ -688,7 +779,7 @@ export function StewardConversation({
         ))}
       </div>
     </div> : null}
-    <div className="steward-messages" ref={messagesRef} hidden={empty}>
+    <div className="steward-messages" ref={messagesRef} data-note-target={noteTargetKey} hidden={empty} {...gestures}>
       {groupedMessages === null ? <p className="steward-hint">{t('common.loading')}</p>
         : groupedMessages.map(entry => entry.kind === 'background_fold'
           ? (
@@ -710,9 +801,24 @@ export function StewardConversation({
             </details>
           )
           : entry.message.role === 'user'
-            ? <div key={entry.message.id} className="row user"><div className="bubble">{entry.message.text}</div></div>
+            ? (() => {
+                const noted = splitNotes(entry.message.text);
+                const { quote, body } = noted.notes.length > 0 ? { quote: null, body: noted.body } : splitUserQuote(noted.body);
+                return (
+                  <div key={entry.message.id} className="row user" data-message-key={entry.message.id}>
+                    {noted.notes.length > 0 ? <SentNotes notes={noted.notes} /> : null}
+                    {quote !== null ? <div className="bubble-quote" title={quote}>{quote}</div> : null}
+                    {body ? <div className="bubble">{body}</div> : null}
+                    {entry.message.text.trim() ? (
+                      <div className="user-message-actions">
+                        <MessageMore actions={messageActionsFor(entry.message.text)} />
+                      </div>
+                    ) : null}
+                  </div>
+                );
+              })()
             : <Fragment key={entry.message.id}>
-                <div className="row assistant">
+                <div className="row assistant" data-message-key={entry.message.id}>
                   <EntityMarkdown
                     text={entry.message.text}
                     entityIndex={entityIndex}
@@ -724,11 +830,8 @@ export function StewardConversation({
                 <StewardMessageActions
                   text={entry.message.text}
                   createdAt={entry.message.createdAt}
-                  onQuote={(snippet) => {
-                    const compact = snippet.trim().split('\n')[0]?.slice(0, 200) ?? snippet.trim().slice(0, 200);
-                    setQuotedReply(compact);
-                    textareaRef.current?.focus?.();
-                  }}
+                  onQuote={(snippet) => addLocalNote(snippet)}
+                  moreActions={messageActionsFor(entry.message.text)}
                 />
               </Fragment>)}
       {turn ? <>
@@ -888,17 +991,27 @@ export function StewardConversation({
               }}
             >
               <span className="composer-sheen" aria-hidden="true" />
-              {quotedReply ? (
-                <div className="steward-quote-chip">
-                  <span className="steward-quote-chip-text" title={quotedReply}>{quotedReply}</span>
-                  <button
-                    type="button"
-                    className="quote-remove"
-                    aria-label={t('common.close')}
-                    onClick={() => setQuotedReply(null)}
-                  >
-                    <IconClose size={13} />
-                  </button>
+              {notes.length > 0 ? (
+                <div className="notes" aria-label={t('composer.notes', notes.length)}>
+                  {notes.map((n, i) => (
+                    <div key={n.id} className="note-strip">
+                      <span className="note-num">{i + 1}</span>
+                      <span className="note-body">
+                        {n.file ? <span className="note-file" title={n.file}>{n.file}</span> : null}
+                        <span className="note-quote" title={n.quote}>{n.quote}</span>
+                        {n.comment ? <span className="note-comment">{n.comment}</span> : null}
+                      </span>
+                      <button
+                        type="button"
+                        className="quote-remove"
+                        aria-label={t('composer.removeNote', i + 1)}
+                        title={t('composer.removeNoteTitle')}
+                        onClick={() => removeNote(n.id)}
+                      >
+                        <IconClose size={13} />
+                      </button>
+                    </div>
+                  ))}
                 </div>
               ) : null}
               <textarea
@@ -972,13 +1085,21 @@ export function StewardConversation({
                 ) : null}
                 <div className="spacer" />
                 {stoppable ? <button type="button" className="send-btn stop" onClick={stop} disabled={turn?.state === 'stopping'} aria-label={t('composer.stop')} title={t('composer.stopTurn')}><IconStop size={16} /></button> : null}
-                {!stoppable ? <button type="submit" className="send-btn" disabled={busy || !draft.trim() || messages === null} aria-label={t('common.send')}><IconSend size={16} /></button> : null}
+                {!stoppable ? <button type="submit" className="send-btn" disabled={busy || (!draft.trim() && notes.length === 0) || messages === null} aria-label={t('common.send')}><IconSend size={16} /></button> : null}
               </div>
             </div>
           </div>
         </form>
       </div>
     </div>
+    {contextMenu ? <PointMessageMenu key={contextMenu.nonce} point={{ x: contextMenu.x, y: contextMenu.y }} actions={messageActionsFor(contextMenu.text)} /> : null}
+    {selectionSheetText !== null ? (
+      <SelectMessage
+        text={selectionSheetText}
+        onQuote={(picked) => addLocalNote(picked)}
+        onClose={() => setSelectionSheetText(null)}
+      />
+    ) : null}
   </div>;
 }
 

@@ -171,15 +171,15 @@ test('packaged Steward live details yield to terminal and reopened history', asy
         emit(response, 'turn.completed', { response: { message: 'Temporary streamed answer' } }); response.end();
         await page.locator('.steward-chat .row.assistant').getByText('Stored authoritative answer').waitFor();
         assert.equal(await page.locator('.steward-work-steps').count(), 0);
-        // Stored assistant message exposes ThreadView-style Copy / Quote / Timestamp actions.
+        // Stored assistant message exposes ThreadView-style Copy / Quote / More / Timestamp actions.
         const actionRow = page.locator('.steward-message-actions').last();
         await actionRow.waitFor();
-        assert.equal(await actionRow.locator('button').count(), 2);
+        assert.equal(await actionRow.locator('button').count(), 3);
         assert.equal(await actionRow.locator('time.message-time').count(), 1);
         await actionRow.locator('button').nth(1).click();
-        await page.locator('.steward-quote-chip').waitFor();
-        await page.locator('.steward-quote-chip .quote-remove').click();
-        assert.equal(await page.locator('.steward-quote-chip').count(), 0);
+        await page.locator('.steward-composer .notes .note-strip').waitFor();
+        await page.locator('.steward-composer .notes .quote-remove').click();
+        assert.equal(await page.locator('.steward-composer .notes').count(), 0);
         const dropped = await send('Observe an interrupted transport');
         emit(dropped, 'agent.phase', { label: 'Reading fixture', step });
         await page.locator('[data-steward-progress-bar="steps"]').click();
@@ -260,11 +260,40 @@ test('Slice 5: denoises 16 status lines and renders 24-step compact timeline on 
           await openUi(page, hub);
           await page.goto(hub.base + '/#/steward');
 
-          // Verify prior stored assistant message shows ThreadView-aligned action bar (Copy / Quote / Time).
+          // Verify prior stored assistant message shows ThreadView-aligned action bar (Copy / Quote / More / Time).
           const histActions = page.locator('.steward-message-actions').first();
           await histActions.waitFor({ timeout: 10000 });
-          assert.equal(await histActions.locator('button').count(), 2);
+          assert.equal(await histActions.locator('button').count(), 3);
           assert.equal(await histActions.locator('time.message-time').count(), 1);
+
+          // Verify real text selection inside .steward-messages opens SelectionMenu -> 注释 -> NoteMarks + composer .notes tray -> SentNotes.
+          await page.evaluate(() => {
+            const codeEl = document.querySelector('.steward-messages .row.assistant code');
+            if (!codeEl?.firstChild) throw new Error('missing inline code node');
+            const range = document.createRange();
+            range.selectNodeContents(codeEl.firstChild);
+            const sel = window.getSelection();
+            sel?.removeAllRanges();
+            sel?.addRange(range);
+            document.dispatchEvent(new Event('selectionchange'));
+          });
+          const noteActionBtn = page.locator('.selection-menu button', { hasText: '注释' });
+          await noteActionBtn.waitFor({ timeout: 5000 });
+          await noteActionBtn.click();
+          const commentInput = page.locator('.selection-menu .selection-comment');
+          await commentInput.waitFor({ timeout: 5000 });
+          await commentInput.fill('需要补充端到端验证结果');
+          await commentInput.press('Enter');
+          const composerNote = page.locator('.steward-composer .notes .note-strip');
+          await composerNote.waitFor({ timeout: 5000 });
+          assert.match(await composerNote.innerText(), /task_0669f0e2-df9/);
+          assert.match(await composerNote.innerText(), /需要补充端到端验证结果/);
+          await page.locator('.note-mark').first().waitFor({ timeout: 5000 });
+          assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'zero horizontal overflow with note active');
+          assert.deepEqual(await findSub12pxText(page), [], `zero < 12px UI text with note active on ${width}px ${theme}`);
+          if (shotDir) {
+            await page.screenshot({ path: join(shotDir, `after-${width}-${theme}-notes.png`) });
+          }
 
           const box = page.locator('.steward-composer textarea');
           const expected = sequence + 1;
@@ -274,6 +303,17 @@ test('Slice 5: denoises 16 status lines and renders 24-step compact timeline on 
           while (!streams.has(`turn-${expected}`) && Date.now() < deadline) await new Promise(r => setTimeout(r, 20));
           const stream = streams.get(`turn-${expected}`);
           assert.ok(stream, 'SSE stream opened');
+
+          // Sent message with note renders collapsible ThreadView SentNotes chip ("1 条注释") cleanly above the user bubble.
+          const sentChip = page.locator('.steward-messages .row.user .notes-chip').last();
+          await sentChip.waitFor({ timeout: 5000 });
+          assert.match(await sentChip.innerText(), /1 条注释/);
+          assert.equal(await page.locator('.steward-composer .notes').count(), 0, 'composer notes cleared after send');
+          await sentChip.click();
+          const sentNotesList = page.locator('.steward-messages .row.user .sent-notes').last();
+          await sentNotesList.waitFor({ timeout: 5000 });
+          assert.match(await sentNotesList.innerText(), /需要补充端到端验证结果/);
+          await sentChip.click();
 
           // 1) Status-only phase: protocol-ack noise filtered, only 1 concise borderless ThreadView line.
           for (const label of STATUS_SPAM_16.slice(0, 5)) {

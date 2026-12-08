@@ -973,6 +973,9 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   }, []);
   const onNotesChange = useCallback((notes: DraftNote[]) => onNotesChangeFor(composerDraftKey, notes), [composerDraftKey, onNotesChangeFor]);
   useEffect(() => () => onNotesChangeFor(composerDraftKey, []), [composerDraftKey, onNotesChangeFor]);
+  const stewardDraftKey = hostId ? `host:${hostId}:steward` : 'steward';
+  const onStewardNotesChange = useCallback((notes: DraftNote[]) => onNotesChangeFor(stewardDraftKey, notes), [stewardDraftKey, onNotesChangeFor]);
+  useEffect(() => () => onNotesChangeFor(stewardDraftKey, []), [stewardDraftKey, onNotesChangeFor]);
   // The passage a side chat was opened for, if one is open.
   const [sideAsk, setSideAsk] = useState<{ text: string; nonce: number; source?: Thread } | null>(null);
   // A message waiting for the user to confirm sending into a session the terminal also used.
@@ -4408,6 +4411,10 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
               entities={activeEntities}
               onOpenEntity={(target) => openEntityDetail(target, false)}
               onOpenGoalsOverview={() => openStewardBoard('ledger_monitors')}
+              noteTargetKey={stewardDraftKey}
+              note={noteSignal?.draftKey === stewardDraftKey ? noteSignal.note : null}
+              onNoteConsumed={consumeNote}
+              onNotesChange={onStewardNotesChange}
             />
           </div>
         ) : onActivity ? (

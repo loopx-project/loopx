@@ -3654,7 +3654,8 @@ a.pop-item {
    piles up under our own menu. The callout is turned off wherever text can be picked; selection
    itself — handles, highlighting — is untouched, and our menu still follows it. */
 .thread,
-.thread * {
+.thread *,
+.steward-messages * {
   -webkit-touch-callout: none;
 }
 
