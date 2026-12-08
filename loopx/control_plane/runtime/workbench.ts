@@ -804,10 +804,9 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     console.log(JSON.stringify(result));
     process.exitCode = result.ok ? 0 : 1;
   } catch (error) {
-    const code = error instanceof WorkbenchError ? error.code : undefined;
     console.log(JSON.stringify(
-      code
-        ? { ok: false, error_code: code, error: error.message }
+      error instanceof WorkbenchError
+        ? { ok: false, error_code: error.code, error: error.message }
         : { ok: false, error: (error as Error).message },
     ));
     process.exitCode = 1;

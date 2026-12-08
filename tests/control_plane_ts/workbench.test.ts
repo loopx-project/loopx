@@ -737,8 +737,9 @@ test('missing or unbuilt Workbench emits typed error_code over CLI JSON', t => {
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const entry = fileURLToPath(new URL('../../loopx/control_plane/runtime/workbench.ts', import.meta.url));
   const runCli = (request: Record<string, unknown>) => {
-    const env = { ...process.env, HOME: join(root, 'empty-home') };
+    const env: NodeJS.ProcessEnv = { ...process.env, HOME: join(root, 'empty-home') };
     delete env.LOOPX_WORKBENCH_DIR;
+    delete env.LOOPX_WORKBENCH_BUNDLED_DIR;
     delete env.LOOPX_WORKBENCH_HOME;
     delete env.LOOCHAT_HOME;
     const child = spawnSync(
