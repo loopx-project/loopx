@@ -28,7 +28,6 @@ from ..scheduler.execution_context import SchedulerExecutionContextResolution
 from ..agents.agent_scope_frontier import AgentScopeFrontierAction
 from ..todos.todo_semantics import todo_item_task_class
 from ..work_items.interaction_contract import (
-    _scoped_cli_args,
     _build_interaction_contract_projection,
 )
 from .error_codes import (
@@ -39,8 +38,13 @@ from .accounting_admission import quota_accounting_admission
 from .effect_program import (
     ReceiptBoundReplayPhase,
     SettlementStepKind,
-    build_turn_scoped_cli_settlement_plan,
     settlement_step_command,
+)
+
+from .settlement import (
+    QuotaSettlementReadback,
+    build_receipt_bound_cli_settlement_plan,
+    receipt_bound_execution_preparation,
 )
 
 UNSETTLED_HOST_TURN_RECOVERY_SCHEMA_VERSION = "unsettled_host_turn_recovery_v0"
@@ -491,10 +495,8 @@ def apply_receipt_bound_wait_recovery(
     available_capabilities: list[str] | None,
     scheduler_execution_context: Mapping[str, Any] | SchedulerExecutionContextResolution | None,
     monitor_phase: str | None = None,
-    settlement_progress: dict[str, Any] | None = None,
+    readback: QuotaSettlementReadback | None = None,
     replay_phase: ReceiptBoundReplayPhase | None = None,
-    heartbeat_receipt: Mapping[str, Any] | None = None,
-    prepared_lease: Mapping[str, Any] | None = None,
 ) -> bool:
     """Read full provider facts only when a replay lost its executable binding."""
     from ..todos.list_readback import list_goal_todos
@@ -516,6 +518,8 @@ def apply_receipt_bound_wait_recovery(
             raise ValueError("The original receipt-bound Todo cannot be read; recover its lifecycle before settling this Turn")
         source_items = [*source_items, bound]
     items = compact_settlement_wait_todos(source_items, todo_id=todo_id)
+    settlement_progress = readback.progress if readback else None
+    heartbeat_receipt = readback.heartbeat_receipt if readback else None
     verdict = effect_runtime_result("quota.settlement.read", {
         "schema_version": "loopx_quota_receipt_bound_wait_request_v0",
         "todos": items, "todo_id": todo_id, "agent_id": agent_id, "goal_id": goal_id,
@@ -536,17 +540,10 @@ def apply_receipt_bound_wait_recovery(
 
     clear_quota_action_projections(payload)
     recovery_lease_proof = None
-    if prepared_lease and verdict["recovery"].get("repair") == "blocked_writeback":
-        from .execution_preparation import (
-            prepared_task_lease_proof,
-            project_selected_todo_execution_preparation,
-        )
-
-        preparation = project_selected_todo_execution_preparation(
-            runtime_root=runtime_root, goal_id=goal_id, selected_todo={"todo_id": todo_id},
-            agent_id=agent_id, registry_path=registry_path,
-        )
-        recovery_lease_proof = prepared_task_lease_proof(preparation, prepared_lease)
+    if readback is not None and verdict["recovery"].get("repair") == "blocked_writeback":
+        preparation = receipt_bound_execution_preparation(readback, runtime_root=runtime_root)
+        if preparation is not None:
+            recovery_lease_proof = preparation["lease_proof"]
     _apply_recovery_projection(payload, verdict=verdict, registry_path=registry_path, runtime_root=runtime_root,
         current_turn_instance_id=turn_instance_id, available_capabilities=available_capabilities,
         scheduler_execution_context=scheduler_execution_context, recovery_lease_proof=recovery_lease_proof)
@@ -564,19 +561,13 @@ def apply_receipt_bound_wait_recovery(
                        spend_after_validation=False, spend_allowed_now=False,
                        spend_policy="The original debit is committed. Only its checkpoint supplement is owed.")
             return True
-        plan = build_turn_scoped_cli_settlement_plan(
-            goal_id=goal_id, agent_id=agent_id, todo_id=todo_id,
-            turn_instance_id=turn_instance_id,
+        assert readback is not None
+        plan = build_receipt_bound_cli_settlement_plan(
+            readback, runtime_root=runtime_root,
             command_prefix=render_cli_command_prefix(
                 registry_path=str(registry_path), runtime_root=str(runtime_root),
             ),
-            scoped_cli_args=_scoped_cli_args(
-                {"agent_id": agent_id}, available_capabilities=available_capabilities,
-            ),
-            lifecycle_actor_args="",
-            quota_spend_source=settlement_progress["quota_spend_source"],
-            goal_ref=payload.get("goal_ref"),
-            composed_settlement=True,
+            available_capabilities=available_capabilities, goal_ref=payload.get("goal_ref"),
         ).as_dict()
         cli = payload["interaction_contract"]["cli_channel"]
         cli.update({

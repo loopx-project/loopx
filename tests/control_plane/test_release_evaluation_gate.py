@@ -1478,3 +1478,40 @@ def test_held_out_verify_tree_attestation_and_b_cap_enforcement(tmp_path: Path) 
         "held_out_verify_tree_attestation_v0",
     ):
         assert token in horizon_md
+
+
+@pytest.mark.parametrize("field", ("manifest_sha256", "attestation_sha256"))
+def test_held_out_verify_tree_attestation_enforces_canonical_bare_sha256(
+    field: str,
+) -> None:
+    candidate_commit = "a" * 40
+    mixed_lower = "0123456789abcdef" * 4
+
+    valid = _valid_held_out_attestation(candidate_core_sha=candidate_commit)
+    valid[field] = mixed_lower
+    qualified, issues = validate_held_out_verify_tree_attestation(
+        valid, expected_commit=candidate_commit
+    )
+    assert qualified is True
+    assert issues == []
+
+    invalid_values: tuple[object, ...] = (
+        mixed_lower.upper(),
+        f"sha256:{mixed_lower}",
+        f" {mixed_lower} ",
+        f"{mixed_lower}\n",
+        mixed_lower[:-1],
+        f"{mixed_lower}0",
+        "g" * 64,
+        "",
+        None,
+        123456,
+    )
+    for invalid in invalid_values:
+        bad = _valid_held_out_attestation(candidate_core_sha=candidate_commit)
+        bad[field] = invalid
+        ok, bad_issues = validate_held_out_verify_tree_attestation(
+            bad, expected_commit=candidate_commit
+        )
+        assert ok is False, f"expected {field}={invalid!r} to be rejected"
+        assert f"held_out_verify_tree_attestation_invalid_{field}" in bad_issues

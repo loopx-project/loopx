@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import shlex
+import stat
 from collections.abc import Iterator, Mapping
 from contextlib import ExitStack, nullcontext, contextmanager
 from pathlib import Path
@@ -33,6 +35,18 @@ from ..work_items.recommendation_source_io import load_recommendation_source_goa
 
 if TYPE_CHECKING:
     from .settlement import QuotaSettlementReadback
+
+
+def native_preparation_workspace(path: Path) -> dict[str, str | int]:
+    info = path.stat()
+    if not path.is_absolute() or path.resolve(strict=True) != path or not stat.S_ISDIR(info.st_mode):
+        raise ValueError("Native execution preparation requires a physical workspace")
+    return {"path": str(path), "device": info.st_dev, "inode": info.st_ino}
+
+
+def native_workspace_digest(workspace: Mapping[str, str | int]) -> str:
+    """Keep raw local directory names out of the durable admission receipt."""
+    return hashlib.sha256(json.dumps(workspace, sort_keys=True).encode("ascii")).hexdigest()
 
 
 def _unavailable_facts(*, goal_id: str, todo_id: str, agent_id: str) -> dict[str, Any]:
@@ -359,15 +373,43 @@ def active_task_lease_matches_prepared_receipt(
     agent_id: str,
     prepared_lease: Mapping[str, Any] | None,
     allow_same_generation_lease_renewal: bool = True,
+    workspace_path: Path | None = None,
 ) -> bool:
     """Check that the admitted generation still grants live execution."""
-    snapshot = _read_execution_snapshot(runtime_root, goal_id, todo_id) if prepared_lease else None
-    if snapshot is None or snapshot.get("handoff_mode") != "hard_lease":
-        return False
-    current = _project_execution_facts(_execution_facts(snapshot, goal_id, todo_id, agent_id))
-    return prepared_task_lease_proof(
-        current, prepared_lease, allow_same_generation_lease_renewal=allow_same_generation_lease_renewal,
+    return matching_active_task_lease_preparation(
+        runtime_root=runtime_root, goal_id=goal_id, todo_id=todo_id,
+        agent_id=agent_id, prepared_lease=prepared_lease,
+        allow_same_generation_lease_renewal=allow_same_generation_lease_renewal,
+        workspace_path=workspace_path,
     ) is not None
+
+
+def matching_active_task_lease_preparation(
+    *,
+    runtime_root: Path,
+    goal_id: str,
+    todo_id: str,
+    agent_id: str,
+    prepared_lease: Mapping[str, Any] | None,
+    allow_same_generation_lease_renewal: bool = True,
+    workspace_path: Path | None = None,
+) -> dict[str, Any] | None:
+    """Recover the original generation, checking its canonical worktree if supplied."""
+    snapshot = (_read_execution_snapshot(runtime_root, goal_id, todo_id, workspace_path=workspace_path)
+                if prepared_lease else None)
+    if snapshot is None or snapshot.get("handoff_mode") != "hard_lease":
+        return None
+    current = _project_execution_facts(_execution_facts(snapshot, goal_id, todo_id, agent_id))
+    return (
+        current
+        if prepared_task_lease_proof(
+            current,
+            prepared_lease,
+            allow_same_generation_lease_renewal=allow_same_generation_lease_renewal,
+        )
+        is not None
+        else None
+    )
 
 
 def prepared_task_lease_proof(
@@ -522,6 +564,11 @@ def _hard_lease_execution_bound(
         _clamp_admitted_lease_version(observed, prepared_lease=prepared_lease)
         if prepared_lease == observed:
             return True
+    if snapshot["todo"].get("status") == "done" and prepared_lease is None:
+        # Admitted with claim_required, so there is no prepared generation to
+        # compare. The completed-Todo check below requires this Turn's own
+        # completion receipt, which needed the Todo's lease to be written.
+        return True
     if not todo_open and _recovery_lease_bound(
         prepared_lease=prepared_lease,
         requested_proof=requested_proof,

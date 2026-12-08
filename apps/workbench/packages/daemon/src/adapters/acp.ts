@@ -605,11 +605,21 @@ export class AcpSession implements AgentSession {
     try {
       const answer = await hooks.requestInput({ id: params.toolCallId, title: params.message || '需要你的意见', questions });
       if ('cancelled' in answer) return { action: 'cancel' };
-      const content = Object.fromEntries(questions.filter(q => answer.answers[q.id]?.length).map(q => {
-        const a = answer.answers[q.id];
+      const content: Record<string, unknown> = {};
+      for (const q of questions) {
+        let values = answer.answers[q.id] ?? [];
+        if (q.customFieldId) {
+          const custom = [...new Set([
+            ...(answer.answers[q.customFieldId] ?? []),
+            ...values.filter(v => !q.options.some(o => o.value === v)),
+          ])];
+          values = values.filter(v => q.options.some(o => o.value === v));
+          if (custom.length) content[q.customFieldId] = custom.join('\n');
+        }
+        if (!values.length) continue;
         const type = params.requestedSchema.properties[q.id].type;
-        return [q.id, type === 'array' ? a : type === 'boolean' ? a[0] === 'true' : a[0]];
-      }));
+        content[q.id] = type === 'array' ? values : type === 'boolean' ? values[0] === 'true' : values[0];
+      }
       return { action: 'accept', content };
     } finally {
       if (background && background === this.background) {

@@ -12,6 +12,7 @@ import zipimport
 
 import pytest
 
+from loopx import file_lock
 from loopx.cli_commands.support_control_update_progress import UpdateProgress
 from loopx.cli_commands import update_operation as operations
 from loopx.self_update import build_update_plan, _source_config, _installer_env_for_source
@@ -93,10 +94,17 @@ def test_active_worker_is_reattached_and_status_never_starts_an_install(tmp_path
     operations.atomic_json(root / f"{operations.installation_key()}.active.json", {"operation_id": operation_id})
     operations.atomic_json(folder / "status.json", {"operation_id": operation_id,
         "status": "running", "pid": os.getpid(), "updated_at": time.time()})
+
+    # Keep the real update lock while supplying a fixture machine identity.
+    # macOS normally discovers it through ioreg, which also spawns a process.
+    monkeypatch.setattr(file_lock, "lock_holder_machine_id", lambda: "a" * 24)
+
     def no_spawn(*_args, **_kwargs):
         raise AssertionError("A second installation must not start")
+
     monkeypatch.setattr(subprocess, "Popen", no_spawn)
-    result = operations.start_or_observe(argparse.Namespace(), tmp_path / "registry.json")
+    args = argparse.Namespace(command="update", runtime_root=None, timeout_seconds=30)
+    result = operations.start_or_observe(args, tmp_path / "registry.json")
     assert result["operation_id"] == operation_id and result["reattached"] is True
     assert operations.read_operation()["status"] == "running"
     operations.atomic_json(folder / "result.json", {"ok": False, "error": "activation failed"})

@@ -89,9 +89,8 @@ class ApplyWaitRecoveryFn(Protocol):
         | SchedulerExecutionContextResolution
         | None,
         monitor_phase: str | None = None,
-        settlement_progress: dict[str, object] | None = None,
+        readback: QuotaSettlementReadback | None = None,
         replay_phase: ReceiptBoundReplayPhase | None = None,
-        heartbeat_receipt: Mapping[str, object] | None = None,
     ) -> bool: ...
 
 

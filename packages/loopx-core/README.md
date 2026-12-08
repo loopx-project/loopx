@@ -147,17 +147,31 @@ command on explicit use. Removing it preserves review settings and checkpoints.
 
 Install `loopx-core[standard]` to select Agent Turn Recall, Pull Request Review
 and Issue Fix together. Build the three companion wheels into the same
-directory as the Core wheel, using the same checkout. Set `LOOPX_CORE_PYTHON`
-to the interpreter of a new environment or the matching Core environment.
+directory as the Core wheel, using the same checkout. Set `LOOPX_CORE_WHEEL`
+to the absolute path of the Core wheel you built. Run the preparation commands
+with pip on a networked machine that matches the offline target platform and
+Python version.
 
 ```sh
+wheelhouse=$(dirname "$LOOPX_CORE_WHEEL")
 for capability in agent-turn-recall pull-request-review issue-fix; do
   distribution="loopx-capability-$capability"
   python packages/loopx-core/prepare.py --distribution "$distribution" --output "/tmp/$distribution-source"
-  uv build --wheel "/tmp/$distribution-source" --out-dir /tmp/loopx-core-dist
+  uv build --wheel "/tmp/$distribution-source" --out-dir "$wheelhouse"
 done
-uv pip install --no-index --find-links /tmp/loopx-core-dist \
-  --reinstall-package loopx-core --python "$LOOPX_CORE_PYTHON" 'loopx-core[standard]'
+python -m pip download --only-binary=:all: --find-links "$wheelhouse" \
+  --dest "$wheelhouse" "${LOOPX_CORE_WHEEL}[standard]"
+```
+
+Copy the wheel directory to the offline machine. Set `LOOPX_CORE_WHEEL` to the
+copied Core wheel's absolute path and `LOOPX_CORE_PYTHON` to the interpreter of
+a new environment or the matching Core environment.
+
+```sh
+wheelhouse=$(dirname "$LOOPX_CORE_WHEEL")
+uv pip install --offline --no-index --find-links "$wheelhouse" \
+  --reinstall-package loopx-core --python "$LOOPX_CORE_PYTHON" \
+  "${LOOPX_CORE_WHEEL}[standard]"
 "$LOOPX_CORE_PYTHON" -I -m loopx.entrypoint capability list --format json
 ```
 
@@ -190,7 +204,10 @@ new default, migration, automatic upgrade, PyPI publication or platform release.
 Use `loopx update check` and `loopx update plan` to read the active Python
 installation owner. To try a newer split release, install its matching package
 set in a separate environment and run `loopx doctor --installation-only --deep`
-from that environment before switching the executable.
+from that environment before switching the executable. Doctor checks every
+companion pinned by the installed split `loopx` metapackage. It reports missing
+pins and the matching versions to install. Standalone Core checks companions
+when they are installed.
 
 This is the first independently installable core-artifact slice of R1/M3 in the
 [small-kernel RFC](../../docs/architecture/rfcs/monorepo-distribution-split-v0.md).

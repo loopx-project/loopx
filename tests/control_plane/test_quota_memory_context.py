@@ -24,7 +24,8 @@ from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runti
 from tests.control_plane.codex_checkpoint_fixture import read_cli_policy_payload
 from tests.control_plane.reward_memory_host_fixture import enable_live_memory
 from tests.control_plane.test_quota_settlement_cli import (
-    AGENT_ID, GOAL_ID, _initialize_fixture_authority, _write_fixture,
+    AGENT_ID, ALTERNATIVE_TODO_ID, GOAL_ID, _configure_selectable_alternative,
+    _initialize_fixture_authority, _write_fixture,
 )
 
 
@@ -36,12 +37,17 @@ def run_cli(args: list[str]) -> dict:
     return read_cli_policy_payload(output.getvalue(), returncode=code)
 
 
-def quota_fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str):
+def quota_fixture(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+    *, selectable_alternative: bool = False,
+):
     isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_fixture(tmp_path)
     state = project / f".codex/goals/{GOAL_ID}/ACTIVE_GOAL_STATE.md"
     state.write_text(state.read_text().replace(
         "action_kind=validate", "action_kind=validate continuation_policy=same_agent_non_delivery"))
+    if selectable_alternative:
+        _configure_selectable_alternative(project)
     _initialize_fixture_authority(project, runtime, provider=provider)
     monkeypatch.chdir(project)
     return registry, ["--registry", str(registry), "--runtime-root", str(runtime), "--format", "json"]
@@ -92,6 +98,50 @@ def test_real_app_guard_delivers_scoped_memory_once(
     )
     repeated = run_cli(args)
     assert repeated["ok"] and memory.calls == 1
+    assert not repeated.get("reward_memory_recall", {}).get("external_writes_performed")
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("context_delivery", ["off", "auto"])
+def test_real_app_guard_recalls_for_explicit_selection_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, context_delivery: str,
+) -> None:
+    registry, route = quota_fixture(tmp_path, monkeypatch, provider, selectable_alternative=True)
+    enable_live_memory(registry, recall=True, ingest=True)
+    _, config = resolve_reward_memory_experiment(
+        registry_path=registry, goal_id=GOAL_ID, agent_id=AGENT_ID)
+    memory = RecallProvider(active_record(config, expires_at="2099-01-01T00:00:00+00:00"))
+    monkeypatch.setattr(
+        "loopx.capabilities.agent_turn_recall.run_configured_agent_turn_recall_fail_open",
+        lambda **kwargs: run_configured_agent_turn_recall_fail_open(**kwargs, provider=memory),
+    )
+    args = route + [
+        "quota", "should-run", "--goal-id", GOAL_ID, "--agent-id", AGENT_ID,
+        "--codex-app", "--turn-instance-id", "memory-selection", "--context-delivery", context_delivery,
+    ]
+    if context_delivery == "auto":
+        capture_root = tmp_path / "native-captures"
+        capture_root.mkdir(mode=0o700)
+        args.extend(["--decision-output-root", str(capture_root), "--codex-context-root", str(capture_root)])
+    initial = run_cli(args)
+    assert initial["interaction_contract"]["agent_channel"]["selection_required"] is True
+    assert "reward_memory_recall" not in initial
+    assert memory.calls == 0
+
+    selection = [*args, "--todo-id", ALTERNATIVE_TODO_ID]
+    choice = run_cli(selection)
+    assert choice["heartbeat_receipt"]["status"] == "upgraded"
+    assert choice["interaction_contract"]["agent_channel"]["delivery_allowed"] is True
+    identity = choice["heartbeat_receipt"]["settlement_identity"]
+    assert identity["todo_id"] == ALTERNATIVE_TODO_ID
+    recall = project_turn_context(choice)["reward_memory_recall"]
+    assert recall["context"]["situation"]["selected_todo"]["todo_id"] == ALTERNATIVE_TODO_ID
+    assert recall["context"]["guidance"]
+    assert memory.calls == 1
+
+    repeated = run_cli(selection)
+    assert repeated["heartbeat_receipt"]["settlement_identity"] == identity
+    assert memory.calls == 1
     assert not repeated.get("reward_memory_recall", {}).get("external_writes_performed")
 
 

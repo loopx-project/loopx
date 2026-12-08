@@ -1103,6 +1103,8 @@ def test_selected_parser_and_diagnostic_parity_with_full_cli(tmp_path: Path) -> 
         ["version", "--format", "yaml"],
         ["--for", "json", "version"],
         ["--cli-bin", "", "version"],
+        ["--format", "unknown", "lark-inbox", "drain"],
+        ["--cli-bin", "", "lark-inbox", "drain"],
         ["registry", "--format", "json"],
         ["registry", "--unknown"],
         ["registry-boundary", "--require-not-tr"],
@@ -1460,3 +1462,43 @@ def test_prequota_real_authority_observation_and_zero_quota(
     replay = json.loads(capsys.readouterr().out)
     assert replay["continue_to_quota"] is True and replay["quota_spend_required"] is False
     assert len(calls) == (0 if observation == "off" else 1)
+
+
+def test_cli_runtime_version_skips_effect_runtime() -> None:
+    result = run_cli_main(
+        "loopx.cli_runtime", ["version", "--format", "json"],
+        forbidden_modules=("loopx.cli", "loopx.control_plane.effect_runtime"),
+        environment={"LOOPX_USAGE_PING": "0"},
+    )
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout)["schema_version"] == "loopx_version_v0"
+
+
+@pytest.mark.parametrize("ready", [False, True], ids=["incomplete", "complete"])
+def test_split_cli_uses_the_same_gate_for_discovery_and_dispatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], ready: bool,
+) -> None:
+    from loopx import cli_runtime, python_install_owner
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("LOOPX_USAGE_PING", "0")
+    monkeypatch.setattr(cli_runtime, "_standalone_core", lambda: True)
+    monkeypatch.setattr(python_install_owner, "split_cli_compatibility_ready", lambda: ready)
+
+    assert cli_runtime.main(["--help"]) == 0
+    assert ("loopx preset list" in capsys.readouterr().out) is ready
+
+    assert cli_runtime.main(["commands", "--format", "json"]) == 0
+    reference = json.loads(capsys.readouterr().out)
+    paths = {entry["command"] for group in reference["groups"] for entry in group["commands"]}
+    assert ("loopx preset list" in paths) is ready
+
+    arguments = ["preset", "list", "--format", "json"]
+    if ready:
+        assert cli_runtime.main(arguments) == 0
+        assert json.loads(capsys.readouterr().out)["presets"]
+    else:
+        with pytest.raises(SystemExit) as refused:
+            cli_runtime.main(arguments)
+        assert refused.value.code == 2
+        assert "unavailable in the standalone core" in capsys.readouterr().err

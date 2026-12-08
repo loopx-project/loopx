@@ -143,7 +143,8 @@ def _shared_complete_host_request(_shared_complete_host_request_seed):
     return deepcopy(legacy), deepcopy(contract)
 
 
-def test_staged_turn_capture_binds_exact_bytes_before_publication(_shared_complete_host_request, tmp_path):
+@pytest.mark.parametrize("host", ["generic-cli", "codex-app-server"])
+def test_staged_turn_capture_binds_exact_bytes_before_publication(_shared_complete_host_request, tmp_path, host):
     from loopx.control_plane.turn_driver.decision_capture import private_capture_supported
     from loopx.control_plane.turn_driver.driver import build_loopx_turn_plan
 
@@ -151,13 +152,20 @@ def test_staged_turn_capture_binds_exact_bytes_before_publication(_shared_comple
         pytest.skip("private byte-bound readers are unavailable")
     _, original = _shared_complete_host_request
     plan = build_loopx_turn_plan(original,
-        host="generic-cli", execution_mode="isolated-headless", turn_instance_id="staged-byte-digest")
+        host=host, execution_mode="isolated-headless", turn_instance_id="staged-byte-digest")
     staged = stage_turn_decision_capture(plan, journal_path=tmp_path / "verified.json",
         decision=original, existing_journal=False)
     digest = staged.plan["detail_ref"]["captured_decision"]["sha256"]
     assert not staged.path.exists()
     assert staged.publish() == staged.plan
     assert hashlib.sha256(staged.path.read_bytes()).hexdigest() == digest
+
+    historical = json.loads(json.dumps(staged.plan))
+    historical["detail_ref"]["captured_decision"].pop("sha256")
+    restored = stage_turn_decision_capture(
+        historical, journal_path=tmp_path / "verified.json", decision=None, existing_journal=True,
+    )
+    assert "sha256" not in restored.plan["detail_ref"]["captured_decision"]
 
     changed = stage_turn_decision_capture(plan, journal_path=tmp_path / "changed.json",
         decision=original, existing_journal=False)
@@ -1998,11 +2006,13 @@ def test_complete_codex_launch_shares_input_check_only_within_attempt(
     normalizer = codex_cli.normalize_codex_result
     expected_source = request["work_contract"]
 
-    def normalize_after_provider(request, result):
+    def normalize_after_provider(request, result, *, native_session_id=None):
         nonlocal phase
         assert phase == "prepare"
+        if not operation_tools:
+            assert isinstance(native_session_id, str) and native_session_id
         phase = "result"
-        return normalizer(request, result)
+        return normalizer(request, result, native_session_id=native_session_id)
 
     def observe(method, arguments, **kwargs):
         if arguments.get("operation") in {"host_context", "host_dispatch_context", "validate_complete"}:

@@ -120,7 +120,9 @@ export function prReviewConfiguration(request: JsonObject): JsonObject {
     agent_id: agent ?? null};
 }
 
-/** Reverse the complete forward actionable queue, never its eligibility or depth. */
+/** Reverse the complete forward actionable queue, never its eligibility or depth.
+ * When multiple repositories are configured, declared repository order defines
+ * strict priority tiers and direction applies independently within each tier. */
 export function orderPrReviewQueue(request: JsonObject): JsonObject {
   const order = prReviewOrder(request.review_order);
   if (!Array.isArray(request.items)) return fail("PR review items must be a complete array");
@@ -128,9 +130,30 @@ export function orderPrReviewQueue(request: JsonObject): JsonObject {
   for (const [index, item] of items.entries()) {
     if (item.index !== index) fail("PR review indices must cover the complete queue in order");
     if (item.review_action_kind !== null && typeof item.review_action_kind !== "string") fail("PR review action kind must be a string or null");
+    if (item.repository !== undefined && item.repository !== null && typeof item.repository !== "string") fail("PR review item repository must be a string or null");
   }
-  if (order === "forward") return {indices: items.map(item => item.index)};
-  const actionable = items.filter(item => Boolean(item.review_action_kind)).reverse();
-  const inactive = items.filter(item => !item.review_action_kind);
-  return {indices: [...actionable, ...inactive].map(item => item.index)};
+  const configuredRepositories = request.repositories == null ? [] : repositories(request.repositories);
+  if (configuredRepositories.length <= 1) {
+    if (order === "forward") return {indices: items.map(item => item.index)};
+    const actionable = items.filter(item => Boolean(item.review_action_kind)).reverse();
+    const inactive = items.filter(item => !item.review_action_kind);
+    return {indices: [...actionable, ...inactive].map(item => item.index)};
+  }
+  const tierByRepo = new Map(configuredRepositories.map((slug, tier) => [slug, tier]));
+  const fallbackTier = configuredRepositories.length;
+  const tiers: JsonObject[][] = Array.from({length: fallbackTier + 1}, () => []);
+  for (const item of items) {
+    const repo = typeof item.repository === "string" ? item.repository.trim().toLowerCase() : "";
+    const tier = tierByRepo.get(repo) ?? fallbackTier;
+    tiers[tier]!.push(item);
+  }
+  const orderedActionable: JsonObject[] = [];
+  const orderedInactive: JsonObject[] = [];
+  for (const tierItems of tiers) {
+    const actionable = tierItems.filter(item => Boolean(item.review_action_kind));
+    if (order === "reverse") actionable.reverse();
+    orderedActionable.push(...actionable);
+    orderedInactive.push(...tierItems.filter(item => !item.review_action_kind));
+  }
+  return {indices: [...orderedActionable, ...orderedInactive].map(item => item.index)};
 }

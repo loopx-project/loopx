@@ -2,7 +2,8 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, isAbsolute, resolve } from 'node:path';
-import type { AgentAdapter } from './adapters/types.js';
+import type { AgentAdapter, UserQuestion } from './adapters/types.js';
+import { mergeQuestionCompanions } from './adapters/questions.js';
 import type { LoopxPermission } from './adapters/loopx/binding.js';
 import type {
   LoopxService,
@@ -32,6 +33,7 @@ import {
 } from './dispatch-presets.js';
 import {
   MainConversationWakeRelay,
+  STARTUP_RECONCILED_FINGERPRINT_PREFIX,
   type MainWakeSignal,
   type SupervisionWakePolicy,
 } from './steward-main-wake.js';
@@ -242,13 +244,55 @@ export interface StewardAgentInterruptResult {
   dequeuedTaskId: string | null;
 }
 
+export const DEFAULT_PLAN_FAILURE_STOP_LOSS_THRESHOLD = 2;
+
+export interface PlanStopLossDecision {
+  tripped: boolean;
+  failedCount: number;
+  threshold: number;
+  queuedSiblingIds: string[];
+}
+
+/**
+ * Pure cascading plan-failure stop-loss decision (`SYS-8` / `J10`):
+ * when a single dispatch plan accumulates `>= threshold` terminal failures,
+ * remaining `queued_workspace` sibling tasks in that plan are halted rather than
+ * launched into a broken plan.
+ */
+export function evaluatePlanStopLoss(
+  planTasks: readonly Pick<StewardTaskRecord, 'id' | 'status'>[],
+  threshold = DEFAULT_PLAN_FAILURE_STOP_LOSS_THRESHOLD,
+): PlanStopLossDecision {
+  const safeThreshold = Math.max(1, Math.trunc(threshold));
+  let failedCount = 0;
+  const queuedSiblingIds: string[] = [];
+  for (const task of planTasks) {
+    if (task.status === 'failed') failedCount += 1;
+    else if (task.status === 'queued_workspace') queuedSiblingIds.push(task.id);
+  }
+  return {
+    tripped: failedCount >= safeThreshold && queuedSiblingIds.length > 0,
+    failedCount,
+    threshold: safeThreshold,
+    queuedSiblingIds,
+  };
+}
+
 export interface StewardDispatchDeps {
   store: Store;
   manager: ThreadManager;
   adapters?: Map<string, AgentAdapter>;
   loopx?: LoopxService;
+  /** Opt-in flag for automatic child-task -> Main Conversation wake turns (defaults to `false`). */
+  wakeEnabled?: boolean;
   /** Debounce/batching window (ms) for waking Main Conversations on child task results; 0 for deterministic tests. */
   wakeDebounceMs?: number;
+  /** Optional clock override for MainConversationWakeRelay freshness guards. */
+  wakeNow?: () => number;
+  /** Optional daemon boot boundary override (ms since epoch) for MainConversationWakeRelay. */
+  wakeStartedAtMs?: number;
+  /** Optional maximum age (ms) for settled transitions eligible to wake Main Conversation. */
+  maxWakeStaleAgeMs?: number;
 }
 
 interface StewardTaskRow {
@@ -304,7 +348,7 @@ function canonicalPath(input: string): string {
   }
 }
 
-function normalizeOwnerStep(value: unknown): StewardOwnerStep | null {
+export function normalizeOwnerStep(value: unknown): StewardOwnerStep | null {
   if (value === undefined || value === null || value === '') return null;
   if (value === 'money' || value === 'outward' || value === 'irreversible') return value;
   throw new HttpError(400, `invalid_owner_step:${String(value)}`);
@@ -322,7 +366,7 @@ function normalizeWorkspacePolicy(value: unknown, readonly: boolean): StewardWor
   throw new HttpError(400, `invalid_workspace_policy:${String(value)}`);
 }
 
-function normalizeTaskPermissionMode(value: unknown, readonly: boolean): StewardTaskPermissionMode | null {
+export function normalizeTaskPermissionMode(value: unknown, readonly: boolean): StewardTaskPermissionMode | null {
   if (value === undefined || value === null || value === '') return null;
   if (value !== 'read_only' && value !== 'ask' && value !== 'auto_edit' && value !== 'full_access') {
     throw new HttpError(400, `invalid_permission_mode:${String(value)}`);
@@ -349,7 +393,7 @@ function clipResultSummary(text: string | null | undefined, max = 400): string |
   return cleaned.length > max ? `${cleaned.slice(0, max - 1)}…` : cleaned;
 }
 
-function normalizeDoneWhen(value: unknown, readonly: boolean): string[] {
+export function normalizeDoneWhen(value: unknown, readonly: boolean): string[] {
   if (value === undefined || value === null) {
     if (!readonly) throw new HttpError(400, 'done_when_required_for_writable_task');
     return [];
@@ -518,7 +562,11 @@ export class StewardDispatchService {
       getTask: (taskId) => this.getTask(taskId),
       latestTaskForThread: (threadId) => this.latestTaskForThread(threadId),
       markDelivered: (taskId, fingerprint, wokenAt) => this.markMainWakeDelivered(taskId, fingerprint, wokenAt),
+      enabled: deps.wakeEnabled,
       debounceMs: deps.wakeDebounceMs,
+      now: deps.wakeNow,
+      startedAtMs: deps.wakeStartedAtMs,
+      maxStaleAgeMs: deps.maxWakeStaleAgeMs,
     });
     this.reconcileOnStart();
     this.unsubscribe = this.deps.manager.subscribe((ev) => {
@@ -558,16 +606,21 @@ export class StewardDispatchService {
   markTaskCompleted(taskId: string, opts: { summary?: string | null } = {}): StewardTaskRecord | null {
     const task = this.getTask(taskId);
     if (!task) return null;
+    const prevSettledAt = task.settledAt;
     const now = new Date().toISOString();
     task.status = 'completed';
     task.settledAt = now;
     task.updatedAt = now;
     this.updateTask(task);
-    this.mainWake.schedule(task, {
-      reason: 'completed',
-      turnId: task.lastTurnId,
-      reviewSummary: opts.summary ?? null,
-    });
+    this.mainWake.schedule(
+      task,
+      {
+        reason: 'completed',
+        turnId: task.lastTurnId,
+        reviewSummary: opts.summary ?? null,
+      },
+      { transitionAtIso: prevSettledAt },
+    );
     if (task.lockDir) {
       const lockDir = task.lockDir;
       queueMicrotask(() => {
@@ -586,6 +639,7 @@ export class StewardDispatchService {
     task.settledAt = null;
     task.updatedAt = now;
     this.updateTask(task);
+    this.mainWake.clearStartupReconciled(taskId);
     this.mainWake.cancelPendingTask(taskId);
     return task;
   }
@@ -736,9 +790,33 @@ export class StewardDispatchService {
       const thread = row.thread_id ? this.deps.store.getThread(row.thread_id) : null;
       if (!thread || thread.status !== 'running') {
         const nextStatus: StewardTaskStatus = thread?.status === 'error' ? 'failed' : 'idle';
+        // Preserve the child thread's actual terminal timestamp rather than stamping daemon boot `now`,
+        // and mark this reconciled turn so restart catch-up never wakes Main Conversation chat.
+        const lastTurnId =
+          row.last_turn_id ?? (row.thread_id ? this.deps.store.listTurns(row.thread_id).at(-1)?.turnId ?? null : null);
+        const lastTerminalTs =
+          row.thread_id && lastTurnId
+            ? this.deps.store
+                .listTurnEvents(row.thread_id, lastTurnId)
+                .filter((ev) => ev.type === 'turn.done' || ev.type === 'turn.error')
+                .at(-1)?.ts ?? null
+            : null;
+        const settledAt = lastTerminalTs ?? thread?.updatedAt ?? row.updated_at ?? row.started_at ?? row.created_at ?? now;
+        const token = lastTurnId ?? settledAt;
+        const reconciledFp = `${STARTUP_RECONCILED_FINGERPRINT_PREFIX}${token}`;
         this.deps.store.db
-          .prepare(`UPDATE steward_tasks SET status = ?, settled_at = ?, updated_at = ? WHERE id = ?`)
-          .run(nextStatus, now, now, row.id);
+          .prepare(
+            `UPDATE steward_tasks
+             SET status = ?,
+                 last_turn_id = COALESCE(?, last_turn_id),
+                 settled_at = ?,
+                 updated_at = ?,
+                 main_wake_fingerprint = COALESCE(main_wake_fingerprint, ?),
+                 main_woken_at = COALESCE(main_woken_at, ?)
+             WHERE id = ?`,
+          )
+          .run(nextStatus, lastTurnId, settledAt, now, reconciledFp, settledAt, row.id);
+        this.mainWake.markStartupReconciled(row.id, token);
         if (row.lock_dir) lockDirs.add(row.lock_dir);
       }
     }
@@ -1476,6 +1554,14 @@ export class StewardDispatchService {
     return out;
   }
 
+  /** A closed parent retires its review projection without accepting or rewriting child evidence. */
+  isTaskParentClosed(task: StewardTaskRecord): boolean {
+    const parentId = task.returnRoute?.parentThreadId?.trim() ||
+      (task.returnRoute?.channel === 'main_conversation' ? task.returnRoute.originId?.trim() : null);
+    const parent = parentId ? this.deps.store.getThread(parentId) : null;
+    return Boolean(parent?.archivedAt || parent?.doneAt);
+  }
+
   /** Return all owning Main Conversation parent thread IDs for a dispatched child thread. */
   parentThreadsForChild(childThreadId: string): string[] {
     const rows = this.deps.store.db
@@ -1971,6 +2057,7 @@ export class StewardDispatchService {
       };
       // Persist running ownership before startTurn so concurrent dispatches observe the lock atomically.
       this.updateTask(task);
+      this.mainWake.clearStartupReconciled(task.id);
 
       const started = await this.deps.manager.startTurn(thread.id, {
         text: promptText,
@@ -2680,7 +2767,7 @@ export class StewardDispatchService {
   }
 
   /** Send a direct follow-up message to an existing Workbench thread with optional concurrency fence. */
-  async agentSend(input: StewardAgentSendInput): Promise<StewardAgentSendResult> {
+  async agentSend(input: StewardAgentSendInput, beforeStart?: () => void): Promise<StewardAgentSendResult> {
     const threadId = (input.threadId ?? '').trim();
     const message = (input.message ?? '').trim();
     if (!threadId) throw new HttpError(400, 'missing_thread_id');
@@ -2705,7 +2792,7 @@ export class StewardDispatchService {
       text: message,
       queue: input.queue === true,
       ...(input.expectedLastTurnId !== undefined ? { expectedLastTurnId: input.expectedLastTurnId } : {}),
-    });
+    }, undefined, false, undefined, beforeStart);
     return {
       threadId,
       turnId: 'turnId' in started ? started.turnId : null,
@@ -2802,7 +2889,7 @@ export class StewardDispatchService {
             : ('question' as const);
         const title = typeof ev.data?.title === 'string' ? ev.data.title.trim() : '';
         const questions = Array.isArray(ev.data?.questions)
-          ? (ev.data.questions as Array<{ question?: unknown }>)
+          ? mergeQuestionCompanions(ev.data.questions as UserQuestion[])
               .map((q) => (typeof q?.question === 'string' ? q.question.trim() : ''))
               .filter(Boolean)
           : [];
@@ -2910,10 +2997,21 @@ export class StewardDispatchService {
           });
         }
       } else if (settled.nextStatus === 'failed') {
-        if (!this.supervisionWakePolicy?.willAutoRetryFailedTask(updated, updated.errorMessage)) {
+        if (isError && ev.data?.code === 'interrupted') {
+          this.mainWake.cancelPendingTask(settled.id);
+          continue;
+        }
+        const willRetry = this.supervisionWakePolicy?.willAutoRetryFailedTask(updated, updated.errorMessage) ?? false;
+        if (!willRetry) {
+          const haltedSiblings = updated.planId
+            ? this.tripPlanStopLoss(updated.planId, updated.id, updated.errorMessage ?? 'task_failed')
+            : [];
           this.mainWake.schedule(updated, {
             reason: 'failed',
             turnId: ev.turnId ?? updated.lastTurnId,
+            replanNeeded: true,
+            replanTrigger: haltedSiblings.length > 0 ? 'cascading_plan_failures' : 'permanent_error',
+            ...(haltedSiblings.length > 0 ? { haltedSiblingTaskIds: haltedSiblings } : {}),
           });
         }
       }
@@ -2924,6 +3022,54 @@ export class StewardDispatchService {
         void this.drainWorkspaceQueue(lockDir).catch(() => undefined);
       });
     }
+  }
+
+  /** True when a plan has already reached the cascading failure stop-loss threshold. */
+  isPlanStopLossTripped(planId: string, threshold = DEFAULT_PLAN_FAILURE_STOP_LOSS_THRESHOLD): boolean {
+    const safeThreshold = Math.max(1, Math.trunc(threshold));
+    const row = this.deps.store.db
+      .prepare(`SELECT COUNT(*) AS failed_count FROM steward_tasks WHERE plan_id = ? AND status = 'failed'`)
+      .get(planId) as { failed_count?: number } | undefined;
+    return Number(row?.failed_count ?? 0) >= safeThreshold;
+  }
+
+  /**
+   * Cancel remaining `queued_workspace` sibling tasks for `planId` once terminal failures
+   * reach `threshold`. Returns halted sibling task IDs in queue order.
+   */
+  tripPlanStopLoss(
+    planId: string,
+    triggerTaskId: string,
+    reason: string,
+    threshold = DEFAULT_PLAN_FAILURE_STOP_LOSS_THRESHOLD,
+  ): string[] {
+    const rows = this.deps.store.db
+      .prepare(
+        `SELECT id, status FROM steward_tasks
+         WHERE plan_id = ? AND status IN ('failed', 'queued_workspace')
+         ORDER BY queue_seq ASC, created_at ASC`,
+      )
+      .all(planId) as Array<{ id: string; status: StewardTaskStatus }>;
+    const decision = evaluatePlanStopLoss(rows, threshold);
+    if (!decision.tripped) return [];
+
+    const now = new Date().toISOString();
+    const stopMsg = `stop_loss_tripped: plan ${planId} reached ${decision.failedCount}/${decision.threshold} failures (trigger ${triggerTaskId}: ${reason.slice(0, 140)})`;
+    const halted: string[] = [];
+    for (const siblingId of decision.queuedSiblingIds) {
+      const changed = this.deps.store.db
+        .prepare(
+          `UPDATE steward_tasks
+           SET status = 'cancelled', error_message = ?, settled_at = ?, updated_at = ?, client_request_id = NULL
+           WHERE id = ? AND status = 'queued_workspace'`,
+        )
+        .run(stopMsg, now, now, siblingId);
+      if (changed.changes > 0) {
+        this.mainWake.cancelPendingTask(siblingId);
+        halted.push(siblingId);
+      }
+    }
+    return halted;
   }
 
   /** Deterministically start the next FIFO queued writable task on `lockDir` once free. */
@@ -2952,6 +3098,18 @@ export class StewardDispatchService {
                WHERE id = ? AND status = 'queued_workspace'`,
             )
             .run(errMsg, now, now, nextRow.id);
+          continue;
+        }
+
+        if (nextTask.planId && this.isPlanStopLossTripped(nextTask.planId)) {
+          const now = new Date().toISOString();
+          this.deps.store.db
+            .prepare(
+              `UPDATE steward_tasks
+               SET status = 'cancelled', error_message = ?, settled_at = ?, updated_at = ?, client_request_id = NULL
+               WHERE id = ? AND status = 'queued_workspace'`,
+            )
+            .run(`stop_loss_tripped: plan ${nextTask.planId} exceeded cascading failure threshold`, now, now, nextTask.id);
           continue;
         }
 
