@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { ExternalSession, Section, Thread } from '../src/api.js';
-import { boardStage, buildActivity, buildMerged, buildSidebar, buildWorkspaceChips, clampSidebarWidth, compareBranches, externalThreadRow, forkGroupsByRoot, isHotFork, isLoopxRow, isSecondaryWorkspace, layoutWorkspaceStrip, locateThreadInSidebar, markTerms, ownRows, navOverflow, defaultSidebarWidth, partitionSidebarStatusGroups, resolveSidebarTabKind, savedKindFilter, savedSidebarWidth, searchTerms, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, sidebarAttentionCount, sliceParallelBranches, snoozeTimeLabel, taggedAgents, teamMembersByRoot, threadAttention, threadSidebarKind, visibleWorkspaceChips, withExternalSessions, type HostSource, type WorkspaceChip } from '../src/sidebar.js';
+import { boardStage, buildActivity, buildCoreGoalLabels, buildMerged, buildSidebar, buildWorkspaceChips, clampSidebarWidth, compareBranches, externalThreadRow, forkGroupsByRoot, isHotFork, isLoopxRow, isSecondaryWorkspace, layoutWorkspaceStrip, locateThreadInSidebar, markTerms, ownRows, navOverflow, defaultSidebarWidth, partitionSidebarStatusGroups, resolveSidebarTabKind, savedKindFilter, savedSidebarWidth, searchTerms, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, sidebarAttentionCount, sliceParallelBranches, snoozeTimeLabel, taggedAgents, teamMembersByRoot, threadAttention, threadSidebarKind, visibleWorkspaceChips, withExternalSessions, type HostSource, type WorkspaceChip } from '../src/sidebar.js';
 import { folderName } from '../src/paths.js';
 import { threadMark } from '../src/notices.js';
 
@@ -577,4 +577,58 @@ test('nested fork branches bubble urgency, activity time, done-parent rescue, pe
   assert.deepEqual(teamMembersByRoot([remoteLead, remoteMember]).get('remote-lead')?.map((m) => m.id), ['remote-member']);
   assert.deepEqual(merged.groups[0]?.key, 'priority');
   assert.deepEqual(merged.groups[0]?.items.map((item) => item.thread.id), ['remote-lead', 'root-1']);
+});
+
+test('buildCoreGoalLabels keeps unique titles clean and adds concise disambiguators only for duplicate titles', () => {
+  const labels = buildCoreGoalLabels([
+    { goalId: 'goal-11112222-aaaa-4444-8888-000000000001', title: 'Unique Release', registeredAgents: ['codex'] },
+    { goalId: 'goal-empty-title', title: '   ', registeredAgents: ['codex'] },
+    { goalId: 'goal-22223333-bbbb-4444-8888-000000000002', title: 'Shared Title Agents', registeredAgents: ['reviewer-a', 'helper-b'] },
+    { goalId: 'goal-44445555-cccc-4444-8888-000000000003', title: 'Shared Title Agents', registeredAgents: ['qa-bot'] },
+    { goalId: 'goal-a1b2c3d4-1111-4444-8888-1234567890ab', title: 'Shared Title UUID', registeredAgents: ['codex'] },
+    { goalId: 'goal-e5f6a7b8-2222-4444-8888-1234567890cd', title: 'Shared Title UUID', registeredAgents: ['codex'] },
+    { goalId: 'goal-release-checks-east', title: 'Shared Title Tail', registeredAgents: ['codex'] },
+    { goalId: 'goal-release-checks-west', title: 'Shared Title Tail', registeredAgents: ['codex'] },
+  ]);
+
+  assert.deepEqual(labels.get('goal-11112222-aaaa-4444-8888-000000000001'), {
+    title: 'Unique Release',
+    suffix: null,
+    tooltip: 'Unique Release',
+  });
+  assert.deepEqual(labels.get('goal-empty-title'), {
+    title: 'goal-empty-title',
+    suffix: null,
+    tooltip: 'goal-empty-title',
+  });
+  assert.deepEqual(labels.get('goal-22223333-bbbb-4444-8888-000000000002'), {
+    title: 'Shared Title Agents',
+    suffix: 'reviewer-a +1',
+    tooltip: 'Shared Title Agents · reviewer-a +1',
+  });
+  assert.deepEqual(labels.get('goal-44445555-cccc-4444-8888-000000000003'), {
+    title: 'Shared Title Agents',
+    suffix: 'qa-bot',
+    tooltip: 'Shared Title Agents · qa-bot',
+  });
+  assert.deepEqual(labels.get('goal-a1b2c3d4-1111-4444-8888-1234567890ab'), {
+    title: 'Shared Title UUID',
+    suffix: 'a1b2c3',
+    tooltip: 'Shared Title UUID · a1b2c3',
+  });
+  assert.deepEqual(labels.get('goal-e5f6a7b8-2222-4444-8888-1234567890cd'), {
+    title: 'Shared Title UUID',
+    suffix: 'e5f6a7',
+    tooltip: 'Shared Title UUID · e5f6a7',
+  });
+  assert.deepEqual(labels.get('goal-release-checks-east'), {
+    title: 'Shared Title Tail',
+    suffix: 'east',
+    tooltip: 'Shared Title Tail · east',
+  });
+  assert.deepEqual(labels.get('goal-release-checks-west'), {
+    title: 'Shared Title Tail',
+    suffix: 'west',
+    tooltip: 'Shared Title Tail · west',
+  });
 });

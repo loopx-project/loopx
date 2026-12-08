@@ -3446,6 +3446,7 @@ export const en: Messages = {
   'loopx.original.taskDeclined': 'The conversation declined this task. Retry or choose another task.',
   'loopx.original.taskError': 'Could not verify the task. Refresh to read its status.',
   'loopx.original.title': 'Original conversations',
+  'loopx.original.openInMain': 'View employee conversations',
   'loopx.original.noAgents': 'No registered agents',
   'loopx.original.empty': 'No original conversations',
   'loopx.original.noMessages': 'No text messages',

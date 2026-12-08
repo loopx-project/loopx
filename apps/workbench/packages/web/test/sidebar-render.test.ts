@@ -711,8 +711,11 @@ test('Sidebar migrates legacy kindFilter=all, consumes draftNav once, searches a
       pending: false, failure: null, retry() {}, open(id: string) { opened.push(id); },
     };
     await act(async () => { renderer.update(createElement(Sidebar, { ...baseProps, selectedId: null, threads: [], coreDirectory })); });
+    assert.equal(renderer.root.findByProps({ 'data-testid': 'sidebar-core-goals-toggle' }).props['aria-expanded'], true);
     const employee = renderer.root.findByProps({ 'data-core-goal': 'g-managed' });
-    assert.equal(employee.findByType('small').children.join(''), 'g-managed');
+    assert.doesNotMatch(employee.props.className, /\bgoal-files-row\b/, 'core goal rows use native borderless sidebar styling');
+    assert.equal(employee.findAllByType('small').length, 0, 'unique core goal rows hide raw UUIDs');
+    assert.equal(employee.props.title, 'Release checks');
     assert.equal(renderer.root.findAllByProps({ className: 'group-empty top' }).length, 0);
     await act(async () => { employee.props.onClick(); });
     assert.deepEqual(opened, ['g-managed']);
@@ -725,7 +728,12 @@ test('Sidebar migrates legacy kindFilter=all, consumes draftNav once, searches a
     const bound = { ...loopThread, loopxInfo: { ...loopThread.loopxInfo!, goalId: 'g-managed' } };
     const external: ExternalSession[] = [{ agent: 'codex', sessionId: 'prior-run', title: 'Prior chat',
       cwd: '/workspace/project', updatedAt: null, loopx: { goalId: 'g-managed', goalTitle: 'Release checks', basis: 'core', source: 'binding' } }];
+    // When local/external loop sessions exist and no Core Goal is selected, the Core Goals group folds closed by default;
+    // expanding it proves the bound thread/session never removes the employee reader entry.
     await act(async () => { renderer.update(createElement(Sidebar, { ...baseProps, selectedId: null, threads: [], external, coreDirectory })); });
+    assert.equal(renderer.root.findByProps({ 'data-testid': 'sidebar-core-goals-toggle' }).props['aria-expanded'], false);
+    assert.equal(renderer.root.findAllByProps({ 'data-core-goal': 'g-managed' }).length, 0);
+    await act(async () => { renderer.root.findByProps({ 'data-testid': 'sidebar-core-goals-toggle' }).props.onClick(); });
     assert.equal(renderer.root.findAllByProps({ 'data-core-goal': 'g-managed' }).length, 1);
     await act(async () => { renderer.update(createElement(Sidebar, { ...baseProps, selectedId: null, threads: [bound], coreDirectory })); });
     // A thread for the same Goal has its own history and never substitutes for the employee reader.
@@ -736,6 +744,147 @@ test('Sidebar migrates legacy kindFilter=all, consumes draftNav once, searches a
     assert.equal(renderer.root.findAllByProps({ role: 'alert' }).length, 1);
     assert.equal(renderer.root.findAllByProps({ className: 'group-empty top' }).length, 0);
 
+    await act(async () => { renderer.unmount(); });
+  } finally {
+    if (storage) Object.defineProperty(globalThis, 'localStorage', storage); else Reflect.deleteProperty(globalThis, 'localStorage');
+    if (prevWindow) Object.defineProperty(globalThis, 'window', prevWindow); else Reflect.deleteProperty(globalThis, 'window');
+  }
+});
+
+test('Sidebar places Core Goals below local Loop rows, folds by default when local Loops exist, auto-expands on empty/search/selection, and disambiguates duplicate titles without raw UUIDs', async () => {
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  const storage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  const prevWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  const map = new Map<string, string>([['calli.sidebar.kindFilter', 'main'], ['calli.sidebar.activity', '1']]);
+  Object.defineProperty(globalThis, 'localStorage', {
+    configurable: true,
+    value: {
+      getItem: (k: string) => map.get(k) ?? null,
+      setItem: (k: string, v: string) => { map.set(k, v); },
+    },
+  });
+  Object.defineProperty(globalThis, 'window', {
+    configurable: true,
+    value: {
+      matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+      addEventListener() {},
+      removeEventListener() {},
+    },
+  });
+  const make = (id: string, title: string, bound = false): Thread => ({
+    id, title, agent: 'codex', cwd: '/work/demo', cwdReal: '/work/demo',
+    status: 'idle', queued: [], createdAt: '2026-12-06T10:00:00Z', updatedAt: '2026-12-06T10:00:00Z',
+    ...(bound ? { loopxInfo: { goalId: `g-${id}`, goalTitle: title, missing: false, basis: 'core', source: 'binding' } } : {}),
+  } as Partial<Thread>) as Thread;
+  const localLoop = make('local-loop-1', 'Local Sprint Watch', true);
+  const chatOnly = make('chat-only-1', 'Ordinary Question', false);
+  const goals = [
+    { goalId: 'goal-11112222-aaaa-4444-8888-000000000001', title: 'Unique Release Readiness Check', activationState: 'active', registeredAgents: ['codex'] },
+    { goalId: 'goal-33334444-bbbb-4444-8888-000000000002', title: 'Duplicate By Agent', activationState: 'active', registeredAgents: ['release-reviewer'] },
+    { goalId: 'goal-55556666-cccc-4444-8888-000000000003', title: 'Duplicate By Agent', activationState: 'active', registeredAgents: ['qa-auditor'] },
+    { goalId: 'goal-a1b2c3d4-dddd-4444-8888-000000000004', title: 'Duplicate Same Agent', activationState: 'active', registeredAgents: ['codex'] },
+    { goalId: 'goal-e5f6a7b8-eeee-4444-8888-000000000005', title: 'Duplicate Same Agent', activationState: 'active', registeredAgents: ['codex'] },
+  ];
+  const coreDirectory = {
+    goals,
+    pending: false,
+    failure: null,
+    retry() {},
+    open() {},
+  };
+  const baseProps = {
+    threads: [localLoop, chatOnly],
+    agents: [],
+    sections: [],
+    selectedId: null,
+    coreDirectory,
+    onSelect() {}, onNew() {}, onNewIn() {}, onThreadMenu() {}, onSectionMenu() {}, onNewSection() {}, onOpenSettings() {},
+  };
+
+  try {
+    // 1) Server markup order: local Loop rows render BEFORE the collapsed Core Goals section, and zero raw UUIDs appear.
+    const defaultHtml = renderToStaticMarkup(createElement(Sidebar, baseProps));
+    const loopPos = defaultHtml.indexOf('data-thread-id="local-loop-1"');
+    const corePos = defaultHtml.indexOf('data-testid="sidebar-core-goals"');
+    assert.ok(loopPos > 0 && corePos > loopPos, 'Core Goals group renders below local Loop threads');
+    assert.match(defaultHtml, /data-testid="sidebar-core-goals-toggle"[^>]*aria-expanded="false"/, 'Core Goals collapses by default when local Loop threads exist');
+    assert.match(defaultHtml, /<span class="group-count">5<\/span>/, 'collapsed header displays active managed Goal count');
+    assert.doesNotMatch(defaultHtml, /goal-11112222-aaaa/, 'raw UUID never appears in collapsed sidebar');
+
+    // 2) Interactive mount: default collapsed -> manual toggle opens native single-line rows -> duplicate disambiguation -> manual collapse.
+    let renderer!: ReactTestRenderer;
+    await act(async () => {
+      renderer = TestRenderer.create(createElement(Sidebar, baseProps));
+    });
+    assert.equal(renderer.root.findByProps({ 'data-testid': 'sidebar-core-goals-toggle' }).props['aria-expanded'], false);
+    assert.equal(renderer.root.findAll((n) => typeof n.props?.['data-core-goal'] === 'string').length, 0);
+
+    await act(async () => {
+      renderer.root.findByProps({ 'data-testid': 'sidebar-core-goals-toggle' }).props.onClick();
+    });
+    assert.equal(renderer.root.findByProps({ 'data-testid': 'sidebar-core-goals-toggle' }).props['aria-expanded'], true);
+    const uniqueBtn = renderer.root.findByProps({ 'data-core-goal': goals[0].goalId });
+    assert.doesNotMatch(uniqueBtn.props.className, /\bgoal-files-row\b/);
+    assert.match(uniqueBtn.props.className, /\bthread-item\b/);
+    assert.equal(uniqueBtn.props.title, 'Unique Release Readiness Check');
+    assert.equal(uniqueBtn.findByProps({ className: 'thread-title' }).children.join(''), 'Unique Release Readiness Check');
+    assert.equal(uniqueBtn.findAllByProps({ className: 'sidebar-core-goal-suffix' }).length, 0, 'unique Goal has no disambiguator suffix');
+    const collectText = (node: unknown): string => {
+      if (typeof node === 'string' || typeof node === 'number') return String(node);
+      if (!node || typeof node !== 'object') return '';
+      const kids = (node as { children?: unknown[] }).children;
+      return Array.isArray(kids) ? kids.map(collectText).join('') : '';
+    };
+    assert.doesNotMatch(collectText(uniqueBtn), /goal-11112222/, 'unique Goal never exposes raw UUID text');
+
+    // Duplicate titles with distinct employees use employee names; same employee falls back to compact 6-8 char short ID.
+    const byAgent1 = renderer.root.findByProps({ 'data-core-goal': goals[1].goalId });
+    const byAgent2 = renderer.root.findByProps({ 'data-core-goal': goals[2].goalId });
+    assert.equal(byAgent1.findByProps({ className: 'sidebar-core-goal-suffix' }).children.join(''), 'release-reviewer');
+    assert.equal(byAgent2.findByProps({ className: 'sidebar-core-goal-suffix' }).children.join(''), 'qa-auditor');
+    const sameAgent1 = renderer.root.findByProps({ 'data-core-goal': goals[3].goalId });
+    const sameAgent2 = renderer.root.findByProps({ 'data-core-goal': goals[4].goalId });
+    assert.equal(sameAgent1.findByProps({ className: 'sidebar-core-goal-suffix' }).children.join(''), 'a1b2c3');
+    assert.equal(sameAgent2.findByProps({ className: 'sidebar-core-goal-suffix' }).children.join(''), 'e5f6a7');
+
+    // Manual collapse back to closed.
+    await act(async () => {
+      renderer.root.findByProps({ 'data-testid': 'sidebar-core-goals-toggle' }).props.onClick();
+    });
+    assert.equal(renderer.root.findByProps({ 'data-testid': 'sidebar-core-goals-toggle' }).props['aria-expanded'], false);
+
+    // 3) Searching a Core Goal auto-expands even after manual collapse; closing search restores collapsed state.
+    await act(async () => {
+      renderer.root.findByProps({ 'aria-label': t('sidebar.search') }).props.onClick();
+    });
+    await act(async () => {
+      renderer.root.findByProps({ className: 'sidebar-search' }).props.onChange({ target: { value: 'qa-auditor' } });
+    });
+    assert.equal(renderer.root.findByProps({ 'data-testid': 'sidebar-core-goals-toggle' }).props['aria-expanded'], true);
+    assert.equal(renderer.root.findAllByProps({ 'data-core-goal': goals[2].goalId }).length, 1);
+    assert.equal(renderer.root.findAllByProps({ 'data-core-goal': goals[0].goalId }).length, 0);
+    await act(async () => {
+      renderer.root.findByProps({ 'aria-label': t('sidebar.closeSearch') }).props.onClick();
+    });
+    assert.equal(renderer.root.findByProps({ 'data-testid': 'sidebar-core-goals-toggle' }).props['aria-expanded'], false);
+
+    // 4) Selecting a Core Goal (e.g. reload or direct entry) auto-expands even with local Loop threads and highlights aria-current="page".
+    await act(async () => {
+      renderer.update(createElement(Sidebar, {
+        ...baseProps,
+        coreDirectory: { ...coreDirectory, selectedGoalId: goals[0].goalId },
+      }));
+    });
+    assert.equal(renderer.root.findByProps({ 'data-testid': 'sidebar-core-goals-toggle' }).props['aria-expanded'], true);
+    assert.equal(renderer.root.findByProps({ 'data-core-goal': goals[0].goalId }).props['aria-current'], 'page');
+    await act(async () => { renderer.unmount(); });
+
+    // 5) Pure Core / no local Loop rows (even when ordinary Chat threads exist): auto-expands on first render.
+    await act(async () => {
+      renderer = TestRenderer.create(createElement(Sidebar, { ...baseProps, threads: [chatOnly] }));
+    });
+    assert.equal(renderer.root.findByProps({ 'data-testid': 'sidebar-core-goals-toggle' }).props['aria-expanded'], true);
+    assert.equal(renderer.root.findAll((n) => typeof n.props?.['data-core-goal'] === 'string').length, 5);
     await act(async () => { renderer.unmount(); });
   } finally {
     if (storage) Object.defineProperty(globalThis, 'localStorage', storage); else Reflect.deleteProperty(globalThis, 'localStorage');

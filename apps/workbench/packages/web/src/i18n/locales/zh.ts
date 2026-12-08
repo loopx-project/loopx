@@ -2976,7 +2976,7 @@ export const zh = {
   'overview.diffWindow': (shown: number, older: number) => `显示最近 ${shown} 次修改，另有 ${older} 次更早的未显示`,
 
   // LoopX: goals, steward, goal work page
-  'loopx.goalsGroup': 'Goals',
+  'loopx.goalsGroup': '托管目标',
   'loopx.needsYouShort': '你',
   'loopx.needsYouCount': (n: number) => `${n} 件需要你`,
   'loopx.needsYou': '待你处理',
@@ -3444,6 +3444,7 @@ export const zh = {
   'loopx.original.taskDeclined': '会话未受理这项待办。可以重试或选择其他待办。',
   'loopx.original.taskError': '无法核实待办，请刷新查看状态。',
   'loopx.original.title': '原会话',
+  'loopx.original.openInMain': '在主屏查看员工对话',
   'loopx.original.noAgents': '未找到已注册的 Agent',
   'loopx.original.empty': '暂无原会话',
   'loopx.original.noMessages': '暂无文本消息',
