@@ -227,10 +227,22 @@ def test_mixed_replan_settles_vision_after_linking_delegation_to_todo(tmp_path, 
 
     call("manager-inbox", "read", *subject)
     call("manager-inbox", "acknowledge", *subject, "--decision", "adopt", "--reason", "Track via linked Todo.")
-    todo = call("todo", "add", "--goal-id", GOAL, "--role", "agent", "--claimed-by", AGENT,
-                "--text", "Deliver the delegated slice", "--task-class", "advancement_task",
-                "--action-kind", "implement", "--target-key", "delegated-slice")
+    operation = "create-mixed-vision-successor"
+    create = ("todo", "add", "--goal-id", GOAL, "--role", "agent", "--claimed-by", AGENT,
+              "--text", "Deliver the delegated slice", "--task-class", "advancement_task",
+              "--action-kind", "implement", "--target-key", "delegated-slice",
+              "--operation-id", operation, "--turn-instance-id", turn, "--replan-obligation-id")
+    read_operation = ("todo", "receipt", "--goal-id", GOAL, "--operation-id", operation)
+    wrong_binding = call(*create, "replan-0000000000000000", expected_code=1)
+    assert not wrong_binding.get("added")
+    assert call(*read_operation)["status"] == "missing"
+    todo = call(*create, identity["replan_obligation_id"])
+    assert todo["settlement_identity"] == identity
+    assert todo["replan_transition"]["outcome"] == "new_runnable_successor"
+    assert call(*read_operation)["status"] == "found"
     call("manager-inbox", "link", *subject, "--related-todo-id", todo["todo_id"])
+    duplicate = call(*create, identity["replan_obligation_id"], expected_code=1)
+    assert not duplicate.get("added")
 
     vision = tmp_path / "linked-vision.json"
     stride = admitted["replan_action_packet"]["stride_control"]["minimal_example"]
