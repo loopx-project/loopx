@@ -1597,14 +1597,32 @@ def test_unprepared_turn_does_not_become_admitted_after_deferral(tmp_path, provi
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 @pytest.mark.parametrize("recover_execution", [False, True])
-def test_claim_required_turn_settles_after_its_own_completion(tmp_path, provider, recover_execution):
+@pytest.mark.parametrize("previous_lease", [False, True])
+def test_claim_required_turn_settles_after_its_own_completion(tmp_path, provider, recover_execution, previous_lease):
     project, runtime, registry, _, _ = _source(
         tmp_path, provider=provider, handoff_mode="hard_lease",
         extra=f"claimed_by={cli.AGENT_ID}",
     )
+    scope = ("--goal-id", cli.GOAL_ID, "--todo-id", cli.TODO_ID, "--agent-id", cli.AGENT_ID)
+    expected_epoch = 1
+    if previous_lease:
+        code, claim = cli._run_cli(registry, runtime, "todo", "claim", *scope,
+                                   "--claimed-by", cli.AGENT_ID, cwd=project)
+        assert code == 0 and claim["ok"], claim
+        lease_scope = ("--goal-id", cli.GOAL_ID, "--todo-id", cli.TODO_ID)
+        code, inspected = cli._run_cli(registry, runtime, "task-lease", "inspect", *lease_scope, cwd=project)
+        assert code == 0 and inspected["active"], inspected
+        lease = inspected["lease"]
+        code, released = cli._run_cli(
+            registry, runtime, "task-lease", "release", *lease_scope,
+            "--owner", cli.AGENT_ID, "--idempotency-key", lease["idempotency_key"],
+            "--expected-version", str(lease["version"]), cwd=project,
+        )
+        assert code == 0 and released["released"], released
+        expected_epoch = lease["lease_epoch"] + 1
     code, pending = _guard(project, runtime, registry)
     assert code == 0 and pending["execution_preparation"]["state"] == "claim_required", pending
-    scope = ("--goal-id", cli.GOAL_ID, "--todo-id", cli.TODO_ID, "--agent-id", cli.AGENT_ID)
+    assert pending["execution_preparation"]["claim_lease_epoch"] == expected_epoch
     if recover_execution:
         execution = ("--recover-execution",)
     else:
@@ -1620,6 +1638,7 @@ def test_claim_required_turn_settles_after_its_own_completion(tmp_path, provider
     readback = read_heartbeat_settlement(runtime, goal_id=cli.GOAL_ID, agent_id=cli.AGENT_ID,
         todo_id=cli.TODO_ID, turn_instance_id=cli.TURN_ID, registry_path=registry)
     assert readback is not None and readback.prepared_lease_required and readback.prepared_lease is None
+    assert readback.claim_lease_epoch == expected_epoch
 
     closeout = ("--settle-turn", "--settlement-receipt")
     code, settled = _refresh(project, runtime, registry, *closeout)

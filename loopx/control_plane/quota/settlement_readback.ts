@@ -87,6 +87,8 @@ import {
 import { refreshExternalDelivery } from "./refresh_external_delivery.ts";
 import { BLOCKED_WAIT_REQUEST_SCHEMA, prepareBlockedWait, RECEIPT_BOUND_WAIT_REQUEST_SCHEMA, projectReceiptBoundWait, isMonitorUnavailableWait } from "./blocked_wait.ts";
 import {nativeChildReportAdmission} from "../capabilities/native_child_admission.ts";
+import {leaseEpoch} from "../work_items/task_lease_record.ts";
+import {EffectiveAction} from "./effective_action.generated.ts";
 import {
   projectSemanticReplanGuard,
   SEMANTIC_REPLAN_GUARD_SCHEMA,
@@ -816,6 +818,27 @@ function admissionHeartbeatReceipt(
     : selectAdmissionHeartbeatReceipt(identity.goal_id, identity.agent_id, entries);
 }
 
+function admittedClaimLeaseEpoch(receipt: JsonObject | null, todoId: string | null): number | null {
+  const facts = details(receipt);
+  if (todoId === null || normalizeTodoId(facts.selected_todo_id) !== todoId ||
+      facts.prepared_lease_required !== true || facts.ok !== true || facts.should_run !== true ||
+      facts.must_attempt_work !== true || facts.quiet_noop_allowed !== false ||
+      facts.delivery_allowed !== false || facts.closeout_required !== false) return null;
+
+  const epoch = facts.claim_lease_epoch;
+  if (epoch === undefined) {
+    // Older claim-only receipts did not capture the preceding lease. They can
+    // settle a first-generation completion, whose predecessor is unambiguous.
+    return receipt?.status === EffectiveAction.NORMAL_RUN && facts.quota_command === "should-run" &&
+        facts.interaction_mode === "skip"
+      ? leaseEpoch(null) + 1 : null;
+  }
+  if (typeof epoch !== "number" || !Number.isSafeInteger(epoch) || epoch < 1) {
+    throw new EffectRuntimeRequestError("Task claim admission has a malformed lease epoch", "malformed_settlement_state");
+  }
+  return epoch;
+}
+
 function heartbeatValidationEvent(
   events: readonly JsonObject[],
   receipt: JsonObject,
@@ -1505,6 +1528,7 @@ function readQuotaSettlementFromRequest(
     throw new EffectRuntimeRequestError("lease takeover original admission is unavailable", "malformed_settlement_state");
   }
   const preparedLease = heartbeatPreparedLease(receiptDetails);
+  const claimLeaseEpoch = preparedLease === null ? admittedClaimLeaseEpoch(admissionReceipt, identity.todo_id) : null;
   if (Object.hasOwn(receiptDetails, "prepared_lease_required") && receiptDetails.prepared_lease_required !== true) {
     throw new EffectRuntimeRequestError("Turn readiness requirement is malformed", "malformed_settlement_state");
   }
@@ -1741,6 +1765,7 @@ function readQuotaSettlementFromRequest(
     ...(nextActionBasis === undefined ? {} : {admission_next_action_basis: nextActionBasis}),
     ...(preparedLease === null ? {} : {prepared_lease: preparedLease}),
     ...(receiptDetails.prepared_lease_required === true ? {prepared_lease_required: true} : {}),
+    ...(claimLeaseEpoch === null ? {} : {claim_lease_epoch: claimLeaseEpoch}),
     ...(request.inbox_observed_directory_sha256 && admittedDirectory !== undefined
       ? {native_inbox_directory_matches: admittedDirectory === request.inbox_observed_directory_sha256} : {}),
     admission_recorded_at: typeof admissionReceipt?.recorded_at === "string"
