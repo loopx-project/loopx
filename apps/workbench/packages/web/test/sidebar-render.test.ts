@@ -704,37 +704,78 @@ test('Sidebar migrates legacy kindFilter=all, consumes draftNav once, searches a
     });
     assert.equal(renderer.root.findByProps({ className: 'group-empty top' }).children.join(''), t('sidebar.emptyLoopPhone'));
 
-    // A Core-managed employee can have original history before a Workbench thread exists.
+    // Plan A: the loop tab exposes one compact Goals navigation row at top (no UUID card stack),
+    // shows honest pending/error states without turning unknown into zero, and opens the dedicated Goals page.
+    let pageOpens = 0;
     const opened: string[] = [];
     const coreDirectory = {
-      goals: [{ goalId: 'g-managed', title: 'Release checks', activationState: 'active', registeredAgents: ['release-reviewer'] }],
-      pending: false, failure: null, retry() {}, open(id: string) { opened.push(id); },
+      active: false,
+      goals: [
+        { goalId: 'g-managed', title: 'Release checks', activationState: 'active', registeredAgents: ['release-reviewer'] },
+        { goalId: 'g-paused', title: 'Archived probe', activationState: 'stopped', registeredAgents: [] },
+      ],
+      pending: false,
+      failure: null as string | null,
+      retry() {},
+      openPage() { pageOpens += 1; },
+      open(id: string) { opened.push(id); },
     };
-    await act(async () => { renderer.update(createElement(Sidebar, { ...baseProps, selectedId: null, threads: [], coreDirectory })); });
-    const employee = renderer.root.findByProps({ 'data-core-goal': 'g-managed' });
-    assert.equal(employee.findByType('small').children.join(''), 'g-managed');
+    await act(async () => {
+      renderer.update(createElement(Sidebar, {
+        ...baseProps,
+        selectedId: null,
+        threads: [],
+        needsYouGoals: new Set(['g-managed']),
+        coreDirectory,
+      }));
+    });
+    const goalsEntry = renderer.root.findByProps({ 'data-testid': 'sidebar-goals-entry' });
+    assert.equal(goalsEntry.props['aria-current'], undefined);
+    assert.equal(renderer.root.findAllByProps({ 'data-core-goal': 'g-managed' }).length, 0, 'resting loop tab does not dump Core Goal cards into the sidebar');
+    assert.equal(renderer.root.findAllByProps({ className: 'goal-files-row sidebar-core-goal' }).length, 0);
     assert.equal(renderer.root.findAllByProps({ className: 'group-empty top' }).length, 0);
-    await act(async () => { employee.props.onClick(); });
-    assert.deepEqual(opened, ['g-managed']);
+    assert.equal(renderer.root.findByProps({ className: 'loop-goals-nav-count' }).children.join(''), '2');
+    assert.match(JSON.stringify(renderer.toJSON()), /loop-goals-nav-needs/);
+    await act(async () => { goalsEntry.props.onClick(); });
+    assert.equal(pageOpens, 1);
+
+    // Switching to Chat hides the loop Goals entry; activating Goals flips the tab back to loop and highlights the row.
     await act(async () => { renderer.root.findByProps({ 'data-testid': 'sidebar-seg-chat' }).props.onClick(); });
-    await act(async () => { renderer.update(createElement(Sidebar, {
-      ...baseProps, selectedId: null, threads: [], coreDirectory: { ...coreDirectory, selectedGoalId: 'g-managed' },
-    })); });
+    assert.equal(renderer.root.findAllByProps({ 'data-testid': 'sidebar-goals-entry' }).length, 0, 'Chat tab never renders the loop Goals entry');
+    await act(async () => {
+      renderer.update(createElement(Sidebar, {
+        ...baseProps,
+        selectedId: null,
+        threads: [],
+        coreDirectory: { ...coreDirectory, active: true, selectedGoalId: 'g-managed' },
+      }));
+    });
     assert.equal(renderer.root.findByProps({ 'data-testid': 'sidebar-seg-loop' }).props['aria-pressed'], true);
-    assert.equal(renderer.root.findByProps({ 'data-core-goal': 'g-managed' }).props['aria-current'], 'page');
+    assert.equal(renderer.root.findByProps({ 'data-testid': 'sidebar-goals-entry' }).props['aria-current'], 'page');
+
+    // Local Loop threads remain visible directly below the single Goals entry row without duplicate Core boxes.
     const bound = { ...loopThread, loopxInfo: { ...loopThread.loopxInfo!, goalId: 'g-managed' } };
     const external: ExternalSession[] = [{ agent: 'codex', sessionId: 'prior-run', title: 'Prior chat',
       cwd: '/workspace/project', updatedAt: null, loopx: { goalId: 'g-managed', goalTitle: 'Release checks', basis: 'core', source: 'binding' } }];
-    await act(async () => { renderer.update(createElement(Sidebar, { ...baseProps, selectedId: null, threads: [], external, coreDirectory })); });
-    assert.equal(renderer.root.findAllByProps({ 'data-core-goal': 'g-managed' }).length, 1);
-    await act(async () => { renderer.update(createElement(Sidebar, { ...baseProps, selectedId: null, threads: [bound], coreDirectory })); });
-    // A thread for the same Goal has its own history and never substitutes for the employee reader.
-    assert.equal(renderer.root.findAllByProps({ 'data-core-goal': 'g-managed' }).length, 1);
-    await act(async () => { renderer.update(createElement(Sidebar, { ...baseProps, selectedId: null, threads: [], coreDirectory, hostId: 'other' })); });
+    await act(async () => { renderer.update(createElement(Sidebar, { ...baseProps, selectedId: null, threads: [bound], external, coreDirectory })); });
+    assert.equal(renderer.root.findAllByProps({ 'data-testid': 'sidebar-goals-entry' }).length, 1);
     assert.equal(renderer.root.findAllByProps({ 'data-core-goal': 'g-managed' }).length, 0);
-    await act(async () => { renderer.update(createElement(Sidebar, { ...baseProps, selectedId: null, threads: [], coreDirectory: { ...coreDirectory, goals: [], failure: 'Offline' } })); });
+
+    // Remote host hides the local Core Goals entry; status failure stays visible with retry and no fake zero.
+    await act(async () => { renderer.update(createElement(Sidebar, { ...baseProps, selectedId: null, threads: [], coreDirectory, hostId: 'other' })); });
+    assert.equal(renderer.root.findAllByProps({ 'data-testid': 'sidebar-goals-entry' }).length, 0);
+    await act(async () => {
+      renderer.update(createElement(Sidebar, {
+        ...baseProps,
+        selectedId: null,
+        threads: [],
+        coreDirectory: { ...coreDirectory, goals: [], failure: 'Offline' },
+      }));
+    });
     assert.equal(renderer.root.findAllByProps({ role: 'alert' }).length, 1);
+    assert.equal(renderer.root.findAllByProps({ className: 'loop-goals-nav-err' }).length, 1);
     assert.equal(renderer.root.findAllByProps({ className: 'group-empty top' }).length, 0);
+    assert.deepEqual(opened, []);
 
     await act(async () => { renderer.unmount(); });
   } finally {

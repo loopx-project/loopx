@@ -1,0 +1,240 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import * as React from 'react';
+import { createElement } from 'react';
+import TestRenderer, { act, type ReactTestRenderer } from 'react-test-renderer';
+import type { Thread } from '../src/api.js';
+import { GoalsPage } from '../src/components/GoalsPage.js';
+import {
+  buildGoalsDirectory,
+  countGoalsByFilter,
+  duplicateGoalDisambiguators,
+  filterGoalsDirectory,
+  type GoalsDirectoryItem,
+} from '../src/loopx/goals-page.js';
+import type { LoopxAttention, LoopxGoal } from '../src/loopx/status.js';
+
+(globalThis as unknown as { React: typeof React }).React = React;
+
+function sampleGoal(patch: Partial<LoopxGoal> & { goalId: string; title: string }): LoopxGoal {
+  return {
+    parentId: null,
+    objective: null,
+    status: 'active',
+    activationState: 'active',
+    lifecyclePhase: null,
+    updatedAt: '2026-12-08T10:00:00Z',
+    agents: [],
+    ...patch,
+  };
+}
+
+function sampleAttention(patch: Partial<LoopxAttention> & { goalId: string }): LoopxAttention {
+  return {
+    status: 'active',
+    waitingOn: null,
+    severity: null,
+    recommendedAction: null,
+    nextAction: null,
+    topTodo: null,
+    lastActivityAt: '2026-12-08T10:00:00Z',
+    userTodos: { open: 0, done: 0, total: 0 },
+    agentTodos: { open: 1, done: 2, total: 3 },
+    ...patch,
+  };
+}
+
+function sampleThread(id: string, goalId: string): Thread {
+  return {
+    id,
+    title: 'Loop conversation',
+    agent: 'codex',
+    cwd: '/workspace/demo',
+    cwdReal: '/workspace/demo',
+    status: 'idle',
+    queued: [],
+    createdAt: '2026-12-08T09:00:00Z',
+    updatedAt: '2026-12-08T10:05:00Z',
+    loopxInfo: { goalId, goalTitle: 'Goal', basis: 'workbench', source: 'binding', missing: false },
+  } as Partial<Thread> as Thread;
+}
+
+test('buildGoalsDirectory sorts needs_you -> live -> active -> paused and computes honest filter counts', () => {
+  const goals: LoopxGoal[] = [
+    sampleGoal({ goalId: 'g-paused', title: 'Paused migration', status: 'stopped', activationState: 'stopped', updatedAt: '2026-12-08T12:00:00Z' }),
+    sampleGoal({ goalId: 'g-idle', title: 'Steady docs', status: 'active_state_agent_todo', updatedAt: '2026-12-08T11:00:00Z' }),
+    sampleGoal({
+      goalId: 'g-live',
+      title: 'Live benchmark',
+      registeredAgents: ['bench-runner'],
+      updatedAt: '2026-12-08T10:30:00Z',
+      hostTurns: {
+        observedAt: '2026-12-08T10:30:00Z',
+        complete: true,
+        threads: [{ agent: 'bench-runner', host: 'local', state: 'turn_open', lastEventAt: '2026-12-08T10:30:00Z' }],
+      },
+    }),
+    sampleGoal({
+      goalId: 'g-needs',
+      title: 'Gateway retry policy',
+      status: 'active_state_user_gate',
+      registeredAgents: ['reconcile-worker', 'chaos-verifier'],
+      updatedAt: '2026-12-08T09:00:00Z',
+    }),
+  ];
+  const attention: LoopxAttention[] = [
+    sampleAttention({
+      goalId: 'g-needs',
+      waitingOn: 'user',
+      topTodo: { text: 'Confirm 5s retry timeout threshold', priority: 'P1', claimedBy: null, updatedAt: '2026-12-08T11:30:00Z' },
+      userTodos: { open: 1, done: 0, total: 1 },
+      agentTodos: { open: 2, done: 6, total: 8 },
+    }),
+    sampleAttention({
+      goalId: 'g-live',
+      agentTodos: { open: 1, done: 4, total: 5 },
+    }),
+  ];
+
+  const items = buildGoalsDirectory(goals, attention, [sampleThread('t-needs', 'g-needs')]);
+  assert.deepEqual(items.map((item) => item.goal.goalId), ['g-needs', 'g-live', 'g-idle', 'g-paused']);
+  assert.equal(items[0]!.needsYou, true);
+  assert.equal(items[0]!.progress?.done, 6);
+  assert.equal(items[0]!.progress?.total, 9);
+  assert.equal(items[0]!.boundThread?.id, 't-needs');
+  assert.equal(items[1]!.status?.live, true);
+  assert.equal(items[2]!.status?.live, false, 'stored active status without observed open turn never shows live');
+
+  const counts = countGoalsByFilter(items);
+  assert.deepEqual(counts, { all: 4, needs_you: 1, active: 3, managed: 2, paused: 1 });
+
+  assert.deepEqual(filterGoalsDirectory(items, 'needs_you', '').map((i) => i.goal.goalId), ['g-needs']);
+  assert.deepEqual(filterGoalsDirectory(items, 'managed', '').map((i) => i.goal.goalId), ['g-needs', 'g-live']);
+  assert.deepEqual(filterGoalsDirectory(items, 'paused', '').map((i) => i.goal.goalId), ['g-paused']);
+  assert.deepEqual(filterGoalsDirectory(items, 'all', 'chaos-verifier').map((i) => i.goal.goalId), ['g-needs']);
+  assert.deepEqual(filterGoalsDirectory(items, 'all', 'g-live').map((i) => i.goal.goalId), ['g-live']);
+});
+
+test('duplicateGoalDisambiguators only annotates colliding titles without exposing UUIDs on unique rows', () => {
+  const items = buildGoalsDirectory(
+    [
+      sampleGoal({ goalId: 'a7c4e912-unique-uuid', title: 'Unique Goal Title' }),
+      sampleGoal({ goalId: 'b1111111-dup', title: 'Release Checks', registeredAgents: ['release-reviewer'] }),
+      sampleGoal({ goalId: 'c2222222-dup', title: 'Release Checks', registeredAgents: ['qa-auditor'] }),
+      sampleGoal({ goalId: 'd3333333-same', title: 'Same Agent Title', registeredAgents: ['bot-a'] }),
+      sampleGoal({ goalId: 'e4444444-same', title: 'Same Agent Title', registeredAgents: ['bot-a'] }),
+    ],
+    [],
+    [],
+  );
+  const map = duplicateGoalDisambiguators(items);
+  assert.equal(map.has('a7c4e912-unique-uuid'), false);
+  assert.equal(map.get('b1111111-dup'), 'release-reviewer');
+  assert.equal(map.get('c2222222-dup'), 'qa-auditor');
+  assert.equal(map.get('d3333333-same'), 'd33333');
+  assert.equal(map.get('e4444444-same'), 'e44444');
+});
+
+test('GoalsPage filters, searches, hides raw UUIDs, and routes row and main-chat clicks cleanly', async () => {
+  const goals: LoopxGoal[] = [
+    sampleGoal({
+      goalId: 'a7c4e912-3b08-4f5d-9c21-6e8b4d02f11a',
+      title: 'Payment reconciliation retry hardening',
+      status: 'active_state_user_gate',
+      registeredAgents: ['reconcile-worker'],
+    }),
+    sampleGoal({
+      goalId: '3e9b71c4-8a12-40d9-b614-1f90c22e8a05',
+      title: 'Edge cache invalidation verification',
+      registeredAgents: ['edge-auditor'],
+    }),
+    sampleGoal({
+      goalId: '77c901af-8e23-419b-904d-5e1a8b63c204',
+      title: 'Cold archive lifecycle study',
+      status: 'stopped',
+      activationState: 'stopped',
+    }),
+  ];
+  const attention: LoopxAttention[] = [
+    sampleAttention({
+      goalId: goals[0]!.goalId,
+      waitingOn: 'user',
+      topTodo: { text: 'Approve 5s timeout threshold', priority: 'P1', claimedBy: null, updatedAt: '2026-12-08T11:30:00Z' },
+    }),
+  ];
+  const opened: GoalsDirectoryItem[] = [];
+  const mainOpened: GoalsDirectoryItem[] = [];
+  let retries = 0;
+
+  let renderer!: ReactTestRenderer;
+  await act(async () => {
+    renderer = TestRenderer.create(createElement(GoalsPage, {
+      goals,
+      attention,
+      threads: [sampleThread('t-pay', goals[0]!.goalId)],
+      pending: false,
+      failure: null,
+      onRetry() { retries += 1; },
+      onOpenGoal(item) { opened.push(item); },
+      onOpenMainChat(item) { mainOpened.push(item); },
+    }));
+  });
+
+  // Zero raw UUIDs rendered in visible row copy.
+  const collectText = (node: unknown): string => {
+    if (typeof node === 'string') return node;
+    if (Array.isArray(node)) return node.map(collectText).join(' ');
+    if (node && typeof node === 'object' && 'children' in node) {
+      return collectText((node as { children?: unknown }).children);
+    }
+    return '';
+  };
+  const visibleText = collectText(renderer.toJSON());
+  assert.doesNotMatch(visibleText, /a7c4e912-3b08|3e9b71c4-8a12|77c901af-8e23/);
+  assert.equal(renderer.root.findAllByProps({ className: 'goals-row-trigger' }).length, 3);
+
+  // Clicking the row opens the Goal; clicking the sibling main-chat button opens the bound thread.
+  await act(async () => {
+    renderer.root.findByProps({ 'data-testid': `goals-row-${goals[0]!.goalId}` }).props.onClick();
+    renderer.root.findByProps({ 'data-testid': `goals-row-main-${goals[0]!.goalId}` }).props.onClick();
+  });
+  assert.equal(opened.length, 1);
+  assert.equal(opened[0]!.goal.goalId, goals[0]!.goalId);
+  assert.equal(mainOpened.length, 1);
+  assert.equal(mainOpened[0]!.boundThread?.id, 't-pay');
+
+  // Filter tabs narrow the list and preserve counts.
+  await act(async () => {
+    renderer.root.findByProps({ 'data-testid': 'goals-filter-paused' }).props.onClick();
+  });
+  assert.equal(renderer.root.findAllByProps({ className: 'goals-row-trigger' }).length, 1);
+
+  // Search box filters and empty state offers clear-filters recovery.
+  await act(async () => {
+    renderer.root.findByProps({ 'data-testid': 'goals-search-input' }).props.onChange({ target: { value: 'nonexistent' } });
+  });
+  assert.ok(renderer.root.findByProps({ 'data-testid': 'goals-empty' }));
+  await act(async () => {
+    renderer.root.findByProps({ 'data-testid': 'goals-clear-filters' }).props.onClick();
+  });
+  assert.equal(renderer.root.findAllByProps({ className: 'goals-row-trigger' }).length, 3);
+
+  // Error state shows explicit alert + retry without claiming empty.
+  await act(async () => {
+    renderer.update(createElement(GoalsPage, {
+      goals: [],
+      attention: [],
+      threads: [],
+      pending: false,
+      failure: 'Core service unavailable',
+      onRetry() { retries += 1; },
+      onOpenGoal() {},
+      onOpenMainChat() {},
+    }));
+  });
+  const errBox = renderer.root.findByProps({ 'data-testid': 'goals-error' });
+  await act(async () => { errBox.findByType('button').props.onClick(); });
+  assert.equal(retries, 1);
+
+  await act(async () => { renderer.unmount(); });
+});
