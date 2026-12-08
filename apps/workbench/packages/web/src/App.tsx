@@ -119,6 +119,7 @@ import { StewardSignalReview } from './components/StewardSignalReview';
 import { StewardOverview } from './components/StewardOverview';
 import { buildStewardBoardModel, useStewardSurface, type StewardBoardLaneId } from './loopx/steward-board';
 import { useLoopxStatus } from './loopx/use-status';
+import { setLoopxHostId } from './loopx/host-url';
 import { failureLabel, needsYouGoalIds, resolveStewardMonitorGoal, sortGoalTree, type LoopxGoal } from './loopx/status';
 import { fetchLarkBridgeSnapshot, resolveBoundStewardGoalId, type LarkBridgeSnapshot } from './loopx/lark-bridge';
 import { ActivityPage } from './components/ActivityPage';
@@ -398,6 +399,8 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   const host = hostId ? hosts.find((h) => h.id === hostId) : undefined;
   // Until the hub has said how the machine is, it is taken to be up: asking it is how the page finds out.
   const hostUp = !hostId || !hostsLoaded || host?.status === 'online';
+  // Sync the active host for LoopX Core proxy clients before any LoopX hooks fetch.
+  setLoopxHostId(hostId);
   // A machine that comes back gets a new client, so everything is read from it again.
   // eslint-disable-next-line react-hooks/exhaustive-deps
   const api = useMemo<Api>(() => showcase?.api ?? (token ? new Api(token, '', hostId) : new DemoApi()), [token, hostId, hostUp, showcase?.api]);
@@ -445,7 +448,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   const [todoRead, setTodoRead] = useState<{ api: Api; todos: Todo[]; failed: boolean } | null>(null);
   const todos = useMemo(() => todoRead?.api === api ? todoRead.todos : [], [api, todoRead]);
   // The LoopX core status: the Goals group, the work pages and the steward brief all read this.
-  const loopxRead = useLoopxStatus(token);
+  const loopxRead = useLoopxStatus(token, 15000, hostId);
   const loopxStatus = loopxRead.status;
   const loopxNeedsYou = useMemo(() => needsYouGoalIds(loopxStatus?.attention ?? []), [loopxStatus]);
   // What this device logged in with: the hub's own token, or a login link that runs out. A link

@@ -3472,6 +3472,7 @@ export const zh = {
   'loopx.original.error': '无法核对外部会话，请刷新后重试。',
   'loopx.original.choose': '选择 Agent',
   'loopx.goal.moreSections': '更多',
+  'loopx.original.externalReadOnly': '外部宿主 · 只读',
   'loopx.goal.stateUnavailable': 'Goal 状态暂时读不到',
   'loopx.goal.reading': '读取中…',
   'loopx.goal.openTotal': '未完成 / 总数',

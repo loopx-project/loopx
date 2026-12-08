@@ -604,3 +604,107 @@ test('probeOriginalConversations distinguishes available, confirmed empty, and C
     'confirmed session on a healthy agent still resolves available',
   );
 });
+
+test('bound external host threads render honestly as read-only rows alongside or without Core managed sessions', async t => {
+  const React = await import('react');
+  const { act, create } = await import('react-test-renderer');
+  const { OriginalConversations } = await import('../src/components/OriginalConversations.js');
+  const { t: tr } = await import('../src/i18n/index.js');
+  const flush = () => new Promise<void>(resolve => setImmediate(resolve));
+
+  const parsed = parseLoopxStatus({
+    run_history: {
+      goals: [{
+        id: 'loopx-meta',
+        display_name: 'LoopX Meta',
+        status: 'running',
+        activation_state: 'active',
+        coordination: { registered_agents: ['codex-workbench-supervisor'] },
+        host_thread_activity: {
+          schema_version: 'loopx_host_thread_activity_v0',
+          observed_at: '2026-12-08T10:45:03Z',
+          completeness: 'complete',
+          threads: [
+            {
+              agent_id: 'codex-workbench-supervisor',
+              host_surface: 'agy',
+              state: 'turn_open',
+              thread_id: 'opaque-should-stay-redacted',
+              last_event_at: '2026-12-08T10:44:59Z',
+            },
+            {
+              agent_id: 'other-agent',
+              host_surface: 'codex-app',
+              state: 'idle',
+              last_event_at: '2026-12-08T09:00:00Z',
+            },
+          ],
+        },
+      }],
+    },
+  }).goals[0]!;
+  assert.equal(parsed.hostTurns?.threads.length, 2);
+  assert.equal('threadId' in (parsed.hostTurns?.threads[0] ?? {}), false, 'opaque thread_id stays redacted');
+
+  let coreSessions: unknown[] = [];
+  t.mock.method(globalThis, 'fetch', async () => Response.json({
+    ok: true,
+    schema_version: 'loopx_chat_session_list_v1',
+    goal_id: 'loopx-meta',
+    managed_agent_id: 'codex-workbench-supervisor',
+    goal_instance_id: null,
+    sessions: coreSessions,
+  }));
+
+  let ui!: ReturnType<typeof create>;
+  try {
+    // Case 1: No Core managed session, only bound external AGY thread -> renders honest read-only row, never empty state, never clickable button.
+    await act(async () => {
+      ui = create(React.createElement(OriginalConversations, {
+        goalId: 'loopx-meta',
+        agents: ['codex-workbench-supervisor'],
+        hostTurns: parsed.hostTurns,
+        token: 'tok',
+        directReader: true,
+      }));
+      await flush();
+    });
+    const externalRows = ui.root.findAllByProps({ 'data-external-conversation': 'true' });
+    assert.equal(externalRows.length, 1, 'only the selected agent external thread is shown');
+    assert.equal(externalRows[0]!.type, 'div', 'external thread is non-interactive read-only, not a clickable Core session button');
+    const rendered = JSON.stringify(ui.toJSON());
+    assert.match(rendered, /agy/);
+    assert.ok(rendered.includes(tr('loopx.hostTurns.turn_open')));
+    assert.ok(rendered.includes(tr('loopx.original.externalReadOnly')));
+    assert.ok(!rendered.includes('opaque-should-stay-redacted'), 'raw opaque thread id is never leaked into UI');
+    assert.ok(!rendered.includes(tr('loopx.original.empty')), 'does not show empty state when external bound thread exists');
+    assert.ok(!rendered.includes('other-agent'));
+
+    // Case 2: Both a Core managed session (in list mode) and an external thread coexist cleanly.
+    coreSessions = [{
+      session_id: 'core-1',
+      goal_id: 'loopx-meta',
+      managed_agent_id: 'codex-workbench-supervisor',
+      agent_id: 'agy-cli',
+      goal_instance_id: null,
+      channel_id: 'agent.codex-workbench-supervisor',
+      session_mode: 'managed_runtime',
+      status: 'active',
+    }];
+    await act(async () => {
+      ui.update(React.createElement(OriginalConversations, {
+        goalId: 'loopx-meta',
+        agents: ['codex-workbench-supervisor'],
+        hostTurns: parsed.hostTurns,
+        token: 'tok',
+        directReader: false,
+      }));
+      await flush();
+    });
+    const buttons = ui.root.findAll(node => node.type === 'button' && node.props.className === 'goal-files-row');
+    assert.equal(buttons.length, 1, 'Core managed session stays interactive');
+    assert.equal(ui.root.findAllByProps({ 'data-external-conversation': 'true' }).length, 1, 'external bound thread coexists');
+  } finally {
+    await act(async () => ui?.unmount());
+  }
+});

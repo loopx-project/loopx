@@ -3690,3 +3690,4 @@
 .managed-goal-more-item:focus-visible { background: var(--hover); }
 .managed-goal-more-item.is-selected { background: var(--hover); font-weight: 600; }
 .managed-goal-more-sep { height: 1px; margin: 3px 6px; background: var(--border); }
+.original-external-row { cursor: default; }

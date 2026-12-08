@@ -1,4 +1,5 @@
 import { parseManagerHistory } from './manager';
+import { loopxApiPath } from './host-url';
 
 export interface OriginalConversation {
   sessionId: string;
@@ -22,8 +23,8 @@ function parseTranscriptRevision(value: unknown): string | null {
   return typeof value === 'string' && value.trim().length > 0 ? value : null;
 }
 
-async function get(path: string, token: string | undefined, signal: AbortSignal): Promise<Row> {
-  const response = await fetch(path, { headers: { Authorization: `Bearer ${token ?? ''}` }, signal });
+async function get(path: string, token: string | undefined, signal: AbortSignal, hostId?: string | null): Promise<Row> {
+  const response = await fetch(loopxApiPath(path, hostId), { headers: { Authorization: `Bearer ${token ?? ''}` }, signal });
   if (!response.ok) throw new Error('Core conversation read failed');
   const result: unknown = await response.json();
   if (!object(result) || result.ok !== true) throw new Error('Invalid Core reply');
@@ -36,9 +37,9 @@ function matches(row: unknown, goalId: string, agentId: string, instance: string
     && row.session_mode === 'managed_runtime' && row.status !== 'closed';
 }
 
-export async function originalConversations(goalId: string, agentId: string, token: string | undefined, signal: AbortSignal) {
+export async function originalConversations(goalId: string, agentId: string, token: string | undefined, signal: AbortSignal, hostId?: string | null) {
   const query = new URLSearchParams({ goal_id: goalId, managed_agent_id: agentId });
-  const result = await get(`${base}?${query}`, token, signal);
+  const result = await get(`${base}?${query}`, token, signal, hostId);
   const instance = result.goal_instance_id;
   if (result.schema_version !== 'loopx_chat_session_list_v1' || result.goal_id !== goalId || result.managed_agent_id !== agentId
     || !(instance === null || typeof instance === 'string' && instance.length > 0) || !Array.isArray(result.sessions)) {
@@ -185,7 +186,7 @@ export async function originalTaskTurn(target: OriginalConversation, token: stri
   if (turn === null && submit) {
     if (before.available !== true) throw new Error('Managed turn unavailable');
     beforePost?.();
-    const res = await fetch(path, { method: 'POST', signal, headers: { Authorization: 'Bearer ' + (token ?? ''), 'Content-Type': 'application/json' },
+    const res = await fetch(loopxApiPath(path), { method: 'POST', signal, headers: { Authorization: 'Bearer ' + (token ?? ''), 'Content-Type': 'application/json' },
       body: JSON.stringify({ agent_id: target.agentId, todo_id: attempt.todo, operation_id: attempt.operation }) });
     if (!res.ok) {
       const error: unknown = res.status === 409 ? await res.json() : null;

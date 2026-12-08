@@ -7,6 +7,7 @@ import {
   type OriginalConversation,
 } from '../loopx/original-conversations';
 import type { ManagerMessage } from '../loopx/manager';
+import type { HostTurnObservation, HostTurnThread } from '../loopx/status';
 
 import { OriginalConversationComposer } from './OriginalConversationComposer';
 import { OarSessionStatus } from './OarSessionStatus';
@@ -66,7 +67,11 @@ export function newestTurnsFirst(messages: ManagerMessage[]): ManagerMessage[] {
 
 type View = { kind: 'loading' | 'error' } | { kind: 'list'; rows: OriginalConversation[] } | { kind: 'history'; messages: ManagerMessage[] };
 
-function AgentConversations({ goalId, agentId, token, binding, directReader, active = true }: { directReader?: boolean; active?: boolean; binding?: GoalBinding | null; goalId: string; agentId: string; token?: string }) {
+function formatExternalThreadTime(row: HostTurnThread): string | null {
+  return row.lastEventAt && Number.isFinite(Date.parse(row.lastEventAt)) ? formatDateTime(row.lastEventAt) : null;
+}
+
+function AgentConversations({ goalId, agentId, token, binding, directReader, active = true, externalThreads = [] }: { directReader?: boolean; active?: boolean; binding?: GoalBinding | null; goalId: string; agentId: string; token?: string; externalThreads?: HostTurnThread[] }) {
   const [selected, select] = useState<OriginalConversation | null>(null);
   const [view, setView] = useState<View>({ kind: 'loading' });
   const [refreshError, setRefreshError] = useState(false);
@@ -196,11 +201,23 @@ function AgentConversations({ goalId, agentId, token, binding, directReader, act
     {view.kind === 'loading' && <p role="status" className="goal-empty">{t('common.loading')}</p>}
     {view.kind === 'error' && <p role="alert" className="goal-failure">{t('loopx.original.error')} <button type="button" className="ghost" onClick={() => retry(n => n + 1)}>{t('common.retry')}</button></p>}
     {view.kind === 'history' && refreshError && <p role="alert" className="goal-failure" data-original-refresh-error="true">{t('loopx.original.error')} <button type="button" className="ghost" onClick={() => manualRefreshRef.current?.()}>{t('common.retry')}</button></p>}
-    {view.kind === 'list' && (view.rows.length ? <ul className="goal-files-list">{view.rows.map(row =>
-      <li key={row.sessionId}><button type="button" className="goal-files-row" onClick={() => choose(row)}>
-        <strong>{row.updatedAt && Number.isFinite(Date.parse(row.updatedAt)) ? formatDateTime(row.updatedAt) : row.agentId}</strong>
-        <small>{row.sessionId}</small>
-      </button></li>)}</ul> : <p className="goal-empty">{t('loopx.original.empty')}</p>)}
+    {view.kind === 'list' && (view.rows.length || externalThreads.length ? <ul className="goal-files-list">
+      {view.rows.map(row =>
+        <li key={row.sessionId}><button type="button" className="goal-files-row" onClick={() => choose(row)}>
+          <strong>{row.updatedAt && Number.isFinite(Date.parse(row.updatedAt)) ? formatDateTime(row.updatedAt) : row.agentId}</strong>
+          <small>{row.sessionId}</small>
+        </button></li>)}
+      {externalThreads.map((row, index) => {
+        const observedTime = formatExternalThreadTime(row);
+        const meta = [t('loopx.original.externalReadOnly'), observedTime].filter(Boolean).join(' · ');
+        return <li key={`external:${row.host}:${index}`}>
+          <div className="goal-files-row original-external-row" data-external-conversation="true" data-host-surface={row.host} data-host-state={row.state}>
+            <strong>{row.host} · {t(`loopx.hostTurns.${row.state}`)}</strong>
+            <small>{meta}</small>
+          </div>
+        </li>;
+      })}
+    </ul> : <p className="goal-empty">{t('loopx.original.empty')}</p>)}
     {view.kind === 'history' && (view.messages.length ? <ol className="original-messages">{(directReader ? newestTurnsFirst(view.messages) : view.messages).map(message =>
       <li key={message.id}>
         <header className="original-message-meta">
@@ -224,15 +241,16 @@ function AgentConversations({ goalId, agentId, token, binding, directReader, act
   </div>;
 }
 
-export function OriginalConversations({ goalId, agents, token, binding, directReader, active = true }: { directReader?: boolean; active?: boolean; binding?: GoalBinding | null; goalId: string; agents?: string[]; token?: string }) {
+export function OriginalConversations({ goalId, agents, token, binding, directReader, active = true, hostTurns }: { directReader?: boolean; active?: boolean; binding?: GoalBinding | null; goalId: string; agents?: string[]; token?: string; hostTurns?: HostTurnObservation | null }) {
   const [chosen, choose] = useState<string | null>(null);
   if (!agents) return <p role="alert" className="goal-failure">{t('loopx.goal.stateUnavailable')}</p>;
   if (!agents.length) return <p className="goal-empty">{t('loopx.original.noAgents')}</p>;
   const agent = agents.length === 1 ? agents[0]! : chosen && agents.includes(chosen) ? chosen : null;
+  const externalThreads = agent ? (hostTurns?.threads ?? []).filter(row => row.agent === agent) : [];
   return <>
     {directReader && (agents.length === 1 || !agent) && <p className="managed-goal-agent">{agent ?? t('loopx.original.choose')}</p>}
     {agents.length > 1 && <div role="group" aria-label={t('loopx.original.choose')}>{agents.map(id =>
       <button type="button" key={id} className="ghost" aria-pressed={id === agent} onClick={() => choose(id)}>{id}</button>)}</div>}
-    {agent && <AgentConversations directReader={directReader} active={active} key={JSON.stringify([agent, token])} binding={binding} goalId={goalId} agentId={agent} token={token} />}
+    {agent && <AgentConversations directReader={directReader} active={active} key={JSON.stringify([agent, token])} binding={binding} goalId={goalId} agentId={agent} token={token} externalThreads={externalThreads} />}
   </>;
 }

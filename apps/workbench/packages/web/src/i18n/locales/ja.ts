@@ -3470,6 +3470,7 @@ export const ja: Messages = {
   'loopx.original.error': '外部セッションを確認できませんでした。更新してもう一度お試しください。',
   'loopx.original.choose': 'エージェントを選択',
   'loopx.goal.moreSections': 'その他',
+  'loopx.original.externalReadOnly': '外部ホスト · 読み取り専用',
   'loopx.goal.stateUnavailable': 'Goal の状態を読み取れません',
   'loopx.goal.reading': '読み込み中…',
   'loopx.goal.openTotal': '未完了 / 合計',
