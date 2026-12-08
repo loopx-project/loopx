@@ -31,7 +31,7 @@ import { ENVELOPED_SHA256_PATTERN } from "../content_digest.ts";
 import {
   omitUnboundExploreResultWriteback, referenceExploreResultDelivery,
 } from "../capabilities/explore_context_delivery.ts";
-import { prepareContextDelivery, restoreContextDelivery } from "./context_delivery.ts";
+import { compactTodoContextSource, prepareContextDelivery, restoreContextDelivery } from "./context_delivery.ts";
 import { updateNativeContextLifecycle } from "./native_context_lifecycle.ts";
 import {
   buildSemanticUnitFoldSwap,
@@ -977,6 +977,13 @@ function projectThinCapturedModelContext(decision: JsonObject, view: JsonObject)
     if (sourceValue === undefined) return;
     digests.set(pointer, sectionDigest16(sourceValue));
   };
+
+  // 0. Reuse quota/context_delivery's selected_todo title==text deduplication.
+  const selectedTodoRow = jsonObject(thin.selected_todo);
+  if (selectedTodoRow) {
+    const compactedSelected = jsonObject(compactTodoContextSource({todo: selectedTodoRow}).todo);
+    if (compactedSelected) thin.selected_todo = compactedSelected;
+  }
 
   // 1. Offload heavy work_context.sources (keeping metadata + per-source index/digests).
   const interaction = jsonObject(thin.interaction_contract);

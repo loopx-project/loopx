@@ -302,3 +302,32 @@ def test_write_authorized_managed_employee_executes_undeclared_todo_and_blocks_u
         assert native["effects"]["quota_spent"] is False
         todo = cli(runtime, "todo", "list", "--goal-id", actor["goal_id"], "--todo-id", todo_id)["todo"]
         assert todo["status"] == "open" and not todo["done"]
+
+
+def test_shared_execution_prompt_rules_single_owner_across_turn_driver_and_heartbeat():
+    """host_candidate, codex_cli, and heartbeat/rules share canonical rules from quota.execution_prompt_rules."""
+    from loopx.control_plane.heartbeat import rules as heartbeat_rules
+    from loopx.control_plane.quota import execution_prompt_rules as canonical_rules
+    from loopx.control_plane.turn_driver import codex_cli, host_candidate
+
+    assert host_candidate.TURN_EXECUTION_BOUNDARY_RULE is canonical_rules.TURN_EXECUTION_BOUNDARY_RULE
+    assert host_candidate.GOAL_ACCEPTANCE_READ_RULE is canonical_rules.GOAL_ACCEPTANCE_READ_RULE
+    assert host_candidate.HOST_RESULT_VISION_DELTA_GUIDANCE is canonical_rules.HOST_RESULT_VISION_DELTA_GUIDANCE
+    assert (
+        host_candidate.PUBLIC_SAFE_HOST_RESULT_EVIDENCE_GUIDANCE
+        is canonical_rules.PUBLIC_SAFE_HOST_RESULT_EVIDENCE_GUIDANCE
+    )
+    assert host_candidate.captured_context_read_instruction is canonical_rules.captured_context_read_instruction
+    assert host_candidate.ordinary_work_segment_instruction is canonical_rules.ordinary_work_segment_instruction
+    assert host_candidate.replan_prompt_instruction is canonical_rules.replan_prompt_instruction
+    assert host_candidate.goal_acceptance_prompt_instruction is canonical_rules.goal_acceptance_prompt_instruction
+
+    assert canonical_rules.AUTONOMOUS_REPLAN_SUCCESSOR_RULE in codex_cli._CODEX_MATERIAL_RESULT_INSTRUCTIONS
+    assert canonical_rules.PROGRESS_OBSERVATION_RULE in codex_cli._CODEX_MATERIAL_RESULT_INSTRUCTIONS
+    structured = canonical_rules.build_structured_result_schema_rules(
+        allow_completion=True, has_execution_profile=True,
+    )
+    assert canonical_rules.AUTONOMOUS_REPLAN_SUCCESSOR_RULE in structured
+    assert canonical_rules.PROGRESS_OBSERVATION_RULE in structured
+    assert canonical_rules.SHARED_PUBLIC_SAFE_EVIDENCE_SHORT_RULE in heartbeat_rules.HOST_LOOP_SAFETY_RULE
+    assert canonical_rules.SHARED_GATE_INDEPENDENT_WORK_RULE in heartbeat_rules.HOST_LOOP_SAFETY_RULE

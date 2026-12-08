@@ -48,8 +48,17 @@ def assert_host_task_context(model_input, source):
             "selected_todo", "execution_profile",
         ):
             if field in source:
+                expected_val = source[field]
+                if (
+                    field == "selected_todo"
+                    and isinstance(expected_val, dict)
+                    and isinstance(expected_val.get("text"), str)
+                    and expected_val.get("title") == expected_val.get("text")
+                    and "title" not in context[field]
+                ):
+                    expected_val = {k: v for k, v in expected_val.items() if k != "title"}
                 assert json.dumps(context[field], sort_keys=True, ensure_ascii=False) == json.dumps(
-                    source[field], sort_keys=True, ensure_ascii=False,
+                    expected_val, sort_keys=True, ensure_ascii=False,
                 ), field
         src_agent = source["interaction_contract"]["agent_channel"]
         ctx_agent = context["interaction_contract"]["agent_channel"]

@@ -26,6 +26,7 @@ function makeHeavyDecision(sourcePayload: string, todoNote: string): Record<stri
   const todo = {
     schema_version: "todo_item_v0",
     todo_id: "todo_primary_01",
+    title: "Deliver unified thin context projection for governed turns.",
     text: "Deliver unified thin context projection for governed turns.",
     priority: "P1",
     status: "open",
@@ -197,6 +198,9 @@ test("thin captured projection compacts >250KB decision to <=8KB with stable sec
   const cba = (thinContext1.goal_boundary as Record<string, unknown>).checkpointed_boundary_authority as Record<string, unknown>;
   assert.equal("entries" in cba, false);
   assert.deepEqual(cba.active_write_scope, ["**"]);
+  const thinSelected = thinContext1.selected_todo as Record<string, unknown>;
+  assert.equal("title" in thinSelected, false);
+  assert.equal(thinSelected.text, "Deliver unified thin context projection for governed turns.");
 
   // 2. Delta stability: mutating ONLY todoNote changes /agent_todo_summary & work_context.sources digests
   // while leaving /user_todo_summary, /goal_frontier_projection, and /goal_boundary/.../entries identical!

@@ -1,5 +1,10 @@
 """Heartbeat prompt rule constants inside the heartbeat bounded context."""
 
+from ..quota.execution_prompt_rules import (
+    SHARED_GATE_INDEPENDENT_WORK_RULE,
+    SHARED_PUBLIC_SAFE_EVIDENCE_SHORT_RULE,
+)
+
 
 DEFAULT_MATERIAL_QUEUE_RULE = "Do not consume the learning material queue unless the user explicitly asks."
 DEFAULT_PERMISSION_RULE = "Reuse existing authorization for the current action; ask only for missing necessary authority."
@@ -124,9 +129,9 @@ RUNTIME_EXECUTION_ROUTING_RULE = (
 )
 HOST_LOOP_SAFETY_RULE = (
     "Follow user authority and repository rules. "
-    "Protect credentials/private material; "
-    "publish public-safe evidence. Destructive Git/production requires explicit authorization. "
-    "Gate only the affected path; continue independent allowed work. " + DEFAULT_PERMISSION_RULE
+    f"{SHARED_PUBLIC_SAFE_EVIDENCE_SHORT_RULE} "
+    "Destructive Git/production requires explicit authorization. "
+    f"{SHARED_GATE_INDEPENDENT_WORK_RULE} " + DEFAULT_PERMISSION_RULE
 )
 HEARTBEAT_TURN_BOOTSTRAP_RULE = (
     "Per wake, replace `<current_time_iso>` once. Run assignment and guard as separate "
