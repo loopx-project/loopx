@@ -26,8 +26,10 @@ from ...todos.todo_semantics import (
 )
 from ...todos.user_gate import open_todo_count as _open_todo_count
 from ...work_items.autonomous_replan_ack import autonomous_replan_ack_matches_frontier
+from ...work_items.autonomous_replan_policy import AUTONOMOUS_REPLAN_DEFAULT_STOP_CONDITION
 from ...work_items.autonomous_replan_obligation import (
     MONITOR_NO_CHANGE_STREAK_THRESHOLD,
+    build_autonomous_replan_obligation_payload,
     ensure_replan_novelty_policy,
     with_replan_novelty_guidance,
 )
@@ -886,6 +888,31 @@ def build_goal_frontier_projection_context_from_status(
         monitor_lane_semantically_valid=not goal_vision_state_is_closed(_as_dict(latest_agent_vision).get("state")),
         capability_obligation=_opt_dict(bounded_research.get("obligation")),
     )
+    if (
+        frontier_replan_obligation is None and replan_obligation is None
+        and goal_status == "active" and agent_id and agent_todo_source_items
+        and not vision_wait_state and not selectable_advancement_count
+        and not _ready_deferred_successor_count(agent_todo_summary, agent_id=agent_id)
+        and not _blocking_user_open_count(user_todo_summary)
+        and not _blocking_handoff_gate_count(agent_todo_summary, agent_id=agent_id)
+        and not safe_non_negative_int(summary.get("monitor_due_count"))
+        and any(todo.get("status") == "blocked" for todo in agent_todo_source_items)
+    ):
+        from ...work_items.replan_context_codec import project_blocked_backlog_trigger
+
+        trigger = project_blocked_backlog_trigger(
+            agent_id=agent_id, source_status=status_payload, todo_items=agent_todo_source_items,
+        )
+        if trigger is not None:
+            frontier_replan_obligation = build_autonomous_replan_obligation_payload(
+                schema_version="autonomous_replan_obligation_v0", stall_threshold=1,
+                trigger_count=1, triggers=[trigger], guidance_actions=[], todo_actions=[],
+                stop_condition=AUTONOMOUS_REPLAN_DEFAULT_STOP_CONDITION, agent_id=agent_id,
+                recommended_action=(
+                    "Review the bounded stale blocked Todo candidates against current Goal evidence and authority. "
+                    "Use existing lifecycle operations for any authorized disposition."
+                ),
+            )
     capability_transitions, frontier_transition_ack = _resolve_frontier_obligation_ack(
         bounded_research=bounded_research, frontier_replan_obligation=frontier_replan_obligation,
         agent_todo_summary=agent_todo_summary, agent_id=agent_id,

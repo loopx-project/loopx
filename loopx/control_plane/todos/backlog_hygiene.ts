@@ -681,7 +681,7 @@ export function triageTodoBacklogHygiene(
 export function projectUnconditionedBlockedReview(
   todos: readonly unknown[], agent: string, observedAt: string,
 ) {
-  const candidates = new Set<string>();
+  const candidates = new Map<string, Record<string, unknown>>();
   for (const raw of todos) {
     if (!isRecord(raw) || raw.role !== "agent" || raw.task_class !== "advancement_task" ||
         raw.status !== "blocked" || (raw.archive_state != null && raw.archive_state !== "active") ||
@@ -689,7 +689,7 @@ export function projectUnconditionedBlockedReview(
         (raw.claimed_by != null && raw.claimed_by !== agent) ||
         (Array.isArray(raw.excluded_agents) && raw.excluded_agents.includes(agent))) continue;
     const todoId = optionalTrimmedString(raw.todo_id);
-    if (todoId) candidates.add(todoId.toLowerCase());
+    if (todoId) candidates.set(todoId.toLowerCase(), raw);
   }
   if (!candidates.size) return null;
 
@@ -698,8 +698,17 @@ export function projectUnconditionedBlockedReview(
     finding => candidates.has(finding.todo_id) && finding.severity === "high",
   );
   if (!report.findings.length) return null;
+  const frontierRevision = sha256Hex(canonicalJson(report.findings.map(finding => {
+    const source = candidates.get(finding.todo_id)!;
+    return {
+      todo_id: finding.todo_id, finding_code: finding.finding_code,
+      claimed_by: finding.claimed_by, priority: finding.priority,
+      updated_at: source.updated_at ?? source.created_at ?? null,
+    };
+  }).sort((a, b) => a.todo_id.localeCompare(b.todo_id))));
   return {
     observed_at: report.observed_at,
+    frontier_revision: frontierRevision,
     findings: report.findings,
     truncated_finding_count: report.truncated_finding_count,
     guidance: "Review current Todo and authority before changing lifecycle. This evidence does not reopen, transfer, or archive work.",

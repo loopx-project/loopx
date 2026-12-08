@@ -178,6 +178,38 @@ def goal_context_facts(status: Mapping[str, Any] | None, goal_id: str, acceptanc
     return facts
 
 
+_BACKLOG_TODO_FIELDS = (
+    "todo_id", "role", "status", "claimed_by", "task_class", "priority", "reason",
+    "archive_state", "resume_when", "resume_condition", "updated_at", "created_at", "excluded_agents",
+)
+
+
+def _backlog_observed_at(status: Mapping[str, Any] | None) -> str | None:
+    envelope = status.get("projection_envelope") if status is not None else None
+    if not isinstance(envelope, Mapping) or envelope.get("fresh") is not True or envelope.get("complete") is not True:
+        return None
+    observed_at = envelope.get("observed_at")
+    return observed_at if isinstance(observed_at, str) else None
+
+
+def project_blocked_backlog_trigger(
+    *, agent_id: str, source_status: Mapping[str, Any], todo_items: Iterable[Mapping[str, Any]],
+) -> dict[str, Any] | None:
+    from .replan_history_codec import project_replan_request
+
+    observed_at = _backlog_observed_at(source_status)
+    if observed_at is None:
+        return None
+    try:
+        return cast(dict[str, Any] | None, project_replan_request({
+            "operation": "blocked_backlog_review", "agent_id": agent_id,
+            "todo_items": [{key: item[key] for key in _BACKLOG_TODO_FIELDS if key in item} for item in todo_items],
+            "backlog_observed_at": observed_at,
+        }, method="work_item.replan_context")["trigger"])
+    except EffectRuntimeRejected as exc:
+        raise ValueError(str(exc)) from None
+
+
 def project_replan_context(
     *, goal_id: str, agent_id: str | None, runs: Iterable[Mapping[str, Any]],
     obligation: Mapping[str, Any] | None = None, evidence_ref: str | None = None,
@@ -200,16 +232,9 @@ def project_replan_context(
     todo_fields = (
         "todo_id", "goal_id", "role", "status", "claimed_by", "task_class", "action_kind",
     )
-    envelope = source_status.get("projection_envelope") if source_status is not None else None
-    backlog_observed_at = None
-    if evidence_ref is None and obligation and agent_id and isinstance(envelope, Mapping):
-        observed_at = envelope.get("observed_at")
-        if envelope.get("fresh") is True and envelope.get("complete") is True and isinstance(observed_at, str):
-            backlog_observed_at = observed_at
-            todo_fields += (
-                "priority", "reason", "archive_state", "resume_when", "resume_condition",
-                "updated_at", "created_at", "excluded_agents",
-            )
+    backlog_observed_at = _backlog_observed_at(source_status) if evidence_ref is None and obligation and agent_id else None
+    if backlog_observed_at is not None:
+        todo_fields = (*_BACKLOG_TODO_FIELDS, "goal_id", "action_kind")
     try:
         return cast(dict[str, Any], project_replan_request({
             "operation": "resolve" if evidence_ref is not None else "project",

@@ -4282,6 +4282,91 @@ def test_admitted_replan_reviews_a_bounded_scope_of_unconditioned_blocked_work(
     assert _spend_run_count(runtime) == 0
 
 
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_blocked_backlog_reviews_once_per_unchanged_frontier(
+    tmp_path: Path, provider: str,
+) -> None:
+    project, runtime, registry = _write_fixture(tmp_path)
+    state = project / f".codex/goals/{GOAL_ID}/ACTIVE_GOAL_STATE.md"
+    state.write_text(state.read_text().replace("status: active-read-only", "status: active").replace(
+        f"todo_id={TODO_ID} status=open",
+        f"todo_id={TODO_ID} status=blocked reason=awaiting_evidence updated_at=2000-01-01T00%3A00%3A00Z",
+    ))
+    config = json.loads(registry.read_text())
+    config["goals"][0]["status"] = "active"
+    registry.write_text(json.dumps(config))
+    _initialize_fixture_authority(project, runtime, provider=provider, handoff_mode="hard_lease")
+    turn = "stale-blocked-review"
+    rc, guard = _check_codex_quota(registry, runtime, turn)
+    assert rc == 0 and guard["effective_action"] == "autonomous_replan_required", guard.get("reason")
+    obligation = guard["autonomous_replan_obligation"]
+    assert obligation["triggers"][0]["kind"] == "unconditioned_blocked_backlog"
+    assert obligation["triggers"][0]["todo_ids"] == [TODO_ID]
+    assert obligation["replan_context"]["backlog_hygiene"]["findings"][0]["todo_id"] == TODO_ID
+    identity = guard["heartbeat_receipt"]["settlement_identity"]
+    rc, replay = _check_codex_quota(registry, runtime, turn)
+    assert rc == 0 and replay["heartbeat_receipt"]["settlement_identity"] == identity
+    assert replay["autonomous_replan_obligation"]["obligation_id"] == obligation["obligation_id"]
+
+    evidence = "evidence:blocked-frontier-source-read"
+    vision = tmp_path / "backlog-review-vision.json"
+    vision.write_text(json.dumps({
+        "schema_version": "goal_vision_replan_contract_v0",
+        "state": "vision_patch_proposed",
+        "vision_patch": {"acceptance_summary": "Review the existing block against authoritative evidence."},
+        "stride_decision": guard["replan_action_packet"]["stride_control"]["minimal_example"],
+        "path_delta": {
+            "schema_version": "goal_path_delta_v0",
+            "outcome": "continue",
+            "prior_assumption": "The blocked fixture needs current review.",
+            "observed_reality": "The canonical fixture still records missing upstream evidence.",
+            "retained": ["The original Todo remains blocked pending its source evidence."],
+            "evidence_refs": [evidence],
+        },
+    }))
+    refresh = (
+        "refresh-state", "--goal-id", GOAL_ID, "--agent-id", AGENT_ID,
+        "--replan-obligation-id", obligation["obligation_id"], "--turn-instance-id", turn,
+        "--classification", "review_blocked_frontier", "--delivery-batch-scale", "single_surface",
+        "--delivery-outcome", "outcome_progress", "--delivery-boundary", "semantic_closeout",
+        "--agent-vision-json", str(vision), "--progress-evidence-id", evidence,
+        "--progress-scope", "agent_lane", "--progress-result-class", "advanced",
+        "--progress-work-item-id", obligation["obligation_id"],
+        "--settle-turn", "--settlement-receipt", "--no-global-sync", "--suppress-external-sinks",
+    )
+    rc, settled = _run_cli(registry, runtime, *refresh)
+    assert rc == 0 and settled["settlement_result"]["ok"], settled.get("error") or settled.get("reason")
+    assert settled["settlement_identity"] == identity
+    rc, settled_again = _run_cli(registry, runtime, *refresh)
+    assert rc == 0 and settled_again["settlement_result"]["ok"], settled_again.get("error")
+    assert _spend_run_count(runtime) == 1
+
+    rc, current = _run_cli(registry, runtime, "todo", "list", "--goal-id", GOAL_ID, "--todo-id", TODO_ID)
+    assert rc == 0 and current["todo"]["status"] == "blocked"
+    rc, next_turn = _check_codex_quota(registry, runtime, "unchanged-blocked-frontier")
+    assert rc == 0 and next_turn["effective_action"] == "agent_scope_wait", next_turn.get("reason")
+    assert not next_turn.get("autonomous_replan_obligation")
+
+    from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
+    from tests.control_plane.canonical_authority_fixture import advance_canonical_fixture_authority
+
+    changed = read_fixture_todos(state)
+    source = next(item for item in changed if item["todo_id"] == TODO_ID)
+    source.update(updated_at="2001-01-01T00:00:00Z", reason="Review changed upstream evidence.")
+    advance_canonical_fixture_authority(
+        runtime, GOAL_ID, build_todo_runtime_shadow_projection(
+            goal_id=GOAL_ID, todos=changed, handoff_mode="hard_lease", leases=[],
+        ),
+        operation_id="backlog-review-fixture-source-changed",
+    )
+    rc, updated = _check_codex_quota(registry, runtime, "changed-blocked-frontier")
+    assert rc == 0 and updated["effective_action"] == "autonomous_replan_required", updated.get("reason")
+    revised = updated["autonomous_replan_obligation"]
+    assert revised["obligation_id"] != obligation["obligation_id"]
+    assert revised["triggers"][0]["todo_ids"] == [TODO_ID]
+    assert _spend_run_count(runtime) == 1
+
+
 def test_todoless_blocked_replan_settles_read_only_external_evidence_without_worktree(
     tmp_path: Path,
 ) -> None:

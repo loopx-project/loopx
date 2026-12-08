@@ -1094,6 +1094,17 @@ export function projectReplanContext(
   const request = requireJsonObject(value, "replan context request");
   const settled = read ? {read, readExecutedMeasurements: measurements?.executedCandidateMeasurements} : undefined;
   if (request.operation === "validate") return validateReplanContext(request.context);
+  if (request.operation === "blocked_backlog_review") {
+    const review = projectUnconditionedBlockedReview(
+      objects(request.todo_items, "Todo source"), identifier(request.agent_id, "agent_id"),
+      requireNonEmptyString(request.backlog_observed_at, "backlog_observed_at"),
+    );
+    return {trigger: review ? {
+      kind: "unconditioned_blocked_backlog",
+      frontier_revision: review.frontier_revision,
+      todo_ids: review.findings.map(finding => finding.todo_id),
+    } : null};
+  }
   if (request.operation !== "project" && request.operation !== "resolve" && request.operation !== "review_evidence" &&
       request.operation !== "todo_meta_goal") {
     throw new EffectRuntimeRequestError("unsupported replan context operation");

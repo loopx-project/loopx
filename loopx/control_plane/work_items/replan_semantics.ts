@@ -40,7 +40,10 @@ const ACCEPTANCE_HOLD_TRIGGERS = new Set(["goal_acceptance_stale", "goal_accepta
 // A vision gap dominates the ordinary outcome gap's discharge policy, so the
 // same scalar receipt can retain a mixed review after its work links change.
 const SCALAR_REVIEW_KINDS = new Set(["goal_outcome_uncovered", "vision_acceptance_gap", "monitor_no_change_streak"]);
-const RECONSTRUCTIBLE_REVIEW_KINDS = new Set([...SCALAR_REVIEW_KINDS, "periodic_review_due"]);
+const UNCONDITIONED_BLOCKED_BACKLOG = "unconditioned_blocked_backlog";
+const RECONSTRUCTIBLE_REVIEW_KINDS = new Set([
+  ...SCALAR_REVIEW_KINDS, "periodic_review_due", UNCONDITIONED_BLOCKED_BACKLOG,
+]);
 const INCOMING_DELEGATION_REVIEW_KIND = "unlinked_incoming_delegation";
 
 export function readDelegationReviewFrontierRevision(kind: unknown, value: unknown): string | null {
@@ -582,7 +585,8 @@ export function requiredSemanticOutcomes(obligation: JsonObject): SemanticOutcom
   // after a current evidenced decision, without inventing progress or a Todo.
   // Explicit capability/acceptance outcome restrictions above still apply.
   return requiresStrideDecision(obligation) || kinds.some(kind => kind === "long_todo_chain" ||
-    kind === "periodic_review_due" || kind === "workspace_guard_stall" || EXTERNAL_REVIEW_TRIGGERS.has(kind))
+    kind === "periodic_review_due" || kind === "workspace_guard_stall" ||
+    kind === UNCONDITIONED_BLOCKED_BACKLOG || EXTERNAL_REVIEW_TRIGGERS.has(kind))
     ? ["fresh_vision_path_outcome", ...PROGRESS_OUTCOMES] : [...PROGRESS_OUTCOMES];
 }
 
