@@ -198,8 +198,8 @@ def deliver_lark_markdown_reply(
         )
         if repairs:
             result["rich_text_repairs"] = repairs
-        verified = bool(result.get("ok") is True and result.get("reply_verified") is True)
-        if verified and acknowledge:
+        reply_verified = bool(result.get("reply_verified") is True)
+        if reply_verified and acknowledge:
             ack = acknowledge_lark_event_inbox(
                 project=project,
                 config_path=config_path,
@@ -222,7 +222,12 @@ def deliver_lark_markdown_reply(
                     runner=effective_runner,
                     fail_open=True,
                 )
-                result["reaction_cleanup_verified"] = bool(cleanup.get("ok") is True)
+                cleanup_ok = bool(cleanup.get("ok") is True)
+                result["reaction_cleanup_verified"] = cleanup_ok
+                if cleanup_ok:
+                    result["ok"] = True
+                    result["status"] = "sent_verified"
+                    result["blocker"] = None
         else:
             result.setdefault("source_acknowledged", False)
         return result

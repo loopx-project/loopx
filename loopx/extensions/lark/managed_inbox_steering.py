@@ -723,6 +723,94 @@ def deliver_idle_mention(
     return None
 
 
+def _reaction_cleanup_verified(cleanup: Mapping[str, Any] | None) -> bool:
+    return bool(isinstance(cleanup, Mapping) and cleanup.get("ok") is True)
+
+
+def _retry_cleanup_pending_entry(
+    entry: dict[str, Any],
+    *,
+    runner: CommandRunner | None = None,
+) -> tuple[bool, dict[str, Any]]:
+    route = str(entry.get("route") or "")
+    message_id = str(entry.get("message_id") or "")
+    project = Path(str(entry.get("project") or ""))
+    config_path = Path(str(entry.get("config_path") or ""))
+    settled_status = str(entry.get("settled_status") or "failed_cleaned")
+    cleanup = finalize_feedback(
+        project=project,
+        config_path=config_path,
+        message_id=message_id,
+        runner=runner,
+        fail_open=True,
+    )
+    if _reaction_cleanup_verified(cleanup):
+        entry["status"] = settled_status
+        entry["reaction_cleanup_verified"] = True
+        return (
+            True,
+            {
+                "route": route,
+                "message_id": message_id,
+                "status": settled_status,
+                "delivered": False,
+                "reaction_cleanup_verified": True,
+                "cleanup": cleanup,
+            },
+        )
+    entry["status"] = "cleanup_pending"
+    entry["settled_status"] = settled_status
+    entry["reaction_cleanup_verified"] = False
+    return (
+        False,
+        {
+            "route": route,
+            "message_id": message_id,
+            "status": "cleanup_pending",
+            "delivered": False,
+            "reaction_cleanup_verified": False,
+            "cleanup": cleanup,
+        },
+    )
+
+
+def _reconcile_cleanup_pending_binding(
+    path: Path,
+    *,
+    session_id: str,
+    runner: CommandRunner | None = None,
+) -> list[dict[str, Any]]:
+    if not path.is_file():
+        return []
+    with exclusive_file_lock(
+        _delivery_binding_lock_path(path),
+        operation="managed_steering_delivery_binding",
+    ):
+        binding = _load_delivery_binding(path)
+        if binding is None or binding.get("session_id") != session_id:
+            return []
+        entries = binding.get("entries")
+        if not isinstance(entries, list):
+            return []
+        results: list[dict[str, Any]] = []
+        mutated = False
+        for entry in entries:
+            if not isinstance(entry, dict) or entry.get("status") != "cleanup_pending":
+                continue
+            if not str(entry.get("message_id") or ""):
+                continue
+            cleaned, outcome = _retry_cleanup_pending_entry(entry, runner=runner)
+            if cleaned:
+                mutated = True
+            results.append(outcome)
+        if mutated:
+            try:
+                write_private_json_atomic(path, binding)
+            except OSError:
+                pass
+        return results
+
+
 def finalize_managed_inbox_mention_turn(
     controller: Any,
     *,
@@ -762,7 +850,18 @@ def finalize_managed_inbox_mention_turn(
         mutated = False
         answer_text = str(response or "").strip()
         for entry in entries:
-            if not isinstance(entry, dict) or entry.get("status") != "pending":
+            if not isinstance(entry, dict):
+                continue
+            entry_status = entry.get("status")
+            if entry_status == "cleanup_pending":
+                if not str(entry.get("message_id") or ""):
+                    continue
+                cleaned, outcome = _retry_cleanup_pending_entry(entry, runner=runner)
+                if cleaned:
+                    mutated = True
+                results.append(outcome)
+                continue
+            if entry_status != "pending":
                 continue
             route = str(entry.get("route") or "")
             message_id = str(entry.get("message_id") or "")
@@ -782,39 +881,57 @@ def finalize_managed_inbox_mention_turn(
                 config_path=config_path,
                 message_id=message_id,
             ):
-                finalize_feedback(
+                cleanup = finalize_feedback(
                     project=project,
                     config_path=config_path,
                     message_id=message_id,
                     runner=runner,
                     fail_open=True,
                 )
-                entry["status"] = "already_processed"
+                cleanup_ok = _reaction_cleanup_verified(cleanup)
                 entry["source_acknowledged"] = True
+                entry["reaction_cleanup_verified"] = cleanup_ok
+                if cleanup_ok:
+                    entry["status"] = "already_processed"
+                else:
+                    entry["status"] = "cleanup_pending"
+                    entry["settled_status"] = "already_processed"
                 mutated = True
                 results.append(
                     {
                         "route": route,
                         "message_id": message_id,
-                        "status": "already_processed",
+                        "status": entry["status"],
                         "delivered": False,
+                        "reaction_cleanup_verified": cleanup_ok,
+                        "cleanup": cleanup,
                     }
                 )
                 continue
             if not answer_text:
-                finalize_feedback(
+                cleanup = finalize_feedback(
                     project=project,
                     config_path=config_path,
                     message_id=message_id,
                     runner=runner,
                     fail_open=True,
                 )
+                cleanup_ok = _reaction_cleanup_verified(cleanup)
+                entry["reaction_cleanup_verified"] = cleanup_ok
+                if cleanup_ok:
+                    entry["status"] = "answer_empty"
+                else:
+                    entry["status"] = "cleanup_pending"
+                    entry["settled_status"] = "answer_empty"
+                mutated = True
                 results.append(
                     {
                         "route": route,
                         "message_id": message_id,
-                        "status": "answer_empty",
+                        "status": entry["status"],
                         "delivered": False,
+                        "reaction_cleanup_verified": cleanup_ok,
+                        "cleanup": cleanup,
                     }
                 )
                 continue
@@ -829,18 +946,31 @@ def finalize_managed_inbox_mention_turn(
                 runner=runner,
                 fail_open=True,
             )
-            delivered = bool(delivery.get("ok") is True and delivery.get("reply_verified") is True)
-            if delivered:
+            reply_verified = bool(delivery.get("reply_verified") is True)
+            cleanup_ok = bool(
+                delivery.get("ok") is True
+                and delivery.get("reaction_cleanup_verified", True) is True
+            )
+            if reply_verified and cleanup_ok:
                 entry["status"] = "delivered"
                 entry["delivered_at"] = datetime.now(timezone.utc).isoformat()
                 entry["source_acknowledged"] = bool(delivery.get("source_acknowledged"))
+                entry["reaction_cleanup_verified"] = True
+                mutated = True
+            elif reply_verified:
+                entry["status"] = "cleanup_pending"
+                entry["settled_status"] = "delivered"
+                entry["delivered_at"] = datetime.now(timezone.utc).isoformat()
+                entry["source_acknowledged"] = bool(delivery.get("source_acknowledged"))
+                entry["reaction_cleanup_verified"] = False
                 mutated = True
             results.append(
                 {
                     "route": route,
                     "message_id": message_id,
                     "status": entry["status"],
-                    "delivered": delivered,
+                    "delivered": reply_verified,
+                    "reaction_cleanup_verified": cleanup_ok,
                     "delivery": delivery,
                 }
             )
@@ -882,7 +1012,18 @@ def cleanup_failed_managed_inbox_mention_turn(
         results: list[dict[str, Any]] = []
         mutated = False
         for entry in entries:
-            if not isinstance(entry, dict) or entry.get("status") != "pending":
+            if not isinstance(entry, dict):
+                continue
+            entry_status = entry.get("status")
+            if entry_status == "cleanup_pending":
+                if not str(entry.get("message_id") or ""):
+                    continue
+                cleaned, outcome = _retry_cleanup_pending_entry(entry, runner=runner)
+                if cleaned:
+                    mutated = True
+                results.append(outcome)
+                continue
+            if entry_status != "pending":
                 continue
             message_id = str(entry.get("message_id") or "")
             if not message_id:
@@ -896,13 +1037,20 @@ def cleanup_failed_managed_inbox_mention_turn(
                 runner=runner,
                 fail_open=True,
             )
-            entry["status"] = "failed_cleaned"
+            cleanup_ok = _reaction_cleanup_verified(cleanup)
+            entry["reaction_cleanup_verified"] = cleanup_ok
+            if cleanup_ok:
+                entry["status"] = "failed_cleaned"
+            else:
+                entry["status"] = "cleanup_pending"
+                entry["settled_status"] = "failed_cleaned"
             mutated = True
             results.append(
                 {
                     "route": str(entry.get("route") or ""),
                     "message_id": message_id,
-                    "status": "failed_cleaned",
+                    "status": entry["status"],
+                    "reaction_cleanup_verified": cleanup_ok,
                     "cleanup": cleanup,
                 }
             )
@@ -920,7 +1068,7 @@ def reconcile_pending_managed_inbox_deliveries(
     session: Mapping[str, Any],
     runner: CommandRunner | None = None,
 ) -> list[dict[str, Any]]:
-    """Recover pending delivery bindings for already-terminal Turns on this session."""
+    """Recover pending delivery and reaction-cleanup bindings for terminal Turns."""
     runtime_root = _managed_delivery_root(controller)
     session_id = str(session.get("session_id") or "")
     if runtime_root is None or not session_id or session.get("continue_goal") is not True:
@@ -935,9 +1083,25 @@ def reconcile_pending_managed_inbox_deliveries(
         if binding is None or binding.get("session_id") != session_id:
             continue
         entries = binding.get("entries")
-        if not isinstance(entries, list) or not any(
-            isinstance(row, Mapping) and row.get("status") == "pending" for row in entries
-        ):
+        if not isinstance(entries, list):
+            continue
+        has_cleanup_pending = any(
+            isinstance(row, Mapping) and row.get("status") == "cleanup_pending"
+            for row in entries
+        )
+        has_pending = any(
+            isinstance(row, Mapping) and row.get("status") == "pending"
+            for row in entries
+        )
+        if has_cleanup_pending:
+            settled.extend(
+                _reconcile_cleanup_pending_binding(
+                    path,
+                    session_id=session_id,
+                    runner=runner,
+                )
+            )
+        if not has_pending:
             continue
         turn_id = str(binding.get("turn_id") or "")
         if not turn_id:

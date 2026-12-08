@@ -38,6 +38,8 @@ class _FakeLarkRunner:
         self.calls: list[list[str]] = []
         self.created_reactions: list[tuple[str, str, str]] = []
         self.deleted_reactions: list[tuple[str, str]] = []
+        self.active_reactions: dict[str, list[dict[str, Any]]] = {}
+        self.fail_onit_delete = False
         self.sent_replies: list[dict[str, Any]] = []
         self._messages: dict[str, dict[str, Any]] = {}
         self._seq = 0
@@ -70,6 +72,9 @@ class _FakeLarkRunner:
             emoji = data["reaction_type"]["emoji_type"]
             reaction_id = f"react_{self._seq}_{emoji}"
             self.created_reactions.append((message_id, emoji, reaction_id))
+            self.active_reactions.setdefault(message_id, []).append(
+                {"reaction_id": reaction_id, "reaction_type": {"emoji_type": emoji}}
+            )
             return {
                 "returncode": 0,
                 "stdout": json.dumps({"ok": True, "data": {"reaction_id": reaction_id}}),
@@ -78,10 +83,30 @@ class _FakeLarkRunner:
         if call[3:6] == ["im", "reactions", "delete"]:
             message_id = call[call.index("--message-id") + 1]
             reaction_id = call[call.index("--reaction-id") + 1]
+            if self.fail_onit_delete and "OnIt" in reaction_id:
+                return {
+                    "returncode": 1,
+                    "stdout": "",
+                    "stderr": "transient reaction delete failure",
+                }
             self.deleted_reactions.append((message_id, reaction_id))
+            self.active_reactions[message_id] = [
+                row
+                for row in self.active_reactions.get(message_id, [])
+                if row.get("reaction_id") != reaction_id
+            ]
             return {
                 "returncode": 0,
                 "stdout": json.dumps({"ok": True}),
+                "stderr": "",
+            }
+        if call[3:6] == ["im", "reactions", "list"]:
+            message_id = call[call.index("--message-id") + 1]
+            return {
+                "returncode": 0,
+                "stdout": json.dumps(
+                    {"ok": True, "data": {"items": list(self.active_reactions.get(message_id, []))}}
+                ),
                 "stderr": "",
             }
         if "+messages-reply" in call or "+messages-send" in call:
@@ -789,3 +814,221 @@ def test_reconcile_recovers_after_crash_from_binding_or_core_steering_receipt(
         service.controller, session=session, runner=runner
     ) == []
     assert len(runner.sent_replies) == 1
+
+
+def test_transient_reaction_delete_failure_persists_cleanup_pending_and_recovers(
+    tmp_path: Path, monkeypatch
+):
+    project = tmp_path / "project"
+    runtime = tmp_path / "runtime"
+    project.mkdir()
+    runtime.mkdir()
+    collector, inbox_a, _, _ = _write_multi_route_collector(project)
+    ingest_lark_event_inbox(
+        project=project,
+        config_path=inbox_a,
+        events=[
+            {
+                "schema_version": "lark_event_inbox_event_v0",
+                "event_id": "evt_cp_1_fail",
+                "message_id": "om_cp_1_fail",
+                "route_key": "group_a",
+                "chat_type": "group",
+                "thread_id": "omt_cp_1",
+                "content": "@Context Bot failed turn reaction cleanup",
+                "mentions": [{"name": "Context Bot", "id": {"open_id": "cli_test"}}],
+            },
+            {
+                "schema_version": "lark_event_inbox_event_v0",
+                "event_id": "evt_cp_2_acked",
+                "message_id": "om_cp_2_acked",
+                "route_key": "group_a",
+                "chat_type": "group",
+                "thread_id": "omt_cp_2",
+                "content": "@Context Bot already acked reaction cleanup",
+                "mentions": [{"name": "Context Bot", "id": {"open_id": "cli_test"}}],
+            },
+            {
+                "schema_version": "lark_event_inbox_event_v0",
+                "event_id": "evt_cp_3_delivered",
+                "message_id": "om_cp_3_delivered",
+                "route_key": "group_a",
+                "chat_type": "group",
+                "thread_id": "omt_cp_3",
+                "content": "@Context Bot delivered reply reaction cleanup",
+                "mentions": [{"name": "Context Bot", "id": {"open_id": "cli_test"}}],
+            },
+        ],
+        execute=True,
+    )
+    monkeypatch.setattr(steering, "native_goal_source", lambda _c, _g: (tmp_path / "reg.json", runtime))
+    monkeypatch.setattr(
+        steering,
+        "resolve_goal_project_route",
+        lambda **_kw: (
+            {"control_plane": {"lark_event_inbox": {"enabled": True, "config_path": str(collector)}}},
+            project,
+            None,
+        ),
+    )
+    monkeypatch.setattr(steering, "_resolve_lark_activation", lambda *_a, **_kw: {"ok": True})
+
+    session = {
+        "session_id": "sess-cleanup-pending",
+        "continue_goal": True,
+        "managed_agent_id": "codex",
+        "goal_id": "demo",
+        "active_turn_id": None,
+        "continuation_reply_routes": ["group_a"],
+    }
+    actor = {
+        "session_id": "sess-cleanup-pending",
+        "agent_id": "codex",
+        "goal_id": "demo",
+        "workspace_path": str(project),
+    }
+
+    enqueued_ids: set[str] = set()
+    turns_by_id: dict[str, dict[str, Any]] = {}
+    turn_counter = [0]
+    service = Mock()
+    service.store.load_session.return_value = session
+    service.store.queued_turns.return_value = []
+    service.store.turn_for_client.side_effect = lambda _sid, cid: (
+        {"turn_id": "existing"} if cid in enqueued_ids else None
+    )
+    service.store.steering_receipt.return_value = None
+    service.controller.coordination_runtime_root = runtime
+    service.controller.store.load_session.return_value = session
+    service.controller.store.load_turn.side_effect = lambda _sid, tid: turns_by_id.get(tid)
+
+    def _enqueue(**kwargs):
+        turn_counter[0] += 1
+        tid = f"turn-cp-{turn_counter[0]}"
+        enqueued_ids.add(kwargs["client_turn_id"])
+        row = {"turn_id": tid, "origin": "lark", "status": "running"}
+        turns_by_id[tid] = row
+        return row, True
+
+    service.controller.enqueue_turn.side_effect = _enqueue
+    runner = _FakeLarkRunner()
+
+    # 1. Failed Turn with transient OnIt delete failure -> persists cleanup_pending,
+    #    no reply, no ACK; transport recovers -> reconcile deletes OnIt & marks terminal.
+    turn_fail = steering.deliver_idle_mention(service, actor, "group_a", runner=runner)
+    assert turn_fail is not None
+    turns_by_id[turn_fail["turn_id"]]["status"] = "failed"
+    runner.fail_onit_delete = True
+
+    fail_cleanup = steering.cleanup_failed_managed_inbox_mention_turn(
+        service.controller, session=session, turn=turn_fail, runner=runner
+    )
+    assert len(fail_cleanup) == 1
+    assert fail_cleanup[0]["status"] == "cleanup_pending"
+    assert fail_cleanup[0]["reaction_cleanup_verified"] is False
+    assert any("OnIt" in r["reaction_id"] for r in runner.active_reactions.get("om_cp_1_fail", []))
+    assert len(runner.sent_replies) == 0
+    assert is_lark_event_inbox_processed(project=project, config_path=inbox_a, message_id="om_cp_1_fail") is False
+
+    binding_fail = steering._load_delivery_binding(
+        steering._delivery_binding_path(runtime, "sess-cleanup-pending", turn_fail["turn_id"])
+    )
+    assert binding_fail is not None
+    assert binding_fail["entries"][0]["status"] == "cleanup_pending"
+    assert binding_fail["entries"][0]["settled_status"] == "failed_cleaned"
+
+    runner.fail_onit_delete = False
+    recovered_fail = steering.reconcile_pending_managed_inbox_deliveries(
+        service.controller, session=session, runner=runner
+    )
+    assert len(recovered_fail) == 1
+    assert recovered_fail[0]["status"] == "failed_cleaned"
+    assert recovered_fail[0]["reaction_cleanup_verified"] is True
+    assert runner.active_reactions.get("om_cp_1_fail", []) == []
+    assert len(runner.sent_replies) == 0
+    assert is_lark_event_inbox_processed(project=project, config_path=inbox_a, message_id="om_cp_1_fail") is False
+    assert steering.reconcile_pending_managed_inbox_deliveries(
+        service.controller, session=session, runner=runner
+    ) == []
+
+    # 2. Already-ACKed Turn with transient OnIt delete failure -> persists cleanup_pending,
+    #    no duplicate reply; transport recovers -> reconcile deletes OnIt & marks terminal.
+    turn_acked = steering.deliver_idle_mention(service, actor, "group_a", runner=runner)
+    assert turn_acked is not None
+    turns_by_id[turn_acked["turn_id"]]["status"] = "completed"
+    turns_by_id[turn_acked["turn_id"]]["response"] = "manual reply already sent"
+    acknowledge_lark_event_inbox(
+        project=project, config_path=inbox_a, message_ids=["om_cp_2_acked"], execute=True
+    )
+    runner.fail_onit_delete = True
+
+    acked_res = steering.finalize_managed_inbox_mention_turn(
+        service.controller,
+        session=session,
+        turn=turn_acked,
+        response="manual reply already sent",
+        runner=runner,
+    )
+    assert len(acked_res) == 1
+    assert acked_res[0]["status"] == "cleanup_pending"
+    assert acked_res[0]["delivered"] is False
+    assert acked_res[0]["reaction_cleanup_verified"] is False
+    assert len(runner.sent_replies) == 0
+    assert any("OnIt" in r["reaction_id"] for r in runner.active_reactions.get("om_cp_2_acked", []))
+
+    binding_acked = steering._load_delivery_binding(
+        steering._delivery_binding_path(runtime, "sess-cleanup-pending", turn_acked["turn_id"])
+    )
+    assert binding_acked is not None
+    assert binding_acked["entries"][0]["status"] == "cleanup_pending"
+    assert binding_acked["entries"][0]["settled_status"] == "already_processed"
+
+    runner.fail_onit_delete = False
+    recovered_acked = steering.reconcile_pending_managed_inbox_deliveries(
+        service.controller, session=session, runner=runner
+    )
+    assert len(recovered_acked) == 1
+    assert recovered_acked[0]["status"] == "already_processed"
+    assert recovered_acked[0]["reaction_cleanup_verified"] is True
+    assert runner.active_reactions.get("om_cp_2_acked", []) == []
+    assert len(runner.sent_replies) == 0
+    assert steering.reconcile_pending_managed_inbox_deliveries(
+        service.controller, session=session, runner=runner
+    ) == []
+
+    # 3. Completed Turn where Markdown post reply + ACK succeed, but OnIt delete fails
+    #    transiently -> persists cleanup_pending (settled_status=delivered); transport
+    #    recovers -> reconcile clears OnIt WITHOUT sending a duplicate reply!
+    turn_deliv = steering.deliver_idle_mention(service, actor, "group_a", runner=runner)
+    assert turn_deliv is not None
+    turns_by_id[turn_deliv["turn_id"]]["status"] = "completed"
+    turns_by_id[turn_deliv["turn_id"]]["response"] = "最终 Markdown 结果"
+    runner.fail_onit_delete = True
+
+    deliv_res = steering.finalize_managed_inbox_mention_turn(
+        service.controller,
+        session=session,
+        turn=turn_deliv,
+        response="最终 Markdown 结果",
+        runner=runner,
+    )
+    assert len(deliv_res) == 1
+    assert deliv_res[0]["status"] == "cleanup_pending"
+    assert deliv_res[0]["delivered"] is True
+    assert deliv_res[0]["reaction_cleanup_verified"] is False
+    assert len(runner.sent_replies) == 1
+    assert is_lark_event_inbox_processed(project=project, config_path=inbox_a, message_id="om_cp_3_delivered") is True
+    assert any("OnIt" in r["reaction_id"] for r in runner.active_reactions.get("om_cp_3_delivered", []))
+
+    runner.fail_onit_delete = False
+    recovered_deliv = steering.reconcile_pending_managed_inbox_deliveries(
+        service.controller, session=session, runner=runner
+    )
+    assert len(recovered_deliv) == 1
+    assert recovered_deliv[0]["status"] == "delivered"
+    assert recovered_deliv[0]["reaction_cleanup_verified"] is True
+    assert runner.active_reactions.get("om_cp_3_delivered", []) == []
+    assert len(runner.sent_replies) == 1  # Zero duplicate replies!
+    assert steering.reconcile_pending_managed_inbox_deliveries(
+        service.controller, session=session, runner=runner
+    ) == []
