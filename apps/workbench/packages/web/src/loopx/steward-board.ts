@@ -295,6 +295,7 @@ export function formatSupervisionActionsLocalized(actions: readonly StewardSuper
 
 function inlineCardPriority(card: StewardInlineCard): number {
   switch (card.kind) {
+    case 'escalation_approval':
     case 'plan_approval':
     case 'thread_approval':
       return 0;
