@@ -1459,12 +1459,28 @@ class ChatRequestHandler(
                 return self._send_json(service.publish(body), status=202)
             if operation == "control" and set(body) == {"requester", "recipient", "request_id", "control", "parameters"}:
                 return self._send_json(service.control(body))
+            review_fields = {"requester", "todo_id", "bundle_sha256"}
+            if operation == "deliver_report_review" and set(body) in (review_fields, review_fields | {"cadence_window"}):
+                from .capabilities.periodic_report.review import deliver_report_review
+
+                if not is_loopback_host(str(self.server.server_address[0])):
+                    return self._send_error("Steward report delivery requires a loopback Chat server.", status=403)
+                controller = self.server.runtime_controller
+                try:
+                    return self._send_json(deliver_report_review(registry_path=controller.registry_path,
+                        runtime_root=service.root, session_store=controller.store,
+                        bindings=controller.project_contexts.conversation_bindings, **body))
+                except OSError:
+                    return self._send_error("The Steward report could not be published", status=409,
+                                            delivery_state="unresolved")
             raise ValueError("unsupported original conversation collaboration request")
         except (ValueError, KeyError, TypeError, OSError, RuntimeError) as exc:
             self._send_error(str(exc), status=409, delivery_state="unresolved")
 
     def do_GET(self) -> None:
         path = urlparse(self.path).path
+        if path == "/api/chat/report-review-destination":
+            return self._report_review_destination()
         parts = path.strip("/").split("/")
         if self._dispatch_result_file_read(path):
             return
@@ -1627,6 +1643,8 @@ class ChatRequestHandler(
         parts = path.strip("/").split("/")
         if path == "/api/chat/collaboration":
             return self._project_collaboration(apply=True)
+        if len(parts) == 5 and parts[:3] == ["api", "chat", "report-reviews"] and parts[4] == "feedback":
+            return self._send_report_feedback(parts[3])
         if self._dispatch_chat_queue(path, apply=True):
             return
         if len(parts) == 5 and parts[:3] == ["api", "chat", "sessions"] and parts[4] == "collaboration":

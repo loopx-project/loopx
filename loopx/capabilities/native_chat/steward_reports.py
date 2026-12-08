@@ -692,13 +692,15 @@ def session_report_configuration_guard(
     previews and pauses retain it. Other destinations keep their old path.
     """
     from ..periodic_report.cadence_journal import cadence_journal_path
-    from ..periodic_report.goal_configuration import managed_session_report_destination
+    from ..periodic_report.goal_configuration import managed_session_report_destination, uses_default_review_destination
 
     reg_path, root = native_goal_source(controller, goal_id)
     current = as_dict(configuration_summary(load_goal_from_registry(reg_path, goal_id) or {}) or {})
     if (
         not managed_session_report_destination(current)
         and not managed_session_report_destination(dict(proposed or {}))
+        and not uses_default_review_destination(current)
+        and not uses_default_review_destination(dict(proposed or {}))
         and (current or proposed is not None)
     ):
         yield None
