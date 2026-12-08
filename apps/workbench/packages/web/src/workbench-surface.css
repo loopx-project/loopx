@@ -6482,6 +6482,7 @@
 .goals-search-box:focus-within { background: var(--surface); border-color: var(--border-strong); }
 .goals-search-clear { width: 22px; height: 22px; }
 .goals-search-input { flex: 1 1 auto; min-width: 0; border: 0; background: transparent; color: var(--text); font: inherit; font-size: 13px; outline: none; }
+.goals-search-input::-webkit-search-cancel-button { display: none; }
 .goals-search-input::placeholder { color: var(--faint); }
 
 /* High-density borderless Goal rows */

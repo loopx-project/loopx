@@ -1086,11 +1086,15 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   const onSteward = view === 'steward' && !selectedId && !readerGoalId;
   useEffect(() => {
     if (view === 'goals' && !localCoreAvailable) {
-      setGoalRequest(null);
       setGoalOrigin(null);
-      setView('thread');
+      if (goalRequest?.goalId) {
+        setView('steward');
+      } else {
+        setGoalRequest(null);
+        setView('thread');
+      }
     }
-  }, [view, localCoreAvailable]);
+  }, [view, localCoreAvailable, goalRequest]);
   const onSchedules = view === 'schedules' && !selectedId;
   const onActivity = view === 'activity' && !selectedId;
   const onAgents = view === 'agents' && !selectedId;
@@ -2836,17 +2840,20 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   });
   const openGoalFromDirectory = (item: GoalsDirectoryItem) =>
     openGoalDestination(item.goal, item.boundThread, true);
-  const openMainChatFromDirectory = (item: GoalsDirectoryItem) => navigate(() => {
+  const openGoalBoundThread = (goalId: string, thread: Thread) => navigate(() => {
+    setBackStripDismissed(false);
+    setGoalOrigin({ goalId, threadId: thread.id });
+    setGoalRequest(null);
+    setThreadLink(null);
+    openThread(thread);
+  });
+  const openMainChatFromDirectory = (item: GoalsDirectoryItem) => {
     if (!item.boundThread) {
       openGoalFromDirectory(item);
       return;
     }
-    setBackStripDismissed(false);
-    setGoalOrigin({ goalId: item.goal.goalId, threadId: item.boundThread.id });
-    setGoalRequest(null);
-    setThreadLink(null);
-    openThread(item.boundThread);
-  });
+    openGoalBoundThread(item.goal.goalId, item.boundThread);
+  };
   const leaveGoals = () => navigate(() => {
     if (view !== 'goals' && !readerGoalId) return;
     setGoalOrigin(null);
@@ -4118,7 +4125,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
           showEmptySections={!showcase}
           threads={listedThreads}
           coreDirectory={localCoreAvailable && !merging ? {
-            active: onGoals || Boolean(readerGoalId) || fromGoalsThread,
+            active: onGoals || Boolean(readerGoalId),
             goals: loopxStatus?.goals ?? [],
             needsCount: countNeedsYouGoals(loopxStatus?.goals ?? [], loopxStatus?.attention ?? []),
             pending: loopxRead.loading && !loopxStatus,
@@ -4314,13 +4321,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
                 type="button"
                 className="ghost goals-action-btn"
                 data-testid="managed-goal-open-main"
-                onClick={() => navigate(() => {
-                  setBackStripDismissed(false);
-                  setGoalOrigin({ goalId: readerGoalId, threadId: readerGoalBoundThread.id });
-                  setGoalRequest(null);
-                  setThreadLink(null);
-                  openThread(readerGoalBoundThread);
-                })}
+                onClick={() => openGoalBoundThread(readerGoalId, readerGoalBoundThread)}
               >
                 {t('loopx.goalsPage.openMainChat')}
               </button>
@@ -4658,13 +4659,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
                 : <GoalDetails token={token} goalId={readerGoalId} goal={readerGoal} threads={threads}
                     section={goalRequest?.section ?? (readerGoal.registeredAgents?.length ? 'conversations' : 'overview')}
                     directReader onChanged={goalsChanged}
-                    onOpenConversation={readerGoalBoundThread ? () => navigate(() => {
-                      setBackStripDismissed(false);
-                      setGoalOrigin({ goalId: readerGoalId, threadId: readerGoalBoundThread.id });
-                      setGoalRequest(null);
-                      setThreadLink(null);
-                      openThread(readerGoalBoundThread);
-                    }) : undefined}
+                    onOpenConversation={readerGoalBoundThread ? () => openGoalBoundThread(readerGoalId, readerGoalBoundThread) : undefined}
                     onBrowseFiles={id => { setFilesThreadId(id); setFiles({ path: null, seq: ++filesSeq.current }); }} />}
             </article>
           </div>
