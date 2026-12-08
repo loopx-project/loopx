@@ -2,8 +2,8 @@
  * Owner-passive report review client for Core `/api/chat/report-reviews` and the daemon's
  * isolated-origin `/api/loopx/report-preview-link` sandbox.
  *
- * Reading a report never calls any Core mutation; human acceptance / revision feedback routes
- * strictly through canonical Todo actions (`review_periodic_report` User Todos).
+ * Reading a report never calls a Core mutation. Review decisions use canonical Todo
+ * actions. An explicit feedback send uses the authorized native conversation.
  */
 import { ActionError } from './actions';
 import type { TodoMutationKind } from './mutation-payload';
@@ -42,6 +42,8 @@ export interface ReportReviewDetail {
   row: ReportReviewRow;
   note: string | null;
   sourceSessionId: string | null;
+  feedbackRouteAvailable: boolean;
+  stewardFeedback: { bindingId: string; sessionId: string } | null;
   generationId: string | null;
   documentTitle: string | null;
   htmlArtifact: ReportArtifact | null;
@@ -56,10 +58,10 @@ const rec = (value: unknown): Record<string, unknown> =>
 const str = (value: unknown): string | null =>
   typeof value === 'string' && value.trim() ? value : null;
 
-async function call(token: string | undefined, path: string, signal?: AbortSignal): Promise<Record<string, unknown>> {
+async function call(token: string | undefined, path: string, signal?: AbortSignal, init: RequestInit = {}): Promise<Record<string, unknown>> {
   const res = await fetch(path, {
-    signal,
-    headers: token ? { Authorization: `Bearer ${token}` } : {},
+    ...init, signal,
+    headers: { ...init.headers, ...(token ? { Authorization: `Bearer ${token}` } : {}) },
   });
   const json = rec(await res.json().catch(() => ({})));
   if (!res.ok) {
@@ -174,6 +176,16 @@ export async function readReportReview(
   }
   const todoRaw = rec(raw.todo);
   const docRaw = rec(raw.document);
+  const sourceSessionId = str(raw.source_session_id);
+  const route = rec(raw.feedback_route);
+  const sessionId = str(route.session_id);
+  const validSession = sessionId !== null && /^[a-f0-9]{32}$/.test(sessionId);
+  const bindingId = str(route.binding_id);
+  const stewardFeedback = route.kind === 'bound' && validSession && bindingId &&
+    /^[a-f0-9]{24}$/.test(bindingId) ? { sessionId, bindingId } : null;
+  const feedbackRouteAvailable = raw.feedback_route === undefined
+    ? sourceSessionId !== null
+    : stewardFeedback !== null || (route.kind === 'managed' && validSession);
   const artifacts = parseArtifacts(raw.artifacts);
   const htmlArtifact = artifacts.find(a => a.rendererKind === 'html' || a.rendererId === 'html_artifact_v0') ?? null;
   const markdownArtifact = artifacts.find(a => a.rendererKind === 'markdown' || a.rendererId === 'markdown_v0') ?? null;
@@ -181,12 +193,32 @@ export async function readReportReview(
     goalId,
     row: parsedReview,
     note: str(todoRaw.note),
-    sourceSessionId: str(raw.source_session_id),
+    sourceSessionId,
+    feedbackRouteAvailable,
+    stewardFeedback,
     generationId: str(raw.generation_id),
     documentTitle: str(docRaw.title),
     htmlArtifact,
     markdownArtifact,
   };
+}
+
+export async function sendStewardReportFeedback(
+  token: string | undefined, detail: ReportReviewDetail, feedback: string,
+): Promise<void> {
+  const route = detail.stewardFeedback;
+  if (!route) throw new ActionError(409, 'report_feedback_route_changed', 'The feedback conversation has changed.');
+  const query = new URLSearchParams({ goal_id: detail.goalId });
+  const body = {
+    bundle_sha256: detail.row.bundleSha256, session_id: route.sessionId,
+    binding_id: route.bindingId, feedback: feedback.trim(),
+  };
+  const result = await call(token,
+    `/api/loopx/api/chat/report-reviews/${encodeURIComponent(detail.row.todoId)}/feedback?${query}`,
+    undefined, { method: 'POST', body: JSON.stringify(body), headers: { 'Content-Type': 'application/json' } });
+  if (result.ok !== true || !str(result.turn_id)) {
+    throw new ActionError(503, 'report_feedback_unavailable', 'The feedback receipt could not be verified.');
+  }
 }
 
 /**

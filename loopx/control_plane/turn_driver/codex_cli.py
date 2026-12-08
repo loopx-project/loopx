@@ -56,6 +56,7 @@ from .executor import (
 )
 from .host_binding import HostResultWithSessionCandidate
 from .host_candidate import (
+    HOST_RESULT_VISION_DELTA_GUIDANCE,
     PUBLIC_SAFE_HOST_RESULT_EVIDENCE_GUIDANCE,
     assert_turn_host_request_version,
     execution_profile_present,
@@ -827,6 +828,7 @@ def _render_prompt(
 
         instructions.append(replan_prompt_instruction(
             _mapping(model_request.get("detail_ref")), packet_path="detail_ref.replan_action_packet"))
+    instructions.append(HOST_RESULT_VISION_DELTA_GUIDANCE)
     instructions.extend(request.get("capability_instructions") or ())
     checkpointed_approval = (checked["checkpointed_write_approval"] if checked is not None
         else _mapping(envelope.get("boundary")).get("checkpointed_boundary_authority"))
@@ -1149,15 +1151,16 @@ def build_oar_codex_session_params(
     return params
 
 
-def _oar_codex_usage_observation(
+def _observe_oar_codex_usage(
     prompt_result: Mapping[str, Any],
     *,
     model: str | None,
-) -> dict[str, Any] | None:
-    """Convert OAR ``TokenTotals`` or Codex usage dict into LoopX usage counters."""
+    observe: Callable[[Mapping[str, Any]], None],
+) -> None:
+    """Emit only attributable native counters from an OAR Turn result."""
     raw = prompt_result.get("usage")
     if not isinstance(raw, Mapping):
-        return None
+        return
     if isinstance(raw.get("tokens"), Mapping):
         raw = raw["tokens"]
     elif isinstance(raw.get("total"), Mapping):
@@ -1168,7 +1171,7 @@ def _oar_codex_usage_observation(
         else str(prompt_result.get("model") or "").strip()
     )
     if not resolved_model:
-        return None
+        return
     normalized: dict[str, Any] = {}
     if "input_tokens" in raw and "output_tokens" in raw:
         normalized["input_tokens"] = raw["input_tokens"]
@@ -1181,8 +1184,10 @@ def _oar_codex_usage_observation(
         if "cacheRead" in raw:
             normalized["cached_input_tokens"] = raw["cacheRead"]
     else:
-        return None
-    return _codex_exec_usage(normalized, resolved_model)
+        return
+    measurement = _codex_exec_usage(normalized, resolved_model)
+    if measurement is not None:
+        observe(measurement)
 
 
 def _close_oar_session_quietly(
@@ -1229,6 +1234,8 @@ def _run_codex_via_oar(
     verify_oar_binary: bool = False,
 ) -> dict[str, Any]:
     """Execute one bounded Codex Turn through LoopX's persistent ``OarSessionHost``."""
+    from ..quota.turn_envelope import original_host_context_reader
+
     mcp_env = collaboration_mcp_turn_environment(
         mcp_server, turn_key=request["turn_key"], lineage=lineage, project=project,
     )
@@ -1258,6 +1265,9 @@ def _run_codex_via_oar(
 
     observed_session: list[str] = []
     prepared_input: str | None = input_text
+    recheck_original_capture = (
+        input_text is not None and "work_contract" in request and isinstance(capture.get("sha256"), str)
+    )
     with capture_codex_input_source(
         project, lambda: prepared_input, lineage["goal_id"], observed_session, resume_session_id=session_id,
     ):
@@ -1302,6 +1312,10 @@ def _run_codex_via_oar(
 
         def _prepare_prompt_payload() -> dict[str, object]:
             nonlocal prepared_input
+            # The pre-rendered prompt may have deferred guidance to the original
+            # capture. Recheck under the dispatch guard after session startup.
+            if recheck_original_capture and original_host_context_reader(request) is None:
+                prepared_input = None
             if prepared_input is None:
                 source = finalize_request(request) if finalize_request is not None else request
                 prepared_input = _prepare_codex_cli_prompt(source, **write_context)
@@ -1386,6 +1400,10 @@ def _run_codex_via_oar(
         raise BuiltInHostError("codex_cli_turn_not_completed", failure_kind="contract_rejected")
     loopx_failure = _mapping(prompt_result.get("loopx_failure"))
     if outcome.get("kind") == "failed":
+        if on_usage_observed is not None:
+            _observe_oar_codex_usage(
+                prompt_result, model=model or opened.get("model"), observe=on_usage_observed,
+            )
         raw_kind = str(loopx_failure.get("failure_kind") or "unknown")
         failure_kind = raw_kind if raw_kind in HOST_FAILURE_KINDS else "unknown"
         session_invalidated = bool(loopx_failure.get("session_invalidated"))
@@ -1402,9 +1420,9 @@ def _run_codex_via_oar(
         )
     stored_id = store_session(native_id)
     if on_usage_observed is not None:
-        observed_usage = _oar_codex_usage_observation(prompt_result, model=model)
-        if observed_usage is not None:
-            on_usage_observed(observed_usage)
+        _observe_oar_codex_usage(
+            prompt_result, model=model or opened.get("model"), observe=on_usage_observed,
+        )
 
     raw_text = str(prompt_result.get("text") or "").strip()
     try:

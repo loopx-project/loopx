@@ -748,13 +748,9 @@ def _process_turn_steps(
 
 
 def _verify_idle_terminal(
-    current_steps: list[IndexedStep],
-    *,
-    full_prompt: str,
-    read_only_review: bool,
-    idle_expired: bool,
-    timeout_fn: Callable[[str], None],
-    on_retire_active_turn: Callable[[], None],
+    current_steps: list[IndexedStep], *, full_prompt: str, read_only_review: bool,
+    idle_expired: bool, timeout_fn: Callable[[str], None],
+    on_retire_active_turn: Callable[[], None], cancel_grace_active: bool = False,
 ) -> bool:
     """Evaluate terminal idle status, tolerating cleared retries until answer settles."""
     final = current_steps[-1][1] if current_steps else {}
@@ -801,11 +797,12 @@ def _verify_idle_terminal(
             for _, step in current_steps
         )
     ):
+        if cancel_grace_active and not idle_expired:
+            return False
         on_retire_active_turn()
         raise CodexChatAgentError(
             "Antigravity ended with a cancelled step; execution may have occurred.",
-            gate=None,
-            error_code="upstream_transport_failure",
+            gate=None, error_code="upstream_transport_failure",
         )
     planner = _subdict(final, "plannerResponse")
     if cleared_retry or (

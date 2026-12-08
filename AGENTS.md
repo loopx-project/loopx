@@ -122,6 +122,12 @@ delivery, mark a completed Draft ready, read back its state and unchanged head,
 and refresh the review packet. Reviewers must obey packet authority and never
 mark another author's Draft ready without authorization. Keep exact-head review,
 required validation, first-screen evidence, and merge authorization separate.
+When receiving `REQUEST_CHANGES` (especially `[P2]`), evaluate trigger realism,
+repository architecture consistency, and repair cost vs. risk before patching; if
+the requested fix violates an established single-track repo convention or adds
+net-negative compatibility debt for a narrow synthetic or transient window,
+choose `won't fix` with cited source evidence and residual-risk disclosure on the
+PR instead of writing placating code ([review disputes](docs/development/README.md#review-disputes-and-wont-fix-decisions)).
 
 ### Merge Authority And Validation
 

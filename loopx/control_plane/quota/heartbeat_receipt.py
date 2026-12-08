@@ -40,6 +40,23 @@ from .spend_sources import TURN_SCOPED_SLOT_SPEND_SOURCES
 HEARTBEAT_RECEIPT_SCHEMA_VERSION = "heartbeat_quota_receipt_v0"
 
 
+def turn_context_heartbeat_receipt(
+    payload: Mapping[str, object],
+) -> Mapping[str, object] | None:
+    """Recognize a current heartbeat receipt after required action selection."""
+    receipt = payload.get("heartbeat_receipt")
+    if (
+        payload.get("ok") is not True
+        or payload.get("should_run") is not True
+        or not isinstance(receipt, Mapping)
+        or receipt.get("status") not in ("committed", "replayed", "upgraded")
+        or receipt.get("selection_required") is True
+        or receipt.get("settlement_binding_owed") is True
+    ):
+        return None
+    return receipt
+
+
 def _expected_goal_ref(
     goal_id: str,
     goal_ref: Mapping[str, object] | None,
@@ -114,6 +131,15 @@ def heartbeat_receipt_request_subject(event: Mapping[str, object] | None) -> dic
         "request_id", "request_revision", "request_digest", "execution_scope_sha256")}
 
 
+def heartbeat_receipt_work_lane_obligation_id(event: Mapping[str, object] | None) -> str | None:
+    """Transport a persisted work-lane obligation id from scalar event details."""
+    details = (event or {}).get("details")
+    if not isinstance(details, Mapping):
+        return None
+    raw = str(details.get("work_lane_obligation_id") or "").strip()
+    return raw or None
+
+
 @lru_cache(maxsize=256)
 def _receipt_selection(
     facts_json: str,
@@ -148,7 +174,7 @@ def _select_receipt_facts(
         details = event.get("details")
         facts.append({"run_id": event.get("run_id"), "details": {
             key: details[key] for key in (
-                "todo_id", "replan_obligation_id", "settlement_effect_id",
+                "todo_id", "replan_obligation_id", "work_lane_obligation_id", "settlement_effect_id",
                 "request_id", "request_revision", "request_digest", "execution_scope_sha256",
             ) if isinstance(details, Mapping) and key in details
         }})
@@ -264,9 +290,11 @@ def _host_dispatch_receipt_fields(
     from ..turn_driver.journal_store import TURN_KEY_RE
 
     if identity.binding_kind not in (
-        SettlementBindingKind.TODO, SettlementBindingKind.AUTONOMOUS_REPLAN,
+        SettlementBindingKind.TODO,
+        SettlementBindingKind.AUTONOMOUS_REPLAN,
+        SettlementBindingKind.WORK_LANE,
     ) or not TURN_KEY_RE.fullmatch(turn_key):
-        raise ValueError("Host dispatch requires a Todo or autonomous replan binding and its exact journal key")
+        raise ValueError("Host dispatch requires a Todo, autonomous replan or work lane binding and its exact journal key")
     previous_key = (
         previous_details.get("host_dispatch_turn_key")
         if isinstance(previous_details, Mapping) else None
@@ -442,6 +470,11 @@ def ensure_turn_heartbeat_settlement_receipt(
             "todo_id": str(identity.todo_id or ""),
             "replan_obligation_id": str(identity.replan_obligation_id or ""),
             **(dict(identity.request_subject) if identity.request_subject is not None else {}),
+            **(
+                {"work_lane_obligation_id": identity.work_lane_obligation_id}
+                if identity.work_lane_obligation_id
+                else {}
+            ),
             "settlement_effect_id": identity.effect_id,
             "stall_observation": "not_applicable",
             "source": "loopx_turn_run_once",
@@ -998,7 +1031,8 @@ def heartbeat_receipt_view(
     )
     effect_id = str(details.get("settlement_effect_id") or "").strip()
     request_subject = heartbeat_receipt_request_subject(event)
-    if (todo_id or replan_obligation_id or request_subject) and effect_id:
+    work_lane_obligation_id = heartbeat_receipt_work_lane_obligation_id(event)
+    if (todo_id or replan_obligation_id or request_subject or work_lane_obligation_id) and effect_id:
         identity = SettlementIdentity(
             goal_id=str(event.get("goal_id") or ""),
             agent_id=str(event.get("agent_id") or ""),
@@ -1006,6 +1040,7 @@ def heartbeat_receipt_view(
             turn_instance_id=turn_instance_id,
             replan_obligation_id=replan_obligation_id,
             request_subject=request_subject,
+            work_lane_obligation_id=work_lane_obligation_id,
         )
         receipt["settlement_identity"] = identity.as_dict()
         workspace_causality = delivery_workspace_causality_from_event_details(

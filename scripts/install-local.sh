@@ -20,7 +20,7 @@ Common environment variables:
   LOOPX_SKILLS_DIR=/path           Install workflow skills into this host-native root.
   LOOPX_SKILL_DEDUPE_OTHER_ROOT=1  Retire managed LoopX skill copies from the alternate well-known root.
   LOOPX_ENTRY_HOST_SURFACE=...     Bind generated $loopx to an exact host (ark-managed-agent).
-  LOOPX_INSTALL_SLASH_COMMANDS=0   Skip Codex and Claude command skills.
+  LOOPX_INSTALL_SLASH_COMMANDS=0   Skip Codex, Claude, OpenCode, and Antigravity command skills.
   LOOPX_INSTALL_OPENCODE=0         Install the OpenCode goal bridge surface.
   LOOPX_INSTALL_DESKTOP_APP=auto   Auto-install/update macOS LoopX.app (Workbench default; 1=force, 0=skip).
   LOOPX_DESKTOP_APP_DIR=/path      Destination directory for LoopX.app (default: /Applications or ~/Applications).
@@ -1006,6 +1006,28 @@ fi
 
 update_stage skills
 install_workflow_skills "$release_dir/skills" "$release_dir" "$bin_dir/loopx"
+if [[ "$install_skill" != "0" && "$skills_dir_explicit" == "0" && -z "$entry_host_surface" ]]; then
+  agy_wf_json="$(run_loopx_cli "$bin_dir/loopx" --format json workflow-skills --install --host-surface antigravity-app 2>/dev/null || true)"
+  agy_wf_line="$(LOOPX_AGY_WF_JSON="$agy_wf_json" "${LOOPX_PYTHON:-python3}" - <<'PY'
+import json
+import os
+
+try:
+    payload = json.loads(os.environ["LOOPX_AGY_WF_JSON"])
+except ValueError:
+    payload = {}
+if not isinstance(payload, dict):
+    payload = {}
+skills_dir = payload.get("skills_dir")
+if payload.get("ok") and skills_dir:
+    print(f"- antigravity skills: {skills_dir}")
+else:
+    reason = payload.get("reason") or "install check failed"
+    print(f"- antigravity skills: install attempted ({reason}); run manually: loopx workflow-skills --install --host-surface antigravity-app")
+PY
+)"
+  skill_line="${skill_line:+$skill_line$'\n'}$agy_wf_line"
+fi
 
 slash_line="- slash commands: skipped"
 install_slash_commands="${LOOPX_INSTALL_SLASH_COMMANDS:-1}"
@@ -1034,6 +1056,8 @@ if summary.get("codex_skill_dir"):
     parts.append(f"codex skills: {summary['codex_skill_dir']}")
 if summary.get("claude_skill_dir"):
     parts.append(f"claude skills: {summary['claude_skill_dir']}")
+if summary.get("antigravity_app_skill_dir"):
+    parts.append(f"antigravity skills: {summary['antigravity_app_skill_dir']}")
 if not parts:
     parts.append("no supported surfaces selected")
 print(f"- slash commands: {'; '.join(parts)} ({count_text})")

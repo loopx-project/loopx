@@ -175,6 +175,7 @@ const CANONICAL_CONSUMERS = [
   "control_plane/quota/stage_then_swap.ts",
   "control_plane/quota/turn_envelope.ts",
   "control_plane/quota/turn_envelope_references.ts",
+  "control_plane/quota/turn_envelope_scoping.ts",
   "control_plane/runtime/checkpoint_artifacts.ts",
   "control_plane/runtime/checkpoint_retention.ts",
   "control_plane/runtime/execution_identity.ts",
@@ -193,7 +194,6 @@ const CANONICAL_CONSUMERS = [
   "control_plane/verify_tree/drift_guard.ts",
   "control_plane/turn_driver/semantic_unit_fold_core.ts",
   "control_plane/turn_driver/verifier_hook_contract.ts",
-  "control_plane/verify_tree/drift_guard.ts",
   "control_plane/work_items/operation_agent_handoff.ts",
   "control_plane/work_items/goal_context_source.ts",
   "control_plane/work_items/interaction_contract.ts",
@@ -951,7 +951,7 @@ test("the owner's consumers are the pinned set, each reading a canonical export"
     .map(({ file, text }) => ({ file, names: importersInText(text, file) }));
 
   assert.deepEqual(
-    read.map((row) => row.file),
+    read.map((row) => row.file).sort(),
     [...CANONICAL_CONSUMERS].sort(),
     "the set of modules reading the owner changed; a new consumer is a review event",
   );

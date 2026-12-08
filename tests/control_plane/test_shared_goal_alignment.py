@@ -18,8 +18,8 @@ from loopx.control_plane.effect_runtime import (
     EffectRuntimeRejected,
     effect_runtime_result,
 )
-from loopx.control_plane.goals import shared_goal_alignment
-from loopx.control_plane.goals.shared_goal_alignment import (
+from loopx.cli_commands import shared_goal_alignment
+from loopx.cli_commands.shared_goal_alignment import (
     project_shared_goal_alignment,
 )
 from loopx.control_plane.todos.active_state_todo_parser import (
@@ -708,22 +708,20 @@ def test_adapter_sends_typed_facts_only(monkeypatch, tmp_path: Path) -> None:
     monkeypatch.setattr(shared_goal_alignment, "effect_runtime_result", call)
     projection = _project_agent_alignment(paths)
 
-    assert captured["method"] == "goal.shared_goal_alignment.project"
+    assert captured["method"] == "goal.shared_goal_alignment.read"
     request = captured["params"]
     assert isinstance(request, dict)
-    # Typed-facts invariant: no prose field ever enters the request.
+    # Typed-facts invariant: no prose or pre-read Todo list crosses the Python boundary.
     assert "prose" not in json.dumps(request)
     assert request["goal_id"] == GOAL_ID
     assert request["agent_id"] == "agent-a"
-    assert request["source_basis"]["state_event_basis_sequence"] == 0
-    assert request["frontier_basis"]["based_on_state_event_sequence"] is None
-    assert "claims" not in request  # Selection now belongs to TS, not the adapter.
-    own = next(item for item in request["work_items"] if item["todo_id"] == "todo_lane_a")
-    assert own["claimed_by"] == "agent-a"
-    assert own["lease"] is None
-    assert "text" not in own
+    assert "work_items" not in request
+    assert "claims" not in request
     assert request["open_lane_replan_obligation_required"] is False
     assert projection["schema_version"] == "shared_goal_alignment_v0"
+    assert projection["source_basis"]["state_event_basis_sequence"] == 0
+    assert projection["frontier_basis"]["based_on_state_event_sequence"] is None
+    assert projection["frontier_counts"]["current_agent_claimed_advancement_count"] >= 1
 
 
 def test_registered_method_rejects_an_illegal_request() -> None:

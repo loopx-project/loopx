@@ -3,7 +3,10 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 import re
 
-from .control_plane.goals.active_state_metadata import todo_role_for_heading
+from .control_plane.goals.active_state_metadata import (
+    parse_state_frontmatter,
+    todo_role_for_heading,
+)
 from .control_plane.status.active_state_projection import (
     BACKLOG_HYGIENE_BULLET_PATTERN,
     SECTION_HEADING_PATTERN,
@@ -489,20 +492,8 @@ def summarize_state_todo_open_counts(state_text: str) -> dict[str, int]:
 
 
 def parse_active_state_frontmatter(state_text: str) -> dict[str, str]:
-    if not state_text.startswith("---"):
-        return {}
-    parts = state_text.split("---", 2)
-    if len(parts) < 3:
-        return {}
-    result: dict[str, str] = {}
-    for line in parts[1].splitlines():
-        if ":" not in line:
-            continue
-        key, value = line.split(":", 1)
-        key = key.strip()
-        if key:
-            result[key] = value.strip().strip('"')
-    return result
+    """Read frontmatter through the shared owner of the delimiter contract."""
+    return parse_state_frontmatter(state_text)
 
 
 def _todo_priority_parts(text: str) -> tuple[str | None, str]:

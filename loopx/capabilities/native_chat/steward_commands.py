@@ -6,7 +6,7 @@ Arguments are constructed by the host, never accepted from a model or HTTP body.
 from __future__ import annotations
 
 import argparse
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import timedelta, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
@@ -106,7 +106,12 @@ def native_goal_periodic_report_config(controller: _GoalSourceController, goal_i
     return report_config if isinstance(report_config, Mapping) else {}
 
 
-def native_command(controller: Any, argv: list[str]) -> dict[str, Any]:
+def native_command(
+    controller: Any,
+    argv: list[str],
+    *,
+    operator_inbox_urgency_projector: Callable[..., dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     if argv and argv[0] == "triage":
         try:
             parsed = _triage_parser().parse_args(argv[1:])
@@ -155,8 +160,12 @@ def native_command(controller: Any, argv: list[str]) -> dict[str, Any]:
         code = handle_todo_command(args, **kwargs, format_name="json",
             append_cli_rollout_event=append_cli_rollout_event)
     elif args.command == "quota":
-        code = handle_quota_command(args, **kwargs,
-            append_cli_rollout_event=append_cli_rollout_event)
+        code = handle_quota_command(
+            args,
+            **kwargs,
+            append_cli_rollout_event=append_cli_rollout_event,
+            operator_inbox_urgency_projector=operator_inbox_urgency_projector,
+        )
     else:
         code = handle_task_lease_command(args, **kwargs, output_format=lambda *_a, **_kw: "json")
     if code or result.get("ok") is not True:

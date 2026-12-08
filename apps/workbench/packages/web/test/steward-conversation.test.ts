@@ -565,10 +565,8 @@ test('a delayed session open from the prior token never sends into the new owner
   }
 });
 
-test('pending waiting Goals surface in at most 2 quiet pills above the steward composer and open the StewardBoard on click', async () => {
+test('StewardConversation omits duplicate bottom quiet status bar so topbar Matters entry stays single-source', async () => {
   let renderer: ReactTestRenderer | undefined;
-  const openedLanes: Array<string | undefined> = [];
-  let overviewClicks = 0;
   const waitingGoals = Array.from({ length: 6 }, (_, i) => ({
     goalId: `g-${i + 1}`,
     title: `Waiting Goal ${i + 1}`,
@@ -582,33 +580,138 @@ test('pending waiting Goals surface in at most 2 quiet pills above the steward c
         failure: null,
         deferSessionOpen: true,
         waitingGoals,
-        onOpenBoard: (lane?: string) => { openedLanes.push(lane); },
-        onOpenGoalsOverview: () => { overviewClicks++; },
       }), { createNodeMock: () => ({ scrollIntoView() {} }) });
     });
-    const pill = renderer!.root.findByProps({ 'data-steward-quiet-pill': 'needs_you' });
-    assert.equal(pill.props['data-steward-quiet-count'], 6);
-    assert.equal(pill.props['aria-expanded'], false);
+    assert.equal(renderer!.root.findAllByProps({ 'data-testid': 'steward-quiet-bar' }).length, 0, 'no duplicate quiet status bar above composer');
+    assert.equal(renderer!.root.findAllByProps({ 'data-steward-quiet-pill': 'needs_you' }).length, 0);
     assert.equal(renderer!.root.findAllByProps({ 'data-dock-tray': 'needs_you' }).length, 0, 'no floating half-screen tray in chat');
-
-    await act(async () => pill.props.onClick());
-    assert.deepEqual(openedLanes, ['needs_you']);
-    assert.equal(overviewClicks, 0);
-
-    // Falls back to onOpenGoalsOverview when onOpenBoard is omitted.
-    await act(async () => {
-      renderer!.update(createElement(StewardConversation, {
-        token: 'orb-token',
-        failure: null,
-        deferSessionOpen: true,
-        waitingGoals,
-        onOpenGoalsOverview: () => { overviewClicks++; },
-      }));
-    });
-    await act(async () => renderer!.root.findByProps({ 'data-steward-quiet-pill': 'needs_you' }).props.onClick());
-    assert.equal(overviewClicks, 1);
   } finally {
     await act(async () => renderer?.unmount());
+  }
+});
+
+test('narrow steward composer auto-collapses to single-line pill, expands on focus/draft/note/@ trigger, and collapses back when empty', async () => {
+  const oldWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  const oldDocument = Object.getOwnPropertyDescriptor(globalThis, 'document');
+  let narrowMatches = true;
+  const mqListeners = new Set<() => void>();
+  const docListeners = new Map<string, Set<(e: unknown) => void>>();
+  Object.defineProperty(globalThis, 'window', {
+    configurable: true,
+    value: {
+      matchMedia(query: string) {
+        const isNarrowQuery = query === '(max-width: 640px)';
+        return {
+          get matches() { return isNarrowQuery ? narrowMatches : false; },
+          addEventListener(_: string, fn: () => void) { if (isNarrowQuery) mqListeners.add(fn); },
+          removeEventListener(_: string, fn: () => void) { if (isNarrowQuery) mqListeners.delete(fn); },
+        };
+      },
+      addEventListener() {},
+      removeEventListener() {},
+    },
+  });
+  Object.defineProperty(globalThis, 'document', {
+    configurable: true,
+    value: {
+      visibilityState: 'visible',
+      activeElement: null,
+      addEventListener(name: string, fn: (e: unknown) => void) {
+        (docListeners.get(name) ?? docListeners.set(name, new Set()).get(name)!).add(fn);
+      },
+      removeEventListener(name: string, fn: (e: unknown) => void) {
+        docListeners.get(name)?.delete(fn);
+      },
+    },
+  });
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+
+  const fakeApi = {
+    async stewardFindSessions() {
+      return {
+        query: '',
+        revision: 'r1',
+        indexStatus: 'ready',
+        sourceHealth: {
+          coreGoals: { status: 'ok' },
+          workbenchThreads: { status: 'ok' },
+          localSessions: { status: 'ok' },
+        },
+        hits: [],
+      };
+    },
+  } as unknown as import('../src/api.js').Api;
+
+  let renderer: ReactTestRenderer | undefined;
+  const findBox = () => renderer!.root.findAll(n => n.type === 'div' && typeof n.props.className === 'string' && n.props.className.split(' ').includes('composer-box'))[0]!;
+  const findMentionBtn = () => renderer!.root.findAll(n => n.type === 'button' && typeof n.props.className === 'string' && n.props.className.includes('steward-mention-btn'))[0]!;
+  const isCollapsed = () => findBox().props.className.split(' ').includes('collapsed');
+
+  try {
+    await act(async () => {
+      renderer = create(createElement(StewardConversation, {
+        token: 'narrow-tok',
+        failure: null,
+        deferSessionOpen: true,
+        api: fakeApi,
+      }), { createNodeMock: () => ({ scrollIntoView() {}, focus() {}, blur() {}, querySelector: () => null, style: { setProperty() {}, getPropertyValue: () => '0' }, getBoundingClientRect: () => ({ top: 0, bottom: 0 }) }) });
+      await tick();
+    });
+
+    // 1. Default unfocused empty narrow state -> collapsed single-line pill, icon-only @ button, zero duplicate quiet bar.
+    assert.equal(isCollapsed(), true, 'empty unfocused narrow steward composer starts collapsed');
+    assert.ok(findMentionBtn().props.className.includes('icon-only'), '@ button is compact icon-only while collapsed');
+    assert.equal(renderer!.root.findAllByProps({ className: 'steward-mention-label' }).length, 0, '@ button hides text label while collapsed');
+    assert.equal(renderer!.root.findAllByProps({ 'data-testid': 'steward-quiet-bar' }).length, 0);
+
+    // 2. Focus expands into full multi-line composer with @ label; blur while empty collapses back.
+    await act(async () => { findBox().props.onFocus(); });
+    assert.equal(isCollapsed(), false, 'focusing composer expands it');
+    assert.equal(renderer!.root.findAllByProps({ className: 'steward-mention-label' }).length, 1, 'expanded composer shows @ label');
+    await act(async () => { findBox().props.onBlur({ relatedTarget: null }); });
+    assert.equal(isCollapsed(), true, 'blurring empty composer collapses it back');
+
+    // 3. Clicking @ button from collapsed state expands composer and opens @ popover; toggling off + blur collapses back.
+    await act(async () => { findMentionBtn().props.onClick(); await tick(); });
+    assert.equal(isCollapsed(), false, 'clicking @ trigger expands composer');
+    assert.equal(renderer!.root.findAllByProps({ className: 'pop-panel steward-mention-popover' }).length, 1);
+    await act(async () => { findMentionBtn().props.onClick(); });
+    await act(async () => { findBox().props.onBlur({ relatedTarget: null }); });
+    assert.equal(isCollapsed(), true, 'closing @ menu and blurring empty composer collapses back');
+
+    // 4. Draft text keeps composer expanded even when blurred; clearing draft + blur collapses back.
+    await act(async () => { renderer!.root.findByType('textarea').props.onChange({ target: { value: '保留草稿' } }); });
+    await act(async () => { findBox().props.onBlur({ relatedTarget: null }); });
+    assert.equal(isCollapsed(), false, 'non-empty draft prevents collapse on blur');
+    await act(async () => { renderer!.root.findByType('textarea').props.onChange({ target: { value: '' } }); });
+    await act(async () => { findBox().props.onBlur({ relatedTarget: null }); });
+    assert.equal(isCollapsed(), true, 'clearing draft and blurring collapses back');
+
+    // 5. Attached quote note keeps composer expanded even when blurred; removing note collapses back.
+    await act(async () => {
+      renderer!.update(createElement(StewardConversation, {
+        token: 'narrow-tok',
+        failure: null,
+        deferSessionOpen: true,
+        api: fakeApi,
+        note: { id: 'n-1', quote: '引用一段原文', comment: '', nonce: 1 },
+      }));
+      await tick();
+    });
+    await act(async () => { findBox().props.onBlur({ relatedTarget: null }); });
+    assert.equal(isCollapsed(), false, 'attached note keeps narrow composer expanded');
+    await act(async () => { renderer!.root.findByProps({ className: 'quote-remove' }).props.onClick(); });
+    await act(async () => { findBox().props.onBlur({ relatedTarget: null }); });
+    assert.equal(isCollapsed(), true, 'removing last note allows collapse on blur');
+
+    // 6. Desktop width (narrow = false) never collapses even when empty and unfocused.
+    narrowMatches = false;
+    await act(async () => { for (const fn of mqListeners) fn(); });
+    assert.equal(isCollapsed(), false, 'desktop composer never collapses');
+  } finally {
+    await act(async () => renderer?.unmount());
+    if (oldWindow) Object.defineProperty(globalThis, 'window', oldWindow); else Reflect.deleteProperty(globalThis, 'window');
+    if (oldDocument) Object.defineProperty(globalThis, 'document', oldDocument); else Reflect.deleteProperty(globalThis, 'document');
   }
 });
 

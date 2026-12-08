@@ -71,7 +71,7 @@ def build(previous: Path | None, *, install: bool = False) -> None:
 
 
 def _build(previous: Path | None, *, install: bool) -> None:
-    dashboard = ROOT / "apps/presentation/dashboard"
+    dashboard = ROOT / contract.legacy_dashboard_relpath(ROOT)
     npm = shutil.which("npm.cmd" if os.name == "nt" else "npm")
     if not npm:
         raise RuntimeError(
@@ -89,7 +89,11 @@ def _build(previous: Path | None, *, install: bool) -> None:
         subprocess.run(
             [npm, "run", "build:chat:vite"],
             cwd=dashboard,
-            env={**os.environ, "LOOPX_CHAT_OUT_DIR": str(staged)},
+            env={
+                **os.environ,
+                "LOOPX_CHAT_OUT_DIR": str(staged),
+                "LOOPX_REPO_ROOT": str(ROOT),
+            },
             check=True,
         )
         current = sorted(
