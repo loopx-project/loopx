@@ -523,7 +523,7 @@ baseline parity and clean E0–E2 lifecycle, integrity, and countability gates
 | **P1** | **ALE (Agents' Last Exam)** *(distinct from `ALE-Bench`)* | `1,500+` taxonomy (`v1.1: 122`: `119` CPU / `3` GPU, `78` Docker); multi-hour VMs | Post-run hidden reference `evaluate()`, scalar `[0,1]` | `<1%` full pass on hardest tier; tests cross-surface CLI+GUI professional transfer | **`0` active code** in repo (planned §3.1/§9.1; `~2–4 wk` lift); hard **GCP/GCE VM + CUA MCP** dependency (not locally runnable on macOS) |
 | **P1** | **WideSearch** | `200` (`100 EN + 100 ZH`, `18` industries); `44+` pages / `~2.3h` human time | Automated atomic table grader (`Item F1` / `Row F1` + binary `SR`); non-deterministic live web drift | Frontier `SR <= 5.1%` (`o3` multi-agent `5.1%`, single-agent `4.5%`, `Gemini 2.5 Pro 4.3%`); high fit for completeness/fan-out, low–med for iterative RSI | **Adapter + `pier` templates ready** (`widesearch/` `592` LOC, `0` executed runs); requires Linux/cloud `$HOME` bind mounts (macOS `/tmp` fails Colima) & `permitted_solving` network |
 | **P1** | **KernelBench / AlgoTune** | `KernelBench`: `250` PyTorch/CUDA ops (`L1–L3`+`L4`); `AlgoTune`: `154` SciPy/sklearn/CVXPY funcs | Deterministic correctness + GPU (`fast_p`) or CPU geom-mean speedup | `KernelBench` `<20% fast_1`; `AlgoTune` `AlgoTuner 1.72x` (`~2.05x` frontier); pure objective speedup for evolutionary/RLVR loops | **`0` code** in repo; `KernelBench` requires **NVIDIA CUDA/Triton GPU Linux/Modal** (impossible on Mac); `AlgoTune` requires **pinned multi-core Linux x86\_64** timing host |
-| **P1** | **Infrathon** | `25` AI Infra optimization tasks (`10` training + `15` inference: `11` `12h` operator + `5` `24h` module + `9` `24h` system) | Pre-GPU CPU LLM integrity review (`PASS`/`VIOLATION` via `SFORGE_LLM_JUDGE_MODEL`) + isolated held-out GPU Judge; best valid scalar score within budget | Across `150` runs (`6` models, `10,000+` H100 GPU-h), **`135/150` (`90%`)** improve best valid score in second half; equal-GPU-h Best-of-$n$ TTS reaches only **`79.4%`** (`2x T/2`) and **`77.3%`** (`4x T/4`) of continuous `24h` runs on system tasks (`4/4` pairings favor `24h`); directly stresses §2.2 rule-violation, bad local self-test, and premature-stop regimes | **SForge-compatible (`0` Infrathon-specific LOC yet; high `benchmark/edgebench/` reuse)**; `sforge/` is `Apache-2.0`, `tasks/`/judges/launchers are **`PolyForm-Noncommercial-1.0.0`** w/ gated HF task/Judge dataset (`Infrathon/Infrathon`), separately revision-pinned upstream HF model checkpoints, and `infrathon/infrathon` execution images; **all `25` tasks require NVIDIA Hopper GPU (`0` CPU-only)**: **`11/25` `1x` GPU (`--shared-gpu`)**, **`10/25` `2x` GPUs (`21/25` `<=2` GPUs)**, `3/25` `7–8` GPUs, `1/25` `8x` P2P GPUs |
+| **P1** | **Infrathon** | `25` AI Infra optimization tasks (`10` training + `15` inference: `11` `12h` operator + `5` `24h` module + `9` `24h` system) | Pre-GPU CPU LLM integrity review (`PASS`/`VIOLATION` via `SFORGE_LLM_JUDGE_MODEL`) + isolated held-out GPU Judge; best valid scalar score within budget | Across `150` runs (`6` models, `10,000+` H100 GPU-h), **`135/150` (`90%`)** improve best valid score in second half; equal-GPU-h Best-of-$n$ TTS reaches only **`79.4%`** (`2x T/2`) and **`77.3%`** (`4x T/4`) of continuous `24h` runs on system tasks (`4/4` pairings favor `24h`); directly stresses §2.2 rule-violation, bad local self-test, and premature-stop regimes | **SForge-compatible (`0` Infrathon-specific LOC yet; high `benchmark/edgebench/` reuse)**; `sforge/` is `Apache-2.0`, `tasks/`/judges/launchers are **`PolyForm-Noncommercial-1.0.0`** w/ manifest-scoped gated HF assets (`Infrathon/Infrathon`), separately revision-pinned upstream HF model checkpoints, `infrathon/infrathon` base images, and per-task local launcher preflight steps; **all `25` tasks require NVIDIA Hopper GPU (`0` CPU-only)**: **`11/25` `1x` GPU (`--shared-gpu`)**, **`10/25` `2x` GPUs (`21/25` `<=2` GPUs)**, `3/25` `7–8` GPUs, `1/25` `8x` P2P GPUs |
 | **P2** | **ALE-Bench (SakanaAI)** *(distinct from `ALE`)* | `40` AtCoder Heuristic Contest tasks (`C++/Rust/Py`, `300+` cases); `150`-step loops | Deterministic relative heuristic score | Strong 1-shot vs iterative separation; trails human consistency | **`0` active code** in repo; heavy multi-core Linux/AWS Docker; upstream rules bar bundling private seeds/inputs |
 | **P2** | **StartupBench** | `97` deliverable tasks (`DOCX/XLSX/PPTX/PDF`, `6` domains, `25.3` rubrics/task) | Evidence views + weighted Agent-as-Judge `0–100` (`pass >= 90`, `92%` human agr.) | Top avg `Kimi-k3 73.67`, top `pass@1` `GPT-5.6-sol 31.27%`; low–med RSI fit (open-ended deliverable rubric) | **`0` active code** in repo (planned §3.4/§9.4); multi-turn office-artifact API + Judge boundary; non-GPU |
 | **P2** | **MLE-bench** | `75` Kaggle tasks (`22` Lite `158 GB`, `3.3 TB` total); `24h` std (LB paused `2026-04`) | Deterministic Kaggle metric + medal thresholds | Main SOTA `64.44±1.18%`; contamination risk on older Kaggle comps | **`0` active code** in repo; prohibitive infra (`36 vCPU`, `440 GB RAM`, `24 GB A10 GPU`, `3.3 TB` disk, Kaggle auth/LFS) |
@@ -576,26 +576,37 @@ complete cost accounting under §6.2.
    benchmark ([`datacurve-ai/deep-swe`](https://deepswe.datacurve.ai/)),
    distinct from Agentica's `DeepSWE-Preview` model; its saturation near `74%`
    shifts new `C2`/`C3` causal investment toward `P0`/`P1` benchmarks.
-4. **`Infrathon` SForge lineage, three-source preflight assets, GPU hardware tiers, noncommercial boundary, and full-cost accounting:**
+4. **`Infrathon` SForge lineage, external asset categories vs. per-task launcher preflight, GPU hardware tiers, noncommercial boundary, and full-cost accounting:**
    [`InfrathonX/Infrathon`](https://github.com/InfrathonX/Infrathon)
    (`arXiv:2611.11995`) reuses the EdgeBench Work-Controller-Judge SForge
    architecture (`sforge/` under `Apache-2.0`), while `tasks/`, task judges, and
-   `launch/` carry **`PolyForm Noncommercial License 1.0.0`**. Preflight separates
-   three distinct runtime dependencies that must each be satisfied independently:
-   (i) **visible task inputs and Judge-only held-out evaluation data** fetched
-   from the gated Hugging Face benchmark dataset
-   [`Infrathon/Infrathon`](https://huggingface.co/datasets/Infrathon/Infrathon);
+   `launch/` carry **`PolyForm Noncommercial License 1.0.0`**. External runtime
+   inputs span three separate categories, while actual launch readiness is
+   governed by each task's own launcher preflight:
+   (i) **manifest-declared gated benchmark assets** fetched per task from the
+   gated Hugging Face dataset
+   [`Infrathon/Infrathon`](https://huggingface.co/datasets/Infrathon/Infrathon)
+   (not every visible Work input comes from the gated split);
    (ii) **model weights / checkpoints** downloaded separately into the host
    Hugging Face cache from each task's revision-pinned upstream model repository
-   under its own license and access terms (for example,
-   `GSAI-ML/LLaDA-8B-Instruct` pinned at revision
-   `6059b30c9531767ce47e0ca6a8161a6bb0c67693` for LLaDA—approving the benchmark
-   dataset and pulling images does not satisfy model checkpoint dependencies); and
-   (iii) **container execution environments** provided by `infrathon/infrathon`
-   Docker images. Keep `tasks/`, gated benchmark data, and external model caches
-   outside LoopX via pinned upstream revisions rather than vendoring them into
-   the repository, and restrict runs to noncommercial research evaluation.
-   Although **all `25`
+   under its own license and access terms; and
+   (iii) **published base Work and public Judge images** from
+   `infrathon/infrathon` plus any task-local holdout image layer and locally
+   generated preflight artifacts. For example, in the pinned
+   [LLaDA task `README.md#running`](https://github.com/InfrathonX/Infrathon/blob/d5594fa2b261592c3fa5ce3878d084495c5d608b/tasks/latest/llada-h100-decoder-optimization-v2-vanilla-seed/README.md#running),
+   `assets/fetch.sh` pulls only Judge-only `judge/` private evaluation data
+   (hidden cases and per-GPU quality references) from `Infrathon/Infrathon` while
+   visible public Work fixtures (train or synthetic cases) live separately in
+   `images/work/` and upstream generation scripts, caches
+   `GSAI-ML/LLaDA-8B-Instruct` at revision
+   `6059b30c9531767ce47e0ca6a8161a6bb0c67693` in a separate host model cache
+   (`LLADA_MODEL_REPO`), layers a local Judge holdout image on top of the pulled
+   public images via `build_images.sh`, and requires running
+   `make_reference_archives.py --stress-extra-mib 61440` locally to materialize
+   deterministic quality-control archives before `--dry-run` passes. Keep
+   `tasks/`, gated benchmark data, and external model caches outside LoopX via
+   pinned upstream revisions rather than vendoring them into the repository, and
+   restrict runs to noncommercial research evaluation. Although **all `25`
    tasks require NVIDIA Hopper GPUs (`0` CPU-only tasks)**, hardware footprint
    stratifies into four tiers: (a) **`1x` GPU (`11/25` tasks via
    `--shared-gpu`)**—all `1 + 1` tasks except
@@ -1981,7 +1992,7 @@ This is a living research RFC, not a frozen benchmark snapshot.
 | 2026-10-16 | Archive [feedback-first observations](https://github.com/loopx-project/loopx/blob/1d60e7edb2a05fe048767444f872934c3adef992/deprecate/benchmark-legacy/edgebench/feedback-first-observations-20261016.md) separately from active practice. Runner source-subset and configuration-projection corrections remain E0/E1 work; mixed-profile, interrupted and running observations do not close E2/E3 or isolate a planning effect. General guard re-entry relaxation is deferred pending affected-caller validation. |
 | 2026-11-15 | Codify the Bitter-Lesson boundary and five governed control-plane failure regimes (§2.2), require a matched, fully costed Raw-Artifact Reset Baseline (newly run or qualified historical reuse) for C2/C3 claims on episodic RSI / scalar optimization tracks (§5.2), and adopt the 2026-11 benchmark portfolio ranking (§3.8): **P0** (`EdgeBench`, `FrontierCS-2`, `LHTB / LHTB 2.0`, `LoopsBench`), **P1** (`SWE-Marathon`, `PaperBenchX` over `PaperBench`, `ALE` distinct from `ALE-Bench`, `WideSearch`, `KernelBench` / `AlgoTune`), **P2** (`ALE-Bench`, `StartupBench`, `MLE-bench`, `tb-science` episodic transfer samples only—excluded from RSI due to CI-locked `28800s` budget and 100% binary `reward.txt`), and **Control-Only / Deprioritized** (`DeepSWE`, `SWE-bench Pro`, `CORE-Bench`, `ScienceAgentBench`, `BixBench`, `FrontierScience`, deprecated `RE-Bench`), gating multi-arm expansion on unified `benchmark/runtime/` + Stop-hook E0–E2 readiness and Linux x86\_64 / GPU hosts. |
 | 2026-11-22 | Codify the fail-closed **Four-Tier Verification Funnel** (§5.5: Tier 0 offline invariants/`benchmark/proxy_order.py` proving E0 only -> Tier 1 sub-horizon fast efficiency-parity gate -> Tier 2 quiescent checkpoint counterfactual calibration where a §8.7 restore seam is proven, keeping §8.7 matched from-start comparisons valid without fabricating checkpoint forks or relaxing restore verification -> Tier 3 replicated promotion under either the native benchmark horizon or a separate, predeclared extended-budget probe such as `3h` native LHTB 2.0, `5h` native FrontierCS-2, `10h+` extended LHTB 2.0/FrontierCS-2, or `18h–20h` EdgeBench, separating single-study `C2` from cross-family `C3`). Native budget remains the official comparability and leaderboard contract, not an internal research ceiling; extended probes must match every arm and report a C2 claim only for the selected budget without pooling or relabeling native cells. This keeps §4 C2–C4 claim thresholds and §11.2 readiness gates intact while letting runtime/protocol optimizations prune regressions cheaply and long-horizon advantages be tested honestly. |
-| 2026-12-08 | Add `Infrathon` (`arXiv:2611.11995`, `InfrathonX/Infrathon`) to §3.8 as a **P1** GPU long-horizon AI Infra RSI candidate benchmark (`21` external benchmarks total), documenting its EdgeBench SForge lineage (`sforge/` `Apache-2.0` vs external non-vendored `PolyForm-Noncommercial-1.0.0` `tasks/`/judges), three separated preflight dependencies (gated `Infrathon/Infrathon` task & Judge-only evaluation data, separately revision-pinned upstream HF model checkpoints/licenses, and `infrathon/infrathon` Docker execution images), four-tier Hopper GPU footprint (`0` CPU-only tasks; `11/25` `1x` `--shared-gpu` including `2` `24h` inference-system tasks and `9` `12h` operators, `21/25` `<=2` GPUs), mandatory §5.2 Raw-Artifact Reset Baseline + §6.2 `SFORGE_LLM_JUDGE_MODEL` full marginal cost accounting + single-hardware-profile comparability (`H100` vs oracle-requalified `H20 96 GB`), and gating any cloud/GPU execution on unified SForge pilot E0–E2 readiness and explicit owner GPU budget authorization. |
+| 2026-12-08 | Add `Infrathon` (`arXiv:2611.11995`, `InfrathonX/Infrathon`) to §3.8 as a **P1** GPU long-horizon AI Infra RSI candidate benchmark (`21` external benchmarks total), documenting its EdgeBench SForge lineage (`sforge/` `Apache-2.0` vs external non-vendored `PolyForm-Noncommercial-1.0.0` `tasks/`/judges), three external asset categories paired with per-task launcher preflight (manifest-declared gated `Infrathon/Infrathon` assets distinct from public Work fixtures, separately revision-pinned upstream HF model checkpoints/licenses, and `infrathon/infrathon` base images plus local holdout/quality-control archive preflight steps), four-tier Hopper GPU footprint (`0` CPU-only tasks; `11/25` `1x` `--shared-gpu` including `2` `24h` inference-system tasks and `9` `12h` operators, `21/25` `<=2` GPUs), mandatory §5.2 Raw-Artifact Reset Baseline + §6.2 `SFORGE_LLM_JUDGE_MODEL` full marginal cost accounting + single-hardware-profile comparability (`H100` vs oracle-requalified `H20 96 GB`), and gating any cloud/GPU execution on unified SForge pilot E0–E2 readiness and explicit owner GPU budget authorization. |
 
 ## 18. References
 
