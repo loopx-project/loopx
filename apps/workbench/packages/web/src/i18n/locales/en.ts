@@ -3474,6 +3474,7 @@ export const en: Messages = {
   'loopx.original.error': 'External runs could not be verified. Refresh and try again.',
   'loopx.original.choose': 'Choose an agent',
   'loopx.goal.moreSections': 'More',
+  'loopx.original.externalReadOnly': 'External host · read-only',
   'loopx.goal.stateUnavailable': 'Goal state unavailable',
   'loopx.goal.reading': 'Reading…',
   'loopx.goal.openTotal': 'open / total',

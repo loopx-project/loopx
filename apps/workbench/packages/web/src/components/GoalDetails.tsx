@@ -233,7 +233,7 @@ export function GoalDetails({ token, goalId, goal, threads, refreshKey = 0, onBr
       <GoalTasks token={token} goalId={goalId} refreshKey={refreshKey + localRefresh} readOnly={!bound} allowMonitorRunNow={Boolean(token) && goal?.activationState !== 'stopped'} onOpenReport={todoId => { setSelectedReportId(todoId); setReportsFocused(true); selectDirectSection('reports'); setReportOpenNonce(n => n + 1); onSelectReport?.(todoId); }} onChanged={handleMutated} />
     ) },
     { id: 'conversations', label: t('loopx.original.title'), open: section === 'conversations', body: (
-      <OriginalConversations directReader={directReader} binding={bound?.loopx} key={goalId} token={token} goalId={goalId} agents={goal?.registeredAgents} />
+      <OriginalConversations directReader={directReader} binding={bound?.loopx} key={goalId} token={token} goalId={goalId} agents={goal?.registeredAgents} hostTurns={goal?.hostTurns} />
     ) },
     { id: 'files', label: t('loopx.tabFiles'), open: section === 'files', body: (
       <GoalFiles token={token} goalId={goalId} threads={threads} onBrowse={onBrowseFiles} onOpenConversations={bound ? onOpenConversation : undefined} />
@@ -347,6 +347,7 @@ export function GoalDetails({ token, goalId, goal, threads, refreshKey = 0, onBr
             token={token}
             goalId={goalId}
             agents={goal?.registeredAgents}
+            hostTurns={goal?.hostTurns}
           />
         </div>
       )}
