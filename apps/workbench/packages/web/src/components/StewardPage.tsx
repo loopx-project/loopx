@@ -1,10 +1,11 @@
 import { StewardConversation, type StewardWaitingItem } from './StewardConversation';
 import type { EntityTarget } from './EntityMarkdown';
 import type { EntityLinkItem } from '../markdown-links';
-import type { Api, StewardLedgerItem, StewardLedgerSnapshot } from '../api';
+import type { Api, StewardLedgerItem, StewardLedgerSnapshot, StewardSurfaceSnapshot } from '../api';
 import type { LoopxStatusFailure } from '../loopx/status';
+import type { StewardBoardLaneId, StewardBoardModel } from '../loopx/steward-board';
 
-/** The steward stays chat-first; the app owns its shared top-right on-demand overview and side peek. */
+/** The steward stays chat-first; the app owns its shared top-right on-demand board and side peek. */
 export function StewardPage({
   token,
   failure,
@@ -12,6 +13,11 @@ export function StewardPage({
   api,
   ledger,
   ledgerCapture = true,
+  surface,
+  onRefreshSurface,
+  boardModel,
+  onOpenBoard,
+  boardOpen = false,
   onPeekSession,
   waitingGoals,
   entities,
@@ -28,6 +34,11 @@ export function StewardPage({
   api?: Api;
   ledger?: StewardLedgerSnapshot | null;
   ledgerCapture?: boolean;
+  surface?: StewardSurfaceSnapshot | null;
+  onRefreshSurface?: () => void;
+  boardModel?: StewardBoardModel | null;
+  onOpenBoard?: (lane?: StewardBoardLaneId) => void;
+  boardOpen?: boolean;
   onPeekSession?: (target: StewardLedgerItem['jumpTarget'], title?: string) => void;
   waitingGoals?: StewardWaitingItem[];
   entities?: readonly EntityLinkItem[];
@@ -46,6 +57,11 @@ export function StewardPage({
       api={api}
       ledger={ledger}
       ledgerCapture={ledgerCapture}
+      surface={surface}
+      onRefreshSurface={onRefreshSurface}
+      boardModel={boardModel}
+      onOpenBoard={onOpenBoard}
+      boardOpen={boardOpen}
       onPeekSession={onPeekSession}
       waitingGoals={waitingGoals}
       entities={entities}

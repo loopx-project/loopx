@@ -565,10 +565,9 @@ test('a delayed session open from the prior token never sends into the new owner
   }
 });
 
-test('pending waiting Goals float in a quiet orb chip above the steward composer and open a bounded tray on demand', async () => {
+test('pending waiting Goals surface in at most 2 quiet pills above the steward composer and open the StewardBoard on click', async () => {
   let renderer: ReactTestRenderer | undefined;
-  const openedGoals: string[] = [];
-  const openedThreads: string[] = [];
+  const openedLanes: Array<string | undefined> = [];
   let overviewClicks = 0;
   const waitingGoals = Array.from({ length: 6 }, (_, i) => ({
     goalId: `g-${i + 1}`,
@@ -583,30 +582,30 @@ test('pending waiting Goals float in a quiet orb chip above the steward composer
         failure: null,
         deferSessionOpen: true,
         waitingGoals,
-        onOpenGoal: (id: string) => { openedGoals.push(id); },
-        onOpenThread: (id: string) => { openedThreads.push(id); },
+        onOpenBoard: (lane?: string) => { openedLanes.push(lane); },
         onOpenGoalsOverview: () => { overviewClicks++; },
       }), { createNodeMock: () => ({ scrollIntoView() {} }) });
     });
-    const orb = renderer!.root.findByProps({ 'data-dock-pill': 'needs_you' });
-    assert.equal(orb.props['aria-expanded'], false);
-    assert.equal(renderer!.root.findAllByProps({ 'data-dock-tray': 'needs_you' }).length, 0, 'tray stays closed until tapped');
+    const pill = renderer!.root.findByProps({ 'data-steward-quiet-pill': 'needs_you' });
+    assert.equal(pill.props['data-steward-quiet-count'], 6);
+    assert.equal(pill.props['aria-expanded'], false);
+    assert.equal(renderer!.root.findAllByProps({ 'data-dock-tray': 'needs_you' }).length, 0, 'no floating half-screen tray in chat');
 
-    await act(async () => orb.props.onClick());
-    assert.equal(renderer!.root.findByProps({ 'data-dock-pill': 'needs_you' }).props['aria-expanded'], true);
-    const rows = renderer!.root.findAllByProps({ className: 'steward-tray-row' });
-    assert.equal(rows.length, 5, 'tray caps visible items at 5 with an overview overflow button');
+    await act(async () => pill.props.onClick());
+    assert.deepEqual(openedLanes, ['needs_you']);
+    assert.equal(overviewClicks, 0);
 
-    await act(async () => rows[0]!.props.onClick());
-    assert.deepEqual(openedThreads, ['thread-bound-1']);
-    assert.equal(renderer!.root.findAllByProps({ 'data-dock-tray': 'needs_you' }).length, 0, 'clicking a row closes the tray');
-
-    await act(async () => renderer!.root.findByProps({ 'data-dock-pill': 'needs_you' }).props.onClick());
-    await act(async () => renderer!.root.findAllByProps({ className: 'steward-tray-row' })[1]!.props.onClick());
-    assert.deepEqual(openedGoals, ['g-2']);
-
-    await act(async () => renderer!.root.findByProps({ 'data-dock-pill': 'needs_you' }).props.onClick());
-    await act(async () => renderer!.root.findByProps({ className: 'steward-tray-more' }).props.onClick());
+    // Falls back to onOpenGoalsOverview when onOpenBoard is omitted.
+    await act(async () => {
+      renderer!.update(createElement(StewardConversation, {
+        token: 'orb-token',
+        failure: null,
+        deferSessionOpen: true,
+        waitingGoals,
+        onOpenGoalsOverview: () => { overviewClicks++; },
+      }));
+    });
+    await act(async () => renderer!.root.findByProps({ 'data-steward-quiet-pill': 'needs_you' }).props.onClick());
     assert.equal(overviewClicks, 1);
   } finally {
     await act(async () => renderer?.unmount());
@@ -705,6 +704,85 @@ test('deferring session open while a session open is pending clears the loading 
     });
     assert.equal(renderer!.root.findAllByProps({ className: 'steward-hint' }).length, 0);
     assert.equal(renderer!.root.findAllByProps({ className: 'steward-greeting' }).length, 1);
+  } finally {
+    await act(async () => renderer?.unmount());
+    globalThis.fetch = saved;
+    if (oldLocation) Object.defineProperty(globalThis, 'location', oldLocation); else Reflect.deleteProperty(globalThis, 'location');
+  }
+});
+
+test('live steward turn merges 16 noisy status events and work steps into one compact progress bar without status spam', async () => {
+  const saved = globalThis.fetch;
+  const oldLocation = Object.getOwnPropertyDescriptor(globalThis, 'location');
+  Object.defineProperty(globalThis, 'location', { configurable: true, value: { origin: 'http://localhost' } });
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  let renderer: ReactTestRenderer | undefined;
+  let streamController!: ReadableStreamDefaultController<Uint8Array>;
+  const emit = (kind: string, payload = {}) =>
+    streamController.enqueue(new TextEncoder().encode(`event: ${kind}\ndata: ${JSON.stringify(payload)}\n\n`));
+
+  globalThis.fetch = async (input) => {
+    const path = new URL(String(input), 'http://localhost').pathname;
+    if (path.endsWith('/sessions')) return json({ session_id: 'live-s5' });
+    if (path.endsWith('/sessions/live-s5')) return json({ messages: [{ message_id: 'a1', role: 'agent', text: 'Final stored reply', turn_id: 't-s5' }] });
+    if (path.endsWith('/turns')) return json({ turn_id: 't-s5', events_url: '/api/chat/sessions/live-s5/turns/t-s5/events' });
+    if (path.endsWith('/events')) {
+      return new Response(new ReadableStream({ start(controller) { streamController = controller; } }));
+    }
+    throw new Error(`unexpected request: ${path}`);
+  };
+
+  try {
+    await act(async () => {
+      renderer = create(createElement(StewardConversation, { token: 's5-token', failure: null }), { createNodeMock: () => ({ scrollIntoView() {} }) });
+      await tick();
+    });
+    await act(async () => { renderer!.root.findByType('textarea').props.onChange({ target: { value: '检查管家进度' } }); });
+    await act(async () => { renderer!.root.findByType('form').props.onSubmit({ preventDefault() {} }); await tick(); });
+
+    const spam16 = [
+      'Agent 已开始处理', 'Agent 已收到消息', 'Agent 返回了处理状态', '正在读取授权范围内的 Goal 状态',
+      'Agent 返回了处理状态', 'Agent 正在思考', 'Agent 返回了处理状态', 'Agent 正在执行命令',
+      'Agent 返回了处理状态', 'Agent 正在思考', 'Agent 返回了处理状态', 'Agent 正在调用工具',
+      'Agent 返回了处理状态', 'Agent 正在执行命令', 'Agent 返回了处理状态', 'Agent 正在执行命令',
+    ];
+    await act(async () => {
+      for (const label of spam16) emit('agent.phase', { label });
+      emit('agent.phase', { label: 'Agent 正在调用工具', step: { id: 'm1', kind: 'tool', state: 'completed', title: 'loopx · loopx_manager_read', detail: '{"scope":"goals"}' } });
+      emit('agent.phase', { label: 'Agent 返回了处理状态', step: { id: 'm2', kind: 'tool', state: 'completed', title: 'loopx · loopx_manager_read', detail: '{"scope":"todos"}' } });
+      emit('agent.phase', { label: 'Agent 正在执行命令', step: { id: 'k1', kind: 'command', verb: 'read', state: 'completed', title: 'SKILL.md', detail: 'cat [local-path]/SKILL.md', exit_code: 0 } });
+      emit('agent.phase', { label: 'Agent 返回了处理状态', step: { id: 'f1', kind: 'command', state: 'failed', title: 'npm test', detail: 'npm test -w @loopx/workbench-web', exit_code: 2 } });
+      await tick();
+    });
+
+    // Zero vertical .steward-steps list; one compact progress bar.
+    assert.equal(renderer!.root.findAllByProps({ className: 'steward-steps' }).length, 0);
+    const bar = renderer!.root.findByProps({ 'data-steward-progress-bar': 'steps' });
+    const collapsedSerialized = JSON.stringify(renderer!.toJSON());
+    assert.match(collapsedSerialized, /正在执行命令/);
+    assert.match(collapsedSerialized, /已执行 4 步/);
+    assert.match(collapsedSerialized, /1 步失败/);
+    assert.doesNotMatch(collapsedSerialized, /Agent 返回了处理状态/);
+
+    // Expand and verify no liveOnly subtitle and no exit-0 spam.
+    await act(async () => { bar.props.onClick(); });
+    const serialized = JSON.stringify(renderer!.toJSON());
+    assert.doesNotMatch(serialized, /仅当前实时预览/);
+    assert.doesNotMatch(serialized, /Agent 返回了处理状态/);
+    assert.doesNotMatch(serialized, /退出码 0/);
+    assert.match(serialized, /读取管家状态/);
+    assert.match(serialized, /读取 SKILL\.md/);
+    assert.match(serialized, /失败 · 退出码 2/);
+
+    // Terminal completion yields cleanly to stored history.
+    await act(async () => {
+      emit('turn.completed', { response: { message: 'Temporary answer' } });
+      streamController.close();
+      await tick();
+      await tick();
+    });
+    assert.equal(renderer!.root.findAllByProps({ 'data-steward-progress-bar': 'steps' }).length, 0);
+    assert.match(JSON.stringify(renderer!.toJSON()), /Final stored reply/);
   } finally {
     await act(async () => renderer?.unmount());
     globalThis.fetch = saved;

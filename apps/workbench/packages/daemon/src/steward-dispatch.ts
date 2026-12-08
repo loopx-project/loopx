@@ -345,7 +345,7 @@ function canonicalPath(input: string): string {
   }
 }
 
-function normalizeOwnerStep(value: unknown): StewardOwnerStep | null {
+export function normalizeOwnerStep(value: unknown): StewardOwnerStep | null {
   if (value === undefined || value === null || value === '') return null;
   if (value === 'money' || value === 'outward' || value === 'irreversible') return value;
   throw new HttpError(400, `invalid_owner_step:${String(value)}`);
@@ -363,7 +363,7 @@ function normalizeWorkspacePolicy(value: unknown, readonly: boolean): StewardWor
   throw new HttpError(400, `invalid_workspace_policy:${String(value)}`);
 }
 
-function normalizeTaskPermissionMode(value: unknown, readonly: boolean): StewardTaskPermissionMode | null {
+export function normalizeTaskPermissionMode(value: unknown, readonly: boolean): StewardTaskPermissionMode | null {
   if (value === undefined || value === null || value === '') return null;
   if (value !== 'read_only' && value !== 'ask' && value !== 'auto_edit' && value !== 'full_access') {
     throw new HttpError(400, `invalid_permission_mode:${String(value)}`);
@@ -390,7 +390,7 @@ function clipResultSummary(text: string | null | undefined, max = 400): string |
   return cleaned.length > max ? `${cleaned.slice(0, max - 1)}…` : cleaned;
 }
 
-function normalizeDoneWhen(value: unknown, readonly: boolean): string[] {
+export function normalizeDoneWhen(value: unknown, readonly: boolean): string[] {
   if (value === undefined || value === null) {
     if (!readonly) throw new HttpError(400, 'done_when_required_for_writable_task');
     return [];
@@ -1548,6 +1548,14 @@ export class StewardDispatchService {
       if (row.id) out.add(row.id);
     }
     return out;
+  }
+
+  /** A closed parent retires its review projection without accepting or rewriting child evidence. */
+  isTaskParentClosed(task: StewardTaskRecord): boolean {
+    const parentId = task.returnRoute?.parentThreadId?.trim() ||
+      (task.returnRoute?.channel === 'main_conversation' ? task.returnRoute.originId?.trim() : null);
+    const parent = parentId ? this.deps.store.getThread(parentId) : null;
+    return Boolean(parent?.archivedAt || parent?.doneAt);
   }
 
   /** Return all owning Main Conversation parent thread IDs for a dispatched child thread. */
@@ -2755,7 +2763,7 @@ export class StewardDispatchService {
   }
 
   /** Send a direct follow-up message to an existing Workbench thread with optional concurrency fence. */
-  async agentSend(input: StewardAgentSendInput): Promise<StewardAgentSendResult> {
+  async agentSend(input: StewardAgentSendInput, beforeStart?: () => void): Promise<StewardAgentSendResult> {
     const threadId = (input.threadId ?? '').trim();
     const message = (input.message ?? '').trim();
     if (!threadId) throw new HttpError(400, 'missing_thread_id');
@@ -2780,7 +2788,7 @@ export class StewardDispatchService {
       text: message,
       queue: input.queue === true,
       ...(input.expectedLastTurnId !== undefined ? { expectedLastTurnId: input.expectedLastTurnId } : {}),
-    });
+    }, undefined, false, undefined, beforeStart);
     return {
       threadId,
       turnId: 'turnId' in started ? started.turnId : null,

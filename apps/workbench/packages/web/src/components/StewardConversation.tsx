@@ -7,11 +7,19 @@ import type { Api, StewardLedgerItem, StewardLedgerPhase, StewardLedgerSnapshot,
 import { mentionAt } from '../mentions';
 import { IconClose, IconSend, IconStop } from './icons';
 import {
+  EscalationReceiptBar,
   groupStewardMessages,
   partitionStewardSurfaceCards,
   StewardInlineCards,
-  StewardStatusDock,
+  StewardQuietStatusBar,
+  type EscalationResolvedReceipt,
 } from './StewardInlineCards';
+import {
+  buildStewardBoardModel,
+  type StewardBoardLaneId,
+  type StewardBoardModel,
+} from '../loopx/steward-board';
+import { formatScopeFolderTail } from '../loopx/supervision';
 import { StewardWorkSteps } from './StewardWorkSteps';
 import {
   applyManagerEvent, interruptManagerTurn, openManagerSession, readManagerCapabilities, readManagerHistory,
@@ -35,9 +43,7 @@ const GREETING_ASKS = () => [
 ];
 
 function folderTail(cwd: string): string {
-  const clean = cwd.replace(/[\\/]+$/, '');
-  const parts = clean.split(/[\\/]/).filter(Boolean);
-  return parts.slice(-2).join('/') || cwd;
+  return formatScopeFolderTail(cwd) || cwd;
 }
 
 function phaseLabel(phase: StewardLedgerPhase): string {
@@ -68,6 +74,11 @@ export function StewardConversation({
   api,
   ledger,
   ledgerCapture = true,
+  surface: controlledSurface,
+  onRefreshSurface,
+  boardModel: controlledBoardModel,
+  onOpenBoard,
+  boardOpen = false,
   onPeekSession,
   waitingGoals = [],
   entities,
@@ -84,6 +95,11 @@ export function StewardConversation({
   api?: Api;
   ledger?: StewardLedgerSnapshot | null;
   ledgerCapture?: boolean;
+  surface?: StewardSurfaceSnapshot | null;
+  onRefreshSurface?: () => void;
+  boardModel?: StewardBoardModel | null;
+  onOpenBoard?: (lane?: StewardBoardLaneId) => void;
+  boardOpen?: boolean;
   onPeekSession?: (target: StewardLedgerItem['jumpTarget'], title?: string) => void;
   waitingGoals?: StewardWaitingItem[];
   entities?: readonly EntityLinkItem[];
@@ -112,7 +128,10 @@ export function StewardConversation({
   const mentionId = useId();
   const mentionListRef = useRef<HTMLDivElement>(null);
   const composerAnchorRef = useRef<HTMLDivElement | null>(null);
-  const [surface, setSurface] = useState<StewardSurfaceSnapshot | null>(null);
+  const [localSurface, setLocalSurface] = useState<StewardSurfaceSnapshot | null>(null);
+  const surfaceControlled = controlledSurface !== undefined;
+  const surface = surfaceControlled ? controlledSurface : localSurface;
+  const [escalationReceipts, setEscalationReceipts] = useState<EscalationResolvedReceipt[]>([]);
   const [sessionOpening, setSessionOpening] = useState(false);
   const openingSession = useRef<AbortController | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -121,16 +140,20 @@ export function StewardConversation({
     return () => { openingSession.current?.abort(); openingSession.current = null; };
   }, [token]);
   const refreshSurface = React.useCallback((signal?: AbortSignal) => {
+    if (onRefreshSurface) {
+      onRefreshSurface();
+      return;
+    }
     if (!api?.stewardSurface) return;
     api
       .stewardSurface(signal)
       .then((snap) => {
-        if (!signal?.aborted) setSurface(snap);
+        if (!signal?.aborted) setLocalSurface(snap);
       })
       .catch(() => undefined);
-  }, [api]);
+  }, [api, onRefreshSurface]);
   useEffect(() => {
-    if (!api?.stewardSurface) return;
+    if (surfaceControlled || !api?.stewardSurface) return;
     const controller = new AbortController();
     refreshSurface(controller.signal);
     const timer = setInterval(() => refreshSurface(controller.signal), 4000);
@@ -138,7 +161,7 @@ export function StewardConversation({
       controller.abort();
       clearInterval(timer);
     };
-  }, [api, refreshSurface]);
+  }, [api, refreshSurface, surfaceControlled]);
   useEffect(() => {
     const el = textareaRef.current;
     if (!el || !el.style) return;
@@ -230,10 +253,12 @@ export function StewardConversation({
     const clearance = messagesRef.current.getBoundingClientRect().bottom - top + 48;
     messagesRef.current.style.setProperty('--steward-composer-clearance', `${Math.max(0, clearance)}px`);
   };
+  const { streamCards } = partitionStewardSurfaceCards(surface?.inlineCards ?? [], sessionId);
+  const streamCardCount = streamCards.length;
   useEffect(() => {
     measureComposerClearance();
     scrollAnchor.current?.scrollIntoView({ block: 'end' });
-  }, [messages?.length, turn?.steps.length, turn?.answer, composerUnavailable]);
+  }, [messages?.length, turn?.steps.length, turn?.workSteps?.length, turn?.answer, composerUnavailable, streamCardCount]);
   useEffect(() => {
     if (typeof ResizeObserver !== 'function' || !composerSlotRef.current) return;
     const observer = new ResizeObserver(() => {
@@ -508,6 +533,19 @@ export function StewardConversation({
     return combined.length > 0 ? buildEntityLinkIndex(combined) : null;
   }, [entities, waitingGoals, surface]);
 
+  const fallbackBoardModel = useMemo(
+    () =>
+      controlledBoardModel
+        ? null
+        : buildStewardBoardModel({
+            surface,
+            waitingGoals,
+            ledger,
+            stewardMonitorCount,
+          }),
+    [controlledBoardModel, surface, waitingGoals, ledger, stewardMonitorCount],
+  );
+
   if (failure) {
     return <div className="steward-chat-failure">
       <p role="alert">{failure.kind === 'not-connected' ? t('loopx.notConnected')
@@ -566,8 +604,16 @@ export function StewardConversation({
     </div>;
   }
 
-  const { streamCards } = partitionStewardSurfaceCards(surface?.inlineCards ?? [], sessionId);
-  const hasInlineCards = streamCards.length > 0;
+  const effectiveBoardModel = controlledBoardModel ?? fallbackBoardModel!;
+  const activeStreamProposalIds = new Set(
+    streamCards
+      .filter((c): c is Extract<typeof c, { kind: 'escalation_approval' }> => c.kind === 'escalation_approval')
+      .map((c) => c.proposalId),
+  );
+  const retainedEscalationReceipts = escalationReceipts.filter(
+    (r) => r.decision === 'approve' && !activeStreamProposalIds.has(r.proposalId),
+  );
+  const hasInlineCards = streamCards.length > 0 || retainedEscalationReceipts.length > 0;
   const empty = messages !== null && messages.length === 0 && !turn && !hasInlineCards;
   const groupedMessages = messages ? groupStewardMessages(messages) : null;
   const handleEntityOpen = (target: EntityTarget) => {
@@ -622,10 +668,15 @@ export function StewardConversation({
                 />
               </div>)}
       {turn ? <>
-        {turn.steps.length ? <ul className="steward-steps" aria-label={t('loopx.stewardSteps')}>
-          {turn.steps.map((step, index) => <li key={index}>{step}</li>)}
-        </ul> : null}
-        {turn.workSteps?.length ? <StewardWorkSteps key={turn.turnId} steps={turn.workSteps} live={turn.state === 'streaming' || turn.state === 'stopping'} /> : null}
+        {turn.steps.length || turn.workSteps?.length ? (
+          <StewardWorkSteps
+            key={turn.turnId}
+            statusSteps={turn.steps}
+            steps={turn.workSteps ?? []}
+            live={turn.state === 'streaming' || turn.state === 'stopping'}
+            stopping={turn.state === 'stopping'}
+          />
+        ) : null}
         {turn.answer ? <div className={`row assistant${turn.state === 'streaming' ? ' streaming' : ''}`}>
           <EntityMarkdown
             text={turn.answer}
@@ -638,32 +689,48 @@ export function StewardConversation({
         {turn.error ? <div className="row channel-note"><span role="alert">{turn.error}</span></div> : null}
       </> : null}
       {error && sessionId ? <div className="row channel-note"><span role="alert">{error}</span></div> : null}
-      <div ref={scrollAnchor} />
       <StewardInlineCards
         cards={streamCards}
         api={api}
         token={token}
+        paged
         onChanged={() => refreshSurface()}
         onOpenGoal={onOpenGoal}
         onOpenThread={onPeekSession ? (threadId) => onPeekSession({ kind: 'thread', threadId }) : onOpenThread}
+        onEscalationResolved={(receipt) => {
+          if (receipt.decision !== 'approve') return;
+          setEscalationReceipts((prev) => [
+            receipt,
+            ...prev.filter((item) => item.proposalId !== receipt.proposalId),
+          ]);
+        }}
       />
+      {retainedEscalationReceipts.length > 0 && (
+        <div className="steward-chat-retained-receipts">
+          {retainedEscalationReceipts.map((receipt) => (
+            <EscalationReceiptBar
+              key={receipt.proposalId}
+              receipt={receipt}
+              onOpenThread={onPeekSession ? (threadId) => onPeekSession({ kind: 'thread', threadId }) : onOpenThread}
+              onDismiss={(proposalId) =>
+                setEscalationReceipts((prev) => prev.filter((item) => item.proposalId !== proposalId))
+              }
+            />
+          ))}
+        </div>
+      )}
+      <div ref={scrollAnchor} />
     </div>
-    {/* Floating composer shell with separated Needs-you / In-progress / Steward-reviewing / Concerns / Ledger pills. */}
+    {/* Floating composer shell with at most 2 quiet board-entry pills (0px when idle). */}
     <div className="steward-composer-slot" ref={composerSlotRef}>
       <div className="steward-composer-inner">
-        <StewardStatusDock
-          waitingGoals={waitingGoals}
-          surface={surface}
-          ledger={ledger}
-          api={api}
-          token={token}
-          stewardGoalId={stewardGoalId}
-          stewardMonitorCount={stewardMonitorCount}
-          onChanged={() => refreshSurface()}
-          onOpenGoal={onOpenGoal}
-          onOpenThread={onOpenThread}
-          onPeekSession={onPeekSession}
-          onOpenGoalsOverview={onOpenGoalsOverview}
+        <StewardQuietStatusBar
+          pills={effectiveBoardModel.quietPills}
+          boardOpen={boardOpen}
+          onOpenBoard={(lane) => {
+            if (onOpenBoard) onOpenBoard(lane);
+            else onOpenGoalsOverview?.();
+          }}
         />
         <form className="composer steward-composer" onSubmit={event => { event.preventDefault(); void send(draft); }}>
           <div className="composer-anchor" ref={composerAnchorRef}>

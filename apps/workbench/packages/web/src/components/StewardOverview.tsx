@@ -6,6 +6,7 @@ import { fetchLarkBridgeSnapshot, isBridgeListenerLive, resolveBoundStewardGoalI
 import { goalConversation, hasGoalConversations, type GoalRequest, type GoalSection } from '../loopx/goal-navigation';
 import { needsYouGoalIds, countHostTurnStates, resolveStewardMonitorGoal, type LoopxAttention, type LoopxGoal, type LoopxStatusFailure } from '../loopx/status';
 import { executeTodoMutationOneClick, fetchGoalTasks, monitorTasks, type Task } from '../loopx/tasks';
+import { formatScopeFolderTail, redactRawPathsInText } from '../loopx/supervision';
 import { GoalDetails } from './GoalDetails';
 import { GoalLifecycle } from './GoalLifecycle';
 import { MatterSignals } from './MatterSignals';
@@ -14,9 +15,7 @@ import { IconChevron, IconChevronRight, IconHand, IconPlay, IconRefresh, IconSto
 type LedgerFilter = 'all' | StewardGovernanceTier;
 
 function localFolderLabel(cwd: string): string {
-  const clean = cwd.replace(/[\\/]+$/, '');
-  const parts = clean.split(/[\\/]/).filter(Boolean);
-  return parts.slice(-2).join('/') || cwd;
+  return formatScopeFolderTail(cwd) || cwd;
 }
 
 function effectiveTier(item: StewardLedgerItem): StewardGovernanceTier {
@@ -303,12 +302,12 @@ export function StewardOverview({
                   }}
                 >
                   <span className="steward-local-head">
-                    <span className="steward-local-title" title={item.title}>{item.title}</span>
+                    <span className="steward-local-title" title={item.title}>{redactRawPathsInText(item.title)}</span>
                     <span className="steward-tier-badge is-goal">{tierBadgeText('goal')}</span>
                   </span>
                   <span className="steward-local-sub">
                     {item.goalId}
-                    {item.summary ? ` · ${item.summary}` : ''}
+                    {item.summary ? ` · ${redactRawPathsInText(item.summary)}` : ''}
                   </span>
                 </button>
               ))}
@@ -354,7 +353,7 @@ export function StewardOverview({
               }}
             >
               <span className="steward-local-head">
-                <span className="steward-local-title" title={item.title}>{item.title}</span>
+                <span className="steward-local-title" title={item.title}>{redactRawPathsInText(item.title)}</span>
                 <span className="steward-tier-badge is-observed">{tierBadgeText('observed')}</span>
                 {item.phase !== 'idle_open' && (
                   <span className={`steward-phase-tag is-${item.phase}`}>
@@ -365,7 +364,7 @@ export function StewardOverview({
               <span className="steward-local-sub">
                 {item.agent}
                 {item.cwd ? ` · ${localFolderLabel(item.cwd)}` : ''}
-                {item.summary ? ` · ${item.summary}` : ''}
+                {item.summary ? ` · ${redactRawPathsInText(item.summary)}` : ''}
               </span>
             </button>
           ))}
@@ -469,7 +468,7 @@ function SupervisedTaskRow({
           }}
         >
           <span className="steward-local-head">
-            <span className="steward-local-title" title={item.title}>{item.title}</span>
+            <span className="steward-local-title" title={item.title}>{redactRawPathsInText(item.title)}</span>
             <span className={`steward-tier-badge ${promoted ? 'is-goal' : 'is-supervised'}`}>
               {tierBadgeText(promoted ? 'goal' : 'supervised')}
             </span>
@@ -482,13 +481,13 @@ function SupervisedTaskRow({
           <span className="steward-local-sub">
             {item.agent}
             {item.cwd ? ` · ${localFolderLabel(item.cwd)}` : ''}
-            {item.summary ? ` · ${item.summary}` : ''}
+            {item.summary ? ` · ${redactRawPathsInText(item.summary)}` : ''}
           </span>
         </button>
       ) : (
         <div className="steward-local-row is-static" data-jump-target="none">
           <span className="steward-local-head">
-            <span className="steward-local-title" title={item.title}>{item.title}</span>
+            <span className="steward-local-title" title={item.title}>{redactRawPathsInText(item.title)}</span>
             <span className={`steward-tier-badge ${promoted ? 'is-goal' : 'is-supervised'}`}>
               {tierBadgeText(promoted ? 'goal' : 'supervised')}
             </span>
@@ -501,7 +500,7 @@ function SupervisedTaskRow({
           <span className="steward-local-sub">
             {item.agent}
             {item.cwd ? ` · ${localFolderLabel(item.cwd)}` : ''}
-            {item.summary ? ` · ${item.summary}` : ''}
+            {item.summary ? ` · ${redactRawPathsInText(item.summary)}` : ''}
           </span>
         </div>
       )}
