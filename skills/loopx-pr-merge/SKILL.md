@@ -131,9 +131,9 @@ authorization rule; without it, leave the merge to the maintainer. Bypass never
 replaces exact-head review, validation, thread/finding resolution or merge
 authority.
 
-With owner/maintainer authorization, maintainers may self-merge single-purpose,
-low-risk public-doc, contributor metadata, test, example or narrow-cleanup PRs
-when all these conditions hold:
+For a maintainer-delegated normal merge, single-purpose, low-risk public-doc,
+contributor metadata, test, example or narrow-cleanup PRs are eligible when all
+these conditions hold:
 
 - none of the protected behavior surfaces above is changed;
 - the diff is easy to review and required checks/focused smokes passed;
