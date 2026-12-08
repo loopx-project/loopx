@@ -1294,9 +1294,10 @@
     }
   },
   "dual_runtime_twins": {
-    "meaning": "Same-basename .py/.ts module pairs under the control plane. The TypeScript migration RFC is replacement-first, so this count may only fall.",
+    "meaning": "Same-basename .py/.ts module pairs under the control plane plus the tracked non-generated Python line count ceiling (loopx/control_plane/**/*.py, including __init__.py, excluding verified generated outputs). Moving still-live Python bridge code laterally into neighboring Python files does not retire a twin.",
     "root": "loopx/control_plane",
-    "module_budget": 39
+    "module_budget": 39,
+    "non_generated_python_line_budget": 185859
   },
   "inventory_ratchets": {
     "meaning": "Counts read from the generated inventory. A same-runtime fork is one constant name with one value defined in two or more modules of the same runtime; a conflicting value is one name with different values. Both the number of affected names and the number of definitions are budgets, so a third spelling of an already-conflicting name is still a regression.",

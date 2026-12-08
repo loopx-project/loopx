@@ -246,11 +246,11 @@ def test_new_independent_twin_cannot_hide_behind_generated_pair(monkeypatch):
     registry = smoke["load_registry"]()
     report = smoke["check_dual_runtime_twins"](registry)
     counts = re.fullmatch(
-        r"twins_raw=(\d+) generated_verified=(\d+) independently_maintained=(\d+)/(\d+)",
+        r"twins_raw=(\d+) generated_verified=(\d+) independently_maintained=(\d+)/(\d+) non_generated_python_lines=(\d+)/(\d+)",
         report,
     )
     assert counts is not None
-    raw, generated, maintained, budget = map(int, counts.groups())
+    raw, generated, maintained, budget, py_lines, py_line_budget = map(int, counts.groups())
     # Require both reviewed generators while allowing later verified pairs.
     from scripts.generate_semantic_bindings import verified_generated_paths as semantic_generated_paths
 
@@ -258,6 +258,7 @@ def test_new_independent_twin_cannot_hide_behind_generated_pair(monkeypatch):
     assert "loopx/control_plane/content_digest.py" in semantic_generated_paths()
     assert generated >= 2
     assert raw == maintained + generated
+    assert 0 < py_lines <= py_line_budget
     from loopx.semantics.inventory import SourceFile
 
     target = smoke["check_dual_runtime_twins"].__globals__
@@ -275,4 +276,25 @@ def test_new_independent_twin_cannot_hide_behind_generated_pair(monkeypatch):
         ),
     )
     with pytest.raises(smoke["Drift"], match="independently maintained"):
+        smoke["check_dual_runtime_twins"](registry)
+
+
+def test_lateral_python_code_move_cannot_bypass_dual_runtime_twin_line_ceiling(monkeypatch):
+    from loopx.semantics.inventory import SourceFile
+
+    smoke = runpy.run_path(
+        str(generator.ROOT / "examples/semantic-vocabulary-drift-smoke.py")
+    )
+    registry = smoke["load_registry"]()
+    target = smoke["check_dual_runtime_twins"].__globals__
+    original = target["load_sources"]
+    monkeypatch.setitem(
+        target,
+        "load_sources",
+        lambda *a: (
+            original(*a)
+            + [SourceFile("loopx/control_plane/lateral_bridge_copy.py", ".py", "def shim():\n    return 1\n")]
+        ),
+    )
+    with pytest.raises(smoke["Drift"], match="non-generated Python lines"):
         smoke["check_dual_runtime_twins"](registry)
