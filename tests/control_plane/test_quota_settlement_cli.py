@@ -592,11 +592,13 @@ def _add_newly_due_monitor(registry_path: Path, runtime: Path) -> str:
 def _append_due_monitors(
     project: Path,
     monitors: list[tuple[str, str]],
+    *,
+    priority: str = "P2-monitor",
 ) -> None:
     state_path = project / f".codex/goals/{GOAL_ID}/ACTIVE_GOAL_STATE.md"
     state_text = state_path.read_text(encoding="utf-8")
     rows = "".join(
-        "- [ ] [P2-monitor] Observe an independent due target.\n"
+        f"- [ ] [{priority}] Observe an independent due target.\n"
         f"  <!-- loopx:todo todo_id={todo_id} status=open "
         "task_class=continuous_monitor action_kind=observe "
         f"claimed_by={AGENT_ID} target_key={target_key} "
@@ -3776,6 +3778,75 @@ def test_due_monitor_keeps_its_turn_without_an_in_scope_higher_priority_resume(
     assert decision["selected_todo"]["todo_id"] == DUE_MONITOR_TODO_ID
     assert decision["work_lane_contract"]["obligation"] == "attempt_due_monitor"
     assert decision["heartbeat_receipt"]["settlement_identity"]["todo_id"] == DUE_MONITOR_TODO_ID
+    assert _spend_run_count(runtime) == 0
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize(("deferred_priority", "select_explicit"), [
+    ("P1", False), ("P2", False), ("P1", True),
+])
+def test_ready_deferred_competes_with_automatic_monitors_after_quiet_polls(
+    tmp_path: Path, provider: str, deferred_priority: str, select_explicit: bool,
+) -> None:
+    project, runtime, registry = _write_fixture(tmp_path)
+    state = project / f".codex/goals/{GOAL_ID}/ACTIVE_GOAL_STATE.md"
+    state.write_text(state.read_text().replace(
+        "[P1] Validate and settle the selected delivery.",
+        f"[{deferred_priority}] Validate and settle the selected delivery.",
+    ).replace(
+        f"todo_id={TODO_ID} status=open",
+        f"todo_id={TODO_ID} status=deferred resume_when=resume_at:2000-01-01T00:00:00Z",
+    ))
+    targets = {f"todo_fixture_monitor_{index}": f"fairness-monitor-{index}" for index in range(4)}
+    _append_due_monitors(project, list(targets.items()), priority="P1")
+    _initialize_fixture_authority(project, runtime, provider=provider, handoff_mode="hard_lease")
+    scope = (
+        "--codex-app", "--goal-id", GOAL_ID, "--agent-id", AGENT_ID,
+        "--available-capability", "network", "--available-capability", "external_evidence_poll",
+    )
+    observed = set()
+    for index in range(2):
+        turn = ("--turn-instance-id", f"quiet-monitor-{index}")
+        rc, guard = _run_cli(registry, runtime, "quota", "should-run", *scope, *turn)
+        assert rc == 0 and guard["work_lane_contract"]["obligation"] == "attempt_due_monitor"
+        selected = guard["selected_todo"]["todo_id"]
+        assert selected in targets and selected not in observed
+        observed.add(selected)
+        rc, claim = _run_cli(
+            registry, runtime, "todo", "claim", "--goal-id", GOAL_ID, "--agent-id", AGENT_ID,
+            "--todo-id", selected, "--claimed-by", AGENT_ID,
+            "--task-lease-idempotency-key", f"lease-quiet-monitor-{index}",
+        )
+        assert rc == 0, claim
+        lease = claim["lease"]
+        rc, poll = _run_cli(
+            registry, runtime, "quota", "monitor-poll", *scope, *turn,
+            "--todo-id", selected, "--target-key", targets[selected], "--result-hash", "unchanged",
+            "--task-lease-idempotency-key", lease["idempotency_key"],
+            "--task-lease-expected-version", str(lease["version"]), "--execute",
+        )
+        assert rc == 0 and poll["material_change"] is False and not poll["replayed"]
+
+    remaining = sorted(set(targets) - observed)
+    rc, after = _run_cli(
+        registry, runtime, "quota", "should-run", *scope,
+        "--turn-instance-id", "after-quiet-monitors",
+        *(("--todo-id", remaining[0]) if select_explicit else ()),
+    )
+    assert rc == 0, after.get("reason")
+    if select_explicit:
+        assert after["selected_todo"]["todo_id"] == remaining[0]
+    elif deferred_priority == "P1":
+        assert after["effective_action"] == "successor_replan_required"
+        assert after["heartbeat_receipt"]["settlement_identity"]["todo_id"] == TODO_ID
+        assert after["selected_todo"]["todo_id"] == TODO_ID
+        rc, due = _run_cli(registry, runtime, "todo", "list", "--goal-id", GOAL_ID,
+                            "--todo-id", remaining[0])
+        assert rc == 0 and due["todo"]["next_due_at"] == "2000-01-01T00:00:00Z"
+        assert not due["todo"].get("last_checked_at")
+    else:
+        assert after["work_lane_contract"]["obligation"] == "attempt_due_monitor"
+        assert after["selected_todo"]["todo_id"] in remaining
     assert _spend_run_count(runtime) == 0
 
 

@@ -132,6 +132,7 @@ def project_todo_resume_planning(
     value: Any, *, agent_id: str | None = None, item_limit: int = 5,
     available_capabilities: Any = None,
     competing_priority: int | None = None,
+    include_same_priority: bool = False,
 ) -> dict[str, Any]:
     """Project one snapshot; no business write or additional authority is granted."""
     request = build_todo_resume_planning_request(
@@ -140,6 +141,8 @@ def project_todo_resume_planning(
     )
     if competing_priority is not None:
         request["competing_priority"] = competing_priority
+        if include_same_priority:
+            request["include_same_priority"] = True
     try:
         result = effect_runtime_result("todo.resume_planning.project", request)
     except EffectRuntimeRejected as exc:

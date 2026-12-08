@@ -438,11 +438,15 @@ export function projectTodoResumePlanning(value: unknown): JsonObject {
     deferredPlan(sources, request.available_capabilities, observed);
   const priorityCeiling = request.competing_priority == null
     ? null : requireInteger(request.competing_priority, "competing_priority");
+  const includeSamePriority = request.include_same_priority == null
+    ? false : requireBoolean(request.include_same_priority, "include_same_priority");
   const agent = display.agent;
   const preempting = priorityCeiling === null || agent === null ? []
     : candidates.filter(entry => {
       const lane = claimLane(entry, agent);
-      return !entry.done && entry.priority < priorityCeiling &&
+      const qualifies = entry.priority < priorityCeiling ||
+        (includeSamePriority && entry.priority === priorityCeiling);
+      return !entry.done && qualifies &&
         entry.payload.task_class === "advancement_task" &&
         (entry.payload.archive_state == null || entry.payload.archive_state === "active") &&
         !conflicting.has(itemIdentity(entry)) &&

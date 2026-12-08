@@ -1044,6 +1044,7 @@ def _resolve_quota_should_run_route(
                     normal_delivery_allowed=normal_delivery_allowed,
                     external_evidence_observation=external_evidence_observation,
                 ),
+                monitor_debt_active=prepared.monitor_debt_arbitration.get("active") is True,
             )
         )
         agent_lane_next_action, routed_work_lane_contract = _frontier_delivery_projection(

@@ -411,7 +411,8 @@ def _agent_lane_frontier_hint(
 
 
 def _selected_candidate_priority_frontier(
-    *, agent_id: str, summary: Mapping[str, object], selected: dict[str, object]
+    *, agent_id: str, summary: Mapping[str, object], selected: dict[str, object],
+    include_same_priority: bool = False,
 ) -> dict[str, object] | None:
     candidates = _agent_scope_deferred_resume_candidates(summary, agent_id=agent_id)
     if not candidates:
@@ -420,6 +421,7 @@ def _selected_candidate_priority_frontier(
         {"deferred_resume_candidates": candidates},
         agent_id=agent_id,
         competing_priority=todo_presentation_sort_key(selected)[0],
+        include_same_priority=include_same_priority,
     )["preempting_deferred_candidates"]
     if not preempting:
         return None
@@ -436,13 +438,14 @@ def _selected_candidate_priority_frontier(
         quiet_noop_allowed=False,
         spend_policy="spend once after validated priority successor replan/todo writeback",
         reason=(
-            f"ready deferred successor {candidate_todo_id} has higher priority than "
-            f"{selected_lane} {selected_todo_id}; its lifecycle must be "
-            "resolved before lower-priority delivery"
+            f"ready deferred successor {candidate_todo_id} qualifies ahead of "
+            f"{selected_lane} {selected_todo_id} under "
+            f"{'priority and monitor debt' if include_same_priority else 'priority'}; "
+            "resolve its lifecycle before the other work"
         ),
         recommended_action=(
-            "Run a bounded successor replan before lower-priority delivery: reopen, "
-            f"supersede, or record a no-follow-up rationale for {candidate_todo_id}."
+            "Run a bounded successor replan: reopen, supersede, "
+            f"or record a no-follow-up rationale for {candidate_todo_id}."
         ),
         requires_replan=True,
         candidate_counts={"deferred_resume_candidate_count": len(candidates), "preempted_open_candidate_count": 1},
@@ -754,6 +757,7 @@ def _agent_scope_no_candidate_frontier(
     candidate_should_run: bool,
     vision_wait_state: Mapping[str, object] | None = None,
     due_monitor_can_be_preempted: bool = False,
+    monitor_debt_active: bool = False,
 ) -> dict[str, object] | None:
     if not candidate_should_run or not _agent_identity_has_scoped_lane(agent_identity):
         return None
@@ -771,6 +775,7 @@ def _agent_scope_no_candidate_frontier(
         return (
             _selected_candidate_priority_frontier(
                 agent_id=agent_id, summary=agent_todo_summary, selected=monitor,
+                include_same_priority=monitor_debt_active,
             ) if monitor is not None else None
         )
     if isinstance(agent_lane_next_action, dict):
