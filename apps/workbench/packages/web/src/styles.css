@@ -16007,29 +16007,32 @@ body:has(.menu-float) .pop-panel.overview-dock { opacity: 0; pointer-events: non
   position: absolute;
   top: 0;
   bottom: 0;
-  width: 20px;
+  width: 28px;
   z-index: 1;
   pointer-events: none;
   opacity: 0;
+  transition: opacity 0.14s ease;
 }
-.steward-dock-strip::before { left: 0; background: linear-gradient(to right, var(--bg), transparent); }
-.steward-dock-strip::after { right: 0; background: linear-gradient(to left, var(--bg), transparent); }
+.steward-dock-strip::before { left: 0; background: linear-gradient(to right, var(--bg) 24%, transparent); }
+.steward-dock-strip::after { right: 0; background: linear-gradient(to left, var(--bg) 24%, transparent); }
 .steward-dock-strip.has-left::before, .steward-dock-strip.has-right::after { opacity: 1; }
 .steward-ask-orb-row {
   justify-content: flex-start;
   padding: 4px 2px;
   pointer-events: auto;
   overscroll-behavior-x: contain;
+  overflow-anchor: none;
   scroll-behavior: smooth;
-  scroll-padding-inline: 20px;
+  scroll-padding-inline: 24px;
 }
+.steward-dock-strip.has-right .steward-ask-orb-row { padding-right: 20px; }
 .steward-ask-orb { pointer-events: auto; }
 .steward-tray.main-dock-tray { border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--surface); box-shadow: var(--shadow-card); overflow: hidden; }
 .steward-tray .main-dock-tray-title { font-size: 14px; }
 .steward-tray .main-dock-tray-title .main-dock-count { margin-left: 6px; color: var(--muted); }
 .steward-tray .main-dock-close { width: 36px; height: 36px; border-radius: var(--radius-sm); }
 .steward-tray-body {
-  max-height: min(52dvh, 420px);
+  max-height: min(46dvh, 380px);
   overflow-y: auto;
   overscroll-behavior: contain;
   -webkit-overflow-scrolling: touch;
@@ -16127,7 +16130,9 @@ body:has(.menu-float) .pop-panel.overview-dock { opacity: 0; pointer-events: non
   .overview-goal-actions .overview-more,
   .overview-goal-actions .goal-lifecycle { min-height: 32px; }
   .steward-composer-slot { padding: 0 12px calc(8px + var(--safe-bottom)); }
-  .steward-ask-orb { min-height: 40px; }
+  .steward-ask-orb { min-height: 36px; padding: 0 10px; font-size: 12.5px; }
+  .steward-tray { max-height: min(44dvh, 360px); display: flex; flex-direction: column; }
+  .steward-tray-body { max-height: min(38dvh, 310px); flex: 1 1 auto; min-height: 0; }
   .steward-tray .main-dock-close { width: 44px; height: 44px; }
   .steward-mention-btn { min-height: 36px; }
   .steward-tray-row, .steward-tray-more { min-height: 42px; }
