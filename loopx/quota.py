@@ -367,6 +367,7 @@ def goal_quota_with_spend_ledger(
     runs: Sequence[Mapping[str, object]],
     *,
     now: datetime | None = None, runs_dir: Path | None = None,
+    runs_sorted_desc: bool = False,
 ) -> dict[str, object]:
     payload = goal_quota_config(goal)
     goal_id = str(goal.get("id") or "") if goal else ""
@@ -392,6 +393,12 @@ def goal_quota_with_spend_ledger(
     for run in runs:
         if not isinstance(run, dict) or str(run.get("goal_id") or goal_id) != goal_id:
             continue
+        classification = str(run.get("classification") or "")
+        if classification not in {
+            QUOTA_SLOT_SPENT_CLASSIFICATION,
+            QUOTA_SLOT_VOIDED_CLASSIFICATION,
+        }:
+            continue
         raw_goal_ref = run.get("goal_ref")
         run_goal_ref = raw_goal_ref if isinstance(raw_goal_ref, Mapping) else None
         if goal_instance_id:
@@ -404,7 +411,13 @@ def goal_quota_with_spend_ledger(
         elif run_goal_ref is not None:
             continue
         generated_at = _parse_timestamp(run.get("generated_at"))
-        if generated_at is None or generated_at < window_start or generated_at > current_time:
+        if generated_at is None:
+            continue
+        if generated_at < window_start:
+            if runs_sorted_desc:
+                break
+            continue
+        if generated_at > current_time:
             continue
         contribution, unreadable_reason = quota_slot_observation(run, runs_dir=runs_dir, goal_id=goal_id)
         if unreadable_reason is not None:

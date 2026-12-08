@@ -1,7 +1,7 @@
 import { useEffect, useState, type ReactNode } from 'react';
 import type { Thread } from '../api';
 import { failureLabel, loopxFailureOf, type LoopxGoal } from '../loopx/status';
-import { fetchGoalDetail, type LoopxGoalDetail } from '../loopx/goal-detail';
+import { fetchGoalDetail, peekGoalDetail, type LoopxGoalDetail } from '../loopx/goal-detail';
 import { goalConversation, type GoalSection } from '../loopx/goal-navigation';
 import { statusWord } from '../loopx/launch';
 import { formatDateTime, t } from '../i18n';
@@ -40,40 +40,59 @@ function GoalOverviewRead({
   goal?: LoopxGoal;
   compactOverview?: { hideStatus?: boolean; hideObjective?: boolean; hideTodoProgress?: boolean };
 }) {
-  const [read, setRead] = useState<{ detail: LoopxGoalDetail | null; error: string | null }>({ detail: null, error: null });
+  const [read, setRead] = useState<{ detail: LoopxGoalDetail | null; error: string | null; loading: boolean }>(() => ({
+    detail: peekGoalDetail(token, goalId),
+    error: null,
+    loading: true,
+  }));
   const [revision, setRevision] = useState(0);
   useEffect(() => {
     let active = true;
     const controller = new AbortController();
-    setRead({ detail: null, error: null });
+    const cached = peekGoalDetail(token, goalId);
+    setRead(prev => ({
+      detail: cached ?? (prev.detail?.goalId === goalId ? prev.detail : null),
+      error: null,
+      loading: true,
+    }));
     void fetchGoalDetail(token, goalId, { signal: controller.signal }).then(
-      detail => { if (active) setRead({ detail, error: null }); },
-      cause => { if (active && !controller.signal.aborted) setRead({ detail: null, error: failureLabel(loopxFailureOf(cause)) }); },
+      detail => { if (active) setRead({ detail, error: null, loading: false }); },
+      cause => {
+        if (active && !controller.signal.aborted) {
+          setRead(prev => ({
+            detail: prev.detail?.goalId === goalId ? prev.detail : cached,
+            error: failureLabel(loopxFailureOf(cause)),
+            loading: false,
+          }));
+        }
+      },
     );
     return () => { active = false; controller.abort(); };
   }, [token, goalId, revision]);
-  if (read.error) return <p className="goal-failure" role="alert">{read.error} <button type="button" className="ghost" onClick={() => setRevision(value => value + 1)}>{t('common.retry')}</button></p>;
-  if (!read.detail) return <p className="goal-empty" role="status">{t('common.loading')}</p>;
   const detail = read.detail;
-  const observation = detail.hostTurns;
+  if (!detail && read.error && !goal) {
+    return <p className="goal-failure" role="alert">{read.error} <button type="button" className="ghost" onClick={() => setRevision(value => value + 1)}>{t('common.retry')}</button></p>;
+  }
+  if (!detail && !goal) return <p className="goal-empty" role="status">{t('common.loading')}</p>;
+  const observation = detail?.hostTurns ?? goal?.hostTurns ?? null;
   const openTurns = observation?.threads.filter(row => row.state === 'turn_open').length ?? 0;
-  const soonestMonitor = detail.monitors[0] ?? null;
+  const soonestMonitor = detail?.monitors[0] ?? null;
   const nextWakeText = soonestMonitor?.nextDueAt
     ? (Date.parse(soonestMonitor.nextDueAt) <= Date.now()
         ? `${t('loopx.monitors.dueNow')} · ${formatDateTime(soonestMonitor.nextDueAt)}`
         : formatDateTime(soonestMonitor.nextDueAt))
     : t('loopx.monitors.unscheduled');
   return <div className="goal-detail-overview">
-    {!compactOverview?.hideStatus && <p>{statusWord(detail.status ?? goal?.status ?? 'unknown')}</p>}
+    {!compactOverview?.hideStatus && <p>{statusWord(detail?.status ?? goal?.status ?? 'unknown')}</p>}
     {!compactOverview?.hideObjective && goal?.objective && <p className="goal-detail-objective">{goal.objective}</p>}
-    {!compactOverview?.hideTodoProgress && <p>{t('loopx.overview.todoProgress', detail.userTodos.done + detail.agentTodos.done, detail.userTodos.total + detail.agentTodos.total)}</p>}
-    {detail.monitors.length > 0 && (
+    {detail && !compactOverview?.hideTodoProgress && <p>{t('loopx.overview.todoProgress', detail.userTodos.done + detail.agentTodos.done, detail.userTodos.total + detail.agentTodos.total)}</p>}
+    {detail && detail.monitors.length > 0 && (
       <p className="goal-detail-monitors">
         {t('loopx.monitors.summaryLine', detail.monitors.length, nextWakeText)}
         {soonestMonitor?.cadence ? ` · ${soonestMonitor.cadence}` : ''}
       </p>
     )}
-    {detail.channel?.configured && detail.channel.targetRef && (
+    {detail?.channel?.configured && detail.channel.targetRef && (
       <p className="goal-detail-monitors">
         {t('loopx.notify.group', detail.channel.targetRef)}
         {' · '}
@@ -90,9 +109,11 @@ function GoalOverviewRead({
         {row.agent} · {row.host} · {t(`loopx.hostTurns.${row.state}`)}
         {row.lastEventAt && <> · {t('loopx.hostTurns.lastEvent')} <time dateTime={row.lastEventAt}>{formatDateTime(row.lastEventAt)}</time></>}
       </li>)}</ul>
-    </details> : <p>{t('loopx.hostTurns.unavailable')}</p>}
-    {detail.recommendedAction && <p className="goal-detail-recommendation">{detail.recommendedAction}</p>}
-    <button type="button" className="ghost" onClick={() => setRevision(value => value + 1)}>{t('loopx.goal.refresh')}</button>
+    </details> : detail ? <p>{t('loopx.hostTurns.unavailable')}</p> : null}
+    {detail?.recommendedAction && <p className="goal-detail-recommendation">{detail.recommendedAction}</p>}
+    {!detail && read.loading && <p className="goal-empty" role="status">{t('common.loading')}</p>}
+    {read.error && <p className="goal-failure" role="alert">{read.error} <button type="button" className="ghost" onClick={() => setRevision(value => value + 1)}>{t('common.retry')}</button></p>}
+    {detail && <button type="button" className="ghost" onClick={() => setRevision(value => value + 1)}>{t('loopx.goal.refresh')}</button>}
   </div>;
 }
 

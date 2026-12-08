@@ -1,7 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { parseGoalDetail } from '../src/loopx/goal-detail.js';
+import {
+  clearGoalDetailCache,
+  fetchGoalDetail,
+  parseGoalDetail,
+  peekGoalDetail,
+} from '../src/loopx/goal-detail.js';
 
 const goalId = 'goal-26a400f5-e498-4100-8e7f-292fc9dd1c88';
 
@@ -84,4 +89,61 @@ test('unknown, unrecognized, malformed and capped host rows leave coverage incom
   }
   assert.equal(withHistory([{ id: goalId, host_thread_activity: activity([]) }]), null);
   assert.equal(withHistory([{ id: goalId }]), null);
+});
+
+test('fetchGoalDetail requests goal-overview view, deduplicates in-flight reads, caches for SWR, and falls back on 400', async () => {
+  clearGoalDetailCache();
+  const originalFetch = globalThis.fetch;
+  try {
+    const urls: string[] = [];
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const payload = scoped({
+      status: 'active_state_agent_todo',
+      activation_state: 'active',
+      recommended_action: 'Inspect PR',
+      goal_channel_projection: { display_name: 'Fast Overview' },
+      user_todos: { open_count: 0, done_count: 1, total_count: 1, items: [] },
+      agent_todos: { open_count: 1, done_count: 2, total_count: 3, items: [] },
+    });
+
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = String(input);
+      urls.push(url);
+      await gate;
+      return new Response(JSON.stringify(payload), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }) as typeof fetch;
+
+    // Concurrent calls coalesce onto one network request.
+    const p1 = fetchGoalDetail('tok', goalId);
+    const p2 = fetchGoalDetail('tok', goalId);
+    release();
+    const [d1, d2] = await Promise.all([p1, p2]);
+    assert.equal(urls.length, 1);
+    assert.match(urls[0], /\/api\/loopx\/status\.json\?goal_id=.*&view=goal-overview$/);
+    assert.equal(d1.title, 'Fast Overview');
+    assert.equal(d2.title, 'Fast Overview');
+    assert.equal(peekGoalDetail('tok', goalId)?.title, 'Fast Overview');
+
+    // Legacy Core returning 400 on view=goal-overview falls back cleanly to plain goal_id read.
+    clearGoalDetailCache();
+    urls.length = 0;
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = String(input);
+      urls.push(url);
+      if (url.includes('view=goal-overview')) {
+        return new Response(JSON.stringify({ ok: false, error: 'unsupported workspace status view' }), { status: 400 });
+      }
+      return new Response(JSON.stringify(payload), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }) as typeof fetch;
+
+    const fallback = await fetchGoalDetail('tok', goalId);
+    assert.equal(fallback.title, 'Fast Overview');
+    assert.equal(urls.length, 2);
+    assert.ok(urls[0].includes('view=goal-overview'));
+    assert.ok(!urls[1].includes('view=goal-overview'));
+  } finally {
+    globalThis.fetch = originalFetch;
+    clearGoalDetailCache();
+  }
 });

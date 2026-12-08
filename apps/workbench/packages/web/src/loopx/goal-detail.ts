@@ -149,10 +149,50 @@ function group(raw: unknown): LoopxTodoGroup {
   return { total, open, done, items, complete: items.length >= total };
 }
 
-export async function fetchGoalDetail(token: string | undefined, goalId: string, options: { signal?: AbortSignal } = {}): Promise<LoopxGoalDetail> {
+const MAX_GOAL_DETAIL_CACHE = 64;
+const goalDetailCache = new Map<string, LoopxGoalDetail>();
+const goalDetailInFlight = new Map<string, Promise<LoopxGoalDetail>>();
+
+function cacheKey(token: string | undefined, goalId: string): string {
+  return `${token ?? ''}\0${goalId}`;
+}
+
+/** Return the most recently fetched Goal detail for stale-while-revalidate display. */
+export function peekGoalDetail(token: string | undefined, goalId: string): LoopxGoalDetail | null {
+  const key = cacheKey(token, goalId);
+  const hit = goalDetailCache.get(key) ?? null;
+  if (hit) {
+    goalDetailCache.delete(key);
+    goalDetailCache.set(key, hit);
+  }
+  return hit;
+}
+
+/** Clear the in-memory Goal detail cache (primarily for isolated tests). */
+export function clearGoalDetailCache(): void {
+  goalDetailCache.clear();
+  goalDetailInFlight.clear();
+}
+
+function rememberGoalDetail(key: string, detail: LoopxGoalDetail): void {
+  goalDetailCache.delete(key);
+  goalDetailCache.set(key, detail);
+  while (goalDetailCache.size > MAX_GOAL_DETAIL_CACHE) {
+    const oldest = goalDetailCache.keys().next().value;
+    if (oldest === undefined) break;
+    goalDetailCache.delete(oldest);
+  }
+}
+
+async function readGoalDetailFromCore(token: string | undefined, goalId: string): Promise<LoopxGoalDetail> {
   const headers: Record<string, string> = {};
   if (token) headers.Authorization = `Bearer ${token}`;
-  const response = await fetch(`/api/loopx/status.json?goal_id=${encodeURIComponent(goalId)}`, { headers, signal: options.signal });
+  const encodedGoalId = encodeURIComponent(goalId);
+  let response = await fetch(`/api/loopx/status.json?goal_id=${encodedGoalId}&view=goal-overview`, { headers });
+  if (response.status === 400) {
+    // Older Core runtimes only accept `view=workspace-directory`; fall back cleanly.
+    response = await fetch(`/api/loopx/status.json?goal_id=${encodedGoalId}`, { headers });
+  }
   if (response.status === 404) throw new LoopxStatusError('not-connected', 'the LoopX core is not proxied');
   if (response.status === 502) {
     const body = await response.json().catch(() => null);
@@ -164,4 +204,36 @@ export async function fetchGoalDetail(token: string | undefined, goalId: string,
   } catch (error) {
     throw new LoopxStatusError('bad-data', error instanceof Error ? error.message : String(error));
   }
+}
+
+function withCallerAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    return Promise.reject(signal.reason ?? new DOMException('Aborted', 'AbortError'));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason ?? new DOMException('Aborted', 'AbortError'));
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      value => { signal.removeEventListener('abort', onAbort); resolve(value); },
+      error => { signal.removeEventListener('abort', onAbort); reject(error); },
+    );
+  });
+}
+
+export async function fetchGoalDetail(token: string | undefined, goalId: string, options: { signal?: AbortSignal } = {}): Promise<LoopxGoalDetail> {
+  const key = cacheKey(token, goalId);
+  let shared = goalDetailInFlight.get(key);
+  if (!shared) {
+    shared = readGoalDetailFromCore(token, goalId)
+      .then(detail => {
+        rememberGoalDetail(key, detail);
+        return detail;
+      })
+      .finally(() => {
+        if (goalDetailInFlight.get(key) === shared) goalDetailInFlight.delete(key);
+      });
+    goalDetailInFlight.set(key, shared);
+  }
+  return withCallerAbort(shared, options.signal);
 }

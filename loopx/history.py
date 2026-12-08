@@ -46,6 +46,10 @@ from .control_plane.runtime.run_context_retention import (
     iter_goal_semantic_history_runs,
     latest_runs_with_agent_context,
 )
+from .control_plane.runtime.run_index_cache import (
+    clone_selected_run_refs,
+    load_cached_run_index,
+)
 from .control_plane.runtime.run_index_duplicates import (
     classify_index_duplicate_records,
     duplicate_repair_decision,
@@ -556,54 +560,15 @@ def load_index_snapshot(
     ``skip_invalid_encoding=True`` and consume ``invalid_count``. Strict readers
     still receive the decoding error.
     """
-    try:
-        stream = path.open("rb")
-    except FileNotFoundError:
+    cached = load_cached_run_index(
+        path,
+        tolerate_undecodable=tolerate_undecodable,
+        skip_invalid_encoding=skip_invalid_encoding,
+    )
+    if cached is None:
         return RunIndexSnapshot(records=[], raw_count=0, digest=None)
 
-    records: list[dict[str, object]] = []
-    positions: dict[tuple[str, str, str], int] = {}
-    raw_count = 0
-    invalid_count = 0
-    undecodable_count = 0
-    digest = hashlib.sha256()
-
-    with stream:
-        for encoded_line in stream:
-            digest.update(encoded_line)
-            try:
-                line = encoded_line.decode("utf-8")
-            except UnicodeDecodeError:
-                if not (tolerate_undecodable or skip_invalid_encoding):
-                    raise
-                # A write torn inside a multibyte character leaves bytes that
-                # are not text. The caller asked to see the damage as a count.
-                raw_count += 1
-                invalid_count += 1
-                if tolerate_undecodable:
-                    undecodable_count += 1
-                continue
-            if not line.strip():
-                continue
-            raw_count += 1
-            try:
-                item = json.loads(line)
-            except json.JSONDecodeError:
-                invalid_count += 1
-                continue
-            if not isinstance(item, dict):
-                invalid_count += 1
-                continue
-
-            key = index_identity(item)
-            # These are observations, never persisted index authority.
-            item.pop("json_exists", None)
-            item.pop("markdown_exists", None)
-            if key in positions:
-                records[positions[key]].update(item)
-            else:
-                positions[key] = len(records)
-                records.append(item)
+    records = [dict(record) for record in cached.records]
     if include_artifact_status:
         observed_runs = runs_dir
         observed_goal = goal_id
@@ -622,11 +587,14 @@ def load_index_snapshot(
         )
     return RunIndexSnapshot(
         records=records,
-        raw_count=raw_count,
-        digest=f"sha256:{digest.hexdigest()}",
-        invalid_count=invalid_count,
-        undecodable_count=undecodable_count,
+        raw_count=cached.raw_count,
+        digest=cached.digest,
+        invalid_count=cached.invalid_count,
+        undecodable_count=cached.undecodable_count,
     )
+
+
+_DEFAULT_LOAD_INDEX_SNAPSHOT = load_index_snapshot
 
 
 def load_index(
@@ -715,19 +683,34 @@ def collect_history(
         if activation_filter is not None and activation_state is not activation_filter:
             continue
         index_path = runtime_root / "goals" / current_goal_id / "runs" / "index.jsonl"
-        index_snapshot = load_index_snapshot(
-            index_path, include_artifact_status=False, tolerate_undecodable=tolerate_undecodable,
-        )
-        raw_count = index_snapshot.raw_count
-        runs = [
-            run for _, run in sorted(
-                enumerate(index_snapshot.records),
-                key=lambda item: (*_chronology_key(item[1].get("generated_at")), item[0]),
-                reverse=True,
+        if load_index_snapshot is _DEFAULT_LOAD_INDEX_SNAPSHOT:
+            cached_index = load_cached_run_index(
+                index_path, tolerate_undecodable=tolerate_undecodable,
             )
-        ]
-        for run in runs:
-            run["goal_id"] = str(run.get("goal_id") or current_goal_id)
+            raw_count = cached_index.raw_count if cached_index is not None else 0
+            index_digest = cached_index.digest if cached_index is not None else None
+            undecodable_count = cached_index.undecodable_count if cached_index is not None else 0
+            index_exists = cached_index is not None
+            runs = cached_index.sorted_runs_for_goal(current_goal_id) if cached_index is not None else []
+            cached_row_ids = {id(row) for row in runs}
+        else:
+            index_snapshot = load_index_snapshot(
+                index_path, include_artifact_status=False, tolerate_undecodable=tolerate_undecodable,
+            )
+            raw_count = index_snapshot.raw_count
+            index_digest = index_snapshot.digest
+            undecodable_count = index_snapshot.undecodable_count
+            index_exists = index_path.exists()
+            runs = [
+                run for _, run in sorted(
+                    enumerate(index_snapshot.records),
+                    key=lambda item: (*_chronology_key(item[1].get("generated_at")), item[0]),
+                    reverse=True,
+                )
+            ]
+            for run in runs:
+                run["goal_id"] = str(run.get("goal_id") or current_goal_id)
+            cached_row_ids = set()
         # Explicit history drill-down scopes the complete source before its
         # requested cap. Status/quota retain their separate Goal-wide source
         # and bounded lane decision window; quota accounting is always Goal-wide.
@@ -752,11 +735,15 @@ def collect_history(
         spawn_policy = _as_dict(raw_spawn_policy) if isinstance(raw_spawn_policy, dict) else None
         explore_harness = (spawn_policy or {}).get("explore_harness")
         raw_guards = meta.get("guards")
-        quota = goal_quota_with_spend_ledger(meta, goal_runs, runs_dir=index_path.parent) if registry_member else None
-        if quota is not None and index_snapshot.undecodable_count:
+        quota = (
+            goal_quota_with_spend_ledger(meta, goal_runs, runs_dir=index_path.parent, runs_sorted_desc=True)
+            if registry_member
+            else None
+        )
+        if quota is not None and undecodable_count:
             # The undecodable rows may be the spend or void events the projection
             # just summed without them; report that instead of an exact count.
-            quota = quota_with_unreadable_index_rows(quota, index_snapshot.undecodable_count)
+            quota = quota_with_unreadable_index_rows(quota, undecodable_count)
         status_run = latest_status_run(runs)
         latest_runs = latest_runs_with_agent_context(
             runs,
@@ -774,6 +761,13 @@ def collect_history(
             semantic_history["active_blocked_retry_runs"] = [
                 run for run in current_retries if id(run) in visible_runs
             ]
+        latest_runs, recent_runs, status_run, semantic_history = clone_selected_run_refs(
+            latest_runs=latest_runs,
+            recent_runs=recent_runs,
+            status_run=status_run,
+            semantic_history=semantic_history,
+            owned_ids=cached_row_ids,
+        )
         goal_record: dict[str, object] = {
             "id": current_goal_id,
             **goal_parent_fields(meta),
@@ -808,14 +802,14 @@ def collect_history(
             "authority_registry": goal_authority_registry_summary(meta) if registry_member else None,
             "quota": quota,
             "index_path": str(index_path),
-            "index_digest": index_snapshot.digest,
-            "index_exists": index_path.exists(),
+            "index_digest": index_digest,
+            "index_exists": index_exists,
             "raw_index_records": raw_count,
             # Rows that are not text were skipped, not read: say so for every Goal,
             # including a runtime-only one that has no quota projection to carry it.
             **(
-                {"unreadable_index_rows": index_snapshot.undecodable_count}
-                if index_snapshot.undecodable_count
+                {"unreadable_index_rows": undecodable_count}
+                if undecodable_count
                 else {}
             ),
             "unique_runs": len(runs),
