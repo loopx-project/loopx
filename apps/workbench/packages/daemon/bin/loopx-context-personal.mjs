@@ -92,8 +92,68 @@ export async function personalMain(args) {
   if (group === 'memory') {
     const [action, ...tail] = rest;
     if (!action || action === 'list') {
-      if (tail.length) throw new Error(personalHelp);
-      console.log(JSON.stringify(await transport('/command', { op: 'memory.list' }, false, true)));
+      const input = { op: 'memory.list' };
+      const flags = [...tail];
+      while (flags.length) {
+        const flag = flags.shift();
+        if (flag === '--recursive') { input.recursive = true; continue; }
+        const value = flags.shift();
+        if (value === undefined) throw new Error(personalHelp);
+        if (flag === '--uri') input.uri = value;
+        else if (flag === '--limit') input.limit = Number(value);
+        else if (flag === '--offset') input.offset = Number(value);
+        else throw new Error(personalHelp);
+      }
+      console.log(JSON.stringify(await transport('/command', input, false, true)));
+      return;
+    }
+    if (action === 'find' || action === 'search') {
+      const input = { op: `memory.${action}` };
+      const flags = [...tail];
+      while (flags.length) {
+        const flag = flags.shift();
+        const value = flags.shift();
+        if (value === undefined) throw new Error(personalHelp);
+        if (flag === '--query') input.query = value;
+        else if (flag === '--limit') input.limit = Number(value);
+        else if (flag === '--target-uri') input.target_uri = value;
+        else if (flag === '--context-type') input.context_type = value;
+        else if (flag === '--min-score') input.min_score = Number(value);
+        else if (flag === '--search-type' && action === 'search') input.search_type = value;
+        else throw new Error(personalHelp);
+      }
+      if (!input.query) throw new Error(personalHelp);
+      console.log(JSON.stringify(await transport('/command', input, false, true)));
+      return;
+    }
+    if (action === 'read') {
+      const input = { op: 'memory.read' };
+      const flags = [...tail];
+      while (flags.length) {
+        const flag = flags.shift();
+        const value = flags.shift();
+        if (value === undefined) throw new Error(personalHelp);
+        if (flag === '--uri') input.uri = value;
+        else if (flag === '--offset') input.offset = Number(value);
+        else if (flag === '--limit') input.limit = Number(value);
+        else throw new Error(personalHelp);
+      }
+      if (!input.uri) throw new Error(personalHelp);
+      console.log(JSON.stringify(await transport('/command', input, false, true)));
+      return;
+    }
+    if (action === 'session-context') {
+      const input = { op: 'memory.sessionContext' };
+      const flags = [...tail];
+      while (flags.length) {
+        const flag = flags.shift();
+        const value = flags.shift();
+        if (value === undefined) throw new Error(personalHelp);
+        if (flag === '--session-id') input.sessionId = value;
+        else if (flag === '--token-budget') input.tokenBudget = Number(value);
+        else throw new Error(personalHelp);
+      }
+      console.log(JSON.stringify(await transport('/command', input, false, true)));
       return;
     }
     if (action === 'remember') {
@@ -102,7 +162,7 @@ export async function personalMain(args) {
         const flag = tail.shift(), value = tail.shift();
         if (value === undefined || value.startsWith('--')) throw new Error(personalHelp);
         if (flag === '--topic' && !('topic' in input)) input.topic = value;
-        else if (flag === '--content' && !('content' in input)) input.content = value;
+        else if ((flag === '--content' || flag === '--preference') && !('content' in input)) input.content = value;
         else if (flag === '--content-file' && !('content' in input)) input.content = readFileSync(value === '-' ? 0 : value, 'utf8');
         else throw new Error(personalHelp);
       }

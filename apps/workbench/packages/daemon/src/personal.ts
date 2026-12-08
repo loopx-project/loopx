@@ -677,7 +677,7 @@ export class PersonalService {
     if (!this.router.humanTurn(owner)) {
       throw new HttpError(403, 'memory remember requires an active human-initiated turn');
     }
-    return this.stewardMemory.upsertPreference(input.topic, input.content);
+    return this.stewardMemory.upsertPreference(String(input.topic ?? ''), String(input.content ?? ''));
   }
 
   private async forgetMemoryPreference(owner: string, input: Record<string, unknown>) {
@@ -685,7 +685,7 @@ export class PersonalService {
     if (!this.router.humanTurn(owner)) {
       throw new HttpError(403, 'memory forget requires an active human-initiated turn');
     }
-    return this.stewardMemory.deletePreference(input.topic);
+    return this.stewardMemory.deletePreference(String(input.topic ?? ''));
   }
 
   context(threadId: string): string {
@@ -722,7 +722,38 @@ export class PersonalService {
       case 'threads.show': return this.summary.show(input);
       case 'wish': { const id = randomUUID(); this.store.saveWish(id, owner, personalText(input.text, 500)); return { id }; }
       case 'profile.show': return this.profile();
-      case 'memory.list': this.requireAssistant(owner); return this.stewardMemory.getState();
+      case 'memory.list': this.requireAssistant(owner); return input.uri
+        ? this.stewardMemory.openvikingList({
+            uri: String(input.uri),
+            limit: input.limit !== undefined ? Number(input.limit) : undefined,
+            offset: input.offset !== undefined ? Number(input.offset) : undefined,
+            recursive: Boolean(input.recursive),
+          })
+        : this.stewardMemory.getState();
+      case 'memory.find': this.requireAssistant(owner); return this.stewardMemory.openvikingFind({
+        query: String(input.query ?? ''),
+        limit: input.limit !== undefined ? Number(input.limit) : undefined,
+        target_uri: input.target_uri ? String(input.target_uri) : undefined,
+        context_type: input.context_type ? String(input.context_type) : undefined,
+        min_score: input.min_score !== undefined ? Number(input.min_score) : undefined,
+      });
+      case 'memory.search': this.requireAssistant(owner); return this.stewardMemory.openvikingSearch({
+        query: String(input.query ?? ''),
+        limit: input.limit !== undefined ? Number(input.limit) : undefined,
+        target_uri: input.target_uri ? String(input.target_uri) : undefined,
+        context_type: input.context_type ? String(input.context_type) : undefined,
+        min_score: input.min_score !== undefined ? Number(input.min_score) : undefined,
+        search_type: input.search_type ? String(input.search_type) : undefined,
+      });
+      case 'memory.read': this.requireAssistant(owner); return this.stewardMemory.openvikingRead({
+        uri: String(input.uri ?? ''),
+        offset: input.offset !== undefined ? Number(input.offset) : undefined,
+        limit: input.limit !== undefined ? Number(input.limit) : undefined,
+      });
+      case 'memory.sessionContext': this.requireAssistant(owner); return this.stewardMemory.readSessionContext({
+        sessionId: String(input.sessionId ?? owner),
+        tokenBudget: input.tokenBudget !== undefined ? Number(input.tokenBudget) : undefined,
+      });
       case 'memory.remember': return this.rememberMemoryPreference(owner, input);
       case 'memory.forget': return this.forgetMemoryPreference(owner, input);
       case 'settings.list': return this.settingsSummary();

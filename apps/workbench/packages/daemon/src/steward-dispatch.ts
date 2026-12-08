@@ -38,8 +38,6 @@ import {
   type SupervisionWakePolicy,
 } from './steward-main-wake.js';
 
-import type { StewardMemoryPreference } from './steward-memory.js';
-
 export const STEWARD_OWNER_STEPS = ['money', 'outward', 'irreversible'] as const;
 export type StewardOwnerStep = (typeof STEWARD_OWNER_STEPS)[number];
 
@@ -169,8 +167,6 @@ export interface StewardTaskPlanResult {
   requiresApproval: boolean;
   blockedByOwnerSteps: StewardOwnerStep[];
   tasks: StewardTaskRecord[];
-  /** Standing delegation preferences recalled from OpenViking when steward_memory is enabled (never leaks to worker env). */
-  delegationPreferences?: StewardMemoryPreference[];
 }
 
 export interface StewardPlanTaskOverride {
@@ -2239,7 +2235,6 @@ export class StewardDispatchService {
       });
     }
 
-    const delegationPreferences = await this.recallDispatchPreferences();
     const requiresApproval = input.requireApproval === true || ownerSteps.size > 0;
     for (const task of prepared) {
       this.insertTask(task);
@@ -2252,7 +2247,6 @@ export class StewardDispatchService {
         requiresApproval: true,
         blockedByOwnerSteps: [...ownerSteps],
         tasks: prepared,
-        ...(delegationPreferences.length > 0 ? { delegationPreferences } : {}),
       };
     }
 
@@ -2270,20 +2264,7 @@ export class StewardDispatchService {
       requiresApproval: false,
       blockedByOwnerSteps: [],
       tasks: dispatched,
-      ...(delegationPreferences.length > 0 ? { delegationPreferences } : {}),
     };
-  }
-
-  /** Recall standing owner delegation preferences when steward_memory is enabled (zero calls when disabled; fail-open). */
-  async recallDispatchPreferences(): Promise<StewardMemoryPreference[]> {
-    const memory = this.deps.manager.personal?.stewardMemory;
-    if (!memory) return [];
-    try {
-      const prefs = await memory.recallForDispatch();
-      return prefs.filter((item) => item.isDelegation);
-    } catch {
-      return [];
-    }
   }
 
   /** Approve an `awaiting_approval` plan or single task (with optional preset/workspace overrides and remember policy) and start its work immediately. */

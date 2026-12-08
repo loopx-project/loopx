@@ -1260,22 +1260,46 @@ export interface StewardMemoryPreference {
   topic: string;
   topicFile: string;
   content: string;
-  isDelegation: boolean;
   updatedAt: string | null;
 }
 export type StewardMemoryHealthStatus = 'healthy' | 'disabled' | 'not_configured' | 'unreachable' | 'timeout';
+export type StewardMemorySearchOutcome = 'off' | 'hits' | 'none' | 'timeout' | 'failed';
 export interface StewardMemoryHealth {
   status: StewardMemoryHealthStatus;
   configured: boolean;
   version?: string | null;
   error?: string | null;
 }
+export interface StewardMemoryRecallHit {
+  uri: string;
+  category: string;
+  score: number;
+}
+export interface StewardMemoryRecallTelemetry {
+  at: string;
+  sessionId: string;
+  ownerFiles: number;
+  senderFiles: number;
+  search: StewardMemorySearchOutcome;
+  hits: StewardMemoryRecallHit[];
+  latencyMs: number;
+}
+export interface StewardMemorySessionSyncSummary {
+  activeSessions: number;
+  memoryTypes: string[];
+  lastSyncedAt: string | null;
+  lastArchivedAt: string | null;
+}
 export interface StewardMemoryView {
   settings: StewardMemorySettings;
   health: StewardMemoryHealth;
   actorPeerId: string;
+  preferencesDirectory: string;
   preferences: StewardMemoryPreference[];
   omittedTopics: string[];
+  lastRecall: StewardMemoryRecallTelemetry | null;
+  recentRecalls: StewardMemoryRecallTelemetry[];
+  sessionSync: StewardMemorySessionSyncSummary;
 }
 export interface LarkChannelSettings {
   enabled: boolean; people: Array<{ id: string; name: string; role?: string }>; chats: Array<{ id: string; name: string }>;

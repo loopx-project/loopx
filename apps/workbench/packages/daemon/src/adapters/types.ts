@@ -629,7 +629,8 @@ export function sessionEnvironment(base: Record<string, string>, context?: Recor
       upper === 'CALLI_TOKEN' ||
       upper.startsWith('LOOPX_WORKBENCH_OAR_CORE_') ||
       upper.startsWith('LOOCHAT_OAR_CORE_') ||
-      upper.startsWith('LOOPX_OAR_QUOTA_BRIDGE_')
+      upper.startsWith('LOOPX_OAR_QUOTA_BRIDGE_') ||
+      upper.startsWith('OPENVIKING_')
     ) {
       env[key] = undefined;
     }

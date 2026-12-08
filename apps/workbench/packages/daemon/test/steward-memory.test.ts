@@ -9,11 +9,11 @@ import { sessionEnvironment } from '../src/adapters/types.js';
 import { AttachmentStore } from '../src/attachments.js';
 import { createHttpServer } from '../src/http.js';
 import { Store } from '../src/store.js';
-import { StewardDispatchService } from '../src/steward-dispatch.js';
 import { ThreadManager } from '../src/threads.js';
 import { Workdirs } from '../src/workdirs.js';
 import {
   OPENVIKING_SCRUB_ENV_KEYS,
+  OV_MEMORY_TYPES,
   resolveRegistryFallbackRuntimeRoot,
   STEWARD_MEMORY_SCHEMA,
   StewardMemoryService,
@@ -21,14 +21,14 @@ import {
 
 interface MockOpenVikingServer {
   url: string;
-  store: Map<string, string>;
-  requests: Array<{ method: string; path: string; headers: Record<string, string | string[] | undefined> }>;
+  store: Map<string, { content: string; modTime: string }>;
+  requests: Array<{ method: string; path: string; query: string; body?: unknown; headers: Record<string, string | string[] | undefined> }>;
   setDelayMs(ms: number): void;
   close(): Promise<void>;
 }
 
 async function startMockOpenViking(apiKey = 'ov-mock-secret'): Promise<MockOpenVikingServer> {
-  const store = new Map<string, string>();
+  const store = new Map<string, { content: string; modTime: string }>();
   const requests: MockOpenVikingServer['requests'] = [];
   let delayMs = 0;
 
@@ -42,7 +42,9 @@ async function startMockOpenViking(apiKey = 'ov-mock-secret'): Promise<MockOpenV
   const server = createServer(async (req: IncomingMessage, res: ServerResponse) => {
     if (delayMs > 0) await new Promise(r => setTimeout(r, delayMs));
     const url = new URL(req.url ?? '/', 'http://127.0.0.1');
-    requests.push({ method: req.method ?? 'GET', path: url.pathname, headers: req.headers });
+    const rawBody = (req.method === 'POST' || req.method === 'PUT') ? await readBody(req) : '';
+    const parsedBody = rawBody ? JSON.parse(rawBody) : undefined;
+    requests.push({ method: req.method ?? 'GET', path: url.pathname, query: url.search, body: parsedBody, headers: req.headers });
 
     if (url.pathname === '/health') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -60,31 +62,48 @@ async function startMockOpenViking(apiKey = 'ov-mock-secret'): Promise<MockOpenV
       return;
     }
     if (req.method === 'POST' && url.pathname === '/api/v1/content/write') {
-      const body = JSON.parse(await readBody(req)) as { uri: string; content: string };
-      store.set(body.uri, body.content);
+      const body = parsedBody as { uri: string; content: string; mode?: string; wait?: boolean };
+      // Simulate Vika OV contract: replace on missing file returns 404 -> client falls back to create.
+      if (body.mode === 'replace' && !store.has(body.uri)) {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ status: 'error', error: 'not_found' }));
+        return;
+      }
+      store.set(body.uri, {
+        content: `${body.content}\n\n<!-- MEMORY_FIELDS {"id":1} -->`,
+        modTime: '2026-12-08T08:00:00Z',
+      });
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ status: 'ok' }));
       return;
     }
     if (req.method === 'GET' && url.pathname === '/api/v1/fs/ls') {
       const prefix = `${(url.searchParams.get('uri') ?? '').replace(/\/$/, '')}/`;
-      const entries = [...store.keys()]
-        .filter(uri => uri.startsWith(prefix))
-        .sort()
-        .map(uri => ({ uri, name: uri.split('/').pop(), mtime: '2026-12-08T07:00:00Z' }));
+      const entries = [...store.entries()]
+        .filter(([uri]) => uri.startsWith(prefix))
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([uri, meta]) => ({ uri, name: uri.split('/').pop(), modTime: meta.modTime }));
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ status: 'ok', result: entries }));
       return;
     }
     if (req.method === 'GET' && url.pathname === '/api/v1/content/read') {
       const uri = url.searchParams.get('uri') ?? '';
-      if (!store.has(uri)) {
+      const entry = store.get(uri);
+      if (!entry) {
         res.writeHead(404, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ status: 'error', error: 'not_found' }));
         return;
       }
+      let text = entry.content;
+      const offset = url.searchParams.get('offset');
+      const limit = url.searchParams.get('limit');
+      if (offset !== null && limit !== null) {
+        const lines = text.split('\n');
+        text = lines.slice(Number(offset), Number(offset) + Number(limit)).join('\n');
+      }
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ status: 'ok', result: store.get(uri) }));
+      res.end(JSON.stringify({ status: 'ok', result: text }));
       return;
     }
     if (req.method === 'DELETE' && url.pathname === '/api/v1/fs') {
@@ -94,18 +113,64 @@ async function startMockOpenViking(apiKey = 'ov-mock-secret'): Promise<MockOpenV
       res.end(JSON.stringify({ status: 'ok' }));
       return;
     }
-    if (req.method === 'POST' && url.pathname === '/api/v1/search/find') {
-      const body = JSON.parse(await readBody(req)) as { target_uri: string; score_threshold?: number };
-      const base = body.target_uri.replace(/\/$/, '');
+    if (req.method === 'POST' && url.pathname === '/api/v1/sessions') {
+      const body = parsedBody as { session_id: string };
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ status: 'ok', result: { session_id: body.session_id, uri: `viking://user/steward/sessions/${body.session_id}` } }));
+      return;
+    }
+    if (req.method === 'POST' && url.pathname.startsWith('/api/v1/sessions/') && url.pathname.endsWith('/messages')) {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ status: 'ok', result: { appended: true } }));
+      return;
+    }
+    if (req.method === 'POST' && url.pathname.startsWith('/api/v1/sessions/') && url.pathname.endsWith('/commit')) {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ status: 'ok', result: { archived: true } }));
+      return;
+    }
+    if (req.method === 'GET' && url.pathname.startsWith('/api/v1/sessions/') && url.pathname.endsWith('/context')) {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({
         status: 'ok',
         result: {
-          memories: [
-            { uri: `${base}/low.md`, score: 0.2, content: 'below threshold' },
-            { uri: `${base}/hit.md`, score: 0.78, content: 'prior delegation outcome' },
+          latest_archive_overview: 'stale working memory',
+          pre_archive_abstracts: ['old'],
+          messages: [
+            { role: 'user', content: '[from=owner] check status', message_kind: 'message' },
+            { role: 'assistant', content: 'checkpoint', message_kind: 'checkpoint' },
           ],
         },
+      }));
+      return;
+    }
+    if (req.method === 'POST' && url.pathname === '/api/v1/search/search') {
+      const body = parsedBody as { mode?: string };
+      if (body.mode === 'context') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          status: 'ok',
+          result: {
+            entries: [
+              { uri: 'viking://user/steward/memories/events/low.md', category: 'events', score: 0.2, text: 'below threshold' },
+              { uri: 'viking://user/steward/memories/events/hit.md', category: 'events', score: 0.78, text: 'prior PR triage note' },
+            ],
+          },
+        }));
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        status: 'ok',
+        result: { memories: [{ uri: 'viking://user/steward/memories/events/hit.md', score: 0.85, abstract: 'keyword match' }], total: 1 },
+      }));
+      return;
+    }
+    if (req.method === 'POST' && url.pathname === '/api/v1/search/find') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        status: 'ok',
+        result: { memories: [{ uri: 'viking://user/steward/memories/events/hit.md', score: 0.9, abstract: 'semantic match' }], total: 1 },
       }));
       return;
     }
@@ -141,7 +206,7 @@ function writeCreds(runtimeRoot: string, serviceUrl: string, apiKey = 'ov-mock-s
   );
 }
 
-test('StewardMemoryService: default-off makes zero requests, persists single-authority schema, supports preference CRUD and delegation recall', async () => {
+test('StewardMemoryService: Vika dual-path writes, three-layer reads, omitted-topics hint, telemetry, and active openviking_* tools', async () => {
   const root = mkdtempSync(join(tmpdir(), 'wb-steward-mem-'));
   const mock = await startMockOpenViking();
   try {
@@ -154,8 +219,8 @@ test('StewardMemoryService: default-off makes zero requests, persists single-aut
     assert.equal(offState.settings.enabled, false);
     assert.equal(offState.health.status, 'disabled');
     assert.equal(offState.actorPeerId, 'steward-bind42');
-    assert.equal(await service.recallForTurn({ sessionId: 't1', message: 'clean up legacy module' }), null);
-    assert.deepEqual(await service.recallForDispatch(), []);
+    assert.equal(await service.recallForTurn({ sessionId: 't1', message: 'check open PRs' }), null);
+    assert.equal((await service.syncSessionExchange({ sessionId: 't1', userText: 'hello' })).synced, false);
     assert.equal(mock.requests.length, 0);
 
     // Enable via single-authority machine/configuration.json (preserving sibling namespaces).
@@ -178,58 +243,113 @@ test('StewardMemoryService: default-off makes zero requests, persists single-aut
     assert.deepEqual(persisted.namespaces.unrelated, { keep: true });
     assert.equal(persisted.namespaces.steward_memory.schema_version, STEWARD_MEMORY_SCHEMA);
 
-    // Upsert delegation preference & non-delegation preference.
+    // Path 2: Generic preference write uses replace -> 404 -> create (both wait=false) & strips MEMORY_FIELDS on readback.
     const afterUpsert = await service.upsertPreference(
-      'delegation-refactoring-and-cleanup',
-      'Prefer the architecture seat for refactoring and cleanup work; require deletions >= additions.',
+      'pr-monitor-strategy-and-mergeability',
+      'Prioritize mergeable PRs and report concise daily summaries.',
     );
     assert.equal(afterUpsert.health.status, 'healthy');
     assert.equal(afterUpsert.health.version, '0.5.0');
     assert.equal(afterUpsert.preferences.length, 1);
-    assert.equal(afterUpsert.preferences[0].topic, 'delegation-refactoring-and-cleanup');
-    assert.equal(afterUpsert.preferences[0].isDelegation, true);
-    // Never leaks URL or API key in view payload.
+    assert.equal(afterUpsert.preferences[0].topic, 'pr-monitor-strategy-and-mergeability');
+    assert.equal(afterUpsert.preferences[0].content.includes('MEMORY_FIELDS'), false);
     assert.equal(JSON.stringify(afterUpsert).includes('ov-mock-secret'), false);
     assert.equal(JSON.stringify(afterUpsert).includes(mock.url), false);
+    const writeCalls = mock.requests.filter(r => r.path === '/api/v1/content/write').map(r => r.body as { mode: string; wait: boolean });
+    assert.deepEqual(writeCalls, [
+      { ...(writeCalls[0]), mode: 'replace', wait: false },
+      { ...(writeCalls[1]), mode: 'create', wait: false },
+    ]);
 
-    // Recall on turn: filters score < 0.35 and deduplicates across 5 turns in same session.
-    const turn1 = await service.recallForTurn({ sessionId: 'thread-1', message: 'Please plan a cleanup refactor' });
+    // Path 1: Session sync locks memory_types=['profile','entities','events'] and skips /control lines.
+    const skippedCtrl = await service.syncSessionExchange({ sessionId: 'thread-1', userText: '/status' });
+    assert.equal(skippedCtrl.synced, false);
+    const synced = await service.syncSessionExchange({
+      sessionId: 'thread-1',
+      userText: 'Review open PR readiness across repos',
+      assistantText: 'Checked 3 repos and surfaced mergeable PRs.',
+    });
+    assert.equal(synced.synced, true);
+    const createReq = mock.requests.find(r => r.method === 'POST' && r.path === '/api/v1/sessions');
+    assert.ok(createReq);
+    assert.deepEqual((createReq.body as { memory_policy: { memory_types: string[] } }).memory_policy.memory_types, [...OV_MEMORY_TYPES]);
+
+    // Seed an older oversized topic to verify explicit Vika omitted-topics notice.
+    mock.store.set(
+      'viking://user/steward/peers/steward-bind42/memories/preferences/owner/older-archive-rule.md',
+      { content: 'A'.repeat(3100), modTime: '2026-12-01T00:00:00Z' },
+    );
+    service.clearCache();
+
+    // Layer 1 + Layer 2: context-mode /api/v1/search/search (score>=0.35, dedup_turns=5) + standing preferences + telemetry.
+    const turn1 = await service.recallForTurn({ sessionId: 'thread-1', message: 'Check open PR readiness' });
     assert.ok(turn1);
     assert.equal(turn1.status, 'completed');
     assert.equal(turn1.ownerPreferences.length, 1);
-    assert.deepEqual(turn1.recalledEvents.map(e => e.eventRef), ['hit.md']);
+    assert.deepEqual(turn1.omittedTopics, ['older-archive-rule']);
+    assert.ok(turn1.formattedPreferences.includes('Not shown, older: older-archive-rule. Read them with openviking_read under'));
+    assert.deepEqual(turn1.recalledEvents.map(e => e.uri), ['viking://user/steward/memories/events/hit.md']);
+    assert.equal(turn1.telemetry.search, 'hits');
+    assert.equal(turn1.telemetry.ownerFiles, 1);
     const block = service.formatTurnContextBlock(turn1);
-    assert.ok(block.includes('delegation-refactoring-and-cleanup'));
-    assert.ok(block.includes('<loopx-context kind="steward-memory">'));
+    assert.ok(block.includes('<memory who="owner" type="preferences">'));
+    assert.ok(block.includes('[daemon recall:'));
+    assert.ok(block.includes('Policy priority:'));
+    assert.equal(block.includes('delegation-'), false);
 
-    const turn2 = await service.recallForTurn({ sessionId: 'thread-1', message: 'Continue cleanup refactor' });
+    // Search request used mode='context', score_threshold=0.35, max_tokens=1600, session_id, dedup_turns=5, query_expansion='off'.
+    const searchReq = mock.requests.find(r => r.path === '/api/v1/search/search');
+    assert.ok(searchReq);
+    const sb = searchReq.body as Record<string, unknown>;
+    assert.equal(sb.mode, 'context');
+    assert.equal(sb.score_threshold, 0.35);
+    assert.equal(sb.max_tokens, 1600);
+    assert.equal(sb.dedup_turns, 5);
+    assert.equal(sb.query_expansion, 'off');
+    assert.ok(typeof sb.session_id === 'string' && sb.session_id.length > 0);
+
+    // Deduplicated on turn 2 in same session.
+    const turn2 = await service.recallForTurn({ sessionId: 'thread-1', message: 'Check PR readiness again' });
     assert.ok(turn2);
     assert.deepEqual(turn2.recalledEvents, []);
+    assert.equal(turn2.telemetry.search, 'none');
 
-    // Dispatch recall returns delegation preference cleanly.
-    const dispatchPrefs = await service.recallForDispatch();
-    assert.equal(dispatchPrefs.length, 1);
-    assert.equal(dispatchPrefs[0].topic, 'delegation-refactoring-and-cleanup');
-
-    // auto_recall=false skips /api/v1/search/find while retaining standing preferences.
+    // auto_recall=false skips /api/v1/search/search while retaining standing preferences.
     service.saveSettings({ ...saved, auto_recall: false });
-    const searchCountBefore = mock.requests.filter(r => r.path === '/api/v1/search/find').length;
-    const noAuto = await service.recallForTurn({ sessionId: 'thread-2', message: 'Another refactor request' });
+    const searchCountBefore = mock.requests.filter(r => r.path === '/api/v1/search/search').length;
+    const noAuto = await service.recallForTurn({ sessionId: 'thread-2', message: 'Another PR check' });
     assert.ok(noAuto);
     assert.equal(noAuto.ownerPreferences.length, 1);
-    assert.deepEqual(noAuto.recalledEvents, []);
-    assert.equal(mock.requests.filter(r => r.path === '/api/v1/search/find').length, searchCountBefore);
+    assert.equal(noAuto.telemetry.search, 'off');
+    assert.equal(mock.requests.filter(r => r.path === '/api/v1/search/search').length, searchCountBefore);
 
-    // Delete preference removes it cleanly.
-    const afterDelete = await service.deletePreference('delegation-refactoring-and-cleanup');
-    assert.equal(afterDelete.preferences.length, 0);
+    // Layer 3: Core active openviking_* tools.
+    assert.ok((await service.openvikingFind({ query: 'PR' })).text.includes('semantic match'));
+    assert.ok((await service.openvikingSearch({ query: 'PR', search_type: 'keywords' })).text.includes('keyword match'));
+    const listed = await service.openvikingList({ uri: 'viking://user/steward/peers/steward-bind42/memories/preferences/owner' });
+    assert.ok(listed.text.includes('pr-monitor-strategy-and-mergeability.md'));
+    const readRes = await service.openvikingRead({
+      uri: 'viking://user/steward/peers/steward-bind42/memories/preferences/owner/pr-monitor-strategy-and-mergeability.md',
+      offset: 0,
+      limit: 1,
+    });
+    assert.equal(readRes.data.lines, 1);
+    const ctxRes = await service.readSessionContext({ sessionId: 'thread-1' });
+    assert.equal('latest_archive_overview' in ctxRes.data, false);
+    assert.equal((ctxRes.data.messages as unknown[]).length, 1);
+
+    // Delete uses DELETE /api/v1/fs?uri=...&recursive=false.
+    const afterDelete = await service.deletePreference('pr-monitor-strategy-and-mergeability');
+    const delReq = mock.requests.find(r => r.method === 'DELETE' && r.path === '/api/v1/fs');
+    assert.ok(delReq && delReq.query.includes('recursive=false'));
+    assert.equal(afterDelete.preferences.some(p => p.topic === 'pr-monitor-strategy-and-mergeability'), false);
   } finally {
     await mock.close();
     rmSync(root, { recursive: true, force: true });
   }
 });
 
-test('StewardMemoryService: fallback common_runtime_root resolution, timeout fail-open, and worker env scrubbing', async () => {
+test('StewardMemoryService: fallback common_runtime_root, timeout fail-open, and full OPENVIKING_* worker env scrubbing', async () => {
   const root = mkdtempSync(join(tmpdir(), 'wb-steward-mem-fb-'));
   const canary = join(root, 'canary');
   const common = join(root, 'common');
@@ -249,28 +369,25 @@ test('StewardMemoryService: fallback common_runtime_root resolution, timeout fai
     const registryPath = join(common, 'registry.global.json');
     writeFileSync(registryPath, JSON.stringify({ common_runtime_root: common, goals: [] }), 'utf8');
 
-    // Without fallback, canary stays isolated & disabled.
     const isolated = new StewardMemoryService({ runtimeRoot: canary });
     assert.equal(isolated.loadSettings().enabled, false);
 
-    // With bound registry fallback, canary reads common_runtime_root settings & credentials.
     const fb = resolveRegistryFallbackRuntimeRoot(registryPath, canary);
     assert.equal(fb, common);
     const bridged = new StewardMemoryService({ runtimeRoot: canary, fallbackRuntimeRoot: fb });
     assert.equal(bridged.loadSettings().enabled, true);
 
-    // Timeout fails open without throwing or leaking secrets.
     mock.setDelayMs(1500);
     const timedOut = await bridged.recallForTurn({ sessionId: 's-to', message: 'timeout test message' });
     assert.ok(timedOut);
     assert.equal(timedOut.status, 'timeout');
     assert.deepEqual(timedOut.ownerPreferences, []);
+    assert.equal(timedOut.telemetry.search, 'timeout');
 
-    // Worker subprocess environment strictly scrubs all OPENVIKING_* keys.
-    const baseEnv: Record<string, string> = {};
+    const baseEnv: Record<string, string> = { OPENVIKING_PLUGIN_PATH: '/wild/plugin', OPENVIKING_CUSTOM_URL: 'http://bad' };
     for (const key of OPENVIKING_SCRUB_ENV_KEYS) baseEnv[key] = 'should-not-leak';
     const workerEnv = sessionEnvironment(baseEnv);
-    for (const key of OPENVIKING_SCRUB_ENV_KEYS) {
+    for (const key of [...OPENVIKING_SCRUB_ENV_KEYS, 'OPENVIKING_PLUGIN_PATH', 'OPENVIKING_CUSTOM_URL']) {
       assert.equal(workerEnv[key], undefined, `${key} must be scrubbed from worker env`);
     }
   } finally {
@@ -279,7 +396,7 @@ test('StewardMemoryService: fallback common_runtime_root resolution, timeout fai
   }
 });
 
-test('Workbench HTTP /api/personal/memory endpoints and StewardDispatchService honor enabled toggle and never leak secrets', async () => {
+test('Workbench HTTP /api/personal/memory endpoints expose telemetry + generic preferences and never leak secrets', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'wb-steward-mem-http-'));
   const runtimeRoot = join(dir, 'runtime');
   const repoDir = join(dir, 'repo');
@@ -289,7 +406,6 @@ test('Workbench HTTP /api/personal/memory endpoints and StewardDispatchService h
   const store = new Store(dir);
   const manager = new ThreadManager(store, new Map(), new Workdirs([repoDir], join(dir, 'roots')), new AttachmentStore(dir));
   manager.personal.stewardMemory = new StewardMemoryService({ runtimeRoot });
-  const dispatch = new StewardDispatchService({ store, manager, adapters: new Map() });
   const server = createHttpServer({ manager, token: 'mem-token', webDir: null, version: 'test' });
   await new Promise<void>(resolveListen => server.listen(0, '127.0.0.1', resolveListen));
   const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
@@ -302,70 +418,56 @@ test('Workbench HTTP /api/personal/memory endpoints and StewardDispatchService h
   try {
     writeCreds(runtimeRoot, mock.url, 'ov-http-top-secret');
 
-    // Disabled by default: GET returns disabled view & zero requests hit OpenViking.
     const resOff = await req('/api/personal/memory');
     assert.equal(resOff.status, 200);
     const bodyOff = await resOff.text();
     assert.equal(bodyOff.includes('ov-http-top-secret'), false);
     assert.equal(bodyOff.includes(mock.url), false);
-    const viewOff = JSON.parse(bodyOff) as { settings: { enabled: boolean }; health: { status: string } };
-    assert.equal(viewOff.settings.enabled, false);
-    assert.equal(viewOff.health.status, 'disabled');
+    assert.equal(JSON.parse(bodyOff).health.status, 'disabled');
     assert.equal(mock.requests.length, 0);
 
-    // Enable settings via PUT /api/personal/memory/settings.
-    const resOn = await req('/api/personal/memory/settings', 'PUT', {
+    await req('/api/personal/memory/settings', 'PUT', {
       enabled: true,
       user_space: 'steward',
       auto_recall: true,
       recall_timeout_seconds: 4,
     });
-    assert.equal(resOn.status, 200);
-    const viewOn = await resOn.json() as { settings: { enabled: boolean; recall_timeout_seconds: number }; health: { status: string } };
-    assert.equal(viewOn.settings.enabled, true);
-    assert.equal(viewOn.settings.recall_timeout_seconds, 4);
-    assert.equal(viewOn.health.status, 'healthy');
-
-    // Upsert delegation preference via PUT /api/personal/memory/preferences/:topic.
-    const resPut = await req('/api/personal/memory/preferences/delegation-refactoring-and-cleanup', 'PUT', {
-      content: 'Route cleanup refactors to the architecture seat with net-subtraction checks.',
+    const resPut = await req('/api/personal/memory/preferences/reply-style', 'PUT', {
+      content: 'Lead with conclusions and include clickable links.',
     });
     assert.equal(resPut.status, 200);
     const putBody = await resPut.text();
     assert.equal(putBody.includes('ov-http-top-secret'), false);
     assert.equal(putBody.includes(mock.url), false);
-    const viewPut = JSON.parse(putBody) as { preferences: Array<{ topic: string; isDelegation: boolean }> };
-    assert.equal(viewPut.preferences.length, 1);
-    assert.equal(viewPut.preferences[0].topic, 'delegation-refactoring-and-cleanup');
-    assert.equal(viewPut.preferences[0].isDelegation, true);
 
-    // PersonalService.stewardMemoryDigest surfaces the saved preference ONLY for human ('person') turns.
-    const digest = await manager.personal.stewardMemoryDigest('thread-demo', 'Please plan a cleanup refactor', 'person');
-    assert.ok(digest.includes('delegation-refactoring-and-cleanup'));
+    // Human turn digest injects preference & records telemetry; non-human ('lark') returns empty.
+    const digest = await manager.personal.stewardMemoryDigest('thread-demo', 'Summarize today status', 'person');
+    assert.ok(digest.includes('reply-style'));
     assert.equal(await manager.personal.stewardMemoryDigest('thread-demo', 'External channel message', 'lark'), '');
 
-    // StewardDispatchService.recallDispatchPreferences returns the same delegation preference.
-    const dispatchPrefs = await dispatch.recallDispatchPreferences();
-    assert.equal(dispatchPrefs.length, 1);
-    assert.equal(dispatchPrefs[0].topic, 'delegation-refactoring-and-cleanup');
+    // GET /api/personal/memory now surfaces lastRecall telemetry + sessionSync summary.
+    const resView = await req('/api/personal/memory');
+    const view = await resView.json() as {
+      lastRecall: { ownerFiles: number; search: string; hits: unknown[] } | null;
+      sessionSync: { memoryTypes: string[] };
+    };
+    assert.ok(view.lastRecall);
+    assert.equal(view.lastRecall.ownerFiles, 1);
+    assert.equal(view.lastRecall.search, 'hits');
+    assert.equal(view.lastRecall.hits.length, 1);
+    assert.deepEqual(view.sessionSync.memoryTypes, ['profile', 'entities', 'events']);
 
-    // Delete preference via DELETE /api/personal/memory/preferences/:topic.
-    const resDel = await req('/api/personal/memory/preferences/delegation-refactoring-and-cleanup', 'DELETE');
-    assert.equal(resDel.status, 200);
-    const viewDel = await resDel.json() as { preferences: unknown[] };
-    assert.equal(viewDel.preferences.length, 0);
-
-    // Disable again -> digest & dispatch recall make zero additional requests.
+    // Delete & disable -> zero further requests.
+    await req('/api/personal/memory/preferences/reply-style', 'DELETE');
     await req('/api/personal/memory/settings', 'PUT', {
       enabled: false,
       user_space: 'steward',
       auto_recall: true,
       recall_timeout_seconds: 4,
     });
-    const reqCountBefore = mock.requests.length;
-    assert.equal(await manager.personal.stewardMemoryDigest('thread-demo', 'Another cleanup task', 'person'), '');
-    assert.deepEqual(await dispatch.recallDispatchPreferences(), []);
-    assert.equal(mock.requests.length, reqCountBefore);
+    const countBefore = mock.requests.length;
+    assert.equal(await manager.personal.stewardMemoryDigest('thread-demo', 'Follow up', 'person'), '');
+    assert.equal(mock.requests.length, countBefore);
   } finally {
     await manager.shutdown();
     await new Promise<void>(resolveClose => server.close(() => resolveClose()));

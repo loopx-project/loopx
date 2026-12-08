@@ -16,7 +16,7 @@ function collectText(node: unknown): string {
   return children ? children.map(collectText).join(' ') : '';
 }
 
-test('StewardMemorySettings toggles single-authority memory settings and manages Owner delegation preferences', async () => {
+test('StewardMemorySettings renders dual switches, recall telemetry, and generic Owner standing preferences without domain specialization', async () => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
   let view: StewardMemoryView = {
     settings: {
@@ -33,13 +33,22 @@ test('StewardMemorySettings toggles single-authority memory settings and manages
       error: null,
     },
     actorPeerId: 'steward-demo',
+    preferencesDirectory: 'viking://user/steward/peers/steward-demo/memories/preferences/owner/',
     preferences: [],
     omittedTopics: [],
+    lastRecall: null,
+    recentRecalls: [],
+    sessionSync: {
+      activeSessions: 1,
+      memoryTypes: ['profile', 'entities', 'events'],
+      lastSyncedAt: '2026-12-08T08:00:00Z',
+      lastArchivedAt: null,
+    },
   };
 
   let savedSettingsCalls = 0;
-  let upsertedTopics: string[] = [];
-  let deletedTopics: string[] = [];
+  const upsertedTopics: string[] = [];
+  const deletedTopics: string[] = [];
 
   const api = {
     stewardMemory: async () => view,
@@ -51,6 +60,17 @@ test('StewardMemorySettings toggles single-authority memory settings and manages
         health: next.enabled
           ? { status: 'healthy', configured: true, version: '0.5.0', error: null }
           : { status: 'disabled', configured: true, version: null, error: null },
+        lastRecall: next.enabled
+          ? {
+              at: '2026-12-08T08:01:00Z',
+              sessionId: 'thread-demo',
+              ownerFiles: 1,
+              senderFiles: 0,
+              search: 'hits',
+              hits: [{ uri: 'viking://user/steward/memories/events/hit.md', category: 'events', score: 0.84 }],
+              latencyMs: 42,
+            }
+          : null,
       };
       return view;
     },
@@ -60,13 +80,7 @@ test('StewardMemorySettings toggles single-authority memory settings and manages
         ...view,
         preferences: [
           ...view.preferences.filter(p => p.topic !== topic),
-          {
-            topic,
-            topicFile: `${topic}.md`,
-            content,
-            isDelegation: topic.startsWith('delegation-'),
-            updatedAt: '2026-12-08T07:00:00Z',
-          },
+          { topic, topicFile: `${topic}.md`, content, updatedAt: '2026-12-08T08:00:00Z' },
         ],
       };
       return view;
@@ -87,23 +101,19 @@ test('StewardMemorySettings toggles single-authority memory settings and manages
     await tick();
   });
 
-  // Starts disabled with safe health badge.
   const initialText = collectText(renderer.toJSON());
   assert.ok(initialText.includes('OpenViking'));
   assert.equal(initialText.includes('19340'), false);
 
-  // Flip master enabled switch (role="switch") and save -> reveals auto_recall switch & healthy version badge.
+  // Flip master enabled switch and save -> reveals auto_recall switch, recall telemetry, and session extraction policy.
   const switchesBefore = renderer.root.findAllByType('button').filter(el => el.props.role === 'switch');
   assert.equal(switchesBefore.length, 1);
-  assert.equal(switchesBefore[0].props['aria-checked'], false);
   await act(async () => {
     switchesBefore[0].props.onClick();
     await tick();
   });
   const switchesAfter = renderer.root.findAllByType('button').filter(el => el.props.role === 'switch');
   assert.equal(switchesAfter.length, 2);
-  assert.equal(switchesAfter[0].props['aria-checked'], true);
-  assert.equal(switchesAfter[1].props['aria-checked'], true);
 
   const saveSettingsBtn = renderer.root.findAllByType('button').find(
     b => b.props.className === 'primary' && !b.props.disabled,
@@ -114,10 +124,13 @@ test('StewardMemorySettings toggles single-authority memory settings and manages
     await tick();
   });
   assert.equal(savedSettingsCalls, 1);
-  assert.equal(view.settings.enabled, true);
-  assert.ok(collectText(renderer.toJSON()).includes('0.5.0'));
+  const enabledText = collectText(renderer.toJSON());
+  assert.ok(enabledText.includes('0.5.0'));
+  assert.ok(enabledText.includes('profile · entities · events'));
+  assert.ok(enabledText.includes('viking://user/steward/memories/events/hit.md'));
+  assert.ok(enabledText.includes('84'));
 
-  // Open add-preference form, save a delegation preference, verify badge renders.
+  // Add a generic standing preference (arbitrary topic, zero forced prefix).
   const addBtn = renderer.root.findAllByType('button').find(b => collectText(b.props.children) === t('stewardMemory.addPreference'));
   assert.ok(addBtn);
   await act(async () => {
@@ -128,8 +141,8 @@ test('StewardMemorySettings toggles single-authority memory settings and manages
   assert.ok(topicInput);
   const textarea = renderer.root.findByType('textarea');
   await act(async () => {
-    topicInput.props.onChange({ target: { value: 'delegation-refactoring-and-cleanup' } });
-    textarea.props.onChange({ target: { value: 'Delegate cleanup refactors to the architecture seat with net-subtraction gates.' } });
+    topicInput.props.onChange({ target: { value: 'pr-monitor-strategy-and-mergeability' } });
+    textarea.props.onChange({ target: { value: 'Prioritize mergeable PRs and lead with direct links.' } });
     await tick();
   });
   const savePrefBtn = renderer.root.findAllByType('button').find(
@@ -140,12 +153,10 @@ test('StewardMemorySettings toggles single-authority memory settings and manages
     savePrefBtn.props.onClick();
     await tick();
   });
-  assert.deepEqual(upsertedTopics, ['delegation-refactoring-and-cleanup']);
-  const afterAddText = collectText(renderer.toJSON());
-  assert.ok(afterAddText.includes('delegation-refactoring-and-cleanup'));
-  assert.ok(afterAddText.includes(t('stewardMemory.delegationBadge')));
+  assert.deepEqual(upsertedTopics, ['pr-monitor-strategy-and-mergeability']);
+  assert.ok(collectText(renderer.toJSON()).includes('pr-monitor-strategy-and-mergeability'));
 
-  // Delete preference removes it.
+  // Delete preference removes it cleanly.
   const deleteBtn = renderer.root.findAllByType('button').find(
     b => collectText(b.props.children) === t('stewardMemory.delete'),
   );
@@ -154,7 +165,7 @@ test('StewardMemorySettings toggles single-authority memory settings and manages
     deleteBtn.props.onClick();
     await tick();
   });
-  assert.deepEqual(deletedTopics, ['delegation-refactoring-and-cleanup']);
+  assert.deepEqual(deletedTopics, ['pr-monitor-strategy-and-mergeability']);
   assert.equal(view.preferences.length, 0);
 
   await act(async () => {

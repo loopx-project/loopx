@@ -1,13 +1,17 @@
 """Direct lightweight HTTP client for isolated Steward OpenViking memory.
 
-Modeled after OpenViking ``feat/vika`` (``ov-connection.mjs``): communicates
-directly with the OpenViking REST API using strict per-request timeouts,
-loopback proxy bypass, explicit identity headers, and fail-closed error
-redaction (never echoes service URLs, API keys, or response bodies).
+Modeled after OpenViking ``feat/vika`` (``ov-connection.mjs``, ``ov-recall.mjs``,
+``ov-tools.mjs``, ``ov-session-context.mjs``): communicates directly with the
+OpenViking REST API using strict per-request timeouts, loopback proxy bypass,
+explicit identity headers, fail-closed error redaction (never echoes service
+URLs, API keys, or response bodies), locked session extraction policy
+(``['profile', 'entities', 'events']``), and Vika's replace->create preference
+writes and context-mode search.
 """
 from __future__ import annotations
 
 import json
+import re
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -16,6 +20,38 @@ from typing import Any
 
 MAX_RESPONSE_BYTES = 8_000_000
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+OV_MEMORY_TYPES: tuple[str, ...] = ("profile", "entities", "events")
+RETAINED_TOKENS = 24_000
+COMMIT_TOKENS = 24_000
+CONTEXT_TOKENS = RETAINED_TOKENS + COMMIT_TOKENS
+DEFAULT_RECALL_MAX_TOKENS = 1_600
+DEFAULT_SCORE_THRESHOLD = 0.35
+DEFAULT_DEDUP_TURNS = 5
+
+_MEMORY_FIELDS_RE = re.compile(r"\n*<!-- MEMORY_FIELDS[\s\S]*?-->\s*$")
+
+
+def strip_memory_fields(text: str) -> str:
+    """Strip OpenViking's trailing bookkeeping comment from a memory file."""
+    return _MEMORY_FIELDS_RE.sub("", str(text or "")).strip()
+
+
+def without_working_memory(context: Mapping[str, Any]) -> dict[str, Any]:
+    """Strip ever-growing Working Memory fields and checkpoint entries from session context."""
+    cleaned = {
+        key: value
+        for key, value in context.items()
+        if key not in {"latest_archive_overview", "pre_archive_abstracts"}
+    }
+    messages = cleaned.get("messages")
+    if isinstance(messages, list):
+        cleaned["messages"] = [
+            msg
+            for msg in messages
+            if not (isinstance(msg, Mapping) and msg.get("message_kind") == "checkpoint")
+        ]
+    return cleaned
 
 
 class OpenVikingHttpError(RuntimeError):
@@ -185,12 +221,43 @@ class OpenVikingHttpClient:
             raise OpenVikingHttpError("OpenViking is still starting")
         return health
 
-    def ls(self, uri: str, *, limit: int = 100, timeout_seconds: float) -> dict[str, Any]:
-        query = urllib.parse.urlencode({"uri": uri, "limit": str(limit)})
+    def ls(
+        self,
+        uri: str,
+        *,
+        limit: int = 100,
+        offset: int = 0,
+        recursive: bool = False,
+        timeout_seconds: float,
+    ) -> dict[str, Any]:
+        query = urllib.parse.urlencode(
+            {
+                "uri": uri,
+                "recursive": "true" if recursive else "false",
+                "node_limit": str(max(1, int(limit))),
+                "offset": str(max(0, int(offset))),
+                "output": "original",
+            }
+        )
         return self._request_json("GET", f"/api/v1/fs/ls?{query}", timeout_seconds=timeout_seconds)
 
-    def read(self, uri: str, *, timeout_seconds: float) -> dict[str, Any]:
-        query = urllib.parse.urlencode({"uri": uri})
+    def read(
+        self,
+        uri: str,
+        *,
+        offset: int | None = None,
+        limit: int | None = None,
+        raw: bool = False,
+        timeout_seconds: float,
+    ) -> dict[str, Any]:
+        params: dict[str, str] = {"uri": uri}
+        if offset is not None:
+            params["offset"] = str(max(0, int(offset)))
+        if limit is not None:
+            params["limit"] = str(int(limit))
+        if raw:
+            params["raw"] = "true"
+        query = urllib.parse.urlencode(params)
         return self._request_json("GET", f"/api/v1/content/read?{query}", timeout_seconds=timeout_seconds)
 
     def write(
@@ -198,44 +265,204 @@ class OpenVikingHttpClient:
         uri: str,
         content: str,
         *,
-        processing_mode: str = "vectors_only",
-        wait: bool = True,
+        mode: str = "replace",
+        wait: bool = False,
         timeout_seconds: float,
     ) -> dict[str, Any]:
-        return self._request_json(
-            "POST",
-            "/api/v1/content/write",
-            body={
-                "uri": uri,
-                "content": content,
-                "mode": "replace",
-                "wait": wait,
-                "processing_mode": processing_mode,
-            },
-            timeout_seconds=timeout_seconds,
-        )
+        """Write a file following Vika's replace->404->create fallback contract."""
+        try:
+            return self._request_json(
+                "POST",
+                "/api/v1/content/write",
+                body={
+                    "uri": uri,
+                    "content": content,
+                    "mode": mode,
+                    "wait": wait,
+                },
+                timeout_seconds=timeout_seconds,
+            )
+        except OpenVikingHttpError as exc:
+            if mode == "create" or exc.http_status != 404:
+                raise
+            return self._request_json(
+                "POST",
+                "/api/v1/content/write",
+                body={
+                    "uri": uri,
+                    "content": content,
+                    "mode": "create",
+                    "wait": wait,
+                },
+                timeout_seconds=timeout_seconds,
+            )
 
-    def delete(self, uri: str, *, timeout_seconds: float) -> dict[str, Any]:
-        query = urllib.parse.urlencode({"uri": uri})
+    def delete(
+        self,
+        uri: str,
+        *,
+        recursive: bool = False,
+        timeout_seconds: float,
+    ) -> dict[str, Any]:
+        query = urllib.parse.urlencode({"uri": uri, "recursive": "true" if recursive else "false"})
         return self._request_json("DELETE", f"/api/v1/fs?{query}", timeout_seconds=timeout_seconds)
 
     def find(
         self,
         query: str,
         *,
-        target_uri: str,
-        limit: int = 6,
-        score_threshold: float = 0.35,
+        target_uri: str | None = None,
+        limit: int = 10,
+        context_type: str | None = None,
+        score_threshold: float | None = None,
         timeout_seconds: float,
     ) -> dict[str, Any]:
+        body: dict[str, Any] = {"query": str(query or ""), "limit": max(1, int(limit))}
+        if target_uri:
+            body["target_uri"] = target_uri
+        if context_type:
+            body["context_type"] = context_type
+        if score_threshold is not None:
+            body["score_threshold"] = float(score_threshold)
         return self._request_json(
             "POST",
             "/api/v1/search/find",
+            body=body,
+            timeout_seconds=timeout_seconds,
+        )
+
+    def search_list(
+        self,
+        query: str,
+        *,
+        limit: int = 10,
+        target_uri: str | None = None,
+        context_type: str | None = None,
+        score_threshold: float | None = None,
+        search_type: str | None = None,
+        timeout_seconds: float,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {"query": str(query or ""), "limit": max(1, int(limit))}
+        if target_uri:
+            body["target_uri"] = target_uri
+        if context_type:
+            body["context_type"] = context_type
+        if score_threshold is not None:
+            body["score_threshold"] = float(score_threshold)
+        if search_type:
+            body["search_type"] = search_type
+        return self._request_json(
+            "POST",
+            "/api/v1/search/search",
+            body=body,
+            timeout_seconds=timeout_seconds,
+        )
+
+    def search_context(
+        self,
+        query: str,
+        *,
+        session_id: str | None = None,
+        score_threshold: float = DEFAULT_SCORE_THRESHOLD,
+        max_tokens: int = DEFAULT_RECALL_MAX_TOKENS,
+        dedup_turns: int = DEFAULT_DEDUP_TURNS,
+        timeout_seconds: float,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "query": str(query or ""),
+            "mode": "context",
+            "score_threshold": float(score_threshold),
+            "max_tokens": int(max_tokens),
+        }
+        if session_id:
+            body["session_id"] = session_id
+            body["dedup_turns"] = int(dedup_turns)
+            body["query_expansion"] = "off"
+        return self._request_json(
+            "POST",
+            "/api/v1/search/search",
+            body=body,
+            timeout_seconds=timeout_seconds,
+        )
+
+    def create_session(
+        self,
+        session_id: str,
+        *,
+        timeout_seconds: float,
+    ) -> dict[str, Any]:
+        """Create an OV session locked strictly to ['profile', 'entities', 'events']."""
+        return self._request_json(
+            "POST",
+            "/api/v1/sessions",
             body={
-                "query": query,
-                "target_uri": target_uri,
-                "limit": limit,
-                "score_threshold": score_threshold,
+                "session_id": session_id,
+                "auto_commit_policy": {
+                    "pending_token_threshold": 0,
+                    "message_count_threshold": 0,
+                    "idle_timeout_seconds": 0,
+                },
+                "memory_policy": {
+                    "memory_types": list(OV_MEMORY_TYPES),
+                },
             },
             timeout_seconds=timeout_seconds,
         )
+
+    def append_session_message(
+        self,
+        session_id: str,
+        *,
+        role: str,
+        content: str,
+        timeout_seconds: float,
+    ) -> dict[str, Any]:
+        encoded = urllib.parse.quote(session_id, safe="")
+        return self._request_json(
+            "POST",
+            f"/api/v1/sessions/{encoded}/messages",
+            body={"role": role, "content": content},
+            timeout_seconds=timeout_seconds,
+        )
+
+    def commit_session(
+        self,
+        session_id: str,
+        *,
+        final: bool = False,
+        timeout_seconds: float,
+    ) -> dict[str, Any]:
+        encoded = urllib.parse.quote(session_id, safe="")
+        body: dict[str, Any] = (
+            {"keep_recent_count": 0}
+            if final
+            else {
+                "retention_mode": "turn_budget",
+                "keep_recent_turn_count": 10_000,
+                "retained_message_token_budget": RETAINED_TOKENS,
+            }
+        )
+        return self._request_json(
+            "POST",
+            f"/api/v1/sessions/{encoded}/commit",
+            body=body,
+            timeout_seconds=timeout_seconds,
+        )
+
+    def session_context(
+        self,
+        session_id: str,
+        *,
+        token_budget: int = CONTEXT_TOKENS,
+        timeout_seconds: float,
+    ) -> dict[str, Any]:
+        encoded = urllib.parse.quote(session_id, safe="")
+        payload = self._request_json(
+            "GET",
+            f"/api/v1/sessions/{encoded}/context?token_budget={int(token_budget)}",
+            timeout_seconds=timeout_seconds,
+        )
+        result = payload.get("result")
+        if isinstance(result, Mapping):
+            return without_working_memory(result)
+        return {}

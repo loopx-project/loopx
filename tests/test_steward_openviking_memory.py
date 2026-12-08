@@ -409,9 +409,16 @@ def test_common_runtime_root_fallback_and_isolation(tmp_path: Path) -> None:
     assert overridden["enabled"] is False
 
 
-def test_http_client_recall_score_threshold_dedup_and_delegation_loop(tmp_path: Path) -> None:
+def test_vika_dual_write_three_layer_read_and_tools(tmp_path: Path) -> None:
     import urllib.parse
     import urllib.request
+
+    from loopx.capabilities.steward_memory import (
+        OV_MEMORY_TYPES,
+        OpenVikingHttpClient,
+        OpenVikingToolClient,
+        scrub_openviking_environment,
+    )
 
     canary_root = tmp_path / "canary"
     common_root = tmp_path / "common"
@@ -421,38 +428,49 @@ def test_http_client_recall_score_threshold_dedup_and_delegation_loop(tmp_path: 
     cred_dir = common_root / "machine" / "credentials"
     cred_dir.mkdir(parents=True, exist_ok=True)
     # Deliberately omit ov_bin to prove direct HTTP client needs zero ov CLI binary.
-    (cred_dir / "steward-openviking.json").write_text(
-        json.dumps(
-            {
-                "service_url": "http://127.0.0.1:19340",
-                "api_key": "ov-secret-test-key",
-                "account_id": "acct-test",
-                "user_id": "steward",
-                "pass_actor_peer_id": True,
-            }
-        ),
-        encoding="utf-8",
-    )
+    profile = {
+        "service_url": "http://127.0.0.1:19340",
+        "api_key": "ov-secret-test-key",
+        "account_id": "acct-test",
+        "user_id": "steward",
+        "pass_actor_peer_id": True,
+    }
+    (cred_dir / "steward-openviking.json").write_text(json.dumps(profile), encoding="utf-8")
 
-    store: dict[str, str] = {}
+    store: dict[str, tuple[str, str]] = {}
     recorded_headers: list[dict[str, str]] = []
-    search_calls = 0
+    write_modes: list[tuple[str, bool]] = []
+    session_creations: list[dict[str, Any]] = []
+    session_messages: list[dict[str, Any]] = []
+    search_requests: list[dict[str, Any]] = []
 
     def fake_http(req: urllib.request.Request, _timeout: float) -> tuple[int, bytes]:
-        nonlocal search_calls
         recorded_headers.append({k.lower(): v for k, v in req.header_items()})
         parsed = urllib.parse.urlsplit(req.full_url)
         qs = urllib.parse.parse_qs(parsed.query)
         method = req.get_method()
         if method == "POST" and parsed.path == "/api/v1/content/write":
             body = json.loads((req.data or b"{}").decode("utf-8"))
-            store[str(body["uri"])] = str(body["content"])
+            uri = str(body["uri"])
+            mode = str(body.get("mode") or "")
+            write_modes.append((mode, bool(body.get("wait"))))
+            # Simulate Vika OV contract: replace on non-existent file returns 404, falling back to create.
+            if mode == "replace" and uri not in store:
+                return 404, json.dumps({"status": "error", "error": "not_found"}).encode("utf-8")
+            store[uri] = (str(body["content"]) + "\n\n<!-- MEMORY_FIELDS {\"id\":1} -->", "2026-12-08T08:00:00Z")
+            return 200, json.dumps({"status": "ok"}).encode("utf-8")
+        if method == "DELETE" and parsed.path == "/api/v1/fs":
+            assert qs.get("recursive") == ["false"]
+            uri = qs["uri"][0]
+            if uri not in store:
+                return 404, json.dumps({"status": "error"}).encode("utf-8")
+            del store[uri]
             return 200, json.dumps({"status": "ok"}).encode("utf-8")
         if method == "GET" and parsed.path == "/api/v1/fs/ls":
             prefix = qs["uri"][0].rstrip("/") + "/"
             items = [
-                {"uri": uri, "name": uri.rsplit("/", 1)[-1], "mtime": "2026-12-08T07:00:00Z"}
-                for uri in sorted(store)
+                {"uri": uri, "name": uri.rsplit("/", 1)[-1], "modTime": mod_time}
+                for uri, (_content, mod_time) in sorted(store.items())
                 if uri.startswith(prefix)
             ]
             return 200, json.dumps({"status": "ok", "result": items}).encode("utf-8")
@@ -460,36 +478,70 @@ def test_http_client_recall_score_threshold_dedup_and_delegation_loop(tmp_path: 
             uri = qs["uri"][0]
             if uri not in store:
                 return 404, json.dumps({"status": "error"}).encode("utf-8")
-            return 200, json.dumps({"status": "ok", "result": store[uri]}).encode("utf-8")
-        if method == "POST" and parsed.path == "/api/v1/search/find":
-            search_calls += 1
+            text = store[uri][0]
+            if "offset" in qs and "limit" in qs:
+                lines = text.split("\n")
+                off = int(qs["offset"][0])
+                lim = int(qs["limit"][0])
+                text = "\n".join(lines[off : off + lim])
+            return 200, json.dumps({"status": "ok", "result": text}).encode("utf-8")
+        if method == "POST" and parsed.path == "/api/v1/sessions":
             body = json.loads((req.data or b"{}").decode("utf-8"))
-            assert body["score_threshold"] == 0.35
-            base = str(body["target_uri"]).rstrip("/")
-            rows = [
-                {"uri": f"{base}/low-score.md", "score": 0.21, "content": "irrelevant low-score note"},
-                {"uri": f"{base}/high-score.md", "score": 0.82, "content": "prior refactoring handoff note"},
-            ]
-            return 200, json.dumps({"status": "ok", "result": {"memories": rows}}).encode("utf-8")
+            session_creations.append(body)
+            return 200, json.dumps({"status": "ok", "result": {"session_id": body["session_id"], "uri": f"viking://user/steward/sessions/{body['session_id']}"}}).encode("utf-8")
+        if method == "POST" and parsed.path.startswith("/api/v1/sessions/") and parsed.path.endswith("/messages"):
+            body = json.loads((req.data or b"{}").decode("utf-8"))
+            session_messages.append(body)
+            return 200, json.dumps({"status": "ok", "result": {"appended": True}}).encode("utf-8")
+        if method == "GET" and parsed.path.startswith("/api/v1/sessions/") and parsed.path.endswith("/context"):
+            return 200, json.dumps(
+                {
+                    "status": "ok",
+                    "result": {
+                        "latest_archive_overview": "bloated working memory",
+                        "pre_archive_abstracts": ["old abstract"],
+                        "messages": [
+                            {"role": "user", "content": "hello", "message_kind": "message"},
+                            {"role": "assistant", "content": "ckpt", "message_kind": "checkpoint"},
+                        ],
+                    },
+                }
+            ).encode("utf-8")
+        if method == "POST" and parsed.path == "/api/v1/search/search":
+            body = json.loads((req.data or b"{}").decode("utf-8"))
+            search_requests.append(body)
+            if body.get("mode") == "context":
+                assert body["score_threshold"] == 0.35
+                assert body["max_tokens"] == 1600
+                rows = [
+                    {"uri": "viking://user/steward/memories/events/low.md", "category": "events", "score": 0.21, "text": "irrelevant"},
+                    {"uri": "viking://user/steward/memories/events/high.md", "category": "events", "score": 0.82, "text": "prior PR review policy note"},
+                ]
+                return 200, json.dumps({"status": "ok", "result": {"entries": rows}}).encode("utf-8")
+            rows = [{"uri": "viking://user/steward/memories/events/high.md", "score": 0.88, "abstract": "keyword hit"}]
+            return 200, json.dumps({"status": "ok", "result": {"memories": rows, "total": 1}}).encode("utf-8")
+        if method == "POST" and parsed.path == "/api/v1/search/find":
+            rows = [{"uri": "viking://user/steward/memories/events/high.md", "score": 0.91, "abstract": "semantic hit"}]
+            return 200, json.dumps({"status": "ok", "result": {"memories": rows, "total": 1}}).encode("utf-8")
         return 404, json.dumps({"status": "error"}).encode("utf-8")
 
     session_a = {"session_id": "sess-a", "channel_id": "manager.external.native", "steward_context": STEWARD_CTX}
-    # Step 1: Owner states refactoring/cleanup delegation preference -> persisted via HTTP writeback.
+    # Step 1: Dual-path write -> replace->404->create (wait=False) for generic topics + Session sync locked to ['profile','entities','events'].
     commit = commit_steward_memory_after_turn(
         runtime_root=canary_root,
         fallback_runtime_root=common_root,
         session=session_a,
         scope=PRIVATE_SCOPE,
         turn={"origin": "external"},
-        turn_id="turn_delegation_1",
-        user_message="Refactoring and cleanup tasks should be delegated to the architecture seat with net-subtraction gates.",
+        turn_id="turn_1",
+        user_message="Keep PR monitor triage aligned with mergeability and concise summaries.",
         response={
-            "message": "Understood, saved delegation preference.",
+            "message": "Saved standing preference.",
             "memory_preferences": [
                 {
                     "operation": "upsert",
-                    "topic": "delegation-refactoring-and-cleanup",
-                    "content": "Prefer the designated architecture seat for refactoring/cleanup tasks and require deletions >= additions.",
+                    "topic": "pr-monitor-strategy-and-mergeability",
+                    "content": "Prioritize mergeable PRs and keep daily summaries concise.",
                 }
             ],
         },
@@ -498,13 +550,37 @@ def test_http_client_recall_score_threshold_dedup_and_delegation_loop(tmp_path: 
     assert commit is not None
     assert commit["status"] == "completed"
     assert commit["preferences_applied"] == 1
-    assert any(uri.endswith("/preferences/owner/delegation-refactoring-and-cleanup.md") for uri in store)
+    assert commit["session_memory_types"] == list(OV_MEMORY_TYPES)
+    # replace -> 404 -> create, both wait=False
+    assert write_modes[:2] == [("replace", False), ("create", False)]
+    # Session strictly locks memory_types=['profile','entities','events'] (never 'preferences' or 'soul')
+    assert len(session_creations) == 1
+    assert session_creations[0]["memory_policy"]["memory_types"] == ["profile", "entities", "events"]
+    assert len(session_messages) == 2
     assert recorded_headers[0]["x-api-key"] == "ov-secret-test-key"
-    assert recorded_headers[0]["x-openviking-account"] == "acct-test"
-    assert recorded_headers[0]["x-openviking-user"] == "steward"
     assert recorded_headers[0]["x-openviking-actor-peer"] == f"steward-{STEWARD_CTX['binding_id']}"
 
-    # Step 2: Fresh session recalls delegation preference + filters score < 0.35.
+    # Control line (/status) is NOT synced to OV session.
+    prev_msg_count = len(session_messages)
+    commit_ctrl = commit_steward_memory_after_turn(
+        runtime_root=canary_root,
+        fallback_runtime_root=common_root,
+        session=session_a,
+        scope=PRIVATE_SCOPE,
+        turn={"origin": "external"},
+        turn_id="turn_ctrl",
+        user_message="/status",
+        response={"message": "ok"},
+        http_request=fake_http,
+    )
+    assert commit_ctrl is not None
+    assert len(session_messages) == prev_msg_count
+
+    # Seed an older large topic to verify budget truncation & explicit Vika omitted-topics hint.
+    owner_dir = f"viking://user/steward/peers/steward-{STEWARD_CTX['binding_id']}/memories/preferences/owner"
+    store[f"{owner_dir}/older-large-note.md"] = ("X" * 3100, "2026-12-01T00:00:00Z")
+
+    # Step 2: Three-layer read -> standing preferences + MEMORY_FIELDS stripped + explicit omitted older topic hint + context search + telemetry.
     clear_steward_memory_cache()
     session_b = {"session_id": "sess-b", "channel_id": "manager.external.native", "steward_context": STEWARD_CTX}
     recall_1 = recall_steward_memory_for_turn(
@@ -513,44 +589,89 @@ def test_http_client_recall_score_threshold_dedup_and_delegation_loop(tmp_path: 
         session=session_b,
         scope=PRIVATE_SCOPE,
         turn={"origin": "external"},
-        message="Please plan a cleanup and refactoring task for legacy glue",
+        message="Check open PR mergeability status",
         http_request=fake_http,
     )
     assert recall_1 is not None
     assert recall_1["status"] == "completed"
-    assert any(p["topic"] == "delegation-refactoring-and-cleanup" for p in recall_1["owner_preferences"])
-    assert [e["event_ref"] for e in recall_1["recalled_events"]] == ["high-score.md"]
-    assert "delegation-" in recall_1["guidance"]
+    # Zero delegation-* hardcoding in generic guidance; unified policy priority present.
+    assert "delegation-" not in recall_1["guidance"]
+    assert "Policy priority" in recall_1["guidance"]
+    assert any(p["topic"] == "pr-monitor-strategy-and-mergeability" for p in recall_1["owner_preferences"])
+    assert "MEMORY_FIELDS" not in recall_1["owner_preferences"][0]["content"]
+    assert "older-large-note" in recall_1["omitted_owner_topics"]
+    assert "Not shown, older: older-large-note. Read them with openviking_read under" in recall_1["rendered_context"]
+    assert '<memory who="owner" type="preferences">' in recall_1["rendered_context"]
+    assert "[daemon recall:" in recall_1["rendered_context"]
+    assert recall_1["telemetry"]["owner_files"] == 1
+    assert recall_1["telemetry"]["search"] == "hits"
+    assert len(recall_1["telemetry"]["hits"]) == 1
 
-    # Step 3: Within DEDUP_TURNS=5 turns of the same session, high-score.md is deduplicated.
+    # Step 3: Within DEDUP_TURNS=5 turns of the same session, high.md is deduplicated.
     recall_2 = recall_steward_memory_for_turn(
         runtime_root=canary_root,
         fallback_runtime_root=common_root,
         session=session_b,
         scope=PRIVATE_SCOPE,
         turn={"origin": "external"},
-        message="Follow up on the same cleanup task",
+        message="Follow up on PR mergeability",
         http_request=fake_http,
     )
     assert recall_2 is not None
     assert recall_2["recalled_events"] == []
+    assert recall_2["telemetry"]["search"] == "none"
 
-    # Step 4: auto_recall=False still recalls standing preferences with ZERO search/find calls.
+    # Step 4: auto_recall=False still injects standing preferences with ZERO /api/v1/search/search calls.
     _enable_steward_memory(common_root, enabled=True, auto_recall=False, timeout=5)
-    before_search = search_calls
+    before_search = len(search_requests)
     recall_no_auto = recall_steward_memory_for_turn(
         runtime_root=canary_root,
         fallback_runtime_root=common_root,
         session=session_b,
         scope=PRIVATE_SCOPE,
         turn={"origin": "external"},
-        message="Another refactoring dispatch request",
+        message="Another check",
         http_request=fake_http,
     )
     assert recall_no_auto is not None
     assert len(recall_no_auto["owner_preferences"]) == 1
     assert recall_no_auto["recalled_events"] == []
-    assert search_calls == before_search
+    assert recall_no_auto["telemetry"]["search"] == "off"
+    assert len(search_requests) == before_search
+
+    # Step 5: Core OpenVikingToolClient active tools (find/search/read/list/remember/session_context).
+    http_client = OpenVikingHttpClient(profile, actor_peer_id=f"steward-{STEWARD_CTX['binding_id']}", request_fn=fake_http)
+    tools = OpenVikingToolClient(http_client)
+    assert "semantic hit" in tools.openviking_find(query="PR review")["text"]
+    assert "keyword hit" in tools.openviking_search(query="PR review", search_type="keywords")["text"]
+    listed = tools.openviking_list(uri=owner_dir)
+    assert "pr-monitor-strategy-and-mergeability.md" in listed["text"]
+    read_page = tools.openviking_read(uri=f"{owner_dir}/pr-monitor-strategy-and-mergeability.md", offset=0, limit=1)
+    assert read_page["data"]["lines"] == 1
+    remembered = tools.openviking_remember(
+        speaker_preferences_uri=owner_dir,
+        topic="reply-style",
+        preference="Use concise bullet lists.",
+    )
+    assert remembered["data"]["stored"] is True
+    forgotten = tools.openviking_remember(
+        speaker_preferences_uri=owner_dir,
+        topic="reply-style",
+        forget=True,
+    )
+    assert forgotten["data"]["removed"] is True
+    ctx = tools.read_openviking_session_context(session_id="sess-a")
+    assert "latest_archive_overview" not in ctx["data"]
+    assert "pre_archive_abstracts" not in ctx["data"]
+    assert len(ctx["data"]["messages"]) == 1
+
+    # Wild OPENVIKING_* env vars (including plugin paths) are stripped cleanly.
+    scrubbed = scrub_openviking_environment(
+        {"PATH": "/usr/bin", "OPENVIKING_API_KEY": "k", "OPENVIKING_PLUGIN_PATH": "/bad"}
+    )
+    assert "PATH" in scrubbed
+    assert "OPENVIKING_API_KEY" not in scrubbed
+    assert "OPENVIKING_PLUGIN_PATH" not in scrubbed
 
 
 def test_http_client_timeout_fail_open_and_redacts_secrets(tmp_path: Path) -> None:

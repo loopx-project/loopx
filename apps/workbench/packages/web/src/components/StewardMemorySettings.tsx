@@ -3,6 +3,7 @@ import type {
   Api,
   StewardMemoryHealthStatus,
   StewardMemoryPreference,
+  StewardMemorySearchOutcome,
   StewardMemorySettings as StewardMemorySettingsValue,
   StewardMemoryView,
 } from '../api';
@@ -18,6 +19,16 @@ function healthLabel(status: StewardMemoryHealthStatus): string {
     case 'not_configured': return t('stewardMemory.health.notConfigured');
     case 'timeout': return t('stewardMemory.health.timeout');
     default: return t('stewardMemory.health.unreachable');
+  }
+}
+
+function searchLabel(status: StewardMemorySearchOutcome): string {
+  switch (status) {
+    case 'hits': return t('stewardMemory.search.hits');
+    case 'none': return t('stewardMemory.search.none');
+    case 'timeout': return t('stewardMemory.search.timeout');
+    case 'failed': return t('stewardMemory.search.failed');
+    default: return t('stewardMemory.search.off');
   }
 }
 
@@ -143,6 +154,8 @@ export function StewardMemorySettings({ api }: { api: Api }) {
   }
 
   const healthTone = view.health.status === 'healthy' ? 'ok' : view.health.status === 'disabled' ? 'muted' : 'warn';
+  const lastRecall = view.lastRecall;
+  const searchTone = lastRecall?.search === 'hits' ? 'ok' : lastRecall?.search === 'timeout' || lastRecall?.search === 'failed' ? 'warn' : 'muted';
 
   return (
     <SettingsSection
@@ -245,6 +258,45 @@ export function StewardMemorySettings({ api }: { api: Api }) {
       {error && <p className="panel-error" role="alert">{error}</p>}
 
       {view.settings.enabled && (
+        <section className="steward-memory-telemetry" aria-label={t('stewardMemory.telemetryTitle')}>
+          <div className="steward-memory-prefs-head">
+            <div>
+              <h3>{t('stewardMemory.telemetryTitle')}</h3>
+              <small>
+                {t('stewardMemory.telemetrySessionSync')}: {view.sessionSync.memoryTypes.join(' · ')}
+              </small>
+            </div>
+            {lastRecall && (
+              <span className={`steward-memory-badge tone-${searchTone}`}>
+                {searchLabel(lastRecall.search)} · {lastRecall.latencyMs}ms
+              </span>
+            )}
+          </div>
+          {!lastRecall ? (
+            <p className="steward-memory-empty">{t('stewardMemory.telemetryEmpty')}</p>
+          ) : (
+            <div className="steward-memory-telemetry-card">
+              <div className="steward-memory-telemetry-metrics">
+                <span>{t('stewardMemory.telemetryOwnerFiles')}: <strong>{lastRecall.ownerFiles}</strong></span>
+                <span>{t('stewardMemory.telemetrySearch')}: <strong>{searchLabel(lastRecall.search)}</strong></span>
+                <span>{lastRecall.hits.length} hit(s)</span>
+              </div>
+              {lastRecall.hits.length > 0 && (
+                <ul className="steward-memory-hit-list">
+                  {lastRecall.hits.map(hit => (
+                    <li key={hit.uri} className="steward-memory-hit-row">
+                      <span className="steward-memory-hit-uri">{hit.uri}</span>
+                      <span className="steward-memory-hit-score">{Math.round(hit.score * 100)}%</span>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          )}
+        </section>
+      )}
+
+      {view.settings.enabled && (
         <section className="steward-memory-prefs" aria-label={t('stewardMemory.preferencesTitle')}>
           <div className="steward-memory-prefs-head">
             <div>
@@ -264,7 +316,7 @@ export function StewardMemorySettings({ api }: { api: Api }) {
                 <span>{t('stewardMemory.topicLabel')}</span>
                 <input
                   aria-label={t('stewardMemory.topicLabel')}
-                  placeholder="delegation-refactoring-and-cleanup"
+                  placeholder="pr-monitor-strategy-and-mergeability"
                   value={topicInput}
                   disabled={prefBusy || editingTopic !== null}
                   onChange={e => setTopicInput(e.target.value)}
@@ -295,6 +347,12 @@ export function StewardMemorySettings({ api }: { api: Api }) {
 
           {prefError && <p className="panel-error" role="alert">{prefError}</p>}
 
+          {view.omittedTopics.length > 0 && (
+            <p className="steward-memory-omitted">
+              {t('stewardMemory.omittedHint')} {view.omittedTopics.join(', ')}
+            </p>
+          )}
+
           {view.preferences.length === 0 ? (
             <p className="steward-memory-empty">{t('stewardMemory.empty')}</p>
           ) : (
@@ -304,9 +362,6 @@ export function StewardMemorySettings({ api }: { api: Api }) {
                   <div className="steward-memory-pref-top">
                     <div className="steward-memory-pref-title">
                       <strong>{pref.topic}</strong>
-                      {pref.isDelegation && (
-                        <span className="steward-memory-tag">{t('stewardMemory.delegationBadge')}</span>
-                      )}
                     </div>
                     <div className="steward-memory-pref-actions">
                       <button type="button" className="ghost" disabled={prefBusy} onClick={() => startEdit(pref)}>

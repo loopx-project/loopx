@@ -1,5 +1,15 @@
 """Isolated OpenViking long-term memory capability for bound owner steward chats."""
 
+from .http_client import (
+    COMMIT_TOKENS,
+    CONTEXT_TOKENS,
+    OV_MEMORY_TYPES,
+    RETAINED_TOKENS,
+    OpenVikingHttpClient,
+    OpenVikingHttpError,
+    strip_memory_fields,
+    without_working_memory,
+)
 from .machine_defaults import (
     DEFAULT_RECALL_TIMEOUT_SECONDS,
     DEFAULT_USER_SPACE,
@@ -19,11 +29,20 @@ from .runtime import (
     recall_steward_memory_for_turn,
     scrub_openviking_environment,
 )
+from .tools import OpenVikingToolClient, OpenVikingToolError
 
 __all__ = [
+    "COMMIT_TOKENS",
+    "CONTEXT_TOKENS",
     "DEDUP_TURNS",
     "DEFAULT_RECALL_TIMEOUT_SECONDS",
     "DEFAULT_USER_SPACE",
+    "OV_MEMORY_TYPES",
+    "OpenVikingHttpClient",
+    "OpenVikingHttpError",
+    "OpenVikingToolClient",
+    "OpenVikingToolError",
+    "RETAINED_TOKENS",
     "SCORE_THRESHOLD",
     "STEWARD_MEMORY_NAMESPACE",
     "STEWARD_MEMORY_SCHEMA",
@@ -36,4 +55,6 @@ __all__ = [
     "resolve_steward_memory_fallback_root",
     "scrub_openviking_environment",
     "steward_memory_machine_configuration_namespace",
+    "strip_memory_fields",
+    "without_working_memory",
 ]
