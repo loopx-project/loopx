@@ -207,7 +207,8 @@ def test_recovery_attention_keeps_inbox_read_without_admitting_work(
         request={"goal_id": GOAL_ID, "agent_id": AGENT_ID},
     )
 
-    rc, wait = _run_cli(registry, runtime, *guard, "--turn-instance-id", "recovery-wait", cwd=project)
+    recovery_turn = "recovery-wait"
+    rc, wait = _run_cli(registry, runtime, *guard, "--turn-instance-id", recovery_turn, cwd=project)
     assert rc == 0 and wait["effective_action"] == "blocked_wait", wait
     assert wait["unsettled_host_turn_recovery"]["state"] == "attention_required"
     assert wait["unsettled_host_turn_recovery"]["admissions_without_progress"] == 3
@@ -227,12 +228,20 @@ def test_recovery_attention_keeps_inbox_read_without_admitting_work(
     captures = tmp_path / "captures"
     captures.mkdir(mode=0o700)
     rc, capture = _run_cli(
-        registry, runtime, *guard, "--turn-instance-id", "recovery-wait",
+        registry, runtime, *guard, "--turn-instance-id", recovery_turn,
         "--context-delivery", "on", "--decision-output-root", str(captures), cwd=project,
     )
     assert rc == 0 and capture["ok"], json.dumps(capture)
     _, opening = read_selection(capture["first_read_command"])
-    assert opening["/interaction_contract/agent_channel/required_reads"] == [read]
+    captured_read, = opening["/interaction_contract/agent_channel/required_reads"]
+    assert captured_read["kind"] == read["kind"]
+    assert captured_read["source"] == "turn_start_capability_hook"
+    assert captured_read["capability_id"] == "manager-context"
+    assert captured_read["hook_id"] == "manager.context_inbox"
+    assert captured_read["ordering"] == "before_work"
+    assert shlex.split(captured_read["command"]) == [
+        *shlex.split(read["command"]), "--turn-instance-id", recovery_turn,
+    ]
     assert opening["/interaction_contract/agent_channel/must_attempt"] is False
     assert opening["/interaction_contract/cli_channel/spend_allowed_now"] is False
     assert _spend_run_count(runtime) == 0
