@@ -927,6 +927,10 @@ that evidence. A suggested next check remains within the existing scope and
 budget. The original full check determines acceptance.
 The staged review includes this candidate with `work_yardstick_reversal`
 when the two orders disagree, and uses `work_yardstick_next_probe` otherwise.
+If the bound Todo's `evidence` in that review contains a unique row with the
+same evidence reference and verification result, the candidate uses
+`latest_verification_ref` to point to that row. Otherwise the candidate
+includes the full receipt. The original capture retains the full receipt.
 In ordinary work, a pinned initial Context Reader command can present the
 selected cue's `next_probe_instruction` on a separate line after its complete
 JSON page record. The instruction is optional when the cue is outside the
@@ -991,6 +995,9 @@ Yardstick 提示用 `rejected_candidate` 给出这个候选和原证据引用。
 该证据。建议的下一次核验受原作用域和预算约束，仍按原完整核验决定验收。
 阶段化复盘在排序分歧时将候选与 `work_yardstick_reversal` 一并交付，其他情况用
 `work_yardstick_next_probe`。
+如果同一复盘中，所绑定 Todo 的 `evidence` 恰有一条证据引用和核验结果均相同的记录，
+候选用 `latest_verification_ref` 指向该记录。其他情况下，候选仍携带完整回执。
+原始捕获保留完整回执。
 普通工作轮的 Context Reader 可在绑定捕获的首读命令中，先提供完整的 JSON 页记录，再单独显示
 选定提示的 `next_probe_instruction`。当前页未完整展示该提示或输出容量不足时可省略这行。
 JSON 读取将建议保留在页内。候选及其证据仍在所选上下文中，分页沿用这些确切字节。

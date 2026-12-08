@@ -948,9 +948,8 @@ export function replanView(request: JsonObject, resolveWriteback: WritebackResol
   return precision ? contextProjectionChanges(payload, view, precision.values, {}) : view;
 }
 
-function reviewTodoMetaGoals(payload: JsonObject, entries: unknown): unknown[] | undefined {
+function reviewTodoMetaGoals(entries: unknown, bound: JsonObject | undefined): unknown[] | undefined {
   if (!Array.isArray(entries)) return undefined;
-  const bound = scopedReplanMetaGoalMeasurements(payload)?.entry;
   return entries.map(value => {
     const entry = jsonObject(value);
     if (!entry || entry === bound || !Array.isArray(entry.evidence)
@@ -963,6 +962,33 @@ function reviewTodoMetaGoals(payload: JsonObject, entries: unknown): unknown[] |
   });
 }
 
+function compactReviewYardstickCue(
+  comparison: NonNullable<ReturnType<typeof scopedReplanYardstickComparison>>,
+  bound: JsonObject | undefined,
+  precision?: ReplanReadPrecision,
+): JsonObject {
+  const {cue, fields} = comparison;
+  const compact = compactFields(cue, fields);
+  const view = precision?.retain(compact, cue) ?? compact;
+  const probe = jsonObject(view.next_probe_candidate);
+  const receipt = jsonObject(probe?.latest_verification);
+  const result = jsonObject(receipt?.verification_result);
+  const ref = receipt?.evidence_ref;
+  if (!probe || !receipt || Object.hasOwn(probe, "latest_verification_ref") ||
+      typeof ref !== "string" || !ref || !result || Object.keys(receipt).length !== 2 ||
+      typeof probe.candidate_ref !== "string" || result.candidate_ref !== probe.candidate_ref ||
+      !Array.isArray(bound?.evidence)) return view;
+
+  const matches = bound.evidence.map(jsonObject).filter(row => row?.evidence_ref === ref);
+  const visibleResult = jsonObject(matches[0]?.verification_result);
+  if (matches.length !== 1 || !visibleResult || !isDeepStrictEqual(result, visibleResult) ||
+      !(precision?.equalProjection(result, visibleResult) ?? true)) return view;
+
+  const {latest_verification: _receipt, ...candidate} = probe;
+  const reference = {...candidate, latest_verification_ref: ref};
+  view.next_probe_candidate = precision?.retain(reference, probe) ?? reference;
+  return view;
+}
 
 /** Share an identical hint in the review display without altering the captured
  * acceptance rows, their authority, or differently worded guidance. */
@@ -1135,7 +1161,8 @@ function projectReplanView(
   const explore = jsonObject(context.explore_basis) ?? {};
   const yardstickCount = Array.isArray(explore.work_yardsticks) ? explore.work_yardsticks.length : 0;
   const comparison = reads ? scopedReplanYardstickComparison(payload) : undefined;
-  const todoMetaGoals = reviewTodoMetaGoals(payload, context.todo_meta_goals);
+  const boundMetaGoal = scopedReplanMetaGoalMeasurements(payload)?.entry;
+  const todoMetaGoals = reviewTodoMetaGoals(context.todo_meta_goals, boundMetaGoal);
   const decisionValueReview = jsonObject(jsonObject(packet.stride_control)?.decision_value_review);
   const review = retain({...common,
     core_goal: payload.schema_version === COMPLETE_TURN_DECISION_VERSION ? compactReviewGapHints(core, retain) : core,
@@ -1156,7 +1183,7 @@ function projectReplanView(
       ...(yardstickCount ? {yardstick_count: yardstickCount} : {}),
       ...(comparison ? {
         [comparison.cue.proxy_order_reversed === true ? "work_yardstick_reversal" : "work_yardstick_next_probe"]:
-          retain(compactFields(comparison.cue, comparison.fields), comparison.cue),
+          compactReviewYardstickCue(comparison, boundMetaGoal, precision),
       } : {}),
       read_action: reads?.explore ?? null,
     }, explore, ["availability", "revision"])}} : {}),

@@ -362,10 +362,19 @@ def test_yardstick_follows_question_and_settled_candidate(tmp_path, monkeypatch,
 
     packet, view, page = review("resume-second")
     [entry] = view["todo_meta_goals"]
+    [visible] = [row for row in entry["evidence"] if row["evidence_ref"] == attempt["evidence_ref"]]
+    assert visible["verification_result"] == attempt["verification_result"]
+    staged = view["capabilities"]["explore"]["work_yardstick_reversal"]["next_probe_candidate"]
+    assert staged == {**next_build, "latest_verification_ref": attempt["evidence_ref"]}
     next_build = {**next_build, "latest_verification": attempt}
-    assert view["capabilities"]["explore"]["work_yardstick_reversal"]["next_probe_candidate"] == next_build
     assert work_yardstick(packet)["next_probe_candidate"] == next_build
     assert attempt["evidence_ref"] in page and "result:interrupted-second" in page
+    capture = tmp_path / "resume-second.json"
+    pointer = "/autonomous_replan_obligation/replan_context/explore_basis/work_yardsticks/0/next_probe_candidate"
+    raw = cli("quota", "context-read", "--capture-file", str(capture), "--capture-sha256",
+              sha256(capture.read_bytes()).hexdigest(), "--select", pointer, "--page-bytes", "6200")
+    [selected] = json.loads(raw["content"])["selections"]
+    assert selected["value"] == next_build
     history = cli("history", "--goal-id", g, "--agent-id", a, "--evidence-ref", attempt["evidence_ref"])["evidence"]
     assert history["progress_observation"]["evidence_ids"] == ["check:interrupted-second"]
     continuation = dict(todo_id=todo, previous_decision_ref=entry["decision_ref"])
