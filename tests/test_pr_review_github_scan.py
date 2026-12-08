@@ -870,6 +870,8 @@ def test_live_queue_reuses_readiness_with_versioned_detail_query(
     def github(args: list[str], *, cwd: Path | None = None):
         del cwd
         calls.append(args)
+        if args[:1] == ["api"] and len(args) > 1 and "contents/.loopx/pr-review-profile.json" in args[1]:
+            raise RuntimeError("HTTP 404: Not Found")
         fields = args[args.index("--json") + 1].split(",")
         result = {key: pr.get(key) for key in fields}
         if args[:2] == ["pr", "list"]:

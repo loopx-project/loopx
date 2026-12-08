@@ -16,6 +16,11 @@ from .review_body import (
 )
 from .approval_closeout import approval_closeout_contract
 from .architecture_assessment import ARCHITECTURE_ASSESSMENT
+from .repository_profile import (
+    apply_repository_profile_to_review_plan,
+    area_classification,
+    is_behavior_bearing_areas,
+)
 from .visual_assessment import VISUAL_ASSESSMENT
 
 # Increment when review requirements change without changing the packet shape.
@@ -492,8 +497,14 @@ def _section(label: str, minimum: int, instruction: str) -> dict[str, Any]:
 
 
 def build_review_template(item: Mapping[str, Any]) -> dict[str, Any]:
-    floors = review_body_requirements(behavior_bearing=bool(
-        set(_as_mapping(item.get("areas"))) & (CODE_AREAS | BEHAVIORAL_POLICY_AREAS)))
+    raw_profile = item.get("repository_review_profile")
+    profile = raw_profile if isinstance(raw_profile, Mapping) else None
+    floors = review_body_requirements(
+        behavior_bearing=is_behavior_bearing_areas(
+            {str(area) for area, count in _as_mapping(item.get("areas")).items() if count},
+            profile,
+        )
+    )
     key_files = [
         candidate
         for candidate in _as_sequence(item.get("key_files"))
@@ -1544,14 +1555,17 @@ def build_review_plan(
     *,
     private_verify_tree_mount: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
+    raw_profile = item.get("repository_review_profile")
+    profile = raw_profile if isinstance(raw_profile, Mapping) else None
     areas = {
         str(area) for area, count in _as_mapping(item.get("areas")).items() if count
     }
-    code_change = bool(areas & CODE_AREAS)
-    behavioral_policy_change = bool(areas & BEHAVIORAL_POLICY_AREAS)
+    area_classes = {area_classification(area, profile) for area in areas}
+    code_change = "product_runtime" in area_classes
+    behavioral_policy_change = "behavioral_policy" in area_classes
     behavior_bearing_change = code_change or behavioral_policy_change
     docs_only = bool(areas) and areas <= {"public_docs", "public_entry_or_policy"}
-    smoke_or_example_only = bool(areas & EXAMPLE_OR_SMOKE_AREAS) and not (
+    smoke_or_example_only = ("test_or_example" in area_classes) and not (
         code_change or behavioral_policy_change
     )
     semantic_alignment_required = behavior_bearing_change
@@ -1577,11 +1591,14 @@ def build_review_plan(
             required_evidence.append("scope_fit")
         required_evidence.append("default_off_isolation")
         required_evidence.append("behavior_change_disclosure")
-    if areas & {
-        "product_runtime",
-        "public_entry_or_policy",
-        "agent_instruction_surface",
-    }:
+    domain_neutrality_required = bool(
+        areas & {
+            "product_runtime",
+            "public_entry_or_policy",
+            "agent_instruction_surface",
+        }
+    ) or "behavioral_policy" in area_classes
+    if domain_neutrality_required:
         required_evidence.append("domain_neutrality")
         required_evidence.append("guidance_vs_obligation")
     if smoke_or_example_only:
@@ -1599,7 +1616,7 @@ def build_review_plan(
         if isinstance(item.get("private_verify_tree_mount"), Mapping)
         else resolve_private_verify_tree_mount()
     )
-    return {
+    plan: dict[str, Any] = {
         "schema_version": "pull_request_review_plan_v1",
         "contract_ref": "agent_response_contract.review_execution_contract",
         "target": {
@@ -1623,25 +1640,11 @@ def build_review_plan(
             "change_proportionality_required": code_change,
             "default_off_isolation_required": behavior_bearing_change,
             "authority_semantics_required": code_change,
-            "negative_walkthrough_required": bool(areas & NEGATIVE_PATH_AREAS),
+            "negative_walkthrough_required": behavior_bearing_change,
             "typed_state_rule_required": code_change,
             "behavior_change_disclosure_required": behavior_bearing_change,
-            "domain_neutrality_required": bool(
-                areas
-                & {
-                    "product_runtime",
-                    "public_entry_or_policy",
-                    "agent_instruction_surface",
-                }
-            ),
-            "guidance_vs_obligation_required": bool(
-                areas
-                & {
-                    "product_runtime",
-                    "public_entry_or_policy",
-                    "agent_instruction_surface",
-                }
-            ),
+            "domain_neutrality_required": domain_neutrality_required,
+            "guidance_vs_obligation_required": domain_neutrality_required,
             "smoke_or_example_only": smoke_or_example_only,
             "durable_smoke_value_required": smoke_or_example_only,
             "duplication_scan_required": smoke_or_example_only,
@@ -1667,6 +1670,7 @@ def build_review_plan(
             "verdict": "unverified",
         },
     }
+    return apply_repository_profile_to_review_plan(plan=plan, item=item, areas=areas)
 
 
 def build_agent_response_contract(*, wait_for_ci: bool = True) -> dict[str, Any]:

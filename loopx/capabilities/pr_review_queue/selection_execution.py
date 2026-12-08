@@ -7,6 +7,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from .review_contract import build_review_plan, build_review_template
+from .repository_profile import evaluate_prior_review_profile_status
 from .readiness_observation import (
     observation_key,
     observation_matches_material_state,
@@ -89,6 +90,7 @@ def materialize_review_execution(
     cross_model_review_needed: bool = False,
     review_history_incomplete: bool = False,
     private_verify_tree_mount: Mapping[str, Any] | None = None,
+    prior_review_body: str | None = None,
 ) -> dict[str, Any]:
     action_kind = None if review_history_incomplete else review_action_kind(
         item, cross_model_review_needed=cross_model_review_needed
@@ -121,7 +123,7 @@ def materialize_review_execution(
     conclusion = item.get("review_conclusion")
     conclusion = conclusion if isinstance(conclusion, Mapping) else {}
     if fresh_audit_requested:
-        if action_kind is not None:
+        if action_kind not in {None, "qualify_pull_request_merge_readiness"}:
             raise ValueError(f"fresh audit exact head {key} is already actionable")
         peer_coverage = _independently_reviewed(item) and item.get("is_draft") is not True \
             and str(item.get("state") or "").upper() in {"OPEN", "MERGED"}
@@ -129,10 +131,23 @@ def materialize_review_execution(
             raise ValueError(f"fresh audit exact head {key} requires a valid prior conclusion or independent review")
         action_kind = "audit_pull_request_exact_head"
 
+    profile_status = (
+        evaluate_prior_review_profile_status(
+            item,
+            repository=effective_repository,
+            exact_head=key,
+            prior_review_body=prior_review_body,
+        )
+        if not fresh_audit_requested
+        and conclusion.get("valid") is True
+        and action_kind in {None, "qualify_pull_request_merge_readiness"}
+        else None
+    )
     result: dict[str, Any] = {
         "review_action_kind": action_kind,
         "fresh_audit_requested": fresh_audit_requested,
         "merge_readiness_observation": readiness_observation,
+        **({"review_profile_status": profile_status} if profile_status is not None else {}),
     }
     if not action_kind:
         # Keep the explanation beside selection without granting another action.

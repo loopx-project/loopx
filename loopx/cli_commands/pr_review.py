@@ -636,7 +636,11 @@ def handle_pr_review_command(
             if goal_id and review_agent_id and reviewer_login:
                 execution = current_codex_execution_identity()
                 reviewer_model_family = current_review_model_family(execution)
-            scan_options = ci_options | ({"model_review_coverage": True} if reviewer_model_family else {})
+            scan_options = (
+                ci_options
+                | ({"model_review_coverage": True} if reviewer_model_family else {})
+                | {"load_base_profiles": True}
+            )
             if args.autonomous_observation and not reviewer_login:
                 raise RuntimeError(
                     "authenticated GitHub reviewer identity is required for "

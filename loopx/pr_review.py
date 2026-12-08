@@ -45,6 +45,13 @@ from .capabilities.pr_review_queue.review_contract import (
     CODE_AREAS as CODE_AREAS,
     BEHAVIORAL_POLICY_AREAS as BEHAVIORAL_POLICY_AREAS,
 )
+from .capabilities.pr_review_queue.repository_profile import (
+    REPOSITORY_REVIEW_PROFILE_PATH,
+    is_behavior_bearing_areas,
+    match_profile_file_area,
+    pr_touches_review_profile,
+    resolve_pr_base_review_profile,
+)
 from .control_plane.runtime.time import now_utc_iso
 from .presentation.markdown import as_dict as _as_dict
 from .presentation.markdown import as_list as _as_list
@@ -227,6 +234,7 @@ def scan_github_pull_requests(
     since: str | None = None,
     wait_for_ci: bool = True,
     model_review_coverage: bool = False,
+    load_base_profiles: bool = False,
 ) -> dict[str, Any]:
     repo_args = ["--repo", repo] if repo else []
     api_repository = repo or resolve_current_github_repository(cwd=cwd)
@@ -313,6 +321,14 @@ def scan_github_pull_requests(
         append_state("closed")
     else:
         append_state(normalized_state)
+    if load_base_profiles:
+        from .capabilities.pr_review_queue.repository_profile import attach_base_review_profiles_from_github
+        attach_base_review_profiles_from_github(
+            detailed,
+            repository=api_repository,
+            cwd=cwd,
+            run_gh_json=_run_gh_json,
+        )
     return {
         "schema_version": "pr_review_source_scan_v0",
         "complete": all(
@@ -387,7 +403,14 @@ def _commit_headlines(pr: dict[str, Any], *, limit: int = 5) -> list[str]:
     return commits
 
 
-def _file_area(path: str) -> str:
+def _file_area(
+    path: str,
+    *,
+    repository_profile: Mapping[str, object] | None = None,
+) -> str:
+    profile_match = match_profile_file_area(path, repository_profile)
+    if profile_match is not None:
+        return profile_match[0]
     name = path.rsplit("/", 1)[-1]
     lowered = path.lower()
     if (
@@ -432,7 +455,11 @@ def _file_area(path: str) -> str:
     return "other"
 
 
-def _files(pr: dict[str, Any]) -> list[dict[str, Any]]:
+def _files(
+    pr: dict[str, Any],
+    *,
+    repository_profile: Mapping[str, object] | None = None,
+) -> list[dict[str, Any]]:
     files: list[dict[str, Any]] = []
     for item in _as_list(pr.get("files")):
         if isinstance(item, str):
@@ -450,7 +477,7 @@ def _files(pr: dict[str, Any]) -> list[dict[str, Any]]:
         files.append(
             {
                 "path": _redact_text(path, limit=180),
-                "area": _file_area(path),
+                "area": _file_area(path, repository_profile=repository_profile),
                 "additions": additions,
                 "deletions": deletions,
             }
@@ -949,6 +976,24 @@ def _review_sequence_entry(item: dict[str, Any], *, rank: int) -> dict[str, Any]
     }
 
 
+def _latest_exact_head_review_body(pr: Mapping[str, object]) -> str | None:
+    head_oid = str(pr.get("headRefOid") or pr.get("head_oid") or "").strip().casefold()
+    if not head_oid:
+        return None
+    reviews = [item for item in _as_list(pr.get("reviews")) if isinstance(item, dict)]
+    reviews.sort(
+        key=lambda item: _parse_updated_epoch(item.get("submittedAt")),
+        reverse=True,
+    )
+    for review in reviews:
+        commit_oid = str(_as_dict(review.get("commit")).get("oid") or "").strip().casefold()
+        if commit_oid == head_oid:
+            body = review.get("body")
+            if isinstance(body, str) and body.strip():
+                return body
+    return None
+
+
 def _normalize_pr(
     pr: dict[str, Any],
     *,
@@ -962,8 +1007,17 @@ def _normalize_pr(
     owner_authored: bool | None = None,
     reviewer_model_family: str | None = None,
     private_verify_tree_mount: Mapping[str, object] | None = None,
+    repository_profiles: Mapping[tuple[str | None, str], Mapping[str, object] | None] | None = None,
 ) -> dict[str, Any]:
-    files = _files(pr)
+    repository_profile = resolve_pr_base_review_profile(
+        pr,
+        repository=repository,
+        repository_profiles=repository_profiles,
+    )
+    files = _files(pr, repository_profile=repository_profile)
+    governance_profile_change = pr_touches_review_profile(
+        [str(entry.get("path") or "") for entry in files]
+    )
     checks = _checks(pr)
     number = pr.get("number")
     item_repository = str(pr.get("repository") or "").strip() or None
@@ -987,11 +1041,23 @@ def _normalize_pr(
         else 0.0
     )
     active_model_family = reviewer_model_family if raw_state == "OPEN" and not pr.get("isDraft") else None
-    conclusion = _review_conclusion(pr, reviewer_login=reviewer_login,
-        behavior_bearing=bool({item["area"] for item in files} & (CODE_AREAS | BEHAVIORAL_POLICY_AREAS)),
-        reviewer_model_family=active_model_family)
+    conclusion = _review_conclusion(
+        pr,
+        reviewer_login=reviewer_login,
+        behavior_bearing=is_behavior_bearing_areas(
+            {item["area"] for item in files},
+            repository_profile,
+        ),
+        reviewer_model_family=active_model_family,
+    )
     independent = conclusion.pop("independent_review", None)
     cross_model_review_needed = conclusion.pop("cross_model_review_needed", False)
+    risk_notes = _risk_notes(pr, files, wait_for_ci=wait_for_ci)
+    if governance_profile_change:
+        risk_notes.append(
+            f"Governance contract change: modifies {REPOSITORY_REVIEW_PROFILE_PATH}; "
+            "review stays anchored to the trusted base branch profile and requires explicit disclosure."
+        )
     item: dict[str, Any] = {
         **({"repository": item_repository} if item_repository else {}),
         "number": number,
@@ -1036,6 +1102,8 @@ def _normalize_pr(
         },
         "areas": _area_counts(files),
         "key_files": files[:10],
+        **({"repository_review_profile": repository_profile} if repository_profile is not None else {}),
+        **({"governance_profile_change": True} if governance_profile_change else {}),
         "pr_body_visual_evidence": assess_pr_body_visual_evidence(
             pr.get("body"),
             [str(entry.get("path") or "") for entry in files],
@@ -1045,7 +1113,7 @@ def _normalize_pr(
         "checks": checks,
         "wait_for_ci": wait_for_ci,
         "review_depth": _review_depth(files),
-        "risk_notes": _risk_notes(pr, files, wait_for_ci=wait_for_ci),
+        "risk_notes": risk_notes,
         "metadata_risk_hint": _metadata_risk_hint(pr, files, checks, wait_for_ci=wait_for_ci),
         "main_regression_analysis": _main_regression_analysis(pr, files, wait_for_ci=wait_for_ci),
     }
@@ -1059,6 +1127,7 @@ def _normalize_pr(
             cross_model_review_needed=cross_model_review_needed,
             review_history_incomplete=bool(active_model_family) and pr.get("reviews_complete") is False,
             private_verify_tree_mount=private_verify_tree_mount,
+            prior_review_body=_latest_exact_head_review_body(pr) if repository_profile is not None else None,
         )
     )
     if owner_authored is not None:
@@ -1095,6 +1164,7 @@ def build_pr_review_packet(
     reviewer_model_family: str | None = None,
     repositories: Sequence[str] = (),
     private_verify_tree_mount: Mapping[str, object] | None = None,
+    repository_profiles: Mapping[tuple[str | None, str], Mapping[str, object] | None] | None = None,
 ) -> dict[str, Any]:
     normalized_state_filter = normalize_pr_state_filter(state_filter)
     normalized_priority = normalize_review_priority(review_priority)
@@ -1121,6 +1191,7 @@ def build_pr_review_packet(
             owner_authored=owner_identity["owner_authored"][index] if owner_identity else None,
             reviewer_model_family=reviewer_model_family,
             private_verify_tree_mount=private_verify_tree_mount,
+            repository_profiles=repository_profiles,
         )
         for index, item in enumerate(pull_requests)
     ]
