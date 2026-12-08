@@ -134,9 +134,10 @@ def _read_target_skill_manifest(manifest_path: Path) -> tuple[object, object]:
 
 def workflow_install_owns_entry(skills_dir: Path) -> bool:
     manifest, items = _read_target_skill_manifest(skills_dir / SKILL_INSTALL_READBACK_FILENAME)
+    owner = manifest.get("owner") if isinstance(manifest, dict) else None
     return (
-        isinstance(manifest, dict)
-        and manifest.get("owner") in SKILL_INSTALL_OWNERS
+        isinstance(owner, str)
+        and owner in SKILL_INSTALL_OWNERS
         and isinstance(items, dict)
         and "loopx" in items
     )
