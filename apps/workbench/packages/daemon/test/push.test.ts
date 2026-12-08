@@ -89,27 +89,32 @@ test('live trigger matrix excludes normal completion, historical/terminal/contro
     assert.ok(h.sent().every(c => !c.input.includes('private error')));
   } finally { await h.close(); }
 });
-test('the notice cooldown and the hourly limit take routine pushes only; records keep twenty', async () => {
+test('notice and global limits drop excess routine work and retain only twenty records', async () => {
+  // Merging is off here, as it was before merging existed: the notice a minute on goes out alone.
+  // A test push is urgent now and never dropped for a limit, so briefs are the routine flood.
   const h = await setup(); try {
-    h.push.putSettings({ enabled: true }); h.manager.notice(h.thread.id, 'hello'); h.manager.notice(h.thread.id, 'again');
+    h.push.putSettings({ enabled: true, coalesceEnabled: false }); h.manager.notice(h.thread.id, 'hello'); h.manager.notice(h.thread.id, 'again');
     assert.equal((await h.push.status()).dropped, 1);
+    h.advance(60001); h.manager.notice(h.thread.id, 'next minute');
+    for (let i = 0; i < 30; i++) h.push.brief('evening', { title: `晚报 ${i}`, lines: [], text: `第 ${i} 份` }, `flood-${i}`);
+    const status = await h.push.status(); assert.equal(status.dropped, 3); assert.equal(status.records.length, 20);
+  } finally { await h.close(); }
+});
+
+test('a notice a minute after the last one is past the cooldown and, merging being on, waits for its digest', async () => {
+  const h = await setup(); try {
+    h.push.putSettings({ enabled: true }); h.manager.notice(h.thread.id, 'hello');
     await wait(() => h.sent().length === 1);
     h.advance(60001); h.manager.notice(h.thread.id, 'next minute');
     await pause();
-    // A minute apart is past the cooldown, and inside the merge span: the second notice waits for its digest.
     assert.equal(h.sent().length, 1);
     assert.deepEqual((({ kind, result, reason }) => ({ kind, result, reason }))((await records(h))[0]), { kind: 'notice', result: 'queued', reason: 'coalesced' });
     // Ten minutes after the last message of the thread, the digest carries what waited.
     h.advance(10 * MINUTE); await h.push.settle();
     assert.equal(h.sent().length, 2);
     assert.match(h.sent()[1].input, /^\[LoopX\] 通知汇总 · 1 条\n/); assert.match(h.sent()[1].input, /next minute/);
-    // Thirty messages have now gone out this hour: a routine push would give way, an urgent one never does.
-    for (let i = 0; i < 30; i++) h.push.test();
-    await wait(() => h.sent().length === 32); await pause();
-    const status = await h.push.status();
-    assert.equal(status.dropped, 1, 'only the notice inside the cooldown was dropped');
-    assert.equal(status.records.length, 20);
     assert.ok((await records(h)).every(record => record.result === 'sent' && record.reason === null));
+    assert.equal((await h.push.status()).dropped, 0);
   } finally { await h.close(); }
 });
 
@@ -409,6 +414,43 @@ test('content Feishu refuses goes out as the bare line; an address alone never g
     await wait(() => plain.sent().length === 1);
     assert.match(plain.sent()[0].input, /来自 agent：联系 \[email\] 即可/); assert.ok(!plain.sent()[0].input.includes('@'), 'on the markdown road too');
   } finally { await plain.close(); }
+});
+
+test('when the CLI says nothing of why it refused the card and then the markdown, the bare line is still the last try', async () => {
+  // The refusal of a card is recognized by its code; a CLI that prints none must not cost the push.
+  const h = await setup({ executable: cardCli }); try {
+    h.push.putSettings({ enabled: true, baseUrl: 'https://example.invalid' }); writeFileSync(h.config, JSON.stringify({ rejectCards: true, refuseQuietly: 'quiet-marker' }));
+    h.manager.notice(h.thread.id, 'has quiet-marker inside');
+    await wait(() => h.sent().length === 3); await wait(async () => (await records(h))[0].result === 'sent');
+    assert.deepEqual(h.sent().map(c => c.args[6]), ['--content', '--markdown', '--markdown']);
+    assert.match(h.sent()[1].input, /来自 agent：has quiet-marker inside/);
+    assert.equal(h.sent()[2].input, `[LoopX] 通知你\n打开：https://example.invalid/#/thread/${h.thread.id}`, 'the third try carries none of the refused text');
+    assert.equal(new Set(h.sent().map(c => c.args.at(-1))).size, 1, 'one key for all three');
+    const record = (await records(h))[0];
+    assert.deepEqual([record.result, record.reason], ['sent', null]);
+    assert.equal((await h.push.status()).dropped, 0);
+    await pause();
+    assert.equal(h.sent().length, 3);
+  } finally { await h.close(); }
+});
+
+test('an idempotency key stays within the fifty characters Feishu takes, and is the same on every try', async () => {
+  // A snooze wake is named by its thread and by the moment it was set for: sixty-eight characters as written.
+  const h = await setup(); try {
+    h.push.putSettings({ enabled: true }); writeFileSync(h.config, JSON.stringify({ fail: true }));
+    h.push.snoozeWake(h.thread.id, '2026-12-08T09:30:00.000Z');
+    await wait(() => h.sent().length === 3); await pause();
+    const keys = new Set(h.sent().map(c => c.args.at(-1)!));
+    assert.equal(keys.size, 1, 'one key for all three tries');
+    const key = [...keys][0];
+    assert.equal(key.length, 50); assert.match(key, /^k-[0-9a-f]{48}$/);
+    writeFileSync(h.config, '{}');
+    // Another moment is another key; a key that already fits goes as it is.
+    h.push.snoozeWake(h.thread.id, '2026-12-09T09:30:00.000Z'); const test = h.push.test();
+    await wait(() => h.sent().length === 5);
+    assert.equal(h.sent()[3].args.at(-1)!.length, 50); assert.notEqual(h.sent()[3].args.at(-1), key);
+    assert.equal(h.sent()[4].args.at(-1), test.key); assert.equal(test.key.length, 36);
+  } finally { await h.close(); }
 });
 
 test('when the chat reports giving up, only a push that stood back for it is said: one that went out is not repeated, nor is a wait settled meanwhile', async () => {

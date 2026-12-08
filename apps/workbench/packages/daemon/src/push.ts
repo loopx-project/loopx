@@ -59,6 +59,12 @@ interface Options {
 const defaults: PushSettings = { enabled: false, recipient: '', baseUrl: '', waiting: true, failure: true, notice: true, scheduled: false };
 const labels: Record<PushKind, string> = { approval: '等你批准', question: '等你回答', plan: '计划待确认', failure: '一轮失败', notice: '通知你', scheduled: '定时任务完成', confirmation: '待你确认', test: '测试推送', snooze: '稍后提醒到了', morning: '早报', evening: '晚报' };
 const HOURLY_LIMIT = 30, HELD_KEEP = 50;
+/** Feishu takes an idempotency key of fifty characters at most. */
+const KEY_CHARS = 50;
+/** A longer key, a snooze wake's for one, is named by a digest of itself: short enough, and the same every time. */
+function wireKey(key: string): string {
+  return key.length <= KEY_CHARS ? key : `k-${createHash('sha256').update(key).digest('hex').slice(0, KEY_CHARS - 2)}`;
+}
 
 /** A quiet-hours change edits what is saved, part by part; each part is checked on its own. */
 function quietHoursOf(input: unknown, saved?: QuietHours): QuietHours {
@@ -425,11 +431,13 @@ export class PushService {
         const identity = await this.identity();
         const recipient = item.settings.recipient || identity.recipient;
         if (!identity.botReady || !recipient) { mark('failed', identity.reason ?? 'recipient_missing'); continue; }
-        // The card first where the CLI takes it, then markdown. The bare line follows a refusal of the content.
+        // The card first where the CLI takes it, then markdown. The bare line is the last try once Feishu refused content,
+        // or once the card and the markdown both failed whatever the CLI said of them.
         const plan: Array<'card' | 'markdown' | 'bare'> = item.settings.cardEnabled && await this.cards() ? ['card', 'markdown'] : ['markdown'];
         for (let attempt = 0; attempt < 3 && !this.stopped; attempt++) {
+          const step = plan[Math.min(attempt, plan.length - 1)];
           try {
-            await this.deliver(recipient, item.payload, plan[Math.min(attempt, plan.length - 1)]);
+            await this.deliver(recipient, item.payload, step);
             if (item.brief) {
               const last = this.store.hubSetting<Partial<Record<BriefKind, LastPersonalBrief>>>(LAST_BRIEF_KEY, {});
               this.store.saveHubSetting(LAST_BRIEF_KEY, { ...last, [item.brief.kind]: { text: item.brief.text, sentAt: new Date(this.now()).toISOString() } });
@@ -438,7 +446,7 @@ export class PushService {
             break;
           } catch (e) {
             const reason = (e as Error).message;
-            if (reason === 'content_rejected' && !plan.includes('bare')) plan.push('bare');
+            if ((reason === 'content_rejected' || (step === 'markdown' && plan[0] === 'card')) && !plan.includes('bare')) plan.push('bare');
             mark(attempt === 2 ? 'failed' : 'queued', reason);
             if (attempt < 2) await this.pause(attempt);
           }
@@ -454,7 +462,7 @@ export class PushService {
     });
   }
   private deliver(recipient: string, payload: Payload, step: 'card' | 'markdown' | 'bare'): Promise<string> {
-    const key = ['--idempotency-key', payload.key];
+    const key = ['--idempotency-key', wireKey(payload.key)];
     if (step === 'card') return this.run(['im', '+messages-send', '--as', 'bot', '--user-id', recipient, '--content', JSON.stringify(buildPushCard(payload.card).card), '--msg-type', 'interactive', ...key]);
     return this.run(['im', '+messages-send', '--as', 'bot', '--user-id', recipient, '--markdown', '-', ...key], step === 'bare' ? payload.bare : payload.markdown);
   }

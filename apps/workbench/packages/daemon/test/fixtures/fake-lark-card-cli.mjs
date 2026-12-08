@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // lark-cli that takes cards. Its help names --content; a card must be JSON. Content with an email
 // address is refused the way Feishu refuses it (230028), and so is anything carrying the `refuse` marker.
+// `refuseQuietly` turns its marker away with no code to tell why, as a CLI that does not print the platform's would.
 import { appendFileSync, readFileSync } from 'node:fs';
 const args = process.argv.slice(2);
 const config = JSON.parse(readFileSync(process.env.FAKE_LARK_CONFIG, 'utf8'));
@@ -22,6 +23,7 @@ if (args[0] === 'help') {
     else if (email || (config.refuse && (card + input).includes(config.refuse))) {
       process.stderr.write(JSON.stringify({ ok: false, error: { type: 'api', code: 230028, msg: email ? 'EMAIL_ADDRESS' : 'content audit' } }));
       process.exitCode = 1;
-    } else process.stdout.write('{}');
+    } else if (config.refuseQuietly && (card + input).includes(config.refuseQuietly)) { process.stderr.write('the platform would not take this message\n'); process.exitCode = 1; }
+    else process.stdout.write('{}');
   }
 } else { process.stderr.write('unsupported fixture command\n'); process.exitCode = 2; }
