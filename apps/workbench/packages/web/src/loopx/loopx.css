@@ -899,6 +899,8 @@
   padding: 10px 12px;
   margin-bottom: 0;
   overflow-x: auto;
+  overscroll-behavior-x: contain;
+  touch-action: pan-x;
   border-bottom: 1px solid var(--border);
 }
 .steward-tier-filters.is-compact .steward-tier-filter {
