@@ -53,7 +53,9 @@ import {
   TODO_CONTEXT_REFERENCE_INSTRUCTION,
 } from "./diagnostic_projection.ts";
 import { completeCliSettlementChannel } from "./settlement_plan.ts";
-import { compactRoutineSettlementPlan, scopeTurnGoalAcceptance } from "./turn_envelope_scoping.ts";
+import {
+  capturedHostExploreGuidanceReadCommand, compactRoutineSettlementPlan, scopeTurnGoalAcceptance,
+} from "./turn_envelope_scoping.ts";
 import {
   deriveWorkLaneObligationId,
   interpretQuotaShouldRunPacket, assertSupportedQuotaPacket,
@@ -922,7 +924,9 @@ function usesStandardOwnerBlockerGuidance(decision: JsonObject): boolean {
     writeHint.rule === STANDARD_TODO_WRITE_HINT_RULE;
 }
 
-function hostModelContextChanges(decision: JsonObject, canReadOriginal: boolean, numberTokens?: unknown): JsonObject {
+function hostModelContextChanges(
+  decision: JsonObject, request: JsonObject, canReadOriginal: boolean, numberTokens?: unknown,
+): JsonObject {
   const context = {...decision};
   // Maintenance warnings are actionable in the operator's quota/status view.
   for (const field of ["schema_version", "contract_binding", "projection_envelope",
@@ -979,7 +983,10 @@ function hostModelContextChanges(decision: JsonObject, canReadOriginal: boolean,
   // The complete source may share task authoring/evidence with its effect
   // owner. Resolve those existing references before omitting that owner.
   if (Object.hasOwn(agent, "work_context")) {
-    const work = resolveExploreGuidance(decision, object(agent.work_context));
+    const workContext = object(agent.work_context);
+    const guidanceReader = canReadOriginal ? capturedHostExploreGuidanceReadCommand(decision, workContext,
+      object(request.complete_host_request), request.model_context_reader_argv) : null;
+    const work = resolveExploreGuidance(decision, workContext, guidanceReader);
     interaction.agent_channel = {...agent,
       work_context: canReadOriginal ? projectCapturedWorkYardstick(decision, work) : work};
   }
@@ -1947,7 +1954,8 @@ export function evaluateTurnEnvelope(value: unknown): JsonObject {
       owner_blocker_guidance: usesStandardOwnerBlockerGuidance(decision),
       ...(request.include_model_context === true
         ? {model_context_schema_version: "loopx_turn_model_context_v0",
-          model_context_changes: hostModelContextChanges(decision, request.original_context_readable === true && legacy === null,
+          model_context_changes: hostModelContextChanges(
+            decision, request, request.original_context_readable === true && legacy === null,
             request.source_number_tokens)} : {}),
       ...(operation === "host_dispatch_context" ? {work_identity: completeWorkIdentity(decision),
         ...(request.include_session_lineage === true ? {session_lineage: completeSessionLineage(decision)} : {})} : {})};
