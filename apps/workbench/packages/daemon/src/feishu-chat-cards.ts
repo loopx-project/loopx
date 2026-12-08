@@ -1,3 +1,4 @@
+import { mergeQuestionCompanions } from './adapters/questions.js';
 import type { PermissionOption, UserQuestion } from './adapters/types.js';
 
 /** Hard byte budget under Feishu's ~30 KB interactive card limit. */
@@ -47,14 +48,64 @@ export interface RenderedFeishuCard {
   tier: 0 | 1 | 2 | 3;
 }
 
-const EMAIL_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
+// Linear in the input. The look-behind stops a failed match from restarting inside the same run of
+// address characters; without it a long run that never completes an address costs quadratic time,
+// and the daemon masks on its event thread.
+const EMAIL_RE = /(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}/g;
 const SENSITIVE_KEY_RE = /(?:token|secret|password|passwd|api[_-]?key|authorization|cookie|credential|private[_-]?key|access[_-]?key)/i;
 const SAFE_URL_RE = /^https?:\/\/[^\s"'<>]+$/i;
+const REDACTED = '[redacted]';
+const PRIVATE_KEY_RE = /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g;
+// `Authorization: Bearer xxx`, with or without a scheme word before the credential.
+const AUTH_SCHEME_RE = /((?:proxy-)?authorization["'`]?\s*[:=]\s*["'`]?)([A-Za-z][A-Za-z0-9-]*\s+)?[A-Za-z0-9._~+/=-]{8,}/gi;
+// A password inside a URL. The look-behind keeps a long scheme-like run to a single attempt.
+const URL_PASSWORD_RE = /(?<![\w+.-])([a-z][a-z0-9+.-]*:\/\/[^\s/:@]*):([^\s/@]+)@/gi;
+/** Tokens that are recognizable by their prefix alone, whatever names them. */
+const TOKEN_FORMATS: ReadonlyArray<readonly [RegExp, string]> = [
+  [/\bsk-[A-Za-z0-9_-]{16,}/g, 'sk-[redacted]'],
+  [/\bgh[pousr]_[A-Za-z0-9]{20,}/g, REDACTED],
+  [/\bgithub_pat_[A-Za-z0-9_]{20,}/g, REDACTED],
+  [/\bxox[baprs]-[A-Za-z0-9-]{10,}/g, REDACTED],
+  [/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, REDACTED],
+  [/\bAIza[0-9A-Za-z_-]{35}\b/g, REDACTED],
+  [/\bya29\.[A-Za-z0-9_-]{20,}/g, REDACTED],
+  [/\bglpat-[A-Za-z0-9_-]{16,}/g, REDACTED],
+  [/\bhf_[A-Za-z0-9]{20,}/g, REDACTED],
+  [/\bnpm_[A-Za-z0-9]{30,}/g, REDACTED],
+  [/\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}/g, REDACTED],
+];
+// Words that name a secret wherever a setting's key carries one. Authorization has its own form above.
+const SECRET_WORDS = 'token|secret|passw(?:or)?d|api[_-]?key|access[_-]?key|private[_-]?key|credential|cookie|signing[_-]?key|client[_-]?key';
+// An option that points at where a secret is kept or read is not itself given one: `--token-file`.
+const NOT_A_SECRET_SUFFIX = '(?![-_](?:file|path|name|id|type|url|uri|dir|directory|handler|helper|cmd|command|script|source|mode|algorithm|alg)(?![A-Za-z0-9_]))';
+// Values that name a setting rather than a secret, so `tokenizer: true` stays readable.
+const SETTING_VALUE = '(?!(?:true|false|none|null|yes|no)(?![A-Za-z0-9_]))';
+// `KEY=value`, `"password": "value"` and `--token=value`; then `--access-token value`. Each is guarded
+// by a look-behind, so a long run of name characters is attempted once rather than again from every
+// position inside it.
+const SECRET_ASSIGNMENT_RE = new RegExp(
+  `(?<![A-Za-z0-9_-])("?)((?:[A-Za-z0-9_-]*(?:${SECRET_WORDS})[A-Za-z0-9_-]*))\\1(\\s*[:=]\\s*)(["'\`]?)${SETTING_VALUE}(?!\\s)([^\\s"'\`&|;<>,)]{3,})`,
+  'gi',
+);
+const SECRET_OPTION_RE = new RegExp(
+  `(?<![A-Za-z0-9_-])(-{1,2}[A-Za-z0-9_-]*(?:${SECRET_WORDS})${NOT_A_SECRET_SUFFIX}[A-Za-z0-9_-]*)(\\s+)(["'\`]?)${SETTING_VALUE}(?!\\s)([^\\s"'\`&|;<>,)]{3,})`,
+  'gi',
+);
 
 /** Proactively masks email addresses so Feishu content audit (230028 EMAIL_ADDRESS) does not reject cards. */
 export function maskFeishuEmails(text: string): string {
   if (!text || !text.includes('@')) return text;
   return text.replace(EMAIL_RE, '[email]');
+}
+
+/** Masks credentials carried inside command text, where masking email addresses alone would send them on. */
+export function maskFeishuSecrets(text: string): string {
+  if (!text) return text;
+  let masked = text.replace(PRIVATE_KEY_RE, '[redacted private key]').replace(AUTH_SCHEME_RE, '$1$2[redacted]');
+  for (const [pattern, replacement] of TOKEN_FORMATS) masked = masked.replace(pattern, replacement);
+  return masked.replace(URL_PASSWORD_RE, '$1:[redacted]@')
+    .replace(SECRET_OPTION_RE, '$1$2$3[redacted]')
+    .replace(SECRET_ASSIGNMENT_RE, `$1$2$1$3$4${REDACTED}`);
 }
 
 function headerTemplateFor(level: FeishuCardLevel): FeishuHeaderTemplate {
@@ -129,16 +180,27 @@ interface FenceState {
   char: '`' | '~';
   len: number;
   header: string;
+  /** The fence sits inside a block quote and closes with it. */
+  quoted: boolean;
 }
 
+const BLOCK_QUOTE_LINE_RE = /^ {0,3}>/;
+// CommonMark: a fence opens with at most three spaces of indent, or inside a block quote after its
+// marker. Four spaces make it an indented code block instead, and a backtick fence carries no backtick after it.
+const FENCE_LINE_RE = /^( {0,3}> ?)? {0,3}(`{3,}|~{3,})(.*)$/;
+
 function nextFenceState(line: string, open: FenceState | null): FenceState | null {
-  const match = /^\s*(`{3,}|~{3,})(.*)$/.exec(line);
+  // A fence opened inside a block quote ends with that block, so any line outside the quote closes it.
+  if (open?.quoted && !BLOCK_QUOTE_LINE_RE.test(line)) open = null;
+  const match = FENCE_LINE_RE.exec(line);
   if (!match) return open;
-  const marker = match[1];
-  const rest = match[2].trim();
+  const quoted = Boolean(match[1]);
+  const marker = match[2];
+  const rest = match[3].trim();
   const char = marker[0] as '`' | '~';
   if (!open) {
-    return { char, len: marker.length, header: `${marker}${rest}` };
+    if (char === '`' && rest.includes('`')) return open;
+    return { char, len: marker.length, header: `${marker}${rest}`, quoted };
   }
   if (char === open.char && marker.length >= open.len && rest === '') {
     return null;
@@ -212,9 +274,11 @@ export function splitMarkdownSafe(text: string, maxChars: number): { head: strin
   }
 
   if (open) {
-    const closeFence = open.char.repeat(open.len);
-    const head = [...headLines, closeFence].join('\n');
-    const tail = [open.header, ...lines.slice(splitIndex)].join('\n');
+    // Close the fence in `head` and open it again in `tail`, each on its own side of the block quote.
+    const prefix = open.quoted ? '> ' : '';
+    const fence = open.char.repeat(open.len);
+    const head = [...headLines, `${prefix}${fence}`].join('\n');
+    const tail = [`${prefix}${open.header}`, ...lines.slice(splitIndex)].join('\n');
     return { head, tail };
   }
 
@@ -235,7 +299,7 @@ export function clipMarkdownSafe(text: string, maxChars: number, suffix = '\n…
   let clipped = runes.slice(0, budget).join('').trimEnd();
   let open: FenceState | null = null;
   for (const line of clipped.split('\n')) open = nextFenceState(line, open);
-  if (open) clipped += `\n${open.char.repeat(open.len)}`;
+  if (open) clipped += `\n${open.quoted ? '> ' : ''}${open.char.repeat(open.len)}`;
   return `${clipped}${suffix}`;
 }
 
@@ -259,23 +323,6 @@ function chunkMarkdownSafe(text: string, chunkChars: number, maxChunks: number):
     rest = tail.trim();
   }
   return { chunks, clipped: rest.length > 0 };
-}
-
-/** Normalizes legacy split `*_custom` companion fields into single unified questions. */
-export function normalizeFeishuQuestions(questions: readonly UserQuestion[]): UserQuestion[] {
-  const result: UserQuestion[] = [];
-  for (let i = 0; i < questions.length; i++) {
-    const q = questions[i];
-    const companion = questions[i + 1];
-    if (!q.schemaType && !q.customFieldId && q.options.length > 0 && companion?.id === `${q.id}_custom`
-      && companion.options.length === 0 && companion.freeText && companion.required === false) {
-      result.push({ ...q, freeText: true, customFieldId: companion.id });
-      i++;
-    } else {
-      result.push(q);
-    }
-  }
-  return result;
 }
 
 /** Counts every Card 2.0 component recursively (elements, columns, panels, forms). */
@@ -401,17 +448,22 @@ function boundedFallback(text: string, threadUrl?: string): string {
   return `${clipMarkdownSafe(masked, FALLBACK_MARKDOWN_MAX_CHARS, '')}\n\n…（已截断）${link}`;
 }
 
+/** One line of a tool call, with addresses and credentials masked before any clipping can cut a secret in half. */
+function maskToolText(value: string, max: number): string {
+  return clipRunes(maskFeishuSecrets(maskFeishuEmails(value)), max);
+}
+
 /** Redacts credential-looking fields and formats a concise summary of a tool call for approval cards. */
 export function redactToolParams(toolCall: Record<string, unknown> | undefined): string {
   if (!toolCall || typeof toolCall !== 'object') return '';
   const sanitize = (value: unknown, depth: number): unknown => {
     if (depth > 4) return '…';
-    if (typeof value === 'string') return maskFeishuEmails(clipRunes(value, 600));
+    if (typeof value === 'string') return maskToolText(value, 600);
     if (Array.isArray(value)) return value.slice(0, 10).map(item => sanitize(item, depth + 1));
     if (value && typeof value === 'object') {
       const out: Record<string, unknown> = {};
       for (const [k, v] of Object.entries(value as Record<string, unknown>).slice(0, 16)) {
-        out[k] = SENSITIVE_KEY_RE.test(k) ? '[redacted]' : sanitize(v, depth + 1);
+        out[k] = SENSITIVE_KEY_RE.test(k) ? REDACTED : sanitize(v, depth + 1);
       }
       return out;
     }
@@ -422,16 +474,16 @@ export function redactToolParams(toolCall: Record<string, unknown> | undefined):
     ? toolCall.rawInput as Record<string, unknown>
     : toolCall;
   if (typeof rawInput.command === 'string' && rawInput.command.trim()) {
-    return clipRunes(maskFeishuEmails(rawInput.command.trim()), 1_200);
+    return maskToolText(rawInput.command.trim(), 1_200);
   }
   if (typeof rawInput.cmd === 'string' && rawInput.cmd.trim()) {
-    return clipRunes(maskFeishuEmails(rawInput.cmd.trim()), 1_200);
+    return maskToolText(rawInput.cmd.trim(), 1_200);
   }
   if (typeof rawInput.path === 'string' && rawInput.path.trim()) {
-    return clipRunes(maskFeishuEmails(rawInput.path.trim()), 600);
+    return maskToolText(rawInput.path.trim(), 600);
   }
   if (typeof rawInput.file_path === 'string' && rawInput.file_path.trim()) {
-    return clipRunes(maskFeishuEmails(rawInput.file_path.trim()), 600);
+    return maskToolText(rawInput.file_path.trim(), 600);
   }
   const cleaned = sanitize(rawInput, 0);
   if (!cleaned || typeof cleaned !== 'object' || Object.keys(cleaned as Record<string, unknown>).length === 0) return '';
@@ -590,6 +642,24 @@ export function buildProgressCard(input: ProgressCardInput): RenderedFeishuCard 
   return finalizeCard(card, fallback, 0);
 }
 
+export interface ProgressSettledCardInput {
+  title: string;
+  /** Whether the answer reached the chat as a message of its own. */
+  answered: boolean;
+  threadUrl?: string;
+}
+
+/** Replaces a progress card that could not become the answer, so it stops saying the turn is still running. */
+export function buildProgressSettledCard(input: ProgressSettledCardInput): RenderedFeishuCard {
+  const title = `已结束 · ${clipCardTitle(input.title, '对话')}`;
+  const body = input.answered ? '这一轮已结束，回答见下方的消息。' : '这一轮已结束，但回答没能发到这里，请到 LoopX 查看。';
+  const elements: Array<Record<string, unknown>> = [mdElement(body)];
+  const url = safeUrl(input.threadUrl);
+  if (url) elements.push(openUrlButton('在 LoopX 中查看', url));
+  const card = makeCard(title, 'neutral', elements, { tag: '已结束', summary: `${title} · 回答见下方` });
+  return finalizeCard(card, `[LoopX] ${title}\n${body}`, 0);
+}
+
 export interface ApprovalCardInput {
   approvalId: string;
   threadId: string;
@@ -622,7 +692,8 @@ function approvalButtonStyle(kind: string, index: number): 'primary_filled' | 'd
 /** Builds the orange interactive approval card with 1-click buttons and text-reply fallback hints. */
 export function buildApprovalCard(input: ApprovalCardInput): RenderedFeishuCard {
   const title = `等你批准 · ${clipCardTitle(input.threadTitle, '会话')}`;
-  const actionTitle = clipRunes(oneLine(maskFeishuEmails(input.title || '待确认操作')), 140);
+  // A tool title can be the command itself, so it gets the same masking as the command summary.
+  const actionTitle = maskToolText(oneLine(input.title || '待确认操作'), 140);
   const summary = redactToolParams(input.toolCall);
   const elements: Array<Record<string, unknown>> = [
     mdElement(`**请求操作**：${actionTitle}`),
@@ -677,7 +748,7 @@ export interface ResolvedApprovalCardInput {
 /** Replaces a pending approval card with a settled non-interactive state (eliminating stale buttons). */
 export function buildResolvedApprovalCard(input: ResolvedApprovalCardInput): RenderedFeishuCard {
   const title = `审批已处理 · ${clipCardTitle(input.threadTitle, '会话')}`;
-  const actionTitle = clipRunes(oneLine(maskFeishuEmails(input.title || '待确认操作')), 140);
+  const actionTitle = maskToolText(oneLine(input.title || '待确认操作'), 140);
   const meta: Record<ResolvedApprovalCardInput['outcome'], { level: FeishuCardLevel; tag: string; text: string }> = {
     approved: { level: 'done', tag: '已批准', text: input.chosenLabel ? `已选择：${input.chosenLabel}` : '已批准继续执行' },
     denied: { level: 'neutral', tag: '已拒绝', text: input.chosenLabel ? `已选择：${input.chosenLabel}` : '已拒绝该操作' },
@@ -704,6 +775,8 @@ export interface InputCardInput {
   plan?: string;
   questions: readonly UserQuestion[];
   threadUrl?: string;
+  /** Why the last submission was rejected. The card stays answerable and says so where the answer was given. */
+  error?: string;
 }
 
 /**
@@ -712,11 +785,14 @@ export interface InputCardInput {
  */
 export function buildInputCard(input: InputCardInput): RenderedFeishuCard {
   const isPlan = input.kind === 'plan';
-  const normalized = normalizeFeishuQuestions(input.questions);
+  const normalized = mergeQuestionCompanions([...input.questions], true);
   const heading = isPlan ? '计划待确认' : '等你回答';
   const title = `${heading} · ${clipCardTitle(input.threadTitle, '会话')}`;
   const url = safeUrl(input.threadUrl);
   const elements: Array<Record<string, unknown>> = [];
+  if (input.error) {
+    elements.push(mdElement(`<font color='red'>**提交未成功**：${clipRunes(oneLine(maskFeishuEmails(input.error)), 200)}</font>\n请补全后重新提交。`));
+  }
 
   if (input.title && oneLine(input.title) !== oneLine(normalized[0]?.question ?? '')) {
     elements.push(mdElement(`**${clipRunes(oneLine(maskFeishuEmails(input.title)), 140)}**`));

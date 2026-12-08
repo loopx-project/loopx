@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { appendFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -11,11 +12,12 @@ import type { EventType } from '../src/events.js';
 import {
   FeishuChat,
   cardActionOf,
+  eventSchemaNamesQuote,
   extractImageKey,
   extractPostContent,
   inboundOf,
   parseSlashCommand,
-  recalledMessageIdOf,
+  quotedMessageIdOf,
   sentMessageId,
   type FeishuChatOptions,
 } from '../src/feishu-chat.js';
@@ -40,6 +42,24 @@ const flag = (call: Call, name: string) => {
   const idx = call.args.indexOf(name);
   return idx >= 0 ? call.args[idx + 1] : undefined;
 };
+// Every outbound message is one `lark-cli api` call whose request body travels on stdin.
+type Sent = { to: string; msgType: string; content: string; key: string };
+const MESSAGE_PATH_RE = /^\/open-apis\/im\/v1\/messages(?:\/(om_[\w-]+)\/reply)?$/;
+/** What a `lark-cli api` call sends, read from the request body the way the Feishu API receives it. */
+function sentOf(call: Call): Sent | null {
+  const path = call.args[4] ?? '';
+  if (call.args[2] !== 'api' || call.args[3] !== 'POST' || !MESSAGE_PATH_RE.test(path)) return null;
+  const body = JSON.parse(call.input) as { receive_id?: string; msg_type?: string; content?: string; uuid?: string };
+  return { to: MESSAGE_PATH_RE.exec(path)![1] ?? body.receive_id ?? '', msgType: body.msg_type ?? '', content: body.content ?? '', key: body.uuid ?? '' };
+}
+const to = (call: Call) => sentOf(call)?.to;
+const typeOf = (call: Call) => sentOf(call)?.msgType;
+const keyOf = (call: Call) => sentOf(call)?.key;
+/** The words of a rich-text message, in the shape `lark-cli im +messages-reply --markdown` sends. */
+function postText(content: string): string {
+  const post = JSON.parse(content) as { zh_cn: { content: Array<Array<{ text?: string }>> } };
+  return post.zh_cn.content.flat().map(element => element.text ?? '').join('\n');
+}
 const event = (id: string, content = 'hello', extra: Record<string, unknown> = {}) => ({
   message_id: id,
   chat_id: 'oc_private',
@@ -70,7 +90,7 @@ const createUrl = 'https://example.invalid/authorize?fixture=loopx-workbench';
 const loginUrl = 'https://example.invalid/authorize?fixture=login';
 
 function parseCard(call: Call): FeishuCardPayload {
-  return JSON.parse(call.input) as FeishuCardPayload;
+  return JSON.parse(sentOf(call)!.content) as FeishuCardPayload;
 }
 
 function parsePatchCard(call: Call): FeishuCardPayload {
@@ -99,14 +119,33 @@ function cardText(card: FeishuCardPayload): string {
   return out.join('\n');
 }
 
+/** The state word a card shows in its header, which is how a person tells what happened to it. */
+const tagOf = (card: FeishuCardPayload | undefined): string | undefined => card?.header?.text_tag_list?.[0]?.text.content;
+
 function replyText(call: Call): string {
-  if (flag(call, '--msg-type') === 'interactive') return cardText(parseCard(call));
-  return call.input;
+  const sent = sentOf(call)!;
+  if (sent.msgType === 'interactive') return cardText(parseCard(call));
+  if (sent.msgType === 'post') return postText(sent.content);
+  return (JSON.parse(sent.content) as { text: string }).text;
 }
 
 function botMessageIdFor(call: Call): string {
-  const key = flag(call, '--idempotency-key') ?? '';
-  return `om_${createHash('sha1').update(key).digest('hex').slice(0, 20)}`;
+  return `om_${createHash('sha1').update(keyOf(call) ?? '').digest('hex').slice(0, 20)}`;
+}
+
+/** The Feishu messages the daemon still holds as waiting for a turn of their own. */
+const waitingMessages = (chat: FeishuChat): string[] => {
+  const inner = chat as unknown as { awaiting: Map<string, Array<{ id: string }>>; queuedByMessage: Map<string, unknown> };
+  return [...[...inner.awaiting.values()].flat().map(m => m.id), ...inner.queuedByMessage.keys()].sort();
+};
+
+/** Stands in for a part that fails, the way a closed store would; returns what puts the part back. */
+function stub(target: object, name: string, replacement: unknown): () => void {
+  const holder = target as Record<string, unknown>;
+  const own = Object.prototype.hasOwnProperty.call(holder, name);
+  const original = holder[name];
+  holder[name] = replacement;
+  return () => { if (own) holder[name] = original; else delete holder[name]; };
 }
 
 async function setup(config: Record<string, unknown> = {}, options: FeishuChatOptions = {}) {
@@ -139,16 +178,24 @@ async function setup(config: Record<string, unknown> = {}, options: FeishuChatOp
     },
   });
   const calls = (): Call[] => readFileSync(log, 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line));
-  const replies = () => calls().filter(call => call.args[3] === '+messages-reply');
+  const replies = () => calls().filter(call => sentOf(call) !== null);
   const patches = () => calls().filter(call => call.args[2] === 'api' && call.args[3] === 'PATCH');
   const cardUpdates = () => calls().filter(call => call.args[2] === 'api' && call.args[3] === 'POST' && call.args[4] === '/open-apis/interactive/v1/card/update');
+  const lookups = () => calls().filter(call => call.args[2] === 'api' && call.args[3] === 'GET');
+  /** Every version of one card the daemon delivered, in order, whichever API path carried it. */
+  const cardVersions = (messageId: string): FeishuCardPayload[] => calls().flatMap(call => {
+    if (call.args[2] !== 'api' || call.args[3] === 'GET') return [];
+    if (call.args[3] === 'PATCH' && call.args[4] === `/open-apis/im/v1/messages/${messageId}`) return [parsePatchCard(call)];
+    if (call.args[3] === 'POST' && call.args[4] === '/open-apis/interactive/v1/card/update') return [parseUpdateCard(call)];
+    return [];
+  });
   const settings = (extra: Record<string, unknown> = {}) => chat.putSettings({ enabled: true, agent: 'claude', cwd: dir, owner: 'ou_owner', ...extra });
   const deliver = (...events: unknown[]) => appendFileSync(script, events.map(row => typeof row === 'string' ? row : JSON.stringify(row)).join('\n') + '\n');
   const changeConfig = (extra: Record<string, unknown>) => writeFileSync(configFile, JSON.stringify({ ...JSON.parse(readFileSync(configFile, 'utf8')), ...extra }));
   const emitted = (threadId: string, type: EventType, data: Record<string, unknown> = {}, turnId = 'fixture-turn') => (manager as any).emitThreadEvent(threadId, turnId, type, data);
   const sent = async (count: number) => wait(async () => (await chat.status()).records.filter(row => row.direction === 'out' && row.result === 'sent').length >= count, `${count} sent replies`);
   return {
-    dir, store, manager, chat, calls, replies, patches, cardUpdates, settings, deliver, changeConfig, emitted, sent,
+    dir, store, manager, chat, calls, replies, patches, cardUpdates, cardVersions, lookups, settings, deliver, changeConfig, emitted, sent,
     async close() {
       chat.dispose();
       await manager.shutdown();
@@ -159,7 +206,7 @@ async function setup(config: Record<string, unknown> = {}, options: FeishuChatOp
   };
 }
 
-test('inboundOf parses text, post rich text, image, recall, cardAction, and slash commands cleanly', () => {
+test('inboundOf parses text, post rich text, image and cardAction cleanly; quote lookups read either envelope', () => {
   const text = '  原样\n第二行\t\n';
   assert.deepEqual(inboundOf(event('om_flat', text, { reply_to: 'om_reply' })), {
     messageId: 'om_flat', chatId: 'oc_private', text, sender: 'ou_owner', parent: 'om_reply',
@@ -176,6 +223,8 @@ test('inboundOf parses text, post rich text, image, recall, cardAction, and slas
   assert.deepEqual(inboundOf(raw), { messageId: 'om_raw', chatId: 'oc_private', text, sender: 'ou_owner', parent: 'om_parent' });
   assert.equal(inboundOf(event('om_json', '{"text":"literal JSON from the user"}'))?.text, '{"text":"literal JSON from the user"}');
   assert.equal(inboundOf(event('om_rooted', 'x', { root_id: 'om_root' }))?.parent, 'om_root');
+  // A line without a quote field names no parent: routing must not invent one.
+  assert.equal(inboundOf(event('om_plain', 'x'))?.parent, null);
 
   // Post rich text (raw JSON + pre-rendered) and image messages.
   const rawPost = JSON.stringify({
@@ -187,6 +236,7 @@ test('inboundOf parses text, post rich text, image, recall, cardAction, and slas
   const postInbound = inboundOf(event('om_post', rawPost, { message_type: 'post' }));
   assert.equal(postInbound?.text, '排查截图\n请看这张图');
   assert.deepEqual(postInbound?.images, ['img_v3_post1']);
+  assert.equal(postInbound?.partialUnsupported, undefined);
 
   assert.deepEqual(extractPostContent('看看这里\n![shot](img_v3_md1)\n谢谢'), {
     text: '看看这里\n\n谢谢',
@@ -204,10 +254,19 @@ test('inboundOf parses text, post rich text, image, recall, cardAction, and slas
   const audioInbound = inboundOf(event('om_audio', '{"file_key":"file_1"}', { message_type: 'audio' }));
   assert.equal(audioInbound?.unsupportedType, 'audio');
 
+  // The rendered text lark-cli 1.0.65 emits: an image without its key, and attachments inside rich text.
+  assert.equal(inboundOf(event('om_img_nokey', '[Image]', { message_type: 'image' }))?.unsupportedType, 'image');
+  const mediaPost = inboundOf(event('om_post_media', '看这个录屏\n[Media: file_v3_demo]', { message_type: 'post' }));
+  assert.equal(mediaPost?.unsupportedType, undefined);
+  assert.equal(mediaPost?.text, '看这个录屏\n[Media: file_v3_demo]');
+  assert.equal(mediaPost?.partialUnsupported, '视频或文件');
+  assert.equal(inboundOf(event('om_post_file', '<file key="file_v3_a" name="a.zip"/>', { message_type: 'post' }))?.partialUnsupported, '视频或文件');
+  for (const rendered of ['[Media]', '[File]', '[Video]', '<video key="file_v3_v"/>', '<audio key="file_v3_a"/>']) {
+    assert.equal(extractPostContent(rendered).hasUnsupportedMedia, true, rendered);
+  }
+
   assert.deepEqual(parseSlashCommand('／NEW  第一行\n  第二行'), { cmd: '/new', rest: '第一行\n  第二行' });
   assert.equal(parseSlashCommand('普通消息'), null);
-  assert.equal(recalledMessageIdOf({ type: 'im.message.recalled_v1', message_id: 'om_rec1' }), 'om_rec1');
-  assert.equal(recalledMessageIdOf({ header: { event_type: 'im.message.recalled_v1' }, event: { message_id: 'om_rec2' } }), 'om_rec2');
 
   const act = cardActionOf(cardAction('om_card1', { a: 'approval', id: 'ap1', opt: 'allow' }));
   assert.equal(act?.operatorId, 'ou_owner');
@@ -223,9 +282,31 @@ test('inboundOf parses text, post rich text, image, recall, cardAction, and slas
   }
 });
 
+test('the quote probe and lookup read what lark-cli prints, and fail closed', () => {
+  const schema = (extra: Record<string, unknown>) => JSON.stringify({ key: 'im.message.receive_v1', resolved_output_schema: { type: 'object', properties: { message_id: { type: 'string' }, ...extra } }, jq_root_path: '.' });
+  // 1.0.65 prints no quote field; 1.0.69 adds reply_to and root_id.
+  assert.equal(eventSchemaNamesQuote(schema({})), false);
+  assert.equal(eventSchemaNamesQuote(schema({ reply_to: { type: 'string' } })), true);
+  assert.equal(eventSchemaNamesQuote(schema({ root_id: { type: 'string' } })), true);
+  // Text output or an error: unknown, so messages are looked up rather than trusted.
+  assert.equal(eventSchemaNamesQuote('Key:         im.message.receive_v1\n\nOutput Schema:\n{\n  "type": "object"'), false);
+  assert.equal(eventSchemaNamesQuote('not json'), false);
+
+  const item = (extra: Record<string, unknown>) => JSON.stringify({ ok: true, identity: 'bot', data: { items: [{ message_id: 'om_mine', msg_type: 'text', body: { content: '{"text":"hi"}' }, ...extra }] } });
+  assert.equal(quotedMessageIdOf(item({ parent_id: 'om_quoted' })), 'om_quoted');
+  assert.equal(quotedMessageIdOf(item({ reply_to: 'om_quoted' })), 'om_quoted');
+  // The raw HTTP body, without the CLI envelope, reads the same.
+  assert.equal(quotedMessageIdOf(JSON.stringify({ code: 0, msg: 'success', data: { items: [{ message_id: 'om_mine', parent_id: 'om_quoted' }] } })), 'om_quoted');
+  for (const output of [item({}), 'not json', '', JSON.stringify({ ok: true, data: { items: [{ message_id: 'om_mine', parent_id: 'not-a-message' }] } })]) {
+    assert.equal(quotedMessageIdOf(output), null, output);
+  }
+});
+
 test('sentMessageId accepts supported envelopes and rejects invalid or over-deep values', () => {
   assert.equal(sentMessageId('{"message_id":"om_direct"}'), 'om_direct');
   assert.equal(sentMessageId('{"data":{"result":{"message_id":"om_nested"}}}'), 'om_nested');
+  // The envelope `lark-cli api` prints around an OpenAPI answer.
+  assert.equal(sentMessageId(JSON.stringify({ ok: true, identity: 'bot', data: { message_id: 'om_envelope', chat_id: 'oc_1' } })), 'om_envelope');
   for (const value of [
     'broken', 'null', '[]', '{"data":{"message_id":"not-a-message"}}',
     '{"data":{"id":"om_other"}}', '{"a":{"b":{"c":{"d":{"e":{"message_id":"om_deep"}}}}}}',
@@ -248,10 +329,10 @@ test('continuous conversation routes direct messages to active thread, preserves
     assert.equal(h.store.listEventsOfType(thread1.id, 'turn.started')[0].data.text, normalized);
 
     const first = h.replies()[0];
-    assert.equal(flag(first, '--message-id'), 'om_first');
-    assert.equal(flag(first, '--msg-type'), 'interactive');
+    assert.equal(to(first), 'om_first');
+    assert.equal(typeOf(first), 'interactive');
     assert.equal(flag(first, '--as'), 'bot');
-    assert.match(flag(first, '--idempotency-key')!, /^[a-f0-9]{40}$/);
+    assert.match(keyOf(first)!, /^[a-f0-9]{40}$/);
     assert.equal(parseCard(first).header?.template, 'green');
     assert.ok(replyText(first).includes(`echo:${normalized}`));
     assert.ok(!replyText(first).includes('thinking'));
@@ -306,6 +387,16 @@ test('continuous conversation routes direct messages to active thread, preserves
 
     assert.ok(h.calls().every(call => call.args[0] === '--profile' && call.args[1] === 'loopx-workbench' && call.credentials.length === 0));
     assert.ok(h.calls().some(call => call.args.slice(2, 5).join(' ') === 'im reactions create'));
+    // Event lines that name the quoted message are trusted as they are: the CLI is asked once, no message is looked up.
+    assert.equal(h.calls().filter(call => call.args.slice(2).join(' ') === 'event schema im.message.receive_v1 --json').length, 1);
+    assert.equal(h.lookups().length, 0);
+    // Every reply goes through `api`, with its body on stdin: the channel lark-cli 1.0.65 reads.
+    for (const reply of h.replies()) {
+      assert.equal(reply.args.slice(2, 3).join(' '), 'api');
+      assert.equal(flag(reply, '--data'), '-');
+      assert.equal(flag(reply, '--as'), 'bot');
+      assert.ok(reply.input.length > 0);
+    }
   } finally {
     await h.close();
   }
@@ -370,21 +461,21 @@ test('slash commands (/new, /list, /use, /status, /help, /stop) control sessions
     await wait(() => h.manager.threadView(threadB.id).status === 'running', 'slow turn running');
     h.deliver(event('om_stop', '/stop'));
     await wait(() => h.manager.threadView(threadB.id).status !== 'running', 'slow turn cancelled');
-    await wait(() => h.replies().some(r => flag(r, '--message-id') === 'om_stop'), 'stop command reply');
-    const stopReply = h.replies().find(r => flag(r, '--message-id') === 'om_stop')!;
+    await wait(() => h.replies().some(r => to(r) === 'om_stop'), 'stop command reply');
+    const stopReply = h.replies().find(r => to(r) === 'om_stop')!;
     assert.match(replyText(stopReply), /已停止/);
 
     // Agent-native slash command like /compact still passes through to the agent.
     h.deliver(event('om_compact', '/compact'));
-    await wait(() => h.replies().some(r => flag(r, '--message-id') === 'om_compact'), 'compact reply');
-    const compactReply = h.replies().find(r => flag(r, '--message-id') === 'om_compact')!;
+    await wait(() => h.replies().some(r => to(r) === 'om_compact'), 'compact reply');
+    const compactReply = h.replies().find(r => to(r) === 'om_compact')!;
     assert.match(replyText(compactReply), /上下文压缩完成/);
 
     // Archiving the active thread automatically clears binding so next direct message opens a new thread.
     await h.manager.updateThread(threadB.id, { archived: true });
     assert.equal(h.chat.getActiveThreadId(), null);
     h.deliver(event('om_after_archive', '归档后自动开新会话'));
-    await wait(() => h.replies().some(r => flag(r, '--message-id') === 'om_after_archive'), 'reply after archive');
+    await wait(() => h.replies().some(r => to(r) === 'om_after_archive'), 'reply after archive');
     assert.equal(h.store.listThreads().length, 2); // threadA + new threadC (threadB is archived)
     assert.notEqual(h.chat.getActiveThreadId(), threadA.id);
     assert.notEqual(h.chat.getActiveThreadId(), threadB.id);
@@ -398,11 +489,11 @@ test('progress card patch failure falls back to posting final answer card withou
   try {
     h.settings();
     h.deliver(event('om_patch_fail', 'slow task'));
-    await wait(() => h.replies().some(r => flag(r, '--message-id') === 'om_patch_fail'), 'initial progress card');
+    await wait(() => h.replies().some(r => to(r) === 'om_patch_fail'), 'initial progress card');
     const thread = h.store.listThreads()[0];
     await h.manager.cancelTurn(thread.id);
-    await wait(() => h.replies().filter(r => flag(r, '--message-id') === 'om_patch_fail').length >= 2, 'fallback final reply');
-    const finalCall = h.replies().filter(r => flag(r, '--message-id') === 'om_patch_fail').at(-1)!;
+    await wait(() => h.replies().filter(r => to(r) === 'om_patch_fail').length >= 2, 'fallback final reply');
+    const finalCall = h.replies().filter(r => to(r) === 'om_patch_fail').at(-1)!;
     assert.equal(parseCard(finalCall).header?.template, 'grey');
     assert.match(replyText(finalCall), /已停止/);
   } finally {
@@ -431,17 +522,17 @@ test('card callback token failure falls back to PATCH message and numbered text 
     // Question answered by quoting numbered option "2".
     h.deliver(event('om_q_num', 'plan-question'));
     await h.sent(3);
-    const qReply = h.replies().find(r => flag(r, '--message-id') === 'om_q_num')!;
+    const qReply = h.replies().find(r => to(r) === 'om_q_num')!;
     const qMsgId = botMessageIdFor(qReply);
     h.deliver(event('om_q_num_ans', '2', { reply_to: qMsgId }));
     await h.sent(4);
-    const finalQ = h.replies().filter(r => flag(r, '--message-id') === 'om_q_num').at(-1)!;
+    const finalQ = h.replies().filter(r => to(r) === 'om_q_num').at(-1)!;
     assert.ok(replyText(finalQ).includes('先做桌面'));
 
     // deliverRecoveredAnswer sends a semantic Card 2.0 reply.
     await h.chat.deliverRecoveredAnswer(thread.id, 'om_q_num', 'recover:1', '已恢复回答 contact@example.com');
     const rec = h.replies().at(-1)!;
-    assert.equal(flag(rec, '--msg-type'), 'interactive');
+    assert.equal(typeOf(rec), 'interactive');
     assert.ok(replyText(rec).includes('已恢复回答 [email]'));
   } finally {
     await h.close();
@@ -454,8 +545,8 @@ test('live progress card throttles in-place updates for slow turns and finalizes
     h.settings();
     // 1. Slow turn triggers blue progress card -> throttled PATCH updates -> final green answer card on SAME message_id.
     h.deliver(event('om_long_run', 'slow build'));
-    await wait(() => h.replies().some(r => flag(r, '--message-id') === 'om_long_run'), 'initial progress card');
-    const progressCall = h.replies().find(r => flag(r, '--message-id') === 'om_long_run')!;
+    await wait(() => h.replies().some(r => to(r) === 'om_long_run'), 'initial progress card');
+    const progressCall = h.replies().find(r => to(r) === 'om_long_run')!;
     const progressCard = parseCard(progressCall);
     assert.equal(progressCard.header?.template, 'blue');
     assert.match(progressCard.header?.title.content ?? '', /^正在处理 · /);
@@ -482,12 +573,12 @@ test('live progress card throttles in-place updates for slow turns and finalizes
     assert.ok(!cardText(progressPatch).includes('SECRET_REASONING_TEXT'));
     assert.ok(!cardText(progressPatch).includes('SECRET_TOOL_OUTPUT'));
     // Still only ONE reply message sent for om_long_run (no duplicate chat spam).
-    assert.equal(h.replies().filter(r => flag(r, '--message-id') === 'om_long_run').length, 1);
+    assert.equal(h.replies().filter(r => to(r) === 'om_long_run').length, 1);
 
     // Finish turn: same progressMsgId is updated in place into the final card (cancelled when stopped).
     await h.manager.cancelTurn(thread.id);
     await wait(() => h.patches().some(p => p.args[4] === `/open-apis/im/v1/messages/${progressMsgId}` && parsePatchCard(p).header?.template === 'grey'), 'in-place finalization');
-    assert.equal(h.replies().filter(r => flag(r, '--message-id') === 'om_long_run').length, 1);
+    assert.equal(h.replies().filter(r => to(r) === 'om_long_run').length, 1);
   } finally {
     await h.close();
   }
@@ -538,21 +629,21 @@ test('approval card supports 1-click callback (with non-owner rejection and doub
     assert.equal(updatedCard.header?.text_tag_list?.[0].text.content, '已批准');
     assert.ok(!JSON.stringify(updatedCard).includes('"type":"callback"'));
     const finalReply = h.replies().find(
-      r => flag(r, '--idempotency-key') !== flag(apprReply, '--idempotency-key') && flag(r, '--message-id') === 'om_appr_cb',
+      r => keyOf(r) !== keyOf(apprReply) && to(r) === 'om_appr_cb',
     )!;
     assert.ok(replyText(finalReply).includes('approved:allow'));
 
     // Text fallback: quote an approval card with `/deny` (works even without card callbacks).
     h.deliver(event('om_appr_txt', 'approve lockfile'));
     await h.sent(3);
-    const apprReply2 = h.replies().find(r => flag(r, '--message-id') === 'om_appr_txt')!;
+    const apprReply2 = h.replies().find(r => to(r) === 'om_appr_txt')!;
     const cardMsgId2 = botMessageIdFor(apprReply2);
     h.deliver(event('om_deny_txt', '/deny', { reply_to: cardMsgId2 }));
     await h.sent(4);
     await wait(() => h.patches().some(p => p.args[4] === `/open-apis/im/v1/messages/${cardMsgId2}`), 'approval card patched after text deny');
     const settledDeny = parsePatchCard(h.patches().find(p => p.args[4] === `/open-apis/im/v1/messages/${cardMsgId2}`)!);
     assert.equal(settledDeny.header?.text_tag_list?.[0].text.content, '已拒绝');
-    const finalReply2 = h.replies().filter(r => flag(r, '--message-id') === 'om_appr_txt').at(-1)!;
+    const finalReply2 = h.replies().filter(r => to(r) === 'om_appr_txt').at(-1)!;
     assert.ok(replyText(finalReply2).includes('approved:reject'));
   } finally {
     await h.close();
@@ -570,13 +661,13 @@ test('question cards support companion custom-field single-card model via 1-clic
     const qCard1 = parseCard(qReply1);
     assert.equal(qCard1.header?.template, 'orange');
     assert.ok(cardText(qCard1).includes('优先支持哪一端'));
-    assert.ok(qReply1.input.includes('"cf":"question_0_custom"'));
+    assert.ok(sentOf(qReply1)!.content.includes('"cf":"question_0_custom"'));
     const qMsgId1 = botMessageIdFor(qReply1);
 
     h.deliver(event('om_q_custom_ans', '先做飞书端', { reply_to: qMsgId1 }));
     await h.sent(2);
     await wait(() => h.patches().some(p => p.args[4] === `/open-apis/im/v1/messages/${qMsgId1}`), 'question card settled');
-    const finalQ1 = h.replies().filter(r => flag(r, '--message-id') === 'om_q_custom').at(-1)!;
+    const finalQ1 = h.replies().filter(r => to(r) === 'om_q_custom').at(-1)!;
     assert.ok(replyText(finalQ1).includes('question_0_custom'));
     assert.ok(replyText(finalQ1).includes('先做飞书端'));
 
@@ -585,18 +676,18 @@ test('question cards support companion custom-field single-card model via 1-clic
     await h.sent(3);
     const thread = h.store.listThreads()[0];
     const inputEv2 = h.store.listEventsOfType(thread.id, 'input.request').at(-1)!;
-    const qReply2 = h.replies().find(r => flag(r, '--message-id') === 'om_q_btn')!;
+    const qReply2 = h.replies().find(r => to(r) === 'om_q_btn')!;
     const qMsgId2 = botMessageIdFor(qReply2);
     h.deliver(cardAction(qMsgId2, { a: 'input_opt', id: String(inputEv2.data.inputId), q: 'question_0', v: '先做桌面' }));
     await h.sent(4);
-    const finalQ2 = h.replies().filter(r => flag(r, '--message-id') === 'om_q_btn').at(-1)!;
+    const finalQ2 = h.replies().filter(r => to(r) === 'om_q_btn').at(-1)!;
     assert.ok(replyText(finalQ2).includes('先做桌面'));
 
     // 3. Multi-question card answered via Card 2.0 form submission (mixing enum + companion custom field).
     h.deliver(event('om_q_form', 'form-steps'));
     await h.sent(5);
     const inputEv3 = h.store.listEventsOfType(thread.id, 'input.request').at(-1)!;
-    const qReply3 = h.replies().find(r => flag(r, '--message-id') === 'om_q_form')!;
+    const qReply3 = h.replies().find(r => to(r) === 'om_q_form')!;
     const qMsgId3 = botMessageIdFor(qReply3);
     h.deliver(cardAction(
       qMsgId3,
@@ -604,7 +695,7 @@ test('question cards support companion custom-field single-card model via 1-clic
       { form_value: JSON.stringify({ q_0: '桌面和手机', c_1: '录屏即可' }) },
     ));
     await h.sent(6);
-    const finalQ3 = h.replies().filter(r => flag(r, '--message-id') === 'om_q_form').at(-1)!;
+    const finalQ3 = h.replies().filter(r => to(r) === 'om_q_form').at(-1)!;
     assert.ok(replyText(finalQ3).includes('桌面和手机'));
     assert.ok(replyText(finalQ3).includes('录屏即可'));
   } finally {
@@ -633,7 +724,7 @@ test('resolving an approval or question on the web automatically closes the Feis
     // Late quote reply to the already-closed card receives a clear notice instead of starting a turn with "1".
     h.deliver(event('om_late_quote', '1', { reply_to: apprMsgId }));
     await h.sent(3);
-    const lateReply = h.replies().find(r => flag(r, '--message-id') === 'om_late_quote')!;
+    const lateReply = h.replies().find(r => to(r) === 'om_late_quote')!;
     assert.match(replyText(lateReply), /已处理|网页端/);
     assert.equal(h.store.listEventsOfType(thread.id, 'turn.started').length, 1);
 
@@ -641,7 +732,7 @@ test('resolving an approval or question on the web automatically closes the Feis
     h.deliver(event('om_web_q', 'plan-question'));
     await h.sent(4);
     const input = h.store.listEventsOfType(thread.id, 'input.request')[0];
-    const qMsgId = botMessageIdFor(h.replies().find(r => flag(r, '--message-id') === 'om_web_q')!);
+    const qMsgId = botMessageIdFor(h.replies().find(r => to(r) === 'om_web_q')!);
     assert.equal(h.manager.inputs.answer(String(input.data.inputId), { answers: { question_0: ['桌面和手机'] } }, true), true);
     await wait(() => h.patches().some(p => p.args[4] === `/open-apis/im/v1/messages/${qMsgId}`), 'web question sync patch');
     const webSettledQ = parsePatchCard(h.patches().find(p => p.args[4] === `/open-apis/im/v1/messages/${qMsgId}`)!);
@@ -660,10 +751,14 @@ test('interactive card rejection automatically falls back to masked Markdown; 23
     await h.sent(1);
     const allReplies = h.replies();
     assert.equal(allReplies.length, 2);
-    assert.equal(flag(allReplies[0], '--msg-type'), 'interactive');
-    assert.equal(flag(allReplies[1], '--markdown'), '-');
-    assert.ok(allReplies[1].input.includes('echo:contact [email]'));
+    assert.equal(typeOf(allReplies[0]), 'interactive');
+    // The fallback is a rich-text message built by the daemon, not a `-` left for a typed flag to read.
+    assert.equal(typeOf(allReplies[1]), 'post');
+    assert.equal(flag(allReplies[1], '--data'), '-');
+    assert.equal(to(allReplies[1]), 'om_fb');
+    assert.ok(replyText(allReplies[1]).includes('echo:contact [email]'));
     assert.ok(!allReplies[1].input.includes('ops@example.com'));
+    assert.match(keyOf(allReplies[1])!, /^[a-f0-9]{40}$/);
   } finally {
     await h.close();
   }
@@ -675,9 +770,9 @@ test('interactive card rejection automatically falls back to masked Markdown; 23
     s.deliver(event('om_230028', 'check secret'));
     await s.sent(1);
     const last = s.replies().at(-1)!;
-    assert.equal(flag(last, '--msg-type'), 'interactive');
+    assert.equal(typeOf(last), 'interactive');
     assert.match(replyText(last), /受限提示/);
-    assert.ok(last.input.includes('https://example.invalid/#/thread/'));
+    assert.ok(sentOf(last)!.content.includes('https://example.invalid/#/thread/'));
   } finally {
     await s.close();
   }
@@ -707,7 +802,7 @@ test('rich-text post and image inbound messages download images and preserve str
       .map(e => String(e.data.text ?? ''))
       .join('');
     assert.ok(imgTurnDeltas.includes('images:1:image/png;'));
-    const imgReply = h.replies().find(r => flag(r, '--message-id') === 'om_img_1')!;
+    const imgReply = h.replies().find(r => to(r) === 'om_img_1')!;
     assert.equal(parseCard(imgReply).header?.template, 'green');
 
     // Rich-text post carrying both text and an embedded image key.
@@ -726,7 +821,7 @@ test('rich-text post and image inbound messages download images and preserve str
       .map(e => String(e.data.text ?? ''))
       .join('');
     assert.ok(postTurnDeltas.includes('images:1:image/png;'));
-    const postReply = h.replies().find(r => flag(r, '--message-id') === 'om_post_img')!;
+    const postReply = h.replies().find(r => to(r) === 'om_post_img')!;
     assert.ok(replyText(postReply).includes('报错说明'));
     assert.ok(replyText(postReply).includes('见下方截图'));
   } finally {
@@ -734,27 +829,434 @@ test('rich-text post and image inbound messages download images and preserve str
   }
 });
 
-test('recalled message cancels a queued turn before it starts', async () => {
+test('CLIs whose receive lines omit the quoted message get it with one lookup before anything routes on it', async () => {
+  // lark-cli 1.0.65 prints no reply_to on im.message.receive_v1, so nothing quoted could be told apart from a direct message.
+  const h = await setup({ legacyEventSchema: true });
+  try {
+    h.settings();
+    h.deliver(event('om_t1', 'first topic'));
+    await h.sent(1);
+    const thread1 = h.store.listThreads()[0];
+    const answer1 = botMessageIdFor(h.replies()[0]);
+
+    h.deliver(event('om_new', '/new'));
+    await h.sent(2);
+    h.deliver(event('om_t2', 'second topic'));
+    await h.sent(3);
+    const thread2 = h.store.listThreads().find(t => t.id !== thread1.id)!;
+    assert.equal(h.chat.getActiveThreadId(), thread2.id);
+    // Every message was asked about once, as the bot, with nothing on stdin; none of these quotes anything.
+    assert.deepEqual(h.lookups().map(call => call.args[4]), [
+      '/open-apis/im/v1/messages/om_t1', '/open-apis/im/v1/messages/om_new', '/open-apis/im/v1/messages/om_t2',
+    ]);
+    assert.equal(flag(h.lookups()[0], '--as'), 'bot');
+    assert.equal(flag(h.lookups()[0], '--data'), undefined);
+
+    // The event line still carries no parent: the API says this message quotes the first thread's answer.
+    h.changeConfig({ messageParents: { om_back: answer1 } });
+    h.deliver(event('om_back', 'back to topic one'));
+    await h.sent(4);
+    assert.equal(h.chat.getActiveThreadId(), thread1.id);
+    assert.equal(h.store.listEventsOfType(thread1.id, 'turn.started').at(-1)?.data.text, 'back to topic one');
+    assert.equal(h.store.listEventsOfType(thread2.id, 'turn.started').length, 1);
+    assert.equal(h.lookups().at(-1)?.args[4], '/open-apis/im/v1/messages/om_back');
+
+    // An approval card is quoted the same way: `/deny` reaches the approval it names.
+    h.deliver(event('om_appr', 'approve install'));
+    await h.sent(5);
+    const card = h.replies().find(r => to(r) === 'om_appr')!;
+    assert.equal(parseCard(card).header?.template, 'orange');
+    h.changeConfig({ messageParents: { om_deny: botMessageIdFor(card) } });
+    h.deliver(event('om_deny', '/deny'));
+    await wait(() => h.cardVersions(botMessageIdFor(card)).some(version => tagOf(version) === '已拒绝'), 'approval card settled by the quoted command');
+    assert.equal(h.manager.listPendingApprovals().length, 0);
+    await h.sent(6);
+    assert.ok(replyText(h.replies().filter(r => to(r) === 'om_appr').at(-1)!).includes('approved:reject'));
+  } finally {
+    await h.close();
+  }
+});
+
+for (const mode of ['lookupFail', 'lookupTimeout', 'lookupGarbage']) {
+  test(`a quote lookup that fails (${mode}) lets the message go to the active thread, without a failure on record`, async () => {
+    const h = await setup({ legacyEventSchema: true, [mode]: true }, { lookupTimeoutMs: 200 });
+    try {
+      h.settings();
+      h.deliver(event('om_seed', 'first topic'));
+      await h.sent(1);
+      const thread = h.store.listThreads()[0];
+      const answer = botMessageIdFor(h.replies()[0]);
+      h.deliver(event('om_new', '/new'));
+      await h.sent(2);
+      h.deliver(event('om_other', 'other topic'));
+      await h.sent(3);
+      const other = h.store.listThreads().find(t => t.id !== thread.id)!;
+
+      // The API would name the first thread's answer, if the lookup could answer.
+      h.changeConfig({ messageParents: { om_quote: answer } });
+      h.deliver(event('om_quote', 'goes to the active thread'));
+      await h.sent(4);
+      assert.equal(h.store.listEventsOfType(other.id, 'turn.started').at(-1)?.data.text, 'goes to the active thread');
+      assert.equal(h.store.listEventsOfType(thread.id, 'turn.started').length, 1);
+      assert.equal(h.lookups().length, 4);
+      const records = (await h.chat.status()).records;
+      assert.equal(records.filter(row => row.result === 'failed').length, 0);
+      assert.ok(records.some(row => row.key === 'om_quote' && row.result === 'received'));
+      assert.ok(records.every(row => !/230002|message not found/.test(row.reason ?? '')), 'CLI diagnostics stay out of records');
+
+      // What followed is still handled, in order.
+      h.deliver(event('om_after', 'still works'));
+      await h.sent(5);
+      assert.ok(replyText(h.replies().at(-1)!).includes('echo:still works'));
+    } finally {
+      await h.close();
+    }
+  });
+}
+
+test('a form submitted with a required question left empty is told so on its own card and stays answerable', async () => {
+  const h = await setup();
+  try {
+    h.settings();
+    h.deliver(event('om_form', 'slow task'));
+    await wait(() => h.store.listThreads().length === 1 && h.manager.activeTurnId(h.store.listThreads()[0].id) !== null, 'slow turn running');
+    const thread = h.store.listThreads()[0];
+    const turnId = h.manager.activeTurnId(thread.id)!;
+    const pending = h.manager.inputs.request(thread.id, turnId, {
+      title: '部署前确认',
+      kind: 'question',
+      questions: [
+        { id: 'env', question: '部署到哪个环境？', options: [], freeText: true, required: true },
+        { id: 'notify', question: '是否通知？', options: [{ value: 'yes', label: '通知' }, { value: 'no', label: '不通知' }], required: false },
+      ],
+    });
+    await wait(() => h.replies().some(reply => to(reply) === 'om_form' && parseCard(reply).header?.template === 'orange'), 'question card');
+    const card = h.replies().find(reply => to(reply) === 'om_form' && parseCard(reply).header?.template === 'orange')!;
+    const cardMsgId = botMessageIdFor(card);
+    const inputId = h.manager.inputs.listPending()[0].inputId;
+    const submit = (token: string, formValue: Record<string, unknown>) => cardAction(cardMsgId, { a: 'input_form', id: inputId }, { token, form_value: JSON.stringify(formValue) });
+    const rejections = () => h.cardVersions(cardMsgId).filter(version => cardText(version).includes('提交未成功'));
+
+    // Nothing filled in: the card says why, and keeps its form.
+    h.deliver(submit('tok_0', {}));
+    await wait(() => rejections().length >= 1, 'rejection shown on the card');
+    const rejected = rejections()[0];
+    assert.match(cardText(rejected), /请回答所有问题/);
+    assert.ok(JSON.stringify(rejected).includes('"tag":"form"'));
+    assert.equal(h.manager.inputs.listPending().length, 1);
+    assert.equal(h.manager.activeTurnId(thread.id), turnId);
+
+    // The optional question alone is not an answer either, and sending the same thing again is not
+    // swallowed as a repeated click: each one is answered the same way.
+    h.deliver(submit('tok_1', { q_1: 'yes' }));
+    await wait(() => rejections().length >= 2, 'second rejection shown');
+    h.deliver(submit('tok_2', { q_1: 'yes' }));
+    await wait(() => rejections().length >= 3, 'third rejection shown');
+    assert.equal(h.manager.inputs.listPending().length, 1);
+
+    // Corrected and sent again: accepted, and the same card settles. It goes from waiting straight to
+    // answered: nothing in between says the web handled it.
+    h.deliver(submit('tok_3', { c_0: '预发环境', q_1: 'yes' }));
+    await wait(() => tagOf(h.cardVersions(cardMsgId).at(-1)) === '已回答', 'card settled');
+    assert.deepEqual(JSON.parse(JSON.stringify(await pending)), { answers: { env: ['预发环境'], notify: ['yes'] } });
+    assert.deepEqual(h.cardVersions(cardMsgId).map(tagOf), ['待回答', '待回答', '待回答', '已回答']);
+    const settled = h.cardVersions(cardMsgId).at(-1)!;
+    assert.match(cardText(settled), /预发环境/);
+    assert.ok(!JSON.stringify(settled).includes('"tag":"form"'));
+    await h.manager.cancelTurn(thread.id);
+  } finally {
+    await h.close();
+  }
+});
+
+test('a single-choice question that also takes typed words submits the words, as the web sheet does', async () => {
+  const h = await setup();
+  try {
+    h.settings();
+    h.deliver(event('om_pick', 'slow task'));
+    await wait(() => h.store.listThreads().length === 1 && h.manager.activeTurnId(h.store.listThreads()[0].id) !== null, 'slow turn running');
+    const thread = h.store.listThreads()[0];
+    // A native question list: options and free text on one question, with no companion field.
+    const pending = h.manager.inputs.request(thread.id, h.manager.activeTurnId(thread.id)!, {
+      title: '选一个',
+      kind: 'question',
+      questions: [{ id: 'pick', question: '选哪一个？', options: ['一', '二', '三', '四', '五'].map(label => ({ value: `opt_${label}`, label: `选项${label}` })), freeText: true, required: true }],
+    });
+    await wait(() => h.replies().some(reply => to(reply) === 'om_pick' && parseCard(reply).header?.template === 'orange'), 'question card');
+    const card = h.replies().find(reply => to(reply) === 'om_pick' && parseCard(reply).header?.template === 'orange')!;
+    const cardMsgId = botMessageIdFor(card);
+    // Five options do not fit the button layout: one dropdown and one text field serve the same question.
+    assert.ok(sentOf(card)!.content.includes('"tag":"select_static"'));
+    assert.ok(sentOf(card)!.content.includes('"name":"c_0"'));
+
+    // Picking an option and typing words used to send both, which the shared validator refuses as two answers.
+    h.deliver(cardAction(cardMsgId, { a: 'input_form', id: h.manager.inputs.listPending()[0].inputId }, { token: 'tok_pick', form_value: JSON.stringify({ q_0: 'opt_三', c_0: '都不选，先修 bug' }) }));
+    await wait(() => tagOf(h.cardVersions(cardMsgId).at(-1)) === '已回答', 'card settled');
+    assert.deepEqual(JSON.parse(JSON.stringify(await pending)), { answers: { pick: ['都不选，先修 bug'] } });
+    assert.deepEqual(h.cardVersions(cardMsgId).map(tagOf), ['已回答']);
+    assert.ok(!cardText(h.cardVersions(cardMsgId).at(-1)!).includes('选项三'));
+    await h.manager.cancelTurn(thread.id);
+  } finally {
+    await h.close();
+  }
+});
+
+test('a question with a companion field keeps typed words there, as the web sheet does', async () => {
+  const h = await setup();
+  try {
+    h.settings();
+    h.deliver(event('om_q_both', 'form-steps'));
+    await h.sent(1);
+    const thread = h.store.listThreads()[0];
+    const inputId = String(h.store.listEventsOfType(thread.id, 'input.request').at(-1)!.data.inputId);
+    const card = h.replies().find(r => to(r) === 'om_q_both')!;
+
+    // An option is picked and words are typed for the same question: the words are the answer.
+    h.deliver(cardAction(botMessageIdFor(card), { a: 'input_form', id: inputId }, { form_value: JSON.stringify({ q_0: '桌面和手机', c_0: '我都要', c_1: '录屏即可' }) }));
+    await h.sent(2);
+    const answer = replyText(h.replies().filter(r => to(r) === 'om_q_both').at(-1)!);
+    assert.ok(answer.includes('"question_0_custom":"我都要"'));
+    assert.ok(answer.includes('"question_1_custom":"录屏即可"'));
+    assert.ok(!/"question_0":/.test(answer), 'the option the words replace is not sent too');
+  } finally {
+    await h.close();
+  }
+});
+
+test('quoting a message of an archived thread is refused where it landed, not sent to the active thread', async () => {
+  const h = await setup();
+  try {
+    h.settings();
+    h.deliver(event('om_a', 'topic A'));
+    await h.sent(1);
+    const threadA = h.store.listThreads()[0];
+    const answerA = botMessageIdFor(h.replies()[0]);
+    h.deliver(event('om_new', '/new'));
+    await h.sent(2);
+    h.deliver(event('om_b', 'topic B'));
+    await h.sent(3);
+    const threadB = h.store.listThreads().find(t => t.id !== threadA.id)!;
+    assert.equal(h.chat.getActiveThreadId(), threadB.id);
+    await h.manager.updateThread(threadA.id, { archived: true });
+
+    // A plain message quoting the archived thread's answer: refused, and neither thread starts a turn.
+    h.deliver(event('om_quote_gone', 'still wants A', { reply_to: answerA }));
+    await h.sent(4);
+    const refusal = h.replies().find(r => to(r) === 'om_quote_gone')!;
+    assert.equal(parseCard(refusal).header?.title?.content, '引用的会话已不可用');
+    assert.match(replyText(refusal), /已归档或已删除，消息没有发送/);
+    assert.equal(h.store.listEventsOfType(threadA.id, 'turn.started').length, 1);
+    assert.equal(h.store.listEventsOfType(threadB.id, 'turn.started').length, 1);
+    assert.equal(h.chat.getActiveThreadId(), threadB.id);
+    assert.equal((await h.chat.status()).records.find(row => row.key === 'om_quote_gone')?.reason, 'quoted_thread_gone');
+
+    // A command quoted the same way is not run against the active thread either.
+    h.deliver(event('om_cmd_gone', '/status', { reply_to: answerA }));
+    await h.sent(5);
+    assert.match(replyText(h.replies().find(r => to(r) === 'om_cmd_gone')!), /已归档或已删除，命令没有执行/);
+    assert.equal(h.chat.getActiveThreadId(), threadB.id);
+  } finally {
+    await h.close();
+  }
+});
+
+test('/stop hands the waiting messages back and forgets them, so a later turn with the same words is not answered to them', async () => {
   const h = await setup();
   try {
     h.settings();
     h.deliver(event('om_hold', 'approve hold'));
     await h.sent(1);
     const thread = h.store.listThreads()[0];
+    h.deliver(event('om_q1', 'same words'), event('om_q2', 'another one'));
+    await wait(() => h.manager.threadView(thread.id).queued.length === 2, 'two messages queued');
+    assert.deepEqual(waitingMessages(h.chat), ['om_q1', 'om_q1', 'om_q2', 'om_q2']);
 
-    h.deliver(event('om_to_recall', '不应该被执行'));
-    await wait(() => h.manager.threadView(thread.id).queued.length === 1, 'message queued');
-
-    h.deliver({ type: 'im.message.recalled_v1', message_id: 'om_to_recall' });
-    await wait(() => h.manager.threadView(thread.id).queued.length === 0, 'queued turn removed by recall');
-
-    const approval = h.store.listEventsOfType(thread.id, 'approval.request')[0];
-    assert.equal(h.manager.resolveApproval(String(approval.data.approvalId), { optionId: 'allow' }), true);
-    await h.sent(2);
-    await pause(120);
+    h.deliver(event('om_stop', '/stop'));
+    await wait(() => h.replies().some(r => to(r) === 'om_stop'), 'stop reply');
+    const stop = h.replies().find(r => to(r) === 'om_stop')!;
+    // The cleared messages are named, and are said never to have reached the agent.
+    assert.match(replyText(stop), /「same words」、「another one」/);
+    assert.match(replyText(stop), /这些消息没有发给智能体/);
+    assert.equal(h.manager.threadView(thread.id).queued.length, 0);
+    // Held once as queued and once as waiting for its turn: both are let go with the stop.
+    assert.deepEqual(waitingMessages(h.chat), []);
     assert.deepEqual(h.store.listEventsOfType(thread.id, 'turn.started').map(e => e.data.text), ['approve hold']);
+
+    // A turn started on the web with the words of a cleared message is not answered as that message's.
+    await wait(() => h.manager.threadView(thread.id).status !== 'running', 'thread idle');
+    await h.manager.startTurn(thread.id, { text: 'same words' });
+    await wait(() => h.store.listEventsOfType(thread.id, 'turn.done').length >= 2, 'web turn finished');
+    await pause(150);
+    assert.ok(!h.replies().some(r => to(r) === 'om_q1' || to(r) === 'om_q2'));
+    assert.ok(!h.replies().some(r => replyText(r).includes('echo:same words')));
   } finally {
     await h.close();
+  }
+});
+
+test('a web turn queued ahead of a Feishu message with the same words is not answered to that message', async () => {
+  const h = await setup();
+  try {
+    h.settings();
+    h.deliver(event('om_hold', 'approve hold'));
+    await h.sent(1);
+    const thread = h.store.listThreads()[0];
+    await h.manager.startTurn(thread.id, { text: 'twin words', queue: true });
+    h.deliver(event('om_twin', 'twin words'));
+    await wait(() => h.manager.threadView(thread.id).queued.length === 2, 'web turn and Feishu message queued');
+
+    // Let the first turn go: the web turn starts before the Feishu message's own turn.
+    assert.equal(h.manager.resolveApproval(h.manager.listPendingApprovals()[0].approvalId, { optionId: 'allow' }), true);
+    await wait(() => h.store.listEventsOfType(thread.id, 'turn.started').length === 3, 'all three turns started');
+    await wait(() => h.manager.threadView(thread.id).status !== 'running' && h.manager.threadView(thread.id).queued.length === 0, 'thread idle');
+    await pause(200);
+    // One answer under that message, for its own turn. The web turn's identical answer is not sent here.
+    const twinReplies = h.replies().filter(r => to(r) === 'om_twin');
+    assert.equal(twinReplies.length, 1);
+    assert.ok(replyText(twinReplies[0]).includes('echo:twin words'));
+    assert.equal(h.replies().filter(r => to(r) === 'om_hold').length, 2, 'approval card and answer for the first turn');
+  } finally {
+    await h.close();
+  }
+});
+
+test('when the answer cannot replace the progress card, it goes out as its own message and the progress card is settled', async () => {
+  const h = await setup({ rejectAnswerPatch: true }, { progressDelayMs: 60, progressThrottleMs: 120 });
+  try {
+    h.settings();
+    h.deliver(event('om_settle', 'slow task'));
+    await wait(() => h.replies().some(r => to(r) === 'om_settle'), 'progress card');
+    const progressId = botMessageIdFor(h.replies().find(r => to(r) === 'om_settle')!);
+    const path = `/open-apis/im/v1/messages/${progressId}`;
+    const thread = h.store.listThreads()[0];
+    await h.manager.cancelTurn(thread.id);
+    await wait(() => h.replies().filter(r => to(r) === 'om_settle').length >= 2, 'answer as its own message');
+    assert.equal(parseCard(h.replies().filter(r => to(r) === 'om_settle').at(-1)!).header?.template, 'grey');
+
+    // The card that kept saying the turn was running now ends as a pointer to the answer, with nothing left to press.
+    const versions = () => h.patches().filter(p => p.args[4] === path).map(parsePatchCard);
+    await wait(() => tagOf(versions().at(-1)) === '已结束', 'progress card settled');
+    const settled = versions().at(-1)!;
+    assert.match(cardText(settled), /回答见下方的消息/);
+    assert.ok(!JSON.stringify(settled).includes('"type":"callback"'));
+    // No late progress update puts the "still running" card back.
+    await pause(200);
+    assert.equal(tagOf(versions().at(-1)), '已结束');
+  } finally {
+    await h.close();
+  }
+});
+
+test('an image the CLI rendered without its key asks for a resend; an attachment inside rich text is reported while the words go through', async () => {
+  const h = await setup();
+  try {
+    h.settings();
+    // lark-cli 1.0.65 renders an image message without its key as `[Image]`.
+    h.deliver(event('om_img_nokey', '[Image]', { message_type: 'image' }));
+    await h.sent(1);
+    const hint = h.replies()[0];
+    assert.equal(to(hint), 'om_img_nokey');
+    assert.match(replyText(hint), /请重新发送这张图片/);
+    assert.ok(!/暂不支持处理「image」/.test(replyText(hint)));
+    assert.equal(h.store.listThreads().length, 0);
+
+    // A video in a rich-text message: the notice comes first, then the words are handled as a turn.
+    const words = '请看这个录屏 [Media: file_v3_demo]';
+    h.deliver(event('om_post_media', words, { message_type: 'post' }));
+    await h.sent(3);
+    const [notice, answer] = h.replies().filter(r => to(r) === 'om_post_media');
+    assert.match(replyText(notice), /视频或文件附件读不了/);
+    assert.ok(replyText(answer).includes(`echo:${words}`));
+    assert.equal(h.store.listEventsOfType(h.store.listThreads()[0].id, 'turn.started')[0].data.text, words);
+  } finally {
+    await h.close();
+  }
+});
+
+test('a command, an interaction or a click that fails is answered and put on record, instead of disappearing', async () => {
+  const h = await setup();
+  try {
+    h.settings();
+    h.deliver(event('om_seed', 'hello'));
+    await h.sent(1);
+    const thread = h.store.listThreads()[0];
+
+    // An approval asked on the web has no card here. When resolving it fails, the person is still answered.
+    await h.manager.startTurn(thread.id, { text: 'approve web' });
+    await wait(() => h.manager.listPendingApprovals().length === 1, 'web approval');
+    const unresolve = stub(h.manager, 'resolveApproval', () => { throw new Error('store closed'); });
+    h.deliver(event('om_deny', '/deny'));
+    await h.sent(2);
+    const deny = h.replies().find(r => to(r) === 'om_deny')!;
+    assert.equal(parseCard(deny).header?.title?.content, '审批已处理');
+    assert.ok(!replyText(deny).includes('store closed'), 'the error text is not forwarded');
+    unresolve();
+    assert.equal(h.manager.listPendingApprovals().length, 1, 'the approval is still waiting');
+
+    // A command whose handling throws is answered and recorded.
+    const unbreak = stub(h.chat, 'handleSlashCommand', () => Promise.reject(new Error('handler exploded')));
+    h.deliver(event('om_help', '/help'));
+    await h.sent(3);
+    const failed = h.replies().find(r => to(r) === 'om_help')!;
+    assert.equal(parseCard(failed).header?.title?.content, '没能处理这条消息');
+    assert.equal((await h.chat.status()).records.find(row => row.key === 'om_help')?.result, 'failed');
+    unbreak();
+
+    // A click that fails after the press is recorded too, so a button that did nothing can be traced.
+    h.manager.resolveApproval(h.manager.listPendingApprovals()[0].approvalId, { optionId: 'allow' });
+    await wait(() => h.manager.threadView(thread.id).status !== 'running', 'web turn finished');
+    h.deliver(event('om_appr', 'approve install'));
+    await h.sent(4);
+    const card = h.replies().find(r => to(r) === 'om_appr')!;
+    assert.equal(parseCard(card).header?.template, 'orange');
+    const approvalId = String(h.store.listEventsOfType(thread.id, 'approval.request').at(-1)!.data.approvalId);
+    const unupdate = stub(h.chat, 'updateCard', () => Promise.reject(new Error('update exploded')));
+    const click = cardAction(botMessageIdFor(card), { a: 'approval', id: approvalId, opt: 'allow' }, { token: 'tok_nb1' });
+    h.deliver(click);
+    // Named by the click's own event, so it can be told apart from every other record.
+    await wait(async () => (await h.chat.status()).records.some(row => row.key === click.event_id && row.direction === 'in' && row.result === 'failed'), 'failed click on record');
+    unupdate();
+    assert.equal(h.manager.listPendingApprovals().length, 0, 'the approval itself went through');
+    await h.sent(5);
+  } finally {
+    await h.close();
+  }
+});
+
+test('the fixture keeps to lark-cli 1.0.65: a typed reply never reads the piped body, the raw call does', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'loochat-feishu-contract-'));
+  try {
+    const configFile = join(dir, 'config.json');
+    const log = join(dir, 'calls.ndjson');
+    writeFileSync(configFile, '{}');
+    writeFileSync(log, '');
+    const run = (args: string[], input: string) => new Promise<{ code: number; stdout: string; stderr: string }>(done => {
+      const child = execFile(
+        process.execPath,
+        [resolve('test/fixtures/fake-lark-feishu.mjs'), '--profile', 'loopx-workbench', ...args],
+        { env: { ...process.env, FAKE_LARK_CONFIG: configFile, FAKE_LARK_LOG: log } },
+        (error, stdout, stderr) => done({ code: error ? Number(error.code) : 0, stdout, stderr }),
+      );
+      child.stdin?.end(input);
+    });
+    const card = JSON.stringify({ msg_type: 'interactive', content: '{"schema":"2.0","body":{"elements":[]}}', uuid: 'k' });
+
+    // `--content -` is not JSON: the CLI refuses it before sending anything.
+    const typed = await run(['im', '+messages-reply', '--message-id', 'om_x', '--msg-type', 'interactive', '--content', '-', '--idempotency-key', 'k'], card);
+    assert.equal(typed.code, 2);
+    assert.match(typed.stderr, /--content is not valid JSON: -/);
+    // `--markdown -` goes through with the dash as its literal text, which is what the person would receive.
+    const markdown = await run(['im', '+messages-reply', '--message-id', 'om_x', '--markdown', '-'], card);
+    assert.equal(markdown.code, 0);
+    assert.equal(JSON.parse(markdown.stdout).data.literal, '-');
+    // `api --data -` sends what was piped in, and nothing else reads it.
+    const raw = await run(['api', 'POST', '/open-apis/im/v1/messages/om_x/reply', '--as', 'bot', '--data', '-'], card);
+    assert.equal(raw.code, 0);
+    assert.match(JSON.parse(raw.stdout).data.message_id, /^om_[0-9a-f]{20}$/);
+    const piped = await run(['api', 'POST', '/open-apis/im/v1/messages/om_x/reply', '--as', 'bot'], card);
+    assert.equal(piped.code, 2);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });
 
@@ -778,7 +1280,7 @@ test('unsupported attachment replies with clear hint; group, bot, and stranger m
     assert.equal(h.store.listThreads().length, 0);
     // Clear hint replied for unsupported audio attachment, none for stranger or empty.
     assert.equal(h.replies().length, 1);
-    assert.equal(flag(h.replies()[0], '--message-id'), 'om_audio');
+    assert.equal(to(h.replies()[0]), 'om_audio');
     assert.match(replyText(h.replies()[0]), /暂不支持.*语音/);
   } finally {
     await h.close();
@@ -795,8 +1297,8 @@ test('first contact without an owner only proposes pendingOwner; explicit bindin
     assert.equal(h.store.listThreads().length, 0);
     assert.equal((await h.chat.status()).records.find(r => r.direction === 'in')?.reason, 'owner_missing');
     await h.sent(1);
-    assert.equal(flag(h.replies()[0], '--message-id'), 'om_unbound');
-    assert.match(h.replies()[0].input, /绑定/);
+    assert.equal(to(h.replies()[0]), 'om_unbound');
+    assert.match(replyText(h.replies()[0]), /绑定/);
     assert.equal(h.store.listThreads().length, 0);
 
     h.deliver(event('om_unbound'), event('om_unbound_again'));
@@ -809,7 +1311,7 @@ test('first contact without an owner only proposes pendingOwner; explicit bindin
     h.deliver(event('om_unbound'), event('om_bound'));
     await h.sent(2);
     assert.equal(h.store.listThreads().length, 1);
-    assert.equal(flag(h.replies()[1], '--message-id'), 'om_bound');
+    assert.equal(to(h.replies()[1]), 'om_bound');
   } finally {
     await h.close();
   }
@@ -852,11 +1354,11 @@ test('busy thread queues each Feishu message and answers each original message o
     assert.equal(h.manager.resolveApproval(String(approval.data.approvalId), { optionId: 'allow' }), true);
     await h.sent(4);
     const finals = h.replies().filter(call => parseCard(call).header?.template === 'green');
-    assert.deepEqual(finals.map(call => flag(call, '--message-id')).sort(), ['om_busy', 'om_queue1', 'om_queue2']);
-    assert.ok(replyText(finals.find(call => flag(call, '--message-id') === 'om_busy')!).includes('approved:allow'));
-    assert.ok(replyText(finals.find(call => flag(call, '--message-id') === 'om_queue1')!).includes('echo:queued one'));
+    assert.deepEqual(finals.map(call => to(call)).sort(), ['om_busy', 'om_queue1', 'om_queue2']);
+    assert.ok(replyText(finals.find(call => to(call) === 'om_busy')!).includes('approved:allow'));
+    assert.ok(replyText(finals.find(call => to(call) === 'om_queue1')!).includes('echo:queued one'));
     assert.equal(h.store.listEventsOfType(thread.id, 'turn.started')[1].data.text, 'queued one');
-    assert.ok(replyText(finals.find(call => flag(call, '--message-id') === 'om_queue2')!).includes('echo:queued two'));
+    assert.ok(replyText(finals.find(call => to(call) === 'om_queue2')!).includes('echo:queued two'));
   } finally {
     await h.close();
   }
@@ -879,7 +1381,7 @@ test('web turn ahead of a queued Feishu message cannot consume its reply target'
     await wait(() => h.manager.getThread(thread.id).status !== 'running' && h.manager.threadView(thread.id).queued.length === 0);
     assert.equal(h.replies().length, 2);
     assert.ok(replyText(h.replies()[1]).includes('echo:after web'));
-    assert.equal(flag(h.replies()[1], '--message-id'), 'om_after_web');
+    assert.equal(to(h.replies()[1]), 'om_after_web');
   } finally {
     await h.close();
   }
@@ -893,7 +1395,7 @@ test('failed turns send an error card; repeated approval requests for the same a
     await h.sent(1);
     assert.equal(parseCard(h.replies()[0]).header?.template, 'red');
     assert.match(replyText(h.replies()[0]), /这一轮没跑完/);
-    assert.equal(flag(h.replies()[0], '--message-id'), 'om_failure');
+    assert.equal(to(h.replies()[0]), 'om_failure');
 
     h.deliver(event('om_approval', '/new approve'));
     await h.sent(2);
@@ -954,7 +1456,7 @@ test('long answers stay within 28 KB card budget with a link, while reasoning an
     const rawCard = h.replies()[1];
     const parsed = parseCard(rawCard);
     assert.ok(cardByteLength(parsed) <= FEISHU_CARD_MAX_BYTES);
-    assert.ok(rawCard.input.includes(`https://example.invalid/#/thread/${thread.id}`));
+    assert.ok(sentOf(rawCard)!.content.includes(`https://example.invalid/#/thread/${thread.id}`));
     assert.ok(!rawCard.input.includes('private'));
   } finally {
     await h.close();
@@ -973,8 +1475,8 @@ for (const mode of ['replyFail', 'replyTimeout']) {
       assert.equal(records.length, 1);
       assert.equal(records[0].result, 'failed');
       assert.equal(records[0].reason, mode === 'replyTimeout' ? 'timeout' : 'cli_failed');
-      assert.equal(new Set(h.replies().map(call => flag(call, '--idempotency-key'))).size, 1);
-      assert.ok(h.replies().every(call => replyText(call).includes('echo:hello') && flag(call, '--message-id') === 'om_retry'));
+      assert.equal(new Set(h.replies().map(call => keyOf(call))).size, 1);
+      assert.ok(h.replies().every(call => replyText(call).includes('echo:hello') && to(call) === 'om_retry'));
     } finally {
       await h.close();
     }
@@ -988,7 +1490,7 @@ test('a transient reply failure succeeds on the third attempt with one record', 
     h.deliver(event('om_transient'));
     await h.sent(1);
     assert.equal(h.replies().length, 3);
-    assert.equal(new Set(h.replies().map(call => flag(call, '--idempotency-key'))).size, 1);
+    assert.equal(new Set(h.replies().map(call => keyOf(call))).size, 1);
     const records = (await h.chat.status()).records.filter(row => row.direction === 'out');
     assert.equal(records.length, 1);
     assert.equal(records[0].reason, null);
@@ -1265,9 +1767,19 @@ test('HTTP settings/status/setup/login/test routes enforce authentication, valid
     }
     assert.equal(status.records.length, 2);
     assert.equal((await (await api('status?summary=true')).json()).records.length, 1);
-    const send = h.calls().find(call => call.args[3] === '+messages-send')!;
-    assert.equal(flag(send, '--user-id'), 'ou_http_login');
-    assert.match(send.input, /飞书对话已连通/);
+    // A direct message is the raw API too: the receiver type is a query parameter, the body names the owner.
+    const sends = h.calls().filter(call => call.args[2] === 'api' && call.args[3] === 'POST' && call.args[4] === '/open-apis/im/v1/messages');
+    assert.equal(sends.length, 2);
+    for (const send of sends) {
+      assert.deepEqual(JSON.parse(flag(send, '--params')!), { receive_id_type: 'open_id' });
+      assert.equal(flag(send, '--data'), '-');
+      const body = JSON.parse(send.input) as { receive_id: string; msg_type: string; content: string; uuid: string };
+      assert.equal(body.receive_id, 'ou_http_login');
+      assert.equal(body.msg_type, 'text');
+      assert.match(body.content, /飞书对话已连通/);
+      assert.ok(body.uuid.length > 0);
+    }
+    assert.equal(new Set(sends.map(send => (JSON.parse(send.input) as { uuid: string }).uuid)).size, 2);
   } finally {
     await new Promise<void>(resolveClose => server.close(() => resolveClose()));
     await h.close();
@@ -1337,7 +1849,7 @@ test('manual connection test without an owner records owner_missing and never se
     const result = await h.chat.test();
     assert.equal(result.result, 'failed');
     assert.equal(result.reason, 'owner_missing');
-    assert.equal(h.calls().filter(call => call.args[3] === '+messages-send').length, 0);
+    assert.equal(h.calls().filter(call => call.args[3] === 'POST').length, 0);
   } finally {
     await h.close();
   }

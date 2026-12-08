@@ -27,6 +27,22 @@ export function mergeQuestionCompanions(questions: UserQuestion[], pending = fal
   return result;
 }
 
+/**
+ * What one question submits for picked options together with typed words, the way the web sheet
+ * submits it: typed words replace the picks of a single-choice question. Several picks and typed
+ * words are all kept for a multiple-choice question, and go to separate fields when the words have
+ * a companion field of their own.
+ */
+export function questionAnswerValues(question: UserQuestion, selected: readonly string[], text: string): Record<string, string[]> {
+  if (question.customFieldId) {
+    return {
+      ...(selected.length && (question.multiple || !text) ? { [question.id]: [...selected] } : {}),
+      ...(text ? { [question.customFieldId]: [text] } : {}),
+    };
+  }
+  return { [question.id]: text ? (question.multiple ? [...selected, text] : [text]) : [...selected] };
+}
+
 /** Keep independent schema fields intact; only optional plain string companions share a question. */
 export function formQuestions(schema: any, message: string): UserQuestion[] | null {
   if (schema?.type !== 'object' || !schema.properties) return null;

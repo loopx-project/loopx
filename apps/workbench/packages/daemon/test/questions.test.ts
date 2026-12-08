@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { formQuestions, mergeQuestionCompanions } from '../src/adapters/questions.js';
+import { formQuestions, mergeQuestionCompanions, questionAnswerValues } from '../src/adapters/questions.js';
+import type { UserQuestion } from '../src/adapters/types.js';
 import { askUserQuestionsToCreateRequest } from '@agentclientprotocol/claude-agent-acp/dist/elicitation.js';
 
 test('installed Claude ACP producer emits four fields that render as exactly two questions', () => {
@@ -80,6 +81,25 @@ test('legacy companion projection matches adjacent typed structure even for true
   assert.equal(mergeQuestionCompanions([legacy[0], { ...legacy[1], required: true }]).length, 2);
   assert.deepEqual(mergeQuestionCompanions(legacy, true), legacy, 'pending required fields keep old validation');
   assert.equal(mergeQuestionCompanions([{ ...legacy[0], required: false }, legacy[1]], true).length, 1);
+});
+
+test('typed words replace the picks of a single-choice question, the way the web sheet submits them', () => {
+  const options = [{ value: 'a', label: 'Alpha' }, { value: 'b', label: 'Beta' }];
+  const single: UserQuestion = { id: 'pick', question: 'Pick', freeText: true, required: true, options };
+  const submit = (question: UserQuestion, selected: string[], text: string) => JSON.parse(JSON.stringify(questionAnswerValues(question, selected, text)));
+  // One field cannot carry two answers to one single-choice question.
+  assert.deepEqual(submit(single, ['a'], 'other words'), { pick: ['other words'] });
+  assert.deepEqual(submit(single, ['a'], ''), { pick: ['a'] });
+  assert.deepEqual(submit(single, [], 'other words'), { pick: ['other words'] });
+  assert.deepEqual(submit(single, [], ''), { pick: [] });
+  // Several choices take the picks and the typed words together.
+  assert.deepEqual(submit({ ...single, multiple: true }, ['a', 'b'], 'other words'), { pick: ['a', 'b', 'other words'] });
+  // Typed words with a field of their own go there; a single pick gives way to them, several stay.
+  const companion: UserQuestion = { ...single, freeText: false, customFieldId: 'pick_custom' };
+  assert.deepEqual(submit(companion, ['a'], 'other words'), { pick_custom: ['other words'] });
+  assert.deepEqual(submit(companion, [], 'other words'), { pick_custom: ['other words'] });
+  assert.deepEqual(submit(companion, ['a', 'b'], ''), { pick: ['a', 'b'] });
+  assert.deepEqual(submit({ ...companion, multiple: true }, ['a', 'b'], 'other words'), { pick: ['a', 'b'], pick_custom: ['other words'] });
 });
 
 test('schema types distinguish boolean fields from literal true/false string enums', () => {
