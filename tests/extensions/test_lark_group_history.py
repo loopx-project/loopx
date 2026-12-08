@@ -1129,9 +1129,34 @@ def test_late_topic_replies_resume_without_advancing_group_history(tmp_path: Pat
     captured, calls = run(resumed)
     assert captured["history_complete"] and captured["accepted_count"] == 1
     assert calls[1][calls[1].index("--page-token") + 1] == "next"
-    record = json.loads((project / ".loopx/inbox/requirements-a/om_late.json").read_text())
+    archive = project / ".loopx/inbox/requirements-a/om_late.json"
+    original = archive.read_bytes()
+    record = json.loads(original)
     assert record["root_id"] == root and record["parent_id"] == root and record["thread_id"] == thread
-    replay, _ = run(resumed, now=NOW + timedelta(seconds=1))
-    assert replay["duplicate_count"] == 1 and replay["accepted_count"] == 0
+
+    edited = {**reply, "content": "edited after the first capture"}
+    revisit = [resumed[0], {"messages": [edited], "has_more": True, "page_token": "later"}, resumed[2]]
+    scanned, _ = run(revisit, now=NOW + timedelta(seconds=1))
+    assert scanned["ok"] and not scanned["history_complete"]
+    assert scanned["duplicate_count"] == 1 and scanned["accepted_count"] == 0
+    assert archive.read_bytes() == original
+
+    latest = {**reply, "message_id": "om_latest", "content": "reply on the next page"}
+    raw_latest = {**raw_reply, "message_id": "om_latest", "parent_id": "om_late"}
+    next_page = [resumed[0], {"messages": [latest], "has_more": False}, {"items": [raw_latest]}]
+    captured, calls = run(next_page, now=NOW + timedelta(seconds=2))
+    assert captured["history_complete"] and captured["accepted_count"] == 1
+    assert calls[1][calls[1].index("--page-token") + 1] == "later"
+    assert archive.read_bytes() == original
+    latest_record = json.loads(archive.with_name("om_latest.json").read_bytes())
+    assert latest_record["content"] == latest["content"] and latest_record["parent_id"] == "om_late"
+
+    assert run(revisit, now=NOW + timedelta(seconds=3))[0]["accepted_count"] == 0
+    assert run(next_page, now=NOW + timedelta(seconds=4))[0]["accepted_count"] == 0
+
+    archive.write_text(json.dumps({**record, "root_id": "om_other_topic"}))
+    failed, _ = run(revisit, now=NOW + timedelta(seconds=5))
+    assert not failed["ok"] and not failed["cursor_state_mutated"]
+    assert json.loads(archive.read_bytes())["root_id"] == "om_other_topic"
     foreign, calls = run([{"items": [{**raw_root, "chat_id": "oc_other"}]}])
     assert not foreign["ok"] and len(calls) == 1

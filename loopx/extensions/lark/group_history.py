@@ -12,7 +12,7 @@ import json
 import re
 import subprocess
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -439,15 +439,20 @@ class _InboxContentConflict(ValueError):
 
 
 def _verify_inbox_events(
-    route: Mapping[str, Any], events: Sequence[Mapping[str, Any]]
+    route: Mapping[str, Any],
+    events: Sequence[Mapping[str, Any]],
+    *,
+    retained_topic_replies: Mapping[str, bytes] | None,
 ) -> int:
     inbox = route["inbox"]["inbox_path"]
     verified = 0
     for event in events:
-        path = inbox / f"{event['message_id']}.json"
+        message_id = str(event["message_id"])
+        path = inbox / f"{message_id}.json"
         expected_content = " ".join(str(event.get("content") or "").split())[:1200]
         try:
-            payload = json.loads(path.read_text(encoding="utf-8"))
+            captured = path.read_bytes()
+            payload = json.loads(captured)
         except (OSError, json.JSONDecodeError) as exc:
             raise ValueError("Lark group-history inbox readback failed") from exc
         if (
@@ -457,8 +462,20 @@ def _verify_inbox_events(
             or not isinstance(payload.get("content"), str)
         ):
             raise ValueError("Lark group-history inbox readback mismatch")
+        if retained_topic_replies is not None:
+            retained = retained_topic_replies.get(message_id) == captured
+            if payload.get("thread_id") != event.get("thread_id") or any(
+                payload.get(key) != event.get(key) and (not retained or payload.get(key))
+                for key in ("root_id", "parent_id")
+            ):
+                raise ValueError("topic reply readback identity changed")
+            if retained:
+                # A provider edit can appear before later replies in a rescan.
+                # The original capture remains the inbox observation.
+                verified += 1
+                continue
         if payload["content"] != expected_content:
-            raise _InboxContentConflict(external_event_ref(str(event["message_id"])))
+            raise _InboxContentConflict(external_event_ref(message_id))
         verified += 1
     return verified
 
@@ -654,6 +671,14 @@ def catch_up_lark_group_history(
         events,
         route_key=route_key,
     )
+    retained_topic_replies: dict[str, bytes] | None = None
+    if execute and root_message_id is not None:
+        retained_topic_replies = {}
+        inbox = route["inbox"]["inbox_path"]
+        for event in events:
+            message_id = str(event["message_id"])
+            with suppress(FileNotFoundError):
+                retained_topic_replies[message_id] = (inbox / f"{message_id}.json").read_bytes()
     ingest = ingest_routed_lark_event_inbox(
         project=config["project"],
         config_path=config["config_path"],
@@ -691,7 +716,9 @@ def catch_up_lark_group_history(
         }
 
     try:
-        verified_count = _verify_inbox_events(route, events)
+        verified_count = _verify_inbox_events(
+            route, events, retained_topic_replies=retained_topic_replies,
+        )
     except ValueError as error:
         failure = _failed_receipt(
             route_key=route_key,
