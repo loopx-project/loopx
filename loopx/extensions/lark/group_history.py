@@ -30,6 +30,8 @@ from .event_inbox import (
     EVENT_SCHEMA_VERSION,
     MESSAGE_ID_PATTERN,
     equivalent_create_time,
+    is_unverified_legacy_create_time,
+    local_capture_create_time_tz,
 )
 from .group_history_cursor import (
     group_history_cursor_digest,
@@ -287,14 +289,26 @@ def _canonical_events(
         if not isinstance(content, str) or not content.strip():
             skipped_count += 1
             continue
+        raw_abs_ms = message.get("create_time_ms")
+        if isinstance(raw_abs_ms, int) and not isinstance(raw_abs_ms, bool):
+            create_time = str(raw_abs_ms)[:40]
+        elif isinstance(raw_abs_ms, str) and raw_abs_ms.strip().isascii() and raw_abs_ms.strip().isdigit():
+            create_time = raw_abs_ms.strip()[:40]
+        else:
+            create_time = str(message.get("create_time") or "")[:40]
         event: dict[str, Any] = {
             "schema_version": EVENT_SCHEMA_VERSION,
             "event_id": message_id,
             "message_id": message_id,
-            "create_time": str(message.get("create_time") or "")[:40],
+            "create_time": create_time,
             "content": content,
             "chat_id": chat_id,
         }
+        explicit_tz = message.get("create_time_tz")
+        if isinstance(explicit_tz, str) and explicit_tz.strip():
+            event["create_time_tz"] = explicit_tz.strip()[:16]
+        elif (captured_tz := local_capture_create_time_tz(create_time)) is not None:
+            event["create_time_tz"] = captured_tz
         sender_type, sender_id = _sender_identity(message)
         if sender_type:
             event["sender_type"] = sender_type
@@ -470,6 +484,27 @@ class _InboxContentConflict(ValueError):
     """The retained message and route match, but their captured text differs."""
 
 
+class _InboxTimestampUnverified(ValueError):
+    """The retained message has an offset-free timestamp without source-clock provenance."""
+
+
+_UNVERIFIED_TIMESTAMP_ACTION = (
+    "Resolve readback.unverified_timestamp_message_ref in the route inbox, "
+    "verify its authoritative UTC create_time via "
+    '`lark-cli --profile "$PROFILE" api GET /open-apis/im/v1/messages/"$MESSAGE_ID" --as bot --format json` '
+    "(or record its original capture `create_time_tz` offset), then rerun `lark-inbox history-catch-up`."
+)
+
+
+def _attach_unverified_timestamp_guidance(
+    receipt: dict[str, Any], message_ref: str
+) -> dict[str, Any]:
+    receipt["readback"]["timestamp_verification"] = "unverified_missing_source_timezone"
+    receipt["readback"]["unverified_timestamp_message_ref"] = message_ref
+    receipt["recommended_action"] = _UNVERIFIED_TIMESTAMP_ACTION
+    return receipt
+
+
 def _is_provider_content_mutable(message: Mapping[str, Any]) -> bool:
     """Return True when the provider marks a message's rendered body as mutable across reads."""
     if message.get("updated") is True:
@@ -538,25 +573,35 @@ def _verify_inbox_events(
                 )
                 for field in ("root_id", "thread_id")
             )
-            or (
-                payload.get("create_time")
-                and event.get("create_time")
-                and not equivalent_create_time(
-                    payload["create_time"],
-                    event["create_time"],
-                    allow_cross_tz_naive=is_retained,
-                )
-            )
-            or (
-                prior_time
-                and event.get("create_time")
-                and not equivalent_create_time(
-                    prior_time,
-                    event["create_time"],
-                    allow_cross_tz_naive=is_retained,
-                )
-            )
         ):
+            raise ValueError("Lark group-history inbox readback mismatch")
+        saved_tz = payload.get("create_time_tz")
+        event_tz = event.get("create_time_tz")
+        if payload.get("create_time") and event.get("create_time") and not equivalent_create_time(
+            payload["create_time"],
+            event["create_time"],
+            saved_tz=saved_tz,
+            event_tz=event_tz,
+        ):
+            if is_retained and is_unverified_legacy_create_time(
+                payload["create_time"],
+                event["create_time"],
+                saved_tz=saved_tz,
+                event_tz=event_tz,
+            ):
+                raise _InboxTimestampUnverified(external_event_ref(mid))
+            raise ValueError("Lark group-history inbox readback mismatch")
+        if prior_time and event.get("create_time") and not equivalent_create_time(
+            prior_time,
+            event["create_time"],
+            event_tz=event_tz,
+        ):
+            if is_retained and is_unverified_legacy_create_time(
+                prior_time,
+                event["create_time"],
+                event_tz=event_tz,
+            ):
+                raise _InboxTimestampUnverified(external_event_ref(mid))
             raise ValueError("Lark group-history inbox readback mismatch")
         verified_ids.add(mid)
     return len(verified_ids)
@@ -788,13 +833,21 @@ def catch_up_lark_group_history(
         verified_identities=prior_verified_identities,
         provider_mutable_content_ids=provider_mutable_content_ids,
     )
+    unverified_refs = [
+        str(ref)
+        for ref in (ingest.get("unverified_timestamp_refs") or [])
+        if isinstance(ref, str) and ref
+    ]
     if not execute and ingest["invalid_count"]:
-        return _failed_receipt(
+        failure = _failed_receipt(
             route_key=route_key,
             status="group_history_inbox_readback_failed",
             external_read_performed=True,
             inbox_state_mutated=bool(ingest.get("write_performed")),
         )
+        if unverified_refs:
+            _attach_unverified_timestamp_guidance(failure, unverified_refs[0])
+        return failure
     if not execute:
         return {
             "ok": True,
@@ -846,6 +899,10 @@ def catch_up_lark_group_history(
         )
         if isinstance(error, _InboxContentConflict):
             failure["readback"]["conflicting_message_ref"] = str(error)
+        elif isinstance(error, _InboxTimestampUnverified):
+            _attach_unverified_timestamp_guidance(failure, str(error))
+        elif unverified_refs:
+            _attach_unverified_timestamp_guidance(failure, unverified_refs[0])
         return failure
     merged_verified_times = {
         **prior_verified_times,

@@ -591,11 +591,15 @@ def ingest_routed_lark_event_inbox(
     ]
     verified_times_out: dict[str, str] = {}
     verified_identities_out: dict[str, dict[str, str]] = {}
+    unverified_timestamp_refs: list[str] = []
     if recover_history_parent:
         for receipt in receipts:
             verified_times_out.update(receipt.get("verified_create_times") or {})
             for mid, fields in (receipt.get("verified_identities") or {}).items():
                 verified_identities_out.setdefault(mid, {}).update(fields)
+            for ref in receipt.get("unverified_timestamp_refs") or []:
+                if isinstance(ref, str) and ref not in unverified_timestamp_refs:
+                    unverified_timestamp_refs.append(ref)
     return {
         "ok": True,
         "schema_version": "lark_event_inbox_ingest_v1",
@@ -616,6 +620,11 @@ def ingest_routed_lark_event_inbox(
             {
                 "verified_create_times": verified_times_out,
                 "verified_identities": verified_identities_out,
+                **(
+                    {"unverified_timestamp_refs": unverified_timestamp_refs}
+                    if unverified_timestamp_refs
+                    else {}
+                ),
             }
             if recover_history_parent
             else {}

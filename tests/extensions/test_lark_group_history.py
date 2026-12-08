@@ -2438,6 +2438,7 @@ def test_history_catch_up_tolerates_provider_edited_retained_capture_and_recover
                     "message_id": "om_fwd_retained",
                     "chat_id": "oc_fixture_a",
                     "create_time": "2026-12-07 23:25",
+                    "create_time_tz": "+08:00",
                     "content": "<forwarded_messages>[2026-12-07 23:20] A: old render</forwarded_messages>",
                     "sender_type": "user",
                 },
@@ -2579,24 +2580,109 @@ def test_history_catch_up_updated_flag_still_rejects_identity_and_same_page_conf
     assert same_page_conflict["cursor_state_mutated"] is False
 
 
-@pytest.mark.parametrize(
-    ("saved_time", "history_time", "expected_ok"),
-    [
-        # Valid cross-timezone naive minute offsets (e.g. +08:00 captured vs UTC catch-up, and epoch vs +08:00 naive).
-        ("2026-12-07 23:25", "2026-12-07 15:25", True),
-        ("1796657218297", "2026-12-07 23:26", True),
-        # Genuine timestamp mismatches (1-minute drift, 48-hour drift) must still fail closed.
-        ("2026-12-07 23:25", "2026-12-07 23:26", False),
-        ("2026-12-07 23:25", "2026-12-09 23:25", False),
-    ],
-)
-def test_history_catch_up_cross_tz_naive_timestamp_reconciliation_and_rejection(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    saved_time: str,
-    history_time: str,
-    expected_ok: bool,
+def test_history_catch_up_cross_host_same_real_instant_reconciles_with_capture_tz_and_rejects_same_tz_shift(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Capturing an offset-free timestamp on Host A (+08:00) records create_time_tz and reconciles the same real instant on Host B (UTC), while rejecting a 15-minute shift."""
+    import time
+
+    project, config = _project(tmp_path)
+    try:
+        # Host A (Asia/Shanghai, +08:00) captures page 1 with offset-free local create_time.
+        monkeypatch.setenv("TZ", "Asia/Shanghai")
+        if hasattr(time, "tzset"):
+            time.tzset()
+        host_a_page = {
+            "messages": [
+                {
+                    "message_id": "om_cross_host",
+                    "chat_id": "oc_fixture_a",
+                    "create_time": "2026-12-07 23:25",
+                    "content": "Captured on +08:00 host before migration.",
+                    "sender": {"sender_type": "user", "id": "ou_host_a"},
+                }
+            ],
+            "has_more": True,
+            "page_token": "page_utc_2",
+        }
+        host_a_receipt = _catch_up(project, config, PageRunner([host_a_page]), execute=True)
+        assert host_a_receipt["ok"] is True
+        assert host_a_receipt["status"] == "page_captured"
+
+        retained_path = project / ".loopx/inbox/requirements-a/om_cross_host.json"
+        retained_before = json.loads(retained_path.read_bytes())
+        assert retained_before["create_time"] == "2026-12-07 23:25"
+        assert retained_before["create_time_tz"] == "+08:00"
+
+        # Host B (UTC, +00:00) resumes catch-up; provider formats the same real instant in UTC
+        # (2026-12-07 15:25) and supplies missing parent_id plus a subsequent message.
+        monkeypatch.setenv("TZ", "UTC")
+        if hasattr(time, "tzset"):
+            time.tzset()
+
+        # Negative check first: a +15m tampered reading on Host B is disproven by recorded +08:00 provenance.
+        tampered_page = {
+            "messages": [
+                {
+                    "message_id": "om_cross_host",
+                    "chat_id": "oc_fixture_a",
+                    "create_time": "2026-12-07 15:40",
+                    "content": "Captured on +08:00 host before migration.",
+                    "reply_to": "om_parent_cross",
+                }
+            ],
+            "has_more": False,
+        }
+        tampered = _catch_up(project, config, PageRunner([tampered_page]), execute=True)
+        assert tampered["ok"] is False
+        assert tampered["status"] == "group_history_inbox_readback_failed"
+        assert tampered["cursor_state_mutated"] is False
+        assert "unverified_timestamp_message_ref" not in tampered["readback"]
+
+        host_b_page = {
+            "messages": [
+                {
+                    "message_id": "om_cross_host",
+                    "chat_id": "oc_fixture_a",
+                    "create_time": "2026-12-07 15:25",
+                    "content": "Captured on +08:00 host before migration.",
+                    "reply_to": "om_parent_cross",
+                    "sender": {"sender_type": "user", "id": "ou_host_b"},
+                },
+                {
+                    **_message("om_after_migration", "New message on UTC host", create_time="2026-12-07 15:27"),
+                    "chat_id": "oc_fixture_a",
+                },
+            ],
+            "has_more": False,
+        }
+        preview = _catch_up(project, config, PageRunner([host_b_page]), execute=False)
+        assert preview["ok"] is True
+        assert preview["status"] == "preview_ready"
+        assert preview["duplicate_count"] == 1
+        assert preview["accepted_count"] == 1
+
+        committed = _catch_up(project, config, PageRunner([host_b_page]), execute=True)
+        assert committed["ok"] is True
+        assert committed["status"] == "history_complete"
+        assert committed["readback"]["verified"] is True
+        assert committed["cursor_state_mutated"] is True
+        retained_after = json.loads(retained_path.read_bytes())
+        assert retained_after == {**retained_before, "parent_id": "om_parent_cross"}
+        new_utc = json.loads(
+            (project / ".loopx/inbox/requirements-a/om_after_migration.json").read_bytes()
+        )
+        assert new_utc["create_time_tz"] == "+00:00"
+    finally:
+        monkeypatch.undo()
+        if hasattr(time, "tzset"):
+            time.tzset()
+
+
+def test_history_catch_up_legacy_unknown_source_timezone_preserves_record_and_reports_verification_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Legacy retained records lacking create_time_tz hold the cursor, preserve original bytes, and expose an unverified-timestamp diagnostic + remediation path."""
     import time
 
     monkeypatch.setenv("TZ", "UTC")
@@ -2610,40 +2696,73 @@ def test_history_catch_up_cross_tz_naive_timestamp_reconciliation_and_rejection(
             events=[
                 {
                     "schema_version": "lark_event_inbox_event_v0",
-                    "event_id": "om_tz_check",
-                    "message_id": "om_tz_check",
+                    "event_id": "om_legacy_naive",
+                    "message_id": "om_legacy_naive",
                     "chat_id": "oc_fixture_a",
-                    "create_time": saved_time,
-                    "content": "Cross-TZ naive check",
+                    "create_time": "2026-12-07 23:25",
+                    "content": "Legacy naive timestamp without recorded timezone.",
                 }
             ],
             execute=True,
         )
-        receipt = _catch_up(
-            project,
-            config,
-            PageRunner(
-                [
-                    {
-                        "messages": [
-                            {
-                                **_message("om_tz_check", "Cross-TZ naive check", create_time=history_time),
-                                "chat_id": "oc_fixture_a",
-                            }
-                        ],
-                        "has_more": False,
-                    }
-                ]
-            ),
-            execute=True,
-        )
-        assert receipt["ok"] is expected_ok
-        if expected_ok:
-            assert receipt["status"] == "history_complete"
-            assert receipt["cursor_state_mutated"] is True
-        else:
+        legacy_path = project / ".loopx/inbox/requirements-a/om_legacy_naive.json"
+        original_bytes = legacy_path.read_bytes()
+        assert "create_time_tz" not in json.loads(original_bytes)
+        expected_ref = "sha256:" + hashlib.sha256(b"om_legacy_naive").hexdigest()[:24]
+
+        # Unknown source timezone (+08:00 vs UTC candidate shift, but no create_time_tz on disk):
+        unknown_tz_page = {
+            "messages": [
+                {
+                    **_message(
+                        "om_legacy_naive",
+                        "Legacy naive timestamp without recorded timezone.",
+                        create_time="2026-12-07 15:25",
+                    ),
+                    "chat_id": "oc_fixture_a",
+                    "reply_to": "om_parent_held",
+                }
+            ],
+            "has_more": False,
+        }
+        for execute in (False, True):
+            receipt = _catch_up(project, config, PageRunner([unknown_tz_page]), execute=execute)
+            assert receipt["ok"] is False
             assert receipt["status"] == "group_history_inbox_readback_failed"
             assert receipt["cursor_state_mutated"] is False
+            assert receipt["readback"]["verified"] is False
+            assert (
+                receipt["readback"]["timestamp_verification"]
+                == "unverified_missing_source_timezone"
+            )
+            assert receipt["readback"]["unverified_timestamp_message_ref"] == expected_ref
+            assert "/open-apis/im/v1/messages/" in receipt["recommended_action"]
+            assert "create_time_tz" in receipt["recommended_action"]
+            serialized = json.dumps(receipt)
+            assert "om_legacy_naive" not in serialized
+            assert "oc_fixture_a" not in serialized
+            assert legacy_path.read_bytes() == original_bytes
+
+        # Non-timezone drift (1-minute or 48-hour mismatch) remains a direct conflict, not unverified timezone.
+        for bad_time in ("2026-12-07 23:26", "2026-12-09 23:25"):
+            bad_page = {
+                "messages": [
+                    {
+                        **_message(
+                            "om_legacy_naive",
+                            "Legacy naive timestamp without recorded timezone.",
+                            create_time=bad_time,
+                        ),
+                        "chat_id": "oc_fixture_a",
+                    }
+                ],
+                "has_more": False,
+            }
+            bad_receipt = _catch_up(project, config, PageRunner([bad_page]), execute=True)
+            assert bad_receipt["ok"] is False
+            assert bad_receipt["status"] == "group_history_inbox_readback_failed"
+            assert "unverified_timestamp_message_ref" not in bad_receipt["readback"]
+            assert legacy_path.read_bytes() == original_bytes
     finally:
         monkeypatch.undo()
         if hasattr(time, "tzset"):

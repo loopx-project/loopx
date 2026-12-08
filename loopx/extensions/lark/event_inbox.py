@@ -304,6 +304,11 @@ def _event_from_payload(
         "content": content,
         "attachment_count": raw_attachment_count,
     }
+    raw_create_time_tz = payload.get("create_time_tz")
+    if isinstance(raw_create_time_tz, str) and _CREATE_TIME_TZ_PATTERN.fullmatch(
+        raw_create_time_tz.strip()
+    ):
+        event["create_time_tz"] = raw_create_time_tz.strip()
     sender_type = str(payload.get("sender_type") or "").strip().lower()
     if sender_type:
         if not SENDER_TYPE_PATTERN.fullmatch(sender_type):
@@ -875,74 +880,165 @@ def _truncate_create_time(dt: datetime, precision: _CreateTimePrecision) -> date
 
 _MIN_UTC_OFFSET_SECONDS = -12 * 3600
 _MAX_UTC_OFFSET_SECONDS = 14 * 3600
-_MAX_UTC_OFFSET_SPAN_SECONDS = _MAX_UTC_OFFSET_SECONDS - _MIN_UTC_OFFSET_SECONDS
 _TZ_OFFSET_STEP_SECONDS = 15 * 60
+_CREATE_TIME_TZ_PATTERN = re.compile(
+    r"^[+-](?:[01]\d|2[0-3]):[0-5]\d(?:/[+-](?:[01]\d|2[0-3]):[0-5]\d)?$"
+)
+
+
+def _format_utc_offset(delta: timedelta | None) -> str | None:
+    if delta is None:
+        return None
+    total_seconds = int(delta.total_seconds())
+    if (
+        total_seconds % 60 != 0
+        or not _MIN_UTC_OFFSET_SECONDS <= total_seconds <= _MAX_UTC_OFFSET_SECONDS
+    ):
+        return None
+    sign = "+" if total_seconds >= 0 else "-"
+    minutes = abs(total_seconds) // 60
+    hours, mins = divmod(minutes, 60)
+    return f"{sign}{hours:02d}:{mins:02d}"
+
+
+def local_capture_create_time_tz(value: object) -> str | None:
+    """Return the capturing host's local UTC offset token(s) for an offset-free timestamp."""
+    parsed = _parse_create_time(value)
+    if parsed is None:
+        return None
+    dt, _prec = parsed
+    if dt.tzinfo is not None:
+        return None
+    offsets: set[str] = set()
+    for fold in (0, 1):
+        try:
+            formatted = _format_utc_offset(dt.replace(fold=fold).astimezone().utcoffset())
+        except (OverflowError, OSError, ValueError):
+            return None
+        if formatted is None:
+            return None
+        offsets.add(formatted)
+    return "/".join(sorted(offsets)) if offsets else None
+
+
+def _parse_tz_hint_offsets(tz_hint: object) -> tuple[timezone, ...] | None:
+    if not isinstance(tz_hint, str):
+        return None
+    cleaned = tz_hint.strip()
+    if not _CREATE_TIME_TZ_PATTERN.fullmatch(cleaned):
+        return None
+    zones: list[timezone] = []
+    for token in cleaned.split("/"):
+        sign = 1 if token[0] == "+" else -1
+        hours, mins = int(token[1:3]), int(token[4:6])
+        offset_sec = sign * (hours * 3600 + mins * 60)
+        if not _MIN_UTC_OFFSET_SECONDS <= offset_sec <= _MAX_UTC_OFFSET_SECONDS:
+            return None
+        zones.append(timezone(timedelta(seconds=offset_sec)))
+    return tuple(zones)
+
+
+def _parse_create_time_instants(
+    value: object, tz_hint: object = None
+) -> tuple[tuple[datetime, ...], _CreateTimePrecision, bool] | None:
+    parsed = _parse_create_time(value)
+    if parsed is None:
+        return None
+    dt, prec = parsed
+    if dt.tzinfo is not None:
+        return (dt,), prec, True
+    zones = _parse_tz_hint_offsets(tz_hint)
+    if zones is not None:
+        instants = tuple(dt.replace(tzinfo=zone).astimezone(UTC) for zone in zones)
+        return instants, prec, True
+    return (dt,), prec, False
 
 
 def equivalent_create_time(
     saved_value: object,
     event_value: object,
     *,
-    allow_cross_tz_naive: bool = False,
+    saved_tz: object = None,
+    event_tz: object = None,
 ) -> bool:
-    """Compare timestamps at their shared precision while rejecting genuine mismatches."""
-    if saved_value == event_value:
+    """Compare timestamps at their shared precision using authoritative clock provenance."""
+    if saved_value == event_value and saved_tz == event_tz:
         return True
-    parsed_saved = _parse_create_time(saved_value)
-    parsed_event = _parse_create_time(event_value)
+    parsed_saved = _parse_create_time_instants(saved_value, saved_tz)
+    parsed_event = _parse_create_time_instants(event_value, event_tz)
     if parsed_saved is None or parsed_event is None:
         return False
-    dt_saved, prec_saved = parsed_saved
-    dt_event, prec_event = parsed_event
+    saved_dts, prec_saved, saved_proven = parsed_saved
+    event_dts, prec_event, event_proven = parsed_event
     shared_precision = min(prec_saved, prec_event, key=_TIME_PRECISION_RANK.__getitem__)
-    # The offset-free formatter exposes a local clock reading. Project an
-    # explicit instant into that clock so both occurrences of a repeated minute
-    # can match it, while two explicit instants still compare in UTC.
-    cmp_saved, cmp_event = dt_saved, dt_event
-    if (dt_saved.tzinfo is None) != (dt_event.tzinfo is None):
-        if dt_saved.tzinfo is not None:
-            cmp_saved = dt_saved.astimezone().replace(tzinfo=None)
-        else:
-            cmp_event = dt_event.astimezone().replace(tzinfo=None)
-    if _truncate_create_time(cmp_saved, shared_precision) == _truncate_create_time(cmp_event, shared_precision):
-        return True
-    if not allow_cross_tz_naive:
+    if saved_proven and event_proven:
+        saved_trunc = {_truncate_create_time(dt, shared_precision) for dt in saved_dts}
+        event_trunc = {_truncate_create_time(dt, shared_precision) for dt in event_dts}
+        return bool(saved_trunc & event_trunc)
+    if not saved_proven and not event_proven:
+        return _truncate_create_time(saved_dts[0], shared_precision) == _truncate_create_time(
+            event_dts[0], shared_precision
+        )
+    # One side is an authoritative UTC instant while the other is an unannotated
+    # local reading; project the instant into the current host's local clock so
+    # both occurrences of a repeated DST minute on this host match, without
+    # guessing foreign timezones when source clock provenance is absent.
+    utc_dts, naive_dt = (
+        (saved_dts, _truncate_create_time(event_dts[0], shared_precision))
+        if saved_proven
+        else (event_dts, _truncate_create_time(saved_dts[0], shared_precision))
+    )
+    return any(
+        _truncate_create_time(dt.astimezone().replace(tzinfo=None), shared_precision) == naive_dt
+        for dt in utc_dts
+    )
+
+
+def is_unverified_legacy_create_time(
+    saved_value: object,
+    event_value: object,
+    *,
+    saved_tz: object = None,
+    event_tz: object = None,
+) -> bool:
+    """Return True when a retained offset-free timestamp lacks source-clock provenance."""
+    if equivalent_create_time(
+        saved_value, event_value, saved_tz=saved_tz, event_tz=event_tz
+    ):
         return False
-    # Retained history captures formatted by `lark-cli` without an offset
-    # (`YYYY-MM-DD HH:MM`) reflect the capturing host's local timezone and may
-    # later be reconciled on a host in another timezone (e.g. +08:00 vs UTC).
-    if dt_saved.tzinfo is None and dt_event.tzinfo is None:
-        if prec_saved != "minute" or prec_event != "minute":
-            return False
-        delta = int(
-            (
-                _truncate_create_time(dt_event, "minute")
-                - _truncate_create_time(dt_saved, "minute")
-            ).total_seconds()
+    parsed_saved = _parse_create_time_instants(saved_value, saved_tz)
+    parsed_event = _parse_create_time_instants(event_value, event_tz)
+    if parsed_saved is None or parsed_event is None:
+        return False
+    saved_dts, prec_saved, saved_proven = parsed_saved
+    event_dts, prec_event, event_proven = parsed_event
+    if saved_proven or prec_saved != "minute":
+        return False
+    shared_precision = min(prec_saved, prec_event, key=_TIME_PRECISION_RANK.__getitem__)
+    if shared_precision != "minute":
+        return False
+    saved_minute = _truncate_create_time(saved_dts[0], "minute")
+    candidate_saved_utc = {
+        saved_minute.replace(tzinfo=timezone(timedelta(seconds=offset))).astimezone(UTC)
+        for offset in range(
+            _MIN_UTC_OFFSET_SECONDS,
+            _MAX_UTC_OFFSET_SECONDS + _TZ_OFFSET_STEP_SECONDS,
+            _TZ_OFFSET_STEP_SECONDS,
         )
-        return (
-            -_MAX_UTC_OFFSET_SPAN_SECONDS <= delta <= _MAX_UTC_OFFSET_SPAN_SECONDS
-            and delta % _TZ_OFFSET_STEP_SECONDS == 0
-        )
-    if (dt_saved.tzinfo is None) != (dt_event.tzinfo is None):
-        naive_dt, naive_prec, utc_dt = (
-            (dt_saved, prec_saved, dt_event)
-            if dt_saved.tzinfo is None
-            else (dt_event, prec_event, dt_saved)
-        )
-        if naive_prec != "minute":
-            return False
-        delta = int(
-            (
-                _truncate_create_time(naive_dt, "minute")
-                - _truncate_create_time(utc_dt.replace(tzinfo=None), "minute")
-            ).total_seconds()
-        )
-        return (
-            _MIN_UTC_OFFSET_SECONDS <= delta <= _MAX_UTC_OFFSET_SECONDS
-            and delta % _TZ_OFFSET_STEP_SECONDS == 0
-        )
-    return False
+    }
+    if event_proven:
+        event_utc = {_truncate_create_time(dt, "minute") for dt in event_dts}
+    else:
+        event_minute = _truncate_create_time(event_dts[0], "minute")
+        event_utc = {
+            event_minute.replace(tzinfo=timezone(timedelta(seconds=offset))).astimezone(UTC)
+            for offset in range(
+                _MIN_UTC_OFFSET_SECONDS,
+                _MAX_UTC_OFFSET_SECONDS + _TZ_OFFSET_STEP_SECONDS,
+                _TZ_OFFSET_STEP_SECONDS,
+            )
+        }
+    return bool(candidate_saved_utc & event_utc)
 
 
 _equivalent_create_time = equivalent_create_time
@@ -953,7 +1049,6 @@ def _recover_history_parent(
     event: Mapping[str, Any],
     *,
     allow_content_drift: bool = False,
-    allow_cross_tz_naive: bool = False,
 ) -> bool:
     """Fill a missing parent only on a matching route-bound historical capture."""
     if not path.is_file():
@@ -972,7 +1067,8 @@ def _recover_history_parent(
                 and not _equivalent_create_time(
                     saved["create_time"],
                     event["create_time"],
-                    allow_cross_tz_naive=allow_cross_tz_naive,
+                    saved_tz=saved.get("create_time_tz"),
+                    event_tz=event.get("create_time_tz"),
                 ))):
         return False
     write_private_json_atomic(path, {**saved, "parent_id": event["parent_id"]})
@@ -988,6 +1084,7 @@ _RECONCILE_KEYS = (
     "thread_id",
     "sender_type",
     "create_time",
+    "create_time_tz",
 )
 
 
@@ -995,9 +1092,48 @@ def _compact_reconcile_view(event: Mapping[str, Any]) -> dict[str, Any]:
     return {key: event[key] for key in _RECONCILE_KEYS if key in event}
 
 
-def _create_time_evidence_rank(parsed: tuple[datetime, _CreateTimePrecision]) -> tuple[int, bool]:
+def _create_time_evidence_rank(
+    parsed: tuple[datetime, _CreateTimePrecision], tz_hint: object = None
+) -> tuple[int, bool]:
     instant, precision = parsed
-    return _TIME_PRECISION_RANK[precision], instant.tzinfo is not None
+    has_provenance = instant.tzinfo is not None or _parse_tz_hint_offsets(tz_hint) is not None
+    return _TIME_PRECISION_RANK[precision], has_provenance
+
+
+def _qualified_verified_create_time(value: object, tz_hint: object = None) -> str:
+    raw = str(value or "").strip()
+    parsed = _parse_create_time(raw)
+    if parsed is not None and parsed[0].tzinfo is None and isinstance(tz_hint, str):
+        cleaned_tz = tz_hint.strip()
+        if "/" not in cleaned_tz and _CREATE_TIME_TZ_PATTERN.fullmatch(cleaned_tz):
+            return f"{raw}{cleaned_tz}"
+    return raw
+
+
+def _is_only_unverified_legacy_timestamp(
+    existing: Mapping[str, Any],
+    candidate: Mapping[str, Any],
+    *,
+    allow_content_drift: bool = False,
+) -> bool:
+    exact_keys = ("message_id", "route_key") if allow_content_drift else ("message_id", "route_key", "content")
+    if any(existing.get(key) != candidate.get(key) for key in exact_keys):
+        return False
+    if any(
+        existing.get(key) and candidate.get(key) and existing[key] != candidate[key]
+        for key in ("parent_id", "root_id", "thread_id", "sender_type")
+    ):
+        return False
+    return bool(
+        existing.get("create_time")
+        and candidate.get("create_time")
+        and is_unverified_legacy_create_time(
+            existing["create_time"],
+            candidate["create_time"],
+            saved_tz=existing.get("create_time_tz"),
+            event_tz=candidate.get("create_time_tz"),
+        )
+    )
 
 
 def _reconcile_same_batch_event(
@@ -1005,7 +1141,6 @@ def _reconcile_same_batch_event(
     candidate: Mapping[str, Any],
     *,
     allow_content_drift: bool = False,
-    allow_cross_tz_naive: bool = False,
 ) -> dict[str, Any] | None:
     """Merge compatible duplicate observations from one page; return None on conflict."""
     exact_keys = ("message_id", "route_key") if allow_content_drift else ("message_id", "route_key", "content")
@@ -1022,12 +1157,17 @@ def _reconcile_same_batch_event(
         and not equivalent_create_time(
             existing["create_time"],
             candidate["create_time"],
-            allow_cross_tz_naive=allow_cross_tz_naive,
+            saved_tz=existing.get("create_time_tz"),
+            event_tz=candidate.get("create_time_tz"),
         )
     ):
         return None
     merged = dict(existing)
-    for key in ("parent_id", "root_id", "thread_id", "sender_type", "sender_id", "create_time"):
+    if not merged.get("create_time") and candidate.get("create_time"):
+        merged["create_time"] = candidate["create_time"]
+        if candidate.get("create_time_tz"):
+            merged["create_time_tz"] = candidate["create_time_tz"]
+    for key in ("parent_id", "root_id", "thread_id", "sender_type", "sender_id"):
         if not merged.get(key) and candidate.get(key):
             merged[key] = candidate[key]
     if existing.get("create_time") and candidate.get("create_time"):
@@ -1036,9 +1176,14 @@ def _reconcile_same_batch_event(
         if (
             parsed_merged is not None
             and parsed_candidate is not None
-            and _create_time_evidence_rank(parsed_candidate) > _create_time_evidence_rank(parsed_merged)
+            and _create_time_evidence_rank(parsed_candidate, candidate.get("create_time_tz"))
+            > _create_time_evidence_rank(parsed_merged, merged.get("create_time_tz"))
         ):
             merged["create_time"] = candidate["create_time"]
+            if candidate.get("create_time_tz"):
+                merged["create_time_tz"] = candidate["create_time_tz"]
+            else:
+                merged.pop("create_time_tz", None)
     return merged
 
 
@@ -1063,9 +1208,7 @@ def _reconcile_disk_view_with_prior(
     }
     if len(seeded_candidate) <= (3 if "route_key" in disk_view else 2):
         return disk_view
-    return _reconcile_same_batch_event(
-        disk_view, seeded_candidate, allow_cross_tz_naive=True
-    )
+    return _reconcile_same_batch_event(disk_view, seeded_candidate)
 
 
 def ingest_lark_event_inbox(
@@ -1099,6 +1242,7 @@ def ingest_lark_event_inbox(
     verified_identities_out: dict[str, dict[str, str]] = {}
     raw_disk_events: dict[str, dict[str, Any]] = {}
     conflicting_message_ids: set[str] = set()
+    unverified_timestamp_refs: list[str] = []
     seen_in_batch: dict[str, dict[str, Any]] = {}
     prior_verified = verified_create_times or {}
     prior_identities = verified_identities or {}
@@ -1228,13 +1372,21 @@ def ingest_lark_event_inbox(
                     continue
                 batch_observations[message_id] = batch_merged
                 if existing_on_disk is not None:
+                    allow_drift = message_id in mutable_content_ids
                     merged = _reconcile_same_batch_event(
                         existing_on_disk,
                         batch_merged,
-                        allow_content_drift=message_id in mutable_content_ids,
-                        allow_cross_tz_naive=True,
+                        allow_content_drift=allow_drift,
                     )
                     if merged is None:
+                        if _is_only_unverified_legacy_timestamp(
+                            existing_on_disk,
+                            batch_merged,
+                            allow_content_drift=allow_drift,
+                        ):
+                            ref = external_event_ref(message_id)
+                            if ref not in unverified_timestamp_refs:
+                                unverified_timestamp_refs.append(ref)
                         conflicting_message_ids.add(message_id)
                         accepted.pop(message_id, None)
                         parent_candidates.pop(message_id, None)
@@ -1253,13 +1405,21 @@ def ingest_lark_event_inbox(
                 continue
             batch_observations[message_id] = event
             if existing_on_disk is not None:
+                allow_drift = message_id in mutable_content_ids
                 merged = _reconcile_same_batch_event(
                     existing_on_disk,
                     event,
-                    allow_content_drift=message_id in mutable_content_ids,
-                    allow_cross_tz_naive=True,
+                    allow_content_drift=allow_drift,
                 )
                 if merged is None:
+                    if _is_only_unverified_legacy_timestamp(
+                        existing_on_disk,
+                        event,
+                        allow_content_drift=allow_drift,
+                    ):
+                        ref = external_event_ref(message_id)
+                        if ref not in unverified_timestamp_refs:
+                            unverified_timestamp_refs.append(ref)
                     conflicting_message_ids.add(message_id)
                     accepted.pop(message_id, None)
                     parent_candidates.pop(message_id, None)
@@ -1314,9 +1474,16 @@ def ingest_lark_event_inbox(
                         seeded,
                         batch_observations[message_id],
                         allow_content_drift=allow_drift,
-                        allow_cross_tz_naive=True,
                     )
                     if merged is None:
+                        if seeded is not None and _is_only_unverified_legacy_timestamp(
+                            seeded,
+                            batch_observations[message_id],
+                            allow_content_drift=allow_drift,
+                        ):
+                            ref = external_event_ref(message_id)
+                            if ref not in unverified_timestamp_refs:
+                                unverified_timestamp_refs.append(ref)
                         conflicting_message_ids.add(message_id)
                         invalid_count += 1
                         continue
@@ -1326,7 +1493,6 @@ def ingest_lark_event_inbox(
                             path,
                             merged,
                             allow_content_drift=allow_drift,
-                            allow_cross_tz_naive=True,
                         )
 
     if recover_history_parent:
@@ -1339,18 +1505,25 @@ def ingest_lark_event_inbox(
             item_time = item.get("create_time")
             if item_time:
                 disk_time = disk_item.get("create_time")
+                qualified_item_time = _qualified_verified_create_time(
+                    item_time, item.get("create_time_tz")
+                )
                 if not disk_time:
-                    verified_times_out[mid] = str(item_time)
+                    verified_times_out[mid] = qualified_item_time
                 else:
                     parsed_item = _parse_create_time(item_time)
                     parsed_disk = _parse_create_time(disk_time)
                     if (
                         parsed_item is not None
                         and parsed_disk is not None
-                        and _create_time_evidence_rank(parsed_item)
-                        > _create_time_evidence_rank(parsed_disk)
+                        and _create_time_evidence_rank(
+                            parsed_item, item.get("create_time_tz")
+                        )
+                        > _create_time_evidence_rank(
+                            parsed_disk, disk_item.get("create_time_tz")
+                        )
                     ):
-                        verified_times_out[mid] = str(item_time)
+                        verified_times_out[mid] = qualified_item_time
             id_fields = {
                 key: str(item[key])
                 for key in ("root_id", "thread_id")
@@ -1373,6 +1546,11 @@ def ingest_lark_event_inbox(
             {
                 "verified_create_times": verified_times_out,
                 "verified_identities": verified_identities_out,
+                **(
+                    {"unverified_timestamp_refs": unverified_timestamp_refs}
+                    if unverified_timestamp_refs
+                    else {}
+                ),
             }
             if recover_history_parent
             else {}
