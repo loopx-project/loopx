@@ -402,3 +402,173 @@ def test_replan_context_and_action_packet_surface_and_suppress_backlog_hygiene(
         ),
     )
     assert "backlog_hygiene_triage" not in suppressed_packet
+
+
+def test_quota_and_replan_invalidate_stale_ack_when_17th_high_item_dependency_changes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _forbid_node_subprocess(monkeypatch)
+
+    def _seventeen_high_items(item_17_target: str) -> list[dict[str, Any]]:
+        rows: list[dict[str, Any]] = [
+            {
+                "todo_id": "todo_open_active",
+                "role": "agent",
+                "status": "open",
+                "task_class": "advancement_task",
+                "action_kind": "implement",
+                "claimed_by": "builder-a",
+                "priority": "P1",
+                "text": "[P1] Keep executing active work",
+                "updated_at": "2026-12-07T09:00:00Z",
+            },
+        ]
+        for idx in range(1, 18):
+            num = f"{idx:02d}"
+            target = item_17_target if idx == 17 else f"todo_missing_{num}"
+            rows.append(
+                {
+                    "todo_id": f"todo_high_{num}",
+                    "role": "agent",
+                    "status": "deferred",
+                    "task_class": "advancement_task",
+                    "claimed_by": "builder-a",
+                    "priority": "P1",
+                    "text": f"[P1] Deferred dangling item {num}",
+                    "resume_when": f"todo_done:{target}",
+                    "resume_ready": False,
+                    "updated_at": "2026-12-06T00:00:00Z",
+                }
+            )
+        return rows
+
+    initial_items = _seventeen_high_items("todo_missing_17_a")
+    first = build_quota_should_run(
+        _status_payload(agent_items=initial_items),
+        goal_id="demo-hygiene-goal",
+        agent_id="builder-a",
+    )
+    hygiene1 = first["todo_backlog_hygiene"]
+    assert hygiene1["totals"]["high_severity_count"] == 17
+    assert len(hygiene1["findings"]) == 16
+    assert hygiene1["truncated_finding_count"] == 1
+    assert all(f["todo_id"] != "todo_high_17" for f in hygiene1["findings"])
+    assert first["goal_frontier_projection"]["backlog_hygiene_triage"]["triage_recommended"] is True
+
+    digest1 = hygiene1["summary_digest"]
+    accepted_ack_run = {
+        "goal_id": "demo-hygiene-goal",
+        "agent_id": "builder-a",
+        "generated_at": "2026-12-07T11:00:00Z",
+        "classification": "autonomous_replan_ack",
+        "autonomous_replan_ack": {
+            "schema_version": "autonomous_replan_ack_v0",
+            "recorded": True,
+            "agent_id": "builder-a",
+            "generated_at": "2026-12-07T11:00:00Z",
+            "semantic_delta": {
+                "schema_version": "replan_semantic_delta_v0",
+                "accepted": True,
+                "outcomes": ["fresh_vision_path_outcome"],
+            },
+        },
+        "agent_vision": {
+            "path_delta": {
+                "evidence_refs": [f"backlog-hygiene:{digest1}"],
+            }
+        },
+    }
+
+    # Negative case: unchanged 17-item backlog continues to be cleanly suppressed by the accepted ACK.
+    unchanged = build_quota_should_run(
+        _status_payload(agent_items=initial_items, latest_runs=[accepted_ack_run]),
+        goal_id="demo-hygiene-goal",
+        agent_id="builder-a",
+    )
+    hygiene_unchanged = unchanged["todo_backlog_hygiene"]
+    assert hygiene_unchanged["summary_digest"] == digest1
+    assert len(hygiene_unchanged["findings"]) == 16
+    assert hygiene_unchanged["truncated_finding_count"] == 1
+    assert hygiene_unchanged["replan_triage_hint"]["suppressed_by_digest"] is True
+    assert hygiene_unchanged["replan_triage_hint"]["triage_recommended"] is False
+    assert "backlog_hygiene_triage" not in unchanged["goal_frontier_projection"]
+
+    # Positive case: mutating item #17's dependency target outside the 16-item display window
+    # changes summary_digest, invalidates the old ACK, and re-emits backlog_hygiene_triage.
+    mutated_items = _seventeen_high_items("todo_missing_17_b")
+    after_mutation = build_quota_should_run(
+        _status_payload(agent_items=mutated_items, latest_runs=[accepted_ack_run]),
+        goal_id="demo-hygiene-goal",
+        agent_id="builder-a",
+    )
+    hygiene_mutated = after_mutation["todo_backlog_hygiene"]
+    assert len(hygiene_mutated["findings"]) == 16
+    assert hygiene_mutated["truncated_finding_count"] == 1
+    assert all(f["todo_id"] != "todo_high_17" for f in hygiene_mutated["findings"])
+    assert hygiene_mutated["summary_digest"] != digest1
+    assert hygiene_mutated["replan_triage_hint"]["already_triaged"] is False
+    assert hygiene_mutated["replan_triage_hint"]["suppressed_by_digest"] is False
+    assert hygiene_mutated["replan_triage_hint"]["triage_recommended"] is True
+    assert after_mutation["goal_frontier_projection"]["backlog_hygiene_triage"]["triage_recommended"] is True
+    assert (
+        after_mutation["goal_frontier_projection"]["backlog_hygiene_triage"]["summary_digest"]
+        == hygiene_mutated["summary_digest"]
+    )
+
+    # Same contract holds on replan_context + replan_action_packet.
+    obligation: dict[str, Any] = {
+        "schema_version": "autonomous_replan_obligation_v0",
+        "required": True,
+        "obligation_id": "replan-17items-012345",
+        "agent_id": "builder-a",
+        "triggers": [{"kind": "workspace_guard_stall"}],
+        "stop_condition": "stop if owner action is required",
+    }
+    unchanged_ctx = cast(
+        dict[str, Any],
+        build_replan_context(
+            obligation,
+            goal_id="demo-hygiene-goal",
+            agent_id="builder-a",
+            newest_first_runs=(),
+            todo_items=initial_items,
+            observed_at="2026-12-07T12:00:00Z",
+            triaged_backlog_hygiene_digests=[digest1],
+        ),
+    )
+    assert unchanged_ctx["todo_backlog_hygiene"]["replan_triage_hint"]["suppressed_by_digest"] is True
+    unchanged_pkt = cast(
+        dict[str, Any],
+        build_replan_action_packet(
+            {**obligation, "replan_context": unchanged_ctx},
+            goal_id="demo-hygiene-goal",
+            agent_id="builder-a",
+        ),
+    )
+    assert "backlog_hygiene_triage" not in unchanged_pkt
+
+    mutated_ctx = cast(
+        dict[str, Any],
+        build_replan_context(
+            obligation,
+            goal_id="demo-hygiene-goal",
+            agent_id="builder-a",
+            newest_first_runs=(),
+            todo_items=mutated_items,
+            observed_at="2026-12-07T12:00:00Z",
+            triaged_backlog_hygiene_digests=[digest1],
+        ),
+    )
+    assert mutated_ctx["todo_backlog_hygiene"]["summary_digest"] == hygiene_mutated["summary_digest"]
+    assert mutated_ctx["todo_backlog_hygiene"]["replan_triage_hint"]["suppressed_by_digest"] is False
+    assert mutated_ctx["todo_backlog_hygiene"]["replan_triage_hint"]["triage_recommended"] is True
+    mutated_pkt = cast(
+        dict[str, Any],
+        build_replan_action_packet(
+            {**obligation, "replan_context": mutated_ctx},
+            goal_id="demo-hygiene-goal",
+            agent_id="builder-a",
+        ),
+    )
+    assert mutated_pkt["backlog_hygiene_triage"]["triage_recommended"] is True
+    assert mutated_pkt["backlog_hygiene_triage"]["summary_digest"] == hygiene_mutated["summary_digest"]

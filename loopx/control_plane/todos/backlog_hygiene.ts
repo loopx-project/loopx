@@ -187,6 +187,13 @@ function sha256Hex(text: string): string {
   return crypto.createHash("sha256").update(text, "utf8").digest("hex");
 }
 
+function compareNullableStrings(left: string | null, right: string | null): number {
+  if (left === right) return 0;
+  if (left === null) return -1;
+  if (right === null) return 1;
+  return left < right ? -1 : 1;
+}
+
 function optionalTrimmedString(value: unknown): string | null {
   if (typeof value !== "string") return null;
   const trimmed = value.trim();
@@ -668,7 +675,7 @@ export function triageTodoBacklogHygiene(
       (a, b) =>
         b.high_severity_findings - a.high_severity_findings ||
         b.blocked_findings + b.deferred_findings - (a.blocked_findings + a.deferred_findings) ||
-        a.owner.localeCompare(b.owner),
+        compareNullableStrings(a.owner, b.owner),
     );
 
   const reportBody = {
@@ -695,19 +702,15 @@ export function triageTodoBacklogHygiene(
     truncated_finding_count: truncatedFindingCount,
   };
 
-  // Content-addressed anti-spin digest: hash the structural backlog state
-  // (excluding wall-clock `observed_at` and elapsed hour counters) so an
-  // unchanged backlog yields the exact same `summary_digest` across ticks
-  // while any status, owner, dependency, severity, or threshold-crossing
-  // transition immediately produces a new digest.
-  const digestBasis = {
-    schema_version: TODO_BACKLOG_HYGIENE_SCHEMA_VERSION,
-    agent_id: agentId,
-    thresholds: reportBody.thresholds,
-    totals: reportBody.totals,
-    counts_by_finding: countsByFinding,
-    owner_breakdown: ownerBreakdown,
-    findings: boundedFindings.map((finding) => ({
+  // Content-addressed anti-spin digest: hash the full canonical structural backlog
+  // state across ALL findings (excluding wall-clock `observed_at`, elapsed hour
+  // counters, display-window truncation `max_findings`/`truncated_finding_count`,
+  // and presentation sort order) so an unchanged backlog yields the exact same
+  // `summary_digest` across ticks and display windows while any status, owner,
+  // dependency, severity, or threshold-crossing transition — including items
+  // outside `max_findings` — immediately produces a new digest.
+  const canonicalDigestFindings = allFindings
+    .map((finding) => ({
       todo_id: finding.todo_id,
       status: finding.status,
       claimed_by: finding.claimed_by,
@@ -716,8 +719,30 @@ export function triageTodoBacklogHygiene(
       severity: finding.severity,
       recommended_action: finding.recommended_action,
       target_todo_id: finding.target_todo_id,
-    })),
-    truncated_finding_count: truncatedFindingCount,
+    }))
+    .sort(
+      (left, right) =>
+        compareNullableStrings(left.todo_id, right.todo_id) ||
+        compareNullableStrings(left.finding_code, right.finding_code) ||
+        compareNullableStrings(left.severity, right.severity) ||
+        compareNullableStrings(left.status, right.status) ||
+        compareNullableStrings(left.claimed_by, right.claimed_by) ||
+        compareNullableStrings(left.priority, right.priority) ||
+        compareNullableStrings(left.recommended_action, right.recommended_action) ||
+        compareNullableStrings(left.target_todo_id, right.target_todo_id),
+    );
+
+  const digestBasis = {
+    schema_version: TODO_BACKLOG_HYGIENE_SCHEMA_VERSION,
+    agent_id: agentId,
+    thresholds: {
+      stale_blocked_threshold_hours: staleBlockedHours,
+      orphaned_ready_threshold_hours: orphanedReadyHours,
+    },
+    totals: reportBody.totals,
+    counts_by_finding: countsByFinding,
+    owner_breakdown: ownerBreakdown,
+    findings: canonicalDigestFindings,
   };
 
   return {

@@ -509,3 +509,78 @@ test("projectTodoQuotaPlanning computes todo_backlog_hygiene in-process over ful
   assert.equal(wireSuppressed.todo_backlog_hygiene.replan_triage_hint.suppressed_by_digest, true);
   assert.equal(wireSuppressed.todo_backlog_hygiene.replan_triage_hint.triage_recommended, false);
 });
+
+test("summary_digest hashes all high-severity findings beyond the 16-item display window and stays presentation-order invariant", () => {
+  const buildSeventeenHighTodos = (item17Target: string) =>
+    Array.from({ length: 17 }, (_, idx) => {
+      const num = String(idx + 1).padStart(2, "0");
+      return {
+        todo_id: `todo_high_${num}`,
+        status: "deferred",
+        claimed_by: "agent-a",
+        priority: "P1",
+        resume_when: idx === 16 ? `todo_done:${item17Target}` : `todo_done:todo_missing_${num}`,
+        resume_ready: false,
+        updated_at: "2026-12-06T00:00:00Z",
+      };
+    });
+
+  const initialTodos = buildSeventeenHighTodos("todo_missing_17_a");
+  const first = projectTodoBacklogHygieneTriage({
+    todos: initialTodos,
+    options: { observed_at: "2026-12-07T10:00:00Z", agent_id: "agent-a", max_findings: 16 },
+  });
+
+  // Display window stays bounded to 16 while totals reflect all 17 high-severity items.
+  assert.equal(first.totals.high_severity_count, 17);
+  assert.equal(first.totals.actionable_hygiene_count, 17);
+  assert.equal(first.findings.length, 16);
+  assert.equal(first.truncated_finding_count, 1);
+  assert.equal(
+    first.findings.some((finding) => finding.todo_id === "todo_high_17"),
+    false,
+  );
+  assert.equal(first.replan_triage_hint.triage_recommended, true);
+  assert.equal(first.replan_triage_hint.suppressed_by_digest, false);
+
+  // Digest is invariant to display window size (16 vs 17), input order, and wall-clock ticks.
+  const widerWindow = projectTodoBacklogHygieneTriage({
+    todos: [...initialTodos].reverse(),
+    options: { observed_at: "2026-12-07T14:00:00Z", agent_id: "agent-a", max_findings: 17 },
+  });
+  assert.equal(widerWindow.findings.length, 17);
+  assert.equal(widerWindow.truncated_finding_count, 0);
+  assert.equal(widerWindow.summary_digest, first.summary_digest);
+
+  // Negative case: unchanged 17-item backlog keeps same digest and old ACK suppresses duplicate triage.
+  const unchangedReplay = projectTodoBacklogHygieneTriage({
+    todos: initialTodos,
+    options: { observed_at: "2026-12-07T15:00:00Z", agent_id: "agent-a", max_findings: 16 },
+    prior_triaged_digests: [first.summary_digest],
+  });
+  assert.equal(unchangedReplay.summary_digest, first.summary_digest);
+  assert.equal(unchangedReplay.findings.length, 16);
+  assert.equal(unchangedReplay.truncated_finding_count, 1);
+  assert.equal(unchangedReplay.replan_triage_hint.already_triaged, true);
+  assert.equal(unchangedReplay.replan_triage_hint.suppressed_by_digest, true);
+  assert.equal(unchangedReplay.replan_triage_hint.triage_recommended, false);
+
+  // Positive case: changing item #17's dependency target outside the 16-item display window
+  // changes summary_digest, invalidates the old ACK, and re-emits triage_recommended=true.
+  const mutatedTodos = buildSeventeenHighTodos("todo_missing_17_b");
+  const afterItem17Mutation = projectTodoBacklogHygieneTriage({
+    todos: mutatedTodos,
+    options: { observed_at: "2026-12-07T15:00:00Z", agent_id: "agent-a", max_findings: 16 },
+    prior_triaged_digests: [first.summary_digest],
+  });
+  assert.equal(afterItem17Mutation.findings.length, 16);
+  assert.equal(afterItem17Mutation.truncated_finding_count, 1);
+  assert.equal(
+    afterItem17Mutation.findings.some((finding) => finding.todo_id === "todo_high_17"),
+    false,
+  );
+  assert.notEqual(afterItem17Mutation.summary_digest, first.summary_digest);
+  assert.equal(afterItem17Mutation.replan_triage_hint.already_triaged, false);
+  assert.equal(afterItem17Mutation.replan_triage_hint.suppressed_by_digest, false);
+  assert.equal(afterItem17Mutation.replan_triage_hint.triage_recommended, true);
+});
