@@ -838,13 +838,15 @@ def _extract_turn_response_markdown(response: object) -> str:
 
     ``ChatStore`` stores ``turn["response"]`` as a ``loopx_chat_agent_response_v0``
     mapping containing ``message``. Never leak a raw Python dict ``repr`` or JSON
-    envelope to Feishu.
+    envelope to Feishu, while preserving ordinary JSON-shaped plain-text answers.
     """
+    from ...chat import CHAT_AGENT_RESPONSE_SCHEMA_VERSION
+
     if isinstance(response, Mapping):
         message = response.get("message")
         return str(message).strip() if isinstance(message, str) else ""
     text = str(response or "").strip()
-    if text.startswith("{") and "loopx_chat_agent_response_v0" in text:
+    if text.startswith("{") and CHAT_AGENT_RESPONSE_SCHEMA_VERSION in text:
         parsed: object = None
         try:
             parsed = json.loads(text)
@@ -853,7 +855,10 @@ def _extract_turn_response_markdown(response: object) -> str:
                 parsed = ast.literal_eval(text)
             except (SyntaxError, ValueError):
                 parsed = None
-        if isinstance(parsed, Mapping):
+        if (
+            isinstance(parsed, Mapping)
+            and parsed.get("schema_version") == CHAT_AGENT_RESPONSE_SCHEMA_VERSION
+        ):
             message = parsed.get("message")
             return str(message).strip() if isinstance(message, str) else ""
     return text

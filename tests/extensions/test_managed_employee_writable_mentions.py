@@ -208,8 +208,11 @@ def test_extract_turn_response_markdown_and_reconcile_never_leak_response_dict(
     assert steering._extract_turn_response_markdown(json.dumps(payload, ensure_ascii=False)) == "## 验收报告\n- Link: https://example.com/mr/42"
     assert steering._extract_turn_response_markdown("Plain markdown reply") == "Plain markdown reply"
     assert steering._extract_turn_response_markdown({"schema_version": "loopx_chat_agent_response_v0"}) == ""
+    plain_json_mentioning_schema = '{"example": "loopx_chat_agent_response_v0", "note": "protocol doc"}'
+    assert steering._extract_turn_response_markdown(plain_json_mentioning_schema) == plain_json_mentioning_schema
 
-    # End-to-end delivery + reconcile path with a real dict turn["response"].
+    # End-to-end delivery + reconcile path across typed dict, legacy string envelope,
+    # and an ordinary JSON-shaped plain-text answer mentioning the schema name.
     _collector, inbox_a, _ = _write_dual_route_collector(tmp_path)
     ingest_lark_event_inbox(
         project=tmp_path,
@@ -217,12 +220,13 @@ def test_extract_turn_response_markdown_and_reconcile_never_leak_response_dict(
         events=[
             {
                 "schema_version": "lark_event_inbox_event_v0",
-                "event_id": "evt_1",
-                "message_id": "om_dict_test",
+                "event_id": f"evt_{idx}",
+                "message_id": f"om_dict_test_{idx}",
                 "route_key": "group_a",
                 "content": "@Context Bot ship report",
                 "mentions": [{"name": "Context Bot", "id": {"open_id": "cli_test"}}],
             }
+            for idx in (1, 2, 3)
         ],
         execute=True,
     )
@@ -234,29 +238,6 @@ def test_extract_turn_response_markdown_and_reconcile_never_leak_response_dict(
         "continue_goal": True,
         "continuation_reply_routes": ["group_a"],
     }
-    turn = {
-        "turn_id": "turn-1",
-        "status": "completed",
-        "response": payload,
-    }
-    store = Mock()
-    store.load_turn.return_value = turn
-    store.load_session.return_value = session
-    controller = SimpleNamespace(coordination_runtime_root=runtime_root, store=store)
-
-    steering._record_managed_delivery_binding(
-        runtime_root=runtime_root,
-        session_id="sess-1",
-        turn_id="turn-1",
-        goal_id="demo",
-        agent_id="worker",
-        kind="idle_enqueue",
-        route="group_a",
-        message_id="om_dict_test",
-        client_ingress_id="ing-1",
-        project=tmp_path,
-        config_path=inbox_a,
-    )
 
     delivered_texts: list[str] = []
 
@@ -267,20 +248,44 @@ def test_extract_turn_response_markdown_and_reconcile_never_leak_response_dict(
             "reply_verified": True,
             "source_acknowledged": True,
             "reaction_cleanup_verified": True,
-            "reply_message_id": "om_reply_1",
+            "reply_message_id": f"om_reply_{len(delivered_texts)}",
         }
 
     monkeypatch.setattr(steering, "deliver_lark_markdown_reply", fake_deliver_lark_markdown_reply)
 
-    outcomes = steering._reconcile_turn_binding_if_terminal(
-        controller,
-        session_id="sess-1",
-        turn_id="turn-1",
-        fallback_session=session,
-    )
-    assert outcomes and outcomes[0]["status"] == "delivered"
-    assert delivered_texts == ["## 验收报告\n- Link: https://example.com/mr/42"]
-    assert all("loopx_chat_agent_response_v0" not in txt for txt in delivered_texts)
+    cases = [
+        ("turn-1", "om_dict_test_1", "ing-1", payload, "## 验收报告\n- Link: https://example.com/mr/42"),
+        ("turn-2", "om_dict_test_2", "ing-2", repr(payload), "## 验收报告\n- Link: https://example.com/mr/42"),
+        ("turn-3", "om_dict_test_3", "ing-3", plain_json_mentioning_schema, plain_json_mentioning_schema),
+    ]
+    for turn_id, msg_id, ingress_id, raw_response, expected_text in cases:
+        turn = {"turn_id": turn_id, "status": "completed", "response": raw_response}
+        store = Mock()
+        store.load_turn.return_value = turn
+        store.load_session.return_value = session
+        controller = SimpleNamespace(coordination_runtime_root=runtime_root, store=store)
+        steering._record_managed_delivery_binding(
+            runtime_root=runtime_root,
+            session_id="sess-1",
+            turn_id=turn_id,
+            goal_id="demo",
+            agent_id="worker",
+            kind="idle_enqueue",
+            route="group_a",
+            message_id=msg_id,
+            client_ingress_id=ingress_id,
+            project=tmp_path,
+            config_path=inbox_a,
+        )
+        delivered_texts.clear()
+        outcomes = steering._reconcile_turn_binding_if_terminal(
+            controller,
+            session_id="sess-1",
+            turn_id=turn_id,
+            fallback_session=session,
+        )
+        assert outcomes and outcomes[0]["status"] == "delivered"
+        assert delivered_texts == [expected_text]
 
 
 def test_format_mention_steering_message_includes_direct_execution_and_todo_registration(tmp_path: Path):
