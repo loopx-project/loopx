@@ -1968,7 +1968,7 @@ def test_codex_cli_restores_raw_context_when_prefetch_source_disappears_at_launc
 
     original_guarded_turn = codex_cli.run_guarded_oar_turn
 
-    def remove_source_at_launch(*args, launch_guard=None, **kwargs):
+    def remove_source_at_launch(client, *args, launch_guard=None, **kwargs):
         @contextmanager
         def remove_before_delivery():
             with (launch_guard() if launch_guard is not None else nullcontext()):
@@ -1976,7 +1976,7 @@ def test_codex_cli_restores_raw_context_when_prefetch_source_disappears_at_launc
                     capture.unlink()
                 yield
 
-        return original_guarded_turn(*args, launch_guard=remove_before_delivery, **kwargs)
+        return original_guarded_turn(client, *args, launch_guard=remove_before_delivery, **kwargs)
 
     monkeypatch.setattr(executor, "_build_staged_dispatch_request", request_with_raw_context)
     monkeypatch.setattr(codex_cli, "run_guarded_oar_turn", remove_source_at_launch)
@@ -2001,6 +2001,7 @@ def test_codex_cli_restores_raw_context_when_prefetch_source_disappears_at_launc
     ])
     result = json.loads(capsys.readouterr().out)
     assert code == 0 and result["status"] == "committed", result
+    assert not capture.exists()
     prompt = prompt_path.read_text(encoding="utf-8")
     delivered = json.loads(prompt.split("Turn request:\n", 1)[1])
     assert delivered["exploratory_context"] == raw_history
