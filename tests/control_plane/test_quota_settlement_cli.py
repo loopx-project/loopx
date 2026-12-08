@@ -4221,7 +4221,9 @@ def test_admitted_replan_reviews_a_bounded_scope_of_unconditioned_blocked_work(
     ))
     state.write_text(state.read_text() + "".join(rows))
     _initialize_fixture_authority(project, runtime, provider=provider, handoff_mode="hard_lease")
-    rc, guard = _check_codex_quota(registry_path, runtime, "backlog-review-native-fixture")
+    guard_args = ("quota", "should-run", "--codex-app", "--goal-id", GOAL_ID, "--agent-id", AGENT_ID)
+    rc, guard = _run_cli(registry_path, runtime, *guard_args, "--write-projection-cache",
+                         "--turn-instance-id", "backlog-review-native-fixture")
     assert rc == 0 and guard["decision"] == "autonomous_replan_required", guard.get("reason")
     context = guard["autonomous_replan_obligation"]["replan_context"]
     review = context["backlog_hygiene"]
@@ -4232,16 +4234,52 @@ def test_admitted_replan_reviews_a_bounded_scope_of_unconditioned_blocked_work(
     assert review["truncated_finding_count"] == 3
     capture = tmp_path / "backlog-replan.json"
     capture.write_text(json.dumps(guard))
-    rc, staged = _run_cli(
-        registry_path, runtime, "quota", "replan-view",
-        "--decision-file", str(capture), "--source-hash", guard["contract_binding"]["content_hash"],
-        "--replan-stage", "review",
+    review_args = (
+        "quota", "replan-view", "--decision-file", str(capture),
+        "--source-hash", guard["contract_binding"]["content_hash"], "--replan-stage", "review",
     )
+    rc, staged = _run_cli(registry_path, runtime, *review_args)
     assert rc == 0 and staged["backlog_hygiene"] == review, staged.get("reason")
     assert _spend_run_count(runtime) == 0
     rc, unchanged = _run_cli(registry_path, runtime, "todo", "list",
                              "--goal-id", GOAL_ID, "--todo-id", sorted(found)[0])
     assert rc == 0 and unchanged["todo"]["status"] == "blocked"
+
+    # A changed canonical source can add a real user gate between observations.
+    rc, gate = _run_cli(
+        registry_path, runtime, "todo", "add", "--goal-id", GOAL_ID, "--role", "user",
+        "--agent-id", AGENT_ID, "--task-class", "user_gate", "--blocks-agent", AGENT_ID,
+        "--text", "Decide whether to continue this lane.",
+    )
+    assert rc == 0, gate.get("reason")
+    rc, gated = _run_cli(registry_path, runtime, *guard_args, "--use-projection-cache",
+                         "--turn-instance-id", "backlog-review-human-gate-fixture")
+    assert rc == 0 and gated["normal_delivery_allowed"] is False, gated.get("reason")
+    assert gated["decision"] == "autonomous_replan_required"
+    assert gated.get("selected_todo") is None
+    rc, current_gate = _run_cli(
+        registry_path, runtime, "todo", "list", "--goal-id", GOAL_ID, "--todo-id", gate["todo_id"],
+    )
+    assert rc == 0 and current_gate["todo"]["status"] == "open"
+    assert current_gate["todo"]["blocks_agent"] == AGENT_ID
+
+    # Revoke the fixture's writer fence after capturing an authoritative view.
+    # Active State still has plausible rows, and the optional status cache
+    # still contains the earlier snapshot. Neither may certify a new review.
+    from loopx.control_plane.coordination.legacy_writer_fence import legacy_coordination_writer_fence_path
+
+    legacy_coordination_writer_fence_path(runtime_root=runtime, goal_id=GOAL_ID).unlink()
+    rc, degraded = _run_cli(registry_path, runtime, *guard_args, "--use-projection-cache",
+                            "--turn-instance-id", "backlog-review-degraded-fixture")
+    degraded_context = (degraded.get("autonomous_replan_obligation") or {}).get("replan_context") or {}
+    assert rc != 0 or not degraded["normal_delivery_allowed"], degraded.get("reason")
+    assert "backlog_hygiene" not in degraded_context
+
+    # The original staged capture is immutable; a source outage does not
+    # rewrite the previously qualified observation or settle work.
+    rc, replay = _run_cli(registry_path, runtime, *review_args)
+    assert rc == 0 and replay["backlog_hygiene"] == review, replay.get("reason")
+    assert _spend_run_count(runtime) == 0
 
 
 def test_todoless_blocked_replan_settles_read_only_external_evidence_without_worktree(
