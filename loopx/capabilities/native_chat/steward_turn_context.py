@@ -39,6 +39,7 @@ _STEWARD_ADVANCEMENT_INSTRUCTIONS = (
     "`context_handoff` (single object or array <=32 of {goal_id, agent_id, brief} with `schema_version='collaboration_brief_v0'` and `inputs=[]` when referencing URLs/PRs, restricted to `context_delegation.targets`), "
     "`steward_owner_report` (optional non-empty Markdown string <=24000 chars or `{markdown}` delivered once directly to the bound Steward App and Feishu conversation; omit or set `null` when silent/no report should be sent), "
     "and `steward_user_actions` (array <=16 of {dedupe_key, priority:'P0'|'P1'|'P2', text}; do NOT emit per-PR `steward_user_actions` when the monitor prompt asks for an aggregated report). Keep each `work_evidence` and `validation_evidence` item <=200 chars (1-8 items, <=1200 chars total per field). Set `result_kind='validated_completion'` when triage/handoff/report/user-action preparation is complete.\n"
+    "When `signal_snapshot.repository_snapshot.repositories` spans multiple repositories, each PR item carries `repository` (`owner/repo`); deduplicate by `owner/repo#PR@headRefOid` and never leak private-repository code, manifests, or internal details into public repositories or public channels.\n"
     "Steward monitor & dedupe context (data):\n"
 )
 
