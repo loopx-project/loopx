@@ -7,17 +7,23 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import pytest
+
 from loopx.chat.oar_chat_adapter import OarChatAdapter
+from loopx.chat_agent import CodexChatAgentError, CodexChatTimeoutError
 from loopx.chat_runtime import ChatRuntimeController
 from loopx.chat_store import ChatSessionStore
 from loopx.extensions.lark import managed_inbox_steering as steering
 from loopx.extensions.lark.event_inbox import ingest_lark_event_inbox
+from loopx.hosts.oar_client import OarHostError
 from tests.extensions.test_managed_inbox_steering import _write_dual_route_collector
 
 
 class _FakeOarClient:
-    def __init__(self) -> None:
+    def __init__(self, *, error: Exception | None = None) -> None:
         self.prompts: list[str] = []
+        self.calls: list[dict[str, object]] = []
+        self.error = error
 
     def open_session(self, params: dict[str, object], *, timeout: float = 60.0) -> dict[str, object]:
         return {
@@ -31,11 +37,15 @@ class _FakeOarClient:
         prepare,
         *,
         on_event=None,
-        timeout: float = 600.0,
+        timeout: float | None = None,
+        idle_timeout: float | None = None,
         launch_guard=None,
     ) -> dict[str, object]:
         payload = prepare()
         self.prompts.append(str(payload.get("input") or ""))
+        self.calls.append({"timeout": timeout, "idle_timeout": idle_timeout})
+        if self.error is not None:
+            raise self.error
         response_text = "Executed directly."
         if on_event is not None:
             on_event(
@@ -302,3 +312,69 @@ def test_format_mention_steering_message_includes_direct_execution_and_todo_regi
     assert "todo add --goal-id demo-goal --role agent --claimed-by worker-a" in text
     assert "lark-inbox reply" in text
     assert "lark-inbox ack" in text
+
+
+def test_oar_chat_adapter_uses_idle_timeout_without_hard_wall_clock_guillotine(tmp_path: Path):
+    """OarChatAdapter disables hard wall-clock timeouts by default, uses idle_timeout_sec=600.0, and preserves session health on timeout."""
+    client = _FakeOarClient()
+    adapter = OarChatAdapter.start(
+        runtime_id="antigravity",
+        display_name="Antigravity",
+        work_dir=tmp_path,
+        permission_mode="unrestricted_explicit",
+        oar_client=client,  # type: ignore[arg-type]
+    )
+    adapter.start_turn("Run a long-horizon engineering turn.")
+    assert client.calls == [{"timeout": None, "idle_timeout": 600.0}]
+    assert adapter._unhealthy is False
+
+    # Inactivity timeout raises CodexChatTimeoutError(error_code="idle_timeout") without marking session unhealthy.
+    idle_client = _FakeOarClient(
+        error=OarHostError("oar_idle_timeout", "OAR prompt timed out waiting for activity", failure_kind="executor_timeout")
+    )
+    idle_adapter = OarChatAdapter.start(
+        runtime_id="antigravity",
+        display_name="Antigravity",
+        work_dir=tmp_path,
+        permission_mode="unrestricted_explicit",
+        oar_client=idle_client,  # type: ignore[arg-type]
+    )
+    with pytest.raises(CodexChatTimeoutError) as idle_exc:
+        idle_adapter.start_turn("Stalled turn.")
+    assert idle_exc.value.error_code == "idle_timeout"
+    assert idle_adapter._unhealthy is False
+
+    # Explicit hard_timeout_sec forwards timeout and raises CodexChatTimeoutError(error_code="hard_timeout") without poisoning session.
+    hard_client = _FakeOarClient(
+        error=OarHostError("oar_prompt_timeout", "OAR prompt timed out waiting for turn completion", failure_kind="executor_timeout")
+    )
+    hard_adapter = OarChatAdapter.start(
+        runtime_id="antigravity",
+        display_name="Antigravity",
+        work_dir=tmp_path,
+        permission_mode="unrestricted_explicit",
+        hard_timeout_sec=45.0,
+        idle_timeout_sec=120.0,
+        oar_client=hard_client,  # type: ignore[arg-type]
+    )
+    with pytest.raises(CodexChatTimeoutError) as hard_exc:
+        hard_adapter.start_turn("Hard-capped turn.")
+    assert hard_client.calls == [{"timeout": 45.0, "idle_timeout": 120.0}]
+    assert hard_exc.value.error_code == "hard_timeout"
+    assert hard_adapter._unhealthy is False
+
+    # Non-timeout OAR host errors still mark the adapter unhealthy and raise CodexChatAgentError.
+    lost_client = _FakeOarClient(
+        error=OarHostError("oar_session_unavailable", "session disconnected", failure_kind="transport_lost")
+    )
+    lost_adapter = OarChatAdapter.start(
+        runtime_id="antigravity",
+        display_name="Antigravity",
+        work_dir=tmp_path,
+        permission_mode="unrestricted_explicit",
+        oar_client=lost_client,  # type: ignore[arg-type]
+    )
+    with pytest.raises(CodexChatAgentError) as lost_exc:
+        lost_adapter.start_turn("Disconnected turn.")
+    assert not isinstance(lost_exc.value, CodexChatTimeoutError)
+    assert lost_adapter._unhealthy is True

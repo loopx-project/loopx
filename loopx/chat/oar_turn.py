@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import threading
 import uuid
 from collections.abc import Callable, Iterator
@@ -15,6 +16,16 @@ from ..hosts.oar_client import (
 )
 
 
+def _accepts_kwarg(fn: object, name: str) -> bool:
+    try:
+        params = inspect.signature(fn).parameters  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return True
+    return name in params or any(
+        p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
+
+
 class OarChatTurn:
     def __init__(self) -> None:
         self.id = uuid.uuid4().hex
@@ -24,7 +35,8 @@ class OarChatTurn:
 
     def prompt(
         self, client: OarSessionClient, key: str, params: Callable[[], dict[str, object]],
-        *, on_event: StreamEventCallback, timeout: float | None,
+        *, on_event: StreamEventCallback, timeout: float | None = None,
+        idle_timeout: float | None = None,
         launch_guard: Callable[[], AbstractContextManager[object]] | None = None,
     ) -> dict[str, object]:
         done = threading.Event()
@@ -40,6 +52,8 @@ class OarChatTurn:
 
         try:
             kwargs: dict[str, object] = {"on_event": on_event, "timeout": timeout}
+            if idle_timeout is not None and _accepts_kwarg(client.prompt_stream, "idle_timeout"):
+                kwargs["idle_timeout"] = idle_timeout
             if launch_guard is not None:
                 kwargs["launch_guard"] = launch_guard
             return client.prompt_stream(prepare, **kwargs)

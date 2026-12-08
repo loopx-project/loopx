@@ -18,7 +18,7 @@ from typing import Any, Callable
 import uuid
 
 from ..chat import VisibleResponseStreamFilter, _turn_prompt, parse_agent_response
-from ..chat_agent import CodexChatAgentError, _host_tool_gate
+from ..chat_agent import CodexChatAgentError, CodexChatTimeoutError, _host_tool_gate
 from ..hosts.oar_client import (
     OAR_TERMINAL_SESSION_REJECTIONS,
     OarHostError,
@@ -98,6 +98,8 @@ class OarChatAdapter:
     service_tier: str | None = None
     resumed: bool = False
     permission_mode: str = "read_only"
+    idle_timeout_sec: float | None = 600.0
+    hard_timeout_sec: float | None = None
     oar_client: OarSessionClient | None = None
     oar_scripted_turns: list[dict[str, Any]] | None = None
     _oar_session_key: str | None = field(default=None, init=False, repr=False)
@@ -135,6 +137,8 @@ class OarChatAdapter:
         model: str | None = None,
         reasoning_effort: str | None = None,
         permission_mode: str = "read_only",
+        idle_timeout_sec: float | None = 600.0,
+        hard_timeout_sec: float | None = None,
         oar_client: OarSessionClient | None = None,
         oar_scripted_turns: list[dict[str, Any]] | None = None,
     ) -> "OarChatAdapter":
@@ -163,6 +167,8 @@ class OarChatAdapter:
             requested_reasoning_effort=reasoning_effort,
             resumed=bool(resume_thread_id),
             permission_mode=permission_mode,
+            idle_timeout_sec=idle_timeout_sec,
+            hard_timeout_sec=hard_timeout_sec,
             oar_client=oar_client,
             oar_scripted_turns=oar_scripted_turns,
         )
@@ -433,10 +439,30 @@ class OarChatAdapter:
         )
         try:
             prompt_result = turn.prompt(
-                client, session_key, lambda: {"sessionKey": session_key, "input": prompt},
-                on_event=on_stream_event, timeout=600.0, launch_guard=launch_guard,
+                client,
+                session_key,
+                lambda: {"sessionKey": session_key, "input": prompt},
+                on_event=on_stream_event,
+                timeout=self.hard_timeout_sec,
+                idle_timeout=self.idle_timeout_sec,
+                launch_guard=launch_guard,
             )
         except OarHostError as exc:
+            if exc.code in {"oar_prompt_timeout", "oar_idle_timeout"} or exc.failure_kind == "executor_timeout":
+                # The streaming client has already handled cancellation for this turn;
+                # keep the persistent OAR session healthy for subsequent turns.
+                hard_expired = exc.code != "oar_idle_timeout" and self.hard_timeout_sec is not None
+                error_code = "hard_timeout" if hard_expired else "idle_timeout"
+                summary = (
+                    f"{self.display_name} turn reached its hard time limit."
+                    if hard_expired
+                    else f"{self.display_name} turn stopped producing activity."
+                )
+                raise CodexChatTimeoutError(
+                    summary,
+                    error_code=error_code,
+                    gate=_host_tool_gate(summary, "Interrupt the turn or retry in the same session."),
+                ) from exc
             self._unhealthy = True
             raise _oar_chat_error(
                 self.display_name,
