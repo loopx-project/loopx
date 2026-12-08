@@ -15,7 +15,6 @@ import pytest
 from loopx.agent_registry import load_goal_from_registry
 from loopx.capabilities.native_chat.steward_managed_mode import (
     ManagedSessionTurn,
-    prepare_managed_session_route,
 )
 from loopx.chat.endpoint_catalog import oar_chat_endpoints
 from loopx.chat.oar_chat_adapter import OarChatAdapter
