@@ -1051,13 +1051,26 @@ def ingest_lark_event_inbox(
             if event is None:
                 invalid_count += 1
                 continue
-            # Only the live receiver stamps an exact provider Bot mention. Public
-            # ingest and history import cannot supply freshness through event JSON.
-            if (type(live_received_at_ms) is int and live_received_at_ms > 0
-                    and not event.get("historical_context_only") and event.get("sender_type") == "user"
-                    and event.get("target_mention_count") == 1 and isinstance(payload, Mapping)
-                    and isinstance(payload.get("mentions"), list)
-                    and (bot_app_id or bot_open_id)):
+            # Only the live receiver stamps an exact provider Bot mention or
+            # verified reply-to-bot. Public ingest and history import cannot
+            # supply freshness through event JSON.
+            live_bot_mention = (
+                event.get("target_mention_count") == 1
+                and isinstance(payload, Mapping)
+                and isinstance(payload.get("mentions"), list)
+                and (bot_app_id or bot_open_id)
+            )
+            live_verified_reply = (
+                event.get("reply_context_verified") is True
+                and event.get("reply_to_bot") is True
+            )
+            if (
+                type(live_received_at_ms) is int
+                and live_received_at_ms > 0
+                and not event.get("historical_context_only")
+                and event.get("sender_type") == "user"
+                and (live_bot_mention or live_verified_reply)
+            ):
                 event["live_mention_received_at_ms"] = live_received_at_ms
             message_id = event["message_id"]
             if message_id in existing_message_ids or message_id in accepted:
@@ -1098,17 +1111,30 @@ def ingest_lark_event_inbox(
             else:
                 existing_events[mid] = seeded
 
-        for event in parsed_events:
+        for raw_payload, event in zip(events, parsed_events):
             if event is None:
                 invalid_count += 1
                 continue
-            # Only the live receiver stamps an exact provider Bot mention. Public
-            # ingest and history import cannot supply freshness through event JSON.
-            if (type(live_received_at_ms) is int and live_received_at_ms > 0
-                    and not event.get("historical_context_only") and event.get("sender_type") == "user"
-                    and event.get("target_mention_count") == 1 and isinstance(payload, Mapping)
-                    and isinstance(payload.get("mentions"), list)
-                    and (bot_app_id or bot_open_id)):
+            # Only the live receiver stamps an exact provider Bot mention or
+            # verified reply-to-bot. Public ingest and history import cannot
+            # supply freshness through event JSON.
+            live_bot_mention = (
+                event.get("target_mention_count") == 1
+                and isinstance(raw_payload, Mapping)
+                and isinstance(raw_payload.get("mentions"), list)
+                and (bot_app_id or bot_open_id)
+            )
+            live_verified_reply = (
+                event.get("reply_context_verified") is True
+                and event.get("reply_to_bot") is True
+            )
+            if (
+                type(live_received_at_ms) is int
+                and live_received_at_ms > 0
+                and not event.get("historical_context_only")
+                and event.get("sender_type") == "user"
+                and (live_bot_mention or live_verified_reply)
+            ):
                 event["live_mention_received_at_ms"] = live_received_at_ms
             message_id = event["message_id"]
             if message_id in conflicting_message_ids:

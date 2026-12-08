@@ -476,7 +476,7 @@ async function collectReturns(source: InboxSource, page: PeerReturnPage | null =
   let unavailable = 0;
   const folder = join(source.root, "peer-operations", digest(target(source)));
   for (const [index, name] of names(folder, page?.afterOperation ?? "").entries()) {
-    if (index > 0 && index % 128 === 0) await yieldToRuntime();
+    if (index > 0 && index % 16 === 0) await yieldToRuntime();
     const operationId = name.slice(0, -5);
     if (!name.endsWith(".json") || !BARE_SHA256_PATTERN.test(operationId) || operationId < (page?.afterOperation ?? "")) continue;
     const path = join(folder, name);
@@ -670,7 +670,7 @@ async function returnReconciliation(source: InboxSource, params: JsonObject): Pr
   const rows: JsonObject[] = [];
   let open = 0, unknownAge = 0, unreadable = 0, due = 0, oldestKnown: number | null = null;
   for (const [i, name] of files.entries()) {
-    if (i > 0 && i % 128 === 0) await yieldToRuntime();
+    if (i > 0 && i % 16 === 0) await yieldToRuntime();
     if (!name.endsWith(".json") || !BARE_SHA256_PATTERN.test(name.slice(0, -5))) continue;
     try {
       const row = entry(source, name.slice(0, -5));
@@ -753,9 +753,10 @@ function agendaEntry(source: InboxSource, direction: "incoming" | "outgoing", pa
 }
 
 function observeDelegation(source: InboxSource, direction: "incoming" | "outgoing", row: JsonObject): JsonObject {
-  const state = receiptState(source.root, row), links = linksReceipt(source.root, row);
+  const reads: ResultReads = {replies: new Map()};
+  const state = receiptState(source.root, row, reads), links = linksReceipt(source.root, row);
   let results: JsonObject[] = [], evidenceUnavailable = links.unavailable;
-  try { results = agendaResults(source.root, row); }
+  try { results = agendaResults(source.root, row, undefined, reads); }
   catch (error) { if (!recordFailure(error)) throw error; evidenceUnavailable = true; }
   return delegationObservation(direction, row, state, links, results, evidenceUnavailable);
 }
@@ -764,7 +765,7 @@ async function outgoingSummaryPage(source: InboxSource, scope: string, after: st
   const folder = join(source.root, "peer-operations", digest(target(source))), items: JsonObject[] = [];
   let unavailableCount = 0, cursorAfter = after;
   for (const [index, name] of names(folder).entries()) {
-    if (index > 0 && index % 128 === 0) await yieldToRuntime();
+    if (index > 0 && index % 16 === 0) await yieldToRuntime();
     const key = name.slice(0, -5);
     if (!name.endsWith(".json") || !BARE_SHA256_PATTERN.test(key) || key <= after) continue;
     let row: JsonObject | null;
@@ -796,7 +797,7 @@ async function turnContext(source: InboxSource, params: JsonObject): Promise<Jso
     const paths = names(folder).filter(name => name.endsWith(".json") && BARE_SHA256_PATTERN.test(name.slice(0, -5)));
     complete &&= paths.length <= 2000;
     for (const [index, name] of paths.slice(0, 2000).entries()) {
-      if (index > 0 && index % 128 === 0) await yieldToRuntime();
+      if (index > 0 && index % 16 === 0) await yieldToRuntime();
       let row: JsonObject | null;
       try { row = agendaEntry(source, direction, join(folder, name)); }
       catch (error) { if (!recordFailure(error)) throw error; unavailable++; continue; }

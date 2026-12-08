@@ -171,7 +171,7 @@
   },
   "coverage_floor": {
     "vocabularies": 34,
-    "owner_symbols": 62,
+    "owner_symbols": 59,
     "literal_scan_fields": 1,
     "projections": 1,
     "relations": 9,
@@ -874,7 +874,7 @@
       "tier": "cross_runtime",
       "status": "canonical",
       "owners": {
-        "python": "loopx/control_plane/goals/goal_amendment_proposal.py::GOAL_AMENDMENT_CLASSES",
+        "python": null,
         "typescript": "loopx/control_plane/goals/goal_amendment_proposal.ts::GOAL_AMENDMENT_CLASSES"
       },
       "values": [
@@ -895,7 +895,7 @@
       "tier": "cross_runtime",
       "status": "canonical",
       "owners": {
-        "python": "loopx/control_plane/goals/goal_amendment_proposal.py::GOAL_AMENDMENT_PROPOSAL_ADMISSIONS",
+        "python": null,
         "typescript": "loopx/control_plane/goals/goal_amendment_proposal.ts::GOAL_AMENDMENT_PROPOSAL_ADMISSIONS"
       },
       "values": [
@@ -912,7 +912,7 @@
       "tier": "cross_runtime",
       "status": "canonical",
       "owners": {
-        "python": "loopx/control_plane/goals/goal_amendment_proposal.py::GOAL_AMENDMENT_PROPOSAL_ADMISSION_FACTS",
+        "python": null,
         "typescript": "loopx/control_plane/goals/goal_amendment_proposal.ts::GOAL_AMENDMENT_PROPOSAL_ADMISSION_FACTS"
       },
       "values": [
@@ -1296,7 +1296,7 @@
   "dual_runtime_twins": {
     "meaning": "Same-basename .py/.ts module pairs under the control plane. The TypeScript migration RFC is replacement-first, so this count may only fall.",
     "root": "loopx/control_plane",
-    "module_budget": 45
+    "module_budget": 43
   },
   "inventory_ratchets": {
     "meaning": "Counts read from the generated inventory. A same-runtime fork is one constant name with one value defined in two or more modules of the same runtime; a conflicting value is one name with different values. Both the number of affected names and the number of definitions are budgets, so a third spelling of an already-conflicting name is still a regression.",
@@ -1305,7 +1305,7 @@
     "conflicting_values": 16,
     "conflicting_definitions": 50,
     "schema_version_same_runtime_forks": 0,
-    "multi_value_twins": 8,
+    "multi_value_twins": 5,
     "multi_value_forks": 2,
     "multi_value_fork_definitions": 6,
     "same_runtime_forks_semantic": 1,

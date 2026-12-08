@@ -56,6 +56,7 @@ def handle_turn_command(
     print_payload: PrintPayload,
     native_host_runner: Callable[..., dict[str, Any]] | None = None,
     native_session_binding_resolver: Callable[[Mapping[str, Any]], dict[str, Any]] | None = None,
+    native_host_usage_readback: Callable[[], Mapping[str, Any] | None] | None = None,
     native_execution_preparer: Callable[[Mapping[str, Any]], str | None] | None = None,
     native_completion_lease_resolver: Callable[[], Mapping[str, Any]] | None = None,
     native_task_validator: Callable[[Mapping[str, Any], Mapping[str, Any]], Mapping[str, Any]] | None = None,
@@ -72,6 +73,7 @@ def handle_turn_command(
             print_payload=print_payload,
             native_host_runner=native_host_runner,
             native_session_binding_resolver=native_session_binding_resolver,
+            native_host_usage_readback=native_host_usage_readback,
             native_execution_preparer=native_execution_preparer,
             native_completion_lease_resolver=native_completion_lease_resolver,
             native_task_validator=native_task_validator,
@@ -88,6 +90,7 @@ def _handle_turn_command_scoped(
     print_payload: PrintPayload,
     native_host_runner: Callable[..., dict[str, Any]] | None = None,
     native_session_binding_resolver: Callable[[Mapping[str, Any]], dict[str, Any]] | None = None,
+    native_host_usage_readback: Callable[[], Mapping[str, Any] | None] | None = None,
     native_execution_preparer: Callable[[Mapping[str, Any]], str | None] | None = None,
     native_completion_lease_resolver: Callable[[], Mapping[str, Any]] | None = None,
     native_task_validator: Callable[[Mapping[str, Any], Mapping[str, Any]], Mapping[str, Any]] | None = None,
@@ -132,11 +135,15 @@ def _handle_turn_command_scoped(
 
             args.oar_runtime = normalize_oar_turn_runtime_id(getattr(args, "oar_runtime", None))
         if (native_host_runner is not None or native_session_binding_resolver is not None) and (
-            args.host != "codex-app-server" or native_host_runner is None or native_session_binding_resolver is None
+            args.host not in {"codex-app-server", "oar"}
+            or native_host_runner is None
+            or native_session_binding_resolver is None
         ):
             raise ValueError("an app-server Turn requires its original host connection and session resolver")
         if native_completion_lease_resolver is not None and native_host_runner is None:
             raise ValueError("a native completion lease requires its original host connection")
+        if native_host_usage_readback is not None and native_host_runner is None:
+            raise ValueError("a native usage readback requires its original host connection")
         if native_task_validator is not None and native_host_runner is None:
             raise ValueError("a native task validator requires its original host connection")
         if native_execution_preparer is not None and native_host_runner is None:
@@ -552,6 +559,7 @@ def _handle_turn_command_scoped(
                     return 1
             # Operation-equipped app-server sessions retain their Todo-bound
             # approval/handoff contract; this option controls exec conversation reuse.
+            native_in_process_oar = bool(args.host == "oar" and native_host_runner is not None)
             session_scope = resolve_turn_session_scope(
                 host=args.host,
                 requested_session_scope=args.session_scope,
@@ -562,6 +570,7 @@ def _handle_turn_command_scoped(
                     delegated_context and delegated_context.get("request_subject") is not None
                 ),
                 decision=decision,
+                native_in_process_host=native_in_process_oar,
             )
             from ..capabilities.context_strategy import (
                 prepare_planned_iteration_context_for_strategy,
@@ -601,7 +610,7 @@ def _handle_turn_command_scoped(
                 resolved_binding = session_binding
                 if native_session_binding_resolver is not None:
                     resolved_binding = native_session_binding_resolver(decision)
-                if (args.host == "oar" and not resume_requested
+                if (args.host == "oar" and native_session_binding_resolver is None and not resume_requested
                         and not getattr(args, "resume_turn_key", None) and iter_ctx != "fresh"
                         and (decision.get("selected_todo") or session_scope == "agent")
                         and decision.get("effective_action") != EffectiveAction.GOVERNED_CAPABILITY_INTENT.value):
@@ -647,6 +656,7 @@ def _handle_turn_command_scoped(
                     inspect_material=args.turn_command == "plan",
                     inspect_plan=(args.turn_command == "plan" and not args.include_transaction_detail
                                   and output_format(args) == "json"),
+                    **({"native_in_process_host": True} if native_in_process_oar else {}),
                 )
 
             payload = _resolve_plan_for_iteration_context(effective_iteration_context)
@@ -792,6 +802,7 @@ def _handle_turn_command_scoped(
                 turn_start_hook_dispatch=turn_start_hook_dispatch,
                 native_host_runner=native_host_runner,
                 native_session_binding_resolver=native_session_binding_resolver,
+                native_host_usage_readback=native_host_usage_readback,
                 native_completion_lease_resolver=native_completion_lease_resolver,
                 recorded_execution_context=recorded_execution_context,
                 native_task_validator=native_task_validator,

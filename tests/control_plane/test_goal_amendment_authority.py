@@ -9,7 +9,10 @@ from canonical_authority_fixture import isolate_sqlite_runtime
 from test_goal_amendment_proposal import _stall_runs
 from loopx.cli import main
 from loopx.control_plane.goals.source_session_recreation import RecreateGoalRequest, recreate_goal_instance
-from loopx.control_plane.goals.goal_amendment_proposal import _derive_open_replan_obligation_inventory, _open_replan_obligation_inventory
+from loopx.control_plane.status.autonomous_replan_projection import (
+    derive_open_replan_obligation_inventory as _derive_open_replan_obligation_inventory,
+    open_replan_obligation_inventory as _open_replan_obligation_inventory,
+)
 from loopx.control_plane.projects.registry_codec import load_project_registry
 
 
