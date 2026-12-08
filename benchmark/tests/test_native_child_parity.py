@@ -142,3 +142,111 @@ def test_cli_rejects_invalid_collaboration_before_creating_a_trial(tmp_path, lim
               "--native-child-limit", limit])
     assert rejected.value.code == 2
     assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("mode", ["plain", "heartbeat", "turn"])
+def test_custom_provider_disables_multi_agent_namespace_tools_and_websockets_unless_delegation_configured(
+    tmp_path: Path, mode: str,
+) -> None:
+    validation = ("/bin/true",) if mode == "turn" else ()
+    single_agent = tomllib.loads(
+        codex_settings(
+            execution=Execution(mode=mode, validation_command=validation, native_child_limit=None),
+            workspace=tmp_path,
+            model="deepseek-v4-1-flash-260910",
+            effort="high",
+            base_url="http://127.0.0.1:18080/v1",
+            wire_api="responses",
+        )
+    )
+    assert single_agent["features"]["multi_agent"] is False
+    assert single_agent["features"]["multi_agent_v2"] is False
+    assert single_agent["model_providers"]["harbor"]["supports_websockets"] is False
+
+    delegated = tomllib.loads(
+        codex_settings(
+            execution=Execution(mode=mode, validation_command=validation, native_child_limit=2),
+            workspace=tmp_path,
+            model="fixture",
+            effort="high",
+            base_url="http://127.0.0.1:18080/v1",
+            wire_api="responses",
+        )
+    )
+    assert "multi_agent" not in delegated["features"]
+    assert "multi_agent_v2" not in delegated["features"]
+    assert delegated["agents"] == {"max_concurrent_threads_per_session": 2}
+    assert delegated["model_providers"]["harbor"]["supports_websockets"] is False
+
+
+@pytest.mark.parametrize("profile", ["official", "single"])
+@pytest.mark.parametrize("custom_route", [False, True], ids=["openai", "custom"])
+@pytest.mark.parametrize("wire_api", [None, "", "responses", "chat", "invalid"])
+def test_sforge_official_and_single_wire_api_defaults_empty_and_scopes_to_custom_route(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    profile: str,
+    custom_route: bool,
+    wire_api: str | None,
+) -> None:
+    pytest.importorskip("sforge")
+    pytest.importorskip("harbor")
+    from types import SimpleNamespace
+    from sforge.harness.agent.codex import CodexAgent
+    from sforge.harness.config import SForgeConfig
+    from benchmark.runtime.sforge import CodexOffline, SForgeWorker
+
+    auth_file = tmp_path / "auth.json"
+    auth_file.write_text('{"tokens":{"access_token":"tok"}}', encoding="utf-8")
+    monkeypatch.setenv("CODEX_AUTH_JSON_PATH", str(auth_file))
+    if wire_api is None:
+        monkeypatch.delenv("CODEX_WIRE_API", raising=False)
+    else:
+        monkeypatch.setenv("CODEX_WIRE_API", wire_api)
+
+    async def _noop_install(self, environment):
+        return None
+
+    monkeypatch.setattr(CodexOffline, "install", _noop_install)
+    monkeypatch.setattr(CodexAgent, "install_stop_hook", lambda *args: None)
+
+    runtime_url = "http://host.docker.internal:43123"
+    copied: dict[str, str] = {}
+
+    def _exec_run(handle, command, **kwargs):
+        out = (
+            runtime_url
+            if (custom_route and isinstance(command, list) and "OPENAI_BASE_URL" in command[-1])
+            else ""
+        )
+        return SimpleNamespace(exit_code=0, output=out)
+
+    def _copy(handle, source, target):
+        copied[str(target)] = Path(source).read_text(encoding="utf-8")
+
+    backend = SimpleNamespace(exec_run=_exec_run, copy_to_container=_copy)
+    config = SForgeConfig(
+        agent_model="deepseek-v4-1-flash-260910" if custom_route else "gpt-5.4",
+        agent_effort="high",
+        agent_api_base_url="https://provider.invalid/v1" if custom_route else None,
+        agent_api_key="synthetic-key" if custom_route else None,
+    )
+    worker = SForgeWorker(config, profile=profile, cwd="/task")
+
+    if custom_route and wire_api == "invalid":
+        with pytest.raises(ValueError, match="unsupported provider wire_api"):
+            worker.install_stop_hook(backend, None, tmp_path, None)
+        assert "/home/agent/.codex/config.toml" not in copied
+        return
+
+    worker.install_stop_hook(backend, None, tmp_path, None)
+    staged = tomllib.loads(copied["/home/agent/.codex/config.toml"])
+    if custom_route:
+        expected_wire = "chat" if wire_api == "chat" else "responses"
+        assert staged["model_providers"]["harbor"]["wire_api"] == expected_wire
+        assert staged["model_providers"]["harbor"]["supports_websockets"] is False
+        assert staged["features"]["multi_agent"] is False
+        assert staged["features"]["multi_agent_v2"] is False
+    else:
+        assert "model_providers" not in staged
+        assert "/home/agent/.codex/auth.json" in copied

@@ -430,7 +430,13 @@ class SForgeWorker(CodexAgent):
                     home, execution=Execution(mode="plain", native_child_limit=self.native_child_limit), workspace=Path(self.cwd),
                     model=self._config.agent_model, effort=effort,
                     base_url=runtime_base_url or "",
-                    api_key=runtime_api_key or "", wire_api="responses", skills=None,
+                    api_key=runtime_api_key or "",
+                    wire_api=(
+                        (os.environ.get("CODEX_WIRE_API") or "responses")
+                        if runtime_base_url
+                        else "responses"
+                    ),
+                    skills=None,
                     model_catalog=offline._model_catalog_source,
                     model_catalog_destination=(Path(MODEL_CATALOG_REMOTE)
                                                if offline._model_catalog_staged else None),
