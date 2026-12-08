@@ -14,7 +14,7 @@ from typing import Any, cast
 import zlib
 
 from ..content_digest import BARE_SHA256_PATTERN
-from ..effect_runtime import effect_runtime_projection_result
+from ..effect_runtime import effect_runtime_projection_result, effect_runtime_result
 from ..runtime.tcp_pool import encode_rpc_json, source_number_tokens
 from ..scheduler.execution_context import (
     SchedulerExecutionContextResolution,
@@ -174,10 +174,12 @@ def _turn_envelope_result(
             request["source_transport"] = transport
     # Planning returns both the work projection and its action signature. Their
     # combined size can exceed the response limit even for an inline request.
-    result = effect_runtime_projection_result(
-        "quota.turn_envelope.evaluate", request,
-        **({"reserve_response_sink": True} if operation == "planning_facts" else {}),
-    )
+    if operation == "planning_facts":
+        result = effect_runtime_result(
+            "quota.turn_envelope.evaluate", request, large_local_snapshot=True,
+        )
+    else:
+        result = effect_runtime_projection_result("quota.turn_envelope.evaluate", request)
     if not isinstance(result, Mapping):
         raise RuntimeError("TypeScript Turn envelope result must be an object")
     if operation == "replan_view" and "source_number_tokens" in request:

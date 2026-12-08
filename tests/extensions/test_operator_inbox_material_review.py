@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeout
 from pathlib import Path
@@ -765,6 +767,47 @@ def test_quota_material_drain_binds_the_exact_reviewable_page(tmp_path: Path) ->
     updated = project_routed_lark_event_inbox_urgency(**args)
     assert updated["material_review_count"] == urgency["material_review_count"]
     assert updated["material_review_page_ref"] != ref
+
+
+def test_bound_material_drain_requires_fresh_quota_after_goal_unbind(tmp_path: Path) -> None:
+    from loopx.extensions.lark.routed_inbox import project_routed_lark_event_inbox_urgency
+
+    config = _config(tmp_path)
+    _ingest(tmp_path, config)
+    urgency = project_routed_lark_event_inbox_urgency(project=tmp_path, config_path=config)
+    lane = operator_inbox_material_review_due_work_lane_contract(_boundary(urgency), current_contract=None)
+    registry = tmp_path / "registry.json"
+    goal = {
+        "id": "fixture",
+        "repo": str(tmp_path),
+        "control_plane": {"lark_event_inbox": {"enabled": True, "config_path": str(config)}},
+    }
+    registry.write_text(json.dumps({"goals": [goal]}))
+    cli = [
+        sys.executable, "-m", "loopx.entrypoint", "--format", "json", "--registry", str(registry),
+        "--runtime-root", str(tmp_path / "runtime"),
+    ]
+
+    def run(*args: str) -> tuple[int, dict]:
+        result = subprocess.run([*cli, *args], cwd=tmp_path, capture_output=True, text=True, timeout=30)
+        return result.returncode, json.loads(result.stdout)
+
+    assert run("extension", "install", "--bundled", "loopx-lark", "--execute")[0] == 0
+    drain = ["lark-inbox", "drain", "--goal-id", "fixture"]
+    bound = ["--expect-material-page", lane["material_review_page_ref"], "--limit", "3"]
+    status, page = run(*drain, *bound)
+    assert status == 0 and len(page["items"]) == 2
+
+    goal["control_plane"] = {}
+    registry.write_text(json.dumps({"goals": [goal]}))
+    status, stale = run(*drain, *bound)
+    assert status == 1 and stale["ok"] is False
+    assert "read a fresh quota decision" in stale["error"]
+    assert "items" not in stale
+
+    status, plain = run(*drain)
+    assert status == 0 and plain["configured"] is False and plain["items"] == []
+    assert not (tmp_path / ".loopx/inbox/lark/material-review/processed.json").exists()
 
 
 @pytest.mark.parametrize("disposition", ["no_follow_up", "todo_update"])

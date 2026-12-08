@@ -1946,12 +1946,8 @@ def effect_runtime_result(
     return result
 
 
-def effect_runtime_projection_result(
-    method: str, params: Mapping[str, object], *, reserve_response_sink: bool = False,
-) -> Any:
-    """Reserve private response capacity for projections with unbounded expansion."""
-    if reserve_response_sink:
-        return effect_runtime_result(method, params, large_local_snapshot=True)
+def effect_runtime_projection_result(method: str, params: Mapping[str, object]) -> Any:
+    """Keep projections inline unless a size refusal requires a local snapshot."""
     try:
         return effect_runtime_result(method, params)
     except EffectRuntimeRejected as error:

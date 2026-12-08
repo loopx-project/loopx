@@ -662,6 +662,7 @@ def handle_lark_inbox_command(
             "ingest",
             "history-catch-up",
         }
+        expected = getattr(args, "expect_material_page", None)
         goal_runtime_root: str | None = None
         project: Path | None = None
         config_path: str | None = None
@@ -675,6 +676,8 @@ def handle_lark_inbox_command(
             if config_path is None:
                 if args.lark_inbox_command != "drain":
                     raise ValueError("goal does not configure a Lark event inbox")
+                if expected is not None:
+                    raise ValueError("material review page changed; read a fresh quota decision")
                 payload = _disabled_inbox_projection()
                 print_payload(payload, output_format(args), _render)
                 return 0
@@ -686,7 +689,6 @@ def handle_lark_inbox_command(
             ),
         )
         if args.lark_inbox_command == "drain":
-            expected = getattr(args, "expect_material_page", None)
             if expected is None:
                 payload = _host_export("inspect_routed_lark_event_inbox")(
                     project=project, config_path=config_path, limit=args.limit,
