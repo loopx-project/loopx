@@ -194,6 +194,7 @@ def setup_lark_goal_channel(
     bot_app_id: str | None = None,
     bot_display_name: str | None = None,
     cli_bin: str | None = None,
+    notifications_only: bool = False,
     execute: bool = False,
     runner: CommandRunner = default_subprocess_runner,
 ) -> dict[str, Any]:
@@ -202,6 +203,13 @@ def setup_lark_goal_channel(
     raw_existing = binding_for_goal(bindings_payload, goal_id) or {}
     existing_target_name = str(raw_existing.get("target_ref") or "")
     effective_target_name = str(target_name or existing_target_name or "") or None
+    if notifications_only:
+        if (not target_name or not provider_target or provider_target.get("enabled") is not True
+                or not CHAT_ID_PATTERN.fullmatch(str(_mapping(provider_target.get("channel")).get("chat_id") or ""))
+                or any(value is not None for value in (base_url, base_token, table_id, kanban_config_path))):
+            raise ValueError("notifications-only setup requires an enabled existing chat target")
+        if raw_existing and (existing_target_name != target_name or raw_existing.get("agent_id")):
+            raise ValueError("notifications-only setup cannot replace a different Goal connection")
     if effective_target_name:
         if provider_target is None:
             raise ValueError("Goal Channel shared target is required")
@@ -500,6 +508,31 @@ def setup_lark_goal_channel(
                 public_summary="the configured Lark bot is not a verified channel member",
                 external_write_performed=bool(external_writes),
             )
+
+    if notifications_only:
+        automation = _default_goal_channel_automation(raw_existing)
+        if execute:
+            binding = {
+                **raw_existing, "goal_id": goal_id, "provider": "lark", "target_ref": target_name,
+                "enabled": True, "automation": automation,
+            }
+            if not raw_existing:
+                binding["notifications_only"] = True
+            save_goal_binding(binding_path=binding_path, payload=bindings_payload, goal_id=goal_id, binding=binding)
+            marker = human_gate_auto_notify_marker_path(binding_path, goal_id)
+            if automation.get(HUMAN_GATE_AUTO_NOTIFY_SETTING) is True:
+                write_human_gate_auto_notify_marker(marker)
+            else:
+                clear_human_gate_auto_notify_marker(marker)
+            saved = binding_for_goal(read_goal_channel_binding(binding_path), goal_id)
+            if not saved or saved.get("target_ref") != target_name or saved.get("enabled") is not True:
+                raise ValueError("notification target binding could not be read back")
+        return operation_packet(
+            ok=True, goal_id=goal_id, operation="setup", execute=execute,
+            status="configured" if execute else "preview_ready",
+            public_summary="Configured the Goal notification group." if execute else "Use this group for Goal notifications.",
+            external_write_performed=bool(external_writes), readback_verified=execute,
+        )
 
     existing_kanban = _mapping(raw_existing.get("kanban"))
     existing_kanban_path = str(existing_kanban.get("config_path") or "")

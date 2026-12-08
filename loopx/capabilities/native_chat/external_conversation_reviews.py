@@ -70,12 +70,12 @@ class ExternalConversationReviewMixin:
         events = store.events_after(sid, turn["turn_id"], None)
         if not historical:
             events += store.events_after(sid, continuation["failed_turn_id"], None)
-        stop_source = {**row, "created_at": row["source_created_at"]} if historical else row
+        stop_source = {**row, "created_at": row.get("source_created_at") or row.get("created_at")} if historical else row
         stop_turn = {"status": "completed"} if historical else original or {}
         turn_ids = allowed_row_turns if allowed_row_turns is not None else {turn["turn_id"], continuation["failed_turn_id"]}
         if (
             (require_project_context and not session.get("project_context"))
-            or row["turn_id"] not in turn_ids
+            or row.get("turn_id") not in turn_ids
             or (store.turn_for_client(sid, continuation["client_turn_id"]) or {}).get("turn_id") != turn["turn_id"]
             or original != continuation.get("original_turn")
             or binding != continuation.get("binding_snapshot")

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -32,6 +33,7 @@ SIDE_AGENT = "codex-product-capability"
 def write_fixture(root: Path, *, import_authority: bool = True) -> tuple[Path, Path, Path]:
     repo = root / "repo"
     repo.mkdir()
+    subprocess.run(["git", "init", "--quiet"], cwd=repo, check=True)
     state = repo / "ACTIVE_GOAL_STATE.md"
     state.write_text(
         "\n".join(
