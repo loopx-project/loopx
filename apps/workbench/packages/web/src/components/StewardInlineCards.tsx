@@ -2370,7 +2370,7 @@ export function StewardStatusDock({
 
       {openTab === 'ledger' && ledgerItems.length > 0 && (
         <>
-          <div className="steward-tier-filters is-compact" role="tablist" aria-label={t('loopx.ledger.filter.all')}>
+          <div className="steward-tier-filters is-compact" data-no-list-swipe="true" role="tablist" aria-label={t('loopx.ledger.filter.all')}>
             {(['all', 'goal', 'supervised', 'observed'] as const).map((tier) => (
               <button
                 key={tier}
