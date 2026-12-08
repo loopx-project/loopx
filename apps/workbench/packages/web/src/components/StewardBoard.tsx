@@ -24,7 +24,11 @@ import {
   type StewardPendingReviewEntry,
 } from '../loopx/steward-board';
 import type { EntityTarget } from './EntityMarkdown';
-import { StewardInlineCards } from './StewardInlineCards';
+import {
+  EscalationReceiptBar,
+  StewardInlineCards,
+  type EscalationResolvedReceipt,
+} from './StewardInlineCards';
 import { StewardOverview } from './StewardOverview';
 import { IconBack, IconChevronRight, IconClose, IconRefresh } from './icons';
 
@@ -124,6 +128,7 @@ export function StewardBoard({
   const [batchBusy, setBatchBusy] = useState<StewardBatchReviewAction | null>(null);
   const [batchNotice, setBatchNotice] = useState<string | null>(null);
   const [batchError, setBatchError] = useState<string | null>(null);
+  const [escalationReceipts, setEscalationReceipts] = useState<EscalationResolvedReceipt[]>([]);
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const bodyRef = useRef<HTMLDivElement | null>(null);
@@ -309,6 +314,13 @@ export function StewardBoard({
             onChanged={onChanged}
             onOpenGoal={onOpenGoal}
             onOpenThread={(threadId) => openThreadOrPeek(threadId)}
+            onEscalationResolved={(receipt) => {
+              if (receipt.decision !== 'approve') return;
+              setEscalationReceipts((prev) => [
+                receipt,
+                ...prev.filter((item) => item.proposalId !== receipt.proposalId),
+              ]);
+            }}
           />
         </div>
       );
@@ -786,6 +798,17 @@ export function StewardBoard({
     (effectiveFilter === 'all' || effectiveFilter === 'pending_review') &&
     counts.pendingReviewTotalCount > 0;
   const showLedgerInline = effectiveFilter === 'all' && model.hasLedgerContent;
+  const activeNeedsEscalationIds = new Set(
+    model.needsYou
+      .filter(
+        (entry): entry is Extract<StewardNeedsYouEntry, { kind: 'inline_card' }> =>
+          entry.kind === 'inline_card' && entry.card.kind === 'escalation_approval',
+      )
+      .map((entry) => (entry.card as Extract<typeof entry.card, { kind: 'escalation_approval' }>).proposalId),
+  );
+  const retainedEscalationReceipts = escalationReceipts.filter(
+    (r) => r.decision === 'approve' && !activeNeedsEscalationIds.has(r.proposalId),
+  );
 
   return (
     <div
@@ -864,14 +887,30 @@ export function StewardBoard({
       </nav>
 
       <div className="steward-board-body" ref={bodyRef}>
+        {retainedEscalationReceipts.length > 0 && effectiveFilter !== 'ledger_monitors' && (
+          <div className="steward-board-retained-receipts">
+            {retainedEscalationReceipts.map((receipt) => (
+              <EscalationReceiptBar
+                key={receipt.proposalId}
+                receipt={receipt}
+                onOpenThread={(threadId) => openThreadOrPeek(threadId)}
+                onDismiss={(proposalId) =>
+                  setEscalationReceipts((prev) => prev.filter((item) => item.proposalId !== proposalId))
+                }
+              />
+            ))}
+          </div>
+        )}
         {effectiveFilter === 'ledger_monitors' ? (
           <div className="steward-board-ledger-pane" data-board-lane="ledger_monitors">
             {overviewNode}
           </div>
         ) : model.visibleLanes.length === 0 ? (
-          <p className="steward-board-empty" role="status">
-            {loading ? t('common.loading') : t('loopx.stewardBoard.empty')}
-          </p>
+          retainedEscalationReceipts.length > 0 ? null : (
+            <p className="steward-board-empty" role="status">
+              {loading ? t('common.loading') : t('loopx.stewardBoard.empty')}
+            </p>
+          )
         ) : (
           <div className="steward-board-lanes">
             {showNeedsYou && (
