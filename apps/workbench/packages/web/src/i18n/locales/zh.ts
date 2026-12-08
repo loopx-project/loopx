@@ -4070,6 +4070,7 @@ export const zh = {
   'loopx.stewardBoard.title': '事项看板',
   'loopx.stewardBoard.entryLabel': '事项',
   'loopx.stewardBoard.entryAria': (n: number) => (n > 0 ? `事项看板，${n} 项待关注` : '事项看板'),
+  'loopx.stewardBoard.entryAriaWithInProgress': (needs: number, running: number) => `事项看板，${needs} 项待处理，${running} 项进行中`,
   'loopx.stewardBoard.back': '返回',
   'loopx.stewardBoard.backToBoard': '返回事项看板',
   'loopx.stewardBoard.tabLanes': '待办泳道',

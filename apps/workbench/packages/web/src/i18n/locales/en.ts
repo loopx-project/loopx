@@ -4072,6 +4072,7 @@ export const en: Messages = {
   'loopx.stewardBoard.title': 'Matters',
   'loopx.stewardBoard.entryLabel': 'Matters',
   'loopx.stewardBoard.entryAria': (n: number) => (n > 0 ? `Matters board, ${n} needing attention` : 'Matters board'),
+  'loopx.stewardBoard.entryAriaWithInProgress': (needs: number, running: number) => `Matters board, ${needs} needing attention, ${running} in progress`,
   'loopx.stewardBoard.back': 'Back',
   'loopx.stewardBoard.backToBoard': 'Back to matters',
   'loopx.stewardBoard.tabLanes': 'Work lanes',
