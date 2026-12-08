@@ -172,7 +172,12 @@ def _turn_envelope_result(
         if transport is not None:
             del request[source_field]
             request["source_transport"] = transport
-    result = effect_runtime_projection_result("quota.turn_envelope.evaluate", request)
+    # Planning returns both the work projection and its action signature. Their
+    # combined size can exceed the response limit even for an inline request.
+    result = effect_runtime_projection_result(
+        "quota.turn_envelope.evaluate", request,
+        **({"reserve_response_sink": True} if operation == "planning_facts" else {}),
+    )
     if not isinstance(result, Mapping):
         raise RuntimeError("TypeScript Turn envelope result must be an object")
     if operation == "replan_view" and "source_number_tokens" in request:

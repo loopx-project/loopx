@@ -864,7 +864,8 @@ def ingest_lark_event_inbox(
 
 
 def promote_lark_event_inbox_co_addressed_item(
-    *, project: str | Path, config_path: str | Path, message_id: str
+    *, project: str | Path, config_path: str | Path, message_id: str,
+    observed_event: Mapping[str, object] | None = None,
 ) -> bool:
     """Restore direct manager addressing when a deferred item recovers uncompleted."""
 
@@ -874,28 +875,37 @@ def promote_lark_event_inbox_co_addressed_item(
     if not config["enabled"]:
         return False
     path = Path(config["inbox_path"]) / f"{message_id}.json"
-    try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    if not path.is_file() or (observed_event is not None and observed_event.get("message_id") != message_id):
         return False
-    if not isinstance(payload, dict) or payload.get("worker_co_addressed") is not True:
-        return False
-    updated = dict(payload)
-    updated.pop("worker_co_addressed", None)
-    updated.pop("addressed_to_bot", None)
-    normalized = _event_from_payload(
-        updated,
-        bot_display_name=str(config["reply"].get("bot_display_name") or ""),
-        bot_app_id=str(config["reply"].get("bot_app_id") or ""),
-        bot_open_id=str(config["reply"].get("bot_open_id") or ""),
-        allow_text_addressing=config["capture_scope"] == "addressed_only",
-    )
-    if normalized is None:
-        return False
-    write_private_json_atomic(
-        path, {"schema_version": EVENT_SCHEMA_VERSION, **normalized}
-    )
-    return True
+    with exclusive_file_lock(
+        path.parent / ".state" / "settlement", operation="promote_lark_event_inbox_co_addressed_item",
+    ):
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return False
+        if not isinstance(payload, dict) or payload.get("worker_co_addressed") is not True:
+            return False
+        updated = dict(payload)
+        # Stored events keep mention counts only. Re-evaluate the provider's
+        # audience evidence from this delivery against the current bot.
+        if observed_event is not None and isinstance(observed_event.get("mentions"), list):
+            updated["mentions"] = observed_event["mentions"]
+        updated.pop("worker_co_addressed", None)
+        updated.pop("addressed_to_bot", None)
+        normalized = _event_from_payload(
+            updated,
+            bot_display_name=str(config["reply"].get("bot_display_name") or ""),
+            bot_app_id=str(config["reply"].get("bot_app_id") or ""),
+            bot_open_id=str(config["reply"].get("bot_open_id") or ""),
+            allow_text_addressing=config["capture_scope"] == "addressed_only",
+        )
+        if normalized is None:
+            return False
+        write_private_json_atomic(
+            path, {"schema_version": EVENT_SCHEMA_VERSION, **normalized}
+        )
+        return True
 
 
 def mark_lark_event_inbox_bot_loop_guarded(
@@ -1024,7 +1034,7 @@ def mark_lark_event_inbox_bot_loop_admitted(
 
 
 def inspect_lark_event_inbox(
-    *, project: str | Path, config_path: str | Path, limit: int = 20
+    *, project: str | Path, config_path: str | Path, limit: int = 20, material_only: bool = False
 ) -> dict[str, Any]:
     config = load_lark_event_inbox_config(project=project, config_path=config_path)
     if not config["enabled"]:
@@ -1043,6 +1053,16 @@ def inspect_lark_event_inbox(
     inbox = config["inbox_path"]
     processed = _load_processed(inbox / "processed.json")
     pending, captured_count, invalid_count = _pending_events(config)
+    pending_count = len(pending)
+    if material_only:
+        pending = [
+            event for event in pending
+            if config["material_review"]["enabled"] and _event_attention_kind(
+                event,
+                bot_display_name=str(config["reply"].get("bot_display_name") or ""),
+                capture_scope=config["capture_scope"],
+            ) is None
+        ]
     requested_limit = int(limit)
     # Internal retention/retry callers use zero to read the complete pending
     # projection. Public callers retain the historical 1..100 bound.
@@ -1067,7 +1087,7 @@ def inspect_lark_event_inbox(
             if config["thread_complete"]
             else "addressed_only capture does not include unaddressed thread replies"
         ),
-        "pending_count": len(pending),
+        "pending_count": pending_count,
         "captured_count": captured_count,
         "returned_count": len(bounded),
         "processed_count": len(processed),
@@ -1154,7 +1174,9 @@ def read_captured_material_review_event(
         return "unavailable", None
 
 
-def read_material_review(config: Mapping[str, Any], message: str) -> dict[str, Any]:
+def read_material_review(
+    config: Mapping[str, Any], message: str, *, reviewed_event: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
     """Observe the event-bound decision; ledger commit and inbox ACK are separate facts."""
     if not MESSAGE_ID_PATTERN.fullmatch(message):
         raise ValueError("material review requires a valid Lark message id")
@@ -1172,6 +1194,8 @@ def read_material_review(config: Mapping[str, Any], message: str) -> dict[str, A
         return {**result, "status": "not_captured"}
     if capture_state == "unavailable" or event is None:
         return {**result, "ok": False, "status": "readback_unavailable"}
+    if reviewed_event is not None and event != reviewed_event:
+        return {**result, "ok": False, "status": "source_changed"}
     try:
         # The writer saves the decision before the ACK. Read the ACK first to avoid
         # treating a concurrent successful settlement as an ACK without a receipt.
@@ -1210,7 +1234,7 @@ def read_material_review(config: Mapping[str, Any], message: str) -> dict[str, A
                     or not isinstance(effect_ref, str) or not re.fullmatch(r"sha256:[0-9a-f]{24}", effect_ref)):
                 raise ValueError("invalid disposition reference")
             effect = ExternalEffectKind(receipt.get("effect_kind"))
-            return {**result, "status": "committed", "receipt": {
+            return {**result, "status": "committed", "acknowledged": processed, "receipt": {
                 "event_ref": event_ref, "effect_ref": effect_ref, "effect_kind": effect.value,
             }}
         addressed = _event_attention_kind(
@@ -1353,6 +1377,10 @@ def settle_lark_event_inbox_material_review(
         else nullcontext()
     )
     with lock:
+        # A concurrent delivery can promote material to reply_due while the
+        # effect is being checked. Commit only against the event we reviewed.
+        if execute and _event_from_file(inbox / f"{message}.json") != event:
+            raise ValueError("material review source changed; read a fresh quota decision")
         ledger_path, ledger = _material_review_ledger(inbox)
         receipts = dict(ledger["receipts"])
         existing_receipt = receipts.get(message)

@@ -509,6 +509,7 @@ def build_loopx_turn_plan(
     session_scope: str | None = None,
     goal_ref: Mapping[str, object] | None = None,
     inspect_plan: bool = False,
+    inspect_material: bool = False,
     include_selected_work_basis: bool = False,
 ) -> dict[str, Any]:
     """Plan from one complete source or one recorded v0 envelope."""
@@ -555,6 +556,7 @@ def build_loopx_turn_plan(
         projection = _turn_envelope_result("planning_facts", payload=supplied,
             turn_instance_id=turn_instance_id,
             **({"inspect_plan": True} if inspect_plan else {}),
+            **({"inspect_material": True} if inspect_material else {}),
             **({"include_selected_work_basis": True} if include_selected_work_basis else {}))
         envelope = _mapping(projection["work"])
     else:
@@ -671,6 +673,9 @@ def build_loopx_turn_plan(
             "would_invoke_host": would_invoke_host,
             "host_invocation_allowed": False,
             "selected_todo": selected_todo or None,
+            **({"material_review_source": projection["material_review_source"],
+                "reason": "The captured Inbox page has no managed execution binding."}
+               if route is LoopXTurnRoute.BLOCKED and "material_review_source" in projection else {}),
         },
         "transaction": transaction,
         "effects": {
