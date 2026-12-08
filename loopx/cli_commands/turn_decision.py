@@ -378,6 +378,7 @@ def build_fresh_turn_decision_owner(
     turn_context_projector: TurnStartContextProjector | None = None,
     goal_ref: Mapping[str, object] | None = None,
     request_subject: Mapping[str, Any] | None = None,
+    operator_inbox_urgency_projector: Callable[..., dict[str, Any]] | None = None,
 ) -> FreshTurnDecisionOwner:
     """Read the live status and derive the shared decision inputs from it.
 
@@ -401,8 +402,12 @@ def build_fresh_turn_decision_owner(
             execution_mode=args.execution_mode,
             scheduler_owner=args.scheduler_owner,
         )
-        operator_inbox_urgency_projector = build_lark_operator_inbox_urgency_projector(
-            runtime_root_arg=runtime_root,
+        resolved_inbox_urgency_projector = (
+            operator_inbox_urgency_projector
+            if operator_inbox_urgency_projector is not None
+            else build_lark_operator_inbox_urgency_projector(
+                runtime_root_arg=runtime_root,
+            )
         )
         selection = read_quota_action_selection(
             runtime_root=runtime_root, goal_id=args.goal_id, agent_id=args.agent_id,
@@ -417,14 +422,14 @@ def build_fresh_turn_decision_owner(
         return FreshTurnDecisionOwner(
             status_payload=status_payload,
             scheduler_execution_context=scheduler_execution_context,
-            operator_inbox_urgency_projector=operator_inbox_urgency_projector,
+            operator_inbox_urgency_projector=resolved_inbox_urgency_projector,
             build_turn_decision=_build_turn_decision(
                 args,
                 registry_path=registry_path,
                 runtime_root=runtime_root,
                 status_payload=status_payload,
                 scheduler_execution_context=scheduler_execution_context,
-                operator_inbox_urgency_projector=operator_inbox_urgency_projector,
+                operator_inbox_urgency_projector=resolved_inbox_urgency_projector,
                 turn_instance_id=turn_instance_id,
                 turn_start_hook_dispatch=turn_start_hook_dispatch,
                 turn_context_projector=turn_context_projector,

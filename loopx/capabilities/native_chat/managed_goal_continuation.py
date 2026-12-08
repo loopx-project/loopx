@@ -1,0 +1,126 @@
+"""Wake original opted-in conversations using the existing Core admission and worker."""
+from __future__ import annotations
+
+import hashlib
+from collections.abc import Callable, Sequence
+from typing import Any
+
+from ...cli_commands.lark_inbox import build_lark_operator_inbox_urgency_projector
+from .steward_commands import native_command, native_goal_source
+from .steward_monitor_turns import resolve_advancement_turn_id
+
+
+def _scoped_inbox_projector(
+    controller: Any,
+    goal_id: str,
+    *,
+    allowed_reply_routes: Sequence[str],
+) -> Callable[..., dict[str, Any]]:
+    runtime_root_arg: Any = None
+    if getattr(controller, "registry_path", None) is not None:
+        try:
+            _, runtime_root_arg = native_goal_source(controller, goal_id)
+        except (OSError, ValueError):
+            runtime_root_arg = getattr(controller, "coordination_runtime_root", None)
+    return build_lark_operator_inbox_urgency_projector(
+        runtime_root_arg=runtime_root_arg,
+        allowed_reply_routes=allowed_reply_routes,
+        defer_material_review_preemption=True,
+    )
+
+
+def _should_run_guard(
+    controller: Any,
+    *,
+    goal_id: str,
+    agent_id: str,
+    allowed_reply_routes: Sequence[str],
+) -> dict[str, Any]:
+    return native_command(
+        controller,
+        [
+            "quota", "should-run", "--goal-id", goal_id, "--agent-id", agent_id,
+            "--dry-run", "--context-delivery", "off",
+        ],
+        operator_inbox_urgency_projector=_scoped_inbox_projector(
+            controller,
+            goal_id,
+            allowed_reply_routes=allowed_reply_routes,
+        ),
+    )
+
+
+def advance_idle_session(service: Any, monitor: Any, actor: dict[str, Any]) -> dict[str, Any] | None:
+    agent = actor["agent_id"]
+    session = actor["session_id"]
+    row = service.store.load_session(session) or {}
+    raw_route = row.get("continuation_reply_route") if isinstance(row, dict) else None
+    reply_route = raw_route if isinstance(raw_route, str) and raw_route else None
+    guard = _should_run_guard(
+        service.controller,
+        goal_id=actor["goal_id"],
+        agent_id=agent,
+        allowed_reply_routes=(reply_route,) if reply_route else (),
+    )
+    if guard.get("should_run") is not True:
+        return None
+    cadence = guard.get("automation_cadence_readback") or {}
+    if (cadence.get("eligibility") or {}).get("eligible_now") is False:
+        return None
+    action = guard.get("effective_action")
+    if action == "lark_inbox_reply_due":
+        if reply_route:
+            from ...extensions.lark.managed_inbox_steering import deliver_idle_mention
+
+            delivered = deliver_idle_mention(service, actor, reply_route)
+            if delivered is not None:
+                return delivered
+        # All pending enrolled-route mentions were already delivered once (via live
+        # steering or idle enqueue). Re-evaluate without reply preemption so Goal
+        # advancement is never deadlocked while the native Turn inbox hook still
+        # surfaces any remaining unacknowledged inbox items.
+        guard = _should_run_guard(
+            service.controller,
+            goal_id=actor["goal_id"],
+            agent_id=agent,
+            allowed_reply_routes=(),
+        )
+        if guard.get("should_run") is not True:
+            return None
+        cadence = guard.get("automation_cadence_readback") or {}
+        if (cadence.get("eligibility") or {}).get("eligible_now") is False:
+            return None
+        action = guard.get("effective_action")
+    if action == "autonomous_replan_required":
+        obligation = (guard.get("replan_action_packet") or {}).get("obligation_id")
+        if not isinstance(obligation, str) or not obligation:
+            return None
+        operation = "replan." + hashlib.sha256(obligation.encode()).hexdigest()[:40]
+        if service.store.turn_for_client(session, "managed." + operation) is not None:
+            return None
+        turn, created = service.submit(session, agent_id=agent, operation_id=operation, _automatic=True)
+        return turn if created else None
+    if action != "normal_run":
+        return None
+    selected = guard.get("selected_todo") or {}
+    if selected.get("task_class") != "advancement_task" or selected.get("claimed_by") != agent:
+        return None
+    # Try the selected task first. A retained attempt (including a blocker)
+    # must not pin the employee to an unchanged revision. Explicit submission
+    # checks eligibility again with the quota owner before any model runs.
+    rows = [row for row in monitor.todos(actor)
+            if row.get("status") == "open" and row.get("task_class") == "advancement_task"
+            and row.get("claimed_by") == agent and row.get("resume_ready") is not False
+            and row.get("action_kind") != "generate_periodic_report"
+            and not str(row.get("target_key") or "").startswith("cadence_")]
+    rows.sort(key=lambda row: (row["todo_id"] != selected["todo_id"], str(row.get("priority") or "P1"),
+                               str(row.get("created_at") or ""), row["todo_id"]))
+    for todo in rows:
+        operation = resolve_advancement_turn_id(service.store, actor, todo)
+        if operation is None:
+            continue
+        accepted, created = service.submit(session, agent_id=agent, operation_id=operation,
+                                           todo_id=todo["todo_id"], _automatic=True)
+        if created:
+            return accepted
+    return None
