@@ -35,6 +35,57 @@ def agenda(root, registry, agent="worker"):
     return read_delegation_turn_context(root, registry, "research", agent)["unfinished_delegations"]
 
 
+def test_bound_turn_keeps_the_inbox_reader_after_a_lost_observation(flow, monkeypatch):
+    from loopx.control_plane.collaboration import inbox
+    from loopx.control_plane.effect_runtime import EffectRuntimeResponseAmbiguous
+
+    root, registry, _, create = flow
+    registration = turn_start_hook(
+        root, registry, "research", "worker", model_read=True, turn_instance_id="inbox-recovery-turn",
+    )
+    empty = dispatch_turn_start_hooks([registration])
+    assert empty["results"][0]["status"] == "empty" and empty["required_reads"] == []
+
+    _, _, receipt = create()
+    before = {path.relative_to(root): path.read_bytes() for path in _root(root).rglob("*.json")}
+
+    def lose_observation(_root, request, *, scope):
+        assert request["operation"] == "turn_start" and request["bounded_turn_start"] is True
+        assert scope.goal_id == "research"
+        raise EffectRuntimeResponseAmbiguous("collaboration.inbox.read", timeout=10)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(inbox, "read_inbox_transaction", lose_observation)
+        observed = dispatch_turn_start_hooks([registration])
+
+    result, = observed["results"]
+    assert (result["status"], result["observation_count"]) == ("partial", 0)
+    assert result["local_private_state_mutated"] is False and observed["failures"] == []
+    required_read, = observed["required_reads"]
+    assert required_read["ordering"] == "before_work"
+    assert {path.relative_to(root): path.read_bytes() for path in _root(root).rglob("*.json")} == before
+
+    argv = shlex.split(required_read["command"])
+    assert argv[argv.index("--turn-instance-id") + 1] == "inbox-recovery-turn"
+    assert "--attention-only" in argv
+    output = subprocess.run(argv, cwd=root, capture_output=True, text=True, encoding="utf-8", timeout=60)
+    assert output.returncode == 0, output.stderr
+    page = json.loads(output.stdout.split("\n```json\n", 1)[1].removesuffix("\n```\n"))
+    if "command" in page:
+        digest, command = page["sha256"], page["command"]
+        content = bytearray()
+        while command:
+            result = subprocess.run(shlex.split(command), cwd=root, capture_output=True, timeout=60)
+            assert result.returncode == 0, result.stderr
+            part = json.loads(result.stdout)
+            assert part["ok"] and part["sha256"] == digest and part["offset"] == len(content)
+            content.extend(part["content"].encode())
+            command = None if part["eof"] else part["next_command"]
+        assert part["eof"] and part["total_bytes"] == len(content)
+        page = json.loads(content)
+    assert page["ok"] and [item["request_id"] for item in page["items"]] == [receipt["request_id"]]
+
+
 def test_two_turns_show_read_adopted_work_then_queued_return_without_mutating_receipts(flow):
     root, registry, store, create = flow
     session, turn, receipt = create()

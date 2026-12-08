@@ -39,7 +39,8 @@ const ATTENTION_GUIDANCE = " Reconcile open_request_summaries together with item
   "Use the existing scoped request status for sent requests and follow next_cursor to reach their summaries. " +
   "An unavailable_count above zero requires receipt recovery.";
 type InboxSource = Readonly<{root: string; goal: string; agent: string; scope: JsonObject; exact: boolean;
-  recipient?: JsonObject; originalChatRoute?: JsonObject}>;
+  recipient?: JsonObject; originalChatRoute?: JsonObject;
+  turnStartCandidates?: {incoming: string[]; outgoing: string[]; returning: string[]}}>;
 type ReturnDelivery = Readonly<{key: string; request: JsonObject; reply: JsonObject}>;
 type PeerReturnPage = Readonly<{scope: string; afterOperation: string; afterResult: string}>;
 type ResultReads = {keys?: string[]; replies: Map<string, JsonObject>};
@@ -109,6 +110,9 @@ function names(folder: string, resultsAfter?: string): string[] {
   const messages = peerMessageNames(folder, resultsAfter);
   try { return [...new Set([...readdirSync(toNamespacedPath(folder)).filter(name => name.endsWith(".json")), ...messages])].sort(); }
   catch (error) { if (missing(error)) return messages.sort(); throw error; }
+}
+function candidateNames(folder: string, resultsAfter?: string): string[] {
+  return names(folder, resultsAfter).filter(name => name.endsWith(".json") && BARE_SHA256_PATTERN.test(name.slice(0, -5)));
 }
 function target(source: InboxSource, agent = source.agent): JsonObject {
   if (source.recipient) return {recipient: source.recipient};
@@ -377,7 +381,7 @@ async function pendingPage(source: InboxSource, params: JsonObject, boundReader:
   const folder = join(source.root, "entries", digest(target(source)));
   const includeSettled = source.recipient ? params.include_settled === true : attentionOnly && boundReader;
   const entries: {item: JsonObject; summary: boolean}[] = [];
-  for (const [index, name] of names(folder).entries()) {
+  for (const [index, name] of (source.turnStartCandidates?.incoming ?? names(folder)).entries()) {
     if (index > 0 && index % 128 === 0) await yieldToRuntime();
     if (!name.endsWith(".json") || !BARE_SHA256_PATTERN.test(name.slice(0, -5)) || name.slice(0, -5) <= after) continue;
     const row = pendingEntry(source, join(folder, name));
@@ -475,7 +479,8 @@ async function collectReturns(source: InboxSource, page: PeerReturnPage | null =
   let nextCursor: string | undefined;
   let unavailable = 0;
   const folder = join(source.root, "peer-operations", digest(target(source)));
-  for (const [index, name] of names(folder, page?.afterOperation ?? "").entries()) {
+  const paths = source.turnStartCandidates?.returning ?? names(folder, page?.afterOperation ?? "");
+  for (const [index, name] of paths.entries()) {
     if (index > 0 && index % 128 === 0) await yieldToRuntime();
     const operationId = name.slice(0, -5);
     if (!name.endsWith(".json") || !BARE_SHA256_PATTERN.test(operationId) || operationId < (page?.afterOperation ?? "")) continue;
@@ -793,7 +798,7 @@ async function turnContext(source: InboxSource, params: JsonObject): Promise<Jso
   };
   for (const direction of ["incoming", "outgoing"] as const) {
     const folder = join(source.root, direction === "incoming" ? "entries" : "peer-operations", digest(target(source)));
-    const paths = names(folder).filter(name => name.endsWith(".json") && BARE_SHA256_PATTERN.test(name.slice(0, -5)));
+    const paths = source.turnStartCandidates?.[direction] ?? candidateNames(folder);
     complete &&= paths.length <= 2000;
     for (const [index, name] of paths.slice(0, 2000).entries()) {
       if (index > 0 && index % 128 === 0) await yieldToRuntime();
@@ -972,6 +977,11 @@ function inboxSource(root: string, params: JsonObject): InboxSource {
 async function readInbox(runtime: string, root: string, params: JsonObject, fileSource?: InboxSource): Promise<JsonObject> {
   const operation = requireStringLiteral(params.operation, ["pending", "turn_context", "turn_start", "receiver_read",
     "record_read", "returns", "receipt_states", "reconciliation"], "inbox read operation");
+  const boundedTurnStart = params.bounded_turn_start === true;
+  if (boundedTurnStart && (operation !== "turn_start" || params.request_id != null || params.cursor != null
+      || params.operation_cursor != null || params.attention_only === true)) {
+    fail("bounded observation requires the opening Turn-start read");
+  }
   if (operation === "receipt_states") {
     if (!Array.isArray(params.rows) || params.rows.length > 128) fail("bounded inbox requests are required");
     const rows = params.rows.map(row => requireJsonObject(row, "inbox request"));
@@ -998,7 +1008,7 @@ async function readInbox(runtime: string, root: string, params: JsonObject, file
     });
     return {items, agenda_items: agendaItems, return_items: returnItems};
   }
-  const source = fileSource ?? inboxSource(root, params);
+  let source = fileSource ?? inboxSource(root, params);
   const conversation = source.recipient !== undefined;
   if (conversation && (!["pending", "receiver_read", "record_read"].includes(operation) || params.include_context === true)) fail("unsupported original conversation read operation");
   if (operation === "reconciliation") return returnReconciliation(source, params);
@@ -1006,6 +1016,19 @@ async function readInbox(runtime: string, root: string, params: JsonObject, file
   if ([...observedAt].length > 80) fail("Inbox observation time is too long");
   if (operation === "turn_context" || operation === "turn_start" || operation === "receiver_read" || params.include_context === true) {
     requireNonEmptyString(params.read_command, "Inbox read command");
+  }
+  if (boundedTurnStart) {
+    // A pre-read can hand off to the bound reader before hydrating a large inbox.
+    // Reuse the scoped candidates throughout this observation; the reader opens a fresh view.
+    const scopeKey = digest(target(source));
+    const incoming = candidateNames(join(root, "entries", scopeKey));
+    if (incoming.length > INBOX_PAGE_SIZE) return {observation_deferred: true};
+    const operationFolder = join(root, "peer-operations", scopeKey);
+    const outgoing = candidateNames(operationFolder);
+    if (incoming.length + outgoing.length > INBOX_PAGE_SIZE) return {observation_deferred: true};
+    const returning = candidateNames(operationFolder, "");
+    if (incoming.length + new Set([...outgoing, ...returning]).size > INBOX_PAGE_SIZE) return {observation_deferred: true};
+    source = {...source, turnStartCandidates: {incoming, outgoing, returning}};
   }
   if (operation === "record_read") return recordReads(source, params);
   const peerContinuation = operation === "receiver_read"
