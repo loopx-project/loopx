@@ -1456,12 +1456,13 @@ export const zh = {
   'archive.delete': '永久删除',
 
   // Connecting to a hub
-  'connect.badToken': 'token 不对，请检查后重试。',
+  'connect.badToken': 'hub 未接受这个 token。请检查后重试，或打开新的登录链接。',
   'connect.unreachable': '连不上 hub，请检查地址和网络。',
   'connect.title': '连接到 hub',
-  'connect.message': '输入 hub 的访问 token，只保存在这台设备上。',
+  'connect.message': '已有访问 token？可在下方输入。token 只保存在这台设备上。',
   'connect.token': '访问 token',
-  'connect.tokenHint': 'token 是 hub 所在机器上 .env 里的 LOOPX_WORKBENCH_TOKEN。',
+  'connect.recoveryLocal': (command: string) => `如果 hub 在这台电脑上，请在终端运行 ${command}，然后打开输出里的登录链接。`,
+  'connect.recoveryRemote': '如果 hub 在另一台机器上，请联系管理员获取新的登录链接。',
   'connect.connecting': '正在连接',
   'connect.connect': '连接',
   'connect.demo': '示例数据',
@@ -2683,7 +2684,7 @@ export const zh = {
 
   // App
   'app.threadNotFound': '找不到这个对话，它可能已被删除。',
-  'app.tokenExpired': 'token 无效或已过期，请重新输入',
+  'app.tokenExpired': '当前登录凭证无效或已过期。',
   'app.newVersion': '有新版本',
   'app.connectToSend': '连接后再发送，输入框里的内容会留着。',
   'app.executePlan': '按我们讨论的计划开始执行。',
@@ -3937,8 +3938,8 @@ export const zh = {
   // wb-auth: login links, the access settings page, and the All Goals page.
   'auth.linkNotice': (d: string) => `通过链接登录，${d} 后失效。到 设置 › 访问 填入永久 Token。`,
   'auth.linkNoticeSoon': (d: string) => `链接 ${d} 到期，请尽快到 设置 › 访问 填入永久 Token。`,
-  'auth.linkExpired': '链接已过期，请填入永久 Token。',
-  'auth.linkRevoked': '链接已作废，请填入永久 Token。',
+  'auth.linkExpired': '登录链接已过期。',
+  'auth.linkRevoked': '登录链接已被撤销。',
   'access.title': '访问',
   'access.hint': '这台设备的登录方式，和进入这个工作台的钥匙。',
   'access.current': '当前登录',

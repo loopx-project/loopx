@@ -1456,12 +1456,13 @@ export const en: Messages = {
   'archive.delete': 'Delete permanently',
 
   // Connecting to a hub
-  'connect.badToken': 'That token is not right. Check it and try again.',
+  'connect.badToken': 'The hub rejected this token. Check it and try again, or open a new sign-in link.',
   'connect.unreachable': 'Cannot reach the hub. Check the address and the network.',
   'connect.title': 'Connect to hub',
-  'connect.message': 'Enter the hub access token. It is kept on this device only.',
+  'connect.message': 'Already have an access token? Enter it below. It is stored on this device only.',
   'connect.token': 'Access token',
-  'connect.tokenHint': 'The token is LOOPX_WORKBENCH_TOKEN in the .env file on the hub\'s machine.',
+  'connect.recoveryLocal': (command: string) => `Hub on this computer? Run ${command} in a terminal, then open the sign-in link it prints.`,
+  'connect.recoveryRemote': 'Hub on another machine? Ask its administrator for a new sign-in link.',
   'connect.connecting': 'Connecting',
   'connect.connect': 'Connect',
   'connect.demo': 'Sample data',
@@ -2685,7 +2686,7 @@ export const en: Messages = {
 
   // App
   'app.threadNotFound': 'This thread could not be found. It may have been deleted.',
-  'app.tokenExpired': 'The token is invalid or has expired. Enter it again.',
+  'app.tokenExpired': 'Your current credential is invalid or has expired.',
   'app.newVersion': 'A new version is available',
   'app.connectToSend': 'Connect first to send; what you typed stays in the composer.',
   'app.executePlan': 'Go ahead with the plan we discussed.',
@@ -3939,8 +3940,8 @@ export const en: Messages = {
   // wb-auth: login links, the access settings page, and the All Goals page.
   'auth.linkNotice': (d: string) => `Signed in through a link, valid until ${d}. Put the permanent token in Settings › Access.`,
   'auth.linkNoticeSoon': (d: string) => `The link ends ${d}. Put the permanent token in Settings › Access soon.`,
-  'auth.linkExpired': 'The link has expired. Enter the permanent token.',
-  'auth.linkRevoked': 'The link was revoked. Enter the permanent token.',
+  'auth.linkExpired': 'Your sign-in link has expired.',
+  'auth.linkRevoked': 'Your sign-in link was revoked.',
   'access.title': 'Access',
   'access.hint': 'How this device signed in, and the keys to this Workbench.',
   'access.current': 'Signed in as',

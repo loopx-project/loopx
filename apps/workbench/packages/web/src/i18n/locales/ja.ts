@@ -1454,12 +1454,13 @@ export const ja: Messages = {
   'archive.delete': '完全に削除',
 
   // Connecting to a hub
-  'connect.badToken': 'トークンが正しくありません。確認してもう一度お試しください。',
+  'connect.badToken': 'hub がこのトークンを受け付けませんでした。確認して再試行するか、新しいログインリンクを開いてください。',
   'connect.unreachable': 'hub に接続できません。アドレスとネットワークを確認してください。',
   'connect.title': 'hub に接続',
-  'connect.message': 'hub のアクセストークンを入力してください。このデバイスにのみ保存されます。',
+  'connect.message': 'アクセストークンをお持ちの場合は、下に入力してください。このデバイスにのみ保存されます。',
   'connect.token': 'アクセストークン',
-  'connect.tokenHint': 'トークンは hub が動いているマシンの .env にある LOOPX_WORKBENCH_TOKEN です。',
+  'connect.recoveryLocal': (command: string) => `hub がこの端末にある場合は、ターミナルで ${command} を実行し、表示されたログインリンクを開いてください。`,
+  'connect.recoveryRemote': 'hub が別のマシンにある場合は、その管理者に新しいログインリンクを依頼してください。',
   'connect.connecting': '接続中',
   'connect.connect': '接続',
   'connect.demo': 'サンプルデータ',
@@ -2681,7 +2682,7 @@ export const ja: Messages = {
 
   // App
   'app.threadNotFound': 'スレッドが見つかりません。削除された可能性があります。',
-  'app.tokenExpired': 'トークンが無効か期限切れです。もう一度入力してください。',
+  'app.tokenExpired': 'ログイン情報が無効か、有効期限が切れています。',
   'app.newVersion': '新しいバージョンがあります',
   'app.connectToSend': '接続してから送信してください。入力欄の内容はそのまま残ります。',
   'app.executePlan': '話し合ったプランのとおりに実行を始めてください。',
@@ -3935,8 +3936,8 @@ export const ja: Messages = {
   // wb-auth: login links, the access settings page, and the All Goals page.
   'auth.linkNotice': (d: string) => `リンクでログイン中。${d} まで有効。設定 › アクセス で永久トークンを入力してください。`,
   'auth.linkNoticeSoon': (d: string) => `リンクは ${d} に失効します。早めに 設定 › アクセス で永久トークンを入力してください。`,
-  'auth.linkExpired': 'リンクの有効期限が切れました。永久トークンを入力してください。',
-  'auth.linkRevoked': 'リンクは失効されました。永久トークンを入力してください。',
+  'auth.linkExpired': 'ログインリンクの有効期限が切れました。',
+  'auth.linkRevoked': 'ログインリンクは失効しました。',
   'access.title': 'アクセス',
   'access.hint': 'この端末のログイン方法と、この Workbench への鍵。',
   'access.current': '現在のログイン',
