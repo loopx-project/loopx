@@ -329,20 +329,52 @@ export function evaluateDelegationObservation(
     const controlState = String(requestControl?.control_state ?? "").trim().toLowerCase();
     const requestRevision = typeof item.request_revision === "number" ? item.request_revision : null;
 
-    const conclusionReplies = returnReplies.filter((reply) => String(reply.phase ?? "").trim().toLowerCase() === "conclusion");
-    const nonConclusionReplies = returnReplies.filter((reply) => String(reply.phase ?? "").trim().toLowerCase() !== "conclusion");
+    const agenda = jsonObject(item.agenda);
+    const agendaStep = String(agenda?.step ?? "").trim().toLowerCase();
+    const hasRemainingWork =
+      item.remaining_work != null
+      && (
+        typeof item.remaining_work !== "object"
+        || Object.keys(item.remaining_work as Record<string, unknown>).length > 0
+      );
+    const currentReturnReplies = returnReplies.filter(
+      (reply) =>
+        requestRevision === null
+        || typeof reply.request_revision !== "number"
+        || reply.request_revision === requestRevision,
+    );
+    const conclusionReplies = currentReturnReplies.filter(
+      (reply) => String(reply.phase ?? "").trim().toLowerCase() === "conclusion",
+    );
+    const terminalConclusionReplies = conclusionReplies.filter(
+      (reply) =>
+        reply.remaining_work == null
+        || (
+          typeof reply.remaining_work === "object"
+          && Object.keys(reply.remaining_work as Record<string, unknown>).length === 0
+        ),
+    );
+    const inboxExplicitlyOpen =
+      inboxState === "awaiting_conclusion"
+      || inboxState === "pending"
+      || inboxState === "receipt_unavailable"
+      || hasRemainingWork
+      || agendaStep === "await_peer_result";
+    const inboxExplicitlySettled =
+      inboxState === "settled"
+      || inboxState === "concluded"
+      || inboxState === "deferred"
+      || inboxState === "rejected";
 
     const isConcluded =
-      conclusionReplies.length > 0
+      controlState === "cancelled"
+      || controlState === "superseded"
       || decisionStatus === "defer"
       || decisionStatus === "deferred"
       || decisionStatus === "reject"
       || decisionStatus === "rejected"
-      || inboxState === "concluded"
-      || inboxState === "deferred"
-      || inboxState === "rejected"
-      || controlState === "cancelled"
-      || controlState === "superseded";
+      || inboxExplicitlySettled
+      || (!inboxExplicitlyOpen && terminalConclusionReplies.length > 0);
 
     const explicitOwnerGate =
       item.owner_user_gate_open === true || item.has_open_owner_user_gate === true
@@ -436,9 +468,10 @@ export function evaluateDelegationObservation(
       continue;
     }
 
-    // Adopted & not concluded: measure progress stall against latest activity timestamp.
+    // Adopted & not concluded: measure progress stall against latest activity timestamp,
+    // including interim conclusion receipts carrying remaining_work.
     const latestProgressMicros = latestTimestampMicros([
-      ...nonConclusionReplies.map((reply) => reply.recorded_at ?? reply.created_at ?? reply.at),
+      ...currentReturnReplies.map((reply) => reply.recorded_at ?? reply.created_at ?? reply.at),
       decidedMicros !== null ? String(decision?.at ?? item.decided_at ?? "") : null,
       delivery?.at,
       item.delivered_at,

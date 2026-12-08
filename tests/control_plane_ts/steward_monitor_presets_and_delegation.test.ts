@@ -502,3 +502,104 @@ test("planStewardMonitor standard 3-preset catalog derives dynamic GitHub repos,
   assert.throws(() => planStewardMonitor({...planInput, presets: [{preset_id: "steward-portfolio-watch", enabled: true, cadence_minutes: 29}]}));
   assert.throws(() => planStewardMonitor({...planInput, presets: [{preset_id: "steward-stalled-pr-followthrough", enabled: true, cadence_minutes: 10081}]}));
 });
+
+test("observeStewardSignalMonitor keeps partial conclusion with remaining_work open and counts it as progress", () => {
+  const scope = {
+    schema_version: "steward_signal_monitor_scope_v0",
+    include_portfolio: false,
+    include_inbox: false,
+    delegation_filter: {
+      lookback_hours: 72,
+      min_ack_stall_hours: 4,
+      min_progress_stall_hours: 12,
+      max_auto_nudges_per_phase: 1,
+      skip_when_owner_user_gate_open: true,
+    },
+  };
+  const partialDelegation = {
+    request_id: "req-partial-conclusion",
+    goal_id: "goal-alpha",
+    agent_id: "worker-a",
+    request_revision: 1,
+    delivery: {status: "delivered", at: "2026-12-08T00:00:00Z"},
+    read: {status: "recorded", at: "2026-12-08T00:05:00Z"},
+    decision: {status: "adopt", at: "2026-12-08T00:10:00Z"},
+    inbox_state: "awaiting_conclusion",
+    agenda: {step: "await_peer_result"},
+    remaining_work: {summary: "Wave 3 move pending Track A merge", resume_when: "Track A merged"},
+    return_replies: [
+      {
+        phase: "conclusion",
+        result_key: "conclusion-00000001",
+        request_revision: 1,
+        recorded_at: "2026-12-08T10:00:00Z",
+        remaining_work: {summary: "Wave 3 move pending Track A merge"},
+      },
+    ],
+  };
+
+  // 1. 5h after the partial conclusion (14h50m after adopt): progress clock uses the partial
+  //    conclusion timestamp, so the request stays active_healthy — NOT newly_concluded and NOT stalled.
+  const afterPartial = observeStewardSignalMonitor({
+    signal_scope: scope,
+    previous_hash: null,
+    observed_at: "2026-12-08T15:00:00Z",
+    delegation_snapshot: {
+      status: "ok",
+      observed_at: "2026-12-08T15:00:00Z",
+      coverage: {scan_complete: true, unreadable: 0},
+      items: [partialDelegation],
+    },
+  });
+  const s1 = afterPartial.delegation_summary as Record<string, unknown>;
+  assert.equal(s1.newly_concluded_count, 0);
+  assert.equal(s1.active_healthy_count, 1);
+  assert.equal(s1.stalled_in_flight_count, 0);
+
+  // 2. 13h after the partial conclusion (>=12h threshold): still open, now transitions to stalled_in_flight.
+  const laterStalled = observeStewardSignalMonitor({
+    signal_scope: scope,
+    previous_hash: afterPartial.result_hash,
+    observed_at: "2026-12-08T23:00:00Z",
+    delegation_snapshot: {
+      status: "ok",
+      observed_at: "2026-12-08T23:00:00Z",
+      coverage: {scan_complete: true, unreadable: 0},
+      items: [partialDelegation],
+    },
+  });
+  const s2 = laterStalled.delegation_summary as Record<string, unknown>;
+  assert.equal(s2.newly_concluded_count, 0);
+  assert.equal(s2.stalled_in_flight_count, 1);
+  assert.equal(laterStalled.material_change, true);
+
+  // 3. Final conclusion settles the Inbox (inbox_state='settled', remaining_work absent) -> newly_concluded.
+  const finalSettled = observeStewardSignalMonitor({
+    signal_scope: scope,
+    previous_hash: laterStalled.result_hash,
+    observed_at: "2026-12-09T01:00:00Z",
+    delegation_snapshot: {
+      status: "ok",
+      observed_at: "2026-12-09T01:00:00Z",
+      coverage: {scan_complete: true, unreadable: 0},
+      items: [{
+        ...partialDelegation,
+        inbox_state: "settled",
+        agenda: {step: "done"},
+        remaining_work: undefined,
+        return_replies: [
+          ...partialDelegation.return_replies,
+          {
+            phase: "conclusion",
+            result_key: "conclusion-final",
+            request_revision: 1,
+            recorded_at: "2026-12-09T00:30:00Z",
+          },
+        ],
+      }],
+    },
+  });
+  const s3 = finalSettled.delegation_summary as Record<string, unknown>;
+  assert.equal(s3.newly_concluded_count, 1);
+  assert.equal(s3.stalled_in_flight_count, 0);
+});
