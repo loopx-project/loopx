@@ -11,7 +11,6 @@ import {
   setupGoalChannel,
   type NotifyTarget,
 } from '../loopx/notify';
-import { SettingsSection } from './PageNavigation';
 
 type Bind =
   | { phase: 'idle' }
@@ -216,14 +215,12 @@ export function GoalGroupNotifyList({
   notifications,
   failed,
   onChanged,
-  stewardAutoNotifyEnabled = false,
 }: {
   token: string | undefined;
   goals: LoopxGoal[];
   notifications: LoopxNotification[];
   failed: boolean;
   onChanged: () => void;
-  stewardAutoNotifyEnabled?: boolean;
 }) {
   const [targets, setTargets] = useState<NotifyTarget[] | null>(null);
   const [targetsError, setTargetsError] = useState('');
@@ -250,11 +247,6 @@ export function GoalGroupNotifyList({
   const sorted = sortGoalTree(goals.filter((goal) => goal.activationState === 'active'));
   return (
     <div className="loopx-notify-goals">
-      {stewardAutoNotifyEnabled && (
-        <p className="loopx-notify-note" role="status">
-          {t('notifications.goalGroupIndependentNote')}
-        </p>
-      )}
       {failed && (
         <p className="personal-warning" role="alert">
           {t('loopx.notify.coreDown')}
@@ -289,34 +281,5 @@ export function GoalGroupNotifyList({
         </ul>
       )}
     </div>
-  );
-}
-
-/** Standalone wrapper retained for backward compatibility. */
-export function LoopxNotifySettings({
-  token,
-  goals,
-  notifications,
-  failed,
-  onChanged,
-}: {
-  token: string | undefined;
-  goals: LoopxGoal[];
-  notifications: LoopxNotification[];
-  failed: boolean;
-  onChanged: () => void;
-}) {
-  return (
-    <SettingsSection title={t('loopx.notify.title')} className="loopx-notify">
-      <BrowserNotifyControl />
-      <h3 className="settings-subtitle">{t('loopx.notify.lark')}</h3>
-      <GoalGroupNotifyList
-        token={token}
-        goals={goals}
-        notifications={notifications}
-        failed={failed}
-        onChanged={onChanged}
-      />
-    </SettingsSection>
   );
 }

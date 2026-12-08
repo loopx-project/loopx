@@ -866,7 +866,8 @@ function StewardBridgeStrip({
             </span>
           )
         )}
-        {monitor?.nextDueAt && Number.isFinite(Date.parse(monitor.nextDueAt)) && (
+        {/* Only a running monitor has a next wakeup. */}
+        {stewardConn?.managedSteward?.schedulingEnabled && monitor?.nextDueAt && Number.isFinite(Date.parse(monitor.nextDueAt)) && (
           <span className="steward-bridge-strip-sub">
             {t('loopx.bridge.nextWakeup', formatDateTime(monitor.nextDueAt))}
           </span>

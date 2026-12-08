@@ -13,9 +13,13 @@ import {
   previewStewardReport,
   setStewardOwnerNotifications,
   STEWARD_REPORT_WEEKDAYS,
+  stewardReportScheduleText,
   type GoalTopicConnection,
   type LarkBridgeConnection,
   type LarkBridgeSnapshot,
+  type LarkManagedStewardHealth,
+  type LarkOwnerAttentionHealth,
+  type LarkStewardReportHealth,
   type StewardMonitorPlanPreview,
   type StewardReportFrequency,
   type StewardReportOperation,
@@ -29,7 +33,9 @@ function formatCadenceLabel(minutes: number | null): string {
   return `${minutes}m`;
 }
 
-function reportDeliveryLabel(report: NonNullable<NonNullable<LarkBridgeConnection['managedSteward']>['report']>): string | null {
+const weekdayLabel = (day: StewardReportWeekday) => t(`loopx.bridge.reportControl.day.${day}` as const);
+
+function reportDeliveryLabel(report: LarkStewardReportHealth): string | null {
   switch (report.deliveryStatus) {
     case 'delivered':
       return t('loopx.bridge.reportControl.delivery.delivered');
@@ -46,6 +52,36 @@ function reportDeliveryLabel(report: NonNullable<NonNullable<LarkBridgeConnectio
   }
 }
 
+/**
+ * Status lines for a steward binding, each saying its subject so it reads on its own. The
+ * Notifications page shows them beside their controls, the bridge page as its only summary.
+ */
+export function stewardScheduleStateText(steward: LarkManagedStewardHealth | null): string {
+  if (!steward) return t('loopx.bridge.stewardNotSupported');
+  if (!steward.available) return t('loopx.bridge.stewardIdentityUnavailable');
+  return t('loopx.bridge.stewardNotPrepared');
+}
+
+export function stewardMonitorStatusText(steward: LarkManagedStewardHealth): string {
+  if (steward.schedulingEnabled) return t('loopx.bridge.stewardMonitor', formatCadenceLabel(steward.monitor?.cadenceMinutes ?? null));
+  return steward.monitor ? t('loopx.bridge.stewardMonitorPaused') : `${t('loopx.bridge.monitorControl.label')} · ${t('loopx.bridge.monitorControl.notEnabled')}`;
+}
+
+export function stewardReportStatusText(report: LarkStewardReportHealth): string {
+  const label = t('loopx.bridge.reportControl.label');
+  if (!report.available) return `${label} · ${t('loopx.bridge.reportControl.unavailable')}`;
+  if (report.enabled) return `${label} · ${stewardReportScheduleText(report, weekdayLabel) ?? t('loopx.bridge.reportControl.enabled')}`;
+  return `${label} · ${report.configured ? t('loopx.bridge.reportControl.paused') : t('loopx.bridge.reportControl.notEnabled')}`;
+}
+
+/** "Steward auto alerts: On/Off/Check" for a page that only summarizes the binding. */
+export function stewardOwnerNotifySummary(attn: LarkOwnerAttentionHealth | null): { text: string; warn: boolean } {
+  if (!attn?.available) return { text: t('loopx.bridge.ownerNotify.unavailable'), warn: false };
+  if (!attn.enabled) return { text: t('loopx.bridge.stripOwnerNotifyOff'), warn: false };
+  const warn = attn.failedCount > 0 || attn.unconfirmedCount > 0 || Boolean(attn.errorCode);
+  return { text: t(warn ? 'loopx.bridge.stripOwnerNotifyWarn' : 'loopx.bridge.stripOwnerNotifyOn'), warn };
+}
+
 export function StewardLarkNotifyControls({
   conn,
   revision,
@@ -53,6 +89,7 @@ export function StewardLarkNotifyControls({
   busy,
   onBusy,
   onSnapshot,
+  onReload,
   onError,
   currentGoalState,
 }: {
@@ -62,6 +99,8 @@ export function StewardLarkNotifyControls({
   busy: boolean;
   onBusy: (v: boolean) => void;
   onSnapshot: (snap: LarkBridgeSnapshot) => void;
+  /** Reads the connections again: after Core refuses a change, what this page holds may be out of date. */
+  onReload: () => void;
   onError?: (msg: string | null) => void;
   currentGoalState?: {
     goalConnections: GoalTopicConnection[];
@@ -73,9 +112,11 @@ export function StewardLarkNotifyControls({
   const steward = conn.managedSteward;
   const monitor = steward?.monitor ?? null;
   const report = steward?.report ?? null;
+  const scheduleReady = Boolean(steward?.available && steward.prepared);
 
   const [localError, setLocalError] = useState<string | null>(null);
-  const [routeHintShown, setRouteHintShown] = useState(false);
+  const [enableRefused, setEnableRefused] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
 
   const initialCadence = monitor?.cadenceMinutes ?? 30;
   const [cadenceInput, setCadenceInput] = useState<number>(initialCadence);
@@ -114,6 +155,7 @@ export function StewardLarkNotifyControls({
     const targetEnabled = !attn.enabled;
     onBusy(true);
     setError(null);
+    setEnableRefused(false);
     try {
       const next = await setStewardOwnerNotifications(
         token,
@@ -125,15 +167,13 @@ export function StewardLarkNotifyControls({
         },
         currentGoalState,
       );
-      setRouteHintShown(false);
       onSnapshot(next);
     } catch (err) {
-      if (
-        targetEnabled &&
-        err instanceof LarkBridgeError &&
-        (err.status === 400 || err.code === 'owner_route_unavailable' || err.code === 'route_not_ready')
-      ) {
-        setRouteHintShown(true);
+      // Core answers a stale revision, a changed binding and a missing private-chat route with the
+      // same 400. This page cannot tell them apart, so it says that and reads the connection again.
+      if (err instanceof LarkBridgeError && err.status === 400) {
+        if (targetEnabled) setEnableRefused(true);
+        onReload();
       }
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -195,14 +235,8 @@ export function StewardLarkNotifyControls({
   };
 
   const formatReportError = (err: unknown): string => {
-    if (err instanceof LarkBridgeError) {
-      if (err.code === 'managed_steward_report_pending') {
-        return t('loopx.bridge.reportControl.pendingError');
-      }
-      if (err.code === 'managed_steward_report_stop_unconfirmed') {
-        return t('loopx.bridge.reportControl.stopUnconfirmed');
-      }
-      return err.message;
+    if (err instanceof LarkBridgeError && err.code === 'managed_steward_report_pending') {
+      return t('loopx.bridge.reportControl.pendingError');
     }
     return err instanceof Error ? err.message : String(err);
   };
@@ -211,6 +245,7 @@ export function StewardLarkNotifyControls({
     if (busy) return;
     onBusy(true);
     setError(null);
+    setNotice(null);
     setMonitorPreview(null);
     try {
       const schedule = operation === 'enable' ? currentDraftSchedule() : undefined;
@@ -240,6 +275,8 @@ export function StewardLarkNotifyControls({
       });
       setReportPreview(null);
       setReportEditorOpen(false);
+      // The snapshot already shows the plan as cancelled; the open question is only whether the run stopped.
+      setNotice(result.stopUnconfirmed ? t('loopx.bridge.reportControl.stopUnconfirmed') : null);
       onSnapshot(result.snapshot);
     } catch (err) {
       setError(formatReportError(err));
@@ -254,18 +291,17 @@ export function StewardLarkNotifyControls({
   const executionAvailable = steward?.executionAvailable !== false;
   const canConfigureManaged = Boolean(conn.contextAvailable && executionAvailable && steward?.available && steward.prepared);
   const canEnableManaged = canConfigureManaged && steward?.goalActive !== false;
+  // The confirmation quotes the interval it was previewed for, so the input waits until it is answered.
+  const monitorPending = monitorPreview !== null;
 
   const ownerHealthLine = (() => {
     if (!attn || !attn.available) {
       return { text: t('loopx.bridge.ownerNotify.unavailable'), warn: false };
     }
-    if (attn.routeReady === false) {
-      return { text: t('loopx.bridge.ownerNotify.routeGuide'), warn: true };
-    }
     if (!attn.enabled) {
       return {
-        text: routeHintShown ? t('loopx.bridge.ownerNotify.routeGuide') : t('loopx.bridge.ownerNotify.off'),
-        warn: routeHintShown,
+        text: enableRefused ? t('loopx.bridge.ownerNotify.enableRefused') : t('loopx.bridge.ownerNotify.off'),
+        warn: enableRefused,
       };
     }
     if (attn.errorCode === 'source_incomplete' && attn.sourceCoverage && attn.failedCount === 0) {
@@ -298,6 +334,7 @@ export function StewardLarkNotifyControls({
   })();
 
   const deliveryText = report?.available ? reportDeliveryLabel(report) : null;
+  const scheduleLine = report && report.available ? stewardReportScheduleText(report, weekdayLabel) : null;
 
   return (
     <div className="steward-notify-controls" data-testid={`steward-notify-controls-${conn.bindingId}`}>
@@ -334,14 +371,20 @@ export function StewardLarkNotifyControls({
         </details>
       )}
 
-      {steward && steward.available && steward.prepared && (
+      {!scheduleReady && (
+        <p className="steward-notify-health" role="status" data-testid={`steward-schedule-state-${conn.bindingId}`}>
+          {stewardScheduleStateText(steward)}
+        </p>
+      )}
+
+      {scheduleReady && (
         <div className="steward-schedule-controls">
           {!executionAvailable && (
             <p className="steward-notify-health personal-warning" role="status">
               {t('loopx.bridge.stewardExecUnavailable')}
             </p>
           )}
-          {steward.goalActive === false && (
+          {steward?.goalActive === false && (
             <p className="steward-notify-health personal-warning" role="status">
               {t('loopx.bridge.stewardGoalStopped')}
             </p>
@@ -352,7 +395,7 @@ export function StewardLarkNotifyControls({
               <div className="steward-control-title-group">
                 <span className="steward-notify-label">{t('loopx.bridge.monitorControl.label')}</span>
                 <span className="steward-notify-health">
-                  {steward.schedulingEnabled
+                  {steward?.schedulingEnabled
                     ? t('loopx.bridge.stewardMonitor', formatCadenceLabel(monitor?.cadenceMinutes ?? null))
                     : monitor
                       ? t('loopx.bridge.stewardMonitorPaused')
@@ -370,7 +413,7 @@ export function StewardLarkNotifyControls({
                     aria-label={t('loopx.bridge.monitorControl.cadenceAria')}
                     aria-invalid={!cadenceValid}
                     value={Number.isFinite(cadenceInput) ? cadenceInput : ''}
-                    disabled={busy || !canEnableManaged}
+                    disabled={busy || !canEnableManaged || monitorPending}
                     onChange={(e) => setCadenceInput(Number(e.target.value))}
                   />
                   <span>{t('loopx.bridge.monitorControl.minutesUnit')}</span>
@@ -378,18 +421,18 @@ export function StewardLarkNotifyControls({
                 <button
                   type="button"
                   className="ghost"
-                  disabled={busy || !canEnableManaged || !cadenceValid}
+                  disabled={busy || !canEnableManaged || !cadenceValid || monitorPending}
                   onClick={() => void startMonitorPreview('enable')}
                 >
-                  {steward.schedulingEnabled
+                  {steward?.schedulingEnabled
                     ? t('loopx.bridge.monitorControl.update')
                     : t('loopx.bridge.monitorControl.enable')}
                 </button>
-                {(steward.schedulingEnabled || monitor?.status === 'open') && (
+                {(steward?.schedulingEnabled || monitor?.status === 'open') && (
                   <button
                     type="button"
                     className="ghost"
-                    disabled={busy || !canConfigureManaged}
+                    disabled={busy || !canConfigureManaged || monitorPending}
                     onClick={() => void startMonitorPreview('pause')}
                   >
                     {t('loopx.bridge.monitorControl.pause')}
@@ -434,11 +477,11 @@ export function StewardLarkNotifyControls({
                   ) : (
                     <span className="steward-notify-health">
                       {report.enabled
-                        ? `${t('loopx.bridge.reportControl.enabled')}${report.scheduleText ? ` · ${report.scheduleText}` : ''}`
+                        ? `${t('loopx.bridge.reportControl.enabled')}${scheduleLine ? ` · ${scheduleLine}` : ''}`
                         : report.configured
                           ? t('loopx.bridge.reportControl.paused')
                           : t('loopx.bridge.reportControl.notEnabled')}
-                      {report.nextDueAt && Number.isFinite(Date.parse(report.nextDueAt))
+                      {report.enabled && report.nextDueAt && Number.isFinite(Date.parse(report.nextDueAt))
                         ? ` · ${t('loopx.bridge.nextWakeup', formatDateTime(report.nextDueAt))}`
                         : ''}
                       {deliveryText ? ` · ${deliveryText}` : ''}
@@ -514,7 +557,7 @@ export function StewardLarkNotifyControls({
                         >
                           {STEWARD_REPORT_WEEKDAYS.map((day) => (
                             <option key={day} value={day}>
-                              {t(`loopx.bridge.reportControl.day.${day}` as const)}
+                              {weekdayLabel(day)}
                             </option>
                           ))}
                         </select>
@@ -573,7 +616,7 @@ export function StewardLarkNotifyControls({
                     {reportPreview.operation === 'enable'
                       ? t(
                           'loopx.bridge.reportControl.confirmEnable',
-                          formatStewardReportScheduleText(reportPreview.schedule) ?? reportTime,
+                          formatStewardReportScheduleText(reportPreview.schedule, weekdayLabel) ?? reportTime,
                         )
                       : reportPreview.operation === 'pause'
                         ? t('loopx.bridge.reportControl.confirmPause')
@@ -594,6 +637,11 @@ export function StewardLarkNotifyControls({
         </div>
       )}
 
+      {notice && (
+        <p className="steward-notify-health" role="status" data-testid="steward-report-notice">
+          {notice}
+        </p>
+      )}
       {localError && (
         <p className="personal-warning steward-notify-error" role="alert">
           {localError}

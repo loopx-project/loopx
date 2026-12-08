@@ -109,9 +109,7 @@ export function NotificationsSettings({
       return aPrimary - bPrimary;
     });
 
-  const anyStewardAutoNotifyEnabled = stewardConnections.some(
-    (conn) => conn.ownerAttention?.available && conn.ownerAttention.enabled,
-  );
+  const reloadBridge = useCallback(() => void loadBridge(), [loadBridge]);
 
   return (
     <SettingsSection title={t('notifications.title')} className="notifications-page">
@@ -140,18 +138,23 @@ export function NotificationsSettings({
                   type="button"
                   className="ghost"
                   disabled={bridgeLoading || bridgeBusy}
-                  onClick={() => void loadBridge()}
+                  onClick={reloadBridge}
                 >
                   {t('loopx.bridge.refresh')}
                 </button>
               )}
-              <button
-                type="button"
-                className="text-btn"
-                onClick={() => onNavigate('feishu-integrations/bridge')}
-              >
-                {t('notifications.manageStewardBridge')}
-              </button>
+              {/* The bridge page lists and disconnects bindings. It cannot create a steward one, so it is
+                  offered only where there is a steward binding to look at. */}
+              {stewardConnections.length > 0 && (
+                <button
+                  type="button"
+                  className="text-btn"
+                  data-testid="notifications-manage-bridge"
+                  onClick={() => onNavigate('feishu-integrations/bridge')}
+                >
+                  {t('notifications.manageStewardBridge')}
+                </button>
+              )}
             </div>
           </div>
 
@@ -163,7 +166,7 @@ export function NotificationsSettings({
           {!failed && bridgeError && (
             <p className="personal-warning" role="alert">
               {bridgeError}{' '}
-              <button type="button" className="ghost" onClick={() => void loadBridge()}>
+              <button type="button" className="ghost" onClick={reloadBridge}>
                 {t('common.retry')}
               </button>
             </p>
@@ -171,16 +174,9 @@ export function NotificationsSettings({
           {!failed && bridgeLoading && !bridgeSnap && <p role="status">{t('common.loading')}</p>}
 
           {!failed && bridgeSnap && stewardConnections.length === 0 && (
-            <div className="settings-empty-action" data-testid="notifications-steward-empty">
-              <p className="loopx-notify-note">{t('notifications.stewardNotConnected')}</p>
-              <button
-                type="button"
-                className="ghost"
-                onClick={() => onNavigate('feishu-integrations/bridge')}
-              >
-                {t('notifications.connectStewardBridge')}
-              </button>
-            </div>
+            <p className="loopx-notify-note" role="status" data-testid="notifications-steward-empty">
+              {t('notifications.stewardNotConnected')}
+            </p>
           )}
 
           {!failed && bridgeSnap && stewardConnections.length > 0 && (
@@ -210,6 +206,7 @@ export function NotificationsSettings({
                       busy={bridgeBusy}
                       onBusy={setBridgeBusy}
                       onSnapshot={setBridgeSnap}
+                      onReload={reloadBridge}
                       currentGoalState={{
                         goalConnections: bridgeSnap.goalConnections,
                         goalConnectionsError: bridgeSnap.goalConnectionsError,
@@ -236,7 +233,6 @@ export function NotificationsSettings({
             notifications={notifications}
             failed={failed}
             onChanged={onChanged}
-            stewardAutoNotifyEnabled={anyStewardAutoNotifyEnabled}
           />
         </section>
 

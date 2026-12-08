@@ -4,7 +4,7 @@ import { t } from '../i18n';
 import { copyText } from '../clipboard';
 import { useIsCompact } from '../hooks';
 import { feishuLine, feishuLoginPending, feishuReason, feishuResult, feishuSetupCopy, type FeishuSetupKind } from '../feishu';
-import { SettingsSection, usePageDraft } from './PageNavigation';
+import { usePageDraft } from './PageNavigation';
 import { DirectoryPicker } from './DirectoryPicker';
 import { AgentPicker } from './Pickers';
 import { IconChevron, IconCopy, IconFolder } from './icons';
@@ -67,18 +67,14 @@ function CopyLink({ url }: { url: string }) {
   </button>;
 }
 
+/** The Workbench's own Feishu private chat bot: pairing, the owner's identity, the agent and the directory. */
 export function FeishuSettingsDialog({
   api,
   agents,
-  onClose: _onClose,
-  embedded = false,
 }: {
   api: Api;
   agents: AgentInfo[];
-  onClose: () => void;
-  embedded?: boolean;
 }) {
-  const compact = useIsCompact();
   const [value, setValue] = useState<FeishuSettings | null>(null);
   const [status, setStatus] = useState<FeishuStatus | null>(null);
   const [roots, setRoots] = useState<string[] | null>(null);
@@ -223,7 +219,7 @@ export function FeishuSettingsDialog({
           </button>
           <div className="settings-actions-inline">
             <button type="button" className="ghost" disabled={busy || !status?.botReady} onClick={() => { setBusy(true); setError(''); setTested(false); void api.testFeishu().then(() => { setTested(true); return api.feishuStatus(); }).then(s => { setStatus(s); if (expanded) loadRecords(); }).catch(e => setError(e instanceof Error ? e.message : String(e))).finally(() => setBusy(false)); }}>{t('feishu.test')}</button>
-            {embedded && saveActions}
+            {saveActions}
           </div>
         </div>
         {tested && <p className="push-test-result" role="status">{t('feishu.testSent')}</p>}
@@ -243,18 +239,11 @@ export function FeishuSettingsDialog({
     </>
   );
 
-  if (embedded) {
-    return (
-      <section className="feishu-settings push-settings is-embedded" aria-label={t('feishu.title')}>
-        <fieldset className="settings-fields" disabled={busy}>
-          {content}
-        </fieldset>
-      </section>
-    );
-  }
-
-  return <SettingsSection busy={busy} title={t('feishu.title')} hint={t(compact ? 'feishu.hintShort' : 'feishu.hint')} className="feishu-settings push-settings"
-    actions={saveActions ?? undefined}>
-    {content}
-  </SettingsSection>;
+  return (
+    <section className="feishu-settings push-settings is-embedded" aria-label={t('feishu.title')}>
+      <fieldset className="settings-fields" disabled={busy}>
+        {content}
+      </fieldset>
+    </section>
+  );
 }

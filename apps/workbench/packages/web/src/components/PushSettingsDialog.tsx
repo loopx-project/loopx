@@ -1,20 +1,20 @@
 import { useEffect, useId, useState } from 'react';
-import type { Api, PushSettings, PushStatus } from '../api';
+import { ApiError, type Api, type PushHeldList, type PushQuietHours, type PushRecord, type PushSettings, type PushStatus } from '../api';
 import { t } from '../i18n';
 import {
   applyNotificationPreset,
   buildPushSettingsSavePayload,
   detectNotificationPreset,
-  extractHeldPushSummary,
   isValidClockTime,
-  localTimeZone,
   normalizeQuietHours,
   NOTIFICATION_PRESET_IDS,
+  quietHoursIsValid,
   type NotificationPresetId,
 } from '../notifications-config';
 import { SettingsSection, usePageDraft } from './PageNavigation';
 import { IconChevron } from './icons';
 
+/** Why one push is not out. A code this page does not know reads as a failure. */
 function reason(value: string | null) {
   switch (value) {
     case 'cli_missing':
@@ -28,8 +28,16 @@ function reason(value: string | null) {
       return t('push.dropped');
     case 'covered_by_feishu_chat':
       return t('push.reason.coveredByFeishuChat');
-    case 'quiet_hours':
+    case 'push_disabled':
+      return t('push.reason.pushDisabled');
+    case 'coalesced':
+      return t('push.reason.coalesced');
+    case 'held_quiet_hours':
       return t('push.reason.quietHours');
+    case 'held_cleared':
+      return t('push.reason.heldCleared');
+    case 'held_overflow':
+      return t('push.reason.heldOverflow');
     case 'recipient_missing':
       return t('push.recipientMissing');
     case 'invalid_status':
@@ -39,15 +47,24 @@ function reason(value: string | null) {
   }
 }
 
-function resultLabel(result: 'queued' | 'sent' | 'failed' | 'dropped' | 'held') {
-  return result === 'held' ? t('push.held') : t(`push.${result}` as const);
+const RATE_LIMIT_REASONS = new Set(['notice_rate_limit', 'hourly_rate_limit']);
+
+/** One line for a recent push: how it ended, then why, when the why adds something. */
+function recordLine(record: PushRecord): string {
+  // A push that a limit took is "rate limited" and nothing more. One dropped for another reason is that reason.
+  if (record.result === 'dropped') {
+    return record.reason && !RATE_LIMIT_REASONS.has(record.reason) ? reason(record.reason) : t('push.dropped');
+  }
+  const label = t(`push.${record.result}`);
+  const why = record.reason ? reason(record.reason) : '';
+  return why && why !== label ? `${label} · ${why}` : label;
 }
 
 /**
  * Local session push settings panel:
  * - Three one-click presets ("Quiet Steward", "All Realtime", "Web Only")
- * - Optional Quiet Hours (gracefully compatible with older Daemons without `quietHours`)
- * - Optional Held Pushes viewer (silently hidden when backend does not expose held items)
+ * - Optional quiet hours (gracefully compatible with older Daemons without `quietHours`)
+ * - The list of what quiet hours held back (a Daemon without quiet hours has none, and the section stays away)
  * - Compact 1-line status when Feishu Chat is active (no duplicate push for Feishu-origin turns)
  */
 export function PushSettingsPanel({
@@ -68,9 +85,11 @@ export function PushSettingsPanel({
   const [quietHoursTouched, setQuietHoursTouched] = useState(false);
   const [quietHoursNotice, setQuietHoursNotice] = useState('');
   const [expanded, setExpanded] = useState(false);
-  const [heldExpanded, setHeldExpanded] = useState(false);
   const [records, setRecords] = useState<PushStatus['records'] | null>(null);
   const [recordError, setRecordError] = useState('');
+  const [held, setHeld] = useState<PushHeldList | null>(null);
+  const [heldSupported, setHeldSupported] = useState(true);
+  const [heldExpanded, setHeldExpanded] = useState(false);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [tested, setTested] = useState(false);
@@ -93,7 +112,21 @@ export function PushSettingsPanel({
       })
       .catch((e) => setError(String(e)));
   };
-  useEffect(load, [api]);
+
+  /** The held list is a separate endpoint; a Daemon without quiet hours answers 404 and the section stays away. */
+  const loadHeld = () => {
+    void api
+      .pushHeld()
+      .then(setHeld)
+      .catch((e) => {
+        if (e instanceof ApiError && e.status === 404) setHeldSupported(false);
+      });
+  };
+
+  useEffect(() => {
+    load();
+    loadHeld();
+  }, [api]);
 
   const loadRecords = () => {
     setRecords(null);
@@ -107,16 +140,14 @@ export function PushSettingsPanel({
       .catch((e) => setRecordError(String(e)));
   };
 
-  const quietHours = normalizeQuietHours(value?.quietHours, localTimeZone());
-  const quietHoursValid = !quietHours.enabled || (isValidClockTime(quietHours.start) && isValidClockTime(quietHours.end));
+  const quietHours = normalizeQuietHours(value?.quietHours);
+  const quietHoursValid = quietHoursIsValid(quietHours);
   const activePreset = value ? detectNotificationPreset(value) : null;
-  const heldSummary = extractHeldPushSummary(status, records);
   const last = status?.records[0];
 
   const applyPreset = (preset: NotificationPresetId) => {
     if (!value || busy) return;
     const next = applyNotificationPreset(value, preset, {
-      timeZone: quietHours.timeZone ?? localTimeZone(),
       includeQuietHours: serverHadQuietHours || value.quietHours !== undefined || preset === 'quiet_steward',
     });
     if (next.quietHours !== undefined) setQuietHoursTouched(true);
@@ -124,17 +155,24 @@ export function PushSettingsPanel({
     setValue(next);
   };
 
-  const updateQuietHours = (patch: Partial<NonNullable<PushSettings['quietHours']>>) => {
+  const updateQuietHours = (patch: Partial<PushQuietHours>) => {
     if (!value || busy) return;
     setQuietHoursTouched(true);
     setQuietHoursNotice('');
     setValue({
       ...value,
       quietHours: {
-        ...normalizeQuietHours(value.quietHours, localTimeZone()),
+        ...normalizeQuietHours(value.quietHours),
         ...patch,
       },
     });
+  };
+
+  const adoptSaved = (next: PushSettings) => {
+    setValue(next);
+    setSaved(JSON.stringify(next));
+    setServerHadQuietHours(next.quietHours !== undefined);
+    setQuietHoursTouched(false);
   };
 
   const save = async () => {
@@ -144,13 +182,10 @@ export function PushSettingsPanel({
     setSavedNotice(false);
     setQuietHoursNotice('');
     try {
-      const payload = buildPushSettingsSavePayload(value, serverHadQuietHours, quietHoursTouched);
+      const payload = buildPushSettingsSavePayload(value, quietHoursTouched);
       const sentQuietEnabled = payload.quietHours?.enabled === true;
       const next = await api.savePushSettings(payload);
-      setValue(next);
-      setSaved(JSON.stringify(next));
-      setServerHadQuietHours(next.quietHours !== undefined);
-      setQuietHoursTouched(false);
+      adoptSaved(next);
       setSavedNotice(true);
       if (sentQuietEnabled && next.quietHours === undefined) {
         setQuietHoursNotice(t('push.quietHoursUnsupported'));
@@ -167,14 +202,11 @@ export function PushSettingsPanel({
     setBusy(true);
     setError('');
     setTested(false);
-    const payload = buildPushSettingsSavePayload(value, serverHadQuietHours, quietHoursTouched);
+    const payload = buildPushSettingsSavePayload(value, quietHoursTouched);
     void api
       .savePushSettings(payload)
       .then((next) => {
-        setValue(next);
-        setSaved(JSON.stringify(next));
-        setServerHadQuietHours(next.quietHours !== undefined);
-        setQuietHoursTouched(false);
+        adoptSaved(next);
         return api.testPush();
       })
       .then(() => {
@@ -184,9 +216,26 @@ export function PushSettingsPanel({
       .then((s) => {
         setStatus(s);
         if (expanded) loadRecords();
+        loadHeld();
       })
       .catch((e) => setError(String(e)))
       .finally(() => setBusy(false));
+  };
+
+  /** Forgets what quiet hours held back. What was still waiting there is not sent after all. */
+  const clearHeld = async () => {
+    if (busy) return;
+    setBusy(true);
+    setError('');
+    try {
+      setHeld(await api.clearPushHeld());
+      setStatus(await api.pushStatus());
+      if (expanded) loadRecords();
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
   };
 
   const saveControls = (
@@ -291,7 +340,8 @@ export function PushSettingsPanel({
                 {t('push.quietHours.title')}
                 {quietHours.enabled && (
                   <small>
-                    {quietHours.start} – {quietHours.end} · {quietHours.timeZone}
+                    {quietHours.start} – {quietHours.end}
+                    {quietHours.timeZone ? ` · ${quietHours.timeZone}` : ''}
                   </small>
                 )}
               </span>
@@ -315,7 +365,7 @@ export function PushSettingsPanel({
                     id={`${idPrefix}-qh-start`}
                     type="time"
                     value={quietHours.start}
-                    aria-invalid={!isValidClockTime(quietHours.start)}
+                    aria-invalid={!isValidClockTime(quietHours.start) || quietHours.start === quietHours.end}
                     disabled={busy}
                     onChange={(e) => updateQuietHours({ start: e.target.value })}
                   />
@@ -326,12 +376,17 @@ export function PushSettingsPanel({
                     id={`${idPrefix}-qh-end`}
                     type="time"
                     value={quietHours.end}
-                    aria-invalid={!isValidClockTime(quietHours.end)}
+                    aria-invalid={!isValidClockTime(quietHours.end) || quietHours.start === quietHours.end}
                     disabled={busy}
                     onChange={(e) => updateQuietHours({ end: e.target.value })}
                   />
                 </label>
               </div>
+            )}
+            {!quietHoursValid && (
+              <p className="personal-warning" role="alert" data-testid="push-quiet-hours-invalid">
+                {t('push.quietHoursSameTime')}
+              </p>
             )}
             {quietHoursNotice && (
               <p className="loopx-notify-note" data-testid="push-quiet-hours-notice">
@@ -340,30 +395,44 @@ export function PushSettingsPanel({
             )}
           </div>
 
-          {heldSummary.supported && (
+          {heldSupported && held && (
             <div className="push-held-section" data-testid="push-held-section">
-              <button
-                type="button"
-                className="text-btn"
-                aria-expanded={heldExpanded}
-                onClick={() => {
-                  if (!heldExpanded && !records) loadRecords();
-                  setHeldExpanded((open) => !open);
-                }}
-              >
-                {t('push.heldTitle', heldSummary.count)}
-                <IconChevron size={12} open={heldExpanded} />
-              </button>
+              <div className="push-held-head">
+                <button
+                  type="button"
+                  className="text-btn"
+                  aria-expanded={heldExpanded}
+                  onClick={() => {
+                    if (!heldExpanded) loadHeld();
+                    setHeldExpanded(!heldExpanded);
+                  }}
+                >
+                  {held.count > 0 ? t('push.heldTitle', held.count) : t('push.heldLabel')}
+                  <IconChevron size={12} open={heldExpanded} />
+                </button>
+                {held.count > 0 && (
+                  <button
+                    type="button"
+                    className="ghost"
+                    data-testid="push-held-clear"
+                    disabled={busy}
+                    onClick={() => void clearHeld()}
+                  >
+                    {t('push.heldClear')}
+                  </button>
+                )}
+              </div>
               {heldExpanded && (
                 <div className="push-records push-held-records">
-                  {heldSummary.items.length === 0 ? (
+                  {held.held.length === 0 ? (
                     <p>{t('push.heldEmpty')}</p>
                   ) : (
-                    heldSummary.items.map((item) => (
+                    held.held.map((item) => (
                       <div key={item.key}>
                         <time>{new Date(item.at).toLocaleString()}</time>
                         <span>{item.title || item.kind}</span>
-                        <span>{item.reason ? reason(item.reason) : t('push.held')}</span>
+                        {item.summary && <span className="push-held-summary">{item.summary}</span>}
+                        <span>{item.released ? t('push.heldReleased') : t('push.reason.quietHours')}</span>
                       </div>
                     ))
                   )}
@@ -384,7 +453,7 @@ export function PushSettingsPanel({
             >
               {t('push.recent')}{' '}
               {last
-                ? `${new Date(last.at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })} ${resultLabel(last.result)}`
+                ? `${new Date(last.at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })} ${t(`push.${last.result}`)}`
                 : t('push.none')}
               <IconChevron size={12} open={expanded} />
             </button>
@@ -417,10 +486,7 @@ export function PushSettingsPanel({
                 <div key={record.key}>
                   <time>{new Date(record.at).toLocaleString()}</time>
                   <span>{record.title || t('push.test')}</span>
-                  <span className={record.result === 'failed' ? 'personal-warning' : ''}>
-                    {resultLabel(record.result)}
-                    {record.reason && ` · ${reason(record.reason)}`}
-                  </span>
+                  <span className={record.result === 'failed' ? 'personal-warning' : ''}>{recordLine(record)}</span>
                 </div>
               ))}
             </div>

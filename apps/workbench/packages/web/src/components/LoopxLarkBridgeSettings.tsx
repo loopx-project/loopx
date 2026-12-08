@@ -13,19 +13,17 @@ import {
   type LarkBridgeSnapshot,
   type LarkListenerStatus,
 } from '../loopx/lark-bridge';
-import { SettingsSection } from './PageNavigation';
-import { StewardLarkNotifyControls } from './StewardLarkNotifyControls';
+import {
+  stewardMonitorStatusText,
+  stewardOwnerNotifySummary,
+  stewardReportStatusText,
+  stewardScheduleStateText,
+} from './StewardLarkNotifyControls';
 
 function listenerTone(status: LarkListenerStatus): 'live' | 'warn' | 'muted' {
   if (status === 'listening') return 'live';
   if (status === 'starting' || status === 'retrying') return 'warn';
   return 'muted';
-}
-
-function formatCadenceMinutes(minutes: number | null): string {
-  if (minutes === null || minutes <= 0) return '—';
-  if (minutes >= 60 && minutes % 60 === 0) return `${minutes / 60}h`;
-  return `${minutes}m`;
 }
 
 function formatTimestamp(iso: string | null): string {
@@ -52,7 +50,7 @@ function PrivateConnectionRow({
   onBusy,
   onSnapshot,
   onError,
-  currentGoalState,
+  onManageNotify,
 }: {
   conn: LarkBridgeConnection;
   revision: number;
@@ -62,15 +60,14 @@ function PrivateConnectionRow({
   onBusy: (v: boolean) => void;
   onSnapshot: (snap: LarkBridgeSnapshot) => void;
   onError: (msg: string | null) => void;
-  currentGoalState: {
-    goalConnections: GoalTopicConnection[];
-    goalConnectionsError: { code: string; message: string } | null;
-  };
+  onManageNotify: () => void;
 }) {
   const [confirmDisconnect, setConfirmDisconnect] = useState(false);
   const steward = conn.managedSteward;
   const monitor = steward?.monitor ?? null;
   const report = steward?.report ?? null;
+  const attn = conn.ownerAttention;
+  const isOwnerSteward = conn.contextKind === 'steward' && conn.audience === 'owner';
 
   const runDisconnect = async () => {
     if (busy) return;
@@ -104,6 +101,9 @@ function PrivateConnectionRow({
 
   const grantLabel = conn.grant === 'workspace_write' ? t('loopx.bridge.grant.write') : t('loopx.bridge.grant.read');
   const kindLabel = conn.contextKind === 'steward' ? t('loopx.bridge.kind.steward') : t('loopx.bridge.kind.project');
+  const ownerNotify = stewardOwnerNotifySummary(attn);
+  // A prepared steward has monitor and report settings worth a line; any other state says why it has none.
+  const scheduledSteward = steward?.available && steward.prepared ? steward : null;
 
   return (
     <li className="loopx-bridge-row" data-bridge-binding={conn.bindingId}>
@@ -124,30 +124,23 @@ function PrivateConnectionRow({
         {conn.recoveryCount > 0 && <span className="personal-warning">{t('loopx.bridge.recoveryHold', conn.recoveryCount)}</span>}
       </p>
 
-      {steward && steward.available && steward.prepared && (
-        <p className="loopx-bridge-meta">
-          <span>
-            {monitor && steward.schedulingEnabled
-              ? t('loopx.bridge.stewardMonitor', formatCadenceMinutes(monitor.cadenceMinutes))
-              : t('loopx.bridge.stewardMonitorPaused')}
-          </span>
-          {monitor?.nextDueAt && <span>{t('loopx.bridge.nextWakeup', formatTimestamp(monitor.nextDueAt))}</span>}
-          {report?.configured && report.enabled && (
-            <span>{t('loopx.bridge.stewardReport', report.scheduleText ?? t('loopx.bridge.reportControl.enabled'))}</span>
+      {/* Status only: the switches and schedule editors live on the Notifications page. */}
+      {isOwnerSteward && (
+        <p className="loopx-bridge-meta" data-testid={`steward-notify-summary-${conn.bindingId}`}>
+          <span className={ownerNotify.warn ? 'personal-warning' : ''}>{ownerNotify.text}</span>
+          {!scheduledSteward ? (
+            <span>{stewardScheduleStateText(steward)}</span>
+          ) : (
+            <>
+              <span>{stewardMonitorStatusText(scheduledSteward)}</span>
+              {/* Only a running monitor has a next wakeup. */}
+              {scheduledSteward.schedulingEnabled && monitor?.nextDueAt && (
+                <span>{t('loopx.bridge.nextWakeup', formatTimestamp(monitor.nextDueAt))}</span>
+              )}
+              {report && <span>{stewardReportStatusText(report)}</span>}
+            </>
           )}
         </p>
-      )}
-
-      {conn.contextKind === 'steward' && conn.audience === 'owner' && (
-        <StewardLarkNotifyControls
-          conn={conn}
-          revision={revision}
-          token={token}
-          busy={busy}
-          onBusy={onBusy}
-          onSnapshot={onSnapshot}
-          currentGoalState={currentGoalState}
-        />
       )}
 
       {confirmDisconnect ? (
@@ -164,6 +157,11 @@ function PrivateConnectionRow({
         </div>
       ) : (
         <div className="loopx-bridge-actions">
+          {isOwnerSteward && (
+            <button type="button" className="ghost" data-testid={`steward-manage-notify-${conn.bindingId}`} onClick={onManageNotify}>
+              {t('loopx.bridge.manageNotify')}
+            </button>
+          )}
           {conn.contextKind === 'steward' && !isPrimarySteward && (
             <button type="button" className="ghost" disabled={busy} onClick={() => void runSetSteward()}>
               {t('loopx.bridge.setAppSteward')}
@@ -224,15 +222,18 @@ function GoalConnectionRow({ conn }: { conn: GoalTopicConnection }) {
   );
 }
 
-/** Settings → Lark Bridge: unified readback and lifecycle controls over Core's native bridge APIs. */
+/**
+ * The Feishu Integrations page's bridge group: readback and lifecycle controls over Core's native
+ * bridge APIs. Notification switches for a steward binding are on the Notifications page; `onManageNotify` opens it.
+ */
 export function LoopxLarkBridgeSettings({
   token,
   failed,
-  embedded = false,
+  onManageNotify,
 }: {
   token: string | undefined;
   failed: boolean;
-  embedded?: boolean;
+  onManageNotify: () => void;
 }) {
   const [snapshot, setSnapshot] = useState<LarkBridgeSnapshot | null>(null);
   const [options, setOptions] = useState<LarkBridgeOptions | null>(null);
@@ -353,7 +354,7 @@ export function LoopxLarkBridgeSettings({
                   {t('loopx.bridge.connectOpen')}
                 </button>
               )}
-              {embedded && refreshButton}
+              {refreshButton}
             </div>
           </div>
 
@@ -376,10 +377,7 @@ export function LoopxLarkBridgeSettings({
                   onBusy={setBusy}
                   onSnapshot={setSnapshot}
                   onError={setActionError}
-                  currentGoalState={{
-                    goalConnections: snapshot.goalConnections,
-                    goalConnectionsError: snapshot.goalConnectionsError,
-                  }}
+                  onManageNotify={onManageNotify}
                 />
               ))}
             </ul>
@@ -492,17 +490,5 @@ export function LoopxLarkBridgeSettings({
     </>
   );
 
-  if (embedded) {
-    return <div className="loopx-bridge-settings is-embedded">{content}</div>;
-  }
-
-  return (
-    <SettingsSection
-      title={t('loopx.bridge.title')}
-      className="loopx-bridge-settings"
-      actions={refreshButton ?? undefined}
-    >
-      {content}
-    </SettingsSection>
-  );
+  return <div className="loopx-bridge-settings is-embedded">{content}</div>;
 }

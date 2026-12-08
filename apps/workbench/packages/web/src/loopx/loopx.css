@@ -1171,21 +1171,23 @@
   color: var(--text);
   letter-spacing: -0.01em;
 }
-.settings-empty-action {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  flex-wrap: wrap;
-  padding: 6px 0;
-}
+/* Groups inside a settings page are not sheets of their own: the page scrolls, so on a phone too
+   they keep no height, scrolling, rounding or margin. */
 .push-settings.is-embedded,
 .feishu-settings.is-embedded,
 .loopx-bridge-settings.is-embedded {
   width: 100%;
   max-width: none;
+  max-height: none;
   padding: 0;
+  margin: 0;
+  overflow: visible;
+  border-radius: 0;
 }
+/* Action labels stay on one line: a phone wraps the row before it squeezes a button. */
+.push-bottom { flex-wrap: wrap; row-gap: 10px; }
+.push-bottom .settings-actions-inline { flex-wrap: wrap; margin-left: auto; }
+.push-bottom button { white-space: nowrap; }
 .push-save-controls {
   display: inline-flex;
   align-items: center;
@@ -1248,7 +1250,15 @@
   display: grid;
   gap: 8px;
 }
-.push-held-section > .text-btn { justify-self: start; }
+.push-held-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  flex-wrap: wrap;
+}
+/* What a held push says takes its own line under its title. */
+.push-held-summary { flex-basis: 100%; }
 
 /* Core steward auto-notify, periodic monitor & periodic report inline controls */
 .steward-notify-controls {
@@ -1277,7 +1287,7 @@
   color: var(--text);
 }
 .steward-notify-health {
-  font-size: 12.5px;
+  font-size: 12px;
   line-height: 1.5;
   color: var(--muted);
   overflow-wrap: anywhere;

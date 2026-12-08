@@ -1326,26 +1326,11 @@ export interface PushSettings {
   scheduled: boolean;
   quietHours?: PushQuietHours;
 }
-export interface PushHeldRecord {
-  key: string;
-  at: string;
-  kind: string;
-  threadId?: string | null;
-  title: string;
-  reason?: string | null;
-  summary?: string | null;
-}
-export interface PushRecord { key: string; at: string; kind: string; title: string; result: 'queued' | 'sent' | 'failed' | 'dropped' | 'held'; reason: string | null }
-export interface PushStatus {
-  cli: boolean;
-  botReady: boolean;
-  recipient: string;
-  reason: string | null;
-  records: PushRecord[];
-  dropped: number;
-  held?: PushHeldRecord[];
-  heldCount?: number;
-}
+export interface PushRecord { key: string; at: string; kind: string; title: string; result: 'queued' | 'sent' | 'failed' | 'dropped'; reason: string | null }
+export interface PushStatus { cli: boolean; botReady: boolean; recipient: string; reason: string | null; records: PushRecord[]; dropped: number }
+/** A push that quiet hours kept back. `released` marks one a digest has already carried; it stays listed until cleared. */
+export interface PushHeld { key: string; at: string; kind: string; threadId: string | null; title: string; summary: string; released: boolean }
+export interface PushHeldList { held: PushHeld[]; count: number }
 export interface FeishuSettings { enabled: boolean; agent: string; cwd: string; owner: string; echoWeb: boolean }
 export type FeishuRealtime = 'off' | 'connecting' | 'live' | 'console-off' | 'busy-elsewhere' | 'unavailable' | 'error';
 export interface FeishuRecord { key: string; at: string; direction: 'in' | 'out'; threadId: string | null; title: string; result: 'received' | 'sent' | 'failed' | 'dropped'; reason: string | null }
@@ -2338,6 +2323,10 @@ export class Api {
   savePushSettings(value: PushSettings): Promise<PushSettings> { return this.request('PUT', '/api/push/settings', value); }
   pushStatus(full = false): Promise<PushStatus> { return this.request('GET', `/api/push/status${full ? '' : '?summary=true'}`); }
   testPush(): Promise<PushRecord> { return this.request('POST', '/api/push/test', {}); }
+  /** What quiet hours kept back, newest first. A daemon without quiet hours answers 404. */
+  pushHeld(): Promise<PushHeldList> { return this.request('GET', '/api/push/held'); }
+  /** Forgets the held list; what was still waiting there is not sent after all. */
+  clearPushHeld(): Promise<PushHeldList> { return this.request('DELETE', '/api/push/held'); }
   feishuSettings(): Promise<FeishuSettings> { return this.request('GET', '/api/feishu/settings'); }
   saveFeishuSettings(value: FeishuSettings): Promise<FeishuSettings> { return this.request('PUT', '/api/feishu/settings', value); }
   feishuStatus(full = false): Promise<FeishuStatus> { return this.request('GET', `/api/feishu/status${full ? '' : '?summary=true'}`); }

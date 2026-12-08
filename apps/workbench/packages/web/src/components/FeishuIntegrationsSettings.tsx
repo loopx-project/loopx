@@ -9,7 +9,7 @@ import { SettingsSection } from './PageNavigation';
 
 /**
  * Consolidated Feishu Integrations settings page (3 orthogonal groups):
- * 1. Core Steward & Workspace Bridge (`LoopxLarkBridgeSettings`, including P0-2 controls)
+ * 1. Core Steward & Workspace Bridge (`LoopxLarkBridgeSettings`): connections, their status, lifecycle
  * 2. Workbench Feishu Private Chat Bot (`FeishuSettingsDialog`)
  * 3. Personal Feishu Signal Capture (direct entry to `assistant/lark`, read-only signal capture)
  */
@@ -21,7 +21,6 @@ export function FeishuIntegrationsSettings({
   focusSection,
   subview,
   onNavigate,
-  onClose,
 }: {
   api: Api;
   agents: AgentInfo[];
@@ -30,7 +29,6 @@ export function FeishuIntegrationsSettings({
   focusSection: FeishuIntegrationsSectionId | null;
   subview: 'assistant-lark' | null;
   onNavigate: (path: string) => void;
-  onClose: () => void;
 }) {
   const rootRef = useRef<HTMLDivElement>(null);
 
@@ -65,7 +63,7 @@ export function FeishuIntegrationsSettings({
           <div className="settings-group-head">
             <h3 className="settings-group-title">{t('feishuIntegrations.group.bridge')}</h3>
           </div>
-          <LoopxLarkBridgeSettings token={token} failed={failed} embedded />
+          <LoopxLarkBridgeSettings token={token} failed={failed} onManageNotify={() => onNavigate('notifications/steward')} />
         </section>
 
         <div
@@ -75,7 +73,7 @@ export function FeishuIntegrationsSettings({
           <div className="settings-group-head">
             <h3 className="settings-group-title">{t('feishuIntegrations.group.bot')}</h3>
           </div>
-          <FeishuSettingsDialog api={api} agents={agents} onClose={onClose} embedded />
+          <FeishuSettingsDialog api={api} agents={agents} />
         </div>
 
         <section
@@ -87,10 +85,7 @@ export function FeishuIntegrationsSettings({
             <h3 className="settings-group-title">{t('feishuIntegrations.group.signals')}</h3>
           </div>
           <div className="personal-setting-line feishu-signals-row" data-testid="feishu-signals-entry">
-            <span>
-              {t('feishuIntegrations.signals.title')}
-              <small>{t('feishuIntegrations.signals.note')}</small>
-            </span>
+            <span>{t('feishuIntegrations.signals.title')}</span>
             <button
               type="button"
               className="ghost"

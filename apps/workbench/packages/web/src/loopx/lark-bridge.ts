@@ -40,11 +40,6 @@ export interface LarkOwnerAttentionHealth {
   pendingCount: number;
   unconfirmedCount: number;
   failedCount: number;
-  /**
-   * Explicit route readiness if supplied by Core (`route_ready`), or `false` when `error_code`
-   * signals missing private-chat route; `null` when Core has not probed route readiness yet.
-   */
-  routeReady: boolean | null;
   sourceCoverage: LarkOwnerAttentionSourceCoverage | null;
   sourceFailures: LarkOwnerAttentionSourceFailure[];
 }
@@ -208,7 +203,6 @@ const LISTENER_STATES = new Set<LarkListenerStatus>([
 ]);
 
 const PLAN_ID_RE = /^[a-f0-9]{64}$/;
-const ROUTE_MISSING_CODES = new Set(['owner_route_unavailable', 'route_not_ready', 'missing_owner_route']);
 
 export function normalizeListenerStatus(value: unknown): LarkListenerStatus {
   const s = str(value);
@@ -321,7 +315,14 @@ export function parseStewardReportSchedule(
   return { frequency: freq, weekday, hour, minute, timezone, startDate, scheduleId, supported };
 }
 
-export function formatStewardReportScheduleText(schedule: Record<string, unknown> | null | undefined): string | null {
+/**
+ * The schedule as one line. Core names a weekday by its rule code (`MO`); `weekdayLabel` says it
+ * in the words on screen.
+ */
+export function formatStewardReportScheduleText(
+  schedule: Record<string, unknown> | null | undefined,
+  weekdayLabel?: (day: StewardReportWeekday) => string,
+): string | null {
   if (!schedule) return null;
   const parsed = parseStewardReportSchedule(schedule);
   if (!parsed.supported) {
@@ -329,8 +330,16 @@ export function formatStewardReportScheduleText(schedule: Record<string, unknown
   }
   const time = `${parsed.hour}:${parsed.minute}`;
   return parsed.frequency === 'WEEKLY'
-    ? `${parsed.weekday} ${time} (${parsed.timezone})`
+    ? `${weekdayLabel ? weekdayLabel(parsed.weekday) : parsed.weekday} ${time} (${parsed.timezone})`
     : `${time} (${parsed.timezone})`;
+}
+
+/** Core's own words for the schedule when it sends them; otherwise the schedule as one line. */
+export function stewardReportScheduleText(
+  report: LarkStewardReportHealth,
+  weekdayLabel?: (day: StewardReportWeekday) => string,
+): string | null {
+  return report.scheduleText ?? formatStewardReportScheduleText(report.schedule, weekdayLabel);
 }
 
 export function isValidTimeZone(tz: string): boolean {
@@ -347,12 +356,6 @@ export function isValidTimeZone(tz: string): boolean {
 export function parseOwnerAttention(raw: unknown): LarkOwnerAttentionHealth | null {
   if (!isRec(raw)) return null;
   const errorCode = str(raw.error_code);
-  const routeReady =
-    typeof raw.route_ready === 'boolean'
-      ? raw.route_ready
-      : errorCode && ROUTE_MISSING_CODES.has(errorCode)
-        ? false
-        : null;
   if (raw.available === false) {
     return {
       available: false,
@@ -363,7 +366,6 @@ export function parseOwnerAttention(raw: unknown): LarkOwnerAttentionHealth | nu
       pendingCount: 0,
       unconfirmedCount: 0,
       failedCount: 0,
-      routeReady,
       sourceCoverage: null,
       sourceFailures: [],
     };
@@ -393,7 +395,6 @@ export function parseOwnerAttention(raw: unknown): LarkOwnerAttentionHealth | nu
     pendingCount: int(raw.pending_count),
     unconfirmedCount: int(raw.unconfirmed_count),
     failedCount: int(raw.failed_count),
-    routeReady,
     sourceCoverage,
     sourceFailures,
   };
@@ -420,7 +421,7 @@ function parseManagedSteward(raw: unknown): LarkManagedStewardHealth | null {
         configured: repRaw.configured === true,
         enabled: repRaw.enabled === true,
         schedule,
-        scheduleText: str(repRaw.schedule_text) ?? str(repRaw.cadence) ?? formatStewardReportScheduleText(schedule),
+        scheduleText: str(repRaw.schedule_text) ?? str(repRaw.cadence),
         nextDueAt: str(repRaw.next_due_at),
         retainedWindowDueAt: str(repRaw.retained_window_due_at),
         generationId: str(repRaw.generation_id),
@@ -1022,19 +1023,6 @@ export async function applyStewardMonitor(
   return { applied: true, planId: parsed.planId, snapshot };
 }
 
-/**
- * Configure Core steward periodic monitoring (`POST /api/chat/lark/private-conversations/managed-steward/monitor`).
- * Runs preview (`execute: false`) then apply (`execute: true`) when `planId` is omitted, or applies a confirmed preview directly.
- * Never retries a failed write.
- */
-export async function configureStewardMonitor(
-  token: string | undefined,
-  input: StewardMonitorPlanInput & { planId?: string },
-): Promise<ConfigureStewardMonitorResult> {
-  const planId = input.planId ?? (await previewStewardMonitor(token, input)).planId;
-  return applyStewardMonitor(token, { ...input, planId });
-}
-
 export type StewardReportOperation = 'enable' | 'pause' | 'cancel';
 
 export interface StewardReportPlanInput {
@@ -1054,6 +1042,8 @@ export interface ConfigureStewardReportResult {
   applied: true;
   planId: string;
   stopStatus: string | null;
+  /** A cancel took effect, but whether the run it interrupted has stopped is not known yet. */
+  stopUnconfirmed: boolean;
   snapshot: LarkBridgeSnapshot;
 }
 
@@ -1157,14 +1147,6 @@ export async function applyStewardReport(
     const message = err instanceof Error ? err.message : String(err);
     throw new LarkBridgeError(status, code, message, true);
   }
-  if (parsed.stopStatus === 'unconfirmed') {
-    throw new LarkBridgeError(
-      409,
-      'managed_steward_report_stop_unconfirmed',
-      'Report cancelled; whether the active generation task stopped is not yet confirmed.',
-      true,
-    );
-  }
   const updated = snapshot.connections.find((c) => c.bindingId === input.bindingId);
   const report = updated?.managedSteward?.report;
   const expectedEnabled = input.operation === 'enable';
@@ -1180,21 +1162,10 @@ export async function applyStewardReport(
     applied: true,
     planId: parsed.planId,
     stopStatus: parsed.stopStatus,
+    // The setting did change and the snapshot below shows it; only the stop of the interrupted run is open.
+    stopUnconfirmed: parsed.stopStatus === 'unconfirmed',
     snapshot,
   };
-}
-
-/**
- * Configure Core steward periodic reports (`POST /api/chat/lark/private-conversations/managed-steward/report`).
- * Runs preview (`execute: false`) then apply (`execute: true`) when `planId` is omitted, or applies a confirmed preview directly.
- * Never retries a failed write.
- */
-export async function configureStewardReport(
-  token: string | undefined,
-  input: StewardReportPlanInput & { planId?: string },
-): Promise<ConfigureStewardReportResult> {
-  const planId = input.planId ?? (await previewStewardReport(token, input)).planId;
-  return applyStewardReport(token, { ...input, planId });
 }
 
 /**
