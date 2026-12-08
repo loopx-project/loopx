@@ -1302,8 +1302,12 @@
 }
 .loopx-steward-preset-field { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px 14px; padding: 8px 0; border-bottom: 1px solid var(--border); }
 .loopx-steward-preset-field .dialog-option { margin: 0; }
-.loopx-steward-preset-cadence.dialog-field { display: flex; align-items: center; gap: 7px; margin: 0; color: var(--muted); font-size: 12px; }
+.loopx-steward-preset-cadence.dialog-field { display: flex; flex: 0 0 auto; align-items: center; gap: 7px; margin: 0; color: var(--muted); font-size: 12px; white-space: nowrap; }
 .loopx-steward-preset-cadence input { width: 6.5em; }
+@media (max-width: 520px) {
+  .loopx-steward-preset-field { align-items: flex-start; flex-direction: column; gap: 6px; }
+  .loopx-steward-preset-cadence.dialog-field { margin-inline-start: 24px; }
+}
 
 .steward-schedule-controls {
   display: grid;

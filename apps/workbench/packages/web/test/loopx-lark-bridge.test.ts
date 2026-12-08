@@ -131,13 +131,14 @@ test('saving Steward presets applies only the previewed settings and verifies th
   }
 });
 
-test('the Steward settings dialog preselects defaults, allows individual opt out, and rejects slow intervals beyond a week', async () => {
+test('the Steward settings dialog suggests defaults only before the first configuration', async () => {
   const savedFetch = globalThis.fetch;
   const savedDocument = Object.getOwnPropertyDescriptor(globalThis, 'document');
   Object.defineProperty(globalThis, 'document', { configurable: true, value: {
     addEventListener() {}, removeEventListener() {},
   } });
   let renderer: ReactTestRenderer | undefined;
+  let configured = false;
   try {
     globalThis.fetch = async (request) => {
       const url = String(request);
@@ -148,7 +149,13 @@ test('the Steward settings dialog preselects defaults, allows individual opt out
           context_kind: 'steward', audience: 'owner', managed_steward: {
             available: true, prepared: true, goal_active: true, goal_id: 'goal', presets: [
               'steward-portfolio-watch', 'steward-delegation-followthrough', 'steward-stalled-pr-followthrough',
-            ].map(preset_id => ({ preset_id, available: true, enabled: false, default_enabled: true, status: 'unconfigured' })),
+            ].map((preset_id, index) => {
+              const saved = configured && index !== 1;
+              return {
+                preset_id, available: true, enabled: saved, default_enabled: true,
+                status: saved ? 'open' : 'unconfigured', todo_id: saved ? `preset-${index}` : null,
+              };
+            }),
           },
         }],
       });
@@ -170,6 +177,16 @@ test('the Steward settings dialog preselects defaults, allows individual opt out
     assert.equal(button(t('loopx.bridge.savePresets')).props.disabled, true);
     await act(async () => inputs('number')[0]!.props.onChange({ target: { value: '10080' } }));
     assert.equal(button(t('loopx.bridge.savePresets')).props.disabled, false);
+
+    await act(async () => renderer!.unmount());
+    configured = true;
+    await act(async () => {
+      renderer = create(React.createElement(LoopxLarkBridgeSettings, { token: 'tok', failed: false }));
+      await tick();
+    });
+    await act(async () => button(t('loopx.bridge.configurePresets')).props.onClick());
+    assert.deepEqual(inputs('checkbox').map(el => el.props.checked), [true, false, true]);
+    assert.equal(button(t('loopx.bridge.savePresets')).props.disabled, true);
   } finally {
     await act(async () => renderer?.unmount());
     globalThis.fetch = savedFetch;

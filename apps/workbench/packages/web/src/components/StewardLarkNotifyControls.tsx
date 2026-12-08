@@ -116,11 +116,15 @@ function StewardPresetDialog({ presets, bindingId, goalId, token, busy, onBusy, 
   onSnapshot: (snapshot: LarkBridgeSnapshot) => void;
   onClose: () => void;
 }) {
-  const [draft, setDraft] = useState(() => presets.map(preset => ({
-    preset,
-    enabled: preset.status === 'unconfigured' && preset.available === true ? preset.defaultEnabled === true : preset.enabled === true,
-    cadence: String(preset.cadenceMinutes ?? preset.defaultCadenceMinutes),
-  })));
+  const [draft, setDraft] = useState(() => {
+    const firstSetup = !presets.some(preset => preset.todoId !== null || preset.enabled === true);
+    return presets.map(preset => ({
+      preset,
+      enabled: preset.enabled === true || (firstSetup && preset.status === 'unconfigured'
+        && preset.available === true && preset.defaultEnabled === true),
+      cadence: String(preset.cadenceMinutes ?? preset.defaultCadenceMinutes),
+    }));
+  });
   const [error, setError] = useState<string | null>(null);
   const settings: LarkStewardPresetSetting[] = draft.flatMap(({ preset, enabled, cadence }) => {
     const canChange = preset.enabled === true || (preset.enabled === false && preset.available === true);
