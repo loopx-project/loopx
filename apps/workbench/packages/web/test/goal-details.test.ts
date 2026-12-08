@@ -404,3 +404,62 @@ test('directReader preserves selected employee, session, and unsent draft across
     await act(async () => renderer?.unmount());
   }
 });
+
+test('overview borrows global hostTurns only before first scoped detail and shows unavailable when scoped detail omits hostTurns', async () => {
+  const saved = globalThis.fetch;
+  let renderer: ReactTestRenderer | undefined;
+  let resolveScoped!: (response: Response) => void;
+  const scopedResponse = new Promise<Response>(resolve => { resolveScoped = resolve; });
+  globalThis.fetch = async () => scopedResponse;
+  const goalWithStaleHostTurns: LoopxGoal = {
+    ...goal,
+    goalId: 'g-host-gap',
+    hostTurns: {
+      observedAt: '2026-12-08T10:00:00Z',
+      complete: true,
+      threads: [{ agent: 'writer', host: 'codex-app', state: 'turn_open', lastEventAt: '2026-12-08T09:59:00Z' }],
+    },
+  };
+  try {
+    await act(async () => {
+      renderer = create(React.createElement(GoalDetails, {
+        goalId: 'g-host-gap',
+        goal: goalWithStaleHostTurns,
+        threads: [],
+        section: 'overview',
+        onBrowseFiles() {},
+      }));
+      await tick();
+    });
+    // Before the first scoped response arrives, the global summary hostTurns may render progressively.
+    const initialSummary = JSON.stringify(renderer!.root.findByType('summary').children);
+    assert.ok(initialSummary.includes(t('loopx.hostTurns.open', 1)));
+
+    // Once scoped detail resolves with updated recommendation and missing host_thread_activity,
+    // stale global open-turn counts must not masquerade as current.
+    await act(async () => {
+      resolveScoped(Response.json({
+        goal_filter: 'g-host-gap',
+        attention_queue: {
+          goal_filter: 'g-host-gap',
+          items: [{
+            goal_id: 'g-host-gap',
+            status: 'active',
+            recommended_action: 'Fresh scoped recommendation',
+            user_todos: { open_count: 0, done_count: 1, total_count: 1, items: [] },
+            agent_todos: { open_count: 1, done_count: 0, total_count: 1, items: [] },
+          }],
+        },
+        run_history: { goals: [{ id: 'g-host-gap' }] },
+      }));
+      await tick();
+    });
+    const text = JSON.stringify(renderer!.toJSON());
+    assert.ok(text.includes('Fresh scoped recommendation'));
+    assert.ok(text.includes(t('loopx.hostTurns.unavailable')));
+    assert.equal(renderer!.root.findAllByType('summary').length, 0);
+  } finally {
+    globalThis.fetch = saved;
+    await act(async () => renderer?.unmount());
+  }
+});

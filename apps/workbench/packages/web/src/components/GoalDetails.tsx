@@ -74,7 +74,7 @@ function GoalOverviewRead({
     return <p className="goal-failure" role="alert">{read.error} <button type="button" className="ghost" onClick={() => setRevision(value => value + 1)}>{t('common.retry')}</button></p>;
   }
   if (!detail && !goal) return <p className="goal-empty" role="status">{t('common.loading')}</p>;
-  const observation = detail?.hostTurns ?? goal?.hostTurns ?? null;
+  const observation = detail ? detail.hostTurns : (goal?.hostTurns ?? null);
   const openTurns = observation?.threads.filter(row => row.state === 'turn_open').length ?? 0;
   const soonestMonitor = detail?.monitors[0] ?? null;
   const nextWakeText = soonestMonitor?.nextDueAt

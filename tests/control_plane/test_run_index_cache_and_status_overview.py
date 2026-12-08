@@ -9,6 +9,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 from loopx.chat.status_api import (
     _compact_goal_overview_projection,
     _run_status_singleflight,
@@ -365,3 +367,96 @@ def test_compact_goal_overview_projection_strips_bloat_and_preserves_contract() 
     assert "latest_runs" not in compact["run_history"]["goals"][0]
     assert compact["run_history"]["goals"][0]["host_thread_activity"]["completeness"] == "complete"
     assert compact["goal_channel_notification_projection"]["goals"][0]["target_ref"] == "chat_1"
+
+
+def test_status_singleflight_separates_default_and_explicit_goal_id_queries(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import urllib.request
+    from loopx.chat import status_api
+    from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+
+    runtime = tmp_path / "runtime"
+    repo = tmp_path / "repo"
+    repo.mkdir(parents=True)
+    registry = tmp_path / "registry.json"
+    registry.write_text(
+        json.dumps(
+            {
+                "runtime_root": str(runtime),
+                "goals": [
+                    {
+                        "id": "goal-alpha",
+                        "repo": str(repo),
+                        "state_file": str(repo / "ACTIVE_GOAL_STATE.md"),
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    started = threading.Event()
+    release = threading.Event()
+    collect_calls = 0
+    calls_lock = threading.Lock()
+
+    def slow_collect_status(**kwargs: object) -> dict[str, object]:
+        nonlocal collect_calls
+        with calls_lock:
+            collect_calls += 1
+            first_call = collect_calls == 1
+        if first_call:
+            started.set()
+            release.wait(timeout=5.0)
+        return {
+            "ok": True,
+            "goal_filter": kwargs.get("goal_id"),
+            "attention_queue": {"available": True, "item_count": 0, "items": []},
+            "run_history": {"available": True, "goal_count": 0, "run_count": 0, "goals": []},
+        }
+
+    monkeypatch.setattr(status_api, "collect_status", slow_collect_status)
+
+    server = ChatHTTPServer(("127.0.0.1", 0), ChatRequestHandler)
+    server.registry_path = registry
+    server.runtime_root = runtime
+    server.scan_roots = [repo]
+    server.selected_goal_id = "goal-alpha"
+    server.limit = 10
+    server.verbose = False
+    base_url = f"http://127.0.0.1:{server.server_address[1]}"
+    server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    server_thread.start()
+    try:
+        def fetch_json(path: str) -> dict[str, object]:
+            with urllib.request.urlopen(f"{base_url}{path}", timeout=5.0) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+
+        responses: dict[str, dict[str, object]] = {}
+
+        def fetch_default() -> None:
+            responses["default"] = fetch_json("/status.json")
+
+        def fetch_explicit() -> None:
+            responses["explicit"] = fetch_json("/status.json?goal_id=goal-alpha")
+
+        t_default = threading.Thread(target=fetch_default)
+        t_explicit = threading.Thread(target=fetch_explicit)
+        t_default.start()
+        assert started.wait(timeout=5.0)
+        t_explicit.start()
+        time.sleep(0.05)
+        release.set()
+        t_default.join(timeout=5.0)
+        t_explicit.join(timeout=5.0)
+
+        standalone_explicit = fetch_json("/status.json?goal_id=goal-alpha")
+        assert "workspace_registry_revision" not in responses["default"]
+        assert responses["explicit"]["workspace_registry_revision"] == standalone_explicit["workspace_registry_revision"]
+        assert isinstance(responses["explicit"]["workspace_registry_revision"], str)
+        assert responses["explicit"]["workspace_registry_revision"]
+    finally:
+        server.shutdown()
+        server.server_close()

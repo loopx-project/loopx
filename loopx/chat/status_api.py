@@ -613,6 +613,7 @@ class ChatStatusRequestMixin(StatusSurfaceRequestMixin):
 
         singleflight_key = (
             goal_id,
+            requested_goals is not None,
             activation_state_filter,
             delivery_review,
             tuple(views or ()),
