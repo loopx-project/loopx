@@ -63,7 +63,7 @@ export function composedCliSettlementChannel(cli: JsonObject): JsonObject {
 
 /** Compose the existing CLI plan for the exact admitted Turn. A soft claim
  * has no preparation record. A present preparation must prove readiness. */
-export function completeCliSettlementChannel(payload: JsonObject): JsonObject {
+export function completeCliSettlementChannel(payload: JsonObject, workLane: JsonObject | null = null): JsonObject {
   const interaction = jsonObject(payload.interaction_contract);
   const cli = jsonObject(interaction?.cli_channel) ?? {};
   const plan = jsonObject(cli.settlement_plan);
@@ -91,10 +91,9 @@ export function completeCliSettlementChannel(payload: JsonObject): JsonObject {
       || !isDeepStrictEqual(identity, receipt.settlement_identity)) return cli;
   if (cli.spend_after_validation === true) return composedCliSettlementChannel(cli);
 
-  const lane = jsonObject(payload.work_lane_contract);
   if (cli.spend_after_validation !== false || preparation?.handoff_mode !== "hard_lease"
-      || todo?.task_class !== "continuous_monitor" || lane?.obligation !== "attempt_due_monitor"
-      || lane.must_attempt_work !== true || lane.selected_todo_id !== todoId
+      || todo?.task_class !== "continuous_monitor" || workLane?.obligation !== "attempt_due_monitor"
+      || workLane.must_attempt_work !== true || workLane.selected_todo_id !== todoId
       || plan.schema_version !== SETTLEMENT_PLAN_SCHEMA_VERSION || !Array.isArray(plan.ordered_steps)) return cli;
   const writebacks = plan.ordered_steps.map(jsonObject).filter(step => step?.kind === "durable_writeback");
   const [writeback] = writebacks;
