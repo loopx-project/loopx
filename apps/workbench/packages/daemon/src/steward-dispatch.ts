@@ -1550,6 +1550,14 @@ export class StewardDispatchService {
     return out;
   }
 
+  /** A closed parent retires its review projection without accepting or rewriting child evidence. */
+  isTaskParentClosed(task: StewardTaskRecord): boolean {
+    const parentId = task.returnRoute?.parentThreadId?.trim() ||
+      (task.returnRoute?.channel === 'main_conversation' ? task.returnRoute.originId?.trim() : null);
+    const parent = parentId ? this.deps.store.getThread(parentId) : null;
+    return Boolean(parent?.archivedAt || parent?.doneAt);
+  }
+
   /** Return all owning Main Conversation parent thread IDs for a dispatched child thread. */
   parentThreadsForChild(childThreadId: string): string[] {
     const rows = this.deps.store.db
@@ -2755,7 +2763,7 @@ export class StewardDispatchService {
   }
 
   /** Send a direct follow-up message to an existing Workbench thread with optional concurrency fence. */
-  async agentSend(input: StewardAgentSendInput): Promise<StewardAgentSendResult> {
+  async agentSend(input: StewardAgentSendInput, beforeStart?: () => void): Promise<StewardAgentSendResult> {
     const threadId = (input.threadId ?? '').trim();
     const message = (input.message ?? '').trim();
     if (!threadId) throw new HttpError(400, 'missing_thread_id');
@@ -2780,7 +2788,7 @@ export class StewardDispatchService {
       text: message,
       queue: input.queue === true,
       ...(input.expectedLastTurnId !== undefined ? { expectedLastTurnId: input.expectedLastTurnId } : {}),
-    });
+    }, undefined, false, undefined, beforeStart);
     return {
       threadId,
       turnId: 'turnId' in started ? started.turnId : null,
