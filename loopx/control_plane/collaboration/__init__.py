@@ -69,18 +69,18 @@ def conversation_scope(session: dict[str, Any], *, origin: str | None = None) ->
 
 
 def conversation_reply_context(route: dict[str, Any]) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "message_id": route.get("message_id"),
+        "parent_id": route.get("parent_id"),
+        "conversation_id": route.get("source_conversation_id"),
+        "reply_context": route.get("reply_context"),
+        "root_id": route.get("root_id"),
+        "thread_id": route.get("thread_id"),
+        "thread_context": route.get("thread_context"),
+    }
+    if "already_in_session_message_ids" in route:
+        payload["already_in_session_message_ids"] = route["already_in_session_message_ids"]
     return cast(
         dict[str, Any],
-        effect_runtime_result(
-            "collaboration.conversation.reply_context",
-            {
-                "message_id": route.get("message_id"),
-                "parent_id": route.get("parent_id"),
-                "conversation_id": route.get("source_conversation_id"),
-                "reply_context": route.get("reply_context"),
-                "root_id": route.get("root_id"),
-                "thread_id": route.get("thread_id"),
-                "thread_context": route.get("thread_context"),
-            },
-        ),
+        effect_runtime_result("collaboration.conversation.reply_context", payload),
     )

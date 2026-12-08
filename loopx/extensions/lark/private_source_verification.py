@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 import datetime as dt
 import json
 from pathlib import Path
+import re
 import subprocess
 from typing import TYPE_CHECKING, Protocol, cast
 
@@ -16,7 +17,7 @@ from .event_collector_runtime import enrich_lark_event_reply_context
 from .event_inbox import lark_event_mentions_bot
 from .goal_channel_transport import call, json_payload, lark_args, lark_provider_mention_identities
 from .inbox_reply import _message
-from .private_ingress import private_source_text, recovery_source_matches
+from .private_ingress import _frozen_reply_view, private_source_text, recovery_source_matches
 from .private_web_projection import _same_fields
 
 if TYPE_CHECKING:
@@ -109,6 +110,7 @@ class PrivateSourceVerificationMixin:
     """Source message readback, group provenance, control hints, and reply context."""
 
     if TYPE_CHECKING:
+        root: Path
         cli_bin: str
         runner: CommandRunner
         core: ChatExternalConversations
@@ -505,6 +507,101 @@ class PrivateSourceVerificationMixin:
                 return text[len(_str_field(leading[0], "key")):].strip()
         return text
 
+    def _already_in_session_reply_message_ids(
+        self, *, selected: PayloadView, source: PayloadView,
+    ) -> list[str]:
+        """Collect Lark message IDs already delivered in completed turns of the continuing session.
+
+        Fail closed (empty list) on fresh sessions, closed sessions, unprimed
+        upstream threads, endpoint switches, or upstream thread resets so a new
+        or reset model session always receives full reply/thread context.
+        """
+        try:
+            binding = _mapping(selected["binding"])
+            binding_id = _str_field(binding, "binding_id")
+            source_ref = _str_field(source, "source_ref")
+            target = (
+                None if binding.get("context_kind") == "steward"
+                else self.core._latest_selection_target(binding_id, source_ref)
+            )
+            current, _steward_candidate, _authority = self.core._source_session(dict(selected), target)
+        except (AttributeError, KeyError, TypeError, ValueError, OSError):
+            return []
+        if not isinstance(current, Mapping) or current.get("status") == "closed":
+            return []
+        upstream_id = str(current.get("upstream_thread_id") or "").strip()
+        if not upstream_id:
+            return []
+        if current.get("upstream_thread_history"):
+            return []
+        if (binding.get("context_kind") == "steward"
+                and current.get("executor_endpoint_id") != binding.get("executor_endpoint_id")):
+            return []
+        session_id = str(current.get("session_id") or "")
+        if not session_id:
+            return []
+        store = self.core.controller.store
+        try:
+            messages = store.messages(session_id)
+        except (AttributeError, KeyError, TypeError, ValueError, OSError):
+            return []
+        seen_turn_ids: set[str] = set()
+        delivered_ids: set[str] = set()
+        for msg in messages:
+            if not isinstance(msg, Mapping) or msg.get("role") != "user" or msg.get("origin") != "lark":
+                continue
+            turn_id = str(msg.get("turn_id") or "")
+            if not turn_id or turn_id in seen_turn_ids:
+                continue
+            seen_turn_ids.add(turn_id)
+            turn = store.load_turn(session_id, turn_id)
+            if not isinstance(turn, Mapping) or turn.get("status") != "completed":
+                continue
+            match = re.fullmatch(r"external-([a-f0-9]{24})(?:-.+)?", str(turn.get("client_turn_id") or ""))
+            if match is None:
+                continue
+            req_ref = match[1]
+            try:
+                prior = _pc()._read_json(self.root / f"{req_ref}.json")
+            except (OSError, ValueError, TypeError):
+                continue
+            if (prior.get("session_id") != session_id
+                    or prior.get("binding_id") != binding_id
+                    or prior.get("request_ref") != req_ref):
+                continue
+            prior_event = _mapping(prior.get("event"))
+            prior_msg_id = prior_event.get("message_id")
+            if isinstance(prior_msg_id, str) and prior_msg_id:
+                delivered_ids.add(prior_msg_id)
+            deliveries = prior.get("deliveries")
+            if isinstance(deliveries, Mapping):
+                for phase_state in deliveries.values():
+                    if not isinstance(phase_state, Mapping) or phase_state.get("verified") is not True:
+                        continue
+                    attempt = phase_state.get("attempt")
+                    ref = attempt.get("message_ref") if isinstance(attempt, Mapping) else None
+                    if isinstance(ref, str) and ref:
+                        delivered_ids.add(ref)
+            if isinstance(prior.get("reply_context_message"), str) and isinstance(prior.get("reply_context_source_text"), str):
+                try:
+                    view = _frozen_reply_view(dict(prior))
+                    parent = view.get("parent")
+                    if isinstance(parent, Mapping):
+                        pid = parent.get("message_id")
+                        if isinstance(pid, str) and pid and (
+                            parent.get("already_in_session") is True or bool(parent.get("content"))
+                        ):
+                            delivered_ids.add(pid)
+                    thread = view.get("thread")
+                    if isinstance(thread, Mapping) and isinstance(thread.get("messages"), list):
+                        for row in thread["messages"]:
+                            rid = row.get("message_id") if isinstance(row, Mapping) else None
+                            if isinstance(rid, str) and rid:
+                                delivered_ids.add(rid)
+                except (KeyError, TypeError, ValueError):
+                    pass
+        return sorted(delivered_ids)
+
     def _reply_context_message(
         self, path: Path, record: Payload, *, selected: PayloadView | None, source_message: PayloadView, text: str,
     ) -> str:
@@ -547,7 +644,14 @@ class PrivateSourceVerificationMixin:
             profile_app_id=_str_field(_mapping(selected["observation"]), "bot_app_id"),
             configured_chat_id=chat_id, current_message=current,
         )
-        projected = conversation_reply_context({**context, "source_conversation_id": chat_id})
+        already_in_session = self._already_in_session_reply_message_ids(
+            selected=selected, source=_mapping(record.get("source")),
+        )
+        projected = conversation_reply_context({
+            **context,
+            "source_conversation_id": chat_id,
+            **({"already_in_session_message_ids": already_in_session} if already_in_session else {}),
+        })
         prefix = str(projected["context_text"])
         message = f"{prefix}\n\nCurrent user message:\n{text}" if prefix else text
         thread_id = context.get("thread_id")
