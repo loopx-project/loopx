@@ -630,19 +630,10 @@ def test_upgrade_syncs_workbench_using_pinned_sha_and_respects_bundled_and_local
     (tmp_path / "releases/20261208T000001Z").mkdir(parents=True)
     seen = {}
 
-    class _FakeResp:
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *_a):
-            return False
-
-        def read(self):
-            return b"#!/usr/bin/env bash\nexit 0\n"
-
-    def fake_urlopen(req, timeout=30):
-        seen["url"] = req.full_url
-        return _FakeResp()
+    def fake_read_update_bytes(url, *, timeout):
+        seen["url"] = url
+        seen["timeout"] = timeout
+        return b"#!/usr/bin/env bash\nexit 0\n"
 
     def fake_run(cmd, **kwargs):
         seen["cmd"] = cmd
@@ -650,13 +641,14 @@ def test_upgrade_syncs_workbench_using_pinned_sha_and_respects_bundled_and_local
         _make_built_workbench(tmp_path / "wb-home/apps/workbench")
         return upgrade_mod.subprocess.CompletedProcess(cmd, 0, "", "")
 
-    monkeypatch.setattr(upgrade_mod, "urlopen", fake_urlopen)
+    monkeypatch.setattr(upgrade_mod, "read_update_bytes", fake_read_update_bytes)
     monkeypatch.setattr(upgrade_mod.subprocess, "run", fake_run)
     monkeypatch.setattr(upgrade_mod.shutil, "which", lambda name: f"/usr/bin/{name}")
     res_updated = upgrade_mod._sync_workbench_for_upgrade(payload, timeout_seconds=30)
     assert res_updated["ok"] is True and res_updated["status"] == "updated"
     assert seen["url"] == f"https://raw.githubusercontent.com/loopx-project/loopx/{revision}/apps/workbench/install.sh"
     assert seen["env_ref"] == revision
+    assert seen["timeout"] == 30
     assert "--no-service" in seen["cmd"]
 
     # 3. Explicit LOOPX_WORKBENCH_DIR is never overwritten.

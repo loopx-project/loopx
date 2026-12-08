@@ -18,12 +18,13 @@ import sys
 import tempfile
 import time
 from typing import Any
-from urllib.request import Request, urlopen
 import uuid
 from collections.abc import Callable
+from http.client import HTTPException
 
 from ..desktop_installation import desktop_installation_status
 from ..self_update import UpdateAction, build_update_plan, collect_doctor
+from .update_artifact import read_update_bytes
 
 APP_IDENTIFIER = "io.loopx.control-plane"
 
@@ -421,9 +422,7 @@ def _sync_workbench_for_upgrade(
     progress("Installing or updating LoopX Workbench for Desktop App")
     with tempfile.TemporaryDirectory(prefix="loopx-workbench-upgrade-") as tmp:
         installer_path = Path(tmp) / "install.sh"
-        request = Request(installer_url, headers={"User-Agent": "LoopX-upgrade"})
-        with urlopen(request, timeout=min(timeout_seconds, 30)) as response:
-            installer_path.write_bytes(response.read())
+        installer_path.write_bytes(read_update_bytes(installer_url, timeout=min(timeout_seconds, 30)))
         env = {
             **os.environ,
             "LOOPX_WORKBENCH_HOME": str(home),
@@ -495,7 +494,7 @@ def finish_upgrade(
         workbench = _sync_workbench_for_upgrade(
             payload, timeout_seconds=timeout_seconds, progress=progress
         )
-    except (OSError, ValueError, subprocess.SubprocessError) as error:
+    except (OSError, ValueError, HTTPException, subprocess.SubprocessError) as error:
         workbench = {
             "ok": False,
             "status": "failed",
