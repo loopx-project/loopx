@@ -53,7 +53,9 @@ import {
   TODO_CONTEXT_REFERENCE_INSTRUCTION,
 } from "./diagnostic_projection.ts";
 import { completeCliSettlementChannel } from "./settlement_plan.ts";
-import { compactRoutineSettlementPlan, scopeTurnGoalAcceptance } from "./turn_envelope_scoping.ts";
+import {
+  capturedHostExploreGuidanceReadCommand, compactRoutineSettlementPlan, scopeTurnGoalAcceptance,
+} from "./turn_envelope_scoping.ts";
 import {
   deriveWorkLaneObligationId,
   interpretQuotaShouldRunPacket, assertSupportedQuotaPacket,
@@ -1175,7 +1177,9 @@ function projectThinCapturedModelContext(decision: JsonObject, view: JsonObject)
   return {view: thin, offloaded_pointers, section_digests};
 }
 
-function hostModelContextChanges(decision: JsonObject, canReadOriginal: boolean, numberTokens?: unknown): {
+function hostModelContextChanges(
+  decision: JsonObject, request: JsonObject, canReadOriginal: boolean, numberTokens?: unknown,
+): {
   projection: JsonObject;
   offloaded_pointers: string[];
   section_digests: Record<string, string>;
@@ -1236,7 +1240,10 @@ function hostModelContextChanges(decision: JsonObject, canReadOriginal: boolean,
   // The complete source may share task authoring/evidence with its effect
   // owner. Resolve those existing references before omitting that owner.
   if (Object.hasOwn(agent, "work_context")) {
-    const work = resolveExploreGuidance(decision, object(agent.work_context));
+    const workContext = object(agent.work_context);
+    const guidanceReader = canReadOriginal ? capturedHostExploreGuidanceReadCommand(decision, workContext,
+      object(request.complete_host_request), request.model_context_reader_argv) : null;
+    const work = resolveExploreGuidance(decision, workContext, guidanceReader);
     interaction.agent_channel = {...agent,
       work_context: canReadOriginal ? projectCapturedWorkYardstick(decision, work) : work};
   }
@@ -2207,7 +2214,8 @@ export function evaluateTurnEnvelope(value: unknown): JsonObject {
     // The caller already holds this exact checked source. Return only the
     // resolved facts it needs, not another full copy over the transport.
     const modelContext = request.include_model_context === true
-      ? hostModelContextChanges(decision, request.original_context_readable === true && legacy === null,
+      ? hostModelContextChanges(
+          decision, request, request.original_context_readable === true && legacy === null,
           request.source_number_tokens)
       : null;
     return {primary_action: primaryAction, replan_admitted: replanPacket !== null,

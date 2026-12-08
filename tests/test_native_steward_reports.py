@@ -505,7 +505,7 @@ def test_report_quota_failure_continues_once_after_native_no_effects_and_availab
     install_model(steward, tmp_path, sid)
     calls = []
 
-    def exhausted(adapter, _prompt, event_sink):
+    def exhausted(adapter, _prompt, event_sink, **_usage):
         calls.append(adapter.upstream_thread_id)
         event_sink("turn.started", {"upstream_turn_id": "quota-refused-native-turn"})
         raise CodexChatAgentError("The provider allowance was exhausted.")
