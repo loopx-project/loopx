@@ -1,11 +1,13 @@
-import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
+import React, { Fragment, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { t } from '../i18n';
+import { copyText } from '../clipboard';
+import { clockLabel } from '../timeline';
 import { buildEntityLinkIndex, type EntityLinkItem } from '../markdown-links';
 import { EntityMarkdown, type EntityTarget } from './EntityMarkdown';
 import { LoopCycleIcon } from './LoopCycleIcon';
 import type { Api, StewardLedgerItem, StewardLedgerPhase, StewardLedgerSnapshot, StewardSessionFindHit, StewardSessionsFindResult, StewardSurfaceSnapshot } from '../api';
 import { mentionAt } from '../mentions';
-import { IconClose, IconSend, IconStop } from './icons';
+import { IconCheck, IconClose, IconCopy, IconQuote, IconSend, IconStop } from './icons';
 import {
   EscalationReceiptBar,
   groupStewardMessages,
@@ -59,6 +61,52 @@ function phaseLabel(phase: StewardLedgerPhase): string {
     default:
       return t('loopx.stewardMentionPhase.idle_open');
   }
+}
+
+function StewardMessageActions({
+  text,
+  createdAt,
+  onQuote,
+}: {
+  text: string;
+  createdAt: string | null;
+  onQuote: (snippet: string) => void;
+}) {
+  const [copyState, setCopyState] = useState<'idle' | 'done' | 'failed'>('idle');
+  useEffect(() => {
+    if (copyState === 'idle') return;
+    const timer = setTimeout(() => setCopyState('idle'), 1600);
+    return () => clearTimeout(timer);
+  }, [copyState]);
+  const copyLabel = t('view.copyAnswer');
+  const timeText = createdAt ? clockLabel(createdAt) : '';
+  return (
+    <div className="row message-actions steward-message-actions">
+      <button
+        type="button"
+        className="quiet-btn"
+        aria-label={copyLabel}
+        title={copyState === 'failed' ? t('view.copyFailed') : copyState === 'done' ? t('common.copied') : copyLabel}
+        onClick={async () => setCopyState((await copyText(text)) ? 'done' : 'failed')}
+      >
+        {copyState === 'done' ? <IconCheck size={15} /> : <IconCopy size={15} />}
+      </button>
+      <button
+        type="button"
+        className="quiet-btn"
+        aria-label={t('references.quote')}
+        title={t('references.quote')}
+        onClick={() => onQuote(text)}
+      >
+        <IconQuote size={15} />
+      </button>
+      {timeText && createdAt ? (
+        <time className="message-time" dateTime={createdAt} title={new Date(createdAt).toLocaleString()}>
+          {timeText}
+        </time>
+      ) : null}
+    </div>
+  );
 }
 
 /**
@@ -117,6 +165,7 @@ export function StewardConversation({
   const [switchingAgent, setSwitchingAgent] = useState<string | null>(null);
   const [turn, setTurn] = useState<ManagerTurn | null>(null);
   const [draft, setDraft] = useState('');
+  const [quotedReply, setQuotedReply] = useState<string | null>(null);
   const [mentionRange, setMentionRange] = useState<{ start: number; end: number; query: string } | null>(null);
   const [pickerOpen, setPickerOpen] = useState(false);
   const [pickerQuery, setPickerQuery] = useState('');
@@ -214,7 +263,7 @@ export function StewardConversation({
       openedFor.current = null;
       setSessionId(null);
       selectedAgentRef.current = undefined;
-      setDraft(''); setError(null); setCapabilities(null);
+      setDraft(''); setQuotedReply(null); setError(null); setCapabilities(null);
       setMessages(deferSessionOpen ? [] : null);
       showTurn(null);
     }
@@ -411,7 +460,7 @@ export function StewardConversation({
       } catch (cause) {
         if (controller.signal.aborted || !ownsTurn()) return;
         if (retry >= 2 || cause instanceof ManagerError) {
-          showTurn({ ...turnRef.current!, state: 'idle', error: managerErrorText(cause) });
+          showTurn({ ...turnRef.current!, state: 'idle', endedAt: new Date().toISOString(), error: managerErrorText(cause) });
           return;
         }
         await new Promise(resolve => setTimeout(resolve, 700 * (retry + 1)));
@@ -422,7 +471,9 @@ export function StewardConversation({
   };
 
   const sendInSession = async (text: string) => {
-    const body = text.trim();
+    const trimmed = text.trim();
+    const quotePrefix = quotedReply ? `${quotedReply.split('\n').map(line => `> ${line}`).join('\n')}\n\n` : '';
+    const body = trimmed ? `${quotePrefix}${trimmed}` : '';
     const active = turnRef.current;
     const activeBusy = active !== null && active.state !== 'idle';
     const id = sessionRef.current ?? sessionId;
@@ -443,16 +494,18 @@ export function StewardConversation({
     // Rejecting a retry does not resolve the original POST whose receipt was lost.
     unconfirmedPost.current = retry;
     const clientTurnId = retry?.clientTurnId ?? (crypto.randomUUID?.() ?? `${Date.now()}-${attempt}`);
-    showTurn({ turnId: clientTurnId, eventsPath: '', state: 'sending', steps: [], answer: '', error: null });
+    const startedAt = new Date().toISOString();
+    showTurn({ turnId: clientTurnId, eventsPath: '', state: 'sending', startedAt, steps: [], answer: '', error: null });
     setDraft('');
-    setMessages(current => [...(current ?? []), { id: localId, role: 'user', text: body, createdAt: null, turnId: null }]);
+    setQuotedReply(null);
+    setMessages(current => [...(current ?? []), { id: localId, role: 'user', text: body, createdAt: startedAt, turnId: null }]);
     const postController = new AbortController();
     sendAbort.current = postController;
     try {
       const { turnId, eventsPath } = await sendManagerTurn(token, id, body, clientTurnId, postController.signal);
       if (!ownsAttempt()) return;
       unconfirmedPost.current = null;
-      showTurn({ turnId, eventsPath, state: 'streaming', steps: [], answer: '', error: null });
+      showTurn({ turnId, eventsPath, state: 'streaming', startedAt, steps: [], answer: '', error: null });
       await runStream(id, turnId, eventsPath, attempt);
     } catch (cause) {
       if (postController.signal.aborted || !ownsAttempt()) return;
@@ -460,10 +513,10 @@ export function StewardConversation({
         // A turn is already running (this page or the dashboard opened it); show it instead of failing.
         // This message was not sent: it goes back to the draft for after that turn.
         setMessages(current => (current ?? []).filter(m => m.id !== localId));
-        setDraft(body);
+        setDraft(trimmed);
         const turnId = cause.body.active_turn_id;
         const eventsPath = `/api/loopx/api/chat/sessions/${encodeURIComponent(id)}/turns/${encodeURIComponent(turnId)}/events`;
-        showTurn({ turnId, eventsPath, state: 'streaming', steps: [], answer: '', error: null });
+        showTurn({ turnId, eventsPath, state: 'streaming', startedAt, steps: [], answer: '', error: null });
         await runStream(id, turnId, eventsPath, attempt);
         return;
       }
@@ -476,7 +529,7 @@ export function StewardConversation({
       const message = managerErrorText(cause);
       setError(message);
       setMessages(current => (current ?? []).filter(m => m.id !== localId));
-      setDraft(body);
+      setDraft(trimmed);
     } finally {
       if (sendAbort.current === postController) sendAbort.current = null;
     }
@@ -658,15 +711,26 @@ export function StewardConversation({
           )
           : entry.message.role === 'user'
             ? <div key={entry.message.id} className="row user"><div className="bubble">{entry.message.text}</div></div>
-            : <div key={entry.message.id} className="row assistant">
-                <EntityMarkdown
+            : <Fragment key={entry.message.id}>
+                <div className="row assistant">
+                  <EntityMarkdown
+                    text={entry.message.text}
+                    entityIndex={entityIndex}
+                    onOpenEntity={handleEntityOpen}
+                    onOpenThread={onOpenThread}
+                    className="markdown"
+                  />
+                </div>
+                <StewardMessageActions
                   text={entry.message.text}
-                  entityIndex={entityIndex}
-                  onOpenEntity={handleEntityOpen}
-                  onOpenThread={onOpenThread}
-                  className="markdown"
+                  createdAt={entry.message.createdAt}
+                  onQuote={(snippet) => {
+                    const compact = snippet.trim().split('\n')[0]?.slice(0, 200) ?? snippet.trim().slice(0, 200);
+                    setQuotedReply(compact);
+                    textareaRef.current?.focus?.();
+                  }}
                 />
-              </div>)}
+              </Fragment>)}
       {turn ? <>
         {turn.steps.length || turn.workSteps?.length ? (
           <StewardWorkSteps
@@ -675,6 +739,8 @@ export function StewardConversation({
             steps={turn.workSteps ?? []}
             live={turn.state === 'streaming' || turn.state === 'stopping'}
             stopping={turn.state === 'stopping'}
+            startedAt={turn.startedAt}
+            endedAt={turn.endedAt}
           />
         ) : null}
         {turn.answer ? <div className={`row assistant${turn.state === 'streaming' ? ' streaming' : ''}`}>
@@ -822,6 +888,19 @@ export function StewardConversation({
               }}
             >
               <span className="composer-sheen" aria-hidden="true" />
+              {quotedReply ? (
+                <div className="steward-quote-chip">
+                  <span className="steward-quote-chip-text" title={quotedReply}>{quotedReply}</span>
+                  <button
+                    type="button"
+                    className="quote-remove"
+                    aria-label={t('common.close')}
+                    onClick={() => setQuotedReply(null)}
+                  >
+                    <IconClose size={13} />
+                  </button>
+                </div>
+              ) : null}
               <textarea
                 ref={textareaRef}
                 rows={1}

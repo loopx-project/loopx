@@ -755,12 +755,13 @@ test('live steward turn merges 16 noisy status events and work steps into one co
       await tick();
     });
 
-    // Zero vertical .steward-steps list; one compact progress bar.
+    // Zero vertical .steward-steps list; one ThreadView-aligned compact progress bar.
     assert.equal(renderer!.root.findAllByProps({ className: 'steward-steps' }).length, 0);
     const bar = renderer!.root.findByProps({ 'data-steward-progress-bar': 'steps' });
     const collapsedSerialized = JSON.stringify(renderer!.toJSON());
+    assert.match(collapsedSerialized, /处理中/);
     assert.match(collapsedSerialized, /正在执行命令/);
-    assert.match(collapsedSerialized, /已执行 4 步/);
+    assert.match(collapsedSerialized, /4 步/);
     assert.match(collapsedSerialized, /1 步失败/);
     assert.doesNotMatch(collapsedSerialized, /Agent 返回了处理状态/);
 
@@ -772,7 +773,8 @@ test('live steward turn merges 16 noisy status events and work steps into one co
     assert.doesNotMatch(serialized, /退出码 0/);
     assert.match(serialized, /读取管家状态/);
     assert.match(serialized, /读取 SKILL\.md/);
-    assert.match(serialized, /失败 · 退出码 2/);
+    assert.match(serialized, /退出码 2/);
+    assert.doesNotMatch(serialized, /失败 · 退出码 2/);
 
     // Terminal completion yields cleanly to stored history.
     await act(async () => {
@@ -783,6 +785,70 @@ test('live steward turn merges 16 noisy status events and work steps into one co
     });
     assert.equal(renderer!.root.findAllByProps({ 'data-steward-progress-bar': 'steps' }).length, 0);
     assert.match(JSON.stringify(renderer!.toJSON()), /Final stored reply/);
+  } finally {
+    await act(async () => renderer?.unmount());
+    globalThis.fetch = saved;
+    if (oldLocation) Object.defineProperty(globalThis, 'location', oldLocation); else Reflect.deleteProperty(globalThis, 'location');
+  }
+});
+
+test('stored assistant messages expose ThreadView-style copy/quote/time actions and quote prepends blockquote on submit', async () => {
+  const saved = globalThis.fetch;
+  const oldLocation = Object.getOwnPropertyDescriptor(globalThis, 'location');
+  Object.defineProperty(globalThis, 'location', { configurable: true, value: { origin: 'http://localhost' } });
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  let renderer: ReactTestRenderer | undefined;
+  const sentMessages: string[] = [];
+
+  globalThis.fetch = async (input, init) => {
+    const path = new URL(String(input), 'http://localhost').pathname;
+    if (path.endsWith('/sessions')) return json({ session_id: 'quote-s5' });
+    if (path.endsWith('/sessions/quote-s5')) {
+      return json({
+        messages: [
+          { message_id: 'u1', role: 'user', text: '汇报下状态', created_at: '2026-12-08T01:10:00.000Z', turn_id: 't1' },
+          { message_id: 'a1', role: 'agent', text: '任务 task_0669f0e2 已进入验收阶段\n详细进展见面板。', created_at: '2026-12-08T01:10:23.000Z', turn_id: 't1' },
+        ],
+      });
+    }
+    if (path.endsWith('/turns')) {
+      sentMessages.push(JSON.parse(String(init?.body)).message);
+      return json({ turn_id: `t-${sentMessages.length + 1}`, events_url: `/api/chat/sessions/quote-s5/turns/t-${sentMessages.length + 1}/events` });
+    }
+    if (path.endsWith('/events')) return new Response('event: turn.completed\ndata: {}\n\n');
+    throw new Error(`unexpected request: ${path}`);
+  };
+
+  try {
+    await act(async () => {
+      renderer = create(createElement(StewardConversation, { token: 'quote-token', failure: null }), { createNodeMock: () => ({ scrollIntoView() {}, focus() {} }) });
+      await tick();
+    });
+
+    const actionRows = renderer!.root.findAllByProps({ className: 'row message-actions steward-message-actions' });
+    assert.equal(actionRows.length, 1, 'stored assistant message renders a ThreadView-style action bar');
+    const timeNodes = actionRows[0]!.findAllByType('time');
+    assert.equal(timeNodes.length, 1);
+    assert.equal(timeNodes[0]!.props.dateTime, '2026-12-08T01:10:23.000Z');
+
+    // Click Quote button -> shows removable quote chip in composer.
+    const actionButtons = actionRows[0]!.findAllByType('button');
+    assert.equal(actionButtons.length, 2, 'Copy and Quote buttons rendered');
+    await act(async () => { actionButtons[1]!.props.onClick(); });
+    const quoteChip = renderer!.root.findByProps({ className: 'steward-quote-chip' });
+    const quoteText = quoteChip.findByProps({ className: 'steward-quote-chip-text' }).children.join('');
+    assert.match(quoteText, /任务 task_0669f0e2 已进入验收阶段/);
+
+    // Dismissing the quote chip clears it cleanly.
+    await act(async () => { quoteChip.findByType('button').props.onClick(); });
+    assert.equal(renderer!.root.findAllByProps({ className: 'steward-quote-chip' }).length, 0);
+
+    // Re-quote and submit -> prepends blockquote prefix and clears chip afterward.
+    await act(async () => { actionButtons[1]!.props.onClick(); });
+    await act(async () => { renderer!.root.findByType('textarea').props.onChange({ target: { value: '请把验收清单发我' } }); });
+    await act(async () => { renderer!.root.findByType('form').props.onSubmit({ preventDefault() {} }); await tick(); });
+    assert.deepEqual(sentMessages, ['> 任务 task_0669f0e2 已进入验收阶段\n\n请把验收清单发我']);
+    assert.equal(renderer!.root.findAllByProps({ className: 'steward-quote-chip' }).length, 0);
   } finally {
     await act(async () => renderer?.unmount());
     globalThis.fetch = saved;

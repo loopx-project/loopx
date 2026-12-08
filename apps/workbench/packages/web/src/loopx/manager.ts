@@ -30,6 +30,10 @@ export interface ManagerTurn {
   turnId: string;
   eventsPath: string;
   state: ManagerTurnState;
+  /** Local ISO timestamp when the turn began, for live ThreadView-style elapsed display. */
+  startedAt?: string;
+  /** Local ISO timestamp when the turn reached a terminal or idle state. */
+  endedAt?: string | null;
   /** Activity step labels in arrival order; the last one may still be running. */
   steps: string[];
   /** Bounded live-only Core step details; stored history remains authoritative. */
@@ -262,12 +266,14 @@ export function applyManagerEvent(turn: ManagerTurn, event: ManagerEvent): Manag
     case 'turn.completed': {
       const response = payload.response as { message?: unknown } | undefined;
       const answer = typeof response?.message === 'string' && response.message ? response.message : turn.answer;
-      return event.kind === 'turn.completed' ? { ...turn, state: 'idle', steps: [], workSteps: [], answer } : { ...turn, answer };
+      return event.kind === 'turn.completed'
+        ? { ...turn, state: 'idle', endedAt: turn.endedAt ?? new Date().toISOString(), steps: [], workSteps: [], answer }
+        : { ...turn, answer };
     }
     case 'turn.interrupted':
-      return { ...turn, state: 'idle', steps: [], workSteps: [] };
+      return { ...turn, state: 'idle', endedAt: turn.endedAt ?? new Date().toISOString(), steps: [], workSteps: [] };
     case 'turn.failed':
-      return { ...turn, state: 'idle', steps: [], workSteps: [], error: errorMessage(payload) ?? 'turn failed' };
+      return { ...turn, state: 'idle', endedAt: turn.endedAt ?? new Date().toISOString(), steps: [], workSteps: [], error: errorMessage(payload) ?? 'turn failed' };
     default:
       return turn;
   }
