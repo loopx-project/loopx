@@ -32,5 +32,7 @@ catalog (`catalog.v0.json`), validated and queried through `benchmark-toolkit`:
    than pruning low-scoring tasks.
 4. **No runner or score authority:** `catalog.v0.json` contains only public-safe
    task identifiers, signal axes, budget tiers, and redacted historical
-   rationales. Benchmark-family runners, verifiers, and `experiment-board` rows
-   retain execution and score authority.
+   rationales (such as the exploratory pre-board summary in
+   `dsh-multi-todo-observations-202612.md` and
+   `dsh-multi-todo-observations-202612.board.json`). Benchmark-family runners,
+   verifiers, and `experiment-board` rows retain execution and score authority.

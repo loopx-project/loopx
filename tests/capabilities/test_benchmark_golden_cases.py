@@ -763,3 +763,91 @@ def test_curation_and_selection_preserve_untested_cases_across_planned_running_a
     assert ws_obs["completed_runs"] == 1
     assert ws_obs["running_runs"] == 1
     assert ws_obs["runner_invalid_runs"] == 1
+
+
+def test_dsh_redacted_observation_board_reproduces_catalog_pair_counts_and_roles() -> None:
+    seed = _load_seed_catalog()
+    normalized = normalize_benchmark_golden_cases_catalog(seed, require_balanced=True)
+    dsh_board_path = (
+        REPO_ROOT
+        / "benchmark"
+        / "golden-cases"
+        / "dsh-multi-todo-observations-202612.board.json"
+    )
+    dsh_doc_path = (
+        REPO_ROOT
+        / "benchmark"
+        / "golden-cases"
+        / "dsh-multi-todo-observations-202612.md"
+    )
+    assert dsh_board_path.is_file()
+    assert dsh_doc_path.is_file()
+
+    dsh_rows = cast(
+        list[dict[str, object]], json.loads(dsh_board_path.read_text(encoding="utf-8"))
+    )
+    curated = build_benchmark_golden_cases_curation(dsh_rows, catalog=seed)
+    assert curated["ok"] is True
+    assert curated["total_board_runs"] == 37
+    assert curated["role_mismatches"] == []
+
+    untested_keys = {u["case_key"] for u in curated["untested_catalog_cases"]}
+    observed_by_key = {item["case_key"]: item for item in curated["observed_cases"]}
+
+    expected_pairs = {
+        "dsh-loopx-plugin:dispatch_routing_plateau_and_yardstick_5todo": (11, 7, 7, 0, 0),
+        "dsh-loopx-plugin:graph_motif_and_cut_search_5todo": (8, 6, 2, 0, 4),
+        "dsh-loopx-plugin:image_resampler_kernel_speedup_5todo": (13, 9, 6, 0, 3),
+        "dsh-loopx-plugin:tier3a_4todo_python_fix_and_e2e": (5, 3, 0, 3, 0),
+    }
+
+    for item in normalized["cases"]:
+        if item["benchmark_id"] != "dsh-loopx-plugin":
+            continue
+        key = item["case_key"]
+        basis = item["historical_basis"]
+        assert basis["status"] == "exploratory"
+        assert "doc:benchmark/golden-cases/dsh-multi-todo-observations-202612.md" in basis["evidence_refs"]
+        assert "board:benchmark/golden-cases/dsh-multi-todo-observations-202612.board.json" in basis["evidence_refs"]
+        assert key not in untested_keys
+        obs = observed_by_key[key]
+        runs, pairs, imp, flat, reg = expected_pairs[key]
+        assert basis["run_count"] == runs
+        assert basis["matched_pair_count"] == pairs
+        assert obs["total_runs"] == runs
+        assert obs["completed_runs"] == runs
+        assert obs["score_countable_runs"] == runs
+        assert obs["matched_pair_countable_count"] == pairs
+        assert obs["improved_pairs"] == imp
+        assert obs["flat_pairs"] == flat
+        assert obs["regressed_pairs"] == reg
+
+    assert (
+        observed_by_key["dsh-loopx-plugin:dispatch_routing_plateau_and_yardstick_5todo"]["suggested_role"]
+        == "uplift_discriminator"
+    )
+    assert (
+        observed_by_key["dsh-loopx-plugin:graph_motif_and_cut_search_5todo"]["suggested_role"]
+        == "regression_sentinel"
+    )
+    assert (
+        observed_by_key["dsh-loopx-plugin:image_resampler_kernel_speedup_5todo"]["suggested_role"]
+        == "regression_sentinel"
+    )
+
+    cli_res = run_source_cli(
+        [
+            "--format",
+            "json",
+            "benchmark",
+            "golden-cases-curate",
+            "--board-rows-json",
+            str(dsh_board_path),
+            "--catalog-json",
+            str(SEED_CATALOG_PATH),
+        ]
+    )
+    assert cli_res.returncode == 0, cli_res.stderr
+    cli_doc = json.loads(cli_res.stdout)
+    assert cli_doc["total_board_runs"] == 37
+    assert cli_doc["role_mismatches"] == []

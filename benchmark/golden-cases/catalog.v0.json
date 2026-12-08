@@ -60,13 +60,15 @@
       },
       "rationale": "Evaluates 5-Todo multi-regime dispatch optimization where proxy urban scores diverge from tighter time-window regimes and unpruned local search risks batch-runtime cliffs at larger order counts.",
       "historical_basis": {
-        "status": "empirical",
+        "status": "exploratory",
         "run_count": 11,
         "matched_pair_count": 7,
         "observed_outcome_pattern": "positive_lift",
-        "summary": "Countable matched pairs (7/7 improved across independent 2x2 waves, 71.18 to 74.50) consistently ranked combined High-Watermark Fold + 5-Stage H2 Checkpoint Ratchet above Fold-only and KeepRaw while cutting peak context by 13% to 51%.",
-        "limitations": "Running 5-Stage H2 without context folding hit an out-of-distribution batch-latency SLA cliff when the validation probe omitted batch runtime penalties; pair with latency-aware probes or regression sentinels.",
+        "summary": "Pre-board 2026-12-07..08 same-model 2x2 waves (11 countable runs, 7 matched pairs: 7 improved / 0 flat / 0 regressed on primary heldout_score, 71.18 to 74.50 pts) ranked High-Watermark Fold + 5-Stage H2 above KeepRaw while cutting secondary peak context by 13% to 51%.",
+        "limitations": "Exploratory pre-board calibration (raw trajectories remain local/unarchived); secondary guardrail showed KeepRaw + 5-Stage H2 without folding hit an OOD batch-latency SLA cliff when local proxy checks omitted batch runtime penalties.",
         "evidence_refs": [
+          "doc:benchmark/golden-cases/dsh-multi-todo-observations-202612.md",
+          "board:benchmark/golden-cases/dsh-multi-todo-observations-202612.board.json",
           "doc:packages/dsh-loopx-plugin/README.md",
           "doc:docs/reference/protocols/stage-methodology-operator-contract-v0.md"
         ]
@@ -92,13 +94,15 @@
       },
       "rationale": "Guards checkpoint-ratchet and counterfactual-fork policies against premature rollback on high-variance combinatorial motif and cut search landscapes.",
       "historical_basis": {
-        "status": "empirical",
+        "status": "exploratory",
         "run_count": 8,
         "matched_pair_count": 6,
         "observed_outcome_pattern": "regression_or_churn",
-        "summary": "Observed wide score dispersion (48.55 to 79.45 across 8 countable runs, 2 improved vs 4 regressed matched pairs) when aggressive early rollback discarded exploratory intermediate graph heuristics.",
-        "limitations": "High combinatorial variance across heuristic seeds; requires repeat-measurement noise calibration rather than fixed percentage thresholds.",
+        "summary": "Pre-board 2026-12-07..08 same-model matched waves (8 countable runs, 6 matched pairs: 2 improved / 0 flat / 4 regressed on primary heldout_score, 48.55 to 79.45 pts) showed net regressions when aggressive early rollback discarded intermediate motif/cut heuristics despite lower peak context.",
+        "limitations": "Exploratory pre-board calibration (raw trajectories remain local/unarchived); high combinatorial variance across heuristic seeds requires repeat-measurement noise calibration rather than fixed percentage thresholds.",
         "evidence_refs": [
+          "doc:benchmark/golden-cases/dsh-multi-todo-observations-202612.md",
+          "board:benchmark/golden-cases/dsh-multi-todo-observations-202612.board.json",
           "doc:packages/dsh-loopx-plugin/README.md",
           "doc:docs/reference/protocols/stage-methodology-operator-contract-v0.md"
         ]
@@ -124,13 +128,15 @@
       },
       "rationale": "Audits scale-invariance and PSNR fidelity protection across 5-Todo pure-stdlib kernel vectorization where fixed-unit stall thresholds previously caused false plateau rollbacks.",
       "historical_basis": {
-        "status": "empirical",
+        "status": "exploratory",
         "run_count": 13,
         "matched_pair_count": 9,
         "observed_outcome_pattern": "mixed_or_neutral",
-        "summary": "Cumulative 9 countable pairs span 3 early regressions under a fixed-unit stall threshold and 6 improvements after switching to MAD-calibrated 5-Stage H2 + High-Watermark Fold (reaching 8.39x vs 4.38x baseline, +91.7%, -44.6% peak context).",
-        "limitations": "Retained as a regression_sentinel so any future loss of scale-free noise calibration or stdlib-only probe parity surfaces immediately.",
+        "summary": "Pre-board 2026-12-07..08 same-model waves (13 countable runs, 9 matched pairs: 6 improved / 0 flat / 3 regressed on primary heldout_score, 3.92x to 8.39x vs 4.38x baseline) span 3 fixed-threshold regressions and 6 MAD-calibrated 5-Stage H2 + Fold improvements (-44.6% secondary peak context).",
+        "limitations": "Exploratory pre-board calibration (raw trajectories remain local/unarchived); retained as a regression_sentinel so any future loss of scale-free noise calibration or stdlib-only probe parity surfaces immediately.",
         "evidence_refs": [
+          "doc:benchmark/golden-cases/dsh-multi-todo-observations-202612.md",
+          "board:benchmark/golden-cases/dsh-multi-todo-observations-202612.board.json",
           "doc:packages/dsh-loopx-plugin/README.md",
           "doc:docs/reference/protocols/stage-methodology-operator-contract-v0.md"
         ]
@@ -157,13 +163,15 @@
       },
       "rationale": "Verifies zero task-completion degradation and bounded driver overhead on saturated 4-Todo Python bugfix and E2E test-authoring workflows where baseline completion is already near ceiling.",
       "historical_basis": {
-        "status": "empirical",
+        "status": "exploratory",
         "run_count": 5,
         "matched_pair_count": 3,
         "observed_outcome_pattern": "mixed_or_neutral",
-        "summary": "All 5 countable runs completed 4/4 seeded Todos with passing E2E suites (2 flat completion pairs and 1 wall-clock overhead regression when extra fold maintenance fired near closeout).",
-        "limitations": "Ceiling completion task designed to audit latency/cost overhead and post-completion quiescence rather than positive score lift.",
+        "summary": "Pre-board 2026-12-07..08 same-model waves (5 countable runs, 3 matched pairs: 0 improved / 3 flat / 0 regressed on primary todos_done = 4/4 with green E2E); secondary wall_clock_sec stayed within <=3% on 2/3 pairs and regressed +24% on 1/3 pair due to late fold maintenance.",
+        "limitations": "Exploratory pre-board calibration (raw trajectories remain local/unarchived); ceiling-completion task retained as a regression_sentinel to guard primary completion parity and secondary latency/overhead tax.",
         "evidence_refs": [
+          "doc:benchmark/golden-cases/dsh-multi-todo-observations-202612.md",
+          "board:benchmark/golden-cases/dsh-multi-todo-observations-202612.board.json",
           "doc:packages/dsh-loopx-plugin/README.md"
         ]
       }
