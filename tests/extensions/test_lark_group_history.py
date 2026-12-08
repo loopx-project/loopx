@@ -1901,10 +1901,13 @@ def test_history_three_page_precision_promotion_rejects_third_page_conflict_and_
 
 
 def test_ordinary_ingest_retains_only_ids_without_full_bodies_in_memory(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import tracemalloc
-    from loopx.extensions.lark.event_inbox import EVENT_SCHEMA_VERSION, ingest_lark_event_inbox
+    from weakref import finalize
+
+    from loopx.extensions.lark import event_inbox
+
+    EVENT_SCHEMA_VERSION = event_inbox.EVENT_SCHEMA_VERSION
 
     project, _ = _project(tmp_path)
     inbox_cfg = project / ".loopx/config/requirements-a-inbox.json"
@@ -1936,30 +1939,41 @@ def test_ordinary_ingest_retains_only_ids_without_full_bodies_in_memory(
         "create_time": "2026-08-20T01:00:00Z",
         "content": "Fresh single message",
     }
-    # Warm config/import caches before measuring allocation peak.
-    ingest_lark_event_inbox(
-        project=project,
-        config_path=inbox_cfg,
-        events=[],
-        execute=False,
-        recover_history_parent=False,
+    read_capture = event_inbox._event_from_file
+    live_bodies = 0
+    peak_bodies = 0
+    scanned = 0
+
+    class ObservedCapture(dict):
+        pass
+
+    def release_body() -> None:
+        nonlocal live_bodies
+        live_bodies -= 1
+
+    def observe_retention(path: Path):
+        nonlocal live_bodies, peak_bodies, scanned
+        event = read_capture(path)
+        if event is None:
+            return None
+        capture = ObservedCapture(event)
+        scanned += 1
+        live_bodies += 1
+        peak_bodies = max(peak_bodies, live_bodies)
+        finalize(capture, release_body)
+        return capture
+
+    monkeypatch.setattr(event_inbox, "_event_from_file", observe_retention)
+    receipt = event_inbox.ingest_lark_event_inbox(
+        project=project, config_path=inbox_cfg, events=[new_event], execute=True,
     )
-    tracemalloc.start()
-    try:
-        receipt = ingest_lark_event_inbox(
-            project=project,
-            config_path=inbox_cfg,
-            events=[new_event],
-            execute=True,
-            recover_history_parent=False,
-        )
-        _, peak_ordinary = tracemalloc.get_traced_memory()
-    finally:
-        tracemalloc.stop()
 
     assert receipt["accepted_count"] == 1
-    # 1000 x 1200 UCS-2 chars alone would add >2.4 MB if retained; ID-only peak stays < 900 KB.
-    assert peak_ordinary < 900_000
+    assert scanned == 1000
+    assert live_bodies == 0
+    # The reader can hold its current result and the loop's previous result
+    # concurrently. Keeping a collection of captures breaches this bound.
+    assert peak_bodies <= 2
 
 
 @pytest.mark.parametrize("field", ["root_id", "thread_id"])
