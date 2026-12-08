@@ -202,6 +202,7 @@ def build_codex_app_settlement_plan(
     goal_ref: Mapping[str, object] | None = None,
     autonomous_replan: bool = False,
     handoff_mode: str | None = None,
+    todo_task_class: str | None = None,
 ) -> SettlementPlan:
     return build_turn_scoped_cli_settlement_plan(
         goal_id=goal_id,
@@ -218,6 +219,7 @@ def build_codex_app_settlement_plan(
         goal_ref=goal_ref,
         autonomous_replan=autonomous_replan,
         handoff_mode=handoff_mode,
+        todo_task_class=todo_task_class,
     )
 
 
