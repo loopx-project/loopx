@@ -909,6 +909,11 @@ def codex_settings(
             "[features]",
             f"goals = {str(execution.native_goal).lower()}",
             "unified_exec = true",
+            *(
+                ["multi_agent = false", "multi_agent_v2 = false"]
+                if base_url and execution.native_child_limit is None
+                else []
+            ),
             *(["hooks = true"] if execution.official_stop_hook else []),
             *(["[agents]", f"max_concurrent_threads_per_session = {execution.native_child_limit}"]
               if execution.native_child_limit is not None else []),
@@ -925,6 +930,7 @@ def codex_settings(
                 f"base_url = {json.dumps(base_url)}",
                 f"wire_api = {json.dumps(wire_api)}",
                 'env_key = "OPENAI_API_KEY"',
+                "supports_websockets = false",
                 "request_max_retries = 8",
                 "stream_max_retries = 8",
                 "stream_idle_timeout_ms = 300000",
