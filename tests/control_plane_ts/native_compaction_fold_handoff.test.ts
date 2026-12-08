@@ -211,6 +211,50 @@ test("same-epoch compaction does not resurrect older folds evicted by the 4-fold
   assert.equal((s2.compaction_fold_handoff as Record<string, unknown>).delivered, true);
 });
 
+test("long-lived same-epoch session never re-emits earlier folds after 70+ deliveries", () => {
+  let state: Record<string, unknown> = {
+    session_id: "sess-long",
+    cwd: "/repo",
+    context_epoch: "ep-long",
+    semantic_unit_folds: {},
+  };
+  for (let i = 1; i <= 70; i += 1) {
+    state = {
+      ...state,
+      semantic_unit_folds: {
+        ...(state.semantic_unit_folds as Record<string, unknown>),
+        [`todo_${i}:t${i}:c${i}:ep-long`]: {
+          operator: "FoldToReceipt",
+          todo_id: `todo_${i}`,
+          turn_instance_id: `t${i}`,
+          completion_receipt_id: `c${i}`,
+          replacement_text: `Long-session summary ${i}`,
+        },
+      },
+    };
+    const afterPre = updateNativeContextLifecycle({
+      state,
+      event: {session_id: "sess-long", cwd: "/repo", hook_event_name: "PreCompact"},
+      new_epoch: `ep-unused-${i}`,
+      pages: [],
+    });
+    const handoff = afterPre.compaction_fold_handoff as Record<string, unknown>;
+    assert.equal(handoff.delivered, false);
+    assert.equal(handoff.fold_count, 1);
+    assert.equal((handoff.folds as Record<string, unknown>[])[0]?.todo_id, `todo_${i}`);
+    state = {...afterPre, compaction_fold_handoff: {...handoff, delivered: true}};
+  }
+
+  // Round 71 with no new folds must keep delivered=true and never re-emit todo_1.
+  const afterIdle = updateNativeContextLifecycle({
+    state,
+    event: {session_id: "sess-long", cwd: "/repo", hook_event_name: "PreCompact"},
+    new_epoch: "ep-unused-71",
+    pages: [],
+  });
+  assert.equal((afterIdle.compaction_fold_handoff as Record<string, unknown>).delivered, true);
+});
+
 test("compaction handoff bounds fold count to 4 and total additional_context to 4096 chars", () => {
   const folds: Record<string, unknown> = {};
   for (let i = 0; i < 6; i += 1) {

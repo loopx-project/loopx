@@ -250,3 +250,68 @@ def test_same_epoch_multi_round_compaction_never_reemits_earlier_delivered_folds
 
     # Round 5: no new folds again -> emits NOTHING.
     assert _run_compaction_cycle() == {}
+
+
+def test_long_lived_same_epoch_compaction_never_reemits_after_67_deliveries(tmp_path: Path) -> None:
+    """Long-lived same-epoch sessions keep delivered identity aligned with live folds past 64+ rounds."""
+    ctx_dir = tmp_path / "ctx-long"
+    ctx_dir.mkdir(parents=True, exist_ok=True)
+    ctx_dir.chmod(0o700)
+    codex_context.codex_context_hook(
+        str(ctx_dir),
+        {"session_id": "sess-long-real", "cwd": str(tmp_path), "hook_event_name": "SessionStart", "source": "startup"},
+    )
+    epoch = codex_context._state(ctx_dir)["context_epoch"]
+
+    for i in range(1, 68):
+        state = codex_context._state(ctx_dir)
+        folds = dict(state.get("semantic_unit_folds") or {})
+        folds[f"todo_{i}:turn_{i}:cqr_{i}:{epoch}"] = {
+            "operator": "FoldToReceipt",
+            "todo_id": f"todo_{i}",
+            "turn_instance_id": f"turn_{i}",
+            "completion_receipt_id": f"cqr_{i}",
+            "replacement_text": f"Verified Todo {i} fold receipt.",
+        }
+        state["semantic_unit_folds"] = folds
+        codex_context._save(ctx_dir, state)
+
+        assert (
+            codex_context.codex_context_hook(
+                str(ctx_dir),
+                {"session_id": "sess-long-real", "cwd": str(tmp_path), "hook_event_name": "PreCompact"},
+            )
+            == {}
+        )
+        out = codex_context.codex_context_hook(
+            str(ctx_dir),
+            {
+                "session_id": "sess-long-real",
+                "cwd": str(tmp_path),
+                "hook_event_name": "SessionStart",
+                "source": "compact",
+            },
+        )
+        handoff = out["hookSpecificOutput"]["semanticUnitCompactionHandoff"]
+        assert [f["todo_id"] for f in handoff["folds"]] == [f"todo_{i}"]
+
+    # 68th compaction with no new folds must emit nothing (never re-emit todo_1).
+    assert (
+        codex_context.codex_context_hook(
+            str(ctx_dir),
+            {"session_id": "sess-long-real", "cwd": str(tmp_path), "hook_event_name": "PreCompact"},
+        )
+        == {}
+    )
+    assert (
+        codex_context.codex_context_hook(
+            str(ctx_dir),
+            {
+                "session_id": "sess-long-real",
+                "cwd": str(tmp_path),
+                "hook_event_name": "SessionStart",
+                "source": "compact",
+            },
+        )
+        == {}
+    )

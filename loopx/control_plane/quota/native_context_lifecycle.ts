@@ -9,7 +9,6 @@ const COMPACTION_FOLD_HANDOFF_SCHEMA = "native_compaction_fold_handoff_v0";
 const MAX_COMPACTION_HANDOFF_FOLDS = 4;
 const MAX_COMPACTION_HANDOFF_ENTRY_CHARS = 2048;
 const MAX_COMPACTION_HANDOFF_TOTAL_CHARS = 4096;
-const MAX_TRACKED_DELIVERED_FOLD_TOKENS = 64;
 
 function foldDeliveryToken(replayKey: string, fold: JsonObject): string {
   const receiptId = typeof fold.completion_receipt_id === "string" ? fold.completion_receipt_id : "";
@@ -100,8 +99,8 @@ function buildCompactionFoldHandoff(
     target_epoch: targetEpoch,
     fold_count: retained.length,
     folds: retained,
-    covered_tokens: coveredTokens.slice(-MAX_TRACKED_DELIVERED_FOLD_TOKENS),
-    prior_delivered_tokens: priorDeliveredTokens.slice(-MAX_TRACKED_DELIVERED_FOLD_TOKENS),
+    covered_tokens: coveredTokens,
+    prior_delivered_tokens: [...priorDeliveredTokens],
     additional_context: combined,
     delivered: false,
   };
