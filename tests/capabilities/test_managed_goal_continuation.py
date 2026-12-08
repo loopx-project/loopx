@@ -4,7 +4,7 @@ from loopx.capabilities.native_chat import managed_goal_continuation as continua
 from loopx.capabilities.native_chat.steward_monitor_turns import advancement_turn_id
 
 
-def test_idle_employee_skips_a_retained_attempt_and_preserves_other_owners(monkeypatch):
+def test_idle_employee_backs_off_when_selected_todo_retained_without_cascading(monkeypatch):
     actor = {"schema_version": "loopx_managed_session_actor_v0", "goal_id": "example", "agent_id": "worker", "session_id": "original"}
     primary = {"todo_id": "first", "claimed_by": "worker", "task_class": "advancement_task",
                "status": "open", "priority": "P0", "updated_at": "2030-01-01"}
@@ -25,8 +25,13 @@ def test_idle_employee_skips_a_retained_attempt_and_preserves_other_owners(monke
     recorded = {"managed." + advancement_turn_id(primary)}
     service.store.turn_for_client.side_effect = lambda sid, key: {} if key in recorded else None
     service.submit.return_value = ({"turn_id": "result"}, True)
-    assert continuation.advance_idle_session(service, monitor, actor) == {"turn_id": "result"}
+    # Retained attempt on authoritative selected_todo must back off cleanly instead of cascading into Todo #2..#N.
+    assert continuation.advance_idle_session(service, monitor, actor) is None
     assert callable(seen_projectors[-1])
+    service.submit.assert_not_called()
+    # When quota selects an unattempted Todo (or primary's updated_at advances), it runs cleanly.
+    guard["selected_todo"] = independent
+    assert continuation.advance_idle_session(service, monitor, actor) == {"turn_id": "result"}
     key = advancement_turn_id(independent)
     service.submit.assert_called_once_with("original", agent_id="worker", operation_id=key,
                                           todo_id="second", _automatic=True)

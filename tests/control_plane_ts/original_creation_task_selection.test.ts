@@ -92,13 +92,24 @@ test("Task substitution and an unavailable execution lease cannot yield host per
   assert.throws(() => canonicalNativeTaskSandboxPolicy(unavailable), /execution lease/);
 });
 
-test("optional check absence permits only a leased read on the original task", () => {
+test("undeclared check absence inherits approved workspace writes while keeping read-only and lease guards fail-closed", () => {
   const input = policyInput();
-  input.authority.goal_boundary = {checkpointed_boundary_authority: {
-    schema_version: "checkpointed_boundary_authority_v0", active_count: 1, active_write_scope: ["**"]}};
   const validation = {todo_id: "original", state: "unbound", source: null, canonical_done: false,
     reason: "no_declaration", effects: []};
+  // Without checkpointed workspace write approval, an undeclared task stays read-only.
   assert.deepEqual(canonicalNativeTaskSandboxPolicy({...input, validation}), {type: "readOnly", networkAccess: false});
+  // With active whole-workspace approval and matching lease, undeclared tasks may execute workspace writes
+  // for non-completion progress/replan instead of spinning in read-only observation mode.
+  input.authority.goal_boundary = {checkpointed_boundary_authority: {
+    schema_version: "checkpointed_boundary_authority_v0", active_count: 1, active_write_scope: ["**"]}};
+  assert.deepEqual(canonicalNativeTaskSandboxPolicy({...input, validation}), {
+    type: "workspaceWrite", writableRoots: ["/exercise"], networkAccess: false,
+    excludeTmpdirEnvVar: true, excludeSlashTmp: true,
+  });
+  // Narrow lease scope still stays read-only.
+  assert.deepEqual(canonicalNativeTaskSandboxPolicy({
+    ...input, validation, task_lease: {...input.task_lease, write_scopes: ["cart.py"]},
+  }), {type: "readOnly", networkAccess: false});
   for (const changed of [{reason: "completion_validation_declaration_unavailable"}, {effects: [{}]},
     {reason: "completion_validation_declaration_mismatch"}, {todo_id: "other"}, {canonical_done: true}]) {
     assert.throws(() => canonicalNativeTaskSandboxPolicy({...input, validation: {...validation, ...changed}}));

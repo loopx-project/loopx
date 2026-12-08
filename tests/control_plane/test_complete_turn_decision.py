@@ -776,15 +776,18 @@ def test_real_turn_preview_reaches_complete_codex_input(tmp_path, monkeypatch, p
     observed = json.loads((workspace / "received.txt").read_text().split("Turn request:\n", 1)[1])
     assert observed["schema_version"] == "loopx_turn_model_context_v0"
     assert "turn_envelope" not in observed
-    acceptance_sources = observed["task_context"]["interaction_contract"]["agent_channel"]["work_context"]["sources"]
-    acceptance_index = next(i for i, row in enumerate(acceptance_sources) if row["source"] == "goal_acceptance")
-    assert acceptance_sources[acceptance_index]["content"]["goal_acceptance_contract"] == expected_acceptance
-    assert observed["task_context"]["agent_todo_summary"]["goal_acceptance_contract_ref"] == (
-        f"$.interaction_contract.agent_channel.work_context.sources[{acceptance_index}].content.goal_acceptance_contract")
     saved = list(runtime.rglob("decisions/*.json"))
     assert len(saved) == 1
     saved_bytes = saved[0].read_bytes()
     original_source = json.loads(saved_bytes)
+    acceptance_sources = original_source["interaction_contract"]["agent_channel"]["work_context"]["sources"]
+    acceptance_index = next(i for i, row in enumerate(acceptance_sources) if row["source"] == "goal_acceptance")
+    assert acceptance_sources[acceptance_index]["content"]["goal_acceptance_contract"] == expected_acceptance
+    assert original_source["agent_todo_summary"]["goal_acceptance_contract_ref"] == (
+        f"$.interaction_contract.agent_channel.work_context.sources[{acceptance_index}].content.goal_acceptance_contract")
+    if observed.get("detail_ref", {}).get("offloaded_pointers"):
+        assert "/interaction_contract/agent_channel/work_context/sources" in observed["detail_ref"]["offloaded_pointers"]
+        assert "/agent_todo_summary" in observed["detail_ref"]["offloaded_pointers"]
     assert_host_task_context(observed, original_source)
     journal = json.loads((saved[0].parent.parent / saved[0].name).read_text())
     # Native journal persistence must preserve the captured source's number
