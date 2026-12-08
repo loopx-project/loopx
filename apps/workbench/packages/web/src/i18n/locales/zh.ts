@@ -3227,6 +3227,8 @@ export const zh = {
   'loopx.reportSchedule.preview': "预览更改",
   'loopx.reportSchedule.reload': "重新读取",
   'loopx.reportSchedule.day': (day: number) => ['周一', '周二', '周三', '周四', '周五', '周六', '周日'][day] ?? '',
+  'loopx.reports.downloadMarkdown': '下载 Markdown',
+  'loopx.reports.downloadFailed': '下载未能开始，请重试。',
   'loopx.reports.title': '战报审阅',
   'loopx.reports.refresh': '刷新',
   'loopx.reports.loading': '正在读取战报审阅队列…',

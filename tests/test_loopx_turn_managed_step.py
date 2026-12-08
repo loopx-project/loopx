@@ -651,8 +651,9 @@ def test_native_cli_retry_after_invalid_final_result(tmp_path, monkeypatch, prov
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 @pytest.mark.parametrize("lost_spend_response", [False, True])
+@pytest.mark.parametrize("meter_failed_attempt", [False, True])
 def test_native_cli_retry_and_saved_result_keep_one_original_settlement(
-    tmp_path, monkeypatch, provider, lost_spend_response,
+    tmp_path, monkeypatch, provider, lost_spend_response, meter_failed_attempt,
 ):
     """Real CLI, authority and journal with a deterministic native subprocess.
 
@@ -686,6 +687,12 @@ def test_native_cli_retry_and_saved_result_keep_one_original_settlement(
     monkeypatch.setenv("FAKE_CODEX_LOG", str(invocations))
     monkeypatch.setenv("FAKE_CODEX_FAIL", "1")
     monkeypatch.setenv("FAKE_CODEX_FAILURE_CATEGORY", "capacity-event")
+    first_usage = {"input_tokens": 91, "output_tokens": 7, "cache_tokens": 44}
+    if meter_failed_attempt:
+        monkeypatch.setenv("FAKE_CODEX_TURN_EVENTS", json.dumps([{
+            "type": "turn.completed",
+            "usage": {"input_tokens": 91, "output_tokens": 7, "cached_input_tokens": 44},
+        }]))
     prefix = ["--registry", str(registry), "--runtime-root", str(runtime), "--format", "json"]
     run = [*prefix, "turn", "run-once", "--goal-id", "loopx-turn-fixture", "--agent-id", "codex-fixture",
         "--host", "codex-cli", "--codex-bin", str(executable), "--project", str(project),
@@ -709,9 +716,17 @@ def test_native_cli_retry_and_saved_result_keep_one_original_settlement(
     linked_code, linked_inspection = _invoke_turn([*linked, *inspect])
     assert direct_code == linked_code == 0 and direct_inspection == linked_inspection
     assert linked_inspection["journal_status"] == "failed"
-    assert linked_inspection["host_attempt_usage"] == {
-        "recorded_attempts": 1, "unobserved_attempts": 1, "measurements": [],
-    }
+    failed_usage = linked_inspection["host_attempt_usage"]
+    assert failed_usage["recorded_attempts"] == 1
+    assert failed_usage["unobserved_attempts"] == int(not meter_failed_attempt)
+    observed = failed_usage["measurements"]
+    if meter_failed_attempt:
+        measurement, = observed
+        assert measurement["attempt"] == 1
+        assert {key: measurement["usage"][key] for key in first_usage} == first_usage
+    else:
+        assert not observed
+    assert failed["effects"]["quota_spent"] is False
 
     managed = [*linked, "turn", "managed-step", "--goal-id", "loopx-turn-fixture",
         "--agent-id", "codex-fixture", "--host", "codex-cli", "--turn-key", turn_key]
@@ -764,7 +779,7 @@ def test_native_cli_retry_and_saved_result_keep_one_original_settlement(
     assert "resume" in json.loads(invocations.read_text().splitlines()[-1])
     code, inspection = _invoke_turn([*linked, *inspect])
     assert code == 0 and inspection["host_attempt_usage"] == {
-        "recorded_attempts": 2, "unobserved_attempts": 2, "measurements": [],
+        "recorded_attempts": 2, "unobserved_attempts": 2 - len(observed), "measurements": observed,
     }
     assert [receipt["step_kind"] for receipt in saved["settlement_result"]["receipts"]] == [
         "validation", "durable_writeback", "quota_spend"]
@@ -812,6 +827,8 @@ def test_native_cli_retry_and_saved_result_keep_one_original_settlement(
     assert code == 0 and replay["replayed"] is True, replay
     assert replay["effects"]["host_invoked"] is False
     assert replay["effects"]["state_written"] is False and replay["effects"]["quota_spent"] is False
+    code, replay_inspection = _invoke_turn([*linked, *inspect])
+    assert code == 0 and replay_inspection["host_attempt_usage"] == inspection["host_attempt_usage"]
     assert len(invocations.read_text().splitlines()) == 2
     assert sum(event["event_kind"] == "quota_spend" for event in load_rollout_events(events_path)) == 1
 

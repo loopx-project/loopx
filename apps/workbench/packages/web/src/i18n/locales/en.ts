@@ -3229,6 +3229,8 @@ export const en: Messages = {
   'loopx.reportSchedule.preview': "Preview changes",
   'loopx.reportSchedule.reload': "Reload",
   'loopx.reportSchedule.day': (day: number) => ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'][day] ?? '',
+  'loopx.reports.downloadMarkdown': 'Download Markdown',
+  'loopx.reports.downloadFailed': 'The download could not start. Please retry.',
   'loopx.reports.title': 'Report reviews',
   'loopx.reports.refresh': 'Refresh',
   'loopx.reports.loading': 'Loading report review queue…',

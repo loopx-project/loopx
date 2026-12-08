@@ -3225,6 +3225,8 @@ export const ja: Messages = {
   'loopx.reportSchedule.preview': "変更をプレビュー",
   'loopx.reportSchedule.reload': "再読み込み",
   'loopx.reportSchedule.day': (day: number) => ['月', '火', '水', '木', '金', '土', '日'][day] ?? '',
+  'loopx.reports.downloadMarkdown': 'Markdown をダウンロード',
+  'loopx.reports.downloadFailed': 'ダウンロードを開始できませんでした。再試行してください。',
   'loopx.reports.title': 'レポートレビュー',
   'loopx.reports.refresh': '更新',
   'loopx.reports.loading': 'レポートレビュー一覧を読み込み中…',

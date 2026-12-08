@@ -312,6 +312,8 @@ copy_apps() {
   # Never copy development dependencies or build outputs from a working checkout.
   # Exclude them before copying so staging does not pay to copy and delete them.
   "${LOOPX_PYTHON:-python3}" - "$src" "$dst" <<'PY'
+from concurrent.futures import ThreadPoolExecutor
+import os
 from pathlib import Path
 import shutil
 import sys
@@ -328,7 +330,29 @@ def ignore(directory, names):
         if name in ignored and ((root / name).is_dir() or (root / name).is_symlink())
     ]
 
-shutil.copytree(sys.argv[1], sys.argv[2], symlinks=True, ignore=ignore)
+source, destination = map(Path, sys.argv[1:3])
+if sys.platform != "darwin":
+    shutil.copytree(source, destination, symlinks=True, ignore=ignore)
+    raise SystemExit(0)
+
+def copy_app(entry):
+    target = destination / entry.name
+    if entry.is_symlink():
+        target.symlink_to(os.readlink(entry))
+        shutil.copystat(entry, target, follow_symlinks=False)
+    elif entry.is_dir():
+        shutil.copytree(entry, target, symlinks=True, ignore=ignore)
+    else:
+        shutil.copy2(entry, target)
+
+# Top-level entries have independent destinations in this private release.
+entries = sorted(source.iterdir())
+ignored = set(ignore(source, [entry.name for entry in entries]))
+destination.mkdir(parents=True)
+with ThreadPoolExecutor(max_workers=4) as workers:
+    for _ in workers.map(copy_app, (entry for entry in entries if entry.name not in ignored)):
+        pass
+shutil.copystat(source, destination)
 PY
 }
 
