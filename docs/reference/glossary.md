@@ -265,7 +265,7 @@ Operation accepted by the shipped native lease lifecycle request decoder; acquis
 Continuation declared by a completing Todo.
 
 - Tier / 层级: `cross_runtime`; status / 状态: `canonical`.
-- python: [`TodoCompletionContinuation`](../../loopx/control_plane/todos/completion_state.py).
+- python: [`TodoCompletionContinuation`](../../loopx/control_plane/todos/contract.py).
 - typescript: [`TODO_COMPLETION_CONTINUATIONS`](../../loopx/control_plane/todos/completion_state.ts).
 - Values / 值: `active_goal`, `successor`, `no_followup`.
 
@@ -274,7 +274,7 @@ Continuation declared by a completing Todo.
 Recovery path when a Todo completion cannot continue.
 
 - Tier / 层级: `cross_runtime`; status / 状态: `canonical`.
-- python: [`TodoCompletionRecovery`](../../loopx/control_plane/todos/completion_state.py).
+- python: [`TodoCompletionRecovery`](../../loopx/control_plane/todos/contract.py).
 - typescript: [`TODO_COMPLETION_RECOVERIES`](../../loopx/control_plane/todos/completion_state.ts).
 - Values / 值: `same_turn_terminal_closeout`, `lifecycle_reentry_terminal_closeout`.
 

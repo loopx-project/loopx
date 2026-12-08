@@ -18,8 +18,8 @@ from loopx.control_plane.effect_runtime import (
     EffectRuntimeRejected,
     effect_runtime_result,
 )
-from loopx.control_plane.goals import shared_goal_alignment
-from loopx.control_plane.goals.shared_goal_alignment import (
+from loopx.control_plane.goals import shared_goal_work_source as shared_goal_alignment
+from loopx.control_plane.goals.shared_goal_work_source import (
     project_shared_goal_alignment,
 )
 from loopx.control_plane.todos.active_state_todo_parser import (

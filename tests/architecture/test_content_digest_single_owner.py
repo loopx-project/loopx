@@ -1670,7 +1670,7 @@ def test_governed_transition_receipt_checks_the_intent_basis_field_only() -> Non
 
 
 def test_shadow_outbox_cursor_keeps_its_envelope_and_its_absent_option() -> None:
-    from loopx.control_plane.coordination.local_authority_shadow_outbox import (
+    from loopx.control_plane.coordination.local_authority_shadow_history import (
         DRAIN_CURSOR_SCHEMA,
         OutboxError,
         decode_cursor,

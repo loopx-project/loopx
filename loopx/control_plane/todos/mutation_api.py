@@ -22,7 +22,7 @@ from . import completion_validation as completion_validation_module
 from .completion_validation_projection import completion_validation_declaration
 from . import monitor_metadata as todo_monitor_metadata
 from .text import plan_todo_priority
-from .authoring_scope import plan_todo_creation_scope
+from .contract import plan_todo_creation_scope
 from ..coordination.local_authority import claim_canonical_todo_if_promoted
 from .provider_update import update_canonical_todo_if_promoted
 from .update_intent import build_canonical_update_intent

@@ -36,7 +36,7 @@ from loopx.control_plane.goals.goal_amendment_proposal import (
     admit_goal_amendment_proposal,
     read_goal_amendment_proposal_journal,
 )
-from loopx.control_plane.goals.shared_goal_alignment import (
+from loopx.control_plane.goals.shared_goal_work_source import (
     project_shared_goal_alignment,
 )
 from loopx.control_plane.runtime.time import chronology_key

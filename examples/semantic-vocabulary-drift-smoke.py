@@ -249,7 +249,7 @@ RETURN_PATH_ANCHOR = {
     "turn_result_kind": {"loopx/control_plane/turn_driver/executor.py::_task_validation_receipt": ["recovery_kind"]},
 }
 TWIN_ROOT_ANCHOR = "loopx/control_plane"
-TWIN_BUDGET_ANCHOR = 45
+TWIN_BUDGET_ANCHOR = 39
 BUDGET_ANCHOR = {
     "same_runtime_forks": 1,
     "same_runtime_fork_definitions": 3,

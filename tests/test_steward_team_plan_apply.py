@@ -372,7 +372,7 @@ def test_the_receipt_records_the_intent_basis_it_was_applied_against(
 ) -> None:
     """A work-graph edit is traceable to the canonical basis it advanced."""
 
-    from loopx.control_plane.goals.shared_goal_alignment import (
+    from loopx.control_plane.goals.shared_goal_work_source import (
         project_shared_goal_alignment,
     )
 

@@ -448,7 +448,7 @@ def steward_team_plan_source_basis(
     if not agent_id:
         return None
     try:
-        from ...control_plane.goals.shared_goal_alignment import (
+        from ...control_plane.goals.shared_goal_work_source import (
             project_shared_goal_alignment,
         )
 

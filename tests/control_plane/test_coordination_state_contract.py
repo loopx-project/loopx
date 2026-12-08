@@ -34,7 +34,7 @@ from loopx.control_plane.coordination.coordination_state_contract_generated impo
 )
 from loopx.control_plane.turn_driver import delivery_continuity
 from loopx.control_plane.coordination.coordination_state_contract_generated import LOCAL_AUTHORITY_SHADOW_EVIDENCE_SCHEMA as BRIDGE_SHADOW_EVIDENCE_SCHEMA, LOCAL_AUTHORITY_SHADOW_REQUEST_SCHEMA as BRIDGE_SHADOW_REQUEST_SCHEMA
-from loopx.control_plane.coordination.local_authority_shadow_outbox import (
+from loopx.control_plane.coordination.local_authority_shadow_history import (
     OUTBOX_ENTRY_SCHEMA,
 )
 from loopx.control_plane.coordination.runtime_shadow import (

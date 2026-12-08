@@ -12,7 +12,7 @@ import argparse
 from collections.abc import Callable
 from pathlib import Path
 
-from ..control_plane.goals.shared_goal_alignment import (
+from ..control_plane.goals.shared_goal_work_source import (
     project_shared_goal_alignment,
 )
 from ..control_plane.coordination.local_authority import CanonicalAuthorityRequired

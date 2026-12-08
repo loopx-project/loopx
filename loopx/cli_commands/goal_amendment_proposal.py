@@ -32,7 +32,7 @@ from ..control_plane.goals.goal_amendment_proposal import (
     admit_goal_amendment_proposal,
     read_goal_amendment_proposal_journal,
 )
-from ..control_plane.goals.shared_goal_alignment import (
+from ..control_plane.goals.shared_goal_work_source import (
     _registered_goal,
 )
 from ..history import load_registry

@@ -55,12 +55,6 @@ from .control_plane.work_items.delivery_outcome import (
 )
 from .control_plane.work_items.progress_observation import normalize_progress_observation
 from .control_plane.work_items.recommendation_source_io import (
-    load_recommendation_source_goal,
-    recommendation_source_context,
-    recommendation_source_guard,
-)
-from .control_plane.work_items.replan_context_codec import mark_todo_stride_meta_goal_source
-from .control_plane.work_items.refresh_recommendation import (
     DEFAULT_REFRESH_ACTION as DEFAULT_REFRESH_ACTION,
     RECOMMENDED_ACTION_SOURCE_ACTIVE_NEXT_ACTION as RECOMMENDED_ACTION_SOURCE_ACTIVE_NEXT_ACTION,
     RECOMMENDED_ACTION_SOURCE_AGENT_LANE_SELECTED_TODO as RECOMMENDED_ACTION_SOURCE_AGENT_LANE_SELECTED_TODO,
@@ -71,9 +65,13 @@ from .control_plane.work_items.refresh_recommendation import (
     RefreshPlanningSource,
     derive_recommended_action as derive_recommended_action,
     derive_recommended_action_with_source as derive_recommended_action_with_source,
+    load_recommendation_source_goal,
     load_refresh_planning_source as load_refresh_planning_source,
+    recommendation_source_context,
+    recommendation_source_guard,
     resolve_refresh_recommendation,
 )
+from .control_plane.work_items.replan_context_codec import mark_todo_stride_meta_goal_source
 from .control_plane.work_items.repair_delta import (
     REPAIR_DELTA_CONTRACT_SCHEMA_VERSION as REPAIR_DELTA_CONTRACT_SCHEMA_VERSION,
     REPAIR_DELTA_KIND_CHOICES as REPAIR_DELTA_KIND_CHOICES,

@@ -9,7 +9,7 @@ from canonical_authority_fixture import initialize_canonical_authority
 from test_goal_amendment_proposal import _write_fixture, _proposal, _admit, GOAL_ID
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
 from loopx.control_plane.coordination.local_authority import LocalCoordinationAuthorityUnavailable
-from loopx.control_plane.goals.shared_goal_alignment import project_shared_goal_alignment
+from loopx.control_plane.goals.shared_goal_work_source import project_shared_goal_alignment
 from loopx.control_plane.goals import shared_goal_work_source
 from loopx.control_plane.testing.canary_harness import run_json_cli_result
 

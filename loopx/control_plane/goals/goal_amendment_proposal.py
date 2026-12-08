@@ -82,11 +82,11 @@ from .goal_frontier import (
     autonomous_replan_scope_decision,
 )
 from ..content_digest import ENVELOPED_SHA256_PATTERN
-from .shared_goal_work_source import read_shared_goal_work_source
-from .shared_goal_alignment import (
+from .shared_goal_work_source import (
     DEFAULT_REGISTRY_RELATIVE_PATH,
-    _registered_goal,
     _project_shared_goal_alignment,
+    _registered_goal,
+    read_shared_goal_work_source,
 )
 
 GOAL_AMENDMENT_PROPOSAL_EFFECT_METHOD = "goal.amendment_proposal.admit"
