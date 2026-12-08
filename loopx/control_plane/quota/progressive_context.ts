@@ -14,7 +14,7 @@ import {GOAL_OUTCOMES_SCHEMA, isGoalOutcomeIdentifier} from "../goals/outcome_re
 import {FULL_OUTCOME_READ_GUIDANCE, PROGRESSIVE_OUTCOME_READ_GUIDANCE, hasUnboundActionSelection, selectedWorkTodoId}
   from "../work_items/interaction_contract.ts";
 import {quotaSummaryReferences, contextSourceIdentity, contextProjectionChanges,
-  type ProjectionSourceValues} from "./diagnostic_projection.ts";
+  TODO_CONTEXT_REFERENCE_INSTRUCTION, type ProjectionSourceValues} from "./diagnostic_projection.ts";
 import {encodeContextDelivery, fileNavigationPaths, supportingIndexSource,
   SUPPORTING_INDEX_HEADER_FIELDS} from "./context_delivery.ts";
 import {capturedContextSelection} from "./context_selection.ts";
@@ -934,10 +934,7 @@ export function progressiveContextPlan(request: JsonObject,
     if (scope.marker_path) instructions.push({path: scope.marker_path, value: pointer(scope.path)});
   }
   if (!deferred.length && !references.length) return unchanged;
-  if (references.length) instructions.push({path: ["context_reference_instruction"], value:
-    "A Todo row with context_ref is exactly the complete row at that JSON pointer in THIS required view. "
-    + "Use that row for every referenced lane; all constraints, evidence, ownership and order still apply. "
-    + "No detail read or older baseline is needed. Missing target content requires recovery of this same capture before dependent work."});
+  if (references.length) instructions.push({path: ["context_reference_instruction"], value: TODO_CONTEXT_REFERENCE_INSTRUCTION});
   return {deferred, instructions, ...(references.length ? {references} : {})};
 }
 

@@ -496,6 +496,9 @@ def ingest_routed_lark_event_inbox(
     config_path: str | Path,
     events: Sequence[object],
     execute: bool = False,
+    recover_history_parent: bool = False,
+    verified_create_times: Mapping[str, str] | None = None,
+    verified_identities: Mapping[str, Mapping[str, str]] | None = None,
 ) -> dict[str, Any]:
     """Backfill collector events by configured chat without cross-route fallback."""
 
@@ -506,6 +509,9 @@ def ingest_routed_lark_event_inbox(
             config_path=config_path,
             events=events,
             execute=execute,
+            recover_history_parent=recover_history_parent,
+            verified_create_times=verified_create_times,
+            verified_identities=verified_identities,
         )
     _, routes = _collector_routes(project=project, config_path=config_path)
     by_chat = {str(route["chat_id"]): route for route in routes}
@@ -530,9 +536,19 @@ def ingest_routed_lark_event_inbox(
             config_path=route_config,
             events=values,
             execute=execute,
+            recover_history_parent=recover_history_parent,
+            verified_create_times=verified_create_times,
+            verified_identities=verified_identities,
         )
         for route_config, values in grouped.items()
     ]
+    verified_times_out: dict[str, str] = {}
+    verified_identities_out: dict[str, dict[str, str]] = {}
+    if recover_history_parent:
+        for receipt in receipts:
+            verified_times_out.update(receipt.get("verified_create_times") or {})
+            for mid, fields in (receipt.get("verified_identities") or {}).items():
+                verified_identities_out.setdefault(mid, {}).update(fields)
     return {
         "ok": True,
         "schema_version": "lark_event_inbox_ingest_v1",
@@ -548,6 +564,14 @@ def ingest_routed_lark_event_inbox(
         ),
         "write_performed": any(
             receipt.get("write_performed") is True for receipt in receipts
+        ),
+        **(
+            {
+                "verified_create_times": verified_times_out,
+                "verified_identities": verified_identities_out,
+            }
+            if recover_history_parent
+            else {}
         ),
         "route_count": len(grouped),
         "local_private_content_returned": False,

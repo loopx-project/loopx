@@ -49,7 +49,8 @@ import {
 } from "./context_strategy_decision.ts";
 import {
   contextProjectionChanges, contextSourceIdentity, omitEmptyTaskTodoLanes, projectQuotaDiagnostics,
-  referenceQuotaSummaryLanes, resolveQuotaSummaryLanes,
+  quotaSummaryReferences, referenceQuotaSummaryLanes, resolveQuotaSummaryLanes,
+  TODO_CONTEXT_REFERENCE_INSTRUCTION,
 } from "./diagnostic_projection.ts";
 import { completeCliSettlementChannel } from "./settlement_plan.ts";
 import { compactRoutineSettlementPlan, scopeTurnGoalAcceptance } from "./turn_envelope_scoping.ts";
@@ -920,7 +921,7 @@ function usesStandardOwnerBlockerGuidance(decision: JsonObject): boolean {
     writeHint.rule === STANDARD_TODO_WRITE_HINT_RULE;
 }
 
-function hostModelContextChanges(decision: JsonObject, canReadOriginal: boolean): JsonObject {
+function hostModelContextChanges(decision: JsonObject, canReadOriginal: boolean, numberTokens?: unknown): JsonObject {
   const context = {...decision};
   // Maintenance warnings are actionable in the operator's quota/status view.
   for (const field of ["schema_version", "contract_binding", "projection_envelope",
@@ -986,10 +987,20 @@ function hostModelContextChanges(decision: JsonObject, canReadOriginal: boolean)
     context.replan_action_packet = {...packet, writeback_contract: replanAuthoringContract(decision)};
   delete interaction.cli_channel;
   context.interaction_contract = interaction;
-  // The work is already selected. Keep every candidate and unknown fact,
-  // while omitting the empty diagnostic lanes of known Todo summaries.
   const ordinary = decision.effective_action === EffectiveAction.NORMAL_RUN && decision.normal_delivery_allowed === true;
-  return contextProjectionChanges(decision, ordinary ? omitEmptyTaskTodoLanes(context) : context);
+  const view = ordinary ? omitEmptyTaskTodoLanes(context) : context;
+  const projection = contextProjectionChanges(decision, view);
+  if (!ordinary || Object.hasOwn(view, "context_reference_instruction")) return projection;
+  // Use the same in-view references as the attached reader. The complete
+  // checked source and the original literal row retain all work facts.
+  const guidance = {context_reference_instruction: TODO_CONTEXT_REFERENCE_INSTRUCTION};
+  const rows = quotaSummaryReferences(view, Buffer.byteLength(JSON.stringify(guidance), "utf8"),
+    contextSourceIdentity(decision, numberTokens));
+  if (rows.length) projection.changes.push(
+    ...rows.map(({path, value}) => ({path, value})),
+    {path: ["context_reference_instruction"], value: TODO_CONTEXT_REFERENCE_INSTRUCTION},
+  );
+  return projection;
 }
 
 /** A current private plan stores its one admitted source and transport header.
@@ -1934,7 +1945,8 @@ export function evaluateTurnEnvelope(value: unknown): JsonObject {
       owner_blocker_guidance: usesStandardOwnerBlockerGuidance(decision),
       ...(request.include_model_context === true
         ? {model_context_schema_version: "loopx_turn_model_context_v0",
-          model_context_changes: hostModelContextChanges(decision, request.original_context_readable === true && legacy === null)} : {}),
+          model_context_changes: hostModelContextChanges(decision, request.original_context_readable === true && legacy === null,
+            request.source_number_tokens)} : {}),
       ...(operation === "host_dispatch_context" ? {work_identity: completeWorkIdentity(decision),
         ...(request.include_session_lineage === true ? {session_lineage: completeSessionLineage(decision)} : {})} : {})};
   }
