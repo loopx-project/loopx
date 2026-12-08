@@ -85,6 +85,26 @@ export interface TurnRecoveryAudit {
   };
 }
 
+interface CodexRoleConfiguration {
+  host: "codex-cli";
+  execution_mode: "isolated-headless";
+  iteration_context: "fresh" | "resume";
+  operator_input: boolean;
+}
+
+export function resolveCodexRoleConfiguration(
+  predecessor: unknown, requested: unknown, operatorInput: unknown,
+): CodexRoleConfiguration {
+  const iteration_context = predecessor == null ? "fresh" : "resume";
+  if (requested != null && requested !== iteration_context) {
+    throw new EffectRuntimeRequestError(`Codex role preview requires ${iteration_context} context`);
+  }
+  return {
+    host: "codex-cli", execution_mode: "isolated-headless", iteration_context,
+    operator_input: operatorInput === true,
+  };
+}
+
 export interface TurnJournalInspection {
   ok: true;
   schema_version: typeof TURN_JOURNAL_INSPECTION_SCHEMA_VERSION;
@@ -102,6 +122,7 @@ export interface TurnJournalInspection {
   recovery_decision: TurnRecoveryDecision;
   last_recovery: TurnRecoveryAudit | null;
   recorded_effects: RecordedTurnEffects;
+  codex_role_configuration?: CodexRoleConfiguration;
   effects: [];
 }
 
@@ -251,7 +272,7 @@ function typedSettlementIdentityState(
   });
   let bindingMatches = selectedTodoId !== null && parsed.value.binding_kind === "todo"
     && parsed.value.todo_id === selectedTodoId && parsed.value.binding_id === selectedTodoId;
-  if (selectedTodoId === null && ["autonomous_replan", "request"].includes(parsed.value.binding_kind)) {
+  if (selectedTodoId === null && ["autonomous_replan", "request", "work_lane"].includes(parsed.value.binding_kind)) {
     try {
       bindingMatches = (scopedIdentity === undefined
         ? turnEnvelopeScopedSettlementIdentity(envelope, expectedTurnInstance) : scopedIdentity)?.effect_id
@@ -604,15 +625,16 @@ function validCodexNativeCalls(value: unknown, sessions: JsonObject): boolean {
   if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
   const calls = asObject(value);
   const controller = asObject(calls.controller), worker = asObject(calls.worker);
-  const validOrder = !Object.hasOwn(calls, "worker") ? controller.sequence === 1
-    : typeof worker.sequence === "number" && (
-      (controller.sequence === worker.sequence && controller.returned === true)
-      || (controller.sequence === worker.sequence + 1 && worker.returned === true)
-    );
+  const correcting = controller.receipt_correction === true;
+  const validOrder = !Object.hasOwn(calls, "worker") ? !correcting && controller.sequence === 1
+    : typeof worker.sequence === "number" && (correcting
+      ? controller.sequence === worker.sequence + 2 && worker.returned === true
+      : (controller.sequence === worker.sequence && controller.returned === true)
+        || (controller.sequence === worker.sequence + 1 && worker.returned === true));
   return validOrder && Object.entries(calls).every(([role, raw]) => {
     const call = asObject(raw);
     return (role === "controller" || role === "worker")
-      && Object.keys(call).length === 3
+      && Object.keys(call).length === (role === "controller" && correcting ? 4 : 3)
       && typeof call.sequence === "number" && Number.isSafeInteger(call.sequence) && call.sequence > 0
       && typeof call.input_sha256 === "string" && BARE_SHA256_PATTERN.test(call.input_sha256)
       && typeof call.returned === "boolean" && (!call.returned || Object.hasOwn(sessions, role));
@@ -887,5 +909,12 @@ export function projectTurnJournalInspection(
 export function interpretTurnJournal(
   request: TurnJournalInspectionRequest,
 ): TurnJournalInspection {
-  return projectTurnJournalInspection(interpretTurnJournalEffect(request));
+  const result = projectTurnJournalInspection(interpretTurnJournalEffect(request));
+  const host = asObject(asObject(request.journal.plan).host);
+  if (result.journal_consistent && Object.hasOwn(host, "codex_role_preview")) {
+    result.codex_role_configuration = resolveCodexRoleConfiguration(
+      host.codex_role_predecessor, null, host.codex_role_operator_input,
+    );
+  }
+  return result;
 }

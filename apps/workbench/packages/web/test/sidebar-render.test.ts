@@ -17,7 +17,7 @@ registerHooks({ load(url, context, next) {
 } });
 const { Sidebar } = await import('../src/components/Sidebar.js');
 
-test('the sidebar keeps mutually exclusive segment tabs, active-only 10px ∞ Loop marks, single-line dot rows, and a single brand Mobius emblem', () => {
+test('the sidebar keeps mutually exclusive segment tabs, active-only 10px ∞ Loop marks, single-line dot rows, and a single brand orbital infinity emblem', () => {
   const storage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
   Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: { getItem(key: string) { return key.endsWith('.kindFilter') ? 'all' : key.endsWith('.loopx') || key.endsWith('.activity') ? '1' : null; } } });
   try {
@@ -42,8 +42,8 @@ test('the sidebar keeps mutually exclusive segment tabs, active-only 10px ∞ Lo
     assert.match(html, /data-testid="sidebar-seg-chat"[^>]*aria-pressed="true"/);
     assert.match(html, /data-testid="sidebar-seg-loop"[^>]*aria-pressed="false"/);
     assert.doesNotMatch(html, /sidebar-filter-all|sidebar-filter-loop|sidebar-filter-steward/, 'workspace strip does not inline Loop or Steward chips');
-    assert.equal((html.match(/data-testid="loop-cycle-icon"/g) ?? []).length, 1, 'Sidebar renders Mobius icon only once in the top-left brand');
-    assert.match(html, /brand-mobius[\s\S]*data-loop-cycle-state="idle"/);
+    assert.equal((html.match(/data-testid="loop-cycle-icon"/g) ?? []).length, 1, 'Sidebar renders orbital infinity icon only once in the top-left brand');
+    assert.match(html, /brand-orbital[\s\S]*data-loop-cycle-state="idle"/);
     assert.match(html, /class="thread-row-dot is-idle"[^>]*><\/span><span class="thread-title">Plain conversation/, 'ordinary row keeps its 6px dot');
 
     Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: { getItem(key: string) { return key.endsWith('.kindFilter') ? 'main' : key.endsWith('.activity') ? '1' : null; } } });
@@ -72,7 +72,7 @@ test('the sidebar keeps mutually exclusive segment tabs, active-only 10px ∞ Lo
       needsYouGoals: new Set<string>(), onSelect() {}, onNew() {}, onNewIn() {}, onThreadMenu() {}, onSectionMenu() {}, onNewSection() {}, onOpenSettings() {},
     }));
     assert.equal((runningHtml.match(/data-testid="loop-cycle-icon"/g) ?? []).length, 1);
-    assert.match(runningHtml, /brand-mobius[\s\S]*data-loop-cycle-state="running"/);
+    assert.match(runningHtml, /brand-orbital[\s\S]*data-loop-cycle-state="running"/);
     assert.match(runningHtml, /class="thread-row-loop is-running"[^>]*><svg width="10" height="10"/);
 
     const parent = thread('Parent thread');
@@ -91,7 +91,7 @@ test('the sidebar keeps mutually exclusive segment tabs, active-only 10px ∞ Lo
     assert.match(branchHtml, /Team member/, 'collaboration team members remain reachable in the sidebar');
     assert.match(branchHtml, /handover-member-badge/, 'sub-conversation rows render tri-badge tiles');
     assert.match(branchHtml, /fork-add-row/, 'onForkSubchat action remains reachable when fork sub-rows expand');
-    assert.equal((branchHtml.match(/data-testid="loop-cycle-icon"/g) ?? []).length, 1, 'sub-rows keep Mobius brand icon unique');
+    assert.equal((branchHtml.match(/data-testid="loop-cycle-icon"/g) ?? []).length, 1, 'sub-rows keep orbital infinity brand icon unique');
   } finally { if (storage) Object.defineProperty(globalThis, 'localStorage', storage); else Reflect.deleteProperty(globalThis, 'localStorage'); }
 });
 
@@ -703,6 +703,38 @@ test('Sidebar migrates legacy kindFilter=all, consumes draftNav once, searches a
       renderer.update(createElement(Sidebar, { ...baseProps, threads: [chatThread], selectedId: null, compact: true }));
     });
     assert.equal(renderer.root.findByProps({ className: 'group-empty top' }).children.join(''), t('sidebar.emptyLoopPhone'));
+
+    // A Core-managed employee can have original history before a Workbench thread exists.
+    const opened: string[] = [];
+    const coreDirectory = {
+      goals: [{ goalId: 'g-managed', title: 'Release checks', activationState: 'active', registeredAgents: ['release-reviewer'] }],
+      pending: false, failure: null, retry() {}, open(id: string) { opened.push(id); },
+    };
+    await act(async () => { renderer.update(createElement(Sidebar, { ...baseProps, selectedId: null, threads: [], coreDirectory })); });
+    const employee = renderer.root.findByProps({ 'data-core-goal': 'g-managed' });
+    assert.equal(employee.findByType('small').children.join(''), 'g-managed');
+    assert.equal(renderer.root.findAllByProps({ className: 'group-empty top' }).length, 0);
+    await act(async () => { employee.props.onClick(); });
+    assert.deepEqual(opened, ['g-managed']);
+    await act(async () => { renderer.root.findByProps({ 'data-testid': 'sidebar-seg-chat' }).props.onClick(); });
+    await act(async () => { renderer.update(createElement(Sidebar, {
+      ...baseProps, selectedId: null, threads: [], coreDirectory: { ...coreDirectory, selectedGoalId: 'g-managed' },
+    })); });
+    assert.equal(renderer.root.findByProps({ 'data-testid': 'sidebar-seg-loop' }).props['aria-pressed'], true);
+    assert.equal(renderer.root.findByProps({ 'data-core-goal': 'g-managed' }).props['aria-current'], 'page');
+    const bound = { ...loopThread, loopxInfo: { ...loopThread.loopxInfo!, goalId: 'g-managed' } };
+    const external: ExternalSession[] = [{ agent: 'codex', sessionId: 'prior-run', title: 'Prior chat',
+      cwd: '/workspace/project', updatedAt: null, loopx: { goalId: 'g-managed', goalTitle: 'Release checks', basis: 'core', source: 'binding' } }];
+    await act(async () => { renderer.update(createElement(Sidebar, { ...baseProps, selectedId: null, threads: [], external, coreDirectory })); });
+    assert.equal(renderer.root.findAllByProps({ 'data-core-goal': 'g-managed' }).length, 1);
+    await act(async () => { renderer.update(createElement(Sidebar, { ...baseProps, selectedId: null, threads: [bound], coreDirectory })); });
+    // A thread for the same Goal has its own history and never substitutes for the employee reader.
+    assert.equal(renderer.root.findAllByProps({ 'data-core-goal': 'g-managed' }).length, 1);
+    await act(async () => { renderer.update(createElement(Sidebar, { ...baseProps, selectedId: null, threads: [], coreDirectory, hostId: 'other' })); });
+    assert.equal(renderer.root.findAllByProps({ 'data-core-goal': 'g-managed' }).length, 0);
+    await act(async () => { renderer.update(createElement(Sidebar, { ...baseProps, selectedId: null, threads: [], coreDirectory: { ...coreDirectory, goals: [], failure: 'Offline' } })); });
+    assert.equal(renderer.root.findAllByProps({ role: 'alert' }).length, 1);
+    assert.equal(renderer.root.findAllByProps({ className: 'group-empty top' }).length, 0);
 
     await act(async () => { renderer.unmount(); });
   } finally {

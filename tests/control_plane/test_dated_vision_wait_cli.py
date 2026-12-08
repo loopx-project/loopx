@@ -183,6 +183,114 @@ def test_mixed_replan_settles_after_return_removes_delegation(tmp_path, isolated
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_mixed_replan_settles_vision_after_linking_delegation_to_todo(tmp_path, isolated_effect, provider):
+    from loopx.control_plane.collaboration.peers import request
+
+    registry, runtime, state = fixture(tmp_path)
+    sender = "agent-reviewer"
+    configuration = json.loads(registry.read_text())
+    configuration["goals"][0]["coordination"]["registered_agents"].append(sender)
+    registry.write_text(json.dumps(configuration))
+    initialize_canonical_source_fixture(runtime, GOAL, state_path=state, provider=provider)
+    run_path = runtime / f"goals/{GOAL}/runs/vision.json"
+    initial_run = json.loads(run_path.read_text())
+    initial_run["agent_vision"]["todo_delta"] = []
+    run_path.write_text(json.dumps(initial_run))
+    (run_path.parent / "index.jsonl").write_text(
+        json.dumps({**initial_run, "json_path": str(run_path)}) + "\n"
+    )
+
+    def call(*argv, expected_code=0):
+        code, data = cli(registry, runtime, *argv)
+        assert code == expected_code, {key: data.get(key) for key in ("error_code", "error", "reason", "appended")}
+        return data
+
+    brief = {
+        "schema_version": "collaboration_brief_v0",
+        "purpose": "Create and link bounded follow-up work during a Vision review.",
+        "context": "A fresh delegation arrives while an open Vision gap requires review.",
+        "constraints": [], "inputs": [], "acceptance": ["Link the work and settle the Vision review."],
+        "return_requirement": "Return the verified outcome to the requester.",
+    }
+    incoming = request(runtime, registry, GOAL, sender, AGENT, "fixture-link-during-vision", brief)
+    assert incoming["ok"]
+    scope = ("--goal-id", GOAL, "--agent-id", AGENT)
+    subject = (*scope, "--request-id", incoming["request_id"])
+    guard = ("quota", "should-run", "--codex-app", "--context-delivery", "off", *scope, "--turn-instance-id")
+    turn = "mixed-vision-link-turn"
+    admitted = call(*guard, turn)
+    obligation = admitted["autonomous_replan_obligation"]
+    kinds = {trigger["kind"] for trigger in obligation["triggers"]}
+    assert {"vision_acceptance_gap", "unlinked_incoming_delegation"} <= kinds, kinds
+    identity = admitted["heartbeat_receipt"]["settlement_identity"]
+    assert identity["replan_obligation_id"] == obligation["obligation_id"]
+
+    call("manager-inbox", "read", *subject)
+    call("manager-inbox", "acknowledge", *subject, "--decision", "adopt", "--reason", "Track via linked Todo.")
+    operation = "create-mixed-vision-successor"
+    create = ("todo", "add", "--goal-id", GOAL, "--role", "agent", "--claimed-by", AGENT,
+              "--text", "Deliver the delegated slice", "--task-class", "advancement_task",
+              "--action-kind", "implement", "--target-key", "delegated-slice",
+              "--operation-id", operation, "--turn-instance-id", turn, "--replan-obligation-id")
+    read_operation = ("todo", "receipt", "--goal-id", GOAL, "--operation-id", operation)
+    wrong_binding = call(*create, "replan-0000000000000000", expected_code=1)
+    assert not wrong_binding.get("added")
+    assert call(*read_operation)["status"] == "missing"
+    todo = call(*create, identity["replan_obligation_id"])
+    assert todo["settlement_identity"] == identity
+    assert todo["replan_transition"]["outcome"] == "new_runnable_successor"
+    assert call(*read_operation)["status"] == "found"
+    call("manager-inbox", "link", *subject, "--related-todo-id", todo["todo_id"])
+    duplicate = call(*create, identity["replan_obligation_id"], expected_code=1)
+    assert not duplicate.get("added")
+
+    vision = tmp_path / "linked-vision.json"
+    stride = admitted["replan_action_packet"]["stride_control"]["minimal_example"]
+    vision.write_text(json.dumps({
+        "schema_version": "goal_vision_replan_contract_v0",
+        "state": "vision_patch_proposed",
+        "stride_decision": stride,
+        "vision_patch": {"acceptance_summary": "Linked the incoming delegation to runnable work while preserving Vision review."},
+        "path_delta": {"schema_version": "goal_path_delta_v0", "outcome": "replan",
+                       "prior_assumption": "The lane had no linked runnable advancement task.",
+                       "observed_reality": "The incoming delegation is now linked to a runnable Todo.",
+                       "retained": ["Original acceptance and release constraints."],
+                       "evidence_refs": ["evidence:linked-delegation-todo"]},
+    }))
+    writeback = ("refresh-state", *scope, "--turn-instance-id", turn,
+                 "--replan-obligation-id", identity["replan_obligation_id"],
+                 "--classification", "verified_mixed_replan_link", "--delivery-batch-scale", "single_surface",
+                 "--delivery-boundary", "semantic_closeout", "--delivery-outcome", "outcome_progress",
+                 "--agent-vision-json", str(vision), "--progress-result-class", "advanced",
+                 "--progress-evidence-id", "evidence:linked-delegation-todo",
+                 "--no-global-sync", "--suppress-external-sinks")
+    result = call(*writeback)
+    assert result["settlement_identity"] == identity
+    assert result["settlement_progress"]["state"] == "spend_required"
+    delta = result["autonomous_replan_ack"]["semantic_delta"]
+    assert "vision_acceptance_gap" in delta["trigger_kinds"]
+    assert delta["trigger_checkpoints"] == [
+        {"kind": "unlinked_incoming_delegation", "frontier_revision": incoming["request_id"] + ":1"},
+    ]
+
+    held = call(*guard, "successor-after-link")
+    assert held["effective_action"] == "unsettled_host_turn_recovery"
+    assert held.get("selected_todo") is None and not held["normal_delivery_allowed"]
+
+    spend = ("quota", "spend-slot", *scope, "--turn-instance-id", turn,
+             "--replan-obligation-id", identity["replan_obligation_id"], "--slots", "1",
+             "--source", "heartbeat", "--execute")
+    applied = call(*spend)
+    replayed = call(*spend)
+    assert applied["settlement_identity"] == identity == replayed["settlement_identity"]
+    assert applied["appended"] is True and replayed["appended"] is False and replayed["idempotent_replay"]
+
+    successor = call(*guard, "successor-after-link")
+    assert successor["effective_action"] == "normal_run"
+    assert successor["selected_todo"]["todo_id"] == todo["todo_id"]
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_delegation_only_review_settles_original_revision_after_link(tmp_path, isolated_effect, provider):
     from loopx.control_plane.collaboration.peers import request
 
@@ -936,7 +1044,7 @@ def test_blocked_replan_closes_without_debit_and_retains_scheduled_work(
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("recovery", ["composed_closeout", "invalidated_successor"])
+@pytest.mark.parametrize("recovery", ["composed_closeout", "invalidated_successor", "legacy_receipt"])
 def test_exact_delegation_review_authorizes_successor_and_uses_current_proof(
     tmp_path, isolated_effect, provider, recovery,
 ):
@@ -972,6 +1080,20 @@ def test_exact_delegation_review_authorizes_successor_and_uses_current_proof(
     identity = original_head["settlement_identity"]
     witness = incoming["request_id"] + ":1"
     assert original["autonomous_replan_obligation"]["triggers"][0]["frontier_revision"] == witness
+    # Pin what the current writer persists. Replay a synthetic pre-upgrade
+    # event through the same CLI and storage paths as a freshly admitted Turn.
+    log_path = runtime / "goals" / GOAL / "rollout-event-log.jsonl"
+    events = [json.loads(row) for row in log_path.read_text().splitlines()]
+    admissions = [event["details"] for event in events
+                  if event["event_kind"] == "quota_should_run" and event["run_id"] == turn]
+    assert len(admissions) == 1
+    details = admissions[0]
+    assert details["semantic_replan_review_trigger_checkpoints"] == f"unlinked_incoming_delegation:{witness}"
+    assert "semantic_replan_review_frontier_revision" not in details
+    if recovery == "legacy_receipt":
+        del details["semantic_replan_review_trigger_checkpoints"]
+        details["semantic_replan_review_frontier_revision"] = witness
+        log_path.write_text("".join(json.dumps(event) + "\n" for event in events))
     receipt = read_heartbeat_settlement(
         runtime, goal_id=GOAL, agent_id=AGENT, todo_id=None, turn_instance_id=turn,
         resolve_original_binding=True, registry_path=registry,
@@ -988,14 +1110,7 @@ def test_exact_delegation_review_authorizes_successor_and_uses_current_proof(
               "--replan-obligation-id", identity["replan_obligation_id"])
     refused = call(*create, "--turn-instance-id", "unadmitted-turn", expected_code=1)
     assert refused.get("todo_id") is None
-    if "frontier_revision" not in source:
-        # A pre-revision receipt remains readable and cannot create a
-        # delegation-bound Todo without the original source witness.
-        denied = call(*create, "--turn-instance-id", turn, expected_code=1)
-        assert denied.get("todo_id") is None
-        return
-
-    assert source["frontier_revision"] == witness
+    assert source["trigger_checkpoints"] == f"unlinked_incoming_delegation:{witness}"
     successor = call(*create, "--turn-instance-id", turn)
     assert successor["settlement_identity"] == identity
     assert successor["replan_transition"]["outcome"] == "new_runnable_successor"

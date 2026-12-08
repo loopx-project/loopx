@@ -13,6 +13,7 @@ from ..control_plane.effect_runtime import effect_runtime_request_scope
 from ..control_plane.quota.error_codes import (
     CloseoutQueryUnavailableError,
     HeartbeatReceiptIdentityConflictError,
+    QuotaActionSelectionConflictError,
     QuotaCommandValidationError,
 )
 from ..usage_goal import observe_quota_result as observe_quota_result  # noqa: PLC0414
@@ -200,6 +201,7 @@ def _dispatch_quota_turn_start_hooks(
     *,
     registry_path: Path,
     runtime_root_arg: str | None,
+    turn_instance_id: str | None,
 ) -> tuple[dict[str, object] | None, bool]:
     from .quota_should_run import dispatch_quota_turn_start_hooks
 
@@ -225,6 +227,7 @@ def _dispatch_quota_turn_start_hooks(
         registry_path=registry_path,
         runtime_root_arg=runtime_root_arg,
         lark_turn_start_hook_dispatcher=_dispatch_lark,
+        turn_instance_id=turn_instance_id,
     )
 
 
@@ -233,26 +236,36 @@ def _prepare_quota_command_execution(
     *,
     registry_path: Path,
     runtime_root_arg: str | None,
+    operator_inbox_urgency_projector: Callable[..., dict[str, object]] | None = None,
 ) -> tuple[
     dict[str, str] | None,
     dict[str, object] | None,
     QuotaCommandContext,
 ]:
     goal_ref = _quota_goal_ref(args, registry_path=registry_path)
-    turn_start_hook_dispatch, turn_start_mutated = _dispatch_quota_turn_start_hooks(
-        args,
-        registry_path=registry_path,
-        runtime_root_arg=runtime_root_arg,
-    )
+    turn_start_hook_dispatch: dict[str, object] | None = None
+
+    def observe_turn_start(turn_instance_id: str | None) -> bool:
+        nonlocal turn_start_hook_dispatch
+        turn_start_hook_dispatch, mutated = _dispatch_quota_turn_start_hooks(
+            args,
+            registry_path=registry_path,
+            runtime_root_arg=runtime_root_arg,
+            turn_instance_id=turn_instance_id,
+        )
+        return mutated
+
     context = _export("prepare_quota_command_context")(
         args,
         registry_path=registry_path,
         runtime_root_arg=runtime_root_arg,
         status_collector=_export("collect_status"),
         operator_inbox_urgency_projector_factory=(
-            _export("build_lark_operator_inbox_urgency_projector")
+            (lambda **_kwargs: operator_inbox_urgency_projector)
+            if operator_inbox_urgency_projector is not None
+            else _export("build_lark_operator_inbox_urgency_projector")
         ),
-        force_projection_refresh=turn_start_mutated,
+        before_status_collection=observe_turn_start,
     )
     return goal_ref, turn_start_hook_dispatch, context
 
@@ -412,6 +425,7 @@ def handle_quota_command(
     append_cli_rollout_event: RolloutEventAppender,
     capture_directory: Path | None = None,
     retained_action_selection_todo_id: str | None = None,
+    operator_inbox_urgency_projector: Callable[..., dict[str, object]] | None = None,
 ) -> int:
     if args.quota_command == "receipt":
         from .quota_receipt import QUOTA_RECEIPT_READBACK_SCHEMA, read_quota_receipt, render_quota_receipt
@@ -466,6 +480,7 @@ def handle_quota_command(
                     append_cli_rollout_event=append_cli_rollout_event,
                     capture_directory=capture_directory,
                     retained_action_selection_todo_id=retained_action_selection_todo_id,
+                    operator_inbox_urgency_projector=operator_inbox_urgency_projector,
                 )
         return _execute_quota_command(
             args,
@@ -475,6 +490,7 @@ def handle_quota_command(
             append_cli_rollout_event=append_cli_rollout_event,
             capture_directory=capture_directory,
             retained_action_selection_todo_id=retained_action_selection_todo_id,
+            operator_inbox_urgency_projector=operator_inbox_urgency_projector,
         )
 
     if not is_guard or limit is None:
@@ -494,6 +510,7 @@ def _execute_quota_command(
     capture_directory: Path | None = None,
     retained_action_selection_todo_id: str | None = None,
     recovery_refreshes_remaining: int = 3,
+    operator_inbox_urgency_projector: Callable[..., dict[str, object]] | None = None,
 ) -> int:
     usage_quota_started = time.time_ns() // 1_000_000
     heartbeat_turn_id: str | None = None
@@ -522,6 +539,7 @@ def _execute_quota_command(
                 args,
                 registry_path=registry_path,
                 runtime_root_arg=runtime_root_arg,
+                operator_inbox_urgency_projector=operator_inbox_urgency_projector,
             )
         )
         heartbeat_turn_id = context.heartbeat_turn_id
@@ -676,9 +694,9 @@ def _execute_quota_command(
         )
     except Exception as exc:  # noqa: BLE001 - CLI fail-safe boundary; error_code is typed below.
         closeout_query_unavailable = isinstance(exc, CloseoutQueryUnavailableError)
-        # A rejected rebind performed no receipt write. Preserve the committed
-        # guard and the identity diagnostic instead of calling it failed IO.
-        if isinstance(exc, HeartbeatReceiptIdentityConflictError):
+        # Selection refusals perform no receipt write. Keep any committed
+        # guard and the preparation diagnostic available for exact recovery.
+        if isinstance(exc, (HeartbeatReceiptIdentityConflictError, QuotaActionSelectionConflictError)):
             action_selection_preflight_failed = True
         payload = _export("quota_failure_payload")(
             args,
@@ -718,6 +736,7 @@ def _execute_quota_command(
             capture_directory=capture_directory,
             retained_action_selection_todo_id=retained_todo_id,
             recovery_refreshes_remaining=recovery_refreshes_remaining,
+            operator_inbox_urgency_projector=operator_inbox_urgency_projector,
         )
     preview = args.quota_command == "should-run" and getattr(args, "dry_run", False)
     if not preview and _export("should_log_quota")(args.quota_command, payload):
@@ -774,6 +793,7 @@ def _execute_quota_command(
                     capture_directory=capture_directory,
                     retained_action_selection_todo_id=retained_action_selection_todo_id,
                     recovery_refreshes_remaining=recovery_refreshes_remaining - 1,
+                    operator_inbox_urgency_projector=operator_inbox_urgency_projector,
                 )
         else:
             _record_non_guard_quota_event(

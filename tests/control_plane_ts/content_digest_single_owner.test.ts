@@ -111,6 +111,7 @@ const CANONICAL_CONSUMERS = [
   "control_plane/capabilities/external_evidence.ts",
   "control_plane/capabilities/goal_capability_organization.ts",
   "control_plane/capabilities/native_child_result_inbox.ts",
+  "control_plane/capabilities/stage_methodology_operator.ts",
   "control_plane/capabilities/trajectory_assessment.ts",
   "control_plane/capabilities/trajectory_input_usage.ts",
   "control_plane/capabilities/trajectory_tool_context.ts",
@@ -146,6 +147,7 @@ const CANONICAL_CONSUMERS = [
   "control_plane/coordination/sqlite_authority_store.ts",
   "control_plane/coordination/todo_terminal_lifecycle.ts",
   "control_plane/coordination/todo_update_intent.ts",
+  "control_plane/domain_pack/manifest.ts",
   "control_plane/effect_runtime_snapshot.ts",
   "control_plane/goals/acceptance_authority.ts",
   "control_plane/goals/acceptance_contract.ts",
@@ -173,6 +175,7 @@ const CANONICAL_CONSUMERS = [
   "control_plane/quota/stage_then_swap.ts",
   "control_plane/quota/turn_envelope.ts",
   "control_plane/quota/turn_envelope_references.ts",
+  "control_plane/quota/turn_envelope_scoping.ts",
   "control_plane/runtime/checkpoint_artifacts.ts",
   "control_plane/runtime/checkpoint_retention.ts",
   "control_plane/runtime/execution_identity.ts",
@@ -188,7 +191,9 @@ const CANONICAL_CONSUMERS = [
   "control_plane/turn_driver/controller_input.ts",
   "control_plane/turn_driver/turn_journal.ts",
   "control_plane/turn_driver/turn_journal_query.ts",
+  "control_plane/verify_tree/drift_guard.ts",
   "control_plane/turn_driver/semantic_unit_fold_core.ts",
+  "control_plane/turn_driver/verifier_hook_contract.ts",
   "control_plane/work_items/operation_agent_handoff.ts",
   "control_plane/work_items/goal_context_source.ts",
   "control_plane/work_items/interaction_contract.ts",
@@ -204,7 +209,6 @@ const CANONICAL_CONSUMERS = [
   "control_plane/work_items/task_lease_lifecycle.ts",
   "control_plane/work_items/task_lease_lifecycle_request.ts",
   "control_plane/work_items/task_lease_workspace.ts",
-  "control_plane/work_items/yardstick_decision.ts",
   "zcode_goal_mode/cli.ts",
   "zcode_goal_mode/runtime.ts",
 ];
@@ -947,7 +951,7 @@ test("the owner's consumers are the pinned set, each reading a canonical export"
     .map(({ file, text }) => ({ file, names: importersInText(text, file) }));
 
   assert.deepEqual(
-    read.map((row) => row.file),
+    read.map((row) => row.file).sort(),
     [...CANONICAL_CONSUMERS].sort(),
     "the set of modules reading the owner changed; a new consumer is a review event",
   );

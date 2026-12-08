@@ -435,13 +435,15 @@ the recurring Agent hot path. Human-readable Markdown and non-thin JSON modes
 retain the richer generator packet, including `char_count` and `line_count`.
 The recurring Codex App JSON loader can reuse standing instructions in the same
 native session and workspace. A successful shell hook supplies a private
-transcript cursor. At the next wake the loader checks the bounded native tool
-output following that cursor for the complete packet and matching body digest.
-After a workspace move, a fresh wake can establish presentation when the native
-root Turn records confirm its current workspace. A missing or conflicting
-Turn record keeps the full body. General context replay retains its own
-workspace checks.
-A wrapper that returns only the exit code leaves the next wake in full.
+transcript cursor. At the next wake the loader checks at most 128 KiB from the
+cursor and stops at the next Turn. Later output beyond that window does not
+discard an already matched packet. Successful structured shell results can
+supply the complete packet and matching body digest. An exit code alone, a
+failed or truncated result, or a packet outside the window leaves the next wake
+in full. After a workspace move, the new workspace must present its own full
+packet and native root Turn records confirming its current workspace before the
+loader can shorten a wake there; a missing or conflicting Turn record keeps the
+full body, and general context replay retains its own workspace checks.
 A verified repeat carries the current scope, caller rules and admission commands.
 A changed body, unavailable evidence, session start, interruption or compaction
 restores the full instructions. Markdown always shows the full body. The
@@ -472,6 +474,15 @@ loopx-canary heartbeat-prompt \
 ```
 
 ### Opt-in native context delivery
+
+For trusted-owner Antigravity Steward, ordinary bound conversations can start
+without prefetching Goal status, detailed Todo lists or remote evidence. The
+prompt identifies deferred coverage and uses the host's permitted shell for
+reads the current request needs. Explicit LoopX work and collaboration still
+read Goal status before running. Set `context_delivery.antigravity_mode` to
+`off` or set `LOOPX_CONTEXT_DELIVERY=off` to restore eager prefetch.
+Restricted, read-only review and observation-only paths retain their existing
+coverage rules.
 
 `--context-delivery {off,on}` defaults to `on` for supported native Codex
 App/SSH and benchmark heartbeat entries. Save the machine setting as off or

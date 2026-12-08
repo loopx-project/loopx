@@ -210,7 +210,6 @@ CONSUMER_MODULES = (
     "loopx.control_plane.effect_runtime",
     "loopx.control_plane.goals.activation_service",
     "loopx.control_plane.goals.deletion_service",
-    "loopx.control_plane.goals.goal_amendment_proposal",
     "loopx.control_plane.projects.registry_codec",
     "loopx.control_plane.quota.heartbeat_receipt",
     "loopx.control_plane.quota.turn_envelope",
@@ -219,6 +218,7 @@ CONSUMER_MODULES = (
     "loopx.control_plane.status.goal_source",
     "loopx.control_plane.testing.cli_output_semantics",
     "loopx.control_plane.testing.release_commit_qualification",
+    "loopx.control_plane.testing.release_evaluation_gate",
     "loopx.control_plane.todos.completion_result",
     "loopx.control_plane.todos.completion_transaction",
     "loopx.control_plane.todos.completion_validation",
@@ -1539,6 +1539,42 @@ def test_release_commit_qualification_normalises_before_the_owner_check() -> Non
     assert release_commit_qualification._digest(ENVELOPED, field="commit") == ENVELOPED
     with pytest.raises(ValueError, match="must be a sha256 digest"):
         release_commit_qualification._digest(HEX64, field="commit")
+
+
+@pytest.mark.parametrize("field", ("manifest_sha256", "attestation_sha256"))
+@pytest.mark.parametrize("digest", (*BARE_ACCEPTS, *BARE_REJECTS))
+def test_release_evaluation_gate_attestation_digests_keep_the_bare_shape(
+    field: str, digest: str
+) -> None:
+    from loopx.control_plane.testing.release_evaluation_gate import (
+        HELD_OUT_VERIFY_TREE_ATTESTATION_SCHEMA_VERSION,
+        validate_held_out_verify_tree_attestation,
+    )
+
+    attestation: dict[str, object] = {
+        "schema_version": HELD_OUT_VERIFY_TREE_ATTESTATION_SCHEMA_VERSION,
+        "pack_id": "loopx-verify-trees-l2-l3",
+        "tier": "L2+L3",
+        "candidate_core_sha": "a" * 40,
+        "pinned_tree_sha": "b" * 40,
+        "manifest_sha256": HEX64,
+        "passed_count": 1,
+        "failed_count": 0,
+        "skipped_count": 0,
+        "exit_code": 0,
+        "generated_at": "2026-12-07T04:00:00Z",
+        "attestation_sha256": MIXED_HEX64,
+        field: digest,
+    }
+    qualified, issues = validate_held_out_verify_tree_attestation(
+        attestation, expected_commit="a" * 40
+    )
+    if digest in BARE_ACCEPTS:
+        assert qualified is True
+        assert issues == []
+    else:
+        assert qualified is False
+        assert f"held_out_verify_tree_attestation_invalid_{field}" in issues
 
 
 def test_configuration_revision_allows_the_absent_sentinel() -> None:

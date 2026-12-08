@@ -13,13 +13,14 @@ Options:
 
 Common environment variables:
   LOOPX_PYTHON=/path/to/python    Use a Python 3.11+ executable for the release.
+  LOOPX_RUNTIME_ROOT=/path         Use this LoopX runtime root for install checks and upgrades.
   LOOPX_PROMOTE_DEFAULT=1          Promote this checkout as the default loopx.
   LOOPX_INSTALL_CANARY=0           Skip the loopx-canary executable.
   LOOPX_INSTALL_SKILL=0            Skip packaged workflow skills.
   LOOPX_SKILLS_DIR=/path           Install workflow skills into this host-native root.
   LOOPX_SKILL_DEDUPE_OTHER_ROOT=1  Retire managed LoopX skill copies from the alternate well-known root.
   LOOPX_ENTRY_HOST_SURFACE=...     Bind generated $loopx to an exact host (ark-managed-agent).
-  LOOPX_INSTALL_SLASH_COMMANDS=0   Skip Codex and Claude command skills.
+  LOOPX_INSTALL_SLASH_COMMANDS=0   Skip Codex, Claude, OpenCode, and Antigravity command skills.
   LOOPX_INSTALL_OPENCODE=0         Install the OpenCode goal bridge surface.
   LOOPX_INSTALL_DESKTOP_APP=auto   Auto-install/update macOS LoopX.app (Workbench default; 1=force, 0=skip).
   LOOPX_DESKTOP_APP_DIR=/path      Destination directory for LoopX.app (default: /Applications or ~/Applications).
@@ -243,6 +244,16 @@ acquire_install_lock() {
   done
   install_lock_owned=1
   printf '%s\n' "$$" >"$install_lock/pid"
+}
+
+run_loopx_cli() {
+  local cli_bin="$1"
+  shift
+  if [[ -n "${LOOPX_RUNTIME_ROOT:-}" ]]; then
+    "$cli_bin" --runtime-root "$LOOPX_RUNTIME_ROOT" "$@"
+  else
+    "$cli_bin" "$@"
+  fi
 }
 
 warn_stale_promotion_readiness() {
@@ -677,7 +688,7 @@ validate_release_candidate() {
   fi
 
   local doctor_json
-  if ! doctor_json="$(PATH="$candidate/scripts:$PATH" "$candidate_wrapper" --format json doctor --deep --installation-only)"; then
+  if ! doctor_json="$(PATH="$candidate/scripts:$PATH" run_loopx_cli "$candidate_wrapper" --format json doctor --deep --installation-only)"; then
     echo "loopx installer error: release candidate doctor validation failed" >&2
     return 1
   fi
@@ -825,7 +836,7 @@ if [[ "$promote_default" == "0" ]]; then
   chmod +x "$repo_root/scripts/loopx"
   install_symlink "$repo_root/scripts/loopx" "$bin_dir/loopx-canary"
   export PATH="$bin_dir:$PATH"
-  "$bin_dir/loopx-canary" doctor >/dev/null
+  run_loopx_cli "$bin_dir/loopx-canary" doctor >/dev/null
   skill_line="- skill: unchanged (set LOOPX_SKILLS_DIR to install canary workflow skills)"
   if [[ "$skills_dir_explicit" == "1" ]]; then
     install_workflow_skills "$repo_root/skills" "$repo_root" "$bin_dir/loopx-canary"
@@ -916,7 +927,7 @@ fi
 # Data upgrade is a separate, resumable operation. Never delete its backups or
 # roll migrated stores back merely because a later launcher/skill step fails.
 update_stage migrate
-if ! "$release_dir/scripts/loopx" --format json authority-archive upgrade --all-known --execute; then
+if ! run_loopx_cli "$release_dir/scripts/loopx" --format json authority-archive upgrade --all-known --execute; then
   echo "loopx installer error: authority format upgrade failed; backups are retained. Retry with this candidate before activation." >&2
   exit 1
 fi
@@ -983,18 +994,40 @@ PY
 fi
 
 export PATH="$bin_dir:$PATH"
-"$bin_dir/loopx" doctor --installation-only >/dev/null
+run_loopx_cli "$bin_dir/loopx" doctor --installation-only >/dev/null
 activation_verified=1
-if [[ "${LOOPX_INSTALL_REVALIDATE_EXTENSIONS:-1}" != "0" ]] && ! "$bin_dir/loopx" --format json extension doctor --all-enabled --execute >/dev/null; then
+if [[ "${LOOPX_INSTALL_REVALIDATE_EXTENSIONS:-1}" != "0" ]] && ! run_loopx_cli "$bin_dir/loopx" --format json extension doctor --all-enabled --execute >/dev/null; then
   echo "loopx installer warning: one or more enabled extensions failed post-install doctor revalidation" >&2
   echo "Run 'loopx extension doctor --all-enabled --execute' after repairing the provider." >&2
 fi
 if [[ "$install_canary" != "0" ]]; then
-  "$bin_dir/loopx-canary" doctor --installation-only >/dev/null
+  run_loopx_cli "$bin_dir/loopx-canary" doctor --installation-only >/dev/null
 fi
 
 update_stage skills
 install_workflow_skills "$release_dir/skills" "$release_dir" "$bin_dir/loopx"
+if [[ "$install_skill" != "0" && "$skills_dir_explicit" == "0" && -z "$entry_host_surface" ]]; then
+  agy_wf_json="$(run_loopx_cli "$bin_dir/loopx" --format json workflow-skills --install --host-surface antigravity-app 2>/dev/null || true)"
+  agy_wf_line="$(LOOPX_AGY_WF_JSON="$agy_wf_json" "${LOOPX_PYTHON:-python3}" - <<'PY'
+import json
+import os
+
+try:
+    payload = json.loads(os.environ["LOOPX_AGY_WF_JSON"])
+except ValueError:
+    payload = {}
+if not isinstance(payload, dict):
+    payload = {}
+skills_dir = payload.get("skills_dir")
+if payload.get("ok") and skills_dir:
+    print(f"- antigravity skills: {skills_dir}")
+else:
+    reason = payload.get("reason") or "install check failed"
+    print(f"- antigravity skills: install attempted ({reason}); run manually: loopx workflow-skills --install --host-surface antigravity-app")
+PY
+)"
+  skill_line="${skill_line:+$skill_line$'\n'}$agy_wf_line"
+fi
 
 slash_line="- slash commands: skipped"
 install_slash_commands="${LOOPX_INSTALL_SLASH_COMMANDS:-1}"
@@ -1007,7 +1040,7 @@ if [[ "$install_slash_commands" != "0" ]]; then
       slash_args+=(--surface "$slash_surface")
     fi
   done
-  if slash_json="$("$bin_dir/loopx" --format json "${slash_args[@]}" 2>/dev/null)"; then
+  if slash_json="$(run_loopx_cli "$bin_dir/loopx" --format json "${slash_args[@]}" 2>/dev/null)"; then
     slash_line="$(LOOPX_SLASH_INSTALL_JSON="$slash_json" "${LOOPX_PYTHON:-python3}" - <<'PY'
 import json
 import os
@@ -1023,6 +1056,8 @@ if summary.get("codex_skill_dir"):
     parts.append(f"codex skills: {summary['codex_skill_dir']}")
 if summary.get("claude_skill_dir"):
     parts.append(f"claude skills: {summary['claude_skill_dir']}")
+if summary.get("antigravity_app_skill_dir"):
+    parts.append(f"antigravity skills: {summary['antigravity_app_skill_dir']}")
 if not parts:
     parts.append("no supported surfaces selected")
 print(f"- slash commands: {'; '.join(parts)} ({count_text})")
@@ -1067,7 +1102,7 @@ fi
 install_opencode="${LOOPX_INSTALL_OPENCODE:-0}"
 opencode_line="- loopx OpenCode bridge: skipped (opt-in; LOOPX_INSTALL_OPENCODE=1, or run: loopx slash-commands --install --surface opencode --with-goal-bridge)"
 if [[ "$install_opencode" != "0" ]]; then
-  if "$bin_dir/loopx" slash-commands --install --surface opencode --with-goal-bridge >/dev/null 2>&1; then
+  if run_loopx_cli "$bin_dir/loopx" slash-commands --install --surface opencode --with-goal-bridge >/dev/null 2>&1; then
     opencode_line="- loopx OpenCode bridge: ~/.config/opencode (commands, plugin, runtime, pinned deps; restart OpenCode after install)"
   else
     opencode_line="- loopx OpenCode bridge: install attempted; run manually: loopx slash-commands --install --surface opencode --with-goal-bridge"

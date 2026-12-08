@@ -8,6 +8,7 @@ if (process.argv.includes('--version')) { process.stdout.write('fixture 1.2.3\n'
 // at all (resume is session/resume), model options grouped by provider with opaque route ids as
 // values, a reasoning_effort option with an empty "provider default" value, permission options
 // named allow-once/reject-once with a toolCall that names only the call id, and no usage cost.
+import assert from 'node:assert/strict';
 import { claudeUsage } from './live-usage.mjs';
 import { personalFixture } from './personal.mjs';
 import { coordinationFixture } from './coordination.mjs';
@@ -45,7 +46,32 @@ const dsh = process.env.FAKE_ACP_FLAVOR === 'dsh';
 const HIST_MESSAGE_IDS = ['m1a', 'm1b', 'm2'];
 
 const rl = createInterface({ input: process.stdin });
-const out = (obj) => process.stdout.write(JSON.stringify(obj) + '\n');
+const out = (obj) => {
+  if (obj.method === 'elicitation/create') awaitingInput.get(obj.id).schema = obj.params.requestedSchema;
+  process.stdout.write(JSON.stringify(obj) + '\n');
+};
+
+// An independent wire oracle: only values admitted by the requested form may come back.
+function validateFormContent(schema, content) {
+  for (const key of schema.required ?? []) {
+    if (!(key in content)) throw new Error(`Missing required field: ${key}`);
+  }
+  const validateValue = (field, value) => {
+    if (field.type === 'array') {
+      assert(Array.isArray(value));
+      for (const item of value) validateValue(field.items, item);
+    } else if (field.type) {
+      assert(typeof value === field.type);
+    }
+    if (field.enum) assert(field.enum.includes(value));
+    if (field.oneOf) assert(field.oneOf.filter(option => option.const === value).length === 1);
+    if (field.anyOf) assert(field.anyOf.some(option => option.const === value));
+  };
+  for (const [key, value] of Object.entries(content)) {
+    assert(Boolean(schema.properties[key]));
+    validateValue(schema.properties[key], value);
+  }
+}
 let sessionId = process.env.FAKE_ACP_SESSION ?? 'acp-session-1';
 let pendingPrompt = null; // { id, cancelled }
 let backgroundWork; // the timer of work the agent started on its own
@@ -166,6 +192,14 @@ rl.on('line', (line) => {
     const input = awaitingInput.get(msg.id);
     if (input) {
       awaitingInput.delete(msg.id);
+      if (input.schema && msg.result?.action === 'accept') {
+        try { validateFormContent(input.schema, msg.result.content); }
+        catch (error) {
+          out({ jsonrpc: '2.0', id: input.prompt, error: { code: -32602, message: error.message } });
+          pendingPrompt = null;
+          return;
+        }
+      }
       if (input.kind === 'plan' && msg.result?.outcome?.outcome === 'selected') {
         const modes = { 'exit-plan-default': 'default', 'exit-plan-auto': 'auto', 'exit-plan-accept-edits': 'acceptEdits', 'exit-plan-bypass': 'bypassPermissions' };
         currentMode = modes[msg.result.outcome.optionId];
@@ -438,18 +472,32 @@ rl.on('line', (line) => {
         if (planCommand === 'plan-approval') {
           const options = ['exit-plan-default', 'exit-plan-accept-edits', 'exit-plan-bypass'].map(optionId => ({ optionId, name: optionId, kind: 'allow_once' }));
           out({ jsonrpc: '2.0', id, method: 'session/request_permission', params: { sessionId, options, toolCall: { toolCallId: callId('plan'), title: 'ExitPlanMode', rawInput: { plan: '## 实施计划\n\n1. 阅读代码\n2. 完成验证' } } } });
-        } else out({ jsonrpc: '2.0', id, method: 'elicitation/create', params: { sessionId, mode: 'form', toolCallId: 'ask', message: '优先支持哪一端？', requestedSchema: { type: 'object', properties: { question_0: { type: 'string', oneOf: [{ const: '桌面和手机', title: '桌面和手机' }, { const: '先做桌面', title: '先做桌面' }] }, question_0_custom: { type: 'string', title: '补充回答' } } } } });
+        } else out({ jsonrpc: '2.0', id, method: 'elicitation/create', params: { sessionId, mode: 'form', toolCallId: 'ask', message: '优先支持哪一端？', requestedSchema: { type: 'object', properties: { question_0: { type: 'string', oneOf: [{ const: '桌面和手机', title: '桌面和手机' }, { const: '先做桌面', title: '先做桌面' }] }, question_0_custom: { type: 'string', title: 'Other', description: 'Type your own...' } } } } });
         return;
       }
-      if (planCommand === 'plan-question-steps') {
+      if (planCommand === 'plan-question-steps' || planCommand === 'form-steps') {
         pendingPrompt = msg;
         const id = nextAgentRequestId++;
         awaitingInput.set(id, { prompt: msg.id, kind: 'question' });
         out({ jsonrpc: '2.0', id, method: 'elicitation/create', params: { sessionId, mode: 'form', toolCallId: 'ask', message: '分步表单', requestedSchema: { type: 'object', properties: {
           question_0: { type: 'string', description: '先做哪一端', oneOf: [{ const: '桌面和手机', title: '桌面和手机' }, { const: '先做桌面', title: '先做桌面' }] },
-          question_0_custom: { type: 'string', title: '补充说明' },
+          question_0_custom: { type: 'string', title: 'Other', description: 'Type your own...' },
           question_1: { type: 'string', description: '要不要截图', oneOf: [{ const: '需要截图', title: '需要截图' }, { const: '不用截图', title: '不用截图' }] },
+          question_1_custom: { type: 'string', title: 'Other', description: 'Type your own...' },
         } } } });
+        return;
+      }
+      if (planCommand === 'form-multiple') {
+        pendingPrompt = msg;
+        const id = nextAgentRequestId++;
+        awaitingInput.set(id, { prompt: msg.id, kind: 'question' });
+        out({ jsonrpc: '2.0', id, method: 'elicitation/create', params: { sessionId, mode: 'form', toolCallId: 'ask', message: '选择验证项目', requestedSchema: {
+          type: 'object', properties: {
+            checks: { type: 'array', description: '需要哪些验证', items: { type: 'string', anyOf: [{ const: 'unit', title: '单元测试' }, { const: 'build', title: '构建' }] } },
+            checks_custom: { type: 'string', title: '自定义验证' },
+            notes: { type: 'string', title: '独立备注' },
+          },
+        } } });
         return;
       }
       if (process.env.FAKE_LIVE_USAGE && text.includes('live usage')) {

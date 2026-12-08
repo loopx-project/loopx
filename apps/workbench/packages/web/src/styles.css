@@ -1978,7 +1978,7 @@ html.list-open body {
   top: 70px;
   bottom: 120px;
   pointer-events: none;
-  left: clamp(6px, calc(50% - var(--content-w) / 2 - 44px), 44px);
+  left: clamp(6px, calc(50% - var(--column-shift, 0px) - var(--content-w) / 2 - 44px), 44px);
   width: 34px;
   z-index: 5;
 }
@@ -2972,7 +2972,8 @@ html.list-open body {
 }
 
 .composer-box.collapsed .composer-bar > .pop,
-.composer-box.collapsed .composer-bar > .composer-add {
+.composer-box.collapsed .composer-bar > .composer-add,
+.composer-box.collapsed .composer-bar > .steward-mention-btn {
   order: -1;
 }
 
@@ -3654,7 +3655,8 @@ a.pop-item {
    piles up under our own menu. The callout is turned off wherever text can be picked; selection
    itself — handles, highlighting — is untouched, and our menu still follows it. */
 .thread,
-.thread * {
+.thread *,
+.steward-messages * {
   -webkit-touch-callout: none;
 }
 
@@ -4235,12 +4237,20 @@ input.picker-search {
   font-weight: 550;
 }
 
-.connect-field {
-  margin-bottom: 8px;
+.connect-recovery p {
+  margin: 0;
 }
 
-.connect-dialog .field-hint {
-  margin-bottom: 18px;
+.connect-recovery p + p {
+  margin-top: 5px;
+}
+
+.connect-field {
+  margin-top: 6px;
+}
+
+.connect-dialog .field-hint.bad {
+  margin: -10px 0 18px;
 }
 
 .connect-spinner {
@@ -7353,21 +7363,17 @@ div.file-card:hover { background: var(--surface); }
   }
 
   /* Centred in the window, the column still has to clear the standing panel: half the column,
-     plus the panel's 340px and its 20px inset and a 12px gap, less the paper's 8px band. The
-     result is at most 142px at the narrowest window that offers the dock, so no cap is needed. */
+     plus the panel's 340px and its 20px inset and a 12px gap, less the paper's 8px band,
+     capped at (364 - 24) / 2 = 170px so narrower windows keep a consistent 364px clearance. */
   .app.sidebar-hidden .main.lean.overview-room {
-    --column-shift: max(0px, calc(var(--content-w, 780px) / 2 + 364px - var(--main-w, 0px) / 2));
+    --column-shift: clamp(0px, calc(var(--content-w, 780px) / 2 + 364px - var(--main-w, 0px) / 2), 170px);
   }
 
   /* The overview stands 12px off the window's right edge and is 340px wide, so the column needs
-     364px of blank to its right. Where the lean does not free that much, the column moves further
-     left — up to the 174px (348px of padding) that leaves 12px between text and panel even when
-     the window is only just wide enough to offer the panel at all. The constant is the window
-     width whose natural centring leaves exactly 364px; above it the panel clears the column
-     without help. On a wide window the lean is the larger of the two, and must not be lost: the
-     panel asks for a shift, it does not replace the lean. */
+     364px of blank to its right. Deriving the shift from --content-w ensures clearance stays
+     exact at any desktop column width while capping at 170px once the column narrows to fit. */
   .main.lean.overview-room {
-    --column-shift: max(var(--lean-shift), clamp(0px, calc((1500px - var(--main-w, 0px)) / 2), 174px));
+    --column-shift: max(var(--lean-shift), clamp(0px, calc(var(--content-w, 780px) / 2 + 364px - var(--main-w, 0px) / 2), 170px));
     /* All the freed room goes to the panel; code and tables must not grow under it. */
     --column-extra: 0px;
   }
@@ -11181,9 +11187,6 @@ div.file-card:hover { background: var(--surface); }
 .topbar-agents.attention .topbar-badge { background: var(--warn); color: var(--on-color); }
 .topbar-team-note { margin-right: 4px; color: var(--faint); font-size: 12.5px; white-space: nowrap; }
 .topbar-team-note.attention { color: var(--warn); }
-/* A member's subtitle names the lead's thread it came from, and goes back there. */
-.topbar-lead-link { display: block; max-width: 100%; padding: 0; border: 0; background: none; font: inherit; font-size: 12.5px; text-align: left; cursor: pointer; }
-@media (hover: hover) { .topbar-lead-link:hover { color: var(--text); } }
 /* The thread at a glance: one top-bar button opens a narrow panel with the team, the plan, what
    changed, the pictures and the files. Every row is one line, a long group shows its first few and
    keeps the full list on a separate page. The panel reduces previews from three to one when
@@ -13660,6 +13663,36 @@ button.trace-step-head:hover { background: var(--hover); }
 /* A turn a channel started: a quiet centred line where a bubble would be. */
 .row.channel-note { display: flex; flex-direction: row; align-items: center; justify-content: center; gap: 6px; color: var(--muted); font-size: 12px; line-height: 1.6; }
 .row.channel-note > svg { flex-shrink: 0; }
+/* A background child-task report waking Main Conversation: quiet left-aligned strip, never a user bubble. */
+.row.child-report-note { display: flex; flex-direction: row; align-items: center; gap: 6px; min-width: 0; padding: 2px 0; color: var(--muted); font-size: 12.5px; line-height: 1.5; }
+.row.child-report-note.expandable { display: block; padding: 0; }
+.row.child-report-note + .row.assistant,
+.row.child-report-note + .row.work { margin-top: -8px; }
+.child-report-line { display: inline-flex; align-items: center; gap: 6px; max-width: 100%; min-width: 0; min-height: 28px; padding: 2px 6px; margin: 0 -6px; border: 0; border-radius: var(--radius-sm); background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+.child-report-line:hover { background: var(--hover); }
+.child-report-dot { flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--faint); }
+.child-report-dot.completed { background: var(--positive); }
+.child-report-dot.idle { background: var(--muted); }
+.child-report-dot.needs_user { background: var(--warn); }
+.child-report-dot.failed { background: var(--danger); }
+.child-report-tag { flex: none; color: var(--muted); white-space: nowrap; }
+.child-report-sep { flex: none; color: var(--faint); }
+.child-report-title { min-width: 0; flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); opacity: 0.78; }
+.child-report-status { flex: none; font-size: 12px; color: var(--muted); white-space: nowrap; }
+.child-report-status.completed { color: var(--positive); }
+.child-report-status.needs_user { color: var(--warn); }
+.child-report-status.failed { color: var(--danger); }
+.child-report-toggle { flex: none; display: inline-flex; color: var(--faint); }
+.child-report-open { flex: none; padding: 1px 6px; border: 0; border-radius: var(--radius-sm); background: none; color: var(--muted); font: inherit; font-size: 12px; cursor: pointer; }
+.child-report-open:hover { background: var(--hover); color: var(--text); }
+.child-report-list { list-style: none; margin: 4px 0 4px 12px; padding: 4px 0 4px 10px; border-left: 1px solid var(--border); display: flex; flex-direction: column; gap: 4px; }
+.child-report-item { display: flex; align-items: baseline; flex-wrap: wrap; gap: 6px; min-width: 0; font-size: 12.5px; line-height: 1.45; }
+.child-report-item .child-report-dot { align-self: center; }
+.child-report-item-title { min-width: 0; flex: 0 1 auto; overflow-wrap: anywhere; color: var(--text); opacity: 0.84; }
+@media (max-width: 640px) {
+  .child-report-line { min-height: 38px; padding: 4px 6px; }
+  .child-report-open { min-height: 32px; padding: 4px 8px; }
+}
 @media (max-width: 640px) {
   .personal-plan .todo-line { flex-wrap: wrap; gap: 4px 6px; }
   .personal-plan .todo-title { flex: 1 1 0; }
@@ -13967,15 +14000,15 @@ button.trace-step-head:hover { background: var(--hover); }
 .topbar-desk .chat-strip { width: auto; margin: 0; padding: 0; justify-content: flex-end; min-width: 0; overflow: hidden; }
 .topbar-desk .chat-entries { flex: none; }
 .topbar-desk .chat-entry { min-height: 32px; }
-.chat-strip { flex: none; display: flex; align-items: center; justify-content: center; gap: 2px; width: min(760px, 100%); margin: 0 auto; padding: 2px 8px; color: var(--muted); font-size: 12px; }
+.chat-strip { flex: none; display: flex; align-items: center; justify-content: center; gap: 2px; width: min(var(--content-w), 100%); margin: 0 auto; padding: 2px 8px; color: var(--muted); font-size: 12px; }
 .chat-strip button { flex: none; display: inline-flex; align-items: center; min-height: 28px; padding: 0 10px; border: 0; border-radius: var(--radius-pill); background: none; color: var(--muted); font-size: 12px; white-space: nowrap; }
 .chat-strip button:hover { background: var(--hover); color: var(--text); }
 .chat-strip .warn { color: var(--warn); }
 
 /* The conversation: a readable column on its own scroll, the composer under it. */
-.chat-flow { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; width: min(760px, 100%); margin: 0 auto; padding: 10px 16px 8px; scrollbar-width: thin; scrollbar-color: var(--border-strong) transparent; }
+.chat-flow { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; width: min(var(--content-w), 100%); margin: 0 auto; padding: 10px 16px 8px; scrollbar-width: thin; scrollbar-color: var(--border-strong) transparent; }
 .chat-error { margin: 8px 8px 4px; color: var(--warn); font-size: 12.5px; }
-.chat-composer { flex: none; width: min(760px, 100%); margin: 0 auto; padding: 6px 16px calc(12px + var(--safe-bottom)); }
+.chat-composer { flex: none; width: min(var(--content-w), 100%); margin: 0 auto; padding: 6px 16px calc(12px + var(--safe-bottom)); }
 .chat-composer .composer { width: auto; max-width: none; padding: 0; }
 
 /* Nothing said yet: her hello and three ways to begin. */
@@ -13992,7 +14025,7 @@ button.trace-step-head:hover { background: var(--hover); }
    one row open at a time, so the talk keeps the screen. */
 .chat-earlier { display: block; margin: 10px auto 4px; padding: 4px 12px; border: 0; border-radius: var(--radius-pill); background: none; color: var(--muted); font-size: 12px; }
 .chat-earlier:hover { background: var(--hover); color: var(--text); }
-.chat-asks { flex: none; display: flex; flex-direction: column; gap: 6px; width: min(760px, 100%); margin: 0 auto; padding: 4px 16px 0; }
+.chat-asks { flex: none; display: flex; flex-direction: column; gap: 6px; width: min(var(--content-w), 100%); margin: 0 auto; padding: 4px 16px 0; }
 .chat-asks:empty { display: none; }
 .chat-tray { border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); box-shadow: var(--shadow-card); overflow: hidden; }
 .chat-tray-head { display: flex; align-items: center; gap: 10px; width: 100%; min-height: 38px; padding: 0 12px; border: 0; background: none; color: var(--text); font-size: 12.5px; text-align: left; }
@@ -15943,10 +15976,18 @@ body:has(.menu-float) .pop-panel.overview-dock { opacity: 0; pointer-events: non
   bottom: 0;
   z-index: 6;
   pointer-events: none;
-  padding: 0 16px calc(12px + var(--safe-bottom));
+  padding: 8px 16px calc(14px + var(--safe-bottom));
+}
+.steward-composer-slot::before {
+  content: '';
+  position: absolute;
+  inset: -20px 0 0;
+  background: linear-gradient(transparent, var(--bg) 20px);
+  pointer-events: none;
 }
 .steward-composer-inner {
   position: relative;
+  z-index: 1;
   width: min(var(--content-w), 100%);
   margin: 0 auto;
   pointer-events: none;
@@ -15958,15 +15999,8 @@ body:has(.menu-float) .pop-panel.overview-dock { opacity: 0; pointer-events: non
   padding: 0;
   pointer-events: auto;
 }
-.steward-composer textarea {
-  max-height: 180px;
-}
 /* Pending Goals float as a quiet frosted thumb chip above the steward composer until tapped. */
 .steward-asks {
-  position: absolute;
-  left: 0;
-  right: 0;
-  bottom: 100%;
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -15974,45 +16008,58 @@ body:has(.menu-float) .pop-panel.overview-dock { opacity: 0; pointer-events: non
   pointer-events: none;
 }
 .steward-asks > * { pointer-events: auto; }
-.steward-ask-orb-row { display: flex; justify-content: flex-end; pointer-events: none; }
-.steward-ask-orb {
-  pointer-events: auto;
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  min-height: 34px;
-  padding: 0 12px 0 10px;
-  border: 0;
-  border-radius: var(--radius-pill);
-  color: var(--text);
-  font-size: 12px;
-  font-weight: 540;
-  font-variant-numeric: tabular-nums;
-  cursor: pointer;
+.steward-dock-strip { position: relative; min-width: 0; background: var(--bg); }
+.steward-dock-strip::before, .steward-dock-strip::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 28px;
+  z-index: 1;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 0.14s ease;
 }
-.steward-ask-orb svg { flex: none; color: var(--muted); }
-.steward-ask-dot { width: 5px; height: 5px; border-radius: var(--radius-pill); background: var(--warn); flex: none; }
-.steward-tray {
-  border-radius: var(--radius-lg);
-  overflow: hidden;
+.steward-dock-strip::before { left: 0; background: linear-gradient(to right, var(--bg) 24%, transparent); }
+.steward-dock-strip::after { right: 0; background: linear-gradient(to left, var(--bg) 24%, transparent); }
+.steward-dock-strip.has-left::before, .steward-dock-strip.has-right::after { opacity: 1; }
+.steward-ask-orb-row {
+  justify-content: flex-start;
+  padding: 4px 2px;
+  pointer-events: auto;
+  overscroll-behavior-x: contain;
+  overflow-anchor: none;
+  scroll-behavior: smooth;
+  scroll-padding-inline: 24px;
+}
+.steward-dock-strip.has-right .steward-ask-orb-row { padding-right: 20px; }
+.steward-ask-orb { pointer-events: auto; }
+.steward-tray.main-dock-tray { border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--surface); box-shadow: var(--shadow-card); overflow: hidden; }
+.steward-tray .main-dock-tray-title { font-size: 14px; }
+.steward-tray .main-dock-tray-title .main-dock-count { margin-left: 6px; color: var(--muted); }
+.steward-tray .main-dock-close { width: 36px; height: 36px; border-radius: var(--radius-sm); }
+.steward-tray-body {
+  max-height: min(46dvh, 380px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-strong) transparent;
 }
 .steward-tray-list {
-  max-height: min(46vh, 360px);
   margin: 0;
   padding: 0;
-  overflow-y: auto;
   list-style: none;
-  overscroll-behavior: contain;
 }
 .steward-tray-item + .steward-tray-item { border-top: 1px solid var(--border); }
 .steward-tray-row {
   display: flex;
   flex-direction: column;
   align-items: flex-start;
-  gap: 2px;
+  gap: 4px;
   width: 100%;
-  min-height: 40px;
-  padding: 9px 13px;
+  min-height: 52px;
+  padding: 12px 14px;
   border: 0;
   background: none;
   color: var(--text);
@@ -16022,8 +16069,8 @@ body:has(.menu-float) .pop-panel.overview-dock { opacity: 0; pointer-events: non
 .steward-tray-row:hover { background: var(--hover); }
 .steward-tray-title {
   max-width: 100%;
-  font-size: 12.5px;
-  font-weight: 560;
+  font-size: 14px;
+  font-weight: 500;
   color: var(--text);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -16089,8 +16136,10 @@ body:has(.menu-float) .pop-panel.overview-dock { opacity: 0; pointer-events: non
 @media (max-width: 640px) {
   .overview-goal-actions .overview-more,
   .overview-goal-actions .goal-lifecycle { min-height: 32px; }
-  .steward-composer-slot { padding: 0 12px calc(8px + var(--safe-bottom)); }
-  .steward-ask-orb { min-height: 36px; }
+  .steward-ask-orb { min-height: 36px; padding: 0 10px; font-size: 12.5px; }
+  .steward-tray { max-height: min(44dvh, 360px); display: flex; flex-direction: column; }
+  .steward-tray-body { max-height: min(38dvh, 310px); flex: 1 1 auto; min-height: 0; }
+  .steward-tray .main-dock-close { width: 44px; height: 44px; }
   .steward-tray-row, .steward-tray-more { min-height: 42px; }
 }
 
@@ -16135,7 +16184,7 @@ body:has(.menu-float) .pop-panel.overview-dock { opacity: 0; pointer-events: non
   gap: 10px;
   width: min(560px, calc(100% - 40px));
   margin: 0 auto;
-  padding: 64px 0 calc(116px + 6vh);
+  padding: 24px 0 calc(96px + 6vh);
   text-align: center;
 }
 .steward-greeting-mark { display: inline-flex; align-items: center; justify-content: center; margin-bottom: 2px; }
@@ -16161,14 +16210,25 @@ body:has(.menu-float) .pop-panel.overview-dock { opacity: 0; pointer-events: non
   overflow-y: auto;
   overscroll-behavior: contain;
   /* The column is centred by padding, not by narrowing the box, so the scrollbar is the pane's own.
-     Top & bottom clearances let messages sit cleanly below the floating glass topbar and above the composer. */
-  padding: calc(70px + var(--safe-top, 0px)) max(16px, calc((100% - var(--content-w)) / 2)) calc(136px + var(--safe-bottom, 0px));
+     Top & bottom clearances match regular chat's 24px rhythm and dynamically clear the composer. */
+  padding: 24px max(16px, calc((100% - var(--content-w)) / 2)) var(--steward-composer-clearance, calc(96px + var(--safe-bottom, 0px)));
+  scroll-padding-bottom: var(--steward-composer-clearance, calc(96px + var(--safe-bottom, 0px)));
   scrollbar-gutter: stable;
   scrollbar-width: thin;
   scrollbar-color: var(--border-strong) transparent;
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 16px;
+}
+
+@media (min-width: 900px) {
+  .steward-composer-slot {
+    padding: 8px 24px 18px;
+  }
+  .steward-messages {
+    padding-left: max(24px, calc((100% - var(--content-w)) / 2));
+    padding-right: max(24px, calc((100% - var(--content-w)) / 2));
+  }
 }
 
 /* The greeting replaces the pane; flex above would otherwise out-shout [hidden]. */
@@ -16176,15 +16236,6 @@ body:has(.menu-float) .pop-panel.overview-dock { opacity: 0; pointer-events: non
 
 /* The thread's own rows carry the conversation; the only addition is the live answer's cue. */
 .steward-chat .row.assistant.streaming .markdown { opacity: 0.9; }
-
-.steward-steps {
-  margin: 0;
-  padding: 0;
-  list-style: none;
-  color: var(--faint);
-  font-size: 12px;
-}
-.steward-steps li::before { content: '· '; }
 
 .goal-lifecycle-confirm { max-width: 420px; }
 .goal-lifecycle-summary { margin: 0 0 8px; font-size: 14px; }
@@ -16203,12 +16254,9 @@ body:has(.menu-float) .pop-panel.overview-dock { opacity: 0; pointer-events: non
 /* The current Goal at the top of the shared overview. */
 .loopx-group-head { cursor: default; }
 .loopx-group-head:hover { background: none; }
-.loopx-group-body { gap: 4px; padding: 2px 7px 7px; }
-.loopx-group-head .loopx-group-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); font-size: 13px; }
+.loopx-group-body { gap: 6px; padding: 0; }
 .loopx-group-name.gone { text-decoration: line-through; color: var(--muted); }
-.loopx-group-head .overview-summary { flex: none; max-width: 45%; overflow: hidden; text-overflow: ellipsis; }
-.loopx-group-line, .loopx-group-note { margin: 0; font-size: 12px; line-height: 1.4; color: var(--muted); }
-.loopx-group-open { margin-left: auto !important; }
+.loopx-group-line, .loopx-group-note { margin: 0; font-size: 12px; line-height: 1.45; color: var(--muted); }
 
 /* wb-sessions: the grey line above the composer while the desktop app still wakes this conversation. */
 .loopx-driven { margin: 0 4px 6px; font-size: 12px; line-height: 1.45; color: var(--muted); }

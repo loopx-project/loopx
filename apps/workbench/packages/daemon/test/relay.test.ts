@@ -7,8 +7,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHttpServer } from '../src/http.js';
 import { HostRegistry, type HostInfo } from '../src/hosts.js';
+import { MAX_WS_PUSH_BYTES } from '../src/relay.js';
 import { RelayClient } from '../src/relay-client.js';
 import type { ThreadManager } from '../src/threads.js';
+import WebSocket from 'ws';
 
 const TOKEN = 'hub-token-0123456789';
 const auth = { Authorization: `Bearer ${TOKEN}` };
@@ -195,4 +197,168 @@ test('the machine reconnects after the hub drops it, and removing it shuts it ou
   assert.equal((await fetch(`${hubBase}/api/hosts/build-box`, { method: 'DELETE', headers: auth })).status, 204);
   assert.equal((await fetch(`${hubBase}/api/relay/poll`, { method: 'POST', headers: { Authorization: `Bearer ${machine.token}` } })).status, 401);
   await waitFor(() => client!.status !== 'online');
+});
+
+test('direct WS task push eliminates steady-state poll RTTs, reuses keep-alive connections, and falls back for oversized tasks', async () => {
+  const added = (await (await fetch(`${hubBase}/api/hosts`, {
+    method: 'POST',
+    headers: { ...auth, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ label: 'Fast box' }),
+  })).json()) as HostInfo & { token: string };
+
+  let pollCount = 0;
+  const resultRemotePorts = new Set<number>();
+  const observer = (req: import('node:http').IncomingMessage) => {
+    if (req.url === '/api/relay/poll') pollCount += 1;
+    if (req.url?.startsWith('/api/relay/tasks/') && req.url.endsWith('/result') && req.socket.remotePort) {
+      resultRemotePorts.add(req.socket.remotePort);
+    }
+  };
+  hubServer.on('request', observer);
+
+  const fastClient = new RelayClient({ hubUrl: hubBase, token: added.token, socket: nodeSocket, version: 'node-fast', retryMs: 50 });
+  try {
+    fastClient.start();
+    await waitFor(async () => (await listHosts()).find((h) => h.id === added.id && h.status === 'online'));
+    // Wait briefly for the initial connect drain poll to settle before measuring steady state.
+    await new Promise((r) => setTimeout(r, 80));
+    const pollsAfterConnect = pollCount;
+
+    for (let i = 0; i < 4; i++) {
+      const res = await fetch(`${hubBase}/api/hosts/${added.id}/proxy/agents`, { headers: auth });
+      assert.equal(res.status, 200);
+      assert.deepEqual(await res.json(), [{ id: 'pi', seen: null }]);
+    }
+    assert.equal(pollCount, pollsAfterConnect, 'steady-state direct-pushed requests perform zero /api/relay/poll round-trips');
+    assert.ok(resultRemotePorts.size < 4, `expected keep-alive socket reuse across 4 result posts, saw ${resultRemotePorts.size} distinct ports`);
+
+    // Oversized task spec (> MAX_WS_PUSH_BYTES) falls back to wakeup + /api/relay/poll without failing the WS frame cap.
+    const bigInput = 'a'.repeat(MAX_WS_PUSH_BYTES + 4096);
+    const run = await hosts.exec(added.id, 'wc -c', { input: bigInput });
+    assert.equal(run.code, 0);
+    assert.equal(Number(run.stdout.toString().trim()), bigInput.length);
+    assert.ok(pollCount > pollsAfterConnect, 'oversized task fell back to /api/relay/poll');
+  } finally {
+    hubServer.off('request', observer);
+    fastClient.stop();
+    await fetch(`${hubBase}/api/hosts/${added.id}`, { method: 'DELETE', headers: auth });
+  }
+});
+
+test('legacy nodes without push capability still receive wakeup nudges and claim via poll', async () => {
+  const added = (await (await fetch(`${hubBase}/api/hosts`, {
+    method: 'POST',
+    headers: { ...auth, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ label: 'Legacy box' }),
+  })).json()) as HostInfo & { token: string };
+
+  const wsUrl = `${hubBase.replace(/^http/, 'ws')}/api/relay/connect`;
+  const ws = new WebSocket(wsUrl, { headers: { Authorization: `Bearer ${added.token}` }, perMessageDeflate: false });
+  const receivedTypes: string[] = [];
+  try {
+    await new Promise<void>((resolve, reject) => {
+      ws.once('open', () => {
+        ws.send(JSON.stringify({ type: 'hello', version: 'legacy-node', hostname: 'legacy' }));
+        resolve();
+      });
+      ws.once('error', reject);
+    });
+    await waitFor(async () => (await listHosts()).find((h) => h.id === added.id && h.status === 'online'));
+
+    const wakeupSeen = new Promise<void>((resolve) => {
+      ws.on('message', (raw) => {
+        const msg = JSON.parse(String(raw)) as { type?: string };
+        if (msg.type) receivedTypes.push(msg.type);
+        if (msg.type === 'wakeup') resolve();
+      });
+    });
+
+    const pendingReq = fetch(`${hubBase}/api/hosts/${added.id}/proxy/agents`, { headers: auth });
+    await wakeupSeen;
+    assert.deepEqual(receivedTypes, ['wakeup'], 'legacy node gets wakeup nudge instead of direct task push');
+
+    const pollRes = await fetch(`${hubBase}/api/relay/poll`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${added.token}` },
+    });
+    assert.equal(pollRes.status, 200);
+    const { tasks } = (await pollRes.json()) as { tasks: Array<{ id: string }> };
+    assert.equal(tasks.length, 1);
+
+    const postRes = await fetch(`${hubBase}/api/relay/tasks/${tasks[0]!.id}/result`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${added.token}`,
+        'x-relay-status': '200',
+        'x-relay-headers': Buffer.from(JSON.stringify({ 'content-type': 'application/json' })).toString('base64'),
+      },
+      body: JSON.stringify([{ id: 'legacy-ok' }]),
+    });
+    assert.equal(postRes.status, 204);
+
+    const clientRes = await pendingReq;
+    assert.equal(clientRes.status, 200);
+    assert.deepEqual(await clientRes.json(), [{ id: 'legacy-ok' }]);
+  } finally {
+    ws.terminate();
+    await fetch(`${hubBase}/api/hosts/${added.id}`, { method: 'DELETE', headers: auth });
+  }
+});
+
+test('18+ concurrent open SSE streams never starve short HTTP requests or poll fallback while short replies still reuse keep-alive sockets', async () => {
+  const added = (await (await fetch(`${hubBase}/api/hosts`, {
+    method: 'POST',
+    headers: { ...auth, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ label: 'Stream box' }),
+  })).json()) as HostInfo & { token: string };
+
+  const controllers: AbortController[] = [];
+  const shortResultPorts = new Set<number>();
+  let observeShortResults = false;
+  const observer = (req: import('node:http').IncomingMessage) => {
+    if (observeShortResults && req.url?.startsWith('/api/relay/tasks/') && req.url.endsWith('/result') && req.socket.remotePort) {
+      shortResultPorts.add(req.socket.remotePort);
+    }
+  };
+  hubServer.on('request', observer);
+
+  const streamClient = new RelayClient({ hubUrl: hubBase, token: added.token, socket: nodeSocket, version: 'node-stream', retryMs: 50 });
+  try {
+    streamClient.start();
+    await waitFor(async () => (await listHosts()).find((h) => h.id === added.id && h.status === 'online'));
+
+    // Hold 18 concurrent SSE streams open (exceeding the old maxSockets: 16 cap).
+    const opened = await Promise.all(Array.from({ length: 18 }, async () => {
+      const controller = new AbortController();
+      controllers.push(controller);
+      const res = await fetch(`${hubBase}/api/hosts/${added.id}/proxy/stream`, { headers: auth, signal: controller.signal });
+      assert.equal(res.status, 200);
+      assert.equal(res.headers.get('content-type'), 'text/event-stream');
+      const reader = res.body!.getReader();
+      const { value } = await reader.read();
+      assert.equal(Buffer.from(value!).toString(), 'data: first\n\n');
+      return reader;
+    }));
+    assert.equal(opened.length, 18);
+
+    // While all 18 SSE streams remain open, consecutive short HTTP requests complete immediately and reuse keep-alive sockets.
+    observeShortResults = true;
+    for (let i = 0; i < 4; i++) {
+      const res = await fetch(`${hubBase}/api/hosts/${added.id}/proxy/agents`, { headers: auth, signal: AbortSignal.timeout(5_000) });
+      assert.equal(res.status, 200);
+      assert.deepEqual(await res.json(), [{ id: 'pi', seen: null }]);
+    }
+    assert.ok(shortResultPorts.size < 4, `expected keep-alive socket reuse across 4 short replies while 18 SSE streams are open, saw ${shortResultPorts.size} distinct ports`);
+
+    // An oversized exec requiring POST /api/relay/poll also completes immediately without head-of-line blocking.
+    const bigInput = 'b'.repeat(MAX_WS_PUSH_BYTES + 4096);
+    const run = await hosts.exec(added.id, 'wc -c', { input: bigInput, timeoutMs: 5_000 });
+    assert.equal(run.code, 0);
+    assert.equal(Number(run.stdout.toString().trim()), bigInput.length);
+  } finally {
+    hubServer.off('request', observer);
+    for (const controller of controllers) controller.abort();
+    streamClient.stop();
+    await fetch(`${hubBase}/api/hosts/${added.id}`, { method: 'DELETE', headers: auth });
+  }
 });

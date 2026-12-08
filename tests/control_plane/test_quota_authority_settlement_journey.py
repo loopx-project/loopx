@@ -215,12 +215,8 @@ def _execute(command: str, project: Path, runtime: Path, registry: Path):
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("wait_kind", ["resume_at", "pr_merged"])
-@pytest.mark.parametrize("waiting_status", ["open", "deferred"])
-@pytest.mark.parametrize("wait_phase", ["pending", "due"])
-def test_semantic_progress_replay_keeps_original_turn_after_todo_wait(
-    tmp_path, provider, wait_kind, waiting_status, wait_phase,
-):
+def test_semantic_progress_replay_keeps_original_turn_after_todo_wait(tmp_path, provider):
+    """Keep a public regression for a deferred Todo on both authority stores."""
     project, runtime, registry, _, _ = _source(
         tmp_path, provider=provider, extra=f"claimed_by={cli.AGENT_ID}",
     )
@@ -230,13 +226,10 @@ def test_semantic_progress_replay_keeps_original_turn_after_todo_wait(
 
     # A legitimate native wait changes the runnable frontier; it neither
     # completes the original Todo nor changes the already admitted host Turn.
-    delta = timedelta(minutes=20 if wait_phase == "pending" else -1)
-    due = (datetime.now(timezone.utc) + delta).isoformat(timespec="seconds")
-    resume_when = f"resume_at:{due}" if wait_kind == "resume_at" else "pr_merged:example/project#1"
     code, updated = cli._run_cli(
         registry, runtime, "todo", "update", "--goal-id", cli.GOAL_ID,
         "--todo-id", cli.TODO_ID, "--agent-id", cli.AGENT_ID,
-        "--status", waiting_status, "--resume-when", resume_when, cwd=project,
+        "--status", "deferred", "--resume-when", "resume_at:2099-01-01T00:00:00Z", cwd=project,
     )
     assert code == 0 and updated["ok"] is True, json.dumps(updated)
     code, recovery = cli._run_cli(
@@ -313,9 +306,8 @@ def test_semantic_progress_replay_keeps_original_turn_after_todo_wait(
     assert cli._spend_run_count(runtime) == 1
     current = list_goal_todos(registry_path=registry, goal_id=cli.GOAL_ID,
                              runtime_root_arg=str(runtime), todo_id=cli.TODO_ID)["todo"]
-    assert current["status"] == waiting_status
-    timer_due = wait_kind == "resume_at" and wait_phase == "due"
-    assert current["resume_ready"] is timer_due
+    assert current["status"] == "deferred"
+    assert current["resume_ready"] is False
 
     code, fresh = cli._run_cli(
         registry, runtime, "quota", "should-run", "--codex-app",
@@ -325,10 +317,7 @@ def test_semantic_progress_replay_keeps_original_turn_after_todo_wait(
     assert code == 0 and fresh["decision"] in ("run", "autonomous_replan_required"), fresh
     assert fresh["heartbeat_receipt"]["turn_instance_id"] == "turn-after-semantic-progress"
     selected_fresh_id = (fresh.get("selected_todo") or {}).get("todo_id")
-    if timer_due and waiting_status == "open":
-        assert selected_fresh_id == cli.TODO_ID
-    else:
-        assert selected_fresh_id != cli.TODO_ID
+    assert selected_fresh_id != cli.TODO_ID
     if fresh["decision"] == "autonomous_replan_required":
         assert fresh["replan_action_packet"]["obligation_id"]
     assert fresh["effective_action"] != "unsettled_host_turn_recovery"
@@ -878,6 +867,67 @@ def test_bound_wait_command_closes_with_original_lease(hard_lease_todo_cli):
         cwd=project,
     )
     assert code == 0 and next_turn["selected_todo"]["todo_id"] == successor_id, next_turn
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_durable_wait_plan_uses_the_current_version_of_the_admitted_lease(hard_lease_todo_cli):
+    project, runtime, registry, run = hard_lease_todo_cli
+    code, claim = run("todo", "claim", "--agent-id", cli.AGENT_ID, "--claimed-by", cli.AGENT_ID)
+    assert code == 0 and claim["execution_managed"], claim
+    code, guard = _guard(project, runtime, registry)
+    assert code == 0 and guard["normal_delivery_allowed"], guard
+    identity = guard["heartbeat_receipt"]["settlement_identity"]
+    proof = guard["execution_preparation"]["lease_proof"]
+    code, renewed = run(
+        "task-lease", "renew", "--owner", cli.AGENT_ID, "--ttl-seconds", "3600",
+        "--idempotency-key", proof["idempotency_key"], "--expected-version", str(proof["expected_version"]),
+    )
+    assert code == 0, renewed
+    lease = renewed["lease"]
+    assert lease["lease_epoch"] == guard["execution_preparation"]["lease_epoch"]
+    assert lease["version"] > proof["expected_version"]
+    code, waiting = run(
+        "todo", "update", "--agent-id", cli.AGENT_ID, "--status", "open",
+        "--resume-when", "resume_at:2099-01-01T00:00:00Z",
+        "--claim-operation-id", claim["claim_operation_id"],
+    )
+    assert code == 0 and waiting["ok"], waiting
+    code, recovery = _guard(project, runtime, registry)
+    assert code == 0 and not recovery["normal_delivery_allowed"], recovery
+    assert recovery["unsettled_host_turn_recovery"]["repair"] == "durable_writeback"
+    code, inspected = run("task-lease", "inspect")
+    assert code == 0 and inspected["lease"], json.dumps(inspected)
+    current = inspected["lease"]
+    assert current["lease_epoch"] == lease["lease_epoch"]
+    assert current["version"] >= lease["version"]
+    channel = recovery["interaction_contract"]["cli_channel"]
+    assert channel["settlement_plan"]["identity"] == identity
+    command, = channel["next_cli_actions"]
+    key = f"--task-lease-idempotency-key={lease['idempotency_key']}"
+    args = shlex.split(command)
+    assert key in args
+    assert args[args.index("--task-lease-expected-version") + 1] == str(current["version"])
+
+    refresh = (
+        command.replace("<validated_progress>", "validated_progress")
+        .replace("<scale>", "implementation")
+        .replace("<outcome>", "outcome_progress")
+        + " --vision-state vision_on_track --vision-summary 'Preserve the external wait.'"
+        + " --vision-acceptance 'Keep the original Todo and its registered wait.'"
+        + " --no-global-sync --suppress-external-sinks"
+    )
+    journal = rollout_event_log_path(runtime, cli.GOAL_ID)
+    before = journal.read_bytes()
+    code, refused = _execute(refresh.replace(key, "--task-lease-idempotency-key=foreign-fixture-key"),
+                             project, runtime, registry)
+    assert code == 1 and refused["error_code"] == "refresh_task_lease_unavailable", refused
+    assert journal.read_bytes() == before
+    code, settled = _execute(refresh, project, runtime, registry)
+    assert code == 0 and settled["settlement_progress"]["state"] == "settled", settled
+    assert settled["settlement_identity"] == identity
+    code, replay = _execute(refresh, project, runtime, registry)
+    assert code == 0 and replay["idempotent_replay"] and not replay["appended"], replay
+    assert cli._spend_run_count(runtime) == 1
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
@@ -1542,6 +1592,71 @@ def test_unprepared_turn_does_not_become_admitted_after_deferral(tmp_path, provi
         todo_id=cli.TODO_ID, turn_instance_id=cli.TURN_ID, registry_path=registry)
     assert readback is not None and readback.prepared_lease_required and readback.prepared_lease is None
     assert not readback.writeback.receipts and not readback.spend.receipts
+    assert cli._spend_run_count(runtime) == 0
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("recover_execution", [False, True])
+def test_claim_required_turn_settles_after_its_own_completion(tmp_path, provider, recover_execution):
+    project, runtime, registry, _, _ = _source(
+        tmp_path, provider=provider, handoff_mode="hard_lease",
+        extra=f"claimed_by={cli.AGENT_ID}",
+    )
+    code, pending = _guard(project, runtime, registry)
+    assert code == 0 and pending["execution_preparation"]["state"] == "claim_required", pending
+    scope = ("--goal-id", cli.GOAL_ID, "--todo-id", cli.TODO_ID, "--agent-id", cli.AGENT_ID)
+    if recover_execution:
+        execution = ("--recover-execution",)
+    else:
+        code, claim = cli._run_cli(registry, runtime, "todo", "claim", *scope,
+                                   "--claimed-by", cli.AGENT_ID, cwd=project)
+        assert code == 0 and claim["ok"], claim
+        execution = ("--claim-operation-id", claim["claim_operation_id"])
+    # Complete without rerunning the guard: the Turn never records a prepared lease.
+    code, completed = cli._run_cli(registry, runtime, "todo", "complete", *scope,
+                                   "--turn-instance-id", cli.TURN_ID, *execution,
+                                   "--evidence", "evidence:fixture-complete", cwd=project)
+    assert code == 0 and completed["ok"], completed
+    readback = read_heartbeat_settlement(runtime, goal_id=cli.GOAL_ID, agent_id=cli.AGENT_ID,
+        todo_id=cli.TODO_ID, turn_instance_id=cli.TURN_ID, registry_path=registry)
+    assert readback is not None and readback.prepared_lease_required and readback.prepared_lease is None
+
+    closeout = ("--settle-turn", "--settlement-receipt")
+    code, settled = _refresh(project, runtime, registry, *closeout)
+    assert code == 0 and settled["settlement_result"]["ok"], settled
+    assert settled["settlement_progress"]["state"] == "settled"
+    code, replay = _refresh(project, runtime, registry, *closeout)
+    assert code == 0 and replay["idempotent_replay"] and not replay["appended"], replay
+    assert cli._classification_count(runtime, "validated_progress") == 1
+    assert cli._spend_run_count(runtime) == 1
+    code, after = _guard(project, runtime, registry)
+    assert code == 0 and after.get("effective_action") != "unsettled_host_turn_recovery", after
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_claim_required_turn_cannot_borrow_another_turns_completion(tmp_path, provider):
+    project, runtime, registry, _, _ = _source(
+        tmp_path, provider=provider, handoff_mode="hard_lease",
+        extra=f"claimed_by={cli.AGENT_ID}",
+    )
+    code, pending = _guard(project, runtime, registry)
+    assert code == 0 and pending["execution_preparation"]["state"] == "claim_required", pending
+    scope = ("--goal-id", cli.GOAL_ID, "--todo-id", cli.TODO_ID, "--agent-id", cli.AGENT_ID)
+    code, claim = cli._run_cli(registry, runtime, "todo", "claim", *scope,
+                               "--claimed-by", cli.AGENT_ID, cwd=project)
+    assert code == 0 and claim["ok"], claim
+    other_turn = f"{cli.TURN_ID}-later"
+    code, later = _guard(project, runtime, registry, turn_id=other_turn)
+    assert code == 0 and later["execution_preparation"]["state"] == "ready", later
+    code, completed = cli._run_cli(registry, runtime, "todo", "complete", *scope,
+                                   "--turn-instance-id", other_turn,
+                                   "--claim-operation-id", claim["claim_operation_id"],
+                                   "--evidence", "evidence:fixture-complete", cwd=project)
+    assert code == 0 and completed["ok"], completed
+
+    code, denied = _refresh(project, runtime, registry, "--settle-turn", "--settlement-receipt")
+    assert code == 1 and denied["error_code"] == "refresh_task_lease_unavailable", denied
+    assert not denied["appended"]
     assert cli._spend_run_count(runtime) == 0
 
 

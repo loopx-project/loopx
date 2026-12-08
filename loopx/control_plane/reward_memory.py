@@ -62,13 +62,12 @@ def enabled_reward_memory_automation(
     elif "turn_envelope" not in payload:
         # App guards carry the same verified capability projection directly;
         # they are not host requests and do not contain a TurnEnvelope.
-        receipt = payload.get("heartbeat_receipt")
+        from .quota.heartbeat_receipt import turn_context_heartbeat_receipt
+
+        receipt = turn_context_heartbeat_receipt(payload)
         identity = payload.get("agent_identity")
         if (
-            payload.get("ok") is not True
-            or payload.get("should_run") is not True
-            or not isinstance(receipt, Mapping)
-            or receipt.get("status") not in {"committed", "replayed"}
+            receipt is None
             or not receipt.get("turn_instance_id")
             or not isinstance(identity, Mapping)
             or identity.get("registered") is not True

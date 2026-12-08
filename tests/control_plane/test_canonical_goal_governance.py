@@ -9,8 +9,8 @@ from canonical_authority_fixture import initialize_canonical_authority
 from test_goal_amendment_proposal import _write_fixture, _proposal, _admit, GOAL_ID
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
 from loopx.control_plane.coordination.local_authority import LocalCoordinationAuthorityUnavailable
-from loopx.control_plane.goals.shared_goal_alignment import project_shared_goal_alignment
-from loopx.control_plane.goals import shared_goal_work_source
+from loopx.cli_commands.shared_goal_alignment import project_shared_goal_alignment
+from loopx.cli_commands import shared_goal_alignment as cli_shared_goal_alignment
 from loopx.control_plane.testing.canary_harness import run_json_cli_result
 
 
@@ -128,18 +128,16 @@ def test_amendment_uses_one_snapshot_and_cannot_revive_a_display_only_todo(tmp_p
     with pytest.raises(ValueError, match="not open"):
         _admit(paths, proposal)
     proposal = _proposal(paths, {"affected_todo_ids": ["todo_current"]})
-    original = shared_goal_work_source.read_canonical_todos_if_promoted
-    reads = []
-    def capture(**kwargs):
-        result = original(**kwargs)
-        reads.append(result["provider_revision"])
-        # A concurrent change after this read must not cause a second snapshot
-        # for inventory after alignment has already selected a different basis.
+    original = cli_shared_goal_alignment.effect_runtime_result
+    rpc_methods = []
+    def capture(method, params):
+        rpc_methods.append(method)
+        result = original(method, params)
         _mutate_provider(paths)
         return result
-    monkeypatch.setattr(shared_goal_work_source, "read_canonical_todos_if_promoted", capture)
+    monkeypatch.setattr(cli_shared_goal_alignment, "effect_runtime_result", capture)
     result = _admit(paths, proposal)
-    assert len(reads) == 1
+    assert rpc_methods == ["goal.amendment_proposal.submit"]
     assert result["admission"] == "admitted"
     assert result["canonical_effect"] == "none"  # Snapshot admission is not a commit-time CAS.
 

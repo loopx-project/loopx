@@ -47,7 +47,6 @@ def event_ledger_event_class(
     run_has_external_evidence_watch_signal: RunPredicate,
     decision_classifications: set[str],
     evidence_classifications: set[str],
-    evidence_hints: tuple[str, ...],
     state_classifications: set[str],
 ) -> str:
     classification = str(run.get("classification") or "").lower()
@@ -67,8 +66,6 @@ def event_ledger_event_class(
         return "evidence"
     if run_has_external_evidence_watch_signal(run):
         return "evidence"
-    if any(hint in classification for hint in evidence_hints):
-        return "evidence"
     if any(
         key in run
         for key in (
@@ -84,6 +81,9 @@ def event_ledger_event_class(
         return "evidence"
     if classification in state_classifications or classification.endswith("_refreshed"):
         return "state"
+    monitor_event = run.get("monitor_event")
+    if isinstance(monitor_event, dict) and monitor_event.get("event_type") == "quota_monitor_poll":
+        return "evidence"
     return "work"
 
 

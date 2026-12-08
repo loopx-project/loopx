@@ -143,7 +143,8 @@ def _shared_complete_host_request(_shared_complete_host_request_seed):
     return deepcopy(legacy), deepcopy(contract)
 
 
-def test_staged_turn_capture_binds_exact_bytes_before_publication(_shared_complete_host_request, tmp_path):
+@pytest.mark.parametrize("host", ["generic-cli", "codex-app-server"])
+def test_staged_turn_capture_binds_exact_bytes_before_publication(_shared_complete_host_request, tmp_path, host):
     from loopx.control_plane.turn_driver.decision_capture import private_capture_supported
     from loopx.control_plane.turn_driver.driver import build_loopx_turn_plan
 
@@ -151,13 +152,20 @@ def test_staged_turn_capture_binds_exact_bytes_before_publication(_shared_comple
         pytest.skip("private byte-bound readers are unavailable")
     _, original = _shared_complete_host_request
     plan = build_loopx_turn_plan(original,
-        host="generic-cli", execution_mode="isolated-headless", turn_instance_id="staged-byte-digest")
+        host=host, execution_mode="isolated-headless", turn_instance_id="staged-byte-digest")
     staged = stage_turn_decision_capture(plan, journal_path=tmp_path / "verified.json",
         decision=original, existing_journal=False)
     digest = staged.plan["detail_ref"]["captured_decision"]["sha256"]
     assert not staged.path.exists()
     assert staged.publish() == staged.plan
     assert hashlib.sha256(staged.path.read_bytes()).hexdigest() == digest
+
+    historical = json.loads(json.dumps(staged.plan))
+    historical["detail_ref"]["captured_decision"].pop("sha256")
+    restored = stage_turn_decision_capture(
+        historical, journal_path=tmp_path / "verified.json", decision=None, existing_journal=True,
+    )
+    assert "sha256" not in restored.plan["detail_ref"]["captured_decision"]
 
     changed = stage_turn_decision_capture(plan, journal_path=tmp_path / "changed.json",
         decision=original, existing_journal=False)
@@ -891,6 +899,12 @@ def test_real_host_reads_original_capture_after_source_change(
     else:
         assert original.endswith(b"\n") and b"\n" not in original[:-1]
     source_a = json.loads(original)
+
+    def restore_original_capture():
+        descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(descriptor, "wb") as snapshot:
+            snapshot.write(original)
+
     assert_host_task_context(request, source_a)
     assert source_a["goal_id"] == f.GOAL_ID
     assert source_a["agent_identity"]["agent_id"] == f.AGENT_ID
@@ -965,7 +979,7 @@ def test_real_host_reads_original_capture_after_source_change(
             assert (workspace / "received.txt").read_bytes() == received_before
             assert f._quota_spend_count(runtime) == 0
             path.unlink()
-            path.write_bytes(original)
+            restore_original_capture()
         for corrupt in (True, False):
             if corrupt:
                 path.write_text(json.dumps({**source_a, "reason": "replaced evidence"}))
@@ -975,7 +989,7 @@ def test_real_host_reads_original_capture_after_source_change(
             assert code == 1, rejected
             assert (workspace / "received.txt").read_bytes() == received_before
             assert f._quota_spend_count(runtime) == 0
-            path.write_bytes(original)
+            restore_original_capture()
         # The snapshot remains readable when live work changes. Launching it
         # again also requires the current Todo to match the original work.
         if restore_live_work:
@@ -1019,7 +1033,7 @@ def test_real_host_reads_original_capture_after_source_change(
             staged.publish()
     else:
         assert complete_host_input(build_loopx_turn_host_request(staged.publish()))["detail_ref"] == source_detail
-    path.write_bytes(original)
+    restore_original_capture()
     path.write_text(json.dumps({**source_a, "reason": "changed during admission"}))
     changed = path.read_bytes()
     with pytest.raises(ValueError, match="changed before publication"):
@@ -1029,7 +1043,7 @@ def test_real_host_reads_original_capture_after_source_change(
     with pytest.raises(ValueError, match="missing"):
         staged.publish()
     assert not path.exists()
-    path.write_bytes(original)
+    restore_original_capture()
     assert complete_host_input(build_loopx_turn_host_request(staged.publish()))["detail_ref"] == source_detail
     assert path.read_bytes() == original
     # Corrupt/missing evidence cannot be replaced by the caller's new guard.
@@ -1998,11 +2012,13 @@ def test_complete_codex_launch_shares_input_check_only_within_attempt(
     normalizer = codex_cli.normalize_codex_result
     expected_source = request["work_contract"]
 
-    def normalize_after_provider(request, result):
+    def normalize_after_provider(request, result, *, native_session_id=None):
         nonlocal phase
         assert phase == "prepare"
+        if not operation_tools:
+            assert isinstance(native_session_id, str) and native_session_id
         phase = "result"
-        return normalizer(request, result)
+        return normalizer(request, result, native_session_id=native_session_id)
 
     def observe(method, arguments, **kwargs):
         if arguments.get("operation") in {"host_context", "host_dispatch_context", "validate_complete"}:

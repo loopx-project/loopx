@@ -38,6 +38,62 @@ from loopx.capabilities.manager_context.tracking import query
 from loopx.chat_store import ChatSessionStore
 
 
+@pytest.mark.parametrize("raw_path", [
+    r"\\?\D:\Peer inbox #1%\messages.sqlite3",
+    r"\\?\UNC\server\share\Peer inbox #1%\messages.sqlite3",
+    r"\\server\share\Peer inbox #1%\messages.sqlite3",
+])
+def test_peer_mailbox_uri_preserves_windows_native_paths(raw_path, monkeypatch):
+    import sqlite3
+    from pathlib import PureWindowsPath
+    from types import SimpleNamespace
+    from urllib.parse import unquote_to_bytes, urlsplit
+
+    from loopx.control_plane.collaboration import peer_mailbox
+
+    path = PureWindowsPath(raw_path)
+    native_database = SimpleNamespace(absolute=lambda: path)
+    connect = sqlite3.connect
+    addresses = []
+
+    def open_local(address, *, uri):
+        assert uri
+        addresses.append(address)
+        return connect(":memory:")
+
+    monkeypatch.setattr(peer_mailbox.sqlite3, "connect", open_local)
+    with peer_mailbox._connection(native_database, write=True):
+        pass
+
+    address, = addresses
+    uri = urlsplit(address)
+    assert (uri.scheme, uri.netloc, uri.query) == ("file", "", "mode=rw")
+    assert unquote_to_bytes(uri.path) == os.fsencode(path)
+
+
+def test_peer_mailbox_reopen_preserves_mode_and_address(tmp_path):
+    import sqlite3
+    from loopx.control_plane.collaboration import peer_mailbox
+    from loopx.control_plane.runtime.file_paths import windows_extended_path
+
+    root = windows_extended_path(tmp_path / ("a" * 108) / ("b" * 108) / "peer #1%")
+    database = root / peer_mailbox.DATABASE
+    database.parent.mkdir(parents=True)
+    with pytest.raises(OSError, match="peer mailbox transaction failed"):
+        with peer_mailbox._connection(database, write=True):
+            pytest.fail("reopening a missing mailbox must fail")
+    assert not database.exists()
+    database.parent.rmdir()
+    assert peer_mailbox._database(root, create=True) == database
+    with peer_mailbox._connection(database, write=True) as connection:
+        connection.execute("CREATE TABLE example (value TEXT)")
+        connection.execute("INSERT INTO example VALUES ('original')")
+    with peer_mailbox._connection(database) as connection:
+        assert connection.execute("SELECT value FROM example").fetchone() == ("original",)
+        with pytest.raises(sqlite3.OperationalError, match="readonly"):
+            connection.execute("DELETE FROM example")
+
+
 @pytest.fixture
 def scenario(tmp_path):
     registry = tmp_path / "registry.json"
@@ -852,10 +908,20 @@ def test_invalid_brief_retry_does_not_create_another_manager_request(scenario):
     assert len(pending(root, "delivery", "builder")["items"]) == 1
 
 
+@pytest.mark.parametrize("exact", [False, True], ids=["legacy", "goal-instance"])
 def test_input_versions_follow_receiver_worktree_and_reject_unrelated_workspace(
-    scenario, tmp_path
+    scenario, tmp_path, exact,
 ):
     root, registry, brief, *_ = scenario
+    if exact:
+        from loopx.control_plane.projects.registry_codec import source_session_registry_transaction
+
+        data = json.loads(registry.read_text())
+        data["goals"][0]["goal_instance_id"] = "ginst_" + "a" * 32
+        data.update(profile_id="source_session_v1", session_bindings=[], session_receipts=[], lifetime_receipts=[])
+        registry = root / "exact-source" / "registry.json"
+        with source_session_registry_transaction(registry, operation="test_create_exact_source", create=lambda: data) as transaction:
+            transaction.commit(transaction.payload_copy())
 
     def git(*args):
         subprocess.run(["git", "-C", str(root), *args], check=True, capture_output=True)
@@ -883,8 +949,11 @@ def test_input_versions_follow_receiver_worktree_and_reject_unrelated_workspace(
     outside.mkdir()
     result = input_readiness(registry, "delivery", brief, workspace=outside)[0]
     assert result["status"] == "available" and result["basis"] == "goal_workspace"
+    subprocess.run(["git", "-C", str(outside), "init", "-b", "main"], check=True, capture_output=True)
     (outside / "inputs").mkdir()
     (outside / "inputs/demand.csv").write_text("configured delegation version")
+    result = input_readiness(registry, "delivery", brief, workspace=outside)[0]
+    assert result["status"] == "available" and result["basis"] == "goal_workspace"
     result = input_readiness(
         registry,
         "delivery",
@@ -1568,6 +1637,9 @@ def test_cold_peer_snapshot_roundtrip_with_consumed_and_pending_results(scenario
     assert not (owner / DATABASE).exists()
     assert json.loads(route_projection.read_text())["source_agent_id"] == "builder"
     assert (original / PROVISIONED).is_file() and not (owner / PROVISIONED).exists()
+    replayed = request(root, registry, "delivery", "builder", "reviewer", "inspect", brief)
+    assert replayed["replayed"] and replayed["request_id"] == rid
+    assert not (owner / DATABASE).exists()
     assert [item["text"] for item in returns(root, "delivery", "builder")["items"]] == ["Updated result"]
     legacy = owner.with_name("legacy")
     owner.rename(legacy)

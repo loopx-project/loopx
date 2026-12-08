@@ -190,31 +190,34 @@ never claimed as shipped `main` defaults):
   zero-ceremony progressive entry and Bitter-Lesson subtraction discipline; and
   **(M3)** hard write-boundary isolation between solver agents and adjudicating
   verifiers, held-out sets, and public/private boundary scans.
-- **`L1` Product Domains -> `L2` Human-Defined Top-10 Canonical Journeys (`J01`–`J10`) & Benchmarks:**
-  1. *Workbench Chat:* `J01` zero-config startup, existing `:8767` Core reuse &
-     zero-copy local session import; `J02` multi-host streaming chat, in-flight
-     `Stop/Steer/Queue` & 1-click `0-Token Fork`.
-  2. *Workbench Loop:* `J03` 1-click `promote_attach` to Goal-backed `loop`,
-     supervision bar & 15 inline typed approval cards; `J04` same `(Goal, Agent)`
-     original conversation fast-lane chat + slow-lane `native_turn` +
-     unobstructed `/stop`; `J05` isolated-Origin CSP sandbox HTML report review
-     with zero read-side mutation + 6-tuple `Explore` multi-arm comparison.
-  3. *Lark / Feishu Collaboration:* `J06` repo-external `lark-bridge` loopback
+- **`L1` Product Domains -> `L2` Canonical Journeys (`J01`–`J10`) & Benchmarks:**
+  High-level public product domain contracts live in `pack_loopx.ts`, while
+  deep L2/L3 acceptance specifications and private suites live out-of-tree in
+  private `DomainVerifyTreePack` repositories such as
+  `loopx-project/loopx-verify-trees`:
+  1. *Workbench Chat:* `J01` zero-config startup, single-daemon loopback Core
+     reuse & pointer-based local session import; `J02` multi-host streaming
+     chat, in-flight `Stop/Steer/Queue` & prefix-preserving Fork.
+  2. *Workbench Loop:* `J03` session-to-Goal promotion, supervision bar & inline
+     typed approval gates; `J04` dual-lane foreground chat + background governed
+     `native_turn` with unobstructed `/stop`; `J05` sandboxed read-only artifact
+     review (zero read-side mutation) & multi-arm `Explore` provenance
+     comparison.
+  3. *Lark / Feishu Collaboration:* `J06` repo-external IM bridge loopback
      connect & dual-surface confirmed `listening` vs. unconfirmed state parity;
-     `J07` 3-tier group binding, flat main-group 3-point low-noise discipline &
-     dual-`@` active-worker deduplication; `J08` in-flight steering, one-time
-     claim card gate & post-archive exact-audience original-route return.
+     `J07` isolated channel/thread routing, low-noise milestone emission &
+     active-worker deduplication; `J08` in-flight steering, single-use claim
+     gate & post-archive exact-audience original-route return.
   4. *Global Steward (`DOM-D`):* `J09` cross-Goal truthful triage distinguishing
-     `user_gate` / `user_action` / `agent_work` / unverified dependencies + up
-     to 32 independent `(goal_id, agent_id)` `context_handoff` dispatches; `J10`
-     zero-spend quiet `continuous_monitor`, `[window_start, window_end)`
-     periodic report reconciliation & multi-account entitlement / cross-bot loop
-     circuit breakers—composed with the Steward context-continuity subsystem
-     branches (`S1` lossless multi-section capture, `S2` commit-after-completion
-     delta & rollover re-framing, `S3` `manager_input_matches` source binding,
-     `S4` `not_read` honesty, `S5` primed boilerplate preservation, and `S6`
-     behavior-gated token-efficiency ratchets,
-     [PR #10290](https://github.com/loopx-project/loopx/pull/10290)).
+     `user_gate` / `user_action` / `agent_work` / unverified dependencies &
+     independent scoped handoff dispatches; `J10` zero-spend quiet
+     `continuous_monitor`, bounded-window report reconciliation & entitlement /
+     loop circuit breakers—composed with the Steward context-continuity
+     subsystem branches (`S1` lossless multi-section capture, `S2`
+     commit-after-completion delta & rollover re-framing, `S3`
+     `manager_input_matches` source binding, `S4` `not_read` honesty, `S5`
+     primed boilerplate preservation, and `S6` behavior-gated token-efficiency
+     ratchets).
   5. *Long-Horizon RSI & Effectiveness×Efficiency Benchmarks (`DOM-E`):* `B01`
      Tier-0/1 `M1`–`M3` dual-model microbenchmarks and `B02` Tier-2/3
      `FrontierCS-2 / SForge / EdgeBench` long-horizon meta-reasoning evaluations.
@@ -277,19 +280,24 @@ standalone `@loopx/verify-tree` workspace package as `planned_gap`):
     `B01`–`B02`, and the 7 public L0/L1 suites so any open-source contributor can
     clone and verify `loopx` without private credentials or submodules.
   - *Private L2/L3 (`loopx-project/loopx-verify-trees` — `loopx-core-deep` at tier `L2_private_deep`, optional `L3_private_eval`):*
-    holds the 11 migrated high-density L2 black-box/cross-state-machine suites
-    and private held-out evaluations, bound from `pack_loopx.ts` via
-    `externalPackBindings` (`pack_id`, `repository`, `pinned_revision`,
-    `manifest_sha256`, `tier`, `mount_env_var: "LOOPX_PRIVATE_VERIFY_TREES_DIR"`).
-    When `LOOPX_PRIVATE_VERIFY_TREES_DIR` is unset or empty (unmounted
-    contributor mode), `drift_guard.ts` emits explicit status
+    holds deep L2 acceptance specs, high-density black-box/cross-state-machine
+    suites, and private held-out evaluations, declared in `pack_loopx.ts` and
+    `tests/verify_tree/external_pack_bindings.json` via `externalPackBindings`
+    (`pack_id`, `repository`, `tier`, `mount_env_var: "LOOPX_PRIVATE_VERIFY_TREES_DIR"`,
+    `manifest_path`, with optional `pinned_revision` and `manifest_sha256`).
+    Default public bindings omit `pinned_revision` and `manifest_sha256` so
+    routine iteration in `loopx-project/loopx-verify-trees` does not require
+    lockstep public PRs. When `LOOPX_PRIVATE_VERIFY_TREES_DIR` is unset or
+    empty (unmounted contributor mode), `drift_guard.ts` emits explicit status
     `skipped_unmounted_public_contributor` and public verification passes
     `ok: true` without faking `passed` for the unmounted private pack. When
-    `LOOPX_PRIVATE_VERIFY_TREES_DIR` points to a checkout (mounted mode),
-    `drift_guard.ts` verifies `git rev-parse HEAD == pinned_revision` and
-    `sha256(manifest) == manifest_sha256` (plus manifest suite checksums) and
-    fails closed on any mismatch. Never bind private VerifyTree repositories as
-    Git submodules.
+    `LOOPX_PRIVATE_VERIFY_TREES_DIR` points to a local checkout (mounted mode),
+    `drift_guard.ts` verifies the Git checkout, manifest JSON/metadata, and
+    non-empty declared suite files/checksums (reporting observed `HEAD` and
+    manifest SHA-256), and enforces exact `git rev-parse HEAD == pinned_revision`
+    and/or `sha256(manifest) == manifest_sha256` fail-closed whenever explicit
+    pins are supplied (e.g., in a release lockfile). Never bind private
+    VerifyTree repositories as Git submodules.
   - *Vertical RSI Customer Domain Packs (out-of-tree / BYOC isolated via
     [PR #9570](https://github.com/loopx-project/loopx/pull/9570)
     `LOOPX_BYOC_ZERO_EGRESS=1`):* allow vertical RSI deployments (quantitative
@@ -756,8 +764,8 @@ quality and intervention retain their dedicated RFC owners.
 
 - **Cross-machine release invariant consolidation:** Executable release checks across File and SQLite backends (`tests/control_plane/test_verify_tree_release_invariants.py`) are consolidated alongside existing Lean 4 proofs (`regression/`) and bounded host-lease/turn-recovery models (`tests/models/`); see [the VerifyTree consolidation checkpoint ledger](ledger/verify-tree-v0/2026-12-05-v2-4-2-consolidation-checkpoint.md) for exact baselines and retained M2/M3 open items.
 - **Multi-agent replan liveness and execution readiness:** Presentation-budget-independent deferred-resume fairness, peer-lane isolation for unclaimed cross-peer blocked successors, the Vision ACK anti-spin vs. liveness rewrite contract, and executor plan-entitlement readiness are pinned in [the multi-agent replan liveness VerifyTree checkpoint](ledger/verify-tree-v0/2026-12-06-multi-agent-replan-liveness-verify-tree.md) and enforced on real File + SQLite backends in `tests/control_plane/test_verify_tree_release_invariants.py`.
-- **Steward token efficiency and context continuity (`S1`–`S6`):** Lossless multi-section private-capture offload (`agents[*].todos`, `deliveries`, `goal_lifecycle`, `bound_steward.managed_steward.monitors`, `current_todos`, `attention`, `recent_delivery_history`), commit-after-completion semantic delta delivery with cascade-rollover re-framing, source binding (`manager_input_matches`), `not_read` authority honesty, primed boilerplate elimination without Turn-1 clause loss, and behavior-gated token-efficiency ratchets are pinned in [the Steward token efficiency VerifyTree checkpoint](ledger/verify-tree-v0/2026-12-06-steward-token-efficiency-verify-tree.md) and enforced in `tests/verify_tree/test_steward_token_efficiency_verify_tree.py`.
-- **Unified TypeScript VerifyTree spine, anti-drift guard, and `externalPackBindings` public/private split:** The executable TypeScript spine and mechanical anti-drift guard (`loopx/control_plane/verify_tree/`, `examples/control_plane/verify-tree-drift-smoke.py`) encoding `J01`–`J10`, `B01`–`B02`, `SYS-1`–`SYS-8`, `S1`–`S6`, the 7 public L0/L1 suites, BYOC vertical RSI `DomainVerifyTreePack` schemas, `externalPackBindings` (`loopx-core-deep` in `loopx-project/loopx-verify-trees` with `LOOPX_PRIVATE_VERIFY_TREES_DIR` unmounted `skipped_unmounted_public_contributor` vs. mounted pinned-revision/SHA-256 verification and zero Git submodules), and `qualified_on_main` vs. `candidate_in_review` vs. `planned_gap` boundaries are recorded in [the unified TypeScript tree and domain-pack checkpoint](ledger/verify-tree-v0/2026-12-06-unified-ts-tree-and-domain-pack-architecture.md).
+- **Steward token efficiency and context continuity (`S1`–`S6`):** Lossless multi-section private-capture offload, commit-after-completion semantic delta delivery with cascade-rollover re-framing, source binding (`manager_input_matches`), `not_read` authority honesty, primed boilerplate elimination without Turn-1 clause loss, and behavior-gated token-efficiency ratchets are pinned in [the Steward token efficiency VerifyTree checkpoint](ledger/verify-tree-v0/2026-12-06-steward-token-efficiency-verify-tree.md); public L0/L1 context-delivery checks run in `loopx`, while deep L2 Steward suites live in the external private pack (`loopx-core-deep` in `loopx-project/loopx-verify-trees`).
+- **Unified TypeScript VerifyTree spine, anti-drift guard, and `externalPackBindings` public/private split:** The executable TypeScript spine and mechanical anti-drift guard (`loopx/control_plane/verify_tree/`, `examples/control_plane/verify-tree-drift-smoke.py`) encoding `J01`–`J10`, `B01`–`B02`, `SYS-1`–`SYS-8`, `S1`–`S6`, the 7 public L0/L1 suites, BYOC vertical RSI `DomainVerifyTreePack` schemas, `externalPackBindings` (`loopx-core-deep` in `loopx-project/loopx-verify-trees` with `LOOPX_PRIVATE_VERIFY_TREES_DIR` unmounted `skipped_unmounted_public_contributor` vs. mounted checkout/manifest/suite validation and optional pinned-revision/SHA-256 enforcement, zero Git submodules), and `qualified_on_main` vs. `candidate_in_review` vs. `planned_gap` boundaries are recorded in [the unified TypeScript tree and domain-pack checkpoint](ledger/verify-tree-v0/2026-12-06-unified-ts-tree-and-domain-pack-architecture.md).
 
 ## 12. Open decisions
 

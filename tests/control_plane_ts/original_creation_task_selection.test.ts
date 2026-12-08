@@ -91,3 +91,55 @@ test("Task substitution and an unavailable execution lease cannot yield host per
   unavailable.authority.execution_preparation.state = "unavailable";
   assert.throws(() => canonicalNativeTaskSandboxPolicy(unavailable), /execution lease/);
 });
+
+test("optional check absence permits only a leased read on the original task", () => {
+  const input = policyInput();
+  input.authority.goal_boundary = {checkpointed_boundary_authority: {
+    schema_version: "checkpointed_boundary_authority_v0", active_count: 1, active_write_scope: ["**"]}};
+  const validation = {todo_id: "original", state: "unbound", source: null, canonical_done: false,
+    reason: "no_declaration", effects: []};
+  assert.deepEqual(canonicalNativeTaskSandboxPolicy({...input, validation}), {type: "readOnly", networkAccess: false});
+  for (const changed of [{reason: "completion_validation_declaration_unavailable"}, {effects: [{}]},
+    {reason: "completion_validation_declaration_mismatch"}, {todo_id: "other"}, {canonical_done: true}]) {
+    assert.throws(() => canonicalNativeTaskSandboxPolicy({...input, validation: {...validation, ...changed}}));
+  }
+  assert.throws(() => canonicalNativeTaskSandboxPolicy({...input, validation,
+    task_lease: {...input.task_lease, owner: "another-agent"}}));
+});
+
+test("OAR antigravity native Task policy discloses unrestricted_explicit and never claims Codex sandboxes", () => {
+  const input = {...policyInput(), host: "oar", oar_runtime_id: "antigravity"};
+  const advisory = canonicalNativeTaskSandboxPolicy(input);
+  assert.deepEqual(advisory, {
+    type: "unrestricted_explicit",
+    permissionMode: "unrestricted_explicit",
+    oarRuntimeId: "antigravity",
+    sandboxEnforced: false,
+    readOnlyEnforced: false,
+    workspacePath: "/exercise",
+    admittedWriteScope: "read_only_advisory",
+  });
+  const writableInput = {...policyInput(), host: "oar", oar_runtime_id: "antigravity"};
+  writableInput.authority.goal_boundary = {checkpointed_boundary_authority: {
+    schema_version: "checkpointed_boundary_authority_v0", active_count: 1, active_write_scope: ["**"]}};
+  const writable = canonicalNativeTaskSandboxPolicy(writableInput);
+  assert.deepEqual(writable, {
+    type: "unrestricted_explicit",
+    permissionMode: "unrestricted_explicit",
+    oarRuntimeId: "antigravity",
+    sandboxEnforced: false,
+    readOnlyEnforced: false,
+    workspacePath: "/exercise",
+    admittedWriteScope: "workspace_write",
+  });
+  for (const invalid of [
+    {...policyInput(), host: "oar"},
+    {...policyInput(), host: "oar", oar_runtime_id: "kimi"},
+    {...policyInput(), host: "oar", oar_runtime_id: "grok"},
+    {...input, task_lease: {...input.task_lease, status: "released"}},
+    {...input, task_lease: {...input.task_lease, owner: "other"}},
+    {...input, actor: {...input.actor, workspace_path: "relative/path"}},
+  ]) {
+    assert.throws(() => canonicalNativeTaskSandboxPolicy(invalid));
+  }
+});

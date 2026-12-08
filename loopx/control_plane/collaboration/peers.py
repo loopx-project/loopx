@@ -115,7 +115,17 @@ def require_operation_id(value: str) -> str:
 
 def original_conversation_request(root, registry, goal_id, agent_id, *, operation,
                                   parameters, chat_url="http://127.0.0.1:8767", caller_goal_ref=None):
-    """Use the current Chat host; loopback IO never substitutes a requester identity."""
+    """Capture the exact registered source before the receiving host revalidates it."""
+    with collaboration_goal_scope(registry, goal_id=goal_id, agents=(agent_id,), caller_goal_ref=caller_goal_ref) as scope:
+        if not scope.exact:
+            raise ValueError("original conversation requests require an exact Goal instance")
+        requester = {"goal_ref": scope.caller_goal_ref, "agent_id": agent_id}
+    return request_local_chat_collaboration(root, operation=operation, parameters=parameters,
+                                            requester=requester, chat_url=chat_url)
+
+
+def request_local_chat_collaboration(root, *, operation, parameters, requester, chat_url):
+    """Transport to the local Chat service. The operation owns requester admission."""
     import ipaddress
     import json
     from urllib.error import HTTPError
@@ -131,13 +141,8 @@ def original_conversation_request(root, registry, goal_id, agent_id, *, operatio
         loopback = False
     if not loopback or address.scheme != "http" or address.path not in ("", "/") or address.username is not None or address.password is not None or address.query or address.fragment:
         raise ValueError("original conversation requests require the intended local Chat service URL")
-    # Capture the exact registered source before IO, then let the receiving
-    # host independently reread its source, grants and original Session.
-    with collaboration_goal_scope(registry, goal_id=goal_id, agents=(agent_id,), caller_goal_ref=caller_goal_ref) as scope:
-        if not scope.exact:
-            raise ValueError("original conversation requests require an exact Goal instance")
-        payload = {**parameters, "operation": operation, "coordination_runtime_root": str(Path(root).resolve()),
-            "requester": {"goal_ref": scope.caller_goal_ref, "agent_id": agent_id}}
+    payload = {**parameters, "operation": operation, "coordination_runtime_root": str(Path(root).resolve()),
+               "requester": requester}
     request = Request(chat_url.rstrip("/") + "/api/chat/collaboration",
         data=json.dumps(payload).encode(), headers={"Content-Type": "application/json"}, method="POST")
     class OriginalHostOnly(HTTPRedirectHandler):
@@ -297,8 +302,11 @@ def request(
         )
         with _publication_lock(root, request_id, goal_scope, operation_path):
             legacy_operation = operation_path.exists()
-            prior_operation = _read(operation_path) if legacy_operation else peer_mailbox.operation(operation_path)
-            prior_entry = _read(path) if path.exists() else peer_mailbox.receiver_entry(path)
+            prior_operation, prior_entry = peer_mailbox.publication_views(operation_path, path)
+            if prior_operation is None and legacy_operation:
+                prior_operation = _read_file(operation_path)
+            if prior_entry is None and path.exists():
+                prior_entry = _read_file(path)
             plan = plan_request_publication(row,
                 entry=prior_entry, operation=prior_operation)
             route = peer_mailbox.route_for_request(plan["operation"])
@@ -351,7 +359,7 @@ def returns(root, goal_id, agent_id, *, mark_read=False, scope=None, turn_instan
         query["turn_instance_id"] = turn_instance_id
     if cursor is not None:
         query["cursor"] = cursor
-    return read_inbox_transaction(root, query, scope=scope)
+    return read_inbox_transaction(root, query, scope=scope, protect_receipt_write=mark_read and scope is not None)
 
 
 @effect_runtime_request_scope()
@@ -612,8 +620,6 @@ def _request_id(value):
 
 
 def _input_readiness_for_goal(
-    registry,
-    goal_id,
     goal,
     brief,
     *,
@@ -622,20 +628,13 @@ def _input_readiness_for_goal(
 ):
     goal_workspace = Path(goal["repo"]).resolve()
     selected = goal_workspace
-    if workspace is not None and Path(workspace).resolve() != goal_workspace:
-        if configured_workspace:
-            selected = Path(workspace).resolve()
-        else:
-            from ...project_alias import resolve_canonical_project_alias
+    if workspace is not None:
+        receiver_workspace = Path(workspace).resolve()
+        if receiver_workspace != goal_workspace:
+            from ...project_alias import worktree_shares_repository
 
-            alias = resolve_canonical_project_alias(
-                Path(workspace), goal_id=goal_id, global_registry=registry
-            )
-            if (
-                alias.get("applied")
-                and Path(alias["canonical_project"]).resolve() == goal_workspace
-            ):
-                selected = Path(workspace).resolve()
+            if configured_workspace or worktree_shares_repository(receiver_workspace, goal_workspace):
+                selected = receiver_workspace
     # Resolve native addresses before checking workspace confinement, including
     # deep Windows junctions that cross the workspace boundary.
     workspace = windows_extended_path(selected).resolve()
@@ -690,8 +689,6 @@ def input_readiness(
 ):
     """Check local input versions, without fetching or claiming agent comprehension."""
     return _input_readiness_for_goal(
-        registry,
-        goal_id,
         _goal(registry, goal_id),
         brief,
         workspace=workspace,
@@ -739,11 +736,12 @@ def read_inbox(
         read_scope = {"goal_id": goal_id, "agent_id": agent_id,
             "goal_ref": dict(goal_scope.caller_goal_ref or {}) if goal_scope.exact else None}
         try:
+            defer_recording = operation_cursor is not None or (root / "chat" / "actions" / "actions.json").is_file()
             snapshot = read_inbox_transaction(root, {
                 "operation": "receiver_read", "goal_id": goal_id, "agent_id": agent_id,
                 **read_arguments, "read_command": read_command,
-                "defer_recording": operation_cursor is not None or (root / "chat" / "actions" / "actions.json").is_file(),
-            }, scope=goal_scope)
+                "defer_recording": defer_recording,
+            }, scope=goal_scope, protect_receipt_write=True)
         except EffectRuntimeResponseAmbiguous as exc:
             raise InboxReadResponseAmbiguous(exc, stage="receiver_read", scope=read_scope,
                 read_arguments=read_arguments) from exc
@@ -771,9 +769,7 @@ def read_inbox(
         # Input hashing remains outside Goal lifetime admission.
         for item in result["items"]:
             if item.get("brief"):
-                item["input_readiness"] = _input_readiness_for_goal(
-                    registry, goal_id, observed_goal, item["brief"], workspace=workspace,
-                )
+                item["input_readiness"] = _input_readiness_for_goal(observed_goal, item["brief"], workspace=workspace)
         work = receiver_work_observations(root, registry, result["items"])
         with collaboration_goal_scope(
             registry, goal_id=goal_id, agents=(agent_id,), caller_goal_ref=observed_goal_ref,
@@ -786,11 +782,20 @@ def read_inbox(
                     "native_child_result_ids": snapshot.get("native_child_result_ids", []),
                     **({"turn_instance_id": turn_instance_id} if turn_instance_id else {}),
                     "include_context": include_context, "read_command": read_command,
-                }, scope=goal_scope)
+                }, scope=goal_scope, protect_receipt_write=True)
             except EffectRuntimeResponseAmbiguous as exc:
                 raise InboxReadResponseAmbiguous(exc, stage="record_read", scope=read_scope,
                     read_arguments=read_arguments, items=result["items"], deliveries=snapshot["deliveries"],
                     native_child_result_ids=snapshot.get("native_child_result_ids", [])) from exc
+        if unavailable := final.get("unavailable_peer_reads"):
+            addresses = set(unavailable["addresses"])
+            returns = result["peer_returns"]
+            returns["items"] = [
+                item for item in returns["items"]
+                if f"{item['request_id']}:{item.get('result_key', 'conclusion')}" not in addresses
+            ]
+            returns["unavailable_count"] = returns.get("unavailable_count", 0) + len(addresses)
+            returns["instruction"] = unavailable["instruction"]
     else:
         final = snapshot
         for item in result["items"]:
@@ -831,6 +836,8 @@ def read_inbox(
         "Finish the original request with return_result, including evidence and remaining gaps. "
         "Adoption, file hashes and returned opinions are not independent acceptance or Todo completion."
     )
+    if snapshot.get("peer_return_continuation"):
+        result["followthrough"] = "Review these peer results against the original work and actual evidence."
     if result.get("peer_returns", {}).get("items"):
         if turn_instance_id:
             result["followthrough"] += (
@@ -844,8 +851,8 @@ def read_inbox(
             )
     if result.get("peer_returns", {}).get("next_cursor"):
         result["followthrough"] += (
-            " Continue with peer_returns.next_cursor as --cursor on the same Inbox read in this Turn "
-            "to review later peer results."
+            " Continue with peer_returns.next_cursor as --cursor on the same Inbox read"
+            + (" in this Turn" if turn_instance_id else "") + " to review later peer results."
         )
     if result.get("native_child_results", {}).get("items"):
         result["followthrough"] += (

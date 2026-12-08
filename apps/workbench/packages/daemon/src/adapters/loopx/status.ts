@@ -27,6 +27,119 @@ export interface LoopxCli {
   registry?: string;
 }
 
+export class ControllerProfileContextConflict extends Error {
+  static readonly code = 'codex_role_context_strategy_incompatible';
+}
+
+export type ControllerProfileInput = {
+  goalId: string; agentId: string; project: string; workspace: string; deadline: number; contextStrategy?: 'off';
+} & ({ validator: string; todoId?: never; instance?: never } | { todoId: string; instance: string; validator?: never });
+
+function roleArguments(input: ControllerProfileInput) {
+  return ['--goal-id', input.goalId, '--agent-id', input.agentId, '--project', input.project,
+    '--host', 'codex-cli', '--codex-controller-worker-preview', input.workspace,
+    '--codex-sandbox', 'workspace-write', '--timeout-seconds', String(input.deadline),
+    ...(input.todoId === undefined ? ['--validation-command-json', JSON.stringify([input.validator])]
+      : ['--todo-id', input.todoId, '--turn-instance-id', input.instance, '--validation-from-task']),
+    ...(input.contextStrategy === 'off' ? ['--context-strategy-mode', 'off'] : [])];
+}
+
+function hasNoTurnEffects(effects?: Record<string, unknown>): boolean {
+  return effects?.host_invoked === false && effects.state_written === false
+    && effects.quota_spent === false && effects.scheduler_acknowledged === false;
+}
+
+export function previewControllerProfile(
+  cli: LoopxCli, input: ControllerProfileInput, codexHome?: string,
+): Promise<{ iterationContext: 'fresh'; operatorInput: boolean; workSelected: boolean; fingerprint?: string }> {
+  if (!cli.registry) return Promise.reject(new Error('controller_profile_unavailable'));
+  const [exe, ...prefix] = cli.command;
+  const args = [...prefix, '--registry', cli.registry, '--format', 'json', 'turn', 'run-once', ...roleArguments(input)];
+  return new Promise((resolve, reject) => {
+    execFile(exe, args, { cwd: cli.cwd, timeout: 20000, maxBuffer: 256 * 1024,
+      env: { ...process.env, ...(codexHome ? { CODEX_HOME: codexHome } : {}), LOOPX_USAGE_PING: '0' } }, (err, stdout) => {
+      try {
+        const preview = JSON.parse(stdout);
+        if (preview?.schema_version !== 'loopx_turn_execution_v0' || !hasNoTurnEffects(preview.effects)) {
+          throw new Error('controller_profile_unavailable');
+        }
+        if (err && typeof err.code === 'number' && preview.mode === 'run_once' && preview.ok === false
+          && preview.error_code === ControllerProfileContextConflict.code && input.contextStrategy === undefined) {
+          return reject(new ControllerProfileContextConflict());
+        }
+        const config = preview.codex_role_configuration;
+        if (err || preview.ok !== true
+          || preview.dry_run !== true || preview.status !== 'preview' || config?.host !== 'codex-cli'
+          || config.execution_mode !== 'isolated-headless' || config.iteration_context !== 'fresh'
+          || typeof config.operator_input !== 'boolean' || typeof preview.route?.would_invoke_host !== 'boolean') {
+          throw new Error('controller_profile_unavailable');
+        }
+        const fingerprint = preview.role_launch_fingerprint;
+        if (input.todoId && preview.route.would_invoke_host && (preview.route.selected_todo_id !== input.todoId
+          || typeof fingerprint !== 'string' || !/^[a-f0-9]{64}$/.test(fingerprint))) {
+          throw new Error('controller_profile_unavailable');
+        }
+        resolve({ iterationContext: config.iteration_context, operatorInput: config.operator_input,
+          workSelected: preview.route.would_invoke_host, ...(input.todoId && preview.route.would_invoke_host ? { fingerprint } : {}) });
+      } catch {
+        reject(new Error('controller_profile_unavailable'));
+      }
+    });
+  });
+}
+
+export function startControllerRole(
+  cli: LoopxCli, input: ControllerProfileInput, fingerprint: string, codexHome?: string,
+): Promise<'review_changed' | null> {
+  if (!cli.registry) return Promise.reject(new Error('controller_profile_unavailable'));
+  const [exe, ...prefix] = cli.command;
+  const args = [...prefix, '--registry', cli.registry, '--format', 'json', 'turn', 'run-once',
+    ...roleArguments(input), '--expect-role-launch-fingerprint', fingerprint, '--execute'];
+  return new Promise((resolve, reject) => {
+    execFile(exe, args, { cwd: cli.cwd, maxBuffer: 512 * 1024,
+      env: { ...process.env, ...(codexHome ? { CODEX_HOME: codexHome } : {}), LOOPX_USAGE_PING: '0' } },
+    (error, stdout) => {
+      if (!error) return resolve(null);
+      if (error.code === 1) {
+        try {
+          const reply = JSON.parse(stdout);
+          if (reply?.schema_version === 'loopx_turn_execution_v0' && reply.mode === 'run_once'
+            && reply.ok === false && reply.error_code === 'codex_role_review_changed'
+            && reply.effects_scope === 'current_invocation' && hasNoTurnEffects(reply.effects)) {
+            return resolve('review_changed');
+          }
+        } catch { /* An unknown response still needs journal readback. */ }
+      }
+      reject(error);
+    });
+  });
+}
+
+export function readControllerLaunch(cli: LoopxCli, input: ControllerProfileInput) {
+  if (!cli.registry || !input.instance) return Promise.resolve(null);
+  const [exe, ...prefix] = cli.command;
+  return new Promise<{ turnKey: string; status: string } | null>(resolve => {
+    execFile(exe, [...prefix, '--registry', cli.registry!, '--format', 'json', 'turn', 'inspect-journal',
+      '--goal-id', input.goalId, '--agent-id', input.agentId, '--turn-instance-id', input.instance!],
+    { cwd: cli.cwd, timeout: 10000, maxBuffer: 512 * 1024, env: { ...process.env, LOOPX_USAGE_PING: '0' } },
+    (error, stdout) => {
+      if (error) return resolve(null);
+      try {
+        const reply = JSON.parse(stdout);
+        const address = reply.turn_address;
+        if (reply.schema_version === 'loopx_turn_journal_inspection_v1' && reply.ok === true
+          && reply.journal_consistent === true && address?.goal_id === input.goalId
+          && address.agent_id === input.agentId && address.turn_instance_id === input.instance
+          && typeof address.turn_key === 'string' && /^sha256:[a-f0-9]{64}$/.test(address.turn_key)
+          && ['in_progress', 'committed', 'stopped', 'failed'].includes(reply.journal_status)) {
+          return resolve({ turnKey: address.turn_key, status: reply.journal_status });
+        }
+      } catch { /* No qualified readback yet. */ }
+      resolve(null);
+    });
+  });
+}
+
 export function submitControllerInput(
   cli: LoopxCli, goalId: string, agentId: string, turnKey: string, controllerSessionId: string,
   input: { workerSequence: number; operationId: string; text: string },
@@ -76,6 +189,7 @@ interface ControllerTurnReadback {
   status: string;
   attempt: number;
   calls: { role: string; sequence: number; returned: boolean }[];
+  configuration?: { iterationContext: 'fresh' | 'resume'; operatorInput: boolean };
   inputEnabled?: true;
   executionLost?: true;
   goalActivation?: { state: 'active' | 'stopped'; title: string; sourceFingerprint: string };
@@ -104,14 +218,15 @@ function controllerReadbackUnsupported(cli: LoopxCli): Promise<boolean> {
 }
 
 export function readControllerTurn(
-  cli: LoopxCli, controllerSessionId: string, subject?: { goalId: string; agentId: string; turnKey: string },
+  cli: LoopxCli, controllerSessionId: string, subject?: ControllerTurnSubject,
   codexHome?: string,
 ) {
   if (!cli.registry) return Promise.reject(new Error('original_turn_unavailable'));
   const [exe, ...prefix] = cli.command;
   const args = [...prefix, '--registry', cli.registry, '--format', 'json',
     'turn', 'inspect-journal',
-    ...(subject ? ['--goal-id', subject.goalId, '--agent-id', subject.agentId, '--turn-key', subject.turnKey] : []),
+    ...(subject ? ['--goal-id', subject.goalId, '--agent-id', subject.agentId,
+      ...(subject.turnInstanceId === undefined ? ['--turn-key', subject.turnKey] : ['--turn-instance-id', subject.turnInstanceId])] : []),
     '--match-codex-controller-session', controllerSessionId];
   return new Promise<ControllerTurnReadback | null>((resolve, reject) => {
     execFile(exe, args, {
@@ -135,11 +250,27 @@ export function readControllerTurn(
           return Number.isSafeInteger(call?.sequence) && call.sequence > 0 && typeof call.returned === 'boolean'
             ? [{ role, sequence: call.sequence as number, returned: call.returned as boolean }] : [];
         });
-        const scope = subject ?? { goalId: payload.controller_turn?.goal_id,
-          agentId: payload.controller_turn?.agent_id, turnKey: payload.controller_turn?.turn_key };
+        let turnKey = subject?.turnKey ?? payload.controller_turn?.turn_key;
+        if (subject?.turnInstanceId !== undefined) {
+          const address = payload.turn_address;
+          if (address?.goal_id !== subject.goalId || address.agent_id !== subject.agentId
+            || address.turn_instance_id !== subject.turnInstanceId) throw new Error('original_turn_unavailable');
+          turnKey = address.turn_key;
+        }
+        const scope = { goalId: subject?.goalId ?? payload.controller_turn?.goal_id,
+          agentId: subject?.agentId ?? payload.controller_turn?.agent_id, turnKey };
         if (typeof scope.goalId !== 'string' || typeof scope.agentId !== 'string' || typeof scope.turnKey !== 'string'
           || !/^sha256:[a-f0-9]{64}$/.test(scope.turnKey)) throw new Error('original_turn_unavailable');
         const projected: ControllerTurnReadback = { ...scope, status: payload.journal_status, attempt: preview.attempt, calls };
+        const configuration = payload.codex_role_configuration;
+        if (configuration?.host === 'codex-cli' && configuration.execution_mode === 'isolated-headless'
+            && (configuration.iteration_context === 'fresh' || configuration.iteration_context === 'resume')
+            && typeof configuration.operator_input === 'boolean') {
+          projected.configuration = {
+            iterationContext: configuration.iteration_context,
+            operatorInput: configuration.operator_input,
+          };
+        }
         if (payload.controller_input_enabled === true) projected.inputEnabled = true;
         if (payload.controller_execution_lost === true) projected.executionLost = true;
         const activation = payload.controller_goal_activation;
@@ -173,6 +304,10 @@ export function readControllerTurn(
     throw error;
   });
 }
+
+export type ControllerTurnSubject = { goalId: string; agentId: string } & (
+  { turnKey: string; turnInstanceId?: never } | { turnInstanceId: string; turnKey?: never }
+);
 
 export function cliFromEnv(env: NodeJS.ProcessEnv = process.env): LoopxCli {
   const command = (env.LOOPX_WORKBENCH_LOOPX_CMD || env.LOOCHAT_LOOPX_CMD || 'loopx').split(/\s+/).filter(Boolean);

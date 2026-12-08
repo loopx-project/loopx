@@ -67,6 +67,7 @@ from .turn_todo_writeback import (
     materialize_replan_successor_before_refresh,
     publish_settled_replan_successor as publish_settled_replan_successor,
     refresh_turn_candidate,
+    resolve_codex_completion_lease,
     write_turn_validated_completion,
 )
 from .turn_run_once_host_wiring import (
@@ -115,6 +116,7 @@ def execute_turn_run_once(
     turn_start_hook_dispatch: Mapping[str, Any] | None = None,
     native_host_runner: Callable[..., dict[str, Any]] | None = None,
     native_session_binding_resolver: Callable[[Mapping[str, Any]], dict[str, Any]] | None = None,
+    native_host_usage_readback: Callable[[], Mapping[str, Any] | None] | None = None,
     native_completion_lease_resolver: Callable[[], Mapping[str, Any]] | None = None,
     native_task_validator: Callable[[Mapping[str, Any], Mapping[str, Any]], Mapping[str, Any]] | None = None,
     recorded_execution_context: dict[str, Any] | None = None,
@@ -142,6 +144,36 @@ def execute_turn_run_once(
             runtime_root=runtime_root, registry_path=registry_path, has_validator=task_validator is not None,
             goal_admission=goal_admission if args.execute else None)
         selected_todo = execution_context["selected_todo"]
+        owned_validation = getattr(args, "role_task_validation", None)
+        if owned_validation is not None:
+            from .turn_host_request import read_role_task_validation
+
+            validation_todo = owned_validation["todo_id"]
+            if selected_todo.get("todo_id") != validation_todo or task_validator is None:
+                raise ValueError("the selected Todo does not match the original role validation")
+            approved_basis = owned_validation["observation"]["basis_sha256"]
+
+            def read_original_validation():
+                current = read_role_task_validation(args, registry_path=registry_path,
+                    runtime_root=runtime_root, todo_id=validation_todo)
+                if current["observation"]["basis_sha256"] != approved_basis:
+                    raise ValueError("the original role validation declaration changed")
+                return current
+
+            # The execution claim may change between preflight and the admitted
+            # plan. Fence work and its current claim after that claim is read.
+            admitted_task_basis = read_original_validation()["task_basis_sha256"]
+            validate_role_result = task_validator
+
+            def validate_owned_role_result(plan: Mapping[str, Any], result: Mapping[str, Any]) -> Mapping[str, Any]:
+                if read_original_validation()["task_basis_sha256"] != admitted_task_basis:
+                    raise ValueError("the selected role task or claim changed before validation")
+                receipt = validate_role_result(plan, result)
+                if read_original_validation()["task_basis_sha256"] != admitted_task_basis:
+                    raise ValueError("the selected role task or claim changed during validation")
+                return receipt
+
+            task_validator = validate_owned_role_result
         expected_todo_text_sha256 = execution_context["sha256"]
         initial_lease_proof = execution_context.get("task_lease_proof") or None
         initial_lease_epoch = execution_context.get("task_lease_epoch")
@@ -157,6 +189,10 @@ def execute_turn_run_once(
                     cached_completion_lease = dict(native_completion_lease_resolver())
                 else:
                     proof = execution_context.get("task_lease_proof") or {}
+                    if args.host == "codex-cli" and proof and initial_lease_epoch is not None:
+                        proof = resolve_codex_completion_lease(
+                            runtime_root, settlement_identity, proof, initial_lease_epoch,
+                        )
                     cached_completion_lease = {
                         "task_lease_idempotency_key": proof.get("idempotency_key"),
                         "task_lease_expected_version": proof.get("expected_version"),
@@ -220,6 +256,8 @@ def execute_turn_run_once(
             replan_obligation_id=(raw_identity.get("replan_obligation_id")
                                   if isinstance(raw_identity, Mapping) else None),
             request_subject=raw_identity.get("request_subject"),
+            work_lane_obligation_id=(raw_identity.get("work_lane_obligation_id")
+                                     if isinstance(raw_identity, Mapping) else None),
         )
         persisted_effect_id = str(raw_identity.get("effect_id") or "")
         if (
@@ -338,7 +376,7 @@ def execute_turn_run_once(
                 retain_pending_completion=isinstance(payload.get("delegation_operation_locator"), Mapping),
             )
         if (
-            args.host == "generic-cli"
+            (args.host == "generic-cli" or owned_validation is not None)
             and task_validator is not None
             and initial_lease_proof
             and selected_todo.get("todo_id")
@@ -523,6 +561,8 @@ def execute_turn_run_once(
                 raise ValueError(
                     "validated_completion requires one selected todo for lifecycle writeback"
                 )
+            if owned_validation is not None:
+                read_original_validation()
             completion = write_turn_validated_completion(
                 registry_path=registry_path,
                 runtime_root_arg=runtime_root_arg,
@@ -731,12 +771,23 @@ def execute_turn_run_once(
                 execute=True,
                 source=(quota_spend_source_for_execution_context(
                     payload.get("scheduler_execution_context"),
-                ) if settlement_identity.replan_obligation_id or settlement_identity.request_subject is not None else "adapter"),
+                ) if (
+                    settlement_identity.replan_obligation_id
+                    or settlement_identity.request_subject is not None
+                    or settlement_identity.work_lane_obligation_id
+                ) else "adapter"),
                 agent_id=args.agent_id,
                 workspace_path=delivery_workspace_path,
                 replan_obligation_id=settlement_identity.replan_obligation_id,
-                turn_instance_id=(settlement_identity.turn_instance_id
-                                  if settlement_identity.replan_obligation_id or settlement_identity.request_subject is not None else None),
+                turn_instance_id=(
+                    settlement_identity.turn_instance_id
+                    if (
+                        settlement_identity.replan_obligation_id
+                        or settlement_identity.request_subject is not None
+                        or settlement_identity.work_lane_obligation_id
+                    )
+                    else None
+                ),
                 available_capabilities=args.available_capabilities,
                 scheduler_execution_context=(
                     payload.get("scheduler_execution_context")
@@ -848,6 +899,7 @@ def execute_turn_run_once(
                 operator_inbox_urgency_projector=operator_inbox_urgency_projector,
                 turn_start_hook_dispatch=turn_start_hook_dispatch, goal_ref=goal_ref,
                 fresh_dispatch=dispatch_operation is not None,
+                native_in_process_host=bool(args.host == "oar" and native_host_runner is not None),
             )
             if dispatch_operation is not None:
                 current = launch["current"]
@@ -872,7 +924,11 @@ def execute_turn_run_once(
                 semantic_replan_capability_guard=capability_guard,
                 quota_spend_source=(
                     quota_spend_source_for_execution_context(payload.get("scheduler_execution_context"))
-                    if settlement_identity.replan_obligation_id or settlement_identity.request_subject is not None
+                    if (
+                        settlement_identity.replan_obligation_id
+                        or settlement_identity.request_subject is not None
+                        or settlement_identity.work_lane_obligation_id
+                    )
                     else None
                 ),
                 goal_ref=goal_ref,
@@ -912,7 +968,7 @@ def execute_turn_run_once(
             host_argv=raw_argv,
             host_adapter_request_schema=getattr(args, "host_adapter_request_schema", None),
             host_runner=wiring.host_runner,
-            host_usage_readback=wiring.read_host_usage if wiring.observe_codex_usage else None,
+            host_usage_readback=wiring.read_host_usage if wiring.observe_codex_usage else native_host_usage_readback,
             session_binding_resolver=wiring.session_binding_resolver,
             project=project,
             runtime_root=runtime_root,

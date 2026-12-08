@@ -524,9 +524,136 @@ def test_shared_decision_owner_binds_both_turn_owners_to_one_set_of_inputs(monke
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize(
+    ("invalid_result", "binding_change"),
+    [
+        ("non_object", "none"),
+        ("malformed_json", "none"),
+        ("decoder_rejected", "none"),
+        ("missing_evidence", "none"),
+        ("non_object", "before_retry"),
+        ("non_object", "before_launch"),
+    ],
+)
+def test_native_cli_retry_after_invalid_final_result(tmp_path, monkeypatch, provider, invalid_result, binding_change):
+    import json
+    import sys
+
+    from loopx.cli_commands import turn_run_once
+    from loopx.control_plane.runtime.document_io import atomic_write_private_json
+    from loopx.control_plane.turn_driver import load_turn_journal, turn_journal_path
+    from loopx.control_plane.turn_driver.session_recovery import native_session_digest
+    from tests.capabilities.test_pr_wait_observation import _invoke_turn
+    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
+    from tests.test_loopx_turn_codex_cli import _fake_codex, _session_files
+    from tests.test_loopx_turn_driver import _write_live_fixture
+
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
+    executable, invocations = _fake_codex(tmp_path)
+    final_text = '"text": json.dumps(result)'
+    source = executable.read_text()
+    assert source.count(final_text) == 1
+    executable.write_text(source.replace(
+        final_text, '"text": os.environ.get("FAKE_CODEX_RAW_FINAL", json.dumps(result))',
+    ))
+    monkeypatch.setenv("FAKE_CODEX_LOG", str(invocations))
+    expected_reason = {
+        "non_object": "codex_cli_final_result_not_object",
+        "malformed_json": "codex_cli_final_result_missing",
+        "decoder_rejected": "codex_cli_final_result_missing",
+        "missing_evidence": "codex_material_result_missing_evidence",
+    }[invalid_result]
+    if invalid_result == "missing_evidence":
+        monkeypatch.setenv("FAKE_CODEX_RESULT_FIELDS", json.dumps({"work_evidence": None}))
+    else:
+        raw_final = {
+            "non_object": "[]",
+            "malformed_json": "{",
+            "decoder_rejected": '{"decoder_fixture": true}',
+        }[invalid_result]
+        monkeypatch.setenv("FAKE_CODEX_RAW_FINAL", raw_final)
+        if invalid_result == "decoder_rejected":
+            original_loads = json.loads
+
+            def reject_final_text(value, *args, **kwargs):
+                if value == raw_final:
+                    raise RecursionError("synthetic decoder limit")
+                return original_loads(value, *args, **kwargs)
+
+            monkeypatch.setattr(json, "loads", reject_final_text)
+    prompt = tmp_path / "fixture-prompt"
+    monkeypatch.setenv("FAKE_CODEX_PROMPT_CAPTURE", str(prompt))
+    command = [
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "turn", "run-once", "--goal-id", "loopx-turn-fixture", "--agent-id", "codex-fixture",
+        "--host", "codex-cli", "--codex-bin", str(executable), "--project", str(project),
+        "--session-scope", "todo",
+        "--validation-command-json", json.dumps([sys.executable, "-c", "raise SystemExit(0)"]),
+        "--no-global-sync", "--execute",
+    ]
+    code, failed = _invoke_turn([
+        *command, "--todo-id", "todo_fixture0001", "--turn-instance-id", "invalid-final-result",
+    ])
+    assert code == 1 and failed["reason"] == expected_reason, failed
+    key = failed["resume_turn_key"]
+    journal_path = turn_journal_path(runtime, goal_id="loopx-turn-fixture", turn_key=key)
+    failed_journal = load_turn_journal(journal_path)
+    assert failed_journal["plan"]["session"]["action"] == "start_new"
+    assert failed["effects"]["quota_spent"] is False
+
+    binding_path, = _session_files(runtime)
+    original = json.loads(binding_path.read_text())
+    witness = failed_journal["host_recovery"]
+    assert witness is not None and witness["kind"] == "resume_session"
+    assert witness["native_session_sha256"] == native_session_digest(original["session_id"])
+
+    def replace_binding() -> None:
+        atomic_write_private_json(binding_path, {**original, "session_id": "replacement-session"})
+
+    if binding_change == "before_retry":
+        replace_binding()
+    elif binding_change == "before_launch":
+        run_host = turn_run_once.run_codex_cli_host
+
+        def replace_and_launch(request, **options):
+            replace_binding()
+            return run_host(request, **options)
+
+        monkeypatch.setattr(turn_run_once, "run_codex_cli_host", replace_and_launch)
+
+    monkeypatch.delenv("FAKE_CODEX_RAW_FINAL", raising=False)
+    monkeypatch.delenv("FAKE_CODEX_RESULT_FIELDS", raising=False)
+    retry = [*command, "--resume-turn-key", key, "--retry-failed-turn"]
+    code, committed = _invoke_turn(retry)
+    if binding_change != "none":
+        assert len(invocations.read_text().splitlines()) == 1, (
+            committed["status"], committed["effects"]["quota_spent"],
+        )
+        assert code != 0 and not committed["effects"]["quota_spent"]
+        assert load_turn_journal(journal_path)["host_recovery"] == witness
+        again, _ = _invoke_turn(retry)
+        assert again != 0 and len(invocations.read_text().splitlines()) == 1
+        attempt_count = 1 if binding_change == "before_retry" else 2
+        assert load_turn_journal(journal_path)["host_attempt_count"] == attempt_count
+        assert json.loads(binding_path.read_text())["session_id"] == "replacement-session"
+        return
+
+    assert code == 0 and committed["status"] == "committed", committed
+    assert load_turn_journal(journal_path)["host_attempt_count"] == 2
+    first, retry = (json.loads(line) for line in invocations.read_text().splitlines())
+    assert "resume" not in first and "resume" in retry and "session-fixture-0001" in retry
+    assert witness["native_session_sha256"] not in prompt.read_text()
+    code, replay = _invoke_turn([*command, "--resume-turn-key", key])
+    assert code == 0 and replay["replayed"] and not replay["effects"]["host_invoked"]
+    assert len(invocations.read_text().splitlines()) == 2
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
 @pytest.mark.parametrize("lost_spend_response", [False, True])
+@pytest.mark.parametrize("meter_failed_attempt", [False, True])
 def test_native_cli_retry_and_saved_result_keep_one_original_settlement(
-    tmp_path, monkeypatch, provider, lost_spend_response,
+    tmp_path, monkeypatch, provider, lost_spend_response, meter_failed_attempt,
 ):
     """Real CLI, authority and journal with a deterministic native subprocess.
 
@@ -560,6 +687,12 @@ def test_native_cli_retry_and_saved_result_keep_one_original_settlement(
     monkeypatch.setenv("FAKE_CODEX_LOG", str(invocations))
     monkeypatch.setenv("FAKE_CODEX_FAIL", "1")
     monkeypatch.setenv("FAKE_CODEX_FAILURE_CATEGORY", "capacity-event")
+    first_usage = {"input_tokens": 91, "output_tokens": 7, "cache_tokens": 44}
+    if meter_failed_attempt:
+        monkeypatch.setenv("FAKE_CODEX_TURN_EVENTS", json.dumps([{
+            "type": "turn.completed",
+            "usage": {"input_tokens": 91, "output_tokens": 7, "cached_input_tokens": 44},
+        }]))
     prefix = ["--registry", str(registry), "--runtime-root", str(runtime), "--format", "json"]
     run = [*prefix, "turn", "run-once", "--goal-id", "loopx-turn-fixture", "--agent-id", "codex-fixture",
         "--host", "codex-cli", "--codex-bin", str(executable), "--project", str(project),
@@ -583,9 +716,17 @@ def test_native_cli_retry_and_saved_result_keep_one_original_settlement(
     linked_code, linked_inspection = _invoke_turn([*linked, *inspect])
     assert direct_code == linked_code == 0 and direct_inspection == linked_inspection
     assert linked_inspection["journal_status"] == "failed"
-    assert linked_inspection["host_attempt_usage"] == {
-        "recorded_attempts": 1, "unobserved_attempts": 1, "measurements": [],
-    }
+    failed_usage = linked_inspection["host_attempt_usage"]
+    assert failed_usage["recorded_attempts"] == 1
+    assert failed_usage["unobserved_attempts"] == int(not meter_failed_attempt)
+    observed = failed_usage["measurements"]
+    if meter_failed_attempt:
+        measurement, = observed
+        assert measurement["attempt"] == 1
+        assert {key: measurement["usage"][key] for key in first_usage} == first_usage
+    else:
+        assert not observed
+    assert failed["effects"]["quota_spent"] is False
 
     managed = [*linked, "turn", "managed-step", "--goal-id", "loopx-turn-fixture",
         "--agent-id", "codex-fixture", "--host", "codex-cli", "--turn-key", turn_key]
@@ -638,7 +779,7 @@ def test_native_cli_retry_and_saved_result_keep_one_original_settlement(
     assert "resume" in json.loads(invocations.read_text().splitlines()[-1])
     code, inspection = _invoke_turn([*linked, *inspect])
     assert code == 0 and inspection["host_attempt_usage"] == {
-        "recorded_attempts": 2, "unobserved_attempts": 2, "measurements": [],
+        "recorded_attempts": 2, "unobserved_attempts": 2 - len(observed), "measurements": observed,
     }
     assert [receipt["step_kind"] for receipt in saved["settlement_result"]["receipts"]] == [
         "validation", "durable_writeback", "quota_spend"]
@@ -686,6 +827,8 @@ def test_native_cli_retry_and_saved_result_keep_one_original_settlement(
     assert code == 0 and replay["replayed"] is True, replay
     assert replay["effects"]["host_invoked"] is False
     assert replay["effects"]["state_written"] is False and replay["effects"]["quota_spent"] is False
+    code, replay_inspection = _invoke_turn([*linked, *inspect])
+    assert code == 0 and replay_inspection["host_attempt_usage"] == inspection["host_attempt_usage"]
     assert len(invocations.read_text().splitlines()) == 2
     assert sum(event["event_kind"] == "quota_spend" for event in load_rollout_events(events_path)) == 1
 

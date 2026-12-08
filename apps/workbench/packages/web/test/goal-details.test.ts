@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import * as React from 'react';
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import { GoalDetails } from '../src/components/GoalDetails';
+import { GoalDetailPanel } from '../src/components/GoalDetailPanel';
 import { LoopxGoalGroup } from '../src/components/LoopxGoalGroup';
 import { StewardOverview } from '../src/components/StewardOverview';
 import type { LoopxGoal } from '../src/loopx/status';
@@ -29,7 +30,7 @@ test('Goal details fetch each heavy reader only when opened, with list-only task
     await act(async () => { renderer = create(React.createElement(GoalDetails, { goalId: 'g', goal, threads: [thread], onBrowseFiles() {}, onOpenConversation() {} })); });
     assert.equal(paths.length, 0, 'collapsed details mount no readers');
     const toggles = () => renderer!.root.findAllByProps({ className: 'goal-detail-toggle' });
-    assert.deepEqual(toggles().map(button => button.props['aria-expanded']), [false, false, false, false, false, false, false]);
+    assert.deepEqual(toggles().map(button => button.props['aria-expanded']), [false, false, false, false, false, false, false, false]);
     await act(async () => { toggles()[1].props.onClick(); await tick(); });
     assert.equal(paths.length, 1);
     assert.match(JSON.stringify(renderer!.toJSON()), /Write a proposal/);
@@ -62,22 +63,46 @@ test('a section a link named opens on arrival and reads only that section', asyn
   try {
     await act(async () => { renderer = create(React.createElement(GoalDetails, { goalId: 'g', goal, threads: [], onBrowseFiles() {}, section: 'files' })); await tick(); });
     const toggles = renderer!.root.findAllByProps({ className: 'goal-detail-toggle' });
-    assert.deepEqual(toggles.map(button => button.props['aria-expanded']), [false, false, false, true, false, false, false], 'files is open without another click');
+    assert.deepEqual(toggles.map(button => button.props['aria-expanded']), [false, false, false, true, false, false, false, false], 'files is open without another click');
     assert.ok(paths.length > 0 && paths.every(path => path.includes('goal-results')), 'only the files reader ran');
   } finally { await act(async () => renderer?.unmount()); globalThis.fetch = saved; }
 });
 
-test('Open Goal expands in place and switching conversations resets the Goal disclosures', async () => {
+test('Open Goal delegates to the right sidebar instead of expanding inline inside LoopxGoalGroup', async () => {
   let renderer: ReactTestRenderer | undefined;
-  const p = { token: undefined, thread, goal, onChanged() {}, onBrowseFiles() {} };
+  let opened = 0;
+  const p = { token: undefined, thread, goal, onChanged() {}, detailOpen: false, onOpenDetail() { opened += 1; } };
   try {
     await act(async () => { renderer = create(React.createElement(LoopxGoalGroup, p)); });
     assert.equal(renderer!.root.findAllByProps({ 'data-goal-detail': 'g' }).length, 0);
-    await act(async () => renderer!.root.findByProps({ className: 'overview-more loopx-group-open' }).props.onClick());
+    const btn = renderer!.root.findByProps({ 'data-testid': 'goal-overview-expand' });
+    assert.equal(btn.props['aria-expanded'], false);
+    await act(async () => btn.props.onClick());
+    assert.equal(opened, 1);
+    assert.equal(renderer!.root.findAllByProps({ 'data-goal-detail': 'g' }).length, 0, 'GoalDetails never renders inline in the overview dock');
+    await act(async () => renderer!.update(React.createElement(LoopxGoalGroup, { ...p, detailOpen: true })));
+    assert.equal(renderer!.root.findByProps({ 'data-testid': 'goal-overview-expand' }).props['aria-expanded'], true);
+    await act(async () => renderer!.unmount());
+
+    // GoalDetailPanel mounts GoalDetails lazily inside the docked right sidebar.
+    await act(async () => {
+      renderer = create(React.createElement(GoalDetailPanel, {
+        token: undefined,
+        goalId: 'g',
+        title: goal.title,
+        goal,
+        threads: [thread],
+        docked: true,
+        onClose() {},
+        onBrowseFiles() {},
+        onChanged() {},
+      }));
+    });
     assert.equal(renderer!.root.findAllByProps({ 'data-goal-detail': 'g' }).length, 1);
-    assert.equal(renderer!.root.findByProps({ className: 'overview-more loopx-group-open' }).props['aria-expanded'], true);
-    await act(async () => renderer!.update(React.createElement(LoopxGoalGroup, { ...p, thread: { ...thread, id: 'next' } })));
-    assert.equal(renderer!.root.findAllByProps({ 'data-goal-detail': 'g' }).length, 0);
+    assert.deepEqual(
+      renderer!.root.findAllByProps({ className: 'goal-detail-toggle' }).map(button => button.props['aria-expanded']),
+      [false, false, false, false, false, false, false, false],
+    );
   } finally { await act(async () => renderer?.unmount()); }
 });
 
@@ -88,7 +113,7 @@ test('steward Goals share the same lazy details, including stopped Goals', async
     const open = renderer!.root.findAll(node => node.type === 'button' && node.children.includes(t('loopx.panel.openGoal')))[0];
     await act(async () => open.props.onClick());
     assert.equal(renderer!.root.findAllByProps({ 'data-goal-detail': 'g' }).length, 1);
-    assert.deepEqual(renderer!.root.findAllByProps({ className: 'goal-detail-toggle' }).map(button => button.props['aria-expanded']), [false, false, false, false, false, false, false]);
+    assert.deepEqual(renderer!.root.findAllByProps({ className: 'goal-detail-toggle' }).map(button => button.props['aria-expanded']), [false, false, false, false, false, false, false, false]);
   } finally { await act(async () => renderer?.unmount()); }
 });
 
@@ -112,7 +137,7 @@ test('an unbound Core Goal reads every section without creating a conversation',
     await act(async () => expand.props.onClick());
     assert.equal(calls.length, 0);
     const toggles = () => renderer!.root.findAllByProps({ className: 'goal-detail-toggle' });
-    assert.deepEqual(toggles().map(button => button.props['aria-expanded']), [false, false, false, false, false, false, false]);
+    assert.deepEqual(toggles().map(button => button.props['aria-expanded']), [false, false, false, false, false, false, false, false]);
     for (let index = 0; index < toggles().length; index++) await act(async () => { toggles()[index].props.onClick(); await tick(); });
     const details = renderer!.root.findByProps({ 'data-goal-detail': 'g' });
     assert.match(JSON.stringify(renderer!.toJSON()), /A verifiable result/);
@@ -189,6 +214,193 @@ test('Goal overview preserves known open turns on partial observations and reser
     assert.ok(!summary().includes(t('loopx.hostTurns.partial')));
   } finally {
     globalThis.fetch = saved;
+    await act(async () => renderer?.unmount());
+  }
+});
+
+test('directReader renders section tabs preserving GoalControllerProfile and GoalGovernance', async () => {
+  const saved = globalThis.fetch;
+  let renderer: ReactTestRenderer | undefined;
+  globalThis.fetch = async input => {
+    const path = String(input);
+    if (path.includes('status.json')) return Response.json(tasks);
+    if (path.includes('/api/actions')) return Response.json({ proposals: [] });
+    return Response.json({ ok: true, items: [], total: 0, next_cursor: null });
+  };
+  const codexThread = {
+    ...thread,
+    agent: 'codex',
+    loopx: {
+      goalId: 'g',
+      goalTitle: 'Proposal',
+      permission: 'workspace_auto' as const,
+      goalAgentId: 'codex',
+      managedAgentId: 'writer',
+      goalInstanceId: 'inst-1',
+      workspace: '/workspace',
+    },
+  } as Thread;
+  try {
+    await act(async () => {
+      renderer = create(React.createElement(GoalDetails, {
+        goalId: 'g',
+        goal: { ...goal, registeredAgents: ['writer'] },
+        threads: [codexThread],
+        section: 'tasks',
+        directReader: true,
+        onBrowseFiles() {},
+      }));
+      await tick();
+    });
+    const nav = renderer!.root.findByProps({ className: 'managed-goal-sections' });
+    assert.equal(nav.props['aria-label'], t('loopx.tabs'));
+    const labels = nav.findAllByType('button').map(button => button.children.join(''));
+    assert.ok(labels.includes(t('loopx.controller.profile.title')));
+    assert.ok(labels.includes(t('loopx.tabGovernance')));
+    assert.ok(labels.includes(t('loopx.original.title')));
+    const tasksBtn = nav.findAllByType('button').find(button => button.children.join('') === t('loopx.tabTasks'))!;
+    assert.equal(tasksBtn.props['aria-current'], 'page');
+    const governanceBtn = nav.findAllByType('button').find(button => button.children.join('') === t('loopx.tabGovernance'))!;
+    await act(async () => { governanceBtn.props.onClick(); await tick(); });
+    assert.equal(governanceBtn.props['aria-current'], 'page');
+  } finally {
+    globalThis.fetch = saved;
+    await act(async () => renderer?.unmount());
+  }
+});
+
+test('directReader preserves selected employee, session, and unsent draft across same-Goal section switches and resets on Goal change', async () => {
+  const saved = globalThis.fetch;
+  const oldStorage = Object.getOwnPropertyDescriptor(globalThis, 'sessionStorage');
+  const store = new Map<string, string>();
+  Object.defineProperty(globalThis, 'sessionStorage', {
+    configurable: true,
+    value: {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => { store.set(k, v); },
+      removeItem: (k: string) => { store.delete(k); },
+    },
+  });
+  let renderer: ReactTestRenderer | undefined;
+  const sessionRow = (goalId: string) => ({
+    session_id: `sess-${goalId}`,
+    goal_id: goalId,
+    managed_agent_id: 'writer',
+    agent_id: 'codex',
+    goal_instance_id: `inst-${goalId}`,
+    channel_id: 'agent.writer',
+    session_mode: 'managed_runtime',
+    status: 'active',
+    updated_at: '2026-12-08T10:00:00Z',
+    transcript_revision: `rev-${goalId}`,
+  });
+  globalThis.fetch = async input => {
+    const path = String(input);
+    if (path.includes('goal-results')) return Response.json({ items: [], next_cursor: null, unavailable_count: 0, unavailable_todo_ids: [] });
+    if (path.includes('/oar-status')) {
+      return Response.json({ ok: true, session_id: 'sess-g', goal_id: 'g', managed_agent_id: 'writer', goal_instance_id: 'inst-g', observation: null });
+    }
+    if (path.includes('/native-turn')) {
+      return Response.json({ ok: true, available: true, session_id: 'sess-g', registered_agents: ['reviewer', 'writer'], managed_agent_id: 'writer', turn: null });
+    }
+    if (path.includes('/api/chat/sessions?')) {
+      const gid = path.includes('goal_id=g2') ? 'g2' : 'g';
+      return Response.json({
+        ok: true,
+        schema_version: 'loopx_chat_session_list_v1',
+        goal_id: gid,
+        managed_agent_id: 'writer',
+        goal_instance_id: `inst-${gid}`,
+        sessions: [sessionRow(gid)],
+      });
+    }
+    if (path.includes('/api/chat/sessions/sess-')) {
+      const gid = path.includes('sess-g2') ? 'g2' : 'g';
+      return Response.json({
+        ok: true,
+        schema_version: 'loopx_chat_store_v1',
+        session: sessionRow(gid),
+        messages: [{ role: 'user', text: `Hello ${gid}`, message_id: `m-${gid}`, turn_id: null }],
+      });
+    }
+    return Response.json({ ok: true });
+  };
+  const boundThread = (goalId: string) => ({
+    ...thread,
+    id: `thread-${goalId}`,
+    loopxInfo: { goalId, goalTitle: `Goal ${goalId}`, basis: 'core' as const, source: 'fixture' },
+    loopx: {
+      goalId,
+      goalTitle: `Goal ${goalId}`,
+      permission: 'workspace_auto' as const,
+      goalAgentId: 'codex',
+      managedAgentId: 'writer',
+      goalInstanceId: `inst-${goalId}`,
+      workspace: '/workspace',
+    },
+  }) as Thread;
+  const multiGoal = (goalId: string): LoopxGoal => ({
+    ...goal,
+    goalId,
+    title: `Goal ${goalId}`,
+    registeredAgents: ['reviewer', 'writer'],
+  });
+  try {
+    await act(async () => {
+      renderer = create(React.createElement(GoalDetails, {
+        goalId: 'g',
+        goal: multiGoal('g'),
+        threads: [boundThread('g')],
+        section: 'conversations',
+        directReader: true,
+        onBrowseFiles() {},
+      }));
+      await tick();
+    });
+    const nav = () => renderer!.root.findByProps({ className: 'managed-goal-sections' });
+    const writerBtn = () => renderer!.root.findAll(node => node.type === 'button' && node.children.includes('writer'))[0]!;
+    await act(async () => {
+      writerBtn().props.onClick();
+      await tick();
+      await tick();
+    });
+    assert.equal(writerBtn().props['aria-pressed'], true);
+    const textarea = () => renderer!.root.findByType('textarea');
+    await act(async () => {
+      textarea().props.onChange({ target: { value: 'Draft kept across Files tab' } });
+    });
+    assert.equal(textarea().props.value, 'Draft kept across Files tab');
+
+    // Switch to Files and back to Original conversations within the same Goal.
+    const filesTab = nav().findAllByType('button').find(button => button.children.join('') === t('loopx.tabFiles'))!;
+    await act(async () => { filesTab.props.onClick(); await tick(); });
+    assert.equal(filesTab.props['aria-current'], 'page');
+    assert.equal(renderer!.root.findAllByProps({ hidden: true }).length, 1);
+
+    const conversationsTab = nav().findAllByType('button').find(button => button.children.join('') === t('loopx.original.title'))!;
+    await act(async () => { conversationsTab.props.onClick(); await tick(); });
+    assert.equal(conversationsTab.props['aria-current'], 'page');
+    assert.equal(writerBtn().props['aria-pressed'], true);
+    assert.equal(textarea().props.value, 'Draft kept across Files tab');
+
+    // Switching to another Goal resets employee selection and unsent draft cleanly.
+    await act(async () => {
+      renderer!.update(React.createElement(GoalDetails, {
+        goalId: 'g2',
+        goal: multiGoal('g2'),
+        threads: [boundThread('g2')],
+        section: 'conversations',
+        directReader: true,
+        onBrowseFiles() {},
+      }));
+      await tick();
+    });
+    assert.equal(writerBtn().props['aria-pressed'], false);
+    assert.equal(renderer!.root.findAllByType('textarea').length, 0);
+  } finally {
+    globalThis.fetch = saved;
+    if (oldStorage) Object.defineProperty(globalThis, 'sessionStorage', oldStorage);
+    else Reflect.deleteProperty(globalThis, 'sessionStorage');
     await act(async () => renderer?.unmount());
   }
 });

@@ -165,7 +165,7 @@ def capability_configuration_editor(
             "fields": [
                 _field("enabled", "Enabled", "boolean"),
                 _field("review_required", "Request owner review", "boolean",
-                       description="For an original managed Session report, also put each edition in App results and keep a Home reminder until the owner handles its review."),
+                       description="Put each report edition in App results and Home. A scheduled review with no original conversation uses the authorized Steward."),
                 _field(
                     "profile_preset",
                     "Profile preset",
@@ -533,6 +533,15 @@ def capability_configuration_editor(
             "read_only_reason": (
                 "This capability requires a local-private inbox binding. Manage the "
                 "binding in Lark settings or through the capability CLI."
+            ),
+        },
+        "verify_tree_packs": {
+            "supported_scopes": ["machine"],
+            "writable_scopes": [],
+            "fields": [],
+            "read_only_reason": (
+                "Local VerifyTree pack paths are machine-private. Configure them "
+                "with the local `loopx machine-config` CLI, never through the Dashboard."
             ),
         },
     }

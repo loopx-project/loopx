@@ -207,6 +207,7 @@ def test_flagship_hosts_register_exact_shipped_capabilities() -> None:
     assert CODEX_APP_SERVER_HOST_CAPABILITIES.supported_capabilities == (
         "session_fork",
         "managed_thread_resume",
+        "local_file_pointer_read",
         "session_identity_binding",
     )
     assert CODEX_APP_SERVER_HOST_CAPABILITIES.hook_events == ()
@@ -279,11 +280,12 @@ def test_flagship_hosts_register_exact_shipped_capabilities() -> None:
         "codex-cli",
         "codex-cli-hooks",
         "dsh",
+        "oar",
         "trae-app",
     ]
     assert [
         entry.host_id for entry in list_host_capabilities(tier="boundary_cli")
-    ] == ["claude", "codex-cli", "codex-cli-hooks"]
+    ] == ["claude", "codex-cli", "codex-cli-hooks", "oar"]
     assert [
         entry.host_id for entry in list_host_capabilities(tier="orchestrated_app")
     ] == ["agy", "antigravity-app", "codex-app", "codex-app-server", "trae-app"]
@@ -305,6 +307,7 @@ def test_flagship_hosts_register_exact_shipped_capabilities() -> None:
         "codex-cli",
         "codex-cli-hooks",
         "dsh",
+        "oar",
         "trae-app",
     ]
     assert isolated.get("codex-cli") == CODEX_CLI_HOST_CAPABILITIES
@@ -1158,6 +1161,7 @@ assert [entry.host_id for entry in entries] == [
     'codex-cli',
     'codex-cli-hooks',
     'dsh',
+    'oar',
     'trae-app',
 ]
 assert isolated.get('claude') is not None
@@ -1172,6 +1176,7 @@ import loopx.hosts.agy as agy_mod
 import loopx.claude_goal_mode as claude_mod
 import loopx.hosts.codex_capabilities as codex_mod
 import loopx.hosts.dsh.turn_host_adapter as dsh_mod
+import loopx.hosts.oar_capabilities as oar_mod
 import loopx.hosts.trae_capabilities as trae_mod
 from loopx.hosts.capabilities import (
     BUILTIN_HOST_ADAPTER_MODULES,
@@ -1203,6 +1208,7 @@ assert isolated.get('codex-app-server') == codex_mod.CODEX_APP_SERVER_HOST_CAPAB
 assert isolated.get('codex-cli') == codex_mod.CODEX_CLI_HOST_CAPABILITIES
 assert isolated.get('codex-cli-hooks') == codex_mod.CODEX_CLI_HOOKS_HOST_CAPABILITIES
 assert isolated.get('dsh') == dsh_mod.DSH_HOST_CAPABILITIES
+assert isolated.get('oar') == oar_mod.OAR_HOST_CAPABILITIES
 assert [entry.host_id for entry in isolated.list()] == [
     'agy',
     'antigravity-app',
@@ -1212,6 +1218,7 @@ assert [entry.host_id for entry in isolated.list()] == [
     'codex-cli',
     'codex-cli-hooks',
     'dsh',
+    'oar',
     'trae-app',
 ]
 assert isolated.list() == (
@@ -1223,6 +1230,7 @@ assert isolated.list() == (
     codex_mod.CODEX_CLI_HOST_CAPABILITIES,
     codex_mod.CODEX_CLI_HOOKS_HOST_CAPABILITIES,
     dsh_mod.DSH_HOST_CAPABILITIES,
+    oar_mod.OAR_HOST_CAPABILITIES,
     trae_mod.TRAE_APP_HOST_CAPABILITIES,
 )
 """
@@ -1247,6 +1255,7 @@ assert isolated.list() == (
         "codex-cli",
         "codex-cli-hooks",
         "dsh",
+        "oar",
         "trae-app",
     ]
 

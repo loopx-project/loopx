@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="packages/web/public/loopx-icon.png" alt="LoopX：纯白圆角底上的 3D 莫比乌斯 ∞ 立体蓝环标志" width="160" />
+  <img src="packages/web/public/loopx-icon.png" alt="LoopX：浅底圆角方框上的蓝紫渐变无限轨道 ∞ 标志，带三颗轨道节点" width="160" />
 </p>
 
 <h1 align="center">LoopX Workbench</h1>

@@ -25,20 +25,132 @@ from __future__ import annotations
 
 import argparse
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
+from typing import Any
 
-from ..control_plane.goals.goal_amendment_proposal import (
-    admit_goal_amendment_proposal,
-    read_goal_amendment_proposal_journal,
+from ..agent_registry import registered_agent_ids_for_goal
+from ..control_plane.goals.goal_frontier import (
+    autonomous_replan_is_required,
+    select_autonomous_replan_obligation,
 )
-from ..control_plane.goals.shared_goal_alignment import (
-    _registered_goal,
+from ..control_plane.status.autonomous_replan_projection import (
+    derive_open_replan_obligation_inventory,
+    open_replan_obligation_inventory,
 )
-from ..history import load_registry
-from ..runtime import validate_goal_id_path_segment
-from ..presentation.markdown import markdown_scalar
+from ..control_plane.todos.contract import normalize_todo_claimed_by
 from ..control_plane.todos.path_resolution import resolve_todo_state_path
+from ..history import load_registry
+from ..presentation.markdown import markdown_scalar
+from ..registry import find_registry_goal
+from ..runtime import validate_goal_id_path_segment
+from .shared_goal_alignment import call_shared_goal_governance
+
+DEFAULT_REGISTRY_RELATIVE_PATH = Path(".loopx") / "registry.json"
+
+
+def _require_registered_goal(
+    registry_payload: dict[str, Any],
+    *,
+    goal_id: str,
+) -> dict[str, Any]:
+    goal = find_registry_goal(registry_payload, goal_id)
+    if goal is None:
+        raise ValueError(f"goal is not registered: {goal_id}")
+    return goal
+
+
+def read_goal_amendment_proposal_journal(
+    *,
+    runtime_root: Path,
+    goal_id: str,
+) -> list[dict[str, Any]]:
+    """Read retained Stage 2 proposal admission rows in append order."""
+    safe_goal_id = validate_goal_id_path_segment(goal_id)
+    rows = call_shared_goal_governance(
+        "goal.amendment_proposal.journal",
+        {"runtime_root": str(runtime_root), "goal_id": safe_goal_id},
+        goal_id=safe_goal_id,
+        result_key="rows",
+    )
+    return [dict(row) for row in rows]
+
+
+def admit_goal_amendment_proposal(
+    *,
+    proposal: Mapping[str, Any],
+    project: Path,
+    registry_path: Path | None = None,
+    runtime_root: Path | None = None,
+) -> dict[str, Any]:
+    """Validate and durably retain one Stage 2 amendment proposal via TypeScript."""
+    if not isinstance(proposal, Mapping):
+        raise TypeError("proposal must be a goal_amendment_proposal_v0 object")
+    proposal_goal_id_raw = str(proposal.get("goal_id") or "").strip()
+    if not proposal_goal_id_raw:
+        raise ValueError("proposal.goal_id must be a non-empty registered goal id")
+    proposal_goal_id = validate_goal_id_path_segment(proposal_goal_id_raw)
+    proposer_agent_id = normalize_todo_claimed_by(proposal.get("proposer_agent_id"))
+    if not proposer_agent_id:
+        raise ValueError("proposal.proposer_agent_id must be a public-safe agent id")
+
+    effective_registry_path = (
+        registry_path
+        if registry_path is not None
+        else project / DEFAULT_REGISTRY_RELATIVE_PATH
+    )
+    try:
+        registry_payload = load_registry(effective_registry_path)
+    except (OSError, ValueError):
+        raise ValueError(
+            f"goal registry is unreadable: {effective_registry_path}"
+        ) from None
+
+    effective_runtime_root = (
+        runtime_root
+        if runtime_root is not None
+        else _runtime_root_from_registry(registry_payload)
+    )
+    if effective_runtime_root is None:
+        raise ValueError(
+            "proposal admission requires a runtime root "
+            "(registry common_runtime_root or an explicit runtime_root)"
+        )
+    goal = _require_registered_goal(registry_payload, goal_id=proposal_goal_id)
+    derived_status_item = derive_open_replan_obligation_inventory(
+        runtime_root=effective_runtime_root,
+        goal_id=proposal_goal_id,
+        goal=goal,
+        state_text="",
+    )
+    open_replan_obligations = open_replan_obligation_inventory(
+        goal_id=proposal_goal_id,
+        registered_agents=registered_agent_ids_for_goal(goal),
+        status_item=derived_status_item,
+    )
+    replan_obligation = select_autonomous_replan_obligation(
+        derived_status_item,
+        None,
+        agent_id=proposer_agent_id,
+    )
+    payload: dict[str, Any] = {
+        "proposal": dict(proposal),
+        "project": str(project),
+        "registry_path": str(effective_registry_path),
+        "runtime_root": str(effective_runtime_root),
+        "open_replan_obligations": open_replan_obligations,
+        "open_lane_replan_obligation_required": autonomous_replan_is_required(
+            replan_obligation
+        ),
+    }
+    return dict(
+        call_shared_goal_governance(
+            "goal.amendment_proposal.submit",
+            payload,
+            goal_id=proposal_goal_id,
+            result_key="admission",
+        )
+    )
 
 PrintPayload = Callable[
     [dict[str, object], str, Callable[[dict[str, object]], str]],
@@ -304,7 +416,7 @@ def _resolve_goal_routing(
         registry_payload = load_registry(registry_path)
     except (OSError, ValueError):
         raise ValueError(f"goal registry is unreadable: {registry_path}") from None
-    _registered_goal(registry_payload, goal_id=goal_id)
+    _require_registered_goal(registry_payload, goal_id=goal_id)
 
     effective_runtime_root = runtime_root
     if effective_runtime_root is None:

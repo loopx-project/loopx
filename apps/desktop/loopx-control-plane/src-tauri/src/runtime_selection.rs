@@ -225,6 +225,22 @@ pub(crate) fn same_release_installation(
         .is_some_and(|(installed, default)| installed == default)
 }
 
+/// Decide whether the user's promoted default CLI may replace a cached release
+/// snapshot when commit ancestry cannot be ordered (offline, rebased, or local
+/// snapshot). An App-owned private snapshot is a discovery cache, not a
+/// developer pin: when the promoted default CLI is already serving healthy
+/// managed services or drove a CLI-initiated upgrade, let the owner advance it
+/// without allowing a lower package version or provably older commit.
+pub(crate) fn should_adopt_default_cli(
+    current_is_private: bool,
+    same_installation: bool,
+    default_serves_managed_services: bool,
+    cli_upgrade_in_progress: bool,
+) -> bool {
+    same_installation
+        || (current_is_private && (default_serves_managed_services || cli_upgrade_in_progress))
+}
+
 pub(crate) fn prefer_discovered_runtime(
     package: &tauri::utils::PackageInfo,
     installed: &Value,
@@ -732,5 +748,13 @@ mod tests {
                 "runtime_selection_invalid"
             );
         }
+    }
+    #[test]
+    fn private_discovery_cache_yields_to_promoted_default_cli_on_managed_services_or_upgrade() {
+        assert!(should_adopt_default_cli(false, true, false, false));
+        assert!(should_adopt_default_cli(true, false, true, false));
+        assert!(should_adopt_default_cli(true, false, false, true));
+        assert!(!should_adopt_default_cli(true, false, false, false));
+        assert!(!should_adopt_default_cli(false, false, true, true));
     }
 }

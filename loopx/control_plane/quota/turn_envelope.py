@@ -8,13 +8,12 @@ from copy import deepcopy
 import json
 import math
 import os
-from pathlib import Path
 import shlex
 from typing import Any, cast
 import zlib
 
 from ..content_digest import BARE_SHA256_PATTERN
-from ..effect_runtime import effect_runtime_projection_result
+from ..effect_runtime import effect_runtime_projection_result, effect_runtime_result
 from ..runtime.tcp_pool import encode_rpc_json, source_number_tokens
 from ..scheduler.execution_context import (
     SchedulerExecutionContextResolution,
@@ -172,7 +171,14 @@ def _turn_envelope_result(
         if transport is not None:
             del request[source_field]
             request["source_transport"] = transport
-    result = effect_runtime_projection_result("quota.turn_envelope.evaluate", request)
+    # Planning returns both the work projection and its action signature. Their
+    # combined size can exceed the response limit even for an inline request.
+    if operation == "planning_facts":
+        result = effect_runtime_result(
+            "quota.turn_envelope.evaluate", request, large_local_snapshot=True,
+        )
+    else:
+        result = effect_runtime_projection_result("quota.turn_envelope.evaluate", request)
     if not isinstance(result, Mapping):
         raise RuntimeError("TypeScript Turn envelope result must be an object")
     if operation == "replan_view" and "source_number_tokens" in request:
@@ -250,7 +256,8 @@ def turn_host_source_check_wire(request: Mapping[str, Any], *, operation: str) -
     return wire
 
 
-def _original_host_context_reader(request: Mapping[str, Any]) -> str | None:
+def original_host_context_reader(request: Mapping[str, Any]) -> str | None:
+    """Return a reader only while the admitted capture remains private and exact."""
     if os.name == "nt":
         return None
     capture = _wire_mapping(_wire_mapping(request.get("detail_ref")).get("captured_decision"))
@@ -261,16 +268,20 @@ def _original_host_context_reader(request: Mapping[str, Any]) -> str | None:
             and capture.get("turn_key") == request.get("turn_key")):
         return None
     from ...command_invocation import current_loopx_cli_argv
-    from ..turn_driver.decision_capture import context_capture_read_command
+    from ..turn_driver.decision_capture import context_capture_read_command, read_context_capture_file
     from ..turn_driver.native_context_profile import (
         NATIVE_CONTEXT_FIRST_READ_FALLBACK_BYTES, private_capture_supported,
     )
 
     if not private_capture_supported():
         return None
+    try:
+        original_path, _, _ = read_context_capture_file(path, digest, private=True)
+    except (OSError, ValueError, RecursionError):
+        return None
     page_limit = NATIVE_CONTEXT_FIRST_READ_FALLBACK_BYTES
     return context_capture_read_command(
-        Path(path), digest, reader_argv=current_loopx_cli_argv(),
+        original_path, digest, reader_argv=current_loopx_cli_argv(),
         page_bytes=page_limit, max_page_output_bytes=page_limit,
     )
 
@@ -289,10 +300,14 @@ def complete_turn_host_source(
             raise ValueError("A Codex write directory requires the complete admitted work source.")
         return None
     wire = turn_host_source_check_wire(request, operation=operation)
-    reader = (_original_host_context_reader(request)
+    reader = (original_host_context_reader(request)
               if include_model_context and "complete_host_request" in wire else None)
+    if reader is not None:
+        from ...command_invocation import current_loopx_cli_argv
+
+        wire["original_context_readable"] = True
+        wire["model_context_reader_argv"] = current_loopx_cli_argv()
     checked = _turn_envelope_result(operation, **wire,
-                                 **({"original_context_readable": True} if reader is not None else {}),
                                  **({"required_write_scope": required_write_scope} if required_write_scope is not None else {}),
                                  **({"recorded_capability_result": True} if recorded_capability_result else {}),
                                  **({"include_model_context": True} if include_model_context else {}),
@@ -320,7 +335,7 @@ def projected_host_model_input(request: Mapping[str, Any], checked: Mapping[str,
         raise RuntimeError("checked Host model-context projection is missing")
     original = captured_turn_host_input(request)
     detail = _wire_mapping(original.get("detail_ref"))
-    reader = checked.get("original_context_reader") or _original_host_context_reader(original)
+    reader = checked.get("original_context_reader")
     if reader is not None:
         original["detail_ref"] = {**detail, "context_read": reader}
     elif os.name == "nt":
@@ -665,11 +680,13 @@ def restore_context_delivery(
 def plan_stage_then_swap_prefetch(
     *,
     epoch_prefetch: Any = None,
+    fold_baseline: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Validate default-off Stage-then-Swap EpochReset prefetch configuration via TS."""
+    """Plan bounded EpochReset or Todo-fold prefetch via the TypeScript policy."""
     return _turn_envelope_result(
         "stage_then_swap_plan",
         epoch_prefetch=dict(epoch_prefetch) if isinstance(epoch_prefetch, Mapping) else epoch_prefetch,
+        **({"fold_baseline": dict(fold_baseline)} if fold_baseline is not None else {}),
     )
 
 
@@ -865,6 +882,8 @@ def build_semantic_unit_fold_swap(
     session_action: str | None = None,
     forced_session_mode: str | None = None,
     surface_op: str | None = None,
+    goal_id: str | None = None,
+    verifier_gate: Mapping[str, Any] | bool | None = None,
 ) -> dict[str, Any]:
     """Evaluate a receipt-gated Todo-unit suffix fold swap or fail closed to KeepRaw via TS."""
     payload: dict[str, Any] = {
@@ -907,6 +926,10 @@ def build_semantic_unit_fold_swap(
         payload["forced_session_mode"] = forced_session_mode
     if surface_op is not None:
         payload["surface_op"] = surface_op
+    if goal_id is not None:
+        payload["goal_id"] = goal_id
+    if verifier_gate is not None:
+        payload["verifier_gate"] = dict(verifier_gate) if isinstance(verifier_gate, Mapping) else verifier_gate
     return _turn_envelope_result("semantic_unit_fold_swap", **payload)
 
 
@@ -1025,3 +1048,71 @@ def adjudicate_context_strategy_adoption(
     if next_context_epoch is not None:
         payload["next_context_epoch"] = next_context_epoch
     return _turn_envelope_result("context_strategy_adjudicate", **payload)
+
+
+def normalize_external_verifier_scope_receipt(
+    *,
+    identity: Mapping[str, Any],
+    provider_result: Mapping[str, Any],
+    evidence_refs: Mapping[str, Any],
+    falsification_refs: list[str] | tuple[str, ...] = (),
+) -> dict[str, Any]:
+    """Normalize an external Domain Operator verdict into a VerifiedScopeIdentity-bound receipt via TS."""
+    return _turn_envelope_result(
+        "verifier_scope_receipt_normalize",
+        identity=dict(identity),
+        provider_result=dict(provider_result),
+        evidence_refs=dict(evidence_refs),
+        falsification_refs=list(falsification_refs),
+    )
+
+
+def evaluate_semantic_unit_verifier_gate(
+    *,
+    verifier_gate: Mapping[str, Any] | bool | None,
+    todo_id: str,
+    context_epoch: str,
+    goal_id: str | None = None,
+    has_open_obligations: bool = False,
+) -> dict[str, Any]:
+    """Evaluate the Verifier Tree close gate via the single TS control-plane owner."""
+    payload: dict[str, Any] = {
+        "verifier_gate": dict(verifier_gate) if isinstance(verifier_gate, Mapping) else verifier_gate,
+        "todo_id": todo_id,
+        "context_epoch": context_epoch,
+        "has_open_obligations": bool(has_open_obligations),
+    }
+    if goal_id is not None:
+        payload["goal_id"] = goal_id
+    return _turn_envelope_result("verifier_fold_gate_evaluate", **payload)
+
+
+def work_lane_obligation_id_for_decision(decision: Mapping[str, Any]) -> str | None:
+    """Derive the canonical work-lane obligation id through the single TS owner."""
+    result = _turn_envelope_result("work_lane_obligation_id", decision=dict(decision))
+    value = result.get("work_lane_obligation_id")
+    return value if isinstance(value, str) and value else None
+
+
+def validate_replayed_semantic_unit_verifier_gate(
+    *,
+    cached_fold: Mapping[str, Any],
+    verifier_gate: Mapping[str, Any] | bool | None,
+    todo_id: str,
+    context_epoch: str,
+    goal_id: str | None = None,
+    has_open_obligations: bool = False,
+    mode: str = "same_scope_replay",
+) -> dict[str, Any]:
+    """Validate a cached FoldToReceipt against the current verifier_gate via the single TS owner."""
+    payload: dict[str, Any] = {
+        "cached_fold": dict(cached_fold),
+        "verifier_gate": dict(verifier_gate) if isinstance(verifier_gate, Mapping) else verifier_gate,
+        "todo_id": todo_id,
+        "context_epoch": context_epoch,
+        "has_open_obligations": bool(has_open_obligations),
+        "mode": mode,
+    }
+    if goal_id is not None:
+        payload["goal_id"] = goal_id
+    return _turn_envelope_result("verifier_fold_replay_validate", **payload)

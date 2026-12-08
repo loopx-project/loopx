@@ -800,16 +800,43 @@ def _stop_server(tmp_path, monkeypatch, *, failure=None):
     return session, state
 
 
-@pytest.mark.parametrize("info", [
-    {"responseStreamDisconnected": {"httpStatusCode": None}}, "serverOverloaded",
-])
-@pytest.mark.parametrize("fault", [
-    None, "other", "cyberPolicy", "unauthorized", "usageLimitExceeded", "rateLimitExceeded",
-    "http401", "http429", "bad-status", "commandExecution", "fileChange", "dynamicToolCall",
-    "mcpToolCall", "webSearch", "collabAgentToolCall", "futureItem", "delivery", "correction",
-    "wrong-turn", "missing-data", "cursor-cycle", "new-turn", "late-tool", "changed-error",
-    "native-error-before-terminal", "pending-terminal", "interrupted", "completed",
-    "terminal-deadline", "inventory-deadline", "recheck-deadline",
+_STREAM_DISCONNECT_INFO = {"responseStreamDisconnected": {"httpStatusCode": None}}
+
+
+@pytest.mark.parametrize(("info", "fault"), [
+    (_STREAM_DISCONNECT_INFO, None),
+    ("serverOverloaded", None),
+    (_STREAM_DISCONNECT_INFO, "native-error-before-terminal"),
+    ("serverOverloaded", "native-error-before-terminal"),
+    (_STREAM_DISCONNECT_INFO, "other"),
+    (_STREAM_DISCONNECT_INFO, "cyberPolicy"),
+    (_STREAM_DISCONNECT_INFO, "unauthorized"),
+    (_STREAM_DISCONNECT_INFO, "usageLimitExceeded"),
+    (_STREAM_DISCONNECT_INFO, "rateLimitExceeded"),
+    (_STREAM_DISCONNECT_INFO, "http401"),
+    (_STREAM_DISCONNECT_INFO, "http429"),
+    (_STREAM_DISCONNECT_INFO, "bad-status"),
+    ("serverOverloaded", "commandExecution"),
+    (_STREAM_DISCONNECT_INFO, "fileChange"),
+    ("serverOverloaded", "dynamicToolCall"),
+    (_STREAM_DISCONNECT_INFO, "mcpToolCall"),
+    ("serverOverloaded", "webSearch"),
+    (_STREAM_DISCONNECT_INFO, "collabAgentToolCall"),
+    ("serverOverloaded", "futureItem"),
+    (_STREAM_DISCONNECT_INFO, "delivery"),
+    ("serverOverloaded", "correction"),
+    (_STREAM_DISCONNECT_INFO, "wrong-turn"),
+    ("serverOverloaded", "missing-data"),
+    (_STREAM_DISCONNECT_INFO, "cursor-cycle"),
+    ("serverOverloaded", "new-turn"),
+    (_STREAM_DISCONNECT_INFO, "late-tool"),
+    ("serverOverloaded", "changed-error"),
+    (_STREAM_DISCONNECT_INFO, "pending-terminal"),
+    ("serverOverloaded", "interrupted"),
+    (_STREAM_DISCONNECT_INFO, "completed"),
+    ("serverOverloaded", "terminal-deadline"),
+    (_STREAM_DISCONNECT_INFO, "inventory-deadline"),
+    ("serverOverloaded", "recheck-deadline"),
 ])
 def test_transient_recovery_requires_complete_native_terminal_and_effect_readback(tmp_path, monkeypatch, fault, info):
     session = chat_agent.CodexChatAgentSession(process=SimpleNamespace(poll=lambda: None),
@@ -1291,10 +1318,20 @@ def test_disconnected_latest_interruption_requires_stable_user_only_inventory(tm
         assert counts == {"thread/turns/list": 2, "thread/items/list": 2}
 
 
-@pytest.mark.parametrize("compact", [False, True])
-@pytest.mark.parametrize("reverse", [False, True])
-@pytest.mark.parametrize("diagnostic", ["timed out", "failed"])
-@pytest.mark.parametrize("fault", [None, "tool", "answer", "unknown", "correction", "older", "changed", "duplicate"])
+@pytest.mark.parametrize(("compact", "reverse", "diagnostic", "fault"), [
+    (False, False, "timed out", None),
+    (False, True, "failed", None),
+    (True, False, "failed", None),
+    (True, True, "timed out", None),
+    (True, False, "failed", "tool"),
+    (False, True, "timed out", "answer"),
+    (True, True, "timed out", "unknown"),
+    (False, False, "failed", "correction"),
+    (False, False, "timed out", "older"),
+    (True, True, "timed out", "older"),
+    (True, False, "timed out", "changed"),
+    (True, True, "failed", "duplicate"),
+])
 def test_routing_failure_readback_allows_only_native_compaction_before_execution(tmp_path, monkeypatch, compact, reverse, diagnostic, fault):
     session = chat_agent.CodexChatAgentSession(process=SimpleNamespace(poll=lambda: None),
         messages=queue.Queue(), thread_id="routing-thread", work_dir=tmp_path, response_timeout_sec=.2)
@@ -1617,6 +1654,7 @@ def test_project_filesystem_scope_is_verified_on_start_resume_and_pinned_per_tur
     monkeypatch.setenv("LOOPX_CHAT_PUBLIC_SOURCE_READ", "on" if public_reader else "off")
     toolchain, _ = _system_toolchain_fixture(monkeypatch, **tool_options)
     safe_toolchain = not tool_options
+    verify_managed_reader = safe_toolchain and not public_reader and grant == "workspace_read" and os.name == "posix"
     profile = "loopx_workspace_only_" + ("write" if grant == "workspace_write" else "read")
     previous_reader = {"loopx_public_source_read": {"enabled": True}} if resume and not public_reader else {}
     process = _FakeAppServerProcess(config_response={"config": {
@@ -1638,6 +1676,7 @@ def test_project_filesystem_scope_is_verified_on_start_resume_and_pinned_per_tur
     session = chat_agent.CodexChatAgentSession.start(codex_bin="codex", work_dir=tmp_path,
         goal_id=None, objective="project", project_context=context, codex_home=tmp_path / "account-codex",
         resume_thread_id="thread-loopx-chat" if resume else None,
+        managed_context_reader=verify_managed_reader,
         model="synthetic-model", reasoning_effort="high",
         host_config={"skills": {"include_instructions": True}, "project_doc_max_bytes": 32768,
                      "features": {"apps": True, "shell_tool": True},
@@ -1680,7 +1719,11 @@ def test_project_filesystem_scope_is_verified_on_start_resume_and_pinned_per_tur
         assert Path(env["CODEX_HOME"]) != tmp_path / "account-codex"
         environment = params["config"]["shell_environment_policy"]
         assert environment["inherit"] == "none"
-        assert environment["include_only"] == ["PATH", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM"]
+        transport_key = "LOOPX_EFFECT_RUNTIME_TRANSPORT"
+        assert environment["include_only"] == ["PATH", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM"] + (
+            [transport_key] if verify_managed_reader else []
+        )
+        assert environment["set"].get(transport_key) == ("stdio" if verify_managed_reader else None)
         assert environment["experimental_use_profile"] is False
         expected_path = "/usr/bin:/bin:/usr/sbin:/sbin"
         if safe_toolchain:

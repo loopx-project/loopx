@@ -13,7 +13,6 @@ import subprocess
 from typing import Any
 
 from ...registry import atomic_write_json
-from .ledger import record_pending_change
 from .policy import ChangeWindowPolicy, evaluate_policy
 from .repository import (
     RepositoryChangeWindowError,
@@ -1112,6 +1111,8 @@ def run_git_hook_provider(
         if guarded_change else None
     )
     if decision is not None and not decision["allowed"]:
+        from .ledger import record_pending_change
+
         try:
             ledger_record: dict[str, Any] = record_pending_change(
                 runtime_root=runtime_root,

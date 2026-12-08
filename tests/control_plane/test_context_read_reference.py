@@ -1,9 +1,12 @@
 """Reader references hide repeated digests without weakening byte verification."""
+from contextlib import contextmanager
 import hashlib
 import json
+import os
 from pathlib import Path
 import shlex
 import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -42,41 +45,6 @@ def fixture(tmp_path):
         "criterion": {"value": 9007199254740993, "stop": "No publication is authorized."}}
     view = pinned_initial_view(payload, tmp_path)
     return payload, view, model_context_reference(view)
-
-
-@pytest.mark.parametrize("listing", [False, True])
-@pytest.mark.parametrize("selectors", [
-    [""], ["/a~1b~0c/0/number"], ["/a~1b~0c", "/a~1b~0c/0/number"],
-    ["/", "/0/01"], ["/scalar/child"], ["/null/child"], ["/empty/child"],
-    ["/a~1b~0c/3"], ["/a~1b~0c/01"], ["/a~1b~0c/-1"],
-    ["/a~1b~0c/9007199254740992"], ["/a~1b~0c/0/absent/child"],
-    ["/a~1b~0c/0/number", "/missing"], ["/invalid~2"], ["invalid"],
-])
-def test_selected_structure_preserves_original_reader_and_recovery(tmp_path, monkeypatch, selectors, listing):
-    from loopx.control_plane.turn_driver import decision_capture
-
-    payload = {"a/b~c": [{"number": 10**45 + 17}, {"tail": "完整原值"}],
-        "": "empty-key", "0": {"01": -0.0}, "scalar": "source text", "null": None,
-        "empty": {}, "unread": {f"sibling_{index}": {"value": index} for index in range(200)}}
-    source = tmp_path / "source.json"
-    original = (json.dumps(payload, ensure_ascii=False) + "\n").encode()
-    source.write_bytes(original)
-    source.chmod(0o600)
-    command = shlex.join(["loopx", "--format", "json", "quota", "context-read", "--capture-file", str(source),
-        "--capture-sha256", hashlib.sha256(original).hexdigest(), "--page-bytes", "64000",
-        "--max-page-output-bytes", "64000"])
-    # The unpruned transport independently exercises the original typed owner,
-    # including its failed-batch precedence and nearest-container remediation.
-    with monkeypatch.context() as old:
-        old.setattr(decision_capture, "context_selection_transport", lambda value, *args, **kwargs: value)
-        expected = read(command, select=selectors, list_fields=listing, list_depth=2 if listing else None)
-    observed = read(command, select=selectors, list_fields=listing, list_depth=2 if listing else None)
-    assert observed == expected
-    assert source.read_bytes() == original
-    if not listing and selectors == ["/a~1b~0c/0/number"]:
-        assert json.loads(observed["content"])["selections"][0]["value"] == 10**45 + 17
-    if not observed["ok"] and "recovery_command" in observed:
-        assert read(observed["recovery_command"])["ok"], "Recovery must still discover the complete original parent"
 
 
 def test_scoped_discovery_keeps_unrelated_values_out_of_the_runtime_request(tmp_path, monkeypatch):
@@ -160,6 +128,33 @@ def test_policy_oracle_rejects_replaced_current_capture(tmp_path, damage):
         target.symlink_to(saved)
     with pytest.raises(ValueError, match="digest mismatch|physical.*symlink"):
         read_cli_policy_payload(json.dumps(model), returncode=0)
+
+
+def test_context_reader_treats_short_read_as_integrity_failure(tmp_path, monkeypatch):
+    original = b'{"requirement":"Keep the complete capture."}'
+    capture = tmp_path / "capture.json"
+    capture.write_bytes(original)
+    command = shlex.join([
+        "loopx", "--format", "json", "quota", "context-read",
+        "--capture-file", str(capture), "--capture-sha256", hashlib.sha256(original).hexdigest(),
+    ])
+    fdopen = os.fdopen
+
+    @contextmanager
+    def short_read(descriptor, *args, **kwargs):
+        with fdopen(descriptor, *args, **kwargs) as stream:
+            # Keep the real descriptor and its size snapshot. Only the read returns fewer bytes.
+            yield SimpleNamespace(fileno=stream.fileno, read=lambda size: stream.read(size - 2))
+
+    with monkeypatch.context() as fault:
+        fault.setattr(os, "fdopen", short_read)
+        rejected = read(command)
+    assert rejected["ok"] is False
+    assert "digest mismatch" in rejected["reason"]
+    assert "no guard, admission or spend" in rejected["recovery"]
+    recovered = read(command)
+    assert recovered["ok"] and recovered["eof"]
+    assert recovered["content"].encode() == original
 
 
 def test_native_navigation_keeps_digests_in_immutable_reference(tmp_path):

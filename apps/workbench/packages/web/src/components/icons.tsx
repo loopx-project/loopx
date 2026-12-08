@@ -24,17 +24,17 @@ export const AgentMark = ({ path, size = 16 }: { path: string; size?: number }) 
     so the theme's ink carries it at rest and white takes over on the active black pill — no bitmap
     filtering, no per-theme variants, nothing solid behind the mark. */
 export const LooMark = ({ size = 18 }: { size?: number }) => (
-  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true">
+  <svg width={size} height={size} viewBox="0 0 800 800" fill="none" aria-hidden="true">
     <path
-      d="M 3.6 12 C 3.6 7.3, 8.9 7.3, 12 12 C 15.1 16.7, 20.4 16.7, 20.4 12 C 20.4 7.3, 15.1 7.3, 12 12 C 8.9 16.7, 3.6 16.7, 3.6 12 Z"
+      d="M 148 400 C 148 250, 320 250, 400 400 C 480 550, 652 550, 652 400 C 652 250, 480 250, 400 400 C 320 550, 148 550, 148 400 Z"
       stroke="currentColor"
-      strokeWidth={2.15}
+      strokeWidth={68}
       strokeLinecap="round"
       strokeLinejoin="round"
     />
-    <circle cx={12} cy={12} r={1.25} fill="currentColor" />
-    <circle cx={5.7} cy={9.3} r={0.95} fill="currentColor" />
-    <circle cx={18.3} cy={14.7} r={0.95} fill="currentColor" />
+    <circle cx={400} cy={400} r={22} fill="currentColor" />
+    <circle cx={212} cy={316} r={15} fill="currentColor" />
+    <circle cx={588} cy={484} r={15} fill="currentColor" />
   </svg>
 );
 
@@ -121,6 +121,12 @@ export const IconChevron = (p: { size?: number; open?: boolean }) => (
 export const IconBack = (p: { size?: number }) => (
   <Svg {...p}>
     <path d="M15 5l-7 7 7 7" />
+  </Svg>
+);
+export const IconCornerUpLeft = (p: { size?: number }) => (
+  <Svg {...p}>
+    <path d="M9 14L4 9l5-5" />
+    <path d="M20 20v-7a4 4 0 0 0-4-4H4" />
   </Svg>
 );
 export const IconTerminal = (p: { size?: number }) => (
@@ -576,6 +582,14 @@ export const IconSidebar = (p: { size?: number }) => (
   <Svg {...p}>
     <rect x="3.5" y="4.5" width="17" height="15" rx="3.5" />
     <path d="M9.5 4.5v15" />
+  </Svg>
+);
+/** A window with a right detail sidebar: opens details in the docked side column. */
+export const IconPanelRight = (p: { size?: number }) => (
+  <Svg {...p}>
+    <rect x="3.5" y="4.5" width="17" height="15" rx="3" />
+    <path d="M14.5 4.5v15" />
+    <rect x="14.5" y="4.5" width="6" height="15" rx="1.5" fill="currentColor" fillOpacity="0.16" stroke="none" />
   </Svg>
 );
 /** What is going on across the threads: the list by activity. */

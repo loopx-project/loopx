@@ -11,6 +11,7 @@ import json
 import logging
 import os
 import re
+from collections.abc import Sequence
 from bisect import bisect_right
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -43,7 +44,7 @@ REQUEST_TRIAGE_INSTRUCTION = (
 )
 
 
-def read_inbox_transaction(root: Path, request: dict, *, scope=None) -> dict:
+def read_inbox_transaction(root: Path, request: dict, *, scope=None, protect_receipt_write: bool = False) -> dict:
     from ..effect_runtime import EffectRuntimeIOError, EffectRuntimeRejected, effect_runtime_result
 
     facts = {
@@ -56,6 +57,16 @@ def read_inbox_transaction(root: Path, request: dict, *, scope=None) -> dict:
         "observed_at": _now(),
         **request,
     }
+    if protect_receipt_write:
+        from ...file_lock import cross_runtime_lock_witness
+        from ..goals.source_session_registry_state import guard_path
+
+        if scope is None or scope.goal_id != request.get("goal_id"):
+            raise ValueError("protecting an Inbox receipt write requires its current Goal scope")
+        facts["goal_lock_witness"] = {
+            "registry_path": str(scope.registry_path),
+            **cross_runtime_lock_witness(guard_path(scope.registry_path, scope.goal_id)),
+        }
     if request.get("operation") == "record_read":
         facts["items"] = [{key: item[key] for key in (
             "goal_id", "agent_id", "goal_ref", "request_id", "request_revision", "request_revision_digest",
@@ -678,15 +689,21 @@ def result_paths(folder: Path, *, include_peer: bool = True):
                                           path.stem != "decision", path.stem))
 
 
-def inspect_result_identity(reply, row, path, *, include_peer=True):
+def inspect_result_identity(reply, row, path, *, include_peer=True,
+                            observed_paths: Sequence[Path] | None = None):
+    """Inspect a receipt against the request and the reader's observed result set."""
     from ..effect_runtime import EffectRuntimeRejected, effect_runtime_result
 
     try:
         observations = [_result_observation(path.stem, reply)]
         if reply.get("update_id") is not None or reply.get("phase") == "decision":
             read = _read if include_peer else _read_file
+            candidates = (
+                result_paths(path.parent, include_peer=include_peer)
+                if observed_paths is None else observed_paths
+            )
             observations = [_result_observation(candidate.stem, read(candidate))
-                            for candidate in result_paths(path.parent, include_peer=include_peer)]
+                            for candidate in candidates]
         legacy = _observe_receipt(path.parent.parent.parent / "decisions" / (row["request_id"] + ".json"),
                                   include_peer=include_peer) if (
             "request_control" in row or "request_revision" in reply) else {}
