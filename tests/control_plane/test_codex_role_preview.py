@@ -191,7 +191,7 @@ print(json.dumps({"type": "turn.completed", "usage": tokens}), flush=True)
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 @pytest.mark.parametrize("case", [
     "accepted", "rejected", "aliased_session", "scope_mismatch", "recovered", "usage_reset",
-    "no_selected_work", "validator_workspace", "invalid_before_preparation", "canonical_validator",
+    "no_selected_work", "validator_workspace", "invalid_before_preparation", "canonical_validator", "canonical_validator_interrupted",
     "corrected", "correction_rejected", "recover_correction",
 ])
 def test_c3_uses_first_party_codex_role_preview(tmp_path, monkeypatch, provider, case):
@@ -214,14 +214,14 @@ def test_c3_uses_first_party_codex_role_preview(tmp_path, monkeypatch, provider,
     correction = {"corrected": "accepted", "correction_rejected": "rejected",
                   "recover_correction": "accepted"}.get(case)
     executable = _codex_fixture(tmp_path, marker=marker, expected=native_marker, collide=case == "aliased_session",
-        reset_usage=case == "usage_reset", complete=case == "canonical_validator", correction=correction)
+        reset_usage=case == "usage_reset", complete=case.startswith("canonical_validator"), correction=correction)
     validator_marker = smoke["_marker_value"](2) if case == "rejected" else native_marker
     argv = smoke["_base_argv"](registry=registry, runtime=runtime, workspace=workspace, codex_bin=executable,
         model=None, timeout_seconds=25, expected_marker=validator_marker, turn_instance_id="first-party-roles")
     index = argv.index("--validation-command-json") + 1
     argv[index] = argv[index].replace(marker, "work/" + marker)
     preview = ["--codex-controller-worker-preview", "work"]
-    if case == "canonical_validator":
+    if case.startswith("canonical_validator"):
         from loopx.control_plane.goals.acceptance import inspect_goal_acceptance
         from loopx.control_plane.todos.mutation_api import add_goal_todo, update_goal_todo
 
@@ -307,7 +307,42 @@ def test_c3_uses_first_party_codex_role_preview(tmp_path, monkeypatch, provider,
         code, profile = smoke["_run_cli"](selected)
         assert code == 0 and profile["role_launch_fingerprint"] != fingerprint, profile
         fingerprint = profile["role_launch_fingerprint"]
-        code, completed = smoke["_run_cli"]([*confirm, fingerprint])
+        if case == "canonical_validator_interrupted":
+            from loopx.control_plane.turn_driver import recovery
+
+            run_host = executor._run_host_runner
+
+            def interrupt_after_host(*args, **kwargs):
+                assert run_host(*args, **kwargs)["ok"]
+                raise SystemExit("Interrupted before the original result checkpoint")
+
+            with monkeypatch.context() as interrupted:
+                interrupted.setattr(executor, "_run_host_runner", interrupt_after_host)
+                with pytest.raises(SystemExit, match="before the original result checkpoint"):
+                    smoke["_run_cli"]([*confirm, fingerprint])
+            unfinished_path, = (runtime / "goals" / goal / "turns").glob("*.json")
+            unfinished = unfinished_path.read_bytes()
+            assert json.loads(unfinished)["status"] == "in_progress" and not evidence.exists()
+            activity_path = tmp_path / "native-actions.jsonl"
+            unfinished_calls = activity_path.read_bytes()
+            index = base.index("--turn-instance-id")
+            resume = [*base[:index], *base[index+2:], "--resume-turn-instance-id", "first-party-roles",
+                      "--validation-from-task", "--execute"]
+            checker.rename(saved_checker)
+            code, unavailable = smoke["_run_cli"](resume)
+            assert code == 1 and "validator executable is unavailable" in unavailable.get("error", ""), unavailable
+            with monkeypatch.context() as stale:
+                stale.setattr(recovery, "inspect_loopx_turn_journal", lambda *args, **kwargs: {
+                    "recovery_decision": {"action": "return_existing", "reason": "terminal_result_retained"},
+                })
+                code, declined = smoke["_run_cli"](resume)
+                assert code == 1 and "no valid terminal receipt" in declined.get("error", ""), declined
+            assert activity_path.read_bytes() == unfinished_calls and unfinished_path.read_bytes() == unfinished
+            assert not evidence.exists() and smoke["_quota_spend_count"](runtime) == 0
+            saved_checker.rename(checker)
+            code, completed = smoke["_run_cli"](resume)
+        else:
+            code, completed = smoke["_run_cli"]([*confirm, fingerprint])
         assert code == 0 and completed["status"] == "committed", completed.get("error", completed)
         assert completed["validation"]["status"] == "passed" and evidence.read_text() == "checked"
         activity = tmp_path / "native-actions.jsonl"
@@ -319,6 +354,49 @@ def test_c3_uses_first_party_codex_role_preview(tmp_path, monkeypatch, provider,
         code, returned = smoke["_run_cli"]([*retry, "--validation-from-task"])
         assert code == 0 and returned["replayed"] and not any(returned["effects"].values()), returned
         assert activity.read_bytes() == before and smoke["_quota_spend_count"](runtime) == 1
+        instance_at = retry.index("--resume-turn-key")
+        by_instance = [*retry[:instance_at], "--resume-turn-instance-id", "first-party-roles", "--execute"]
+        journal = turn_journal_path(runtime, goal_id=goal, turn_key=completed["resume_turn_key"])
+        original = journal.read_bytes()
+        for address in (retry, by_instance):
+            preview_code, original_preview = smoke["_run_cli"]([
+                *(word for word in address if word != "--execute"), "--validation-from-task",
+            ])
+            assert preview_code == 0, original_preview.get("error")
+            assert original_preview["status"] == "preview" and original_preview["dry_run"]
+            assert original_preview["codex_role_configuration"] == {
+                "host": "codex-cli", "execution_mode": "isolated-headless",
+                "iteration_context": "fresh", "operator_input": False,
+            }
+            assert original_preview["route"]["selected_todo_id"] == todo["todo_id"]
+            assert not any(original_preview["effects"].values())
+        assert activity.read_bytes() == before and smoke["_quota_spend_count"](runtime) == 1
+        assert journal.read_bytes() == original
+        checker.unlink()
+        inspect_code, inspection = smoke["_run_cli"]([
+            *base[:6], "turn", "inspect-journal", "--goal-id", goal,
+            "--agent-id", smoke["AGENT_ID"], "--turn-instance-id", "first-party-roles",
+        ])
+        assert inspect_code == 0 and inspection["journal_consistent"] and inspection["recorded_effects"]["quota_spent"]
+        receipt_code, receipt = smoke["_run_cli"](
+            [*retry[:retry.index("--codex-controller-worker-preview")], "--resume-turn-instance-id",
+             "first-party-roles", "--execute"]
+        )
+        assert receipt_code == 0, receipt.get("error")
+        assert receipt["replayed"] and not any(receipt["effects"].values())
+        assert receipt["resume_turn_key"] == completed["resume_turn_key"]
+        by_key_code, by_key = smoke["_run_cli"]([*retry, "--validation-from-task"])
+        by_id_code, by_id = smoke["_run_cli"]([*by_instance, "--validation-from-task"])
+        with monkeypatch.context() as missing:
+            missing.setattr(executor, "_load_journal", lambda _path: None)
+            missing_code, missing_result = smoke["_run_cli"]([*retry, "--validation-from-task"])
+        assert missing_code == 1 and "no terminal receipt" in missing_result.get("error", ""), missing_result
+        assert activity.read_bytes() == before and smoke["_quota_spend_count"](runtime) == 1
+        assert journal.read_bytes() == original
+        assert (by_key_code, by_id_code) == (0, 0), (
+            by_key.get("error"), by_id.get("error"), inspection["turn_address"]["turn_key"],
+        )
+        assert all(item["replayed"] and not any(item["effects"].values()) for item in (by_key, by_id))
         return
     if case == "invalid_before_preparation":
         from loopx.control_plane.turn_driver import replan_successor_publication

@@ -244,6 +244,7 @@ def bind_codex_role_preview(
     args: argparse.Namespace, plan: dict[str, Any], *, project: Path,
     runtime_root: Path, registry_path: Path, has_validator: bool,
     goal_admission: FirstPartyHostGoalAdmission | None = None,
+    terminal_role_replay: bool = False,
 ) -> dict[str, Any] | None:
     host = plan["host"]
     pinned = host.get("codex_role_preview")
@@ -271,6 +272,10 @@ def bind_codex_role_preview(
         raise ValueError("Native role continuation requires a new Turn identity")
     if getattr(args, "resume_turn_key", None):
         codex_role_iteration_context(args.iteration_context, predecessor)
+        if terminal_role_replay:
+            # The executor rechecks the terminal receipt under its journal lock.
+            # Already settled work does not need a new native launch binding.
+            return {"digest": None}
     options = _resolve_codex_role_launch(args, project=project, runtime_root=runtime_root,
         registry_path=registry_path, has_validator=has_validator)
     native_profile = options["profile_digest"]
