@@ -642,8 +642,19 @@ def load_repository_review_profile_from_github(
     endpoint = f"repos/{repo}/contents/{REPOSITORY_REVIEW_PROFILE_PATH}?ref={quote(trusted_ref, safe='')}"
     try:
         payload = run_gh_json(["api", endpoint], cwd=cwd)
-    except RuntimeError as exc:
-        message = str(exc)
+    except (RuntimeError, subprocess.CalledProcessError) as exc:
+        detail_parts = [str(exc)]
+        if isinstance(exc, subprocess.CalledProcessError):
+            for stream in (exc.stderr, exc.stdout):
+                if isinstance(stream, bytes):
+                    text = stream.decode("utf-8", errors="replace").strip()
+                elif isinstance(stream, str):
+                    text = stream.strip()
+                else:
+                    text = ""
+                if text:
+                    detail_parts.append(text)
+        message = "\n".join(detail_parts)
         if "404" in message or "Not Found" in message:
             return None
         raise ReviewProfileValidationError(

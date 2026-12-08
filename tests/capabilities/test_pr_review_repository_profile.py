@@ -526,6 +526,43 @@ def test_github_profile_loader_pins_base_ref_deduplicates_and_handles_404() -> N
     assert pr1["base_review_profile"]["profile_digest"] == pr2["base_review_profile"]["profile_digest"]
     assert "base_review_profile" not in pr3
 
+    # Real gh CLI raises subprocess.CalledProcessError on HTTP 404 (Not Found in stderr/stdout),
+    # which must degrade cleanly to None, while non-404 errors (e.g. HTTP 500) must fail closed.
+    def fake_gh_404_subprocess(args: list[str], *, cwd: Path | None = None) -> Any:
+        del cwd
+        raise subprocess.CalledProcessError(
+            1,
+            ["gh", *args],
+            output='{"message":"Not Found","status":"404"}',
+            stderr="gh: Not Found (HTTP 404)\n",
+        )
+
+    assert (
+        load_repository_review_profile_from_github(
+            "example-org/plain-repo",
+            BASE_A,
+            run_gh_json=fake_gh_404_subprocess,
+        )
+        is None
+    )
+
+    def fake_gh_500_subprocess(args: list[str], *, cwd: Path | None = None) -> Any:
+        del cwd
+        raise subprocess.CalledProcessError(
+            1,
+            ["gh", *args],
+            output='{"message":"Internal Server Error","status":"500"}',
+            stderr="gh: Internal Server Error (HTTP 500)\n",
+        )
+
+    with pytest.raises(ReviewProfileValidationError) as err_500:
+        load_repository_review_profile_from_github(
+            "example-org/plain-repo",
+            BASE_A,
+            run_gh_json=fake_gh_500_subprocess,
+        )
+    assert err_500.value.error_code == "review_profile_read_error"
+
     # Direct loader raises typed ReviewProfileValidationError when remote profile is malformed.
     bad_encoded = base64.b64encode(b'{"schema_version": "wrong"}').decode("ascii")
     with pytest.raises(ReviewProfileValidationError) as exc_info:
