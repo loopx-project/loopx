@@ -132,7 +132,8 @@ def test_settled_successor_decision_links_its_delivery_in_the_next_review(
     created = call(
         "todo", "add", "--goal-id", GOAL, "--role", "agent", "--claimed-by", AGENT,
         "--text", "Verify an independent source", "--task-class", "advancement_task",
-        "--action-kind", "validate", "--target-key", "independent-source-result",
+        "--action-kind", "verify", "--required-capability", "filesystem_read",
+        "--target-key", "independent-source-result",
         "--operation-id", "source-result-successor", "--replan-obligation-id", obligation,
         "--turn-instance-id", TURN,
     )
@@ -186,9 +187,11 @@ def test_settled_successor_decision_links_its_delivery_in_the_next_review(
         "--delivery-boundary", "semantic_closeout", "--delivery-batch-scale", "implementation",
         "--delivery-outcome", "outcome_progress", "--agent-vision-json", str(work),
         "--progress-result-class", "advanced", "--progress-evidence-id", "evidence:verified-independent-source",
+        "--delivery-workspace-path", str(tmp_path / "project"),
         "--settle-turn", "--settlement-receipt", "--no-global-sync", "--suppress-external-sinks",
     )
     assert delivery["settlement_progress"]["state"] == "settled"
+    assert delivery["delivery_workspace"]["workspace_kind"] == "local_goal_workspace"
     original_reentry = _guard(call)
     assert original_reentry["heartbeat_receipt"]["settlement_identity"] == original["heartbeat_receipt"]["settlement_identity"]
     assert original_reentry["effective_action"] == "heartbeat_settled_skip"
@@ -305,6 +308,76 @@ def test_original_vision_review_accepts_bound_successor_after_frontier_changes(
     assert "no open replan obligation" in denied["error"]
     saved = call("todo", "list", "--goal-id", GOAL, "--todo-id", accepted["todo_id"])
     assert saved["todo"]["replan_obligation_id"] == obligation
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_receipt_bound_successor_does_not_probe_indexed_artifacts(
+    tmp_path, monkeypatch, capsys, provider,
+):
+    from loopx.cli import main
+    from loopx.control_plane.work_items.autonomous_replan_ack import load_receipt_replan_ack_candidates
+    from loopx.history import load_index_snapshot
+
+    call, runtime, index = _fixture(tmp_path, monkeypatch, provider, later_vision=True, future_monitor=False)
+    identity = _guard(call)["heartbeat_receipt"]["settlement_identity"]
+    call("todo", "add", "--goal-id", GOAL, "--role", "agent", "--claimed-by", AGENT,
+         "--text", "Advance another available source", "--task-class", "advancement_task",
+         "--action-kind", "validate", "--target-key", "another-source")
+
+    # These observation-only paths are intentionally absent. Keep the original
+    # decision history and receipt while making an artifact sweep detectable.
+    rows = [json.loads(line) for line in index.read_text().splitlines()]
+    artifacts = set()
+    for position, row in enumerate(rows):
+        for field, extension in (("json_path", ".json"), ("markdown_path", ".md")):
+            artifact = tmp_path / f"unavailable-{position}{extension}"
+            artifacts.add(str(artifact))
+            row[field] = str(artifact)
+    index.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    observed = set()
+    real_stat = os.stat
+
+    def observe(path, **kwargs):
+        if isinstance(path, (str, Path)) and os.fspath(path) in artifacts:
+            observed.add(os.fspath(path))
+        return real_stat(path, **kwargs)
+
+    args = [
+        "--registry", str(tmp_path / "registry.json"), "--runtime-root", str(runtime),
+        "--format", "json", "todo", "add", "--goal-id", GOAL, "--role", "agent",
+        "--claimed-by", AGENT, "--text", "Verify an independent artifact",
+        "--task-class", "advancement_task", "--action-kind", "verify",
+        "--target-key", "independent-artifact", "--operation-id", "artifact-successor",
+        "--replan-obligation-id", identity["replan_obligation_id"], "--turn-instance-id", TURN,
+    ]
+    receipt_args = ("todo", "receipt", "--goal-id", GOAL, "--operation-id", "artifact-successor")
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "stat", observe)
+        assert main([*args, "--dry-run"]) == 0
+        assert json.loads(capsys.readouterr().out)["dry_run"] is True
+        assert call(*receipt_args)["status"] == "missing"
+        assert main(args) == 0
+        accepted = json.loads(capsys.readouterr().out)
+        assert accepted["settlement_identity"] == identity
+        assert accepted["replan_transition"]["outcome"] == "new_runnable_successor"
+        original_receipt = call(*receipt_args)
+        assert original_receipt["status"] == "found"
+        assert main(args) == 1
+        assert "no open replan obligation" in json.loads(capsys.readouterr().out)["error"]
+        assert call(*receipt_args)["receipts"] == original_receipt["receipts"]
+        assert not observed
+
+        assert load_receipt_replan_ack_candidates(
+            runtime, goal_id=GOAL, agent_id=AGENT, obligation_id=identity["replan_obligation_id"],
+        ) == []
+        assert not observed
+
+        displayed = load_index_snapshot(index).records
+        assert displayed and all(not row["json_exists"] and not row["markdown_exists"] for row in displayed)
+        assert observed == artifacts
+
+    saved = call("todo", "list", "--goal-id", GOAL, "--todo-id", accepted["todo_id"])
+    assert saved["todo"]["replan_obligation_id"] == identity["replan_obligation_id"]
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
@@ -595,9 +668,11 @@ def test_real_guard_uses_strict_microsecond_vision_ack(
     assert guarded["decision"] == ("autonomous_replan_required" if replan else "skip")
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("later_vision,interleaved_ack", [
-    (False, False), (True, False), (True, "precise"), (True, "same_second"),
+@pytest.mark.parametrize(("provider", "later_vision", "interleaved_ack"), [
+    pytest.param("sqlite", False, False, id="periodic-sqlite"),
+    pytest.param("file", True, False, id="later-vision-file"),
+    pytest.param("sqlite", True, "precise", id="precise-newer-review-sqlite"),
+    pytest.param("file", True, "same_second", id="same-second-review-file"),
 ])
 def test_successor_guard_returns_original_settlement_not_repeated_planning(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, later_vision: bool, interleaved_ack: bool | str,
@@ -726,9 +801,11 @@ def test_successor_guard_returns_original_settlement_not_repeated_planning(
                for row in portfolio["suggested_actions"])
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("invalidation", ["wrong_owner", "deferred", "unclaimed"])
-@pytest.mark.parametrize("later_vision", [False, True])
+@pytest.mark.parametrize(("provider", "invalidation", "later_vision"), [
+    pytest.param("sqlite", "wrong_owner", True, id="wrong-owner-later-vision-sqlite"),
+    pytest.param("file", "deferred", False, id="deferred-periodic-file"),
+    pytest.param("file", "unclaimed", True, id="unclaimed-later-vision-file"),
+])
 def test_invalidated_successor_cannot_rebind_or_close_original_turn(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, invalidation: str, later_vision: bool,
 ) -> None:

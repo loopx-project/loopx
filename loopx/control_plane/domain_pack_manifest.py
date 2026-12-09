@@ -54,6 +54,7 @@ def _invoke_ts_manifest(action: str, payload: Any) -> dict[str, Any]:
         ],
         input=json.dumps(payload, separators=(",", ":")),
         text=True,
+        encoding="utf-8",
         capture_output=True,
         check=False,
     )

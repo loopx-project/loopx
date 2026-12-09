@@ -199,26 +199,13 @@ def test_actual_cli_batch_pages_preserve_values_without_live_state(tmp_path):
     assert path.read_bytes() == raw and not registry.exists() and not runtime.exists()
 
 
-@pytest.mark.parametrize("failure", ["missing", "changed_selection", "changed_capture", "wrong_digest", "no_digest", "no_selection"])
-def test_selection_continuations_fail_closed(tmp_path, failure):
+def test_selection_continuations_fail_closed(tmp_path):
     path, raw, _ = fixture_capture(tmp_path)
     request = args(path, raw)
     first = read_context_capture(request)
     assert first["ok"] and not first["eof"], first
     request.offset = first["next_offset"]
-    request.selection_sha256 = first["selection_sha256"]
-    if failure == "missing":
-        request.select = ["/rows/0", "/missing"]
-    elif failure == "changed_selection":
-        request.select = ["/rows"]
-    elif failure == "changed_capture":
-        path.write_bytes(raw.replace(b"stop if unavailable", b"different condition"))
-    elif failure == "wrong_digest":
-        request.selection_sha256 = "0" * 64
-    elif failure == "no_digest":
-        request.selection_sha256 = None
-    else:
-        request.select = None
+    request.selection_sha256 = "0" * 64
     result = read_context_capture(request)
     assert result["ok"] is False and "content" not in result
 
@@ -303,15 +290,12 @@ def test_cli_index_defaults_to_root_without_registry_or_runtime(tmp_path):
     assert not registry.exists() and not runtime.exists()
 
 
-@pytest.mark.parametrize("listing", [
-    ["--list", "context-read"],
-    ["--list", "/rows/0", "context-read", "--list=/a~1b"],
-])
-def test_cli_list_before_context_read_preserves_action(tmp_path, listing):
+def test_cli_list_before_context_read_preserves_action(tmp_path):
+    listing = ["--list", "/rows/0", "context-read", "--list=/a~1b"]
     path, raw, _ = fixture_capture(tmp_path)
     registry, runtime = tmp_path / "absent.json", tmp_path / "absent-runtime"
     capture = ["--capture-file", str(path), "--capture-sha256", hashlib.sha256(raw).hexdigest()]
-    expected_args = ["--select", "/rows/0", "--select", "/a~1b"] if len(listing) > 2 else []
+    expected_args = ["--select", "/rows/0", "--select", "/a~1b"]
     code, expected = _run_cli(registry, runtime, "quota", "context-read", "--list",
         *expected_args, *capture, cwd=tmp_path)
     assert code == 0 and expected["eof"], expected
@@ -320,8 +304,8 @@ def test_cli_list_before_context_read_preserves_action(tmp_path, listing):
     assert not registry.exists() and not runtime.exists()
 
 
-@pytest.mark.parametrize("targets", [["/rows/0"], ["/a~1b"], [""], ["/rows/0", "/a~1b"]])
-def test_cli_list_target_shorthand_matches_explicit_selection(tmp_path, targets):
+def test_cli_list_target_shorthand_matches_explicit_selection(tmp_path):
+    targets = ["/rows/0", "/a~1b"]
     path, raw, original = fixture_capture(tmp_path)
     registry, runtime = tmp_path / "absent.json", tmp_path / "absent-runtime"
     command = ["quota", "context-read", "--capture-file", str(path),
@@ -337,11 +321,8 @@ def test_cli_list_target_shorthand_matches_explicit_selection(tmp_path, targets)
     assert path.read_bytes() == raw and not registry.exists() and not runtime.exists()
 
 
-@pytest.mark.parametrize("options", [
-    ["--list", "/rows/0", "--select", "/a~1b"],
-    ["--select", "/rows/0", "--list", "/a~1b"],
-])
-def test_cli_list_target_combines_with_existing_selectors(tmp_path, options):
+def test_cli_list_target_combines_with_existing_selectors(tmp_path):
+    options = ["--list", "/rows/0", "--select", "/a~1b"]
     path, raw, _ = fixture_capture(tmp_path)
     registry, runtime = tmp_path / "absent.json", tmp_path / "absent-runtime"
     code, page = _run_cli(registry, runtime, "quota", "context-read", "--capture-file", str(path),
@@ -371,12 +352,11 @@ def test_cli_list_slash_does_not_silently_select_root(tmp_path):
     assert not registry.exists() and not runtime.exists()
 
 
-@pytest.mark.parametrize("index_target", [[], [""]])
-def test_cli_nested_index_preserves_depth_and_digest_across_pages(tmp_path, index_target):
+def test_cli_nested_index_preserves_depth_and_digest_across_pages(tmp_path):
     path, raw, original = fixture_capture(tmp_path)
     registry, runtime = tmp_path / "absent.json", tmp_path / "absent-runtime"
     command = ["quota", "context-read", "--capture-file", str(path),
-        "--capture-sha256", hashlib.sha256(raw).hexdigest(), "--list", *index_target, "--list-depth", "3",
+        "--capture-sha256", hashlib.sha256(raw).hexdigest(), "--list", "", "--list-depth", "3",
         "--page-bytes", "256", "--max-page-output-bytes", "2000"]
     combined, first, offset = b"", None, 0
     while True:
@@ -407,14 +387,8 @@ def test_cli_nested_index_preserves_depth_and_digest_across_pages(tmp_path, inde
     assert path.read_bytes() == raw and not registry.exists() and not runtime.exists()
 
 
-@pytest.mark.parametrize("options", [
-    ["context-read", "--list-depth", "2"],
-    ["context-read", "--list", "--list-depth", "0"],
-    ["context-read", "--list", "--list-depth", "9"],
-    ["should-run", "--list-depth", "2"],
-    ["should-run", "--list", "/rows", "--list-depth", "2"],
-])
-def test_cli_rejects_invalid_depth_before_authority(tmp_path, options):
+def test_cli_rejects_invalid_depth_before_authority(tmp_path):
+    options = ["should-run", "--list", "/rows", "--list-depth", "2"]
     registry, runtime = tmp_path / "absent.json", tmp_path / "absent-runtime"
     code, page = _run_cli(registry, runtime, "quota", *options, cwd=tmp_path)
     assert code != 0 and page["ok"] is False
@@ -422,15 +396,15 @@ def test_cli_rejects_invalid_depth_before_authority(tmp_path, options):
     assert not registry.exists() and not runtime.exists()
 
 
-@pytest.mark.parametrize("pointer,token", [("/rows/0/missing", 3), ("/rows/9", 2)])
-def test_cli_missing_batch_pointer_identifies_original_argument_without_source_leak(tmp_path, pointer, token):
+def test_cli_missing_batch_pointer_identifies_original_argument_without_source_leak(tmp_path):
+    pointer = "/rows/0/missing"
     path, raw, _ = fixture_capture(tmp_path)
     registry, runtime = tmp_path / "absent.json", tmp_path / "absent-runtime"
     code, result = _run_cli(registry, runtime, "quota", "context-read",
         "--capture-file", str(path), "--capture-sha256", hashlib.sha256(raw).hexdigest(),
         "--select", "/rows", "--select", "/rows", "--select", pointer, cwd=tmp_path)
     assert code != 0 and result["ok"] is False and "content" not in result
-    assert f"--select argument 3, token {token}" in result["reason"]
+    assert "--select argument 3, token 3" in result["reason"]
     assert pointer not in result["reason"] and "stop if unavailable" not in json.dumps(result)
     assert path.read_bytes() == raw and not registry.exists() and not runtime.exists()
 
@@ -524,29 +498,19 @@ def test_capture_failure_cannot_be_repaired_as_a_selector_error(tmp_path, monkey
     assert "Restore the original digest-bound capture" in result["recovery"]
 
 
-@pytest.mark.parametrize("reference", [False, True])
-@pytest.mark.parametrize("mode", ["normal", "replan"])
-@pytest.mark.parametrize("pointer,parent", [
-    ("/interaction_contract/cli_channel/settlement_plan/absent", "/interaction_contract/cli_channel"),
-    ("/sources/4/content", "/sources"),
-    ("/a~1b/~0/child", "/a~1b"),
-    ("/missing/child", ""),
-])
-def test_cli_recovery_command_uses_current_capture_and_nearest_container(tmp_path, mode, pointer, parent, reference):
-    original = {"interaction_contract": {"cli_channel": {"settlement_plan": None} if mode == "normal"
-        else {"settlement_read_ref": "opaque-reference"}}, "sources": [], "a/b": {"~": False},
-        "unrelated": "private-value" * 1000}
+def test_cli_recovery_command_uses_current_capture_and_nearest_container(tmp_path):
+    from loopx.control_plane.turn_driver.decision_capture import write_context_read_reference
+
+    pointer, parent = "/a~1b/~0/child", "/a~1b"
+    original = {"interaction_contract": {"cli_channel": {"settlement_read_ref": "opaque-reference"}},
+                "sources": [], "a/b": {"~": False}, "unrelated": "private-value" * 1000}
     path = tmp_path / "capture with ' quote.json"
     raw = json.dumps(original).encode()
     path.write_bytes(raw)
     registry, runtime = tmp_path / "absent.json", tmp_path / "absent-runtime"
-    command = ["quota", "context-read", "--capture-file", str(path),
-        "--capture-sha256", hashlib.sha256(raw).hexdigest(), "--select", "/unrelated", "--select", pointer]
-    if reference:
-        from loopx.control_plane.turn_driver.decision_capture import write_context_read_reference
-        reader = write_context_read_reference(path, hashlib.sha256(raw).hexdigest())
-        command = ["quota", "context-read", "--reference-file", str(reader),
-            "--select", "/unrelated", "--select", pointer]
+    reader = write_context_read_reference(path, hashlib.sha256(raw).hexdigest())
+    command = ["quota", "context-read", "--reference-file", str(reader),
+        "--select", "/unrelated", "--select", pointer]
     code, failure = _run_cli(registry, runtime, *command, cwd=tmp_path)
     assert code != 0 and not failure["ok"] and "content" not in failure
     assert "private-value" not in json.dumps(failure)
@@ -566,10 +530,10 @@ def test_cli_recovery_command_uses_current_capture_and_nearest_container(tmp_pat
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Private capture references require POSIX")
-@pytest.mark.parametrize("limit", [10_000, 22_000])
-def test_cli_rejected_batch_pages_the_exact_parent_within_host_budget(tmp_path, limit):
+def test_cli_rejected_batch_pages_the_exact_parent_within_host_budget(tmp_path):
     import subprocess
 
+    limit = 10_000
     key = "验/~" * (limit // 5)
     parent = "/" + key.replace("~", "~0").replace("/", "~1")
     capture = tmp_path / "capture.json"

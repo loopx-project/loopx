@@ -558,12 +558,20 @@ def codex_context_hook(directory: str | None, event: dict[str, Any]) -> dict[str
                         _mark_ready_capture_presented(updated, pages)
                     if updated != state:
                         _save(root, updated)
-                    before_semantic_state = (updated.get("semantic_unit_anchors"), updated.get("semantic_unit_folds"))
+                    before_semantic_state = (
+                        updated.get("semantic_unit_anchors"),
+                        updated.get("semantic_unit_folds"),
+                        updated.get("compaction_fold_handoff"),
+                    )
                     semantic_unit_output = run_locked_semantic_unit_hook(
                         hook_name=name, session=session,
                         state=state, updated=updated, event=event,
                     )
-                    if (updated.get("semantic_unit_anchors"), updated.get("semantic_unit_folds")) != before_semantic_state:
+                    if (
+                        updated.get("semantic_unit_anchors"),
+                        updated.get("semantic_unit_folds"),
+                        updated.get("compaction_fold_handoff"),
+                    ) != before_semantic_state:
                         _save(root, updated)
                     saved = updated.get("recovery")
                     current_file_epoch = (isinstance(saved, dict)

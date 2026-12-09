@@ -541,13 +541,14 @@ def test_malformed_inputs_and_turn_key_presence_fail_closed(tmp_path: Path) -> N
         )
 
 
-def test_management_view_reads_entry_once_per_request_with_multiple_replies(
+def test_management_view_reuses_observed_request_snapshot_for_multiple_replies(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     root = tmp_path / "coord"
     replies_dir = inbox._root(root) / "replies" / "req-1"
     replies_dir.mkdir(parents=True)
-    for idx, name in enumerate(("conclusion.json", "conclusion-00000001.json", "decision-00000002.json")):
+    reply_names = ("conclusion.json", "conclusion-00000001.json", "decision-00000002.json")
+    for idx, name in enumerate(reply_names):
         (replies_dir / name).write_text(
             json.dumps(
                 {
@@ -558,8 +559,28 @@ def test_management_view_reads_entry_once_per_request_with_multiple_replies(
             ),
             encoding="utf-8",
         )
+
+    readbacks: list[str] = []
+    list_result_paths = inbox.result_paths
+
+    def list_replies(folder: Path) -> list[Path]:
+        readbacks.append("list-replies")
+        return list_result_paths(folder)
+
+    def inspect_reply(
+        _reply: BindingPayloadView,
+        _entry: BindingPayloadView,
+        path: Path,
+        *,
+        observed_paths: Sequence[Path] | None = None,
+    ) -> bool:
+        assert observed_paths is not None and path in observed_paths
+        assert set(observed_paths) == {replies_dir / name for name in reply_names}
+        return True
+
     monkeypatch.setattr(inbox, "reply_status", lambda _root, _item: [])
-    monkeypatch.setattr(inbox, "inspect_result_identity", lambda _r, _e, _p: True)
+    monkeypatch.setattr(inbox, "result_paths", list_replies)
+    monkeypatch.setattr(inbox, "inspect_result_identity", inspect_reply)
 
     chat_store_instance = ChatSessionStore(tmp_path / "chat")
     monkeypatch.setattr(
@@ -568,11 +589,10 @@ def test_management_view_reads_entry_once_per_request_with_multiple_replies(
         lambda _sid, _cid: {"turn_id": "turn-1", "status": "completed"},
     )
     controller: BindingControllerProtocol = _DummyController(root, chat_store_instance)
-    entry_calls: list[str] = []
 
     def count_entry(request_id: str, recipient: BindingPayloadView) -> BindingPayload:
         del recipient
-        entry_calls.append(request_id)
+        readbacks.append(request_id)
         return {"request_id": request_id, "recipient": {"session_id": "sess-1"}}
 
     def fake_core(
@@ -606,7 +626,7 @@ def test_management_view_reads_entry_once_per_request_with_multiple_replies(
         },
         core_fn=fake_core,
     )
-    assert entry_calls == ["req-1"]
+    assert readbacks == ["req-1", "list-replies", "req-1"]
     requests = view["requests"]
     assert isinstance(requests, list) and len(requests[0]["returns"]) == 3
 

@@ -1,11 +1,11 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
-from importlib.util import find_spec
 from pathlib import Path
 from typing import Any
 
 from ..extensions.runtime import extension_catalog_entries
+from ..python_install_owner import monolithic_cli_available
 from .benchmark_toolkit.catalog_entry import (
     BENCHMARK_TOOLKIT_CATALOG_ENTRY,
     BENCHMARK_TOOLKIT_INSTALL_HINT,
@@ -228,7 +228,7 @@ def build_capability_registry(
             "ready": True,
         }
     )
-    builtin_cli_present = find_spec("loopx.cli") is not None
+    builtin_cli_present = monolithic_cli_available()
     research_state = (
         inspect_research_workflow_distribution(builtin_cli_present=False)
         if not builtin_cli_present

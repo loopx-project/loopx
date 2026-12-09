@@ -1175,6 +1175,27 @@ withdrawn Agent registration, late dispatch and three distinct calendar windows
 in one File/SQLite journey. Paused and withdrawn stages must add no model call
 or reply; each admitted window must have exactly one original Core result.
 
+### Continuing an original managed employee’s Goal
+
+An owner can enable ongoing work on an existing, registered managed employee.
+Send `{"agent_id":"worker","continue_goal":true}` to
+`POST /api/chat/sessions/<original-session-id>/native-turn`. Use the registered
+Agent ID. The idle worker consults Core about the next eligible action and runs
+managed native `loopx turn` work in the existing conversation. A blocked Todo
+stays open while other eligible work can continue. The existing admission policy
+bounds retries and preserves accepted attempts across restarts.
+
+To allow an employee to respond to direct `@` mentions in one configured group,
+include its exact route key as `reply_route` when enabling continuation. The
+Lark layer only converts bound-route `@` mentions into native steering messages
+(`steer_active_turn` while a managed Turn is running, or same-session native
+enqueue when idle, deduplicated by message ID). Unrelated collector routes never
+preempt the employee's Goal work, and ordinary non-`@` group messages enter
+natively through the Turn's `turn_start` Inbox hook (`required_reads`). Inspect
+the saved setting with `GET` on the same endpoint and `?agent_id=worker`. Send
+`{"agent_id":"worker","continue_goal":false}` to stop future turns and clear the
+reply route. An already running turn retains its lifecycle.
+
 Callers can discover eligible references on demand with
 `GET /api/chat/sessions/<original-session-id>/native-turn?calendar_task_sources=true`.
 The `calendar_task_sources` view reads the original Goal's canonical completed

@@ -148,13 +148,19 @@ test("only the selected delegation review can carry a guarded request revision",
   });
   const revision = "a".repeat(64) + ":4";
   const qualified = {...details, semantic_replan_review_frontier_revision: revision};
-  assert.deepEqual(projectSemanticReplanGuard(qualified).selected_review_source, {
+  const solo = `unlinked_incoming_delegation:${revision}`;
+  const canonical = {...details, semantic_replan_review_trigger_checkpoints: solo};
+  assert.deepEqual(projectSemanticReplanGuard(qualified), projectSemanticReplanGuard(canonical));
+  assert.deepEqual(projectSemanticReplanGuard(canonical).selected_review_source, {
     kind: details.semantic_replan_review_kind, stop_condition: details.semantic_replan_review_stop_condition,
-    frontier_revision: revision,
+    trigger_checkpoints: solo,
   });
   assert.throws(() => projectSemanticReplanGuard({...qualified, semantic_replan_obligation_id: ""}), /selected obligation/);
   assert.throws(() => projectSemanticReplanGuard({...qualified, semantic_replan_review_kind: "goal_outcome_uncovered"}),
     /revision is malformed or mismatched/);
+  for (const value of [null, "", solo + "," + solo, "goal_outcome_uncovered:" + "a".repeat(64) + "," + solo]) {
+    assert.throws(() => projectSemanticReplanGuard({...canonical, semantic_replan_review_trigger_checkpoints: value}));
+  }
   const mixed = "vision_acceptance_gap,unlinked_incoming_delegation:" + revision;
   assert.deepEqual(projectSemanticReplanGuard({
     ...details,
@@ -167,7 +173,7 @@ test("only the selected delegation review can carry a guarded request revision",
   assert.throws(() => projectSemanticReplanGuard({
     ...qualified,
     semantic_replan_review_trigger_checkpoints: mixed,
-  }), /cannot combine solo and mixed/);
+  }), /cannot combine/);
 });
 
 test("capability retirement verifies its exact receipt and never erases a committed debit", async () => {

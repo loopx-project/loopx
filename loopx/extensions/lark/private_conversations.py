@@ -28,10 +28,10 @@ from ...file_lock import exclusive_file_lock
 from . import private_mention_topics, private_steward_triage as triage
 from .cli_transport import CommandRunner
 from .conversation_identity import LarkOwnerIdentityUnavailable, identity_ref, lark_private_source
+from .conversation_interaction import emit_processing_feedback, emit_received_feedback
 from .event_inbox import acknowledge_lark_event_inbox, ingest_lark_event_inbox
 from .goal_channel_transport import record_event_timing
 from .identity_shapes import LARK_APP_ID_PATTERN
-from .inbox_reactions import mark_lark_event_inbox_processing, mark_lark_event_inbox_received
 from .inbox_reply import (
     SourceAuthorityVerifier, _message, reply_lark_event_inbox, update_lark_inbox_reply, verify_lark_inbox_reply,
 )
@@ -849,11 +849,11 @@ class LarkPrivateConversations(
             return
         config, event = inbox(), _mapping(record["event"])
         result = (
-            mark_lark_event_inbox_processing(
+            emit_processing_feedback(
                 project=self.runtime_root, config_path=config,
-                message_id=_str_field(event, "message_id"), execute=True, runner=self._reply_runner,
-            ) if processing else mark_lark_event_inbox_received(
-                project=self.runtime_root, config_path=config, event=event, runner=self._reply_runner,
+                message_id=_str_field(event, "message_id"), runner=self._reply_runner, fail_open=False,
+            ) if processing else emit_received_feedback(
+                project=self.runtime_root, config_path=config, event=event, runner=self._reply_runner, fail_open=False,
             )
         )
         feedback[phase] = result

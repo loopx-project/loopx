@@ -35,6 +35,11 @@ AUTHOR_OWNED_REQUEST_CHANGES_FALLBACK_TITLE = (
     "Request changes conclusion (author-owned PR; GitHub blocks formal self-review)"
 )
 REVIEWER_DECLARATION_SOURCES = ("runtime_reported", "self_reported")
+REVIEW_PROFILE_DIGEST_MARKER = "Review profile digest:"
+_REVIEW_PROFILE_DIGEST_VALUE = re.compile(r"^sha256:[0-9a-f]{64}$")
+_REVIEW_PROFILE_DIGEST_LINE = re.compile(
+    r"(?i)^(?:[-*]\s+)?(?:review\s+)?profile\s+digest\s*:\s*(.+?)\s*$"
+)
 _PRIVATE_VERIFY_TREE_PACK_PATH_PATTERN = re.compile(
     r"(?i)(?<![A-Za-z0-9_.-])"
     r"(?:loopx-verify-trees[/\\]+packs|private[-_]?verify[-_]?trees[/\\]+packs)"
@@ -87,6 +92,30 @@ class PublishedModelDeclaration:
     source: str | None
     reasoning_effort: str | None
     has_model_actor: bool
+
+
+@dataclass(frozen=True)
+class PublishedReviewProfileDigest:
+    status: str  # "bound" | "missing" | "ambiguous" | "invalid"
+    digest: str | None = None
+
+
+def parse_published_review_profile_digest(body: str) -> PublishedReviewProfileDigest:
+    """Parse the single explicit visible Review profile digest binding line."""
+    values: list[str] = []
+    for line in _visible_lines(body):
+        cleaned = line.strip().replace("**", "")
+        match = _REVIEW_PROFILE_DIGEST_LINE.match(cleaned)
+        if match:
+            values.append(_reviewer_field(match.group(1)).strip().lower())
+    if not values:
+        return PublishedReviewProfileDigest(status="missing", digest=None)
+    if len(values) > 1:
+        return PublishedReviewProfileDigest(status="ambiguous", digest=None)
+    candidate = values[0]
+    if not _REVIEW_PROFILE_DIGEST_VALUE.fullmatch(candidate):
+        return PublishedReviewProfileDigest(status="invalid", digest=None)
+    return PublishedReviewProfileDigest(status="bound", digest=candidate)
 
 
 def review_body_requirements(*, behavior_bearing: bool) -> dict[str, int]:

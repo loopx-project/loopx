@@ -45,16 +45,16 @@ function boundedToken(value: unknown, label: string): string {
 export function projectPendingCapabilityIntent(value: unknown): JsonObject {
   const projection = requiredObject(value, "pending capability intent");
   requireExactFields(projection);
+  const externalDeliveryAuthorized = requireBoolean(
+    projection.external_delivery_authorized,
+    "pending capability intent external_delivery_authorized",
+  );
   if (
     projection.schema_version !== SCHEMA_VERSION ||
     projection.state !== "pending" ||
     requireBoolean(
       projection.generation_authorized,
       "pending capability intent generation_authorized",
-    ) !== true ||
-    requireBoolean(
-      projection.external_delivery_authorized,
-      "pending capability intent external_delivery_authorized",
     ) !== true ||
     requireBoolean(
       projection.agent_read_required,
@@ -132,7 +132,7 @@ export function projectPendingCapabilityIntent(value: unknown): JsonObject {
     action_summary: actionSummary,
     command,
     generation_authorized: true,
-    external_delivery_authorized: true,
+    external_delivery_authorized: externalDeliveryAuthorized,
     agent_read_required: true,
   };
 }

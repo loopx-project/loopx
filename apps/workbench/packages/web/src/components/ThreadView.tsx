@@ -3,7 +3,9 @@ import { parseReferenceDraft } from '../reference-drafts';
 import { ReferenceChips } from './ContextReferences';
 import { captureReadingAnchor, restoreReadingAnchor, type ReadingAnchor } from '../scroll-anchor';
 import { MessageActionButton, MessageMore, PointMessageMenu, SelectMessage, useMessageGestures, type MessageAction } from './MessageActions';
+import { SentNotes } from './NoteMarks';
 import { channelRows, hydrateHistoryFiles } from '../timeline';
+import { normalizeUserQuestions } from '../user-questions';
 import { ApiError, type AgentInfo, type Api, type ModelOption, type StewardSupervisionEventRecord } from '../api';
 import type { DispatchPresetSettings } from '../../../daemon/src/dispatch-presets';
 import { hydrateWork, HistoryClient, type HistoryDetail, type HistoryWork, type ResourceKind, type WorkFiles } from '../history';
@@ -82,6 +84,7 @@ import { extractWorkImagePaths } from '../work-images';
 import { PlanCopyButton, PlanDownloadButton } from './plan-tools';
 import { IconBell, ActivityIcon, IconArrowRight, IconCheck, IconChevron, IconClipboard, IconClose, IconCompact, IconCopy, IconEdit, IconExternal, IconFile, IconFork, IconHand, IconHandover, IconPaperclip, IconQuote, IconRead, IconSparkle, IconTray, IconWorktree } from './icons';
 import { t } from '../i18n';
+import { ChatMessagePreview, TurnResultMessage } from './ChatMessagePreview';
 
 // The daemon's confirmation marker is replaced by the localized notice label.
 const PERSONAL_CONFIRMATION_TEXT = '待你确认';
@@ -396,7 +399,7 @@ export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olde
                 key={item.key}
                 turnId={item.turnId}
                 report={item.childTaskReport}
-                onOpenChildThread={loopOverlays?.onOpenChildThread}
+                onOpenChildThread={loopOverlays?.onOpenChildThread ?? onOpenThread}
               />
             );
           }
@@ -426,7 +429,7 @@ export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olde
                   {item.fromTerminal && <span className="term-chip" title={t('view.fromTerminal')}>{t('term.title')}</span>}
                   {item.scheduled && <span className="term-chip" title={t('view.fromSchedule')}>{t('view.scheduled')}</span>}
                   {item.workMode === 'plan' && <span className="term-chip">{t('view.plan')}</span>}
-                  <MessageText text={body} paths={pathSource} />
+                  <UserMessageText text={body} paths={pathSource} />
                 </div>
               )}
               {!body && (item.fromTerminal || item.scheduled) && (
@@ -436,6 +439,9 @@ export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olde
                 </div>
               )}
               <div className="user-message-actions">
+              {item.at && Number.isFinite(Date.parse(item.at)) && (
+                <time className="message-time" dateTime={item.at} title={new Date(item.at).toLocaleString()}>{clockLabel(item.at)}</time>
+              )}
               {onEdit && (body || item.images.length > 0 || draft.references.length > 0 || draft.notes.length > 0) && !item.optimistic && !item.voice && !item.fromTerminal && !item.scheduled && !item.coordination && (
                 <EditMessage
                   text={item.text}
@@ -1296,18 +1302,24 @@ const AssistantMessage = memo(function AssistantMessage({ text, done, roots, loa
   const images = useMemo(() => ({ roots, load: loadFile, onOpenGallery }), [roots, loadFile, onOpenGallery]);
   return (
     <div className="row assistant" data-message-key={messageKey}>
-      <div className="markdown">
-        <FileImages.Provider value={images}>
-          <Markdown remarkPlugins={plugins} rehypePlugins={MARKDOWN_REHYPE_PLUGINS} components={MARKDOWN_COMPONENTS} urlTransform={keepUrl}>
-            {text}
-          </Markdown>
-        </FileImages.Provider>
-      </div>
+      <TurnResultMessage text={done ? text : ''}>
+        <div className="markdown">
+          <FileImages.Provider value={images}>
+            <Markdown remarkPlugins={plugins} rehypePlugins={MARKDOWN_REHYPE_PLUGINS} components={MARKDOWN_COMPONENTS} urlTransform={keepUrl}>
+              {text}
+            </Markdown>
+          </FileImages.Provider>
+        </div>
+      </TurnResultMessage>
     </div>
   );
 });
 
 /** A person's own words as typed, with the addresses in them, and the paths that are there, as links. */
+function UserMessageText({ text, paths }: { text: string; paths: PathSource | null | undefined }) {
+  return <ChatMessagePreview text={text}><MessageText text={text} paths={paths} /></ChatMessagePreview>;
+}
+
 const MessageText = memo(function MessageText({ text, paths }: { text: string; paths: PathSource | null | undefined }) {
   const refs = useMemo(() => [...addressRefs(text), ...findPathRefs(text)].sort((a, b) => a.start - b.start || b.end - a.end), [text]);
   const { linkable } = usePathLinks(paths?.scope, useMemo(() => uniquePaths(refs), [refs]), paths?.ask);
@@ -1334,9 +1346,9 @@ function childReportLeadStatus(items: readonly ChildTaskReportEntry[]): ChildTas
 }
 
 /**
- * A background child-task report waking the Main Conversation: never styled as a right-aligned user
- * bubble. Renders a quiet, left-aligned single-line system strip (expandable when multiple tasks
- * are batched together) right above the assistant's concise report.
+ * A background child-task report in Main Conversation history: never styled as a right-aligned
+ * user bubble. Uniformly renders a quiet, left-aligned single-line collapsible system event strip
+ * (collapsed by default; expanding reveals full task titles, statuses, and child-thread links).
  */
 const ChildTaskReportNote = memo(function ChildTaskReportNote({
   turnId,
@@ -1350,7 +1362,7 @@ const ChildTaskReportNote = memo(function ChildTaskReportNote({
   const [open, setOpen] = useState(false);
   const { items, count } = report;
   const single = items.length === 1 ? items[0]! : null;
-  const expandable = items.length > 1;
+  const expandable = items.length > 0;
   const leadStatus = childReportLeadStatus(items);
   const tagText = items.length > 1 || count > 1
     ? t('view.childTaskReportMulti', Math.max(count, items.length))
@@ -1360,26 +1372,14 @@ const ChildTaskReportNote = memo(function ChildTaskReportNote({
     : items.length > 0
       ? `${items.slice(0, 2).map((entry) => entry.title).join(t('view.childTaskReportSep'))}${items.length > 2 ? ` ${t('view.childTaskReportMore', items.length - 2)}` : ''}`
       : '';
+  const singleStatusWord = single ? childTaskReportStatusLabel(single.status) : null;
   const ariaLabel = childTaskReportSummary(report);
 
   if (!expandable) {
-    const statusWord = single ? childTaskReportStatusLabel(single.status) : null;
     return (
       <div className="row child-report-note" data-turn={turnId} role="note" aria-label={ariaLabel}>
         <span className={`child-report-dot ${leadStatus}`} aria-hidden="true" />
         <span className="child-report-tag">{tagText}</span>
-        {titleSummary && <span className="child-report-sep" aria-hidden="true">·</span>}
-        {titleSummary && <span className="child-report-title" title={titleSummary}>{titleSummary}</span>}
-        {statusWord && <span className={`child-report-status ${leadStatus}`}>{statusWord}</span>}
-        {single?.threadId && onOpenChildThread && (
-          <button
-            type="button"
-            className="child-report-open"
-            onClick={() => onOpenChildThread(single.threadId!)}
-          >
-            {t('view.childTaskReportOpen')}
-          </button>
-        )}
       </div>
     );
   }
@@ -1396,8 +1396,9 @@ const ChildTaskReportNote = memo(function ChildTaskReportNote({
         <span className="child-report-tag">{tagText}</span>
         {titleSummary && <span className="child-report-sep" aria-hidden="true">·</span>}
         {titleSummary && <span className="child-report-title" title={titleSummary}>{titleSummary}</span>}
-        <span className={`child-report-toggle${open ? ' open' : ''}`} aria-hidden="true">
-          <IconChevron size={12} open />
+        {singleStatusWord && <span className={`child-report-status ${leadStatus}`}>{singleStatusWord}</span>}
+        <span className="child-report-toggle" aria-hidden="true">
+          <IconChevron size={12} open={open} />
         </span>
       </button>
       {open && (
@@ -1520,8 +1521,9 @@ function questionTrace(item: Extract<Item, { kind: 'input' }>): Trace {
     const asked = item.questions[0]?.question ?? item.title ?? '';
     return { icon: 'hand', text: 'ended' in answer ? t('trace.ended', asked) : t('trace.skipped', asked) };
   }
-  const parts = item.questions.map((q) => {
-    const said = (answer.answers[q.id] ?? []).map((value) => q.options.find((o) => o.value === value)?.label ?? value).join(' · ');
+  const parts = normalizeUserQuestions(item.questions).map((q) => {
+    const picks = (answer.answers[q.id] ?? []).map(value => q.options.find(o => o.value === value)?.label ?? value);
+    const said = [...picks, ...(q.customFieldId ? answer.answers[q.customFieldId] ?? [] : [])].join(' · ');
     return `${q.header || q.question}：${said}`;
   });
   return { icon: 'check', text: t('trace.answered', parts) };
@@ -1636,7 +1638,8 @@ function WorkLabel({ item }: { item: Extract<Item, { kind: 'work' }> }) {
     document.addEventListener('visibilitychange', tick);
     return () => { window.clearInterval(timer); document.removeEventListener('visibilitychange', tick); };
   }, [item.done, item.timed, item.startedAt]);
-  const time = item.timed ? durationLabel(item.startedAt, item.done ? item.endedAt : now) : '';
+  const hasDuration = item.timed && (!item.done || (item.endedAt && Date.parse(item.endedAt) > Date.parse(item.startedAt)));
+  const time = hasDuration ? durationLabel(item.startedAt, item.done ? item.endedAt : now) : '';
   const label = !item.done ? time ? `${t('view.working')} · ${time}` : t('view.working') : item.stopped ? stoppedLabel(time) : time ? t('view.workedFor', time) : t('view.processed');
   return <span className="work-label">{label}</span>;
 }
@@ -2008,34 +2011,6 @@ export function optionLabel(option: ApprovalOption): string {
     default:
       return option.name;
   }
-}
-
-/** The notes a message went out with: one quiet chip, opened to read them, like Codex. */
-function SentNotes({ notes }: { notes: Note[] }) {
-  const [open, setOpen] = useState(false);
-  return (
-    <>
-      <button type="button" className="notes-chip" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
-        <IconQuote size={12} />
-        {t('composer.notes', notes.length)}
-        <IconChevron size={12} open={open} />
-      </button>
-      {open && (
-        <ol className="sent-notes">
-          {notes.map((n, i) => (
-            <li key={i} className="note-strip">
-              <span className="note-num">{i + 1}</span>
-              <span className="note-body">
-                {n.file && <span className="note-file" title={n.file}>{n.file}</span>}
-                <span className="note-quote">{n.quote}</span>
-                {n.comment && <span className="note-comment">{n.comment}</span>}
-              </span>
-            </li>
-          ))}
-        </ol>
-      )}
-    </>
-  );
 }
 
 /** A turn the user stopped, said the way Codex says it. */

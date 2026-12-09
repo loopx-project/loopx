@@ -487,7 +487,7 @@
 
 /* Quiet glass starter pills, floating attention orb chip, and frosted tray on Steward */
 .steward-ask,
-.steward-ask-orb {
+.steward-ask-orb:not(.main-dock-capsule) {
   border: 0;
   background: var(--lg-sheen), var(--lg-fill);
   box-shadow: var(--lg-rim);
@@ -500,10 +500,12 @@
   color: var(--muted);
 }
 
-.steward-ask:hover,
-.steward-ask-orb:hover {
-  background: var(--lg-sheen), color-mix(in srgb, var(--surface) 88%, transparent);
-  color: var(--text);
+@media (hover: hover) {
+  .steward-ask:hover,
+  .steward-ask-orb:not(.main-dock-capsule):not(.active):hover {
+    background: var(--lg-sheen), color-mix(in srgb, var(--surface) 88%, transparent);
+    color: var(--text);
+  }
 }
 
 .steward-ask:active,
@@ -717,7 +719,7 @@ button.pet-summon:hover,
   .app:not(.in-titlebar) .main:has(> .composer-slot, .steward-page) > .topbar:has(.topbar-actions) .topbar-title-pill,
   .app:not(.in-titlebar) .main:has(> .composer-slot, .steward-page) > .topbar .topbar-chip,
   .main:has(> .composer-slot) > .composer-slot .composer-box,
-  .steward-composer .composer-box, .steward-ask, .steward-ask-orb, .steward-tray,
+  .steward-composer .composer-box, .steward-ask, .steward-ask-orb:not(.main-dock-capsule):not(.active), .steward-tray,
   .app:not(.in-titlebar) .main:has(.steward-page) > .topbar .topbar-actions.steward-actions > .icon-btn,
   .app:not(.in-titlebar) .main:has(.steward-page) > .topbar .topbar-actions.steward-actions > .pop > .icon-btn,
   .round-btn, .jump-btn, .pet-summon, .chat-entry, .chat-ask-orb, .quick-switch-handle,
@@ -742,7 +744,7 @@ button.pet-summon:hover,
   .app:not(.in-titlebar) .main:has(> .composer-slot, .steward-page) > .topbar:has(.topbar-actions) .topbar-title-pill,
   .app:not(.in-titlebar) .main:has(> .composer-slot, .steward-page) > .topbar .topbar-chip,
   .main:has(> .composer-slot) > .composer-slot .composer-box,
-  .steward-composer .composer-box, .steward-ask, .steward-ask-orb, .steward-tray,
+  .steward-composer .composer-box, .steward-ask, .steward-ask-orb:not(.main-dock-capsule):not(.active), .steward-tray,
   .app:not(.in-titlebar) .main:has(.steward-page) > .topbar .topbar-actions.steward-actions > .icon-btn,
   .app:not(.in-titlebar) .main:has(.steward-page) > .topbar .topbar-actions.steward-actions > .pop > .icon-btn,
   .round-btn, .jump-btn, .pet-summon, .chat-entry, .chat-ask-orb, .quick-switch-handle,

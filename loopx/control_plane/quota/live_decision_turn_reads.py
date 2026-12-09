@@ -32,8 +32,10 @@ def manager_planning_request(
 
 def _fresh_operator_inbox_observation_count(
     dispatch: Mapping[str, object] | None,
+    *,
+    external_only: bool = True,
 ) -> int:
-    """Count operator-inbox observations in the current dispatch marked for agent read."""
+    """Count required Inbox reads that can cover fresh provider material."""
 
     if not isinstance(dispatch, Mapping):
         return 0
@@ -54,15 +56,18 @@ def _fresh_operator_inbox_observation_count(
         if isinstance(result, Mapping)
         and result.get("agent_read_required") is True
         and result.get("hook_id") in operator_inbox_hook_ids
+        and (not external_only or result.get("external_reads_performed") is True)
     )
 
 
 def _fresh_operator_inbox_read_required(
     dispatch: Mapping[str, object] | None,
+    *,
+    external_only: bool = False,
 ) -> bool:
-    """Return whether any projected operator-inbox read still demands agent review."""
+    """Return whether the current dispatch carries an Inbox read in scope."""
 
-    return _fresh_operator_inbox_observation_count(dispatch) > 0
+    return _fresh_operator_inbox_observation_count(dispatch, external_only=external_only) > 0
 
 
 def _fresh_read_covers_pending_count(

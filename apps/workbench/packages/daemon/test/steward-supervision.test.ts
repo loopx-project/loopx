@@ -302,6 +302,129 @@ verified: pytest tests/test_csv.py (12/12 passed)
   });
 });
 
+function toolLoopEvents(
+  title: string,
+  calls: Array<{ input?: unknown; updates?: Array<Record<string, unknown>>; end?: Record<string, unknown> }>,
+): StoredEvent[] {
+  const events: StoredEvent[] = [];
+  const emit = (type: StoredEvent['type'], data: Record<string, unknown>) => {
+    events.push({ threadId: 'th-loop', turnId: 'turn-loop', seq: events.length + 1, ts: '2026-12-01T10:00:00Z', type, data });
+  };
+  calls.forEach((call, i) => {
+    const id = `call-${i}`;
+    emit('tool.start', { id, title, input: call.input ?? {} });
+    for (const update of call.updates ?? []) emit('tool.update', { ...update, id });
+    if (call.end) emit('tool.end', { ...call.end, id });
+  });
+  return events;
+}
+
+test('no_progress: opaque starts never collide and distinct completed calls remain progress', () => {
+  for (const title of ['Read File', 'Terminal']) {
+    const variants = [
+      Array.from({ length: 5 }, (_, i) => ({ end: { title: title === 'Read File' ? `Read src/file-${i}.ts` : `pwd ${i}`, output: 'ok' } })),
+      Array.from({ length: 5 }, (_, i) => ({ end: { title: 'Read src/file.ts', output: `line ${i}` } })),
+      Array.from({ length: 5 }, (_, i) => ({ updates: [{ input: { command: `printf ${i}` } }], end: { input: {}, output: 'ok' } })),
+      Array.from({ length: 5 }, (_, i) => ({ updates: [{ title: `echo ${i}` }], end: { title, output: 'ok' } })),
+      Array.from({ length: 5 }, (_, i) => ({ end: { title: 'npm test', error: `failure ${i}` } })),
+      Array.from({ length: 5 }, () => ({})),
+      Array.from({ length: 5 }, () => ({ end: { title, output: '', error: {} } })),
+    ];
+    for (const calls of variants) assert.equal(detectNoProgressLoop(toolLoopEvents(title, calls)), null);
+  }
+  const longPrefix = 'x'.repeat(200);
+  assert.equal(detectNoProgressLoop(toolLoopEvents('Terminal', Array.from({ length: 5 }, (_, i) => ({
+    input: { command: `echo ${longPrefix}${i}` },
+  })))), null, 'fingerprints must not truncate distinct commands');
+});
+
+test('no_progress: concrete parameters and repeated terminal failures still detect real loops', () => {
+  const variants = [
+    toolLoopEvents('Bash', Array.from({ length: 5 }, () => ({ input: { command: 'npm test' } }))),
+    toolLoopEvents('Read File', Array.from({ length: 5 }, () => ({ input: { path: 'src/index.ts', offset: 10, limit: 20 } }))),
+    toolLoopEvents('Terminal', Array.from({ length: 5 }, () => ({ updates: [{ input: { command: 'npm test' } }], end: { input: {} } }))),
+    toolLoopEvents('Terminal', Array.from({ length: 5 }, () => ({ end: { title: 'npm test', error: 'missing script: test' } }))),
+    toolLoopEvents('Terminal', Array.from({ length: 5 }, () => ({ updates: [{ title: 'npm test' }], end: { title: 'Terminal', output: 'missing script: test' } }))),
+    toolLoopEvents('Terminal', Array.from({ length: 5 }, () => ({ end: { title: 'npm test', content: [{ type: 'text', text: 'missing script: test' }] } }))),
+    toolLoopEvents('Read File', Array.from({ length: 5 }, () => ({ end: { title: 'Read src/index.ts', output: 'file not found' } }))),
+  ];
+  for (const events of variants) {
+    const finding = detectNoProgressLoop(events);
+    assert.ok(finding);
+    assert.equal(finding.repeatCount, 5);
+    assert.equal(finding.lastSeq, events.at(-1)!.seq);
+    assert.equal(detectNoProgressLoop(events, { threshold: 6 }), null);
+  }
+});
+
+test('no_progress: updates belong to their call, not the preceding start or an extra invocation', () => {
+  const starts = toolLoopEvents('Terminal', Array.from({ length: 5 }, () => ({})));
+  const ends = starts.map((start, i) => ({ ...start, seq: 6 + i, type: 'tool.end' as const,
+    data: { id: start.data.id, title: `echo ${i}`, output: 'ok' } }));
+  assert.equal(detectNoProgressLoop([...starts, ...ends.reverse()]), null);
+  const oneCall = toolLoopEvents('Terminal', [{ input: { command: 'npm test' },
+    updates: Array.from({ length: 5 }, () => ({ output: 'failed' })), end: { output: 'failed' } }]);
+  assert.equal(detectNoProgressLoop(oneCall), null);
+});
+
+test('no_progress: latest progress resets historical loops, including fragmented text', () => {
+  const loop = toolLoopEvents('Bash', Array.from({ length: 5 }, () => ({ input: { command: 'npm test' } })));
+  assert.ok(detectNoProgressLoop(loop));
+  const fragments: StoredEvent[] = Array.from({ length: 6 }, (_, i) => ({ ...loop[0]!, seq: 6 + i,
+    type: 'message.delta', data: { text: 'new result' } }));
+  assert.equal(detectNoProgressLoop([...loop, ...fragments]), null);
+  assert.equal(detectNoProgressLoop([...loop, { ...loop[0]!, seq: 6, data: { title: 'Bash', input: { command: 'npm run build' } } }]), null);
+  assert.equal(detectNoProgressLoop([...loop, ...toolLoopEvents('Terminal', [{}])]), null);
+});
+
+test('no_progress alerts use plain language and clear on same-turn progress or settlement', async () => {
+  const h = await createSupervisionHarness({ autoReviewOnIdle: false });
+  try {
+    for (const recovery of ['text', 'different_tool', 'done', 'error', 'cancelled']) {
+      let hooks!: TurnHooks;
+      let finish!: (result: TurnResult) => void;
+      h.adapter.enqueue(async (_input, turnHooks) => {
+        hooks = turnHooks;
+        for (let i = 0; i < 5; i++) hooks.emit({ type: 'tool.start', data: { id: `call-${i}`, title: 'Bash', input: { command: 'npm test' } } });
+        return await new Promise<TurnResult>((resolve) => { finish = resolve; });
+      });
+      const thread = await h.manager.createThread({ agent: 'codex', cwd: h.workdir, title: `Recovery ${recovery}` });
+      await h.manager.startTurn(thread.id, { text: 'fix tests' });
+      await waitFor(() => h.store.listEvents(thread.id).filter((e) => e.type === 'tool.start').length === 5);
+      assert.equal((await h.ledger.supervision.tick(h.now())).noProgressDetected, 1);
+      const surface = await fetch(`http://127.0.0.1:${h.port}/api/steward/surface`).then((r) => r.json());
+      const card = surface.inlineCards.find((c: { kind: string; threadId: string }) => c.kind === 'supervision_alert' && c.threadId === thread.id);
+      assert.ok(card);
+      assert.doesNotMatch(card.detail, /signature=|repeat=|::|\{\}/);
+      assert.match(card.detail, /5/);
+      assert.equal(h.ledger.supervision.hasActiveNoProgressAlert(thread.id, null), true);
+      // Existing alerts from the old daemon must be sanitized without another wake notification.
+      h.store.db.prepare('UPDATE steward_supervision_state SET alert_detail = ? WHERE thread_id = ?').run('signature=bash::{}, repeat=5', thread.id);
+      assert.equal((await h.ledger.supervision.tick(h.now())).noProgressDetected, 0);
+      assert.doesNotMatch(h.ledger.supervision.getActiveAlerts().find((a) => a.threadId === thread.id)!.detail!, /signature=/);
+      if (recovery === 'text') hooks.emit({ type: 'message.delta', data: { text: 'Verified new results and resolved the failing tests. Next, checking the packaged build.' } });
+      else if (recovery === 'different_tool') hooks.emit({ type: 'tool.start', data: { id: 'new-call', title: 'Bash', input: { command: 'npm run build' } } });
+      else {
+        finish(recovery === 'error' ? { stopReason: 'error', error: '401 Unauthorized' } : { stopReason: recovery === 'cancelled' ? 'cancelled' : 'end_turn' });
+        await waitFor(() => h.store.getThread(thread.id)?.status !== 'running');
+      }
+      await h.ledger.supervision.tick(h.now());
+      assert.equal(h.ledger.supervision.hasActiveNoProgressAlert(thread.id, null), false);
+      const row = h.store.db.prepare('SELECT alert_kind, alert_turn_id, alert_summary, alert_detail FROM steward_supervision_state WHERE thread_id = ?').get(thread.id);
+      assert.deepEqual({ ...row }, { alert_kind: null, alert_turn_id: null, alert_summary: null, alert_detail: null });
+      const recovered = await fetch(`http://127.0.0.1:${h.port}/api/steward/surface`).then((r) => r.json());
+      assert.equal(recovered.inlineCards.some((c: { kind: string; threadId: string }) => c.kind === 'supervision_alert' && c.threadId === thread.id), false);
+      if (recovery === 'text' || recovery === 'different_tool') {
+        assert.equal(h.store.getThread(thread.id)?.status, 'running');
+        finish({ stopReason: 'end_turn' });
+        await waitFor(() => h.store.getThread(thread.id)?.status === 'idle');
+      }
+    }
+  } finally {
+    await h.cleanup();
+  }
+});
+
 test('30s rule-first tick: 429 exponential auto-retry applies only to Steward tasks, leaves ordinary chats untouched, and fails fast on permanent errors', async () => {
   const h = await createSupervisionHarness({ autoReviewOnIdle: false });
   try {
@@ -691,12 +814,13 @@ test('default daemon path without independent reviewer holds task pending_verifi
     assert.equal(reviews[0]!.closeout?.verification, 'agent_reported');
     assert.equal(reviews[0]!.closeout?.did[0], 'Read notes and generated report.md');
 
-    // Surface keeps the task visible in stewardReviewing with explicit self-report待核 wording
-    // and projects pending_verification review state so the UI can show honest status + owner decision controls.
+    // Surface identifies self-report provenance structurally, without repeating the label in prose,
+    // and keeps pending_verification explicit so the UI can show honest owner decision controls.
     const surf = await h.ledger.inbox.surface(h.now());
     const revItem = surf.stewardReviewing.find((item) => item.taskId === taskId);
     assert.ok(revItem);
-    assert.match(revItem.summary ?? '', /Worker 自述/);
+    assert.equal(revItem.summarySource, 'worker_closeout');
+    assert.equal(revItem.summary, 'Read notes and generated report.md');
     assert.equal(revItem.reviewStatus, 'pending_verification');
     assert.match(revItem.reviewSummary ?? '', /保持待核/);
 

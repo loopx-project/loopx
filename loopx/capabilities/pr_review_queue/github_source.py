@@ -13,7 +13,7 @@ from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .selection_execution import normalize_fresh_audit_exact_heads
+from .selection_execution import normalize_fresh_audit_exact_heads, normalize_merge_comparison
 
 GitHubJsonRunner = Callable[..., Any]
 
@@ -50,6 +50,23 @@ PR_LIST_FIELDS = (
     "additions",
     "deletions",
 )
+
+MERGE_COMPARISON_QUERY = """
+query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      number
+      state
+      isDraft
+      headRefOid
+      baseRefOid
+      baseRefName
+      baseRef { name target { oid } }
+      potentialMergeCommit { oid parents(first: 2) { totalCount nodes { oid } } }
+    }
+  }
+}
+"""
 
 
 class GitHubPullRequestNotFoundError(RuntimeError):
@@ -476,12 +493,13 @@ def _attach_review_provenance(row: dict[str, Any], details: dict[str, Any], *,
     author = author.get("login") if isinstance(author, dict) else None
     # This only avoids unnecessary provider reads. Eligibility belongs to TS;
     # no association, state or actor-type policy is duplicated here.
-    if not author or not details["reviews"]:
+    if not details["reviews"]:
         return True
-    model_history_needed = (
-        model_review_coverage and row.get("state") == "OPEN" and row.get("isDraft") is not True
-    )
-    if not model_history_needed and not any(isinstance(review, dict)
+    if not author:
+        if model_review_coverage:
+            row["reviews_complete"] = False
+        return True
+    if not model_review_coverage and not any(isinstance(review, dict)
             and isinstance(review.get("author"), dict) and review["author"].get("login")
             and review["author"]["login"].casefold() != author.casefold()
             for review in details["reviews"]):
@@ -543,8 +561,8 @@ def _attach_review_provenance(row: dict[str, Any], details: dict[str, Any], *,
                 for key in ("headRefOid", "baseRefOid")):
             return False
     except Exception:
-        # Unknown coverage is not a reason to skip work. Retain the ordinary
-        # versioned detail read and its existing body/conclusion qualification.
+        # Keep the versioned detail for dissent readback. The source caller
+        # reports an incomplete scan when model coverage needs this history.
         row["reviews_complete"] = False
         return True
     details["reviews"] = normalized
@@ -615,13 +633,79 @@ def attach_pr_review_details(
         if detail_files is None:
             return False
         details["files"] = detail_files
-    if not _attach_review_provenance(row, details, repository=repository, number=number,
-                                    cwd=cwd, run_gh_json=run_gh_json,
-                                    model_review_coverage=model_review_coverage):
-        return False
+    model_history_required = (
+        model_review_coverage and row.get("state") == "OPEN" and row.get("isDraft") is not True
+    )
+    for _ in range(2 if model_history_required else 1):
+        if not _attach_review_provenance(row, details, repository=repository, number=number,
+                                        cwd=cwd, run_gh_json=run_gh_json,
+                                        model_review_coverage=model_history_required):
+            return False
+        if row.get("reviews_complete") is not False:
+            break
     for key in detail_fields:
         row[key] = details[key]
-    return True
+    return not (model_history_required and row.get("reviews_complete") is False)
+
+
+def _read_github_merge_comparison(
+    row: dict[str, Any],
+    *,
+    repository: str,
+    number: str,
+    cwd: Path | None,
+    run_gh_json: GitHubJsonRunner,
+) -> dict[str, str] | None:
+    owner, separator, name = repository.partition("/")
+    expected_url = f"https://github.com/{repository}/pull/{number}"
+    if (
+        not separator
+        or str(row.get("url") or "").casefold() != expected_url.casefold()
+        or row.get("state") != "OPEN"
+        or row.get("isDraft") is True
+    ):
+        return None
+    try:
+        current = run_gh_json(
+            [
+                "api", "graphql", "--hostname", "github.com",
+                "-f", f"query={MERGE_COMPARISON_QUERY}",
+                "-f", f"owner={owner}", "-f", f"name={name}", "-F", f"number={number}",
+            ],
+            cwd=cwd,
+        )
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    for field in ("data", "repository", "pullRequest"):
+        if not isinstance(current, dict):
+            return None
+        current = current.get(field)
+    if not isinstance(current, dict) or current.get("number") != int(number):
+        return None
+    version_fields = ("state", "headRefOid", "baseRefOid", "baseRefName")
+    if any(not isinstance(current.get(field), str) for field in version_fields):
+        return None
+    if any(current[field] != row.get(field) for field in version_fields) or current.get("isDraft") is not False:
+        raise RuntimeError(f"target PR #{number} changed during merge comparison read")
+
+    target_ref, candidate = current.get("baseRef"), current.get("potentialMergeCommit")
+    if not isinstance(target_ref, dict) or not isinstance(candidate, dict):
+        return None
+    if target_ref.get("name") != row["baseRefName"]:
+        return None
+    target, parents = target_ref.get("target"), candidate.get("parents")
+    if not isinstance(target, dict) or not isinstance(parents, dict):
+        return None
+    nodes = parents.get("nodes")
+    if parents.get("totalCount") != 2 or not isinstance(nodes, list) or len(nodes) != 2:
+        return None
+    base_oid, head_oid = target.get("oid"), row["headRefOid"]
+    if [node.get("oid") for node in nodes if isinstance(node, dict)] != [base_oid, head_oid]:
+        return None
+    return normalize_merge_comparison(
+        {"base_oid": base_oid, "head_oid": head_oid, "merge_oid": candidate.get("oid")},
+        head_oid=head_oid,
+    )
 
 
 def scan_github_pull_request_targets(
@@ -632,6 +716,7 @@ def scan_github_pull_request_targets(
     run_gh_json: GitHubJsonRunner = run_gh_json,
     wait_for_ci: bool = True,
     model_review_coverage: bool = False,
+    load_base_profiles: bool = False,
 ) -> dict[str, Any]:
     """Read only explicitly requested exact heads, without scanning a queue."""
 
@@ -689,7 +774,22 @@ def scan_github_pull_request_targets(
         )
         if not details_ok:
             raise RuntimeError(f"target PR #{number} detail read was incomplete")
+        comparison = _read_github_merge_comparison(
+            row, repository=repository, number=number, cwd=cwd, run_gh_json=run_gh_json,
+        )
+        if comparison is not None:
+            row["merge_comparison"] = comparison
+        row["repository"] = repository
         pull_requests.append(row)
+
+    if load_base_profiles:
+        from .repository_profile import attach_base_review_profiles_from_github
+        attach_base_review_profiles_from_github(
+            pull_requests,
+            repository=repository,
+            cwd=cwd,
+            run_gh_json=run_gh_json,
+        )
 
     return {
         "schema_version": "pr_review_source_scan_v0",
