@@ -467,6 +467,9 @@ def render_prompt(
         has_execution_profile=bool(authority.get("execution_profile")),
         include_replan_rules=is_replan_turn,
     )
+    retry_source = model_input if model_input is not None else authority
+    raw_retry = retry_source.get("retry_remediation")
+    retry_text = f"{raw_retry.strip()}\n" if isinstance(raw_retry, str) and raw_retry.strip() else ""
     if model_input is not None:
         from ..todos.write_hint import worker_owner_blocker_instruction
 
@@ -505,12 +508,6 @@ def render_prompt(
             + output_schema_rules
             + "\n\n"
         )
-        retry_text = (
-            str(model_input["retry_remediation"]).strip() + "\n"
-            if isinstance(model_input.get("retry_remediation"), str)
-            and str(model_input["retry_remediation"]).strip()
-            else ""
-        )
         instructions = static_prefix + retry_text + fold_instruction
         full = f"{instructions}Turn request:\n{authority_json}"
         return deliver_model_input(instructions, model_input, full) if deliver_model_input else full
@@ -548,12 +545,6 @@ def render_prompt(
         "Turn executor. The profile grants no new permissions.\n"
         if authority.get("execution_profile") else ""
     )
-    retry_instruction = (
-        str(authority["retry_remediation"]).strip() + "\n"
-        if isinstance(authority.get("retry_remediation"), str)
-        and str(authority["retry_remediation"]).strip()
-        else ""
-    )
     input_prompt = (
         "You are executing one bounded LoopX-governed work segment.\n"
         "The JSON below is the complete host authority for this Turn. Execute "
@@ -575,7 +566,7 @@ def render_prompt(
         f"{replan_instruction}"
         f"{acceptance_instruction}"
         f"{work_instruction}"
-        f"{retry_instruction}"
+        f"{retry_text}"
         f"{fold_instruction}"
         f"Turn authority JSON:\n{authority_json}\n\n"
     )
