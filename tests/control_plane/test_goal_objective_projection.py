@@ -13,7 +13,10 @@ from loopx.chat_server import _goal_public_context
 from loopx.cli import main
 from loopx.control_plane.goals.active_state_metadata import active_state_section_text, parse_state_frontmatter
 from loopx.control_plane.todos.active_state_todo_parser import parse_todo_source
-from loopx.state_projection import active_state_next_action_entries
+from loopx.state_projection import (
+    active_state_next_action_entries,
+    build_active_state_structured_projection,
+)
 
 GOAL_ID = "objective-projection"
 
@@ -93,6 +96,27 @@ def test_objective_readback_preserves_existing_heading_whitespace(heading: str) 
     assert active_state_section_text(state, "Objective") == "Keep the original objective."
     assert active_state_section_text(state, "Missing") == ""
 
+
+def test_structured_projection_keeps_inline_delimiter_objective_and_metadata(
+    tmp_path: Path,
+) -> None:
+    """Only a complete delimiter line ends frontmatter; ``---`` in a value is content."""
+    objective = "Compare --- delimiters in prose."
+    state_text = render_state_markdown(
+        project=tmp_path,
+        goal_id=GOAL_ID,
+        adapter_kind="read_only_project_map_v0",
+        objective=objective,
+        updated_at="2026-08-21T00:00:00+08:00",
+        goal_doc=None,
+        execution_profile=None,
+    )
+
+    projection = build_active_state_structured_projection(state_text, goal_id=GOAL_ID)
+
+    assert projection["frontmatter"]["objective"] == objective
+    assert projection["frontmatter"]["updated_at"] == "2026-08-21T00:00:00+08:00"
+    assert projection["frontmatter"] == parse_state_frontmatter(state_text)
 
 
 @pytest.mark.parametrize("objective", ["```text\nImplement the task.\n```", "<!-- Keep the comment as text.", "x" * 601])

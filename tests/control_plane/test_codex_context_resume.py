@@ -387,12 +387,12 @@ def test_compact_recovery_preserves_turn_but_next_turn_starts_new_file_baseline(
     assert wire["mode"] == "full" and wire["context"] == current
 
 
+# The completed-resume test covers the writer versions. Once admitted, they
+# share the continuity checks, so exercise each loss through one writer.
 @pytest.mark.parametrize("change", ["compact", "rollback", "retained", "unknown", "truncate",
     "replace", "rewrite", "missing", "output", "duplicate", "model", "workspace", "session", "permission", "writable", "malformed"])
-@pytest.mark.parametrize("version", ["0.162.1", "0.163.0-alpha.11.1", "0.163.0-alpha.11.2",
-    "0.166.0-alpha.5.1", "0.167.0-alpha.3.2", "0.169.0-alpha.11.1", "0.171.0-alpha.13"])
-def test_resume_loss_or_unknown_continuity_falls_back_to_current_full(tmp_path, monkeypatch, change, version):
-    event, history, payload = observed_read(tmp_path, monkeypatch, version=version)
+def test_resume_loss_or_unknown_continuity_falls_back_to_current_full(tmp_path, monkeypatch, change):
+    event, history, payload = observed_read(tmp_path, monkeypatch)
     before = context._state(tmp_path)
     if change in {"compact", "retained", "unknown"}:
         append(history, {"compact": "compacted", "retained": "retained_context", "unknown": "future_history"}[change], {})

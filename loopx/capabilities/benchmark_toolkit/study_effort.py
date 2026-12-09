@@ -7,6 +7,11 @@ import math
 import statistics
 from collections.abc import Iterable, Mapping, Sequence
 
+from .cost_attribution import (
+    COST_ATTRIBUTION_EFFORT_FLOAT_FIELDS,
+    aggregate_cost_attribution_effort,
+    compute_paired_metric_cost_efficiency,
+)
 from .experiment_board import _as_map, benchmark_run_status_is_terminal
 from .experiment_identity import experiment_run_key
 from .factorial_contrast import benchmark_metric_comparison_value
@@ -50,6 +55,7 @@ def aggregate_selected_effort(rows: Sequence[PayloadView]) -> Payload:
             "median": statistics.median(values) if values else None,
         }
     output.update(aggregate_context_policy_effort(rows))
+    output.update(aggregate_cost_attribution_effort(rows))
     return output
 
 
@@ -67,7 +73,37 @@ def aggregate_terminal_effort(rows: Sequence[PayloadView]) -> Payload:
             "measured_run_count": len(values),
             "observed_sum": observed_sum,
         }
+    for field in COST_ATTRIBUTION_EFFORT_FLOAT_FIELDS:
+        values = _reported_effort_values(rows, field)
+        if not values:
+            continue
+        try:
+            total = sum(values)
+            observed_sum = total if math.isfinite(total) else None
+        except OverflowError:
+            observed_sum = None
+        output[field] = {
+            "measured_run_count": len(values),
+            "observed_sum": observed_sum,
+        }
     return output
+
+
+def build_study_paired_cost_efficiency(
+    *,
+    baseline_billed_cost: int | float,
+    treatment_billed_cost: int | float,
+    baseline_metric: int | float,
+    treatment_metric: int | float,
+    higher_is_better: bool = True,
+) -> Payload:
+    return compute_paired_metric_cost_efficiency(
+        baseline_billed_cost=baseline_billed_cost,
+        treatment_billed_cost=treatment_billed_cost,
+        baseline_metric=baseline_metric,
+        treatment_metric=treatment_metric,
+        higher_is_better=higher_is_better,
+    )
 
 
 def _metric_aggregate(

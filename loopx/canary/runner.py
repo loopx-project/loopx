@@ -17,7 +17,11 @@ from functools import partial
 from pathlib import Path
 from typing import Any, Callable
 
-from ..extensions.process_runtime import force_terminate_process, remove_owned_tree
+from ..extensions.process_runtime import (
+    _is_link_or_junction,
+    force_terminate_process,
+    remove_owned_tree,
+)
 from .planner import (
     REPO_ROOT,
     build_catalog_canary_plan,
@@ -361,36 +365,59 @@ def _restore_tracked_paths(
     return result
 
 
+_SMOKE_RUNTIME_SCOPE_PREFIX = "loopx-smoke-runtime-"
+
+
 def _retire_fixture_runtimes(root: Path, *, timeout: float = 15) -> None:
     """Stop all source revisions in this newly created private smoke root."""
     from ..control_plane.effect_runtime import _read_info, _stop_effect_runtime
 
+    if _is_link_or_junction(os.fspath(root)):
+        raise OSError(f"refusing to retire runtimes through linked fixture root: {root}")
     deadline = time.monotonic() + timeout
-    for namespace in sorted(root.glob("loopx-effect-runtime-*")):
-        if namespace.is_symlink() or not namespace.is_dir():
+    namespaces = list(root.glob("loopx-effect-runtime-*"))
+    # The check owns these explicitly nested scopes even if it was interrupted.
+    for scope in root.glob(f"{_SMOKE_RUNTIME_SCOPE_PREFIX}*"):
+        if not _is_link_or_junction(os.fspath(scope)) and scope.is_dir():
+            namespaces.extend(scope.glob("loopx-effect-runtime-*"))
+    locators = (
+        path
+        for namespace in sorted(namespaces)
+        if not _is_link_or_junction(os.fspath(namespace)) and namespace.is_dir()
+        for path in sorted(namespace.glob("runtime-*.json"))
+    )
+    failures: list[str] = []
+    for path in locators:
+        # Never follow fixture links into an unrelated runtime namespace.
+        if path.is_symlink() or not path.is_file():
             continue
-        for path in sorted(namespace.glob("runtime-*.json")):
-            # Never follow fixture links into an unrelated runtime namespace.
-            if path.is_symlink() or not path.is_file():
-                continue
+        try:
             # The namespace can contain a temporary base checkout's revision.
             # Read and validate one snapshot before retirement removes it.
             info = _read_info(path, fingerprint=None)
             if info is None:
                 continue
             if path.name != f"runtime-{info['fingerprint'][:16]}.json":
-                raise RuntimeError(f"invalid managed runtime fingerprint: {path.name}")
+                raise RuntimeError("invalid managed runtime fingerprint")
             remaining = (deadline - time.monotonic()) / 2
             if remaining <= 0:
-                raise RuntimeError("managed runtime cleanup deadline exceeded")
+                failures.append("managed runtime cleanup deadline exceeded")
+                break
             result = _stop_effect_runtime(
                 path, info, timeout=min(5, remaining), wait_for_process_exit=True,
             )
             if result["status"] != "stopped":
-                raise RuntimeError(f"managed runtime still exiting: {path.name}")
+                raise RuntimeError("managed runtime still exiting")
+        except (OSError, RuntimeError, ValueError) as error:
+            failures.append(f"{error}: {path.name}")
+    # Keep the fixture when any retirement is unresolved, after trying its other runtimes.
+    if failures:
+        raise RuntimeError("\n".join(failures))
 
 
-def _remove_fixture_root(root: Path) -> None:
+def _remove_fixture_root(
+    root: Path, *, remove_tree: Callable[[Path], None] | None = None,
+) -> None:
     """Stop every managed runtime in an owned smoke root, then remove the root.
 
     The root belongs to one check and holds host fixtures, git object stores
@@ -398,7 +425,19 @@ def _remove_fixture_root(root: Path) -> None:
     A failure still raises, and the caller retains the tree for diagnosis.
     """
     _retire_fixture_runtimes(root)
-    remove_owned_tree(root)
+    (remove_owned_tree if remove_tree is None else remove_tree)(root)
+
+
+@contextmanager
+def smoke_runtime_fixture(
+    *, remove_tree: Callable[[Path], None] | None = None,
+) -> Iterator[Path]:
+    """Own a subprocess runtime scope and retire it before removing its files."""
+    root = Path(tempfile.mkdtemp(prefix=_SMOKE_RUNTIME_SCOPE_PREFIX)).resolve()
+    try:
+        yield root
+    finally:
+        _remove_fixture_root(root, remove_tree=remove_tree)
 
 
 def check_output_tail(output: str | bytes | None) -> str:
@@ -572,11 +611,14 @@ def _run_check(
                             if pipe is not None:
                                 pipe.close()
         finally:
-            if not retain_fixture:
-                try:
-                    _remove_fixture_root(root)
-                except (OSError, RuntimeError, ValueError) as error:
-                    cleanup_error = f"fixture cleanup failed; retained {root}: {error}"
+            # Uncertain process-group exit keeps the files for any surviving
+            # writers. The fixture still owns its managed runtime namespaces.
+            cleanup = _retire_fixture_runtimes if retain_fixture else _remove_fixture_root
+            try:
+                cleanup(root)
+            except (OSError, RuntimeError, ValueError) as error:
+                fixture_error = f"fixture cleanup failed; retained {root}: {error}"
+                cleanup_error = f"{cleanup_error}; {fixture_error}" if cleanup_error else fixture_error
 
     except subprocess.TimeoutExpired as exc:
         result.update(

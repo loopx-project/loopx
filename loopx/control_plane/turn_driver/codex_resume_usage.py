@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from hashlib import sha256
 from io import BytesIO
@@ -37,18 +37,36 @@ def codex_usage_counts(value: object) -> dict[str, int] | None:
     return counts if counts.get("cache_tokens", 0) <= counts["input_tokens"] else None
 
 
-def _file_anchor(stream: BinaryIO, opening_bytes: int) -> tuple[str, str]:
-    stream.seek(0)
-    header = stream.readline(min(opening_bytes, MAX_REQUEST_BYTES) + 1)
-    stream.seek(max(0, opening_bytes - _ANCHOR_BYTES))
-    tail = stream.read(min(opening_bytes, _ANCHOR_BYTES))
-    if not header.endswith(b"\n") or not tail.endswith(b"\n") or len(header) > opening_bytes:
-        raise ValueError("Incomplete native rollout anchor")
+def codex_app_thread_usage(params: object) -> dict[str, int] | None:
+    """Use the app-server's thread total to check the native requests."""
+    usage = params.get("tokenUsage") if isinstance(params, Mapping) else None
+    total = usage.get("total") if isinstance(usage, Mapping) else None
+    if not isinstance(total, Mapping):
+        return None
+    return codex_usage_counts({"input_tokens": total.get("inputTokens"),
+                               "cached_input_tokens": total.get("cachedInputTokens"),
+                               "output_tokens": total.get("outputTokens")})
+
+
+def _rollout_header(stream: BinaryIO, file_bytes: int) -> tuple[str, bytes]:
+    header = stream.readline(min(file_bytes, MAX_REQUEST_BYTES) + 1)
+    if not header.endswith(b"\n") or len(header) > file_bytes:
+        raise ValueError("Incomplete native rollout header")
     row = json.loads(header)
     meta = row.get("payload") if isinstance(row, dict) else None
     if (not isinstance(meta, dict) or row.get("type") != "session_meta"
             or not isinstance(session := meta.get("id"), str)):
         raise ValueError("Native rollout has no session identity")
+    return session, header
+
+
+def _file_anchor(stream: BinaryIO, opening_bytes: int) -> tuple[str, str]:
+    stream.seek(0)
+    session, header = _rollout_header(stream, opening_bytes)
+    stream.seek(max(0, opening_bytes - _ANCHOR_BYTES))
+    tail = stream.read(min(opening_bytes, _ANCHOR_BYTES))
+    if not tail.endswith(b"\n"):
+        raise ValueError("Incomplete native rollout anchor")
     return session, sha256(header + tail).hexdigest()
 
 
@@ -61,14 +79,16 @@ class CodexResumeUsageCapture:
     home: Path
     session_id: str
     path: Path
-    identity: tuple[int, int]
+    identity: tuple[int, int] | None
     opening_bytes: int
-    prefix_digest: str
+    prefix_digest: str | None
 
     @classmethod
-    def before_launch(cls, project: Path, session_id: str) -> CodexResumeUsageCapture | None:
+    def before_launch(
+        cls, project: Path, session_id: str, *, home: Path | None = None,
+    ) -> CodexResumeUsageCapture | None:
         try:
-            home = (project / Path(os.environ.get("CODEX_HOME") or "~/.codex").expanduser()).resolve()
+            home = (home or project / Path(os.environ.get("CODEX_HOME") or "~/.codex").expanduser()).resolve()
             path = indexed_active_codex_rollout(home, session_id)
             if path is None:
                 return None
@@ -81,38 +101,110 @@ class CodexResumeUsageCapture:
         except (OSError, ValueError, RuntimeError):
             return None
 
+    @classmethod
+    def before_first_launch(cls, home: Path, session_id: str, path: Path) -> CodexResumeUsageCapture | None:
+        """Bind a fresh thread's declared rollout while it is still absent."""
+        try:
+            if not path.is_absolute():
+                return None
+            home = home.resolve()
+            path.lstat()
+        except FileNotFoundError:
+            try:
+                path = path.resolve()
+            except (OSError, ValueError, RuntimeError):
+                return None
+            if path.is_relative_to(home / "sessions"):
+                return cls(home, session_id, path, None, 0, None)
+        except (OSError, ValueError, RuntimeError):
+            return None
+        return None
+
     def _read_append(self) -> bytes:
         if indexed_active_codex_rollout(self.home, self.session_id) != self.path:
             raise ValueError("The original native rollout binding changed")
         with os.fdopen(open_regular_capture(self.path), "rb") as stream:
             stamp = os.fstat(stream.fileno())
             appended = stamp.st_size - self.opening_bytes
-            if self.identity != (stamp.st_dev, stamp.st_ino) or not 0 < appended <= MAX_REQUEST_BYTES:
+            if not 0 < appended <= MAX_REQUEST_BYTES:
                 raise ValueError("Missing, replaced or oversized native append")
-            if _file_anchor(stream, self.opening_bytes) != (self.session_id, self.prefix_digest):
-                raise ValueError("The opening native rollout anchor changed")
-            stream.seek(self.opening_bytes)
+            if self.identity is None:
+                observed, header = _rollout_header(stream, stamp.st_size)
+                if observed != self.session_id:
+                    raise ValueError("The first native rollout has a different session identity")
+                appended -= len(header)
+            else:
+                if (self.identity != (stamp.st_dev, stamp.st_ino)
+                        or _file_anchor(stream, self.opening_bytes) != (self.session_id, self.prefix_digest)):
+                    raise ValueError("The opening native rollout anchor changed")
+                stream.seek(self.opening_bytes)
             raw = stream.read(appended)
             if len(raw) != appended or _revision(os.fstat(stream.fileno())) != _revision(stamp):
                 raise ValueError("Native rollout advanced during usage readback")
             return raw
 
-    def read_attempt(self, prompt: str, terminal: Mapping[str, Any]) -> dict[str, Any] | None:
+    def read_attempt(
+        self, prompt: str, terminal: Mapping[str, Any], *,
+        model: str | None = None, expected_turn_id: str | None = None,
+    ) -> dict[str, Any] | None:
         try:
-            turns = _one_completed_turn(self._read_append(), prompt, terminal["model"])
+            first_turn = self.identity is None
+            if first_turn and expected_turn_id is None:
+                return None
+            selected_model = model if model is not None else terminal.get("model")
+            turns = _one_completed_turn(self._read_append(), prompt, selected_model)
             if turns is None or "cache_tokens" not in terminal:
                 return None
-            turn_id, root_id, requests, token_counts, compacted_count, stream_events = turns
+            turn_id, root_id, observed_model, requests, token_counts, compacted_count, stream_events = turns
+            if expected_turn_id is not None and (expected_turn_id != turn_id or not token_counts):
+                return None
             counters = _reconcile_requests(
                 requests, session=self.session_id, turn_id=turn_id, root_id=root_id,
                 terminal={key: terminal[key] for key in _COUNTER_FIELDS},
                 token_counts=token_counts,
                 compacted_count=compacted_count,
                 stream_events=stream_events,
+                require_distinct_checkpoints=expected_turn_id is not None,
+                first_turn=first_turn,
             )
-            return {**counters, "model": terminal["model"]} if counters is not None else None
+            return {**counters, "model": observed_model} if counters is not None else None
         except (OSError, ValueError, RuntimeError):
             return None
+
+
+@dataclass
+class CodexAppAttemptUsage:
+    """Keep legacy App Server observation bound to this native Turn."""
+
+    capture: CodexResumeUsageCapture
+    observer: Callable[[Mapping[str, Any]], None]
+    model: str | None
+    terminal: dict[str, int] | None = None
+
+    @classmethod
+    def open(
+        cls, workspace: Path, thread_id: str, home: Path | None,
+        observer: Callable[[Mapping[str, Any]], None] | None,
+        *, text_only: bool, model: str | None, first_rollout: Path | None = None,
+    ) -> CodexAppAttemptUsage | None:
+        if observer is None or home is None or not text_only:
+            return None
+        capture = CodexResumeUsageCapture.before_launch(workspace, thread_id, home=home)
+        if capture is None and first_rollout is not None:
+            capture = CodexResumeUsageCapture.before_first_launch(home, thread_id, first_rollout)
+        return cls(capture, observer, model) if capture is not None else None
+
+    def update(self, params: object, *, same_turn: bool) -> None:
+        if same_turn:
+            self.terminal = codex_app_thread_usage(params)
+
+    def finish(self, *, prompt: str, turn_id: str, completed: bool) -> None:
+        if completed and self.terminal is not None:
+            measured = self.capture.read_attempt(
+                prompt, self.terminal, model=self.model, expected_turn_id=turn_id,
+            )
+            if measured is not None:
+                self.observer(measured)
 
 
 def _prompt_matches(payload: Mapping[str, Any], prompt: str) -> bool:
@@ -192,7 +284,7 @@ def _latest_record_matches_request(
 
 
 def _reconcile_stream_attribution(
-    stream_events: list[tuple[str, Any]],
+    stream_events: list[tuple[str, Any]], *, require_distinct_checkpoints: bool,
 ) -> dict[str, int] | None:
     """Pair every unique request 1-to-1 with either an ordinary token_count delta or a compacted record."""
     seen_responses: set[str] = set()
@@ -240,6 +332,8 @@ def _reconcile_stream_attribution(
         elif kind == "token_count":
             tot, last = value
             if prev_tc is not None and (tot, last) == prev_tc:
+                if require_distinct_checkpoints and any(last.values()):
+                    return None
                 continue
             prev_tc = (tot, last)
             if all(last[key] == 0 for key in _COUNTER_FIELDS):
@@ -253,8 +347,9 @@ def _reconcile_stream_attribution(
 
 
 def _one_completed_turn(
-    raw: bytes, prompt: str, model: str,
+    raw: bytes, prompt: str, model: str | None,
 ) -> tuple[
+    str,
     str,
     str,
     list[dict[str, Any]],
@@ -268,7 +363,7 @@ def _one_completed_turn(
     stream_events: list[tuple[str, Any]] = []
     compacted_count = 0
     matching_inputs = 0
-    matched_context = False
+    observed_model: str | None = None
     with BytesIO(raw) as stream:
         for _, row, payload in complete_rollout_records(stream):
             record_type = row.get("type")
@@ -301,10 +396,14 @@ def _one_completed_turn(
             if record_type == "response_item" and _prompt_matches(payload, prompt):
                 matching_inputs += 1
             elif record_type == "turn_context":
-                if payload.get("turn_id") != marks[0].get("turn_id") or payload.get("model") != model:
+                candidate = payload.get("model")
+                if (payload.get("turn_id") != marks[0].get("turn_id")
+                        or not isinstance(candidate, str) or not candidate.strip()
+                        or (model is not None and candidate != model)
+                        or (observed_model is not None and candidate != observed_model)):
                     return None
-                matched_context = True
-    if len(marks) != 2 or matching_inputs != 1 or not matched_context:
+                observed_model = candidate
+    if len(marks) != 2 or matching_inputs != 1 or observed_model is None:
         return None
     start, end = marks
     turn_id, root_id = start.get("turn_id"), start.get("root_turn_id")
@@ -313,7 +412,7 @@ def _one_completed_turn(
             or end.get("turn_id") != turn_id or end.get("root_turn_id") != root_id
             or end.get("error")):
         return None
-    return turn_id, root_id, requests, token_counts, compacted_count, stream_events
+    return turn_id, root_id, observed_model, requests, token_counts, compacted_count, stream_events
 
 
 def _reconcile_requests(
@@ -326,6 +425,8 @@ def _reconcile_requests(
     token_counts: list[tuple[dict[str, int], dict[str, int]]] | None = None,
     compacted_count: int = 0,
     stream_events: list[tuple[str, Any]] | None = None,
+    require_distinct_checkpoints: bool = False,
+    first_turn: bool = False,
 ) -> dict[str, int] | None:
     seen: dict[str, tuple[dict[str, int], ...]] = {}
     total = dict.fromkeys(_COUNTER_FIELDS, 0)
@@ -353,6 +454,8 @@ def _reconcile_requests(
             continue
         if thread_before is None:
             thread_before = {key: observed_thread[key] - own[key] for key in _COUNTER_FIELDS}
+            if first_turn and any(thread_before.values()):
+                return None
         total = {key: total[key] + own[key] for key in _COUNTER_FIELDS}
         if cumulative != total or any(observed_thread[key] < total[key] for key in _COUNTER_FIELDS):
             return None
@@ -376,7 +479,9 @@ def _reconcile_requests(
         if any(value != 0 for value in turn_compaction_delta.values()):
             return None
     if stream_events is not None:
-        compaction_total = _reconcile_stream_attribution(stream_events)
+        compaction_total = _reconcile_stream_attribution(
+            stream_events, require_distinct_checkpoints=require_distinct_checkpoints,
+        )
         if compaction_total is None or turn_compaction_delta != compaction_total:
             return None
         return total

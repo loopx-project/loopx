@@ -584,6 +584,14 @@ export const IconSidebar = (p: { size?: number }) => (
     <path d="M9.5 4.5v15" />
   </Svg>
 );
+/** A window with a right detail sidebar: opens details in the docked side column. */
+export const IconPanelRight = (p: { size?: number }) => (
+  <Svg {...p}>
+    <rect x="3.5" y="4.5" width="17" height="15" rx="3" />
+    <path d="M14.5 4.5v15" />
+    <rect x="14.5" y="4.5" width="6" height="15" rx="1.5" fill="currentColor" fillOpacity="0.16" stroke="none" />
+  </Svg>
+);
 /** What is going on across the threads: the list by activity. */
 export const IconBell = (p: { size?: number }) => (
   <Svg {...p}>

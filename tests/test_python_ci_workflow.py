@@ -7,6 +7,7 @@ import shlex
 import subprocess
 import sys
 import time
+import tomllib
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -85,6 +86,66 @@ def test_dashboard_acceptance_and_kernel_checks_run_independently() -> None:
         "needs: [changes, kernel-static-checks, kernel-contracts, typescript-coverage, "
         "dashboard-acceptance, chat-bundle-browser]"
     ) in aggregate
+
+
+def test_cli_output_uses_the_base_of_the_tested_pull_request_merge(tmp_path: Path) -> None:
+    step = next(
+        step for step in yaml.load(WORKFLOW, Loader=yaml.BaseLoader)["jobs"]["kernel-contracts"]["steps"]
+        if step.get("name") == "Qualify agent-facing CLI output"
+    )
+    env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "Workflow Test",
+        "GIT_AUTHOR_EMAIL": "workflow@example.invalid",
+        "GIT_COMMITTER_NAME": "Workflow Test",
+        "GIT_COMMITTER_EMAIL": "workflow@example.invalid",
+    }
+
+    def git(*args: str) -> str:
+        return subprocess.check_output(["git", *args], cwd=tmp_path, env=env, text=True).strip()
+
+    git("init", "--quiet", "--initial-branch=main")
+    tree = git("write-tree")
+    event_base = git("commit-tree", tree, "-m", "Event base")
+    checkout_base = git("commit-tree", tree, "-p", event_base, "-m", "Newer target branch")
+    pr_head = git("commit-tree", tree, "-p", event_base, "-m", "Pull request head")
+    merge = git("commit-tree", tree, "-p", checkout_base, "-p", pr_head, "-m", "Synthetic merge")
+    git("checkout", "--quiet", "--detach", merge)
+
+    smoke = tmp_path / "examples/control_plane/cli-output-budget-regression-smoke.py"
+    smoke.parent.mkdir(parents=True)
+    smoke.write_text(
+        "import os\n"
+        'print(os.environ["LOOPX_CLI_OUTPUT_BASE_REF"])\n'
+        'print(os.environ["LOOPX_CLI_OUTPUT_MAIN_REF"])\n',
+        encoding="utf-8",
+    )
+    env.update(
+        PR_HEAD_SHA=pr_head,
+        LOOPX_CLI_OUTPUT_BASE_REF=event_base,
+        LOOPX_CLI_OUTPUT_MAIN_REF=event_base,
+    )
+
+    def run(event: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["bash", "-e", "-o", "pipefail", "-c", step["run"]],
+            cwd=tmp_path, env={**env, "GITHUB_EVENT_NAME": event},
+            capture_output=True, text=True, check=False,
+        )
+
+    pr = run("pull_request")
+    assert pr.returncode == 0, pr.stderr
+    assert pr.stdout.splitlines() == [checkout_base, checkout_base]
+
+    for event in ("merge_group", "push"):
+        other = run(event)
+        assert other.returncode == 0, other.stderr
+        assert other.stdout.splitlines() == [event_base, event_base]
+
+    env["PR_HEAD_SHA"] = event_base
+    mismatch = run("pull_request")
+    assert mismatch.returncode != 0
+    assert mismatch.stdout.strip() == "::error::The checkout does not merge the expected pull request head."
 
 
 def test_minimum_node_lane_exercises_sqlite_without_a_skip_list() -> None:
@@ -283,8 +344,9 @@ def test_presentation_exemption_retains_real_frontend_checks_and_force_full() ->
 def test_windows_lane_rebuilds_the_frontend_without_a_usable_python3() -> None:
     job = WORKFLOW.split("  windows-powershell:\n", 1)[1].split("  presentation:\n", 1)[0]
     assert "timeout-minutes: 30" in job
-    assert "cache-dependency-path: apps/presentation/dashboard/package-lock.json" in job
-    assert "working-directory: apps/presentation/dashboard" in job
+    assert "id: legacy-dashboard" in job
+    assert "cache-dependency-path: ${{ steps.legacy-dashboard.outputs.dir }}/package-lock.json" in job
+    assert "working-directory: ${{ steps.legacy-dashboard.outputs.dir }}" in job
     assert "npm ci --ignore-scripts" in job
     assert "npm run build:chat" in job
     assert "shell: pwsh" in job
@@ -848,3 +910,29 @@ def test_merge_queue_candidates_run_full_qualification() -> None:
     assert "github.event_name != 'merge_group'" in WORKFLOW.split("  sonar:\n", 1)[1].split("    uses:", 1)[0]
     # The required check list is unchanged: merge-gate always reports.
     assert "if: always()" in WORKFLOW.split("  merge-gate:\n", 1)[1]
+
+
+def test_pytest_timeout_dumps_blocked_test_and_exits(tmp_path: Path) -> None:
+    project_config = (WORKFLOW_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    ini = tomllib.loads(project_config)["tool"]["pytest"]["ini_options"]
+    assert ini["faulthandler_timeout"] == 180
+    assert ini["faulthandler_exit_on_timeout"] is True
+
+    (tmp_path / "pyproject.toml").write_text(project_config, encoding="utf-8")
+    (tmp_path / "test_blocked.py").write_text(
+        "from threading import Event\n\ndef test_blocked():\n    Event().wait()\n",
+        encoding="utf-8",
+    )
+    env = {name: value for name, value in os.environ.items() if not name.startswith("PYTEST")}
+    completed = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "-o", "faulthandler_timeout=0.25"],
+        cwd=tmp_path,
+        env={**env, "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"},
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    assert completed.returncode == 1, completed.stdout + completed.stderr
+    assert "Timeout (" in completed.stderr
+    assert "in test_blocked" in completed.stderr

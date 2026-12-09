@@ -137,6 +137,10 @@ def _decode(body: str) -> dict:
     return value
 
 
+def is_conclusion_key(key: object) -> bool:
+    return isinstance(key, str) and re.fullmatch(r"conclusion(?:-[0-9]{8})?", key) is not None
+
+
 def read_message(path: Path) -> dict | None:
     if (len(path.parents) < 4 or path.parents[2].name != "manager-context"
             or path.parents[3].name != ".local" or path.suffix != ".json"):
@@ -146,7 +150,7 @@ def read_message(path: Path) -> dict | None:
         return receiver_entry(path)
     if lane == "peer-operations" and BARE_SHA256_PATTERN.fullmatch(path.stem):
         return operation(path)
-    if lane == "replies" and re.fullmatch(r"conclusion(?:-[0-9]{8})?", path.stem):
+    if lane == "replies" and is_conclusion_key(path.stem):
         return result(path)
     return None
 
@@ -258,7 +262,7 @@ def publish(path: Path, value: dict, receiver_scope: str, entry: dict) -> None:
 def result_keys(folder: Path) -> list[str]:
     keys = [row[0] for row in _read(folder.parents[1],
             _QUERIES["resultKeys"], (folder.name,))]
-    if any(not isinstance(key, str) or not re.fullmatch(r"conclusion(?:-[0-9]{8})?", key) for key in keys):
+    if any(not is_conclusion_key(key) for key in keys):
         raise ValueError("invalid peer result key")
     return keys
 

@@ -16,7 +16,6 @@ if str(REPO_ROOT) not in sys.path:
 
 from loopx.hosts.oar_distribution import BUNDLE_MANIFEST, OAR_DIRECTORY, prepared_oar_bundle  # noqa: E402
 from loopx.presentation.chat_bundle import source_inputs, validate_bundle  # noqa: E402
-from scripts.chat_bundle import prepare_archive_bundle  # noqa: E402
 
 
 def add_tree(tar: tarfile.TarFile, root: Path, name: str) -> None:
@@ -55,7 +54,6 @@ def main() -> None:
         fake_python.chmod(0o755)
 
         with (
-            prepare_archive_bundle(),
             prepared_oar_bundle(REPO_ROOT) as oar_bundle,
             tarfile.open(archive, "w:gz") as tar,
         ):

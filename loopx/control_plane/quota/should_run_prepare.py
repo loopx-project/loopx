@@ -190,6 +190,7 @@ class _QuotaDecisionPreparation:
     prioritize_initial_replan_todo: Callable[[dict[str, Any], Mapping[str, object] | None], dict[str, Any]]
     vision_initialization_context: dict[str, Any] | None = None
     captured_local_workspace: dict[str, Any] | None = None
+    workspace_guard_stall: dict[str, Any] | None = None
 
     @property
     def inbox_priority_due(self) -> bool:
@@ -262,6 +263,7 @@ def _prepare_quota_replan_context(
     receipt_bound_replan_review: Mapping[str, Any] | None,
     replan_explore_reader: Callable[[str, str | None], Mapping[str, Any] | None] | None,
     preferred_todo_id: str | None,
+    goal_ref: Mapping[str, object] | None,
 ) -> tuple[dict[str, Any], dict[str, Any] | None]:
     """Project the current frontier and contextualize its receipt-bound review."""
     # Once the settlement owner verifies writeback, an old review's sources
@@ -293,7 +295,7 @@ def _prepare_quota_replan_context(
         receipt_bound_replan_review=(
             receipt_bound_replan_review if reconstruct_review and receipt_bound_replan_guard_scoped else None
         ),
-        preferred_todo_id=preferred_todo_id,
+        preferred_todo_id=preferred_todo_id, goal_ref=goal_ref,
     )
     replan_obligation = (
         None
@@ -767,6 +769,7 @@ def _prepare_quota_should_run_item(
     receipt_bound_guard_turn_instance_id: str | None = None,
     receipt_bound_replan_review: Mapping[str, Any] | None = None,
     reuse_fresh_canonical_snapshot: bool = False,
+    goal_ref: Mapping[str, object] | None = None,
 ) -> _QuotaDecisionPreparation:
     quota = cast(dict[str, Any], item.get("quota")) if isinstance(item.get("quota"), dict) else {}
     state = str(quota.get("state") or "unknown")
@@ -1077,7 +1080,7 @@ def _prepare_quota_should_run_item(
         receipt_bound_guard_turn_instance_id=receipt_bound_guard_turn_instance_id,
         receipt_bound_replan_review=receipt_bound_replan_review,
         replan_explore_reader=replan_explore_reader,
-        preferred_todo_id=receipt_bound_todo_id,
+        preferred_todo_id=receipt_bound_todo_id, goal_ref=goal_ref,
     )
     initial_choice = (
         requested_action_todo_id or retained_action_selection_todo_id

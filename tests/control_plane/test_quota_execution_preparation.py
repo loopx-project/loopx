@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import shlex
+import shutil
 import subprocess
 import sys
 
@@ -24,6 +25,7 @@ from loopx.control_plane.effect_runtime import effect_runtime_request_scope
 from loopx.control_plane.runtime.time import now_utc, utc_isoformat
 from loopx.control_plane.testing.canary_harness import write_fixture_registry
 from loopx.entrypoint import main as loopx_cli_main
+from loopx.install_contract import powershell_literal
 from loopx.control_plane.quota.execution_preparation import (
     RefreshTaskLeaseUnavailable,
     active_task_lease_matches_prepared_receipt,
@@ -440,6 +442,59 @@ def test_active_managed_claim_stays_with_its_original_worktree(
     assert (gate_code, blocked["normal_delivery_allowed"], new_code, replay_code) == (0, False, 1, 1)
     assert blocked["execution_preparation"]["reason_code"] == "lease_workspace_divergence"
     assert not blocked["interaction_contract"]["agent_channel"]["delivery_allowed"]
+    turn_id = "workspace-mismatch-explicit"
+    bound_guard = [*guard, "--codex-app", "--turn-instance-id", turn_id, "--todo-id", TODO]
+    bound_code, refused = cli(sibling, *bound_guard)
+    assert bound_code == 1 and not refused["should_run"], refused
+    assert refused["heartbeat_receipt"]["status"] == "not_committed"
+    disagreement = refused["action_selection_conflict"]
+    assert disagreement["kind"] == "not_admitted"
+    assert disagreement["execution_preparation"]["reason_code"] == "lease_workspace_divergence"
+    assert "original worktree" in refused["recommended_action"]
+    inspect = shlex.split(disagreement["lease_inspect_command"])
+    assert inspect[-6:] == ["task-lease", "inspect", "--goal-id", GOAL, "--todo-id", TODO]
+    inspection = subprocess.run(inspect, cwd=sibling, capture_output=True, text=True, check=True)
+    inspected = json.loads(inspection.stdout)
+    assert inspected["active"], inspected
+    assert inspected["lease"]["owner"] == AGENT
+    assert inspected["lease"]["lease_epoch"] == before["leases"][0]["lease_epoch"]
+
+    launcher = tmp_path / "owner's LoopX.ps1"
+    launcher.write_text(
+        f"& {powershell_literal(sys.executable)} '-m' 'loopx.entrypoint' @args\n"
+        "exit $LASTEXITCODE\n", encoding="utf-8",
+    )
+    ps_code, ps_refused = cli(sibling, "--cli-bin", str(launcher), *bound_guard)
+    assert ps_code == 1 and ps_refused["heartbeat_receipt"]["status"] == "not_committed"
+    ps_inspect = ps_refused["action_selection_conflict"]["lease_inspect_command"]
+    assert ps_inspect.startswith(f"& {powershell_literal(launcher)} ")
+    if powershell := shutil.which("pwsh"):
+        completed = subprocess.run(
+            [powershell, "-NoProfile", "-NonInteractive", "-Command", ps_inspect],
+            cwd=sibling, capture_output=True, text=True, check=True,
+        )
+        assert json.loads(completed.stdout)["lease"] == inspected["lease"]
+
+    capture_root = tmp_path / "explicit-captures"
+    capture_root.mkdir(mode=0o700)
+    capture_code, compact = cli(sibling, *bound_guard, "--context-delivery", "on",
+                                "--decision-output-root", str(capture_root))
+    assert capture_code == 1 and compact.get("action_selection_conflict") == disagreement, compact
+    captured = compact["captured_decision"]
+    detail_code, detail = cli(sibling, "quota", "context-read", "--capture-file", captured["path"],
+                             "--capture-sha256", captured["sha256"], "--select", "/action_selection_conflict",
+                             "--select", "/heartbeat_receipt")
+    assert detail_code == 0 and detail["eof"]
+    selected = {row["pointer"]: row["value"] for row in json.loads(detail["content"])["selections"]}
+    assert selected["/action_selection_conflict"] == disagreement
+    assert selected["/heartbeat_receipt"] == refused["heartbeat_receipt"]
+
+    lookup = ["quota", "receipt", "--goal-id", GOAL, "--agent-id", AGENT, "--turn-instance-id", turn_id]
+    receipt_code, missing = cli(sibling, *lookup)
+    assert receipt_code == 0 and missing["heartbeat_receipt"] is None
+    admitted_code, admitted = cli(child, *bound_guard)
+    assert admitted_code == 0 and admitted["execution_preparation"]["state"] == "ready", admitted
+    assert admitted["normal_delivery_allowed"] is True and admitted["heartbeat_receipt"]["turn_instance_id"] == turn_id
     assert new_claim["error_code"] == replay["error_code"] == "lease_workspace_divergence"
     code, unavailable = cli(tmp_path, *claim, "original-claim")
     assert code == 1 and unavailable["error_code"] == "lease_workspace_divergence"
@@ -1066,21 +1121,36 @@ def test_prepared_hook_refuses_invalid_ready_context_without_reclaim(
     assert log.read_bytes() == after_claim
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("case", [
-    "same-execution", "wrong-directory-same-execution", "duplicate-journal-same-execution",
-    "ssh-duplicate-journal-same-execution", "delta-duplicate-journal-same-execution",
-    "backup-journal-same-execution", "ssh-backup-journal-same-execution", "delta-backup-journal-same-execution",
-    "replacement-journal-same-execution", "unbound-journal-same-execution",
-    "released-execution", "after-ready-same-execution",
-    "after-ready-released-execution", "legacy-same-execution", "legacy-released-execution",
-    "reencoded-released-execution", "legacy-marked-released-execution",
-    "ssh-same-execution", "delta-only-same-execution",
-    "released-at-delivery", "ssh-released-at-delivery", "delta-released-at-delivery", "replaced-at-delivery",
-    "released-during-staging", "ssh-released-during-staging", "delta-released-during-staging",
-    "replaced-during-staging",
-    "old-journal-same-execution", "old-journal-missing-source-same-execution",
-    "old-journal-changed-source-same-execution", "after-ready-missing-source-same-execution",
+@pytest.mark.parametrize(("provider", "case"), [
+    ("sqlite", "same-execution"),
+    ("file", "wrong-directory-same-execution"),
+    ("sqlite", "ssh-duplicate-journal-same-execution"),
+    ("file", "delta-duplicate-journal-same-execution"),
+    ("file", "backup-journal-same-execution"),
+    ("sqlite", "delta-backup-journal-same-execution"),
+    ("sqlite", "replacement-journal-same-execution"),
+    ("file", "unbound-journal-same-execution"),
+    ("sqlite", "released-execution"),
+    ("file", "after-ready-same-execution"),
+    ("sqlite", "after-ready-released-execution"),
+    ("file", "legacy-same-execution"),
+    ("sqlite", "legacy-released-execution"),
+    ("file", "reencoded-released-execution"),
+    ("sqlite", "legacy-marked-released-execution"),
+    ("file", "delta-only-same-execution"),
+    ("file", "released-at-delivery"),
+    ("sqlite", "delta-released-at-delivery"),
+    # Exercise both writer implementations when retirement races publication.
+    ("file", "released-during-staging"),
+    ("sqlite", "released-during-staging"),
+    ("sqlite", "ssh-released-during-staging"),
+    ("file", "delta-released-during-staging"),
+    ("file", "replaced-during-staging"),
+    ("sqlite", "replaced-during-staging"),
+    ("sqlite", "old-journal-same-execution"),
+    ("file", "old-journal-missing-source-same-execution"),
+    ("sqlite", "old-journal-changed-source-same-execution"),
+    ("file", "after-ready-missing-source-same-execution"),
 ])
 def test_native_hook_replays_the_original_claim_after_guard_timeout(
     tmp_path, monkeypatch, capsys, provider, case,

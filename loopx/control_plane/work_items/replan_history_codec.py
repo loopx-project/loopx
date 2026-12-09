@@ -207,6 +207,8 @@ def _todo_facts(value: Any, *, include_resume: bool, frontier: bool = False) -> 
             "no_change_count": count,
             "due_at": _timestamp(item.get("next_due_at")),
             "expires_at": _timestamp(item.get("expires_at")),
+            **({"last_checked_at": item["last_checked_at"]}
+                if frontier and _timestamp(item.get("last_checked_at")) is not None else {}),
         })
     raw_advancements = value.get("executable_backlog_items")
     if not isinstance(raw_advancements, list):

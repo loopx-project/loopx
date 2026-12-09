@@ -46,6 +46,26 @@ def _action_kind(item: dict[str, object]) -> str | None:
     )["review_action_kind"]
 
 
+def test_merge_candidate_evidence_uses_the_pull_requests_repository() -> None:
+    item = _concluded_item(conclusion={"valid": False})
+    item.update({
+        "repository": "owner/secondary",
+        "merge_comparison": {
+            "base_oid": "a" * 40,
+            "head_oid": item["head_oid"],
+            "merge_oid": "b" * 40,
+        },
+    })
+    execution = materialize_review_execution(
+        item, fresh_audit_exact_heads=set(), repository="owner/primary",
+    )
+
+    commands = execution["evidence_commands"]
+    assert "gh pr diff 1 --repo owner/secondary --patch" in commands
+    [candidate_fetch] = [command for command in commands if "refs/pull/1/merge" in command]
+    assert "https://github.com/owner/secondary.git refs/pull/1/merge" in candidate_fetch
+
+
 @pytest.mark.parametrize("state,draft,reason", [
     ("OPEN", True, "Draft"),
     ("CLOSED", False, "closed"),
@@ -767,6 +787,41 @@ def test_model_queue_reviews_another_familys_current_head(author_only):
     assert all("statusCheckRollup" not in command for command in after["evidence_commands"])
 
 
+@pytest.mark.parametrize("author_only", [True, False])
+@pytest.mark.parametrize("declaration", [
+    "",
+    "Reviewer: model_agent · antigravity (automation)\n\n",
+    "Reviewer: model_agent · GPT-6 · Anthropic · runtime_reported · max\n\n",
+])
+def test_model_queue_does_not_treat_unknown_approval_as_matching(author_only, declaration):
+    login = "shared-review-account" if author_only else "independent"
+    state = "COMMENTED" if author_only else "APPROVED"
+    review = _github_model_review(10, login=login, family="unknown", state=state)
+    review["body"] = declaration + str(review["body"]).split("\n\n", 1)[1]
+    pr = _github_model_pr([review])
+
+    ordinary = _model_queue_row(pr, family=None)
+    gpt = _model_queue_row(pr)
+    assert ordinary["review_action_kind"] == "qualify_pull_request_merge_readiness"
+    assert gpt["review_action_kind"] == "rereview_pull_request_exact_head"
+    assert gpt["review_plan"] and gpt["evidence_commands"]
+    assert gpt["review_conclusion"] == ordinary["review_conclusion"]
+    assert gpt.get("independent_review") == ordinary.get("independent_review")
+
+
+def test_matching_model_request_changes_does_not_count_as_approval():
+    gpt_dissent = _github_model_review(
+        10, login="independent", family="gpt-6.2-sol", state="CHANGES_REQUESTED",
+        source="runtime_reported",
+    )
+    pr = _github_model_pr([gpt_dissent], reviewDecision="CHANGES_REQUESTED")
+    ordinary = _model_queue_row(pr, family=None)
+    gpt = _model_queue_row(pr)
+    assert gpt["review_action_kind"] == "rereview_pull_request_exact_head"
+    assert gpt["review_conclusion"] == ordinary["review_conclusion"]
+    assert gpt["review_conclusion"]["verdict"] == "REQUEST_CHANGES"
+
+
 @pytest.mark.parametrize("shared_login", [True, False])
 @pytest.mark.parametrize(
     "declaration",
@@ -1021,11 +1076,9 @@ def test_cross_family_coverage_preserves_dissent_and_lifecycle_boundaries():
     assert row["review_conclusion"] == _model_queue_row(pr, family=None)["review_conclusion"]
     assert row["review_conclusion"]["verdict"] == "REQUEST_CHANGES"
     assert row["review_action_kind"] == "rereview_pull_request_exact_head"
-    for changes in ({"isDraft": True}, {"state": "MERGED"}, {"state": "CLOSED"}, {"reviews_complete": False}):
+    for changes in ({"isDraft": True}, {"state": "MERGED"}, {"state": "CLOSED"}):
         updated = pr | changes
         assert _model_queue_row(updated) == _model_queue_row(updated, family=None)
-    unknown = _github_model_pr([_github_model_review(10, login="peer", family="unknown")])
-    assert _model_queue_row(unknown) == _model_queue_row(unknown, family=None)
 
 
 def test_model_queue_reads_complete_history_for_author_only_review_events():

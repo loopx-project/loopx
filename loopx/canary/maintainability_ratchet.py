@@ -572,22 +572,30 @@ def module_metrics(path: Path) -> dict[str, int]:
     any_count = 0
     dict_any_count = 0
     for node in ast.walk(tree):
-        if isinstance(node, ast.Name) and node.id == "Any":
+        if (
+            (isinstance(node, ast.Name) and node.id == "Any")
+            or (isinstance(node, ast.Attribute) and node.attr == "Any")
+        ):
             any_count += 1
         if (
             isinstance(node, ast.Subscript)
-            and isinstance(node.value, ast.Name)
-            and node.value.id == "dict"
+            and (
+                (isinstance(node.value, ast.Name) and node.value.id in {"dict", "Dict"})
+                or (isinstance(node.value, ast.Attribute) and node.value.attr == "Dict")
+            )
             and isinstance(node.slice, ast.Tuple)
             and len(node.slice.elts) == 2
         ):
             key, value = node.slice.elts
-            if (
-                isinstance(key, ast.Constant)
-                and key.value == "str"
-                and isinstance(value, ast.Name)
-                and value.id == "Any"
-            ):
+            is_str_key = (
+                (isinstance(key, ast.Name) and key.id == "str")
+                or (isinstance(key, ast.Constant) and key.value == "str")
+            )
+            is_any_value = (
+                (isinstance(value, ast.Name) and value.id == "Any")
+                or (isinstance(value, ast.Attribute) and value.attr == "Any")
+            )
+            if is_str_key and is_any_value:
                 dict_any_count += 1
     return {
         "lines": lines,

@@ -475,6 +475,15 @@ loopx-canary heartbeat-prompt \
 
 ### Opt-in native context delivery
 
+For trusted-owner Antigravity Steward, ordinary bound conversations can start
+without prefetching Goal status, detailed Todo lists or remote evidence. The
+prompt identifies deferred coverage and uses the host's permitted shell for
+reads the current request needs. Explicit LoopX work and collaboration still
+read Goal status before running. Set `context_delivery.antigravity_mode` to
+`off` or set `LOOPX_CONTEXT_DELIVERY=off` to restore eager prefetch.
+Restricted, read-only review and observation-only paths retain their existing
+coverage rules.
+
 `--context-delivery {off,on}` defaults to `on` for supported native Codex
 App/SSH and benchmark heartbeat entries. Save the machine setting as off or
 pass `--context-delivery off` to disable. Other hosts and ordinary CLI keep
