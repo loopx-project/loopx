@@ -363,9 +363,13 @@ def _event_from_payload(
             }
     reply_context_verified = payload.get("reply_context_verified") is True
     event["reply_context_verified"] = reply_context_verified
+    has_reply_target = bool(
+        "parent_id" in event
+        or ("root_id" in event and event["root_id"] != message_id)
+    )
     event["reply_to_bot"] = bool(
         reply_context_verified
-        and "parent_id" in event
+        and has_reply_target
         and payload.get("reply_to_bot") is True
     )
     # Transport only bounded provider text and its source identifiers. The TS
