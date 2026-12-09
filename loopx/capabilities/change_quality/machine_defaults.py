@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from copy import deepcopy
+from ...control_plane.runtime.json_clone import clone_json_mapping
 from typing import Any
 
 from ..machine_configuration.contract import (
@@ -95,7 +95,7 @@ def apply_change_quality_machine_default(
 ) -> dict[str, Any]:
     """Project the live machine policy without overwriting a Goal override."""
 
-    projected = deepcopy(dict(goal))
+    projected = clone_json_mapping(goal)
     raw_control_plane = goal.get("control_plane")
     if isinstance(raw_control_plane, Mapping) and isinstance(
         raw_control_plane.get("change_quality_qualification"), Mapping
