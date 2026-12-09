@@ -590,6 +590,14 @@ def test_c1_work_opening_carries_current_inputs_or_preserves_the_reader(tmp_path
         opening = view["work_opening"]
         interaction = complete["interaction_contract"]
         plan = interaction["cli_channel"]["settlement_plan"]
+        # Follow the model-facing instruction using only the returned navigation.
+        reader = shlex.split(view["recovery"]["command"])
+        selector = view["settlement_plan_pointer"]
+        assert "settlement_plan_pointer" in view["instruction"]
+        rc, page = _run_cli(registry, runtime, *reader[reader.index("quota"):], "--select", selector, cwd=project)
+        assert rc == 0 and page["eof"]
+        selected = json.loads(page["content"])["selections"]
+        assert selected == [{"pointer": selector, "value": plan}]
         writeback = next(step for step in plan["ordered_steps"] if step["kind"] == "durable_writeback")
         assert opening["selected_todo"] == complete["selected_todo"]
         assert opening["settlement_identity"] == plan["identity"]

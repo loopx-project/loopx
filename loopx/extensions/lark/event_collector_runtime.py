@@ -21,6 +21,7 @@ from .event_inbox import (
     MESSAGE_ID_PATTERN,
     _event_attention_kind,
     ingest_lark_event_inbox,
+    local_capture_create_time_tz,
 )
 from .identity_shapes import observed_direct_parent
 from .goal_channel_operation import (
@@ -543,7 +544,8 @@ def enrich_lark_event_reply_context(
     enriched["message_context_status"] = "message_context_verified"
     enriched["reply_to_bot"] = bool(
         current_sender_type == "user"
-        and source_id == parent_id
+        and source_id != message_id
+        and source_id in {parent_id, root_id}
         and parent_sender_type == "app"
         and parent_sender_id == profile_app_id
     )
@@ -727,9 +729,14 @@ def _operation_transport_runner(
 def lark_event_requires_reply_context_lookup(
     event: Mapping[str, Any], *, bot_display_name: str
 ) -> bool:
-    """A parent-bearing mention still needs its provider source context."""
+    """A parent- or thread-root-bearing mention still needs provider source context."""
 
-    if MESSAGE_ID_PATTERN.fullmatch(str(event.get("parent_id") or "")):
+    message_id = str(event.get("message_id") or "").strip()
+    parent_id = str(event.get("parent_id") or "").strip()
+    root_id = str(event.get("root_id") or "").strip()
+    if MESSAGE_ID_PATTERN.fullmatch(parent_id) or (
+        MESSAGE_ID_PATTERN.fullmatch(root_id) and root_id != message_id
+    ):
         return True
 
     provider_fields = {
@@ -1086,6 +1093,7 @@ def run_lark_event_collector(
         message_lines = () if process is None else process.stdout
         assert message_lines is not None
         for line in message_lines:
+            received_at_ms = time.time_ns() // 1_000_000
             try:
                 payload = json.loads(line)
             except json.JSONDecodeError:
@@ -1154,6 +1162,11 @@ def run_lark_event_collector(
             message_id = str(enriched.get("message_id") or "")
             if not MESSAGE_ID_PATTERN.fullmatch(message_id):
                 continue
+            captured_tz = (
+                local_capture_create_time_tz(enriched.get("create_time"))
+                if "create_time_tz" not in enriched
+                else None
+            )
             result = ingest_lark_event_inbox(
                 project=config["project"],
                 config_path=route["event_inbox_config_ref"],
@@ -1161,9 +1174,11 @@ def run_lark_event_collector(
                     {
                         "schema_version": "lark_event_inbox_event_v0",
                         **enriched,
+                        **({"create_time_tz": captured_tz} if captured_tz is not None else {}),
                         "route_key": route["route_key"],
                     }
                 ],
+                live_received_at_ms=received_at_ms,
                 execute=True,
             )
             if int(result.get("accepted_count") or 0) == 0:

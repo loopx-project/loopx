@@ -1738,7 +1738,15 @@ test('revoking grant on deferred idle task, exhausted transient retries, and no_
       returnRoute: route,
     });
     await waitFor(() => h.store.listEvents(looping.threadId!).filter((e) => e.type === 'tool.start').length >= 5);
+    const start = h.turnStartsFor(looping.threadId!).at(-1)!;
+    const listTurnEvents = h.store.listTurnEvents.bind(h.store);
+    const readStarts: Array<number | undefined> = [];
+    h.store.listTurnEvents = (threadId, turnId, startSeq) => {
+      if (threadId === looping.threadId && turnId === start.turnId) readStarts.push(startSeq);
+      return listTurnEvents(threadId, turnId, startSeq);
+    };
     const loopTick = await h.ledger.supervision.tick(h.now());
+    assert.ok(readStarts.includes(start.seq), 'periodic supervision seeks to the latest turn');
     assert.equal(loopTick.noProgressDetected, 1);
     await waitFor(() => h.turnStartsFor(main.id).length === 3);
     await waitFor(() => h.store.getThread(main.id)?.status === 'idle');

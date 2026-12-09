@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import stat
 import subprocess
 import sys
@@ -31,6 +30,7 @@ from ..control_plane.turn_driver.codex_execution_preparation import (
 from ..control_plane.turn_driver.decision_capture import (
     CONTEXT_CAPTURE_NAVIGATION_GUIDANCE,
     CONTEXT_CAPTURE_READ_GUIDANCE,
+    private_capture_uid,
     context_capture_read_command,
     read_context_capture_file as _read_capture,
     read_turn_observation_text,
@@ -274,8 +274,30 @@ def project_saved_context_capture(
         root = root.parent.resolve(strict=True) / root.name
         root.mkdir(mode=0o700, exist_ok=True)
         metadata = root.lstat()
-        if not stat.S_ISDIR(metadata.st_mode) or metadata.st_uid != os.getuid() or metadata.st_mode & 0o077:
+        uid = private_capture_uid()
+        if not stat.S_ISDIR(metadata.st_mode) or metadata.st_uid != uid or metadata.st_mode & 0o077:
             raise ValueError("saved projection needs a private physical capture root owned by this user")
+        if root.name == "context-delivery" or (
+            not getattr(args, "decision_output_root", None)
+            and root.parent.name == "context-delivery"
+        ):
+            try:
+                from .context_delivery_retention import protected_context_delivery_names
+                from .context_delivery_session_retention import maybe_prune_for_capture_location
+
+                prune_base = root if root.name == "context-delivery" else root.parent
+                maybe_prune_for_capture_location(
+                    prune_base,
+                    runtime_root=prune_base.parent,
+                    protected_names=lambda: protected_context_delivery_names(
+                        prune_base,
+                        path,
+                        getattr(args, "reference_file", None),
+                        payload,
+                    ),
+                )
+            except Exception:  # noqa: BLE001 - best-effort pre-allocation pruning is non-blocking.
+                pass
         cache = Path(tempfile.mkdtemp(prefix="context-", dir=root))
         # The Host may have captured this guard before native SessionStart.
         # Carry the now-active transport into its selection presentation, not
@@ -482,6 +504,9 @@ def _handle_context_hook(args: argparse.Namespace, *, activation: dict[str, Any]
                                 progressive_enabled=progressive_enabled,
                             ) or ""
                     else:
+                        from .context_delivery_session_retention import maybe_prune_for_capture_location
+
+                        maybe_prune_for_capture_location(Path(directory))
                         capture = Path(tempfile.mkdtemp(prefix="prepared-", dir=directory)) / "ready"
                         receipt = execute_codex_execution_preparation(
                             request,
@@ -685,6 +710,7 @@ def handle_native_context_command(args: argparse.Namespace, *, print_payload: Ca
                 pass
         return 0 if payload["ok"] else 1
     if args.quota_command == "context-read":
+        from ..cli_runtime import report_json_text
         from ..command_invocation import current_loopx_cli_argv
         from ..control_plane.goals.peer_coordination_digest_source import (
             maybe_commit_captured_peer_coordination_cursor,
@@ -700,7 +726,18 @@ def handle_native_context_command(args: argparse.Namespace, *, print_payload: Ca
         )
         if payload.get("ok") is False:
             payload = fit_failure(payload)
-        print_payload(payload, args.format, lambda value: str(value.get("content", value.get("reason", ""))))
+
+        def markdown(value: dict[str, object]) -> str:
+            if not args.reference_file or not value["ok"]:
+                return str(value.get("content", value.get("reason", "")))
+            page = dict(value)
+            advice = page.pop("next_probe_instruction", None)
+            record = report_json_text(page)
+            # Preserve one complete page record for native consumption. The
+            # separate advice is shorter than its budgeted JSON field.
+            return record + "\n\n" + advice if isinstance(advice, str) else record
+
+        print_payload(payload, args.format, markdown)
         sys.stdout.flush()
         if payload.get("ok") is True:
             try:

@@ -389,6 +389,8 @@ readiness payload, skills, AGENTS policy, and smoke independently describe
 admin bypass as unable to override `ready=false`. Treat readiness as a truthful
 diagnostic and two separate decisions: whether the normal merge path is ready,
 and whether an authorized bypass may cover a readiness or GitHub policy hold.
+When a maintainer requests `自合并` on a named PR, carry that route into the
+existing merge skill.
 Keep exact-head review, required validation, changed-head detection, merge
 conflicts, review-thread/finding resolution, and merge authority as separate
 non-bypass prerequisites. Repair the payload field plus every instruction and

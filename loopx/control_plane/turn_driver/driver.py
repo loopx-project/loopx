@@ -187,6 +187,8 @@ def _turn_lineage(
     if settlement_identity is not None:
         if settlement_identity.request_subject is not None:
             lineage["request_binding_id"] = settlement_identity.binding_id
+        elif settlement_identity.work_lane_obligation_id is not None:
+            lineage["work_lane_obligation_id"] = settlement_identity.work_lane_obligation_id
         elif settlement_identity.replan_obligation_id is not None:
             lineage["replan_obligation_id"] = settlement_identity.replan_obligation_id
     return lineage
@@ -427,6 +429,58 @@ def is_signed_todoless_autonomous_replan_contract(
     return decision.get("effective_action") == EffectiveAction.AUTONOMOUS_REPLAN_REQUIRED.value
 
 
+_SCOPED_WORK_LANE_EFFECTIVE_ACTIONS = frozenset({
+    EffectiveAction.LARK_INBOX_REPLY_DUE.value,
+    EffectiveAction.OPERATOR_INBOX_MATERIAL_REVIEW_DUE.value,
+})
+
+
+def is_signed_todoless_work_lane_contract(
+    decision: Mapping[str, Any],
+    *,
+    expected_turn_instance_id: str | None = None,
+    expected_work_lane_obligation_id: str | None = None,
+) -> bool:
+    """Verify via the signed contract that this Turn is a Todo-less blocking work lane."""
+    if not isinstance(decision, Mapping):
+        return False
+    if decision.get("schema_version") != "loopx_turn_envelope_v1" and "contract_binding" not in decision:
+        return False
+    if decision.get("effective_action") not in _SCOPED_WORK_LANE_EFFECTIVE_ACTIONS:
+        return False
+    try:
+        projection = _turn_envelope_result(
+            "planning_facts",
+            payload=decision,
+            **({"turn_instance_id": expected_turn_instance_id} if expected_turn_instance_id is not None else {}),
+        )
+    except (ValueError, RuntimeError):
+        return False
+    if projection.get("route") != LoopXTurnRoute.READY_FOR_HOST.value:
+        return False
+    if projection.get("todo_id") or projection.get("scoped_identity_error"):
+        return False
+    selected = _mapping(_mapping(projection.get("action_signature")).get("action")).get("selected_todo")
+    if isinstance(selected, Mapping) and selected.get("todo_id"):
+        return False
+    raw_identity = projection.get("scoped_settlement_identity")
+    if not isinstance(raw_identity, Mapping):
+        return False
+    if (
+        raw_identity.get("binding_kind") != "work_lane"
+        or raw_identity.get("todo_id")
+        or not isinstance(raw_identity.get("work_lane_obligation_id"), str)
+        or not raw_identity.get("work_lane_obligation_id")
+    ):
+        return False
+    if (
+        expected_work_lane_obligation_id is not None
+        and raw_identity.get("work_lane_obligation_id") != expected_work_lane_obligation_id
+    ):
+        return False
+    return True
+
+
 def resolve_turn_session_scope(
     *,
     host: str,
@@ -438,8 +492,16 @@ def resolve_turn_session_scope(
     decision: Mapping[str, Any] | None = None,
     expected_turn_instance_id: str | None = None,
     expected_replan_obligation_id: str | None = None,
+    expected_work_lane_obligation_id: str | None = None,
+    native_in_process_host: bool = False,
 ) -> str:
     """Select conversation session scope shared between planning and launch recheck."""
+    if native_in_process_host and host == "oar":
+        return (
+            requested_session_scope
+            if requested_session_scope is not None
+            else SessionBindingScope.AGENT.value
+        )
     capabilities = get_builtin_host_capabilities(host) if host in SUPPORTED_HOSTS else None
     if capabilities is None or not capabilities.supports("session_identity_binding"):
         return SessionBindingScope.TODO.value
@@ -458,10 +520,17 @@ def resolve_turn_session_scope(
         and not dsh_runner
         and requested_session_scope != SessionBindingScope.TODO.value
         and decision is not None
-        and is_signed_todoless_autonomous_replan_contract(
-            decision,
-            expected_turn_instance_id=expected_turn_instance_id,
-            expected_replan_obligation_id=expected_replan_obligation_id,
+        and (
+            is_signed_todoless_autonomous_replan_contract(
+                decision,
+                expected_turn_instance_id=expected_turn_instance_id,
+                expected_replan_obligation_id=expected_replan_obligation_id,
+            )
+            or is_signed_todoless_work_lane_contract(
+                decision,
+                expected_turn_instance_id=expected_turn_instance_id,
+                expected_work_lane_obligation_id=expected_work_lane_obligation_id,
+            )
         )
     ):
         return SessionBindingScope.AGENT.value
@@ -483,16 +552,27 @@ def _validate_agent_session_scope(
     if native_thread_resume or session_scope == "todo":
         return
     raw_route = LoopXTurnRoute(projection["route"]) if contract_error is None else LoopXTurnRoute.CONTRACT_ERROR
-    if not (
-        current
-        and raw_route is LoopXTurnRoute.REPLAN_REQUIRED
-        and not selected_todo
-        and identity_error is None
+    valid_todoless_replan = (
+        raw_route is LoopXTurnRoute.REPLAN_REQUIRED
         and settlement_identity is not None
         and settlement_identity.binding_kind == "autonomous_replan"
         and bool(settlement_identity.replan_obligation_id)
-        and not settlement_identity.todo_id
         and envelope.get("effective_action") == EffectiveAction.AUTONOMOUS_REPLAN_REQUIRED.value
+    )
+    valid_todoless_work_lane = (
+        raw_route is LoopXTurnRoute.READY_FOR_HOST
+        and settlement_identity is not None
+        and settlement_identity.binding_kind == "work_lane"
+        and bool(settlement_identity.work_lane_obligation_id)
+        and envelope.get("effective_action") in _SCOPED_WORK_LANE_EFFECTIVE_ACTIONS
+    )
+    if not (
+        current
+        and not selected_todo
+        and identity_error is None
+        and settlement_identity is not None
+        and not settlement_identity.todo_id
+        and (valid_todoless_replan or valid_todoless_work_lane)
     ):
         raise ValueError("agent session scope requires a Codex conversation host")
 
@@ -535,6 +615,7 @@ def build_loopx_turn_plan(
     inspect_plan: bool = False,
     inspect_material: bool = False,
     include_selected_work_basis: bool = False,
+    native_in_process_host: bool = False,
 ) -> dict[str, Any]:
     """Plan from one complete source or one recorded v0 envelope."""
 
@@ -548,11 +629,12 @@ def build_loopx_turn_plan(
         )
     capabilities = get_builtin_host_capabilities(host)
     flags = capabilities.supported_capabilities if capabilities is not None else ()
-    native_thread_resume = "managed_thread_resume" in flags
+    native_in_process_oar = native_in_process_host and host == "oar"
+    native_thread_resume = "managed_thread_resume" in flags or native_in_process_oar
     if session_scope is None:
         session_scope = "agent" if native_thread_resume else "todo"
     session_identity_fields(session_scope)
-    if session_scope != "todo" and "session_identity_binding" not in flags:
+    if session_scope != "todo" and "session_identity_binding" not in flags and not native_in_process_oar:
         raise ValueError("agent session scope requires a Codex conversation host")
 
     execution_context = scheduler_execution_context_for_turn(

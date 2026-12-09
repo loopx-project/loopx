@@ -86,7 +86,7 @@ export function contextProjectionRetainFields(source: JsonObject, values: Projec
 }
 
 export function contextProjectionChanges(source: JsonObject, projected: JsonObject,
-    sourceValues?: ProjectionSourceValues, base: JsonObject = source, omitSamePathSources = false): JsonObject {
+    sourceValues?: ProjectionSourceValues, base: JsonObject = source, omitSamePathSources = false): {changes: ProjectionChange[]} {
   const paths = contextObjectPaths(source), changes: ProjectionChange[] = [];
   const visit = (before: unknown, after: unknown, path: ProjectionPath, parent?: object): void => {
     const original = parent && sourceValues?.get(parent)?.get(String(path.at(-1)));
@@ -137,7 +137,7 @@ export function contextProjectionIdentity(source: JsonObject, projected: JsonObj
   contextSourceIdentity(source, supplied);
   const tokens = supplied as [ProjectionPath, string][];
   const result: [ProjectionPath, string][] = [];
-  const edits = contextProjectionChanges(source, projected, sourceValues).changes as ProjectionChange[];
+  const edits = contextProjectionChanges(source, projected, sourceValues).changes;
   for (const edit of edits) {
     if (!("from" in edit)) continue;
     for (const [path, token] of tokens) {
@@ -259,13 +259,22 @@ export function referenceQuotaSummaryLanes(payload: JsonObject,
 // on visible items; they do not make a known diagnostic list a future schema.
 const ITEM_FIELDS = new Set<string>([...TODO_CANONICAL_READ_RECORD_FIELDS, "index", "content_revision"]);
 
+export const TODO_CONTEXT_REFERENCE_INSTRUCTION =
+  "A Todo row with context_ref is exactly the complete row at that JSON pointer in THIS required view. "
+  + "Use that row for every referenced lane; all constraints, evidence, ownership and order still apply. "
+  + "No detail read or older baseline is needed. Missing target content requires recovery of this same capture before dependent work.";
+
+type TodoContextReference = {path: ProjectionPath; from: ProjectionPath; value: {todo_id: string; context_ref: string}};
+
 /** Exact repeated records remain fully available in this model view. Unlike
  * diagnostic omission, this preserves every lane's membership and ordering,
  * including structured dependencies and handoffs. No relevance is inferred. */
-export function quotaSummaryReferences(payload: JsonObject): JsonObject[] {
-  const references: JsonObject[] = [];
+export function quotaSummaryReferences(payload: JsonObject, minimumSavings = 0,
+    identity = contextSourceIdentity(payload)): TodoContextReference[] {
+  const references: TodoContextReference[] = [];
+  let savings = 0;
   const safeNumbers = (value: unknown): boolean => typeof value === "number"
-    ? Number.isSafeInteger(value)
+    ? Number.isSafeInteger(value) && !Object.is(value, -0)
     : value === null || typeof value !== "object" || Object.values(value).every(safeNumbers);
   for (const root of ["agent_todo_summary", "user_todo_summary"]) {
     const summary = jsonObject(payload[root]);
@@ -277,13 +286,16 @@ export function quotaSummaryReferences(payload: JsonObject): JsonObject[] {
         const row = jsonObject(value);
         if (!row || row.schema_version !== "todo_item_v0" || typeof row.todo_id !== "string"
             || !row.todo_id || !Object.keys(row).every(key => ITEM_FIELDS.has(key)) || !safeNumbers(row)) return;
-        const key = JSON.stringify(canonicalAuthorityJson(row)), path = [...lanePath, index];
+        const path = [...lanePath, index], key = identity(row, path);
         const from = seen.get(key);
         if (!from) { seen.set(key, path); return; }
         // Keep the original literal as the target; references never form chains.
         const reference = {todo_id: row.todo_id, context_ref: "/" + from.join("/")};
-        if (Buffer.byteLength(JSON.stringify(reference)) < Buffer.byteLength(JSON.stringify(row)))
+        const saved = Buffer.byteLength(JSON.stringify(row)) - Buffer.byteLength(JSON.stringify(reference));
+        if (saved > 0) {
           references.push({path, from, value: reference});
+          savings += saved;
+        }
       });
     };
     for (const [lane, rows] of Object.entries(summary))
@@ -293,7 +305,7 @@ export function quotaSummaryReferences(payload: JsonObject): JsonObject[] {
       for (const lane of ["other_agent_claimed_items", "blocked_claimed_items"])
         referenceRows(scope[lane], [root, "claim_scope", lane]);
   }
-  return references;
+  return savings > minimumSavings ? references : [];
 }
 
 function knownItem(value: unknown): boolean {

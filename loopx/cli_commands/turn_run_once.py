@@ -116,6 +116,7 @@ def execute_turn_run_once(
     turn_start_hook_dispatch: Mapping[str, Any] | None = None,
     native_host_runner: Callable[..., dict[str, Any]] | None = None,
     native_session_binding_resolver: Callable[[Mapping[str, Any]], dict[str, Any]] | None = None,
+    native_host_usage_readback: Callable[[], Mapping[str, Any] | None] | None = None,
     native_completion_lease_resolver: Callable[[], Mapping[str, Any]] | None = None,
     native_task_validator: Callable[[Mapping[str, Any], Mapping[str, Any]], Mapping[str, Any]] | None = None,
     recorded_execution_context: dict[str, Any] | None = None,
@@ -255,6 +256,8 @@ def execute_turn_run_once(
             replan_obligation_id=(raw_identity.get("replan_obligation_id")
                                   if isinstance(raw_identity, Mapping) else None),
             request_subject=raw_identity.get("request_subject"),
+            work_lane_obligation_id=(raw_identity.get("work_lane_obligation_id")
+                                     if isinstance(raw_identity, Mapping) else None),
         )
         persisted_effect_id = str(raw_identity.get("effect_id") or "")
         if (
@@ -768,12 +771,23 @@ def execute_turn_run_once(
                 execute=True,
                 source=(quota_spend_source_for_execution_context(
                     payload.get("scheduler_execution_context"),
-                ) if settlement_identity.replan_obligation_id or settlement_identity.request_subject is not None else "adapter"),
+                ) if (
+                    settlement_identity.replan_obligation_id
+                    or settlement_identity.request_subject is not None
+                    or settlement_identity.work_lane_obligation_id
+                ) else "adapter"),
                 agent_id=args.agent_id,
                 workspace_path=delivery_workspace_path,
                 replan_obligation_id=settlement_identity.replan_obligation_id,
-                turn_instance_id=(settlement_identity.turn_instance_id
-                                  if settlement_identity.replan_obligation_id or settlement_identity.request_subject is not None else None),
+                turn_instance_id=(
+                    settlement_identity.turn_instance_id
+                    if (
+                        settlement_identity.replan_obligation_id
+                        or settlement_identity.request_subject is not None
+                        or settlement_identity.work_lane_obligation_id
+                    )
+                    else None
+                ),
                 available_capabilities=args.available_capabilities,
                 scheduler_execution_context=(
                     payload.get("scheduler_execution_context")
@@ -885,6 +899,7 @@ def execute_turn_run_once(
                 operator_inbox_urgency_projector=operator_inbox_urgency_projector,
                 turn_start_hook_dispatch=turn_start_hook_dispatch, goal_ref=goal_ref,
                 fresh_dispatch=dispatch_operation is not None,
+                native_in_process_host=bool(args.host == "oar" and native_host_runner is not None),
             )
             if dispatch_operation is not None:
                 current = launch["current"]
@@ -909,7 +924,11 @@ def execute_turn_run_once(
                 semantic_replan_capability_guard=capability_guard,
                 quota_spend_source=(
                     quota_spend_source_for_execution_context(payload.get("scheduler_execution_context"))
-                    if settlement_identity.replan_obligation_id or settlement_identity.request_subject is not None
+                    if (
+                        settlement_identity.replan_obligation_id
+                        or settlement_identity.request_subject is not None
+                        or settlement_identity.work_lane_obligation_id
+                    )
                     else None
                 ),
                 goal_ref=goal_ref,
@@ -949,7 +968,7 @@ def execute_turn_run_once(
             host_argv=raw_argv,
             host_adapter_request_schema=getattr(args, "host_adapter_request_schema", None),
             host_runner=wiring.host_runner,
-            host_usage_readback=wiring.read_host_usage if wiring.observe_codex_usage else None,
+            host_usage_readback=wiring.read_host_usage if wiring.observe_codex_usage else native_host_usage_readback,
             session_binding_resolver=wiring.session_binding_resolver,
             project=project,
             runtime_root=runtime_root,
