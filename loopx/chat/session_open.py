@@ -306,6 +306,18 @@ def _supports_live_model_id(adapter: object) -> bool:
     )
 
 
+def _has_unconfirmed_oar_abort_turn(
+    current: ChatRuntimeAdapter | None,
+    active: Mapping[str, Any] | None,
+) -> bool:
+    return (
+        current is not None
+        and active is not None
+        and active.get("status") == "interrupting"
+        and active.get("error_code") == "oar_abort_unconfirmed"
+    )
+
+
 class ChatSessionLifecycleMixin:
     """Session opening and runtime adapter lifecycle for ChatRuntimeController."""
 
@@ -985,12 +997,7 @@ class ChatSessionLifecycleMixin:
         with self.lock:
             current = self.adapters.get(session_id)
             manager_profile_changed = NativeHistoryRestoration.manager_profile_changed(session, manager_runtime)
-            if (
-                current is not None
-                and active is not None
-                and active.get("status") == "interrupting"
-                and active.get("error_code") == "oar_abort_unconfirmed"
-            ):
+            if _has_unconfirmed_oar_abort_turn(current, active):
                 reusable = current
             elif (
                 current is not None
@@ -1333,7 +1340,11 @@ class ChatSessionLifecycleMixin:
                 current = self.adapters.get(session_id)
                 adapter_healthy = current is not None and current.healthcheck()
                 active = self.store.load_turn(session_id, session["active_turn_id"]) if session.get("active_turn_id") else None
-                preserve_active = adapter_healthy or self._has_live_turn_worker(session, active)
+                preserve_active = (
+                    adapter_healthy
+                    or _has_unconfirmed_oar_abort_turn(current, active)
+                    or self._has_live_turn_worker(session, active)
+                )
             with goal_commit():
                 session, active_turn_preserved = self.store.prepare_managed_session_resume(
                     session_id, preserve_active_turn=preserve_active)

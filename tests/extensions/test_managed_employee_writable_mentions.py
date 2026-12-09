@@ -555,11 +555,62 @@ def test_chat_controller_recovers_unconfirmed_idle_abort_via_interrupt_turn_on_r
         assert controller.adapters.get(session_id) is adapter
         assert client.session_telemetry(oar_key, status_only=True)["status"]["kind"] == "running"
 
+        # Explicit Resume while close_session fails (and while close_session would succeed)
+        # must BOTH preserve the unconfirmed active turn, original adapter, and stop handle.
+        real_close_session = client.close_session
+        close_calls: list[str] = []
+
+        def fail_close_session(
+            session_key: str, *, existing_host_only: bool = False, timeout: float | None = None
+        ) -> dict[str, object]:
+            close_calls.append(session_key)
+            raise TimeoutError("simulated close_session transport timeout during resume")
+
+        monkeypatch.setattr(client, "close_session", fail_close_session)
+        resumed_close_down = controller.resume_session(
+            session_id=session_id,
+            work_dir=tmp_path,
+            objective="Test controller recovery",
+        )
+        assert resumed_close_down["active_turn_id"] == turn1_id
+        assert close_calls == []
+        assert controller.adapters.get(session_id) is adapter
+        assert (store.load_turn(session_id, turn1_id) or {}).get("status") == "interrupting"
+        assert (store.load_turn(session_id, turn1_id) or {}).get("error_code") == "oar_abort_unconfirmed"
+        assert client.session_telemetry(oar_key, status_only=True)["status"]["kind"] == "running"
+
+        def track_real_close_session(
+            session_key: str, *, existing_host_only: bool = False, timeout: float | None = None
+        ) -> dict[str, object]:
+            close_calls.append(session_key)
+            return real_close_session(session_key, existing_host_only=existing_host_only, timeout=timeout)
+
+        monkeypatch.setattr(client, "close_session", track_real_close_session)
+        resumed_close_up = controller.resume_session(
+            session_id=session_id,
+            work_dir=tmp_path,
+            objective="Test controller recovery",
+        )
+        assert resumed_close_up["active_turn_id"] == turn1_id
+        assert close_calls == []
+        assert controller.adapters.get(session_id) is adapter
+        assert (store.load_turn(session_id, turn1_id) or {}).get("status") == "interrupting"
+        assert (store.load_turn(session_id, turn1_id) or {}).get("error_code") == "oar_abort_unconfirmed"
+        assert client.session_telemetry(oar_key, status_only=True)["status"]["kind"] == "running"
+
         stopped = controller.interrupt_turn(session_id=session_id, turn_id=turn1_id)
         assert stopped["status"] == "interrupted"
         assert client.session_telemetry(oar_key, status_only=True)["status"]["kind"] == "idle"
         assert (store.load_session(session_id) or {}).get("active_turn_id") is None
         assert adapter.healthcheck() is True
+
+        resumed_after_stop = controller.resume_session(
+            session_id=session_id,
+            work_dir=tmp_path,
+            objective="Test controller recovery",
+        )
+        assert resumed_after_stop["active_turn_id"] is None
+        assert resumed_after_stop["status"] == "ready"
 
         turn2, _ = controller.submit_turn(
             session_id=session_id,

@@ -56,24 +56,12 @@ _LOGGER = logging.getLogger(__name__)
 
 OAR_HOST_INFO_SCHEMA = "loopx_oar_session_host_info_v0"
 OAR_TERMINAL_SESSION_REJECTIONS = frozenset({
-    "runtime_exited",
-    "session_released",
-    "session_not_found",
-    "oar_session_not_found",
-    "oar_session_unavailable",
-    "oar_session_archived",
-    "transport_lost",
-    "disposed",
-    "exited",
+    "runtime_exited", "session_released", "session_not_found", "oar_session_not_found",
+    "oar_session_unavailable", "oar_session_archived", "transport_lost", "disposed", "exited",
 })
 OAR_ENDED_SESSION_STATUS_CODES = frozenset({
-    "oar_session_not_found",
-    "session_not_found",
-    "session_released",
-    "oar_session_archived",
-    "runtime_exited",
-    "disposed",
-    "exited",
+    "oar_session_not_found", "session_not_found", "session_released",
+    "oar_session_archived", "runtime_exited", "disposed", "exited",
 })
 OAR_EXECUTION_ENGINE_ENV = "LOOPX_EXECUTION_ENGINE"
 OAR_LEGACY_ENGINE_REMOVED_CODE = "oar_legacy_engine_removed"
@@ -83,13 +71,8 @@ OAR_PROMPT_SOCKET_GRACE_SECONDS = 15.0
 _MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 _MAX_STARTUP_STDERR_BYTES = 8 * 1024
 _PRIVATE_HOST_ENV_KEYS = frozenset({
-    "LOOPX_OAR_HOST_TOKEN",
-    "LOOPX_WORKBENCH_HUB_TOKEN",
-    "LOOPX_WORKBENCH_TOKEN",
-    "LOOCHAT_HUB_TOKEN",
-    "CALLI_HUB_TOKEN",
-    "LOOCHAT_TOKEN",
-    "CALLI_TOKEN",
+    "LOOPX_OAR_HOST_TOKEN", "LOOPX_WORKBENCH_HUB_TOKEN", "LOOPX_WORKBENCH_TOKEN",
+    "LOOCHAT_HUB_TOKEN", "CALLI_HUB_TOKEN", "LOOCHAT_TOKEN", "CALLI_TOKEN",
 })
 _PRIVATE_HOST_ENV_PREFIXES = (
     "LOOPX_WORKBENCH_OAR_CORE_",
@@ -104,12 +87,7 @@ class OarHostError(RuntimeError):
     """Typed error returned by the LoopX OAR Session Host."""
 
     def __init__(
-        self,
-        code: str,
-        message: str,
-        *,
-        failure_kind: str | None = None,
-        recovery_kind: str | None = None,
+        self, code: str, message: str, *, failure_kind: str | None = None, recovery_kind: str | None = None,
     ) -> None:
         super().__init__(message)
         self.code = code
@@ -518,25 +496,14 @@ def _read_locator(info_path: Path, expected_fingerprint: str) -> OarHostEndpoint
     if (
         raw.get("schema_version") != OAR_HOST_INFO_SCHEMA
         or raw.get("fingerprint") != expected_fingerprint
-        or not isinstance(host, str)
-        or host not in {"127.0.0.1", "localhost", "::1"}
-        or isinstance(port, bool)
-        or not isinstance(port, int)
-        or not (1 <= port <= 65535)
-        or not isinstance(token, str)
-        or not token.strip()
-        or isinstance(pid, bool)
-        or not isinstance(pid, int)
-        or pid <= 0
+        or not isinstance(host, str) or host not in {"127.0.0.1", "localhost", "::1"}
+        or isinstance(port, bool) or not isinstance(port, int) or not (1 <= port <= 65535)
+        or not isinstance(token, str) or not token.strip()
+        or isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0
     ):
         return None
     return OarHostEndpoint(
-        host=host,
-        port=port,
-        auth_nonce=token,
-        pid=pid,
-        fingerprint=expected_fingerprint,
-        info_path=info_path,
+        host=host, port=port, auth_nonce=token, pid=pid, fingerprint=expected_fingerprint, info_path=info_path,
     )
 
 
@@ -920,16 +887,9 @@ class OarSessionClient:
             )
 
             cmd = [
-                probe.executable,
-                "--no-warnings",
-                "--experimental-sqlite",
-                "--experimental-strip-types",
-                *node_typescript_flags(),
-                str(_server_entrypoint()),
-                "--info",
-                str(info_path),
-                "--fingerprint",
-                fingerprint,
+                probe.executable, "--no-warnings", "--experimental-sqlite", "--experimental-strip-types",
+                *node_typescript_flags(), str(_server_entrypoint()),
+                "--info", str(info_path), "--fingerprint", fingerprint,
             ]
             if sys.platform == "win32":
                 cmd.extend(["--python", sys.executable])
@@ -938,14 +898,9 @@ class OarSessionClient:
             # when the client closes its handle.
             with tempfile.TemporaryFile() as startup_stderr:
                 proc = subprocess.Popen(
-                    cmd,
-                    cwd=tempfile.gettempdir(),
-                    env=env,
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.DEVNULL,
-                    stderr=startup_stderr,
-                    close_fds=True,
-                    **self._containment.popen_kwargs(),
+                    cmd, cwd=tempfile.gettempdir(), env=env,
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=startup_stderr,
+                    close_fds=True, **self._containment.popen_kwargs(),
                 )
                 try:
                     self._containment.attach(proc)
@@ -1464,47 +1419,20 @@ class OarSessionClient:
         raise unconfirmed
 
     def run_guarded_turn(
-        self,
-        session_key: str,
-        prompt_params: dict[str, object] | Callable[[], dict[str, object]],
-        *,
-        turn_id: str | None = None,
-        deadline: OarTurnDeadline | None = None,
-        on_event: StreamEventCallback | None = None,
-        idle_timeout: float | None = None,
+        self, session_key: str, prompt_params: dict[str, object] | Callable[[], dict[str, object]], *,
+        turn_id: str | None = None, deadline: OarTurnDeadline | None = None,
+        on_event: StreamEventCallback | None = None, idle_timeout: float | None = None,
         launch_guard: Callable[[], AbstractContextManager[object]] | None = None,
-        check_running: Callable[[], None] | None = None,
-        check_interval: float = 0.25,
-        abort_retry_timeout: float = 5.0,
-        abort_rpc_timeout: float = 5.0,
-        socket_grace_seconds: float = OAR_PROMPT_SOCKET_GRACE_SECONDS,
-        watcher_name: str = "loopx-oar-turn-watch",
+        check_running: Callable[[], None] | None = None, check_interval: float = 0.25,
+        abort_retry_timeout: float = 5.0, abort_rpc_timeout: float = 5.0,
+        socket_grace_seconds: float = OAR_PROMPT_SOCKET_GRACE_SECONDS, watcher_name: str = "loopx-oar-turn-watch",
     ) -> dict[str, object]:
-        """Run one streaming OAR turn with fenced pre-allocated ``turn_id`` abort watching.
-
-        Eliminates control-vs-prompt TCP races by:
-        - Pre-allocating a turn ID included in both ``oar.prompt_stream`` and
-          ``oar.abort(..., expected_turn_id=turn_id)``.
-        - Retrying ``no_active_turn`` while the prompt stream is still live.
-        - Never silently swallowing ``OSError`` / ``TimeoutError`` from ``abort()``.
-        - Applying a client socket grace margin (default ``+15s``) over server
-          ``timeoutMs`` so structured ``interrupted`` frames arrive before close.
-        """
+        """Run one streaming OAR turn with fenced pre-allocated ``turn_id`` abort watching."""
         return run_guarded_oar_turn(
-            self,
-            session_key,
-            prompt_params,
-            turn_id=turn_id,
-            deadline=deadline,
-            on_event=on_event,
-            idle_timeout=idle_timeout,
-            launch_guard=launch_guard,
-            check_running=check_running,
-            check_interval=check_interval,
-            abort_retry_timeout=abort_retry_timeout,
-            abort_rpc_timeout=abort_rpc_timeout,
-            socket_grace_seconds=socket_grace_seconds,
-            watcher_name=watcher_name,
+            self, session_key, prompt_params, turn_id=turn_id, deadline=deadline, on_event=on_event,
+            idle_timeout=idle_timeout, launch_guard=launch_guard, check_running=check_running,
+            check_interval=check_interval, abort_retry_timeout=abort_retry_timeout,
+            abort_rpc_timeout=abort_rpc_timeout, socket_grace_seconds=socket_grace_seconds, watcher_name=watcher_name,
         )
 
     def health(self) -> dict[str, object]:
@@ -1652,19 +1580,9 @@ class OarSessionClient:
             return self._timed_cleanup("oar.abort", params, timeout)
         return self._call_control("oar.abort", params)
 
-    def answer_question(
-        self,
-        session_key: str,
-        request_id: str,
-        answer: dict[str, object],
-    ) -> dict[str, object]:
+    def answer_question(self, session_key: str, request_id: str, answer: dict[str, object]) -> dict[str, object]:
         return self._call_control(
-            "oar.answer_question",
-            {
-                "session_key": session_key,
-                "request_id": request_id,
-                "answer": answer,
-            },
+            "oar.answer_question", {"session_key": session_key, "request_id": request_id, "answer": answer},
         )
 
     def stop_task(self, session_key: str, task_id: str) -> dict[str, object]:
@@ -1685,23 +1603,14 @@ class OarSessionClient:
                               timeout=timeout, control_channel=True, existing_host_only=status_only)
 
     def read_records(
-        self,
-        session_key: str,
-        *,
-        after_seq: int = -1,
-        limit: int = 500,
-        include_view: bool = False,
-        include_conversation: bool = False,
-        include_tasks: bool = False,
+        self, session_key: str, *, after_seq: int = -1, limit: int = 500,
+        include_view: bool = False, include_conversation: bool = False, include_tasks: bool = False,
     ) -> dict[str, object]:
         return self._call_control(
             "oar.read_records",
             {
-                "session_key": session_key,
-                "after_seq": after_seq,
-                "limit": limit,
-                "include_view": include_view,
-                "include_conversation": include_conversation,
+                "session_key": session_key, "after_seq": after_seq, "limit": limit,
+                "include_view": include_view, "include_conversation": include_conversation,
                 "include_tasks": include_tasks,
             },
         )

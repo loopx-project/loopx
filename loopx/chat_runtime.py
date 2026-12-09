@@ -984,7 +984,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                 validate_goal_chat(session, attachments)
                 if scope["kind"] != "owner_goal":
                     raise ValueError("/goal continuation requires the local owner's Goal conversation.")
-            context: dict[str, Any] = {}
+            context: dict[str, object] = {}
             single_goal_managed_employee_direct = (
                 not native_loopx
                 and session.get("session_mode") == "managed_runtime"
@@ -1377,7 +1377,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
             error=message,
             last_activity_at=now,
         )
-        payload: dict[str, Any] = {
+        payload: dict[str, object] = {
             "phase": "interrupting",
             "error_code": "oar_abort_unconfirmed",
             "label": message,
