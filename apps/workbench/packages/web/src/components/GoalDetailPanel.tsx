@@ -16,6 +16,7 @@ export const GOAL_PANEL_DEFAULT_WIDTH = 448;
 export interface GoalDetailPanelProps {
   token: string | undefined;
   goalId: string;
+  machineAvailable?: boolean;
   title: string;
   goal?: LoopxGoal;
   attention?: LoopxAttention;
@@ -42,6 +43,7 @@ export interface GoalDetailPanelProps {
 export function GoalDetailPanel({
   token,
   goalId,
+  machineAvailable = true,
   title,
   goal,
   attention,
@@ -190,6 +192,7 @@ export function GoalDetailPanel({
                 key={goalId}
                 token={token}
                 goalId={goalId}
+                machineAvailable={machineAvailable}
                 goal={goal}
                 threads={threads}
                 refreshKey={refreshKey + localRevision}
