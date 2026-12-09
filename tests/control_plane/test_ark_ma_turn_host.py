@@ -54,6 +54,7 @@ class _FakeArkMaClient:
         environment_id: str | None = None,
         title: str,
         vault_ids: tuple[str, ...] | list[str] = (),
+        timeout_seconds: float | None = None,
     ) -> dict[str, Any]:
         self.created_sessions.append({
             "agent_id": agent_id,
@@ -474,3 +475,62 @@ def test_public_cli_turn_plan_and_run_once_end_to_end_for_ark_managed_agent(tmp_
         assert row["input_tokens"] == 500
         assert row["output_tokens"] == 80
         assert row["cache_tokens"] == 300
+
+
+def test_public_cli_ark_managed_agent_enforces_explicit_timeout_seconds(tmp_path: Path, monkeypatch):
+    """An Ark Managed Agent Turn exceeding --timeout-seconds must fail closed without validating or spending quota."""
+    if os.name != "posix" or not hasattr(os, "getuid"):
+        pytest.skip("executable fake CLI and private captures require POSIX")
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    fixture = _fixture_module()
+    project, runtime, _workspace, registry = fixture._write_fixture(tmp_path, turn_count=2)
+    state = project / ".codex/goals" / fixture.GOAL_ID / "ACTIVE_GOAL_STATE.md"
+    summary = parse_active_state_todos(state.read_text(encoding="utf-8"), state_path=state, item_limit=None)
+    initialize_canonical_authority(
+        runtime,
+        fixture.GOAL_ID,
+        build_todo_runtime_shadow_projection(
+            goal_id=fixture.GOAL_ID,
+            handoff_mode="soft_claim",
+            todos=summary["agent_todos"]["items"],
+        ),
+        state_path=state,
+        provider="sqlite",
+    )
+
+    slow_cli = tmp_path / "slow-ma-cli"
+    slow_cli.write_text(
+        f"#!{sys.executable}\n"
+        "import json, sys, time\n"
+        "argv = sys.argv[1:]\n"
+        "if 'create' in argv:\n"
+        "    print(json.dumps({'Result': {'Id': 'sesn-cli-timeout-01'}}))\n"
+        "    raise SystemExit(0)\n"
+        "if 'send' in argv:\n"
+        "    time.sleep(2.5)\n"
+        "    print(json.dumps({'type': 'session.thread_status_idle', 'stop_reason': {'type': 'end_turn'}}))\n"
+        "    raise SystemExit(0)\n"
+        "raise SystemExit(2)\n",
+        encoding="utf-8",
+    )
+    slow_cli.chmod(slow_cli.stat().st_mode | stat.S_IXUSR)
+
+    validator_json = json.dumps([sys.executable, "-c", "print('validated ok')"])
+    code, res = fixture._run_cli([
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "turn", "run-once", "--project", str(project),
+        "--goal-id", fixture.GOAL_ID, "--agent-id", fixture.AGENT_ID,
+        "--turn-instance-id", "cli-ma-timeout-1", "--host", "ark-managed-agent",
+        "--iteration-context", "fresh",
+        "--timeout-seconds", "1",
+        "--ark-ma-agent-id", "agent-fixture-01",
+        "--ark-ma-environment-id", "env-fixture-default",
+        "--ark-ma-cli", str(slow_cli),
+        "--validation-command-json", validator_json,
+        "--execute",
+    ])
+    assert code != 0 and res["ok"] is False, res
+    assert res["status"] != "committed", res
+    assert res["effects"]["quota_spent"] is False, res
+    assert res["quota_slot_spend_count"] == 0, res
+    assert (res.get("host_failure") or {}).get("kind") == "executor_timeout", res

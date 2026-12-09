@@ -19,6 +19,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import time
 from typing import Any, Protocol
 import uuid
 
@@ -71,6 +72,7 @@ class ArkMaClient(Protocol):
         environment_id: str | None = None,
         title: str,
         vault_ids: Sequence[str] = (),
+        timeout_seconds: float | None = None,
     ) -> dict[str, Any]: ...
 
     def send_turn_events(
@@ -109,6 +111,7 @@ class ArkMaSubprocessClient:
         environment_id: str | None = None,
         title: str,
         vault_ids: Sequence[str] = (),
+        timeout_seconds: float | None = None,
     ) -> dict[str, Any]:
         argv = [
             *self._base_argv(),
@@ -121,8 +124,14 @@ class ArkMaSubprocessClient:
         for vault_id in vault_ids:
             if vault_id:
                 argv.extend(["--vault-id", vault_id])
+        proc_timeout = timeout_seconds if timeout_seconds is not None else 60.0
+        if proc_timeout <= 0:
+            raise ArkMaClientError(
+                "managed-agent CLI session create exceeded timeout_seconds",
+                failure_kind="executor_timeout",
+            )
         try:
-            proc = subprocess.run(argv, text=True, capture_output=True, timeout=60, check=False)
+            proc = subprocess.run(argv, text=True, capture_output=True, timeout=proc_timeout, check=False)
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise ArkMaClientError(
                 f"managed-agent CLI session create failed: {exc}",
@@ -147,7 +156,13 @@ class ArkMaSubprocessClient:
         session_thread_id: str | None = None,
         timeout_seconds: float | None = None,
     ) -> list[dict[str, Any]]:
-        wait_timeout = max(30, int(timeout_seconds)) if timeout_seconds is not None else 300
+        if timeout_seconds is not None and timeout_seconds <= 0:
+            raise ArkMaClientError(
+                "managed-agent CLI session events send exceeded timeout_seconds",
+                failure_kind="executor_timeout",
+            )
+        wait_timeout = max(1, math.ceil(timeout_seconds)) if timeout_seconds is not None else 300
+        proc_timeout = timeout_seconds if timeout_seconds is not None else float(wait_timeout + 30)
         argv = [
             *self._base_argv(),
             "agent", "session", "events", "send", session_id,
@@ -163,7 +178,7 @@ class ArkMaSubprocessClient:
                 argv,
                 text=True,
                 capture_output=True,
-                timeout=wait_timeout + 30,
+                timeout=proc_timeout,
                 check=False,
             )
         except subprocess.TimeoutExpired as exc:
@@ -435,6 +450,19 @@ def run_ark_ma_turn_host(
     clean_environment_id = environment_id.strip() if isinstance(environment_id, str) and environment_id.strip() else None
     if timeout_seconds is not None and (not math.isfinite(timeout_seconds) or timeout_seconds <= 0):
         raise ValueError("Ark MA Turn execution deadline must be finite and positive")
+    deadline = time.monotonic() + timeout_seconds if timeout_seconds is not None else None
+
+    def remaining_timeout(*, active_session_id: str | None = None) -> float | None:
+        if deadline is None:
+            return None
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise BuiltInHostError(
+                "Ark Managed Agent Turn exceeded --timeout-seconds deadline",
+                failure_kind="executor_timeout",
+                native_session_id=active_session_id,
+            )
+        return remaining
 
     authority = extract_turn_authority(request)
     lineage = turn_host_lineage(request)
@@ -510,14 +538,18 @@ def run_ark_ma_turn_host(
     session_id = resume_id or ""
     if not session_id:
         title = f"loopx-{lineage.get('goal_id')}-{lineage.get('agent_id')}"
+        create_timeout = remaining_timeout()
         try:
             with launch_ctx():
-                created = ma_client.create_session(
-                    agent_id=clean_agent_id,
-                    environment_id=clean_environment_id,
-                    title=title[:120],
-                    vault_ids=normalized_vaults,
-                )
+                create_kwargs: dict[str, Any] = {
+                    "agent_id": clean_agent_id,
+                    "environment_id": clean_environment_id,
+                    "title": title[:120],
+                    "vault_ids": normalized_vaults,
+                }
+                if create_timeout is not None:
+                    create_kwargs["timeout_seconds"] = create_timeout
+                created = ma_client.create_session(**create_kwargs)
         except FirstPartyHostRuntimeRejected:
             raise
         except ArkMaClientError as exc:
@@ -567,11 +599,12 @@ def run_ark_ma_turn_host(
         )
     prompt_text = render_prompt(authority, deliver_model_input=deliver_model_input)
 
+    send_timeout = remaining_timeout(active_session_id=session_id)
     try:
         events = ma_client.send_turn_events(
             session_id=session_id,
             text=prompt_text,
-            timeout_seconds=timeout_seconds,
+            timeout_seconds=send_timeout,
         )
     except FirstPartyHostRuntimeRejected:
         raise
