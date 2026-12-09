@@ -672,6 +672,7 @@ export const en: Messages = {
   'desk.futureDay': (day: string) => `${day}: still ahead`,
   'desk.laterCount': (n: number) => `${n} ${n === 1 ? 'matter' : 'matters'} for later`,
   'desk.findCount': (n: number) => `${n} ${n === 1 ? 'suggestion' : 'suggestions'} to review`,
+  'app.loadFailed': 'Could not load Workbench',
   'app.name': 'LoopX',
   "api.updateBackend": "The backend needs an update. Restart the hub and try again.",
   "personal.searchModels": "Filter models",

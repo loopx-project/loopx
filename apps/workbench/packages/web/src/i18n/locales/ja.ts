@@ -670,6 +670,7 @@ export const ja: Messages = {
   'desk.futureDay': (day: string) => `${day}、これから`,
   'desk.laterCount': (n: number) => `あとで取り組む ${n} 件`,
   'desk.findCount': (n: number) => `${n} 件の提案を確認`,
+  'app.loadFailed': 'ワークベンチを読み込めませんでした',
   'app.name': 'LoopX',
   "api.updateBackend": "バックエンドがこのバージョンに更新されていません。hub を再起動してお試しください。",
   "personal.searchModels": "モデルを絞り込む",

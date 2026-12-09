@@ -57,6 +57,7 @@ try {
     window.addEventListener('pagehide', cancel);
     function detach() {
       delete window.takeLoopxStartupRead;
+      delete window.getLoopxGoalStartup;
       clearTimeout(timer);
       window.removeEventListener('hashchange', cancel);
       window.removeEventListener('pagehide', cancel);
@@ -75,6 +76,10 @@ try {
     var query = new URLSearchParams({ goal_id: goalId, view: 'recent-evidence' });
     prime('/api/loopx/status.json');
     prime('/api/loopx/api/chat/explore-results?' + query);
+    window.getLoopxGoalStartup = function () {
+      if (location.hash !== route || localStorage.getItem('calli.host') || localStorage.getItem('calli.token') !== token) return null;
+      return { goalId: goalId, route: route };
+    };
     window.takeLoopxStartupRead = async function (path, auth, signal) {
       if (auth !== token || location.hash !== route || (signal && signal.aborted)) return null;
       var entry = pending.get(path);
