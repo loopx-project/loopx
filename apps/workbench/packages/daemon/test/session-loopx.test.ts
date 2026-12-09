@@ -51,11 +51,24 @@ mkdirSync(goalRoot);
 let server: Server;
 let core: URL;
 const coreBindings: Array<Record<string, string>> = [];
+const coreManagedUpstreams: Array<Record<string, string>> = [];
+let coreManagedUpstreamComplete = true;
 
 before(async () => {
   server = createServer((req, res) => {
     res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify(req.url === '/api/attached-sessions' ? { ok: true, bindings: coreBindings } : { ok: true }));
+    res.end(
+      JSON.stringify(
+        req.url === '/api/attached-sessions'
+          ? {
+              ok: true,
+              bindings: coreBindings,
+              managed_upstream_sessions: coreManagedUpstreams,
+              managed_upstream_complete: coreManagedUpstreamComplete,
+            }
+          : { ok: true },
+      ),
+    );
   });
   await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
   core = new URL(`http://127.0.0.1:${(server.address() as AddressInfo).port}`);
@@ -103,6 +116,7 @@ function world(fixtures: Fixture[]) {
   } as never);
   const local: LocalSessions = new LocalSessions({
     adapters: adapters as never, workdirs: () => [root], importedSessions: () => new Map([...threads.values()].map((t) => [t.id.replace('thread-', ''), t.agent])),
+    coreManagedSessions: () => service.coreManagedUpstreamIds(),
     instances: () => [{ id: 'codex', hidden: false, store: 'codex:' }],
     enricher: new SessionEnricher(service.lookup()),
     onScanned: () => service.syncSoon(() => local.all()),
@@ -396,4 +410,53 @@ test('an activation at the exact beginning of the tail survives a partial read',
   assert.ok(partial);
   assert.equal(partial.complete, false);
   assert.deepEqual(clues(partial.text), [{ goalId: 'g-tail', kind: 'activation' }]);
+});
+
+test('Core-owned managed_runtime upstream sessions stay out of ordinary local sessions and never auto-import', async () => {
+  coreBindings.length = 0;
+  coreManagedUpstreams.length = 0;
+  coreManagedUpstreams.push(
+    { session_id: 's-managed-plain', core_session_id: 'core-1', goal_id: 'g-core', managed_agent_id: 'codex', adapter_kind: 'oar_runtime' },
+    { session_id: 's-managed-with-clue', core_session_id: 'core-2', goal_id: 'g-text', managed_agent_id: 'codex', adapter_kind: 'codex_app_server' },
+  );
+  try {
+    const { local, service, imports } = world([
+      { id: 's-managed-plain', text: 'Core OAR agy-cli managed turn transcript' },
+      { id: 's-managed-with-clue', text: bootstrap('g-text') },
+      { id: 's-ordinary', text: 'Regular local conversation' },
+    ]);
+    await local.scan();
+
+    // Neither Core-owned upstream session leaks into LocalSessions.page() (`对话`).
+    const pageIds = local.page(50, null).sessions.map((s) => s.sessionId);
+    assert.deepEqual(pageIds, ['s-ordinary']);
+
+    // Neither Core-owned upstream session is tagged with session.loopx or auto-imported by syncSessions().
+    const byId = new Map(local.all().map((s) => [s.sessionId, s]));
+    assert.equal(byId.get('s-managed-plain')?.loopx, undefined);
+    assert.equal(byId.get('s-managed-with-clue')?.loopx, undefined);
+    assert.deepEqual(imports, []);
+    assert.deepEqual([...service.coreManagedUpstreamIds()].sort(), ['s-managed-plain', 's-managed-with-clue']);
+
+    // Transient Core metadata read failure (incomplete empty list) must retain
+    // previously confirmed ownership and never auto-import Core-owned upstreams.
+    coreManagedUpstreams.length = 0;
+    coreManagedUpstreamComplete = false;
+    await local.scan();
+    assert.deepEqual(local.page(50, null).sessions.map((s) => s.sessionId), ['s-ordinary']);
+    assert.deepEqual(imports, []);
+    assert.deepEqual([...service.coreManagedUpstreamIds()].sort(), ['s-managed-plain', 's-managed-with-clue']);
+
+    // Once Core returns a complete snapshot explicitly releasing closed upstreams,
+    // the known set updates cleanly.
+    coreManagedUpstreamComplete = true;
+    coreManagedUpstreams.push(
+      { session_id: 's-managed-plain', core_session_id: 'core-1', goal_id: 'g-core', managed_agent_id: 'codex', adapter_kind: 'oar_runtime' },
+    );
+    await local.scan();
+    assert.deepEqual([...service.coreManagedUpstreamIds()], ['s-managed-plain']);
+  } finally {
+    coreManagedUpstreams.length = 0;
+    coreManagedUpstreamComplete = true;
+  }
 });

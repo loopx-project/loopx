@@ -808,13 +808,20 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
         return sorted(rows, key=_session_recency_key, reverse=True)
 
     def iter_session_metadata(self, *, goal_id: str | None = None, agent_id: str | None = None,
-                              channel_id: str | None = None) -> Iterator[tuple[Path, dict[str, Any]]]:
+                              channel_id: str | None = None,
+                              on_error: Callable[[Path, Exception], None] | None = None) -> Iterator[tuple[Path, dict[str, Any]]]:
         """Read discoverable Session records without reading transcript versions."""
         for path in self.sessions_root.glob("*/session.json"):
             try:
                 payload = _read_json(path)
-            except UnicodeDecodeError:
+            except (UnicodeDecodeError, OSError, ValueError) as exc:
+                if on_error is not None:
+                    on_error(path, exc)
                 # Direct Session reads remain strict. Discovery skips damaged metadata.
+                continue
+            if not payload:
+                if on_error is not None:
+                    on_error(path, ValueError("unreadable or empty session metadata"))
                 continue
             if (payload.get("schema_version") != CHAT_SESSION_SCHEMA_VERSION
                     or (goal_id and payload.get("goal_id") != goal_id)
