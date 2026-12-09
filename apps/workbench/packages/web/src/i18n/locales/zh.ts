@@ -672,6 +672,7 @@ export const zh = {
   'desk.futureDay': (day: string) => `${day}，还没到`,
   'desk.laterCount': (n: number) => `搁着的 ${n} 件`,
   'desk.findCount': (n: number) => `${n} 条待你过目`,
+  'app.loadFailed': '无法加载工作台',
   'app.name': 'LoopX',
   "api.updateBackend": "后台还没更新到这个版本，重启 hub 后再试",
   "personal.searchModels": "筛选模型",

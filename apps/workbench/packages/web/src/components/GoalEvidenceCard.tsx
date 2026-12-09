@@ -157,7 +157,12 @@ function MetricPlot({ series }: { series: MetricSeries }) {
   </>;
 }
 
-export function GoalEvidenceCard({ token, goalId, refreshKey }: { token?: string; goalId: string; refreshKey: number }) {
+export function GoalEvidenceCard({ token, goalId, refreshKey, onReadSettled }: {
+  token?: string;
+  goalId: string;
+  refreshKey: number;
+  onReadSettled?: () => void;
+}) {
   const [page, setPage] = useState<Awaited<ReturnType<typeof fetchRecentGoalEvidence>>>(null);
   const [error, setError] = useState(false);
   const [retry, setRetry] = useState(0);
@@ -168,16 +173,21 @@ export function GoalEvidenceCard({ token, goalId, refreshKey }: { token?: string
     const controller = new AbortController();
     setError(false);
     void fetchRecentGoalEvidence(token, goalId, controller.signal).then(
-      result => { if (!controller.signal.aborted) setPage(result); },
+      result => {
+        if (controller.signal.aborted) return;
+        setPage(result);
+        onReadSettled?.();
+      },
       () => {
         if (!controller.signal.aborted) {
           setPage(null);
           setError(true);
+          onReadSettled?.();
         }
       },
     );
     return () => controller.abort();
-  }, [token, goalId, refreshKey, retry]);
+  }, [token, goalId, refreshKey, retry, onReadSettled]);
 
   if (error) return <section className="goal-evidence-card">
     <span role="status">{t('loopx.goalEvidence.unavailable')}</span>

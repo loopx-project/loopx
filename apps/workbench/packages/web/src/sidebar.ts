@@ -6,6 +6,9 @@ import { goalOf } from './loopx/launch';
 import type { AgentMarkInfo } from './thread-cache';
 import { t } from './i18n';
 
+export const SIDEBAR_HIDDEN_KEY = 'calli.sidebar.hidden';
+export const SIDEBAR_WIDTH_KEY = 'calli.sidebar.width';
+
 /** Desktop sidebar bounds keep the thread list useful without squeezing the conversation away. */
 export const SIDEBAR_MIN_WIDTH = 240;
 export const SIDEBAR_MAX_WIDTH = 520;

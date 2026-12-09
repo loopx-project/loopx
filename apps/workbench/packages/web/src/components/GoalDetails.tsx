@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useRef, useState, type ReactNode } from 'react';
+import { Fragment, useContext, useEffect, useRef, useState, type ReactNode } from 'react';
 import type { Thread } from '../api';
 import { failureLabel, loopxFailureOf, type LoopxGoal } from '../loopx/status';
 import { fetchGoalDetail, type LoopxGoalDetail } from '../loopx/goal-detail';
@@ -15,6 +15,7 @@ import { GoalAcceptance } from './GoalAcceptance';
 import { GoalResearch } from './GoalResearch';
 import { GoalReports } from './GoalReports';
 import { GoalEvidenceCard } from './GoalEvidenceCard';
+import { GoalStartupEvidenceSlot } from './GoalOverviewStartup';
 import { GoalGovernance } from './GoalGovernance';
 import { Popover } from './Popover';
 import { IconCheck, IconChevron } from './icons';
@@ -128,6 +129,7 @@ export function GoalDetails({ token, goalId, machineAvailable = true, goal, thre
   compactOverview?: { hideStatus?: boolean; hideObjective?: boolean; hideTodoProgress?: boolean };
 }) {
   const bound = goalConversation(goalId, threads);
+  const startupEvidence = useContext(GoalStartupEvidenceSlot);
   const boundRef = useRef(bound);
   boundRef.current = bound;
   const sectionRef = useRef(section);
@@ -227,10 +229,16 @@ export function GoalDetails({ token, goalId, machineAvailable = true, goal, thre
     }
   };
 
+  const evidenceRevision = refreshKey + localRefresh + probeRefresh;
+  const startupEvidenceAttach = directReader && section === 'overview' && evidenceRevision === 0
+    && startupEvidence?.goalId === goalId && startupEvidence.token === token
+    ? startupEvidence.attach
+    : undefined;
   const showControllerProfile = Boolean(bound?.loopx && (bound.agent === 'codex' || bound.loopx.goalAgentId === 'codex'));
   const sections: { id: GoalDetailTabId; label: string; open: boolean; body: ReactNode }[] = [
     { id: 'overview', label: t('loopx.tabOverview'), open: section === 'overview', body: (<>
-      <GoalEvidenceCard key={goalId} goalId={goalId} token={token} refreshKey={refreshKey + localRefresh + probeRefresh} />
+      {startupEvidenceAttach ? <div ref={startupEvidenceAttach} />
+        : <GoalEvidenceCard key={goalId} goalId={goalId} token={token} refreshKey={evidenceRevision} />}
       {loadingInventory ? <p role="status">{t('common.loading')}</p> : <GoalOverviewRead
         token={token}
         goalId={goalId}

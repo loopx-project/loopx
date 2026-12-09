@@ -20,13 +20,14 @@ function boot(hash = '#/goals/research/overview', token = 'fixture-token', host 
   const listeners = new Map<string, () => void>();
   let timer: (() => void) | undefined;
   const location = { hash };
-  const window: Pick<Window, 'takeLoopxStartupRead'> & Record<string, unknown> = {
+  const auth = { token, host };
+  const window: Pick<Window, 'takeLoopxStartupRead' | 'getLoopxGoalStartup'> & Record<string, unknown> = {
     addEventListener: (name: string, listener: () => void) => listeners.set(name, listener),
     removeEventListener: (name: string) => listeners.delete(name),
   };
   runInNewContext(startup!, {
     AbortController, URLSearchParams, window, location,
-    localStorage: { getItem: (key: string) => key === 'calli.token' ? token : host },
+    localStorage: { getItem: (key: string) => key === 'calli.token' ? auth.token : auth.host },
     setTimeout: (callback: () => void) => { timer = callback; return 1; },
     clearTimeout: () => { timer = undefined; },
     fetch: (path: string, options: { signal: AbortSignal; headers: { Authorization: string } }) => (
@@ -36,7 +37,7 @@ function boot(hash = '#/goals/research/overview', token = 'fixture-token', host 
     ),
   });
   return {
-    requests, window,
+    requests, window, auth,
     expire: () => timer?.(),
     navigate: (hash: string) => { location.hash = hash; listeners.get('hashchange')?.(); },
     hide: () => listeners.get('pagehide')?.(),
@@ -62,6 +63,7 @@ test('the direct Goal boot starts both bounded reads and gives each to the first
   assert.equal(await status, response);
   assert.equal(await read(evidencePath, 'fixture-token'), null);
   assert.equal(window.takeLoopxStartupRead, undefined);
+  assert.equal(window.getLoopxGoalStartup, undefined);
 });
 
 test('the startup requests cancel when the route changes or the short bootstrap window expires', async () => {
@@ -98,4 +100,21 @@ test('an unsuccessful startup reply leaves the original error handling to the no
   const { requests, window } = boot();
   requests[0]?.resolve(new Response(null, { status: 502 }));
   assert.equal(await window.takeLoopxStartupRead!(statusPath, 'fixture-token'), null);
+});
+
+test('only a still-matching local Goal can start the early overview', () => {
+  const binding = boot();
+  const scope = binding.window.getLoopxGoalStartup!;
+  assert.equal(scope()?.goalId, 'research');
+  assert.equal(scope()?.route, '#/goals/research/overview');
+  binding.auth.host = 'other-machine';
+  assert.equal(scope(), null);
+  binding.auth.host = '';
+  binding.auth.token = 'another-token';
+  assert.equal(scope(), null);
+  binding.auth.token = 'fixture-token';
+  binding.navigate('#/goals/another/overview');
+  assert.equal(scope(), null);
+  assert.equal(binding.window.getLoopxGoalStartup, undefined);
+  assert.equal(boot('#/goals/research/files').window.getLoopxGoalStartup, undefined);
 });
