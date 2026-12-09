@@ -954,6 +954,13 @@ def test_blocked_replan_closes_without_debit_and_retains_scheduled_work(
     schedule = guard["scheduler_hint"]["app_automation"]
     assert schedule["host_action"] == "update_current_heartbeat_rrule"
     followups = {name: schedule[name]["cli_args"] for name in ("ack_hint", "failure_hint")}
+    observation_args = (
+        "quota", "should-run", "--codex-app", "--dry-run", "--scheduler-observation",
+        "--goal-id", GOAL, "--agent-id", AGENT, "--settled-replan-turn-id", turn,
+    )
+    rc, still_open = cli(registry, runtime, *observation_args)
+    assert rc == 1 and still_open["ok"] is False, still_open
+    assert "scheduler_handoff" not in still_open
     failure = followups["failure_hint"]
     preview_args = ["--dry-run" if arg == "--execute" else arg for arg in failure]
     rc, active_preview = cli(registry, runtime, *preview_args[preview_args.index("quota"):])
@@ -1024,6 +1031,12 @@ def test_blocked_replan_closes_without_debit_and_retains_scheduled_work(
     assert "--turn-instance-id" not in observe
     rc, quiet = cli(registry, runtime, *observe[observe.index("quota"):])
     assert rc == 0, quiet
+    assert quiet["scheduler_handoff"] == {
+        "original_settlement_identity": identity, "read_only": True,
+    }
+    rc, unknown_origin = cli(registry, runtime, *observation_args[:-1], "unadmitted-turn")
+    assert rc == 1 and unknown_origin["ok"] is False, unknown_origin
+    assert "scheduler_handoff" not in unknown_origin
     assert quiet["interaction_contract"]["agent_channel"]["must_attempt"] is False
     assert quiet["scheduler_hint"]["cadence_class"] == "monitor_wait"
     assert quiet["scheduler_hint"]["app_automation"] == {

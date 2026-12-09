@@ -260,6 +260,28 @@ def build_receipt_bound_cli_settlement_plan(
     )
 
 
+def settled_codex_replan_identity(
+    readback: QuotaSettlementReadback | None,
+) -> SettlementIdentity | None:
+    from ..scheduler.execution_context import SchedulerRuntimeProfile
+
+    if readback is None:
+        return None
+    identity = readback.identity.value
+    heartbeat = readback.heartbeat_receipt or {}
+    details = heartbeat.get("details")
+    if (
+        identity is None
+        or identity.binding_kind != SettlementBindingKind.AUTONOMOUS_REPLAN
+        or readback.replay_phase != ReceiptBoundReplayPhase.SETTLED
+        or (readback.progress or {}).get("closeout_kind") != "typed_blocked_writeback_no_spend"
+        or not isinstance(details, Mapping)
+        or details.get("scheduler_runtime_profile") != SchedulerRuntimeProfile.CODEX_APP_HEARTBEAT.value
+    ):
+        return None
+    return identity
+
+
 def attach_settled_replan_scheduler_handoff(
     payload: dict[str, Any],
     readback: QuotaSettlementReadback,
@@ -269,26 +291,15 @@ def attach_settled_replan_scheduler_handoff(
     goal_ref: Mapping[str, object] | None,
 ) -> None:
     """Return a fresh observation route without creating another work Turn."""
-    from ..scheduler.execution_context import SchedulerRuntimeProfile
-
-    identity = readback.identity.value
-    heartbeat = readback.heartbeat_receipt or {}
-    details = heartbeat.get("details")
-    if (
-        payload.get("ok") is not True
-        or identity is None
-        or identity.binding_kind != SettlementBindingKind.AUTONOMOUS_REPLAN
-        or readback.replay_phase != ReceiptBoundReplayPhase.SETTLED
-        or (readback.progress or {}).get("closeout_kind") != "typed_blocked_writeback_no_spend"
-        or not isinstance(details, Mapping)
-        or details.get("scheduler_runtime_profile") != SchedulerRuntimeProfile.CODEX_APP_HEARTBEAT.value
-    ):
+    identity = settled_codex_replan_identity(readback)
+    if payload.get("ok") is not True or identity is None:
         return
     argv = [
         *loopx_cli_argv(), "--registry", str(registry_path.resolve()),
         "--runtime-root", str(runtime_root.resolve()), "--format", "json",
         "quota", "should-run", "--codex-app", "--dry-run", "--scheduler-observation",
         "--goal-id", identity.goal_id, "--agent-id", identity.agent_id,
+        "--settled-replan-turn-id", identity.turn_instance_id,
     ]
     if goal_ref is not None:
         argv.extend(["--goal-instance-id", str(goal_ref["goal_instance_id"])])
