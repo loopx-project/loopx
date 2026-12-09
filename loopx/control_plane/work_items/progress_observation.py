@@ -108,10 +108,10 @@ def normalize_progress_observation(
     if type(value) is not dict and not isinstance(value, Mapping):
         raise TypeError("progress observation must be an object")
     raw_schema = value.get("schema_version")
-    if raw_schema is not None and raw_schema != PROGRESS_OBSERVATION_SCHEMA_VERSION:
+    if raw_schema != PROGRESS_OBSERVATION_SCHEMA_VERSION:
         schema_version = (
             raw_schema.strip()
-            if type(raw_schema) is str
+            if type(raw_schema) is str and raw_schema
             else str(raw_schema or PROGRESS_OBSERVATION_SCHEMA_VERSION).strip()
         )
         if schema_version != PROGRESS_OBSERVATION_SCHEMA_VERSION:
