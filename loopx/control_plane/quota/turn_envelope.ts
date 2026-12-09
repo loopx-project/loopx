@@ -1606,7 +1606,8 @@ export function composeCompleteTurnDecision(value: unknown): JsonObject {
   }
   requireCompleteDecisionSource(payload);
   const cliSource = object(object(payload.interaction_contract).cli_channel);
-  const composedCli = composedSettlement ? completeCliSettlementChannel(payload) : cliSource;
+  const composedCli = composedSettlement
+    ? completeCliSettlementChannel(payload, jsonObject(payload.work_lane_contract)) : cliSource;
   const prepared = composedCli === cliSource ? payload : {...payload,
     interaction_contract: {...object(payload.interaction_contract), cli_channel: composedCli}};
   const sourceIdentity = contextSourceIdentity(prepared, request.source_number_tokens ?? []);
