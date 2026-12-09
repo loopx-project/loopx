@@ -308,6 +308,7 @@ def _handle_turn_command_scoped(
             if expected_role_launch is not None and expected_role_launch != role_launch_fingerprint:
                 raise CodexRoleReviewChangedError("the reviewed role launch changed before execution")
         delegated_context = None
+        turn_execution_config: dict[str, Any] | None = None
         if cli_start_replay is None and getattr(args, "delegation_context_json", None) is not None:
             if getattr(args, "resume_turn_key", None):
                 raise ValueError("--delegation-context-json supplies fresh input; resume uses its original captured context")
