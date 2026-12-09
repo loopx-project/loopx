@@ -7,6 +7,7 @@ import {
   type RawExploreMeasurement,
 } from './explore';
 import { loopxApiPath } from './host-url';
+import { takeLoopxStartupRead } from './startup-read';
 
 export type FoldApplication = { kind: 'fold'; turnKey: string; receiptSha256: string };
 export type ForkApplication = { kind: 'fork'; receiptSha256: string };
@@ -148,7 +149,8 @@ export async function fetchRecentGoalEvidence(
   token: string | undefined, goalId: string, signal: AbortSignal,
 ): Promise<EvidencePage | null> {
   const query = new URLSearchParams({ goal_id: goalId, view: 'recent-evidence' });
-  const response = await fetch(loopxApiPath(`/api/loopx/api/chat/explore-results?${query}`), {
+  const path = loopxApiPath(`/api/loopx/api/chat/explore-results?${query}`);
+  const response = await takeLoopxStartupRead(path, token, signal) ?? await fetch(path, {
     signal,
     headers: token ? { Authorization: `Bearer ${token}` } : undefined,
   });
