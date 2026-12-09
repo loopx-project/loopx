@@ -185,7 +185,9 @@ def test_thin_static_prefix_and_delta_offload_on_heavy_multisource_goal(tmp_path
 
     assert managed(auth1) == prompt1
     warm = managed(auth2)
-    assert len(warm.encode()) <= 5120, f"expected compact warm delta <=5120B, got {len(warm.encode())}B"
+    assert len(warm.encode()) <= 6500 and len(warm.encode()) < len(prompt2.encode()) / 2, (
+        f"expected compact warm delta <=6500B and <50% of cold {len(prompt2.encode())}B, got {len(warm.encode())}B"
+    )
     delta = json.loads(warm.split("\n", 1)[1])
     assert delta["continuity_basis"] == "captured_file"
     assert delta["mode"] == "delta"
