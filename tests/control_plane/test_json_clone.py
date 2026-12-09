@@ -1,6 +1,7 @@
 """Unit tests for fast JSON-shaped defensive cloning."""
 from __future__ import annotations
 
+from copy import deepcopy
 from pathlib import Path
 from types import MappingProxyType
 
@@ -81,3 +82,44 @@ def test_clone_json_mapping_returns_isolated_plain_dict_from_readonly_mapping() 
     assert cloned == {"goal_id": "g1", "control_plane": {"enabled": True, "nested": [1, 2]}}
     cloned["control_plane"]["nested"].append(3)
     assert inner["nested"] == [1, 2]
+
+
+def test_canonical_todo_summary_deepcopy_preserves_shared_evaluation_alias_via_memo() -> None:
+    shared_eval = {
+        "schema_version": "todo_succession_evaluation_v0",
+        "successor_todo_ids": ["todo_next"],
+        "handoff_state": None,
+    }
+    summary = _CanonicalTodoSummary(
+        {"items": [{"todo_id": "todo_1", "succession_evaluation": shared_eval}]},
+        read={"todos": [{"todo_id": "todo_1"}]},
+        expected={"count": 1},
+        field="agent_todos",
+        digest="sha256:abc",
+        basis=b"{}",
+        request_identity="req-1",
+        evaluations=[shared_eval],
+        source_row_fields=("todo_id",),
+        handoff_gates_evaluated=True,
+        rollout_log_stat={"size": 42},
+    )
+
+    cloned = deepcopy(summary)
+    assert isinstance(cloned, _CanonicalTodoSummary)
+    assert cloned is not summary
+    assert cloned.evaluations[0] is not shared_eval
+    assert cloned["items"][0]["succession_evaluation"] is cloned.evaluations[0]
+
+    cloned.evaluations[0]["successor_todo_ids"].append("todo_extra")
+    assert shared_eval["successor_todo_ids"] == ["todo_next"]
+    assert cloned["items"][0]["succession_evaluation"]["successor_todo_ids"] == ["todo_next", "todo_extra"]
+
+
+def test_clone_json_value_with_explicit_memo_preserves_shared_aliases() -> None:
+    shared_node = {"tags": ["a", "b"]}
+    payload = {"first": shared_node, "second": shared_node}
+    cloned = clone_json_value(payload, memo={})
+    assert cloned["first"] is not shared_node
+    assert cloned["first"] is cloned["second"]
+    cloned["first"]["tags"].append("c")
+    assert shared_node["tags"] == ["a", "b"]
