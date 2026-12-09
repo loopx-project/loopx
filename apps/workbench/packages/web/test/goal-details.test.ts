@@ -294,6 +294,58 @@ test('directReader renders 3 primary single-row tabs + More popover, hides empty
   }
 });
 
+test('directReader keeps External runs in More when a registered agent has observed external host threads but no Core session', async () => {
+  const saved = globalThis.fetch;
+  let renderer: ReactTestRenderer | undefined;
+  globalThis.fetch = async input => {
+    const path = String(input);
+    if (path.includes('status.json')) return Response.json(tasks);
+    if (path.includes('/api/chat/sessions?')) {
+      return Response.json({ ok: true, schema_version: 'loopx_chat_session_list_v1', goal_id: 'g', managed_agent_id: 'writer', goal_instance_id: null, sessions: [] });
+    }
+    if (path.includes('/api/actions')) return Response.json({ proposals: [] });
+    return Response.json({ ok: true, items: [], total: 0, next_cursor: null });
+  };
+  const hostTurns = (agent: string) => ({
+    observedAt: '2026-12-09T07:00:00Z',
+    complete: true,
+    threads: [{ agent, host: 'agy', state: 'turn_open' as const, lastEventAt: '2026-12-09T06:59:00Z' }],
+  });
+  const render = async (agent: string) => {
+    await act(async () => {
+      renderer = create(React.createElement(GoalDetails, {
+        goalId: 'g',
+        goal: { ...goal, registeredAgents: ['writer'], hostTurns: hostTurns(agent) },
+        threads: [],
+        directReader: true,
+        onBrowseFiles() {},
+      }));
+      await tick();
+      await tick();
+    });
+  };
+  const menuLabels = async () => {
+    await act(async () => { renderer!.root.findByProps({ 'data-testid': 'managed-goal-more' }).props.onClick(); });
+    return renderer!.root.findAllByProps({ role: 'menuitemradio' }).map(btn => btn.findByType('span').children.join(''));
+  };
+  try {
+    await render('writer');
+    assert.equal(
+      renderer!.root.findByProps({ 'data-testid': 'managed-goal-tab-overview' }).props['aria-current'],
+      'page',
+      'observed host threads alone never auto-focus External runs',
+    );
+    assert.ok((await menuLabels()).includes(t('loopx.original.title')), 'registered external host thread keeps External runs reachable');
+    await act(async () => renderer?.unmount());
+
+    await render('someone-else');
+    assert.ok(!(await menuLabels()).includes(t('loopx.original.title')), 'threads for unregistered agents do not resurrect an empty External runs');
+  } finally {
+    globalThis.fetch = saved;
+    await act(async () => renderer?.unmount());
+  }
+});
+
 test('directReader auto-focuses external runs only for unbound Goals with real sessions and keeps explicit overview intact', async () => {
   const saved = globalThis.fetch;
   let renderer: ReactTestRenderer | undefined;

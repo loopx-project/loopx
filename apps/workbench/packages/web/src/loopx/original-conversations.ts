@@ -1,5 +1,6 @@
 import { parseManagerHistory } from './manager';
 import { loopxApiPath } from './host-url';
+import type { HostTurnObservation } from './status';
 
 export interface OriginalConversation {
   sessionId: string;
@@ -61,6 +62,16 @@ export async function originalConversations(goalId: string, agentId: string, tok
 export type OriginalConversationsProbe = 'available' | 'empty' | 'error';
 
 /** Lightweight read-only probe distinguishing active Core sessions, confirmed empty, and read failure. */
+/** True when a registered agent has an observed external host thread, so External runs has real read-only rows without any Core session. */
+export function hasRegisteredExternalThreads(
+  agents: readonly string[] | undefined,
+  hostTurns: HostTurnObservation | null | undefined,
+): boolean {
+  if (!agents?.length || !hostTurns?.threads.length) return false;
+  const registered = new Set(agents.map((id) => id.trim()).filter(Boolean));
+  return hostTurns.threads.some((row) => registered.has(row.agent));
+}
+
 export async function probeOriginalConversations(
   goalId: string,
   agents: readonly string[] | undefined,

@@ -5,7 +5,7 @@ import { fetchGoalDetail, type LoopxGoalDetail } from '../loopx/goal-detail';
 import { goalConversation, type GoalSection } from '../loopx/goal-navigation';
 import { isPlaceholderGoalText } from '../loopx/goal-summary';
 import { statusWord } from '../loopx/launch';
-import { probeOriginalConversations, type OriginalConversationsProbe } from '../loopx/original-conversations';
+import { hasRegisteredExternalThreads, probeOriginalConversations, type OriginalConversationsProbe } from '../loopx/original-conversations';
 import { formatDateTime, t } from '../i18n';
 import { GoalTasks } from './GoalTasks';
 import { GoalControllerProfile } from './GoalControllerProfile';
@@ -266,9 +266,11 @@ export function GoalDetails({ token, goalId, goal, threads, refreshKey = 0, onBr
   const primarySections = DIRECT_PRIMARY_TABS
     .map(id => sections.find(item => item.id === id))
     .filter((item): item is (typeof sections)[number] => Boolean(item));
+  // Observed external host threads are real read-only content, so they keep External runs reachable without Core sessions.
   const showConversationsInMenu =
     externalSessionsProbe === 'available'
     || externalSessionsProbe === 'error'
+    || hasRegisteredExternalThreads(goal?.registeredAgents, goal?.hostTurns)
     || section === 'conversations'
     || activeSection === 'conversations'
     || conversationsMounted;
