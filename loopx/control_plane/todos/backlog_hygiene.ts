@@ -772,9 +772,7 @@ function collectDigestsFromAckPayload(
   ack: Record<string, unknown>,
   out: Set<string>,
 ): void {
-  if (ack.recorded !== true) return;
-  const delta = isRecord(ack.semantic_delta) ? ack.semantic_delta : null;
-  if (!delta || delta.accepted !== true) return;
+  const delta = ack.semantic_delta as Record<string, unknown>;
   for (const raw of [
     ack.todo_backlog_hygiene_digest,
     ack.backlog_hygiene_summary_digest,
@@ -805,7 +803,9 @@ function collectDigestsFromAckPayload(
  */
 export function extractTriagedBacklogHygieneDigests(
   rows: readonly unknown[],
+  agentId: string | null = null,
 ): string[] {
+  const agent = optionalTrimmedString(agentId)?.toLowerCase();
   const digests = new Set<string>();
   for (const raw of rows) {
     if (!isRecord(raw)) continue;
@@ -817,19 +817,13 @@ export function extractTriagedBacklogHygieneDigests(
       sourceFacts && isRecord(sourceFacts.autonomous_replan_ack)
         ? sourceFacts.autonomous_replan_ack
         : null;
-    const ack = directAck ?? sourceAck;
-    if (ack) {
-      collectDigestsFromAckPayload(ack, digests);
-    } else if (raw.schema_version === "autonomous_replan_ack_v0") {
-      collectDigestsFromAckPayload(raw, digests);
-    }
-    const acceptedAck =
-      (ack && ack.recorded === true && isRecord(ack.semantic_delta) && ack.semantic_delta.accepted === true) ||
-      (raw.schema_version === "autonomous_replan_ack_v0" &&
-        raw.recorded === true &&
-        isRecord(raw.semantic_delta) &&
-        raw.semantic_delta.accepted === true);
-    if (!acceptedAck) continue;
+    const ack = directAck ?? sourceAck ?? (raw.schema_version === "autonomous_replan_ack_v0" ? raw : null);
+    if (!ack || ack.recorded !== true || !isRecord(ack.semantic_delta) || ack.semantic_delta.accepted !== true) continue;
+    if (agent && [raw.agent_id, ack.agent_id].some(value => {
+      const owner = optionalTrimmedString(value)?.toLowerCase();
+      return owner != null && owner !== agent;
+    })) continue;
+    collectDigestsFromAckPayload(ack, digests);
     const vision = isRecord(raw.agent_vision)
       ? raw.agent_vision
       : sourceFacts && isRecord(sourceFacts.agent_vision)

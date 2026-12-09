@@ -20,7 +20,7 @@ import {claimedAdvancementCountFromIndex} from "./frontier_revision.ts";
 import {authorityUnicodeCompare} from "../coordination/authority_store_codec.ts";
 import type {HandoffState} from "./succession.ts";
 import {validateTodoClosureSource} from "./succession.ts";
-import {projectTodoBacklogHygieneTriage} from "./backlog_hygiene.ts";
+import {extractTriagedBacklogHygieneDigests, projectTodoBacklogHygieneTriage} from "./backlog_hygiene.ts";
 
 interface Row {
   payload: JsonObject; display: JsonObject; claim: string | null;
@@ -555,9 +555,9 @@ export function projectTodoQuotaPlanning(value: unknown): JsonObject {
           }
         }
       }
-      const priorDigests = Array.isArray(summary.triaged_backlog_hygiene_digests)
-        ? summary.triaged_backlog_hygiene_digests.filter((entry): entry is string => typeof entry === "string")
-        : [];
+      const ackSources = Array.isArray(summary.backlog_hygiene_ack_sources) ? summary.backlog_hygiene_ack_sources : [];
+      const priorDigests = extractTriagedBacklogHygieneDigests(ackSources, agent);
+      wire.triaged_backlog_hygiene_digests = priorDigests;
       wire.todo_backlog_hygiene = projectTodoBacklogHygieneTriage({
         todos: fullTodos,
         options: {

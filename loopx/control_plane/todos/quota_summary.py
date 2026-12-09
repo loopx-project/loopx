@@ -544,7 +544,7 @@ def select_quota_todo_contexts(
     user_canonical: object, user_asset: object, agent_canonical: object, agent_asset: object,
     *, agent_identity: PayloadView | None, available_capabilities: object,
     reuse_fresh_canonical_snapshot: bool = False, consume_vision_wait_basis: bool = True,
-    consume_backlog_hygiene: bool = False, triaged_backlog_hygiene_digests: Sequence[str] | None = None,
+    consume_backlog_hygiene: bool = False, hygiene_ack_sources: Sequence[PayloadView] = (),
     backlog_hygiene_out: Payload | None = None,
 ) -> tuple[Payload | None, Payload | None, dict[str, list[Payload]], list[Payload]]:
     """The quota caller explicitly consumes both summaries and Agent displays."""
@@ -569,8 +569,8 @@ def select_quota_todo_contexts(
             summary_req["consume_vision_wait_basis"] = role == "agent" and consume_vision_wait_basis
             if role == "agent" and consume_backlog_hygiene:
                 summary_req["consume_backlog_hygiene"] = True
-                if triaged_backlog_hygiene_digests:
-                    summary_req["triaged_backlog_hygiene_digests"] = list(triaged_backlog_hygiene_digests)
+                if hygiene_ack_sources:
+                    summary_req["backlog_hygiene_ack_sources"] = list(hygiene_ack_sources)
         requests.append(request)
     summaries: dict[str, Payload] = {}
     views: dict[str, list[Payload]] = {"summary": [], "planning": [], "terminal": []}
@@ -605,8 +605,10 @@ def select_quota_todo_contexts(
                     hygiene = _as_dict(wire_dict.get("todo_backlog_hygiene")) if wire_dict is not None else None
                     if hygiene is None:
                         raise RuntimeError("invalid prepared quota todo backlog hygiene report")
-                    backlog_hygiene_out.clear()
-                    backlog_hygiene_out.update(hygiene)
+                    digests = wire_dict.get("triaged_backlog_hygiene_digests") if wire_dict is not None else None
+                    if not isinstance(digests, list) or any(not isinstance(value, str) for value in digests):
+                        raise RuntimeError("invalid prepared quota backlog hygiene digests")
+                    backlog_hygiene_out.update(report=hygiene, triaged_digests=digests)
     return summaries.get("user"), summaries.get("agent"), views, user_rows
 
 

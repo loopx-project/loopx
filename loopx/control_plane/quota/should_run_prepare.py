@@ -336,83 +336,6 @@ def _prepare_quota_replan_context(
     return goal_frontier_context, replan_obligation
 
 
-def _extract_hygiene_digest_token(value: object) -> str | None:
-    if not isinstance(value, str):
-        return None
-    token = value.strip().lower()
-    for prefix in ("backlog-hygiene:", "todo-backlog-hygiene:"):
-        if token.startswith(prefix):
-            token = token[len(prefix):].strip()
-            break
-    if len(token) == 64 and all(ch in "0123456789abcdef" for ch in token):
-        return token
-    return None
-
-
-def _triaged_backlog_hygiene_digests_from_status(
-    status_payload: dict[str, Any],
-    *,
-    goal_id: str,
-    agent_id: str | None,
-    item: Mapping[str, Any],
-    project_asset: Mapping[str, Any] | None,
-) -> list[str]:
-    """Collect already-recorded hygiene summary digests from accepted replan ACKs."""
-    digests: set[str] = set()
-
-    def collect_ack(ack: object, vision: object = None) -> None:
-        if not isinstance(ack, Mapping) or ack.get("recorded") is not True:
-            return
-        ack_agent = normalize_todo_claimed_by(ack.get("agent_id"))
-        if agent_id and ack_agent and ack_agent != agent_id:
-            return
-        delta = ack.get("semantic_delta")
-        if not isinstance(delta, Mapping) or delta.get("accepted") is not True:
-            return
-        for raw in (
-            ack.get("todo_backlog_hygiene_digest"),
-            ack.get("backlog_hygiene_summary_digest"),
-            delta.get("todo_backlog_hygiene_digest"),
-            delta.get("backlog_hygiene_summary_digest"),
-        ):
-            if token := _extract_hygiene_digest_token(raw):
-                digests.add(token)
-        checkpoints = delta.get("trigger_checkpoints")
-        if isinstance(checkpoints, list):
-            for checkpoint in checkpoints:
-                if not isinstance(checkpoint, Mapping):
-                    continue
-                for raw in (
-                    checkpoint.get("todo_backlog_hygiene_digest"),
-                    checkpoint.get("backlog_hygiene_summary_digest"),
-                    checkpoint.get("summary_digest")
-                    if checkpoint.get("kind") == "todo_backlog_hygiene"
-                    else None,
-                ):
-                    if token := _extract_hygiene_digest_token(raw):
-                        digests.add(token)
-        if isinstance(vision, Mapping):
-            path_delta = vision.get("path_delta")
-            refs = path_delta.get("evidence_refs") if isinstance(path_delta, Mapping) else None
-            if isinstance(refs, list):
-                for ref in refs:
-                    if isinstance(ref, str) and ref.strip().lower().startswith(("backlog-hygiene:", "todo-backlog-hygiene:")):
-                        if token := _extract_hygiene_digest_token(ref):
-                            digests.add(token)
-
-    for run in _goal_latest_runs(status_payload, goal_id=goal_id):
-        if not isinstance(run, Mapping):
-            continue
-        run_agent = normalize_todo_claimed_by(run.get("agent_id"))
-        if agent_id and run_agent and run_agent != agent_id:
-            continue
-        collect_ack(run.get("autonomous_replan_ack"), run.get("agent_vision"))
-    for container in (item, project_asset):
-        if isinstance(container, Mapping):
-            collect_ack(container.get("autonomous_replan_ack"))
-    return sorted(digests)
-
-
 def _same_todo_identity(left: dict[str, Any], right: dict[str, Any]) -> bool:
     left_id = str(left.get("todo_id") or "").strip()
     right_id = str(right.get("todo_id") or "").strip()
@@ -824,6 +747,21 @@ def _apply_agent_scoped_user_todo_override(
     return {**item, "quota": quota}, quota, project_asset
 
 
+def _backlog_hygiene_ack_sources(
+    status_payload: dict[str, Any],
+    goal_id: str,
+    item: Mapping[str, Any],
+    project_asset: Mapping[str, Any] | None,
+) -> list[dict[str, Any]]:
+    sources = [*_goal_latest_runs(status_payload, goal_id=goal_id), item, project_asset or {}]
+    return [
+        {key: source[key] for key in ("agent_id", "autonomous_replan_ack", "agent_vision") if key in source}
+        for source in sources
+        if source.get("goal_id", goal_id) == goal_id
+        and isinstance(source.get("autonomous_replan_ack"), Mapping)
+    ]
+
+
 def _prepare_quota_should_run_item(
     status_payload: dict[str, Any],
     *,
@@ -886,13 +824,6 @@ def _prepare_quota_should_run_item(
     latest_vision = latest_agent_vision_from_status_payload(
         status_payload, goal_id=safe_goal_id, agent_id=agent_frontier_id,
     )
-    triaged_backlog_hygiene_digests = _triaged_backlog_hygiene_digests_from_status(
-        status_payload,
-        goal_id=safe_goal_id,
-        agent_id=agent_frontier_id,
-        item=item,
-        project_asset=project_asset,
-    )
     backlog_hygiene_out: dict[str, object] = {}
     user_todo_summary, agent_todo_summary, agent_todo_display_views, user_todo_source_items = select_quota_todo_contexts(
         item.get("user_todos"),
@@ -904,14 +835,11 @@ def _prepare_quota_should_run_item(
         reuse_fresh_canonical_snapshot=reuse_fresh_canonical_snapshot,
         consume_vision_wait_basis=latest_vision is not None,
         consume_backlog_hygiene=True,
-        triaged_backlog_hygiene_digests=triaged_backlog_hygiene_digests,
+        hygiene_ack_sources=_backlog_hygiene_ack_sources(status_payload, safe_goal_id, item, project_asset),
         backlog_hygiene_out=backlog_hygiene_out,
     )
-    todo_backlog_hygiene = (
-        cast(dict[str, Any], backlog_hygiene_out)
-        if backlog_hygiene_out
-        else None
-    )
+    todo_backlog_hygiene = cast(dict[str, Any] | None, backlog_hygiene_out.get("report"))
+    triaged_backlog_hygiene_digests = cast(list[str], backlog_hygiene_out.get("triaged_digests", []))
     # Only this Agent source is consumed as summary, planning and retained
     # terminal rows below. User-source and general display calls stay single-view.
     agent_todo_source_items = agent_todo_display_views["summary"]

@@ -495,14 +495,20 @@ test("projectTodoQuotaPlanning computes todo_backlog_hygiene in-process over ful
   assert.equal(hygiene.replan_triage_hint.triage_recommended, true);
   assert.equal(hygiene.replan_triage_hint.suppressed_by_digest, false);
 
-  // Re-evaluating with the same digest in triaged_backlog_hygiene_digests suppresses spin.
+  // Re-evaluating with an accepted ACK from the same Agent suppresses spin.
   const wireSuppressed = projectTodoQuotaPlanning({
     ...baseRequest,
     current_time: "2026-12-07T12:00:00Z",
     selection: { ...baseRequest.selection, observed_at: 1796644800 },
     summary_request: {
       ...baseRequest.summary_request,
-      triaged_backlog_hygiene_digests: [hygiene.summary_digest],
+      backlog_hygiene_ack_sources: [{
+        agent_id: "agent-a",
+        autonomous_replan_ack: {
+          agent_id: "agent-a", recorded: true,
+          semantic_delta: {accepted: true, backlog_hygiene_summary_digest: hygiene.summary_digest},
+        },
+      }],
     },
   }) as Record<string, any>;
   assert.equal(wireSuppressed.todo_backlog_hygiene.summary_digest, hygiene.summary_digest);

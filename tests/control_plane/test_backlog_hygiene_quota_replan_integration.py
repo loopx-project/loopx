@@ -267,6 +267,17 @@ def test_quota_should_run_preserves_done_anchors_and_anti_spin_suppression(
     assert hygiene2["replan_triage_hint"]["triage_recommended"] is False
     assert "backlog_hygiene_triage" not in second["goal_frontier_projection"]
 
+    foreign_ack = deepcopy(accepted_ack_run)
+    foreign_ack["autonomous_replan_ack"]["agent_id"] = "builder-b"
+    unaccepted_ack = deepcopy(accepted_ack_run)
+    unaccepted_ack["autonomous_replan_ack"]["semantic_delta"]["accepted"] = False
+    unrelated = build_quota_should_run(
+        _status_payload(agent_items=items, latest_runs=[foreign_ack, unaccepted_ack]),
+        goal_id="demo-hygiene-goal",
+        agent_id="builder-a",
+    )
+    assert unrelated["todo_backlog_hygiene"]["replan_triage_hint"]["triage_recommended"] is True
+
 
 def test_quota_should_run_low_and_medium_findings_do_not_trigger_replan_triage(
     monkeypatch: pytest.MonkeyPatch,

@@ -1396,7 +1396,7 @@ export function projectReplanContext(
         ? request.triaged_backlog_hygiene_digests.filter((entry): entry is string => typeof entry === "string")
         : (() => { throw new EffectRuntimeRequestError("triaged_backlog_hygiene_digests must be an array"); })();
     const priorTriagedDigests = [
-      ...new Set([...extractTriagedBacklogHygieneDigests(rows), ...explicitDigests]),
+      ...new Set([...extractTriagedBacklogHygieneDigests(rows, agent), ...explicitDigests]),
     ];
     try {
       todoBacklogHygiene = projectTodoBacklogHygieneTriage({
