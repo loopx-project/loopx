@@ -8,6 +8,7 @@ import type { GoalActivity } from '../../../daemon/src/adapters/loopx/goal-progr
 import { t } from '../i18n';
 import { parseObservation, type Observation } from './acceptance';
 import { loopxApiPath } from './host-url';
+import { takeLoopxStartupRead } from './startup-read';
 
 export interface HostTurnThread {
   agent: string;
@@ -550,7 +551,9 @@ export async function fetchLoopxStatus(options: {
     if (error instanceof TypeError) throw new LoopxStatusError('unavailable', error.message, true);
     throw error;
   };
-  const response = await fetch(options.url ?? loopxApiPath('/api/loopx/status.json', options.hostId), {
+  const path = options.url ?? loopxApiPath('/api/loopx/status.json', options.hostId);
+  const initial = options.url || options.directoryRead ? null : await takeLoopxStartupRead(path, options.token, options.signal).catch(readFailed);
+  const response = initial ?? await fetch(path, {
     headers: options.directoryRead ? { ...headers, 'X-LoopX-Directory-Read': options.directoryRead } : headers,
     signal: options.signal, priority: 'low',
   }).catch(readFailed);
