@@ -218,12 +218,22 @@ test('Goal overview preserves known open turns on partial observations and reser
   }
 });
 
-test('directReader renders section tabs preserving GoalControllerProfile and GoalGovernance', async () => {
+test('directReader renders 3 primary single-row tabs + More popover, hides empty external runs, and defaults to overview', async () => {
   const saved = globalThis.fetch;
   let renderer: ReactTestRenderer | undefined;
   globalThis.fetch = async input => {
     const path = String(input);
     if (path.includes('status.json')) return Response.json(tasks);
+    if (path.includes('/api/chat/sessions?')) {
+      return Response.json({
+        ok: true,
+        schema_version: 'loopx_chat_session_list_v1',
+        goal_id: 'g',
+        managed_agent_id: 'writer',
+        goal_instance_id: null,
+        sessions: [],
+      });
+    }
     if (path.includes('/api/actions')) return Response.json({ proposals: [] });
     return Response.json({ ok: true, items: [], total: 0, next_cursor: null });
   };
@@ -241,28 +251,122 @@ test('directReader renders section tabs preserving GoalControllerProfile and Goa
     },
   } as Thread;
   try {
+    // 1. No explicit section defaults to Overview (never drops into empty external runs).
     await act(async () => {
       renderer = create(React.createElement(GoalDetails, {
         goalId: 'g',
-        goal: { ...goal, registeredAgents: ['writer'] },
+        goal: { ...goal, registeredAgents: ['writer'], objective: 'Improve this project through bounded, verified goal segments.' },
         threads: [codexThread],
-        section: 'tasks',
         directReader: true,
         onBrowseFiles() {},
       }));
       await tick();
+      await tick();
     });
-    const nav = renderer!.root.findByProps({ className: 'managed-goal-sections' });
-    assert.equal(nav.props['aria-label'], t('loopx.tabs'));
-    const labels = nav.findAllByType('button').map(button => button.children.join(''));
-    assert.ok(labels.includes(t('loopx.controller.profile.title')));
-    assert.ok(labels.includes(t('loopx.tabGovernance')));
-    assert.ok(labels.includes(t('loopx.original.title')));
-    const tasksBtn = nav.findAllByType('button').find(button => button.children.join('') === t('loopx.tabTasks'))!;
-    assert.equal(tasksBtn.props['aria-current'], 'page');
-    const governanceBtn = nav.findAllByType('button').find(button => button.children.join('') === t('loopx.tabGovernance'))!;
-    await act(async () => { governanceBtn.props.onClick(); await tick(); });
-    assert.equal(governanceBtn.props['aria-current'], 'page');
+    const nav = () => renderer!.root.findByProps({ className: 'managed-goal-sections' });
+    assert.equal(nav().props['aria-label'], t('loopx.tabs'));
+    const primaryTabs = ['overview', 'tasks', 'files'].map((id) =>
+      renderer!.root.findByProps({ 'data-testid': `managed-goal-tab-${id}` }),
+    );
+    assert.equal(primaryTabs[0]!.props['aria-current'], 'page');
+    assert.doesNotMatch(JSON.stringify(renderer!.toJSON()), /Improve this project through bounded/);
+
+    // Open More popover: controller profile & governance live inside; empty External runs is omitted.
+    const moreTrigger = () => renderer!.root.findByProps({ 'data-testid': 'managed-goal-more' });
+    await act(async () => { moreTrigger().props.onClick(); });
+    const menuItems = renderer!.root.findAllByProps({ role: 'menuitemradio' }).map(btn => btn.findByType('span').children.join(''));
+    assert.ok(menuItems.includes(t('loopx.controller.profile.title')));
+    assert.ok(menuItems.includes(t('loopx.tabGovernance')));
+    assert.ok(menuItems.includes(t('loopx.accept.title')));
+    assert.ok(!menuItems.includes(t('loopx.original.title')), 'empty external runs tab must not appear in More menu');
+
+    // Selecting Governance closes the menu and displays active section label on the More trigger.
+    const governanceItem = renderer!.root.findByProps({ 'data-testid': 'managed-goal-more-governance' });
+    await act(async () => { governanceItem.props.onClick(); await tick(); });
+    assert.equal(moreTrigger().props['aria-expanded'], false);
+    assert.match(moreTrigger().props.className, /\bis-active\b/);
+    assert.equal(renderer!.root.findByProps({ className: 'managed-goal-more-label' }).children.join(''), t('loopx.tabGovernance'));
+  } finally {
+    globalThis.fetch = saved;
+    await act(async () => renderer?.unmount());
+  }
+});
+
+test('directReader auto-focuses external runs only for unbound Goals with real sessions and keeps explicit overview intact', async () => {
+  const saved = globalThis.fetch;
+  let renderer: ReactTestRenderer | undefined;
+  const sessionRow = {
+    session_id: 'sess-ext',
+    goal_id: 'g-ext',
+    managed_agent_id: 'remote-runner',
+    agent_id: 'codex',
+    goal_instance_id: 'inst-ext',
+    channel_id: 'agent.remote-runner',
+    session_mode: 'managed_runtime',
+    status: 'active',
+    updated_at: '2026-12-08T10:00:00Z',
+    transcript_revision: 'rev-1',
+  };
+  globalThis.fetch = async input => {
+    const path = String(input);
+    if (path.includes('status.json')) return Response.json(tasks);
+    if (path.includes('/oar-status')) {
+      return Response.json({ ok: true, session_id: 'sess-ext', goal_id: 'g-ext', managed_agent_id: 'remote-runner', goal_instance_id: 'inst-ext', observation: null });
+    }
+    if (path.includes('/api/chat/sessions?')) {
+      return Response.json({
+        ok: true,
+        schema_version: 'loopx_chat_session_list_v1',
+        goal_id: 'g-ext',
+        managed_agent_id: 'remote-runner',
+        goal_instance_id: 'inst-ext',
+        sessions: [sessionRow],
+      });
+    }
+    if (path.includes('/api/chat/sessions/sess-ext')) {
+      return Response.json({
+        ok: true,
+        schema_version: 'loopx_chat_store_v1',
+        session: sessionRow,
+        messages: [{ role: 'agent', text: 'Remote cron run ok', message_id: 'm1', turn_id: null }],
+      });
+    }
+    return Response.json({ ok: true });
+  };
+  try {
+    // Unbound goal without explicit section auto-focuses External runs when real sessions exist.
+    await act(async () => {
+      renderer = create(React.createElement(GoalDetails, {
+        goalId: 'g-ext',
+        goal: { ...goal, goalId: 'g-ext', registeredAgents: ['remote-runner'] },
+        threads: [],
+        section: null,
+        directReader: true,
+        onBrowseFiles() {},
+      }));
+      await tick();
+      await tick();
+      await tick();
+    });
+    assert.equal(renderer!.root.findByProps({ className: 'managed-goal-more-label' }).children.join(''), t('loopx.original.title'));
+    assert.match(JSON.stringify(renderer!.toJSON()), /Remote cron run ok/);
+
+    // Explicit section='overview' stays on Overview while exposing External runs in More menu.
+    await act(async () => {
+      renderer!.update(React.createElement(GoalDetails, {
+        goalId: 'g-ext',
+        goal: { ...goal, goalId: 'g-ext', registeredAgents: ['remote-runner'] },
+        threads: [],
+        section: 'overview',
+        directReader: true,
+        onBrowseFiles() {},
+      }));
+      await tick();
+      await tick();
+    });
+    assert.equal(renderer!.root.findByProps({ 'data-testid': 'managed-goal-tab-overview' }).props['aria-current'], 'page');
+    await act(async () => { renderer!.root.findByProps({ 'data-testid': 'managed-goal-more' }).props.onClick(); });
+    assert.equal(renderer!.root.findAllByProps({ 'data-testid': 'managed-goal-more-conversations' }).length, 1);
   } finally {
     globalThis.fetch = saved;
     await act(async () => renderer?.unmount());
@@ -357,7 +461,6 @@ test('directReader preserves selected employee, session, and unsent draft across
       }));
       await tick();
     });
-    const nav = () => renderer!.root.findByProps({ className: 'managed-goal-sections' });
     const writerBtn = () => renderer!.root.findAll(node => node.type === 'button' && node.children.includes('writer'))[0]!;
     await act(async () => {
       writerBtn().props.onClick();
@@ -371,15 +474,16 @@ test('directReader preserves selected employee, session, and unsent draft across
     });
     assert.equal(textarea().props.value, 'Draft kept across Files tab');
 
-    // Switch to Files and back to Original conversations within the same Goal.
-    const filesTab = nav().findAllByType('button').find(button => button.children.join('') === t('loopx.tabFiles'))!;
+    // Switch to Files (primary tab) and back to External runs via More popover within the same Goal.
+    const filesTab = renderer!.root.findByProps({ 'data-testid': 'managed-goal-tab-files' });
     await act(async () => { filesTab.props.onClick(); await tick(); });
     assert.equal(filesTab.props['aria-current'], 'page');
     assert.equal(renderer!.root.findAllByProps({ hidden: true }).length, 1);
 
-    const conversationsTab = nav().findAllByType('button').find(button => button.children.join('') === t('loopx.original.title'))!;
-    await act(async () => { conversationsTab.props.onClick(); await tick(); });
-    assert.equal(conversationsTab.props['aria-current'], 'page');
+    await act(async () => { renderer!.root.findByProps({ 'data-testid': 'managed-goal-more' }).props.onClick(); });
+    const conversationsItem = renderer!.root.findByProps({ 'data-testid': 'managed-goal-more-conversations' });
+    await act(async () => { conversationsItem.props.onClick(); await tick(); });
+    assert.equal(renderer!.root.findByProps({ className: 'managed-goal-more-label' }).children.join(''), t('loopx.original.title'));
     assert.equal(writerBtn().props['aria-pressed'], true);
     assert.equal(textarea().props.value, 'Draft kept across Files tab');
 

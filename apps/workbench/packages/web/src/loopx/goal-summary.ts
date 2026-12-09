@@ -18,7 +18,26 @@ export interface GoalTodoProgress {
 }
 
 /** Matches boilerplate Goal-advancement prefixes emitted by Core todos when repeating the Goal title. */
-const GOAL_SUMMARY_PREFIX = /^(?:(?:推进|执行|完成|处理|继续|跟进)?(?:当前)?(?:目标|任务|goal)|(?:advance|continue|work\s+on|complete|execute|pursue)\s+(?:this\s+)?goal|goal)\s*[:：\-–—]\s*/i;
+const GOAL_SUMMARY_PREFIX = /^(?:(?:推进|执行|完成|处理|继续|跟进)?(?:当前)?(?:目标|任务|goal)|(?:advance|continue|work\s+on|complete|execute|pursue)\s+(?:(?:this|the)\s+)?goal|goal)\s*[:：\-–—]\s*/i;
+
+/** System-generated bootstrap / domain-adapter boilerplate that adds zero real Goal context. */
+const PLACEHOLDER_GOAL_TEXT = [
+  /^(?:initial\s+)?routing\s+is\s+owned\s+by\b/i,
+  /^improve\s+this\s+project\s+through\s+bounded,\s*verified\s+goal\s+segments\.?$/i,
+  /^no\s+explicit\s+goal\s+document\s+was\s+provided\s+during\s+bootstrap\.?$/i,
+];
+
+/** Returns true when `raw` is a default bootstrap or routing placeholder rather than real Goal progress. */
+export function isPlaceholderGoalText(raw: string | null | undefined): boolean {
+  const trimmed = typeof raw === 'string' ? raw.trim() : '';
+  if (!trimmed) return true;
+  return PLACEHOLDER_GOAL_TEXT.some((pattern) => pattern.test(trimmed));
+}
+
+/** Returns true only when todos reflect real decomposition or completion (hides default 0/1 placeholder). */
+export function hasMeaningfulGoalProgress(progress: GoalTodoProgress | null | undefined): progress is GoalTodoProgress {
+  return Boolean(progress && (progress.total >= 2 || progress.done > 0));
+}
 
 /**
  * Normalize a Goal title or candidate summary to detect mechanical boilerplate repetition
@@ -38,8 +57,9 @@ function normalizeGoalComparisonText(raw: string): string {
     .toLocaleLowerCase();
 }
 
-/** Returns true when `candidate` merely repeats `title` without providing extra next-step information. */
+/** Returns true when `candidate` merely repeats `title` or emits default system boilerplate. */
 export function isRedundantGoalSummary(title: string | null | undefined, candidate: string | null | undefined): boolean {
+  if (isPlaceholderGoalText(candidate)) return true;
   const normCandidate = candidate ? normalizeGoalComparisonText(candidate) : '';
   if (!normCandidate) return true;
   const normTitle = title ? normalizeGoalComparisonText(title) : '';

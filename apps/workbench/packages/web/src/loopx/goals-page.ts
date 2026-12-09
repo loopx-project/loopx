@@ -4,7 +4,7 @@ import { goalStatusInfo, goalTodoProgress, selectGoalSummary, type GoalStatusBad
 import { needsYouGoalIds, sortGoalTree, type LoopxAttention, type LoopxGoal } from './status';
 
 /** Local UI filter category for the dedicated Goals directory page. */
-export type GoalsPageFilter = 'all' | 'needs_you' | 'active' | 'managed' | 'paused';
+export type GoalsPageFilter = 'all' | 'needs_you' | 'active' | 'paused';
 
 export interface GoalsDirectoryItem {
   goal: LoopxGoal;
@@ -24,13 +24,26 @@ export interface GoalsFilterCounts {
   all: number;
   needs_you: number;
   active: number;
-  managed: number;
   paused: number;
 }
 
 /** Reload-safe hash address for a Goal opened inside the dedicated Goals reader. */
-export function goalReaderHash(goalId: string, section: GoalSection = 'conversations'): string {
+export function goalReaderHash(goalId: string, section: GoalSection = 'overview'): string {
   return `#/goals/${encodeURIComponent(goalId)}/${section}`;
+}
+
+/** Visible filter tabs: always keep `all` and `active`; show `needs_you` and `paused` only when non-empty. */
+export function visibleGoalFilterIds(counts: GoalsFilterCounts): GoalsPageFilter[] {
+  const ids: GoalsPageFilter[] = ['all'];
+  if (counts.needs_you > 0) ids.push('needs_you');
+  ids.push('active');
+  if (counts.paused > 0) ids.push('paused');
+  return ids;
+}
+
+/** Safely falls back to `all` if the selected conditional filter drops to zero. */
+export function resolveActiveGoalFilter(filter: GoalsPageFilter, counts: GoalsFilterCounts): GoalsPageFilter {
+  return visibleGoalFilterIds(counts).includes(filter) ? filter : 'all';
 }
 
 /** Shared typed paused predicate so sidebar badges and GoalsPage buckets never diverge. */
@@ -75,20 +88,17 @@ export function countSidebarNeedsYou(
   return count;
 }
 
-/** Preferred click destination for a Goal row from either the Goals page or sidebar search. */
+/** Preferred click destination for a Goal row: bound main conversation first, else Goal reader. */
 export function resolveGoalDirectoryDestination(
-  goal: Pick<LoopxGoal, 'goalId' | 'registeredAgents'>,
+  _goal: Pick<LoopxGoal, 'goalId' | 'registeredAgents'>,
   boundThread: Thread | null,
   localCoreAvailable: boolean,
-): { kind: 'reader'; section: 'conversations' | 'overview' } | { kind: 'thread'; thread: Thread } | { kind: 'fallback' } {
-  if ((goal.registeredAgents?.length ?? 0) > 0 && localCoreAvailable) {
-    return { kind: 'reader', section: 'conversations' };
-  }
+): { kind: 'reader'; section: 'overview' | null } | { kind: 'thread'; thread: Thread } | { kind: 'fallback' } {
   if (boundThread) {
     return { kind: 'thread', thread: boundThread };
   }
   if (localCoreAvailable) {
-    return { kind: 'reader', section: 'overview' };
+    return { kind: 'reader', section: null };
   }
   return { kind: 'fallback' };
 }
@@ -175,15 +185,13 @@ export function buildGoalsDirectory(
 export function countGoalsByFilter(items: readonly GoalsDirectoryItem[]): GoalsFilterCounts {
   let needs_you = 0;
   let active = 0;
-  let managed = 0;
   let paused = 0;
   for (const item of items) {
     if (item.needsYou) needs_you += 1;
     if (item.isPaused) paused += 1;
     else active += 1;
-    if (item.registeredAgents.length > 0) managed += 1;
   }
-  return { all: items.length, needs_you, active, managed, paused };
+  return { all: items.length, needs_you, active, paused };
 }
 
 /** Filter projected Goals by status bucket and case-insensitive search query. */
@@ -196,7 +204,6 @@ export function filterGoalsDirectory(
   return items.filter((item) => {
     if (filter === 'needs_you' && !item.needsYou) return false;
     if (filter === 'active' && item.isPaused) return false;
-    if (filter === 'managed' && item.registeredAgents.length === 0) return false;
     if (filter === 'paused' && !item.isPaused) return false;
     if (!q) return true;
     const haystack = [

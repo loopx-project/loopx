@@ -179,7 +179,7 @@ import { ConnectDialog, DemoBar } from './components/ConnectDialog';
 import { DemoApi, DemoError } from './demo/DemoApi';
 import { EMPTY_MODEL_PREFERENCE, type DraftModelPreference } from '../../daemon/src/model-preferences';
 import { ThreadQuickSwitch } from './components/ThreadQuickSwitch';
-import { IconDownload, IconCheck, IconBell, AgentMark, IconActivity, IconAgents, IconArchive, IconArrowDown, IconBack, IconClose, IconEdit, IconFolder, IconFork, IconGauge, IconGlobe, IconList, IconMenu, IconSettings, IconMore, IconOverview, IconPalette, IconPlus, IconPuzzle, IconRefresh, IconServer, IconShield, IconSidebar, IconSignIn, IconSignOut, IconSparkle, IconTerminal, IconTrace, IconLanguage, IconWaveform, IconSideChat, LooMark } from './components/icons';
+import { IconDownload, IconCheck, IconBell, AgentMark, IconActivity, IconAgents, IconArchive, IconArrowDown, IconBack, IconClose, IconEdit, IconFolder, IconFork, IconGauge, IconGlobe, IconInfo, IconList, IconMenu, IconSettings, IconMore, IconOverview, IconPalette, IconPlus, IconPuzzle, IconRefresh, IconServer, IconShield, IconSidebar, IconSignIn, IconSignOut, IconSparkle, IconTerminal, IconTrace, IconLanguage, IconWaveform, IconSideChat, LooMark } from './components/icons';
 import { StatReadings } from './components/SessionStats';
 import { ThreadTracePanel } from './components/TracePanel';
 import { chooseLocale, locale, LOCALES, localeChoice, t } from './i18n';
@@ -1177,7 +1177,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   // threads is not a trail for the back button to walk.
   const stewardWant = goalRequest ? goalOverviewHash(goalRequest.goalId, goalRequest.section, goalRequest.reportId) : goalDetailFocus?.api === api && goalDetailFocus.threadId === null ? goalOverviewHash(goalDetailFocus.goalId, goalDetailFocus.section, goalDetailFocus.reportId) : STEWARD_HASH;
   const goalsWant = readerGoalId && view === 'goals'
-    ? goalReaderHash(readerGoalId, goalRequest?.section ?? (readerGoal?.registeredAgents?.length ? 'conversations' : 'overview'))
+    ? goalReaderHash(readerGoalId, goalRequest?.section ?? 'overview')
     : GOALS_HASH;
   const extWant = onExt ? (extOpen ? extensionHash(extOpen) : extTarget ?? '') : '';
   useEffect(() => {
@@ -2814,6 +2814,14 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     setView('goals');
     setDrawer(false);
   });
+  const openGoalDetailReader = (goalId: string, section: GoalSection | null = 'overview') => navigate(() => {
+    setBackStripDismissed(false);
+    setFiles(null); setFilesThreadId(null); setGoalPanel(null);
+    setGoalOrigin(null);
+    setGoalRequest({ goalId, section });
+    setGoalDetailFocus(null); setThreadLink(null); setSelectedId(null);
+    setView('goals'); setDrawer(false);
+  });
   const openGoalDestination = (
     goal: Pick<LoopxGoal, 'goalId' | 'registeredAgents'>,
     boundThread: Thread | null,
@@ -2840,6 +2848,13 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   });
   const openGoalFromDirectory = (item: GoalsDirectoryItem) =>
     openGoalDestination(item.goal, item.boundThread, true);
+  const openGoalDetailFromDirectory = (item: GoalsDirectoryItem) => {
+    if (localCoreAvailable) {
+      openGoalDetailReader(item.goal.goalId, 'overview');
+      return;
+    }
+    openGoal(item.goal.goalId, 'overview');
+  };
   const openGoalBoundThread = (goalId: string, thread: Thread) => navigate(() => {
     setBackStripDismissed(false);
     setGoalOrigin({ goalId, threadId: thread.id });
@@ -2847,13 +2862,6 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     setThreadLink(null);
     openThread(thread);
   });
-  const openMainChatFromDirectory = (item: GoalsDirectoryItem) => {
-    if (!item.boundThread) {
-      openGoalFromDirectory(item);
-      return;
-    }
-    openGoalBoundThread(item.goal.goalId, item.boundThread);
-  };
   const leaveGoals = () => navigate(() => {
     if (view !== 'goals' && !readerGoalId) return;
     setGoalOrigin(null);
@@ -4367,8 +4375,23 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
                 </button>
               );
             };
+            const selectedBoundGoalId = selected && !onPage && !selected.loopxInfo?.missing
+              ? (goalOf(selected)?.goalId ?? selected.loopxInfo?.goalId ?? null)
+              : null;
             return (
             <div className={`topbar-actions${onSteward ? ' steward-actions' : ''}`}>
+              {selectedBoundGoalId && localCoreAvailable && (
+                <button
+                  type="button"
+                  className="ghost goals-action-btn topbar-goal-detail-btn"
+                  data-testid="thread-open-goal-detail"
+                  title={t('loopx.goalsPage.openDetail')}
+                  onClick={() => openGoalDetailReader(selectedBoundGoalId, 'overview')}
+                >
+                  <IconInfo size={14} />
+                  <span>{t('loopx.goalsPage.openDetail')}</span>
+                </button>
+              )}
               {/* The thread at a glance: one panel for the team, the plan, the changes, the pictures
                   and the files. On the steward, one standing Matters entry owns the board across desktop and mobile. */}
               {!showRightRail && (onSteward || api && hostUp) && (overviewDock ? (
@@ -4648,7 +4671,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
               onRetry={loopxRead.reload}
               onNewGoal={demo ? undefined : () => newMain()}
               onOpenGoal={openGoalFromDirectory}
-              onOpenMainChat={openMainChatFromDirectory}
+              onOpenGoalDetail={openGoalDetailFromDirectory}
             />
           </div>
         ) : readerGoalId ? (
@@ -4657,7 +4680,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
               {loopxRead.failure ? <p role="alert">{failureLabel(loopxRead.failure)} <button className="ghost" onClick={loopxRead.reload}>{t('common.retry')}</button></p>
                 : !readerGoal ? <p role="status">{t(loopxStatus ? 'loopx.goal.stateUnavailable' : 'common.loading')}</p>
                 : <GoalDetails token={token} goalId={readerGoalId} goal={readerGoal} threads={threads}
-                    section={goalRequest?.section ?? (readerGoal.registeredAgents?.length ? 'conversations' : 'overview')}
+                    section={goalRequest?.section ?? null}
                     directReader onChanged={goalsChanged}
                     onOpenConversation={readerGoalBoundThread ? () => openGoalBoundThread(readerGoalId, readerGoalBoundThread) : undefined}
                     onBrowseFiles={id => { setFilesThreadId(id); setFiles({ path: null, seq: ++filesSeq.current }); }} />}

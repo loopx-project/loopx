@@ -5,6 +5,7 @@ import { createElement } from 'react';
 import TestRenderer, { act, type ReactTestRenderer } from 'react-test-renderer';
 import type { Thread } from '../src/api.js';
 import { GoalsPage } from '../src/components/GoalsPage.js';
+import { hasMeaningfulGoalProgress, isPlaceholderGoalText } from '../src/loopx/goal-summary.js';
 import {
   buildGoalsDirectory,
   countGoalsByFilter,
@@ -12,8 +13,11 @@ import {
   duplicateGoalDisambiguators,
   filterGoalsDirectory,
   goalReaderHash,
+  resolveActiveGoalFilter,
   resolveGoalDirectoryDestination,
+  visibleGoalFilterIds,
   type GoalsDirectoryItem,
+  type GoalsPageFilter,
 } from '../src/loopx/goals-page.js';
 import { legacyGoalRoute } from '../src/loopx/goal-navigation.js';
 import type { LoopxAttention, LoopxGoal } from '../src/loopx/status.js';
@@ -63,7 +67,16 @@ function sampleThread(id: string, goalId: string): Thread {
   } as Partial<Thread> as Thread;
 }
 
-test('buildGoalsDirectory sorts needs_you -> live -> active -> paused and computes honest filter counts', () => {
+function collectText(node: unknown): string {
+  if (typeof node === 'string') return node;
+  if (Array.isArray(node)) return node.map(collectText).join(' ');
+  if (node && typeof node === 'object' && 'children' in node) {
+    return collectText((node as { children?: unknown }).children);
+  }
+  return '';
+}
+
+test('buildGoalsDirectory sorts needs_you -> live -> active -> paused and computes honest filter counts without managed jargon', () => {
   const goals: LoopxGoal[] = [
     sampleGoal({ goalId: 'g-paused', title: 'Paused migration', status: 'stopped', activationState: 'stopped', updatedAt: '2026-12-08T12:00:00Z' }),
     sampleGoal({ goalId: 'g-idle', title: 'Steady docs', status: 'active_state_agent_todo', updatedAt: '2026-12-08T11:00:00Z' }),
@@ -110,10 +123,14 @@ test('buildGoalsDirectory sorts needs_you -> live -> active -> paused and comput
   assert.equal(items[2]!.status?.live, false, 'stored active status without observed open turn never shows live');
 
   const counts = countGoalsByFilter(items);
-  assert.deepEqual(counts, { all: 4, needs_you: 1, active: 3, managed: 2, paused: 1 });
+  assert.deepEqual(counts, { all: 4, needs_you: 1, active: 3, paused: 1 });
+  assert.deepEqual(visibleGoalFilterIds(counts), ['all', 'needs_you', 'active', 'paused']);
+  assert.deepEqual(visibleGoalFilterIds({ all: 3, needs_you: 0, active: 3, paused: 0 }), ['all', 'active']);
+  assert.equal(resolveActiveGoalFilter('paused', { all: 3, needs_you: 0, active: 3, paused: 0 }), 'all');
+  assert.equal(resolveActiveGoalFilter('needs_you', { all: 3, needs_you: 0, active: 3, paused: 1 }), 'all');
+  assert.equal(resolveActiveGoalFilter('paused', { all: 3, needs_you: 0, active: 2, paused: 1 }), 'paused');
 
   assert.deepEqual(filterGoalsDirectory(items, 'needs_you', '').map((i) => i.goal.goalId), ['g-needs']);
-  assert.deepEqual(filterGoalsDirectory(items, 'managed', '').map((i) => i.goal.goalId), ['g-needs', 'g-live']);
   assert.deepEqual(filterGoalsDirectory(items, 'paused', '').map((i) => i.goal.goalId), ['g-paused']);
   assert.deepEqual(filterGoalsDirectory(items, 'all', 'chaos-verifier').map((i) => i.goal.goalId), ['g-needs']);
   assert.deepEqual(filterGoalsDirectory(items, 'all', 'g-live').map((i) => i.goal.goalId), ['g-live']);
@@ -121,7 +138,7 @@ test('buildGoalsDirectory sorts needs_you -> live -> active -> paused and comput
   assert.equal(countNeedsYouGoals(goals, attention), counts.needs_you, 'sidebar needs-you count matches GoalsPage filter count');
 });
 
-test('needs-you parity, reload-safe reader hashes, and directory click destinations stay typed and consistent', () => {
+test('needs-you parity, reload-safe reader hashes, and bound-thread-first click destinations stay typed and consistent', () => {
   const gateOnly = sampleGoal({ goalId: 'g-gate-no-att', title: 'Gate without attention row', status: 'active_state_user_gate' });
   const stoppedWithStaleAtt = sampleGoal({ goalId: 'g-stopped-status', title: 'Stopped by status', status: 'stopped', activationState: 'active' });
   const staleAttention = sampleAttention({ goalId: 'g-stopped-status', waitingOn: 'user', userTodos: { open: 1, done: 0, total: 1 } });
@@ -132,27 +149,64 @@ test('needs-you parity, reload-safe reader hashes, and directory click destinati
   assert.equal(counts.paused, 1);
   assert.equal(countNeedsYouGoals([gateOnly, stoppedWithStaleAtt], [staleAttention]), 1);
 
+  assert.equal(goalReaderHash('goal/alpha 1'), '#/goals/goal%2Falpha%201/overview');
   const hash = goalReaderHash('goal/alpha 1', 'overview');
   assert.equal(hash, '#/goals/goal%2Falpha%201/overview');
   assert.deepEqual(legacyGoalRoute(hash), { goalId: 'goal/alpha 1', section: 'overview' });
 
   const thread = sampleThread('t-1', 'g-1');
+  // Bound local thread ALWAYS wins over registeredAgents (no empty original-session trap).
   assert.deepEqual(
     resolveGoalDirectoryDestination({ goalId: 'g-1', registeredAgents: ['worker-a'] }, thread, true),
-    { kind: 'reader', section: 'conversations' },
+    { kind: 'thread', thread },
   );
   assert.deepEqual(
     resolveGoalDirectoryDestination({ goalId: 'g-1', registeredAgents: [] }, thread, true),
     { kind: 'thread', thread },
   );
+  // Unbound Goal opens Goal reader with default section=null (overview default; auto-focuses external runs only if sessions exist).
+  assert.deepEqual(
+    resolveGoalDirectoryDestination({ goalId: 'g-1', registeredAgents: ['worker-a'] }, null, true),
+    { kind: 'reader', section: null },
+  );
   assert.deepEqual(
     resolveGoalDirectoryDestination({ goalId: 'g-1', registeredAgents: [] }, null, true),
-    { kind: 'reader', section: 'overview' },
+    { kind: 'reader', section: null },
   );
   assert.deepEqual(
     resolveGoalDirectoryDestination({ goalId: 'g-1', registeredAgents: ['worker-a'] }, null, false),
     { kind: 'fallback' },
   );
+});
+
+test('placeholder text and default 0/1 progress are suppressed cleanly', () => {
+  assert.equal(isPlaceholderGoalText('Initial routing is owned by the connected domain adapter.'), true);
+  assert.equal(isPlaceholderGoalText('Improve this project through bounded, verified goal segments.'), true);
+  assert.equal(isPlaceholderGoalText('Verify retry budget under jitter'), false);
+
+  assert.equal(hasMeaningfulGoalProgress(null), false);
+  assert.equal(hasMeaningfulGoalProgress({ done: 0, total: 0, percent: 0 }), false);
+  assert.equal(hasMeaningfulGoalProgress({ done: 0, total: 1, percent: 0 }), false);
+  assert.equal(hasMeaningfulGoalProgress({ done: 1, total: 1, percent: 100 }), true);
+  assert.equal(hasMeaningfulGoalProgress({ done: 0, total: 2, percent: 0 }), true);
+  assert.equal(hasMeaningfulGoalProgress({ done: 2, total: 4, percent: 50 }), true);
+
+  const quietGoal = sampleGoal({
+    goalId: 'g-quiet',
+    title: 'Weekly metrics incremental backfill',
+    objective: 'Improve this project through bounded, verified goal segments.',
+    status: 'connected_without_run',
+    registeredAgents: ['antigravity'],
+  });
+  const quietAtt = sampleAttention({
+    goalId: 'g-quiet',
+    nextAction: 'Initial routing is owned by the connected domain adapter.',
+    topTodo: { text: '[P1] Advance the goal: Weekly metrics incremental backfill', priority: 'P1', claimedBy: null, updatedAt: null },
+    userTodos: { open: 0, done: 0, total: 0 },
+    agentTodos: { open: 1, done: 0, total: 1 },
+  });
+  const [item] = buildGoalsDirectory([quietGoal], [quietAtt], []);
+  assert.equal(item!.summary, null);
 });
 
 test('duplicateGoalDisambiguators only annotates colliding titles without exposing UUIDs on unique rows', () => {
@@ -175,7 +229,7 @@ test('duplicateGoalDisambiguators only annotates colliding titles without exposi
   assert.equal(map.get('e4444444-same'), 'e44444');
 });
 
-test('GoalsPage filters, searches, hides raw UUIDs, and routes row and main-chat clicks cleanly', async () => {
+test('GoalsPage omits employee jargon, hides 0/1 and boilerplate lines, hides zero-count filters with fallback, and routes row vs detail clicks', async () => {
   const goals: LoopxGoal[] = [
     sampleGoal({
       goalId: 'a7c4e912-3b08-4f5d-9c21-6e8b4d02f11a',
@@ -185,13 +239,10 @@ test('GoalsPage filters, searches, hides raw UUIDs, and routes row and main-chat
     }),
     sampleGoal({
       goalId: '3e9b71c4-8a12-40d9-b614-1f90c22e8a05',
-      title: 'Edge cache invalidation verification',
-      registeredAgents: ['edge-auditor'],
-    }),
-    sampleGoal({
-      goalId: '55b801cf-1a23-419b-904d-5e1a8b63c299',
-      title: 'Local thread without employees',
-      registeredAgents: [],
+      title: 'Quiet placeholder goal',
+      objective: 'Improve this project through bounded, verified goal segments.',
+      status: 'connected_without_run',
+      registeredAgents: ['antigravity'],
     }),
     sampleGoal({
       goalId: '77c901af-8e23-419b-904d-5e1a8b63c204',
@@ -205,10 +256,19 @@ test('GoalsPage filters, searches, hides raw UUIDs, and routes row and main-chat
       goalId: goals[0]!.goalId,
       waitingOn: 'user',
       topTodo: { text: 'Approve 5s timeout threshold', priority: 'P1', claimedBy: null, updatedAt: '2026-12-08T11:30:00Z' },
+      agentTodos: { open: 1, done: 2, total: 3 },
+    }),
+    sampleAttention({
+      goalId: goals[1]!.goalId,
+      nextAction: 'Initial routing is owned by the connected domain adapter.',
+      topTodo: { text: '[P1] 推进目标：Quiet placeholder goal', priority: 'P1', claimedBy: null, updatedAt: null },
+      userTodos: { open: 0, done: 0, total: 0 },
+      agentTodos: { open: 1, done: 0, total: 1 },
     }),
   ];
   const opened: GoalsDirectoryItem[] = [];
-  const mainOpened: GoalsDirectoryItem[] = [];
+  const detailOpened: GoalsDirectoryItem[] = [];
+  const filterChanges: GoalsPageFilter[] = [];
   let retries = 0;
 
   let renderer!: ReactTestRenderer;
@@ -216,46 +276,71 @@ test('GoalsPage filters, searches, hides raw UUIDs, and routes row and main-chat
     renderer = TestRenderer.create(createElement(GoalsPage, {
       goals,
       attention,
-      threads: [sampleThread('t-pay', goals[0]!.goalId), sampleThread('t-local-only', goals[2]!.goalId)],
+      threads: [sampleThread('t-pay', goals[0]!.goalId), sampleThread('t-quiet', goals[1]!.goalId)],
       pending: false,
       failure: null,
+      onFilterChange(next) { filterChanges.push(next); },
       onRetry() { retries += 1; },
       onOpenGoal(item) { opened.push(item); },
-      onOpenMainChat(item) { mainOpened.push(item); },
+      onOpenGoalDetail(item) { detailOpened.push(item); },
     }));
   });
 
-  // Zero raw UUIDs rendered in visible row copy.
-  const collectText = (node: unknown): string => {
-    if (typeof node === 'string') return node;
-    if (Array.isArray(node)) return node.map(collectText).join(' ');
-    if (node && typeof node === 'object' && 'children' in node) {
-      return collectText((node as { children?: unknown }).children);
-    }
-    return '';
-  };
   const visibleText = collectText(renderer.toJSON());
-  assert.doesNotMatch(visibleText, /a7c4e912-3b08|3e9b71c4-8a12|77c901af-8e23|55b801cf-1a23/);
-  assert.equal(renderer.root.findAllByProps({ className: 'goals-row-trigger' }).length, 4);
-  // Quick Main-chat button renders ONLY when a Goal has both a bound thread AND managed employees.
-  assert.equal(renderer.root.findAllByProps({ 'data-testid': `goals-row-main-${goals[0]!.goalId}` }).length, 1);
-  assert.equal(renderer.root.findAllByProps({ 'data-testid': `goals-row-main-${goals[2]!.goalId}` }).length, 0);
+  assert.doesNotMatch(visibleText, /a7c4e912-3b08|3e9b71c4-8a12|77c901af-8e23/);
+  assert.doesNotMatch(visibleText, /托管员工|employees/i);
+  assert.doesNotMatch(visibleText, /Initial routing is owned/i);
+  assert.doesNotMatch(visibleText, /0\s*\/\s*1/);
+  assert.match(visibleText, /2\s*\/\s*3/);
 
-  // Clicking the row opens the Goal; clicking the sibling main-chat button opens the bound thread.
+  // No managed filter tab exists.
+  assert.equal(renderer.root.findAllByProps({ 'data-testid': 'goals-filter-managed' }).length, 0);
+  // Both needs_you and paused tabs exist while non-empty.
+  assert.equal(renderer.root.findAllByProps({ 'data-testid': 'goals-filter-needs_you' }).length, 1);
+  assert.equal(renderer.root.findAllByProps({ 'data-testid': 'goals-filter-paused' }).length, 1);
+
+  // Quiet placeholder row omits second meta line completely.
+  const quietRow = renderer.root.findByProps({ 'data-goal-row': goals[1]!.goalId });
+  assert.equal(quietRow.findAllByProps({ className: 'goals-row-meta' }).length, 0);
+
+  // Row click opens primary destination; sibling detail button calls stopPropagation + opens Goal details.
+  let stopped = false;
   await act(async () => {
     renderer.root.findByProps({ 'data-testid': `goals-row-${goals[0]!.goalId}` }).props.onClick();
-    renderer.root.findByProps({ 'data-testid': `goals-row-main-${goals[0]!.goalId}` }).props.onClick();
+    renderer.root.findByProps({ 'data-testid': `goals-row-detail-${goals[0]!.goalId}` }).props.onClick({
+      stopPropagation() { stopped = true; },
+    });
   });
+  assert.equal(stopped, true);
   assert.equal(opened.length, 1);
   assert.equal(opened[0]!.goal.goalId, goals[0]!.goalId);
-  assert.equal(mainOpened.length, 1);
-  assert.equal(mainOpened[0]!.boundThread?.id, 't-pay');
+  assert.equal(detailOpened.length, 1);
+  assert.equal(detailOpened[0]!.goal.goalId, goals[0]!.goalId);
 
-  // Filter tabs narrow the list and preserve counts.
+  // Select paused filter, then remove all paused goals -> paused tab hides & filter auto-falls back to all.
   await act(async () => {
     renderer.root.findByProps({ 'data-testid': 'goals-filter-paused' }).props.onClick();
   });
   assert.equal(renderer.root.findAllByProps({ className: 'goals-row-trigger' }).length, 1);
+
+  const activeOnlyGoals = [{ ...goals[0]!, status: 'active' }, goals[1]!];
+  await act(async () => {
+    renderer.update(createElement(GoalsPage, {
+      goals: activeOnlyGoals,
+      attention: attention.slice(1), // also drop needs_you to 0
+      threads: [sampleThread('t-quiet', goals[1]!.goalId)],
+      pending: false,
+      failure: null,
+      onFilterChange(next) { filterChanges.push(next); },
+      onRetry() { retries += 1; },
+      onOpenGoal(item) { opened.push(item); },
+      onOpenGoalDetail(item) { detailOpened.push(item); },
+    }));
+  });
+  assert.equal(renderer.root.findAllByProps({ 'data-testid': 'goals-filter-paused' }).length, 0);
+  assert.equal(renderer.root.findAllByProps({ 'data-testid': 'goals-filter-needs_you' }).length, 0);
+  assert.equal(filterChanges.at(-1), 'all');
+  assert.equal(renderer.root.findAllByProps({ className: 'goals-row-trigger' }).length, 2);
 
   // Search box filters and empty state offers clear-filters recovery without explanatory prose walls.
   await act(async () => {
@@ -266,7 +351,7 @@ test('GoalsPage filters, searches, hides raw UUIDs, and routes row and main-chat
   await act(async () => {
     renderer.root.findByProps({ 'data-testid': 'goals-clear-filters' }).props.onClick();
   });
-  assert.equal(renderer.root.findAllByProps({ className: 'goals-row-trigger' }).length, 4);
+  assert.equal(renderer.root.findAllByProps({ className: 'goals-row-trigger' }).length, 2);
 
   // Error state shows explicit alert + retry without claiming empty.
   await act(async () => {
@@ -278,7 +363,7 @@ test('GoalsPage filters, searches, hides raw UUIDs, and routes row and main-chat
       failure: 'Core service unavailable',
       onRetry() { retries += 1; },
       onOpenGoal() {},
-      onOpenMainChat() {},
+      onOpenGoalDetail() {},
     }));
   });
   const errBox = renderer.root.findByProps({ 'data-testid': 'goals-error' });

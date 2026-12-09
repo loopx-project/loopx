@@ -57,6 +57,27 @@ export async function originalConversations(goalId: string, agentId: string, tok
   });
 }
 
+/** Lightweight read-only probe: true iff at least one registered agent has an active Core session. */
+export async function hasOriginalConversations(
+  goalId: string,
+  agents: readonly string[] | undefined,
+  token: string | undefined,
+  signal: AbortSignal,
+): Promise<boolean> {
+  if (!agents?.length) return false;
+  const unique = [...new Set(agents.map((id) => id.trim()).filter(Boolean))];
+  for (const agentId of unique) {
+    if (signal.aborted) return false;
+    try {
+      const rows = await originalConversations(goalId, agentId, token, signal);
+      if (rows.length > 0) return true;
+    } catch {
+      if (signal.aborted) return false;
+    }
+  }
+  return false;
+}
+
 export async function originalHistory(target: OriginalConversation, token: string | undefined, signal: AbortSignal) {
   const current = await readOriginalHistory(target, token, signal);
   return current!.messages;
