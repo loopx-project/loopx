@@ -58,6 +58,9 @@ test('isRedundantGoalSummary and selectGoalSummary suppress boilerplate title ec
   assert.equal(isRedundantGoalSummary(title, `[P1] 推进目标：${title}`), true);
   assert.equal(isRedundantGoalSummary(title, '[P0] 推进目标: 重构概况面板中的 Goal 卡片视觉并优化…'), true);
   assert.equal(isRedundantGoalSummary('Ship release readiness pipeline', '[P1] Advance goal: Ship release readiness pipeline.'), true);
+  assert.equal(isRedundantGoalSummary('Ship release readiness pipeline', '[P1] Advance the goal: Ship release readiness pipeline.'), true);
+  assert.equal(isRedundantGoalSummary(title, 'Initial routing is owned by the connected domain adapter.'), true);
+  assert.equal(isRedundantGoalSummary(title, 'Improve this project through bounded, verified goal segments.'), true);
   assert.equal(isRedundantGoalSummary(title, '补齐移动端抽屉键盘焦点回退与回归单测'), false);
   assert.equal(isRedundantGoalSummary('Fix login bug', 'Fix login bug on Safari iOS when cookie expires'), false);
 

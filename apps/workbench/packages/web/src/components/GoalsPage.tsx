@@ -1,17 +1,20 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import type { Thread } from '../api';
 import { t } from '../i18n';
+import { hasMeaningfulGoalProgress } from '../loopx/goal-summary';
 import {
   buildGoalsDirectory,
   countGoalsByFilter,
   duplicateGoalDisambiguators,
   filterGoalsDirectory,
+  resolveActiveGoalFilter,
+  visibleGoalFilterIds,
   type GoalsDirectoryItem,
   type GoalsPageFilter,
 } from '../loopx/goals-page';
 import type { LoopxAttention, LoopxGoal } from '../loopx/status';
 import { timeAgo } from '../sessions';
-import { IconAgents, IconChevron, IconClose, IconPlus, IconSearch, IconTarget } from './icons';
+import { IconClose, IconInfo, IconPlus, IconSearch, IconTarget } from './icons';
 
 export interface GoalsPageProps {
   goals: readonly LoopxGoal[];
@@ -25,14 +28,23 @@ export interface GoalsPageProps {
   onQueryChange?: (next: string) => void;
   onRetry: () => void;
   onNewGoal?: () => void;
+  /** Primary row click: opens bound local main chat when present, otherwise opens Goal details. */
   onOpenGoal: (item: GoalsDirectoryItem) => void;
-  onOpenMainChat: (item: GoalsDirectoryItem) => void;
+  /** Lightweight trailing action: always opens the Goal details reader directly. */
+  onOpenGoalDetail: (item: GoalsDirectoryItem) => void;
 }
+
+const FILTER_LABELS: Record<GoalsPageFilter, 'loopx.goalsPage.filterAll' | 'loopx.goalsPage.filterNeedsYou' | 'loopx.goalsPage.filterActive' | 'loopx.goalsPage.filterPaused'> = {
+  all: 'loopx.goalsPage.filterAll',
+  needs_you: 'loopx.goalsPage.filterNeedsYou',
+  active: 'loopx.goalsPage.filterActive',
+  paused: 'loopx.goalsPage.filterPaused',
+};
 
 /**
  * Dedicated Goals overview page with a compact borderless list layout.
- * Displays status, non-redundant next-step summary, todo progress, and registered employees
- * without exposing raw protocol UUIDs.
+ * Surfaces only real status filters, real todo progress, and non-redundant summaries
+ * without protocol UUIDs or synthetic jargon.
  */
 export function GoalsPage({
   goals,
@@ -47,11 +59,11 @@ export function GoalsPage({
   onRetry,
   onNewGoal,
   onOpenGoal,
-  onOpenMainChat,
+  onOpenGoalDetail,
 }: GoalsPageProps) {
   const [localFilter, setLocalFilter] = useState<GoalsPageFilter>('all');
   const [localQuery, setLocalQuery] = useState('');
-  const filter = controlledFilter ?? localFilter;
+  const requestedFilter = controlledFilter ?? localFilter;
   const query = controlledQuery ?? localQuery;
   const setFilter = (next: GoalsPageFilter) => {
     setLocalFilter(next);
@@ -64,16 +76,25 @@ export function GoalsPage({
 
   const items = useMemo(() => buildGoalsDirectory(goals, attention, threads), [goals, attention, threads]);
   const counts = useMemo(() => countGoalsByFilter(items), [items]);
+  const visibleFilterIds = useMemo(() => visibleGoalFilterIds(counts), [counts]);
+  const filter = useMemo(() => resolveActiveGoalFilter(requestedFilter, counts), [requestedFilter, counts]);
+
+  useEffect(() => {
+    if (filter !== requestedFilter) {
+      setLocalFilter(filter);
+      onFilterChange?.(filter);
+    }
+  }, [filter, requestedFilter, onFilterChange]);
+
   const visible = useMemo(() => filterGoalsDirectory(items, filter, query), [items, filter, query]);
   const duplicateSuffixes = useMemo(() => duplicateGoalDisambiguators(visible), [visible]);
 
-  const filters: { id: GoalsPageFilter; label: string; count: number; hot?: boolean }[] = [
-    { id: 'all', label: t('loopx.goalsPage.filterAll'), count: counts.all },
-    { id: 'needs_you', label: t('loopx.goalsPage.filterNeedsYou'), count: counts.needs_you, hot: counts.needs_you > 0 },
-    { id: 'active', label: t('loopx.goalsPage.filterActive'), count: counts.active },
-    { id: 'managed', label: t('loopx.goalsPage.filterManaged'), count: counts.managed },
-    { id: 'paused', label: t('loopx.goalsPage.filterPaused'), count: counts.paused },
-  ];
+  const filters = visibleFilterIds.map((id) => ({
+    id,
+    label: t(FILTER_LABELS[id]),
+    count: counts[id],
+    hot: id === 'needs_you' && counts.needs_you > 0,
+  }));
 
   const hasFilters = filter !== 'all' || query.trim().length > 0;
   const showInitialLoading = pending && items.length === 0;
@@ -191,8 +212,12 @@ export function GoalsPage({
             const live = Boolean(item.status?.live);
             const disambiguator = duplicateSuffixes.get(item.goal.goalId);
             const relTime = item.updatedAt ? timeAgo(item.updatedAt, now) : '';
-            // Only offer the quick Main-chat shortcut when row click opens the employee reader instead of the bound thread.
-            const showMainShortcut = Boolean(item.boundThread && item.registeredAgents.length > 0);
+            const showProgress = hasMeaningfulGoalProgress(item.progress);
+            const showStatus = Boolean(
+              item.status
+              && (item.needsYou || item.isPaused || item.status.tone === 'issue' || item.status.tone === 'deleted' || live),
+            );
+            const showMeta = showStatus || Boolean(item.summary) || showProgress;
 
             return (
               <li
@@ -201,7 +226,7 @@ export function GoalsPage({
                 data-goal-row={item.goal.goalId}
               >
                 <div
-                  className={`goals-row${item.needsYou ? ' is-needs-you' : ''}${item.isPaused ? ' is-paused' : ''}`}
+                  className={`goals-row${item.needsYou ? ' is-needs-you' : ''}${item.isPaused ? ' is-paused' : ''}${showMeta ? '' : ' is-quiet'}`}
                   data-tone={tone}
                 >
                   <button
@@ -225,23 +250,25 @@ export function GoalsPage({
                           </span>
                         )}
                       </span>
-                      <span className="goals-row-meta">
-                        <span className="goals-meta-lead">
-                          {item.status && (
-                            <span className="goals-meta-status">{item.status.label}</span>
+                      {showMeta && (
+                        <span className="goals-row-meta">
+                          {(showStatus || item.summary) && (
+                            <span className="goals-meta-lead">
+                              {showStatus && item.status && (
+                                <span className="goals-meta-status">{item.status.label}</span>
+                              )}
+                              {item.summary && (
+                                <>
+                                  {showStatus && <span className="goals-meta-sep" aria-hidden="true">·</span>}
+                                  <span className="goals-meta-summary" title={item.summary}>
+                                    {item.summary}
+                                  </span>
+                                </>
+                              )}
+                            </span>
                           )}
-                          {item.summary && (
-                            <>
-                              {item.status && <span className="goals-meta-sep" aria-hidden="true">·</span>}
-                              <span className="goals-meta-summary" title={item.summary}>
-                                {item.summary}
-                              </span>
-                            </>
-                          )}
-                        </span>
-                        {(item.progress && item.progress.total > 0) || item.registeredAgents.length > 0 ? (
-                          <span className="goals-meta-stats">
-                            {item.progress && item.progress.total > 0 && (
+                          {showProgress && item.progress && (
+                            <span className="goals-meta-stats">
                               <span
                                 className="goals-meta-progress"
                                 aria-label={t('loopx.overview.todoProgress', item.progress.done, item.progress.total)}
@@ -256,38 +283,32 @@ export function GoalsPage({
                                   {item.progress.done}/{item.progress.total}
                                 </span>
                               </span>
-                            )}
-                            {item.registeredAgents.length > 0 && (
-                              <span className="goals-meta-chip" title={item.registeredAgents.join(', ')}>
-                                <IconAgents size={12} />
-                                <span>{t('loopx.goalsPage.employeesCount', item.registeredAgents.length)}</span>
-                              </span>
-                            )}
-                          </span>
-                        ) : null}
-                      </span>
+                            </span>
+                          )}
+                        </span>
+                      )}
                     </span>
-                    <span className="goals-row-trail">
-                      {relTime && (
+                    {relTime && (
+                      <span className="goals-row-trail">
                         <time className="goals-row-time" dateTime={item.updatedAt ?? undefined}>
                           {relTime}
                         </time>
-                      )}
-                      <span className="goals-row-chevron" aria-hidden="true">
-                        <IconChevron size={13} />
                       </span>
-                    </span>
+                    )}
                   </button>
-                  {showMainShortcut && (
-                    <button
-                      type="button"
-                      className="ghost goals-row-chat-btn"
-                      data-testid={`goals-row-main-${item.goal.goalId}`}
-                      onClick={() => onOpenMainChat(item)}
-                    >
-                      {t('loopx.goalsPage.openMainChat')}
-                    </button>
-                  )}
+                  <button
+                    type="button"
+                    className="icon-btn goals-row-detail-btn"
+                    data-testid={`goals-row-detail-${item.goal.goalId}`}
+                    title={t('loopx.goalsPage.openDetail')}
+                    aria-label={t('loopx.goalsPage.openDetailAria', item.title)}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onOpenGoalDetail(item);
+                    }}
+                  >
+                    <IconInfo size={15} />
+                  </button>
                 </div>
               </li>
             );

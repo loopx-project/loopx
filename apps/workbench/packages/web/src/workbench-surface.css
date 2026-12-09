@@ -6545,7 +6545,7 @@
   display: flex;
   align-items: center;
   gap: 12px;
-  padding: 11px 12px;
+  padding: 11px 8px 11px 12px;
   border: 0;
   border-radius: 9px;
   background: transparent;
@@ -6554,6 +6554,8 @@
   text-align: left;
   cursor: pointer;
 }
+
+.goals-row.is-quiet .goals-row-trigger { padding-top: 10px; padding-bottom: 10px; }
 
 .goals-row.is-needs-you .goals-row-trigger { padding-left: 16px; }
 .goals-status-dot { width: 7px; height: 7px; border-radius: var(--radius-pill); background: var(--goal-dot); flex: none; }
@@ -6587,49 +6589,23 @@
 .goals-meta-progress .loopx-card-progress-fill.is-complete { background: var(--positive); }
 .goals-meta-progress .loopx-card-progress-fill.is-attention { background: var(--wb-amber); }
 
-.goals-meta-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  height: 20px;
-  padding: 0 7px;
-  border-radius: var(--radius-pill);
-  background: color-mix(in srgb, var(--active) 68%, transparent);
-  color: var(--text);
-  font-size: 12px;
-  font-weight: 500;
-  white-space: nowrap;
-}
-
-.goals-row-trail { display: inline-flex; align-items: center; gap: 6px; flex: none; transition: opacity 0.14s ease; }
+.goals-row-trail { display: inline-flex; align-items: center; gap: 6px; flex: none; }
 .goals-row-time { font-size: 12px; color: var(--faint); white-space: nowrap; }
 
-.goals-row-chat-btn {
-  position: absolute;
-  right: 10px;
-  height: 28px;
-  min-height: 28px;
-  padding: 0 10px;
-  border-radius: 6px;
-  border-color: var(--border);
-  background: var(--surface);
-  color: var(--muted);
-  font-size: 12px;
-  font-weight: 500;
-  white-space: nowrap;
-  opacity: 0;
-  pointer-events: none;
-  transition: opacity 0.14s ease, background 0.14s ease, color 0.14s ease;
+.goals-row-detail-btn {
+  flex: none;
+  width: 30px;
+  height: 30px;
+  margin-right: 6px;
+  border-radius: 7px;
+  color: var(--faint);
+  transition: background 0.14s ease, color 0.14s ease;
 }
 
-.goals-row-chat-btn:hover { background: var(--active); color: var(--text); }
-
-@media (min-width: 641px) {
-  .goals-row:hover .goals-row-chat-btn,
-  .goals-row:focus-within .goals-row-chat-btn { opacity: 1; pointer-events: auto; }
-  .goals-row:has(.goals-row-chat-btn):hover .goals-row-trail,
-  .goals-row:has(.goals-row-chat-btn):focus-within .goals-row-trail { opacity: 0; }
-}
+.goals-row-detail-btn:hover,
+.goals-row-detail-btn:focus-visible { background: var(--hover); color: var(--text); }
+.goals-row:hover .goals-row-detail-btn { color: var(--muted); }
+.goals-row:hover .goals-row-detail-btn:hover { color: var(--text); }
 
 .goals-empty { display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; padding: 56px 20px; gap: 10px; color: var(--muted); }
 .goals-empty h2 { margin: 0; font-size: 15px; font-weight: 600; color: var(--text); }
@@ -6637,15 +6613,18 @@
 
 @media (max-width: 640px) {
   .goals-page { padding: 8px 0 calc(36px + var(--safe-bottom)); }
-  .goals-filter-track { width: 100%; justify-content: space-between; padding: 2px; gap: 1px; }
-  .goals-filter-tab { padding: 0 6px; gap: 3px; }
+  .goals-filter-track { padding: 2px; gap: 1px; }
+  .goals-filter-tab { padding: 0 8px; gap: 4px; }
   .goals-search-box { flex: 1 1 100%; min-width: 0; }
-  .goals-row-trigger { align-items: flex-start; gap: 10px; padding: 11px 10px; }
+  .goals-row-trigger { align-items: flex-start; gap: 10px; padding: 11px 4px 11px 10px; }
+  .goals-row.is-quiet .goals-row-trigger { align-items: center; }
   .goals-row.is-needs-you .goals-row-trigger { padding-left: 14px; }
   .goals-status-dot { margin-top: 7px; }
+  .goals-row.is-quiet .goals-status-dot { margin-top: 0; }
   .goals-row-trail { margin-top: 2px; }
+  .goals-row.is-quiet .goals-row-trail { margin-top: 0; }
+  .goals-row-detail-btn { width: 34px; height: 34px; margin-right: 4px; }
   .goals-meta-lead { flex: 1 1 100%; }
   .goals-meta-summary { max-width: none; }
-  .goals-row-chat-btn { display: none; }
   .goals-action-btn { height: 28px; min-height: 28px; padding: 0 9px; font-size: 12px; }
 }
