@@ -443,6 +443,76 @@ def test_admission_reads_one_index_view_for_totals_and_settlements(
     assert [r["request_id"] for r in readback["outstanding_reserved"]] == ["req-lag"]
 
 
+def test_stale_observation_cannot_pair_with_a_released_settlement(tmp_path: Path) -> None:
+    rows = [_run("prior", ago=timedelta(hours=2), usage=_usage(input_tokens=20))]
+    root = _runtime(tmp_path, rows)
+    _configure(tmp_path, root, [{"amount": 100}])
+    _, readback = _cli(tmp_path, root, ["spend-ceiling", "--goal-id", GOAL_ID])
+    pinned = int(readback["settlement_revision"])
+
+    rc, admitted = _cli(tmp_path, root, [
+        "spend-ceiling", "--goal-id", GOAL_ID, "--admit", "--request-id", "req-lag",
+        "--launch-bound-amount", "50", "--launch-bound-unit", "tokens",
+        "--launch-bound-source", "host", "--launch-bound-readback-id", "rb-1",
+    ])
+    assert rc == 0, admitted
+    rc, settled = _cli(tmp_path, root, [
+        "spend-ceiling", "--goal-id", GOAL_ID, "--settle", "--request-id", "req-lag",
+        "--run-id", "run-lag", "--actual-amount", "50",
+        "--terminal-evidence", "host run captured",
+    ])
+    assert rc == 0, settled
+    assert settled["reservation"]["usage_visible"] is False
+
+    index = root / "goals" / GOAL_ID / "runs" / "index.jsonl"
+    with index.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(
+            _run("run-lag", ago=timedelta(0), usage=_usage(input_tokens=50))) + "\n")
+
+    # Another request sees the row, releases the settled hold and admits 10.
+    rc, other = _cli(tmp_path, root, [
+        "spend-ceiling", "--goal-id", GOAL_ID, "--admit", "--request-id", "req-b",
+        "--launch-bound-amount", "10", "--launch-bound-unit", "tokens",
+        "--launch-bound-source", "host", "--launch-bound-readback-id", "rb-2",
+    ])
+    assert rc == 0, other
+    assert other["decision"]["decision"] == "admit"
+    _, released = _cli(tmp_path, root, ["spend-ceiling", "--goal-id", GOAL_ID])
+    assert released["settlement_revision"] == pinned + 1
+
+    # The first request still holds its old observation (20). Pairing it with
+    # the released store would see 80 of headroom and admit 50 past the cap.
+    with pytest.raises(EffectRuntimeRejected) as caught:
+        effect_runtime_result("quota.spend_ceiling.manage", {
+            "runtime_root": str(root),
+            "goal_id": GOAL_ID,
+            "operation": "admit",
+            "request_id": "req-late",
+            "observations": {"": {"unit": "tokens", "observed": 20, "coverage": "complete"}},
+            "expected_settlement_revision": pinned,
+            "launch_bound": {"unit": "tokens", "amount": 50, "source": "host",
+                             "readback_id": "rb-late"},
+        })
+    assert "older settlement state" in str(caught.value)
+    _, after = _cli(tmp_path, root, ["spend-ceiling", "--goal-id", GOAL_ID])
+    assert [r["request_id"] for r in after["outstanding_reserved"]] == ["req-b"]
+
+    # A re-read grades the same launch against the total that counted the 50.
+    retried = effect_runtime_result("quota.spend_ceiling.manage", {
+        "runtime_root": str(root),
+        "goal_id": GOAL_ID,
+        "operation": "admit",
+        "request_id": "req-late",
+        "observations": {"": {"unit": "tokens", "observed": 70, "coverage": "complete"}},
+        "expected_settlement_revision": after["settlement_revision"],
+        "launch_bound": {"unit": "tokens", "amount": 50, "source": "host",
+                         "readback_id": "rb-late"},
+    })
+    assert retried["decision"]["decision"] == "deny", retried["decision"]
+    _, final = _cli(tmp_path, root, ["spend-ceiling", "--goal-id", GOAL_ID])
+    assert [r["request_id"] for r in final["outstanding_reserved"]] == ["req-b"]
+
+
 def test_settle_rejects_an_amount_the_run_usage_does_not_match(tmp_path: Path) -> None:
     rows = [_run("run-mismatch", ago=timedelta(hours=1), usage=_usage(input_tokens=40))]
     root = _runtime(tmp_path, rows)

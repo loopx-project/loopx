@@ -315,6 +315,61 @@ test("a settled reservation keeps headroom until its run usage is visible", () =
   assert.deepEqual(outstanding.map(r => r.request_id), ["req-next"]);
 }));
 
+test("a stale observation cannot pair with a hold another request released", () => withRoot(async root => {
+  await manageSpendCeiling({
+    runtime_root: root, goal_id: goal, operation: "configure", execute: true,
+    unit: "tokens", mode: "hard", window: "24h", amount: 100,
+    owner_reference: "owner", expected_revision: 0,
+  });
+  const start = await manageSpendCeiling({runtime_root: root, goal_id: goal, operation: "read"});
+  const pinned = start.settlement_revision as number;
+  await manageSpendCeiling({
+    runtime_root: root, goal_id: goal, operation: "admit", request_id: "req-lag",
+    observations: {"": {unit: "tokens", observed: 20, coverage: "complete"}},
+    expected_settlement_revision: pinned,
+    launch_bound: {unit: "tokens", amount: 50, source: "host", readback_id: "r1"},
+  });
+  await manageSpendCeiling({
+    runtime_root: root, goal_id: goal, operation: "settle", request_id: "req-lag",
+    run_id: "run-lag", actual_amount: 50, terminal_evidence: "host run captured",
+  });
+  // Another request sees the run row, releases the hold and admits 10.
+  const second = await manageSpendCeiling({
+    runtime_root: root, goal_id: goal, operation: "admit", request_id: "req-b",
+    observations: {"": {unit: "tokens", observed: 70, coverage: "complete"}},
+    visible_run_usage: {"run-lag": {tokens: 50}},
+    expected_settlement_revision: pinned,
+    launch_bound: {unit: "tokens", amount: 10, source: "host", readback_id: "r2"},
+  });
+  assert.equal((second.decision as Record<string, unknown>).decision, "admit");
+  assert.equal(second.settlement_revision, pinned + 1);
+  // The first request still holds its old observation (20). Pairing it with
+  // the released store would grade 80 of headroom and admit 50 past the cap.
+  await assert.rejects(
+    manageSpendCeiling({
+      runtime_root: root, goal_id: goal, operation: "admit", request_id: "req-a",
+      observations: {"": {unit: "tokens", observed: 20, coverage: "complete"}},
+      expected_settlement_revision: pinned,
+      launch_bound: {unit: "tokens", amount: 50, source: "host", readback_id: "r3"},
+    }),
+    /older settlement state/,
+  );
+  const read = await manageSpendCeiling({runtime_root: root, goal_id: goal, operation: "read"});
+  assert.deepEqual((read.outstanding_reserved as Record<string, unknown>[]).map(r => r.request_id),
+    ["req-b"]);
+  // Re-reading the same view rejects the launch instead of persisting it.
+  const retried = await manageSpendCeiling({
+    runtime_root: root, goal_id: goal, operation: "admit", request_id: "req-a",
+    observations: {"": {unit: "tokens", observed: 70, coverage: "complete"}},
+    expected_settlement_revision: read.settlement_revision as number,
+    launch_bound: {unit: "tokens", amount: 50, source: "host", readback_id: "r3"},
+  });
+  assert.equal((retried.decision as Record<string, unknown>).decision, "deny");
+  const after = await manageSpendCeiling({runtime_root: root, goal_id: goal, operation: "read"});
+  assert.deepEqual((after.outstanding_reserved as Record<string, unknown>[]).map(r => r.request_id),
+    ["req-b"]);
+}));
+
 test("a mixed read that releases the hold without counting it is refused", () => withRoot(async root => {
   await manageSpendCeiling({
     runtime_root: root, goal_id: goal, operation: "configure", execute: true,

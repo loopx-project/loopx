@@ -528,6 +528,12 @@ def handle_spend_ceiling_command(
                     )
                     payload["observations"] = observations
                     payload["rule_bindings"] = _rule_bindings(rules)
+                    # Pin the settlement state the readback reported. Another
+                    # request releasing a hold between this observation and the
+                    # locked write must force a re-read, never a stale grade.
+                    payload["expected_settlement_revision"] = int(
+                        readback.get("settlement_revision") or 0
+                    )
                 else:
                     visible = _visible_run_usage(root, args.goal_id, tracked)
                 if visible:

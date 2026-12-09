@@ -75,6 +75,10 @@ type Store = {
   revision: number;
   rules: Rule[];
   reservations: Reservation[];
+  /** Bumped whenever a settled reservation releases its hold. An observation
+   * read before that release cannot be paired with the newer store: it may
+   * still exclude the run's usage while the hold no longer covers it. */
+  settlement_revision: number;
 };
 
 function fail(message: string): never {
@@ -233,11 +237,16 @@ function settlementCovered(r: Reservation, usage: VisibleRunUsage,
  * grades the next launch. Until then it keeps occupying headroom. */
 function confirmSettlements(store: Store, usage: VisibleRunUsage,
   observations: SpendObservations): void {
+  let released = false;
   for (const r of store.reservations) {
     if (r.usage_visible || r.actual == null) continue;
     if (r.state !== "settled" && r.state !== "breached") continue;
-    if (settlementCovered(r, usage, observations)) r.usage_visible = true;
+    if (settlementCovered(r, usage, observations)) {
+      r.usage_visible = true;
+      released = true;
+    }
   }
+  if (released) store.settlement_revision++;
 }
 
 type RuleBinding = {
@@ -292,6 +301,8 @@ function decode(value: unknown, goal: string): Store {
     fail("spend ceiling store identity/schema mismatch");
   }
   const revision = nonNegative(p.revision, "revision");
+  const settlementRevision = p.settlement_revision == null
+    ? 0 : nonNegative(p.settlement_revision, "settlement_revision");
   if (!Array.isArray(p.rules)) fail("spend ceiling rules must be an array");
   const seen = new Set<string>();
   const rules = (p.rules as unknown[]).map(raw => {
@@ -352,7 +363,8 @@ function decode(value: unknown, goal: string): Store {
       decision: r.decision == null ? null : storedDecision(r.decision, goal, agentId),
     };
   });
-  return {schema_version: SPEND_CEILING_SCHEMA, goal_id: goal, revision, rules, reservations};
+  return {schema_version: SPEND_CEILING_SCHEMA, goal_id: goal, revision, rules, reservations,
+    settlement_revision: settlementRevision};
 }
 
 async function load(path: string, goal: string): Promise<Store> {
@@ -361,7 +373,7 @@ async function load(path: string, goal: string): Promise<Store> {
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
     return {schema_version: SPEND_CEILING_SCHEMA, goal_id: goal, revision: 0, rules: [],
-      reservations: []};
+      reservations: [], settlement_revision: 0};
   }
 }
 
@@ -652,6 +664,7 @@ function projection(store: Store, s: {goal_id: string; agent_id: string | null})
     goal_id: store.goal_id,
     agent_id: s.agent_id,
     configuration_revision: store.revision,
+    settlement_revision: store.settlement_revision,
     configured: rules.length > 0,
     rule: rule ? ruleView(rule) : null,
     contributing_rules: rules.map(ruleView),
@@ -696,6 +709,14 @@ export async function manageSpendCeiling(p: JsonObject): Promise<JsonObject> {
       // The CLI observes usage before this writes the reservation. A policy
       // change in that gap must not grade old usage against the new window.
       assertRuleBindings(ruleBindings(p.rule_bindings), rules);
+      const expectedSettlementRevision = p.expected_settlement_revision == null
+        ? null : nonNegative(p.expected_settlement_revision, "expected_settlement_revision");
+      if (expectedSettlementRevision !== null
+        && expectedSettlementRevision !== store.settlement_revision) {
+        // A release by another request frees a hold this observation may not
+        // count. Reject rather than grade stale usage against newer holds.
+        fail("observed spend was measured against an older settlement state; re-read and retry");
+      }
       const observed = observations(p.observations, rules);
       confirmSettlements(store, visibleRunUsage(p.visible_run_usage), observed);
       const units = new Set(rules.map(r => r.unit));
@@ -750,12 +771,14 @@ export async function manageSpendCeiling(p: JsonObject): Promise<JsonObject> {
         if (measured !== null && measured !== actual) {
           fail("settled actual_amount does not match the run's measured usage");
         }
+        const wasVisible = reservation.usage_visible;
         reservation.run_id = runId;
         reservation.actual = actual;
         reservation.terminal_evidence = evidence;
         reservation.usage_visible = settlementCovered(reservation, usage, settleObservations);
         reservation.state = reservation.bounded && actual > reservation.amount
           ? "breached" : "settled";
+        if (reservation.usage_visible && !wasVisible) store.settlement_revision++;
         confirmSettlements(store, usage, settleObservations);
         if (reservation.state === "breached") {
           await atomicWriteJson(path, store);
