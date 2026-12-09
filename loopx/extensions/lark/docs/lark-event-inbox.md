@@ -101,9 +101,16 @@ as an empty inbox. Hook failure is isolated from ordinary Goal state, but it is
 visible in `turn_start_capability_hook_dispatch` and does not claim that Agent
 reading occurred.
 
-The feature is default-off. Enable it only with `configured_chat_all` and
-`material_review.enabled=true` on every route, so every newly accepted message
-enters an Agent semantic-triage lane rather than being synchronized and ignored:
+The feature is default-off. Enable it with `configured_chat_all` when at least
+one collector route enables `material_review.enabled=true` or
+`reply.enabled=true`, so synced messages enter an Agent semantic-triage or
+reply lane rather than being synchronized and ignored. On mixed multi-route
+collectors, routes with `material_review.enabled=true` triage and acknowledge
+every non-self message, routes with `reply.enabled=true` (and
+`material_review.enabled=false`) acknowledge and trigger Agent reads only for
+addressed messages (mentions or verified replies to the bot, including
+thread/topic replies under a bot-authored root message), and passive read-only
+routes with both disabled are skipped by turn-start sync:
 
 ```json
 {
@@ -136,7 +143,8 @@ small overlap. Inbox `message_id` deduplication makes the overlap replay-safe.
 When a page reports `has_more`, later turns resume the same private page token
 before opening a new window. The initial lookback is bounded to seven days,
 the overlap to five minutes, and each route reads at most one 50-message page
-per turn. Cursor and single-flight lock identity combine the public-safe route
+per turn (reconciling any pending WebSocket-captured inbox backlog within the
+same `page_size` work budget per turn via a private route backlog cursor). Cursor and single-flight lock identity combine the public-safe route
 key with a digest of the configured profile, chat, inbox config, inbox path,
 and capture scope. Two Agent-scoped collectors may therefore reuse a semantic
 route key without sharing progress or permanently rejecting each other's

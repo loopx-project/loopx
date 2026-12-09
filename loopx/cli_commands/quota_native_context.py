@@ -286,7 +286,7 @@ def project_saved_context_capture(
                 maybe_prune_for_capture_location(
                     prune_base,
                     runtime_root=prune_base.parent,
-                    protected_names=protected_context_delivery_names(
+                    protected_names=lambda: protected_context_delivery_names(
                         prune_base,
                         path,
                         getattr(args, "reference_file", None),
@@ -700,6 +700,7 @@ def handle_native_context_command(args: argparse.Namespace, *, print_payload: Ca
                 pass
         return 0 if payload["ok"] else 1
     if args.quota_command == "context-read":
+        from ..cli_runtime import report_json_text
         from ..command_invocation import current_loopx_cli_argv
         from ..control_plane.goals.peer_coordination_digest_source import (
             maybe_commit_captured_peer_coordination_cursor,
@@ -713,7 +714,18 @@ def handle_native_context_command(args: argparse.Namespace, *, print_payload: Ca
             reader_argv=current_loopx_cli_argv(),
             delivery_proof=delivery_proof,
         )
-        print_payload(payload, args.format, lambda value: str(value.get("content", value.get("reason", ""))))
+
+        def markdown(value: dict[str, object]) -> str:
+            if not args.reference_file or not value["ok"]:
+                return str(value.get("content", value.get("reason", "")))
+            page = dict(value)
+            advice = page.pop("next_probe_instruction", None)
+            record = report_json_text(page)
+            # Preserve one complete page record for native consumption. The
+            # separate advice is shorter than its budgeted JSON field.
+            return record + "\n\n" + advice if isinstance(advice, str) else record
+
+        print_payload(payload, args.format, markdown)
         sys.stdout.flush()
         if payload.get("ok") is True:
             try:

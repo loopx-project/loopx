@@ -291,6 +291,34 @@ test("malformed stale lock owners are reclaimable without path traversal", async
   assert.equal(await releaseFileMutationLock(target, acquired.token), true);
 });
 
+test("invalid UTF-8 follows the same publication grace and reclaim path as malformed JSON", async (t) => {
+  const root = await workspace(t);
+  const target = join(root, "state");
+  const lockPath = `${target}.ts-effect.lock`;
+  const owner = {pid: process.pid, token: "valid-\uFFFD"};
+  await writeFile(lockPath, JSON.stringify(owner));
+  assert.deepEqual(await mutationLockOwner(target), owner);
+
+  // Lossy UTF-8 decoding would still leave a parseable record with a live PID.
+  const truncated = Buffer.concat([
+    Buffer.from(`{"pid":${process.pid},"token":"truncated-`),
+    Buffer.from([0xc3]),
+    Buffer.from('"}'),
+  ]);
+  await writeFile(lockPath, truncated);
+  assert.equal(await mutationLockOwner(target), null);
+  await assert.rejects(acquireFileMutationLock(target, process.pid, 0), {code: "mutation_lock_timeout"});
+  assert.deepEqual(await readFile(lockPath), truncated);
+
+  const old = new Date(Date.now() - 60_000);
+  await utimes(lockPath, old, old);
+  const acquired = await acquireFileMutationLock(target, process.pid, 0);
+  assert.deepEqual(await mutationLockOwner(target), {pid: process.pid, token: acquired.token});
+  await assert.rejects(acquireFileMutationLock(target, process.pid, 0), {code: "mutation_lock_timeout"});
+  assert.equal(await releaseFileMutationLock(target, acquired.token), true);
+  await assert.rejects(stat(lockPath), {code: "ENOENT"});
+});
+
 test("blank mutation lock tokens are not treated as valid owners", async (t) => {
   const root = await workspace(t);
   const target = join(root, "state");

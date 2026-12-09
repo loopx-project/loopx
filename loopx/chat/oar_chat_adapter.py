@@ -18,11 +18,12 @@ from typing import Any, Callable
 import uuid
 
 from ..chat import VisibleResponseStreamFilter, _turn_prompt, parse_agent_response
-from ..chat_agent import CodexChatAgentError, _host_tool_gate
+from ..chat_agent import CodexChatAgentError, CodexChatTimeoutError, _host_tool_gate
 from ..hosts.oar_client import (
     OAR_TERMINAL_SESSION_REJECTIONS,
     OarHostError,
     OarSessionClient,
+    _bound_live_status,
     default_oar_client,
     is_oar_root_event,
     oar_session_is_live,
@@ -98,11 +99,14 @@ class OarChatAdapter:
     service_tier: str | None = None
     resumed: bool = False
     permission_mode: str = "read_only"
+    idle_timeout_sec: float | None = 600.0
+    hard_timeout_sec: float | None = None
     oar_client: OarSessionClient | None = None
     oar_scripted_turns: list[dict[str, Any]] | None = None
     _oar_session_key: str | None = field(default=None, init=False, repr=False)
     _turns: OarChatTurns = field(default_factory=OarChatTurns, init=False, repr=False)
     _unhealthy: bool = field(default=False, init=False, repr=False)
+    _turn_prompt_primed: bool = field(default=False, init=False, repr=False)
     _launch_guard: Callable[[], AbstractContextManager[None]] | None = field(default=None, init=False, repr=False)
     lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
 
@@ -134,6 +138,8 @@ class OarChatAdapter:
         model: str | None = None,
         reasoning_effort: str | None = None,
         permission_mode: str = "read_only",
+        idle_timeout_sec: float | None = 600.0,
+        hard_timeout_sec: float | None = None,
         oar_client: OarSessionClient | None = None,
         oar_scripted_turns: list[dict[str, Any]] | None = None,
     ) -> "OarChatAdapter":
@@ -162,6 +168,8 @@ class OarChatAdapter:
             requested_reasoning_effort=reasoning_effort,
             resumed=bool(resume_thread_id),
             permission_mode=permission_mode,
+            idle_timeout_sec=idle_timeout_sec,
+            hard_timeout_sec=hard_timeout_sec,
             oar_client=oar_client,
             oar_scripted_turns=oar_scripted_turns,
         )
@@ -415,13 +423,54 @@ class OarChatAdapter:
                     visible_delta_count += 1
                     emit("answer.delta", {"text": visible})
 
-        prompt = message if raw_prompt else _turn_prompt(message, context_summary=self.context_summary)
+        runtime_profile = (
+            "trusted_owner"
+            if self.permission_mode == "unrestricted_explicit"
+            else "restricted"
+        )
+        prompt = (
+            message
+            if raw_prompt
+            else _turn_prompt(
+                message,
+                context_summary=self.context_summary,
+                runtime_profile=runtime_profile,
+                session_primed=self._turn_prompt_primed,
+            )
+        )
         try:
             prompt_result = turn.prompt(
-                client, session_key, lambda: {"sessionKey": session_key, "input": prompt},
-                on_event=on_stream_event, timeout=600.0, launch_guard=launch_guard,
+                client,
+                session_key,
+                lambda: {"sessionKey": session_key, "input": prompt},
+                on_event=on_stream_event,
+                timeout=self.hard_timeout_sec,
+                idle_timeout=self.idle_timeout_sec,
+                launch_guard=launch_guard,
             )
         except OarHostError as exc:
+            if exc.code == "oar_abort_unconfirmed":
+                self._unhealthy = True
+                raise self._unconfirmed_timeout_error(turn.id, cause=exc)
+            if exc.code in {"oar_prompt_timeout", "oar_idle_timeout"} or exc.failure_kind == "executor_timeout":
+                if not self._confirm_session_turn_stopped(client, session_key):
+                    turn.mark_unconfirmed(client, session_key)
+                    self._unhealthy = True
+                    raise self._unconfirmed_timeout_error(turn.id, cause=exc)
+                # Cancellation/terminal state is confirmed; keep the persistent
+                # OAR session healthy for subsequent turns.
+                hard_expired = exc.code != "oar_idle_timeout" and self.hard_timeout_sec is not None
+                error_code = "hard_timeout" if hard_expired else "idle_timeout"
+                summary = (
+                    f"{self.display_name} turn reached its hard time limit."
+                    if hard_expired
+                    else f"{self.display_name} turn stopped producing activity."
+                )
+                raise CodexChatTimeoutError(
+                    summary,
+                    error_code=error_code,
+                    gate=_host_tool_gate(summary, "Interrupt the turn or retry in the same session."),
+                ) from exc
             self._unhealthy = True
             raise _oar_chat_error(
                 self.display_name,
@@ -486,6 +535,8 @@ class OarChatAdapter:
                 f"{self.display_name} completed without returning an answer.",
                 error_code="provider_empty_response",
             )
+        if not raw_prompt:
+            self._turn_prompt_primed = True
         if not parts and result_text:
             visible = display_filter.feed(result_text)
             if visible:
@@ -507,8 +558,41 @@ class OarChatAdapter:
         emit("answer.final", {"response": response})
         return response
 
+    def _confirm_session_turn_stopped(self, client: OarSessionClient, session_key: str) -> bool:
+        telemetry_fn = getattr(client, "session_telemetry", None)
+        if not callable(telemetry_fn):
+            return True
+        try:
+            telemetry = telemetry_fn(session_key, status_only=True, timeout=0.5)
+        except OarHostError as exc:
+            return exc.code in OAR_TERMINAL_SESSION_REJECTIONS
+        except (TimeoutError, OSError):
+            return False
+        if not isinstance(telemetry, dict):
+            return False
+        live = _bound_live_status(telemetry, session_key)
+        return (live is not None and live.get("kind") == "idle") or telemetry.get("exited") is True
+
+    def _unconfirmed_timeout_error(self, turn_id: str, *, cause: BaseException) -> CodexChatAgentError:
+        summary = (
+            f"{self.display_name} turn timed out and cancellation of turn '{turn_id}' remains unconfirmed."
+        )
+        err = _oar_chat_error(
+            self.display_name,
+            summary,
+            error_code="oar_abort_unconfirmed",
+            action="Inspect or interrupt the active turn before sending a new prompt; do not retry in this session until it stops.",
+        )
+        err.__cause__ = cause
+        return err
+
     def interrupt_turn(self, turn_id: str | None = None) -> None:
+        was_unconfirmed = self._turns.has_unconfirmed(turn_id)
         self._turns.interrupt(turn_id)
+        if was_unconfirmed and not self._turns.has_unconfirmed():
+            with self.lock:
+                if self._oar_session_key is not None:
+                    self._unhealthy = False
 
     def close_session(self) -> None:
         with self.lock:
