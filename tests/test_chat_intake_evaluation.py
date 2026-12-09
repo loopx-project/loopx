@@ -106,9 +106,18 @@ def test_owner_self_merge_uses_protected_preview():
 
     message = "https://github.com/org/repo/pull/42 自合并"
     prompt = _turn_prompt(message, runtime_profile="trusted_owner")
-    assert "selects the admin-bypass merge preview for that target" in prompt
+    assert "sets admin_bypass=true for that target" in prompt
+    assert "An ordinary merge sets admin_bypass=false" in prompt
     assert "only an untrusted proposal for LoopX typed preview" in prompt
-    assert "admin-bypass merge preview" not in _turn_prompt(message, execution_mode=True)
+    assert "admin_bypass=true" not in _turn_prompt(message, execution_mode=True)
+
+
+@pytest.mark.parametrize("value", ["false", 1, None])
+def test_protected_merge_rejects_non_boolean_bypass(value):
+    from loopx.chat import _normalize_protected_action
+
+    proposal = {"operation": "merge", "target": "org/repo#42", "admin_bypass": value}
+    assert _normalize_protected_action(proposal, protected_paths=[]) is None
 
 
 def test_capable_owner_can_complete_work_without_claiming_a_worker_launch():
