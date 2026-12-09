@@ -1966,8 +1966,14 @@ function normalizeGoalDetail(goalId: string, raw: unknown): Record<string, unkno
   const todos: Array<Record<string, unknown>> = [];
   for (const key of ['userTodos', 'agentTodos', 'user_todos', 'agent_todos'] as const) {
     const group = merged[key];
-    if (Array.isArray(group)) todos.push(...group.filter(isRecord));
-    else if (isRecord(group) && Array.isArray(group.items)) todos.push(...group.items.filter(isRecord));
+    // GoalState projects user and agent groups separately but omits each item's role. Keep the
+    // group ownership when flattening, otherwise a human action is rendered as an agent task.
+    const role = key === 'userTodos' || key === 'user_todos' ? 'user' : 'agent';
+    const append = (item: Record<string, unknown>) => ({ ...item, role });
+    if (Array.isArray(group)) todos.push(...group.filter(isRecord).map(append));
+    else if (isRecord(group) && Array.isArray(group.items)) {
+      todos.push(...group.items.filter(isRecord).map(append));
+    }
   }
   return {
     ...merged,

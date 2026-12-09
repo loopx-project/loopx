@@ -1,6 +1,7 @@
 import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
+import { createRequire } from 'node:module';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -111,7 +112,7 @@ async function startApi(probeValue = { current: 3 }) {
     return payload;
   }
 
-  return { service, api, values: probeValue };
+  return { service, api, base, values: probeValue };
 }
 
 test('Goal surface HTTP roundtrip: synthesized, PUT/GET, actions, validation errors, and DELETE', async () => {
@@ -315,8 +316,8 @@ test('Stitch loop HTTP roundtrip covers CRUD, probe, ingest, decision, build, PR
   });
 });
 
-test('Stateless MCP JSON-RPC exposes the seven tools over HTTP and keeps writes gated by Goal', async () => {
-  const { api } = await startApi();
+test('Stateless MCP JSON-RPC exposes the seven tools over HTTP and stdio and keeps writes gated by Goal', async () => {
+  const { api, base } = await startApi();
   const repo = makeRepo();
   const created = await api('/api/loopx/stitch-loops', {
     body: {
@@ -408,4 +409,54 @@ test('Stateless MCP JSON-RPC exposes the seven tools over HTTP and keeps writes 
     body: { jsonrpc: '2.0', id: 9, method: 'not/a/method' },
   });
   assert.equal(missing.error.code, -32601);
+
+  // A strict stdio host discovers and calls the same production bridge through the daemon,
+  // rather than opening a second ProductLoopsService and racing the authoritative store.
+  const require = createRequire(import.meta.url);
+  const tsxLoader = require.resolve('tsx');
+  const stdioMessages = [
+    { jsonrpc: '2.0', id: 20, method: 'initialize', params: { protocolVersion: '2024-11-05' } },
+    { jsonrpc: '2.0', method: 'notifications/initialized' },
+    { jsonrpc: '2.0', id: 21, method: 'tools/list', params: {} },
+    {
+      jsonrpc: '2.0', id: 22, method: 'tools/call',
+      params: { name: 'loop_list', arguments: {} },
+    },
+    {
+      jsonrpc: '2.0', id: 23, method: 'tools/call',
+      params: { name: 'loop_ingest_signal', arguments: { loopId, payload: { title: 'stdio write denied' } } },
+    },
+  ];
+  const stdio = await new Promise<{ stdout: string; stderr: string }>((resolve, reject) => {
+    const child = execFile(process.execPath, [
+      '--import', tsxLoader,
+      join(import.meta.dirname, '..', 'src', 'stitch-mcp-stdio.ts'),
+    ], {
+      encoding: 'utf8',
+      timeout: 20_000,
+      maxBuffer: 4 * 1024 * 1024,
+      env: {
+        ...process.env,
+        LOOPX_STITCH_MCP_URL: `${base}/api/loopx/stitch-mcp`,
+        LOOPX_STITCH_GOAL_ID: 'goal-mcp',
+        LOOPX_STITCH_ALLOW_WRITES: '0',
+      },
+    }, (error, stdout, stderr) => {
+      if (error) reject(new Error(`${error.message}\n${stdout}\n${stderr}`));
+      else resolve({ stdout, stderr });
+    });
+    child.stdin.end(`${stdioMessages.map(message => JSON.stringify(message)).join('\n')}\n`);
+  });
+  const responses = stdio.stdout.split('\n').filter(Boolean).map(line => JSON.parse(line));
+  const byId = new Map(responses.map(response => [response.id, response]));
+  assert.equal(byId.get(20)?.result.serverInfo.name, 'loopx-stitch-loops');
+  assert.deepEqual(byId.get(21)?.result.tools.map((tool: any) => tool.name), [
+    'loop_list', 'loop_get_context', 'loop_get_suggestions', 'loop_ingest_signal',
+    'loop_submit_solution', 'loop_link_pr', 'goal_surface_put',
+  ]);
+  assert.equal(byId.get(22)?.result.structuredContent.ok, true);
+  assert.equal(byId.get(22)?.result.structuredContent.loops.length, 1);
+  assert.equal(byId.get(22)?.result.structuredContent.loops[0].goalId, 'goal-mcp');
+  assert.equal(byId.get(23)?.result.isError, true);
+  assert.match(byId.get(23)?.result.content[0].text, /write-gated/);
 });

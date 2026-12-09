@@ -165,12 +165,23 @@ test('probe → options → selection → sandbox build/PR → reflection persis
   const beforeReflection = h.service.buildGoalSurfaceDataModel('goal-1', {
     title: 'Core-owned Goal title',
     userTodos: [{ id: 'todo-1', title: 'Confirm acceptance', status: 'open' }],
+    agentTodos: {
+      total: 1,
+      open: 1,
+      complete: true,
+      items: [{ id: 'todo-2', text: 'Verify the implementation', status: 'open' }],
+    },
   }, 'review');
   assert.equal(beforeReflection.goal.title, 'Core-owned Goal title');
   assert.equal(beforeReflection.metric.current, 3);
   assert.equal(beforeReflection.selectedSolutionId, 'targeted-remediation');
   assert.match(beforeReflection.pr?.url ?? '', /\/pull\/42$/);
-  assert.ok(beforeReflection.checklist.some(item => item.id === 'todo-todo-1'));
+  const coreUserTodo = beforeReflection.checklist.find(item => item.id === 'todo-todo-1');
+  const coreAgentTodo = beforeReflection.checklist.find(item => item.id === 'todo-todo-2');
+  assert.ok(coreUserTodo, 'Core user todo is projected');
+  assert.equal(coreUserTodo.owner, 'human');
+  assert.ok(coreAgentTodo, 'Core agent todo group is projected');
+  assert.equal(coreAgentTodo.owner, 'agent');
   assert.ok(beforeReflection.checklist.some(item => item.id === 'human-merge'));
   assert.ok(beforeReflection.evidence.some(item => item.title === 'Verification disabled'));
 
