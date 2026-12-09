@@ -64,6 +64,8 @@
   border-radius: 50%;
   background: var(--accent);
 }
+.goal-evidence-point[data-fork='true']::after { border-radius: 1px; transform: rotate(45deg); }
+.goal-evidence-point[data-unknown='true']::after { background: var(--surface); border-color: var(--muted); }
 .goal-evidence-point[data-refuted='true']::after { background: var(--muted); }
 .goal-evidence-point[aria-pressed='true']::after { box-shadow: 0 0 0 2px var(--text); }
 .goal-evidence-selection { font-size: 13px; }

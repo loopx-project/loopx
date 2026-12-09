@@ -1172,6 +1172,11 @@ def test_checkpoint_ratchet_git_tree_multi_file_rollback_and_dead_end_ledger_cli
     assert preview["workspace_restored"] is False
     assert preview["decision"]["ratchet_trigger"] == "yardstick_cliff_or_reversal"
     assert (src_dir / "untracked_scratch.py").exists()
+    from loopx.capabilities.explore.checkpoint_ratchet import read_checkpoint_ratchet_overview
+
+    solo = read_checkpoint_ratchet_overview(runtime, GOAL_ID)["series"][0]
+    assert [point["value"] for point in solo["points"]] == [75]
+    assert solo["points"][0]["retained"]["tree_oid"] == incumbent_tree
 
     # Execute mode atomically restores incumbent tree, removes untracked_scratch.py, and keeps .loopx/.local intact!
     rc, cp2 = _run_cli(
@@ -1191,6 +1196,12 @@ def test_checkpoint_ratchet_git_tree_multi_file_rollback_and_dead_end_ledger_cli
     assert cp2["restored_tree_oid"] == incumbent_tree
     assert cp2["restored_tree_verified"] is True
     assert cp2["decision"]["should_fork_session"] is True
+    overview = read_checkpoint_ratchet_overview(runtime, GOAL_ID)
+    attempted, retained = overview["series"][0]["points"][-1], overview["series"][0]["points"][0]
+    assert attempted["value"] == 45 and attempted["restored"]
+    assert attempted["fork_proposed"] and attempted["retained"] == retained["retained"]
+    assert attempted["retained"]["value"] == 75
+    assert not overview["partial"]
     assert not (src_dir / "untracked_scratch.py").exists()
     assert (src_dir / "kernel.py").read_text(encoding="utf-8") == "VALUE = 25\n"
     assert (src_dir / "helper.py").read_text(encoding="utf-8") == "FACTOR = 3\n"

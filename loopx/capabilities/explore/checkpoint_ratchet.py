@@ -20,10 +20,15 @@ import subprocess
 import tempfile
 from typing import Any
 
+from ...control_plane.runtime.file_paths import open_binary_read_sharing_delete
 from .quantitative_planning import _as_dict, _as_list, _call_ts_owner
 
 CHECKPOINT_RATCHET_REPORT_SCHEMA = "loopx_explore_checkpoint_ratchet_report_v0"
 CHECKPOINT_RATCHET_STORE_SCHEMA = "loopx_explore_checkpoint_ratchet_store_v0"
+_OVERVIEW_PREFIX = '{"overview": '
+_OVERVIEW_BYTES = 128 * 1024
+_OVERVIEW_SERIES = 4
+_OVERVIEW_POINTS = 16
 _GIT_OID_RE = re.compile(r"^[0-9a-f]{40}$")
 _SAFE_REF_TOKEN_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _PROTECTED_PREFIXES = (".loopx", ".local", ".git")
@@ -416,8 +421,72 @@ def _load_ratchet_store(runtime_root: Path, goal_id: str) -> dict[str, Any]:
     }
 
 
-def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+def read_checkpoint_ratchet_overview(runtime_root: Path, goal_id: str) -> dict[str, Any] | None:
+    """Read the compact view at the start of the same atomically written store."""
+    path = _ratchet_store_path(runtime_root, goal_id)
+    try:
+        with open_binary_read_sharing_delete(path) as handle:
+            # Legacy state has archived checkpoints, but no per-attempt
+            # executed decisions. Do not reconstruct them from scores.
+            start = handle.read(len(_OVERVIEW_PREFIX))
+            if start != _OVERVIEW_PREFIX.encode("ascii"):
+                return None
+            preview = handle.read(_OVERVIEW_BYTES).decode("ascii", errors="replace")
+            value, _ = json.JSONDecoder().raw_decode(preview)
+    except FileNotFoundError:
+        return None
+    if not isinstance(value, dict) or value.get("goal_id") != goal_id:
+        raise ValueError("checkpoint overview Goal mismatch")
+    return value
+
+
+def _checkpoint_plot_point(
+    latest: dict[str, Any],
+    incumbent: dict[str, Any],
+    prior: list[Any],
+    *,
+    workspace_restored: bool,
+    fork_proposed: bool,
+) -> dict[str, Any]:
+    """Project recorded values and transition flags without computing a decision."""
+    # At a scope change, an older incumbent from the node may still exist.
+    # Require the same source to have been observed in this series.
+    observed = {key: latest[key] for key in ("checkpoint_id", "candidate_ref", "tree_oid")}
+    observed["value"] = latest["authoritative_value"]
+    candidates = [item["retained"] for item in prior if isinstance(item.get("retained"), dict)]
+    retained = next((
+        point for point in reversed([*candidates, observed])
+        if point["checkpoint_id"] == incumbent.get("checkpoint_id")
+        and point["tree_oid"] == incumbent.get("tree_oid")
+    ), None)
+    return {
+        **observed,
+        "verification_passed": latest["verification_passed"],
+        "retained": retained,
+        "restored": workspace_restored,
+        "fork_proposed": fork_proposed,
+    }
+
+
+def _checkpoint_overview(goal_id: str, nodes: dict[str, Any]) -> dict[str, Any]:
+    populated = [
+        {"node_id": node_id, **overview}
+        for node_id, node in nodes.items()
+        if isinstance(overview := _as_dict(node).get("overview"), dict)
+    ]
+    return {"goal_id": goal_id, "series": populated[-_OVERVIEW_SERIES:][::-1],
+            "partial": len(populated) < len(nodes) or len(populated) > _OVERVIEW_SERIES}
+
+
+def _atomic_write_json(path: Path, payload: dict[str, Any], *, compact_overview: bool = False) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
+    overview = None
+    if compact_overview:
+        # The preview uses only typed metric fields and fixed-size checkpoint
+        # identifiers. Keep the archived state behind a bounded first member.
+        overview = json.dumps(payload["overview"], ensure_ascii=True, separators=(",", ":"))
+        if len(overview) > _OVERVIEW_BYTES:
+            overview = json.dumps({"goal_id": payload["goal_id"], "series": [], "partial": True})
     with tempfile.NamedTemporaryFile(
         "w",
         encoding="utf-8",
@@ -426,7 +495,14 @@ def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
         suffix=".tmp",
         delete=False,
     ) as fh:
-        json.dump(payload, fh, indent=2, ensure_ascii=False)
+        if overview is not None:
+            fh.write(_OVERVIEW_PREFIX + overview + ",\n")
+            remainder = {key: value for key, value in payload.items() if key != "overview"}
+            chunks = json.JSONEncoder(indent=2, ensure_ascii=False).iterencode(remainder)
+            next(chunks)  # The header already opened the object.
+            fh.writelines(chunks)
+        else:
+            json.dump(payload, fh, indent=2, ensure_ascii=False)
         fh.write("\n")
         tmp_path = Path(fh.name)
     os.replace(tmp_path, path)
@@ -599,7 +675,19 @@ def run_goal_checkpoint_ratchet(
             updated_dead_ends.append(new_de)
 
         nodes = dict(_as_dict(store.get("nodes")))
+        previous = _as_dict(_as_dict(nodes.pop(node_id, None)).get("overview"))
+        profile = _as_dict(decision["authoritative"])
+        prior_points = _as_list(previous.get("points")) if previous.get("profile") == profile else []
+        point = _checkpoint_plot_point(
+            _as_dict(decision["latest_checkpoint"]), inc_cp, prior_points,
+            workspace_restored=workspace_restored, fork_proposed=decision["should_fork_session"] is True,
+        )
+        points = [item for item in prior_points if item["checkpoint_id"] != checkpoint_id]
+        points.append(point)
         nodes[node_id] = {
+            "overview": {"profile": profile, "points": points[-_OVERVIEW_POINTS:],
+                         "partial": previous.get("partial") is True or len(points) > _OVERVIEW_POINTS
+                         or len(points) < len(all_checkpoints)},
             "node_id": node_id,
             "authoritative": authoritative,
             "proxy": proxy,
@@ -614,7 +702,8 @@ def run_goal_checkpoint_ratchet(
             },
         }
         store["nodes"] = nodes
-        _atomic_write_json(_ratchet_store_path(runtime_root, goal_id), store)
+        store["overview"] = _checkpoint_overview(goal_id, nodes)
+        _atomic_write_json(_ratchet_store_path(runtime_root, goal_id), store, compact_overview=True)
 
         local_loopx_dir = root / ".loopx"
         if local_loopx_dir.is_dir():

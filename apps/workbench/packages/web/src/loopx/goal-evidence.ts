@@ -1,4 +1,4 @@
-import { executionMeasurementError } from '../../../../../../loopx/control_plane/capabilities/explore_measurements.ts';
+import { executionMeasurementError, normalizeExploreMetricProfile, type ExploreMetricProfile } from '../../../../../../loopx/control_plane/capabilities/explore_measurements.ts';
 import { ActionError } from './actions';
 import {
   measurementComparisonKey,
@@ -8,15 +8,85 @@ import {
 } from './explore';
 import { loopxApiPath } from './host-url';
 
-type EvidencePage = { items: ExploreHistoryEvent[]; partial: boolean };
+type EvidencePage = { items: ExploreHistoryEvent[]; ratchets: MetricSeries[]; partial: boolean };
 type MetricPoint = {
   id: string;
-  value: number;
+  title: string;
+  reference: string;
+  value: number | null;
   best: number | null;
-  finding: ExploreHistoryEvent;
-  measurement: RawExploreMeasurement;
+  retained?: { title: string; reference: string; tree: string };
+  tree?: string;
+  rejected: boolean;
+  restored?: boolean;
+  forkProposed?: boolean;
 };
-export type MetricSeries = { key: string; profile: RawExploreMeasurement; points: MetricPoint[] };
+export type MetricSeries = {
+  key: string;
+  nodeId: string;
+  profile: ExploreMetricProfile;
+  points: MetricPoint[];
+  variant: 'findings' | 'ratchet';
+  partial?: boolean;
+};
+
+function record(value: unknown): Record<string, unknown> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid checkpoint evidence');
+  return value as Record<string, unknown>;
+}
+
+function text(value: unknown): string {
+  if (typeof value !== 'string' || !value) throw new Error('Missing checkpoint evidence identity');
+  return value;
+}
+
+function measurement(value: unknown): number | null {
+  if (value === null || typeof value === 'number' && Number.isFinite(value)) return value;
+  throw new Error('Invalid checkpoint measurement');
+}
+
+export function parseRatchetOverview(raw: unknown, goalId: string): { series: MetricSeries[]; partial: boolean } {
+  if (raw == null) return { series: [], partial: false };
+  const page = record(raw);
+  if (page.goal_id !== goalId || !Array.isArray(page.series) || page.series.length > 4 || typeof page.partial !== 'boolean') {
+    throw new Error('Invalid checkpoint evidence scope or coverage');
+  }
+  return {
+    partial: page.partial,
+    series: page.series.map((input): MetricSeries => {
+      const series = record(input);
+      const profile = normalizeExploreMetricProfile(series.profile);
+      if (!Array.isArray(series.points) || series.points.length === 0 || series.points.length > 16 || typeof series.partial !== 'boolean') {
+        throw new Error('Invalid checkpoint series coverage');
+      }
+      const points = series.points.map((inputPoint): MetricPoint => {
+        const entry = record(inputPoint);
+        const retained = entry.retained == null ? null : record(entry.retained);
+        const title = text(entry.checkpoint_id);
+        const tree = text(entry.tree_oid);
+        if (typeof entry.verification_passed !== 'boolean' || typeof entry.restored !== 'boolean' || typeof entry.fork_proposed !== 'boolean') {
+          throw new Error('Invalid checkpoint transition evidence');
+        }
+        return {
+          id: JSON.stringify([title, tree]),
+          title,
+          reference: text(entry.candidate_ref),
+          tree,
+          value: measurement(entry.value),
+          best: retained ? measurement(retained.value) : null,
+          retained: retained ? {
+            title: text(retained.checkpoint_id), reference: text(retained.candidate_ref), tree: text(retained.tree_oid),
+          } : undefined,
+          rejected: entry.restored || !entry.verification_passed,
+          restored: entry.restored,
+          forkProposed: entry.fork_proposed,
+        };
+      });
+      const nodeId = text(series.node_id);
+      return { key: JSON.stringify(['ratchet', nodeId, profile]), nodeId, profile, points, variant: 'ratchet', partial: series.partial };
+    }),
+  };
+}
 
 export async function fetchRecentGoalEvidence(
   token: string | undefined, goalId: string, signal: AbortSignal,
@@ -34,11 +104,13 @@ export async function fetchRecentGoalEvidence(
     throw new ActionError(502, 'goal_evidence_scope', 'Goal evidence scope or coverage changed');
   }
   if (!body.available) return null;
-  return { items: parseExploreHistoryPage(body, goalId).items, partial: body.partial };
+  const ratchet = parseRatchetOverview(body.ratchets, goalId);
+  return { items: parseExploreHistoryPage(body, goalId).items, ratchets: ratchet.series, partial: body.partial || ratchet.partial };
 }
 
 export function projectGoalEvidence(items: readonly ExploreHistoryEvent[]) {
-  const groups = new Map<string, { profile: RawExploreMeasurement; points: Map<string, MetricPoint> }>();
+  type Observation = MetricPoint & { value: number; confirmed: boolean };
+  const groups = new Map<string, { nodeId: string; profile: RawExploreMeasurement; points: Map<string, Observation> }>();
   const milestones = new Map<string, ExploreHistoryEvent>();
   for (const finding of items) {
     if (finding.event_kind !== 'finding') continue;
@@ -49,28 +121,30 @@ export function projectGoalEvidence(items: readonly ExploreHistoryEvent[]) {
     for (const measurement of measurements) {
       if (measurement.value === null) continue;
       const key = JSON.stringify([finding.node_id, measurementComparisonKey(measurement)]);
-      const points = groups.get(key)?.points ?? new Map<string, MetricPoint>();
+      const points = groups.get(key)?.points ?? new Map<string, Observation>();
       const id = JSON.stringify([measurement.candidate_ref, measurement.evidence_ref]);
-      points.set(id, { id, value: measurement.value, best: null, finding, measurement });
+      points.set(id, { id, value: measurement.value, best: null, title: finding.title,
+        reference: measurement.evidence_ref, confirmed: finding.status === 'confirmed', rejected: finding.status === 'refuted' });
       // Recency follows the evidence window's append order.
       groups.delete(key);
-      groups.set(key, { profile: measurement, points });
+      groups.set(key, { nodeId: finding.node_id, profile: measurement, points });
     }
   }
 
-  const series: MetricSeries[] = [...groups].reverse().map(([key, { profile, points }]) => {
+  const series: MetricSeries[] = [...groups].slice(-8).reverse().map(([key, { nodeId, profile, points }]) => {
     let best: number | null = null;
     const observed = [...points.values()].map(point => {
-      if (point.finding.status === 'confirmed'
+      if (point.confirmed
           && (best === null || (profile.higher_is_better ? point.value > best : point.value < best))) {
         best = point.value;
       }
       return { ...point, best };
     });
-    return { key, profile, points: observed.slice(-16) };
+    return { key, nodeId, profile, points: observed.slice(-16), variant: 'findings', partial: points.size > 16 };
   });
   return {
     series,
+    partial: groups.size > series.length,
     milestones: [...milestones.values()].reverse()
       .filter(finding => finding.status === 'confirmed' && finding.evidence_refs.length > 0).slice(0, 4),
   };
