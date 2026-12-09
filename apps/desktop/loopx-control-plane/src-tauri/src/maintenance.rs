@@ -56,14 +56,18 @@ struct RuntimeRetry {
 #[derive(Default)]
 struct ServiceRetry {
     failures: u32,
+    consecutive_same_code_failures: u32,
     last_code: Option<&'static str>,
     next_attempt: Option<Instant>,
 }
 
 impl ServiceRetry {
     fn failed(&mut self, now: Instant, code: &'static str) {
-        if self.last_code != Some(code) {
-            self.failures = 0;
+        if self.last_code == Some(code) {
+            self.consecutive_same_code_failures =
+                self.consecutive_same_code_failures.saturating_add(1);
+        } else {
+            self.consecutive_same_code_failures = 1;
             self.last_code = Some(code);
         }
         let delay = Duration::from_secs((2_u64 << self.failures.min(5)).min(60));
@@ -480,7 +484,7 @@ impl Maintenance {
                             let failed_at = now();
                             let mut retry = self.service_retry.lock().unwrap();
                             retry.failed(failed_at, code);
-                            if retry.failures >= 2
+                            if retry.consecutive_same_code_failures >= 2
                                 && matches!(
                                     code,
                                     "service_runtime_alignment_unavailable"
@@ -2849,6 +2853,38 @@ mod tests {
             );
             assert_eq!(state.startup_snapshot()["phase"], "ready");
             assert!(state.service_retry.lock().unwrap().next_attempt.is_none());
+        }
+    }
+
+    #[test]
+    fn alternating_alignment_errors_preserve_backoff() {
+        let state = Maintenance::default();
+        let clock = std::cell::Cell::new(Instant::now());
+        let unavailable = "service_runtime_alignment_unavailable";
+        let unverified = "service_runtime_route_unverified";
+
+        for (code, delay, show_recovery) in [
+            (unavailable, 2, false),
+            (unverified, 4, false),
+            (unavailable, 8, false),
+            (unverified, 16, false),
+            (unverified, 32, true),
+            (unavailable, 60, false),
+            (unavailable, 60, true),
+        ] {
+            assert_eq!(
+                state.reconcile_services_with_clock::<()>(|| clock.get(), || Err(code.into())),
+                Err(code.into())
+            );
+            let snapshot = state.snapshot.lock().unwrap();
+            assert_eq!(snapshot["details"]["retry_after_ms"], delay * 1000);
+            assert_eq!(
+                snapshot["details"]["show_runtime_recovery"]
+                    .as_bool()
+                    .unwrap_or(false),
+                show_recovery
+            );
+            clock.set(clock.get() + Duration::from_secs(delay));
         }
     }
 
