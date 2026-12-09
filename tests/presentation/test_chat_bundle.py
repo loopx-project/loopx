@@ -100,6 +100,37 @@ def test_source_update_and_asset_corruption_are_rejected(source, tmp_path):
         validate_bundle(builder.OUTPUT)
 
 
+def test_ensure_pins_requested_revision_without_changing_ordinary_reuse(source, monkeypatch):
+    original_revision = "a" * 40
+    next_revision = "b" * 40
+    builder.build(None)
+    original = validate_bundle(builder.OUTPUT)
+    assert original["source_revision"] == original_revision
+
+    monkeypatch.setattr(builder, "_source_revision", lambda: next_revision)
+    builder.ensure()
+    assert validate_bundle(builder.OUTPUT) == original
+
+    with pytest.raises(RuntimeError, match="checkout revision"):
+        builder.ensure(source_revision="c" * 40)
+    assert validate_bundle(builder.OUTPUT) == original
+
+    revisions = iter([next_revision, "d" * 40])
+    with monkeypatch.context() as concurrent:
+        concurrent.setattr(builder, "_source_revision", lambda: next(revisions))
+        with pytest.raises(RuntimeError, match="checkout revision changed"):
+            builder.ensure(source_revision=next_revision)
+    assert validate_bundle(builder.OUTPUT) == original
+
+    builder.ensure(source_revision=next_revision)
+    rebuilt = validate_bundle(builder.OUTPUT)
+    assert rebuilt["source_revision"] == next_revision
+    assert rebuilt["source_files"] == original["source_files"]
+    source["fail"] = True
+    builder.ensure(source_revision=next_revision)
+    assert validate_bundle(builder.OUTPUT) == rebuilt
+
+
 def test_failed_build_preserves_existing_delivery(source):
     builder.build(None)
     original = (builder.OUTPUT / MANIFEST).read_bytes()

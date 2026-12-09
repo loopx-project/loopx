@@ -40,12 +40,8 @@ def build(root: Path) -> None:
         ["git", "rev-parse", "HEAD"], cwd=root, text=True
     ).strip()
     subprocess.run(
-        [sys.executable, str(root / "scripts/chat_bundle.py"), "ensure"],
-        cwd=root,
-        check=True,
-    )
-    subprocess.run(
-        [sys.executable, str(root / "scripts/chat_bundle.py"), "verify", "--source"],
+        [sys.executable, str(root / "scripts/chat_bundle.py"), "ensure",
+         "--source-revision", revision],
         cwd=root,
         check=True,
     )
