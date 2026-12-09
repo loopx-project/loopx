@@ -177,7 +177,7 @@ test("BudgetedContinuationPlan: back-schedules confirmation deadlines, preserves
     },
     candidate_routes: [
       {
-        route_id: "route:reversible_probe_switch",
+        route_id: "route:unpriced_probe_switch",
         summary: "20m diagnostic probe then switch solver",
         kind: "switch_mechanism",
         probe_minutes: 20,
@@ -208,12 +208,12 @@ test("BudgetedContinuationPlan: back-schedules confirmation deadlines, preserves
   assert.equal(plan.confirmation.remaining_work_window_minutes, 125);
   assert.equal(plan.effective_safe_gain, 0.02);
 
-  const probeRoute = plan.candidate_routes.find(r => r.route_id === "route:reversible_probe_switch")!;
+  const probeRoute = plan.candidate_routes.find(r => r.route_id === "route:unpriced_probe_switch")!;
   assert.equal(probeRoute.feasibility_status, "feasible_with_unknown_bounds");
   assert.equal(probeRoute.total_expected_tokens, null, "Unknown token cost stays null, never 0");
   assert.equal(probeRoute.total_wall_minutes, 115);
-  assert.equal(probeRoute.reversible_probe_window_feasible, true);
-  assert.equal(probeRoute.recommended_disposition, "probe_then_decide");
+  assert.equal(probeRoute.reversible_probe_window_feasible, false);
+  assert.equal(probeRoute.recommended_disposition, "viable_direct_continuation");
   // Retained-incumbent floor max(0, -0.02) = 0:
   // p*_optimistic = 0.02 / 0.10 = 0.2; p*_expected = 0.02 / 0.06 = 0.333333
   assert.equal(probeRoute.p_star_optimistic, 0.2);
