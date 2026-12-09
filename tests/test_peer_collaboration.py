@@ -71,8 +71,6 @@ def test_peer_mailbox_uri_preserves_windows_native_paths(raw_path, monkeypatch, 
     assert (uri.scheme, uri.netloc, uri.query) == ("file", "", "mode=rw")
     assert unquote_to_bytes(uri.path) == os.fsencode(path)
     assert (tmp_path / peer_mailbox.PROVISIONED).is_file()
-
-
 @pytest.mark.skipif(sys.platform == "win32", reason="Verbatim path literals are synthetic POSIX filenames")
 @pytest.mark.parametrize("raw_path", [
     r"\\?\D:\Peer inbox #1%\messages.sqlite3",
@@ -1070,8 +1068,16 @@ def test_consumption_rejects_corrupt_reply_and_receipt(scenario):
             turn_instance_id=turn, disposition="accepted")
     with closing(sqlite3.connect(database)) as db, db:
         db.execute("UPDATE results SET body=? WHERE request_id=?", (original, rid))
+        db.execute("""
+            INSERT INTO results (request_id, result_key, body, sender_scope, recipient_scope, operation)
+            SELECT request_id, 'invalid-unrelated-key', body, sender_scope, recipient_scope, operation
+            FROM results WHERE request_id=? AND result_key='conclusion'
+        """, (rid,))
     consume_return(root, "delivery", "builder", rid,
         turn_instance_id=turn, disposition="accepted")
+    with closing(sqlite3.connect(database)) as db:
+        assert db.execute("SELECT result_key FROM results WHERE request_id=? AND consumed IS NOT NULL",
+                          (rid,)).fetchall() == [("conclusion",)]
     consumed = folder / "conclusion.consumed.json"
     consumed.write_text(
         json.dumps({**json.loads(consumed.read_text()), "agent_id": "other"})
