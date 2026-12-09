@@ -84,6 +84,7 @@ import { extractWorkImagePaths } from '../work-images';
 import { PlanCopyButton, PlanDownloadButton } from './plan-tools';
 import { IconBell, ActivityIcon, IconArrowRight, IconCheck, IconChevron, IconClipboard, IconClose, IconCompact, IconCopy, IconEdit, IconExternal, IconFile, IconFork, IconHand, IconHandover, IconPaperclip, IconQuote, IconRead, IconSparkle, IconTray, IconWorktree } from './icons';
 import { t } from '../i18n';
+import { collapsedMessagePreview } from '../loopx/message-preview';
 
 // The daemon's confirmation marker is replaced by the localized notice label.
 const PERSONAL_CONFIRMATION_TEXT = '待你确认';
@@ -1315,9 +1316,10 @@ const AssistantMessage = memo(function AssistantMessage({ text, done, roots, loa
 /** A person's own words as typed, with the addresses in them, and the paths that are there, as links. */
 function UserMessageText({ text, paths }: { text: string; paths: PathSource | null | undefined }) {
   const [expanded, setExpanded] = useState(false);
-  if (text.length <= 4000) return <MessageText text={text} paths={paths} />;
+  const preview = useMemo(() => text.length > 4000 ? collapsedMessagePreview(text) : null, [text]);
+  if (preview === null) return <MessageText text={text} paths={paths} />;
   return <>
-    {expanded ? <MessageText text={text} paths={paths} /> : <div>{text.slice(0, 180).trimEnd()}…</div>}
+    {expanded ? <MessageText text={text} paths={paths} /> : <div>{preview}</div>}
     <button type="button" className="ghost" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
       {t(expanded ? 'common.collapse' : 'common.expandAll')}
     </button>
