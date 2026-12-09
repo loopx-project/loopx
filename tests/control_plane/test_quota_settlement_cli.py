@@ -2969,6 +2969,59 @@ def test_agent_selects_one_bounded_action_before_delivery_receipt_binding(
     assert _heartbeat_receipt_count(runtime, turn_instance_id) == 2
 
 
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_unbound_automatic_turn_backs_off_until_explicit_selection(
+    tmp_path: Path, monkeypatch, scheduler_host_home: Path, provider: str,
+) -> None:
+    from loopx.control_plane.quota.scheduler_ack import record_quota_scheduler_ack_for_decision
+    from loopx.control_plane.scheduler import scheduler_hint
+
+    project, runtime, registry_path = _write_fixture(tmp_path)
+    _configure_selectable_alternative(project)
+    _initialize_fixture_authority(project, runtime, provider=provider)
+    clock = datetime.now(timezone.utc).replace(microsecond=0)
+    monkeypatch.setattr(scheduler_hint, "now_utc", lambda: clock)
+    guard_args = ("quota", "should-run", "--codex-app", "--goal-id", GOAL_ID, "--agent-id", AGENT_ID)
+
+    def guard(turn: str, *selection: str) -> dict[str, Any]:
+        code, observed = _run_cli(registry_path, runtime, *guard_args, "--turn-instance-id", turn, *selection)
+        assert code == 0, observed
+        return observed
+
+    def observe_host(minutes: int) -> str:
+        rrule = f"FREQ=MINUTELY;INTERVAL={minutes}"
+        write_codex_heartbeat_fixture(scheduler_host_home, goal_id=GOAL_ID, agent_id=AGENT_ID, rrule=rrule)
+        return rrule
+
+    def ack(observed: dict[str, Any], minutes: int) -> None:
+        receipt = record_quota_scheduler_ack_for_decision(
+            observed, runtime_root=runtime, goal_id=GOAL_ID, agent_id=AGENT_ID,
+            execute=True, applied_rrule=observe_host(minutes), generated_at=clock.isoformat(),
+        )
+        assert receipt["ok"] is True, receipt
+        state = load_scheduler_state(runtime, goal_id=GOAL_ID, agent_id=AGENT_ID,
+            state_key=APP_AUTOMATION_STATEFUL_BACKOFF_STATE_KEY)
+        assert state["last_applied_rrule"] == f"FREQ=MINUTELY;INTERVAL={minutes}"
+
+    observe_host(3)
+    timeline = (("unbound-initial", 3, 3), ("unbound-repeat", 6, 6), ("unbound-capped", 10, 10))
+    for turn, expected_interval, elapsed in timeline:
+        observed = guard(turn)
+        agent = observed["interaction_contract"]["agent_channel"]
+        assert agent["selection_required"] is True and agent["must_attempt"] is True
+        assert agent["delivery_allowed"] is False
+        assert "settlement_identity" not in observed["heartbeat_receipt"]
+        assert observed["scheduler_hint"]["app_automation"]["recommended_interval_minutes"] == expected_interval
+        ack(observed, expected_interval)
+        clock += timedelta(minutes=elapsed)
+
+    selected = guard("unbound-capped", "--todo-id", ALTERNATIVE_TODO_ID)
+    assert selected["interaction_contract"]["agent_channel"]["delivery_allowed"] is True
+    assert selected["heartbeat_receipt"]["settlement_identity"]["todo_id"] == ALTERNATIVE_TODO_ID
+    assert selected["scheduler_hint"]["app_automation"]["recommended_rrule"] == "FREQ=MINUTELY;INTERVAL=3"
+    assert _spend_run_count(runtime) == 0
+
+
 @pytest.mark.parametrize("profile", ["codex_app_heartbeat"])
 def test_unclaimed_candidate_does_not_create_an_unsettled_work_obligation(
     tmp_path: Path, profile: str,
