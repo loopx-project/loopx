@@ -72,7 +72,9 @@ def managed_session_model_delivery(
                 "recovery": {"command": delta["recovery"]["command"]},
             }
             warm = ("Continue governed Turn; unchanged fields match base. Current controls/deltas are in changes. "
-                    "If compacted or missing facts, run recovery.command with --select /instructions or /request/task_context. "
+                    "If compacted or missing facts, use recovery.command with --select /instructions, "
+                    "--select /request/task_context or --select /request/detail_ref as needed. "
+                    "Use detail_ref.context_read for required offloaded sources from this Turn. "
                     "Return the required result JSON.\n"
                     + json.dumps(wire, ensure_ascii=False, separators=(",", ":")))
             return warm if len(warm.encode()) < len(full.encode()) else full
