@@ -1,0 +1,298 @@
+"""Offline qualification tests for Managed LoopX Turn -> Ark Managed Agent Host Adapter."""
+
+from __future__ import annotations
+
+import copy
+import importlib.util
+import json
+import os
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
+from loopx.control_plane.todos.active_state_todo_parser import parse_active_state_todos
+from loopx.control_plane.turn_driver.ark_ma_turn_host import (
+    ArkMaClientError,
+    reduce_ark_ma_turn_events,
+    run_ark_ma_turn_host,
+)
+from loopx.control_plane.turn_driver.decision_capture import prepare_turn_decision_capture
+from loopx.control_plane.turn_driver.executor import build_loopx_turn_host_request
+from loopx.control_plane.turn_driver.host_failure import BuiltInHostError
+from tests.control_plane.canonical_authority_fixture import (
+    initialize_canonical_authority,
+    isolate_sqlite_runtime,
+)
+
+
+def _fixture_module():
+    path = Path(__file__).resolve().parents[2] / "examples/loopx-turn-codex-cli-e2e-smoke.py"
+    spec = importlib.util.spec_from_file_location("ark_ma_turn_fixture", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class _FakeArkMaClient:
+    """Scripted MA client replaying structured NDJSON session event shapes."""
+
+    def __init__(self, scripted_events: list[list[dict[str, Any]]], *, session_id: str = "sesn-fixture-01") -> None:
+        self._scripted = list(scripted_events)
+        self._session_id = session_id
+        self.created_sessions: list[dict[str, Any]] = []
+        self.sent_turns: list[dict[str, Any]] = []
+
+    def create_session(
+        self,
+        *,
+        agent_id: str,
+        environment_id: str | None = None,
+        title: str,
+        vault_ids: tuple[str, ...] | list[str] = (),
+    ) -> dict[str, Any]:
+        self.created_sessions.append({
+            "agent_id": agent_id,
+            "environment_id": environment_id,
+            "title": title,
+            "vault_ids": list(vault_ids),
+        })
+        return {"Result": {"Id": self._session_id}}
+
+    def send_turn_events(
+        self,
+        *,
+        session_id: str,
+        text: str,
+        session_thread_id: str | None = None,
+        timeout_seconds: float | None = None,
+    ) -> list[dict[str, Any]]:
+        self.sent_turns.append({
+            "session_id": session_id,
+            "text": text,
+            "session_thread_id": session_thread_id,
+            "timeout_seconds": timeout_seconds,
+        })
+        if not self._scripted:
+            raise ArkMaClientError("no scripted MA turn events remaining")
+        return self._scripted.pop(0)
+
+
+def _ok_turn_events(
+    candidate: dict[str, Any],
+    *,
+    turn_id: str = "turn-ma-001",
+    thread_id: str = "sthr-ma-001",
+    provider: str = "custom-provider",
+    compacted: bool = False,
+) -> list[dict[str, Any]]:
+    events: list[dict[str, Any]] = [
+        {"type": "user.message", "turn_id": turn_id, "session_thread_id": thread_id},
+        {"type": "span.model_request_start", "turn_id": turn_id, "session_thread_id": thread_id},
+    ]
+    if compacted:
+        events.append({"type": "session.context_compaction", "turn_id": turn_id, "session_thread_id": thread_id})
+    events.extend([
+        {
+            "type": "agent.message",
+            "turn_id": turn_id,
+            "session_thread_id": thread_id,
+            "content": [{"type": "text", "text": json.dumps(candidate)}],
+        },
+        {
+            "type": "span.model_request_end",
+            "turn_id": turn_id,
+            "session_thread_id": thread_id,
+            "provider": provider,
+            "model_usage": {
+                "input_tokens": 1200,
+                "output_tokens": 180,
+                "cache_read_input_tokens": 8000,
+                "cache_creation_input_tokens": 400,
+            },
+        },
+        {
+            "type": "session.thread_status_idle",
+            "turn_id": turn_id,
+            "session_thread_id": thread_id,
+            "stop_reason": {"type": "end_turn"},
+        },
+    ])
+    return events
+
+
+def _build_captured_request(tmp_path: Path, fixture, project: Path, runtime: Path, registry: Path, *, tid: str, action: str) -> dict[str, Any]:
+    code, plan = fixture._run_cli([
+        "--registry", str(registry), "--runtime-root", str(runtime),
+        "--format", "json", "turn", "plan",
+        "--goal-id", fixture.GOAL_ID, "--agent-id", fixture.AGENT_ID,
+        "--turn-instance-id", tid, "--host", "generic-cli",
+        "--iteration-context", "fresh", "--execution-mode", "isolated-headless",
+        "--include-transaction-detail",
+    ])
+    assert code == 0, plan
+    captured = prepare_turn_decision_capture(
+        copy.deepcopy(plan),
+        journal_path=tmp_path / tid / "journal.json",
+        decision=plan["work_contract"],
+        existing_journal=False,
+    )
+    req = build_loopx_turn_host_request(captured)
+    req["session"] = {
+        **(req.get("session") or {}),
+        "action": action,
+        "context_policy": {"mode": "fresh" if action == "start_new" else "resume", "binding_scope": "todo"},
+    }
+    return req
+
+
+def test_reduce_ark_ma_turn_events_parses_error_and_usage_shapes():
+    events = [
+        {"type": "user.message", "turn_id": "turn-1", "session_thread_id": "sthr-1"},
+        {"type": "span.model_request_start", "turn_id": "turn-1", "session_thread_id": "sthr-1"},
+        {
+            "type": "span.model_request_end",
+            "turn_id": "turn-1",
+            "session_thread_id": "sthr-1",
+            "provider": "ark",
+            "is_error": True,
+            "model_usage": {"input_tokens": 0, "output_tokens": 0, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0},
+        },
+        {
+            "type": "session.error",
+            "turn_id": "turn-1",
+            "error": {"type": "model_request_failed_error", "message": "AccessDenied"},
+        },
+        {
+            "type": "session.thread_status_idle",
+            "turn_id": "turn-1",
+            "session_thread_id": "sthr-1",
+            "stop_reason": {"type": "retries_exhausted"},
+        },
+    ]
+    summary = reduce_ark_ma_turn_events(events)
+    assert summary.session_thread_id == "sthr-1"
+    assert summary.upstream_turn_id == "turn-1"
+    assert summary.terminal_error_type == "model_request_failed_error"
+    assert summary.stop_reason == "retries_exhausted"
+    assert summary.providers == ("ark",)
+    assert summary.model_calls == 1
+
+
+def test_ark_ma_turn_host_lifecycle_delta_compaction_and_fail_closed_guards(tmp_path: Path, monkeypatch):
+    if os.name != "posix" or not hasattr(os, "getuid"):
+        pytest.skip("private capture context-read requires POSIX")
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    fixture = _fixture_module()
+    project, runtime, _workspace, registry = fixture._write_fixture(tmp_path, turn_count=3)
+    state = project / ".codex/goals" / fixture.GOAL_ID / "ACTIVE_GOAL_STATE.md"
+    summary = parse_active_state_todos(state.read_text(encoding="utf-8"), state_path=state, item_limit=None)
+    initialize_canonical_authority(
+        runtime,
+        fixture.GOAL_ID,
+        build_todo_runtime_shadow_projection(
+            goal_id=fixture.GOAL_ID,
+            handoff_mode="soft_claim",
+            todos=summary["agent_todos"]["items"],
+        ),
+        state_path=state,
+        provider="sqlite",
+    )
+
+    candidate = {
+        "result_kind": "validated_progress",
+        "classification": "ma_smoke_progress",
+        "summary": "Executed bounded work in Ark Managed Agent.",
+        "recommended_action": "Continue next turn.",
+        "next_action": "Run follow-up verification.",
+        "delivery_batch_scale": "focused_fix",
+        "delivery_outcome": "partial_progress",
+        "path_delta_mode": "unchanged",
+        "vision_unchanged_reason": "Goal trajectory unchanged.",
+        "work_evidence": ["Verified artifact in cloud sandbox"],
+        "validation_evidence": ["Unit check passed"],
+    }
+    client = _FakeArkMaClient([
+        _ok_turn_events(candidate, turn_id="turn-1", thread_id="sthr-1", compacted=False),
+        _ok_turn_events(candidate, turn_id="turn-2", thread_id="sthr-1", compacted=True),
+        _ok_turn_events(candidate, turn_id="turn-3", thread_id="sthr-1", compacted=False),
+    ])
+
+    req1 = _build_captured_request(tmp_path, fixture, project, runtime, registry, tid="ma-t1", action="start_new")
+    res1 = run_ark_ma_turn_host(
+        req1,
+        ark_agent_id="agent-fixture-01",
+        runtime_root=runtime,
+        environment_id="env-fixture-default",
+        env="sandbox",
+        client=client,
+    )
+    assert res1["result_kind"] == "validated_progress"
+    assert res1["native_session_id"] == "sesn-fixture-01"
+    assert res1["session_thread_id"] == "sthr-1"
+    assert res1["host_usage"] == {
+        "input_tokens": 1200,
+        "output_tokens": 180,
+        "cache_read_input_tokens": 8000,
+        "cache_creation_input_tokens": 400,
+        "model_calls": 1,
+        "providers": ["custom-provider"],
+    }
+    assert len(client.created_sessions) == 1
+    assert "Turn request:" in client.sent_turns[0]["text"]
+
+    # Turn 2 resumes the same MA session -> uses compact same-epoch delta AND observes compaction.
+    req2 = _build_captured_request(tmp_path, fixture, project, runtime, registry, tid="ma-t2", action="resume")
+    res2 = run_ark_ma_turn_host(
+        req2,
+        ark_agent_id="agent-fixture-01",
+        runtime_root=runtime,
+        environment_id="env-fixture-default",
+        env="sandbox",
+        client=client,
+    )
+    assert res2["result_kind"] == "validated_progress"
+    assert len(client.created_sessions) == 1
+    assert '"continuity_basis":"captured_file"' in client.sent_turns[1]["text"]
+    assert len(client.sent_turns[1]["text"].encode()) < len(client.sent_turns[0]["text"].encode())
+
+    # Turn 3 after compaction observed in Turn 2 -> resets cleanly to full cold opening.
+    req3 = _build_captured_request(tmp_path, fixture, project, runtime, registry, tid="ma-t3", action="resume")
+    res3 = run_ark_ma_turn_host(
+        req3,
+        ark_agent_id="agent-fixture-01",
+        runtime_root=runtime,
+        environment_id="env-fixture-default",
+        env="sandbox",
+        client=client,
+    )
+    assert res3["result_kind"] == "validated_progress"
+    assert "Turn request:" in client.sent_turns[2]["text"]
+
+    # Profile drift on resume must fail closed.
+    with pytest.raises(BuiltInHostError, match="profile changed"):
+        run_ark_ma_turn_host(
+            req3,
+            ark_agent_id="agent-fixture-01",
+            runtime_root=runtime,
+            environment_id="env-fixture-alt",
+            env="sandbox",
+            client=client,
+        )
+
+    # Session error event must fail closed without falsely committing.
+    err_client = _FakeArkMaClient([[
+        {"type": "session.error", "turn_id": "turn-err", "error": {"type": "model_request_failed_error", "message": "AccessDenied"}},
+        {"type": "session.thread_status_idle", "turn_id": "turn-err", "stop_reason": {"type": "retries_exhausted"}},
+    ]])
+    with pytest.raises(BuiltInHostError, match="model_request_failed_error"):
+        run_ark_ma_turn_host(
+            req3,
+            ark_agent_id="agent-fixture-01",
+            runtime_root=runtime,
+            environment_id="env-fixture-default",
+            env="sandbox",
+            client=err_client,
+        )

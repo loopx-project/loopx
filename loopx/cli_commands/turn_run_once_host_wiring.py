@@ -194,6 +194,36 @@ def resolve_turn_host_execution_binding(
             ))
 
         session_binding_resolver = resolve_oar_session
+    elif args.host == "ark-managed-agent":
+        from ..control_plane.turn_driver.ark_ma_turn_host import (
+            ark_ma_turn_session_file,
+            build_ark_ma_turn_host_runner,
+        )
+
+        host_runner = build_ark_ma_turn_host_runner(
+            args,
+            runtime_root=runtime_root,
+            registry_path=registry_path,
+            goal_ref=goal_ref,
+            goal_admission=goal_admission,
+            current_launch_decision=current_launch_decision,
+        )
+
+        def resolve_ark_ma_session(envelope: Mapping[str, Any]) -> dict[str, str] | None:
+            session_scope = str((payload.get("session", {}).get("context_policy") or {}).get("binding_scope") or "todo")
+            return cast(dict[str, str] | None, run_once_module.codex_cli_session_binding(
+                runtime_root, goal_admission=goal_admission, host="ark-managed-agent",
+                session_scope=session_scope,
+                session_file=ark_ma_turn_session_file(
+                    getattr(args, "ark_ma_env", None),
+                    str(getattr(args, "ark_ma_agent_id", None) or ""),
+                ),
+                include_native_session_digest=True,
+                **({"work_contract": payload["work_contract"]} if "work_contract" in payload
+                   else {"turn_envelope": envelope}),
+            ))
+
+        session_binding_resolver = resolve_ark_ma_session
 
     return host_runner, session_binding_resolver, dispatch_operation
 
