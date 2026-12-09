@@ -128,7 +128,9 @@ def _collect_turn_start_required_read(
         }
     )
     seen_commands.add(command)
-    if registration.context_reader is None:
+    # The bounded hook intentionally left this read to the Agent. Keep the
+    # command pending without invoking an adapter that has no snapshot.
+    if normalized.get("status") == "deferred" or registration.context_reader is None:
         return
     # Invoke the registered read adapter, never its displayed shell command.
     # Discovery receipts remain content-free.

@@ -8,13 +8,13 @@ use std::{
     net::{SocketAddr, TcpStream},
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::{Mutex, OnceLock},
+    sync::OnceLock,
     thread,
     time::{Duration, Instant},
 };
 
 /// Every loopback service the App must reach before it opens the workspace.
-pub const SERVICE_KINDS: [ServiceKind; 2] = [ServiceKind::Status, ServiceKind::Chat];
+pub const SERVICE_KINDS: [ServiceKind; 1] = [ServiceKind::Chat];
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
 const PROBE_TIMEOUT: Duration = Duration::from_millis(500);
@@ -68,22 +68,17 @@ pub(crate) fn runtime_alignment_error(code: &str) -> bool {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ServiceKind {
-    Status,
     Chat,
 }
 
 impl ServiceKind {
     pub(crate) fn label(self) -> &'static str {
         match self {
-            Self::Status => "status",
             Self::Chat => "chat",
         }
     }
 
-    /// Name the services a `connecting` phase is still waiting for. One
-    /// pending service keeps its own name so a stalled connection stays
-    /// diagnosable on the boot page; a concurrent connect reports the loopback
-    /// set, which the boot page renders as "local services".
+    /// Name the service a `connecting` phase is waiting for.
     pub fn pending_label(pending: &[Self]) -> &'static str {
         match pending {
             [kind] => kind.label(),
@@ -93,21 +88,18 @@ impl ServiceKind {
 
     fn port(self) -> u16 {
         match self {
-            Self::Status => 8766,
             Self::Chat => 8767,
         }
     }
 
     fn probe_path(self) -> &'static str {
         match self {
-            Self::Status => "/?readiness=1",
             Self::Chat => "/api/chat/readiness",
         }
     }
 
     fn expected_fingerprint(self) -> (&'static str, &'static str) {
         match self {
-            Self::Status => ("source", "serve-status"),
             Self::Chat => ("schema_version", "loopx_chat_capabilities_v1"),
         }
     }
@@ -119,16 +111,6 @@ impl ServiceKind {
     fn command_args_on_port(self, port: u16) -> Vec<String> {
         let port = port.to_string();
         match self {
-            Self::Status => vec![
-                "serve-status",
-                "--global-registry",
-                "--host",
-                "127.0.0.1",
-                "--port",
-                &port,
-                "--limit",
-                "80",
-            ],
             Self::Chat => vec![
                 "chat",
                 "--global-registry",
@@ -148,7 +130,6 @@ impl ServiceKind {
 #[derive(Debug, Eq, PartialEq)]
 enum Probe {
     Matching,
-    NotReady,
     Unavailable,
     Unresponsive,
     Foreign,
@@ -246,24 +227,11 @@ impl ServiceSet {
         if !endpoints.isolated {
             align_managed_runtime(runtime, endpoints)?;
         }
-        let mut services = match endpoints.surface {
-            WorkspaceSurface::Workbench => Self::collect(
-                connect_all(
-                    [ServiceKind::Chat],
-                    |kind| connect(kind, runtime, endpoints),
-                    progress,
-                ),
-                runtime.clone(),
-            )?,
-            WorkspaceSurface::LegacyDashboard => Self::collect(
-                connect_all(
-                    SERVICE_KINDS,
-                    |kind| connect(kind, runtime, endpoints),
-                    progress,
-                ),
-                runtime.clone(),
-            )?,
-        };
+        progress(&SERVICE_KINDS);
+        let mut services = Self::collect(
+            [connect(ServiceKind::Chat, runtime, endpoints)],
+            runtime.clone(),
+        )?;
         if endpoints.surface == WorkspaceSurface::Workbench {
             match start_workbench(runtime, endpoints, workbench_dir) {
                 Ok((launch_url, isolated_state)) => {
@@ -465,6 +433,20 @@ pub(crate) fn parse_workbench_launch_url(
     Ok(parsed)
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn managed_runtime_alignment_args(executable: &str) -> [&str; 8] {
+    [
+        "--format",
+        "json",
+        "update",
+        "activate",
+        "--service",
+        "chat",
+        "--runtime-executable",
+        executable,
+    ]
+}
+
 #[cfg(target_os = "macos")]
 fn align_managed_runtime(
     runtime: &SelectedRuntime,
@@ -481,22 +463,9 @@ fn align_managed_runtime(
     {
         return Ok(());
     }
-    let service_arg = match required {
-        [ServiceKind::Chat] => "chat",
-        _ => "all",
-    };
     let mut command = Command::new(&runtime.executable);
     configure_runtime_environment(&mut command);
-    command.args([
-        "--format",
-        "json",
-        "update",
-        "activate",
-        "--service",
-        service_arg,
-        "--runtime-executable",
-        &runtime.executable,
-    ]);
+    command.args(managed_runtime_alignment_args(&runtime.executable));
     managed_runtime_alignment_result(
         timed_output_with_timeout(command, Duration::from_secs(60)),
         runtime.identity.as_ref(),
@@ -513,7 +482,7 @@ fn managed_runtime_alignment_result(
         .and_then(|result| serde_json::from_slice::<serde_json::Value>(&result.stdout).ok());
     let Some(payload) = payload.filter(|value| {
         value["schema_version"] == "loopx_runtime_service_activation_v1"
-            && value["service"] == "all"
+            && value["service"] == "chat"
     }) else {
         return Err(ServiceError("service_runtime_alignment_unavailable".into()));
     };
@@ -544,7 +513,7 @@ pub(crate) fn owned_set_for_test(children: Vec<GroupChild>) -> ServiceSet {
             .into_iter()
             .map(|child| OwnedService {
                 child,
-                kind: ServiceKind::Status,
+                kind: ServiceKind::Chat,
             })
             .collect(),
         runtime: SelectedRuntime {
@@ -565,45 +534,6 @@ struct ServiceOutcome {
     owned: Option<OwnedService>,
     healed: bool,
     result: Result<(), ServiceError>,
-}
-
-/// Connect every loopback service at once.
-///
-/// The services own separate ports, commands and processes, and neither reads
-/// the other's readiness, so the window should wait for the slowest one rather
-/// than their sum. A start that follows a runtime update pays that difference
-/// twice over: each stale listener is replaced and then warms a fresh
-/// interpreter before it answers a readiness probe.
-///
-/// `progress` names the services still being waited on: the whole set while
-/// they run together, then whichever connection outlives its peer, so a
-/// stalled service is still named on the boot page.
-fn connect_all<const N: usize>(
-    kinds: [ServiceKind; N],
-    connect: impl Fn(ServiceKind) -> ServiceOutcome + Sync,
-    progress: impl Fn(&[ServiceKind]) + Sync,
-) -> [ServiceOutcome; N] {
-    let pending = Mutex::new(kinds.to_vec());
-    progress(&kinds);
-    thread::scope(|scope| {
-        kinds
-            .map(|kind| {
-                let (connect, progress, pending) = (&connect, &progress, &pending);
-                scope.spawn(move || {
-                    let outcome = connect(kind);
-                    let remaining = {
-                        let mut pending = pending.lock().expect("pending service lock");
-                        pending.retain(|entry| *entry != kind);
-                        pending.clone()
-                    };
-                    if !remaining.is_empty() {
-                        progress(&remaining);
-                    }
-                    outcome
-                })
-            })
-            .map(|handle| handle.join().expect("service connection thread"))
-    })
 }
 
 fn connect(
@@ -679,10 +609,6 @@ fn connect_owned_service(
         }
         match probe_on_port(kind, port, runtime.identity.as_ref()) {
             Probe::Matching => return Ok(()),
-            Probe::NotReady => return Err(ServiceError(format!(
-                "LoopX {} registry is invalid or unreadable on private port {port}; repair the registry and retry",
-                kind.label()
-            ))),
             Probe::Foreign | Probe::Stale => return Err(ServiceError(format!(
                 "private LoopX {} reached an unexpected listener on port {port}; retry startup",
                 kind.label()
@@ -708,7 +634,6 @@ fn connect_service(
     loop {
         match probe(kind, expected_runtime_identity.as_ref()) {
             Probe::Matching => return Ok(()),
-            Probe::NotReady => return Err(status_readiness_error(kind)),
             Probe::Foreign => {
                 return Err(ServiceError(format!(
                     "port {} is occupied by a service that is not LoopX {}",
@@ -756,7 +681,6 @@ fn connect_service(
         while Instant::now() < deadline {
             match probe(kind, expected_runtime_identity.as_ref()) {
                 Probe::Matching => return Ok(()),
-                Probe::NotReady => return Err(status_readiness_error(kind)),
                 Probe::Foreign => {
                     return Err(ServiceError(format!(
                         "LoopX {} startup reached an unexpected service on port {}",
@@ -816,7 +740,6 @@ fn connect_service(
     while Instant::now() < deadline {
         match probe(kind, expected_runtime_identity.as_ref()) {
             Probe::Matching => return Ok(()),
-            Probe::NotReady => return Err(status_readiness_error(kind)),
             Probe::Foreign => {
                 return Err(ServiceError(format!(
                     "LoopX {} startup reached an unexpected service on port {}",
@@ -888,7 +811,6 @@ fn platform_managed_service_declared(home: Option<&OsStr>, kind: ServiceKind) ->
 
 fn platform_managed_service_label(kind: ServiceKind) -> &'static str {
     match kind {
-        ServiceKind::Status => "com.loopx.status",
         ServiceKind::Chat => "com.loopx.chat",
     }
 }
@@ -904,12 +826,14 @@ impl Drop for ServiceSet {
     }
 }
 
+#[cfg(any(all(not(windows), not(target_os = "macos")), test))]
 #[derive(Debug, Eq, PartialEq)]
 struct ListenerProcess {
     pid: i32,
     command_line: String,
 }
 
+#[cfg(any(all(not(windows), not(target_os = "macos")), test))]
 #[derive(Debug, Eq, PartialEq)]
 enum LoopxProcessInvocation {
     DirectExecutable,
@@ -920,10 +844,15 @@ enum LoopxProcessInvocation {
 /// Stable process fingerprint emitted by release launchers. The Desktop must
 /// not couple stale-service recovery to the launcher's current Python module:
 /// changing `loopx.cli` to `loopx.entrypoint` must not strand an older daemon.
+#[cfg(any(all(not(windows), not(target_os = "macos")), test))]
 const MANAGED_RELEASE_LAUNCHER_MARKER: &str = "LOOPX_MANAGED_RELEASE_LAUNCHER_V1";
+#[cfg(any(all(not(windows), not(target_os = "macos")), test))]
 const LEGACY_CLI_LAUNCHER_MARKER: &str = r#"runpy.run_module("loopx.cli", run_name="__main__")"#;
+#[cfg(any(all(not(windows), not(target_os = "macos")), test))]
 const ENTRYPOINT_LAUNCHER_MODULE_MARKER: &str = r#""loopx.entrypoint""#;
+#[cfg(any(all(not(windows), not(target_os = "macos")), test))]
 const DYNAMIC_MODULE_LAUNCH_MARKER: &str = r#"runpy.run_module(module, run_name="__main__")"#;
+#[cfg(any(all(not(windows), not(target_os = "macos")), test))]
 const RELEASE_ARGV_ZERO_MARKER: &str =
     r#"sys.argv[0] = os.path.join(release_root, "scripts", "loopx")"#;
 
@@ -933,7 +862,8 @@ fn terminate_verified_listener(
     port: u16,
 ) -> Result<(), ServiceError> {
     #[cfg(target_os = "macos")]
-    if kind == ServiceKind::Chat {
+    {
+        let _ = kind;
         // Core owns the loaded manager's route, accepted-work fence and exact
         // listener PID. A desktop Python-template match cannot authorize
         // stopping a Chat worker, including one using a private bootstrap.
@@ -949,9 +879,9 @@ fn terminate_verified_listener(
             "--port",
             &port.to_string(),
         ]);
-        return managed_chat_activation_result(timed_output_with_timeout(command, STARTUP_TIMEOUT));
+        managed_chat_activation_result(timed_output_with_timeout(command, STARTUP_TIMEOUT))
     }
-    #[cfg(not(windows))]
+    #[cfg(all(not(windows), not(target_os = "macos")))]
     {
         let processes = listener_processes(port)?;
         let pids = verified_loopx_listener_pids(kind, loopx_executable, port, &processes)?;
@@ -1017,7 +947,7 @@ fn managed_chat_activation_result(
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(any(all(not(windows), not(target_os = "macos")), test))]
 fn listener_processes(port: u16) -> Result<Vec<ListenerProcess>, ServiceError> {
     let selector = format!("-iTCP:{port}");
     let output = Command::new("lsof")
@@ -1056,7 +986,7 @@ fn listener_processes(port: u16) -> Result<Vec<ListenerProcess>, ServiceError> {
         .collect()
 }
 
-#[cfg(not(windows))]
+#[cfg(any(all(not(windows), not(target_os = "macos")), test))]
 fn inspect_process(pid: i32, port: u16) -> Result<ListenerProcess, ServiceError> {
     let output = Command::new("ps")
         .args(["-ww", "-p", &pid.to_string(), "-o", "args="])
@@ -1075,6 +1005,7 @@ fn inspect_process(pid: i32, port: u16) -> Result<ListenerProcess, ServiceError>
     Ok(ListenerProcess { pid, command_line })
 }
 
+#[cfg(any(all(not(windows), not(target_os = "macos")), test))]
 fn verified_loopx_listener_pids(
     kind: ServiceKind,
     loopx_executable: &str,
@@ -1094,6 +1025,7 @@ fn verified_loopx_listener_pids(
     Ok(processes.iter().map(|process| process.pid).collect())
 }
 
+#[cfg(any(all(not(windows), not(target_os = "macos")), test))]
 fn is_expected_loopx_listener_command(
     kind: ServiceKind,
     loopx_executable: &str,
@@ -1104,7 +1036,6 @@ fn is_expected_loopx_listener_command(
     let is_loopx =
         classify_loopx_process_invocation(loopx_executable, command_line, &arguments).is_some();
     let expected_command = match kind {
-        ServiceKind::Status => "serve-status",
         ServiceKind::Chat => "chat",
     };
     let has_command = arguments.contains(&expected_command);
@@ -1118,6 +1049,7 @@ fn is_expected_loopx_listener_command(
     is_loopx && has_command && has_port
 }
 
+#[cfg(any(all(not(windows), not(target_os = "macos")), test))]
 fn classify_loopx_process_invocation(
     loopx_executable: &str,
     command_line: &str,
@@ -1155,6 +1087,7 @@ fn classify_loopx_process_invocation(
     None
 }
 
+#[cfg(any(all(not(windows), not(target_os = "macos")), test))]
 fn is_managed_release_launcher(command_line: &str) -> bool {
     if !command_line.contains("LOOPX_RELEASE_ROOT") {
         return false;
@@ -2185,14 +2118,6 @@ pub(crate) fn is_owned_package_identity(identity: &serde_json::Value) -> bool {
             })
 }
 
-fn status_readiness_error(kind: ServiceKind) -> ServiceError {
-    ServiceError(format!(
-        "LoopX {} is responding on port {} but its registry is invalid or unreadable; repair the registry configuration and retry",
-        kind.label(),
-        kind.port()
-    ))
-}
-
 fn probe(kind: ServiceKind, expected_runtime_identity: Option<&serde_json::Value>) -> Probe {
     probe_on_port(kind, kind.port(), expected_runtime_identity)
 }
@@ -2320,32 +2245,6 @@ fn classify_response(
                 return Probe::Stale;
             }
         }
-        if kind == ServiceKind::Status {
-            if let Some(readiness) = payload.get("readiness") {
-                if readiness
-                    .get("schema_version")
-                    .and_then(serde_json::Value::as_str)
-                    != Some("loopx_status_readiness_v0")
-                {
-                    return Probe::Foreign;
-                }
-                return match (
-                    readiness.get("state").and_then(serde_json::Value::as_str),
-                    readiness.get("reason").and_then(serde_json::Value::as_str),
-                ) {
-                    (Some("ready"), Some("registry_readable")) => Probe::Matching,
-                    (Some("failed"), Some("registry_invalid" | "registry_unavailable")) => {
-                        Probe::NotReady
-                    }
-                    _ => Probe::Foreign,
-                };
-            }
-            // Legacy status servers ignore the query and retain the existing
-            // release-fingerprint check. An advertised contract cannot vanish.
-            if payload.get("readiness_url").is_some() {
-                return Probe::Foreign;
-            }
-        }
         return Probe::Matching;
     }
     Probe::Foreign
@@ -2454,16 +2353,9 @@ mod tests {
 
     #[test]
     fn service_commands_stay_loopback_and_global() {
-        let status = ServiceKind::Status.command_args();
         let chat = ServiceKind::Chat.command_args();
 
-        assert!(status
-            .windows(2)
-            .any(|pair| pair == ["--host", "127.0.0.1"]));
         assert!(chat.windows(2).any(|pair| pair == ["--host", "127.0.0.1"]));
-        assert!(status
-            .iter()
-            .any(|argument| argument == "--global-registry"));
         assert!(chat.iter().any(|argument| argument == "--global-registry"));
         assert!(chat.iter().any(|argument| argument == "--no-open"));
     }
@@ -2479,14 +2371,6 @@ mod tests {
     fn service_fingerprints_reject_unknown_responses() {
         assert_eq!(
             classify_response(
-                ServiceKind::Status,
-                "HTTP/1.1 200 OK\r\n\r\n{\"source\":\"other\"}",
-                None,
-            ),
-            Probe::Foreign
-        );
-        assert_eq!(
-            classify_response(
                 ServiceKind::Chat,
                 "HTTP/1.1 200 OK\r\n\r\n{\"schema_version\":\"other\"}",
                 None,
@@ -2495,24 +2379,24 @@ mod tests {
         );
         assert_eq!(
             classify_response(
-                ServiceKind::Status,
-                "HTTP/1.1 200 OK\r\nX-LoopX: {\"source\":\"serve-status\"}\r\n\r\n{\"source\":\"other\"}",
+                ServiceKind::Chat,
+                "HTTP/1.1 200 OK\r\nX-LoopX: {\"schema_version\":\"loopx_chat_capabilities_v1\"}\r\n\r\n{\"schema_version\":\"other\"}",
                 None,
             ),
             Probe::Foreign
         );
         assert_eq!(
             classify_response(
-                ServiceKind::Status,
-                "HTTP/1.1 200 OK\r\n\r\n{\"nested\":{\"source\":\"serve-status\"}}",
+                ServiceKind::Chat,
+                "HTTP/1.1 200 OK\r\n\r\n{\"nested\":{\"schema_version\":\"loopx_chat_capabilities_v1\"}}",
                 None,
             ),
             Probe::Foreign
         );
         assert_eq!(
             classify_response(
-                ServiceKind::Status,
-                "HTTP/1.1 201 Created\r\n\r\n{\"source\":\"serve-status\"}",
+                ServiceKind::Chat,
+                "HTTP/1.1 201 Created\r\n\r\n{\"schema_version\":\"loopx_chat_capabilities_v1\"}",
                 None,
             ),
             Probe::Foreign
@@ -2523,16 +2407,8 @@ mod tests {
     fn service_fingerprints_accept_only_expected_loopx_payloads() {
         assert_eq!(
             classify_response(
-                ServiceKind::Status,
-                "HTTP/1.1 200 OK\r\n\r\n{\"source\": \"serve-status\"}",
-                None,
-            ),
-            Probe::Matching
-        );
-        assert_eq!(
-            classify_response(
-                ServiceKind::Status,
-                "HTTP/1.0 200 OK\r\n\r\n{\n  \"source\": \"serve-status\"\n}",
+                ServiceKind::Chat,
+                "HTTP/1.1 200 OK\r\n\r\n{\"schema_version\":\"loopx_chat_capabilities_v1\"}",
                 None,
             ),
             Probe::Matching
@@ -2540,7 +2416,7 @@ mod tests {
         assert_eq!(
             classify_response(
                 ServiceKind::Chat,
-                "HTTP/1.1 200 OK\r\n\r\n{\"schema_version\":\"loopx_chat_capabilities_v1\"}",
+                "HTTP/1.0 200 OK\r\n\r\n{\n  \"schema_version\": \"loopx_chat_capabilities_v1\"\n}",
                 None,
             ),
             Probe::Matching
@@ -2565,8 +2441,8 @@ mod tests {
         );
         assert_eq!(
             classify_response(
-                ServiceKind::Status,
-                "HTTP/1.1 200 OK\r\n\r\n{\"source\":\"serve-status\"}",
+                ServiceKind::Chat,
+                "HTTP/1.1 200 OK\r\n\r\n{\"schema_version\":\"loopx_chat_capabilities_v1\"}",
                 Some(&expected),
             ),
             Probe::Stale

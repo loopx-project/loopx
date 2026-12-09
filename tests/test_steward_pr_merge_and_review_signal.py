@@ -666,8 +666,19 @@ def _steward_with_repo(steward_comp, tmp_path):
     return steward_comp
 
 
-@pytest.mark.parametrize("decision", ["confirm", "cancel"])
-def test_steward_protected_merge_confirm_and_private_chat_report(steward, tmp_path, monkeypatch, decision) -> None:  # noqa: F811
+@pytest.mark.parametrize(("decision", "admin_bypass", "policy_blocked"), [
+    ("confirm", False, False),
+    ("confirm", True, False),
+    ("confirm", True, True),
+    ("reject", False, True),
+    ("stale", False, False),
+    ("cancel", True, True),
+])
+def test_steward_protected_merge_confirm_and_private_chat_report(
+    steward, tmp_path, monkeypatch, decision, admin_bypass, policy_blocked,  # noqa: F811
+) -> None:
+    from loopx.chat import _turn_prompt
+
     store, runtime, provider, transport, _, _, _ = _steward_with_repo(steward, tmp_path)
     head = "e" * 40
     merge_commit = "f" * 40
@@ -677,17 +688,17 @@ def test_steward_protected_merge_confirm_and_private_chat_report(steward, tmp_pa
     pr_open = _sample_pr(
         number=42,
         head_oid=head,
-        review_decision="REVIEW_REQUIRED",
-        merge_state="BLOCKED",
+        review_decision="REVIEW_REQUIRED" if policy_blocked else "APPROVED",
+        merge_state="BLOCKED" if policy_blocked else "CLEAN",
         reviews=[
             {
                 "id": "PRR_gpt_42",
-                "author": {"login": "loopx-agent"},
-                "state": "COMMENTED",
+                "author": {"login": "loopx-agent" if policy_blocked else "reviewer"},
+                "state": "COMMENTED" if policy_blocked else "APPROVED",
                 "commit": {"oid": head},
                 "submittedAt": "2030-01-01T08:30:00Z",
                 "body": _valid_bilingual_body(
-                    head_oid=head, verdict="APPROVE", reviewer=gpt_decl, author_owned=True
+                    head_oid=head, verdict="APPROVE", reviewer=gpt_decl, author_owned=policy_blocked
                 ),
             }
         ],
@@ -720,25 +731,39 @@ def test_steward_protected_merge_confirm_and_private_chat_report(steward, tmp_pa
 
     monkeypatch.setattr("loopx.chat_actions.subprocess.run", fake_gh)
 
-    response = {
-        "schema_version": "loopx_chat_agent_response_v0",
-        "message": "PR #42 已通过 exact-head GPT 评审，准备管理员合并预览。",
-        "proposals": [],
-        "protected_action": {
-            "operation": "merge",
-            "target": "https://github.com/org/repo/pull/42",
-            "summary": "Admin bypass squash merge PR #42 after GPT exact-head APPROVE",
-        },
-        "gate": None,
-    }
-    monkeypatch.setattr("loopx.chat_runtime.CodexAppServerAdapter.start_turn", lambda *_a, **_kw: response)
-    event = provider.event("steward-app", "ask-merge", "解决冲突、评审并合并 https://github.com/org/repo/pull/42")
+    def response_from_prompt(_adapter, message, *_args, **_kwargs):
+        prompt = _turn_prompt(message, runtime_profile="trusted_owner")
+        example = re.search(r'\{"operation":"merge"[^}]+\}', prompt)
+        assert example is not None
+        proposal = json.loads(example.group())
+        assert proposal["admin_bypass"] is True
+        proposal["target"] = "https://github.com/org/repo/pull/42"
+        if not admin_bypass:
+            assert "same merge shape with admin_bypass=false for an ordinary merge" in prompt
+            proposal["admin_bypass"] = False
+        return {
+            "schema_version": "loopx_chat_agent_response_v0",
+            "message": "PR #42 已通过评审。",
+            "proposals": [],
+            "protected_action": proposal,
+            "gate": None,
+        }
+
+    monkeypatch.setattr("loopx.chat_runtime.CodexAppServerAdapter.start_turn", response_from_prompt)
+    mode_text = "管理员合并（admin bypass）" if admin_bypass else "常规合并"
+    intent = "自合并" if admin_bypass else "解决冲突、评审并合并"
+    event = provider.event("steward-app", "ask-merge", f"{intent} https://github.com/org/repo/pull/42")
     transport.admit("steward-app", event)
     original = transport.core.pending()[0]
     assert finish(runtime, original)["status"] == "completed"
     transport.reconcile()
 
     assert state_box["merge_calls"] == []
+    if decision == "reject":
+        assert not transport.core.actions.store.list()
+        assert any("is not ready for a normal merge" in text for _, text in provider.writes)
+        return
+
     # Redelivery of the same owner event must reuse its preview before confirmation.
     transport.admit("steward-app", event)
     transport.reconcile()
@@ -747,11 +772,13 @@ def test_steward_protected_merge_confirm_and_private_chat_report(steward, tmp_pa
     assert preview["action_kind"] == "pr.merge"
     assert preview["permission_classification"] == "protected"
     assert preview["status"] == "preview_ready"
+    assert preview["normalized_parameters"]["admin_bypass"] is admin_bypass
+    assert ("REVIEW_REQUIRED" in preview["normalized_parameters"]["bypassed_gates"]) is policy_blocked
     assert any(
         profile == "steward-app"
         and "待确认受保护合并：https://github.com/org/repo/pull/42" in text
         and f"/confirm {preview['proposal_id']}" in text
-        and "REVIEW_REQUIRED" in text
+        and f"合并方式：{mode_text}" in text
         and "https://github.com/org/repo/pull/42#pullrequestreview-4201" in text
         for profile, text in provider.writes
     )
@@ -768,23 +795,30 @@ def test_steward_protected_merge_confirm_and_private_chat_report(steward, tmp_pa
         assert state_box["merge_calls"] == []
         return
 
-    # Confirm executes gh pr merge with exact head match and --admin, then reports in private chat
+    if decision == "stale":
+        pr_open["mergeStateStatus"] = "BLOCKED"
+
     cmd = f"/confirm {preview['proposal_id']}"
     transport.admit("steward-app", provider.event("steward-app", "confirm-merge", cmd))
     transport.reconcile()
+    if decision == "stale":
+        assert transport.core.actions.load(preview["proposal_id"])["status"] == "stale"
+        assert state_box["merge_calls"] == []
+        return
     assert len(state_box["merge_calls"]) == 1
     merge_cmd = state_box["merge_calls"][0]
-    assert "--admin" in merge_cmd
+    assert ("--admin" in merge_cmd) is admin_bypass
     assert "--match-head-commit" in merge_cmd and head in merge_cmd
     applied = transport.core.actions.load(preview["proposal_id"])
     assert applied["status"] == "applied"
     assert applied["receipt"]["resource_ids"]["merge_commit_oid"] == merge_commit
+    assert applied["receipt"]["admin_bypass_used"] is admin_bypass
     assert any(
         profile == "steward-app"
         and "已核实合入 PR：https://github.com/org/repo/pull/42" in text
         and merge_commit in text
         and "https://github.com/org/repo/pull/42#pullrequestreview-4201" in text
-        and "REVIEW_REQUIRED" in text
+        and f"合并方式：{mode_text}" in text
         for profile, text in provider.writes
     )
 
@@ -830,7 +864,9 @@ def test_steward_protected_merge_head_drift_and_crash_recovery(steward, tmp_path
         "schema_version": "loopx_chat_agent_response_v0",
         "message": "预览合入 PR #42。",
         "proposals": [],
-        "protected_action": {"operation": "merge", "target": "org/repo#42", "summary": "Merge #42"},
+        "protected_action": {
+            "operation": "merge", "target": "org/repo#42", "summary": "Merge #42", "admin_bypass": True,
+        },
         "gate": None,
     }
     monkeypatch.setattr("loopx.chat_runtime.CodexAppServerAdapter.start_turn", lambda *_a, **_kw: response)

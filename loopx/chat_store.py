@@ -1757,6 +1757,10 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
             **({"managed_agent_id": payload["managed_agent_id"], "goal_instance_id": payload.get("goal_instance_id"),
                 **({"continue_goal": True} if payload.get("continue_goal") is True else {})}
                if payload.get("managed_agent_id") is not None else {}),
+            **({"continuation_reply_route": payload["continuation_reply_route"]}
+               if isinstance(payload.get("continuation_reply_route"), str) and payload["continuation_reply_route"] else {}),
+            **({"continuation_reply_routes": [r for r in payload["continuation_reply_routes"] if isinstance(r, str) and r]}
+               if isinstance(payload.get("continuation_reply_routes"), list) else {}),
             "transcript_revision": (
                 hashlib.sha256(str(revision).encode("ascii")).hexdigest()
                 if revision is not None else None

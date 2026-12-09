@@ -6,6 +6,7 @@
  * actions. An explicit feedback send uses the authorized native conversation.
  */
 import { ActionError } from './actions';
+import { loopxApiPath } from './host-url';
 import type { TodoMutationKind } from './mutation-payload';
 
 export interface ReportReviewRow {
@@ -69,7 +70,7 @@ const str = (value: unknown): string | null =>
   typeof value === 'string' && value.trim() ? value : null;
 
 async function call(token: string | undefined, path: string, signal?: AbortSignal, init: RequestInit = {}): Promise<Record<string, unknown>> {
-  const res = await fetch(path, {
+  const res = await fetch(loopxApiPath(path), {
     ...init, signal,
     headers: { ...init.headers, ...(token ? { Authorization: `Bearer ${token}` } : {}) },
   });
