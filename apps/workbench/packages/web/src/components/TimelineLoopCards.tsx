@@ -1342,23 +1342,46 @@ export function TimelinePatrolCard({
   onOpenThread?: (threadId: string) => void;
 }) {
   const [expanded, setExpanded] = useState(false);
+  const bodyId = useId();
   const formatted = formatPatrolEventDisplay(event, taskTitle);
   if (!formatted.summary) return null;
   const timeStr = event.createdAt ? clockLabel(event.createdAt) : '';
+  const showHeadline = Boolean(formatted.headline && formatted.headline !== t('mainConv.patrol.tag'));
 
   return (
     <div className="row timeline-patrol-row" data-testid="timeline-patrol-card" data-patrol-id={event.id} data-patrol-kind={event.kind}>
       <aside className={`wb-patrol-card is-inline is-${formatted.tone}`} data-testid="wb-patrol-card" aria-label={t('mainConv.patrol.tag')}>
         <div className="wb-patrol-head">
-          <span className="wb-patrol-tag">{t('mainConv.patrol.tag')}</span>
-          {formatted.headline && formatted.headline !== t('mainConv.patrol.tag') && (
-            <span className={`wb-patrol-headline is-${formatted.tone}`} data-testid="wb-patrol-headline">
-              {formatted.headline}
+          <div className="wb-patrol-head-meta">
+            <span className="wb-patrol-tag">{t('mainConv.patrol.tag')}</span>
+            {showHeadline && (
+              <span className={`wb-patrol-headline is-${formatted.tone}`} data-testid="wb-patrol-headline">
+                <span className="wb-patrol-dot" aria-hidden="true" />
+                {formatted.headline}
+              </span>
+            )}
+            {timeStr && (
+              <>
+                <span className="wb-patrol-sep" aria-hidden="true">·</span>
+                <time className="wb-patrol-time" dateTime={event.createdAt}>{timeStr}</time>
+              </>
+            )}
+          </div>
+          <button
+            type="button"
+            className="wb-patrol-toggle"
+            data-testid="wb-patrol-toggle"
+            aria-expanded={expanded}
+            aria-controls={bodyId}
+            onClick={() => setExpanded((v) => !v)}
+          >
+            <span>{expanded ? t('mainConv.patrol.collapse') : t('mainConv.patrol.expand')}</span>
+            <span className={`wb-patrol-toggle-chev${expanded ? ' is-open' : ''}`} aria-hidden="true">
+              <IconChevron size={12} open />
             </span>
-          )}
-          {timeStr && <time className="wb-patrol-time" dateTime={event.createdAt}>{timeStr}</time>}
+          </button>
         </div>
-        <div className={`wb-patrol-body${expanded ? ' is-expanded' : ''}`}>
+        <div id={bodyId} className={`wb-patrol-body${expanded ? ' is-expanded' : ''}`}>
           <EntityMarkdown
             text={formatted.summary}
             entityIndex={entityIndex}
@@ -1373,15 +1396,6 @@ export function TimelinePatrolCard({
             </div>
           )}
         </div>
-        <button
-          type="button"
-          className="wb-patrol-toggle"
-          data-testid="wb-patrol-toggle"
-          aria-expanded={expanded}
-          onClick={() => setExpanded((v) => !v)}
-        >
-          {expanded ? t('mainConv.patrol.collapse') : t('mainConv.patrol.expand')}
-        </button>
       </aside>
     </div>
   );

@@ -1,9 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import { createElement } from 'react';
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import { buildTimeline, groupByTurn, type StoredEvent } from '../src/timeline.js';
-import { classifyPatrolEvent, interleaveTimelineOverlays } from '../src/loopx/timeline-stream.js';
+import { classifyPatrolEvent, formatPatrolEventDisplay, interleaveTimelineOverlays } from '../src/loopx/timeline-stream.js';
 import {
   TimelineDispatchCard,
   TimelinePatrolCard,
@@ -240,4 +241,127 @@ test('TimelinePatrolCard expands and renders entity blue links; TimelinePatrolRo
   });
   assert.equal(routineRenderer.root.findAllByProps({ 'data-testid': 'wb-patrol-routine-list' }).length, 1);
   routineRenderer.unmount();
+});
+
+test('TimelinePatrolCard places toggle in header across all patrol tones and preserves click + keyboard jumps', async () => {
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  const entityIndex = buildEntityLinkIndex([
+    { kind: 'task', id: 'task_lightbox', title: 'Rebuild gallery lightbox' },
+  ]);
+
+  const cases: Array<{ kind: string; expectedTone: 'neutral' | 'ok' | 'warn' | 'error'; detail: string }> = [
+    { kind: 'loop_supervision_resumed', expectedTone: 'ok', detail: 'Supervision active' },
+    { kind: 'loop_supervision_paused', expectedTone: 'neutral', detail: 'Supervision paused' },
+    { kind: 'review_accepted', expectedTone: 'ok', detail: 'Rebuild gallery lightbox accepted' },
+    { kind: 'review_pending_verification', expectedTone: 'warn', detail: 'agent_reported: missing independent proof' },
+    { kind: 'review_rework_sent', expectedTone: 'warn', detail: 'Sent Rebuild gallery lightbox for rework' },
+    { kind: 'review_escalated', expectedTone: 'error', detail: 'Escalated Rebuild gallery lightbox to owner' },
+    { kind: 'no_progress_detected', expectedTone: 'error', detail: 'No progress detected on worker' },
+    { kind: 'transient_retry_scheduled', expectedTone: 'neutral', detail: 'Scheduled automatic retry' },
+    { kind: 'free_text_question_detected', expectedTone: 'warn', detail: 'Worker asked for confirmation' },
+    { kind: 'periodic_patrol_summary', expectedTone: 'neutral', detail: 'Checked 3 tasks: all healthy' },
+  ];
+
+  for (const item of cases) {
+    const formatted = formatPatrolEventDisplay(
+      { kind: item.kind, detail: item.detail },
+      'Rebuild gallery lightbox',
+    );
+    assert.equal(formatted.tone, item.expectedTone, `tone for ${item.kind}`);
+
+    let renderer!: ReactTestRenderer;
+    await act(async () => {
+      renderer = create(
+        createElement(TimelinePatrolCard, {
+          event: makePatrol({
+            id: 100,
+            kind: item.kind,
+            detail: item.detail,
+            createdAt: '2026-12-09T04:26:00Z',
+          }),
+          taskTitle: 'Rebuild gallery lightbox',
+          entityIndex,
+        }),
+      );
+    });
+
+    const card = renderer.root.findByProps({ 'data-testid': 'wb-patrol-card' });
+    assert.match(String(card.props.className), new RegExp(`\\bis-${item.expectedTone}\\b`));
+
+    // Toggle must live inside the top header row so the collapsed card stays on a compact 2-row rhythm.
+    const head = card.findByProps({ className: 'wb-patrol-head' });
+    const toggle = head.findByProps({ 'data-testid': 'wb-patrol-toggle' });
+    const body = card.find((node) => typeof node.props?.className === 'string' && node.props.className.startsWith('wb-patrol-body'));
+    assert.equal(toggle.props['aria-expanded'], false);
+    assert.ok(toggle.props['aria-controls']);
+    assert.equal(toggle.props['aria-controls'], body.props.id);
+
+    // Headline uses a quiet status dot instead of a heavy pill.
+    const headline = head.findByProps({ 'data-testid': 'wb-patrol-headline' });
+    assert.ok(headline.findByProps({ className: 'wb-patrol-dot' }));
+
+    // Toggle expands and collapses cleanly.
+    await act(async () => { toggle.props.onClick(); });
+    assert.equal(head.findByProps({ 'data-testid': 'wb-patrol-toggle' }).props['aria-expanded'], true);
+    assert.match(String(body.props.className), /\bis-expanded\b/);
+    await act(async () => { head.findByProps({ 'data-testid': 'wb-patrol-toggle' }).props.onClick(); });
+    assert.equal(head.findByProps({ 'data-testid': 'wb-patrol-toggle' }).props['aria-expanded'], false);
+
+    renderer.unmount();
+  }
+
+  // Verify both click and keyboard Enter/Space trigger entity and thread navigation callbacks.
+  const linkEntityIndex = buildEntityLinkIndex([
+    { kind: 'task', id: 'task_lightbox', title: 'Rebuild gallery lightbox' },
+    { kind: 'thread', id: 'th-worker-9', title: 'Worker verification thread' },
+  ]);
+  const openedEntities: string[] = [];
+  const openedThreads: string[] = [];
+  let linkRenderer!: ReactTestRenderer;
+  await act(async () => {
+    linkRenderer = create(
+      createElement(TimelinePatrolCard, {
+        event: makePatrol({
+          id: 200,
+          kind: 'review_rework_sent',
+          detail: 'Check Rebuild gallery lightbox and Worker verification thread.',
+          createdAt: '2026-12-09T04:26:00Z',
+        }),
+        entityIndex: linkEntityIndex,
+        onOpenEntity: (target) => openedEntities.push(`${target.kind}:${target.id}`),
+        onOpenThread: (threadId) => openedThreads.push(threadId),
+      }),
+    );
+  });
+
+  const taskLink = linkRenderer.root.findByProps({ 'data-entity-id': 'task_lightbox' });
+  const threadLink = linkRenderer.root.findByProps({ 'data-entity-id': 'th-worker-9' });
+  await act(async () => {
+    taskLink.props.onClick({ preventDefault() {}, currentTarget: { focus() {} } });
+    taskLink.props.onKeyDown({ key: 'Enter', preventDefault() {} });
+    threadLink.props.onClick({ preventDefault() {}, currentTarget: { focus() {} } });
+    threadLink.props.onKeyDown({ key: ' ', preventDefault() {} });
+  });
+  assert.deepEqual(openedEntities, ['task:task_lightbox', 'task:task_lightbox']);
+  assert.deepEqual(openedThreads, ['th-worker-9', 'th-worker-9']);
+  linkRenderer.unmount();
+});
+
+test('workbench-surface.css keeps patrol cards full-width, neutral-tokenized, and free of bright blue link clutter', () => {
+  const css = fs.readFileSync(new URL('../src/workbench-surface.css', import.meta.url), 'utf8');
+  const cardBlock = css.match(/\.wb-patrol-card\s*\{[^}]+\}/)?.[0] ?? '';
+  assert.ok(cardBlock, 'expected .wb-patrol-card rule');
+  assert.match(cardBlock, /width:\s*100%/);
+  assert.doesNotMatch(cardBlock, /max-width:\s*460px/);
+  assert.match(cardBlock, /background:\s*var\(--surface-2\)/);
+  assert.doesNotMatch(cardBlock, /#f4f5f7/i);
+
+  const tagBlock = css.match(/\.wb-patrol-tag\s*\{[^}]+\}/)?.[0] ?? '';
+  assert.ok(tagBlock, 'expected .wb-patrol-tag rule');
+  assert.doesNotMatch(tagBlock, /#1677ff/i);
+
+  const linkBlock = css.match(/\.markdown\.wb-patrol-md a[\s\S]*?\{[^}]+\}/)?.[0] ?? '';
+  assert.ok(linkBlock, 'expected restrained .markdown.wb-patrol-md a rule');
+  assert.match(linkBlock, /color:\s*var\(--text\)/);
+  assert.match(linkBlock, /text-decoration:\s*none/);
 });
