@@ -30,10 +30,9 @@ SCOPE_BOUNDED_WORK_RULE = (
 )
 
 HEARTBEAT_QUIET_COMPLETION_RULE = (
-    "DONT_NOTIFY: no chat text when silent completion exists; return any "
-    "required host quiet result in full, never bare DONT_NOTIFY as chat. "
-    "In visible chat requiring a reply, post 1-3 concise progress lines "
-    "(or 1 idle line), no user ask."
+    "DONT_NOTIFY: no chat text with silent completion. Return any required "
+    "host quiet result in full, never bare DONT_NOTIFY as chat. "
+    "Required reply: 1-3 concise progress lines or 1 idle line, no request."
 )
 USER_TODO_FINAL_MESSAGE_RULE = (
     f"{OPERATOR_LANGUAGE_RULE} "
@@ -124,11 +123,10 @@ RUNTIME_CAPABILITY_PROJECTION_THIN_RULE = (
     "Observed capabilities -> `--available-capability`; never user gates."
 )
 RUNTIME_REPAIR_ROUTING_RULE = (
-    "use `loopx-project` for "
-    "lifecycle/registry and `loopx-self-repair` for runtime/projection drift."
+    "Lifecycle/registry: `loopx-project`. Runtime/projection drift: `loopx-self-repair`."
 )
 RUNTIME_EXECUTION_ROUTING_RULE = (
-    "Normal turns use CLI `interaction_contract`; " + RUNTIME_REPAIR_ROUTING_RULE
+    "Normal work uses CLI `interaction_contract`. " + RUNTIME_REPAIR_ROUTING_RULE
 )
 HOST_LOOP_SAFETY_RULE = (
     "Follow user authority and repository rules. "
@@ -137,8 +135,8 @@ HOST_LOOP_SAFETY_RULE = (
     f"{SHARED_GATE_INDEPENDENT_WORK_RULE} " + DEFAULT_PERMISSION_RULE
 )
 HEARTBEAT_TURN_BOOTSTRAP_RULE = (
-    "Per wake, replace `<current_time_iso>` once. Run assignment and guard as separate "
-    "statements in one shell, not a command-prefix assignment; reuse the value on retries."
+    "Per wake, replace `<current_time_iso>` once. Set it on its own line before the "
+    "guard in the same shell and reuse the value on retries."
 )
 HEARTBEAT_KNOWN_CHOICE_RULE = (
     "Known new-Turn choice: add `--todo-id <id>` to first guard; otherwise "

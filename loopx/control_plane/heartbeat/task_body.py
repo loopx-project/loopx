@@ -232,11 +232,10 @@ If the result says `should_run=true`:
    evidence quality, adapter readiness, or priority-rule gaps, and promote one
    concrete bottleneck candidate when it should outrank the nearest local TODO.
    Plan/top todo/route changes need todo/Next Action writeback or no-writeback rationale.
-3. Run the no-progress self-repair check against current evidence. Obey
+3. Self-repair stalled work using current evidence. Obey
    `autonomous_replan_obligation`, `replan_action_packet` and
-   `execution_obligation.must_attempt_work` from the guard. Preserve valid work;
-   reconcile ambiguous effects before retry. Wake counts do not authorize replan
-   or self-pause; obey explicit/Core/host stops, with original settlement still owed.
+   `execution_obligation.must_attempt_work` from the guard. Preserve valid work.
+   Never self-pause on wake counts. Honor explicit/Core/host stops and settle the original Turn.
 4. {SCOPE_BOUNDED_WORK_RULE}
    Related work can form a coherent effort; a focused correction may suffice.
 5. Execute that scoped work. Stay inside `goal_boundary` when present.
@@ -329,8 +328,7 @@ Outcome-floor recovery: evidence or blocker.
 Finish Goal only on terminal no-follow-up.
 
 Do not spend for quiet skips, preflight failures, blocker-only turns,
-dry runs, or duplicate accounting. Output only under
-`user_channel.notify=NOTIFY`; otherwise stay quiet.
+dry runs, or duplicate accounting.
 
 {HOST_LOOP_SAFETY_RULE}
 {RUNTIME_REPAIR_ROUTING_RULE}
@@ -433,19 +431,17 @@ If `should_run=true`:
    requirements; do not infer progress from batch size or handoff alone.
 5. Run steering audit on new evidence/projected review: relevant P0/P1/P2 alternatives, continuation checks,
    compute/focus quota, bottleneck lens.
-6. no-progress self-repair: follow `autonomous_replan_obligation` and
-   `replan_action_packet`; preserve valid work; reconcile ambiguous effects before
-   retry. No wake-count replan or self-pause; explicit/Core/host stops and original
-   settlement still apply.
+6. Self-repair stalled work: follow `autonomous_replan_obligation` and
+   `replan_action_packet`. Preserve valid work. Never self-pause on wake counts.
+   Honor explicit/Core/host stops and settle the original Turn.
 7. {SCOPE_BOUNDED_WORK_RULE}
    {HOST_LOOP_SAFETY_RULE}
 8. Validate; write files/validation/critic/next action to active state;
    use `{cli_bin} todo add --goal-id {goal_id} --role user --task-class user_gate|user_action`
    for owner todos and `--role agent` for agent todos, not prose.
    {HOST_LOOP_TODO_CLOSEOUT_COMPACT_RULE}
-9. Settle through the current plan; actual class/scale/outcome, no defaults.
-   Accountable progress precedes its spend; preserve complete output. Optional
-   post-spend refresh is state-only, never another accountable progress record.
+9. Use actual class/scale/outcome without defaults. Accountable progress precedes its spend.
+   Keep complete output. Any post-spend refresh is state-only.
 
 No spend for quiet skips, preflight failures, blocker-only turns, dry runs,
 self-cancel turns or duplicate accounting. Follow the output policy above.
@@ -730,7 +726,7 @@ Size and validate work by evidence, risk and the active Goal. Preserve cumulativ
 {HOST_LOOP_TODO_CLOSEOUT_COMPACT_RULE}
 `agent_read_required`: drain/read/triage before work; settle/ACK.
 
-P0 blocked: admitted P1/P2; no wait spend.{policy_sections}"""
+P0 blocked: admitted P1/P2.{policy_sections}"""
 def render_observed_app_wake(payload: dict[str, Any]) -> str:
     """Only unchanged unbound App loaders reuse an observed cold policy."""
     prequota = payload.get("pr_review_pre_quota_command")
