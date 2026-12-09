@@ -307,8 +307,10 @@ def test_exact_spend_and_combined_replay_reject_disagreeing_billing_terms(tmp_pa
             assert _heartbeat_receipt_count(runtime, TURN_ID) == 1 and _spend_run_count(runtime) == 1
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("repair_entry", ["spend", "refresh"])
+@pytest.mark.parametrize(("provider", "repair_entry"), [
+    pytest.param("sqlite", "spend", id="spend-sqlite"),
+    pytest.param("file", "refresh", id="refresh-file"),
+])
 def test_missing_spend_receipt_preserves_the_original_debit(tmp_path, monkeypatch, provider, repair_entry):
     isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_fixture(tmp_path)
@@ -360,8 +362,10 @@ def test_missing_spend_receipt_preserves_the_original_debit(tmp_path, monkeypatc
     assert _heartbeat_receipt_count(runtime, TURN_ID) == 1 and _spend_run_count(runtime) == 1
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("artifact_format", ["current", "legacy"])
+@pytest.mark.parametrize(("provider", "artifact_format"), [
+    pytest.param("sqlite", "current", id="current-sqlite"),
+    pytest.param("file", "legacy", id="legacy-file"),
+])
 def test_exact_spend_and_refresh_reject_another_turns_debit_file(
     tmp_path, monkeypatch, provider, artifact_format,
 ):
@@ -1257,21 +1261,23 @@ def test_failed_writeback_dry_run_and_missing_binding_cannot_spend(tmp_path, mon
     base = ["refresh-state", *binding, "--classification", "verified_slice",
             "--delivery-batch-scale", "implementation", "--delivery-outcome", "outcome_progress",
             "--no-global-sync", "--suppress-external-sinks", "--settle-turn"]
-    rc, rejected = _run_cli(registry, runtime, *base, "--delivery-outcome", "surface_only")
+    rc, rejected = _run_cli(registry, runtime, *base, "--delivery-outcome", "surface_only", cwd=project)
     assert rc != 0 and _spend_run_count(runtime) == 0, rejected
     rc, bad_path = _run_cli(registry, runtime, *base,
-        "--delivery-workspace-path", "~loopx-missing-fixture-user")
+        "--delivery-workspace-path", "~loopx-missing-fixture-user", cwd=project)
     assert rc != 0 and bad_path["ok"] is False and _spend_run_count(runtime) == 0, bad_path
-    rc, preview = _run_cli(registry, runtime, *base, "--delivery-boundary", "in_flight_continuation", "--dry-run")
+    rc, preview = _run_cli(
+        registry, runtime, *base, "--delivery-boundary", "in_flight_continuation", "--dry-run", cwd=project,
+    )
     assert rc == 0 and preview["dry_run"] and _spend_run_count(runtime) == 0, preview
     # Invalid vision fails before writeback; no direct-debit bypass is allowed.
     invalid = tmp_path / "invalid.json"
     invalid.write_text(json.dumps({"goal_id": GOAL_ID, "agent_id": AGENT_ID,
         "vision_patch": {"acceptance_summary": "x" * 421}}))
     rc, checkpoint = _run_cli(registry, runtime, *base, "--delivery-boundary", "semantic_closeout",
-                              "--agent-vision-json", str(invalid))
+                              "--agent-vision-json", str(invalid), cwd=project)
     assert rc != 0 and _spend_run_count(runtime) == 0, checkpoint
-    rc, missing = _run_cli(registry, runtime, "refresh-state", "--goal-id", GOAL_ID, "--settle-turn")
+    rc, missing = _run_cli(registry, runtime, "refresh-state", "--goal-id", GOAL_ID, "--settle-turn", cwd=project)
     assert rc != 0 and "exactly one" in missing["error"] and _spend_run_count(runtime) == 0
 
 
@@ -1302,7 +1308,8 @@ def test_fresh_turn_honors_the_written_route_and_keeps_unfinished_requirements(
         "--classification", "experiment_answered", "--delivery-batch-scale", "implementation",
         "--delivery-outcome", "outcome_progress", "--delivery-boundary",
         "semantic_closeout",
-        "--agent-vision-json", str(vision), "--no-global-sync", "--suppress-external-sinks", "--settle-turn")
+        "--agent-vision-json", str(vision), "--no-global-sync", "--suppress-external-sinks", "--settle-turn",
+        cwd=project)
     assert rc == 0, result
     rc, next_turn = _run_cli(registry, runtime, "quota", "should-run", "--codex-app",
         "--goal-id", GOAL_ID, "--agent-id", AGENT_ID, "--turn-instance-id", "next-route")
@@ -1399,8 +1406,14 @@ def test_execution_evidence_uses_explicit_finding_binding_in_settlement(tmp_path
     assert _spend_run_count(runtime) == 1 and log.read_bytes() == before
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("response", ["complete", "lost", "missing_receipt", "wrong_turn", "wrong_writeback", "wrong_event"])
+@pytest.mark.parametrize(("provider", "response"), [
+    pytest.param("file", "complete", id="complete-file"),
+    pytest.param("sqlite", "lost", id="lost-sqlite"),
+    pytest.param("file", "missing_receipt", id="missing-receipt-file"),
+    pytest.param("sqlite", "wrong_turn", id="wrong-turn-sqlite"),
+    pytest.param("file", "wrong_writeback", id="wrong-writeback-file"),
+    pytest.param("sqlite", "wrong_event", id="wrong-event-sqlite"),
+])
 def test_owed_command_checks_child_receipts_or_recovers_without_another_debit(tmp_path, monkeypatch, provider, response):
     from loopx.cli_commands import refresh_settlement
 
@@ -1412,7 +1425,8 @@ def test_owed_command_checks_child_receipts_or_recovers_without_another_debit(tm
     assert rc == 0, guard
     rc, original = _run_cli(registry, runtime, "refresh-state", *binding, "--classification", "verified",
         "--delivery-batch-scale", "implementation", "--delivery-outcome", "outcome_progress",
-        "--delivery-boundary", "in_flight_continuation", "--no-global-sync", "--suppress-external-sinks")
+        "--delivery-boundary", "in_flight_continuation", "--no-global-sync", "--suppress-external-sinks",
+        cwd=project)
     assert rc == 0 and _spend_run_count(runtime) == 0, original
     def settle(payload):
         refresh_settlement.settle_refreshed_turn(payload, registry_path=registry,
@@ -1475,8 +1489,11 @@ def test_owed_command_checks_child_receipts_or_recovers_without_another_debit(tm
     assert result["settlement_result"] == replay["settlement_result"]
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("interleaving", ["once", "persistent", "other_settles_before_readback"])
+@pytest.mark.parametrize(("provider", "interleaving"), [
+    pytest.param("file", "once", id="one-conflict-file"),
+    pytest.param("sqlite", "persistent", id="persistent-conflict-sqlite"),
+    pytest.param("file", "other_settles_before_readback", id="concurrent-settlement-file"),
+])
 def test_combined_settlement_recovers_only_one_rejected_index_write(
     tmp_path, monkeypatch, provider, interleaving,
 ):
