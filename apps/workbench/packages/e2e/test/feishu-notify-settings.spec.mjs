@@ -18,6 +18,7 @@ import { startDaemon, launchBrowser, openUi } from '../harness.mjs';
 
 const PLAN_ID = 'b'.repeat(64);
 const BINDING_ID = 'a1b2c3d4e5f6a1b2c3d4e5f6';
+const PORTFOLIO_PRESET = 'steward-portfolio-watch';
 const shotDir = process.env.FEISHU_NOTIFY_SHOT_DIR || '';
 
 /** What Core says when it refuses a notification change. Every refusal is this one 400, with no error code. */
@@ -35,7 +36,7 @@ function startMockCore() {
     /** 'ready' | 'unprepared' | 'none': what Core has by way of steward bindings. */
     steward: 'ready',
     monitorEnabled: true,
-    monitorCadence: 60,
+    monitorCadence: 120,
     monitorPosts: 0,
     reportEnabled: true,
     reportConfigured: true,
@@ -94,6 +95,19 @@ function startMockCore() {
                 goal_active: true,
                 goal_id: 'steward-demo',
                 agent_id: 'steward',
+                presets: [
+                  {
+                    preset_id: PORTFOLIO_PRESET,
+                    enabled: state.monitorEnabled,
+                    available: true,
+                    default_enabled: true,
+                    default_cadence_minutes: 120,
+                    status: state.monitorEnabled ? 'open' : 'blocked',
+                    cadence_minutes: state.monitorCadence,
+                  },
+                  { preset_id: 'steward-delegation-followthrough', enabled: true, available: true, status: 'open', cadence_minutes: 720 },
+                  { preset_id: 'steward-stalled-pr-followthrough', enabled: true, available: true, status: 'open', cadence_minutes: 1440 },
+                ],
                 monitor: {
                   todo_id: 'todo_mon_1',
                   status: state.monitorEnabled ? 'open' : 'paused',
@@ -174,12 +188,19 @@ function startMockCore() {
       }
       if (url.pathname === '/api/chat/lark/private-conversations/managed-steward/monitor' && req.method === 'POST') {
         state.monitorPosts += 1;
-        if (body.execute === false) {
-          res.end(JSON.stringify({ ok: true, applied: false, plan: { schema_version: 'loopx_steward_monitor_plan_v0', plan_id: PLAN_ID } }));
+        assert.deepEqual(body.presets, [{ preset_id: PORTFOLIO_PRESET, enabled: false }]);
+        assert.equal(body.binding_id, BINDING_ID);
+        if (body.execute !== true) {
+          res.end(JSON.stringify({ ok: true, applied: false, plan: {
+            schema_version: 'loopx_steward_monitor_plan_v0',
+            plan_id: PLAN_ID,
+            actor: { goal_id: 'steward-demo' },
+            presets: [{ preset_id: PORTFOLIO_PRESET, planned_action: 'pause' }],
+          } }));
           return;
         }
-        state.monitorEnabled = body.operation === 'enable';
-        if (typeof body.cadence_minutes === 'number') state.monitorCadence = body.cadence_minutes;
+        assert.equal(body.plan_id, PLAN_ID);
+        state.monitorEnabled = false;
         res.end(JSON.stringify({ ok: true, applied: true, plan: { schema_version: 'loopx_steward_monitor_plan_v0', plan_id: PLAN_ID } }));
         return;
       }
@@ -472,14 +493,19 @@ test('Notifications and Feishu Integrations work across 390x844 and 1280x800 in 
           assert.equal((await ownerHealth.innerText()).includes('未能开启'), false);
           assert.ok((await ownerHealth.innerText()).includes('自动检查中'));
 
-          // 3c. Monitor: the preview quotes its interval, confirm applies exactly that
-          await steward.getByRole('button', { name: '暂停巡检', exact: true }).click();
-          const monConfirm = page.locator('[data-testid="steward-monitor-confirm"]');
+          // 3c. Pause one preset while preserving other monitors and the report.
+          const previousMonitorPosts = state.monitorPosts;
+          const previousReportPosts = state.reportPosts;
+          await page.locator('[data-settings-group="steward"]').getByRole('button', { name: '设置标准巡检', exact: true }).click();
+          const monConfirm = page.getByRole('dialog', { name: '设置标准巡检', exact: true });
           await monConfirm.waitFor();
-          await monConfirm.getByRole('button', { name: '确认执行', exact: true }).click();
+          await monConfirm.getByRole('checkbox', { name: '目标与阻塞守望', exact: true }).uncheck();
+          await monConfirm.getByRole('button', { name: '保存巡检设置', exact: true }).click();
           await monConfirm.waitFor({ state: 'detached' });
           assert.equal(state.monitorEnabled, false);
           assert.ok((await steward.innerText()).includes('巡检已暂停'));
+          assert.equal(state.monitorPosts, previousMonitorPosts + 2);
+          assert.equal(state.reportPosts, previousReportPosts);
 
           // 3d. Report: 409 managed_steward_report_pending is said once and not retried
           state.reportPending409 = true;
@@ -568,9 +594,9 @@ test('Notifications and Feishu Integrations work across 390x844 and 1280x800 in 
         const summary = await bridge.locator('[data-testid^="steward-notify-summary-"]').innerText();
         const ownerLabel = state.ownerEnabled ? '管家自动提醒：已开' : '管家自动提醒：已关';
         assert.ok(summary.includes(ownerLabel), summary);
-        assert.ok(summary.includes('巡检已暂停'), summary);
+        assert.ok(summary.includes('2 项巡检'), summary);
         // A paused monitor keeps its due time in Core; the page does not call it the next wakeup.
-        assert.equal(summary.includes('下次唤醒'), false, summary);
+        assert.equal(summary.includes('下次唤醒 未排期'), true, summary);
         // Nothing here changes a notification: no switch, no schedule editor, no number input.
         assert.equal(await bridge.getByRole('switch').count(), 0);
         assert.equal(await bridge.locator('[data-testid^="steward-monitor-controls-"]').count(), 0);

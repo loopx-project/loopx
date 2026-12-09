@@ -2306,7 +2306,8 @@ export function StewardStatusDock({
                 const actionKey = `monitor:${loadedMonitorGoalId}:${task.id}`;
                 const isBusy = busyKey === actionKey;
                 const err = trayError[actionKey];
-                const triggered = triggeredMonitors[task.id] === true;
+                const isOpen = task.state === 'open';
+                const triggered = isOpen && triggeredMonitors[task.id] === true;
                 const rowGoalId = loadedMonitorGoalId;
                 return (
                   <li key={`${rowGoalId}:${task.id}`} className="steward-tray-item steward-tray-with-action" data-steward-monitor={task.id}>
@@ -2314,7 +2315,7 @@ export function StewardStatusDock({
                       <span className="steward-tray-title" title={task.text}>{task.text}</span>
                       <span className="steward-tray-sub">
                         {task.cadence ? `${task.cadence} · ` : ''}
-                        {formatMonitorDueLabel(task.nextDueAt)}
+                        {isOpen ? formatMonitorDueLabel(task.nextDueAt) : t(`loopx.tasks.state.${task.state}`)}
                         {triggered ? ` · ${t('loopx.stewardMonitors.triggered')}` : ''}
                       </span>
                       {err && <p className="steward-card-err" role="alert">{err}</p>}
@@ -2323,10 +2324,10 @@ export function StewardStatusDock({
                       type="button"
                       className="steward-tray-stop"
                       data-monitor-run-now={task.id}
-                      disabled={isBusy || rowGoalId !== stewardGoalId}
+                      disabled={isBusy || rowGoalId !== stewardGoalId || !isOpen}
                       aria-busy={isBusy}
                       onClick={() => {
-                        if (rowGoalId !== stewardGoalId) return;
+                        if (rowGoalId !== stewardGoalId || !isOpen) return;
                         void runTrayAction(actionKey, async () => {
                           const res = await executeTodoMutationOneClick(token, {
                             goalId: rowGoalId,

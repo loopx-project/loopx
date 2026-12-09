@@ -1,39 +1,55 @@
 import { useEffect, useId, useState } from 'react';
 import { formatDateTime, t } from '../i18n';
 import {
-  applyStewardMonitor,
   applyStewardReport,
+  configureLarkStewardPresets,
+  fetchLarkBridgeSnapshot,
   buildStewardReportSchedule,
   defaultLocalTimeZone,
   formatStewardReportScheduleText,
+  isStewardMonitorCadence,
   isValidTimeZone,
   LarkBridgeError,
   parseStewardReportSchedule,
-  previewStewardMonitor,
   previewStewardReport,
   setStewardOwnerNotifications,
   STEWARD_REPORT_WEEKDAYS,
   stewardReportScheduleText,
+  summarizeStewardMonitorSchedule,
   type GoalTopicConnection,
   type LarkBridgeConnection,
   type LarkBridgeSnapshot,
   type LarkManagedStewardHealth,
   type LarkOwnerAttentionHealth,
   type LarkStewardReportHealth,
-  type StewardMonitorPlanPreview,
+  type LarkStewardPreset,
+  type LarkStewardPresetSetting,
   type StewardReportFrequency,
   type StewardReportOperation,
   type StewardReportPlanPreview,
   type StewardReportWeekday,
 } from '../loopx/lark-bridge';
 
-function formatCadenceLabel(minutes: number | null): string {
+import { Dialog } from './Dialog';
+
+function formatCadenceMinutes(minutes: number | null): string {
   if (minutes === null || minutes <= 0) return '—';
+  if (minutes >= 1440 && minutes % 1440 === 0) return `${minutes / 1440}d`;
   if (minutes >= 60 && minutes % 60 === 0) return `${minutes / 60}h`;
   return `${minutes}m`;
 }
 
 const weekdayLabel = (day: StewardReportWeekday) => t(`loopx.bridge.reportControl.day.${day}` as const);
+
+function presetStatus(preset: LarkStewardPreset, goalActive: boolean): string {
+  if (preset.skippedReason === 'no_authorized_github_repositories') return t('loopx.bridge.presetNoRepositories');
+  if (preset.available === false) return t('loopx.bridge.presetUnavailable');
+  if (preset.available !== true || preset.enabled === null) return t('common.unknown');
+  if (preset.status === 'unconfigured') return t('loopx.bridge.presetDefault', formatCadenceMinutes(preset.defaultCadenceMinutes));
+  if (preset.status === 'blocked' || (preset.enabled && !goalActive)) return t('loopx.bridge.stewardMonitorPaused');
+  if (preset.enabled && preset.cadenceMinutes !== null) return t('loopx.bridge.stewardMonitor', formatCadenceMinutes(preset.cadenceMinutes));
+  return t('common.unknown');
+}
 
 function reportDeliveryLabel(report: LarkStewardReportHealth): string | null {
   switch (report.deliveryStatus) {
@@ -63,7 +79,13 @@ export function stewardScheduleStateText(steward: LarkManagedStewardHealth | nul
 }
 
 export function stewardMonitorStatusText(steward: LarkManagedStewardHealth): string {
-  if (steward.schedulingEnabled) return t('loopx.bridge.stewardMonitor', formatCadenceLabel(steward.monitor?.cadenceMinutes ?? null));
+  const { runningPresetCount, nextDueAt } = summarizeStewardMonitorSchedule(steward);
+  if (steward.presets !== null) {
+    if (!runningPresetCount) return steward.presets.length ? t('loopx.monitors.empty') : t('common.unknown');
+    return t('loopx.monitors.summaryLine', runningPresetCount,
+      nextDueAt === null ? t('loopx.monitors.unscheduled') : formatDateTime(nextDueAt));
+  }
+  if (steward.schedulingEnabled) return t('loopx.bridge.stewardMonitor', formatCadenceMinutes(steward.monitor?.cadenceMinutes ?? null));
   return steward.monitor ? t('loopx.bridge.stewardMonitorPaused') : `${t('loopx.bridge.monitorControl.label')} · ${t('loopx.bridge.monitorControl.notEnabled')}`;
 }
 
@@ -80,6 +102,92 @@ export function stewardOwnerNotifySummary(attn: LarkOwnerAttentionHealth | null)
   if (!attn.enabled) return { text: t('loopx.bridge.stripOwnerNotifyOff'), warn: false };
   const warn = attn.failedCount > 0 || attn.unconfirmedCount > 0 || Boolean(attn.errorCode);
   return { text: t(warn ? 'loopx.bridge.stripOwnerNotifyWarn' : 'loopx.bridge.stripOwnerNotifyOn'), warn };
+}
+
+function StewardPresetDialog({ presets, bindingId, goalId, token, busy, onBusy, onSnapshot, onClose }: {
+  presets: LarkStewardPreset[];
+  bindingId: string;
+  goalId: string;
+  token: string | undefined;
+  busy: boolean;
+  onBusy: (value: boolean) => void;
+  onSnapshot: (snapshot: LarkBridgeSnapshot) => void;
+  onClose: () => void;
+}) {
+  const [draft, setDraft] = useState(() => {
+    const firstSetup = !presets.some(preset => preset.todoId !== null || preset.enabled === true);
+    return presets.map(preset => ({
+      preset,
+      enabled: preset.enabled === true || (firstSetup && preset.status === 'unconfigured'
+        && preset.available === true && preset.defaultEnabled === true),
+      cadence: String(preset.cadenceMinutes ?? preset.defaultCadenceMinutes),
+    }));
+  });
+  const [error, setError] = useState<string | null>(null);
+  const settings: LarkStewardPresetSetting[] = draft.flatMap(({ preset, enabled, cadence }) => {
+    const canChange = preset.enabled === true || (preset.enabled === false && preset.available === true);
+    const originalCadence = preset.cadenceMinutes ?? preset.defaultCadenceMinutes;
+    const changed = enabled !== preset.enabled || (preset.available === true && enabled && Number(cadence) !== originalCadence);
+    return canChange && changed ? [{ id: preset.id, enabled, ...(enabled ? { cadenceMinutes: Number(cadence) } : {}) }] : [];
+  });
+  const invalid = settings.some(setting => setting.enabled && !isStewardMonitorCadence(setting.cadenceMinutes));
+
+  const submit = async () => {
+    if (busy || invalid || !settings.length || error) return;
+    onBusy(true);
+    try {
+      const snapshot = await configureLarkStewardPresets(token, { bindingId, goalId, settings });
+      onSnapshot(snapshot);
+      onClose();
+    } catch {
+      setError(t('loopx.bridge.presetSaveUnconfirmed'));
+    } finally {
+      onBusy(false);
+    }
+  };
+
+  const refresh = async () => {
+    if (busy) return;
+    onBusy(true);
+    try {
+      onSnapshot(await fetchLarkBridgeSnapshot(token));
+      onClose();
+    } catch {
+      setError(t('loopx.bridge.presetSaveUnconfirmed'));
+    } finally {
+      onBusy(false);
+    }
+  };
+
+  return (
+    <Dialog title={t('loopx.bridge.configurePresets')} confirmLabel={t('loopx.bridge.savePresets')}
+      onConfirm={() => void submit()} onCancel={onClose} cancelDisabled={busy}
+      confirmDisabled={busy || invalid || !settings.length || !!error}>
+      {draft.map(({ preset, enabled, cadence }, index) => (
+        <div className="loopx-steward-preset-field" key={preset.id}>
+          <label className="dialog-option">
+            <input type="checkbox" checked={enabled} disabled={busy || preset.enabled === null || (preset.available !== true && !preset.enabled)}
+              onChange={event => setDraft(rows => rows.map((row, at) => at === index ? { ...row, enabled: event.target.checked } : row))} />
+            <span className="dialog-option-text">
+              <span>{t(`loopx.bridge.preset.${preset.id}`)}</span>
+              {preset.available !== true && <span className="dialog-option-hint">{presetStatus(preset, true)}</span>}
+            </span>
+          </label>
+          {preset.available === true && (
+            <label className="loopx-steward-preset-cadence dialog-field">
+              <span>{t('loopx.bridge.presetCadence')}</span>
+              <input type="number" inputMode="numeric" min={30} max={10080} step={1} value={cadence}
+                disabled={busy || preset.enabled === null || !enabled} aria-invalid={enabled && !isStewardMonitorCadence(Number(cadence))}
+                onChange={event => setDraft(rows => rows.map((row, at) => at === index ? { ...row, cadence: event.target.value } : row))} />
+              <span>{formatCadenceMinutes(Number(cadence))}</span>
+            </label>
+          )}
+        </div>
+      ))}
+      {invalid && <p className="dialog-message" role="status">{t('loopx.bridge.presetCadenceRange')}</p>}
+      {error && <p className="dialog-message" role="alert">{error} <button type="button" className="ghost" disabled={busy} onClick={() => void refresh()}>{t('loopx.bridge.refreshPresets')}</button></p>}
+    </Dialog>
+  );
 }
 
 export function StewardLarkNotifyControls({
@@ -110,7 +218,6 @@ export function StewardLarkNotifyControls({
   const idPrefix = useId();
   const attn = conn.ownerAttention;
   const steward = conn.managedSteward;
-  const monitor = steward?.monitor ?? null;
   const report = steward?.report ?? null;
   const scheduleReady = Boolean(steward?.available && steward.prepared);
 
@@ -118,9 +225,7 @@ export function StewardLarkNotifyControls({
   const [enableRefused, setEnableRefused] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
 
-  const initialCadence = monitor?.cadenceMinutes ?? 30;
-  const [cadenceInput, setCadenceInput] = useState<number>(initialCadence);
-  const [monitorPreview, setMonitorPreview] = useState<StewardMonitorPlanPreview | null>(null);
+  const [presetEditorOpen, setPresetEditorOpen] = useState(false);
 
   const parsedSchedule = parseStewardReportSchedule(report?.schedule, defaultLocalTimeZone());
   const scheduleSig = JSON.stringify(report?.schedule ?? null);
@@ -130,10 +235,6 @@ export function StewardLarkNotifyControls({
   const [reportTime, setReportTime] = useState<string>(`${parsedSchedule.hour}:${parsedSchedule.minute}`);
   const [reportTz, setReportTz] = useState<string>(parsedSchedule.timezone);
   const [reportPreview, setReportPreview] = useState<StewardReportPlanPreview | null>(null);
-
-  useEffect(() => {
-    setCadenceInput(monitor?.cadenceMinutes ?? 30);
-  }, [monitor?.cadenceMinutes, monitor?.todoId]);
 
   useEffect(() => {
     const next = parseStewardReportSchedule(report?.schedule, defaultLocalTimeZone());
@@ -181,46 +282,6 @@ export function StewardLarkNotifyControls({
     }
   };
 
-  const startMonitorPreview = async (operation: 'enable' | 'pause') => {
-    if (busy) return;
-    const minutes = operation === 'enable' ? cadenceInput : (monitor?.cadenceMinutes ?? 30);
-    onBusy(true);
-    setError(null);
-    setReportPreview(null);
-    try {
-      const preview = await previewStewardMonitor(token, {
-        bindingId: conn.bindingId,
-        operation,
-        cadenceMinutes: minutes,
-      });
-      setMonitorPreview(preview);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      onBusy(false);
-    }
-  };
-
-  const confirmMonitorPreview = async () => {
-    if (busy || !monitorPreview) return;
-    onBusy(true);
-    setError(null);
-    try {
-      const result = await applyStewardMonitor(token, {
-        bindingId: conn.bindingId,
-        operation: monitorPreview.operation,
-        cadenceMinutes: monitorPreview.cadenceMinutes,
-        planId: monitorPreview.planId,
-      });
-      setMonitorPreview(null);
-      onSnapshot(result.snapshot);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      onBusy(false);
-    }
-  };
-
   const currentDraftSchedule = () => {
     const [hour = '09', minute = '00'] = reportTime.split(':');
     return buildStewardReportSchedule({
@@ -246,7 +307,6 @@ export function StewardLarkNotifyControls({
     onBusy(true);
     setError(null);
     setNotice(null);
-    setMonitorPreview(null);
     try {
       const schedule = operation === 'enable' ? currentDraftSchedule() : undefined;
       const preview = await previewStewardReport(token, {
@@ -285,14 +345,11 @@ export function StewardLarkNotifyControls({
     }
   };
 
-  const cadenceValid = Number.isInteger(cadenceInput) && cadenceInput >= 30 && cadenceInput <= 1440;
   const tzValid = isValidTimeZone(reportTz);
   const timeValid = /^([01]\d|2[0-3]):([0-5]\d)$/.test(reportTime);
   const executionAvailable = steward?.executionAvailable !== false;
   const canConfigureManaged = Boolean(conn.contextAvailable && executionAvailable && steward?.available && steward.prepared);
   const canEnableManaged = canConfigureManaged && steward?.goalActive !== false;
-  // The confirmation quotes the interval it was previewed for, so the input waits until it is answered.
-  const monitorPending = monitorPreview !== null;
 
   const ownerHealthLine = (() => {
     if (!attn || !attn.available) {
@@ -377,7 +434,7 @@ export function StewardLarkNotifyControls({
         </p>
       )}
 
-      {scheduleReady && (
+      {scheduleReady && steward && (
         <div className="steward-schedule-controls">
           {!executionAvailable && (
             <p className="steward-notify-health personal-warning" role="status">
@@ -392,76 +449,37 @@ export function StewardLarkNotifyControls({
 
           <div className="steward-control-block" data-testid={`steward-monitor-controls-${conn.bindingId}`}>
             <div className="steward-control-head">
-              <div className="steward-control-title-group">
-                <span className="steward-notify-label">{t('loopx.bridge.monitorControl.label')}</span>
-                <span className="steward-notify-health">
-                  {steward?.schedulingEnabled
-                    ? t('loopx.bridge.stewardMonitor', formatCadenceLabel(monitor?.cadenceMinutes ?? null))
-                    : monitor
-                      ? t('loopx.bridge.stewardMonitorPaused')
-                      : t('loopx.bridge.monitorControl.notEnabled')}
-                </span>
-              </div>
-              <div className="steward-control-inline">
-                <label className="steward-cadence-input" htmlFor={`${idPrefix}-cadence`}>
-                  <input
-                    id={`${idPrefix}-cadence`}
-                    type="number"
-                    min={30}
-                    max={1440}
-                    step={1}
-                    aria-label={t('loopx.bridge.monitorControl.cadenceAria')}
-                    aria-invalid={!cadenceValid}
-                    value={Number.isFinite(cadenceInput) ? cadenceInput : ''}
-                    disabled={busy || !canEnableManaged || monitorPending}
-                    onChange={(e) => setCadenceInput(Number(e.target.value))}
-                  />
-                  <span>{t('loopx.bridge.monitorControl.minutesUnit')}</span>
-                </label>
-                <button
-                  type="button"
-                  className="ghost"
-                  disabled={busy || !canEnableManaged || !cadenceValid || monitorPending}
-                  onClick={() => void startMonitorPreview('enable')}
-                >
-                  {steward?.schedulingEnabled
-                    ? t('loopx.bridge.monitorControl.update')
-                    : t('loopx.bridge.monitorControl.enable')}
+              <span className="steward-notify-label">{t('loopx.bridge.monitorControl.label')}</span>
+              {steward.presets && steward.presets.length > 0 && canEnableManaged && steward.goalId && (
+                <button type="button" className="ghost" disabled={busy} onClick={() => {
+                  setReportPreview(null);
+                  setPresetEditorOpen(true);
+                }}>
+                  {t('loopx.bridge.configurePresets')}
                 </button>
-                {(steward?.schedulingEnabled || monitor?.status === 'open') && (
-                  <button
-                    type="button"
-                    className="ghost"
-                    disabled={busy || !canConfigureManaged || monitorPending}
-                    onClick={() => void startMonitorPreview('pause')}
-                  >
-                    {t('loopx.bridge.monitorControl.pause')}
-                  </button>
-                )}
-              </div>
+              )}
             </div>
-
-            {monitorPreview && (
-              <div
-                className="loopx-notify-confirm steward-preview-confirm"
-                role="region"
-                data-testid="steward-monitor-confirm"
-                aria-label={t('loopx.bridge.monitorControl.label')}
-              >
-                <p>
-                  {monitorPreview.operation === 'enable'
-                    ? t('loopx.bridge.monitorControl.confirmEnable', formatCadenceLabel(monitorPreview.cadenceMinutes))
-                    : t('loopx.bridge.monitorControl.confirmPause')}
-                </p>
-                <div className="settings-actions-inline">
-                  <button type="button" className="primary" disabled={busy} onClick={() => void confirmMonitorPreview()}>
-                    {t('loopx.bridge.previewConfirm')}
-                  </button>
-                  <button type="button" className="ghost" disabled={busy} onClick={() => setMonitorPreview(null)}>
-                    {t('common.cancel')}
-                  </button>
-                </div>
-              </div>
+            {steward.presets === null ? (
+              <span className="steward-notify-health">
+                {stewardMonitorStatusText(steward)}
+              </span>
+            ) : steward.presets.map(preset => (
+              <p className="loopx-bridge-meta" key={preset.id}>
+                <span>{t(`loopx.bridge.preset.${preset.id}`)}</span>
+                <span>{presetStatus(preset, steward.goalActive)}</span>
+                {preset.enabled && steward.goalActive && preset.available === true && preset.nextDueAt
+                    && Number.isFinite(Date.parse(preset.nextDueAt)) && (
+                  <span>{t('loopx.bridge.nextWakeup', formatDateTime(preset.nextDueAt))}</span>
+                )}
+              </p>
+            ))}
+            {presetEditorOpen && canEnableManaged && steward.goalId && steward.presets && (
+              <StewardPresetDialog
+                key={conn.bindingId}
+                presets={steward.presets} bindingId={conn.bindingId} goalId={steward.goalId}
+                token={token} busy={busy} onBusy={onBusy} onSnapshot={onSnapshot}
+                onClose={() => setPresetEditorOpen(false)}
+              />
             )}
           </div>
 

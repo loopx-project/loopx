@@ -1300,6 +1300,15 @@
   gap: 4px;
   font-size: 12px;
 }
+.loopx-steward-preset-field { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px 14px; padding: 8px 0; border-bottom: 1px solid var(--border); }
+.loopx-steward-preset-field .dialog-option { margin: 0; }
+.loopx-steward-preset-cadence.dialog-field { display: flex; flex: 0 0 auto; align-items: center; gap: 7px; margin: 0; color: var(--muted); font-size: 12px; white-space: nowrap; }
+.loopx-steward-preset-cadence input { width: 6.5em; }
+@media (max-width: 520px) {
+  .loopx-steward-preset-field { align-items: flex-start; flex-direction: column; gap: 6px; }
+  .loopx-steward-preset-cadence.dialog-field { margin-inline-start: 24px; }
+}
+
 .steward-schedule-controls {
   display: grid;
   gap: 10px;
@@ -1514,6 +1523,7 @@
 .steward-bridge-strip-sub { color: var(--muted); font-size: 12px; }
 
 .overview-goal-vitals { display: flex; flex-wrap: wrap; gap: 4px 10px; font-size: 12px; color: var(--muted); margin-top: 2px; }
+.steward-monitor-group-heading { margin: 8px 8px 0; font-size: 12px; font-weight: 560; color: var(--muted); }
 .goal-detail-monitors { margin: 4px 0; font-size: 12.5px; color: var(--muted); }
 .goal-detail-lark-channels { list-style: none; margin: 6px 0; padding: 0; display: grid; gap: 4px; font-size: 12.5px; color: var(--muted); }
 .goal-detail-lark-channels li { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
