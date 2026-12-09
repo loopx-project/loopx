@@ -65,46 +65,6 @@ fn installation_probe_still_bounds_and_reaps_hung_qualification() {
 }
 
 #[test]
-fn status_readiness_is_explicit_and_fails_closed() {
-    assert_eq!(ServiceKind::Status.probe_path(), "/?readiness=1");
-    for (readiness, expected) in [
-        (
-            serde_json::json!({"schema_version":"loopx_status_readiness_v0","state":"ready","reason":"registry_readable"}),
-            Probe::Matching,
-        ),
-        (
-            serde_json::json!({"schema_version":"loopx_status_readiness_v0","state":"failed","reason":"registry_invalid"}),
-            Probe::NotReady,
-        ),
-        (
-            serde_json::json!({"schema_version":"loopx_status_readiness_v0","state":"failed","reason":"registry_unavailable"}),
-            Probe::NotReady,
-        ),
-        (
-            serde_json::json!({"schema_version":"loopx_status_readiness_v0","state":"ready","reason":"registry_invalid"}),
-            Probe::Foreign,
-        ),
-        (
-            serde_json::json!({"schema_version":"future","state":"ready","reason":"registry_readable"}),
-            Probe::Foreign,
-        ),
-        (serde_json::Value::Null, Probe::Foreign),
-    ] {
-        let body = serde_json::json!({"source":"serve-status","readiness":readiness});
-        let response = format!("HTTP/1.1 200 OK\r\n\r\n{body}");
-        assert_eq!(
-            classify_response(ServiceKind::Status, &response, None),
-            expected
-        );
-    }
-    assert_eq!(classify_response(
-        ServiceKind::Status,
-        "HTTP/1.1 200 OK\r\n\r\n{\"source\":\"serve-status\",\"readiness_url\":\"/?readiness=1\"}",
-        None,
-    ), Probe::Foreign);
-}
-
-#[test]
 #[cfg(target_os = "macos")]
 fn finder_runtime_path_includes_tools_without_loading_shell_profiles() {
     // An nvm-activated test shell would prepend its own NVM_BIN to this
@@ -1845,10 +1805,10 @@ fn wait_for_probe(
 fn stale_listener_process_must_match_loopx_command_and_port() {
     let executable = "/fixture/bin/loopx";
     assert!(is_expected_loopx_listener_command(
-        ServiceKind::Status,
+        ServiceKind::Chat,
         executable,
-        8766,
-        "/usr/bin/python3 /fixture/bin/loopx serve-status --global-registry --host 127.0.0.1 --port 8766",
+        8767,
+        "/usr/bin/python3 /fixture/bin/loopx chat --global-registry --host 127.0.0.1 --port 8767 --no-open",
     ));
     assert!(is_expected_loopx_listener_command(
         ServiceKind::Chat,
@@ -1857,16 +1817,16 @@ fn stale_listener_process_must_match_loopx_command_and_port() {
         "/usr/bin/python3 -m loopx.cli chat --global-registry --host 127.0.0.1 --port=8767 --no-open",
     ));
     assert!(is_expected_loopx_listener_command(
-        ServiceKind::Status,
+        ServiceKind::Chat,
         executable,
-        8766,
-        r#"/opt/loopx/bin/python -c import os\012import runpy\012release_root = os.environ["LOOPX_RELEASE_ROOT"]\012runpy.run_module("loopx.cli", run_name="__main__")\012 --registry /tmp/registry.json serve-status --global-registry --host 127.0.0.1 --port 8766 --limit 80"#,
+        8767,
+        r#"/opt/loopx/bin/python -c import os\012import runpy\012release_root = os.environ["LOOPX_RELEASE_ROOT"]\012runpy.run_module("loopx.cli", run_name="__main__")\012 --registry /tmp/registry.json chat --global-registry --host 127.0.0.1 --port 8767 --no-open"#,
     ));
     assert!(is_expected_loopx_listener_command(
-        ServiceKind::Status,
+        ServiceKind::Chat,
         executable,
-        8766,
-        r#"/opt/loopx/bin/python -c import os\012import runpy\012release_root = os.environ["LOOPX_RELEASE_ROOT"]\012sys.argv[0] = os.path.join(release_root, "scripts", "loopx")\012module = (\012    "loopx.entrypoint"\012    if os.path.isfile(os.path.join(release_root, "loopx", "entrypoint.py"))\012    else "loopx.cli"\012)\012runpy.run_module(module, run_name="__main__")\012 --registry /tmp/registry.json serve-status --global-registry --host 127.0.0.1 --port 8766 --limit 80"#,
+        8767,
+        r#"/opt/loopx/bin/python -c import os\012import runpy\012release_root = os.environ["LOOPX_RELEASE_ROOT"]\012sys.argv[0] = os.path.join(release_root, "scripts", "loopx")\012module = (\012    "loopx.entrypoint"\012    if os.path.isfile(os.path.join(release_root, "loopx", "entrypoint.py"))\012    else "loopx.cli"\012)\012runpy.run_module(module, run_name="__main__")\012 --registry /tmp/registry.json chat --global-registry --host 127.0.0.1 --port 8767 --no-open"#,
     ));
     assert!(is_expected_loopx_listener_command(
         ServiceKind::Chat,
@@ -1875,46 +1835,46 @@ fn stale_listener_process_must_match_loopx_command_and_port() {
         r#"/opt/loopx/bin/python -c LOOPX_MANAGED_RELEASE_LAUNCHER_V1 = True\012release_root = os.environ["LOOPX_RELEASE_ROOT"]\012runpy.run_module(next_module, run_name="__main__")\012 --registry /tmp/registry.json chat --global-registry --host 127.0.0.1 --port 8767 --no-open"#,
     ));
     assert!(!is_expected_loopx_listener_command(
-        ServiceKind::Status,
+        ServiceKind::Chat,
         executable,
-        8766,
-        "/tmp/not-loopx serve-status --port 8766",
+        8767,
+        "/tmp/not-loopx chat --port 8767",
     ));
     assert!(!is_expected_loopx_listener_command(
-        ServiceKind::Status,
+        ServiceKind::Chat,
         executable,
-        8766,
-        "/tmp/not-loopx --config /fixture/bin/loopx serve-status --port 8766",
+        8767,
+        "/tmp/not-loopx --config /fixture/bin/loopx chat --port 8767",
     ));
     assert!(!is_expected_loopx_listener_command(
-        ServiceKind::Status,
+        ServiceKind::Chat,
         executable,
-        8766,
-        "/bin/sh -m loopx.cli serve-status --port 8766",
+        8767,
+        "/bin/sh -m loopx.cli chat --port 8767",
     ));
     assert!(!is_expected_loopx_listener_command(
-        ServiceKind::Status,
+        ServiceKind::Chat,
         executable,
-        8766,
-        "/usr/bin/python3 /fixture/bin/loopx chat --port 8766",
-    ));
-    assert!(!is_expected_loopx_listener_command(
-        ServiceKind::Status,
-        executable,
-        8766,
+        8767,
         "/usr/bin/python3 /fixture/bin/loopx serve-status --port 8767",
     ));
     assert!(!is_expected_loopx_listener_command(
-        ServiceKind::Status,
+        ServiceKind::Chat,
         executable,
-        8766,
-        r#"/opt/loopx/bin/python -c runpy.run_module("other.cli", run_name="__main__") serve-status --port 8766"#,
+        8767,
+        "/usr/bin/python3 /fixture/bin/loopx chat --port 8768",
     ));
     assert!(!is_expected_loopx_listener_command(
-        ServiceKind::Status,
+        ServiceKind::Chat,
         executable,
-        8766,
-        r#"/opt/loopx/bin/python -c release_root = os.environ["LOOPX_RELEASE_ROOT"]\012print("loopx.entrypoint")\012runpy.run_module(module, run_name="__main__") serve-status --port 8766"#,
+        8767,
+        r#"/opt/loopx/bin/python -c runpy.run_module("other.cli", run_name="__main__") chat --port 8767"#,
+    ));
+    assert!(!is_expected_loopx_listener_command(
+        ServiceKind::Chat,
+        executable,
+        8767,
+        r#"/opt/loopx/bin/python -c release_root = os.environ["LOOPX_RELEASE_ROOT"]\012print("loopx.entrypoint")\012runpy.run_module(module, run_name="__main__") chat --port 8767"#,
     ));
 }
 
@@ -1930,10 +1890,6 @@ fn release_launchers_publish_the_stable_process_fingerprint() {
 #[test]
 fn platform_managed_services_have_stable_launchd_labels() {
     assert_eq!(
-        platform_managed_service_label(ServiceKind::Status),
-        "com.loopx.status"
-    );
-    assert_eq!(
         platform_managed_service_label(ServiceKind::Chat),
         "com.loopx.chat"
     );
@@ -1944,10 +1900,10 @@ fn stale_listener_verification_rejects_the_entire_pid_set_on_mismatch() {
     let executable = "/fixture/bin/loopx";
     let confirmed = ListenerProcess {
         pid: 11,
-        command_line: format!("{executable} serve-status --port 8766"),
+        command_line: format!("{executable} chat --port 8767"),
     };
     assert_eq!(
-        verified_loopx_listener_pids(ServiceKind::Status, executable, 8766, &[confirmed])
+        verified_loopx_listener_pids(ServiceKind::Chat, executable, 8767, &[confirmed])
             .expect("confirmed LoopX listener"),
         vec![11]
     );
@@ -1955,14 +1911,14 @@ fn stale_listener_verification_rejects_the_entire_pid_set_on_mismatch() {
     let mixed = [
         ListenerProcess {
             pid: 11,
-            command_line: format!("{executable} serve-status --port 8766"),
+            command_line: format!("{executable} chat --port 8767"),
         },
         ListenerProcess {
             pid: 12,
-            command_line: "foreign-server --port 8766".to_string(),
+            command_line: "foreign-server --port 8767".to_string(),
         },
     ];
-    let error = verified_loopx_listener_pids(ServiceKind::Status, executable, 8766, &mixed)
+    let error = verified_loopx_listener_pids(ServiceKind::Chat, executable, 8767, &mixed)
         .expect_err("mixed ownership must fail closed");
     assert!(error.to_string().contains("refusing to stop"));
 }
@@ -1988,14 +1944,14 @@ fn service_supervisor_reuses_matching_replaces_stale_and_rejects_foreign() {
 
     let matching_executable = fixture_root.join("matching-loopx");
     let matching_payload = serde_json::json!({
-        "source": "serve-status",
+        "schema_version": "loopx_chat_capabilities_v1",
         "runtime_identity": current_identity,
     })
     .to_string();
     let (mut matching, matching_port) =
-        spawn_listener_fixture(&matching_executable, "serve-status", &matching_payload);
+        spawn_listener_fixture(&matching_executable, "chat", &matching_payload);
     wait_for_probe(
-        ServiceKind::Status,
+        ServiceKind::Chat,
         matching_port,
         Some(&current_identity),
         Probe::Matching,
@@ -2009,7 +1965,7 @@ fn service_supervisor_reuses_matching_replaces_stale_and_rejects_foreign() {
 
     let stale_executable = fixture_root.join("loopx");
     let stale_payload = serde_json::json!({
-        "source": "serve-status",
+        "schema_version": "loopx_chat_capabilities_v1",
         "runtime_identity": {
             "schema_version": "loopx_runtime_identity_v1",
             "package_version": "0.5.0",
@@ -2019,9 +1975,9 @@ fn service_supervisor_reuses_matching_replaces_stale_and_rejects_foreign() {
     })
     .to_string();
     let (mut stale, stale_port) =
-        spawn_listener_fixture(&stale_executable, "serve-status", &stale_payload);
+        spawn_listener_fixture(&stale_executable, "chat", &stale_payload);
     wait_for_probe(
-        ServiceKind::Status,
+        ServiceKind::Chat,
         stale_port,
         Some(&current_identity),
         Probe::Stale,
@@ -2031,44 +1987,56 @@ fn service_supervisor_reuses_matching_replaces_stale_and_rejects_foreign() {
         stale_processes
             .iter()
             .all(|process| is_expected_loopx_listener_command(
-                ServiceKind::Status,
+                ServiceKind::Chat,
                 stale_executable.to_string_lossy().as_ref(),
                 stale_port,
                 &process.command_line,
             )),
         "fixture process must classify as LoopX: {stale_processes:?}"
     );
-    terminate_verified_listener(
-        ServiceKind::Status,
+    let stale_result = terminate_verified_listener(
+        ServiceKind::Chat,
         stale_executable.to_string_lossy().as_ref(),
         stale_port,
-    )
-    .expect("replace confirmed stale LoopX listener");
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < deadline && stale.try_wait().expect("stale fixture status").is_none() {
-        thread::sleep(Duration::from_millis(50));
+    );
+    if cfg!(target_os = "macos") {
+        // On macOS Chat replacement requires Core's manager activation receipt;
+        // a fixture listener grants no fallback raw kill.
+        assert!(stale_result.is_err());
+        assert!(stale.try_wait().expect("stale fixture status").is_none());
+        stale.kill().expect("stop stale fixture");
+    } else {
+        stale_result.expect("replace confirmed stale LoopX listener");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && stale.try_wait().expect("stale fixture status").is_none()
+        {
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert!(stale
+            .try_wait()
+            .expect("stale fixture final status")
+            .is_some());
     }
-    assert!(stale
-        .try_wait()
-        .expect("stale fixture final status")
-        .is_some());
+    stale.wait().expect("reap stale fixture");
 
     let foreign_executable = fixture_root.join("foreign-server");
     let (mut foreign, foreign_port) =
-        spawn_listener_fixture(&foreign_executable, "serve-status", r#"{"source":"other"}"#);
+        spawn_listener_fixture(&foreign_executable, "chat", r#"{"schema_version":"other"}"#);
     wait_for_probe(
-        ServiceKind::Status,
+        ServiceKind::Chat,
         foreign_port,
         Some(&current_identity),
         Probe::Foreign,
     );
     let error = terminate_verified_listener(
-        ServiceKind::Status,
+        ServiceKind::Chat,
         stale_executable.to_string_lossy().as_ref(),
         foreign_port,
     )
     .expect_err("foreign listener must be rejected");
-    assert!(error.to_string().contains("refusing to stop"));
+    if !cfg!(target_os = "macos") {
+        assert!(error.to_string().contains("refusing to stop"));
+    }
     assert!(foreign
         .try_wait()
         .expect("foreign fixture status")
@@ -2111,12 +2079,9 @@ fn service_supervisor_reuses_matching_replaces_stale_and_rejects_foreign() {
 }
 
 #[test]
-fn pending_service_label_names_one_service_and_the_concurrent_set() {
-    // A single pending service keeps its own name so a stalled connection is
-    // still diagnosable; a set that is connecting together has no single name.
-    assert_eq!(ServiceKind::pending_label(&[ServiceKind::Status]), "status");
+fn pending_service_label_names_one_service_and_empty_fallback() {
     assert_eq!(ServiceKind::pending_label(&[ServiceKind::Chat]), "chat");
-    assert_eq!(ServiceKind::pending_label(&SERVICE_KINDS), "local");
+    assert_eq!(ServiceKind::pending_label(&SERVICE_KINDS), "chat");
     assert_eq!(ServiceKind::pending_label(&[]), "local");
 }
 
@@ -2316,73 +2281,9 @@ fn legacy_chat_readiness_uses_the_original_capabilities_fallback() {
     responder.join().unwrap();
 }
 
-#[test]
-fn service_connections_run_concurrently_and_name_the_remaining_service() {
-    // Concurrency is the contract, not a timing coincidence: each connection
-    // must be able to observe its peer in flight. A sequential implementation
-    // can never satisfy the peer wait, and fails on the bounded timeout
-    // instead of hanging the suite.
-    let in_flight = std::sync::Mutex::new(0usize);
-    let peer_arrived = std::sync::Condvar::new();
-    let saw_peer = Mutex::new(Vec::new());
-    let published = Mutex::new(Vec::new());
-
-    let outcomes = connect_all(
-        SERVICE_KINDS,
-        |kind| {
-            let mut count = in_flight.lock().expect("in-flight lock");
-            *count += 1;
-            peer_arrived.notify_all();
-            let mut timed_out = false;
-            while *count < SERVICE_KINDS.len() && !timed_out {
-                let (waited, timeout) = peer_arrived
-                    .wait_timeout(count, Duration::from_secs(10))
-                    .expect("peer wait");
-                count = waited;
-                timed_out = timeout.timed_out();
-            }
-            let observed = *count >= SERVICE_KINDS.len();
-            drop(count);
-            saw_peer
-                .lock()
-                .expect("observation lock")
-                .push((kind, observed));
-            ServiceOutcome {
-                owned: None,
-                healed: false,
-                result: Ok(()),
-            }
-        },
-        |pending| {
-            published
-                .lock()
-                .expect("published lock")
-                .push(pending.to_vec())
-        },
-    );
-
-    assert!(outcomes.iter().all(|outcome| outcome.result.is_ok()));
-    let saw_peer = saw_peer.into_inner().expect("observation lock");
-    assert_eq!(saw_peer.len(), SERVICE_KINDS.len());
-    assert!(
-        saw_peer.iter().all(|(_, observed)| *observed),
-        "every service must connect while its peer is still in flight: {saw_peer:?}"
-    );
-
-    // The boot page first sees the set connecting together, then the single
-    // service whose connection outlived its peer. A finished set publishes
-    // nothing, because there is no remaining service to name.
-    let published = published.into_inner().expect("published lock");
-    assert_eq!(published.len(), 2, "{published:?}");
-    assert_eq!(published[0], SERVICE_KINDS.to_vec());
-    assert_eq!(published[1].len(), 1, "{published:?}");
-}
-
 #[cfg(unix)]
 #[test]
-fn a_failed_service_set_stops_the_child_its_peer_started() {
-    // Ownership must travel with every outcome: a peer that failed still
-    // leaves this App responsible for the process it already spawned.
+fn a_failed_service_set_stops_owned_children() {
     let mut command = Command::new("sh");
     command
         .args(["-c", "exec sleep 30"])
@@ -2393,27 +2294,20 @@ fn a_failed_service_set_stops_the_child_its_peer_started() {
     let pid = child.id();
 
     let Err(error) = ServiceSet::collect(
-        [
-            ServiceOutcome {
-                owned: Some(OwnedService {
-                    child,
-                    kind: ServiceKind::Status,
-                }),
-                healed: false,
-                result: Ok(()),
-            },
-            ServiceOutcome {
-                owned: None,
-                healed: false,
-                result: Err(ServiceError("LoopX chat did not become ready".into())),
-            },
-        ],
+        [ServiceOutcome {
+            owned: Some(OwnedService {
+                child,
+                kind: ServiceKind::Chat,
+            }),
+            healed: false,
+            result: Err(ServiceError("LoopX chat did not become ready".into())),
+        }],
         SelectedRuntime {
             executable: "unused".into(),
             identity: None,
         },
     ) else {
-        panic!("a failed peer must fail the whole set");
+        panic!("a failed outcome must fail the set");
     };
     assert!(error.to_string().contains("did not become ready"));
 
@@ -2435,7 +2329,7 @@ fn a_failed_service_set_stops_the_child_its_peer_started() {
 }
 
 #[cfg(unix)]
-static PRIVATE_RECOVERY_FIXTURE: Mutex<()> = Mutex::new(());
+static PRIVATE_RECOVERY_FIXTURE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(unix)]
 fn private_recovery_fixture() -> (tempfile::TempDir, SelectedRuntime, ServiceEndpoints) {
@@ -2446,19 +2340,14 @@ fn private_recovery_fixture() -> (tempfile::TempDir, SelectedRuntime, ServiceEnd
         "package_version":"1.4.1","release_id":"fixture","source_revision":"1".repeat(40)});
     fs::write(&executable, format!(r#"#!/usr/bin/env python3
 import json, os, socket, sys
-kind = sys.argv[1]
 port = int(sys.argv[sys.argv.index('--port') + 1])
-payload = {{'runtime_identity': json.loads({identity:?})}}
-if kind == 'chat':
-    payload['schema_version'] = 'loopx_chat_capabilities_v1'
-else:
-    payload.update(source='serve-status', readiness={{'schema_version':'loopx_status_readiness_v0','state':'ready','reason':'registry_readable'}})
+payload = {{'runtime_identity': json.loads({identity:?}), 'schema_version': 'loopx_chat_capabilities_v1'}}
 body = json.dumps(payload).encode()
 server = socket.socket()
 server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 server.bind(('127.0.0.1', port))
 server.listen(8)
-with open(__file__ + ('.chat.pid' if kind == 'chat' else '.status.pid'), 'w') as output:
+with open(__file__ + '.chat.pid', 'w') as output:
     output.write(str(os.getpid()))
 while True:
     connection, _ = server.accept()
@@ -2500,73 +2389,41 @@ fn exit_private_service(root: &Path, kind: ServiceKind, services: &mut ServiceSe
 
 #[cfg(unix)]
 #[test]
-fn exited_owned_children_recover_individually_with_the_frozen_identity() {
+fn exited_owned_children_recover_with_the_frozen_identity() {
     let _fixture = PRIVATE_RECOVERY_FIXTURE.lock().unwrap();
     let (root, runtime, endpoints) = private_recovery_fixture();
     let mut services = ServiceSet::start(&runtime, &endpoints, |_| {}).unwrap();
     assert!(!services.recover_exited(&endpoints, Instant::now()).unwrap());
-    for kind in SERVICE_KINDS {
-        let peer = services
-            .owned
-            .iter()
-            .find(|s| s.kind != kind)
-            .unwrap()
-            .child
-            .id();
-        let failed = services.owned.iter_mut().find(|s| s.kind == kind).unwrap();
-        let old = failed.child.id();
-        exit_private_service(root.path(), kind, &mut services);
-        services.last_recovery_attempt = None;
-        let mut development = endpoints;
-        development.isolated = false;
-        // Ownership, rather than private/shared mode, authorizes recovery.
-        // Keep ephemeral fixture ports so this cannot touch machine services.
-        assert!(services
-            .recover_exited(&development, Instant::now())
-            .unwrap());
-        assert!(!services.recover_exited(&endpoints, Instant::now()).unwrap());
-        assert_ne!(
-            services
-                .owned
-                .iter()
-                .find(|s| s.kind == kind)
-                .unwrap()
-                .child
-                .id(),
-            old
-        );
-        assert_eq!(
-            services
-                .owned
-                .iter()
-                .find(|s| s.kind != kind)
-                .unwrap()
-                .child
-                .id(),
-            peer
-        );
-        assert_eq!(
-            probe_on_port(kind, endpoints.port(kind), runtime.identity.as_ref()),
-            Probe::Matching
-        );
-        assert_eq!(services.runtime.executable, runtime.executable);
-        assert_eq!(services.runtime.identity, runtime.identity);
-    }
+    let old = services.owned[0].child.id();
+    exit_private_service(root.path(), ServiceKind::Chat, &mut services);
+    services.last_recovery_attempt = None;
+    let mut development = endpoints;
+    development.isolated = false;
+    // Ownership, rather than private/shared mode, authorizes recovery.
+    // Keep ephemeral fixture ports so this cannot touch machine services.
+    assert!(services
+        .recover_exited(&development, Instant::now())
+        .unwrap());
+    assert!(!services.recover_exited(&endpoints, Instant::now()).unwrap());
+    assert_ne!(services.owned[0].child.id(), old);
+    assert_eq!(
+        probe_on_port(
+            ServiceKind::Chat,
+            endpoints.port(ServiceKind::Chat),
+            runtime.identity.as_ref()
+        ),
+        Probe::Matching
+    );
+    assert_eq!(services.runtime.executable, runtime.executable);
+    assert_eq!(services.runtime.identity, runtime.identity);
 }
 
 #[cfg(unix)]
 #[test]
-fn private_recovery_keeps_foreign_listeners_and_healthy_peers_and_bounds_retry() {
+fn private_recovery_keeps_foreign_listeners_and_bounds_retry() {
     let _fixture = PRIVATE_RECOVERY_FIXTURE.lock().unwrap();
     let (root, runtime, endpoints) = private_recovery_fixture();
     let mut services = ServiceSet::start(&runtime, &endpoints, |_| {}).unwrap();
-    let peer = services
-        .owned
-        .iter()
-        .find(|s| s.kind == ServiceKind::Status)
-        .unwrap()
-        .child
-        .id();
     exit_private_service(root.path(), ServiceKind::Chat, &mut services);
     let listener =
         std::net::TcpListener::bind(("127.0.0.1", endpoints.port(ServiceKind::Chat))).unwrap();
@@ -2574,16 +2431,6 @@ fn private_recovery_keeps_foreign_listeners_and_healthy_peers_and_bounds_retry()
     let error = services.recover_exited(&endpoints, now).unwrap_err();
     assert!(error.to_string().contains("already occupied"));
     assert!(TcpStream::connect(listener.local_addr().unwrap()).is_ok());
-    assert_eq!(
-        services
-            .owned
-            .iter()
-            .find(|s| s.kind == ServiceKind::Status)
-            .unwrap()
-            .child
-            .id(),
-        peer
-    );
     drop(listener);
     assert!(!services
         .recover_exited(&endpoints, now + Duration::from_secs(1))
@@ -2608,13 +2455,6 @@ fn exited_native_lifetime_helper_drains_old_listener_before_recovery() {
     let (root, runtime, endpoints) = private_recovery_fixture();
     let mut services = ServiceSet::start(&runtime, &endpoints, |_| {}).unwrap();
     let old_listener = fs::read_to_string(root.path().join("loopx.chat.pid")).unwrap();
-    let healthy = services
-        .owned
-        .iter()
-        .find(|service| service.kind == ServiceKind::Status)
-        .unwrap()
-        .child
-        .id();
     let helper = services
         .owned
         .iter_mut()
@@ -2627,16 +2467,6 @@ fn exited_native_lifetime_helper_drains_old_listener_before_recovery() {
     assert_ne!(
         fs::read_to_string(root.path().join("loopx.chat.pid")).unwrap(),
         old_listener
-    );
-    assert_eq!(
-        services
-            .owned
-            .iter()
-            .find(|service| service.kind == ServiceKind::Status)
-            .unwrap()
-            .child
-            .id(),
-        healthy
     );
     assert_eq!(
         probe_on_port(
@@ -2690,15 +2520,24 @@ fn declared_machine_source_remains_authoritative_while_unloaded() {
         Some(root.path().as_os_str()),
         ServiceKind::Chat
     ));
-    assert!(!platform_managed_service_declared(
-        Some(root.path().as_os_str()),
-        ServiceKind::Status
-    ));
 }
 #[test]
 #[cfg(unix)]
 fn runtime_alignment_requires_exact_identity_and_keeps_recovery_codes() {
     use std::os::unix::process::ExitStatusExt;
+    assert_eq!(
+        managed_runtime_alignment_args("/abs/loopx"),
+        [
+            "--format",
+            "json",
+            "update",
+            "activate",
+            "--service",
+            "chat",
+            "--runtime-executable",
+            "/abs/loopx",
+        ]
+    );
     let identity = serde_json::json!({"release_id":"selected"});
     let output = |payload: serde_json::Value, exit| {
         Some(std::process::Output {
@@ -2708,9 +2547,17 @@ fn runtime_alignment_requires_exact_identity_and_keeps_recovery_codes() {
         })
     };
     let mut payload = serde_json::json!({"schema_version":"loopx_runtime_service_activation_v1",
-        "service":"all", "ok":true, "status":"aligned", "readiness_verified":true, "runtime_identity":identity});
+        "service":"chat", "ok":true, "status":"aligned", "readiness_verified":true, "runtime_identity":identity});
     assert!(managed_runtime_alignment_result(output(payload.clone(), 0), Some(&identity)).is_ok());
     assert!(managed_runtime_alignment_result(output(payload.clone(), 1), Some(&identity)).is_err());
+    let mut wrong_service = payload.clone();
+    wrong_service["service"] = "all".into();
+    assert_eq!(
+        managed_runtime_alignment_result(output(wrong_service, 0), Some(&identity))
+            .unwrap_err()
+            .to_string(),
+        "service_runtime_alignment_unavailable"
+    );
     payload["readiness_verified"] = false.into();
     assert!(managed_runtime_alignment_result(output(payload.clone(), 0), Some(&identity)).is_err());
     payload["readiness_verified"] = true.into();
@@ -2746,51 +2593,48 @@ fn runtime_alignment_requires_exact_identity_and_keeps_recovery_codes() {
 }
 
 #[test]
-fn connected_runtime_requires_both_healthy_exact_identity_listeners() {
+fn connected_runtime_requires_healthy_exact_identity_listener() {
     let identity = serde_json::json!({"schema_version":"loopx_runtime_identity_v1",
         "release_id":"qualified", "source_revision":"a".repeat(40), "package_version":"2.3.0"});
     let runtime = SelectedRuntime {
         executable: "unused-discovery-candidate".into(),
         identity: Some(identity.clone()),
     };
-    for (chat_identity, status_ready, expected) in [
-        (identity.clone(), true, true),
-        (serde_json::json!({"release_id":"other"}), true, false),
-        (identity.clone(), false, false),
+    for (chat_identity, expected) in [
+        (identity.clone(), true),
+        (serde_json::json!({"release_id":"other"}), false),
     ] {
         let endpoints =
             ServiceEndpoints::allocate_for_surface(true, WorkspaceSurface::LegacyDashboard)
                 .unwrap();
-        let servers: Vec<_> = SERVICE_KINDS.into_iter().map(|kind| {
-            let listener = std::net::TcpListener::bind(("127.0.0.1", endpoints.port(kind))).unwrap();
-            listener.set_nonblocking(true).unwrap();
-            let payload = match kind {
-                ServiceKind::Status => serde_json::json!({"source":"serve-status", "runtime_identity":identity,
-                    "readiness":{"schema_version":"loopx_status_readiness_v0",
-                        "state":if status_ready { "ready" } else { "failed" },
-                        "reason":if status_ready { "registry_readable" } else { "registry_invalid" }}}),
-                ServiceKind::Chat => serde_json::json!({"ok":true,"schema_version":"loopx_chat_readiness_v1",
-                    "state":"ready","runtime_identity":chat_identity}),
-            };
-            thread::spawn(move || {
-                let deadline = Instant::now() + Duration::from_secs(2);
-                loop {
-                    if let Ok((mut stream, _)) = listener.accept() {
-                        stream.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
-                        let mut request = [0; 1024];
-                        let _ = stream.read(&mut request);
-                        let _ = write!(stream, "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{payload}");
-                        return;
-                    }
-                    if Instant::now() >= deadline { return; }
-                    thread::sleep(Duration::from_millis(5));
+        let listener =
+            std::net::TcpListener::bind(("127.0.0.1", endpoints.port(ServiceKind::Chat))).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let payload = serde_json::json!({"ok":true,"schema_version":"loopx_chat_readiness_v1",
+            "state":"ready","runtime_identity":chat_identity});
+        let server = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(1)))
+                        .unwrap();
+                    let mut request = [0; 1024];
+                    let _ = stream.read(&mut request);
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{payload}"
+                    );
+                    return;
                 }
-            })
-        }).collect();
+                if Instant::now() >= deadline {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+        });
         assert_eq!(runtime_ready(&runtime, &endpoints), expected);
-        for server in servers {
-            server.join().unwrap();
-        }
+        server.join().unwrap();
     }
     let endpoints = ServiceEndpoints::allocate(true).unwrap();
     assert!(
