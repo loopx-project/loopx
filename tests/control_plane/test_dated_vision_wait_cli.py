@@ -1089,6 +1089,47 @@ def test_blocked_replan_closes_without_debit_and_retains_scheduled_work(
     events = [json.loads(line) for line in (runtime / f"goals/{GOAL}/rollout-event-log.jsonl").read_text().splitlines()]
     assert not any(event.get("event_kind") in ("quota_monitor_poll", "quota_spend") for event in events)
     assert not any(event.get("event_kind") in ("scheduler_ack", "scheduler_failure") for event in events)
+
+    # Exercise the existing host-match writer against an isolated host. The
+    # host fixture supplies only the RRULE readback, never quota or scheduler state.
+    codex_home = tmp_path / "codex-home"
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    monkeypatch.delenv("CODEX_THREAD_ID", raising=False)
+    automation = codex_home / "automations" / "fixture" / "automation.toml"
+    automation.parent.mkdir(parents=True)
+    host = (
+        'version = 1\nid = "fixture"\nkind = "heartbeat"\nname = "Scheduler fixture"\n'
+        f'prompt = "Advance `{GOAL}` from active state. Agent: `{AGENT}`."\n'
+        'status = "ACTIVE"\ntarget_thread_id = "fixture-thread"\n'
+    )
+    automation.write_text(host + 'rrule = "FREQ=MINUTELY;INTERVAL=3"\n', encoding="utf-8")
+    rc, live = cli(registry, runtime, "quota", "should-run", "--codex-app", "--dry-run",
+                   "--goal-id", GOAL, "--agent-id", AGENT)
+    assert rc == 0, live
+    host_plan = live["scheduler_hint"]["app_automation"]["ack_hint"]["args"]
+    applied = host_plan["applied_rrule"]
+    assert applied == quiet["scheduler_hint"]["app_automation"]["recommended_rrule"]
+    ack_args = (
+        "quota", "scheduler-ack-current", "--codex-app", "--goal-id", GOAL, "--agent-id", AGENT,
+        "--applied-rrule", applied, "--host-match-observed", "--reset-token", host_plan["reset_token"],
+        "--identity-signature", host_plan["identity_signature"], "--execute",
+    )
+    before_ack = rollout_path.read_bytes()
+    rc, mismatched = cli(registry, runtime, *ack_args)
+    assert rc == 1 and mismatched.get("scheduler_state_mutated") is not True, mismatched
+    assert rollout_path.read_bytes() == before_ack
+
+    automation.write_text(host + f'rrule = "{applied}"\n', encoding="utf-8")
+    rc, matching = cli(registry, runtime, *ack_args)
+    assert rc == 0 and matching["scheduler_commit"]["status"] == "written", matching
+    state_path = Path(matching["scheduler_commit"]["path"])
+    assert state_path.is_relative_to(runtime)
+    after_ack = state_path.read_bytes()
+    rc, matched_again = cli(registry, runtime, *ack_args)
+    assert rc == 0, matched_again
+    assert state_path.read_bytes() == after_ack
+    assert rollout_path.read_bytes() == before_ack
+
     rc, added = cli(registry, runtime, "todo", "add", "--goal-id", GOAL, "--role", "agent",
                     "--claimed-by", AGENT, "--text", "Validate independent public evidence.",
                     "--task-class", "advancement_task", "--action-kind", "validate", "--execute")
@@ -1099,6 +1140,9 @@ def test_blocked_replan_closes_without_debit_and_retains_scheduled_work(
     assert ready["interaction_contract"]["agent_channel"]["must_attempt"] is True
     assert ready["selected_todo"]["todo_id"] == added["todo_id"]
     assert ready["scheduler_hint"]["app_automation"]["recommended_interval_minutes"] == 3
+    rc, superseded_plan = cli(registry, runtime, *ack_args)
+    assert rc == 1 and superseded_plan.get("scheduler_state_mutated") is not True, superseded_plan
+    assert state_path.read_bytes() == after_ack
     assert rollout_path.read_bytes() == new_work_rollout
     rc, independent = cli(registry, runtime, "quota", "should-run", "--codex-app", "--goal-id", GOAL,
                           "--agent-id", AGENT, "--turn-instance-id", "independent-after-review")
