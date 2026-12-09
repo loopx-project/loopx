@@ -89,6 +89,7 @@ from .host_failure import (
 )
 from .journal_store import (
     LOOPX_TURN_JOURNAL_SCHEMA_VERSION,
+    fold_application_for_host_request,
     journal_committed_effect_id as _journal_committed_effect_id,
     load_turn_journal as _load_journal,
     record_host_attempt_runtime,
@@ -930,9 +931,11 @@ def _host_result_stage(
         else None
     )
     candidate = None
+    fold_application = None
     checked_role_receipt: tuple[dict[str, Any], dict[str, Any]] | None = None
     if "typed_result" not in completed_phases:
         journal.pop("host_session_candidate", None)
+        journal.pop("semantic_unit_fold_application", None)
         journal["host_attempt_count"] = int(journal.get("host_attempt_count") or 0) + 1
         record_host_attempt_runtime(journal)
         if host_usage_readback is not None:
@@ -972,6 +975,16 @@ def _host_result_stage(
                 "reason": "; ".join(validation["errors"]),
             })
 
+        def observe_finalized_fold(source: Mapping[str, Any]) -> Mapping[str, Any]:
+            nonlocal fold_application
+            assert finalize_request is not None
+            dispatched = finalize_request(source)
+            fold_application = fold_application_for_host_request(journal, dispatched)
+            return dispatched
+
+        if finalize_request is None:
+            fold_application = fold_application_for_host_request(journal, request)
+        result_finalizer = observe_finalized_fold if finalize_request is not None else None
         try:
             with observe_goal_execution(
                 usage_runtime_root or project,
@@ -982,7 +995,7 @@ def _host_result_stage(
                     _run_host_runner(
                         request,
                         runner=host_runner,
-                        finalize_request=finalize_request,
+                        finalize_request=result_finalizer,
                         **({
                             "record_role_observation": record_role_observation,
                             "role_receipt_remediation": role_receipt_remediation,
@@ -995,7 +1008,7 @@ def _host_result_stage(
                         project=project,
                         timeout_seconds=timeout_seconds,
                         launch_guard=host_launch_guard,
-                        finalize_request=finalize_request,
+                        finalize_request=result_finalizer,
                     )
                 )
         except FirstPartyHostRuntimeRejected as exc:
@@ -1094,6 +1107,8 @@ def _host_result_stage(
     )
     if candidate is not None:
         journal["host_session_candidate"] = candidate
+    if fold_application is not None:
+        journal["semantic_unit_fold_application"] = fold_application
     persist_journal(journal)
     return normalized, completed_phases, None
 
