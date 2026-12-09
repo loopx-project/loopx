@@ -24,6 +24,7 @@ from loopx.control_plane.collaboration.peers import consume_return, read_inbox, 
 from loopx.control_plane.collaboration.turn_context_observation import (
     read_delegation_turn_context,
 )
+from loopx.control_plane.effect_runtime import effect_runtime_result
 
 
 @pytest.fixture
@@ -84,6 +85,32 @@ def test_bound_turn_keeps_the_inbox_reader_after_a_lost_observation(flow, monkey
         assert part["eof"] and part["total_bytes"] == len(content)
         page = json.loads(content)
     assert page["ok"] and [item["request_id"] for item in page["items"]] == [receipt["request_id"]]
+
+
+def test_bounded_inbox_deferral_preserves_required_read_without_blocking_turn(flow):
+    root, registry, _, create = flow
+    for _ in range(21):
+        create()
+
+    registration = turn_start_hook(
+        root, registry, "research", "worker",
+        model_read=True, turn_instance_id="large-inbox-turn",
+    )
+    dispatch = dispatch_turn_start_hooks([registration])
+    result, = dispatch["results"]
+    assert result["status"] == "deferred" and result["observation_count"] == 0
+    required_read, = dispatch["required_reads"]
+    assert required_read["ordering"] == "before_work"
+    assert shlex.split(required_read["command"])[-2:] == ["--turn-instance-id", "large-inbox-turn"]
+
+    projected = effect_runtime_result("work_item.context.project", {
+        "required_reads": dispatch["required_reads"],
+        "source_results": dispatch.get("contexts", []),
+        "hook_dispatch": dispatch,
+    })
+    assert projected["work_context"]["complete"] is True
+    assert "unavailable_context" not in projected["work_context"]
+    assert projected["required_reads"] == [required_read]
 
 
 def test_two_turns_show_read_adopted_work_then_queued_return_without_mutating_receipts(flow):
