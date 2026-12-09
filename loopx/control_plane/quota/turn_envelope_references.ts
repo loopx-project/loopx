@@ -1207,6 +1207,7 @@ function projectReplanView(
     ...(decisionValueReview ? {decision_value_review: decisionValueReview} : {}),
     ...(acceptanceIndex ? {acceptance_index: acceptanceIndex} : {}),
     triggers: obligation.triggers,
+    ...(context.backlog_hygiene ? {backlog_hygiene: context.backlog_hygiene} : {}),
     decision_followthrough: Object.keys(follow).length ? follow : null,
     ...(todoMetaGoals ? {todo_meta_goals: todoMetaGoals} : {}),
     ...(todoBacklogHygiene ? {todo_backlog_hygiene: todoBacklogHygiene} : {}),
@@ -1246,7 +1247,7 @@ function projectReplanView(
       ? {selection_required: true, selection_command_ref: "$.interaction_contract.cli_channel.selection_command"}
       : {writeback: reads?.writeback ?? null},
   }, context, ["evidence_count", "coverage_count", "coverage_truncated", "omitted_evidence",
-    "evidence_read_action_template", "uncovered_frontier"]);
+    "evidence_read_action_template", "uncovered_frontier", "backlog_hygiene"]);
   retain(review, obligation, ["triggers"]);
   return retain(review, packet, ["planning_guidance"]);
 }

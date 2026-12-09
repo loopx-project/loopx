@@ -346,6 +346,7 @@ function positiveBound(value: unknown, fallback: number, min: number, max: numbe
 
 export function triageTodoBacklogHygiene(
   input: TodoBacklogHygieneInput,
+  includeFinding?: (finding: TodoBacklogHygieneFinding) => boolean,
 ): TodoBacklogHygieneReport {
   const observedAtRaw = optionalTrimmedString(input.options?.observed_at);
   const observedMicros = observedAtRaw ? parseTodoTimestampMicros(observedAtRaw) : null;
@@ -419,6 +420,7 @@ export function triageTodoBacklogHygiene(
   const allFindings: TodoBacklogHygieneFinding[] = [];
 
   const addFinding = (finding: TodoBacklogHygieneFinding): void => {
+    if (includeFinding && !includeFinding(finding)) return;
     allFindings.push(finding);
     countsByFinding[finding.finding_code] += 1;
     recordOwner(finding.claimed_by, finding.status, finding.severity);
@@ -749,6 +751,68 @@ export function triageTodoBacklogHygiene(
   return {
     ...reportBody,
     summary_digest: sha256Hex(canonicalJson(digestBasis)),
+  };
+}
+
+export const UNCONDITIONED_BLOCKED_BACKLOG = "unconditioned_blocked_backlog";
+const BLOCKED_REVIEW_BATCH_SIZE = 5;
+const BLOCKED_REVIEW_REVISION_PREFIX = "blocked.";
+
+/** An opaque bounded set of Todo revisions, in canonical order. The same
+ * value binds the candidate batch, guard receipt and accepted checkpoint. */
+export function readBlockedReviewRevision(value: unknown): string[] | null {
+  if (typeof value !== "string" || !value.startsWith(BLOCKED_REVIEW_REVISION_PREFIX)) return null;
+  const revisions = value.slice(BLOCKED_REVIEW_REVISION_PREFIX.length).split(".");
+  return revisions.length <= BLOCKED_REVIEW_BATCH_SIZE &&
+    revisions.every((revision, index) => /^[a-f0-9]{24}$/.test(revision) &&
+      (index === 0 || revisions[index - 1] < revision)) ? revisions : null;
+}
+
+/** Read-only evidence for an admitted Agent review, before the display cap. */
+export function projectUnconditionedBlockedReview(
+  todos: readonly unknown[], agent: string, observedAt: string,
+  acknowledged: ReadonlySet<string>, admittedRevision?: string,
+) {
+  const candidates = new Map<string, Record<string, unknown>>();
+  for (const raw of todos) {
+    if (!isRecord(raw) || raw.role !== "agent" || raw.task_class !== "advancement_task" ||
+        raw.status !== "blocked" || (raw.archive_state != null && raw.archive_state !== "active") ||
+        raw.resume_when != null || raw.resume_condition != null ||
+        (raw.claimed_by != null && raw.claimed_by !== agent) ||
+        (Array.isArray(raw.excluded_agents) && raw.excluded_agents.includes(agent))) continue;
+    const todoId = optionalTrimmedString(raw.todo_id);
+    if (todoId) candidates.set(todoId.toLowerCase(), raw);
+  }
+  if (!candidates.size) return null;
+
+  const admitted = admittedRevision === undefined ? null : readBlockedReviewRevision(admittedRevision);
+  if (admittedRevision !== undefined && admitted === null) return null;
+  const revisions = new Map<string, string>();
+  const report = triageTodoBacklogHygiene(
+    {todos, options: {agent_id: agent, observed_at: observedAt, max_findings: BLOCKED_REVIEW_BATCH_SIZE}},
+    finding => {
+      const source = candidates.get(finding.todo_id);
+      if (!source || finding.severity !== "high") return false;
+      const revision = sha256Hex(canonicalJson({
+        todo_id: finding.todo_id, finding_code: finding.finding_code,
+        claimed_by: finding.claimed_by, priority: finding.priority,
+        updated_at: source.updated_at ?? source.created_at ?? null,
+        reason: source.reason ?? null,
+      })).slice(0, 24);
+      revisions.set(finding.todo_id, revision);
+      return admitted ? admitted.includes(revision) : !acknowledged.has(revision);
+    },
+  );
+  if (!report.findings.length) return null;
+  const frontierRevision = BLOCKED_REVIEW_REVISION_PREFIX +
+    report.findings.map(finding => revisions.get(finding.todo_id)!).sort().join(".");
+  if (admittedRevision !== undefined && frontierRevision !== admittedRevision) return null;
+  return {
+    observed_at: report.observed_at,
+    frontier_revision: frontierRevision,
+    findings: report.findings,
+    truncated_finding_count: report.truncated_finding_count,
+    guidance: "Review current Todo and authority before changing lifecycle. This evidence does not reopen, transfer, or archive work.",
   };
 }
 
