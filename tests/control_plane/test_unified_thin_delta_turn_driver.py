@@ -359,5 +359,7 @@ def test_shared_execution_prompt_rules_single_owner_across_turn_driver_and_heart
         assert "total <=1800" in rendered
         assert "last_patch_summary/replan_trigger_summary/dreaming_policy <=240" in rendered
         assert "retained/changed/stopped <=3 items of <=120 chars" in rendered
+        assert "vision_summary, role_scope, acceptance_summary, advancement_policy" in rendered
+        assert "top-level stride_decision (stride_decision_v2" in rendered
         for choice in ProgressResultClass:
             assert choice.value in rendered

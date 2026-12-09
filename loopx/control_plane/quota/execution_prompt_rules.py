@@ -14,6 +14,7 @@ from typing import Any
 from ..goals.goal_vision import (
     GOAL_PATH_DELTA_LIST_LIMITS,
     GOAL_PATH_DELTA_SCALAR_LIMITS,
+    GOAL_VISION_DURABLE_FIELDS,
     GOAL_VISION_FIELD_LIMITS,
     GOAL_VISION_TOTAL_LIMIT,
 )
@@ -276,10 +277,12 @@ AUTONOMOUS_REPLAN_SUCCESSOR_RULE = (
     'path_delta.outcome="stop" only when all Goal acceptance requirements are satisfied '
     'or exhausted; otherwise leave replan_successor_json="". Keep '
     "replan_successor_json.text concise (<= 600 chars), and whenever agent_vision_json "
-    "modifies any durable vision field (vision_summary, role_scope, success_bar, "
-    'non_goals), include path_delta with schema_version="goal_path_delta_v0" and '
-    'outcome="replan" (or omit agent_vision_json and set vision_unchanged_reason when '
-    "vision is unchanged)."
+    f"modifies any durable vision field ({', '.join(GOAL_VISION_DURABLE_FIELDS)}), "
+    'set path_delta_mode=material_replan and include path_delta with schema_version="goal_path_delta_v0" '
+    'and outcome="replan" (or omit agent_vision_json and set vision_unchanged_reason when '
+    "vision is unchanged). When replan_action_packet.writeback requires stride_control, "
+    "include top-level stride_decision (stride_decision_v2 with action, axes {plan, reason} "
+    "and next_probe including minimum_evidence) beside vision_patch and path_delta."
 )
 
 PROGRESS_OBSERVATION_RULE = (
