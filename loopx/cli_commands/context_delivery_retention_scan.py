@@ -17,51 +17,31 @@ from typing import Protocol
 from ..control_plane.content_digest import BARE_SHA256_PATTERN
 
 CONTEXT_DELIVERY_EPHEMERAL_PREFIXES: tuple[str, ...] = (
-    "decision-",
-    "recovery-",
-    "settlement-",
-    "context-",
+    "decision-", "recovery-", "settlement-", "context-",
 )
-
-_KNOWN_CAPTURE_DATA_FILENAMES: frozenset[str] = frozenset(
-    {
-        "decision.json",
-        "delivery.json",
-        "delivery-request.json",
-        "failure.json",
-        "projection.json",
-        "required-context.json",
-        "result.json",
-        "settlement.json",
-    }
-)
+_KNOWN_CAPTURE_DATA_FILENAMES: frozenset[str] = frozenset({
+    "decision.json", "delivery.json", "delivery-request.json", "failure.json",
+    "projection.json", "required-context.json", "result.json", "settlement.json",
+})
 _CONTINUITY_FILENAMES: tuple[str, ...] = ("session.json", "claim-source.json")
 _DECISION_OWNERSHIP_KEYS: tuple[str, ...] = (
-    "decision",
-    "effective_action",
-    "heartbeat_receipt",
-    "should_run",
-    "goal_id",
+    "decision", "effective_action", "heartbeat_receipt", "should_run", "goal_id",
 )
 _MAX_CAPTURE_JSON_BYTES = 64 * 1024 * 1024
 _REF_SCAN_CHUNK_BYTES = 64 * 1024
 _REF_SCAN_OVERLAP_MIN_BYTES = 256
 
-_CAPTURE_REFERENCE_LEAF_KEYS: frozenset[str] = frozenset(
-    {
-        "path", "capture_path", "capture_file", "decision_capture_path",
-        "decision_file", "reference_file", "source_path", "baseline_path",
-        "recovery_path", "replan_read_path", "captured_decision_path",
-        "context_path", "delivery_path", "result_path",
-        "command", "first_read_command", "remaining_read_command",
-        "index_command", "select_command", "read_command", "recovery_command",
-        "next_command", "command_template", "selection_command_args_template",
-        "command_args_template", "ready_context_command_template",
-        "full_decision", "full_packet", "operation_id",
-        "sha256", "capture_sha256", "source_sha256", "claim_source_sha256",
-        "digest", "capture_digest", "selection_sha256", "baseline_sha256",
-    }
-)
+_CAPTURE_REFERENCE_LEAF_KEYS: frozenset[str] = frozenset({
+    "path", "capture_path", "capture_file", "decision_capture_path", "decision_file",
+    "reference_file", "source_path", "baseline_path", "recovery_path", "replan_read_path",
+    "captured_decision_path", "context_path", "delivery_path", "result_path", "command",
+    "first_read_command", "remaining_read_command", "index_command", "select_command",
+    "read_command", "recovery_command", "next_command", "command_template",
+    "selection_command_args_template", "command_args_template",
+    "ready_context_command_template", "full_decision", "full_packet", "operation_id",
+    "sha256", "capture_sha256", "source_sha256", "claim_source_sha256", "digest",
+    "capture_digest", "selection_sha256", "baseline_sha256",
+})
 _PREFIXED_HEX64_RE = re.compile(r"(?:^|[:=])([0-9a-fA-F]{64})$")
 
 
@@ -248,35 +228,82 @@ def _prefix_ownership_summary_matches(
     return False
 
 
+def _root_prefixes(abs_root: Path, resolved_root: Path) -> tuple[str, ...]:
+    rp = str(resolved_root).rstrip(os.sep) + os.sep
+    ap = str(abs_root).rstrip(os.sep) + os.sep
+    return (rp,) if rp == ap else (rp, ap)
+
+
+def _capture_dir_under_prefixes(path_text: str, prefixes: tuple[str, ...]) -> str | None:
+    for prefix in prefixes:
+        if not path_text.startswith(prefix) or len(path_text) == len(prefix):
+            continue
+        rest = path_text[len(prefix) :]
+        first = rest.split(os.sep, 1)[0]
+        if os.altsep is not None:
+            first = first.split(os.altsep, 1)[0]
+        if first and (_matching_ephemeral_prefix(first) is not None or first.startswith("manager-context-")):
+            return first
+    return None
+
+
+def _match_or_realpath(base_text: str, prefixes: tuple[str, ...]) -> str | None:
+    if (hit := _capture_dir_under_prefixes(base_text, prefixes)) is not None:
+        return hit
+    try:
+        real_text = os.path.realpath(base_text)
+    except (OSError, RuntimeError, ValueError):
+        return None
+    return _capture_dir_under_prefixes(real_text, prefixes) if real_text != base_text else None
+
+
+def _cwd_prefixes() -> tuple[str, str] | None:
+    try:
+        cwd = os.getcwd()
+    except OSError:
+        return None
+    try:
+        cwd_real = os.path.realpath(cwd)
+    except (OSError, RuntimeError, ValueError):
+        cwd_real = cwd
+    return cwd.rstrip(os.sep) + os.sep, cwd_real.rstrip(os.sep) + os.sep
+
+
 def _extract_dir_name_from_path_token(
     token: str, *, abs_root: Path, resolved_root: Path,
+    prefixes: tuple[str, ...] | None = None, cwd_prefixes: tuple[str, str] | None = None,
+    token_cache: dict[str, str | None] | None = None,
 ) -> str | None:
-    if not token:
+    if not token or "\x00" in token:
         return None
-    base = _expand_user_safe(token)
-    if base is None:
-        return None
-    resolved_targets: list[Path] = [base]
-    try:
-        resolved_targets.append(base.resolve(strict=False))
-    except (OSError, RuntimeError, ValueError):
-        pass
-    for target in resolved_targets:
-        for base_root in (resolved_root, abs_root):
-            try:
-                rel = target.relative_to(base_root)
-            except ValueError:
-                continue
-            if rel.parts and (
-                _matching_ephemeral_prefix(rel.parts[0]) is not None
-                or rel.parts[0].startswith("manager-context-")
-            ):
-                return rel.parts[0]
-    return None
+    if token_cache is not None and token in token_cache:
+        return token_cache[token]
+    active_prefixes = prefixes if prefixes is not None else _root_prefixes(abs_root, resolved_root)
+    result: str | None = None
+    no_altsep = os.altsep is None or os.altsep not in token
+    if token[0] != "~" and os.path.isabs(token) and no_altsep and "//" not in token and "/./" not in token and not token.endswith("/."):
+        result = _match_or_realpath(token.rstrip(os.sep) or os.sep, active_prefixes)
+    elif token[0] != "~" and not os.path.isabs(token) and no_altsep and os.sep not in token and token not in {".", ".."} and (active_cwd := (cwd_prefixes if cwd_prefixes is not None else _cwd_prefixes())) is not None:
+        cwd_prefix, cwd_real_prefix = active_cwd
+        base_text = cwd_prefix + token
+        result = _capture_dir_under_prefixes(base_text, active_prefixes)
+        if result is None:
+            real_candidate = cwd_real_prefix + token
+            if os.path.islink(real_candidate):
+                result = _match_or_realpath(real_candidate, active_prefixes)
+            elif real_candidate != base_text:
+                result = _capture_dir_under_prefixes(real_candidate, active_prefixes)
+    elif (base := _expand_user_safe(token)) is not None:
+        result = _match_or_realpath(str(base), active_prefixes)
+    if token_cache is not None:
+        token_cache[token] = result
+    return result
 
 
 def _extract_from_leaf_string(
     raw: str, *, names: set[str], digests: set[str], abs_root: Path, resolved_root: Path,
+    prefixes: tuple[str, ...] | None = None, cwd_prefixes: tuple[str, str] | None = None,
+    token_cache: dict[str, str | None] | None = None,
 ) -> None:
     text = raw.strip()
     if not text:
@@ -284,65 +311,58 @@ def _extract_from_leaf_string(
     if (m_direct := _PREFIXED_HEX64_RE.search(text)) is not None:
         digests.add(m_direct.group(1).lower())
         return
-    direct = _extract_dir_name_from_path_token(text, abs_root=abs_root, resolved_root=resolved_root)
-    if direct is not None:
+    if (direct := _extract_dir_name_from_path_token(
+        text, abs_root=abs_root, resolved_root=resolved_root,
+        prefixes=prefixes, cwd_prefixes=cwd_prefixes, token_cache=token_cache,
+    )) is not None:
         names.add(direct)
-    if any(sep in text for sep in (" ", "\t", "\n")):
-        try:
-            tokens = shlex.split(text)
-        except ValueError:
-            tokens = text.split()
-        for token in tokens:
-            if (m_tok := _PREFIXED_HEX64_RE.search(token)) is not None:
-                digests.add(m_tok.group(1).lower())
-                continue
-            found = _extract_dir_name_from_path_token(token, abs_root=abs_root, resolved_root=resolved_root)
-            if found is not None:
-                names.add(found)
+    if not any(sep in text for sep in (" ", "\t", "\n")):
+        return
+    try:
+        tokens = shlex.split(text)
+    except ValueError:
+        tokens = text.split()
+    for token in tokens:
+        if (m_tok := _PREFIXED_HEX64_RE.search(token)) is not None:
+            digests.add(m_tok.group(1).lower())
+        elif (found := _extract_dir_name_from_path_token(
+            token, abs_root=abs_root, resolved_root=resolved_root,
+            prefixes=prefixes, cwd_prefixes=cwd_prefixes, token_cache=token_cache,
+        )) is not None:
+            names.add(found)
 
 
 def _extract_capture_names_and_digests(
     value: object, *, abs_root: Path, resolved_root: Path,
+    token_cache: dict[str, str | None] | None = None,
 ) -> tuple[set[str], set[str]]:
     """Extract capture directory names and digests from reference/path/command fields."""
     names: set[str] = set()
     digests: set[str] = set()
     if not isinstance(value, Mapping):
         return names, digests
+    prefixes, cwd_prefixes = _root_prefixes(abs_root, resolved_root), _cwd_prefixes()
+    active_cache = token_cache if token_cache is not None else {}
     stack: list[tuple[Mapping[object, object], bool]] = [(value, False)]
     while stack:
         current, in_detail_replan = stack.pop()
         for key, child in current.items():
             if not isinstance(key, str):
                 continue
-            is_leaf = key in _CAPTURE_REFERENCE_LEAF_KEYS or (
-                in_detail_replan and key in ("review", "writeback")
-            )
-            if is_leaf:
-                if isinstance(child, str):
-                    _extract_from_leaf_string(
-                        child, names=names, digests=digests,
-                        abs_root=abs_root, resolved_root=resolved_root,
-                    )
-                elif isinstance(child, (list, tuple)):
-                    for item in child:
-                        if isinstance(item, str):
-                            _extract_from_leaf_string(
-                                item, names=names, digests=digests,
-                                abs_root=abs_root, resolved_root=resolved_root,
-                            )
+            if key in _CAPTURE_REFERENCE_LEAF_KEYS or (in_detail_replan and key in ("review", "writeback")):
+                for item in ((child,) if isinstance(child, str) else (child if isinstance(child, (list, tuple)) else ())):
+                    if isinstance(item, str):
+                        _extract_from_leaf_string(
+                            item, names=names, digests=digests, abs_root=abs_root, resolved_root=resolved_root,
+                            prefixes=prefixes, cwd_prefixes=cwd_prefixes, token_cache=active_cache,
+                        )
                 if not in_detail_replan:
                     continue
-            is_detail_ref = key == "detail_ref"
-            next_detail_replan = is_detail_ref or (
-                in_detail_replan and key in ("replan_action_packet", "review", "writeback")
-            )
+            next_replan = key == "detail_ref" or (in_detail_replan and key in ("replan_action_packet", "review", "writeback"))
             if isinstance(child, Mapping):
-                stack.append((child, next_detail_replan))
+                stack.append((child, next_replan))
             elif isinstance(child, (list, tuple)):
-                for item in child:
-                    if isinstance(item, Mapping):
-                        stack.append((item, next_detail_replan))
+                stack.extend((item, next_replan) for item in child if isinstance(item, Mapping))
     return names, digests
 
 
@@ -550,6 +570,7 @@ def _inspect_owned_capture_dir(
     admissions: list[_AdmissionIdentity] = []
     referenced_names: set[str] = set()
     referenced_digests: set[str] = set()
+    dir_token_cache: dict[str, str | None] = {}
 
     for item in measured_entries:
         loaded = read_json(item.path, uid=uid)
@@ -583,7 +604,7 @@ def _inspect_owned_capture_dir(
             if identity is not None:
                 admissions.append(identity)
         found_names, found_digests = _extract_capture_names_and_digests(
-            extract_src, abs_root=abs_root, resolved_root=resolved_root
+            extract_src, abs_root=abs_root, resolved_root=resolved_root, token_cache=dir_token_cache
         )
         referenced_names.update(found_names)
         referenced_digests.update(found_digests)
@@ -609,6 +630,7 @@ def _collect_active_continuity_references(
     protected: set[str] = set()
     active_digests: set[str] = set()
     bytes_used = 0
+    cont_token_cache: dict[str, str | None] = {}
     for subdir in non_ephemeral_dirs:
         for filename in _CONTINUITY_FILENAMES:
             path = subdir / filename
@@ -636,7 +658,7 @@ def _collect_active_continuity_references(
             parsed, raw = loaded
             bytes_used += len(raw)
             found_names, found_digests = _extract_capture_names_and_digests(
-                parsed, abs_root=abs_root, resolved_root=resolved_root
+                parsed, abs_root=abs_root, resolved_root=resolved_root, token_cache=cont_token_cache
             )
             protected.update(found_names)
             active_digests.update(found_digests)
@@ -864,7 +886,7 @@ def _collect_root_entries(
             for entry in entries:
                 name = entry.name
                 try:
-                    if entry.is_symlink():
+                    if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
                         continue
                     entry_stat = entry.stat(follow_symlinks=False)
                 except OSError:
