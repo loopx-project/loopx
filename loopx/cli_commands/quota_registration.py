@@ -118,6 +118,10 @@ def register_quota_command(
         ),
     )
     quota_parser.add_argument(
+        "--settled-replan-turn-id",
+        help="Bind a read-only Codex App scheduler observation to a settled replan without starting a Turn.",
+    )
+    quota_parser.add_argument(
         "--verbose",
         action="store_true",
         help=(
