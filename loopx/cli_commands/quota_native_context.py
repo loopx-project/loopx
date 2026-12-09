@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import stat
 import subprocess
 import sys
@@ -31,6 +30,7 @@ from ..control_plane.turn_driver.codex_execution_preparation import (
 from ..control_plane.turn_driver.decision_capture import (
     CONTEXT_CAPTURE_NAVIGATION_GUIDANCE,
     CONTEXT_CAPTURE_READ_GUIDANCE,
+    private_capture_uid,
     context_capture_read_command,
     read_context_capture_file as _read_capture,
     read_turn_observation_text,
@@ -272,7 +272,8 @@ def project_saved_context_capture(
         root = root.parent.resolve(strict=True) / root.name
         root.mkdir(mode=0o700, exist_ok=True)
         metadata = root.lstat()
-        if not stat.S_ISDIR(metadata.st_mode) or metadata.st_uid != os.getuid() or metadata.st_mode & 0o077:
+        uid = private_capture_uid()
+        if not stat.S_ISDIR(metadata.st_mode) or metadata.st_uid != uid or metadata.st_mode & 0o077:
             raise ValueError("saved projection needs a private physical capture root owned by this user")
         if root.name == "context-delivery" or (
             not getattr(args, "decision_output_root", None)
