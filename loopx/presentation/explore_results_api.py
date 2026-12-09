@@ -208,12 +208,14 @@ class ExploreResultsRequestMixin:
                 items, partial = read_recent_explore_findings(
                     explore_result_log_path(runtime_root, goal_id), goal_id=goal_id,
                 )
+                from ..capabilities.explore.checkpoint_ratchet import read_checkpoint_ratchet_overview
+                ratchets = read_checkpoint_ratchet_overview(runtime_root, goal_id)
                 if linked_goal_source(self.server, goal_id) is not None:
                     self._send_error("Source identity changed; refresh the Goal.", status=409)
                     return
                 self._send_json({
                     "ok": True, "goal_id": goal_id, "available": True, "partial": partial,
-                    "items": items, "total": len(items), "next_cursor": None,
+                    "items": items, "total": len(items), "next_cursor": None, "ratchets": ratchets,
                 })
                 return
             # Local HTTP view selection; canonical event vocabularies are unchanged.
