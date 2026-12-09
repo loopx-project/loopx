@@ -134,10 +134,10 @@ class ExploreResultsRequestMixin:
                 self._send_error("Choose one Goal, source and Explore view.", status=400)
                 return
             view = query.get("view", ["findings"])[0]
-            if view not in {"findings", "history", "history-timing", "recent-evidence", "fold-evidence"}:
+            if view not in {"findings", "history", "history-timing", "recent-evidence", "fold-evidence", "fork-evidence"}:
                 self._send_error("Unknown Explore view.", status=400)
                 return
-            if view in {"history-timing", "recent-evidence", "fold-evidence"} and "cursor" in query:
+            if view in {"history-timing", "recent-evidence", "fold-evidence", "fork-evidence"} and "cursor" in query:
                 self._send_error("This Explore view has no pages.", status=400)
                 return
             from .goal_source_routing import linked_goal_source
@@ -172,8 +172,8 @@ class ExploreResultsRequestMixin:
                         events, goal_id=original_goal_id, source_namespace=reader.source.namespace,
                         native_goal=native_goal,
                     )
-                elif view == "fold-evidence":
-                    self._send_error("The indexed Turn evidence is unavailable from this source.", status=404)
+                elif view in {"fold-evidence", "fork-evidence"}:
+                    self._send_error("The indexed evidence is unavailable from this source.", status=404)
                     return
                 elif view == "recent-evidence":
                     # Older linked runtimes do not expose a bounded read.
@@ -196,6 +196,23 @@ class ExploreResultsRequestMixin:
                 return
             runtime_root = self._goal_result_scope(goal_id)
             if runtime_root is None:
+                return
+            if view == "fork-evidence":
+                from ..control_plane.content_digest import BARE_SHA256_PATTERN
+                from ..control_plane.turn_driver.checkpoint_fork_evidence import read_verified_checkpoint_fork
+
+                digest = query.get("receipt_sha256", [""])[0]
+                if not BARE_SHA256_PATTERN.fullmatch(digest):
+                    self._send_error("Choose one indexed checkpoint fork.", status=400)
+                    return
+                fork = read_verified_checkpoint_fork(runtime_root, registry_path=self.server.registry_path, goal_id=goal_id)
+                if linked_goal_source(self.server, goal_id) is not None:
+                    self._send_error("Source identity changed; refresh the Goal.", status=409)
+                    return
+                if fork is None or fork["receipt_sha256"] != digest:
+                    self._send_error("The checkpoint fork receipt could not be verified.", status=404)
+                    return
+                self._send_json({"ok": True, "goal_id": goal_id, "fork": fork})
                 return
             if view == "fold-evidence":
                 from ..control_plane.turn_driver.journal_store import TURN_KEY_RE, read_indexed_turn_fold_application
@@ -224,6 +241,7 @@ class ExploreResultsRequestMixin:
                 self._send_json(_history_timing(events, goal_id=goal_id))
                 return
             if view == "recent-evidence":
+                from ..control_plane.turn_driver.checkpoint_fork_evidence import read_verified_checkpoint_fork
                 from ..control_plane.turn_driver.journal_store import read_recent_turn_fold_applications
 
                 items, partial = read_recent_explore_findings(
@@ -232,6 +250,7 @@ class ExploreResultsRequestMixin:
                 from ..capabilities.explore.checkpoint_ratchet import read_checkpoint_ratchet_overview
                 ratchets = read_checkpoint_ratchet_overview(runtime_root, goal_id)
                 fold_applications = read_recent_turn_fold_applications(runtime_root, goal_id=goal_id)
+                fork = read_verified_checkpoint_fork(runtime_root, registry_path=self.server.registry_path, goal_id=goal_id)
                 if linked_goal_source(self.server, goal_id) is not None:
                     self._send_error("Source identity changed; refresh the Goal.", status=409)
                     return
@@ -239,6 +258,7 @@ class ExploreResultsRequestMixin:
                     "ok": True, "goal_id": goal_id, "available": True, "partial": partial,
                     "items": items, "total": len(items), "next_cursor": None, "ratchets": ratchets,
                     "fold_applications": fold_applications,
+                    "checkpoint_fork_sha256": fork["receipt_sha256"] if fork is not None else None,
                 })
                 return
             # Local HTTP view selection; canonical event vocabularies are unchanged.
