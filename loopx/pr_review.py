@@ -41,6 +41,7 @@ from .capabilities.pr_review_queue.review_body import (
     author_owned_review_title_matches,
     check_review_body,
     english_review_verdict as _english_review_verdict,
+    reviewer_declaration_lines,
 )
 from .capabilities.pr_review_queue.review_contract import (
     CODE_AREAS as CODE_AREAS,
@@ -857,10 +858,12 @@ def _review_conclusion(
             "invalid_reasons": ["no_review_conclusion_available"],
         }
 
-    def evaluate(review: Mapping[str, Any]) -> tuple[dict[str, Any], bool]:
+    def evaluate(review: Mapping[str, Any]) -> tuple[dict[str, Any], bool, str | None]:
         state = str(review.get("state") or "").strip().upper()
         body = str(review.get("body") or "")
         english_verdict = _english_review_verdict(body)
+        decls = reviewer_declaration_lines(body)
+        reviewer_declaration = decls[0] if decls else None
         review_author = str(_as_dict(review.get("author")).get("login") or "").strip()
         commit_oid = str(_as_dict(review.get("commit")).get("oid") or "").strip()
         review_is_by_pr_author = bool(
@@ -898,7 +901,8 @@ def _review_conclusion(
             "reviewer": review_author or reviewer_login,
             "submitted_at": review.get("submittedAt"),
             "invalid_reasons": reasons,
-        }, body_check["valid"] is True
+            "head_binding": body_check["head_binding"],
+        }, body_check["valid"] is True, reviewer_declaration
 
     evaluations = [evaluate(review) for review in reviews]
     if len(reviews) == 1 and pr.get("reviews_complete") is not True:
@@ -918,11 +922,12 @@ def _review_conclusion(
             "is_bot": _as_dict(review.get("author")).get("is_bot"),
             "submitted_at": review.get("submittedAt"),
             "conclusion": conclusion,
+            **({"reviewer_declaration": reviewer_declaration} if reviewer_declaration else {}),
             **({"comment_provenance": review["comment_provenance"]}
                if isinstance(review.get("comment_provenance"), str) else {}),
             **({"thread_reply_only": True} if review.get("thread_reply_only") is True else {}),
             **({"review_body_valid": body_valid} if include_model_coverage else {})}
-            for review, (conclusion, body_valid) in zip(reviews, evaluations, strict=True)
+            for review, (conclusion, body_valid, reviewer_declaration) in zip(reviews, evaluations, strict=True)
     ]
     history = {"head": head_oid, "author": pr_author,
         "reviews_complete": pr.get("reviews_complete") is True, "reviews": review_rows}
