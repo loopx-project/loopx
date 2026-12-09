@@ -227,3 +227,80 @@ test("promoted alignment + amendment submission, idempotent replay, and conflict
     rmSync(fixture.dir, { recursive: true, force: true });
   }
 });
+
+test("readSharedGoalWorkSourceRuntime projects agent work items identically when user Todos and standing decisions exist", async () => {
+  const baseline = setupFixture(true);
+  const withUser = setupFixture(false);
+  try {
+    await baseline.initCanonical();
+    const store = new FileAuthorityStore(join(withUser.runtime, "authority", "file-v0"), "goal-gov");
+    const todos = [
+      {
+        schema_version: "todo_domain_record_v0",
+        todo_id: "todo_user_decision_1",
+        role: "user",
+        status: "open",
+        done: false,
+        text: "Owner standing decision unrelated to agent work items",
+        task_class: "user_gate",
+        archive_state: "active",
+        decision_scope: "merge_policy",
+        decision_outcome: "approve",
+      },
+      {
+        schema_version: "todo_domain_record_v0",
+        todo_id: "todo_work_a",
+        role: "agent",
+        status: "open",
+        done: false,
+        text: "Task A",
+        task_class: "advancement_task",
+        archive_state: "active",
+        claimed_by: "agent-a",
+      },
+      {
+        schema_version: "todo_domain_record_v0",
+        todo_id: "todo_work_b",
+        role: "agent",
+        status: "open",
+        done: false,
+        text: "Task B",
+        task_class: "advancement_task",
+        archive_state: "active",
+      },
+    ];
+    const committed = await store.commitAuthority({
+      operation_id: "init-gov-with-user",
+      expected_provider_revision: null,
+      events: [],
+      receipts: [],
+      next_projection: {
+        goal_id: "goal-gov",
+        handoff_mode: "soft_claim",
+        todos,
+        leases: [],
+        todo_read_model: coordinationTodoReadModel(
+          todos as never,
+          "loopx_todo_domain_read_record_v0",
+        ),
+      } as never,
+    });
+    assert.equal(committed.status, "applied", JSON.stringify(committed));
+    await engageCanonicalRoute(withUser.runtime, "goal-gov");
+
+    const baseWork = await readSharedGoalWorkSourceRuntime({
+      runtime_root: baseline.runtime,
+      goal_id: "goal-gov",
+    });
+    const userWork = await readSharedGoalWorkSourceRuntime({
+      runtime_root: withUser.runtime,
+      goal_id: "goal-gov",
+    });
+    assert.equal(baseWork.ok, true);
+    assert.equal(userWork.ok, true);
+    assert.deepEqual(userWork.items, baseWork.items);
+  } finally {
+    rmSync(baseline.dir, { recursive: true, force: true });
+    rmSync(withUser.dir, { recursive: true, force: true });
+  }
+});
