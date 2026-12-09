@@ -144,7 +144,11 @@ export function GoalDetails({ token, goalId, machineAvailable = true, goal, thre
   const [conversationsMounted, setConversationsMounted] = useState(
     () => (reportId ? 'reports' : section ?? 'overview') === 'conversations',
   );
-  const [externalSessionsProbe, setExternalSessionsProbe] = useState<OriginalConversationsProbe | null>(null);
+  const [externalRuns, setExternalRuns] = useState<{
+    sessions: OriginalConversationsProbe;
+    canLaunch: boolean;
+  } | null>(null);
+  const prepareExternalRuns = useRef<(() => Promise<void>) | null>(null);
   const [reportOpenNonce, setReportOpenNonce] = useState(0);
   const userSelectedRef = useRef(false);
   const autoFocusAllowedRef = useRef(true);
@@ -167,7 +171,6 @@ export function GoalDetails({ token, goalId, machineAvailable = true, goal, thre
     setActiveSection(initialSection);
     if (goalChanged) {
       setConversationsMounted(initialSection === 'conversations');
-      setExternalSessionsProbe(null);
     } else if (initialSection === 'conversations') {
       setConversationsMounted(true);
     }
@@ -175,45 +178,41 @@ export function GoalDetails({ token, goalId, machineAvailable = true, goal, thre
   }, [goalId, section, reportId]);
 
   const registeredAgentsKey = goal?.registeredAgents?.join('\0') ?? '';
+  const goalStopped = goal?.activationState === 'stopped';
   useEffect(() => {
-    if (!directReader || !registeredAgentsKey) {
-      setExternalSessionsProbe(null);
-      return;
-    }
-    // Deep links into conversations already mount OriginalConversations directly; skip duplicate directory probe.
-    if (sectionRef.current === 'conversations') {
-      return;
-    }
+    setExternalRuns(null);
+    // External runs already owns its directory when linked directly.
+    if (!directReader || !registeredAgentsKey || sectionRef.current === 'conversations') return;
     const controller = new AbortController();
-    void probeOriginalConversations(goalId, goal?.registeredAgents, token, controller.signal).then((status) => {
+    const read = async () => {
+      const sessions = await probeOriginalConversations(goalId, goal?.registeredAgents, token, controller.signal);
       if (controller.signal.aborted) return;
-      setExternalSessionsProbe(status);
-      // Only auto-focus external runs on initial open when no local main thread exists and no explicit section was requested.
-      if (status === 'available' && autoFocusAllowedRef.current && !boundRef.current && !sectionRef.current && !reportIdRef.current && !userSelectedRef.current) {
+      // An empty directory is still actionable when Core can start a managed turn.
+      let canLaunch = false;
+      if (sessions === 'empty' && !goalStopped) {
+        const executors = await fetchManagedExecutors(token, controller.signal).catch(() => []);
+        if (controller.signal.aborted) return;
+        canLaunch = executors.some(item => item.available);
+      }
+      setExternalRuns({ sessions, canLaunch });
+      if (sessions === 'available' && autoFocusAllowedRef.current && !boundRef.current && !sectionRef.current && !reportIdRef.current && !userSelectedRef.current) {
         autoFocusAllowedRef.current = false;
         setConversationsMounted(true);
         setActiveSection('conversations');
         onSectionChangeRef.current?.('conversations');
       }
-    });
-    return () => controller.abort();
+    };
+    let pending: Promise<void> | undefined;
+    const prepare = () => pending ??= read();
+    prepareExternalRuns.current = prepare;
+    // The explicit Overview cannot auto-focus External runs. Read its menu on demand.
+    if (sectionRef.current !== 'overview') void prepare();
+    return () => {
+      controller.abort();
+      prepareExternalRuns.current = null;
+    };
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [directReader, goalId, token, registeredAgentsKey, refreshKey, localRefresh, probeRefresh]);
-
-  // An empty External runs still carries a real action when Core can start a managed turn for this Goal.
-  const [managedLaunchAvailable, setManagedLaunchAvailable] = useState(false);
-  const goalStopped = goal?.activationState === 'stopped';
-  useEffect(() => {
-    if (!directReader || externalSessionsProbe !== 'empty' || !registeredAgentsKey || goalStopped) {
-      setManagedLaunchAvailable(false);
-      return;
-    }
-    const controller = new AbortController();
-    void fetchManagedExecutors(token, controller.signal)
-      .then(list => { if (!controller.signal.aborted) setManagedLaunchAvailable(list.some(item => item.available)); })
-      .catch(() => { if (!controller.signal.aborted) setManagedLaunchAvailable(false); });
-    return () => controller.abort();
-  }, [directReader, externalSessionsProbe, registeredAgentsKey, goalStopped, token]);
+  }, [directReader, goalId, token, registeredAgentsKey, goalStopped, refreshKey, localRefresh, probeRefresh]);
 
   const handleMutated = () => {
     setLocalRefresh(v => v + 1);
@@ -288,10 +287,10 @@ export function GoalDetails({ token, goalId, machineAvailable = true, goal, thre
     .filter((item): item is (typeof sections)[number] => Boolean(item));
   // Observed external host threads are real read-only content, so they keep External runs reachable without Core sessions.
   const showConversationsInMenu =
-    externalSessionsProbe === 'available'
-    || externalSessionsProbe === 'error'
+    externalRuns?.sessions === 'available'
+    || externalRuns?.sessions === 'error'
     || hasRegisteredExternalThreads(goal?.registeredAgents, goal?.hostTurns)
-    || managedLaunchAvailable
+    || externalRuns?.canLaunch
     || section === 'conversations'
     || activeSection === 'conversations'
     || conversationsMounted;
@@ -318,6 +317,7 @@ export function GoalDetails({ token, goalId, machineAvailable = true, goal, thre
           onClick={() => selectDirectSection(item.id)}>{item.label}</button>)}
         {orderedOverflow.length > 0 && (
           <Popover
+            key={goalId}
             label={t('loopx.goal.moreSections')}
             disabled={loadingInventory}
             triggerClassName={`managed-goal-more-btn${activeOverflow ? ' is-active' : ''}`}
@@ -325,6 +325,9 @@ export function GoalDetails({ token, goalId, machineAvailable = true, goal, thre
             align="end"
             placement="below"
             panelClassName="managed-goal-more-menu"
+            prepare={registeredAgentsKey && !externalRuns && !showConversationsInMenu
+              ? () => prepareExternalRuns.current?.() ?? Promise.resolve()
+              : undefined}
             trigger={
               <>
                 <span className="managed-goal-more-label">
@@ -346,7 +349,7 @@ export function GoalDetails({ token, goalId, machineAvailable = true, goal, thre
                     role="menuitemradio"
                     aria-checked={selected}
                     data-testid={`managed-goal-more-${item.id}`}
-                    data-probe-status={item.id === 'conversations' ? (externalSessionsProbe ?? 'idle') : undefined}
+                    data-probe-status={item.id === 'conversations' ? (externalRuns?.sessions ?? 'idle') : undefined}
                     className={`managed-goal-more-item${selected ? ' is-selected' : ''}`}
                     onClick={() => {
                       selectDirectSection(item.id);
