@@ -1,7 +1,11 @@
-import { useEffect, useId, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import { safeSourceUrl } from '../desk';
 import { formatDateTime, formatNumber, t } from '../i18n';
-import { fetchRecentGoalEvidence, projectGoalEvidence, type MetricSeries } from '../loopx/goal-evidence';
+import {
+  fetchGoalFoldEvidence, fetchRecentGoalEvidence, projectGoalEvidence, type FoldApplication, type MetricSeries,
+} from '../loopx/goal-evidence';
+import { IconChevron } from './icons';
+import { Popover } from './Popover';
 
 function metricValue(value: number | null, unit: string) {
   if (value === null) return t('loopx.goalEvidence.unmeasured');
@@ -19,6 +23,63 @@ function seriesLabel(series: MetricSeries) {
   const { metric, unit } = series.profile;
   const variant = t(series.variant === 'ratchet' ? 'loopx.goalEvidence.retained' : 'loopx.goalEvidence.measured');
   return `${metric} · ${unit} · ${variant}`;
+}
+
+function SeriesPicker({ active, series, onSelect }: {
+  active: MetricSeries; series: MetricSeries[]; onSelect: (key: string) => void;
+}) {
+  const trigger = useRef<HTMLButtonElement>(null);
+  return <Popover
+    label={t('loopx.goalEvidence.metrics')}
+    triggerRef={trigger}
+    triggerClassName="goal-evidence-control"
+    placement="below"
+    trigger={<>{seriesLabel(active)} <IconChevron size={12} open /></>}
+  >
+    {close => series.map(item => {
+      const label = seriesLabel(item);
+      const { comparison_scope, input_revision, evaluation_ref } = item.profile;
+      const ambiguous = series.some(other => other.key !== item.key && seriesLabel(other) === label);
+      return <button key={item.key} type="button" role="menuitemradio" aria-checked={item.key === active.key}
+        className="pop-item compact goal-evidence-option"
+        onClick={() => { onSelect(item.key); close(); trigger.current?.focus(); }}>
+        {ambiguous ? [label, comparison_scope, input_revision, evaluation_ref, item.nodeId].join(' · ') : label}
+      </button>;
+    })}
+  </Popover>;
+}
+
+function FoldReceipt({ token, goalId, fold }: { token?: string; goalId: string; fold: FoldApplication }) {
+  const [open, setOpen] = useState(false);
+  const [retry, setRetry] = useState(0);
+  const [state, setState] = useState<'loading' | 'verified' | 'unavailable'>('loading');
+  const detailId = useId();
+  const { turnKey, receiptSha256 } = fold;
+  useEffect(() => {
+    if (!open) return;
+    const controller = new AbortController();
+    setState('loading');
+    void fetchGoalFoldEvidence(token, goalId, { turnKey, receiptSha256 }, controller.signal).then(
+      () => { if (!controller.signal.aborted) setState('verified'); },
+      () => { if (!controller.signal.aborted) setState('unavailable'); },
+    );
+    return () => controller.abort();
+  }, [turnKey, receiptSha256, goalId, open, retry, token]);
+
+  return <div className="goal-evidence-fold">
+    <button type="button" className="goal-evidence-control" aria-expanded={open} aria-controls={detailId}
+      onClick={() => { if (!open) setState('loading'); setOpen(!open); }}>
+      {t('loopx.goalEvidence.folded')} <IconChevron size={12} open={open} />
+    </button>
+    <div id={detailId} hidden={!open} className="goal-evidence-fold-detail">
+      <span role="status">
+        {state === 'verified' ? <>{t('loopx.goalEvidence.foldVerified')} <code>{receiptSha256}</code></>
+          : t(state === 'loading' ? 'common.loading' : 'loopx.goalEvidence.foldUnavailable')}
+      </span>
+      {state === 'unavailable' && <button type="button" className="ghost"
+        onClick={() => setRetry(value => value + 1)}>{t('common.retry')}</button>}
+    </div>
+  </div>;
 }
 
 function MetricPlot({ series }: { series: MetricSeries }) {
@@ -112,23 +173,13 @@ export function GoalEvidenceCard({ token, goalId, refreshKey }: { token?: string
   const { series: observations, milestones, partial } = projectGoalEvidence(page.items);
   const series = [...page.ratchets, ...observations];
   const active = series.find(item => item.key === selectedSeries) ?? series[0];
-  if (!active && milestones.length === 0 && !page.partial) return null;
+  if (!active && milestones.length === 0 && !page.partial && !page.latestFold) return null;
 
   return <section className="goal-evidence-card" aria-labelledby={titleId}>
     <div className="goal-evidence-header">
       <h3 id={titleId}>{active ? t('loopx.goalEvidence.metrics') : t('loopx.goalEvidence.milestones')}</h3>
-      {active && (series.length === 1 ? <strong>{active.profile.metric}</strong> : (
-        <select aria-label={t('loopx.goalEvidence.metrics')} value={active.key} onChange={event => setSelectedSeries(event.target.value)}>
-          {series.map(item => {
-            const label = seriesLabel(item);
-            const { comparison_scope, input_revision, evaluation_ref } = item.profile;
-            const ambiguous = series.some(other => other.key !== item.key && seriesLabel(other) === label);
-            return <option key={item.key} value={item.key}>
-              {ambiguous ? [label, comparison_scope, input_revision, evaluation_ref, item.nodeId].join(' · ') : label}
-            </option>;
-          })}
-        </select>
-      ))}
+      {active && (series.length === 1 ? <strong>{active.profile.metric}</strong>
+        : <SeriesPicker active={active} series={series} onSelect={setSelectedSeries} />)}
     </div>
     {active ? <MetricPlot key={active.key} series={active} /> : milestones.length ? (
       <ul className="goal-evidence-milestones">
@@ -141,6 +192,8 @@ export function GoalEvidenceCard({ token, goalId, refreshKey }: { token?: string
         ))}
       </ul>
     ) : null}
+    {page.latestFold && <FoldReceipt key={page.latestFold.receiptSha256 + page.latestFold.turnKey}
+      token={token} goalId={goalId} fold={page.latestFold} />}
     {(page.partial || partial || active?.partial) && <span className="goal-evidence-caption">{t('loopx.goalEvidence.recent')}</span>}
   </section>;
 }

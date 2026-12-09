@@ -8,7 +8,10 @@ import {
 } from './explore';
 import { loopxApiPath } from './host-url';
 
-type EvidencePage = { items: ExploreHistoryEvent[]; ratchets: MetricSeries[]; partial: boolean };
+export type FoldApplication = { turnKey: string; receiptSha256: string };
+type EvidencePage = {
+  items: ExploreHistoryEvent[]; ratchets: MetricSeries[]; latestFold: FoldApplication | null; partial: boolean;
+};
 type MetricPoint = {
   id: string;
   title: string;
@@ -43,6 +46,34 @@ function text(value: unknown): string {
 function measurement(value: unknown): number | null {
   if (value === null || typeof value === 'number' && Number.isFinite(value)) return value;
   throw new Error('Invalid checkpoint measurement');
+}
+
+function parseFoldApplication(raw: unknown, goalId: string): FoldApplication {
+  const row = record(raw);
+  const turnKey = text(row.turn_key);
+  const receiptSha256 = text(row.receipt_sha256);
+  if (row.goal_id !== goalId || !/^sha256:[a-f0-9]{64}$/.test(turnKey) || !/^[a-f0-9]{64}$/.test(receiptSha256)) {
+    throw new Error('Invalid fold application identity');
+  }
+  return { turnKey, receiptSha256 };
+}
+
+export async function fetchGoalFoldEvidence(
+  token: string | undefined, goalId: string, expected: FoldApplication, signal: AbortSignal,
+): Promise<FoldApplication> {
+  const query = new URLSearchParams({ goal_id: goalId, view: 'fold-evidence', turn_key: expected.turnKey });
+  const response = await fetch(loopxApiPath(`/api/loopx/api/chat/explore-results?${query}`), {
+    signal,
+    headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+  });
+  if (!response.ok) throw new ActionError(response.status, 'goal_fold_receipt_unavailable', 'Fold receipt is unavailable');
+  const body = await response.json();
+  const application = parseFoldApplication(body?.application, goalId);
+  if (body.ok !== true || body.goal_id !== goalId || application.turnKey !== expected.turnKey
+      || application.receiptSha256 !== expected.receiptSha256) {
+    throw new Error('Fold receipt changed');
+  }
+  return application;
 }
 
 export function parseRatchetOverview(raw: unknown, goalId: string): { series: MetricSeries[]; partial: boolean } {
@@ -105,7 +136,16 @@ export async function fetchRecentGoalEvidence(
   }
   if (!body.available) return null;
   const ratchet = parseRatchetOverview(body.ratchets, goalId);
-  return { items: parseExploreHistoryPage(body, goalId).items, ratchets: ratchet.series, partial: body.partial || ratchet.partial };
+  const folds: unknown = body.fold_applications;
+  if (folds != null && (!Array.isArray(folds) || folds.length > 8)) {
+    throw new Error('Invalid fold evidence coverage');
+  }
+  const latestFold = Array.isArray(folds) && folds.length
+    ? parseFoldApplication(folds[0], goalId) : null;
+  return {
+    items: parseExploreHistoryPage(body, goalId).items, ratchets: ratchet.series,
+    latestFold, partial: body.partial || ratchet.partial,
+  };
 }
 
 export function projectGoalEvidence(items: readonly ExploreHistoryEvent[]) {
