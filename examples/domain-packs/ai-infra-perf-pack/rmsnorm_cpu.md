@@ -36,3 +36,28 @@ For native Metal diagnostics in a separate PyTorch 2.9.1 run, set
 [`PYTORCH_MPS_LOG_PROFILE_INFO=0x50`](https://github.com/pytorch/pytorch/blob/v2.9.1/aten/src/ATen/mps/MPSProfiler.h#L246-L260)
 to print operation and CPU fallback statistics to standard error. Several
 operations can share a command buffer, so its GPU durations can overlap.
+
+## Triton verification
+
+In a Linux Python environment with Triton 3.5.1 and PyTorch 2.9.1, build the
+fused kernel for NVIDIA SM80 without a CUDA device. The command emits the
+CUDA binary size and digest.
+
+```sh
+python examples/domain-packs/ai-infra-perf-pack/rmsnorm_triton.py compile-sm80
+```
+
+The [Triton interpreter](https://triton-lang.org/main/programming-guide/chapter-3/debugging.html#using-the-interpreter)
+checks the same kernel against the CPU reference on one full spatial batch
+and three edge cases, including partial tiles and a noncontiguous input.
+
+```sh
+TRITON_INTERPRET=1 python examples/domain-packs/ai-infra-perf-pack/rmsnorm_triton.py interpret
+```
+
+On a CUDA-enabled PyTorch host, run the `cuda` mode with `TRITON_INTERPRET`
+unset to check the kernel on GPU across all 112 batches.
+
+```sh
+python examples/domain-packs/ai-infra-perf-pack/rmsnorm_triton.py cuda
+```
