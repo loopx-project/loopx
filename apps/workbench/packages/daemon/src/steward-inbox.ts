@@ -1,9 +1,11 @@
 import { randomUUID } from 'node:crypto';
 import type { UserQuestion } from './adapters/types.js';
+import { mergeQuestionCompanions } from './adapters/questions.js';
 import { coreJson } from './adapters/loopx/core.js';
 import type { LoopxService } from './adapters/loopx/service.js';
 import { HttpError } from './errors.js';
 import type { Store } from './store.js';
+import type { StewardEscalationService } from './steward-escalation.js';
 import type { StewardDispatchService, StewardOwnerStep, StewardTaskRecord } from './steward-dispatch.js';
 import type { StewardReviewFinding, StewardSupervisionGrant, StewardSupervisionService } from './steward-supervision.js';
 import type { ThreadManager } from './threads.js';
@@ -41,6 +43,11 @@ const ACTIONABLE_CORE_PROPOSAL_STATUSES = new Set<string>([
 const SENSITIVE_PARAM_KEY_RE =
   /(?:^|_)(?:token|secret|password|passwd|api_?key|authorization|auth|credential|credentials|private_?key|cookie)(?:$|_)/i;
 const DEFAULT_CORE_ACTIONS_TIMEOUT_MS = 2000;
+export const STEWARD_REVIEW_RECENT_WINDOW_MS = 72 * 60 * 60_000;
+
+function reviewAgeBucket(since: string, nowMs: number): 'recent' | 'stale_backlog' {
+  return nowMs - Date.parse(since) > STEWARD_REVIEW_RECENT_WINDOW_MS ? 'stale_backlog' : 'recent';
+}
 
 export function sanitizeCoreActionParams(raw: unknown): Record<string, unknown> {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
@@ -253,6 +260,24 @@ export interface StewardFollowupRecord {
 
 export type StewardInlineCard =
   | {
+      kind: 'escalation_approval';
+      id: string;
+      proposalId: string;
+      goalId: string;
+      parentThreadId: string;
+      reason: 'cwd_outside_goal_workspace' | 'permission_escalation';
+      title: string;
+      goalWorkspace: string;
+      requestedCwd: string;
+      requestedPermissionMode: string | null;
+      impactSummary: string | null;
+      objective: string;
+      agent: string | null;
+      model: string | null;
+      expiresAt: string;
+      createdAt: string;
+    }
+  | {
       id: string;
       kind: 'plan_approval';
       planId: string;
@@ -315,6 +340,7 @@ export type StewardInlineCard =
       threadTitle: string;
       turnId: string;
       question: string;
+      headline: string;
       options: string[];
       verbatimVerified: true;
       detectedAt: string;
@@ -383,6 +409,8 @@ export interface StewardSurfaceItem {
   supervisionGrant?: StewardSupervisionGrant | null;
   reviewStatus?: string | null;
   reviewSummary?: string | null;
+  reviewAgeBucket?: 'recent' | 'stale_backlog';
+  summarySource?: 'worker_closeout' | 'thread_report' | 'criteria_count';
   updatedAt: string;
 }
 
@@ -401,6 +429,8 @@ export interface StewardSurfaceSnapshot {
     coreActions: number;
     inProgress: number;
     stewardReviewing: number;
+    stewardReviewingRecent: number;
+    stewardReviewingBacklog: number;
     openConcerns: number;
     dueFollowups: number;
   };
@@ -476,6 +506,7 @@ export interface StewardInboxDeps {
   store: Store;
   manager: ThreadManager;
   dispatch: StewardDispatchService;
+  escalations?: StewardEscalationService;
   supervision?: StewardSupervisionService;
   loopx?: LoopxService;
   coreUrl?: URL | null;
@@ -978,6 +1009,18 @@ export class StewardInboxService {
     this.promoteDueFollowups(nowMs);
     const nowIso = new Date(nowMs).toISOString();
     const inlineCards: StewardInlineCard[] = [];
+    for (const proposal of this.deps.escalations?.list({
+      status: 'pending', goalId: scopedGoalId, parentThreadId: scopedParentThreadId,
+    }, nowIso) ?? []) {
+      inlineCards.push({
+        kind: 'escalation_approval', id: `escalation:${proposal.id}`, proposalId: proposal.id,
+        goalId: proposal.goalId, parentThreadId: proposal.parentThreadId, reason: proposal.reason,
+        title: proposal.title, goalWorkspace: proposal.goalWorkspace, requestedCwd: proposal.requestedCwd,
+        requestedPermissionMode: proposal.requestedPermissionMode, impactSummary: proposal.impactSummary,
+        objective: proposal.objective, agent: proposal.agent, model: proposal.model,
+        expiresAt: proposal.expiresAt, createdAt: proposal.createdAt,
+      });
+    }
 
     const coreResult = await this.fetchCoreActionCards(effectiveCoreUrl, timeoutMs, nowMs);
     const coreCards = scoped
@@ -992,6 +1035,7 @@ export class StewardInboxService {
     const allTasks = scoped
       ? this.deps.dispatch.listTasks({ goalId: scopedGoalId, parentThreadId: scopedParentThreadId, limit: 200 })
       : this.deps.dispatch.listTasks({ limit: 200 });
+    const visibleThreads = this.deps.manager.listThreads({ archived: false });
     // Compute ownership sets from untruncated SQL + LoopX bindings (includes bound Goal thread(s) themselves + all owned child threads).
     const scopedTaskIds = scoped
       ? this.deps.dispatch.scopeTaskIds({ goalId: scopedGoalId, parentThreadId: scopedParentThreadId })
@@ -1005,6 +1049,17 @@ export class StewardInboxService {
         for (const boundThreadId of this.deps.loopx.bindings.threadsOf(scopedGoalId)) {
           scopedThreadIds.add(boundThreadId);
         }
+      }
+    }
+    // Optional thread reports cannot be the only way older linked review tasks escape the SQL cap.
+    const listedTaskIds = new Set(allTasks.map(task => task.id));
+    for (const thread of visibleThreads) {
+      const linked = this.deps.dispatch.latestTaskForThread(thread.id);
+      if (scoped && (!linked || !scopedTaskIds.has(linked.id))) continue;
+      if (linked && !listedTaskIds.has(linked.id) && linked.status === 'idle' && !linked.readonly && linked.doneWhen.length > 0 &&
+        thread.report?.stage !== 'review') {
+        allTasks.push(linked);
+        listedTaskIds.add(linked.id);
       }
     }
     const pendingPlans = new Map<string, StewardTaskRecord[]>();
@@ -1075,7 +1130,7 @@ export class StewardInboxService {
         inputKind: pending.request.kind ?? 'question',
         title: pending.request.title,
         ...(pending.request.plan ? { plan: pending.request.plan } : {}),
-        questions: pending.request.questions,
+        questions: mergeQuestionCompanions(pending.request.questions, true),
       });
     }
 
@@ -1134,6 +1189,7 @@ export class StewardInboxService {
           threadTitle: q.threadTitle,
           turnId: q.turnId,
           question: q.question,
+          headline: q.headline,
           options: q.options,
           verbatimVerified: true,
           detectedAt: q.detectedAt,
@@ -1188,7 +1244,10 @@ export class StewardInboxService {
     const seenThreads = new Set<string>();
 
     for (const task of allTasks) {
-      if (task.supervisionFenced || task.promotedGoalId !== null) {
+      if (task.supervisionFenced || task.promotedGoalId !== null ||
+        (task.threadId && this.deps.dispatch.isThreadFenced(task.threadId)) ||
+        (task.status === 'idle' && (this.deps.dispatch.isTaskParentClosed(task) ||
+          this.deps.supervision?.isTaskReviewInactive(task.id)))) {
         if (task.threadId) seenThreads.add(task.threadId);
         continue;
       }
@@ -1243,8 +1302,10 @@ export class StewardInboxService {
             status: 'steward_reviewing',
             summary:
               closeout?.did[0]
-                ? `Worker 自述（待核验）：${closeout.did[0]}`
+                ? closeout.did[0]
                 : thread?.report?.note || `待管家核验 ${task.doneWhen.length} 项验收标准`,
+            summarySource: closeout?.did[0] ? 'worker_closeout' : thread?.report?.note ? 'thread_report' : 'criteria_count',
+            reviewAgeBucket: reviewAgeBucket(task.settledAt ?? task.updatedAt, nowMs),
             doneWhen: task.doneWhen,
             queuedBehindTaskId: null,
             supervisionGrant: this.deps.supervision?.getTaskGrant(task.id) ?? null,
@@ -1257,15 +1318,17 @@ export class StewardInboxService {
       }
     }
 
-    for (const thread of this.deps.manager.listThreads({ archived: false })) {
+    for (const thread of visibleThreads) {
       if (scoped && !scopedThreadIds.has(thread.id)) continue;
       if (seenThreads.has(thread.id)) continue;
       if (thread.waiting || supervisionThreadsInNeedsYou.has(thread.id)) continue; // Already surfaced in inlineCards
-      const linked = taskByThread.get(thread.id) ?? null;
+      const linked = taskByThread.get(thread.id) ?? this.deps.dispatch.latestTaskForThread(thread.id);
       if (
         this.deps.dispatch.isThreadFenced(thread.id) ||
         linked?.supervisionFenced ||
-        (linked !== null && linked.promotedGoalId !== null)
+        (linked !== null && (linked.promotedGoalId !== null ||
+          (thread.status !== 'running' && (this.deps.dispatch.isTaskParentClosed(linked) ||
+            this.deps.supervision?.isTaskReviewInactive(linked.id)))))
       ) {
         continue;
       }
@@ -1288,7 +1351,7 @@ export class StewardInboxService {
           supervisionGrant: linked ? (this.deps.supervision?.getTaskGrant(linked.id) ?? null) : null,
           updatedAt: thread.updatedAt,
         });
-      } else if (thread.report?.stage === 'review' && !thread.doneAt) {
+      } else if (thread.report?.stage === 'review' && !thread.doneAt && !thread.archivedAt) {
         const reviewState = linked ? (this.deps.supervision?.getTaskReviewState(linked.id) ?? null) : null;
         const latestTurnId = this.deps.store.listTurns(thread.id).at(-1)?.turnId ?? linked?.lastTurnId ?? null;
         const reviewMatchesTurn =
@@ -1304,6 +1367,8 @@ export class StewardInboxService {
           cwd: thread.cwd,
           status: 'steward_reviewing',
           summary: thread.report.note || '待管家验收',
+          summarySource: 'thread_report',
+          reviewAgeBucket: reviewAgeBucket(linked?.settledAt ?? linked?.updatedAt ?? thread.updatedAt, nowMs),
           doneWhen: linked?.doneWhen ?? [],
           queuedBehindTaskId: null,
           supervisionGrant: linked ? (this.deps.supervision?.getTaskGrant(linked.id) ?? null) : null,
@@ -1332,6 +1397,8 @@ export class StewardInboxService {
         coreActions: coreCards.length,
         inProgress: inProgress.length,
         stewardReviewing: stewardReviewing.length,
+        stewardReviewingRecent: stewardReviewing.filter(item => item.reviewAgeBucket === 'recent').length,
+        stewardReviewingBacklog: stewardReviewing.filter(item => item.reviewAgeBucket === 'stale_backlog').length,
         openConcerns: openConcerns.length,
         dueFollowups: dueFollowupsCount,
       },

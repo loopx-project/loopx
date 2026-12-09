@@ -22,6 +22,38 @@ The protocol is host-neutral. A Codex CLI adapter is the first target, but the
 driver lifecycle must not depend on Codex-specific session files, transcript
 formats, or benchmark task schemas.
 
+### Inbox and active Turn delivery
+
+At Turn start, the native driver observes the original Goal and agent's local
+Inbox hook (`manager.context_inbox` and `lark.turn_start_inbox_sync`). Even when
+`turn_start_sync` is disabled because a realtime collector already wrote events
+to local disk, the Lark Turn-start hook observes pending local messages read-only
+and surfaces the `lark-inbox drain` command in `required_reads`, so ordinary
+non-`@` group messages flow through native `loopx turn` without preempting Goal
+work into a separate custom read lane.
+
+For an enrolled Workbench employee (`continue_goal=true`), Goal advancement runs
+through managed native `loopx turn` on the original session, with inbox urgency
+scoped strictly to the enrolled `reply_route` (foreign collector routes never
+preempt Goal Todos). The Lark layer stays thin and only converts authorized-route
+`@` mentions into native steering input:
+- While a managed Turn is running, live `@` mentions on `reply_route` call
+  `steer_active_turn` with the ingress ID and captured Turn ID. A retry uses the
+  delivery receipt; if the captured Turn has ended, the receiver reports the
+  mismatch without sending to its successor.
+- When the enrolled session is idle and `reply_route` has a pending `@` mention
+  or verified reply-to-bot, the same `@ -> steering` message is enqueued natively
+  on the original session (`upstream_thread_id`) with at-most-once ingress
+  deduplication. The Inbox provider owns the group reply and acknowledgement.
+Stopping execution remains a distinct operation, `interrupt_turn(session_id, turn_id)`.
+
+原生 Turn 在启动时通过 inbox hook 观察原 Goal 和员工的本地收件（含实时采集落盘的
+普通未 `@` 群消息），通过 `required_reads` 注入原生 Turn，不抢占目标推进。对已开启
+长程推进（`continue_goal=true`）的受管员工，未绑定的其他群消息不会抢占原 Goal 任务；
+业务层仅将绑定路由上的 `@` 消息转化为原生 steering 输入——运行中走 `steer_active_turn`
+绑定具体回合，空闲时在原会话内按同一消息格式入队执行并去重；明确要求停止时使用
+`interrupt_turn`。
+
 The [controller/executor RFC](../../architecture/rfcs/controller-executor-unified-contract-v0.md)
 proposes reusing this governed lifecycle across managed, attached heartbeat and
 external-worker paths. A Turn remains the admitted work/settlement unit, not one
@@ -530,6 +562,8 @@ selects an isolated source preview that starts with fresh sessions. Use
 `--codex-sandbox workspace-write`, a finite positive `--timeout-seconds`, and
 the existing independent validation command. The
 physical subdirectory must match the admitted Goal and Todo write scopes.
+The validation executable must resolve outside that subdirectory. Core checks
+the resolved executable again before postcondition validation.
 Both roles use that directory. The Controller receives the complete C1 input;
 the Worker receives the scoped instruction and returns findings and relative
 artifact references. The existing project permission profile limits both roles
@@ -544,7 +578,30 @@ observed for its Host attempt. `turn inspect-journal` projects the attempt and
 observed roles without session IDs. `codex_role_configuration` reports the
 effective host, execution mode, whether the pair started fresh or continued,
 and whether operator input was enabled at launch. Workbench reads the same
-configuration with the original Controller's native history. The CLI reads the most recent atomic checkpoint
+configuration with the original Controller's native history.
+A role dry run of `turn run-once` returns the same configuration as a
+prospective profile. In Workbench, open the Goal details of a writable Codex
+conversation and choose **Check Controller/Worker configuration**. Select a
+Todo with an independent validation executable declared by its owner. Enter the
+Worker subdirectory and a positive time limit, then check the configuration.
+The dry run verifies the same Goal, Todo, executable and write scope used at
+launch. It starts no session and changes no Goal, Turn journal or quota.
+Confirming starts the reviewed Turn. The original receipt appears at the top of
+the section and is read again when the section is reopened.
+
+| Operator choice | CLI equivalent |
+| --- | --- |
+| Todo and its declared validator | `--todo-id <todo-id> --validation-from-task` |
+| Worker directory and time limit | `--codex-controller-worker-preview <subdir> --timeout-seconds <seconds>` |
+| Turn-only retry with automatic context off | `--context-strategy-mode off` |
+| Confirm the reviewed launch | `--execute --expect-role-launch-fingerprint <value>` with the same `--turn-instance-id` |
+
+With an explicit instance and Todo validator, the dry run supplies
+`role_launch_fingerprint`. Confirm with those same inputs. Core rejects a
+changed review before Turn preparation. Workbench shows this refusal and allows a
+new check. For readback, use `turn inspect-journal
+--turn-instance-id <id>` with the original Goal and Agent. Existing CLI callers
+may still pass their own independent validator. The CLI reads the most recent atomic checkpoint
 while execution retains the mutation lock. `--watch` also emits changes to
 `codex_role_preview.native_calls` within a phase. Each role entry exposes
 the sequence of its latest recorded call and whether its result was observed.
@@ -595,12 +652,29 @@ input with the same operation ID and content returns its original receipt.
 `turn run-once --host codex-cli` 入口启动新的隔离会话，需要显式 workspace-write、
 有限正数超时和独立校验。共享子目录须与原准入 Goal 和 Todo 的写入范围一致。Controller 接收
 完整 C1 输入。Worker 接收有范围的指令，返回发现和工作区相对产物引用。
+校验程序的可执行文件须解析到该子目录之外。Core 在执行后置校验前重新核对该文件的解析结果。
 新的双角色预览与 CLI 或 Goal 配置的自动上下文策略互斥，CLI 在 Turn 启动钩子前拒绝。
 Goal 已配置自动策略时，可用 `--context-strategy-mode off` 启动双角色预览。
 原 Turn 日志保存 profile 和本次 Host 尝试观察到的原生会话。`turn inspect-journal` 可以
 读回尝试序号与角色，省略会话 ID。`codex_role_configuration` 展示实际宿主、执行模式、
 新建或沿用角色会话，以及启动时是否开启补充消息。Workbench 在原 Controller 的原生记录中
-读回同一配置。执行者持有修改锁期间，查看命令可读最近一次原子提交的
+读回同一配置。双角色 `turn run-once` 的只读预检以相同格式返回拟采用的配置。在 Workbench
+打开有写权限的 Codex 对话的目标详情，选择 **检查 Controller/Worker 配置**。选择由负责人声明了
+独立校验程序的待办，填写 Worker 子目录和正数执行上限，再检查配置。预检核对启动会使用的
+Goal、待办、独立校验程序和写入范围。检查不会启动会话、写入 Goal 或 Turn 日志，也不会扣额。
+确认后启动已检查的 Turn。原回执显示在该栏顶部，重新打开时会再次读取。
+
+| 操作项 | CLI 对应参数 |
+| --- | --- |
+| 待办及其声明的校验程序 | `--todo-id <todo-id> --validation-from-task` |
+| Worker 目录与执行上限 | `--codex-controller-worker-preview <subdir> --timeout-seconds <seconds>` |
+| 仅关闭本次 Turn 的自动上下文并重试 | `--context-strategy-mode off` |
+| 确认启动已检查的 Turn | 沿用同一 `--turn-instance-id`，传入 `--execute --expect-role-launch-fingerprint <value>` |
+
+预检在显式提供 Turn 实例和待办校验程序时返回 `role_launch_fingerprint`。确认时沿用相同的输入。
+配置已变更时，Core 会在准备 Turn 前拒绝启动。Workbench 会说明拒绝原因，并允许重新检查。可用原 Goal、Agent 和 `turn inspect-journal
+--turn-instance-id <id>` 读回。旧 CLI 调用仍可直接提供独立校验程序。执行者持有修改锁期间，
+查看命令可读最近一次原子提交的
 检查点。`--watch` 会在同一阶段内发出 `codex_role_preview.native_calls` 的变化，各角色仅
 展示最近一次已记录调用的序号和是否观察到结果。记录先于启动，结果未观测时，调用是否启动
 或仍在运行均无法从该记录确定。旧日志可以省略这些条目。每次角色调用恢复自己的会话。Core 中断后，用
@@ -814,26 +888,36 @@ only the saved identities. A retry records its own runtime release.
 重试记录自己的运行版本。
 
 `host_attempt_usage` reports the numbered Host attempts with observed token
-counts. The Codex CLI path requires an explicit model and one complete Turn with
-valid counters. Input includes cached input. A fresh session uses its completion
-event and the configured model label.
-For a resumed CLI session, LoopX resolves the indexed rollout from its selected
-native home and checks the newly appended records for exactly one completed
-native Turn and the original prompt. Its unique native requests must reconcile
-with the recorded Turn counters and the completion event's cumulative thread
-total. Attempts lacking this evidence remain `unobserved_attempts`. The journal
-stores compact counts with the existing attempt identity. A saved attempt can
-precede launch. Older journals may omit this section. The inspection records
-neither USD nor an extra Goal ledger entry. Replaying a saved result leaves the
-original observations intact.
+counts. The native Codex CLI records valid usage from terminal OAR results for
+the bound native session, including a failed Turn that reports usage. OAR needs
+the pre-Turn counter baseline for a resumed session. Missing counters, an
+unknown baseline or a non-terminal interruption leaves the attempt unobserved.
+Input includes cached input. If the caller leaves the model unset, OAR must
+identify the model on the bound session before usage can be recorded.
 
-`host_attempt_usage` 按实际记录的 Host 尝试编号回读 token 用量。原生 Codex CLI
-在显式配置模型且返回一轮完整、计数有效的结束事件时可归因。
-输入 token 包含缓存命中部分。恢复会话时，从已绑定的原生索引定位文件，核对本次追加
-记录中唯一完成的宿主回合与实际输入，并以逐请求用量复核该回合计数和结束事件里的会话
-累计值。来源无法核验时计入 `unobserved_attempts`。日志沿用原有尝试标识来记录计数。预留尝试可能还未启动，
-旧日志可能没有此字段。检查回执只读，不估算美元费用、不追加 Goal 用量账本，
-回放保留原有观测。
+The continued Controller or Worker binds its usage to the configured model and
+original input in the indexed native append. The legacy Codex App Server
+route also checks the acknowledged Turn ID, reconciles ordinary requests with
+native `token_count` checkpoints and compaction requests with their paired
+compaction evidence, and verifies the final native total. For a newly started
+thread whose rollout is created during its first Turn, the indexed file must
+match the path declared at thread start and contain one confirmed Turn with a
+zero opening counter baseline. Verified usage
+remains readable if independent validation rejects the work. A failed
+observation stays unobserved. Older journals may omit this section. Review and
+replay leave the original usage and Goal quota unchanged.
+
+`host_attempt_usage` 按 Host 尝试编号回读 token 用量。原生 Codex CLI 从已绑定会话的
+OAR 结束回执记录有效用量，包括报告用量的失败回合。恢复会话时，OAR 需要本回合开始前
+的计数基准。缺少计数、基准未知或回合中断时，尝试记为未观测。输入包含缓存命中部分。
+未指定模型时，OAR 须确认绑定会话的模型才能记录用量。
+
+Controller 或 Worker 续接时，从索引绑定的原生追加记录核对所选模型和原指令。旧 Codex
+App Server 路径还核对已确认的回合 ID，将普通请求与原生 `token_count` 快照配对，将压缩
+请求与对应压缩证据配对，并核验原生最终累计值。新线程的记录文件若在首轮才创建，索引
+文件须匹配线程创建时声明的路径，且只包含一个已确认回合，开始前的计数基准须为零。
+独立验收拒绝工作时，已验证用量仍可
+回读。无法核验时保留未观测。旧日志可能没有此字段。检查和回放保留原用量和 Goal 配额。
 
 The inspector and journal writer share the original TS prepared-intent contract:
 one supported step, object shape, `prepared` status, exact settlement effect ref,

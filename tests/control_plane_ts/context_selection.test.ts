@@ -213,13 +213,22 @@ test("only an admitted same-source Yardstick can precede the complete Goal bound
   Reflect.deleteProperty(question, "current_passing_verification");
   Object.assign(question, {latest_verification: passing});
   assert.ok(!initial(capture).some(row => row.pointer === cuePath));
-  Object.assign(cue, {next_probe_candidate: {candidate_ref: "sha256:" + "b".repeat(64)}});
-  assert.ok(initial(capture).some(row => row.pointer === cuePath));
+  const alternate = "sha256:" + "b".repeat(64);
+  Object.assign(cue, {next_probe_candidate: {candidate_ref: alternate}});
+  assert.ok(!initial(capture).some(row => row.pointer === cuePath));
   Reflect.deleteProperty(cue, "next_probe_candidate");
-  Object.assign(question, {latest_verification: {...passing, verification_result: {candidate_ref: candidate, value: 79}}});
+  Object.assign(question, {latest_verification: {...passing, verification_result: {candidate_ref: candidate, value: 79}},
+    current_passing_verification: passing});
   assert.ok(initial(capture).some(row => row.pointer === cuePath));
-  Object.assign(cue, {comparison_candidate_ref: "sha256:" + "b".repeat(64)});
+  Object.assign(cue, {comparison_candidate_ref: alternate});
+  Object.assign(question, {current_passing_verification: {...passing, verification_result: {
+    candidate_ref: "sha256:" + "c".repeat(64), value: 83,
+  }}});
+  assert.ok(initial(capture).some(row => row.pointer.endsWith("/stride_meta_goal")));
+  assert.ok(!initial(capture).some(row => row.pointer === guidance || row.pointer === cuePath));
+  Object.assign(question, {evidence_unavailable: true});
   assert.ok(initial(capture).some(row => row.pointer === cuePath));
+  Reflect.deleteProperty(question, "evidence_unavailable");
   for (const binding of [{goal_id: "another-goal"}, {agent_id: "another-agent"}, {todo_id: "other"}]) {
     const capture = structuredClone(context);
     Object.assign(capture.interaction_contract.agent_channel.work_context.sources[0].content, binding);

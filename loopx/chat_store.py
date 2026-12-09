@@ -36,6 +36,7 @@ from .chat.ingress_common import (
     QUEUED_TURN_ATTACHMENTS_INVALID_CODE,
     QueuedTurnAttachmentRecoveryError,
 )
+from .chat.ingress_discovery import admission_turn_rows
 from .control_plane.chat_turn_acceptance import (
     CHAT_TURN_ACCEPTANCE_CAPSULE_SCHEMA,
     AcceptedManagedTurn,
@@ -534,11 +535,15 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
                 "manager_executor_allocation", "agent_model_id", "agent_reasoning_effort", "agent_service_tier",
                 "requested_agent_model_id", "requested_agent_reasoning_effort", "goal_id",
                 "agent_id", "executor_endpoint_id", "adapter_kind", "manager_quota_block",
-                "answer_review", "parked_native_working", "native_working_checkpoint",
+                "answer_review", "parked_native_working", "native_working_checkpoint", "continue_goal",
+                "continuation_reply_route", "continuation_reply_routes",
             }
             unknown = set(changes) - allowed
             if unknown:
                 raise ValueError(f"unsupported chat session fields: {sorted(unknown)}")
+            if "continue_goal" in changes and (type(changes["continue_goal"]) is not bool
+                    or not payload.get("managed_agent_id") or payload.get("session_mode") != CHAT_SESSION_MODE_MANAGED):
+                raise ValueError("Goal continuation requires an original registered managed Session")
             if "answer_review" in changes and (type(changes["answer_review"]) is not bool
                     or changes["answer_review"] and payload.get("steward_context") is None):
                 raise ValueError("answer review requires a bound steward and a boolean adapter marker")
@@ -830,6 +835,7 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
         message_id: str | None = None,
         goal_draft: dict[str, Any] | None = None,
         return_dispatch_provider: str | None = None,
+        return_source_message_id: str | None = None,
     ) -> dict[str, Any]:
         """Append a message, or return an identical explicit-ID retry.
 
@@ -858,12 +864,30 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
         }
         with exclusive_file_lock(path, agent_id="loopx-chat", operation="append_chat_message"):
             if message_id:
-                for existing in _read_jsonl(path):
+                check_anchor = origin == "manager_followup" and return_source_message_id is not None
+                rows = _read_jsonl(path, strict=check_anchor, raise_on_error=check_anchor)
+                for existing in rows:
                     if existing.get("message_id") == payload["message_id"]:
                         require_matching_message_replay(
                             existing,
                             payload,
                         )
+                        return existing
+                # The source message preceded publication of this request. Archives
+                # remove journal prefixes under this lock, so none can contain the
+                # return while its original predecessor is still in the live suffix.
+                source_still_live = check_anchor and any(
+                    row.get("message_id") == return_source_message_id
+                    and row.get("schema_version") == CHAT_MESSAGE_SCHEMA_VERSION
+                    and row.get("role") == "user" and row.get("turn_id") == payload["turn_id"]
+                    for row in rows
+                )
+                if origin == "manager_followup" and not source_still_live:
+                    from .capabilities.native_chat.session_archive_read import archived_message
+
+                    existing = archived_message(session_dir, session_dir.name, payload["message_id"])
+                    if existing is not None:
+                        require_matching_message_replay(existing, payload)
                         return existing
             _append_jsonl(path, payload)
         return payload
@@ -919,13 +943,21 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
                         self._paged_history.popitem(last=False)
         return rows
 
-    def read_history_message(self, session_id: str, message_id: str) -> dict[str, Any]:
-        """Read one original row, sharing the verified page parse for image reads."""
+    def read_history_message(self, session_id: str, message_id: str, *,
+                             include_archived: bool = False) -> dict[str, Any]:
+        """Read one original row, with optional committed history for return recovery."""
         matches = [row for row in self._paged_history_messages(session_id, copy_cached=False)
                    if row.get("message_id") == message_id]
-        if len(matches) != 1:
-            raise KeyError("message unavailable")
-        return deepcopy(matches[0])
+        if len(matches) == 1:
+            return deepcopy(matches[0])
+        if not matches and include_archived:
+            from .capabilities.native_chat.session_archive_read import archived_message
+
+            session_dir = self._session_dir(session_id)
+            archived = archived_message(session_dir, session_dir.name, message_id)
+            if archived is not None:
+                return archived
+        raise KeyError("message unavailable")
 
     def prepared_managed_turn_request(
         self,
@@ -1058,14 +1090,17 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
             turns_dir = self._session_dir(session_token) / "turns"
             turns = []
             existing = None
-            for path, turn, fresh in self._turn_discovery_rows(session_token, turns_dir, _read_json):
-                if turn.get("schema_version") != CHAT_TURN_SCHEMA_VERSION:
-                    continue
+            for path, turn, fresh in admission_turn_rows(self, session_token, turns_dir):
                 # The planner needs live prepared Turns and the full
                 # current request when its client ID matches.
                 if existing is None and turn.get("client_turn_id") == client_id:
                     turn = self._matched_discovered_turn(session_token, client_id, path, fresh)
                     existing = turn
+                    # A settled terminal replay needs the original receipt,
+                    # transcript and queued event. No new or prepared Turn is
+                    # admitted from a partial read of the remaining history.
+                    if turn.get("status") in TERMINAL_TURN_STATES and "_acceptance" not in turn:
+                        break
                 turns.append(turn)
             session = self.load_session(session_token)
             active_turn = (
@@ -1103,7 +1138,7 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
                 if plan.turn_id != candidate_turn_id:
                     raise ValueError("chat turn acceptance selected an invalid candidate")
                 turn_id = candidate_turn_id
-                payload = {
+                payload: dict[str, object] = {
                     "schema_version": CHAT_TURN_SCHEMA_VERSION,
                     "turn_id": turn_id,
                     "session_id": session_token,
@@ -1165,17 +1200,14 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
                     plan.turn_id,
                     "settle_managed_chat_turn_acceptance",
                 ) as turn_path:
-                    settled = self.load_turn(session_token, plan.turn_id)
-                    if settled is None:
-                        raise ValueError("chat turn acceptance lost its prepared turn")
+                    settled = self._matched_discovered_turn(session_token, client_id, turn_path, None)
                     settled.pop("_acceptance", None)
                     _atomic_write_json(turn_path, settled, preserve_mode=True)
                 payload = settled
             else:
-                current = self.load_turn(session_token, plan.turn_id)
-                if current is None:
-                    raise ValueError("chat turn acceptance lost its replayed turn")
-                payload = current
+                payload = self._matched_discovered_turn(
+                    session_token, client_id, self._turn_path(session_token, plan.turn_id), None,
+                )
             return AcceptedManagedTurn(
                 turn=payload,
                 created=plan.created,
@@ -1723,8 +1755,13 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
                 "active_turn_id", "last_error_code", "created_at", "updated_at", "last_activity_at",
             )
         } | {
-            **({"managed_agent_id": payload["managed_agent_id"], "goal_instance_id": payload.get("goal_instance_id")}
+            **({"managed_agent_id": payload["managed_agent_id"], "goal_instance_id": payload.get("goal_instance_id"),
+                **({"continue_goal": True} if payload.get("continue_goal") is True else {})}
                if payload.get("managed_agent_id") is not None else {}),
+            **({"continuation_reply_route": payload["continuation_reply_route"]}
+               if isinstance(payload.get("continuation_reply_route"), str) and payload["continuation_reply_route"] else {}),
+            **({"continuation_reply_routes": [r for r in payload["continuation_reply_routes"] if isinstance(r, str) and r]}
+               if isinstance(payload.get("continuation_reply_routes"), list) else {}),
             "transcript_revision": (
                 hashlib.sha256(str(revision).encode("ascii")).hexdigest()
                 if revision is not None else None

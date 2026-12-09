@@ -11,7 +11,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 import re
 
-from .review_body import FENCE_CLOSE, FENCE_OPEN
+FENCE_OPEN = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+FENCE_CLOSE = re.compile(r"^ {0,3}(`{3,}|~{3,})[ \t]*$")
 
 _HTML_TAG_NAME_PATTERN = re.compile(r"[A-Za-z][A-Za-z0-9-]*")
 _HTML_CLOSE_TAG_PATTERN = re.compile(r"</[A-Za-z][A-Za-z0-9-]*[ \t\r\n]*>")
@@ -195,7 +196,7 @@ def _strip_html_comments_line(line: str, comment_open: bool) -> tuple[str, bool]
     return "".join(visible_parts), comment_open
 
 
-def _visible_lines_with_block_breaks(body: str) -> list[tuple[int, str, bool, bool]]:
+def visible_markdown_lines(body: str) -> list[tuple[int, str, bool, bool]]:
     """Strip container prefixes, HTML comments, fenced code blocks, and CommonMark §4.6 HTML blocks.
 
     Uses a recursive CommonMark §5 container stack (arbitrary nesting of blockquotes and list items)
@@ -956,7 +957,9 @@ def _contains_markdown_link(text: str, definitions: Mapping[str, str]) -> bool:
     return False
 
 
-def _extract_inline_block_images(text: str, definitions: Mapping[str, str]) -> list[str]:
+def _extract_inline_block_images(
+    text: str, definitions: Mapping[str, str], *, html_containers: list[str] | None = None,
+) -> list[str]:
     """Scan a single Markdown inline segment left-to-right per CommonMark §6 precedence."""
     found: list[str] = []
     n = len(text)
@@ -980,6 +983,10 @@ def _extract_inline_block_images(text: str, definitions: Mapping[str, str]) -> l
                 img_src, angle_end = scanned
                 if img_src:
                     found.append(img_src)
+                if html_containers is not None:
+                    tag = text[i:angle_end]
+                    if tag.startswith("</") or _match_html_block_start(tag, in_paragraph=True)[0]:
+                        html_containers.append(tag)
                 i = angle_end
                 continue
         if ch == "!" and i + 1 < n and text[i + 1] == "[":
@@ -1028,7 +1035,8 @@ def _extract_inline_block_images(text: str, definitions: Mapping[str, str]) -> l
                     if parsed_tail is not None:
                         _, tail_end = parsed_tail
                         # CommonMark §6.3: scan only visible link content; skip destination and title.
-                        found.extend(_extract_inline_block_images(label_text, definitions))
+                        found.extend(_extract_inline_block_images(
+                            label_text, definitions, html_containers=html_containers))
                         i = tail_end
                         continue
                 if after < n and text[after] == "[" and not _contains_markdown_link(label_text, definitions):
@@ -1037,11 +1045,22 @@ def _extract_inline_block_images(text: str, definitions: Mapping[str, str]) -> l
                         ref_label, ref_end = parsed_ref
                         lookup = _normalize_link_label(label_text if not ref_label else ref_label)
                         if lookup and lookup in definitions:
-                            found.extend(_extract_inline_block_images(label_text, definitions))
+                            found.extend(_extract_inline_block_images(
+                                label_text, definitions, html_containers=html_containers))
                             i = ref_end
                             continue
         i += 1
     return found
+
+
+def visible_inline_html_containers(block: str) -> list[str]:
+    """Read block HTML tags rendered inside Markdown prose in source order."""
+    definitions, blocks = _extract_reference_definitions([(0, line, False, False) for line in block.splitlines()])
+    containers: list[str] = []
+    for text, _ in blocks:
+        for segment in _split_markdown_block_into_inline_segments(text):
+            _extract_inline_block_images(segment, definitions, html_containers=containers)
+    return containers
 
 
 def extract_markdown_image_refs(body: object) -> list[str]:
@@ -1049,7 +1068,7 @@ def extract_markdown_image_refs(body: object) -> list[str]:
     text = body if isinstance(body, str) else str(body or "")
     if not text.strip():
         return []
-    visible_entries = _visible_lines_with_block_breaks(text)
+    visible_entries = visible_markdown_lines(text)
     definitions, blocks = _extract_reference_definitions(visible_entries)
     refs: list[str] = []
     seen: set[str] = set()

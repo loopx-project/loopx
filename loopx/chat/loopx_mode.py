@@ -784,7 +784,8 @@ class ChatLoopXMode:
         identity = body.get("operation_id", "")
         if body["delivery_mode"] == "steer":
             receipt, created = self.controller.steer_active_turn(
-                session_id=session_id, client_ingress_id=identity, message=message
+                session_id=session_id, client_ingress_id=identity, message=message,
+                expected_turn_id=session["active_turn_id"],
             )
             return {
                 "ok": True,

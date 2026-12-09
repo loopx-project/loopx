@@ -52,17 +52,15 @@ def test_peer_mailbox_uri_preserves_windows_native_paths(raw_path, monkeypatch, 
     from loopx.control_plane.collaboration import peer_mailbox
 
     path = PureWindowsPath(raw_path)
-    native_database = SimpleNamespace(
-        absolute=lambda: path,
-        parents=(tmp_path / peer_mailbox.DATABASE.parent, tmp_path),
-    )
+    database = tmp_path / peer_mailbox.DATABASE
+    native_database = SimpleNamespace(absolute=lambda: path, parents=database.parents, parts=database.parts)
     connect = sqlite3.connect
     addresses = []
 
-    def open_local(address, *, uri):
+    def open_local(address, *, uri, **options):
         assert uri
         addresses.append(address)
-        return connect(":memory:")
+        return connect(":memory:", **options)
 
     monkeypatch.setattr(peer_mailbox.sqlite3, "connect", open_local)
     with peer_mailbox._connection(native_database, write=True):
@@ -72,6 +70,31 @@ def test_peer_mailbox_uri_preserves_windows_native_paths(raw_path, monkeypatch, 
     uri = urlsplit(address)
     assert (uri.scheme, uri.netloc, uri.query) == ("file", "", "mode=rw")
     assert unquote_to_bytes(uri.path) == os.fsencode(path)
+    assert (tmp_path / peer_mailbox.PROVISIONED).is_file()
+@pytest.mark.skipif(sys.platform == "win32", reason="Verbatim path literals are synthetic POSIX filenames")
+@pytest.mark.parametrize("raw_path", [
+    r"\\?\D:\Peer inbox #1%\messages.sqlite3",
+    r"\\?\UNC\server\share\Peer inbox #1%\messages.sqlite3",
+])
+def test_peer_mailbox_uri_preserves_windows_verbatim_paths(tmp_path, monkeypatch, raw_path):
+    from pathlib import PureWindowsPath
+    from unittest.mock import Mock
+    from loopx.control_plane.collaboration import peer_mailbox
+
+    canonical = tmp_path / peer_mailbox.DATABASE
+    mailbox = canonical.parent
+    mailbox.mkdir()
+    monkeypatch.chdir(mailbox)
+    database = mailbox / raw_path
+    database.touch()
+    # Only the URI spelling is synthetic. Provisioning uses the real mailbox directory.
+    path = Mock(wraps=database, parents=canonical.parents, parts=canonical.parts)
+    path.absolute.return_value = PureWindowsPath(raw_path)
+    with peer_mailbox._connection(path, write=True) as connection:
+        connection.execute("CREATE TABLE example (value TEXT)")
+        connection.execute("INSERT INTO example VALUES ('original')")
+    with peer_mailbox._connection(path) as connection:
+        assert connection.execute("SELECT value FROM example").fetchone() == ("original",)
     assert (tmp_path / peer_mailbox.PROVISIONED).is_file()
 
 
@@ -254,12 +277,37 @@ def test_peer_cli_preserves_unicode_request_and_reply(scenario):
         refused = cli(root, registry, "builder", "acknowledge-return", "--request-id", request_id,
             "--turn-instance-id", "turn-unicode", "--disposition", disposition, ok=False)
         assert "in this work Turn" in refused["error"]
-    hook = turn_start_hook(root, registry, "delivery", "builder")
+    hook = turn_start_hook(root, registry, "delivery", "builder", model_read=True, turn_instance_id="turn-unicode")
     assert hook.producer()["agent_read_required"]
     assert hook.context_reader()["unfinished_delegations"]["return_attention"]["count"] == 1
     assert json.loads(delivery.read_text()) == transport_receipt
     rejected = cli(root, registry, "unknown-agent", "read", ok=False)
     assert rejected["ok"] is False and "recipient is not registered" in rejected["error"]
+
+
+def test_bound_inbox_observation_defers_a_large_sqlite_mailbox(scenario):
+    from loopx.control_plane.capability_hooks import dispatch_turn_start_hooks
+    from loopx.control_plane.collaboration.peer_mailbox import DATABASE
+
+    root, registry, brief, *_ = scenario
+    request_ids = {
+        request(root, registry, "delivery", "builder", "reviewer", f"inbox-recovery-{number}", brief)["request_id"]
+        for number in range(21)
+    }
+    database = _root(root) / DATABASE
+    before = database.read_bytes()
+    hook = turn_start_hook(root, registry, "delivery", "reviewer", model_read=True, turn_instance_id="inbox-recovery-turn")
+    observed = dispatch_turn_start_hooks([hook])
+    result, = observed["results"]
+    assert (result["status"], result["observation_count"]) == ("partial", 0)
+    assert observed["failures"] == [] and len(observed["required_reads"]) == 1
+    assert database.read_bytes() == before
+
+    read_args = ("--attention-only", "--turn-instance-id", "inbox-recovery-turn")
+    first = cli(root, registry, "reviewer", "read", *read_args)
+    assert len(first["items"]) == 20 and first["has_more"]
+    second = cli(root, registry, "reviewer", "read", *read_args, "--cursor", first["next_cursor"])
+    assert {item["request_id"] for page in (first, second) for item in page["items"]} == request_ids
 
 
 @pytest.fixture
@@ -912,10 +960,20 @@ def test_invalid_brief_retry_does_not_create_another_manager_request(scenario):
     assert len(pending(root, "delivery", "builder")["items"]) == 1
 
 
+@pytest.mark.parametrize("exact", [False, True], ids=["legacy", "goal-instance"])
 def test_input_versions_follow_receiver_worktree_and_reject_unrelated_workspace(
-    scenario, tmp_path
+    scenario, tmp_path, exact,
 ):
     root, registry, brief, *_ = scenario
+    if exact:
+        from loopx.control_plane.projects.registry_codec import source_session_registry_transaction
+
+        data = json.loads(registry.read_text())
+        data["goals"][0]["goal_instance_id"] = "ginst_" + "a" * 32
+        data.update(profile_id="source_session_v1", session_bindings=[], session_receipts=[], lifetime_receipts=[])
+        registry = root / "exact-source" / "registry.json"
+        with source_session_registry_transaction(registry, operation="test_create_exact_source", create=lambda: data) as transaction:
+            transaction.commit(transaction.payload_copy())
 
     def git(*args):
         subprocess.run(["git", "-C", str(root), *args], check=True, capture_output=True)
@@ -943,8 +1001,11 @@ def test_input_versions_follow_receiver_worktree_and_reject_unrelated_workspace(
     outside.mkdir()
     result = input_readiness(registry, "delivery", brief, workspace=outside)[0]
     assert result["status"] == "available" and result["basis"] == "goal_workspace"
+    subprocess.run(["git", "-C", str(outside), "init", "-b", "main"], check=True, capture_output=True)
     (outside / "inputs").mkdir()
     (outside / "inputs/demand.csv").write_text("configured delegation version")
+    result = input_readiness(registry, "delivery", brief, workspace=outside)[0]
+    assert result["status"] == "available" and result["basis"] == "goal_workspace"
     result = input_readiness(
         registry,
         "delivery",

@@ -24,6 +24,7 @@ from loopx.control_plane.collaboration.peers import consume_return, read_inbox, 
 from loopx.control_plane.collaboration.turn_context_observation import (
     read_delegation_turn_context,
 )
+from loopx.control_plane.effect_runtime import effect_runtime_result
 
 
 @pytest.fixture
@@ -33,6 +34,83 @@ def flow(tmp_path):
 
 def agenda(root, registry, agent="worker"):
     return read_delegation_turn_context(root, registry, "research", agent)["unfinished_delegations"]
+
+
+def test_bound_turn_keeps_the_inbox_reader_after_a_lost_observation(flow, monkeypatch):
+    from loopx.control_plane.collaboration import inbox
+    from loopx.control_plane.effect_runtime import EffectRuntimeResponseAmbiguous
+
+    root, registry, _, create = flow
+    registration = turn_start_hook(
+        root, registry, "research", "worker", model_read=True, turn_instance_id="inbox-recovery-turn",
+    )
+    empty = dispatch_turn_start_hooks([registration])
+    assert empty["results"][0]["status"] == "empty" and empty["required_reads"] == []
+
+    _, _, receipt = create()
+    before = {path.relative_to(root): path.read_bytes() for path in _root(root).rglob("*.json")}
+
+    def lose_observation(_root, request, *, scope):
+        assert request["operation"] == "turn_start" and request["bounded_turn_start"] is True
+        assert scope.goal_id == "research"
+        raise EffectRuntimeResponseAmbiguous("collaboration.inbox.read", timeout=10)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(inbox, "read_inbox_transaction", lose_observation)
+        observed = dispatch_turn_start_hooks([registration])
+
+    result, = observed["results"]
+    assert (result["status"], result["observation_count"]) == ("partial", 0)
+    assert result["local_private_state_mutated"] is False and observed["failures"] == []
+    required_read, = observed["required_reads"]
+    assert required_read["ordering"] == "before_work"
+    assert {path.relative_to(root): path.read_bytes() for path in _root(root).rglob("*.json")} == before
+
+    argv = shlex.split(required_read["command"])
+    assert argv[argv.index("--turn-instance-id") + 1] == "inbox-recovery-turn"
+    assert "--attention-only" in argv
+    output = subprocess.run(argv, cwd=root, capture_output=True, text=True, encoding="utf-8", timeout=60)
+    assert output.returncode == 0, output.stderr
+    page = json.loads(output.stdout.split("\n```json\n", 1)[1].removesuffix("\n```\n"))
+    if "command" in page:
+        digest, command = page["sha256"], page["command"]
+        content = bytearray()
+        while command:
+            result = subprocess.run(shlex.split(command), cwd=root, capture_output=True, timeout=60)
+            assert result.returncode == 0, result.stderr
+            part = json.loads(result.stdout)
+            assert part["ok"] and part["sha256"] == digest and part["offset"] == len(content)
+            content.extend(part["content"].encode())
+            command = None if part["eof"] else part["next_command"]
+        assert part["eof"] and part["total_bytes"] == len(content)
+        page = json.loads(content)
+    assert page["ok"] and [item["request_id"] for item in page["items"]] == [receipt["request_id"]]
+
+
+def test_bounded_inbox_deferral_preserves_required_read_without_blocking_turn(flow):
+    root, registry, _, create = flow
+    for _ in range(21):
+        create()
+
+    registration = turn_start_hook(
+        root, registry, "research", "worker",
+        model_read=True, turn_instance_id="large-inbox-turn",
+    )
+    dispatch = dispatch_turn_start_hooks([registration])
+    result, = dispatch["results"]
+    assert result["status"] == "deferred" and result["observation_count"] == 0
+    required_read, = dispatch["required_reads"]
+    assert required_read["ordering"] == "before_work"
+    assert shlex.split(required_read["command"])[-2:] == ["--turn-instance-id", "large-inbox-turn"]
+
+    projected = effect_runtime_result("work_item.context.project", {
+        "required_reads": dispatch["required_reads"],
+        "source_results": dispatch.get("contexts", []),
+        "hook_dispatch": dispatch,
+    })
+    assert projected["work_context"]["complete"] is True
+    assert "unavailable_context" not in projected["work_context"]
+    assert projected["required_reads"] == [required_read]
 
 
 def test_two_turns_show_read_adopted_work_then_queued_return_without_mutating_receipts(flow):
@@ -516,9 +594,12 @@ def test_before_work_reader_requires_exact_peer_delivery(flow):
 
     assert first_receipt["request_id"] == first
     assert first_receipt["result_key"] == "conclusion"
-    with pytest.raises(ValueError, match="peer return delivery receipt scope mismatch"):
-        read_inbox(root, registry, "research", "worker", turn_instance_id="turn-recovery")
-    assert json.loads(second_delivery.read_bytes()) == wrong_result
+    damaged_receipt = second_delivery.read_bytes()
+    partial_view = read_inbox(root, registry, "research", "worker", turn_instance_id="turn-recovery")
+    peer_returns = partial_view["peer_returns"]
+    assert peer_returns["unavailable_count"] == 1
+    assert [item["request_id"] for item in peer_returns["items"]] == [first]
+    assert second_delivery.read_bytes() == damaged_receipt
 
     second_delivery.write_text(json.dumps(legacy))
     read_inbox(root, registry, "research", "worker", turn_instance_id="turn-recovery")
@@ -614,8 +695,9 @@ def test_unbound_cli_first_read_leaves_inbox_rows_to_its_required_read(
     path = Path(reference["path"])
     original = path.read_bytes()
     channel = json.loads(original)["interaction_contract"]["agent_channel"]
-    index, = (i for i, row in enumerate(channel["work_context"]["sources"]) if row.get("kind") == "operator_inbox")
-    address = f"/interaction_contract/agent_channel/work_context/sources/{index}/content/unfinished_delegations"
+    work_context = channel["work_context"]
+    assert work_context["complete"] is True
+    assert "sources" not in work_context and "unavailable_context" not in work_context
     _, first = read_selection(view["first_read_command"])
     if "remaining_read_command" in view:
         _, remaining = read_selection(view["remaining_read_command"])
@@ -624,16 +706,13 @@ def test_unbound_cli_first_read_leaves_inbox_rows_to_its_required_read(
     assert first[cli + "/selection_required"] is True
     assert first[cli + "/spend_allowed_now"] is False
     assert first["/interaction_contract/agent_channel/delivery_allowed"] is False
-    agenda_summary = first.get(address, {})
-    assert isinstance(agenda_summary, dict) and "items" not in agenda_summary
-    items_address = address + "/items"
-    assert not any(key == items_address or key.startswith(items_address + "/") for key in first)
-    assert first[address + "/incoming_count"] == len(request_ids) == 23
-    assert first[address + "/omitted_count"] > 0
+    assert not any("/unfinished_delegations" in key for key in first)
     read, = (row for row in first["/interaction_contract/agent_channel/required_reads"] if row.get("kind") == "operator_inbox")
+    assert read["ordering"] == "before_work"
     command = shlex.split(read["command"])
     assert command[0] == str(console)
     assert "--attention-only" in command
+    assert command[command.index("--turn-instance-id") + 1] == TURN_ID
     if max_inline_output_bytes is not None:
         command.extend(["--max-inline-output-bytes", str(max_inline_output_bytes)])
 
@@ -722,8 +801,6 @@ def test_unbound_cli_first_read_leaves_inbox_rows_to_its_required_read(
         # The 23-request fixture fits in a handful of declared large pages.
         assert captured_pages <= 8
     assert (largest_reader_output > 5_000) is (reader_output_bytes > 5_000)
-    _, saved = read_selection(view["recovery"]["command"] + " --select " + shlex.quote(address))
-    assert saved[address] == channel["work_context"]["sources"][index]["content"]["unfinished_delegations"]
     assert path.read_bytes() == original
     assert _heartbeat_receipt_count(runtime, TURN_ID) == 1 and _spend_run_count(runtime) == 0
 

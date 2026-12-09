@@ -4,7 +4,7 @@ from __future__ import annotations
 from typing import Any, cast
 
 from collections.abc import Mapping
-from copy import deepcopy
+from ...control_plane.runtime.json_clone import clone_json_mapping
 from functools import lru_cache
 import json
 from pathlib import Path
@@ -57,7 +57,7 @@ def resolve_explore_configuration(
     spawn = goal.get("spawn_policy") or {}
     # Only the capability configuration crosses the typed boundary, never the
     # Goal's private context or another capability's bindings.
-    return deepcopy(_resolve(json.dumps({
+    return clone_json_mapping(_resolve(json.dumps({
         "graph": goal.get("explore_graph") or {},
         "harness": spawn.get("explore_harness") or {},
         "machine_mode": machine_mode,
@@ -84,7 +84,7 @@ def apply_explore_machine_default(
                 raise TypeError("explore_harness machine configuration must be an object")
             machine_mode = normalize_explore_machine_defaults(raw)["mode"]
     resolved = resolve_explore_configuration(goal, machine_mode)
-    projected = deepcopy(dict(goal))
+    projected = clone_json_mapping(goal)
     if resolved["mode_source"] == "machine_default":
         projected["explore_graph"] = {**(projected.get("explore_graph") or {}),
                                       "enabled": resolved["evidence_enabled"]}
@@ -99,7 +99,7 @@ def apply_explore_machine_default(
 def resolve_explore_goal(goal: Mapping[str, Any], runtime_root: Path) -> dict[str, Any]:
     """Resolve live settings for callers that read the raw registry, without writes."""
     if resolve_explore_configuration(goal)["mode_source"] == "goal_override":
-        return deepcopy(dict(goal))
+        return clone_json_mapping(goal)
     from ..machine_configuration.builtins import build_builtin_machine_configuration_registry
     from ..machine_configuration.store import read_machine_configuration
 

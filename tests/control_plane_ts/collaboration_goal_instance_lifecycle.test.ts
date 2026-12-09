@@ -192,6 +192,17 @@ function committedDelivery(status: string, exact = true) {
   };
 }
 
+test("the committed delivery must match the frozen source Turn when supplied", () => {
+  const facts = committedDelivery("completed");
+  const route = { ...facts.route, turn_id: "original-turn" };
+  assert.deepEqual(proveOriginalRequestDelivery({
+    ...facts, route, turn: { ...facts.turn, turn_id: "original-turn" },
+  }), { kind: "proved", basis: "committed_request" });
+  assert.deepEqual(proveOriginalRequestDelivery({
+    ...facts, route, turn: { ...facts.turn, turn_id: "reused-client-id-turn" },
+  }), { kind: "unproved", reason: "source_mismatch" });
+});
+
 test("a committed handoff survives a lost answer on a settled originating Turn", () => {
   for (const exact of [true, false]) {
     for (const status of ["completed", "failed", "timed_out", "interrupted"]) {

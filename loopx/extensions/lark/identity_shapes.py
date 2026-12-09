@@ -70,3 +70,24 @@ def require_card_callback_identity(
     for field, pattern in CARD_CALLBACK_IDENTITY_SHAPES:
         if not pattern.fullmatch(str(event.get(field) or "")):
             raise ValueError(f"{error_prefix} {field} is invalid")
+
+
+def reply_parent_observations(message: Mapping[str, Any]) -> list[str] | None:
+    """Read the raw parent and its CLI alias with malformed evidence kept unknown."""
+    parents = []
+    for field in ("parent_id", "reply_to"):
+        value = message.get(field)
+        if value in (None, ""):
+            continue
+        if not isinstance(value, str) or not LARK_MESSAGE_ID_PATTERN.fullmatch(value):
+            return None
+        parents.append(value)
+    return parents
+
+
+def observed_direct_parent(message: Mapping[str, Any]) -> str | None:
+    """Resolve a provider observation to one direct parent, independently of its topic root."""
+    parents = reply_parent_observations(message)
+    if parents is None or len(set(parents)) > 1 or message.get("message_id") in parents:
+        raise ValueError("Lark direct parent observation is inconsistent")
+    return parents[0] if parents else None
