@@ -18,13 +18,27 @@
   flex-wrap: wrap;
 }
 .goal-evidence-header h3 { margin: 0; color: var(--text); font-size: 14px; }
-.goal-evidence-header select {
+.goal-evidence-header > .pop { min-width: 0; }
+.goal-evidence-control {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
   max-width: 100%;
+  min-height: 26px;
+  padding: 2px 7px;
   color: var(--text);
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
+  text-align: start;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+  cursor: pointer;
 }
+.goal-evidence-control svg { flex-shrink: 0; }
+.goal-evidence-option { white-space: normal; overflow-wrap: anywhere; }
+.goal-evidence-fold-detail { margin-block-start: 6px; color: var(--muted); font-size: 12px; }
+.goal-evidence-fold-detail code { overflow-wrap: anywhere; }
 .goal-evidence-legend,
 .goal-evidence-caption,
 .goal-evidence-milestones time { color: var(--muted); font-size: 12px; }
