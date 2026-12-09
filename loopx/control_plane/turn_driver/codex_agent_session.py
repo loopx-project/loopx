@@ -180,7 +180,8 @@ class CodexAgentSession:
 
     def _bind_verified_fork(self, session_id: str, verified_profile_digest: str,
                             checkpoint_artifact_sha256: str, checkpoint_artifact_root: str,
-                            *, model_transition: dict[str, str] | None = None,
+                            *, fork_history_sha256: str | None = None,
+                            model_transition: dict[str, str] | None = None,
                             expected_binding: dict[str, Any] | None = None) -> None:
         """Bind a controller-verified native fork through the existing session owner.
 
@@ -204,6 +205,7 @@ class CodexAgentSession:
                 **({"expected_document": expected_binding} if expected_binding is not None else {}),
                 checkpoint_artifact_sha256=checkpoint_artifact_sha256,
                 checkpoint_artifact_root=checkpoint_artifact_root,
+                checkpoint_fork_history_sha256=fork_history_sha256,
                 checkpoint_model_transition=model_transition,
             )
         )
