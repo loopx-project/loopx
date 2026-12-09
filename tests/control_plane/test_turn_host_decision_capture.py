@@ -1869,13 +1869,15 @@ def test_task_view_resolves_authoring_and_explore_before_hiding_effects(_shared_
     pytest.param(True, False, False, id="different-question"),
     pytest.param(True, True, False, id="matching-question"),
     pytest.param(False, False, False, id="textual-question"),
-    pytest.param(True, True, True, id="same-candidate-already-passed"),
+    pytest.param(True, True, "same", id="same-candidate-already-passed"),
+    pytest.param(True, True, "alternate", id="alternate-candidate-already-passed"),
 ])
 def test_host_scopes_yardstick_and_retains_its_original_reader(_shared_complete_host_request, tmp_path, measured, matched, passing):
     from copy import deepcopy
 
     from loopx.control_plane.quota.turn_envelope import compose_turn_decision
     from loopx.control_plane.turn_driver.codex_cli import _prompt
+    from loopx.control_plane.turn_driver.host_candidate import extract_turn_authority
     from tests.control_plane.codex_checkpoint_fixture import selected_context_values
 
     request, original = _shared_complete_host_request
@@ -1897,10 +1899,14 @@ def test_host_scopes_yardstick_and_retains_its_original_reader(_shared_complete_
     candidate = "sha256:" + "a" * 64
     if passing:
         meta_goal["measurement_basis"]["verification"] = {"evaluation_ref": "independent-verifier", "threshold": 100}
+        verified_candidate = candidate if passing == "same" else "sha256:" + "b" * 64
         work["stride_meta_goal"]["current_passing_verification"] = {
-            "evidence_ref": "history:passing", "verification_result": {"candidate_ref": candidate, "value": 95},
+            "evidence_ref": "history:passing",
+            "verification_result": {"candidate_ref": verified_candidate, "value": 95},
         }
-        work["stride_meta_goal"]["latest_verification"]["verification_result"]["value"] = 114
+        work["stride_meta_goal"]["latest_verification"]["verification_result"] = {
+            "candidate_ref": "sha256:" + "c" * 64, "value": 114,
+        }
     cue = {
         "todo_id": todo_id, "acceptance_ref": "question:different" if measured and not matched else "question:current",
         "source_finding_id": "finding:current", "authoritative": profile, "proxy_order_reversed": True,
@@ -1963,12 +1969,17 @@ def test_host_scopes_yardstick_and_retains_its_original_reader(_shared_complete_
     fields = selected_context_values(readback["content"])
     assert {pointer: fields[pointer] for pointer in expected} == expected
 
-    # Digest-free captures preserve the old, complete inline view.
+    # Generic OAR uses this full-source projection without a digest-bound reader.
+    # Existing guidance and unrelated cues remain inline.
     complete["detail_ref"]["captured_decision"].pop("sha256")
-    fallback = json.loads(_prompt(complete).split("Turn request:\n", 1)[1])
+    fallback = extract_turn_authority(complete)["_model_input"]
     assert "context_read" not in fallback["detail_ref"]
     fallback_context = fallback["task_context"]["interaction_contract"]["agent_channel"]["work_context"]
-    assert fallback_context["sources"][-1]["content"]["graph"] == graph
+    assert fallback_context["stride_meta_goal"] == work["stride_meta_goal"]
+    expected_graph = {**graph, "work_yardsticks": [graph["work_yardsticks"][0]],
+                      "omitted_work_yardsticks": 1} if passing else graph
+    assert fallback_context["sources"][-1]["content"]["graph"] == expected_graph
+    assert fallback["detail_ref"]["full_decision"] == complete["detail_ref"]["full_decision"]
     assert json.loads(capture.read_bytes()) == contract
 
 
