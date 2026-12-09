@@ -347,6 +347,7 @@ def find_loopx_turn_key_by_settlement_identity(
     todo_id: str | None,
     turn_instance_id: str,
     request_subject: Mapping[str, Any] | None = None,
+    work_lane_obligation_id: str | None = None,
 ) -> str | None:
     """Find one validated history; unreadable or conflicting history blocks retry."""
 
@@ -357,6 +358,7 @@ def find_loopx_turn_key_by_settlement_identity(
         "todo_id": todo_id,
         "turn_instance_id": turn_instance_id,
         **({"request_subject": dict(request_subject)} if request_subject is not None else {}),
+        **({"work_lane_obligation_id": work_lane_obligation_id} if work_lane_obligation_id is not None else {}),
     })
 
 

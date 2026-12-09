@@ -426,7 +426,10 @@ def test_single_inbox_scan_in_live_decision_and_guard_empty_string_parity(
 
     hook_dispatch = {
         "required_reads": [{"kind": "operator_inbox", "hook_id": "h-inbox"}],
-        "results": [{"hook_id": "h-inbox", "agent_read_required": True, "observation_count": 2}],
+        "results": [{
+            "hook_id": "h-inbox", "agent_read_required": True, "observation_count": 2,
+            "external_reads_performed": True,
+        }],
     }
     live_decision.build_live_quota_should_run_decision(
         {"attention_queue": {"items": []}},

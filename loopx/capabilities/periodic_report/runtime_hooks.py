@@ -20,7 +20,11 @@ from ...control_plane.capability_hooks import (
 from ...history import load_registry
 from ...paths import resolve_runtime_root
 from ...registry import find_registry_goal, registry_goals
-from .goal_configuration import configuration_summary, managed_session_report_destination
+from .goal_configuration import (
+    configuration_summary,
+    managed_session_report_destination,
+    uses_default_review_destination,
+)
 from .machine_defaults import (
     resolve_active_goal_periodic_report_subscription,
     resolve_goal_periodic_report_subscription,
@@ -133,6 +137,11 @@ def periodic_report_pending_intent_interaction_hook(
         from .post_writeback_hook import PERIODIC_REPORT_TRIGGER_EVALUATION_INTENT
 
         intent = intents[0]
+        steward_review = uses_default_review_destination(subscription)
+        delivery_summary = (
+            "publish it for review in the authorized private LoopX Steward."
+            if steward_review else "queue its configured Goal Channel delivery."
+        )
         return {
             "schema_version": INTERACTION_PROJECTION_HOOK_RESULT_SCHEMA_VERSION,
             "hook_id": HOOK_ID,
@@ -152,15 +161,14 @@ def periodic_report_pending_intent_interaction_hook(
                 "action_kind": "consume_periodic_report_intent",
                 "action_summary": (
                     "Prepare the typed report facts, author the required Chinese "
-                    "analysis narrative, freeze one validated draft, then queue its "
-                    "configured Goal Channel delivery."
+                    f"analysis narrative, freeze one validated draft, then {delivery_summary}"
                 ),
                 "command": (
                     "loopx periodic-report consume-pending "
                     f"--goal-id {goal_id} --agent-id {normalized_agent_id} --execute"
                 ),
                 "generation_authorized": True,
-                "external_delivery_authorized": True,
+                "external_delivery_authorized": not steward_review,
                 "agent_read_required": True,
             },
         }
@@ -224,7 +232,7 @@ def periodic_report_post_writeback_hooks_for_goal(
             stacklevel=2,
         )
         return ()
-    if subscription.get("enabled") is not True:
+    if subscription.get("enabled") is not True or uses_default_review_destination(subscription):
         return ()
     preset = str(subscription.get("profile_preset") or "").strip()
     if not preset:

@@ -1,5 +1,6 @@
-import React, { Fragment, useEffect, useId, useMemo, useRef, useState } from 'react';
+import React, { Fragment, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { t } from '../i18n';
+import { useIsNarrow, useIsTouch } from '../hooks';
 import { copyText } from '../clipboard';
 import { clockLabel, splitNotes, splitUserQuote, withNotes } from '../timeline';
 import { buildEntityLinkIndex, type EntityLinkItem } from '../markdown-links';
@@ -16,13 +17,11 @@ import {
   groupStewardMessages,
   partitionStewardSurfaceCards,
   StewardInlineCards,
-  StewardQuietStatusBar,
   type EscalationResolvedReceipt,
 } from './StewardInlineCards';
-import {
-  buildStewardBoardModel,
-  type StewardBoardLaneId,
-  type StewardBoardModel,
+import type {
+  StewardBoardLaneId,
+  StewardBoardModel,
 } from '../loopx/steward-board';
 import { formatScopeFolderTail } from '../loopx/supervision';
 import { StewardWorkSteps } from './StewardWorkSteps';
@@ -54,6 +53,8 @@ function folderTail(cwd: string): string {
 }
 
 const FOREGROUND_SYNC_THROTTLE_MS = 1000;
+const SUPPORTS_FIELD_SIZING =
+  typeof CSS !== 'undefined' && typeof CSS.supports === 'function' && CSS.supports('field-sizing', 'content');
 
 function sameManagerMessages(a: readonly ManagerMessage[] | null, b: readonly ManagerMessage[]): boolean {
   if (!a || a.length !== b.length) return false;
@@ -152,18 +153,12 @@ export function StewardConversation({
   ledgerCapture = true,
   surface: controlledSurface,
   onRefreshSurface,
-  boardModel: controlledBoardModel,
-  onOpenBoard,
-  boardOpen = false,
   onPeekSession,
   waitingGoals = [],
   entities,
   onOpenEntity,
-  stewardGoalId,
-  stewardMonitorCount,
   onOpenGoal,
   onOpenThread,
-  onOpenGoalsOverview,
   noteTargetKey,
   note,
   onNoteConsumed,
@@ -194,6 +189,8 @@ export function StewardConversation({
   onNoteConsumed?: (id: string) => void;
   onNotesChange?: (notes: DraftNote[]) => void;
 }) {
+  const narrow = useIsNarrow();
+  const isTouch = useIsTouch();
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [messages, setMessages] = useState<ManagerMessage[] | null>(() => deferSessionOpen ? [] : null);
   const [error, setError] = useState<string | null>(null);
@@ -221,6 +218,69 @@ export function StewardConversation({
   const mentionId = useId();
   const mentionListRef = useRef<HTMLDivElement>(null);
   const composerAnchorRef = useRef<HTMLDivElement | null>(null);
+  const boxRef = useRef<HTMLDivElement | null>(null);
+  const [focused, setFocused] = useState(false);
+  const pressing = useRef(false);
+  const leaving = useRef<(() => void) | null>(null);
+  const boxPress = useRef<number | null>(null);
+  const ownsTarget = (target: EventTarget | null) =>
+    typeof Node !== 'undefined' && target instanceof Node && Boolean(boxRef.current?.contains?.(target) || composerAnchorRef.current?.contains?.(target));
+  const endBoxPress = () => {
+    if (boxPress.current === null) return;
+    globalThis.clearTimeout(boxPress.current);
+    boxPress.current = null;
+  };
+  const leave = () => {
+    leaving.current?.();
+    if (!pressing.current) return setFocused(false);
+    const off = () => {
+      if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+        document.removeEventListener('pointerup', fold, true);
+        document.removeEventListener('pointercancel', fold, true);
+      }
+    };
+    const fold = () => {
+      off();
+      const timer = globalThis.setTimeout(() => { leaving.current = null; setFocused(false); }, 0);
+      leaving.current = () => globalThis.clearTimeout(timer);
+    };
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      document.addEventListener('pointerup', fold, true);
+      document.addEventListener('pointercancel', fold, true);
+      leaving.current = off;
+    } else {
+      setFocused(false);
+    }
+  };
+  useEffect(() => {
+    if (typeof document === 'undefined' || typeof document.addEventListener !== 'function') return;
+    const down = (e: PointerEvent) => {
+      pressing.current = true;
+      if (typeof Node !== 'undefined' && e.target instanceof Node && !ownsTarget(e.target)) {
+        endBoxPress();
+        if (!ownsTarget(document.activeElement)) leave();
+      }
+    };
+    const up = () => {
+      pressing.current = false;
+      if (boxPress.current !== null) {
+        globalThis.clearTimeout(boxPress.current);
+        boxPress.current = globalThis.setTimeout(endBoxPress, 1000) as unknown as number;
+      }
+    };
+    document.addEventListener('pointerdown', down, true);
+    document.addEventListener('pointerup', up);
+    document.addEventListener('pointercancel', up);
+    return () => {
+      if (typeof document.removeEventListener === 'function') {
+        document.removeEventListener('pointerdown', down, true);
+        document.removeEventListener('pointerup', up);
+        document.removeEventListener('pointercancel', up);
+      }
+      leaving.current?.();
+      endBoxPress();
+    };
+  }, []);
   const [localSurface, setLocalSurface] = useState<StewardSurfaceSnapshot | null>(null);
   const surfaceControlled = controlledSurface !== undefined;
   const surface = surfaceControlled ? controlledSurface : localSurface;
@@ -255,12 +315,20 @@ export function StewardConversation({
       clearInterval(timer);
     };
   }, [api, refreshSurface, surfaceControlled]);
-  useEffect(() => {
+  const canLookupSessions = Boolean(api && ledgerCapture !== false);
+  const mentionActive = canLookupSessions && (mentionRange !== null || pickerOpen);
+  const hasComposerContent = draft.trim() !== '' || notes.length > 0;
+  const collapsed = narrow && !hasComposerContent && !focused && !mentionActive;
+  useLayoutEffect(() => {
     const el = textareaRef.current;
     if (!el || !el.style) return;
+    if (SUPPORTS_FIELD_SIZING || collapsed || !draft) {
+      el.style.height = '';
+      return;
+    }
     el.style.height = 'auto';
-    el.style.height = `${Math.min(el.scrollHeight || 24, 180)}px`;
-  }, [draft]);
+    el.style.height = `${Math.min(el.scrollHeight || 24, 200)}px`;
+  }, [draft, collapsed]);
   const sessionRef = useRef<string | null>(null);
   const selectedAgentRef = useRef<string | undefined>(undefined);
   const messagesStateRef = useRef<ManagerMessage[] | null>(messages);
@@ -390,8 +458,8 @@ export function StewardConversation({
   const measureComposerClearance = () => {
     if (typeof document === 'undefined' || !messagesRef.current || !composerSlotRef.current) return;
     const top = composerSlotRef.current.getBoundingClientRect().top;
-    // Keep readable content above the entire 40px fade, with an 8px gap.
-    const clearance = messagesRef.current.getBoundingClientRect().bottom - top + 48;
+    // Keep readable content above the 20px fade, matching regular chat's 24px bottom clearance.
+    const clearance = messagesRef.current.getBoundingClientRect().bottom - top + 24;
     messagesRef.current.style.setProperty('--steward-composer-clearance', `${Math.max(0, clearance)}px`);
   };
   const { streamCards } = partitionStewardSurfaceCards(surface?.inlineCards ?? [], sessionId);
@@ -400,6 +468,9 @@ export function StewardConversation({
     measureComposerClearance();
     scrollAnchor.current?.scrollIntoView({ block: 'end' });
   }, [messages?.length, turn?.state, turn?.steps.length, turn?.workSteps?.length, turn?.answer, composerUnavailable, streamCardCount]);
+  useEffect(() => {
+    measureComposerClearance();
+  }, [collapsed, notes.length, draft]);
   useEffect(() => {
     if (typeof ResizeObserver !== 'function' || !composerSlotRef.current) return;
     const observer = new ResizeObserver(() => {
@@ -483,8 +554,6 @@ export function StewardConversation({
     };
   }, [token, coreDown, refreshSurface]);
 
-  const canLookupSessions = Boolean(api && ledgerCapture !== false);
-  const mentionActive = canLookupSessions && (mentionRange !== null || pickerOpen);
   const activeMentionQuery = mentionRange ? mentionRange.query : pickerQuery;
   const activeMentionId = mentionActive && mentionHits[mentionIndex] ? `${mentionId}-${mentionIndex}` : undefined;
   const closeMention = () => {
@@ -542,15 +611,18 @@ export function StewardConversation({
   );
 
   useEffect(() => {
-    if (!mentionActive || typeof document === 'undefined') return;
-    const onPointerDown = (event: MouseEvent) => {
-      if (composerAnchorRef.current && event.target instanceof Node && !composerAnchorRef.current.contains(event.target)) {
+    if (!mentionActive || typeof document === 'undefined' || typeof document.addEventListener !== 'function') return;
+    const onPointerDown = (event: PointerEvent) => {
+      if (composerAnchorRef.current && typeof Node !== 'undefined' && event.target instanceof Node && !composerAnchorRef.current.contains(event.target)) {
         setMentionRange(null);
         setPickerOpen(false);
+        setFocused(false);
       }
     };
-    document.addEventListener('mousedown', onPointerDown);
-    return () => document.removeEventListener('mousedown', onPointerDown);
+    document.addEventListener('pointerdown', onPointerDown);
+    return () => {
+      if (typeof document.removeEventListener === 'function') document.removeEventListener('pointerdown', onPointerDown);
+    };
   }, [mentionActive]);
 
   const selectMentionHit = (hit: StewardSessionFindHit) => {
@@ -675,6 +747,10 @@ export function StewardConversation({
     showTurn({ turnId: clientTurnId, eventsPath: '', state: 'sending', startedAt, steps: [], answer: '', error: null });
     setDraft('');
     updateNotes([]);
+    if (isTouch) {
+      textareaRef.current?.blur?.();
+      setFocused(false);
+    }
     setMessages(current => [...(current ?? []), { id: localId, role: 'user', text: body, createdAt: startedAt, turnId: null }]);
     const postController = new AbortController();
     sendAbort.current = postController;
@@ -771,19 +847,6 @@ export function StewardConversation({
     return combined.length > 0 ? buildEntityLinkIndex(combined) : null;
   }, [entities, waitingGoals, surface]);
 
-  const fallbackBoardModel = useMemo(
-    () =>
-      controlledBoardModel
-        ? null
-        : buildStewardBoardModel({
-            surface,
-            waitingGoals,
-            ledger,
-            stewardMonitorCount,
-          }),
-    [controlledBoardModel, surface, waitingGoals, ledger, stewardMonitorCount],
-  );
-
   if (failure) {
     return <div className="steward-chat-failure">
       <p role="alert">{failure.kind === 'not-connected' ? t('loopx.notConnected')
@@ -849,7 +912,6 @@ export function StewardConversation({
     </div>;
   }
 
-  const effectiveBoardModel = controlledBoardModel ?? fallbackBoardModel!;
   const activeStreamProposalIds = new Set(
     streamCards
       .filter((c): c is Extract<typeof c, { kind: 'escalation_approval' }> => c.kind === 'escalation_approval')
@@ -929,7 +991,11 @@ export function StewardConversation({
               </div>
             </details>
           )
-          : entry.message.role === 'user'
+          : entry.message.role === 'error' ? (
+              <div key={entry.message.id} className="row assistant" data-message-key={entry.message.id}>
+                <p className="goal-failure"><strong>{t('status.error')}</strong> · {entry.message.text}</p>
+              </div>
+            ) : entry.message.role === 'user'
             ? (() => {
                 const noted = splitNotes(entry.message.text);
                 const { quote, body } = noted.notes.length > 0 ? { quote: null, body: noted.body } : splitUserQuote(noted.body);
@@ -1020,17 +1086,9 @@ export function StewardConversation({
       )}
       <div ref={scrollAnchor} />
     </div>
-    {/* Floating composer shell with at most 2 quiet board-entry pills (0px when idle). */}
+    {/* Unified composer shell matching regular chat (collapses to single-line pill on narrow screens). */}
     <div className="steward-composer-slot" ref={composerSlotRef}>
       <div className="steward-composer-inner">
-        <StewardQuietStatusBar
-          pills={effectiveBoardModel.quietPills}
-          boardOpen={boardOpen}
-          onOpenBoard={(lane) => {
-            if (onOpenBoard) onOpenBoard(lane);
-            else onOpenGoalsOverview?.();
-          }}
-        />
         <form className="composer steward-composer" onSubmit={event => { event.preventDefault(); void send(draft); }}>
           <div className="composer-anchor" ref={composerAnchorRef}>
             {mentionActive ? (
@@ -1112,12 +1170,29 @@ export function StewardConversation({
               </div>
             ) : null}
             <div
-              className="composer-box"
+              ref={boxRef}
+              className={`composer-box${collapsed ? ' collapsed' : ''}`}
               onPointerMove={(e) => {
                 if (e.pointerType !== 'mouse') return;
                 const r = e.currentTarget.getBoundingClientRect();
                 e.currentTarget.style.setProperty('--lg-mx', `${e.clientX - r.left}px`);
                 e.currentTarget.style.setProperty('--lg-my', `${e.clientY - r.top}px`);
+              }}
+              onPointerDownCapture={(e) => {
+                if (e.pointerType === 'mouse') return;
+                if (boxPress.current !== null) globalThis.clearTimeout(boxPress.current);
+                boxPress.current = globalThis.setTimeout(endBoxPress, 1500) as unknown as number;
+              }}
+              onClickCapture={() => {
+                if (boxPress.current !== null) globalThis.setTimeout(endBoxPress, 0);
+              }}
+              onFocus={() => {
+                leaving.current?.();
+                leaving.current = null;
+                setFocused(true);
+              }}
+              onBlur={(e) => {
+                if (!ownsTarget(e.relatedTarget) && boxPress.current === null) leave();
               }}
             >
               <span className="composer-sheen" aria-hidden="true" />
@@ -1195,10 +1270,11 @@ export function StewardConversation({
                 {canLookupSessions ? (
                   <button
                     type="button"
-                    className="steward-mention-btn tool-btn"
+                    className={`steward-mention-btn tool-btn${collapsed ? ' icon-only' : ''}`}
                     disabled={busy || messages === null}
                     aria-expanded={mentionActive}
                     aria-label={t('loopx.stewardMentionTitle')}
+                    title={t('loopx.stewardMentionTitle')}
                     onClick={() => {
                       if (mentionActive) {
                         setMentionRange(null);
@@ -1206,11 +1282,12 @@ export function StewardConversation({
                       } else {
                         setPickerQuery('');
                         setPickerOpen(true);
+                        setFocused(true);
                       }
                     }}
                   >
                     <span className="steward-mention-at" aria-hidden="true">@</span>
-                    <span>{t('loopx.stewardMentionButton')}</span>
+                    {!collapsed ? <span className="steward-mention-label">{t('loopx.stewardMentionButton')}</span> : null}
                   </button>
                 ) : null}
                 <div className="spacer" />

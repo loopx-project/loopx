@@ -54,9 +54,19 @@ from .executor import (
     HOST_RESULT_TEXT_LIMITS,
     MATERIAL_HOST_RESULT_KINDS,
 )
+from ..quota.execution_prompt_rules import (
+    CHECKPOINTED_WRITE_APPROVAL_RULE,
+    HOST_RESULT_VISION_DELTA_GUIDANCE,
+    TURN_EXECUTION_BOUNDARY_RULE,
+    build_codex_material_result_instructions,
+    detail_read_boundary_instruction,
+    goal_acceptance_prompt_instruction,
+    ordinary_work_segment_instruction,
+    outer_executor_effect_boundary_rule,
+    replan_prompt_instruction,
+)
 from .host_binding import HostResultWithSessionCandidate
 from .host_candidate import (
-    PUBLIC_SAFE_HOST_RESULT_EVIDENCE_GUIDANCE,
     assert_turn_host_request_version,
     execution_profile_present,
 )
@@ -662,15 +672,7 @@ def _checked_prompt_context(
     return checked
 
 
-_CODEX_MATERIAL_RESULT_INSTRUCTIONS = (
-    "Return only the schema-constrained result. Use validated_completion when the selected Todo's full requirements are met; the adapter runs its declared completion validation and durably completes it before accountable writeback. Use validated_progress for partial work; progress alone never completes a Todo. Neither result proves Goal closure. For validated_progress, validated_completion, repair_required, or replan_required, fill every material field with public-safe evidence.",
-    "For those material results, preserve the actual delivery_batch_scale and delivery_outcome selected from the signed execution_profile's work and outcome requirements. Return work_evidence and validation_evidence as separate non-empty arrays of short public-safe strings; name the artifact or observed work in the first and the independent command or readback in the second. For legacy requests without execution_profile, use null when evidence is not supplied. For stop results, set both evidence fields to null.",
-    PUBLIC_SAFE_HOST_RESULT_EVIDENCE_GUIDANCE,
-    "For those material results, set path_delta_mode=material_replan and result_kind=replan_required only when this Turn changes a prior assumption, route, scope, acceptance rule, or stops prior work; then provide a complete bounded agent vision packet with goal_path_delta_v0 in agent_vision_json and leave vision_unchanged_reason empty.",
-    "For routine continuation, retry, successor creation, or no-change replanning, explicitly set path_delta_mode=unchanged. Reuse the current checkpoint with vision_unchanged_reason and empty agent_vision_json, or record new progress/completion evidence in a fresh agent_vision_json packet with path_delta.outcome continue or no_change and empty vision_unchanged_reason.",
-    "On a Todo-less autonomous_replan Turn, material results MUST set result_kind=replan_required (which may use path_delta_mode=unchanged when continuing the same Goal path via a successor, or path_delta_mode=material_replan when changing direction). When autonomous_replan_obligation or replan_action_packet requires new_runnable_successor (or resolution_mode=todo_lifecycle_settlement), supply replan_successor_json as JSON {\"schema_version\":\"turn_replan_successor_v0\",\"mode\":\"create_successor\",\"text\":\"...\",\"priority\":\"P1\",\"action_kind\":\"implement|validate|research|submit|repair\",\"target_key\":\"<kebab-key>\"} (with optional \"outcome_id\" to link an uncovered Goal outcome) when useful in-scope work remains, OR {\"schema_version\":\"turn_replan_successor_v0\",\"mode\":\"settle_no_followup\"} paired with path_delta_mode=material_replan, agent_vision.state=\"no_followup\", and path_delta.outcome=\"stop\" only when all Goal acceptance requirements are satisfied or exhausted; otherwise leave replan_successor_json=\"\". Keep replan_successor_json.text concise (<= 600 chars), and whenever agent_vision_json modifies any durable vision field (vision_summary, role_scope, success_bar, non_goals), include path_delta with schema_version=\"goal_path_delta_v0\" and outcome=\"replan\" (or omit agent_vision_json and set vision_unchanged_reason when vision is unchanged).",
-    "When replan_action_packet requires a semantic delta, return progress_observation_json as a JSON-encoded typed_progress_observation_v0 with result_class, the observed surface_id/hypothesis_id/probe_kind or blocker/coverage fields, and opaque evidence_ids. Report only independently checked evidence; a plan summary or a vision change alone cannot substitute for the required observation. Otherwise leave this field empty.",
-)
+_CODEX_MATERIAL_RESULT_INSTRUCTIONS = build_codex_material_result_instructions()
 
 
 def prepare_codex_cli_input(
@@ -735,7 +737,7 @@ def _render_prompt(
     detail = _mapping((complete_input if complete_input is not None else envelope).get("detail_ref"))
     staged = _mapping(detail.get("replan_action_packet")).get("review")
     if staged and not complete:
-        from .host_candidate import extract_turn_authority, replan_prompt_instruction
+        from .host_candidate import extract_turn_authority
 
         authority = extract_turn_authority(request)
         # The journal/executor retains the full signed envelope. The model gets
@@ -775,7 +777,7 @@ def _render_prompt(
          if controller_dispatch else "Execute exactly one bounded LoopX Turn in the current workspace."),
         ("Use task_context for the admitted work. Its interaction_contract.agent_channel carries work_context, required_reads and primary_action; the outer adapter retains the complete original source and Core effect instructions. " if complete else ("Use turn_authority as the verified authority for this Turn. " if staged else "Use the TurnEnvelope as the source of truth. "))
         + "Read work_context and remaining required_reads before primary_action; do not repeat fulfilled reads; perform work only when its contract allows it. The selected Todo summary is not its full requirements, and completing that work does not prove Goal completion.",
-        "Do not write LoopX state, spend quota, or apply scheduler changes; the adapter owns those effects.",
+        outer_executor_effect_boundary_rule("the adapter"),
     ]
     if not controller_dispatch:
         instructions.extend(_CODEX_MATERIAL_RESULT_INSTRUCTIONS)
@@ -785,12 +787,6 @@ def _render_prompt(
     ])
     if complete:
         from ..todos.write_hint import worker_owner_blocker_instruction
-        from .host_candidate import (
-            TURN_EXECUTION_BOUNDARY_RULE,
-            captured_context_read_instruction,
-            goal_acceptance_prompt_instruction,
-            ordinary_work_segment_instruction,
-        )
 
         owner_blocker = worker_owner_blocker_instruction(
             checked is not None and checked.get("owner_blocker_guidance") is True
@@ -802,20 +798,7 @@ def _render_prompt(
         )
         if work_segment and not controller_dispatch:
             instructions.insert(2, work_segment)
-        detail_read = captured_context_read_instruction(detail) or (
-            "Use detail_ref.full_decision only for original context missing after compaction. "
-        )
-        instructions.insert(2,
-            "Read the supplied task_context before dependent work. "
-            "The host has validated the complete original observation and derived this task view. "
-            "detail_ref.captured_decision preserves its Goal/Agent/Turn and source hash provenance; "
-            "it is not a prerequisite filesystem read when that observation is present here. "
-            "The private capture may be unreadable from sandboxed tools. "
-            + detail_read
-            + "Never rerun admission to recover the original context. "
-            "Other required reads remain mandatory. "
-            "Missing or invalid original evidence still holds dependent work and closure; "
-            "inline delivery grants no new permissions.")
+        instructions.insert(2, detail_read_boundary_instruction(detail, inline_provenance_note=True))
         instructions.insert(2, TURN_EXECUTION_BOUNDARY_RULE)
         acceptance = goal_acceptance_prompt_instruction(_mapping(request.get("work_contract")))
         if acceptance:
@@ -823,19 +806,14 @@ def _render_prompt(
     if staged and not complete:
         instructions.append(replan_prompt_instruction(authority))
     elif staged:
-        from .host_candidate import replan_prompt_instruction
-
         instructions.append(replan_prompt_instruction(
             _mapping(model_request.get("detail_ref")), packet_path="detail_ref.replan_action_packet"))
+    instructions.append(HOST_RESULT_VISION_DELTA_GUIDANCE)
     instructions.extend(request.get("capability_instructions") or ())
     checkpointed_approval = (checked["checkpointed_write_approval"] if checked is not None
         else _mapping(envelope.get("boundary")).get("checkpointed_boundary_authority"))
     if checkpointed_approval:
-        instructions.append(
-            "The boundary's checkpointed_boundary_authority records existing write approval "
-            "only within its active_write_scope. It satisfies the write approval requirement "
-            "for those scopes; other scopes, publish, and production actions retain their gates."
-        )
+        instructions.append(CHECKPOINTED_WRITE_APPROVAL_RULE)
     if not controller_dispatch and _has_subagent_topology(request):
         instructions.extend([
             "When subagent_execution_topology is present, return one compact child_execution_receipts item for each observed child, including the actual context_mode. Never copy prompts, transcripts, tool output, credentials, private links, or local absolute paths into a receipt. If no child was observed, return an empty list.",
@@ -1149,15 +1127,16 @@ def build_oar_codex_session_params(
     return params
 
 
-def _oar_codex_usage_observation(
+def _observe_oar_codex_usage(
     prompt_result: Mapping[str, Any],
     *,
     model: str | None,
-) -> dict[str, Any] | None:
-    """Convert OAR ``TokenTotals`` or Codex usage dict into LoopX usage counters."""
+    observe: Callable[[Mapping[str, Any]], None],
+) -> None:
+    """Emit only attributable native counters from an OAR Turn result."""
     raw = prompt_result.get("usage")
     if not isinstance(raw, Mapping):
-        return None
+        return
     if isinstance(raw.get("tokens"), Mapping):
         raw = raw["tokens"]
     elif isinstance(raw.get("total"), Mapping):
@@ -1168,7 +1147,7 @@ def _oar_codex_usage_observation(
         else str(prompt_result.get("model") or "").strip()
     )
     if not resolved_model:
-        return None
+        return
     normalized: dict[str, Any] = {}
     if "input_tokens" in raw and "output_tokens" in raw:
         normalized["input_tokens"] = raw["input_tokens"]
@@ -1181,8 +1160,10 @@ def _oar_codex_usage_observation(
         if "cacheRead" in raw:
             normalized["cached_input_tokens"] = raw["cacheRead"]
     else:
-        return None
-    return _codex_exec_usage(normalized, resolved_model)
+        return
+    measurement = _codex_exec_usage(normalized, resolved_model)
+    if measurement is not None:
+        observe(measurement)
 
 
 def _close_oar_session_quietly(
@@ -1229,6 +1210,8 @@ def _run_codex_via_oar(
     verify_oar_binary: bool = False,
 ) -> dict[str, Any]:
     """Execute one bounded Codex Turn through LoopX's persistent ``OarSessionHost``."""
+    from ..quota.turn_envelope import original_host_context_reader
+
     mcp_env = collaboration_mcp_turn_environment(
         mcp_server, turn_key=request["turn_key"], lineage=lineage, project=project,
     )
@@ -1258,6 +1241,9 @@ def _run_codex_via_oar(
 
     observed_session: list[str] = []
     prepared_input: str | None = input_text
+    recheck_original_capture = (
+        input_text is not None and "work_contract" in request and isinstance(capture.get("sha256"), str)
+    )
     with capture_codex_input_source(
         project, lambda: prepared_input, lineage["goal_id"], observed_session, resume_session_id=session_id,
     ):
@@ -1302,6 +1288,10 @@ def _run_codex_via_oar(
 
         def _prepare_prompt_payload() -> dict[str, object]:
             nonlocal prepared_input
+            # The pre-rendered prompt may have deferred guidance to the original
+            # capture. Recheck under the dispatch guard after session startup.
+            if recheck_original_capture and original_host_context_reader(request) is None:
+                prepared_input = None
             if prepared_input is None:
                 source = finalize_request(request) if finalize_request is not None else request
                 prepared_input = _prepare_codex_cli_prompt(source, **write_context)
@@ -1386,6 +1376,10 @@ def _run_codex_via_oar(
         raise BuiltInHostError("codex_cli_turn_not_completed", failure_kind="contract_rejected")
     loopx_failure = _mapping(prompt_result.get("loopx_failure"))
     if outcome.get("kind") == "failed":
+        if on_usage_observed is not None:
+            _observe_oar_codex_usage(
+                prompt_result, model=model or opened.get("model"), observe=on_usage_observed,
+            )
         raw_kind = str(loopx_failure.get("failure_kind") or "unknown")
         failure_kind = raw_kind if raw_kind in HOST_FAILURE_KINDS else "unknown"
         session_invalidated = bool(loopx_failure.get("session_invalidated"))
@@ -1402,9 +1396,9 @@ def _run_codex_via_oar(
         )
     stored_id = store_session(native_id)
     if on_usage_observed is not None:
-        observed_usage = _oar_codex_usage_observation(prompt_result, model=model)
-        if observed_usage is not None:
-            on_usage_observed(observed_usage)
+        _observe_oar_codex_usage(
+            prompt_result, model=model or opened.get("model"), observe=on_usage_observed,
+        )
 
     raw_text = str(prompt_result.get("text") or "").strip()
     try:

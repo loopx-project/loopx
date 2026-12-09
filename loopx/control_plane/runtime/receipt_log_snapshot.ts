@@ -1,7 +1,7 @@
 /** Disposable parsing acceleration; the bytes on disk remain the authority. */
 import { createHash } from "node:crypto";
 import type { BigIntStats } from "node:fs";
-import { readFile, stat } from "node:fs/promises";
+import { open, readFile, stat } from "node:fs/promises";
 import { resolve } from "node:path";
 import { setImmediate } from "node:timers/promises";
 
@@ -56,8 +56,11 @@ interface Prefix extends ParsedPrefix {
 
 // Bound retained source volume and the number of histories. This is not a
 // promise about JS heap bytes: decoded objects can exceed their JSON size.
-export const DEFAULT_MAX_RETAINED_BYTES = 256 * 1024 * 1024;
-const MAX_RETAINED_LOGS = 4;
+export const DEFAULT_MAX_RETAINED_BYTES = 384 * 1024 * 1024;
+export const DEFAULT_MAX_RETAINED_LOGS = 16;
+export const DEFAULT_WARM_STREAM_THRESHOLD_BYTES = 1024 * 1024;
+const WARM_STREAM_CHUNK_BYTES = 2 * 1024 * 1024;
+const WARM_FALLBACK = Symbol("warm_fallback");
 const prefixes = new Map<string, Prefix>();
 let retainedBytes = 0;
 const decoding = new Map<string, { bytes: Buffer; result: Promise<ReceiptLogSnapshot> }>();
@@ -82,15 +85,44 @@ export function isDeeplyFrozenReceiptLogRecords(
 
 export interface ReadReceiptLogSnapshotOptions {
   readonly maxRetainedBytes?: number;
+  readonly maxRetainedLogs?: number;
+  readonly warmStreamThresholdBytes?: number;
 }
 
-function resolveMaxRetainedBytes(options?: ReadReceiptLogSnapshotOptions): number {
-  const value = options?.maxRetainedBytes;
-  if (value === undefined) return DEFAULT_MAX_RETAINED_BYTES;
+function resolvePositiveSafeInteger(
+  value: number | undefined,
+  fallback: number,
+  name: string,
+): number {
+  if (value === undefined) return fallback;
   if (typeof value !== "number" || !Number.isSafeInteger(value) || value <= 0) {
-    throw new Error("maxRetainedBytes must be a positive safe integer");
+    throw new Error(`${name} must be a positive safe integer`);
   }
   return value;
+}
+
+function resolveOptions(options?: ReadReceiptLogSnapshotOptions): {
+  maxRetainedBytes: number;
+  maxRetainedLogs: number;
+  warmStreamThresholdBytes: number;
+} {
+  return {
+    maxRetainedBytes: resolvePositiveSafeInteger(
+      options?.maxRetainedBytes,
+      DEFAULT_MAX_RETAINED_BYTES,
+      "maxRetainedBytes",
+    ),
+    maxRetainedLogs: resolvePositiveSafeInteger(
+      options?.maxRetainedLogs,
+      DEFAULT_MAX_RETAINED_LOGS,
+      "maxRetainedLogs",
+    ),
+    warmStreamThresholdBytes: resolvePositiveSafeInteger(
+      options?.warmStreamThresholdBytes,
+      DEFAULT_WARM_STREAM_THRESHOLD_BYTES,
+      "warmStreamThresholdBytes",
+    ),
+  };
 }
 
 function digest(bytes: Buffer): string {
@@ -107,10 +139,11 @@ function remember(
   key: string,
   prefix: Prefix,
   maxRetainedBytes: number = DEFAULT_MAX_RETAINED_BYTES,
+  maxRetainedLogs: number = DEFAULT_MAX_RETAINED_LOGS,
 ): void {
   forget(key);
   if (prefix.bytes > maxRetainedBytes) return;
-  while (prefixes.size >= MAX_RETAINED_LOGS ||
+  while (prefixes.size >= maxRetainedLogs ||
     retainedBytes + prefix.bytes > maxRetainedBytes) {
     forget(prefixes.keys().next().value!);
   }
@@ -170,6 +203,7 @@ function decodeLine(line: string, schemaVersion?: string): JsonObject {
 async function parseThrough(
   bytes: Buffer, completeBytes: number, reusable: ParsedPrefix | null,
   schemaVersion: string | undefined, recoveryKeys: readonly string[],
+  baseOffset = 0,
 ): Promise<ParsedPrefix> {
   const records = reusable ? [...reusable.records] : [];
   const recordLines = reusable ? [...reusable.recordLines] : [];
@@ -182,8 +216,10 @@ async function parseThrough(
   // row, so this prefix can only end on a finished row. Any rewrite (including
   // that drop) still fails the digest check and lands here as a cold read.
   while (offset < completeBytes) {
-    const end = bytes.indexOf(10, offset);
-    const raw = bytes.subarray(offset, end);
+    const relOffset = offset - baseOffset;
+    const relEnd = bytes.indexOf(10, relOffset);
+    const end = baseOffset + relEnd;
+    const raw = bytes.subarray(relOffset, relEnd);
     const line = strictUtf8(raw);
     lines += 1;
     let record: JsonObject | null = null;
@@ -328,15 +364,163 @@ export async function statReceiptLog(path: string): Promise<ReceiptLogStat> {
  * JSON token. The tail still participates in this read, including strict errors.
  * Cache loss/eviction/restart affects cost only, never the returned facts.
  */
+/**
+ * Stream-verify a cached prefix in bounded chunks with cooperative yields so
+ * warm multi-goal reads avoid full-file Buffer allocation and synchronous
+ * SHA-256 event-loop stalls, while remaining cryptographically identical to
+ * reading all bytes into memory.
+ */
+async function tryWarmStreamRead(
+  path: string,
+  key: string,
+  schemaVersion: string | undefined,
+  recoveryKeys: readonly string[],
+  maxRetainedBytes: number,
+  maxRetainedLogs: number,
+  warmStreamThresholdBytes: number,
+  withStat: boolean,
+  pre: BigIntStats | null,
+): Promise<
+  | typeof WARM_FALLBACK
+  | { readonly snapshot: ReceiptLogSnapshot | null; readonly stat: ReceiptLogStat; readonly stable: boolean }
+> {
+  const prior = prefixes.get(key);
+  if (
+    prior === undefined ||
+    prior.bytes <= 0 ||
+    prior.bytes < warmStreamThresholdBytes ||
+    prior.bytes > maxRetainedBytes
+  ) {
+    return WARM_FALLBACK;
+  }
+  let handle;
+  try {
+    handle = await open(path, "r");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      forget(key);
+      if (!withStat) {
+        return { snapshot: null, stat: MISSING_RECEIPT_LOG_STAT, stable: false };
+      }
+      const postMissing = await safePathStat(path);
+      return {
+        snapshot: null,
+        stat: MISSING_RECEIPT_LOG_STAT,
+        stable: pre === null && postMissing === null,
+      };
+    }
+    throw error;
+  }
+  try {
+    const fdStat = await handle.stat({ bigint: true });
+    if (fdStat.size > BigInt(Number.MAX_SAFE_INTEGER)) return WARM_FALLBACK;
+    const targetEnd = Number(fdStat.size);
+    if (targetEnd < prior.bytes) return WARM_FALLBACK;
+
+    const hash = createHash("sha256");
+    const chunkBuf = Buffer.allocUnsafe(Math.min(WARM_STREAM_CHUNK_BYTES, prior.bytes));
+    let readOffset = 0;
+    while (readOffset < prior.bytes) {
+      const toRead = Math.min(chunkBuf.length, prior.bytes - readOffset);
+      let filled = 0;
+      while (filled < toRead) {
+        const { bytesRead } = await handle.read(chunkBuf, filled, toRead - filled, readOffset + filled);
+        if (bytesRead === 0) return WARM_FALLBACK;
+        filled += bytesRead;
+      }
+      hash.update(filled === chunkBuf.length ? chunkBuf : chunkBuf.subarray(0, filled));
+      readOffset += filled;
+      if (readOffset < prior.bytes) await setImmediate();
+    }
+    const prefixDigest = hash.copy().digest("hex");
+    if (prefixDigest !== prior.digest) return WARM_FALLBACK;
+
+    const tailChunks: Buffer[] = [];
+    let tailBytes = 0;
+    let pos = prior.bytes;
+    let yieldAt = WARM_STREAM_CHUNK_BYTES;
+    while (pos < targetEnd) {
+      const toRead = Math.min(64 * 1024, targetEnd - pos);
+      const buf = Buffer.allocUnsafe(toRead);
+      const { bytesRead } = await handle.read(buf, 0, toRead, pos);
+      if (bytesRead === 0) return WARM_FALLBACK;
+      tailChunks.push(bytesRead === buf.length ? buf : buf.subarray(0, bytesRead));
+      tailBytes += bytesRead;
+      pos += bytesRead;
+      if (pos < targetEnd && tailBytes >= yieldAt) {
+        await setImmediate();
+        yieldAt += WARM_STREAM_CHUNK_BYTES;
+      }
+    }
+
+    const totalBytes = prior.bytes + tailBytes;
+    const post = withStat ? await safePathStat(path) : null;
+    const stable = withStat
+      ? pre !== null && post !== null && bigIntStatsMatch(pre, post) && BigInt(totalBytes) === pre.size
+      : true;
+    const consumedStat = withStat && stable && pre !== null
+      ? formatReceiptLogStat(pre)
+      : MISSING_RECEIPT_LOG_STAT;
+    const rememberPrefix = withStat ? stable : true;
+
+    const suffix = tailBytes === 0 ? Buffer.alloc(0) : Buffer.concat(tailChunks, tailBytes);
+    const completeSuffixBytes = suffix.lastIndexOf(10) + 1;
+    const completeBytes = prior.bytes + completeSuffixBytes;
+    const otherBytes = retainedBytes - prior.bytes;
+    const peerShare = Math.floor(maxRetainedBytes / 2);
+    const availableForPeer = maxRetainedBytes - otherBytes;
+    const minPeerHeadroom = Math.floor(maxRetainedBytes / 4);
+    const limit = otherBytes + completeBytes <= maxRetainedBytes
+      ? completeBytes
+      : availableForPeer >= minPeerHeadroom && availableForPeer >= prior.bytes
+        ? Math.min(completeBytes, availableForPeer)
+        : Math.max(peerShare, prior.bytes);
+    if (limit < prior.bytes) return WARM_FALLBACK;
+    const retainedEnd = limit >= completeBytes
+      ? completeBytes
+      : prior.bytes + suffix.subarray(0, limit - prior.bytes).lastIndexOf(10) + 1;
+    const retained = retainedEnd === prior.bytes
+      ? prior
+      : Object.freeze({
+          ...await parseThrough(suffix, retainedEnd, prior, schemaVersion, recoveryKeys, prior.bytes),
+          digest: hash.update(suffix.subarray(0, retainedEnd - prior.bytes)).digest("hex"),
+        });
+    if (rememberPrefix) remember(key, retained, maxRetainedBytes, maxRetainedLogs);
+    const prefix = retainedEnd === completeBytes
+      ? retained
+      : await parseThrough(suffix, completeBytes, retained, schemaVersion, recoveryKeys, prior.bytes);
+    const snapshot = finalizeSnapshotWithTail(
+      prefix,
+      suffix.subarray(completeSuffixBytes),
+      schemaVersion,
+    );
+    return { snapshot, stat: consumedStat, stable };
+  } finally {
+    await handle.close();
+  }
+}
+
 export async function readReceiptLogSnapshotWithStat(
   path: string,
   schemaVersion?: string,
   recoveryKeys: readonly string[] = [],
   options?: ReadReceiptLogSnapshotOptions,
 ): Promise<ReceiptLogSnapshotWithStat> {
-  const maxRetainedBytes = resolveMaxRetainedBytes(options);
+  const { maxRetainedBytes, maxRetainedLogs, warmStreamThresholdBytes } = resolveOptions(options);
   const key = JSON.stringify([resolve(path), schemaVersion ?? null, recoveryKeys]);
   const pre = await safePathStat(path);
+  const warm = await tryWarmStreamRead(
+    path,
+    key,
+    schemaVersion,
+    recoveryKeys,
+    maxRetainedBytes,
+    maxRetainedLogs,
+    warmStreamThresholdBytes,
+    true,
+    pre,
+  );
+  if (warm !== WARM_FALLBACK) return warm;
   let bytes: Buffer;
   try {
     bytes = await readFile(path);
@@ -366,6 +550,7 @@ export async function readReceiptLogSnapshotWithStat(
     recoveryKeys,
     stable,
     maxRetainedBytes,
+    maxRetainedLogs,
   );
   return { snapshot, stat: consumedStat, stable };
 }
@@ -377,16 +562,17 @@ async function decodeReceiptLogBytes(
   recoveryKeys: readonly string[],
   stable: boolean,
   maxRetainedBytes: number = DEFAULT_MAX_RETAINED_BYTES,
+  maxRetainedLogs: number = DEFAULT_MAX_RETAINED_LOGS,
 ): Promise<ReceiptLogSnapshot> {
   // Each caller owns a fresh read. Only coalesce large, byte-identical reads
   // with the same decode contract while the original parse is still running.
   if (!stable || bytes.length < 1024 * 1024 || bytes.length > maxRetainedBytes) {
-    return parseSnapshot(bytes, key, schemaVersion, recoveryKeys, stable, maxRetainedBytes);
+    return parseSnapshot(bytes, key, schemaVersion, recoveryKeys, stable, maxRetainedBytes, maxRetainedLogs);
   }
   const active = decoding.get(key);
   if (active && bytes.equals(active.bytes)) return active.result;
-  const result = parseSnapshot(bytes, key, schemaVersion, recoveryKeys, true, maxRetainedBytes);
-  if (active || decoding.size >= MAX_RETAINED_LOGS) return result;
+  const result = parseSnapshot(bytes, key, schemaVersion, recoveryKeys, true, maxRetainedBytes, maxRetainedLogs);
+  if (active || decoding.size >= maxRetainedLogs) return result;
   decoding.set(key, { bytes, result });
   try {
     return await result;
@@ -401,8 +587,20 @@ export async function readReceiptLogSnapshot(
   recoveryKeys: readonly string[] = [],
   options?: ReadReceiptLogSnapshotOptions,
 ): Promise<ReceiptLogSnapshot | null> {
-  const maxRetainedBytes = resolveMaxRetainedBytes(options);
+  const { maxRetainedBytes, maxRetainedLogs, warmStreamThresholdBytes } = resolveOptions(options);
   const key = JSON.stringify([resolve(path), schemaVersion ?? null, recoveryKeys]);
+  const warm = await tryWarmStreamRead(
+    path,
+    key,
+    schemaVersion,
+    recoveryKeys,
+    maxRetainedBytes,
+    maxRetainedLogs,
+    warmStreamThresholdBytes,
+    false,
+    null,
+  );
+  if (warm !== WARM_FALLBACK) return warm.snapshot;
   let bytes: Buffer;
   try {
     bytes = await readFile(path);
@@ -411,7 +609,7 @@ export async function readReceiptLogSnapshot(
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
     throw error;
   }
-  return decodeReceiptLogBytes(bytes, key, schemaVersion, recoveryKeys, true, maxRetainedBytes);
+  return decodeReceiptLogBytes(bytes, key, schemaVersion, recoveryKeys, true, maxRetainedBytes, maxRetainedLogs);
 }
 
 async function parseSnapshot(
@@ -421,6 +619,7 @@ async function parseSnapshot(
   recoveryKeys: readonly string[],
   rememberPrefix = true,
   maxRetainedBytes: number = DEFAULT_MAX_RETAINED_BYTES,
+  maxRetainedLogs: number = DEFAULT_MAX_RETAINED_LOGS,
 ): Promise<ReceiptLogSnapshot> {
   const completeBytes = bytes.lastIndexOf(10) + 1;
   const prior = prefixes.get(key);
@@ -457,10 +656,18 @@ async function parseSnapshot(
     ...await parseThrough(bytes, retainedEnd, reusable, schemaVersion, recoveryKeys),
     digest: retainedDigest ?? digest(bytes.subarray(0, retainedEnd)),
   });
-  if (rememberPrefix) remember(key, retained, maxRetainedBytes);
+  if (rememberPrefix) remember(key, retained, maxRetainedBytes, maxRetainedLogs);
   const prefix = retainedEnd === completeBytes ? retained
     : await parseThrough(bytes, completeBytes, retained, schemaVersion, recoveryKeys);
-  const tail = strictUtf8(bytes.subarray(completeBytes));
+  return finalizeSnapshotWithTail(prefix, bytes.subarray(completeBytes), schemaVersion);
+}
+
+function finalizeSnapshotWithTail(
+  prefix: ParsedPrefix,
+  tailBytes: Uint8Array,
+  schemaVersion: string | undefined,
+): ReceiptLogSnapshot {
+  const tail = strictUtf8(tailBytes);
   if (tail === null) {
     return Object.freeze({
       records: prefix.records,

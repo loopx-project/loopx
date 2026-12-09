@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import Markdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { formatDateTime, t } from '../i18n';
+import { downloadBlob } from '../images';
 import { ActionError } from '../loopx/actions';
 import { goalOverviewHash } from '../loopx/goal-navigation';
 import {
@@ -9,8 +10,10 @@ import {
   fetchReportPreviewLink,
   fetchReportReviews,
   readReportReview,
+  reportMarkdownDownload,
   reportRejectMutationKind,
   selectReportActorAgent,
+  sendStewardReportFeedback,
   type ReportReviewDetail,
   type ReportReviewPage,
   type ReportReviewRow,
@@ -59,8 +62,10 @@ export function GoalReports({
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [downloadError, setDownloadError] = useState(false);
 
   const [feedbackByKey, setFeedbackByKey] = useState<Record<string, string>>({});
+  const [sentFeedback, setSentFeedback] = useState<{ key: string; text: string } | null>(null);
   const [actionBusy, setActionBusy] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
 
@@ -75,6 +80,7 @@ export function GoalReports({
     const stillCurrent = isCurrent ?? (() => tokenGen === generation.current);
     setBusy(true);
     setError(null);
+    setDownloadError(false);
     setActionError(null);
     setPreviewUrl(null);
     setPreviewFallbackNotice(false);
@@ -151,6 +157,7 @@ export function GoalReports({
     autoOpenedId.current = null;
     setPage(null);
     setDetail(null);
+    setDownloadError(false);
     setActionError(null);
     let active = true;
     void (async () => {
@@ -181,6 +188,7 @@ export function GoalReports({
   }, [goalId]);
 
   const closeReader = () => {
+    setDownloadError(false);
     autoOpenedId.current = null;
     setDetail(null);
     setPreviewUrl(null);
@@ -202,6 +210,23 @@ export function GoalReports({
       setTimeout(() => setCopiedId(cur => (cur === todoId ? null : cur)), 2000);
     } catch {
       setCopiedId(todoId);
+    }
+  };
+
+  const canReview = Boolean(detail && !readOnly && detail.row.status !== 'done');
+  const canSendFeedback = Boolean(token && detail?.stewardFeedback && !detail.row.supersededBy);
+
+  const submitStewardFeedback = async () => {
+    if (!detail || !canSendFeedback || !activeDraftKey || !feedback.trim() || actionBusy) return;
+    setActionBusy(true);
+    setActionError(null);
+    try {
+      await sendStewardReportFeedback(token, detail, feedback);
+      setSentFeedback({key: activeDraftKey, text: feedback.trim()});
+    } catch (cause) {
+      setActionError(cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      setActionBusy(false);
     }
   };
 
@@ -283,6 +308,17 @@ export function GoalReports({
               {t('loopx.reports.back')}
             </button>
             <div className="goal-report-toolbar-actions">
+              {detail.goalId === goalId && detail.markdownArtifact ? (
+                <button type="button" className="goal-task-btn" disabled={busy || actionBusy} onClick={() => {
+                  setDownloadError(false);
+                  try {
+                    const file = reportMarkdownDownload(detail);
+                    if (file) downloadBlob(new Blob([file.text], { type: 'text/markdown;charset=utf-8' }), file.name);
+                  } catch {
+                    setDownloadError(true);
+                  }
+                }}>{t('loopx.reports.downloadMarkdown')}</button>
+              ) : null}
               {detail.htmlArtifact && previewUrl ? (
                 <>
                   <button
@@ -320,6 +356,7 @@ export function GoalReports({
           </div>
 
           <div className="goal-report-header">
+            {downloadError ? <p className="goal-failure" role="alert">{t('loopx.reports.downloadFailed')}</p> : null}
             <h3>{detail.row.title}</h3>
             <div className="goal-report-badges">
               <span
@@ -368,11 +405,15 @@ export function GoalReports({
             <p className="goal-empty">{t('loopx.reports.noArtifact')}</p>
           )}
 
-          {readOnly ? (
-            <p className="goal-acceptance-note" role="status">{t('loopx.reports.readOnlyNotice')}</p>
-          ) : detail.row.status === 'done' ? (
+          {detail.row.status === 'done' ? (
             <p className="goal-acceptance-note" role="status">{t('loopx.reports.acceptedNotice')}</p>
-          ) : (
+          ) : readOnly && !canSendFeedback ? (
+            <p className="goal-acceptance-note" role="status">{t('loopx.reports.readOnlyNotice')}</p>
+          ) : null}
+          {!detail.feedbackRouteAvailable ? (
+            <p className="goal-acceptance-note" role="status">{t('loopx.reports.feedbackRouteUnavailable')}</p>
+          ) : null}
+          {canReview || canSendFeedback ? (
             <div className="goal-report-decisions" data-report-actions="true">
               <label className="goal-task-field">
                 <span>{t('loopx.reports.feedbackLabel')}</span>
@@ -391,27 +432,34 @@ export function GoalReports({
               </label>
 
               {actionError ? <p className="goal-failure" role="alert">{actionError}</p> : null}
+              {sentFeedback?.key === activeDraftKey && sentFeedback.text === feedback.trim()
+                ? <p className="goal-acceptance-note" role="status">{t('loopx.reports.feedbackAccepted')}</p> : null}
 
               <div className="goal-task-action-row">
-                <button
-                  type="button"
-                  className="goal-task-btn is-primary"
-                  disabled={actionBusy}
-                  onClick={() => void submitDecision('accept')}
-                >
-                  {actionBusy ? t('loopx.reports.applying') : t('loopx.reports.action.accept')}
-                </button>
-                <button
-                  type="button"
-                  className="goal-task-btn"
-                  disabled={actionBusy}
-                  onClick={() => void submitDecision('reject')}
-                >
-                  {actionBusy ? t('loopx.reports.applying') : t('loopx.reports.action.reject')}
-                </button>
+                {canReview ? <>
+                  <button
+                    type="button"
+                    className="goal-task-btn is-primary"
+                    disabled={actionBusy}
+                    onClick={() => void submitDecision('accept')}
+                  >
+                    {actionBusy ? t('loopx.reports.applying') : t('loopx.reports.action.accept')}
+                  </button>
+                  <button
+                    type="button"
+                    className="goal-task-btn"
+                    disabled={actionBusy}
+                    onClick={() => void submitDecision('reject')}
+                  >
+                    {actionBusy ? t('loopx.reports.applying') : t('loopx.reports.action.reject')}
+                  </button>
+                </> : null}
+                {canSendFeedback ? <button type="button" className="goal-task-btn"
+                  disabled={actionBusy || !feedback.trim() || (sentFeedback?.key === activeDraftKey && sentFeedback.text === feedback.trim())}
+                  onClick={() => void submitStewardFeedback()}>{t('loopx.reports.sendStewardFeedback')}</button> : null}
               </div>
             </div>
-          )}
+          ) : null}
         </div>
       ) : page?.available ? (
         <>

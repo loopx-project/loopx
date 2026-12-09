@@ -135,6 +135,8 @@ const errors = {
   chat_work_pending: "管家正在处理已有请求，完成后会自动切换服务并连接工作区。无需强退或重复发送。",
   chat_state_unverified: "暂时无法核验管家服务的任务状态。连接会自动重试；请保留诊断信息。",
   chat_service_unverified: "管家服务切换尚未确认。连接会自动重试；可保留诊断信息，或通过原安装方式更新 LoopX。",
+  workbench_not_installed: "当前所选运行时未安装 LoopX Workbench，App 自带组件也未能自动准备。请检查本机 Node.js 与 npm 后点击重试，或按 apps/workbench/docs/install-agent.md 安装 Workbench。",
+  workbench_build_required: "LoopX Workbench 构建产物缺失、构建失败或版本过旧。请检查本机 Node.js 与 npm 后点击重试，或在对应 Workbench 目录运行 npm ci && npm run build。",
   desktop_status_unavailable: "无法读取 App 诊断状态。请重启 App；若仍失败，请重新安装完整 App。",
   runtime_setup_required: "App 与本机运行时不匹配，或找不到安装身份。请修复当前版本，成功后重启。",
   runtime_bundle_missing: "App 缺少配套运行时文件。请重新下载完整 App。",

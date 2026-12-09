@@ -3,6 +3,8 @@ import { createPortal } from 'react-dom';
 
 const EMPTY_SET: Set<string> = new Set();
 import type { ExternalSession, HostInfo, SearchHit, Section, Thread } from '../api';
+import type { LoopxGoal } from '../loopx/status';
+import { countSidebarNeedsYou } from '../loopx/goals-page';
 import type { AgentMarkInfo } from '../thread-cache';
 import { clockLabel, deliveredPreview } from '../timeline';
 import { useInTitlebar, useLongPress, useStoredFlag, useStoredSet } from '../hooks';
@@ -76,6 +78,18 @@ interface Props {
   onThreadMenu: (thread: Thread, x: number, y: number) => void;
   onSectionMenu: (section: Section, x: number, y: number) => void;
   onNewSection: () => void;
+  coreDirectory?: {
+    active?: boolean;
+    selectedGoalId?: string | null;
+    goals: readonly (Pick<LoopxGoal, 'goalId' | 'title' | 'activationState' | 'registeredAgents'> & { status?: string | null })[];
+    needsCount?: number;
+    pending: boolean;
+    failure: string | null;
+    retry: () => void;
+    openPage?: () => void;
+    leave?: () => void;
+    open: (goalId: string) => void;
+  };
   onOpenSteward?: () => void;
   /** Leaves Steward back to the thread list when the user switches to Chat or loop while Steward is active. */
   onLeaveSteward?: () => void;
@@ -182,6 +196,7 @@ export function Sidebar({
   onThreadMenu,
   onSectionMenu,
   onNewSection,
+  coreDirectory,
   onOpenSteward,
   onLeaveSteward,
   stewardActive = false,
@@ -274,6 +289,9 @@ export function Sidebar({
   const selectTab = (next: SidebarTabKind) => {
     chooseKindFilter(next);
     if (stewardActive) onLeaveSteward?.();
+    else if (next === 'ordinary' && (coreDirectory?.active || coreDirectory?.selectedGoalId)) {
+      coreDirectory.leave?.();
+    }
   };
   const scrollRef = useRef<HTMLDivElement>(null);
   const pendingRevealRef = useRef<string | null>(null);
@@ -314,6 +332,10 @@ export function Sidebar({
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [draftNav?.seq, draftNav?.kind]);
+  useEffect(() => {
+    if (coreDirectory?.active || coreDirectory?.selectedGoalId) chooseKindFilter('main');
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [coreDirectory?.active, coreDirectory?.selectedGoalId]);
   useEffect(() => {
     if (mainDraftActive && !prevMainDraftRef.current) {
       chooseKindFilter('main');
@@ -857,7 +879,20 @@ export function Sidebar({
       </section>
     );
 
-  const empty = (
+  const directory = !merged && !down && !stewardActive
+    && activeKindFilter !== 'ordinary' ? coreDirectory : undefined;
+  const showGoalsEntry = Boolean(directory && !query && effectiveKind === 'main');
+  const goalsEntryTotal = directory?.goals.length ?? 0;
+  const goalsEntryNeeds = directory
+    ? (directory.needsCount ?? countSidebarNeedsYou(directory.goals, needsYouGoals))
+    : 0;
+  const goalsEntryActive = Boolean(directory?.active || directory?.selectedGoalId);
+  const searchedCoreGoals = query && directory
+    ? directory.goals.filter(goal =>
+      [goal.title, goal.goalId, ...(goal.registeredAgents ?? [])].some(value => value.toLowerCase().includes(query.toLowerCase())))
+    : [];
+  const hasCoreGoals = Boolean(directory && directory.goals.length > 0);
+  const empty = searchedCoreGoals.length || (showGoalsEntry && (hasCoreGoals || directory?.failure || directory?.pending)) ? null : (
     <p className="group-empty top" role={loading ? 'status' : undefined}>
       {loading
         ? t('sidebar.loading')
@@ -1205,6 +1240,50 @@ export function Sidebar({
                 </button>
               )}
             </div>
+            {showGoalsEntry && directory && (
+              <div className="loop-goals-nav-wrap">
+                <button
+                  type="button"
+                  className={`loop-goals-nav${goalsEntryActive ? ' active' : ''}`}
+                  data-testid="sidebar-goals-entry"
+                  aria-current={goalsEntryActive ? 'page' : undefined}
+                  aria-label={
+                    directory.pending && goalsEntryTotal === 0
+                      ? t('loopx.goalsPage.entryAriaLoading')
+                      : directory.failure && goalsEntryTotal === 0
+                        ? t('loopx.goalsPage.entryAriaFailed')
+                        : t('loopx.goalsPage.entryAria', goalsEntryTotal, goalsEntryNeeds)
+                  }
+                  onClick={() => (directory.openPage ? directory.openPage() : directory.goals[0] && directory.open(directory.goals[0].goalId))}
+                >
+                  <span className="loop-goals-nav-ico" aria-hidden="true">
+                    <LooMark size={14} />
+                  </span>
+                  <span className="loop-goals-nav-label">{t('loopx.goalsPage.title')}</span>
+                  <span className="loop-goals-nav-trail">
+                    {goalsEntryNeeds > 0 && (
+                      <span
+                        className="loop-goals-nav-needs"
+                        title={t('loopx.goalsPage.needsYouBadge', goalsEntryNeeds)}
+                      >
+                        <span className="loop-goals-nav-dot" aria-hidden="true" />
+                        <span>{goalsEntryNeeds}</span>
+                      </span>
+                    )}
+                    {directory.pending && goalsEntryTotal === 0 ? (
+                      <span className="loop-goals-nav-count" aria-hidden="true">…</span>
+                    ) : directory.failure && goalsEntryTotal === 0 ? (
+                      <span className="loop-goals-nav-err" title={directory.failure} aria-hidden="true">!</span>
+                    ) : (
+                      <span className="loop-goals-nav-count">{goalsEntryTotal}</span>
+                    )}
+                    <span className="loop-goals-nav-chevron" aria-hidden="true">
+                      <IconChevron size={12} />
+                    </span>
+                  </span>
+                </button>
+              </div>
+            )}
             {showWsChips && (
               <div className="sidebar-ws-block" data-no-list-swipe="true" role="group" aria-label={t('sidebar.workspaces')}>
                 <div className="sidebar-ws-strip" data-testid="sidebar-ws-strip">
@@ -1337,6 +1416,39 @@ export function Sidebar({
               </div>
             )}
           </div>
+        )}
+        {searchedCoreGoals.length > 0 && directory && (
+          <nav aria-label={t('loopx.goalsPage.title')} className="thread-groups">
+            <div className="group-label">{t('loopx.goalsPage.title')}</div>
+            {searchedCoreGoals.map(goal => (
+              <div
+                key={goal.goalId}
+                className={`thread-row${directory.selectedGoalId === goal.goalId ? ' active' : ''}`}
+              >
+                <button
+                  type="button"
+                  className="thread-item sidebar-core-goal-row"
+                  data-core-goal={goal.goalId}
+                  aria-current={directory.selectedGoalId === goal.goalId ? 'page' : undefined}
+                  title={goal.title || goal.goalId}
+                  onClick={() => directory.open(goal.goalId)}
+                >
+                  <span className="thread-text">
+                    <span className="thread-head">
+                      <span className="thread-row-loop is-idle" aria-hidden="true"><LooMark size={10} /></span>
+                      <span className="thread-title">{goal.title || goal.goalId}</span>
+                    </span>
+                  </span>
+                </button>
+              </div>
+            ))}
+          </nav>
+        )}
+        {showGoalsEntry && directory?.failure && goalsEntryTotal === 0 && (
+          <p className="group-empty external-error" role="alert">
+            {directory.failure}{' '}
+            <button type="button" className="ghost" onClick={directory.retry}>{t('common.retry')}</button>
+          </p>
         )}
         {!down && groups}
         {/* Reading the machine's sessions, or importing one, went wrong: said here, where the rows

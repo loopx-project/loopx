@@ -59,7 +59,12 @@ def register_turn_commands(
     add_subcommand_format(inspect_journal)
     inspect_journal.add_argument("--goal-id")
     inspect_journal.add_argument("--agent-id")
-    inspect_journal.add_argument("--turn-key")
+    journal_address = inspect_journal.add_mutually_exclusive_group()
+    journal_address.add_argument("--turn-key")
+    journal_address.add_argument(
+        "--turn-instance-id",
+        help="Read the original Turn by its exact request identity, even if its reply was lost.",
+    )
     inspect_journal.add_argument(
         "--match-codex-controller-session",
         help="Read the exact Turn, or discover it from its original Controller session.",
@@ -234,12 +239,21 @@ def register_turn_commands(
             "prefix at dispatch and explicit resume, with an independent validation command."
         ),
     )
-    run_once.add_argument(
+    validation_source = run_once.add_mutually_exclusive_group()
+    validation_source.add_argument(
         "--validation-command-json",
         help=(
             "Trusted JSON argv array for independent task/postcondition validation. "
             "The normalized host result is provided on stdin; shell parsing is never used."
         ),
+    )
+    validation_source.add_argument(
+        "--validation-from-task", action="store_true",
+        help="Use the selected Todo's existing independent executable for a scoped Codex role Turn.",
+    )
+    run_once.add_argument(
+        "--expect-role-launch-fingerprint",
+        help="When executing a fresh reviewed role launch, require the same exact preview.",
     )
     run_once.add_argument(
         "--validation-command-scope",
@@ -274,9 +288,14 @@ def register_turn_commands(
     )
     run_once.add_argument(
         "--oar-sandbox",
-        choices=["read-only", "workspace-write"],
+        choices=["read-only", "workspace-write", "danger-full-access"],
         default="workspace-write",
-        help="Permission posture enforced by LoopX session policy for --host oar (default: workspace-write).",
+        help=(
+            "Permission posture enforced by LoopX session policy for --host oar "
+            "(default: workspace-write). danger-full-access explicitly authorizes "
+            "unrestricted_explicit for runtimes without verified native sandbox "
+            "enforcement; callers must provide their own isolation."
+        ),
     )
     run_once.add_argument("--codex-model")
     run_once.add_argument(

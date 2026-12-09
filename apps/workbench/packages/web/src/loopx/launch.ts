@@ -1,5 +1,6 @@
 /** The daemon's LoopX Goal routes (`/api/loopx/...`): who can hold a Goal, launching one, and its bar. */
 import { localeTag, t } from '../i18n';
+import { loopxApiPath } from './host-url';
 
 export type GoalPermission = 'read_only' | 'workspace_auto';
 
@@ -86,7 +87,7 @@ export class LoopxError extends Error {
 }
 
 async function call<T>(token: string | undefined, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
-  const res = await fetch(path, {
+  const res = await fetch(loopxApiPath(path), {
     method: body === undefined ? 'GET' : 'POST', signal,
     headers: { Authorization: `Bearer ${token ?? ''}`, 'Accept-Language': localeTag(), ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
@@ -125,6 +126,30 @@ export const applyGoal = (token: string | undefined, input: ApplyInput) =>
 
 export const fetchGoalBar = (token: string | undefined, threadId: string, refresh = false, signal?: AbortSignal) =>
   call<GoalBarRead>(token, `/api/loopx/goal/${encodeURIComponent(threadId)}${refresh ? '?refresh=1' : ''}`, undefined, signal);
+
+export interface ControllerProfilePreview {
+  iterationContext: 'fresh';
+  operatorInput: boolean;
+  workSelected: boolean;
+  launchId?: string;
+  workerWorkspace?: string;
+}
+
+export const previewControllerProfile = (token: string | undefined, threadId: string,
+  input: { workspace: string; todoId: string; deadline: number; contextStrategy?: 'off' }, signal?: AbortSignal) =>
+  call<ControllerProfilePreview>(token, `/api/loopx/controller-profile/${encodeURIComponent(threadId)}`, input, signal);
+
+export interface ControllerLaunch {
+  launchId: string;
+  status: 'reviewed' | 'pending' | 'in_progress' | 'committed' | 'stopped' | 'failed' | 'review_changed' | 'unconfirmed';
+  turnKey?: string;
+}
+
+const controllerLaunchPath = (threadId: string) => `/api/loopx/controller-launch/${encodeURIComponent(threadId)}`;
+export const startControllerLaunch = (token: string | undefined, threadId: string, launchId: string, signal?: AbortSignal) =>
+  call<ControllerLaunch>(token, controllerLaunchPath(threadId), { launchId }, signal);
+export const fetchControllerLaunch = (token: string | undefined, threadId: string, launchId: string, signal?: AbortSignal) =>
+  call<ControllerLaunch>(token, `${controllerLaunchPath(threadId)}?${new URLSearchParams({ launchId })}`, undefined, signal);
 
 interface ControllerInput {
   operationId: string;

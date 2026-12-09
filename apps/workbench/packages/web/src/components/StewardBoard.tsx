@@ -9,7 +9,7 @@ import type {
 } from '../api';
 import { ApiError } from '../api';
 import { t } from '../i18n';
-import type { GoalRequest } from '../loopx/goal-navigation';
+import type { GoalRequest, GoalSection } from '../loopx/goal-navigation';
 import type { LarkBridgeSnapshot } from '../loopx/lark-bridge';
 import type { LoopxAttention, LoopxGoal, LoopxStatusFailure } from '../loopx/status';
 import {
@@ -55,6 +55,8 @@ export interface StewardBoardProps {
   ledger?: StewardLedgerSnapshot | null;
   bridgeSnap?: LarkBridgeSnapshot | null;
   stewardMonitorGoal?: LoopxGoal | null;
+  activeGoalDetailId?: string | null;
+  onOpenGoalDetail?: (goal: LoopxGoal, opts?: { section?: GoalSection | null; reportId?: string | null }) => void;
   onOpenLarkBridge?: () => void;
   workerReview?: { api: Api; matters: Todo[]; retry?: () => void };
   onClose: () => void;
@@ -102,6 +104,8 @@ export function StewardBoard({
   ledger,
   bridgeSnap,
   stewardMonitorGoal,
+  activeGoalDetailId,
+  onOpenGoalDetail,
   onOpenLarkBridge,
   workerReview,
   onClose,
@@ -751,6 +755,8 @@ export function StewardBoard({
       ledger={ledger}
       bridgeSnap={bridgeSnap}
       stewardMonitorGoal={stewardMonitorGoal}
+      activeGoalDetailId={activeGoalDetailId}
+      onOpenGoalDetail={onOpenGoalDetail}
       onPeekSession={onPeekSession}
       onOpenLarkBridge={onOpenLarkBridge}
     />

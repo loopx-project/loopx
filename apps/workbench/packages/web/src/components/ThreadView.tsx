@@ -5,6 +5,7 @@ import { captureReadingAnchor, restoreReadingAnchor, type ReadingAnchor } from '
 import { MessageActionButton, MessageMore, PointMessageMenu, SelectMessage, useMessageGestures, type MessageAction } from './MessageActions';
 import { SentNotes } from './NoteMarks';
 import { channelRows, hydrateHistoryFiles } from '../timeline';
+import { normalizeUserQuestions } from '../user-questions';
 import { ApiError, type AgentInfo, type Api, type ModelOption, type StewardSupervisionEventRecord } from '../api';
 import type { DispatchPresetSettings } from '../../../daemon/src/dispatch-presets';
 import { hydrateWork, HistoryClient, type HistoryDetail, type HistoryWork, type ResourceKind, type WorkFiles } from '../history';
@@ -83,6 +84,7 @@ import { extractWorkImagePaths } from '../work-images';
 import { PlanCopyButton, PlanDownloadButton } from './plan-tools';
 import { IconBell, ActivityIcon, IconArrowRight, IconCheck, IconChevron, IconClipboard, IconClose, IconCompact, IconCopy, IconEdit, IconExternal, IconFile, IconFork, IconHand, IconHandover, IconPaperclip, IconQuote, IconRead, IconSparkle, IconTray, IconWorktree } from './icons';
 import { t } from '../i18n';
+import { ChatMessagePreview, TurnResultMessage } from './ChatMessagePreview';
 
 // The daemon's confirmation marker is replaced by the localized notice label.
 const PERSONAL_CONFIRMATION_TEXT = '待你确认';
@@ -427,7 +429,7 @@ export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olde
                   {item.fromTerminal && <span className="term-chip" title={t('view.fromTerminal')}>{t('term.title')}</span>}
                   {item.scheduled && <span className="term-chip" title={t('view.fromSchedule')}>{t('view.scheduled')}</span>}
                   {item.workMode === 'plan' && <span className="term-chip">{t('view.plan')}</span>}
-                  <MessageText text={body} paths={pathSource} />
+                  <UserMessageText text={body} paths={pathSource} />
                 </div>
               )}
               {!body && (item.fromTerminal || item.scheduled) && (
@@ -437,6 +439,9 @@ export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olde
                 </div>
               )}
               <div className="user-message-actions">
+              {item.at && Number.isFinite(Date.parse(item.at)) && (
+                <time className="message-time" dateTime={item.at} title={new Date(item.at).toLocaleString()}>{clockLabel(item.at)}</time>
+              )}
               {onEdit && (body || item.images.length > 0 || draft.references.length > 0 || draft.notes.length > 0) && !item.optimistic && !item.voice && !item.fromTerminal && !item.scheduled && !item.coordination && (
                 <EditMessage
                   text={item.text}
@@ -1297,18 +1302,24 @@ const AssistantMessage = memo(function AssistantMessage({ text, done, roots, loa
   const images = useMemo(() => ({ roots, load: loadFile, onOpenGallery }), [roots, loadFile, onOpenGallery]);
   return (
     <div className="row assistant" data-message-key={messageKey}>
-      <div className="markdown">
-        <FileImages.Provider value={images}>
-          <Markdown remarkPlugins={plugins} rehypePlugins={MARKDOWN_REHYPE_PLUGINS} components={MARKDOWN_COMPONENTS} urlTransform={keepUrl}>
-            {text}
-          </Markdown>
-        </FileImages.Provider>
-      </div>
+      <TurnResultMessage text={done ? text : ''}>
+        <div className="markdown">
+          <FileImages.Provider value={images}>
+            <Markdown remarkPlugins={plugins} rehypePlugins={MARKDOWN_REHYPE_PLUGINS} components={MARKDOWN_COMPONENTS} urlTransform={keepUrl}>
+              {text}
+            </Markdown>
+          </FileImages.Provider>
+        </div>
+      </TurnResultMessage>
     </div>
   );
 });
 
 /** A person's own words as typed, with the addresses in them, and the paths that are there, as links. */
+function UserMessageText({ text, paths }: { text: string; paths: PathSource | null | undefined }) {
+  return <ChatMessagePreview text={text}><MessageText text={text} paths={paths} /></ChatMessagePreview>;
+}
+
 const MessageText = memo(function MessageText({ text, paths }: { text: string; paths: PathSource | null | undefined }) {
   const refs = useMemo(() => [...addressRefs(text), ...findPathRefs(text)].sort((a, b) => a.start - b.start || b.end - a.end), [text]);
   const { linkable } = usePathLinks(paths?.scope, useMemo(() => uniquePaths(refs), [refs]), paths?.ask);
@@ -1510,8 +1521,9 @@ function questionTrace(item: Extract<Item, { kind: 'input' }>): Trace {
     const asked = item.questions[0]?.question ?? item.title ?? '';
     return { icon: 'hand', text: 'ended' in answer ? t('trace.ended', asked) : t('trace.skipped', asked) };
   }
-  const parts = item.questions.map((q) => {
-    const said = (answer.answers[q.id] ?? []).map((value) => q.options.find((o) => o.value === value)?.label ?? value).join(' · ');
+  const parts = normalizeUserQuestions(item.questions).map((q) => {
+    const picks = (answer.answers[q.id] ?? []).map(value => q.options.find(o => o.value === value)?.label ?? value);
+    const said = [...picks, ...(q.customFieldId ? answer.answers[q.customFieldId] ?? [] : [])].join(' · ');
     return `${q.header || q.question}：${said}`;
   });
   return { icon: 'check', text: t('trace.answered', parts) };
@@ -1626,7 +1638,8 @@ function WorkLabel({ item }: { item: Extract<Item, { kind: 'work' }> }) {
     document.addEventListener('visibilitychange', tick);
     return () => { window.clearInterval(timer); document.removeEventListener('visibilitychange', tick); };
   }, [item.done, item.timed, item.startedAt]);
-  const time = item.timed ? durationLabel(item.startedAt, item.done ? item.endedAt : now) : '';
+  const hasDuration = item.timed && (!item.done || (item.endedAt && Date.parse(item.endedAt) > Date.parse(item.startedAt)));
+  const time = hasDuration ? durationLabel(item.startedAt, item.done ? item.endedAt : now) : '';
   const label = !item.done ? time ? `${t('view.working')} · ${time}` : t('view.working') : item.stopped ? stoppedLabel(time) : time ? t('view.workedFor', time) : t('view.processed');
   return <span className="work-label">{label}</span>;
 }

@@ -1,3 +1,4 @@
+import type { ReportFeedbackRoute } from "../../data/report-reviews";
 import type { WorkspaceAttention } from "./personal-workspace-model";
 import { todoRequestContent } from "../../../../../../loopx/control_plane/presentation/todo_request_content.js";
 import {reportReviewDigest} from "../../../../../../loopx/control_plane/presentation/report_review_binding.js";
@@ -21,6 +22,8 @@ export type AttentionDetails = {
   supersededBy: string | null;
   reportReview?: boolean;
   reportSessionId?: string;
+  reportFeedbackRoute?: ReportFeedbackRoute | null;
+  reportBundleSha256?: string;
 };
 
 const text = (value: unknown): string | null => typeof value === "string" && value.trim() ? value.trim() : null;

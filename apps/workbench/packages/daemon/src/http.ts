@@ -2309,6 +2309,11 @@ export function createHttpServer(deps: HttpDeps): Server {
   const server = createServer((req, res) => {
     handle(req, res).catch((err) => sendError(res, err));
   });
+  // Keep relay node HTTP connections warm across typical Workbench poll intervals.
+  if (hosts && !trusted) {
+    server.keepAliveTimeout = 60_000;
+    server.headersTimeout = Math.max(server.headersTimeout, 65_000);
+  }
   // Two kinds of upgrade: machines connecting out to this hub, and the desktop's VNC stream, here
   // or on another machine through the hub.
   if (desktop || (hosts && !trusted)) {

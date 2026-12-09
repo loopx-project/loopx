@@ -1279,7 +1279,7 @@ export class StewardSupervisionService {
   }
 
   /** Reconstruct assistant reply text and terminal error for a specific turn. */
-  private inspectTurn(threadId: string, turnId: string): {
+  private inspectTurn(threadId: string, turnId: string, startSeq?: number): {
     events: StoredEvent[];
     replyText: string;
     errorMessage: string | null;
@@ -1287,7 +1287,7 @@ export class StewardSupervisionService {
     doneStopReason: string | null;
     ended: boolean;
   } {
-    const events = this.opts.store.listTurnEvents(threadId, turnId);
+    const events = this.opts.store.listTurnEvents(threadId, turnId, startSeq);
     let replyText = '';
     let errorMessage: string | null = null;
     let errorCode: string | null = null;
@@ -1630,7 +1630,7 @@ export class StewardSupervisionService {
     }
     const admitted = this.checkAutomaticEffectAdmission(thread, 'review');
     if (!admitted || admitted.task.id !== task.id) return false;
-    const latestTurnId = this.opts.store.listTurns(thread.id).at(-1)?.turnId ?? task.lastTurnId;
+    const latestTurnId = this.opts.store.latestStartedTurn(thread.id)?.turnId ?? task.lastTurnId;
     if (this.hasActiveFreeTextQuestion(thread.id, latestTurnId)) return false;
     const taskSup = this.getTaskSup(task.id);
     if (taskSup?.last_reviewed_turn_id === latestTurnId) return false;
@@ -1678,7 +1678,7 @@ export class StewardSupervisionService {
   }
 
   hasActiveFreeTextQuestion(threadId: string, turnId: string | null): boolean {
-    const latestTurnId = this.opts.store.listTurns(threadId).at(-1)?.turnId ?? null;
+    const latestTurnId = this.opts.store.latestStartedTurn(threadId)?.turnId ?? null;
     if (turnId && latestTurnId && turnId !== latestTurnId) return false;
     return this.effectiveFreeTextQuestion(this.getState(threadId), turnId ?? latestTurnId);
   }
@@ -1708,7 +1708,7 @@ export class StewardSupervisionService {
     if (liveThread.status === 'running' || liveThread.waiting || this.hasNativePendingInteraction(liveThread.id)) {
       return { ok: false, reason: 'thread_active_or_waiting' };
     }
-    const liveLatestTurnId = this.opts.store.listTurns(liveThread.id).at(-1)?.turnId ?? liveTask.lastTurnId;
+    const liveLatestTurnId = this.opts.store.latestStartedTurn(liveThread.id)?.turnId ?? liveTask.lastTurnId;
     if (liveLatestTurnId !== expectedTurnId) return { ok: false, reason: 'turn_superseded' };
     const admitted = this.checkAutomaticEffectAdmission(liveThread, 'review');
     if (!admitted) return { ok: false, reason: 'supervision_not_authorized' };
@@ -1755,7 +1755,7 @@ export class StewardSupervisionService {
           continue;
         }
         const authorizedTask = admitted.task;
-        const latestTurnId = this.opts.store.listTurns(thread.id).at(-1)?.turnId ?? null;
+        const latestTurnId = this.opts.store.latestStartedTurn(thread.id)?.turnId ?? null;
         if (
           thread.status === 'running' ||
           thread.waiting ||
@@ -1817,12 +1817,12 @@ export class StewardSupervisionService {
           }
           continue;
         }
-        const turns = this.opts.store.listTurns(thread.id);
-        const latestTurnId = turns.at(-1)?.turnId ?? null;
-        if (!latestTurnId) continue;
+        const latestTurn = this.opts.store.latestStartedTurn(thread.id);
+        if (!latestTurn?.turnId) continue;
+        const latestTurnId = latestTurn.turnId;
 
         const state = this.getState(thread.id) ?? this.emptyState(thread.id, checkedAt);
-        const turnInfo = this.inspectTurn(thread.id, latestTurnId);
+        const turnInfo = this.inspectTurn(thread.id, latestTurnId, latestTurn.seq);
 
         // 2a. Clear stale question/alert from older turns once a newer turn has landed.
         if (state.question_turn_id && state.question_turn_id !== latestTurnId) {
@@ -2236,7 +2236,7 @@ export class StewardSupervisionService {
 
     const nowIso = new Date(this.now()).toISOString();
     const threadId = task.threadId;
-    const latestTurnId = threadId ? (this.opts.store.listTurns(threadId).at(-1)?.turnId ?? task.lastTurnId) : task.lastTurnId;
+    const latestTurnId = threadId ? (this.opts.store.latestStartedTurn(threadId)?.turnId ?? task.lastTurnId) : task.lastTurnId;
     const turnInfo = threadId && latestTurnId ? this.inspectTurn(threadId, latestTurnId) : null;
     const replyText = turnInfo?.replyText ?? '';
     const closeout = replyText ? parseWorkerCloseout(replyText) : null;
@@ -2935,7 +2935,7 @@ export class StewardSupervisionService {
       .all() as unknown as SupervisionStateRow[];
     const out: StewardFreeTextQuestionCard[] = [];
     for (const row of rows) {
-      const latestTurnId = this.opts.store.listTurns(row.thread_id).at(-1)?.turnId ?? null;
+      const latestTurnId = this.opts.store.latestStartedTurn(row.thread_id)?.turnId ?? null;
       if (!this.effectiveFreeTextQuestion(row, latestTurnId)) continue;
       const thread = this.opts.store.getThread(row.thread_id)!;
       out.push({
