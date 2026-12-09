@@ -106,7 +106,11 @@ function lineageSelectionKey(row: JsonObject): string {
 /** Lightweight resume-lineage projection covering the exact fields consumed by
  * `evaluateTodoResumeConditionsFromSource` without text hashing or full metadata
  * normalization across retained history rows. */
-function resumeLineageItem(row: JsonObject, fallbackSection: string): JsonObject {
+function resumeLineageItem(
+  row: JsonObject,
+  fallbackSection: string,
+  textLimit: number | null = 500,
+): JsonObject {
   const normalizedStatus = stripPythonWhitespace(text(row.status)).toLowerCase();
   const status = normalizedStatus === "open" || normalizedStatus === "blocked" ||
     normalizedStatus === "done" || normalizedStatus === "deferred"
@@ -118,7 +122,7 @@ function resumeLineageItem(row: JsonObject, fallbackSection: string): JsonObject
     explicitTaskClass === "user_gate" ||
     explicitTaskClass === "user_action" ||
     explicitTaskClass === "blocker"
-  ) ? explicitTaskClass : taskClass({...row, text: compactTodoReadText(text(row.text), 500)});
+  ) ? explicitTaskClass : taskClass({...row, text: compactTodoReadText(text(row.text), textLimit)});
   const result: JsonObject = {
     todo_id: row.todo_id,
     role: row.role ?? null,
@@ -403,11 +407,12 @@ export async function projectCanonicalTodoFields(
       seenGenerations.add(generation);
     }
   }
+  const resumeTextLimit = input.retained === true ? null : 500;
   const resumeLineageBySection = new Map<string, JsonObject[]>();
   const resolveResumeLineage = (section: string): JsonObject[] => {
     let projected = resumeLineageBySection.get(section);
     if (projected === undefined) {
-      projected = all.map(row => resumeLineageItem(row, section));
+      projected = all.map(row => resumeLineageItem(row, section, resumeTextLimit));
       resumeLineageBySection.set(section, projected);
     }
     return projected;

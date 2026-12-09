@@ -1100,3 +1100,98 @@ test("resume lineage projection preserves monitor/archived parity, exact detail 
   });
   assert.equal((duplicateResult.rejection as JsonObject | undefined)?.phase, "succession");
 });
+
+for (const provider of ["file", "sqlite"] as const) {
+  test(`${provider} retained historical exact todo_id query preserves full-text monitor fallback past char 500`, async t => {
+    const root = await mkdtemp(join(tmpdir(), `loopx-retained-history-${provider}-`));
+    t.after(() => rm(root, {recursive: true, force: true}));
+    const goal = "goal-retained-monitor";
+    const state = join(root, "state.md");
+    await writeFile(state, "# Synthetic Goal\n");
+    if (provider === "sqlite") await selectLocalSqliteAuthority(root, goal, true);
+    const store = await openLocalAuthorityStore(root, goal);
+    const longPrefix = "Context details ".repeat(40);
+    assert.ok(longPrefix.length > 500);
+    const items: JsonObject[] = [
+      (() => {
+        const legacy = row("todo_hist_long_monitor", {
+          index: 1,
+          role: "agent",
+          status: "open",
+          done: false,
+          text: `${longPrefix} dependency monitor for upstream release gates`,
+          archive_state: "archive",
+          source_section: "Completed Work Archive",
+          material_change_generation: 7,
+        });
+        delete legacy.task_class;
+        return legacy;
+      })(),
+      row("todo_hist_wait_target", {
+        index: 2,
+        role: "agent",
+        status: "open",
+        done: false,
+        task_class: "advancement_task",
+        text: "Follow up after long monitor generation advances",
+        resume_when: "monitor_changed:todo_hist_long_monitor",
+        resume_monitor_generation: 6,
+        archive_state: "archive",
+        source_section: "Completed Work Archive",
+      }),
+    ].sort((a, b) => String(a.todo_id).localeCompare(String(b.todo_id)));
+    const projection = {
+      goal_id: goal,
+      handoff_mode: "soft_claim",
+      todos: items,
+      leases: [],
+      todo_read_model: coordinationTodoReadModel(items, TODO_CANONICAL_READ_RECORD_SCHEMA),
+    };
+    const committed = await store.commitAuthority({
+      expected_provider_revision: null,
+      operation_id: "seed-retained-monitor",
+      events: [],
+      next_projection: projection,
+      receipts: [],
+    });
+    assert.equal(committed.status, "applied", JSON.stringify(committed));
+    if (committed.status !== "applied") return;
+    const fence = await engageLegacyCoordinationWriterFence({
+      schema_version: "loopx_legacy_coordination_writer_fence_engage_request_v0",
+      runtime_root: root,
+      goal_id: goal,
+      state_path: state,
+      fence: {
+        schema_version: "loopx_legacy_coordination_writer_fence_v0",
+        state: "engaged",
+        goal_id: goal,
+        fence_id: "retained-monitor-fence",
+        source_version: "fixture",
+        source_projection_sha256: canonicalAuthoritySha256(projection),
+        expected_shadow_provider_revision: committed.provider_revision,
+      },
+    });
+    assert.equal(fence.status, "applied", JSON.stringify(fence));
+
+    const makeHistoricalQuery = (query: JsonObject) => ({
+      schema_version: TODO_READ_REQUEST,
+      kind: "query",
+      source: {runtime_root: root, goal_id: goal},
+      observed_at: Date.parse(now) / 1000,
+      evaluated_at: now,
+      query: {goal_id: goal, read_scope: "completed_history", state_file: state, ...query},
+    });
+
+    const listRead = await readTodo(makeHistoricalQuery({}), now);
+    const listTodos = ((listRead.payload as JsonObject).todos as JsonObject[]);
+    const listedWait = listTodos.find(item => item.todo_id === "todo_hist_wait_target")!;
+    assert.equal(listedWait.resume_ready, true);
+    assert.equal((listedWait.resume_condition as JsonObject).target_task_class, "continuous_monitor");
+
+    const detailRead = await readTodo(makeHistoricalQuery({todo_id: "todo_hist_wait_target"}), now);
+    const detailTodo = (detailRead.payload as JsonObject).todo as JsonObject;
+    assert.equal(detailTodo.todo_id, "todo_hist_wait_target");
+    assert.equal(detailTodo.resume_ready, true);
+    assert.equal((detailTodo.resume_condition as JsonObject).target_task_class, "continuous_monitor");
+  });
+}
