@@ -961,11 +961,13 @@ class ChatSessionLifecycleMixin:
         last_model = session.get("agent_model_id")
         requested_model = last_model
         if session["agent_id"] == "codex":
-            # In a Steward binding the allocation supplies the default. Old
-            # observed settings are only a fallback for unallocated Sessions.
+            # Codex resolves trusted project defaults on resume. Older private
+            # project Sessions recorded an observed model without a model choice.
+            bound_project_defaults = (session.get("project_context") or {}).get("audience") == "bound_owner"
+            steward_defaults = manager_runtime is not None and executor_model is not None
             requested_model = session.get(
                 "requested_agent_model_id",
-                None if manager_runtime is not None and executor_model is not None else last_model,
+                None if bound_project_defaults or steward_defaults else last_model,
             )
         agent_config = executor_model if quota_route else {
             **(session.get("codex_chat_configuration") or {}),
