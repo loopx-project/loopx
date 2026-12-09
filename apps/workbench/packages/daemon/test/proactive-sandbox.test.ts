@@ -4,7 +4,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { ProactiveSandbox } from '../src/proactive-sandbox.js';
+import { ProactiveSandbox, type SandboxPullRequestInput } from '../src/proactive-sandbox.js';
 
 // A machine with no git identity and no settings of its own: the hub must not lean on either.
 const scratch = realpathSync(mkdtempSync(join(tmpdir(), 'loochat-test-proactive-')));
@@ -319,4 +319,135 @@ test('revert still undoes commits merged with the legacy LooChat-Proactive trail
   const reverted = await sandbox.revert(dir, 'm-legacy');
   assert.deepEqual(reverted.commits, [legacySha]);
   assert.equal(existsSync(join(dir, 'legacy.txt')), false);
+});
+
+test('commitAll and diffText expose the exact reviewed patch without touching main', async () => {
+  const dir = repo();
+  const mainBefore = git(dir, 'rev-parse', 'main');
+  const tree = await sandbox.prepare(dir, 'm-diff');
+  writeFileSync(join(tree.root, 'fix.ts'), 'export const fixed = true;\n');
+
+  const committed = await sandbox.commitAll(dir, 'm-diff', 'Implement the selected solution');
+  assert.equal(committed.committed, true);
+  assert.ok(committed.sha);
+  assert.match(git(tree.root, 'log', '-1', '--format=%B'), /LoopX-Proactive: m-diff/);
+  assert.deepEqual(await sandbox.commitAll(dir, 'm-diff', 'No-op'), {
+    committed: false,
+    sha: committed.sha,
+  });
+
+  const diff = await sandbox.diffText(dir, 'm-diff');
+  assert.equal(diff.truncated, false);
+  assert.match(diff.patch, /diff --git a\/fix\.ts b\/fix\.ts/);
+  assert.match(diff.patch, /\+export const fixed = true;/);
+  assert.deepEqual(diff.files.map(file => file.path), ['fix.ts']);
+  assert.equal(git(dir, 'rev-parse', 'main'), mainBefore);
+  assert.equal(git(dir, 'status', '--porcelain'), '');
+});
+
+test('createPullRequest pushes only the sandbox branch and writes evidence-safe PR body', async () => {
+  const dir = repo();
+  const mainBefore = git(dir, 'rev-parse', 'main');
+  const tree = await sandbox.prepare(dir, 'm-pr');
+  writeFileSync(join(tree.root, 'fix.ts'), 'export const fixed = true;\n');
+  await sandbox.commitAll(dir, 'm-pr', 'Implement PR solution');
+  const calls: Array<{ cmd: string; args: string[] }> = [];
+  let ghBody = '';
+
+  const pr = await sandbox.createPullRequest(dir, 'm-pr', {
+    title: 'Fix the measured finding',
+    summary: 'Enable the missing verification path.',
+    metricSummary: 'Findings: 3 -> 0; freshness fresh.',
+    evidence: ['[high] verification disabled in client.ts'],
+    testReport: '$ npm test\nat verify (/home/loopx-fixture-private/project/test.ts:12:3)\n42 passed, 0 failed',
+    screenshots: [{ label: 'Before / After', path: '/private/local/artifacts/secret-run/before-after.png' }],
+    runner: async (cmd, args) => {
+      calls.push({ cmd, args });
+      if (cmd === 'git') return { stdout: '', stderr: '' };
+      ghBody = args[args.indexOf('--body') + 1];
+      return { stdout: 'https://github.com/acme/demo/pull/42\n', stderr: '' };
+    },
+  });
+
+  assert.equal(pr.url, 'https://github.com/acme/demo/pull/42');
+  assert.equal(pr.number, 42);
+  assert.equal(pr.pushed, true);
+  assert.equal(pr.localBranch, false);
+  const push = calls.find(call => call.cmd === 'git' && call.args[0] === 'push');
+  assert.deepEqual(push?.args, ['push', '-u', 'origin', 'loopx/proactive/m-pr']);
+  assert.ok(calls.some(call => call.cmd === 'gh' && call.args[0] === 'pr'));
+  assert.ok(calls.every(call => !call.args.includes('merge') && !call.args.includes('auto_merge')));
+  assert.match(ghBody, /## Metric Context/);
+  assert.match(ghBody, /## Grounded Evidence/);
+  assert.match(ghBody, /## Changed Files \(1 files/);
+  assert.match(ghBody, /## Test & Verification[\s\S]*42 passed/);
+  assert.match(ghBody, /## Visual Evidence[\s\S]*before-after\.png/);
+  assert.doesNotMatch(ghBody, /\/private\/local\/artifacts|secret-run/);
+  assert.doesNotMatch(ghBody, /\/home\/loopx-fixture-private|test\.ts:12/);
+  assert.match(ghBody, /Human review and merge required/);
+  assert.equal(git(dir, 'rev-parse', 'main'), mainBefore);
+});
+
+test('unsafe PR prose or command output blocks push and preserves the local branch', async () => {
+  const dir = repo();
+  const tree = await sandbox.prepare(dir, 'm-pr-sensitive');
+  writeFileSync(join(tree.root, 'safe.ts'), 'export const safe = true;\n');
+  await sandbox.commitAll(dir, 'm-pr-sensitive', 'Keep a local-only branch');
+  const calls: string[] = [];
+  const runner = async (cmd: string) => {
+    calls.push(cmd);
+    return { stdout: '', stderr: '' };
+  };
+  const cases: Array<{ name: string; patch: Partial<SandboxPullRequestInput> }> = [
+    { name: 'summary', patch: { summary: 'Diagnosed at /home/loopx-fixture-private/private/repo' } },
+    { name: 'evidence', patch: { evidence: ['password=fixture-not-a-real-credential'] } },
+    { name: 'test report', patch: { testReport: "$ curl -H 'Authorization: Bearer fixtureToken123456789' https://example.test\n1 passed" } },
+    { name: 'test command path', patch: { testReport: '$ node /tmp/loopx-fixture-private/test.mjs\n1 passed' } },
+  ];
+
+  for (const item of cases) {
+    const pr = await sandbox.createPullRequest(dir, 'm-pr-sensitive', {
+      title: 'Safe title',
+      summary: 'Safe summary.',
+      testReport: '1 passed',
+      runner,
+      ...item.patch,
+    });
+    assert.equal(pr.url, null, item.name);
+    assert.equal(pr.pushed, false, item.name);
+    assert.equal(pr.localBranch, true, item.name);
+    assert.match(pr.error ?? '', /remote publication blocked/, item.name);
+  }
+  assert.deepEqual(calls, []);
+});
+
+test('push and gh failures retain the verified local branch and explain the manual next step', async () => {
+  for (const failure of ['push', 'gh'] as const) {
+    const dir = repo();
+    const matter = `m-${failure}-failure`;
+    const tree = await sandbox.prepare(dir, matter);
+    writeFileSync(join(tree.root, `${failure}.ts`), 'export const kept = true;\n');
+    const committed = await sandbox.commitAll(dir, matter, 'Keep local work');
+
+    const pr = await sandbox.createPullRequest(dir, matter, {
+      title: 'Local-only verified change',
+      summary: 'The commit remains available for human review.',
+      testReport: '1 passed',
+      runner: async (cmd, args) => {
+        if ((failure === 'push' && cmd === 'git' && args[0] === 'push')
+          || (failure === 'gh' && cmd === 'gh')) {
+          throw new Error(`${failure} unavailable in offline test`);
+        }
+        return { stdout: '', stderr: '' };
+      },
+    });
+
+    assert.equal(pr.url, null);
+    assert.equal(pr.number, null);
+    assert.equal(pr.localBranch, true);
+    assert.equal(pr.pushed, failure === 'gh');
+    assert.match(pr.error ?? '', new RegExp(failure === 'push' ? '推送' : 'gh pr create'));
+    assert.equal(git(dir, 'rev-parse', `loopx/proactive/${matter}`), committed.sha);
+    assert.equal(readFileSync(join(tree.root, `${failure}.ts`), 'utf8'), 'export const kept = true;\n');
+  }
 });

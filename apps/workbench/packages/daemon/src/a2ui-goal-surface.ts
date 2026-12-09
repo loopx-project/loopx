@@ -1,0 +1,883 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+
+export const A2UI_VERSION = 'a2ui/0.9' as const;
+export const A2UI_CATALOG_ID = 'loopx-workbench-v0' as const;
+
+export type A2UIVersion = typeof A2UI_VERSION;
+export type A2UICatalogId = typeof A2UI_CATALOG_ID;
+
+export const A2UI_COMPONENT_TYPES = [
+  'Stack',
+  'Grid',
+  'Section',
+  'StatusBanner',
+  'MetricCard',
+  'TrendChart',
+  'EvidenceList',
+  'SolutionCompare',
+  'VisualBeforeAfter',
+  'DiffPreview',
+  'Checklist',
+  'DataTable',
+  'HypothesisTree',
+  'MemoryList',
+  'ActionBar',
+] as const;
+
+export type A2UIComponentType = (typeof A2UI_COMPONENT_TYPES)[number];
+
+export const GOAL_SURFACE_STAGES = ['explore', 'decide', 'review', 'watch'] as const;
+export type GoalSurfaceStage = (typeof GOAL_SURFACE_STAGES)[number];
+
+export const ALLOWED_SURFACE_ACTION_IDS = [
+  'advance_stage',
+  'run_probe',
+  'select_solution',
+  'dismiss_cycle',
+  'start_build',
+  'toggle_checklist',
+  'refresh_reflect',
+  'pause_loop',
+  'resume_loop',
+  'reset_surface',
+] as const;
+
+export type AllowedSurfaceActionId = (typeof ALLOWED_SURFACE_ACTION_IDS)[number];
+
+export type TelemetryFreshness = 'fresh' | 'stale' | 'unavailable';
+export type MetricDirection = 'higher_is_better' | 'lower_is_better';
+export type EvidenceSeverity = 'high' | 'medium' | 'low';
+export type SolutionRisk = 'low' | 'medium' | 'high';
+export type ReflectionVerdictKind = 'improved' | 'neutral' | 'regressed' | 'inconclusive';
+
+export interface A2UIAction {
+  label: string;
+  actionId: AllowedSurfaceActionId;
+  style?: 'primary' | 'positive' | 'secondary' | 'danger' | string;
+}
+
+export interface A2UIComponent {
+  id: string;
+  type: A2UIComponentType;
+  children?: string[];
+  actions?: A2UIAction[];
+  [prop: string]: unknown;
+}
+
+export interface A2UISurfaceSpec {
+  version: A2UIVersion;
+  catalogId?: A2UICatalogId;
+  surfaceId?: string;
+  rootId: string;
+  components: A2UIComponent[];
+  [prop: string]: unknown;
+}
+
+export interface GoalMetric {
+  label: string;
+  current: number | null;
+  after?: number | null;
+  unit: string;
+  target: number | null;
+  direction: MetricDirection;
+  delta?: string;
+  afterDelta?: string;
+  freshness: TelemetryFreshness;
+  history: number[];
+  watchHistory?: number[];
+  observedAt?: string;
+}
+
+export interface GoalEvidence {
+  id?: string;
+  source: string;
+  severity: EvidenceSeverity;
+  title: string;
+  detail: string;
+  observedAt?: string;
+  url?: string;
+}
+
+export interface GoalSolution {
+  id: string;
+  title: string;
+  summary: string;
+  risk: SolutionRisk;
+  scope: string;
+  recommended?: boolean;
+  tradeoffs: string[];
+  visualPreviewPath?: string;
+}
+
+export interface GoalVisual {
+  beforeTitle: string;
+  beforeTag: string;
+  beforeTone: string;
+  beforeRows: [string, string][];
+  beforeCta: string;
+  afterTitle: string;
+  afterTag: string;
+  afterTone: string;
+  afterRows: [string, string][];
+  afterCta: string;
+  beforeImageUrl?: string;
+  afterImageUrl?: string;
+}
+
+export interface GoalPrLine {
+  t: 'hunk' | 'add' | 'del' | 'ctx';
+  s: string;
+}
+
+export interface GoalPr {
+  number?: number;
+  url?: string;
+  branch: string;
+  stats: string;
+  testReport: string;
+  testStatus?: 'passed' | 'failed' | 'untested';
+  lines: GoalPrLine[];
+}
+
+export interface GoalChecklistItem {
+  id: string;
+  text: string;
+  owner: string;
+  done: boolean;
+}
+
+export interface GoalHypothesis {
+  id: string;
+  status: 'supported' | 'testing' | 'refuted';
+  title: string;
+  note: string;
+}
+
+export interface GoalTableRow {
+  cells: string[];
+  hl?: boolean;
+}
+
+export interface GoalTable {
+  headers: string[];
+  rows: GoalTableRow[];
+}
+
+export interface GoalMemory {
+  id?: string;
+  verdict: ReflectionVerdictKind;
+  text: string;
+  createdAt?: string;
+}
+
+export interface GoalLoopRef {
+  id: string;
+  template: string;
+  autonomyMode: string;
+  state: string;
+  cycleId: string | null;
+  cycleStage: string | null;
+}
+
+/** The authoritative, backend-owned model every `$bind` pointer addresses. */
+export interface GoalSurfaceDataModel {
+  goal: {
+    id: string;
+    title: string;
+    sinceDelta: string;
+    stage: GoalSurfaceStage;
+    kind: string;
+  };
+  metric: GoalMetric;
+  secondaryMetric?: GoalMetric;
+  evidence: GoalEvidence[];
+  selectedSolutionId: string | null;
+  solutions: GoalSolution[];
+  visual?: GoalVisual;
+  pr?: GoalPr;
+  checklist: GoalChecklistItem[];
+  hypotheses: GoalHypothesis[];
+  table?: GoalTable;
+  memory: GoalMemory[];
+  loop: GoalLoopRef | null;
+}
+
+export type A2UIValidationResult =
+  | { ok: true; errors: [] }
+  | { ok: false; errors: string[]; error: string };
+
+const MAX_COMPONENTS = 128;
+const MAX_DEPTH = 12;
+const MAX_NESTED_OBJECT_DEPTH = 64;
+const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const COMPONENT_TYPES = new Set<string>(A2UI_COMPONENT_TYPES);
+const ACTION_IDS = new Set<string>(ALLOWED_SURFACE_ACTION_IDS);
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === 'string' && value.trim().length > 0;
+}
+
+/** Validates the closed catalog, graph, and action allowlist without executing anything. */
+export function validateA2UISurface(spec: unknown): A2UIValidationResult {
+  const errors: string[] = [];
+  const fail = (message: string) => {
+    if (errors.length < 32) errors.push(message);
+  };
+
+  if (!isRecord(spec)) {
+    return { ok: false, errors: ['Surface JSON must be an object'], error: 'Surface JSON must be an object' };
+  }
+  if (spec.version !== A2UI_VERSION) fail(`Unsupported surface version: ${String(spec.version)}`);
+  if (spec.catalogId !== undefined && spec.catalogId !== A2UI_CATALOG_ID) {
+    fail(`Unsupported catalog: ${String(spec.catalogId)}`);
+  }
+  if (!isNonEmptyString(spec.rootId)) fail('rootId must be a non-empty string');
+  if (!Array.isArray(spec.components)) {
+    fail('components must be an array');
+    return { ok: false, errors, error: errors.join('; ') };
+  }
+  if (spec.components.length > MAX_COMPONENTS) {
+    fail(`Surface has ${spec.components.length} components; the limit is ${MAX_COMPONENTS}`);
+  }
+
+  // Reject prototype-polluting keys and dangerous pointer segments anywhere in the document.
+  const stack: Array<{ value: unknown; depth: number }> = [{ value: spec, depth: 0 }];
+  while (stack.length) {
+    const current = stack.pop()!;
+    if (current.depth > MAX_NESTED_OBJECT_DEPTH) {
+      fail(`Surface JSON nesting exceeds ${MAX_NESTED_OBJECT_DEPTH} levels`);
+      continue;
+    }
+    if (Array.isArray(current.value)) {
+      for (const item of current.value) stack.push({ value: item, depth: current.depth + 1 });
+      continue;
+    }
+    if (!isRecord(current.value)) continue;
+    for (const [key, value] of Object.entries(current.value)) {
+      if (FORBIDDEN_KEYS.has(key)) fail(`Forbidden object key: ${key}`);
+      if (key === '$bind' && !isSafeJsonPointer(value)) {
+        fail(`Unsafe or invalid JSON pointer: ${String(value)}`);
+      }
+      stack.push({ value, depth: current.depth + 1 });
+    }
+  }
+
+  const ids = new Set<string>();
+  const byId = new Map<string, Record<string, unknown>>();
+  const childrenById = new Map<string, string[]>();
+
+  for (let index = 0; index < spec.components.length; index++) {
+    const component = spec.components[index];
+    if (!isRecord(component)) {
+      fail(`components[${index}] must be an object`);
+      continue;
+    }
+    if (!isNonEmptyString(component.id)) {
+      fail(`components[${index}] is missing a non-empty id`);
+      continue;
+    }
+    if (ids.has(component.id)) fail(`Duplicate component id: ${component.id}`);
+    ids.add(component.id);
+    byId.set(component.id, component);
+
+    if (!isNonEmptyString(component.type) || !COMPONENT_TYPES.has(component.type)) {
+      fail(`Component "${component.id}" uses a disallowed type: ${String(component.type)}`);
+    }
+
+    if (component.children !== undefined) {
+      if (!Array.isArray(component.children)) {
+        fail(`Component "${component.id}" children must be an array of component ids`);
+      } else {
+        const children: string[] = [];
+        const seenChildren = new Set<string>();
+        for (const child of component.children) {
+          if (typeof child !== 'string' || !child) {
+            fail(`Component "${component.id}" has an invalid child id`);
+            continue;
+          }
+          if (seenChildren.has(child)) fail(`Component "${component.id}" repeats child "${child}"`);
+          seenChildren.add(child);
+          children.push(child);
+        }
+        childrenById.set(component.id, children);
+      }
+    }
+
+    const actionContainers = [component.actions, isRecord(component.props) ? component.props.actions : undefined];
+    for (const actions of actionContainers) {
+      if (actions === undefined) continue;
+      if (!Array.isArray(actions)) {
+        fail(`ActionBar "${component.id}" actions must be an array`);
+        continue;
+      }
+      for (const [actionIndex, action] of actions.entries()) {
+        if (!isRecord(action)) {
+          fail(`ActionBar "${component.id}" actions[${actionIndex}] must be an object`);
+          continue;
+        }
+        const actionId = action.actionId;
+        if (typeof actionId !== 'string' || !ACTION_IDS.has(actionId)) {
+          fail(`ActionBar "${component.id}" has disallowed actionId: ${String(actionId)}`);
+        }
+      }
+    }
+  }
+
+  if (isNonEmptyString(spec.rootId) && !ids.has(spec.rootId)) {
+    fail(`rootId "${spec.rootId}" is not present in components`);
+  }
+
+  for (const [parent, children] of childrenById) {
+    for (const child of children) {
+      if (!ids.has(child)) fail(`Component "${parent}" references missing child "${child}"`);
+    }
+  }
+
+  // Detect cycles across the whole graph, including unreachable components.
+  const visiting = new Set<string>();
+  const visited = new Set<string>();
+  const visitCycle = (id: string, path: string[]): void => {
+    if (visited.has(id)) return;
+    if (visiting.has(id)) {
+      fail(`Cyclic component graph detected: ${[...path, id].join(' -> ')}`);
+      return;
+    }
+    visiting.add(id);
+    for (const child of childrenById.get(id) ?? []) {
+      if (ids.has(child)) visitCycle(child, [...path, id]);
+    }
+    visiting.delete(id);
+    visited.add(id);
+  };
+  for (const id of ids) visitCycle(id, []);
+
+  // Depth is measured from the rendered root. Memoize shared children so a DAG with many
+  // converging paths costs O(nodes + edges), not one recursive walk per possible path.
+  if (isNonEmptyString(spec.rootId) && ids.has(spec.rootId)) {
+    const depthMemo = new Map<string, number>();
+    const depthVisiting = new Set<string>();
+    const depthWalk = (id: string): number => {
+      const cached = depthMemo.get(id);
+      if (cached !== undefined) return cached;
+      if (depthVisiting.has(id)) return 0; // The cyclic graph was already rejected above.
+      depthVisiting.add(id);
+      let deepestChild = 0;
+      for (const child of childrenById.get(id) ?? []) {
+        if (ids.has(child)) deepestChild = Math.max(deepestChild, depthWalk(child));
+      }
+      depthVisiting.delete(id);
+      const depth = 1 + deepestChild;
+      depthMemo.set(id, depth);
+      return depth;
+    };
+    if (depthWalk(spec.rootId) > MAX_DEPTH) {
+      fail(`Component tree exceeds maximum depth of ${MAX_DEPTH}`);
+    }
+  }
+
+  if (errors.length) {
+    return { ok: false, errors, error: errors.join('; ') };
+  }
+  return { ok: true, errors: [] };
+}
+
+export function assertValidA2UISurface(spec: unknown): asserts spec is A2UISurfaceSpec {
+  const result = validateA2UISurface(spec);
+  if (!result.ok) throw new Error(result.error);
+}
+
+const FORBIDDEN_POINTER_SEGMENTS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function decodePointerSegment(segment: string): string | null {
+  // RFC 6901 permits only ~0 and ~1 escapes; an unfinished or unknown escape is invalid.
+  if (/~(?:[^01]|$)/.test(segment)) return null;
+  return segment.replace(/~1/g, '/').replace(/~0/g, '~');
+}
+
+/** Returns decoded RFC6901 segments, or null for malformed/polluting pointers. */
+export function safeJsonPointerSegments(pointer: unknown): string[] | null {
+  if (pointer === '') return [];
+  if (typeof pointer !== 'string' || !pointer.startsWith('/')) return null;
+  const rawSegments = pointer.slice(1).split('/');
+  const segments: string[] = [];
+  for (const rawSegment of rawSegments) {
+    const segment = decodePointerSegment(rawSegment);
+    if (segment === null) return null;
+    if (FORBIDDEN_POINTER_SEGMENTS.has(segment)) return null;
+    segments.push(segment);
+  }
+  return segments;
+}
+
+export function isSafeJsonPointer(pointer: unknown): pointer is string {
+  return safeJsonPointerSegments(pointer) !== null;
+}
+
+/** Own-property-only JSON Pointer lookup. Invalid/polluting pointers resolve to undefined. */
+export function resolveJsonPointer(data: unknown, pointer: string): unknown {
+  const segments = safeJsonPointerSegments(pointer);
+  if (!segments) return undefined;
+  let current: unknown = data;
+  for (const segment of segments) {
+    if (current === null || current === undefined) return undefined;
+    if (typeof current !== 'object') return undefined;
+    if (Array.isArray(current)) {
+      if (!/^(?:0|[1-9]\d*)$/.test(segment)) return undefined;
+      const index = Number(segment);
+      if (!Number.isSafeInteger(index) || index >= current.length) return undefined;
+      current = current[index];
+      continue;
+    }
+    if (!Object.hasOwn(current, segment)) return undefined;
+    current = (current as Record<string, unknown>)[segment];
+  }
+  return current;
+}
+
+/** A2UI binding resolution is deliberately one level: `{ $bind }` replaces the whole value. */
+export function resolveBinding(value: unknown, data: unknown): unknown {
+  if (isRecord(value) && typeof value.$bind === 'string') {
+    return resolveJsonPointer(data, value.$bind);
+  }
+  return value;
+}
+
+const bind = (pointer: string) => ({ $bind: pointer });
+
+function component(id: string, type: A2UIComponentType, fields: Record<string, unknown> = {}): A2UIComponent {
+  return { id, type, ...fields };
+}
+
+function action(label: string, actionId: AllowedSurfaceActionId, style = 'secondary'): A2UIAction {
+  return { label, actionId, style };
+}
+
+/**
+ * Deterministic, zero-LLM surface synthesis. Runs on page open and after stage transitions;
+ * all volatile values stay in the DataModel so a cached surface can bind fresh state.
+ */
+export function synthesizeGoalSurface(
+  goalId: string,
+  stage: GoalSurfaceStage,
+  dataModel: GoalSurfaceDataModel,
+): A2UISurfaceSpec {
+  const nodes: A2UIComponent[] = [];
+  const rootChildren: string[] = [];
+  const add = (node: A2UIComponent): string => {
+    nodes.push(node);
+    return node.id;
+  };
+  const root = (children: string[]) => {
+    nodes.unshift(component('root', 'Stack', { children }));
+    return {
+      version: A2UI_VERSION,
+      catalogId: A2UI_CATALOG_ID,
+      surfaceId: `goal-${goalId}-${stage}`,
+      rootId: 'root',
+      components: nodes,
+    } satisfies A2UISurfaceSpec;
+  };
+
+  const freshness = dataModel.metric?.freshness ?? 'unavailable';
+  const highEvidence = dataModel.evidence?.some(item => item.severity === 'high') ?? false;
+  const bannerTone = stage === 'watch' ? 'positive' : freshness === 'unavailable' ? 'warn' : highEvidence ? 'danger' : 'info';
+  const bannerTitle = stage === 'explore'
+    ? 'Grounded observations and open hypotheses'
+    : stage === 'decide'
+      ? 'Choose the direction; a human starts the sandbox build'
+      : stage === 'review'
+        ? 'Review the sandbox evidence and pull request'
+        : 'Watching for regressions after reflection';
+
+  add(component('banner', 'StatusBanner', {
+    tone: bannerTone,
+    title: bannerTitle,
+    subtitle: bind('/goal/sinceDelta'),
+  }));
+  rootChildren.push('banner');
+
+  const metricValuePointer = stage === 'watch' ? '/metric/after' : '/metric/current';
+  const metricDeltaPointer = stage === 'watch' ? '/metric/afterDelta' : '/metric/delta';
+  const metricIds: string[] = [];
+  add(component('m1', 'MetricCard', {
+    label: bind('/metric/label'),
+    value: bind(metricValuePointer),
+    unit: bind('/metric/unit'),
+    target: bind('/metric/target'),
+    delta: bind(metricDeltaPointer),
+    freshness: bind('/metric/freshness'),
+    sparkline: bind(stage === 'watch' ? '/metric/watchHistory' : '/metric/history'),
+  }));
+  metricIds.push('m1');
+  if (dataModel.secondaryMetric) {
+    add(component('m2', 'MetricCard', {
+      label: bind('/secondaryMetric/label'),
+      value: bind('/secondaryMetric/current'),
+      unit: bind('/secondaryMetric/unit'),
+      target: bind('/secondaryMetric/target'),
+      delta: bind('/secondaryMetric/delta'),
+      freshness: bind('/secondaryMetric/freshness'),
+      sparkline: bind('/secondaryMetric/history'),
+    }));
+    metricIds.push('m2');
+  }
+  add(component('kpis', 'Grid', { columns: metricIds.length > 1 ? 2 : 1, children: metricIds }));
+
+  if (stage === 'explore') {
+    rootChildren.push('kpis');
+    add(component('trend', 'TrendChart', {
+      title: 'Metric history',
+      points: bind('/metric/history'),
+      target: bind('/metric/target'),
+      unit: bind('/metric/unit'),
+      direction: bind('/metric/direction'),
+    }));
+    rootChildren.push('trend');
+    add(component('ev', 'EvidenceList', { title: 'Evidence', items: bind('/evidence') }));
+    rootChildren.push('ev');
+    add(component('hyp', 'HypothesisTree', { title: 'Hypotheses', items: bind('/hypotheses') }));
+    add(component('hypSec', 'Section', { title: 'Hypothesis tree', open: false, children: ['hyp'] }));
+    rootChildren.push('hypSec');
+    add(component('act', 'ActionBar', {
+      hint: freshness === 'unavailable' ? 'Telemetry is unavailable; retry the probe before deciding.' : 'Evidence is grounded and ready for review.',
+      actions: [
+        action('Run probe', 'run_probe'),
+        action('Continue to options', 'advance_stage', 'primary'),
+      ],
+    }));
+    rootChildren.push('act');
+    return root(rootChildren);
+  }
+
+  if (stage === 'decide') {
+    add(component('sols', 'SolutionCompare', {
+      title: 'Solution options',
+      items: bind('/solutions'),
+      selectedId: bind('/selectedSolutionId'),
+    }));
+    rootChildren.push('sols');
+    if (dataModel.visual) {
+      add(component('vis', 'VisualBeforeAfter', { title: 'Before / after preview', data: bind('/visual') }));
+      rootChildren.push('vis');
+    }
+    if (dataModel.table) {
+      add(component('tbl', 'DataTable', { title: 'Comparison data', table: bind('/table') }));
+      rootChildren.push('tbl');
+    }
+    add(component('ev', 'EvidenceList', { title: 'Grounded evidence', items: bind('/evidence') }));
+    add(component('evSec', 'Section', { title: 'Evidence details', open: false, children: ['ev'] }));
+    rootChildren.push('evSec');
+    add(component('mem', 'MemoryList', { title: 'Prior lessons', items: bind('/memory') }));
+    add(component('memSec', 'Section', { title: 'RewardMemory', open: false, children: ['mem'] }));
+    rootChildren.push('memSec');
+    add(component('act', 'ActionBar', {
+      hint: 'Select an option, then start an isolated sandbox build. Human review and merge remain required.',
+      actions: [
+        action('Dismiss cycle', 'dismiss_cycle'),
+        action('Build selected solution', 'start_build', 'primary'),
+      ],
+    }));
+    rootChildren.push('act');
+    return root(rootChildren);
+  }
+
+  if (stage === 'review') {
+    rootChildren.push('kpis');
+    if (dataModel.visual) {
+      add(component('vis', 'VisualBeforeAfter', { title: 'Visual verification', data: bind('/visual') }));
+      rootChildren.push('vis');
+    }
+    add(component('diff', 'DiffPreview', { pr: bind('/pr') }));
+    rootChildren.push('diff');
+    add(component('chk', 'Checklist', { title: 'Human merge gate', items: bind('/checklist') }));
+    rootChildren.push('chk');
+    if (dataModel.table) {
+      add(component('tbl', 'DataTable', { title: 'Verification data', table: bind('/table') }));
+      rootChildren.push('tbl');
+    }
+    add(component('act', 'ActionBar', {
+      hint: 'A human must review and merge the pull request. Reflection only measures outcomes.',
+      actions: [
+        action('Refresh reflection', 'refresh_reflect'),
+        action('Continue to watch', 'advance_stage', 'positive'),
+      ],
+    }));
+    rootChildren.push('act');
+    return root(rootChildren);
+  }
+
+  // watch
+  rootChildren.push('kpis');
+  add(component('trend', 'TrendChart', {
+    title: 'Watch window',
+    points: bind('/metric/watchHistory'),
+    target: bind('/metric/target'),
+    unit: bind('/metric/unit'),
+    direction: bind('/metric/direction'),
+  }));
+  rootChildren.push('trend');
+  add(component('mem', 'MemoryList', { title: 'RewardMemory', items: bind('/memory') }));
+  rootChildren.push('mem');
+  if (dataModel.table) {
+    add(component('tbl', 'DataTable', { title: 'Archived comparison', table: bind('/table') }));
+    add(component('tblSec', 'Section', { title: 'Archived data', open: false, children: ['tbl'] }));
+    rootChildren.push('tblSec');
+  }
+  return root(rootChildren);
+}
+
+interface OverrideRecord {
+  goalId: string;
+  stage: GoalSurfaceStage | null;
+  authoredBy: string;
+  surface: A2UISurfaceSpec;
+  updatedAt: string;
+}
+
+export interface GoalSurfaceOverrideRead {
+  surface: A2UISurfaceSpec | null;
+  source: 'agent_override' | 'synthesized';
+  validationError?: string;
+  authoredBy?: string;
+  updatedAt?: string;
+}
+
+function goalDirectory(dataDir: string, goalId: string): string {
+  const safe = goalId.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 72) || 'goal';
+  const digest = createHash('sha256').update(goalId).digest('hex').slice(0, 16);
+  return join(dataDir, 'goal-surfaces', `${safe}-${digest}`);
+}
+
+const MAX_GOAL_STATE_DIRS = 256;
+const MAX_CHECKLIST_ITEMS = 200;
+const MAX_SURFACE_JSON_BYTES = 128 * 1024;
+
+function surfaceJsonBytes(surface: unknown): number | null {
+  try {
+    const json = JSON.stringify(surface);
+    return json === undefined ? null : Buffer.byteLength(json, 'utf8');
+  } catch {
+    return null;
+  }
+}
+
+function atomicWriteJson(path: string, value: unknown): void {
+  mkdirSync(join(path, '..'), { recursive: true });
+  const temp = `${path}.${process.pid}.${randomUUID()}.tmp`;
+  writeFileSync(temp, `${JSON.stringify(value, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
+  renameSync(temp, path);
+}
+
+function readJson(path: string): unknown {
+  return JSON.parse(readFileSync(path, 'utf8'));
+}
+
+/** File-backed agent overrides and checklist state; all reads fail closed to synthesized UI. */
+export class GoalSurfaceStore {
+  constructor(private readonly dataDir: string) {}
+
+  private dir(goalId: string): string {
+    if (!isNonEmptyString(goalId) || goalId.length > 200) {
+      throw new GoalSurfaceValidationError('goalId must be a non-empty string of at most 200 characters');
+    }
+    return goalDirectory(this.dataDir, goalId);
+  }
+
+  /** Bound agent-created Goal state; retain the most recently written Goal directories. */
+  private prepareGoalWrite(goalId: string): void {
+    const dir = this.dir(goalId);
+    const root = join(this.dataDir, 'goal-surfaces');
+    if (existsSync(dir) || !existsSync(root)) return;
+    const entries = readdirSync(root, { withFileTypes: true })
+      .filter(entry => entry.isDirectory())
+      .map(entry => {
+        const path = join(root, entry.name);
+        try { return { path, mtimeMs: statSync(path).mtimeMs }; }
+        catch { return null; }
+      })
+      .filter((entry): entry is { path: string; mtimeMs: number } => entry !== null)
+      .sort((a, b) => a.mtimeMs - b.mtimeMs || a.path.localeCompare(b.path));
+    let count = entries.length;
+    for (const oldest of entries) {
+      if (count < MAX_GOAL_STATE_DIRS) break;
+      rmSync(oldest.path, { recursive: true, force: true });
+      count -= 1;
+    }
+  }
+
+  private surfacePath(goalId: string, stage: GoalSurfaceStage | null): string {
+    if (stage !== null && !GOAL_SURFACE_STAGES.includes(stage)) {
+      throw new GoalSurfaceValidationError(`Invalid stage: ${String(stage)}`);
+    }
+    return join(this.dir(goalId), stage ? `surface-${stage}.json` : 'surface-default.json');
+  }
+
+  putOverride(
+    goalId: string,
+    stage: GoalSurfaceStage | null,
+    surface: A2UISurfaceSpec,
+    authoredBy = 'agent',
+  ): OverrideRecord {
+    const validation = validateA2UISurface(surface);
+    if (!validation.ok) {
+      throw new GoalSurfaceValidationError(validation.error, validation.errors);
+    }
+    if (stage !== null && !GOAL_SURFACE_STAGES.includes(stage)) {
+      throw new GoalSurfaceValidationError(`Invalid stage: ${String(stage)}`);
+    }
+    const bytes = surfaceJsonBytes(surface);
+    if (bytes === null) throw new GoalSurfaceValidationError('Surface must be JSON-serializable');
+    if (bytes > MAX_SURFACE_JSON_BYTES) {
+      throw new GoalSurfaceValidationError(`Surface JSON exceeds the ${MAX_SURFACE_JSON_BYTES}-byte persistence limit`);
+    }
+    this.prepareGoalWrite(goalId);
+    const record: OverrideRecord = {
+      goalId,
+      stage,
+      authoredBy: authoredBy.slice(0, 120) || 'agent',
+      surface,
+      updatedAt: new Date().toISOString(),
+    };
+    atomicWriteJson(this.surfacePath(goalId, stage), record);
+    return record;
+  }
+
+  readOverride(goalId: string, stage: GoalSurfaceStage): GoalSurfaceOverrideRead {
+    const candidates: Array<{ path: string; stage: GoalSurfaceStage | null }> = [
+      { path: this.surfacePath(goalId, stage), stage },
+      { path: this.surfacePath(goalId, null), stage: null },
+    ];
+    for (const candidate of candidates) {
+      if (!existsSync(candidate.path)) continue;
+      let parsed: unknown;
+      try {
+        parsed = readJson(candidate.path);
+      } catch (error) {
+        return {
+          surface: null,
+          source: 'synthesized',
+          validationError: `Stored surface override is unreadable: ${errorMessage(error)}`,
+        };
+      }
+      const record = isRecord(parsed) ? parsed : null;
+      const surface = record?.surface;
+      const bytes = surfaceJsonBytes(surface);
+      if (bytes === null || bytes > MAX_SURFACE_JSON_BYTES) {
+        return {
+          surface: null,
+          source: 'synthesized',
+          validationError: bytes === null
+            ? 'Stored surface override is not JSON-serializable'
+            : `Stored surface override exceeds the ${MAX_SURFACE_JSON_BYTES}-byte persistence limit`,
+        };
+      }
+      const validation = validateA2UISurface(surface);
+      if (!validation.ok || !isRecord(surface)) {
+        return {
+          surface: null,
+          source: 'synthesized',
+          validationError: `Stored surface override was rejected: ${validation.ok ? 'invalid record' : validation.error}`,
+        };
+      }
+      return {
+        surface: surface as unknown as A2UISurfaceSpec,
+        source: 'agent_override',
+        authoredBy: typeof record?.authoredBy === 'string' ? record.authoredBy : undefined,
+        updatedAt: typeof record?.updatedAt === 'string' ? record.updatedAt : undefined,
+      };
+    }
+    return { surface: null, source: 'synthesized' };
+  }
+
+  deleteOverride(goalId: string, stage?: GoalSurfaceStage): void {
+    if (stage) {
+      rmSync(this.surfacePath(goalId, stage), { force: true });
+      return;
+    }
+    const dir = this.dir(goalId);
+    if (!existsSync(dir)) return;
+    for (const name of readdirSync(dir)) {
+      if (name.startsWith('surface-') && name.endsWith('.json')) rmSync(join(dir, name), { force: true });
+    }
+  }
+
+  private checklistPath(goalId: string): string {
+    return join(this.dir(goalId), 'checklist.json');
+  }
+
+  getChecklistState(goalId: string): Record<string, boolean> {
+    const path = this.checklistPath(goalId);
+    if (!existsSync(path)) return {};
+    try {
+      const parsed = readJson(path);
+      if (!isRecord(parsed) || !isRecord(parsed.items)) return {};
+      const items: Record<string, boolean> = {};
+      for (const [id, done] of Object.entries(parsed.items).slice(0, MAX_CHECKLIST_ITEMS)) {
+        if (typeof done === 'boolean' && id.length <= 200 && !FORBIDDEN_POINTER_SEGMENTS.has(id)) items[id] = done;
+      }
+      return items;
+    } catch {
+      return {};
+    }
+  }
+
+  setChecklistItem(goalId: string, itemId: string, done: boolean): Record<string, boolean> {
+    if (!isNonEmptyString(itemId) || itemId.length > 200 || FORBIDDEN_POINTER_SEGMENTS.has(itemId)) {
+      throw new GoalSurfaceValidationError('checklist item id must be a non-empty string');
+    }
+    const items = this.getChecklistState(goalId);
+    if (!Object.hasOwn(items, itemId) && Object.keys(items).length >= MAX_CHECKLIST_ITEMS) {
+      throw new GoalSurfaceValidationError(`A Goal may store at most ${MAX_CHECKLIST_ITEMS} checklist items`);
+    }
+    this.prepareGoalWrite(goalId);
+    items[itemId] = Boolean(done);
+    atomicWriteJson(this.checklistPath(goalId), { goalId, updatedAt: new Date().toISOString(), items });
+    return items;
+  }
+
+  private stagePath(goalId: string): string {
+    return join(this.dir(goalId), 'stage.json');
+  }
+
+  getStoredStage(goalId: string): GoalSurfaceStage | null {
+    const path = this.stagePath(goalId);
+    if (!existsSync(path)) return null;
+    try {
+      const parsed = readJson(path);
+      const stage = isRecord(parsed) ? parsed.stage : null;
+      return GOAL_SURFACE_STAGES.includes(stage as GoalSurfaceStage) ? stage as GoalSurfaceStage : null;
+    } catch {
+      return null;
+    }
+  }
+
+  setStoredStage(goalId: string, stage: GoalSurfaceStage): void {
+    if (!GOAL_SURFACE_STAGES.includes(stage)) {
+      throw new GoalSurfaceValidationError(`Invalid stage: ${String(stage)}`);
+    }
+    this.prepareGoalWrite(goalId);
+    atomicWriteJson(this.stagePath(goalId), { goalId, stage, updatedAt: new Date().toISOString() });
+  }
+}
+
+export class GoalSurfaceValidationError extends Error {
+  constructor(message: string, readonly errors: string[] = [message]) {
+    super(message);
+    this.name = 'GoalSurfaceValidationError';
+  }
+}
+
+export function nextGoalSurfaceStage(stage: GoalSurfaceStage): GoalSurfaceStage {
+  const index = GOAL_SURFACE_STAGES.indexOf(stage);
+  return GOAL_SURFACE_STAGES[(index + 1) % GOAL_SURFACE_STAGES.length];
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}

@@ -49,11 +49,17 @@ import { todoStages } from './todo-stage.js';
 import { teamMessage } from './teams.js';
 import type { LoopDiscovery } from './loop-discovery.js';
 import type { LoopGoalDraft } from './loop-goal-draft.js';
+import type { ProductLoopsService } from './product-loops.js';
+import { createStitchLoopRouter, type GoalDetailLoader } from './stitch-loop-routes.js';
 
 export interface HttpDeps {
   loopx?: LoopxService;
   loopDiscovery?: LoopDiscovery;
   loopGoalDraft?: LoopGoalDraft;
+  /** Local product-loop state and A2UI Goal surfaces. Routes stay available without Core. */
+  loops?: ProductLoopsService;
+  /** Best-effort native Goal title/todo/acceptance projection; failures degrade to local data. */
+  goalDetailLoader?: GoalDetailLoader;
   /** Optional explicit LoopX Core URL override (defaults to `loopx.coreEndpoint` when attached). */
   coreUrl?: URL;
   push?: PushService;
@@ -320,6 +326,12 @@ function serveDownload(
 export function createHttpServer(deps: HttpDeps): Server {
   const { manager, registry, terminals, desktop, hosts, scheduler, extensions, voice, trusted, token, webDir, version, autotitle, localSessions, machineUsage } = deps;
   const pets = deps.pets ?? new PetService();
+  const stitchLoopRouter = createStitchLoopRouter({
+    loops: deps.loops,
+    goalDetailLoader: deps.goalDetailLoader,
+    readJson,
+    sendJson,
+  });
   const withCurrentRoots = <T>(operation: () => Promise<T>) =>
     manager.dirs ? manager.dirs.withCurrentRoots(operation) : operation();
 
@@ -451,6 +463,10 @@ export function createHttpServer(deps: HttpDeps): Server {
       if (!goalDraft) throw new HttpError(503, 'goal draft unavailable');
       return sendJson(res, 200, await goalDraft.draft(await readJson(req)));
     }
+
+    // Workbench-owned Goal surfaces and product loops precede the Core proxy so they also work
+    // when LoopX Core is stopped. Unknown actions fail closed here and never become Core writes.
+    if (await stitchLoopRouter(req, res, url, method)) return;
 
     // App-port report preview grant: Bearer-authenticated, zero Core mutation, issues a path-scoped
     // cookie for the isolated preview origin.

@@ -1,0 +1,485 @@
+import type { IncomingMessage, ServerResponse } from 'node:http';
+import {
+  GOAL_SURFACE_STAGES,
+  GoalSurfaceValidationError,
+  nextGoalSurfaceStage,
+  synthesizeGoalSurface,
+  validateA2UISurface,
+  type A2UISurfaceSpec,
+  type GoalSurfaceStage,
+} from './a2ui-goal-surface.js';
+import { HttpError } from './errors.js';
+import {
+  ProductLoopsService,
+  stageForCycle,
+  type LoopCycle,
+  type ProductLoopRecord,
+} from './product-loops.js';
+import { createStitchToolBridge } from './stitch-tool-bridge.js';
+
+export type GoalDetailLoader = (goalId: string) => Promise<unknown> | unknown;
+
+export interface StitchLoopRouterDeps {
+  loops?: ProductLoopsService;
+  goalDetailLoader?: GoalDetailLoader;
+  goalDetailTimeoutMs?: number;
+  readJson: (req: IncomingMessage) => Promise<any>;
+  sendJson: (res: ServerResponse, status: number, body: unknown) => void;
+}
+
+interface GoalSurfaceEnvelope {
+  ok: true;
+  goalId: string;
+  stage: GoalSurfaceStage;
+  source: 'agent_override' | 'synthesized';
+  surface: A2UISurfaceSpec;
+  dataModel: ReturnType<ProductLoopsService['buildGoalSurfaceDataModel']>;
+  loop: ProductLoopRecord | null;
+  activeCycle: LoopCycle | null;
+  validationError?: string;
+  updatedAt: string;
+  toast?: string;
+}
+
+const GOAL_PREFIX = '/api/loopx/goal-surfaces';
+const LOOP_PREFIX = '/api/loopx/stitch-loops';
+const MCP_PATH = '/api/loopx/stitch-mcp';
+const GOAL_ACTIONS = new Set([
+  'advance_stage', 'run_probe', 'select_solution', 'dismiss_cycle', 'start_build',
+  'toggle_checklist', 'refresh_reflect', 'pause_loop', 'resume_loop', 'reset_surface',
+]);
+
+const messageOf = (error: unknown) => error instanceof Error ? error.message : String(error);
+
+function isObject(value: unknown): value is Record<string, any> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function validateSegment(value: string, label: string): string {
+  if (!value || value.length > 200 || /[\u0000-\u001f\u007f]/.test(value)) {
+    throw new HttpError(400, `Invalid ${label}`);
+  }
+  return value;
+}
+
+function decodeSegment(raw: string, label: string): string {
+  let value: string;
+  try {
+    value = decodeURIComponent(raw);
+  } catch {
+    throw new HttpError(400, `Invalid ${label}`);
+  }
+  return validateSegment(value, label);
+}
+
+function parseStage(raw: unknown, required = false): GoalSurfaceStage | null {
+  if (raw === undefined || raw === null || raw === '') {
+    if (required) throw new HttpError(400, `stage must be one of: ${GOAL_SURFACE_STAGES.join(', ')}`);
+    return null;
+  }
+  if (typeof raw !== 'string' || !GOAL_SURFACE_STAGES.includes(raw as GoalSurfaceStage)) {
+    throw new HttpError(400, `stage must be one of: ${GOAL_SURFACE_STAGES.join(', ')}`);
+  }
+  return raw as GoalSurfaceStage;
+}
+
+function requireLoopService(loops: ProductLoopsService | undefined): ProductLoopsService {
+  if (!loops) throw new HttpError(503, 'Stitch loop service is unavailable on this daemon');
+  return loops;
+}
+
+function latestLoopForGoal(loops: ProductLoopsService, goalId: string): ProductLoopRecord | null {
+  const matching = loops.listLoops({ goalId });
+  matching.sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
+  return matching[0] ?? null;
+}
+
+function requireGoalLoop(loops: ProductLoopsService, goalId: string, loopId?: unknown): ProductLoopRecord {
+  if (loopId !== undefined && loopId !== null && loopId !== '') {
+    if (typeof loopId !== 'string') throw new HttpError(400, 'loopId must be a string');
+    const loop = loops.getLoop(loopId);
+    if (loop.goalId !== goalId) throw new HttpError(404, 'Loop is not attached to this Goal');
+    return loop;
+  }
+  const loop = latestLoopForGoal(loops, goalId);
+  if (!loop) throw new HttpError(409, 'No stitch loop is attached to this Goal');
+  return loop;
+}
+
+function parseGoalPath(path: string): { goalId: string; action: boolean } | null {
+  if (path === GOAL_PREFIX || path === `${GOAL_PREFIX}/`) throw new HttpError(404, 'goalId is required');
+  if (!path.startsWith(`${GOAL_PREFIX}/`)) return null;
+  const rest = path.slice(GOAL_PREFIX.length + 1);
+  const parts = rest.split('/');
+  if (parts.length === 1) return { goalId: decodeSegment(parts[0], 'goalId'), action: false };
+  if (parts.length === 2 && parts[1] === 'action') return { goalId: decodeSegment(parts[0], 'goalId'), action: true };
+  throw new HttpError(404, 'Unknown goal-surface route');
+}
+
+interface LoopPath {
+  loopId: string;
+  cycleId?: string;
+  action?: 'probe' | 'ingest' | 'select' | 'dismiss' | 'build' | 'reflect' | 'pr';
+}
+
+function parseStitchLoopPath(path: string): LoopPath | null {
+  if (path === LOOP_PREFIX || path === `${LOOP_PREFIX}/`) return { loopId: '' };
+  if (!path.startsWith(`${LOOP_PREFIX}/`)) return null;
+  const parts = path.slice(LOOP_PREFIX.length + 1).split('/');
+  if (parts.length === 1) return { loopId: decodeSegment(parts[0], 'loopId') };
+  if (parts.length === 2 && (parts[1] === 'probe' || parts[1] === 'ingest')) {
+    return { loopId: decodeSegment(parts[0], 'loopId'), action: parts[1] };
+  }
+  if (parts.length === 4 && parts[1] === 'cycles' && ['select', 'dismiss', 'build', 'reflect', 'pr'].includes(parts[3])) {
+    return {
+      loopId: decodeSegment(parts[0], 'loopId'),
+      cycleId: decodeSegment(parts[2], 'cycleId'),
+      action: parts[3] as NonNullable<LoopPath['action']>,
+    };
+  }
+  throw new HttpError(404, 'Unknown stitch-loop route');
+}
+
+export function createStitchLoopRouter(deps: StitchLoopRouterDeps) {
+  const detailCache = new Map<string, { at: number; value: unknown }>();
+
+  async function loadGoalDetail(goalId: string): Promise<unknown> {
+    if (!deps.goalDetailLoader) return undefined;
+    const cached = detailCache.get(goalId);
+    if (cached && Date.now() - cached.at < 5_000) return cached.value;
+    try {
+      const timeout = deps.goalDetailTimeoutMs ?? 2_500;
+      const detail = await Promise.race([
+        Promise.resolve().then(() => deps.goalDetailLoader!(goalId)),
+        new Promise<undefined>(resolve => setTimeout(() => resolve(undefined), timeout).unref?.()),
+      ]);
+      if (detail !== undefined) {
+        if (detailCache.size >= 200) detailCache.delete(detailCache.keys().next().value ?? '');
+        detailCache.set(goalId, { at: Date.now(), value: detail });
+      }
+      return detail;
+    } catch {
+      // Core status is supplementary. Its failure must not erase local evidence or overrides.
+      return cached?.value;
+    }
+  }
+
+  async function envelope(
+    loops: ProductLoopsService,
+    goalId: string,
+    requestedStage?: GoalSurfaceStage | null,
+    toast?: string,
+  ): Promise<GoalSurfaceEnvelope> {
+    const storedStage = loops.surfaceStore.getStoredStage(goalId);
+    const loop = latestLoopForGoal(loops, goalId);
+    const stage = requestedStage
+      ?? storedStage
+      ?? stageForCycle(loop?.cycle?.stage, loop?.state);
+    const detail = await loadGoalDetail(goalId);
+    const dataModel = loops.buildGoalSurfaceDataModel(goalId, detail, stage);
+    const override = loops.surfaceStore.readOverride(goalId, stage);
+    const surface = override.surface ?? synthesizeGoalSurface(goalId, stage, dataModel);
+    return {
+      ok: true,
+      goalId,
+      stage,
+      source: override.source,
+      surface,
+      dataModel,
+      loop,
+      activeCycle: loop?.cycle ?? null,
+      ...(override.validationError ? { validationError: override.validationError } : {}),
+      updatedAt: override.updatedAt ?? loop?.updatedAt ?? new Date().toISOString(),
+      ...(toast ? { toast } : {}),
+    };
+  }
+
+  async function handleGoal(
+    req: IncomingMessage,
+    res: ServerResponse,
+    url: URL,
+    method: string,
+    parsed: { goalId: string; action: boolean },
+  ): Promise<void> {
+    const loops = requireLoopService(deps.loops);
+    const { goalId } = parsed;
+
+    if (!parsed.action) {
+      if (method === 'GET') {
+        const stage = parseStage(url.searchParams.get('stage'));
+        deps.sendJson(res, 200, await envelope(loops, goalId, stage));
+        return;
+      }
+      if (method === 'PUT') {
+        const body = await deps.readJson(req);
+        if (!isObject(body)) throw new HttpError(400, 'request body must be an object');
+        const validation = validateA2UISurface(body.surface);
+        if (!validation.ok) throw new GoalSurfaceValidationError(validation.error, validation.errors);
+        const stage = parseStage(body.stage);
+        const authoredBy = typeof body.authoredBy === 'string' ? body.authoredBy.slice(0, 120) : 'agent';
+        loops.surfaceStore.putOverride(goalId, stage, body.surface as A2UISurfaceSpec, authoredBy);
+        if (stage) loops.surfaceStore.setStoredStage(goalId, stage);
+        deps.sendJson(res, 200, await envelope(loops, goalId, stage, 'Goal surface saved'));
+        return;
+      }
+      if (method === 'DELETE') {
+        const stage = parseStage(url.searchParams.get('stage'));
+        loops.surfaceStore.deleteOverride(goalId, stage ?? undefined);
+        deps.sendJson(res, 200, await envelope(loops, goalId, stage, 'Agent surface override cleared'));
+        return;
+      }
+      throw new HttpError(405, 'method not allowed');
+    }
+
+    if (method !== 'POST') throw new HttpError(405, 'method not allowed');
+    const body = await deps.readJson(req);
+    if (!isObject(body)) throw new HttpError(400, 'request body must be an object');
+    const actionId = body.actionId;
+    if (typeof actionId !== 'string' || !GOAL_ACTIONS.has(actionId)) {
+      throw new HttpError(400, `Unknown or disallowed actionId: ${String(actionId)}`);
+    }
+    const payload = isObject(body.payload) ? body.payload : {};
+    const queryStage = parseStage(url.searchParams.get('stage'));
+    const currentStage = queryStage
+      ?? loops.surfaceStore.getStoredStage(goalId)
+      ?? stageForCycle(latestLoopForGoal(loops, goalId)?.cycle?.stage, latestLoopForGoal(loops, goalId)?.state);
+    let responseStage: GoalSurfaceStage | null = queryStage;
+    let toast = 'Action completed';
+
+    if (actionId === 'advance_stage') {
+      responseStage = nextGoalSurfaceStage(currentStage);
+      loops.surfaceStore.setStoredStage(goalId, responseStage);
+      toast = `Switched to ${responseStage}`;
+    } else if (actionId === 'reset_surface') {
+      loops.surfaceStore.deleteOverride(goalId);
+      toast = 'Synthesized surface restored';
+    } else if (actionId === 'toggle_checklist') {
+      const itemId = payload.itemId ?? payload.id;
+      if (typeof itemId !== 'string') throw new HttpError(400, 'payload.itemId is required');
+      const previous = loops.surfaceStore.getChecklistState(goalId)[itemId] ?? false;
+      const done = typeof payload.done === 'boolean'
+        ? payload.done
+        : typeof payload.checked === 'boolean' ? payload.checked : !previous;
+      loops.surfaceStore.setChecklistItem(goalId, itemId, done);
+      toast = done ? 'Checklist item marked done' : 'Checklist item reopened';
+    } else if (actionId === 'run_probe') {
+      const loop = requireGoalLoop(loops, goalId, payload.loopId);
+      const result = await loops.runProbe(loop.id, { skipExternalTools: payload.skipExternalTools === true });
+      toast = result.snapshot.freshness === 'unavailable'
+        ? 'Probe unavailable; no healthy value was substituted'
+        : `Probe complete: ${result.snapshot.value ?? 'no value'} ${result.snapshot.unit}`;
+    } else if (actionId === 'select_solution') {
+      const loop = requireGoalLoop(loops, goalId, payload.loopId);
+      const cycleId = typeof payload.cycleId === 'string' ? payload.cycleId : loop.cycle?.id;
+      if (!cycleId) throw new HttpError(409, 'No active cycle');
+      if (typeof payload.solutionId !== 'string') throw new HttpError(400, 'payload.solutionId is required');
+      await loops.selectSolution(loop.id, cycleId, payload.solutionId, { build: false });
+      responseStage = 'decide';
+      toast = 'Solution direction recorded';
+    } else if (actionId === 'dismiss_cycle') {
+      const loop = requireGoalLoop(loops, goalId, payload.loopId);
+      const cycleId = typeof payload.cycleId === 'string' ? payload.cycleId : loop.cycle?.id;
+      if (!cycleId) throw new HttpError(409, 'No active cycle');
+      await loops.dismissCycle(loop.id, cycleId, payload.reason ?? 'Dismissed from Goal surface');
+      responseStage = 'watch';
+      toast = 'Cycle dismissed and saved to RewardMemory';
+    } else if (actionId === 'start_build') {
+      const loop = requireGoalLoop(loops, goalId, payload.loopId);
+      const cycleId = typeof payload.cycleId === 'string' ? payload.cycleId : loop.cycle?.id;
+      if (!cycleId) throw new HttpError(409, 'No active cycle');
+      const result = await loops.buildCycle(loop.id, cycleId);
+      if (result.activeCycle?.stage === 'failed') toast = 'Build failed; no pull request was opened';
+      else if (result.activeCycle?.build?.prUrl) toast = 'PR opened; human review and merge required';
+      else toast = 'Verified local branch ready; PR creation unavailable';
+      responseStage = 'review';
+    } else if (actionId === 'refresh_reflect') {
+      const loop = requireGoalLoop(loops, goalId, payload.loopId);
+      const cycleId = typeof payload.cycleId === 'string' ? payload.cycleId : loop.cycle?.id;
+      if (!cycleId) throw new HttpError(409, 'No active cycle');
+      const result = await loops.reflectCycle(loop.id, cycleId, {
+        ...(isObject(payload.reflection) ? payload.reflection : payload),
+        skipProbe: payload.skipProbe === true,
+      });
+      toast = `Reflection: ${result.memory?.verdict ?? 'inconclusive'}`;
+    } else if (actionId === 'pause_loop' || actionId === 'resume_loop') {
+      const loop = requireGoalLoop(loops, goalId, payload.loopId);
+      loops.updateLoop(loop.id, { paused: actionId === 'pause_loop' });
+      toast = actionId === 'pause_loop' ? 'Loop paused' : 'Loop resumed';
+    }
+
+    deps.sendJson(res, 200, await envelope(loops, goalId, responseStage, toast));
+  }
+
+  async function handleLoops(
+    req: IncomingMessage,
+    res: ServerResponse,
+    url: URL,
+    method: string,
+    parsed: LoopPath,
+  ): Promise<void> {
+    const loops = requireLoopService(deps.loops);
+    if (!parsed.loopId) {
+      if (method === 'GET') {
+        const rawGoalId = url.searchParams.get('goalId') ?? url.searchParams.get('goal_id');
+        const goalId = rawGoalId === null ? undefined : validateSegment(rawGoalId, 'goalId');
+        deps.sendJson(res, 200, { ok: true, loops: loops.listLoops(goalId ? { goalId } : {}) });
+        return;
+      }
+      if (method === 'POST') {
+        const body = await deps.readJson(req);
+        if (!isObject(body)) throw new HttpError(400, 'request body must be an object');
+        const loop = await loops.create(body as any);
+        const fresh = loops.getLoop(loop.id);
+        deps.sendJson(res, 200, { ok: true, loop: fresh, activeCycle: fresh.cycle });
+        return;
+      }
+      throw new HttpError(405, 'method not allowed');
+    }
+
+    const loop = loops.getLoop(parsed.loopId);
+    if (!parsed.action) {
+      if (method === 'GET') {
+        const history = loop.cycle ? [loop.cycle, ...loop.cycleHistory] : [...loop.cycleHistory];
+        deps.sendJson(res, 200, { ok: true, loop, activeCycle: loop.cycle, history, memory: loop.memory });
+        return;
+      }
+      if (method === 'PATCH') {
+        const body = await deps.readJson(req);
+        if (!isObject(body)) throw new HttpError(400, 'request body must be an object');
+        const updated = loops.updateLoop(loop.id, body as any);
+        deps.sendJson(res, 200, { ok: true, loop: updated });
+        return;
+      }
+      throw new HttpError(405, 'method not allowed');
+    }
+
+    if (method !== 'POST') throw new HttpError(405, 'method not allowed');
+    const body = await deps.readJson(req);
+    if (!isObject(body)) throw new HttpError(400, 'request body must be an object');
+
+    if (parsed.action === 'probe') {
+      const result = await loops.runProbe(loop.id, { skipExternalTools: body.skipExternalTools === true });
+      deps.sendJson(res, 200, { ok: true, loop: result.loop, activeCycle: result.activeCycle, snapshot: result.snapshot });
+      return;
+    }
+    if (parsed.action === 'ingest') {
+      const result = await loops.ingestSignal(loop.id, body.payload ?? body.signal ?? body);
+      deps.sendJson(res, 200, { ok: true, loop: result.loop, activeCycle: result.activeCycle, snapshot: result.snapshot });
+      return;
+    }
+    if (!parsed.cycleId) throw new HttpError(400, 'cycleId is required');
+
+    if (parsed.action === 'select') {
+      if (typeof body.solutionId !== 'string') throw new HttpError(400, 'solutionId is required');
+      const result = await loops.selectSolution(loop.id, parsed.cycleId, body.solutionId, { build: body.build === true });
+      const fresh = result.loop ?? loops.getLoop(loop.id);
+      deps.sendJson(res, 200, { ok: true, loop: fresh, activeCycle: fresh.cycle });
+      return;
+    }
+    if (parsed.action === 'dismiss') {
+      if (typeof body.reason !== 'string' || !body.reason.trim()) throw new HttpError(400, 'reason is required');
+      const result = loops.dismissCycle(loop.id, parsed.cycleId, body.reason);
+      deps.sendJson(res, 200, { ok: true, loop: result.loop, activeCycle: result.activeCycle, memory: result.memory });
+      return;
+    }
+    if (parsed.action === 'build') {
+      const result = await loops.buildCycle(loop.id, parsed.cycleId);
+      deps.sendJson(res, 200, { ok: true, loop: result.loop, activeCycle: result.activeCycle });
+      return;
+    }
+    if (parsed.action === 'reflect') {
+      const result = await loops.reflectCycle(loop.id, parsed.cycleId, body as any);
+      deps.sendJson(res, 200, { ok: true, loop: result.loop, activeCycle: result.activeCycle, memory: result.memory });
+      return;
+    }
+    if (parsed.action === 'pr') {
+      const updated = loops.linkPullRequest(loop.id, parsed.cycleId, body);
+      deps.sendJson(res, 200, { ok: true, loop: updated, activeCycle: updated.cycle });
+      return;
+    }
+    throw new HttpError(404, 'Unknown stitch-loop action');
+  }
+
+  async function handleMcp(
+    req: IncomingMessage,
+    res: ServerResponse,
+    url: URL,
+    method: string,
+  ): Promise<void> {
+    const loops = requireLoopService(deps.loops);
+    if (method !== 'POST') throw new HttpError(405, 'MCP endpoint accepts POST JSON-RPC messages');
+    const rawGoalId = url.searchParams.get('goalId') ?? url.searchParams.get('goal_id');
+    // URLSearchParams has already percent-decoded the query string exactly once.
+    const goalId = rawGoalId === null ? undefined : validateSegment(rawGoalId, 'goalId');
+    const writeFlag = url.searchParams.get('write') ?? url.searchParams.get('allowWrites');
+    const bridge = createStitchToolBridge({
+      loops,
+      ...(goalId ? { goalId } : {}),
+      allowWrites: writeFlag === '1' || writeFlag === 'true',
+      goalDetailLoader: deps.goalDetailLoader,
+    });
+    const body = await deps.readJson(req);
+    if (Array.isArray(body)) {
+      if (body.length === 0) {
+        deps.sendJson(res, 200, { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid Request' } });
+        return;
+      }
+      const responses: Record<string, unknown>[] = [];
+      for (const message of body) {
+        const response = await bridge.handleRpc(message);
+        if (response) responses.push(response);
+      }
+      if (!responses.length) {
+        res.writeHead(202);
+        res.end();
+      } else {
+        deps.sendJson(res, 200, responses);
+      }
+      return;
+    }
+    const response = await bridge.handleRpc(body);
+    if (!response) {
+      res.writeHead(202);
+      res.end();
+      return;
+    }
+    deps.sendJson(res, 200, response);
+  }
+
+  return async function handleStitchLoopRoutes(
+    req: IncomingMessage,
+    res: ServerResponse,
+    url: URL,
+    method: string,
+  ): Promise<boolean> {
+    const path = url.pathname;
+    const isGoal = path === GOAL_PREFIX || path.startsWith(`${GOAL_PREFIX}/`);
+    const isLoop = path === LOOP_PREFIX || path.startsWith(`${LOOP_PREFIX}/`);
+    const isMcp = path === MCP_PATH;
+    if (!isGoal && !isLoop && !isMcp) return false;
+    try {
+      if (isMcp) {
+        await handleMcp(req, res, url, method);
+      } else if (isGoal) {
+        const parsed = parseGoalPath(path)!;
+        await handleGoal(req, res, url, method, parsed);
+      } else {
+        const parsed = parseStitchLoopPath(path)!;
+        await handleLoops(req, res, url, method, parsed);
+      }
+      return true;
+    } catch (error) {
+      if (res.headersSent) return true;
+      const status = error instanceof HttpError
+        ? error.status
+        : error instanceof GoalSurfaceValidationError ? 400 : 500;
+      if (status >= 500) console.error('[stitch-loops]', error);
+      deps.sendJson(res, status, {
+        ok: false,
+        ...(error instanceof HttpError && error.details ? error.details : {}),
+        error: messageOf(error),
+      });
+      return true;
+    }
+  };
+}
