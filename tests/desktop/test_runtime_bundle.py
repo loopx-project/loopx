@@ -48,6 +48,8 @@ class RuntimeBundleBuildTests(unittest.TestCase):
             ".github/synthetic.txt": "workflows\n",
             "README.md": "Synthetic runtime\n",
             "LICENSE": "license\n",
+            "NOTICE": "notice\n",
+            "LICENSE-MIT": "historical license\n",
             "pyproject.toml": '[project]\nversion = "1.2.3"\n',
             "setup.py": "# Synthetic setup\n",
             "MANIFEST.in": "# Synthetic manifest\n",
@@ -100,9 +102,13 @@ class RuntimeBundleBuildTests(unittest.TestCase):
 
         archive, identity_file = self.previous_outputs()
         (self.root / "README.md").write_text("Uncommitted source\n", encoding="utf-8")
+        (self.root / "NOTICE").write_text("Uncommitted notice\n", encoding="utf-8")
 
         def observe(source: Path):
             self.assertEqual((source / "README.md").read_text(), "Synthetic runtime\n")
+            self.assertEqual((source / "LICENSE").read_bytes(), b"license\n")
+            self.assertEqual((source / "NOTICE").read_bytes(), b"notice\n")
+            self.assertEqual((source / "LICENSE-MIT").read_bytes(), b"historical license\n")
             return PUBLIC_DEFAULT_CONTRACT
 
         with patch.object(bundle, "observe_default_contract", side_effect=observe):
