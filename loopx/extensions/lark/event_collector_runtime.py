@@ -21,6 +21,7 @@ from .event_inbox import (
     MESSAGE_ID_PATTERN,
     _event_attention_kind,
     ingest_lark_event_inbox,
+    local_capture_create_time_tz,
 )
 from .identity_shapes import observed_direct_parent
 from .goal_channel_operation import (
@@ -1155,6 +1156,11 @@ def run_lark_event_collector(
             message_id = str(enriched.get("message_id") or "")
             if not MESSAGE_ID_PATTERN.fullmatch(message_id):
                 continue
+            captured_tz = (
+                local_capture_create_time_tz(enriched.get("create_time"))
+                if "create_time_tz" not in enriched
+                else None
+            )
             result = ingest_lark_event_inbox(
                 project=config["project"],
                 config_path=route["event_inbox_config_ref"],
@@ -1162,6 +1168,7 @@ def run_lark_event_collector(
                     {
                         "schema_version": "lark_event_inbox_event_v0",
                         **enriched,
+                        **({"create_time_tz": captured_tz} if captured_tz is not None else {}),
                         "route_key": route["route_key"],
                     }
                 ],

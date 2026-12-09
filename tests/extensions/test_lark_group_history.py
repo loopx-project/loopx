@@ -12,7 +12,10 @@ import pytest
 from loopx.cli_commands.lark_inbox import _render, _required_extension_permissions
 from loopx.extensions.lark import LARK_COLLECTOR_PERMISSION, LARK_INBOX_WRITE_PERMISSION
 from loopx.extensions.lark.bot_scopes import INBOX_BOT_SCOPES
-from loopx.extensions.lark.event_inbox import acknowledge_lark_event_inbox
+from loopx.extensions.lark.event_inbox import (
+    acknowledge_lark_event_inbox,
+    local_capture_create_time_tz,
+)
 from loopx.extensions.lark.group_history import (
     catch_up_lark_group_history,
     project_lark_group_message_link_evidence,
@@ -1097,10 +1100,12 @@ def test_history_parent_recovery_reconciles_live_epoch_and_formatted_history_tim
         time.tzset()
     try:
         project, config = _project(tmp_path)
+        live_tz = local_capture_create_time_tz(saved_time)
         live_msg = {
             **_message("om_child", "Live first, formatted history replay."),
             "chat_id": "oc_fixture_a",
             "create_time": saved_time,
+            **({"create_time_tz": live_tz} if live_tz is not None else {}),
             "sender_type": "user",
             "sender_id": "ou_live_app",
         }
@@ -2706,9 +2711,7 @@ def test_history_catch_up_legacy_unknown_source_timezone_preserves_record_and_re
             execute=True,
         )
         legacy_path = project / ".loopx/inbox/requirements-a/om_legacy_naive.json"
-        legacy_payload = json.loads(legacy_path.read_text(encoding="utf-8"))
-        legacy_payload.pop("create_time_tz", None)
-        legacy_path.write_text(json.dumps(legacy_payload), encoding="utf-8")
+        assert "create_time_tz" not in json.loads(legacy_path.read_text(encoding="utf-8"))
         original_bytes = legacy_path.read_bytes()
         assert "create_time_tz" not in json.loads(original_bytes)
         expected_ref = "sha256:" + hashlib.sha256(b"om_legacy_naive").hexdigest()[:24]
@@ -2816,3 +2819,293 @@ def test_history_same_page_cross_tz_naive_shift_still_rejected(
         monkeypatch.undo()
         if hasattr(time, "tzset"):
             time.tzset()
+
+
+def test_cli_stdin_ingest_cross_timezone_preserves_unknown_or_explicit_source_tz(
+    tmp_path: Path,
+) -> None:
+    """CLI stdin ingest on UTC must not stamp +00:00 onto unannotated off-host timestamps, while honoring explicit +08:00."""
+    import os
+    import stat
+    import sys
+
+    repo_root = Path(__file__).resolve().parents[2]
+    fake_page_file = tmp_path / "fake_page.json"
+    fake_lark_cli = tmp_path / "fake-lark-cli"
+    fake_lark_cli.write_text(
+        f"#!{sys.executable}\n"
+        "import json, pathlib, sys\n"
+        "if 'whoami' in sys.argv:\n"
+        "    print(json.dumps({'appId': 'cli_fixture_bot'}))\n"
+        "else:\n"
+        f"    page = json.loads(pathlib.Path({str(fake_page_file)!r}).read_text(encoding='utf-8'))\n"
+        "    print(json.dumps({'ok': True, 'identity': 'bot', 'data': page}))\n",
+        encoding="utf-8",
+    )
+    fake_lark_cli.chmod(fake_lark_cli.stat().st_mode | stat.S_IXUSR)
+
+    def run_cli(
+        case_dir: Path,
+        project: Path,
+        config: Path,
+        *args: str,
+        tz: str,
+        stdin: str | None = None,
+        expected: int = 0,
+    ) -> dict[str, object]:
+        registry = case_dir / "registry.json"
+        if not registry.exists():
+            registry.write_text('{"goals": []}', encoding="utf-8")
+        env = {**os.environ, "TZ": tz}
+        res = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "loopx.cli",
+                "--registry",
+                str(registry),
+                "--runtime-root",
+                str(case_dir / "runtime"),
+                "--format",
+                "json",
+                *args,
+            ],
+            cwd=repo_root,
+            env=env,
+            input=stdin,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        assert res.returncode == expected, f"rc={res.returncode} out={res.stdout} err={res.stderr}"
+        return json.loads(res.stdout)
+
+    # Case 1: unannotated 09:00 captured in Asia/Shanghai (actual 01:00Z) imported via stdin on TZ=UTC.
+    case_unknown = tmp_path / "case_unknown"
+    case_unknown.mkdir()
+    proj_unknown, cfg_unknown = _project(case_unknown)
+    install_res = run_cli(
+        case_unknown,
+        proj_unknown,
+        cfg_unknown,
+        "extension",
+        "install",
+        "--bundled",
+        "loopx-lark",
+        "--execute",
+        tz="Asia/Shanghai",
+    )
+    assert install_res["doctor"]["verified"] is True
+
+    unannotated_event = json.dumps(
+        {
+            "schema_version": "lark_event_inbox_event_v0",
+            "event_id": "om_offhost_unannotated",
+            "message_id": "om_offhost_unannotated",
+            "chat_id": "oc_fixture_a",
+            "create_time": "2026-12-07 09:00",
+            "content": "Captured in Shanghai without create_time_tz.",
+        }
+    )
+    ingested_unknown = run_cli(
+        case_unknown,
+        proj_unknown,
+        cfg_unknown,
+        "lark-inbox",
+        "ingest",
+        "--project",
+        str(proj_unknown),
+        "--config",
+        str(cfg_unknown),
+        "--execute",
+        tz="UTC",
+        stdin=unannotated_event,
+    )
+    assert ingested_unknown["accepted_count"] == 1
+    stored_unknown = proj_unknown / ".loopx/inbox/requirements-a/om_offhost_unannotated.json"
+    unknown_bytes = stored_unknown.read_bytes()
+    assert "create_time_tz" not in json.loads(unknown_bytes)
+
+    for provider_utc_time in ("2026-12-07 01:00", "2026-12-07 09:00"):
+        fake_page_file.write_text(
+            json.dumps(
+                {
+                    "messages": [
+                        {
+                            **_message(
+                                "om_offhost_unannotated",
+                                "Captured in Shanghai without create_time_tz.",
+                                create_time=provider_utc_time,
+                            ),
+                            "chat_id": "oc_fixture_a",
+                            "reply_to": "om_parent_sh",
+                        }
+                    ],
+                    "has_more": False,
+                }
+            ),
+            encoding="utf-8",
+        )
+        catchup_unknown = run_cli(
+            case_unknown,
+            proj_unknown,
+            cfg_unknown,
+            "lark-inbox",
+            "history-catch-up",
+            "--project",
+            str(proj_unknown),
+            "--config",
+            str(cfg_unknown),
+            "--route-key",
+            "requirements-a",
+            "--start",
+            START,
+            "--lark-cli-executable",
+            str(fake_lark_cli),
+            "--node-executable",
+            sys.executable,
+            "--execute",
+            tz="UTC",
+            expected=1,
+        )
+        assert catchup_unknown["ok"] is False
+        assert catchup_unknown["cursor_state_mutated"] is False
+        readback_unknown = catchup_unknown["readback"]
+        assert isinstance(readback_unknown, dict)
+        assert readback_unknown["timestamp_verification"] == "unverified_missing_source_timezone"
+        assert stored_unknown.read_bytes() == unknown_bytes
+
+    # Case 2: explicit create_time_tz (+08:00) imported via stdin on TZ=UTC rejects 09:00Z and verifies 01:00Z.
+    case_explicit = tmp_path / "case_explicit"
+    case_explicit.mkdir()
+    proj_explicit, cfg_explicit = _project(case_explicit)
+    run_cli(
+        case_explicit,
+        proj_explicit,
+        cfg_explicit,
+        "extension",
+        "install",
+        "--bundled",
+        "loopx-lark",
+        "--execute",
+        tz="UTC",
+    )
+    explicit_event = json.dumps(
+        {
+            "schema_version": "lark_event_inbox_event_v0",
+            "event_id": "om_offhost_explicit",
+            "message_id": "om_offhost_explicit",
+            "chat_id": "oc_fixture_a",
+            "create_time": "2026-12-07 09:00",
+            "create_time_tz": "+08:00",
+            "content": "Captured in Shanghai with explicit +08:00.",
+        }
+    )
+    run_cli(
+        case_explicit,
+        proj_explicit,
+        cfg_explicit,
+        "lark-inbox",
+        "ingest",
+        "--project",
+        str(proj_explicit),
+        "--config",
+        str(cfg_explicit),
+        "--execute",
+        tz="UTC",
+        stdin=explicit_event,
+    )
+    stored_explicit = proj_explicit / ".loopx/inbox/requirements-a/om_offhost_explicit.json"
+    assert json.loads(stored_explicit.read_bytes())["create_time_tz"] == "+08:00"
+
+    # Coinciding 09:00Z display digits on UTC are a different instant (09:00Z != 01:00Z) and must fail conflict check.
+    fake_page_file.write_text(
+        json.dumps(
+            {
+                "messages": [
+                    {
+                        **_message(
+                            "om_offhost_explicit",
+                            "Captured in Shanghai with explicit +08:00.",
+                            create_time="2026-12-07 09:00",
+                        ),
+                        "chat_id": "oc_fixture_a",
+                        "reply_to": "om_parent_sh",
+                    }
+                ],
+                "has_more": False,
+            }
+        ),
+        encoding="utf-8",
+    )
+    wrong_instant = run_cli(
+        case_explicit,
+        proj_explicit,
+        cfg_explicit,
+        "lark-inbox",
+        "history-catch-up",
+        "--project",
+        str(proj_explicit),
+        "--config",
+        str(cfg_explicit),
+        "--route-key",
+        "requirements-a",
+        "--start",
+        START,
+        "--lark-cli-executable",
+        str(fake_lark_cli),
+        "--node-executable",
+        sys.executable,
+        "--execute",
+        tz="UTC",
+        expected=1,
+    )
+    assert wrong_instant["ok"] is False
+    assert wrong_instant["cursor_state_mutated"] is False
+
+    # True instant 01:00Z reconciles, enriches parent_id, and advances cursor.
+    fake_page_file.write_text(
+        json.dumps(
+            {
+                "messages": [
+                    {
+                        **_message(
+                            "om_offhost_explicit",
+                            "Captured in Shanghai with explicit +08:00.",
+                            create_time="2026-12-07 01:00",
+                        ),
+                        "chat_id": "oc_fixture_a",
+                        "reply_to": "om_parent_sh",
+                    }
+                ],
+                "has_more": False,
+            }
+        ),
+        encoding="utf-8",
+    )
+    verified = run_cli(
+        case_explicit,
+        proj_explicit,
+        cfg_explicit,
+        "lark-inbox",
+        "history-catch-up",
+        "--project",
+        str(proj_explicit),
+        "--config",
+        str(cfg_explicit),
+        "--route-key",
+        "requirements-a",
+        "--start",
+        START,
+        "--lark-cli-executable",
+        str(fake_lark_cli),
+        "--node-executable",
+        sys.executable,
+        "--execute",
+        tz="UTC",
+        expected=0,
+    )
+    assert verified["ok"] is True
+    assert verified["status"] == "history_complete"
+    assert verified["cursor_state_mutated"] is True
+    assert json.loads(stored_explicit.read_bytes())["parent_id"] == "om_parent_sh"

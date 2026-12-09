@@ -1309,10 +1309,6 @@ def ingest_lark_event_inbox(
             if event is None:
                 invalid_count += 1
                 continue
-            if "create_time_tz" not in event and (
-                captured_tz := local_capture_create_time_tz(event.get("create_time"))
-            ) is not None:
-                event["create_time_tz"] = captured_tz
             # Only the live receiver stamps an exact provider Bot mention or
             # verified reply-to-bot. Public ingest and history import cannot
             # supply freshness through event JSON.
@@ -1377,10 +1373,6 @@ def ingest_lark_event_inbox(
             if event is None:
                 invalid_count += 1
                 continue
-            if "create_time_tz" not in event and (
-                captured_tz := local_capture_create_time_tz(event.get("create_time"))
-            ) is not None:
-                event["create_time_tz"] = captured_tz
             # Only the live receiver stamps an exact provider Bot mention or
             # verified reply-to-bot. Public ingest and history import cannot
             # supply freshness through event JSON.
