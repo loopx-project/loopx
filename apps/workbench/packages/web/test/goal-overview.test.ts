@@ -6,6 +6,7 @@ import { act, create, type ReactTestInstance, type ReactTestRenderer } from 'rea
 import { Popover } from '../src/components/Popover.js';
 import { GoalLifecycle } from '../src/components/GoalLifecycle.js';
 import { GoalDetailPanel } from '../src/components/GoalDetailPanel.js';
+import { GoalDetails } from '../src/components/GoalDetails.js';
 import { LoopxGoalGroup } from '../src/components/LoopxGoalGroup.js';
 import { StewardOverview } from '../src/components/StewardOverview.js';
 import type { Thread } from '../src/api.js';
@@ -19,6 +20,39 @@ const goal = (goalId: string, activationState = 'active'): LoopxGoal => ({ goalI
 const attention = (goalId: string, open = 0, waitingOn: string | null = null): LoopxAttention => ({ goalId, status: null, waitingOn, severity: null, recommendedAction: 'Review the proposal', nextAction: 'Prepare the next step', topTodo: { text: 'Choose the approach', priority: null, claimedBy: null, updatedAt: null }, lastActivityAt: null, userTodos: { open, done: 2, total: open + 2 }, agentTodos: { open: 1, done: 1, total: 2 } });
 const props = () => ({ token: undefined, goals: [] as LoopxGoal[], attention: [] as LoopxAttention[], failure: null, loading: false, onChanged() {}, onRetry() {}, threads: [] as Thread[], onOpenThread(_id: string) {}, defaultAgent: 'codex' });
 const openButton = (row: ReactTestInstance) => row.findAll(node => node.type === 'button' && node.children.includes(t('loopx.overview.openConversation')))[0]!;
+
+test('a direct Goal can read verified evidence while the inventory loads and enables other sections once resolved', async () => {
+  const savedFetch = globalThis.fetch;
+  const calls: string[] = [];
+  globalThis.fetch = async input => {
+    const url = String(input);
+    calls.push(url);
+    if (!url.includes('view=recent-evidence')) return new Response(null, { status: 404 });
+    return Response.json({
+      ok: true, goal_id: 'current', available: true, partial: false,
+      items: [], total: 0, next_cursor: null, checkpoint_fork_sha256: 'a'.repeat(64),
+    });
+  };
+  const options = {
+    token: 'fixture-token', goalId: 'current', threads: [], section: 'overview' as const,
+    directReader: true, onBrowseFiles() {},
+  };
+  let renderer: ReactTestRenderer | undefined;
+  try {
+    await act(async () => { renderer = create(createElement(GoalDetails, { ...options, loadingInventory: true })); });
+    const tasksTab = () => renderer!.root.findByProps({ 'data-testid': 'managed-goal-tab-tasks' });
+    assert.ok(JSON.stringify(renderer!.toJSON()).includes(t('loopx.goalEvidence.forked')));
+    assert.equal(tasksTab().props.disabled, true);
+    assert.equal(renderer!.root.findByType(Popover).props.disabled, true);
+    assert.equal(calls.length, 1);
+    await act(async () => renderer!.update(createElement(GoalDetails, { ...options, goal: goal('current') })));
+    assert.equal(tasksTab().props.disabled, false);
+    assert.equal(calls.filter(url => url.includes('view=recent-evidence')).length, 1, 'retain the already rendered card');
+  } finally {
+    await act(async () => renderer?.unmount());
+    globalThis.fetch = savedFetch;
+  }
+});
 
 test('an ordinary conversation has no Goal block and never reads Goal state', async () => {
   const saved = globalThis.fetch;

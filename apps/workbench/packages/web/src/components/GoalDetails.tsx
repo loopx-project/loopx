@@ -110,11 +110,13 @@ function GoalOverviewRead({
 }
 
 /** Shared in-place Goal details; an unbound Core Goal is a read-only reader. */
-export function GoalDetails({ token, goalId, machineAvailable = true, goal, threads, refreshKey = 0, onBrowseFiles, onOpenConversation, directReader, section = null, reportId = null, onSectionChange, onSelectReport, onChanged, compactOverview }: {
+export function GoalDetails({ token, goalId, machineAvailable = true, goal, threads, refreshKey = 0, onBrowseFiles, onOpenConversation, directReader, section = null, reportId = null, onSectionChange, onSelectReport, onChanged, compactOverview, loadingInventory = false }: {
   machineAvailable?: boolean;
   token?: string; goalId: string; goal?: LoopxGoal; threads: Thread[]; refreshKey?: number;
   onBrowseFiles: (threadId: string) => void; onOpenConversation?: () => void;
   directReader?: boolean;
+  /** Allow scoped overview evidence while the hub is still resolving the Goal inventory. */
+  loadingInventory?: boolean;
   /** The section a link named, open from the start. */
   section?: GoalSection | null;
   reportId?: string | null;
@@ -230,7 +232,7 @@ export function GoalDetails({ token, goalId, machineAvailable = true, goal, thre
   const sections: { id: GoalDetailTabId; label: string; open: boolean; body: ReactNode }[] = [
     { id: 'overview', label: t('loopx.tabOverview'), open: section === 'overview', body: (<>
       <GoalEvidenceCard key={goalId} goalId={goalId} token={token} refreshKey={refreshKey + localRefresh + probeRefresh} />
-      <GoalOverviewRead
+      {loadingInventory ? <p role="status">{t('common.loading')}</p> : <GoalOverviewRead
         token={token}
         goalId={goalId}
         goal={goal}
@@ -239,7 +241,7 @@ export function GoalDetails({ token, goalId, machineAvailable = true, goal, thre
           autoFocusAllowedRef.current = false;
           setProbeRefresh(v => v + 1);
         }}
-      />
+      />}
     </>) },
     ...(showControllerProfile && bound?.loopx ? [{
       id: 'controller-profile' as const,
@@ -312,10 +314,12 @@ export function GoalDetails({ token, goalId, machineAvailable = true, goal, thre
         {primarySections.map(item => <button type="button" key={item.id}
           data-testid={`managed-goal-tab-${item.id}`}
           aria-current={activePanel?.id === item.id ? 'page' : undefined}
+          disabled={loadingInventory && item.id !== 'overview'}
           onClick={() => selectDirectSection(item.id)}>{item.label}</button>)}
         {orderedOverflow.length > 0 && (
           <Popover
             label={t('loopx.goal.moreSections')}
+            disabled={loadingInventory}
             triggerClassName={`managed-goal-more-btn${activeOverflow ? ' is-active' : ''}`}
             triggerTestId="managed-goal-more"
             align="end"

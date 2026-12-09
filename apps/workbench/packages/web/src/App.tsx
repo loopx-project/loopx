@@ -1083,6 +1083,8 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     : null;
   const onGoals = view === 'goals' && !selectedId && !readerGoalId && goalReaderAvailable;
   const readerGoal = readerGoalId ? loopxStatus?.goals.find(goal => goal.goalId === readerGoalId) : undefined;
+  const readerAwaitingInventory = !readerGoal && loopxRead.loading && !hostId
+    && view === 'goals' && goalRequest?.section === 'overview';
   const readerGoalBoundThread = useMemo(
     () => (readerGoalId ? goalConversation(readerGoalId, threads) : null),
     [readerGoalId, threads],
@@ -4682,8 +4684,9 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
           <div key={readerGoalId} className="scroller">
             <article className="managed-goal-page">
               {loopxRead.failure ? <p role="alert">{failureLabel(loopxRead.failure)} <button className="ghost" onClick={loopxRead.reload}>{t('common.retry')}</button></p>
-                : !readerGoal ? <p role="status">{t(loopxStatus ? 'loopx.goal.stateUnavailable' : 'common.loading')}</p>
+                : !readerGoal && !readerAwaitingInventory ? <p role="status">{t(loopxStatus ? 'loopx.goal.stateUnavailable' : 'common.loading')}</p>
                 : <GoalDetails machineAvailable={hostUp && (!hostId || hostsLoaded)} token={token} goalId={readerGoalId} goal={readerGoal} threads={threads}
+                    loadingInventory={readerAwaitingInventory}
                     section={goalRequest?.section ?? null}
                     directReader onChanged={goalsChanged}
                     onSectionChange={view === 'goals' ? (nextSection) => {
