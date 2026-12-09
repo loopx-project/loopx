@@ -42,7 +42,7 @@ from .codex_execution_preparation import (
 CONTEXT_DELIVERY_SETTINGS = ("off", "on", "auto")
 DELTA_DELIVERY_SETTINGS = ("off", "auto")
 CONTEXT_DELIVERY_SCENARIOS = ("codex_benchmark_heartbeat", "codex_app_heartbeat", "codex_app_ssh_goal")
-CONTEXT_LIFECYCLE_HOOKS = ("SessionStart", "PreCompact", "PostCompact", "PostToolUse", "Interrupt")
+CONTEXT_LIFECYCLE_HOOKS = CODEX_CLI_HOOKS_HOST_CAPABILITIES.hook_events
 
 
 class NativeContextSessionUnavailable(ValueError):
