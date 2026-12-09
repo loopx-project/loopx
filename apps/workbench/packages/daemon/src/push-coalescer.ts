@@ -105,7 +105,7 @@ export interface CoalesceFlush<T> {
 }
 export interface CoalesceOptions { windowMs?: number; mergeMs?: number; keep?: number; maxKeys?: number }
 
-interface Window<T> { openedAt: number; sentAt: number; waiting: number; entries: CoalesceEntry<T>[]; leftOut: CoalesceEntry<T>[] }
+interface Window<T> { closesAt: number; digestAt: number; waiting: number; entries: CoalesceEntry<T>[]; leftOut: CoalesceEntry<T>[] }
 
 /**
  * Several routine pushes about one thing, close together, become one message. The first goes out
@@ -114,23 +114,28 @@ interface Window<T> { openedAt: number; sentAt: number; waiting: number; entries
  * after such a span is a first again.
  */
 export class KeyedCoalescer<T> {
-  private readonly windows = new Map<string, Window<T>>();
+  private readonly windows: Map<string, Window<T>>;
   private readonly windowMs: number;
   private readonly mergeMs: number;
   private readonly keep: number;
   private readonly maxKeys: number;
-  constructor(options: CoalesceOptions = {}) {
+  constructor(options: CoalesceOptions = {}, pending: [string, Window<T>][] = []) {
+    this.windows = new Map(pending);
     this.windowMs = options.windowMs ?? COALESCE_WINDOW_MS;
     this.mergeMs = options.mergeMs ?? COALESCE_MERGE_MS;
     this.keep = options.keep ?? COALESCE_KEEP;
     this.maxKeys = options.maxKeys ?? 64;
   }
 
+  pendingWindows(): [string, Window<T>][] {
+    return [...this.windows].filter(([, window]) => window.waiting > 0);
+  }
+
   /** Digests whose time has come by `now`, earliest first. Each is handed out once. */
   due(now: number): CoalesceFlush<T>[] {
     const ready: Array<{ at: number; flush: CoalesceFlush<T> }> = [];
     for (const [key, window] of this.windows) {
-      const digestAt = window.sentAt + this.mergeMs, closesAt = window.openedAt + this.windowMs;
+      const { digestAt, closesAt } = window;
       if (window.waiting && now >= digestAt) ready.push({ at: digestAt, flush: this.empty(key, window, now, 'merge_gap') });
       if (now >= closesAt) {
         if (window.waiting) ready.push({ at: closesAt, flush: this.empty(key, window, now, 'window_end') });
@@ -143,7 +148,7 @@ export class KeyedCoalescer<T> {
   /** Hands out everything a window waits for; from here the window counts from `now`. */
   private empty(key: string, window: Window<T>, now: number, reason: CoalesceFlush<T>['reason']): CoalesceFlush<T> {
     const flush = { key, entries: window.entries, leftOut: window.leftOut, total: window.waiting, reason };
-    window.entries = []; window.leftOut = []; window.waiting = 0; window.sentAt = now;
+    window.entries = []; window.leftOut = []; window.waiting = 0; window.digestAt = now + this.mergeMs;
     return flush;
   }
 
@@ -151,7 +156,7 @@ export class KeyedCoalescer<T> {
   offer(key: string, entry: CoalesceEntry<T>, now: number): { action: 'send' | 'merge'; flushes: CoalesceFlush<T>[] } {
     const before = this.windows.get(key);
     // Quiet for a whole merge span since its last message: the next push is news again, and goes out at once.
-    const silent = Boolean(before && now - before.sentAt >= this.mergeMs);
+    const silent = Boolean(before && now >= before.digestAt);
     let flushes = this.due(now);
     if (silent) this.windows.delete(key);
     // Asked again: `due` may have closed the window on the way.
@@ -162,7 +167,7 @@ export class KeyedCoalescer<T> {
         let idle: [string, Window<T>] | undefined, oldest: [string, Window<T>] | undefined;
         for (const entry of this.windows) {
           if (!entry[1].waiting) { idle = entry; break; }
-          if (!oldest || entry[1].openedAt < oldest[1].openedAt) oldest = entry;
+          if (!oldest || entry[1].closesAt < oldest[1].closesAt) oldest = entry;
         }
         const gone = idle ?? oldest;
         if (gone) {
@@ -170,7 +175,7 @@ export class KeyedCoalescer<T> {
           if (!idle) flushes = [...flushes, this.empty(gone[0], gone[1], now, 'window_end')];
         }
       }
-      this.windows.set(key, { openedAt: now, sentAt: now, waiting: 0, entries: [], leftOut: [] });
+      this.windows.set(key, { closesAt: now + this.windowMs, digestAt: now + this.mergeMs, waiting: 0, entries: [], leftOut: [] });
       return { action: 'send', flushes };
     }
     window.waiting++;
@@ -196,9 +201,9 @@ export class KeyedCoalescer<T> {
   nextDue(now: number): number | null {
     let next: number | null = null;
     for (const window of this.windows.values()) {
-      const closesAt = window.openedAt + this.windowMs;
+      const { closesAt, digestAt } = window;
       if (!window.waiting && closesAt <= now) continue;
-      const at = window.waiting ? Math.min(window.sentAt + this.mergeMs, closesAt) : closesAt;
+      const at = window.waiting ? Math.min(digestAt, closesAt) : closesAt;
       if (next === null || at < next) next = at;
     }
     return next;

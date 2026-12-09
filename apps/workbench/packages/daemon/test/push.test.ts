@@ -25,10 +25,11 @@ const night = (hour: number, minute = 0, day = 8) => Date.UTC(2026, 11, day, hou
 const cardCli = resolve('test/fixtures/fake-lark-card-cli.mjs');
 const cardOf = (call: { args: string[] }) => JSON.parse(call.args[call.args.indexOf('--content') + 1]);
 const records = async (h: { push: PushService }) => (await h.push.status()).records;
-async function setup(options: { executable?: string; timeoutMs?: number; start?: number; timer?: (fire: () => void, ms: number) => () => void; chatRecipient?: ChatRecipient } = {}) {
+async function setup(options: { executable?: string; timeoutMs?: number; start?: number; timer?: (fire: () => void, ms: number) => () => void; chatRecipient?: ChatRecipient } = {}, reopen?: { dir: string; threadId: string }) {
   const { start, ...pushOptions } = options;
-  const dir = mkdtempSync(join(tmpdir(), 'loochat-push-'));
-  const log = join(dir, 'calls'), config = join(dir, 'config'); writeFileSync(log, ''); writeFileSync(config, '{}');
+  const dir = reopen?.dir ?? mkdtempSync(join(tmpdir(), 'loochat-push-'));
+  const log = join(dir, 'calls'), config = join(dir, 'config');
+  if (!reopen) { writeFileSync(log, ''); writeFileSync(config, '{}'); }
   const store = new Store(dir);
   const adapters = new Map([['claude', new ClaudeAcpAdapter([process.execPath, resolve('test/fixtures/fake-acp.mjs')])]]);
   const manager = new ThreadManager(store, adapters, new Workdirs([dir], join(dir, 'dirs')), new AttachmentStore(dir));
@@ -40,15 +41,15 @@ async function setup(options: { executable?: string; timeoutMs?: number; start?:
   const server = createHttpServer({ manager, push, token: 'test', version: 'test', webDir: null });
   await new Promise<void>(r => server.listen(0, '127.0.0.1', r));
   const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-  const thread = await manager.createThread({ agent: 'claude', cwd: dir, title: 'Reminder' });
+  const thread = reopen ? store.getThread(reopen.threadId)! : await manager.createThread({ agent: 'claude', cwd: dir, title: 'Reminder' });
   const calls = () => readFileSync(log, 'utf8').trim().split('\n').filter(Boolean).map(x => JSON.parse(x));
   const sent = () => calls().filter(x => x.args[0] === 'im');
   const emit = (type: EventType, data: Record<string, unknown> = {}, turnId = 'turn') => (manager as any).emitThreadEvent(thread.id, turnId, type, data);
   const api = (path: string, method = 'GET', body?: unknown) => fetch(base + '/api/push/' + path, { method, headers: { Authorization: 'Bearer test', 'Content-Type': 'application/json' }, ...(body ? { body: JSON.stringify(body) } : {}) });
   const cli = (args: string[], extra = {}) => exec(process.execPath, [resolve('bin/loopx-context'), ...args], { env: { ...process.env, ...service.environment(thread.id), ...extra } });
-  return { dir, store, manager, push, service, thread, emit, api, cli, calls, sent, config, base, at: () => now, advance: (ms: number) => { now += ms; }, async close() {
+  return { dir, store, manager, push, service, thread, emit, api, cli, calls, sent, config, base, at: () => now, advance: (ms: number) => { now += ms; }, async close(keepDir = false) {
     push.dispose(); await service.dispose(); await manager.shutdown();
-    await new Promise<void>(r => socket.close(() => r())); await new Promise<void>(r => server.close(() => r())); store.close(); rmSync(dir, { recursive: true, force: true });
+    await new Promise<void>(r => socket.close(() => r())); await new Promise<void>(r => server.close(() => r())); store.close(); if (!keepDir) rmSync(dir, { recursive: true, force: true });
   } };
 }
 test('push settings persist, test uses bot argv/stdin, safe links, scrubbed environment and metadata only', async () => {
@@ -115,6 +116,127 @@ test('a notice a minute after the last one is past the cooldown and, merging bei
     assert.match(h.sent()[1].input, /^\[LoopX\] 通知汇总 · 1 条\n/); assert.match(h.sent()[1].input, /next minute/);
     assert.ok((await records(h)).every(record => record.result === 'sent' && record.reason === null));
     assert.equal((await h.push.status()).dropped, 0);
+  } finally { await h.close(); }
+});
+
+for (const restart of ['none', 'before expiry', 'after expiry'] as const) {
+  test(`accepted digest delivers each notice once with SQLite restart: ${restart}`, async () => {
+    let alarm: { ms: number; fire: () => void } | undefined;
+    const timer = (fire: () => void, ms: number) => { alarm = { ms, fire }; return () => { alarm = undefined; }; };
+    const start = night(12);
+    let h = await setup({ start, timer });
+    const reopen = async (at: number) => {
+      const source = { dir: h.dir, threadId: h.thread.id };
+      await h.close(true);
+      h = await setup({ start: at, timer }, source);
+    };
+    try {
+      h.push.putSettings({ enabled: true, recipient: 'first-recipient' });
+      h.manager.notice(h.thread.id, 'first notice');
+      await h.push.settle();
+      h.advance(61_000);
+      const second = h.manager.notice(h.thread.id, 'second notice');
+      const key = `${h.thread.id}:${second.seq}`;
+      assert.equal((await records(h)).find(r => r.key === key)?.reason, 'coalesced');
+      assert.equal(h.sent().length, 1);
+
+      if (restart !== 'none') await reopen(start + (restart === 'before expiry' ? 2 : 11) * MINUTE);
+      if (restart !== 'after expiry') {
+        const remaining = start + 10 * MINUTE - h.at();
+        assert.equal(alarm?.ms, remaining);
+        assert.equal(h.sent().length, 1);
+        h.advance(remaining);
+        alarm!.fire();
+      }
+      await wait(() => h.sent().length === 2);
+      await h.push.settle();
+      assert.equal((await records(h)).find(r => r.key === key)?.result, 'sent');
+      await reopen(start + DAY);
+      await h.push.settle();
+      const sent = h.sent();
+      assert.equal(sent.length, 2);
+      assert.match(sent[0].input, /first notice/);
+      assert.match(sent[1].input, /通知汇总 · 1 条/);
+      assert.match(sent[1].input, /second notice/);
+      assert.equal(sent[1].args[sent[1].args.indexOf('--user-id') + 1], 'first-recipient');
+      assert.equal(new Set(sent.map(call => call.args.at(-1))).size, 2);
+    } finally { await h.close(); }
+  });
+}
+
+test('a queued digest retains its signed-in recipient across a login change and restart', async () => {
+  let h = await setup({ start: night(12) });
+  try {
+    h.push.putSettings({ enabled: true });
+    h.manager.notice(h.thread.id, 'first notice');
+    await h.push.settle();
+    h.advance(61_000);
+    writeFileSync(h.config, JSON.stringify({ openId: 'accepted-recipient' }));
+    h.manager.notice(h.thread.id, 'second notice');
+    await h.push.settle();
+    const source = { dir: h.dir, threadId: h.thread.id };
+    const config = h.config;
+    await h.close(true);
+    writeFileSync(config, JSON.stringify({ openId: 'another-recipient' }));
+    h = await setup({ start: night(13) }, source);
+    await h.push.settle();
+    const sent = h.sent();
+    assert.equal(sent.length, 2);
+    assert.equal(sent[1].args[sent[1].args.indexOf('--user-id') + 1], 'accepted-recipient');
+  } finally { await h.close(); }
+});
+
+test('an interrupted digest retries the same payload and key to its original recipient', async () => {
+  let h = await setup({ start: night(12) });
+  try {
+    h.push.putSettings({ enabled: true, cardEnabled: false });
+    h.manager.notice(h.thread.id, 'first notice');
+    await h.push.settle();
+    h.advance(61_000);
+    h.manager.notice(h.thread.id, 'second notice');
+    writeFileSync(h.config, JSON.stringify({ timeout: true }));
+    h.advance(10 * MINUTE);
+    void h.push.settle();
+    await wait(() => h.sent().length === 2);
+    const source = { dir: h.dir, threadId: h.thread.id };
+    const config = h.config;
+    await h.close(true);
+    writeFileSync(config, JSON.stringify({ openId: 'another-recipient' }));
+    h = await setup({ start: night(13) }, source);
+    await h.push.settle();
+    const sent = h.sent();
+    assert.equal(sent.length, 3);
+    assert.deepEqual(sent[2], sent[1]);
+    assert.match(sent[2].input, /second notice/);
+    assert.equal(sent[2].args[sent[2].args.indexOf('--user-id') + 1], 'test-recipient');
+  } finally { await h.close(); }
+});
+
+for (const clear of [true, false]) test(`an overdue digest resumes through quiet hours and can be cleared: ${clear}`, async () => {
+  let h = await setup({ start: night(22, 55) });
+  try {
+    h.push.putSettings({ enabled: true, recipient: 'first-recipient', quietHours: { enabled: true, timeZone: 'UTC' } });
+    h.manager.notice(h.thread.id, 'first notice');
+    await h.push.settle();
+    h.advance(61_000);
+    h.manager.notice(h.thread.id, 'second notice');
+    h.push.putSettings({ recipient: 'another-recipient' });
+    const source = { dir: h.dir, threadId: h.thread.id };
+    await h.close(true);
+    h = await setup({ start: night(23, 5) }, source);
+    assert.equal(h.push.listHeld().count, 1);
+    assert.equal(h.sent().length, 1);
+    if (clear) h.push.clearHeld();
+    await h.close(true);
+    h = await setup({ start: night(9, 0, 9) }, source);
+    await h.push.settle();
+    const sent = h.sent();
+    assert.equal(sent.length, clear ? 1 : 2);
+    if (!clear) {
+      assert.match(sent[1].input, /免打扰期间暂存 · 1 条/);
+      assert.match(sent[1].input, /second notice/);
+      assert.equal(sent[1].args[sent[1].args.indexOf('--user-id') + 1], 'first-recipient');
+    }
   } finally { await h.close(); }
 });
 

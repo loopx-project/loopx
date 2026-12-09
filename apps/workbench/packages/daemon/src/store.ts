@@ -1073,6 +1073,10 @@ export class Store {
     this.db.prepare('INSERT INTO hub_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').run(key, JSON.stringify(value));
   }
 
+  deleteHubSetting(key: string): void {
+    this.db.prepare('DELETE FROM hub_settings WHERE key = ?').run(key);
+  }
+
   coordinationRecords(): Array<{ id: string; data: string }> {
     this.db.exec('CREATE TABLE IF NOT EXISTS coordination (id TEXT PRIMARY KEY REFERENCES threads(id) ON DELETE CASCADE, data TEXT NOT NULL)');
     return this.db.prepare('SELECT id, data FROM coordination').all() as Array<{ id: string; data: string }>;
