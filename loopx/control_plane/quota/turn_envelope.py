@@ -306,6 +306,7 @@ def complete_turn_host_source(
         from ...command_invocation import current_loopx_cli_argv
 
         wire["original_context_readable"] = True
+        wire["model_context_read_command"] = f"{reader} --select '<pointer>'"
         wire["model_context_reader_argv"] = current_loopx_cli_argv()
     checked = _turn_envelope_result(operation, **wire,
                                  **({"required_write_scope": required_write_scope} if required_write_scope is not None else {}),

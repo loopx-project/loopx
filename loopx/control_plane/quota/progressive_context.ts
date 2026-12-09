@@ -1187,12 +1187,19 @@ export function prepareProgressiveContextDelivery(request: JsonObject, legacyFie
     sourceValues, undefined, true);
 }
 
+/** The caller publishes this view itself, or transports its exact path edits.
+ * Both routes use the same progressive selection and byte-cost decision. */
+export function statelessProgressiveView(request: JsonObject, plan: JsonObject,
+    values: ProjectionSourceValues = new WeakMap()): ReturnType<typeof requiredNativeContext> {
+  return requiredNativeContext(request, values, retainReadyAuthoring(plan));
+}
+
 /** Stateless presentation uses the same plan without inventing a native session,
  * retained baseline or admission identity. Hosts may add delta independently. */
 export function prepareProgressiveContext(request: JsonObject, plan?: JsonObject,
     navigate?: (context: JsonObject) => JsonObject | undefined): JsonObject {
   const values: ProjectionSourceValues = new WeakMap();
-  const required = requiredNativeContext(request, values, retainReadyAuthoring(plan ?? contextProjectionPlan(request)));
+  const required = statelessProgressiveView(request, plan ?? contextProjectionPlan(request), values);
   const {operation: _operation, source_edits: _edits, source_number_tokens: _numbers, ...source} = request;
   const navigation = navigate?.(required.context);
   return {

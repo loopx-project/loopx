@@ -42,7 +42,7 @@ from .driver import (
     COMPLETE_TURN_PLAN_SCHEMA_VERSION,
     selected_turn_todo, turn_host_lineage,
 )
-from .decision_capture import StagedTurnDecisionCapture, stage_turn_decision_capture
+from .decision_capture import LocalChatHostRunner, StagedTurnDecisionCapture, stage_turn_decision_capture
 from .epoch_prefetch import (
     attach_epoch_metadata_to_journal,
     attach_turn_replay_epoch_metadata,
@@ -259,6 +259,7 @@ def _prepare_host_dispatch(
         capture = stage_turn_decision_capture(
             journal["plan"] if journal is not None else plan, journal_path=journal_path,
             decision=decision, existing_journal=journal is not None,
+            local_capture_reader=isinstance(runner, LocalChatHostRunner),
         )
         # Recovery revalidates the session and retry guidance for this attempt.
         # Capture only owns the original work source.

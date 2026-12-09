@@ -466,7 +466,13 @@ def test_managed_session_turn_executes_and_commits_on_oar_agy_cli(
         "work_evidence": ["managed-source.txt contains ready"],
         "validation_evidence": ["Independent validator checked managed-source.txt"],
     }
-    fake_client = _FakeOarClient(responses=["Initial chat ok.", json.dumps(candidate)])
+    observation_result = {
+        "result_kind": "wait", "classification": "observation",
+        "summary": "Observed the source.", "next_action": "Validate it.",
+    }
+    fake_client = _FakeOarClient(responses=[
+        "Initial chat ok.", json.dumps(observation_result), json.dumps(candidate),
+    ])
     monkeypatch.setattr("loopx.chat.oar_chat_adapter.default_oar_client", lambda: fake_client)
 
     session, _ = runtime.open_session(
@@ -514,6 +520,12 @@ def test_managed_session_turn_executes_and_commits_on_oar_agy_cli(
     runtime.adapters.pop(session["session_id"]).close_session()
     prompt_count_before = len(fake_client.prompts)
 
+    observed, created = service.submit(
+        session["session_id"], agent_id=actor["agent_id"], operation_id="oar-observe", todo_id=todo_id,
+    )
+    assert created
+    assert finish(runtime, observed)["response"]["native_loopx"]["effects"]["host_invoked"]
+
     accepted, created = service.submit(
         session["session_id"],
         agent_id=actor["agent_id"],
@@ -527,7 +539,12 @@ def test_managed_session_turn_executes_and_commits_on_oar_agy_cli(
     assert result["effects"]["host_invoked"] is True
     assert result["effects"]["quota_spent"] is True
     assert result["validation"]["status"] == "passed"
-    assert len(fake_client.prompts) == prompt_count_before + 1
+    assert len(fake_client.prompts) == prompt_count_before + 2
+
+    cold, warm = [str(row["input"]) for row in fake_client.prompts[-2:]]
+    assert "Turn request:" in cold and '"context_read":' in cold
+    assert '"continuity_basis":"captured_file"' in warm
+    assert len(warm.encode()) < len(cold.encode())
 
     # Verify honest sandbox_policy disclosure on turn.started event.
     events = store.events_after(session["session_id"], accepted["turn_id"], None)
@@ -548,7 +565,7 @@ def test_managed_session_turn_executes_and_commits_on_oar_agy_cli(
         todo_id=todo_id,
     )
     assert replay_created is False
-    assert len(fake_client.prompts) == prompt_count_before + 1
+    assert len(fake_client.prompts) == prompt_count_before + 2
 
 
 @pytest.mark.parametrize(

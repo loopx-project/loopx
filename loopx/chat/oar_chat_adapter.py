@@ -106,6 +106,7 @@ class OarChatAdapter:
     _oar_session_key: str | None = field(default=None, init=False, repr=False)
     _turns: OarChatTurns = field(default_factory=OarChatTurns, init=False, repr=False)
     _unhealthy: bool = field(default=False, init=False, repr=False)
+    context_generation: str = field(default_factory=lambda: uuid.uuid4().hex, init=False, repr=False)
     _turn_prompt_primed: bool = field(default=False, init=False, repr=False)
     _launch_guard: Callable[[], AbstractContextManager[None]] | None = field(default=None, init=False, repr=False)
     lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
@@ -415,6 +416,8 @@ class OarChatAdapter:
                 emit("agent.phase", {"label": f"{self.display_name} 正在调用工具"})
             elif kind == "reasoning":
                 emit("agent.phase", {"label": f"{self.display_name} 正在思考"})
+            elif kind in {"context_compaction", "contextCompaction", "compacted"}:
+                self.context_generation = uuid.uuid4().hex
             elif kind == "text_delta" and is_oar_root_event(event, self.session_id):
                 chunk = str(event.get("text") or "")
                 parts.append(chunk)
@@ -480,6 +483,8 @@ class OarChatAdapter:
 
         native_id = str(prompt_result.get("native_session_id") or "")
         if native_id:
+            if native_id != self.session_id:
+                self.context_generation = uuid.uuid4().hex
             self.session_id = native_id
 
         run_kind = str(prompt_result.get("kind") or "")

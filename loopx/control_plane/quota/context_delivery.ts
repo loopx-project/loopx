@@ -173,7 +173,7 @@ function splitContext(context: JsonObject, binding: JsonObject): Split {
 
 /** The projection surface is a transport binding, never a new admission mode.
  * Keep one exact codec for quota and Turn; source-only callers use the same codec. */
-const SURFACES = ["work_context", "quota_packet", "turn_envelope", "complete_turn"] as const;
+const SURFACES = ["work_context", "quota_packet", "turn_envelope", "complete_turn", "managed_model_input"] as const;
 type Surface = typeof SURFACES[number];
 type Delta = {value: unknown} | {from: Path; edit?: Delta} | {changed?: Record<string, Delta>; values?: Record<string, unknown>; removed?: string[]}
   | {items: Record<string, Delta>; values?: Record<string, unknown>; length?: number};
@@ -194,6 +194,35 @@ const REUSABLE_PACKET_FIELDS = new Set([
   "planning_horizon", "autonomous_replan_obligation", "replan_action_packet", "bounded_research_frontier",
   "action_portfolio", "autonomous_replan_decision", "active_state_next_action",
 ]);
+
+const KNOWN_MANAGED_REQUEST_KEYS = new Set([
+  "schema_version", "source_schema_version", "turn_key", "route", "session",
+  "result_contract", "source_decision_hash", "detail_ref", "task_context",
+]);
+
+const MANAGED_FRESH_TASK_CONTROL_KEYS = [
+  "goal_id", "decision", "effective_action", "should_run",
+  "normal_delivery_allowed", "recovery_delivery_allowed", "workspace_repair_allowed",
+  "requires_user_action", "action_required", "blocked_action_scope",
+] as const;
+
+const KNOWN_MANAGED_TASK_CONTEXT_KEYS = new Set([
+  ...REUSABLE_PACKET_FIELDS,
+  ...MANAGED_FRESH_TASK_CONTROL_KEYS,
+  "ok", "status_health_ok", "mode", "quota", "state", "safe_bypass_allowed",
+  "safe_bypass_kind", "waiting_on", "status", "lifecycle_phase", "lifecycle_flags",
+  "latest_run_recommended_action", "execution_profile",
+  "self_repair_allowed", "capability_repair_allowed", "actionable_by_codex",
+  "agent_identity", "task_scope", "selected_todo",
+  "delivery_workspace_isolation", "interaction_contract",
+  "execution_preparation", "agent_context", "unavailable_context",
+  "context_details", "context_reference_instruction",
+  "capability_gate", "task_orchestration_contract", "execution_policy",
+]);
+
+const MANAGED_FRESH_AGENT_CHANNEL_KEYS = [
+  "primary_action", "must_attempt", "delivery_allowed", "quiet_noop_allowed",
+] as const;
 
 /** Current controls are forced into the change tree even when equal. This avoids
  * duplicating them in both a fresh frame and a patch. Static authoring guidance
@@ -290,6 +319,48 @@ function freshPaths(context: JsonObject, surface: Surface, legacyQuotaFields: re
         "completeness", "detail_refs", "detail_refs_ref", "selection_contract"].includes(field)) paths.push([...path, field]);
     }
   };
+  if (surface === "managed_model_input") {
+    const packet = jsonObject(context.request);
+    const taskContext = jsonObject(packet?.task_context);
+    if (!packet || !taskContext || typeof context.instructions !== "string")
+      return {paths: [], valid: false};
+    for (const key of ["turn_key", "source_decision_hash", "route"] as const)
+      if (Object.hasOwn(packet, key)) paths.push(["request", key]);
+    const detailRef = jsonObject(packet.detail_ref);
+    if (detailRef && Object.hasOwn(detailRef, "context_read"))
+      paths.push(["request", "detail_ref", "context_read"]);
+    for (const key of Object.keys(packet))
+      if (!KNOWN_MANAGED_REQUEST_KEYS.has(key)) paths.push(["request", key]);
+    for (const key of MANAGED_FRESH_TASK_CONTROL_KEYS)
+      if (Object.hasOwn(taskContext, key)) paths.push(["request", "task_context", key]);
+    const selectedTodo = jsonObject(taskContext.selected_todo);
+    if (selectedTodo) {
+      for (const key of ["todo_id", "status"] as const)
+        if (Object.hasOwn(selectedTodo, key)) paths.push(["request", "task_context", "selected_todo", key]);
+    } else if (Object.hasOwn(taskContext, "selected_todo")) {
+      paths.push(["request", "task_context", "selected_todo"]);
+    }
+    const interaction = jsonObject(taskContext.interaction_contract);
+    if (interaction) {
+      const agent = jsonObject(interaction.agent_channel);
+      if (agent) {
+        for (const key of MANAGED_FRESH_AGENT_CHANNEL_KEYS)
+          if (Object.hasOwn(agent, key))
+            paths.push(["request", "task_context", "interaction_contract", "agent_channel", key]);
+        if (Array.isArray(agent.required_reads) && agent.required_reads.length > 0)
+          paths.push(["request", "task_context", "interaction_contract", "agent_channel", "required_reads"]);
+      }
+      const user = jsonObject(interaction.user_channel);
+      if (user && Object.hasOwn(user, "action_required"))
+        paths.push(["request", "task_context", "interaction_contract", "user_channel", "action_required"]);
+    }
+    for (const key of Object.keys(taskContext))
+      if (!KNOWN_MANAGED_TASK_CONTEXT_KEYS.has(key) && !legacyQuotaFields.includes(key))
+        paths.push(["request", "task_context", key]);
+    for (const key of Object.keys(context))
+      if (key !== "instructions" && key !== "request") paths.push([key]);
+    return {paths, valid: true};
+  }
   if (surface === "work_context") work(context, []);
   else if (surface === "turn_envelope") {
     for (const [key, value] of Object.entries(context)) {
@@ -649,10 +720,10 @@ export function encodeContextDelivery(request: JsonObject, legacyQuotaFields: re
   const depth = baseline?.ancestry;
   if (!Number.isSafeInteger(depth) || Number(depth) < 0 || Number(depth) >= MAX_ANCESTRY) return fullResult("full_refresh_due");
   const before = freshPaths(prior, surface, legacyQuotaFields, binding), after = freshPaths(context, surface, legacyQuotaFields, target);
-  if (!fileBacked && (!before.valid || !after.valid)) return fullResult("source_not_reusable");
+  if ((!fileBacked || surface === "managed_model_input") && (!before.valid || !after.valid)) return fullResult("source_not_reusable");
   // The presentation owner may require navigation without opening the base.
   // This does not turn file continuity into confirmed model delivery.
-  const changes = changeTree(prior, context, fileBacked ? fileNavigation : after.paths, fileBacked,
+  const changes = changeTree(prior, context, fileBacked && surface !== "managed_model_input" ? fileNavigation : after.paths, fileBacked,
     {identity, before: ["baseline", "context"], after: ["context"], immutableSource,
       ...(request.source_edits === true ? {values} : {})});
   const delta: JsonObject = {schema_version: VERSION, mode: "delta", target, base: binding,
@@ -715,15 +786,15 @@ export function restoreContextDelivery(request: JsonObject, legacyQuotaFields: r
         || !Number.isSafeInteger(baseline.ancestry) || Number(baseline.ancestry) < 0
         || delivery.ancestry !== Number(baseline.ancestry) + 1 || Number(delivery.ancestry) > MAX_ANCESTRY) return fallback();
     const before = freshPaths(context, surface, legacyQuotaFields, base), after = freshPaths(currentContext, surface, legacyQuotaFields, target);
-    if (!fileBacked && (!before.valid || !after.valid)) return fallback();
+    if ((!fileBacked || surface === "managed_model_input") && (!before.valid || !after.valid)) return fallback();
     const currentChanges = (paths: Path[]) => changeTree(context, currentContext, paths, fileBacked,
       {identity, before: ["baseline", "context"], after: ["current", "context"], immutableSource: request,
         ...(request.source_edits === true ? {values} : {})});
     const wireIdentity = contextProjectionIdentity(request, {changes: delivery.changes}, request.source_number_tokens, values);
     const matches = (changes: ReturnType<typeof changeTree>) =>
       contextProjectionIdentity(request, {changes}, request.source_number_tokens, values) === wireIdentity;
-    const navigation = fileBacked ? fileNavigationPaths(currentContext) : [];
-    const encodings = [fileBacked ? navigation : after.paths];
+    const navigation = fileBacked && surface !== "managed_model_input" ? fileNavigationPaths(currentContext) : [];
+    const encodings = [fileBacked && surface !== "managed_model_input" ? navigation : after.paths];
     if (navigation.length > 1) encodings.push([UNREAD_INDEX_PATH]); // Earlier progressive captures.
     if (navigation.length) encodings.push([]); // Ordinary file codec without progressive navigation.
     let expected: ReturnType<typeof currentChanges> | undefined;

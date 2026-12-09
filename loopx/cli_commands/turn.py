@@ -308,6 +308,7 @@ def _handle_turn_command_scoped(
             if expected_role_launch is not None and expected_role_launch != role_launch_fingerprint:
                 raise CodexRoleReviewChangedError("the reviewed role launch changed before execution")
         delegated_context = None
+        turn_execution_config: dict[str, Any] | None = None
         if cli_start_replay is None and getattr(args, "delegation_context_json", None) is not None:
             if getattr(args, "resume_turn_key", None):
                 raise ValueError("--delegation-context-json supplies fresh input; resume uses its original captured context")
@@ -595,6 +596,10 @@ def _handle_turn_command_scoped(
                 prepare_planned_iteration_context_for_strategy,
                 resolve_context_strategy_config,
             )
+            from ..capabilities.explore.turn_research_hooks import (
+                prepare_planned_iteration_context_for_research_mode,
+                resolve_turn_execution_config_for_goal,
+            )
 
             strategy_config = resolve_context_strategy_config(
                 cli_mode=getattr(args, "context_strategy_mode", None),
@@ -602,6 +607,14 @@ def _handle_turn_command_scoped(
                 registry_path=registry_path,
                 goal_id=args.goal_id,
                 decision=decision,
+            )
+            turn_execution_config = resolve_turn_execution_config_for_goal(
+                cli_fold_mode=getattr(args, "fold_mode", None),
+                cli_semantic_unit_fold=getattr(args, "semantic_unit_fold_json", None),
+                cli_research_mode=getattr(args, "research_mode", None),
+                cli_research_mode_json=getattr(args, "research_mode_json", None),
+                registry_path=registry_path,
+                goal_id=args.goal_id,
             )
             selected_todo_id = str((decision.get("selected_todo") or {}).get("todo_id") or "")
             effective_iteration_context, _staged_handoff = prepare_planned_iteration_context_for_strategy(
@@ -616,6 +629,17 @@ def _handle_turn_command_scoped(
                 resume_requested=resume_requested,
                 resume_turn_key=getattr(args, "resume_turn_key", None),
                 persist_backup=False,
+            )
+            effective_iteration_context, _research_fork_pending = (
+                prepare_planned_iteration_context_for_research_mode(
+                    runtime_root=runtime_root,
+                    goal_id=args.goal_id,
+                    agent_id=args.agent_id,
+                    requested_iteration_context=effective_iteration_context,
+                    research_mode_config=turn_execution_config.get("research_mode"),
+                    resume_requested=resume_requested,
+                    resume_turn_key=getattr(args, "resume_turn_key", None),
+                )
             )
 
             inspect_codex_binding = (
@@ -683,6 +707,7 @@ def _handle_turn_command_scoped(
                 args.turn_command == "run-once"
                 and getattr(args, "execute", False)
                 and _staged_handoff is not None
+                and _research_fork_pending is None
                 and args.iteration_context == "resume"
                 and effective_iteration_context == "fresh"
             )
@@ -700,6 +725,8 @@ def _handle_turn_command_scoped(
                     # Turn keeps this locator and its original captured request.
                     target_payload["delegation_operation_locator"] = json.loads(args.delegation_context_json)
                 target_payload["managed_executor"] = managed_executor_cli_binding(args, environ=operator_environ)
+                if turn_execution_config.get("active") is True:
+                    target_payload["turn_execution_config"] = dict(turn_execution_config["projection"])
 
             _bind_plan_runtime_metadata(payload)
             if (
@@ -724,6 +751,7 @@ def _handle_turn_command_scoped(
                         **strategy_config,
                         "finalize_auto_epoch_reset": auto_epoch_reset_candidate,
                     },
+                    research_mode_config=turn_execution_config.get("research_mode"),
                 )
                 cs_readback = (
                     payload.get("context_strategy_state")
@@ -757,6 +785,7 @@ def _handle_turn_command_scoped(
                                 **strategy_config,
                                 "finalize_auto_epoch_reset": False,
                             },
+                            research_mode_config=turn_execution_config.get("research_mode"),
                         )
             capability_action = payload.get("capability_action")
             if isinstance(capability_action, dict):
@@ -826,6 +855,7 @@ def _handle_turn_command_scoped(
                 recorded_execution_context=recorded_execution_context,
                 native_task_validator=native_task_validator,
                 cli_start_replay=cli_start_replay,
+                turn_execution_config=turn_execution_config,
                 terminal_role_replay=terminal_role_replay,
             )
             if payload.get("status") == "preview" and role_launch_fingerprint is not None:

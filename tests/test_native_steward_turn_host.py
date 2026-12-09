@@ -195,6 +195,27 @@ def test_managed_task_without_declared_checks_can_investigate_in_original_sessio
         assert service.inspect(other["session_id"], operation_id="observe")["turn"] is None
 
 
+def test_managed_model_input_reaches_resumed_native_turn(steward, tmp_path, monkeypatch):
+    service, session, actor, todo, _, capture = managed_fixture(
+        steward, tmp_path, monkeypatch, provider="sqlite", validator=False,
+        candidate={"result_kind": "wait", "classification": "observation",
+                   "summary": "Recorded one observation.", "next_action": "Continue observing."})
+    offset = capture.stat().st_size
+    for operation in ("first-sample", "second-sample"):
+        submitted, created = service.submit(session["session_id"], agent_id=actor["agent_id"],
+            operation_id=operation, todo_id=todo)
+        assert created
+        assert finish(steward[1], submitted)["response"]["native_loopx"]["effects"]["host_invoked"]
+    calls = [json.loads(line) for line in capture.read_bytes()[offset:].splitlines()]
+    prompts = [row["params"]["input"][0]["text"] for row in calls if row["method"] == "turn/start"]
+    assert len(prompts) == 2
+    assert "Turn request:" in prompts[0]
+    assert '"continuity_basis":"captured_file"' in prompts[1]
+    assert '"goal_boundary":' in prompts[1]
+    assert '"requires_parent_approval":' in prompts[1]
+    assert len(prompts[1].encode()) < len(prompts[0].encode())
+
+
 @pytest.mark.parametrize("declared", [True, False])
 def test_managed_task_reports_its_observed_blocker_and_next_action(steward, tmp_path, monkeypatch, declared):
     summary = "The verification input is missing."

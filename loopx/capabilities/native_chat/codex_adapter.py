@@ -1043,6 +1043,10 @@ class CodexAppServerAdapter:
                 "agent_service_tier": getattr(self.session, "service_tier", None)}
 
     @property
+    def context_generation(self) -> str:
+        return self.session.context_generation
+
+    @property
     def upstream_thread_id(self) -> str:
         return self.session.thread_id
 
