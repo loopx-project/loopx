@@ -193,6 +193,7 @@ function AgentConversations({ goalId, agentId, token, binding, directReader, act
     select(row);
   }
 
+  const lastMessageAt = view.kind === 'history' ? view.messages.at(-1)?.createdAt : null;
   return <div className="goal-files-reader">
     {externalThreads.length > 0 && <ul className="goal-files-list" data-external-conversations="true">
       {externalThreads.map((row, index) => {
@@ -209,6 +210,9 @@ function AgentConversations({ goalId, agentId, token, binding, directReader, act
     {selected && <div className="original-selection">
       <button type="button" className="ghost" onClick={() => choose(null)}>{t('common.back')}</button>
       <small>{selected.sessionId}</small>
+      {selected.createdAt && <span>{t('loopx.original.created')} <time dateTime={selected.createdAt}>{formatDateTime(selected.createdAt)}</time></span>}
+      {lastMessageAt && Number.isFinite(Date.parse(lastMessageAt)) &&
+        <span>{t('loopx.original.lastMessage')} <time dateTime={lastMessageAt}>{formatDateTime(lastMessageAt)}</time></span>}
     </div>}
     {view.kind === 'loading' && <p role="status" className="goal-empty">{t('common.loading')}</p>}
     {view.kind === 'error' && <p role="alert" className="goal-failure">{t('loopx.original.error')} <button type="button" className="ghost" onClick={() => retry(n => n + 1)}>{t('common.retry')}</button></p>}
@@ -223,11 +227,11 @@ function AgentConversations({ goalId, agentId, token, binding, directReader, act
     {view.kind === 'history' && (view.messages.length ? <ol className="original-messages">{(directReader ? newestTurnsFirst(view.messages) : view.messages).map(message =>
       <li key={message.id}>
         <header className="original-message-meta">
-          <strong>{message.role === 'agent' ? agentId : message.origin === 'native_loopx' ? 'LoopX' : t('markdown.you')}</strong>
+          <strong>{message.role === 'error' ? t('status.error') : message.role === 'agent' ? agentId : message.origin === 'native_loopx' ? 'LoopX' : t('markdown.you')}</strong>
           {message.createdAt && Number.isFinite(Date.parse(message.createdAt)) &&
             <time dateTime={message.createdAt}>{formatDateTime(message.createdAt)}</time>}
         </header>
-        {message.role === 'agent'
+        {message.role === 'error' ? <p className="goal-failure">{message.text}</p> : message.role === 'agent'
           ? <EntityMarkdown className="markdown original-answer" text={message.text} />
           : <p className="original-prompt">{message.text}</p>}
       </li>)}</ol>

@@ -7,6 +7,7 @@ export interface OriginalConversation {
   goalId: string;
   agentId: string;
   instance: string | null;
+  createdAt?: string;
   updatedAt: string | null;
   transcriptRevision?: string | null;
 }
@@ -53,6 +54,7 @@ export async function originalConversations(goalId: string, agentId: string, tok
       agentId,
       instance,
       sessionId: row.session_id,
+      ...(typeof row.created_at === 'string' && Number.isFinite(Date.parse(row.created_at)) ? { createdAt: row.created_at } : {}),
       updatedAt: typeof row.updated_at === 'string' ? row.updated_at : null,
       transcriptRevision: parseTranscriptRevision(row.transcript_revision),
     };

@@ -1086,7 +1086,8 @@
 .goal-task-gate p { margin: 0; }
 .goal-task-gate-next { color: var(--muted); font-size: 12px; }
 
-.original-selection { display: flex; align-items: center; gap: 8px; }
+.original-selection { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; }
+.original-selection > span { color: var(--muted); font-size: 13px; font-variant-numeric: tabular-nums; }
 .original-selection small { color: var(--muted); overflow-wrap: anywhere; }
 .original-messages { list-style: none; padding: 0; margin: 0; }
 .original-messages > li { border-block-end: 1px solid var(--border); padding-block: 8px; }
