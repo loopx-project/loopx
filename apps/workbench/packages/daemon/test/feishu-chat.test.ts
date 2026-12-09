@@ -2146,16 +2146,16 @@ test('QR setup timeout terminates its process and clears the authorization link'
 });
 
 /** A push and the chat, wired the way the daemon wires them: the push subscribes first, and stands back for what the chat announces. */
-async function pair(config: Record<string, unknown> = {}) {
+async function pair(config: Record<string, unknown> = {}, pushOpenId = 'ou_owner') {
   const dir = mkdtempSync(join(tmpdir(), 'loochat-pair-'));
   const chatLog = join(dir, 'chat.ndjson'), chatConfig = join(dir, 'chat.json'), script = join(dir, 'events.ndjson');
   const pushLog = join(dir, 'push-calls'), pushConfig = join(dir, 'push-config');
-  writeFileSync(chatLog, ''); writeFileSync(script, ''); writeFileSync(chatConfig, JSON.stringify(config)); writeFileSync(pushLog, ''); writeFileSync(pushConfig, '{}');
+  writeFileSync(chatLog, ''); writeFileSync(script, ''); writeFileSync(chatConfig, JSON.stringify(config)); writeFileSync(pushLog, ''); writeFileSync(pushConfig, JSON.stringify({ openId: pushOpenId }));
   const store = new Store(dir);
   const adapters = new Map([['claude', new ClaudeAcpAdapter([process.execPath, resolve('test/fixtures/fake-acp.mjs')])]]);
   const manager = new ThreadManager(store, adapters, new Workdirs([dir], join(dir, 'dirs')), new AttachmentStore(dir));
   const push = new PushService(store, manager, { executable: resolve('test/fixtures/fake-lark-cli.mjs'), timeoutMs: 1000, retryMs: 1,
-    env: { ...process.env, FAKE_LARK_LOG: pushLog, FAKE_LARK_CONFIG: pushConfig }, covered: event => chat.isCoveringTurn(event) });
+    env: { ...process.env, FAKE_LARK_LOG: pushLog, FAKE_LARK_CONFIG: pushConfig }, chatRecipient: event => chat.coveringRecipient(event) });
   const chat = new FeishuChat(store, manager, { executable: resolve('test/fixtures/fake-lark-feishu.mjs'), timeoutMs: 1000, retryMs: 20, setupTimeoutMs: 3000,
     env: { ...process.env, FAKE_LARK_LOG: chatLog, FAKE_LARK_CONFIG: chatConfig, FAKE_LARK_EVENTS: script }, onCarryFailed: event => push.coverFailed(event) });
   const chatCalls = (): Call[] => readFileSync(chatLog, 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line));
@@ -2188,15 +2188,70 @@ test('while the chat is live and carries a turn, the push stands back for its wa
     await h.manager.startTurn(alone.id, { text: 'approve alone' });
     await wait(() => h.pushes().length === 1, 'the push for the uncarried turn');
     assert.match(h.pushes()[0].input, /等你批准 · From the web/); assert.match(h.pushes()[0].input, new RegExp(`/#/thread/${alone.id}`));
-    assert.equal(h.chat.isCoveringTurn({ threadId: alone.id, turnId: null, news: 'waiting', quiet: false }), false);
+    assert.equal(h.chat.coveringRecipient({ threadId: alone.id, turnId: null, news: 'waiting', quiet: false }), null);
     // A failure of a carried turn is answered in the chat too.
     h.deliver(event('om_flaky', 'flaky')); await wait(() => h.replies().length === 2, 'the failure notice');
     assert.match(h.replies()[1].input, /这一轮没跑完/); await pause(150);
     assert.deepEqual(outcome((await h.push.status()).records[0]), ['failure', 'dropped', 'covered_by_feishu_chat']);
     assert.equal(h.pushes().length, 1);
     // The carried turn was already told once: a later wait of it is not the chat's to announce.
-    assert.equal(h.chat.isCoveringTurn({ threadId, turnId: String(approval.turnId), news: 'waiting', quiet: false }), false);
-    assert.equal(h.chat.isCoveringTurn({ threadId, turnId: String(approval.turnId), news: 'failure', quiet: false }), true, 'a failure is always answered');
+    assert.equal(h.chat.coveringRecipient({ threadId, turnId: String(approval.turnId), news: 'waiting', quiet: false }), null);
+    assert.equal(h.chat.coveringRecipient({ threadId, turnId: String(approval.turnId), news: 'failure', quiet: false }), 'ou_owner', 'a failure is always answered');
+  } finally { await h.close(); }
+});
+
+for (const [setting, identity, sends, result, reason] of [
+  ['ou_owner', 'ou_oncall', [], 'dropped', 'covered_by_feishu_chat'],
+  ['ou_oncall', 'ou_owner', ['ou_oncall'], 'sent', null],
+  ['', 'ou_owner', [], 'dropped', 'covered_by_feishu_chat'],
+  ['', 'ou_oncall', ['ou_oncall'], 'sent', null],
+  ['', '', [], 'failed', 'recipient_missing'],
+] as const) {
+  test(`approval routing with push setting ${setting || 'unset'} and identity ${identity || 'unknown'}`, async () => {
+    const h = await pair({}, identity); try {
+      h.settings(); await h.live(); h.push.putSettings({ enabled: true, recipient: setting });
+      h.deliver(event('om_route', 'approve this'));
+      await wait(() => h.replies().length === 1, 'the chat approval');
+      assert.equal(flag(h.replies()[0], '--message-id'), 'om_route');
+      await h.push.settle();
+      assert.deepEqual((await h.push.status()).records.map(outcome), [['approval', result, reason]]);
+      assert.deepEqual(h.pushes().map((call: Call) => flag(call, '--user-id')), sends);
+    } finally { await h.close(); }
+  });
+}
+
+test('after an owner change, an echoed failure still replies to the original conversation', async () => {
+  const h = await pair(); try {
+    h.settings({ echoWeb: true }); await h.live();
+    h.deliver(event('om_original'));
+    await wait(async () => (await h.chat.status()).records.some(row => row.direction === 'out' && row.result === 'sent'));
+    const threadId = h.store.feishuThreadOf('om_original')!;
+    h.settings({ echoWeb: true, owner: 'ou_new' });
+    for (const [index, recipient] of ['ou_owner', 'ou_new'].entries()) {
+      const target = h.store.feishuLastOf(threadId);
+      h.push.putSettings({ enabled: true, recipient });
+      await h.manager.startTurn(threadId, { text: 'flaky' });
+      await wait(async () => (await h.chat.status()).records.filter(row => row.direction === 'out' && row.result === 'sent').length === index + 2);
+      assert.equal(flag(h.replies()[index + 1], '--message-id'), target);
+      await h.push.settle();
+      assert.deepEqual(outcome((await h.push.status()).records[0]), ['failure', index ? 'sent' : 'dropped', index ? null : 'covered_by_feishu_chat']);
+      assert.deepEqual(h.pushes().map((call: Call) => flag(call, '--user-id')), index ? ['ou_new'] : []);
+    }
+  } finally { await h.close(); }
+});
+
+test('a reply to a legacy Feishu link with unknown recipient leaves the push enabled', async () => {
+  const h = await pair(); try {
+    const thread = await h.manager.createThread({ agent: 'claude', cwd: h.dir });
+    h.store.db.exec('CREATE TABLE feishu_links (message_id TEXT PRIMARY KEY, chat_id TEXT, thread_id TEXT NOT NULL, at INTEGER NOT NULL)');
+    h.store.db.prepare('INSERT INTO feishu_links VALUES (?, ?, ?, ?)').run('om_legacy', 'oc_private', thread.id, 1);
+    h.settings({ echoWeb: true }); await h.live(); h.push.putSettings({ enabled: true });
+    await h.manager.startTurn(thread.id, { text: 'approve this' });
+    await wait(() => h.replies().length === 1, 'the chat approval');
+    assert.equal(flag(h.replies()[0], '--message-id'), 'om_legacy');
+    await h.push.settle();
+    assert.deepEqual((await h.push.status()).records.map(outcome), [['approval', 'sent', null]]);
+    assert.deepEqual(h.pushes().map((call: Call) => flag(call, '--user-id')), ['ou_owner']);
   } finally { await h.close(); }
 });
 
@@ -2207,7 +2262,7 @@ for (const [mode, echoWeb, carried] of [['busy-elsewhere', true, false], [undefi
       if (mode) await wait(async () => (await h.chat.status()).realtime === mode, mode); else await h.live();
       h.push.putSettings({ enabled: true });
       const thread = await h.manager.createThread({ agent: 'claude', cwd: h.dir, title: 'Began in Feishu' });
-      h.store.feishuLink('om_seed', 'oc_private', thread.id);
+      h.store.feishuLink('om_seed', 'oc_private', thread.id, 'ou_owner');
       await h.manager.startTurn(thread.id, { text: 'approve from the web' });
       await wait(() => h.store.listEventsOfType(thread.id, 'approval.request').length === 1, 'the approval');
       // A push the chat stands back from is settled the moment it is heard. One the chat leaves to it goes out in its own time, and is waited for.

@@ -14,7 +14,7 @@ import { ClaudeAcpAdapter } from '../src/adapters/claude.js';
 import { BorrowingService } from '../src/borrowing.js';
 import { borrowingServer } from '../src/borrowing-server.js';
 import { createHttpServer, listenPrivate } from '../src/http.js';
-import { PushService, type Coverage } from '../src/push.js';
+import { PushService, type ChatRecipient } from '../src/push.js';
 import type { EventType } from '../src/events.js';
 const exec = promisify(execFile);
 const wait = async (fn: () => boolean | Promise<boolean>) => { for (let i = 0; i < 500; i++) { if (await fn()) return; await new Promise(r => setTimeout(r, 10)); } throw new Error('timed out'); };
@@ -25,7 +25,7 @@ const night = (hour: number, minute = 0, day = 8) => Date.UTC(2026, 11, day, hou
 const cardCli = resolve('test/fixtures/fake-lark-card-cli.mjs');
 const cardOf = (call: { args: string[] }) => JSON.parse(call.args[call.args.indexOf('--content') + 1]);
 const records = async (h: { push: PushService }) => (await h.push.status()).records;
-async function setup(options: { executable?: string; timeoutMs?: number; start?: number; timer?: (fire: () => void, ms: number) => () => void; covered?: Coverage } = {}) {
+async function setup(options: { executable?: string; timeoutMs?: number; start?: number; timer?: (fire: () => void, ms: number) => () => void; chatRecipient?: ChatRecipient } = {}) {
   const { start, ...pushOptions } = options;
   const dir = mkdtempSync(join(tmpdir(), 'loochat-push-'));
   const log = join(dir, 'calls'), config = join(dir, 'config'); writeFileSync(log, ''); writeFileSync(config, '{}');
@@ -455,7 +455,7 @@ test('an idempotency key stays within the fifty characters Feishu takes, and is 
 
 test('when the chat reports giving up, only a push that stood back for it is said: one that went out is not repeated, nor is a wait settled meanwhile', async () => {
   // The connection down, the chat does not cover: the push went out itself, and a failed attempt of the chat's own adds nothing.
-  const own = await setup({ covered: () => false }); try {
+  const own = await setup({ chatRecipient: () => null }); try {
     own.push.putSettings({ enabled: true });
     own.emit('turn.started', {}, 'ask'); own.emit('input.request', { inputId: 'q' }, 'ask');
     await wait(() => own.sent().length === 1);
@@ -463,10 +463,11 @@ test('when the chat reports giving up, only a push that stood back for it is sai
     assert.equal(own.sent().length, 1, 'a push that went out is not said twice');
     assert.equal((await own.push.status()).records.length, 1);
   } finally { await own.close(); }
-  const chat = await setup({ covered: () => true }); try {
+  const chat = await setup({ chatRecipient: () => 'test-recipient' }); try {
     chat.push.putSettings({ enabled: true });
     chat.emit('turn.started', {}, 'first'); chat.emit('input.request', { inputId: 'q' }, 'first');
     const settled = chat.store.listEventsOfType(chat.thread.id, 'input.request')[0];
+    await chat.push.settle();
     assert.deepEqual((({ result, reason }) => [result, reason])((await records(chat))[0]), ['dropped', 'covered_by_feishu_chat']);
     // The person answered before the chat gave up: nothing is left to say.
     chat.emit('input.resolved', { inputId: 'q' }, 'first');
@@ -505,7 +506,7 @@ for (const late of [10 * MINUTE, 31 * MINUTE]) test(`an urgent push ${late === 1
 });
 
 test('a failure the chat gives up on long after is news, and costs a newer turn of the thread nothing of what it waits for', async () => {
-  const h = await setup({ covered: () => true }); try {
+  const h = await setup({ chatRecipient: () => 'test-recipient' }); try {
     h.push.putSettings({ enabled: true });
     h.emit('turn.started', {}, 'old'); h.emit('input.request', { inputId: 'q' }, 'old'); h.emit('turn.error', { message: 'private error' }, 'old');
     // A newer turn of the same thread is waiting by the time word comes that the chat could not say the old one's failure.

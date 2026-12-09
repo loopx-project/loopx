@@ -1025,14 +1025,19 @@ export class Store {
   }
   deleteTeam(id: string): void { this.db.prepare('DELETE FROM teams WHERE id = ?').run(id); }
 
+  private feishuTablesReady = false;
   /**
    * Feishu message -> thread. Both the owner's messages and the bot's replies are kept, so replying
    * to either one carries on the same thread. The table is created on first use.
    */
   private feishuTables(): void {
-    this.db.exec('CREATE TABLE IF NOT EXISTS feishu_links (message_id TEXT PRIMARY KEY, chat_id TEXT, thread_id TEXT NOT NULL, at INTEGER NOT NULL)');
+    if (this.feishuTablesReady) return;
+    this.db.exec('CREATE TABLE IF NOT EXISTS feishu_links (message_id TEXT PRIMARY KEY, chat_id TEXT, thread_id TEXT NOT NULL, at INTEGER NOT NULL, recipient TEXT)');
+    const columns = this.db.prepare('PRAGMA table_info(feishu_links)').all();
+    if (!columns.some(column => column.name === 'recipient')) this.db.exec('ALTER TABLE feishu_links ADD COLUMN recipient TEXT');
     this.db.exec('CREATE INDEX IF NOT EXISTS feishu_links_thread ON feishu_links (thread_id, at)');
     this.db.exec('CREATE TABLE IF NOT EXISTS feishu_seen (message_id TEXT PRIMARY KEY, at INTEGER NOT NULL)');
+    this.feishuTablesReady = true;
   }
   /** True the first time a message id is seen; Feishu redelivers events, and each message is handled once. */
   feishuSeen(messageId: string): boolean {
@@ -1041,9 +1046,14 @@ export class Store {
     this.db.prepare('DELETE FROM feishu_seen WHERE at < ?').run(now - 7 * 86_400_000);
     return this.db.prepare('INSERT OR IGNORE INTO feishu_seen (message_id, at) VALUES (?, ?)').run(messageId, now).changes > 0;
   }
-  feishuLink(messageId: string, chatId: string | null, threadId: string): void {
+  feishuLink(messageId: string, chatId: string | null, threadId: string, recipient: string | null = null): void {
     this.feishuTables();
-    this.db.prepare('INSERT OR REPLACE INTO feishu_links (message_id, chat_id, thread_id, at) VALUES (?, ?, ?, ?)').run(messageId, chatId, threadId, Date.now());
+    this.db.prepare('INSERT OR REPLACE INTO feishu_links (message_id, chat_id, thread_id, at, recipient) VALUES (?, ?, ?, ?, ?)').run(messageId, chatId, threadId, Date.now(), recipient);
+  }
+  feishuRecipientOf(messageId: string): string | null {
+    this.feishuTables();
+    const row = this.db.prepare('SELECT recipient FROM feishu_links WHERE message_id = ?').get(messageId);
+    return typeof row?.recipient === 'string' ? row.recipient : null;
   }
   feishuThreadOf(messageId: string): string | null {
     this.feishuTables();

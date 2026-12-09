@@ -36,11 +36,8 @@ export interface PushRecord {
 }
 /** A push that quiet hours kept back. It stays listed until cleared, also after a digest carried it. */
 export interface HeldPush { key: string; at: string; kind: PushKind; threadId: string | null; title: string; summary: string; released: boolean }
-/**
- * Whether the Feishu chat itself announces a waiting or failure event of a turn, which would make
- * a push say the same news twice.
- */
-export type Coverage = (event: { threadId: string; turnId: string | null; news: 'waiting' | 'failure'; quiet: boolean }) => boolean;
+/** The open ID of the person the chat will notify for this event, if known. */
+export type ChatRecipient = (event: { threadId: string; turnId: string | null; news: 'waiting' | 'failure'; quiet: boolean }) => string | null;
 
 type Resolved = PushSettings & { coalesceEnabled: boolean; quietHours: QuietHours; cardEnabled: boolean };
 type Identity = { cli: boolean; botReady: boolean; recipient: string; reason: string | null };
@@ -49,9 +46,9 @@ interface Payload { key: string; markdown: string; bare: string; card: PushCardI
 /** One push waiting for the digest that will carry it: routine ones that crowded together, or what quiet hours kept back. */
 interface Waiting { record: PushRecord; kind: PushKind; threadId: string | null; summary: string }
 interface Held extends Waiting { at: number; released: boolean }
-interface Item { marks: PushRecord[]; payload: Payload; settings: Resolved; brief?: { kind: BriefKind; text: string } }
+interface Item { marks: PushRecord[]; payload: Payload; settings: Resolved; identity?: Identity; brief?: { kind: BriefKind; text: string } }
 interface Options {
-  executable?: string; env?: NodeJS.ProcessEnv; timeoutMs?: number; retryMs?: number; now?: () => number; covered?: Coverage;
+  executable?: string; env?: NodeJS.ProcessEnv; timeoutMs?: number; retryMs?: number; now?: () => number; chatRecipient?: ChatRecipient;
   /** Calls `fire` after `ms` and returns what cancels it; the daemon's timer unless a test brings its own. */
   timer?: (fire: () => void, ms: number) => () => void;
 }
@@ -102,6 +99,7 @@ export class PushService {
   private readonly queue: Item[] = [];
   private readonly coalescer = new KeyedCoalescer<Waiting>();
   private readonly held: Held[] = [];
+  private readonly coverageChecks = new Map<string, Promise<void>>();
   /** The events this push stood back for because the Feishu chat was to say them. */
   private readonly stoodBack = new Set<string>();
   /** Pushes that limits took. One the Feishu chat said instead, or the person cleared, is not among them. */
@@ -230,6 +228,7 @@ export class PushService {
 
   /** Sends what its time has come for, and resolves once nothing is left in the queue. */
   async settle(): Promise<void> {
+    if (this.coverageChecks.size) await Promise.all(this.coverageChecks.values());
     if (this.stopped) return;
     const now = this.now(), settings = this.view();
     for (const flush of this.coalescer.due(now)) this.release(flush);
@@ -245,10 +244,14 @@ export class PushService {
   }
 
   /** The Feishu chat was to announce this event itself and could not: the push says it after all. */
-  coverFailed(ev: StoredEvent): void {
+  async coverFailed(ev: StoredEvent): Promise<void> {
+    // A chat reply can fail before the implicit push recipient has been resolved.
+    const key = `${ev.threadId}:${ev.seq}`;
+    const check = this.coverageChecks.get(key);
+    if (check) await check;
     if (this.stopped || !ev.threadId) return;
     // Only what this push stood back for comes here. A push that went out is not said twice, whatever became of the chat's own attempt.
-    if (!this.stoodBack.delete(`${ev.threadId}:${ev.seq}`)) return;
+    if (!this.stoodBack.delete(key)) return;
     const waiting = ev.type === 'approval.request' || ev.type === 'input.request';
     // A wait settled in the meantime, or whose turn moved on, is no longer news.
     if (waiting ? !this.waits.get(ev.threadId)?.has(String(ev.data.approvalId ?? ev.data.inputId)) : turnOutcome(ev)?.outcome !== 'error') return;
@@ -298,26 +301,38 @@ export class PushService {
       if (snoozed && Date.parse(snoozed) > this.now()) return;
     }
     if (!kind) return;
-    // The Feishu chat says it in the conversation itself, so a push would be the same news twice.
-    if (!again && news && this.options.covered?.({ threadId: ev.threadId, turnId: ev.turnId, news, quiet: Boolean(ev.data.quiet) })) {
-      const record = this.record(kind, ev.threadId, `${ev.threadId}:${ev.seq}`);
-      record.result = 'dropped'; record.reason = 'covered_by_feishu_chat';
-      this.stoodBack.add(record.key);
-      // The chat answers or gives up within the minute; older keys are long settled.
-      if (this.stoodBack.size > 500) this.stoodBack.delete(this.stoodBack.values().next().value!);
-      return;
-    }
-    // The push that says after the chat what the chat was to say is another record, under a key of its own.
-    this.enqueue(kind, ev.threadId, again ? `${ev.threadId}:${ev.seq}:again` : `${ev.threadId}:${ev.seq}`, (kind === 'notice' || kind === 'confirmation') ? String(ev.data.text ?? '') : undefined);
+    const threadId = ev.threadId, key = `${threadId}:${ev.seq}`;
+    const chatRecipient = !again && news ? this.options.chatRecipient?.({ threadId, turnId: ev.turnId, news, quiet: Boolean(ev.data.quiet) }) : null;
+    const notice = kind === 'notice' || kind === 'confirmation' ? String(ev.data.text ?? '') : undefined;
+    this.enqueue(kind, threadId, again ? `${key}:again` : key, notice, undefined, chatRecipient);
   }
   private record(kind: PushKind, threadId: string | null, key: string, brief?: PersonalBrief): PushRecord {
     const record: PushRecord = { key, at: new Date(this.now()).toISOString(), kind, threadId, title: brief?.title ?? (threadId ? this.store.getThread(threadId)?.title : undefined) ?? 'LoopX', result: 'queued', reason: null };
     this.records.unshift(record); this.records.splice(20);
     return record;
   }
-  private enqueue(kind: PushKind, threadId: string | null, key: string, notice?: string, brief?: PersonalBrief): PushRecord {
-    const settings = this.view(), now = this.now();
+  private enqueue(kind: PushKind, threadId: string | null, key: string, notice?: string, brief?: PersonalBrief, chatRecipient?: string | null): PushRecord {
+    const settings = this.view();
     const record = this.record(kind, threadId, key, brief);
+    const route = (identity?: Identity) => {
+      if (this.stopped) return;
+      if (chatRecipient && chatRecipient === (settings.recipient || identity?.recipient)) {
+        record.result = 'dropped'; record.reason = 'covered_by_feishu_chat';
+        this.stoodBack.add(key);
+        if (this.stoodBack.size > 500) this.stoodBack.delete(this.stoodBack.values().next().value!);
+      } else {
+        this.schedule(record, settings, notice, brief, identity);
+      }
+    };
+    if (chatRecipient && !settings.recipient) {
+      const check = this.identity().then(route).finally(() => this.coverageChecks.delete(key));
+      this.coverageChecks.set(key, check);
+    } else route();
+    return record;
+  }
+  private schedule(record: PushRecord, settings: Resolved, notice?: string, brief?: PersonalBrief, identity?: Identity): void {
+    const { kind, threadId } = record;
+    const now = this.now();
     for (const [id, at] of this.notices) if (now - at >= 60000) this.notices.delete(id);
     this.pruneHourly(now);
     const last = threadId ? this.notices.get(threadId) : undefined;
@@ -327,27 +342,26 @@ export class PushService {
     if (limit) {
       record.result = 'dropped'; record.reason = limit; this.dropped++;
       console.warn(`[push] ${limit}`);
-      return record;
+      return;
     }
     const time = this.clock(now);
     const firstLine = (kind === 'notice' || kind === 'confirmation') && notice !== undefined ? notice.split('\n')[0] : '';
     const item: Waiting = { record, kind, threadId, summary: redactEmails(oneLine(`${time} ${labels[kind]} · ${record.title}${firstLine ? `：${firstLine}` : ''}`)) };
     // A notice counts from here, whether it goes out now, waits for a digest or for the night: a minute of quiet is not got around by either.
     if (kind === 'notice' && threadId) this.notices.set(threadId, now);
-    if (this.quiet(now, settings, urgent)) { this.hold(item); return record; }
+    if (this.quiet(now, settings, urgent)) { this.hold(item); return; }
     if (!urgent && settings.coalesceEnabled) {
       const bucket = kind === 'scheduled' ? 'scheduled' : threadId ? `thread:${threadId}` : null;
       if (bucket) {
         const { action, flushes } = this.coalescer.offer(bucket, { at: now, summary: item.summary, value: item }, now);
         for (const flush of flushes) this.release(flush);
-        if (action === 'merge') { record.reason = 'coalesced'; this.arm(); return record; }
+        if (action === 'merge') { record.reason = 'coalesced'; this.arm(); return; }
       }
     }
     this.hourly.push(now);
-    this.queue.push({ marks: [record], payload: this.payload(record, kind, threadId, notice, brief, settings, time), settings, ...(brief ? { brief: { kind: kind as BriefKind, text: `${brief.title}\n${brief.text}` } } : {}) });
+    this.queue.push({ marks: [record], payload: this.payload(record, kind, threadId, notice, brief, settings, time), settings, identity, ...(brief ? { brief: { kind: kind as BriefKind, text: `${brief.title}\n${brief.text}` } } : {}) });
     void this.drain();
     this.arm();
-    return record;
   }
   private payload(record: PushRecord, kind: PushKind, threadId: string | null, notice: string | undefined, brief: PersonalBrief | undefined, settings: Resolved, time: string): Payload {
     const link = brief ? (settings.baseUrl ? `${settings.baseUrl}/#/desk` : '')
@@ -446,7 +460,7 @@ export class PushService {
       while (this.queue.length && !this.stopped) {
         const item = this.queue.shift()!;
         const mark = (result: PushRecord['result'], reason: string | null) => { for (const record of item.marks) { record.result = result; record.reason = reason; } };
-        const identity = await this.identity();
+        const identity = item.identity ?? await this.identity();
         const recipient = item.settings.recipient || identity.recipient;
         if (!identity.botReady || !recipient) { mark('failed', identity.reason ?? 'recipient_missing'); continue; }
         // The card first where the CLI takes it, then markdown. The bare line is the last try once Feishu refused the content:

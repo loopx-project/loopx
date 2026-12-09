@@ -175,7 +175,7 @@ async function main(): Promise<void> {
   workerReports.start();
   // The push subscribes first, so it hears an event before the chat answers it, and stands back
   // for whatever turn the chat itself announces. Should the chat then fail to deliver, the push says it.
-  const push = new PushService(store, manager, { covered: event => feishu.isCoveringTurn(event) });
+  const push = new PushService(store, manager, { chatRecipient: event => feishu.coveringRecipient(event) });
   const feishu = new FeishuChat(store, manager, { onCarryFailed: event => push.coverFailed(event) });
   void feishu.configure();
   const personalPath = join(config.dataDir, 'personal', 'calli.sock');
