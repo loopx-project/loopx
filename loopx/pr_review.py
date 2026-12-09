@@ -1108,6 +1108,12 @@ def _normalize_pr(
         "metadata_risk_hint": _metadata_risk_hint(pr, files, checks, wait_for_ci=wait_for_ci),
         "main_regression_analysis": _main_regression_analysis(pr, files, wait_for_ci=wait_for_ci),
     }
+    if "scope_budget" in pr:
+        item["scope_budget"] = pr["scope_budget"]
+        if _as_dict(item["scope_budget"]).get("status") == "large_scope":
+            item["risk_notes"].append(
+                "Scope signals suggest checking whether the full diff is proportionate to the goal."
+            )
     comparison = normalize_merge_comparison(pr.get("merge_comparison"), head_oid=item["head_oid"])
     if comparison is not None:
         item["merge_comparison"] = comparison
