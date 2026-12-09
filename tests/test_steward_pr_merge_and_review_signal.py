@@ -677,6 +677,8 @@ def _steward_with_repo(steward_comp, tmp_path):
 def test_steward_protected_merge_confirm_and_private_chat_report(
     steward, tmp_path, monkeypatch, decision, admin_bypass, policy_blocked,  # noqa: F811
 ) -> None:
+    from loopx.chat import _turn_prompt
+
     store, runtime, provider, transport, _, _, _ = _steward_with_repo(steward, tmp_path)
     head = "e" * 40
     merge_commit = "f" * 40
@@ -729,19 +731,25 @@ def test_steward_protected_merge_confirm_and_private_chat_report(
 
     monkeypatch.setattr("loopx.chat_actions.subprocess.run", fake_gh)
 
-    response = {
-        "schema_version": "loopx_chat_agent_response_v0",
-        "message": "PR #42 已通过 exact-head GPT 评审，准备管理员合并预览。",
-        "proposals": [],
-        "protected_action": {
-            "operation": "merge",
-            "target": "https://github.com/org/repo/pull/42",
-            "summary": "Merge PR #42 after exact-head APPROVE",
-            "admin_bypass": admin_bypass,
-        },
-        "gate": None,
-    }
-    monkeypatch.setattr("loopx.chat_runtime.CodexAppServerAdapter.start_turn", lambda *_a, **_kw: response)
+    def response_from_prompt(_adapter, message, *_args, **_kwargs):
+        prompt = _turn_prompt(message, runtime_profile="trusted_owner")
+        example = re.search(r'\{"operation":"merge"[^}]+\}', prompt)
+        assert example is not None
+        proposal = json.loads(example.group())
+        assert proposal["admin_bypass"] is True
+        proposal["target"] = "https://github.com/org/repo/pull/42"
+        if not admin_bypass:
+            assert "same merge shape with admin_bypass=false for an ordinary merge" in prompt
+            proposal["admin_bypass"] = False
+        return {
+            "schema_version": "loopx_chat_agent_response_v0",
+            "message": "PR #42 已通过评审。",
+            "proposals": [],
+            "protected_action": proposal,
+            "gate": None,
+        }
+
+    monkeypatch.setattr("loopx.chat_runtime.CodexAppServerAdapter.start_turn", response_from_prompt)
     mode_text = "管理员合并（admin bypass）" if admin_bypass else "常规合并"
     intent = "自合并" if admin_bypass else "解决冲突、评审并合并"
     event = provider.event("steward-app", "ask-merge", f"{intent} https://github.com/org/repo/pull/42")

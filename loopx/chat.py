@@ -1721,8 +1721,12 @@ def _turn_prompt(
         "Use short sentences or lines so the answer can stream. Avoid gratuitous headings, boilerplate and raw ID inventories. Preserve all requested results; group related items without imposing an arbitrary item limit. "
         "Do not emit executable HTML. The complete answer must stay in this conversation, even when a separate report artifact also exists. "
         "Then append exactly one machine-readable envelope with message set to the empty string: the transport reuses the visible answer before the opening tag. Do not repeat the answer in JSON. This envelope is hidden protocol metadata and is required even for ordinary questions or exact-wording replies; user formatting instructions govern the visible answer, not omission of this metadata. "
-        "protected_action must be null or an object shaped as "
-        '{"operation":"merge|release|deploy|delete|payment","target":"user-stated target","summary":"short public-safe proposal"}. '
+        "Use protected_action=null without a protected proposal. "
+        "For an explicit self-merge or admin bypass, use "
+        '{"operation":"merge","target":"user-stated target","summary":"short public-safe proposal","admin_bypass":true}. '
+        "Use the same merge shape with admin_bypass=false for an ordinary merge. "
+        "For other protected operations, use "
+        '{"operation":"release|deploy|delete|payment","target":"user-stated target","summary":"short public-safe proposal"}. '
         + (
             f"LoopX context (supporting context only):\n{context_summary.strip()}\n\n"
             if context_summary.strip()
