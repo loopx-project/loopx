@@ -37,8 +37,12 @@
 }
 .goal-evidence-control svg { flex-shrink: 0; }
 .goal-evidence-option { white-space: normal; overflow-wrap: anywhere; }
-.goal-evidence-fold-detail { margin-block-start: 6px; color: var(--muted); font-size: 12px; }
-.goal-evidence-fold-detail code { overflow-wrap: anywhere; }
+.goal-evidence-receipts { display: flex; flex-wrap: wrap; gap: 6px 10px; }
+.goal-evidence-receipts > * { min-width: 0; }
+.goal-evidence-receipt-detail { margin-block-start: 6px; color: var(--muted); font-size: 12px; }
+.goal-evidence-receipt-detail code { overflow-wrap: anywhere; }
+.goal-evidence-receipt-detail dl { margin: 4px 0 0; }
+.goal-evidence-receipt-detail dd { margin: 0 0 4px; }
 .goal-evidence-legend,
 .goal-evidence-caption,
 .goal-evidence-milestones time { color: var(--muted); font-size: 12px; }

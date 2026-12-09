@@ -2,7 +2,8 @@ import { useEffect, useId, useRef, useState } from 'react';
 import { safeSourceUrl } from '../desk';
 import { formatDateTime, formatNumber, t } from '../i18n';
 import {
-  fetchGoalFoldEvidence, fetchRecentGoalEvidence, projectGoalEvidence, type FoldApplication, type MetricSeries,
+  fetchGoalFoldEvidence, fetchGoalForkEvidence, fetchRecentGoalEvidence, projectGoalEvidence,
+  type FoldApplication, type ForkApplication, type ForkReadback, type MetricSeries,
 } from '../loopx/goal-evidence';
 import { IconChevron } from './icons';
 import { Popover } from './Popover';
@@ -49,34 +50,47 @@ function SeriesPicker({ active, series, onSelect }: {
   </Popover>;
 }
 
-function FoldReceipt({ token, goalId, fold }: { token?: string; goalId: string; fold: FoldApplication }) {
+function OperationReceipt({ token, goalId, evidence }: {
+  token?: string; goalId: string; evidence: FoldApplication | ForkApplication;
+}) {
   const [open, setOpen] = useState(false);
   const [retry, setRetry] = useState(0);
-  const [state, setState] = useState<'loading' | 'verified' | 'unavailable'>('loading');
+  const [detail, setDetail] = useState<FoldApplication | ForkReadback | 'unavailable' | null>(null);
   const detailId = useId();
-  const { turnKey, receiptSha256 } = fold;
+  const isFold = evidence.kind === 'fold';
   useEffect(() => {
     if (!open) return;
     const controller = new AbortController();
-    setState('loading');
-    void fetchGoalFoldEvidence(token, goalId, { turnKey, receiptSha256 }, controller.signal).then(
-      () => { if (!controller.signal.aborted) setState('verified'); },
-      () => { if (!controller.signal.aborted) setState('unavailable'); },
+    setDetail(null);
+    const read = evidence.kind === 'fold'
+      ? fetchGoalFoldEvidence(token, goalId, evidence, controller.signal)
+      : fetchGoalForkEvidence(token, goalId, evidence, controller.signal);
+    void read.then(
+      result => { if (!controller.signal.aborted) setDetail(result); },
+      () => { if (!controller.signal.aborted) setDetail('unavailable'); },
     );
     return () => controller.abort();
-  }, [turnKey, receiptSha256, goalId, open, retry, token]);
+  }, [evidence, goalId, open, retry, token]);
 
-  return <div className="goal-evidence-fold">
+  return <div className={`goal-evidence-${evidence.kind}`}>
     <button type="button" className="goal-evidence-control" aria-expanded={open} aria-controls={detailId}
-      onClick={() => { if (!open) setState('loading'); setOpen(!open); }}>
-      {t('loopx.goalEvidence.folded')} <IconChevron size={12} open={open} />
+      onClick={() => { if (!open) setDetail(null); setOpen(!open); }}>
+      {t(isFold ? 'loopx.goalEvidence.folded' : 'loopx.goalEvidence.forked')} <IconChevron size={12} open={open} />
     </button>
-    <div id={detailId} hidden={!open} className="goal-evidence-fold-detail">
+    <div id={detailId} hidden={!open} className="goal-evidence-receipt-detail">
       <span role="status">
-        {state === 'verified' ? <>{t('loopx.goalEvidence.foldVerified')} <code>{receiptSha256}</code></>
-          : t(state === 'loading' ? 'common.loading' : 'loopx.goalEvidence.foldUnavailable')}
+        {detail === null ? t('common.loading')
+          : detail === 'unavailable' ? t(isFold ? 'loopx.goalEvidence.foldUnavailable' : 'loopx.goalEvidence.forkUnavailable')
+          : 'kind' in detail ? <>{t('loopx.goalEvidence.foldVerified')} <code>{detail.receiptSha256}</code></>
+          : t('loopx.goalEvidence.forkVerified')}
       </span>
-      {state === 'unavailable' && <button type="button" className="ghost"
+      {detail && detail !== 'unavailable' && 'checkpointSha256' in detail && <dl>
+        <dt>{t('loopx.goalEvidence.checkpointDigest')}</dt>
+        <dd><code>{detail.checkpointSha256}</code></dd>
+        <dt>{t('loopx.goalEvidence.historyDigest')}</dt>
+        <dd><code>{detail.historySha256}</code></dd>
+      </dl>}
+      {detail === 'unavailable' && <button type="button" className="ghost"
         onClick={() => setRetry(value => value + 1)}>{t('common.retry')}</button>}
     </div>
   </div>;
@@ -173,7 +187,7 @@ export function GoalEvidenceCard({ token, goalId, refreshKey }: { token?: string
   const { series: observations, milestones, partial } = projectGoalEvidence(page.items);
   const series = [...page.ratchets, ...observations];
   const active = series.find(item => item.key === selectedSeries) ?? series[0];
-  if (!active && milestones.length === 0 && !page.partial && !page.latestFold) return null;
+  if (!active && milestones.length === 0 && !page.partial && !page.latestFold && !page.fork) return null;
 
   return <section className="goal-evidence-card" aria-labelledby={titleId}>
     <div className="goal-evidence-header">
@@ -192,8 +206,10 @@ export function GoalEvidenceCard({ token, goalId, refreshKey }: { token?: string
         ))}
       </ul>
     ) : null}
-    {page.latestFold && <FoldReceipt key={page.latestFold.receiptSha256 + page.latestFold.turnKey}
-      token={token} goalId={goalId} fold={page.latestFold} />}
+    {(page.latestFold || page.fork) && <div className="goal-evidence-receipts">
+      {[page.latestFold, page.fork].map(evidence => evidence &&
+        <OperationReceipt key={evidence.kind + evidence.receiptSha256} token={token} goalId={goalId} evidence={evidence} />)}
+    </div>}
     {(page.partial || partial || active?.partial) && <span className="goal-evidence-caption">{t('loopx.goalEvidence.recent')}</span>}
   </section>;
 }

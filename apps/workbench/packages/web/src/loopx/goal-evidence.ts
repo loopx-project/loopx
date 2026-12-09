@@ -8,9 +8,12 @@ import {
 } from './explore';
 import { loopxApiPath } from './host-url';
 
-export type FoldApplication = { turnKey: string; receiptSha256: string };
+export type FoldApplication = { kind: 'fold'; turnKey: string; receiptSha256: string };
+export type ForkApplication = { kind: 'fork'; receiptSha256: string };
+export type ForkReadback = { checkpointSha256: string; historySha256: string };
 type EvidencePage = {
-  items: ExploreHistoryEvent[]; ratchets: MetricSeries[]; latestFold: FoldApplication | null; partial: boolean;
+  items: ExploreHistoryEvent[]; ratchets: MetricSeries[];
+  latestFold: FoldApplication | null; fork: ForkApplication | null; partial: boolean;
 };
 type MetricPoint = {
   id: string;
@@ -48,14 +51,19 @@ function measurement(value: unknown): number | null {
   throw new Error('Invalid checkpoint measurement');
 }
 
+function sha256(value: unknown): string {
+  if (typeof value !== 'string' || !/^[a-f0-9]{64}$/.test(value)) throw new Error('Invalid evidence digest');
+  return value;
+}
+
 function parseFoldApplication(raw: unknown, goalId: string): FoldApplication {
   const row = record(raw);
   const turnKey = text(row.turn_key);
-  const receiptSha256 = text(row.receipt_sha256);
-  if (row.goal_id !== goalId || !/^sha256:[a-f0-9]{64}$/.test(turnKey) || !/^[a-f0-9]{64}$/.test(receiptSha256)) {
+  const receiptSha256 = sha256(row.receipt_sha256);
+  if (row.goal_id !== goalId || !/^sha256:[a-f0-9]{64}$/.test(turnKey)) {
     throw new Error('Invalid fold application identity');
   }
-  return { turnKey, receiptSha256 };
+  return { kind: 'fold', turnKey, receiptSha256 };
 }
 
 export async function fetchGoalFoldEvidence(
@@ -74,6 +82,23 @@ export async function fetchGoalFoldEvidence(
     throw new Error('Fold receipt changed');
   }
   return application;
+}
+
+export async function fetchGoalForkEvidence(
+  token: string | undefined, goalId: string, expected: ForkApplication, signal: AbortSignal,
+): Promise<ForkReadback> {
+  const query = new URLSearchParams({ goal_id: goalId, view: 'fork-evidence', receipt_sha256: expected.receiptSha256 });
+  const response = await fetch(loopxApiPath(`/api/loopx/api/chat/explore-results?${query}`), {
+    signal,
+    headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+  });
+  if (!response.ok) throw new ActionError(response.status, 'goal_fork_receipt_unavailable', 'Fork receipt is unavailable');
+  const body = await response.json();
+  const fork = record(body?.fork);
+  if (body.ok !== true || body.goal_id !== goalId || fork.goal_id !== goalId || fork.receipt_sha256 !== expected.receiptSha256) {
+    throw new Error('Fork receipt changed');
+  }
+  return { checkpointSha256: sha256(fork.checkpoint_sha256), historySha256: sha256(fork.history_sha256) };
 }
 
 export function parseRatchetOverview(raw: unknown, goalId: string): { series: MetricSeries[]; partial: boolean } {
@@ -144,7 +169,9 @@ export async function fetchRecentGoalEvidence(
     ? parseFoldApplication(folds[0], goalId) : null;
   return {
     items: parseExploreHistoryPage(body, goalId).items, ratchets: ratchet.series,
-    latestFold, partial: body.partial || ratchet.partial,
+    latestFold,
+    fork: body.checkpoint_fork_sha256 == null ? null : { kind: 'fork', receiptSha256: sha256(body.checkpoint_fork_sha256) },
+    partial: body.partial || ratchet.partial,
   };
 }
 
