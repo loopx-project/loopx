@@ -287,7 +287,7 @@ def project_saved_context_capture(
                 maybe_prune_for_capture_location(
                     prune_base,
                     runtime_root=prune_base.parent,
-                    protected_names=protected_context_delivery_names(
+                    protected_names=lambda: protected_context_delivery_names(
                         prune_base,
                         path,
                         getattr(args, "reference_file", None),

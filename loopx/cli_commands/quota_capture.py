@@ -529,7 +529,7 @@ def _progressive_context_capture_view_with_initial_reference(
             maybe_prune_context_delivery_root(
                 root,
                 runtime_root=runtime_root.expanduser().resolve(),
-                protected_names=protected_context_delivery_names(
+                protected_names=lambda: protected_context_delivery_names(
                     root,
                     captured_decision,
                     getattr(args, "capture_file", None),
@@ -805,7 +805,7 @@ def budgeted_settlement_result(
             maybe_prune_context_delivery_root(
                 root,
                 runtime_root=resolved_runtime,
-                protected_names=protected_context_delivery_names(root, payload),
+                protected_names=lambda: protected_context_delivery_names(root, payload),
             )
         except Exception:  # noqa: BLE001 - best-effort pre-allocation pruning is non-blocking.
             pass

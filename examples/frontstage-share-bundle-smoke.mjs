@@ -174,23 +174,32 @@ for (const locale of ["", "zh/"]) {
     const language = locale ? "zh-CN" : "en";
     const interactive = article === "application-scenarios/";
     const catalog = article === "";
-    if (!html.includes(`<html lang="${language}">`) || !html.includes("<h1>") || (!interactive && !catalog && html.includes("<script"))) {
+    const scripts = [...html.matchAll(/<script\b[^>]*>[\s\S]*?<\/script>/g)].map((match) => match[0]);
+    const scriptOpenTags = (html.match(/<script\b/g) ?? []).length;
+    if (!html.includes(`<html lang="${language}">`) || !html.includes("<h1>") || html.includes('<div id="root">') || scripts.length !== scriptOpenTags) {
       throw new Error(`Blog must provide static content in ${language}: ${pagePath}`);
     }
     if (catalog) {
       const scriptHref = locale ? "../../blog/blog-index.js" : "../blog/blog-index.js";
-      const scripts = [...html.matchAll(/<script\b[^>]*>[\s\S]*?<\/script>/g)].map((match) => match[0]);
       if (scripts.length !== 1 || scripts[0] !== `<script type="module" src="${scriptHref}"></script>`) {
         throw new Error("Blog catalog may only enhance its static listings with the shared sorting module");
       }
       assertExists(resolve(dirname(pagePath), scriptHref));
-    }
-    if (interactive) {
-      const scripts = [...html.matchAll(/<script\b[^>]*>[\s\S]*?<\/script>/g)].map((match) => match[0]);
-      if (scripts.length !== 1 || scripts[0] !== '<script src="presentation.js" defer></script>') {
-        throw new Error("Application article must keep enhancement in its local deferred script");
+    } else {
+      const commentsHref = locale ? "../../blog-comments.js" : "../blog-comments.js";
+      const commentsTag = `<script type="module" src="${commentsHref}"></script>`;
+      const expectedScripts = interactive
+        ? [commentsTag, '<script src="presentation.js" defer></script>']
+        : [commentsTag];
+      if (scripts.length !== expectedScripts.length || scripts.some((script, index) => script !== expectedScripts[index])) {
+        throw new Error(
+          interactive
+            ? "Application article must keep enhancement in the shared comments module and its local deferred script"
+            : `Blog article may only enhance static content with the shared comments module: ${pagePath}`,
+        );
       }
-      assertExists(resolve(dirname(pagePath), "presentation.js"));
+      assertExists(resolve(dirname(pagePath), commentsHref));
+      if (interactive) assertExists(resolve(dirname(pagePath), "presentation.js"));
     }
     const stylesheet = html.match(/<link rel="stylesheet" href="([^"]+)"/);
     if (!stylesheet) throw new Error("Blog stylesheet is missing");

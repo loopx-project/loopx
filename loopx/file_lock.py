@@ -974,7 +974,7 @@ def _effect_mutation_process_is_alive(pid: object) -> bool:
 def _read_effect_mutation_owner(path: Path) -> dict[str, object] | None:
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return None
     if not isinstance(payload, dict):
         return None
