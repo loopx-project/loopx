@@ -1,26 +1,36 @@
 import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
 import { readFile, mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
-import { startDaemon, openUi, launchBrowser, api } from '../harness.mjs';
-const { origin, goalId, kind } = JSON.parse(await readFile(process.argv[2], 'utf8'));
+import { startDaemon, openUi, launchBrowser, api, linkDaemon } from '../harness.mjs';
+const { origin, goalId, kind, remote } = JSON.parse(await readFile(process.argv[2], 'utf8'));
 const inspect = async () => (await fetch(origin + '/fixture/inspect')).json();
 const control = async command => { assert.ok((await fetch(origin + '/fixture/control', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ command }) })).ok); };
-let hub, browser;
+let hub, browser, node, stub, machine, finalCron; const localConfigurationRequests=[];
 try {
   hub = await startDaemon({ LOOPX_WORKBENCH_LOOPX_CORE_URL: origin, LOOPX_WORKBENCH_AGENTS_JSON: JSON.stringify({ agents: [{ id: 'pi', adapter: 'pi', command: ['fake-pi'] }] }) });
-  const response = await api(hub, '/api/threads', { method: 'POST', body: JSON.stringify({ agent: 'pi', cwd: hub.workdir, title: 'Synthetic report work' }) });
+  if (remote) {
+    node = hub;
+    stub = createServer((req,res)=>{if(req.url.includes('goal-configuration'))localConfigurationRequests.push(req.url);res.writeHead(503,{'Content-Type':'application/json'});res.end(JSON.stringify({ok:false,error:'Synthetic hub has no Core'}));});
+    await new Promise(resolve=>stub.listen(0,'127.0.0.1',resolve));
+    hub = await startDaemon({LOOPX_WORKBENCH_LOOPX_CORE_URL:`http://127.0.0.1:${stub.address().port}`});
+    machine = await linkDaemon(hub,node,'fixture-node');
+  }
+  const target = node ?? hub;
+  const response = await api(target, '/api/threads', { method: 'POST', body: JSON.stringify({ agent: 'pi', cwd: target.workdir, title: 'Synthetic report work' }) });
   assert.equal(response.status, 201); const bound = await response.json();
-  const cronResponse = await api(hub, '/api/schedules', { method: 'POST', body: JSON.stringify({ name: 'Separate thread cron', agent: 'pi', cwd: hub.workdir, prompt: 'Synthetic independent check', cron: '0 9 * * 1', mode: 'new', enabled: false }) });
+  const cronResponse = await api(target, '/api/schedules', { method: 'POST', body: JSON.stringify({ name: 'Separate thread cron', agent: 'pi', cwd: target.workdir, prompt: 'Synthetic independent check', cron: '0 9 * * 1', mode: 'new', enabled: false }) });
   assert.equal(cronResponse.status, 201);
-  const originalCron = await (await api(hub, '/api/schedules')).json();
+  const originalCron = await (await api(target, '/api/schedules')).json();
   browser = await launchBrowser();
   for (const width of [1280, 390]) {
     const context = await browser.newContext({ viewport: { width, height: 844 }, colorScheme: width === 390 ? 'dark' : 'light' });
     try {
       const page = await context.newPage();
       // Only the thread-to-Goal display projection is synthetic; all configuration requests use real Core.
-      await page.route('**/api/threads**', async route => {
+      await page.route('**/*threads*', async route => {
         const url = new URL(route.request().url());
+        url.pathname=url.pathname.replace(/^\/api\/hosts\/[^/]+\/proxy/, '/api');
         if (route.request().method() !== 'GET' || !/^\/api\/threads(?:\/[^/]+)?$/.test(url.pathname)) return route.continue();
         const res = await route.fetch(); if (!res.ok()) return route.fulfill({ response: res });
         const raw = await res.json();
@@ -28,6 +38,14 @@ try {
         await route.fulfill({ response: res, json: Array.isArray(raw) ? raw.map(enrich) : enrich(raw) });
       });
       await openUi(page, hub);
+      const choose = async name => {
+        const tab=page.getByRole('tab',{includeHidden:true}).filter({hasText:name});
+        await tab.waitFor({state:'attached'});
+        if (!await tab.isVisible()) await page.locator('.menu-btn').click();
+        await tab.click();
+      };
+      if(remote) await choose('fixture-node');
+      const routed=[];page.on('request',r=>{if(r.url().includes('/goal-configuration'))routed.push(new URL(r.url()).pathname);});
       const before = await inspect();
       await page.goto(`${hub.base}/#/steward?goal=${encodeURIComponent(goalId)}&section=reports`);
       await page.getByText('战报排程', { exact: true }).click();
@@ -67,6 +85,17 @@ try {
         assert.ok(box && box.x >= 0 && box.x + box.width <= width && box.y >= 0 && box.y + box.height <= 844, 'confirmation fits visible panel');
         assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'no horizontal overflow');
       }
+      if(remote) {
+        await page.goto(`${hub.base}/#/steward`);
+        await choose('本机');
+        assert.equal(await page.getByRole('button',{name:'确认保存排程',exact:true}).count(),0);
+        await choose('fixture-node');
+        await page.goto(`${hub.base}/#/steward?goal=${encodeURIComponent(goalId)}&section=reports`);
+        await page.getByText('战报排程',{exact:true}).click();await time.waitFor();
+        assert.equal(await confirm.count(),0,'old preview is gone after selecting another machine');
+        await time.fill(nextTime);await panel.getByLabel('每周',{exact:true}).check();await panel.getByRole('button',{name:'周三',exact:true}).click();
+        await panel.getByRole('button',{name:'预览更改',exact:true}).click();await confirm.waitFor();
+      }
       await confirm.hover();
       assert.ok(await confirm.evaluate(el => getComputedStyle(el).color !== getComputedStyle(el).backgroundColor), 'hover keeps confirmation text visible');
       await confirm.click();
@@ -102,8 +131,17 @@ try {
       const count = (await inspect()).calls.filter(c => c.path.endsWith('/apply')).length;
       await control('recover'); await reload.click(); await time.waitFor(); assert.equal(await time.inputValue(), '13:20');
       assert.equal((await inspect()).calls.filter(c => c.path.endsWith('/apply')).length, count, 'reload does not replay writes');
-    } finally { await context.close(); }
+      if(remote) assert(routed.every(path=>path.startsWith(`/api/hosts/${machine.id}/proxy/loopx/api/chat/goal-configuration`)));
+      if(remote && width===390) {
+        finalCron=await(await api(target,'/api/schedules')).json();
+        await node.stop();node=undefined;
+        await page.waitForFunction(()=>!document.querySelector('.report-schedule input'),{},{timeout:20000});
+        assert.equal(await confirm.count(),0,'offline target has no actionable old confirmation');
+      }
+
+    } finally { for(const page of context.pages()) await page.unrouteAll({behavior:'ignoreErrors'}); await context.close(); }
   }
-  assert.deepEqual(await (await api(hub, '/api/schedules')).json(), originalCron, 'thread cron is unchanged');
-  console.log(`PASS ${kind}: packaged schedule read/preview/confirm/reload and rejection controls`);
-} finally { await browser?.close(); await hub?.stop(); }
+  assert.deepEqual(finalCron ?? await (await api(target, '/api/schedules')).json(), originalCron, 'thread cron is unchanged');
+  assert.deepEqual(localConfigurationRequests,[]);
+  console.log(`PASS ${kind} remote=${Boolean(remote)}: packaged schedule read/preview/confirm/reload and rejection controls`);
+} finally { await browser?.close(); await hub?.stop();await node?.stop();await new Promise(resolve=>stub?stub.close(resolve):resolve()); }

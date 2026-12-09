@@ -22,8 +22,8 @@ configured_local_report = importlib.import_module("test_native_steward_reports")
 setup_task = importlib.import_module("test_managed_session_calendar_tasks").setup_task
 
 
-@pytest.mark.parametrize("kind", ["report", "task"])
-def test_packaged_report_schedule(steward, tmp_path, monkeypatch, kind):
+@pytest.mark.parametrize("kind,remote", [("report", False), ("task", False), ("report", True)])
+def test_packaged_report_schedule(steward, tmp_path, monkeypatch, kind, remote):
     from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
     import loopx.capabilities.native_chat.steward_reports as owner
     store, runtime, _, transport, *_ = steward
@@ -109,9 +109,9 @@ def test_packaged_report_schedule(steward, tmp_path, monkeypatch, kind):
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     manifest = tmp_path / "fixture.json"
-    manifest.write_text(json.dumps({"origin": f"http://127.0.0.1:{server.server_port}", "goalId": goal_id, "kind": kind}))
+    manifest.write_text(json.dumps({"origin": f"http://127.0.0.1:{server.server_port}", "goalId": goal_id, "kind": kind, "remote": remote}))
     try:
-        run = subprocess.run(["node", "apps/workbench/packages/e2e/test/report-schedule.mjs", str(manifest)], cwd=ROOT, capture_output=True, text=True, timeout=180)
+        run = subprocess.run(["node", "apps/workbench/packages/e2e/test/report-schedule.mjs", str(manifest)], cwd=ROOT, capture_output=True, text=True, timeout=240)
         assert run.returncode == 0, run.stdout + run.stderr
         current = configuration_summary(load_goal_from_registry(runtime.registry_path, goal_id))
         if kind == "task":

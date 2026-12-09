@@ -3221,6 +3221,7 @@ export const ja: Messages = {
   'loopx.research.exportedNotice': (count: number) => `${count} 件の正規記録を JSON スナップショットとして書き出しました。`,
   'loopx.research.exportError': (detail: string) => `研究スナップショットの書き出しに失敗しました：${detail}`,
   'loopx.tabReports': 'レポートレビュー',
+  'loopx.reportSchedule.machineUnavailable': '選択したマシンを利用できないため、スケジュール編集を閉じました。送信済みの保存は取り消されません。元のマシンに再接続し、再読込してから操作してください。',
   'loopx.reportSchedule.title': "レポートの予定",
   'loopx.reportSchedule.loading': "予定を読み込み中…",
   'loopx.reportSchedule.reloadRequired': "編集する前に現在の設定を再読み込みしてください。",

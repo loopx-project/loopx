@@ -1,11 +1,12 @@
+import { getLoopxHostId, loopxApiPath } from './host-url';
 /** Goal-owned report scheduling: Core remains the validator, transaction and delivery authority. */
 export type Configuration = Record<string, unknown>;
 export interface ScheduleFields { frequency: 'DAILY' | 'WEEKLY'; day: string; time: string; startDate: string }
 export interface ReportScheduleRead {
-  revision: string; configuration: Configuration | null; fields: ScheduleFields | null;
+  hostId: string | null; revision: string; configuration: Configuration | null; fields: ScheduleFields | null;
   reason: 'editable' | 'inherited' | 'absent' | 'unscheduled' | 'unsupported';
 }
-export interface ReportSchedulePlan { revision: string; configuration: Configuration }
+export interface ReportSchedulePlan { hostId: string | null; revision: string; configuration: Configuration }
 export class ReportScheduleError extends Error {
   constructor(message: string, public readonly sourceWritten = false) { super(message); }
 }
@@ -43,18 +44,20 @@ export function changeReportSchedule(config: Configuration, fields: ScheduleFiel
   if (fields.startDate) schedule.start_date = fields.startDate; else delete schedule.start_date;
   return { ...config, schedule };
 }
-async function request(token: string | undefined, path: string, body?: Configuration): Promise<Configuration> {
-  const res = await fetch(`/api/loopx/api/chat/goal-configuration${path}`, {
+async function request(token: string | undefined, hostId: string | null, path: string, body?: Configuration): Promise<Configuration> {
+  if (getLoopxHostId() !== hostId) throw new ReportScheduleError('Selected machine changed. Reload before editing.');
+  const res = await fetch(loopxApiPath(`/api/loopx/api/chat/goal-configuration${path}`, hostId), {
     method: body ? 'POST' : 'GET', headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}), ...(body ? { 'Content-Type': 'application/json' } : {}) },
     ...(body ? { body: JSON.stringify(body) } : {}),
   });
   const data = object(await res.json()) ?? {};
+  if (getLoopxHostId() !== hostId) throw new ReportScheduleError('Selected machine changed. Read the original target before retrying.', data.source_written === true);
   if (!res.ok || res.status === 207 || data.ok !== true) throw new ReportScheduleError(
     typeof data.error === 'string' ? data.error : `HTTP ${res.status}`, data.source_written === true || data.status === 'partial_write');
   return data;
 }
-export async function readReportSchedule(token: string | undefined, goalId: string): Promise<ReportScheduleRead> {
-  const data = await request(token, `?goal_id=${encodeURIComponent(goalId)}`);
+export async function readReportSchedule(token: string | undefined, goalId: string, hostId: string | null = getLoopxHostId()): Promise<ReportScheduleRead> {
+  const data = await request(token, hostId, `?goal_id=${encodeURIComponent(goalId)}`);
   if (data.goal_id !== goalId || typeof data.revision !== 'string') throw new Error('Invalid Goal configuration readback');
   const entries = object(data.capability_catalog)?.capabilities;
   const matches = Array.isArray(entries) ? entries.map(object).filter(e => e?.capability_id === 'periodic_report') : [];
@@ -64,16 +67,16 @@ export async function readReportSchedule(token: string | undefined, goalId: stri
   const writable = object(e.configuration_editor)?.writable_scopes;
   const reason = matches.length !== 1 ? 'unsupported' : !config ? (object(e.machine_current) ? 'inherited' : 'absent')
     : config.schedule == null ? 'unscheduled' : fields && Array.isArray(writable) && writable.includes('goal') ? 'editable' : 'unsupported';
-  return { revision: data.revision, configuration: config, fields, reason };
+  return { hostId, revision: data.revision, configuration: config, fields, reason };
 }
 export async function previewReportSchedule(token: string | undefined, goalId: string, read: ReportScheduleRead, configuration: Configuration): Promise<ReportSchedulePlan> {
-  const data = await request(token, '/preview', { goal_id: goalId, capability_id: 'periodic_report', configuration });
+  const data = await request(token, read.hostId, '/preview', { goal_id: goalId, capability_id: 'periodic_report', configuration });
   if (data.goal_id !== goalId || data.capability_id !== 'periodic_report' || data.base_revision !== read.revision
     || typeof data.plan_revision !== 'string' || data.status !== 'preview') throw new Error('The Goal configuration changed. Reload before editing.');
-  return { revision: data.plan_revision, configuration };
+  return { hostId: read.hostId, revision: data.plan_revision, configuration };
 }
 export async function applyReportSchedule(token: string | undefined, goalId: string, plan: ReportSchedulePlan): Promise<void> {
-  const data = await request(token, '/apply', { goal_id: goalId, capability_id: 'periodic_report', configuration: plan.configuration, expected_plan_revision: plan.revision });
+  const data = await request(token, plan.hostId, '/apply', { goal_id: goalId, capability_id: 'periodic_report', configuration: plan.configuration, expected_plan_revision: plan.revision });
   if (data.goal_id !== goalId || data.capability_id !== 'periodic_report' || data.plan_revision !== plan.revision
     || data.readback_verified !== true || !['applied', 'unchanged'].includes(String(data.status))) throw new ReportScheduleError('Configuration response did not verify. Reload before editing.', data.source_written === true);
 }

@@ -1,10 +1,17 @@
+import { getLoopxHostId } from '../loopx/host-url';
 import { useEffect, useRef, useState } from 'react';
 import { t } from '../i18n';
 import { applyReportSchedule, changeReportSchedule, previewReportSchedule, readReportSchedule, ReportScheduleError,
   type ReportScheduleRead, type ReportSchedulePlan, type ScheduleFields } from '../loopx/report-schedule';
 
 /** Mounted per Goal; collapsing/unmounting invalidates any late response, never retries a write. */
-export function ReportSchedule({ token, goalId, readOnly }: { token: string | undefined; goalId: string; readOnly: boolean }) {
+type Props = { token: string | undefined; goalId: string; readOnly: boolean; machineAvailable?: boolean };
+export function ReportSchedule(props: Props) {
+  const hostId = getLoopxHostId();
+  if (props.machineAvailable === false) return <p role="status">{t('loopx.reportSchedule.machineUnavailable')}</p>;
+  return <ScheduleEditor key={hostId ?? 'local'} {...props} hostId={hostId} />;
+}
+function ScheduleEditor({ token, goalId, readOnly, hostId }: Props & { hostId: string | null }) {
   const [open, setOpen] = useState(false);
   const [read, setRead] = useState<ReportScheduleRead | null>(null);
   const [fields, setFields] = useState<ScheduleFields | null>(null);
@@ -18,7 +25,7 @@ export function ReportSchedule({ token, goalId, readOnly }: { token: string | un
     const id = ++generation.current;
     setBusy(true); setError(null); setRead(null); setPlan(null); setFields(null);
     try {
-      const next = await readReportSchedule(token, goalId);
+      const next = await readReportSchedule(token, goalId, hostId);
       if (generation.current !== id) return;
       setRead(next); setFields(next.fields);
     } catch (cause) { if (generation.current === id) { setSaved(false); setError(String(cause instanceof Error ? cause.message : cause)); } }

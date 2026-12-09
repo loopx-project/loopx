@@ -3223,6 +3223,7 @@ export const zh = {
   'loopx.research.exportedNotice': (count: number) => `已导出 ${count} 条规范记录（JSON 快照）。`,
   'loopx.research.exportError': (detail: string) => `导出研究快照失败：${detail}`,
   'loopx.tabReports': '战报审阅',
+  'loopx.reportSchedule.machineUnavailable': '所选机器不可用；排程编辑已关闭。已发出的保存不会因此取消，请连接原机器并重新读取后再操作。',
   'loopx.reportSchedule.title': "战报排程",
   'loopx.reportSchedule.loading': "正在读取排程…",
   'loopx.reportSchedule.reloadRequired': "请重新读取当前配置后再编辑。",

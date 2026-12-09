@@ -3225,6 +3225,7 @@ export const en: Messages = {
   'loopx.research.exportedNotice': (count: number) => `Exported ${count} canonical record(s) as JSON.`,
   'loopx.research.exportError': (detail: string) => `Unable to export research snapshot: ${detail}`,
   'loopx.tabReports': 'Report reviews',
+  'loopx.reportSchedule.machineUnavailable': 'The selected machine is unavailable; schedule editing is closed. A save already sent is not cancelled. Reconnect to the original machine and reload before continuing.',
   'loopx.reportSchedule.title': "Report schedule",
   'loopx.reportSchedule.loading': "Reading schedule…",
   'loopx.reportSchedule.reloadRequired': "Reload the current configuration before editing.",

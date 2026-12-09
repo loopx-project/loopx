@@ -41,6 +41,7 @@ export function GoalReports({
   token,
   goalId,
   readOnly = false,
+  machineAvailable = true,
   availableAgents = [],
   initialReportId = null,
   onSelectReport,
@@ -49,6 +50,7 @@ export function GoalReports({
   token: string | undefined;
   goalId: string;
   readOnly?: boolean;
+  machineAvailable?: boolean;
   availableAgents?: readonly string[];
   initialReportId?: string | null;
   onSelectReport?: (todoId: string | null) => void;
@@ -295,7 +297,7 @@ export function GoalReports({
         </button>
       </div>
 
-      <ReportSchedule key={`${goalId}:${token ?? ""}`} token={token} goalId={goalId} readOnly={readOnly} />
+      <ReportSchedule key={`${goalId}:${token ?? ""}`} token={token} goalId={goalId} readOnly={readOnly} machineAvailable={machineAvailable} />
 
       {busy && !detail ? <p role="status" className="goal-acceptance-note">{t('loopx.reports.loading')}</p> : null}
       {error ? <p role="alert" className="goal-failure">{error}</p> : null}

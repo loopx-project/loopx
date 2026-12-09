@@ -41,10 +41,48 @@ test('preview rejects a configuration that changed after inspect and apply requi
     const read = await readReportSchedule(undefined, 'g');
     globalThis.fetch = async () => Response.json({ ok: true, goal_id: 'g', capability_id: 'periodic_report', base_revision: 'new', status: 'preview', plan_revision: 'p' });
     await assert.rejects(previewReportSchedule(undefined, 'g', read, config), /changed/);
-    const plan = { revision: 'p', configuration: config };
+    const plan = { hostId: null, revision: 'p', configuration: config };
     for (const [status, body] of [[207, { ok: false, status: 'partial_write', source_written: true, error: 'sync incomplete' }], [409, { ok: false, error: 'stale plan' }], [200, { ok: true, goal_id: 'wrong', readback_verified: true }]] as const) {
       globalThis.fetch = async (_url, init) => { assert.equal(JSON.parse(String(init?.body)).expected_plan_revision, 'p'); return Response.json(body, { status }); };
       await assert.rejects(applyReportSchedule(undefined, 'g', plan), (error: unknown) => error instanceof ReportScheduleError && error.sourceWritten === (status === 207));
     }
   } finally { globalThis.fetch = original; }
+});
+
+test('one selected machine owns inspect, preview, apply; switching invalidates the old plan', async () => {
+  const { setLoopxHostId } = await import('../src/loopx/host-url');
+  const original = globalThis.fetch; const paths: string[] = [];
+  setLoopxHostId('fixture-node');
+  try {
+    globalThis.fetch = async url => {
+      paths.push(String(url));
+      if (String(url).endsWith('/preview')) return Response.json({ ok: true, goal_id: 'g', capability_id: 'periodic_report', base_revision: 'original', status: 'preview', plan_revision: 'p' });
+      if (String(url).endsWith('/apply')) return Response.json({ ok: true, goal_id: 'g', capability_id: 'periodic_report', plan_revision: 'p', status: 'applied', readback_verified: true });
+      return Response.json(inspection());
+    };
+    const read = await readReportSchedule(undefined, 'g');
+    const plan = await previewReportSchedule(undefined, 'g', read, config);
+    await applyReportSchedule(undefined, 'g', plan);
+    assert(paths.every(path => path.startsWith('/api/hosts/fixture-node/proxy/loopx/api/chat/goal-configuration')));
+    assert.equal(plan.hostId, 'fixture-node');
+    setLoopxHostId(null);
+    await assert.rejects(applyReportSchedule(undefined, 'g', plan), /machine changed/);
+    assert.equal(paths.length, 3, 'a stale confirmation produces no request');
+  } finally { globalThis.fetch = original; setLoopxHostId(null); }
+});
+
+test('a late receipt after switching machines is not accepted and does not cancel or replay a sent write', async () => {
+  const { setLoopxHostId } = await import('../src/loopx/host-url');
+  const original = globalThis.fetch; let calls = 0;
+  try {
+    setLoopxHostId('fixture-node');
+    globalThis.fetch = async (_url, init) => {
+      calls++; assert.equal(init?.method, 'POST'); assert.equal(init?.signal, undefined);
+      setLoopxHostId(null);
+      return Response.json({ok:true, source_written:true, status:'applied'});
+    };
+    await assert.rejects(applyReportSchedule(undefined,'g',{hostId:'fixture-node',revision:'p',configuration:config}),
+      (error:unknown) => error instanceof ReportScheduleError && error.sourceWritten && /original target/.test(error.message));
+    assert.equal(calls,1);
+  } finally { globalThis.fetch=original; setLoopxHostId(null); }
 });
