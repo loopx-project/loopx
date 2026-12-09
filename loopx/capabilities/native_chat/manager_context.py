@@ -5,7 +5,7 @@ provider does not create a live reader, grant or retained-context baseline.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import hashlib
 import json
 import os
@@ -59,6 +59,15 @@ _DELTA_TOP_LEVEL_SECTIONS = (
     "model_defaults",
     "steward_memory",
 )
+_DELTA_GOAL_SUBSECTIONS = (
+    "description",
+    "current_todos",
+    "attention",
+    "agents",
+    "goal_lifecycle",
+    "recent_delivery_history",
+    "deliveries",
+)
 
 
 @dataclass(frozen=True)
@@ -73,6 +82,7 @@ class ManagerContextDeltaBaseline:
     section_fingerprints: dict[str, str]
     delegation_instruction_sha256: str | None
     read_instruction_primed: bool = False
+    goal_subsection_fingerprints: dict[str, dict[str, str]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -307,6 +317,70 @@ def _compact_goal_lifecycle(
     return result
 
 
+def _compute_goal_subsection_fingerprints(goals: list[Any]) -> dict[str, dict[str, str]]:
+    """Compute per-goal semantic fingerprints for heavy sub-sections inside active Goals."""
+    result: dict[str, dict[str, str]] = {}
+    for row in goals:
+        if not isinstance(row, dict):
+            continue
+        gid = row.get("goal_id")
+        if not isinstance(gid, str) or not gid:
+            continue
+        normalized = _strip_volatile_goal_fields(row)
+        sub_fps: dict[str, str] = {}
+        for subkey in _DELTA_GOAL_SUBSECTIONS:
+            if subkey in normalized:
+                sub_fps[subkey] = _semantic_fingerprint(normalized[subkey])
+        if sub_fps:
+            result[gid] = sub_fps
+    return result
+
+
+def _apply_changed_goal_subsection_delta(
+    *,
+    index: int,
+    row: dict[str, Any],
+    goal_id: str,
+    prev_baseline: ManagerContextDeltaBaseline,
+    goal_subsection_fingerprints: dict[str, dict[str, str]],
+    path: Path,
+    digest: str,
+    reference: Path,
+) -> tuple[dict[str, Any], list[str]]:
+    """Elide unchanged heavy sub-sections inside a changed Goal on primed follow-up turns."""
+    from ...control_plane.turn_driver.decision_capture import context_capture_read_command
+
+    prev_subs = prev_baseline.goal_subsection_fingerprints.get(goal_id)
+    curr_subs = goal_subsection_fingerprints.get(goal_id)
+    if not prev_subs or not curr_subs:
+        return row, []
+    updated = dict(row)
+    elided: list[str] = []
+    for subkey in _DELTA_GOAL_SUBSECTIONS:
+        if subkey not in updated or subkey not in curr_subs or curr_subs[subkey] != prev_subs.get(subkey):
+            continue
+        pointer = f"/goals/{index}/{subkey}"
+        stub = {
+            "unchanged_since_snapshot": prev_baseline.snapshot_id,
+            "read_reference": {
+                "pointer": pointer,
+                "command": context_capture_read_command(
+                    path, digest, reference_file=reference, select=[pointer],
+                ),
+            },
+        }
+        candidate = dict(updated)
+        candidate[subkey] = stub
+        if subkey == "agents" and "agents_read_reference" in candidate:
+            candidate.pop("agents_read_reference", None)
+        elif subkey == "deliveries" and "deliveries_summary" in candidate:
+            candidate.pop("deliveries_summary", None)
+        if _evidence_bytes(candidate) < _evidence_bytes(updated):
+            updated = candidate
+            elided.append(subkey)
+    return updated, elided
+
+
 def _active_delta_baseline(
     adapter: object, context: dict[str, Any], *, delta_enabled: bool,
 ) -> ManagerContextDeltaBaseline | None:
@@ -388,6 +462,7 @@ def native_manager_context(
                 goal_fingerprints[row["goal_id"]] = _semantic_fingerprint(
                     _strip_volatile_goal_fields(row)
                 )
+        goal_subsection_fingerprints = _compute_goal_subsection_fingerprints(goals)
         section_fingerprints: dict[str, str] = {}
         for key in (*_DELTA_TOP_LEVEL_SECTIONS, "context_delegation"):
             if key in context:
@@ -491,6 +566,7 @@ def native_manager_context(
         # Check whether any delta elision is possible even if individual sections are moderate.
         unchanged_goal_indices: set[int] = set()
         unchanged_section_keys: set[str] = set()
+        subsection_delta_potential_bytes = 0
         if prev_baseline is not None:
             for index, row in enumerate(goals):
                 if isinstance(row, dict):
@@ -501,6 +577,12 @@ def native_manager_context(
                         and goal_fingerprints.get(gid) == prev_baseline.goal_fingerprints[gid]
                     ):
                         unchanged_goal_indices.add(index)
+                    elif isinstance(gid, str) and gid in prev_baseline.goal_subsection_fingerprints:
+                        prev_subs = prev_baseline.goal_subsection_fingerprints[gid]
+                        curr_subs = goal_subsection_fingerprints.get(gid, {})
+                        for subkey in _DELTA_GOAL_SUBSECTIONS:
+                            if subkey in row and subkey in curr_subs and curr_subs[subkey] == prev_subs.get(subkey):
+                                subsection_delta_potential_bytes += _evidence_bytes(row[subkey])
             for key in (*_DELTA_TOP_LEVEL_SECTIONS, "context_delegation"):
                 if (
                     key in section_fingerprints
@@ -521,6 +603,7 @@ def native_manager_context(
         has_delta_candidates = bool(
             unchanged_goal_indices
             or unchanged_section_keys
+            or subsection_delta_potential_bytes > 0
             or (
                 prev_baseline is not None
                 and delegation_instruction_sha256 is not None
@@ -545,7 +628,7 @@ def native_manager_context(
             _evidence_bytes(goals[idx]) for idx in unchanged_goal_indices
         ) + sum(
             _evidence_bytes(context[key]) for key in unchanged_section_keys
-        )
+        ) + subsection_delta_potential_bytes
         if (
             sum(inline_history_bytes.values())
             + sum(inline_todo_bytes.values())
@@ -743,6 +826,7 @@ def native_manager_context(
             delta_rows = list(full_rows)
             unchanged_goal_ids: list[str] = []
             changed_goal_ids: list[str] = []
+            unchanged_goal_subsections: dict[str, list[str]] = {}
             unchanged_sections: list[str] = []
             delta_result = dict(full_result)
             for index, row in enumerate(full_rows):
@@ -767,6 +851,19 @@ def native_manager_context(
                         continue
                 if gid:
                     changed_goal_ids.append(gid)
+                    updated_row, elided_subkeys = _apply_changed_goal_subsection_delta(
+                        index=index,
+                        row=row,
+                        goal_id=gid,
+                        prev_baseline=prev_baseline,
+                        goal_subsection_fingerprints=goal_subsection_fingerprints,
+                        path=path,
+                        digest=digest,
+                        reference=reference,
+                    )
+                    if elided_subkeys:
+                        delta_rows[index] = updated_row
+                        unchanged_goal_subsections[gid] = elided_subkeys
             delta_result["goals"] = delta_rows
 
             for key in _DELTA_TOP_LEVEL_SECTIONS:
@@ -820,13 +917,18 @@ def native_manager_context(
                         delta_result["context_delegation"] = cd_no_instr
                         unchanged_sections.append("context_delegation.instruction")
 
-            if unchanged_goal_ids or unchanged_sections:
+            if unchanged_goal_ids or unchanged_sections or unchanged_goal_subsections:
                 delta_result["context_delta"] = {
                     "schema_version": MANAGER_CONTEXT_DELTA_SCHEMA,
                     "base_snapshot_id": prev_baseline.snapshot_id,
                     "unchanged_goal_ids": unchanged_goal_ids,
                     "changed_goal_ids": changed_goal_ids,
                     "unchanged_sections": unchanged_sections,
+                    **(
+                        {"unchanged_goal_subsections": unchanged_goal_subsections}
+                        if unchanged_goal_subsections
+                        else {}
+                    ),
                 }
                 if _evidence_bytes(delta_result) < _evidence_bytes(full_result):
                     delivered = delta_result
@@ -859,6 +961,7 @@ def native_manager_context(
                 section_fingerprints=section_fingerprints,
                 delegation_instruction_sha256=delegation_instruction_sha256,
                 read_instruction_primed=True,
+                goal_subsection_fingerprints=goal_subsection_fingerprints,
             )
             try:
                 adapter._pending_context_delta_state = PendingManagerContextDelta(
