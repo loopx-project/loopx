@@ -13,6 +13,7 @@ from ..capabilities.explore.result_log import (
     explore_history_rows,
     explore_result_log_path,
     load_explore_result_events_strict,
+    read_recent_explore_findings,
     validate_explore_result_event,
 )
 
@@ -133,11 +134,11 @@ class ExploreResultsRequestMixin:
                 self._send_error("Choose one Goal, source and Explore view.", status=400)
                 return
             view = query.get("view", ["findings"])[0]
-            if view not in {"findings", "history", "history-timing"}:
+            if view not in {"findings", "history", "history-timing", "recent-evidence"}:
                 self._send_error("Unknown Explore view.", status=400)
                 return
-            if view == "history-timing" and "cursor" in query:
-                self._send_error("The timing view has no pages.", status=400)
+            if view in {"history-timing", "recent-evidence"} and "cursor" in query:
+                self._send_error("This Explore view has no pages.", status=400)
                 return
             from .goal_source_routing import linked_goal_source
             resolved = linked_goal_source(self.server, goal_id)
@@ -171,6 +172,12 @@ class ExploreResultsRequestMixin:
                         events, goal_id=original_goal_id, source_namespace=reader.source.namespace,
                         native_goal=native_goal,
                     )
+                elif view == "recent-evidence":
+                    # Older linked runtimes do not expose a bounded read.
+                    page = {
+                        "ok": True, "goal_id": original_goal_id, "source_namespace": reader.source.namespace,
+                        "available": False, "partial": False, "items": [], "total": 0, "next_cursor": None,
+                    }
                 elif view == "history":
                     page = reader.history(original_goal_id, cursor)
                 else:
@@ -196,6 +203,18 @@ class ExploreResultsRequestMixin:
                     self._send_error("Source identity changed; refresh the Goal.", status=409)
                     return
                 self._send_json(_history_timing(events, goal_id=goal_id))
+                return
+            if view == "recent-evidence":
+                items, partial = read_recent_explore_findings(
+                    explore_result_log_path(runtime_root, goal_id), goal_id=goal_id,
+                )
+                if linked_goal_source(self.server, goal_id) is not None:
+                    self._send_error("Source identity changed; refresh the Goal.", status=409)
+                    return
+                self._send_json({
+                    "ok": True, "goal_id": goal_id, "available": True, "partial": partial,
+                    "items": items, "total": len(items), "next_cursor": None,
+                })
                 return
             # Local HTTP view selection; canonical event vocabularies are unchanged.
             page = self.server.completed_todo_pages.page(

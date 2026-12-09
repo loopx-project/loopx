@@ -109,6 +109,27 @@ def test_ninth_link_readback_pagination_scope_failure_and_recovery(tmp_path, mon
         assert page["total"] == 41 and len(page["items"]) == 40
         history = read(base + "evidence-goal&view=history")
         assert history["total"] == 42 and len(history["items"]) == 40
+        recent_url = base + "evidence-goal&view=recent-evidence"
+        recent = read(recent_url)
+        assert recent["available"] is True and recent["partial"] is False
+        assert recent["total"] == 41 and recent["next_cursor"] is None
+        assert recent["items"][0]["result_id"] == "finding_0"
+        assert recent["items"][-1]["result_id"] == "finding_40"
+        assert "summary" not in recent["items"][0]
+        assert read(base + "other-goal&view=recent-evidence")["items"] == []
+        with pytest.raises(HTTPError) as no_recent_pages:
+            read(recent_url + "&cursor=stale")
+        assert no_recent_pages.value.code == 400
+        with pytest.raises(HTTPError) as denied_recent:
+            read(Request(recent_url, headers={"Origin": "https://unrelated.example"}))
+        assert denied_recent.value.code == 403
+
+        # A large prefix is outside the first-screen read. The selected suffix
+        # still has to pass the same canonical reader and retain append order.
+        log.write_bytes((b"x" * (256 * 1024) + b"\n") * 8 + before)
+        recent_large = read(recent_url)
+        assert recent_large["partial"] is True and recent_large["items"] == recent["items"]
+        log.write_bytes(before)
         timing_url = base + "evidence-goal&view=history-timing"
         assert read(timing_url) == {
             "ok": True, "goal_id": "evidence-goal", "source_namespace": None,

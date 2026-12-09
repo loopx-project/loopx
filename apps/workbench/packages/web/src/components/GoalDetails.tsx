@@ -25,6 +25,7 @@ import { ExplorationDraft, GoalHome, type HomeDraft } from './GoalHome';
 import { createAcceptanceTreeReadArbiter, readAcceptance, resolveAcceptanceTreeView, resolveTreeOwnerGate, runGoalAcceptanceTree, type AcceptanceTreeView } from '../loopx/acceptance';
 import { GoalResearch } from './GoalResearch';
 import { GoalReports } from './GoalReports';
+import { GoalEvidenceCard } from './GoalEvidenceCard';
 import { GoalGovernance } from './GoalGovernance';
 import { Popover } from './Popover';
 import { IconAlertTriangle, IconCheck, IconChevron, IconPlus, IconSurface } from './icons';
@@ -550,7 +551,8 @@ export function GoalDetails({ original, delegations, threadEvents, hostSubagents
   };
   const showControllerProfile = Boolean(bound?.loopx && (bound.agent === 'codex' || bound.loopx.goalAgentId === 'codex'));
   const sections: { id: GoalDetailTabId; label: string; open: boolean; body: ReactNode }[] = [
-    { id: 'overview', label: t(surfaceApi && directReader ? 'loopx.goalsPage.openDetail' : 'loopx.tabOverview'), open: section === 'overview', body: (
+    { id: 'overview', label: t(surfaceApi && directReader ? 'loopx.goalsPage.openDetail' : 'loopx.tabOverview'), open: section === 'overview', body: (<>
+      <GoalEvidenceCard key={goalId} goalId={goalId} token={token} refreshKey={refreshKey + localRefresh + probeRefresh} />
       <GoalOverviewRead
         dispatch={dispatch}
         key={JSON.stringify([hostId, goalId])}
@@ -574,7 +576,7 @@ export function GoalDetails({ original, delegations, threadEvents, hostSubagents
       >
         <GoalConversationsList goalId={goalId} goalTitle={goal?.title} {...chats} />
       </GoalOverviewRead>
-    ) },
+    </>) },
     ...(showControllerProfile && bound?.loopx ? [{
       id: 'controller-profile' as const,
       label: t('loopx.controller.profile.title'),
