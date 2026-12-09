@@ -1,17 +1,12 @@
 import { useEffect, useId, useRef, useState } from 'react';
 import { safeSourceUrl } from '../desk';
-import { formatDateTime, formatNumber, t } from '../i18n';
+import { formatDateTime, localeTag, t } from '../i18n';
 import {
   fetchGoalFoldEvidence, fetchGoalForkEvidence, fetchRecentGoalEvidence, projectGoalEvidence,
   type FoldApplication, type ForkApplication, type ForkReadback, type MetricSeries,
 } from '../loopx/goal-evidence';
 import { IconChevron } from './icons';
 import { Popover } from './Popover';
-
-function metricValue(value: number | null, unit: string) {
-  if (value === null) return t('loopx.goalEvidence.unmeasured');
-  return `${formatNumber(value, { maximumSignificantDigits: 6 })} ${unit}`;
-}
 
 function EvidenceLink({ reference }: { reference: string }) {
   const url = safeSourceUrl(reference);
@@ -99,6 +94,10 @@ function OperationReceipt({ token, goalId, evidence }: {
 function MetricPlot({ series }: { series: MetricSeries }) {
   const [selected, setSelected] = useState<string | null>(null);
   const { profile, points } = series;
+  const formatter = new Intl.NumberFormat(localeTag(), { maximumSignificantDigits: 6 });
+  const metricValue = (value: number | null) => value === null
+    ? t('loopx.goalEvidence.unmeasured')
+    : `${formatter.format(value)} ${profile.unit}`;
   const active = points.find(point => point.id === selected) ?? points.at(-1)!;
   const values = points.flatMap(point => [point.value, point.best]).filter((value): value is number => value !== null);
   if (values.length === 0) values.push(0);
@@ -137,13 +136,13 @@ function MetricPlot({ series }: { series: MetricSeries }) {
           data-unknown={point.value === null}
           style={{ left: `${x(index)}%`, top: `${point.value === null ? 96 : y(point.value)}%` }}
           aria-pressed={point.id === active.id}
-          aria-label={`${point.title} · ${metricValue(point.value, profile.unit)}`}
+          aria-label={`${point.title} · ${metricValue(point.value)}`}
           onClick={() => setSelected(point.id)}
         />
       ))}
     </div>
     <div className="goal-evidence-selection" aria-live="polite">
-      <strong>{metricValue(active.value, profile.unit)}</strong>
+      <strong>{metricValue(active.value)}</strong>
       <span>{active.title}</span>
       {active.rejected && <span className="goal-evidence-caption">{t(active.restored ? 'loopx.goalEvidence.restored' : series.variant === 'ratchet' ? 'loopx.goalEvidence.rejected' : 'loopx.goalEvidence.refuted')}</span>}
       {active.forkProposed && <span className="goal-evidence-caption">{t('loopx.goalEvidence.forkProposed')}</span>}
