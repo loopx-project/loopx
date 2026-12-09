@@ -203,7 +203,7 @@ FORMAL_CANDIDATE_DECISIONS = {
 # silently; that is the gap the anchor exists to close.
 COVERAGE_ANCHOR = {
     "vocabularies": 34,
-    "owner_symbols": 60,
+    "owner_symbols": 57,
     "literal_scan_fields": 1,
     "projections": 1,
     "relations": 9,
@@ -249,14 +249,14 @@ RETURN_PATH_ANCHOR = {
     "turn_result_kind": {"loopx/control_plane/turn_driver/executor.py::_task_validation_receipt": ["recovery_kind"]},
 }
 TWIN_ROOT_ANCHOR = "loopx/control_plane"
-TWIN_BUDGET_ANCHOR = 44
+TWIN_BUDGET_ANCHOR = 43
 BUDGET_ANCHOR = {
     "same_runtime_forks": 1,
     "same_runtime_fork_definitions": 3,
     "conflicting_values": 16,
     "conflicting_definitions": 50,
     "schema_version_same_runtime_forks": 0,
-    "multi_value_twins": 8,
+    "multi_value_twins": 5,
     "multi_value_forks": 2,
     "multi_value_forks_semantic": 1,
     "multi_value_fork_definitions": 6,

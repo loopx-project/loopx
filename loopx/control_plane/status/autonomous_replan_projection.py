@@ -107,3 +107,111 @@ def autonomous_replan_obligation_from_runs(
         dead_monitor_repeat_schema_version=DEAD_MONITOR_REPEAT_SCHEMA_VERSION,
         periodic_run_threshold=AUTONOMOUS_REPLAN_PERIODIC_RUN_THRESHOLD,
     )
+
+
+def derive_open_replan_obligation_inventory(
+    *,
+    runtime_root: Any,
+    goal_id: str,
+    goal: Mapping[str, Any],
+    state_text: str = "",
+    goal_ref: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Derive open replan obligations from the authoritative quota run-history ledger."""
+    del goal, state_text
+    from ...history import load_index
+    from ..runtime.time import chronology_key
+    from ..work_items.autonomous_replan_obligation import run_history_agent_id
+
+    runs, _ = load_index(runtime_root / "goals" / goal_id / "runs" / "index.jsonl")
+    if goal_ref is not None:
+        runs = [run for run in runs if run.get("goal_ref") == dict(goal_ref)]
+    newest_first_runs = [
+        run
+        for _, run in sorted(
+            enumerate(runs),
+            key=lambda item: (*chronology_key(item[1].get("generated_at")), item[0]),
+            reverse=True,
+        )
+    ]
+    agent_ids = sorted(
+        {
+            agent_id
+            for run in newest_first_runs
+            if isinstance(run, dict)
+            if (agent_id := run_history_agent_id(run)) is not None
+        }
+    )
+    obligations_by_agent = {
+        agent_id: obligation
+        for agent_id in agent_ids
+        if (
+            obligation := autonomous_replan_obligation_from_runs(
+                newest_first_runs,
+                agent_todos=None,
+                agent_id=agent_id,
+            )
+        )
+    }
+    derived: dict[str, Any] = {}
+    if obligations_by_agent:
+        derived["autonomous_replan_obligations_by_agent"] = obligations_by_agent
+    goal_level = autonomous_replan_obligation_from_runs(
+        newest_first_runs,
+        agent_todos=None,
+    )
+    if goal_level:
+        derived["autonomous_replan_obligation"] = goal_level
+    return derived
+
+
+def open_replan_obligation_inventory(
+    *,
+    goal_id: str,
+    registered_agents: list[str],
+    status_item: Mapping[str, Any] | None,
+) -> list[dict[str, Any]]:
+    """Derive typed open, required replan obligation inventory entries for amendment checks."""
+    from ..goals.goal_frontier import (
+        AUTONOMOUS_REPLAN_OBLIGATION_SCHEMA_VERSION,
+        autonomous_replan_is_required,
+        autonomous_replan_scope_decision,
+    )
+    from ..work_items.autonomous_replan_obligation import ensure_replan_novelty_policy
+
+    item = status_item if isinstance(status_item, Mapping) else {}
+    candidates: list[dict[str, Any]] = []
+    by_agent = item.get("autonomous_replan_obligations_by_agent")
+    if isinstance(by_agent, Mapping):
+        candidates.extend(
+            dict(value) for value in by_agent.values() if isinstance(value, Mapping)
+        )
+    goal_level = item.get("autonomous_replan_obligation")
+    if isinstance(goal_level, Mapping):
+        candidates.append(dict(goal_level))
+
+    inventory: dict[str, dict[str, Any]] = {}
+    for candidate in candidates:
+        normalized = ensure_replan_novelty_policy(candidate)
+        if not autonomous_replan_is_required(normalized):
+            continue
+        obligation_id = normalized.get("obligation_id")
+        if not obligation_id or obligation_id in inventory:
+            continue
+        bound_agent_ids = [
+            agent_id
+            for agent_id in registered_agents
+            if autonomous_replan_scope_decision(
+                normalized,
+                agent_id=agent_id,
+                registered_agent_ids=registered_agents,
+            ).get("applies")
+        ]
+        inventory[str(obligation_id)] = {
+            "schema_version": AUTONOMOUS_REPLAN_OBLIGATION_SCHEMA_VERSION,
+            "obligation_id": str(obligation_id),
+            "goal_id": goal_id,
+            "required": True,
+            "bound_agent_ids": bound_agent_ids,
+        }
+    return list(inventory.values())

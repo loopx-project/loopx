@@ -461,6 +461,23 @@ def _capture_fake_codex_failure(
     return exc_info.value, runtime_root
 
 
+def test_codex_cli_reads_final_turn_result_after_structured_commentary(tmp_path, monkeypatch):
+    executable, host_log = _fake_codex(tmp_path)
+    monkeypatch.setenv("FAKE_CODEX_LOG", str(host_log))
+    monkeypatch.setenv("FAKE_CODEX_TURN_EVENTS", json.dumps([{
+        "type": "item.completed",
+        "item": {"id": "commentary-1", "type": "agentMessage", "phase": "commentary",
+                 "text": json.dumps({"summary": "This draft is not the Turn result."})},
+    }]))
+    project = tmp_path / "project"
+    project.mkdir()
+
+    result = _run_fixture_codex(_request(), tmp_path / "runtime", project, executable)
+
+    assert result["result_kind"] == "validated_progress"
+    assert result["summary"] == "One public fixture advanced."
+
+
 @pytest.mark.parametrize("kind", ["wait", "user_action_required", "iteration_failed"])
 @pytest.mark.parametrize("with_profile", [False, True])
 def test_codex_cli_stop_null_evidence_reaches_executor(tmp_path, monkeypatch, kind, with_profile):
@@ -562,6 +579,28 @@ def test_codex_cli_prompt_isolates_subagent_instructions_to_enabled_request() ->
     assert "set runtime_id to the stable host id codex-cli" in prompt
     assert "Never use an executable, workspace, session-file" in prompt
     assert "opaque evidence_refs such as artifact:child-result" in prompt
+
+
+def test_codex_cli_observes_failed_usage_with_the_native_default_model(tmp_path, monkeypatch):
+    executable, _ = _fake_codex(tmp_path)
+    project = tmp_path / "project"
+    project.mkdir()
+    monkeypatch.setenv("FAKE_CODEX_FAIL", "1")
+    monkeypatch.setenv("FAKE_CODEX_TURN_EVENTS", json.dumps([{
+        "type": "turn.completed",
+        "usage": {"input_tokens": 91, "cached_input_tokens": 44, "output_tokens": 7},
+    }]))
+    measurements = []
+
+    with pytest.raises(BuiltInHostError):
+        run_codex_cli_host(
+            _request(), runtime_root=tmp_path / "runtime", project=project,
+            codex_bin=str(executable), on_usage_observed=measurements.append,
+        )
+
+    assert measurements == [{
+        "input_tokens": 91, "cache_tokens": 44, "output_tokens": 7, "model": "fixture-model",
+    }]
 
 
 @pytest.mark.parametrize("sandbox", ["read-only", "workspace-write", "danger-full-access"])
@@ -1900,7 +1939,7 @@ def test_codex_cli_restores_raw_context_when_prefetch_source_disappears_at_launc
     from contextlib import contextmanager, nullcontext
 
     from loopx.cli import main as cli_main
-    from loopx.control_plane.turn_driver import codex_input_trace, executor
+    from loopx.control_plane.turn_driver import codex_cli, codex_input_trace, executor
     from loopx.control_plane.turn_driver.decision_capture import write_decision_capture
     from loopx.control_plane.turn_driver.journal_store import turn_journal_path
     from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
@@ -1927,11 +1966,9 @@ def test_codex_cli_restores_raw_context_when_prefetch_source_disappears_at_launc
     def request_with_raw_context(plan):
         return {**build_request(plan), "exploratory_context": raw_history}
 
-    from loopx.hosts.oar_client import OarSessionClient
+    original_guarded_turn = codex_cli.run_guarded_oar_turn
 
-    original_guarded_turn = OarSessionClient.run_guarded_turn
-
-    def remove_source_at_launch(self, *args, launch_guard=None, **kwargs):
+    def remove_source_at_launch(client, *args, launch_guard=None, **kwargs):
         @contextmanager
         def remove_before_delivery():
             with (launch_guard() if launch_guard is not None else nullcontext()):
@@ -1939,10 +1976,10 @@ def test_codex_cli_restores_raw_context_when_prefetch_source_disappears_at_launc
                     capture.unlink()
                 yield
 
-        return original_guarded_turn(self, *args, launch_guard=remove_before_delivery, **kwargs)
+        return original_guarded_turn(client, *args, launch_guard=remove_before_delivery, **kwargs)
 
     monkeypatch.setattr(executor, "_build_staged_dispatch_request", request_with_raw_context)
-    monkeypatch.setattr(OarSessionClient, "run_guarded_turn", remove_source_at_launch)
+    monkeypatch.setattr(codex_cli, "run_guarded_oar_turn", remove_source_at_launch)
     prefetch = {
         "enabled": True, "initiator": "turn_driver", "context_epoch": "fixture-native-launch",
         "prefetch_command": [sys.executable, "-m", "loopx.cli", "--format", "json",
@@ -1964,6 +2001,7 @@ def test_codex_cli_restores_raw_context_when_prefetch_source_disappears_at_launc
     ])
     result = json.loads(capsys.readouterr().out)
     assert code == 0 and result["status"] == "committed", result
+    assert not capture.exists()
     prompt = prompt_path.read_text(encoding="utf-8")
     delivered = json.loads(prompt.split("Turn request:\n", 1)[1])
     assert delivered["exploratory_context"] == raw_history
@@ -2196,3 +2234,34 @@ def test_turn_prompt_prohibits_absolute_local_paths_and_renders_retry_remediatio
     )
     assert "Verified ordinary public URLs required by the task" in generic_prompt
     assert request["retry_remediation"] in generic_prompt
+    for material_prompt in (prompt, generic_prompt):
+        assert "nonempty prior_assumption and observed_reality" in material_prompt
+        assert "at least one nonempty item in retained, changed or stopped" in material_prompt
+        assert "such as vision_patch.last_patch_summary" in material_prompt
+        assert "When path_delta_mode is unchanged, path_delta.outcome must be continue or no_change" in material_prompt
+
+
+def test_parse_codex_turn_result_payload_recovers_unique_trailing_schema_tagged_json_only() -> None:
+    from loopx.control_plane.turn_driver.codex_cli import _parse_codex_turn_result_payload
+
+    payload = {
+        "schema_version": "loopx_turn_result_v0",
+        "turn_key": "sha256:fixture",
+        "result_kind": "validated_completion",
+        "completed_phases": ["host_execute", "typed_result"],
+        "summary": "Delivered fixture with nested {braces}.",
+    }
+    encoded = json.dumps(payload)
+    assert _parse_codex_turn_result_payload(encoded) == payload
+    assert _parse_codex_turn_result_payload(
+        f"All work delivered and validated for this bounded Turn. Final result:\n\n{encoded}"
+    ) == payload
+    assert _parse_codex_turn_result_payload(f"Summary:\n```json\n{encoded}\n```") == payload
+
+    for rejected in (
+        f"Preamble\n{encoded}\ntrailing prose",
+        'Preamble\n{"schema_version": "other_v0", "ok": true}',
+        "{",
+    ):
+        with pytest.raises(ValueError):
+            _parse_codex_turn_result_payload(rejected)

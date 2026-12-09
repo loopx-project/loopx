@@ -28,6 +28,7 @@ const visibleVoice = (table: string) => `NOT (${table}.type='voice.message' AND 
   SELECT 1 FROM events closed WHERE closed.thread_id=${table}.thread_id AND closed.type='voice.closed'
   AND ${table}.seq BETWEEN json_extract(closed.data, '$.startSeq') AND json_extract(closed.data, '$.endSeq')
 ))`;
+interface TurnBoundaries { silentTurnIds: string; turnIds: string[] }
 const eventOf = (r: Row): HistoryEvent => ({ threadId: r.thread_id, turnId: r.turn_id, seq: r.seq, type: r.type, ts: r.ts, data: JSON.parse(r.data) });
 const isWork = (e: HistoryEvent) => e.type === 'history.thought' || e.type === 'context.compaction' || e.type === 'history.tool.start';
 const isBoundary = (e: HistoryEvent) => ['input.request', 'approval.request', 'plan.delta', 'plan.completed'].includes(e.type);
@@ -185,6 +186,8 @@ export function compactHistory(events: HistoryEvent[]): HistoryEvent[] {
 export class HistoryStore {
   private summaryTargets = new Map<string, string | null>();
   private pending = new Map<string, Promise<void>>();
+  private usageReads = new Map<string, Promise<Row | undefined>>();
+  private turnReads = new Map<string, { snapshotSeq: number; result: Promise<TurnBoundaries> }>();
   private closed = false;
   constructor(private db: DatabaseSync) {
     db.exec(`
@@ -404,36 +407,109 @@ export class HistoryStore {
     for (const e of view) if (e.type === 'history.work') e.data.version = end - 1;
     return view;
   }
-  /** Page boundaries: voice-only conversations have no task turns, so each committed utterance is one too. */
-  private starts(thread: string, end: number, after: number, order: 'ASC' | 'DESC'): { seq: number; turn_id: string | null }[] {
-    return this.db.prepare(`SELECT e.seq, e.turn_id FROM events e
-      WHERE e.thread_id=? AND e.seq<? AND e.seq>? AND e.type IN ('turn.started', 'voice.message', 'voice.closed') AND ${visibleVoice('e')} AND (
-        e.type IN ('turn.started', 'voice.closed') OR e.type='voice.message' AND COALESCE((
-          SELECT b.type FROM events b WHERE b.thread_id=e.thread_id AND b.seq<e.seq
-          AND b.type IN ('turn.started', 'turn.done', 'turn.error') ORDER BY b.seq DESC LIMIT 1
-        ), '')<>'turn.started')
-      ORDER BY e.seq ${order} LIMIT 9`).all(thread, end, after) as { seq: number; turn_id: string | null }[];
+  /** Prepare the snapshot's visible turns without one cold SQLite scan holding the event loop. */
+  private turnBoundaries(thread: string, snapshotSeq: number): Promise<TurnBoundaries> {
+    const existing = this.turnReads.get(thread);
+    if (existing?.snapshotSeq === snapshotSeq) return existing.result;
+    const scan = async () => {
+      const read = this.db.prepare(`SELECT seq, turn_id, type,
+        CASE WHEN type='turn.done' AND turn_id IS NOT NULL THEN json_extract(data, '$.silent')=1 ELSE 0 END AS silent
+        FROM events WHERE thread_id=? AND seq>? AND seq<=? AND type IN ('turn.started', 'turn.done', 'turn.error')
+        ORDER BY seq LIMIT 64`);
+      const turns = new Set<string>();
+      const silent = new Set<string>();
+      let after = 0;
+      while (!this.closed) {
+        const rows = read.all(thread, after, snapshotSeq) as { seq: number; turn_id: string | null; type: string; silent: number | null }[];
+        for (const row of rows) {
+          if (row.turn_id === null) continue;
+          if (row.type === 'turn.started' && row.turn_id !== '') turns.add(row.turn_id);
+          if (row.silent === 1) silent.add(row.turn_id);
+        }
+        if (rows.length < 64) break;
+        after = rows[rows.length - 1].seq;
+        await new Promise<void>(resolve => setImmediate(resolve));
+      }
+      return { silentTurnIds: JSON.stringify([...silent]), turnIds: [...turns].filter(id => !silent.has(id)) };
+    };
+    const result = scan().catch(error => {
+      if (this.turnReads.get(thread)?.result === result) this.turnReads.delete(thread);
+      throw error;
+    });
+    this.turnReads.set(thread, { snapshotSeq, result });
+    if (this.turnReads.size > 64) this.turnReads.delete(this.turnReads.keys().next().value!);
+    return result;
   }
+
+  /** Page boundaries: voice-only conversations have no task turns, so each committed utterance is one too. */
+  private starts(thread: string, end: number, after: number, order: 'ASC' | 'DESC', silentTurnIds: string): { seq: number; turn_id: string | null }[] {
+    // Merge the first nine from each existing partial index. Combining their event types
+    // in one scan makes SQLite visit unrelated payloads between conversation boundaries.
+    return this.db.prepare(`WITH starts AS (
+      SELECT e.seq, e.turn_id FROM events e
+        WHERE e.thread_id=? AND e.seq<? AND e.seq>? AND e.type IN ('turn.started', 'voice.message') AND ${visibleVoice('e')} AND (
+          (e.type='turn.started' AND (e.turn_id IS NULL OR e.turn_id NOT IN (SELECT value FROM json_each(?)))) OR e.type='voice.message' AND COALESCE((
+            SELECT b.type FROM events b WHERE b.thread_id=e.thread_id AND b.seq<e.seq
+            AND b.type IN ('turn.started', 'turn.done', 'turn.error') ORDER BY b.seq DESC LIMIT 1
+          ), '')<>'turn.started')
+        ORDER BY e.seq ${order} LIMIT 9
+    ), closed AS (
+      SELECT seq, turn_id FROM events WHERE thread_id=?1 AND seq<?2 AND seq>?3 AND type='voice.closed'
+        ORDER BY seq ${order} LIMIT 9
+    ) SELECT seq, turn_id FROM starts UNION ALL SELECT seq, turn_id FROM closed
+      ORDER BY seq ${order} LIMIT 9`).all(thread, end, after, silentTurnIds) as { seq: number; turn_id: string | null }[];
+  }
+
+  private usageBefore(thread: string, before: number, snapshotSeq: number): Promise<Row | undefined> {
+    const key = JSON.stringify([thread, before, snapshotSeq]);
+    const existing = this.usageReads.get(key);
+    if (existing) return existing;
+    const lookup = async () => {
+      // The compact projection has the same usage events where its entire prefix is covered.
+      const covered = this.db.prepare('SELECT 1 FROM history_coverage WHERE thread_id=? AND start_seq<=1 AND end_seq>=?').get(thread, before - 1);
+      const table = covered ? 'history_rows' : 'events';
+      const boundary = this.db.prepare(`SELECT MIN(seq) AS seq FROM (
+        SELECT seq FROM ${table} WHERE thread_id=? AND seq<? ORDER BY seq DESC LIMIT 1024)`);
+      const find = this.db.prepare(`SELECT * FROM ${table} WHERE thread_id=? AND type='usage.updated'
+        AND seq>=? AND seq<? ORDER BY seq DESC LIMIT 1`);
+      let end = before;
+      while (!this.closed) {
+        const start = boundary.get(thread, end)?.seq as number | null;
+        if (start == null) return;
+        const usage = find.get(thread, start, end) as unknown as Row | undefined;
+        if (usage) return usage;
+        end = start;
+        // An imported transcript can have no usage samples. Let other requests run between batches.
+        await new Promise<void>(resolve => setImmediate(resolve));
+      }
+    };
+    const result = lookup().catch(error => {
+      if (this.usageReads.get(key) === result) this.usageReads.delete(key);
+      throw error;
+    });
+    this.usageReads.set(key, result);
+    if (this.usageReads.size > 64) this.usageReads.delete(this.usageReads.keys().next().value!);
+    return result;
+  }
+
   /**
    * The newest eight turns before `before`, or with `forward` the eight right after `after`.
    */
   async page(thread: string, before?: number, after = 0, forward = false): Promise<HistoryPage> {
     const snapshotSeq = this.latest(thread);
+    const boundaries = await this.turnBoundaries(thread, snapshotSeq);
     let end = Math.min(before ?? snapshotSeq + 1, snapshotSeq + 1);
     // Each committed utterance is a page boundary, so opening a long call does not eagerly load its entire transcript.
     let hasNewer = false;
     if (forward) {
-      const ahead = this.starts(thread, end, after, 'ASC');
+      const ahead = this.starts(thread, end, after, 'ASC', boundaries.silentTurnIds);
       if (ahead.length > 8) { end = ahead[8].seq; hasNewer = true; }
     }
-    const starts = this.starts(thread, end, after, 'DESC');
+    const starts = this.starts(thread, end, after, 'DESC', boundaries.silentTurnIds);
     const selected = starts.slice(0, 8).reverse();
     const hasOlder = starts.length > 8;
     const start = hasOlder ? selected[0].seq : after + 1;
     const events: HistoryEvent[] = [];
-    // A usage reading can precede all eight visible turns; paging must not erase the meter.
-    const usage = this.db.prepare("SELECT * FROM events WHERE thread_id=? AND type='usage.updated' AND seq<? ORDER BY seq DESC LIMIT 1").get(thread, start) as unknown as Row | undefined;
-    if (usage && !after) events.push(eventOf(usage));
     if (!selected.length) events.push(...this.directSummary(thread, start, end));
     else {
       events.push(...this.directSummary(thread, start, selected[0].seq));
@@ -441,8 +517,12 @@ export class HistoryStore {
     }
     // Read only the indexed turn boundaries, never the message/tool payloads. Paging keeps
     // the initial index; live turn.started events extend it in the client.
-    const turnIds = before === undefined ? (this.db.prepare("SELECT turn_id FROM events WHERE thread_id=? AND type='turn.started' AND seq<=? ORDER BY seq")
-      .all(thread, snapshotSeq) as { turn_id: string }[]).map(row => row.turn_id) : undefined;
+    const turnIds = before === undefined ? boundaries.turnIds : undefined;
+    // A usage reading can precede all eight visible turns; paging must not erase the meter.
+    if (!after && start > 1) {
+      const usage = await this.usageBefore(thread, start, snapshotSeq);
+      if (usage) events.unshift(eventOf(usage));
+    }
     if (forward) return { events, snapshotSeq, nextCursor: hasNewer ? end - 1 : null, hasOlder: false, hasNewer, turnIds };
     return { events, snapshotSeq, nextCursor: hasOlder ? start : null, hasOlder, turnIds };
   }

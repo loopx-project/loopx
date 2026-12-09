@@ -17,14 +17,26 @@ from pathlib import Path
 import subprocess
 import sys
 import time
-from typing import Any
+from typing import Any, NamedTuple
 import urllib.error
 import urllib.request
+from uuid import uuid4
 
+from ...capabilities.native_chat.antigravity_discovery import (
+    _NO_PROXY_OPENER,
+    _index_step_batch,
+    _local_url,
+    _read_trajectory_steps,
+    _rpc_post,
+    discover_antigravity_language_server,
+)
 from ...command_invocation import loopx_cli_argv
+from ...control_plane.runtime.document_io import fsync_state_directory
 from ...entrypoint import pin_utf8_stdio
 from ...file_lock import exclusive_file_lock
+from ..errors import CodexChatAgentError
 from . import AGY_HOST_CAPABILITIES as AGY_HOST_CAPABILITIES
+from . import AGY_STOP_HOOK_TIMEOUT_SECONDS
 from .launchd_watchdog import (
     DEFAULT_LAUNCHD_INTERVAL_SECONDS,
     DEFAULT_LONG_IDLE_SECONDS,
@@ -38,6 +50,8 @@ MIN_INBOX_WAKE_COOLDOWN_SECONDS = 60
 LS_RESTART_SKEW_SECONDS = 5.0
 _ADMISSION_PROBE_TIMEOUT_SECONDS = 30
 _NATIVE_INPUT_RPC_TIMEOUT_SECONDS = 8.0
+_STOP_REPLY_MARGIN_SECONDS = 2.0
+_RETRY_STATE_LOCK_TIMEOUT_SECONDS = 2.0
 _CONVERSATION_SERVICE_TIMEOUT_SECONDS = 2.5
 _CASCADE_SUMMARY_TIMEOUT_SECONDS = 5.0
 _CONVERSATION_RUN_STATE_TO_CASCADE_STATUS: dict[str, str] = {
@@ -88,36 +102,92 @@ def _core_args(args: argparse.Namespace, command: list[str]) -> list[str]:
     )
 
 
-def _admitted(args: argparse.Namespace) -> bool:
+def _remaining_timeout(deadline: float | None, limit: float) -> float:
+    if deadline is None:
+        return limit
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("Antigravity Stop deadline expired")
+    return min(limit, remaining)
+
+
+def _admitted(args: argparse.Namespace, *, deadline: float | None = None) -> bool:
     # The retry gate observes Core. The resumed heartbeat reads its own work.
     read = subprocess.run(
         _core_args(args, ["quota", "should-run", "--scheduler-observation"]),
         capture_output=True,
         text=True,
         encoding="utf-8",
-        timeout=_ADMISSION_PROBE_TIMEOUT_SECONDS,
+        timeout=_remaining_timeout(deadline, _ADMISSION_PROBE_TIMEOUT_SECONDS),
         check=True,
         env={key: value for key, value in os.environ.items() if key != "PYTHONPATH"},
     )
-    return json.loads(read.stdout).get("should_run") is True
+    observation = json.loads(read.stdout)
+    if not isinstance(observation, dict) or type(observation.get("should_run")) is not bool:
+        raise ValueError("scheduler observation requires a boolean admission decision")
+    return observation["should_run"]
 
 
-def _probe_pending_inbox_attention(args: argparse.Namespace) -> Any:
+class _WatchdogRoute(NamedTuple):
+    registry: Path
+    runtime_root: Path
+    goal_instance_id: str | None
+
+
+def _watchdog_route(args: argparse.Namespace) -> _WatchdogRoute | None:
+    from ...agent_registry import registered_agent_ids_for_goal
+    from ...cli_runtime import resolve_cli_registry
+    from ...control_plane.collaboration.goal_instance_scope import goal_accepts_collaboration
+    from ...control_plane.projects.registry_codec import load_project_registry
+    from ...paths import default_registry_path, resolve_runtime_root
+    from ...registry import find_registry_goal
+    from ...thread_agent_binding import resolve_registry_thread_agent_binding
+
+    configured_registry = getattr(args, "registry", None)
+    runtime_override = getattr(args, "runtime_root", None)
+    try:
+        registry_path, _ = resolve_cli_registry(
+            argparse.Namespace(
+                command="quota", quota_command="should-run",
+                registry=configured_registry or str(default_registry_path()), runtime_root=runtime_override,
+            ),
+            ["--registry", configured_registry] if configured_registry else [],
+        )
+        registry_path = registry_path.resolve()
+        snapshot = load_project_registry(registry_path)
+        goal = find_registry_goal(snapshot, args.goal_id)
+        if (
+            goal is None or not goal_accepts_collaboration(goal)
+            or args.agent_id not in registered_agent_ids_for_goal(goal)
+        ):
+            return None
+        binding = resolve_registry_thread_agent_binding(
+            registry_path=registry_path, registry_snapshot=snapshot,
+            host_surface="agy", thread_id=str(args.conversation_id),
+        )
+        if (
+            binding.get("status") != "bound"
+            or binding.get("goal_id") != args.goal_id
+            or binding.get("agent_id") != args.agent_id
+        ):
+            return None
+        runtime_root = resolve_runtime_root(snapshot, runtime_override, registry_path=registry_path).resolve()
+        return _WatchdogRoute(registry_path, runtime_root, goal.get("goal_instance_id"))
+    except (OSError, ValueError, TypeError, SystemExit):
+        return None
+
+
+def _probe_pending_inbox_attention(args: argparse.Namespace, route: _WatchdogRoute | None) -> Any:
     from .thread_activity import PendingInboxAttentionProbe, probe_pending_inbox_attention
 
-    if not getattr(args, "runtime_root", None) or not getattr(args, "registry", None):
+    if route is None:
         return PendingInboxAttentionProbe(status="unavailable", digest=None)
     return probe_pending_inbox_attention(
-        runtime_root=Path(str(args.runtime_root)).expanduser(),
-        registry_path=Path(str(args.registry)).expanduser(),
+        runtime_root=route.runtime_root,
+        registry_path=route.registry,
         goal_id=str(args.goal_id),
         agent_id=str(args.agent_id),
     )
-
-
-def _pending_inbox_digest(args: argparse.Namespace) -> str | None:
-    probe = _probe_pending_inbox_attention(args)
-    return str(probe.digest) if getattr(probe, "status", None) == "pending" and probe.digest else None
 
 
 def bootstrap_prompt(args: argparse.Namespace) -> str:
@@ -134,8 +204,10 @@ def bootstrap_prompt(args: argparse.Namespace) -> str:
         "--attention-only (record adopt/defer/reject via manager-inbox acknowledge "
         "and return conclusions via manager-inbox report) — before Todo work. "
         "Do not replay the failed user request, "
-        "create another Goal/Agent, or reuse an old Turn receipt. Remain quiet "
-        "when the fresh user_channel requests no notification. Before ending the "
+        "create another Goal/Agent, or reuse an old Turn receipt. When "
+        "user_channel is DONT_NOTIFY, never echo bare DONT_NOTIFY: stay silent "
+        "if supported, else post 1-3 concise progress lines (or 1 idle line), "
+        "no user ask. Before ending the "
         "recovered turn (unless stopped), re-arm in-session "
         "schedule(DurationSeconds>=180, TimerCondition='any', Prompt=...) with "
         "the current backoff cadence instead of starting a new conversation."
@@ -157,10 +229,12 @@ def _read_state(args: argparse.Namespace) -> dict[str, Any]:
 
 
 @contextmanager
-def _state(args: argparse.Namespace) -> Iterator[dict[str, Any]]:
+def _state(
+    args: argparse.Namespace, *, timeout_seconds: float = _RETRY_STATE_LOCK_TIMEOUT_SECONDS,
+) -> Iterator[dict[str, Any]]:
     path = _state_path(args)
     path.parent.mkdir(parents=True, exist_ok=True)
-    with exclusive_file_lock(path, timeout_seconds=2):
+    with exclusive_file_lock(path, timeout_seconds=timeout_seconds):
         data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
         yield data
         temporary = path.with_suffix(".tmp")
@@ -170,6 +244,7 @@ def _state(args: argparse.Namespace) -> Iterator[dict[str, Any]]:
             stream.flush()
             os.fsync(stream.fileno())
         temporary.replace(path)
+        fsync_state_directory(path)
 
 
 def _reserve_retry(state: dict[str, Any], input_key: str) -> bool:
@@ -181,20 +256,14 @@ def _reserve_retry(state: dict[str, Any], input_key: str) -> bool:
     return True
 
 
-def _native_input(args: argparse.Namespace, text: str) -> tuple[str, str, int] | None:
+def _native_input(
+    args: argparse.Namespace, text: str, *, deadline: float | None = None,
+) -> tuple[str, str, int] | None:
     """Freeze the native input identity, including repeated identical messages."""
-    from ...chat_agent import CodexChatAgentError
-    from ...capabilities.native_chat.antigravity_adapter import (
-        _local_url,
-        _read_trajectory_steps,
-        _rpc_post,
-        discover_antigravity_language_server,
-    )
-
     address = os.environ.get("ANTIGRAVITY_LS_ADDRESS") or os.environ.get("ANTIGRAVITY_LS_URL")
     token = os.environ.get("ANTIGRAVITY_CSRF_TOKEN")
     if not address and not token:
-        endpoint = discover_antigravity_language_server()
+        endpoint = discover_antigravity_language_server(deadline=deadline)
         if endpoint is None:
             return None
         address, token = endpoint["url"], endpoint["csrf_token"]
@@ -208,7 +277,7 @@ def _native_input(args: argparse.Namespace, text: str) -> tuple[str, str, int] |
             token,
             "GetCascadeTrajectory",
             payload,
-            timeout=_NATIVE_INPUT_RPC_TIMEOUT_SECONDS,
+            timeout=_remaining_timeout(deadline, _NATIVE_INPUT_RPC_TIMEOUT_SECONDS),
         )
         total = before.get("numTotalSteps")
         status = before.get("status")
@@ -229,7 +298,7 @@ def _native_input(args: argparse.Namespace, text: str) -> tuple[str, str, int] |
                 token,
                 "GetCascadeTrajectorySteps",
                 {**payload, "stepOffset": offset, "startIndex": offset, "endIndex": end},
-                timeout=_NATIVE_INPUT_RPC_TIMEOUT_SECONDS,
+                timeout=_remaining_timeout(deadline, _NATIVE_INPUT_RPC_TIMEOUT_SECONDS),
             ).get("steps")
 
         start = max(0, total - 128)
@@ -257,7 +326,7 @@ def _native_input(args: argparse.Namespace, text: str) -> tuple[str, str, int] |
             token,
             "GetCascadeTrajectory",
             payload,
-            timeout=_NATIVE_INPUT_RPC_TIMEOUT_SECONDS,
+            timeout=_remaining_timeout(deadline, _NATIVE_INPUT_RPC_TIMEOUT_SECONDS),
         )
     except (ValueError, CodexChatAgentError, OSError):
         return None
@@ -297,14 +366,26 @@ def stop_hook(args: argparse.Namespace, event: dict[str, Any]) -> dict[str, Any]
     text = event.get("lastUserInput")
     if not isinstance(text, str) or not text:
         return {}
-    native = _native_input(args, text)
-    if native is None or not _admitted(args) or _native_input(args, text) != native:
-        return {}
-    with _state(args) as state:
-        if not _reserve_retry(state, native[0]):
+    deadline = time.monotonic() + AGY_STOP_HOOK_TIMEOUT_SECONDS - _STOP_REPLY_MARGIN_SECONDS
+    recheck_deadline = deadline - _RETRY_STATE_LOCK_TIMEOUT_SECONDS
+    # Keep time for both Core observation and a fresh native snapshot before writing a retry.
+    admission_deadline = recheck_deadline - _NATIVE_INPUT_RPC_TIMEOUT_SECONDS
+    initial_deadline = admission_deadline - _NATIVE_INPUT_RPC_TIMEOUT_SECONDS
+    try:
+        native = _native_input(args, text, deadline=initial_deadline)
+        if native is None or not _admitted(args, deadline=admission_deadline):
             return {}
+        if _native_input(args, text, deadline=recheck_deadline) != native:
+            return {}
+        prompt = bootstrap_prompt(args)
+        with _state(args, timeout_seconds=_remaining_timeout(deadline, _RETRY_STATE_LOCK_TIMEOUT_SECONDS)) as state:
+            _remaining_timeout(deadline, _RETRY_STATE_LOCK_TIMEOUT_SECONDS)
+            if not _reserve_retry(state, native[0]):
+                return {}
+    except (TimeoutError, subprocess.TimeoutExpired):
+        return {}
     # Reservation is durable before returning the native continuation decision.
-    return {"decision": "continue", "reason": bootstrap_prompt(args)}
+    return {"decision": "continue", "reason": prompt}
 
 
 def _parse_iso_epoch(raw: object) -> float | None:
@@ -348,10 +429,6 @@ def _process_start_epoch(pid: int) -> float | None:
 
 
 def _discover_endpoint() -> tuple[str, str, int | None] | None:
-    from ...capabilities.native_chat.antigravity_adapter import (
-        discover_antigravity_language_server,
-    )
-
     endpoint = discover_antigravity_language_server()
     if endpoint is None:
         return None
@@ -373,11 +450,6 @@ def _probe_conversation_service(
     trajectory summaries or steps, or ``None`` so callers can fall back to
     ``GetAllCascadeTrajectories`` on older Language Server builds.
     """
-    from ...capabilities.native_chat.antigravity_discovery import (
-        _NO_PROXY_OPENER,
-        _local_url,
-    )
-
     try:
         endpoint = f"{_local_url(url)}/product.v1.ConversationService/GetConversation"
         req = urllib.request.Request(
@@ -429,9 +501,6 @@ def _probe_cascade_summary(
     if fast is not None:
         return fast
 
-    from ...capabilities.native_chat.antigravity_adapter import _local_url, _rpc_post
-    from ...chat_agent import CodexChatAgentError
-
     try:
         resp = _rpc_post(
             _local_url(url),
@@ -457,8 +526,6 @@ def _probe_cascade_summary(
 def _send_wake_message(
     url: str, csrf_token: str, conversation_id: str, prompt: str
 ) -> None:
-    from ...capabilities.native_chat.antigravity_adapter import _local_url, _rpc_post
-
     _rpc_post(
         _local_url(url),
         csrf_token,
@@ -470,30 +537,27 @@ def _send_wake_message(
 
 _MAX_CONFIRMED_DELIVERIES = 8
 _INFLIGHT_CONCURRENT_HOLD_SECONDS = 60.0
+_WAKE_RECEIPT_PAGE_SIZE = 128
 
 
 def _is_confirmed_unsent_error(exc: BaseException) -> bool:
     """Return True only when the wake RPC demonstrably failed before server execution."""
     seen: set[int] = set()
-    queue: list[BaseException | None] = [exc]
-    while queue:
-        cur = queue.pop(0)
-        if cur is None or id(cur) in seen:
-            continue
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
         seen.add(id(cur))
-        if isinstance(cur, ValueError):
-            return True
         if isinstance(cur, ConnectionRefusedError):
             return True
-        if isinstance(cur, urllib.error.HTTPError):
-            return 400 <= cur.code < 500
         if isinstance(cur, urllib.error.URLError):
-            if isinstance(cur.reason, ConnectionRefusedError):
-                return True
-            return False
-        queue.append(cur.__cause__)
-        queue.append(cur.__context__)
+            return isinstance(cur.reason, ConnectionRefusedError)
+        cur = cur.__cause__
     return False
+
+
+def _wake_signal_keys(value: object) -> tuple[str, ...]:
+    if not isinstance(value, (tuple, list)):
+        return ()
+    return tuple(key for key in value if isinstance(key, str))
 
 
 def _append_confirmed_delivery(
@@ -505,8 +569,9 @@ def _append_confirmed_delivery(
     sent_at_epoch: float,
     delivered_at: str,
     prompt_sha256: str,
+    signal_keys: tuple[str, ...] = (),
 ) -> None:
-    entry = {
+    entry: dict[str, Any] = {
         "goal_id": goal_id,
         "agent_id": agent_id,
         "conversation_id": conversation_id,
@@ -514,6 +579,8 @@ def _append_confirmed_delivery(
         "delivered_at": delivered_at,
         "prompt_sha256": prompt_sha256,
     }
+    if signal_keys:
+        entry["inbox_signal_keys"] = list(signal_keys)
     raw_list = state.get("confirmed_deliveries")
     history = [item for item in raw_list if isinstance(item, dict)] if isinstance(raw_list, list) else []
     history.append(entry)
@@ -521,15 +588,25 @@ def _append_confirmed_delivery(
     state["last_confirmed_delivery"] = entry
 
 
-def _verify_ambiguous_wake_receipt(
+class _WakeReceiptObservation(NamedTuple):
+    inflight: Mapping[str, Any]
+    delivered_at: str | None
+    next_step: int | None
+
+
+def _wake_reserved_at(inflight: Mapping[str, Any]) -> float:
+    reserved = inflight.get("reserved_at")
+    return float(reserved) if isinstance(reserved, (int, float)) and not isinstance(reserved, bool) else 0.0
+
+
+def _read_wake_receipt(
     args: argparse.Namespace,
     *,
     url: str,
     csrf: str,
     inflight: Mapping[str, Any],
-    current_modified_epoch: float,
-) -> tuple[str, str | None]:
-    """Classify an ambiguous inflight wake as ``('received'|'confirmed_absent'|'unverified', iso)``."""
+) -> tuple[str | None, int | None]:
+    """Return exact send evidence or a position for the next bounded scan."""
     from .thread_activity import (
         _safe_conversation_dir,
         antigravity_brain_root,
@@ -537,14 +614,9 @@ def _verify_ambiguous_wake_receipt(
     )
 
     prompt_sha256 = str(inflight.get("prompt_sha256") or "")
-    raw_reserved = inflight.get("reserved_at")
-    reserved_at = (
-        float(raw_reserved)
-        if isinstance(raw_reserved, (int, float)) and not isinstance(raw_reserved, bool)
-        else 0.0
-    )
+    min_epoch = _wake_reserved_at(inflight) - LS_RESTART_SKEW_SECONDS
     if not prompt_sha256:
-        return "unverified", None
+        return None, None
 
     brain_root = antigravity_brain_root()
     if brain_root.is_dir() and not brain_root.is_symlink():
@@ -554,83 +626,73 @@ def _verify_ambiguous_wake_receipt(
                 conv_dir=conv_dir,
                 brain_root=brain_root,
                 prompt_sha256=prompt_sha256,
-                min_epoch=reserved_at - 5.0,
+                min_epoch=min_epoch,
             )
             if matched_iso is not None:
-                return "received", matched_iso
+                return matched_iso, None
 
     try:
-        from ...capabilities.native_chat.antigravity_adapter import (
-            _local_url,
-            _read_trajectory_steps,
-            _rpc_post,
-        )
-        from ...chat_agent import CodexChatAgentError
-
         local = _local_url(url)
         payload = {"cascadeId": args.conversation_id}
         resp = _rpc_post(
-            local,
-            csrf,
-            "GetCascadeTrajectory",
-            payload,
-            timeout=_NATIVE_INPUT_RPC_TIMEOUT_SECONDS,
+            local, csrf, "GetCascadeTrajectory", payload, timeout=_NATIVE_INPUT_RPC_TIMEOUT_SECONDS,
         )
-        total = resp.get("numTotalSteps")
-        trajectory = resp.get("trajectory")
-        if (
-            type(total) is int
-            and total >= 0
-            and isinstance(trajectory, dict)
-            and trajectory.get("cascadeId") == args.conversation_id
-        ):
-            def fetch_steps(offset: int, end: int) -> Any:
-                return _rpc_post(
-                    local,
-                    csrf,
-                    "GetCascadeTrajectorySteps",
-                    {**payload, "stepOffset": offset, "startIndex": offset, "endIndex": end},
-                    timeout=_NATIVE_INPUT_RPC_TIMEOUT_SECONDS,
-                ).get("steps")
-
-            loaded = (
-                _read_trajectory_steps(fetch_steps, start=max(0, total - 128), total=total)
-                if total > 0
-                else ([], 0)
-            )
-            if loaded is not None:
-                indexed, covered = loaded
-                for _idx, step in indexed:
-                    if step.get("type") != "CORTEX_STEP_TYPE_USER_INPUT":
-                        continue
-                    user_input = step.get("userInput")
-                    text = user_input.get("userResponse") if isinstance(user_input, dict) else None
-                    if not isinstance(text, str):
-                        continue
-                    if hashlib.sha256(text.encode("utf-8")).hexdigest() != prompt_sha256:
-                        continue
-                    meta = step.get("metadata")
-                    created_raw = meta.get("createdAt") if isinstance(meta, dict) else None
-                    created_epoch = _parse_iso_epoch(created_raw)
-                    if created_epoch is not None and created_epoch >= reserved_at - 5.0:
-                        iso = (
-                            datetime.fromtimestamp(created_epoch, tz=timezone.utc)
-                            .isoformat()
-                            .replace("+00:00", "Z")
-                        )
-                        return "received", iso
-                raw_baseline = inflight.get("baseline_modified_at")
-                if (
-                    covered == total
-                    and isinstance(raw_baseline, (int, float))
-                    and not isinstance(raw_baseline, bool)
-                    and current_modified_epoch == float(raw_baseline)
-                ):
-                    return "confirmed_absent", None
     except (ValueError, CodexChatAgentError, OSError):
-        pass
+        return None, None
+    total, trajectory = resp.get("numTotalSteps"), resp.get("trajectory")
+    if type(total) is not int or total < 0 or not isinstance(trajectory, dict):
+        return None, None
+    if trajectory.get("cascadeId") != args.conversation_id:
+        return None, None
+    if total == 0:
+        return None, 0
 
-    return "unverified", None
+    def scan_page(start: int) -> tuple[str | None, int | None]:
+        end = min(start + _WAKE_RECEIPT_PAGE_SIZE, total)
+        try:
+            steps = _rpc_post(
+                local, csrf, "GetCascadeTrajectorySteps",
+                {**payload, "stepOffset": start, "startIndex": start, "endIndex": end},
+                timeout=_NATIVE_INPUT_RPC_TIMEOUT_SECONDS,
+            ).get("steps")
+            if not isinstance(steps, list):
+                return None, None
+            # Some older servers honor the requested range without emitting indices.
+            coverage_end = end if len(steps) == end - start else total
+            base, indexed, covered = _index_step_batch(steps, start, coverage_end)
+        except (ValueError, CodexChatAgentError, OSError):
+            return None, None
+        if base > start or covered <= start:
+            return None, None
+        for index, step in indexed:
+            if not start <= index < end or step.get("type") != "CORTEX_STEP_TYPE_USER_INPUT":
+                continue
+            user_input = step.get("userInput")
+            value = user_input.get("userResponse") if isinstance(user_input, dict) else None
+            if not isinstance(value, str) or hashlib.sha256(value.encode("utf-8")).hexdigest() != prompt_sha256:
+                continue
+            meta = step.get("metadata")
+            created_epoch = _parse_iso_epoch(meta.get("createdAt") if isinstance(meta, dict) else None)
+            if created_epoch is not None and created_epoch >= min_epoch:
+                return datetime.fromtimestamp(created_epoch, tz=timezone.utc).isoformat().replace("+00:00", "Z"), None
+        return None, min(covered, end)
+
+    # Check recent steps first. Independently advance across older pages so a
+    # growing tail cannot strand an earlier receipt behind its moving window.
+    raw_offset = inflight.get("receipt_scan_offset")
+    offset = raw_offset if type(raw_offset) is int and 0 <= raw_offset < total else 0
+    tail = max(0, total - _WAKE_RECEIPT_PAGE_SIZE)
+    receipt, covered = scan_page(tail)
+    if receipt is not None:
+        return receipt, None
+    if covered is None or not tail <= offset < covered:
+        if offset == tail:
+            return None, None
+        receipt, covered = scan_page(offset)
+        if receipt is not None:
+            return receipt, None
+    # Empty coverage does not prove that the provider rejected the original send.
+    return None, 0 if covered == total else covered
 
 
 def _reconcile_state_in_memory(
@@ -638,64 +700,72 @@ def _reconcile_state_in_memory(
     working: dict[str, Any],
     *,
     inbox_probe: Any,
-    url: str,
-    csrf: str,
-    current_modified_epoch: float,
-    now: float,
+    observation: _WakeReceiptObservation | None,
 ) -> bool:
-    """Reconcile inflight wake receipts and confirmed-empty inbox state on ``working``."""
+    """Apply readback only while the original reservation is still current."""
     changed = False
     probe_status = getattr(inbox_probe, "status", "unavailable")
-
     inflight = working.get("inflight_inbox_wake")
-    if isinstance(inflight, dict):
-        inflight_state = inflight.get("state")
-        raw_reserved = inflight.get("reserved_at")
-        reserved_at = (
-            float(raw_reserved)
-            if isinstance(raw_reserved, (int, float)) and not isinstance(raw_reserved, bool)
-            else 0.0
-        )
-        if inflight_state == "ambiguous" or (now - reserved_at) >= _INFLIGHT_CONCURRENT_HOLD_SECONDS:
-            verdict, receipt_iso = _verify_ambiguous_wake_receipt(
-                args,
-                url=url,
-                csrf=csrf,
-                inflight=inflight,
-                current_modified_epoch=current_modified_epoch,
-            )
-            if verdict == "received":
-                digest = inflight.get("digest")
-                if isinstance(digest, str) and digest:
-                    working["last_woken_inbox_digest"] = digest
-                    working["last_inbox_woken_at"] = reserved_at
+    if observation is not None and isinstance(inflight, dict) and inflight == observation.inflight:
+        if observation.delivered_at is not None:
+            reserved_at = _wake_reserved_at(inflight)
+            digest = inflight.get("digest")
+            if isinstance(digest, str) and digest:
+                working["last_woken_inbox_digest"] = digest
+                working["last_inbox_woken_at"] = reserved_at
+            # Old reservations can be resolved without attributing them to the current scope.
+            goal_id, agent_id = inflight.get("goal_id"), inflight.get("agent_id")
+            if isinstance(goal_id, str) and goal_id and isinstance(agent_id, str) and agent_id:
                 _append_confirmed_delivery(
                     working,
-                    goal_id=str(args.goal_id),
-                    agent_id=str(args.agent_id),
+                    goal_id=goal_id,
+                    agent_id=agent_id,
                     conversation_id=str(args.conversation_id),
                     sent_at_epoch=reserved_at,
-                    delivered_at=receipt_iso
-                    or datetime.fromtimestamp(reserved_at, tz=timezone.utc)
-                    .isoformat()
-                    .replace("+00:00", "Z"),
+                    delivered_at=observation.delivered_at,
                     prompt_sha256=str(inflight.get("prompt_sha256") or ""),
+                    signal_keys=_wake_signal_keys(inflight.get("signal_keys")),
                 )
-                working.pop("inflight_inbox_wake", None)
+            working.pop("inflight_inbox_wake", None)
+            changed = True
+        else:
+            if inflight.get("state") != "ambiguous":
+                inflight["state"] = "ambiguous"
                 changed = True
-            elif verdict == "confirmed_absent":
-                working.pop("inflight_inbox_wake", None)
+            if observation.next_step is not None and inflight.get("receipt_scan_offset", 0) != observation.next_step:
+                inflight["receipt_scan_offset"] = observation.next_step
                 changed = True
 
     if probe_status == "empty":
         if "last_woken_inbox_digest" in working:
             working.pop("last_woken_inbox_digest", None)
             changed = True
-        if "inflight_inbox_wake" in working:
-            working.pop("inflight_inbox_wake", None)
-            changed = True
+        receipts = working.get("confirmed_deliveries")
+        if isinstance(receipts, list):
+            for receipt in (*receipts, working.get("last_confirmed_delivery")):
+                if (isinstance(receipt, dict) and receipt.get("goal_id") == str(args.goal_id)
+                        and receipt.get("agent_id") == str(args.agent_id)
+                        and "inbox_signal_keys" in receipt):
+                    # The provider receipt remains evidence after the Inbox empties.
+                    receipt.pop("inbox_signal_keys")
+                    changed = True
 
     return changed
+
+
+def _has_new_inbox_attention(state: Mapping[str, object], digest: str | None, keys: tuple[str, ...]) -> bool:
+    if not digest:
+        return False
+    receipts = state.get("confirmed_deliveries")
+    if keys and isinstance(receipts, list):
+        confirmed = {
+            key
+            for receipt in receipts if isinstance(receipt, dict)
+            for key in _wake_signal_keys(receipt.get("inbox_signal_keys"))
+        }
+        if confirmed:
+            return not confirmed.issuperset(keys)
+    return state.get("last_woken_inbox_digest") != digest
 
 
 def _wake_reason(
@@ -708,7 +778,12 @@ def _wake_reason(
     long_idle_seconds: int,
     cooldown_seconds: int,
     pending_inbox_digest: str | None = None,
+    pending_inbox_signal_keys: tuple[str, ...] = (),
 ) -> str | None:
+    # The inbox digest can change while the same conversation's wake is in flight.
+    if isinstance(state.get("inflight_inbox_wake"), Mapping):
+        return None
+
     # A newly started Language Server older turns never saw proves an OS reboot
     # or LS restart; active swarm_wait / schedule sleeps keep the same LS PID.
     if (
@@ -726,16 +801,7 @@ def _wake_reason(
         if not same_ls_instance:
             return "ls_restarted_since_last_turn"
 
-    inflight_inbox = state.get("inflight_inbox_wake")
-    inflight_digest = (
-        inflight_inbox.get("digest") if isinstance(inflight_inbox, Mapping) else None
-    )
-    if (
-        isinstance(pending_inbox_digest, str)
-        and pending_inbox_digest
-        and state.get("last_woken_inbox_digest") != pending_inbox_digest
-        and inflight_digest != pending_inbox_digest
-    ):
+    if _has_new_inbox_attention(state, pending_inbox_digest, pending_inbox_signal_keys):
         prior_inbox_wake = state.get("last_inbox_woken_at")
         since_inbox_wake = (
             now - float(prior_inbox_wake)
@@ -761,8 +827,6 @@ def _wake_reason(
 
 def heartbeat_tick(args: argparse.Namespace) -> dict[str, object]:
     """Wake an idle Antigravity conversation on LS restart, new Inbox attention, or stall."""
-    from ...chat_agent import CodexChatAgentError
-
     endpoint = _discover_endpoint()
     if endpoint is None:
         return {"ok": True, "action": "skipped", "reason": "language_server_unavailable"}
@@ -782,33 +846,28 @@ def heartbeat_tick(args: argparse.Namespace) -> dict[str, object]:
     is_dry_run = bool(getattr(args, "dry_run", False))
 
     now = time.time()
-    inbox_probe = _probe_pending_inbox_attention(args)
+    route = _watchdog_route(args)
+    inbox_probe = _probe_pending_inbox_attention(args, route)
     inbox_digest = (
         str(inbox_probe.digest)
         if getattr(inbox_probe, "status", None) == "pending" and inbox_probe.digest
         else None
     )
     prior_state: dict[str, Any] = json.loads(json.dumps(_read_state(args)))
+    observation = None
+    inflight = prior_state.get("inflight_inbox_wake")
+    if isinstance(inflight, dict) and (inflight.get("state") == "ambiguous"
+            or now - _wake_reserved_at(inflight) >= _INFLIGHT_CONCURRENT_HOLD_SECONDS):
+        receipt, next_step = _read_wake_receipt(args, url=url, csrf=token, inflight=inflight)
+        observation = _WakeReceiptObservation(dict(inflight), receipt, next_step)
     reconciled_changed = _reconcile_state_in_memory(
-        args,
-        prior_state,
-        inbox_probe=inbox_probe,
-        url=url,
-        csrf=token,
-        current_modified_epoch=last_modified_epoch,
-        now=now,
+        args, prior_state, inbox_probe=inbox_probe, observation=observation,
     )
     if reconciled_changed and not is_dry_run:
         with _state(args) as state:
-            locked_probe = _probe_pending_inbox_attention(args)
+            locked_probe = _probe_pending_inbox_attention(args, _watchdog_route(args))
             _reconcile_state_in_memory(
-                args,
-                state,
-                inbox_probe=locked_probe,
-                url=url,
-                csrf=token,
-                current_modified_epoch=last_modified_epoch,
-                now=time.time(),
+                args, state, inbox_probe=locked_probe, observation=observation,
             )
             prior_state = json.loads(json.dumps(state))
 
@@ -821,13 +880,12 @@ def heartbeat_tick(args: argparse.Namespace) -> dict[str, object]:
         long_idle_seconds=long_idle,
         cooldown_seconds=cooldown,
         pending_inbox_digest=inbox_digest,
+        pending_inbox_signal_keys=_wake_signal_keys(getattr(inbox_probe, "signal_keys", None)),
     ) is None:
         inflight = prior_state.get("inflight_inbox_wake")
         held_ambiguous = (
             isinstance(inflight, Mapping)
             and inflight.get("state") == "ambiguous"
-            and inbox_digest is not None
-            and inflight.get("digest") == inbox_digest
         )
         return {
             "ok": True,
@@ -836,9 +894,20 @@ def heartbeat_tick(args: argparse.Namespace) -> dict[str, object]:
             "status": status,
         }
 
-    if not _admitted(args):
+    if route is None:
+        return {"ok": True, "action": "skipped", "reason": "conversation_not_bound", "status": status}
+    pinned_args = argparse.Namespace(
+        **{**vars(args), "registry": str(route.registry), "runtime_root": str(route.runtime_root)},
+    )
+    try:
+        admitted = _admitted(pinned_args)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return {"ok": False, "action": "skipped", "reason": "scheduler_admission_unavailable", "status": status}
+    if not admitted:
         return {"ok": True, "action": "skipped", "reason": "not_admitted", "status": status}
     if is_dry_run:
+        if _watchdog_route(args) != route:
+            return {"ok": True, "action": "skipped", "reason": "conversation_changed", "status": status}
         return {"ok": True, "action": "would_wake", "status": status, "ls_pid": ls_pid}
 
     latest = _probe_cascade_summary(url, token, args.conversation_id)
@@ -848,21 +917,25 @@ def heartbeat_tick(args: argparse.Namespace) -> dict[str, object]:
             "status": latest[0] if latest is not None else None,
         }
 
-    prompt_text = bootstrap_prompt(args)
-    prompt_sha256 = hashlib.sha256(prompt_text.encode("utf-8")).hexdigest()
+    prompt_text = bootstrap_prompt(pinned_args)
     reserved_reason: str | None = None
     locked_now = 0.0
     locked_inbox_digest: str | None = None
+    locked_signal_keys: tuple[str, ...] = ()
     prior_snapshot: dict[str, Any] = {}
+    wake_fields = (
+        "last_woken_at", "last_wake_reason", "last_woken_modified_at",
+        "last_woken_ls_pid", "last_woken_ls_start_epoch",
+    )
     with _state(args) as state:
         locked_now = time.time()
-        if inbox_digest is not None:
-            locked_probe = _probe_pending_inbox_attention(args)
-            locked_inbox_digest = (
-                str(locked_probe.digest)
-                if getattr(locked_probe, "status", None) == "pending" and locked_probe.digest
-                else None
-            )
+        # Mail can arrive while the scheduler admits an otherwise eligible restart wake.
+        locked_probe = _probe_pending_inbox_attention(args, route)
+        if locked_probe.status == "pending" and locked_probe.digest:
+            locked_inbox_digest = locked_probe.digest
+            locked_signal_keys = _wake_signal_keys(getattr(locked_probe, "signal_keys", None))
+        if _watchdog_route(args) != route:
+            return {"ok": True, "action": "skipped", "reason": "conversation_changed", "status": status}
         reserved_reason = _wake_reason(
             state=state,
             now=locked_now,
@@ -872,24 +945,28 @@ def heartbeat_tick(args: argparse.Namespace) -> dict[str, object]:
             long_idle_seconds=long_idle,
             cooldown_seconds=cooldown,
             pending_inbox_digest=locked_inbox_digest,
+            pending_inbox_signal_keys=locked_signal_keys,
         )
         if reserved_reason is None:
             return {"ok": True, "action": "skipped", "reason": "cooldown_or_dedup_under_lock", "status": status}
-        prior_snapshot = {
-            key: state[key]
-            for key in ("last_woken_at", "last_wake_reason", "last_woken_modified_at")
-            if key in state
-        }
+        prior_snapshot = {key: state[key] for key in wake_fields if key in state}
         state["last_woken_at"] = locked_now
         state["last_wake_reason"] = reserved_reason
         state["last_woken_modified_at"] = last_modified_epoch
-        if reserved_reason == "pending_inbox_attention" and locked_inbox_digest is not None:
+        inbox_wake = locked_inbox_digest is not None
+        if inbox_wake:
+            # Exact transcript matching must distinguish consecutive bootstrap sends.
+            prompt_text += f"\nHost wake attempt {uuid4().hex}\n"
+        prompt_sha256 = hashlib.sha256(prompt_text.encode("utf-8")).hexdigest()
+        if inbox_wake:
             state["inflight_inbox_wake"] = {
                 "digest": locked_inbox_digest,
+                "goal_id": str(args.goal_id),
+                "agent_id": str(args.agent_id),
                 "reserved_at": locked_now,
-                "baseline_modified_at": last_modified_epoch,
                 "prompt_sha256": prompt_sha256,
                 "state": "inflight",
+                "signal_keys": list(locked_signal_keys),
             }
         if reserved_reason == "ls_restarted_since_last_turn" and ls_pid is not None and ls_start_epoch is not None:
             state["last_woken_ls_pid"] = ls_pid
@@ -901,26 +978,16 @@ def heartbeat_tick(args: argparse.Namespace) -> dict[str, object]:
         confirmed_unsent = _is_confirmed_unsent_error(exc)
         with _state(args) as state:
             current_inflight = state.get("inflight_inbox_wake")
-            if confirmed_unsent:
-                if (
-                    isinstance(current_inflight, Mapping)
-                    and current_inflight.get("reserved_at") == locked_now
-                ):
+            if isinstance(current_inflight, dict) and current_inflight.get("prompt_sha256") == prompt_sha256:
+                if confirmed_unsent:
                     state.pop("inflight_inbox_wake", None)
-                if (
-                    reserved_reason == "pending_inbox_attention"
-                    and state.get("last_woken_at") == locked_now
-                ):
-                    for key in ("last_woken_at", "last_wake_reason", "last_woken_modified_at"):
+                    for key in wake_fields:
                         if key in prior_snapshot:
                             state[key] = prior_snapshot[key]
                         else:
                             state.pop(key, None)
-            elif (
-                isinstance(current_inflight, dict)
-                and current_inflight.get("reserved_at") == locked_now
-            ):
-                current_inflight["state"] = "ambiguous"
+                else:
+                    current_inflight["state"] = "ambiguous"
         return {
             "ok": False,
             "action": "send_failed",
@@ -934,14 +1001,17 @@ def heartbeat_tick(args: argparse.Namespace) -> dict[str, object]:
         .isoformat()
         .replace("+00:00", "Z")
     )
+    result = {"ok": True, "action": "woken", "reason": reserved_reason, "status": status, "ls_pid": ls_pid}
     with _state(args) as state:
-        current_inflight = state.get("inflight_inbox_wake")
-        if (
-            isinstance(current_inflight, Mapping)
-            and current_inflight.get("reserved_at") == locked_now
-        ):
+        if inbox_wake:
+            current_inflight = state.get("inflight_inbox_wake")
+            if (
+                not isinstance(current_inflight, Mapping)
+                or current_inflight.get("prompt_sha256") != prompt_sha256
+            ):
+                # Readback already resolved this attempt while the sender was away.
+                return result
             state.pop("inflight_inbox_wake", None)
-        if reserved_reason == "pending_inbox_attention" and locked_inbox_digest is not None:
             state["last_woken_inbox_digest"] = locked_inbox_digest
             state["last_inbox_woken_at"] = locked_now
         _append_confirmed_delivery(
@@ -952,8 +1022,9 @@ def heartbeat_tick(args: argparse.Namespace) -> dict[str, object]:
             sent_at_epoch=locked_now,
             delivered_at=delivered_iso,
             prompt_sha256=prompt_sha256,
+            signal_keys=locked_signal_keys,
         )
-    return {"ok": True, "action": "woken", "reason": reserved_reason, "status": status, "ls_pid": ls_pid}
+    return result
 
 
 def main() -> int:

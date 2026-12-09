@@ -10,7 +10,7 @@
  * this rule, so it lives here rather than in either caller.
  */
 import type { JsonObject } from "../effect_program.ts";
-import {effectIdsMatch, executionRequestSubject, settlementIdentity, type SettlementIdentity, type ExecutionRequestSubject} from "../effect_program.ts";
+import {effectIdsMatch, executionRequestSubject, settlementIdentity, WORK_LANE_OBLIGATION_ID_PATTERN, type SettlementIdentity, type ExecutionRequestSubject} from "../effect_program.ts";
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import { BARE_SHA256_PATTERN } from "../content_digest.ts";
 import { jsonObject, requireJsonObject } from "../runtime_decode.ts";
@@ -54,8 +54,17 @@ export function normalizeHeartbeatReplanObligationId(
     : null;
 }
 
+export function normalizeHeartbeatWorkLaneObligationId(
+  value: unknown,
+): string | null {
+  const candidate = String(value ?? "").trim();
+  return candidate && WORK_LANE_OBLIGATION_ID_PATTERN.test(candidate)
+    ? candidate
+    : null;
+}
+
 export interface HeartbeatReceiptBinding extends JsonObject {
-  binding_kind: "todo" | "autonomous_replan" | "request";
+  binding_kind: "todo" | "autonomous_replan" | "request" | "work_lane";
   /** The Todo id or autonomous replan obligation id, per `binding_kind`. */
   binding_id: string;
   /**
@@ -84,6 +93,7 @@ export interface HeartbeatReceiptFact extends JsonObject {
   todo_id: string | null;
   replan_obligation_id: string | null;
   request_subject?: ExecutionRequestSubject | null;
+  work_lane_obligation_id?: string | null;
   settlement_effect_id: string | null;
   closeout_required: boolean;
 }
@@ -102,6 +112,9 @@ export function heartbeatReceiptFactFromEvent(
     ...(!Object.hasOwn(eventDetails, "request_id") ? {} : {request_subject: executionRequestSubject({
       request_id: eventDetails.request_id, request_revision: eventDetails.request_revision,
       request_digest: eventDetails.request_digest, execution_scope_sha256: eventDetails.execution_scope_sha256})}),
+    ...(!Object.hasOwn(eventDetails, "work_lane_obligation_id")
+      ? {}
+      : {work_lane_obligation_id: optionalHeartbeatString(eventDetails.work_lane_obligation_id)}),
     settlement_effect_id: optionalHeartbeatString(
       eventDetails.settlement_effect_id,
     ),
@@ -134,19 +147,30 @@ export function heartbeatReceiptBinding(
   const replanObligationId = normalizeHeartbeatReplanObligationId(
     fact.replan_obligation_id,
   );
+  const declaredWorkLaneObligationId = optionalHeartbeatString(
+    fact.work_lane_obligation_id,
+  );
+  const workLaneObligationId = normalizeHeartbeatWorkLaneObligationId(
+    declaredWorkLaneObligationId,
+  );
+  if (declaredWorkLaneObligationId !== null && workLaneObligationId === null) {
+    throw receiptIdentityConflict(
+      "heartbeat receipt declares a work lane obligation binding that is malformed",
+    );
+  }
   const declaredEffectId = optionalHeartbeatString(fact.settlement_effect_id);
   const requestSubject = executionRequestSubject(fact.request_subject);
-  if ([declaredTodoId, replanObligationId, requestSubject].filter(Boolean).length > 1) {
+  if ([declaredTodoId, replanObligationId, requestSubject, workLaneObligationId].filter(Boolean).length > 1) {
     throw receiptIdentityConflict(
       "heartbeat receipt has conflicting Todo and autonomous replan bindings",
     );
   }
-  if (declaredEffectId && !declaredTodoId && !replanObligationId && !requestSubject) {
+  if (declaredEffectId && !declaredTodoId && !replanObligationId && !requestSubject && !workLaneObligationId) {
     throw receiptIdentityConflict(
       "heartbeat receipt has an effect identity without a Todo or autonomous replan binding; refuse to infer or upgrade it",
     );
   }
-  if (!declaredTodoId && !replanObligationId && !requestSubject) return null;
+  if (!declaredTodoId && !replanObligationId && !requestSubject && !workLaneObligationId) return null;
   // A Todo-binding the settlement authority cannot address is not a binding we
   // may act on: acting on the raw string would create a recovery obligation
   // whose identity no other reader can reproduce, and dropping it would let a
@@ -162,7 +186,9 @@ export function heartbeatReceiptBinding(
     agent_id: agentId,
     todo_id: todoId,
     turn_instance_id: fact.run_id ?? "",
-    replan_obligation_id: replanObligationId, request_subject: requestSubject,
+    replan_obligation_id: replanObligationId,
+    request_subject: requestSubject,
+    work_lane_obligation_id: workLaneObligationId,
   });
   return {
     binding_kind: identity.binding_kind as HeartbeatReceiptBinding["binding_kind"],
@@ -231,16 +257,17 @@ export function projectHeartbeatReceiptSelection(value: unknown): JsonObject {
       todo_id: fact.todo_id,
       replan_obligation_id: normalizeHeartbeatReplanObligationId(fact.replan_obligation_id),
       request_subject: fact.request_subject,
+      work_lane_obligation_id: normalizeHeartbeatWorkLaneObligationId(fact.work_lane_obligation_id),
     }).effect_id,
   }};
 }
 
 /**
- * The first bound receipt for one Turn, used only as the admission clock.
+ * The first bound receipt for one Turn, used for immutable admission facts.
  *
  * `selectEffectiveHeartbeatReceipt` still returns the latest bound receipt so
  * review and work content stay current. A later same-Turn upgrade must not
- * move the historical-ACK admission time or log position. Callers pass the
+ * move the historical-ACK admission time, log position, or Inbox directory. Callers pass the
  * GoalRef-filtered receipt list; this reduction does not widen that scope.
  * Conflicting bindings fail closed, the same way the effective reduction does.
  */

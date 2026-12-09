@@ -171,7 +171,7 @@
   },
   "coverage_floor": {
     "vocabularies": 34,
-    "owner_symbols": 60,
+    "owner_symbols": 57,
     "literal_scan_fields": 1,
     "projections": 1,
     "relations": 9,
@@ -571,6 +571,7 @@
         "todo",
         "autonomous_replan",
         "request",
+        "work_lane",
         "unbound"
       ],
       "input_producer": "loopx/control_plane/effect_program.ts::settlementIdentity",
@@ -581,7 +582,8 @@
         "todo": "Chosen by settlementIdentity when the todo id is non-blank after trimming; supplying both a todo id and a replan obligation id throws before this point. It fixes the effect id to the goal, agent, todo and turn instance form, and is re-derived when a persisted identity payload is decoded.",
         "autonomous_replan": "Chosen when the todo id is blank and the replan obligation id is non-blank after trimming, so the turn settles a replan obligation rather than a selected Todo. The effect id gains an explicit autonomous_replan segment instead of a Todo segment.",
         "request": "Chosen for an already admitted original request with its id, revision, content digest and operator execution-scope digest. Its canonical subject hash binds the effect and native Turn lineage; this identity grants no execution authority and creates no Todo or replan obligation.",
-        "unbound": "Chosen when no Todo, replan or request subject is present, naming a goal, agent and turn with no work-item binding. Validating execution paths refuse it; readback reports it for a heartbeat receipt carrying no binding."
+        "work_lane": "Chosen when a Todo-less blocking work lane (such as lark_inbox_reply_due or operator_inbox_material_review_due) is admitted with a canonical work_lane_obligation_id. The effect id binds goal, agent, work_lane, obligation id and turn instance without fabricating a Todo or replan obligation.",
+        "unbound": "Chosen when no Todo, replan, request subject or work lane obligation is present, naming a goal, agent and turn with no work-item binding. Validating execution paths refuse it; readback reports it for a heartbeat receipt carrying no binding."
       }
     },
     "settlement_failure_kind": {
@@ -872,7 +874,7 @@
       "tier": "cross_runtime",
       "status": "canonical",
       "owners": {
-        "python": "loopx/control_plane/goals/goal_amendment_proposal.py::GOAL_AMENDMENT_CLASSES",
+        "python": null,
         "typescript": "loopx/control_plane/goals/goal_amendment_proposal.ts::GOAL_AMENDMENT_CLASSES"
       },
       "values": [
@@ -893,7 +895,7 @@
       "tier": "cross_runtime",
       "status": "canonical",
       "owners": {
-        "python": "loopx/control_plane/goals/goal_amendment_proposal.py::GOAL_AMENDMENT_PROPOSAL_ADMISSIONS",
+        "python": null,
         "typescript": "loopx/control_plane/goals/goal_amendment_proposal.ts::GOAL_AMENDMENT_PROPOSAL_ADMISSIONS"
       },
       "values": [
@@ -910,7 +912,7 @@
       "tier": "cross_runtime",
       "status": "canonical",
       "owners": {
-        "python": "loopx/control_plane/goals/goal_amendment_proposal.py::GOAL_AMENDMENT_PROPOSAL_ADMISSION_FACTS",
+        "python": null,
         "typescript": "loopx/control_plane/goals/goal_amendment_proposal.ts::GOAL_AMENDMENT_PROPOSAL_ADMISSION_FACTS"
       },
       "values": [
@@ -1294,7 +1296,7 @@
   "dual_runtime_twins": {
     "meaning": "Same-basename .py/.ts module pairs under the control plane. The TypeScript migration RFC is replacement-first, so this count may only fall.",
     "root": "loopx/control_plane",
-    "module_budget": 44
+    "module_budget": 43
   },
   "inventory_ratchets": {
     "meaning": "Counts read from the generated inventory. A same-runtime fork is one constant name with one value defined in two or more modules of the same runtime; a conflicting value is one name with different values. Both the number of affected names and the number of definitions are budgets, so a third spelling of an already-conflicting name is still a regression.",
@@ -1303,7 +1305,7 @@
     "conflicting_values": 16,
     "conflicting_definitions": 50,
     "schema_version_same_runtime_forks": 0,
-    "multi_value_twins": 8,
+    "multi_value_twins": 5,
     "multi_value_forks": 2,
     "multi_value_fork_definitions": 6,
     "same_runtime_forks_semantic": 1,

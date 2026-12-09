@@ -90,7 +90,6 @@ Compacted should-run verdict carried by status/should-run payloads and the Turn 
 Class of a proposed Goal amendment.
 
 - Tier / 层级: `cross_runtime`; status / 状态: `canonical`.
-- python: [`GOAL_AMENDMENT_CLASSES`](../../loopx/control_plane/goals/goal_amendment_proposal.py).
 - typescript: [`GOAL_AMENDMENT_CLASSES`](../../loopx/control_plane/goals/goal_amendment_proposal.ts).
 - Values / 值: `lane_route`, `shared_work_graph`, `shared_acceptance`, `protected_authority`.
 
@@ -99,7 +98,6 @@ Class of a proposed Goal amendment.
 Admission verdict for a Goal amendment proposal.
 
 - Tier / 层级: `cross_runtime`; status / 状态: `canonical`.
-- python: [`GOAL_AMENDMENT_PROPOSAL_ADMISSIONS`](../../loopx/control_plane/goals/goal_amendment_proposal.py).
 - typescript: [`GOAL_AMENDMENT_PROPOSAL_ADMISSIONS`](../../loopx/control_plane/goals/goal_amendment_proposal.ts).
 - Values / 值: `admitted`, `needs_rebase`.
 
@@ -108,7 +106,6 @@ Admission verdict for a Goal amendment proposal.
 Fact recorded with a Goal amendment admission verdict.
 
 - Tier / 层级: `cross_runtime`; status / 状态: `canonical`.
-- python: [`GOAL_AMENDMENT_PROPOSAL_ADMISSION_FACTS`](../../loopx/control_plane/goals/goal_amendment_proposal.py).
 - typescript: [`GOAL_AMENDMENT_PROPOSAL_ADMISSION_FACTS`](../../loopx/control_plane/goals/goal_amendment_proposal.ts).
 - Values / 值: `base_state_event_basis_sequence_behind_derived_head`, `base_source_basis_digest_mismatch`, `base_source_basis_unverifiable`, `base_revision_basis_superseded`.
 
@@ -221,7 +218,7 @@ How a settlement step binds to its receipt.
 - Tier / 层级: `cross_runtime`; status / 状态: `canonical`.
 - python: [`SettlementBindingKind`](../../loopx/control_plane/effect_program.py).
 - typescript: [`SETTLEMENT_BINDING_KINDS`](../../loopx/control_plane/effect_program.ts).
-- Values / 值: `todo`, `autonomous_replan`, `request`, `unbound`.
+- Values / 值: `todo`, `autonomous_replan`, `request`, `work_lane`, `unbound`.
 
 ## settlement_failure_kind
 

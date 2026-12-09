@@ -8,6 +8,7 @@ import type {AuthorityStore} from "../coordination/authority_store.ts";
 import {canonicalAuthorityBytes} from "../coordination/authority_store_codec.ts";
 import {FileAuthorityStore} from "../coordination/file_authority_store.ts";
 import type {JsonObject} from "../effect_program.ts";
+import {EffectRuntimeRequestError} from "../effect_runtime_errors.ts";
 import {
   jsonObject,
   requireBoolean,
@@ -145,20 +146,30 @@ function revision(value: unknown): string | null {
   return text(value, "expected_revision (use null for an empty store)", 256);
 }
 
-function scopeOf(request: JsonObject): JsonObject {
-  const scope = {
-    goal_state_ref: text(request.goal_state_ref, "goal_state_ref", 4096),
-    goal_instance_id:
-      request.goal_instance_id == null
-        ? null
-        : text(request.goal_instance_id, "goal_instance_id", 256),
-    goal_id: token(request.goal_id, "goal_id"),
-    agent_id: token(request.agent_id, "agent_id"),
-  };
-  if (!requireStringArray(request.registered_agents, "registered_agents").includes(scope.agent_id)) {
-    throw new TypeError("agent must be registered in this Goal");
+function requestValue<T>(read: () => T): T {
+  try { return read(); }
+  catch (error) {
+    if (error instanceof TypeError) throw new EffectRuntimeRequestError(error.message);
+    throw error;
   }
-  return scope;
+}
+
+function scopeOf(request: JsonObject): JsonObject {
+  return requestValue(() => {
+    const scope = {
+      goal_state_ref: text(request.goal_state_ref, "goal_state_ref", 4096),
+      goal_instance_id:
+        request.goal_instance_id == null
+          ? null
+          : text(request.goal_instance_id, "goal_instance_id", 256),
+      goal_id: token(request.goal_id, "goal_id"),
+      agent_id: token(request.agent_id, "agent_id"),
+    };
+    if (!requireStringArray(request.registered_agents, "registered_agents").includes(scope.agent_id)) {
+      throw new EffectRuntimeRequestError("agent must be registered in this Goal");
+    }
+    return scope;
+  });
 }
 
 function storedBindingOf(head: JsonObject, scope: JsonObject): StoredBinding {
@@ -432,11 +443,12 @@ export async function executeDecisionContextHook(
   now = new Date().toISOString(),
 ): Promise<JsonObject> {
   if (request.schema_version !== DECISION_CONTEXT_HOOK_REQUEST_SCHEMA) {
-    throw new TypeError("decision-context hook request schema mismatch");
+    throw new EffectRuntimeRequestError("decision-context hook request schema mismatch");
   }
   const scope = scopeOf(request);
-  const action = String(request.action ?? "");
+  const action = request.action;
   if (
+    typeof action !== "string" ||
     ![
       "read",
       "observe",
@@ -447,7 +459,7 @@ export async function executeDecisionContextHook(
       "history",
     ].includes(action)
   ) {
-    throw new TypeError("invalid decision-context hook action");
+    throw new EffectRuntimeRequestError("invalid decision-context hook action");
   }
   const loaded = await store.loadAuthority();
   if (loaded.status !== "loaded" && loaded.status !== "missing") {
@@ -494,12 +506,12 @@ export async function executeDecisionContextHook(
 
   if (action === "project_turn_view") {
     if (!("expected_revision" in request)) {
-      throw new TypeError("project_turn_view requires expected_revision");
+      throw new EffectRuntimeRequestError("project_turn_view requires expected_revision");
     }
-    const expectedRevision =
+    const expectedRevision = requestValue(() =>
       request.expected_revision === null
         ? null
-        : text(request.expected_revision, "expected_revision", 256);
+        : text(request.expected_revision, "expected_revision", 256));
     if (expectedRevision !== actualRevision) {
       return {
         ok: false,
@@ -522,7 +534,7 @@ export async function executeDecisionContextHook(
         current: view,
       };
     }
-    const commands = validatedCommands(request.commands ?? {});
+    const commands = requestValue(() => validatedCommands(request.commands ?? {}));
     if (record.state === "retired") {
       return {
         ok: true,
@@ -573,10 +585,10 @@ export async function executeDecisionContextHook(
   }
 
   if (action === "history") {
-    const cursor =
+    const cursor = requestValue(() =>
       request.after_cursor === null || request.after_cursor === undefined
         ? null
-        : text(request.after_cursor, "after_cursor", 256);
+        : text(request.after_cursor, "after_cursor", 256));
     const page = await store.scanCommitted(cursor, 20);
     if (page.status !== "page") {
       return {
@@ -595,19 +607,23 @@ export async function executeDecisionContextHook(
     };
   }
 
-  const expected = revision(request.expected_revision);
-  const operation = text(request.operation_id, "operation_id", 128);
+  const {expected, operation} = requestValue(() => ({
+    expected: revision(request.expected_revision),
+    operation: text(request.operation_id, "operation_id", 128),
+  }));
   if (request.source_kind !== "operator_configuration") {
-    throw new TypeError("only explicit operator configuration may update hook bindings");
+    throw new EffectRuntimeRequestError("only explicit operator configuration may update hook bindings");
   }
   let proposed: StoredBinding;
   if (action === "bind") {
-    const mode = modeOf(request.mode);
-    const profilePath = text(request.profile_path, "profile_path", 4096);
-    const cursorStatePath = optionalPath(request.cursor_state_path, "cursor_state_path");
-    const spoolPath = optionalPath(request.spool_path, "spool_path");
+    const {mode, profilePath, cursorStatePath, spoolPath} = requestValue(() => ({
+      mode: modeOf(request.mode),
+      profilePath: text(request.profile_path, "profile_path", 4096),
+      cursorStatePath: optionalPath(request.cursor_state_path, "cursor_state_path"),
+      spoolPath: optionalPath(request.spool_path, "spool_path"),
+    }));
     if (mode === "capture_status" && spoolPath === null) {
-      throw new TypeError("capture_status mode requires spool_path");
+      throw new EffectRuntimeRequestError("capture_status mode requires spool_path");
     }
     proposed = {
       source_kind: "operator_configuration",
@@ -622,7 +638,7 @@ export async function executeDecisionContextHook(
     };
   } else {
     if (record === null) {
-      throw new TypeError("unbind requires an existing decision-context hook binding");
+      throw new EffectRuntimeRequestError("unbind requires an existing decision-context hook binding");
     }
     proposed = {
       source_kind: "operator_configuration",
@@ -752,7 +768,7 @@ export async function executeDecisionContextHook(
 export async function decisionContextHook(request: JsonObject): Promise<JsonObject> {
   const scope = scopeOf(request);
   const directory = join(
-    text(request.runtime_root, "runtime_root", 4096),
+    requestValue(() => text(request.runtime_root, "runtime_root", 4096)),
     "decision-context",
     "agent-bindings",
     hashScope(scope),

@@ -921,6 +921,14 @@ validation and merge-readiness gates remain. An explicit authorized
 coverage. No reviewer-name whitelist, new configuration or automatic write is
 introduced.
 
+When a Goal-managed reviewer has a runtime-reported model family, a complete
+open-head history needs a qualified approval from that family to skip a full
+review. An approval with missing or unrecognized model attribution leaves the
+head in the full-review queue. A review requesting changes retains its blocking
+opinion and cannot establish approval coverage. For a shared author account, a
+runtime-reported family declaration on the exact-head approval fallback can
+deduplicate model work. Drafts and completed PRs keep their lifecycle behavior.
+
 默认队列也跳过已有独立评审覆盖的重复全文审查：完整分页的 GitHub 记录证明，
 当前提交已由非作者、非机器人且身份为 OWNER、MEMBER、COLLABORATOR 或
 CONTRIBUTOR 的账号提交 COMMENTED、APPROVED 或 CHANGES_REQUESTED。这里指正式
@@ -934,6 +942,11 @@ inventory，但不生成可执行计划或证据命令。第三方无需使用�
 原批准正文、closeout、验证
 和 merge-readiness 门保留。明确要求重新取证时，沿原精确头 fresh-audit 入口执行。
 不新增人名白名单、配置或自动外部写入。
+
+Goal 评审端有宿主报告的模型家族时，完整历史必须证明当前开放提交已有同家族的
+合格批准，才会跳过全文评审。缺少或无法识别模型声明的批准不会跳过评审，求改仍
+保留其阻塞意见。共用作者账号的批准评审可凭宿主报告的模型声明去重，GitHub
+独立评审和合并权限仍由原规则判定。
 
 After a published exact-head `APPROVE` is read back, the capability-owned
 `review_execution_contract.approval_closeout` requires effective-review
@@ -1015,6 +1028,27 @@ GitHub 检查汇总只有数字矩阵作业显示名时，旧取消占位和失�
 
 They must not include raw logs, private connector payloads, credentials, local
 absolute paths, private source bodies, or hidden CI artifacts.
+
+For explicitly targeted GitHub.com PRs that are open and ready for review,
+`merge_comparison` identifies the candidate merge commit and its parents.
+The proposal evidence commands and review plan use the same resolved repository,
+so they can be used from another Git checkout.
+GitHub's recorded `baseRefOid`
+still versions the proposal inventory. The packet supplies the comparison
+when the candidate's first parent matches the current target tip and its
+second parent matches the exact PR head. If the second read finds the PR has
+become a draft, refresh the target before scheduling a review. The integration
+diff command checks all three OIDs again after fetching the candidate. Refresh the exact target
+before publication and keep integration evidence bound to the comparison
+that was exercised.
+
+对显式指定且已就绪的开放 GitHub.com PR，`merge_comparison` 提供候选合并提交与
+两个父提交。提案证据命令和评审计划使用同一已解析仓库，可从其他 Git 工作区执行。
+`baseRefOid` 继续标识提案文件清单的版本。只有候选提交的第一父代
+是当前目标分支顶端、第二父代是指定 PR 头时，评审包才提供这组比较证据。如二次读取
+发现 PR 已转回草稿，重新读取目标后再安排评审。集成
+差异命令下载后会复核三个提交。发布评审前重新读取同一目标，并将集成验证
+证据绑定到实际验证过的比较版本。
 
 ## Response Shape
 

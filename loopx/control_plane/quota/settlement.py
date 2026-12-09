@@ -191,6 +191,7 @@ class QuotaSettlementReadback:
     admission_next_action_basis: str | None = None
     prepared_lease: dict[str, Any] | None = None
     prepared_lease_required: bool = False
+    native_inbox_directory_matches: bool | None = None
 
 
 def render_owed_host_command(argv: list[str]) -> str:
@@ -241,6 +242,7 @@ def build_receipt_bound_cli_settlement_plan(
     return build_turn_scoped_cli_settlement_plan(
         goal_id=identity.goal_id, agent_id=identity.agent_id, todo_id=identity.todo_id,
         replan_obligation_id=identity.replan_obligation_id, request_subject=identity.request_subject,
+        work_lane_obligation_id=identity.work_lane_obligation_id,
         turn_instance_id=identity.turn_instance_id,
         command_prefix=command_prefix, goal_ref=goal_ref,
         scoped_cli_args="".join(
@@ -637,6 +639,7 @@ def read_heartbeat_settlement(
     heartbeat_reentry_guard: dict[str, Any] | None = None,
     include_record_bodies: bool = True,
     tolerate_malformed_history: bool = False,
+    inbox_observed_directory_sha256: str | None = None,
 ) -> QuotaSettlementReadback | None:
     """Read one complete heartbeat settlement through the TS domain owner."""
 
@@ -662,6 +665,8 @@ def read_heartbeat_settlement(
             ),
             **({"resolve_original_binding": True} if resolve_original_binding else {}),
             **({"pending_closeout": True} if pending_closeout else {}),
+            **({"inbox_observed_directory_sha256": inbox_observed_directory_sha256}
+               if inbox_observed_directory_sha256 is not None else {}),
             **({"refresh_retry": refresh_retry} if refresh_retry is not None else {}),
             **({"borrow_source_admission": True} if borrow_source_admission else {}),
             **(
@@ -730,4 +735,6 @@ def read_heartbeat_settlement(
         admission_next_action_basis=_optional_readback_text(payload.get("admission_next_action_basis")),
         prepared_lease=_optional_readback_record(payload.get("prepared_lease")),
         prepared_lease_required=payload.get("prepared_lease_required") is True,
+        native_inbox_directory_matches=payload["native_inbox_directory_matches"] is True
+        if "native_inbox_directory_matches" in payload else None,
     )

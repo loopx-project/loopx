@@ -11,6 +11,7 @@ import {
   CODEX_CLI_HOOKS_HOST_CAPABILITIES,
   DEFAULT_HOST_CAPABILITIES_REGISTRY,
   DSH_HOST_CAPABILITIES,
+  OAR_HOST_CAPABILITIES,
   HOST_HARNESS_CAPABILITIES_SCHEMA_VERSION,
   HOST_HARNESS_CAPABILITY_FLAGS,
   HOST_INTEGRATION_TIERS,
@@ -57,7 +58,7 @@ test("integration tiers and capability flags define the closed contract vocabula
 });
 
 test("canonical flagship descriptors cover all three integration tiers truthfully", () => {
-  assert.equal(CANONICAL_HOST_HARNESS_CAPABILITIES.length, 9);
+  assert.equal(CANONICAL_HOST_HARNESS_CAPABILITIES.length, 10);
   assert.deepEqual(
     listHostCapabilities().map((item) => item.host_id),
     [
@@ -69,6 +70,7 @@ test("canonical flagship descriptors cover all three integration tiers truthfull
       "codex-cli",
       "codex-cli-hooks",
       "dsh",
+      "oar",
       "trae-app",
     ],
   );
@@ -169,6 +171,9 @@ test("canonical flagship descriptors cover all three integration tiers truthfull
     CODEX_CLI_HOOKS_HOST_CAPABILITIES,
   );
   assert.deepEqual(getHostCapabilities("dsh"), DSH_HOST_CAPABILITIES);
+  assert.equal(OAR_HOST_CAPABILITIES.integration_tier, "boundary_cli");
+  assert.deepEqual(OAR_HOST_CAPABILITIES.supported_capabilities, ["session_identity_binding"]);
+  assert.deepEqual(getHostCapabilities("oar"), OAR_HOST_CAPABILITIES);
   assert.equal(Object.isFrozen(AGY_HOST_CAPABILITIES), true);
   assert.equal(Object.isFrozen(CLAUDE_HOST_CAPABILITIES.supported_capabilities), true);
   assert.equal(
@@ -204,7 +209,7 @@ test("capability lookup and tier/capability list filters behave deterministicall
 
   assert.deepEqual(
     listHostCapabilities({ tier: "boundary_cli" }).map((item) => item.host_id),
-    ["claude", "codex-cli", "codex-cli-hooks"],
+    ["claude", "codex-cli", "codex-cli-hooks", "oar"],
   );
   assert.deepEqual(
     listHostCapabilities({ tier: "orchestrated_app" }).map((item) => item.host_id),

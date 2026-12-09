@@ -1226,23 +1226,34 @@ def test_lost_hook_reference_is_scoped_read_only_and_pins_later_pages(tmp_path, 
 
 
 
-@pytest.mark.parametrize("setting", [None, "off", "on"])
-@pytest.mark.parametrize("host_args,expected", [
-    ([], None),
-    (["--codex-app"], "codex_app_heartbeat"),
-    (["--runtime-profile", "codex_app_heartbeat"], "codex_app_heartbeat"),
-    (["--runtime-profile", "codex_app_ssh_goal"], "codex_app_ssh_goal"),
-    (["--host-surface", "codex_app_ssh", "--scheduler-owner", "agent_cli_loop", "--execution-mode", "interactive"], "codex_app_ssh_goal"),
-    (["--host-surface", "codex_app_ssh", "--scheduler-owner", "host_automation", "--execution-mode", "hosted_automation"], None),
-    (["--host-surface", "codex_app", "--scheduler-owner", "host_automation", "--execution-mode", "hosted_automation"], "codex_app_heartbeat"),
-    (["--host-surface", "codex_cli", "--scheduler-owner", "outer_controller", "--execution-mode", "isolated_headless"], None),
-    (["--runtime-profile", "generic_cli"], None),
-    (["--runtime-profile", "claude_code"], None),
-    (["--runtime-profile", "codex_cli"], None),
-    (["--host-surface", "codex_app"], None),
-    (["--codex-app", "--host-surface", "codex_cli"], None),
-    (["--codex-app", "--runtime-profile", "generic_cli"], None),
-    (["--codex-app", "--trae_app"], None),
+@pytest.mark.parametrize(("setting", "host_args", "expected"), [
+    # Automatic delivery exercises every declaration through the common resolver.
+    (None, [], None),
+    (None, ["--codex-app"], "codex_app_heartbeat"),
+    (None, ["--runtime-profile", "codex_app_heartbeat"], "codex_app_heartbeat"),
+    (None, ["--runtime-profile", "codex_app_ssh_goal"], "codex_app_ssh_goal"),
+    (None, ["--host-surface", "codex_app_ssh", "--scheduler-owner", "agent_cli_loop", "--execution-mode", "interactive"], "codex_app_ssh_goal"),
+    (None, ["--host-surface", "codex_app_ssh", "--scheduler-owner", "host_automation", "--execution-mode", "hosted_automation"], None),
+    (None, ["--host-surface", "codex_app", "--scheduler-owner", "host_automation", "--execution-mode", "hosted_automation"], "codex_app_heartbeat"),
+    (None, ["--host-surface", "codex_cli", "--scheduler-owner", "outer_controller", "--execution-mode", "isolated_headless"], None),
+    (None, ["--runtime-profile", "generic_cli"], None),
+    (None, ["--runtime-profile", "claude_code"], None),
+    (None, ["--runtime-profile", "codex_cli"], None),
+    (None, ["--host-surface", "codex_app"], None),
+    (None, ["--codex-app", "--host-surface", "codex_cli"], None),
+    (None, ["--codex-app", "--runtime-profile", "generic_cli"], None),
+    (None, ["--codex-app", "--trae_app"], None),
+    # Explicit on requires a supported mode. Off bypasses resolution here
+    # because these cases do not request delta delivery separately.
+    ("on", [], None),
+    ("on", ["--codex-app"], "codex_app_heartbeat"),
+    ("on", ["--runtime-profile", "codex_app_ssh_goal"], "codex_app_ssh_goal"),
+    ("on", ["--runtime-profile", "generic_cli"], None),
+    ("on", ["--codex-app", "--host-surface", "codex_cli"], None),
+    ("on", ["--codex-app", "--trae_app"], None),
+    ("off", ["--codex-app"], None),
+    ("off", ["--runtime-profile", "codex_app_ssh_goal"], None),
+    ("off", ["--codex-app", "--trae_app"], None),
 ])
 def test_activation_reuses_declared_host_mode_and_off_is_inert(tmp_path, monkeypatch, setting, host_args, expected):
     from loopx.cli import build_parser

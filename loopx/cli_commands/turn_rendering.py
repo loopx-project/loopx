@@ -287,6 +287,7 @@ def render_loopx_turn_plan_markdown(
             f"- host: {host.get('kind')}",
             f"- execution_mode: {host.get('execution_mode')}",
             f"- route: {route.get('kind')}",
+            *([str(route["reason"])] if route.get("material_review_source") and route.get("reason") else []),
             f"- would_invoke_host: {route.get('would_invoke_host')}",
             ("- side_effects: registered capability observation"
              if isinstance(observation, dict) and (observation.get("uncertain_local_effects") or any(
@@ -320,6 +321,8 @@ def _codex_role_preview_lines(payload: dict[str, object]) -> list[str]:
             call = native_calls.get(role)
             if isinstance(call, dict):
                 status = "returned" if call.get("returned") else "result unobserved"
+                if call.get("receipt_correction") is True:
+                    status += ", receipt correction"
                 lines.append(f"- {role}_native_call: {call.get('sequence')} ({status})")
     token_usage = role_preview.get("token_usage")
     if isinstance(token_usage, dict):
