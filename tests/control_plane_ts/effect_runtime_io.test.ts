@@ -33,8 +33,9 @@ for (const scenario of [
 ]) {
   test(scenario.name, async t => {
     const root = await workspace(t), target = join(root, "state");
-    // Only the selected open/write failure and platform predicate are injected.
-    // All lock bytes, handles, identities, live-owner checks and release use
+    // The persistent replacement case advances its deadline at each injected
+    // denial, so a slow first filesystem read cannot consume the retry window.
+    // Lock bytes, handles, identities, live-owner checks and release still use
     // the production filesystem owner in an isolated child.
     const script = `
       import assert from "node:assert/strict";
@@ -43,6 +44,9 @@ for (const scenario of [
       const [module, target, scenario] = JSON.parse(process.argv[1]);
       const path = target + ".ts-effect.lock";
       let attempts = 0;
+      const controlsDeadline = scenario.contended && scenario.persistent;
+      let now = Date.now();
+      if (controlsDeadline) mock.method(Date, "now", () => now);
       if (scenario.contended) {
         await fs.writeFile(path, JSON.stringify({pid: process.pid, token: "live-holder"}));
       }
@@ -55,7 +59,10 @@ for (const scenario of [
           if (scenario.contended && attempts === 2) await fs.rm(path);
           const fault = Object.assign(new Error("controlled filesystem failure"),
             {code: scenario.code, syscall: scenario.writeFault ? "write" : "open"});
-          if (!scenario.writeFault && (scenario.persistent || attempts === 2)) throw fault;
+          if (!scenario.writeFault && (scenario.persistent || attempts === 2)) {
+            if (controlsDeadline) now += scenario.timeout / 2;
+            throw fault;
+          }
           const handle = await fs.open(file, flags, ...args);
           if (scenario.writeFault) handle.writeFile = async () => { throw fault; };
           return handle;
@@ -86,9 +93,8 @@ for (const scenario of [
     if (scenario.expected === null) assert.equal(observed.attempts, 3);
     else if (!scenario.contended || scenario.timeout === 0) assert.equal(observed.attempts, 1);
     else if (scenario.persistent) {
-      assert.ok(observed.attempts > 2);
-      assert.ok(observed.elapsed >= scenario.timeout);
-      assert.ok(observed.elapsed < 2_000, "permission denial must keep a bounded wait");
+      assert.equal(observed.attempts, 3);
+      assert.equal(observed.elapsed, scenario.timeout);
     } else assert.equal(observed.attempts, 2);
   });
 }

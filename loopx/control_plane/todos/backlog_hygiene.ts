@@ -16,6 +16,9 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { BARE_SHA256_PATTERN } from "../content_digest.ts";
+import type { JsonObject } from "../effect_program.ts";
+import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import { parseTodoTimestampMicros } from "../runtime_timestamp.ts";
 
 export const TODO_BACKLOG_HYGIENE_SCHEMA_VERSION =
@@ -116,6 +119,26 @@ export interface TodoBacklogHygieneReport {
   readonly summary_digest: string;
 }
 
+export interface TodoBacklogHygieneTriageHint {
+  readonly requires_replan_triage: boolean;
+  readonly already_triaged: boolean;
+  readonly triage_recommended: boolean;
+  readonly suppressed_by_digest: boolean;
+  readonly summary_digest: string;
+  readonly high_severity_count: number;
+  readonly actionable_hygiene_count: number;
+  readonly top_finding_codes: readonly TodoBacklogHygieneFindingCode[];
+  readonly recommended_action: string | null;
+}
+
+export interface TodoBacklogHygieneProjection extends TodoBacklogHygieneReport {
+  readonly replan_triage_hint: TodoBacklogHygieneTriageHint;
+}
+
+export interface TodoBacklogHygieneTriageInput extends TodoBacklogHygieneInput {
+  readonly prior_triaged_digests?: readonly string[] | null;
+}
+
 interface NormalizedTodoRow {
   readonly todo_id: string;
   readonly status: string;
@@ -162,6 +185,13 @@ function canonicalJson(value: unknown): string {
 
 function sha256Hex(text: string): string {
   return crypto.createHash("sha256").update(text, "utf8").digest("hex");
+}
+
+function compareNullableStrings(left: string | null, right: string | null): number {
+  if (left === right) return 0;
+  if (left === null) return -1;
+  if (right === null) return 1;
+  return left < right ? -1 : 1;
 }
 
 function optionalTrimmedString(value: unknown): string | null {
@@ -234,7 +264,11 @@ function normalizeTodoRow(raw: unknown, fallbackIndex: number): NormalizedTodoRo
   const todoId =
     optionalTrimmedString(raw.todo_id)?.toLowerCase() ??
     `todo_unknown_${String(fallbackIndex)}`;
-  const status = (optionalTrimmedString(raw.status) ?? "open").toLowerCase();
+  // The canonical read projection sets done=true for both deferred and done.
+  // Use that legacy checkbox only when there is no recognized status.
+  const declaredStatus = optionalTrimmedString(raw.status)?.toLowerCase() ?? "";
+  const status = ["open", "blocked", "deferred", "done"].includes(declaredStatus)
+    ? declaredStatus : raw.done === true ? "done" : "open";
   const claimedBy = optionalTrimmedString(raw.claimed_by);
   const priority = optionalTrimmedString(raw.priority);
   const reason = optionalTrimmedString(raw.reason) ?? "";
@@ -312,6 +346,7 @@ function positiveBound(value: unknown, fallback: number, min: number, max: numbe
 
 export function triageTodoBacklogHygiene(
   input: TodoBacklogHygieneInput,
+  includeFinding?: (finding: TodoBacklogHygieneFinding) => boolean,
 ): TodoBacklogHygieneReport {
   const observedAtRaw = optionalTrimmedString(input.options?.observed_at);
   const observedMicros = observedAtRaw ? parseTodoTimestampMicros(observedAtRaw) : null;
@@ -385,6 +420,7 @@ export function triageTodoBacklogHygiene(
   const allFindings: TodoBacklogHygieneFinding[] = [];
 
   const addFinding = (finding: TodoBacklogHygieneFinding): void => {
+    if (includeFinding && !includeFinding(finding)) return;
     allFindings.push(finding);
     countsByFinding[finding.finding_code] += 1;
     recordOwner(finding.claimed_by, finding.status, finding.severity);
@@ -642,7 +678,7 @@ export function triageTodoBacklogHygiene(
       (a, b) =>
         b.high_severity_findings - a.high_severity_findings ||
         b.blocked_findings + b.deferred_findings - (a.blocked_findings + a.deferred_findings) ||
-        a.owner.localeCompare(b.owner),
+        compareNullableStrings(a.owner, b.owner),
     );
 
   const reportBody = {
@@ -669,10 +705,325 @@ export function triageTodoBacklogHygiene(
     truncated_finding_count: truncatedFindingCount,
   };
 
+  // Content-addressed anti-spin digest: hash the full canonical structural backlog
+  // state across ALL findings (excluding wall-clock `observed_at`, elapsed hour
+  // counters, display-window truncation `max_findings`/`truncated_finding_count`,
+  // and presentation sort order) so an unchanged backlog yields the exact same
+  // `summary_digest` across ticks and display windows while any status, owner,
+  // dependency, severity, or threshold-crossing transition — including items
+  // outside `max_findings` — immediately produces a new digest.
+  const canonicalDigestFindings = allFindings
+    .map((finding) => ({
+      todo_id: finding.todo_id,
+      status: finding.status,
+      claimed_by: finding.claimed_by,
+      priority: finding.priority,
+      finding_code: finding.finding_code,
+      severity: finding.severity,
+      recommended_action: finding.recommended_action,
+      target_todo_id: finding.target_todo_id,
+    }))
+    .sort(
+      (left, right) =>
+        compareNullableStrings(left.todo_id, right.todo_id) ||
+        compareNullableStrings(left.finding_code, right.finding_code) ||
+        compareNullableStrings(left.severity, right.severity) ||
+        compareNullableStrings(left.status, right.status) ||
+        compareNullableStrings(left.claimed_by, right.claimed_by) ||
+        compareNullableStrings(left.priority, right.priority) ||
+        compareNullableStrings(left.recommended_action, right.recommended_action) ||
+        compareNullableStrings(left.target_todo_id, right.target_todo_id),
+    );
+
+  const digestBasis = {
+    schema_version: TODO_BACKLOG_HYGIENE_SCHEMA_VERSION,
+    agent_id: agentId,
+    thresholds: {
+      stale_blocked_threshold_hours: staleBlockedHours,
+      orphaned_ready_threshold_hours: orphanedReadyHours,
+    },
+    totals: reportBody.totals,
+    counts_by_finding: countsByFinding,
+    owner_breakdown: ownerBreakdown,
+    findings: canonicalDigestFindings,
+  };
+
   return {
     ...reportBody,
-    summary_digest: sha256Hex(canonicalJson(reportBody)),
+    summary_digest: sha256Hex(canonicalJson(digestBasis)),
   };
+}
+
+export const UNCONDITIONED_BLOCKED_BACKLOG = "unconditioned_blocked_backlog";
+const BLOCKED_REVIEW_BATCH_SIZE = 5;
+const BLOCKED_REVIEW_REVISION_PREFIX = "blocked.";
+
+/** An opaque bounded set of Todo revisions, in canonical order. The same
+ * value binds the candidate batch, guard receipt and accepted checkpoint. */
+export function readBlockedReviewRevision(value: unknown): string[] | null {
+  if (typeof value !== "string" || !value.startsWith(BLOCKED_REVIEW_REVISION_PREFIX)) return null;
+  const revisions = value.slice(BLOCKED_REVIEW_REVISION_PREFIX.length).split(".");
+  return revisions.length <= BLOCKED_REVIEW_BATCH_SIZE &&
+    revisions.every((revision, index) => /^[a-f0-9]{24}$/.test(revision) &&
+      (index === 0 || revisions[index - 1] < revision)) ? revisions : null;
+}
+
+/** Read-only evidence for an admitted Agent review, before the display cap. */
+export function projectUnconditionedBlockedReview(
+  todos: readonly unknown[], agent: string, observedAt: string,
+  acknowledged: ReadonlySet<string>, admittedRevision?: string,
+) {
+  const candidates = new Map<string, Record<string, unknown>>();
+  for (const raw of todos) {
+    if (!isRecord(raw) || raw.role !== "agent" || raw.task_class !== "advancement_task" ||
+        raw.status !== "blocked" || (raw.archive_state != null && raw.archive_state !== "active") ||
+        raw.resume_when != null || raw.resume_condition != null ||
+        (raw.claimed_by != null && raw.claimed_by !== agent) ||
+        (Array.isArray(raw.excluded_agents) && raw.excluded_agents.includes(agent))) continue;
+    const todoId = optionalTrimmedString(raw.todo_id);
+    if (todoId) candidates.set(todoId.toLowerCase(), raw);
+  }
+  if (!candidates.size) return null;
+
+  const admitted = admittedRevision === undefined ? null : readBlockedReviewRevision(admittedRevision);
+  if (admittedRevision !== undefined && admitted === null) return null;
+  const revisions = new Map<string, string>();
+  const report = triageTodoBacklogHygiene(
+    {todos, options: {agent_id: agent, observed_at: observedAt, max_findings: BLOCKED_REVIEW_BATCH_SIZE}},
+    finding => {
+      const source = candidates.get(finding.todo_id);
+      if (!source || finding.severity !== "high") return false;
+      const revision = sha256Hex(canonicalJson({
+        todo_id: finding.todo_id, finding_code: finding.finding_code,
+        claimed_by: finding.claimed_by, priority: finding.priority,
+        updated_at: source.updated_at ?? source.created_at ?? null,
+        reason: source.reason ?? null,
+      })).slice(0, 24);
+      revisions.set(finding.todo_id, revision);
+      return admitted ? admitted.includes(revision) : !acknowledged.has(revision);
+    },
+  );
+  if (!report.findings.length) return null;
+  const frontierRevision = BLOCKED_REVIEW_REVISION_PREFIX +
+    report.findings.map(finding => revisions.get(finding.todo_id)!).sort().join(".");
+  if (admittedRevision !== undefined && frontierRevision !== admittedRevision) return null;
+  return {
+    observed_at: report.observed_at,
+    frontier_revision: frontierRevision,
+    findings: report.findings,
+    truncated_finding_count: report.truncated_finding_count,
+    guidance: "Review current Todo and authority before changing lifecycle. This evidence does not reopen, transfer, or archive work.",
+  };
+}
+
+const TRIAGE_DIGEST_PREFIXES = [
+  "backlog-hygiene:",
+  "todo-backlog-hygiene:",
+] as const;
+
+function normalizeDigestToken(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  let candidate = value.trim().toLowerCase();
+  for (const prefix of TRIAGE_DIGEST_PREFIXES) {
+    if (candidate.startsWith(prefix)) {
+      candidate = candidate.slice(prefix.length).trim();
+      break;
+    }
+  }
+  return BARE_SHA256_PATTERN.test(candidate) ? candidate : null;
+}
+
+function collectDigestsFromAckPayload(
+  ack: Record<string, unknown>,
+  out: Set<string>,
+): void {
+  const delta = ack.semantic_delta as Record<string, unknown>;
+  for (const raw of [
+    ack.todo_backlog_hygiene_digest,
+    ack.backlog_hygiene_summary_digest,
+    delta.todo_backlog_hygiene_digest,
+    delta.backlog_hygiene_summary_digest,
+  ]) {
+    const digest = normalizeDigestToken(raw);
+    if (digest) out.add(digest);
+  }
+  if (Array.isArray(delta.trigger_checkpoints)) {
+    for (const checkpoint of delta.trigger_checkpoints) {
+      if (!isRecord(checkpoint)) continue;
+      for (const raw of [
+        checkpoint.todo_backlog_hygiene_digest,
+        checkpoint.backlog_hygiene_summary_digest,
+        checkpoint.kind === "todo_backlog_hygiene" ? checkpoint.summary_digest : null,
+      ]) {
+        const digest = normalizeDigestToken(raw);
+        if (digest) out.add(digest);
+      }
+    }
+  }
+}
+
+/**
+ * Extract already-triaged `todo_backlog_hygiene_v0` summary digests from
+ * accepted replan ACKs or evidence-linked Vision paths for anti-spin checks.
+ */
+export function extractTriagedBacklogHygieneDigests(
+  rows: readonly unknown[],
+  agentId: string | null = null,
+): string[] {
+  const agent = optionalTrimmedString(agentId)?.toLowerCase();
+  const digests = new Set<string>();
+  for (const raw of rows) {
+    if (!isRecord(raw)) continue;
+    const directAck = isRecord(raw.autonomous_replan_ack)
+      ? raw.autonomous_replan_ack
+      : null;
+    const sourceFacts = isRecord(raw._source_facts) ? raw._source_facts : null;
+    const sourceAck =
+      sourceFacts && isRecord(sourceFacts.autonomous_replan_ack)
+        ? sourceFacts.autonomous_replan_ack
+        : null;
+    const ack = directAck ?? sourceAck ?? (raw.schema_version === "autonomous_replan_ack_v0" ? raw : null);
+    if (!ack || ack.recorded !== true || !isRecord(ack.semantic_delta) || ack.semantic_delta.accepted !== true) continue;
+    if (agent && [raw.agent_id, ack.agent_id].some(value => {
+      const owner = optionalTrimmedString(value)?.toLowerCase();
+      return owner != null && owner !== agent;
+    })) continue;
+    collectDigestsFromAckPayload(ack, digests);
+    const vision = isRecord(raw.agent_vision)
+      ? raw.agent_vision
+      : sourceFacts && isRecord(sourceFacts.agent_vision)
+        ? sourceFacts.agent_vision
+        : null;
+    const pathDelta = vision && isRecord(vision.path_delta) ? vision.path_delta : null;
+    if (pathDelta && Array.isArray(pathDelta.evidence_refs)) {
+      for (const ref of pathDelta.evidence_refs) {
+        if (typeof ref !== "string") continue;
+        const trimmed = ref.trim().toLowerCase();
+        if (TRIAGE_DIGEST_PREFIXES.some((prefix) => trimmed.startsWith(prefix))) {
+          const digest = normalizeDigestToken(trimmed);
+          if (digest) digests.add(digest);
+        }
+      }
+    }
+  }
+  return [...digests].sort();
+}
+
+/**
+ * Pure read-only in-process triage projection with `summary_digest` anti-spin.
+ *
+ * - Healthy or low/medium-only queues always keep `requires_replan_triage=false`
+ *   and `replan_triage_hint.triage_recommended=false`.
+ * - High-severity backlogs surface `replan_triage_hint.triage_recommended=true`
+ *   unless their exact `summary_digest` is already present in `prior_triaged_digests`,
+ *   in which case `suppressed_by_digest=true` prevents infinite replan spin loops.
+ */
+export function projectTodoBacklogHygieneTriage(
+  input: TodoBacklogHygieneTriageInput,
+): TodoBacklogHygieneProjection {
+  const report = triageTodoBacklogHygiene({
+    todos: input.todos,
+    options: input.options,
+  });
+  const priorDigests = new Set<string>();
+  if (Array.isArray(input.prior_triaged_digests)) {
+    for (const raw of input.prior_triaged_digests) {
+      const digest = normalizeDigestToken(raw);
+      if (digest) priorDigests.add(digest);
+    }
+  }
+  const requiresReplanTriage = report.totals.requires_replan_triage;
+  const alreadyTriaged =
+    requiresReplanTriage && priorDigests.has(report.summary_digest);
+  const triageRecommended = requiresReplanTriage && !alreadyTriaged;
+  const topFindingCodes: TodoBacklogHygieneFindingCode[] = [];
+  for (const finding of report.findings) {
+    if (!topFindingCodes.includes(finding.finding_code)) {
+      topFindingCodes.push(finding.finding_code);
+      if (topFindingCodes.length >= 5) break;
+    }
+  }
+  const recommendedAction = triageRecommended
+    ? "Triage high-severity blocked/deferred Todo backlog findings during replanning (reopen completed dependencies, wake overdue ready deferred items, repair dependency cycles/dangling links, or attach resume conditions/close zombie blocked items) without silently mutating other agents' leases."
+    : alreadyTriaged
+      ? "Current high-severity Todo backlog hygiene summary_digest was already triaged in an accepted replan; suppress repeated replan spin until the backlog state or findings change."
+      : null;
+
+  return {
+    ...report,
+    replan_triage_hint: {
+      requires_replan_triage: requiresReplanTriage,
+      already_triaged: alreadyTriaged,
+      triage_recommended: triageRecommended,
+      suppressed_by_digest: alreadyTriaged,
+      summary_digest: report.summary_digest,
+      high_severity_count: report.totals.high_severity_count,
+      actionable_hygiene_count: report.totals.actionable_hygiene_count,
+      top_finding_codes: topFindingCodes,
+      recommended_action: recommendedAction,
+    },
+  };
+}
+
+/** Validate a projected `todo_backlog_hygiene_v0` report carried on `replan_context`. */
+export function validateTodoBacklogHygieneReport(value: unknown): JsonObject {
+  if (!isRecord(value)) {
+    throw new EffectRuntimeRequestError("todo_backlog_hygiene must be an object");
+  }
+  if (value.schema_version !== TODO_BACKLOG_HYGIENE_SCHEMA_VERSION) {
+    throw new EffectRuntimeRequestError(
+      "unsupported todo_backlog_hygiene schema_version",
+    );
+  }
+  if (
+    typeof value.observed_at !== "string" ||
+    parseTodoTimestampMicros(value.observed_at) === null
+  ) {
+    throw new EffectRuntimeRequestError(
+      "todo_backlog_hygiene.observed_at must be a valid ISO-8601 timestamp",
+    );
+  }
+  if (
+    typeof value.summary_digest !== "string" ||
+    !BARE_SHA256_PATTERN.test(value.summary_digest)
+  ) {
+    throw new EffectRuntimeRequestError(
+      "todo_backlog_hygiene.summary_digest must be a 64-character sha256 hex digest",
+    );
+  }
+  const totals = isRecord(value.totals) ? value.totals : null;
+  if (
+    !totals ||
+    typeof totals.requires_replan_triage !== "boolean" ||
+    !Number.isSafeInteger(totals.high_severity_count) ||
+    Number(totals.high_severity_count) < 0 ||
+    !Number.isSafeInteger(totals.actionable_hygiene_count) ||
+    Number(totals.actionable_hygiene_count) < 0
+  ) {
+    throw new EffectRuntimeRequestError(
+      "todo_backlog_hygiene.totals requires valid counts and requires_replan_triage",
+    );
+  }
+  if (!Array.isArray(value.findings)) {
+    throw new EffectRuntimeRequestError(
+      "todo_backlog_hygiene.findings must be an array",
+    );
+  }
+  if (value.replan_triage_hint !== undefined) {
+    const hint = isRecord(value.replan_triage_hint) ? value.replan_triage_hint : null;
+    if (
+      !hint ||
+      typeof hint.requires_replan_triage !== "boolean" ||
+      typeof hint.triage_recommended !== "boolean" ||
+      typeof hint.suppressed_by_digest !== "boolean" ||
+      hint.summary_digest !== value.summary_digest
+    ) {
+      throw new EffectRuntimeRequestError(
+        "todo_backlog_hygiene.replan_triage_hint is malformed",
+      );
+    }
+  }
+  return value as JsonObject;
 }
 
 function runCli(): number {

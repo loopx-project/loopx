@@ -166,6 +166,7 @@ CONSUMER_MODULES = (
     "loopx.capabilities.benchmark_toolkit.factorial_contrast",
     "loopx.capabilities.benchmark_toolkit.integrity",
     "loopx.capabilities.benchmark_toolkit.runtime_continuity",
+    "loopx.capabilities.benchmark_toolkit.source_revision_fence",
     "loopx.capabilities.benchmark_toolkit.study_projection",
     "loopx.capabilities.benchmark_toolkit.trajectory_assessment_store",
     "loopx.capabilities.content_ops.item_lifecycle",
@@ -1669,7 +1670,7 @@ def test_governed_transition_receipt_checks_the_intent_basis_field_only() -> Non
 
 
 def test_shadow_outbox_cursor_keeps_its_envelope_and_its_absent_option() -> None:
-    from loopx.control_plane.coordination.local_authority_shadow_outbox import (
+    from loopx.control_plane.coordination.local_authority_shadow_history import (
         DRAIN_CURSOR_SCHEMA,
         OutboxError,
         decode_cursor,

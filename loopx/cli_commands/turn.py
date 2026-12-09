@@ -357,6 +357,7 @@ def _handle_turn_command_scoped(
             )
         decision: dict[str, Any] | None = None
         recorded_execution_context = None
+        terminal_role_replay = False
         # A resumed Turn already chose its transaction. New work and context
         # belong to the next Turn, not to recovery of this journal.
         if args.turn_command == "run-once" and args.resume_turn_key:
@@ -378,8 +379,26 @@ def _handle_turn_command_scoped(
             if getattr(args, "validation_from_task", False):
                 from .turn_host_request import bind_role_task_validation
 
-                bind_role_task_validation(args, registry_path=registry_path, runtime_root=runtime_root,
-                    todo_id=recorded_execution_context["selected_todo"].get("todo_id"))
+                if (args.execute and args.host == "codex-cli" and not args.retry_failed_turn
+                        and args.codex_controller_worker_preview is not None
+                        and payload["host"].get("codex_role_preview")):
+                    from ..control_plane.turn_driver.recovery import inspect_loopx_turn_journal
+
+                    inspection = inspect_loopx_turn_journal(runtime_root, goal_id=args.goal_id,
+                        agent_id=args.agent_id, turn_key=args.resume_turn_key)
+                    recovery = inspection["recovery_decision"]
+                    terminal_role_replay = (
+                        isinstance(recovery, Mapping)
+                        and recovery.get("action") == "return_existing"
+                        and recovery.get("reason") == "terminal_result_retained"
+                    )
+                if not terminal_role_replay:
+                    if recorded_execution_context is None:
+                        from ..control_plane.turn_driver.driver import read_turn_execution_context
+
+                        recorded_execution_context = read_turn_execution_context(payload)
+                    bind_role_task_validation(args, registry_path=registry_path, runtime_root=runtime_root,
+                        todo_id=recorded_execution_context["selected_todo"].get("todo_id"))
             goal_admission = FirstPartyHostGoalAdmission.for_plan(
                 registry_path=registry_path,
                 goal_id=args.goal_id,
@@ -837,6 +856,7 @@ def _handle_turn_command_scoped(
                 native_task_validator=native_task_validator,
                 cli_start_replay=cli_start_replay,
                 turn_execution_config=turn_execution_config,
+                terminal_role_replay=terminal_role_replay,
             )
             if payload.get("status") == "preview" and role_launch_fingerprint is not None:
                 payload["role_launch_fingerprint"] = role_launch_fingerprint

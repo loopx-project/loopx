@@ -183,6 +183,7 @@ const CANONICAL_CONSUMERS = [
   "control_plane/runtime/usage_statistics_goal_contract.ts",
   "control_plane/runtime/usage_statistics_goals.ts",
   "control_plane/state_recovery_contract.ts",
+  "control_plane/todos/backlog_hygiene.ts",
   "control_plane/todos/completion_transaction.ts",
   "control_plane/todos/completion_validation_revision.ts",
   "control_plane/todos/read_transport.ts",

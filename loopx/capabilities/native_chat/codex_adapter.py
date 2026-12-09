@@ -45,6 +45,10 @@ CommitGuard = Callable[[], AbstractContextManager[object]]
 TurnGuard = Callable[[], AbstractContextManager[None]]
 
 
+class _UsageCallbackKwargs(TypedDict, total=False):
+    on_usage_observed: Callable[[JsonMap], None]
+
+
 class _WorkingCheckpoint(TypedDict):
     thread_id: str
     provider: str
@@ -1085,6 +1089,9 @@ class CodexAppServerAdapter:
                 if working_continuation is not None:
                     assert history_check is not None
                     history_check()
+                managed_reader_kwargs: _ManagedContextReaderKwargs = (
+                    {"managed_context_reader": True} if managed_context_reader else {}
+                )
                 session = CodexChatAgentSession.start(
                     codex_bin=codex_bin, work_dir=work_dir, goal_id=goal_id, objective=objective,
                     response_timeout_sec=startup_timeout_sec, idle_timeout_sec=idle_timeout_sec,
@@ -1101,7 +1108,7 @@ class CodexAppServerAdapter:
                                     if working_continuation is not None and working_continuation.suffix else None),
                     has_history_import=bool(history_items),
                     requires_native_turn_options=requires_native_turn_options,
-                    **({"managed_context_reader": True} if managed_context_reader else {}),
+                    **managed_reader_kwargs,
                     thread_name="LoopX Chat" if not resume_thread_id else None,
                     oar_client=oar_client,
                     oar_runtime_id=oar_runtime_id,
@@ -1136,7 +1143,11 @@ class CodexAppServerAdapter:
         on_usage_observed: Callable[[JsonMap], None] | None = None,
     ) -> JsonDict:
         check = self._managed_read_turn_guard
-        usage_callback = {"on_usage_observed": on_usage_observed} if on_usage_observed is not None else {}
+        usage_callback: _UsageCallbackKwargs = (
+            {"on_usage_observed": on_usage_observed}
+            if on_usage_observed is not None
+            else {}
+        )
         if check is None and not attachments and reply_image_turn_id is None and not reply_documents:
             return self.session.send(message, on_event=event_sink, **usage_callback)
         policy: JsonDict | None = {"type": "readOnly", "networkAccess": False} if check is not None else None
@@ -1370,9 +1381,12 @@ class NativeRuntimeContextDict(TypedDict, total=False):
     workspace_instructions_loaded: bool
 
 
-class _NativeStartupKwargs(TypedDict, total=False):
-    workspace_instructions_loaded: bool
+class _ManagedContextReaderKwargs(TypedDict, total=False):
     managed_context_reader: bool
+
+
+class _NativeStartupKwargs(_ManagedContextReaderKwargs, total=False):
+    workspace_instructions_loaded: bool
 
 
 def native_runtime_context(controller: ChatRuntimeController, *, goal_id: str | None, objective: str,

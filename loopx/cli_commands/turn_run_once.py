@@ -122,6 +122,7 @@ def execute_turn_run_once(
     recorded_execution_context: dict[str, Any] | None = None,
     cli_start_replay: CliStartReplay | None = None,
     turn_execution_config: Mapping[str, Any] | None = None,
+    terminal_role_replay: bool = False,
 ) -> dict[str, Any]:
     """Adapt one prepared CLI Turn plan to the bounded Turn driver."""
     execution_started = False
@@ -143,7 +144,8 @@ def execute_turn_run_once(
         )
         role_preview = bind_codex_role_preview(args, payload, project=project,
             runtime_root=runtime_root, registry_path=registry_path, has_validator=task_validator is not None,
-            goal_admission=goal_admission if args.execute else None)
+            goal_admission=goal_admission if args.execute else None,
+            terminal_role_replay=terminal_role_replay)
         selected_todo = execution_context["selected_todo"]
         owned_validation = getattr(args, "role_task_validation", None)
         if owned_validation is not None:
@@ -1000,6 +1002,7 @@ def execute_turn_run_once(
             and bool(getattr(args, "resume_turn_key", None)),
             explicit_replay=bool(getattr(args, "resume_turn_key", None)),
             cli_start_replay=cli_start_replay,
+            terminal_role_replay=terminal_role_replay,
             task_validator=task_validator,
             settlement_admission=wiring.settlement_admission,
             defer_progress_settlement=wiring.defer_progress_settlement,

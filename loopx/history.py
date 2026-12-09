@@ -51,6 +51,7 @@ from .control_plane.runtime.run_index_duplicates import (
     duplicate_repair_decision,
     index_identity,
 )
+from .control_plane.runtime.run_index_source import RunIndexObserver, RunIndexSnapshot, read_run_index_snapshot
 from .control_plane.runtime.run_index_rebuild import (
     apply_reviewed_collision_rebuild,
     build_collision_rebuild_plan,
@@ -251,16 +252,6 @@ class RunHistoryAudit:
 class StatusHistoryCollection:
     status_history: dict[str, object]
     contract_audit: RunHistoryAudit
-
-
-@dataclass(frozen=True, slots=True)
-class RunIndexSnapshot:
-    records: list[dict[str, object]]
-    raw_count: int
-    digest: str | None
-    invalid_count: int = 0
-    # Rows that are not text at all, so even their goal and kind are unknown.
-    undecodable_count: int = 0
 
 
 def now_local() -> str:
@@ -542,6 +533,7 @@ def load_index_snapshot(
     skip_invalid_encoding: bool = False,
     runs_dir: Path | None = None,
     goal_id: str | None = None,
+    observe_source_revision: bool = False,
 ) -> RunIndexSnapshot:
     """Decode the complete index; derived artifact status is optional internally.
 
@@ -556,55 +548,11 @@ def load_index_snapshot(
     ``skip_invalid_encoding=True`` and consume ``invalid_count``. Strict readers
     still receive the decoding error.
     """
-    try:
-        stream = path.open("rb")
-    except FileNotFoundError:
-        return RunIndexSnapshot(records=[], raw_count=0, digest=None)
-
-    records: list[dict[str, object]] = []
-    positions: dict[tuple[str, str, str], int] = {}
-    raw_count = 0
-    invalid_count = 0
-    undecodable_count = 0
-    digest = hashlib.sha256()
-
-    with stream:
-        for encoded_line in stream:
-            digest.update(encoded_line)
-            try:
-                line = encoded_line.decode("utf-8")
-            except UnicodeDecodeError:
-                if not (tolerate_undecodable or skip_invalid_encoding):
-                    raise
-                # A write torn inside a multibyte character leaves bytes that
-                # are not text. The caller asked to see the damage as a count.
-                raw_count += 1
-                invalid_count += 1
-                if tolerate_undecodable:
-                    undecodable_count += 1
-                continue
-            if not line.strip():
-                continue
-            raw_count += 1
-            try:
-                item = json.loads(line)
-            except json.JSONDecodeError:
-                invalid_count += 1
-                continue
-            if not isinstance(item, dict):
-                invalid_count += 1
-                continue
-
-            key = index_identity(item)
-            # These are observations, never persisted index authority.
-            item.pop("json_exists", None)
-            item.pop("markdown_exists", None)
-            if key in positions:
-                records[positions[key]].update(item)
-            else:
-                positions[key] = len(records)
-                records.append(item)
-    if include_artifact_status:
+    snapshot = read_run_index_snapshot(
+        path, tolerate_undecodable=tolerate_undecodable, skip_invalid_encoding=skip_invalid_encoding,
+        observe_source_revision=observe_source_revision,
+    )
+    if include_artifact_status and snapshot.digest is not None:
         observed_runs = runs_dir
         observed_goal = goal_id
         if observed_runs is None or not observed_goal:
@@ -615,18 +563,13 @@ def load_index_snapshot(
                 if not observed_goal:
                     observed_goal = inferred[1]
         _observe_run_artifacts(
-            records,
+            snapshot.records,
             artifact_root=artifact_root,
             runs_dir=observed_runs,
             goal_id=observed_goal,
         )
-    return RunIndexSnapshot(
-        records=records,
-        raw_count=raw_count,
-        digest=f"sha256:{digest.hexdigest()}",
-        invalid_count=invalid_count,
-        undecodable_count=undecodable_count,
-    )
+    return snapshot
+
 
 
 def load_index(
@@ -669,6 +612,7 @@ def collect_history(
     until: str | None = None,
     registry: Mapping[str, object] | None = None,
     tolerate_undecodable: bool = False,
+    index_observer: RunIndexObserver | None = None,
 ) -> dict[str, object]:
     from .capabilities.machine_configuration.builtins import (
         read_builtin_goal_machine_configuration,
@@ -717,7 +661,10 @@ def collect_history(
         index_path = runtime_root / "goals" / current_goal_id / "runs" / "index.jsonl"
         index_snapshot = load_index_snapshot(
             index_path, include_artifact_status=False, tolerate_undecodable=tolerate_undecodable,
+            observe_source_revision=index_observer is not None,
         )
+        if index_observer is not None and index_snapshot.source_revision is not None:
+            index_observer(current_goal_id, index_path, index_snapshot.source_revision, index_snapshot)
         raw_count = index_snapshot.raw_count
         runs = [
             run for _, run in sorted(
@@ -906,11 +853,12 @@ def collect_status_history(
     status_include_runtime_goals: bool,
     activation_state_filter: GoalActivationState | str | None = None,
     agent_lane_id: str | None = None, registry: Mapping[str, object] | None = None,
+    index_observer: RunIndexObserver | None = None,
 ) -> StatusHistoryCollection:
     history = collect_history(
         registry_path=registry_path, runtime_root=runtime_root, goal_id=goal_id, limit=limit,
         include_runtime_goals=True, activation_state_filter=activation_state_filter,
-        agent_lane_id=agent_lane_id, registry=registry,
+        agent_lane_id=agent_lane_id, registry=registry, index_observer=index_observer,
     )
     audit = build_run_history_audit(
         history, registry_path=registry_path, runtime_root=runtime_root, goal_id=goal_id,

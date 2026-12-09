@@ -1642,6 +1642,7 @@ def run_loopx_turn_once(
     resume_existing_turn: bool = False,
     explicit_replay: bool = False,
     cli_start_replay: CliStartReplay | None = None,
+    terminal_role_replay: bool = False,
     decision_capture_payload: Mapping[str, Any] | None = None,
     require_decision_capture: bool = False,
     task_validator: TaskValidator | None = None,
@@ -1752,7 +1753,8 @@ def run_loopx_turn_once(
         # Settlement recovery uses its cached host result and must not reserve
         # another interval. A new host attempt, including failed-result retry,
         # goes through admission before any host or journal attempt mutation.
-        needs_host, validation_reinvokes_host, recorded_plan = host_attempt_requirements(journal)
+        needs_host, validation_reinvokes_host, recorded_plan = host_attempt_requirements(
+            journal, terminal_role_replay=terminal_role_replay)
         recovery_decision: dict[str, Any] | None = None
         if journal is not None:
             if goal_admission is not None:
@@ -1779,6 +1781,7 @@ def run_loopx_turn_once(
                 agent_id=agent_id,
                 turn_key=turn_key,
                 retry_failed=retry_failed,
+                terminal_role_replay=terminal_role_replay,
                 session_binding_resolver=session_binding_resolver,
                 recover_original_result=(lambda: False) if cli_start_replay is not None else partial(
                     _recover_original_role_result, journal, plan, request, runner=host_runner,

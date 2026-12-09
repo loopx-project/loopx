@@ -14,7 +14,7 @@ from typing import Any
 from ...paths import effective_runtime_root as effective_runtime_root, resolve_runtime_root
 from ...registry import find_registry_goal
 from ..effect_runtime import effect_runtime_result
-from . import local_authority_shadow_outbox as outbox
+from . import local_authority_shadow_history as outbox
 from .coordination_state_contract_generated import (
     LOCAL_AUTHORITY_SHADOW_COMMIT_ENTRY_RESULT_SCHEMA,
     LOCAL_AUTHORITY_SHADOW_READ_REQUEST_SCHEMA,

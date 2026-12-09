@@ -25,6 +25,10 @@ class QueuedTurnAttachmentRecoveryError(ValueError):
     """Raised when an unrecovered queued Turn carries non-list/non-object attachments."""
 
 
+class ChatTurnAcceptanceReadError(ValueError):
+    """An existing Turn could not be verified for admission or replay."""
+
+
 def validate_recoverable_attachments(value: object) -> list[dict[str, object]] | None:
     """Return valid recoverable attachments or raise ``QueuedTurnAttachmentRecoveryError``."""
     if value is None:

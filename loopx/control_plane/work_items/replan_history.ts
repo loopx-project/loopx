@@ -31,6 +31,15 @@ interface Monitor {
   todo: string | null;
   key: string | null;
 }
+const EMPTY_MONITOR: Monitor = Object.freeze({
+  target: null,
+  targetSchema: null,
+  mode: null,
+  material: null,
+  frontier: null,
+  todo: null,
+  key: null,
+});
 interface Run {
   retryFacts: JsonObject;
   agent: string | null;
@@ -151,7 +160,9 @@ function decode(value: unknown): Request {
     streak: integer(raw.streak_threshold, "streak_threshold", 1),
     monitorSchema: requireNonEmptyString(raw.monitor_schema, "monitor_schema"),
     runs: rows(raw.runs, "runs", row => {
-      const monitor = requireJsonObject(row.monitor, "monitor");
+      const rawMonitor = row.monitor;
+      const monitorObj = rawMonitor === null || rawMonitor === undefined
+        ? null : requireJsonObject(rawMonitor, "monitor");
       return {
         retryFacts: {todo_id: row.todo_id, blocked_retry: row.blocked_retry,
           delivery_outcome: row.delivery_outcome, progress_observation: row.progress,
@@ -163,15 +174,15 @@ function decode(value: unknown): Request {
         generatedAt: text(row.generated_at, "generated_at"), observedAt: time(row.observed_at, "observed_at"),
         turn: optionalNonEmptyString(row.turn_id, "turn_id"), ack: requireBoolean(row.accepted_ack, "accepted_ack"),
         progress: decodeProgress(row.progress),
-        monitor: {
-          target: optionalNonEmptyString(monitor.target_id, "target_id"),
-          targetSchema: optionalNonEmptyString(monitor.target_schema, "target_schema"),
-          mode: optionalNonEmptyString(monitor.mode, "mode"),
-          material: monitor.material_change == null
-            ? null : requireBoolean(monitor.material_change, "material_change"),
-          frontier: optionalNonEmptyString(monitor.frontier, "frontier"),
-          todo: optionalNonEmptyString(monitor.todo_id, "todo_id"),
-          key: optionalNonEmptyString(monitor.target_key, "target_key"),
+        monitor: monitorObj === null ? EMPTY_MONITOR : {
+          target: optionalNonEmptyString(monitorObj.target_id, "target_id"),
+          targetSchema: optionalNonEmptyString(monitorObj.target_schema, "target_schema"),
+          mode: optionalNonEmptyString(monitorObj.mode, "mode"),
+          material: monitorObj.material_change == null
+            ? null : requireBoolean(monitorObj.material_change, "material_change"),
+          frontier: optionalNonEmptyString(monitorObj.frontier, "frontier"),
+          todo: optionalNonEmptyString(monitorObj.todo_id, "todo_id"),
+          key: optionalNonEmptyString(monitorObj.target_key, "target_key"),
         },
       };
     }),

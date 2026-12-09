@@ -19,6 +19,10 @@ import {hasMetaGoalVerificationValue, matchesQuestionYardstick, passesMetaGoalVe
 import {PROGRESS_RESULT_CLASSES} from "./replan_history.ts";
 import {MATERIAL_DELIVERY_OUTCOMES} from "./delivery_outcome.ts";
 import {EXPLORE_RESULT_ATTACHMENT_SCHEMA} from "../capabilities/explore_context_delivery.ts";
+import {projectUnconditionedBlockedReview, readBlockedReviewRevision,
+  UNCONDITIONED_BLOCKED_BACKLOG} from "../todos/backlog_hygiene.ts";
+import {extractTriagedBacklogHygieneDigests, projectTodoBacklogHygieneTriage,
+  validateTodoBacklogHygieneReport} from "../todos/backlog_hygiene.ts";
 
 const CONTEXT_SCHEMA = "replan_context_v0";
 // Replan is an infrequent decision, not the ordinary guard's display window.
@@ -291,6 +295,32 @@ function inGoalScope(current: JsonObject | null, recorded: unknown): boolean {
   const ref = objectOrNull(recorded);
   return current ? ref?.goal_id === current.goal_id && ref?.goal_instance_id === current.goal_instance_id
     : recorded == null;
+}
+
+function acknowledgedBlockedReviewRevisions(request: JsonObject, agent: string): Set<string> {
+  const revisions = new Set<string>();
+  const goalRef = objectOrNull(request.goal_ref);
+  for (const row of objects(request.rows, "blocked review history")) {
+    const source = objectOrNull(row._source_facts);
+    const ack = objectOrNull(source?.autonomous_replan_ack);
+    const delta = objectOrNull(ack?.semantic_delta);
+    if (row.agent_id !== agent || row.goal_id !== request.goal_id || !source ||
+        !inGoalScope(goalRef, source.goal_ref) ||
+        objectOrNull(source.settlement_identity)?.binding_kind !== "autonomous_replan" ||
+        !recordedDecisionBindingMatches(row, source, delta) ||
+        ack?.schema_version !== "autonomous_replan_ack_v0" || ack.recorded !== true ||
+        delta?.schema_version !== "replan_semantic_delta_v0" || delta.accepted !== true ||
+        !Array.isArray(delta.satisfying_outcomes) || !delta.satisfying_outcomes.length ||
+        !Array.isArray(delta.trigger_checkpoints)) continue;
+    for (const raw of delta.trigger_checkpoints) {
+      const checkpoint = objectOrNull(raw);
+      if (checkpoint?.kind !== UNCONDITIONED_BLOCKED_BACKLOG) continue;
+      for (const revision of readBlockedReviewRevision(checkpoint.frontier_revision) ?? []) {
+        revisions.add(revision);
+      }
+    }
+  }
+  return revisions;
 }
 
 function plannedTodoIds(source: JsonObject): string[] {
@@ -1142,6 +1172,9 @@ export function validateReplanContext(value: unknown): JsonObject {
       }
     }
   }
+  if (context.todo_backlog_hygiene !== undefined) {
+    validateTodoBacklogHygieneReport(context.todo_backlog_hygiene);
+  }
   return context;
 }
 
@@ -1219,6 +1252,20 @@ export function projectReplanContext(
   const request = requireJsonObject(value, "replan context request");
   const settled = read ? {read, readExecutedMeasurements: measurements?.executedCandidateMeasurements} : undefined;
   if (request.operation === "validate") return validateReplanContext(request.context);
+  if (request.operation === "blocked_backlog_review") {
+    const agent = identifier(request.agent_id, "agent_id");
+    const review = projectUnconditionedBlockedReview(
+      objects(request.todo_items, "Todo source"), agent,
+      requireNonEmptyString(request.backlog_observed_at, "backlog_observed_at"),
+      acknowledgedBlockedReviewRevisions(request, agent),
+    );
+    return {trigger: review ? {
+      kind: UNCONDITIONED_BLOCKED_BACKLOG,
+      frontier_revision: review.frontier_revision,
+      todo_ids: review.findings.map(finding => finding.todo_id),
+      truncated_finding_count: review.truncated_finding_count,
+    } : null};
+  }
   if (request.operation !== "project" && request.operation !== "resolve" && request.operation !== "review_evidence" &&
       request.operation !== "todo_meta_goal") {
     throw new EffectRuntimeRequestError("unsupported replan context operation");
@@ -1374,6 +1421,51 @@ export function projectReplanContext(
   const metaGoalProjection = agent && request.todo_items != null
     ? projectTodoMetaGoals(rows, request, goal, agent, settled, measurements, workYardsticks) : undefined;
   const todoMetaGoals = metaGoalProjection?.entries ?? [];
+  let todoBacklogHygiene: JsonObject | null = null;
+  if (request.todo_items != null) {
+    const todoItems = objects(request.todo_items, "Todo source");
+    let observedAt: string;
+    if (request.observed_at !== undefined && request.observed_at !== null) {
+      observedAt = requireNonEmptyString(request.observed_at, "observed_at");
+    } else if (rows.length > 0) {
+      observedAt = String(rows[0]!.generated_at);
+    } else {
+      observedAt = new Date().toISOString();
+    }
+    const explicitDigests = request.triaged_backlog_hygiene_digests == null
+      ? []
+      : Array.isArray(request.triaged_backlog_hygiene_digests)
+        ? request.triaged_backlog_hygiene_digests.filter((entry): entry is string => typeof entry === "string")
+        : (() => { throw new EffectRuntimeRequestError("triaged_backlog_hygiene_digests must be an array"); })();
+    const priorTriagedDigests = [
+      ...new Set([...extractTriagedBacklogHygieneDigests(rows, agent), ...explicitDigests]),
+    ];
+    try {
+      todoBacklogHygiene = projectTodoBacklogHygieneTriage({
+        todos: todoItems,
+        options: {
+          observed_at: observedAt,
+          agent_id: agent,
+          max_findings: 16,
+        },
+        prior_triaged_digests: priorTriagedDigests,
+      }) as unknown as JsonObject;
+    } catch (error) {
+      throw new EffectRuntimeRequestError(
+        error instanceof Error ? error.message : String(error),
+      );
+    }
+  }
+  const reviewTrigger = Array.isArray(obligation?.triggers) ? obligation.triggers.map(objectOrNull)
+    .find(trigger => trigger?.kind === UNCONDITIONED_BLOCKED_BACKLOG) : null;
+  const reviewRevision = typeof reviewTrigger?.frontier_revision === "string"
+    ? reviewTrigger.frontier_revision : undefined;
+  const backlogReview = obligation && agent && Array.isArray(request.todo_items) &&
+    typeof request.backlog_observed_at === "string" && (!reviewTrigger || reviewRevision)
+    ? projectUnconditionedBlockedReview(request.todo_items, agent, request.backlog_observed_at,
+      new Set(), reviewRevision)
+    : null;
+  const triageRecommended = objectOrNull(todoBacklogHygiene?.replan_triage_hint)?.triage_recommended === true;
   // The selected review's source can add compact numerical readback. Keep the
   // decision identity on its existing question and qualified history refs.
   const metaGoalBasis = todoMetaGoals.map(({current_passing_verification_ref: _passingRef, ...entry}) => ({...entry,
@@ -1382,8 +1474,11 @@ export function projectReplanContext(
     ...(evidenceReadTemplate ? {evidence_read_action_template: evidenceReadTemplate} : {}),
     stride_strategy: strideStrategy,
     ...(followthrough ? {decision_followthrough: followthrough} : {}),
+    ...(backlogReview && reviewRevision ? {backlog_review_revision: backlogReview.frontier_revision} : {}),
     ...(metaGoalBasis.length ? {todo_meta_goals: metaGoalBasis} : {}),
-    ...(exploreBasis ? {explore_basis: exploreBasis} : {})});
+    ...(exploreBasis ? {explore_basis: exploreBasis} : {}),
+    ...(triageRecommended && typeof todoBacklogHygiene?.summary_digest === "string"
+      ? {todo_backlog_hygiene_digest: todoBacklogHygiene.summary_digest} : {})});
   const context: JsonObject = {
     schema_version: CONTEXT_SCHEMA, context_id: contextId, goal_id: goal, agent_id: agent,
     obligation_id: obligationId, evidence_source: "compact_run_history", delivery: "host_projected",
@@ -1398,6 +1493,11 @@ export function projectReplanContext(
   context.stride_strategy = strideStrategy;
   if (followthrough) context.decision_followthrough = followthrough;
   if (todoMetaGoals.length) context.todo_meta_goals = todoMetaGoals;
+  if (backlogReview) context.backlog_hygiene = {
+    ...backlogReview,
+    truncated_finding_count: reviewTrigger?.truncated_finding_count ?? backlogReview.truncated_finding_count,
+  };
+  if (todoBacklogHygiene) context.todo_backlog_hygiene = todoBacklogHygiene;
   if (exploreBasis) context.explore_basis = metaGoalProjection?.workYardsticks
     ? {...exploreBasis, work_yardsticks: publicYardstickCues(metaGoalProjection.workYardsticks)} : exploreBasis;
   // Source-replayed supplemental pages qualify a proposal, not a new admission
@@ -1414,5 +1514,8 @@ export function projectReplanContext(
   if (obligation) context.delivery_receipt = {schema_version: "replan_context_delivery_receipt_v0",
       context_id: contextId, obligation_id: obligationId, status: "delivered",
       delivered_by: "quota_host_projection"};
+  if (context.todo_backlog_hygiene !== undefined) {
+    validateTodoBacklogHygieneReport(context.todo_backlog_hygiene);
+  }
   return context;
 }

@@ -13,7 +13,10 @@ from types import SimpleNamespace
 import pytest
 
 from benchmark.runtime.codex import Execution
-from benchmark.runtime.planning import validate_plan_readback
+from benchmark.runtime.planning import (
+    parse_planning_result_payload,
+    validate_plan_readback,
+)
 from benchmark.runtime.worker import run_once
 
 
@@ -569,6 +572,43 @@ def test_plan_readback_rejects_stale_input_unclaimed_work_and_false_blockers():
         with pytest.raises(ValueError, match="canonical overall requirements"):
             validate_plan_readback(result, packet, after)
         assert validate_plan_readback(result | {"status": "blocked", "todo_ids": ["todo_gate"]}, packet, after)["status"] == "blocked"
+
+
+def test_parse_planning_result_payload_recovers_unique_trailing_schema_json_only():
+    expected = {
+        "input_digest": "6fb43c2208809e818475524710ac06405c839dfc219a58a72d33fd073024ff92",
+        "status": "ready",
+        "todo_ids": [
+            "todo_7a821e87fb583ad74c1a3495",
+            "todo_abc01cc5ef1720829e620a32",
+        ],
+    }
+    raw_json = json.dumps(expected)
+    assert parse_planning_result_payload(raw_json) == expected
+    assert (
+        parse_planning_result_payload(
+            "The planning batch was accepted on the first run.\n\n```json\n"
+            f"{raw_json}\n```\n"
+        )
+        == expected
+    )
+    nested_ids = expected | {"todo_ids": ["todo_{brace}_1"]}
+    assert (
+        parse_planning_result_payload(
+            f"Authored {{1}} Todo batch.\n{json.dumps(nested_ids)}"
+        )
+        == nested_ids
+    )
+    for rejected in (
+        f"Preamble\n{raw_json}\nTrailing prose",
+        f"Preamble\n```json\n{raw_json}\n```\nTrailing prose",
+        'Preamble\n{"input_digest": "d", "todo_ids": ["t"], "extra": true}',
+        "[]",
+        "{",
+        "",
+    ):
+        with pytest.raises(ValueError):
+            parse_planning_result_payload(rejected)
 
 
 def test_planned_phase_preserves_waits_and_does_not_prewrite_a_todo(
