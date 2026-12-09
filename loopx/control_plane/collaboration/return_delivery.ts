@@ -471,11 +471,12 @@ function returnAuthorityBlocker(command: ReturnCommand): string | null {
   // arrive separately in facts.error and retain their retryable classification.
   if (command.facts.session === null || command.facts.turn === null) return "original_route_unavailable";
   const session = requireJsonObject(command.facts.session, "source session");
-  requireJsonObject(command.facts.turn, "source turn");
+  const turn = requireJsonObject(command.facts.turn, "source turn");
   const route = requireJsonObject(command.facts.route, "source route");
   const target = requireJsonObject(command.facts.entry, "request");
   const allowed = requireJsonObject(command.facts.grant, "return grant");
-  if (session.status === "closed" || session.channel_id !== route.channel_id) return "original_route_unavailable";
+  if (session.status === "closed" || session.channel_id !== route.channel_id
+      || (route.turn_id !== undefined && route.turn_id !== turn.turn_id)) return "original_route_unavailable";
   if (allowed.source_id !== target.source_id || !Array.isArray(allowed.targets)
       || !allowed.targets.some(raw => isDeepStrictEqual(raw, { goal_id: target.goal_id, agent_id: target.agent_id }))) {
     return "return_authorization_unavailable";

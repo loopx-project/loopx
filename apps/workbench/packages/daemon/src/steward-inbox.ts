@@ -1,9 +1,11 @@
 import { randomUUID } from 'node:crypto';
 import type { UserQuestion } from './adapters/types.js';
+import { mergeQuestionCompanions } from './adapters/questions.js';
 import { coreJson } from './adapters/loopx/core.js';
 import type { LoopxService } from './adapters/loopx/service.js';
 import { HttpError } from './errors.js';
 import type { Store } from './store.js';
+import type { StewardEscalationService } from './steward-escalation.js';
 import type { StewardDispatchService, StewardOwnerStep, StewardTaskRecord } from './steward-dispatch.js';
 import type { StewardReviewFinding, StewardSupervisionGrant, StewardSupervisionService } from './steward-supervision.js';
 import type { ThreadManager } from './threads.js';
@@ -258,6 +260,24 @@ export interface StewardFollowupRecord {
 
 export type StewardInlineCard =
   | {
+      kind: 'escalation_approval';
+      id: string;
+      proposalId: string;
+      goalId: string;
+      parentThreadId: string;
+      reason: 'cwd_outside_goal_workspace' | 'permission_escalation';
+      title: string;
+      goalWorkspace: string;
+      requestedCwd: string;
+      requestedPermissionMode: string | null;
+      impactSummary: string | null;
+      objective: string;
+      agent: string | null;
+      model: string | null;
+      expiresAt: string;
+      createdAt: string;
+    }
+  | {
       id: string;
       kind: 'plan_approval';
       planId: string;
@@ -486,6 +506,7 @@ export interface StewardInboxDeps {
   store: Store;
   manager: ThreadManager;
   dispatch: StewardDispatchService;
+  escalations?: StewardEscalationService;
   supervision?: StewardSupervisionService;
   loopx?: LoopxService;
   coreUrl?: URL | null;
@@ -988,6 +1009,18 @@ export class StewardInboxService {
     this.promoteDueFollowups(nowMs);
     const nowIso = new Date(nowMs).toISOString();
     const inlineCards: StewardInlineCard[] = [];
+    for (const proposal of this.deps.escalations?.list({
+      status: 'pending', goalId: scopedGoalId, parentThreadId: scopedParentThreadId,
+    }, nowIso) ?? []) {
+      inlineCards.push({
+        kind: 'escalation_approval', id: `escalation:${proposal.id}`, proposalId: proposal.id,
+        goalId: proposal.goalId, parentThreadId: proposal.parentThreadId, reason: proposal.reason,
+        title: proposal.title, goalWorkspace: proposal.goalWorkspace, requestedCwd: proposal.requestedCwd,
+        requestedPermissionMode: proposal.requestedPermissionMode, impactSummary: proposal.impactSummary,
+        objective: proposal.objective, agent: proposal.agent, model: proposal.model,
+        expiresAt: proposal.expiresAt, createdAt: proposal.createdAt,
+      });
+    }
 
     const coreResult = await this.fetchCoreActionCards(effectiveCoreUrl, timeoutMs, nowMs);
     const coreCards = scoped
@@ -1097,7 +1130,7 @@ export class StewardInboxService {
         inputKind: pending.request.kind ?? 'question',
         title: pending.request.title,
         ...(pending.request.plan ? { plan: pending.request.plan } : {}),
-        questions: pending.request.questions,
+        questions: mergeQuestionCompanions(pending.request.questions, true),
       });
     }
 

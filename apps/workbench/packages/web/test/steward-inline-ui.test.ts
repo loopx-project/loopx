@@ -18,12 +18,18 @@ const { StewardConversation } = await import('../src/components/StewardConversat
 const { StewardBoard } = await import('../src/components/StewardBoard.js');
 const { buildStewardBoardModel } = await import('../src/loopx/steward-board.js');
 const {
+  classifyEscalationDecisionError,
   DEFAULT_VISIBLE_REVIEWING_ITEMS,
+  EscalationApprovalCard,
+  formatEscalationExpiry,
+  formatEscalationPermissionMode,
   groupStewardMessages,
   partitionStewardSurfaceCards,
   StewardInlineCards,
   StewardStatusDock,
 } = await import('../src/components/StewardInlineCards.js');
+const { MainConversationDock, filterMainDockApprovalCards } = await import('../src/components/MainConversationDock.js');
+const { Api: ApiClient, ApiError } = await import('../src/api.js');
 const {
   cleanReviewingSummary,
   formatQuestionPreview,
@@ -180,11 +186,9 @@ test('StewardConversation renders inline cards, separated status dock pills, and
     const folds = renderer!.root.findAllByProps({ className: 'steward-bg-fold' });
     assert.equal(folds.length, 1);
 
-    // Steward chat renders at most 2 quiet board-entry pills (Needs you + In progress) and no 6-pill dock / floating tray.
-    const quietBar = renderer!.root.findByProps({ 'data-testid': 'steward-quiet-bar' });
-    assert.equal(quietBar.findAllByType('button').length, 2);
-    assert.equal(renderer!.root.findByProps({ 'data-steward-quiet-pill': 'needs_you' }).props['data-steward-quiet-count'], 4);
-    assert.equal(renderer!.root.findByProps({ 'data-steward-quiet-pill': 'in_progress' }).props['data-steward-quiet-count'], 2);
+    // Steward chat omits duplicate bottom status pills (topbar Matters entry owns StewardBoard) and keeps no 6-pill dock / floating tray.
+    assert.equal(renderer!.root.findAllByProps({ 'data-testid': 'steward-quiet-bar' }).length, 0);
+    assert.equal(renderer!.root.findAllByProps({ 'data-steward-quiet-pill': 'needs_you' }).length, 0);
     assert.equal(renderer!.root.findAllByProps({ 'data-dock-pill': 'reviewing' }).length, 0);
     assert.equal(renderer!.root.findAllByProps({ 'data-dock-pill': 'concerns' }).length, 0);
 
@@ -361,11 +365,11 @@ test('StewardConversation renders Slice 3 supervision cards (free_text_question,
       await tick();
     });
 
-    // Cross-thread Slice 3 supervision cards stay consolidated in the StewardBoard instead of duplicating in-stream.
+    // Cross-thread Slice 3 supervision cards stay consolidated in the StewardBoard instead of duplicating in-stream or adding bottom status bars.
     assert.equal(renderer!.root.findAllByProps({ 'data-card-kind': 'free_text_question' }).length, 0);
     assert.equal(renderer!.root.findAllByProps({ 'data-card-kind': 'supervision_alert' }).length, 0);
     assert.equal(renderer!.root.findAllByProps({ 'data-card-kind': 'review_escalated' }).length, 0);
-    assert.equal(renderer!.root.findByProps({ 'data-steward-quiet-pill': 'needs_you' }).props['data-steward-quiet-count'], 3);
+    assert.equal(renderer!.root.findAllByProps({ 'data-testid': 'steward-quiet-bar' }).length, 0);
 
     const boardModel = buildStewardBoardModel({ surface });
     let boardRenderer: ReactTestRenderer | undefined;
@@ -532,9 +536,9 @@ test('StewardConversation consolidates cross-Goal core_action_proposal cards int
       await tick();
     });
 
-    // Quiet status pill reflects total pending Core Action count (2) in needsYou.
-    const needsPill = renderer!.root.findByProps({ 'data-steward-quiet-pill': 'needs_you' });
-    assert.equal(needsPill.props['data-steward-quiet-count'], 2);
+    // Topbar Matters entry owns the authoritative count (2); no duplicate bottom quiet bar above composer.
+    assert.equal(renderer!.root.findAllByProps({ 'data-testid': 'steward-quiet-bar' }).length, 0);
+    assert.equal(buildStewardBoardModel({ surface }).topbarBadge?.count, 2);
 
     // ONLY the session-bound proposal renders in the chat stream;
     // the cross-Goal/historical proposal stays out of the chat stream.
@@ -1319,5 +1323,502 @@ test('StewardStatusDock caps 52 reviewing items to 8 by default, cleans self-rep
     assert.doesNotMatch(supBlockText, /retry, continue, review, rework/);
   } finally {
     await act(async () => renderer?.unmount());
+  }
+});
+
+test('EscalationApprovalCard renders cross-dir/permission metadata, full-path & objective disclosures, prevents double-click, and supports approve readback + reject + 409/network recovery', async () => {
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  const nowMs = Date.parse('2026-12-08T09:00:00Z');
+  const expiresAt = '2026-12-08T09:30:00Z';
+
+  // Pure helper checks
+  assert.equal(formatEscalationPermissionMode('full_access'), '完全访问权限');
+  assert.equal(formatEscalationPermissionMode('auto_edit'), '帮我批准');
+  assert.equal(formatEscalationPermissionMode('read_only'), '只读');
+  assert.deepEqual(formatEscalationExpiry(expiresAt, nowMs), { text: '30 分钟内有效', expired: false });
+  assert.deepEqual(formatEscalationExpiry('2026-12-08T08:55:00Z', nowMs), { text: '已过期', expired: true });
+  assert.equal(
+    classifyEscalationDecisionError(new ApiError('escalation_expired', {}, 409)).kind,
+    'expired',
+  );
+  assert.equal(
+    classifyEscalationDecisionError(new ApiError('escalation_already_decided', {}, 409)).kind,
+    'already_decided',
+  );
+
+  // Api.stewardDecideEscalation HTTP contract check
+  const originalFetch = globalThis.fetch;
+  const fetchCalls: Array<{ url: string; method: string; body: unknown }> = [];
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    fetchCalls.push({
+      url: String(input),
+      method: init?.method ?? 'GET',
+      body: init?.body ? JSON.parse(String(init.body)) : undefined,
+    });
+    return json({
+      ok: true,
+      proposal: {
+        id: 'esc/1',
+        goalId: 'g-ops',
+        parentThreadId: 'th-main',
+        reason: 'cwd_outside_goal_workspace',
+        title: '重启网关并验证健康检查',
+        goalWorkspace: '/workspaces/goal-alpha',
+        requestedCwd: '/workspaces/demo-deploy',
+        requestedPermissionMode: 'full_access',
+        impactSummary: '将重启 :18980 并暂断活跃会话',
+        objective: '在 /workspaces/demo-deploy 执行 deploy-check.sh 并核对 /health 返回 200',
+        agent: 'codex',
+        model: 'gpt-5',
+        status: 'consumed',
+        expiresAt,
+        createdAt: '2026-12-08T09:00:00Z',
+      },
+      threadId: 'th-dispatched-1',
+    });
+  }) as typeof fetch;
+  try {
+    const client = new ApiClient('http://localhost:8080', 'tok');
+    const res = await client.stewardDecideEscalation('esc/1', 'approve', 'once');
+    assert.equal(res.ok, true);
+    assert.equal(res.threadId, 'th-dispatched-1');
+    assert.equal(fetchCalls.length, 1);
+    assert.equal(fetchCalls[0]!.method, 'POST');
+    assert.match(fetchCalls[0]!.url, /\/api\/steward\/escalations\/esc%2F1\/decide$/);
+    assert.deepEqual(fetchCalls[0]!.body, { decision: 'approve', note: 'once' });
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+
+  const baseCard = {
+    kind: 'escalation_approval' as const,
+    id: 'esc:esc-1',
+    proposalId: 'esc-1',
+    goalId: 'g-ops',
+    parentThreadId: 'th-main',
+    reason: 'cwd_outside_goal_workspace' as const,
+    title: '跨目录重启本地运维服务并复核健康检查',
+    goalWorkspace: '/workspaces/goal-alpha',
+    requestedCwd: '/workspaces/demo-deploy/ops/service',
+    requestedPermissionMode: 'full_access',
+    impactSummary: '将重启 :18980 并暂断活跃会话',
+    objective: '1. 切换到 /workspaces/demo-deploy/ops/service\n2. 重启 :18980 并校验 /health 返回 200',
+    agent: 'codex',
+    model: 'gpt-5',
+    expiresAt,
+    createdAt: '2026-12-08T09:00:00Z',
+  };
+
+  // 1. Render, full path disclosure, collapsible objective, double-click guard, approve readback + open thread.
+  let resolveDecision!: (val: unknown) => void;
+  const decisionCalls: Array<{ proposalId: string; decision: string }> = [];
+  const openedThreads: string[] = [];
+  let changedCount = 0;
+
+  const approveApi = {
+    stewardDecideEscalation(proposalId: string, decision: 'approve' | 'reject') {
+      decisionCalls.push({ proposalId, decision });
+      return new Promise((resolve) => {
+        resolveDecision = resolve;
+      });
+    },
+  } as unknown as Api;
+
+  let renderer: ReactTestRenderer | undefined;
+  try {
+    await act(async () => {
+      renderer = create(
+        createElement(EscalationApprovalCard, {
+          card: baseCard,
+          api: approveApi,
+          nowMs,
+          onChanged: () => {
+            changedCount += 1;
+          },
+          onOpenThread: (tid) => openedThreads.push(tid),
+        }),
+      );
+    });
+
+    const cardNode = renderer!.root.findByProps({ 'data-card-kind': 'escalation_approval' });
+    const defaultText = textOf(cardNode);
+    assert.match(defaultText, /单次跨目录授权/);
+    assert.match(defaultText, /30 分钟内有效/);
+    assert.match(defaultText, /ops\/service/);
+    assert.match(defaultText, /workspaces\/goal-alpha/);
+    assert.match(defaultText, /完全访问权限/);
+    assert.doesNotMatch(defaultText, /\bfull_access\b/, 'never expose raw permission enum');
+    assert.match(defaultText, /将重启 :18980 并暂断活跃会话/);
+    assert.equal(cardNode.findAllByProps({ 'data-escalation-full-path': 'true' }).length, 0, 'full path collapsed by default');
+    assert.equal(cardNode.findAllByProps({ 'data-escalation-objective-body': 'true' }).length, 0, 'objective collapsed by default');
+
+    // Expand full path verification block
+    await act(async () => {
+      cardNode.findByProps({ 'data-escalation-path-toggle': 'true' }).props.onClick();
+    });
+    const fullPathBlock = cardNode.findByProps({ 'data-escalation-full-path': 'true' });
+    assert.match(textOf(fullPathBlock), /\/workspaces\/demo-deploy\/ops\/service/);
+    assert.match(textOf(fullPathBlock), /\/workspaces\/goal-alpha/);
+
+    // Expand full objective <details>
+    await act(async () => {
+      cardNode.findByProps({ 'data-escalation-objective-toggle': 'true' }).props.onClick({ preventDefault() {} });
+    });
+    const objectiveBody = cardNode.findByProps({ 'data-escalation-objective-body': 'true' });
+    assert.match(textOf(objectiveBody), /codex · gpt-5/);
+    assert.match(textOf(objectiveBody), /校验 \/health 返回 200/);
+
+    // Double-click approve while in-flight -> single API call & disabled buttons
+    const approveBtn = cardNode.findByProps({ 'data-escalation-action': 'approve' });
+    await act(async () => {
+      approveBtn.props.onClick();
+      approveBtn.props.onClick();
+    });
+    assert.equal(decisionCalls.length, 1);
+    assert.equal(cardNode.findByProps({ 'data-escalation-action': 'approve' }).props.disabled, true);
+    assert.equal(cardNode.findByProps({ 'data-escalation-action': 'reject' }).props.disabled, true);
+    assert.match(textOf(cardNode.findByProps({ 'data-escalation-action': 'approve' })), /审批执行中/);
+
+    // Resolve approve -> readback bar + jump to dispatched session
+    await act(async () => {
+      resolveDecision({
+        ok: true,
+        proposal: { ...baseCard, id: baseCard.proposalId, status: 'consumed' },
+        task: { id: 'task-esc-1', threadId: 'th-dispatched-99' },
+        threadId: 'th-dispatched-99',
+      });
+      await tick();
+    });
+    assert.equal(changedCount, 1);
+    const receipt = cardNode.findByProps({ 'data-escalation-receipt': 'approved' });
+    assert.match(textOf(receipt), /已批准本次并派发执行/);
+    const jumpBtn = cardNode.findByProps({ 'data-escalation-open-thread': 'th-dispatched-99' });
+    assert.match(textOf(jumpBtn), /查看派发会话/);
+    await act(async () => {
+      jumpBtn.props.onClick();
+    });
+    assert.deepEqual(openedThreads, ['th-dispatched-99']);
+  } finally {
+    await act(async () => renderer?.unmount());
+  }
+
+  // 2. Reject flow + permission_escalation reason
+  let rejectedChanged = 0;
+  const rejectCalls: Array<{ proposalId: string; decision: string }> = [];
+  const rejectApi = {
+    async stewardDecideEscalation(proposalId: string, decision: 'approve' | 'reject') {
+      rejectCalls.push({ proposalId, decision });
+      return { ok: true, proposal: { ...baseCard, id: proposalId, status: 'rejected' } };
+    },
+  } as unknown as Api;
+  try {
+    await act(async () => {
+      renderer = create(
+        createElement(EscalationApprovalCard, {
+          card: {
+            ...baseCard,
+            id: 'esc:esc-perm',
+            proposalId: 'esc-perm',
+            reason: 'permission_escalation',
+            goalWorkspace: '/workspaces/demo-deploy',
+            requestedCwd: '/workspaces/demo-deploy',
+          },
+          api: rejectApi,
+          nowMs,
+          onChanged: () => {
+            rejectedChanged += 1;
+          },
+        }),
+      );
+    });
+    const permCard = renderer!.root.findByProps({ 'data-card-kind': 'escalation_approval' });
+    assert.match(textOf(permCard), /单次提权审批/);
+    assert.equal(permCard.findAllByProps({ 'data-escalation-source-short': 'true' }).length, 0, 'omits duplicate source workspace when identical to target cwd');
+    await act(async () => {
+      permCard.findByProps({ 'data-escalation-action': 'reject' }).props.onClick();
+      await tick();
+    });
+    assert.deepEqual(rejectCalls, [{ proposalId: 'esc-perm', decision: 'reject' }]);
+    assert.equal(rejectedChanged, 1);
+    assert.match(textOf(permCard.findByProps({ 'data-escalation-receipt': 'rejected' })), /已拒绝/);
+  } finally {
+    await act(async () => renderer?.unmount());
+  }
+
+  // 3. 409 escalation_expired & 409 escalation_already_decided & network recovery
+  for (const scenario of [
+    {
+      name: 'expired',
+      err: new ApiError('escalation_expired', { error: 'escalation_expired' }, 409),
+      expectedKind: 'expired',
+      pattern: /已过期/,
+      expectDisabled: true,
+    },
+    {
+      name: 'already_decided',
+      err: new ApiError('escalation_already_decided', { error: 'escalation_already_decided' }, 409),
+      expectedKind: 'already_decided',
+      pattern: /已被处理/,
+      expectDisabled: true,
+    },
+    {
+      name: 'dispatch_failed',
+      err: new ApiError('escalation_dispatch_failed', { error: 'escalation_dispatch_failed', errorMessage: 'synthetic_dispatch_failure' }, 500),
+      expectedKind: 'dispatch_failed',
+      pattern: /派发执行失败.*synthetic_dispatch_failure/,
+      expectDisabled: true,
+    },
+    {
+      name: 'network',
+      err: new Error('Failed to fetch'),
+      expectedKind: 'network',
+      pattern: /提交失败.*Failed to fetch/,
+      expectDisabled: false,
+    },
+  ]) {
+    let refreshed = 0;
+    const failApi = {
+      async stewardDecideEscalation() {
+        throw scenario.err;
+      },
+    } as unknown as Api;
+    try {
+      await act(async () => {
+        renderer = create(
+          createElement(EscalationApprovalCard, {
+            card: { ...baseCard, proposalId: `esc-${scenario.name}` },
+            api: failApi,
+            nowMs,
+            onChanged: () => {
+              refreshed += 1;
+            },
+          }),
+        );
+      });
+      await act(async () => {
+        renderer!.root.findByProps({ 'data-escalation-action': 'approve' }).props.onClick();
+        await tick();
+      });
+      const errBox = renderer!.root.findByProps({ 'data-escalation-error': scenario.expectedKind });
+      assert.match(textOf(errBox), scenario.pattern);
+      assert.equal(
+        renderer!.root.findByProps({ 'data-escalation-action': 'approve' }).props.disabled,
+        scenario.expectDisabled,
+      );
+      await act(async () => {
+        renderer!.root.findByProps({ 'data-escalation-refresh': 'true' }).props.onClick();
+      });
+      assert.equal(refreshed, 1, `${scenario.name}: refresh button triggers surface reload`);
+    } finally {
+      await act(async () => renderer?.unmount());
+    }
+  }
+});
+
+test('escalation_approval works in both StewardConversation and MainConversationDock with retained approved readback after refresh', async () => {
+  const originalFetch = globalThis.fetch;
+  const oldLocation = Object.getOwnPropertyDescriptor(globalThis, 'location');
+  Object.defineProperty(globalThis, 'location', { configurable: true, value: { origin: 'http://localhost' } });
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+
+  const escCard = {
+    kind: 'escalation_approval' as const,
+    id: 'esc:esc-dual',
+    proposalId: 'esc-dual',
+    goalId: 'g-ops',
+    parentThreadId: 'th-goal-main',
+    reason: 'cwd_outside_goal_workspace' as const,
+    title: '临时跨目录执行健康巡检',
+    goalWorkspace: '/workspaces/goal-alpha',
+    requestedCwd: '/workspaces/demo-deploy',
+    requestedPermissionMode: 'auto_edit',
+    impactSummary: '仅临时重启本地预览进程',
+    objective: '检查 /workspaces/demo-deploy 的健康状态',
+    agent: 'codex',
+    model: null,
+    expiresAt: new Date(Date.now() + 25 * 60_000).toISOString(),
+    createdAt: new Date().toISOString(),
+  };
+
+  // filterMainDockApprovalCards includes escalation_approval
+  const surfaceWithEsc: StewardSurfaceSnapshot = {
+    generatedAt: new Date().toISOString(),
+    counts: { needsYou: 1, inProgress: 0, stewardReviewing: 0, openConcerns: 0, dueFollowups: 0 },
+    inlineCards: [escCard],
+    inProgress: [],
+    stewardReviewing: [],
+    concerns: [],
+    followups: [],
+  };
+  assert.deepEqual(
+    filterMainDockApprovalCards(surfaceWithEsc, 'th-goal-main').map((c) => c.id),
+    ['esc:esc-dual'],
+  );
+
+  // partitionStewardSurfaceCards keeps escalation_approval in both streamCards and dockCards
+  const partitioned = partitionStewardSurfaceCards([escCard], 'steward-session');
+  assert.equal(partitioned.streamCards.length, 1);
+  assert.equal(partitioned.dockCards.length, 1);
+
+  // StewardConversation retains approved readback bar even after refreshSurface drops consumed card
+  let pendingCards: StewardSurfaceSnapshot['inlineCards'] = [escCard];
+  const peeked: string[] = [];
+  globalThis.fetch = async (input) => {
+    const path = new URL(String(input), 'http://localhost').pathname;
+    if (path.endsWith('/sessions')) return json({ session_id: 'steward-session' });
+    if (path.endsWith('/sessions/steward-session')) return json({ messages: [] });
+    throw new Error(`unexpected fetch: ${path}`);
+  };
+
+  const fakeApi = {
+    async stewardSurface() {
+      return {
+        ...surfaceWithEsc,
+        counts: { ...surfaceWithEsc.counts, needsYou: pendingCards.length },
+        inlineCards: pendingCards,
+      };
+    },
+    async stewardDecideEscalation(proposalId: string, decision: 'approve' | 'reject') {
+      pendingCards = [];
+      return {
+        ok: true as const,
+        proposal: { ...escCard, id: proposalId, status: decision === 'approve' ? ('consumed' as const) : ('rejected' as const) },
+        threadId: decision === 'approve' ? 'th-dispatched-stream' : null,
+      };
+    },
+  } as unknown as Api;
+
+  let convRenderer: ReactTestRenderer | undefined;
+  let dockRenderer: ReactTestRenderer | undefined;
+  try {
+    await act(async () => {
+      convRenderer = create(
+        createElement(StewardConversation, {
+          token: 'tok',
+          failure: null,
+          api: fakeApi,
+          onOpenThread: (tid) => peeked.push(tid),
+        }),
+        { createNodeMock: () => ({ scrollIntoView() {} }) },
+      );
+      await tick();
+      await tick();
+    });
+    const streamCard = convRenderer!.root.findByProps({ 'data-card-kind': 'escalation_approval' });
+    await act(async () => {
+      streamCard.findByProps({ 'data-escalation-action': 'approve' }).props.onClick();
+      await tick();
+      await tick();
+    });
+    // Pending card vanished after surface reload, but approved receipt + jump CTA remain visible in place!
+    assert.equal(convRenderer!.root.findAllByProps({ 'data-card-kind': 'escalation_approval' }).length, 0);
+    const retained = convRenderer!.root.findByProps({ 'data-testid': 'escalation-approved-receipt' });
+    assert.match(textOf(retained), /已批准本次并派发执行/);
+    await act(async () => {
+      retained.findByProps({ 'data-escalation-open-thread': 'th-dispatched-stream' }).props.onClick();
+    });
+    assert.deepEqual(peeked, ['th-dispatched-stream']);
+
+    // MainConversationDock renders single escalation_approval directly & approves in-place
+    const dockOpened: string[] = [];
+    const goalThread = {
+      id: 'th-goal-main',
+      title: '运维 Goal',
+      agent: 'codex',
+      cwd: '/workspaces/goal-alpha',
+      cwdReal: '/workspaces/goal-alpha',
+      status: 'idle',
+      queued: [],
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    } as unknown as import('../src/api.js').Thread;
+    let dockCards: StewardSurfaceSnapshot['inlineCards'] = [escCard];
+    const makeDockState = () => ({
+      scopeKey: 'th-goal-main:g-ops',
+      surface: { ...surfaceWithEsc, inlineCards: dockCards },
+      tasks: [],
+      supervisionStatus: null,
+      globalSupervisionEnabled: true,
+      approvalCards: dockCards,
+      approvalThreadIds: new Set<string>(),
+      classifiedTasks: [],
+      activeGrantsByTaskId: new Map(),
+      hasAnyLoopGrant: false,
+      standingIntent: null,
+      eligibleTaskCount: 0,
+      loopRecentEvents: [],
+      supervisionUi: { panelOpen: false, busy: false, error: null, receipt: null, autoGrantedCount: 0 },
+      setSupervisionPanelOpen: () => undefined,
+      runSupervision: async () => null,
+      reloadNow: () => undefined,
+    });
+    await act(async () => {
+      dockRenderer = create(
+        createElement(MainConversationDock, {
+          api: {
+            async stewardDecideEscalation(proposalId: string) {
+              dockCards = [];
+              return {
+                ok: true as const,
+                proposal: { ...escCard, id: proposalId, status: 'consumed' as const },
+                threadId: 'th-dispatched-goal',
+              };
+            },
+          } as unknown as Api,
+          token: 'tok',
+          thread: goalThread,
+          goalId: 'g-ops',
+          agents: [],
+          threads: [goalThread],
+          goal: undefined,
+          attention: undefined,
+          refreshTick: 0,
+          sharedState: makeDockState(),
+          inlineDecision: true,
+          onOpenThread: (tid) => dockOpened.push(tid),
+          onChanged: () => undefined,
+        }),
+      );
+      await tick();
+    });
+    const dockCard = dockRenderer!.root.findByProps({ 'data-card-kind': 'escalation_approval' });
+    await act(async () => {
+      dockCard.findByProps({ 'data-escalation-action': 'approve' }).props.onClick();
+      await tick();
+    });
+    // Simulate parent re-render after reloadNow clears dockCards
+    await act(async () => {
+      dockRenderer!.update(
+        createElement(MainConversationDock, {
+          api: fakeApi,
+          token: 'tok',
+          thread: goalThread,
+          goalId: 'g-ops',
+          agents: [],
+          threads: [goalThread],
+          goal: undefined,
+          attention: undefined,
+          refreshTick: 1,
+          sharedState: makeDockState(),
+          inlineDecision: true,
+          onOpenThread: (tid) => dockOpened.push(tid),
+          onChanged: () => undefined,
+        }),
+      );
+      await tick();
+    });
+    const dockReceipt = dockRenderer!.root.findByProps({ 'data-testid': 'escalation-approved-receipt' });
+    assert.match(textOf(dockReceipt), /已批准本次并派发执行/);
+    await act(async () => {
+      dockReceipt.findByProps({ 'data-escalation-open-thread': 'th-dispatched-goal' }).props.onClick();
+    });
+    assert.deepEqual(dockOpened, ['th-dispatched-goal']);
+  } finally {
+    await act(async () => {
+      convRenderer?.unmount();
+      dockRenderer?.unmount();
+    });
+    globalThis.fetch = originalFetch;
+    if (oldLocation) Object.defineProperty(globalThis, 'location', oldLocation);
   }
 });

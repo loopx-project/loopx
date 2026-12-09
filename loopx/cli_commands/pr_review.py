@@ -438,6 +438,7 @@ def handle_pr_review_command(
                         pull_request = fetch_github_pull_request(
                             repo=repository,
                             number=number,
+                            load_base_profile=True,
                             **ci_options,
                         )
                     else:
@@ -450,6 +451,8 @@ def handle_pr_review_command(
                                 candidate_pr = fetch_github_pull_request(
                                     repo=candidate_repo,
                                     number=number,
+                                    load_base_profile=True,
+                                    expected_head_oid=expected_head,
                                     **ci_options,
                                 )
                             except GitHubPullRequestNotFoundError:
@@ -497,6 +500,7 @@ def handle_pr_review_command(
                     pull_request = fetch_github_pull_request(
                         repo=repository,
                         number=number,
+                        load_base_profile=True,
                         **ci_options,
                     )
                 review_threads = fetch_github_review_thread_summary(
@@ -636,7 +640,11 @@ def handle_pr_review_command(
             if goal_id and review_agent_id and reviewer_login:
                 execution = current_codex_execution_identity()
                 reviewer_model_family = current_review_model_family(execution)
-            scan_options = ci_options | ({"model_review_coverage": True} if reviewer_model_family else {})
+            scan_options = (
+                ci_options
+                | ({"model_review_coverage": True} if reviewer_model_family else {})
+                | {"load_base_profiles": True}
+            )
             if args.autonomous_observation and not reviewer_login:
                 raise RuntimeError(
                     "authenticated GitHub reviewer identity is required for "

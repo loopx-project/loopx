@@ -1144,6 +1144,30 @@ export function createHttpServer(deps: HttpDeps): Server {
       }));
     }
 
+    if (method === 'GET' && path === '/api/steward/escalations') {
+      if (!deps.stewardLedger) throw new HttpError(404, 'steward escalations unavailable');
+      return sendJson(res, 200, { proposals: deps.stewardLedger.escalations.list({
+        status: url.searchParams.get('status'),
+        goalId: url.searchParams.get('goalId'),
+        parentThreadId: url.searchParams.get('parentThreadId'),
+      }) });
+    }
+
+    const escalationDecisionMatch = /^\/api\/steward\/escalations\/([^/]+)\/decide$/.exec(path);
+    if (method === 'POST' && escalationDecisionMatch) {
+      // Trusted local transport is not owner approval; require a valid owner login on this route.
+      if (!tokenMatches(bearer, token) && !deps.linkTokens?.check(bearer)?.ok) throw new HttpError(401, 'unauthorized');
+      if (!deps.stewardLedger) throw new HttpError(404, 'steward escalations unavailable');
+      const body = await readJson(req);
+      if (body.decision !== 'approve' && body.decision !== 'reject') {
+        throw new HttpError(400, 'invalid_escalation_decision');
+      }
+      if (body.note !== undefined && typeof body.note !== 'string') throw new HttpError(400, 'invalid_escalation_note');
+      return sendJson(res, 200, await deps.stewardLedger.escalations.decide(
+        decodeURIComponent(escalationDecisionMatch[1]!), body.decision, body.note,
+      ));
+    }
+
     if (method === 'GET' && path === '/api/steward/tasks') {
       if (!deps.stewardLedger) throw new HttpError(404, 'steward tasks unavailable');
       const limit = url.searchParams.has('limit') ? Number(url.searchParams.get('limit')) : undefined;
@@ -2285,6 +2309,11 @@ export function createHttpServer(deps: HttpDeps): Server {
   const server = createServer((req, res) => {
     handle(req, res).catch((err) => sendError(res, err));
   });
+  // Keep relay node HTTP connections warm across typical Workbench poll intervals.
+  if (hosts && !trusted) {
+    server.keepAliveTimeout = 60_000;
+    server.headersTimeout = Math.max(server.headersTimeout, 65_000);
+  }
   // Two kinds of upgrade: machines connecting out to this hub, and the desktop's VNC stream, here
   // or on another machine through the hub.
   if (desktop || (hosts && !trusted)) {

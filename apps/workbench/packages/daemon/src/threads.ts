@@ -2673,6 +2673,10 @@ export class ThreadManager {
             if (option) human.push(option.label);
             else { hasFreeText = true; human.push(value); }
           }
+          if (question.customFieldId && answer.answers[question.customFieldId]?.length) {
+            hasFreeText = true;
+            human.push(...answer.answers[question.customFieldId]);
+          }
           if (human.length) userInputs.push(`${question.question}\n${human.filter(Boolean).join('\n')}`);
         }
       }

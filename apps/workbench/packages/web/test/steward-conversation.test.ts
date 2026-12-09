@@ -565,10 +565,8 @@ test('a delayed session open from the prior token never sends into the new owner
   }
 });
 
-test('pending waiting Goals surface in at most 2 quiet pills above the steward composer and open the StewardBoard on click', async () => {
+test('StewardConversation omits duplicate bottom quiet status bar so topbar Matters entry stays single-source', async () => {
   let renderer: ReactTestRenderer | undefined;
-  const openedLanes: Array<string | undefined> = [];
-  let overviewClicks = 0;
   const waitingGoals = Array.from({ length: 6 }, (_, i) => ({
     goalId: `g-${i + 1}`,
     title: `Waiting Goal ${i + 1}`,
@@ -582,33 +580,138 @@ test('pending waiting Goals surface in at most 2 quiet pills above the steward c
         failure: null,
         deferSessionOpen: true,
         waitingGoals,
-        onOpenBoard: (lane?: string) => { openedLanes.push(lane); },
-        onOpenGoalsOverview: () => { overviewClicks++; },
       }), { createNodeMock: () => ({ scrollIntoView() {} }) });
     });
-    const pill = renderer!.root.findByProps({ 'data-steward-quiet-pill': 'needs_you' });
-    assert.equal(pill.props['data-steward-quiet-count'], 6);
-    assert.equal(pill.props['aria-expanded'], false);
+    assert.equal(renderer!.root.findAllByProps({ 'data-testid': 'steward-quiet-bar' }).length, 0, 'no duplicate quiet status bar above composer');
+    assert.equal(renderer!.root.findAllByProps({ 'data-steward-quiet-pill': 'needs_you' }).length, 0);
     assert.equal(renderer!.root.findAllByProps({ 'data-dock-tray': 'needs_you' }).length, 0, 'no floating half-screen tray in chat');
-
-    await act(async () => pill.props.onClick());
-    assert.deepEqual(openedLanes, ['needs_you']);
-    assert.equal(overviewClicks, 0);
-
-    // Falls back to onOpenGoalsOverview when onOpenBoard is omitted.
-    await act(async () => {
-      renderer!.update(createElement(StewardConversation, {
-        token: 'orb-token',
-        failure: null,
-        deferSessionOpen: true,
-        waitingGoals,
-        onOpenGoalsOverview: () => { overviewClicks++; },
-      }));
-    });
-    await act(async () => renderer!.root.findByProps({ 'data-steward-quiet-pill': 'needs_you' }).props.onClick());
-    assert.equal(overviewClicks, 1);
   } finally {
     await act(async () => renderer?.unmount());
+  }
+});
+
+test('narrow steward composer auto-collapses to single-line pill, expands on focus/draft/note/@ trigger, and collapses back when empty', async () => {
+  const oldWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  const oldDocument = Object.getOwnPropertyDescriptor(globalThis, 'document');
+  let narrowMatches = true;
+  const mqListeners = new Set<() => void>();
+  const docListeners = new Map<string, Set<(e: unknown) => void>>();
+  Object.defineProperty(globalThis, 'window', {
+    configurable: true,
+    value: {
+      matchMedia(query: string) {
+        const isNarrowQuery = query === '(max-width: 640px)';
+        return {
+          get matches() { return isNarrowQuery ? narrowMatches : false; },
+          addEventListener(_: string, fn: () => void) { if (isNarrowQuery) mqListeners.add(fn); },
+          removeEventListener(_: string, fn: () => void) { if (isNarrowQuery) mqListeners.delete(fn); },
+        };
+      },
+      addEventListener() {},
+      removeEventListener() {},
+    },
+  });
+  Object.defineProperty(globalThis, 'document', {
+    configurable: true,
+    value: {
+      visibilityState: 'visible',
+      activeElement: null,
+      addEventListener(name: string, fn: (e: unknown) => void) {
+        (docListeners.get(name) ?? docListeners.set(name, new Set()).get(name)!).add(fn);
+      },
+      removeEventListener(name: string, fn: (e: unknown) => void) {
+        docListeners.get(name)?.delete(fn);
+      },
+    },
+  });
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+
+  const fakeApi = {
+    async stewardFindSessions() {
+      return {
+        query: '',
+        revision: 'r1',
+        indexStatus: 'ready',
+        sourceHealth: {
+          coreGoals: { status: 'ok' },
+          workbenchThreads: { status: 'ok' },
+          localSessions: { status: 'ok' },
+        },
+        hits: [],
+      };
+    },
+  } as unknown as import('../src/api.js').Api;
+
+  let renderer: ReactTestRenderer | undefined;
+  const findBox = () => renderer!.root.findAll(n => n.type === 'div' && typeof n.props.className === 'string' && n.props.className.split(' ').includes('composer-box'))[0]!;
+  const findMentionBtn = () => renderer!.root.findAll(n => n.type === 'button' && typeof n.props.className === 'string' && n.props.className.includes('steward-mention-btn'))[0]!;
+  const isCollapsed = () => findBox().props.className.split(' ').includes('collapsed');
+
+  try {
+    await act(async () => {
+      renderer = create(createElement(StewardConversation, {
+        token: 'narrow-tok',
+        failure: null,
+        deferSessionOpen: true,
+        api: fakeApi,
+      }), { createNodeMock: () => ({ scrollIntoView() {}, focus() {}, blur() {}, querySelector: () => null, style: { setProperty() {}, getPropertyValue: () => '0' }, getBoundingClientRect: () => ({ top: 0, bottom: 0 }) }) });
+      await tick();
+    });
+
+    // 1. Default unfocused empty narrow state -> collapsed single-line pill, icon-only @ button, zero duplicate quiet bar.
+    assert.equal(isCollapsed(), true, 'empty unfocused narrow steward composer starts collapsed');
+    assert.ok(findMentionBtn().props.className.includes('icon-only'), '@ button is compact icon-only while collapsed');
+    assert.equal(renderer!.root.findAllByProps({ className: 'steward-mention-label' }).length, 0, '@ button hides text label while collapsed');
+    assert.equal(renderer!.root.findAllByProps({ 'data-testid': 'steward-quiet-bar' }).length, 0);
+
+    // 2. Focus expands into full multi-line composer with @ label; blur while empty collapses back.
+    await act(async () => { findBox().props.onFocus(); });
+    assert.equal(isCollapsed(), false, 'focusing composer expands it');
+    assert.equal(renderer!.root.findAllByProps({ className: 'steward-mention-label' }).length, 1, 'expanded composer shows @ label');
+    await act(async () => { findBox().props.onBlur({ relatedTarget: null }); });
+    assert.equal(isCollapsed(), true, 'blurring empty composer collapses it back');
+
+    // 3. Clicking @ button from collapsed state expands composer and opens @ popover; toggling off + blur collapses back.
+    await act(async () => { findMentionBtn().props.onClick(); await tick(); });
+    assert.equal(isCollapsed(), false, 'clicking @ trigger expands composer');
+    assert.equal(renderer!.root.findAllByProps({ className: 'pop-panel steward-mention-popover' }).length, 1);
+    await act(async () => { findMentionBtn().props.onClick(); });
+    await act(async () => { findBox().props.onBlur({ relatedTarget: null }); });
+    assert.equal(isCollapsed(), true, 'closing @ menu and blurring empty composer collapses back');
+
+    // 4. Draft text keeps composer expanded even when blurred; clearing draft + blur collapses back.
+    await act(async () => { renderer!.root.findByType('textarea').props.onChange({ target: { value: '保留草稿' } }); });
+    await act(async () => { findBox().props.onBlur({ relatedTarget: null }); });
+    assert.equal(isCollapsed(), false, 'non-empty draft prevents collapse on blur');
+    await act(async () => { renderer!.root.findByType('textarea').props.onChange({ target: { value: '' } }); });
+    await act(async () => { findBox().props.onBlur({ relatedTarget: null }); });
+    assert.equal(isCollapsed(), true, 'clearing draft and blurring collapses back');
+
+    // 5. Attached quote note keeps composer expanded even when blurred; removing note collapses back.
+    await act(async () => {
+      renderer!.update(createElement(StewardConversation, {
+        token: 'narrow-tok',
+        failure: null,
+        deferSessionOpen: true,
+        api: fakeApi,
+        note: { id: 'n-1', quote: '引用一段原文', comment: '', nonce: 1 },
+      }));
+      await tick();
+    });
+    await act(async () => { findBox().props.onBlur({ relatedTarget: null }); });
+    assert.equal(isCollapsed(), false, 'attached note keeps narrow composer expanded');
+    await act(async () => { renderer!.root.findByProps({ className: 'quote-remove' }).props.onClick(); });
+    await act(async () => { findBox().props.onBlur({ relatedTarget: null }); });
+    assert.equal(isCollapsed(), true, 'removing last note allows collapse on blur');
+
+    // 6. Desktop width (narrow = false) never collapses even when empty and unfocused.
+    narrowMatches = false;
+    await act(async () => { for (const fn of mqListeners) fn(); });
+    assert.equal(isCollapsed(), false, 'desktop composer never collapses');
+  } finally {
+    await act(async () => renderer?.unmount());
+    if (oldWindow) Object.defineProperty(globalThis, 'window', oldWindow); else Reflect.deleteProperty(globalThis, 'window');
+    if (oldDocument) Object.defineProperty(globalThis, 'document', oldDocument); else Reflect.deleteProperty(globalThis, 'document');
   }
 });
 
@@ -708,5 +811,485 @@ test('deferring session open while a session open is pending clears the loading 
     await act(async () => renderer?.unmount());
     globalThis.fetch = saved;
     if (oldLocation) Object.defineProperty(globalThis, 'location', oldLocation); else Reflect.deleteProperty(globalThis, 'location');
+  }
+});
+
+test('live steward turn merges 16 noisy status events and work steps into one compact progress bar without status spam', async () => {
+  const saved = globalThis.fetch;
+  const oldLocation = Object.getOwnPropertyDescriptor(globalThis, 'location');
+  Object.defineProperty(globalThis, 'location', { configurable: true, value: { origin: 'http://localhost' } });
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  let renderer: ReactTestRenderer | undefined;
+  let streamController!: ReadableStreamDefaultController<Uint8Array>;
+  const emit = (kind: string, payload = {}) =>
+    streamController.enqueue(new TextEncoder().encode(`event: ${kind}\ndata: ${JSON.stringify(payload)}\n\n`));
+
+  globalThis.fetch = async (input) => {
+    const path = new URL(String(input), 'http://localhost').pathname;
+    if (path.endsWith('/sessions')) return json({ session_id: 'live-s5' });
+    if (path.endsWith('/sessions/live-s5')) return json({ messages: [{ message_id: 'a1', role: 'agent', text: 'Final stored reply', turn_id: 't-s5' }] });
+    if (path.endsWith('/turns')) return json({ turn_id: 't-s5', events_url: '/api/chat/sessions/live-s5/turns/t-s5/events' });
+    if (path.endsWith('/events')) {
+      return new Response(new ReadableStream({ start(controller) { streamController = controller; } }));
+    }
+    throw new Error(`unexpected request: ${path}`);
+  };
+
+  try {
+    await act(async () => {
+      renderer = create(createElement(StewardConversation, { token: 's5-token', failure: null }), { createNodeMock: () => ({ scrollIntoView() {} }) });
+      await tick();
+    });
+    await act(async () => { renderer!.root.findByType('textarea').props.onChange({ target: { value: '检查管家进度' } }); });
+    await act(async () => { renderer!.root.findByType('form').props.onSubmit({ preventDefault() {} }); await tick(); });
+
+    const spam16 = [
+      'Agent 已开始处理', 'Agent 已收到消息', 'Agent 返回了处理状态', '正在读取授权范围内的 Goal 状态',
+      'Agent 返回了处理状态', 'Agent 正在思考', 'Agent 返回了处理状态', 'Agent 正在执行命令',
+      'Agent 返回了处理状态', 'Agent 正在思考', 'Agent 返回了处理状态', 'Agent 正在调用工具',
+      'Agent 返回了处理状态', 'Agent 正在执行命令', 'Agent 返回了处理状态', 'Agent 正在执行命令',
+    ];
+    await act(async () => {
+      for (const label of spam16) emit('agent.phase', { label });
+      emit('agent.phase', { label: 'Agent 正在调用工具', step: { id: 'm1', kind: 'tool', state: 'completed', title: 'loopx · loopx_manager_read', detail: '{"scope":"goals"}' } });
+      emit('agent.phase', { label: 'Agent 返回了处理状态', step: { id: 'm2', kind: 'tool', state: 'completed', title: 'loopx · loopx_manager_read', detail: '{"scope":"todos"}' } });
+      emit('agent.phase', { label: 'Agent 正在执行命令', step: { id: 'k1', kind: 'command', verb: 'read', state: 'completed', title: 'SKILL.md', detail: 'cat [local-path]/SKILL.md', exit_code: 0 } });
+      emit('agent.phase', { label: 'Agent 返回了处理状态', step: { id: 'f1', kind: 'command', state: 'failed', title: 'npm test', detail: 'npm test -w @loopx/workbench-web', exit_code: 2 } });
+      await tick();
+    });
+
+    // Zero vertical .steward-steps list; one ThreadView-aligned compact progress bar.
+    assert.equal(renderer!.root.findAllByProps({ className: 'steward-steps' }).length, 0);
+    const bar = renderer!.root.findByProps({ 'data-steward-progress-bar': 'steps' });
+    const collapsedSerialized = JSON.stringify(renderer!.toJSON());
+    assert.match(collapsedSerialized, /处理中/);
+    assert.match(collapsedSerialized, /正在执行命令/);
+    assert.match(collapsedSerialized, /4 步/);
+    assert.match(collapsedSerialized, /1 步失败/);
+    assert.doesNotMatch(collapsedSerialized, /Agent 返回了处理状态/);
+
+    // Expand and verify no liveOnly subtitle and no exit-0 spam.
+    await act(async () => { bar.props.onClick(); });
+    const serialized = JSON.stringify(renderer!.toJSON());
+    assert.doesNotMatch(serialized, /仅当前实时预览/);
+    assert.doesNotMatch(serialized, /Agent 返回了处理状态/);
+    assert.doesNotMatch(serialized, /退出码 0/);
+    assert.match(serialized, /读取管家状态/);
+    assert.match(serialized, /读取 SKILL\.md/);
+    assert.match(serialized, /退出码 2/);
+    assert.doesNotMatch(serialized, /失败 · 退出码 2/);
+
+    // Terminal completion yields cleanly to stored history.
+    await act(async () => {
+      emit('turn.completed', { response: { message: 'Temporary answer' } });
+      streamController.close();
+      await tick();
+      await tick();
+    });
+    assert.equal(renderer!.root.findAllByProps({ 'data-steward-progress-bar': 'steps' }).length, 0);
+    assert.match(JSON.stringify(renderer!.toJSON()), /Final stored reply/);
+  } finally {
+    await act(async () => renderer?.unmount());
+    globalThis.fetch = saved;
+    if (oldLocation) Object.defineProperty(globalThis, 'location', oldLocation); else Reflect.deleteProperty(globalThis, 'location');
+  }
+});
+
+test('stored messages support ThreadView notes, selection comments, quote actions, SentNotes and More menu', async () => {
+  const saved = globalThis.fetch;
+  const oldLocation = Object.getOwnPropertyDescriptor(globalThis, 'location');
+  Object.defineProperty(globalThis, 'location', { configurable: true, value: { origin: 'http://localhost' } });
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  let renderer: ReactTestRenderer | undefined;
+  const sentMessages: string[] = [];
+  const consumedIds: string[] = [];
+  const noteSnapshots: number[] = [];
+
+  globalThis.fetch = async (input, init) => {
+    const path = new URL(String(input), 'http://localhost').pathname;
+    if (path.endsWith('/sessions')) return json({ session_id: 'quote-s5' });
+    if (path.endsWith('/sessions/quote-s5')) {
+      return json({
+        messages: [
+          {
+            message_id: 'u0',
+            role: 'user',
+            text: '[注释 1]\n> 旧版本进度条\n评论：保留细竖线即可\n\n汇报下最新状态',
+            created_at: '2026-12-08T01:09:00.000Z',
+            turn_id: 't0',
+          },
+          { message_id: 'a1', role: 'agent', text: '任务 task_0669f0e2 已进入验收阶段\n详细进展见面板。', created_at: '2026-12-08T01:10:23.000Z', turn_id: 't1' },
+        ],
+      });
+    }
+    if (path.endsWith('/turns')) {
+      sentMessages.push(JSON.parse(String(init?.body)).message);
+      return json({ turn_id: `t-${sentMessages.length + 1}`, events_url: `/api/chat/sessions/quote-s5/turns/t-${sentMessages.length + 1}/events` });
+    }
+    if (path.endsWith('/events')) return new Response('event: turn.completed\ndata: {}\n\n');
+    throw new Error(`unexpected request: ${path}`);
+  };
+
+  const renderWith = (note: { id: string; quote: string; comment: string; nonce: number } | null) =>
+    createElement(StewardConversation, {
+      token: 'quote-token',
+      failure: null,
+      noteTargetKey: 'steward',
+      note,
+      onNoteConsumed: (id: string) => consumedIds.push(id),
+      onNotesChange: (next) => noteSnapshots.push(next.length),
+    });
+
+  try {
+    await act(async () => {
+      renderer = create(renderWith(null), { createNodeMock: () => ({ scrollIntoView() {}, focus() {} }) });
+      await tick();
+    });
+
+    // 1) Messages scroller exposes data-note-target for global SelectionMenu routing.
+    const scroller = renderer!.root.findByProps({ className: 'steward-messages' });
+    assert.equal(scroller.props['data-note-target'], 'steward');
+
+    // 2) Sent user message parses [注释 1] into collapsible SentNotes chip above the bubble.
+    const notesChip = renderer!.root.findByProps({ className: 'notes-chip' });
+    assert.equal(notesChip.props['aria-expanded'], false);
+    const bubble = renderer!.root.findByProps({ className: 'bubble' });
+    assert.equal(bubble.children.join(''), '汇报下最新状态');
+    await act(async () => { notesChip.props.onClick(); });
+    const sentList = renderer!.root.findByProps({ className: 'sent-notes' });
+    assert.equal(sentList.findByProps({ className: 'note-quote' }).children.join(''), '旧版本进度条');
+    assert.equal(sentList.findByProps({ className: 'note-comment' }).children.join(''), '保留细竖线即可');
+
+    // 3) Stored assistant message renders Copy, Quote, More (...) and Timestamp.
+    const actionRows = renderer!.root.findAllByProps({ className: 'row message-actions steward-message-actions' });
+    assert.equal(actionRows.length, 1, 'stored assistant message renders a ThreadView-style action bar');
+    const timeNodes = actionRows[0]!.findAllByType('time');
+    assert.equal(timeNodes.length, 1);
+    assert.equal(timeNodes[0]!.props.dateTime, '2026-12-08T01:10:23.000Z');
+    const actionButtons = actionRows[0]!.findAllByType('button');
+    assert.equal(actionButtons.length, 3, 'Copy, Quote, and More buttons rendered');
+
+    // 4) Incoming selection note from SelectionMenu enters composer .notes tray and notifies callbacks.
+    await act(async () => {
+      renderer!.update(renderWith({ id: 'note-sel-1', quote: '已进入验收阶段', comment: '补充 E2E 证据', nonce: 101 }));
+    });
+    assert.deepEqual(consumedIds, ['note-sel-1']);
+    assert.equal(noteSnapshots.at(-1), 1);
+
+    // 5) Clicking Quote adds a second numbered note beside the selection note.
+    await act(async () => { actionButtons[1]!.props.onClick(); });
+    const composerNotes = renderer!.root.findByProps({ className: 'notes' });
+    const strips = composerNotes.findAllByProps({ className: 'note-strip' });
+    assert.equal(strips.length, 2);
+    assert.equal(strips[0]!.findByProps({ className: 'note-num' }).children.join(''), '1');
+    assert.equal(strips[0]!.findByProps({ className: 'note-quote' }).children.join(''), '已进入验收阶段');
+    assert.equal(strips[0]!.findByProps({ className: 'note-comment' }).children.join(''), '补充 E2E 证据');
+    assert.equal(strips[1]!.findByProps({ className: 'note-num' }).children.join(''), '2');
+
+    // 6) Removing the second note updates composer count cleanly.
+    await act(async () => { strips[1]!.findByType('button').props.onClick(); });
+    assert.equal(renderer!.root.findByProps({ className: 'notes' }).findAllByProps({ className: 'note-strip' }).length, 1);
+    assert.equal(noteSnapshots.at(-1), 1);
+
+    // 7) Notes-only submission (empty textarea) sends ThreadView [注释 1] format and clears notes afterward.
+    const submitBtn = renderer!.root.findByProps({ className: 'send-btn' });
+    assert.equal(submitBtn.props.disabled, false, 'send button enabled when notes exist even with empty textarea');
+    await act(async () => { renderer!.root.findByType('form').props.onSubmit({ preventDefault() {} }); await tick(); });
+    assert.deepEqual(sentMessages, ['[注释 1]\n> 已进入验收阶段\n评论：补充 E2E 证据']);
+    assert.equal(renderer!.root.findAllByProps({ className: 'notes' }).length, 0);
+    assert.equal(noteSnapshots.at(-1), 0);
+  } finally {
+    await act(async () => renderer?.unmount());
+    globalThis.fetch = saved;
+    if (oldLocation) Object.defineProperty(globalThis, 'location', oldLocation); else Reflect.deleteProperty(globalThis, 'location');
+  }
+});
+
+test('mounting StewardConversation with an active_turn immediately attaches SSE, shows progress bar and stop button, then yields to stored history', async () => {
+  const saved = globalThis.fetch;
+  const oldLocation = Object.getOwnPropertyDescriptor(globalThis, 'location');
+  Object.defineProperty(globalThis, 'location', { configurable: true, value: { origin: 'http://localhost' } });
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  let renderer: ReactTestRenderer | undefined;
+  let streamController!: ReadableStreamDefaultController<Uint8Array>;
+  const eventUrls: string[] = [];
+  let finished = false;
+  const startedAtIso = new Date(Date.now() - 18_200).toISOString();
+  const emit = (id: string, kind: string, payload = {}) =>
+    streamController.enqueue(new TextEncoder().encode(`id: ${id}\nevent: ${kind}\ndata: ${JSON.stringify({ payload })}\n\n`));
+
+  globalThis.fetch = async (input) => {
+    const url = new URL(String(input), 'http://localhost');
+    const path = url.pathname;
+    if (path.endsWith('/sessions')) return json({ session_id: 's8-reattach' });
+    if (path.endsWith('/sessions/s8-reattach')) {
+      if (!finished) {
+        return json({
+          session: { session_id: 's8-reattach', status: 'busy', active_turn_id: 'turn-live-8' },
+          messages: [{ message_id: 'u1', role: 'user', text: '报告一下所有 goal 进度', turn_id: 'turn-live-8' }],
+          active_turn: { turn_id: 'turn-live-8', status: 'running', started_at: startedAtIso },
+        });
+      }
+      return json({
+        session: { session_id: 's8-reattach', status: 'ready', active_turn_id: null },
+        messages: [
+          { message_id: 'u1', role: 'user', text: '报告一下所有 goal 进度', turn_id: 'turn-live-8' },
+          { message_id: 'a1', role: 'agent', text: '所有 Goal 进度已整理完毕。', created_at: '2026-12-08T01:12:00.000Z', turn_id: 'turn-live-8' },
+        ],
+        active_turn: null,
+      });
+    }
+    if (path.endsWith('/turns/turn-live-8/events')) {
+      eventUrls.push(path + url.search);
+      return new Response(new ReadableStream({ start(controller) { streamController = controller; } }));
+    }
+    throw new Error(`unexpected request: ${path}`);
+  };
+
+  try {
+    await act(async () => {
+      renderer = create(createElement(StewardConversation, { token: 's8-tok', failure: null }), { createNodeMock: () => ({ scrollIntoView() {} }) });
+      await tick();
+      await tick();
+    });
+
+    // Immediately enters streaming with 0-step bar, elapsed timer, and Stop button before any SSE arrives.
+    assert.deepEqual(eventUrls, ['/api/loopx/api/chat/sessions/s8-reattach/turns/turn-live-8/events']);
+    assert.equal(renderer!.root.findAllByProps({ className: 'send-btn stop' }).length, 1, 'stop button appears immediately on reattach');
+    const statusBar = renderer!.root.findByProps({ 'data-steward-progress-bar': 'status-only' });
+    assert.equal(statusBar.props['data-turn-state'], 'streaming');
+    const initialJson = JSON.stringify(renderer!.toJSON());
+    assert.match(initialJson, /正在思考…/);
+    assert.match(initialJson, /1[89] 秒/);
+
+    // Replayed SSE step updates ThreadView-aligned bar cleanly, then completion swaps to authoritative stored answer.
+    await act(async () => {
+      emit('1', 'agent.phase', {
+        label: '正在读取 Goal 状态',
+        step: { id: 'g1', kind: 'tool', state: 'running', title: 'loopx · loopx_goal_status', detail: '{}' },
+      });
+      await tick();
+    });
+    assert.equal(renderer!.root.findAllByProps({ 'data-steward-progress-bar': 'steps' }).length, 1);
+    const stepJson = JSON.stringify(renderer!.toJSON());
+    assert.match(stepJson, /处理中 · 1[89] 秒/);
+    assert.match(stepJson, /运行中：读取 Goal 状态/);
+
+    finished = true;
+    await act(async () => {
+      emit('2', 'turn.completed', { response: { message: 'streamed' } });
+      streamController.close();
+      await tick();
+      await tick();
+    });
+    assert.equal(renderer!.root.findAllByProps({ className: 'send-btn stop' }).length, 0);
+    assert.equal(renderer!.root.findAllByProps({ 'data-steward-progress-bar': 'steps' }).length, 0);
+    assert.match(JSON.stringify(renderer!.toJSON()), /所有 Goal 进度已整理完毕。/);
+    // Stored steward message keeps ThreadView-aligned Copy / Quote / More actions without fork or handoff.
+    const actions = renderer!.root.findAllByProps({ className: 'row message-actions steward-message-actions' });
+    assert.equal(actions.length, 1);
+    assert.equal(actions[0]!.findAllByType('button').length, 3);
+  } finally {
+    await act(async () => renderer?.unmount());
+    globalThis.fetch = saved;
+    if (oldLocation) Object.defineProperty(globalThis, 'location', oldLocation); else Reflect.deleteProperty(globalThis, 'location');
+  }
+});
+
+test('sending immediately renders 0-step progress bar across sending -> streaming -> stopping transitions', async () => {
+  const saved = globalThis.fetch;
+  const oldLocation = Object.getOwnPropertyDescriptor(globalThis, 'location');
+  Object.defineProperty(globalThis, 'location', { configurable: true, value: { origin: 'http://localhost' } });
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  let renderer: ReactTestRenderer | undefined;
+  let resolvePost!: (value: Response) => void;
+  let streamController!: ReadableStreamDefaultController<Uint8Array>;
+  let interrupted = 0;
+
+  globalThis.fetch = async (input) => {
+    const path = new URL(String(input), 'http://localhost').pathname;
+    if (path.endsWith('/sessions')) return json({ session_id: 's8-instant' });
+    if (path.endsWith('/sessions/s8-instant')) return json({ messages: [] });
+    if (path.endsWith('/turns')) return new Promise<Response>(resolve => { resolvePost = resolve; });
+    if (path.endsWith('/events')) return new Response(new ReadableStream({ start(c) { streamController = c; } }));
+    if (path.endsWith('/interrupt')) { interrupted++; return json({ ok: true }); }
+    throw new Error(`unexpected request: ${path}`);
+  };
+
+  try {
+    await act(async () => {
+      renderer = create(createElement(StewardConversation, { token: 's8-tok', failure: null }), { createNodeMock: () => ({ scrollIntoView() {} }) });
+      await tick();
+    });
+    await act(async () => { renderer!.root.findByType('textarea').props.onChange({ target: { value: '查一下当前进展' } }); });
+    await act(async () => { renderer!.root.findByType('form').props.onSubmit({ preventDefault() {} }); await tick(); });
+
+    // 1) POST /turns in flight -> sending bar visible immediately with 0 steps.
+    const sendingBar = renderer!.root.findByProps({ 'data-steward-progress-bar': 'status-only' });
+    assert.equal(sendingBar.props['data-turn-state'], 'sending');
+    assert.match(JSON.stringify(renderer!.toJSON()), /正在发送给管家…/);
+
+    // 2) POST /turns returns 202, SSE open with 0 events -> streaming bar + Stop button immediately visible.
+    await act(async () => {
+      resolvePost(json({ turn_id: 't-instant', events_url: '/api/chat/sessions/s8-instant/turns/t-instant/events' }));
+      await tick();
+      await tick();
+    });
+    const thinkingBar = renderer!.root.findByProps({ 'data-steward-progress-bar': 'status-only' });
+    assert.equal(thinkingBar.props['data-turn-state'], 'streaming');
+    assert.match(JSON.stringify(renderer!.toJSON()), /正在思考…/);
+    const stopBtn = renderer!.root.findByProps({ className: 'send-btn stop' });
+    assert.equal(stopBtn.props.disabled, false);
+
+    // 3) Click stop -> stopping bar visible immediately.
+    await act(async () => { stopBtn.props.onClick(); await tick(); });
+    assert.equal(interrupted, 1);
+    const stoppingBar = renderer!.root.findByProps({ 'data-steward-progress-bar': 'status-only' });
+    assert.equal(stoppingBar.props['data-turn-state'], 'stopping');
+    assert.match(JSON.stringify(renderer!.toJSON()), /正在停止…/);
+    streamController.close();
+  } finally {
+    await act(async () => renderer?.unmount());
+    globalThis.fetch = saved;
+    if (oldLocation) Object.defineProperty(globalThis, 'location', oldLocation); else Reflect.deleteProperty(globalThis, 'location');
+  }
+});
+
+test('visibilitychange and window focus silently recover active turns or completed background messages with throttle protection', async () => {
+  const saved = globalThis.fetch;
+  const oldLocation = Object.getOwnPropertyDescriptor(globalThis, 'location');
+  const oldDocument = Object.getOwnPropertyDescriptor(globalThis, 'document');
+  const oldWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  const docListeners = new Map<string, Set<() => void>>();
+  const winListeners = new Map<string, Set<() => void>>();
+  let visibilityState: 'visible' | 'hidden' = 'visible';
+  Object.defineProperty(globalThis, 'location', { configurable: true, value: { origin: 'http://localhost' } });
+  Object.defineProperty(globalThis, 'document', {
+    configurable: true,
+    value: {
+      get visibilityState() { return visibilityState; },
+      addEventListener(name: string, fn: () => void) { (docListeners.get(name) ?? docListeners.set(name, new Set()).get(name)!).add(fn); },
+      removeEventListener(name: string, fn: () => void) { docListeners.get(name)?.delete(fn); },
+    },
+  });
+  Object.defineProperty(globalThis, 'window', {
+    configurable: true,
+    value: {
+      addEventListener(name: string, fn: () => void) { (winListeners.get(name) ?? winListeners.set(name, new Set()).get(name)!).add(fn); },
+      removeEventListener(name: string, fn: () => void) { winListeners.get(name)?.delete(fn); },
+    },
+  });
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+
+  let renderer: ReactTestRenderer | undefined;
+  let snapshotPhase: 'initial' | 'bg_completed' | 'bg_running' = 'initial';
+  let snapshotFetches = 0;
+  let surfaceRefreshes = 0;
+  let streamController!: ReadableStreamDefaultController<Uint8Array>;
+  const origDateNow = Date.now;
+  let fakeNow = 1_700_000_000_000;
+  Date.now = () => fakeNow;
+
+  globalThis.fetch = async (input) => {
+    const path = new URL(String(input), 'http://localhost').pathname;
+    if (path.endsWith('/sessions')) return json({ session_id: 's8-vis' });
+    if (path.endsWith('/sessions/s8-vis')) {
+      snapshotFetches++;
+      if (snapshotPhase === 'initial') return json({ messages: [] });
+      if (snapshotPhase === 'bg_completed') {
+        return json({
+          session: { session_id: 's8-vis', status: 'ready', active_turn_id: null },
+          messages: [
+            { message_id: 'm1', role: 'user', text: '后台问题', turn_id: 't-bg-1' },
+            { message_id: 'm2', role: 'agent', text: '后台已完成回复', turn_id: 't-bg-1' },
+          ],
+          active_turn: null,
+        });
+      }
+      return json({
+        session: { session_id: 's8-vis', status: 'busy', active_turn_id: 't-bg-2' },
+        messages: [
+          { message_id: 'm1', role: 'user', text: '后台问题', turn_id: 't-bg-1' },
+          { message_id: 'm2', role: 'agent', text: '后台已完成回复', turn_id: 't-bg-1' },
+          { message_id: 'm3', role: 'user', text: '第二轮后台问题', turn_id: 't-bg-2' },
+        ],
+        active_turn: { turn_id: 't-bg-2', status: 'running', started_at: new Date(fakeNow - 5000).toISOString() },
+      });
+    }
+    if (path.endsWith('/turns/t-bg-2/events')) {
+      return new Response(new ReadableStream({ start(c) { streamController = c; } }));
+    }
+    throw new Error(`unexpected request: ${path}`);
+  };
+
+  const fireVisibility = (state: 'visible' | 'hidden') => {
+    visibilityState = state;
+    for (const fn of docListeners.get('visibilitychange') ?? []) fn();
+  };
+  const fireFocus = () => {
+    for (const fn of winListeners.get('focus') ?? []) fn();
+  };
+
+  try {
+    await act(async () => {
+      renderer = create(createElement(StewardConversation, {
+        token: 's8-tok',
+        failure: null,
+        onRefreshSurface: () => { surfaceRefreshes++; },
+      }), {
+        createNodeMock: () => ({
+          scrollIntoView() {},
+          getBoundingClientRect: () => ({ top: 0, bottom: 0 }),
+          style: { setProperty() {}, getPropertyValue: () => '0' },
+        }),
+      });
+      await tick();
+    });
+    assert.equal(snapshotFetches, 1);
+
+    // 1) Hidden event does nothing; returning visible + immediate focus triggers only ONE throttled fetch.
+    snapshotPhase = 'bg_completed';
+    await act(async () => { fireVisibility('hidden'); await tick(); });
+    assert.equal(snapshotFetches, 1);
+
+    fakeNow += 2000;
+    await act(async () => {
+      fireVisibility('visible');
+      fireFocus(); // within throttle window -> ignored
+      await tick();
+      await tick();
+    });
+    assert.equal(snapshotFetches, 2, 'visibilitychange + immediate focus are throttled into one snapshot read');
+    assert.equal(surfaceRefreshes, 1, 'updated history refreshes surface');
+    assert.match(JSON.stringify(renderer!.toJSON()), /后台已完成回复/);
+
+    // 2) Next return after throttle sees an active_turn and attaches SSE immediately.
+    snapshotPhase = 'bg_running';
+    fakeNow += 2000;
+    await act(async () => {
+      fireFocus();
+      await tick();
+      await tick();
+    });
+    assert.equal(snapshotFetches, 3);
+    assert.equal(renderer!.root.findAllByProps({ className: 'send-btn stop' }).length, 1, 'active turn reattached on foreground');
+    assert.match(JSON.stringify(renderer!.toJSON()), /正在思考…/);
+
+    // 3) While stream is active, another visibility/focus does NOT poll or disrupt the live stream.
+    fakeNow += 5000;
+    await act(async () => {
+      fireVisibility('visible');
+      fireFocus();
+      await tick();
+    });
+    assert.equal(snapshotFetches, 3, 'active stream suppresses redundant foreground snapshot polling');
+    streamController.close();
+  } finally {
+    Date.now = origDateNow;
+    await act(async () => renderer?.unmount());
+    globalThis.fetch = saved;
+    if (oldLocation) Object.defineProperty(globalThis, 'location', oldLocation); else Reflect.deleteProperty(globalThis, 'location');
+    if (oldDocument) Object.defineProperty(globalThis, 'document', oldDocument); else Reflect.deleteProperty(globalThis, 'document');
+    if (oldWindow) Object.defineProperty(globalThis, 'window', oldWindow); else Reflect.deleteProperty(globalThis, 'window');
   }
 });

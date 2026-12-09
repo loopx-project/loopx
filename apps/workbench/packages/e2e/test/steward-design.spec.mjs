@@ -1,5 +1,6 @@
 // Built React + disposable daemon + Chromium. Only Core/Steward read projections are synthetic.
-// Validates Slice 3: 4-lane Persona StewardBoard, decluttered Steward chat (<=2 quiet pills + DecisionPager),
+// Validates unified Steward composer (mobile single-line capsule collapse matching regular chat),
+// single standing topbar Matters entry (zero duplicate bottom status bar), 4-lane StewardBoard,
 // desktop right dock / mobile full-screen sheet, evidence-driven EntityDetailDrawer, and >=12px typography.
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
@@ -26,7 +27,7 @@ const title = (i) =>
 const json = (route, body, status = 200) =>
   route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(body) });
 
-let daemon, browser, thread;
+let daemon, browser, thread, plainThread;
 before(async () => {
   daemon = await startDaemon({
     FAKE_PI_VISIBLE_ECHO: '1',
@@ -46,6 +47,17 @@ before(async () => {
     body: JSON.stringify({ text: 'Read the recovery evidence before continuing.' }),
   });
   assert.equal(turn.status, 202);
+  const plainMade = await api(daemon, '/api/threads', {
+    method: 'POST',
+    body: JSON.stringify({ agent: 'pi', cwd: daemon.workdir, title: 'Regular chat · 普通对话对照' }),
+  });
+  assert.equal(plainMade.status, 201);
+  plainThread = await plainMade.json();
+  const plainTurn = await api(daemon, `/api/threads/${plainThread.id}/turns`, {
+    method: 'POST',
+    body: JSON.stringify({ text: 'Summarize the latest verification checklist.' }),
+  });
+  assert.equal(plainTurn.status, 202);
 });
 after(async () => {
   await browser?.close();
@@ -714,31 +726,43 @@ test(
           page.on('pageerror', (e) => errors.push(e.message));
           const { requests, setBatchUnsupported } = await arrange(page, { historyRounds: 20 });
           await page.evaluate((value) => document.documentElement.setAttribute('data-theme', value), theme);
-          await page.locator('[data-testid="steward-quiet-bar"]').waitFor();
+          await page.locator('[data-testid="steward-board-entry"][data-board-badge-count="5"]').waitFor();
+          await page.locator('.steward-composer .composer-box').waitFor();
           const prefix = `${width}-${theme}`;
 
           // --- 1. Main conversation first screen ---
           await snap(page, `${prefix}-steward-default`);
           const defaultAudit = await page.evaluate(() => {
-            const pills = [...document.querySelectorAll('[data-steward-quiet-pill]')].map((el) => ({
-              lane: el.getAttribute('data-steward-quiet-pill'),
-              count: Number(el.getAttribute('data-steward-quiet-count')),
-              height: el.getBoundingClientRect().height,
-            }));
+            const topbarEl = document.querySelector('.topbar');
             const topbarEntry = document.querySelector('[data-testid="steward-board-entry"]');
-            const topbarRect = document.querySelector('.topbar')?.getBoundingClientRect();
-            const quietRect = document.querySelector('[data-testid="steward-quiet-bar"]')?.getBoundingClientRect();
+            const settingsBtn = document.querySelector('.topbar-steward-settings');
+            const topbarRect = topbarEl?.getBoundingClientRect();
+            const slotRect = document.querySelector('.steward-composer-slot')?.getBoundingClientRect();
+            const composerBox = document.querySelector('.steward-composer .composer-box');
+            const boxRect = composerBox?.getBoundingClientRect();
             const msgEl = document.querySelector('.steward-messages');
             const msgRect = msgEl?.getBoundingClientRect();
+            const clearance = msgEl
+              ? parseFloat(getComputedStyle(msgEl).getPropertyValue('--steward-composer-clearance')) || 0
+              : 0;
             return {
-              pills,
+              quietBarCount: document.querySelectorAll('[data-testid="steward-quiet-bar"]').length,
+              quietPillCount: document.querySelectorAll('[data-steward-quiet-pill]').length,
               topbarLane: topbarEntry?.getAttribute('data-board-badge-lane'),
               topbarCount: Number(topbarEntry?.getAttribute('data-board-badge-count')),
+              topbarInProg: Number(topbarEntry?.getAttribute('data-board-in-progress-count')),
+              topbarPosition: topbarEl ? getComputedStyle(topbarEl).position : null,
+              settingsShadow: settingsBtn ? getComputedStyle(settingsBtn).boxShadow : null,
+              settingsBackdrop: settingsBtn ? getComputedStyle(settingsBtn).backdropFilter : null,
+              composerCollapsed: composerBox?.classList.contains('collapsed') ?? false,
+              composerBoxHeight: boxRect ? Math.round(boxRect.height) : 0,
+              bottomOccupied: slotRect ? Math.round(innerHeight - slotRect.top) : 0,
+              clearance: Math.round(clearance),
               hasOldTray: document.querySelectorAll('.steward-tray').length,
               hasOld6PillDock: document.querySelectorAll('[data-dock-pill]').length,
               visibleProposals: document.querySelectorAll('.steward-messages [data-card-kind="core_action_proposal"]').length,
               pagerPos: document.querySelector('[data-testid="steward-decision-pager"] [data-pager-position]')?.getAttribute('data-pager-position') ?? null,
-              readingHeight: msgRect ? Math.min(msgRect.bottom, quietRect?.top ?? innerHeight) - Math.max(msgRect.top, topbarRect?.bottom ?? 0) : 0,
+              readingHeight: msgRect ? Math.round(Math.min(msgRect.bottom, slotRect?.top ?? innerHeight) - Math.max(msgRect.top, topbarRect?.bottom ?? 0)) : 0,
               pageOverflow: document.documentElement.scrollWidth - innerWidth,
               bodyText: document.body.innerText,
             };
@@ -748,14 +772,69 @@ test(
 
           if (!captureOnly) {
             assert.equal(await countVisibleAskInputs(page), 1, 'exactly one "问管家…" input on default screen');
-            assert.ok(defaultAudit.pills.length <= 2 && defaultAudit.pills.length === 2, `at most 2 quiet pills: ${JSON.stringify(defaultAudit.pills)}`);
+            assert.equal(defaultAudit.quietBarCount, 0, 'zero duplicate bottom StewardQuietStatusBar above composer');
+            assert.equal(defaultAudit.quietPillCount, 0, 'zero duplicate bottom quiet status pills');
             assert.equal(defaultAudit.hasOldTray, 0, 'zero floating 420px .steward-tray on Steward page');
             assert.equal(defaultAudit.hasOld6PillDock, 0, 'zero old 6-pill dock on Steward page');
             assert.equal(defaultAudit.visibleProposals, 1, 'DecisionPager shows 1 proposal at a time instead of stacking 3');
             assert.equal(defaultAudit.pagerPos, '1/3', 'DecisionPager displays 1/3');
-            assert.equal(defaultAudit.topbarLane, defaultAudit.pills[0].lane, 'topbar badge lane matches first quiet pill');
-            assert.equal(defaultAudit.topbarCount, defaultAudit.pills[0].count, 'topbar badge count matches first quiet pill');
-            assert.ok(defaultAudit.readingHeight >= 300, `generous chat reading height (got ${defaultAudit.readingHeight}px)`);
+            assert.equal(defaultAudit.topbarLane, 'needs_you', 'topbar badge lane surfaces needs_you');
+            assert.equal(defaultAudit.topbarCount, 5, 'topbar badge count surfaces 5 needs_you items');
+            assert.equal(defaultAudit.topbarInProg, 2, 'topbar metadata preserves 2 in_progress items');
+            assert.equal(defaultAudit.topbarPosition, 'relative', 'Steward topbar sits in-flow matching regular conversation');
+            assert.equal(defaultAudit.settingsShadow, 'none', 'Steward settings icon uses flat ghost style without Liquid Glass shadow');
+            assert.ok(
+              !defaultAudit.settingsBackdrop || defaultAudit.settingsBackdrop === 'none',
+              `Steward settings icon has no backdrop blur (got ${defaultAudit.settingsBackdrop})`,
+            );
+            if (isPhone) {
+              assert.equal(defaultAudit.composerCollapsed, true, 'mobile steward composer auto-collapses to single-line pill');
+              assert.ok(defaultAudit.composerBoxHeight <= 54, `mobile collapsed composer height <= 54px (got ${defaultAudit.composerBoxHeight}px)`);
+              assert.ok(defaultAudit.bottomOccupied <= 80, `mobile bottom occupancy <= 80px (got ${defaultAudit.bottomOccupied}px)`);
+              assert.ok(defaultAudit.readingHeight >= 680, `mobile reading area generously freed (got ${defaultAudit.readingHeight}px)`);
+
+              // Verify tap-to-expand, draft retention on blur, empty collapse, and @ circular trigger from collapsed pill.
+              const composerBox = page.locator('.steward-composer .composer-box');
+              const textarea = page.locator('.steward-composer textarea');
+              await textarea.tap();
+              await page.waitForFunction(() => !document.querySelector('.steward-composer .composer-box')?.classList.contains('collapsed'));
+              const expandedMetrics = await page.evaluate(() => {
+                const box = document.querySelector('.steward-composer .composer-box');
+                const msgEl = document.querySelector('.steward-messages');
+                const clearance = msgEl ? parseFloat(getComputedStyle(msgEl).getPropertyValue('--steward-composer-clearance')) || 0 : 0;
+                return { boxHeight: Math.round(box.getBoundingClientRect().height), clearance: Math.round(clearance) };
+              });
+              assert.ok(expandedMetrics.boxHeight >= 80, `expanded mobile composer grows cleanly (got ${expandedMetrics.boxHeight}px)`);
+              assert.ok(expandedMetrics.clearance > defaultAudit.clearance, 'composer clearance updates dynamically when expanded');
+
+              await textarea.fill('保留草稿');
+              await textarea.evaluate((el) => el.blur());
+              await page.waitForTimeout(80);
+              assert.equal(
+                await composerBox.evaluate((el) => el.classList.contains('collapsed')),
+                false,
+                'non-empty draft keeps mobile steward composer expanded after blur',
+              );
+
+              await textarea.fill('');
+              await textarea.evaluate((el) => el.blur());
+              await page.waitForFunction(() => document.querySelector('.steward-composer .composer-box')?.classList.contains('collapsed'));
+
+              await page.locator('.steward-mention-btn').tap();
+              await page.getByRole('listbox').waitFor();
+              assert.equal(
+                await composerBox.evaluate((el) => el.classList.contains('collapsed')),
+                false,
+                'tapping compact @ button expands mobile steward composer and opens session picker',
+              );
+              await page.keyboard.press('Escape');
+              await textarea.evaluate((el) => el.blur());
+              await page.waitForFunction(() => document.querySelector('.steward-composer .composer-box')?.classList.contains('collapsed'));
+            } else {
+              assert.equal(defaultAudit.composerCollapsed, false, 'desktop steward composer stays expanded');
+              assert.ok(defaultAudit.bottomOccupied <= 140, `desktop bottom occupancy <= 140px (got ${defaultAudit.bottomOccupied}px)`);
+              assert.ok(defaultAudit.readingHeight >= 560, `desktop reading area generously freed (got ${defaultAudit.readingHeight}px)`);
+            }
             assert.ok(defaultAudit.pageOverflow <= 1, `no horizontal overflow on default screen (${defaultAudit.pageOverflow}px)`);
             assert.deepEqual(sub12Default, [], `zero <12px UI text on default screen: ${JSON.stringify(sub12Default)}`);
             assert.doesNotMatch(defaultAudit.bodyText, /\/data00\//, 'zero raw /data00/ paths on default screen');
@@ -770,10 +849,10 @@ test(
             );
           }
 
-          // --- 2. Open unified StewardBoard via quiet pill (needs_you) ---
-          const needsPill = page.locator('[data-steward-quiet-pill="needs_you"]');
-          if (isPhone) await needsPill.tap();
-          else await needsPill.click();
+          // --- 2. Open unified StewardBoard via standing topbar Matters entry ---
+          const boardEntry = page.locator('[data-testid="steward-board-entry"]');
+          if (isPhone) await boardEntry.tap();
+          else await boardEntry.click();
           const board = page.locator('[data-testid="steward-board"]');
           await board.waitFor();
           await snap(page, `${prefix}-board-open`);
@@ -783,7 +862,7 @@ test(
               els.map((el) => el.getAttribute('data-board-jump')),
             );
 
-          const needsOpenAudit = await page.evaluate(() => {
+          const boardOpenAudit = await page.evaluate(() => {
             const boardEl = document.querySelector('[data-testid="steward-board"]');
             const mainEl = document.querySelector('.main');
             const railEl = document.querySelector('.wb-right-rail');
@@ -804,29 +883,38 @@ test(
               pageOverflow: document.documentElement.scrollWidth - innerWidth,
             };
           });
-          const sub12BoardNeeds = await findSub12pxText(page);
+          const sub12BoardOpen = await findSub12pxText(page);
 
           if (!captureOnly) {
-            // Opening from bottom "needs_you" pill highlights only needs_you and renders only needs_you lane.
-            assert.deepEqual(await readActiveBoardNav(), ['needs_you'], 'needs_you pill opens with needs_you highlighted');
-            assert.equal(needsOpenAudit.activeFilter, 'needs_you');
-            assert.deepEqual(needsOpenAudit.renderedLanes, ['needs_you'], 'single-lane filter renders only needs_you');
-            assert.ok(needsOpenAudit.pageOverflow <= 1, `zero horizontal overflow on needs_you view (${needsOpenAudit.pageOverflow}px)`);
-            assert.deepEqual(sub12BoardNeeds, [], `zero <12px UI text on needs_you view: ${JSON.stringify(sub12BoardNeeds)}`);
+            // Opening from topbar Matters entry defaults to "all" with all 4 lanes visible.
+            assert.deepEqual(await readActiveBoardNav(), ['all'], 'topbar Matters entry opens with all highlighted');
+            assert.equal(boardOpenAudit.activeFilter, 'all');
+            assert.deepEqual(boardOpenAudit.renderedLanes, ['needs_you', 'in_progress', 'pending_review', 'ledger_monitors']);
+            assert.ok(boardOpenAudit.pageOverflow <= 1, `zero horizontal overflow on board open (${boardOpenAudit.pageOverflow}px)`);
+            assert.deepEqual(sub12BoardOpen, [], `zero <12px UI text on board open: ${JSON.stringify(sub12BoardOpen)}`);
 
             if (isPhone) {
-              assert.equal(needsOpenAudit.mode, 'sheet');
-              assert.equal(needsOpenAudit.role, 'dialog');
-              assert.equal(needsOpenAudit.ariaModal, 'true');
-              assert.ok(needsOpenAudit.boardRect.width >= width - 1, `mobile sheet is full width (${needsOpenAudit.boardRect.width}px)`);
+              assert.equal(boardOpenAudit.mode, 'sheet');
+              assert.equal(boardOpenAudit.role, 'dialog');
+              assert.equal(boardOpenAudit.ariaModal, 'true');
+              assert.ok(boardOpenAudit.boardRect.width >= width - 1, `mobile sheet is full width (${boardOpenAudit.boardRect.width}px)`);
             } else {
-              assert.equal(needsOpenAudit.mode, 'dock');
-              assert.ok(needsOpenAudit.mainRect.right <= needsOpenAudit.boardRect.left + 1, `desktop dock sits beside chat with zero overlap: ${JSON.stringify(needsOpenAudit)}`);
-              assert.ok(needsOpenAudit.boardRect.width >= 340 && needsOpenAudit.boardRect.width <= 450, `desktop dock width ~444px (got ${needsOpenAudit.boardRect.width}px)`);
-              if (needsOpenAudit.railLeft !== null) {
-                assert.ok(needsOpenAudit.boardRect.right <= needsOpenAudit.railLeft + 1, 'desktop dock clears right rail');
+              assert.equal(boardOpenAudit.mode, 'dock');
+              assert.ok(boardOpenAudit.mainRect.right <= boardOpenAudit.boardRect.left + 1, `desktop dock sits beside chat with zero overlap: ${JSON.stringify(boardOpenAudit)}`);
+              assert.ok(boardOpenAudit.boardRect.width >= 340 && boardOpenAudit.boardRect.width <= 450, `desktop dock width ~444px (got ${boardOpenAudit.boardRect.width}px)`);
+              if (boardOpenAudit.railLeft !== null) {
+                assert.ok(boardOpenAudit.boardRect.right <= boardOpenAudit.railLeft + 1, 'desktop dock clears right rail');
               }
             }
+
+            // Switch to "待你处理" single-lane filter and verify free_text_question Slice 2 headline + <details> original.
+            await board.locator('[data-board-jump="needs_you"]').click();
+            assert.deepEqual(await readActiveBoardNav(), ['needs_you'], 'clicking 待你处理 highlights needs_you');
+            assert.deepEqual(
+              await board.locator('[data-board-lane]').evaluateAll((els) => els.map((el) => el.getAttribute('data-board-lane'))),
+              ['needs_you'],
+              'single-lane filter renders only needs_you',
+            );
 
             // Verify free_text_question uses Slice 2 headline + <details> original + scoped reply placeholder.
             const qCard = board.locator('[data-card-kind="free_text_question"]');
@@ -836,15 +924,15 @@ test(
             assert.match(await qCard.locator('.steward-card-original-text').innerText(), /loopx-context tools read --readonly/);
             await qCard.locator('summary').click();
 
-            // Switch to "全部" -> highlights "all" and shows all 4 lanes with 100% consistent counts.
+            // Switch back to "全部" -> highlights "all" and shows all 4 lanes with 100% consistent counts.
             await board.locator('[data-board-jump="all"]').click();
             assert.deepEqual(await readActiveBoardNav(), ['all'], 'clicking 全部 highlights all pill');
 
             const boardAudit = await page.evaluate(() => {
               const boardEl = document.querySelector('[data-testid="steward-board"]');
-              const topbarCount = Number(document.querySelector('[data-testid="steward-board-entry"]')?.getAttribute('data-board-badge-count'));
-              const pillNeeds = Number(document.querySelector('[data-steward-quiet-pill="needs_you"]')?.getAttribute('data-steward-quiet-count'));
-              const pillInProg = Number(document.querySelector('[data-steward-quiet-pill="in_progress"]')?.getAttribute('data-steward-quiet-count'));
+              const topbarEntry = document.querySelector('[data-testid="steward-board-entry"]');
+              const topbarCount = Number(topbarEntry?.getAttribute('data-board-badge-count'));
+              const topbarInProg = Number(topbarEntry?.getAttribute('data-board-in-progress-count'));
               const laneNeeds = Number(document.querySelector('[data-lane-header-count="needs_you"]')?.textContent?.trim());
               const laneInProg = Number(document.querySelector('[data-lane-header-count="in_progress"]')?.textContent?.trim());
               const laneReview = Number(document.querySelector('[data-lane-header-count="pending_review"]')?.textContent?.trim());
@@ -854,8 +942,7 @@ test(
                   el.getAttribute('data-board-lane'),
                 ),
                 topbarCount,
-                pillNeeds,
-                pillInProg,
+                topbarInProg,
                 laneNeeds,
                 laneInProg,
                 laneReview,
@@ -868,14 +955,13 @@ test(
               };
             });
             const sub12Board = await findSub12pxText(page);
-            evidence.at(-1).boardAudit = { ...needsOpenAudit, ...boardAudit, boardText: undefined, sub12Board };
+            evidence.at(-1).boardAudit = { ...boardOpenAudit, ...boardAudit, boardText: undefined, sub12Board };
 
-            // 100% count consistency across topbar badge, bottom quiet pills, and board lane headers — zero count jumping!
+            // 100% count consistency across topbar badge and board lane headers — zero count jumping!
             assert.equal(boardAudit.activeFilter, 'all');
             assert.deepEqual(boardAudit.renderedLanes, ['needs_you', 'in_progress', 'pending_review', 'ledger_monitors']);
-            assert.equal(boardAudit.topbarCount, boardAudit.pillNeeds, 'opening board never changes topbar vs quiet pill count');
             assert.equal(boardAudit.topbarCount, boardAudit.laneNeeds, 'topbar badge matches Needs-you lane header');
-            assert.equal(boardAudit.pillInProg, boardAudit.laneInProg, 'In-progress quiet pill matches lane header');
+            assert.equal(boardAudit.topbarInProg, boardAudit.laneInProg, 'topbar in-progress count matches lane header');
             assert.equal(boardAudit.laneReview, 12, 'Pending-review lane header highlights 12 recent items');
             assert.equal(boardAudit.sectionNotes, 1, 'single Worker self-report section notice');
             assert.equal(boardAudit.recentRows, 8, 'recent pending reviews cap at 8 before expand');
@@ -993,11 +1079,35 @@ test(
             await board.waitFor({ state: 'detached' });
           }
 
-          // --- 5. Non-Steward Goal Loop regression check ---
+          // --- 5. Non-Steward Goal Loop + Regular conversation composer parity check ---
           await page.goto(daemon.base + `/#/thread/${thread.id}`);
           await page.locator('.main-dock').waitFor();
           await page.evaluate((value) => document.documentElement.setAttribute('data-theme', value), theme);
           await snap(page, `${prefix}-loop`);
+
+          if (!captureOnly && isPhone) {
+            await page.goto(daemon.base + `/#/thread/${plainThread.id}`);
+            await page.locator('.main-dock').waitFor({ state: 'detached' });
+            await page.locator('.composer .composer-box.collapsed').waitFor();
+            await page.evaluate((value) => document.documentElement.setAttribute('data-theme', value), theme);
+            const regularPhone = await page.evaluate(() => {
+              const slot = document.querySelector('.composer-slot');
+              const box = document.querySelector('.composer .composer-box');
+              return {
+                bottomOccupied: slot ? Math.round(innerHeight - slot.getBoundingClientRect().top) : 0,
+                composerBoxHeight: box ? Math.round(box.getBoundingClientRect().height) : 0,
+              };
+            });
+            assert.ok(
+              Math.abs(defaultAudit.bottomOccupied - regularPhone.bottomOccupied) <= 4,
+              `mobile steward bottom occupancy (${defaultAudit.bottomOccupied}px) matches regular chat (${regularPhone.bottomOccupied}px)`,
+            );
+            assert.ok(
+              Math.abs(defaultAudit.composerBoxHeight - regularPhone.composerBoxHeight) <= 4,
+              `mobile steward collapsed pill height (${defaultAudit.composerBoxHeight}px) matches regular chat (${regularPhone.composerBoxHeight}px)`,
+            );
+          }
+
           if (!captureOnly) assert.deepEqual(errors, [], 'packaged React has no runtime errors');
         } finally {
           await context.close();
@@ -1081,3 +1191,248 @@ test('steward @ mention peeks original session without submitting draft', { time
     await context.close();
   }
 });
+
+test(
+  'escalation approval (Slice 4B): renders cross-dir & privilege cards without overflow or <12px text on 390/1280 light/dark, expands objective & full path, approves with dispatched session readback, and surfaces 409 expired recovery',
+  { timeout: 180_000 },
+  async () => {
+    const escalationAudit = [];
+    for (const width of [390, 1280]) {
+      for (const theme of ['light', 'dark']) {
+        const isPhone = width === 390;
+        const context = await browser.newContext({
+          viewport: { width, height: isPhone ? 844 : 800 },
+          hasTouch: isPhone,
+          isMobile: isPhone,
+          reducedMotion: 'reduce',
+          colorScheme: theme,
+        });
+        try {
+          const page = await context.newPage();
+          const errors = [];
+          page.on('pageerror', (e) => errors.push(e.message));
+          const { data, requests } = await arrange(page, { historyRounds: 2 });
+
+          const activeEscalationCard = {
+            kind: 'escalation_approval',
+            id: 'esc:esc-demo-approve',
+            proposalId: 'esc-demo-approve',
+            goalId: 'goal-demo',
+            parentThreadId: thread.id,
+            reason: 'cwd_outside_goal_workspace',
+            title: '跨目录重启演示服务并校验健康接口',
+            goalWorkspace: '/workspaces/goal-alpha',
+            requestedCwd: '/workspaces/demo-deploy/service',
+            requestedPermissionMode: 'full_access',
+            impactSummary: '将重启 :18980 并暂断活跃会话',
+            objective:
+              '1. 切换到 /workspaces/demo-deploy/service 目录\n2. 重启本地演示服务并验证 /health 返回 200 OK',
+            agent: 'codex',
+            model: 'gpt-5',
+            expiresAt: new Date(Date.now() + 30 * 60_000).toISOString(),
+            createdAt: new Date().toISOString(),
+          };
+
+          const expiredEscalationCard = {
+            kind: 'escalation_approval',
+            id: 'esc:esc-demo-expired',
+            proposalId: 'esc-demo-expired',
+            goalId: 'goal-demo',
+            parentThreadId: thread.id,
+            reason: 'permission_escalation',
+            title: '临时提权执行回滚核查脚本',
+            goalWorkspace: '/workspaces/demo-deploy',
+            requestedCwd: '/workspaces/demo-deploy',
+            requestedPermissionMode: 'full_access',
+            impactSummary: '临时放开写权限用于校验与回滚',
+            objective: '在 /workspaces/demo-deploy 运行 rollback-verify.sh 并输出校验摘要',
+            agent: 'codex',
+            model: null,
+            expiresAt: new Date(Date.now() - 5 * 60_000).toISOString(),
+            createdAt: new Date(Date.now() - 35 * 60_000).toISOString(),
+          };
+
+          // Replace surface inlineCards with the two synthetic escalation cards (clean focus for Slice 4B).
+          data.surface.inlineCards = [activeEscalationCard, expiredEscalationCard];
+          data.surface.counts.needsYou = 2;
+          data.surface.counts.coreActions = 0;
+
+          await page.route('**/api/steward/escalations/*/decide', (route) => {
+            const pathname = new URL(route.request().url()).pathname;
+            const proposalId = decodeURIComponent(pathname.split('/').at(-2) || '');
+            const body = JSON.parse(route.request().postData() || '{}');
+            requests.push({ path: pathname, method: route.request().method(), body });
+            if (proposalId === 'esc-demo-expired') {
+              return json(route, { error: 'escalation_expired' }, 409);
+            }
+            const card = data.surface.inlineCards.find(
+              (c) => c.kind === 'escalation_approval' && c.proposalId === proposalId,
+            );
+            data.surface.inlineCards = data.surface.inlineCards.filter(
+              (c) => !(c.kind === 'escalation_approval' && c.proposalId === proposalId),
+            );
+            data.surface.counts.needsYou = data.surface.inlineCards.length;
+            const approved = body.decision === 'approve';
+            return json(route, {
+              ok: true,
+              proposal: {
+                ...(card ?? activeEscalationCard),
+                id: proposalId,
+                status: approved ? 'consumed' : 'rejected',
+              },
+              ...(approved
+                ? { task: { id: 'task-esc-dispatched', threadId: thread.id }, threadId: thread.id }
+                : {}),
+            });
+          });
+
+          // Reload steward view so it picks up the escalation surface immediately.
+          await page.reload();
+          await page.locator('.steward-messages [data-card-kind="escalation_approval"]').waitFor();
+          await page.evaluate((value) => document.documentElement.setAttribute('data-theme', value), theme);
+          const prefix = `${width}-${theme}`;
+
+          const chatCard = page.locator('.steward-messages [data-card-kind="escalation_approval"]').first();
+          const chatText = await chatCard.innerText();
+          assert.match(chatText, /单次跨目录授权/);
+          assert.match(chatText, /30 分钟内有效/);
+          assert.match(chatText, /demo-deploy\/service/);
+          assert.match(chatText, /完全访问权限/);
+          assert.doesNotMatch(chatText, /\bfull_access\b/, 'never leak raw permission enum');
+          assert.match(chatText, /将重启 :18980 并暂断活跃会话/);
+          assert.equal(await chatCard.locator('[data-escalation-full-path="true"]').count(), 0);
+          assert.equal(await chatCard.locator('[data-escalation-objective-body="true"]').count(), 0);
+
+          const chatDefaultOverflow = await page.evaluate(() => document.documentElement.scrollWidth - innerWidth);
+          const chatDefaultSub12 = await findSub12pxText(page);
+          assert.ok(chatDefaultOverflow <= 1, `no horizontal overflow on chat card (${chatDefaultOverflow}px)`);
+          assert.deepEqual(chatDefaultSub12, [], `no <12px text on chat escalation card: ${JSON.stringify(chatDefaultSub12)}`);
+
+          // Expand full path & full task objective <details>.
+          await chatCard.locator('[data-escalation-path-toggle="true"]').click();
+          await chatCard.locator('[data-escalation-full-path="true"]').waitFor();
+          assert.match(
+            await chatCard.locator('[data-escalation-full-path="true"]').innerText(),
+            /\/workspaces\/demo-deploy\/service/,
+          );
+          await chatCard.locator('[data-escalation-objective-toggle="true"]').click();
+          await chatCard.locator('[data-escalation-objective-body="true"]').waitFor();
+          assert.match(
+            await chatCard.locator('[data-escalation-objective-body="true"]').innerText(),
+            /验证 \/health 返回 200 OK/,
+          );
+          await snap(page, `${prefix}-escalation-chat-expanded`);
+          const chatExpandedOverflow = await page.evaluate(() => document.documentElement.scrollWidth - innerWidth);
+          const chatExpandedSub12 = await findSub12pxText(page);
+          assert.ok(chatExpandedOverflow <= 1, `no horizontal overflow with path & objective expanded (${chatExpandedOverflow}px)`);
+          assert.deepEqual(chatExpandedSub12, [], `no <12px text with path & objective expanded: ${JSON.stringify(chatExpandedSub12)}`);
+
+          // Open StewardBoard via standing topbar Matters entry, switch to needs_you lane, and verify count === 2.
+          assert.equal(await page.locator('[data-testid="steward-quiet-bar"]').count(), 0);
+          const boardEntry = page.locator('[data-testid="steward-board-entry"]');
+          assert.equal(await boardEntry.getAttribute('data-board-badge-lane'), 'needs_you');
+          assert.equal(await boardEntry.getAttribute('data-board-badge-count'), '2');
+          if (isPhone) await boardEntry.tap();
+          else await boardEntry.click();
+          const board = page.locator('[data-testid="steward-board"]');
+          await board.waitFor();
+          await board.locator('[data-board-jump="needs_you"]').click();
+          await board.locator('[data-card-kind="escalation_approval"]').nth(1).waitFor();
+          assert.equal(
+            (await board.locator('[data-lane-header-count="needs_you"]').innerText()).trim(),
+            '2',
+          );
+          await snap(page, `${prefix}-escalation-board-needs-you`);
+
+          const boardOverflow = await page.evaluate(() => document.documentElement.scrollWidth - innerWidth);
+          const boardSub12 = await findSub12pxText(page);
+          assert.ok(boardOverflow <= 1, `no horizontal overflow on StewardBoard (${boardOverflow}px)`);
+          assert.deepEqual(boardSub12, [], `no <12px text on StewardBoard: ${JSON.stringify(boardSub12)}`);
+
+          // 1) Trigger 409 escalation_expired on the second card -> verify clear error + disabled actions + refresh button.
+          const expiredCardEl = board.locator('[data-card-kind="escalation_approval"][data-proposal-id="esc-demo-expired"]');
+          await expiredCardEl.locator('[data-escalation-action="approve"]').click();
+          const expiredErr = expiredCardEl.locator('[data-escalation-error="expired"]');
+          await expiredErr.waitFor();
+          assert.match(await expiredErr.innerText(), /已过期/);
+          assert.equal(await expiredCardEl.locator('[data-escalation-action="approve"]').isDisabled(), true);
+          assert.equal(await expiredCardEl.locator('[data-escalation-refresh="true"]').count(), 1);
+          await expiredCardEl.scrollIntoViewIfNeeded();
+          await snap(page, `${prefix}-escalation-board-409-expired`);
+
+          // 2) Approve the active escalation card -> verify POST request, retained readback bar, and session jump button!
+          const approveCardEl = board.locator('[data-card-kind="escalation_approval"][data-proposal-id="esc-demo-approve"]');
+          await approveCardEl.locator('[data-escalation-action="approve"]').click();
+          const receiptEl = board.locator('[data-testid="escalation-approved-receipt"]');
+          await receiptEl.waitFor();
+          assert.match(await receiptEl.innerText(), /已批准本次并派发执行/);
+          const openSessionBtn = receiptEl.locator(`[data-escalation-open-thread="${thread.id}"]`);
+          assert.equal(await openSessionBtn.count(), 1);
+          assert.match(await openSessionBtn.innerText(), /查看派发会话/);
+          assert.ok(
+            requests.some(
+              (r) =>
+                r.path === '/api/steward/escalations/esc-demo-approve/decide' &&
+                r.method === 'POST' &&
+                r.body.decision === 'approve',
+            ),
+          );
+          await snap(page, `${prefix}-escalation-board-approved-readback`);
+
+          const approvedSub12 = await findSub12pxText(page);
+          assert.deepEqual(approvedSub12, [], `no <12px text in approved receipt: ${JSON.stringify(approvedSub12)}`);
+
+          // Click "查看派发会话" -> peeks the dispatched session.
+          await openSessionBtn.click();
+          await page.locator('.thread-peek, [data-testid="thread-peek"], .dock-panel').first().waitFor({ timeout: 5000 }).catch(() => undefined);
+
+          // 3) Goal Main Conversation entry (MainConversationDock) -> restore active card and verify in-place approval!
+          data.surface.inlineCards = [activeEscalationCard];
+          data.surface.counts.needsYou = 1;
+          await page.goto(daemon.base + `/#/thread/${thread.id}`);
+          await page.evaluate((value) => document.documentElement.setAttribute('data-theme', value), theme);
+          const dockCard = page.locator('.main-dock [data-card-kind="escalation_approval"]');
+          await dockCard.waitFor();
+          const dockOverflow = await page.evaluate(() => document.documentElement.scrollWidth - innerWidth);
+          const dockSub12 = await findSub12pxText(page, '.main-dock [data-card-kind="escalation_approval"]');
+          assert.ok(dockOverflow <= 1, `no horizontal overflow in Goal MainConversationDock (${dockOverflow}px)`);
+          assert.deepEqual(dockSub12, [], `no <12px text in Goal MainConversationDock escalation card: ${JSON.stringify(dockSub12)}`);
+          await snap(page, `${prefix}-escalation-goal-main-dock`);
+
+          await dockCard.locator('[data-escalation-action="approve"]').click();
+          const dockReceipt = page.locator('.main-dock [data-testid="escalation-approved-receipt"]');
+          await dockReceipt.waitFor();
+          assert.match(await dockReceipt.innerText(), /已批准本次并派发执行/);
+          assert.equal(await dockReceipt.locator(`[data-escalation-open-thread="${thread.id}"]`).count(), 1);
+          const dockReceiptSub12 = await findSub12pxText(page, '.main-dock [data-testid="escalation-approved-receipt"]');
+          assert.deepEqual(dockReceiptSub12, [], `no <12px text in Goal MainConversationDock receipt: ${JSON.stringify(dockReceiptSub12)}`);
+
+          assert.deepEqual(errors, [], `zero pageerror on ${prefix}`);
+          escalationAudit.push({
+            viewport: prefix,
+            chatDefaultOverflow,
+            chatExpandedOverflow,
+            boardOverflow,
+            dockOverflow,
+          });
+        } finally {
+          await context.close();
+        }
+      }
+    }
+    if (shots) {
+      writeFileSync(
+        join(shots, 'escalation-observations.json'),
+        JSON.stringify(
+          {
+            slice: '4B',
+            boundary: 'Built React + disposable daemon + Chromium; synthetic escalation_approval projection; public-safe paths (/workspaces/...).',
+            viewports: escalationAudit,
+          },
+          null,
+          2,
+        ),
+      );
+    }
+  },
+);

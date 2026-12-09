@@ -398,30 +398,102 @@ def test_pr_list_marks_source_incomplete_when_rest_files_are_still_truncated(
     assert "files" not in scan["pull_requests"][0]
 
 
-def test_exact_target_read_skips_lifecycle_queue_scan(monkeypatch) -> None:
+@pytest.mark.parametrize(
+    "comparison_state",
+    ["current", "stale_candidate", "wrong_head_parent", "unavailable", "changed_snapshot",
+     "draft_with_candidate", "draft_without_candidate", "missing_draft_state"],
+)
+def test_exact_target_reads_merge_comparison_without_scanning_queue(
+    comparison_state: str,
+) -> None:
     calls: list[list[str]] = []
+    repository = "owner/repo"
+    targets = [f"1@{HEAD_1}", f"2@{HEAD_2}"]
+    proposal_base, target_tip = "c" * 40, "d" * 40
+    rows = {
+        row["number"]: row | {
+            "baseRefName": "main", "isDraft": False, "url": f"https://github.com/{repository}/pull/{row['number']}",
+        }
+        for row in _rows()
+    }
 
     def fake(args: list[str], *, cwd: Path | None = None):
         calls.append(args)
+        assert "statusCheckRollup" not in ",".join(args)
+        if args[:2] == ["api", "graphql"]:
+            assert "isDraft" in next(arg for arg in args if arg.startswith("query="))
+            number = int(next(arg for arg in args if arg.startswith("number=")).split("=")[1])
+            snapshot = rows[number]
+            candidate_base = proposal_base if comparison_state == "stale_candidate" else target_tip
+            candidate_head = proposal_base if comparison_state == "wrong_head_parent" else snapshot["headRefOid"]
+            candidate = {
+                "oid": f"e{number:039x}",
+                "parents": {"totalCount": 2, "nodes": [
+                    {"oid": candidate_base}, {"oid": candidate_head},
+                ]},
+            }
+            current = snapshot | {
+                "baseRef": {"name": "main", "target": {"oid": target_tip}},
+                "potentialMergeCommit": None if comparison_state in {"unavailable", "draft_without_candidate"} else candidate,
+            }
+            if comparison_state == "changed_snapshot":
+                current["baseRefOid"] = target_tip
+            if comparison_state in {"draft_with_candidate", "draft_without_candidate"}:
+                current["isDraft"] = True
+            if comparison_state == "missing_draft_state":
+                current.pop("isDraft")
+            return {"data": {"repository": {"pullRequest": current}}}
         assert args[:2] == ["pr", "view"]
         requested_fields = set(args[args.index("--json") + 1].split(","))
         if "number" in requested_fields:
-            return _rows()[int(args[2]) - 1]
+            return dict(rows[int(args[2])])
         return _fake_run_gh_json(args, cwd=cwd)
 
-    scan = github_source_module.scan_github_pull_request_targets(
-        repository="owner/repo",
-        exact_heads=[f"1@{HEAD_1}", f"2@{HEAD_2}"],
-        run_gh_json=fake,
-    )
+    def scan_targets():
+        return github_source_module.scan_github_pull_request_targets(
+            repository=repository, exact_heads=targets, run_gh_json=fake, wait_for_ci=False,
+        )
 
+    if comparison_state in {"changed_snapshot", "draft_with_candidate", "draft_without_candidate", "missing_draft_state"}:
+        with pytest.raises(RuntimeError, match="changed during merge comparison read"):
+            scan_targets()
+        return
+    scan = scan_targets()
     assert scan["complete"] is True
     assert scan["mode"] == "exact_targets"
-    assert scan["requested_exact_heads"] == [f"1@{HEAD_1}", f"2@{HEAD_2}"]
+    assert scan["requested_exact_heads"] == targets
     assert [row["number"] for row in scan["pull_requests"]] == [1, 2]
-    assert len(calls) == 4
-    assert all(call[:2] == ["pr", "view"] for call in calls)
-    assert not any(call[:2] == ["pr", "list"] for call in calls)
+    assert [call[:2] for call in calls] == [["pr", "view"], ["pr", "view"], ["api", "graphql"]] * 2
+
+    packet = pr_review_module.build_pr_review_packet(
+        pull_requests=scan["pull_requests"], repository=repository, limit=2,
+        source="github_cli_exact_targets", source_scan=scan,
+        target_exact_heads=targets, wait_for_ci=False,
+    )
+    for row in packet["pull_requests"]:
+        assert row["base_oid"] == proposal_base
+        assert row["scale"]["changed_files"] == 1
+        assert row["review_action_kind"] == "review_pull_request_exact_head"
+        assert row["repository"] == repository
+        assert row["review_plan"]["target"]["repository"] == repository
+        assert row["review_plan"]["result_template"]["target_repository"] == repository
+        proposal_commands = [
+            command for command in row["evidence_commands"] if command.startswith("gh pr ")
+        ]
+        assert len(proposal_commands) == 4
+        assert all(f" --repo {repository} " in command for command in proposal_commands)
+        comparison_commands = [command for command in row["evidence_commands"] if "FETCH_HEAD" in command]
+        if comparison_state == "current":
+            merge_oid = f"e{row['number']:039x}"
+            assert row["merge_comparison"] == {
+                "base_oid": target_tip, "head_oid": row["head_oid"], "merge_oid": merge_oid,
+            }
+            assert len(comparison_commands) == 1
+            assert f'"{merge_oid} {target_tip} {row["head_oid"]}"' in comparison_commands[0]
+            assert comparison_commands[0] in pr_review_module.render_pr_review_markdown(packet)
+        else:
+            assert "merge_comparison" not in row
+            assert comparison_commands == []
 
 
 def test_exact_target_read_fails_closed_when_remote_head_changed(
@@ -530,6 +602,83 @@ def _full_review_body(
             else "Request changes conclusion (author-owned PR; GitHub blocks formal self-review)"
         ) + "\n\n"
     return fallback + (Path(__file__).parents[1] / "examples/fixtures/pr-review.body.md").read_text().replace("HEAD_OID", head).replace("VERDICT", verdict)
+
+
+@pytest.mark.parametrize("failures", [1, 2])
+@pytest.mark.parametrize("exact_target", [False, True])
+@pytest.mark.parametrize("approved", [False, True])
+def test_required_review_history_recovers_without_inventing_coverage(
+    monkeypatch, failures: int, exact_target: bool, approved: bool,
+) -> None:
+    author = "automation"
+    verdict = "APPROVE" if approved else "REQUEST_CHANGES"
+    existing = _full_review_body(HEAD_1, verdict=verdict, author_fallback=True)
+    body = "Reviewer: model_agent · gpt-6.2-sol · OpenAI · runtime_reported\n\n" + existing
+    listed = _rows()[0] | {"author": {"login": author}, "reviewDecision": "REVIEW_REQUIRED"}
+    review = {
+        "author": {"login": author}, "commit": {"oid": HEAD_1},
+        "state": "COMMENTED", "body": body, "submittedAt": "2026-08-12T01:00:00Z",
+    }
+    history_attempts = 0
+
+    def github(args, *, cwd=None):
+        nonlocal history_attempts
+        assert "statusCheckRollup" not in ",".join(args)
+        if args[:2] == ["pr", "list"]:
+            return [dict(listed)]
+        if args[:3] == ["api", "--paginate", "--slurp"]:
+            assert args[-1] == "repos/owner/repo/pulls/1/reviews?per_page=100"
+            history_attempts += 1
+            if history_attempts <= failures:
+                raise OSError("review history unavailable")
+            return [[{
+                "id": 19, "commit_id": HEAD_1, "state": "COMMENTED", "body": body,
+                "submitted_at": review["submittedAt"],
+                "user": {"login": author, "type": "User"},
+                "html_url": "https://github.com/owner/repo/pull/1#pullrequestreview-19",
+            }]]
+        if "reviews" in args[args.index("--json") + 1].split(","):
+            return _fake_run_gh_json(args, cwd=cwd) | {"reviews": [review]}
+        return dict(listed)
+
+    if exact_target:
+        def read():
+            return github_source_module.scan_github_pull_request_targets(
+                repository="owner/repo", exact_heads=[f"1@{HEAD_1}"],
+                run_gh_json=github, wait_for_ci=False, model_review_coverage=True,
+            )
+
+        if failures == 2:
+            with pytest.raises(RuntimeError, match="detail read was incomplete"):
+                read()
+            assert history_attempts == 2
+            return
+        scan = read()
+    else:
+        monkeypatch.setattr(pr_review_module, "_run_gh_json", github)
+        scan = pr_review_module.scan_github_pull_requests(
+            repo="owner/repo", limit=10, wait_for_ci=False, model_review_coverage=True,
+        )
+
+    recovered = failures == 1
+    assert history_attempts == 2
+    assert scan["complete"] is recovered
+    assert scan["states"][0]["detail_read_failures"] == (0 if recovered else 1)
+    packet = pr_review_module.build_pr_review_packet(
+        pull_requests=scan["pull_requests"], repository="owner/repo", limit=10,
+        source="fixture", source_scan=scan, reviewer_login=author,
+        reviewer_model_family="gpt", wait_for_ci=False,
+    )
+    item = packet["pull_requests"][0]
+    assert item["review_conclusion"]["verdict"] == verdict
+    assert packet["result_completeness"]["complete"] is recovered
+    if recovered:
+        expected = "qualify_pull_request_merge_readiness" if approved else "rereview_pull_request_exact_head"
+        assert item["review_action_kind"] == expected
+    else:
+        assert item["review_action_kind"] is None
+        assert item["review_plan"] is None
+        assert "retry" in item["review_goal"]
 
 
 
@@ -683,7 +832,7 @@ def test_merge_readiness_cli_reads_live_pr_and_threads(
     monkeypatch.setattr(
         pr_review_cli_module,
         "fetch_github_pull_request",
-        lambda *, repo, number: _merge_ready_pr(),
+        lambda *, repo, number, **_kwargs: _merge_ready_pr(),
     )
     monkeypatch.setattr(
         pr_review_cli_module,
@@ -793,6 +942,8 @@ def test_live_queue_reuses_readiness_with_versioned_detail_query(
     def github(args: list[str], *, cwd: Path | None = None):
         del cwd
         calls.append(args)
+        if args[:1] == ["api"] and len(args) > 1 and "contents/.loopx/pr-review-profile.json" in args[1]:
+            raise RuntimeError("HTTP 404: Not Found")
         fields = args[args.index("--json") + 1].split(",")
         result = {key: pr.get(key) for key in fields}
         if args[:2] == ["pr", "list"]:
@@ -1418,6 +1569,8 @@ def test_merge_readiness_cli_retains_matrix_checks_without_job_identity(
     def github(args, *, cwd=None):
         if args[:2] == ["pr", "view"]:
             return dict(pr)
+        if args[:1] == ["api"] and len(args) > 1 and "contents/.loopx/pr-review-profile.json" in args[1]:
+            raise RuntimeError("HTTP 404: Not Found")
         assert args[:2] == ["api", "graphql"], args
         return {}  # The provider did not supply complete suite provenance.
 

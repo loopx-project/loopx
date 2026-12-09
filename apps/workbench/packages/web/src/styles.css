@@ -2972,7 +2972,8 @@ html.list-open body {
 }
 
 .composer-box.collapsed .composer-bar > .pop,
-.composer-box.collapsed .composer-bar > .composer-add {
+.composer-box.collapsed .composer-bar > .composer-add,
+.composer-box.collapsed .composer-bar > .steward-mention-btn {
   order: -1;
 }
 
@@ -3654,7 +3655,8 @@ a.pop-item {
    piles up under our own menu. The callout is turned off wherever text can be picked; selection
    itself — handles, highlighting — is untouched, and our menu still follows it. */
 .thread,
-.thread * {
+.thread *,
+.steward-messages * {
   -webkit-touch-callout: none;
 }
 
@@ -4235,12 +4237,20 @@ input.picker-search {
   font-weight: 550;
 }
 
-.connect-field {
-  margin-bottom: 8px;
+.connect-recovery p {
+  margin: 0;
 }
 
-.connect-dialog .field-hint {
-  margin-bottom: 18px;
+.connect-recovery p + p {
+  margin-top: 5px;
+}
+
+.connect-field {
+  margin-top: 6px;
+}
+
+.connect-dialog .field-hint.bad {
+  margin: -10px 0 18px;
 }
 
 .connect-spinner {
@@ -13672,13 +13682,13 @@ button.trace-step-head:hover { background: var(--hover); }
 .child-report-status.completed { color: var(--positive); }
 .child-report-status.needs_user { color: var(--warn); }
 .child-report-status.failed { color: var(--danger); }
-.child-report-toggle { flex: none; display: inline-flex; color: var(--faint); transition: transform 0.15s; }
-.child-report-toggle.open { transform: rotate(180deg); }
+.child-report-toggle { flex: none; display: inline-flex; color: var(--faint); }
 .child-report-open { flex: none; padding: 1px 6px; border: 0; border-radius: var(--radius-sm); background: none; color: var(--muted); font: inherit; font-size: 12px; cursor: pointer; }
 .child-report-open:hover { background: var(--hover); color: var(--text); }
 .child-report-list { list-style: none; margin: 4px 0 4px 12px; padding: 4px 0 4px 10px; border-left: 1px solid var(--border); display: flex; flex-direction: column; gap: 4px; }
-.child-report-item { display: flex; align-items: center; gap: 6px; min-width: 0; font-size: 12.5px; line-height: 1.45; }
-.child-report-item-title { min-width: 0; flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); opacity: 0.84; }
+.child-report-item { display: flex; align-items: baseline; flex-wrap: wrap; gap: 6px; min-width: 0; font-size: 12.5px; line-height: 1.45; }
+.child-report-item .child-report-dot { align-self: center; }
+.child-report-item-title { min-width: 0; flex: 0 1 auto; overflow-wrap: anywhere; color: var(--text); opacity: 0.84; }
 @media (max-width: 640px) {
   .child-report-line { min-height: 38px; padding: 4px 6px; }
   .child-report-open { min-height: 32px; padding: 4px 8px; }
@@ -15966,13 +15976,13 @@ body:has(.menu-float) .pop-panel.overview-dock { opacity: 0; pointer-events: non
   bottom: 0;
   z-index: 6;
   pointer-events: none;
-  padding: 0 16px calc(12px + var(--safe-bottom));
+  padding: 8px 16px calc(14px + var(--safe-bottom));
 }
 .steward-composer-slot::before {
   content: '';
   position: absolute;
-  inset: -40px 0 0;
-  background: linear-gradient(transparent, var(--bg) 40px);
+  inset: -20px 0 0;
+  background: linear-gradient(transparent, var(--bg) 20px);
   pointer-events: none;
 }
 .steward-composer-inner {
@@ -15988,9 +15998,6 @@ body:has(.menu-float) .pop-panel.overview-dock { opacity: 0; pointer-events: non
   margin-inline: auto;
   padding: 0;
   pointer-events: auto;
-}
-.steward-composer textarea {
-  max-height: 180px;
 }
 /* Pending Goals float as a quiet frosted thumb chip above the steward composer until tapped. */
 .steward-asks {
@@ -16129,12 +16136,10 @@ body:has(.menu-float) .pop-panel.overview-dock { opacity: 0; pointer-events: non
 @media (max-width: 640px) {
   .overview-goal-actions .overview-more,
   .overview-goal-actions .goal-lifecycle { min-height: 32px; }
-  .steward-composer-slot { padding: 0 12px calc(8px + var(--safe-bottom)); }
   .steward-ask-orb { min-height: 36px; padding: 0 10px; font-size: 12.5px; }
   .steward-tray { max-height: min(44dvh, 360px); display: flex; flex-direction: column; }
   .steward-tray-body { max-height: min(38dvh, 310px); flex: 1 1 auto; min-height: 0; }
   .steward-tray .main-dock-close { width: 44px; height: 44px; }
-  .steward-mention-btn { min-height: 36px; }
   .steward-tray-row, .steward-tray-more { min-height: 42px; }
 }
 
@@ -16179,7 +16184,7 @@ body:has(.menu-float) .pop-panel.overview-dock { opacity: 0; pointer-events: non
   gap: 10px;
   width: min(560px, calc(100% - 40px));
   margin: 0 auto;
-  padding: 64px 0 calc(116px + 6vh);
+  padding: 24px 0 calc(96px + 6vh);
   text-align: center;
 }
 .steward-greeting-mark { display: inline-flex; align-items: center; justify-content: center; margin-bottom: 2px; }
@@ -16205,15 +16210,25 @@ body:has(.menu-float) .pop-panel.overview-dock { opacity: 0; pointer-events: non
   overflow-y: auto;
   overscroll-behavior: contain;
   /* The column is centred by padding, not by narrowing the box, so the scrollbar is the pane's own.
-     Top & bottom clearances let messages sit cleanly below the floating glass topbar and above the composer. */
-  padding: calc(70px + var(--safe-top, 0px)) max(16px, calc((100% - var(--content-w)) / 2)) var(--steward-composer-clearance, calc(136px + var(--safe-bottom, 0px)));
-  scroll-padding-bottom: var(--steward-composer-clearance, calc(136px + var(--safe-bottom, 0px)));
+     Top & bottom clearances match regular chat's 24px rhythm and dynamically clear the composer. */
+  padding: 24px max(16px, calc((100% - var(--content-w)) / 2)) var(--steward-composer-clearance, calc(96px + var(--safe-bottom, 0px)));
+  scroll-padding-bottom: var(--steward-composer-clearance, calc(96px + var(--safe-bottom, 0px)));
   scrollbar-gutter: stable;
   scrollbar-width: thin;
   scrollbar-color: var(--border-strong) transparent;
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 16px;
+}
+
+@media (min-width: 900px) {
+  .steward-composer-slot {
+    padding: 8px 24px 18px;
+  }
+  .steward-messages {
+    padding-left: max(24px, calc((100% - var(--content-w)) / 2));
+    padding-right: max(24px, calc((100% - var(--content-w)) / 2));
+  }
 }
 
 /* The greeting replaces the pane; flex above would otherwise out-shout [hidden]. */
@@ -16221,15 +16236,6 @@ body:has(.menu-float) .pop-panel.overview-dock { opacity: 0; pointer-events: non
 
 /* The thread's own rows carry the conversation; the only addition is the live answer's cue. */
 .steward-chat .row.assistant.streaming .markdown { opacity: 0.9; }
-
-.steward-steps {
-  margin: 0;
-  padding: 0;
-  list-style: none;
-  color: var(--faint);
-  font-size: 12px;
-}
-.steward-steps li::before { content: '· '; }
 
 .goal-lifecycle-confirm { max-width: 420px; }
 .goal-lifecycle-summary { margin: 0 0 8px; font-size: 14px; }
@@ -16248,12 +16254,9 @@ body:has(.menu-float) .pop-panel.overview-dock { opacity: 0; pointer-events: non
 /* The current Goal at the top of the shared overview. */
 .loopx-group-head { cursor: default; }
 .loopx-group-head:hover { background: none; }
-.loopx-group-body { gap: 4px; padding: 2px 7px 7px; }
-.loopx-group-head .loopx-group-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); font-size: 13px; }
+.loopx-group-body { gap: 6px; padding: 0; }
 .loopx-group-name.gone { text-decoration: line-through; color: var(--muted); }
-.loopx-group-head .overview-summary { flex: none; max-width: 45%; overflow: hidden; text-overflow: ellipsis; }
-.loopx-group-line, .loopx-group-note { margin: 0; font-size: 12px; line-height: 1.4; color: var(--muted); }
-.loopx-group-open { margin-left: auto !important; }
+.loopx-group-line, .loopx-group-note { margin: 0; font-size: 12px; line-height: 1.45; color: var(--muted); }
 
 /* wb-sessions: the grey line above the composer while the desktop app still wakes this conversation. */
 .loopx-driven { margin: 0 4px 6px; font-size: 12px; line-height: 1.45; color: var(--muted); }

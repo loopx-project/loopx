@@ -250,16 +250,27 @@ test("a delegation-only review retains its admitted revision instead of borrowin
     obligation_id: selected, agent_id: "reviewer", trigger_count: 1,
     triggers: [{kind, frontier_revision: oldRevision}], stop_condition: "Stay in scope."};
   const receipt = projectReplanSemantics({operation: "receipt_review_source", agent_id: "reviewer", obligation: source});
-  assert.deepEqual(receipt.review_source, {kind, frontier_revision: oldRevision, stop_condition: source.stop_condition});
+  assert.deepEqual(receipt.review_source, {kind, trigger_checkpoints: `${kind}:${oldRevision}`, stop_condition: source.stop_condition});
   const live = {...source, obligation_id: "replan-0000000000000002", triggers: [{kind, frontier_revision: newRevision}]};
   const request = {operation: "receipt_bound_obligation", guard_scoped: true, selected_obligation_id: selected,
     agent_id: "reviewer", replay_phase: "open", current_obligation: live, transition_candidates: []};
   const restored = projectReplanSemantics({...request, receipt_review: receipt.review_source});
   assert.equal((restored.obligation as JsonObject).obligation_id, selected);
   assert.deepEqual((restored.obligation as JsonObject).triggers, source.triggers);
+  const successor = {operation: "receipt_bound_successor_review", agent_id: "reviewer",
+    selected_obligation_id: selected};
+  assert.deepEqual(projectReplanSemantics({...successor, receipt_review: receipt.review_source}), restored);
+  for (const receipt_review of [{kind, stop_condition: source.stop_condition},
+    {kind: "monitor_no_change_streak", stop_condition: source.stop_condition}]) {
+    assert.deepEqual(projectReplanSemantics({...successor, receipt_review}), {obligation: null});
+  }
+  const digestOnly = {kind, trigger_checkpoints: `${kind}:${oldRevision}`,
+    stop_contract_id: AUTONOMOUS_REPLAN_DEFAULT_STOP_CONTRACT_ID,
+    stop_condition_sha256: createHash("sha256").update(AUTONOMOUS_REPLAN_DEFAULT_STOP_CONDITION).digest("hex")};
+  assert.throws(() => projectReplanSemantics({...successor, receipt_review: digestOnly}), /identity conflicts/);
   for (const frontier_revision of [undefined, "a".repeat(64) + ":0", "a".repeat(64) + ":9007199254740992"]) {
     assert.throws(() => projectReplanSemantics({...request,
-      receipt_review: {kind, stop_condition: source.stop_condition, frontier_revision}}), /identity conflicts/);
+      receipt_review: {kind, stop_condition: source.stop_condition, trigger_checkpoints: `${kind}:${frontier_revision}`}}), /identity conflicts/);
   }
 });
 

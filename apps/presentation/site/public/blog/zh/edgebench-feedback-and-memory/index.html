@@ -163,5 +163,8 @@
 <h3 id="control-worker-separation">9.3 下一阶段演进：Control Session 与 Worker Session 分离及元推理决策核</h3>
 <p>从第一层目标迈向第二层帕累托最优，我们的架构结论很明确：一方面通过 <strong><code>Control Session</code> 与 <code>Worker Session</code> 解耦（<code>C1–C6</code>，<a href="https://github.com/loopx-project/loopx/pull/8266">#8266</a> / <a href="https://github.com/loopx-project/loopx/pull/8304">#8304</a>）</strong>，把 Replan、Stride 选择与回执写回移入独立控制会话，让主执行会话保持零控制面污染的 KV 缓存与连续代码专注力；另一方面将控制面升级为<strong>计算选择与元推理决策核（Selecting Computations）</strong>，结合计算价值（VoC）、风险敏感 Yardstick（最差算例预算余量 + 保序校准）与跨族切换触发器，把每一分控制预算精准花在能改变下一步实验方向的地方。</p>
 </section><footer><p>数值分别保留各历史模型、版本、窗口与有效性边界。公开实现：<a href="https://github.com/loopx-project/loopx">LoopX</a>。早期详细记录保留在<a href="https://github.com/loopx-project/loopx/blob/a9a720db/apps/presentation/site/public/blog/zh/edgebench-feedback-and-memory/index.html">上一版文章</a>。这里不发布原始轨迹、隐藏评测材料、运行时凭证或私有操作上下文。</p></footer>
+
+<section class="article-comments" id="comments" aria-labelledby="comments-heading" data-article-slug="edgebench-feedback-and-memory" data-comments-lang="zh-CN"><div class="article-comments-header"><h2 id="comments-heading">评论</h2><a class="article-comments-link" href="https://github.com/loopx-project/loopx/discussions/categories/general" target="_blank" rel="noopener noreferrer">GitHub Discussions ↗</a></div><div class="article-comments-thread"></div><p class="article-comments-status" hidden></p><noscript><p class="article-comments-fallback">请前往 <a href="https://github.com/loopx-project/loopx/discussions/categories/general" target="_blank" rel="noopener noreferrer">GitHub Discussions</a> 使用 GitHub 账号登录并评论。</p></noscript></section>
+<script type="module" src="../../blog-comments.js"></script>
 </main></body>
 </html>

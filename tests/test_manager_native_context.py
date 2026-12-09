@@ -395,3 +395,100 @@ def test_managed_manager_workspace_deduplicates_instructions_and_primes_subseque
     )
     assert turn1_primed.endswith("Operator user message:\nFollow up" + CHAT_RESPONSE_EXAMPLE_SUFFIX)
     assert len(turn1_primed.encode()) < 1_200
+
+
+@pytest.mark.parametrize("mode", ["trusted_ordinary", "trusted_loopx_request", "env_off", "config_off", "restricted", "review"])
+def test_prepare_turn_context_slims_trusted_owner_antigravity_and_preserves_off_parity(
+    tmp_path, monkeypatch, mode,
+):
+    from types import SimpleNamespace
+
+    from loopx.capabilities.machine_configuration.builtins import build_builtin_machine_configuration_registry
+    from loopx.capabilities.machine_configuration.store import configure_machine_configuration
+    from loopx.capabilities.native_chat.manager_context import NATIVE_ON_DEMAND_MANAGER_GUIDANCE
+    from loopx.chat import coordination
+    from loopx.chat import manager_context as chat_manager_context
+
+    monkeypatch.delenv("LOOPX_CONTEXT_DELIVERY", raising=False)
+    if mode == "env_off":
+        monkeypatch.setenv("LOOPX_CONTEXT_DELIVERY", "off")
+    elif mode == "config_off":
+        registry = build_builtin_machine_configuration_registry()
+        configuration = {
+            "schema_version": "loopx_machine_configuration_v0",
+            "namespaces": {
+                "context_delivery": {
+                    "schema_version": "context_delivery_machine_defaults_v0",
+                    "mode": "on",
+                    "antigravity_mode": "off",
+                },
+            },
+        }
+        plan = configure_machine_configuration(
+            runtime_root=tmp_path, configuration=configuration, registry=registry, execute=False,
+        )
+        configure_machine_configuration(
+            runtime_root=tmp_path, configuration=configuration, registry=registry,
+            execute=True, expected_plan_revision=plan["plan_revision"],
+        )
+
+    adapter = _adapter("restricted" if mode == "restricted" else "trusted_owner")
+    if mode == "review":
+        adapter._read_only_review = True
+
+    captured_calls: list[dict[str, object]] = []
+
+    def fake_collect(registry_path, session, runtime_root, scope_resolver, **kwargs):
+        captured_calls.append(dict(kwargs))
+        return {
+            "schema_version": "manager_turn_context_v1",
+            "snapshot_id": "snap-1",
+            "coverage": {"complete": True},
+            "goals": [],
+            "context_delegation": {"source_id": "req-1", "targets": []},
+        }
+
+    monkeypatch.setattr(chat_manager_context, "collect_manager_turn_context", fake_collect)
+    turn_payload = (
+        {"message": "Run loopx request", "loopx_request": {"kind": "status"}}
+        if mode == "trusted_loopx_request"
+        else {"message": "Explain PR 10166"}
+    )
+    events: list[tuple[str, object]] = []
+    store = SimpleNamespace(
+        root=tmp_path / "chat",
+        load_turn=lambda _sid, _tid: turn_payload,
+        append_event=lambda _sid, _tid, *, kind, payload: events.append((kind, payload)),
+        load_session=lambda _sid: {"session_id": "s1", "status": "ready", "goal_id": "loopx-manager", "channel_id": "manager"},
+    )
+    store.root.mkdir(parents=True, exist_ok=True)
+    controller = SimpleNamespace(
+        store=store,
+        coordination_runtime_root=tmp_path,
+        registry_path=tmp_path / "registry.json",
+        manager_scope_resolver=None,
+        project_contexts=SimpleNamespace(conversation_bindings=SimpleNamespace()),
+    )
+    session = {"session_id": "s1", "goal_id": "loopx-manager", "channel_id": "manager"}
+    scope = {"kind": "owner_portfolio", "private_conversation": True, "bound_steward": True}
+
+    _, result = coordination.prepare_turn_context(
+        controller,
+        adapter,
+        session,
+        "t1",
+        lambda phase, payload: events.append((phase, payload)),
+        scope=scope,
+    )
+    assert len(captured_calls) == 1
+    call = captured_calls[0]
+    assert result["schema_version"] == "manager_turn_context_v1"
+    if mode == "trusted_ordinary":
+        assert call == {"include_details": False, "read_goal_status": False, "remote_evidence": False}
+        assert result["native_shell_read_guidance"] == NATIVE_ON_DEMAND_MANAGER_GUIDANCE
+    elif mode == "trusted_loopx_request":
+        assert call == {"include_details": False, "remote_evidence": False}
+        assert result["native_shell_read_guidance"] == NATIVE_ON_DEMAND_MANAGER_GUIDANCE
+    else:
+        assert call == {"remote_evidence": True}
+        assert "native_shell_read_guidance" not in result
