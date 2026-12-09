@@ -9,9 +9,11 @@ from urllib.request import Request, urlopen
 
 import pytest
 
+from loopx.capabilities.explore import measurements as measurement_transport
+
 from loopx.capabilities.explore.result_log import (
     append_explore_result_event, build_explore_finding_event, build_explore_node_event,
-    explore_result_log_path,
+    explore_result_log_path, read_recent_explore_findings,
 )
 from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
 from loopx.control_plane.todos.contract import (
@@ -476,3 +478,48 @@ def test_execution_feedback_survives_http_and_lark_readback_after_disable(tmp_pa
         server.shutdown()
         worker.join(timeout=5)
         server.server_close()
+
+
+def test_recent_measurements_use_one_batch_and_still_verify_persisted_rows(tmp_path, monkeypatch):
+    log = tmp_path / "explore-result-log.jsonl"
+    metric = {
+        "metric": "quality", "unit": "points", "higher_is_better": True,
+        "comparison_scope": "validation:fixed", "input_revision": "dataset-v1",
+        "evaluation_ref": "evaluator:v1", "candidate_ref": "candidate:a",
+        "evidence_ref": "result:a",
+    }
+    events = [
+        build_explore_finding_event(
+            goal_id="measured", node_id="question", finding_id=f"finding_{value}",
+            title=f"Measured observation {value}", status="confirmed",
+            evidence_refs=["result:a"], measurements=[{**metric, "value": value}],
+        ) for value in (8, 12)
+    ]
+    def write_rows(rows):
+        log.write_text("".join(json.dumps(row) + "\n" for row in rows))
+
+    original = measurement_transport.effect_runtime_result
+    requests = []
+    def observe(method, params):
+        requests.append((method, params))
+        return original(method, params)
+
+    monkeypatch.setattr(measurement_transport, "effect_runtime_result", observe)
+    write_rows(events)
+    rows, partial = read_recent_explore_findings(log, goal_id="measured")
+    assert partial is False
+    assert [row["event_id"] for row in rows] == [event["event_id"] for event in events]
+    assert [row["measurements"] for row in rows] == [[{**metric, "value": 8}], [{**metric, "value": 12}]]
+    assert read_recent_explore_findings(log, goal_id="measured") == (rows, False)
+    assert requests == [("explore.measurements.normalize", {
+        "measurement_groups": [[{**metric, "value": 8}], [{**metric, "value": 12}]],
+    })]
+
+    altered = {**events[-1], "measurements": [{**metric, "value": 99}]}
+    write_rows([events[0], altered])
+    with pytest.raises(ValueError, match="not canonical"):
+        read_recent_explore_findings(log, goal_id="measured")
+
+    write_rows(events)
+    with pytest.raises(ValueError, match="different goal"):
+        read_recent_explore_findings(log, goal_id="another-goal")
