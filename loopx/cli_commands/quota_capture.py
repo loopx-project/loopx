@@ -742,7 +742,9 @@ def capture_decision(directory: Path | None, payload: dict[str, object], *,
             "already exist. Do not treat this as missing admission or blindly rerun "
             f"the guard. Inspect the existing Turn receipt. Capture directory: {directory}"
         ) from exc
-    if native_context and args is not None and args.quota_command == "should-run" and payload.get("ok") is True:
+    # A prepared readback keeps the Host's original claim source.
+    if (native_context and args is not None and args.quota_command == "should-run"
+            and payload.get("ok") is True and not getattr(args, "prepared_capture_reference", False)):
         from ..control_plane.turn_driver.codex_context import record_native_claim_source
 
         try:
