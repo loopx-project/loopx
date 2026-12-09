@@ -3,13 +3,14 @@ import {
   type DomainPackQualificationInput,
   type DomainPackQualificationReceipt,
   type DomainPackViolation,
+  type MountedVerifyTreePackSummary,
   domainPackManifestRequiresZeroEgress,
   qualifyDomainPackExecution,
   validateDomainPackManifest,
 } from "../domain_pack/manifest.ts";
-import { evaluateVerifyTreeDrift } from "./drift_guard.ts";
+import { evaluateVerifyTreeDrift, observeExternalVerifyTreeBinding } from "./drift_guard.ts";
 import { type LocalVerifyTreeWorkspace, withLocalVerifyTreeWorkspace } from "./local_workspace.ts";
-import type { DomainVerifyTreePack, DriftFinding } from "./types.ts";
+import type { DomainVerifyTreePack, DriftFinding, ExternalPackBinding } from "./types.ts";
 
 export interface DomainPackTreeValidationResult {
   readonly ok: boolean;
@@ -61,6 +62,8 @@ function checkTreeBinding(manifest: DomainPackManifest, tree: DomainVerifyTreePa
 export interface DomainPackOperatorHost<Input, Output> {
   readonly workspace: { readonly repository: string; readonly commit: string };
   readonly qualification: Omit<DomainPackQualificationInput, "manifest">;
+  /** Trusted host configuration for an isolated external mount. */
+  readonly externalVerifyTree?: ExternalPackBinding;
   readonly operator: {
     readonly manifestDigest: string;
     readonly capabilityId: string;
@@ -68,10 +71,62 @@ export interface DomainPackOperatorHost<Input, Output> {
   };
 }
 
+type OperatorRefusal = {
+  readonly ok: false;
+  readonly violations: readonly DomainPackViolation[];
+  readonly findings: readonly DriftFinding[];
+};
+
 export type DomainPackOperatorResult<Output> =
-  | { readonly ok: false; readonly violations: readonly DomainPackViolation[]; readonly findings: readonly DriftFinding[] }
+  | OperatorRefusal
   | { readonly ok: true; readonly qualification: DomainPackQualificationReceipt;
+      readonly observedExternalVerifyTree?: MountedVerifyTreePackSummary;
       readonly commit: string; readonly output: Output };
+
+function qualifyExternalMount(
+  manifest: DomainPackManifest,
+  binding: ExternalPackBinding,
+  env: Readonly<Record<string, string | undefined>>,
+): OperatorRefusal | { readonly ok: true; readonly observation: MountedVerifyTreePackSummary } {
+  const expected = manifest.verify_tree_pack;
+  const refuse = (code: string, message: string, findings: readonly DriftFinding[] = []): OperatorRefusal => ({
+    ok: false,
+    violations: [{ code, field: "verify_tree_pack", message }],
+    findings,
+  });
+  if (
+    expected.pack_id !== binding.pack_id ||
+    !expected.tiers.some((tier) => tier === binding.tier) ||
+    !expected.tiers.every((tier) => tier === "L0_core" || tier === "L1_public" || tier === binding.tier) ||
+    !binding.pinned_revision ||
+    !binding.manifest_sha256
+  ) {
+    return refuse(
+      "domain_verify_tree_external_binding_mismatch",
+      "The host binding must cover the required external tier and pin the checkout and manifest.",
+    );
+  }
+
+  const { result, findings } = observeExternalVerifyTreeBinding(binding, env);
+  if (result.status === "skipped_unmounted_public_contributor") {
+    return refuse("verify_tree_pack_not_mounted", "The required host VerifyTree checkout is unavailable.");
+  }
+  if (result.status !== "passed" || !result.actual_revision || !result.actual_manifest_sha256) {
+    return refuse(
+      "verify_tree_pack_unverified", "The host VerifyTree checkout did not match its pinned binding.", findings,
+    );
+  }
+  return {
+    ok: true,
+    observation: {
+      pack_id: result.pack_id,
+      status: "mounted_verified",
+      pinned_revision: result.actual_revision,
+      manifest_sha256: result.actual_manifest_sha256,
+      tiers: [result.tier],
+    },
+  };
+}
 
 /**
  * Dispatch a registered read-only operator after declaration and live
@@ -123,13 +178,24 @@ export async function runDomainPackOperator<Input, Output>(
       }],
     };
   }
-  const qualification = qualifyDomainPackExecution({ ...host.qualification, manifest });
+  const external = host.externalVerifyTree === undefined
+    ? undefined
+    : qualifyExternalMount(manifest, host.externalVerifyTree, host.qualification.env ?? {});
+  if (external?.ok === false) {
+    return external;
+  }
+  const qualification = qualifyDomainPackExecution({
+    ...host.qualification,
+    manifest,
+    ...(external === undefined ? {} : { mounted_verify_tree_packs: [external.observation] }),
+  });
   if (!qualification.qualified) {
     return { ok: false, findings: [], violations: qualification.violations };
   }
   return withLocalVerifyTreeWorkspace(host.workspace, async (workspace) => ({
     ok: true,
     qualification,
+    ...(external === undefined ? {} : { observedExternalVerifyTree: external.observation }),
     commit: workspace.commit,
     output: await operator.run(request.input, workspace),
   }));

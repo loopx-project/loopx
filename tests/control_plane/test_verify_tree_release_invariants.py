@@ -1223,14 +1223,18 @@ def test_verify_tree_workspace_guard_replan_precedence_and_bounce_escalation(
     ],
 )
 def test_domain_pack_tree_checks_manifest_binding_without_running_leaves(
-    pack_id: str, invariant: str
+    pack_id: str, invariant: str, tmp_path: Path,
 ) -> None:
     module = (REPO_ROOT / "loopx/control_plane/verify_tree/index.ts").as_uri()
     script = f"""
       import assert from "node:assert/strict";
+      import {{ execFileSync }} from "node:child_process";
+      import {{ createHash }} from "node:crypto";
+      import {{ existsSync, mkdirSync, writeFileSync }} from "node:fs";
+      import {{ join }} from "node:path";
       import {{ runDomainPackOperator, validateDomainPackTree }} from {json.dumps(module)};
       import {{ qualifyDomainPackExecution, validateDomainPackManifest }} from "./loopx/control_plane/domain_pack/manifest.ts";
-      const [id, invariant] = process.argv.slice(1);
+      const [id, invariant, scratch] = process.argv.slice(1);
       const tree = {{
         packId: id, packVersion: "1.0.0", zeroEgressRequired: true,
         rfcPair: ["example.en.md", "example.zh.md"],
@@ -1318,11 +1322,100 @@ def test_domain_pack_tree_checks_manifest_binding_without_running_leaves(
       assert.equal(unregistered.violations[0].code, "domain_pack_operator_not_registered");
       const unguarded = await runDomainPackOperator(input, host);
       assert.ok(unguarded.violations.some((finding) => finding.code === "byoc_zero_egress_guard_unavailable"));
+
+      const verifier = join(scratch, "external");
+      const repository = join(scratch, "candidate");
+      const git = (cwd, ...args) => execFileSync("git", ["-C", cwd, ...args],
+        {{ encoding: "utf8" }}).trim();
+      const commit = (cwd) => {{
+        git(cwd, "add", "--", ".");
+        git(cwd, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "Pin fixture");
+        return git(cwd, "rev-parse", "HEAD");
+      }};
+      for (const cwd of [verifier, repository]) {{
+        mkdirSync(cwd);
+        git(cwd, "init", "-q", "--template=");
+      }}
+      const tier = "L2_private_deep";
+      const sha = (value) => createHash("sha256").update(value).digest("hex");
+      const externalBytes = JSON.stringify({{
+        pack_id: id, tier, suites: [{{ path: "oracle.txt", sha256: sha("fixture") }}],
+      }});
+      writeFileSync(join(verifier, "oracle.txt"), "fixture");
+      writeFileSync(join(verifier, "manifest.json"), externalBytes);
+      const externalHead = commit(verifier);
+      writeFileSync(join(repository, "operator.ts"), "fixture");
+      const candidate = commit(repository);
+      const pin = {{
+        pack_id: id, repository: "public/reference", tier, manifest_path: "manifest.json",
+        mount_env_var: "REFERENCE_VERIFY_TREE_MOUNT",
+        pinned_revision: externalHead, manifest_sha256: sha(externalBytes),
+      }};
+      const privateManifest = {{
+        ...manifest, verify_tree_pack: {{
+          ...manifest.verify_tree_pack, tiers: ["L0_core", "L1_public", tier],
+          pinned_revision: externalHead, manifest_sha256: pin.manifest_sha256,
+        }},
+      }};
+      const privateInput = {{ ...input, manifest: privateManifest }};
+      assert.ok(validateDomainPackTree(privateManifest, {{ ...tree, externalPackBindings: [pin] }}).ok);
+
+      let calls = 0;
+      let workspacePath;
+      const externalHost = {{
+        workspace: {{ repository, commit: candidate }},
+        qualification: {{
+          env: {{ LOOPX_BYOC_ZERO_EGRESS: "1", [pin.mount_env_var]: verifier }},
+          byoc_guard: {{ ready: true, reason: "test_observation", telemetry_suppressed: true }},
+        }},
+        externalVerifyTree: pin,
+        operator: {{
+          ...host.operator,
+          manifestDigest: validateDomainPackManifest(privateManifest).manifest_digest,
+          run: async (_, workspace) => {{
+            calls++;
+            workspacePath = workspace.cwd;
+            return git(workspace.cwd, "rev-parse", "HEAD");
+          }},
+        }},
+      }};
+      const verified = await runDomainPackOperator(privateInput, externalHost);
+      assert.ok(verified.ok, JSON.stringify(verified));
+      assert.equal(verified.output, candidate);
+      assert.deepEqual(verified.observedExternalVerifyTree, {{
+        pack_id: id, status: "mounted_verified", pinned_revision: externalHead,
+        manifest_sha256: pin.manifest_sha256, tiers: [tier],
+      }});
+      assert.equal(calls, 1);
+      assert.ok(!existsSync(workspacePath));
+      const unavailable = await runDomainPackOperator(privateInput, {{
+        ...externalHost,
+        qualification: {{
+          ...externalHost.qualification,
+          env: {{ LOOPX_BYOC_ZERO_EGRESS: "1" }},
+          mounted_verify_tree_packs: [verified.observedExternalVerifyTree],
+        }},
+      }});
+      assert.equal(unavailable.violations[0].code, "verify_tree_pack_not_mounted");
+      for (const [binding, finding] of [
+        [{{ ...pin, pinned_revision: "0".repeat(40) }}, "EXTERNAL_PACK_REVISION_MISMATCH"],
+        [{{ ...pin, manifest_sha256: "0".repeat(64) }}, "EXTERNAL_PACK_MANIFEST_MISMATCH"],
+      ]) {{
+        const mismatch = await runDomainPackOperator(privateInput, {{ ...externalHost, externalVerifyTree: binding }});
+        assert.equal(mismatch.violations[0].code, "verify_tree_pack_unverified");
+        assert.ok(mismatch.findings.some((item) => item.code === finding));
+      }}
+      const wrongTier = await runDomainPackOperator(privateInput, {{
+        ...externalHost, externalVerifyTree: {{ ...pin, tier: "L3_private_eval" }},
+      }});
+      assert.equal(wrongTier.violations[0].code, "domain_verify_tree_external_binding_mismatch");
+      assert.equal(calls, 1);
+      assert.equal(git(repository, "worktree", "list", "--porcelain").split("worktree ").length, 2);
       console.log(JSON.stringify({{ manifest, tree }}));
     """
     proc = subprocess.run(
         ["node", "--no-warnings", "--experimental-strip-types", "--input-type=module",
-         "-e", script, pack_id, invariant],
+         "-e", script, pack_id, invariant, str(tmp_path)],
         cwd=REPO_ROOT,
         capture_output=True,
         text=True,
