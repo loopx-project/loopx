@@ -81,6 +81,36 @@ def test_normalize_progress_observation_validation_dedup_and_historical_guard() 
             {"schema_version": "legacy_v0", "result_class": "advanced", "surface_id": "s1"}
         )
 
+    with pytest.raises(ValueError, match="progress observation must use"):
+        progress_observation.normalize_progress_observation(
+            {"schema_version": "   ", "result_class": "advanced", "surface_id": "s1"}
+        )
+
+    assert progress_observation.normalize_progress_observation(
+        {"schema_version": "", "result_class": "unchanged", "surface_id": "s1"}
+    ) == progress_observation.normalize_progress_observation(
+        {"schema_version": None, "result_class": "unchanged", "surface_id": "s1"}
+    )
+
+    repeat_runs = [
+        {
+            "run_id": f"run-{i}",
+            "agent_id": "agent-a",
+            "classification": "replan_progress",
+            "progress_observation": {
+                "schema_version": "",
+                "result_class": "unchanged",
+                "work_item_id": "todo_legacy_repeat",
+            },
+        }
+        for i in range(progress_observation.PROGRESS_REPEAT_THRESHOLD)
+    ]
+    repeat_trigger = progress_observation.typed_progress_repeat_trigger(
+        repeat_runs, agent_id="agent-a"
+    )
+    assert repeat_trigger is not None
+    assert repeat_trigger["kind"] == "typed_progress_repeat"
+
     with pytest.raises(ValueError, match="result_class must be one of"):
         progress_observation.normalize_progress_observation({"result_class": "invalid", "surface_id": "s1"})
 
