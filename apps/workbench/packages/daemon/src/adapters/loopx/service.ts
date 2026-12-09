@@ -151,6 +151,8 @@ export class LoopxService implements LoopxHooks {
   }
 
   private managedUpstream = new Set<string>();
+  private managedUpstreamComplete = false;
+  private bindingsRead: ReturnType<LoopxLookup['bindings']> | null = null;
 
   /** Upstream host session IDs currently owned by Core managed_runtime sessions. */
   coreManagedUpstreamIds(): ReadonlySet<string> {
@@ -160,30 +162,35 @@ export class LoopxService implements LoopxHooks {
   /** The core's side of a session scan: its external-session bindings, Core-owned upstreams, and whether a Goal still exists. */
   lookup(): LoopxLookup {
     return {
-      bindings: async () => {
-        const res = await coreJson<{
+      bindings: () => {
+        this.bindingsRead ??= coreJson<{
           bindings?: Array<{ session_id?: string; goal_id?: string; goal_title?: string | null; host_surface?: string }>;
           managed_upstream_sessions?: Array<{ session_id?: string }>;
           managed_upstream_complete?: boolean;
-        }>('/api/attached-sessions', {}, this.core);
-        const out = new Map<string, { goalId: string; goalTitle: string | null; hostSurface: string }>();
-        for (const row of res.bindings ?? []) {
-          if (typeof row.session_id === 'string' && typeof row.goal_id === 'string') out.set(row.session_id, { goalId: row.goal_id, goalTitle: row.goal_title ?? null, hostSurface: String(row.host_surface ?? '') });
-        }
-        if (Array.isArray(res.managed_upstream_sessions)) {
-          if (res.managed_upstream_complete === false) {
-            for (const row of res.managed_upstream_sessions) {
-              if (typeof row?.session_id === 'string' && row.session_id.trim()) this.managedUpstream.add(row.session_id.trim());
-            }
-          } else {
-            const next = new Set<string>();
-            for (const row of res.managed_upstream_sessions) {
-              if (typeof row?.session_id === 'string' && row.session_id.trim()) next.add(row.session_id.trim());
-            }
-            this.managedUpstream = next;
+        }>('/api/attached-sessions', {}, this.core).then((res) => {
+          const out = new Map<string, { goalId: string; goalTitle: string | null; hostSurface: string }>();
+          for (const row of res.bindings ?? []) {
+            if (typeof row.session_id === 'string' && typeof row.goal_id === 'string') out.set(row.session_id, { goalId: row.goal_id, goalTitle: row.goal_title ?? null, hostSurface: String(row.host_surface ?? '') });
           }
-        }
-        return out;
+          const sessions = res.managed_upstream_sessions;
+          const complete = res.managed_upstream_complete === undefined
+            || (res.managed_upstream_complete === true && Array.isArray(sessions));
+          if (Array.isArray(sessions)) {
+            const known = complete ? new Set<string>() : new Set(this.managedUpstream);
+            for (const row of sessions) {
+              if (typeof row?.session_id === 'string' && row.session_id.trim()) known.add(row.session_id.trim());
+            }
+            this.managedUpstream = known;
+          }
+          this.managedUpstreamComplete = complete;
+          return out;
+        }).catch((error: unknown) => {
+          this.managedUpstreamComplete = false;
+          throw error;
+        }).finally(() => {
+          this.bindingsRead = null;
+        });
+        return this.bindingsRead;
       },
       managedUpstreamIds: () => this.managedUpstream,
       goal: async (goalId) => {
@@ -241,6 +248,8 @@ export class LoopxService implements LoopxHooks {
       if (!info || info.missing) continue;
       let thread = manager.threadOfSession(session.agent, session.sessionId);
       if (!thread) {
+        // An incomplete Core scan cannot establish that this upstream is free to import.
+        if (!this.managedUpstreamComplete) continue;
         // A conversation that is still being written to by its host is left until it has been quiet a while.
         if (session.updatedAt && Date.now() - Date.parse(session.updatedAt) < idleMs) continue;
         // The list shows sessions from every directory, but this sync never widens the workdirs: one

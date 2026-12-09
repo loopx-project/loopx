@@ -52,10 +52,16 @@ let server: Server;
 let core: URL;
 const coreBindings: Array<Record<string, string>> = [];
 const coreManagedUpstreams: Array<Record<string, string>> = [];
-let coreManagedUpstreamComplete = true;
+let coreManagedUpstreamComplete: boolean | undefined = true;
+let coreAttachedSessionsAvailable = true;
 
 before(async () => {
   server = createServer((req, res) => {
+    if (req.url === '/api/attached-sessions' && !coreAttachedSessionsAvailable) {
+      res.writeHead(503);
+      res.end();
+      return;
+    }
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(
       JSON.stringify(
@@ -63,8 +69,10 @@ before(async () => {
           ? {
               ok: true,
               bindings: coreBindings,
-              managed_upstream_sessions: coreManagedUpstreams,
-              managed_upstream_complete: coreManagedUpstreamComplete,
+              ...(coreManagedUpstreamComplete === undefined ? {} : {
+                managed_upstream_sessions: coreManagedUpstreams,
+                managed_upstream_complete: coreManagedUpstreamComplete,
+              }),
             }
           : { ok: true },
       ),
@@ -460,3 +468,45 @@ test('Core-owned managed_runtime upstream sessions stay out of ordinary local se
     coreManagedUpstreamComplete = true;
   }
 });
+
+test('a successful legacy Core bindings response still permits an ordinary Goal session import', async () => {
+  coreBindings.length = 0;
+  coreManagedUpstreamComplete = undefined;
+  try {
+    const { local, imports } = world([{ id: 's-legacy-goal', text: bootstrap('g-text') }]);
+    await local.scan();
+    assert.deepEqual(imports, ['s-legacy-goal']);
+  } finally {
+    coreManagedUpstreamComplete = true;
+  }
+});
+
+for (const available of [true, false]) {
+  test(`a first scan waits to auto-import until Core ownership is ${available ? 'complete' : 'available'}`, async () => {
+    coreBindings.length = 0;
+    coreManagedUpstreams.length = 0;
+    coreManagedUpstreamComplete = false;
+    coreAttachedSessionsAvailable = available;
+    try {
+      const { local, imports } = world([
+        { id: 's-unconfirmed-managed', text: bootstrap('g-text') },
+        { id: 's-ordinary-goal', text: bootstrap('g-text') },
+        { id: 's-ordinary-chat', text: 'Regular local conversation' },
+      ]);
+      await local.scan();
+      assert.deepEqual(imports, []);
+      assert.ok(local.page(50, null).sessions.some((row) => row.sessionId === 's-ordinary-chat'));
+
+      coreAttachedSessionsAvailable = true;
+      coreManagedUpstreamComplete = true;
+      coreManagedUpstreams.push({ session_id: 's-unconfirmed-managed' });
+      await local.scan();
+      assert.deepEqual(imports, ['s-ordinary-goal']);
+      assert.ok(!local.page(50, null).sessions.some((row) => row.sessionId === 's-unconfirmed-managed'));
+    } finally {
+      coreAttachedSessionsAvailable = true;
+      coreManagedUpstreamComplete = true;
+      coreManagedUpstreams.length = 0;
+    }
+  });
+}
