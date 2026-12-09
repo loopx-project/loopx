@@ -940,7 +940,8 @@ def test_blocked_replan_closes_without_debit_and_retains_scheduled_work(
         assert before["agent_todos"]["completed_without_successor_count"] == 1
     turn = "blocked-source-review"
     rc, guard = cli(registry, runtime, "quota", "should-run", "--codex-app", "--goal-id", GOAL,
-                    "--agent-id", AGENT, "--turn-instance-id", turn)
+                    "--agent-id", AGENT, "--turn-instance-id", turn,
+                    "--app-automation-current-rrule", "FREQ=MINUTELY;INTERVAL=59")
     assert rc == 0, guard
     assert guard["effective_action"] == "autonomous_replan_required"
     assert [row["kind"] for row in guard["autonomous_replan_obligation"]["triggers"]] == [
@@ -950,6 +951,15 @@ def test_blocked_replan_closes_without_debit_and_retains_scheduled_work(
     obligation = identity["replan_obligation_id"]
     assert identity["binding_kind"] == "autonomous_replan"
     assert "todo_id" not in identity
+    schedule = guard["scheduler_hint"]["app_automation"]
+    assert schedule["host_action"] == "update_current_heartbeat_rrule"
+    followups = {name: schedule[name]["cli_args"] for name in ("ack_hint", "failure_hint")}
+    failure = followups["failure_hint"]
+    preview_args = ["--dry-run" if arg == "--execute" else arg for arg in failure]
+    rc, active_preview = cli(registry, runtime, *preview_args[preview_args.index("quota"):])
+    assert rc == 0, active_preview
+    assert active_preview["schema_version"] == "loopx_scheduler_host_followup_result_v0"
+    assert active_preview["scheduler_state_mutated"] is False
     vision = {
         "schema_version": "goal_vision_replan_contract_v0", "state": "vision_patch_proposed",
         "todo_delta": [f"retain:{TODO}"],
@@ -1001,6 +1011,17 @@ def test_blocked_replan_closes_without_debit_and_retains_scheduled_work(
     assert refreshed["autonomous_replan_ack"]["semantic_delta"]["accepted"] is True
     assert refreshed["settlement_progress"]["state"] == "settled", refreshed["settlement_progress"]
     assert refreshed["settlement_progress"]["closeout_kind"] == "typed_blocked_writeback_no_spend"
+    settled_state = state.read_bytes()
+    for action in followups.values():
+        # The original native command remains the latest receipt. Its
+        # verified closeout retires the target before another guard runs.
+        args = action[action.index("quota"):]
+        rc, late = cli(registry, runtime, *args)
+        assert rc != 0, late
+        assert late["reason_code"] == "heartbeat_replan_already_settled", late
+        assert late["scheduler_commit"]["status"] == "conflict"
+        assert late["appended"] is False and late["registry_mutated"] is False
+        assert state.read_bytes() == settled_state
     rc, replay = cli(registry, runtime, *refresh_args)
     assert rc == 0 and replay["appended"] is False, replay
     assert replay["settlement_progress"]["state"] == "settled"
@@ -1031,6 +1052,7 @@ def test_blocked_replan_closes_without_debit_and_retains_scheduled_work(
     # classification. Only a committed poll is an observation of the source.
     events = [json.loads(line) for line in (runtime / f"goals/{GOAL}/rollout-event-log.jsonl").read_text().splitlines()]
     assert not any(event.get("event_kind") in ("quota_monitor_poll", "quota_spend") for event in events)
+    assert not any(event.get("event_kind") in ("scheduler_ack", "scheduler_failure") for event in events)
     rc, added = cli(registry, runtime, "todo", "add", "--goal-id", GOAL, "--role", "agent",
                     "--claimed-by", AGENT, "--text", "Validate independent public evidence.",
                     "--task-class", "advancement_task", "--action-kind", "validate", "--execute")

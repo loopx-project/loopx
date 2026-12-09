@@ -1904,6 +1904,36 @@ export function settledTodoWritebackFromSnapshot(
   return jsonObject(run?.settlement_identity)?.effect_id === identity.effect_id ? run : null;
 }
 
+/**
+ * Project a legal no-spend replan closeout from the scheduler's fenced rollout view.
+ * The scope filters historical receipts and grants no accounting admission.
+ */
+export async function schedulerReplanHasBlockedCloseout(
+  rollout: GoalRolloutEventSnapshot,
+  owner: QuotaProjectionScope,
+  agentId: string,
+  turnInstanceId: string,
+): Promise<boolean> {
+  const request = decodeRequest({
+    schema_version: QUOTA_SETTLEMENT_READBACK_REQUEST_SCHEMA,
+    runtime_root: rollout.runtimeRoot,
+    goal_id: rollout.goalId,
+    agent_id: agentId,
+    turn_instance_id: turnInstanceId,
+    resolve_original_binding: true,
+    infer_turn_instance_id: false,
+    allow_unbound_binding: false,
+    include_record_bodies: false,
+    tolerate_malformed_history: true,
+  });
+  const snapshot = await readQuotaSettlementSnapshot(rollout.runtimeRoot, rollout.goalId, rollout, true);
+  const readback = readQuotaSettlementFromRequest({...request, owner}, snapshot, false);
+  const identity = jsonObject(jsonObject(jsonObject(readback.identity)?.result)?.value);
+  const progress = jsonObject(readback.progress);
+  return identity?.binding_kind === "autonomous_replan" && readback.replay_phase === "settled" &&
+    progress?.state === "settled" && progress.closeout_kind === "typed_blocked_writeback_no_spend";
+}
+
 /** Read under a source admission already adopted by the enclosing transaction. */
 export function readAdmittedQuotaSettlementFromSnapshot(
   value: unknown,
