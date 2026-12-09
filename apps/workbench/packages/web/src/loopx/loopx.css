@@ -3690,3 +3690,16 @@
 .managed-goal-more-item:focus-visible { background: var(--hover); }
 .managed-goal-more-item.is-selected { background: var(--hover); font-weight: 600; }
 .managed-goal-more-sep { height: 1px; margin: 3px 6px; background: var(--border); }
+
+.research-turn-costs { margin: 12px 0; min-width: 0; }
+.research-turn-costs summary { cursor: pointer; padding: 8px 0; }
+.research-turn-cost-body { display: grid; gap: 12px; min-width: 0; }
+.research-turn-cost-controls, .research-turn-costs nav { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.research-turn-cost-list { list-style: none; padding: 0; margin: 0; }
+.research-turn-cost-list li { border-top: 1px solid var(--border); padding: 12px 0; overflow-wrap: anywhere; }
+.research-turn-cost-list dl { display: flex; flex-wrap: wrap; gap: 12px; margin: 8px 0; }
+.research-turn-cost-list dt { font-size: 12px; color: var(--muted); }
+.research-turn-cost-list dd { margin: 4px 0; font-variant-numeric: tabular-nums; }
+.research-turn-cost-list pre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; max-height: 320px; overflow-y: auto; }
+
+@media (max-width: 600px) { .research-turn-costs button { min-height: 44px; } }

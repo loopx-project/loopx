@@ -1,3 +1,4 @@
+import { ResearchTurnCosts } from './ResearchTurnCosts';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { formatDateTime, t } from '../i18n';
 import { ActionError } from '../loopx/actions';
@@ -336,7 +337,7 @@ function downloadJsonSnapshot(filename: string, content: string): void {
 }
 
 /** Read-only Explore research & multi-arm benchmark comparison section inside GoalDetails. */
-export function GoalResearch({
+function ExploreResearch({
   token,
   goalId,
   onExportSnapshot,
@@ -812,4 +813,8 @@ export function GoalResearch({
       ))}
     </div>
   );
+}
+
+export function GoalResearch(props: Parameters<typeof ExploreResearch>[0]) {
+  return <><ResearchTurnCosts key={`${props.goalId}:${props.token ?? ""}`} token={props.token} goalId={props.goalId} /><ExploreResearch {...props} /></>;
 }

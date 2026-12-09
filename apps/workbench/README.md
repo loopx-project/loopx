@@ -351,6 +351,10 @@ packages/web      界面：React + Vite，手机与桌面共用一套组件
 docs/             安装与 Core 连接指南
 ```
 
+## 研究捕获
+
+[查看单个 Goal 的逐 Turn 用量](docs/research-turn-usage.md)：按输入或观测耗时找到 Turn，再读取其限域计数证据。
+
 ## 开发
 
 ```bash
