@@ -985,6 +985,89 @@ def test_invariant_7_verify_tree_typescript_spine_and_anti_drift_guard() -> None
     assert bindings["loopx-core-deep"]["status"] == "skipped_unmounted_public_contributor"
 
 
+@pytest.mark.parametrize("failure", [None, "execution", "checkout"])
+def test_local_verify_tree_workspace_cleans_up_without_touching_the_source(
+    tmp_path: Path, failure: str | None
+) -> None:
+    repository = tmp_path / "source"
+    repository.mkdir()
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+
+    def git(*args: str) -> str:
+        return subprocess.check_output(
+            ["git", "-c", "core.hooksPath=/dev/null", *args],
+            cwd=repository,
+            text=True,
+            timeout=15,
+        ).strip()
+
+    git("init", "--quiet", "--initial-branch=main")
+    git("config", "user.name", "Test")
+    git("config", "user.email", "test@example.invalid")
+    tracked = repository / "probe.txt"
+    tracked.write_text("committed", encoding="utf-8")
+    (repository / ".gitattributes").write_text("probe.txt filter=probe\n", encoding="utf-8")
+    git("add", "probe.txt", ".gitattributes")
+    git("commit", "--quiet", "-m", "Add verification input")
+    commit = git("rev-parse", "HEAD")
+    tracked.write_text("staged", encoding="utf-8")
+    git("add", "probe.txt")
+    tracked.write_text("working", encoding="utf-8")
+    if failure == "checkout":
+        git("config", "filter.probe.smudge", "false")
+        git("config", "filter.probe.required", "true")
+
+    before = git("worktree", "list", "--porcelain"), git("status", "--porcelain")
+    script = """
+import assert from "node:assert/strict";
+import { readFile, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
+import { withLocalVerifyTreeWorkspace } from "./loopx/control_plane/verify_tree/index.ts";
+
+const [repository, commit, failure] = process.argv.slice(1);
+const error = new Error("verification failure");
+let entered = false;
+const verify = () => withLocalVerifyTreeWorkspace({ repository, commit }, async (workspace) => {
+    entered = true;
+    assert.equal(workspace.commit, commit);
+    assert.equal(await readFile(join(workspace.cwd, "probe.txt"), "utf8"), "committed");
+    await writeFile(join(workspace.cwd, "result.json"), "result");
+    if (failure === "execution") throw error;
+    return dirname(workspace.cwd);
+});
+
+if (failure === "checkout") {
+    await assert.rejects(verify, /smudge filter probe failed/u);
+    assert.equal(entered, false);
+} else if (failure === "execution") {
+    await assert.rejects(verify, (rejection) => rejection === error);
+    assert.equal(entered, true);
+} else {
+    const scratch = await verify();
+    await assert.rejects(readFile(join(scratch, "checkout", "result.json")), { code: "ENOENT" });
+}
+"""
+    completed = subprocess.run(
+        [
+            "node", "--no-warnings", "--input-type=module", "-e", script,
+            str(repository), commit, failure or "",
+        ],
+        cwd=REPO_ROOT,
+        env={**os.environ, "TMPDIR": str(scratch), "TEMP": str(scratch), "TMP": str(scratch),
+             "GIT_INDEX_FILE": str(tmp_path / "other-index")},
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    assert list(scratch.iterdir()) == []
+    assert (git("worktree", "list", "--porcelain"), git("status", "--porcelain")) == before
+    assert git("show", ":probe.txt") == "staged"
+    assert tracked.read_text(encoding="utf-8") == "working"
+
+
 @pytest.mark.parametrize("provider", ["file", "sqlite"], ids=["file", "sqlite"])
 def test_verify_tree_workspace_guard_replan_precedence_and_bounce_escalation(
     tmp_path: Path,
@@ -1130,3 +1213,244 @@ def test_verify_tree_workspace_guard_replan_precedence_and_bounce_escalation(
     assert wake3["workspace_guard_stall"]["consecutive_bounces"] == 2
     assert wake3["heartbeat_receipt"]["stall_observation"] == "workspace_guard_stall_escalated"
     assert wake3["autonomous_replan_obligation"]["triggers"][0]["kind"] == "workspace_guard_stall"
+
+
+@pytest.mark.parametrize(
+    ("pack_id", "invariant"),
+    [
+        ("sample.pipeline", "Completion order matches dispatch order"),
+        ("sample.interaction", "Approval binds the current revision"),
+    ],
+)
+def test_domain_pack_tree_checks_manifest_binding_without_running_leaves(
+    pack_id: str, invariant: str, tmp_path: Path,
+) -> None:
+    module = (REPO_ROOT / "loopx/control_plane/verify_tree/index.ts").as_uri()
+    script = f"""
+      import assert from "node:assert/strict";
+      import {{ execFileSync }} from "node:child_process";
+      import {{ createHash }} from "node:crypto";
+      import {{ existsSync, mkdirSync, writeFileSync }} from "node:fs";
+      import {{ join }} from "node:path";
+      import {{ runDomainPackOperator, validateDomainPackTree }} from {json.dumps(module)};
+      import {{ qualifyDomainPackExecution, validateDomainPackManifest }} from "./loopx/control_plane/domain_pack/manifest.ts";
+      const [id, invariant, scratch] = process.argv.slice(1);
+      const tree = {{
+        packId: id, packVersion: "1.0.0", zeroEgressRequired: true,
+        rfcPair: ["example.en.md", "example.zh.md"],
+        rootOutcome: {{ kind: "root_outcome", id: "root", statement: invariant,
+          metaInvariants: [], domainIds: ["domain"] }},
+        domains: [{{ kind: "domain", id: "domain", title: invariant,
+          journeyIds: ["journey"], benchmarkIds: [] }}],
+        systemInvariants: [], subsystemBranches: [], benchmarks: [],
+        journeys: [{{ kind: "journey", id: "journey", domainId: "domain",
+          title: invariant, maturity: "planned_gap", productInvariants: [invariant],
+          requiresSystemInvariants: [], counterexample: "The invariant fails",
+          leafBindings: [{{ id: "oracle", runner: "out_of_tree_oracle",
+            lifecycle: "active", path: "intentionally-absent/oracle.json",
+            writeBoundaryIsolated: true, summary: "Out-of-tree oracle" }}] }}],
+      }};
+      const manifest = {{
+        schema_version: "loopx_domain_pack_manifest_v0", pack_id: id,
+        pack_version: "1.0.0", title: invariant,
+        capabilities: [{{ capability_id: "sample.operator", kind: "operator",
+          entrypoint: "operator.ts", side_effect: "read_only", requires_network: false }}],
+        verify_tree_pack: {{ pack_id: id, tiers: ["L0_core", "L1_public"],
+          optional_for_public_contributors: false }},
+        external_event_ledger: {{ enabled: true, schema_version: "loopx_external_event_ledger_v0",
+          editable_by_owner: true, zero_egress_required: true }},
+        byoc_policy: {{ zero_egress_required: true, network_policy: "zero_egress",
+          allowed_hosts: [], require_telemetry_suppressed: true }},
+        authority_policy: {{ grants_goal_authority: false, grants_merge_authority: false,
+          require_explicit_owner_gate_for_external_writes: true }},
+      }};
+      assert.deepEqual(validateDomainPackTree(manifest, tree),
+        {{ ok: true, violations: [], findings: [] }});
+      const wrongTree = validateDomainPackTree(manifest, {{ ...tree, packId: "other.tree" }});
+      assert.equal(wrongTree.ok, false);
+      assert.equal(wrongTree.violations[0].field, "verify_tree_pack.pack_id");
+      const weaker = validateDomainPackTree(manifest, {{ ...tree, zeroEgressRequired: false }});
+      assert.equal(weaker.ok, false);
+      assert.equal(weaker.violations[0].field, "zeroEgressRequired");
+      for (const [byocRequired, ledgerEnabled, ledgerRequired, expectedRequired] of [
+        [false, true, true, true],
+        [true, true, false, true],
+        [false, true, false, false],
+        [false, false, true, false],
+      ]) {{
+        const policy = {{
+          ...manifest,
+          byoc_policy: {{ ...manifest.byoc_policy, zero_egress_required: byocRequired }},
+          external_event_ledger: {{
+            ...manifest.external_event_ledger,
+            enabled: ledgerEnabled, zero_egress_required: ledgerRequired,
+          }},
+        }};
+        const declaration = validateDomainPackTree(policy, {{ ...tree, zeroEgressRequired: false }});
+        const qualification = qualifyDomainPackExecution({{ manifest: policy, env: {{}} }});
+        assert.equal(declaration.ok, !expectedRequired);
+        assert.equal(qualification.zero_egress_enforced, expectedRequired);
+        assert.equal(qualification.qualified, !expectedRequired);
+        if (expectedRequired) {{
+          assert.equal(declaration.violations[0].code, "domain_verify_tree_zero_egress_required");
+          assert.ok(qualification.violations.some((finding) => finding.code === "byoc_zero_egress_env_required"));
+        }}
+      }}
+      const broken = validateDomainPackTree(manifest, {{
+        ...tree, rootOutcome: {{ ...tree.rootOutcome, domainIds: ["missing-domain"] }},
+      }});
+      assert.equal(broken.ok, false);
+      assert.ok(broken.findings.some((finding) => finding.code === "BROKEN_NODE_REF"));
+
+      const input = {{ manifest, tree, capabilityId: "sample.operator", input: [] }};
+      const host = {{
+        workspace: {{ repository: "", commit: "" }},
+        qualification: {{ env: {{}} }},
+        operator: {{
+          manifestDigest: validateDomainPackManifest(manifest).manifest_digest,
+          capabilityId: input.capabilityId,
+          run: async () => assert.fail("A rejected declaration reached the operator"),
+        }},
+      }};
+      const badManifest = await runDomainPackOperator({{ ...input, manifest: null }}, host);
+      assert.equal(badManifest.ok, false);
+      const wrongBinding = await runDomainPackOperator({{
+        ...input, tree: {{ ...tree, packId: "other.tree" }},
+      }}, host);
+      assert.equal(wrongBinding.violations[0].code, "domain_verify_tree_pack_id_mismatch");
+      const unregistered = await runDomainPackOperator({{ ...input, capabilityId: "other.operator" }}, host);
+      assert.equal(unregistered.violations[0].code, "domain_pack_operator_not_registered");
+      const unguarded = await runDomainPackOperator(input, host);
+      assert.ok(unguarded.violations.some((finding) => finding.code === "byoc_zero_egress_guard_unavailable"));
+
+      const verifier = join(scratch, "external");
+      const repository = join(scratch, "candidate");
+      const git = (cwd, ...args) => execFileSync("git", ["-C", cwd, ...args],
+        {{ encoding: "utf8" }}).trim();
+      const commit = (cwd) => {{
+        git(cwd, "add", "--", ".");
+        git(cwd, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "Pin fixture");
+        return git(cwd, "rev-parse", "HEAD");
+      }};
+      for (const cwd of [verifier, repository]) {{
+        mkdirSync(cwd);
+        git(cwd, "init", "-q", "--template=");
+      }}
+      const tier = "L2_private_deep";
+      const sha = (value) => createHash("sha256").update(value).digest("hex");
+      const externalBytes = JSON.stringify({{
+        pack_id: id, tier, suites: [{{ path: "oracle.txt", sha256: sha("fixture") }}],
+      }});
+      writeFileSync(join(verifier, "oracle.txt"), "fixture");
+      writeFileSync(join(verifier, "manifest.json"), externalBytes);
+      const externalHead = commit(verifier);
+      writeFileSync(join(repository, "operator.ts"), "fixture");
+      const candidate = commit(repository);
+      const pin = {{
+        pack_id: id, repository: "public/reference", tier, manifest_path: "manifest.json",
+        mount_env_var: "REFERENCE_VERIFY_TREE_MOUNT",
+        pinned_revision: externalHead, manifest_sha256: sha(externalBytes),
+      }};
+      const privateManifest = {{
+        ...manifest, verify_tree_pack: {{
+          ...manifest.verify_tree_pack, tiers: ["L0_core", "L1_public", tier],
+          pinned_revision: externalHead, manifest_sha256: pin.manifest_sha256,
+        }},
+      }};
+      const privateInput = {{ ...input, manifest: privateManifest }};
+      assert.ok(validateDomainPackTree(privateManifest, {{ ...tree, externalPackBindings: [pin] }}).ok);
+
+      let calls = 0;
+      let workspacePath;
+      const externalHost = {{
+        workspace: {{ repository, commit: candidate }},
+        qualification: {{
+          env: {{ LOOPX_BYOC_ZERO_EGRESS: "1", [pin.mount_env_var]: verifier }},
+          byoc_guard: {{ ready: true, reason: "test_observation", telemetry_suppressed: true }},
+        }},
+        externalVerifyTree: pin,
+        operator: {{
+          ...host.operator,
+          manifestDigest: validateDomainPackManifest(privateManifest).manifest_digest,
+          run: async (_, workspace) => {{
+            calls++;
+            workspacePath = workspace.cwd;
+            return git(workspace.cwd, "rev-parse", "HEAD");
+          }},
+        }},
+      }};
+      const verified = await runDomainPackOperator(privateInput, externalHost);
+      assert.ok(verified.ok, JSON.stringify(verified));
+      assert.equal(verified.output, candidate);
+      assert.deepEqual(verified.observedExternalVerifyTree, {{
+        pack_id: id, status: "mounted_verified", pinned_revision: externalHead,
+        manifest_sha256: pin.manifest_sha256, tiers: [tier],
+      }});
+      assert.equal(calls, 1);
+      assert.ok(!existsSync(workspacePath));
+      const unavailable = await runDomainPackOperator(privateInput, {{
+        ...externalHost,
+        qualification: {{
+          ...externalHost.qualification,
+          env: {{ LOOPX_BYOC_ZERO_EGRESS: "1" }},
+          mounted_verify_tree_packs: [verified.observedExternalVerifyTree],
+        }},
+      }});
+      assert.equal(unavailable.violations[0].code, "verify_tree_pack_not_mounted");
+      for (const [binding, finding] of [
+        [{{ ...pin, pinned_revision: "0".repeat(40) }}, "EXTERNAL_PACK_REVISION_MISMATCH"],
+        [{{ ...pin, manifest_sha256: "0".repeat(64) }}, "EXTERNAL_PACK_MANIFEST_MISMATCH"],
+      ]) {{
+        const mismatch = await runDomainPackOperator(privateInput, {{ ...externalHost, externalVerifyTree: binding }});
+        assert.equal(mismatch.violations[0].code, "verify_tree_pack_unverified");
+        assert.ok(mismatch.findings.some((item) => item.code === finding));
+      }}
+      const wrongTier = await runDomainPackOperator(privateInput, {{
+        ...externalHost, externalVerifyTree: {{ ...pin, tier: "L3_private_eval" }},
+      }});
+      assert.equal(wrongTier.violations[0].code, "domain_verify_tree_external_binding_mismatch");
+      assert.equal(calls, 1);
+      assert.equal(git(repository, "worktree", "list", "--porcelain").split("worktree ").length, 2);
+      console.log(JSON.stringify({{ manifest, tree }}));
+    """
+    proc = subprocess.run(
+        ["node", "--no-warnings", "--experimental-strip-types", "--input-type=module",
+         "-e", script, pack_id, invariant, str(tmp_path)],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+
+    cli = REPO_ROOT / "loopx/control_plane/verify_tree/domain_pack_validate_cli.ts"
+    request = json.loads(proc.stdout)
+    bad_tree = {**request, "tree": {**request["tree"], "relatedOpenPrWatches": [None]}}
+    wrong_binding = {**request, "tree": {**request["tree"], "packId": "other.pack"}}
+    ledger_only = {
+        "manifest": {
+            **request["manifest"],
+            "byoc_policy": {**request["manifest"]["byoc_policy"], "zero_egress_required": False},
+        },
+        "tree": {**request["tree"], "zeroEgressRequired": False},
+    }
+    for value, exit_code, error_code in (
+        (request, 0, None),
+        (ledger_only, 1, "domain_verify_tree_zero_egress_required"),
+        (wrong_binding, 1, "domain_verify_tree_pack_id_mismatch"),
+        (bad_tree, 2, "invalid_domain_pack_validation_input"),
+    ):
+        result = subprocess.run(
+            ["node", "--no-warnings", "--experimental-strip-types", str(cli)],
+            input=json.dumps(value),
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        assert result.returncode == exit_code, result.stderr
+        response = json.loads(result.stdout)
+        assert response["ok"] is (exit_code == 0)
+        if error_code is not None:
+            assert response["violations"][0]["code"] == error_code
