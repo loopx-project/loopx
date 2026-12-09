@@ -18,7 +18,7 @@ const journey = {
     runner: "out_of_tree_oracle",
     path: "examples/control_plane/domain-pack-local-worktree-smoke.py",
     lifecycle: "active",
-    writeBoundaryIsolated: true, // The synthetic leaf uses a read-only operator in a separate process.
+    writeBoundaryIsolated: false, // The operator and oracle share the worktree's write permissions.
     summary: "Offline synthetic oracle",
   }],
 } satisfies DomainVerifyTreePack["journeys"][number];
@@ -40,12 +40,13 @@ const pack = {
   journeys: [journey],
   benchmarks: [],
 } satisfies DomainVerifyTreePack;
-const positive = evaluateVerifyTreeDrift({ pack, checkRepoFilesystem: false });
+const local = evaluateVerifyTreeDrift({ pack, checkRepoFilesystem: false });
 const negative = evaluateVerifyTreeDrift({
   pack: { ...pack, journeys: [{ ...journey, requiresSystemInvariants: ["missing-invariant"] }] },
   checkRepoFilesystem: false,
 });
 console.log(JSON.stringify({
-  valid: positive.ok,
+  valid: local.ok,
+  violationCodes: local.findings.map(({ code }) => code),
   brokenReference: !negative.ok && negative.findings.some(({ code }) => code === "BROKEN_NODE_REF"),
 }));

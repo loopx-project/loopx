@@ -100,7 +100,8 @@ def evaluate(pack: Pack) -> dict[str, Any]:
         ["node", "--no-warnings", str(SCRIPT.with_name("domain-pack-local-tree.mts"))],
         {"packId": f"{pack.pack_id}.tree", "invariant": pack.invariant, "counterexample": pack.counterexample},
     )
-    assert tree["valid"] and tree["brokenReference"], tree
+    assert not tree["valid"] and tree["violationCodes"] == ["WRITE_BOUNDARY_VIOLATION"], tree
+    assert tree["brokenReference"], tree
     counterexamples = []
     for inputs, expected in pack.cases:
         command = [sys.executable, str(SCRIPT), "--operator", pack.name]
@@ -111,8 +112,13 @@ def evaluate(pack: Pack) -> dict[str, Any]:
     qualification = qualify_domain_pack_execution(manifest, env={})
     codes = [violation["code"] for violation in qualification["violations"]]
     assert not qualification["qualified"] and "byoc_zero_egress_env_required" in codes
-    return {"pack": pack.pack_id, "cases_passed": len(pack.cases), "counterexamples": counterexamples,
-            "qualification_violations": codes}
+    return {
+        "pack": pack.pack_id,
+        "cases_passed": len(pack.cases),
+        "counterexamples": counterexamples,
+        "verify_tree_violations": tree["violationCodes"],
+        "qualification_violations": codes,
+    }
 
 
 def main() -> None:
