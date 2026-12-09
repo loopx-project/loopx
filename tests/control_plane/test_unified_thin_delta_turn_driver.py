@@ -172,6 +172,34 @@ def test_thin_static_prefix_and_delta_offload_on_heavy_multisource_goal(tmp_path
     auth2 = extract_turn_authority(req2)
     prompt2 = render_prompt(auth2)
 
+    # Compare the complete wire the managed adapter would actually submit.
+    from loopx.control_plane.turn_driver.session_context import managed_session_model_delivery
+
+    def managed(authority, *, session="native-thread", epoch="before", policy="readOnly"):
+        packet = authority["_model_input"]
+        return render_prompt(authority, deliver_model_input=managed_session_model_delivery(
+            root=tmp_path / "managed-context", host="codex", native_session=session,
+            session_id="managed", epoch=epoch, identity=authority["_work_identity"],
+            policy={"type": policy}, capture_id=packet["turn_key"]))
+
+    assert managed(auth1) == prompt1
+    warm = managed(auth2)
+    assert len(warm.encode()) < len(prompt2.encode())
+    delta = json.loads(warm.split("\n", 1)[1])
+    assert delta["continuity_basis"] == "captured_file"
+    assert delta["mode"] == "delta"
+    # The same CLI resolves current context without the preceding model turn.
+    command = shlex.split(delta["recovery"]["command"])
+    selection = subprocess.run([*command, "--select", "/request/turn_key"], capture_output=True,
+                               text=True, check=True)
+    assert req2["turn_key"] in selection.stdout
+    monkeypatch.setenv("LOOPX_CONTEXT_DELIVERY", "off")
+    assert managed(auth2) == prompt2
+    monkeypatch.delenv("LOOPX_CONTEXT_DELIVERY")
+    assert managed(auth2, epoch="after") == prompt2
+    assert managed(auth2, session="other-thread") == prompt2
+    assert managed(auth2, policy="workspaceWrite") == prompt2
+
     prefix1, body1 = prompt1.split("\nTurn request:\n", 1)
     prefix2, body2 = prompt2.split("\nTurn request:\n", 1)
     assert prefix1 == prefix2

@@ -197,6 +197,16 @@ JournalPersist = Callable[[Mapping[str, Any]], None]
 
 
 @dataclass(frozen=True)
+class LocalChatHostRunner:
+    """An in-process managed chat whose native client can read local capture files."""
+
+    run: HostRunner
+
+    def __call__(self, request: Mapping[str, Any]) -> dict[str, Any]:
+        return self.run(request)
+
+
+@dataclass(frozen=True)
 class LaunchFinalizingHostRunner:
     """A built-in Host that can finalize its request inside its launch guard."""
 
@@ -259,6 +269,7 @@ def _prepare_host_dispatch(
         capture = stage_turn_decision_capture(
             journal["plan"] if journal is not None else plan, journal_path=journal_path,
             decision=decision, existing_journal=journal is not None,
+            local_capture_reader=isinstance(runner, LocalChatHostRunner),
         )
         # Recovery revalidates the session and retry guidance for this attempt.
         # Capture only owns the original work source.

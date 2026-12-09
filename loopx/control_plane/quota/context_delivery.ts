@@ -173,7 +173,7 @@ function splitContext(context: JsonObject, binding: JsonObject): Split {
 
 /** The projection surface is a transport binding, never a new admission mode.
  * Keep one exact codec for quota and Turn; source-only callers use the same codec. */
-const SURFACES = ["work_context", "quota_packet", "turn_envelope", "complete_turn"] as const;
+const SURFACES = ["work_context", "quota_packet", "turn_envelope", "complete_turn", "managed_model_input"] as const;
 type Surface = typeof SURFACES[number];
 type Delta = {value: unknown} | {from: Path; edit?: Delta} | {changed?: Record<string, Delta>; values?: Record<string, unknown>; removed?: string[]}
   | {items: Record<string, Delta>; values?: Record<string, unknown>; length?: number};
@@ -290,6 +290,24 @@ function freshPaths(context: JsonObject, surface: Surface, legacyQuotaFields: re
         "completeness", "detail_refs", "detail_refs_ref", "selection_contract"].includes(field)) paths.push([...path, field]);
     }
   };
+  if (surface === "managed_model_input") {
+    const packet = jsonObject(context.request);
+    if (!packet || !jsonObject(packet.task_context) || typeof context.instructions !== "string")
+      return {paths: [], valid: false};
+    const task = freshPaths(packet.task_context as JsonObject, "complete_turn", legacyQuotaFields, binding);
+    for (const path of task.paths) paths.push(["request", "task_context", ...path]);
+    for (const [key, value] of Object.entries(packet)) {
+      if (key === "task_context") continue;
+      if (key !== "detail_ref" || !jsonObject(value)) { paths.push(["request", key]); continue; }
+      // Original readers and bindings stay literal. Only the thin projection's
+      // navigation index can inherit unchanged pointers and section digests.
+      for (const field of Object.keys(value as JsonObject))
+        if (field !== "offloaded_pointers" && field !== "section_digests") paths.push(["request", key, field]);
+    }
+    for (const key of Object.keys(context))
+      if (key !== "instructions" && key !== "request") paths.push([key]);
+    return {paths, valid: task.valid};
+  }
   if (surface === "work_context") work(context, []);
   else if (surface === "turn_envelope") {
     for (const [key, value] of Object.entries(context)) {
@@ -649,10 +667,10 @@ export function encodeContextDelivery(request: JsonObject, legacyQuotaFields: re
   const depth = baseline?.ancestry;
   if (!Number.isSafeInteger(depth) || Number(depth) < 0 || Number(depth) >= MAX_ANCESTRY) return fullResult("full_refresh_due");
   const before = freshPaths(prior, surface, legacyQuotaFields, binding), after = freshPaths(context, surface, legacyQuotaFields, target);
-  if (!fileBacked && (!before.valid || !after.valid)) return fullResult("source_not_reusable");
+  if ((!fileBacked || surface === "managed_model_input") && (!before.valid || !after.valid)) return fullResult("source_not_reusable");
   // The presentation owner may require navigation without opening the base.
   // This does not turn file continuity into confirmed model delivery.
-  const changes = changeTree(prior, context, fileBacked ? fileNavigation : after.paths, fileBacked,
+  const changes = changeTree(prior, context, fileBacked && surface !== "managed_model_input" ? fileNavigation : after.paths, fileBacked,
     {identity, before: ["baseline", "context"], after: ["context"], immutableSource,
       ...(request.source_edits === true ? {values} : {})});
   const delta: JsonObject = {schema_version: VERSION, mode: "delta", target, base: binding,
@@ -715,15 +733,15 @@ export function restoreContextDelivery(request: JsonObject, legacyQuotaFields: r
         || !Number.isSafeInteger(baseline.ancestry) || Number(baseline.ancestry) < 0
         || delivery.ancestry !== Number(baseline.ancestry) + 1 || Number(delivery.ancestry) > MAX_ANCESTRY) return fallback();
     const before = freshPaths(context, surface, legacyQuotaFields, base), after = freshPaths(currentContext, surface, legacyQuotaFields, target);
-    if (!fileBacked && (!before.valid || !after.valid)) return fallback();
+    if ((!fileBacked || surface === "managed_model_input") && (!before.valid || !after.valid)) return fallback();
     const currentChanges = (paths: Path[]) => changeTree(context, currentContext, paths, fileBacked,
       {identity, before: ["baseline", "context"], after: ["current", "context"], immutableSource: request,
         ...(request.source_edits === true ? {values} : {})});
     const wireIdentity = contextProjectionIdentity(request, {changes: delivery.changes}, request.source_number_tokens, values);
     const matches = (changes: ReturnType<typeof changeTree>) =>
       contextProjectionIdentity(request, {changes}, request.source_number_tokens, values) === wireIdentity;
-    const navigation = fileBacked ? fileNavigationPaths(currentContext) : [];
-    const encodings = [fileBacked ? navigation : after.paths];
+    const navigation = fileBacked && surface !== "managed_model_input" ? fileNavigationPaths(currentContext) : [];
+    const encodings = [fileBacked && surface !== "managed_model_input" ? navigation : after.paths];
     if (navigation.length > 1) encodings.push([UNREAD_INDEX_PATH]); // Earlier progressive captures.
     if (navigation.length) encodings.push([]); // Ordinary file codec without progressive navigation.
     let expected: ReturnType<typeof currentChanges> | undefined;

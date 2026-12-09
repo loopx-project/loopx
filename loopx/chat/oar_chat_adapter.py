@@ -106,6 +106,7 @@ class OarChatAdapter:
     _oar_session_key: str | None = field(default=None, init=False, repr=False)
     _turns: OarChatTurns = field(default_factory=OarChatTurns, init=False, repr=False)
     _unhealthy: bool = field(default=False, init=False, repr=False)
+    context_generation: str = field(default_factory=lambda: uuid.uuid4().hex, init=False, repr=False)
     _turn_prompt_primed: bool = field(default=False, init=False, repr=False)
     _launch_guard: Callable[[], AbstractContextManager[None]] | None = field(default=None, init=False, repr=False)
     lock: threading.RLock = field(default_factory=threading.RLock, repr=False)

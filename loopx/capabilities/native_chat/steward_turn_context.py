@@ -1,7 +1,7 @@
 """Steward followup/governance context projection, action validation, and prompt helpers."""
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -399,6 +399,7 @@ def build_steward_turn_prompt(
     managed_turn_active: bool,
     steward_advancement: bool,
     report_context: str,
+    deliver_model_input: Callable[[str, Mapping[str, object], str], str] | None = None,
 ) -> str:
     """Assemble the complete model prompt with portfolio context, reminders, and task criteria."""
     from ...control_plane.turn_driver.host_candidate import render_prompt
@@ -434,6 +435,7 @@ def build_steward_turn_prompt(
             render_prompt(
                 authority,
                 allow_completion=bool(managed_turn_active or steward_advancement),
+                deliver_model_input=deliver_model_input if single_goal_managed else None,
             )
         )
         if not single_goal_managed:

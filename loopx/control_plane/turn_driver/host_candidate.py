@@ -411,6 +411,7 @@ def render_dsh_host_prompt(request: Mapping[str, Any]) -> str | None:
 
 def render_prompt(
     authority: Mapping[str, Any], *, allow_completion: bool = False, detail_read_instruction: str | None = None,
+    deliver_model_input: Callable[[str, Mapping[str, Any], str], str] | None = None,
 ) -> str:
     """Wrap one signed Turn authority packet in a typed JSON result request.
 
@@ -502,7 +503,9 @@ def render_prompt(
             and str(model_input["retry_remediation"]).strip()
             else ""
         )
-        return f"{static_prefix}{retry_text}{fold_instruction}Turn request:\n{authority_json}"
+        instructions = static_prefix + retry_text + fold_instruction
+        full = f"{instructions}Turn request:\n{authority_json}"
+        return deliver_model_input(instructions, model_input, full) if deliver_model_input else full
 
     context_instruction = (
         f"{WORK_CONTEXT_UNAVAILABLE_RULE} This grants no new permissions.\n"

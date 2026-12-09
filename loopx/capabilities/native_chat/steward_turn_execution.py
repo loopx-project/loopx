@@ -431,6 +431,18 @@ def execute_steward_turn(
         if managed_turn is not None:
             managed_turn.allow_undeclared_progress = write_authorized_undeclared
         observation_only = bool(undeclared_task and not write_authorized_undeclared)
+        deliver_model_input = None
+        if (managed_turn and managed_policy is not None and isinstance(original_thread, str) and original_thread
+                and isinstance(adapter, (CodexAppServerAdapter, OarChatAdapter))):
+            from ...control_plane.turn_driver.session_context import managed_session_model_delivery
+
+            deliver_model_input = managed_session_model_delivery(
+                root=runtime_root / "context-delivery", host=str(request["host"]),
+                native_session=original_thread, session_id=session_id,
+                identity=as_mapping(authority["_work_identity"]), policy=managed_policy,
+                capture_id=str(native_request["turn_key"]),
+                epoch=adapter.context_generation,
+            )
         prompt = build_steward_turn_prompt(
             host,
             actor=actor,
@@ -443,6 +455,7 @@ def execute_steward_turn(
             managed_turn_active=managed_turn is not None and not undeclared_task,
             steward_advancement=steward_advancement,
             report_context=report_context,
+            deliver_model_input=deliver_model_input,
         )
         if observation_only:
             prompt += ("\nInspect available task evidence in this read-only turn. Return result_kind=wait "

@@ -5,6 +5,17 @@ computed `quota should-run` decision. It gives an agent the next action and its
 safety contract without replaying every diagnostic lane in the full quota
 payload.
 
+A managed single-Goal work Turn derives its opening from quota's progressive
+selection of the admitted decision. The current task, write scope and approval
+constraints accompany the work. Supporting evidence remains addressable in
+the original capture. On later Turns in the same native session, quota's
+`context_delivery_v1` codec compares private model-input captures, including
+the output instructions. The host sends the delta only when its actual UTF-8
+prompt is smaller. A changed session, observed context generation or policy
+starts with a full opening. A host without compaction telemetry relies on
+verified files for recovery. The current reader accepts `/instructions` and
+`/request/task_context`. File comparison establishes no model-read receipt.
+
 This page documents the historical representation and its current read and
 recovery boundaries. New quota decisions with an interaction contract compose
 the complete v1 source before capture and encoding. Historical captures retain

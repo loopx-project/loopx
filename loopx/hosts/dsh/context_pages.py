@@ -211,14 +211,9 @@ def render_dsh_session_prompt(
     fallback_prompt: str,
 ) -> str:
     """Offer an optional file delta only after OAR attests the native session."""
-    from tempfile import mkdtemp
-
     from ...cli_commands.quota_capture import native_context_capture_view
     from ...control_plane.quota.error_codes import QuotaDecisionTransportError
-    from ...control_plane.turn_driver.codex_context import (
-        captured_file_context_directory,
-        prepare_codex_context,
-    )
+    from ...control_plane.turn_driver.session_context import prepare_session_file_context
     from ...control_plane.turn_driver.host_candidate import render_prompt
     from ...control_plane.turn_driver.native_context_profile import private_capture_supported
 
@@ -232,27 +227,10 @@ def render_dsh_session_prompt(
         session_scope = json.dumps(
             [native_id, identity.get("todo_id"), request.get("goal_ref")], sort_keys=True,
         )
-        context_root.mkdir(mode=0o700, parents=True, exist_ok=True)
-        cursor = captured_file_context_directory(
-            context_root,
-            host="dsh",
-            session=session_scope,
-            goal_id=identity["goal_id"],
-            agent_id=identity["agent_id"],
-        )
-        offer = Path(mkdtemp(prefix="context-", dir=context_root))
-        prepared = prepare_codex_context(
-            document,
-            directory=cursor,
-            capture_directory=offer,
-            goal_id=identity["goal_id"],
-            agent_id=identity["agent_id"],
-            surface="complete_turn",
-            # Different admitted Turns can have byte-identical decisions.
-            # Keep the Turn identity separate from each reader's file digest.
+        prepared, offer = prepare_session_file_context(
+            document, root=context_root, host="dsh", session_scope=session_scope,
+            native_session=native_id, identity=identity, surface="complete_turn",
             capture_id=request["turn_key"].removeprefix("sha256:"),
-            captured_file_session=native_id,
-            include_initial_read_plan=False,
             max_page_output_bytes=DSH_CONTEXT_READ_OUTPUT_BYTES,
         )
         if prepared.delivery.get("mode") != "delta" or prepared.delivery.get("continuity_basis") != "captured_file":
@@ -262,6 +240,8 @@ def render_dsh_session_prompt(
             max_page_output_bytes=DSH_CONTEXT_READ_OUTPUT_BYTES,
             reader_argv=current_loopx_cli_argv(),
         )
+        if view.get("mode") != "delta":
+            return fallback_prompt
         delta_read = {
             "mode": "delta",
             "continuity_basis": "captured_file",

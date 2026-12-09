@@ -26,7 +26,7 @@ function applyChanges(source: Record<string, unknown>, projection: Record<string
   return result;
 }
 
-function makeHeavyDecision(sourcePayload: string, todoNote: string): Record<string, unknown> {
+function makeHeavyDecision(sourcePayload: string, todoNote: string, extraSources: Record<string, unknown>[] = []): Record<string, unknown> {
   const todo = {
     schema_version: "todo_item_v0",
     todo_id: "todo_primary_01",
@@ -142,6 +142,7 @@ function makeHeavyDecision(sourcePayload: string, todoNote: string): Record<stri
             {source: "selected_todo", content: {todo}},
             {source: "goal_state", content: {full_source: true, text: sourcePayload}},
             {source: "doc_registry", content: {entries: Array.from({length: 20}, (_, i) => ({id: `doc-${i}`, body: "d".repeat(2000)}))}},
+            ...extraSources,
           ],
         },
       },
@@ -249,4 +250,23 @@ test("thin captured projection compacts >250KB decision to <=8KB with stable sec
   assert.equal(hookRows[0].observation_count, 1);
   assert.equal(hookRows[0].agent_read_required, true);
   assert.equal("readback" in hookRows[0], false);
+});
+
+
+test("captured host opening carries quota's original unread pointer and the current write scope", () => {
+  const decision = makeHeavyDecision("goal", "todo", [{kind: "explore_turn_context", source: "explore",
+    content: {ok: true, graph_enabled: true, graph: {writeback_results: ["work".repeat(5000)]}}}]);
+  const binding = decision.contract_binding as Record<string, unknown>;
+  const capture = {schema_version: "loopx_turn_host_request_v1", turn_key: "sha256:" + "1".repeat(64),
+    source_decision_hash: binding.content_hash};
+  const projected = evaluateTurnEnvelope({operation: "host_context", payload: decision, complete_host_request: capture,
+    include_model_context: true, original_context_readable: true, model_context_read_command: "read --select '<pointer>'"});
+  const view = applyChanges(decision, projected.model_context_changes as Record<string, unknown>);
+  const pointer = "/interaction_contract/agent_channel/work_context/sources/3/content/graph/writeback_results";
+  const details = view.context_details as Record<string, unknown>;
+  const unread = details.unread_context_index as Record<string, unknown>;
+  assert.ok((unread.pointers as string[]).includes(pointer));
+  assert.equal(details.command_template, "read --select '<pointer>'");
+  const boundary = view.goal_boundary as Record<string, Record<string, unknown>>;
+  assert.deepEqual(boundary.checkpointed_boundary_authority.active_write_scope, ["**"]);
 });
