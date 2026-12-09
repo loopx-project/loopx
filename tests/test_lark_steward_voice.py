@@ -10,7 +10,7 @@ from threading import Thread
 
 import pytest
 
-from loopx.extensions.lark import private_voice
+from loopx.extensions.lark import doubao_voice_transport
 from loopx.extensions.lark.conversation_identity import identity_ref
 from loopx.extensions.lark.private_conversations import LarkPrivateConversations
 from test_native_steward_private import finish, steward  # noqa: F401
@@ -65,7 +65,7 @@ def asr(monkeypatch):
                 return TimedOutConnection("127.0.0.1", server.server_port)
             return HTTPConnection("127.0.0.1", server.server_port, timeout=timeout)
 
-        monkeypatch.setattr(private_voice, "HTTPSConnection", connection)
+        monkeypatch.setattr(doubao_voice_transport, "HTTPSConnection", connection)
         monkeypatch.setenv("LOOPX_LARK_STEWARD_VOICE_PROVIDER", "doubao")
         monkeypatch.setenv("LOOPX_LARK_STEWARD_VOICE_PROFILE", "steward-app")
         monkeypatch.setenv("LOOPX_LARK_STEWARD_DOUBAO_ASR_KEY", "synthetic-only")
@@ -170,6 +170,7 @@ def test_voice_keeps_original_session_and_delivers_once_after_transport_restart(
     ("provider_denied", "语音资源授权不可用", True),
     ("limit", "限流或繁忙", True),
     ("timeout", "语音转写超时", True),
+    ("oversized_response", "语音转写结果过长", True),
 ])
 def test_voice_failures_return_to_source_without_model_turn(steward, asr, case, message, submitted):  # noqa: F811
     _, runtime, provider, transport, binding, _, _ = steward
@@ -183,6 +184,7 @@ def test_voice_failures_return_to_source_without_model_turn(steward, asr, case, 
         "provider_denied": {"status": 403},
         "limit": {"status": 429},
         "timeout": {"timeout": True},
+        "oversized_response": {"text": "x" * (256 * 1024 + 1)},
     }.get(case, {}))
     transport.runner, downloads = _resource_runner(provider, audio=audio, denied=case == "resource_denied")
     event = _event(provider, case)
