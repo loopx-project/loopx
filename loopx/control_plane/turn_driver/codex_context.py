@@ -308,6 +308,16 @@ def read_codex_context_reference(directory: str, *, goal_id: str | None, agent_i
     return path, digest
 
 
+def write_codex_context_retry_reference(directory: str, path: Path, digest: str, reader_argv: list[str]) -> Path:
+    """Shorten a verified recovery route without changing the session journal."""
+    from .decision_capture import decision_capture_sha256, write_context_read_reference
+
+    root = _private_root(directory)
+    identity = decision_capture_sha256({"path": str(path), "sha256": digest, "reader_argv": reader_argv})
+    return write_context_read_reference(path, digest, reader_argv=reader_argv,
+        reference_file=root / f"read-{identity[:16]}.reader.json")
+
+
 def native_inbox_read_turn(
     *,
     registry_path: Path,
@@ -558,12 +568,20 @@ def codex_context_hook(directory: str | None, event: dict[str, Any]) -> dict[str
                         _mark_ready_capture_presented(updated, pages)
                     if updated != state:
                         _save(root, updated)
-                    before_semantic_state = (updated.get("semantic_unit_anchors"), updated.get("semantic_unit_folds"))
+                    before_semantic_state = (
+                        updated.get("semantic_unit_anchors"),
+                        updated.get("semantic_unit_folds"),
+                        updated.get("compaction_fold_handoff"),
+                    )
                     semantic_unit_output = run_locked_semantic_unit_hook(
                         hook_name=name, session=session,
                         state=state, updated=updated, event=event,
                     )
-                    if (updated.get("semantic_unit_anchors"), updated.get("semantic_unit_folds")) != before_semantic_state:
+                    if (
+                        updated.get("semantic_unit_anchors"),
+                        updated.get("semantic_unit_folds"),
+                        updated.get("compaction_fold_handoff"),
+                    ) != before_semantic_state:
                         _save(root, updated)
                     saved = updated.get("recovery")
                     current_file_epoch = (isinstance(saved, dict)

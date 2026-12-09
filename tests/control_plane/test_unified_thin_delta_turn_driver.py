@@ -1,0 +1,368 @@
+"""Unified thin static-prefix turn driver, single-goal prompt stripping, and undeclared write-authorized execution."""
+
+from __future__ import annotations
+
+import copy
+import importlib.util
+import json
+import os
+import re
+import shlex
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from loopx.configure_goal import configure_goal
+from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
+from loopx.control_plane.todos.active_state_todo_parser import parse_active_state_todos
+from loopx.control_plane.turn_driver.decision_capture import prepare_turn_decision_capture
+from loopx.control_plane.turn_driver.executor import build_loopx_turn_host_request
+from loopx.control_plane.turn_driver.host_candidate import extract_turn_authority, render_prompt
+from tests.control_plane.canonical_authority_fixture import (
+    initialize_canonical_authority,
+    isolate_sqlite_runtime,
+)
+from tests.control_plane.host_process_fixture import (
+    assert_host_capture_readback,
+    assert_host_task_context,
+)
+
+
+def _fixture_module():
+    path = Path(__file__).resolve().parents[2] / "examples/loopx-turn-codex-cli-e2e-smoke.py"
+    spec = importlib.util.spec_from_file_location("unified_thin_turn_fixture", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_thin_static_prefix_and_delta_offload_on_heavy_multisource_goal(tmp_path, monkeypatch):
+    """A >250KB multi-source Goal compacts to <=8KB task_context with 100% static prefix and verified context-read."""
+    if os.name != "posix" or not hasattr(os, "getuid"):
+        pytest.skip("private capture context-read requires POSIX")
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    fixture = _fixture_module()
+    project, runtime, _workspace, registry = fixture._write_fixture(tmp_path, turn_count=2)
+    state = project / ".codex/goals" / fixture.GOAL_ID / "ACTIVE_GOAL_STATE.md"
+
+    # Inflate ACTIVE_GOAL_STATE.md with >250 KB of realistic multi-section context + 25 backlog Todos.
+    heavy_narrative = "\n".join(
+        f"- [Section {idx:03d}] Durable architecture evidence block: " + ("context detail " * 12)
+        for idx in range(1200)
+    )
+    extra_todos = "\n".join(
+        f"- [ ] [P2] Backlog work item {idx:02d}: " + ("verification detail " * 15)
+        + f"\n  <!-- loopx:todo todo_id=todo_heavy_backlog_{idx:02d} status=open task_class=advancement_task claimed_by={fixture.AGENT_ID} -->"
+        for idx in range(25)
+    )
+    state.write_text(
+        state.read_text(encoding="utf-8")
+        + f"\n\n## Extended Context Archive\n\n{heavy_narrative}\n\n"
+        + f"## Additional Backlog\n\n{extra_todos}\n",
+        encoding="utf-8",
+    )
+    summary = parse_active_state_todos(state.read_text(encoding="utf-8"), state_path=state, item_limit=None)
+    initialize_canonical_authority(
+        runtime,
+        fixture.GOAL_ID,
+        build_todo_runtime_shadow_projection(
+            goal_id=fixture.GOAL_ID,
+            handoff_mode="soft_claim",
+            todos=summary["agent_todos"]["items"],
+        ),
+        state_path=state,
+        provider="sqlite",
+    )
+
+    code, plan1 = fixture._run_cli([
+        "--registry", str(registry), "--runtime-root", str(runtime),
+        "--format", "json", "turn", "plan",
+        "--goal-id", fixture.GOAL_ID, "--agent-id", fixture.AGENT_ID,
+        "--turn-instance-id", "thin-turn-001", "--host", "generic-cli",
+        "--iteration-context", "fresh", "--execution-mode", "isolated-headless",
+        "--include-transaction-detail",
+    ])
+    assert code == 0, plan1
+
+    # Baseline WITHOUT captured_decision -> full inline fallback (heavy >250 KB).
+    inline_req = build_loopx_turn_host_request(copy.deepcopy(plan1))
+    inline_auth = extract_turn_authority(inline_req)
+    inline_prompt = render_prompt(inline_auth)
+    inline_model = inline_auth["_model_input"]
+    inline_task_bytes = len(json.dumps(inline_model["task_context"], ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+    assert inline_task_bytes > 250_000, f"expected heavy inline task_context >250KB, got {inline_task_bytes}"
+    assert "offloaded_pointers" not in inline_model.get("detail_ref", {})
+    assert inline_model["task_context"]["interaction_contract"]["agent_channel"]["work_context"]["sources"]
+
+    # Captured Turn 1 -> thin <= 8 KB task_context + verified offloaded_pointers + section_digests + static prefix.
+    captured_plan1 = prepare_turn_decision_capture(
+        copy.deepcopy(plan1),
+        journal_path=tmp_path / "t1" / "journal.json",
+        decision=plan1["work_contract"],
+        existing_journal=False,
+    )
+    req1 = build_loopx_turn_host_request(captured_plan1)
+    auth1 = extract_turn_authority(req1)
+    prompt1 = render_prompt(auth1)
+    model1 = auth1["_model_input"]
+    thin_task_bytes = len(json.dumps(model1["task_context"], ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+    assert thin_task_bytes <= 8192, f"expected thin task_context <=8192 bytes, got {thin_task_bytes}"
+    assert len(prompt1) < len(inline_prompt) / 10
+
+    # Check the hints at all three delivery sites against the live TS authoring contract.
+    from loopx.control_plane.host_adapter_settlement import project_host_interaction
+    from loopx.control_plane.turn_driver.codex_cli import prepare_codex_cli_input, prepare_codex_controller_input
+    from loopx.control_plane.work_items.progress_result import ProgressResultClass
+
+    guard = json.loads(project_host_interaction(json.dumps({"ok": True, "interaction_contract": {}})))
+    vision = guard["interaction_contract"]["mcp_channel"]["vision_authoring"]
+    worker_prompt, _ = prepare_codex_cli_input(req1)
+    _, _, assessment = prepare_codex_controller_input(req1)
+    for delivered in (prompt1, worker_prompt, assessment):
+        assert f"total <={vision['total_text_limit']}" in delivered
+        patch = vision["fields"]["vision_patch"]
+        assert f"last_patch_summary/replan_trigger_summary/dreaming_policy <={patch['last_patch_summary']}" in delivered
+        retained = vision["path_delta"]["list_limits"]["retained"]
+        assert f"retained/changed/stopped <={retained['max_items']} items of <={retained['max_item_chars']} units" in delivered
+        assert " | ".join(choice.value for choice in ProgressResultClass) in delivered
+
+    assert_host_task_context(model1, captured_plan1["work_contract"])
+    assert_host_capture_readback(model1["detail_ref"], captured_plan1["detail_ref"])
+
+    detail1 = model1["detail_ref"]
+    pointers1 = detail1["offloaded_pointers"]
+    digests1 = detail1["section_digests"]
+    assert "/interaction_contract/agent_channel/work_context/sources" in pointers1
+    assert "/agent_todo_summary" in pointers1
+    assert "/user_todo_summary" in pointers1
+    assert detail1["context_read_command"] == f"{detail1['context_read']} --select <pointer>"
+
+    # Every offloaded pointer must resolve cleanly through the real `loopx quota context-read` CLI.
+    base_reader = shlex.split(detail1["context_read"])
+    for pointer in (
+        "/interaction_contract/agent_channel/work_context/sources",
+        "/agent_todo_summary",
+        "/user_todo_summary",
+    ):
+        proc = subprocess.run([*base_reader, "--select", pointer], capture_output=True, text=True, check=False)
+        assert proc.returncode == 0, (pointer, proc.stdout, proc.stderr)
+        page = json.loads(proc.stdout)
+        assert page["sha256"] == detail1["captured_decision"]["sha256"]
+
+    # Turn 2 with a distinct turn_instance_id must share a 100% byte-identical static cacheable prefix
+    # (containing BOTH execution rules AND JSON output-schema rules, with ZERO volatile hashes/turn_keys).
+    code2, plan2 = fixture._run_cli([
+        "--registry", str(registry), "--runtime-root", str(runtime),
+        "--format", "json", "turn", "plan",
+        "--goal-id", fixture.GOAL_ID, "--agent-id", fixture.AGENT_ID,
+        "--turn-instance-id", "thin-turn-002", "--host", "generic-cli",
+        "--iteration-context", "fresh", "--execution-mode", "isolated-headless",
+        "--include-transaction-detail",
+    ])
+    assert code2 == 0, plan2
+    captured_plan2 = prepare_turn_decision_capture(
+        copy.deepcopy(plan2),
+        journal_path=tmp_path / "t2" / "journal.json",
+        decision=plan2["work_contract"],
+        existing_journal=False,
+    )
+    req2 = build_loopx_turn_host_request(captured_plan2)
+    auth2 = extract_turn_authority(req2)
+    prompt2 = render_prompt(auth2)
+
+    prefix1, body1 = prompt1.split("\nTurn request:\n", 1)
+    prefix2, body2 = prompt2.split("\nTurn request:\n", 1)
+    assert prefix1 == prefix2
+    assert "When finished, return only one JSON object" in prefix1
+    assert "detail_ref.offloaded_pointers" in prefix1
+    assert "detail_ref.section_digests" in prefix1
+    assert re.search(r"sha256:[0-9a-f]{16,}", prefix1) is None
+    assert "thin-turn-001" not in prefix1
+    assert json.loads(body1)["turn_key"] != json.loads(body2)["turn_key"]
+    assert auth2["_model_input"]["detail_ref"]["section_digests"] == digests1
+
+    # Non-private capture file (0o644 on POSIX) MUST fail closed to full inline fallback
+    # without context_read/offloaded_pointers, and restoring 0o600 restores identical thin parity.
+    if os.name == "posix":
+        import pathlib
+
+        capture_path = pathlib.Path(detail1["captured_decision"]["path"])
+        capture_path.chmod(0o644)
+        try:
+            fallback_auth = extract_turn_authority(req1)
+            fallback_model = fallback_auth["_model_input"]
+            assert "context_read" not in fallback_model.get("detail_ref", {})
+            assert "offloaded_pointers" not in fallback_model.get("detail_ref", {})
+            fallback_sources = fallback_model["task_context"]["interaction_contract"]["agent_channel"]["work_context"].get("sources")
+            assert isinstance(fallback_sources, list) and len(fallback_sources) > 0
+        finally:
+            capture_path.chmod(0o600)
+        restored_auth = extract_turn_authority(req1)
+        assert restored_auth["_model_input"]["task_context"] == auth1["_model_input"]["task_context"]
+
+
+def test_single_goal_managed_employee_prompt_strips_portfolio_evidence():
+    """Single-Goal managed employee turns omit portfolio `Original conversation evidence (data):`; Steward turns keep it."""
+    from types import SimpleNamespace
+
+    from loopx.capabilities.native_chat.steward_turn_context import build_steward_turn_prompt
+
+    host = SimpleNamespace(
+        _governance_replan_context=lambda actor, authority: {},
+        _steward_followup_context=lambda actor, sid, req, authority: {"followups": []},
+    )
+    authority = {
+        "primary_action": "Execute focused work",
+        "selected_todo": {"todo_id": "todo_1", "text": "Focused task"},
+    }
+    portfolio_context = {
+        "schema_version": "manager_turn_context_v1",
+        "goals": [{"goal_id": f"other-goal-{i}", "summary": "x" * 200} for i in range(10)],
+    }
+
+    single_goal_actor = {
+        "schema_version": "loopx_managed_session_actor_v0",
+        "goal_id": "g1",
+        "agent_id": "a1",
+        "session_id": "sess-1",
+    }
+    employee_prompt = build_steward_turn_prompt(
+        host,
+        actor=single_goal_actor,
+        session_id="sess-1",
+        request={"work_kind": "native_turn"},
+        authority=authority,
+        context=portfolio_context,
+        report_work=False,
+        governance_work=False,
+        managed_turn_active=True,
+        steward_advancement=False,
+        report_context="",
+    )
+    assert "Original conversation evidence (data):" not in employee_prompt
+    assert "manager_turn_context_v1" not in employee_prompt
+    assert "other-goal-0" not in employee_prompt
+
+    steward_actor = {
+        "schema_version": "loopx_steward_managed_actor_v0",
+        "goal_id": "loopx-manager",
+        "agent_id": "steward",
+        "session_id": "sess-mgr",
+    }
+    steward_prompt = build_steward_turn_prompt(
+        host,
+        actor=steward_actor,
+        session_id="sess-mgr",
+        request={"work_kind": "native_turn"},
+        authority=authority,
+        context=portfolio_context,
+        report_work=False,
+        governance_work=False,
+        managed_turn_active=False,
+        steward_advancement=True,
+        report_context="",
+    )
+    assert "Original conversation evidence (data):" in steward_prompt
+    assert "manager_turn_context_v1" in steward_prompt
+
+
+from tests.test_native_steward_private import finish, steward as steward  # noqa: E402, F401
+
+
+@pytest.mark.parametrize("result_kind", ["validated_progress", "validated_completion"])
+def test_write_authorized_managed_employee_executes_undeclared_todo_and_blocks_unvalidated_closeout(
+    steward, tmp_path, monkeypatch, result_kind
+):
+    """Write-authorized managed sessions execute undeclared Todos for progress, while refusing unvalidated closeout."""
+    from tests.test_native_steward_turn_host import cli, managed_fixture
+
+    candidate = {
+        "result_kind": result_kind,
+        "classification": "implementation",
+        "summary": "Implemented bounded progress on undeclared task.",
+        "next_action": "Continue verification in next step.",
+        "delivery_batch_scale": "implementation",
+        "delivery_outcome": "outcome_progress",
+        "vision_unchanged_reason": "Goal route unchanged.",
+        "work_evidence": ["artifact:updated-module"],
+        "validation_evidence": ["check:targeted-unit-tests"],
+    }
+    service, session, actor, todo_id, _observation, capture = managed_fixture(
+        steward, tmp_path, monkeypatch, provider="sqlite", validator=False, candidate=candidate
+    )
+    _store, runtime, *_ = steward
+    # Grant checkpointed whole-workspace write authority on this Goal.
+    configured = configure_goal(
+        registry_path=runtime.registry_path,
+        goal_id=actor["goal_id"],
+        write_scope=["**"],
+        boundary_authority_scopes=["**"],
+        boundary_authority_source="goal_creation_review",
+        boundary_authority_decision_id="test-write-approval",
+        boundary_authority_recorded_at="2026-01-01T00:00:00Z",
+        execute=True,
+    )
+    assert configured["ok"], configured
+
+    start = capture.stat().st_size
+    accepted, created = service.submit(
+        session["session_id"],
+        agent_id=actor["agent_id"],
+        operation_id=f"undeclared-{result_kind}",
+        todo_id=todo_id,
+    )
+    assert created
+    finished = finish(runtime, accepted)
+    native = finished["response"]["native_loopx"]
+    calls = [json.loads(line) for line in capture.read_bytes()[start:].splitlines()]
+    starts = [call["params"] for call in calls if call["method"] == "turn/start"]
+    assert len(starts) == 1
+    assert starts[0]["sandboxPolicy"]["type"] == "workspaceWrite"
+    prompt_text = starts[0]["input"][0]["text"]
+    assert "Return result_kind=wait" not in prompt_text
+    assert "Original conversation evidence (data):" not in prompt_text
+
+    if result_kind == "validated_progress":
+        assert native["status"] == "committed", native
+        assert native["result_kind"] == "validated_progress", native
+        assert native["effects"]["host_invoked"] is True
+        assert native["effects"]["quota_spent"] is True
+        assert native["validation"]["status"] == "passed"
+        assert native["validation"]["validator_kind"] == "undeclared_progress_boundary"
+    else:
+        # Unvalidated closeout MUST still fail closed without an independent completion validator.
+        assert native["status"] != "committed", native
+        assert native["effects"]["quota_spent"] is False
+        todo = cli(runtime, "todo", "list", "--goal-id", actor["goal_id"], "--todo-id", todo_id)["todo"]
+        assert todo["status"] == "open" and not todo["done"]
+
+
+def test_shared_execution_prompt_rules_single_owner_across_turn_driver_and_heartbeat():
+    """host_candidate, codex_cli, and heartbeat/rules share canonical rules from quota.execution_prompt_rules."""
+    from loopx.control_plane.heartbeat import rules as heartbeat_rules
+    from loopx.control_plane.quota import execution_prompt_rules as canonical_rules
+    from loopx.control_plane.turn_driver import codex_cli, host_candidate
+
+    assert host_candidate.TURN_EXECUTION_BOUNDARY_RULE is canonical_rules.TURN_EXECUTION_BOUNDARY_RULE
+    assert host_candidate.GOAL_ACCEPTANCE_READ_RULE is canonical_rules.GOAL_ACCEPTANCE_READ_RULE
+    assert host_candidate.HOST_RESULT_VISION_DELTA_GUIDANCE is canonical_rules.HOST_RESULT_VISION_DELTA_GUIDANCE
+    assert (
+        host_candidate.PUBLIC_SAFE_HOST_RESULT_EVIDENCE_GUIDANCE
+        is canonical_rules.PUBLIC_SAFE_HOST_RESULT_EVIDENCE_GUIDANCE
+    )
+    assert host_candidate.captured_context_read_instruction is canonical_rules.captured_context_read_instruction
+    assert host_candidate.ordinary_work_segment_instruction is canonical_rules.ordinary_work_segment_instruction
+    assert host_candidate.replan_prompt_instruction is canonical_rules.replan_prompt_instruction
+    assert host_candidate.goal_acceptance_prompt_instruction is canonical_rules.goal_acceptance_prompt_instruction
+
+    assert canonical_rules.AUTONOMOUS_REPLAN_SUCCESSOR_RULE in codex_cli._CODEX_MATERIAL_RESULT_INSTRUCTIONS
+    assert canonical_rules.PROGRESS_OBSERVATION_RULE in codex_cli._CODEX_MATERIAL_RESULT_INSTRUCTIONS
+    structured = canonical_rules.build_structured_result_schema_rules(
+        allow_completion=True, has_execution_profile=True,
+    )
+    assert canonical_rules.AUTONOMOUS_REPLAN_SUCCESSOR_RULE in structured
+    assert canonical_rules.PROGRESS_OBSERVATION_RULE in structured
+    assert canonical_rules.SHARED_PUBLIC_SAFE_EVIDENCE_SHORT_RULE in heartbeat_rules.HOST_LOOP_SAFETY_RULE
+    assert canonical_rules.SHARED_GATE_INDEPENDENT_WORK_RULE in heartbeat_rules.HOST_LOOP_SAFETY_RULE

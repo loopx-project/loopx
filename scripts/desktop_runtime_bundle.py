@@ -77,6 +77,28 @@ def build(root: Path) -> None:
 def _build_archive(root: Path, revision: str, staging: Path) -> Path:
     archive = staging / _ARCHIVE_NAME
     npm_inputs = committed_oar_inputs(root, revision)
+    workbench_entries = subprocess.check_output(
+        ["git", "ls-tree", "--name-only", revision, "apps/workbench"],
+        cwd=root,
+        text=True,
+    ).strip()
+    archive_paths = [
+        "loopx",
+        "scripts",
+        "skills",
+        "docs",
+        "man",
+        "examples",
+        "apps/presentation",
+        *(["apps/workbench"] if workbench_entries else []),
+        ".github",
+        "README.md",
+        "LICENSE",
+        "pyproject.toml",
+        "setup.py",
+        "MANIFEST.in",
+        *npm_inputs,
+    ]
     subprocess.run(
         [
             "git",
@@ -84,20 +106,7 @@ def _build_archive(root: Path, revision: str, staging: Path) -> Path:
             "--format=tar.gz",
             f"--output={archive}",
             revision,
-            "loopx",
-            "scripts",
-            "skills",
-            "docs",
-            "man",
-            "examples",
-            "apps/presentation",
-            ".github",
-            "README.md",
-            "LICENSE",
-            "pyproject.toml",
-            "setup.py",
-            "MANIFEST.in",
-            *npm_inputs,
+            *archive_paths,
         ],
         cwd=root,
         check=True,
@@ -136,7 +145,31 @@ def _build_archive(root: Path, revision: str, staging: Path) -> Path:
         tarfile.open(rebuilt, "w:gz", format=tarfile.PAX_FORMAT) as target,
     ):
         for member in source.getmembers():
-            if member.name.startswith("loopx/web/chat/"):
+            if member.name.startswith("loopx/web/chat/") or member.name.startswith(
+                "apps/workbench/visual-evidence/"
+            ) or member.name == "apps/workbench/visual-evidence":
+                continue
+            if member.issym() and member.name.startswith("apps/workbench/"):
+                # Desktop's strict tar extractor accepts files and directories only.
+                # Materialize same-directory compatibility bin symlinks (e.g. limi/loochat)
+                # as regular files with their exact committed target bytes.
+                link_target = Path(member.linkname)
+                if link_target.is_absolute() or ".." in link_target.parts or len(link_target.parts) != 1:
+                    raise RuntimeError(
+                        f"unsupported Workbench symlink in desktop bundle: {member.name} -> {member.linkname}"
+                    )
+                resolved_name = (Path(member.name).parent / link_target).as_posix()
+                resolved_member = source.getmember(resolved_name)
+                if not resolved_member.isfile():
+                    raise RuntimeError(
+                        f"Workbench symlink does not point to a regular file: {member.name} -> {member.linkname}"
+                    )
+                content = source.extractfile(resolved_member).read()
+                materialized = tarfile.TarInfo(member.name)
+                materialized.size = len(content)
+                materialized.mode = resolved_member.mode
+                materialized.mtime = resolved_member.mtime
+                target.addfile(materialized, io.BytesIO(content))
                 continue
             target.addfile(
                 member, source.extractfile(member) if member.isfile() else None

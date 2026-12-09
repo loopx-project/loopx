@@ -52,7 +52,7 @@ Team commands use LOOPX_WORKBENCH_URL (or LOOPX_WORKBENCH_HOST and LOOPX_WORKBEN
 loopx-context ask --text-file FILE|- [--timeout SECONDS]
   Says the text to the personal assistant (Router) and waits for its reply, default 300 seconds.
   Prints {threadId, reply}; reply is null when the assistant has not answered in time. Same credentials as team.
-loopx-context main-dispatch [--agent ID] [--model ID] [--effort LEVEL] [--title TITLE] (--message-file FILE|- | --message TEXT) [--permission MODE] [--cwd DIR] [--request-id KEY] [--readonly]
+loopx-context main-dispatch [--agent ID] [--model ID] [--effort LEVEL] [--title TITLE] (--message-file FILE|- | --message TEXT) [--permission MODE] [--cwd DIR] [--request-id KEY] [--readonly] [--request-approval] [--impact TEXT]
 loopx-context main-tasks
 loopx-context main-surface
   Scoped to the current LoopX Goal main conversation via LOOPX_WORKBENCH_MAIN_SOCKET / LOOPX_WORKBENCH_MAIN_TOKEN (no chat collaboration required; omit --agent to use the machine's default available coding agent).
@@ -127,6 +127,7 @@ try {
     while (flags.length) {
       const flag = flags.shift();
       if (flag === '--readonly') { params.readonly = true; continue; }
+      if (flag === '--request-approval') { params.requestApproval = true; continue; }
       const value = flags.shift();
       if (value === undefined) throw new Error(`Missing value: ${flag}`);
       if (flag === '--agent') params.agent = value;
@@ -138,7 +139,8 @@ try {
       else if (flag === '--cwd') params.cwd = value;
       else if (flag === '--permission') params.permissionMode = value;
       else if (flag === '--request-id') params.clientRequestId = value;
-      else throw new Error(`Invalid argument for main-dispatch: ${flag}. Supported flags: --agent, --model, --effort, --title, --message, --message-file, --cwd, --permission, --request-id, --readonly.`);
+      else if (flag === '--impact') params.impactSummary = value;
+      else throw new Error(`Invalid argument for main-dispatch: ${flag}. Supported flags: --agent, --model, --effort, --title, --message, --message-file, --cwd, --permission, --request-id, --readonly, --request-approval, --impact.`);
     }
     if (messageFile) params.objective = readFileSync(messageFile === '-' ? 0 : messageFile, 'utf8');
     if (!params.objective || !params.objective.trim()) throw new Error('Give --message TEXT or --message-file FILE.');

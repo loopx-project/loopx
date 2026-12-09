@@ -426,7 +426,7 @@ def context_capture_read_command(
     max_page_output_bytes: int | None = None, select: list[str] | None = None,
     selection_sha256: str | None = None, list_fields: bool = False, list_depth: int | None = None,
     initial_read: bool = False, reference_file: Path | None = None,
-    reader_argv: list[str] | None = None, compact: bool = False,
+    reader_argv: list[str] | None = None, compact: bool = False, output_format: str = "json",
 ) -> str:
     from ...command_invocation import loopx_cli_argv
     from ...install_contract import render_host_cli_command
@@ -437,7 +437,7 @@ def context_capture_read_command(
             max_page_output_bytes = NATIVE_CONTEXT_PAGE_OUTPUT_BYTES
     route = reader_argv if reader_argv is not None else loopx_cli_argv()
     return render_host_cli_command([
-        *route, "--format", "json", "quota", "context-read",
+        *route, "--format", output_format, "quota", "context-read",
         *(["--reference-file", str(reference_file)] if reference_file is not None
           else ["--capture-file", str(path), "--capture-sha256", digest]),
         *(["--offset", str(offset)] if offset or not compact else []),
@@ -585,7 +585,13 @@ def capture_context_projection(
     }
 
 
-def capture_context_recovery(value: PayloadView, *, runtime_root: Path, index_and_select: bool = True) -> Payload:
+def capture_context_recovery(
+    value: PayloadView,
+    *,
+    runtime_root: Path,
+    index_and_select: bool = True,
+    before_allocate: Callable[[Path, Path, PayloadView], None] | None = None,
+) -> Payload:
     """Publish exact write-time facts through the existing generic file reader.
 
     This does not present a delta, advance a native baseline or rerun admission.
@@ -609,6 +615,11 @@ def capture_context_recovery(value: PayloadView, *, runtime_root: Path, index_an
                 raise ValueError("machine context transport requires a private physical directory owned by this user") from error
         else:
             protect_private_path(root, directory=True)
+        if before_allocate is not None:
+            try:
+                before_allocate(root, runtime_root, value)
+            except Exception:  # noqa: BLE001 - best-effort pre-allocation pruning is non-blocking.
+                pass
         directory = Path(tempfile.mkdtemp(prefix="recovery-", dir=root))
         protect_private_path(directory, directory=True)
         reference = capture_context_projection(value, directory=directory, filename="required-context.json")

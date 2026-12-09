@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from copy import deepcopy
+from ...control_plane.runtime.json_clone import clone_json_mapping
 from typing import Any
 from enum import Enum
 from pathlib import Path
@@ -204,7 +204,7 @@ def apply_todo_replan_cadence_machine_default(
 ) -> dict[str, Any]:
     """Project the live machine default without overwriting a Goal override."""
 
-    projected = deepcopy(dict(goal))
+    projected = clone_json_mapping(goal)
     raw_profile = goal.get("execution_profile")
     cadence = _machine_default(machine_configuration)
     if cadence is None:

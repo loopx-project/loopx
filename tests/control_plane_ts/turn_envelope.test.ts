@@ -411,6 +411,50 @@ test("Host task presentation is source-checked and keeps task and backlog facts"
   assert.deepEqual(complete, before);
 });
 
+test("Native work shares only exact Todo rows inside the model view", () => {
+  const row = {schema_version: "todo_item_v0", todo_id: "repeated", status: "open",
+    text: "Keep the complete task and stop condition. ".repeat(31), successor_todo_ids: ["next"]};
+  const different = {...row, note: "Wait for the upstream confirmation."};
+  const future = {...row, todo_id: "future", new_execution_detail: "Retain unfamiliar task fields."};
+  const negativeZero = {...row, todo_id: "number", index: -0};
+  const positiveZero = {...negativeZero, index: 0};
+  const summary = {schema_version: "todo_summary_v0",
+    first_executable_items: [row, future, negativeZero],
+    backlog_items: [row, different, future, positiveZero]};
+  for (const [label, diagnosticRows, allowed, guidance, shares] of [
+    ["exact", summary, true, undefined, true],
+    ["blocked", summary, false, undefined, false],
+    ["existing guidance", summary, true, "An existing reference contract.", false],
+    ["small", {...summary,
+      first_executable_items: [{...row, text: "Small row."}],
+      backlog_items: [{...row, text: "Small row."}, different]}, true, undefined, false],
+  ] as const) {
+    const source = {...payload(), normal_delivery_allowed: allowed, agent_todo_summary: diagnosticRows,
+      ...(guidance === undefined ? {} : {context_reference_instruction: guidance})};
+    const captured = evaluateTurnEnvelope({operation: "compose_complete", payload: source, scheduler_execution_args: ""});
+    const before = structuredClone(captured);
+    const checked = evaluateTurnEnvelope({operation: "host_dispatch_context", payload: captured,
+      complete_host_request: {schema_version: "loopx_turn_host_request_v1", turn_key: `sha256:${"c".repeat(64)}`},
+      include_model_context: true});
+    const view = applyTestChanges(captured, (checked.model_context_changes as JsonObject).changes);
+    const original = captured.agent_todo_summary as JsonObject;
+    const projected = view.agent_todo_summary as JsonObject;
+    const pointer = "/agent_todo_summary/first_executable_items/0";
+    if (shares) {
+      assert.deepEqual((projected.backlog_items as JsonObject[])[0],
+        {todo_id: row.todo_id, context_ref: pointer}, label);
+      assert.match(view.context_reference_instruction as string, /complete row at that JSON pointer/);
+      const rows = projected.backlog_items as JsonObject[];
+      rows[0] = (projected.first_executable_items as JsonObject[])[0]!;
+      assert.deepEqual(projected, original, "same scope, successors, evidence, and lane order");
+    } else {
+      assert.deepEqual(projected, original, label);
+      assert.equal(view.context_reference_instruction, guidance, label);
+    }
+    assert.deepEqual(captured, before, "keep source facts and authority unchanged");
+  }
+});
+
 test("Worker omits a matching ready launch record and keeps unresolved or unfamiliar preparation", () => {
   const ready = projectExecutionPreparation({
     schema_version: EXECUTION_PREPARATION_FACTS_SCHEMA_VERSION,
@@ -2291,7 +2335,7 @@ test("selectedWorkLaunchBasis detects required_write_scopes changes from work_co
 function applyTestChanges(source: JsonObject, changes: unknown): JsonObject {
   const out = structuredClone(source);
   for (const raw of Array.isArray(changes) ? changes : []) {
-    const entry = raw as {path: (string | number)[]; op: string; value?: unknown};
+    const entry = raw as {path: (string | number)[]; op: string; value?: unknown; from?: (string | number)[]};
     let cursor: Record<string | number, unknown> = out;
     for (let i = 0; i < entry.path.length - 1; i++) {
       const key = entry.path[i]!;
@@ -2302,7 +2346,8 @@ function applyTestChanges(source: JsonObject, changes: unknown): JsonObject {
     }
     const leaf = entry.path[entry.path.length - 1]!;
     if ((entry as {remove?: boolean}).remove === true || entry.op === "delete") delete cursor[leaf];
-    else cursor[leaf] = entry.value;
+    else cursor[leaf] = structuredClone(entry.from ? entry.from.reduce<unknown>((value, key) =>
+      (value as Record<string | number, unknown>)[key], source) : entry.value);
   }
   return out;
 }

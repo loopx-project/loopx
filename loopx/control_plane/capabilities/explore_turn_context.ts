@@ -10,6 +10,7 @@ import {EXPLORE_WRITEBACK_SUMMARY_LIMIT, exploreBeforeWorkGuidance, exploreInTur
   exploreResultWritebackAffordance, exploreTurnContextBoundary, resultWritebackFields} from "./explore_context_delivery.ts";
 import {EXPLORE_RESULT_PAGE_MAX, normalizeExploreResultPages} from "./explore_result_page.ts";
 import {projectExploreMeasurementFeedback, type ExploreMeasurementPoint} from "./explore_measurements.ts";
+import {evaluateMethodologyActivation, projectBoundedMethodologyItems} from "./stage_methodology_operator.ts";
 
 type YardstickProjection = Pick<typeof import("../work_items/yardstick_decision.ts"),
   "projectWorkMeasurementFacts" | "projectWorkYardstickCue" | "workYardstickTodos" | "WORK_YARDSTICK_DECISION_SCHEMA">;
@@ -92,11 +93,11 @@ export function projectExploreTurnContext(params: JsonObject, yardstick?: Yardst
   const agent = requireNonEmptyString(params.agent_id, "agent_id");
   const route = requireStringArray(params.route, "route");
   const gate = requireJsonObject(params.harness_gate, "harness_gate");
-  const graph = params.graph_enabled === true;
-  const harnessConfigured = gate.enabled === true;
+  const graph = evaluateMethodologyActivation({enabled: params.graph_enabled}).active;
+  const harnessConfigured = evaluateMethodologyActivation({enabled: gate.enabled}).active;
   const researchReady = params.research_workflows_ready !== false;
   const harness = harnessConfigured && researchReady;
-  const yardstickEnabled = graph && params.yardstick_enabled === true;
+  const yardstickEnabled = graph && evaluateMethodologyActivation({enabled: params.yardstick_enabled}).active;
   const evaluation = yardstickEnabled ? yardstick : undefined;
   if (yardstickEnabled && !evaluation) {
     throw new EffectRuntimeRequestError("The selected Yardstick projection is unavailable");
@@ -272,7 +273,7 @@ export function projectExploreTurnContext(params: JsonObject, yardstick?: Yardst
   const currentWorkCues = evaluation ? workTodos.map(todo => evaluation.projectWorkYardstickCue({enabled: true, goal_id: goal, agent_id: agent, todo_id: todo.todo_id,
       findings: findings.filter(row => (todo.explore_result_node_refs as unknown[] ?? []).includes(row.node_id)),
       cited_sources: params.yardstick_sources,
-      measurement_feedback: measurementFeedback}))
+      measurement_feedback: measurementFeedback}, resultNode === null && todo.todo_id === params.preferred_yardstick_todo_id))
     .filter((cue): cue is JsonObject => cue !== null) : [];
   const workCues = currentWorkCues.filter(cue => resultNode === null || cue.node_id === resultNode);
   // A first decision may use measurements recorded before any Yardstick
@@ -286,6 +287,8 @@ export function projectExploreTurnContext(params: JsonObject, yardstick?: Yardst
       command("turn-context", "--agent-id", agent, "--todo-id", String(todo.todo_id), "--result-limit", "20"));
     return facts ? [facts] : [];
   }) : [];
+  const boundedWorkMeasurements = projectBoundedMethodologyItems(workMeasurements, 3);
+  const boundedWorkCues = projectBoundedMethodologyItems(workCues, 3);
   return {
     ok: true, goal_id: goal, agent_id: agent, graph_enabled: graph, harness_enabled: harness,
     ...(todoId === null ? {} : {todo_id: todoId}),
@@ -294,16 +297,19 @@ export function projectExploreTurnContext(params: JsonObject, yardstick?: Yardst
       counts: projection.counts ?? {},
       ...(evaluation ? {
         work_yardstick_capture: {optional: true, field: "work_yardstick_decision", schema_version: evaluation.WORK_YARDSTICK_DECISION_SCHEMA,
-          guidance: "Before a proxy would discard a viable candidate or redirect work, check agreement with the accepted outcome in this scope. When agreement is unknown or the signals disagree, use one bounded accepted-outcome comparison if available within the existing constraints. At a meaningful target, yardstick or method change, optionally record that decision and its counterevidence in the same Todo's Explore result. Cite its prior_finding_id (null initially); omit the attachment when the decision is unchanged. For a measured Todo question, use its question_ref or shared acceptance_ref as target.acceptance_ref. Cite that ref and the executed candidate's result in the settled verification. Read the task-scoped Explore context for the template and omitted decisions." + (todoId === null ? "" : " " + exploreInTurnFeedbackGuidance()),
+          guidance: "Before a proxy would discard a viable candidate or redirect work, check agreement with the accepted outcome in this scope. When agreement is unknown or the signals disagree, use one bounded accepted-outcome comparison if available within the existing constraints. At a meaningful target, yardstick or method change, optionally record that decision and its counterevidence in the same Todo's Explore result. Cite its prior_finding_id (null initially); omit the attachment when the decision is unchanged. For a measured Todo question, use its question_ref or shared acceptance_ref as target.acceptance_ref. Cite that ref and the executed candidate's result in the settled verification. When sampling, keep the label of a candidate already settled as failing the same full check, and measure the candidates still awaiting that check. Read the task-scoped Explore context for the template and omitted decisions." + (todoId === null ? "" : " " + exploreInTurnFeedbackGuidance()),
           template: {schema_version: evaluation.WORK_YARDSTICK_DECISION_SCHEMA,
             target: {summary: "", scope: "", acceptance_ref: ""},
             authoritative: {metric: "", unit: "", higher_is_better: true, comparison_scope: "", input_revision: "", evaluation_ref: ""},
-            proxy: null, counterevidence_refs: [], next_action: {method_id: "", reason: "", cost_bound: ""}, prior_finding_id: null}},
-        ...(workMeasurements.length ? {work_measurements: workMeasurements.slice(0, 3),
-          omitted_work_measurements: Math.max(0, workMeasurements.length - 3)} : {}),
-        ...(workCues.length ? {work_yardsticks: workCues.slice(0, 3).map(cue => {
+            proxy: null, candidate_labels: [], counterevidence_refs: [],
+            next_action: {method_id: "", reason: "", cost_bound: ""}, prior_finding_id: null}},
+        ...(workMeasurements.length ? {work_measurements: boundedWorkMeasurements.visible,
+          omitted_work_measurements: boundedWorkMeasurements.omitted_count} : {}),
+        ...(workCues.length ? {work_yardsticks: boundedWorkCues.visible.map(cue => {
           if (resultNode !== null) return cue;
           const comparison = cue.search_comparison as JsonObject | undefined;
+          const labeledPoints = comparison?.labeled_comparison_points ?? cue.labeled_comparison_points;
+          const fidelity = cue.yardstick_fidelity as JsonObject | undefined;
           const goalPair = comparison?.goal as JsonObject | undefined;
           const proxyPair = comparison?.proxy as JsonObject | undefined;
           const supportingFindings = comparison?.proxy_order_reversed === true && goalPair && proxyPair
@@ -314,7 +320,9 @@ export function projectExploreTurnContext(params: JsonObject, yardstick?: Yardst
             todo_id: (cue.binding as JsonObject).todo_id, target: (cue.target as JsonObject).summary,
             ...((cue.binding as JsonObject).todo_id === params.preferred_yardstick_todo_id ? {
               acceptance_ref: (cue.target as JsonObject).acceptance_ref, authoritative: cue.authoritative,
-              method_id: (cue.next_action as JsonObject).method_id} : {}),
+              method_id: (cue.next_action as JsonObject).method_id,
+              ...(Array.isArray(labeledPoints)
+                ? {candidate_labels: cue.candidate_labels, labeled_comparison_points: labeledPoints} : {})} : {}),
             cue: (cue.next_action as JsonObject).reason, counterevidence_refs: cue.counterevidence_refs,
             ...(comparison ? {comparison_cue: comparison.guidance,
               comparison_candidate_ref: goalPair?.preferred_candidate_ref,
@@ -324,8 +332,13 @@ export function projectExploreTurnContext(params: JsonObject, yardstick?: Yardst
                 comparison_finding_ids: supportingFindings,
                 proxy_comparison_scope: (cue.proxy as JsonObject).comparison_scope,
               } : {})} : {}),
+            ...(fidelity ? {
+              fidelity_status: fidelity.fidelity_status,
+              paired_candidates: (fidelity.counts as JsonObject).paired_candidates,
+            } : {}),
+            ...(cue.fidelity_guidance ? {fidelity_guidance: cue.fidelity_guidance} : {}),
             details_command: resultRead("--result-node", String(cue.node_id))};
-        }), omitted_work_yardsticks: Math.max(0, workCues.length - 3),
+        }), omitted_work_yardsticks: boundedWorkCues.omitted_count,
           work_yardstick_command: command("turn-context", "--agent-id", agent, "--todo-id", "<todo-id>")} : {}),
       } : {}),
       recent_nodes: nodes.slice(0, 3).map(row => compact(row, ["node_id", "title", "status", "blocked_reason"])),

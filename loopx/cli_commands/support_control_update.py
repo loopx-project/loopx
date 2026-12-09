@@ -128,7 +128,7 @@ def register_update_command(
     update_parser.add_argument("--port", type=int,
         help="With update activate --service chat, select its loopback port (default: 8767).")
     update_parser.add_argument("--runtime-executable",
-        help="With update activate --service all, align managed services with this qualified runtime while retaining their data and account routes.")
+        help="With update activate (--service all or --service chat), align managed services with this qualified runtime while retaining their data and account routes.")
     update_parser.add_argument(
         "--archive-url",
         help="Explicit tarball URL passed to the installer as LOOPX_ARCHIVE_URL.",
@@ -175,8 +175,8 @@ def handle_update_command(
                 raise ValueError("use update activate only with --service, --port and --runtime-executable; no installation is performed")
             if args.port is not None and args.service != "chat":
                 raise ValueError("--port requires update activate --service chat")
-            if args.runtime_executable is not None and args.service == "chat":
-                raise ValueError("--runtime-executable requires update activate --service all")
+            if args.runtime_executable is not None and args.port is not None:
+                raise ValueError("--runtime-executable cannot be combined with --port")
             from ..runtime_activation import activate_runtime_services
             options = {"runtime_executable": args.runtime_executable} if args.runtime_executable is not None else {}
             payload = activate_runtime_services(service=args.service or "all", port=args.port if args.port is not None else 8767, **options)
@@ -201,8 +201,6 @@ def handle_update_command(
         )
         if upgrade and not any((args.update_action, args.check, args.dry_run, args.execute, args.rollback)):
             update_action = UpdateAction.APPLY
-        if update_action is UpdateAction.APPLY:
-            progress.report("Checking installation owner and update source")
         if args.timeout_seconds <= 0:
             raise ValueError("--timeout-seconds must be positive")
         if getattr(args, "operation_id", None):
@@ -227,7 +225,6 @@ def handle_update_command(
             and os.environ.get("LOOPX_UPDATE_WORKER") != "1" and not windows_console
         ):
             from .update_operation import start_or_observe, observe
-            progress.report("Starting or reconnecting to update")
             operation = start_or_observe(args, registry_path, registry_was_supplied=registry_was_supplied)
             progress.operation_id = operation["operation_id"]
             progress.stop()
@@ -243,6 +240,8 @@ def handle_update_command(
                 renderer = render_update_plan_markdown
             print_payload(payload, output_format(args), renderer)
             return 0 if payload.get("ok") else 1
+        if update_action is UpdateAction.APPLY:
+            progress.report("Checking installation owner and update source")
         if args.rollback:
             selected_registry, selected_runtime = _selected_runtime_route(
                 registry_path, args.runtime_root, registry_was_supplied=registry_was_supplied,

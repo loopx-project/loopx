@@ -411,12 +411,13 @@ def load_lark_event_collector_config(
         raise ValueError(
             "lark collector profile must match every inbox reply sender_profile"
         )
-    if turn_start_sync_enabled and any(
-        route["inbox"]["material_review"].get("enabled") is not True for route in routes
+    if turn_start_sync_enabled and not any(
+        route_supports_turn_start_sync(route) for route in routes
     ):
         raise ValueError(
-            "collector turn_start_sync requires material_review on every route so "
-            "new messages enter an Agent triage lane"
+            "collector turn_start_sync requires at least one route with "
+            "material_review or reply enabled so new messages enter an "
+            "Agent triage lane"
         )
     return {
         "schema_version": schema_version,
@@ -445,6 +446,16 @@ def load_lark_event_collector_config(
         },
         "routes": routes,
     }
+
+
+def route_supports_turn_start_sync(route: Mapping[str, Any]) -> bool:
+    """Return True when a collector route owns an Agent triage or reply lane."""
+
+    inbox = route["inbox"]
+    return bool(
+        inbox["material_review"].get("enabled") is True
+        or inbox["reply"].get("enabled") is True
+    )
 
 
 def _jq_projection(chat_ids: str | Sequence[str]) -> str:

@@ -6,12 +6,27 @@ boundaries. DSH and optional cloud hosts share this exact result contract.
 """
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from copy import deepcopy
 from hashlib import sha256
 import json
 from typing import Any, cast
 
+from ..quota.execution_prompt_rules import (
+    CHECKPOINTED_WRITE_APPROVAL_RULE as CHECKPOINTED_WRITE_APPROVAL_RULE,
+    GOAL_ACCEPTANCE_READ_RULE as GOAL_ACCEPTANCE_READ_RULE,
+    HOST_RESULT_VISION_DELTA_GUIDANCE as HOST_RESULT_VISION_DELTA_GUIDANCE,
+    OUTER_EXECUTOR_EFFECT_BOUNDARY_RULE as OUTER_EXECUTOR_EFFECT_BOUNDARY_RULE,
+    PUBLIC_SAFE_HOST_RESULT_EVIDENCE_GUIDANCE as PUBLIC_SAFE_HOST_RESULT_EVIDENCE_GUIDANCE,
+    TURN_EXECUTION_BOUNDARY_RULE as TURN_EXECUTION_BOUNDARY_RULE,
+    WORK_CONTEXT_UNAVAILABLE_RULE,
+    build_structured_result_schema_rules,
+    captured_context_read_instruction as captured_context_read_instruction,
+    detail_read_boundary_instruction,
+    goal_acceptance_prompt_instruction as goal_acceptance_prompt_instruction,
+    ordinary_work_segment_instruction as ordinary_work_segment_instruction,
+    replan_prompt_instruction as replan_prompt_instruction,
+)
 from ..quota.turn_envelope import (
     COMPLETE_TURN_HOST_REQUEST_SCHEMA as COMPLETE_TURN_HOST_REQUEST_SCHEMA,
     LOOPX_TURN_HOST_REQUEST_SCHEMA as LOOPX_TURN_HOST_REQUEST_SCHEMA,
@@ -20,8 +35,6 @@ from ..quota.turn_envelope import (
     projected_host_model_input, turn_host_source_check_wire, turn_plan_host_source,
     assert_turn_host_request_version as assert_turn_host_request_version,
 )
-from ..work_items.delivery_batch_scale import DELIVERY_BATCH_SCALE_CHOICES
-from ..work_items.delivery_outcome import DELIVERY_OUTCOME_CHOICES
 from .driver import selected_turn_todo
 from ..capability_hooks import host_context_projection, project_turn_context
 from ..runtime.tcp_pool import encode_rpc_json
@@ -47,26 +60,6 @@ ACCEPTED_RESULT_KINDS = {
     "iteration_failed",
 }
 MATERIAL_KINDS = {"validated_progress", "repair_required", "replan_required"}
-
-TURN_EXECUTION_BOUNDARY_RULE = (
-    "User notification policy does not grant or cancel execution authority. "
-    "Respect the supplied must_attempt, delivery_allowed and quiet_noop_allowed; "
-    "alternatives and capability intents do not override admission or scope. "
-    "Obey execution_policy and task_orchestration_contract when supplied. "
-)
-
-PUBLIC_SAFE_HOST_RESULT_EVIDENCE_GUIDANCE = (
-    "Keep summary, recommended_action, next_action, vision_unchanged_reason, work_evidence and "
-    "validation_evidence public-safe. Replace absolute local paths with workspace-relative paths "
-    "or logical artifact labels. Omit raw transcripts, credentials, private network addresses, "
-    "raw SSH targets and file:// URLs. Verified ordinary public URLs required by the task are allowed."
-)
-
-GOAL_ACCEPTANCE_READ_RULE = (
-    "Read vision_continuation_audit before judging Goal acceptance or proposing "
-    "closeout; preserve its ordered required_before_closeout, evidence requirements "
-    "and current vision_gap_judge. "
-)
 
 TEXT_LIMITS = {
     "classification": 120,
@@ -159,6 +152,28 @@ class TurnHostReplayRequest:
         if encode_rpc_json(wire) == self.checked_wire:
             return captured_turn_host_input(request)
         return _complete_loopx_turn_host_request(request)
+
+
+def validate_turn_preview_request(
+    plan: Mapping[str, Any], transaction: Mapping[str, Any], *,
+    resume_existing_turn: bool,
+    role_write_scope: Callable[[Mapping[str, Any]], str | None] | None,
+) -> None:
+    route = plan.get("route")
+    boundary = plan.get("boundary")
+    turn_key = transaction.get("turn_key")
+    if (
+        not resume_existing_turn and role_write_scope is not None
+        and plan.get("ok") is True
+        and isinstance(boundary, Mapping) and boundary.get("inspection_only") is not True
+        and isinstance(turn_key, str) and TURN_KEY_RE.fullmatch(turn_key) is not None
+        and isinstance(route, Mapping) and route.get("kind") in ("blocked", "wait")
+        and route.get("would_invoke_host") is False and route.get("selected_todo") is None
+    ):
+        return
+    request = TurnHostReplayRequest(explicit_replay=False).initial(plan)
+    if role_write_scope is not None and isinstance(route, Mapping) and route.get("would_invoke_host") is True:
+        complete_turn_host_source(request, required_write_scope=role_write_scope(request))
 
 
 def _bounded(value: Any, *, limit: int) -> str:
@@ -385,82 +400,11 @@ def extract_action_text(request: Mapping[str, Any]) -> str:
     return str(extract_turn_authority(request)["primary_action"])
 
 
-def replan_prompt_instruction(
-    authority: Mapping[str, Any], *, packet_path: str = "replan_action_packet",
-) -> str:
-    """Reader routing shared by native Codex and structured Host transports."""
-    packet = _mapping(authority.get("replan_action_packet"))
-    if not packet:
-        return ""
-    source = (
-        f"Read {packet_path}.review and the applicable acceptance/evidence reads. "
-        "Decide the next work and route from those facts before reading "
-        f"{packet_path}.writeback for the semantic result format. "
-        "The readers verify the original source hash; check their Goal/Agent and "
-        "obligation/context identity against this Turn. "
-        if packet.get("review") else
-        "Use replan_action_packet to choose one permitted semantic outcome. "
-        "Before choosing it, read autonomous_replan_obligation.replan_context "
-        "through detail_ref.full_decision from the saved original observation "
-        "identified by detail_ref.captured_decision; check Goal/Agent/Turn and "
-        "action_signature.source_decision_hash. "
-    )
-    return source + (
-        "Never re-enter quota admission for a detail read. Missing or invalid "
-        "original evidence holds dependent replanning; independent work retains "
-        "its existing authority. Do not execute writeback commands; the outer "
-        "Turn executor owns state, quota and scheduler effects. Guidance and "
-        "reads grant no permissions.\n"
-    )
-
-
-def goal_acceptance_prompt_instruction(authority: Mapping[str, Any]) -> str:
-    """Share the declared audit's read trigger without inventing missing reads."""
-    return GOAL_ACCEPTANCE_READ_RULE if authority.get("vision_continuation_audit") else ""
-
-
 def render_dsh_host_prompt(request: Mapping[str, Any]) -> str | None:
     """Render the exact prompt delivered by run_dsh_host when measurable pre-launch."""
     if "work_contract" not in request:
         return None
     return render_prompt(extract_turn_authority(request))
-
-
-def ordinary_work_segment_instruction(source: bool | Mapping[str, Any] | None) -> str:
-    """Return built-in work-segment guidance only when TS replaced the standard rule."""
-    if isinstance(source, bool):
-        enabled = source
-    elif isinstance(source, Mapping):
-        flag = (
-            source["_ordinary_work_segment_guidance"]
-            if "_ordinary_work_segment_guidance" in source
-            else source.get("ordinary_work_segment_guidance")
-        )
-        enabled = flag is True
-    else:
-        return ""
-    if not enabled:
-        return ""
-    return (
-        "Check the direction first. one_step means one work segment, not one operation. "
-        "Within the admitted task, execution_profile, permissions and available budget, "
-        "prefer the largest coherent work segment you can reliably complete and verify with your capabilities. "
-        "Keep related steps toward the same verifiable outcome in one Todo. "
-        "Split work at independent outcomes or necessary dependency, approval or validation boundaries."
-    )
-
-
-def captured_context_read_instruction(detail: Mapping[str, Any]) -> str:
-    if not detail.get("context_read"):
-        return ""
-    return (
-        "For required additional detail, run detail_ref.context_read from this Turn. "
-        "Add one --select '<pointer>' per known field in the same command. "
-        "For a rejected pointer, use recovery_command to locate the field in this capture "
-        "and correct the selection. "
-        "Follow next_command for any remaining bytes, checking contiguous offsets and the original hash. "
-        "If the capture is missing or the digest differs, restore the original before dependent work. "
-    )
 
 
 def render_prompt(
@@ -508,6 +452,10 @@ def render_prompt(
         sort_keys=True,
         separators=(",", ":"),
     )
+    output_schema_rules = build_structured_result_schema_rules(
+        allow_completion=allow_completion,
+        has_execution_profile=bool(authority.get("execution_profile")),
+    )
     if model_input is not None:
         from ..todos.write_hint import worker_owner_blocker_instruction
 
@@ -515,19 +463,15 @@ def render_prompt(
         work_segment = ordinary_work_segment_instruction(
             authority.get("_ordinary_work_segment_guidance") is True
         )
-        if work_segment:
-            work_segment += "\n"
         owner_blocker = worker_owner_blocker_instruction(
             authority.get("_owner_blocker_guidance") is True
         )
-        if owner_blocker:
-            owner_blocker += "\n"
-        detail_read_instruction = detail_read_instruction or captured_context_read_instruction(detail) or (
-            "For required additional detail, use detail_ref.full_decision from the "
-            "saved original observation identified by detail_ref.captured_decision; "
-            "verify Goal/Agent/Turn and source_decision_hash. "
+        detail_boundary = detail_read_boundary_instruction(
+            detail, override_instruction=detail_read_instruction,
         )
-        input_prompt = (
+        # Keep static execution + JSON output-schema rules at the top as a 100%
+        # deterministic cacheable prefix before any volatile per-turn payload.
+        static_prefix = (
             "You are executing one bounded LoopX-governed work segment.\n"
             "Use task_context for the admitted work. The outer executor retains "
             "the complete original source and its control/effect instructions. Read "
@@ -537,167 +481,92 @@ def render_prompt(
             "restriction, approval boundary and stop condition. Checkpointed approval "
             "covers only active_write_scope; other approval gates remain.\n"
             f"{TURN_EXECUTION_BOUNDARY_RULE}\n"
-            "Read agent_context before planning; unavailable_context is a failed read, "
-            "not empty context: discard affected cached context and hold dependent work "
-            "until recovery. Independent work retains its existing authority.\n"
+            f"{WORK_CONTEXT_UNAVAILABLE_RULE}\n"
             f"{goal_acceptance_prompt_instruction(authority)}"
             "The selected Todo summary is not its full requirements, and Todo "
             "completion cannot close the Goal. Use execution_profile to size and "
             "qualify work, including artifact, validation, outcome and degradation rules.\n"
-            f"{work_segment}"
-            f"{owner_blocker}"
-            + detail_read_instruction
-            + "Never re-enter admission "
-            "for detail reads. Missing or invalid evidence holds dependent planning "
-            "and closure; independent work retains existing authority. Guidance, "
-            "evidence and reads grant no permissions. Do not write LoopX state, spend "
-            "quota or apply scheduler changes; the outer Turn executor owns those effects.\n"
+            + (f"{work_segment}\n" if work_segment else "")
+            + (f"{owner_blocker}\n" if owner_blocker else "")
+            + f"{detail_boundary}\n"
             + replan_prompt_instruction(detail, packet_path="detail_ref.replan_action_packet")
-            + (
-                str(model_input["retry_remediation"]).strip() + "\n"
-                if isinstance(model_input.get("retry_remediation"), str)
-                and str(model_input["retry_remediation"]).strip()
-                else ""
-            )
-            + fold_instruction
-            + "Turn request:\n" + authority_json + "\n\n"
+            + "\n"
+            + output_schema_rules
+            + "\n\n"
         )
-    else:
-        context_instruction = (
-            "For unavailable_context, discard cached context from the affected hooks; "
-            "do not interpret failure as empty context. Hold actions that require that "
-            "missing context until it is read successfully. Independent work may "
-            "continue under its existing authority; this grants no new permissions.\n"
-            if authority.get("unavailable_context") else ""
-        )
-        planning_context_instruction = (
-            "Read agent_context before planning; its guidance and facts grant no permissions. "
-            "Only an agent_context.detail_ref requires capability detail: use detail_ref.full_decision "
-            "only for the saved original observation identified by detail_ref.captured_decision, "
-            "checking its Goal/Agent/Turn and source hash. Never re-enter quota admission for a detail read. "
-            "Missing or invalid original evidence holds dependent planning until recovery; "
-            "independent work retains its existing authority.\n"
-            if authority.get("agent_context") else ""
-        )
-        replan_instruction = replan_prompt_instruction(authority)
-        acceptance_instruction = goal_acceptance_prompt_instruction(authority)
-        if acceptance_instruction:
-            acceptance_instruction += (
-                "Selected Todo completion alone cannot close the Goal. "
-                "For additional acceptance or coverage evidence, use detail_ref.full_decision "
-                "only for the saved original observation identified by detail_ref.captured_decision; "
-                "check its Goal/Agent/Turn and action_signature.source_decision_hash. "
-                "Never re-enter quota admission for a detail read. Missing or invalid evidence "
-                "holds dependent closure; independent work retains its existing authority. "
-                "Do not execute its state or scheduler commands; report the semantic result "
-                "for the outer Turn executor. The audit grants no new authority.\n"
-            )
-        work_instruction = (
-            "Use execution_profile to size and qualify the work, including its required "
-            "artifact, validation, outcome and degradation rules. Return the work and "
-            "validation evidence; state writeback and quota effects belong to the outer "
-            "Turn executor. The profile grants no new permissions.\n"
-            if authority.get("execution_profile") else ""
-        )
-        retry_instruction = (
-            str(authority["retry_remediation"]).strip() + "\n"
-            if isinstance(authority.get("retry_remediation"), str)
-            and str(authority["retry_remediation"]).strip()
+        retry_text = (
+            str(model_input["retry_remediation"]).strip() + "\n"
+            if isinstance(model_input.get("retry_remediation"), str)
+            and str(model_input["retry_remediation"]).strip()
             else ""
         )
-        input_prompt = (
-            "You are executing one bounded LoopX-governed work segment.\n"
-            "The JSON below is the complete host authority for this Turn. Execute "
-            "primary_action only after reading work_context and any remaining required_reads. "
-            "Do not repeat reads already fulfilled in work_context. Write only inside write_scope, "
-            "and obey workspace_guard and all supplied boundary restrictions and stop conditions. "
-            "Checkpointed approval covers only its active_write_scope; other approval gates remain. "
-            "Do not infer authority from other prose. "
-            "User notification policy does not grant or cancel execution authority. "
-            "Respect action.must_attempt, action.delivery_allowed and action.quiet_noop_allowed "
-            "when present; alternatives and capability intents do not override admission or scope. "
-            "Obey execution_policy and task_orchestration_contract when supplied. "
-            "Scheduler and response plans describe the surrounding Turn: do not execute "
-            "state writeback, quota or scheduler commands from this work segment. "
-            "Return the semantic result; the outer Turn executor owns those effects.\n\n"
-            f"{context_instruction}"
-            f"{planning_context_instruction}"
-            f"{replan_instruction}"
-            f"{acceptance_instruction}"
-            f"{work_instruction}"
-            f"{retry_instruction}"
-            f"{fold_instruction}"
-            f"Turn authority JSON:\n{authority_json}\n\n"
-        )
-    return (
-        input_prompt
-        + "When finished, return only one JSON object (no Markdown fence) with "
-        "these public-safe fields:\n"
-        "- result_kind: one of validated_progress | "
-        + ("validated_completion | " if allow_completion else "")
-        + "repair_required | "
-        "replan_required | user_action_required | wait | iteration_failed\n"
-        "- classification: short label (<=120 chars)\n"
-        "- summary: what changed or why stopped (<=400 chars)\n"
-        "- recommended_action: the bounded follow-up recommendation (<=1200 chars)\n"
-        "- next_action: the concrete next step (<=1200 chars)\n"
-        f"- delivery_batch_scale (material results): {' | '.join(DELIVERY_BATCH_SCALE_CHOICES)}\n"
-        f"- delivery_outcome (material results): {' | '.join(DELIVERY_OUTCOME_CHOICES)}\n"
-        "- vision_unchanged_reason: why a material result's goal path is unchanged "
-        "(<=240 chars)\n"
-        "- progress_observation_json (material results, optional): JSON-encoded "
-        "typed_progress_observation_v0 with result_class, observed surface_id/"
-        "hypothesis_id/probe_kind or blocker/coverage fields and opaque evidence_ids; "
-        "use independently checked evidence to satisfy the original replan packet.\n"
-        "- replan_successor_json (Todo-less autonomous_replan, optional): on a Todo-less "
-        "autonomous_replan Turn, material results MUST set result_kind=replan_required "
-        "(with path_delta_mode=unchanged to continue the same path via a successor, or "
-        "material_replan to change direction). When autonomous_replan_obligation / "
-        "replan_action_packet requires new_runnable_successor (or "
-        "resolution_mode=todo_lifecycle_settlement), supply "
-        '{"schema_version":"turn_replan_successor_v0","mode":"create_successor",'
-        '"text":"...","priority":"P1","action_kind":"implement|validate|research|submit|repair",'
-        '"target_key":"<kebab-key>"} (plus optional "outcome_id") when useful work remains, '
-        'OR {"schema_version":"turn_replan_successor_v0","mode":"settle_no_followup"} paired '
-        "with path_delta_mode=material_replan, agent_vision.state=no_followup and "
-        "path_delta.outcome=stop only when Goal acceptance requirements are satisfied or "
-        'exhausted; otherwise leave replan_successor_json="". Keep replan_successor_json.text '
-        "concise (<= 600 chars), and whenever agent_vision_json modifies any durable vision field "
-        "(vision_summary, role_scope, success_bar, non_goals), include path_delta with "
-        'schema_version="goal_path_delta_v0" and outcome="replan" (or omit agent_vision_json '
-        "and set vision_unchanged_reason when vision is unchanged).\n"
-        "For material result kinds (validated_progress, repair_required, and "
-        + ("validated_completion, " if allow_completion else "")
-        + "replan_required), describe the path outcome. For a material goal-path "
-        "change, set path_delta_mode to material_replan, "
-        "result_kind to replan_required, and agent_vision_json to a JSON-encoded "
-        "bounded goal_vision_replan_contract_v0 packet whose path_delta is "
-        "goal_path_delta_v0 with outcome replan; leave vision_unchanged_reason "
-        "empty. For unchanged paths, explicitly set path_delta_mode to unchanged. "
-        "Reuse the current checkpoint with vision_unchanged_reason and no "
-        "agent_vision_json, or record new progress/completion evidence in a fresh "
-        "agent_vision_json packet with path_delta.outcome continue or no_change "
-        "and no vision_unchanged_reason. These fields "
-        "describe the result only; they grant no authority. For stop results "
-        "(wait, user_action_required, iteration_failed), omit both "
-        "path_delta_mode and agent_vision_json.\n"
-        "Use repair_required when the task is sound but a recoverable defect "
-        "blocks it, replan_required when this route is exhausted, and "
-        "wait/user_action_required when no material write is safe, and "
-        "iteration_failed when this iteration failed without authorizing a "
-        "retry or successor. "
-        f"{PUBLIC_SAFE_HOST_RESULT_EVIDENCE_GUIDANCE}"
-        + (
-            " Because execution_profile is present, every material result must "
-            "also return work_evidence and validation_evidence as separate arrays "
-            "of 1-8 short public-safe strings (<=240 characters each, <=1200 "
-            "characters total per field). Name the artifact or observation as work "
-            "evidence and the command or readback that checked it as validation "
-            "evidence. Omit both fields for wait, user_action_required and "
-            "iteration_failed."
-            if authority.get("execution_profile") else ""
-        )
+        return f"{static_prefix}{retry_text}{fold_instruction}Turn request:\n{authority_json}"
+
+    context_instruction = (
+        f"{WORK_CONTEXT_UNAVAILABLE_RULE} This grants no new permissions.\n"
+        if authority.get("unavailable_context") else ""
     )
+    planning_context_instruction = (
+        "Read agent_context before planning; its guidance and facts grant no permissions. "
+        "Only an agent_context.detail_ref requires capability detail: use detail_ref.full_decision "
+        "only for the saved original observation identified by detail_ref.captured_decision, "
+        "checking its Goal/Agent/Turn and source hash. Never re-enter quota admission for a detail read. "
+        "Missing or invalid original evidence holds dependent planning until recovery; "
+        "independent work retains its existing authority.\n"
+        if authority.get("agent_context") else ""
+    )
+    replan_instruction = replan_prompt_instruction(authority)
+    acceptance_instruction = goal_acceptance_prompt_instruction(authority)
+    if acceptance_instruction:
+        acceptance_instruction += (
+            "Selected Todo completion alone cannot close the Goal. "
+            "For additional acceptance or coverage evidence, use detail_ref.full_decision "
+            "only for the saved original observation identified by detail_ref.captured_decision; "
+            "check its Goal/Agent/Turn and action_signature.source_decision_hash. "
+            "Never re-enter quota admission for a detail read. Missing or invalid evidence "
+            "holds dependent closure; independent work retains its existing authority. "
+            "Do not execute its state or scheduler commands; report the semantic result "
+            "for the outer Turn executor. The audit grants no new authority.\n"
+        )
+    work_instruction = (
+        "Use execution_profile to size and qualify the work, including its required "
+        "artifact, validation, outcome and degradation rules. Return the work and "
+        "validation evidence; state writeback and quota effects belong to the outer "
+        "Turn executor. The profile grants no new permissions.\n"
+        if authority.get("execution_profile") else ""
+    )
+    retry_instruction = (
+        str(authority["retry_remediation"]).strip() + "\n"
+        if isinstance(authority.get("retry_remediation"), str)
+        and str(authority["retry_remediation"]).strip()
+        else ""
+    )
+    input_prompt = (
+        "You are executing one bounded LoopX-governed work segment.\n"
+        "The JSON below is the complete host authority for this Turn. Execute "
+        "primary_action only after reading work_context and any remaining required_reads. "
+        "Do not repeat reads already fulfilled in work_context. Write only inside write_scope, "
+        "and obey workspace_guard and all supplied boundary restrictions and stop conditions. "
+        "Checkpointed approval covers only its active_write_scope; other approval gates remain. "
+        "Do not infer authority from other prose. "
+        "User notification policy does not grant or cancel execution authority. "
+        "Respect action.must_attempt, action.delivery_allowed and action.quiet_noop_allowed "
+        "when present; alternatives and capability intents do not override admission or scope. "
+        "Obey execution_policy and task_orchestration_contract when supplied. "
+        "Scheduler and response plans describe the surrounding Turn: do not execute "
+        "state writeback, quota or scheduler commands from this work segment. "
+        f"{OUTER_EXECUTOR_EFFECT_BOUNDARY_RULE} "
+        "Return the semantic result; the outer Turn executor owns those effects.\n\n"
+        f"{context_instruction}"
+        f"{planning_context_instruction}"
+        f"{replan_instruction}"
+        f"{acceptance_instruction}"
+        f"{work_instruction}"
+        f"{retry_instruction}"
+        f"{fold_instruction}"
+        f"Turn authority JSON:\n{authority_json}\n\n"
+    )
+    return input_prompt + output_schema_rules
 
 
 def _repair_minor_json_delimiters(raw: str) -> str | None:

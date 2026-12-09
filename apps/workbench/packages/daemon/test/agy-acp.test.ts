@@ -6,7 +6,11 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { AgyAdapter, cloneAgySession } from '../src/adapters/agy.js';
+import { AttachmentStore } from '../src/attachments.js';
 import { HttpError } from '../src/errors.js';
+import { Store } from '../src/store.js';
+import { ThreadManager } from '../src/threads.js';
+import { Workdirs } from '../src/workdirs.js';
 import { sessionStoreKey, type TurnHooks } from '../src/adapters/types.js';
 import type { EmittedEvent } from '../src/events.js';
 const fixture = fileURLToPath(new URL('./fixtures/fake-agy.mjs', import.meta.url));
@@ -438,5 +442,220 @@ test('agy history & stores: lists CLI and Desktop App sessions, replays transcri
     }
   } finally {
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('agy ACP: schedule timer detaches parked prompt, lets follow-up prompts steer without blocking, and wakes cleanly in background', async () => {
+  const cwd = mkdtempSync(join(tmpdir(), 'agy-sched-steer-'));
+  const adapter = new AgyAdapter([process.execPath, fixture], { LOOPX_WORKBENCH_ACP_SCHEDULE_IDLE_MS: '50' });
+  const events1: EmittedEvent[] = [];
+  const events2: EmittedEvent[] = [];
+  const bgEvents: EmittedEvent[] = [];
+  const started: string[] = [];
+  const finished: Array<{ id: string; stopReason: string }> = [];
+  const waitFor = async (check: () => boolean, timeout = 3000) => {
+    const end = Date.now() + timeout;
+    while (!check()) {
+      if (Date.now() > end) throw new Error('timed out waiting for schedule wakeup');
+      await new Promise(r => setTimeout(r, 15));
+    }
+  };
+  const s = await adapter.start({ cwd });
+  s.setSessionHooks?.({
+    turnStarted: (id) => {
+      started.push(id);
+      return { emit: e => bgEvents.push(e), requestApproval: async () => ({ optionId: 'allow' }) };
+    },
+    turnFinished: (id, result) => { finished.push({ id, stopReason: result.stopReason }); },
+  });
+  try {
+    const t0 = Date.now();
+    const r1 = await s.prompt(
+      { text: 'schedule-wait', images: [] },
+      { emit: e => events1.push(e), requestApproval: async () => ({ optionId: 'allow' }) },
+    );
+    const elapsed1 = Date.now() - t0;
+    assert.equal(r1.stopReason, 'end_turn');
+    assert.ok(elapsed1 < 220, `prompt 1 must detach before timer expires (took ${elapsed1}ms)`);
+    assert.ok(events1.some(e => e.type === 'tool.start' && e.data.tool === 'schedule'));
+    assert.ok(events1.some(e => e.type === 'message.delta' && e.data.text === 'scheduled ok'));
+
+    // Follow-up prompt steers immediately while the timer from prompt 1 is still active, and also detaches.
+    const t1 = Date.now();
+    const r2 = await s.prompt(
+      { text: 'steer-while-scheduled', images: [] },
+      { emit: e => events2.push(e), requestApproval: async () => ({ optionId: 'allow' }) },
+    );
+    const elapsed2 = Date.now() - t1;
+    assert.equal(r2.stopReason, 'end_turn');
+    assert.ok(elapsed2 < 200, `follow-up prompt must also detach before timer expires (took ${elapsed2}ms)`);
+    assert.ok(events2.some(e => e.type === 'message.delta' && e.data.text === 'steered ok'));
+    assert.ok(!events2.some(e => e.type === 'tool.end' && e.data.id === 'sched-1'), 'prior-turn schedule must not leak into follow-up turn');
+
+    // When the timer eventually fires while idle, it runs as an autonomous background turn and settles cleanly.
+    await waitFor(() => finished.length === 1);
+    assert.equal(started.length, 1);
+    assert.equal(finished[0]!.stopReason, 'end_turn');
+    assert.ok(bgEvents.some(e => e.type === 'message.delta' && e.data.text === 'timer woke up'));
+    assert.ok(!bgEvents.some(e => e.type === 'tool.end' && e.data.id === 'sched-1'), 'retired schedule completion must not emit orphan tool.end');
+  } finally {
+    await s.close();
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test('agy ACP: chained schedule inside an autonomous wakeup settles cleanly across multiple waves without early split', async () => {
+  const cwd = mkdtempSync(join(tmpdir(), 'agy-sched-chain-'));
+  const adapter = new AgyAdapter([process.execPath, fixture], {
+    LOOPX_WORKBENCH_ACP_BACKGROUND_IDLE_MS: '50',
+    LOOPX_WORKBENCH_ACP_SCHEDULE_IDLE_MS: '50',
+  });
+  const bgTurns: Array<{ id: string; events: EmittedEvent[]; stopReason?: string }> = [];
+  const waitFor = async (check: () => boolean, timeout = 3000) => {
+    const end = Date.now() + timeout;
+    while (!check()) {
+      if (Date.now() > end) throw new Error('timed out waiting for chained schedule waves');
+      await new Promise(r => setTimeout(r, 15));
+    }
+  };
+  const s = await adapter.start({ cwd });
+  s.setSessionHooks?.({
+    turnStarted: (id) => {
+      const turn = { id, events: [] as EmittedEvent[] };
+      bgTurns.push(turn);
+      return { emit: e => turn.events.push(e), requestApproval: async () => ({ optionId: 'allow' }) };
+    },
+    turnFinished: (id, result) => {
+      const turn = bgTurns.find(t => t.id === id);
+      if (turn) turn.stopReason = result.stopReason;
+    },
+  });
+  try {
+    const r1 = await s.prompt(
+      { text: 'schedule-chain', images: [] },
+      { emit: () => undefined, requestApproval: async () => ({ optionId: 'allow' }) },
+    );
+    assert.equal(r1.stopReason, 'end_turn');
+    // Wave 1 runs a work tool, schedules sched-2, pauses > 50ms thinking, then emits post-schedule reply + usage_update.
+    // Wave 2 fires sched-2 and finishes cleanly when the parked RPC resolves.
+    await waitFor(() => bgTurns.length === 2 && bgTurns.every(t => t.stopReason !== undefined));
+    assert.equal(bgTurns[0]!.stopReason, 'end_turn');
+    assert.ok(bgTurns[0]!.events.some(e => e.type === 'tool.start' && e.data.id === 'wake-work-1'));
+    assert.ok(bgTurns[0]!.events.some(e => e.type === 'tool.start' && e.data.tool === 'schedule'));
+    assert.ok(
+      bgTurns[0]!.events.some(e => e.type === 'message.delta' && e.data.text === 're-scheduled wave 2'),
+      'wave 1 must not split before post-schedule reply arrives',
+    );
+    assert.equal(bgTurns[1]!.stopReason, 'end_turn');
+    assert.ok(bgTurns[1]!.events.some(e => e.type === 'message.delta' && e.data.text === 'wave 2 done'));
+  } finally {
+    await s.close();
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test('agy ACP: never detaches while a non-schedule work tool or post-tool thinking is still active', async () => {
+  const cwd = mkdtempSync(join(tmpdir(), 'agy-sched-work-'));
+  const adapter = new AgyAdapter([process.execPath, fixture], { LOOPX_WORKBENCH_ACP_SCHEDULE_IDLE_MS: '50' });
+  const events: EmittedEvent[] = [];
+  const s = await adapter.start({ cwd });
+  try {
+    const t0 = Date.now();
+    const res = await s.prompt(
+      { text: 'schedule-with-active-work', images: [] },
+      { emit: e => events.push(e), requestApproval: async () => ({ optionId: 'allow' }) },
+    );
+    const elapsed = Date.now() - t0;
+    assert.equal(res.stopReason, 'end_turn');
+    // work-1 finishes at 140ms, thinking lasts 120ms (total 260ms) + 50ms detach idle = ~310ms, still well before 650ms timer.
+    assert.ok(elapsed >= 280, `must wait for active work tool and post-tool reply before detaching (took ${elapsed}ms)`);
+    assert.ok(elapsed < 560, `must detach once work finishes instead of waiting full timer duration (took ${elapsed}ms)`);
+    assert.ok(events.some(e => e.type === 'tool.end' && e.data.id === 'work-1' && e.data.status === 'completed'));
+    assert.ok(events.some(e => e.type === 'message.delta' && e.data.text === 'tests finished'));
+  } finally {
+    await s.close();
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test('agy ACP: schedule detach respects explicit disable (0) and daemon/normal completion clears schedule state', async () => {
+  const cwd = mkdtempSync(join(tmpdir(), 'agy-sched-off-'));
+  const disabled = new AgyAdapter([process.execPath, fixture], { LOOPX_WORKBENCH_ACP_SCHEDULE_IDLE_MS: '0' });
+  const enabled = new AgyAdapter([process.execPath, fixture], { LOOPX_WORKBENCH_ACP_SCHEDULE_IDLE_MS: '50' });
+  const sOff = await disabled.start({ cwd });
+  const sOn = await enabled.start({ cwd });
+  try {
+    // With scheduleDetachIdleMs=0, prompt stays open until the timer completes and RPC returns.
+    const t0 = Date.now();
+    const offEvents: EmittedEvent[] = [];
+    const rOff = await sOff.prompt(
+      { text: 'schedule-wait', images: [] },
+      { emit: e => offEvents.push(e), requestApproval: async () => ({ optionId: 'allow' }) },
+    );
+    const elapsedOff = Date.now() - t0;
+    assert.equal(rOff.stopReason, 'end_turn');
+    assert.ok(elapsedOff >= 250, `disabled detach must wait for full RPC completion (took ${elapsedOff}ms)`);
+    assert.ok(offEvents.some(e => e.type === 'message.delta' && e.data.text === 'timer woke up'));
+
+    // Normal completion after a daemon schedule clears activeSchedules so later turns do not falsely detach.
+    const rDaemon = await sOn.prompt(
+      { text: 'schedule-daemon', images: [] },
+      { emit: () => undefined, requestApproval: async () => ({ optionId: 'allow' }) },
+    );
+    assert.equal(rDaemon.stopReason, 'end_turn');
+    const normalEvents: EmittedEvent[] = [];
+    const rNormal = await sOn.prompt(
+      { text: 'delayed-normal-turn', images: [] },
+      { emit: e => normalEvents.push(e), requestApproval: async () => ({ optionId: 'allow' }) },
+    );
+    assert.equal(rNormal.stopReason, 'end_turn');
+    const text = normalEvents.filter(e => e.type === 'message.delta').map(e => String(e.data.text ?? '')).join('');
+    assert.equal(text, 'part 1 part 2', 'daemon cron from prior turn must not detach a later normal turn mid-stream');
+  } finally {
+    await sOff.close();
+    await sOn.close();
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test('ThreadManager + AgyAdapter: thread returns to idle after Run schedule so follow-up messages run immediately instead of queueing', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-sched-thread-'));
+  const store = new Store(dir);
+  const adapter = new AgyAdapter([process.execPath, fixture], { LOOPX_WORKBENCH_ACP_SCHEDULE_IDLE_MS: '50' });
+  const manager = new ThreadManager(
+    store,
+    new Map([['agy', adapter]]),
+    new Workdirs([dir], join(dir, 'roots'), join(dir, 'scratch')),
+    new AttachmentStore(dir),
+  );
+  const waitFor = async (check: () => boolean, timeout = 3000) => {
+    const end = Date.now() + timeout;
+    while (!check()) {
+      if (Date.now() > end) throw new Error('timed out waiting for thread state');
+      await new Promise(r => setTimeout(r, 15));
+    }
+  };
+  try {
+    const thread = await manager.createThread({ agent: 'agy', cwd: dir, title: 'Steward schedule test' });
+    const first = await manager.startTurn(thread.id, { text: 'schedule-wait', fromUser: true });
+    assert.ok('turnId' in first);
+    // Thread settles to idle before the 280ms timer fires.
+    await waitFor(() => store.getThread(thread.id)?.status === 'idle');
+    assert.equal(manager.threadView(thread.id).queued.length, 0);
+
+    // Follow-up message starts directly (not queued!) and also settles to idle.
+    const second = await manager.startTurn(thread.id, { text: 'steer-while-scheduled', fromUser: true, queue: true });
+    assert.ok('turnId' in second, 'follow-up after detached schedule must start immediately instead of queueing');
+    await waitFor(() => store.getThread(thread.id)?.status === 'idle');
+
+    // Timer eventually wakes up in a background turn and settles back to idle with its wakeup message recorded.
+    await waitFor(() =>
+      store.listEvents(thread.id).some(e => e.type === 'message.delta' && e.data.text === 'timer woke up')
+      && store.getThread(thread.id)?.status === 'idle',
+    );
+  } finally {
+    await manager.shutdown();
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
   }
 });
