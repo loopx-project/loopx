@@ -1229,7 +1229,7 @@ def test_domain_pack_tree_checks_manifest_binding_without_running_leaves(
     script = f"""
       import assert from "node:assert/strict";
       import {{ runDomainPackOperator, validateDomainPackTree }} from {json.dumps(module)};
-      import {{ validateDomainPackManifest }} from "./loopx/control_plane/domain_pack/manifest.ts";
+      import {{ qualifyDomainPackExecution, validateDomainPackManifest }} from "./loopx/control_plane/domain_pack/manifest.ts";
       const [id, invariant] = process.argv.slice(1);
       const tree = {{
         packId: id, packVersion: "1.0.0", zeroEgressRequired: true,
@@ -1268,6 +1268,30 @@ def test_domain_pack_tree_checks_manifest_binding_without_running_leaves(
       const weaker = validateDomainPackTree(manifest, {{ ...tree, zeroEgressRequired: false }});
       assert.equal(weaker.ok, false);
       assert.equal(weaker.violations[0].field, "zeroEgressRequired");
+      for (const [byocRequired, ledgerEnabled, ledgerRequired, expectedRequired] of [
+        [false, true, true, true],
+        [true, true, false, true],
+        [false, true, false, false],
+        [false, false, true, false],
+      ]) {{
+        const policy = {{
+          ...manifest,
+          byoc_policy: {{ ...manifest.byoc_policy, zero_egress_required: byocRequired }},
+          external_event_ledger: {{
+            ...manifest.external_event_ledger,
+            enabled: ledgerEnabled, zero_egress_required: ledgerRequired,
+          }},
+        }};
+        const declaration = validateDomainPackTree(policy, {{ ...tree, zeroEgressRequired: false }});
+        const qualification = qualifyDomainPackExecution({{ manifest: policy, env: {{}} }});
+        assert.equal(declaration.ok, !expectedRequired);
+        assert.equal(qualification.zero_egress_enforced, expectedRequired);
+        assert.equal(qualification.qualified, !expectedRequired);
+        if (expectedRequired) {{
+          assert.equal(declaration.violations[0].code, "domain_verify_tree_zero_egress_required");
+          assert.ok(qualification.violations.some((finding) => finding.code === "byoc_zero_egress_env_required"));
+        }}
+      }}
       const broken = validateDomainPackTree(manifest, {{
         ...tree, rootOutcome: {{ ...tree.rootOutcome, domainIds: ["missing-domain"] }},
       }});
@@ -1311,8 +1335,16 @@ def test_domain_pack_tree_checks_manifest_binding_without_running_leaves(
     request = json.loads(proc.stdout)
     bad_tree = {**request, "tree": {**request["tree"], "relatedOpenPrWatches": [None]}}
     wrong_binding = {**request, "tree": {**request["tree"], "packId": "other.pack"}}
+    ledger_only = {
+        "manifest": {
+            **request["manifest"],
+            "byoc_policy": {**request["manifest"]["byoc_policy"], "zero_egress_required": False},
+        },
+        "tree": {**request["tree"], "zeroEgressRequired": False},
+    }
     for value, exit_code, error_code in (
         (request, 0, None),
+        (ledger_only, 1, "domain_verify_tree_zero_egress_required"),
         (wrong_binding, 1, "domain_verify_tree_pack_id_mismatch"),
         (bad_tree, 2, "invalid_domain_pack_validation_input"),
     ):

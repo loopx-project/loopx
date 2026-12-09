@@ -3,6 +3,7 @@ import {
   type DomainPackQualificationInput,
   type DomainPackQualificationReceipt,
   type DomainPackViolation,
+  domainPackManifestRequiresZeroEgress,
   qualifyDomainPackExecution,
   validateDomainPackManifest,
 } from "../domain_pack/manifest.ts";
@@ -41,7 +42,7 @@ function checkTreeBinding(manifest: DomainPackManifest, tree: DomainVerifyTreePa
     };
   }
 
-  if (manifest.byoc_policy.zero_egress_required && !tree.zeroEgressRequired) {
+  if (domainPackManifestRequiresZeroEgress(manifest) && !tree.zeroEgressRequired) {
     return {
       ok: false,
       violations: [{
