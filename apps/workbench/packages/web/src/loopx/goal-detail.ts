@@ -4,6 +4,7 @@
  * not only the counts the sidebar's global read has, so the work page can list them.
  */
 import { LoopxStatusError, parseHostTurns, type HostTurnObservation, type LoopxTodoCounts } from './status';
+import { loopxApiPath } from './host-url';
 
 /** One todo row with its own identity, as the attention queue lists it. */
 export interface LoopxTodoItem {
@@ -150,10 +151,10 @@ function group(raw: unknown): LoopxTodoGroup {
   return { total, open, done, items, complete: items.length >= total };
 }
 
-export async function fetchGoalDetail(token: string | undefined, goalId: string, options: { signal?: AbortSignal } = {}): Promise<LoopxGoalDetail> {
+export async function fetchGoalDetail(token: string | undefined, goalId: string, options: { hostId?: string | null; signal?: AbortSignal } = {}): Promise<LoopxGoalDetail> {
   const headers: Record<string, string> = {};
   if (token) headers.Authorization = `Bearer ${token}`;
-  const response = await fetch(`/api/loopx/status.json?goal_id=${encodeURIComponent(goalId)}`, { headers, signal: options.signal });
+  const response = await fetch(loopxApiPath(`/api/loopx/status.json?goal_id=${encodeURIComponent(goalId)}`, options.hostId), { headers, signal: options.signal });
   if (response.status === 404) throw new LoopxStatusError('not-connected', 'the LoopX core is not proxied');
   if (response.status === 502) {
     const body = await response.json().catch(() => null);

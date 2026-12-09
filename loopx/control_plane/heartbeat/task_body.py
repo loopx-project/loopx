@@ -35,6 +35,13 @@ from .rules import (
     USER_TODO_FINAL_MESSAGE_RULE,
 )
 
+# Native /goal bodies share a 4,000-character host cap with route arguments, so
+# they carry this pointer and quota should-run delivers FINE_GRAINED_TURN_RULE
+# on goal_boundary.execution_profile.turn_rule.
+FINE_GRAINED_TURN_RULE_POINTER = (
+    "Fine-grained mode: follow goal_boundary.execution_profile.turn_rule from quota should-run."
+)
+
 
 def _render_compact_policy_tail(
     *,
