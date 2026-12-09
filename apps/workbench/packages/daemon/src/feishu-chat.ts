@@ -99,11 +99,6 @@ export interface Inbound {
   unsupportedType?: string;
   /** Attachments of a rich-text message that could not be read while its words and images could. */
   partialUnsupported?: string;
-  /**
-   * The event line named no quoted message and the lookup for one failed, so the message may still
-   * quote one. Nothing may then act on the active conversation in the belief that nothing was quoted.
-   */
-  quoteUnknown?: boolean;
 }
 
 export interface CardActionEvent {
@@ -240,6 +235,7 @@ export function eventSchemaNamesQuote(output: string): boolean {
 
 /** What a message lookup says about the message a reply quotes: its id, or that there is none. */
 export type QuotedLookup = { quoted: string | null } | 'unknown';
+type QuoteTarget = { kind: 'bound'; threadId: string } | { kind: 'none' | 'unknown' | 'gone' };
 
 /**
  * Reads a `GET /open-apis/im/v1/messages/<id>` answer in either envelope. `unknown` is for an answer
@@ -1187,14 +1183,14 @@ export class FeishuChat {
     rest: string,
     message: Inbound,
     settings: FeishuSettings,
+    quoted: QuoteTarget,
   ): Promise<{ handled: boolean; forceNew?: boolean; overrideText?: string; dropped?: string }> {
-    const quoted = this.quotedThread(message);
     // A quote of an archived or deleted thread is not redirected to the active thread.
-    if (quoted === 'gone') {
+    if (quoted.kind === 'gone') {
       await this.refuseGoneQuote(message, true);
       return { handled: true, dropped: 'quoted_thread_gone' };
     }
-    const targetThreadId = quoted?.id ?? this.getActiveThreadId();
+    const targetThreadId = quoted.kind === 'bound' ? quoted.threadId : this.getActiveThreadId();
 
     if (cmd === '/help' || cmd === '/帮助') {
       await this.replyCard(message.messageId, buildHelpCard(), `${message.messageId}:cmd:help`, null, 'LoopX');
@@ -1231,7 +1227,7 @@ export class FeishuChat {
       const isBusy = view.status === 'running' || view.queued.length > 0 || view.waiting;
       // The message may quote a conversation other than this one. Nothing stops until that is known:
       // the person is told, and this one stops only from the button meant for it.
-      if (message.quoteUnknown) {
+      if (quoted.kind === 'unknown') {
         if (isBusy) {
           await this.replyCard(
             message.messageId,
@@ -1423,12 +1419,7 @@ export class FeishuChat {
 
     if (cmd === '/approve' || cmd === '/allow' || cmd === '/同意' || cmd === '/批准'
       || cmd === '/deny' || cmd === '/reject' || cmd === '/拒绝') {
-      // The command may name an approval of another conversation: none is handled until that is known.
-      if (message.quoteUnknown) {
-        await this.holdUnverifiedQuote(message, 'decision');
-        return { handled: true, dropped: 'quote_target_unknown' };
-      }
-      const resolved = await this.tryResolveInteractionByText(message, true);
+      const resolved = await this.tryResolveInteractionByText(message, quoted, true);
       if (resolved) return { handled: true, dropped: resolved.dropped };
       await this.replyCard(
         message.messageId,
@@ -1449,7 +1440,7 @@ export class FeishuChat {
    * Returns what became of the message when it was consumed as an interaction response: handled, or
    * held because its own target could not be checked.
    */
-  private async tryResolveInteractionByText(message: Inbound, explicitCommand = false): Promise<{ handled: true; dropped?: string } | null> {
+  private async tryResolveInteractionByText(message: Inbound, quoted: QuoteTarget, explicitCommand = false): Promise<{ handled: true; dropped?: string } | null> {
     const text = message.text.trim();
     if (!text) return null;
     this.pruneRecentlyClosed();
@@ -1533,10 +1524,13 @@ export class FeishuChat {
     }
 
     // 2. Unquoted reply in the active (or quoted-thread) session when waiting on an approval or question.
-    const quoted = this.quotedThread(message);
     // A quote of an archived or deleted thread must not land on the active thread's pending items.
-    if (quoted === 'gone') return null;
-    const scopeThreadId = quoted?.id ?? this.getActiveThreadId();
+    if (quoted.kind === 'gone') return null;
+    if (explicitCommand && quoted.kind === 'unknown') {
+      await this.holdUnverifiedQuote(message, 'decision');
+      return { handled: true, dropped: 'quote_target_unknown' };
+    }
+    const scopeThreadId = quoted.kind === 'bound' ? quoted.threadId : this.getActiveThreadId();
     if (!scopeThreadId) return null;
 
     const pendingApproval = [...this.approvalCards.values()]
@@ -1546,7 +1540,7 @@ export class FeishuChat {
       const matched = matchApprovalText(text, pendingApproval.options, explicitCommand);
       if (matched) {
         // This message may be answering a card of another conversation: it is not let at this one's.
-        if (message.quoteUnknown) {
+        if (quoted.kind === 'unknown') {
           await this.holdUnverifiedQuote(message, 'approval');
           return { handled: true, dropped: 'quote_target_unknown' };
         }
@@ -1561,10 +1555,6 @@ export class FeishuChat {
       if (liveApproval) {
         const matched = matchApprovalText(text, liveApproval.options, true);
         if (matched) {
-          if (message.quoteUnknown) {
-            await this.holdUnverifiedQuote(message, 'decision');
-            return { handled: true, dropped: 'quote_target_unknown' };
-          }
           const ok = this.resolveApproval(liveApproval.approvalId, matched.decision);
           await this.replyCard(
             message.messageId,
@@ -1589,7 +1579,7 @@ export class FeishuChat {
       if (pendingInput) {
         const parsed = parseInputTextReply(text, pendingInput.questions, false);
         if (parsed && !('error' in parsed)) {
-          if (message.quoteUnknown) {
+          if (quoted.kind === 'unknown') {
             await this.holdUnverifiedQuote(message, 'input');
             return { handled: true, dropped: 'quote_target_unknown' };
           }
@@ -1934,15 +1924,12 @@ export class FeishuChat {
     return thread && !thread.archivedAt ? thread.id : null;
   }
 
-  /**
-   * The live thread a quoted message belongs to: `gone` when that thread was archived or deleted,
-   * null when nothing is quoted or the quoted message is not known here.
-   */
-  private quotedThread(message: Inbound): { id: string } | 'gone' | null {
-    if (!message.parent) return null;
-    const linked = this.store.feishuThreadOf(message.parent);
-    if (!linked) return null;
-    return this.liveThreadId(linked) ? { id: linked } : 'gone';
+  private quotedThread(lookup: QuotedLookup): QuoteTarget {
+    if (lookup === 'unknown') return { kind: 'unknown' };
+    if (!lookup.quoted) return { kind: 'none' };
+    const linked = this.store.feishuThreadOf(lookup.quoted);
+    if (!linked) return { kind: 'unknown' };
+    return this.liveThreadId(linked) ? { kind: 'bound', threadId: linked } : { kind: 'gone' };
   }
 
   /** Resolving can throw when the thread vanished underneath; that counts as already handled. */
@@ -2073,23 +2060,20 @@ export class FeishuChat {
     }
 
     // lark-cli before 1.0.69 leaves the quoted message out of the event line: ask for it before anything routes on it.
-    let message = inbound;
-    if (!inbound.parent) {
-      const lookup = await this.quotedMessageOf(inbound.messageId);
-      if (lookup === 'unknown') message = { ...inbound, quoteUnknown: true };
-      else if (lookup.quoted) message = { ...inbound, parent: lookup.quoted };
-    }
+    const lookup = inbound.parent ? { quoted: inbound.parent } : await this.quotedMessageOf(inbound.messageId);
+    const message = { ...inbound, parent: lookup === 'unknown' ? null : lookup.quoted };
 
     let threadId: string | null = null;
     let title = text.trim().replace(/\s+/g, ' ').slice(0, 40) || '图片消息';
     // Commands and interaction replies run inside the same guard as the turn: a failure in either
     // is recorded and answered, not lost with the queue.
     try {
+      const quoted = this.quotedThread(lookup);
       let forceNew = false;
       if (imageKeys.length === 0) {
         const slash = parseSlashCommand(text);
         if (slash) {
-          const res = await this.handleSlashCommand(slash.cmd, slash.rest, message, settings);
+          const res = await this.handleSlashCommand(slash.cmd, slash.rest, message, settings, quoted);
           if (res.handled) {
             this.record(message.messageId, 'in', this.getActiveThreadId(), slash.cmd, res.dropped ? 'dropped' : 'received', res.dropped);
             return;
@@ -2099,7 +2083,7 @@ export class FeishuChat {
           title = text.trim().replace(/\s+/g, ' ').slice(0, 40) || '图片消息';
         }
 
-        const replied = forceNew ? null : await this.tryResolveInteractionByText(message, false);
+        const replied = forceNew ? null : await this.tryResolveInteractionByText(message, quoted);
         if (replied) {
           this.record(message.messageId, 'in', this.getActiveThreadId(), text.trim().slice(0, 40), replied.dropped ? 'dropped' : 'received', replied.dropped);
           return;
@@ -2108,14 +2092,13 @@ export class FeishuChat {
 
       if (!forceNew) {
         // 1. A quote routes back to the quoted message's thread and makes that thread active again.
-        const quoted = this.quotedThread(message);
-        if (quoted === 'gone') {
+        if (quoted.kind === 'gone') {
           this.record(message.messageId, 'in', null, '', 'dropped', 'quoted_thread_gone');
           await this.refuseGoneQuote(message, false);
           return;
         }
         // 2. A direct message continues the active thread.
-        threadId = quoted?.id ?? this.getActiveThreadId();
+        threadId = quoted.kind === 'bound' ? quoted.threadId : this.getActiveThreadId();
       }
 
       void this.react(message.messageId, 'OnIt');

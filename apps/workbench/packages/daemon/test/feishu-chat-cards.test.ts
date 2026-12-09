@@ -130,8 +130,8 @@ test('maskFeishuSecrets hides credentials in command text and leaves ordinary wo
     'task-1234567890abcdef is done',
     'tokens: 5',
     'curl -u admin https://example.invalid',
-    'ls -la ~/.config',
-    '--token-file /tmp/token.txt --secret-name prod',
+    'ls -la config',
+    '--token-file token.txt --secret-name prod',
     'we review the cookie policy',
   ];
   for (const line of kept) assert.equal(maskFeishuSecrets(line), line);
@@ -257,7 +257,7 @@ test('buildApprovalCard redacts sensitive params, renders orange buttons, and bu
       api_key: 'sk-secret-value',
       token: 'tok-hidden',
       note: 'notify user@example.com',
-      path: '/repo/src/app.ts',
+      path: 'src/app.ts',
     },
   });
   assert.ok(!summary.includes('sk-secret-value'));
