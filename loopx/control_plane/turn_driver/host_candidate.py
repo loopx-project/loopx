@@ -35,8 +35,6 @@ from ..quota.turn_envelope import (
     projected_host_model_input, turn_host_source_check_wire, turn_plan_host_source,
     assert_turn_host_request_version as assert_turn_host_request_version,
 )
-from ..work_items.delivery_batch_scale import DELIVERY_BATCH_SCALE_CHOICES
-from ..work_items.delivery_outcome import DELIVERY_OUTCOME_CHOICES
 from .driver import selected_turn_todo
 from ..capability_hooks import host_context_projection, project_turn_context
 from ..runtime.tcp_pool import encode_rpc_json
@@ -455,9 +453,19 @@ def render_prompt(
         sort_keys=True,
         separators=(",", ":"),
     )
+    task_ctx = model_input.get("task_context") if isinstance(model_input, Mapping) else None
+    detail_obj = model_input.get("detail_ref") if isinstance(model_input, Mapping) else None
+    is_replan_turn = bool(
+        (isinstance(detail_obj, Mapping) and detail_obj.get("replan_action_packet"))
+        or (isinstance(task_ctx, Mapping) and (
+            task_ctx.get("replan_action_packet") or task_ctx.get("autonomous_replan_obligation")
+        ))
+        or authority.get("replan_action_packet")
+    )
     output_schema_rules = build_structured_result_schema_rules(
         allow_completion=allow_completion,
         has_execution_profile=bool(authority.get("execution_profile")),
+        include_replan_rules=is_replan_turn,
     )
     if model_input is not None:
         from ..todos.write_hint import worker_owner_blocker_instruction

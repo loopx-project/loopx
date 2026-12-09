@@ -195,6 +195,39 @@ const REUSABLE_PACKET_FIELDS = new Set([
   "action_portfolio", "autonomous_replan_decision", "active_state_next_action",
 ]);
 
+const KNOWN_MANAGED_REQUEST_KEYS = new Set([
+  "schema_version", "source_schema_version", "turn_key", "route", "session",
+  "result_contract", "source_decision_hash", "detail_ref", "task_context",
+]);
+
+const MANAGED_FRESH_TASK_CONTROL_KEYS = [
+  "goal_id", "decision", "effective_action", "should_run",
+  "normal_delivery_allowed", "recovery_delivery_allowed", "workspace_repair_allowed",
+  "requires_user_action", "action_required", "blocked_action_scope",
+] as const;
+
+const KNOWN_MANAGED_TASK_CONTEXT_KEYS = new Set([
+  ...REUSABLE_PACKET_FIELDS,
+  ...MANAGED_FRESH_TASK_CONTROL_KEYS,
+  "ok", "status_health_ok", "mode", "quota", "state", "safe_bypass_allowed",
+  "safe_bypass_kind", "waiting_on", "status", "lifecycle_phase", "lifecycle_flags",
+  "latest_run_recommended_action", "execution_profile", "goal_boundary",
+  "self_repair_allowed", "capability_repair_allowed", "actionable_by_codex",
+  "execution_obligation", "agent_identity", "task_scope", "selected_todo",
+  "work_lane_contract", "delivery_workspace_isolation", "interaction_contract",
+  "execution_preparation", "agent_context", "unavailable_context",
+  "context_details", "context_reference_instruction", "heartbeat_recommendation",
+  "capability_gate", "task_orchestration_contract", "execution_policy",
+]);
+
+const MANAGED_FRESH_BOUNDARY_KEYS = [
+  "write_scope", "active_write_scope", "workspace_guard", "handoff_mode",
+] as const;
+
+const MANAGED_FRESH_AGENT_CHANNEL_KEYS = [
+  "primary_action", "must_attempt", "delivery_allowed", "quiet_noop_allowed",
+] as const;
+
 /** Current controls are forced into the change tree even when equal. This avoids
  * duplicating them in both a fresh frame and a patch. Static authoring guidance
  * remains binding via exact reuse; commands, conditions and identity stay fresh. */
@@ -292,21 +325,55 @@ function freshPaths(context: JsonObject, surface: Surface, legacyQuotaFields: re
   };
   if (surface === "managed_model_input") {
     const packet = jsonObject(context.request);
-    if (!packet || !jsonObject(packet.task_context) || typeof context.instructions !== "string")
+    const taskContext = jsonObject(packet?.task_context);
+    if (!packet || !taskContext || typeof context.instructions !== "string")
       return {paths: [], valid: false};
-    const task = freshPaths(packet.task_context as JsonObject, "complete_turn", legacyQuotaFields, binding);
-    for (const path of task.paths) paths.push(["request", "task_context", ...path]);
-    for (const [key, value] of Object.entries(packet)) {
-      if (key === "task_context") continue;
-      if (key !== "detail_ref" || !jsonObject(value)) { paths.push(["request", key]); continue; }
-      // Original readers and bindings stay literal. Only the thin projection's
-      // navigation index can inherit unchanged pointers and section digests.
-      for (const field of Object.keys(value as JsonObject))
-        if (field !== "offloaded_pointers" && field !== "section_digests") paths.push(["request", key, field]);
+    for (const key of ["turn_key", "source_decision_hash", "route"] as const)
+      if (Object.hasOwn(packet, key)) paths.push(["request", key]);
+    const detailRef = jsonObject(packet.detail_ref);
+    if (detailRef && Object.hasOwn(detailRef, "context_read"))
+      paths.push(["request", "detail_ref", "context_read"]);
+    for (const key of Object.keys(packet))
+      if (!KNOWN_MANAGED_REQUEST_KEYS.has(key)) paths.push(["request", key]);
+    for (const key of MANAGED_FRESH_TASK_CONTROL_KEYS)
+      if (Object.hasOwn(taskContext, key)) paths.push(["request", "task_context", key]);
+    const selectedTodo = jsonObject(taskContext.selected_todo);
+    if (selectedTodo) {
+      for (const key of ["todo_id", "status"] as const)
+        if (Object.hasOwn(selectedTodo, key)) paths.push(["request", "task_context", "selected_todo", key]);
+    } else if (Object.hasOwn(taskContext, "selected_todo")) {
+      paths.push(["request", "task_context", "selected_todo"]);
     }
+    const boundary = jsonObject(taskContext.goal_boundary);
+    if (boundary) {
+      for (const key of MANAGED_FRESH_BOUNDARY_KEYS)
+        if (Object.hasOwn(boundary, key)) paths.push(["request", "task_context", "goal_boundary", key]);
+      const cba = jsonObject(boundary.checkpointed_boundary_authority);
+      if (cba && Object.hasOwn(cba, "active_write_scope"))
+        paths.push(["request", "task_context", "goal_boundary", "checkpointed_boundary_authority", "active_write_scope"]);
+    } else if (Object.hasOwn(taskContext, "goal_boundary")) {
+      paths.push(["request", "task_context", "goal_boundary"]);
+    }
+    const interaction = jsonObject(taskContext.interaction_contract);
+    if (interaction) {
+      const agent = jsonObject(interaction.agent_channel);
+      if (agent) {
+        for (const key of MANAGED_FRESH_AGENT_CHANNEL_KEYS)
+          if (Object.hasOwn(agent, key))
+            paths.push(["request", "task_context", "interaction_contract", "agent_channel", key]);
+        if (Array.isArray(agent.required_reads) && agent.required_reads.length > 0)
+          paths.push(["request", "task_context", "interaction_contract", "agent_channel", "required_reads"]);
+      }
+      const user = jsonObject(interaction.user_channel);
+      if (user && Object.hasOwn(user, "action_required"))
+        paths.push(["request", "task_context", "interaction_contract", "user_channel", "action_required"]);
+    }
+    for (const key of Object.keys(taskContext))
+      if (!KNOWN_MANAGED_TASK_CONTEXT_KEYS.has(key) && !legacyQuotaFields.includes(key))
+        paths.push(["request", "task_context", key]);
     for (const key of Object.keys(context))
       if (key !== "instructions" && key !== "request") paths.push([key]);
-    return {paths, valid: task.valid};
+    return {paths, valid: true};
   }
   if (surface === "work_context") work(context, []);
   else if (surface === "turn_envelope") {

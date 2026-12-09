@@ -416,6 +416,8 @@ class OarChatAdapter:
                 emit("agent.phase", {"label": f"{self.display_name} 正在调用工具"})
             elif kind == "reasoning":
                 emit("agent.phase", {"label": f"{self.display_name} 正在思考"})
+            elif kind in {"context_compaction", "contextCompaction", "compacted"}:
+                self.context_generation = uuid.uuid4().hex
             elif kind == "text_delta" and is_oar_root_event(event, self.session_id):
                 chunk = str(event.get("text") or "")
                 parts.append(chunk)
@@ -481,6 +483,8 @@ class OarChatAdapter:
 
         native_id = str(prompt_result.get("native_session_id") or "")
         if native_id:
+            if native_id != self.session_id:
+                self.context_generation = uuid.uuid4().hex
             self.session_id = native_id
 
         run_kind = str(prompt_result.get("kind") or "")

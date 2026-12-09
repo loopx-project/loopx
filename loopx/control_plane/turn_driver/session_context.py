@@ -59,13 +59,19 @@ def managed_session_model_delivery(
             delta = prepared.delivery
             if delta.get("mode") != "delta" or delta.get("continuity_basis") != "captured_file":
                 return full
-            # Both readers point to immutable model-input captures. Keep the same
-            # codec and instructions as quota without repeating its file metadata.
-            wire = {**delta, "recovery": {"command": delta["recovery"]["command"]},
-                    "baseline_reference": {"command": delta["baseline_reference"]["command"]}}
-            warm = ("Continue the governed Turn. Current task controls are in changes. "
-                    "Use recovery.command with --select /instructions or --select /request/task_context "
-                    "for missing instructions or task facts before acting. Return the required result JSON.\n"
+            wire = {
+                "schema_version": delta["schema_version"],
+                "mode": delta["mode"],
+                "continuity_basis": delta["continuity_basis"],
+                "ancestry": delta["ancestry"],
+                "target": {"capture_id": delta["target"]["capture_id"], "context_digest": delta["target"]["context_digest"]},
+                "base": {"capture_id": delta["base"]["capture_id"], "context_digest": delta["base"]["context_digest"]},
+                "changes": delta["changes"],
+                "recovery": {"command": delta["recovery"]["command"]},
+            }
+            warm = ("Continue governed Turn; unchanged fields match base. Current controls/deltas are in changes. "
+                    "If compacted or missing facts, run recovery.command with --select /instructions or /request/task_context. "
+                    "Return the required result JSON.\n"
                     + json.dumps(wire, ensure_ascii=False, separators=(",", ":")))
             return warm if len(warm.encode()) < len(full.encode()) else full
         except (OSError, ValueError, KeyError, QuotaDecisionTransportError):

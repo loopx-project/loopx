@@ -332,9 +332,18 @@ def build_codex_material_result_instructions() -> tuple[str, ...]:
 
 
 def build_structured_result_schema_rules(
-    *, allow_completion: bool, has_execution_profile: bool,
+    *, allow_completion: bool, has_execution_profile: bool, include_replan_rules: bool = True,
 ) -> str:
     """Assemble structured-host JSON output-schema rules from shared canonical rules."""
+    replan_fields = (
+        f"- progress_observation_json (material results, optional): {PROGRESS_OBSERVATION_RULE}\n"
+        f"- replan_successor_json (Todo-less autonomous_replan, optional): {AUTONOMOUS_REPLAN_SUCCESSOR_RULE}\n"
+        if include_replan_rules
+        else (
+            f"- progress_observation_json (material results, optional): {PROGRESS_OBSERVATION_RULE}\n"
+            "- replan_successor_json (optional): omit or empty on ordinary work Turns.\n"
+        )
+    )
     return (
         "When finished, return only one JSON object (no Markdown fence) with "
         "these public-safe fields:\n"
@@ -350,9 +359,8 @@ def build_structured_result_schema_rules(
         f"- delivery_outcome (material results): {' | '.join(DELIVERY_OUTCOME_CHOICES)}\n"
         "- vision_unchanged_reason: why a material result's goal path is unchanged "
         "(<=240 chars)\n"
-        f"- progress_observation_json (material results, optional): {PROGRESS_OBSERVATION_RULE}\n"
-        f"- replan_successor_json (Todo-less autonomous_replan, optional): {AUTONOMOUS_REPLAN_SUCCESSOR_RULE}\n"
-        "For material result kinds (validated_progress, repair_required, and "
+        + replan_fields
+        + "For material result kinds (validated_progress, repair_required, and "
         + ("validated_completion, " if allow_completion else "")
         + "replan_required), describe the path outcome. "
         f"{MATERIAL_PATH_DELTA_MODE_RULE} {UNCHANGED_PATH_DELTA_MODE_RULE} "

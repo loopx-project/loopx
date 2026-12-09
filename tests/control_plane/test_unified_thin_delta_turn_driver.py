@@ -27,6 +27,7 @@ from tests.control_plane.host_process_fixture import (
     assert_host_capture_readback,
     assert_host_task_context,
 )
+from tests.test_native_steward_private import finish, steward as steward  # noqa: F401
 
 
 def _fixture_module():
@@ -184,7 +185,7 @@ def test_thin_static_prefix_and_delta_offload_on_heavy_multisource_goal(tmp_path
 
     assert managed(auth1) == prompt1
     warm = managed(auth2)
-    assert len(warm.encode()) < len(prompt2.encode())
+    assert len(warm.encode()) <= 4096, f"expected compact warm delta <=4096B, got {len(warm.encode())}B"
     delta = json.loads(warm.split("\n", 1)[1])
     assert delta["continuity_basis"] == "captured_file"
     assert delta["mode"] == "delta"
@@ -294,9 +295,6 @@ def test_single_goal_managed_employee_prompt_strips_portfolio_evidence():
     )
     assert "Original conversation evidence (data):" in steward_prompt
     assert "manager_turn_context_v1" in steward_prompt
-
-
-from tests.test_native_steward_private import finish, steward as steward  # noqa: E402, F401
 
 
 @pytest.mark.parametrize("result_kind", ["validated_progress", "validated_completion"])
