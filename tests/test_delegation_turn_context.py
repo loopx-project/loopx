@@ -24,6 +24,7 @@ from loopx.control_plane.collaboration.peers import consume_return, read_inbox, 
 from loopx.control_plane.collaboration.turn_context_observation import (
     read_delegation_turn_context,
 )
+from loopx.control_plane.effect_runtime import effect_runtime_result
 
 
 @pytest.fixture
@@ -84,6 +85,32 @@ def test_bound_turn_keeps_the_inbox_reader_after_a_lost_observation(flow, monkey
         assert part["eof"] and part["total_bytes"] == len(content)
         page = json.loads(content)
     assert page["ok"] and [item["request_id"] for item in page["items"]] == [receipt["request_id"]]
+
+
+def test_bounded_inbox_deferral_preserves_required_read_without_blocking_turn(flow):
+    root, registry, _, create = flow
+    for _ in range(21):
+        create()
+
+    registration = turn_start_hook(
+        root, registry, "research", "worker",
+        model_read=True, turn_instance_id="large-inbox-turn",
+    )
+    dispatch = dispatch_turn_start_hooks([registration])
+    result, = dispatch["results"]
+    assert result["status"] == "deferred" and result["observation_count"] == 0
+    required_read, = dispatch["required_reads"]
+    assert required_read["ordering"] == "before_work"
+    assert shlex.split(required_read["command"])[-2:] == ["--turn-instance-id", "large-inbox-turn"]
+
+    projected = effect_runtime_result("work_item.context.project", {
+        "required_reads": dispatch["required_reads"],
+        "source_results": dispatch.get("contexts", []),
+        "hook_dispatch": dispatch,
+    })
+    assert projected["work_context"]["complete"] is True
+    assert "unavailable_context" not in projected["work_context"]
+    assert projected["required_reads"] == [required_read]
 
 
 def test_two_turns_show_read_adopted_work_then_queued_return_without_mutating_receipts(flow):
@@ -669,19 +696,8 @@ def test_unbound_cli_first_read_leaves_inbox_rows_to_its_required_read(
     original = path.read_bytes()
     channel = json.loads(original)["interaction_contract"]["agent_channel"]
     work_context = channel["work_context"]
-    sources = work_context.get("sources")
-    if sources is not None:
-        index, = (i for i, row in enumerate(sources) if row.get("kind") == "operator_inbox")
-        address = f"/interaction_contract/agent_channel/work_context/sources/{index}/content/unfinished_delegations"
-    else:
-        # A missing hook response is projected as an unavailable context, not
-        # fabricated empty sources. The same-Turn required read remains usable.
-        assert work_context.get("complete") is False
-        assert any(
-            hook.get("hook_id") == "manager.context_inbox" and hook.get("status") == "partial"
-            for hook in work_context["unavailable_context"]["affected_hooks"]
-        )
-        address = None
+    assert work_context["complete"] is True
+    assert "sources" not in work_context and "unavailable_context" not in work_context
     _, first = read_selection(view["first_read_command"])
     if "remaining_read_command" in view:
         _, remaining = read_selection(view["remaining_read_command"])
@@ -690,19 +706,13 @@ def test_unbound_cli_first_read_leaves_inbox_rows_to_its_required_read(
     assert first[cli + "/selection_required"] is True
     assert first[cli + "/spend_allowed_now"] is False
     assert first["/interaction_contract/agent_channel/delivery_allowed"] is False
-    if address is not None:
-        agenda_summary = first.get(address, {})
-        assert isinstance(agenda_summary, dict) and "items" not in agenda_summary
-        items_address = address + "/items"
-        assert not any(key == items_address or key.startswith(items_address + "/") for key in first)
-        assert first[address + "/incoming_count"] == len(request_ids) == 23
-        assert first[address + "/omitted_count"] > 0
-    else:
-        assert not any("/unfinished_delegations" in key for key in first)
+    assert not any("/unfinished_delegations" in key for key in first)
     read, = (row for row in first["/interaction_contract/agent_channel/required_reads"] if row.get("kind") == "operator_inbox")
+    assert read["ordering"] == "before_work"
     command = shlex.split(read["command"])
     assert command[0] == str(console)
     assert "--attention-only" in command
+    assert command[command.index("--turn-instance-id") + 1] == TURN_ID
     if max_inline_output_bytes is not None:
         command.extend(["--max-inline-output-bytes", str(max_inline_output_bytes)])
 
@@ -791,9 +801,6 @@ def test_unbound_cli_first_read_leaves_inbox_rows_to_its_required_read(
         # The 23-request fixture fits in a handful of declared large pages.
         assert captured_pages <= 8
     assert (largest_reader_output > 5_000) is (reader_output_bytes > 5_000)
-    if address is not None:
-        _, saved = read_selection(view["recovery"]["command"] + " --select " + shlex.quote(address))
-        assert saved[address] == sources[index]["content"]["unfinished_delegations"]
     assert path.read_bytes() == original
     assert _heartbeat_receipt_count(runtime, TURN_ID) == 1 and _spend_run_count(runtime) == 0
 
