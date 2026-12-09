@@ -1012,6 +1012,26 @@ def test_blocked_replan_closes_without_debit_and_retains_scheduled_work(
     assert refreshed["settlement_progress"]["state"] == "settled", refreshed["settlement_progress"]
     assert refreshed["settlement_progress"]["closeout_kind"] == "typed_blocked_writeback_no_spend"
     settled_state = state.read_bytes()
+    rollout_path = runtime / f"goals/{GOAL}/rollout-event-log.jsonl"
+    settled_rollout = rollout_path.read_bytes()
+    scheduler_directory = runtime / f"goals/{GOAL}/scheduler-state"
+    retained_scheduler = {path.relative_to(scheduler_directory): path.read_bytes()
+                          for path in scheduler_directory.rglob("*.json")}
+    handoff = refreshed["scheduler_handoff"]
+    assert handoff["original_settlement_identity"] == identity
+    assert handoff["read_only"] and handoff["inside_agent_settlement"] is False
+    observe = shlex.split(handoff["command"])
+    assert "--turn-instance-id" not in observe
+    rc, quiet = cli(registry, runtime, *observe[observe.index("quota"):])
+    assert rc == 0, quiet
+    assert quiet["interaction_contract"]["agent_channel"]["must_attempt"] is False
+    assert quiet["scheduler_hint"]["cadence_class"] == "monitor_wait"
+    assert quiet["scheduler_hint"]["app_automation"] == {
+        "applicability": "applicable", "host_surface": "codex_app",
+        "recommended_interval_minutes": 15, "recommended_rrule": "FREQ=MINUTELY;INTERVAL=15",
+    }
+    assert rollout_path.read_bytes() == settled_rollout
+    assert state.read_bytes() == settled_state
     for action in followups.values():
         # The original native command remains the latest receipt. Its
         # verified closeout retires the target before another guard runs.
@@ -1022,9 +1042,12 @@ def test_blocked_replan_closes_without_debit_and_retains_scheduled_work(
         assert late["scheduler_commit"]["status"] == "conflict"
         assert late["appended"] is False and late["registry_mutated"] is False
         assert state.read_bytes() == settled_state
-    rc, replay = cli(registry, runtime, *refresh_args)
+    assert {path.relative_to(scheduler_directory): path.read_bytes()
+            for path in scheduler_directory.rglob("*.json")} == retained_scheduler
+    rc, replay = cli(registry, runtime, *refresh_args, "--settle-turn", "--settlement-receipt")
     assert rc == 0 and replay["appended"] is False, replay
     assert replay["settlement_progress"]["state"] == "settled"
+    assert replay["scheduler_handoff"] == handoff
     rc, spent = cli(registry, runtime, "quota", "spend-slot", "--execute", "--goal-id", GOAL,
                     "--agent-id", AGENT, "--replan-obligation-id", obligation, "--turn-instance-id", turn)
     assert rc == 0 and spent["appended"] is False, spent
@@ -1057,6 +1080,13 @@ def test_blocked_replan_closes_without_debit_and_retains_scheduled_work(
                     "--claimed-by", AGENT, "--text", "Validate independent public evidence.",
                     "--task-class", "advancement_task", "--action-kind", "validate", "--execute")
     assert rc == 0 and added["added"] is True, added
+    new_work_rollout = rollout_path.read_bytes()
+    rc, ready = cli(registry, runtime, *observe[observe.index("quota"):])
+    assert rc == 0, ready
+    assert ready["interaction_contract"]["agent_channel"]["must_attempt"] is True
+    assert ready["selected_todo"]["todo_id"] == added["todo_id"]
+    assert ready["scheduler_hint"]["app_automation"]["recommended_interval_minutes"] == 3
+    assert rollout_path.read_bytes() == new_work_rollout
     rc, independent = cli(registry, runtime, "quota", "should-run", "--codex-app", "--goal-id", GOAL,
                           "--agent-id", AGENT, "--turn-instance-id", "independent-after-review")
     assert rc == 0, independent
