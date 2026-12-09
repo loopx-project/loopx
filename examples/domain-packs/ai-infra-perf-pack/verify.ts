@@ -68,6 +68,14 @@ const edgeCases: ReplayWorkload = {
       { id: "second-tie", tokens: [1, 2, 3, 4, 77] },
     ],
     [{ id: "other-parent-warm", tokens: [8, 8, 3, 4, 0] }, { id: "partial", tokens: [8] }],
+    [
+      { id: "new-prefix", tokens: [30, 31, 40, 41] },
+      { id: "unrelated", tokens: [50, 51] },
+      { id: "branch", tokens: [30, 31, 35, 36] },
+      { id: "extend", tokens: [30, 31, 40, 41, 42, 43] },
+      { id: "promoted-again", tokens: [30, 31, 40, 41, 42, 43, 99] },
+      { id: "branch-late", tokens: [30, 31, 35, 36, 98] },
+    ],
   ],
 };
 
@@ -80,6 +88,12 @@ const expectedEdges: ReplayStep[] = [
   { id: "short", reusedTokens: 2, computedTokens: 1 },
   { id: "other-parent-warm", reusedTokens: 4, computedTokens: 1 },
   { id: "partial", reusedTokens: 0, computedTokens: 1 },
+  { id: "new-prefix", reusedTokens: 0, computedTokens: 4 },
+  { id: "extend", reusedTokens: 4, computedTokens: 2 },
+  { id: "promoted-again", reusedTokens: 6, computedTokens: 1 },
+  { id: "branch", reusedTokens: 2, computedTokens: 2 },
+  { id: "branch-late", reusedTokens: 4, computedTokens: 1 },
+  { id: "unrelated", reusedTokens: 0, computedTokens: 2 },
 ];
 
 const skewed: ReplayWorkload = {

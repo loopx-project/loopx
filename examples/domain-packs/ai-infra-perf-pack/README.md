@@ -13,10 +13,12 @@ node --experimental-strip-types examples/domain-packs/ai-infra-perf-pack/verify.
 
 The candidate hashes each complete token block with its parent digest. Within an
 arrival batch it chooses the request with the most reusable tokens, breaking ties
-by arrival order. The reference compares literal tokens against prior requests.
+by arrival order. As blocks become resident, only requests waiting for those
+blocks are reprioritized. The reference compares literal tokens against prior requests.
 Both start with an empty cache for each workload. The public oracle checks the
 entire service order and reused and computed token counts, including distinct
-prefixes with the same tail and requests that end mid-block. The verifier exits
+prefixes with the same tail, requests that end mid-block, and requests reprioritized
+multiple times in a batch. The verifier exits
 nonzero on a mismatch.
 
 The JSON receipt records the commit and manifest digest, the Tier 0 trace
