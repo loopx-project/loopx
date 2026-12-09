@@ -1,6 +1,7 @@
 """Bounded opportunistic retention pruning for ephemeral context-delivery directories."""
 from __future__ import annotations
 
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 import errno
@@ -12,7 +13,6 @@ import stat
 import sys
 import threading
 import time
-from typing import Iterator
 
 from .context_delivery_retention_scan import (
     CONTEXT_DELIVERY_EPHEMERAL_PREFIXES as CONTEXT_DELIVERY_EPHEMERAL_PREFIXES,
@@ -21,7 +21,6 @@ from .context_delivery_retention_scan import (
     _JsonObjectReader,
     _ShallowDirectory,
     _candidate_is_directly_protected,
-    _collect_active_continuity_references,
     _collect_root_entries,
     _dir_witness,
     _expand_protected_closure,
@@ -42,6 +41,19 @@ from .context_delivery_retention_checkpoint import (
     _persist_paused_refscan,
     _remove_refscan_checkpoint,
     _verify_checkpoint_targets_and_referrers,
+)
+from .context_delivery_session_retention import (
+    RETENTION_PROTECTED_CACHE_NAME as RETENTION_PROTECTED_CACHE_NAME,
+    _PrecollectedContinuity,
+    _ProtectedWitnessEntry,
+    cached_entry_still_unsettled,
+    collect_sweep_continuity_state,
+    effective_sweep_interval,
+    filter_top_targets_against_auxiliary_trees,
+    load_protected_witness_cache,
+    protected_context_delivery_names as protected_context_delivery_names,
+    run_auxiliary_prune_after_top_sweep,
+    save_protected_witness_cache,
 )
 
 if sys.platform != "win32":
@@ -123,25 +135,19 @@ def _resolve_min_age_seconds(value: float | None) -> float:
 
 def _resolve_keep_recent_per_prefix(value: int | None) -> int:
     if value is None:
-        return _read_env_non_negative_int(
-            ENV_KEEP_RECENT_PER_PREFIX, DEFAULT_KEEP_RECENT_PER_PREFIX
-        )
+        return _read_env_non_negative_int(ENV_KEEP_RECENT_PER_PREFIX, DEFAULT_KEEP_RECENT_PER_PREFIX)
     return _validate_non_negative_int(value, label="keep_recent_per_prefix")
 
 
 def _resolve_max_delete_per_sweep(value: int | None) -> int:
     if value is None:
-        return _read_env_non_negative_int(
-            ENV_MAX_DELETE_PER_SWEEP, DEFAULT_MAX_DELETE_PER_SWEEP
-        )
+        return _read_env_non_negative_int(ENV_MAX_DELETE_PER_SWEEP, DEFAULT_MAX_DELETE_PER_SWEEP)
     return _validate_non_negative_int(value, label="max_delete_per_sweep")
 
 
 def _resolve_min_sweep_interval_seconds(value: float | None) -> float:
     if value is None:
-        return _read_env_non_negative_float(
-            ENV_MIN_SWEEP_INTERVAL_SECONDS, DEFAULT_MIN_SWEEP_INTERVAL_SECONDS
-        )
+        return _read_env_non_negative_float(ENV_MIN_SWEEP_INTERVAL_SECONDS, DEFAULT_MIN_SWEEP_INTERVAL_SECONDS)
     return _validate_non_negative_float(value, label="min_sweep_interval_seconds")
 
 
@@ -173,22 +179,26 @@ def _check_sweep_marker(
     current_now: float,
     min_sweep_interval_seconds: float,
     uid: int | None,
-) -> str | None:
+) -> tuple[str | None, bool]:
     try:
         marker_stat = os.lstat(marker_path)
     except FileNotFoundError:
-        return None
+        return None, False
     except OSError:
-        return "marker_unreadable"
+        return "marker_unreadable", True
     if stat.S_ISLNK(marker_stat.st_mode) or not stat.S_ISREG(marker_stat.st_mode):
-        return "unsafe_marker"
+        return "unsafe_marker", True
     if uid is not None and marker_stat.st_uid != uid:
-        return "unowned_marker"
+        return "unowned_marker", True
     if min_sweep_interval_seconds > 0.0:
         elapsed = current_now - marker_stat.st_mtime
-        if 0.0 <= elapsed < min_sweep_interval_seconds:
-            return "throttled"
-    return None
+        interval = effective_sweep_interval(
+            marker_path, checkpoint_name=RETENTION_REFSCAN_CHECKPOINT_NAME,
+            elapsed=elapsed, min_sweep_interval_seconds=min_sweep_interval_seconds, uid=uid,
+        )
+        if 0.0 <= elapsed < interval:
+            return "throttled", True
+    return None, True
 
 
 _ACTIVE_SWEEP_GUARD = threading.Lock()
@@ -281,7 +291,11 @@ def _acquire_sweep_lock(
                 return
             if min_sweep_interval_seconds > 0.0:
                 elapsed = current_now - locked_stat.st_mtime
-                if 0.0 <= elapsed < min_sweep_interval_seconds:
+                interval = effective_sweep_interval(
+                    marker_path, checkpoint_name=RETENTION_REFSCAN_CHECKPOINT_NAME,
+                    elapsed=elapsed, min_sweep_interval_seconds=min_sweep_interval_seconds, uid=uid,
+                )
+                if 0.0 <= elapsed < interval:
                     yield "throttled"
                     return
         _set_marker_timestamp(fd, marker_path, current_now)
@@ -315,6 +329,7 @@ def _select_fresh_cohort(
     max_inspect_bytes_per_sweep: int,
     inspected_by_name: dict[str, _CandidateDirectory],
     settlement_cache: dict[tuple[str, str, str, str], bool],
+    protected_cache: dict[str, _ProtectedWitnessEntry],
     read_json: _JsonObjectReader,
 ) -> tuple[list[_CandidateDirectory], list[_ShallowDirectory], int]:
     preliminary_reclaimable: list[_CandidateDirectory] = []
@@ -322,6 +337,7 @@ def _select_fresh_cohort(
     invalid_aged = 0
     inspected_aged_dirs = 0
     inspected_bytes = 0
+    skipped_for_budget = 0
 
     for index, shallow in enumerate(aged_shallow):
         if (
@@ -334,12 +350,26 @@ def _select_fresh_cohort(
         measured = _measure_candidate_dir(shallow.path, uid=uid)
         if measured is None:
             invalid_aged += 1
+            protected_cache.pop(shallow.name, None)
             continue
-        entries, dir_bytes, _ = measured
+        entries, dir_bytes, max_file_mtime_ns = measured
+        witness = _dir_witness(shallow.mtime_ns, entries, dir_bytes, max_file_mtime_ns)
+        cached = protected_cache.get(shallow.name)
+        if cached is not None and cached.witness == witness:
+            if cached_entry_still_unsettled(
+                cached, runtime_root=runtime_root, settlement_cache=settlement_cache
+            ):
+                protected.add(shallow.name)
+                continue
+            protected_cache.pop(shallow.name, None)
         if dir_bytes > max_inspect_bytes_per_sweep:
             uninspected_aged.append(shallow)
             continue
         if inspected_bytes + dir_bytes > max_inspect_bytes_per_sweep:
+            if skipped_for_budget < 64:
+                uninspected_aged.append(shallow)
+                skipped_for_budget += 1
+                continue
             uninspected_aged.extend(aged_shallow[index:])
             break
         inspected_aged_dirs += 1
@@ -352,6 +382,7 @@ def _select_fresh_cohort(
         )
         if owned is None:
             invalid_aged += 1
+            protected_cache.pop(shallow.name, None)
             continue
         inspected_by_name[owned.name] = owned
         if _candidate_is_directly_protected(
@@ -359,13 +390,30 @@ def _select_fresh_cohort(
             runtime_root=runtime_root, settlement_cache=settlement_cache,
         ):
             protected.add(owned.name)
+            if owned.admissions and cached_entry_still_unsettled(
+                _ProtectedWitnessEntry(witness=witness, admissions=owned.admissions),
+                runtime_root=runtime_root,
+                settlement_cache=settlement_cache,
+            ):
+                protected_cache[owned.name] = _ProtectedWitnessEntry(
+                    witness=witness, admissions=owned.admissions
+                )
             continue
+        protected_cache.pop(owned.name, None)
         preliminary_reclaimable.append(owned)
     return preliminary_reclaimable, uninspected_aged, invalid_aged
 
 
-def _build_ref_needles(frontier_names: set[str]) -> tuple[bytes, ...]:
-    return tuple(sorted({name.encode("utf-8") for name in frontier_names}))
+def _build_ref_needles(
+    frontier_names: set[str],
+    owned_by_name: Mapping[str, _CandidateDirectory] | None = None,
+) -> tuple[bytes, ...]:
+    out: set[bytes] = {name.encode("utf-8") for name in frontier_names}
+    if owned_by_name is not None:
+        for name in frontier_names:
+            if (cand := owned_by_name.get(name)) is not None:
+                out.update(d.lower().encode("ascii") for d in (cand.data_digests | cand.reader_digests))
+    return tuple(sorted(out))
 
 
 def _resume_checkpoint_cohort(
@@ -490,7 +538,7 @@ def _verify_targets_via_ref_scan(
     max_ref_scan_bytes_per_sweep: int,
     settlement_cache: dict[tuple[str, str, str, str], bool],
     read_json: _JsonObjectReader,
-) -> tuple[list[_CandidateDirectory], int] | None:
+) -> tuple[list[_CandidateDirectory], int, int] | None:
     """Confirm no kept or uninspected capture protects any candidate target; checkpoint on budget exhaustion."""
     invalid_found = 0
     protected.update(_expand_protected_closure(protected, owned_by_name=inspected_by_name))
@@ -499,30 +547,25 @@ def _verify_targets_via_ref_scan(
     ]
     if not remaining_targets:
         _remove_refscan_checkpoint(root, uid=uid)
-        return [], invalid_found
+        return [], invalid_found, ref_scan_remaining
 
     tamper_recheck_pending = bool(seen_frontiers) and not frontier
     while (frontier or tamper_recheck_pending) and unscanned_dirs:
         round_frontier = set(frontier)
         tamper_recheck_pending = False
         round_needles: tuple[bytes, ...] | None = (
-            _build_ref_needles(round_frontier) if round_frontier else None
+            _build_ref_needles(round_frontier, inspected_by_name) if round_frontier else None
         )
         full_needles = (
-            _build_ref_needles(seen_frontiers | round_frontier)
-            if seen_frontiers
-            else (round_needles or ())
+            _build_ref_needles(seen_frontiers | round_frontier, inspected_by_name)
+            if seen_frontiers else (round_needles or ())
         )
         if not full_needles:
             break
-        full_overlap = max(
-            _REF_SCAN_OVERLAP_MIN_BYTES,
-            max(len(needle) for needle in full_needles) - 1,
-        )
+        full_overlap = max(_REF_SCAN_OVERLAP_MIN_BYTES, max(len(n) for n in full_needles) - 1)
         round_overlap = (
-            max(_REF_SCAN_OVERLAP_MIN_BYTES, max(len(needle) for needle in round_needles) - 1)
-            if round_needles
-            else full_overlap
+            max(_REF_SCAN_OVERLAP_MIN_BYTES, max(len(n) for n in round_needles) - 1)
+            if round_needles else full_overlap
         )
         next_round_witnesses: dict[str, tuple[int, int, int, int]] = {}
         for dir_name in sorted(unscanned_dirs):
@@ -576,7 +619,7 @@ def _verify_targets_via_ref_scan(
                 ]
                 if not remaining_targets:
                     _remove_refscan_checkpoint(root, uid=uid)
-                    return [], invalid_found
+                    return [], invalid_found, ref_scan_remaining
                 _persist_paused_refscan(
                     root=root, uid=uid, remaining_targets=remaining_targets,
                     inspected_by_name=inspected_by_name,
@@ -604,12 +647,19 @@ def _verify_targets_via_ref_scan(
                 mtime=shallow.mtime, mtime_ns=shallow.mtime_ns, uid=uid,
                 abs_root=abs_root, resolved_root=resolved_root,
                 measured=(entries, total_bytes), read_json=read_json,
+                allow_cross_root_reader=True,
             )
             if owned is None:
                 invalid_found += 1
                 unscanned_dirs.pop(dir_name, None)
                 completed_witnesses.pop(dir_name, None)
                 continue
+            match_digests = {
+                dig
+                for tname in match_targets
+                if (tc := inspected_by_name.get(tname)) is not None
+                for dig in (tc.data_digests | tc.reader_digests)
+            }
             if _candidate_is_directly_protected(
                 owned, protected=protected, active_digests=active_digests,
                 runtime_root=runtime_root, settlement_cache=settlement_cache,
@@ -619,7 +669,7 @@ def _verify_targets_via_ref_scan(
                 inspected_by_name[owned.name] = owned
                 protected.add(owned.name)
                 referrer_witnesses[owned.name] = witness
-            elif owned.referenced_names & match_targets:
+            elif (owned.referenced_names & match_targets) or (owned.referenced_digests & match_digests):
                 unscanned_dirs.pop(dir_name, None)
                 completed_witnesses.pop(dir_name, None)
                 inspected_by_name[owned.name] = owned
@@ -639,7 +689,7 @@ def _verify_targets_via_ref_scan(
         ]
         if not remaining_targets:
             _remove_refscan_checkpoint(root, uid=uid)
-            return [], invalid_found
+            return [], invalid_found, ref_scan_remaining
         seen_frontiers |= round_frontier
         completed_witnesses = {
             k: v for k, v in next_round_witnesses.items() if k in unscanned_dirs
@@ -649,49 +699,37 @@ def _verify_targets_via_ref_scan(
         next_frontier = set()
 
     _remove_refscan_checkpoint(root, uid=uid)
-    return remaining_targets, invalid_found
+    return remaining_targets, invalid_found, ref_scan_remaining
 
 
 def _select_prune_targets(
-    shallow_by_prefix: dict[str, list[_ShallowDirectory]],
-    *,
-    non_ephemeral_dirs: list[Path],
-    caller_protected_names: frozenset[str],
-    runtime_root: Path | None,
-    root: Path,
-    uid: int | None,
-    current_now: float,
-    min_age_seconds: float,
-    keep_recent_per_prefix: int,
-    max_delete_per_sweep: int,
-    max_inspect_per_sweep: int,
-    max_inspect_bytes_per_sweep: int,
-    max_ref_scan_bytes_per_sweep: int,
-    read_json: _JsonObjectReader | None = None,
-) -> tuple[list[_CandidateDirectory], int]:
+    shallow_by_prefix: dict[str, list[_ShallowDirectory]], *, non_ephemeral_dirs: list[Path],
+    caller_protected_names: frozenset[str], runtime_root: Path | None, root: Path, uid: int | None,
+    current_now: float, min_age_seconds: float, keep_recent_per_prefix: int,
+    max_delete_per_sweep: int, max_inspect_per_sweep: int, max_inspect_bytes_per_sweep: int,
+    max_ref_scan_bytes_per_sweep: int, read_json: _JsonObjectReader | None = None,
+) -> tuple[list[_CandidateDirectory], int, int, _PrecollectedContinuity | None]:
     active_reader = read_json or _read_regular_json_object
-    if (
-        max_delete_per_sweep <= 0
-        or max_inspect_per_sweep <= 0
-        or max_inspect_bytes_per_sweep <= 0
-    ):
-        return [], 0
+    if max_delete_per_sweep <= 0 or max_inspect_per_sweep <= 0 or max_inspect_bytes_per_sweep <= 0:
+        return [], 0, 0, None
     initial_aged, _ = _partition_shallow_candidates(
         shallow_by_prefix, protected_names=caller_protected_names,
         current_now=current_now, min_age_seconds=min_age_seconds,
         keep_recent_per_prefix=keep_recent_per_prefix,
     )
     if not initial_aged:
-        return [], 0
+        return [], 0, max_ref_scan_bytes_per_sweep, None
 
     abs_root, resolved_root = _resolved_variants(root)
-    continuity = _collect_active_continuity_references(
+    collected_cont = collect_sweep_continuity_state(
         non_ephemeral_dirs, uid=uid, abs_root=abs_root, resolved_root=resolved_root,
         max_scan_bytes=max_ref_scan_bytes_per_sweep, read_json=active_reader,
     )
-    if continuity is None:
-        return [], 0
-    active_refs, active_digests, continuity_bytes = continuity
+    if collected_cont is None:
+        return [], 0, 0, None
+    continuity_state, continuity_bytes = collected_cont
+    active_refs = set(continuity_state.active_refs)
+    active_digests = set(continuity_state.active_digests)
     ref_scan_remaining = max_ref_scan_bytes_per_sweep - continuity_bytes
 
     protected = set(caller_protected_names) | active_refs
@@ -700,13 +738,11 @@ def _select_prune_targets(
         min_age_seconds=min_age_seconds, keep_recent_per_prefix=keep_recent_per_prefix,
     )
     if not aged_shallow:
-        return [], 0
+        return [], 0, ref_scan_remaining, continuity_state
 
-    checkpoint, checkpoint_fail_closed = _load_refscan_checkpoint(
-        root, uid=uid, read_json=active_reader
-    )
+    checkpoint, checkpoint_fail_closed = _load_refscan_checkpoint(root, uid=uid, read_json=active_reader)
     if checkpoint_fail_closed:
-        return [], 0
+        return [], 0, 0, None
 
     inspected_by_name: dict[str, _CandidateDirectory] = {}
     settlement_cache: dict[tuple[str, str, str, str], bool] = {}
@@ -716,30 +752,34 @@ def _select_prune_targets(
             checkpoint, aged_shallow, kept_shallow, protected=protected,
             active_digests=active_digests, runtime_root=runtime_root, root=root,
             abs_root=abs_root, resolved_root=resolved_root, uid=uid,
-            max_delete_per_sweep=max_delete_per_sweep,
-            max_inspect_per_sweep=max_inspect_per_sweep,
+            max_delete_per_sweep=max_delete_per_sweep, max_inspect_per_sweep=max_inspect_per_sweep,
             max_inspect_bytes_per_sweep=max_inspect_bytes_per_sweep,
-            ref_scan_remaining=ref_scan_remaining,
-            inspected_by_name=inspected_by_name,
+            ref_scan_remaining=ref_scan_remaining, inspected_by_name=inspected_by_name,
             settlement_cache=settlement_cache, read_json=active_reader,
         )
         if resumed is None:
             _remove_refscan_checkpoint(root, uid=uid)
         elif resumed.done_empty:
-            return [], resumed.invalid_aged
+            return [], resumed.invalid_aged, resumed.ref_scan_remaining, continuity_state
 
     if resumed is None:
+        aged_name_set = {item.name for item in aged_shallow}
+        protected_cache = {
+            k: v for k, v in load_protected_witness_cache(root, uid=uid, read_json=active_reader).items()
+            if k in aged_name_set or "/" in k
+        }
         preliminary_reclaimable, uninspected_aged, invalid_aged = _select_fresh_cohort(
             aged_shallow, protected=protected, active_digests=active_digests,
             runtime_root=runtime_root, abs_root=abs_root, resolved_root=resolved_root,
             uid=uid, max_delete_per_sweep=max_delete_per_sweep,
             max_inspect_per_sweep=max_inspect_per_sweep,
             max_inspect_bytes_per_sweep=max_inspect_bytes_per_sweep,
-            inspected_by_name=inspected_by_name,
-            settlement_cache=settlement_cache, read_json=active_reader,
+            inspected_by_name=inspected_by_name, settlement_cache=settlement_cache,
+            protected_cache=protected_cache, read_json=active_reader,
         )
+        save_protected_witness_cache(root, uid=uid, entries=protected_cache)
         if not preliminary_reclaimable:
-            return [], invalid_aged
+            return [], invalid_aged, ref_scan_remaining, continuity_state
         unscanned_dirs: dict[str, _ShallowDirectory] = {
             item.name: item for item in (*kept_shallow, *uninspected_aged)
         }
@@ -750,16 +790,11 @@ def _select_prune_targets(
         prior_round_witnesses: dict[str, tuple[int, int, int, int]] = {}
         referrer_witnesses: dict[str, tuple[int, int, int, int]] = {}
     else:
-        preliminary_reclaimable = resumed.preliminary_reclaimable
-        unscanned_dirs = resumed.unscanned_dirs
-        ref_scan_remaining = resumed.ref_scan_remaining
-        seen_frontiers = resumed.seen_frontiers
-        frontier = resumed.frontier
-        next_frontier = resumed.next_frontier
-        completed_witnesses = resumed.completed_witnesses
-        prior_round_witnesses = resumed.prior_round_witnesses
-        referrer_witnesses = resumed.referrer_witnesses
-        invalid_aged = resumed.invalid_aged
+        preliminary_reclaimable, unscanned_dirs = resumed.preliminary_reclaimable, resumed.unscanned_dirs
+        ref_scan_remaining, seen_frontiers = resumed.ref_scan_remaining, resumed.seen_frontiers
+        frontier, next_frontier = resumed.frontier, resumed.next_frontier
+        completed_witnesses, prior_round_witnesses = resumed.completed_witnesses, resumed.prior_round_witnesses
+        referrer_witnesses, invalid_aged = resumed.referrer_witnesses, resumed.invalid_aged
 
     verified = _verify_targets_via_ref_scan(
         preliminary_reclaimable, inspected_by_name=inspected_by_name,
@@ -776,9 +811,17 @@ def _select_prune_targets(
         settlement_cache=settlement_cache, read_json=active_reader,
     )
     if verified is None:
-        return [], invalid_aged
-    final_targets, invalid_scanned = verified
-    return final_targets[:max_delete_per_sweep], invalid_aged + invalid_scanned
+        return [], invalid_aged, 0, None
+    final_targets, invalid_scanned, ref_scan_after_top = verified
+    aux_filtered = filter_top_targets_against_auxiliary_trees(
+        final_targets, inspected_by_name=inspected_by_name, protected=protected,
+        non_ephemeral_dirs=non_ephemeral_dirs, uid=uid,
+        ref_scan_remaining=ref_scan_after_top, read_json=active_reader,
+    )
+    if aux_filtered is None:
+        return [], invalid_aged, 0, None
+    filtered_targets, ref_scan_after_aux = aux_filtered
+    return filtered_targets[:max_delete_per_sweep], invalid_aged + invalid_scanned, ref_scan_after_aux, continuity_state
 
 
 def _skipped_result(reason: str, *, failed: int = 0) -> ContextDeliveryPruneResult:
@@ -788,18 +831,10 @@ def _skipped_result(reason: str, *, failed: int = 0) -> ContextDeliveryPruneResu
 
 
 def _run_prune_sweep(
-    root: Path,
-    *,
-    runtime_root: Path | None,
-    effective_min_age: float,
-    effective_keep_recent: int,
-    effective_max_delete: int,
-    effective_interval: float,
-    effective_max_inspect: int,
-    effective_max_inspect_bytes: int,
-    effective_max_ref_scan_bytes: int,
-    current_now: float,
-    protected_names: frozenset[str],
+    root: Path, *, runtime_root: Path | None, effective_min_age: float,
+    effective_keep_recent: int, effective_max_delete: int, effective_interval: float,
+    effective_max_inspect: int, effective_max_inspect_bytes: int,
+    effective_max_ref_scan_bytes: int, current_now: float, protected_names: frozenset[str],
 ) -> ContextDeliveryPruneResult:
     uid = _current_uid()
 
@@ -813,12 +848,25 @@ def _run_prune_sweep(
         return _skipped_result("unowned_root")
 
     marker_path = root / RETENTION_SWEEP_MARKER_NAME
-    skip_reason = _check_sweep_marker(
+    skip_reason, marker_exists = _check_sweep_marker(
         marker_path, current_now=current_now,
         min_sweep_interval_seconds=effective_interval, uid=uid,
     )
     if skip_reason is not None:
         return _skipped_result(skip_reason)
+    if not marker_exists and not os.path.lexists(root / RETENTION_REFSCAN_CHECKPOINT_NAME):
+        pre_collected = _collect_root_entries(root, uid=uid)
+        if pre_collected is None:
+            return _skipped_result("scan_failed", failed=1)
+        pre_shallow, pre_non_ephem, pre_scanned = pre_collected
+        pre_aged, _ = _partition_shallow_candidates(
+            pre_shallow, protected_names=protected_names, current_now=current_now,
+            min_age_seconds=effective_min_age, keep_recent_per_prefix=effective_keep_recent,
+        )
+        if not pre_aged and not pre_non_ephem and pre_scanned <= max(1, effective_keep_recent):
+            return ContextDeliveryPruneResult(
+                swept=True, skipped_reason=None, scanned=pre_scanned, deleted=0, failed=0
+            )
 
     with _acquire_sweep_lock(
         root, marker_path, current_now=current_now,
@@ -831,7 +879,7 @@ def _run_prune_sweep(
         if collected is None:
             return _skipped_result("scan_failed", failed=1)
         shallow_by_prefix, non_ephemeral_dirs, scanned = collected
-        targets, invalid_inspected = _select_prune_targets(
+        targets, invalid_inspected, ref_scan_remaining, continuity_state = _select_prune_targets(
             shallow_by_prefix, non_ephemeral_dirs=non_ephemeral_dirs,
             caller_protected_names=protected_names, runtime_root=runtime_root,
             root=root, uid=uid, current_now=current_now,
@@ -847,40 +895,52 @@ def _run_prune_sweep(
 
         deleted = 0
         failed = 0
+        deleted_top_names: set[str] = set()
         for target in targets:
             try:
                 target_stat = os.lstat(target.path)
-                if stat.S_ISLNK(target_stat.st_mode) or not stat.S_ISDIR(
-                    target_stat.st_mode
-                ):
+                if stat.S_ISLNK(target_stat.st_mode) or not stat.S_ISDIR(target_stat.st_mode):
                     continue
                 if uid is not None and target_stat.st_uid != uid:
                     continue
                 shutil.rmtree(target.path)
                 deleted += 1
+                deleted_top_names.add(target.name)
             except FileNotFoundError:
+                deleted_top_names.add(target.name)
                 continue
             except OSError:
                 failed += 1
 
+        surviving_top_dirs = [
+            s.path for group in shallow_by_prefix.values() for s in group if s.name not in deleted_top_names
+        ]
+        aux_scanned, aux_deleted, aux_failed = run_auxiliary_prune_after_top_sweep(
+            non_ephemeral_dirs, root=root, runtime_root=runtime_root, uid=uid,
+            current_now=current_now, min_age_seconds=effective_min_age,
+            keep_recent_per_prefix=effective_keep_recent, deleted_so_far=deleted,
+            effective_max_delete=effective_max_delete,
+            effective_max_inspect_bytes=effective_max_inspect_bytes,
+            ref_scan_bytes_remaining=ref_scan_remaining,
+            caller_protected_names=protected_names,
+            precollected_continuity=continuity_state,
+            surviving_top_dirs=surviving_top_dirs,
+            read_json=_read_regular_json_object,
+        )
+        scanned += aux_scanned
+        deleted += aux_deleted
+        failed += aux_failed
         return ContextDeliveryPruneResult(
             swept=True, skipped_reason=None, scanned=scanned, deleted=deleted, failed=failed
         )
 
 
 def maybe_prune_context_delivery_root(
-    root: Path,
-    *,
-    runtime_root: Path | None = None,
-    min_age_seconds: float | None = None,
-    keep_recent_per_prefix: int | None = None,
-    max_delete_per_sweep: int | None = None,
-    min_sweep_interval_seconds: float | None = None,
-    max_inspect_per_sweep: int | None = None,
-    max_inspect_bytes_per_sweep: int | None = None,
-    max_ref_scan_bytes_per_sweep: int | None = None,
-    now: float | None = None,
-    protected_names: frozenset[str] = frozenset(),
+    root: Path, *, runtime_root: Path | None = None, min_age_seconds: float | None = None,
+    keep_recent_per_prefix: int | None = None, max_delete_per_sweep: int | None = None,
+    min_sweep_interval_seconds: float | None = None, max_inspect_per_sweep: int | None = None,
+    max_inspect_bytes_per_sweep: int | None = None, max_ref_scan_bytes_per_sweep: int | None = None,
+    now: float | None = None, protected_names: frozenset[str] = frozenset(),
 ) -> ContextDeliveryPruneResult:
     """Opportunistically prune expired, settled LoopX capture dirs under ``root``.
 

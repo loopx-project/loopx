@@ -664,7 +664,7 @@ def test_dashboard_launcher_honors_configured_python_runtime(
     assert completed.returncode == 0, completed.stderr
     assert f"Using LoopX Python: {configured_python}" in completed.stdout
     commands = python_log.read_text(encoding="utf-8")
-    assert "-m loopx.cli serve-status" in commands
+    assert "serve-status" not in commands
     assert "-m loopx.cli chat" in commands
 
 
@@ -677,12 +677,9 @@ def test_dashboard_launcher_preserves_early_service_error_context(
     python_wrapper = tmp_path / "python-wrapper"
     python_wrapper.write_text(
         "#!/usr/bin/env bash\n"
-        'if [[ "$1" == "-m" && "$*" == *"serve-status"* ]]; then\n'
-        '  echo "distinct status startup failure" >&2\n'
-        "  exit 42\n"
-        "fi\n"
         'if [[ "$1" == "-m" && "$*" == *" chat "* ]]; then\n'
-        "  while true; do sleep 1; done\n"
+        '  echo "distinct chat startup failure" >&2\n'
+        "  exit 42\n"
         "fi\n"
         f'exec "{sys.executable}" "$@"\n',
         encoding="utf-8",
@@ -707,9 +704,9 @@ def test_dashboard_launcher_preserves_early_service_error_context(
 
     assert completed.returncode == 1
     assert elapsed < 5
-    assert "distinct status startup failure" in completed.stderr
+    assert "distinct chat startup failure" in completed.stderr
     assert (
-        "LoopX status service exited before it became ready (exit status 42)."
+        "LoopX Chat service exited before it became ready (exit status 42)."
         in completed.stderr
     )
     assert "The original service error output is shown above." in completed.stderr
@@ -819,7 +816,7 @@ def test_dashboard_launcher_prefers_explicit_loopx_python(
     assert completed.returncode == 0, completed.stderr
     assert f"Using LoopX Python: {configured_python}" in completed.stdout
     commands = command_log.read_text(encoding="utf-8")
-    assert "configured:-m loopx.cli serve-status" in commands
+    assert "serve-status" not in commands
     assert "configured:-m loopx.cli chat" in commands
     assert "recorded:" not in commands
 
@@ -857,7 +854,7 @@ def test_dashboard_launcher_uses_installer_recorded_python(
     assert completed.returncode == 0, completed.stderr
     assert f"Using LoopX Python: {recorded_python}" in completed.stdout
     commands = command_log.read_text(encoding="utf-8")
-    assert "recorded:-m loopx.cli serve-status" in commands
+    assert "serve-status" not in commands
     assert "recorded:-m loopx.cli chat" in commands
 
 
@@ -897,7 +894,7 @@ def test_dashboard_launcher_ignores_stale_recorded_python(
         completed.stderr
     )
     commands = command_log.read_text(encoding="utf-8")
-    assert "discovered:-m loopx.cli serve-status" in commands
+    assert "serve-status" not in commands
     assert "discovered:-m loopx.cli chat" in commands
 
 

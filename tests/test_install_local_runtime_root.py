@@ -1,4 +1,4 @@
-"""Regression tests for LOOPX_RUNTIME_ROOT forwarding in scripts/install-local.sh."""
+"""Regression tests for local installer staging and runtime-root forwarding."""
 
 from __future__ import annotations
 
@@ -104,6 +104,38 @@ def test_run_loopx_cli_forwards_literal_runtime_root_only_when_non_empty(
         "--all-known",
         "--execute",
     ]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="requires POSIX symlink semantics")
+def test_copy_apps_preserves_raw_top_level_symlink_targets(tmp_path: Path) -> None:
+    script = INSTALL_SCRIPT.read_text(encoding="utf-8")
+    function = script.split("copy_apps() {", 1)[1].split("\n}\n", 1)[0]
+    source = tmp_path / "apps"
+    source.mkdir()
+    (source / "payload").write_text("content", encoding="utf-8")
+    os.symlink("./payload", source / "relative")
+    os.symlink("payload/", source / "dangling")
+    destination = tmp_path / "staged-apps"
+
+    subprocess.run(
+        [
+            "bash",
+            "-c",
+            "set -euo pipefail\ncopy_apps() {" + function + '\n}\ncopy_apps "$1" "$2"',
+            "copy-apps-test",
+            str(source),
+            str(destination),
+        ],
+        env={**os.environ, "LOOPX_PYTHON": sys.executable},
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+
+    assert os.readlink(destination / "relative") == "./payload"
+    assert os.readlink(destination / "dangling") == "payload/"
+    assert not (destination / "dangling").exists()
 
 
 def test_install_local_dual_default_registries_conflict_and_runtime_root_override(

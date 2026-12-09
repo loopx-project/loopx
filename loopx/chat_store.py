@@ -534,7 +534,8 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
                 "manager_executor_allocation", "agent_model_id", "agent_reasoning_effort", "agent_service_tier",
                 "requested_agent_model_id", "requested_agent_reasoning_effort", "goal_id",
                 "agent_id", "executor_endpoint_id", "adapter_kind", "manager_quota_block",
-                "answer_review", "parked_native_working", "native_working_checkpoint", "continue_goal", "continuation_reply_route",
+                "answer_review", "parked_native_working", "native_working_checkpoint", "continue_goal",
+                "continuation_reply_route", "continuation_reply_routes",
             }
             unknown = set(changes) - allowed
             if unknown:
@@ -1756,6 +1757,10 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
             **({"managed_agent_id": payload["managed_agent_id"], "goal_instance_id": payload.get("goal_instance_id"),
                 **({"continue_goal": True} if payload.get("continue_goal") is True else {})}
                if payload.get("managed_agent_id") is not None else {}),
+            **({"continuation_reply_route": payload["continuation_reply_route"]}
+               if isinstance(payload.get("continuation_reply_route"), str) and payload["continuation_reply_route"] else {}),
+            **({"continuation_reply_routes": [r for r in payload["continuation_reply_routes"] if isinstance(r, str) and r]}
+               if isinstance(payload.get("continuation_reply_routes"), list) else {}),
             "transcript_revision": (
                 hashlib.sha256(str(revision).encode("ascii")).hexdigest()
                 if revision is not None else None

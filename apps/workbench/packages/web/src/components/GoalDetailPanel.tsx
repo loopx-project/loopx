@@ -3,7 +3,7 @@ import { createPortal } from 'react-dom';
 import type { Thread } from '../api';
 import { t } from '../i18n';
 import type { GoalSection } from '../loopx/goal-navigation';
-import { goalStatusInfo, goalTodoProgress } from '../loopx/goal-summary';
+import { goalStatusInfo, goalTodoProgress, isPlaceholderGoalText } from '../loopx/goal-summary';
 import type { LoopxAttention, LoopxGoal } from '../loopx/status';
 import { DockPanel } from './DockPanel';
 import { GoalDetails } from './GoalDetails';
@@ -162,44 +162,51 @@ export function GoalDetailPanel({
         </h1>
       </header>
       <div className="goal-sidebar-body">
-        {!missing && (goal?.objective || progress) && (
-          <div className="goal-sidebar-summary">
-            {goal?.objective && <p className="goal-sidebar-objective">{goal.objective}</p>}
-            {progress && (
-              <div
-                className="loopx-card-progress goal-sidebar-progress"
-                aria-label={t('loopx.overview.todoProgress', progress.done, progress.total)}
-              >
-                <span className="loopx-card-progress-label">{t('loopx.panel.todos')}</span>
-                <span className="loopx-card-progress-track" aria-hidden="true">
-                  <span
-                    className={`loopx-card-progress-fill${progress.percent >= 100 && progress.total > 0 ? ' is-complete' : ''}`}
-                    style={{ width: `${progress.percent}%` }}
-                  />
-                </span>
-                <span className="loopx-card-progress-count">{progress.done}/{progress.total}</span>
-              </div>
-            )}
-          </div>
-        )}
-        <GoalDetails
-          key={goalId}
-          token={token}
-          goalId={goalId}
-          goal={goal}
-          threads={threads}
-          refreshKey={refreshKey + localRevision}
-          onBrowseFiles={onBrowseFiles}
-          onOpenConversation={onOpenConversation}
-          section={section}
-          reportId={reportId}
-          onChanged={handleChanged}
-          compactOverview={{
-            hideStatus: Boolean(statusBadge),
-            hideObjective: Boolean(!missing && goal?.objective),
-            hideTodoProgress: Boolean(!missing && progress),
-          }}
-        />
+        {(() => {
+          const objective = goal?.objective && !isPlaceholderGoalText(goal.objective) ? goal.objective : null;
+          return (
+            <>
+              {!missing && (objective || progress) && (
+                <div className="goal-sidebar-summary">
+                  {objective && <p className="goal-sidebar-objective">{objective}</p>}
+                  {progress && (
+                    <div
+                      className="loopx-card-progress goal-sidebar-progress"
+                      aria-label={t('loopx.overview.todoProgress', progress.done, progress.total)}
+                    >
+                      <span className="loopx-card-progress-label">{t('loopx.panel.todos')}</span>
+                      <span className="loopx-card-progress-track" aria-hidden="true">
+                        <span
+                          className={`loopx-card-progress-fill${progress.percent >= 100 && progress.total > 0 ? ' is-complete' : ''}`}
+                          style={{ width: `${progress.percent}%` }}
+                        />
+                      </span>
+                      <span className="loopx-card-progress-count">{progress.done}/{progress.total}</span>
+                    </div>
+                  )}
+                </div>
+              )}
+              <GoalDetails
+                key={goalId}
+                token={token}
+                goalId={goalId}
+                goal={goal}
+                threads={threads}
+                refreshKey={refreshKey + localRevision}
+                onBrowseFiles={onBrowseFiles}
+                onOpenConversation={onOpenConversation}
+                section={section}
+                reportId={reportId}
+                onChanged={handleChanged}
+                compactOverview={{
+                  hideStatus: Boolean(statusBadge),
+                  hideObjective: Boolean(!missing && objective),
+                  hideTodoProgress: Boolean(!missing && progress),
+                }}
+              />
+            </>
+          );
+        })()}
       </div>
     </div>
   );

@@ -122,6 +122,12 @@ delivery, mark a completed Draft ready, read back its state and unchanged head,
 and refresh the review packet. Reviewers must obey packet authority and never
 mark another author's Draft ready without authorization. Keep exact-head review,
 required validation, first-screen evidence, and merge authorization separate.
+When receiving `REQUEST_CHANGES` (especially `[P2]`), evaluate trigger realism,
+repository architecture consistency, and repair cost vs. risk before patching; if
+the requested fix violates an established single-track repo convention or adds
+net-negative compatibility debt for a narrow synthetic or transient window,
+choose `won't fix` with cited source evidence and residual-risk disclosure on the
+PR instead of writing placating code ([review disputes](docs/development/README.md#review-disputes-and-wont-fix-decisions)).
 
 ### Merge Authority And Validation
 
@@ -132,13 +138,15 @@ Propose and review the exact head, pass required validation, and run
 (`--goal-id GOAL` if Goal-managed) for that unchanged head. Normal merge
 requires `ready=true` and `admin_bypass_required=false`. Author-owned PRs
 publish a `COMMENTED` review carrying the approval conclusion and an English
-verdict. Low-risk self-merge requires all self-merge conditions plus
+verdict. A maintainer-delegated normal merge for low-risk work follows the
+eligibility rules below and requires
 `uv run --extra test loopx canary premerge --from-git-diff --git-diff-base "$PR_BASE_REF"`
 (or equivalent risk-based validation). Admin bypass requires explicit maintainer
 authority and never overrides missing exact-head review, required validation,
 unresolved findings or threads, a changed head, merge conflicts, or absent merge
-authority. After merging, sync local `main` and preserve unrelated untracked
-artifacts.
+authority. A direct maintainer request to self-merge a named PR (`自合并`)
+selects the admin-bypass route in the merge workflow. After merging, sync local
+`main` and preserve unrelated untracked artifacts.
 
 ### Bounded Future-Facing Refactoring
 

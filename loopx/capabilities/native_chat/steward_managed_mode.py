@@ -7,7 +7,7 @@ existing worker and sandbox; private steward preparation remains distinct.
 """
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 import hashlib
 from pathlib import Path
 import re
@@ -443,6 +443,22 @@ def registered_managed_session_identity(*, registry_path: Path, goal_id: str, ag
         **({"session": session} if session is not None else {})})
 
 
+MANAGED_SESSION_EXECUTOR_HOSTS: dict[str, str] = {
+    "codex": "codex-app-server",
+    "agy-cli": "oar",
+}
+
+
+def managed_session_host_for_session(session: Mapping[str, Any]) -> str:
+    """Resolve the managed Turn host for a local managed Agent session."""
+    agent_id = str(session.get("agent_id") or "")
+    executor_id = str(session.get("executor_endpoint_id") or "")
+    adapter_kind = str(session.get("adapter_kind") or "")
+    if agent_id == "agy-cli" and executor_id == "agy-cli" and adapter_kind == "oar_runtime":
+        return "oar"
+    return "codex-app-server"
+
+
 def prepare_managed_session_route(controller: Any, *, goal_id: str | None, executor: str, workspace: Path,
         channel_id: str, goal_instance_id: str | None, managed_agent_id: str | None,
         project_context: Any, steward_context: Any) -> dict[str, Any]:
@@ -452,8 +468,8 @@ def prepare_managed_session_route(controller: Any, *, goal_id: str | None, execu
     if managed_agent_id is None:
         return route
     if (controller.closed.is_set() or project_context is not None or steward_context is not None
-            or is_manager_channel(channel_id) or executor != "codex" or goal_id is None):
-        raise ValueError("registered managed Agents require the local Goal's managed Codex host")
+            or is_manager_channel(channel_id) or executor not in MANAGED_SESSION_EXECUTOR_HOSTS or goal_id is None):
+        raise ValueError("registered managed Agents require a supported local Goal managed host (codex or agy-cli)")
     identity = managed_session_identity(controller, goal_id=goal_id, agent_id=managed_agent_id, workspace=workspace)
     if channel_id not in (f"goal.{goal_id}", identity["channel_id"]):
         raise ValueError("the managed Agent channel cannot be substituted")
@@ -487,6 +503,7 @@ class ManagedSessionTurn:
         self.validation_basis: dict[str, Any] | None = None
         self.task_validator = None
         self.validation_unavailable = False
+        self.allow_undeclared_progress = False
 
     def _request(self, session_id: str, agent_id: str, operation_id: str,
                  todo_id: str | None = None) -> dict[str, Any]:
@@ -501,7 +518,7 @@ class ManagedSessionTurn:
         actor = {"schema_version": "loopx_managed_session_actor_v0", "goal_id": session["goal_id"],
             "goal_instance_id": session.get("goal_instance_id"), "session_id": session_id,
             "agent_id": agent_id, "workspace_path": goal["workspace_path"]}
-        return {"operation": "native_turn", "host": "codex-app-server", "actor": actor,
+        return {"operation": "native_turn", "host": managed_session_host_for_session(session), "actor": actor,
             "turn_instance_id": "managed-session." + operation_id, "todo_id": todo_id,
             "work_kind": "native_turn", "validation_command": None}
 
@@ -560,25 +577,69 @@ class ManagedSessionTurn:
             **StewardTurnHost(self.controller).monitor_restart_basis(request),
             "queued_turn_count": len(self.store.queued_turns(actor["session_id"]))})
 
-    def configure_continuation(self, session_id: str, *, agent_id: str, continue_goal: bool,
-                               reply_route: str | None = None) -> dict[str, Any]:
-        if reply_route is not None and (not isinstance(reply_route, str)
-                or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}", reply_route) or not continue_goal):
-            raise ValueError("reply_route requires an enabled continuation and an exact configured route key")
+    def configure_continuation(
+        self,
+        session_id: str,
+        *,
+        agent_id: str,
+        continue_goal: bool,
+        reply_route: str | None = None,
+        reply_routes: Sequence[str] | None = None,
+    ) -> dict[str, Any]:
+        from ...extensions.lark.conversation_interaction import (
+            authorized_continuation_reply_routes,
+        )
+
         if type(continue_goal) is not bool:
             raise ValueError("continue_goal must be a boolean")
+        route_pattern = r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}"
+        normalized_routes: list[str] = []
+        seen: set[str] = set()
+        if reply_route is not None:
+            if not isinstance(reply_route, str) or not re.fullmatch(route_pattern, reply_route) or not continue_goal:
+                raise ValueError("reply_route requires an enabled continuation and an exact configured route key")
+            seen.add(reply_route)
+            normalized_routes.append(reply_route)
+        if reply_routes is not None:
+            if not isinstance(reply_routes, (list, tuple)):
+                raise ValueError("reply_routes must be a list of configured route keys")
+            for item in reply_routes:
+                if not isinstance(item, str) or not re.fullmatch(route_pattern, item) or not continue_goal:
+                    raise ValueError("reply_routes requires an enabled continuation and exact configured route keys")
+                if item not in seen:
+                    seen.add(item)
+                    normalized_routes.append(item)
+        primary_route = normalized_routes[0] if continue_goal and normalized_routes else None
+        stored_routes = list(normalized_routes) if continue_goal and normalized_routes else None
         with self.controller._session_adapter_lock(session_id):
             row = self.store.load_session(session_id)
             if not row or not agent_id or row.get("managed_agent_id") != agent_id:
                 raise ValueError("the original managed Agent Session is required")
-            if continue_goal and (row.get("continue_goal") is not True or row.get("continuation_reply_route") != reply_route):
+            existing_routes = authorized_continuation_reply_routes(row)
+            if continue_goal and (row.get("continue_goal") is not True or existing_routes != tuple(normalized_routes)):
                 self.admit(self._request(session_id, agent_id, "continuation"))
-            self.store.update_session(session_id, continue_goal=continue_goal, continuation_reply_route=reply_route)
-        return {"ok": True, "session_id": session_id, "managed_agent_id": agent_id, "continue_goal": continue_goal, "reply_route": reply_route}
+            self.store.update_session(
+                session_id,
+                continue_goal=continue_goal,
+                continuation_reply_route=primary_route,
+                continuation_reply_routes=stored_routes,
+            )
+        return {
+            "ok": True,
+            "session_id": session_id,
+            "managed_agent_id": agent_id,
+            "continue_goal": continue_goal,
+            "reply_route": primary_route,
+            "reply_routes": list(normalized_routes) if continue_goal else [],
+        }
 
     def inspect(self, session_id: str, *, agent_id: str | None = None,
                 operation_id: str | None = None, include_calendar_task_sources: bool = False,
                 include_original_task: bool = False) -> dict[str, Any]:
+        from ...extensions.lark.conversation_interaction import (
+            authorized_continuation_reply_routes,
+        )
+
         session = self.store.load_session(session_id)
         if not session:
             raise KeyError("chat session was not found")
@@ -587,7 +648,12 @@ class ManagedSessionTurn:
         result: dict[str, Any] = {"ok": True, "session_id": session_id, "registered_agents": agents,
             "managed_agent_id": session.get("managed_agent_id"), "available": False, "turn": None}
         if session.get("continue_goal") is True and agent_id == session.get("managed_agent_id"):
-            result.update(continue_goal=True, reply_route=session.get("continuation_reply_route"))
+            routes = list(authorized_continuation_reply_routes(session))
+            result.update(
+                continue_goal=True,
+                reply_route=routes[0] if routes else None,
+                reply_routes=routes,
+            )
         if operation_id is not None:
             if not re.fullmatch(r"[A-Za-z0-9._:-]{1,100}", operation_id):
                 raise ValueError("invalid operation identity")
@@ -806,7 +872,12 @@ class ManagedSessionTurn:
                 adapter = self.controller._ensure_adapter_locked(session,
                     work_dir=Path(admitted["workspace_path"]), objective="Advance this Goal's authorized work.",
                     accepted_turn_id=turn["turn_id"])
-                if Path(adapter.session.work_dir).resolve() != Path(admitted["workspace_path"]).resolve():
+                adapter_work_dir = (
+                    adapter.session.work_dir
+                    if hasattr(adapter, "session") and hasattr(adapter.session, "work_dir")
+                    else adapter.work_dir
+                )
+                if Path(adapter_work_dir).resolve() != Path(admitted["workspace_path"]).resolve():
                     raise ValueError("the original managed conversation workspace changed")
             self.controller._start_accepted_turn_worker(session_id=session_id, turn_id=turn["turn_id"],
                 message=turn["message"], attachments=[], adapter=adapter, loopx_execution=True)
@@ -873,7 +944,7 @@ class ManagedSessionTurn:
             goal_ref=capture_first_party_host_goal_ref(registry_path=registry_path,
                 goal_id=actor["goal_id"]),
             scheduler_execution_context=scheduler_execution_context_for_turn(
-                host="codex-app-server", execution_mode="isolated-headless"))
+                host=str(request.get("host") or "codex-app-server"), execution_mode="isolated-headless"))
         interaction = decision.get("interaction_contract")
         raw_agent = interaction.get("agent_channel") if isinstance(interaction, dict) else None
         agent = raw_agent if isinstance(raw_agent, dict) else {}
@@ -982,8 +1053,31 @@ class ManagedSessionTurn:
             selected = (turn_host_lineage(plan) if "work_contract" in plan or plan.get("schema_version") == COMPLETE_TURN_PLAN_SCHEMA_VERSION
                         else selected_turn_todo(plan.get("turn_envelope") or {}))
             basis = self.validation_basis
-            if not basis or not self.task_validator or basis["plan"]["todo_id"] != selected["todo_id"]:
+            if not basis or basis["plan"]["todo_id"] != selected["todo_id"]:
                 raise ValueError("the original task validation source was not captured before model work")
+            if not self.task_validator:
+                if not (self.observing_undeclared_task and self.allow_undeclared_progress):
+                    raise ValueError("the original task validation source was not captured before model work")
+                self.admit(request, turn=self.store.load_turn(actor["session_id"], turn_id))
+                self.recheck_observation(request)
+                result_kind = str(result.get("result_kind") or "")
+                if result_kind == "validated_completion":
+                    return {
+                        "status": "failed",
+                        "validator_kind": "undeclared_progress_boundary",
+                        "summary": "undeclared task cannot settle validated_completion without independent completion validation",
+                    }
+                if result_kind in {"validated_progress", "replan_required", "repair_required"}:
+                    return {
+                        "status": "passed",
+                        "validator_kind": "undeclared_progress_boundary",
+                        "summary": "write-authorized undeclared task settled non-completion progress within approved Goal write scope",
+                    }
+                return {
+                    "status": "failed",
+                    "validator_kind": "undeclared_progress_boundary",
+                    "summary": f"unsupported result_kind for undeclared task settlement: {result_kind}",
+                }
 
             def current():
                 self.admit(request, turn=self.store.load_turn(actor["session_id"], turn_id))

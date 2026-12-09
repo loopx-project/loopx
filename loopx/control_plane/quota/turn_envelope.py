@@ -8,7 +8,6 @@ from copy import deepcopy
 import json
 import math
 import os
-from pathlib import Path
 import shlex
 from typing import Any, cast
 import zlib
@@ -257,7 +256,8 @@ def turn_host_source_check_wire(request: Mapping[str, Any], *, operation: str) -
     return wire
 
 
-def _original_host_context_reader(request: Mapping[str, Any]) -> str | None:
+def original_host_context_reader(request: Mapping[str, Any]) -> str | None:
+    """Return a reader only while the admitted capture remains private and exact."""
     if os.name == "nt":
         return None
     capture = _wire_mapping(_wire_mapping(request.get("detail_ref")).get("captured_decision"))
@@ -268,16 +268,20 @@ def _original_host_context_reader(request: Mapping[str, Any]) -> str | None:
             and capture.get("turn_key") == request.get("turn_key")):
         return None
     from ...command_invocation import current_loopx_cli_argv
-    from ..turn_driver.decision_capture import context_capture_read_command
+    from ..turn_driver.decision_capture import context_capture_read_command, read_context_capture_file
     from ..turn_driver.native_context_profile import (
         NATIVE_CONTEXT_FIRST_READ_FALLBACK_BYTES, private_capture_supported,
     )
 
     if not private_capture_supported():
         return None
+    try:
+        original_path, _, _ = read_context_capture_file(path, digest, private=True)
+    except (OSError, ValueError, RecursionError):
+        return None
     page_limit = NATIVE_CONTEXT_FIRST_READ_FALLBACK_BYTES
     return context_capture_read_command(
-        Path(path), digest, reader_argv=current_loopx_cli_argv(),
+        original_path, digest, reader_argv=current_loopx_cli_argv(),
         page_bytes=page_limit, max_page_output_bytes=page_limit,
     )
 
@@ -296,10 +300,14 @@ def complete_turn_host_source(
             raise ValueError("A Codex write directory requires the complete admitted work source.")
         return None
     wire = turn_host_source_check_wire(request, operation=operation)
-    reader = (_original_host_context_reader(request)
+    reader = (original_host_context_reader(request)
               if include_model_context and "complete_host_request" in wire else None)
+    if reader is not None:
+        from ...command_invocation import current_loopx_cli_argv
+
+        wire["original_context_readable"] = True
+        wire["model_context_reader_argv"] = current_loopx_cli_argv()
     checked = _turn_envelope_result(operation, **wire,
-                                 **({"original_context_readable": True} if reader is not None else {}),
                                  **({"required_write_scope": required_write_scope} if required_write_scope is not None else {}),
                                  **({"recorded_capability_result": True} if recorded_capability_result else {}),
                                  **({"include_model_context": True} if include_model_context else {}),
@@ -327,9 +335,17 @@ def projected_host_model_input(request: Mapping[str, Any], checked: Mapping[str,
         raise RuntimeError("checked Host model-context projection is missing")
     original = captured_turn_host_input(request)
     detail = _wire_mapping(original.get("detail_ref"))
-    reader = checked.get("original_context_reader") or _original_host_context_reader(original)
+    reader = checked.get("original_context_reader")
     if reader is not None:
-        original["detail_ref"] = {**detail, "context_read": reader}
+        updated_detail: dict[str, Any] = {**detail, "context_read": reader}
+        offloaded_pointers = checked.get("model_context_offloaded_pointers")
+        section_digests = checked.get("model_context_section_digests")
+        if isinstance(offloaded_pointers, list) and offloaded_pointers:
+            updated_detail["context_read_command"] = f"{reader} --select <pointer>"
+            updated_detail["offloaded_pointers"] = list(offloaded_pointers)
+            if isinstance(section_digests, Mapping):
+                updated_detail["section_digests"] = dict(section_digests)
+        original["detail_ref"] = updated_detail
     elif os.name == "nt":
         capture = _wire_mapping(detail.get("captured_decision"))
         path = capture.get("path")

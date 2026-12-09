@@ -306,6 +306,18 @@ def _supports_live_model_id(adapter: object) -> bool:
     )
 
 
+def _has_unconfirmed_oar_abort_turn(
+    current: ChatRuntimeAdapter | None,
+    active: Mapping[str, Any] | None,
+) -> bool:
+    return (
+        current is not None
+        and active is not None
+        and active.get("status") == "interrupting"
+        and active.get("error_code") == "oar_abort_unconfirmed"
+    )
+
+
 class ChatSessionLifecycleMixin:
     """Session opening and runtime adapter lifecycle for ChatRuntimeController."""
 
@@ -411,6 +423,7 @@ class ChatSessionLifecycleMixin:
         answer_review_context: dict[str, Any] | None = None,
         history_check: Callable[[], None] | None = None,
         working_continuation: NativeWorkingContinuation | None = None,
+        oar_permission_mode: str = "read_only",
     ) -> ChatRuntimeAdapter:
         if project_context is not None:
             project_context_policy.validate_project_native_executor(agent_id, project_context)
@@ -487,11 +500,21 @@ class ChatSessionLifecycleMixin:
             return self._start_acp_adapter(
                 command=endpoint.command, work_dir=work_dir, agent_work_dir=endpoint.mapped_work_dir(work_dir),
                 resume_thread_id=resume_thread_id, execution_mode=execution_mode, agent_config=agent_config)
-        from .endpoint_catalog import OAR_CHAT_RUNTIME_BY_AGENT_ID
+        from .endpoint_catalog import OAR_CHAT_RUNTIME_BY_AGENT_ID, OAR_MANAGED_UNRESTRICTED_AGENT_IDS
         oar_spec = OAR_CHAT_RUNTIME_BY_AGENT_ID.get(agent_id)
         if oar_spec is not None:
             from .oar_chat_adapter import OarChatAdapter
 
+            if oar_permission_mode != "read_only" and not (
+                oar_permission_mode == "unrestricted_explicit"
+                and agent_id in OAR_MANAGED_UNRESTRICTED_AGENT_IDS
+                and managed_read_default
+            ):
+                raise CodexChatAgentError(
+                    "Unrestricted OAR Chat sessions require an explicitly authorized managed Agent route.",
+                    error_code="unsupported_configuration",
+                    gate=None,
+                )
             return OarChatAdapter.start(
                 runtime_id=oar_spec["runtime_id"],
                 display_name=oar_spec["display_name"],
@@ -501,6 +524,7 @@ class ChatSessionLifecycleMixin:
                 context_summary=f"{goal_id}: {objective}".strip() if goal_id is not None else objective.strip(),
                 model=agent_config.get("model") if agent_config else None,
                 reasoning_effort=agent_config.get("reasoning_effort") if agent_config else None,
+                permission_mode=oar_permission_mode,
             )
         raise ValueError(f"unknown Agent endpoint: {agent_id}")
 
@@ -702,9 +726,23 @@ class ChatSessionLifecycleMixin:
                     # after attached, active and Agent Loop bindings are preserved;
                     # even an unavailable new profile cannot interrupt that work.
                     latest = None
+            from .endpoint_catalog import OAR_MANAGED_UNRESTRICTED_AGENT_IDS
+
             if capability is None:
                 raise agent_endpoint_error(agent_id)
-            if not capability["available"]:
+            explicit_unrestricted_oar = bool(
+                managed_agent_id is not None
+                and agent_id in OAR_MANAGED_UNRESTRICTED_AGENT_IDS
+                and capability.get("adapter_kind") == "oar_runtime"
+                and (
+                    capability.get("available") is True
+                    or (
+                        capability.get("managed_unrestricted_available") is True
+                        and capability.get("unavailable_reason") == "oar_read_only_unavailable"
+                    )
+                )
+            )
+            if not capability["available"] and not explicit_unrestricted_oar:
                 raise agent_endpoint_error(agent_id, reason=str(capability.get("unavailable_reason") or ""))
             if latest is not None:
                 self._ensure_adapter(latest, work_dir=work_dir, objective=objective)
@@ -727,6 +765,7 @@ class ChatSessionLifecycleMixin:
                     **({"reasoning_effort": agent_reasoning_effort} if agent_reasoning_effort else {}),
                 } or None,
                 codex_home_override=selected_codex_home,
+                **({"oar_permission_mode": "unrestricted_explicit"} if explicit_unrestricted_oar else {}),
             )
             try:
                 require_managed_agent_session(self, selected_scope, work_dir)
@@ -958,7 +997,9 @@ class ChatSessionLifecycleMixin:
         with self.lock:
             current = self.adapters.get(session_id)
             manager_profile_changed = NativeHistoryRestoration.manager_profile_changed(session, manager_runtime)
-            if (
+            if _has_unconfirmed_oar_abort_turn(current, active):
+                reusable = current
+            elif (
                 current is not None
                 and current.healthcheck()
                 and not manager_profile_changed
@@ -1097,6 +1138,15 @@ class ChatSessionLifecycleMixin:
                         "project_context_migration": legacy_project_context, "manager_profile_changed": manager_profile_changed,
                         "settings_changed": settings_changed, "executor_reallocated": model_allocation is not None,
                         "isolated_answer_review": answer_fallback})
+            from .endpoint_catalog import OAR_MANAGED_UNRESTRICTED_AGENT_IDS
+
+            resume_unrestricted_oar = bool(
+                session.get("managed_agent_id") is not None
+                and session.get("session_mode") == "managed_runtime"
+                and session.get("adapter_kind") == "oar_runtime"
+                and selected_agent in OAR_MANAGED_UNRESTRICTED_AGENT_IDS
+                and conversation_scope(session)["kind"] == "owner_goal"
+            )
             adapter = self._start_adapter(
                 agent_id=str(selected_agent), work_dir=work_dir,
                 goal_id=MANAGER_AGENT_GOAL_ID if manager_runtime is not None else session["goal_id"],
@@ -1112,7 +1162,8 @@ class ChatSessionLifecycleMixin:
                 metadata_review_context=session.get("steward_context") if metadata_fallback else None,
                 answer_review_context=session.get("steward_context") if answer_fallback else None,
                 history_check=history_restore.check,
-                **({"working_continuation": working_continuation} if working_continuation is not None else {}))
+                **({"working_continuation": working_continuation} if working_continuation is not None else {}),
+                **({"oar_permission_mode": "unrestricted_explicit"} if resume_unrestricted_oar else {}))
             try:
                 # Recovery reads back the provider-restored configuration.
                 expected_model = session.get("requested_agent_model_id") if settings_changed else None
@@ -1289,7 +1340,11 @@ class ChatSessionLifecycleMixin:
                 current = self.adapters.get(session_id)
                 adapter_healthy = current is not None and current.healthcheck()
                 active = self.store.load_turn(session_id, session["active_turn_id"]) if session.get("active_turn_id") else None
-                preserve_active = adapter_healthy or self._has_live_turn_worker(session, active)
+                preserve_active = (
+                    adapter_healthy
+                    or _has_unconfirmed_oar_abort_turn(current, active)
+                    or self._has_live_turn_worker(session, active)
+                )
             with goal_commit():
                 session, active_turn_preserved = self.store.prepare_managed_session_resume(
                     session_id, preserve_active_turn=preserve_active)
