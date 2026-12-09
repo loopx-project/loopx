@@ -748,11 +748,11 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
                     from ...chat_manager import MANAGER_AGENT_GOAL_ID, manager_session_model_allocation
                     from ..steward_executor import allocation as alloc
                     from .antigravity_adapter import (
-                        _discovered_model_configs,
                         discover_antigravity_language_server,
                         probe_cascade_idle,
                         resolve_antigravity_model_placeholder,
                     )
+                    from .antigravity_discovery import read_discovered_model_configs
                     from .model_settings import native_adapter_configuration
 
                     discovered = discover_antigravity_language_server(
@@ -792,7 +792,7 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
                     resolve_antigravity_model_placeholder(
                         model_config.get("model"),
                         model_config.get("reasoning_effort"),
-                        dynamic_configs=_discovered_model_configs(discovered),
+                        dynamic_configs=read_discovered_model_configs(discovered),
                     )
                     cascade_id = str(session.get("upstream_thread_id") or "").strip()
                     if session.get("agent_id") == "antigravity" and cascade_id and not probe_cascade_idle(
