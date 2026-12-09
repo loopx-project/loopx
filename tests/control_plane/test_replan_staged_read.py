@@ -759,6 +759,104 @@ def test_bound_periodic_review_defers_only_independent_outcome_detail(tmp_path):
     assert len(conflicts) == 2
     assert all("requirement_states" in r for r in ambiguous["acceptance_index"]["outcomes"])
 
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_agent_gap_replan_reads_only_related_acceptance_detail(tmp_path, monkeypatch, provider):
+    from test_replan_successor_guard_reentry import _fixture, GOAL as goal, AGENT as agent
+    from loopx.control_plane.quota.turn_envelope import compose_turn_decision
+
+    peer = "different-agent"
+    independent = ["independent", *(f"peer-export-{i}" for i in range(1, 10))]
+    work = {"local": agent, "linked": peer, **dict.fromkeys(independent, peer)}
+    todos = [
+        {
+            "todo_id": f"todo_{key}", "schema_version": "todo_item_v0", "role": "agent",
+            "status": "blocked", "done": False, "archive_state": "active", "claimed_by": owner,
+            "task_class": "advancement_task", "text": f"Validate the {key} export.",
+            "source_section": "Agent Todo", "index": index,
+            **({"successor_todo_ids": ["todo_linked"]} if key == "local" else {}),
+        }
+        for index, (key, owner) in enumerate(work.items(), start=1)
+    ]
+    call, _, _ = _fixture(tmp_path, monkeypatch, provider, later_vision=True,
+                          future_monitor=False, initial_todos=todos)
+    for key, owner in work.items():
+        basis = call("goal-acceptance", "inspect", "--goal-id", goal)
+        document = tmp_path / f"{key}.json"
+        document.write_text(json.dumps({
+            "outcome_id": key, "owner_agent_id": owner, "todo_ids": [f"todo_{key}"],
+            "objective": f"Retain the {key} export.",
+            "requirements": [{"id": f"{key}-verified-recovery-condition-{i}",
+                              "description": f"Keep {key} requirement {i}."}
+                             for i in range(20)],
+            "source": {"ref": f"request:{key}", "summary": "Synthetic approval request."},
+        }))
+        call("goal-acceptance", "refine", "--goal-id", goal, "--agent-id", owner, "--execute",
+             "--document", str(document), "--operation-id", f"declare-{key}",
+             "--expected-provider-revision", basis["provider_revision"])
+
+    capture = tmp_path / "capture"
+    pinned_cli = str(Path(sys.executable).with_name("loopx"))
+    try:
+        call("--cli-bin", pinned_cli, "quota", "should-run", "--goal-id", goal, "--agent-id", agent,
+             "--codex-app", "--turn-instance-id", "agent-gap-review", "--context-delivery", "on",
+             "--decision-output-dir", str(capture))
+        decision = capture / "decision.json"
+        original_bytes = decision.read_bytes()
+        source = json.loads(original_bytes)
+        assert source["effective_action"] == "autonomous_replan_required"
+        assert not source.get("selected_todo")
+        assert any(t["kind"] == "goal_outcome_uncovered"
+                   for t in source["autonomous_replan_obligation"]["triggers"])
+        reads = _turn_envelope_result("replan_cli_view", payload=source)["replan_action_packet"]
+        def read(command):
+            return json.loads(subprocess.check_output(shlex.split(command), text=True))
+
+        review = read(reads["review"])
+        rows = {row["id"]: row for row in review["acceptance_index"]["outcomes"]}
+        assert set(rows) == set(work)
+        assert "requirement_states" in rows["local"] and "requirement_states" in rows["linked"]
+        for key in independent:
+            assert "work" not in rows[key]
+            assert rows[key]["requirement_state_counts"] == [{
+                "count": 20, "status": "unverified", "planning_satisfied": False,
+            }]
+        original = call("goal-acceptance", "inspect", "--goal-id", goal)
+        outcome = next(o for o in original["goal_acceptance_contract"]["outcome_requirements"]["outcomes"]
+                       if o["id"] == "independent")
+        detail = review["acceptance_index"]["read_action_template"].replace(
+            "{outcome_ref}", rows["independent"]["outcome_ref"])
+        assert read(detail)["outcome"] == outcome
+        wrong = subprocess.run(shlex.split(detail.replace(rows["independent"]["outcome_ref"], "sha256:" + "0" * 64)),
+                               capture_output=True, text=True, check=False)
+        assert wrong.returncode != 0
+        assert "exact captured outcome reference" in wrong.stdout
+        assert read(reads["review"]) == review
+        assert decision.read_bytes() == original_bytes
+
+        for mismatch in ("missing_navigation", "stale_provider", "unknown_relations", "mixed_scope", "wrong_turn"):
+            changed = {key: copy.deepcopy(value) for key, value in source.items()
+                       if key not in ("schema_version", "contract_binding")}
+            sources = changed["interaction_contract"]["agent_channel"]["work_context"]["sources"]
+            metadata = next(row["content"] for row in sources if row.get("source") == "goal_acceptance")
+            if mismatch == "missing_navigation":
+                metadata.pop("outcome_context")
+            elif mismatch == "stale_provider":
+                metadata["outcome_context"]["provider_revision"] = "stale"
+            elif mismatch == "unknown_relations":
+                metadata["outcome_context"]["coverage_complete"] = False
+            elif mismatch == "mixed_scope":
+                changed["autonomous_replan_obligation"]["triggers"].append({"kind": "periodic_review_due"})
+            else:
+                changed["heartbeat_receipt"]["turn_instance_id"] = "different-turn"
+            _, broad, _ = _views(compose_turn_decision(changed))
+            full_rows = {row["id"]: row for row in broad["acceptance_index"]["outcomes"]}
+            assert full_rows["independent"]["outcome_ref"] == rows["independent"]["outcome_ref"]
+            assert all("requirement_states" in row for row in full_rows.values()), mismatch
+    finally:
+        restart_effect_runtime(wait_for_exit=True)
+
+
 def test_populated_history_and_cumulative_acceptance_have_separate_budgets(tmp_path):
     from replan_packet_fixture import populated_replan_source
 
