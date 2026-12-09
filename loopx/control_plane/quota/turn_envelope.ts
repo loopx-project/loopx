@@ -1686,9 +1686,10 @@ export function buildTurnEnvelope(value: unknown): JsonObject {
 function bindTurnDecisionCapture(request: JsonObject): JsonObject {
   const payload = requireJsonObject(request.payload, "captured decision");
   assertSupportedQuotaPacket(payload);
+  let completeDecision: JsonObject | undefined;
   if (payload.schema_version === COMPLETE_TURN_DECISION_VERSION) {
     try {
-      requireCompleteTurnDecision(payload, request.source_number_tokens);
+      completeDecision = requireCompleteTurnDecision(payload, request.source_number_tokens);
     } catch (error) {
       if (!(error instanceof EffectRuntimeRequestError)) throw error;
       throw new EffectRuntimeRequestError(
@@ -1698,10 +1699,17 @@ function bindTurnDecisionCapture(request: JsonObject): JsonObject {
   const sourceHash = decisionSourceHash(payload);
   const completeHeader = Object.hasOwn(request, "complete_host_request")
     ? requireJsonObject(request.complete_host_request, "complete capture header") : null;
-  const checked = completeHeader ? completeHostSource(request) : null;
-  const envelope = checked ? {goal_id: checked.decision.goal_id ?? null, ...checked.projection}
-    : requireJsonObject(request.envelope, "captured decision envelope");
-  if (!checked) assertSupportedQuotaPacket(envelope);
+  let envelope: JsonObject;
+  if (completeHeader) {
+    // The header binds to the source already checked above. Validate the
+    // source here only when the supplied header claims a complete source.
+    const decision = completeDecision ?? requireCompleteTurnDecision(payload, request.source_number_tokens);
+    requireCompleteHostHeader(request, decision);
+    envelope = {goal_id: decision.goal_id ?? null, ...turnActionProjection(decision)};
+  } else {
+    envelope = requireJsonObject(request.envelope, "captured decision envelope");
+    assertSupportedQuotaPacket(envelope);
+  }
   const path = scalarString(request.captured_decision_path, "capture path");
   const turnId = scalarString(request.turn_instance_id, "capture Turn identity");
   const turnKey = scalarString(request.turn_key, "capture Turn key");
