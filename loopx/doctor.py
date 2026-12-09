@@ -703,6 +703,123 @@ def _promotion_artifact_exists(
     return relocated_run_artifact_path(runs_dir, segment, stored, extension) is not None
 
 
+_JSON_ESCAPABLE_CHARS = frozenset('"\\/\b\f\n\r\t')
+_GLOB_METACHARS = frozenset("*?[")
+
+
+def _legacy_promotion_readiness_indexes(
+    goals_dir: Path,
+    goal_id: str | None,
+) -> list[tuple[Path, str | None, str]]:
+    if goal_id:
+        if any(ch in _GLOB_METACHARS for ch in goal_id) or Path(goal_id).is_absolute():
+            return [
+                (path, path.parent.parent.name, "goal_run_history_legacy")
+                for path in goals_dir.glob(f"{goal_id}/runs/index.jsonl")
+            ]
+        candidate = goals_dir / goal_id / "runs" / "index.jsonl"
+        if _path_exists(candidate):
+            return [(candidate, candidate.parent.parent.name, "goal_run_history_legacy")]
+        return []
+
+    indexes: list[tuple[Path, str | None, str]] = []
+    try:
+        entries = os.scandir(goals_dir)
+    except OSError:
+        return indexes
+    with entries:
+        for entry in entries:
+            try:
+                if not entry.is_dir(follow_symlinks=True):
+                    continue
+            except OSError:
+                continue
+            candidate = Path(entry.path) / "runs" / "index.jsonl"
+            if _path_exists(candidate):
+                indexes.append((candidate, entry.name, "goal_run_history_legacy"))
+    return indexes
+
+
+def _scan_promotion_readiness_index(
+    index_path: Path,
+    *,
+    current_goal_id: str | None,
+    source: str,
+    runtime_root: Path,
+    classifications: set[str],
+) -> list[dict[str, Any]]:
+    # Sound RFC 8259 prefilter: any JSON string matching an ASCII classification
+    # token containing no JSON-escapable punctuation/control characters must
+    # contain either the literal token or a `\u` escape.
+    prefilter_tokens: tuple[str, ...] | None = None
+    if classifications and all(
+        tok and tok.isascii() and not any(ch in _JSON_ESCAPABLE_CHARS for ch in tok)
+        for tok in classifications
+    ):
+        prefilter_tokens = tuple(classifications)
+
+    matches: list[dict[str, Any]] = []
+    single_token = (
+        prefilter_tokens[0]
+        if prefilter_tokens is not None and len(prefilter_tokens) == 1
+        else None
+    )
+    try:
+        with index_path.open("r", encoding="utf-8") as handle:
+            for line in handle:
+                if single_token is not None:
+                    if single_token not in line and "\\u" not in line:
+                        continue
+                elif prefilter_tokens is not None:
+                    if "\\u" not in line and not any(tok in line for tok in prefilter_tokens):
+                        continue
+                if not line.strip():
+                    continue
+                try:
+                    item = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(item, dict):
+                    continue
+                classification = str(item.get("classification") or "")
+                if classification not in classifications:
+                    continue
+                # Legacy indexes live under goals/<id>/runs. A release-ledger row
+                # remaps only when its own goal id and path use that same shape.
+                remap_goal_id = current_goal_id or _promotion_goal_segment(item.get("goal_id"))
+                matches.append(
+                    {
+                        "available": True,
+                        "source": source,
+                        "goal_id": str(item.get("goal_id") or current_goal_id or "") or None,
+                        "generated_at": item.get("generated_at"),
+                        "classification": classification,
+                        "evidence_scope": item.get("evidence_scope") or (
+                            "goal_run_history" if current_goal_id else "runtime_release"
+                        ),
+                        "dashboard_readiness": item.get("dashboard_readiness"),
+                        "delivery_batch_scale": item.get("delivery_batch_scale"),
+                        "delivery_outcome": item.get("delivery_outcome"),
+                        "recommended_action": item.get("recommended_action"),
+                        "json_exists": _promotion_artifact_exists(
+                            item.get("json_path"),
+                            extension=".json",
+                            runtime_root=runtime_root,
+                            goal_id=remap_goal_id,
+                        ),
+                        "markdown_exists": _promotion_artifact_exists(
+                            item.get("markdown_path"),
+                            extension=".md",
+                            runtime_root=runtime_root,
+                            goal_id=remap_goal_id,
+                        ),
+                    }
+                )
+    except OSError:
+        return []
+    return matches
+
+
 def latest_promotion_readiness_event(runtime_root: Path, goal_id: str | None = None) -> dict[str, Any]:
     goals_dir = runtime_root / "goals"
     runtime_index = runtime_root / PROMOTION_READINESS_RUNTIME_INDEX
@@ -715,70 +832,32 @@ def latest_promotion_readiness_event(runtime_root: Path, goal_id: str | None = N
             "reason": "promotion readiness ledger does not exist",
         }
 
+    classifications = set(PROMOTION_READINESS_CLASSIFICATIONS)
     runtime_matches: list[dict[str, Any]] = []
-    legacy_matches: list[dict[str, Any]] = []
-    indexes: list[tuple[Path, str | None, str]] = []
     if runtime_index_is_file:
-        indexes.append((runtime_index, None, "runtime_release_ledger"))
-    if goals_exists:
-        index_glob = f"{goal_id}/runs/index.jsonl" if goal_id else "*/runs/index.jsonl"
-        indexes.extend(
-            (path, path.parent.parent.name, "goal_run_history_legacy")
-            for path in goals_dir.glob(index_glob)
+        runtime_matches = _scan_promotion_readiness_index(
+            runtime_index,
+            current_goal_id=None,
+            source="runtime_release_ledger",
+            runtime_root=runtime_root,
+            classifications=classifications,
         )
-    for index_path, current_goal_id, source in indexes:
-        try:
-            lines = index_path.read_text(encoding="utf-8").split("\n")
-        except OSError:
-            continue
-        for line in lines:
-            if not line.strip():
-                continue
-            try:
-                item = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if not isinstance(item, dict):
-                continue
-            classification = str(item.get("classification") or "")
-            if classification not in PROMOTION_READINESS_CLASSIFICATIONS:
-                continue
-            target_matches = (
-                runtime_matches if source == "runtime_release_ledger" else legacy_matches
+
+    legacy_matches: list[dict[str, Any]] = []
+    if not runtime_matches and goals_exists:
+        for index_path, current_goal_id, source in _legacy_promotion_readiness_indexes(
+            goals_dir,
+            goal_id,
+        ):
+            legacy_matches.extend(
+                _scan_promotion_readiness_index(
+                    index_path,
+                    current_goal_id=current_goal_id,
+                    source=source,
+                    runtime_root=runtime_root,
+                    classifications=classifications,
+                )
             )
-            # Legacy indexes live under goals/<id>/runs. A release-ledger row
-            # remaps only when its own goal id and path use that same shape.
-            remap_goal_id = current_goal_id or _promotion_goal_segment(item.get("goal_id"))
-            target_matches.append(
-                {
-                    "available": True,
-                    "source": source,
-                    "goal_id": str(item.get("goal_id") or current_goal_id or "") or None,
-                    "generated_at": item.get("generated_at"),
-                    "classification": classification,
-                    "evidence_scope": item.get("evidence_scope") or (
-                        "goal_run_history" if current_goal_id else "runtime_release"
-                    ),
-                    "dashboard_readiness": item.get("dashboard_readiness"),
-                    "delivery_batch_scale": item.get("delivery_batch_scale"),
-                    "delivery_outcome": item.get("delivery_outcome"),
-                    "recommended_action": item.get("recommended_action"),
-                    "json_exists": _promotion_artifact_exists(
-                        item.get("json_path"),
-                        extension=".json",
-                        runtime_root=runtime_root,
-                        goal_id=remap_goal_id,
-                    ),
-                    "markdown_exists": _promotion_artifact_exists(
-                        item.get("markdown_path"),
-                        extension=".md",
-                        runtime_root=runtime_root,
-                        goal_id=remap_goal_id,
-                    ),
-                }
-            )
-        if runtime_matches:
-            break
 
     matches = runtime_matches or legacy_matches
     if not matches:
@@ -1244,10 +1323,17 @@ def collect_doctor(
         route_status=str(local_state_route["status"]),
     )
 
+    from .cli_commands.quota_context_prune import (
+        collect_context_delivery_storage_diagnostics,
+    )
+
     decision_context_capture = collect_capture_host_diagnostics(selected_runtime_root)
     verify_tree_packs_check, verify_tree_packs = collect_verify_tree_pack_doctor_diagnostics(
         selected_runtime_root,
         repo_root=repo_root,
+    )
+    context_delivery_storage = collect_context_delivery_storage_diagnostics(
+        selected_runtime_root
     )
     typescript_control_plane = collect_effect_runtime_readiness(deep=deep)
     oar_runtime = _oar_runtime_from_effect_readiness(typescript_control_plane)
@@ -1405,6 +1491,17 @@ def collect_doctor(
         },
         verify_tree_packs_check,
         {
+            "id": "context_delivery_storage_healthy",
+            "required": False,
+            "ok": bool(context_delivery_storage["healthy"]),
+            "detail": (
+                f"total_ephemeral={context_delivery_storage['total_ephemeral_count']} "
+                f"(top={context_delivery_storage['top_level_ephemeral_count']}, "
+                f"session_subdirs={context_delivery_storage['session_ephemeral_count']}, "
+                f"aged_excess={context_delivery_storage['aged_excess_estimate']})"
+            ),
+        },
+        {
             "id": "typescript_effect_runtime_ready",
             "required": typescript_runtime_required,
             "ok": bool(typescript_control_plane.get("ready")),
@@ -1474,6 +1571,7 @@ def collect_doctor(
         "global_registry_writability": global_registry_writability,
         "runtime_projection_routes": runtime_projection_routes,
         "decision_context_capture": decision_context_capture,
+        "context_delivery_storage": context_delivery_storage,
         "host_prompt_delivery": host_delivery_diagnosis,
         "typescript_control_plane": typescript_control_plane,
         "oar_runtime": oar_runtime,
@@ -1701,6 +1799,17 @@ def render_doctor_markdown(payload: dict[str, Any]) -> str:
         f"- decision_context_capture_hosts_healthy: `{(payload.get('decision_context_capture') or {}).get('healthy')}`"
         f" (hosts=`{(payload.get('decision_context_capture') or {}).get('host_count')}`,"
         f" unhealthy=`{(payload.get('decision_context_capture') or {}).get('unhealthy_count')}`)",
+        *(
+            [
+                f"- context_delivery_storage_healthy: `{payload['context_delivery_storage'].get('healthy')}`"
+                f" (total=`{payload['context_delivery_storage'].get('total_ephemeral_count')}`,"
+                f" top=`{payload['context_delivery_storage'].get('top_level_ephemeral_count')}`,"
+                f" session_subdirs=`{payload['context_delivery_storage'].get('session_ephemeral_count')}`,"
+                f" aged_excess=`{payload['context_delivery_storage'].get('aged_excess_estimate')}`)"
+            ]
+            if isinstance(payload.get("context_delivery_storage"), dict)
+            else []
+        ),
         f"- user_local_bin_on_path: `{(payload.get('path') or {}).get('user_local_bin_on_path')}`",
         f"- python: `{(payload.get('python') or {}).get('executable')}`",
         f"- typescript_control_plane: `{typescript_control_plane.get('status')}`",

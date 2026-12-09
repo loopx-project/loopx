@@ -21,6 +21,7 @@ const MUTATION_LOCK_POLL_MS = 25;
 const INVALID_LOCK_STALE_MS = 10_000;
 export const MUTATION_LOCK_TOKEN_MAX_LENGTH = 256;
 const INVALID_LOCK_CLAIM_TOKEN = "__invalid_lock_reclaim__";
+const MUTATION_OWNER_UTF8 = new TextDecoder("utf-8", {fatal: true, ignoreBOM: true});
 
 export interface MutationLockOwner {
   pid: number;
@@ -91,7 +92,7 @@ function processIsAlive(pid: number): boolean {
 
 async function readMutationLockOwner(path: string): Promise<MutationLockOwner | null> {
   try {
-    const payload: unknown = JSON.parse(await readFile(path, "utf8"));
+    const payload: unknown = JSON.parse(MUTATION_OWNER_UTF8.decode(await readFile(path)));
     if (
       typeof payload === "object" &&
       payload !== null &&

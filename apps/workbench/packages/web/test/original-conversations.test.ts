@@ -5,6 +5,7 @@ import {
   OriginalTaskDeclined,
   originalConversations,
   originalHistory,
+  probeOriginalConversations,
   readOriginalHistory,
   originalOarStatus,
   originalTaskTurn,
@@ -554,4 +555,261 @@ test('OriginalConversations pauses polling when active=false and resumes with tr
   assert.ok(fetchCount > fetchesWhileHidden, 'returning to conversations immediately refreshes');
   assert.equal(ui.root.findAll(node => node.type === 'li').length, 2);
   assert.equal(activeTimers().length, 1, 'poll timer resumes when visible again');
+});
+
+test('probeOriginalConversations distinguishes available, confirmed empty, and Core read failure without swallowing errors', async ctx => {
+  assert.equal(await probeOriginalConversations('goal', undefined, 'tok', signal), 'empty');
+  assert.equal(await probeOriginalConversations('goal', ['  ', ''], 'tok', signal), 'empty');
+
+  const aborted = new AbortController();
+  aborted.abort();
+  assert.equal(await probeOriginalConversations('goal', ['writer'], 'tok', aborted.signal), 'error');
+
+  let mode: 'empty' | 'error' | 'partial-error' | 'recovered-second' = 'empty';
+  ctx.mock.method(globalThis, 'fetch', async (url: string) => {
+    if (mode === 'error') {
+      return Response.json({ ok: false, error: 'upstream unavailable' }, { status: 503 });
+    }
+    if (mode === 'partial-error') {
+      if (url.includes('managed_agent_id=writer')) {
+        return Response.json({ ...directory, sessions: [] });
+      }
+      return Response.json({ ok: false, error: 'timeout' }, { status: 504 });
+    }
+    if (mode === 'recovered-second') {
+      if (url.includes('managed_agent_id=broken')) {
+        return Response.json({ ok: false, error: 'unavailable' }, { status: 503 });
+      }
+      return Response.json(directory);
+    }
+    return Response.json({ ...directory, sessions: [] });
+  });
+
+  assert.equal(await probeOriginalConversations('goal', ['writer'], 'tok', signal), 'empty');
+
+  mode = 'error';
+  assert.equal(await probeOriginalConversations('goal', ['writer'], 'tok', signal), 'error');
+
+  mode = 'partial-error';
+  assert.equal(
+    await probeOriginalConversations('goal', ['writer', 'reviewer'], 'tok', signal),
+    'error',
+    'partial read failure must not collapse into confirmed empty',
+  );
+
+  mode = 'recovered-second';
+  assert.equal(
+    await probeOriginalConversations('goal', ['broken', 'writer'], 'tok', signal),
+    'available',
+    'confirmed session on a healthy agent still resolves available',
+  );
+});
+
+test('bound external host threads render honestly as read-only rows alongside or without Core managed sessions', async t => {
+  const React = await import('react');
+  const { act, create } = await import('react-test-renderer');
+  const { OriginalConversations } = await import('../src/components/OriginalConversations.js');
+  const { t: tr } = await import('../src/i18n/index.js');
+  const flush = () => new Promise<void>(resolve => setImmediate(resolve));
+
+  const parsed = parseLoopxStatus({
+    run_history: {
+      goals: [{
+        id: 'loopx-meta',
+        display_name: 'LoopX Meta',
+        status: 'running',
+        activation_state: 'active',
+        coordination: { registered_agents: ['codex-workbench-supervisor'] },
+        host_thread_activity: {
+          schema_version: 'loopx_host_thread_activity_v0',
+          observed_at: '2026-12-08T10:45:03Z',
+          completeness: 'complete',
+          threads: [
+            {
+              agent_id: 'codex-workbench-supervisor',
+              host_surface: 'agy',
+              state: 'turn_open',
+              thread_id: 'opaque-should-stay-redacted',
+              last_event_at: '2026-12-08T10:44:59Z',
+            },
+            {
+              agent_id: 'other-agent',
+              host_surface: 'codex-app',
+              state: 'idle',
+              last_event_at: '2026-12-08T09:00:00Z',
+            },
+          ],
+        },
+      }],
+    },
+  }).goals[0]!;
+  assert.equal(parsed.hostTurns?.threads.length, 2);
+  assert.equal('threadId' in (parsed.hostTurns?.threads[0] ?? {}), false, 'opaque thread_id stays redacted');
+
+  let coreSessions: unknown[] = [];
+  t.mock.method(globalThis, 'fetch', async () => Response.json({
+    ok: true,
+    schema_version: 'loopx_chat_session_list_v1',
+    goal_id: 'loopx-meta',
+    managed_agent_id: 'codex-workbench-supervisor',
+    goal_instance_id: null,
+    sessions: coreSessions,
+  }));
+
+  let ui!: ReturnType<typeof create>;
+  try {
+    // Case 1: No Core managed session, only bound external AGY thread -> renders honest read-only row, never empty state, never clickable button.
+    await act(async () => {
+      ui = create(React.createElement(OriginalConversations, {
+        goalId: 'loopx-meta',
+        agents: ['codex-workbench-supervisor'],
+        hostTurns: parsed.hostTurns,
+        token: 'tok',
+        directReader: true,
+      }));
+      await flush();
+    });
+    const externalRows = ui.root.findAllByProps({ 'data-external-conversation': 'true' });
+    assert.equal(externalRows.length, 1, 'only the selected agent external thread is shown');
+    assert.equal(externalRows[0]!.type, 'div', 'external thread is non-interactive read-only, not a clickable Core session button');
+    const rendered = JSON.stringify(ui.toJSON());
+    assert.match(rendered, /agy/);
+    assert.ok(rendered.includes(tr('loopx.hostTurns.turn_open')));
+    assert.ok(rendered.includes(tr('loopx.original.externalReadOnly')));
+    assert.ok(!rendered.includes('opaque-should-stay-redacted'), 'raw opaque thread id is never leaked into UI');
+    assert.ok(!rendered.includes(tr('loopx.original.empty')), 'does not show empty state when external bound thread exists');
+    assert.ok(!rendered.includes('other-agent'));
+
+    // Case 2: Both a Core managed session (in list mode) and an external thread coexist cleanly.
+    coreSessions = [{
+      session_id: 'core-1',
+      goal_id: 'loopx-meta',
+      managed_agent_id: 'codex-workbench-supervisor',
+      agent_id: 'agy-cli',
+      goal_instance_id: null,
+      channel_id: 'agent.codex-workbench-supervisor',
+      session_mode: 'managed_runtime',
+      status: 'active',
+    }];
+    await act(async () => {
+      ui.update(React.createElement(OriginalConversations, {
+        goalId: 'loopx-meta',
+        agents: ['codex-workbench-supervisor'],
+        hostTurns: parsed.hostTurns,
+        token: 'tok',
+        directReader: false,
+      }));
+      await flush();
+    });
+    const buttons = ui.root.findAll(node => node.type === 'button' && node.props.className === 'goal-files-row');
+    assert.equal(buttons.length, 1, 'Core managed session stays interactive');
+    assert.equal(ui.root.findAllByProps({ 'data-external-conversation': 'true' }).length, 1, 'external bound thread coexists');
+  } finally {
+    await act(async () => ui?.unmount());
+  }
+});
+
+test('observed external host threads stay visible when directReader auto-opens a Core session and when Core directory returns 502', async ctx => {
+  const React = await import('react');
+  const { act, create } = await import('react-test-renderer');
+  const { OriginalConversations } = await import('../src/components/OriginalConversations.js');
+  const { t: tr } = await import('../src/i18n/index.js');
+  Object.assign(globalThis, { React });
+
+  const origSetTimeout = globalThis.setTimeout;
+  const flush = () => new Promise<void>(resolve => origSetTimeout(resolve, 0));
+  ctx.mock.method(globalThis, 'setTimeout', ((_fn: () => void, _delay = 0) => ({ cleared: false }) as unknown as ReturnType<typeof setTimeout>) as typeof setTimeout);
+  ctx.mock.method(globalThis, 'clearTimeout', (() => {}) as typeof clearTimeout);
+
+  const parsed = parseLoopxStatus({
+    run_history: {
+      goals: [{
+        id: 'goal',
+        display_name: 'Goal',
+        status: 'running',
+        activation_state: 'active',
+        coordination: { registered_agents: ['writer'] },
+        host_thread_activity: {
+          schema_version: 'loopx_host_thread_activity_v0',
+          observed_at: '2026-12-08T10:45:03Z',
+          completeness: 'complete',
+          threads: [{
+            agent_id: 'writer',
+            host_surface: 'agy',
+            state: 'turn_open',
+            thread_id: 'opaque-external-secret',
+            last_event_at: '2026-12-08T10:44:59Z',
+          }],
+        },
+      }],
+    },
+  }).goals[0]!;
+
+  // Case 1: directReader auto-opens the sole Core session into history view -> external thread row stays visible on first screen.
+  const singleSession = { ...session, updated_at: '2026-12-08T10:00:00Z', transcript_revision: 'rev1' };
+  let mode: 'auto-open' | 'core-502' = 'auto-open';
+  ctx.mock.method(globalThis, 'fetch', async (url: string) => {
+    if (mode === 'core-502') {
+      return new Response('Bad Gateway', { status: 502 });
+    }
+    if (url.includes('/oar-status')) {
+      return Response.json({ ok: true, session_id: singleSession.session_id, goal_id: 'goal', managed_agent_id: 'writer', goal_instance_id: 'lifetime', observation: null });
+    }
+    if (url.includes('/api/chat/sessions/second')) {
+      return Response.json({
+        ...snapshot,
+        session: singleSession,
+        messages: [{ role: 'agent', text: 'Core managed answer', message_id: 'm1', turn_id: 't1' }],
+      });
+    }
+    return Response.json({ ...directory, sessions: [singleSession] });
+  });
+
+  let ui!: ReturnType<typeof create>;
+  try {
+    await act(async () => {
+      ui = create(React.createElement(OriginalConversations, {
+        goalId: 'goal',
+        agents: ['writer'],
+        hostTurns: parsed.hostTurns,
+        token: 'tok',
+        directReader: true,
+      }));
+      await flush();
+      await flush();
+      await flush();
+    });
+    const externalInHistory = ui.root.findAllByProps({ 'data-external-conversation': 'true' });
+    assert.equal(externalInHistory.length, 1, 'external thread stays visible on first screen even when directReader auto-opens Core history');
+    assert.equal(externalInHistory[0]!.type, 'div');
+    const historyRendered = JSON.stringify(ui.toJSON());
+    assert.ok(historyRendered.includes('Core managed answer'), 'auto-opened Core session history is rendered');
+    assert.ok(historyRendered.includes(tr('loopx.original.externalReadOnly')));
+    assert.ok(!historyRendered.includes('opaque-external-secret'), 'opaque thread_id stays redacted');
+
+    // Case 2: Core directory returns 502 -> both the read-only external thread row AND the real Core error remain visible.
+    mode = 'core-502';
+    await act(async () => {
+      ui.unmount();
+      ui = create(React.createElement(OriginalConversations, {
+        goalId: 'goal',
+        agents: ['writer'],
+        hostTurns: parsed.hostTurns,
+        token: 'tok',
+        directReader: true,
+      }));
+      await flush();
+      await flush();
+    });
+    const externalOn502 = ui.root.findAllByProps({ 'data-external-conversation': 'true' });
+    assert.equal(externalOn502.length, 1, 'external thread stays visible when Core directory returns 502');
+    const alerts = ui.root.findAllByProps({ role: 'alert' });
+    assert.equal(alerts.length, 1, 'real Core error remains visible alongside external thread');
+    const errorRendered = JSON.stringify(ui.toJSON());
+    assert.ok(errorRendered.includes(tr('loopx.original.error')));
+    assert.ok(errorRendered.includes(tr('loopx.original.externalReadOnly')));
+    assert.ok(!errorRendered.includes('opaque-external-secret'));
+  } finally {
+    await act(async () => ui?.unmount());
+  }
 });

@@ -119,11 +119,16 @@ def derive_open_replan_obligation_inventory(
 ) -> dict[str, Any]:
     """Derive open replan obligations from the authoritative quota run-history ledger."""
     del goal, state_text
-    from ...history import load_index
+    from ...history import load_index_snapshot
     from ..runtime.time import chronology_key
     from ..work_items.autonomous_replan_obligation import run_history_agent_id
 
-    runs, _ = load_index(runtime_root / "goals" / goal_id / "runs" / "index.jsonl")
+    # Replan obligation derivation inspects recorded decision history only;
+    # artifact existence is a separate read-time filesystem observation.
+    runs = load_index_snapshot(
+        runtime_root / "goals" / goal_id / "runs" / "index.jsonl",
+        include_artifact_status=False,
+    ).records
     if goal_ref is not None:
         runs = [run for run in runs if run.get("goal_ref") == dict(goal_ref)]
     newest_first_runs = [

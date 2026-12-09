@@ -83,22 +83,39 @@ def _assemble_run_fact(
     normalize_agent_fn: Callable[[object], str | None],
     timestamp_fn: Callable[[Any], float | None],
 ) -> dict[str, Any]:
-    target = run_history_monitor_target(run) or {}
-    event = run.get("monitor_event")
-    event = event if isinstance(event, dict) else {}
-    resolved_agent_id = run_history_agent_id(run)
+    raw_classification = run.get("classification")
+    classification = (
+        raw_classification.strip()
+        if type(raw_classification) is str
+        else str(raw_classification or "").strip()
+    )
+    raw_public_agent = run.get("agent_id")
+    public_agent_id = (
+        raw_public_agent.strip() or None
+        if type(raw_public_agent) is str
+        else (str(raw_public_agent or "").strip() or None)
+    )
+    resolved_agent_id = (
+        public_agent_id
+        if public_agent_id is not None
+        else run_history_agent_id(run)
+    )
     raw_generated_at = run.get("generated_at")
-    fact: dict[str, Any] = {
-        "agent_id": resolved_agent_id,
-        "monitor_agent_id": normalize_agent_fn(resolved_agent_id),
-        "public_agent_id": str(run.get("agent_id") or "").strip() or None,
-        "classification": str(run.get("classification") or "").strip(),
-        "generated_at": str(raw_generated_at or ""),
-        "observed_at": timestamp_fn(raw_generated_at),
-        "turn_id": progress_turn_instance_id(run),
-        "accepted_ack": ack_recorded(run),
-        "progress": progress_observation_from_run(run),
-        "monitor": {
+    generated_at = (
+        raw_generated_at
+        if type(raw_generated_at) is str
+        else str(raw_generated_at or "")
+    )
+    # In replan_history.ts, run.observedAt and run.monitor are consulted only
+    # for `quota_monitor_poll` rows; emitting null on other classifications
+    # avoids redundant timestamp parsing and 7-field null monitor dicts while
+    # preserving exact TypeScript reducer behavior.
+    if classification == "quota_monitor_poll":
+        target = run_history_monitor_target(run) or {}
+        event = run.get("monitor_event")
+        event = event if (type(event) is dict or isinstance(event, dict)) else {}
+        observed_at = timestamp_fn(raw_generated_at)
+        monitor_payload: dict[str, Any] | None = {
             "target_id": str(target.get("target_id") or "").strip() or None,
             "target_schema": target.get("schema_version"),
             "mode": str(target.get("monitor_mode") or "").strip() or None,
@@ -109,13 +126,28 @@ def _assemble_run_fact(
             "frontier": str(target.get("frontier_identity") or "") or None,
             "todo_id": str(run.get("todo_id") or event.get("todo_id") or "").strip() or None,
             "target_key": str(run.get("target_key") or event.get("target_key") or "").strip() or None,
-        },
+        }
+    else:
+        observed_at = None
+        monitor_payload = None
+    fact: dict[str, Any] = {
+        "agent_id": resolved_agent_id,
+        "monitor_agent_id": normalize_agent_fn(resolved_agent_id),
+        "public_agent_id": public_agent_id,
+        "classification": classification,
+        "generated_at": generated_at,
+        "observed_at": observed_at,
+        "turn_id": progress_turn_instance_id(run),
+        "accepted_ack": ack_recorded(run),
+        "progress": progress_observation_from_run(run),
+        "monitor": monitor_payload,
     }
     if "goal_ref" in run:
         fact["goal_ref"] = run["goal_ref"]
-    if isinstance(run.get("blocked_retry"), dict):
+    raw_blocked_retry = run.get("blocked_retry")
+    if type(raw_blocked_retry) is dict or isinstance(raw_blocked_retry, dict):
         fact["todo_id"] = run.get("todo_id")
-        fact["blocked_retry"] = run["blocked_retry"]
+        fact["blocked_retry"] = raw_blocked_retry
         fact["delivery_outcome"] = run.get("delivery_outcome")
     return fact
 
@@ -179,7 +211,7 @@ def _build_run_facts(
             timestamp_fn=cached_timestamp,
         )
         for row in runs
-        if isinstance(row, Mapping)
+        if type(row) is dict or isinstance(row, Mapping)
     ]
 
 
@@ -207,6 +239,8 @@ def _todo_facts(value: Any, *, include_resume: bool, frontier: bool = False) -> 
             "no_change_count": count,
             "due_at": _timestamp(item.get("next_due_at")),
             "expires_at": _timestamp(item.get("expires_at")),
+            **({"last_checked_at": item["last_checked_at"]}
+                if frontier and _timestamp(item.get("last_checked_at")) is not None else {}),
         })
     raw_advancements = value.get("executable_backlog_items")
     if not isinstance(raw_advancements, list):
@@ -256,7 +290,8 @@ def project_replan_history(
         ack_recorded = autonomous_replan_ack_recorded
     facts = _build_run_facts(runs, ack_recorded)
     needs_resume = operation == "all" and any(
-        row["monitor"]["mode"] == "blocked_successor_wait_without_material_transition"
+        row["monitor"] is not None
+        and row["monitor"]["mode"] == "blocked_successor_wait_without_material_transition"
         for row in facts)
     params: dict[str, Any] = {
         "schema_version": "replan_history_request_v0", "operation": operation,

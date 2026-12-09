@@ -398,22 +398,35 @@ class StewardManagedMode:
                     or goal["workspace_path"] != str(self._workspace(session))):
                 raise ValueError("native steward identity unavailable")
             from .steward_monitor import StewardMonitor
+            from .steward_monitor_config import authorized_goals_for_steward_presets
             from ...control_plane.scheduler.monitor_todo import monitor_cadence_delta
-            monitor = StewardMonitor(self.controller).current(actor)
+            monitor_svc = StewardMonitor(self.controller)
+            todos = monitor_svc.todos(actor)
+            monitor = monitor_svc.current(actor, todos=todos)
+            authorized_goals = authorized_goals_for_steward_presets(
+                self.controller, session=session, actor_goal_id=actor["goal_id"]
+            )
+            presets_projection = self.bindings._core(
+                "collaboration.steward.monitor.presets.project",
+                {"actor": actor, "todos": todos, "authorized_goals": authorized_goals},
+            )
+            presets = presets_projection.get("presets", []) if isinstance(presets_projection, Mapping) else []
             native_goal = load_goal_from_registry(self.controller.registry_path, actor["goal_id"])
             active = bool(native_goal and native_goal.get("status") == "active" and not goal_is_stopped(native_goal))
             cadence = monitor_cadence_delta(monitor.get("cadence")) if monitor else None
+            any_preset_open = any(isinstance(row, Mapping) and row.get("status") == "open" for row in presets)
             from .steward_reports import StewardReports
             return {"available": True, "prepared": True,
                     **(self.bindings._core("collaboration.steward.managed_mode.executor", {
                         "binding": binding, "session": session})
                        if binding["executor_endpoint_id"] != "codex" or session.get("agent_id") != "codex" else {}),
-                    "scheduling_enabled": bool(active and monitor and monitor.get("status") == "open"),
+                    "scheduling_enabled": bool(active and ((monitor and monitor.get("status") == "open") or any_preset_open)),
                     "goal_active": active, "report": StewardReports(self.controller).health(binding_id),
                     "monitor": ({"todo_id": monitor["todo_id"], "status": monitor["status"],
                         "cadence_minutes": int(cadence.total_seconds() / 60) if cadence else None,
                         "next_due_at": monitor.get("next_due_at"), "last_checked_at": monitor.get("last_checked_at")}
                         if monitor else None),
+                    "presets": presets,
                     "goal_id": actor["goal_id"], "agent_id": actor["agent_id"], "session_id": actor["session_id"]}
         except (KeyError, StopIteration, OSError, ValueError):
             return {"available": False, "error_code": "managed_steward_identity_unavailable"}
@@ -503,6 +516,7 @@ class ManagedSessionTurn:
         self.validation_basis: dict[str, Any] | None = None
         self.task_validator = None
         self.validation_unavailable = False
+        self.allow_undeclared_progress = False
 
     def _request(self, session_id: str, agent_id: str, operation_id: str,
                  todo_id: str | None = None) -> dict[str, Any]:
@@ -1052,8 +1066,31 @@ class ManagedSessionTurn:
             selected = (turn_host_lineage(plan) if "work_contract" in plan or plan.get("schema_version") == COMPLETE_TURN_PLAN_SCHEMA_VERSION
                         else selected_turn_todo(plan.get("turn_envelope") or {}))
             basis = self.validation_basis
-            if not basis or not self.task_validator or basis["plan"]["todo_id"] != selected["todo_id"]:
+            if not basis or basis["plan"]["todo_id"] != selected["todo_id"]:
                 raise ValueError("the original task validation source was not captured before model work")
+            if not self.task_validator:
+                if not (self.observing_undeclared_task and self.allow_undeclared_progress):
+                    raise ValueError("the original task validation source was not captured before model work")
+                self.admit(request, turn=self.store.load_turn(actor["session_id"], turn_id))
+                self.recheck_observation(request)
+                result_kind = str(result.get("result_kind") or "")
+                if result_kind == "validated_completion":
+                    return {
+                        "status": "failed",
+                        "validator_kind": "undeclared_progress_boundary",
+                        "summary": "undeclared task cannot settle validated_completion without independent completion validation",
+                    }
+                if result_kind in {"validated_progress", "replan_required", "repair_required"}:
+                    return {
+                        "status": "passed",
+                        "validator_kind": "undeclared_progress_boundary",
+                        "summary": "write-authorized undeclared task settled non-completion progress within approved Goal write scope",
+                    }
+                return {
+                    "status": "failed",
+                    "validator_kind": "undeclared_progress_boundary",
+                    "summary": f"unsupported result_kind for undeclared task settlement: {result_kind}",
+                }
 
             def current():
                 self.admit(request, turn=self.store.load_turn(actor["session_id"], turn_id))

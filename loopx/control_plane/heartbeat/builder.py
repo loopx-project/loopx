@@ -10,6 +10,7 @@ from typing import Any
 from ...agent_registry import load_goal_from_registry, normalize_registered_agents
 from ...ark_managed_agent_host import build_ark_managed_agent_host_contract
 from ...execution_profile import (
+    FINE_GRAINED_TURN_RULE,
     TURN_GRANULARITY_FINE,
     execution_profile_turn_granularity,
 )
@@ -52,6 +53,7 @@ from .rules import (
     REWARD_MEMORY_OUTCOME_RULE,
 )
 from .task_body import (
+    FINE_GRAINED_TURN_RULE_POINTER,
     bind_exact_turn_settlement_task_body,
     render_ark_managed_agent_goal_task_body,
     render_brief_heartbeat_task_body,
@@ -73,18 +75,6 @@ from ...project_prompt import (
     render_quota_guard_command,
     render_quota_spend_command,
     render_refresh_state_command,
-)
-
-FINE_GRAINED_TURN_RULE = (
-    "Fine-grained planning contract: each Todo must be an independently verifiable checkpoint; "
-    "split independent decisions before delivery. Work follows one coherent direction "
-    "and may complete one or more causally related Agent advancement Todos. After each "
-    "completion inspect fresh evidence before creating or claiming a successor; continue "
-    "only while the direction remains unchanged. Validate and durably complete each Todo, "
-    "then perform accountable refresh and spend to settle the turn once after the work. "
-    "A direction change or bounded-chain review must use the existing replan obligation/"
-    "ACK path before further delivery. Protocol/setup and capability re-entry steps are "
-    "inline non-advancement work: never create Todos or settle a turn for them alone."
 )
 
 
@@ -327,6 +317,18 @@ def _heartbeat_context_capture_activation(*, context_delivery: str | None, delta
     return activation, effective, codex_context_dir, codex_context_root
 
 
+def _overflow_custom_inputs(
+    agent_scopes: Any, material_queue_rule: str | None, permission_rule: str | None
+) -> tuple[str, ...]:
+    """Name only the caller-supplied inputs that can be shortened on overflow."""
+    supplied = (
+        ("agent scopes", bool(agent_scopes)),
+        ("material_queue_rule", material_queue_rule not in (None, "", DEFAULT_MATERIAL_QUEUE_RULE)),
+        ("permission_rule", permission_rule not in (None, "", DEFAULT_PERMISSION_RULE)),
+    )
+    return tuple(name for name, present in supplied if present)
+
+
 def _finalize_heartbeat_task_body(
     task_body: str,
     *,
@@ -335,11 +337,13 @@ def _finalize_heartbeat_task_body(
     native_goal_host: bool,
     ark_managed_agent_goal: bool,
     traex_visible_goal: bool,
+    custom_inputs: tuple[str, ...],
 ) -> str:
     """Bind settlement and check the complete body against the host limit."""
     task_body = bind_exact_turn_settlement_task_body(task_body, turn_instance_id=turn_instance_id)
     if fine_grained:
-        task_body = f"{task_body}\n\n{FINE_GRAINED_TURN_RULE}"
+        fine_rule = FINE_GRAINED_TURN_RULE_POINTER if native_goal_host else FINE_GRAINED_TURN_RULE
+        task_body = f"{task_body}\n\n{fine_rule}"
     if native_goal_host and len(task_body) > NATIVE_GOAL_HOST_MAX_CHARS:
         host_limit = (
             "Ark Managed Agent goal prompt"
@@ -349,8 +353,11 @@ def _finalize_heartbeat_task_body(
             else "visible Codex /goal task body"
         )
         raise ValueError(
-            f"generated {host_limit} exceeds the 4000-character host budget; "
-            "shorten agent scopes or project-specific prompt rules"
+            f"generated {host_limit} exceeds the {NATIVE_GOAL_HOST_MAX_CHARS}-character host budget "
+            f"({len(task_body)}/{NATIVE_GOAL_HOST_MAX_CHARS} characters); shorten "
+            + " or ".join(
+                (*custom_inputs, "long registry_path, runtime_root, goal_id or agent_id route arguments")
+            )
         )
     return task_body
 
@@ -619,6 +626,7 @@ def build_heartbeat_prompt(
         native_goal_host=native_goal_host,
         ark_managed_agent_goal=ark_managed_agent_goal,
         traex_visible_goal=traex_visible_goal,
+        custom_inputs=_overflow_custom_inputs(normalized_agent_scopes, material_queue_rule, permission_rule),
     )
     payload = {
         "ok": True,

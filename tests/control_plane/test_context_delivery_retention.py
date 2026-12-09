@@ -172,6 +172,7 @@ def test_retention_module_uses_zero_any_and_exact_defaults() -> None:
         "context_delivery_retention.py",
         "context_delivery_retention_scan.py",
         "context_delivery_retention_checkpoint.py",
+        "context_delivery_session_retention.py",
     ):
         source_path = ROOT / "loopx" / "cli_commands" / filename
         source = source_path.read_text(encoding="utf-8")
@@ -3430,3 +3431,116 @@ def test_native_context_project_preserves_settled_expired_source_capture(
     )
     assert rc_post == 0 and read_post["ok"] is True, read_post
     assert read_post["content"] == read_pre["content"]
+
+
+def test_lazy_protected_names_skipped_when_throttled_and_invoked_once_on_sweep(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "context-delivery"
+    root.mkdir(mode=0o700)
+    now = 2_000_000.0
+    _make_dir(root, "decision-keep-001", mtime=now - 100_000.0)
+    _make_dir(root, "decision-drop-002", mtime=now - 200_000.0)
+
+    calls = 0
+
+    def compute_protected() -> frozenset[str]:
+        nonlocal calls
+        calls += 1
+        return frozenset({"decision-keep-001"})
+
+    first = maybe_prune_context_delivery_root(
+        root,
+        min_age_seconds=60.0,
+        keep_recent_per_prefix=0,
+        min_sweep_interval_seconds=300.0,
+        now=now,
+        protected_names=compute_protected,
+    )
+    assert first.swept is True
+    assert first.deleted == 1
+    assert (root / "decision-keep-001").is_dir()
+    assert not (root / "decision-drop-002").exists()
+    assert calls == 1
+
+    second = maybe_prune_context_delivery_root(
+        root,
+        min_age_seconds=60.0,
+        keep_recent_per_prefix=0,
+        min_sweep_interval_seconds=300.0,
+        now=now + 10.0,
+        protected_names=compute_protected,
+    )
+    assert second.swept is False
+    assert second.skipped_reason == "throttled"
+    assert calls == 1
+
+
+def test_fast_path_token_extraction_preserves_symlink_relative_and_prefix_boundaries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import loopx.cli_commands.context_delivery_retention as retention_mod
+
+    root = tmp_path / "context-delivery"
+    root.mkdir(mode=0o700)
+    target_dir = root / "decision-sym-target"
+    target_dir.mkdir(mode=0o700)
+    target_file = target_dir / "decision.json"
+    target_file.write_text("{}", encoding="utf-8")
+    manager_dir = root / "manager-context-abc"
+    manager_dir.mkdir(mode=0o700)
+
+    sibling_root = tmp_path / "context-delivery-other"
+    sibling_dir = sibling_root / "decision-sibling"
+    sibling_dir.mkdir(parents=True, mode=0o700)
+
+    work_dir = tmp_path / "cwd"
+    work_dir.mkdir(mode=0o700)
+    cwd_symlink = work_dir / "linked-decision"
+    cwd_symlink.symlink_to(target_file)
+
+    abs_root, resolved_root = retention_mod._resolved_variants(root)
+    monkeypatch.chdir(work_dir)
+    cache: dict[str, str | None] = {}
+
+    assert (
+        retention_mod._extract_dir_name_from_path_token(
+            "linked-decision", abs_root=abs_root, resolved_root=resolved_root, token_cache=cache
+        )
+        == "decision-sym-target"
+    )
+    assert (
+        retention_mod._extract_dir_name_from_path_token(
+            str(target_file).replace("/", "//"),
+            abs_root=abs_root,
+            resolved_root=resolved_root,
+            token_cache=cache,
+        )
+        == "decision-sym-target"
+    )
+    assert (
+        retention_mod._extract_dir_name_from_path_token(
+            str(manager_dir / "packet.json"),
+            abs_root=abs_root,
+            resolved_root=resolved_root,
+            token_cache=cache,
+        )
+        == "manager-context-abc"
+    )
+    assert (
+        retention_mod._extract_dir_name_from_path_token(
+            str(sibling_dir / "decision.json"),
+            abs_root=abs_root,
+            resolved_root=resolved_root,
+            token_cache=cache,
+        )
+        is None
+    )
+    assert (
+        retention_mod._extract_dir_name_from_path_token(
+            "--goal-id", abs_root=abs_root, resolved_root=resolved_root, token_cache=cache
+        )
+        is None
+    )
+    assert cache["--goal-id"] is None
+    assert cache["linked-decision"] == "decision-sym-target"

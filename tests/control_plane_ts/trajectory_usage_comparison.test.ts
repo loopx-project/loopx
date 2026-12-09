@@ -1,8 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {readFileSync} from 'node:fs';
+import {fileURLToPath} from 'node:url';
 import {summarizeTrajectoryCodexUsage} from '../../loopx/control_plane/capabilities/trajectory_codex_usage.ts';
 import {compareTrajectoryUsage, type TrajectoryUsageCapture} from '../../loopx/control_plane/capabilities/trajectory_usage_comparison.ts';
+import {legacyDashboardPath} from './legacy_dashboard_paths.ts';
+
+const repoRoot = fileURLToPath(new URL('../../', import.meta.url));
 
 const tokens = (input: number, cached = 0, output = 1) => ({input_tokens: input, cached_input_tokens: cached,
   cache_write_input_tokens: 0, output_tokens: output, reasoning_output_tokens: 0, total_tokens: input + output});
@@ -142,7 +146,7 @@ test('comparison uses sums, preserves partial attribution, and reports a falling
 });
 
 test('four real native prefixes retain the Bench owner counts, missing text attribution and the Codec counterexample', () => {
-  const fixture = JSON.parse(readFileSync(new URL('../../apps/presentation/dashboard/src/data/fixtures/research-usage-real-captures.json', import.meta.url), 'utf8'));
+  const fixture = JSON.parse(readFileSync(legacyDashboardPath(repoRoot, 'src/data/fixtures/research-usage-real-captures.json'), 'utf8'));
   const packs: TrajectoryUsageCapture[] = fixture.packs;
   assert.equal(packs.length, 4);
   assert.deepEqual(packs.map(p => p.solver_usage!.projection.request_coverage!.status === 'verified'

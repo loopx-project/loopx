@@ -56,7 +56,7 @@ def prune_context_delivery_before_allocate(
     maybe_prune_context_delivery_root(
         root,
         runtime_root=runtime_root,
-        protected_names=protected_context_delivery_names(root, value),
+        protected_names=lambda: protected_context_delivery_names(root, value),
     )
 
 
@@ -70,6 +70,8 @@ def capture_context_recovery(
         index_and_select=index_and_select,
         before_allocate=prune_context_delivery_before_allocate,
     )
+
+
 def apply_context_machine_options(
     args: argparse.Namespace, *, registry_path: Path, runtime_root_arg: str | None,
     heartbeat: bool = False,

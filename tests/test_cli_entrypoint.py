@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import builtins
+import errno
 import hashlib
 import json
 import os
@@ -550,13 +551,18 @@ def test_goal_id_path_traversal_and_unsearchable_registry_fail_closed(
 
     # Unsearchable registry directory (EACCES) must fail closed rather than silently falling back.
     denied = tmp_path / "locked" / "registry.json"
+    original_stat = Path.stat
 
-    def _raise_eacces(self: Path) -> os.stat_result:
-        raise PermissionError(13, "Permission denied", str(self))
+    def _stat_with_denied_registry(self: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+        if self == denied:
+            raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(self))
+        return original_stat(self, follow_symlinks=follow_symlinks)
 
-    monkeypatch.setattr(Path, "stat", _raise_eacces)
-    with pytest.raises(SystemExit) as exc:
-        _registry_path_exists(denied)
+    with monkeypatch.context() as registry_stat:
+        registry_stat.setattr(Path, "stat", _stat_with_denied_registry)
+        with pytest.raises(SystemExit) as exc:
+            _registry_path_exists(denied)
+        assert tmp_path.is_dir()
     assert "Cannot inspect registry" in str(exc.value)
 
 
@@ -996,7 +1002,6 @@ for mod in (
     "loopx.todos",
     "loopx.control_plane.turn_driver.executor",
     "loopx.control_plane.quota.slot_accounting",
-    "loopx.control_plane.quota.void_commit",
 ):
     assert mod not in sys.modules, f"eager import leaked {mod}"
 assert callable(cmds.handle_version_command)

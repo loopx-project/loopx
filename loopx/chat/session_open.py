@@ -23,7 +23,7 @@ from collections.abc import Callable, Mapping, Sequence
 from contextlib import nullcontext
 from pathlib import Path
 import threading
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from ..attached_session import (
     managed_session_goal_commit,
@@ -303,6 +303,22 @@ def _supports_live_model_id(adapter: object) -> bool:
 
     return isinstance(adapter, (ACPStdioAdapter, CodexAppServerAdapter, OarChatAdapter)) or (
         getattr(adapter, "adapter_kind", None) == "antigravity_ls"
+    )
+
+
+def _current_model_id(adapter: object) -> str | None:
+    return cast(str | None, getattr(adapter, "current_model_id", None))
+
+
+def _has_unconfirmed_oar_abort_turn(
+    current: ChatRuntimeAdapter | None,
+    active: Mapping[str, Any] | None,
+) -> bool:
+    return (
+        current is not None
+        and active is not None
+        and active.get("status") == "interrupting"
+        and active.get("error_code") == "oar_abort_unconfirmed"
     )
 
 
@@ -840,6 +856,7 @@ class ChatSessionLifecycleMixin:
             raise CodexChatAgentError(
                 "The attached host Session must be served by its existing host bridge.",
                 error_code="attached_session_requires_host_bridge",
+                gate=None,
             )
         # Session open and resume preserve the same admitted, unstarted request.
         active_id = session.get("active_turn_id")
@@ -985,7 +1002,9 @@ class ChatSessionLifecycleMixin:
         with self.lock:
             current = self.adapters.get(session_id)
             manager_profile_changed = NativeHistoryRestoration.manager_profile_changed(session, manager_runtime)
-            if (
+            if _has_unconfirmed_oar_abort_turn(current, active):
+                reusable = current
+            elif (
                 current is not None
                 and current.healthcheck()
                 and not manager_profile_changed
@@ -1191,11 +1210,11 @@ class ChatSessionLifecycleMixin:
                     check_route_configuration()
                 self.loopx_mode.commit_recovery(session_id, native_recovery)
                 if native_account_epoch is not None:
-                    adapter._native_account_epoch = native_account_epoch
+                    setattr(adapter, "_native_account_epoch", native_account_epoch)
                 with self.lock:
                     self.adapters[session_id] = adapter
                 if not quota_route and _supports_live_model_id(adapter):
-                    self.store.update_session(session_id, agent_model_id=adapter.current_model_id, **observed_settings)
+                    self.store.update_session(session_id, agent_model_id=_current_model_id(adapter), **observed_settings)
                 if session.get("agent_id") == "codex" and session.get("codex_home") is None:
                     # A legacy session is bound only after successful upstream resume,
                     # not when a service happens to start in a new environment.
@@ -1231,7 +1250,7 @@ class ChatSessionLifecycleMixin:
                             agent_id=selected_agent, executor_endpoint_id=selected_agent,
                             adapter_kind="codex_app_server" if selected_agent == "codex" else "antigravity_ls",
                             upstream_mode="chat" if selected_agent == "codex" else "default",
-                            agent_model_id=adapter.current_model_id, **observed_settings,
+                            agent_model_id=_current_model_id(adapter), **observed_settings,
                             manager_quota_block=quota_route["blocked_primary"], metadata_review=metadata_fallback,
                             answer_review_admission=answer_fallback, quota_recovery=quota_fallback,
                             preparation_recovery_attempt=preparation_attempt if preparation_retry else None,
@@ -1326,7 +1345,11 @@ class ChatSessionLifecycleMixin:
                 current = self.adapters.get(session_id)
                 adapter_healthy = current is not None and current.healthcheck()
                 active = self.store.load_turn(session_id, session["active_turn_id"]) if session.get("active_turn_id") else None
-                preserve_active = adapter_healthy or self._has_live_turn_worker(session, active)
+                preserve_active = (
+                    adapter_healthy
+                    or _has_unconfirmed_oar_abort_turn(current, active)
+                    or self._has_live_turn_worker(session, active)
+                )
             with goal_commit():
                 session, active_turn_preserved = self.store.prepare_managed_session_resume(
                     session_id, preserve_active_turn=preserve_active)

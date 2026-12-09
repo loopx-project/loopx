@@ -13,13 +13,16 @@ import {readQuotaSettlementSnapshot, settledTodoWritebackFromSnapshot, validateQ
 import {normalizeHeartbeatReplanObligationId, normalizeHeartbeatTodoId} from "../quota/heartbeat_receipt_identity.ts";
 import type {QuotaProjectionScope} from "../quota/source_admission.ts";
 import {LIVE_STRIDE_STRATEGY, normalizeRecordedStrideDecision, normalizeStrideStrategy, projectStrideExploreBasis, STRIDE_REVIEW_REFERENCE_LIMIT} from "./stride_policy.ts";
-import {passesMetaGoalVerification, selectOrdinaryWorkYardstick, settledMetaGoalVerification,
-  type MetaGoalMeasurementBasis} from "./meta_goal_measurements.ts";
+import {hasMetaGoalVerificationValue, matchesQuestionYardstick, passesMetaGoalVerification,
+  selectOrdinaryWorkYardstick, settledMetaGoalVerification, settledMetaGoalVerificationEvidence,
+  type MetaGoalMeasurementBasis, type MetaGoalVerification} from "./meta_goal_measurements.ts";
 import {PROGRESS_RESULT_CLASSES} from "./replan_history.ts";
 import {MATERIAL_DELIVERY_OUTCOMES} from "./delivery_outcome.ts";
 import {EXPLORE_RESULT_ATTACHMENT_SCHEMA} from "../capabilities/explore_context_delivery.ts";
 import {projectUnconditionedBlockedReview, readBlockedReviewRevision,
   UNCONDITIONED_BLOCKED_BACKLOG} from "../todos/backlog_hygiene.ts";
+import {extractTriagedBacklogHygieneDigests, projectTodoBacklogHygieneTriage,
+  validateTodoBacklogHygieneReport} from "../todos/backlog_hygiene.ts";
 
 const CONTEXT_SCHEMA = "replan_context_v0";
 // Replan is an infrequent decision, not the ordinary guard's display window.
@@ -428,6 +431,7 @@ function hydrateMetaGoal(scoped: JsonObject[], index: number, current: MetaGoalD
 }
 
 type MetaGoalWork = {ref: string; row: JsonObject; writeback: JsonObject; position: number};
+type MetaGoalWorkVerification = {item: MetaGoalWork; result: MetaGoalVerification};
 
 function* metaGoalWorkEvidence(
   scoped: JsonObject[], todoId: unknown, after: JsonObject, settled: SettledTodoWork | undefined,
@@ -446,18 +450,57 @@ function* metaGoalWorkEvidence(
   }
 }
 
-/** Read in append order, newest first, for the lifetime of this question. */
-function* currentCandidateVerifications(
-  work: Iterable<MetaGoalWork>, questionRef: string, basis: MetaGoalMeasurementBasis,
+/** Equivalent verification evidence retains its first qualified work receipt. */
+function settledQuestionVerifications(
+  recorded: MetaGoalDecision, scoped: JsonObject[],
   settled: SettledTodoWork | undefined,
-) {
-  const seen = new Set<string>();
-  for (const item of work) {
-    const result = settledMetaGoalVerification(item.writeback, questionRef, basis, settled?.readExecutedMeasurements);
-    if (!result || seen.has(result.candidate_ref)) continue;
-    seen.add(result.candidate_ref);
-    yield {item, result};
+): ReadonlyMap<string, MetaGoalWorkVerification> {
+  const {question} = recorded;
+  const basis = recorded.goal.measurement_basis as MetaGoalMeasurementBasis | undefined;
+  if (recorded.goal.resolution || !question || !basis?.verification || !settled?.readExecutedMeasurements) return new Map();
+  const byResult = new Map<string, MetaGoalWorkVerification>();
+  for (const item of metaGoalWorkEvidence(scoped, recorded.goal.todo_id, question.row, settled)) {
+    const verification = settledMetaGoalVerificationEvidence(item.writeback, question.ref, basis, settled.readExecutedMeasurements);
+    if (!verification) continue;
+    const {result, replayKey} = verification;
+    // The iterator is newest first. Put equivalent evidence back in its original position.
+    byResult.delete(replayKey);
+    byResult.set(replayKey, {item, result});
   }
+  return new Map([...byResult.values()].map(verification => [verification.item.ref, verification]));
+}
+
+function* currentCandidateVerifications(verifications: Iterable<MetaGoalWorkVerification>) {
+  const seen = new Set<string>();
+  for (const verification of verifications) {
+    const {result} = verification;
+    if (seen.has(result.candidate_ref)) continue;
+    seen.add(result.candidate_ref);
+    yield verification;
+  }
+}
+
+/** Keep the latest verification and prefer a current passing proof for the compared candidate. */
+function* latestAndPassingVerifications(
+  verifications: Iterable<MetaGoalWorkVerification>, basis: MetaGoalMeasurementBasis, comparedCandidate?: string,
+) {
+  const candidates = currentCandidateVerifications(verifications);
+  const latest = candidates.next();
+  if (latest.done) return;
+  yield latest.value;
+  const latestPasses = passesMetaGoalVerification(latest.value.result, basis);
+  const preferred = comparedCandidate === latest.value.result.candidate_ref ? undefined : comparedCandidate;
+  if (latestPasses && !preferred) return;
+  let fallback: MetaGoalWorkVerification | undefined;
+  for (const verification of candidates) {
+    if (!passesMetaGoalVerification(verification.result, basis)) continue;
+    if (!preferred || verification.result.candidate_ref === preferred) {
+      yield verification;
+      return;
+    }
+    if (!latestPasses && !fallback) fallback = verification;
+  }
+  if (fallback) yield fallback;
 }
 
 function sharedDecisionCitations(path: unknown, stride: JsonObject | null): string[] {
@@ -479,8 +522,8 @@ function metaGoalCitations(
   const passing = new Set<string>();
   if (question && basis && (refs?.length ?? shared.length)) {
     const requested = new Set(refs ?? shared);
-    const candidates = metaGoalWorkEvidence(scoped, goal.todo_id, question.row, settled);
-    for (const {item, result} of currentCandidateVerifications(candidates, question.ref, basis, settled)) {
+    const verifications = settledQuestionVerifications(prior, scoped, settled);
+    for (const {item, result} of currentCandidateVerifications(verifications.values())) {
       if (!(requested.has(item.ref) || !refs && requested.has(workEvidenceRef(item.row))) ||
           !passesMetaGoalVerification(result, basis)) continue;
       passing.add(item.ref);
@@ -548,9 +591,11 @@ function settledMeasurementPreview(
 
 function metaGoalEvidencePreview(
   recorded: MetaGoalDecision, scoped: JsonObject[], settled: SettledTodoWork | undefined, measurements?: ExploreMeasurements,
-): JsonObject[] {
-  if (recorded.goal.resolution) return [];
+  verifications = settledQuestionVerifications(recorded, scoped, settled),
+): {evidence: JsonObject[]; passingRef?: string} {
+  if (recorded.goal.resolution) return {evidence: []};
   let remainingBytes = META_GOAL_MEASUREMENT_BYTES;
+  let passingRef: string | undefined;
   const limit = 6;
   let visible: MetaGoalWork[] = [];
   for (const item of metaGoalWorkEvidence(scoped, recorded.goal.todo_id, recorded.row, settled)) {
@@ -558,16 +603,11 @@ function metaGoalEvidencePreview(
     if (visible.length === limit) break;
   }
   const basis = recorded.goal.measurement_basis as MetaGoalMeasurementBasis | undefined;
-  const question = basis?.verification ? recorded.question : undefined;
-  if (question && basis) {
+  if (basis && verifications.size) {
     const selected = new Map<string, MetaGoalWork>();
-    const work = metaGoalWorkEvidence(scoped, recorded.goal.todo_id, question.row, settled);
-    for (const {item, result} of currentCandidateVerifications(work, question.ref, basis, settled)) {
-      if (selected.size === 0) selected.set(item.ref, item);
-      if (passesMetaGoalVerification(result, basis)) {
-        selected.set(item.ref, item);
-        break;
-      }
+    for (const {item, result} of latestAndPassingVerifications(verifications.values(), basis)) {
+      selected.set(item.ref, item);
+      if (!passingRef && passesMetaGoalVerification(result, basis)) passingRef = item.ref;
     }
     for (const item of visible) {
       if (selected.size === limit) break;
@@ -576,11 +616,10 @@ function metaGoalEvidencePreview(
     visible = [...selected.values()].sort((a, b) => b.position - a.position);
   }
   const latestDecision = Number(objectOrNull(recorded.row._source_facts)?.history_position);
-  return visible.map(({ref, row, writeback, position}) => {
+  const evidence = visible.map(({ref, row, writeback, position}) => {
     const preview: JsonObject = {evidence_ref: ref, generated_at: row.generated_at, delivery_outcome: row.delivery_outcome,
       result_class: objectOrNull(row.progress_observation)?.result_class ?? null};
-    const result = question && basis
-      ? settledMetaGoalVerification(writeback, question.ref, basis, settled?.readExecutedMeasurements) : undefined;
+    const result = verifications.get(ref)?.result;
     if (result) preview.verification_result = result;
     // Only the writeback returned by the settlement owner can supply values.
     // A later standalone Explore finding can reuse its Turn ID.
@@ -592,6 +631,7 @@ function metaGoalEvidencePreview(
     }
     return preview;
   });
+  return {evidence, passingRef};
 }
 
 function metaGoalView(recorded: MetaGoalDecision): JsonObject {
@@ -599,6 +639,83 @@ function metaGoalView(recorded: MetaGoalDecision): JsonObject {
     agent_id: recorded.row.agent_id, meta_goal: recorded.goal, ...(recorded.question ? {question_ref: recorded.question.ref} : {}),
     action: recorded.stride.action, next_probe: recorded.stride.next_probe,
     ...(recorded.evidenceUnavailable ? {evidence_unavailable: true} : {})};
+}
+
+function nextYardstickProbe(
+  cue: JsonObject, verifications: ReadonlyMap<string, MetaGoalWorkVerification>, basis: MetaGoalMeasurementBasis,
+): JsonObject | undefined {
+  if (!Array.isArray(cue.labeled_comparison_points)) return undefined;
+  for (const {result} of currentCandidateVerifications(verifications.values())) {
+    if (passesMetaGoalVerification(result, basis)) return undefined;
+  }
+  const attempts = [...verifications.values()];
+  const completed = new Set(attempts.filter(({result}) => hasMetaGoalVerificationValue(result))
+    .map(({result}) => result.candidate_ref));
+  const direction = basis.authoritative.higher_is_better ? -1 : 1;
+  const awaiting = cue.labeled_comparison_points.map(objectOrNull).filter((point): point is JsonObject & {value: number} =>
+    typeof point?.candidate_ref === "string" && typeof point.label === "string" &&
+    typeof point.finding_id === "string" && typeof point.evidence_ref === "string" &&
+    typeof point.value === "number" && Number.isFinite(point.value) && !completed.has(point.candidate_ref))
+    .sort((left, right) => direction * (left.value - right.value));
+  const [best, runnerUp] = awaiting;
+  if (!best || best.value === runnerUp?.value) return undefined;
+  const previous = attempts.find(({result}) => result.candidate_ref === best.candidate_ref);
+  // Any valid measurement for this candidate would already exclude it above.
+  return previous ? {...best, latest_verification: {evidence_ref: previous.item.ref, verification_result: previous.result}} : best;
+}
+
+function publicYardstickCues(cues: unknown[]): unknown[] {
+  return cues.map(raw => {
+    const cue = objectOrNull(raw);
+    if (!cue || (!Object.hasOwn(cue, "candidate_labels") && !Object.hasOwn(cue, "labeled_comparison_points"))) return raw;
+    const {candidate_labels: _labels, labeled_comparison_points: _points, ...published} = cue;
+    return published;
+  });
+}
+
+/** Apply settled verification to the ranked candidates for this same question. */
+function qualifyYardstickComparisons(
+  cues: unknown, question: JsonObject, verifications: ReadonlyMap<string, MetaGoalWorkVerification>,
+): unknown[] | undefined {
+  const goal = objectOrNull(question.meta_goal);
+  const basis = goal?.measurement_basis as MetaGoalMeasurementBasis | undefined;
+  if (!Array.isArray(cues) || !basis?.verification || !verifications.size || goal?.resolution) return undefined;
+  // An unavailable value or a process error cannot overturn a measured exclusion.
+  const measured = [...verifications.values()].filter(({result}) => hasMetaGoalVerificationValue(result));
+  const rejected = [...currentCandidateVerifications(measured)].filter(({result}) => !passesMetaGoalVerification(result, basis));
+  if (!rejected.length) return undefined;
+  let changed = false;
+  const qualified = cues.map(raw => {
+    const cue = objectOrNull(raw);
+    if (!cue || cue.todo_id !== goal?.todo_id || !matchesQuestionYardstick(question, cue)) return raw;
+    const leader = typeof cue.comparison_candidate_ref === "string" ? cue.comparison_candidate_ref : undefined;
+    const rejectedLeader = leader ? rejected.find(({result}) => result.candidate_ref === leader) : undefined;
+    // A complete failed check remains sufficient for an exact declared
+    // candidate. Sample points supply rank only for the pending probes.
+    const labels = cue.candidate_labels ?? cue.labeled_comparison_points;
+    const labeled = Array.isArray(labels) ? labels : [];
+    const compared = new Set(labeled.map(point => objectOrNull(point)?.candidate_ref));
+    const observed = rejectedLeader ?? rejected.find(({result}) => compared.has(result.candidate_ref));
+    if (!observed) return raw;
+    const {item, result} = observed;
+    const next = nextYardstickProbe(cue, verifications, basis);
+    if (!rejectedLeader && !next) return raw;
+    const {comparison_candidate_ref: _leader, comparison_cue: _comparison, cue: _action, ...source} = cue;
+    let guidance = "The sampled candidate is outside the original threshold in its latest completed verification.";
+    if (next) {
+      const label = JSON.stringify(next.label);
+      const reason = next.latest_verification
+        ? `The previous check for ${label} did not produce a valid measurement. Use its settled receipt to decide whether to retry the check.`
+        : `Try ${label} for the next bounded full check. It leads the labeled samples still awaiting a full check.`;
+      guidance = `${reason} The original threshold decides acceptance.`;
+    }
+    changed = true;
+    return {...source, ...(leader && !rejectedLeader ? {comparison_candidate_ref: leader} : {}),
+      rejected_candidate: {candidate_ref: result.candidate_ref, evidence_ref: item.ref},
+      comparison_cue: guidance,
+      ...(next ? {next_probe_candidate: next} : {})};
+  });
+  return changed ? qualified : undefined;
 }
 
 function todoMetaGoal(
@@ -613,22 +730,23 @@ function todoMetaGoal(
     const current = metaGoalView(previous);
     const basis = previous.goal.measurement_basis as MetaGoalMeasurementBasis | undefined;
     const showVerification = request.include_evidence === "latest_verification" || request.include_evidence === true;
+    const verifications = showVerification && !previous.goal.resolution
+      ? settledQuestionVerifications(previous, scoped, settled) : new Map<string, MetaGoalWorkVerification>();
     if (showVerification && !previous.goal.resolution && previous.question && basis?.verification) {
       if (!settled) current.evidence_unavailable = true;
       const candidate = request.include_evidence === "latest_verification" && agent
         ? selectOrdinaryWorkYardstick(request.yardstick_sources, {goalId: goal, agentId: agent, todoId}, current)
           ?.comparisonCandidateRef
         : undefined;
-      const work = metaGoalWorkEvidence(scoped, todoId, previous.question.row, settled);
-      for (const {item, result} of currentCandidateVerifications(work, previous.question.ref, basis, settled)) {
+      for (const {item, result} of latestAndPassingVerifications(verifications.values(), basis, candidate)) {
         const verification = {evidence_ref: item.ref, verification_result: result};
-        const latest = current.latest_verification === undefined;
-        if (latest) current.latest_verification = verification;
+        if (current.latest_verification !== undefined) {
+          current.current_passing_verification = verification;
+          break;
+        }
+        current.latest_verification = verification;
+        // Full Todo detail already includes any other passing result in its evidence preview.
         if (request.include_evidence === true) break;
-        if (candidate && result.candidate_ref !== candidate) continue;
-        const passing = passesMetaGoalVerification(result, basis);
-        if (passing && !latest) current.current_passing_verification = verification;
-        if (candidate || passing) break;
       }
     }
     if (request.include_evidence === true) {
@@ -643,14 +761,18 @@ function todoMetaGoal(
         }
         const writeback = basis?.verification ? settled?.read(row) : null;
         if (basis?.verification && !writeback) current.evidence_unavailable = true;
-        const verification = writeback && basis && questionRef ? settledMetaGoalVerification(writeback, questionRef, basis, settled?.readExecutedMeasurements) : undefined;
+        // A resolved question retains the exact citations it originally accepted.
+        const verification = previous.goal.resolution && writeback && basis && questionRef
+          ? settledMetaGoalVerification(writeback, questionRef, basis, settled?.readExecutedMeasurements)
+          : verifications.get(ref)?.result;
         return {evidence_ref: ref, generated_at: row.generated_at, summary: row.recommended_action ?? row.health_check ?? row.classification ?? null,
           ...(verification ? {verification_result: verification} : {})};
       });
-      current.subsequent_evidence = metaGoalEvidencePreview(previous, scoped, settled);
+      current.subsequent_evidence = metaGoalEvidencePreview(previous, scoped, settled, undefined, verifications).evidence;
       if (!settled && !previous.goal.resolution) current.evidence_unavailable = true;
     }
-    return {current};
+    const workYardsticks = qualifyYardstickComparisons(request.work_yardsticks, current, verifications);
+    return {current, ...(workYardsticks ? {work_yardsticks: workYardsticks} : {})};
   }
 
   const todo = requireJsonObject(request.todo, "canonical meta-goal Todo");
@@ -678,9 +800,9 @@ function todoMetaGoal(
 
 function projectTodoMetaGoals(
   rows: JsonObject[], request: JsonObject, goal: string, agent: string,
-  settled: SettledTodoWork | undefined, measurements?: ExploreMeasurements,
-): JsonObject[] {
-  if (!rows.some(row => metaGoalTodoId(row) !== undefined)) return [];
+  settled: SettledTodoWork | undefined, measurements: ExploreMeasurements | undefined, workYardsticks: unknown,
+): {entries: JsonObject[]; workYardsticks?: unknown[]} {
+  if (!rows.some(row => metaGoalTodoId(row) !== undefined)) return {entries: []};
   const scoped = orderedDecisionRows(rows, request.goal_facts, true);
   const eligible = objects(request.todo_items, "Todo source").filter(todo => eligibleMetaGoalTodo(todo, goal, agent));
   const decisions = metaGoalDecisions(scoped, new Set(eligible.map(todo => todo.todo_id)), settled);
@@ -690,11 +812,17 @@ function projectTodoMetaGoals(
   if (preferred && !preferred.goal.resolution && !displayed.includes(preferred)) {
     displayed[displayed.length - 1] = preferred;
   }
-  return displayed.map(recorded => ({
-    ...metaGoalView(recorded),
-    evidence: metaGoalEvidencePreview(recorded, scoped, settled, measurements),
-    ...(!settled && !recorded.goal.resolution ? {evidence_unavailable: true} : {}),
-  }));
+  let qualified: unknown[] | undefined;
+  const entries = displayed.map(recorded => {
+    const entry = metaGoalView(recorded);
+    const verifications = settledQuestionVerifications(recorded, scoped, settled);
+    qualified = qualifyYardstickComparisons(qualified ?? workYardsticks, entry, verifications) ?? qualified;
+    const {evidence, passingRef} = metaGoalEvidencePreview(recorded, scoped, settled, measurements, verifications);
+    return {...entry, evidence,
+      ...(passingRef ? {current_passing_verification_ref: passingRef} : {}),
+      ...(!settled && !recorded.goal.resolution ? {evidence_unavailable: true} : {})};
+  });
+  return {entries, workYardsticks: qualified};
 }
 
 /** Reserve one source-ordered observation per displayed planned Todo before
@@ -1044,6 +1172,9 @@ export function validateReplanContext(value: unknown): JsonObject {
       }
     }
   }
+  if (context.todo_backlog_hygiene !== undefined) {
+    validateTodoBacklogHygieneReport(context.todo_backlog_hygiene);
+  }
   return context;
 }
 
@@ -1283,10 +1414,48 @@ export function projectReplanContext(
   if (evidenceReadTemplate) for (const row of shown) delete row.read_action;
   const core = projectCoreGoal(request.goal_facts);
   const exploreBasis = projectStrideExploreBasis(request.explore_context, goal, agent);
+  const workYardsticks = exploreBasis?.work_yardsticks;
+  if (exploreBasis && Array.isArray(workYardsticks)) exploreBasis.work_yardsticks = publicYardstickCues(workYardsticks);
   const followthrough = agent
     ? decisionFollowthrough(rows, request.goal_facts, request.from_full_index === true, request.todo_items) : null;
-  const todoMetaGoals = agent && request.todo_items != null
-    ? projectTodoMetaGoals(rows, request, goal, agent, settled, measurements) : [];
+  const metaGoalProjection = agent && request.todo_items != null
+    ? projectTodoMetaGoals(rows, request, goal, agent, settled, measurements, workYardsticks) : undefined;
+  const todoMetaGoals = metaGoalProjection?.entries ?? [];
+  let todoBacklogHygiene: JsonObject | null = null;
+  if (request.todo_items != null) {
+    const todoItems = objects(request.todo_items, "Todo source");
+    let observedAt: string;
+    if (request.observed_at !== undefined && request.observed_at !== null) {
+      observedAt = requireNonEmptyString(request.observed_at, "observed_at");
+    } else if (rows.length > 0) {
+      observedAt = String(rows[0]!.generated_at);
+    } else {
+      observedAt = new Date().toISOString();
+    }
+    const explicitDigests = request.triaged_backlog_hygiene_digests == null
+      ? []
+      : Array.isArray(request.triaged_backlog_hygiene_digests)
+        ? request.triaged_backlog_hygiene_digests.filter((entry): entry is string => typeof entry === "string")
+        : (() => { throw new EffectRuntimeRequestError("triaged_backlog_hygiene_digests must be an array"); })();
+    const priorTriagedDigests = [
+      ...new Set([...extractTriagedBacklogHygieneDigests(rows, agent), ...explicitDigests]),
+    ];
+    try {
+      todoBacklogHygiene = projectTodoBacklogHygieneTriage({
+        todos: todoItems,
+        options: {
+          observed_at: observedAt,
+          agent_id: agent,
+          max_findings: 16,
+        },
+        prior_triaged_digests: priorTriagedDigests,
+      }) as unknown as JsonObject;
+    } catch (error) {
+      throw new EffectRuntimeRequestError(
+        error instanceof Error ? error.message : String(error),
+      );
+    }
+  }
   const reviewTrigger = Array.isArray(obligation?.triggers) ? obligation.triggers.map(objectOrNull)
     .find(trigger => trigger?.kind === UNCONDITIONED_BLOCKED_BACKLOG) : null;
   const reviewRevision = typeof reviewTrigger?.frontier_revision === "string"
@@ -1296,9 +1465,10 @@ export function projectReplanContext(
     ? projectUnconditionedBlockedReview(request.todo_items, agent, request.backlog_observed_at,
       new Set(), reviewRevision)
     : null;
+  const triageRecommended = objectOrNull(todoBacklogHygiene?.replan_triage_hint)?.triage_recommended === true;
   // The selected review's source can add compact numerical readback. Keep the
   // decision identity on its existing question and qualified history refs.
-  const metaGoalBasis = todoMetaGoals.map(entry => ({...entry,
+  const metaGoalBasis = todoMetaGoals.map(({current_passing_verification_ref: _passingRef, ...entry}) => ({...entry,
     evidence: (entry.evidence as JsonObject[]).map(({measurement_preview: _measurements, verification_result: _verification, ...evidence}) => evidence)}));
   const contextId = "replan-context-" + digest({goal, agent, obligationId, core, ledger, shown, frontier,
     ...(evidenceReadTemplate ? {evidence_read_action_template: evidenceReadTemplate} : {}),
@@ -1306,7 +1476,9 @@ export function projectReplanContext(
     ...(followthrough ? {decision_followthrough: followthrough} : {}),
     ...(backlogReview && reviewRevision ? {backlog_review_revision: backlogReview.frontier_revision} : {}),
     ...(metaGoalBasis.length ? {todo_meta_goals: metaGoalBasis} : {}),
-    ...(exploreBasis ? {explore_basis: exploreBasis} : {})});
+    ...(exploreBasis ? {explore_basis: exploreBasis} : {}),
+    ...(triageRecommended && typeof todoBacklogHygiene?.summary_digest === "string"
+      ? {todo_backlog_hygiene_digest: todoBacklogHygiene.summary_digest} : {})});
   const context: JsonObject = {
     schema_version: CONTEXT_SCHEMA, context_id: contextId, goal_id: goal, agent_id: agent,
     obligation_id: obligationId, evidence_source: "compact_run_history", delivery: "host_projected",
@@ -1325,7 +1497,9 @@ export function projectReplanContext(
     ...backlogReview,
     truncated_finding_count: reviewTrigger?.truncated_finding_count ?? backlogReview.truncated_finding_count,
   };
-  if (exploreBasis) context.explore_basis = exploreBasis;
+  if (todoBacklogHygiene) context.todo_backlog_hygiene = todoBacklogHygiene;
+  if (exploreBasis) context.explore_basis = metaGoalProjection?.workYardsticks
+    ? {...exploreBasis, work_yardsticks: publicYardstickCues(metaGoalProjection.workYardsticks)} : exploreBasis;
   // Source-replayed supplemental pages qualify a proposal, not a new admission
   // context. They must not change the original context or bounded basis IDs.
   if (exploreBasis?.availability === "available" && request.explore_context != null) {
@@ -1340,5 +1514,8 @@ export function projectReplanContext(
   if (obligation) context.delivery_receipt = {schema_version: "replan_context_delivery_receipt_v0",
       context_id: contextId, obligation_id: obligationId, status: "delivered",
       delivered_by: "quota_host_projection"};
+  if (context.todo_backlog_hygiene !== undefined) {
+    validateTodoBacklogHygieneReport(context.todo_backlog_hygiene);
+  }
   return context;
 }

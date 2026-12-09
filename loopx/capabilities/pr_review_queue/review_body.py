@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from collections.abc import Iterator
 from dataclasses import dataclass
+from html.parser import HTMLParser
 from typing import Any
 
 from ...public_safe_text import (
@@ -15,6 +16,7 @@ from ...public_safe_text import (
     mask_http_url_paths,
 )
 from ...reasoning_effort import REASONING_EFFORTS
+from .markdown_images import FENCE_CLOSE, FENCE_OPEN, visible_inline_html_containers, visible_markdown_lines
 
 # Presentation aliases share the existing canonical section ids. They do not
 # broaden evidence matching to arbitrary headings that contain a Chinese word.
@@ -26,8 +28,6 @@ REVIEW_SECTION_TITLES = {
     "我的整体评价": "我的整体评价 / Verdict",
 }
 REQUIRED_FINAL_SECTIONS = list(REVIEW_SECTION_TITLES)
-FENCE_OPEN = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
-FENCE_CLOSE = re.compile(r"^ {0,3}(`{3,}|~{3,})[ \t]*$")
 AUTHOR_OWNED_APPROVAL_FALLBACK_TITLE = (
     "Approval conclusion (author-owned PR; GitHub blocks formal self-approval)"
 )
@@ -35,6 +35,11 @@ AUTHOR_OWNED_REQUEST_CHANGES_FALLBACK_TITLE = (
     "Request changes conclusion (author-owned PR; GitHub blocks formal self-review)"
 )
 REVIEWER_DECLARATION_SOURCES = ("runtime_reported", "self_reported")
+REVIEW_PROFILE_DIGEST_MARKER = "Review profile digest:"
+_REVIEW_PROFILE_DIGEST_VALUE = re.compile(r"^sha256:[0-9a-f]{64}$")
+_REVIEW_PROFILE_DIGEST_LINE = re.compile(
+    r"(?i)^(?:[-*]\s+)?(?:review\s+)?profile\s+digest\s*:\s*(.+?)\s*$"
+)
 _PRIVATE_VERIFY_TREE_PACK_PATH_PATTERN = re.compile(
     r"(?i)(?<![A-Za-z0-9_.-])"
     r"(?:loopx-verify-trees[/\\]+packs|private[-_]?verify[-_]?trees[/\\]+packs)"
@@ -89,6 +94,30 @@ class PublishedModelDeclaration:
     has_model_actor: bool
 
 
+@dataclass(frozen=True)
+class PublishedReviewProfileDigest:
+    status: str  # "bound" | "missing" | "ambiguous" | "invalid"
+    digest: str | None = None
+
+
+def parse_published_review_profile_digest(body: str) -> PublishedReviewProfileDigest:
+    """Parse the single explicit visible Review profile digest binding line."""
+    values: list[str] = []
+    for line in _visible_lines(body):
+        cleaned = line.strip().replace("**", "")
+        match = _REVIEW_PROFILE_DIGEST_LINE.match(cleaned)
+        if match:
+            values.append(_reviewer_field(match.group(1)).strip().lower())
+    if not values:
+        return PublishedReviewProfileDigest(status="missing", digest=None)
+    if len(values) > 1:
+        return PublishedReviewProfileDigest(status="ambiguous", digest=None)
+    candidate = values[0]
+    if not _REVIEW_PROFILE_DIGEST_VALUE.fullmatch(candidate):
+        return PublishedReviewProfileDigest(status="invalid", digest=None)
+    return PublishedReviewProfileDigest(status="bound", digest=candidate)
+
+
 def review_body_requirements(*, behavior_bearing: bool) -> dict[str, int]:
     # Count letters/numbers in explanatory prose, not Markdown, URLs or code.
     # Documentation-only fixes need less space than an executable contract.
@@ -109,6 +138,57 @@ def _english_verdicts(body: str) -> list[str]:
         if match:
             verdicts.append(match.group(1).upper())
     return verdicts
+
+
+class _ReviewHtmlContainers(HTMLParser):
+    """Track raw HTML containers so only top-level Markdown can declare a title."""
+
+    _VOID_ELEMENTS = frozenset({
+        "area", "base", "basefont", "bgsound", "br", "col", "embed", "frame", "hr",
+        "img", "input", "keygen", "link", "meta", "param", "source", "track", "wbr",
+    })
+    _FOREIGN_ROOTS = frozenset({"math", "svg"})
+    _PARAGRAPH_SCOPE_BOUNDARIES = frozenset({
+        "applet", "button", "caption", "html", "marquee", "object",
+        "table", "td", "template", "th",
+    }) | _FOREIGN_ROOTS
+    _PARAGRAPH_ENDING_STARTS = frozenset({
+        "address", "article", "aside", "blockquote", "center", "dd", "details",
+        "dialog", "dir", "div", "dl", "dt", "fieldset", "figcaption", "figure",
+        "footer", "form", "h1", "h2", "h3", "h4", "h5", "h6", "header", "hgroup",
+        "hr", "li", "listing", "main", "menu", "nav", "ol", "p", "plaintext",
+        "pre", "search", "section", "summary", "table", "ul", "xmp",
+    })
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.open_tags: list[str] = []
+
+    def close_paragraph(self) -> None:
+        for index in range(len(self.open_tags) - 1, -1, -1):
+            tag = self.open_tags[index]
+            if tag in self._PARAGRAPH_SCOPE_BOUNDARIES:
+                return
+            if tag == "p":
+                del self.open_tags[index:]
+                return
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag in self._PARAGRAPH_ENDING_STARTS:
+            self.close_paragraph()
+        if tag not in self._VOID_ELEMENTS:
+            self.open_tags.append(tag)
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        # A trailing slash self-closes foreign elements. HTML container tags
+        # still open a container, and handle_starttag already skips void tags.
+        if tag not in self._FOREIGN_ROOTS and self._FOREIGN_ROOTS.isdisjoint(self.open_tags):
+            self.handle_starttag(tag, attrs)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag in self.open_tags:
+            while self.open_tags.pop() != tag:
+                pass
 
 
 def _visible_lines(body: str) -> Iterator[str]:
@@ -155,7 +235,43 @@ def author_owned_review_title_matches(body: str, verdict: str | None) -> bool:
         "APPROVE": AUTHOR_OWNED_APPROVAL_FALLBACK_TITLE,
         "REQUEST_CHANGES": AUTHOR_OWNED_REQUEST_CHANGES_FALLBACK_TITLE,
     }.get(verdict or "")
-    return bool(expected and expected in visible_review_text(body))
+    if expected is None or expected not in body:
+        return False
+    titles = {expected, f"**{expected}**", f"__{expected}__"}
+    heading = re.compile(r"^ {0,3}#{1,6}[ \t]+(.+?)(?:[ \t]+#+)?[ \t]*$")
+    lines = visible_markdown_lines(body)
+    html = _ReviewHtmlContainers()
+    inline_block: list[str] = []
+
+    def flush_inline_block() -> None:
+        for tag in visible_inline_html_containers("\n".join(inline_block)):
+            html.feed(tag)
+        inline_block.clear()
+
+    for index, (depth, line, _, raw_html) in enumerate(lines):
+        if raw_html or depth or not line.strip():
+            flush_inline_block()
+            if raw_html:
+                html.feed(line + "\n")
+            continue
+        match = heading.fullmatch(line)
+        candidate = bool(match and match[1] in titles)
+        if not match and line.strip() in titles and re.match(r"^ {0,3}[^ \t]", line):
+            # A bare title must occupy its own paragraph.
+            previous = lines[index - 1][1] if index else ""
+            following = lines[index + 1][1] if index + 1 < len(lines) else ""
+            candidate = all(not neighbor.strip() or heading.fullmatch(neighbor) for neighbor in (previous, following))
+        if match or candidate:
+            flush_inline_block()
+            # Markdown renders both ATX headings and standalone title
+            # paragraphs with a start tag that ends an open HTML paragraph.
+            html.close_paragraph()
+            if candidate and not html.open_tags:
+                return True
+        inline_block.append(line)
+        if match:
+            flush_inline_block()
+    return False
 
 
 def reviewer_declaration_lines(body: str) -> list[str]:
@@ -317,7 +433,10 @@ def check_review_body(body: str, *, head_oid: str, behavior_bearing: bool) -> di
             reasons.append(f"missing_section:{label}")
         elif sizes[label] < floor:
             reasons.append(f"section_too_short:{label}:{sizes[label]}<{floor}")
-    if not head_oid or head_oid.casefold() not in "\n".join(visible_lines).casefold():
+    exact_head_mentioned = bool(
+        head_oid and head_oid.casefold() in "\n".join(visible_lines).casefold()
+    )
+    if not exact_head_mentioned:
         reasons.append("missing_exact_head")
     verdicts = _english_verdicts(body)
     verdict = verdicts[0] if len(verdicts) == 1 else None
@@ -327,4 +446,8 @@ def check_review_body(body: str, *, head_oid: str, behavior_bearing: bool) -> di
         reasons.append("missing_english_verdict")
     return {"valid": not reasons, "invalid_reasons": reasons,
             "section_lengths": sizes, "minimum_prose_characters": floors,
-            "verdict": verdict, "evidence_truth_verified": False}
+            "verdict": verdict, "evidence_truth_verified": False,
+            "head_binding": {
+                "exact_head_mentioned": exact_head_mentioned,
+                "source": "review_body_visible_text",
+            }}
