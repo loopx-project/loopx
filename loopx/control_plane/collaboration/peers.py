@@ -199,6 +199,32 @@ def _publication_lock(root: Path, request_id: str, scope, operation_path: Path, 
             yield
 
 
+def _evaluate_delegation_dag_guard(
+    source_agent_id: str,
+    target_agent_id: str,
+    ancestor_hops: list[dict[str, Any]],
+    *,
+    max_hop_depth: int | None = None,
+    already_committed: bool = False,
+) -> dict[str, Any]:
+    """Enforce transitive delegation DAG cycle and max_hop_depth via the TS owner."""
+    from ..effect_runtime import EffectRuntimeRejected, effect_runtime_result
+
+    payload: dict[str, Any] = {
+        "source_agent_id": source_agent_id,
+        "target_agent_id": target_agent_id,
+        "ancestor_hops": ancestor_hops,
+    }
+    if max_hop_depth is not None:
+        payload["max_hop_depth"] = max_hop_depth
+    if already_committed:
+        payload["already_committed"] = True
+    try:
+        return dict(effect_runtime_result("collaboration.delegation.dag_guard", payload))
+    except EffectRuntimeRejected as exc:
+        raise ValueError(str(exc)) from exc
+
+
 @effect_runtime_request_scope()
 def request(
     root,
@@ -212,6 +238,7 @@ def request(
     *,
     caller_goal_ref=None,
     host_route=None,
+    max_hop_depth: int | None = None,
 ):
     normalized = normalize_request(
         {"goal_id": goal_id, "agent_id": target_agent_id, "brief": brief}
@@ -254,6 +281,7 @@ def request(
                     "peer host route is not bound to the receiving Agent"
                 )
         inherited = None
+        ancestor_hops: list[dict[str, Any]] = []
         if parent_request_id:
             parent = _entry(
                 root,
@@ -262,14 +290,20 @@ def request(
                 parent_request_id,
                 scope=goal_scope,
             )
-            require_parent_context_access(
+            access = require_parent_context_access(
                 root, registry, parent, target_agent_id, scope=goal_scope
             )
+            ancestor_hops = list(access.get("ancestor_hops") or [])
             inherited = parent.get("inherited_context") or {
                 "request_id": parent_request_id,
                 "message": parent["message"],
                 **({"brief": parent["brief"]} if "brief" in parent else {}),
             }
+        configured_max_hops = max_hop_depth
+        if configured_max_hops is None:
+            coordination = goal_scope.goal.get("coordination")
+            if isinstance(coordination, dict) and "max_delegation_hop_depth" in coordination:
+                configured_max_hops = coordination.get("max_delegation_hop_depth")
         source_id, operation_path = _operation_address(root, goal_scope, source_agent_id, operation_id)
         request_id = _hash(
             [source_id, _target(goal_id, target_agent_id, goal_scope)]
@@ -309,6 +343,15 @@ def request(
                 prior_entry = _read_file(path)
             plan = plan_request_publication(row,
                 entry=prior_entry, operation=prior_operation)
+            # Tightened max_hop_depth ceilings govern new publications only; an
+            # already-committed identical operation recovers its original receipt.
+            dag_guard = _evaluate_delegation_dag_guard(
+                source_agent_id,
+                target_agent_id,
+                ancestor_hops,
+                max_hop_depth=configured_max_hops,
+                already_committed=prior_operation is not None or bool(plan["replayed"]),
+            )
             route = peer_mailbox.route_for_request(plan["operation"])
             route_path = _root(root) / "roundtrips" / (request_id + ".json")
             if route_path.exists() and _read_file(route_path) != route:
@@ -339,6 +382,7 @@ def request(
             "todo_created": False,
             "priority_changed": False,
             "execution_interrupted": False,
+            "delegation_dag": dag_guard,
         }
 
 
