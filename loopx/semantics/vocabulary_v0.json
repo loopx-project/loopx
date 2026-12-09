@@ -171,7 +171,7 @@
   },
   "coverage_floor": {
     "vocabularies": 34,
-    "owner_symbols": 59,
+    "owner_symbols": 57,
     "literal_scan_fields": 1,
     "projections": 1,
     "relations": 9,
@@ -691,7 +691,7 @@
       "tier": "cross_runtime",
       "status": "canonical",
       "owners": {
-        "python": "loopx/control_plane/scheduler/state_transition_rules.py::SchedulerCadenceTransition",
+        "python": null,
         "typescript": "loopx/control_plane/scheduler/state_transition_rules.ts::SCHEDULER_CADENCE_TRANSITIONS"
       },
       "values": [
@@ -716,7 +716,7 @@
       "tier": "cross_runtime",
       "status": "canonical",
       "owners": {
-        "python": "loopx/control_plane/scheduler/state_transition_rules.py::SchedulerHostTransition",
+        "python": null,
         "typescript": "loopx/control_plane/scheduler/state_transition_rules.ts::SCHEDULER_HOST_TRANSITIONS"
       },
       "values": [

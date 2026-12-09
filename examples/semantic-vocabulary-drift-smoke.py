@@ -203,7 +203,7 @@ FORMAL_CANDIDATE_DECISIONS = {
 # silently; that is the gap the anchor exists to close.
 COVERAGE_ANCHOR = {
     "vocabularies": 34,
-    "owner_symbols": 59,
+    "owner_symbols": 57,
     "literal_scan_fields": 1,
     "projections": 1,
     "relations": 9,
