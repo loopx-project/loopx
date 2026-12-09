@@ -204,7 +204,6 @@ const MANAGED_FRESH_TASK_CONTROL_KEYS = [
   "goal_id", "decision", "effective_action", "should_run",
   "normal_delivery_allowed", "recovery_delivery_allowed", "workspace_repair_allowed",
   "requires_user_action", "action_required", "blocked_action_scope",
-  "goal_boundary",
 ] as const;
 
 const KNOWN_MANAGED_TASK_CONTEXT_KEYS = new Set([
@@ -215,9 +214,9 @@ const KNOWN_MANAGED_TASK_CONTEXT_KEYS = new Set([
   "latest_run_recommended_action", "execution_profile",
   "self_repair_allowed", "capability_repair_allowed", "actionable_by_codex",
   "agent_identity", "task_scope", "selected_todo",
-  "work_lane_contract", "delivery_workspace_isolation", "interaction_contract",
+  "delivery_workspace_isolation", "interaction_contract",
   "execution_preparation", "agent_context", "unavailable_context",
-  "context_details", "context_reference_instruction", "heartbeat_recommendation",
+  "context_details", "context_reference_instruction",
   "capability_gate", "task_orchestration_contract", "execution_policy",
 ]);
 

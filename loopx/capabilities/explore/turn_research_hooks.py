@@ -277,6 +277,45 @@ def read_research_mode_state(
     return dict(chosen)
 
 
+def _pending_state_path(file_path: Path) -> Path:
+    return file_path.with_name(f"{file_path.name}.pending.json")
+
+
+def _write_json_file_atomic(target_path: Path, serialized: str) -> None:
+    tmp_path = target_path.with_name(f".{target_path.name}.tmp.{os.getpid()}")
+    tmp_path.write_text(serialized + "\n", encoding="utf-8")
+    os.chmod(tmp_path, 0o600)
+    os.replace(tmp_path, target_path)
+
+
+def _reconcile_pending_research_mode_state(
+    runtime_root: Path,
+    *,
+    goal_id: str,
+    scope_key: str,
+) -> None:
+    """Finish a previously staged two-phase state commit after a transient write fault."""
+    _rm_dir, file_path, sqlite_path = _state_paths(runtime_root, goal_id, scope_key)
+    pending_path = _pending_state_path(file_path)
+    if not pending_path.is_file():
+        return
+    try:
+        loaded = json.loads(pending_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return
+    if not isinstance(loaded, dict):
+        return
+    clean_state = {k: v for k, v in loaded.items() if k != "state_conflict"}
+    serialized = _stable_json(clean_state)
+    state_sha = _sha256_text(serialized)
+    _write_sqlite_state(sqlite_path, scope_key, clean_state, state_sha)
+    _write_json_file_atomic(file_path, serialized)
+    try:
+        pending_path.unlink()
+    except FileNotFoundError:
+        pass
+
+
 def _save_research_mode_state(
     runtime_root: Path,
     *,
@@ -289,11 +328,14 @@ def _save_research_mode_state(
     clean_state = {k: v for k, v in state.items() if k != "state_conflict"}
     serialized = _stable_json(clean_state)
     state_sha = _sha256_text(serialized)
-    tmp_path = file_path.with_name(f".{file_path.name}.tmp.{os.getpid()}")
-    tmp_path.write_text(serialized + "\n", encoding="utf-8")
-    os.chmod(tmp_path, 0o600)
-    os.replace(tmp_path, file_path)
+    pending_path = _pending_state_path(file_path)
+    _write_json_file_atomic(pending_path, serialized)
     _write_sqlite_state(sqlite_path, scope_key, clean_state, state_sha)
+    _write_json_file_atomic(file_path, serialized)
+    try:
+        pending_path.unlink()
+    except FileNotFoundError:
+        pass
 
 
 def prepare_planned_iteration_context_for_research_mode(
@@ -570,6 +612,11 @@ def research_mode_settlement_registration(
         _rm_dir, file_path, _sqlite_path = _state_paths(runtime_root, goal_id, scope_key)
 
         with exclusive_file_lock(file_path, operation="research_mode_settle"):
+            _reconcile_pending_research_mode_state(
+                runtime_root,
+                goal_id=goal_id,
+                scope_key=scope_key,
+            )
             state = read_research_mode_state(
                 runtime_root,
                 goal_id=goal_id,

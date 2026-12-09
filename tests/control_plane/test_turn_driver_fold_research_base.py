@@ -661,3 +661,106 @@ def test_research_mode_checkpoint_id_preserves_full_turn_digest_to_git_ref_bound
     assert r1_replay["replayed"] is True
     assert r1_replay["checkpoint_id"] == cp1
     assert int(probe_counter.read_text(encoding="utf-8").strip()) == calls_before
+
+
+def test_research_mode_recovers_original_receipt_after_transient_sqlite_write_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A transient SQLite write fault during H2 settlement must recover the original receipt once without state_conflict."""
+    import loopx.capabilities.explore.turn_research_hooks as hooks_mod
+
+    repo = tmp_path / "repo"
+    _init_git_workspace(repo)
+    runtime_root = tmp_path / "runtime"
+    registry_path = repo / ".loopx" / "registry.json"
+    _write_registry(registry_path, repo)
+    probe_counter = tmp_path / "eval_calls.txt"
+    eval_cmd = _write_probe_script(tmp_path / "probe.py", probe_counter)
+    cfg = resolve_turn_execution_config_for_goal(
+        cli_research_mode_json={
+            "enabled": True,
+            "node_id": "node:transient-sqlite-fault",
+            "authoritative": _VALID_PROFILE,
+            "eval_cmd": eval_cmd,
+            "fork_on_incumbent_regression": False,
+        },
+        registry_path=registry_path,
+        goal_id="demo-goal",
+    )["research_mode"]
+
+    def make_hook():
+        reg = hooks_mod.research_mode_settlement_registration(
+            {},
+            runtime_root=runtime_root,
+            goal_id="demo-goal",
+            agent_id="worker-a",
+            project=repo,
+            research_mode_config=cfg,
+        )
+        assert reg is not None
+        return reg
+
+    # Turn 1 settles cleanly (eval_count == 1).
+    (repo / "src" / "solver.py").write_text("SCORE = 10.0\n", encoding="utf-8")
+    r1 = make_hook().callback(
+        {
+            "transaction": {"turn_key": "sha256:" + "1" * 64},
+            "route": {"selected_todo": {"todo_id": "todo_fault_01"}},
+            "session": {"cwd": str(repo)},
+        },
+        {"result_kind": "validated_completion", "summary": "turn 1"},
+        {"writeback": {"ok": True}, "quota_spend": {"ok": True}},
+    )
+    assert r1["ok"] is True
+    assert int(probe_counter.read_text().strip()) == 1
+
+    # Turn 2 evaluates (eval_count == 2), then suffers a transient SQLite write error.
+    (repo / "src" / "solver.py").write_text("SCORE = 15.0\n", encoding="utf-8")
+    real_write_sqlite = hooks_mod._write_sqlite_state
+
+    def fail_once(*args, **kwargs):
+        raise OSError("transient sqlite busy")
+
+    monkeypatch.setattr(hooks_mod, "_write_sqlite_state", fail_once)
+    with pytest.raises(OSError, match="transient sqlite busy"):
+        make_hook().callback(
+            {
+                "transaction": {"turn_key": "sha256:" + "2" * 64},
+                "route": {"selected_todo": {"todo_id": "todo_fault_02"}},
+                "session": {"cwd": str(repo)},
+            },
+            {"result_kind": "validated_completion", "summary": "turn 2"},
+            {"writeback": {"ok": True}, "quota_spend": {"ok": True}},
+        )
+    assert int(probe_counter.read_text().strip()) == 2
+
+    # Clear transient fault, rebuild hook, and retry Turn 2 -> recovers original receipt WITHOUT re-evaluating.
+    monkeypatch.setattr(hooks_mod, "_write_sqlite_state", real_write_sqlite)
+    r2_retry = make_hook().callback(
+        {
+            "transaction": {"turn_key": "sha256:" + "2" * 64},
+            "route": {"selected_todo": {"todo_id": "todo_fault_02"}},
+            "session": {"cwd": str(repo)},
+        },
+        {"result_kind": "validated_completion", "summary": "turn 2"},
+        {"writeback": {"ok": True}, "quota_spend": {"ok": True}},
+    )
+    assert r2_retry.get("status") != "state_conflict"
+    assert r2_retry["ok"] is True
+    assert r2_retry["replayed"] is True
+    assert int(probe_counter.read_text().strip()) == 2
+
+    # Subsequent Turn 3 advances cleanly with zero state_conflict.
+    (repo / "src" / "solver.py").write_text("SCORE = 20.0\n", encoding="utf-8")
+    r3 = make_hook().callback(
+        {
+            "transaction": {"turn_key": "sha256:" + "3" * 64},
+            "route": {"selected_todo": {"todo_id": "todo_fault_03"}},
+            "session": {"cwd": str(repo)},
+        },
+        {"result_kind": "validated_completion", "summary": "turn 3"},
+        {"writeback": {"ok": True}, "quota_spend": {"ok": True}},
+    )
+    assert r3.get("status") != "state_conflict"
+    assert r3["ok"] is True
+    assert int(probe_counter.read_text().strip()) == 3
