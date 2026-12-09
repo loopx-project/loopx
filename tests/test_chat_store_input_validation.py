@@ -360,3 +360,20 @@ def test_concurrent_message_id_conflict_appends_only_one_payload(
     assert ("appended", stored["text"]) in outcomes
     conflict = next(detail for status, detail in outcomes if status == "conflict")
     assert "message_id" in conflict and "text" in conflict
+
+
+def test_public_session_projects_continuation_reply_routes_only_when_present(tmp_path: Path) -> None:
+    store, sid = _dedup_store(tmp_path)
+    base = store.load_session(sid)
+    assert base is not None
+    plain = store.public_session(base)
+    assert "continuation_reply_route" not in plain
+    assert "continuation_reply_routes" not in plain
+
+    with_routes = store.public_session({
+        **base,
+        "continuation_reply_route": "team-collab",
+        "continuation_reply_routes": ["team-requirements", "team-collab", "", None],
+    })
+    assert with_routes["continuation_reply_route"] == "team-collab"
+    assert with_routes["continuation_reply_routes"] == ["team-requirements", "team-collab"]

@@ -92,13 +92,24 @@ test("Task substitution and an unavailable execution lease cannot yield host per
   assert.throws(() => canonicalNativeTaskSandboxPolicy(unavailable), /execution lease/);
 });
 
-test("optional check absence permits only a leased read on the original task", () => {
+test("undeclared check absence inherits approved workspace writes while keeping read-only and lease guards fail-closed", () => {
   const input = policyInput();
-  input.authority.goal_boundary = {checkpointed_boundary_authority: {
-    schema_version: "checkpointed_boundary_authority_v0", active_count: 1, active_write_scope: ["**"]}};
   const validation = {todo_id: "original", state: "unbound", source: null, canonical_done: false,
     reason: "no_declaration", effects: []};
+  // Without checkpointed workspace write approval, an undeclared task stays read-only.
   assert.deepEqual(canonicalNativeTaskSandboxPolicy({...input, validation}), {type: "readOnly", networkAccess: false});
+  // With active whole-workspace approval and matching lease, undeclared tasks may execute workspace writes
+  // for non-completion progress/replan instead of spinning in read-only observation mode.
+  input.authority.goal_boundary = {checkpointed_boundary_authority: {
+    schema_version: "checkpointed_boundary_authority_v0", active_count: 1, active_write_scope: ["**"]}};
+  assert.deepEqual(canonicalNativeTaskSandboxPolicy({...input, validation}), {
+    type: "workspaceWrite", writableRoots: ["/exercise"], networkAccess: false,
+    excludeTmpdirEnvVar: true, excludeSlashTmp: true,
+  });
+  // Narrow lease scope still stays read-only.
+  assert.deepEqual(canonicalNativeTaskSandboxPolicy({
+    ...input, validation, task_lease: {...input.task_lease, write_scopes: ["cart.py"]},
+  }), {type: "readOnly", networkAccess: false});
   for (const changed of [{reason: "completion_validation_declaration_unavailable"}, {effects: [{}]},
     {reason: "completion_validation_declaration_mismatch"}, {todo_id: "other"}, {canonical_done: true}]) {
     assert.throws(() => canonicalNativeTaskSandboxPolicy({...input, validation: {...validation, ...changed}}));
@@ -108,9 +119,33 @@ test("optional check absence permits only a leased read on the original task", (
 });
 
 test("OAR antigravity native Task policy discloses unrestricted_explicit and never claims Codex sandboxes", () => {
+  // Without checkpointed_boundary_authority, an explicit unrestricted_explicit OAR antigravity
+  // session with active lease admits workspace_write unless Goal boundary sets write_scope: [].
   const input = {...policyInput(), host: "oar", oar_runtime_id: "antigravity"};
-  const advisory = canonicalNativeTaskSandboxPolicy(input);
-  assert.deepEqual(advisory, {
+  const writableNoCba = canonicalNativeTaskSandboxPolicy(input);
+  assert.deepEqual(writableNoCba, {
+    type: "unrestricted_explicit",
+    permissionMode: "unrestricted_explicit",
+    oarRuntimeId: "antigravity",
+    sandboxEnforced: false,
+    readOnlyEnforced: false,
+    workspacePath: "/exercise",
+    admittedWriteScope: "workspace_write",
+  });
+  const readOnlyBoundaryInput = {...policyInput(), host: "oar", oar_runtime_id: "antigravity"};
+  readOnlyBoundaryInput.authority.goal_boundary = {write_scope: []};
+  assert.deepEqual(canonicalNativeTaskSandboxPolicy(readOnlyBoundaryInput), {
+    type: "unrestricted_explicit",
+    permissionMode: "unrestricted_explicit",
+    oarRuntimeId: "antigravity",
+    sandboxEnforced: false,
+    readOnlyEnforced: false,
+    workspacePath: "/exercise",
+    admittedWriteScope: "read_only_advisory",
+  });
+  const narrowLeaseInput = {...policyInput(), host: "oar", oar_runtime_id: "antigravity"};
+  narrowLeaseInput.task_lease.write_scopes = ["cart.py"];
+  assert.deepEqual(canonicalNativeTaskSandboxPolicy(narrowLeaseInput), {
     type: "unrestricted_explicit",
     permissionMode: "unrestricted_explicit",
     oarRuntimeId: "antigravity",

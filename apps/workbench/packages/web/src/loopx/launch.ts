@@ -1,5 +1,6 @@
 /** The daemon's LoopX Goal routes (`/api/loopx/...`): who can hold a Goal, launching one, and its bar. */
 import { localeTag, t } from '../i18n';
+import { loopxApiPath } from './host-url';
 
 export type GoalPermission = 'read_only' | 'workspace_auto';
 
@@ -86,7 +87,7 @@ export class LoopxError extends Error {
 }
 
 async function call<T>(token: string | undefined, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
-  const res = await fetch(path, {
+  const res = await fetch(loopxApiPath(path), {
     method: body === undefined ? 'GET' : 'POST', signal,
     headers: { Authorization: `Bearer ${token ?? ''}`, 'Accept-Language': localeTag(), ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),

@@ -237,13 +237,16 @@ cannot qualify a broken executable. Core also qualifies non-editable wheel
 fingerprints: a local reuse fence, not publisher or source attestation. Older
 CLIs without that readback can use the automatic App-owned fallback.
 
-When the App selects a different runtime, the standard macOS status and Chat
-LaunchAgents must load that executable too. Restarting an unchanged LaunchAgent
+When the App selects a different runtime, the standard macOS Core Chat
+LaunchAgent must load that executable too. Restarting an unchanged LaunchAgent
 only starts its previous runtime again. Before opening the workspace, the App
-uses Core's existing `update activate` owner to align the pair, preserving their
-registry, runtime root, accounts, tool arguments and log configuration. The
-user's CLI command and installation remain unchanged. Already matching services
-are reused without another activation command or restart.
+uses Core's existing `update activate --service chat --runtime-executable` owner
+to align Core without requiring or restarting an optional standalone Status
+LaunchAgent, preserving its registry, runtime root, accounts, tool arguments
+and log configuration. The user's CLI command and installation remain
+unchanged. Already matching services are reused without another activation
+command or restart. Full-service CLI upgrades continue to use `--service all`
+for both status and Chat.
 
 The transition holds the existing Chat ingress fence and waits for accepted
 work before changing either service. It verifies the loaded manager arguments,
@@ -278,8 +281,8 @@ apply the same role and unchanged-data-route checks before restoring services.
 可验证，已有请求仍受保护；检查更新、安装重启和显式运行时选择保留原有边界。旧 Core
 尚不支持对齐时会继续检测可用运行时，不回退到反复终止旧服务。
 
-开发诊断可使用 `loopx --format json update activate --service all
---runtime-executable /absolute/path/to/loopx`：这是会切换服务的操作，保留原工作区和
+开发诊断可使用 `loopx --format json update activate --service chat
+--runtime-executable /absolute/path/to/loopx`（或 `--service all` 对齐全部托管服务）：这是会切换服务的操作，保留原工作区和
 请求保护，不安装软件或更改终端 CLI。结果中的 `runtime_identity` 与
 `readiness_verified` 分别表示目标身份与真实 HTTP 验证；安装检查成功不等于工作区
 资源齐全。`service_runtime_route_unverified` 表示配置来源无法验证，
@@ -857,12 +860,13 @@ launch using either option below:
 The shell:
 
 1. immediately renders an embedded startup surface instead of a blank WebView;
-2. verifies or starts `loopx serve-status` on `127.0.0.1:8766`;
-3. verifies or starts `loopx chat` on `127.0.0.1:8767`;
-4. loads the versioned LoopX Chat workspace only after its lightweight
-   capabilities endpoint is readable, retrying transient service replacement;
-5. opens the existing personal workspace in one native window;
-6. terminates only the service process groups it started when the window exits.
+2. verifies or starts the unified Core service (`loopx chat`) on `127.0.0.1:8767`
+   (serving both `/status.json` and Chat APIs) and, on the default Workbench
+   surface, starts the Workbench daemon on `127.0.0.1:8796`;
+3. loads the versioned LoopX workspace only after Core readiness is verified,
+   retrying transient service replacement;
+4. opens the existing personal workspace in one native window;
+5. terminates only the service process groups it started when the window exits.
 
 On macOS, the shell retries a failed workspace navigation until WebKit commits
 the workspace document. A committed slow document can finish without repeated
@@ -877,9 +881,8 @@ top-level JSON fingerprint and the same installed release identity as the
 selected `loopx` command. Marker-like text in headers or nested values is not
 accepted. A service left running by an older installation is reported as stale
 and is replaced automatically only after the shell resolves the listener PID
-and confirms that its command is the expected `loopx serve-status` or
-`loopx chat` invocation on the matching port. If process ownership cannot be
-confirmed, startup fails closed without sending a termination signal. Unknown
+and confirms that its command is the expected `loopx chat` invocation on the
+matching port. If process ownership cannot be confirmed, startup fails closed without sending a termination signal. Unknown
 services remain a hard error. Windows currently keeps this owner-facing error
 path instead of terminating an existing process automatically.
 
@@ -889,7 +892,7 @@ fixed-CLI and lightweight-entrypoint launcher shapes, so upgrading LoopX can
 replace an already-running older service without asking the operator to find
 and stop it manually.
 
-On macOS, when the standard `com.loopx.status` or `com.loopx.chat` LaunchAgent
+On macOS, when the standard `com.loopx.chat` LaunchAgent
 is loaded, Desktop keeps launchd as the single service owner. After replacing a
 stale listener it requests a launchd wake and waits through the throttle
 interval instead of racing a second Desktop-owned process onto the same port.
@@ -900,8 +903,9 @@ restricted to loopback CORS and the existing preview/apply authority boundary.
 
 ## Coexistence With `loopx dashboard`
 
-The normal packaged App and `loopx dashboard` use the same machine Status and
-Chat endpoints on `8766` and `8767`. The supervisor first qualifies the existing
+The normal packaged App and `loopx dashboard` share the single machine Core
+endpoint on `8767` (with Workbench on `8796` for the default surface). The
+supervisor first qualifies the existing
 LoopX listener and its exact runtime identity. It reuses a matching service and
 keeps a loaded standard LaunchAgent as its owner; opening a window does not
 create another Chat store or external-message consumer. A foreign or

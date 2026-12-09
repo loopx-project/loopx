@@ -57,6 +57,17 @@ test('native task authorship comes from the stored origin even when two prompts 
   assert.deepEqual(rows.map(row => row.origin), [undefined, 'native_loopx']);
 });
 
+test('preserves a failed turn between its request and the next turn', () => {
+  const rows = parseManagerHistory([
+    { message_id: 'ask', turn_id: 'first', role: 'user', text: 'Check' },
+    { message_id: 'failed', turn_id: 'first', role: 'error', text: 'Interrupted', created_at: '2026-01-02T03:04:05Z' },
+    { message_id: 'next', turn_id: 'second', role: 'agent', text: 'Ready' },
+  ]);
+  assert.deepEqual(rows.map(row => row.role), ['user', 'error', 'agent']);
+  assert.equal(rows[1]?.turnId, 'first');
+  assert.equal(rows[1]?.createdAt, '2026-01-02T03:04:05Z');
+});
+
 test('the history of an unknown shape is empty, not a crash', () => {
   assert.deepEqual(parseManagerHistory(undefined), []);
   assert.deepEqual(parseManagerHistory({}), []);
