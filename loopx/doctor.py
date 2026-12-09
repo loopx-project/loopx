@@ -759,66 +759,64 @@ def _scan_promotion_readiness_index(
         prefilter_tokens = tuple(classifications)
 
     matches: list[dict[str, Any]] = []
+    single_token = (
+        prefilter_tokens[0]
+        if prefilter_tokens is not None and len(prefilter_tokens) == 1
+        else None
+    )
     try:
-        handle = index_path.open("r", encoding="utf-8")
+        with index_path.open("r", encoding="utf-8") as handle:
+            for line in handle:
+                if single_token is not None:
+                    if single_token not in line and "\\u" not in line:
+                        continue
+                elif prefilter_tokens is not None:
+                    if "\\u" not in line and not any(tok in line for tok in prefilter_tokens):
+                        continue
+                if not line.strip():
+                    continue
+                try:
+                    item = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(item, dict):
+                    continue
+                classification = str(item.get("classification") or "")
+                if classification not in classifications:
+                    continue
+                # Legacy indexes live under goals/<id>/runs. A release-ledger row
+                # remaps only when its own goal id and path use that same shape.
+                remap_goal_id = current_goal_id or _promotion_goal_segment(item.get("goal_id"))
+                matches.append(
+                    {
+                        "available": True,
+                        "source": source,
+                        "goal_id": str(item.get("goal_id") or current_goal_id or "") or None,
+                        "generated_at": item.get("generated_at"),
+                        "classification": classification,
+                        "evidence_scope": item.get("evidence_scope") or (
+                            "goal_run_history" if current_goal_id else "runtime_release"
+                        ),
+                        "dashboard_readiness": item.get("dashboard_readiness"),
+                        "delivery_batch_scale": item.get("delivery_batch_scale"),
+                        "delivery_outcome": item.get("delivery_outcome"),
+                        "recommended_action": item.get("recommended_action"),
+                        "json_exists": _promotion_artifact_exists(
+                            item.get("json_path"),
+                            extension=".json",
+                            runtime_root=runtime_root,
+                            goal_id=remap_goal_id,
+                        ),
+                        "markdown_exists": _promotion_artifact_exists(
+                            item.get("markdown_path"),
+                            extension=".md",
+                            runtime_root=runtime_root,
+                            goal_id=remap_goal_id,
+                        ),
+                    }
+                )
     except OSError:
-        return matches
-
-    with handle:
-        single_token = (
-            prefilter_tokens[0]
-            if prefilter_tokens is not None and len(prefilter_tokens) == 1
-            else None
-        )
-        for line in handle:
-            if single_token is not None:
-                if single_token not in line and "\\u" not in line:
-                    continue
-            elif prefilter_tokens is not None:
-                if "\\u" not in line and not any(tok in line for tok in prefilter_tokens):
-                    continue
-            if not line.strip():
-                continue
-            try:
-                item = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if not isinstance(item, dict):
-                continue
-            classification = str(item.get("classification") or "")
-            if classification not in classifications:
-                continue
-            # Legacy indexes live under goals/<id>/runs. A release-ledger row
-            # remaps only when its own goal id and path use that same shape.
-            remap_goal_id = current_goal_id or _promotion_goal_segment(item.get("goal_id"))
-            matches.append(
-                {
-                    "available": True,
-                    "source": source,
-                    "goal_id": str(item.get("goal_id") or current_goal_id or "") or None,
-                    "generated_at": item.get("generated_at"),
-                    "classification": classification,
-                    "evidence_scope": item.get("evidence_scope") or (
-                        "goal_run_history" if current_goal_id else "runtime_release"
-                    ),
-                    "dashboard_readiness": item.get("dashboard_readiness"),
-                    "delivery_batch_scale": item.get("delivery_batch_scale"),
-                    "delivery_outcome": item.get("delivery_outcome"),
-                    "recommended_action": item.get("recommended_action"),
-                    "json_exists": _promotion_artifact_exists(
-                        item.get("json_path"),
-                        extension=".json",
-                        runtime_root=runtime_root,
-                        goal_id=remap_goal_id,
-                    ),
-                    "markdown_exists": _promotion_artifact_exists(
-                        item.get("markdown_path"),
-                        extension=".md",
-                        runtime_root=runtime_root,
-                        goal_id=remap_goal_id,
-                    ),
-                }
-            )
+        return []
     return matches
 
 

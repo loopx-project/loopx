@@ -147,3 +147,71 @@ def test_latest_promotion_readiness_legacy_fallback_handles_unicode_escapes_hidd
     assert all_goals["source"] == "goal_run_history_legacy"
     assert all_goals["goal_id"] == "sym-goal"
     assert all_goals["recommended_action"] == "Symlinked legacy match."
+
+
+def test_latest_promotion_readiness_degrades_on_mid_stream_oserror(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    runtime_index = tmp_path / PROMOTION_READINESS_RUNTIME_INDEX
+    runtime_index.parent.mkdir(parents=True)
+    runtime_index.write_text('{"classification":"placeholder"}\n', encoding="utf-8")
+
+    legacy_index = tmp_path / "goals" / "goal-fallback" / "runs" / "index.jsonl"
+    legacy_index.parent.mkdir(parents=True)
+    legacy_index.write_text(
+        json.dumps(
+            {
+                "classification": PROMOTION_READINESS_CLASSIFICATION,
+                "generated_at": "2026-02-04T01:00:00Z",
+                "recommended_action": "Legacy fallback after mid-read error.",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    class _InterruptingRuntimeReader:
+        def __init__(self) -> None:
+            self._lines = iter(
+                [
+                    json.dumps(
+                        {
+                            "classification": PROMOTION_READINESS_CLASSIFICATION,
+                            "generated_at": "2026-02-05T01:00:00Z",
+                            "recommended_action": "Partial runtime record must be discarded.",
+                        }
+                    )
+                    + "\n"
+                ]
+            )
+
+        def __enter__(self) -> "_InterruptingRuntimeReader":
+            return self
+
+        def __exit__(self, *_args: object) -> bool:
+            return False
+
+        def __iter__(self) -> "_InterruptingRuntimeReader":
+            return self
+
+        def __next__(self) -> str:
+            try:
+                return next(self._lines)
+            except StopIteration as exc:
+                raise OSError("simulated mid-stream read interruption") from exc
+
+    real_open = Path.open
+
+    def _patched_open(self: Path, *args, **kwargs):
+        if self == runtime_index:
+            return _InterruptingRuntimeReader()
+        return real_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", _patched_open)
+
+    result = latest_promotion_readiness_event(tmp_path)
+    assert result["available"] is True
+    assert result["source"] == "goal_run_history_legacy"
+    assert result["goal_id"] == "goal-fallback"
+    assert result["recommended_action"] == "Legacy fallback after mid-read error."
