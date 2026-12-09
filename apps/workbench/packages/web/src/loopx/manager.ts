@@ -1,4 +1,5 @@
 import { mergeManagerWorkStep, type ManagerWorkStep } from './manager-steps';
+import { loopxApiPath } from './host-url';
 
 /**
  * The LoopX steward conversation, on the Python manager service, read through the workbench proxy
@@ -11,7 +12,7 @@ import { mergeManagerWorkStep, type ManagerWorkStep } from './manager-steps';
 export interface ManagerMessage {
   origin?: 'native_loopx';
   id: string;
-  role: 'user' | 'agent';
+  role: 'user' | 'agent' | 'error';
   text: string;
   createdAt: string | null;
   turnId: string | null;
@@ -84,7 +85,7 @@ export interface ManagerCapabilities {
 export const TRUSTED_OWNER_ENDPOINTS = new Set(['codex', 'antigravity']);
 
 async function call<T>(token: string | undefined, path: string, init: RequestInit = {}): Promise<T> {
-  const res = await fetch(path, {
+  const res = await fetch(loopxApiPath(path), {
     ...init,
     headers: { Authorization: `Bearer ${token ?? ''}`, ...(init.body ? { 'Content-Type': 'application/json' } : {}), ...init.headers },
   });
@@ -224,7 +225,7 @@ const TERMINAL_TURN_STATUSES = new Set(['completed', 'failed', 'cancelled', 'int
 
 /** Canonical proxy path for one manager turn's SSE event stream. */
 export function buildManagerTurnEventsPath(sessionId: string, turnId: string): string {
-  return `/api/loopx/api/chat/sessions/${encodeURIComponent(sessionId)}/turns/${encodeURIComponent(turnId)}/events`;
+  return loopxApiPath(`/api/loopx/api/chat/sessions/${encodeURIComponent(sessionId)}/turns/${encodeURIComponent(turnId)}/events`);
 }
 
 function parseTimestampIso(raw: unknown): string | null {
@@ -309,7 +310,7 @@ export function parseManagerHistory(raw: unknown): ManagerMessage[] {
   for (const item of raw) {
     if (typeof item !== 'object' || item === null) continue;
     const record = item as Record<string, unknown>;
-    const role = record.role === 'user' || record.role === 'agent' ? record.role : null;
+    const role = record.role === 'user' || record.role === 'agent' || record.role === 'error' ? record.role : null;
     const text = typeof record.text === 'string' ? record.text : '';
     if (!role || !text.trim()) continue;
     out.push({
@@ -339,7 +340,7 @@ export async function interruptManagerTurn(token: string | undefined, sessionId:
 
 /** The core speaks `/api/...`; the page can only reach it through the workbench proxy's prefix. */
 export function proxyPathOfCorePath(path: string): string {
-  return path.startsWith('/api/') ? `/api/loopx${path}` : path;
+  return path.startsWith('/api/') ? loopxApiPath(`/api/loopx${path}`) : path;
 }
 
 export type ManagerEventListener = (event: ManagerEvent) => void;
@@ -395,7 +396,7 @@ export async function streamManagerEvents(token: string | undefined, path: strin
   after?: string;
   onEvent: ManagerEventListener;
 }): Promise<void> {
-  const url = new URL(path, location.origin);
+  const url = new URL(loopxApiPath(path), location.origin);
   if (options.after) {
     url.searchParams.set('after', options.after);
     url.searchParams.set('recover', 'terminal');

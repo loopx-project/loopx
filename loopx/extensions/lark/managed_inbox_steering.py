@@ -14,6 +14,7 @@ so managed group steering delivers the same product-layer experience as LoopX ç®
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import shlex
@@ -261,7 +262,7 @@ def _reconcile_turn_binding_if_terminal(
             controller,
             session=effective_session,
             turn=latest_turn,
-            response=str(latest_turn.get("response") or ""),
+            response=latest_turn.get("response"),
             runner=runner,
         )
     if status in _FAILED_TURN_STATUSES:
@@ -299,11 +300,32 @@ def format_mention_steering_message(
     scope_args = ["--goal-id", goal_id, *(["--agent-id", agent_id] if agent_scoped else [])]
     reply_cmd = shlex.join([*base, "reply", *scope_args, "--message-id", message_id, "--text", "<reply>", "--execute"])
     ack_cmd = shlex.join([*base, "ack", *scope_args, "--message-id", message_id, "--execute"])
+    todo_add_cmd = shlex.join([
+        "loopx",
+        "--registry",
+        str(registry_path.expanduser()),
+        "--runtime-root",
+        str(runtime_root),
+        "todo",
+        "add",
+        "--goal-id",
+        goal_id,
+        "--role",
+        "agent",
+        "--claimed-by",
+        agent_id,
+        "--priority",
+        "P1",
+        "--text",
+        "<follow-up task>",
+        "--execute",
+    ])
     lines = [
         f"Group mention on bound Inbox route `{route}` (message_id=`{message_id}`).",
-        "Use it as steering input in this session. Your final response will be delivered as Markdown to the source thread and acknowledged automatically if not already replied; explicit Inbox commands remain available when needed:",
+        "Use it as steering input in this session. Within your authorized session and Goal write scope, execute requested deliverables (e.g., creating docs, code/tests, MR updates) directly in this turn. For multi-round engineering follow-ups that cannot finish in this single turn, register/update canonical agent Todos so autonomous continuation completes all remaining steps. Your final response will be delivered as Markdown to the source thread and acknowledged automatically if not already replied; explicit Inbox & Todo commands remain available when needed:",
         f"- Reply: `{reply_cmd}`",
         f"- Acknowledge after replying: `{ack_cmd}`",
+        f"- Register multi-step agent Todo: `{todo_add_cmd}`",
     ]
     if attachments > 0:
         lines.append(f"- Attachments: {attachments}")
@@ -811,12 +833,43 @@ def _reconcile_cleanup_pending_binding(
         return results
 
 
+def _extract_turn_response_markdown(response: object) -> str:
+    """Extract visible Markdown text from a chat turn response dict or string.
+
+    ``ChatStore`` stores ``turn["response"]`` as a ``loopx_chat_agent_response_v0``
+    mapping containing ``message``. Never leak a raw Python dict ``repr`` or JSON
+    envelope to Feishu, while preserving ordinary JSON-shaped plain-text answers.
+    """
+    from ...chat import CHAT_AGENT_RESPONSE_SCHEMA_VERSION
+
+    if isinstance(response, Mapping):
+        message = response.get("message")
+        return str(message).strip() if isinstance(message, str) else ""
+    text = str(response or "").strip()
+    if text.startswith("{") and CHAT_AGENT_RESPONSE_SCHEMA_VERSION in text:
+        parsed: object = None
+        try:
+            parsed = json.loads(text)
+        except json.JSONDecodeError:
+            try:
+                parsed = ast.literal_eval(text)
+            except (SyntaxError, ValueError):
+                parsed = None
+        if (
+            isinstance(parsed, Mapping)
+            and parsed.get("schema_version") == CHAT_AGENT_RESPONSE_SCHEMA_VERSION
+        ):
+            message = parsed.get("message")
+            return str(message).strip() if isinstance(message, str) else ""
+    return text
+
+
 def finalize_managed_inbox_mention_turn(
     controller: Any,
     *,
     session: Mapping[str, Any],
     turn: Mapping[str, Any],
-    response: str,
+    response: object,
     runner: CommandRunner | None = None,
 ) -> list[dict[str, Any]]:
     """Deliver final Markdown `post` answers, clean up `OnIt`, and ACK bound mentions."""
@@ -848,7 +901,7 @@ def finalize_managed_inbox_mention_turn(
 
         results: list[dict[str, Any]] = []
         mutated = False
-        answer_text = str(response or "").strip()
+        answer_text = _extract_turn_response_markdown(response)
         for entry in entries:
             if not isinstance(entry, dict):
                 continue

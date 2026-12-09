@@ -337,7 +337,15 @@ def projected_host_model_input(request: Mapping[str, Any], checked: Mapping[str,
     detail = _wire_mapping(original.get("detail_ref"))
     reader = checked.get("original_context_reader")
     if reader is not None:
-        original["detail_ref"] = {**detail, "context_read": reader}
+        updated_detail: dict[str, Any] = {**detail, "context_read": reader}
+        offloaded_pointers = checked.get("model_context_offloaded_pointers")
+        section_digests = checked.get("model_context_section_digests")
+        if isinstance(offloaded_pointers, list) and offloaded_pointers:
+            updated_detail["context_read_command"] = f"{reader} --select <pointer>"
+            updated_detail["offloaded_pointers"] = list(offloaded_pointers)
+            if isinstance(section_digests, Mapping):
+                updated_detail["section_digests"] = dict(section_digests)
+        original["detail_ref"] = updated_detail
     elif os.name == "nt":
         capture = _wire_mapping(detail.get("captured_decision"))
         path = capture.get("path")

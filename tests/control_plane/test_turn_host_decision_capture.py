@@ -883,7 +883,11 @@ def test_real_host_reads_original_capture_after_source_change(
     request = json.loads((workspace / "received.txt").read_text().split("Turn request:\n", 1)[1])
     assert "turn_envelope" not in request
     detail = request["detail_ref"]
-    source_detail = {key: value for key, value in detail.items() if key != "context_read"}
+    source_detail = {
+        key: value
+        for key, value in detail.items()
+        if key not in {"context_read", "context_read_command", "offloaded_pointers", "section_digests"}
+    }
     capture = detail["captured_decision"]
     assert capture["turn_instance_id"] == "original-observation"
     assert capture["turn_key"] == request["turn_key"]
@@ -1318,7 +1322,12 @@ def test_real_traex_cli_checks_the_adapter_before_dispatch_and_replays_once(
         "original = Path(ref['path']).read_bytes()\n"
         "assert ref['source_hash_ref'] == '$.source_decision_hash'\n"
         "assert source['source_decision_hash'] == json.loads(original)['contract_binding']['content_hash']\n"
-        "assert json.loads(original)['interaction_contract']['agent_channel'] == contract['interaction_contract']['agent_channel']\n"
+        "orig_agent = json.loads(original)['interaction_contract']['agent_channel']\n"
+        "ctx_agent = contract['interaction_contract']['agent_channel']\n"
+        "for k in ('primary_action', 'must_attempt', 'delivery_allowed', 'quiet_noop_allowed', 'required_reads'):\n"
+        "    assert orig_agent[k] == ctx_agent[k], k\n"
+        "assert ctx_agent['work_context']['sources_offloaded'] is True\n"
+        "assert '/interaction_contract/agent_channel/work_context/sources' in source['detail_ref']['offloaded_pointers']\n"
         "assert ref['sha256'] == hashlib.sha256(original).hexdigest()\n"
         "assert 'run detail_ref.context_read' in prompt\n"
         "reader = source['detail_ref']['context_read']\n"
@@ -1943,23 +1952,20 @@ def test_host_scopes_yardstick_and_retains_its_original_reader(_shared_complete_
     )
     model = json.loads(_prompt(complete).split("Turn request:\n", 1)[1])
     context = model["task_context"]["interaction_contract"]["agent_channel"]["work_context"]
-    view = context["sources"][-1]["content"]["graph"]
     assert context["stride_meta_goal"] == work["stride_meta_goal"]
-    inline = matched and not passing
-    assert view["work_yardsticks"] == ([cue] if inline else [])
-    assert view["omitted_work_yardsticks"] == (1 if inline else 2)
-    projected_capture = view["work_yardstick_capture"]
-    assert "template" not in projected_capture and "work_yardstick_command" not in view
-    expected = {projected_capture["template_ref"]: template, view["work_yardstick_command_ref"]: query}
-    if inline:
-        assert projected_capture["guidance"] == guide["guidance"] and "guidance_ref" not in projected_capture
-    else:
-        assert "guidance" not in projected_capture
-        expected[projected_capture["guidance_ref"]] = guide["guidance"]
-        if passing:
-            index = len(work["sources"]) - 1
-            prefix = f"/interaction_contract/agent_channel/work_context/sources/{index}/content/graph"
-            expected[f"{prefix}/work_yardsticks/1"] = cue
+    assert "sources" not in context and context["sources_offloaded"] is True
+    assert context["sources_pointer"] == "/interaction_contract/agent_channel/work_context/sources"
+    assert context["source_index"][-1]["kind"] == "explore_turn_context"
+    assert "/interaction_contract/agent_channel/work_context/sources" in model["detail_ref"]["offloaded_pointers"]
+    index = len(work["sources"]) - 1
+    prefix = f"/interaction_contract/agent_channel/work_context/sources/{index}/content/graph"
+    expected = {
+        f"{prefix}/work_yardstick_capture/template": template,
+        f"{prefix}/work_yardstick_command": query,
+        f"{prefix}/work_yardstick_capture/guidance": guide["guidance"],
+    }
+    if not (matched and not passing) and passing:
+        expected[f"{prefix}/work_yardsticks/1"] = cue
     command = shlex.split(model["detail_ref"]["context_read"])
     assert command[command.index("--capture-sha256") + 1] == digest
     selectors = [argument for pointer in expected for argument in ("--select", pointer)]
