@@ -1113,6 +1113,38 @@ export function buildNoticeCard(input: NoticeCardInput): RenderedFeishuCard {
   return finalizeCard(card, `[LoopX] ${input.title}\n${input.body}${url ? `\n打开：${url}` : ''}`, 0);
 }
 
+export interface StopConfirmCardInput {
+  threadId: string;
+  title: string;
+  running: boolean;
+  queued: number;
+  threadUrl?: string;
+}
+
+/**
+ * The answer to a `/stop` whose quoted message could not be looked up. Nothing has stopped: the
+ * active conversation is named, and it stops only when the button meant for it is pressed.
+ */
+export function buildStopConfirmCard(input: StopConfirmCardInput): RenderedFeishuCard {
+  const title = clipRunes(oneLine(maskFeishuEmails(input.title)) || '未命名会话', 60);
+  const state = [input.running ? '正在运行' : '空闲', input.queued > 0 ? `排队 ${input.queued} 条` : ''].filter(Boolean).join('，');
+  const titleText = '没能确认要停止的会话';
+  const body = `这条命令可能引用了一条消息，但暂时查不到它属于哪个会话。为避免停错，命令没有执行，没有任何会话被停止。`;
+  const elements: Array<Record<string, unknown>> = [
+    mdElement(body),
+    mdElement(`当前会话是 **${title}**（${state}）。要停止它，点下面的按钮；要停止别的会话，请稍后重新发送这条命令。`),
+  ];
+  const actions: Array<Record<string, unknown>> = [
+    callbackButton(`停止「${clipRunes(title, 12)}」`, { a: 'stop', tid: input.threadId }, 'danger'),
+  ];
+  const url = safeUrl(input.threadUrl);
+  if (url) actions.push(openUrlButton('在 LoopX 中查看', url));
+  const row = buttonRow(actions);
+  if (row) elements.push(row);
+  const card = makeCard(titleText, 'action', elements, { tag: '待确认', summary: `${titleText}：当前会话是 ${title}` });
+  return finalizeCard(card, `[LoopX] ${titleText}\n${body}\n当前会话：${title}（${state}）`, 0);
+}
+
 /** Content-free fallback card sent if Feishu still rejects a payload under 230028 content audit. */
 export function buildSensitiveFallbackCard(threadUrl?: string): RenderedFeishuCard {
   const url = safeUrl(threadUrl);

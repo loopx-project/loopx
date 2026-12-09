@@ -17,6 +17,7 @@ import {
   extractPostContent,
   inboundOf,
   parseSlashCommand,
+  quotedLookupOf,
   quotedMessageIdOf,
   sentMessageId,
   type FeishuChatOptions,
@@ -282,7 +283,7 @@ test('inboundOf parses text, post rich text, image and cardAction cleanly; quote
   }
 });
 
-test('the quote probe and lookup read what lark-cli prints, and fail closed', () => {
+test('the quote probe and lookup read what lark-cli prints, and tell "nothing is quoted" from "could not look"', () => {
   const schema = (extra: Record<string, unknown>) => JSON.stringify({ key: 'im.message.receive_v1', resolved_output_schema: { type: 'object', properties: { message_id: { type: 'string' }, ...extra } }, jq_root_path: '.' });
   // 1.0.65 prints no quote field; 1.0.69 adds reply_to and root_id.
   assert.equal(eventSchemaNamesQuote(schema({})), false);
@@ -299,6 +300,19 @@ test('the quote probe and lookup read what lark-cli prints, and fail closed', ()
   assert.equal(quotedMessageIdOf(JSON.stringify({ code: 0, msg: 'success', data: { items: [{ message_id: 'om_mine', parent_id: 'om_quoted' }] } })), 'om_quoted');
   for (const output of [item({}), 'not json', '', JSON.stringify({ ok: true, data: { items: [{ message_id: 'om_mine', parent_id: 'not-a-message' }] } })]) {
     assert.equal(quotedMessageIdOf(output), null, output);
+  }
+  // An answer that names the message and no parent says nothing is quoted. An answer that says nothing
+  // about the message leaves the question open: a command may still quote some other conversation.
+  assert.deepEqual(quotedLookupOf(item({})), { quoted: null });
+  assert.deepEqual(quotedLookupOf(item({ parent_id: '' })), { quoted: null });
+  assert.deepEqual(quotedLookupOf(item({ parent_id: 'om_quoted' })), { quoted: 'om_quoted' });
+  for (const output of [
+    'not json', '',
+    JSON.stringify({ ok: true, identity: 'bot', data: { items: [] } }),
+    JSON.stringify({ ok: true, identity: 'bot', data: {} }),
+    JSON.stringify({ ok: false, identity: 'bot', error: { type: 'api', code: 230002, message: 'message not found or not visible to the bot' } }),
+  ]) {
+    assert.equal(quotedLookupOf(output), 'unknown', output);
   }
 });
 
@@ -914,6 +928,149 @@ for (const mode of ['lookupFail', 'lookupTimeout', 'lookupGarbage']) {
   });
 }
 
+test('a /stop whose quoted conversation cannot be looked up stops nothing, and asks which one to stop', async () => {
+  // lark-cli 1.0.65 names no quoted message on the event line. Here the lookup for it times out.
+  const h = await setup({ legacyEventSchema: true, lookupTimeout: true }, { lookupTimeoutMs: 200 });
+  try {
+    h.settings();
+    h.deliver(event('om_a', 'approve hold'));
+    await h.sent(1);
+    const threadA = h.store.listThreads()[0];
+    const cardA = h.replies().find(r => to(r) === 'om_a')!;
+    h.deliver(event('om_new', '/new'));
+    await h.sent(2);
+    h.deliver(event('om_b', 'slow task'));
+    await wait(() => h.store.listThreads().length === 2, 'second thread');
+    const threadB = h.store.listThreads().find(t => t.id !== threadA.id)!;
+    assert.equal(h.chat.getActiveThreadId(), threadB.id);
+    await wait(() => h.manager.threadView(threadB.id).status === 'running', 'B running');
+    h.deliver(event('om_q', 'queued in B'));
+    await wait(() => h.manager.threadView(threadB.id).queued.length === 1, 'one message queued in B');
+    const waitingA = () => h.manager.listPendingApprovals().filter(a => a.threadId === threadA.id).length;
+
+    // The owner quotes A's approval card and sends /stop. The lookup that would show that times out:
+    // neither conversation is touched, and the reply says so.
+    h.deliver(event('om_stop', '/stop'));
+    await h.sent(3);
+    const ask = parseCard(h.replies().find(r => to(r) === 'om_stop')!);
+    assert.equal(ask.header?.title?.content, '没能确认要停止的会话');
+    assert.match(cardText(ask), /没有任何会话被停止/);
+    assert.ok(JSON.stringify(ask).includes('"a":"stop"'), 'the active conversation can still be stopped, by its own button');
+    assert.equal(waitingA(), 1, 'A still waits for its approval');
+    assert.equal(h.manager.threadView(threadB.id).status, 'running', 'B keeps running');
+    assert.equal(h.manager.threadView(threadB.id).queued.length, 1, 'B keeps its queue');
+    assert.ok(!h.replies().some(r => replyText(r).includes('已停止当前轮次')), 'nothing claims a stop');
+    assert.equal((await h.chat.status()).records.find(row => row.key === 'om_stop')?.reason, 'quote_target_unknown');
+
+    // The lookup answers again: the same command stops A, the conversation it quotes, and nothing else.
+    h.changeConfig({ lookupTimeout: false, messageParents: { om_stop_again: botMessageIdFor(cardA) } });
+    h.deliver(event('om_stop_again', '/stop'));
+    await h.sent(5);
+    assert.equal(waitingA(), 0);
+    assert.equal(h.manager.threadView(threadB.id).status, 'running', 'B keeps running');
+    assert.equal(h.manager.threadView(threadB.id).queued.length, 1, 'B keeps its queue');
+    assert.match(replyText(h.replies().find(r => to(r) === 'om_stop_again')!), /已停止当前轮次/);
+
+    // A /stop that quotes nothing, as the lookup now confirms, stops the active conversation.
+    h.deliver(event('om_stop_plain', '/stop'));
+    await h.sent(7);
+    await wait(() => h.manager.threadView(threadB.id).status !== 'running' && h.manager.threadView(threadB.id).queued.length === 0, 'B stopped');
+    const cleared = replyText(h.replies().find(r => to(r) === 'om_stop_plain')!);
+    assert.match(cleared, /已停止当前轮次/);
+    assert.match(cleared, /「queued in B」/);
+  } finally {
+    await h.close();
+  }
+});
+
+test('the conversation named on the stop confirmation stops only when its own button is pressed', async () => {
+  // The lookup cannot say whether a message quotes anything, here because the API refuses it.
+  const h = await setup({ legacyEventSchema: true, lookupFail: true }, { lookupTimeoutMs: 200 });
+  try {
+    h.settings();
+    h.deliver(event('om_hold', 'approve hold'));
+    await h.sent(1);
+    const thread = h.store.listThreads()[0];
+    assert.equal(h.chat.getActiveThreadId(), thread.id);
+
+    // Nothing was quoted, and that cannot be confirmed: the owner is asked, not obeyed.
+    h.deliver(event('om_stop', '/stop'));
+    await h.sent(2);
+    const ask = h.replies().find(r => to(r) === 'om_stop')!;
+    assert.equal(parseCard(ask).header?.title?.content, '没能确认要停止的会话');
+    assert.match(cardText(parseCard(ask)), /当前会话是 \*\*approve hold\*\*/);
+    assert.equal(h.manager.listPendingApprovals().length, 1, 'nothing has stopped');
+
+    // The button meant for that conversation stops it.
+    h.deliver(cardAction(botMessageIdFor(ask), { a: 'stop', tid: thread.id }, { token: 'tok_confirm' }));
+    await wait(() => h.manager.listPendingApprovals().length === 0, 'stopped from the button');
+    await h.sent(3);
+    assert.match(replyText(h.replies().filter(r => to(r) === 'om_hold').at(-1)!), /已停止/);
+
+    // With nothing running, the same command says so and offers no stop.
+    await wait(() => h.manager.threadView(thread.id).status !== 'running', 'thread idle');
+    h.deliver(event('om_stop_idle', '/stop'));
+    await h.sent(4);
+    const idle = parseCard(h.replies().find(r => to(r) === 'om_stop_idle')!);
+    assert.equal(idle.header?.title?.content, '没能确认要停止的会话');
+    assert.match(cardText(idle), /没有在运行/);
+    assert.ok(!JSON.stringify(idle).includes('"a":"stop"'));
+  } finally {
+    await h.close();
+  }
+});
+
+test('an approval answer that may quote another conversation is held until its target is known', async () => {
+  const h = await setup({ legacyEventSchema: true, lookupFail: true }, { lookupTimeoutMs: 200 });
+  try {
+    h.settings();
+    h.deliver(event('om_a', 'approve hold'));
+    await h.sent(1);
+    const threadA = h.store.listThreads()[0];
+    const cardA = h.replies().find(r => to(r) === 'om_a')!;
+    h.deliver(event('om_new', '/new'));
+    await h.sent(2);
+    h.deliver(event('om_b', 'approve hold'));
+    await h.sent(3);
+    const threadB = h.store.listThreads().find(t => t.id !== threadA.id)!;
+    assert.equal(h.chat.getActiveThreadId(), threadB.id);
+    const pending = (threadId: string) => h.manager.listPendingApprovals().filter(a => a.threadId === threadId).map(a => a.approvalId);
+    const approvalsA = pending(threadA.id);
+    const approvalsB = pending(threadB.id);
+    assert.equal(approvalsA.length, 1);
+    assert.equal(approvalsB.length, 1);
+
+    // /deny quoting A's card means A's approval. The lookup that shows the quote fails, so nothing is denied.
+    h.deliver(event('om_deny', '/deny'));
+    await h.sent(4);
+    assert.equal(parseCard(h.replies().find(r => to(r) === 'om_deny')!).header?.title?.content, '没能确认要处理的审批');
+    assert.deepEqual(pending(threadA.id), approvalsA);
+    assert.deepEqual(pending(threadB.id), approvalsB, "B's approval is not denied in A's place");
+
+    // A typed "1" answers whichever approval its message quotes: held the same way, and not queued either.
+    h.deliver(event('om_one', '1'));
+    await h.sent(5);
+    assert.equal(parseCard(h.replies().find(r => to(r) === 'om_one')!).header?.title?.content, '没能确认这条回答指向哪里');
+    assert.deepEqual(pending(threadA.id), approvalsA);
+    assert.deepEqual(pending(threadB.id), approvalsB);
+    assert.equal(h.manager.threadView(threadB.id).queued.length, 0);
+
+    // Words that answer nothing still go to the active conversation.
+    h.deliver(event('om_words', 'please continue'));
+    await wait(() => h.manager.threadView(threadB.id).queued.length === 1, 'plain message queued in B');
+
+    // The lookup answers again: the same command reaches the approval it quotes.
+    h.changeConfig({ lookupFail: false, messageParents: { om_deny_again: botMessageIdFor(cardA) } });
+    h.deliver(event('om_deny_again', '/deny'));
+    await h.sent(6);
+    assert.deepEqual(pending(threadA.id), [], 'A is denied');
+    assert.deepEqual(pending(threadB.id), approvalsB, 'B is untouched');
+    assert.ok(replyText(h.replies().filter(r => to(r) === 'om_a').at(-1)!).includes('approved:reject'));
+  } finally {
+    await h.close();
+  }
+});
+
 test('a form submitted with a required question left empty is told so on its own card and stays answerable', async () => {
   const h = await setup();
   try {
@@ -964,6 +1121,60 @@ test('a form submitted with a required question left empty is told so on its own
     assert.match(cardText(settled), /预发环境/);
     assert.ok(!JSON.stringify(settled).includes('"tag":"form"'));
     await h.manager.cancelTurn(thread.id);
+  } finally {
+    await h.close();
+  }
+});
+
+test('a click that arrives while an earlier one on the same card is still being handled waits its turn, and is not lost', async () => {
+  // The platform takes a while over the first click's update.
+  const h = await setup({ cardUpdateDelayMs: 400 });
+  try {
+    h.settings();
+    h.deliver(event('om_wait', 'slow task'));
+    await wait(() => h.store.listThreads().length === 1 && h.manager.activeTurnId(h.store.listThreads()[0].id) !== null, 'slow turn running');
+    const thread = h.store.listThreads()[0];
+    const pending = h.manager.inputs.request(thread.id, h.manager.activeTurnId(thread.id)!, {
+      title: '先回答一个问题',
+      kind: 'question',
+      questions: [{ id: 'q', question: '叫什么名字？', options: [], freeText: true, required: true }],
+    });
+    await wait(() => h.replies().some(reply => to(reply) === 'om_wait' && parseCard(reply).header?.template === 'orange'), 'question card');
+    const card = h.replies().find(reply => to(reply) === 'om_wait' && parseCard(reply).header?.template === 'orange')!;
+    const cardMsgId = botMessageIdFor(card);
+    const inputId = h.manager.inputs.listPending()[0].inputId;
+    const submit = (token: string, formValue: Record<string, unknown>) => cardAction(cardMsgId, { a: 'input_form', id: inputId }, { token, form_value: JSON.stringify(formValue) });
+
+    // An empty answer, then the real one: both arrive while the first is still being handled.
+    h.deliver(submit('tok_wait_1', {}), submit('tok_wait_2', { c_0: '就叫阿远' }));
+    await wait(() => tagOf(h.cardVersions(cardMsgId).at(-1)) === '已回答', 'card settled');
+    assert.deepEqual(h.cardVersions(cardMsgId).map(tagOf), ['待回答', '已回答']);
+    assert.deepEqual(JSON.parse(JSON.stringify(await pending)), { answers: { q: ['就叫阿远'] } });
+    await h.manager.cancelTurn(thread.id);
+  } finally {
+    await h.close();
+  }
+});
+
+test('a second click on an already settled approval card does not overwrite how it ended', async () => {
+  const h = await setup();
+  try {
+    h.settings();
+    h.deliver(event('om_twice', 'approve install'));
+    await h.sent(1);
+    const card = h.replies().find(r => to(r) === 'om_twice')!;
+    const cardId = botMessageIdFor(card);
+    const approvalId = String(h.store.listEventsOfType(h.store.listThreads()[0].id, 'approval.request')[0].data.approvalId);
+
+    // Reject follows allow at once: the first is still being handled when the second arrives.
+    h.deliver(
+      cardAction(cardId, { a: 'approval', id: approvalId, opt: 'allow' }, { token: 'tok_twice_1' }),
+      cardAction(cardId, { a: 'approval', id: approvalId, opt: 'reject' }, { token: 'tok_twice_2' }),
+    );
+    await h.sent(2);
+    await pause(150);
+    assert.deepEqual(h.cardVersions(cardId).map(tagOf), ['已批准']);
+    assert.ok(replyText(h.replies().filter(r => to(r) === 'om_twice').at(-1)!).includes('approved:allow'));
   } finally {
     await h.close();
   }

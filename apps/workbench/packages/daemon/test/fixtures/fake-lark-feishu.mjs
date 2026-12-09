@@ -218,7 +218,11 @@ if (!creating && (args[0] !== '--profile' || args[1] !== 'loopx-workbench')) {
   } else if (method === 'POST' && path === '/open-apis/interactive/v1/card/update') {
     if (typeof body?.token !== 'string' || !isCard(body.card)) validation('--data must carry {"token": "...", "card": <card 2.0 JSON>}', '--data');
     else if (c.cardUpdateFail) apiFailure(230001, 'The request body contains invalid parameter(s)', { invalid_params: [{ field: 'card', reason: 'token expired' }] });
-    else envelope({ ok: true, identity: 'bot', data: {} });
+    else {
+      // A slow platform lets a test send a second click while the first is still being handled.
+      if (c.cardUpdateDelayMs) await new Promise(resolveDelay => setTimeout(resolveDelay, Number(c.cardUpdateDelayMs)));
+      envelope({ ok: true, identity: 'bot', data: {} });
+    }
   } else if (method === 'POST' && /^\/open-apis\/im\/v1\/messages\/om_[\w-]+\/reply$/.test(path)) {
     const attempts = calls().filter(call => call.args[2] === 'api' && call.args[3] === 'POST' && /\/reply$/.test(call.args[4] ?? '')).length;
     if (typeof body?.msg_type !== 'string' || !contentMatches(body.msg_type, body.content)) validation('--data must carry {"msg_type": "...", "content": "<JSON string of that type>"}', '--data');

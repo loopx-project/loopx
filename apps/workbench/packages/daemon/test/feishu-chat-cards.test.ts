@@ -14,6 +14,7 @@ import {
   buildResolvedInputCard,
   buildSensitiveFallbackCard,
   buildStatusCard,
+  buildStopConfirmCard,
   buildThreadListCard,
   cardByteLength,
   clipMarkdownSafe,
@@ -375,6 +376,21 @@ test('buildProgressSettledCard ends a progress card that could not become the an
   const missing = buildProgressSettledCard({ title: '长任务', answered: false });
   assert.ok(collectMarkdownText(missing.card.body.elements).includes('回答没能发到这里'));
   assert.equal(fitsFeishuCardBudget(missing.card), true);
+});
+
+test('buildStopConfirmCard names the active conversation and leaves the stop to its own button', () => {
+  const card = buildStopConfirmCard({ threadId: 't-1', title: '数据迁移', running: true, queued: 2, threadUrl: 'https://example.invalid/#/thread/t1' });
+  assert.equal(card.card.header?.title.content, '没能确认要停止的会话');
+  const text = collectMarkdownText(card.card.body.elements);
+  assert.match(text, /没有任何会话被停止/);
+  assert.match(text, /当前会话是 \*\*数据迁移\*\*（正在运行，排队 2 条）/);
+  assert.ok(card.cardJson.includes('"a":"stop"'));
+  assert.ok(card.cardJson.includes('"tid":"t-1"'));
+  assert.ok(card.cardJson.includes('https://example.invalid/#/thread/t1'));
+  assert.ok(!card.fallbackMarkdown.includes('"a":"stop"'), 'the text fallback offers no button');
+  assert.equal(fitsFeishuCardBudget(card.card), true);
+  const idle = buildStopConfirmCard({ threadId: 't-2', title: '', running: false, queued: 0 });
+  assert.match(collectMarkdownText(idle.card.body.elements), /当前会话是 \*\*未命名会话\*\*（空闲）/);
 });
 
 test('command cards (list, status, help, notice, sensitive fallback) fit card budgets and use valid Card 2.0 schema', () => {

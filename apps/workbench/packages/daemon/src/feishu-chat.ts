@@ -24,6 +24,7 @@ import {
   buildResolvedInputCard,
   buildSensitiveFallbackCard,
   buildStatusCard,
+  buildStopConfirmCard,
   buildThreadListCard,
   clipRunes,
   maskFeishuEmails,
@@ -98,6 +99,11 @@ export interface Inbound {
   unsupportedType?: string;
   /** Attachments of a rich-text message that could not be read while its words and images could. */
   partialUnsupported?: string;
+  /**
+   * The event line named no quoted message and the lookup for one failed, so the message may still
+   * quote one. Nothing may then act on the active conversation in the belief that nothing was quoted.
+   */
+  quoteUnknown?: boolean;
 }
 
 export interface CardActionEvent {
@@ -232,10 +238,18 @@ export function eventSchemaNamesQuote(output: string): boolean {
   }
 }
 
-/** The message a reply quotes, read from a `GET /open-apis/im/v1/messages/<id>` answer in either envelope. */
-export function quotedMessageIdOf(output: string): string | null {
+/** What a message lookup says about the message a reply quotes: its id, or that there is none. */
+export type QuotedLookup = { quoted: string | null } | 'unknown';
+
+/**
+ * Reads a `GET /open-apis/im/v1/messages/<id>` answer in either envelope. `unknown` is for an answer
+ * that says nothing about that message: the message may still quote one, and acting on the active
+ * conversation in its place could stop or approve the wrong work.
+ */
+export function quotedLookupOf(output: string): QuotedLookup {
   let value: unknown;
-  try { value = JSON.parse(output); } catch { return null; }
+  try { value = JSON.parse(output); } catch { return 'unknown'; }
+  let foundRecord = false;
   const walk = (v: unknown, depth: number): string | null => {
     if (depth > 5 || !v || typeof v !== 'object') return null;
     if (Array.isArray(v)) {
@@ -243,13 +257,22 @@ export function quotedMessageIdOf(output: string): string | null {
       return null;
     }
     const o = v as Record<string, unknown>;
+    if (typeof o.message_id === 'string' && MESSAGE_ID_RE.test(o.message_id)) foundRecord = true;
     for (const key of ['reply_to', 'upper_message_id', 'parent_id', 'root_id']) {
       if (typeof o[key] === 'string' && MESSAGE_ID_RE.test(o[key])) return o[key];
     }
     for (const child of Object.values(o)) { const found = walk(child, depth + 1); if (found) return found; }
     return null;
   };
-  return walk(value, 0);
+  if (object(value).ok === false) return 'unknown';
+  const quoted = walk(value, 0);
+  return quoted || foundRecord ? { quoted } : 'unknown';
+}
+
+/** The message a reply quotes, when the lookup could tell. */
+export function quotedMessageIdOf(output: string): string | null {
+  const lookup = quotedLookupOf(output);
+  return lookup === 'unknown' ? null : lookup.quoted;
 }
 
 function addSafeImageKey(list: string[], key: unknown): void {
@@ -688,7 +711,8 @@ export class FeishuChat {
   private readonly notifiedApprovals = new Set<string>();
   private readonly notifiedInputs = new Set<string>();
   private readonly handledCardActions = new Map<string, number>();
-  private readonly inFlightCardActions = new Set<string>();
+  /** Clicks on one card, handled one after another. */
+  private readonly cardActions = new Map<string, Promise<void>>();
   /** Per-sender serial processing queue guaranteeing inbound order across async downloads and commands. */
   private readonly senderQueues = new Map<string, Promise<unknown>>();
   /** Snapshot of thread IDs returned by the most recent `/list` command for deterministic `/use <N>` indexing. */
@@ -970,9 +994,7 @@ export class FeishuChat {
     const cardAction = cardActionOf(value);
     if (cardAction) {
       // A failure here reaches no one unless it is recorded: the person only sees a button that did nothing.
-      void this.handleCardAction(cardAction).catch(() => {
-        this.record(cardAction.eventId || `${cardAction.messageId}:${cardAction.actionId}`, 'in', null, '', 'failed', 'failed');
-      });
+      this.handleCardAction(cardAction);
       return;
     }
     const message = inboundOf(value);
@@ -1102,14 +1124,15 @@ export class FeishuChat {
 
   /**
    * The message a reply quotes, for CLIs whose receive lines leave it out. One lookup per message at
-   * most, cut short when it hangs; when it fails, the message goes on as if nothing was quoted.
+   * most, cut short when it hangs. A lookup that fails leaves the question open: the message may still
+   * quote one, which callers must not mistake for "nothing is quoted".
    */
-  private async quotedMessageOf(messageId: string): Promise<string | null> {
-    if (await this.quoteProbeOnce() === 'native') return null;
+  private async quotedMessageOf(messageId: string): Promise<QuotedLookup> {
+    if (await this.quoteProbeOnce() === 'native') return { quoted: null };
     try {
-      return quotedMessageIdOf(await this.api('GET', `/open-apis/im/v1/messages/${messageId}`, undefined, undefined, { timeoutMs: this.options.lookupTimeoutMs ?? DEFAULT_LOOKUP_TIMEOUT_MS }));
+      return quotedLookupOf(await this.api('GET', `/open-apis/im/v1/messages/${messageId}`, undefined, undefined, { timeoutMs: this.options.lookupTimeoutMs ?? DEFAULT_LOOKUP_TIMEOUT_MS }));
     } catch {
-      return null;
+      return 'unknown';
     }
   }
 
@@ -1164,12 +1187,12 @@ export class FeishuChat {
     rest: string,
     message: Inbound,
     settings: FeishuSettings,
-  ): Promise<{ handled: boolean; forceNew?: boolean; overrideText?: string }> {
+  ): Promise<{ handled: boolean; forceNew?: boolean; overrideText?: string; dropped?: string }> {
     const quoted = this.quotedThread(message);
     // A quote of an archived or deleted thread is not redirected to the active thread.
     if (quoted === 'gone') {
       await this.refuseGoneQuote(message, true);
-      return { handled: true };
+      return { handled: true, dropped: 'quoted_thread_gone' };
     }
     const targetThreadId = quoted?.id ?? this.getActiveThreadId();
 
@@ -1206,6 +1229,38 @@ export class FeishuChat {
       }
       const view = this.manager.threadView(targetThreadId);
       const isBusy = view.status === 'running' || view.queued.length > 0 || view.waiting;
+      // The message may quote a conversation other than this one. Nothing stops until that is known:
+      // the person is told, and this one stops only from the button meant for it.
+      if (message.quoteUnknown) {
+        if (isBusy) {
+          await this.replyCard(
+            message.messageId,
+            buildStopConfirmCard({
+              threadId: targetThreadId,
+              title: view.title,
+              running: view.status === 'running' || view.waiting,
+              queued: view.queued.length,
+              threadUrl: this.threadUrl(targetThreadId) ?? undefined,
+            }),
+            `${message.messageId}:cmd:stop:confirm`,
+            targetThreadId,
+            view.title,
+          );
+        } else {
+          await this.replyCard(
+            message.messageId,
+            buildNoticeCard({
+              title: '没能确认要停止的会话',
+              body: `这条命令可能引用了一条消息，但暂时查不到它属于哪个会话。当前会话「${view.title}」没有在运行，没有停止任何会话。要停止别的会话，请稍后重新发送这条命令。`,
+              level: 'info',
+            }),
+            `${message.messageId}:cmd:stop:unknown`,
+            targetThreadId,
+            view.title,
+          );
+        }
+        return { handled: true, dropped: 'quote_target_unknown' };
+      }
       if (!isBusy) {
         await this.replyCard(
           message.messageId,
@@ -1368,8 +1423,13 @@ export class FeishuChat {
 
     if (cmd === '/approve' || cmd === '/allow' || cmd === '/同意' || cmd === '/批准'
       || cmd === '/deny' || cmd === '/reject' || cmd === '/拒绝') {
+      // The command may name an approval of another conversation: none is handled until that is known.
+      if (message.quoteUnknown) {
+        await this.holdUnverifiedQuote(message, 'decision');
+        return { handled: true, dropped: 'quote_target_unknown' };
+      }
       const resolved = await this.tryResolveInteractionByText(message, true);
-      if (resolved) return { handled: true };
+      if (resolved) return { handled: true, dropped: resolved.dropped };
       await this.replyCard(
         message.messageId,
         buildNoticeCard({ title: '没有待处理审批', body: '当前活跃会话没有待处理的审批请求。', level: 'info' }),
@@ -1386,11 +1446,12 @@ export class FeishuChat {
 
   /**
    * Attempts to resolve a pending approval or user-input question from a plain text / quote reply.
-   * Returns true when the message was consumed as an interaction response.
+   * Returns what became of the message when it was consumed as an interaction response: handled, or
+   * held because its own target could not be checked.
    */
-  private async tryResolveInteractionByText(message: Inbound, explicitCommand = false): Promise<boolean> {
+  private async tryResolveInteractionByText(message: Inbound, explicitCommand = false): Promise<{ handled: true; dropped?: string } | null> {
     const text = message.text.trim();
-    if (!text) return false;
+    if (!text) return null;
     this.pruneRecentlyClosed();
 
     // 1. Direct quote reply to a tracked or recently closed approval/input card.
@@ -1405,7 +1466,7 @@ export class FeishuChat {
           closed.threadId,
           'LoopX',
         );
-        return true;
+        return { handled: true };
       }
 
       const ref = this.cardIndex.get(message.parent);
@@ -1419,7 +1480,7 @@ export class FeishuChat {
             tracked?.threadId ?? null,
             'LoopX',
           );
-          return true;
+          return { handled: true };
         }
         const matched = matchApprovalText(text, tracked.options, true);
         if (!matched) {
@@ -1430,10 +1491,10 @@ export class FeishuChat {
             tracked.threadId,
             tracked.threadTitle,
           );
-          return true;
+          return { handled: true };
         }
         await this.completeApproval(tracked, matched.decision, matched.outcome, matched.label, message.messageId);
-        return true;
+        return { handled: true };
       }
 
       if (ref?.kind === 'input') {
@@ -1446,10 +1507,10 @@ export class FeishuChat {
             tracked?.threadId ?? null,
             'LoopX',
           );
-          return true;
+          return { handled: true };
         }
         const parsed = parseInputTextReply(text, tracked.questions, true);
-        if (!parsed) return false;
+        if (!parsed) return null;
         if ('error' in parsed) {
           await this.replyCard(
             message.messageId,
@@ -1458,7 +1519,7 @@ export class FeishuChat {
             tracked.threadId,
             tracked.threadTitle,
           );
-          return true;
+          return { handled: true };
         }
         await this.completeInput(
           tracked,
@@ -1467,16 +1528,16 @@ export class FeishuChat {
           'cancelled' in parsed ? undefined : parsed.summary,
           message.messageId,
         );
-        return true;
+        return { handled: true };
       }
     }
 
     // 2. Unquoted reply in the active (or quoted-thread) session when waiting on an approval or question.
     const quoted = this.quotedThread(message);
     // A quote of an archived or deleted thread must not land on the active thread's pending items.
-    if (quoted === 'gone') return false;
+    if (quoted === 'gone') return null;
     const scopeThreadId = quoted?.id ?? this.getActiveThreadId();
-    if (!scopeThreadId) return false;
+    if (!scopeThreadId) return null;
 
     const pendingApproval = [...this.approvalCards.values()]
       .filter(c => !c.closed && c.threadId === scopeThreadId)
@@ -1484,8 +1545,13 @@ export class FeishuChat {
     if (pendingApproval) {
       const matched = matchApprovalText(text, pendingApproval.options, explicitCommand);
       if (matched) {
+        // This message may be answering a card of another conversation: it is not let at this one's.
+        if (message.quoteUnknown) {
+          await this.holdUnverifiedQuote(message, 'approval');
+          return { handled: true, dropped: 'quote_target_unknown' };
+        }
         await this.completeApproval(pendingApproval, matched.decision, matched.outcome, matched.label, message.messageId);
-        return true;
+        return { handled: true };
       }
     }
 
@@ -1495,6 +1561,10 @@ export class FeishuChat {
       if (liveApproval) {
         const matched = matchApprovalText(text, liveApproval.options, true);
         if (matched) {
+          if (message.quoteUnknown) {
+            await this.holdUnverifiedQuote(message, 'decision');
+            return { handled: true, dropped: 'quote_target_unknown' };
+          }
           const ok = this.resolveApproval(liveApproval.approvalId, matched.decision);
           await this.replyCard(
             message.messageId,
@@ -1507,7 +1577,7 @@ export class FeishuChat {
             scopeThreadId,
             this.store.getThread(scopeThreadId)?.title ?? '',
           );
-          return true;
+          return { handled: true };
         }
       }
     }
@@ -1519,6 +1589,10 @@ export class FeishuChat {
       if (pendingInput) {
         const parsed = parseInputTextReply(text, pendingInput.questions, false);
         if (parsed && !('error' in parsed)) {
+          if (message.quoteUnknown) {
+            await this.holdUnverifiedQuote(message, 'input');
+            return { handled: true, dropped: 'quote_target_unknown' };
+          }
           await this.completeInput(
             pendingInput,
             'cancelled' in parsed ? { cancelled: true } : { answers: parsed.answers },
@@ -1526,11 +1600,11 @@ export class FeishuChat {
             'cancelled' in parsed ? undefined : parsed.summary,
             message.messageId,
           );
-          return true;
+          return { handled: true };
         }
       }
     }
-    return false;
+    return null;
   }
 
   private async completeApproval(
@@ -1659,7 +1733,7 @@ export class FeishuChat {
     );
   }
 
-  private async handleCardAction(action: CardActionEvent): Promise<void> {
+  private handleCardAction(action: CardActionEvent): void {
     if (this.stopped) return;
     const settings = this.getSettings();
     if (!settings.enabled) return;
@@ -1667,160 +1741,173 @@ export class FeishuChat {
       this.record(action.eventId || `${action.messageId}:${action.actionId}`, 'in', null, '', 'dropped', 'not_owner');
       return;
     }
+    // Clicks on one card are taken one after another: a second one that arrives while the first is still
+    // being handled waits its turn instead of being lost.
+    const previous = this.cardActions.get(action.messageId) ?? Promise.resolve();
+    const next = previous.catch(() => undefined).then(() => this.settleCardAction(action));
+    this.cardActions.set(action.messageId, next);
+    // A failure here reaches no one unless it is recorded: the person only sees a button that did nothing.
+    void next.catch(() => {
+      this.record(action.eventId || `${action.messageId}:${action.actionId}`, 'in', null, '', 'failed', 'failed');
+    }).finally(() => {
+      if (this.cardActions.get(action.messageId) === next) this.cardActions.delete(action.messageId);
+    });
+  }
 
+  private async settleCardAction(action: CardActionEvent): Promise<void> {
+    if (this.stopped) return;
+    // A click that already settled is not repeated.
     const dedupKey = `${action.messageId}:${action.actionId}`;
-    if (this.handledCardActions.has(dedupKey) || this.inFlightCardActions.has(action.messageId)) {
-      return;
-    }
-    this.inFlightCardActions.add(action.messageId);
-    try {
-      const value = action.actionValue;
-      let kind = typeof value.a === 'string' ? value.a : '';
-      let targetId = typeof value.id === 'string' ? value.id : '';
+    if (this.handledCardActions.has(dedupKey)) return;
+    const value = action.actionValue;
+    let kind = typeof value.a === 'string' ? value.a : '';
+    let targetId = typeof value.id === 'string' ? value.id : '';
 
-      // Form submissions in Card 2.0 may omit button `value`; recover the pending input card via messageId.
-      if (!kind && action.messageId) {
-        const ref = this.cardIndex.get(action.messageId);
-        if (ref?.kind === 'input') {
-          targetId = ref.id;
-          kind = action.actionName === 'submit_custom' || 'custom_text' in action.formValue ? 'input_custom' : 'input_form';
-        }
+    // Form submissions in Card 2.0 may omit button `value`; recover the pending input card via messageId.
+    if (!kind && action.messageId) {
+      const ref = this.cardIndex.get(action.messageId);
+      if (ref?.kind === 'input') {
+        targetId = ref.id;
+        kind = action.actionName === 'submit_custom' || 'custom_text' in action.formValue ? 'input_custom' : 'input_form';
       }
+    }
 
-      if (kind === 'approval' && targetId) {
-        const optId = typeof value.opt === 'string' ? value.opt : '';
-        const tracked = this.approvalCards.get(targetId);
-        this.markCardActionHandled(dedupKey);
-        if (!tracked || tracked.closed) {
-          const live = this.manager.listPendingApprovals().find(a => a.approvalId === targetId);
-          if (!live) {
+    if (kind === 'approval' && targetId) {
+      const optId = typeof value.opt === 'string' ? value.opt : '';
+      const tracked = this.approvalCards.get(targetId);
+      this.markCardActionHandled(dedupKey);
+      if (!tracked || tracked.closed) {
+        const live = this.manager.listPendingApprovals().find(a => a.approvalId === targetId);
+        if (!live) {
+          // A card that already shows how its approval ended is left as it is: pressing an old button changes nothing.
+          if (!this.recentlyClosed.has(action.messageId)) {
             await this.updateCard(
               action.messageId,
               buildResolvedApprovalCard({ threadTitle: '会话', title: '审批操作', outcome: 'web' }),
               action.token,
             );
-            return;
           }
-          const decision: ApprovalDecision = optId === '__cancel__' ? { cancelled: true } : { optionId: optId };
-          const ok = this.resolveApproval(targetId, decision);
-          const opt = live.options.find(o => o.optionId === optId);
-          const outcome = !ok ? 'web' : optId === '__cancel__' ? 'cancelled' : (opt?.kind || '').toLowerCase().startsWith('reject') ? 'denied' : 'approved';
+          return;
+        }
+        const decision: ApprovalDecision = optId === '__cancel__' ? { cancelled: true } : { optionId: optId };
+        const ok = this.resolveApproval(targetId, decision);
+        const opt = live.options.find(o => o.optionId === optId);
+        const outcome = !ok ? 'web' : optId === '__cancel__' ? 'cancelled' : (opt?.kind || '').toLowerCase().startsWith('reject') ? 'denied' : 'approved';
+        await this.updateCard(
+          action.messageId,
+          buildResolvedApprovalCard({
+            threadTitle: this.store.getThread(live.threadId)?.title ?? '会话',
+            title: live.title,
+            outcome,
+            chosenLabel: opt ? approvalOptionLabel(opt) : undefined,
+            threadUrl: this.threadUrl(live.threadId) ?? undefined,
+          }),
+          action.token,
+        );
+        return;
+      }
+      const opt = tracked.options.find(o => o.optionId === optId);
+      const decision: ApprovalDecision = optId === '__cancel__' ? { cancelled: true } : { optionId: optId };
+      const outcome = optId === '__cancel__' ? 'cancelled' : (opt?.kind || '').toLowerCase().startsWith('reject') ? 'denied' : 'approved';
+      await this.completeApproval(tracked, decision, outcome, opt ? approvalOptionLabel(opt) : optId, undefined, action.token);
+      return;
+    }
+
+    // From here on a question is only settled by an answer the manager accepts. Each click is
+    // remembered once it settled, so a rejected one can be corrected and sent again.
+    const settledInput = async (tracked: TrackedInputCard, answer: { answers: Record<string, string[]> } | { cancelled: true }, outcome: 'answered' | 'cancelled', summary?: string) => {
+      if (await this.completeInput(tracked, answer, outcome, summary, undefined, action.token)) this.markCardActionHandled(dedupKey);
+    };
+    const goneInput = async () => {
+      this.markCardActionHandled(dedupKey);
+      // A card that already shows how its question ended is left as it is.
+      if (this.recentlyClosed.has(action.messageId)) return;
+      await this.updateCard(
+        action.messageId,
+        buildResolvedInputCard({ threadTitle: '会话', title: '提问', outcome: 'web' }),
+        action.token,
+      );
+    };
+
+    if (kind === 'input_opt' && targetId) {
+      const qId = typeof value.q === 'string' ? value.q : '';
+      const optValue = typeof value.v === 'string' ? value.v : '';
+      const tracked = this.inputCards.get(targetId);
+      if (!tracked || tracked.closed) {
+        await goneInput();
+        return;
+      }
+      const q = tracked.questions.find(item => item.id === qId) ?? tracked.questions[0];
+      if (!q) return;
+      const label = q.options.find(o => o.value === optValue)?.label ?? optValue;
+      await settledInput(tracked, { answers: { [q.id]: [optValue] } }, 'answered', label);
+      return;
+    }
+
+    if (kind === 'input_custom' && targetId) {
+      const tracked = this.inputCards.get(targetId);
+      if (!tracked || tracked.closed) {
+        await goneInput();
+        return;
+      }
+      const customText = String(action.formValue.custom_text ?? action.inputValue ?? '').trim();
+      const q = tracked.questions.find(item => item.id === value.q) ?? tracked.questions[0];
+      if (!q) return;
+      const cf = (typeof value.cf === 'string' && value.cf) ? value.cf : (q.customFieldId ?? '');
+      // Words left empty go to the manager as an empty answer: a required question is then named on this card.
+      await settledInput(tracked, { answers: customText ? { [cf || q.id]: [customText] } : {} }, 'answered', customText || undefined);
+      return;
+    }
+
+    if (kind === 'input_form' && targetId) {
+      const tracked = this.inputCards.get(targetId);
+      if (!tracked || tracked.closed) {
+        await goneInput();
+        return;
+      }
+      const picks = formPicks(tracked.questions, action.formValue);
+      const answers = Object.assign({}, ...picks.map(pick => pick.values)) as Record<string, string[]>;
+      // An empty form is the manager's to judge too: a required question then reports back on this card.
+      await settledInput(tracked, { answers }, 'answered', picks.map(pick => pick.summary).filter(Boolean).join('；'));
+      return;
+    }
+
+    if (kind === 'input_cancel' && targetId) {
+      const tracked = this.inputCards.get(targetId);
+      if (!tracked || tracked.closed) {
+        await goneInput();
+        return;
+      }
+      await settledInput(tracked, { cancelled: true }, 'cancelled');
+      return;
+    }
+
+    if (kind === 'stop' && typeof value.tid === 'string' && value.tid) {
+      this.markCardActionHandled(dedupKey);
+      try { await this.manager.cancelTurn(value.tid); this.forgetQueued(value.tid); } catch { /* already idle or removed */ }
+      return;
+    }
+
+    if (kind === 'use_thread' && typeof value.tid === 'string' && value.tid) {
+      this.markCardActionHandled(dedupKey);
+      const liveId = this.liveThreadId(value.tid);
+      if (liveId) {
+        this.setActiveThreadId(liveId);
+        const thread = this.store.getThread(liveId);
+        if (thread) {
           await this.updateCard(
             action.messageId,
-            buildResolvedApprovalCard({
-              threadTitle: this.store.getThread(live.threadId)?.title ?? '会话',
-              title: live.title,
-              outcome,
-              chosenLabel: opt ? approvalOptionLabel(opt) : undefined,
-              threadUrl: this.threadUrl(live.threadId) ?? undefined,
+            buildNoticeCard({
+              title: '已切换当前会话',
+              body: `当前飞书聊天已切换到：**${thread.title}**（\`${thread.id.slice(0, 8)}\`）。`,
+              level: 'done',
+              tag: '已切换',
+              threadUrl: this.threadUrl(thread.id) ?? undefined,
             }),
             action.token,
           );
-          return;
-        }
-        const opt = tracked.options.find(o => o.optionId === optId);
-        const decision: ApprovalDecision = optId === '__cancel__' ? { cancelled: true } : { optionId: optId };
-        const outcome = optId === '__cancel__' ? 'cancelled' : (opt?.kind || '').toLowerCase().startsWith('reject') ? 'denied' : 'approved';
-        await this.completeApproval(tracked, decision, outcome, opt ? approvalOptionLabel(opt) : optId, undefined, action.token);
-        return;
-      }
-
-      // From here on a question is only settled by an answer the manager accepts. Each click is
-      // remembered once it settled, so a rejected one can be corrected and sent again.
-      const settledInput = async (tracked: TrackedInputCard, answer: { answers: Record<string, string[]> } | { cancelled: true }, outcome: 'answered' | 'cancelled', summary?: string) => {
-        if (await this.completeInput(tracked, answer, outcome, summary, undefined, action.token)) this.markCardActionHandled(dedupKey);
-      };
-      const goneInput = async () => {
-        this.markCardActionHandled(dedupKey);
-        await this.updateCard(
-          action.messageId,
-          buildResolvedInputCard({ threadTitle: '会话', title: '提问', outcome: 'web' }),
-          action.token,
-        );
-      };
-
-      if (kind === 'input_opt' && targetId) {
-        const qId = typeof value.q === 'string' ? value.q : '';
-        const optValue = typeof value.v === 'string' ? value.v : '';
-        const tracked = this.inputCards.get(targetId);
-        if (!tracked || tracked.closed) {
-          await goneInput();
-          return;
-        }
-        const q = tracked.questions.find(item => item.id === qId) ?? tracked.questions[0];
-        if (!q) return;
-        const label = q.options.find(o => o.value === optValue)?.label ?? optValue;
-        await settledInput(tracked, { answers: { [q.id]: [optValue] } }, 'answered', label);
-        return;
-      }
-
-      if (kind === 'input_custom' && targetId) {
-        const tracked = this.inputCards.get(targetId);
-        if (!tracked || tracked.closed) {
-          await goneInput();
-          return;
-        }
-        const customText = String(action.formValue.custom_text ?? action.inputValue ?? '').trim();
-        const q = tracked.questions.find(item => item.id === value.q) ?? tracked.questions[0];
-        if (!q) return;
-        const cf = (typeof value.cf === 'string' && value.cf) ? value.cf : (q.customFieldId ?? '');
-        // Words left empty go to the manager as an empty answer: a required question is then named on this card.
-        await settledInput(tracked, { answers: customText ? { [cf || q.id]: [customText] } : {} }, 'answered', customText || undefined);
-        return;
-      }
-
-      if (kind === 'input_form' && targetId) {
-        const tracked = this.inputCards.get(targetId);
-        if (!tracked || tracked.closed) {
-          await goneInput();
-          return;
-        }
-        const picks = formPicks(tracked.questions, action.formValue);
-        const answers = Object.assign({}, ...picks.map(pick => pick.values)) as Record<string, string[]>;
-        // An empty form is the manager's to judge too: a required question then reports back on this card.
-        await settledInput(tracked, { answers }, 'answered', picks.map(pick => pick.summary).filter(Boolean).join('；'));
-        return;
-      }
-
-      if (kind === 'input_cancel' && targetId) {
-        const tracked = this.inputCards.get(targetId);
-        if (!tracked || tracked.closed) {
-          await goneInput();
-          return;
-        }
-        await settledInput(tracked, { cancelled: true }, 'cancelled');
-        return;
-      }
-
-      if (kind === 'stop' && typeof value.tid === 'string' && value.tid) {
-        this.markCardActionHandled(dedupKey);
-        try { await this.manager.cancelTurn(value.tid); this.forgetQueued(value.tid); } catch { /* already idle or removed */ }
-        return;
-      }
-
-      if (kind === 'use_thread' && typeof value.tid === 'string' && value.tid) {
-        this.markCardActionHandled(dedupKey);
-        const liveId = this.liveThreadId(value.tid);
-        if (liveId) {
-          this.setActiveThreadId(liveId);
-          const thread = this.store.getThread(liveId);
-          if (thread) {
-            await this.updateCard(
-              action.messageId,
-              buildNoticeCard({
-                title: '已切换当前会话',
-                body: `当前飞书聊天已切换到：**${thread.title}**（\`${thread.id.slice(0, 8)}\`）。`,
-                level: 'done',
-                tag: '已切换',
-                threadUrl: this.threadUrl(thread.id) ?? undefined,
-              }),
-              action.token,
-            );
-          }
         }
       }
-    } finally {
-      this.inFlightCardActions.delete(action.messageId);
     }
   }
 
@@ -1877,6 +1964,26 @@ export class FeishuChat {
   }
 
   /** A quote of an archived or deleted thread is refused where it landed, not redirected to the active thread. */
+  /**
+   * A message that may quote the card of another conversation is not let at this conversation's
+   * waiting approval or question. It changes nothing, and the person is told how to go on.
+   */
+  private async holdUnverifiedQuote(message: Inbound, waiting: 'approval' | 'input' | 'decision'): Promise<void> {
+    const active = this.getActiveThreadId();
+    const what = waiting === 'input' ? '提问' : '审批';
+    const decision = waiting === 'decision';
+    const body = decision
+      ? '这条命令可能引用了一条审批卡片，但暂时查不到它属于哪个会话。为避免批错，命令没有执行，没有任何审批被处理。请稍后重新发送，或直接点审批卡片上的按钮。'
+      : `这条消息可以回答当前的${what}，但它可能引用了别的会话的卡片，而暂时查不到。为避免答错，没有提交，这条${what}仍在等待。请稍后重新发送，或直接点卡片上的按钮。`;
+    await this.replyCard(
+      message.messageId,
+      buildNoticeCard({ title: decision ? '没能确认要处理的审批' : '没能确认这条回答指向哪里', body, level: 'action' }),
+      `${message.messageId}:quote:unknown`,
+      active,
+      (active && this.store.getThread(active)?.title) || 'LoopX',
+    );
+  }
+
   private async refuseGoneQuote(message: Inbound, command: boolean): Promise<void> {
     const body = command
       ? '这条引用指向的会话已归档或已删除，命令没有执行。不引用任何消息直接发送命令，即可作用于当前会话。'
@@ -1968,8 +2075,9 @@ export class FeishuChat {
     // lark-cli before 1.0.69 leaves the quoted message out of the event line: ask for it before anything routes on it.
     let message = inbound;
     if (!inbound.parent) {
-      const parent = await this.quotedMessageOf(inbound.messageId);
-      if (parent) message = { ...inbound, parent };
+      const lookup = await this.quotedMessageOf(inbound.messageId);
+      if (lookup === 'unknown') message = { ...inbound, quoteUnknown: true };
+      else if (lookup.quoted) message = { ...inbound, parent: lookup.quoted };
     }
 
     let threadId: string | null = null;
@@ -1983,7 +2091,7 @@ export class FeishuChat {
         if (slash) {
           const res = await this.handleSlashCommand(slash.cmd, slash.rest, message, settings);
           if (res.handled) {
-            this.record(message.messageId, 'in', this.getActiveThreadId(), slash.cmd, 'received');
+            this.record(message.messageId, 'in', this.getActiveThreadId(), slash.cmd, res.dropped ? 'dropped' : 'received', res.dropped);
             return;
           }
           if (res.forceNew) forceNew = true;
@@ -1991,8 +2099,9 @@ export class FeishuChat {
           title = text.trim().replace(/\s+/g, ' ').slice(0, 40) || '图片消息';
         }
 
-        if (!forceNew && await this.tryResolveInteractionByText(message, false)) {
-          this.record(message.messageId, 'in', this.getActiveThreadId(), text.trim().slice(0, 40), 'received');
+        const replied = forceNew ? null : await this.tryResolveInteractionByText(message, false);
+        if (replied) {
+          this.record(message.messageId, 'in', this.getActiveThreadId(), text.trim().slice(0, 40), replied.dropped ? 'dropped' : 'received', replied.dropped);
           return;
         }
       }
