@@ -1207,6 +1207,8 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
   const inGoalSteward = Boolean(readerGoalId && goalRequest?.section === 'steward');
   const goalDraft = inGoalSteward && goalRequest?.stewardDraft?.hostId === hostId ? goalRequest.stewardDraft : undefined;
   const sourceLoop = readerGoalId && goalDraft?.threadId ? goalConversation(readerGoalId, threads, goalDraft.threadId) : null;
+  const readerAwaitingInventory = !readerGoal && loopxRead.loading && !hostId
+    && view === 'goals' && goalRequest?.section === 'overview';
   const readerGoalBoundThread = useMemo(
     () => (readerGoalId ? goalConversation(readerGoalId, threads) : null),
     [readerGoalId, threads],
@@ -5049,13 +5051,14 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
                 token={token} goalId={readerGoalId} goalStopped />
                 : loopxRead.failure ? null
                 : update?.goalId && startupPending.current && authKindRead.loading ? <p role="status">{t('common.loading')}</p>
-                : !readerGoal ? <p role="status">{t(loopxStatus ? 'loopx.goal.stateUnavailable' : 'common.loading')}</p>
+                : !readerGoal && !readerAwaitingInventory ? <p role="status">{t(loopxStatus ? 'loopx.goal.stateUnavailable' : 'common.loading')}</p>
                 : <GoalDetails machineAvailable={hostUp && (!hostId || hostsLoaded)} token={token} goalId={readerGoalId} goal={readerGoal} threads={threads}
                     delegations={delegationsByGoal?.get(readerGoalId)} threadEvents={dispatchEventsByGoal.get(readerGoalId)}
                     hostSubagents={hostSubagentsByGoal.get(readerGoalId)}
                     onOpenThread={pick} onOpenSubagent={openSubagent} onOpenSteward={readOnlySession ? undefined : () => openGoalDetailReader(readerGoalId, 'steward')}
                     attention={loopxStatus?.attention.find(item => item.goalId === readerGoalId)}
                     original={ownerView && goalRequest?.section === 'conversations' ? goalRequest.original : undefined}
+                    loadingInventory={readerAwaitingInventory}
                     section={goalRequest?.section ?? null}
                     agents={sidebarAgents} onNewConversation={newConversation(readerGoal)}
                     onSelectConversation={thread => openGoalBoundThread(readerGoalId, thread)}

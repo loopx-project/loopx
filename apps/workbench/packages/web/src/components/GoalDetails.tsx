@@ -378,7 +378,7 @@ function GoalOverviewRead({
 }
 
 /** Shared in-place Goal details; an unbound Core Goal is a read-only reader. */
-export function GoalDetails({ original, delegations, threadEvents, hostSubagents, onOpenThread, onOpenSubagent, onOpenSteward, headerSlot, onRenameGoal, cadenceThreadId, onOpenCadenceThread, token, goalId, goalTurns, machineAvailable = true, surfaceApi, surfaceEvent, hostId = null, goal, attention, threads, agents, onSelectConversation, onNewConversation, refreshKey = 0, onBrowseFiles, onOpenConversation, directReader, section = null, reportId = null, onAskSteward, onSectionChange, onSelectReport, onChanged, compactOverview }: GoalConversationActions & GoalDispatchProps & {
+export function GoalDetails({ original, delegations, threadEvents, hostSubagents, onOpenThread, onOpenSubagent, onOpenSteward, headerSlot, onRenameGoal, cadenceThreadId, onOpenCadenceThread, token, goalId, goalTurns, machineAvailable = true, surfaceApi, surfaceEvent, hostId = null, goal, attention, threads, agents, onSelectConversation, onNewConversation, refreshKey = 0, onBrowseFiles, onOpenConversation, directReader, section = null, reportId = null, onAskSteward, onSectionChange, onSelectReport, onChanged, compactOverview, loadingInventory = false }: GoalConversationActions & GoalDispatchProps & {
   cadenceThreadId?: string | null;
   onOpenCadenceThread?: (thread: Thread) => void;
   surfaceApi?: Api;
@@ -392,6 +392,8 @@ export function GoalDetails({ original, delegations, threadEvents, hostSubagents
   attention?: LoopxAttention;
   onBrowseFiles: (threadId: string) => void;
   directReader?: boolean;
+  /** Allow scoped overview evidence while the hub is still resolving the Goal inventory. */
+  loadingInventory?: boolean;
   /** The section a link named, open from the start. */
   original?: import('../loopx/original-conversations').OriginalConversation;
   section?: GoalSection | null;
@@ -439,7 +441,7 @@ export function GoalDetails({ original, delegations, threadEvents, hostSubagents
   // A deep link wins on arrival. Drawers have no route callback, so an explicit switch is local.
   const [openedHere, setOpenedHere] = useState(false);
   useEffect(() => setOpenedHere(false), [hostId, goalId, section, reportId]);
-  const showSurface = surfaceOn && (openedHere || ((section === null || section === 'overview') && !reportId));
+  const showSurface = surfaceOn && !loadingInventory && (openedHere || ((section === null || section === 'overview') && !reportId));
   const showSurfaceRef = useRef(showSurface);
   showSurfaceRef.current = showSurface;
   const switchSurface = (on: boolean) => {
@@ -553,7 +555,7 @@ export function GoalDetails({ original, delegations, threadEvents, hostSubagents
   const sections: { id: GoalDetailTabId; label: string; open: boolean; body: ReactNode }[] = [
     { id: 'overview', label: t(surfaceApi && directReader ? 'loopx.goalsPage.openDetail' : 'loopx.tabOverview'), open: section === 'overview', body: (<>
       <GoalEvidenceCard key={goalId} goalId={goalId} token={token} refreshKey={refreshKey + localRefresh + probeRefresh} />
-      <GoalOverviewRead
+      {loadingInventory ? <p role="status">{t('common.loading')}</p> : <GoalOverviewRead
         dispatch={dispatch}
         key={JSON.stringify([hostId, goalId])}
         refreshKey={snapshot.version}
@@ -575,7 +577,7 @@ export function GoalDetails({ original, delegations, threadEvents, hostSubagents
         }}
       >
         <GoalConversationsList goalId={goalId} goalTitle={goal?.title} {...chats} />
-      </GoalOverviewRead>
+      </GoalOverviewRead>}
     </>) },
     ...(showControllerProfile && bound?.loopx ? [{
       id: 'controller-profile' as const,
@@ -712,10 +714,12 @@ export function GoalDetails({ original, delegations, threadEvents, hostSubagents
         {primarySections.map(item => <button type="button" key={item.id}
           data-testid={`managed-goal-tab-${item.id}`}
           aria-current={activePanel?.id === item.id ? 'page' : undefined}
+          disabled={loadingInventory && item.id !== 'overview'}
           onClick={() => selectDirectSection(item.id)}>{item.label}</button>)}
         {(orderedOverflow.length > 0 || (!headerSlot && onNewConversation)) && (
           <Popover
             label={t('loopx.goal.moreSections')}
+            disabled={loadingInventory}
             triggerClassName={`managed-goal-more-btn${activeOverflow ? ' is-active' : ''}`}
             triggerTestId="managed-goal-more"
             align="end"
