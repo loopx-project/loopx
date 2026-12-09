@@ -204,3 +204,18 @@ def test_public_checkpoint_commit_does_not_truncate_hard_linked_artifacts(
     assert rc == 1 and rejected["ok"] is False, rejected
     assert rejected["error_code"] == "checkpoint_commit_unknown", rejected
     assert "checkpoint artifact is not a regular file" in rejected["error"]
+
+
+def test_checkpoint_context_io_streaming_file_sha256_parity(tmp_path: Path) -> None:
+    import hashlib
+
+    from loopx.control_plane.goals.checkpoint_context_io import _file_sha256
+
+    empty = tmp_path / "empty.jsonl"
+    empty.write_bytes(b"")
+    assert _file_sha256(empty) == hashlib.sha256(b"").hexdigest()
+
+    multi_chunk = tmp_path / "multi-chunk.jsonl"
+    payload = (b'{"classification":"checkpoint-seed","pad":"' + b"z" * 4096 + b'"}\n') * 160
+    multi_chunk.write_bytes(payload)
+    assert _file_sha256(multi_chunk) == hashlib.sha256(payload).hexdigest()
