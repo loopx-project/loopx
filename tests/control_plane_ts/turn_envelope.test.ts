@@ -29,6 +29,7 @@ import { controllerRequest } from "../../loopx/control_plane/turn_driver/loop_co
 import {turnScopedCliSettlementPlan} from "../../loopx/control_plane/quota/settlement_plan.ts";
 import {referenceVisionContinuation, requireVisionAuditReferences}
   from "../../loopx/control_plane/quota/turn_envelope_references.ts";
+import { projectTodoBacklogHygieneTriage } from "../../loopx/control_plane/todos/backlog_hygiene.ts";
 import {EXECUTION_PREPARATION_FACTS_SCHEMA_VERSION, projectExecutionPreparation}
   from "../../loopx/control_plane/work_items/execution_preparation.ts";
 
@@ -858,6 +859,49 @@ test("complete settlement transport is explicit, typed and never rewrites a save
   for (const composed_settlement of [null, 0, 1, "true", {}, []])
     assert.throws(() => evaluateTurnEnvelope({...request, composed_settlement}), /must be a boolean/);
   assert.deepEqual(evaluateTurnEnvelope({...request, payload: complete, composed_settlement: true}), complete);
+});
+
+test("the Turn omits backlog diagnostics only when there is no blocked or deferred work", () => {
+  const source = {...payload(), normal_delivery_allowed: true};
+  const openTodo = {todo_id: "todo-open", status: "open", claimed_by: "agent-ts"};
+  const options = {observed_at: "2026-12-09T23:00:00Z", agent_id: "agent-ts"};
+  const clean = projectTodoBacklogHygieneTriage({todos: [openTodo], options});
+  const compose = (input: JsonObject) => evaluateTurnEnvelope({
+    operation: "compose_complete", payload: input, scheduler_execution_args: "",
+  });
+
+  const complete = compose({...source, todo_backlog_hygiene: clean});
+  assert.deepEqual(complete, compose(source));
+  assert.deepEqual(compose(complete), complete);
+
+  const wait = projectTodoBacklogHygieneTriage({todos: [openTodo, {
+    todo_id: "todo-wait", status: "deferred", claimed_by: "agent-ts",
+    resume_when: "resume_at:2030-01-01T00:00:00Z", resume_ready: false,
+  }], options});
+  const finding = projectTodoBacklogHygieneTriage({todos: [openTodo, {
+    todo_id: "todo-stale", status: "blocked", updated_at: "2026-11-30T00:00:00Z",
+  }], options});
+  assert.equal(wait.totals.deferred_count, 1);
+  assert.ok(finding.findings.length > 0);
+  for (const report of [wait, finding]) {
+    const decision = compose({...source, todo_backlog_hygiene: report});
+    assert.deepEqual(decision.todo_backlog_hygiene, report);
+    assert.deepEqual(compose(decision), decision);
+  }
+  const replan = {...source, effective_action: "autonomous_replan_required", normal_delivery_allowed: false,
+    autonomous_replan_obligation: {obligation_id: "replan-1", replan_context: {context_id: "context-1"}}};
+  assert.deepEqual(compose({
+    ...replan, todo_backlog_hygiene: clean, autonomous_replan_obligation: {
+      ...replan.autonomous_replan_obligation,
+      replan_context: {...replan.autonomous_replan_obligation.replan_context, todo_backlog_hygiene: clean},
+    },
+  }), compose(replan));
+  const replanWithFinding = {
+    ...replan.autonomous_replan_obligation,
+    replan_context: {...replan.autonomous_replan_obligation.replan_context, todo_backlog_hygiene: finding},
+  };
+  assert.deepEqual(compose({...replan,
+    autonomous_replan_obligation: replanWithFinding}).autonomous_replan_obligation, replanWithFinding);
 });
 
 function payload(): Record<string, unknown> {
