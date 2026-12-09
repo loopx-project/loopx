@@ -469,12 +469,17 @@ checkout, its subdirectories and physical aliases. Preparing work, replaying the
 active claim, and updating or completing by claim reference reject a different
 checkout with `lease_workspace_divergence`. Use the original checkout to resume
 or end its execution before claiming from another checkout. Historical receipts
-remain readable from elsewhere.
+remain readable from elsewhere. An explicitly selected heartbeat rejected
+for a worktree mismatch reports the preparation reason and a read-only lease
+inspection command. Its heartbeat receipt is uncommitted. Reuse the same
+Turn identity from the original workspace after verifying the lease.
 
 绑定独立 Git worktree 的受管认领可在原检出目录、其子目录和物理别名中继续使用。
 从另一个检出目录准备工作、重放活跃认领或按认领引用更新和完成时，会返回
 `lease_workspace_divergence`。回到原目录继续，或先结束该次执行再从新目录认领。
-历史回执仍可在其他目录读取。
+历史回执仍可在其他目录读取。显式指定 Todo 的 heartbeat 因 worktree 不符被拒时，
+会给出执行准备原因和只读租约查询命令。heartbeat 回执保持未提交。核对租约后，
+从原工作树沿用同一 Turn 身份重试。
 
 | Readback | Meaning | Next action |
 | --- | --- | --- |

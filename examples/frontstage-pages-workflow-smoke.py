@@ -91,7 +91,7 @@ def main() -> int:
         "node examples/blog-bilingual-index-smoke.mjs",
         "node apps/presentation/site/scripts/analytics-smoke.mjs output/frontstage-pages/site",
         "node apps/presentation/site/scripts/seo-smoke.mjs output/frontstage-pages/site --with-docs",
-        'LOOPX_PUBLIC_SITE_DIR="$PWD/output/frontstage-pages/site" npm --prefix apps/presentation/dashboard run smoke:frontstage-browser',
+        'LOOPX_PUBLIC_SITE_DIR="$PWD/output/frontstage-pages/site" npm --prefix "${{ steps.legacy-dashboard.outputs.dir }}" run smoke:frontstage-browser',
         "docs/showcases/**",
         "docs/assets/long-running-loop-openviking-trajectory.png",
         "docs/assets/long-running-loop-ml-experiment-trajectory.png",
@@ -118,7 +118,7 @@ def main() -> int:
         "examples/dev-book-browser-smoke.mjs",
         "node examples/dev-book-browser-smoke.mjs",
         "node examples/export-frontstage-share-bundle.mjs --restore-case-pages --out-dir output/frontstage-pages",
-        "npm run export:frontstage-share -- --base /loopx/ --out-dir ../../../output/frontstage-pages",
+        'npm run export:frontstage-share -- --base /loopx/ --out-dir "${{ github.workspace }}/output/frontstage-pages"',
         "mkdocs build --strict --site-dir output/frontstage-pages/site/docs",
         "mkdocs build --strict --config-file docs/book/mkdocs.zh.yaml --site-dir ../../output/frontstage-pages/site/docs/book",
         "mkdocs build --strict --config-file docs/book/mkdocs.en.yaml --site-dir ../../output/frontstage-pages/site/docs/book/en",
@@ -163,10 +163,10 @@ def main() -> int:
     }, token_steps
     for step in token_steps:
         assert step["env"]["LOOPX_SITE_RESOLVE_DESKTOP_RELEASE"] == "1", step
-        assert step["working-directory"] == "apps/presentation/dashboard", step
+        assert step["working-directory"] == "${{ steps.legacy-dashboard.outputs.dir }}", step
         assert step["run"] in {
             "npm run smoke:frontstage-share-bundle",
-            "npm run export:frontstage-share -- --base /loopx/ --out-dir ../../../output/frontstage-pages",
+            'npm run export:frontstage-share -- --base /loopx/ --out-dir "${{ github.workspace }}/output/frontstage-pages"',
         }, step
     assert "permissions" not in workflow["jobs"]["build"], "build must not elevate token permissions"
     stargazers = step_source(text, "Fetch complete GitHub stargazer history")
@@ -187,6 +187,8 @@ def main() -> int:
         assert_contains(python_tests, required)
 
     for path in [
+        "apps/presentation/dashboard/**",
+        "deprecated/dashboard/**",
         "docs/book/mkdocs.zh.yaml",
         "docs/book/mkdocs.en.yaml",
         "examples/dev-book-publication-smoke.py",

@@ -14,6 +14,7 @@ from loopx.capabilities.explore.result_log import (
     explore_result_log_path,
 )
 from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+from tests.legacy_dashboard_paths import legacy_dashboard_dir
 
 
 @pytest.mark.parametrize("name,digest,size", [
@@ -26,7 +27,7 @@ from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
     ("edgebench-schema-20261025-history.json", "5473191a1f23537a48f38ba82d0dd8ba8ed5ad7daffd944f28910e7d6e19e0ab", 271025),
 ])
 def test_checkpoint_fixture_reconstructs_original_captured_log_bytes(name, digest, size):
-    fixture = Path(__file__).resolve().parents[2] / "apps/presentation/dashboard/src/data/fixtures" / name
+    fixture = legacy_dashboard_dir(Path(__file__).resolve().parents[2]) / "src/data/fixtures" / name
     capture = json.loads(fixture.read_text())
     original = "".join(json.dumps(event, ensure_ascii=False, sort_keys=True) + "\n"
         for event in capture["events"]).encode()

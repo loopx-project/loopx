@@ -1,5 +1,6 @@
 /** Goal notifications: the Lark group each Goal can be bound to, and the browser's own alert when something waits on you. */
 import { localeTag } from '../i18n';
+import { loopxApiPath } from './host-url';
 import type { LoopxAttention } from './status';
 import { needsYouGoalIds } from './status';
 
@@ -9,7 +10,7 @@ export interface NotifyResult { ok: boolean; message?: string }
 const GOAL_CHANNEL = '/api/loopx/api/chat/goal-channel';
 
 async function call<T>(token: string | undefined, path: string, body?: unknown): Promise<T> {
-  const res = await fetch(`${GOAL_CHANNEL}/${path}`, {
+  const res = await fetch(loopxApiPath(`${GOAL_CHANNEL}/${path}`), {
     method: body === undefined ? 'GET' : 'POST',
     headers: { Authorization: `Bearer ${token ?? ''}`, 'Accept-Language': localeTag(), ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
@@ -28,7 +29,7 @@ const asResult = (raw: RawOperation): NotifyResult => ({ ok: raw.ok === true, me
 
 /** Bind a Goal to a group. `execute: false` only previews; the core answers with what it would do. */
 export const setupGoalChannel = (token: string | undefined, goalId: string, target: string, execute: boolean) =>
-  call<RawOperation>(token, 'setup', { goal_id: goalId, target, execute }).then(asResult);
+  call<RawOperation>(token, 'setup', { goal_id: goalId, target, execute, notifications_only: true }).then(asResult);
 
 export const configureAutoNotify = (token: string | undefined, goalId: string, kind: 'human_gate' | 'blocked_notice', on: boolean) =>
   call<RawOperation>(token, 'configure', { goal_id: goalId, ...(kind === 'blocked_notice' ? { auto_notify_blocked_notices: on } : { auto_notify_human_gates: on }) }).then(asResult);

@@ -1,11 +1,26 @@
 from __future__ import annotations
 
 import argparse
-from typing import Callable
+import json
+from pathlib import Path
+from typing import Any, Callable
 
 from ..capabilities.explore.harness_gate import (
     DEFAULT_WORKER_HARNESS_PROFILE,
     worker_harness_profile_names,
+)
+from ..capabilities.explore.quantitative_planning import (
+    evaluate_budgeted_continuation_plan,
+    evaluate_counterfactual_continuations,
+    list_stage_methodology_operators,
+)
+
+STATELESS_EXPLORE_PLANNING_COMMANDS = frozenset(
+    {
+        "budgeted-plan",
+        "counterfactual-eval",
+        "methodology-operators",
+    }
 )
 
 
@@ -33,7 +48,7 @@ def _add_resource_portfolio_args(parser: argparse.ArgumentParser) -> None:
 
 
 def register_explore_planning_commands(
-    subparsers: argparse._SubParsersAction,
+    subparsers: argparse._SubParsersAction[argparse.ArgumentParser],
     add_subcommand_format: Callable[[argparse.ArgumentParser], None],
     add_projection_limit_args: Callable[[argparse.ArgumentParser], None],
 ) -> None:
@@ -155,3 +170,213 @@ def register_explore_planning_commands(
             "calibrate the lane-admission load factor from measurements."
         ),
     )
+
+    yardstick_fidelity = subparsers.add_parser(
+        "yardstick-fidelity",
+        help=(
+            "Evaluate multi-point rank concordance (Kendall tau-b, Spearman rho) and "
+            "frontier bias cliffs on recorded Explore findings. Advisory only."
+        ),
+    )
+    add_subcommand_format(yardstick_fidelity)
+    yardstick_fidelity.add_argument("--goal-id", required=True)
+    yardstick_fidelity.add_argument("--node-id", help="Filter to one Explore question node.")
+    yardstick_fidelity.add_argument("--todo-id", help="Filter declared Yardsticks to one Todo.")
+    yardstick_fidelity.add_argument("--agent-id", help="Filter declared Yardsticks to one Agent.")
+    yardstick_fidelity.add_argument(
+        "--frontier-k",
+        type=int,
+        help="Requested top-K cutoff (at least 2). Includes candidates tied at the cutoff.",
+    )
+    yardstick_fidelity.add_argument(
+        "--profiles-json",
+        help="Optional JSON file specifying explicit {authoritative, proxy, node_id} profiles.",
+    )
+
+    evolutionary_plan = subparsers.add_parser(
+        "evolutionary-plan",
+        help=(
+            "Select mechanism-diverse evolutionary elites, orthogonal crossover pairs, "
+            "and bottleneck mutations while quarantining Goodharted proxy winners. Advisory only."
+        ),
+    )
+    add_subcommand_format(evolutionary_plan)
+    evolutionary_plan.add_argument("--goal-id", required=True)
+    evolutionary_plan.add_argument("--node-id", help="Filter to one Explore question node.")
+    evolutionary_plan.add_argument("--todo-id", help="Filter declared Yardsticks to one Todo.")
+    evolutionary_plan.add_argument("--agent-id", help="Filter declared Yardsticks to one Agent.")
+    evolutionary_plan.add_argument("--elite-limit", type=int, help="Maximum confirmed elites (2..12).")
+    evolutionary_plan.add_argument("--crossover-limit", type=int, help="Maximum orthogonal crossover pairs (0..6).")
+    evolutionary_plan.add_argument("--mutation-limit", type=int, help="Maximum targeted mutations (0..6).")
+    evolutionary_plan.add_argument(
+        "--profiles-json",
+        help="Optional JSON file specifying explicit {authoritative, proxy, node_id, mechanism_by_candidate}.",
+    )
+
+    plateau_gate = subparsers.add_parser(
+        "plateau-gate",
+        help=(
+            "Evaluate self-calibrating trajectory plateau, gap-reduction, Token-ROI, "
+            "and incumbent ratchet state without magic percentage thresholds. Advisory only."
+        ),
+    )
+    add_subcommand_format(plateau_gate)
+    plateau_gate.add_argument("--goal-id", required=True)
+    plateau_gate.add_argument("--node-id", help="Filter to one Explore question node.")
+    plateau_gate.add_argument("--todo-id", help="Filter declared Yardsticks to one Todo.")
+    plateau_gate.add_argument("--agent-id", help="Filter declared Yardsticks to one Agent.")
+    plateau_gate.add_argument(
+        "--min-stall-steps",
+        type=int,
+        help="Consecutive non-advancing post-incumbent steps before plateau triggers (2..16).",
+    )
+    plateau_gate.add_argument(
+        "--theoretical-bound",
+        type=float,
+        help="Optional known metric ceiling (higher_is_better) or floor (lower_is_better) for remaining-gap reduction.",
+    )
+    plateau_gate.add_argument(
+        "--profiles-json",
+        help=(
+            "Optional JSON file specifying explicit {authoritative, proxy, node_id, "
+            "theoretical_bound, calibration_repeats, token_costs_by_candidate}."
+        ),
+    )
+
+    budgeted_plan = subparsers.add_parser(
+        "budgeted-plan",
+        help=(
+            "Evaluate confirmation-deadline back-scheduling, reversible probe slack, and "
+            "break-even thresholds across candidate continuation routes. Advisory only."
+        ),
+    )
+    add_subcommand_format(budgeted_plan)
+    budgeted_plan.add_argument(
+        "--document",
+        required=True,
+        help="Path to a budgeted_continuation_plan_v0 request JSON file.",
+    )
+
+    counterfactual_eval = subparsers.add_parser(
+        "counterfactual-eval",
+        help=(
+            "Evaluate same-checkpoint paired counterfactual continuations (tau_B, "
+            "identification/non-interference guards, action divergence, complete marginal costs)."
+        ),
+    )
+    add_subcommand_format(counterfactual_eval)
+    counterfactual_eval.add_argument(
+        "--document",
+        required=True,
+        help="Path to a counterfactual_continuation_eval_v0 request JSON file.",
+    )
+    counterfactual_eval.add_argument(
+        "--strict-identification",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Fail closed on checkpoint/isolation contamination (default true) or audit with --no-strict-identification.",
+    )
+
+    methodology_ops = subparsers.add_parser(
+        "methodology-operators",
+        help="List registered 5-stage methodology operators, enablement gates, and anti-entropy invariants.",
+    )
+    add_subcommand_format(methodology_ops)
+    methodology_ops.add_argument(
+        "--stage",
+        choices=["admission", "compile_context", "execute_verify", "writeback_settle", "feedback_evolve"],
+        help="Filter operators participating in one control-loop stage.",
+    )
+
+    checkpoint_ratchet = subparsers.add_parser(
+        "checkpoint-ratchet",
+        help=(
+            "Preview or execute multi-file Git-tree incumbent checkpoint ratcheting, "
+            "dead-end exclusion ledger updates, and counterfactual fork briefs via the "
+            "self-calibrating 5-stage methodology kernel."
+        ),
+    )
+    add_subcommand_format(checkpoint_ratchet)
+    checkpoint_ratchet.add_argument("--goal-id", required=True)
+    checkpoint_ratchet.add_argument("--node-id", default="node:checkpoint_ratchet")
+    checkpoint_ratchet.add_argument(
+        "--profiles-json",
+        required=True,
+        help="Path to a JSON file specifying {authoritative, proxy?, node_id?, theoretical_bound?, calibration_repeats?}.",
+    )
+    checkpoint_ratchet.add_argument("--checkpoint-id", required=True, help="Opaque checkpoint identifier (e.g. cp:todo_1).")
+    checkpoint_ratchet.add_argument("--candidate-ref", help="Optional candidate identifier (defaults to --checkpoint-id).")
+    checkpoint_ratchet.add_argument("--todo-id", help="Optional settled Todo identifier.")
+    checkpoint_ratchet.add_argument("--agent-id", help="Optional Agent identifier for filtering remaining open agent Todos.")
+    checkpoint_ratchet.add_argument("--workspace-dir", default=".", help="Git working-tree root to snapshot/restore.")
+    checkpoint_ratchet.add_argument(
+        "--verification-passed",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Explicit verification/test outcome (when not supplied by --eval-cmd-json).",
+    )
+    checkpoint_ratchet.add_argument("--authoritative-value", type=float, help="Observed authoritative validation metric.")
+    checkpoint_ratchet.add_argument(
+        "--repeat-authoritative-value",
+        action="append",
+        type=float,
+        default=[],
+        help="Repeatable authoritative measurement sample on this checkpoint for noise self-calibration.",
+    )
+    checkpoint_ratchet.add_argument("--proxy-value", type=float, help="Optional fast proxy/dev metric.")
+    checkpoint_ratchet.add_argument("--token-cost", type=float, help="Optional step token burn for marginal Token-ROI gating.")
+    checkpoint_ratchet.add_argument("--mechanism-family", help="Optional algorithmic mechanism family label.")
+    checkpoint_ratchet.add_argument("--summary", help="Optional bounded single-line summary of the attempt.")
+    checkpoint_ratchet.add_argument(
+        "--eval-cmd-json",
+        help="Optional JSON argv array (e.g. '[\"python3\", \"scripts/probe.py\"]') executed without shell.",
+    )
+    checkpoint_ratchet.add_argument("--eval-timeout-seconds", type=float, default=60.0)
+    checkpoint_ratchet.add_argument(
+        "--open-todos-remaining",
+        type=int,
+        help="Explicit remaining open agent Todo count (defaults to querying Goal Todo authority).",
+    )
+    checkpoint_ratchet.add_argument(
+        "--terminal-boundary",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Mark this check as the terminal closeout boundary.",
+    )
+    checkpoint_ratchet.add_argument("--min-stall-steps", type=int)
+    checkpoint_ratchet.add_argument("--theoretical-bound", type=float)
+    checkpoint_ratchet.add_argument(
+        "--fork-on-verification-failure",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+    )
+    checkpoint_ratchet.add_argument(
+        "--fork-on-incumbent-regression",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+    )
+    checkpoint_ratchet.add_argument(
+        "--execute",
+        action="store_true",
+        help="Pin verified checkpoint Git ref, restore incumbent tree when triggered, and persist ratchet ledger.",
+    )
+
+
+def handle_stateless_explore_planning_command(args: argparse.Namespace) -> dict[str, Any]:
+    cmd = str(args.explore_command)
+    if cmd == "budgeted-plan":
+        doc = json.loads(Path(args.document).read_text(encoding="utf-8-sig"))
+        if not isinstance(doc, dict):
+            raise ValueError("budgeted-plan --document must contain a JSON object")
+        return evaluate_budgeted_continuation_plan(doc)
+    if cmd == "counterfactual-eval":
+        doc = json.loads(Path(args.document).read_text(encoding="utf-8-sig"))
+        if not isinstance(doc, dict):
+            raise ValueError("counterfactual-eval --document must contain a JSON object")
+        return evaluate_counterfactual_continuations(
+            doc,
+            strict_identification=args.strict_identification,
+        )
+    if cmd == "methodology-operators":
+        return list_stage_methodology_operators(stage=getattr(args, "stage", None))
+    raise ValueError(f"unsupported stateless explore command: {cmd}")

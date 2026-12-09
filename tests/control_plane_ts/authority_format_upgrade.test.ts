@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import {createHash} from "node:crypto";
 import {mkdtemp, readFile, rm, writeFile, mkdir, readdir} from "node:fs/promises";
 import {tmpdir} from "node:os";
 import {join} from "node:path";
@@ -147,6 +148,29 @@ test("runtime upgrade discovers old File and SQLite, backs up and preserves hist
       assert.equal(head.status, "loaded"); if (head.status === "loaded") assert.deepEqual(head.head, c.next_projection);
     }
   }
+});
+
+test("SQLite upgrade and inspection agree with an independent multi-chunk backup digest", async t => {
+  const {inspectAuthorityFormat} = await import("../../loopx/control_plane/coordination/authority_format_inspection.ts");
+  const runtime = await root(t), goal = "snapshot-digest";
+  const directory = join(runtime, "authority", "sqlite-v0");
+  const seed = commit(null, "seed", 1, 1);
+  createSqliteAuthorityStoreV1(directory, goal, [{
+    operation_id: seed.operation_id, receipts: seed.receipts,
+    projection: {goal_id: goal, description: "snapshot ".repeat(32768)},
+  }]);
+  const upgraded = await upgradeAuthorityFormats([runtime], true);
+  assert.equal(upgraded.status, "upgraded");
+  const [row] = upgraded.results as Array<{backup_directory: string; source_sha256: string}>;
+  assert.ok(row);
+  const snapshot = new SqliteAuthorityStore(row.backup_directory, goal).path;
+  const bytes = await readFile(snapshot);
+  assert.ok(bytes.length > 256 * 1024);
+  assert.equal(row.source_sha256, createHash("sha256").update(bytes).digest("hex"));
+  assert.equal((await inspectAuthorityFormat(row.backup_directory)).verification, "backup_bytes_verified");
+  bytes[bytes.length - 1] = bytes[bytes.length - 1]! ^ 1;
+  await writeFile(snapshot, bytes);
+  await assert.rejects(inspectAuthorityFormat(row.backup_directory), /digest mismatch/);
 });
 
 test("backup digest fence rejects changed SQLite source before adoption", async t => {

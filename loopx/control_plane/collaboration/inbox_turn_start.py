@@ -15,15 +15,19 @@ if TYPE_CHECKING:
 
 def turn_start_hook(
     runtime_root: Path, registry_path: Path, goal_id: str, agent_id: str, *, model_read: bool = False,
-    native_location: tuple[str, str] | None = None,
+    native_location: tuple[str, str] | None = None, turn_instance_id: str | None = None,
 ) -> TurnStartHookRegistration:
     """Observe scoped pending work using the original Inbox operation and route."""
     from ..capability_hooks import TURN_START_HOOK_RESULT_SCHEMA_VERSION, TurnStartHookRegistration
+    from ..effect_runtime import EffectRuntimeResponseAmbiguous
 
+    bound_model_read = model_read and turn_instance_id is not None
     snapshot = None
 
     def produce():
         nonlocal snapshot
+        snapshot = None
+        count, status, error = 0, "empty", None
         try:
             from .inbox import _pending_result, read_inbox_transaction
 
@@ -33,24 +37,31 @@ def turn_start_hook(
                 observed = read_inbox_transaction(runtime_root, {
                     "operation": "turn_start", "goal_id": goal_id, "agent_id": agent_id,
                     "read_command": command,
+                    **({"bounded_turn_start": True} if bound_model_read else {}),
                 }, scope=goal_scope)
-                observed.update(goal_id=goal_id, agent_id=agent_id)
-                inbox = _pending_result(runtime_root, observed, goal_scope, None)
-            snapshot = observed["context"]
-            agenda = snapshot["unfinished_delegations"]
-            count = (
-                max(len(inbox["items"]), agenda["incoming_count"])
-                + max(len(inbox.get("peer_returns", {}).get("items", [])), agenda["outgoing_count"])
-                + len(inbox.get("native_child_results", {}).get("items", []))
-                + int(inbox.get("native_child_results", {}).get("unavailable_count", 0))
-                + int(inbox.get("native_child_results", {}).get("scan_complete") is False)
-                + len(inbox.get("operation_handoffs", []))
-            )
-            incomplete = not agenda["scan_complete"]
-            count += int(incomplete)
-            status, error = ("observed" if count else "empty"), None
-        except (OSError, ValueError):
-            count, status, error = 0, "unavailable", "manager_context_unreadable"
+                if observed.get("observation_deferred") is True:
+                    status = "deferred"
+                else:
+                    observed.update(goal_id=goal_id, agent_id=agent_id)
+                    inbox = _pending_result(runtime_root, observed, goal_scope, None)
+                    snapshot = observed["context"]
+                    agenda = snapshot["unfinished_delegations"]
+                    native = inbox.get("native_child_results", {})
+                    agenda_incomplete = not agenda["scan_complete"]
+                    native_incomplete = native.get("scan_complete") is False
+                    native_unavailable = int(native.get("unavailable_count", 0))
+                    count = (
+                        max(len(inbox["items"]), agenda["incoming_count"])
+                        + max(len(inbox.get("peer_returns", {}).get("items", [])), agenda["outgoing_count"])
+                        + len(native.get("items", [])) + native_unavailable + int(native_incomplete)
+                        + len(inbox.get("operation_handoffs", [])) + int(agenda_incomplete)
+                    )
+                    if bound_model_read and (agenda_incomplete or native_incomplete or native_unavailable):
+                        status, error = "partial", "manager_context_unreadable"
+                    elif count:
+                        status = "observed"
+        except (EffectRuntimeResponseAmbiguous, OSError, ValueError):
+            count, status, error = 0, "partial" if bound_model_read else "unavailable", "manager_context_unreadable"
         return {
             "schema_version": TURN_START_HOOK_RESULT_SCHEMA_VERSION,
             "hook_id": "manager.context_inbox",
@@ -58,7 +69,7 @@ def turn_start_hook(
             "phase": "turn_start",
             "status": status,
             "observation_count": count,
-            "agent_read_required": count > 0,
+            "agent_read_required": count > 0 or status in {"deferred", "partial"},
             "external_reads_performed": False,
             "external_writes_performed": False,
             "local_private_state_mutated": False,
@@ -82,6 +93,7 @@ def turn_start_hook(
             goal_id,
             "--agent-id",
             agent_id,
+            *(["--turn-instance-id", turn_instance_id] if turn_instance_id else []),
             *(native_location or ()),
         ]
     )

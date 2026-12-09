@@ -69,8 +69,15 @@ def test_meta_staging_pins_the_split_release_without_runtime_files(tmp_path):
         f"loopx-capability-issue-fix=={__version__}",
         f"loopx-capability-pull-request-review=={__version__}",
         f"loopx-capability-research=={__version__}",
+        f"loopx-cli-compat=={__version__}",
     ]
     assert not (staged / "loopx").exists()
+
+    compat = _prepare_module().prepare_cli_compat_source(tmp_path / "compat-source")
+    assert (compat / "requires-release.txt").read_text(encoding="utf-8").splitlines() == dependencies[:-1]
+    assert {p.name for p in (compat / "loopx").iterdir()} == {"cli.py", "canary"}
+    for name in ("loopx/cli.py", "loopx/canary/planner.py"):
+        assert (compat / name).read_bytes() == (REPOSITORY / name).read_bytes()
 
 
 def test_core_staging_excludes_workspace_and_reuses_kernel_bytes(tmp_path):
@@ -111,7 +118,7 @@ def test_core_staging_excludes_workspace_and_reuses_kernel_bytes(tmp_path):
     review = staged / "loopx/capabilities/pr_review_queue"
     assert {path.name for path in review.iterdir()} == {
         "__init__.py", "catalog_entry.py", "goal_configuration.py", "machine_defaults.py",
-        "order.py", "review_body.py", "scheduling.py", "README.md",
+        "markdown_images.py", "order.py", "review_body.py", "scheduling.py", "README.md",
     }
     assert not (staged / "loopx/cli_commands/pr_review.py").exists()
     assert not (staged / "loopx/pr_review.py").exists()
@@ -237,6 +244,61 @@ finally:
     assert checked.returncode == 0, (checked.stdout, checked.stderr)
 
 
+def test_installed_core_antigravity_watchdog_uses_the_packaged_transport(core_python, tmp_path):
+    script = """
+import argparse, json, sys, threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from loopx.hosts.agy import host_runtime
+from loopx.paths import global_registry_path
+
+host_runtime._discover_endpoint = lambda: None
+assert host_runtime.heartbeat_tick(argparse.Namespace())['reason'] == 'language_server_unavailable'
+
+runtime = Path.cwd() / 'runtime'
+runtime.mkdir()
+registry = global_registry_path(runtime)
+registry.write_text(json.dumps({'goals': [{'id': 'review', 'repo': str(Path.cwd()), 'coordination': {
+    'registered_agents': ['reviewer'],
+    'thread_agent_bindings': [{'host_surface': 'agy', 'thread_id': 'fixture-thread', 'agent_id': 'reviewer'}],
+}}]}), encoding='utf-8')
+args = argparse.Namespace(registry='@host-global', runtime_root=str(runtime), goal_id='review',
+                          agent_id='reviewer', conversation_id='fixture-thread')
+route = host_runtime._watchdog_route(args)
+assert route.registry == registry and route.runtime_root == runtime
+args.conversation_id = 'unbound-thread'
+assert host_runtime._watchdog_route(args) is None
+
+received = []
+
+class LanguageServer(BaseHTTPRequestHandler):
+    def do_POST(self):
+        assert self.path.endswith('/SendUserCascadeMessage')
+        received.append(json.loads(self.rfile.read(int(self.headers['Content-Length']))))
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b'{}')
+
+with ThreadingHTTPServer(('127.0.0.1', 0), LanguageServer) as server:
+    worker = threading.Thread(target=server.serve_forever, daemon=True)
+    worker.start()
+    try:
+        host_runtime._send_wake_message(f'http://127.0.0.1:{server.server_port}',
+                                        'synthetic-csrf', 'fixture-thread', 'fixture wake')
+    finally:
+        server.shutdown()
+        worker.join(timeout=5)
+assert received == [{'cascadeId': 'fixture-thread', 'items': [{'text': 'fixture wake'}]}]
+assert 'loopx.chat_agent' not in sys.modules
+assert 'loopx.chat' not in sys.modules
+"""
+    checked = subprocess.run(
+        [core_python, "-I", "-c", script], cwd=tmp_path,
+        env=_environment(core_python), capture_output=True, text=True, timeout=15,
+    )
+    assert checked.returncode == 0, (checked.stdout, checked.stderr)
+
+
 @pytest.fixture
 def core_python(tmp_path):
     value = os.environ.get("LOOPX_CORE_TEST_PYTHON")
@@ -338,10 +400,10 @@ def test_installed_core_inspects_remote_authority_without_checkout(core_python, 
         assert before == {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()}
 
 
-def _run(python, arguments, cwd, *, environment=None, expected=0):
+def _run(python, arguments, cwd, *, environment=None, expected=0, stdin=None):
     result = subprocess.run(_command(python, arguments), cwd=cwd,
         env=_environment(python, environment),
-        capture_output=True, text=True, timeout=90)
+        input=stdin, capture_output=True, text=True, timeout=90)
     assert result.returncode == expected, (result.stdout, result.stderr)
     return result
 
@@ -478,6 +540,78 @@ print(json.dumps({'package':str(Path(loopx.__file__).resolve())}))
     reader_help = _run(core_python, ["explore", "turn-context", "--help"], tmp_path)
     assert "--result-revision" in reader_help.stdout
     assert not list(tmp_path.iterdir())
+
+
+def test_installed_core_lark_inbox_uses_local_provider_authority(core_python, tmp_path):
+    registry = tmp_path / "registry.json"
+    registry.write_text('{"goals": []}', encoding="utf-8")
+    route = ["--registry", str(registry), "--runtime-root", str(tmp_path / "runtime")]
+    config = tmp_path / ".loopx" / "config" / "lark-inbox.json"
+    config.parent.mkdir(parents=True)
+    config.write_text(json.dumps({
+        "schema_version": "lark_event_inbox_config_v0",
+        "enabled": True,
+        "inbox_dir": ".loopx/inbox/feedback",
+        "capture_scope": "configured_chat_all",
+        "reply": {
+            "enabled": True,
+            "sender_profile": "fixture-bot",
+            "sender_identity": "bot",
+            "bot_display_name": "Fixture Bot",
+            "chat_id": "oc_topic_fixture",
+            "placement_policy": "source_context",
+            "received_reaction_emoji": "",
+        },
+    }), encoding="utf-8")
+
+    def run(*args, expected=0, stdin=None):
+        result = _run(core_python, [*route, "--format", "json", *args], tmp_path,
+                      expected=expected, stdin=stdin)
+        return json.loads(result.stdout)
+
+    def inbox(action, *args, expected=0, stdin=None):
+        return run("lark-inbox", action, "--project", str(tmp_path),
+                   "--config", str(config), *args, expected=expected, stdin=stdin)
+
+    invalid = _run(core_python, [*route, "lark-inbox", "drain", "--limit", "invalid"],
+                   tmp_path, expected=2)
+    assert "argument --limit: invalid int value" in invalid.stderr
+    event_id = "om_message_fixture"
+    event = json.dumps({
+        "schema_version": "lark_event_inbox_event_v0",
+        "message_id": event_id,
+        "chat_id": "oc_topic_fixture",
+        "parent_id": "om_topic_root_fixture",
+        "root_id": "om_topic_root_fixture",
+        "content": "Please review this example.",
+    })
+    stored = tmp_path / ".loopx" / "inbox" / "feedback" / f"{event_id}.json"
+    refusal = inbox("ingest", "--execute", expected=1, stdin=event)
+    assert "not installed" in refusal["error"]
+    assert not stored.exists()
+
+    install = run("extension", "install", "--bundled", "loopx-lark", "--execute")
+    assert install["doctor"]["verified"] is True
+    first = inbox("ingest", "--execute", stdin=event)
+    assert first["accepted_count"] == 1 and first["write_performed"] is True
+    replay = inbox("ingest", "--execute", stdin=event)
+    assert replay["duplicate_count"] == 1 and replay["write_performed"] is False
+    assert [item["message_id"] for item in inbox("drain")["items"]] == [event_id]
+    original = stored.read_bytes()
+
+    reply_args = ("--message-id", event_id, "--text", "Reviewed the example.")
+    preview = inbox("reply", *reply_args)
+    assert preview["placement"] == "source_thread"
+    assert preview["status"] == "preview_ready"
+    assert preview["extension_activation"]["required_permissions"] == ["lark.reply.send"]
+    assert preview["provider_preview_performed"] is False
+    assert preview["external_write_performed"] is False
+    assert stored.read_bytes() == original
+
+    run("extension", "disable", "loopx-lark", "--execute")
+    assert "disabled" in inbox("reply", *reply_args, expected=1)["error"]
+    run("extension", "enable", "loopx-lark", "--execute")
+    assert inbox("reply", *reply_args) == preview
 
 
 def test_installed_core_lists_benchmark_as_unavailable(core_python, tmp_path):
@@ -699,6 +833,25 @@ def test_installed_core_catalog_entries_have_executable_parsers(core_python, tmp
                         break
                     prefix.append(token)
                 _run(core_python, [*prefix, "--help"], tmp_path)
+
+
+def test_installed_core_agent_onboard_lists_types_and_previews_setup(core_python, tmp_path, tmp_path_factory):
+    from tests.control_plane.canonical_authority_fixture import managed_module_sqlite_runtime
+
+    project = tmp_path / "project"
+    project.mkdir()
+    command = ["--runtime-root", str(tmp_path / "runtime"), "--format", "json", "agent-onboard"]
+
+    catalogue = json.loads(_run(core_python, [*command, "--list-agent-types"], project).stdout)
+    assert "claude-code" in {entry["agent_type"] for entry in catalogue["canonical_agent_types"]}
+
+    with managed_module_sqlite_runtime(tmp_path_factory, "core-agent-onboard-effect"):
+        setup = json.loads(_run(core_python, [
+            *command, "--project", str(project), "--agent-type", "claude-code",
+        ], project).stdout)
+    assert setup["ok"] is True
+    assert setup["agent_type"] == "claude-code"
+    assert not (project / ".loopx" / "registry.json").exists()
 
 
 def test_installed_core_delivers_workflow_skills_without_node(core_python, tmp_path, without_node):
@@ -1517,10 +1670,15 @@ def test_installed_core_codex_prepares_only_an_admitted_valid_request(core_pytho
     assert original["user_todo_summary"]["gate_open_items"] == []
     assert "monitor_due_items" not in context["agent_todo_summary"]
     assert "gate_open_items" not in context["user_todo_summary"]
-    assert (
-        context["agent_todo_summary"]["first_executable_items"]
-        == original["agent_todo_summary"]["first_executable_items"]
-    )
+    if model_input.get("detail_ref", {}).get("offloaded_pointers"):
+        assert context["agent_todo_summary"]["offloaded"] is True
+        assert context["agent_todo_summary"]["open_count"] == original["agent_todo_summary"]["open_count"]
+        assert "/agent_todo_summary" in model_input["detail_ref"]["offloaded_pointers"]
+    else:
+        assert (
+            context["agent_todo_summary"]["first_executable_items"]
+            == original["agent_todo_summary"]["first_executable_items"]
+        )
     assert context["user_todo_summary"]["work_counts"] == original["user_todo_summary"]["work_counts"]
     assert model_input["source_decision_hash"] == original["contract_binding"]["content_hash"]
     assert replay["replayed"] is True and all(value is False for value in replay["effects"].values())
@@ -1871,6 +2029,81 @@ def test_installed_core_first_task_uses_project_tools_and_replays_after_they_are
     assert replay["replayed"] and replay["resume_turn_key"] == first["resume_turn_key"]
     assert not any(replay["effects"].values())
     assert (project / "host-invocations").read_text().splitlines() == ["called"]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="uses a stand-alone Codex CLI fixture")
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_installed_core_starts_and_replays_a_checked_role_goal(core_python, tmp_path, monkeypatch, provider):
+    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
+    from tests.control_plane.host_process_fixture import write_python_host_fixture
+    from tests.control_plane.test_codex_role_preview import _codex_fixture
+
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    project, runtime = tmp_path / "project", tmp_path / "runtime"
+    role_directory = project / "reports"
+    role_directory.mkdir(parents=True)
+    _configure_first_goal_storage(core_python, project, runtime, provider)
+    binary = _codex_fixture(tmp_path, marker="total.txt", expected="19", collide=False, reset_usage=False)
+    (tmp_path / "codex").symlink_to(binary)
+    environment = {"PATH": os.pathsep.join([str(tmp_path), os.environ["PATH"]]),
+                   "CODEX_HOME": str(tmp_path / "codex-home")}
+    check = "import json,pathlib,sys; json.load(sys.stdin); assert pathlib.Path('reports/total.txt').read_text() == '19'"
+    command = ["--runtime-root", str(runtime), "--format", "json", "start-goal", "--execute",
+               "--host", "codex-cli", "--project", str(project), "--goal-text", "Write the checked inventory total.",
+               "--validation-command-json", json.dumps([core_python, "-I", "-c", check]),
+               "--codex-controller-worker-preview", "reports", "--timeout-seconds", "25"]
+    invalid = [*command[:-1], "0"]
+    denied = json.loads(_run(core_python, invalid, tmp_path, environment=environment, expected=1).stdout)
+    assert "positive --timeout-seconds" in denied["error"]
+    mutable = write_python_host_fixture(role_directory / "checker", "raise SystemExit(0)\n")
+    invalid = command.copy()
+    invalid[invalid.index("--validation-command-json") + 1] = json.dumps([str(mutable)])
+    denied = json.loads(_run(core_python, invalid, tmp_path, environment=environment, expected=1).stdout)
+    assert "outside the role workspace" in denied["error"]
+    assert not (project / ".loopx").exists()
+    activity = tmp_path / "native-actions.jsonl"
+    assert not activity.exists()
+
+    first = json.loads(_run(core_python, command, tmp_path, environment=environment).stdout)
+    assert first["status"] == "committed" and first["validation"]["status"] == "passed"
+    assert (role_directory / "total.txt").read_text() == "19"
+    assert [json.loads(row) for row in activity.read_text().splitlines()] == [
+        ["controller-session", False], ["worker-session", False], ["controller-session", True],
+    ]
+    registry = project / ".loopx/registry.json"
+    goal = next(row for row in json.loads(registry.read_text())["goals"] if row["id"] == first["goal_id"])
+    assert goal["coordination"]["write_scope"] == ["reports/**"]
+    scope = ["--registry", str(registry), "--runtime-root", str(runtime), "--format", "json"]
+    todo = json.loads(_run(core_python, [*scope, "todo", "list", "--goal-id", first["goal_id"],
+        "--todo-id", first["todo_id"]], project, environment=environment).stdout)["todo"]
+    assert todo["required_write_scopes"] == ["reports/**"]
+    journal = json.loads(_run(core_python, [*scope, "turn", "inspect-journal", "--goal-id", first["goal_id"],
+        "--agent-id", first["agent_id"], "--turn-key", first["resume_turn_key"]],
+        project, environment=environment).stdout)
+    assert journal["codex_role_configuration"] == {"host": "codex-cli", "execution_mode": "isolated-headless",
+        "iteration_context": "fresh", "operator_input": False}
+    address = [*scope, "turn", "inspect-journal", "--goal-id", first["goal_id"], "--agent-id", first["agent_id"],
+               "--turn-instance-id", first["turn_instance_id"]]
+    found = json.loads(_run(core_python, [*address, "--match-codex-controller-session", "controller-session"],
+        project, environment=environment).stdout)
+    assert found.pop("turn_address") == {"goal_id": first["goal_id"], "agent_id": first["agent_id"],
+        "turn_instance_id": first["turn_instance_id"], "turn_key": first["resume_turn_key"]}
+    assert found == journal
+    for requested, reason in (
+        ([*address[:-1], "unrecorded-request"], "No confirmed journal"),
+        ([*address, "--match-codex-controller-session", "worker-session"], "original native Controller session"),
+    ):
+        refused = json.loads(_run(core_python, requested, project, environment=environment, expected=1).stdout)
+        assert refused["ok"] is False and reason in refused["error"] and refused["effects"] == []
+    retry = json.loads(_run(core_python, command, tmp_path, environment=environment).stdout)
+    assert retry["replayed"] and retry["resume_turn_key"] == first["resume_turn_key"]
+    assert not any(retry["effects"].values())
+    changed = json.loads(_run(core_python, [*command[:-1], "30"], tmp_path,
+        environment=environment, expected=1).stdout)
+    assert "original start request" in changed["error"]
+    assert len(activity.read_text().splitlines()) == 3
+    spends = runtime / "goals" / first["goal_id"] / "runs/index.jsonl"
+    assert spends.read_text().count("quota_slot_spent") == 1
 
 
 def _configure_first_goal_storage(core_python, project, runtime, provider):

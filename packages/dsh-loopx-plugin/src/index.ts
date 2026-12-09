@@ -60,7 +60,10 @@ export type {
   GoalBarServiceHandle,
   GoalBarServiceOptions,
 } from './goalbar/service.ts'
-export { LoopXContinuationDriver } from './driver.ts'
+export {
+  buildCounterfactualActivationMessage,
+  LoopXContinuationDriver,
+} from './driver.ts'
 export type {
   DriverClock,
   LoopXDriverOptions,
@@ -68,9 +71,14 @@ export type {
   TodoUnitAnchor,
   TodoUnitAnchorInput,
   TodoUnitCompletionReceipt,
+  TodoUnitCounterfactualForkBrief,
+  TodoUnitCounterfactualForkRequest,
+  TodoUnitCounterfactualForkResult,
   TodoUnitFoldOutcome,
   TodoUnitFoldPolicy,
   TodoUnitFoldRequest,
+  TodoUnitMetaDecisionOutcome,
+  TodoUnitMetaDecisionPolicy,
   TodoUnitObsNextCommand,
   TodoUnitObsRunner,
   TodoUnitReceiptMu,

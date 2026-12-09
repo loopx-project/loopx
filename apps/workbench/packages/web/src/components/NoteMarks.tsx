@@ -1,4 +1,7 @@
 import { useEffect, useState, type RefObject } from 'react';
+import { t } from '../i18n';
+import type { Note } from '../timeline';
+import { IconChevron, IconQuote } from './icons';
 
 export interface NoteMark {
   id: string;
@@ -41,7 +44,7 @@ export function NoteMarks({ marks, scrollerRef }: { marks: NoteMark[]; scrollerR
         setSpots(
           live.flatMap((m) => {
             const startEl = m.range.startContainer instanceof Element ? m.range.startContainer : m.range.startContainer.parentElement;
-            const scroller = startEl?.closest<HTMLElement>('.chat-flow, .agent-panel-body, .thread-peek-body, .scroller') ?? scrollerRef.current;
+            const scroller = startEl?.closest<HTMLElement>('.chat-flow, .agent-panel-body, .thread-peek-body, .steward-messages, .scroller') ?? scrollerRef.current;
             const view = scroller?.getBoundingClientRect();
             // The scroller runs behind the glass top bar and composer; a number must not float over them.
             const style = scroller ? getComputedStyle(scroller) : undefined;
@@ -74,6 +77,34 @@ export function NoteMarks({ marks, scrollerRef }: { marks: NoteMark[]; scrollerR
           {s.n}
         </span>
       ))}
+    </>
+  );
+}
+
+/** The notes a message went out with: one quiet chip, opened to read them, like Codex. */
+export function SentNotes({ notes }: { notes: Note[] }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <>
+      <button type="button" className="notes-chip" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
+        <IconQuote size={12} />
+        {t('composer.notes', notes.length)}
+        <IconChevron size={12} open={open} />
+      </button>
+      {open && (
+        <ol className="sent-notes">
+          {notes.map((n, i) => (
+            <li key={i} className="note-strip">
+              <span className="note-num">{i + 1}</span>
+              <span className="note-body">
+                {n.file && <span className="note-file" title={n.file}>{n.file}</span>}
+                <span className="note-quote">{n.quote}</span>
+                {n.comment && <span className="note-comment">{n.comment}</span>}
+              </span>
+            </li>
+          ))}
+        </ol>
+      )}
     </>
   );
 }

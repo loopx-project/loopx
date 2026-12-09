@@ -1,18 +1,27 @@
-import { useEffect, useState, type ReactNode } from 'react';
+import { Fragment, useEffect, useRef, useState, type ReactNode } from 'react';
 import type { Thread } from '../api';
 import { failureLabel, loopxFailureOf, type LoopxGoal } from '../loopx/status';
 import { fetchGoalDetail, type LoopxGoalDetail } from '../loopx/goal-detail';
 import { goalConversation, type GoalSection } from '../loopx/goal-navigation';
+import { isPlaceholderGoalText } from '../loopx/goal-summary';
 import { statusWord } from '../loopx/launch';
+import { hasRegisteredExternalThreads, probeOriginalConversations, type OriginalConversationsProbe } from '../loopx/original-conversations';
 import { formatDateTime, t } from '../i18n';
 import { GoalTasks } from './GoalTasks';
+import { GoalControllerProfile } from './GoalControllerProfile';
 import { OriginalConversations } from './OriginalConversations';
 import { GoalFiles } from './GoalFiles';
 import { GoalAcceptance } from './GoalAcceptance';
 import { GoalResearch } from './GoalResearch';
 import { GoalReports } from './GoalReports';
 import { GoalGovernance } from './GoalGovernance';
-import { IconChevron } from './icons';
+import { Popover } from './Popover';
+import { IconCheck, IconChevron } from './icons';
+
+type GoalDetailTabId = GoalSection | 'controller-profile';
+
+/** High-frequency sections kept directly on the single-row reader navigation bar. */
+const DIRECT_PRIMARY_TABS: readonly GoalDetailTabId[] = ['overview', 'tasks', 'files'];
 
 /** Heavy readers mount only after their section is opened, and stop reading when it closes. */
 function GoalDetailSection({ label, children, initiallyOpen = false, forceOpenSignal = 0 }: { label: string; children: ReactNode; initiallyOpen?: boolean; forceOpenSignal?: number }) {
@@ -28,7 +37,19 @@ function GoalDetailSection({ label, children, initiallyOpen = false, forceOpenSi
 }
 
 /** The scoped overview is read only after its disclosure opens. */
-function GoalOverviewRead({ token, goalId, goal }: { token?: string; goalId: string; goal?: LoopxGoal }) {
+function GoalOverviewRead({
+  token,
+  goalId,
+  goal,
+  compactOverview,
+  onRefresh,
+}: {
+  token?: string;
+  goalId: string;
+  goal?: LoopxGoal;
+  compactOverview?: { hideStatus?: boolean; hideObjective?: boolean; hideTodoProgress?: boolean };
+  onRefresh?: () => void;
+}) {
   const [read, setRead] = useState<{ detail: LoopxGoalDetail | null; error: string | null }>({ detail: null, error: null });
   const [revision, setRevision] = useState(0);
   useEffect(() => {
@@ -41,7 +62,7 @@ function GoalOverviewRead({ token, goalId, goal }: { token?: string; goalId: str
     );
     return () => { active = false; controller.abort(); };
   }, [token, goalId, revision]);
-  if (read.error) return <p className="goal-failure" role="alert">{read.error} <button type="button" className="ghost" onClick={() => setRevision(value => value + 1)}>{t('common.retry')}</button></p>;
+  if (read.error) return <p className="goal-failure" role="alert">{read.error} <button type="button" className="ghost" onClick={() => { setRevision(value => value + 1); onRefresh?.(); }}>{t('common.retry')}</button></p>;
   if (!read.detail) return <p className="goal-empty" role="status">{t('common.loading')}</p>;
   const detail = read.detail;
   const observation = detail.hostTurns;
@@ -52,10 +73,12 @@ function GoalOverviewRead({ token, goalId, goal }: { token?: string; goalId: str
         ? `${t('loopx.monitors.dueNow')} · ${formatDateTime(soonestMonitor.nextDueAt)}`
         : formatDateTime(soonestMonitor.nextDueAt))
     : t('loopx.monitors.unscheduled');
+  const objective = goal?.objective && !isPlaceholderGoalText(goal.objective) ? goal.objective : null;
+  const recommendation = detail.recommendedAction && !isPlaceholderGoalText(detail.recommendedAction) ? detail.recommendedAction : null;
   return <div className="goal-detail-overview">
-    <p>{statusWord(detail.status ?? goal?.status ?? 'unknown')}</p>
-    {goal?.objective && <p className="goal-detail-objective">{goal.objective}</p>}
-    <p>{t('loopx.overview.todoProgress', detail.userTodos.done + detail.agentTodos.done, detail.userTodos.total + detail.agentTodos.total)}</p>
+    {!compactOverview?.hideStatus && <p>{statusWord(detail.status ?? goal?.status ?? 'unknown')}</p>}
+    {!compactOverview?.hideObjective && objective && <p className="goal-detail-objective">{objective}</p>}
+    {!compactOverview?.hideTodoProgress && <p>{t('loopx.overview.todoProgress', detail.userTodos.done + detail.agentTodos.done, detail.userTodos.total + detail.agentTodos.total)}</p>}
     {detail.monitors.length > 0 && (
       <p className="goal-detail-monitors">
         {t('loopx.monitors.summaryLine', detail.monitors.length, nextWakeText)}
@@ -80,44 +103,148 @@ function GoalOverviewRead({ token, goalId, goal }: { token?: string; goalId: str
         {row.lastEventAt && <> · {t('loopx.hostTurns.lastEvent')} <time dateTime={row.lastEventAt}>{formatDateTime(row.lastEventAt)}</time></>}
       </li>)}</ul>
     </details> : <p>{t('loopx.hostTurns.unavailable')}</p>}
-    <button type="button" className="ghost" onClick={() => setRevision(value => value + 1)}>{t('loopx.goal.refresh')}</button>
-    {detail.recommendedAction && <p>{detail.recommendedAction}</p>}
+    {recommendation && <p className="goal-detail-recommendation">{recommendation}</p>}
+    <button type="button" className="ghost" onClick={() => { setRevision(value => value + 1); onRefresh?.(); }}>{t('loopx.goal.refresh')}</button>
   </div>;
 }
 
 /** Shared in-place Goal details; an unbound Core Goal is a read-only reader. */
-export function GoalDetails({ token, goalId, goal, threads, refreshKey = 0, onBrowseFiles, onOpenConversation, section = null, reportId = null, onSelectReport, onChanged }: {
+export function GoalDetails({ token, goalId, goal, threads, refreshKey = 0, onBrowseFiles, onOpenConversation, directReader, section = null, reportId = null, onSectionChange, onSelectReport, onChanged, compactOverview }: {
   token?: string; goalId: string; goal?: LoopxGoal; threads: Thread[]; refreshKey?: number;
   onBrowseFiles: (threadId: string) => void; onOpenConversation?: () => void;
+  directReader?: boolean;
   /** The section a link named, open from the start. */
   section?: GoalSection | null;
   reportId?: string | null;
+  /** Called when the direct reader changes to a hash-addressable GoalSection (user click or auto-focus). */
+  onSectionChange?: (section: GoalSection) => void;
   onSelectReport?: (todoId: string | null) => void;
   onChanged?: () => void;
+  /** Suppress overview lines already shown in a surrounding sidebar header/summary. */
+  compactOverview?: { hideStatus?: boolean; hideObjective?: boolean; hideTodoProgress?: boolean };
 }) {
   const bound = goalConversation(goalId, threads);
+  const boundRef = useRef(bound);
+  boundRef.current = bound;
+  const sectionRef = useRef(section);
+  sectionRef.current = section;
+  const reportIdRef = useRef(reportId);
+  reportIdRef.current = reportId;
+  const onSectionChangeRef = useRef(onSectionChange);
+  onSectionChangeRef.current = onSectionChange;
   const [localRefresh, setLocalRefresh] = useState(0);
+  const [probeRefresh, setProbeRefresh] = useState(0);
   const [selectedReportId, setSelectedReportId] = useState<string | null>(reportId ?? null);
   const [reportsFocused, setReportsFocused] = useState(section === 'reports' || Boolean(reportId));
+  const [activeSection, setActiveSection] = useState<GoalDetailTabId>(reportId ? 'reports' : section ?? 'overview');
+  const [conversationsMounted, setConversationsMounted] = useState(
+    () => (reportId ? 'reports' : section ?? 'overview') === 'conversations',
+  );
+  const [externalSessionsProbe, setExternalSessionsProbe] = useState<OriginalConversationsProbe | null>(null);
   const [reportOpenNonce, setReportOpenNonce] = useState(0);
+  const userSelectedRef = useRef(false);
+  const autoFocusAllowedRef = useRef(true);
+  const prevGoalIdRef = useRef(goalId);
+  const prevReportIdRef = useRef(reportId);
+  if (prevGoalIdRef.current !== goalId) {
+    autoFocusAllowedRef.current = true;
+  }
+
   useEffect(() => {
-    setSelectedReportId(reportId ?? null);
+    const initialSection: GoalDetailTabId = reportId ? 'reports' : section ?? 'overview';
+    const goalChanged = prevGoalIdRef.current !== goalId;
+    const reportChanged = prevReportIdRef.current !== reportId;
+    prevGoalIdRef.current = goalId;
+    prevReportIdRef.current = reportId;
+    userSelectedRef.current = false;
+    if (goalChanged || reportChanged) {
+      setSelectedReportId(reportId ?? null);
+    }
+    setActiveSection(initialSection);
+    if (goalChanged) {
+      setConversationsMounted(initialSection === 'conversations');
+      setExternalSessionsProbe(null);
+    } else if (initialSection === 'conversations') {
+      setConversationsMounted(true);
+    }
     if (section === 'reports' || reportId) setReportsFocused(true);
   }, [goalId, section, reportId]);
+
+  const registeredAgentsKey = goal?.registeredAgents?.join('\0') ?? '';
+  useEffect(() => {
+    if (!directReader || !registeredAgentsKey) {
+      setExternalSessionsProbe(null);
+      return;
+    }
+    // Deep links into conversations already mount OriginalConversations directly; skip duplicate directory probe.
+    if (sectionRef.current === 'conversations') {
+      return;
+    }
+    const controller = new AbortController();
+    void probeOriginalConversations(goalId, goal?.registeredAgents, token, controller.signal).then((status) => {
+      if (controller.signal.aborted) return;
+      setExternalSessionsProbe(status);
+      // Only auto-focus external runs on initial open when no local main thread exists and no explicit section was requested.
+      if (status === 'available' && autoFocusAllowedRef.current && !boundRef.current && !sectionRef.current && !reportIdRef.current && !userSelectedRef.current) {
+        autoFocusAllowedRef.current = false;
+        setConversationsMounted(true);
+        setActiveSection('conversations');
+        onSectionChangeRef.current?.('conversations');
+      }
+    });
+    return () => controller.abort();
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [directReader, goalId, token, registeredAgentsKey, refreshKey, localRefresh, probeRefresh]);
+
   const handleMutated = () => {
     setLocalRefresh(v => v + 1);
     onChanged?.();
   };
-  return <div className="goal-details" data-goal-detail={goalId}>
-    <GoalDetailSection label={t('loopx.tabOverview')} initiallyOpen={section === 'overview'}><GoalOverviewRead token={token} goalId={goalId} goal={goal} /></GoalDetailSection>
-    <GoalDetailSection label={t('loopx.tabTasks')} initiallyOpen={section === 'tasks'}><GoalTasks token={token} goalId={goalId} refreshKey={refreshKey + localRefresh} readOnly={!bound} allowMonitorRunNow={Boolean(token) && goal?.activationState !== 'stopped'} onOpenReport={todoId => { setSelectedReportId(todoId); setReportsFocused(true); setReportOpenNonce(n => n + 1); onSelectReport?.(todoId); }} onChanged={handleMutated} /></GoalDetailSection>
-    <GoalDetailSection label={t('loopx.original.title')} initiallyOpen={section === 'conversations'}>
-      <OriginalConversations binding={bound?.loopx} key={goalId} token={token} goalId={goalId} agents={goal?.registeredAgents} />
-    </GoalDetailSection>
-    <GoalDetailSection label={t('loopx.tabFiles')} initiallyOpen={section === 'files'}><GoalFiles token={token} goalId={goalId} threads={threads} onBrowse={onBrowseFiles} onOpenConversations={bound ? onOpenConversation : undefined} /></GoalDetailSection>
-    <GoalDetailSection label={t('loopx.accept.title')} initiallyOpen={section === 'acceptance'}>{goal ? <GoalAcceptance token={token} goal={goal} readOnly={!bound} /> : <p className="goal-empty" role="status">{t('loopx.goal.stateUnavailable')}</p>}</GoalDetailSection>
-    <GoalDetailSection label={t('loopx.tabResearch')} initiallyOpen={section === 'research'}><GoalResearch token={token} goalId={goalId} /></GoalDetailSection>
-    <GoalDetailSection label={t('loopx.tabReports')} initiallyOpen={reportsFocused} forceOpenSignal={reportOpenNonce}>
+  const selectDirectSection = (id: GoalDetailTabId) => {
+    userSelectedRef.current = true;
+    if (id === 'conversations') setConversationsMounted(true);
+    setActiveSection(id);
+    if (directReader && id !== 'controller-profile') {
+      onSectionChangeRef.current?.(id);
+    }
+  };
+
+  const showControllerProfile = Boolean(bound?.loopx && (bound.agent === 'codex' || bound.loopx.goalAgentId === 'codex'));
+  const sections: { id: GoalDetailTabId; label: string; open: boolean; body: ReactNode }[] = [
+    { id: 'overview', label: t('loopx.tabOverview'), open: section === 'overview', body: (
+      <GoalOverviewRead
+        token={token}
+        goalId={goalId}
+        goal={goal}
+        compactOverview={compactOverview}
+        onRefresh={() => {
+          autoFocusAllowedRef.current = false;
+          setProbeRefresh(v => v + 1);
+        }}
+      />
+    ) },
+    ...(showControllerProfile && bound?.loopx ? [{
+      id: 'controller-profile' as const,
+      label: t('loopx.controller.profile.title'),
+      open: false,
+      body: <GoalControllerProfile key={bound.id} token={token} goalId={goalId} threadId={bound.id} writable={bound.loopx.permission === 'workspace_auto'} />,
+    }] : []),
+    { id: 'tasks', label: t('loopx.tabTasks'), open: section === 'tasks', body: (
+      <GoalTasks token={token} goalId={goalId} refreshKey={refreshKey + localRefresh} readOnly={!bound} allowMonitorRunNow={Boolean(token) && goal?.activationState !== 'stopped'} onOpenReport={todoId => { setSelectedReportId(todoId); setReportsFocused(true); selectDirectSection('reports'); setReportOpenNonce(n => n + 1); onSelectReport?.(todoId); }} onChanged={handleMutated} />
+    ) },
+    { id: 'conversations', label: t('loopx.original.title'), open: section === 'conversations', body: (
+      <OriginalConversations directReader={directReader} binding={bound?.loopx} key={goalId} token={token} goalId={goalId} agents={goal?.registeredAgents} hostTurns={goal?.hostTurns} />
+    ) },
+    { id: 'files', label: t('loopx.tabFiles'), open: section === 'files', body: (
+      <GoalFiles token={token} goalId={goalId} threads={threads} onBrowse={onBrowseFiles} onOpenConversations={bound ? onOpenConversation : undefined} />
+    ) },
+    { id: 'acceptance', label: t('loopx.accept.title'), open: section === 'acceptance', body: (
+      goal ? <GoalAcceptance token={token} goal={goal} readOnly={!bound} /> : <p className="goal-empty" role="status">{t('loopx.goal.stateUnavailable')}</p>
+    ) },
+    { id: 'research', label: t('loopx.tabResearch'), open: section === 'research', body: (
+      <GoalResearch token={token} goalId={goalId} />
+    ) },
+    { id: 'reports', label: t('loopx.tabReports'), open: reportsFocused, body: (
       <GoalReports
         token={token}
         goalId={goalId}
@@ -130,9 +257,104 @@ export function GoalDetails({ token, goalId, goal, threads, refreshKey = 0, onBr
         }}
         onChanged={handleMutated}
       />
-    </GoalDetailSection>
-    <GoalDetailSection label={t('loopx.tabGovernance')} initiallyOpen={section === 'governance'}>
+    ) },
+    { id: 'governance', label: t('loopx.tabGovernance'), open: section === 'governance', body: (
       <GoalGovernance token={token} goalId={goalId} readOnly={!bound} onChanged={handleMutated} />
-    </GoalDetailSection>
+    ) },
+  ];
+
+  const primarySections = DIRECT_PRIMARY_TABS
+    .map(id => sections.find(item => item.id === id))
+    .filter((item): item is (typeof sections)[number] => Boolean(item));
+  // Observed external host threads are real read-only content, so they keep External runs reachable without Core sessions.
+  const showConversationsInMenu =
+    externalSessionsProbe === 'available'
+    || externalSessionsProbe === 'error'
+    || hasRegisteredExternalThreads(goal?.registeredAgents, goal?.hostTurns)
+    || section === 'conversations'
+    || activeSection === 'conversations'
+    || conversationsMounted;
+  const overflowSections = sections.filter(item =>
+    !DIRECT_PRIMARY_TABS.includes(item.id)
+    && (item.id !== 'conversations' || showConversationsInMenu),
+  );
+  // Keep External runs at the tail of the More menu behind a subtle separator.
+  const orderedOverflow = [
+    ...overflowSections.filter(item => item.id !== 'conversations'),
+    ...overflowSections.filter(item => item.id === 'conversations'),
+  ];
+  const activePanel = sections.find(item => item.id === activeSection) ?? sections[0];
+  const activeOverflow = orderedOverflow.find(item => item.id === activePanel?.id) ?? null;
+  const conversationsActive = activePanel?.id === 'conversations';
+
+  return <div className="goal-details" data-goal-detail={goalId}>
+    {directReader ? <>
+      <nav className="managed-goal-sections" aria-label={t('loopx.tabs')}>
+        {primarySections.map(item => <button type="button" key={item.id}
+          data-testid={`managed-goal-tab-${item.id}`}
+          aria-current={activePanel?.id === item.id ? 'page' : undefined}
+          onClick={() => selectDirectSection(item.id)}>{item.label}</button>)}
+        {orderedOverflow.length > 0 && (
+          <Popover
+            label={t('loopx.goal.moreSections')}
+            triggerClassName={`managed-goal-more-btn${activeOverflow ? ' is-active' : ''}`}
+            triggerTestId="managed-goal-more"
+            align="end"
+            placement="below"
+            panelClassName="managed-goal-more-menu"
+            trigger={
+              <>
+                <span className="managed-goal-more-label">
+                  {activeOverflow ? activeOverflow.label : t('loopx.goal.moreSections')}
+                </span>
+                <IconChevron size={12} open />
+              </>
+            }
+          >
+            {(close) => orderedOverflow.map((item, idx) => {
+              const selected = activePanel?.id === item.id;
+              return (
+                <Fragment key={item.id}>
+                  {item.id === 'conversations' && idx > 0 && (
+                    <div className="managed-goal-more-sep" role="separator" />
+                  )}
+                  <button
+                    type="button"
+                    role="menuitemradio"
+                    aria-checked={selected}
+                    data-testid={`managed-goal-more-${item.id}`}
+                    data-probe-status={item.id === 'conversations' ? (externalSessionsProbe ?? 'idle') : undefined}
+                    className={`managed-goal-more-item${selected ? ' is-selected' : ''}`}
+                    onClick={() => {
+                      selectDirectSection(item.id);
+                      close();
+                    }}
+                  >
+                    <span>{item.label}</span>
+                    {selected && <IconCheck size={13} />}
+                  </button>
+                </Fragment>
+              );
+            })}
+          </Popover>
+        )}
+      </nav>
+      {(conversationsMounted || conversationsActive) && (
+        <div hidden={!conversationsActive}>
+          <OriginalConversations
+            directReader={directReader}
+            active={conversationsActive}
+            binding={bound?.loopx}
+            key={goalId}
+            token={token}
+            goalId={goalId}
+            agents={goal?.registeredAgents}
+            hostTurns={goal?.hostTurns}
+          />
+        </div>
+      )}
+      {!conversationsActive && activePanel?.body}
+    </> : sections.map(item => <GoalDetailSection key={item.id} label={item.label} initiallyOpen={item.open}
+      forceOpenSignal={item.id === 'reports' ? reportOpenNonce : 0}>{item.body}</GoalDetailSection>)}
   </div>;
 }

@@ -128,12 +128,79 @@ no tracked or untracked changes. Its compact receipt records equality, cleanline
 and a stable reason code without recording the checkout path or any revision value.
 Invalid input is also reduced to a path-free fail-closed receipt.
 
+When a benchmark campaign mounts a companion private VerifyTree or held-out
+benchmark-pack repository, lock both repositories (and optionally a relative pack
+`manifest.json` SHA-256) in a single atomic check:
+
+```bash
+loopx benchmark source-revision-fence \
+  --source-checkout /path/to/pinned-source \
+  --expected-revision "$PINNED_REVISION" \
+  --observed-reference-revision "$OBSERVED_REFERENCE_REVISION" \
+  --companion-checkout /path/to/pinned-pack-repo \
+  --expected-companion-revision "$PINNED_PACK_REVISION" \
+  --observed-companion-reference-revision "$OBSERVED_PACK_REFERENCE_REVISION" \
+  --companion-manifest-relpath packs/held-out-bench/manifest.json \
+  --expected-companion-manifest-sha256 "$EXPECTED_MANIFEST_SHA256" \
+  --require-admitted \
+  --format json
+```
+
+`--verify-tree-checkout` is accepted as an alias for `--companion-checkout`. Partial
+companion arguments, absolute or `..`-traversing manifest paths, and symlinked
+checkouts or manifest segments fail closed. When companion flags are supplied, the
+receipt adds `companion_fence_configured=true` and boolean match/cleanliness fields
+while still keeping `source_path_recorded=false` and `revision_values_recorded=false`.
+
 The fence is an admission boundary, not a live-run mutation mechanism. A run that
 already passed the fence keeps its immutable revision even if the reference moves
 later; the new head blocks only subsequent admissions until the runner installs and
 pins an updated source. The caller owns the freshness and authority of the observed
 reference value. This capability performs no fetch, provider API call, checkout,
 install, process launch, score write, or submission.
+
+## Sealed API cost attribution and KV-cache savings
+
+Benchmark arms can consume hundreds of millions of prompt tokens across multi-turn
+agent loops while paying radically different billed costs depending on prefix-KV
+cache hit ratios and provider accounting conventions (`cache_miss_only` where
+`input_tokens` excludes cached tokens vs `total_prompt` where `input_tokens`
+includes cached tokens). Use `cost-attribution` to produce a deterministic,
+versioned `benchmark_cost_attribution_v0` receipt:
+
+```bash
+loopx benchmark cost-attribution \
+  --model deepseek-official/deepseek-flash \
+  --input-tokens 1782106 \
+  --cache-read-tokens 276734464 \
+  --cache-write-tokens 0 \
+  --output-tokens 1665489 \
+  --input-accounting cache_miss_only \
+  --billing-window peak \
+  --format json
+```
+
+The built-in `benchmark_pricing_catalog_v0` ships platform-verified CNY / 1M-token
+rates across `peak` / `standard` and `off_peak` billing windows (or
+`--billing-window auto` with `--observed-at <ISO-8601>`, classifying Beijing UTC+8
+Monday–Friday `09:00–12:00` and `14:00–18:00` as `peak` and all other hours/weekends
+as `off_peak`) for `deepseek-official/deepseek-flash`,
+`deepseek-official/deepseek-v4-pro` (including `deepseek-chat` and
+`deepseek-reasoner` aliases), and `volcengine-ark/deepseek-v4-1-flash-260910`. Pass
+`--pricing-catalog-json <catalog.json>` to override or add models without editing
+code. Add `--baseline-usage-json`, `--baseline-metric`, `--treatment-metric`, and
+`--higher-is-better` / `--lower-is-better` to compute paired `cost_delta`,
+`direction_adjusted_metric_gain`, and `marginal_cost_per_metric_gain` (`null`
+whenever `direction_adjusted_metric_gain <= 0`). Under `--billing-window auto`,
+each paired arm must supply its own `observed_at` timestamp (in its usage JSON or
+via `--observed-at` / `--baseline-observed-at`); to price both arms under a
+shared window without per-arm timestamps, select `--billing-window peak`,
+`off_peak`, or `standard` explicitly (disclosed via `billing_window_source` and
+`paired_comparison.billing_window_resolution`). Signed `cache_discount_savings`
+(such as negative savings when a cache-write surcharge exceeds the cache-miss
+rate) are preserved across `build_cost_attribution_effort_fields`,
+`experiment_board`, and `study_effort`, and any rate/token product that overflows
+finite IEEE-754 numbers fails closed instead of emitting non-standard JSON.
 
 ## Native Codex Goal runtime
 
@@ -1002,6 +1069,28 @@ example its profile, cache, scratch, and artifact filesystems—not merely a gen
 host default such as `/tmp`; if that binding cannot be proven, report `unresolved`.
 LoopX never records raw metrics, paths, provider logs, or the receipt in the
 envelope, and the receipt does not grant launch authority.
+
+To generate a host-verified `benchmark_resource_headroom_receipt_v0` (including
+macOS `vm.swapusage` / `memory_pressure` swap-and-compressor saturation behind
+`Virtualization.framework` or QEMU guests, Linux `/proc/meminfo`, explicit
+runner-resolved persistent/scratch storage roots, file descriptors, and user
+process headroom) instead of hand-crafting synthetic `"sufficient"` receipts:
+
+```bash
+loopx benchmark resource-headroom-probe \
+  --persistent-path <runner-artifact-root> \
+  --temporary-path <runner-scratch-root> \
+  --provider-capacity-state sufficient \
+  --output resource-headroom.json \
+  --format json
+```
+
+Omitting `--persistent-path` or `--temporary-path` intentionally emits
+`unresolved` rather than probing a generic host default such as `/tmp`. On
+macOS, a positive `--min-macos-memory-free-percent` threshold reports
+`memory=unresolved` if `memory_pressure` fails, times out, or cannot be parsed,
+`insufficient` when the observed free percentage is below the threshold, and `0`
+explicitly disables the pressure check.
 
 ### Token capacity
 

@@ -20,6 +20,7 @@ from .control_plane.turn_driver.native_context_profile import (
     NATIVE_CONTEXT_STDIO_CONFIG_KEY,
     private_capture_supported,
 )
+from .hosts.errors import CodexChatAgentError as CodexChatAgentError
 from .presentation.codex_activity import CodexActivitySteps
 from .chat import (
     CHAT_REVIEW_CLOSE_TAG,
@@ -27,17 +28,6 @@ from .chat import (
     VisibleResponseStreamFilter,
     _turn_prompt,
 )
-
-
-class CodexChatAgentError(RuntimeError):
-    def __init__(
-        self, message: str, *, gate: dict[str, str] | None, error_code: str = "host_gate"
-    ) -> None:
-        super().__init__(message)
-        self.gate = gate
-        self.error_code = error_code
-        self.native_error_info: dict[str, Any] | str | None = None
-        self.native_routing_timeout = False
 
 
 class CodexChatTimeoutError(CodexChatAgentError):
@@ -534,6 +524,8 @@ class CodexChatAgentSession:
     _backend_route: Any = field(default=None, repr=False)
     workspace_instructions_loaded: bool = False
     _primed_turn_prompt_mode: tuple[bool, str, bool] | None = field(default=None, repr=False)
+    _native_home: Path | None = field(default=None, repr=False)
+    _first_rollout: Path | None = field(default=None, repr=False)
 
     @property
     def uses_oar_backend(self) -> bool:
@@ -821,6 +813,7 @@ class CodexChatAgentSession:
             model_catalog_compatibility_applied=_compatibility_catalog_path is not None,
             _launch_guard=launch_guard,
             workspace_instructions_loaded=workspace_instructions_loaded,
+            _native_home=runtime_home,
         )
         try:
             session._request(
@@ -982,42 +975,11 @@ class CodexChatAgentSession:
             ):
                 raise session._runtime_error(f"Codex did not apply the requested conversation service tier (reported {session.service_tier}).")
             session.thread_id = _extract_id(thread_result, "thread", "threadId")
-            if permissions_profile:
-                active = thread_result.get("activePermissionProfile")
-                if not isinstance(active, dict) or active.get("id") != permissions_profile:
-                    raise session._runtime_error("Codex did not apply the project filesystem permissions.")
-                roots = thread_result.get("runtimeWorkspaceRoots")
-                if not isinstance(roots, list) or roots != [str(root)]:
-                    raise session._runtime_error("Codex did not apply the exact project workspace root.")
-            if owner_git_write:
-                applied = thread_result.get("sandbox")
-                applied_roots = applied.get("writableRoots") if isinstance(applied, dict) else None
-                if (not isinstance(applied, dict) or applied.get("type") != "workspaceWrite"
-                        or not isinstance(applied_roots, list)
-                        or any(path not in applied_roots for path in owner_git_write_roots)):
-                    raise session._runtime_error("Codex did not apply the project Git write roots.")
-            if not session.thread_id:
-                raise session._runtime_error(
-                    "Codex app-server did not return a thread id."
-                )
-            if resume_thread_id and session.thread_id != resume_thread_id:
-                raise session._runtime_error(
-                    "Codex app-server resumed an unexpected thread."
-                )
-            if fork_thread_id:
-                native_thread = thread_result.get("thread")
-                sandbox_type = {
-                    "read-only": "readOnly",
-                    "workspace-write": "workspaceWrite",
-                    "danger-full-access": "dangerFullAccess",
-                }.get(selected_sandbox)
-                applied_sandbox = thread_result.get("sandbox")
-                if (session.thread_id == fork_thread_id or not isinstance(native_thread, dict)
-                        or native_thread.get("forkedFromId") != fork_thread_id
-                        or thread_result.get("cwd") != str(root) or thread_result.get("approvalPolicy") != "never"
-                        or sandbox_type is None or not isinstance(applied_sandbox, dict)
-                        or applied_sandbox.get("type") != sandbox_type):
-                    raise session._runtime_error("Codex did not verify the original thread and policy of its history fork.")
+            session._first_rollout = codex_context.verify_thread_open(
+                session, thread_result, method=thread_method, root=root, sandbox=selected_sandbox,
+                permissions_profile=permissions_profile, resume_thread_id=resume_thread_id,
+                fork_thread_id=fork_thread_id, write_roots=owner_git_write_roots if owner_git_write else None,
+            )
             if permissions_profile:
                 session._public_source_read_context = codex_context.public_source_read_context(host_config or {})
             if read_only_review and session._background_terminals(time.monotonic() + response_timeout_sec):
@@ -1098,11 +1060,14 @@ class CodexChatAgentSession:
         if self.process.stdin is None:
             raise self._runtime_error("Codex app-server input stream is closed.")
         frame = json.dumps(payload, ensure_ascii=False) + "\n"
+        turn_start = payload.get("method") == "turn/start"
         try:
             if write_guard is not None:
-                self._guarded_write(frame, write_guard, deadline=deadline)
+                self._guarded_write(frame, write_guard, deadline=deadline, turn_start=turn_start)
                 return
             with self._write_lock:
+                if turn_start:
+                    self._first_rollout = None
                 self.process.stdin.write(frame)
                 self.process.stdin.flush()
         except (BrokenPipeError, OSError) as exc:
@@ -1112,7 +1077,7 @@ class CodexChatAgentSession:
 
     def _guarded_write(
         self, frame: str, write_guard: Callable[[], AbstractContextManager[None]], *,
-        deadline: float | None,
+        deadline: float | None, turn_start: bool,
     ) -> None:
         from .extensions.process_runtime import force_terminate_process, write_process_stdin_before_deadline
 
@@ -1134,6 +1099,10 @@ class CodexChatAgentSession:
                         except Exception as error:
                             raise RuntimeError("native input receiver cleanup unconfirmed") from error
                         raise TimeoutError("native input dispatch deadline expired")
+                    # Once a write starts, its delivery can be uncertain. A guard
+                    # rejection before this point leaves the fresh-thread evidence.
+                    if turn_start:
+                        self._first_rollout = None
                     write_process_stdin_before_deadline(
                         process, frame, deadline=dispatch_deadline,
                         cancel_and_reap=lambda: force_terminate_process(
@@ -1666,6 +1635,7 @@ class CodexChatAgentSession:
         output_schema: dict[str, Any] | None = None,
         project_collaboration: bool = False,
         on_native_item: Callable[[dict[str, Any]], None] | None = None,
+        on_usage_observed: Callable[[Mapping[str, Any]], None] | None = None,
         turn_start_guard: Callable[[], AbstractContextManager[None]] | None = None,
         check_running: Callable[[], None] | None = None,
         reply_image_turn_id: str | None = None,
@@ -1702,6 +1672,7 @@ class CodexChatAgentSession:
         with self._request_id_lock:
             request_id = self.next_request_id
             self.next_request_id += 1
+            first_rollout = self._first_rollout
         image_dir = None
         if reply_image_turn_id is not None:
             from .capabilities.native_chat.file_discovery import reply_image_directory
@@ -1734,6 +1705,10 @@ class CodexChatAgentSession:
         turn_input: list[dict[str, Any]] = [{"type": "text", "text": text}]
         from .chat.attachments import native_attachment_inputs
         turn_input.extend(native_attachment_inputs(attachments))
+        from .control_plane.turn_driver.codex_resume_usage import CodexAppAttemptUsage
+        usage = CodexAppAttemptUsage.open(self.work_dir, self.thread_id, self._native_home,
+            on_usage_observed, text_only=len(turn_input) == 1, model=self.model,
+            first_rollout=first_rollout)
         # A running app-server is not permission for a new native Turn. Hold
         # the caller's fence through its write, then release before waiting for
         # the native acknowledgement or model output.
@@ -1820,6 +1795,8 @@ class CodexChatAgentSession:
                 self.current_turn_id = turn_id
             method = str(message.get("method") or "")
             params = message.get("params")
+            if usage is not None and method == "thread/tokenUsage/updated":
+                usage.update(params, same_turn=event_thread_id == self.thread_id and event_turn_id == turn_id)
             if method == "item/completed" and isinstance(params, dict) and on_native_item:
                 native_item = params.get("item")
                 if isinstance(native_item, dict) and native_item.get("type") == "collabAgentToolCall":
@@ -1914,6 +1891,9 @@ class CodexChatAgentSession:
                             "Send a new message to continue in the same session.",
                         ),
                     )
+                if usage is not None:
+                    usage.finish(prompt=text, turn_id=turn_id,
+                        completed=turn_status == "completed" and event_thread_id == self.thread_id and event_turn_id == turn_id)
                 break
             elif method == "error":
                 if isinstance(params, dict) and params.get("willRetry") is True:

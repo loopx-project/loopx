@@ -352,6 +352,7 @@ def _resolve_pack_git_head(local_dir: Path) -> str | None:
             ["git", "-C", str(local_dir), "rev-parse", "HEAD"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
             timeout=2.0,
             check=False,
         )

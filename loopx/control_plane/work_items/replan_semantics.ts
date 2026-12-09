@@ -32,6 +32,9 @@ const VISION_TRIGGERS = new Set([
   "vision_acceptance_gap", "vision_checkpoint_missing", "vision_outcome_checkpoint_required",
   "vision_successor_required", "required_agent_vision_missing",
 ]);
+// A scoped review may quiet an unchanged, unbound open vision for one
+// scheduler backoff window. Exact dependency waits are handled separately.
+const VISION_GAP_RECHECK_MICROS = 60n * 60n * 1_000_000n;
 const ACCEPTANCE_HOLD_TRIGGERS = new Set(["goal_acceptance_stale", "goal_acceptance_unbound"]);
 // These review kinds carry no evidence window, capability or lifecycle duty.
 // A vision gap dominates the ordinary outcome gap's discharge policy, so the
@@ -55,6 +58,9 @@ export const AUTONOMOUS_REPLAN_DEFAULT_STOP_CONDITION =
   "while honoring explicit stops";
 export const AUTONOMOUS_REPLAN_DIGEST_COMPATIBILITY_STOP_CONDITION =
   "stop this replan path until a compatible reader validates its digest-bound review guard";
+// Bounded anti-spin cooldown (seconds) for unclosed `as_needed` Vision gaps
+// whose `replan_trigger_summary` is prose-only without a typed observable trigger.
+export const AS_NEEDED_PROSE_VISION_ACK_COOLDOWN_SECONDS = 3600;
 const EXTERNAL_REVIEW_TRIGGERS = new Set(["external_progress_review_drift"]);
 export const FRESH_PATH_DISPOSITIONS = new Set(["continue", "no_change", "replan"]);
 const PROGRESS_CLI_ARGS = "--progress-result-class <advanced|blocked|exploration_exhausted|no_followup> --progress-surface-id <surface-id> --progress-hypothesis-id <hypothesis-id> --progress-probe-kind <probe-kind> --progress-evidence-id <evidence-id>";
@@ -124,7 +130,7 @@ function hasCompleteReceiptTriggers(obligation: JsonObject): boolean {
 
 // The compact receipt carries only the original review reasons and revisions;
 // it cannot replay task text, reset a provider fence, or execute a successor.
-export function parseMixedReviewCheckpoints(value: unknown): JsonObject[] | null {
+export function parseDelegationReviewCheckpoints(value: unknown): JsonObject[] | null {
   if (typeof value !== "string" || value.length > 240) return null;
   const checkpoints: JsonObject[] = [];
   const kinds = new Set<string>();
@@ -139,22 +145,24 @@ export function parseMixedReviewCheckpoints(value: unknown): JsonObject[] | null
     kinds.add(kind);
     checkpoints.push({kind, ...(revision === null ? {} : {frontier_revision: revision})});
   }
-  return kinds.has(INCOMING_DELEGATION_REVIEW_KIND) && kinds.has("vision_acceptance_gap") ? checkpoints : null;
+  if (!kinds.has(INCOMING_DELEGATION_REVIEW_KIND)) return null;
+  return kinds.size === 1 || kinds.has("vision_acceptance_gap") ? checkpoints : null;
 }
 
-function mixedReviewCheckpoints(obligation: JsonObject): string | null {
-  if (!Array.isArray(obligation.triggers) || !hasCompleteReceiptTriggers(obligation)) return null;
+function packDelegationReviewCheckpoints(triggers: unknown[]): string | null {
   const entries = [];
-  for (const value of obligation.triggers) {
+  let delegationCount = 0;
+  for (const value of triggers) {
     const trigger = object(value);
     if (typeof trigger.kind !== "string" || trigger.kind.includes(",") || trigger.kind.includes(":")) return null;
+    if (trigger.kind === INCOMING_DELEGATION_REVIEW_KIND && ++delegationCount > 1) return null;
     const revision = trigger.frontier_revision;
     if (revision !== undefined && (typeof revision !== "string" || revision.includes(","))) return null;
     entries.push(revision === undefined ? trigger.kind : `${trigger.kind}:${revision}`);
   }
   // Multiple covered outcomes may share an exact frontier revision.
   const packed = [...new Set(entries)].join(",");
-  return parseMixedReviewCheckpoints(packed) === null ? null : packed;
+  return parseDelegationReviewCheckpoints(packed) === null ? null : packed;
 }
 
 function isExternalReview(obligation: JsonObject): boolean {
@@ -484,15 +492,15 @@ function preserveReceiptBoundObligation(request: JsonObject): JsonObject {
       BARE_SHA256_PATTERN.test(reviewDigest) &&
       createHash("sha256").update(AUTONOMOUS_REPLAN_DEFAULT_STOP_CONDITION, "utf8").digest("hex") === reviewDigest
     ? AUTONOMOUS_REPLAN_DEFAULT_STOP_CONDITION : null;
-  const mixedCheckpoints = parseMixedReviewCheckpoints(review.trigger_checkpoints);
-  const mixedStop = reviewContractStop ?? (reviewStop && reviewStop.length <= 240 &&
+  const checkpoints = parseDelegationReviewCheckpoints(review.trigger_checkpoints);
+  const checkpointStop = reviewContractStop ?? (reviewStop && reviewStop.length <= 240 &&
       reviewStop !== AUTONOMOUS_REPLAN_DIGEST_COMPATIBILITY_STOP_CONDITION ? reviewStop : null);
   if (request.guard_scoped && reviewKind === INCOMING_DELEGATION_REVIEW_KIND &&
-      review.frontier_revision === undefined && mixedCheckpoints !== null &&
-      mixedStop !== null && typeof request.agent_id === "string" && request.agent_id.trim()) {
+      checkpoints !== null && (checkpoints.length > 1 || reviewStop !== null) &&
+      checkpointStop !== null && typeof request.agent_id === "string" && request.agent_id.trim()) {
     return {obligation: {schema_version: "autonomous_replan_obligation_v0",
       required: true, obligation_id: selected, agent_id: request.agent_id,
-      stop_condition: mixedStop, triggers: mixedCheckpoints,
+      stop_condition: checkpointStop, triggers: checkpoints,
       selection_binding: "heartbeat_receipt"}};
   }
   const currentReviewKind = current === null ? null : receiptReviewKind(current);
@@ -525,18 +533,12 @@ function preserveReceiptBoundObligation(request: JsonObject): JsonObject {
     }
     return {obligation: rebound};
   }
-  const delegationRevision = review.trigger_checkpoints === undefined
-    ? readDelegationReviewFrontierRevision(review.kind, review.frontier_revision)
-    : null;
-  const usableStop = delegationRevision !== null && reviewStop === AUTONOMOUS_REPLAN_DIGEST_COMPATIBILITY_STOP_CONDITION
-    ? reviewContractStop : reviewStop;
-  if (request.guard_scoped && (SCALAR_REVIEW_KINDS.has(reviewKind) || delegationRevision !== null) &&
-      usableStop !== null && usableStop.trim() && (usableStop === reviewContractStop || usableStop.length <= 240) &&
+  if (request.guard_scoped && SCALAR_REVIEW_KINDS.has(reviewKind) &&
+      reviewStop !== null && reviewStop.trim() && (reviewStop === reviewContractStop || reviewStop.length <= 240) &&
       typeof request.agent_id === "string" && request.agent_id.trim()) {
     return {obligation: {schema_version: "autonomous_replan_obligation_v0",
       required: true, obligation_id: selected, agent_id: request.agent_id,
-      stop_condition: usableStop,
-      triggers: [{kind: reviewKind, ...(delegationRevision === null ? {} : {frontier_revision: delegationRevision})}],
+      stop_condition: reviewStop, triggers: [{kind: reviewKind}],
       selection_binding: "heartbeat_receipt"}};
   }
   if (request.guard_scoped && current === null &&
@@ -580,7 +582,7 @@ export function requiredSemanticOutcomes(obligation: JsonObject): SemanticOutcom
   // after a current evidenced decision, without inventing progress or a Todo.
   // Explicit capability/acceptance outcome restrictions above still apply.
   return requiresStrideDecision(obligation) || kinds.some(kind => kind === "long_todo_chain" ||
-    kind === "periodic_review_due" || EXTERNAL_REVIEW_TRIGGERS.has(kind))
+    kind === "periodic_review_due" || kind === "workspace_guard_stall" || EXTERNAL_REVIEW_TRIGGERS.has(kind))
     ? ["fresh_vision_path_outcome", ...PROGRESS_OUTCOMES] : [...PROGRESS_OUTCOMES];
 }
 
@@ -617,10 +619,22 @@ function writebackProjection(required: SemanticOutcome[], externalReview: boolea
   return {cli_semantic_args: PROGRESS_CLI_ARGS, writeback_contract: {}};
 }
 
+function isProseOnlyAsNeededVisionGap(gap: JsonObject): boolean {
+  if (gap.kind !== "vision_acceptance_gap") return false;
+  if (gap.advancement_policy !== "as_needed") return false;
+  const hasTypedTrigger = gap.typed_trigger != null ||
+    (typeof gap.typed_trigger_kind === "string" && gap.typed_trigger_kind.trim().length > 0) ||
+    (Array.isArray(gap.typed_triggers) && gap.typed_triggers.length > 0);
+  return !hasTypedTrigger;
+}
+
 /** Outcome gaps bind the canonical Agent's complete requirements/work set.
  * Canonical acceptance holds bind their own exact owner-revision checkpoints;
  * a formal accepted obligation covers that same hold after a display edit.
  * Ordinary Vision evidence and legacy hold ACKs retain source timestamps.
+ * Unclosed `as_needed` visions with prose-only trigger summaries use a bounded
+ * anti-spin cooldown when an evaluation clock (`now`/`evaluated_at`) is given,
+ * preventing tight spin loops without silencing open acceptance gaps forever.
  * Every source must be covered independently by the same accepted writeback.
  */
 function acknowledgeVisionEvidence(request: JsonObject): JsonObject {
@@ -632,12 +646,25 @@ function acknowledgeVisionEvidence(request: JsonObject): JsonObject {
   const timestamp = (value: unknown): bigint | null => typeof value === "string" &&
     /(?:Z|[+-]\d{2}:\d{2})$/.test(value) ? parseTodoTimestampMicros(value) : null;
   const acknowledgedAt = timestamp(ack.generated_at);
+  const evaluatedAt = timestamp(request.now ?? request.evaluated_at);
+  let cooldownSeconds = AS_NEEDED_PROSE_VISION_ACK_COOLDOWN_SECONDS;
+  if (request.as_needed_cooldown_seconds !== undefined && request.as_needed_cooldown_seconds !== null) {
+    if (typeof request.as_needed_cooldown_seconds !== "number" ||
+        !Number.isSafeInteger(request.as_needed_cooldown_seconds) ||
+        request.as_needed_cooldown_seconds <= 0) {
+      throw new EffectRuntimeRequestError("as_needed_cooldown_seconds must be a positive safe integer");
+    }
+    cooldownSeconds = request.as_needed_cooldown_seconds;
+  }
+  const cooldownMicros = BigInt(cooldownSeconds) * 1_000_000n;
+  let cooldownActive = false;
+  let cooldownExpired = false;
   const outcomes = strings(delta.outcomes);
   const satisfying = strings(delta.satisfying_outcomes);
   const checkpoints = Array.isArray(delta.trigger_checkpoints) ? delta.trigger_checkpoints.map(object) : [];
   const formalObligation = typeof delta.obligation_id === "string" && /^replan-[a-f0-9]{16}$/.test(delta.obligation_id);
-  const gaps = request.acceptance_gaps.map(value => {
-    const gap = object(value);
+  const acceptanceGaps = request.acceptance_gaps.map(object);
+  const gaps = acceptanceGaps.map(gap => {
     // The owning state removes these duties after objective adoption or a
     // successor Vision. The ACK closing a stage can have the very timestamp
     // that opens its successor duty.
@@ -668,12 +695,50 @@ function acknowledgeVisionEvidence(request: JsonObject): JsonObject {
     }
     const observedAt = timestamp(gap.generated_at ?? (gap.kind === "vision_outcome_checkpoint_required" &&
       gap.source === "recent_completed_advancement_todo" ? gap.completed_at : null));
-    return observedAt !== null && acknowledgedAt !== null && observedAt <= acknowledgedAt;
+    if (observedAt === null || acknowledgedAt === null || observedAt > acknowledgedAt) return false;
+    if (isProseOnlyAsNeededVisionGap(gap) && evaluatedAt !== null) {
+      const elapsedMicros = evaluatedAt - acknowledgedAt;
+      if (elapsedMicros >= cooldownMicros) {
+        cooldownExpired = true;
+        return false;
+      }
+      cooldownActive = true;
+    }
+    return true;
   });
-  return {acknowledged: ack.recorded === true && delta.accepted === true &&
+  const acknowledged = ack.recorded === true && delta.accepted === true &&
     outcomes.some(outcome => VISION_OUTCOMES.some(known => known === outcome)) &&
-    acknowledgedAt !== null &&
-    gaps.length > 0 && gaps.every(covered => covered)};
+    acknowledgedAt !== null && gaps.length > 0 && gaps.every(covered => covered);
+  const result: JsonObject = {
+    acknowledged,
+    ...(cooldownExpired ? {cooldown_expired: true, cooldown_seconds: cooldownSeconds} : {}),
+    ...(cooldownActive && !cooldownExpired ? {cooldown_active: true, cooldown_seconds: cooldownSeconds} : {}),
+  };
+  const observedAt = timestamp(request.unbound_vision_observed_at);
+  // Ordinary Vision writes may omit an advancement policy. Apply the bounded
+  // recheck here without changing the stored policy or linked-wait semantics.
+  if (!acknowledged || acknowledgedAt === null || observedAt === null || !formalObligation ||
+      !satisfying.includes("fresh_vision_path_outcome") ||
+      satisfying.some(outcome => outcome === "coverage_backed_no_followup" ||
+        outcome === "coverage_backed_exploration_exhausted") ||
+      !acceptanceGaps.some(gap => gap.kind === "vision_acceptance_gap" &&
+        gap.source === "latest_agent_vision" &&
+        (gap.advancement_policy == null || gap.advancement_policy === "as_needed"))) {
+    return result;
+  }
+  if (acceptanceGaps.some(gap => gap.kind === "vision_acceptance_gap" &&
+      gap.source === "latest_agent_vision" && gap.agent_id !== ack.agent_id)) {
+    return {...result, acknowledged: false};
+  }
+  const dueAt = acknowledgedAt + VISION_GAP_RECHECK_MICROS;
+  if (observedAt < acknowledgedAt || observedAt >= dueAt) return {...result, acknowledged: false};
+  // Round up to a millisecond in the schedule; the eligibility check above
+  // has microsecond precision.
+  const nextDueAt = new Date(Number((dueAt + 999n) / 1000n)).toISOString();
+  return {...result, acknowledged: true, recheck_deadline: {
+    source: "vision_acceptance_gap", identity: delta.obligation_id, next_due_at: nextDueAt,
+    candidate_count: 1,
+  }};
 }
 
 export function projectReplanWriteback(value: unknown): JsonObject {
@@ -696,33 +761,42 @@ export function projectReplanSemantics(value: unknown): JsonObject {
   if (request.operation === "vision_ack") return acknowledgeVisionEvidence(request);
   if (request.operation === "turn_transition") return projectTurnTransition(request);
   if (request.operation === "receipt_bound_obligation") return preserveReceiptBoundObligation(request);
+  if (request.operation === "receipt_bound_successor_review") {
+    const review = object(request.receipt_review);
+    if (review.kind !== "vision_acceptance_gap" &&
+        !(review.kind === INCOMING_DELEGATION_REVIEW_KIND && review.trigger_checkpoints !== undefined)) {
+      return {obligation: null};
+    }
+    return preserveReceiptBoundObligation({selected_obligation_id: request.selected_obligation_id,
+      agent_id: request.agent_id, receipt_review: review, guard_scoped: true, replay_phase: "open",
+      current_obligation: null, transition_candidates: []});
+  }
   const obligation = requireJsonObject(request.obligation, "obligation");
   if (request.operation === "receipt_review_source") {
     const triggers = Array.isArray(obligation.triggers) ? obligation.triggers : [];
     const stop = obligation.stop_condition;
-    const mixedCheckpoints = typeof stop === "string" &&
-        (stop.length <= 240 || stop === AUTONOMOUS_REPLAN_DEFAULT_STOP_CONDITION)
-      ? mixedReviewCheckpoints(obligation) : null;
-    const soloKind = mixedCheckpoints === null ? receiptReviewKind(obligation) : null;
-    const delegationRevision = readDelegationReviewFrontierRevision(soloKind, object(triggers[0]).frontier_revision);
-    const kind = mixedCheckpoints === null ? soloKind : INCOMING_DELEGATION_REVIEW_KIND;
+    const checkpoints = packDelegationReviewCheckpoints(triggers);
+    const kind = checkpoints === null ? receiptReviewKind(obligation) : INCOMING_DELEGATION_REVIEW_KIND;
     // A simple review stores only its kind and complete stop contract. Other
     // mixed, restricted, lifecycle and capability obligations must retain
     // source-specific evidence and discharge rules through their own owners.
     return {review_source: obligation.schema_version === "autonomous_replan_obligation_v0" &&
       obligation.required === true && kind !== null &&
       hasCompleteReceiptTriggers(obligation) &&
-      (kind !== INCOMING_DELEGATION_REVIEW_KIND || mixedCheckpoints !== null || delegationRevision !== null) &&
+      (kind !== INCOMING_DELEGATION_REVIEW_KIND || checkpoints !== null) &&
       typeof request.agent_id === "string" && request.agent_id.trim() &&
       obligation.agent_id === request.agent_id &&
       obligation.resolution_mode == null && obligation.capability_guard == null &&
       strings(obligation.satisfying_semantic_outcomes).length === 0 &&
       obligation.progress_baseline == null && obligation.progress_window == null &&
-      triggers.every(trigger => object(trigger).progress_baseline == null && object(trigger).progress_window == null) &&
-      typeof obligation.stop_condition === "string" && obligation.stop_condition.trim()
-      ? {kind, stop_condition: obligation.stop_condition,
-          ...(mixedCheckpoints === null ? {} : {trigger_checkpoints: mixedCheckpoints}),
-          ...(delegationRevision === null ? {} : {frontier_revision: delegationRevision})} : null};
+      triggers.every(trigger => {
+        const row = object(trigger);
+        return (row.agent_id == null || row.agent_id === obligation.agent_id) &&
+          row.progress_baseline == null && row.progress_window == null;
+      }) &&
+      typeof stop === "string" && stop.trim() &&
+      (checkpoints === null || triggers.length === 1 || stop.length <= 240 || stop === AUTONOMOUS_REPLAN_DEFAULT_STOP_CONDITION)
+      ? {kind, stop_condition: stop, ...(checkpoints === null ? {} : {trigger_checkpoints: checkpoints})} : null};
   }
   if (request.operation === "transition_eligibility") {
     return {allowed: !requiresStrideDecision(obligation)};

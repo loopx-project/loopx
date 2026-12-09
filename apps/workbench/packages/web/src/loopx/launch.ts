@@ -1,5 +1,6 @@
 /** The daemon's LoopX Goal routes (`/api/loopx/...`): who can hold a Goal, launching one, and its bar. */
 import { localeTag, t } from '../i18n';
+import { loopxApiPath } from './host-url';
 
 export type GoalPermission = 'read_only' | 'workspace_auto';
 
@@ -41,19 +42,58 @@ export interface GoalPreview {
   permission: GoalPermission; objective: string; completion: string; boundary: string;
 }
 
+const BOUNDED_VISIBLE_TEXT_RE = /^([A-Za-z0-9_.\[\]-]+)\s+must be bounded visible text\.?$/i;
+const BOUNDED_PUBLIC_TEXT_RE = /^([A-Za-z0-9_.\[\]-]+)\s+must contain bounded public-safe text\.?$/i;
+const SENSITIVE_MATERIAL_RE = /^([A-Za-z0-9_.\[\]-]+)\s+contains sensitive material\.?$/i;
+
+/**
+ * Translates raw LoopX Core / daemon schema validation messages (such as `<field> must be bounded visible text`)
+ * into localized user-facing copy without exposing internal field names, while keeping readable messages intact.
+ */
+export function formatLoopxErrorMessage(raw: string, code?: string): string {
+  const text = raw.trim();
+  if (!text) return code === 'loopx_core_unavailable' ? t('loopx.goal.coreDown') : raw;
+  const boundedMatch = BOUNDED_VISIBLE_TEXT_RE.exec(text);
+  if (boundedMatch) {
+    switch (boundedMatch[1]!.toLowerCase()) {
+      case 'initial_todos': return t('loopx.goal.error.bounded.initialTodos');
+      case 'title': return t('loopx.goal.error.bounded.title');
+      case 'summary': return t('loopx.goal.error.bounded.summary');
+      case 'objective': return t('loopx.goal.error.bounded.objective');
+      case 'completion_criteria': return t('loopx.goal.error.bounded.completionCriteria');
+      case 'execution_boundary': return t('loopx.goal.error.bounded.executionBoundary');
+      case 'stop_condition': return t('loopx.goal.error.bounded.stopCondition');
+      default: return t('loopx.goal.error.bounded.generic');
+    }
+  }
+  if (BOUNDED_PUBLIC_TEXT_RE.test(text)) return t('loopx.goal.error.bounded.generic');
+  if (SENSITIVE_MATERIAL_RE.test(text)) return t('loopx.goal.error.sensitiveMaterial');
+  if (/^objective is required\.?$/i.test(text)) return t('loopx.goal.error.objectiveRequired');
+  if (/^objective is too long\.?$/i.test(text)) return t('loopx.goal.error.objectiveTooLong');
+  if (/^(?:cwd is required|cwd does not exist|workspace_path does not exist|workspace_path must be an existing(?: absolute)? directory)\.?$/i.test(text)) {
+    return t('loopx.goal.error.workspaceMissing');
+  }
+  if (/^(?:cwd is not in the allowed workdirs|workspace_path must lie within a server-configured workspace root.*)$/i.test(text)) {
+    return t('loopx.goal.error.workspaceOutside');
+  }
+  if (/^goal_id already exists in the active LoopX registry\.?$/i.test(text)) return t('loopx.goal.error.goalExists');
+  if (/^completion_criteria require the Goal's selected Agent\.?$/i.test(text)) return t('loopx.goal.error.agentRequired');
+  return raw;
+}
+
 /** The daemon refused or the core was unreachable. `code` names the case the card handles itself. */
 export class LoopxError extends Error {
   constructor(message: string, readonly status: number, readonly code?: string, readonly candidates?: { title: string }[]) { super(message); }
 }
 
 async function call<T>(token: string | undefined, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
-  const res = await fetch(path, {
+  const res = await fetch(loopxApiPath(path), {
     method: body === undefined ? 'GET' : 'POST', signal,
     headers: { Authorization: `Bearer ${token ?? ''}`, 'Accept-Language': localeTag(), ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   });
   const json = await res.json().catch(() => ({})) as { error?: string; code?: string; candidates?: { title: string }[] };
-  if (!res.ok) throw new LoopxError(json.error ?? `HTTP ${res.status}`, res.status, json.code, json.candidates);
+  if (!res.ok) throw new LoopxError(formatLoopxErrorMessage(json.error ?? `HTTP ${res.status}`, json.code), res.status, json.code, json.candidates);
   return json as T;
 }
 
@@ -86,6 +126,30 @@ export const applyGoal = (token: string | undefined, input: ApplyInput) =>
 
 export const fetchGoalBar = (token: string | undefined, threadId: string, refresh = false, signal?: AbortSignal) =>
   call<GoalBarRead>(token, `/api/loopx/goal/${encodeURIComponent(threadId)}${refresh ? '?refresh=1' : ''}`, undefined, signal);
+
+export interface ControllerProfilePreview {
+  iterationContext: 'fresh';
+  operatorInput: boolean;
+  workSelected: boolean;
+  launchId?: string;
+  workerWorkspace?: string;
+}
+
+export const previewControllerProfile = (token: string | undefined, threadId: string,
+  input: { workspace: string; todoId: string; deadline: number; contextStrategy?: 'off' }, signal?: AbortSignal) =>
+  call<ControllerProfilePreview>(token, `/api/loopx/controller-profile/${encodeURIComponent(threadId)}`, input, signal);
+
+export interface ControllerLaunch {
+  launchId: string;
+  status: 'reviewed' | 'pending' | 'in_progress' | 'committed' | 'stopped' | 'failed' | 'review_changed' | 'unconfirmed';
+  turnKey?: string;
+}
+
+const controllerLaunchPath = (threadId: string) => `/api/loopx/controller-launch/${encodeURIComponent(threadId)}`;
+export const startControllerLaunch = (token: string | undefined, threadId: string, launchId: string, signal?: AbortSignal) =>
+  call<ControllerLaunch>(token, controllerLaunchPath(threadId), { launchId }, signal);
+export const fetchControllerLaunch = (token: string | undefined, threadId: string, launchId: string, signal?: AbortSignal) =>
+  call<ControllerLaunch>(token, `${controllerLaunchPath(threadId)}?${new URLSearchParams({ launchId })}`, undefined, signal);
 
 interface ControllerInput {
   operationId: string;

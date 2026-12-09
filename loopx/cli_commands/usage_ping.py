@@ -60,7 +60,8 @@ def register_usage_ping_command(
 
 def handle_usage_ping_command(args: argparse.Namespace, print_payload: PrintPayload) -> int:
     if (args.action == "context") != (args.context is not None):
-        raise ValueError("use usage-ping context --context <value>; other actions take no context")
+        print("use usage-ping context --context <value>; other actions take no context", file=sys.stderr)
+        return 2
     try:
         payload = usage_ping.control(args.action, **({"context": args.context} if args.context is not None else {}))
     except usage_ping.UsageSettingsInputError as exc:
