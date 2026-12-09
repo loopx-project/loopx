@@ -987,6 +987,13 @@ class ChatSessionLifecycleMixin:
             manager_profile_changed = NativeHistoryRestoration.manager_profile_changed(session, manager_runtime)
             if (
                 current is not None
+                and active is not None
+                and active.get("status") == "interrupting"
+                and active.get("error_code") == "oar_abort_unconfirmed"
+            ):
+                reusable = current
+            elif (
+                current is not None
                 and current.healthcheck()
                 and not manager_profile_changed
                 and not recovery.get("history_review")

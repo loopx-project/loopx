@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -484,5 +485,180 @@ def test_real_oar_daemon_distinguishes_confirmed_idle_abort_from_unconfirmed_abo
         recovered_reply = unconfirmed_adapter.start_turn("Follow-up after confirmed interrupt")
         assert recovered_reply["message"] == "after-explicit-interrupt"
     finally:
+        client.shutdown()
+        client.close_transport()
+
+
+def test_chat_controller_recovers_unconfirmed_idle_abort_via_interrupt_turn_on_real_oar_daemon(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When idle timeout hits a 1-shot abort RPC fault, ChatRuntimeController retains the interrupting turn + adapter barrier so interrupt_turn stops the running native turn and recovers the session."""
+    from loopx.hosts.oar_client import OarSessionClient
+
+    runtime_root = tmp_path / "runtime"
+    store = ChatSessionStore(runtime_root)
+    controller = ChatRuntimeController(store=store, codex_bin="unused")
+    client = OarSessionClient(runtime_dir=tmp_path / "oar_daemon_ctrl", allow_scripted_runtime=True)
+    try:
+        adapter = OarChatAdapter.start(
+            runtime_id="scripted",
+            display_name="Antigravity",
+            work_dir=tmp_path,
+            permission_mode="unrestricted_explicit",
+            idle_timeout_sec=0.1,
+            oar_client=client,
+            oar_scripted_turns=[
+                {"delayMs": 4000, "text": "still-running-on-daemon"},
+                {"text": "recovered-on-controller"},
+            ],
+        )
+        oar_key = adapter._oar_session_key
+        assert oar_key is not None
+        session = store.create_session(
+            goal_id="demo-goal",
+            agent_id="antigravity",
+            adapter_kind="oar_runtime",
+            upstream_thread_id=adapter.session_id,
+            upstream_mode="chat",
+        )
+        session_id = str(session["session_id"])
+        controller.adapters[session_id] = adapter  # type: ignore[assignment]
+
+        real_abort = client.abort
+        fault_once = True
+
+        def fault_first_abort(
+            session_key: str, *, expected_turn_id: str | None = None, timeout: float | None = None
+        ) -> dict[str, object]:
+            nonlocal fault_once
+            if fault_once and session_key == oar_key:
+                fault_once = False
+                raise TimeoutError("simulated first abort control RPC timeout")
+            return real_abort(session_key, expected_turn_id=expected_turn_id, timeout=timeout)
+
+        monkeypatch.setattr(client, "abort", fault_first_abort)
+
+        turn1, _ = controller.submit_turn(
+            session_id=session_id,
+            client_turn_id="ctrl-turn-1",
+            message="Long idle prompt",
+            work_dir=tmp_path,
+            objective="Test controller recovery",
+        )
+        turn1_id = str(turn1["turn_id"])
+        held = controller.wait_for_turn(session_id=session_id, turn_id=turn1_id, timeout_sec=5.0)
+        assert held["status"] == "interrupting"
+        assert held["error_code"] == "oar_abort_unconfirmed"
+        upstream_turn_id = str(held.get("upstream_turn_id") or "")
+        assert upstream_turn_id
+        assert (store.load_session(session_id) or {}).get("active_turn_id") == turn1_id
+        assert controller.adapters.get(session_id) is adapter
+        assert client.session_telemetry(oar_key, status_only=True)["status"]["kind"] == "running"
+
+        stopped = controller.interrupt_turn(session_id=session_id, turn_id=turn1_id)
+        assert stopped["status"] == "interrupted"
+        assert client.session_telemetry(oar_key, status_only=True)["status"]["kind"] == "idle"
+        assert (store.load_session(session_id) or {}).get("active_turn_id") is None
+        assert adapter.healthcheck() is True
+
+        turn2, _ = controller.submit_turn(
+            session_id=session_id,
+            client_turn_id="ctrl-turn-2",
+            message="Follow-up after confirmed stop",
+            work_dir=tmp_path,
+            objective="Test controller recovery",
+        )
+        turn2_id = str(turn2["turn_id"])
+        completed = controller.wait_for_turn(session_id=session_id, turn_id=turn2_id, timeout_sec=5.0)
+        assert completed["status"] == "completed"
+        assert completed["response"]["message"] == "recovered-on-controller"
+    finally:
+        controller.close()
+        client.shutdown()
+        client.close_transport()
+
+
+def test_ordinary_oar_interrupt_holds_adapter_slot_until_original_call_exits(
+    tmp_path: Path,
+) -> None:
+    """Ordinary interrupt_turn must not clear OarChatTurns._current before the original start_turn call finishes unwinding."""
+    import threading
+    from loopx.hosts.oar_client import OarSessionClient
+
+    client = OarSessionClient(runtime_dir=tmp_path / "oar_daemon_slot", allow_scripted_runtime=True)
+    started_id: list[str] = []
+    turn_started_evt = threading.Event()
+    dispatched_evt = threading.Event()
+    callback_holding_evt = threading.Event()
+    release_callback_evt = threading.Event()
+    first_errors: list[BaseException] = []
+
+    try:
+        adapter = OarChatAdapter.start(
+            runtime_id="scripted",
+            display_name="Antigravity",
+            work_dir=tmp_path,
+            permission_mode="unrestricted_explicit",
+            oar_client=client,
+            oar_scripted_turns=[
+                {"delayMs": 3000, "text": "interrupted-first"},
+                {"text": "turn-2-after-exit"},
+            ],
+        )
+        orig_prompt_stream = client.prompt_stream
+
+        def delayed_exit_prompt_stream(prepare, **kwargs):
+            def notify_prepare():
+                payload = prepare()
+                dispatched_evt.set()
+                return payload
+
+            result = orig_prompt_stream(notify_prepare, **kwargs)
+            if not release_callback_evt.is_set():
+                callback_holding_evt.set()
+                assert release_callback_evt.wait(timeout=5.0)
+            return result
+
+        client.prompt_stream = delayed_exit_prompt_stream  # type: ignore[method-assign]
+
+        def run_first() -> None:
+            try:
+                adapter.start_turn(
+                    "First turn",
+                    lambda kind, payload: (
+                        started_id.append(str(payload["upstream_turn_id"])),
+                        turn_started_evt.set(),
+                    )
+                    if kind == "turn.started"
+                    else None,
+                )
+            except BaseException as exc:
+                first_errors.append(exc)
+
+        worker = threading.Thread(target=run_first)
+        worker.start()
+        assert turn_started_evt.wait(timeout=5.0)
+        assert dispatched_evt.wait(timeout=5.0)
+        time.sleep(0.05)
+        adapter.interrupt_turn(started_id[0])
+        assert callback_holding_evt.wait(timeout=5.0)
+
+        # interrupt_turn() has returned, but run_first() is still unwinding its callback:
+        # a concurrent start_turn must still see oar_session_busy.
+        with pytest.raises(CodexChatAgentError) as busy_exc:
+            adapter.start_turn("Concurrent turn while first unwinds")
+        assert busy_exc.value.error_code == "oar_session_busy"
+
+        release_callback_evt.set()
+        worker.join(timeout=5.0)
+        assert not worker.is_alive()
+        assert first_errors and isinstance(first_errors[0], CodexChatAgentError)
+        assert first_errors[0].error_code == "interrupted"
+
+        client.prompt_stream = orig_prompt_stream  # type: ignore[method-assign]
+        second = adapter.start_turn("Second turn after original exited")
+        assert second["message"] == "turn-2-after-exit"
+    finally:
+        release_callback_evt.set()
         client.shutdown()
         client.close_transport()

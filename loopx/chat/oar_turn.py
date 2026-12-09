@@ -183,7 +183,9 @@ class OarChatTurns:
         with self._lock:
             turn = self._current
         if turn is not None and (turn_id is None or turn.id == turn_id):
+            was_retained_unconfirmed = turn.is_unconfirmed()
             turn.interrupt()
-            with self._lock:
-                if self._current is turn and not turn.is_unconfirmed():
-                    self._current = None
+            if was_retained_unconfirmed:
+                with self._lock:
+                    if self._current is turn and not turn.is_unconfirmed():
+                        self._current = None

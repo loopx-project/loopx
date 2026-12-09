@@ -1227,6 +1227,9 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
             self._fail_turn(session_id, turn_id, exc.error_code, str(exc), status="timed_out")
         except CodexChatAgentError as exc:
             event_buffer.close()
+            if exc.error_code == "oar_abort_unconfirmed":
+                self._hold_unconfirmed_abort_turn(session_id, turn_id, exc)
+                return None
             if (not loopx_execution and parse_native_goal_command(message) is None
                     and isinstance(adapter, CodexAppServerAdapter)
                     and exc.error_code in {"host_gate", "upstream_transport_failure", "server_overloaded"}
@@ -1353,6 +1356,36 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
         except (CodexChatAgentError, EffectRuntimeRemoteError, EffectRuntimeStartupError,
                 KeyError, OSError, TypeError, ValueError):
             return False
+
+    def _hold_unconfirmed_abort_turn(
+        self, session_id: str, turn_id: str, exc: CodexChatAgentError,
+    ) -> None:
+        now = utc_now()
+        held = self.store.begin_turn_interrupt(
+            session_id,
+            turn_id,
+            expected_statuses={"starting", "running", "interrupting"},
+        )
+        if held is None:
+            return
+        message = str(exc)
+        self.store.update_turn(
+            session_id,
+            turn_id,
+            expected_statuses={"interrupting"},
+            error_code="oar_abort_unconfirmed",
+            error=message,
+            last_activity_at=now,
+        )
+        payload: dict[str, Any] = {
+            "phase": "interrupting",
+            "error_code": "oar_abort_unconfirmed",
+            "label": message,
+        }
+        if exc.gate:
+            payload["gate"] = exc.gate
+        self.store.append_event(session_id, turn_id, kind="agent.phase", payload=payload)
+        self.store.append_message(session_id, role="error", text=message, turn_id=turn_id)
 
     def _fail_turn(
         self, session_id: str, turn_id: str, error_code: str, message: str, *,
@@ -1495,11 +1528,19 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
             if done_event is not None and not done_event.wait(timeout=5.0):
                 raise TimeoutError("Turn worker has not acknowledged stop")
         except Exception as exc:
+            err_code = (
+                "oar_abort_unconfirmed"
+                if (
+                    (isinstance(exc, CodexChatAgentError) and exc.error_code == "oar_abort_unconfirmed")
+                    or getattr(exc, "code", None) == "oar_abort_unconfirmed"
+                )
+                else "runtime_error"
+            )
             message = "停止尚未确认；当前会话仍保留执行屏障，请重试停止。"
             self.store.update_turn(session_id, turn_id, expected_statuses={"interrupting"},
-                                   error_code="runtime_error", error=message)
+                                   error_code=err_code, error=message)
             self.store.append_message(session_id, role="error", text=message, turn_id=turn_id)
-            raise CodexChatAgentError(message, gate=None, error_code="runtime_error") from exc
+            raise CodexChatAgentError(message, gate=None, error_code=err_code) from exc
         if event_buffer is not None:
             event_buffer.close()
         completed = utc_now()
@@ -1534,6 +1575,9 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                 last_activity_at=completed,
                 last_error_code=None,
             )
+            with self.lock:
+                self.session_queue_wakeups.add(session_id)
+            self.turn_release_wakeup.notify()
         if session and session.get("continue_goal") is True:
             try:
                 from .extensions.lark.managed_inbox_steering import (
@@ -1556,7 +1600,11 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
             with self.lock:
                 done_event = self.turn_done_events.get((session_id, turn_id))
             remaining = deadline - time.monotonic()
-            if turn.get("status") in TERMINAL_TURN_STATES:
+            unconfirmed_hold = (
+                turn.get("status") == "interrupting"
+                and turn.get("error_code") == "oar_abort_unconfirmed"
+            )
+            if turn.get("status") in TERMINAL_TURN_STATES or unconfirmed_hold:
                 if done_event is None or done_event.is_set():
                     return turn
                 if remaining <= 0:
