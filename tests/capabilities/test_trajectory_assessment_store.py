@@ -28,6 +28,23 @@ from loopx.capabilities.benchmark_toolkit.trajectory_assessment_store import (
 )
 
 
+def _write_synthetic_codex(directory, stem: str, script_body: str) -> str:
+    """Create a directly spawnable synthetic codex executable on POSIX and Windows."""
+    if os.name == "nt":
+        py_path = directory / f"{stem}.py"
+        py_path.write_text(script_body, encoding="utf-8")
+        launcher = directory / f"{stem}.cmd"
+        launcher.write_text(
+            f'@echo off\r\n"{sys.executable}" -I "{py_path}" %*\r\n',
+            encoding="utf-8",
+        )
+        return str(launcher)
+    launcher = directory / stem
+    launcher.write_text(f"#!{sys.executable}\n{script_body}", encoding="utf-8")
+    launcher.chmod(0o700)
+    return str(launcher)
+
+
 @pytest.fixture
 def pack(tmp_path):
     sources = tmp_path / "sources"
@@ -95,20 +112,18 @@ def pack(tmp_path):
             "findings": [], "next_experiments": [],
         },
     }
-    executable = tmp_path / "codex-fixture"
-    executable.write_text(
-        f"""#!{sys.executable}
-import json,sys
+    executable = _write_synthetic_codex(
+        tmp_path,
+        "codex-fixture",
+        f"""import json,sys
 from pathlib import Path
 assert "\\u539f\\u59cb\\u76ee\\u6807" in sys.stdin.buffer.read().decode("utf-8")
 Path(sys.argv[sys.argv.index('-o')+1]).write_bytes({json.dumps(output, ensure_ascii=False).encode("utf-8")!r})
 sys.stderr.buffer.write("\\u5408\\u6210\\u8bca\\u65ad".encode("utf-8"))
 sys.stdout.buffer.write((json.dumps({{'type':'turn.completed','message':'\\u5206\\u6790\\u5b8c\\u6210','usage':{{'input_tokens':10,'output_tokens':2}}}},ensure_ascii=False)+'\\n').encode("utf-8"))
 """,
-        encoding="utf-8",
     )
-    executable.chmod(0o700)
-    return scope, operation, registered, input_path, sources, str(executable)
+    return scope, operation, registered, input_path, sources, executable
 
 
 def test_scope_discovery_execute_read_citation_and_changed_source_history(pack):
@@ -1914,3 +1929,306 @@ def test_trajectory_assessment_store_reuses_effect_runtime_request_scope(pack, m
     assert detail["ok"] is True
     assert "continuation" in detail
     assert len(fingerprints) == 1
+
+
+def test_source_scoped_deep_namespace_uses_windows_extended_path_without_shortening_hashes(
+    tmp_path, monkeypatch
+):
+    """Issue #7363: deep source-scoped research paths route through windows_extended_path."""
+    import hashlib
+    import shutil
+    from pathlib import Path
+    from loopx.capabilities.benchmark_toolkit import (
+        trajectory_assessment as ta,
+        trajectory_assessment_store as store,
+    )
+    from loopx.control_plane.runtime.file_paths import windows_extended_path
+
+    seen_paths: list[str] = []
+
+    def tracking_extended_path(path: Path) -> Path:
+        seen_paths.append(str(path))
+        return windows_extended_path(path)
+
+    monkeypatch.setattr(ta, "windows_extended_path", tracking_extended_path)
+    monkeypatch.setattr(store, "windows_extended_path", tracking_extended_path)
+
+    # Mirror RuntimeWorkspaceServer's goal-sources/<64-char namespace> layout.
+    namespace = "a" * 64
+    analysis_anchor = tmp_path / "source-analysis"
+    deep_runtime_root = analysis_anchor / "goal-sources" / namespace
+    sources = tmp_path / "sources"
+    try:
+        sources.mkdir()
+        evidence = b"line one\nObserved measurement without utility test.\n"
+        (sources / "facts.txt").write_bytes(evidence)
+        input_path = tmp_path / "input.json"
+        input_path.write_text(
+            json.dumps(
+                {
+                    "schema_version": "trajectory_assessment_input_v1",
+                    "scope": {
+                        "goal_id": "owner-goal",
+                        "case_id": "deep-source",
+                        "run_id": "run-1",
+                        "revision": "rev-1",
+                        "window": "one episode",
+                    },
+                    "objective": "Verify source-scoped long-path handling",
+                    "selection": {
+                        "rule": "fixed synthetic episode",
+                        "population_episodes": 1,
+                        "exhaustive": True,
+                    },
+                    "sources": [
+                        {
+                            "id": "facts",
+                            "artifact": "facts.txt",
+                            "artifact_sha256": hashlib.sha256(evidence).hexdigest(),
+                            "first_line": 2,
+                            "text": "Observed measurement without utility test.",
+                        }
+                    ],
+                    "episodes": [
+                        {
+                            "id": "ep-1",
+                            "question": "Was native utility tested?",
+                            "source_ids": ["facts"],
+                            "eligible_metrics": ["benefit_test"],
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        registered = register_pack(
+            runtime_root=deep_runtime_root,
+            owner_goal_id="owner-goal",
+            input_path=input_path,
+            source_root=sources,
+            title="Deep source-scoped pack",
+        )
+        assert registered["ok"] is True
+        # Full 64-char SHA-256 hashes and namespace isolation must stay intact.
+        assert len(registered["pack_id"]) == 64
+        assert len(registered["analysis_key"]) == 64
+
+        owner_dir = store._owner(deep_runtime_root, "owner-goal")
+        pack_manifest = owner_dir / "packs" / f"{registered['pack_id']}.json"
+        assert len(str(pack_manifest)) > 260
+        assert windows_extended_path(pack_manifest).is_file()
+        assert any(
+            p.endswith(f"{registered['pack_id']}.tmp") for p in seen_paths
+        ), "_write must pass pack manifest .tmp path through windows_extended_path"
+        assert any(
+            namespace in p and "trajectory-assessments" in p for p in seen_paths
+        ), "_owner must preserve the full source namespace and route through windows_extended_path"
+
+        catalog = discover(runtime_root=deep_runtime_root, owner_goal_id="owner-goal")
+        assert catalog["ok"] is True and len(catalog["packs"]) == 1
+        detail = inspect_pack(
+            runtime_root=deep_runtime_root,
+            owner_goal_id="owner-goal",
+            pack_id=registered["pack_id"],
+        )
+        assert detail["ok"] is True and detail["pack_id"] == registered["pack_id"]
+    finally:
+        shutil.rmtree(windows_extended_path(analysis_anchor), ignore_errors=True)
+
+
+def test_source_scoped_deep_namespace_register_execute_and_readback_end_to_end(
+    tmp_path, monkeypatch
+):
+    """Issue #7363 end-to-end: register deep source pack, execute synthetic provider, read back paths & hashes."""
+    import shutil
+    import tempfile
+    from pathlib import Path
+    from loopx.capabilities.benchmark_toolkit import (
+        trajectory_assessment as ta,
+        trajectory_assessment_store as store,
+    )
+    from loopx.control_plane.runtime.file_paths import windows_extended_path
+
+    short_temp = Path(tempfile.mkdtemp(prefix="lx-"))
+    original_provider_paths = ta._provider_process_paths
+
+    def forced_windows_paths(directory: Path):
+        return original_provider_paths(directory, platform_name="nt")
+
+    monkeypatch.setattr(tempfile, "tempdir", str(short_temp))
+    monkeypatch.setattr(ta, "_provider_process_paths", forced_windows_paths)
+
+    analysis_anchor = tmp_path / "source-analysis"
+    source_anchor = tmp_path / "deep-evidence"
+    try:
+        namespace = "c" * 64
+        deep_runtime_root = analysis_anchor / "goal-sources" / namespace
+        deep_source_root = (
+            source_anchor
+            / ("s" * 70)
+            / ("r" * 70)
+            / ("e" * 70)
+            / "artifacts"
+        )
+        windows_extended_path(deep_source_root).mkdir(parents=True)
+        evidence_line = "Native long-path evidence verified without truncating hashes."
+        evidence = f"header line\n{evidence_line}\n".encode("utf-8")
+        evidence_sha256 = hashlib.sha256(evidence).hexdigest()
+        windows_extended_path(deep_source_root / "facts.txt").write_bytes(evidence)
+        assert len(str(deep_source_root / "facts.txt")) > 260
+
+        input_path = deep_source_root / "input.json"
+        windows_extended_path(input_path).write_text(
+            json.dumps(
+                {
+                    "schema_version": "trajectory_assessment_input_v1",
+                    "scope": {
+                        "goal_id": "owner-goal",
+                        "case_id": "deep-e2e",
+                        "run_id": "run-e2e",
+                        "revision": "rev-e2e",
+                        "window": "one episode",
+                    },
+                    "objective": "Verify end-to-end default-Windows long-path execution",
+                    "selection": {
+                        "rule": "fixed synthetic episode",
+                        "population_episodes": 1,
+                        "exhaustive": True,
+                    },
+                    "sources": [
+                        {
+                            "id": "facts",
+                            "artifact": "facts.txt",
+                            "artifact_sha256": evidence_sha256,
+                            "first_line": 2,
+                            "text": evidence_line,
+                        }
+                    ],
+                    "episodes": [
+                        {
+                            "id": "ep-1",
+                            "question": "Was native utility tested?",
+                            "source_ids": ["facts"],
+                            "eligible_metrics": ["benefit_test"],
+                        }
+                    ],
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+
+        # Register using plain long paths (production API owns extended-path IO).
+        registered = register_pack(
+            runtime_root=deep_runtime_root,
+            owner_goal_id="owner-goal",
+            input_path=input_path,
+            source_root=deep_source_root,
+            title="Deep source-scoped end-to-end pack",
+        )
+        assert registered["ok"] is True
+        assert len(registered["pack_id"]) == 64
+        assert len(registered["analysis_key"]) == 64
+
+        owner_dir = store._owner(deep_runtime_root, "owner-goal")
+        pack_manifest_path = owner_dir / "packs" / f"{registered['pack_id']}.json"
+        assert len(str(pack_manifest_path)) > 260
+        persisted_manifest = json.loads(
+            windows_extended_path(pack_manifest_path).read_text(encoding="utf-8")
+        )
+        expected_plain_source_root = ta._windows_plain_path(
+            windows_extended_path(deep_source_root).resolve(strict=True)
+        )
+        assert persisted_manifest["source_root"] == expected_plain_source_root
+        assert not persisted_manifest["source_root"].startswith("\\\\?\\")
+        assert persisted_manifest["analysis_key"] == registered["analysis_key"]
+        assert (
+            persisted_manifest["input"]["sources"][0]["artifact_sha256"]
+            == evidence_sha256
+        )
+
+        cwd_log = short_temp / "child-cwd.txt"
+        output_payload = json.dumps(
+            {
+                "assessments": [
+                    dict(
+                        episode_id="ep-1",
+                        metric="benefit_test",
+                        verdict="yes",
+                        reason="Verified cited native long-path evidence.",
+                        citations=[dict(source_id="facts", first_line=2, last_line=2)],
+                    )
+                ],
+                "limitations": ["Synthetic process; not model quality evidence"],
+                "synthesis": {
+                    "summary": {
+                        "text": "End-to-end long-path execution succeeded.",
+                        "episode_ids": ["ep-1"],
+                        "citations": [dict(source_id="facts", first_line=2, last_line=2)],
+                    },
+                    "findings": [],
+                    "next_experiments": [],
+                },
+            },
+            ensure_ascii=False,
+        )
+        script_body = f"""import json, os, sys
+from pathlib import Path
+cwd = os.getcwd()
+assert len(cwd) <= 240, f"cwd too long: {{len(cwd)}}"
+Path({str(cwd_log)!r}).write_text(cwd, encoding="utf-8")
+schema_arg = Path(sys.argv[sys.argv.index("--output-schema") + 1])
+assert schema_arg.is_file() and len(str(schema_arg)) <= 250
+out_arg = Path(sys.argv[sys.argv.index("-o") + 1])
+assert len(str(out_arg)) <= 250
+out_arg.write_bytes({output_payload.encode("utf-8")!r})
+sys.stdout.buffer.write((json.dumps({{"type": "turn.completed", "usage": {{"input_tokens": 9, "output_tokens": 4}}}}) + "\\n").encode("utf-8"))
+"""
+        codex_bin = _write_synthetic_codex(short_temp, "codex-e2e", script_body)
+
+        operation = dict(
+            runtime_root=deep_runtime_root,
+            owner_goal_id="owner-goal",
+            pack_id=registered["pack_id"],
+            analysis_key=registered["analysis_key"],
+        )
+        job = execute_pack(**operation, codex=codex_bin)
+        assert job["status"] == "succeeded"
+        assert job["analysis_key"] == registered["analysis_key"]
+
+        child_cwd = Path(cwd_log.read_text(encoding="utf-8"))
+        assert len(str(child_cwd)) <= 240
+        assert not str(child_cwd).startswith("\\\\?\\")
+        assert not child_cwd.exists(), "staged provider cwd must be removed after exit"
+
+        deep_job_dir = owner_dir / "jobs" / registered["analysis_key"]
+        assert len(str(deep_job_dir)) > 260
+        persisted_receipt = json.loads(
+            windows_extended_path(deep_job_dir / "receipt.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        assert persisted_receipt["status"] == "succeeded"
+        assert persisted_receipt["analysis_key"] == registered["analysis_key"]
+        assert len(persisted_receipt["input_sha256"]) == 64
+        assert len(persisted_receipt["assessment_sha256"]) == 64
+
+        detail = inspect_pack(
+            runtime_root=deep_runtime_root,
+            owner_goal_id="owner-goal",
+            pack_id=registered["pack_id"],
+        )
+        assert detail["ok"] is True
+        assert detail["pack_id"] == registered["pack_id"]
+        assert detail["analysis_key"] == registered["analysis_key"]
+        assert detail["result"]["metrics"][1]["yes"] == 1
+
+        citation = read_citation(
+            **operation, source_id="facts", first_line=2, last_line=2
+        )
+        assert citation["text"] == evidence_line
+    finally:
+        shutil.rmtree(windows_extended_path(analysis_anchor), ignore_errors=True)
+        shutil.rmtree(windows_extended_path(source_anchor), ignore_errors=True)
+        shutil.rmtree(windows_extended_path(short_temp), ignore_errors=True)
