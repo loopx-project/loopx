@@ -984,6 +984,8 @@ def _verified_context_pages(state: dict[str, Any], pages: list[dict[str, Any]], 
         # These observations originate only below, after byte/source checks.
         page = {key: value for key, value in page.items() if key not in ("read_sections", "source_sha256")}
         source = state.get("source_recovery")
+        if isinstance(source, dict) and source.get("selection_preview") is True and page.get("ok") is True:
+            continue  # Candidate pages do not establish observed work context.
         if (any(key in page for key in ("selection_sha256", "selected_pointers", "list_fields", "reference_file"))
                 or isinstance(source, dict) and page.get("sha256") == source.get("sha256")
                 and page.get("sha256") != (state.get("recovery") or {}).get("sha256")):
@@ -1025,6 +1027,32 @@ def _discard_recovery(root: Path) -> None:
         raise ValueError("context recovery journal is not an owned file")
     # unlink never follows a rejected symlink or deletes its target.
     path.unlink()
+
+
+def _prepare_native_read_scope(state: dict[str, Any], scope: dict[str, Any], surface: str,
+                               payload: dict[str, Any]) -> bool:
+    """Suspend observation for candidate selection, preserving only a matching work scope."""
+    selected = payload.get("selected_todo")
+    read_scope = {**scope, "surface": surface,
+        "todo_id": selected.get("todo_id") if isinstance(selected, dict) else None}
+    receipt = payload.get("heartbeat_receipt")
+    selection_preview = (
+        isinstance(receipt, dict) and receipt.get("selection_required") is True
+        and receipt.get("settlement_identity") is None
+    )
+    previous_scope = state.get("read_scope")
+    retained_scope = (
+        selection_preview and isinstance(previous_scope, dict)
+        and isinstance(previous_scope.get("todo_id"), str)
+        and {**previous_scope, "todo_id": read_scope["todo_id"]} == read_scope
+    )
+    # A recommendation is not a Todo switch. Suspend observation
+    # while showing candidates, then compare the actual bound scope.
+    if not retained_scope and previous_scope != read_scope:
+        for key in ("consumed_pointers", "confirmed_read_sections", "section_reads", "selected_resume"):
+            state.pop(key, None)
+        state["read_scope"] = read_scope
+    return selection_preview
 
 
 def _native_context_request(state: dict[str, Any], scope: dict[str, Any], capture_id: str) -> dict[str, Any]:
@@ -1361,13 +1389,7 @@ def prepare_codex_context(payload: dict[str, Any], *, directory: str | None, cap
                 scope = dict(goal_id=goal_id, agent_id=agent_id, session_id=session, context_epoch=epoch)
                 if continuity_generation is not None:
                     scope["continuity_generation"] = continuity_generation
-                selected = payload.get("selected_todo")
-                read_scope = {**scope, "surface": surface,
-                    "todo_id": selected.get("todo_id") if isinstance(selected, dict) else None}
-                if state.get("read_scope") != read_scope:
-                    for key in ("consumed_pointers", "confirmed_read_sections", "section_reads", "selected_resume"):
-                        state.pop(key, None)
-                state["read_scope"] = read_scope
+                selection_preview = _prepare_native_read_scope(state, scope, surface, payload)
                 request = _native_context_request(state, scope, capture_id)
                 if check_saved_source:
                     # Snapshot a file baseline, then retire implicit recovery
@@ -1377,7 +1399,9 @@ def prepare_codex_context(payload: dict[str, Any], *, directory: str | None, cap
                 recovery = capture_context_projection(
                     payload, directory=capture_directory, read_guidance=CONTEXT_CAPTURE_PAGE_GUIDANCE,
                     max_page_output_bytes=max_page_output_bytes)
-                source_recovery = {key: recovery[key] for key in ("path", "sha256")}
+                source_recovery: dict[str, Any] = {key: recovery[key] for key in ("path", "sha256")}
+                if selection_preview:
+                    source_recovery["selection_preview"] = True
                 state.pop("section_reads", None)  # partial reads of an older source are not current coverage
                 page_bytes, output_bytes = native_context_page_budget(max_page_output_bytes)
 
@@ -1414,8 +1438,9 @@ def prepare_codex_context(payload: dict[str, Any], *, directory: str | None, cap
                             **({"initial_read_output_bytes": first_read_output_bytes}
                                 if include_initial_read_plan and progressive else {}),
                             "command_template": recovery["command"] + " --select '<pointer>'",
-                        } if presentation else None, consumed_pointers=state.get("consumed_pointers"),
-                        observe_first_read=progressive and not file_backed_only,
+                        } if presentation else None,
+                        consumed_pointers=None if selection_preview else state.get("consumed_pointers"),
+                        observe_first_read=progressive and not file_backed_only and not selection_preview,
                         include_vision_detail=include_vision_detail,
                         include_goal_acceptance_detail=include_goal_acceptance_detail,
                         include_agent_todos_detail=include_agent_todos_detail)

@@ -343,6 +343,49 @@ def test_selected_read_can_defer_digests_without_losing_coverage(tmp_path, monke
     assert "candidate" not in state and "retained" not in state
 
 
+@pytest.mark.parametrize("transition", ["same_todo", "other_todo", "compaction", "interrupt", "new_generation"])
+def test_unbound_candidates_do_not_change_observed_work_scope(tmp_path, monkeypatch, transition):
+    from argparse import Namespace
+    from loopx.cli_commands.quota_capture import read_context_capture
+
+    event = setup(tmp_path, monkeypatch)
+    payload = {"ok": True, "requirements": "Previously verified acceptance.",
+               "selected_todo": {"todo_id": "todo_bound"}}
+
+    def observe_selection(recovery):
+        page = read_context_capture(Namespace(format="json", capture_file=recovery["path"],
+            capture_sha256=recovery["sha256"], offset=0, page_bytes=3072, select=["/requirements"]))
+        assert page["ok"] and page["eof"]
+        deliver(tmp_path, event, [page])
+
+    _, bound = project(tmp_path, payload=payload, generation="first")
+    observe_selection(bound["recovery"])
+    expected = context._state(tmp_path)["consumed_pointers"]
+    assert list(expected) == ["/requirements"]
+
+    _, preview = project(tmp_path, "preview", generation="first", payload={
+        **payload, "requirements": "Different candidate acceptance.",
+        "selected_todo": {"todo_id": "todo_alternative"},
+        "heartbeat_receipt": {"selection_required": True},
+    })
+    observe_selection(preview["recovery"])
+    deliver(tmp_path, event, read_pages(tmp_path, preview))
+    state = context._state(tmp_path)
+    assert state["read_scope"]["todo_id"] == "todo_bound"
+    assert state["consumed_pointers"] == expected
+    assert "candidate" not in state
+
+    if transition in {"compaction", "interrupt"}:
+        hook = "PreCompact" if transition == "compaction" else "Interrupt"
+        context.codex_context_hook(str(tmp_path), {**event, "hook_event_name": hook})
+    if transition == "other_todo":
+        payload["selected_todo"] = {"todo_id": "todo_alternative"}
+    generation = "second" if transition == "new_generation" else "first"
+    project(tmp_path, "bound-again", payload=payload, generation=generation)
+    observed = context._state(tmp_path).get("consumed_pointers")
+    assert observed == (expected if transition == "same_todo" else None)
+
+
 def test_complete_reader_delivery_allows_delta_without_diagnostics_or_ack(tmp_path, monkeypatch):
     event = setup(tmp_path, monkeypatch)
     payload = {"ok": True, "plan_summary": {"requirements": "Preserve every obligation. " * 1000}}
