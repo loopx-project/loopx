@@ -179,7 +179,18 @@ def execute_managed_start(
         registry or {"common_runtime_root": str(project / ".loopx/runtime")},
         runtime_root_arg, registry_path=registry_path,
     ).resolve()
-    display_name = args.display_name or derive_goal_display_name(objective)
+    registered_goal = find_registry_goal(registry, goal_id)
+    registered_title = registered_goal.get("display_name") if registered_goal else None
+    # First-execution identity binds the title that was REGISTERED at creation:
+    # recomputing the digest from a newly derived title would lock an existing
+    # Goal out of its own recovery whenever the default derivation changes
+    # (refs #10702 review). An explicit --display-name keeps its request-binding
+    # role, and a fresh creation derives the concise default.
+    display_name = args.display_name or (
+        registered_title
+        if isinstance(registered_title, str) and registered_title
+        else derive_goal_display_name(objective)
+    )
     launch_identity: dict[str, object] = (
         {"adapter": host_argv} if host_argv is not None
         else {"host": turn_args.host, "binary": turn_args.codex_bin, "sandbox": turn_args.codex_sandbox}
