@@ -1,5 +1,6 @@
 import type { TrajectorySolverUsage } from '../../../../../../loopx/control_plane/capabilities/trajectory_assessment_types';
 import { ActionError } from './actions';
+import { getLoopxHostId, loopxApiPath } from './host-url';
 
 export interface Capture {
   pack_id: string; analysis_key: string; title: string; scope: { goal_id: string };
@@ -22,23 +23,25 @@ export function orderTurns(rows: Turn[], sort: 'input' | 'elapsed' | 'time') {
   const value = (row: Turn) => sort === 'input' ? row.usage?.input_tokens ?? -1 : sort === 'elapsed' ? row.seconds ?? -1 : -row.ordinal;
   return [...rows].sort((a, b) => value(b) - value(a) || a.ordinal - b.ordinal);
 }
-async function read(token: string | undefined, goal: string, params: Record<string, string>, signal: AbortSignal, turn = false) {
+async function read(token: string | undefined, goal: string, params: Record<string, string>, signal: AbortSignal, hostId: string | null, turn = false) {
+  if (getLoopxHostId() !== hostId) throw new Error('Selected machine changed. Reopen the detail.');
   const query = new URLSearchParams({ goal_id: goal, ...params });
-  const response = await fetch(`/api/loopx/api/chat/research-analysis${turn ? '/usage-turn' : ''}?${query}`, {
+  const response = await fetch(loopxApiPath(`/api/loopx/api/chat/research-analysis${turn ? '/usage-turn' : ''}?${query}`, hostId), {
     signal, headers: token ? { Authorization: `Bearer ${token}` } : undefined,
   });
   const body = await response.json();
+  if (signal.aborted || getLoopxHostId() !== hostId) throw new Error('Selected machine changed. Reopen the detail.');
   if (!response.ok || body.ok === false) throw new ActionError(response.status, body.error_code ?? 'research_unavailable', body.error ?? 'Research unavailable');
   return body;
 }
-export async function readCaptures(token: string | undefined, goal: string, pack: string | null, signal: AbortSignal): Promise<Captures> {
-  const body = await read(token, goal, pack ? { pack_id: pack } : {}, signal);
+export async function readCaptures(token: string | undefined, goal: string, pack: string | null, signal: AbortSignal, hostId: string | null = getLoopxHostId()): Promise<Captures> {
+  const body = await read(token, goal, pack ? { pack_id: pack } : {}, signal, hostId);
   if (!Array.isArray(body.catalog?.packs) || body.catalog.packs.some((p: Capture) => p.scope?.goal_id !== goal) ||
       (body.pack && (body.pack.scope?.goal_id !== goal || (pack && body.pack.pack_id !== pack)))) throw new Error('Capture scope mismatch');
   return body;
 }
-export async function readTurn(token: string | undefined, goal: string, pack: Capture, turn: string, signal: AbortSignal): Promise<string> {
-  const body = await read(token, goal, { pack_id: pack.pack_id, analysis_key: pack.analysis_key, turn_id: turn }, signal, true);
+export async function readTurn(token: string | undefined, goal: string, pack: Capture, turn: string, signal: AbortSignal, hostId: string | null = getLoopxHostId()): Promise<string> {
+  const body = await read(token, goal, { pack_id: pack.pack_id, analysis_key: pack.analysis_key, turn_id: turn }, signal, hostId, true);
   const value = JSON.parse(body.text);
   if (body.evidence_kind !== 'usage_counters' || body.applicability !== 'current' || value.turn_id !== turn ||
       value.artifact_sha256 !== pack.solver_usage?.artifact_sha256 || !Array.isArray(value.events)) throw new Error('Counter evidence mismatch');

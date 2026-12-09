@@ -1,15 +1,17 @@
 import assert from 'node:assert/strict';
+import {createServer} from 'node:http';
 import {execFileSync} from 'node:child_process';
 import {mkdtemp, mkdir, rm, readFile, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {startHistoryOwner} from '../../../examples/personal-workspace-browser/research-history.mjs';
-import {startDaemon, openUi, launchBrowser} from '../packages/e2e/harness.mjs';
+import {startDaemon, openUi, launchBrowser, linkDaemon} from '../packages/e2e/harness.mjs';
 const root = fileURLToPath(new URL('../../../', import.meta.url));
 const directory = await mkdtemp(resolve(tmpdir(), 'workbench-turn-costs-'));
 const shots = process.env.LOOPX_RESEARCH_SHOTS;
-let owner, hub, browser;
+const remote = process.env.LOOPX_RESEARCH_REMOTE === '1';
+let owner, hub, browser, node, stub, machine; const localReads=[];
 try {
  const fixture = resolve(directory, 'capture.json');
  execFileSync(resolve(root,'.venv/bin/python'), ['apps/workbench/scripts/research-turn-costs-fixture.py',fixture], {cwd:root});
@@ -17,6 +19,13 @@ try {
  execFileSync(resolve(root,'.venv/bin/python'), ['apps/workbench/scripts/research-turn-costs-fixture.py',otherFixture,'other-goal'], {cwd:root});
  owner = await startHistoryOwner([fixture,otherFixture]);
  hub = await startDaemon({LOOPX_WORKBENCH_LOOPX_CORE_URL:owner.base});
+ if(remote){
+  node=hub;
+  stub=createServer((req,res)=>{if(req.url.includes('research-analysis'))localReads.push(req.url);res.writeHead(503,{'Content-Type':'application/json'});res.end(JSON.stringify({ok:false,error:'Synthetic hub has no Core'}));});
+  await new Promise(resolve=>stub.listen(0,'127.0.0.1',resolve));
+  hub=await startDaemon({LOOPX_WORKBENCH_LOOPX_CORE_URL:`http://127.0.0.1:${stub.address().port}`});
+  machine=await linkDaemon(hub,node,'fixture-node');
+ }
  browser = await launchBrowser();
  for (const width of [1280,390]) for (const theme of ['light','dark']) {
   const context = await browser.newContext({viewport:{width,height:900},colorScheme:theme});
@@ -25,6 +34,8 @@ try {
   page.on('request',r=>{if(r.method()==='POST')writes.push(r.url());});
   await page.addInitScript(theme=>localStorage.setItem('calli.appearance',JSON.stringify({mode:theme,palette:'codex'})),theme);
   await openUi(page,hub);
+  const choose=async name=>{const tab=page.getByRole('tab',{includeHidden:true}).filter({hasText:name});await tab.waitFor({state:'attached'});if(!await tab.isVisible())await page.locator('.menu-btn').click();await tab.click();};
+  if(remote)await choose('fixture-node');
   await page.goto(`${hub.base}/#/steward?goal=synthetic-cost-study&section=research`);
   await page.locator('.goal-research').waitFor();
   const research=page.locator('.goal-research');
@@ -96,10 +107,29 @@ try {
   await page.goto(`${hub.base}/#/steward?goal=other-goal&section=research`);await page.locator('.goal-research').getByRole('button',{name:'逐 Turn 用量',exact:true}).click();
   await costs.getByRole('button',{name:'Other second capture',exact:true}).waitFor();releaseCapture();await page.waitForTimeout(100);
   assert.equal(await costs.getByRole('button',{name:'Second capture',exact:true}).count(),0);
+  if(remote){
+   let releaseMachine;const machineHeld=new Promise(r=>releaseMachine=r);let machineReady;const machineArrived=new Promise(r=>machineReady=r);
+   await page.route('**/research-analysis?*',async route=>{const response=await route.fetch();machineReady();await machineHeld;await route.fulfill({response});},{times:1});
+   await costs.getByRole('button',{name:'重新读取',exact:true}).click();await machineArrived;
+   await dialog.getByRole('button',{name:'关闭',exact:true}).click();
+   await page.goto(`${hub.base}/#/machines`);
+   await choose('本机');releaseMachine();await page.waitForTimeout(100);assert.equal(await page.locator('.research-turn-costs').count(),0);
+   await choose('fixture-node');
+   await page.goto(`${hub.base}/#/steward?goal=synthetic-cost-study&section=research`);
+   await page.locator('.goal-research').waitFor();
+   assert.equal(await page.locator('.research-turn-costs').count(),0,'switching does not reopen old evidence');
+   assert(usageReads.every(url=>new URL(url).pathname.startsWith(`/api/hosts/${machine.id}/proxy/loopx/`)),'capture and evidence stay on selected machine');
+   if(width===390 && theme==='dark'){
+    await page.locator('.goal-research').getByRole('button',{name:'逐 Turn 用量',exact:true}).click();await rows.first().waitFor();
+    await node.stop();node=undefined;
+    await page.waitForFunction(()=>!document.querySelector('.research-turn-costs'),{},{timeout:20000});
+   }
+  }
   assert.deepEqual(writes,[]);
   assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1));
   await context.close();
  }
+ assert.deepEqual(localReads,[]);
  const state=await(await fetch(`${owner.base}/fixture/readback`)).json();assert.equal(state.mutation_attempts,0);assert.equal(state.source_unchanged,true);
  console.log(process.env.LOOPX_EXPECT_REVIEWED ? 'PASS: reviewed inline layout displaces populated Explore at both widths/themes' : 'PASS: registered Core capture, input/elapsed ranking, zero/unknown, partial evidence, capture/Goal isolation, no writes; desktop/narrow light/dark');
-} finally {await browser?.close();await hub?.stop();await owner?.close();await rm(directory,{recursive:true,force:true});}
+} finally {await browser?.close();await hub?.stop();await node?.stop();if(stub)await new Promise(resolve=>stub.close(resolve));await owner?.close();await rm(directory,{recursive:true,force:true});}

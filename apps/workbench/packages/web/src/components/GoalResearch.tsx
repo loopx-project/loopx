@@ -820,6 +820,6 @@ function ExploreResearch({
   );
 }
 
-export function GoalResearch(props: Parameters<typeof ExploreResearch>[0]) {
-  return <ExploreResearch {...props} secondaryAction={<ResearchTurnCosts key={`${props.goalId}:${props.token ?? ""}`} token={props.token} goalId={props.goalId} />} />;
+export function GoalResearch(props: Parameters<typeof ExploreResearch>[0] & { machineAvailable?: boolean }) {
+  return <ExploreResearch {...props} secondaryAction={props.machineAvailable === false ? null : <ResearchTurnCosts key={`${props.goalId}:${props.token ?? ""}`} token={props.token} goalId={props.goalId} />} />;
 }

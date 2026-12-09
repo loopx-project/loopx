@@ -20,6 +20,8 @@
 
 ## 重新读取与状态保留
 
+捕获和计数证据跟随侧栏所选机器，与相邻 Explore 使用同一既有认证代理。切换机器后旧详情关闭；目标不可用时没有本机回退。重新进入研究区并显式打开详情才读取新目标。
+
 切换 Goal 或捕获会丢弃仍在返回的旧响应，关闭详情也会取消未完成读取。Core 判断源已改变、登记不可读或证据失效时，显示错误而不展示旧详情；用「重新读取」重取同一捕获。若该捕获仍不可读，需要先在已有研究流程修复登记或源文件，不能通过这个界面跳过检查。这里没有写入、重新登记、模型调用或自动重试。
 
 旧版把展开的用量列表插在 Explore 前面，会把比较内容下推；当前入口是工具栏按钮与独立详情。未打开详情时，捕获数据不参与研究主区布局。新版本中的「尚未捕获用量」只表示所选捕获没有这些计数，不是确认用量为零。
@@ -34,8 +36,9 @@
 npm ci
 npm run build
 node scripts/research-turn-costs-smoke.mjs
+LOOPX_RESEARCH_REMOTE=1 node scripts/research-turn-costs-smoke.mjs
 ```
 
 浏览器沿真实 Goal 入口，使用 `research-turn-costs-fixture.py` 生成并通过现有 Core 机制登记两份捕获、两个 Goal。它检查 1280px/390px、亮色/深色、默认有内容的 Explore 主区、打开前零用量请求、关闭后滚动及触发焦点恢复、不同排序胜者、0/未知、部分观测、捕获和 Goal 切换前挂起响应、源变更后拒绝、无 POST、原记录不变。需要可用的 Playwright Chromium；脚本只消费构建产物，不隐式构建。设置 `LOOPX_RESEARCH_SHOTS` 可把当次截图写到忽略目录。
 
-单元与状态回归在 `packages/web/test/research-turn-costs*.test.ts`。真实 Core 读回合同沿用 `tests/presentation/test_research_analysis_api.py` 中的 usage-turn 测试。未覆盖远程 SSH 部署、生产身份或跨浏览器兼容；没有新增代理路由或权限合同。
+单元与状态回归在 `packages/web/test/research-turn-costs*.test.ts`。真实 Core 读回合同沿用 `tests/presentation/test_research_analysis_api.py` 中的 usage-turn 测试。远端模式只启动隔离的临时 hub 与 relay daemon，通过真实机器选择器读同一合成 Core，检查切换和离线状态。未覆盖远程 SSH 部署、生产身份或跨浏览器兼容；没有新增代理路由或权限合同。

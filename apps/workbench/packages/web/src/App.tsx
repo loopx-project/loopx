@@ -4683,7 +4683,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
             <article className="managed-goal-page">
               {loopxRead.failure ? <p role="alert">{failureLabel(loopxRead.failure)} <button className="ghost" onClick={loopxRead.reload}>{t('common.retry')}</button></p>
                 : !readerGoal ? <p role="status">{t(loopxStatus ? 'loopx.goal.stateUnavailable' : 'common.loading')}</p>
-                : <GoalDetails token={token} goalId={readerGoalId} goal={readerGoal} threads={threads}
+                : <GoalDetails machineAvailable={hostUp && (!hostId || hostsLoaded)} token={token} goalId={readerGoalId} goal={readerGoal} threads={threads}
                     section={goalRequest?.section ?? null}
                     directReader onChanged={goalsChanged}
                     onSectionChange={view === 'goals' ? (nextSection) => {
@@ -5289,6 +5289,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
           <GoalDetailPanel
             key={`${hostId ?? ''}:${activeGoalPanel.threadId ?? 'steward'}:${activeGoalPanel.goalId}`}
             token={token}
+            machineAvailable={hostUp && (!hostId || hostsLoaded)}
             goalId={activeGoalPanel.goalId}
             title={panelTitle}
             goal={panelGoal}

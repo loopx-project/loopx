@@ -1,3 +1,4 @@
+import { getLoopxHostId } from '../loopx/host-url';
 import { useEffect, useId, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { DialogSurface } from './Dialog';
@@ -23,6 +24,7 @@ export function ResearchTurnCosts({ token, goalId }: { token?: string; goalId: s
 
 /** Mounted only in an open detail; each capture/read supersedes all earlier responses. */
 export function ResearchTurnCostsContent({ token, goalId }: { token?: string; goalId: string }) {
+  const hostId = useRef(getLoopxHostId()).current;
   const [data, setData] = useState<Captures | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -39,7 +41,7 @@ export function ResearchTurnCostsContent({ token, goalId }: { token?: string; go
     const controller = new AbortController(); request.current = controller;
     setLoading(true); setError(null); setEvidence(null); setPage(0); setData(null);
     try {
-      const next = await readCaptures(token, goalId, pack, controller.signal);
+      const next = await readCaptures(token, goalId, pack, controller.signal, hostId);
       if (!controller.signal.aborted) { selectedPack.current = next.pack?.pack_id ?? pack; setData(next); }
     } catch (e) { if (!controller.signal.aborted) setError(e instanceof Error ? e.message : String(e)); }
     finally { if (!controller.signal.aborted) setLoading(false); }
@@ -49,7 +51,7 @@ export function ResearchTurnCostsContent({ token, goalId }: { token?: string; go
     evidenceRequest.current?.abort(); const controller = new AbortController(); evidenceRequest.current = controller;
     origin.current = button; setEvidence({ id });
     try {
-      const text = await readTurn(token, goalId, data.pack, id, controller.signal);
+      const text = await readTurn(token, goalId, data.pack, id, controller.signal, hostId);
       if (!controller.signal.aborted) setEvidence({ id, text });
     } catch (e) { if (!controller.signal.aborted) setEvidence({ id, error: e instanceof Error ? e.message : String(e) }); }
   }

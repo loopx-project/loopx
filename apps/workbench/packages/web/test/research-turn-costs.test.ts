@@ -24,3 +24,21 @@ test('counter evidence binds exact capture and Turn and only projects counter fa
  await assert.rejects(readTurn(undefined,'g',pack,'other',new AbortController().signal),/mismatch/);
  }finally{globalThis.fetch=saved;}
 });
+
+test('capture and bounded evidence use the pinned selected machine; superseded reads are discarded',async()=>{
+ const {setLoopxHostId}=await import('../src/loopx/host-url');
+ const saved=globalThis.fetch;const calls:string[]=[];const signal=new AbortController().signal;
+ const pack={pack_id:'p',analysis_key:'key',scope:{goal_id:'g'},solver_usage:{artifact_sha256:'digest'}} as Capture;
+ try{
+  setLoopxHostId('fixture-node');
+  globalThis.fetch=async url=>{calls.push(String(url));return new Response(JSON.stringify(String(url).includes('usage-turn')?{evidence_kind:'usage_counters',applicability:'current',text:JSON.stringify({turn_id:'t',artifact_sha256:'digest',events:[]})}:{catalog:{packs:[pack]},pack}));};
+  await readCaptures(undefined,'g',null,signal,'fixture-node');
+  await readTurn(undefined,'g',pack,'t',signal,'fixture-node');
+  assert(calls.every(url=>url.startsWith('/api/hosts/fixture-node/proxy/loopx/api/chat/research-analysis')));
+  setLoopxHostId(null);
+  await assert.rejects(readTurn(undefined,'g',pack,'t',signal,'fixture-node'),/machine changed/);assert.equal(calls.length,2);
+  setLoopxHostId('fixture-node');
+  globalThis.fetch=async()=>{setLoopxHostId(null);return new Response(JSON.stringify({catalog:{packs:[pack]},pack}));};
+  await assert.rejects(readCaptures(undefined,'g',null,signal,'fixture-node'),/machine changed/);
+ }finally{globalThis.fetch=saved;setLoopxHostId(null);}
+});
