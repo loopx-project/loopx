@@ -44,7 +44,9 @@ LOOPX_ITERATION_CONTEXT_POLICY_SCHEMA_VERSION = (
 LOOPX_CHILD_HOST_OPERATION_SCHEMA_VERSION = "loopx_child_host_operation_v0"
 _ABSENT_WORK_CONTRACT = object()
 
-SUPPORTED_HOSTS = {"codex-cli", "codex-app-server", "claude-code", "dsh", "oar", "generic-cli"}
+SUPPORTED_HOSTS = {
+    "codex-cli", "codex-app-server", "claude-code", "dsh", "oar", "ark-managed-agent", "generic-cli",
+}
 SUPPORTED_EXECUTION_MODES = {"interactive-visible", "isolated-headless"}
 SUPPORTED_ITERATION_CONTEXT_POLICIES = {"fresh", "resume"}
 

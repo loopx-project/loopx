@@ -664,6 +664,22 @@ def _handle_turn_command_scoped(
                         goal_admission=strict_goal_admission, session_scope=session_scope,
                         read_only=args.turn_command == "plan",
                     )
+                if (args.host == "ark-managed-agent" and native_session_binding_resolver is None
+                        and not resume_requested and not getattr(args, "resume_turn_key", None)
+                        and iter_ctx != "fresh" and getattr(args, "ark_ma_agent_id", None)
+                        and (decision.get("selected_todo") or session_scope == "agent")
+                        and decision.get("effective_action") != EffectiveAction.GOVERNED_CAPABILITY_INTENT.value):
+                    from ..control_plane.turn_driver.ark_ma_turn_host import ark_ma_turn_session_binding
+
+                    resolved_binding = ark_ma_turn_session_binding(
+                        runtime_root,
+                        env=getattr(args, "ark_ma_env", None),
+                        ark_agent_id=str(args.ark_ma_agent_id),
+                        work_contract=decision,
+                        goal_admission=strict_goal_admission,
+                        session_scope=session_scope,
+                        read_only=args.turn_command == "plan",
+                    )
                 if (
                     (
                         inspect_codex_binding

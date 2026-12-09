@@ -31,6 +31,7 @@ from ..quota.turn_envelope import turn_host_lineage
 from .codex_sessions import (
     _select_codex_cli_session_snapshot,
     _store_codex_cli_session,
+    codex_cli_session_binding,
 )
 from .host_candidate import (
     assert_turn_host_request_version,
@@ -44,6 +45,12 @@ from .host_failure import BuiltInHostError, bind_recovery_native_session
 ARK_MA_HOST_KIND = "ark-managed-agent"
 DEFAULT_ARK_MA_CLI_ENV = "LOOPX_ARK_MA_CLI"
 _SAFE_ENV_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$")
+_COMPACTION_EVENT_TYPES = frozenset({
+    "session.context_compaction",
+    "context_compaction",
+    "contextCompaction",
+    "session.compacted",
+})
 
 
 class ArkMaClientError(RuntimeError):
@@ -250,8 +257,7 @@ def reduce_ark_ma_turn_events(events: Sequence[Mapping[str, Any]]) -> ArkMaTurnE
         ev_type = str(event.get("type") or "").strip()
         if ev_type:
             seen_types.append(ev_type)
-            lowered = ev_type.lower()
-            if "compact" in lowered:
+            if ev_type in _COMPACTION_EVENT_TYPES:
                 compaction_observed = True
         thread = event.get("session_thread_id")
         if isinstance(thread, str) and thread.strip():
@@ -325,6 +331,29 @@ def ark_ma_turn_session_file(env: str | None, ark_agent_id: str) -> NativeSessio
     return NativeSessionFile(f".ark-ma-{digest}.json", profile_host=ARK_MA_HOST_KIND)
 
 
+def ark_ma_turn_session_binding(
+    runtime_root: Path,
+    *,
+    env: str | None,
+    ark_agent_id: str,
+    work_contract: Mapping[str, Any],
+    goal_admission: FirstPartyHostGoalAdmission | None = None,
+    session_scope: str = "todo",
+    read_only: bool = False,
+) -> dict[str, str] | None:
+    """Read Ark MA session binding through the existing identity and Goal lifetime owner."""
+    return codex_cli_session_binding(
+        runtime_root,
+        goal_admission=goal_admission,
+        host=ARK_MA_HOST_KIND,
+        session_scope=session_scope,
+        session_file=ark_ma_turn_session_file(env, ark_agent_id),
+        include_native_session_digest=True,
+        read_only=read_only,
+        work_contract=work_contract,
+    )
+
+
 def _extract_created_session_id(payload: Mapping[str, Any]) -> str:
     for container in (payload, payload.get("Result"), payload.get("result"), payload.get("data")):
         if isinstance(container, Mapping):
@@ -374,6 +403,7 @@ def run_ark_ma_turn_host(
     goal_admission: FirstPartyHostGoalAdmission | None = None,
     client: ArkMaClient | None = None,
     timeout_seconds: float | None = None,
+    on_event_summary: Callable[[ArkMaTurnEventSummary], None] | None = None,
 ) -> dict[str, Any]:
     """Execute one LoopX-governed Turn on an Ark Managed Agent session."""
     assert_turn_host_request_version(request)
@@ -537,6 +567,8 @@ def run_ark_ma_turn_host(
     summary = reduce_ark_ma_turn_events(events)
     if summary.compaction_observed:
         _rotate_session_epoch(runtime_root, session_id)
+    if on_event_summary is not None:
+        on_event_summary(summary)
 
     if summary.terminal_error_type is not None or summary.stop_reason in {"retries_exhausted", "error"}:
         detail = summary.terminal_error_message or summary.stop_reason or "Ark Managed Agent turn failed"
@@ -547,7 +579,7 @@ def run_ark_ma_turn_host(
         )
 
     parsed = parse_model_json(summary.assistant_text)
-    result = build_host_result(
+    return build_host_result(
         request,
         parsed,
         fallback_reason=(
@@ -557,13 +589,6 @@ def run_ark_ma_turn_host(
         ),
         host_name=f"Ark Managed Agent ({clean_env or 'default'})",
     )
-    result["host_usage"] = summary.usage_payload()
-    result["native_session_id"] = session_id
-    if summary.session_thread_id:
-        result["session_thread_id"] = summary.session_thread_id
-    if summary.upstream_turn_id:
-        result["upstream_turn_id"] = summary.upstream_turn_id
-    return result
 
 
 def build_ark_ma_turn_host_runner(

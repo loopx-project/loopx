@@ -7,6 +7,8 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import stat
+import sys
 from typing import Any
 
 import pytest
@@ -221,6 +223,7 @@ def test_ark_ma_turn_host_lifecycle_delta_compaction_and_fail_closed_guards(tmp_
     ])
 
     req1 = _build_captured_request(tmp_path, fixture, project, runtime, registry, tid="ma-t1", action="start_new")
+    observed_summaries = []
     res1 = run_ark_ma_turn_host(
         req1,
         ark_agent_id="agent-fixture-01",
@@ -228,11 +231,12 @@ def test_ark_ma_turn_host_lifecycle_delta_compaction_and_fail_closed_guards(tmp_
         environment_id="env-fixture-default",
         env="sandbox",
         client=client,
+        on_event_summary=observed_summaries.append,
     )
     assert res1["result_kind"] == "validated_progress"
-    assert res1["native_session_id"] == "sesn-fixture-01"
-    assert res1["session_thread_id"] == "sthr-1"
-    assert res1["host_usage"] == {
+    assert len(observed_summaries) == 1
+    assert observed_summaries[0].session_thread_id == "sthr-1"
+    assert observed_summaries[0].usage_payload() == {
         "input_tokens": 1200,
         "output_tokens": 180,
         "cache_read_input_tokens": 8000,
@@ -296,3 +300,154 @@ def test_ark_ma_turn_host_lifecycle_delta_compaction_and_fail_closed_guards(tmp_
             env="sandbox",
             client=err_client,
         )
+
+
+def test_public_cli_turn_plan_and_run_once_end_to_end_for_ark_managed_agent(tmp_path: Path, monkeypatch):
+    """Public `loopx turn plan` and `turn run-once --host ark-managed-agent --execute` create, resume, validate, and settle once."""
+    if os.name != "posix" or not hasattr(os, "getuid"):
+        pytest.skip("executable fake CLI and private captures require POSIX")
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    fixture = _fixture_module()
+    project, runtime, workspace, registry = fixture._write_fixture(tmp_path, turn_count=3)
+    state = project / ".codex/goals" / fixture.GOAL_ID / "ACTIVE_GOAL_STATE.md"
+    summary = parse_active_state_todos(state.read_text(encoding="utf-8"), state_path=state, item_limit=None)
+    initialize_canonical_authority(
+        runtime,
+        fixture.GOAL_ID,
+        build_todo_runtime_shadow_projection(
+            goal_id=fixture.GOAL_ID,
+            handoff_mode="soft_claim",
+            todos=summary["agent_todos"]["items"],
+        ),
+        state_path=state,
+        provider="sqlite",
+    )
+
+    # Control check: generic-cli plans ready_for_host, unknown host is rejected.
+    g_code, g_plan = fixture._run_cli([
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "turn", "plan", "--goal-id", fixture.GOAL_ID, "--agent-id", fixture.AGENT_ID,
+        "--turn-instance-id", "cli-ctrl-1", "--host", "generic-cli",
+    ])
+    assert g_code == 0 and g_plan["route"]["kind"] == "ready_for_host", g_plan
+
+    with pytest.raises(SystemExit) as bad_exit:
+        fixture._run_cli([
+            "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+            "turn", "plan", "--goal-id", fixture.GOAL_ID, "--agent-id", fixture.AGENT_ID,
+            "--turn-instance-id", "cli-bad-1", "--host", "unknown-host",
+        ])
+    assert bad_exit.value.code == 2
+
+    # Executable fake MA CLI recording calls to a JSONL log and returning real NDJSON events.
+    call_log = tmp_path / "fake-ma-calls.jsonl"
+    fake_cli = tmp_path / "fake-ma-cli"
+    fake_cli.write_text(
+        f"#!{sys.executable}\n"
+        "import json, pathlib, sys\n"
+        f"log = pathlib.Path({str(call_log)!r})\n"
+        "argv = sys.argv[1:]\n"
+        "with log.open('a', encoding='utf-8') as fh:\n"
+        "    fh.write(json.dumps(argv) + '\\n')\n"
+        "if 'create' in argv:\n"
+        "    print(json.dumps({'Result': {'Id': 'sesn-cli-e2e-01'}}))\n"
+        "    raise SystemExit(0)\n"
+        "if 'send' in argv:\n"
+        "    candidate = {\n"
+        "        'result_kind': 'validated_progress',\n"
+        "        'classification': 'cli_e2e_progress',\n"
+        "        'summary': 'Completed one bounded turn via fake MA CLI.',\n"
+        "        'recommended_action': 'Continue next step.',\n"
+        "        'next_action': 'Verify follow-up.',\n"
+        "        'delivery_batch_scale': 'implementation',\n"
+        "        'delivery_outcome': 'outcome_progress',\n"
+        "        'path_delta_mode': 'unchanged',\n"
+        "        'vision_unchanged_reason': 'Goal path unchanged.',\n"
+        "        'work_evidence': ['Executed fake MA CLI turn'],\n"
+        "        'validation_evidence': ['Core validation passed'],\n"
+        "    }\n"
+        "    events = [\n"
+        "        {'type': 'user.message', 'turn_id': 'turn-e2e', 'session_thread_id': 'sthr-e2e'},\n"
+        "        {'type': 'agent.message', 'turn_id': 'turn-e2e', 'session_thread_id': 'sthr-e2e', 'content': [{'type': 'text', 'text': json.dumps(candidate)}]},\n"
+        "        {'type': 'span.model_request_end', 'turn_id': 'turn-e2e', 'session_thread_id': 'sthr-e2e', 'provider': 'custom-provider', 'model_usage': {'input_tokens': 500, 'output_tokens': 80, 'cache_read_input_tokens': 300, 'cache_creation_input_tokens': 0}},\n"
+        "        {'type': 'session.thread_status_idle', 'turn_id': 'turn-e2e', 'session_thread_id': 'sthr-e2e', 'stop_reason': {'type': 'end_turn'}},\n"
+        "    ]\n"
+        "    for ev in events:\n"
+        "        print(json.dumps(ev))\n"
+        "    raise SystemExit(0)\n"
+        "raise SystemExit(2)\n",
+        encoding="utf-8",
+    )
+    fake_cli.chmod(fake_cli.stat().st_mode | stat.S_IXUSR)
+
+    # 1. Public `turn plan --host ark-managed-agent` returns ready_for_host.
+    p_code, ma_plan = fixture._run_cli([
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "turn", "plan", "--goal-id", fixture.GOAL_ID, "--agent-id", fixture.AGENT_ID,
+        "--turn-instance-id", "cli-ma-plan-1", "--host", "ark-managed-agent",
+        "--ark-ma-agent-id", "agent-fixture-01",
+    ])
+    assert p_code == 0 and ma_plan["route"]["kind"] == "ready_for_host", ma_plan
+
+    # 2. First `turn run-once --host ark-managed-agent --execute` creates session and settles once.
+    validator_json = json.dumps([sys.executable, "-c", "print('validated ok')"])
+    r1_code, r1 = fixture._run_cli([
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "turn", "run-once", "--project", str(project),
+        "--goal-id", fixture.GOAL_ID, "--agent-id", fixture.AGENT_ID,
+        "--turn-instance-id", "cli-ma-run-1", "--host", "ark-managed-agent",
+        "--iteration-context", "fresh",
+        "--ark-ma-agent-id", "agent-fixture-01",
+        "--ark-ma-environment-id", "env-fixture-default",
+        "--ark-ma-cli", str(fake_cli),
+        "--validation-command-json", validator_json,
+        "--execute",
+    ])
+    assert r1_code == 0 and r1["ok"] is True, r1
+    assert r1["status"] == "committed"
+    assert r1["effects"]["host_invoked"] is True
+    assert r1["effects"]["quota_spent"] is True
+    assert r1["quota_slot_spend_count"] == 1
+
+    # Replaying the exact settled Turn must not re-invoke the host or spend quota twice.
+    r1_replay_code, r1_replay = fixture._run_cli([
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "turn", "run-once", "--project", str(project),
+        "--goal-id", fixture.GOAL_ID, "--agent-id", fixture.AGENT_ID,
+        "--resume-turn-key", r1["resume_turn_key"], "--host", "ark-managed-agent",
+        "--iteration-context", "fresh",
+        "--ark-ma-agent-id", "agent-fixture-01",
+        "--ark-ma-environment-id", "env-fixture-default",
+        "--ark-ma-cli", str(fake_cli),
+        "--validation-command-json", validator_json,
+        "--execute",
+    ])
+    assert r1_replay_code == 0 and r1_replay["ok"] is True and r1_replay["replayed"] is True, r1_replay
+    assert r1_replay["quota_slot_spend_count"] == 1
+
+    # 3. Second `turn run-once --host ark-managed-agent --iteration-context resume --execute`
+    # reuses the persisted session without creating a new one and settles once.
+    r2_code, r2 = fixture._run_cli([
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "turn", "run-once", "--project", str(project),
+        "--goal-id", fixture.GOAL_ID, "--agent-id", fixture.AGENT_ID,
+        "--turn-instance-id", "cli-ma-run-2", "--host", "ark-managed-agent",
+        "--iteration-context", "resume",
+        "--ark-ma-agent-id", "agent-fixture-01",
+        "--ark-ma-environment-id", "env-fixture-default",
+        "--ark-ma-cli", str(fake_cli),
+        "--validation-command-json", validator_json,
+        "--execute",
+    ])
+    assert r2_code == 0 and r2["ok"] is True, r2
+    assert r2["status"] == "committed"
+    assert r2["effects"]["quota_spent"] is True
+    assert r2["quota_slot_spend_count"] == 1
+
+    calls = [json.loads(line) for line in call_log.read_text(encoding="utf-8").splitlines()]
+    create_calls = [c for c in calls if "create" in c]
+    send_calls = [c for c in calls if "send" in c]
+    assert len(create_calls) == 1
+    assert len(send_calls) == 2
+    assert "sesn-cli-e2e-01" in send_calls[0]
+    assert "sesn-cli-e2e-01" in send_calls[1]
