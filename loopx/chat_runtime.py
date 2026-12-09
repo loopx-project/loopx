@@ -1528,17 +1528,24 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
             if done_event is not None and not done_event.wait(timeout=5.0):
                 raise TimeoutError("Turn worker has not acknowledged stop")
         except Exception as exc:
+            prior_error_code = (self.store.load_turn(session_id, turn_id) or turn).get("error_code")
             err_code = (
                 "oar_abort_unconfirmed"
                 if (
-                    (isinstance(exc, CodexChatAgentError) and exc.error_code == "oar_abort_unconfirmed")
+                    prior_error_code == "oar_abort_unconfirmed"
+                    or (isinstance(exc, CodexChatAgentError) and exc.error_code == "oar_abort_unconfirmed")
                     or getattr(exc, "code", None) == "oar_abort_unconfirmed"
                 )
                 else "runtime_error"
             )
+            diagnostic = f"{type(exc).__name__}: {exc}".strip()
             message = "停止尚未确认；当前会话仍保留执行屏障，请重试停止。"
             self.store.update_turn(session_id, turn_id, expected_statuses={"interrupting"},
                                    error_code=err_code, error=message)
+            self.store.append_event(
+                session_id, turn_id, kind="agent.phase",
+                payload={"phase": "interrupting", "error_code": err_code, "label": message, "diagnostic": diagnostic},
+            )
             self.store.append_message(session_id, role="error", text=message, turn_id=turn_id)
             raise CodexChatAgentError(message, gate=None, error_code=err_code) from exc
         if event_buffer is not None:

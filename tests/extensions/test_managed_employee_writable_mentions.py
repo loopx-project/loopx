@@ -525,18 +525,21 @@ def test_chat_controller_recovers_unconfirmed_idle_abort_via_interrupt_turn_on_r
         controller.adapters[session_id] = adapter  # type: ignore[assignment]
 
         real_abort = client.abort
-        fault_once = True
+        abort_attempts = 0
 
-        def fault_first_abort(
+        def fault_two_aborts(
             session_key: str, *, expected_turn_id: str | None = None, timeout: float | None = None
         ) -> dict[str, object]:
-            nonlocal fault_once
-            if fault_once and session_key == oar_key:
-                fault_once = False
-                raise TimeoutError("simulated first abort control RPC timeout")
+            nonlocal abort_attempts
+            if session_key == oar_key:
+                abort_attempts += 1
+                if abort_attempts == 1:
+                    raise TimeoutError("simulated first abort control RPC timeout")
+                if abort_attempts == 2:
+                    raise TimeoutError("simulated manual stop retry RPC timeout")
             return real_abort(session_key, expected_turn_id=expected_turn_id, timeout=timeout)
 
-        monkeypatch.setattr(client, "abort", fault_first_abort)
+        monkeypatch.setattr(client, "abort", fault_two_aborts)
 
         turn1, _ = controller.submit_turn(
             session_id=session_id,
@@ -551,6 +554,32 @@ def test_chat_controller_recovers_unconfirmed_idle_abort_via_interrupt_turn_on_r
         assert held["error_code"] == "oar_abort_unconfirmed"
         upstream_turn_id = str(held.get("upstream_turn_id") or "")
         assert upstream_turn_id
+        assert (store.load_session(session_id) or {}).get("active_turn_id") == turn1_id
+        assert controller.adapters.get(session_id) is adapter
+        assert abort_attempts == 1
+        assert client.session_telemetry(oar_key, status_only=True)["status"]["kind"] == "running"
+
+        # Manual Stop retry whose abort RPC also times out must preserve oar_abort_unconfirmed
+        # and record the RPC failure diagnostic without degrading into runtime_error.
+        with pytest.raises(CodexChatAgentError) as retry_stop_exc:
+            controller.interrupt_turn(session_id=session_id, turn_id=turn1_id)
+        assert retry_stop_exc.value.error_code == "oar_abort_unconfirmed"
+        assert abort_attempts == 2
+        after_retry = store.load_turn(session_id, turn1_id) or {}
+        assert after_retry.get("status") == "interrupting"
+        assert after_retry.get("error_code") == "oar_abort_unconfirmed"
+        store.flush_events(session_id, turn1_id)
+        retry_events = [
+            json.loads(line)
+            for line in store._event_path(session_id, turn1_id).read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        assert any(
+            ev.get("kind") == "agent.phase"
+            and (ev.get("payload") or {}).get("error_code") == "oar_abort_unconfirmed"
+            and "simulated manual stop retry RPC timeout" in str((ev.get("payload") or {}).get("diagnostic") or "")
+            for ev in retry_events
+        )
         assert (store.load_session(session_id) or {}).get("active_turn_id") == turn1_id
         assert controller.adapters.get(session_id) is adapter
         assert client.session_telemetry(oar_key, status_only=True)["status"]["kind"] == "running"
@@ -600,6 +629,7 @@ def test_chat_controller_recovers_unconfirmed_idle_abort_via_interrupt_turn_on_r
 
         stopped = controller.interrupt_turn(session_id=session_id, turn_id=turn1_id)
         assert stopped["status"] == "interrupted"
+        assert abort_attempts == 3
         assert client.session_telemetry(oar_key, status_only=True)["status"]["kind"] == "idle"
         assert (store.load_session(session_id) or {}).get("active_turn_id") is None
         assert adapter.healthcheck() is True

@@ -115,7 +115,17 @@ class OarChatTurn:
                 reply = _call_abort_with_fence(client, key, expected_turn_id=self.id, timeout=5.0)
             except OarHostError as exc:
                 if exc.code != "oar_turn_mismatch" and exc.code not in OAR_TERMINAL_SESSION_REJECTIONS:
-                    raise
+                    raise OarHostError(
+                        "oar_abort_unconfirmed",
+                        f"OAR did not confirm cancellation of turn '{self.id}' ({exc.code}: {exc})",
+                        failure_kind="transport_lost",
+                    ) from exc
+            except (TimeoutError, OSError) as exc:
+                raise OarHostError(
+                    "oar_abort_unconfirmed",
+                    f"OAR did not confirm cancellation of turn '{self.id}' ({type(exc).__name__}: {exc})",
+                    failure_kind="transport_lost",
+                ) from exc
             else:
                 outcome = reply.get("outcome") if isinstance(reply, dict) else None
                 accepted = isinstance(outcome, dict) and outcome.get("kind") == "accepted"
