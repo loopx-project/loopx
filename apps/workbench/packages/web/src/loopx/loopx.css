@@ -1086,13 +1086,18 @@
 .goal-task-gate p { margin: 0; }
 .goal-task-gate-next { color: var(--muted); font-size: 12px; }
 
-.original-selection { display: flex; align-items: center; gap: 8px; }
-.original-selection small { color: var(--muted); overflow-wrap: anywhere; }
-.original-messages { list-style: none; padding: 0; margin: 0; }
-.original-messages > li { border-block-end: 1px solid var(--border); padding-block: 8px; }
-.original-message-meta { display: flex; flex-wrap: wrap; align-items: baseline; gap: .65rem; color: var(--muted); font-size: 12px; }
-.original-message-meta strong { font-size: 12px; color: var(--muted); }
-.original-prompt { margin: 4px 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.original-selection {
+  display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 12px;
+  color: var(--muted); font-size: 13px; font-variant-numeric: tabular-nums;
+}
+.original-selection summary { cursor: pointer; }
+.original-selection small { overflow-wrap: anywhere; }
+.original-messages { list-style: none; padding: 0; margin: 16px 0; display: grid; gap: 16px; }
+.original-messages .message-time { margin: 4px 0 0; }
+.original-messages .goal-failure { margin: 0; }
+.turn-result-source { color: var(--muted); font-size: 13px; }
+.turn-result-source summary { cursor: pointer; }
+.turn-result-source pre { white-space: pre-wrap; overflow-wrap: anywhere; color: var(--text); }
 
 .original-composer { display: flex; flex-wrap: wrap; align-items: end; gap: .5rem; margin-top: .75rem; }
 .original-composer textarea, .original-task select {

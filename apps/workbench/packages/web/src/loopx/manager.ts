@@ -12,7 +12,7 @@ import { loopxApiPath } from './host-url';
 export interface ManagerMessage {
   origin?: 'native_loopx';
   id: string;
-  role: 'user' | 'agent';
+  role: 'user' | 'agent' | 'error';
   text: string;
   createdAt: string | null;
   turnId: string | null;
@@ -310,7 +310,7 @@ export function parseManagerHistory(raw: unknown): ManagerMessage[] {
   for (const item of raw) {
     if (typeof item !== 'object' || item === null) continue;
     const record = item as Record<string, unknown>;
-    const role = record.role === 'user' || record.role === 'agent' ? record.role : null;
+    const role = record.role === 'user' || record.role === 'agent' || record.role === 'error' ? record.role : null;
     const text = typeof record.text === 'string' ? record.text : '';
     if (!role || !text.trim()) continue;
     out.push({

@@ -358,6 +358,7 @@ test('directReader auto-focuses external runs only for unbound Goals with real s
     channel_id: 'agent.remote-runner',
     session_mode: 'managed_runtime',
     status: 'active',
+    created_at: '2026-12-08T09:00:00Z',
     updated_at: '2026-12-08T10:00:00Z',
     transcript_revision: 'rev-1',
   };
@@ -382,7 +383,7 @@ test('directReader auto-focuses external runs only for unbound Goals with real s
         ok: true,
         schema_version: 'loopx_chat_store_v1',
         session: sessionRow,
-        messages: [{ role: 'agent', text: 'Remote cron run ok', message_id: 'm1', turn_id: null }],
+        messages: [{ role: 'agent', text: 'Remote cron run ok', created_at: '2026-12-08T09:55:00Z', message_id: 'm1', turn_id: null }],
       });
     }
     return Response.json({ ok: true });
@@ -404,6 +405,10 @@ test('directReader auto-focuses external runs only for unbound Goals with real s
     });
     assert.equal(renderer!.root.findByProps({ className: 'managed-goal-more-label' }).children.join(''), t('loopx.original.title'));
     assert.match(JSON.stringify(renderer!.toJSON()), /Remote cron run ok/);
+
+    const selection = renderer!.root.findByProps({ className: 'original-selection' });
+    assert.deepEqual(selection.findAllByType('time').map(node => node.props.dateTime),
+      ['2026-12-08T09:00:00Z', '2026-12-08T09:55:00Z']);
 
     // Explicit section='overview' stays on Overview while exposing External runs in More menu.
     await act(async () => {

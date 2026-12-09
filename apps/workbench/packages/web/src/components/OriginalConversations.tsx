@@ -13,6 +13,8 @@ import { OriginalConversationComposer } from './OriginalConversationComposer';
 import { OarSessionStatus } from './OarSessionStatus';
 import { OriginalConversationTask } from './OriginalConversationTask';
 import type { GoalBinding } from '../loopx/launch';
+import { clockLabel } from '../timeline';
+import { ChatMessagePreview, TurnResultMessage } from './ChatMessagePreview';
 import { EntityMarkdown } from './EntityMarkdown';
 
 export const ORIGINAL_POLL_BASE_MS = 10_000;
@@ -193,6 +195,7 @@ function AgentConversations({ goalId, agentId, token, binding, directReader, act
     select(row);
   }
 
+  const lastMessageAt = view.kind === 'history' ? view.messages.at(-1)?.createdAt : null;
   return <div className="goal-files-reader">
     {externalThreads.length > 0 && <ul className="goal-files-list" data-external-conversations="true">
       {externalThreads.map((row, index) => {
@@ -207,8 +210,11 @@ function AgentConversations({ goalId, agentId, token, binding, directReader, act
       })}
     </ul>}
     {selected && <div className="original-selection">
-      <button type="button" className="ghost" onClick={() => choose(null)}>{t('common.back')}</button>
-      <small>{selected.sessionId}</small>
+      <button type="button" className="text-btn" onClick={() => choose(null)}>{t('references.tab.threads')}</button>
+      {selected.createdAt && <span>{t('loopx.original.created')} <time dateTime={selected.createdAt} title={formatDateTime(selected.createdAt)}>{clockLabel(selected.createdAt)}</time></span>}
+      {lastMessageAt && Number.isFinite(Date.parse(lastMessageAt)) &&
+        <span>{t('loopx.original.lastMessage')} <time dateTime={lastMessageAt} title={formatDateTime(lastMessageAt)}>{clockLabel(lastMessageAt)}</time></span>}
+      <details><summary>{t('statusPanel.sessionId')}</summary><small>{selected.sessionId}</small></details>
     </div>}
     {view.kind === 'loading' && <p role="status" className="goal-empty">{t('common.loading')}</p>}
     {view.kind === 'error' && <p role="alert" className="goal-failure">{t('loopx.original.error')} <button type="button" className="ghost" onClick={() => retry(n => n + 1)}>{t('common.retry')}</button></p>}
@@ -221,15 +227,15 @@ function AgentConversations({ goalId, agentId, token, binding, directReader, act
         </button></li>)}
     </ul> : !externalThreads.length ? <p className="goal-empty">{t('loopx.original.empty')}</p> : null)}
     {view.kind === 'history' && (view.messages.length ? <ol className="original-messages">{(directReader ? newestTurnsFirst(view.messages) : view.messages).map(message =>
-      <li key={message.id}>
-        <header className="original-message-meta">
-          <strong>{message.role === 'agent' ? agentId : message.origin === 'native_loopx' ? 'LoopX' : t('markdown.you')}</strong>
-          {message.createdAt && Number.isFinite(Date.parse(message.createdAt)) &&
-            <time dateTime={message.createdAt}>{formatDateTime(message.createdAt)}</time>}
-        </header>
-        {message.role === 'agent'
-          ? <EntityMarkdown className="markdown original-answer" text={message.text} />
-          : <p className="original-prompt">{message.text}</p>}
+      <li key={message.id} className={message.role === 'user' ? 'row user' : 'row assistant'}>
+        {message.role === 'user' ? <div className="bubble">
+          {message.origin === 'native_loopx' && <span className="term-chip">LoopX</span>}
+          <ChatMessagePreview text={message.text}>{message.text}</ChatMessagePreview>
+        </div> : message.role === 'error'
+          ? <p className="goal-failure"><strong>{t('status.error')}</strong> · {message.text}</p>
+          : <TurnResultMessage text={message.text}><EntityMarkdown className="markdown original-answer" text={message.text} /></TurnResultMessage>}
+        {message.createdAt && Number.isFinite(Date.parse(message.createdAt)) &&
+          <time className="message-time" dateTime={message.createdAt} title={formatDateTime(message.createdAt)}>{clockLabel(message.createdAt)}</time>}
       </li>)}</ol>
       : <p className="goal-empty">{t('loopx.original.noMessages')}</p>)}
     {view.kind === 'history' && selected && <OarSessionStatus key={selected.sessionId} source="core" target={selected} token={token} />}
