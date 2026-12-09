@@ -195,34 +195,21 @@ const REUSABLE_PACKET_FIELDS = new Set([
   "action_portfolio", "autonomous_replan_decision", "active_state_next_action",
 ]);
 
-const KNOWN_MANAGED_REQUEST_KEYS = new Set([
-  "schema_version", "source_schema_version", "turn_key", "route", "session",
-  "result_contract", "source_decision_hash", "detail_ref", "task_context",
+const MANAGED_REUSABLE_REQUEST_KEYS = new Set([
+  "schema_version", "source_schema_version", "session", "result_contract", "detail_ref", "task_context",
 ]);
 
-const MANAGED_FRESH_TASK_CONTROL_KEYS = [
-  "goal_id", "decision", "effective_action", "should_run",
-  "normal_delivery_allowed", "recovery_delivery_allowed", "workspace_repair_allowed",
-  "requires_user_action", "action_required", "blocked_action_scope",
-] as const;
-
-const KNOWN_MANAGED_TASK_CONTEXT_KEYS = new Set([
+const MANAGED_REUSABLE_TASK_KEYS = new Set([
   ...REUSABLE_PACKET_FIELDS,
-  ...MANAGED_FRESH_TASK_CONTROL_KEYS,
   "ok", "status_health_ok", "mode", "quota", "state", "safe_bypass_allowed",
   "safe_bypass_kind", "waiting_on", "status", "lifecycle_phase", "lifecycle_flags",
-  "latest_run_recommended_action", "execution_profile",
-  "self_repair_allowed", "capability_repair_allowed", "actionable_by_codex",
-  "agent_identity", "task_scope", "selected_todo",
-  "delivery_workspace_isolation", "interaction_contract",
+  "latest_run_recommended_action", "execution_profile", "self_repair_allowed",
+  "capability_repair_allowed", "actionable_by_codex", "agent_identity", "task_scope",
+  "selected_todo", "delivery_workspace_isolation", "interaction_contract",
   "execution_preparation", "agent_context", "unavailable_context",
-  "context_details", "context_reference_instruction",
-  "capability_gate", "task_orchestration_contract", "execution_policy",
+  "context_details", "context_reference_instruction", "capability_gate",
+  "task_orchestration_contract", "execution_policy", "todo_backlog_hygiene",
 ]);
-
-const MANAGED_FRESH_AGENT_CHANNEL_KEYS = [
-  "primary_action", "must_attempt", "delivery_allowed", "quiet_noop_allowed",
-] as const;
 
 /** Current controls are forced into the change tree even when equal. This avoids
  * duplicating them in both a fresh frame and a patch. Static authoring guidance
@@ -320,43 +307,34 @@ function freshPaths(context: JsonObject, surface: Surface, legacyQuotaFields: re
     }
   };
   if (surface === "managed_model_input") {
-    const packet = jsonObject(context.request);
-    const taskContext = jsonObject(packet?.task_context);
+    const packet = jsonObject(context.request), taskContext = jsonObject(packet?.task_context);
     if (!packet || !taskContext || typeof context.instructions !== "string")
       return {paths: [], valid: false};
-    for (const key of ["turn_key", "source_decision_hash", "route"] as const)
-      if (Object.hasOwn(packet, key)) paths.push(["request", key]);
+    const pushOwn = (obj: JsonObject, prefix: Path, keys: readonly string[]) => {
+      for (const key of keys) if (Object.hasOwn(obj, key)) paths.push([...prefix, key]);
+    };
+    for (const key of Object.keys(packet))
+      if (!MANAGED_REUSABLE_REQUEST_KEYS.has(key)) paths.push(["request", key]);
     const detailRef = jsonObject(packet.detail_ref);
     if (detailRef && Object.hasOwn(detailRef, "context_read"))
       paths.push(["request", "detail_ref", "context_read"]);
-    for (const key of Object.keys(packet))
-      if (!KNOWN_MANAGED_REQUEST_KEYS.has(key)) paths.push(["request", key]);
-    for (const key of MANAGED_FRESH_TASK_CONTROL_KEYS)
-      if (Object.hasOwn(taskContext, key)) paths.push(["request", "task_context", key]);
-    const selectedTodo = jsonObject(taskContext.selected_todo);
-    if (selectedTodo) {
-      for (const key of ["todo_id", "status"] as const)
-        if (Object.hasOwn(selectedTodo, key)) paths.push(["request", "task_context", "selected_todo", key]);
-    } else if (Object.hasOwn(taskContext, "selected_todo")) {
-      paths.push(["request", "task_context", "selected_todo"]);
-    }
-    const interaction = jsonObject(taskContext.interaction_contract);
-    if (interaction) {
-      const agent = jsonObject(interaction.agent_channel);
-      if (agent) {
-        for (const key of MANAGED_FRESH_AGENT_CHANNEL_KEYS)
-          if (Object.hasOwn(agent, key))
-            paths.push(["request", "task_context", "interaction_contract", "agent_channel", key]);
-        if (Array.isArray(agent.required_reads) && agent.required_reads.length > 0)
-          paths.push(["request", "task_context", "interaction_contract", "agent_channel", "required_reads"]);
-      }
-      const user = jsonObject(interaction.user_channel);
-      if (user && Object.hasOwn(user, "action_required"))
-        paths.push(["request", "task_context", "interaction_contract", "user_channel", "action_required"]);
-    }
     for (const key of Object.keys(taskContext))
-      if (!KNOWN_MANAGED_TASK_CONTEXT_KEYS.has(key) && !legacyQuotaFields.includes(key))
+      if (!MANAGED_REUSABLE_TASK_KEYS.has(key) && !legacyQuotaFields.includes(key))
         paths.push(["request", "task_context", key]);
+    const selectedTodo = jsonObject(taskContext.selected_todo);
+    if (selectedTodo) pushOwn(selectedTodo, ["request", "task_context", "selected_todo"], ["todo_id", "status"]);
+    else if (Object.hasOwn(taskContext, "selected_todo")) paths.push(["request", "task_context", "selected_todo"]);
+    const interaction = jsonObject(taskContext.interaction_contract);
+    const agent = jsonObject(interaction?.agent_channel);
+    if (agent) {
+      const agentPrefix: Path = ["request", "task_context", "interaction_contract", "agent_channel"];
+      pushOwn(agent, agentPrefix, ["primary_action", "must_attempt", "delivery_allowed", "quiet_noop_allowed"]);
+      if (Array.isArray(agent.required_reads) && agent.required_reads.length > 0)
+        paths.push([...agentPrefix, "required_reads"]);
+    }
+    const user = jsonObject(interaction?.user_channel);
+    if (user && Object.hasOwn(user, "action_required"))
+      paths.push(["request", "task_context", "interaction_contract", "user_channel", "action_required"]);
     for (const key of Object.keys(context))
       if (key !== "instructions" && key !== "request") paths.push([key]);
     return {paths, valid: true};

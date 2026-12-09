@@ -946,6 +946,14 @@ function jsonByteLength(value: unknown): number {
   return Buffer.byteLength(JSON.stringify(value), "utf8");
 }
 
+function pickTyped(source: JsonObject, spec: Record<string, "string" | "number" | "boolean">): JsonObject {
+  const out: JsonObject = {};
+  for (const [key, expected] of Object.entries(spec)) {
+    if (typeof source[key] === expected) out[key] = source[key];
+  }
+  return out;
+}
+
 /** Compact a captured model view into a thin actionable frame when the original
  * byte-verified capture is readable via `loopx quota context-read`. Returns the
  * thin view plus exact RFC 6901 pointers and sha256_16 digests for every
@@ -1027,12 +1035,9 @@ function projectThinCapturedModelContext(decision: JsonObject, view: JsonObject)
       ? origAgentSummary.blocked_count
       : (typeof deferred?.blocked === "number" ? deferred.blocked : 0);
     thin.agent_todo_summary = {
-      ...(typeof origAgentSummary.schema_version === "string" ? {schema_version: origAgentSummary.schema_version} : {}),
-      ...(typeof origAgentSummary.open_count === "number" ? {open_count: origAgentSummary.open_count} : {}),
+      ...pickTyped(origAgentSummary, {schema_version: "string", open_count: "number", done_count: "number", total_count: "number"}),
       executable_count: executableCount,
       blocked_count: blockedCount,
-      ...(typeof origAgentSummary.done_count === "number" ? {done_count: origAgentSummary.done_count} : {}),
-      ...(typeof origAgentSummary.total_count === "number" ? {total_count: origAgentSummary.total_count} : {}),
       offloaded: true,
       pointer: "/agent_todo_summary",
     };
@@ -1041,11 +1046,10 @@ function projectThinCapturedModelContext(decision: JsonObject, view: JsonObject)
   if (origUserSummary && Object.hasOwn(thin, "user_todo_summary")) {
     recordOffload("/user_todo_summary", origUserSummary);
     thin.user_todo_summary = {
-      ...(typeof origUserSummary.schema_version === "string" ? {schema_version: origUserSummary.schema_version} : {}),
-      ...(typeof origUserSummary.open_count === "number" ? {open_count: origUserSummary.open_count} : {}),
-      ...(typeof origUserSummary.gate_open_count === "number" ? {gate_open_count: origUserSummary.gate_open_count} : {}),
-      ...(typeof origUserSummary.action_open_count === "number" ? {action_open_count: origUserSummary.action_open_count} : {}),
-      ...(typeof origUserSummary.done_count === "number" ? {done_count: origUserSummary.done_count} : {}),
+      ...pickTyped(origUserSummary, {
+        schema_version: "string", open_count: "number", gate_open_count: "number",
+        action_open_count: "number", done_count: "number",
+      }),
       offloaded: true,
       pointer: "/user_todo_summary",
     };
@@ -1073,13 +1077,9 @@ function projectThinCapturedModelContext(decision: JsonObject, view: JsonObject)
     if (active.length > 0) {
       thin.turn_start_capability_hook_dispatch = {
         ...(Array.isArray(origHooks.failures) ? {failures: origHooks.failures} : {}),
-        results: active.map(row => ({
-          ...(typeof row.hook_id === "string" ? {hook_id: row.hook_id} : {}),
-          ...(typeof row.capability_id === "string" ? {capability_id: row.capability_id} : {}),
-          ...(typeof row.status === "string" ? {status: row.status} : {}),
-          ...(typeof row.observation_count === "number" ? {observation_count: row.observation_count} : {}),
-          ...(typeof row.agent_read_required === "boolean" ? {agent_read_required: row.agent_read_required} : {}),
-          ...(typeof row.error_code === "string" ? {error_code: row.error_code} : {}),
+        results: active.map(row => pickTyped(row, {
+          hook_id: "string", capability_id: "string", status: "string",
+          observation_count: "number", agent_read_required: "boolean", error_code: "string",
         })),
         offloaded: true,
         pointer: "/turn_start_capability_hook_dispatch",
@@ -1089,32 +1089,23 @@ function projectThinCapturedModelContext(decision: JsonObject, view: JsonObject)
     }
   }
 
-  // 5. Compact goal_boundary (preserve rule, handoff_mode, workspace_guard, active_write_scope; offload entries & huge lists).
   const origBoundary = jsonObject(decision.goal_boundary);
   if (origBoundary && Object.hasOwn(thin, "goal_boundary")) {
-    // Model-facing work always carries current scopes, guards and approvals.
-    // The quota projection may reference them for its paged reader.
     const compactBoundary: JsonObject = {...origBoundary};
     const cba = jsonObject(compactBoundary.checkpointed_boundary_authority);
     const origCba = jsonObject(origBoundary.checkpointed_boundary_authority);
     if (cba && origCba && Array.isArray(origCba.entries) && origCba.entries.length > 0 && Object.hasOwn(cba, "entries")) {
       const pointer = "/goal_boundary/checkpointed_boundary_authority/entries";
       recordOffload(pointer, origCba.entries);
-      const compactCba: JsonObject = {...cba};
+      const compactCba: JsonObject = {...cba, entries_offloaded: true, entries_count: origCba.entries.length, entries_pointer: pointer};
       delete compactCba.entries;
-      compactCba.entries_offloaded = true;
-      compactCba.entries_count = origCba.entries.length;
-      compactCba.entries_pointer = pointer;
       compactBoundary.checkpointed_boundary_authority = compactCba;
     }
     thin.goal_boundary = compactBoundary;
   }
 
   const offloaded_pointers = [...digests.keys()].sort();
-  const section_digests: Record<string, string> = {};
-  for (const pointer of offloaded_pointers) {
-    section_digests[pointer] = digests.get(pointer)!;
-  }
+  const section_digests = Object.fromEntries(offloaded_pointers.map(pointer => [pointer, digests.get(pointer)!]));
   return {view: thin, offloaded_pointers, section_digests};
 }
 
