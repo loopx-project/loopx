@@ -586,7 +586,7 @@ mod tests {
         // Human-readable service diagnostics and empty errors keep the fixed
         // message; free-form text is never echoed into the boot surface.
         assert_eq!(
-            boot_failure_message("port 8766 is occupied by a service that is not LoopX status"),
+            boot_failure_message("port 8767 is occupied by a service that is not LoopX chat"),
             "本地服务暂时无法启动，请检查安装或端口占用。"
         );
         assert_eq!(

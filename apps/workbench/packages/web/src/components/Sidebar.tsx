@@ -879,7 +879,7 @@ export function Sidebar({
       </section>
     );
 
-  const directory = !merged && !hostId && !down && !stewardActive
+  const directory = !merged && !down && !stewardActive
     && activeKindFilter !== 'ordinary' ? coreDirectory : undefined;
   const showGoalsEntry = Boolean(directory && !query && effectiveKind === 'main');
   const goalsEntryTotal = directory?.goals.length ?? 0;

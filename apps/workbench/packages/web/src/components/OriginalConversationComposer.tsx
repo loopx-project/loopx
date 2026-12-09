@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { t } from '../i18n';
 import { originalHistory, type OriginalConversation } from '../loopx/original-conversations';
 import { sendManagerTurn, streamManagerEvents, type ManagerMessage } from '../loopx/manager';
+import { loopxApiPath } from '../loopx/host-url';
 
 type Attempt = { message: string; id: string; turnId?: string };
 
@@ -45,7 +46,7 @@ export function OriginalConversationComposer({ target, token, onHistory }: {
       pending.current = attempt;
       sessionStorage.setItem(storageKey, JSON.stringify(attempt));
       const streamPath = (turnId: string) =>
-        '/api/loopx/api/chat/sessions/' + encodeURIComponent(target.sessionId) + '/turns/' + encodeURIComponent(turnId) + '/events';
+        loopxApiPath('/api/loopx/api/chat/sessions/' + encodeURIComponent(target.sessionId) + '/turns/' + encodeURIComponent(turnId) + '/events');
       if (!attempt.turnId) {
         const ack = await sendManagerTurn(token, target.sessionId, message, attempt.id, action.signal);
         if (ack.eventsPath !== streamPath(ack.turnId)) throw new Error('Unexpected turn stream');

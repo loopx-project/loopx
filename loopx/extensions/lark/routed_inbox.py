@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -543,6 +543,7 @@ def ingest_routed_lark_event_inbox(
     recover_history_parent: bool = False,
     verified_create_times: Mapping[str, str] | None = None,
     verified_identities: Mapping[str, Mapping[str, str]] | None = None,
+    provider_mutable_content_ids: Collection[str] | None = None,
 ) -> dict[str, Any]:
     """Backfill collector events by configured chat without cross-route fallback."""
 
@@ -556,6 +557,7 @@ def ingest_routed_lark_event_inbox(
             recover_history_parent=recover_history_parent,
             verified_create_times=verified_create_times,
             verified_identities=verified_identities,
+            provider_mutable_content_ids=provider_mutable_content_ids,
         )
     _, routes = _collector_routes(project=project, config_path=config_path)
     by_chat = {str(route["chat_id"]): route for route in routes}
@@ -583,16 +585,21 @@ def ingest_routed_lark_event_inbox(
             recover_history_parent=recover_history_parent,
             verified_create_times=verified_create_times,
             verified_identities=verified_identities,
+            provider_mutable_content_ids=provider_mutable_content_ids,
         )
         for route_config, values in grouped.items()
     ]
     verified_times_out: dict[str, str] = {}
     verified_identities_out: dict[str, dict[str, str]] = {}
+    unverified_timestamp_refs: list[str] = []
     if recover_history_parent:
         for receipt in receipts:
             verified_times_out.update(receipt.get("verified_create_times") or {})
             for mid, fields in (receipt.get("verified_identities") or {}).items():
                 verified_identities_out.setdefault(mid, {}).update(fields)
+            for ref in receipt.get("unverified_timestamp_refs") or []:
+                if isinstance(ref, str) and ref not in unverified_timestamp_refs:
+                    unverified_timestamp_refs.append(ref)
     return {
         "ok": True,
         "schema_version": "lark_event_inbox_ingest_v1",
@@ -613,6 +620,11 @@ def ingest_routed_lark_event_inbox(
             {
                 "verified_create_times": verified_times_out,
                 "verified_identities": verified_identities_out,
+                **(
+                    {"unverified_timestamp_refs": unverified_timestamp_refs}
+                    if unverified_timestamp_refs
+                    else {}
+                ),
             }
             if recover_history_parent
             else {}

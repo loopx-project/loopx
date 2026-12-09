@@ -458,7 +458,16 @@ def _drain_session_queue_events(controller: Any, *, session_id: str, work_dir: P
                     with controller.lock:
                         attached = controller.adapters.get(session_id)
                         live_worker = controller._has_live_turn_worker(session, active)
-                    if not live_worker and not _is_observation_only_monitor_turn(active):
+                    unconfirmed_stop_held = bool(
+                        active
+                        and active.get("status") == "interrupting"
+                        and attached is not None
+                    )
+                    if (
+                        not live_worker
+                        and not unconfirmed_stop_held
+                        and not _is_observation_only_monitor_turn(active)
+                    ):
                         if attached is None or not attached.healthcheck():
                             try:
                                 controller._ensure_adapter(
