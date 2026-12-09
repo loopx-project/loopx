@@ -113,6 +113,14 @@ function settlementIdentityInput(
       `${label}.replan_obligation_id`,
     ),
     ...(input.request_subject === undefined ? {} : {request_subject: executionRequestSubject(input.request_subject)}),
+    ...(input.work_lane_obligation_id === undefined
+      ? {}
+      : {
+          work_lane_obligation_id: optionalString(
+            input.work_lane_obligation_id,
+            `${label}.work_lane_obligation_id`,
+          ),
+        }),
   };
 }
 
@@ -376,12 +384,16 @@ export function createEffectRuntimeHandlers(
     ["goal.checkpoint_read_context.inspect_replay", lazyHandler(() => import("./goals/checkpoint_commit.ts"), ({inspectCheckpointReplay}) => inspectCheckpointReplay)],
     ["goal.vision_wait.project", lazyHandler(() => import("./goals/vision_wait_coverage.ts"), ({projectGoalVisionWaitState}) => projectGoalVisionWaitState)],
     ["goal.shared_goal_alignment.project", lazyHandler(() => import("./goals/shared_goal_alignment.ts"), ({projectSharedGoalAlignment}) => projectSharedGoalAlignment)],
+    ["goal.shared_goal_alignment.read", lazyHandler(() => import("./goals/shared_goal_governance_runtime.ts"), ({readSharedGoalAlignmentRuntime}) => readSharedGoalAlignmentRuntime)],
+    ["goal.shared_goal_work_source.read", lazyHandler(() => import("./goals/shared_goal_governance_runtime.ts"), ({readSharedGoalWorkSourceRuntime}) => readSharedGoalWorkSourceRuntime)],
     ["goal.peer_coordination_digest.project", lazyHandler(() => import("./goals/peer_coordination_digest.ts"), ({projectPeerCoordinationDigest}) => projectPeerCoordinationDigest)],
     ["goal.operator_actions.project", lazyHandler(() => import("./goals/operator_actions.ts"), ({projectGoalOperatorActions}) => projectGoalOperatorActions)],
     ["goal.activation.migrate", lazyHandler(() => import("./goals/activation_migration.ts"), ({migrateGoalActivationMetadata}) => migrateGoalActivationMetadata)],
     ["goal.amendment.execute", lazyHandler(() => import("./goals/goal_amendment_authority.ts"), ({goalAmendmentLocal}) => goalAmendmentLocal)],
     ["goal.direction.execute", lazyHandler(() => import("./goals/direction_authority.ts"), ({directionLocal}) => directionLocal)],
     ["goal.amendment_proposal.admit", lazyHandler(() => import("./goals/goal_amendment_proposal.ts"), ({admitGoalAmendmentProposal}) => admitGoalAmendmentProposal)],
+    ["goal.amendment_proposal.submit", lazyHandler(() => import("./goals/shared_goal_governance_runtime.ts"), ({submitGoalAmendmentProposalRuntime}) => submitGoalAmendmentProposalRuntime)],
+    ["goal.amendment_proposal.journal", lazyHandler(() => import("./goals/shared_goal_governance_runtime.ts"), ({readGoalAmendmentProposalJournalRuntime}) => readGoalAmendmentProposalJournalRuntime)],
     ["goal.source_session.bind.decide", lazyHandler(() => import("./goals/source_session_lifetime.ts"), ({decideProjectSessionBind}) => decideProjectSessionBind)],
     ["goal.source_session.unbind.decide", lazyHandler(() => import("./goals/source_session_lifetime.ts"), ({decideProjectSessionUnbind}) => decideProjectSessionUnbind)],
     ["goal.source_session.recreate.decide", lazyHandler(() => import("./goals/source_session_lifetime.ts"), ({decideGoalRecreation}) => decideGoalRecreation)],
@@ -515,6 +527,7 @@ export function createEffectRuntimeHandlers(
     ["scheduler.monitor_batch.replay", lazyHandler(() => import("./scheduler/monitor_batch.ts"), ({replayLegacyMonitorBatch}) => replayLegacyMonitorBatch)],
     ["scheduler.monitor_target.select", lazyHandler(() => import("./scheduler/monitor_successor.ts"), ({selectMonitorTodoRequest}) => selectMonitorTodoRequest)],
     ["capabilities.issue_fix.monitor_reconciliation.plan", lazyHandler(() => import("./capabilities/issue_fix_monitor_reconciliation.ts"), ({planIssueFixMonitorReconciliation}) => planIssueFixMonitorReconciliation)],
+    ["capabilities.change_scope_budget.assess", lazyHandler(() => import("./capabilities/change_scope_budget.ts"), ({assessChangeScopeBudget}) => assessChangeScopeBudget)],
     ["capabilities.change_quality.validation_gate", lazyHandler(() => import("./capabilities/change_quality_validation.ts"), ({qualifyChangeQualityValidation}) => qualifyChangeQualityValidation)],
     ["capabilities.pr_review.approval_closeout.plan", lazyHandler(() => import("./capabilities/pr_review_approval_closeout.ts"), ({planPrReviewApprovalCloseout}) => planPrReviewApprovalCloseout)],
     ["capabilities.pr_review.conclusion.select", lazyHandler(() => import("./capabilities/pr_review_approval_closeout.ts"), ({selectPrReviewConclusion}) => selectPrReviewConclusion)],
@@ -665,6 +678,7 @@ export function createEffectRuntimeHandlers(
     ["collaboration.session.managed_turn.sandbox_policy", lazyHandler(() => import("./collaboration/steward_managed_mode.ts"), ({canonicalNativeTaskSandboxPolicy}) => canonicalNativeTaskSandboxPolicy)],
     ["collaboration.session.managed_identity", lazyHandler(() => import("./collaboration/steward_managed_mode.ts"), ({admitManagedSessionIdentity}) => admitManagedSessionIdentity)],
     ["collaboration.steward.monitor.plan", lazyHandler(() => import("./collaboration/steward_managed_mode.ts"), ({planStewardMonitor}) => planStewardMonitor)],
+    ["collaboration.steward.monitor.presets.project", lazyHandler(() => import("./collaboration/steward_monitor_presets.ts"), ({projectStewardMonitorPresets}) => projectStewardMonitorPresets)],
     ["collaboration.steward.report.plan", lazyHandler(() => import("./collaboration/steward_reports.ts"), ({planStewardReport}) => planStewardReport)],
     ["collaboration.steward.monitor.observation", lazyHandler(() => import("./collaboration/steward_managed_mode.ts"), ({observeStewardPortfolio}) => observeStewardPortfolio)],
     ["collaboration.steward.monitor.signal_observation", lazyHandler(() => import("./collaboration/steward_managed_mode.ts"), ({observeStewardSignalMonitor}) => observeStewardSignalMonitor)],
@@ -712,6 +726,7 @@ export function createEffectRuntimeHandlers(
     ],
     ["collaboration.handoff.normalize", lazyHandler(() => import("./collaboration/semantic_request.ts"), ({normalizeCollaborationHandoff}) => (params) => normalizeCollaborationHandoff(params.handoff))],
     ["collaboration.source_context.normalize", lazyHandler(() => import("./collaboration/semantic_request.ts"), ({normalizeCollaborationSourceContext}) => normalizeCollaborationSourceContext)],
+    ["collaboration.delegation.dag_guard", lazyHandler(() => import("./collaboration/semantic_request.ts"), ({evaluateDelegationDagGuard}) => evaluateDelegationDagGuard)],
     ["collaboration.request.plan_publication", lazyHandler(() => import("./collaboration/request_control.ts"), ({planControlledRequestPublication}) => planControlledRequestPublication)],
     ["collaboration.request.control", lazyHandler(() => import("./collaboration/request_control.ts"), ({planRequestControl}) => planRequestControl)],
     ["collaboration.request.assess", lazyHandler(() => import("./collaboration/request_control.ts"), ({recordControlledRequestAssessment}) => recordControlledRequestAssessment)],

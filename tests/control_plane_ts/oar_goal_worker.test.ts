@@ -690,11 +690,14 @@ test("cancelling the native quota probe reaps a child that ignores SIGTERM", {
 test("a stalled quota probe is cancelled on deadline or loss of lease", { timeout: 5_000 }, async (t) => {
   const dir = await mkdtemp(path.join(os.tmpdir(), "loopx-oar-goal-cancel-probe-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
+  // Give the probe its full budget regardless of startup I/O. Its timer and lease heartbeat stay real.
+  const startedAt = Date.now();
+  const now = () => startedAt;
   for (const goalId of ["deadline", "takeover"]) {
-    const store = createGoalWorkerStateStore({ root: dir });
+    const store = createGoalWorkerStateStore({ root: dir, now });
     let signal: AbortSignal | undefined;
     const result = await runOarGoalWorker({
-      goalId, directory: dir, maxDurationMs: goalId === "deadline" ? 150 : 2_000,
+      goalId, directory: dir, now, maxDurationMs: goalId === "deadline" ? 150 : 2_000,
       leaseHeartbeatIntervalMs: 15,
       stateStore: {
         ...store,

@@ -1,15 +1,17 @@
 from __future__ import annotations
 
+from collections.abc import Iterator, Mapping
 from typing import Any, cast
 
 
-from ...runtime.time import parse_timestamp
+from ...runtime.time import chronology_key, parse_timestamp
 
 from ..goal_vision_read_model import latest_agent_vision_from_runs as latest_agent_vision_from_runs
 
 from ...todos.contract import normalize_todo_replan_obligation_id
 from ...work_items.autonomous_replan_ack import (
     compact_autonomous_replan_ack,
+    historical_ack_candidates_with_writeback_order,
     latest_autonomous_replan_ack_for_projection,
 )
 
@@ -20,7 +22,7 @@ VISION_CHECKPOINT_SATISFIED_DECISIONS = {
 
 
 def _run_history_goal(
-    status_payload: dict[str, Any],
+    status_payload: Mapping[str, object],
     *,
     goal_id: str,
 ) -> dict[str, Any] | None:
@@ -43,7 +45,7 @@ def _run_history_goal(
 
 
 def _latest_runs_for_goal(
-    status_payload: dict[str, Any],
+    status_payload: Mapping[str, object],
     *,
     goal_id: str,
 ) -> list[dict[str, Any]]:
@@ -234,6 +236,26 @@ def latest_autonomous_replan_ack_from_status_payload(
         latest_runs,
         neutral_classifications=neutral_classifications,
     )
+
+
+def frontier_monitor_ack_candidates(
+    status_payload: Mapping[str, object], *, goal_id: str, agent_id: str,
+    obligation_id: str, goal_ref: Mapping[str, object] | None,
+) -> Iterator[dict[str, Any]]:
+    """Look up the exact ACK in the current snapshot, then the durable journal."""
+    yield from historical_ack_candidates_with_writeback_order(
+        _latest_runs_for_goal(status_payload, goal_id=goal_id),
+        goal_id=goal_id, agent_id=agent_id, obligation_id=obligation_id, goal_ref=goal_ref,
+    )
+    if status_payload.get("registry") and status_payload.get("runtime_root"):
+        from ...work_items.replan_context_codec import replan_history_from_status
+
+        runs = replan_history_from_status(status_payload, goal_id)
+        newest_first = [run for _, run in sorted(enumerate(runs),
+            key=lambda row: (*chronology_key(row[1].get("generated_at")), row[0]), reverse=True)]
+        yield from historical_ack_candidates_with_writeback_order(
+            newest_first, goal_id=goal_id, agent_id=agent_id, obligation_id=obligation_id, goal_ref=goal_ref,
+        )
 
 
 def receipt_bound_replan_source_acks(

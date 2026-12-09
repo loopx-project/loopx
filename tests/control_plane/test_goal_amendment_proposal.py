@@ -32,11 +32,11 @@ from loopx.control_plane.effect_runtime import (
     EffectRuntimeRejected,
     effect_runtime_result,
 )
-from loopx.control_plane.goals.goal_amendment_proposal import (
+from loopx.cli_commands.goal_amendment_proposal import (
     admit_goal_amendment_proposal,
     read_goal_amendment_proposal_journal,
 )
-from loopx.control_plane.goals.shared_goal_work_source import (
+from loopx.cli_commands.shared_goal_alignment import (
     project_shared_goal_alignment,
 )
 from loopx.control_plane.runtime.time import chronology_key
@@ -786,11 +786,14 @@ def test_untyped_run_row_interrupting_the_streak_derives_no_obligation(
 
 
 def test_module_exposes_no_obligation_writer_api() -> None:
-    # Protocol-surface regression: the proposal module owns no obligation
-    # writer, closer, or receipt store any more. Authority is a read-time
-    # derivation from the quota run-history ledger, so a caller cannot
-    # mint an "open" obligation through this module.
-    import loopx.control_plane.goals.goal_amendment_proposal as module
+    # Protocol-surface regression: the retired Python proposal twin is gone and
+    # neither the CLI adapter nor the status projection owner exposes any
+    # obligation writer, closer, or receipt store API.
+    import importlib.util
+    import loopx.cli_commands.goal_amendment_proposal as cli_module
+    import loopx.control_plane.status.autonomous_replan_projection as status_module
+
+    assert importlib.util.find_spec("loopx.control_plane.goals.goal_amendment_proposal") is None
 
     for removed in (
         "record_replan_obligation_receipt",
@@ -806,7 +809,8 @@ def test_module_exposes_no_obligation_writer_api() -> None:
         "REPLAN_OBLIGATION_RECEIPT_DIRNAME",
         "REPLAN_OBLIGATION_RECEIPT_BASENAME",
     ):
-        assert not hasattr(module, removed), removed
+        assert not hasattr(cli_module, removed), removed
+        assert not hasattr(status_module, removed), removed
 
 
 def test_legacy_receipt_journal_is_inert(tmp_path: Path) -> None:
@@ -1116,7 +1120,7 @@ import json
 import sys
 from pathlib import Path
 
-from loopx.control_plane.goals.goal_amendment_proposal import (
+from loopx.cli_commands.goal_amendment_proposal import (
     admit_goal_amendment_proposal,
 )
 

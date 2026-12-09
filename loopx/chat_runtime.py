@@ -602,8 +602,10 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
         # Snapshot one adapter without taking the controller lock while a
         # binding or queue fence is held. The native call still checks health
         # and binds to the current upstream Turn.
+        from .chat.oar_chat_adapter import OarChatAdapter
+
         adapter = self.adapters.get(session_id)
-        if not isinstance(adapter, CodexAppServerAdapter) or not adapter.healthcheck():
+        if not isinstance(adapter, (CodexAppServerAdapter, OarChatAdapter)) or not adapter.healthcheck():
             fail_ingress("live_steering_session_not_attached")
         upstream_turn_id = ""
         deadline = time.monotonic() + min(5.0, self.startup_timeout_sec)
@@ -972,6 +974,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                     if conversation_scope(session)["kind"] == "owner_goal"
                     else None
                 )
+                adapter._managed_read_turn_guard = None
             else:
                 from .capabilities.native_chat.antigravity_adapter import AntigravityAdapter
                 if isinstance(adapter, AntigravityAdapter):
@@ -981,7 +984,24 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                 validate_goal_chat(session, attachments)
                 if scope["kind"] != "owner_goal":
                     raise ValueError("/goal continuation requires the local owner's Goal conversation.")
-            if scope["kind"] in {"owner_goal", "owner_portfolio", "external_audience"} and (native_command is None or loopx_execution):
+            context: dict[str, object] = {}
+            single_goal_managed_employee_direct = (
+                not native_loopx
+                and session.get("session_mode") == "managed_runtime"
+                and bool(session.get("managed_agent_id"))
+                and scope.get("bound_steward") is not True
+                and not (
+                    isinstance(adapter, CodexAppServerAdapter)
+                    and current_turn.get("origin") == "web"
+                    and scope["kind"] == "owner_goal"
+                    and session.get("upstream_mode") == "chat"
+                )
+            )
+            if (
+                not single_goal_managed_employee_direct
+                and scope["kind"] in {"owner_goal", "owner_portfolio", "external_audience"}
+                and (native_command is None or loopx_execution)
+            ):
                 adapter, context = prepare_turn_context(self, adapter, session, turn_id, event_sink, scope=scope,
                     **({"preserve_original_thread": not report_context_rebind} if native_loopx else {}))
                 # Recheck current scope above, but keep the retry's model input stable.
@@ -1184,6 +1204,19 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                 turn_id,
                 coordination_runtime_root=self.coordination_runtime_root,
             )
+            if current_session.get("continue_goal") is True:
+                try:
+                    from .extensions.lark.managed_inbox_steering import (
+                        finalize_managed_inbox_mention_turn,
+                    )
+                    finalize_managed_inbox_mention_turn(
+                        self,
+                        session=current_session,
+                        turn=completed_turn,
+                        response=response,
+                    )
+                except Exception:  # noqa: BLE001 - Lark delivery must fail open without breaking Turn completion.
+                    pass
         except CodexChatTimeoutError as exc:
             event_buffer.close()
             try:
@@ -1194,6 +1227,9 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
             self._fail_turn(session_id, turn_id, exc.error_code, str(exc), status="timed_out")
         except CodexChatAgentError as exc:
             event_buffer.close()
+            if exc.error_code == "oar_abort_unconfirmed":
+                self._hold_unconfirmed_abort_turn(session_id, turn_id, exc)
+                return None
             if (not loopx_execution and parse_native_goal_command(message) is None
                     and isinstance(adapter, CodexAppServerAdapter)
                     and exc.error_code in {"host_gate", "upstream_transport_failure", "server_overloaded"}
@@ -1321,6 +1357,36 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                 KeyError, OSError, TypeError, ValueError):
             return False
 
+    def _hold_unconfirmed_abort_turn(
+        self, session_id: str, turn_id: str, exc: CodexChatAgentError,
+    ) -> None:
+        now = utc_now()
+        held = self.store.begin_turn_interrupt(
+            session_id,
+            turn_id,
+            expected_statuses={"starting", "running", "interrupting"},
+        )
+        if held is None:
+            return
+        message = str(exc)
+        self.store.update_turn(
+            session_id,
+            turn_id,
+            expected_statuses={"interrupting"},
+            error_code="oar_abort_unconfirmed",
+            error=message,
+            last_activity_at=now,
+        )
+        payload: dict[str, object] = {
+            "phase": "interrupting",
+            "error_code": "oar_abort_unconfirmed",
+            "label": message,
+        }
+        if exc.gate:
+            payload["gate"] = exc.gate
+        self.store.append_event(session_id, turn_id, kind="agent.phase", payload=payload)
+        self.store.append_message(session_id, role="error", text=message, turn_id=turn_id)
+
     def _fail_turn(
         self, session_id: str, turn_id: str, error_code: str, message: str, *,
         status: str, gate: dict[str, Any] | None = None, expected_statuses: set[str] | None = None,
@@ -1342,6 +1408,19 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
         self.store.append_event(session_id, turn_id, kind="turn.failed", payload=payload)
         self.store.append_message(session_id, role="error", text=message, turn_id=turn_id)
         self.store.release_active_turn(session_id, turn_id, last_activity_at=completed, last_error_code=error_code)
+        session = self.store.load_session(session_id) or {}
+        if session.get("continue_goal") is True:
+            try:
+                from .extensions.lark.managed_inbox_steering import (
+                    cleanup_failed_managed_inbox_mention_turn,
+                )
+                cleanup_failed_managed_inbox_mention_turn(
+                    self,
+                    session=session,
+                    turn=failed,
+                )
+            except Exception:  # noqa: BLE001 - Lark reaction cleanup must fail open.
+                pass
 
     def interrupt_turn(self, *, session_id: str, turn_id: str) -> dict[str, Any]:
         # A new adapter can compact history while holding the adapter lock.
@@ -1449,11 +1528,26 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
             if done_event is not None and not done_event.wait(timeout=5.0):
                 raise TimeoutError("Turn worker has not acknowledged stop")
         except Exception as exc:
+            prior_error_code = (self.store.load_turn(session_id, turn_id) or turn).get("error_code")
+            err_code = (
+                "oar_abort_unconfirmed"
+                if (
+                    prior_error_code == "oar_abort_unconfirmed"
+                    or (isinstance(exc, CodexChatAgentError) and exc.error_code == "oar_abort_unconfirmed")
+                    or getattr(exc, "code", None) == "oar_abort_unconfirmed"
+                )
+                else "runtime_error"
+            )
+            diagnostic = f"{type(exc).__name__}: {exc}".strip()
             message = "停止尚未确认；当前会话仍保留执行屏障，请重试停止。"
             self.store.update_turn(session_id, turn_id, expected_statuses={"interrupting"},
-                                   error_code="runtime_error", error=message)
+                                   error_code=err_code, error=message)
+            self.store.append_event(
+                session_id, turn_id, kind="agent.phase",
+                payload={"phase": "interrupting", "error_code": err_code, "label": message, "diagnostic": diagnostic},
+            )
             self.store.append_message(session_id, role="error", text=message, turn_id=turn_id)
-            raise CodexChatAgentError(message, gate=None, error_code="runtime_error") from exc
+            raise CodexChatAgentError(message, gate=None, error_code=err_code) from exc
         if event_buffer is not None:
             event_buffer.close()
         completed = utc_now()
@@ -1488,6 +1582,21 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                 last_activity_at=completed,
                 last_error_code=None,
             )
+            with self.lock:
+                self.session_queue_wakeups.add(session_id)
+            self.turn_release_wakeup.notify()
+        if session and session.get("continue_goal") is True:
+            try:
+                from .extensions.lark.managed_inbox_steering import (
+                    cleanup_failed_managed_inbox_mention_turn,
+                )
+                cleanup_failed_managed_inbox_mention_turn(
+                    self,
+                    session=session,
+                    turn=updated,
+                )
+            except Exception:  # noqa: BLE001 - Lark reaction cleanup must fail open.
+                pass
         return updated
 
     def wait_for_turn(self, *, session_id: str, turn_id: str, timeout_sec: float = 920.0) -> dict[str, Any]:
@@ -1498,7 +1607,11 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
             with self.lock:
                 done_event = self.turn_done_events.get((session_id, turn_id))
             remaining = deadline - time.monotonic()
-            if turn.get("status") in TERMINAL_TURN_STATES:
+            unconfirmed_hold = (
+                turn.get("status") == "interrupting"
+                and turn.get("error_code") == "oar_abort_unconfirmed"
+            )
+            if turn.get("status") in TERMINAL_TURN_STATES or unconfirmed_hold:
                 if done_event is None or done_event.is_set():
                     return turn
                 if remaining <= 0:

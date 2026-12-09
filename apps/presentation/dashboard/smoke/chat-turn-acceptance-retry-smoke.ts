@@ -76,7 +76,8 @@ async function expectChatApiError(
 }
 
 async function runHttpRecoveryScenario(
-  scenario: "before_transcript" | "after_queued",
+  scenario: "before_transcript" | "after_queued" | "readback",
+  delivery?: "queue",
 ): Promise<void> {
   const dashboardRoot = process.cwd();
   const repositoryRoot = resolve(dashboardRoot, "../../..");
@@ -124,19 +125,42 @@ async function runHttpRecoveryScenario(
       return response;
     };
 
-    const accepted = await acceptChatTurn(
+    const send = () => acceptChatTurn(
       sessionId,
       "recover this request",
       "recoverable-request",
+      [],
+      undefined,
+      delivery,
     );
-    assert.equal(accepted.created, false);
+    let originalTurnId: string | undefined;
+    if (scenario === "readback") {
+      const original = await send();
+      assert.equal(original.created, true);
+      assert.deepEqual(traces.map(({status}) => status), [202]);
+      originalTurnId = original.turn_id;
+      child.stdin.write("arm\n");
+      assert.deepEqual(parseObject(await readRequiredLine(lines)), {armed: true});
+      traces.length = 0;
+    }
+
+    const accepted = await send();
     assert.deepEqual(
       traces.map(({status}) => status),
       [503, 202],
+      "A transient acceptance readback triggers one retry.",
     );
+    assert.equal(accepted.created, false, "The retry returns the original acceptance.");
+    if (originalTurnId !== undefined) {
+      assert.equal(accepted.turn_id, originalTurnId);
+    }
     assert.deepEqual(
       traces.map(({body}) => parseObject(body).client_turn_id),
       ["recoverable-request", "recoverable-request"],
+    );
+    assert.deepEqual(
+      traces.map(({body}) => parseObject(body).delivery),
+      [delivery, delivery],
     );
     const unavailable = parseObject(traces[0].responseBody);
     assert.equal(
@@ -144,9 +168,13 @@ async function runHttpRecoveryScenario(
       "chat_turn_acceptance_unavailable",
     );
     assert.equal(unavailable.turn_replay_safe, true);
+    if (scenario === "readback") {
+      assert.equal("delivery_state" in unavailable, false, "Readback preserves unknown delivery.");
+    }
     assert.equal(
       traces[0].responseBody.includes("private"),
       false,
+      "Acceptance errors keep storage diagnostics private.",
     );
 
     traces.length = 0;
@@ -157,15 +185,19 @@ async function runHttpRecoveryScenario(
     assert.deepEqual(traces.map(({status}) => status), [400]);
 
     traces.length = 0;
+    const conflictStatus = scenario === "readback" ? 400 : 409;
     await expectChatApiError(
       () => acceptChatTurn(
         sessionId,
         "conflicting request",
-        "conflicting-request",
+        scenario === "readback" ? "recoverable-request" : "conflicting-request",
+        [],
+        undefined,
+        delivery,
       ),
-      409,
+      conflictStatus,
     );
-    assert.deepEqual(traces.map(({status}) => status), [409]);
+    assert.deepEqual(traces.map(({status}) => status), [conflictStatus]);
 
     traces.length = 0;
     const mismatch = await expectChatApiError(
@@ -191,6 +223,7 @@ async function runHttpRecoveryScenario(
       mismatched_turn_count: 0,
       mismatched_message_count: 0,
       mismatched_session_status: "ready",
+      ...(scenario === "readback" ? {original_readback_unchanged: true} : {}),
     });
     const [exitCode] = await exited;
     assert.equal(exitCode, 0, stderr);
@@ -342,6 +375,8 @@ try {
 
   await runHttpRecoveryScenario("before_transcript");
   await runHttpRecoveryScenario("after_queued");
+  await runHttpRecoveryScenario("readback");
+  await runHttpRecoveryScenario("readback", "queue");
 } finally {
   globalThis.fetch = originalFetch;
 }

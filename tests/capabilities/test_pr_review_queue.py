@@ -46,6 +46,26 @@ def _action_kind(item: dict[str, object]) -> str | None:
     )["review_action_kind"]
 
 
+def test_merge_candidate_evidence_uses_the_pull_requests_repository() -> None:
+    item = _concluded_item(conclusion={"valid": False})
+    item.update({
+        "repository": "owner/secondary",
+        "merge_comparison": {
+            "base_oid": "a" * 40,
+            "head_oid": item["head_oid"],
+            "merge_oid": "b" * 40,
+        },
+    })
+    execution = materialize_review_execution(
+        item, fresh_audit_exact_heads=set(), repository="owner/primary",
+    )
+
+    commands = execution["evidence_commands"]
+    assert "gh pr diff 1 --repo owner/secondary --patch" in commands
+    [candidate_fetch] = [command for command in commands if "refs/pull/1/merge" in command]
+    assert "https://github.com/owner/secondary.git refs/pull/1/merge" in candidate_fetch
+
+
 @pytest.mark.parametrize("state,draft,reason", [
     ("OPEN", True, "Draft"),
     ("CLOSED", False, "closed"),

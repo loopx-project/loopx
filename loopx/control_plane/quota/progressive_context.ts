@@ -6,7 +6,7 @@ import {isDeepStrictEqual} from "node:util";
 import {visionAuthoringContract} from "../goals/vision_checkpoint.ts";
 import {exploreResultWritebackAffordance} from "../capabilities/explore_context_delivery.ts";
 import {completeGoalNarrative} from "../work_items/goal_context_source.ts";
-import {hasPassingVerificationForCandidate, matchesQuestionYardstick,
+import {hasCurrentPassingVerification, matchesQuestionYardstick,
   selectOrdinaryWorkYardstick} from "../work_items/meta_goal_measurements.ts";
 import type {JsonObject} from "../effect_program.ts";
 import {jsonObject, requireBoolean, requireJsonObject} from "../runtime_decode.ts";
@@ -14,7 +14,7 @@ import {GOAL_OUTCOMES_SCHEMA, isGoalOutcomeIdentifier} from "../goals/outcome_re
 import {FULL_OUTCOME_READ_GUIDANCE, PROGRESSIVE_OUTCOME_READ_GUIDANCE, hasUnboundActionSelection, selectedWorkTodoId}
   from "../work_items/interaction_contract.ts";
 import {quotaSummaryReferences, contextSourceIdentity, contextProjectionChanges,
-  type ProjectionSourceValues} from "./diagnostic_projection.ts";
+  TODO_CONTEXT_REFERENCE_INSTRUCTION, type ProjectionSourceValues} from "./diagnostic_projection.ts";
 import {encodeContextDelivery, fileNavigationPaths, supportingIndexSource,
   SUPPORTING_INDEX_HEADER_FIELDS} from "./context_delivery.ts";
 import {capturedContextSelection} from "./context_selection.ts";
@@ -143,7 +143,7 @@ export function inlineNormalWorkOpening(context: JsonObject, envelopeConstraints
     settlement_identity: identity,
     settlement_command: writeback.semantic_closeout_command_template};
   if (Buffer.byteLength(JSON.stringify(workOpening)) > MAX_INLINE_WORK_FACTS_BYTES) return undefined;
-  const opening = {work_opening: workOpening, before_work: {
+  const opening = {settlement_plan_pointer: pointer(SETTLEMENT_PLAN_PATH), work_opening: workOpening, before_work: {
     ...envelopeConstraints,
     ...(scheduleRead ? {primary_action: agent.primary_action, app_automation: scheduleRead} : {}),
     work_context: work, required_reads: agent.required_reads, user_channel: user,
@@ -934,10 +934,7 @@ export function progressiveContextPlan(request: JsonObject,
     if (scope.marker_path) instructions.push({path: scope.marker_path, value: pointer(scope.path)});
   }
   if (!deferred.length && !references.length) return unchanged;
-  if (references.length) instructions.push({path: ["context_reference_instruction"], value:
-    "A Todo row with context_ref is exactly the complete row at that JSON pointer in THIS required view. "
-    + "Use that row for every referenced lane; all constraints, evidence, ownership and order still apply. "
-    + "No detail read or older baseline is needed. Missing target content requires recovery of this same capture before dependent work."});
+  if (references.length) instructions.push({path: ["context_reference_instruction"], value: TODO_CONTEXT_REFERENCE_INSTRUCTION});
   return {deferred, instructions, ...(references.length ? {references} : {})};
 }
 
@@ -1397,9 +1394,10 @@ export function scopedOrdinaryWorkYardstick(decision: JsonObject) {
   const question = jsonObject(work?.stride_meta_goal);
   const selected = selectOrdinaryWorkYardstick(work?.sources, {goalId: decision.goal_id, agentId, todoId}, question);
   if (!selected) return;
-  const {comparisonCandidateRef, ...projection} = selected;
-  const redundantCue = question && hasPassingVerificationForCandidate(question, comparisonCandidateRef);
-  return {...projection, cueIndex: redundantCue ? -1 : projection.cueIndex, hasQuestion: !!question};
+  const {sourceIndex, measurementIndex, cueIndex} = selected;
+  const passingProof = question && hasCurrentPassingVerification(question);
+  return {sourceIndex, measurementIndex, cueIndex: passingProof ? -1 : cueIndex,
+    deferredCueIndex: passingProof ? cueIndex : -1, hasQuestion: !!question};
 }
 
 export function scopedReplanMetaGoalMeasurements(decision: JsonObject) {
@@ -1415,15 +1413,23 @@ export function scopedReplanMetaGoalMeasurements(decision: JsonObject) {
     ? {...question, hasCue, hasResult} : undefined;
 }
 
-export function scopedReplanYardstickReversal(decision: JsonObject) {
+export function scopedReplanYardstickComparison(decision: JsonObject) {
   const scope = boundReplanReview(decision);
   const explore = jsonObject(scope?.review.explore_basis);
   if (!scope || explore?.availability !== "available" || !Array.isArray(explore.work_yardsticks)) return undefined;
   const question = openQuestion(scope);
+  // The settlement projection already pinned a current passing result for this
+  // question. Leave the sampled comparison readable from the original capture.
+  if (typeof question?.entry.current_passing_verification_ref === "string") return undefined;
   const index = explore.work_yardsticks.findIndex(value => {
     const cue = jsonObject(value);
-    return cue?.todo_id === scope.todo && cue.proxy_order_reversed === true
-      && typeof cue.source_finding_id === "string" && typeof cue.comparison_candidate_ref === "string"
+    const rejected = jsonObject(cue?.rejected_candidate);
+    const next = jsonObject(cue?.next_probe_candidate);
+    return cue?.todo_id === scope.todo
+      && typeof cue.source_finding_id === "string"
+      && (cue.proxy_order_reversed === true && typeof cue.comparison_candidate_ref === "string"
+        || !!question && typeof rejected?.candidate_ref === "string" && typeof rejected.evidence_ref === "string"
+          && (cue.proxy_order_reversed === true || typeof next?.candidate_ref === "string" && typeof next.label === "string"))
       && (!question || matchesQuestionYardstick(question.entry, cue));
   });
   if (index < 0) return undefined;
@@ -1433,6 +1439,8 @@ export function scopedReplanYardstickReversal(decision: JsonObject) {
     ["string", "boolean", "number"].includes(typeof cue[field]));
   if (question && typeof cue.node_id === "string") fields.push("node_id");
   if (question && typeof cue.method_id === "string") fields.push("method_id", "acceptance_ref");
+  if (jsonObject(cue.rejected_candidate)) fields.push("rejected_candidate", "comparison_cue");
+  if (jsonObject(cue.next_probe_candidate)) fields.push("next_probe_candidate");
   if (Array.isArray(cue.comparison_finding_ids) && cue.comparison_finding_ids.length > 0
       && cue.comparison_finding_ids.length <= 4 && cue.comparison_finding_ids.every(id => typeof id === "string")) {
     fields.push("comparison_finding_ids");
@@ -1552,7 +1560,7 @@ function initialContextReadGroups(context: JsonObject, decisionFields: readonly 
   const inlineReplan = replanRequired && !stagedReview && context.schema_version === "loopx_turn_envelope_v1";
   const inlineVision = inlineReplan
     && object(replan?.writeback_contract)?.preferred_input === "evidence_linked_vision_path";
-  let replanReversal: ReturnType<typeof scopedReplanYardstickReversal>;
+  let replanComparison: ReturnType<typeof scopedReplanYardstickComparison>;
   if (replanRequired && stagedReview) {
     include("replan_action_packet", "review");
     include("replan_action_packet", "guidance");
@@ -1584,7 +1592,7 @@ function initialContextReadGroups(context: JsonObject, decisionFields: readonly 
       include("autonomous_replan_obligation", "replan_context", "context_id");
       if (Array.isArray(obligation.triggers)) obligation.triggers.forEach((_trigger, index) =>
         include("autonomous_replan_obligation", "triggers", index, "kind"));
-      replanReversal = scopedReplanYardstickReversal(context);
+      replanComparison = scopedReplanYardstickComparison(context);
     }
   }
   const cli = object(interaction.cli_channel), planPath = SETTLEMENT_PLAN_PATH;
@@ -1663,6 +1671,7 @@ function initialContextReadGroups(context: JsonObject, decisionFields: readonly 
     include(...metaGoal.path, "meta_goal");
     include(...metaGoal.path, "decision_ref");
     if (metaGoal.entry.question_ref) include(...metaGoal.path, "question_ref");
+    if (metaGoal.entry.current_passing_verification_ref) include(...metaGoal.path, "current_passing_verification_ref");
     const evidence = metaGoal.entry.evidence as JsonObject[];
     evidence.forEach((row, index) => {
       if (row.verification_result) {
@@ -1671,8 +1680,8 @@ function initialContextReadGroups(context: JsonObject, decisionFields: readonly 
       }
     });
   }
-  if (replanReversal) {
-    for (const field of replanReversal.fields) include(...replanReversal.path, field);
+  if (replanComparison) {
+    for (const field of replanComparison.fields) include(...replanComparison.path, field);
   }
   if (metaGoal) {
     (metaGoal.entry.evidence as JsonObject[]).forEach((row, index) => {

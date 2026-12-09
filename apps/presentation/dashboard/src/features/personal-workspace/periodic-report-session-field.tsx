@@ -14,8 +14,8 @@ async function read<T>(url: string, signal: AbortSignal): Promise<T> {
 }
 
 /** Select an existing original Session; never create, resume or retarget one. */
-export function PeriodicReportSessionField({goalId, route, zh, disabled, revision, onChange}: {
-  goalId: string; route: string; zh: boolean; disabled: boolean; revision: string;
+export function PeriodicReportSessionField({goalId, route, reviewRequired, zh, disabled, revision, onChange}: {
+  goalId: string; route: string; reviewRequired: boolean; zh: boolean; disabled: boolean; revision: string;
   onChange: (route: string) => void;
 }) {
   const id = useId();
@@ -25,6 +25,7 @@ export function PeriodicReportSessionField({goalId, route, zh, disabled, revisio
   const [retry, setRetry] = useState(0);
   const [report, setReport] = useState<Report | null>(null);
   const [reportFailed, setReportFailed] = useState(false);
+  const useDefault = reviewRequired && !route;
   const local = route.startsWith("managed-session:");
   const selectedId = local ? route.slice("managed-session:".length) : "";
 
@@ -45,7 +46,11 @@ export function PeriodicReportSessionField({goalId, route, zh, disabled, revisio
   useEffect(() => {
     const controller = new AbortController();
     setReport(null); setReportFailed(false);
-    if (selectedId && !disabled) {
+    if (useDefault && !disabled) {
+      void read<Report>(`/api/chat/report-review-destination?${new URLSearchParams({goal_id: goalId})}`, controller.signal)
+        .then(value => {if (!controller.signal.aborted) setReport(value);})
+        .catch(() => {if (!controller.signal.aborted) setReportFailed(true);});
+    } else if (selectedId && !disabled) {
       void read<{report?: Report}>(`/api/chat/sessions/${encodeURIComponent(selectedId)}/native-turn`, controller.signal)
         .then(value => {if (!controller.signal.aborted) {
           if (!value.report) throw new Error("Report readback unavailable");
@@ -53,13 +58,14 @@ export function PeriodicReportSessionField({goalId, route, zh, disabled, revisio
         }}).catch(() => {if (!controller.signal.aborted) setReportFailed(true);});
     }
     return () => controller.abort();
-  }, [selectedId, goalId, revision, disabled, retry]);
+  }, [selectedId, useDefault, goalId, revision, disabled, retry]);
 
   return <div className="personal-capability-fields" style={{gridTemplateColumns: "minmax(0, 1fr)"}}>
     <label htmlFor={id}><span>{zh ? "报告接收会话" : "Report conversation"}</span>
-      <select id={id} disabled={disabled || loading || failed} value={local ? route : route ? "other" : ""}
+      <select id={id} disabled={disabled || !reviewRequired && (loading || failed)} value={local ? route : route ? "other" : ""}
         onChange={event => onChange(event.target.value === "other" ? (local ? "weekly-report" : route || "weekly-report") : event.target.value)}>
-        <option value="" disabled>{loading ? (zh ? "正在读取原会话…" : "Reading original conversations…")
+        <option value="" disabled={!reviewRequired}>{reviewRequired ? (zh ? "已授权的 LoopX 管家" : "Authorized LoopX Steward")
+          : loading ? (zh ? "正在读取原会话…" : "Reading original conversations…")
           : zh ? "选择现有 Agent 会话" : "Choose an existing Agent conversation"}</option>
         {sessions.map(session => <option key={session.session_id} value={`managed-session:${session.session_id}`}>
           {session.managed_agent_id} · {session.title || (zh ? "原会话" : "Original conversation")}
@@ -74,13 +80,17 @@ export function PeriodicReportSessionField({goalId, route, zh, disabled, revisio
       <input value={route} disabled={disabled} onChange={event => onChange(event.target.value)} />
     </label> : null}
     {failed ? <span role="alert">{zh ? "无法读取原会话，未更换接收位置。" : "Original conversations could not be read; the destination is retained."}</span>
-      : !loading && !sessions.length ? <span role="status">{zh ? "此 Goal 尚无已绑定的 Agent 会话。" : "This Goal has no bound Agent conversation."}</span> : null}
+      : !useDefault && !loading && !sessions.length ? <span role="status">{zh ? "此 Goal 尚无已绑定的 Agent 会话。" : "This Goal has no bound Agent conversation."}</span> : null}
     {failed || reportFailed ? <button type="button" disabled={disabled} onClick={() => setRetry(value => value + 1)}>
       {zh ? "重新读取" : "Read again"}</button> : null}
     {reportFailed ? <span role="status">{zh ? "报告执行与送达状态暂时未知。" : "Report execution and delivery are currently unknown."}</span> : null}
     {report ? <span role={report.available ? "status" : "alert"}>
-      {!report.available ? (zh ? "原会话不可用，定时报告不能执行。" : "The original conversation is unavailable; scheduled reports cannot run.")
-        : !report.configured ? (zh ? "保存后在所选原会话接收报告。" : "Save to receive reports in the selected original conversation.")
+      {!report.available ? (useDefault
+        ? (zh ? "此 Goal 暂无获授权的管家会话。" : "This Goal has no authorized Steward conversation.")
+        : (zh ? "原会话不可用，定时报告不能执行。" : "The original conversation is unavailable; scheduled reports cannot run."))
+        : !report.configured ? (useDefault
+          ? (zh ? "设置时间并保存后，管家会接收定时审阅材料。" : "Set a time and save to send scheduled reviews to the Steward.")
+          : (zh ? "保存后在所选原会话接收报告。" : "Save to receive reports in the selected original conversation."))
         : !report.enabled ? (zh ? "定时报告已暂停。" : "Scheduled reports are paused.")
         : report.scheduled === false ? (zh ? "已启用，请设置日历汇报时间。" : "Enabled; set a calendar report time.")
         : report.publication_verified ? (zh ? "本期报告已在原会话完整读回。" : "This period’s full report was read back in the original conversation.")

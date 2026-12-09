@@ -17,6 +17,17 @@ import {readTurnSelectionRejection} from "../turn_driver/selection_rejection.ts"
 import {EffectiveAction} from "../quota/effective_action.generated.ts";
 import {projectTurnBoundary, turnPlanWorkSource} from "../quota/turn_envelope.ts";
 import {projectGoalCreationExecutionRequest} from "../goals/creation_execution.ts";
+import {
+  evaluateDelegationObservation,
+  normalizeDelegationFilter,
+  planStewardMonitorPresets,
+  projectStewardMonitorPresets,
+  STEWARD_MONITOR_MAX_CADENCE_MINUTES,
+  STEWARD_MONITOR_MIN_CADENCE_MINUTES,
+  STEWARD_STANDARD_MONITOR_PRESETS,
+} from "./steward_monitor_presets.ts";
+
+export {projectStewardMonitorPresets, STEWARD_STANDARD_MONITOR_PRESETS};
 
 /** A stopped observation may get a new Chat carrier for the same native
  * identity. After a recovery starts, only another proven process restart or a
@@ -355,7 +366,7 @@ function admitReportSelectionRecovery(params: JsonObject, request: JsonObject, s
       && JSON.stringify(requireJsonObject(observed.response, "probe response").native_loopx) === JSON.stringify(result))
     || journal.schema_version !== "loopx_turn_journal_v0" || !ENVELOPED_SHA256_PATTERN.test(String(journal.turn_key))
     || journal.goal_id !== envelope.goal_id || journal.host_attempt_count !== 1
-    || host.kind !== "codex-app-server" || host.executable !== "built-in"
+    || host.kind !== request.host || host.executable !== "built-in"
     || inspection.schema_version !== "loopx_turn_journal_inspection_v1" || inspection.ok !== true
     || inspection.goal_matches !== true || inspection.owner_matches !== true || inspection.turn_key_matches !== true
     || inspection.journal_consistent !== true
@@ -410,6 +421,27 @@ function admitReportSelectionRecovery(params: JsonObject, request: JsonObject, s
   }
 }
 
+const OAR_MANAGED_AGENT_ENDPOINTS = new Set(["agy-cli"]);
+
+function managedSessionHostForSession(session: JsonObject): "codex-app-server" | "oar" | null {
+  if (
+    session.agent_id === "codex"
+    && session.executor_endpoint_id === "codex"
+    && session.adapter_kind === "codex_app_server"
+  ) {
+    return "codex-app-server";
+  }
+  if (
+    typeof session.agent_id === "string"
+    && OAR_MANAGED_AGENT_ENDPOINTS.has(session.agent_id)
+    && session.executor_endpoint_id === session.agent_id
+    && session.adapter_kind === "oar_runtime"
+  ) {
+    return "oar";
+  }
+  return null;
+}
+
 /** Registration and current Goal lifetime are observed by the host, never by
  * a message or the selected executor/model. This creates no scheduling grant. */
 export function admitManagedSessionIdentity(params: JsonObject): JsonObject {
@@ -429,10 +461,11 @@ export function admitManagedSessionIdentity(params: JsonObject): JsonObject {
   }
   if (params.session != null) {
     const session = requireJsonObject(params.session, "original managed Session");
+    const sessionHost = managedSessionHostForSession(session);
     if (resolveConversationScope(session).kind !== "owner_goal"
         || session.project_context != null || session.steward_context != null
-        || session.session_mode !== "managed_runtime" || session.agent_id !== "codex" || session.executor_endpoint_id !== "codex"
-        || session.adapter_kind !== "codex_app_server" || session.upstream_mode === "goal"
+        || session.session_mode !== "managed_runtime" || sessionHost === null
+        || session.upstream_mode === "goal"
         || session.status === "closed" || session.goal_id !== goal.goal_id
         || (session.goal_instance_id ?? null) !== goal.goal_instance_id
         || session.managed_agent_id !== identity.managed_agent_id
@@ -454,6 +487,10 @@ export function admitManagedSessionTurn(params: JsonObject): JsonObject {
   const actor = requireJsonObject(request.actor, "managed Session actor");
   const turn = params.turn == null ? null : requireJsonObject(params.turn, "current Chat Turn");
   admitManagedSessionIdentity({...params, managed_agent_id: actor.agent_id, workspace_path: goal.workspace_path});
+  const expectedHost = managedSessionHostForSession(session);
+  if (expectedHost === null) {
+    throw new EffectRuntimeRequestError("the original managed Agent Session identity is unavailable");
+  }
   const fields = ["schema_version", "goal_id", "goal_instance_id", "agent_id", "session_id", "workspace_path"];
   if (Object.keys(actor).some(key => !fields.includes(key))
       || actor.schema_version !== "loopx_managed_session_actor_v0"
@@ -473,7 +510,7 @@ export function admitManagedSessionTurn(params: JsonObject): JsonObject {
     ...(reportWork ? ["report_window_id", "report_subscription_revision", "report_quota_recovery", "report_timeout_recovery"] : []),
     ...(scheduledWork ? ["schedule_window_id", "schedule_subscription_revision"] : [])];
   if (Object.keys(request).some(key => !requestFields.includes(key))
-      || request.operation !== "native_turn" || request.host !== "codex-app-server" || !["native_turn", "monitor", "report", "scheduled_task"].includes(String(request.work_kind))
+      || request.operation !== "native_turn" || request.host !== expectedHost || !["native_turn", "monitor", "report", "scheduled_task"].includes(String(request.work_kind))
       || request.validation_command !== null
       || typeof request.turn_instance_id !== "string" || !/^[A-Za-z0-9._:-]{1,160}$/.test(request.turn_instance_id)
       || request.todo_id !== null && (typeof request.todo_id !== "string" || !/^todo_[A-Za-z0-9_-]{1,100}$/.test(request.todo_id))) {
@@ -573,7 +610,7 @@ export function admitManagedSessionTurn(params: JsonObject): JsonObject {
   admitReportSelectionRecovery(params, request, session.session_id);
   admitReportQuotaRecovery(params, request, session);
   admitReportTimeoutRecovery(params, request, session);
-  return {actor, workspace_path: goal.workspace_path, host: "codex-app-server", observation_only: observationOnly};
+  return {actor, workspace_path: goal.workspace_path, host: expectedHost, observation_only: observationOnly};
 }
 
 /** Both original conversation hosts use the native journal's no-model recovery. */
@@ -756,10 +793,11 @@ export function admitStewardManagedTurn(params: JsonObject): JsonObject {
     throw new EffectRuntimeRequestError("the original prepared steward Goal must be active");
   }
   const request = requireJsonObject(params.request, "native steward Turn request");
+  const expectedHost = managedSessionHostForSession(current.session) ?? "codex-app-server";
   const fields = ["operation", "host", "actor", "turn_instance_id", "todo_id", "validation_command", "work_kind",
     "monitor_deadline", "monitor_lease_version", "monitor_restart_recovery", "report_window_id", "report_subscription_revision", "resume_turn_key", "report_quota_recovery", "report_timeout_recovery"];
   if (Object.keys(request).some(key => !fields.includes(key))
-      || request.operation !== "native_turn" || request.host !== "codex-app-server"
+      || request.operation !== "native_turn" || request.host !== expectedHost
       || ![undefined, "native_turn", "monitor", "report"].includes(request.work_kind as string | undefined)
       || JSON.stringify(normalizeStewardManagedActor(request.actor)) !== JSON.stringify(current.actor)
       || typeof request.turn_instance_id !== "string" || !/^[A-Za-z0-9._:-]{1,160}$/.test(request.turn_instance_id)
@@ -916,7 +954,7 @@ export function admitStewardManagedTurn(params: JsonObject): JsonObject {
       refreshScope = Boolean(knownSelfRegistration);
     }
   }
-  return {actor: current.actor, workspace_path: current.workspace, host: "codex-app-server",
+  return {actor: current.actor, workspace_path: current.workspace, host: expectedHost,
     refresh_original_scope: refreshScope, observation_only: observationOnly,
     ...(rebindContext ? {context_rebind_required: true} : {})};
 }
@@ -940,27 +978,35 @@ function isStewardNativeMonitorTodo(row: JsonObject): boolean {
 /** The monitor Todo is the configuration authority; the binding stores no toggle. */
 export function planStewardMonitor(params: JsonObject): JsonObject {
   const current = stewardManagedBasis(params, true);
-  if (!current.actor || !current.goal || params.operation === "enable" && params.goal_active !== true) {
+  if (!current.actor || !current.goal || (params.operation === "enable" && params.presets == null && params.goal_active !== true)) {
     throw new EffectRuntimeRequestError("prepare the original active steward first");
   }
   if (!["enable", "pause"].includes(String(params.operation))
       || !Number.isSafeInteger(params.cadence_minutes)
-      || Number(params.cadence_minutes) < 30 || Number(params.cadence_minutes) > 1440
+      || Number(params.cadence_minutes) < STEWARD_MONITOR_MIN_CADENCE_MINUTES
+      || Number(params.cadence_minutes) > STEWARD_MONITOR_MAX_CADENCE_MINUTES
       || !Array.isArray(params.todos)) {
-    throw new EffectRuntimeRequestError("select a monitor operation and a cadence of 30..1440 minutes");
+    throw new EffectRuntimeRequestError(
+      `select a monitor operation and a cadence of ${STEWARD_MONITOR_MIN_CADENCE_MINUTES}..${STEWARD_MONITOR_MAX_CADENCE_MINUTES} minutes`,
+    );
   }
-  const matches = params.todos.map(value => requireJsonObject(value, "native Todo"))
-    .filter(row => row.target_key === STEWARD_MONITOR_TARGET);
-  if (matches.length > 1 || matches.some(row => !isStewardMonitorTodo(row) || !["open", "blocked"].includes(String(row.status)))) {
-    throw new EffectRuntimeRequestError("the native steward monitor is ambiguous or belongs to another owner");
-  }
-  const todo = matches[0] ?? null;
+  const todos = params.todos.map(value => requireJsonObject(value, "native Todo"));
+  const {primaryTodo, plannedPresets} = planStewardMonitorPresets({
+    actor: current.actor,
+    operation: String(params.operation),
+    cadence_minutes: Number(params.cadence_minutes),
+    todos,
+    presets: params.presets,
+    enable_standard_presets: params.enable_standard_presets,
+    authorized_goals: params.authorized_goals,
+    goal_active: params.goal_active === true,
+  });
   const planId = createHash("sha256").update(JSON.stringify([
-    current.actor, params.operation, params.cadence_minutes, todo,
+    current.actor, params.operation, params.cadence_minutes, primaryTodo, plannedPresets,
   ])).digest("hex");
   return {schema_version: "loopx_steward_monitor_plan_v0", plan_id: planId,
     actor: current.actor, operation: params.operation, cadence_minutes: params.cadence_minutes,
-    target_key: STEWARD_MONITOR_TARGET, todo, model_invoked: false};
+    target_key: STEWARD_MONITOR_TARGET, todo: primaryTodo, presets: plannedPresets, model_invoked: false};
 }
 
 /** Hash observed material fields, not collection clocks or the monitor's own bookkeeping. */
@@ -1018,7 +1064,9 @@ function normalizeRepositorySlug(value: unknown, label: string): string {
 export function normalizeStewardSignalMonitorScope(value: unknown): JsonObject | null {
   if (value === undefined || value === null) return null;
   const scope = requireJsonObject(value, "steward monitor signal scope");
-  const allowedKeys = new Set(["schema_version", "include_portfolio", "include_inbox", "repositories", "pr_filter"]);
+  const allowedKeys = new Set([
+    "schema_version", "include_portfolio", "include_inbox", "repositories", "pr_filter", "delegation_filter",
+  ]);
   for (const key of Object.keys(scope)) {
     if (!allowedKeys.has(key)) {
       throw new EffectRuntimeRequestError(`unsupported signal_scope field: ${key}`);
@@ -1110,12 +1158,16 @@ export function normalizeStewardSignalMonitorScope(value: unknown): JsonObject |
     }
     normalizedFilter = nextFilter;
   }
+  const normalizedDelegationFilter = scope.delegation_filter !== undefined && scope.delegation_filter !== null
+    ? normalizeDelegationFilter(scope.delegation_filter)
+    : null;
   return {
     schema_version: SIGNAL_SCOPE_SCHEMA,
     include_portfolio: includePortfolio,
     include_inbox: includeInbox,
     ...(normalizedRepositories !== null ? { repositories: normalizedRepositories } : {}),
     ...(normalizedFilter !== null ? { pr_filter: normalizedFilter } : {}),
+    ...(normalizedDelegationFilter !== null ? { delegation_filter: normalizedDelegationFilter } : {}),
   };
 }
 
@@ -1623,6 +1675,19 @@ export function observeStewardSignalMonitor(params: JsonObject): JsonObject {
     }
   }
   const prFilter = signalScope === null ? null : jsonObject(signalScope.pr_filter);
+  const delegationFilter = signalScope === null ? null : jsonObject(signalScope.delegation_filter);
+  const delegationSnapshot = params.delegation_snapshot == null ? null
+    : requireJsonObject(params.delegation_snapshot, "delegation signal");
+  const delegationEval = delegationFilter !== null
+    ? evaluateDelegationObservation(
+      delegationSnapshot,
+      delegationFilter,
+      params.observed_at ?? delegationSnapshot?.observed_at ?? repo?.observed_at,
+    )
+    : null;
+  if (delegationEval?.observationIncomplete) {
+    return incompleteObservation;
+  }
   const rawMinStalledHours = prFilter?.min_stalled_hours;
   const usesStalledAgeFilter = typeof rawMinStalledHours === "number"
     && Number.isFinite(rawMinStalledHours)
@@ -1658,6 +1723,7 @@ export function observeStewardSignalMonitor(params: JsonObject): JsonObject {
       portfolio_hash: includePortfolio ? (portfolio?.result_hash ?? null) : null,
       inbox_items: includeInbox ? inboxItems : [],
       repository_items: hashedRepoItems,
+      ...(delegationEval !== null ? { delegation_buckets: delegationEval.hashedBuckets } : {}),
     };
   const clocks = new Set(["snapshot_id", "portfolio_snapshot_id", "collected_at",
     "collection_completed_at", "generated_at", "evaluated_at", "age_seconds", "observed_at"]);
@@ -1675,13 +1741,30 @@ export function observeStewardSignalMonitor(params: JsonObject): JsonObject {
     ? buildApprovalSourceBuckets(scopedRepoItems, multiRepo)
     : null;
   const resultHash = "sha256:" + createHash("sha256").update(JSON.stringify(canonical(facts))).digest("hex");
+  const pureDelegationBaseline =
+    delegationEval !== null
+    && previousHash === null
+    && !includePortfolio
+    && !includeInbox
+    && hashedRepoItems === null;
+  const materialChange = pureDelegationBaseline
+    ? (
+      delegationEval.buckets.newly_concluded.length
+      + delegationEval.buckets.stalled_unacknowledged.length
+      + delegationEval.buckets.stalled_in_flight.length
+    ) > 0
+    : previousHash !== resultHash;
   return {
     result_hash: resultHash,
-    material_change: previousHash !== resultHash,
+    material_change: materialChange,
     observation_incomplete: false,
     own_monitor_bookkeeping_excluded: true,
     ...(scopedRepoItems !== null ? { scoped_repository_items: scopedRepoItems } : {}),
     ...(approvalSourceBuckets !== null ? { approval_source_buckets: approvalSourceBuckets } : {}),
+    ...(delegationEval !== null ? {
+      delegation_buckets: delegationEval.buckets,
+      delegation_summary: delegationEval.summary,
+    } : {}),
   };
 }
 
@@ -1745,21 +1828,58 @@ export function canonicalNativeTaskSandboxPolicy(params: JsonObject): JsonObject
   const validation = requireJsonObject(params.validation, "current Task validation plan");
   const identity = requireJsonObject(authority._work_identity, "checked original work identity");
   const preparation = requireJsonObject(authority.execution_preparation, "original Task execution preparation");
-  const observationOnly = validation.state === "unbound" && validation.reason === "no_declaration"
+  const undeclaredTask = validation.state === "unbound" && validation.reason === "no_declaration"
     && validation.source === null && validation.canonical_done === false
     && Array.isArray(validation.effects) && validation.effects.length === 0;
-  if (!(params.host === "codex-app-server" && actor.schema_version === "loopx_managed_session_actor_v0"
+  const hostSupported = params.host === "codex-app-server" || params.host === "oar";
+  if (!(hostSupported && actor.schema_version === "loopx_managed_session_actor_v0"
     && typeof actor.workspace_path === "string" && actor.workspace_path.length > 0
     && identity.goal_id === actor.goal_id && identity.agent_id === actor.agent_id
     && identity.todo_id === validation.todo_id && preparation.todo_id === validation.todo_id
     && preparation.agent_id === actor.agent_id && preparation.state === "ready"
     && preparation.delivery_allowed === true && authority.should_run === true
-    && authority.normal_delivery_allowed === true && (validation.state === "ready" || observationOnly))) {
+    && authority.normal_delivery_allowed === true && (validation.state === "ready" || undeclaredTask))) {
     throw new EffectRuntimeRequestError("native host policy requires the original admitted Task, validation and execution lease");
   }
-  const approval = jsonObject(projectTurnBoundary(authority).checkpointed_boundary_authority);
+  const boundary = projectTurnBoundary(authority);
+  const approval = jsonObject(boundary.checkpointed_boundary_authority);
+  if (params.host === "oar") {
+    // OAR Antigravity cannot enforce Codex readOnly/workspaceWrite sandboxes;
+    // require the exact active execution lease and disclose unrestricted_explicit honestly.
+    // Because the owner already opened the OAR Antigravity session explicitly with
+    // unrestricted_explicit and authority.normal_delivery_allowed === true, grant
+    // workspace_write unless the Goal boundary explicitly sets write_scope: [] read-only
+    // or the active lease restricts write_scopes to a narrower non-wildcard scope.
+    if (params.oar_runtime_id !== "antigravity") {
+      throw new EffectRuntimeRequestError("native OAR host policy requires antigravity unrestricted_explicit runtime");
+    }
+    const lease = requireJsonObject(params.task_lease, "current original Task write lease");
+    if (lease.schema_version !== "task_lease_v0" || lease.status !== "active"
+        || lease.goal_id !== actor.goal_id || lease.todo_id !== validation.todo_id || lease.owner !== actor.agent_id
+        || !Number.isSafeInteger(lease.version) || Number(lease.version) < 1
+        || !Array.isArray(lease.write_scopes)) {
+      throw new EffectRuntimeRequestError("native Task writes require the same current execution lease");
+    }
+    const paths = actor.workspace_path.startsWith("/") ? posix : win32;
+    if (!paths.isAbsolute(actor.workspace_path)) {
+      throw new EffectRuntimeRequestError("native filesystem policy requires the original absolute workspace");
+    }
+    const workspace = paths.resolve(actor.workspace_path);
+    const explicitReadOnlyBoundary = Array.isArray(boundary.write_scope) && boundary.write_scope.length === 0;
+    const hasWorkspaceWriteGrant = !explicitReadOnlyBoundary
+      && (lease.write_scopes.length === 0 || lease.write_scopes.includes("**"));
+    return {
+      type: "unrestricted_explicit",
+      permissionMode: "unrestricted_explicit",
+      oarRuntimeId: "antigravity",
+      sandboxEnforced: false,
+      readOnlyEnforced: false,
+      workspacePath: workspace,
+      admittedWriteScope: hasWorkspaceWriteGrant ? "workspace_write" : "read_only_advisory",
+    };
+  }
   const readonly = {type: "readOnly", networkAccess: false};
-  if (!observationOnly && (approval?.schema_version !== "checkpointed_boundary_authority_v0"
+  if (!undeclaredTask && (approval?.schema_version !== "checkpointed_boundary_authority_v0"
       || !Array.isArray(approval.active_write_scope) || approval.active_write_scope.length === 0)) return readonly;
   const lease = requireJsonObject(params.task_lease, "current original Task write lease");
   if (lease.schema_version !== "task_lease_v0" || lease.status !== "active"
@@ -1768,7 +1888,8 @@ export function canonicalNativeTaskSandboxPolicy(params: JsonObject): JsonObject
       || !Array.isArray(lease.write_scopes)) {
     throw new EffectRuntimeRequestError("native Task writes require the same current execution lease");
   }
-  if (observationOnly) return readonly;
+  if (approval?.schema_version !== "checkpointed_boundary_authority_v0"
+      || !Array.isArray(approval.active_write_scope) || approval.active_write_scope.length === 0) return readonly;
   const paths = actor.workspace_path.startsWith("/") ? posix : win32;
   if (!paths.isAbsolute(actor.workspace_path)) {
     throw new EffectRuntimeRequestError("native filesystem policy requires the original absolute workspace");
@@ -1776,7 +1897,7 @@ export function canonicalNativeTaskSandboxPolicy(params: JsonObject): JsonObject
   const workspace = paths.resolve(actor.workspace_path);
   // Empty legacy inventories retain their already explicit Goal-wide grant.
   // Fresh writable creations declare the reviewed scope on their original Task.
-  if (!Array.isArray(approval?.active_write_scope) || !approval.active_write_scope.includes("**")
+  if (!approval.active_write_scope.includes("**")
       || lease.write_scopes.length > 0 && !lease.write_scopes.includes("**")) return readonly;
   return {type: "workspaceWrite", writableRoots: [workspace], networkAccess: false,
     excludeTmpdirEnvVar: true, excludeSlashTmp: true};

@@ -8,6 +8,8 @@ outcomes, native abort, and session cleanup.
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
+from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from pathlib import Path
 import shutil
@@ -16,11 +18,12 @@ from typing import Any, Callable
 import uuid
 
 from ..chat import VisibleResponseStreamFilter, _turn_prompt, parse_agent_response
-from ..chat_agent import CodexChatAgentError, _host_tool_gate
+from ..chat_agent import CodexChatAgentError, CodexChatTimeoutError, _host_tool_gate
 from ..hosts.oar_client import (
     OAR_TERMINAL_SESSION_REJECTIONS,
     OarHostError,
     OarSessionClient,
+    _bound_live_status,
     default_oar_client,
     is_oar_root_event,
     oar_session_is_live,
@@ -96,11 +99,15 @@ class OarChatAdapter:
     service_tier: str | None = None
     resumed: bool = False
     permission_mode: str = "read_only"
+    idle_timeout_sec: float | None = 600.0
+    hard_timeout_sec: float | None = None
     oar_client: OarSessionClient | None = None
     oar_scripted_turns: list[dict[str, Any]] | None = None
     _oar_session_key: str | None = field(default=None, init=False, repr=False)
     _turns: OarChatTurns = field(default_factory=OarChatTurns, init=False, repr=False)
     _unhealthy: bool = field(default=False, init=False, repr=False)
+    _turn_prompt_primed: bool = field(default=False, init=False, repr=False)
+    _launch_guard: Callable[[], AbstractContextManager[None]] | None = field(default=None, init=False, repr=False)
     lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
 
     @property
@@ -131,6 +138,8 @@ class OarChatAdapter:
         model: str | None = None,
         reasoning_effort: str | None = None,
         permission_mode: str = "read_only",
+        idle_timeout_sec: float | None = 600.0,
+        hard_timeout_sec: float | None = None,
         oar_client: OarSessionClient | None = None,
         oar_scripted_turns: list[dict[str, Any]] | None = None,
     ) -> "OarChatAdapter":
@@ -159,6 +168,8 @@ class OarChatAdapter:
             requested_reasoning_effort=reasoning_effort,
             resumed=bool(resume_thread_id),
             permission_mode=permission_mode,
+            idle_timeout_sec=idle_timeout_sec,
+            hard_timeout_sec=hard_timeout_sec,
             oar_client=oar_client,
             oar_scripted_turns=oar_scripted_turns,
         )
@@ -171,9 +182,11 @@ class OarChatAdapter:
         return {
             "adapter_kind": "oar_runtime",
             "oar_runtime_id": self.runtime_id,
+            "permission_mode": self.permission_mode,
             "streaming": True,
             "resume": True,
             "interrupt": True,
+            "steering": True,
             "tool_calls": True,
         }
 
@@ -223,14 +236,174 @@ class OarChatAdapter:
                 self.service_tier = observed_tier.strip()
             return client, self._oar_session_key
 
-    def start_turn(self, message: str, event_sink: EventSink) -> dict[str, Any]:
-        with self._turns.start() as turn:
-            return self._run_turn(message, event_sink, turn)
+    def _validate_native_task_policy(self, policy: Mapping[str, object]) -> dict[str, Any]:
+        if self._launch_guard is None:
+            raise ValueError("native Task transport requires the current host launch guard")
+        if self.permission_mode != "unrestricted_explicit":
+            raise ValueError(
+                "OAR native Task transport requires an explicitly authorized unrestricted_explicit session"
+            )
+        if not (self.runtime_id == "antigravity" or (self.runtime_id == "scripted" and self.oar_client is not None)):
+            raise ValueError(
+                f"OAR runtime '{self.runtime_id}' is not authorized for managed native Task execution"
+            )
+        if not isinstance(policy, Mapping):
+            raise ValueError("native Task policy must be a mapping")
+        if (
+            policy.get("type") != "unrestricted_explicit"
+            or policy.get("permissionMode") != "unrestricted_explicit"
+            or policy.get("sandboxEnforced") is not False
+            or policy.get("readOnlyEnforced") is not False
+        ):
+            raise ValueError(
+                "OAR Antigravity native Task transport cannot enforce Codex readOnly/workspaceWrite sandboxes; "
+                "require explicit unrestricted_explicit policy disclosure"
+            )
+        workspace_raw = policy.get("workspacePath")
+        if workspace_raw is not None:
+            if not isinstance(workspace_raw, str) or not workspace_raw.strip():
+                raise ValueError("native Task policy workspacePath must be a non-empty path")
+            if Path(workspace_raw).resolve() != self.work_dir.resolve():
+                raise ValueError("native Task policy workspacePath does not match the bound OAR session workspace")
+        policy_runtime = policy.get("oarRuntimeId")
+        if policy_runtime is not None and self.runtime_id != "scripted" and policy_runtime != self.runtime_id:
+            raise ValueError("native Task policy oarRuntimeId does not match the bound OAR session runtime")
+        return {
+            "type": "unrestricted_explicit",
+            "permissionMode": "unrestricted_explicit",
+            "oarRuntimeId": str(policy_runtime or self.runtime_id),
+            "sandboxEnforced": False,
+            "readOnlyEnforced": False,
+            "workspacePath": str(self.work_dir.resolve()),
+            **(
+                {"admittedWriteScope": str(policy["admittedWriteScope"])}
+                if isinstance(policy.get("admittedWriteScope"), str) and policy["admittedWriteScope"]
+                else {}
+            ),
+        }
 
-    def _run_turn(self, message: str, event_sink: EventSink, turn: OarChatTurn) -> dict[str, Any]:
+    def start_turn(self, message: str, event_sink: EventSink | None = None) -> dict[str, Any]:
+        with self._turns.start() as turn:
+            return self._run_turn(message, event_sink, turn, launch_guard=self._launch_guard)
+
+    def start_native_task_turn(
+        self,
+        message: str,
+        event_sink: EventSink | None,
+        policy: Mapping[str, object],
+    ) -> dict[str, Any]:
+        """Transport one Core-admitted native Task through the current launch guard.
+
+        OAR Antigravity has no verified native readOnly/workspaceWrite sandbox,
+        so this method enforces explicit ``unrestricted_explicit`` policy
+        disclosure and rejects Codex sandbox policy claims fail-closed.
+        """
+        text = str(message or "")
+        if not text.strip():
+            raise ValueError("user message is required")
+        disclosure = self._validate_native_task_policy(policy)
+        with self._turns.start() as turn:
+            return self._run_turn(
+                text,
+                event_sink,
+                turn,
+                raw_prompt=True,
+                launch_guard=self._launch_guard,
+                sandbox_disclosure=disclosure,
+            )
+
+    def steer_turn(
+        self,
+        message: str,
+        expected_turn_id: str,
+        client_message_id: str | None = None,
+    ) -> dict[str, str]:
+        """Deliver steering input via ``OarSessionClient.steer_or_queue``.
+
+        Honestly reports whether the runtime accepted mid-turn steering
+        (``landed="steered"``) or queued the input for the next turn
+        (``landed="queued"``) without faking mid-turn interruption.
+        """
+        text = str(message or "").strip()
+        selected = str(expected_turn_id or "").strip()
+        if not text or not selected:
+            raise ValueError("steering requires a message and expected active turn id")
+        current = self._turns.current_id()
+        if not current or current != selected:
+            raise _oar_chat_error(
+                self.display_name,
+                f"{self.display_name} steering target turn is no longer active.",
+                error_code="steer_turn_mismatch",
+                action="Send a new message or retry against the active turn.",
+            )
+        with self.lock:
+            session_key = self._oar_session_key
+            unhealthy = self._unhealthy
+            client = self.oar_client or default_oar_client()
+        if session_key is None or unhealthy:
+            raise _oar_chat_error(
+                self.display_name,
+                f"{self.display_name} OAR session is unavailable for steering.",
+                error_code="steer_session_unavailable",
+                action="Reconnect or start a new session before retrying.",
+            )
+        try:
+            response = client.steer_or_queue(
+                session_key,
+                text,
+                input_id=client_message_id,
+                expected_turn_id=selected,
+                require_steer=False,
+            )
+        except OarHostError as exc:
+            raise _oar_chat_error(
+                self.display_name,
+                f"{self.display_name} steering was not delivered to turn '{selected}': {exc}",
+                error_code="steer_turn_mismatch" if exc.code == "oar_turn_mismatch" else "steer_rejected",
+                action="Send a new message or retry once the active turn settles.",
+            ) from exc
+        raw_result = response.get("result")
+        result = raw_result if isinstance(raw_result, dict) else {}
+        landed = str(result.get("landed") or "").strip()
+        confirmed_turn_id = str(response.get("turn_id") or "").strip()
+        if landed == "rejected":
+            reason = str(result.get("reason") or result.get("code") or "steering rejected")
+            raise _oar_chat_error(
+                self.display_name,
+                f"{self.display_name} rejected steering input: {reason}",
+                error_code="steer_rejected",
+                action="Send a new message or retry once the active turn settles.",
+            )
+        if landed not in {"steered", "queued"} or confirmed_turn_id != selected:
+            raise _oar_chat_error(
+                self.display_name,
+                f"{self.display_name} steering did not land on the expected active turn.",
+                error_code="steer_turn_mismatch",
+                action="Send a new message or retry against the active turn.",
+            )
+        return {
+            "turn_id": confirmed_turn_id,
+            "landed": landed,
+            "delivery_mode": "mid_turn_steer" if landed == "steered" else "queued_next_turn",
+        }
+
+    def _run_turn(
+        self,
+        message: str,
+        event_sink: EventSink | None,
+        turn: OarChatTurn,
+        *,
+        raw_prompt: bool = False,
+        launch_guard: Callable[[], AbstractContextManager[object]] | None = None,
+        sandbox_disclosure: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        emit: EventSink = event_sink if event_sink is not None else (lambda _kind, _payload: None)
         client, session_key = self._ensure_oar_session()
-        event_sink("turn.started", {"upstream_turn_id": turn.id})
-        event_sink("agent.phase", {"label": f"正在连接 {self.display_name}"})
+        started_payload: dict[str, Any] = {"upstream_turn_id": turn.id}
+        if sandbox_disclosure is not None:
+            started_payload["sandbox_policy"] = dict(sandbox_disclosure)
+        emit("turn.started", started_payload)
+        emit("agent.phase", {"label": f"正在连接 {self.display_name}"})
         parts: list[str] = []
         display_filter = VisibleResponseStreamFilter(protected_paths=[self.work_dir])
         visible_delta_count = 0
@@ -239,24 +412,65 @@ class OarChatAdapter:
             nonlocal visible_delta_count
             kind = str(event.get("kind") or "")
             if kind == "tool_call_started":
-                event_sink("agent.phase", {"label": f"{self.display_name} 正在调用工具"})
+                emit("agent.phase", {"label": f"{self.display_name} 正在调用工具"})
             elif kind == "reasoning":
-                event_sink("agent.phase", {"label": f"{self.display_name} 正在思考"})
+                emit("agent.phase", {"label": f"{self.display_name} 正在思考"})
             elif kind == "text_delta" and is_oar_root_event(event, self.session_id):
                 chunk = str(event.get("text") or "")
                 parts.append(chunk)
                 visible = display_filter.feed(chunk)
                 if visible:
                     visible_delta_count += 1
-                    event_sink("answer.delta", {"text": visible})
+                    emit("answer.delta", {"text": visible})
 
-        prompt = _turn_prompt(message, context_summary=self.context_summary)
+        runtime_profile = (
+            "trusted_owner"
+            if self.permission_mode == "unrestricted_explicit"
+            else "restricted"
+        )
+        prompt = (
+            message
+            if raw_prompt
+            else _turn_prompt(
+                message,
+                context_summary=self.context_summary,
+                runtime_profile=runtime_profile,
+                session_primed=self._turn_prompt_primed,
+            )
+        )
         try:
             prompt_result = turn.prompt(
-                client, session_key, lambda: {"sessionKey": session_key, "input": prompt},
-                on_event=on_stream_event, timeout=600.0,
+                client,
+                session_key,
+                lambda: {"sessionKey": session_key, "input": prompt},
+                on_event=on_stream_event,
+                timeout=self.hard_timeout_sec,
+                idle_timeout=self.idle_timeout_sec,
+                launch_guard=launch_guard,
             )
         except OarHostError as exc:
+            if exc.code == "oar_abort_unconfirmed":
+                self._unhealthy = True
+                raise self._unconfirmed_timeout_error(turn.id, cause=exc)
+            if exc.code in {"oar_prompt_timeout", "oar_idle_timeout"} or exc.failure_kind == "executor_timeout":
+                if not self._confirm_session_turn_stopped(client, session_key):
+                    turn.mark_unconfirmed(client, session_key)
+                    self._unhealthy = True
+                    raise self._unconfirmed_timeout_error(turn.id, cause=exc)
+                # Cancellation/terminal state is confirmed; keep the persistent
+                # OAR session healthy for subsequent turns.
+                hard_expired = exc.code != "oar_idle_timeout" and self.hard_timeout_sec is not None
+                error_code = "hard_timeout" if hard_expired else "idle_timeout"
+                summary = (
+                    f"{self.display_name} turn reached its hard time limit."
+                    if hard_expired
+                    else f"{self.display_name} turn stopped producing activity."
+                )
+                raise CodexChatTimeoutError(
+                    summary,
+                    error_code=error_code,
+                    gate=_host_tool_gate(summary, "Interrupt the turn or retry in the same session."),
+                ) from exc
             self._unhealthy = True
             raise _oar_chat_error(
                 self.display_name,
@@ -321,29 +535,64 @@ class OarChatAdapter:
                 f"{self.display_name} completed without returning an answer.",
                 error_code="provider_empty_response",
             )
+        if not raw_prompt:
+            self._turn_prompt_primed = True
         if not parts and result_text:
             visible = display_filter.feed(result_text)
             if visible:
                 visible_delta_count += 1
-                event_sink("answer.delta", {"text": visible})
+                emit("answer.delta", {"text": visible})
         visible_tail = display_filter.finish()
         if visible_tail:
             visible_delta_count += 1
-            event_sink("answer.delta", {"text": visible_tail})
+            emit("answer.delta", {"text": visible_tail})
         response = parse_agent_response(
             raw_response,
             protected_paths=[self.work_dir],
             team_plan_context=getattr(self, "team_plan_context", None),
         )
         self.resumed = True
-        event_sink("agent.phase", {"label": "正在整理回答"})
+        emit("agent.phase", {"label": "正在整理回答"})
         if visible_delta_count == 0:
-            event_sink("answer.delta", {"text": str(response.get("message") or "")})
-        event_sink("answer.final", {"response": response})
+            emit("answer.delta", {"text": str(response.get("message") or "")})
+        emit("answer.final", {"response": response})
         return response
 
+    def _confirm_session_turn_stopped(self, client: OarSessionClient, session_key: str) -> bool:
+        telemetry_fn = getattr(client, "session_telemetry", None)
+        if not callable(telemetry_fn):
+            return True
+        try:
+            telemetry = telemetry_fn(session_key, status_only=True, timeout=0.5)
+        except OarHostError as exc:
+            return exc.code in OAR_TERMINAL_SESSION_REJECTIONS
+        except (TimeoutError, OSError):
+            return False
+        if not isinstance(telemetry, dict):
+            return False
+        live = _bound_live_status(telemetry, session_key)
+        return (live is not None and live.get("kind") == "idle") or telemetry.get("exited") is True
+
+    def _unconfirmed_timeout_error(self, turn_id: str, *, cause: BaseException) -> CodexChatAgentError:
+        summary = (
+            f"{self.display_name} turn timed out and cancellation of turn '{turn_id}' remains unconfirmed."
+        )
+        err = _oar_chat_error(
+            self.display_name,
+            summary,
+            error_code="oar_abort_unconfirmed",
+            action="Inspect or interrupt the active turn before sending a new prompt; do not retry in this session until it stops.",
+        )
+        err.__cause__ = cause
+        return err
+
     def interrupt_turn(self, turn_id: str | None = None) -> None:
+        was_unconfirmed = self._turns.has_unconfirmed(turn_id)
         self._turns.interrupt(turn_id)
+        if was_unconfirmed and not self._turns.has_unconfirmed():
+            with self.lock:
+                if self._oar_session_key is not None:
+                    self._unhealthy = False
 
     def close_session(self) -> None:
         with self.lock:

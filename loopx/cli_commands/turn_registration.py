@@ -280,9 +280,14 @@ def register_turn_commands(
     )
     run_once.add_argument(
         "--oar-sandbox",
-        choices=["read-only", "workspace-write"],
+        choices=["read-only", "workspace-write", "danger-full-access"],
         default="workspace-write",
-        help="Permission posture enforced by LoopX session policy for --host oar (default: workspace-write).",
+        help=(
+            "Permission posture enforced by LoopX session policy for --host oar "
+            "(default: workspace-write). danger-full-access explicitly authorizes "
+            "unrestricted_explicit for runtimes without verified native sandbox "
+            "enforcement; callers must provide their own isolation."
+        ),
     )
     run_once.add_argument("--codex-model")
     run_once.add_argument(

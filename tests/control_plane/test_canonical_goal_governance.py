@@ -9,8 +9,8 @@ from canonical_authority_fixture import initialize_canonical_authority
 from test_goal_amendment_proposal import _write_fixture, _proposal, _admit, GOAL_ID
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
 from loopx.control_plane.coordination.local_authority import LocalCoordinationAuthorityUnavailable
-from loopx.control_plane.goals.shared_goal_work_source import project_shared_goal_alignment
-from loopx.control_plane.goals import shared_goal_work_source
+from loopx.cli_commands.shared_goal_alignment import project_shared_goal_alignment
+from loopx.cli_commands import shared_goal_alignment as cli_shared_goal_alignment
 from loopx.control_plane.testing.canary_harness import run_json_cli_result
 
 
@@ -20,7 +20,7 @@ def _record(todo_id="todo_current", **fields):
         "archive_state": "active", "source_section": "Agent Todo", "index": 1, **fields}
 
 
-def _canonical(tmp_path, records=None, *, events=None, leases=None, native=False):
+def _canonical(tmp_path, records=None, *, events=None, leases=None, native=False, provider="file"):
     paths = _write_fixture(tmp_path, initialize=False)
     projection = build_todo_runtime_shadow_projection(goal_id=GOAL_ID,
         todos=[_record()] if records is None else records, leases=leases or [], handoff_mode="soft_claim")
@@ -37,7 +37,9 @@ def _canonical(tmp_path, records=None, *, events=None, leases=None, native=False
         projection["todo_read_model"] = {"schema_version": TODO_DOMAIN_READ_RECORD_SCHEMA_VERSION,
             "contract_fields": list(TODO_DOMAIN_RECORD_FIELDS), "todo_count": len(projection["todos"]),
             "records_sha256": sha256(canonical_bytes(projection["todos"])).hexdigest()}
-    initialize_canonical_authority(paths["runtime"], GOAL_ID, projection, state_path=paths["state_file"])
+    initialize_canonical_authority(
+        paths["runtime"], GOAL_ID, projection, state_path=paths["state_file"], provider=provider,
+    )
     if events:
         paths["state_file"].with_name("events.jsonl").write_text("retired unrelated source\n")
     return paths
@@ -107,6 +109,41 @@ def test_empty_canonical_is_authoritative_and_missing_display_is_not_repaired(tm
     assert not paths["state_file"].exists()
 
 
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_governance_cli_requires_a_readable_registry_and_registered_actor(tmp_path, provider):
+    paths = _canonical(tmp_path, provider=provider)
+    command = (
+        "shared-goal-alignment", "--goal-id", GOAL_ID, "--project", str(paths["project"]),
+    )
+    registry = paths["registry"]
+    code, result = run_json_cli_result(
+        *command, "--agent-id", "agent-a", registry_path=registry,
+    )
+    assert code == 0 and result["ok"], result
+    assert result["read_only"] is True
+    assert result["source_basis"]["todo_basis"]["source_authority"] == f"{provider}_v0"
+    assert [item["todo_id"] for item in result["unclaimed_eligible_work"]] == ["todo_current"]
+
+    code, result = run_json_cli_result(
+        *command, "--agent-id", "unregistered-agent", registry_path=registry,
+    )
+    assert code != 0 and result["ok"] is False, result
+    assert "agent is not registered for goal" in result["error"]
+    assert "unclaimed_eligible_work" not in result
+
+    for invalid_registry in ("{", "[]", None):
+        if invalid_registry is None:
+            registry.unlink()
+        else:
+            registry.write_text(invalid_registry, encoding="utf-8")
+        code, result = run_json_cli_result(
+            *command, "--agent-id", "agent-a", registry_path=registry,
+        )
+        assert code != 0 and result["ok"] is False, result
+        assert "goal registry is unreadable" in result["error"]
+        assert "unclaimed_eligible_work" not in result
+
+
 @pytest.mark.parametrize("events", [False, True])
 def test_canonical_revision_changes_proposal_basis_without_changing_event_sequence(tmp_path, events):
     paths = _canonical(tmp_path, events=events)
@@ -128,18 +165,16 @@ def test_amendment_uses_one_snapshot_and_cannot_revive_a_display_only_todo(tmp_p
     with pytest.raises(ValueError, match="not open"):
         _admit(paths, proposal)
     proposal = _proposal(paths, {"affected_todo_ids": ["todo_current"]})
-    original = shared_goal_work_source.read_canonical_todos_if_promoted
-    reads = []
-    def capture(**kwargs):
-        result = original(**kwargs)
-        reads.append(result["provider_revision"])
-        # A concurrent change after this read must not cause a second snapshot
-        # for inventory after alignment has already selected a different basis.
+    original = cli_shared_goal_alignment.effect_runtime_result
+    rpc_methods = []
+    def capture(method, params):
+        rpc_methods.append(method)
+        result = original(method, params)
         _mutate_provider(paths)
         return result
-    monkeypatch.setattr(shared_goal_work_source, "read_canonical_todos_if_promoted", capture)
+    monkeypatch.setattr(cli_shared_goal_alignment, "effect_runtime_result", capture)
     result = _admit(paths, proposal)
-    assert len(reads) == 1
+    assert rpc_methods == ["goal.amendment_proposal.submit"]
     assert result["admission"] == "admitted"
     assert result["canonical_effect"] == "none"  # Snapshot admission is not a commit-time CAS.
 

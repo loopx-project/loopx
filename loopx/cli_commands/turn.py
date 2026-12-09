@@ -56,9 +56,11 @@ def handle_turn_command(
     print_payload: PrintPayload,
     native_host_runner: Callable[..., dict[str, Any]] | None = None,
     native_session_binding_resolver: Callable[[Mapping[str, Any]], dict[str, Any]] | None = None,
+    native_host_usage_readback: Callable[[], Mapping[str, Any] | None] | None = None,
     native_execution_preparer: Callable[[Mapping[str, Any]], str | None] | None = None,
     native_completion_lease_resolver: Callable[[], Mapping[str, Any]] | None = None,
     native_task_validator: Callable[[Mapping[str, Any], Mapping[str, Any]], Mapping[str, Any]] | None = None,
+    native_operator_inbox_urgency_projector: Callable[..., dict[str, Any]] | None = None,
 ) -> int | None:
     if args.command != "turn":
         return None
@@ -71,9 +73,11 @@ def handle_turn_command(
             print_payload=print_payload,
             native_host_runner=native_host_runner,
             native_session_binding_resolver=native_session_binding_resolver,
+            native_host_usage_readback=native_host_usage_readback,
             native_execution_preparer=native_execution_preparer,
             native_completion_lease_resolver=native_completion_lease_resolver,
             native_task_validator=native_task_validator,
+            native_operator_inbox_urgency_projector=native_operator_inbox_urgency_projector,
         )
 
 
@@ -86,9 +90,11 @@ def _handle_turn_command_scoped(
     print_payload: PrintPayload,
     native_host_runner: Callable[..., dict[str, Any]] | None = None,
     native_session_binding_resolver: Callable[[Mapping[str, Any]], dict[str, Any]] | None = None,
+    native_host_usage_readback: Callable[[], Mapping[str, Any] | None] | None = None,
     native_execution_preparer: Callable[[Mapping[str, Any]], str | None] | None = None,
     native_completion_lease_resolver: Callable[[], Mapping[str, Any]] | None = None,
     native_task_validator: Callable[[Mapping[str, Any], Mapping[str, Any]], Mapping[str, Any]] | None = None,
+    native_operator_inbox_urgency_projector: Callable[..., dict[str, Any]] | None = None,
 ) -> int | None:
     if args.turn_command == "submit-controller-input":
         from .turn_controller_input import handle_controller_input
@@ -129,11 +135,15 @@ def _handle_turn_command_scoped(
 
             args.oar_runtime = normalize_oar_turn_runtime_id(getattr(args, "oar_runtime", None))
         if (native_host_runner is not None or native_session_binding_resolver is not None) and (
-            args.host != "codex-app-server" or native_host_runner is None or native_session_binding_resolver is None
+            args.host not in {"codex-app-server", "oar"}
+            or native_host_runner is None
+            or native_session_binding_resolver is None
         ):
             raise ValueError("an app-server Turn requires its original host connection and session resolver")
         if native_completion_lease_resolver is not None and native_host_runner is None:
             raise ValueError("a native completion lease requires its original host connection")
+        if native_host_usage_readback is not None and native_host_runner is None:
+            raise ValueError("a native usage readback requires its original host connection")
         if native_task_validator is not None and native_host_runner is None:
             raise ValueError("a native task validator requires its original host connection")
         if native_execution_preparer is not None and native_host_runner is None:
@@ -346,6 +356,7 @@ def _handle_turn_command_scoped(
             )
         decision: dict[str, Any] | None = None
         recorded_execution_context = None
+        terminal_role_replay = False
         # A resumed Turn already chose its transaction. New work and context
         # belong to the next Turn, not to recovery of this journal.
         if args.turn_command == "run-once" and args.resume_turn_key:
@@ -367,8 +378,26 @@ def _handle_turn_command_scoped(
             if getattr(args, "validation_from_task", False):
                 from .turn_host_request import bind_role_task_validation
 
-                bind_role_task_validation(args, registry_path=registry_path, runtime_root=runtime_root,
-                    todo_id=recorded_execution_context["selected_todo"].get("todo_id"))
+                if (args.execute and args.host == "codex-cli" and not args.retry_failed_turn
+                        and args.codex_controller_worker_preview is not None
+                        and payload["host"].get("codex_role_preview")):
+                    from ..control_plane.turn_driver.recovery import inspect_loopx_turn_journal
+
+                    inspection = inspect_loopx_turn_journal(runtime_root, goal_id=args.goal_id,
+                        agent_id=args.agent_id, turn_key=args.resume_turn_key)
+                    recovery = inspection["recovery_decision"]
+                    terminal_role_replay = (
+                        isinstance(recovery, Mapping)
+                        and recovery.get("action") == "return_existing"
+                        and recovery.get("reason") == "terminal_result_retained"
+                    )
+                if not terminal_role_replay:
+                    if recorded_execution_context is None:
+                        from ..control_plane.turn_driver.driver import read_turn_execution_context
+
+                        recorded_execution_context = read_turn_execution_context(payload)
+                    bind_role_task_validation(args, registry_path=registry_path, runtime_root=runtime_root,
+                        todo_id=recorded_execution_context["selected_todo"].get("todo_id"))
             goal_admission = FirstPartyHostGoalAdmission.for_plan(
                 registry_path=registry_path,
                 goal_id=args.goal_id,
@@ -386,8 +415,12 @@ def _handle_turn_command_scoped(
             )
             from .lark_inbox import build_lark_operator_inbox_urgency_projector
 
-            operator_inbox_urgency_projector = build_lark_operator_inbox_urgency_projector(
-                runtime_root_arg=runtime_root,
+            operator_inbox_urgency_projector = (
+                native_operator_inbox_urgency_projector
+                if native_operator_inbox_urgency_projector is not None
+                else build_lark_operator_inbox_urgency_projector(
+                    runtime_root_arg=runtime_root,
+                )
             )
             operator_environ = operator_provider_environ(bound_runtime_root=runtime_root)
         else:
@@ -431,28 +464,12 @@ def _handle_turn_command_scoped(
                     available=args.available_capabilities,
                 )
 
-            from ..capabilities.decision_context.turn_start_hook import (
-                extend_turn_start_dispatch as extend_decision_context,
-            )
-            from ..capabilities.machine_configuration.verify_tree_packs import (
-                extend_turn_start_dispatch as extend_verify_tree_packs,
-            )
-            from ..capabilities.semantic_preference.agent_preferences import extend_turn_start_dispatch as extend_preferences
-            turn_start_hook_dispatch = extend_preferences(turn_start_hook_dispatch, runtime_root=runtime_root,
-                registry_path=registry_path, goal_id=args.goal_id, agent_id=args.agent_id)
-            turn_start_hook_dispatch = extend_decision_context(
-                turn_start_hook_dispatch,
-                runtime_root=runtime_root,
-                registry_path=registry_path,
-                goal_id=args.goal_id,
-                agent_id=args.agent_id,
-            )
-            turn_start_hook_dispatch = extend_verify_tree_packs(
-                turn_start_hook_dispatch,
-                runtime_root=runtime_root,
-                registry_path=registry_path,
-                goal_id=args.goal_id,
-                agent_id=args.agent_id,
+            from ..capabilities.turn_start import observe_agent_turn_context
+
+            # Narrowly delegated work receives context from its original request.
+            turn_start_hook_dispatch = observe_agent_turn_context(
+                turn_start_hook_dispatch, registry_path=registry_path, runtime_root=runtime_root,
+                goal_id=args.goal_id, agent_id=args.agent_id, read_inbox=not delegated_context,
             )
             if delegated_context:
                 # Invocation material shares normal capture/delivery. It is not a
@@ -484,6 +501,7 @@ def _handle_turn_command_scoped(
                     ),
                     goal_ref=goal_ref,
                     request_subject=delegated_context.get("request_subject") if delegated_context else None,
+                    operator_inbox_urgency_projector=native_operator_inbox_urgency_projector,
                 )
 
             decision_owner = read_decision_owner()
@@ -560,6 +578,7 @@ def _handle_turn_command_scoped(
                     return 1
             # Operation-equipped app-server sessions retain their Todo-bound
             # approval/handoff contract; this option controls exec conversation reuse.
+            native_in_process_oar = bool(args.host == "oar" and native_host_runner is not None)
             session_scope = resolve_turn_session_scope(
                 host=args.host,
                 requested_session_scope=args.session_scope,
@@ -570,6 +589,7 @@ def _handle_turn_command_scoped(
                     delegated_context and delegated_context.get("request_subject") is not None
                 ),
                 decision=decision,
+                native_in_process_host=native_in_process_oar,
             )
             from ..capabilities.context_strategy import (
                 prepare_planned_iteration_context_for_strategy,
@@ -609,15 +629,16 @@ def _handle_turn_command_scoped(
                 resolved_binding = session_binding
                 if native_session_binding_resolver is not None:
                     resolved_binding = native_session_binding_resolver(decision)
-                if (args.host == "oar" and not resume_requested
+                if (args.host == "oar" and native_session_binding_resolver is None and not resume_requested
                         and not getattr(args, "resume_turn_key", None) and iter_ctx != "fresh"
-                        and decision.get("selected_todo")
+                        and (decision.get("selected_todo") or session_scope == "agent")
                         and decision.get("effective_action") != EffectiveAction.GOVERNED_CAPABILITY_INTENT.value):
                     from ..control_plane.turn_driver.oar_turn_host import oar_turn_session_binding
 
                     resolved_binding = oar_turn_session_binding(
                         runtime_root, runtime_id=args.oar_runtime, work_contract=decision,
-                        goal_admission=strict_goal_admission, read_only=args.turn_command == "plan",
+                        goal_admission=strict_goal_admission, session_scope=session_scope,
+                        read_only=args.turn_command == "plan",
                     )
                 if (
                     (
@@ -651,8 +672,10 @@ def _handle_turn_command_scoped(
                     iteration_context_policy=iter_ctx,
                     session_scope=session_scope,
                     goal_ref=goal_ref,
+                    inspect_material=args.turn_command == "plan",
                     inspect_plan=(args.turn_command == "plan" and not args.include_transaction_detail
                                   and output_format(args) == "json"),
+                    **({"native_in_process_host": True} if native_in_process_oar else {}),
                 )
 
             payload = _resolve_plan_for_iteration_context(effective_iteration_context)
@@ -740,7 +763,8 @@ def _handle_turn_command_scoped(
                 # Bind the adapter handoff to this invocation, while leaving the
                 # signed, provider-neutral intent untouched. This only projects
                 # argv; the Turn driver never executes a projected shell string.
-                command = shlex.split(capability_action["intent"]["command"])
+                intent = capability_action["intent"]
+                command = shlex.split(intent["command"])
                 capability_action["command_argv"] = [command[0], "--registry", str(registry_path),
                     "--runtime-root", str(runtime_root), *command[1:]]
                 capability_action["command"] = shlex.join(capability_action["command_argv"])
@@ -797,10 +821,12 @@ def _handle_turn_command_scoped(
                 turn_start_hook_dispatch=turn_start_hook_dispatch,
                 native_host_runner=native_host_runner,
                 native_session_binding_resolver=native_session_binding_resolver,
+                native_host_usage_readback=native_host_usage_readback,
                 native_completion_lease_resolver=native_completion_lease_resolver,
                 recorded_execution_context=recorded_execution_context,
                 native_task_validator=native_task_validator,
                 cli_start_replay=cli_start_replay,
+                terminal_role_replay=terminal_role_replay,
             )
             if payload.get("status") == "preview" and role_launch_fingerprint is not None:
                 payload["role_launch_fingerprint"] = role_launch_fingerprint

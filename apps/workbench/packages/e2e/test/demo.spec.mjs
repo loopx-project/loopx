@@ -56,10 +56,11 @@ test('sending asks to connect, and the draft stays', async () => {
 });
 
 test('a wrong token is said in the dialog and not kept', async () => {
+  await page.goto(daemon.base + '/');
   await page.locator('.demo-bar-btn').click();
   await page.getByLabel('访问 token').fill('not-the-token-at-all');
   await page.getByRole('button', { name: '连接', exact: true }).click();
-  await dialog().getByText('token 不对').waitFor({ timeout: 5000 });
+  await dialog().getByRole('alert').filter({ hasText: /新的登录链接/ }).waitFor({ timeout: 5000 });
   assert.equal(await savedToken(), null);
   assert.equal(await page.locator('.demo-bar').count(), 1, 'still the demo');
 });
@@ -73,10 +74,13 @@ test('the right token connects, and the demo is gone', async () => {
   assert.equal(await page.locator('.composer textarea').getAttribute('placeholder').then((p) => p?.includes('连接 hub')), false);
 });
 
-test('a token that stops working goes back to the demo with the dialog saying why', async () => {
+test('a rejected saved token returns to the demo and explains both ways to reconnect', async () => {
+  await page.goto(daemon.base + '/');
   await page.evaluate(() => localStorage.setItem('calli.token', 'an-old-token-0123456789'));
   await page.reload();
-  await dialog().getByText('token 无效或已过期').waitFor({ timeout: 15_000 });
+  await dialog().getByText('当前登录凭证无效或已过期。').waitFor({ timeout: 15_000 });
+  await dialog().getByText(/loopx workbench start/).waitFor();
+  await dialog().getByText(/管理员.*新的登录链接/).waitFor();
   assert.equal(await savedToken(), null);
   await page.locator('.demo-bar').waitFor();
 });

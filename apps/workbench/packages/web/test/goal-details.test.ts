@@ -3,9 +3,12 @@ import assert from 'node:assert/strict';
 import * as React from 'react';
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import { GoalDetails } from '../src/components/GoalDetails';
+import { GoalDetailPanel } from '../src/components/GoalDetailPanel';
 import { LoopxGoalGroup } from '../src/components/LoopxGoalGroup';
 import { StewardOverview } from '../src/components/StewardOverview';
 import type { LoopxGoal } from '../src/loopx/status';
+import { legacyGoalRoute, type GoalSection } from '../src/loopx/goal-navigation';
+import { goalReaderHash, syncGoalReaderSection } from '../src/loopx/goals-page';
 import type { Thread } from '../src/api';
 import { t } from '../src/i18n';
 
@@ -67,17 +70,41 @@ test('a section a link named opens on arrival and reads only that section', asyn
   } finally { await act(async () => renderer?.unmount()); globalThis.fetch = saved; }
 });
 
-test('Open Goal expands in place and switching conversations resets the Goal disclosures', async () => {
+test('Open Goal delegates to the right sidebar instead of expanding inline inside LoopxGoalGroup', async () => {
   let renderer: ReactTestRenderer | undefined;
-  const p = { token: undefined, thread, goal, onChanged() {}, onBrowseFiles() {} };
+  let opened = 0;
+  const p = { token: undefined, thread, goal, onChanged() {}, detailOpen: false, onOpenDetail() { opened += 1; } };
   try {
     await act(async () => { renderer = create(React.createElement(LoopxGoalGroup, p)); });
     assert.equal(renderer!.root.findAllByProps({ 'data-goal-detail': 'g' }).length, 0);
-    await act(async () => renderer!.root.findByProps({ className: 'overview-more loopx-group-open' }).props.onClick());
+    const btn = renderer!.root.findByProps({ 'data-testid': 'goal-overview-expand' });
+    assert.equal(btn.props['aria-expanded'], false);
+    await act(async () => btn.props.onClick());
+    assert.equal(opened, 1);
+    assert.equal(renderer!.root.findAllByProps({ 'data-goal-detail': 'g' }).length, 0, 'GoalDetails never renders inline in the overview dock');
+    await act(async () => renderer!.update(React.createElement(LoopxGoalGroup, { ...p, detailOpen: true })));
+    assert.equal(renderer!.root.findByProps({ 'data-testid': 'goal-overview-expand' }).props['aria-expanded'], true);
+    await act(async () => renderer!.unmount());
+
+    // GoalDetailPanel mounts GoalDetails lazily inside the docked right sidebar.
+    await act(async () => {
+      renderer = create(React.createElement(GoalDetailPanel, {
+        token: undefined,
+        goalId: 'g',
+        title: goal.title,
+        goal,
+        threads: [thread],
+        docked: true,
+        onClose() {},
+        onBrowseFiles() {},
+        onChanged() {},
+      }));
+    });
     assert.equal(renderer!.root.findAllByProps({ 'data-goal-detail': 'g' }).length, 1);
-    assert.equal(renderer!.root.findByProps({ className: 'overview-more loopx-group-open' }).props['aria-expanded'], true);
-    await act(async () => renderer!.update(React.createElement(LoopxGoalGroup, { ...p, thread: { ...thread, id: 'next' } })));
-    assert.equal(renderer!.root.findAllByProps({ 'data-goal-detail': 'g' }).length, 0);
+    assert.deepEqual(
+      renderer!.root.findAllByProps({ className: 'goal-detail-toggle' }).map(button => button.props['aria-expanded']),
+      [false, false, false, false, false, false, false, false],
+    );
   } finally { await act(async () => renderer?.unmount()); }
 });
 
@@ -187,6 +214,682 @@ test('Goal overview preserves known open turns on partial observations and reser
     await refresh();
     assert.ok(summary().includes(t('loopx.hostTurns.open', 0)));
     assert.ok(!summary().includes(t('loopx.hostTurns.partial')));
+  } finally {
+    globalThis.fetch = saved;
+    await act(async () => renderer?.unmount());
+  }
+});
+
+test('directReader renders 3 primary single-row tabs + More popover, hides empty external runs, and defaults to overview', async () => {
+  const saved = globalThis.fetch;
+  let renderer: ReactTestRenderer | undefined;
+  globalThis.fetch = async input => {
+    const path = String(input);
+    if (path.includes('status.json')) return Response.json(tasks);
+    if (path.includes('/api/chat/sessions?')) {
+      return Response.json({
+        ok: true,
+        schema_version: 'loopx_chat_session_list_v1',
+        goal_id: 'g',
+        managed_agent_id: 'writer',
+        goal_instance_id: null,
+        sessions: [],
+      });
+    }
+    if (path.includes('/api/actions')) return Response.json({ proposals: [] });
+    return Response.json({ ok: true, items: [], total: 0, next_cursor: null });
+  };
+  const codexThread = {
+    ...thread,
+    agent: 'codex',
+    loopx: {
+      goalId: 'g',
+      goalTitle: 'Proposal',
+      permission: 'workspace_auto' as const,
+      goalAgentId: 'codex',
+      managedAgentId: 'writer',
+      goalInstanceId: 'inst-1',
+      workspace: '/workspace',
+    },
+  } as Thread;
+  try {
+    // 1. No explicit section defaults to Overview (never drops into empty external runs).
+    await act(async () => {
+      renderer = create(React.createElement(GoalDetails, {
+        goalId: 'g',
+        goal: { ...goal, registeredAgents: ['writer'], objective: 'Improve this project through bounded, verified goal segments.' },
+        threads: [codexThread],
+        directReader: true,
+        onBrowseFiles() {},
+      }));
+      await tick();
+      await tick();
+    });
+    const nav = () => renderer!.root.findByProps({ className: 'managed-goal-sections' });
+    assert.equal(nav().props['aria-label'], t('loopx.tabs'));
+    const primaryTabs = ['overview', 'tasks', 'files'].map((id) =>
+      renderer!.root.findByProps({ 'data-testid': `managed-goal-tab-${id}` }),
+    );
+    assert.equal(primaryTabs[0]!.props['aria-current'], 'page');
+    assert.doesNotMatch(JSON.stringify(renderer!.toJSON()), /Improve this project through bounded/);
+
+    // Open More popover: controller profile & governance live inside; empty External runs is omitted.
+    const moreTrigger = () => renderer!.root.findByProps({ 'data-testid': 'managed-goal-more' });
+    await act(async () => { moreTrigger().props.onClick(); });
+    const menuItems = renderer!.root.findAllByProps({ role: 'menuitemradio' }).map(btn => btn.findByType('span').children.join(''));
+    assert.ok(menuItems.includes(t('loopx.controller.profile.title')));
+    assert.ok(menuItems.includes(t('loopx.tabGovernance')));
+    assert.ok(menuItems.includes(t('loopx.accept.title')));
+    assert.ok(!menuItems.includes(t('loopx.original.title')), 'empty external runs tab must not appear in More menu');
+
+    // Selecting Governance closes the menu and displays active section label on the More trigger.
+    const governanceItem = renderer!.root.findByProps({ 'data-testid': 'managed-goal-more-governance' });
+    await act(async () => { governanceItem.props.onClick(); await tick(); });
+    assert.equal(moreTrigger().props['aria-expanded'], false);
+    assert.match(moreTrigger().props.className, /\bis-active\b/);
+    assert.equal(renderer!.root.findByProps({ className: 'managed-goal-more-label' }).children.join(''), t('loopx.tabGovernance'));
+  } finally {
+    globalThis.fetch = saved;
+    await act(async () => renderer?.unmount());
+  }
+});
+
+test('directReader keeps External runs in More when a registered agent has observed external host threads but no Core session', async () => {
+  const saved = globalThis.fetch;
+  let renderer: ReactTestRenderer | undefined;
+  globalThis.fetch = async input => {
+    const path = String(input);
+    if (path.includes('status.json')) return Response.json(tasks);
+    if (path.includes('/api/chat/sessions?')) {
+      return Response.json({ ok: true, schema_version: 'loopx_chat_session_list_v1', goal_id: 'g', managed_agent_id: 'writer', goal_instance_id: null, sessions: [] });
+    }
+    if (path.includes('/api/actions')) return Response.json({ proposals: [] });
+    return Response.json({ ok: true, items: [], total: 0, next_cursor: null });
+  };
+  const hostTurns = (agent: string) => ({
+    observedAt: '2026-12-09T07:00:00Z',
+    complete: true,
+    threads: [{ agent, host: 'agy', state: 'turn_open' as const, lastEventAt: '2026-12-09T06:59:00Z' }],
+  });
+  const render = async (agent: string) => {
+    await act(async () => {
+      renderer = create(React.createElement(GoalDetails, {
+        goalId: 'g',
+        goal: { ...goal, registeredAgents: ['writer'], hostTurns: hostTurns(agent) },
+        threads: [],
+        directReader: true,
+        onBrowseFiles() {},
+      }));
+      await tick();
+      await tick();
+    });
+  };
+  const menuLabels = async () => {
+    await act(async () => { renderer!.root.findByProps({ 'data-testid': 'managed-goal-more' }).props.onClick(); });
+    return renderer!.root.findAllByProps({ role: 'menuitemradio' }).map(btn => btn.findByType('span').children.join(''));
+  };
+  try {
+    await render('writer');
+    assert.equal(
+      renderer!.root.findByProps({ 'data-testid': 'managed-goal-tab-overview' }).props['aria-current'],
+      'page',
+      'observed host threads alone never auto-focus External runs',
+    );
+    assert.ok((await menuLabels()).includes(t('loopx.original.title')), 'registered external host thread keeps External runs reachable');
+    await act(async () => renderer?.unmount());
+
+    await render('someone-else');
+    assert.ok(!(await menuLabels()).includes(t('loopx.original.title')), 'threads for unregistered agents do not resurrect an empty External runs');
+  } finally {
+    globalThis.fetch = saved;
+    await act(async () => renderer?.unmount());
+  }
+});
+
+test('directReader auto-focuses external runs only for unbound Goals with real sessions and keeps explicit overview intact', async () => {
+  const saved = globalThis.fetch;
+  let renderer: ReactTestRenderer | undefined;
+  const sessionRow = {
+    session_id: 'sess-ext',
+    goal_id: 'g-ext',
+    managed_agent_id: 'remote-runner',
+    agent_id: 'codex',
+    goal_instance_id: 'inst-ext',
+    channel_id: 'agent.remote-runner',
+    session_mode: 'managed_runtime',
+    status: 'active',
+    created_at: '2026-12-08T09:00:00Z',
+    updated_at: '2026-12-08T10:00:00Z',
+    transcript_revision: 'rev-1',
+  };
+  globalThis.fetch = async input => {
+    const path = String(input);
+    if (path.includes('status.json')) return Response.json(tasks);
+    if (path.includes('/oar-status')) {
+      return Response.json({ ok: true, session_id: 'sess-ext', goal_id: 'g-ext', managed_agent_id: 'remote-runner', goal_instance_id: 'inst-ext', observation: null });
+    }
+    if (path.includes('/api/chat/sessions?')) {
+      return Response.json({
+        ok: true,
+        schema_version: 'loopx_chat_session_list_v1',
+        goal_id: 'g-ext',
+        managed_agent_id: 'remote-runner',
+        goal_instance_id: 'inst-ext',
+        sessions: [sessionRow],
+      });
+    }
+    if (path.includes('/api/chat/sessions/sess-ext')) {
+      return Response.json({
+        ok: true,
+        schema_version: 'loopx_chat_store_v1',
+        session: sessionRow,
+        messages: [{ role: 'agent', text: 'Remote cron run ok', created_at: '2026-12-08T09:55:00Z', message_id: 'm1', turn_id: null }],
+      });
+    }
+    return Response.json({ ok: true });
+  };
+  try {
+    // Unbound goal without explicit section auto-focuses External runs when real sessions exist.
+    await act(async () => {
+      renderer = create(React.createElement(GoalDetails, {
+        goalId: 'g-ext',
+        goal: { ...goal, goalId: 'g-ext', registeredAgents: ['remote-runner'] },
+        threads: [],
+        section: null,
+        directReader: true,
+        onBrowseFiles() {},
+      }));
+      await tick();
+      await tick();
+      await tick();
+    });
+    assert.equal(renderer!.root.findByProps({ className: 'managed-goal-more-label' }).children.join(''), t('loopx.original.title'));
+    assert.match(JSON.stringify(renderer!.toJSON()), /Remote cron run ok/);
+
+    const selection = renderer!.root.findByProps({ className: 'original-selection' });
+    assert.deepEqual(selection.findAllByType('time').map(node => node.props.dateTime),
+      ['2026-12-08T09:00:00Z', '2026-12-08T09:55:00Z']);
+
+    // Explicit section='overview' stays on Overview while exposing External runs in More menu.
+    await act(async () => {
+      renderer!.update(React.createElement(GoalDetails, {
+        goalId: 'g-ext',
+        goal: { ...goal, goalId: 'g-ext', registeredAgents: ['remote-runner'] },
+        threads: [],
+        section: 'overview',
+        directReader: true,
+        onBrowseFiles() {},
+      }));
+      await tick();
+      await tick();
+    });
+    assert.equal(renderer!.root.findByProps({ 'data-testid': 'managed-goal-tab-overview' }).props['aria-current'], 'page');
+    await act(async () => { renderer!.root.findByProps({ 'data-testid': 'managed-goal-more' }).props.onClick(); });
+    assert.equal(renderer!.root.findAllByProps({ 'data-testid': 'managed-goal-more-conversations' }).length, 1);
+  } finally {
+    globalThis.fetch = saved;
+    await act(async () => renderer?.unmount());
+  }
+});
+
+test('directReader preserves selected employee, session, and unsent draft across same-Goal section switches and resets on Goal change', async () => {
+  const saved = globalThis.fetch;
+  const oldStorage = Object.getOwnPropertyDescriptor(globalThis, 'sessionStorage');
+  const store = new Map<string, string>();
+  Object.defineProperty(globalThis, 'sessionStorage', {
+    configurable: true,
+    value: {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => { store.set(k, v); },
+      removeItem: (k: string) => { store.delete(k); },
+    },
+  });
+  let renderer: ReactTestRenderer | undefined;
+  const sessionRow = (goalId: string) => ({
+    session_id: `sess-${goalId}`,
+    goal_id: goalId,
+    managed_agent_id: 'writer',
+    agent_id: 'codex',
+    goal_instance_id: `inst-${goalId}`,
+    channel_id: 'agent.writer',
+    session_mode: 'managed_runtime',
+    status: 'active',
+    updated_at: '2026-12-08T10:00:00Z',
+    transcript_revision: `rev-${goalId}`,
+  });
+  globalThis.fetch = async input => {
+    const path = String(input);
+    if (path.includes('goal-results')) return Response.json({ items: [], next_cursor: null, unavailable_count: 0, unavailable_todo_ids: [] });
+    if (path.includes('/oar-status')) {
+      return Response.json({ ok: true, session_id: 'sess-g', goal_id: 'g', managed_agent_id: 'writer', goal_instance_id: 'inst-g', observation: null });
+    }
+    if (path.includes('/native-turn')) {
+      return Response.json({ ok: true, available: true, session_id: 'sess-g', registered_agents: ['reviewer', 'writer'], managed_agent_id: 'writer', turn: null });
+    }
+    if (path.includes('/api/chat/sessions?')) {
+      const gid = path.includes('goal_id=g2') ? 'g2' : 'g';
+      return Response.json({
+        ok: true,
+        schema_version: 'loopx_chat_session_list_v1',
+        goal_id: gid,
+        managed_agent_id: 'writer',
+        goal_instance_id: `inst-${gid}`,
+        sessions: [sessionRow(gid)],
+      });
+    }
+    if (path.includes('/api/chat/sessions/sess-')) {
+      const gid = path.includes('sess-g2') ? 'g2' : 'g';
+      return Response.json({
+        ok: true,
+        schema_version: 'loopx_chat_store_v1',
+        session: sessionRow(gid),
+        messages: [{ role: 'user', text: `Hello ${gid}`, message_id: `m-${gid}`, turn_id: null }],
+      });
+    }
+    return Response.json({ ok: true });
+  };
+  const boundThread = (goalId: string) => ({
+    ...thread,
+    id: `thread-${goalId}`,
+    loopxInfo: { goalId, goalTitle: `Goal ${goalId}`, basis: 'core' as const, source: 'fixture' },
+    loopx: {
+      goalId,
+      goalTitle: `Goal ${goalId}`,
+      permission: 'workspace_auto' as const,
+      goalAgentId: 'codex',
+      managedAgentId: 'writer',
+      goalInstanceId: `inst-${goalId}`,
+      workspace: '/workspace',
+    },
+  }) as Thread;
+  const multiGoal = (goalId: string): LoopxGoal => ({
+    ...goal,
+    goalId,
+    title: `Goal ${goalId}`,
+    registeredAgents: ['reviewer', 'writer'],
+  });
+  try {
+    await act(async () => {
+      renderer = create(React.createElement(GoalDetails, {
+        goalId: 'g',
+        goal: multiGoal('g'),
+        threads: [boundThread('g')],
+        section: 'conversations',
+        directReader: true,
+        onBrowseFiles() {},
+      }));
+      await tick();
+    });
+    const writerBtn = () => renderer!.root.findAll(node => node.type === 'button' && node.children.includes('writer'))[0]!;
+    await act(async () => {
+      writerBtn().props.onClick();
+      await tick();
+      await tick();
+    });
+    assert.equal(writerBtn().props['aria-pressed'], true);
+    const textarea = () => renderer!.root.findByType('textarea');
+    await act(async () => {
+      textarea().props.onChange({ target: { value: 'Draft kept across Files tab' } });
+    });
+    assert.equal(textarea().props.value, 'Draft kept across Files tab');
+
+    // Switch to Files (primary tab) and back to External runs via More popover within the same Goal.
+    const filesTab = renderer!.root.findByProps({ 'data-testid': 'managed-goal-tab-files' });
+    await act(async () => { filesTab.props.onClick(); await tick(); });
+    assert.equal(filesTab.props['aria-current'], 'page');
+    assert.equal(renderer!.root.findAllByProps({ hidden: true }).length, 1);
+
+    await act(async () => { renderer!.root.findByProps({ 'data-testid': 'managed-goal-more' }).props.onClick(); });
+    const conversationsItem = renderer!.root.findByProps({ 'data-testid': 'managed-goal-more-conversations' });
+    await act(async () => { conversationsItem.props.onClick(); await tick(); });
+    assert.equal(renderer!.root.findByProps({ className: 'managed-goal-more-label' }).children.join(''), t('loopx.original.title'));
+    assert.equal(writerBtn().props['aria-pressed'], true);
+    assert.equal(textarea().props.value, 'Draft kept across Files tab');
+
+    // Switching to another Goal resets employee selection and unsent draft cleanly.
+    await act(async () => {
+      renderer!.update(React.createElement(GoalDetails, {
+        goalId: 'g2',
+        goal: multiGoal('g2'),
+        threads: [boundThread('g2')],
+        section: 'conversations',
+        directReader: true,
+        onBrowseFiles() {},
+      }));
+      await tick();
+    });
+    assert.equal(writerBtn().props['aria-pressed'], false);
+    assert.equal(renderer!.root.findAllByType('textarea').length, 0);
+  } finally {
+    globalThis.fetch = saved;
+    if (oldStorage) Object.defineProperty(globalThis, 'sessionStorage', oldStorage);
+    else Reflect.deleteProperty(globalThis, 'sessionStorage');
+    await act(async () => renderer?.unmount());
+  }
+});
+
+test('directReader keeps External runs reachable with error/retry when session probe fails (503) and re-probes on overview refresh', async () => {
+  const saved = globalThis.fetch;
+  let renderer: ReactTestRenderer | undefined;
+  let sessionMode: 'fail' | 'available' | 'empty' = 'fail';
+  const sessionRow = {
+    session_id: 'sess-recovered',
+    goal_id: 'g-err',
+    managed_agent_id: 'remote-runner',
+    agent_id: 'codex',
+    goal_instance_id: 'inst-err',
+    channel_id: 'agent.remote-runner',
+    session_mode: 'managed_runtime',
+    status: 'active',
+    updated_at: '2026-12-09T10:00:00Z',
+    transcript_revision: 'rev-1',
+  };
+  globalThis.fetch = async input => {
+    const path = String(input);
+    if (path.includes('status.json')) {
+      const gid = path.includes('goal_id=g-err-2') ? 'g-err-2' : 'g-err';
+      return Response.json({
+        goal_filter: gid,
+        attention_queue: {
+          items: [{ ...tasks.attention_queue.items[0], goal_id: gid }],
+        },
+      });
+    }
+    if (path.includes('/oar-status')) {
+      return Response.json({ ok: true, session_id: 'sess-recovered', goal_id: 'g-err', managed_agent_id: 'remote-runner', goal_instance_id: 'inst-err', observation: null });
+    }
+    if (path.includes('/api/chat/sessions?')) {
+      const gid = path.includes('goal_id=g-err-2') ? 'g-err-2' : 'g-err';
+      if (sessionMode === 'fail') {
+        return Response.json({ ok: false, error: 'temporary outage' }, { status: 503 });
+      }
+      return Response.json({
+        ok: true,
+        schema_version: 'loopx_chat_session_list_v1',
+        goal_id: gid,
+        managed_agent_id: 'remote-runner',
+        goal_instance_id: 'inst-err',
+        sessions: sessionMode === 'available' ? [{ ...sessionRow, goal_id: gid }] : [],
+      });
+    }
+    if (path.includes('/api/chat/sessions/sess-recovered')) {
+      return Response.json({
+        ok: true,
+        schema_version: 'loopx_chat_store_v1',
+        session: sessionRow,
+        messages: [{ role: 'agent', text: 'Recovered external run output', message_id: 'm-rec', turn_id: null }],
+      });
+    }
+    return Response.json({ ok: true });
+  };
+  try {
+    await act(async () => {
+      renderer = create(React.createElement(GoalDetails, {
+        goalId: 'g-err',
+        goal: { ...goal, goalId: 'g-err', registeredAgents: ['remote-runner'] },
+        threads: [],
+        section: null,
+        directReader: true,
+        onBrowseFiles() {},
+      }));
+      await tick();
+      await tick();
+    });
+
+    // Probe failure must not auto-switch away from Overview, AND must keep External runs visible in More menu.
+    assert.equal(renderer!.root.findByProps({ 'data-testid': 'managed-goal-tab-overview' }).props['aria-current'], 'page');
+    await act(async () => { renderer!.root.findByProps({ 'data-testid': 'managed-goal-more' }).props.onClick(); });
+    const menuItem = renderer!.root.findByProps({ 'data-testid': 'managed-goal-more-conversations' });
+    assert.equal(menuItem.props['data-probe-status'], 'error');
+
+    // Entering External runs surfaces OriginalConversations' explicit alert + Retry button.
+    await act(async () => {
+      menuItem.props.onClick();
+      await tick();
+      await tick();
+    });
+    const alert = renderer!.root.findByProps({ role: 'alert' });
+    assert.match(JSON.stringify(renderer!.toJSON()), new RegExp(t('loopx.original.error')));
+
+    // Clicking Retry after Core recovers loads the remote session cleanly.
+    sessionMode = 'available';
+    const retryBtn = alert.findByType('button');
+    await act(async () => {
+      retryBtn.props.onClick();
+      await tick();
+      await tick();
+      await tick();
+    });
+    assert.match(JSON.stringify(renderer!.toJSON()), /Recovered external run output/);
+
+    // On a fresh Goal where probe fails and Overview Refresh runs after Core returns empty, External runs hides cleanly.
+    await act(async () => renderer!.unmount());
+    sessionMode = 'fail';
+    await act(async () => {
+      renderer = create(React.createElement(GoalDetails, {
+        goalId: 'g-err-2',
+        goal: { ...goal, goalId: 'g-err-2', registeredAgents: ['remote-runner'] },
+        threads: [],
+        section: 'overview',
+        directReader: true,
+        onBrowseFiles() {},
+      }));
+      await tick();
+      await tick();
+    });
+    await act(async () => { renderer!.root.findByProps({ 'data-testid': 'managed-goal-more' }).props.onClick(); });
+    assert.equal(renderer!.root.findAllByProps({ 'data-testid': 'managed-goal-more-conversations' }).length, 1);
+    await act(async () => { renderer!.root.findByProps({ 'data-testid': 'managed-goal-more' }).props.onClick(); });
+
+    sessionMode = 'empty';
+    const refreshBtn = renderer!.root.find(node => node.type === 'button' && node.children.includes(t('loopx.goal.refresh')));
+    await act(async () => {
+      refreshBtn.props.onClick();
+      await tick();
+      await tick();
+    });
+    await act(async () => { renderer!.root.findByProps({ 'data-testid': 'managed-goal-more' }).props.onClick(); });
+    assert.equal(renderer!.root.findAllByProps({ 'data-testid': 'managed-goal-more-conversations' }).length, 0);
+  } finally {
+    globalThis.fetch = saved;
+    await act(async () => renderer?.unmount());
+  }
+});
+
+test('directReader syncs URL hash via onSectionChange on auto-focus and tab switches so reload preserves External runs', async () => {
+  const saved = globalThis.fetch;
+  let renderer: ReactTestRenderer | undefined;
+  let sessionListReads = 0;
+  const sessionRow = {
+    session_id: 'sess-sync',
+    goal_id: 'g-sync',
+    managed_agent_id: 'remote-runner',
+    agent_id: 'codex',
+    goal_instance_id: 'inst-sync',
+    channel_id: 'agent.remote-runner',
+    session_mode: 'managed_runtime',
+    status: 'active',
+    updated_at: '2026-12-09T10:00:00Z',
+    transcript_revision: 'rev-1',
+  };
+  globalThis.fetch = async input => {
+    const path = String(input);
+    if (path.includes('status.json')) return Response.json(tasks);
+    if (path.includes('goal-results')) return Response.json({ items: [], next_cursor: null, unavailable_count: 0, unavailable_todo_ids: [] });
+    if (path.includes('/api/actions')) return Response.json({ proposals: [] });
+    if (path.includes('/oar-status')) {
+      return Response.json({ ok: true, session_id: 'sess-sync', goal_id: 'g-sync', managed_agent_id: 'remote-runner', goal_instance_id: 'inst-sync', observation: null });
+    }
+    if (path.includes('/api/chat/sessions?')) {
+      sessionListReads += 1;
+      const gid = path.includes('goal_id=g-race') ? 'g-race' : 'g-sync';
+      return Response.json({
+        ok: true,
+        schema_version: 'loopx_chat_session_list_v1',
+        goal_id: gid,
+        managed_agent_id: 'remote-runner',
+        goal_instance_id: 'inst-sync',
+        sessions: [{ ...sessionRow, goal_id: gid }],
+      });
+    }
+    if (path.includes('/api/chat/sessions/sess-sync')) {
+      return Response.json({
+        ok: true,
+        schema_version: 'loopx_chat_store_v1',
+        session: sessionRow,
+        messages: [{ role: 'agent', text: 'Reload-safe external run', message_id: 'm-sync', turn_id: null }],
+      });
+    }
+    return Response.json({ ok: true });
+  };
+  const emitted: GoalSection[] = [];
+  let request: { goalId: string; section: GoalSection | null } | null = { goalId: 'g-sync', section: null };
+
+  const renderWithRequest = () => React.createElement(GoalDetails, {
+    goalId: 'g-sync',
+    goal: { ...goal, goalId: 'g-sync', registeredAgents: ['remote-runner'] },
+    threads: [],
+    section: request?.section ?? null,
+    directReader: true,
+    onSectionChange(next) {
+      emitted.push(next);
+      request = syncGoalReaderSection(request, 'g-sync', next);
+    },
+    onBrowseFiles() {},
+  });
+
+  try {
+    await act(async () => {
+      renderer = create(renderWithRequest());
+      await tick();
+      await tick();
+      await tick();
+    });
+    // Auto-focus emitted 'conversations', updating request & URL hash before any reload.
+    assert.deepEqual(emitted, ['conversations']);
+    assert.equal(request?.section, 'conversations');
+    const hashAfterAutoFocus = goalReaderHash('g-sync', request?.section ?? 'overview');
+    assert.equal(hashAfterAutoFocus, '#/goals/g-sync/conversations');
+
+    // Feed synced section prop back into GoalDetails (as App.tsx state update does): no duplicate probe occurs.
+    const readsAfterAutoFocus = sessionListReads;
+    await act(async () => {
+      renderer!.update(renderWithRequest());
+      await tick();
+    });
+    assert.equal(sessionListReads, readsAfterAutoFocus, 'syncing section prop must not re-trigger directory probe');
+
+    // Switching to Files syncs hash to /files without re-probing /api/chat/sessions.
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-testid': 'managed-goal-tab-files' }).props.onClick();
+      await tick();
+    });
+    assert.deepEqual(emitted, ['conversations', 'files']);
+    assert.equal(goalReaderHash('g-sync', request?.section ?? 'overview'), '#/goals/g-sync/files');
+    await act(async () => {
+      renderer!.update(renderWithRequest());
+      await tick();
+    });
+    assert.equal(sessionListReads, readsAfterAutoFocus);
+
+    // Simulate browser reload from the auto-focused External runs hash: stays on conversations and skips duplicate probe.
+    await act(async () => renderer!.unmount());
+    sessionListReads = 0;
+    const reloaded = legacyGoalRoute(hashAfterAutoFocus);
+    assert.deepEqual(reloaded, { goalId: 'g-sync', section: 'conversations' });
+    await act(async () => {
+      renderer = create(React.createElement(GoalDetails, {
+        goalId: reloaded!.goalId!,
+        goal: { ...goal, goalId: 'g-sync', registeredAgents: ['remote-runner'] },
+        threads: [],
+        section: reloaded!.section ?? null,
+        directReader: true,
+        onBrowseFiles() {},
+      }));
+      await tick();
+      await tick();
+      await tick();
+    });
+    assert.equal(renderer!.root.findByProps({ className: 'managed-goal-more-label' }).children.join(''), t('loopx.original.title'));
+    assert.match(JSON.stringify(renderer!.toJSON()), /Reload-safe external run/);
+    // OriginalConversations reads directory once for list + once inside readOriginalHistory, never an extra GoalDetails probe.
+    assert.equal(sessionListReads, 2);
+
+    // Controller profile (non-GoalSection) does not emit onSectionChange.
+    await act(async () => renderer!.unmount());
+    const boundEmitted: GoalSection[] = [];
+    const codexThread = {
+      ...thread,
+      agent: 'codex',
+      loopx: {
+        goalId: 'g-sync',
+        goalTitle: 'Proposal',
+        permission: 'workspace_auto' as const,
+        goalAgentId: 'codex',
+        managedAgentId: 'remote-runner',
+        goalInstanceId: 'inst-sync',
+        workspace: '/workspace',
+      },
+    } as Thread;
+    await act(async () => {
+      renderer = create(React.createElement(GoalDetails, {
+        goalId: 'g-sync',
+        goal: { ...goal, goalId: 'g-sync', registeredAgents: ['remote-runner'] },
+        threads: [codexThread],
+        section: 'overview',
+        directReader: true,
+        onSectionChange(next) { boundEmitted.push(next); },
+        onBrowseFiles() {},
+      }));
+      await tick();
+      await tick();
+    });
+    await act(async () => { renderer!.root.findByProps({ 'data-testid': 'managed-goal-more' }).props.onClick(); });
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-testid': 'managed-goal-more-controller-profile' }).props.onClick();
+      await tick();
+    });
+    assert.deepEqual(boundEmitted, []);
+
+    // Manual tab click while initial probe is still pending must not be hijacked when probe later resolves.
+    await act(async () => renderer!.unmount());
+    let releaseProbe!: () => void;
+    const probeGate = new Promise<void>(resolve => { releaseProbe = resolve; });
+    const prevFetch = globalThis.fetch;
+    globalThis.fetch = async (input, init) => {
+      if (String(input).includes('/api/chat/sessions?')) await probeGate;
+      return prevFetch(input, init);
+    };
+    const raceEmitted: GoalSection[] = [];
+    let raceReq: { goalId: string; section: GoalSection | null } | null = { goalId: 'g-race', section: null };
+    const renderRace = () => React.createElement(GoalDetails, {
+      goalId: 'g-race',
+      goal: { ...goal, goalId: 'g-race', registeredAgents: ['remote-runner'] },
+      threads: [],
+      section: raceReq?.section ?? null,
+      directReader: true,
+      onSectionChange(next) {
+        raceEmitted.push(next);
+        raceReq = syncGoalReaderSection(raceReq, 'g-race', next);
+      },
+      onBrowseFiles() {},
+    });
+    await act(async () => {
+      renderer = create(renderRace());
+      await tick();
+    });
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-testid': 'managed-goal-tab-files' }).props.onClick();
+      await tick();
+    });
+    await act(async () => {
+      renderer!.update(renderRace());
+      releaseProbe();
+      await tick();
+      await tick();
+    });
+    assert.deepEqual(raceEmitted, ['files']);
+    assert.equal(renderer!.root.findByProps({ 'data-testid': 'managed-goal-tab-files' }).props['aria-current'], 'page');
   } finally {
     globalThis.fetch = saved;
     await act(async () => renderer?.unmount());

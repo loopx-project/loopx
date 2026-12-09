@@ -14,7 +14,11 @@ from typing import Any
 from ...control_plane.todos.list_readback import list_goal_todos
 from ...control_plane.todos.mutation_api import add_goal_todo, complete_goal_todo, update_goal_todo
 from ..coordination.coordination_state_contract_generated import COORDINATION_STATE_CONTRACT
-from ..effect_runtime import effect_runtime_request_scope
+from ..effect_runtime import (
+    EffectRuntimeRejected,
+    effect_runtime_request_scope,
+    effect_runtime_result,
+)
 from ..runtime.public_safety import validate_public_safe_value
 from ..content_digest import ENVELOPED_SHA256_PATTERN
 from ..todos.contract import (
@@ -448,17 +452,21 @@ def steward_team_plan_source_basis(
     if not agent_id:
         return None
     try:
-        from ...control_plane.goals.shared_goal_work_source import (
-            project_shared_goal_alignment,
+        result = effect_runtime_result(
+            "goal.shared_goal_alignment.read",
+            {
+                "goal_id": goal_id,
+                "agent_id": agent_id,
+                "project": str(Path(str(goal.get("repo") or ".")).expanduser()),
+                "registry_path": str(Path(registry_path)),
+            },
         )
-
-        alignment = project_shared_goal_alignment(
-            goal_id=goal_id,
-            agent_id=agent_id,
-            project=Path(str(goal.get("repo") or ".")).expanduser(),
-            registry_path=Path(registry_path),
-        )
-    except (OSError, ValueError, TypeError, KeyError, RuntimeError):
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError, EffectRuntimeRejected):
+        return None
+    if not isinstance(result, Mapping) or result.get("ok") is not True:
+        return None
+    alignment = result.get("projection")
+    if not isinstance(alignment, Mapping):
         return None
     basis = (alignment.get("source_basis") or {}).get("source_basis_digest")
     return str(basis) if basis else None
