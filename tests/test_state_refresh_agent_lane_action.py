@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 
 from loopx.control_plane.quota.effect_program import SettlementIdentity
-from loopx.control_plane.work_items.refresh_recommendation import (
+from loopx.control_plane.work_items.recommendation_source_io import (
     RECOMMENDED_ACTION_SOURCE_DEFAULT,
     RECOMMENDED_ACTION_SOURCE_SETTLEMENT_BOUND_TODO,
     resolve_refresh_recommendation,
