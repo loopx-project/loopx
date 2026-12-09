@@ -221,12 +221,10 @@ class ArkMaTurnEventSummary:
             **({"model_id": self.model_id} if self.model_id else {}),
         }
 
-    def host_attempt_usage_measurement(self, *, fallback_model: str) -> dict[str, Any] | None:
+    def host_attempt_usage_measurement(self) -> dict[str, Any] | None:
         if not (self.input_tokens or self.output_tokens):
             return None
-        model = (self.model_id or fallback_model).strip()
-        if not model:
-            return None
+        model = (self.model_id or "unknown").strip() or "unknown"
         measurement: dict[str, Any] = {
             "input_tokens": self.input_tokens,
             "output_tokens": self.output_tokens,

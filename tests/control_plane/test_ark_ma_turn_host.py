@@ -353,6 +353,7 @@ def test_public_cli_turn_plan_and_run_once_end_to_end_for_ark_managed_agent(tmp_
         "    print(json.dumps({'Result': {'Id': 'sesn-cli-e2e-01'}}))\n"
         "    raise SystemExit(0)\n"
         "if 'send' in argv:\n"
+        "    send_count = sum(1 for row in log.read_text(encoding='utf-8').splitlines() if 'send' in json.loads(row))\n"
         "    candidate = {\n"
         "        'result_kind': 'validated_progress',\n"
         "        'classification': 'cli_e2e_progress',\n"
@@ -369,7 +370,7 @@ def test_public_cli_turn_plan_and_run_once_end_to_end_for_ark_managed_agent(tmp_
         "    events = [\n"
         "        {'type': 'user.message', 'turn_id': 'turn-e2e', 'session_thread_id': 'sthr-e2e'},\n"
         "        {'type': 'agent.message', 'turn_id': 'turn-e2e', 'session_thread_id': 'sthr-e2e', 'content': [{'type': 'text', 'text': json.dumps(candidate)}]},\n"
-        "        {'type': 'span.model_request_end', 'turn_id': 'turn-e2e', 'session_thread_id': 'sthr-e2e', 'provider': 'custom-provider', 'model_id': 'model-fixture-01', 'model_usage': {'input_tokens': 500, 'output_tokens': 80, 'cache_read_input_tokens': 300, 'cache_creation_input_tokens': 0}},\n"
+        "        {'type': 'span.model_request_end', 'turn_id': 'turn-e2e', 'session_thread_id': 'sthr-e2e', 'provider': 'custom-provider', **({'model_id': 'model-fixture-01'} if send_count == 1 else {}), 'model_usage': {'input_tokens': 500, 'output_tokens': 80, 'cache_read_input_tokens': 300, 'cache_creation_input_tokens': 0}},\n"
         "        {'type': 'session.thread_status_idle', 'turn_id': 'turn-e2e', 'session_thread_id': 'sthr-e2e', 'stop_reason': {'type': 'end_turn'}},\n"
         "    ]\n"
         "    for ev in events:\n"
@@ -453,23 +454,23 @@ def test_public_cli_turn_plan_and_run_once_end_to_end_for_ark_managed_agent(tmp_
     assert "sesn-cli-e2e-01" in send_calls[1]
 
     # Verify both committed Turn journals persisted typed host_attempt_usage with Ark provenance,
-    # and replaying Turn 1 did not add duplicate usage observations.
-    from loopx.control_plane.turn_driver.journal_store import load_turn_journal, turn_journal_path
-
-    for turn_result in (r1, r2):
-        journal = load_turn_journal(
-            turn_journal_path(
-                runtime,
-                goal_id=fixture.GOAL_ID,
-                turn_key=turn_result["resume_turn_key"],
-            )
-        )
-        assert journal is not None
-        usage_rows = journal.get("host_attempt_usage") or {}
-        assert list(usage_rows.keys()) == ["1"], usage_rows
-        row = usage_rows["1"]
+    # recording explicit model_id on Turn 1 and explicit "unknown" (never agent_id) when omitted on Turn 2.
+    for turn_result, expected_model in ((r1, "model-fixture-01"), (r2, "unknown")):
+        j_code, inspected = fixture._run_cli([
+            "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+            "turn", "inspect-journal", "--goal-id", fixture.GOAL_ID, "--agent-id", fixture.AGENT_ID,
+            "--turn-key", turn_result["resume_turn_key"],
+        ])
+        assert j_code == 0 and inspected["ok"] is True, inspected
+        usage = inspected.get("host_attempt_usage") or {}
+        assert usage.get("recorded_attempts") == 1, usage
+        assert usage.get("unobserved_attempts") == 0, usage
+        measurements = usage.get("measurements") or []
+        assert len(measurements) == 1, usage
+        row = measurements[0]["usage"]
         assert row["provider"] == "ark-managed-agent"
-        assert row["model"] == "model-fixture-01"
+        assert row["model"] == expected_model
+        assert row["model"] != "agent-fixture-01"
         assert row["input_tokens"] == 500
         assert row["output_tokens"] == 80
         assert row["cache_tokens"] == 300

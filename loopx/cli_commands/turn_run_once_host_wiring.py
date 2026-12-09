@@ -200,12 +200,10 @@ def resolve_turn_host_execution_binding(
             build_ark_ma_turn_host_runner,
         )
 
-        ark_agent_id = str(getattr(args, "ark_ma_agent_id", None) or "").strip()
-
         def _observe_ark_summary(summary: Any) -> None:
             if observe_usage is None:
                 return
-            measurement = summary.host_attempt_usage_measurement(fallback_model=ark_agent_id or "ark-managed-agent")
+            measurement = summary.host_attempt_usage_measurement()
             if measurement is not None:
                 observe_usage(measurement)
 
