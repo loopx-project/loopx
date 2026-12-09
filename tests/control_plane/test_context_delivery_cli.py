@@ -142,9 +142,10 @@ def test_reader_bounds_actual_json_stdout_and_preserves_every_byte(tmp_path, mon
     raw = (json.dumps({"requirements": body}, ensure_ascii=False) + "\n").encode()
     capture.write_bytes(raw)
     digest = hashlib.sha256(raw).hexdigest()
-    command = [sys.executable, "-m", "loopx.entrypoint", "--format", "json", "quota", "context-read",
+    initial_command = [sys.executable, "-m", "loopx.entrypoint", "--format", "json", "quota", "context-read",
         "--capture-file", str(capture), "--capture-sha256", digest, "--page-bytes", "8192",
         "--max-page-output-bytes", str(limit)]
+    command = initial_command
     collected, offset, sizes = bytearray(), 0, []
     while True:
         response = subprocess.run(command, capture_output=True, cwd=Path(__file__).resolve().parents[2], check=False)
@@ -168,9 +169,10 @@ def test_reader_bounds_actual_json_stdout_and_preserves_every_byte(tmp_path, mon
         assert max(sizes) > 3072
     # Page reads have no authority or settlement effects.
     assert _heartbeat_receipt_count(runtime, "reader-budget") == 0 and _spend_run_count(runtime) == 0
-    code, rejected = _run_cli(registry, runtime, "quota", "context-read", "--capture-file", str(capture),
-        "--capture-sha256", digest, "--max-page-output-bytes", "1")
-    assert code == 1 and not rejected["ok"] and "same capture" in rejected["reason"]
+    rejected = subprocess.run([*initial_command[:-1], "1"], capture_output=True,
+        cwd=Path(__file__).resolve().parents[2], check=False)
+    assert rejected.returncode == 1 and rejected.stdout == b""
+    assert b"same capture" in rejected.stderr
     assert _spend_run_count(runtime) == 0
 
 

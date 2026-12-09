@@ -289,6 +289,7 @@ def register_quota_command(
     quota_parser.add_argument("--max-page-output-bytes", type=int,
         help="For JSON context-read, native should-run/context-project, progressive context-project --initial-read, "
              "or Turn-bound JSON spend-slot: optional positive output byte limit. "
+             "JSON context-read requires room for its smallest JSON failure frame and newline. "
              "Reader pages shrink at UTF-8 boundaries; oversized settlement diagnostics remain complete in a private immutable result with reader references. "
              "An insufficient metadata budget returns an error; this option does not enable native context continuity.")
     quota_parser.add_argument(
