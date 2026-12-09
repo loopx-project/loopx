@@ -136,21 +136,13 @@ def normalize_progress_observation(
             normalized = _stable_id(raw_field, field=field)
             if normalized:
                 observation[field] = normalized
-    raw_work_item = value.get("work_item_id") or work_item_id
-    if raw_work_item is not None and raw_work_item != "":
-        normalized = _stable_id(raw_work_item, field="work_item_id")
-        if normalized:
-            observation["work_item_id"] = normalized
-    raw_blocker = value.get("blocker_id")
-    if raw_blocker is not None and raw_blocker != "":
-        normalized = _stable_id(raw_blocker, field="blocker_id")
-        if normalized:
-            observation["blocker_id"] = normalized
-    raw_scope = value.get("coverage_scope_id")
-    if raw_scope is not None and raw_scope != "":
-        normalized = _stable_id(raw_scope, field="coverage_scope_id")
-        if normalized:
-            observation["coverage_scope_id"] = normalized
+    for field, raw in (
+        ("work_item_id", value.get("work_item_id") or work_item_id),
+        ("blocker_id", value.get("blocker_id")),
+        ("coverage_scope_id", value.get("coverage_scope_id")),
+    ):
+        if raw is not None and raw != "" and (normalized := _stable_id(raw, field=field)):
+            observation[field] = normalized
     raw_evidence_ids = value.get("evidence_ids")
     if raw_evidence_ids:
         evidence_ids = _stable_ids(cast(Iterable[object] | None, raw_evidence_ids), field="evidence_ids")
