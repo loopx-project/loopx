@@ -1213,3 +1213,119 @@ def test_verify_tree_workspace_guard_replan_precedence_and_bounce_escalation(
     assert wake3["workspace_guard_stall"]["consecutive_bounces"] == 2
     assert wake3["heartbeat_receipt"]["stall_observation"] == "workspace_guard_stall_escalated"
     assert wake3["autonomous_replan_obligation"]["triggers"][0]["kind"] == "workspace_guard_stall"
+
+
+@pytest.mark.parametrize(
+    ("pack_id", "invariant"),
+    [
+        ("sample.pipeline", "Completion order matches dispatch order"),
+        ("sample.interaction", "Approval binds the current revision"),
+    ],
+)
+def test_domain_pack_tree_checks_manifest_binding_without_running_leaves(
+    pack_id: str, invariant: str
+) -> None:
+    module = (REPO_ROOT / "loopx/control_plane/verify_tree/index.ts").as_uri()
+    script = f"""
+      import assert from "node:assert/strict";
+      import {{ runDomainPackOperator, validateDomainPackTree }} from {json.dumps(module)};
+      import {{ validateDomainPackManifest }} from "./loopx/control_plane/domain_pack/manifest.ts";
+      const [id, invariant] = process.argv.slice(1);
+      const tree = {{
+        packId: id, packVersion: "1.0.0", zeroEgressRequired: true,
+        rfcPair: ["example.en.md", "example.zh.md"],
+        rootOutcome: {{ kind: "root_outcome", id: "root", statement: invariant,
+          metaInvariants: [], domainIds: ["domain"] }},
+        domains: [{{ kind: "domain", id: "domain", title: invariant,
+          journeyIds: ["journey"], benchmarkIds: [] }}],
+        systemInvariants: [], subsystemBranches: [], benchmarks: [],
+        journeys: [{{ kind: "journey", id: "journey", domainId: "domain",
+          title: invariant, maturity: "planned_gap", productInvariants: [invariant],
+          requiresSystemInvariants: [], counterexample: "The invariant fails",
+          leafBindings: [{{ id: "oracle", runner: "out_of_tree_oracle",
+            lifecycle: "active", path: "intentionally-absent/oracle.json",
+            writeBoundaryIsolated: true, summary: "Out-of-tree oracle" }}] }}],
+      }};
+      const manifest = {{
+        schema_version: "loopx_domain_pack_manifest_v0", pack_id: id,
+        pack_version: "1.0.0", title: invariant,
+        capabilities: [{{ capability_id: "sample.operator", kind: "operator",
+          entrypoint: "operator.ts", side_effect: "read_only", requires_network: false }}],
+        verify_tree_pack: {{ pack_id: id, tiers: ["L0_core", "L1_public"],
+          optional_for_public_contributors: false }},
+        external_event_ledger: {{ enabled: true, schema_version: "loopx_external_event_ledger_v0",
+          editable_by_owner: true, zero_egress_required: true }},
+        byoc_policy: {{ zero_egress_required: true, network_policy: "zero_egress",
+          allowed_hosts: [], require_telemetry_suppressed: true }},
+        authority_policy: {{ grants_goal_authority: false, grants_merge_authority: false,
+          require_explicit_owner_gate_for_external_writes: true }},
+      }};
+      assert.deepEqual(validateDomainPackTree(manifest, tree),
+        {{ ok: true, violations: [], findings: [] }});
+      const wrongTree = validateDomainPackTree(manifest, {{ ...tree, packId: "other.tree" }});
+      assert.equal(wrongTree.ok, false);
+      assert.equal(wrongTree.violations[0].field, "verify_tree_pack.pack_id");
+      const weaker = validateDomainPackTree(manifest, {{ ...tree, zeroEgressRequired: false }});
+      assert.equal(weaker.ok, false);
+      assert.equal(weaker.violations[0].field, "zeroEgressRequired");
+      const broken = validateDomainPackTree(manifest, {{
+        ...tree, rootOutcome: {{ ...tree.rootOutcome, domainIds: ["missing-domain"] }},
+      }});
+      assert.equal(broken.ok, false);
+      assert.ok(broken.findings.some((finding) => finding.code === "BROKEN_NODE_REF"));
+
+      const input = {{ manifest, tree, capabilityId: "sample.operator", input: [] }};
+      const host = {{
+        workspace: {{ repository: "", commit: "" }},
+        qualification: {{ env: {{}} }},
+        operator: {{
+          manifestDigest: validateDomainPackManifest(manifest).manifest_digest,
+          capabilityId: input.capabilityId,
+          run: async () => assert.fail("A rejected declaration reached the operator"),
+        }},
+      }};
+      const badManifest = await runDomainPackOperator({{ ...input, manifest: null }}, host);
+      assert.equal(badManifest.ok, false);
+      const wrongBinding = await runDomainPackOperator({{
+        ...input, tree: {{ ...tree, packId: "other.tree" }},
+      }}, host);
+      assert.equal(wrongBinding.violations[0].code, "domain_verify_tree_pack_id_mismatch");
+      const unregistered = await runDomainPackOperator({{ ...input, capabilityId: "other.operator" }}, host);
+      assert.equal(unregistered.violations[0].code, "domain_pack_operator_not_registered");
+      const unguarded = await runDomainPackOperator(input, host);
+      assert.ok(unguarded.violations.some((finding) => finding.code === "byoc_zero_egress_guard_unavailable"));
+      console.log(JSON.stringify({{ manifest, tree }}));
+    """
+    proc = subprocess.run(
+        ["node", "--no-warnings", "--experimental-strip-types", "--input-type=module",
+         "-e", script, pack_id, invariant],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+
+    cli = REPO_ROOT / "loopx/control_plane/verify_tree/domain_pack_validate_cli.ts"
+    request = json.loads(proc.stdout)
+    bad_tree = {**request, "tree": {**request["tree"], "relatedOpenPrWatches": [None]}}
+    wrong_binding = {**request, "tree": {**request["tree"], "packId": "other.pack"}}
+    for value, exit_code, error_code in (
+        (request, 0, None),
+        (wrong_binding, 1, "domain_verify_tree_pack_id_mismatch"),
+        (bad_tree, 2, "invalid_domain_pack_validation_input"),
+    ):
+        result = subprocess.run(
+            ["node", "--no-warnings", "--experimental-strip-types", str(cli)],
+            input=json.dumps(value),
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        assert result.returncode == exit_code, result.stderr
+        response = json.loads(result.stdout)
+        assert response["ok"] is (exit_code == 0)
+        if error_code is not None:
+            assert response["violations"][0]["code"] == error_code
