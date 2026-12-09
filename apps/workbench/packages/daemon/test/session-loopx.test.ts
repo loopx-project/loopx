@@ -52,6 +52,7 @@ let server: Server;
 let core: URL;
 const coreBindings: Array<Record<string, string>> = [];
 const coreManagedUpstreams: Array<Record<string, string>> = [];
+let coreManagedUpstreamComplete = true;
 
 before(async () => {
   server = createServer((req, res) => {
@@ -59,7 +60,12 @@ before(async () => {
     res.end(
       JSON.stringify(
         req.url === '/api/attached-sessions'
-          ? { ok: true, bindings: coreBindings, managed_upstream_sessions: coreManagedUpstreams }
+          ? {
+              ok: true,
+              bindings: coreBindings,
+              managed_upstream_sessions: coreManagedUpstreams,
+              managed_upstream_complete: coreManagedUpstreamComplete,
+            }
           : { ok: true },
       ),
     );
@@ -431,7 +437,26 @@ test('Core-owned managed_runtime upstream sessions stay out of ordinary local se
     assert.equal(byId.get('s-managed-with-clue')?.loopx, undefined);
     assert.deepEqual(imports, []);
     assert.deepEqual([...service.coreManagedUpstreamIds()].sort(), ['s-managed-plain', 's-managed-with-clue']);
+
+    // Transient Core metadata read failure (incomplete empty list) must retain
+    // previously confirmed ownership and never auto-import Core-owned upstreams.
+    coreManagedUpstreams.length = 0;
+    coreManagedUpstreamComplete = false;
+    await local.scan();
+    assert.deepEqual(local.page(50, null).sessions.map((s) => s.sessionId), ['s-ordinary']);
+    assert.deepEqual(imports, []);
+    assert.deepEqual([...service.coreManagedUpstreamIds()].sort(), ['s-managed-plain', 's-managed-with-clue']);
+
+    // Once Core returns a complete snapshot explicitly releasing closed upstreams,
+    // the known set updates cleanly.
+    coreManagedUpstreamComplete = true;
+    coreManagedUpstreams.push(
+      { session_id: 's-managed-plain', core_session_id: 'core-1', goal_id: 'g-core', managed_agent_id: 'codex', adapter_kind: 'oar_runtime' },
+    );
+    await local.scan();
+    assert.deepEqual([...service.coreManagedUpstreamIds()], ['s-managed-plain']);
   } finally {
     coreManagedUpstreams.length = 0;
+    coreManagedUpstreamComplete = true;
   }
 });

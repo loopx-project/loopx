@@ -164,17 +164,24 @@ export class LoopxService implements LoopxHooks {
         const res = await coreJson<{
           bindings?: Array<{ session_id?: string; goal_id?: string; goal_title?: string | null; host_surface?: string }>;
           managed_upstream_sessions?: Array<{ session_id?: string }>;
+          managed_upstream_complete?: boolean;
         }>('/api/attached-sessions', {}, this.core);
         const out = new Map<string, { goalId: string; goalTitle: string | null; hostSurface: string }>();
         for (const row of res.bindings ?? []) {
           if (typeof row.session_id === 'string' && typeof row.goal_id === 'string') out.set(row.session_id, { goalId: row.goal_id, goalTitle: row.goal_title ?? null, hostSurface: String(row.host_surface ?? '') });
         }
         if (Array.isArray(res.managed_upstream_sessions)) {
-          const next = new Set<string>();
-          for (const row of res.managed_upstream_sessions) {
-            if (typeof row?.session_id === 'string' && row.session_id.trim()) next.add(row.session_id.trim());
+          if (res.managed_upstream_complete === false) {
+            for (const row of res.managed_upstream_sessions) {
+              if (typeof row?.session_id === 'string' && row.session_id.trim()) this.managedUpstream.add(row.session_id.trim());
+            }
+          } else {
+            const next = new Set<string>();
+            for (const row of res.managed_upstream_sessions) {
+              if (typeof row?.session_id === 'string' && row.session_id.trim()) next.add(row.session_id.trim());
+            }
+            this.managedUpstream = next;
           }
-          this.managedUpstream = next;
         }
         return out;
       },

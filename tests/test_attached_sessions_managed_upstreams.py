@@ -67,6 +67,7 @@ def test_attached_sessions_reports_non_closed_managed_upstream_ids_without_publi
         assert resp.status == 200
         assert payload["ok"] is True
         assert payload["bindings"] == []
+        assert payload["managed_upstream_complete"] is True
         assert payload["managed_upstream_sessions"] == [
             {
                 "session_id": "agy-upstream-live",
@@ -76,6 +77,28 @@ def test_attached_sessions_reports_non_closed_managed_upstream_ids_without_publi
                 "adapter_kind": "oar_runtime",
             }
         ]
+
+        # Corrupting a session metadata file must mark the snapshot incomplete
+        # rather than presenting a misleadingly complete empty list.
+        active_file = store.sessions_root / active["session_id"] / "session.json"
+        saved_raw = active_file.read_bytes()
+        active_file.write_text("{corrupt", encoding="utf-8")
+        conn.request("GET", "/api/attached-sessions")
+        degraded_resp = conn.getresponse()
+        degraded = json.loads(degraded_resp.read().decode("utf-8"))
+        assert degraded_resp.status == 200
+        assert degraded["ok"] is True
+        assert degraded["managed_upstream_complete"] is False
+        assert degraded["managed_upstream_sessions"] == []
+
+        # Restoring valid metadata recovers a complete snapshot.
+        active_file.write_bytes(saved_raw)
+        conn.request("GET", "/api/attached-sessions")
+        recovered_resp = conn.getresponse()
+        recovered = json.loads(recovered_resp.read().decode("utf-8"))
+        assert recovered_resp.status == 200
+        assert recovered["managed_upstream_complete"] is True
+        assert [row["session_id"] for row in recovered["managed_upstream_sessions"]] == ["agy-upstream-live"]
     finally:
         server.shutdown()
         server.server_close()

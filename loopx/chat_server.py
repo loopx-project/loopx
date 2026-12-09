@@ -1540,8 +1540,14 @@ class ChatRequestHandler(
             except (OSError, ValueError):
                 goals = []
             managed_upstream: list[dict[str, str | None]] = []
+            managed_upstream_complete = True
+
+            def _mark_incomplete(_path: Path, _exc: Exception) -> None:
+                nonlocal managed_upstream_complete
+                managed_upstream_complete = False
+
             try:
-                for _, row in self.server.chat_store.iter_session_metadata():
+                for _, row in self.server.chat_store.iter_session_metadata(on_error=_mark_incomplete):
                     if row.get("status") == "closed":
                         continue
                     if row.get("session_mode") != "managed_runtime":
@@ -1560,11 +1566,13 @@ class ChatRequestHandler(
                     )
             except (OSError, ValueError):
                 managed_upstream = []
+                managed_upstream_complete = False
             self._send_json(
                 {
                     "ok": True,
                     "bindings": list_attached_session_bindings(goals),
                     "managed_upstream_sessions": managed_upstream,
+                    "managed_upstream_complete": managed_upstream_complete,
                 }
             )
             return
