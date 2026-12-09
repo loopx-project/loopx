@@ -7,6 +7,7 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import shlex
 import signal
 import subprocess
 import sys
@@ -78,6 +79,8 @@ def save(receipt):
         marker = state / "host.pid.pending"
         marker.write_text(str(os.getpid()))
         marker.replace(state / "host.pid")
+        if fault == "no-spawn":
+            return
         if fault == "outer-crash":
             os.kill(os.getpid(), signal.SIGSTOP)
         os.kill(os.getpid(), signal.SIGKILL)
@@ -92,8 +95,16 @@ raise SystemExit(cli.main(sys.argv[3:]))
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX process-loss test")
-@pytest.mark.parametrize("fault", ["host-crash", "outer-crash", "revoked"])
-def test_ark_finished_receipt_resumes_original_core_turn(tmp_path, monkeypatch, fault):
+@pytest.mark.parametrize(("fault", "provider", "enable_lookup"), [
+    ("host-crash", "sqlite", True),
+    ("outer-crash", "sqlite", True),
+    ("revoked", "sqlite", True),
+    ("no-spawn", "file", True),
+    ("no-spawn", "sqlite", True),
+    ("no-spawn", "file", False),
+    ("no-spawn", "sqlite", False),
+])
+def test_ark_original_core_turn_recovery(tmp_path, monkeypatch, fault, provider, enable_lookup):
     isolate_sqlite_runtime(tmp_path, monkeypatch)
     fixture = _fixture_module()
     project, runtime, workspace, registry = fixture._write_fixture(tmp_path, turn_count=2)
@@ -102,7 +113,7 @@ def test_ark_finished_receipt_resumes_original_core_turn(tmp_path, monkeypatch, 
     initialize_canonical_authority(
         runtime, fixture.GOAL_ID, build_todo_runtime_shadow_projection(
             goal_id=fixture.GOAL_ID, handoff_mode="soft_claim", todos=todos["agent_todos"]["items"],
-        ), state_path=state, provider="sqlite",
+        ), state_path=state, provider=provider,
     )
     driver = tmp_path / "ark_process.py"
     driver.write_text(ARK_PROCESS, encoding="utf-8")
@@ -113,7 +124,8 @@ def test_ark_finished_receipt_resumes_original_core_turn(tmp_path, monkeypatch, 
         "--mcp-command-json", json.dumps([sys.executable, str(ADAPTER_TESTS / "fixture_server.py")]),
         "--tool", "write_observation",
     ]
-    delivery = [sys.executable, str(driver), "execute", str(tmp_path), *ark_args]
+    executable = tmp_path / "unavailable-python" if fault == "no-spawn" else Path(sys.executable)
+    delivery = [str(executable), str(driver), "execute", str(tmp_path), *ark_args]
     lookup = [sys.executable, str(driver), "lookup", str(tmp_path), *ark_args, "--read-result-turn-key"]
     validator = [sys.executable, "-c", (
         "import json, sys; from pathlib import Path; "
@@ -153,12 +165,43 @@ def test_ark_finished_receipt_resumes_original_core_turn(tmp_path, monkeypatch, 
         with start(args, original=original) as process:
             return result(process)
 
-    launch = [
-        "--turn-instance-id", "ark-original-receipt", "--host-adapter-command-json", json.dumps(delivery),
-        "--host-recovery-command-json", json.dumps(lookup),
-    ]
+    host_args = ["--host-adapter-command-json", json.dumps(delivery)]
+    if enable_lookup:
+        host_args += ["--host-recovery-command-json", json.dumps(lookup)]
+    launch = ["--turn-instance-id", "ark-original-receipt", *host_args]
     turns = runtime / "goals" / fixture.GOAL_ID / "turns"
     marker = tmp_path / "host.pid"
+    if fault == "no-spawn":
+        first_code, first = invoke(launch, original=True)
+        assert first_code == 1 and first["status"] == "failed", first
+        assert first["effects"]["host_invoked"] is False
+        assert not marker.exists()
+        assert not (tmp_path / "execute-stdin.capture").exists()
+        assert fixture._quota_spend_count(runtime) == 0
+        key = first["resume_turn_key"]
+        journal = turns / (key.split(":")[1] + ".json")
+        initial = json.loads(journal.read_bytes())
+        assert initial["host_attempt_count"] == 1
+        executable.write_text(f'#!/bin/sh\nexec {shlex.quote(sys.executable)} "$@"\n')
+        executable.chmod(0o700)
+        code, recovered = invoke(["--resume-turn-key", key, "--retry-failed-turn", *host_args], original=True)
+        assert code == 0 and recovered["status"] == "committed", json.dumps(recovered, indent=2)
+        assert recovered["resume_turn_key"] == key
+        assert recovered["effects"]["host_invoked"] is True
+        assert json.loads(journal.read_bytes())["host_attempt_count"] == 2
+        assert not (tmp_path / "lookup-stdin.capture").exists()
+        code, replay = invoke(["--resume-turn-key", key])
+        assert code == 0 and replay["replayed"], replay
+        assert (workspace / "validation-count.txt").read_text() == "1"
+        assert fixture._quota_spend_count(runtime) == 1
+        plan = initial["plan"]
+        assert_run_rows(
+            jsonl_rows(turns.parent / "runs/index.jsonl"),
+            plan["transaction"]["settlement_plan"]["identity"], plan.get("goal_ref"),
+            writebacks=1, debits=1,
+        )
+        return
+
     if fault == "outer-crash":
         with start(launch, original=True) as core:
             try:

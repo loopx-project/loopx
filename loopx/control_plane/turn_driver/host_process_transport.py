@@ -638,6 +638,7 @@ def run_generic_cli_host(
         return {
             "ok": False,
             "reason": "host process " + observed["outcome"],
+            "process_outcome": observed["outcome"],
             "returncode": observed["returncode"],
         }
     if not observed["output_complete"]:

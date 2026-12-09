@@ -14,7 +14,7 @@ from typing import Any
 from ...file_lock import write_bytes_atomic
 from ..content_digest import BARE_SHA256_PATTERN
 from ..quota.turn_envelope import COMPLETE_TURN_PLAN_SCHEMA_VERSION
-from .command_validation import normalize_host_argv
+from .command_validation import TaskValidator, normalize_host_argv
 from .decision_capture import open_regular_capture, private_capture_uid
 from .host_process_transport import (
     HOST_PROCESS_PARENT_ENV,
@@ -55,6 +55,25 @@ class GenericHostRecoveryDescriptor:
 
     def binding(self, project: Path) -> str:
         return _digest(json.dumps([self.argv, str(project.resolve())], ensure_ascii=True))
+
+
+def prepare_host_invocation(
+    plan: Mapping[str, Any], *, host_argv: Sequence[str] | None,
+    host_runner: object, resume_existing_turn: bool,
+    host_recovery: GenericHostRecoveryDescriptor | None, task_validator: TaskValidator | None,
+) -> tuple[list[str] | None, dict[str, str | int]]:
+    """Normalize the existing external or built-in transport before admission."""
+    planned_host = plan.get("host") if isinstance(plan.get("host"), Mapping) else {}
+    if host_recovery is not None:
+        require_host_recovery_support(plan, planned_host, host_runner=host_runner, task_validator=task_validator)
+    if host_runner is not None and host_argv is not None:
+        raise ValueError("run-once accepts either host_argv or host_runner, not both")
+    if host_runner is None:
+        if host_argv is None and resume_existing_turn:
+            return None, {}
+        argv = normalize_host_argv(host_argv or [])
+        return argv, {"executable": Path(argv[0]).name, "argv_count": len(argv)}
+    return None, {"executable": "built-in", "kind": str(planned_host.get("kind") or "codex-cli")}
 
 
 def _argv_digest(argv: Sequence[str]) -> str:
