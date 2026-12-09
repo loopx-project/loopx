@@ -110,6 +110,7 @@ function resumeLineageItem(
   row: JsonObject,
   fallbackSection: string,
   textLimit: number | null = 500,
+  overrideSourceSection = false,
 ): JsonObject {
   const normalizedStatus = stripPythonWhitespace(text(row.status)).toLowerCase();
   const status = normalizedStatus === "open" || normalizedStatus === "blocked" ||
@@ -129,7 +130,7 @@ function resumeLineageItem(
     status,
     task_class: normalizedTaskClass,
     archive_state: row.archive_state ?? "active",
-    source_section: row.source_section ?? fallbackSection,
+    source_section: overrideSourceSection ? fallbackSection : (row.source_section ?? fallbackSection),
   };
   const claimedBy = readAgent(row.claimed_by);
   if (claimedBy !== null) result.claimed_by = claimedBy;
@@ -409,10 +410,13 @@ export async function projectCanonicalTodoFields(
   }
   const resumeTextLimit = input.retained === true ? null : 500;
   const resumeLineageBySection = new Map<string, JsonObject[]>();
-  const resolveResumeLineage = (section: string): JsonObject[] => {
+  const resolveResumeLineage = (role: string, section: string): JsonObject[] => {
     let projected = resumeLineageBySection.get(section);
     if (projected === undefined) {
-      projected = all.map(row => resumeLineageItem(row, section, resumeTextLimit));
+      projected = all.map(row => {
+        const inRoleGroup = (row.role === "user" ? "user" : "agent") === role && (includeArchived || !archived.has(row.todo_id));
+        return resumeLineageItem(row, section, resumeTextLimit, inRoleGroup);
+      });
       resumeLineageBySection.set(section, projected);
     }
     return projected;
@@ -452,7 +456,7 @@ export async function projectCanonicalTodoFields(
     const grouped = await projectTodoReadGroup({...input, items, lineage, lineage_facts: items.length > 0 || input.kind !== "query" ? resolveLineageFacts() : undefined, evaluated: false, role, source_section: section,
       selection: typeof detailId === "string" && detailId ? {role, todo_id: detailId, status: null, agent_id: null} : input.selection ?? null,
       item_limit: null, full_selection: true, resume_lineage: items.some(row => readResume(row.resume_when))
-        ? resolveResumeLineage(section) : []}, projectAcceptance ? {...options, acceptance} : options);
+        ? resolveResumeLineage(role, section) : []}, projectAcceptance ? {...options, acceptance} : options);
     if (grouped.rejection) return grouped;
     const summary = requireJsonObject(grouped.summary, "canonical Todo summary");
     if (role === "agent" && input.retained !== true) {

@@ -1193,5 +1193,98 @@ for (const provider of ["file", "sqlite"] as const) {
     assert.equal(detailTodo.todo_id, "todo_hist_wait_target");
     assert.equal(detailTodo.resume_ready, true);
     assert.equal((detailTodo.resume_condition as JsonObject).target_task_class, "continuous_monitor");
+    assert.equal(
+      (detailTodo.resume_condition as JsonObject).target_source_section,
+      (listedWait.resume_condition as JsonObject).target_source_section,
+    );
+    assert.deepEqual(detailTodo.resume_condition, listedWait.resume_condition);
+  });
+}
+
+for (const provider of ["file", "sqlite"] as const) {
+  test(`exact retained todo_done detail matches history list target_source_section on ${provider}`, async t => {
+    const root = await mkdtemp(join(tmpdir(), `loopx-todo-done-archive-section-${provider}-`));
+    t.after(() => rm(root, {recursive: true, force: true}));
+    const goal = `goal-todo-done-archive-${provider}`;
+    const state = join(root, "state.md");
+    await writeFile(state, "# Active Goal State\n\n## Agent Todo\n");
+    if (provider === "sqlite") await selectLocalSqliteAuthority(root, goal, true);
+    const now = "2026-12-09T09:00:00Z";
+    const store = await openLocalAuthorityStore(root, goal);
+    const items: JsonObject[] = [
+      row("todo_archived_prereq", {
+        index: 1,
+        role: "agent",
+        status: "done",
+        done: true,
+        task_class: "advancement_task",
+        text: "Archived prerequisite task",
+        completed_at: "2026-12-08T10:00:00Z",
+        archive_state: "archive",
+        source_section: "Completed Work Archive",
+      }),
+      row("todo_archived_waiter", {
+        index: 2,
+        role: "agent",
+        status: "open",
+        done: false,
+        task_class: "advancement_task",
+        text: "Wait on archived prerequisite",
+        resume_when: "todo_done:todo_archived_prereq",
+        archive_state: "archive",
+        source_section: "Completed Work Archive",
+      }),
+    ].sort((a, b) => String(a.todo_id).localeCompare(String(b.todo_id)));
+    const projection = {
+      goal_id: goal,
+      handoff_mode: "soft_claim",
+      todos: items,
+      leases: [],
+      todo_read_model: coordinationTodoReadModel(items, TODO_CANONICAL_READ_RECORD_SCHEMA),
+    };
+    const committed = await store.commitAuthority({
+      expected_provider_revision: null,
+      operation_id: "seed-archived-todo-done",
+      events: [],
+      next_projection: projection,
+      receipts: [],
+    });
+    assert.equal(committed.status, "applied", JSON.stringify(committed));
+    if (committed.status !== "applied") return;
+    const fence = await engageLegacyCoordinationWriterFence({
+      schema_version: "loopx_legacy_coordination_writer_fence_engage_request_v0",
+      runtime_root: root,
+      goal_id: goal,
+      state_path: state,
+      fence: {
+        schema_version: "loopx_legacy_coordination_writer_fence_v0",
+        state: "engaged",
+        goal_id: goal,
+        fence_id: "archived-todo-done-fence",
+        source_version: "fixture",
+        source_projection_sha256: canonicalAuthoritySha256(projection),
+        expected_shadow_provider_revision: committed.provider_revision,
+      },
+    });
+    assert.equal(fence.status, "applied", JSON.stringify(fence));
+
+    const makeQuery = (query: JsonObject) => ({
+      schema_version: TODO_READ_REQUEST,
+      kind: "query",
+      source: {runtime_root: root, goal_id: goal},
+      observed_at: Date.parse(now) / 1000,
+      evaluated_at: now,
+      query: {goal_id: goal, read_scope: "completed_history", state_file: state, ...query},
+    });
+    const listRead = await readTodo(makeQuery({}), now);
+    const listed = ((listRead.payload as JsonObject).todos as JsonObject[]).find(
+      item => item.todo_id === "todo_archived_waiter",
+    )!;
+    const detailRead = await readTodo(makeQuery({todo_id: "todo_archived_waiter"}), now);
+    const detail = (detailRead.payload as JsonObject).todo as JsonObject;
+    assert.equal(listed.resume_ready, true);
+    assert.equal(detail.resume_ready, true);
+    assert.deepEqual(detail.resume_condition, listed.resume_condition);
+    assert.equal((detail.resume_condition as JsonObject).target_source_section, "Agent Todo");
   });
 }
