@@ -6,6 +6,7 @@ from pathlib import Path
 import socket
 import subprocess
 import sys
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -311,6 +312,29 @@ def test_cross_runtime_lock_respects_a_live_typescript_holder(tmp_path: Path) ->
             timeout_seconds=0,
             operation="task-lease-release",
         )
+
+
+def test_cross_runtime_lock_recovers_a_stale_invalid_utf8_marker(tmp_path: Path) -> None:
+    target = tmp_path / ".goal-lifetime"
+    marker = target.with_name(f"{target.name}.ts-effect.lock")
+    contents = b'{"pid":' + str(os.getpid()).encode("ascii") + b',"token":"truncated-\xc3"}'
+    marker.write_bytes(contents)
+
+    with pytest.raises(LockAcquireTimeoutError):
+        with exclusive_cross_runtime_file_lock(target, timeout_seconds=0):
+            pytest.fail("a fresh malformed marker must retain the publication grace period")
+    assert marker.read_bytes() == contents
+
+    stale = time.time() - 60
+    os.utime(marker, (stale, stale))
+    with exclusive_cross_runtime_file_lock(target, timeout_seconds=0):
+        owner = json.loads(marker.read_bytes())
+        assert owner["pid"] == os.getpid()
+        assert owner["token"]
+        with pytest.raises(LockAcquireTimeoutError):
+            with exclusive_mutation_file_lock(target, timeout_seconds=0):
+                pytest.fail("a second writer must not enter while the new owner is live")
+    assert not marker.exists()
 
 
 def test_cross_runtime_lock_spaces_stale_checks_and_still_probes_at_deadline(

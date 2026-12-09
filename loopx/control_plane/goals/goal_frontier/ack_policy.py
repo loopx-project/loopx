@@ -15,6 +15,7 @@ from ...todos.succession_warning import TODO_SUCCESSION_WARNING_REASON_CODE
 from ...todos.todo_semantics import todo_item_is_actionable_open, todo_item_task_class
 from ...work_items.autonomous_replan_ack import (
     autonomous_replan_ack_matches_agent,
+    autonomous_replan_ack_matches_frontier,
     normalize_projected_autonomous_replan_ack,
 )
 from ...work_items.autonomous_replan_obligation import ensure_replan_novelty_policy
@@ -33,8 +34,11 @@ from .long_todo_chain import (
     long_todo_chain_successor_checkpoints,
 )
 
+from .semantic_history import frontier_monitor_ack_candidates
+
 Payload = dict[str, object]
 PayloadView = Mapping[str, object]
+MONITOR_NO_CHANGE_STREAK_TRIGGER = "monitor_no_change_streak"
 
 
 def autonomous_replan_ack_has_frontier_delta(ack: PayloadView | None) -> TypeGuard[Payload]:
@@ -69,6 +73,17 @@ def autonomous_replan_ack_satisfies_obligation(
     acknowledged_obligation_id = str(semantic_delta.get("obligation_id")).strip()
     if not obligation_id or acknowledged_obligation_id != obligation_id:
         return False
+    # The monitor obligation's legacy digest identifies the target, not the
+    # latest poll. Keep that digest for existing Turns and require the ACK to
+    # cover the currently observed poll when canonical metadata is available.
+    raw_triggers = obligation.get("triggers")
+    for trigger in raw_triggers if isinstance(raw_triggers, list) else ():
+        if not isinstance(trigger, dict) or trigger.get("kind") != MONITOR_NO_CHANGE_STREAK_TRIGGER:
+            continue
+        observed_at = parse_timestamp(trigger.get("latest_generated_at"))
+        acknowledged_at = parse_timestamp(ack.get("generated_at") or ack.get("recorded_at"))
+        if observed_at is not None and (acknowledged_at is None or acknowledged_at < observed_at):
+            return False
     raw_outcomes = semantic_delta.get("outcomes")
     outcomes = {
         str(item or "").strip()
@@ -85,6 +100,44 @@ def autonomous_replan_ack_satisfies_obligation(
     ):
         outcomes.intersection_update({"new_runnable_successor"})
     return bool(outcomes & required)
+
+
+def obligation_satisfied_by_ack(
+    obligation: Payload | None, ack: Payload | None, *,
+    acceptance_gaps: list[Payload], todo_succession_gap_open: bool,
+) -> bool:
+    return bool(
+        obligation
+        and autonomous_replan_ack_satisfies_obligation(
+            ack, replan_obligation=obligation, acceptance_gaps=acceptance_gaps,
+            todo_succession_gap_open=todo_succession_gap_open,
+        )
+        and autonomous_replan_ack_matches_frontier(ack, obligation)
+    )
+
+
+def frontier_review_acknowledged(
+    obligation: Payload | None, latest_ack: Payload | None, *, status_payload: PayloadView,
+    goal_id: str, agent_id: str | None, goal_ref: PayloadView | None,
+    acceptance_gaps: list[Payload], todo_succession_gap_open: bool, allow_monitor_history: bool,
+) -> bool:
+    def satisfies(ack: Payload | None) -> bool:
+        return obligation_satisfied_by_ack(
+            obligation, ack, acceptance_gaps=acceptance_gaps, todo_succession_gap_open=todo_succession_gap_open,
+        )
+
+    if satisfies(latest_ack):
+        return True
+    if not (allow_monitor_history and agent_id and obligation):
+        return False
+    obligation_id = normalize_todo_replan_obligation_id(obligation.get("obligation_id"))
+    if not obligation_id or replan_obligation_trigger_kinds(obligation) != [MONITOR_NO_CHANGE_STREAK_TRIGGER]:
+        return False
+    # Independent acceptance reviews can replace the lane's latest ACK while
+    # the Monitor's already reviewed evidence remains unchanged.
+    return any(satisfies(ack) for ack in frontier_monitor_ack_candidates(
+        status_payload, goal_id=goal_id, agent_id=agent_id, obligation_id=obligation_id, goal_ref=goal_ref,
+    ))
 
 
 def replan_successor_transition_ack(

@@ -1,7 +1,7 @@
 """Bounded opportunistic retention pruning for ephemeral context-delivery directories."""
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 import errno
@@ -834,7 +834,8 @@ def _run_prune_sweep(
     root: Path, *, runtime_root: Path | None, effective_min_age: float,
     effective_keep_recent: int, effective_max_delete: int, effective_interval: float,
     effective_max_inspect: int, effective_max_inspect_bytes: int,
-    effective_max_ref_scan_bytes: int, current_now: float, protected_names: frozenset[str],
+    effective_max_ref_scan_bytes: int, current_now: float,
+    protected_names: frozenset[str] | Callable[[], frozenset[str]],
 ) -> ContextDeliveryPruneResult:
     uid = _current_uid()
 
@@ -854,13 +855,22 @@ def _run_prune_sweep(
     )
     if skip_reason is not None:
         return _skipped_result(skip_reason)
+
+    resolved_protected: frozenset[str] | None = None if callable(protected_names) else protected_names
+
+    def _caller_protected() -> frozenset[str]:
+        nonlocal resolved_protected
+        if resolved_protected is None:
+            resolved_protected = protected_names() if callable(protected_names) else protected_names
+        return resolved_protected
+
     if not marker_exists and not os.path.lexists(root / RETENTION_REFSCAN_CHECKPOINT_NAME):
         pre_collected = _collect_root_entries(root, uid=uid)
         if pre_collected is None:
             return _skipped_result("scan_failed", failed=1)
         pre_shallow, pre_non_ephem, pre_scanned = pre_collected
         pre_aged, _ = _partition_shallow_candidates(
-            pre_shallow, protected_names=protected_names, current_now=current_now,
+            pre_shallow, protected_names=_caller_protected(), current_now=current_now,
             min_age_seconds=effective_min_age, keep_recent_per_prefix=effective_keep_recent,
         )
         if not pre_aged and not pre_non_ephem and pre_scanned <= max(1, effective_keep_recent):
@@ -879,9 +889,10 @@ def _run_prune_sweep(
         if collected is None:
             return _skipped_result("scan_failed", failed=1)
         shallow_by_prefix, non_ephemeral_dirs, scanned = collected
+        caller_protected = _caller_protected()
         targets, invalid_inspected, ref_scan_remaining, continuity_state = _select_prune_targets(
             shallow_by_prefix, non_ephemeral_dirs=non_ephemeral_dirs,
-            caller_protected_names=protected_names, runtime_root=runtime_root,
+            caller_protected_names=caller_protected, runtime_root=runtime_root,
             root=root, uid=uid, current_now=current_now,
             min_age_seconds=effective_min_age,
             keep_recent_per_prefix=effective_keep_recent,
@@ -922,7 +933,7 @@ def _run_prune_sweep(
             effective_max_delete=effective_max_delete,
             effective_max_inspect_bytes=effective_max_inspect_bytes,
             ref_scan_bytes_remaining=ref_scan_remaining,
-            caller_protected_names=protected_names,
+            caller_protected_names=caller_protected,
             precollected_continuity=continuity_state,
             surviving_top_dirs=surviving_top_dirs,
             read_json=_read_regular_json_object,
@@ -940,7 +951,8 @@ def maybe_prune_context_delivery_root(
     keep_recent_per_prefix: int | None = None, max_delete_per_sweep: int | None = None,
     min_sweep_interval_seconds: float | None = None, max_inspect_per_sweep: int | None = None,
     max_inspect_bytes_per_sweep: int | None = None, max_ref_scan_bytes_per_sweep: int | None = None,
-    now: float | None = None, protected_names: frozenset[str] = frozenset(),
+    now: float | None = None,
+    protected_names: frozenset[str] | Callable[[], frozenset[str]] = frozenset(),
 ) -> ContextDeliveryPruneResult:
     """Opportunistically prune expired, settled LoopX capture dirs under ``root``.
 

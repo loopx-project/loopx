@@ -39,8 +39,8 @@ def turn_start_hook(
                     "read_command": command,
                     **({"bounded_turn_start": True} if bound_model_read else {}),
                 }, scope=goal_scope)
-                if observed.get("observation_deferred"):
-                    status, error = "partial", "manager_context_unreadable"
+                if observed.get("observation_deferred") is True:
+                    status = "deferred"
                 else:
                     observed.update(goal_id=goal_id, agent_id=agent_id)
                     inbox = _pending_result(runtime_root, observed, goal_scope, None)
@@ -69,7 +69,7 @@ def turn_start_hook(
             "phase": "turn_start",
             "status": status,
             "observation_count": count,
-            "agent_read_required": count > 0 or status == "partial",
+            "agent_read_required": count > 0 or status in {"deferred", "partial"},
             "external_reads_performed": False,
             "external_writes_performed": False,
             "local_private_state_mutated": False,
