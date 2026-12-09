@@ -726,6 +726,43 @@ def load_explore_result_events_strict(path: Path, *, goal_id: str) -> list[Paylo
     return events
 
 
+def read_recent_explore_findings(path: Path, *, goal_id: str) -> tuple[list[Payload], bool]:
+    """Read a bounded window of immutable evidence for the first viewport.
+
+    Return whether the window omits older records. A partial window must not
+    establish all-time leadership, reconstruct receipt history or prove absence.
+    """
+    byte_limit = 256 * 1024
+    record_limit = 48
+    try:
+        with path.open("rb") as handle:
+            size = handle.seek(0, 2)
+            start = max(0, size - byte_limit)
+            handle.seek(max(0, start - 1))
+            data = handle.read(size - max(0, start - 1))
+    except FileNotFoundError:
+        return [], False
+
+    if start:
+        # Read the preceding delimiter so an aligned window keeps its first row.
+        data = data.partition(b"\n")[2]
+    lines = [line for line in data.split(b"\n") if line.strip()]
+    findings: list[Payload] = []
+    fields = (
+        "schema_version", "event_id", "goal_id", "event_kind", "result_id",
+        "recorded_at", "node_id", "title", "status", "measurements", "evidence_refs",
+        "execution_observation",
+    )
+    for line in lines[-record_limit:]:
+        payload = json.loads(line)
+        if not isinstance(payload, dict):
+            raise ValueError("recent Explore evidence row is not an object")
+        event = validate_explore_result_event(payload, expected_goal_id=goal_id)
+        if event["event_kind"] == EVENT_KIND_FINDING:
+            findings.append({key: event[key] for key in fields if key in event})
+    return findings, bool(start or len(lines) > record_limit)
+
+
 def explore_history_rows(events: Sequence[PayloadView], *, goal_id: str | None = None) -> list[Payload]:
     """Shared read projection: preserve history without exposing arbitrary payloads."""
     if goal_id is not None:

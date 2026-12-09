@@ -1,0 +1,71 @@
+.goal-evidence-card {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+  margin-block: 6px 12px;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  overflow-wrap: anywhere;
+}
+.goal-evidence-header,
+.goal-evidence-selection,
+.goal-evidence-legend {
+  display: flex;
+  align-items: baseline;
+  gap: 6px 12px;
+  flex-wrap: wrap;
+}
+.goal-evidence-header h3 { margin: 0; color: var(--text); font-size: 14px; }
+.goal-evidence-header select {
+  max-width: 100%;
+  color: var(--text);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+.goal-evidence-legend,
+.goal-evidence-caption,
+.goal-evidence-milestones time { color: var(--muted); font-size: 12px; }
+.goal-evidence-legend span::before {
+  content: '';
+  display: inline-block;
+  width: 12px;
+  margin-inline-end: 5px;
+  border-top: 2px solid var(--accent);
+  vertical-align: middle;
+}
+.goal-evidence-legend span:nth-child(2)::before { border-top: 2px dashed currentColor; }
+.goal-evidence-plot { position: relative; height: 100px; }
+.goal-evidence-plot svg { width: 100%; height: 100%; overflow: visible; }
+.goal-evidence-plot svg > * { fill: none; stroke-width: 1; vector-effect: non-scaling-stroke; }
+.goal-evidence-plot .goal-evidence-grid { stroke: var(--border); }
+.goal-evidence-plot .goal-evidence-measured { stroke: var(--accent); stroke-width: 2; }
+.goal-evidence-plot .goal-evidence-best { stroke: var(--muted); stroke-width: 2; stroke-dasharray: 4 3; }
+.goal-evidence-point {
+  position: absolute;
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  transform: translate(-50%, -50%);
+  border: 0;
+  background: transparent;
+  border-radius: 50%;
+  cursor: pointer;
+}
+.goal-evidence-point::after {
+  content: '';
+  width: 8px;
+  height: 8px;
+  border: 1px solid var(--surface);
+  border-radius: 50%;
+  background: var(--accent);
+}
+.goal-evidence-point[data-refuted='true']::after { background: var(--muted); }
+.goal-evidence-point[aria-pressed='true']::after { box-shadow: 0 0 0 2px var(--text); }
+.goal-evidence-selection { font-size: 13px; }
+.goal-evidence-milestones { display: grid; gap: 6px; margin: 0; padding-inline-start: 16px; }
+.goal-evidence-milestones li > * { margin-inline-end: 8px; }

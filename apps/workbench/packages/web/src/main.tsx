@@ -10,6 +10,7 @@ import './styles.css';
 import './liquid-glass.css';
 import './markdown-html.css';
 import './workbench-surface.css';
+import './components/GoalEvidenceCard.css';
 
 // The language was settled when the i18n module loaded; the page says so for fonts, screen readers and spell check.
 document.documentElement.lang = localeTag();

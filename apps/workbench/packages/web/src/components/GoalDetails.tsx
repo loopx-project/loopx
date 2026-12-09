@@ -14,6 +14,7 @@ import { GoalFiles } from './GoalFiles';
 import { GoalAcceptance } from './GoalAcceptance';
 import { GoalResearch } from './GoalResearch';
 import { GoalReports } from './GoalReports';
+import { GoalEvidenceCard } from './GoalEvidenceCard';
 import { GoalGovernance } from './GoalGovernance';
 import { Popover } from './Popover';
 import { IconCheck, IconChevron } from './icons';
@@ -227,7 +228,8 @@ export function GoalDetails({ token, goalId, machineAvailable = true, goal, thre
 
   const showControllerProfile = Boolean(bound?.loopx && (bound.agent === 'codex' || bound.loopx.goalAgentId === 'codex'));
   const sections: { id: GoalDetailTabId; label: string; open: boolean; body: ReactNode }[] = [
-    { id: 'overview', label: t('loopx.tabOverview'), open: section === 'overview', body: (
+    { id: 'overview', label: t('loopx.tabOverview'), open: section === 'overview', body: (<>
+      <GoalEvidenceCard key={goalId} goalId={goalId} token={token} refreshKey={refreshKey + localRefresh + probeRefresh} />
       <GoalOverviewRead
         token={token}
         goalId={goalId}
@@ -238,7 +240,7 @@ export function GoalDetails({ token, goalId, machineAvailable = true, goal, thre
           setProbeRefresh(v => v + 1);
         }}
       />
-    ) },
+    </>) },
     ...(showControllerProfile && bound?.loopx ? [{
       id: 'controller-profile' as const,
       label: t('loopx.controller.profile.title'),
