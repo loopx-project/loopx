@@ -203,6 +203,7 @@ class ArkMaTurnEventSummary:
     cache_creation_input_tokens: int = 0
     model_calls: int = 0
     providers: tuple[str, ...] = ()
+    model_id: str | None = None
     compaction_observed: bool = False
     terminal_error_type: str | None = None
     terminal_error_message: str | None = None
@@ -217,7 +218,24 @@ class ArkMaTurnEventSummary:
             "cache_creation_input_tokens": self.cache_creation_input_tokens,
             "model_calls": self.model_calls,
             "providers": list(self.providers),
+            **({"model_id": self.model_id} if self.model_id else {}),
         }
+
+    def host_attempt_usage_measurement(self, *, fallback_model: str) -> dict[str, Any] | None:
+        if not (self.input_tokens or self.output_tokens):
+            return None
+        model = (self.model_id or fallback_model).strip()
+        if not model:
+            return None
+        measurement: dict[str, Any] = {
+            "input_tokens": self.input_tokens,
+            "output_tokens": self.output_tokens,
+            "provider": ARK_MA_HOST_KIND,
+            "model": model,
+        }
+        if 0 <= self.cache_read_input_tokens <= self.input_tokens:
+            measurement["cache_tokens"] = self.cache_read_input_tokens
+        return measurement
 
 
 def _extract_content_text(content: Any) -> str:
@@ -247,6 +265,7 @@ def reduce_ark_ma_turn_events(events: Sequence[Mapping[str, Any]]) -> ArkMaTurnE
     cache_creation_tokens = 0
     model_calls = 0
     providers: list[str] = []
+    model_id: str | None = None
     compaction_observed = False
     terminal_error_type: str | None = None
     terminal_error_message: str | None = None
@@ -276,6 +295,9 @@ def reduce_ark_ma_turn_events(events: Sequence[Mapping[str, Any]]) -> ArkMaTurnE
             provider = event.get("provider")
             if isinstance(provider, str) and provider.strip() and provider.strip() not in providers:
                 providers.append(provider.strip())
+            ev_model = event.get("model_id") or event.get("model")
+            if isinstance(ev_model, str) and ev_model.strip():
+                model_id = ev_model.strip()
             usage = event.get("model_usage")
             if isinstance(usage, Mapping):
                 input_tokens += int(usage.get("input_tokens") or 0)
@@ -307,6 +329,7 @@ def reduce_ark_ma_turn_events(events: Sequence[Mapping[str, Any]]) -> ArkMaTurnE
         cache_creation_input_tokens=cache_creation_tokens,
         model_calls=model_calls,
         providers=tuple(providers),
+        model_id=model_id,
         compaction_observed=compaction_observed,
         terminal_error_type=terminal_error_type,
         terminal_error_message=terminal_error_message,
@@ -599,6 +622,7 @@ def build_ark_ma_turn_host_runner(
     goal_ref: Mapping[str, Any] | None = None,
     goal_admission: FirstPartyHostGoalAdmission | None = None,
     current_launch_decision: Callable[[Path], Mapping[str, Any]] | None = None,
+    on_event_summary: Callable[[ArkMaTurnEventSummary], None] | None = None,
 ) -> Callable[[Mapping[str, Any]], dict[str, Any]]:
     """Create a ``host_runner`` callable for ``loopx turn run-once --host ark-managed-agent``."""
     ark_agent_id = str(getattr(args, "ark_ma_agent_id", None) or "").strip()
@@ -636,6 +660,7 @@ def build_ark_ma_turn_host_runner(
             cli_executable=cli_executable,
             goal_admission=admission,
             timeout_seconds=timeout_seconds,
+            on_event_summary=on_event_summary,
         )
 
     return _run

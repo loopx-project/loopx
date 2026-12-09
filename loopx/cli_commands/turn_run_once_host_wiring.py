@@ -200,6 +200,15 @@ def resolve_turn_host_execution_binding(
             build_ark_ma_turn_host_runner,
         )
 
+        ark_agent_id = str(getattr(args, "ark_ma_agent_id", None) or "").strip()
+
+        def _observe_ark_summary(summary: Any) -> None:
+            if observe_usage is None:
+                return
+            measurement = summary.host_attempt_usage_measurement(fallback_model=ark_agent_id or "ark-managed-agent")
+            if measurement is not None:
+                observe_usage(measurement)
+
         host_runner = build_ark_ma_turn_host_runner(
             args,
             runtime_root=runtime_root,
@@ -207,6 +216,7 @@ def resolve_turn_host_execution_binding(
             goal_ref=goal_ref,
             goal_admission=goal_admission,
             current_launch_decision=current_launch_decision,
+            on_event_summary=_observe_ark_summary,
         )
 
         def resolve_ark_ma_session(envelope: Mapping[str, Any]) -> dict[str, str] | None:
@@ -336,7 +346,7 @@ def resolve_turn_execution_wiring(
         observed_host_usage = measurement
 
     observe_codex_usage = (
-        args.host == "codex-cli"
+        args.host in {"codex-cli", "ark-managed-agent"}
         and role_preview is None
         and not getattr(args, "codex_operation_tools", False)
     )
