@@ -276,18 +276,40 @@ class PrivateConversationRequestMixin:
         from ...capabilities.native_chat.steward_monitor import StewardMonitor
         try:
             body = self._read_json()
-            if (set(body) - {"binding_id", "operation", "cadence_minutes", "plan_id", "execute"}
+            allowed = {
+                "binding_id",
+                "operation",
+                "cadence_minutes",
+                "presets",
+                "enable_standard_presets",
+                "plan_id",
+                "execute",
+            }
+            raw_presets = body.get("presets")
+            if (set(body) - allowed
                     or not isinstance(body.get("binding_id"), str)
                     or not isinstance(body.get("operation"), str)
                     or body.get("operation") not in {"enable", "pause"}
-                    or type(body.get("cadence_minutes", 30)) is not int
+                    or type(body.get("cadence_minutes", 120)) is not int
                     or type(body.get("execute", False)) is not bool
+                    or type(body.get("enable_standard_presets", False)) is not bool
+                    or ("presets" in body and (
+                        not isinstance(raw_presets, list)
+                        or not raw_presets
+                        or any(not isinstance(item, dict) for item in raw_presets)
+                    ))
                     or ("plan_id" in body and not isinstance(body["plan_id"], str))):
                 raise ValueError("use the original steward monitor setting")
-            result = StewardMonitor(self.server.runtime_controller).configure(body["binding_id"],
-                operation=body["operation"], cadence_minutes=body.get("cadence_minutes", 30),
-                expected_plan_id=body.get("plan_id"), execute=body.get("execute", False))
-        except (ValueError, KeyError, OSError, RuntimeError):
+            result = StewardMonitor(self.server.runtime_controller).configure(
+                body["binding_id"],
+                operation=body["operation"],
+                cadence_minutes=body.get("cadence_minutes", 120),
+                presets=raw_presets,
+                enable_standard_presets=body.get("enable_standard_presets", False),
+                expected_plan_id=body.get("plan_id"),
+                execute=body.get("execute", False),
+            )
+        except (ValueError, KeyError, OSError, RuntimeError, TypeError):
             self._send_error("Native monitoring could not be changed. Refresh the original connection; existing work and receipts are retained.",
                 status=409, error_code="managed_steward_monitor_unavailable")
             return

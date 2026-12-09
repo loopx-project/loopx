@@ -175,6 +175,7 @@ const CANONICAL_CONSUMERS = [
   "control_plane/quota/stage_then_swap.ts",
   "control_plane/quota/turn_envelope.ts",
   "control_plane/quota/turn_envelope_references.ts",
+  "control_plane/quota/turn_envelope_scoping.ts",
   "control_plane/runtime/checkpoint_artifacts.ts",
   "control_plane/runtime/checkpoint_retention.ts",
   "control_plane/runtime/execution_identity.ts",
@@ -182,6 +183,7 @@ const CANONICAL_CONSUMERS = [
   "control_plane/runtime/usage_statistics_goal_contract.ts",
   "control_plane/runtime/usage_statistics_goals.ts",
   "control_plane/state_recovery_contract.ts",
+  "control_plane/todos/backlog_hygiene.ts",
   "control_plane/todos/completion_transaction.ts",
   "control_plane/todos/completion_validation_revision.ts",
   "control_plane/todos/read_transport.ts",
@@ -193,7 +195,6 @@ const CANONICAL_CONSUMERS = [
   "control_plane/verify_tree/drift_guard.ts",
   "control_plane/turn_driver/semantic_unit_fold_core.ts",
   "control_plane/turn_driver/verifier_hook_contract.ts",
-  "control_plane/verify_tree/drift_guard.ts",
   "control_plane/work_items/operation_agent_handoff.ts",
   "control_plane/work_items/goal_context_source.ts",
   "control_plane/work_items/interaction_contract.ts",
@@ -209,6 +210,7 @@ const CANONICAL_CONSUMERS = [
   "control_plane/work_items/task_lease_lifecycle.ts",
   "control_plane/work_items/task_lease_lifecycle_request.ts",
   "control_plane/work_items/task_lease_workspace.ts",
+  "control_plane/work_items/yardstick_decision.ts",
   "zcode_goal_mode/cli.ts",
   "zcode_goal_mode/runtime.ts",
 ];
@@ -951,7 +953,7 @@ test("the owner's consumers are the pinned set, each reading a canonical export"
     .map(({ file, text }) => ({ file, names: importersInText(text, file) }));
 
   assert.deepEqual(
-    read.map((row) => row.file),
+    read.map((row) => row.file).sort(),
     [...CANONICAL_CONSUMERS].sort(),
     "the set of modules reading the owner changed; a new consumer is a review event",
   );

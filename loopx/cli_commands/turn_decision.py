@@ -23,6 +23,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from ..capabilities.explore.composition_frontier import (
     project_live_explore_composition_frontier,
@@ -36,6 +37,7 @@ from ..control_plane.capability_hooks import TurnStartContextProjector
 from ..control_plane.quota.error_codes import TURN_RECEIPT_IDENTITY_CONFLICT_MESSAGE
 from ..control_plane.quota.turn_envelope import (
     compose_turn_decision,
+    work_lane_obligation_id_for_decision,
 )
 from ..control_plane.quota.settlement import (
     SettlementIdentity, build_turn_scoped_cli_settlement_plan, read_heartbeat_settlement,
@@ -102,6 +104,45 @@ def _attach_original_replan_settlement(
         command_prefix=shlex.join(["loopx", "--registry", str(registry_path),
                                   "--runtime-root", str(runtime_root)]),
         scoped_cli_args="", lifecycle_actor_args="", goal_ref=goal_ref,
+    ).as_dict()
+    return decision
+
+
+def _attach_work_lane_settlement(
+    decision: dict[str, Any], *, registry_path: Path, runtime_root: Path,
+    goal_id: str, agent_id: str,
+    turn_instance_id: str | None, fallback_turn_instance_id: str | None,
+    goal_ref: Mapping[str, object] | None,
+    receipt_bound_todo_id: str | None = None,
+    receipt_bound_replan_obligation_id: str | None = None,
+    request_subject: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Attach the TS-owned work-lane settlement identity for Todo-less blocking lanes."""
+    if (
+        receipt_bound_todo_id
+        or receipt_bound_replan_obligation_id
+        or request_subject is not None
+        or decision.get("should_run") is not True
+        or decision.get("selected_todo") is not None
+    ):
+        return decision
+    cli = (decision.get("interaction_contract") or {}).get("cli_channel")
+    if not isinstance(cli, dict) or cli.get("settlement_plan"):
+        return decision
+    obligation_id = work_lane_obligation_id_for_decision(decision)
+    if not obligation_id:
+        return decision
+    effective_turn_instance_id = turn_instance_id or fallback_turn_instance_id or f"plan-{obligation_id}"
+    cli["settlement_plan"] = build_turn_scoped_cli_settlement_plan(
+        goal_id=goal_id,
+        agent_id=agent_id,
+        work_lane_obligation_id=obligation_id,
+        turn_instance_id=effective_turn_instance_id,
+        command_prefix=shlex.join(["loopx", "--registry", str(registry_path),
+                                  "--runtime-root", str(runtime_root)]),
+        scoped_cli_args="",
+        lifecycle_actor_args="",
+        goal_ref=goal_ref,
     ).as_dict()
     return decision
 
@@ -175,6 +216,11 @@ def _build_turn_decision(
     # Once a receipt owns this Turn, project the original settlement lane.
     # An unbound fresh request has no receipt clock for recovery decisions.
     bound_turn = turn_instance_id if receipt_bound_todo_id or receipt_bound_replan_obligation_id else None
+    fallback_work_lane_turn_id = (
+        None
+        if turn_instance_id is not None or getattr(args, "turn_command", None) == "plan"
+        else f"turn-wl-{uuid4().hex[:16]}"
+    )
 
     def build_turn_decision(
         *, requested_action_todo_id: str | None = None
@@ -217,11 +263,21 @@ def _build_turn_decision(
         decision = _attach_request_settlement(decision, registry_path=registry_path,
             runtime_root=runtime_root, goal_id=args.goal_id, agent_id=args.agent_id,
             request_subject=request_subject, turn_instance_id=turn_instance_id, goal_ref=goal_ref)
-        return _attach_original_replan_settlement(
+        decision = _attach_original_replan_settlement(
             decision, registry_path=registry_path, runtime_root=runtime_root,
             goal_id=args.goal_id, agent_id=args.agent_id,
             turn_instance_id=turn_instance_id, goal_ref=goal_ref,
             receipt_bound_todo_id=receipt_bound_todo_id,
+        )
+        return _attach_work_lane_settlement(
+            decision, registry_path=registry_path, runtime_root=runtime_root,
+            goal_id=args.goal_id, agent_id=args.agent_id,
+            turn_instance_id=turn_instance_id,
+            fallback_turn_instance_id=fallback_work_lane_turn_id,
+            goal_ref=goal_ref,
+            receipt_bound_todo_id=receipt_bound_todo_id,
+            receipt_bound_replan_obligation_id=receipt_bound_replan_obligation_id,
+            request_subject=request_subject,
         )
 
     return build_turn_decision
@@ -322,6 +378,7 @@ def build_fresh_turn_decision_owner(
     turn_context_projector: TurnStartContextProjector | None = None,
     goal_ref: Mapping[str, object] | None = None,
     request_subject: Mapping[str, Any] | None = None,
+    operator_inbox_urgency_projector: Callable[..., dict[str, Any]] | None = None,
 ) -> FreshTurnDecisionOwner:
     """Read the live status and derive the shared decision inputs from it.
 
@@ -345,8 +402,12 @@ def build_fresh_turn_decision_owner(
             execution_mode=args.execution_mode,
             scheduler_owner=args.scheduler_owner,
         )
-        operator_inbox_urgency_projector = build_lark_operator_inbox_urgency_projector(
-            runtime_root_arg=runtime_root,
+        resolved_inbox_urgency_projector = (
+            operator_inbox_urgency_projector
+            if operator_inbox_urgency_projector is not None
+            else build_lark_operator_inbox_urgency_projector(
+                runtime_root_arg=runtime_root,
+            )
         )
         selection = read_quota_action_selection(
             runtime_root=runtime_root, goal_id=args.goal_id, agent_id=args.agent_id,
@@ -361,14 +422,14 @@ def build_fresh_turn_decision_owner(
         return FreshTurnDecisionOwner(
             status_payload=status_payload,
             scheduler_execution_context=scheduler_execution_context,
-            operator_inbox_urgency_projector=operator_inbox_urgency_projector,
+            operator_inbox_urgency_projector=resolved_inbox_urgency_projector,
             build_turn_decision=_build_turn_decision(
                 args,
                 registry_path=registry_path,
                 runtime_root=runtime_root,
                 status_payload=status_payload,
                 scheduler_execution_context=scheduler_execution_context,
-                operator_inbox_urgency_projector=operator_inbox_urgency_projector,
+                operator_inbox_urgency_projector=resolved_inbox_urgency_projector,
                 turn_instance_id=turn_instance_id,
                 turn_start_hook_dispatch=turn_start_hook_dispatch,
                 turn_context_projector=turn_context_projector,
@@ -391,6 +452,7 @@ def current_turn_host_launch_decision(
     turn_start_hook_dispatch: Mapping[str, Any] | None = None,
     goal_ref: Mapping[str, object] | None = None,
     fresh_dispatch: bool = False,
+    native_in_process_host: bool = False,
 ) -> dict[str, Any]:
     """Re-read the original Turn's eligibility inside its launch lifetime.
 
@@ -447,6 +509,13 @@ def current_turn_host_launch_decision(
             runtime_root=runtime_root, goal_id=identity.goal_id, agent_id=identity.agent_id,
             turn_instance_id=identity.turn_instance_id, goal_ref=goal_ref,
             receipt_bound_todo_id=identity.todo_id or None)
+        _attach_work_lane_settlement(current, registry_path=registry_path,
+            runtime_root=runtime_root, goal_id=identity.goal_id, agent_id=identity.agent_id,
+            turn_instance_id=identity.turn_instance_id, fallback_turn_instance_id=None,
+            goal_ref=goal_ref,
+            receipt_bound_todo_id=identity.todo_id or None,
+            receipt_bound_replan_obligation_id=identity.replan_obligation_id,
+            request_subject=identity.request_subject)
         current_contract = compose_turn_decision(
             current, scheduler_execution_context=scheduler_execution_context,
         )
@@ -464,11 +533,13 @@ def current_turn_host_launch_decision(
             delegated_request=identity.request_subject is not None,
             decision=(
                 current_contract
-                if identity.replan_obligation_id and not identity.todo_id
+                if (identity.replan_obligation_id or identity.work_lane_obligation_id) and not identity.todo_id
                 else None
             ),
             expected_turn_instance_id=identity.turn_instance_id,
             expected_replan_obligation_id=identity.replan_obligation_id,
+            expected_work_lane_obligation_id=identity.work_lane_obligation_id,
+            native_in_process_host=native_in_process_host,
         )
         plan = build_loopx_turn_plan(
             current_contract, host=args.host, execution_mode=args.execution_mode,
@@ -476,13 +547,18 @@ def current_turn_host_launch_decision(
             iteration_context_policy=getattr(args, "iteration_context", "resume"),
             session_scope=session_scope,
             goal_ref=goal_ref, include_selected_work_basis=planned_selected_work_basis is not None,
+            **({"native_in_process_host": True} if native_in_process_host else {}),
         )
         route = plan["route"]
         if route.get("would_invoke_host") is not True:
             raise FirstPartyHostRuntimeRejected("goal_launch_not_allowed")
         if identity.request_subject is None and (plan["route"].get("selected_todo") or {}).get("todo_id") != identity.todo_id:
             raise FirstPartyHostRuntimeRejected("current_turn_selection_changed")
-        if (identity.replan_obligation_id or identity.request_subject is not None) and plan["transaction"]["settlement_plan"]["identity"] != identity.as_dict():
+        if (
+            identity.replan_obligation_id
+            or identity.request_subject is not None
+            or identity.work_lane_obligation_id
+        ) and plan["transaction"]["settlement_plan"]["identity"] != identity.as_dict():
             raise FirstPartyHostRuntimeRejected("current_turn_selection_changed")
         if planned_selected_work_basis is not None and plan.get("_selected_work_basis") != planned_selected_work_basis:
             raise FirstPartyHostRuntimeRejected("current_turn_work_changed")

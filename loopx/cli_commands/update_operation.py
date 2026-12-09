@@ -137,23 +137,15 @@ def start_or_observe(args: argparse.Namespace, registry_path: Path, *, registry_
 
 
 def observe(operation_id: str, *, json_output: bool = False) -> dict:
-    previous = None
+    from .support_control_update_progress import ProgressEmitter
+
+    emitter = ProgressEmitter(json_output=json_output)
     while True:
         state = read_operation(operation_id)
-        marker = (state.get("updated_at"), state.get("status"))
-        if marker != previous:
-            try:
-                if json_output:
-                    print(json.dumps({k: v for k, v in state.items() if k != "result"}), file=sys.stderr, flush=True)
-                else:
-                    received, total = state.get("received"), state.get("total")
-                    size = f" · {received}/{total if total is not None else '?'} bytes" if received is not None else ""
-                    waiting = " · no new progress for 10s" if state.get("stalled") else ""
-                    print(f"LoopX [{operation_id[:8]}]: {state.get('stage', state['status'])}{size}{waiting}", file=sys.stderr, flush=True)
-            except (OSError, BrokenPipeError):
-                return {"ok": True, "operation_id": operation_id, "status": "running", "observer_disconnected": True}
-            previous = marker
+        if not emitter.emit(state):
+            return {"ok": True, "operation_id": operation_id, "status": "running", "observer_disconnected": True}
         if state.get("status") not in {"running", "starting"}:
+            emitter.finish(state)
             result = state.get("result") or {"ok": False, "error": "Update worker interrupted; inspect this operation before retrying"}
             return dict(result, operation_id=operation_id, operation_status=state["status"])
         time.sleep(.25)

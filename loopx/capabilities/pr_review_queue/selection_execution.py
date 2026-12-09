@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import re
+import shlex
 from collections.abc import Mapping, Sequence
 from typing import Any
 
 from .review_contract import build_review_plan, build_review_template
+from .repository_profile import evaluate_prior_review_profile_status
 from .readiness_observation import (
     observation_key,
     observation_matches_material_state,
@@ -18,6 +20,7 @@ from .readiness_observation import (
 EXACT_HEAD_PATTERN = re.compile(
     r"^(?P<number>[1-9][0-9]*)@(?P<head>[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$"
 )
+_GIT_OID_PATTERN = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 
 
 def _independently_reviewed(item: Mapping[str, Any]) -> bool:
@@ -74,9 +77,23 @@ def exact_head_key(item: Mapping[str, Any]) -> str | None:
     head_oid = str(item.get("head_oid") or "").strip().casefold()
     if not isinstance(number, int) or number < 1:
         return None
-    if re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", head_oid) is None:
+    if _GIT_OID_PATTERN.fullmatch(head_oid) is None:
         return None
     return f"{number}@{head_oid}"
+
+
+def normalize_merge_comparison(
+    comparison: object, *, head_oid: object,
+) -> dict[str, str] | None:
+    if not isinstance(comparison, Mapping) or comparison.get("head_oid") != head_oid:
+        return None
+    oids: dict[str, str] = {}
+    for key in ("base_oid", "head_oid", "merge_oid"):
+        oid = comparison.get(key)
+        if not isinstance(oid, str) or _GIT_OID_PATTERN.fullmatch(oid) is None:
+            return None
+        oids[key] = oid
+    return oids
 
 
 def materialize_review_execution(
@@ -89,6 +106,7 @@ def materialize_review_execution(
     cross_model_review_needed: bool = False,
     review_history_incomplete: bool = False,
     private_verify_tree_mount: Mapping[str, Any] | None = None,
+    prior_review_body: str | None = None,
 ) -> dict[str, Any]:
     action_kind = None if review_history_incomplete else review_action_kind(
         item, cross_model_review_needed=cross_model_review_needed
@@ -96,13 +114,33 @@ def materialize_review_execution(
     key = exact_head_key(item)
     item_repository = str(item.get("repository") or "").strip() or None
     effective_repository = item_repository or repository
+    fresh_audit_requested = not review_history_incomplete and key in fresh_audit_exact_heads
+    conclusion = item.get("review_conclusion")
+    conclusion = conclusion if isinstance(conclusion, Mapping) else {}
+    profile_status = (
+        evaluate_prior_review_profile_status(
+            item,
+            repository=effective_repository,
+            exact_head=key,
+            prior_review_body=prior_review_body,
+        )
+        if not fresh_audit_requested
+        and conclusion.get("valid") is True
+        and action_kind in {None, "qualify_pull_request_merge_readiness"}
+        else None
+    )
     readiness_observation: dict[str, Any] | None = None
     if action_kind == "qualify_pull_request_merge_readiness" and key and effective_repository:
         observed = (readiness_observations or {}).get(observation_key(effective_repository, key))
         if observed:
+            item_for_readiness = (
+                dict(item) | {"review_profile_status": profile_status}
+                if profile_status is not None
+                else item
+            )
             material_state = readiness_material_state(
                 repository=effective_repository,
-                item=item,
+                item=item_for_readiness,
                 review_threads=review_threads or {},
                 wait_for_ci=item.get("wait_for_ci") is not False,
             )
@@ -117,11 +155,8 @@ def materialize_review_execution(
             }
             if matched:
                 action_kind = None
-    fresh_audit_requested = not review_history_incomplete and key in fresh_audit_exact_heads
-    conclusion = item.get("review_conclusion")
-    conclusion = conclusion if isinstance(conclusion, Mapping) else {}
     if fresh_audit_requested:
-        if action_kind is not None:
+        if action_kind not in {None, "qualify_pull_request_merge_readiness"}:
             raise ValueError(f"fresh audit exact head {key} is already actionable")
         peer_coverage = _independently_reviewed(item) and item.get("is_draft") is not True \
             and str(item.get("state") or "").upper() in {"OPEN", "MERGED"}
@@ -133,6 +168,7 @@ def materialize_review_execution(
         "review_action_kind": action_kind,
         "fresh_audit_requested": fresh_audit_requested,
         "merge_readiness_observation": readiness_observation,
+        **({"review_profile_status": profile_status} if profile_status is not None else {}),
     }
     if not action_kind:
         # Keep the explanation beside selection without granting another action.
@@ -160,7 +196,26 @@ def materialize_review_execution(
 
     number = item.get("number")
     actionable_item = dict(item) | result
-    repo_flag = f" --repo {item_repository}" if item_repository else ""
+    repo_flag = f" --repo {shlex.quote(item_repository)}" if item_repository else ""
+    comparison = normalize_merge_comparison(item.get("merge_comparison"), head_oid=item.get("head_oid"))
+    merge_evidence: list[str] = []
+    merge_guidance = ""
+    if comparison and type(number) is int and number > 0 and effective_repository and re.fullmatch(
+        r"[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+", effective_repository,
+    ):
+        merge_oid = comparison["merge_oid"]
+        base_oid = comparison["base_oid"]
+        head_oid = comparison["head_oid"]
+        merge_evidence.append(
+            f"git fetch --no-tags --no-recurse-submodules https://github.com/{effective_repository}.git refs/pull/{number}/merge"
+            f' && test "$(git --no-replace-objects rev-list --parents -n 1 FETCH_HEAD)" = "{merge_oid} {base_oid} {head_oid}"'
+            f" && git --no-replace-objects diff --no-ext-diff --no-textconv {base_oid} {merge_oid} --"
+        )
+        merge_guidance = (
+            " Use the PR patch for proposal review and the verified merge candidate for integration evidence. "
+            "Refresh the exact target with the same review settings before publication and use the "
+            "integration evidence only while the merge comparison matches."
+        )
     return result | {
         "review_goal": (
             "Run a fresh exact-head audit despite the valid prior conclusion. "
@@ -169,11 +224,13 @@ def materialize_review_execution(
             if cross_model_review_needed
             else ""
         ) + "Follow review_execution_contract.decision_procedure: establish the goal and "
-        "specification first, then execute this exact-head review_plan and its evidence commands.",
+        "specification first, then execute this exact-head review_plan and its evidence commands."
+        + merge_guidance,
         "evidence_commands": [
             f"gh pr view {number}{repo_flag} --json title,body,files,commits,headRefOid,updatedAt" + (",statusCheckRollup" if item.get("wait_for_ci", True) else ""),
             f"gh pr diff {number}{repo_flag} --name-only",
             f"gh pr diff {number}{repo_flag} --patch",
+            *merge_evidence,
             f"gh pr view {number}{repo_flag} --json headRefOid,updatedAt",
         ],
         "review_plan": build_review_plan(actionable_item, private_verify_tree_mount=private_verify_tree_mount),

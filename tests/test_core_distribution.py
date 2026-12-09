@@ -118,7 +118,7 @@ def test_core_staging_excludes_workspace_and_reuses_kernel_bytes(tmp_path):
     review = staged / "loopx/capabilities/pr_review_queue"
     assert {path.name for path in review.iterdir()} == {
         "__init__.py", "catalog_entry.py", "goal_configuration.py", "machine_defaults.py",
-        "order.py", "review_body.py", "scheduling.py", "README.md",
+        "markdown_images.py", "order.py", "review_body.py", "scheduling.py", "README.md",
     }
     assert not (staged / "loopx/cli_commands/pr_review.py").exists()
     assert not (staged / "loopx/pr_review.py").exists()
@@ -1670,10 +1670,15 @@ def test_installed_core_codex_prepares_only_an_admitted_valid_request(core_pytho
     assert original["user_todo_summary"]["gate_open_items"] == []
     assert "monitor_due_items" not in context["agent_todo_summary"]
     assert "gate_open_items" not in context["user_todo_summary"]
-    assert (
-        context["agent_todo_summary"]["first_executable_items"]
-        == original["agent_todo_summary"]["first_executable_items"]
-    )
+    if model_input.get("detail_ref", {}).get("offloaded_pointers"):
+        assert context["agent_todo_summary"]["offloaded"] is True
+        assert context["agent_todo_summary"]["open_count"] == original["agent_todo_summary"]["open_count"]
+        assert "/agent_todo_summary" in model_input["detail_ref"]["offloaded_pointers"]
+    else:
+        assert (
+            context["agent_todo_summary"]["first_executable_items"]
+            == original["agent_todo_summary"]["first_executable_items"]
+        )
     assert context["user_todo_summary"]["work_counts"] == original["user_todo_summary"]["work_counts"]
     assert model_input["source_decision_hash"] == original["contract_binding"]["content_hash"]
     assert replay["replayed"] is True and all(value is False for value in replay["effects"].values())

@@ -31,7 +31,7 @@ import { ENVELOPED_SHA256_PATTERN } from "../content_digest.ts";
 import {
   omitUnboundExploreResultWriteback, referenceExploreResultDelivery,
 } from "../capabilities/explore_context_delivery.ts";
-import { prepareContextDelivery, restoreContextDelivery } from "./context_delivery.ts";
+import { compactTodoContextSource, prepareContextDelivery, restoreContextDelivery } from "./context_delivery.ts";
 import { updateNativeContextLifecycle } from "./native_context_lifecycle.ts";
 import {
   buildSemanticUnitFoldSwap,
@@ -49,11 +49,15 @@ import {
 } from "./context_strategy_decision.ts";
 import {
   contextProjectionChanges, contextSourceIdentity, omitEmptyTaskTodoLanes, projectQuotaDiagnostics,
-  referenceQuotaSummaryLanes, resolveQuotaSummaryLanes,
+  quotaSummaryReferences, referenceQuotaSummaryLanes, resolveQuotaSummaryLanes,
+  TODO_CONTEXT_REFERENCE_INSTRUCTION,
 } from "./diagnostic_projection.ts";
 import { completeCliSettlementChannel } from "./settlement_plan.ts";
-import { compactRoutineSettlementPlan, scopeTurnGoalAcceptance } from "./turn_envelope_scoping.ts";
 import {
+  capturedHostExploreGuidanceReadCommand, compactRoutineSettlementPlan, scopeTurnGoalAcceptance,
+} from "./turn_envelope_scoping.ts";
+import {
+  deriveWorkLaneObligationId,
   interpretQuotaShouldRunPacket, assertSupportedQuotaPacket,
   settlementIdentityFromPlan, settlementIdentityPayload, type JsonObject,
 } from "../effect_program.ts";
@@ -84,7 +88,7 @@ import {
   expandCliVisionAuditForRead, referenceReplanAuthoring, referenceVisionContinuation, replanActionPacket, replanAuthoringContract,
   replanCliView, replanGoalContext, replanReadCommands, replanReadPrecision, replanView, replanWorkContext,
   requiredReads, requireCompleteDecisionSource, requireCompleteTurnDecision,
-  resolveExploreGuidance, projectCapturedWorkYardstick, responsePlan, selectedTodo, unboundExploreReplan, userChannel,
+  resolveExploreGuidance, projectHostWorkYardstick, responsePlan, selectedTodo, unboundExploreReplan, userChannel,
 } from "./turn_envelope_references.ts";
 
 export { TURN_ENVELOPE_BUDGET_BYTES } from "./turn_envelope_budget.ts";
@@ -920,7 +924,278 @@ function usesStandardOwnerBlockerGuidance(decision: JsonObject): boolean {
     writeHint.rule === STANDARD_TODO_WRITE_HINT_RULE;
 }
 
-function hostModelContextChanges(decision: JsonObject, canReadOriginal: boolean): JsonObject {
+const CORE_THIN_TASK_CONTEXT_KEYS = new Set<string>([
+  "goal_id", "status", "state", "ok", "decision", "effective_action", "should_run",
+  "normal_delivery_allowed", "recovery_delivery_allowed", "workspace_repair_allowed",
+  "safe_bypass_allowed", "reason", "agent_identity", "execution_obligation",
+  "work_lane_contract", "selected_todo", "execution_profile", "goal_boundary",
+  "interaction_contract", "vision_continuation_audit", "replan_action_packet",
+  "autonomous_replan_obligation", "agent_todo_summary", "user_todo_summary",
+  "heartbeat_recommendation", "reward_memory_recall", "execution_preparation",
+  "todo_write_hint", "agent_context", "unavailable_context",
+]);
+
+const THIN_OFFLOAD_TOP_LEVEL_KEYS = [
+  "active_state_next_action",
+  "agent_lane_next_action",
+  "autonomous_backlog_candidates",
+  "goal_frontier_projection",
+  "goal_route_hint",
+  "handoff_readiness",
+  "plan_summary",
+  "planning_horizon",
+] as const;
+
+const THIN_INLINE_SECTION_CAP_BYTES = 1024;
+const THIN_SOURCE_INDEX_LIMIT = 16;
+
+function escapeJsonPointerSegment(segment: string): string {
+  return segment.replace(/~/g, "~0").replace(/\//g, "~1");
+}
+
+function sectionDigest16(value: unknown): string {
+  return canonicalHash(value).slice(7, 23);
+}
+
+function jsonByteLength(value: unknown): number {
+  return Buffer.byteLength(JSON.stringify(value), "utf8");
+}
+
+/** Compact a captured model view into a thin actionable frame when the original
+ * byte-verified capture is readable via `loopx quota context-read`. Returns the
+ * thin view plus exact RFC 6901 pointers and sha256_16 digests for every
+ * offloaded section. When no verified capture reader exists, callers skip this
+ * helper and retain the full inline view. */
+function projectThinCapturedModelContext(decision: JsonObject, view: JsonObject): {
+  view: JsonObject;
+  offloaded_pointers: string[];
+  section_digests: Record<string, string>;
+} {
+  const thin: JsonObject = {...view};
+  const digests = new Map<string, string>();
+  const recordOffload = (pointer: string, sourceValue: unknown): void => {
+    if (sourceValue === undefined) return;
+    digests.set(pointer, sectionDigest16(sourceValue));
+  };
+
+  // 0. Reuse quota/context_delivery's selected_todo title==text deduplication.
+  const selectedTodoRow = jsonObject(thin.selected_todo);
+  if (selectedTodoRow) {
+    const compactedSelected = jsonObject(compactTodoContextSource({todo: selectedTodoRow}).todo);
+    if (compactedSelected) thin.selected_todo = compactedSelected;
+  }
+
+  // 1. Offload heavy work_context.sources (keeping metadata + per-source index/digests).
+  // Replan turns retain work_context.sources inline so Explore guidance & material readers remain directly readable.
+  const isReplanTurn = decision.replan_action_packet != null || decision.autonomous_replan_obligation != null;
+  const interaction = jsonObject(thin.interaction_contract);
+  const agent = jsonObject(interaction?.agent_channel);
+  const work = jsonObject(agent?.work_context);
+  const origWork = jsonObject(jsonObject(jsonObject(decision.interaction_contract)?.agent_channel)?.work_context);
+  if (interaction && agent && work) {
+    const compactWork: JsonObject = {...work};
+    if (!isReplanTurn && Array.isArray(origWork?.sources) && origWork.sources.length > 0 && Object.hasOwn(compactWork, "sources")) {
+      const origSources = origWork.sources;
+      const pointer = "/interaction_contract/agent_channel/work_context/sources";
+      recordOffload(pointer, origSources);
+      delete compactWork.sources;
+      compactWork.sources_offloaded = true;
+      compactWork.sources_pointer = pointer;
+      compactWork.source_count = origSources.length;
+      compactWork.source_index = origSources.slice(0, THIN_SOURCE_INDEX_LIMIT).map((entry, index) => {
+        const row = object(entry);
+        return {
+          index,
+          source: typeof row.source === "string" ? row.source : null,
+          ...(typeof row.kind === "string" && row.kind ? {kind: row.kind} : {}),
+          pointer: `${pointer}/${index}`,
+          bytes: jsonByteLength(entry),
+          sha256_16: sectionDigest16(entry),
+        };
+      });
+      if (origSources.length > THIN_SOURCE_INDEX_LIMIT) {
+        compactWork.source_index_omitted_count = origSources.length - THIN_SOURCE_INDEX_LIMIT;
+      }
+    }
+    if (Object.hasOwn(compactWork, "user_todos") && jsonByteLength(compactWork.user_todos) > THIN_INLINE_SECTION_CAP_BYTES) {
+      const pointer = "/interaction_contract/agent_channel/work_context/user_todos";
+      recordOffload(pointer, origWork?.user_todos ?? compactWork.user_todos);
+      delete compactWork.user_todos;
+      compactWork.user_todos_offloaded = true;
+      compactWork.user_todos_pointer = pointer;
+    }
+    thin.interaction_contract = {
+      ...interaction,
+      agent_channel: {...agent, work_context: compactWork},
+    };
+  }
+
+  // 2. Compact agent_todo_summary and user_todo_summary to actionable scalar counts.
+  const origAgentSummary = jsonObject(decision.agent_todo_summary);
+  if (origAgentSummary && Object.hasOwn(thin, "agent_todo_summary")) {
+    recordOffload("/agent_todo_summary", origAgentSummary);
+    const deferred = jsonObject(origAgentSummary.deferred_work_counts);
+    const executableCount = typeof origAgentSummary.executable_count === "number"
+      ? origAgentSummary.executable_count
+      : (Array.isArray(origAgentSummary.first_executable_items) ? origAgentSummary.first_executable_items.length : 0);
+    const blockedCount = typeof origAgentSummary.blocked_count === "number"
+      ? origAgentSummary.blocked_count
+      : (typeof deferred?.blocked === "number" ? deferred.blocked : 0);
+    thin.agent_todo_summary = {
+      ...(typeof origAgentSummary.schema_version === "string" ? {schema_version: origAgentSummary.schema_version} : {}),
+      ...(typeof origAgentSummary.open_count === "number" ? {open_count: origAgentSummary.open_count} : {}),
+      executable_count: executableCount,
+      blocked_count: blockedCount,
+      ...(typeof origAgentSummary.done_count === "number" ? {done_count: origAgentSummary.done_count} : {}),
+      ...(typeof origAgentSummary.total_count === "number" ? {total_count: origAgentSummary.total_count} : {}),
+      offloaded: true,
+      pointer: "/agent_todo_summary",
+    };
+  }
+  const origUserSummary = jsonObject(decision.user_todo_summary);
+  if (origUserSummary && Object.hasOwn(thin, "user_todo_summary")) {
+    recordOffload("/user_todo_summary", origUserSummary);
+    thin.user_todo_summary = {
+      ...(typeof origUserSummary.schema_version === "string" ? {schema_version: origUserSummary.schema_version} : {}),
+      ...(typeof origUserSummary.open_count === "number" ? {open_count: origUserSummary.open_count} : {}),
+      ...(typeof origUserSummary.gate_open_count === "number" ? {gate_open_count: origUserSummary.gate_open_count} : {}),
+      ...(typeof origUserSummary.action_open_count === "number" ? {action_open_count: origUserSummary.action_open_count} : {}),
+      ...(typeof origUserSummary.done_count === "number" ? {done_count: origUserSummary.done_count} : {}),
+      offloaded: true,
+      pointer: "/user_todo_summary",
+    };
+  }
+
+  // 3. Offload heavy diagnostic / backlog / horizon top-level sections.
+  for (const field of THIN_OFFLOAD_TOP_LEVEL_KEYS) {
+    if (Object.hasOwn(thin, field) && thin[field] !== null && thin[field] !== undefined) {
+      recordOffload(`/${field}`, decision[field] ?? thin[field]);
+      delete thin[field];
+    }
+  }
+  if (Object.hasOwn(thin, "recommended_action") && typeof agent?.primary_action === "string" && agent.primary_action) {
+    recordOffload("/recommended_action", decision.recommended_action ?? thin.recommended_action);
+    delete thin.recommended_action;
+  }
+
+  // 4. Offload turn_start_capability_hook_dispatch (keep compact status for non-empty/failing hooks).
+  const origHooks = jsonObject(decision.turn_start_capability_hook_dispatch);
+  if (origHooks && Object.hasOwn(thin, "turn_start_capability_hook_dispatch")) {
+    recordOffload("/turn_start_capability_hook_dispatch", origHooks);
+    const results = Array.isArray(origHooks.results) ? origHooks.results : [];
+    const active = results.map(row => object(row)).filter(row =>
+      row.status !== "empty" && row.status !== "not_applicable");
+    if (active.length > 0) {
+      thin.turn_start_capability_hook_dispatch = {
+        ...(Array.isArray(origHooks.failures) ? {failures: origHooks.failures} : {}),
+        results: active.map(row => ({
+          ...(typeof row.hook_id === "string" ? {hook_id: row.hook_id} : {}),
+          ...(typeof row.capability_id === "string" ? {capability_id: row.capability_id} : {}),
+          ...(typeof row.status === "string" ? {status: row.status} : {}),
+          ...(typeof row.observation_count === "number" ? {observation_count: row.observation_count} : {}),
+          ...(typeof row.agent_read_required === "boolean" ? {agent_read_required: row.agent_read_required} : {}),
+          ...(typeof row.error_code === "string" ? {error_code: row.error_code} : {}),
+        })),
+        offloaded: true,
+        pointer: "/turn_start_capability_hook_dispatch",
+      };
+    } else {
+      delete thin.turn_start_capability_hook_dispatch;
+    }
+  }
+
+  // 5. Compact goal_boundary (preserve rule, handoff_mode, workspace_guard, active_write_scope; offload entries & huge lists).
+  const boundary = jsonObject(thin.goal_boundary);
+  const origBoundary = jsonObject(decision.goal_boundary);
+  if (boundary && origBoundary) {
+    const compactBoundary: JsonObject = {...boundary};
+    const cba = jsonObject(compactBoundary.checkpointed_boundary_authority);
+    const origCba = jsonObject(origBoundary.checkpointed_boundary_authority);
+    if (cba && origCba && Array.isArray(origCba.entries) && origCba.entries.length > 0 && Object.hasOwn(cba, "entries")) {
+      const pointer = "/goal_boundary/checkpointed_boundary_authority/entries";
+      recordOffload(pointer, origCba.entries);
+      const compactCba: JsonObject = {...cba};
+      delete compactCba.entries;
+      compactCba.entries_offloaded = true;
+      compactCba.entries_count = origCba.entries.length;
+      compactCba.entries_pointer = pointer;
+      compactBoundary.checkpointed_boundary_authority = compactCba;
+    }
+    for (const key of ["write_scope", "guards", "requires_parent_approval"] as const) {
+      if (Object.hasOwn(compactBoundary, key) && jsonByteLength(compactBoundary[key]) > THIN_INLINE_SECTION_CAP_BYTES) {
+        const pointer = `/goal_boundary/${key}`;
+        recordOffload(pointer, origBoundary[key] ?? compactBoundary[key]);
+        delete compactBoundary[key];
+        compactBoundary[`${key}_pointer`] = pointer;
+      }
+    }
+    for (const [key, value] of Object.entries(compactBoundary)) {
+      if (["write_scope", "write_scope_pointer", "rule", "handoff_mode", "workspace_guard",
+          "guards", "guards_pointer", "requires_parent_approval", "requires_parent_approval_pointer",
+          "checkpointed_boundary_authority"].includes(key)) continue;
+      if (jsonByteLength(value) > THIN_INLINE_SECTION_CAP_BYTES) {
+        const pointer = `/goal_boundary/${escapeJsonPointerSegment(key)}`;
+        recordOffload(pointer, origBoundary[key] ?? value);
+        delete compactBoundary[key];
+      }
+    }
+    thin.goal_boundary = compactBoundary;
+  }
+
+  // 6. Compact large vision_continuation_audit while preserving required/checklist/judge verdict.
+  const audit = jsonObject(thin.vision_continuation_audit);
+  const origAudit = jsonObject(decision.vision_continuation_audit);
+  if (audit && origAudit && jsonByteLength(audit) > THIN_INLINE_SECTION_CAP_BYTES) {
+    recordOffload("/vision_continuation_audit", origAudit);
+    const judge = jsonObject(audit.vision_gap_judge);
+    thin.vision_continuation_audit = {
+      ...(Object.hasOwn(audit, "required") ? {required: audit.required} : {}),
+      ...(Array.isArray(audit.required_before_closeout) ? {required_before_closeout: audit.required_before_closeout} : {}),
+      ...(judge ? {vision_gap_judge: pickOwn(judge, ["done", "decision", "status"])} : {}),
+      offloaded: true,
+      pointer: "/vision_continuation_audit",
+    };
+  }
+
+  // 7. Offload heavy autonomous_replan_obligation.replan_context when oversized on non-replan turns.
+  const replanObligation = jsonObject(thin.autonomous_replan_obligation);
+  const origReplanObligation = jsonObject(decision.autonomous_replan_obligation);
+  if (!isReplanTurn && replanObligation && origReplanObligation && Object.hasOwn(replanObligation, "replan_context")
+      && jsonByteLength(replanObligation.replan_context) > THIN_INLINE_SECTION_CAP_BYTES) {
+    const pointer = "/autonomous_replan_obligation/replan_context";
+    recordOffload(pointer, origReplanObligation.replan_context);
+    const compactObligation: JsonObject = {...replanObligation};
+    delete compactObligation.replan_context;
+    compactObligation.replan_context_offloaded = true;
+    compactObligation.replan_context_pointer = pointer;
+    thin.autonomous_replan_obligation = compactObligation;
+  }
+
+  // 8. Safety valve: offload any remaining oversized non-core top-level field.
+  for (const [key, value] of Object.entries(thin)) {
+    if (CORE_THIN_TASK_CONTEXT_KEYS.has(key) || value === null || value === undefined) continue;
+    if (jsonByteLength(value) > 512) {
+      const pointer = `/${escapeJsonPointerSegment(key)}`;
+      recordOffload(pointer, decision[key] ?? value);
+      delete thin[key];
+    }
+  }
+
+  const offloaded_pointers = [...digests.keys()].sort();
+  const section_digests: Record<string, string> = {};
+  for (const pointer of offloaded_pointers) {
+    section_digests[pointer] = digests.get(pointer)!;
+  }
+  return {view: thin, offloaded_pointers, section_digests};
+}
+
+function hostModelContextChanges(
+  decision: JsonObject, request: JsonObject, canReadOriginal: boolean, numberTokens?: unknown,
+): {
+  projection: JsonObject;
+  offloaded_pointers: string[];
+  section_digests: Record<string, string>;
+} {
   const context = {...decision};
   // Maintenance warnings are actionable in the operator's quota/status view.
   for (const field of ["schema_version", "contract_binding", "projection_envelope",
@@ -977,19 +1252,42 @@ function hostModelContextChanges(decision: JsonObject, canReadOriginal: boolean)
   // The complete source may share task authoring/evidence with its effect
   // owner. Resolve those existing references before omitting that owner.
   if (Object.hasOwn(agent, "work_context")) {
-    const work = resolveExploreGuidance(decision, object(agent.work_context));
+    const workContext = object(agent.work_context);
+    const guidanceReader = canReadOriginal ? capturedHostExploreGuidanceReadCommand(decision, workContext,
+      object(request.complete_host_request), request.model_context_reader_argv) : null;
+    const work = resolveExploreGuidance(decision, workContext, guidanceReader);
     interaction.agent_channel = {...agent,
-      work_context: canReadOriginal ? projectCapturedWorkYardstick(decision, work) : work};
+      work_context: projectHostWorkYardstick(decision, work, canReadOriginal)};
   }
   const packet = object(decision.replan_action_packet);
   if (Object.hasOwn(object(packet.writeback_contract), "vision_authoring_ref"))
     context.replan_action_packet = {...packet, writeback_contract: replanAuthoringContract(decision)};
   delete interaction.cli_channel;
   context.interaction_contract = interaction;
-  // The work is already selected. Keep every candidate and unknown fact,
-  // while omitting the empty diagnostic lanes of known Todo summaries.
   const ordinary = decision.effective_action === EffectiveAction.NORMAL_RUN && decision.normal_delivery_allowed === true;
-  return contextProjectionChanges(decision, ordinary ? omitEmptyTaskTodoLanes(context) : context);
+  const baseView = ordinary ? omitEmptyTaskTodoLanes(context) : context;
+  if (canReadOriginal) {
+    const thin = projectThinCapturedModelContext(decision, baseView);
+    return {
+      projection: contextProjectionChanges(decision, thin.view),
+      offloaded_pointers: thin.offloaded_pointers,
+      section_digests: thin.section_digests,
+    };
+  }
+  const projection = contextProjectionChanges(decision, baseView);
+  if (!ordinary || Object.hasOwn(baseView, "context_reference_instruction")) {
+    return {projection, offloaded_pointers: [], section_digests: {}};
+  }
+  // Use the same in-view references as the attached reader. The complete
+  // checked source and the original literal row retain all work facts.
+  const guidance = {context_reference_instruction: TODO_CONTEXT_REFERENCE_INSTRUCTION};
+  const rows = quotaSummaryReferences(baseView, Buffer.byteLength(JSON.stringify(guidance), "utf8"),
+    contextSourceIdentity(decision, numberTokens));
+  if (rows.length) projection.changes.push(
+    ...rows.map(({path, value}) => ({path, value})),
+    {path: ["context_reference_instruction"], value: TODO_CONTEXT_REFERENCE_INSTRUCTION},
+  );
+  return {projection, offloaded_pointers: [], section_digests: {}};
 }
 
 /** A current private plan stores its one admitted source and transport header.
@@ -1053,6 +1351,38 @@ function admittedDriverLineage(work: JsonObject, decision: JsonObject | null,
   };
 }
 
+/** This projection identifies the captured input for inspection. A source
+ * page cannot authorize host invocation, durable writeback or quota spend. */
+function materialReviewPreview(decision: JsonObject): JsonObject | null {
+  const lane = object(decision.work_lane_contract);
+  const agent = object(decision.agent_identity);
+  const inbox = object(object(object(decision.goal_boundary).capabilities).lark_event_inbox);
+  const binding = object(inbox.binding);
+  const urgency = object(inbox.urgency);
+  const interaction = object(decision.interaction_contract);
+  const channel = object(interaction.agent_channel);
+  const page = lane.material_review_page_ref;
+  if (decision.effective_action !== EffectiveAction.OPERATOR_INBOX_MATERIAL_REVIEW_DUE ||
+      decision.should_run !== true || decision.normal_delivery_allowed !== true ||
+      decision.requires_user_action !== false || object(interaction.user_channel).action_required !== false ||
+      channel.must_attempt !== true || channel.delivery_allowed !== true || selectedWorkTodoId(decision) ||
+      typeof decision.goal_id !== "string" || !decision.goal_id.trim() ||
+      typeof agent.agent_id !== "string" || !agent.agent_id.trim() || agent.registered !== true ||
+      (decision.agent_id != null && decision.agent_id !== agent.agent_id) ||
+      lane.schema_version !== "work_lane_contract_v1" || lane.lane !== "operator_inbox_material_review" ||
+      lane.obligation !== "drain_operator_inbox_material_review_due" || lane.must_attempt_work !== true ||
+      inbox.enabled !== true || binding.status !== "verified" || binding.binding_verified !== true ||
+      binding.config_available !== true || binding.digest_recorded !== true ||
+      urgency.material_review_due !== true || urgency.reply_due !== false ||
+      !Number.isSafeInteger(lane.material_review_count) || Number(lane.material_review_count) < 1 ||
+      lane.material_review_count !== urgency.material_review_count ||
+      typeof page !== "string" || !ENVELOPED_SHA256_PATTERN.test(page) || page !== urgency.material_review_page_ref) {
+    return null;
+  }
+  return {goal_id: decision.goal_id, agent_id: agent.agent_id, material_review_page_ref: page,
+    material_review_count: lane.material_review_count};
+}
+
 export function completePlanningFacts(request: JsonObject): JsonObject {
   if (Object.hasOwn(request, "envelope")) {
     throw new EffectRuntimeRequestError("complete planning requires one source without an executor adapter");
@@ -1068,7 +1398,10 @@ export function completePlanningFacts(request: JsonObject): JsonObject {
       identityError = error.message;
     }
   }
-  return {...lineage, work, source_decision_hash: decisionSourceHash(decision),
+  const material = request.inspect_material === true && lineage.route === "ready_for_host" &&
+    !lineage.todo_id && !scopedIdentity && !identityError ? materialReviewPreview(decision) : null;
+  return {...lineage, ...(material ? {route: "blocked", material_review_source: material} : {}),
+    work, source_decision_hash: decisionSourceHash(decision),
     action_source_hash: canonicalHash(turnEnvelopeActionSignatureDocument(work)),
     scoped_settlement_identity: scopedIdentity, scoped_identity_error: identityError,
     ...(request.include_selected_work_basis === true ? {selected_work_basis: selectedWorkLaunchBasis(decision)} : {}),
@@ -1273,7 +1606,8 @@ export function composeCompleteTurnDecision(value: unknown): JsonObject {
   }
   requireCompleteDecisionSource(payload);
   const cliSource = object(object(payload.interaction_contract).cli_channel);
-  const composedCli = composedSettlement ? completeCliSettlementChannel(payload) : cliSource;
+  const composedCli = composedSettlement
+    ? completeCliSettlementChannel(payload, jsonObject(payload.work_lane_contract)) : cliSource;
   const prepared = composedCli === cliSource ? payload : {...payload,
     interaction_contract: {...object(payload.interaction_contract), cli_channel: composedCli}};
   const sourceIdentity = contextSourceIdentity(prepared, request.source_number_tokens ?? []);
@@ -1892,14 +2226,23 @@ export function evaluateTurnEnvelope(value: unknown): JsonObject {
     }
     // The caller already holds this exact checked source. Return only the
     // resolved facts it needs, not another full copy over the transport.
+    const modelContext = request.include_model_context === true
+      ? hostModelContextChanges(
+          decision, request, request.original_context_readable === true && legacy === null,
+          request.source_number_tokens)
+      : null;
     return {primary_action: primaryAction, replan_admitted: replanPacket !== null,
       checkpointed_write_approval: checkpointedBoundaryAuthority(object(decision.goal_boundary)) !== null,
       execution_profile_present: Object.keys(object(decision.execution_profile)).length > 0,
       ordinary_work_segment_guidance: usesStandardOneStepWorkSegment(decision),
       owner_blocker_guidance: usesStandardOwnerBlockerGuidance(decision),
-      ...(request.include_model_context === true
+      ...(modelContext !== null
         ? {model_context_schema_version: "loopx_turn_model_context_v0",
-          model_context_changes: hostModelContextChanges(decision, request.original_context_readable === true && legacy === null)} : {}),
+          model_context_changes: modelContext.projection,
+          ...(modelContext.offloaded_pointers.length > 0 ? {
+            model_context_offloaded_pointers: modelContext.offloaded_pointers,
+            model_context_section_digests: modelContext.section_digests,
+          } : {})} : {}),
       ...(operation === "host_dispatch_context" ? {work_identity: completeWorkIdentity(decision),
         ...(request.include_session_lineage === true ? {session_lineage: completeSessionLineage(decision)} : {})} : {})};
   }
@@ -2069,9 +2412,98 @@ export function evaluateTurnEnvelope(value: unknown): JsonObject {
   if (operation === "replan_settlement_identity") return {identity: turnEnvelopeReplanSettlementIdentity(
     requireJsonObject(request.envelope, "turn_envelope"), request.turn_instance_id,
   )};
+  if (operation === "work_lane_obligation_id") return {
+    work_lane_obligation_id: workLaneObligationIdFromDecision(
+      requireJsonObject(request.decision, "decision"),
+    ),
+  };
   if (operation === "envelope_signature") return turnEnvelopeActionSignatureDocument(request.envelope);
   if (operation === "quota_signature") return quotaActionSignatureDocument(request.payload, request.source_number_tokens);
   throw new EffectRuntimeRequestError("turn envelope operation is unsupported");
+}
+
+const SCOPED_WORK_LANE_ACTIONS: Readonly<Record<string, { lane: string; obligation: string }>> = {
+  [EffectiveAction.LARK_INBOX_REPLY_DUE]: {
+    lane: "lark_event_inbox",
+    obligation: "drain_lark_inbox_reply_due",
+  },
+  [EffectiveAction.OPERATOR_INBOX_MATERIAL_REVIEW_DUE]: {
+    lane: "operator_inbox_material_review",
+    obligation: "drain_operator_inbox_material_review_due",
+  },
+};
+
+function workLaneObligationIdFromParts(parts: {
+  effectiveAction: unknown;
+  shouldRun: unknown;
+  mustAttempt: unknown;
+  deliveryAllowed: unknown;
+  goalId: unknown;
+  agentId: unknown;
+  lane: JsonObject;
+}): string | null {
+  const effectiveAction = typeof parts.effectiveAction === "string" ? parts.effectiveAction : "";
+  const spec = SCOPED_WORK_LANE_ACTIONS[effectiveAction];
+  if (!spec || parts.shouldRun !== true || parts.mustAttempt !== true || parts.deliveryAllowed !== true) {
+    return null;
+  }
+  const goalId = typeof parts.goalId === "string" ? parts.goalId.trim() : "";
+  const agentId = typeof parts.agentId === "string" ? parts.agentId.trim() : "";
+  if (!goalId || !agentId) return null;
+  if (
+    parts.lane.schema_version !== "work_lane_contract_v1" ||
+    parts.lane.lane !== spec.lane ||
+    parts.lane.obligation !== spec.obligation ||
+    parts.lane.must_attempt_work !== true
+  ) {
+    return null;
+  }
+  let materialPageRef: string | null = null;
+  if (effectiveAction === EffectiveAction.OPERATOR_INBOX_MATERIAL_REVIEW_DUE) {
+    const rawPage = parts.lane.material_review_page_ref;
+    if (rawPage !== undefined && rawPage !== null) {
+      if (typeof rawPage !== "string" || !ENVELOPED_SHA256_PATTERN.test(rawPage)) {
+        return null;
+      }
+      materialPageRef = rawPage;
+    }
+  }
+  return deriveWorkLaneObligationId({
+    goal_id: goalId,
+    agent_id: agentId,
+    effective_action: effectiveAction,
+    lane: spec.lane,
+    obligation: spec.obligation,
+    material_review_page_ref: materialPageRef,
+  });
+}
+
+export function workLaneObligationIdFromDecision(decision: JsonObject): string | null {
+  if (selectedWorkTodoId(decision) !== null) return null;
+  const agentChannel = object(object(decision.interaction_contract).agent_channel);
+  const agentId = decision.agent_id ?? object(decision.agent_identity).agent_id;
+  return workLaneObligationIdFromParts({
+    effectiveAction: decision.effective_action,
+    shouldRun: decision.should_run,
+    mustAttempt: agentChannel.must_attempt,
+    deliveryAllowed: agentChannel.delivery_allowed,
+    goalId: decision.goal_id,
+    agentId,
+    lane: object(decision.work_lane_contract),
+  });
+}
+
+function expectedWorkLaneObligationId(work: JsonObject): string | null {
+  const action = object(work.action);
+  return workLaneObligationIdFromParts({
+    effectiveAction: work.effective_action,
+    shouldRun: work.should_run,
+    mustAttempt: action.must_attempt,
+    deliveryAllowed: action.delivery_allowed,
+    goalId: work.goal_id,
+    agentId: work.agent_id,
+    lane: object(object(work.contract_capsule).work_lane_contract),
+  });
 }
 
 /** A scoped planning identity comes from the signed quota plan, never a Host
@@ -2089,19 +2521,38 @@ function scopedTurnSettlementIdentity(work: JsonObject, turnInstanceId?: unknown
   const plan = Object.keys(object(writeback.settlement_plan)).length ? object(writeback.settlement_plan)
     : {identity: writeback.settlement_identity};
   const raw = object(plan.identity);
-  if (raw.replan_obligation_id == null && raw.request_subject == null && raw.binding_kind !== "autonomous_replan") return null;
+  if (
+    raw.replan_obligation_id == null &&
+    raw.request_subject == null &&
+    raw.work_lane_obligation_id == null &&
+    raw.binding_kind !== "autonomous_replan" &&
+    raw.binding_kind !== "work_lane"
+  ) {
+    return null;
+  }
   const parsed = settlementIdentityFromPlan({settlement_plan: plan});
   if (parsed.failure !== null) throw new EffectRuntimeRequestError(parsed.failure.reason);
   const identity = parsed.value;
-  if ((identity.binding_kind === "request" ? work.effective_action !== EffectiveAction.NORMAL_RUN
-        : work.effective_action !== EffectiveAction.AUTONOMOUS_REPLAN_REQUIRED)
+  const expectedWorkLane = identity.binding_kind === "work_lane"
+    ? expectedWorkLaneObligationId(work)
+    : null;
+  const actionMatches = identity.binding_kind === "request"
+    ? work.effective_action === EffectiveAction.NORMAL_RUN
+    : identity.binding_kind === "work_lane"
+      ? expectedWorkLane !== null && identity.work_lane_obligation_id === expectedWorkLane
+      : work.effective_action === EffectiveAction.AUTONOMOUS_REPLAN_REQUIRED;
+  if (!actionMatches
       || selectedWorkTodoId({selected_todo: object(work.action).selected_todo,
         task_orchestration_contract: work.task_orchestration_contract}) !== null
-      || !["autonomous_replan", "request"].includes(identity.binding_kind)
+      || !["autonomous_replan", "request", "work_lane"].includes(identity.binding_kind)
       || identity.goal_id !== work.goal_id || identity.agent_id !== work.agent_id
       || turnInstanceId != null && identity.turn_instance_id !== turnInstanceId
       || identity.binding_kind === "autonomous_replan" && identity.replan_obligation_id !== object(work.replan_action_packet).obligation_id) {
-    throw new EffectRuntimeRequestError("Turn replan settlement identity does not match its signed quota admission");
+    throw new EffectRuntimeRequestError(
+      identity.binding_kind === "work_lane"
+        ? "Turn work lane settlement identity does not match its signed quota admission"
+        : "Turn replan settlement identity does not match its signed quota admission",
+    );
   }
   return settlementIdentityPayload(identity);
 }

@@ -35,7 +35,7 @@ def prepare_turn_host_arguments(
         native_host_runner is None or native_session_binding_resolver is None
     ):
         raise ValueError("app-server execution requires its original in-process Chat connection")
-    if args.host != "codex-app-server" and (
+    if args.host not in {"codex-app-server", "oar"} and (
         native_host_runner is not None or native_session_binding_resolver is not None
     ):
         raise ValueError("a native Chat connection cannot replace a selected CLI host")
@@ -59,7 +59,9 @@ def prepare_turn_host_arguments(
             raise ValueError(f"{args.host} does not accept --host-command-json")
         if getattr(args, "host_adapter_request_schema", None):
             raise ValueError("--host-adapter-request-schema is only for generic-cli")
-    if native_task_validator is not None and args.host != "codex-app-server":
+    if native_task_validator is not None and (
+        args.host not in {"codex-app-server", "oar"} or native_host_runner is None
+    ):
         raise ValueError("a native task validator cannot replace a selected CLI validator")
     task_validator = native_task_validator
     if args.validation_command_json:
@@ -173,13 +175,13 @@ def bind_role_task_validation(
 
 def _resolve_codex_role_launch(
     args: argparse.Namespace, *, project: Path, runtime_root: Path,
-    registry_path: Path, has_validator: bool,
+    registry_path: Path, has_validator: bool, terminal_role_replay: bool = False,
 ) -> dict[str, Any]:
     timeout = args.timeout_seconds
     if (args.host != "codex-cli" or args.execution_mode != "isolated-headless"
             or args.codex_sandbox != "workspace-write"
             or timeout is None or not math.isfinite(timeout) or timeout <= 0
-            or not has_validator):
+            or (not has_validator and not terminal_role_replay)):
         raise ValueError(
             "Codex role preview requires the isolated Codex host, workspace-write, a positive deadline and a validator"
         )
@@ -244,6 +246,7 @@ def bind_codex_role_preview(
     args: argparse.Namespace, plan: dict[str, Any], *, project: Path,
     runtime_root: Path, registry_path: Path, has_validator: bool,
     goal_admission: FirstPartyHostGoalAdmission | None = None,
+    terminal_role_replay: bool = False,
 ) -> dict[str, Any] | None:
     host = plan["host"]
     pinned = host.get("codex_role_preview")
@@ -272,8 +275,13 @@ def bind_codex_role_preview(
     if getattr(args, "resume_turn_key", None):
         codex_role_iteration_context(args.iteration_context, predecessor)
     options = _resolve_codex_role_launch(args, project=project, runtime_root=runtime_root,
-        registry_path=registry_path, has_validator=has_validator)
+        registry_path=registry_path, has_validator=has_validator, terminal_role_replay=terminal_role_replay)
     native_profile = options["profile_digest"]
+    if terminal_role_replay:
+        # The recorded native profile binds the resolved workspace without the validator.
+        if native_profile != host.get("codex_role_native_profile"):
+            raise ValueError("native role preview options differ from the original Turn")
+        return {"digest": None}
     goal_identity = options.pop("goal_identity")
     reviewed = getattr(args, "reviewed_role_profile", None)
     if reviewed is not None and reviewed != (native_profile, goal_identity):

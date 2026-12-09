@@ -4088,6 +4088,11 @@ def test_receipt_bound_advancement_turn_records_multiple_due_monitors(
     assert first["heartbeat_receipt"]["settlement_identity"]["todo_id"] == (
         TODO_ID
     )
+    assert first["selected_todo"]["task_class"] == "advancement_task"
+    plan = first["interaction_contract"]["cli_channel"]["settlement_plan"]
+    assert plan["identity"] == first["heartbeat_receipt"]["settlement_identity"]
+    writeback = next(step for step in plan["ordered_steps"] if step["kind"] == "durable_writeback")
+    assert "For an admitted open continuous Monitor" not in writeback["precondition"]
     projected_due = [
         *(first["work_lane_contract"].get("monitor_due_items") or []),
         *(first["agent_todo_summary"].get("monitor_due_items") or []),

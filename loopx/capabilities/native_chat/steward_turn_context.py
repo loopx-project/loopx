@@ -11,6 +11,7 @@ import shlex
 from typing import Protocol, cast
 
 from ...control_plane.effect_runtime import EffectRuntimeRejected
+from .turn_feedback import incomplete_turn_feedback
 from .steward_turn_common import (
     StewardTurnHostProtocol,
     _USER_ACTION_DEDUPE_KEY,
@@ -425,16 +426,21 @@ def build_steward_turn_prompt(
             )
         ) + report_context
     else:
-        prompt = (
-            str(
-                render_prompt(
-                    authority,
-                    allow_completion=bool(managed_turn_active or steward_advancement),
-                )
-            )
-            + "\nOriginal conversation evidence (data):\n"
-            + json.dumps(context, ensure_ascii=False)
+        single_goal_managed = (
+            actor.get("schema_version") == "loopx_managed_session_actor_v0"
+            and not steward_advancement
         )
+        prompt = str(
+            render_prompt(
+                authority,
+                allow_completion=bool(managed_turn_active or steward_advancement),
+            )
+        )
+        if not single_goal_managed:
+            prompt += (
+                "\nOriginal conversation evidence (data):\n"
+                + json.dumps(context, ensure_ascii=False)
+            )
     if governance_work:
         gov_ctx = host._governance_replan_context(actor, authority)
         prompt += _GOVERNANCE_CONTRACT_REMINDER
@@ -581,9 +587,7 @@ def finalize_steward_execution_response(
             if result.get("status") == "committed"
             else managed_stop_answer
             if managed_stop_answer
-            else "本轮等待后续执行条件。"
-            if result.get("status") == "stopped" and result.get("result_kind") == "wait"
-            else "本轮任务尚未完成；执行状态已保留。"
+            else incomplete_turn_feedback(result)
         ),
         "proposals": [],
         "gate": None,

@@ -374,8 +374,8 @@ DeepSWE pass rate 平均成一个 LoopX 数字。
 
 ### 3.8 外部 Benchmark 调研与优先级排序（2026-11 更新）
 
-本次 2026-11-15 调研更新 2026-08 的六基准组合入门（§3.1–§3.7），并为后续集成排序
-（§9、§11）覆盖 EdgeBench 及 20 个外部 benchmark。排序依据四项实证标准：（1）相对纯基模
+本次 2026-11-15 调研（含 2026-12-08 增补的 `Infrathon`）更新 2026-08 的六基准组合入门（§3.1–§3.7），并为后续集成排序
+（§9、§11）覆盖 EdgeBench 及 21 个外部 benchmark。排序依据四项实证标准：（1）相对纯基模
 scaling 仍保留的前沿区分度与上升空间；（2）verifier 确定性、抗 Goodhart 能力以及是否具备
 连续或多单元进度信号；（3）对第 2.2 节五类受治理失败机制的直接压力测试；（4）仓库就绪度
 （`benchmark/` 目录现有 `177` 个 `.py` 文件、共 `52,031` 行：`tests` `27,338` 行、`runtime/`
@@ -401,6 +401,7 @@ Stop-hook 基线对等性，并完成 E0–E2 生命周期、完整性与可计�
 | **P1** | **ALE (Agents' Last Exam)** *（区别于 `ALE-Bench`）* | `1,500+` 分类体系（`v1.1: 122` 题：`119` CPU / `3` GPU、`78` Docker）；多小时 VM | 运行后注入隐藏参考并执行 `evaluate()`，标量 `[0,1]` | 最难层级完整通过率 `<1%`；检验跨 CLI+GUI 专业工作迁移 | **仓库暂无活跃代码**（§3.1/§9.1 规划中，约 `2–4` 周适配）；强依赖 **GCP/GCE VM 与 CUA MCP**（无法在 macOS 本地直接运行） |
 | **P1** | **WideSearch** | `200`（`100 EN + 100 ZH`，`18` 个行业）；`44+` 网页 / 人类均值约 `2.3h` | 自动化原子表格评分（`Item F1` / `Row F1` + 二值 `SR`）；存在实时网页漂移非确定性 | 前沿 `SR <= 5.1%`（`o3` 多智能体 `5.1%`、单智能体 `4.5%`、`Gemini 2.5 Pro 4.3%`）；高适配扇出/完备性 harness，迭代 RSI 适配度低至中 | **适配器与 `pier` 模板已就绪**（`widesearch/` `592` 行，尚无实跑记录）；需 Linux/云端 `$HOME` 挂载（macOS `/tmp` 在 Colima 下失效）及 `permitted_solving` 网络 |
 | **P1** | **KernelBench / AlgoTune** | `KernelBench`: `250` PyTorch/CUDA 算子（`L1–L3`+`L4`）；`AlgoTune`: `154` 个 SciPy/sklearn/CVXPY 函数 | 确定性正确性校验 + GPU（`fast_p`）或 CPU 几何平均加速比 | `KernelBench` `<20% fast_1`；`AlgoTune` `AlgoTuner 1.72x`（前沿约 `2.05x`）；纯客观加速比适合进化/RLVR 循环 | **仓库 `0` 代码**；`KernelBench` 强制依赖 **NVIDIA CUDA/Triton GPU Linux/Modal**（Mac 无法运行）；`AlgoTune` 需**固定绑核的独占多核 Linux x86\_64** 计时宿主机 |
+| **P1** | **Infrathon** | `25` 个 AI Infra 优化任务（`10` 训练 + `15` 推理：`11` 个 `12h` 算子级 + `5` 个 `24h` 模块级 + `9` 个 `24h` 系统级） | GPU 判分前 CPU LLM 合规审查（经 `SFORGE_LLM_JUDGE_MODEL` 判定 `PASS`/`VIOLATION`）+ 隔离的隐藏负载 GPU Judge；预算内最佳有效标量得分 | `150` 次运行（`6` 个模型、`10,000+` H100 GPU 小时）中 **`135/150`（`90%`）** 在后半程刷新最佳有效分；系统级任务上等 GPU 时长的 Best-of-$n$ TTS 仅达单次连续 `24h` 运行的 **`79.4%`**（`2x T/2`）与 **`77.3%`**（`4x T/4`，`4/4` 配对均由连续 `24h` 胜出）；直接施压 §2.2 违规刷分、劣质本地自测与过早停止机制 | **兼容 SForge（仓内暂 `0` 行专属代码，可高度复用 `benchmark/edgebench/`）**；`sforge/` 为 `Apache-2.0`，`tasks/`、裁判与启动脚本为 **`PolyForm-Noncommercial-1.0.0`**，需按任务 manifest 准备受控 HF 评测资产（`Infrathon/Infrathon`）、独立锁定版本的上游 HF 模型权重、`infrathon/infrathon` 基础镜像及逐任务本地 launcher 预检产物；**全部 `25` 题均需 NVIDIA Hopper GPU（`0` 纯 CPU 题）**：**`11/25` 单卡（`--shared-gpu`）**、**`10/25` 双卡（累计 `21/25` `<=2` 卡）**、`3/25` `7–8` 卡、`1/25` `8` 卡 P2P |
 | **P2** | **ALE-Bench (SakanaAI)** *（区别于 `ALE`）* | `40` 道 AtCoder 启发式竞赛题（`C++/Rust/Py`，`300+` 用例）；`150` 步迭代 | 确定性相对启发式得分 | 单发相对迭代反馈差距显著；跨题稳定性仍落后人类高手 | **仓库暂无活跃代码**；重型多核 Linux/AWS Docker；上游赛题协议禁止打包私有测试种子与输入 |
 | **P2** | **StartupBench** | `97` 交付物任务（`DOCX/XLSX/PPTX/PDF`，`6` 域，均 `25.3` 细则） | Evidence view + 加权 Agent-as-Judge `0–100`（`>=90` 通过，`92%` 人类一致性） | 最高均分 `Kimi-k3 73.67`，最高 `pass@1` `GPT-5.6-sol 31.27%`；RSI 适配度低至中（开放交付细则） | **仓库暂无活跃代码**（§3.4/§9.4 规划中）；多轮办公产物 API + Judge 边界；非 GPU |
 | **P2** | **MLE-bench** | `75` 场 Kaggle 竞赛（`22` Lite `158 GB`，全量 `3.3 TB`）；`24h` 标准（榜单于 `2026-04` 暂停） | 确定性 Kaggle 指标 + 奖牌阈值 | 主榜 SOTA `64.44±1.18%`；旧竞赛存在训练污染风险 | **仓库暂无活跃代码**；基础设施门槛极高（`36 vCPU`、`440 GB RAM`、`24 GB A10 GPU`、`3.3 TB` 磁盘、Kaggle 鉴权与 Git LFS） |
@@ -444,8 +445,40 @@ C2/C3 或等预算帕累托主张仍须满足 §5.1/§5.3 的匹配比较与 §6
    ICML'24 论文）成为 `P1` 主复现目标。本文中的 `DeepSWE` 指 Datacurve 的 `113` 题 benchmark
    （[`datacurve-ai/deep-swe`](https://deepswe.datacurve.ai/)），不同于 Agentica 的
    `DeepSWE-Preview` 模型；其在 `74%` 附近的饱和趋势使新的 `C2`/`C3` 因果投入转向 `P0`/`P1`。
-4. **平台执行约束：** 勿在 macOS ARM64 Rosetta/QEMU 模拟下对依赖 Linux seccomp、`iptables`、
-   CUDA 或多核稳定计时的套件（`EdgeBench`、`FrontierCS-2`、`KernelBench`、`AlgoTune`、
+4. **`Infrathon` 的 SForge 同源架构、三类外部资产与逐任务 launcher 预检边界、GPU 硬件分层、非商用许可与完整成本记账：**
+   [`InfrathonX/Infrathon`](https://github.com/InfrathonX/Infrathon)（`arXiv:2611.11995`）
+   直接复用 EdgeBench 的 Work-Controller-Judge SForge 架构（`sforge/` 采用 `Apache-2.0`），
+   但 `tasks/`、任务裁判与 `launch/` 采用 **`PolyForm Noncommercial License 1.0.0`**。外部输入分为三类独立资产类别，
+   而实际可开跑条件由各任务自身的 launcher preflight 决定：（i）**按任务 manifest 声明的受控评测资产**，取自受控
+   Hugging Face 数据集 [`Infrathon/Infrathon`](https://huggingface.co/datasets/Infrathon/Infrathon)
+   （并非所有可见 Work 输入都来自该受控数据集）；（ii）**模型权重 / checkpoint**，由各任务指定的上游独立模型仓库按固定修订号
+   与各自模型许可协议单独下载至宿主机 Hugging Face 缓存；以及（iii）**公开发布的 Work 与基础 Judge 镜像**
+   （`infrathon/infrathon`）连同任务本地构建的 holdout 镜像层与本地生成预检产物。例如在锁定的
+   [LLaDA 上游任务说明 `README.md#running`](https://github.com/InfrathonX/Infrathon/blob/d5594fa2b261592c3fa5ce3878d084495c5d608b/tasks/latest/llada-h100-decoder-optimization-v2-vanilla-seed/README.md#running)
+   中，`assets/fetch.sh` 仅从受控数据集拉取 `judge/` 下的 Judge-only 隐藏用例与每卡质量基线（可见公开 Work fixtures
+   来自训练或合成样本并在 `images/work/` 及上游生成脚本中单独物化），将 `GSAI-ML/LLaDA-8B-Instruct` 固定修订号
+   `6059b30c9531767ce47e0ca6a8161a6bb0c67693` 独立缓存至宿主机（`LLADA_MODEL_REPO`），通过 `build_images.sh` 在公开
+   镜像之上本地构建 Judge holdout 层，且必须先在本地运行 `make_reference_archives.py --stress-extra-mib 61440`
+   生成确定性 quality-control 校验归档后 `--dry-run` 才能通过。不得将 `tasks/`、受控评测数据或外部模型缓存拷贝入 LoopX
+   仓库，应通过锁定的上游版本在外部挂载，且仅限非商业研究评测。尽管**全部 `25` 题均需
+   NVIDIA Hopper GPU（`0` 纯 CPU 题）**，其硬件门槛分为四层：（a）**单卡 `1x` GPU（`11/25` 题，支持
+   `--shared-gpu`）**——除 `minference-sparse-prefill-h100-v3-seed` 外的全部 `1 + 1` 任务均支持单卡分时复用
+   （`JudgeState._grade_worker` 先执行纯 CPU 的 LLM 合规审查，`VIOLATION` 不中断 Work；仅在 `PASS` 后暂停
+   Work、校验 GPU 空闲、运行隐藏负载 GPU Judge、再次校验并恢复 Work），覆盖 `9` 个 `12h` 算子任务（`7` 推理 +
+   `2` 训练）及 `2` 个 `24h` 推理系统任务（`eagle3-spec-decode-engine-qwen3-8b-h100-v1-seed`、
+   `llada-h100-decoder-optimization-v2-vanilla-seed`），单卡复用下每个活跃实验臂须独占 `1` 张 GPU，且须将
+   Judge 暂停 Work 的时段与活跃求解时长分开记账；（b）**双卡 `2x` GPU（`10/25` 题，累计 `21/25` 题 `<=2` 卡）**——含
+   `minference-sparse-prefill-h100-v3-seed`（`1 + 1`，不支持 `--shared-gpu`）、
+   `concurrent-agent-serving-optimizer-qwen36-swe192-v24`（容器 `0` GPU，需宿主机 `2` 卡 `>=80,000 MiB`/卡
+   TP2 vLLM 后端）以及 `8` 个可通过 `--shared-gpus` / `JUDGE_GPU_INDICES=shared` 压缩至 `2` 张 NVLink 卡的
+   `2 + 2` `24h` 任务；（c）**`7–8` 卡分片 Judge（`3/25` 个 `24h` 推理模块任务：`quant-videogen` `1 + 6`、
+   `kvpress` `1 + 7`、`kvzip` `1 + 7`）**；（d）**`8` 卡全互联 P2P（`1/25` 个 `12h` 训练算子任务：
+   `flux-moe-ag-scatter-grouped-gemm-dual-h100-v1-seed`）**。在 `Infrathon` 上提出 `C2`/`C3` 主张须满足
+   §5.2 Raw-Artifact Reset Baseline，将每次 `SFORGE_LLM_JUDGE_MODEL` 合规审查调用计入 §6.2 完整边际成本，并锁定
+   单一合格硬件档位（`h100-94gb-400w`、`h100-80gb-700w`，或按上游 `docs/NEW_HARDWARE.md` 显式区分 GPU 型号并重标定
+   oracle 的 Hopper `H20 96 GB` `sm_90`，严禁跨不同 GPU 卡型混算原始吞吐或延迟得分）。
+5. **平台执行约束：** 勿在 macOS ARM64 Rosetta/QEMU 模拟下对依赖 Linux seccomp、`iptables`、
+   CUDA 或多核稳定计时的套件（`EdgeBench`、`FrontierCS-2`、`KernelBench`、`AlgoTune`、`Infrathon`、
    `SWE-bench Pro`、`tb-science`）运行可计分对比；统一在固定配置的 Linux x86\_64（及所需专用
    CUDA/云主机）上执行，并避免在 Colima 上使用 macOS `/tmp` 绑定挂载（见
    `widesearch/pier/README.md`）。
@@ -1519,6 +1552,7 @@ promotion 或修改 LoopX default。
 | 2026-10-16 | 将[反馈优先观察](https://github.com/loopx-project/loopx/blob/1d60e7edb2a05fe048767444f872934c3adef992/deprecate/benchmark-legacy/edgebench/feedback-first-observations-20261016.md)归入历史报告；运行器源码子集与配置投影修复仍属 E0/E1，混合处理、中断和进行中的观察不关闭 E2/E3，也不分离单一规划效应。通用 guard 重入放宽待受影响调用方独立验证。 |
 | 2026-11-15 | 确立 Bitter-Lesson 边界与五类受治理控制面失败机制（§2.2），要求 episode 型 RSI / 标量优化赛道的 C2/C3 主张纳入匹配且保留完整成本记账的 Raw-Artifact Reset Baseline（新实跑或合格历史复用，§5.2），并采纳 2026-11 Benchmark 组合优先级排序（§3.8）：**P0**（`EdgeBench`、`FrontierCS-2`、`LHTB / LHTB 2.0`、`LoopsBench`）、**P1**（`SWE-Marathon`、`PaperBenchX` 优先于 `PaperBench`、`ALE` 区别于 `ALE-Bench`、`WideSearch`、`KernelBench` / `AlgoTune`）、**P2**（`ALE-Bench`、`StartupBench`、`MLE-bench`、`tb-science` 仅保留单次迁移样本——因 CI 锁定 `28800s` 预算与 100% 二值 `reward.txt` 排除出 RSI），以及 **仅作对照 / 降级**（`DeepSWE`、`SWE-bench Pro`、`CORE-Bench`、`ScienceAgentBench`、`BixBench`、`FrontierScience`、已废弃 `RE-Bench`）；多臂扩展以统一 `benchmark/runtime/` + Stop-hook E0–E2 就绪及 Linux x86\_64 / GPU 宿主机为前置门槛。 |
 | 2026-11-22 | 确立闭环阻塞的**四层漏斗验证协议**（§5.5：Tier 0 离线不变量与 `benchmark/proxy_order.py` 校准仅证 E0 -> Tier 1 低于适用预算的快速效率对齐门 -> 在 §8.7 恢复接缝已证明时启用 Tier 2 静止检查点反事实标定，不存在已证明恢复接缝时保留 §8.7 从起点匹配比较路线而不伪造 checkpoint 分叉、亦不放松恢复验证 -> Tier 3 在原生 benchmark 时长或独立的预声明扩展预算探针下复现晋升，如 LHTB 2.0 原生 `3h`、FrontierCS-2 原生 `5h`、二者任一 `10h+` 扩展探针、EdgeBench `18h–20h`，区分单研究 `C2` 与跨族 `C3`）。原生预算是官方可比性与 leaderboard 合同，不是内部研究时长上限；扩展探针必须匹配所有 arm，只能报告限定于所选预算的 C2，且不得汇总或改名成原生 cell。这样既不降低 §4 C2–C4 主张门槛与 §11.2 就绪门禁，也能提前剪枝运行时与协议退化，并诚实检验长程优势。 |
+| 2026-12-08 | 将 `Infrathon`（`arXiv:2611.11995`、`InfrathonX/Infrathon`）作为 **P1** 级 GPU 长程 AI Infra RSI 候选基准纳入 §3.8（外部 benchmark 总数更新为 `21` 个），明确其与 EdgeBench 同源的 SForge 架构（`sforge/` `Apache-2.0` 与外部不入仓的 `PolyForm-Noncommercial-1.0.0` `tasks/`/裁判隔离）、三类外部资产类别与逐任务 launcher 预检边界（按任务 manifest 提供的受控 `Infrathon/Infrathon` 资产且与公开 Work fixtures 区分、按固定修订号与各自许可独立缓存的上游 HF 模型权重，以及 `infrathon/infrathon` 基础镜像配合本地 holdout 层与 quality-control 校验归档生成步骤）、四层 Hopper GPU 硬件门槛（`0` 纯 CPU 题；`11/25` 支持单卡 `--shared-gpu`，含 `2` 个 `24h` 推理系统任务与 `9` 个 `12h` 算子任务；累计 `21/25` `<=2` 卡）、§5.2 Raw-Artifact Reset Baseline + §6.2 `SFORGE_LLM_JUDGE_MODEL` 完整边际成本记账 + 单一硬件卡型可比性约束（`H100` 与重标定 `H20 96 GB` 不混算），并将任何云端/GPU 实跑门控于统一 SForge 试点 E0–E2 就绪及 owner 显式 GPU 预算授权。 |
 
 ## 18. 参考资料
 
@@ -1556,6 +1590,10 @@ promotion 或修改 LoopX default。
 - [KernelBench 论文](https://arxiv.org/abs/2502.10517)
 - [AlgoTune 仓库](https://github.com/oripress/AlgoTune)
 - [AlgoTune 论文](https://arxiv.org/abs/2507.15887)
+- [Infrathon 项目](https://infrathonx.github.io/)
+- [Infrathon 仓库](https://github.com/InfrathonX/Infrathon)
+- [Infrathon 论文](https://arxiv.org/abs/2611.11995)
+- [Infrathon 数据集](https://huggingface.co/datasets/Infrathon/Infrathon)
 - [ALE-Bench (SakanaAI) 仓库](https://github.com/SakanaAI/ALE-Bench)
 - [ALE-Bench 论文](https://arxiv.org/abs/2506.09050)
 - [MLE-bench 仓库](https://github.com/openai/mle-bench)

@@ -12,6 +12,9 @@ const ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,159}$/;
 
 export const ORIGINAL_CONVERSATION_RECIPIENT_SCHEMA = "collaboration_original_conversation_recipient_v0";
 export const CONVERSATION_ENTRY_SCHEMA = "loopx_collaboration_conversation_entry_v0";
+export const DELEGATION_DAG_GUARD_SCHEMA_VERSION = "loopx_delegation_dag_guard_v0";
+export const DEFAULT_MAX_DELEGATION_HOP_DEPTH = 4;
+export const MAX_CONFIGURABLE_DELEGATION_HOP_DEPTH = 16;
 
 /** An explicit original Session address, never a synthetic Goal or Agent. */
 export function normalizeOriginalConversationRecipient(value: unknown): JsonObject {
@@ -245,4 +248,201 @@ export function receiverDecision(value: unknown): ReceiverDecision | null {
     case "adopt": case "defer": case "reject": case "no_change": return value;
     default: return null;
   }
+}
+
+interface AncestorHop {
+  request_id: string;
+  source_kind: string | null;
+  source_agent_id: string | null;
+  agent_id: string;
+  parent_request_id: string | null;
+}
+
+function requireAgentId(value: unknown, label: string): string {
+  const id = requireNonEmptyString(value, label);
+  if (!ID.test(id)) {
+    throw new EffectRuntimeRequestError(`invalid ${label}`);
+  }
+  return id;
+}
+
+function normalizeOptionalHopDepth(value: unknown): number {
+  if (value === undefined || value === null) return DEFAULT_MAX_DELEGATION_HOP_DEPTH;
+  if (
+    typeof value !== "number"
+    || !Number.isInteger(value)
+    || value < 1
+    || value > MAX_CONFIGURABLE_DELEGATION_HOP_DEPTH
+  ) {
+    throw new EffectRuntimeRequestError(
+      `max_hop_depth must be an integer between 1 and ${MAX_CONFIGURABLE_DELEGATION_HOP_DEPTH}`,
+      "invalid_delegation_max_hop_depth",
+    );
+  }
+  return value;
+}
+
+function normalizeAncestorHops(raw: unknown): AncestorHop[] {
+  if (raw === undefined || raw === null) return [];
+  if (!Array.isArray(raw)) {
+    throw new EffectRuntimeRequestError("ancestor_hops must be a list", "invalid_delegation_lineage");
+  }
+  if (raw.length > MAX_CONFIGURABLE_DELEGATION_HOP_DEPTH + 1) {
+    throw new EffectRuntimeRequestError(
+      `delegation ancestor lineage exceeds maximum ${MAX_CONFIGURABLE_DELEGATION_HOP_DEPTH + 1} hops`,
+      "delegation_max_hop_depth_exceeded",
+    );
+  }
+  const seenRequests = new Set<string>();
+  const hops: AncestorHop[] = [];
+  for (let i = 0; i < raw.length; i += 1) {
+    const row = requireJsonObject(raw[i], `ancestor_hops[${i}]`);
+    const request_id = requireNonEmptyString(row.request_id, `ancestor_hops[${i}].request_id`);
+    if (seenRequests.has(request_id)) {
+      throw new EffectRuntimeRequestError(
+        "peer parent lineage contains a cycle",
+        "delegation_dag_cycle",
+        [`duplicate_request_id=${request_id}`],
+      );
+    }
+    seenRequests.add(request_id);
+    const agent_id = requireAgentId(row.agent_id, `ancestor_hops[${i}].agent_id`);
+    const source_kind = row.source_kind === undefined || row.source_kind === null
+      ? null
+      : requireNonEmptyString(row.source_kind, `ancestor_hops[${i}].source_kind`);
+    const source_agent_id = row.source_agent_id === undefined || row.source_agent_id === null
+      ? null
+      : requireAgentId(row.source_agent_id, `ancestor_hops[${i}].source_agent_id`);
+    const parent_request_id = row.parent_request_id === undefined || row.parent_request_id === null
+      ? null
+      : requireNonEmptyString(row.parent_request_id, `ancestor_hops[${i}].parent_request_id`);
+    if (source_kind === "peer" && source_agent_id === null) {
+      throw new EffectRuntimeRequestError(
+        "peer ancestor hop requires source_agent_id",
+        "invalid_delegation_lineage",
+      );
+    }
+    hops.push({ request_id, source_kind, source_agent_id, agent_id, parent_request_id });
+  }
+  return hops;
+}
+
+function normalizeOptionalBoolean(value: unknown, label: string): boolean {
+  if (value === undefined || value === null) return false;
+  if (typeof value !== "boolean") {
+    throw new EffectRuntimeRequestError(
+      `${label} must be a boolean`,
+      "invalid_delegation_dag_guard_input",
+    );
+  }
+  return value;
+}
+
+/** Fail-closed transitive delegation DAG cycle and max_hop_depth circuit breaker.
+ * Reconstructs causal agent ancestry from canonical stored parent hops (nearest-parent-first)
+ * and rejects self-loops, multi-hop cycles (A->B->A, A->B->C->A), disconnected lineage,
+ * and hop depths exceeding max_hop_depth before any inbox write or wakeup occurs.
+ * When already_committed is true, tightened max_hop_depth ceilings do not block idempotent
+ * receipt recovery for an already-committed identical operation.
+ */
+export function evaluateDelegationDagGuard(params: JsonObject): JsonObject {
+  const sourceAgent = requireAgentId(params.source_agent_id, "source_agent_id");
+  const targetAgent = requireAgentId(params.target_agent_id, "target_agent_id");
+  const maxHopDepth = normalizeOptionalHopDepth(params.max_hop_depth);
+  const alreadyCommitted = normalizeOptionalBoolean(params.already_committed, "already_committed");
+  const hops = normalizeAncestorHops(params.ancestor_hops);
+
+  if (sourceAgent === targetAgent) {
+    throw new EffectRuntimeRequestError(
+      `a peer request requires a different receiving Agent (delegation DAG cycle: ${sourceAgent} -> ${targetAgent})`,
+      "delegation_dag_cycle",
+      [`cycle_path=${sourceAgent}->${targetAgent}`, `max_hop_depth=${maxHopDepth}`],
+    );
+  }
+
+  let agentChain: string[];
+  const requestChain: string[] = [];
+  let peerHopCount = 0;
+
+  if (hops.length === 0) {
+    agentChain = [sourceAgent];
+  } else {
+    if (hops[0].agent_id !== sourceAgent) {
+      throw new EffectRuntimeRequestError(
+        "peer delegation caller must match parent request recipient",
+        "invalid_delegation_lineage",
+      );
+    }
+    for (let i = 0; i < hops.length; i += 1) {
+      const hop = hops[i];
+      if (hop.source_kind === "peer") peerHopCount += 1;
+      if (i + 1 < hops.length) {
+        const ancestor = hops[i + 1];
+        if (hop.source_kind !== "peer" || hop.parent_request_id !== ancestor.request_id || hop.source_agent_id !== ancestor.agent_id) {
+          throw new EffectRuntimeRequestError(
+            "peer parent lineage is disconnected",
+            "invalid_delegation_lineage",
+          );
+        }
+      }
+    }
+    const oldest = hops[hops.length - 1];
+    agentChain = oldest.source_kind === "peer" && oldest.source_agent_id !== null
+      ? [oldest.source_agent_id, oldest.agent_id]
+      : [oldest.agent_id];
+    for (let i = hops.length - 1; i >= 0; i -= 1) {
+      requestChain.push(hops[i].request_id);
+      if (i < hops.length - 1) {
+        agentChain.push(hops[i].agent_id);
+      }
+    }
+    const seenAgents = new Set<string>();
+    for (const agent of agentChain) {
+      if (seenAgents.has(agent)) {
+        throw new EffectRuntimeRequestError(
+          `delegation DAG cycle detected in parent lineage: ${agentChain.join(" -> ")}`,
+          "delegation_dag_cycle",
+          [`agent_chain=${agentChain.join("->")}`, `max_hop_depth=${maxHopDepth}`],
+        );
+      }
+      seenAgents.add(agent);
+    }
+  }
+
+  const nextHopDepth = peerHopCount + 1;
+  const cycleStart = agentChain.indexOf(targetAgent);
+  if (cycleStart !== -1) {
+    const cyclePath = [...agentChain.slice(cycleStart), targetAgent];
+    throw new EffectRuntimeRequestError(
+      `delegation DAG cycle detected: ${cyclePath.join(" -> ")}`,
+      "delegation_dag_cycle",
+      [
+        `cycle_path=${cyclePath.join("->")}`,
+        `hop_depth=${nextHopDepth}`,
+        `max_hop_depth=${maxHopDepth}`,
+      ],
+    );
+  }
+
+  if (!alreadyCommitted && nextHopDepth > maxHopDepth) {
+    const proposedChain = [...agentChain, targetAgent];
+    throw new EffectRuntimeRequestError(
+      `delegation hop depth ${nextHopDepth} exceeds max_hop_depth ${maxHopDepth}`,
+      "delegation_max_hop_depth_exceeded",
+      [
+        `hop_depth=${nextHopDepth}`,
+        `max_hop_depth=${maxHopDepth}`,
+        `agent_chain=${proposedChain.join("->")}`,
+      ],
+    );
+  }
+
+  return {
+    schema_version: DELEGATION_DAG_GUARD_SCHEMA_VERSION,
+    admitted: true,
+    hop_depth: nextHopDepth,
+    max_hop_depth: maxHopDepth,
+    agent_chain: [...agentChain, targetAgent],
+    request_chain: requestChain,
+  };
 }

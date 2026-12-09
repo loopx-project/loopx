@@ -731,9 +731,8 @@ def test_fenced_native_task_dispatch_then_ordinary_read_reset_preserves_session_
         if writable
         else {"type": "readOnly", "networkAccess": False}
     )
-    fixture.adapter.start_native_task_turn(
-        "Perform the confirmed Task.", lambda *_: None, policy
-    )
+    native_prompt = "Perform the confirmed Task.\nReturn the result under the supplied Task contract."
+    fixture.adapter.start_native_task_turn(native_prompt, lambda *_: None, policy)
     native = captured[-1]["params"]
     assert native["sandboxPolicy"] == policy
     assert "permissions" not in native
@@ -741,11 +740,7 @@ def test_fenced_native_task_dispatch_then_ordinary_read_reset_preserves_session_
         assert native["runtimeWorkspaceRoots"] == [str(fixture.project.resolve())]
     else:
         assert "runtimeWorkspaceRoots" not in native
-    assert (
-        "You are the execution agent for a confirmed LoopX Task"
-        in native["input"][0]["text"]
-    )
-    assert "Do not edit files, mutate LoopX state" not in native["input"][0]["text"]
+    assert native["input"] == [{"type": "text", "text": native_prompt}]
     assert guarded == ["entered"]
     fixture.adapter.start_turn("Prepare the check for review.", lambda *_: None)
     ordinary = captured[-1]["params"]
