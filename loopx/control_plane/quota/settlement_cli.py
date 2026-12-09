@@ -616,6 +616,12 @@ def quota_rollout_details(
         "quiet_noop_allowed": bool(agent_channel.get("quiet_noop_allowed")),
         "closeout_required": closeout_required,
     }
+    if (
+        replan_obligation_id
+        and scheduler_runtime_profile_for_execution_context(scheduler_execution_context)
+        is SchedulerRuntimeProfile.CODEX_APP_HEARTBEAT
+    ):
+        details["scheduler_runtime_profile"] = SchedulerRuntimeProfile.CODEX_APP_HEARTBEAT.value
     if closeout_required:
         details.update(heartbeat_admission_resume_details(todo_id=todo_id, selected_todo=selected_todo))
         details.update(heartbeat_admission_next_action_details(

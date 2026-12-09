@@ -23,7 +23,7 @@ from collections.abc import Callable, Mapping, Sequence
 from contextlib import nullcontext
 from pathlib import Path
 import threading
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from ..attached_session import (
     managed_session_goal_commit,
@@ -304,6 +304,10 @@ def _supports_live_model_id(adapter: object) -> bool:
     return isinstance(adapter, (ACPStdioAdapter, CodexAppServerAdapter, OarChatAdapter)) or (
         getattr(adapter, "adapter_kind", None) == "antigravity_ls"
     )
+
+
+def _current_model_id(adapter: object) -> str | None:
+    return cast(str | None, getattr(adapter, "current_model_id", None))
 
 
 def _has_unconfirmed_oar_abort_turn(
@@ -852,6 +856,7 @@ class ChatSessionLifecycleMixin:
             raise CodexChatAgentError(
                 "The attached host Session must be served by its existing host bridge.",
                 error_code="attached_session_requires_host_bridge",
+                gate=None,
             )
         # Session open and resume preserve the same admitted, unstarted request.
         active_id = session.get("active_turn_id")
@@ -956,11 +961,13 @@ class ChatSessionLifecycleMixin:
         last_model = session.get("agent_model_id")
         requested_model = last_model
         if session["agent_id"] == "codex":
-            # In a Steward binding the allocation supplies the default. Old
-            # observed settings are only a fallback for unallocated Sessions.
+            # Codex resolves trusted project defaults on resume. Older private
+            # project Sessions recorded an observed model without a model choice.
+            bound_project_defaults = (session.get("project_context") or {}).get("audience") == "bound_owner"
+            steward_defaults = manager_runtime is not None and executor_model is not None
             requested_model = session.get(
                 "requested_agent_model_id",
-                None if manager_runtime is not None and executor_model is not None else last_model,
+                None if bound_project_defaults or steward_defaults else last_model,
             )
         agent_config = executor_model if quota_route else {
             **(session.get("codex_chat_configuration") or {}),
@@ -1205,11 +1212,11 @@ class ChatSessionLifecycleMixin:
                     check_route_configuration()
                 self.loopx_mode.commit_recovery(session_id, native_recovery)
                 if native_account_epoch is not None:
-                    adapter._native_account_epoch = native_account_epoch
+                    setattr(adapter, "_native_account_epoch", native_account_epoch)
                 with self.lock:
                     self.adapters[session_id] = adapter
                 if not quota_route and _supports_live_model_id(adapter):
-                    self.store.update_session(session_id, agent_model_id=adapter.current_model_id, **observed_settings)
+                    self.store.update_session(session_id, agent_model_id=_current_model_id(adapter), **observed_settings)
                 if session.get("agent_id") == "codex" and session.get("codex_home") is None:
                     # A legacy session is bound only after successful upstream resume,
                     # not when a service happens to start in a new environment.
@@ -1245,7 +1252,7 @@ class ChatSessionLifecycleMixin:
                             agent_id=selected_agent, executor_endpoint_id=selected_agent,
                             adapter_kind="codex_app_server" if selected_agent == "codex" else "antigravity_ls",
                             upstream_mode="chat" if selected_agent == "codex" else "default",
-                            agent_model_id=adapter.current_model_id, **observed_settings,
+                            agent_model_id=_current_model_id(adapter), **observed_settings,
                             manager_quota_block=quota_route["blocked_primary"], metadata_review=metadata_fallback,
                             answer_review_admission=answer_fallback, quota_recovery=quota_fallback,
                             preparation_recovery_attempt=preparation_attempt if preparation_retry else None,

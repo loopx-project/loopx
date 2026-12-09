@@ -103,7 +103,7 @@ _EXPORTS = {
     "completion_decision_target": "loopx.control_plane.todos.unblock_resume",
     "require_completion_decision_outcome": "loopx.control_plane.todos.unblock_resume",
     "_attach_todo_write_correctness_dry_run_packet": "loopx.control_plane.todos.write_correctness",
-    "require_user_todo_task_class": "loopx.control_plane.todos.authoring_scope",
+    "require_user_todo_task_class": "loopx.control_plane.todos.contract",
     "canonical_todo_items": "loopx.control_plane.coordination.local_authority",
     "canonical_todo_summary_fields": "loopx.control_plane.coordination.local_authority",
     "read_canonical_todos_if_promoted": "loopx.control_plane.coordination.local_authority",

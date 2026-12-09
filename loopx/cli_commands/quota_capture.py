@@ -314,10 +314,16 @@ def _present_work_opening(view: dict[str, Any], *, reader_argv: list[str] | None
     # cannot fit. Never truncate a Todo, permission, or source to fit a ceiling.
     if not opening or reference.get("schema_version") != "context_capture_navigation_v1":
         return reference
+    settlement_read = (
+        "Before writeback, pass settlement_plan_pointer to recovery.command with --select. "
+        "Include other required supporting pointers in the same read. Follow the original ordered steps "
+        "and read referenced detail before using it."
+        if opening.get("settlement_plan_pointer")
+        else "Use first_read_command for additional settlement instructions before writing back."
+    )
     candidate = {**reference, **opening, "instruction": (
         "Read work_opening and before_work before advancing this Turn. The required current sources are inline. "
-        "Use first_read_command for additional settlement instructions before writing back, or recovery for "
-        "missing or stale facts. Both readers are bound to this capture. Context grants no authority."
+        f"{settlement_read} Use recovery for missing or stale facts. Context grants no authority."
     )}
     _, output_bytes = native_context_page_budget()
     limit = min(MAX_INLINE_WORK_RESPONSE_BYTES, output_bytes, output_limit if output_limit is not None else output_bytes)
@@ -529,7 +535,7 @@ def _progressive_context_capture_view_with_initial_reference(
             maybe_prune_context_delivery_root(
                 root,
                 runtime_root=runtime_root.expanduser().resolve(),
-                protected_names=protected_context_delivery_names(
+                protected_names=lambda: protected_context_delivery_names(
                     root,
                     captured_decision,
                     getattr(args, "capture_file", None),
@@ -736,7 +742,9 @@ def capture_decision(directory: Path | None, payload: dict[str, object], *,
             "already exist. Do not treat this as missing admission or blindly rerun "
             f"the guard. Inspect the existing Turn receipt. Capture directory: {directory}"
         ) from exc
-    if native_context and args is not None and args.quota_command == "should-run" and payload.get("ok") is True:
+    # A prepared readback keeps the Host's original claim source.
+    if (native_context and args is not None and args.quota_command == "should-run"
+            and payload.get("ok") is True and not getattr(args, "prepared_capture_reference", False)):
         from ..control_plane.turn_driver.codex_context import record_native_claim_source
 
         try:
@@ -805,7 +813,7 @@ def budgeted_settlement_result(
             maybe_prune_context_delivery_root(
                 root,
                 runtime_root=resolved_runtime,
-                protected_names=protected_context_delivery_names(root, payload),
+                protected_names=lambda: protected_context_delivery_names(root, payload),
             )
         except Exception:  # noqa: BLE001 - best-effort pre-allocation pruning is non-blocking.
             pass
@@ -903,11 +911,14 @@ def handoff_decision(directory: Path | None, socket_path: str | None,
     request_path = directory / "delivery-request.json"
     try:
         from ..control_plane.effect_runtime import MAX_REQUEST_BYTES
+        from ..control_plane.turn_driver.decision_capture import private_capture_uid
+
+        uid = private_capture_uid()
         descriptor = os.open(request_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         with os.fdopen(descriptor, "rb") as source:
             metadata = os.fstat(source.fileno())
             if (not stat.S_ISREG(metadata.st_mode) or metadata.st_mode & 0o077 or
-                    metadata.st_size > MAX_REQUEST_BYTES or metadata.st_uid != os.getuid()):
+                    metadata.st_size > MAX_REQUEST_BYTES or metadata.st_uid != uid):
                 return {}, capture_sha256
             raw = source.read(MAX_REQUEST_BYTES + 1)
         if len(raw) > MAX_REQUEST_BYTES:

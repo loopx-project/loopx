@@ -699,9 +699,8 @@ def prepare_codex_controller_input(
         _result_schema(request, checked=checked),
         "\n".join((
             *_CODEX_MATERIAL_RESULT_INSTRUCTIONS,
-            "Reuse the current checkpoint when the observed work leaves it valid. "
-            "If writing agent_vision_json, include outcome, prior_assumption, and observed_reality "
-            "in path_delta, with a non-empty retained, changed, or stopped list.",
+            "Reuse the current checkpoint when the observed work leaves it valid.",
+            HOST_RESULT_VISION_DELTA_GUIDANCE,
         )),
     )
 
@@ -1402,12 +1401,40 @@ def _run_codex_via_oar(
 
     raw_text = str(prompt_result.get("text") or "").strip()
     try:
-        result = json.loads(raw_text)
+        result = _parse_codex_turn_result_payload(raw_text)
     except (ValueError, RecursionError) as exc:
         raise BuiltInHostError("codex_cli_final_result_missing", native_session_id=stored_id) from exc
     if not isinstance(result, dict):
         raise BuiltInHostError("codex_cli_final_result_not_object", native_session_id=stored_id)
     return finish_result(normalize_codex_result(request, result, native_session_id=stored_id), native_id)
+
+
+def _parse_codex_turn_result_payload(raw_text: str) -> Any:
+    """Parse strict JSON turn output, recovering a unique trailing schema-tagged object when preceded by preamble or fences."""
+    try:
+        return json.loads(raw_text)
+    except json.JSONDecodeError as initial_err:
+        if LOOPX_TURN_RESULT_SCHEMA_VERSION not in raw_text:
+            raise
+        candidate = raw_text.rstrip()
+        if candidate.endswith("```"):
+            candidate = candidate[:-3].rstrip()
+        if not candidate.endswith("}"):
+            raise initial_err
+        search_end = candidate.rfind(LOOPX_TURN_RESULT_SCHEMA_VERSION)
+        while search_end > 0:
+            brace_pos = candidate.rfind("{", 0, search_end)
+            if brace_pos < 0:
+                break
+            try:
+                parsed = json.loads(candidate[brace_pos:])
+            except json.JSONDecodeError:
+                search_end = brace_pos
+                continue
+            if isinstance(parsed, dict) and parsed.get("schema_version") == LOOPX_TURN_RESULT_SCHEMA_VERSION:
+                return parsed
+            search_end = brace_pos
+        raise initial_err
 
 
 def _codex_exec_usage(event_usage: Any, model: str | None) -> dict[str, Any] | None:

@@ -702,14 +702,13 @@ def codex_execution_preparation_readback_context(
                     "a fresh eligible workspace guard. Receipt: "
                     + json.dumps(facts, ensure_ascii=False, separators=(",", ":"))
                 )
-        # A lost readiness result must not replace the live session's claim
-        # source if the fresh guard finds a retired lease or a different gate.
-        # The existing capture writer creates this private staging directory.
+        # Stage the capture under the original session journal. Required reads
+        # use that journal to verify the live Turn and its lease.
         staged = session_directory / f"readiness-{uuid4().hex}"
-        guard_context = _native_context_argv(scenario, staged, progressive_enabled=progressive_enabled)
+        native_context_args = _native_context_argv(scenario, session_directory, progressive_enabled=progressive_enabled)
         goal_ref = request.get("goal_ref")
         facts["readiness_command"] = shlex.join([
-            *base, *_native_readiness_guard(goal, agent, todo, turn, context_argv=guard_context,
+            *base, *_native_readiness_guard(goal, agent, todo, turn, context_argv=native_context_args,
                 goal_ref=goal_ref if isinstance(goal_ref, Mapping) else None,
                 runtime_available_capabilities=request.get("runtime_available_capabilities")),
             "--decision-output-dir", str(staged), "--prepared-capture-reference",
@@ -718,7 +717,7 @@ def codex_execution_preparation_readback_context(
             *base, "quota", "context-project", "--goal-id", goal, "--agent-id", agent,
             "--turn-instance-id", turn, "--capture-file", str(staged / "decision.json"),
             "--capture-sha256", "<capture_sha256>", "--prepared-claim-operation-id", operation_id,
-            *_native_context_argv(scenario, session_directory, progressive_enabled=progressive_enabled),
+            *native_context_args,
         ])
         workdir = "readiness_workdir" if "readiness_workdir" in facts else "the original workspace"
         guidance = (

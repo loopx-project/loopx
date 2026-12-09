@@ -303,18 +303,27 @@ def test_plan_uses_one_complete_source_check_without_weakening_refusal(monkeypat
     planning_source = build_turn_envelope(source) if case == "historical" else contract
     original = copy.deepcopy(planning_source)
     calls = []
-    invoke = transport.effect_runtime_projection_result
+    invoke_projection = transport.effect_runtime_projection_result
+    invoke_planning = transport.effect_runtime_result
 
-    def observed(method, params, **kwargs):
+    def observe_projection(method, params, **kwargs):
         if method == "quota.turn_envelope.evaluate":
             calls.append(params["operation"])
             if params["operation"] == "session_plan":
                 # Session reuse consumes validated lineage, never the full Goal body.
                 assert {"payload", "context", "envelope", "complete_host_request",
                         "source_transport"}.isdisjoint(params)
-        return invoke(method, params, **kwargs)
+        return invoke_projection(method, params, **kwargs)
 
-    monkeypatch.setattr(transport, "effect_runtime_projection_result", observed)
+    def observe_planning(method, params, **kwargs):
+        if method == "quota.turn_envelope.evaluate":
+            assert params["operation"] == "planning_facts"
+            assert kwargs.get("large_local_snapshot") is True
+            calls.append(params["operation"])
+        return invoke_planning(method, params, **kwargs)
+
+    monkeypatch.setattr(transport, "effect_runtime_projection_result", observe_projection)
+    monkeypatch.setattr(transport, "effect_runtime_result", observe_planning)
 
     def plan():
         return build_loopx_turn_plan(planning_source, host="dsh", execution_mode="isolated-headless",

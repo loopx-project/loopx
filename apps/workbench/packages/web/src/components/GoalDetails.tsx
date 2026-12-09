@@ -5,7 +5,7 @@ import { fetchGoalDetail, type LoopxGoalDetail } from '../loopx/goal-detail';
 import { goalConversation, type GoalSection } from '../loopx/goal-navigation';
 import { isPlaceholderGoalText } from '../loopx/goal-summary';
 import { statusWord } from '../loopx/launch';
-import { hasRegisteredExternalThreads, probeOriginalConversations, type OriginalConversationsProbe } from '../loopx/original-conversations';
+import { fetchManagedExecutors, hasRegisteredExternalThreads, probeOriginalConversations, type OriginalConversationsProbe } from '../loopx/original-conversations';
 import { formatDateTime, t } from '../i18n';
 import { GoalTasks } from './GoalTasks';
 import { GoalControllerProfile } from './GoalControllerProfile';
@@ -197,6 +197,21 @@ export function GoalDetails({ token, goalId, machineAvailable = true, goal, thre
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [directReader, goalId, token, registeredAgentsKey, refreshKey, localRefresh, probeRefresh]);
 
+  // An empty External runs still carries a real action when Core can start a managed turn for this Goal.
+  const [managedLaunchAvailable, setManagedLaunchAvailable] = useState(false);
+  const goalStopped = goal?.activationState === 'stopped';
+  useEffect(() => {
+    if (!directReader || externalSessionsProbe !== 'empty' || !registeredAgentsKey || goalStopped) {
+      setManagedLaunchAvailable(false);
+      return;
+    }
+    const controller = new AbortController();
+    void fetchManagedExecutors(token, controller.signal)
+      .then(list => { if (!controller.signal.aborted) setManagedLaunchAvailable(list.some(item => item.available)); })
+      .catch(() => { if (!controller.signal.aborted) setManagedLaunchAvailable(false); });
+    return () => controller.abort();
+  }, [directReader, externalSessionsProbe, registeredAgentsKey, goalStopped, token]);
+
   const handleMutated = () => {
     setLocalRefresh(v => v + 1);
     onChanged?.();
@@ -243,7 +258,7 @@ export function GoalDetails({ token, goalId, machineAvailable = true, goal, thre
       goal ? <GoalAcceptance token={token} goal={goal} readOnly={!bound} /> : <p className="goal-empty" role="status">{t('loopx.goal.stateUnavailable')}</p>
     ) },
     { id: 'research', label: t('loopx.tabResearch'), open: section === 'research', body: (
-      <GoalResearch token={token} goalId={goalId} />
+      <GoalResearch machineAvailable={machineAvailable} token={token} goalId={goalId} />
     ) },
     { id: 'reports', label: t('loopx.tabReports'), open: reportsFocused, body: (
       <GoalReports
@@ -273,6 +288,7 @@ export function GoalDetails({ token, goalId, machineAvailable = true, goal, thre
     externalSessionsProbe === 'available'
     || externalSessionsProbe === 'error'
     || hasRegisteredExternalThreads(goal?.registeredAgents, goal?.hostTurns)
+    || managedLaunchAvailable
     || section === 'conversations'
     || activeSection === 'conversations'
     || conversationsMounted;

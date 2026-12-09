@@ -32,6 +32,7 @@ export interface GoalDetailPanelProps {
   onBack?: () => void;
   onBrowseFiles: (threadId: string) => void;
   onOpenConversation?: () => void;
+  onOpenManagedSession?: () => void;
   onChanged: () => void;
 }
 
@@ -58,6 +59,7 @@ export function GoalDetailPanel({
   onBack,
   onBrowseFiles,
   onOpenConversation,
+  onOpenManagedSession,
   onChanged,
 }: GoalDetailPanelProps) {
   const [localRevision, setLocalRevision] = useState(0);
@@ -144,6 +146,16 @@ export function GoalDetailPanel({
             )}
           </div>
           <div className="goal-sidebar-controls">
+            {onOpenManagedSession && goal?.registeredAgents?.length ? (
+              <button
+                type="button"
+                className="ghost goal-sidebar-managed"
+                data-testid="goal-sidebar-open-managed"
+                onClick={onOpenManagedSession}
+              >
+                {t('loopx.original.openManaged')}
+              </button>
+            ) : null}
             {goal && (goal.activationState === 'active' || goal.activationState === 'stopped') && (
               <GoalLifecycle token={token} goal={goal} onChanged={handleChanged} placement="below" />
             )}

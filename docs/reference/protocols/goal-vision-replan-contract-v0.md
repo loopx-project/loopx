@@ -268,6 +268,23 @@ canonical Todo 的可执行性与归属校验，不来自描述或旧创建响�
 原 Goal/Agent/Todo/Turn 身份及既有幂等行为。其他 Vision 验收缺口仍可见；未选定
 该义务的另一 Turn 不能复用这次成功来跳过 Todo 的完成验证。
 
+For a receipt-bound App replan against an uncovered outcome, the captured
+writeback stage can return `successor_outcome_update`. Its candidate IDs come
+from the current Agent's uncovered outcomes. After creating the successor,
+choose the reviewed outcome it serves and fill the native
+`--goal-outcome-update-json` attachment with the actual Todo ID and the live
+acceptance provider revision. The acceptance owner applies that operation
+before ordinary writeback. If settlement needs recovery, retain the attachment
+and its operation ID. The work link leaves the outcome's requirements and
+independent verification open. Omit it when the successor has no known outcome.
+
+已绑定原回执的 App 重规划如涉及未覆盖成果，捕获写回阶段可以返回
+`successor_outcome_update`。候选 ID 来自当前 Agent 的未覆盖成果。创建后继后，
+根据已审阅的目标选定归属，并以实际 Todo ID 和当前验收 provider revision
+填充既有的 `--goal-outcome-update-json`。验收 owner 在普通写回前应用该操作。
+结算恢复复用同一 attachment 和 operation ID。关联工作后，成果的累计要求与独立
+验证仍保持开放。后继无明确成果归属时省略该附件。
+
 For a pure autonomous-replan Turn, a same-Turn `quota should-run` immediately
 after the canonical successor transition returns an original-identity,
 settlement-only packet, not a new planning duty or successor selection. The

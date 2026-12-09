@@ -8,8 +8,56 @@ import subprocess
 from pathlib import Path
 
 from loopx.control_plane.goals.task_planning import (
+    TASK_PLAN_RESULT_SCHEMA,
     validate_task_plan_readback as validate_plan_readback,
 )
+
+_TASK_PLAN_RESULT_KEYS = frozenset(TASK_PLAN_RESULT_SCHEMA["required"])
+
+
+def parse_planning_result_payload(raw_text: str) -> dict:
+    """Decode `codex exec --output-last-message` planning JSON fail-closed.
+
+    OpenAI enforces `--output-schema` server-side so `raw_text` is bare JSON on
+    the fast path. Non-OpenAI `/responses`-compatible gateways can prepend a
+    short summary line or wrap the schema-valid JSON object in a ```json fence
+    after tool calls; recover that object only when a unique JSON dict matching
+    the exact `TASK_PLAN_RESULT_SCHEMA` keyset spans to the end of `raw_text`
+    (after optional closing ```).
+    """
+    try:
+        parsed = json.loads(raw_text)
+    except json.JSONDecodeError as initial_err:
+        if '"input_digest"' not in raw_text or '"todo_ids"' not in raw_text:
+            raise
+        candidate = raw_text.rstrip()
+        if candidate.endswith("```"):
+            candidate = candidate[:-3].rstrip()
+        if not candidate.endswith("}"):
+            raise
+        search_end = min(
+            candidate.rfind('"input_digest"'),
+            candidate.rfind('"todo_ids"'),
+        )
+        while search_end >= 0:
+            brace_pos = candidate.rfind("{", 0, search_end + 1)
+            if brace_pos < 0:
+                break
+            try:
+                recovered = json.loads(candidate[brace_pos:])
+            except json.JSONDecodeError:
+                search_end = brace_pos - 1
+                continue
+            if (
+                isinstance(recovered, dict)
+                and frozenset(recovered) == _TASK_PLAN_RESULT_KEYS
+            ):
+                return recovered
+            search_end = brace_pos - 1
+        raise initial_err
+    if not isinstance(parsed, dict):
+        raise ValueError("expected a JSON object")
+    return parsed
 
 
 def render_planning_prompt(packet: dict, env: dict[str, str]) -> str:
@@ -76,6 +124,7 @@ def task_plan_packet(env: dict[str, str], cli: list[str]) -> dict:
 
 
 __all__ = [
+    "parse_planning_result_payload",
     "render_planning_prompt",
     "task_plan_packet",
     "validate_plan_readback",

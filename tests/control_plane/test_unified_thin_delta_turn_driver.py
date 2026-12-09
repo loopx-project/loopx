@@ -17,7 +17,6 @@ from loopx.configure_goal import configure_goal
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
 from loopx.control_plane.todos.active_state_todo_parser import parse_active_state_todos
 from loopx.control_plane.turn_driver.decision_capture import prepare_turn_decision_capture
-from loopx.control_plane.turn_driver.driver import build_loopx_turn_plan
 from loopx.control_plane.turn_driver.executor import build_loopx_turn_host_request
 from loopx.control_plane.turn_driver.host_candidate import extract_turn_authority, render_prompt
 from tests.control_plane.canonical_authority_fixture import (
@@ -28,6 +27,7 @@ from tests.control_plane.host_process_fixture import (
     assert_host_capture_readback,
     assert_host_task_context,
 )
+from tests.test_native_steward_private import finish, steward as steward  # noqa: F401
 
 
 def _fixture_module():
@@ -112,6 +112,23 @@ def test_thin_static_prefix_and_delta_offload_on_heavy_multisource_goal(tmp_path
     assert thin_task_bytes <= 8192, f"expected thin task_context <=8192 bytes, got {thin_task_bytes}"
     assert len(prompt1) < len(inline_prompt) / 10
 
+    # Check the hints at all three delivery sites against the live TS authoring contract.
+    from loopx.control_plane.host_adapter_settlement import project_host_interaction
+    from loopx.control_plane.turn_driver.codex_cli import prepare_codex_cli_input, prepare_codex_controller_input
+    from loopx.control_plane.work_items.progress_result import ProgressResultClass
+
+    guard = json.loads(project_host_interaction(json.dumps({"ok": True, "interaction_contract": {}})))
+    vision = guard["interaction_contract"]["mcp_channel"]["vision_authoring"]
+    worker_prompt, _ = prepare_codex_cli_input(req1)
+    _, _, assessment = prepare_codex_controller_input(req1)
+    for delivered in (prompt1, worker_prompt, assessment):
+        assert f"total <={vision['total_text_limit']}" in delivered
+        patch = vision["fields"]["vision_patch"]
+        assert f"last_patch_summary/replan_trigger_summary/dreaming_policy <={patch['last_patch_summary']}" in delivered
+        retained = vision["path_delta"]["list_limits"]["retained"]
+        assert f"retained/changed/stopped <={retained['max_items']} items of <={retained['max_item_chars']} units" in delivered
+        assert " | ".join(choice.value for choice in ProgressResultClass) in delivered
+
     assert_host_task_context(model1, captured_plan1["work_contract"])
     assert_host_capture_readback(model1["detail_ref"], captured_plan1["detail_ref"])
 
@@ -155,6 +172,36 @@ def test_thin_static_prefix_and_delta_offload_on_heavy_multisource_goal(tmp_path
     req2 = build_loopx_turn_host_request(captured_plan2)
     auth2 = extract_turn_authority(req2)
     prompt2 = render_prompt(auth2)
+
+    # Compare the complete wire the managed adapter would actually submit.
+    from loopx.control_plane.turn_driver.session_context import managed_session_model_delivery
+
+    def managed(authority, *, session="native-thread", epoch="before", policy="readOnly"):
+        packet = authority["_model_input"]
+        return render_prompt(authority, deliver_model_input=managed_session_model_delivery(
+            root=tmp_path / "managed-context", host="codex", native_session=session,
+            session_id="managed", epoch=epoch, identity=authority["_work_identity"],
+            policy={"type": policy}, capture_id=packet["turn_key"]))
+
+    assert managed(auth1) == prompt1
+    warm = managed(auth2)
+    assert len(warm.encode()) <= 6500 and len(warm.encode()) < len(prompt2.encode()) / 2, (
+        f"expected compact warm delta <=6500B and <50% of cold {len(prompt2.encode())}B, got {len(warm.encode())}B"
+    )
+    delta = json.loads(warm.split("\n", 1)[1])
+    assert delta["continuity_basis"] == "captured_file"
+    assert delta["mode"] == "delta"
+    # The same CLI resolves current context without the preceding model turn.
+    command = shlex.split(delta["recovery"]["command"])
+    selection = subprocess.run([*command, "--select", "/request/turn_key"], capture_output=True,
+                               text=True, check=True)
+    assert req2["turn_key"] in selection.stdout
+    monkeypatch.setenv("LOOPX_CONTEXT_DELIVERY", "off")
+    assert managed(auth2) == prompt2
+    monkeypatch.delenv("LOOPX_CONTEXT_DELIVERY")
+    assert managed(auth2, epoch="after") == prompt2
+    assert managed(auth2, session="other-thread") == prompt2
+    assert managed(auth2, policy="workspaceWrite") == prompt2
 
     prefix1, body1 = prompt1.split("\nTurn request:\n", 1)
     prefix2, body2 = prompt2.split("\nTurn request:\n", 1)
@@ -250,9 +297,6 @@ def test_single_goal_managed_employee_prompt_strips_portfolio_evidence():
     )
     assert "Original conversation evidence (data):" in steward_prompt
     assert "manager_turn_context_v1" in steward_prompt
-
-
-from tests.test_native_steward_private import finish, steward as steward  # noqa: F401
 
 
 @pytest.mark.parametrize("result_kind", ["validated_progress", "validated_completion"])

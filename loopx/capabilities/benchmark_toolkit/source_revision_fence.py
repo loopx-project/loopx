@@ -9,9 +9,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from loopx.control_plane.content_digest import BARE_SHA256_PATTERN
+
 BENCHMARK_SOURCE_REVISION_FENCE_SCHEMA_VERSION = "benchmark_source_revision_fence_v0"
 _FULL_GIT_OBJECT_ID = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
-_SHA256_HEX = re.compile(r"[0-9a-f]{64}\Z")
 
 
 class BenchmarkSourceRevisionFenceError(ValueError):
@@ -180,7 +181,7 @@ def _inspect_companion_manifest(
             "expected_companion_manifest_sha256_invalid"
         )
     normalized_sha256 = expected_sha256.strip().lower()
-    if not _SHA256_HEX.fullmatch(normalized_sha256):
+    if not BARE_SHA256_PATTERN.fullmatch(normalized_sha256):
         raise BenchmarkSourceRevisionFenceError(
             "expected_companion_manifest_sha256_invalid"
         )

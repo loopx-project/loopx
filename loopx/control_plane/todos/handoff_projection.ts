@@ -7,16 +7,23 @@ import {compactPythonWhitespace, stripPythonWhitespace} from "../coordination/to
 // This is the historical display credential exclusion, not a state classifier.
 // Python's Unicode word boundaries and IGNORECASE include dotted/dotless I.
 const CREDENTIAL = /(?<![\p{L}\p{N}_])(?:bearer +[^ ]+|authorization *:|(?:ak|sk|api[_-]?key|access[_-]?key(?:[_-]?id)?|secret(?:[_-]?key)?|token|password)(?![\p{L}\p{N}_]) *[:=] *[^ ]+)/iu;
+const CREDENTIAL_PREFILTER = /bearer |authorization|ak|sk|api|access|secret|token|password|[\u017f\u212a]/i;
 
 function compact(value: unknown, limit: number): string | null {
   if (typeof value !== "string") throw new EffectRuntimeRequestError("handoff text fact must be a string");
   const text = compactPythonWhitespace(value);
   if (!text) return null;
   const probe = text.includes("\u0130") || text.includes("\u0131") ? text.replace(/[\u0130\u0131]/gu, "i") : text;
-  if ((probe.includes(":") || probe.includes("=") || /bearer /i.test(probe)) && CREDENTIAL.test(probe)) return null;
+  if ((probe.includes(":") || probe.includes("=") || /bearer /i.test(probe)) && CREDENTIAL_PREFILTER.test(probe) && CREDENTIAL.test(probe)) return null;
   if (text.length <= limit) return text;
-  const points = Array.from(text);
-  return points.length <= limit ? text : stripPythonWhitespace(points.slice(0, limit - 1).join("")) + "...";
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdfff) {
+      const points = Array.from(text);
+      return points.length <= limit ? text : stripPythonWhitespace(points.slice(0, limit - 1).join("")) + "...";
+    }
+  }
+  return stripPythonWhitespace(text.slice(0, limit - 1)) + "...";
 }
 
 function nested(source: JsonObject): JsonObject {

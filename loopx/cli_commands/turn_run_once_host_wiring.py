@@ -19,6 +19,7 @@ from ..control_plane.goals.first_party_host_admission import (
 )
 from ..control_plane.quota.settlement import SettlementIdentity
 from ..control_plane.turn_driver import inspect_loopx_turn_journal
+from ..control_plane.turn_driver.decision_capture import LocalChatHostRunner
 from ..control_plane.turn_driver.quiet_turn_store import build_cli_quiet_turn_option
 from ..hosts.capabilities import builtin_native_session_file
 from ..usage_ping import capture_failure
@@ -96,7 +97,7 @@ def resolve_turn_host_execution_binding(
             return native_host_runner(request, lambda: native_admission.launch_lifetime(
                 operation="native_conversation_turn_launch"))
 
-        host_runner = run_native_host
+        host_runner = LocalChatHostRunner(run_native_host)
         session_binding_resolver = native_session_binding_resolver
     elif args.host == "codex-cli":
         if role_preview is not None:

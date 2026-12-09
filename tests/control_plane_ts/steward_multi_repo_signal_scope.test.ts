@@ -418,3 +418,207 @@ test("observeStewardSignalMonitor enforces required_approver_declarations=['gpt'
   assert.equal(nonGptChurn.result_hash, baseline.result_hash);
   assert.equal(nonGptChurn.material_change, false);
 });
+
+test("observeStewardSignalMonitor fails closed on COMMENTED REQUEST_CHANGES without weakening APPROVE", () => {
+  const repos = ["example/repo-a", "example/repo-b"];
+  const rcScope = {
+    schema_version: "steward_signal_monitor_scope_v0",
+    include_portfolio: false,
+    include_inbox: false,
+    repositories: repos,
+    pr_filter: {
+      exclude_drafts: true,
+      exclude_conflicting: false,
+      effective_verdicts: ["REQUEST_CHANGES"],
+    },
+  };
+  const approveScope = {
+    schema_version: "steward_signal_monitor_scope_v0",
+    include_portfolio: false,
+    include_inbox: false,
+    repositories: repos,
+    pr_filter: {
+      exclude_drafts: true,
+      exclude_conflicting: false,
+      effective_verdicts: ["APPROVE"],
+    },
+  };
+
+  // (a) Non-author COMMENTED review with explicit REQUEST_CHANGES and valid_verdict_review=false
+  // MUST fail closed as REQUEST_CHANGES even if summary payload optimistically said NONE/APPROVE.
+  const nonAuthorCommentedRc = {
+    repository: "example/repo-a",
+    number: 701,
+    title: "Non-author commented RC without full bilingual headings",
+    headRefOid: "rc-non-author-701",
+    isDraft: false,
+    mergeable: "MERGEABLE",
+    author: { login: "pr-author" },
+    review_summary: {
+      effective_verdict: "APPROVE",
+      has_review_conflict: false,
+      exact_head_reviews: [
+        {
+          id: "rev-701-approve",
+          state: "APPROVED",
+          verdict: "APPROVE",
+          formal_github_verdict: "APPROVE",
+          valid_verdict_review: true,
+          reviewer_declaration: "model_agent · gpt-6.2-sol · OpenAI",
+          author_login: "approver-one",
+          author_association: "COLLABORATOR",
+          author_is_pr_author: false,
+        },
+        {
+          id: "rev-701-rc",
+          state: "COMMENTED",
+          verdict: "REQUEST_CHANGES",
+          formal_github_verdict: null,
+          valid_verdict_review: false,
+          reviewer_declaration: null,
+          author_login: "peer-reviewer",
+          author_association: "CONTRIBUTOR",
+          author_is_pr_author: false,
+        },
+      ],
+    },
+  };
+
+  // (b) Author-account peer with non-empty reviewer_declaration + COMMENTED REQUEST_CHANGES
+  // and valid_verdict_review=false MUST also fail closed as REQUEST_CHANGES.
+  const declaredPeerCommentedRc = {
+    repository: "example/repo-b",
+    number: 702,
+    title: "Declared shared-account peer commented RC",
+    headRefOid: "rc-declared-peer-702",
+    isDraft: false,
+    mergeable: "MERGEABLE",
+    author: { login: "shared-agent" },
+    review_summary: {
+      effective_verdict: "NONE",
+      has_review_conflict: false,
+      exact_head_reviews: [
+        {
+          id: "rev-702-rc",
+          state: "COMMENTED",
+          verdict: "REQUEST_CHANGES",
+          formal_github_verdict: null,
+          valid_verdict_review: false,
+          reviewer_declaration: "model_agent · gemini-4-pro · Antigravity",
+          author_login: "shared-agent",
+          author_is_pr_author: true,
+        },
+      ],
+    },
+  };
+
+  // (c) Non-author COMMENTED APPROVE with valid_verdict_review=false MUST remain rejected
+  // (fail-closed hardening for REQUEST_CHANGES never weakens approval gates).
+  const nonAuthorCommentedApproveInvalid = {
+    repository: "example/repo-a",
+    number: 703,
+    title: "Non-author commented APPROVE missing required headings",
+    headRefOid: "approve-invalid-703",
+    isDraft: false,
+    mergeable: "MERGEABLE",
+    author: { login: "pr-author" },
+    review_summary: {
+      effective_verdict: "NONE",
+      has_review_conflict: false,
+      exact_head_reviews: [
+        {
+          id: "rev-703-approve",
+          state: "COMMENTED",
+          verdict: "APPROVE",
+          formal_github_verdict: null,
+          valid_verdict_review: false,
+          reviewer_declaration: "model_agent · gpt-6.2-sol · OpenAI",
+          author_login: "peer-reviewer",
+          author_association: "COLLABORATOR",
+          author_is_pr_author: false,
+        },
+      ],
+    },
+  };
+
+  // (d) PR author's own undeclared COMMENTED review with valid_verdict_review=false
+  // MUST NOT falsely trigger REQUEST_CHANGES.
+  const undeclaredAuthorCommented = {
+    repository: "example/repo-b",
+    number: 704,
+    title: "Undeclared PR author comment quoting verdict text",
+    headRefOid: "author-undeclared-704",
+    isDraft: false,
+    mergeable: "MERGEABLE",
+    author: { login: "pr-author" },
+    review_summary: {
+      effective_verdict: "APPROVE",
+      has_review_conflict: false,
+      exact_head_reviews: [
+        {
+          id: "rev-704-approve",
+          state: "APPROVED",
+          verdict: "APPROVE",
+          formal_github_verdict: "APPROVE",
+          valid_verdict_review: true,
+          reviewer_declaration: "model_agent · gpt-6.2-sol · OpenAI",
+          author_login: "approver-one",
+          author_association: "COLLABORATOR",
+          author_is_pr_author: false,
+        },
+        {
+          id: "rev-704-author-note",
+          state: "COMMENTED",
+          verdict: "REQUEST_CHANGES",
+          formal_github_verdict: null,
+          valid_verdict_review: false,
+          reviewer_declaration: null,
+          author_login: "pr-author",
+          author_is_pr_author: true,
+        },
+      ],
+    },
+  };
+
+  const snapshot = {
+    status: "ok",
+    truncated: false,
+    repositories: repos,
+    items: [
+      nonAuthorCommentedRc,
+      declaredPeerCommentedRc,
+      nonAuthorCommentedApproveInvalid,
+      undeclaredAuthorCommented,
+    ],
+  };
+
+  const rcObs = observeStewardSignalMonitor({
+    signal_scope: rcScope,
+    previous_hash: null,
+    repository_snapshot: snapshot,
+  });
+  assert.equal(rcObs.observation_incomplete, false);
+  assert.deepEqual(
+    (rcObs.scoped_repository_items as Array<{ repository: string; number: number }>).map(
+      (item) => `${item.repository}#${item.number}`,
+    ),
+    ["example/repo-a#701", "example/repo-b#702"],
+  );
+
+  const approveObs = observeStewardSignalMonitor({
+    signal_scope: approveScope,
+    previous_hash: null,
+    repository_snapshot: snapshot,
+  });
+  assert.equal(approveObs.observation_incomplete, false);
+  assert.deepEqual(
+    (approveObs.scoped_repository_items as Array<{ repository: string; number: number }>).map(
+      (item) => `${item.repository}#${item.number}`,
+    ),
+    ["example/repo-b#704"],
+  );
+  assert.deepEqual(approveObs.approval_source_buckets, {
+    declared_gpt_openai: ["example/repo-b#704"],
+    independent_review: ["example/repo-b#704"],
+  });
+});

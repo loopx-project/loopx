@@ -143,7 +143,7 @@ export function inlineNormalWorkOpening(context: JsonObject, envelopeConstraints
     settlement_identity: identity,
     settlement_command: writeback.semantic_closeout_command_template};
   if (Buffer.byteLength(JSON.stringify(workOpening)) > MAX_INLINE_WORK_FACTS_BYTES) return undefined;
-  const opening = {work_opening: workOpening, before_work: {
+  const opening = {settlement_plan_pointer: pointer(SETTLEMENT_PLAN_PATH), work_opening: workOpening, before_work: {
     ...envelopeConstraints,
     ...(scheduleRead ? {primary_action: agent.primary_action, app_automation: scheduleRead} : {}),
     work_context: work, required_reads: agent.required_reads, user_channel: user,
@@ -1187,12 +1187,19 @@ export function prepareProgressiveContextDelivery(request: JsonObject, legacyFie
     sourceValues, undefined, true);
 }
 
+/** The caller publishes this view itself, or transports its exact path edits.
+ * Both routes use the same progressive selection and byte-cost decision. */
+export function statelessProgressiveView(request: JsonObject, plan: JsonObject,
+    values: ProjectionSourceValues = new WeakMap()): ReturnType<typeof requiredNativeContext> {
+  return requiredNativeContext(request, values, retainReadyAuthoring(plan));
+}
+
 /** Stateless presentation uses the same plan without inventing a native session,
  * retained baseline or admission identity. Hosts may add delta independently. */
 export function prepareProgressiveContext(request: JsonObject, plan?: JsonObject,
     navigate?: (context: JsonObject) => JsonObject | undefined): JsonObject {
   const values: ProjectionSourceValues = new WeakMap();
-  const required = requiredNativeContext(request, values, retainReadyAuthoring(plan ?? contextProjectionPlan(request)));
+  const required = statelessProgressiveView(request, plan ?? contextProjectionPlan(request), values);
   const {operation: _operation, source_edits: _edits, source_number_tokens: _numbers, ...source} = request;
   const navigation = navigate?.(required.context);
   return {

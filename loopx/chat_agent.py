@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import queue
+import secrets
 import shutil
 import stat
 import subprocess
@@ -523,6 +524,7 @@ class CodexChatAgentSession:
     _oar_backend: Any = field(default=None, repr=False)
     _backend_route: Any = field(default=None, repr=False)
     workspace_instructions_loaded: bool = False
+    context_generation: str = field(default_factory=lambda: secrets.token_hex(12), init=False, repr=False)
     _primed_turn_prompt_mode: tuple[bool, str, bool] | None = field(default=None, repr=False)
     _native_home: Path | None = field(default=None, repr=False)
     _first_rollout: Path | None = field(default=None, repr=False)
@@ -1370,6 +1372,7 @@ class CodexChatAgentSession:
                 self._response_waiters.pop(request_id, None)
 
     def compact_history(self, *, check: Callable[[], None] | None = None) -> int | None:
+        self.context_generation = secrets.token_hex(12)
         self._primed_turn_prompt_mode = None
         if (backend := self.oar_backend) is not None:
             return backend.compact(check=check)
@@ -1797,6 +1800,12 @@ class CodexChatAgentSession:
             params = message.get("params")
             if usage is not None and method == "thread/tokenUsage/updated":
                 usage.update(params, same_turn=event_thread_id == self.thread_id and event_turn_id == turn_id)
+            item = params.get("item") if isinstance(params, dict) else None
+            if (method in {"item/started", "item/completed"} and isinstance(item, dict)
+                    and item.get("type") == "contextCompaction" and not saw_context_compaction):
+                self.context_generation = secrets.token_hex(12)
+                self._primed_turn_prompt_mode = None
+                saw_context_compaction = True
             if method == "item/completed" and isinstance(params, dict) and on_native_item:
                 native_item = params.get("item")
                 if isinstance(native_item, dict) and native_item.get("type") == "collabAgentToolCall":
@@ -1807,7 +1816,6 @@ class CodexChatAgentSession:
                     "item/completed": "Agent 返回了处理状态",
                     "turn/completed": "Agent 回合已结束",
                 }.get(method)
-                item = params.get("item") if isinstance(params, dict) else None
                 step = None
                 if method == "item/completed":
                     step = steps.completed(item)
@@ -1847,8 +1855,6 @@ class CodexChatAgentSession:
                         "webSearch": "Agent 正在检索",
                         "fileChange": "Agent 正在修改文件",
                     }.get(item_type, "Agent 正在处理")
-                    if item_type == "contextCompaction":
-                        saw_context_compaction = True
                 if phase:
                     on_event("agent.phase", {"label": phase, "method": method, **({"step": step} if step else {})})
             if method == "item/agentMessage/delta" and isinstance(params, dict):
@@ -1925,9 +1931,7 @@ class CodexChatAgentSession:
             if visible_delta_count == 0:
                 on_event("answer.delta", {"text": str(response.get("message") or "")})
             on_event("answer.final", {"response": response})
-        if saw_context_compaction:
-            self._primed_turn_prompt_mode = None
-        elif output_schema is None and not _native_task and not self.read_only_review:
+        if not saw_context_compaction and output_schema is None and not _native_task and not self.read_only_review:
             self._primed_turn_prompt_mode = prompt_mode
         self.current_turn_id = ""
         return response

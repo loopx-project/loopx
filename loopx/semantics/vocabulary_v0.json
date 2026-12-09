@@ -171,7 +171,7 @@
   },
   "coverage_floor": {
     "vocabularies": 34,
-    "owner_symbols": 59,
+    "owner_symbols": 57,
     "literal_scan_fields": 1,
     "projections": 1,
     "relations": 9,
@@ -691,7 +691,7 @@
       "tier": "cross_runtime",
       "status": "canonical",
       "owners": {
-        "python": "loopx/control_plane/scheduler/state_transition_rules.py::SchedulerCadenceTransition",
+        "python": null,
         "typescript": "loopx/control_plane/scheduler/state_transition_rules.ts::SCHEDULER_CADENCE_TRANSITIONS"
       },
       "values": [
@@ -716,7 +716,7 @@
       "tier": "cross_runtime",
       "status": "canonical",
       "owners": {
-        "python": "loopx/control_plane/scheduler/state_transition_rules.py::SchedulerHostTransition",
+        "python": null,
         "typescript": "loopx/control_plane/scheduler/state_transition_rules.ts::SCHEDULER_HOST_TRANSITIONS"
       },
       "values": [
@@ -737,7 +737,7 @@
       "tier": "cross_runtime",
       "status": "canonical",
       "owners": {
-        "python": "loopx/control_plane/todos/completion_state.py::TodoCompletionContinuation",
+        "python": "loopx/control_plane/todos/contract.py::TodoCompletionContinuation",
         "typescript": "loopx/control_plane/todos/completion_state.ts::TODO_COMPLETION_CONTINUATIONS"
       },
       "values": [
@@ -756,7 +756,7 @@
       "tier": "cross_runtime",
       "status": "canonical",
       "owners": {
-        "python": "loopx/control_plane/todos/completion_state.py::TodoCompletionRecovery",
+        "python": "loopx/control_plane/todos/contract.py::TodoCompletionRecovery",
         "typescript": "loopx/control_plane/todos/completion_state.ts::TODO_COMPLETION_RECOVERIES"
       },
       "values": [
@@ -1296,7 +1296,7 @@
   "dual_runtime_twins": {
     "meaning": "Same-basename .py/.ts module pairs under the control plane. The TypeScript migration RFC is replacement-first, so this count may only fall.",
     "root": "loopx/control_plane",
-    "module_budget": 43
+    "module_budget": 39
   },
   "inventory_ratchets": {
     "meaning": "Counts read from the generated inventory. A same-runtime fork is one constant name with one value defined in two or more modules of the same runtime; a conflicting value is one name with different values. Both the number of affected names and the number of definitions are budgets, so a third spelling of an already-conflicting name is still a regression.",

@@ -35,8 +35,6 @@ from ..quota.turn_envelope import (
     projected_host_model_input, turn_host_source_check_wire, turn_plan_host_source,
     assert_turn_host_request_version as assert_turn_host_request_version,
 )
-from ..work_items.delivery_batch_scale import DELIVERY_BATCH_SCALE_CHOICES
-from ..work_items.delivery_outcome import DELIVERY_OUTCOME_CHOICES
 from .driver import selected_turn_todo
 from ..capability_hooks import host_context_projection, project_turn_context
 from ..runtime.tcp_pool import encode_rpc_json
@@ -411,6 +409,7 @@ def render_dsh_host_prompt(request: Mapping[str, Any]) -> str | None:
 
 def render_prompt(
     authority: Mapping[str, Any], *, allow_completion: bool = False, detail_read_instruction: str | None = None,
+    deliver_model_input: Callable[[str, Mapping[str, Any], str], str] | None = None,
 ) -> str:
     """Wrap one signed Turn authority packet in a typed JSON result request.
 
@@ -454,10 +453,23 @@ def render_prompt(
         sort_keys=True,
         separators=(",", ":"),
     )
+    task_ctx = model_input.get("task_context") if isinstance(model_input, Mapping) else None
+    detail_obj = model_input.get("detail_ref") if isinstance(model_input, Mapping) else None
+    is_replan_turn = bool(
+        (isinstance(detail_obj, Mapping) and detail_obj.get("replan_action_packet"))
+        or (isinstance(task_ctx, Mapping) and (
+            task_ctx.get("replan_action_packet") or task_ctx.get("autonomous_replan_obligation")
+        ))
+        or authority.get("replan_action_packet")
+    )
     output_schema_rules = build_structured_result_schema_rules(
         allow_completion=allow_completion,
         has_execution_profile=bool(authority.get("execution_profile")),
+        include_replan_rules=is_replan_turn,
     )
+    retry_source = model_input if model_input is not None else authority
+    raw_retry = retry_source.get("retry_remediation")
+    retry_text = f"{raw_retry.strip()}\n" if isinstance(raw_retry, str) and raw_retry.strip() else ""
     if model_input is not None:
         from ..todos.write_hint import worker_owner_blocker_instruction
 
@@ -496,13 +508,9 @@ def render_prompt(
             + output_schema_rules
             + "\n\n"
         )
-        retry_text = (
-            str(model_input["retry_remediation"]).strip() + "\n"
-            if isinstance(model_input.get("retry_remediation"), str)
-            and str(model_input["retry_remediation"]).strip()
-            else ""
-        )
-        return f"{static_prefix}{retry_text}{fold_instruction}Turn request:\n{authority_json}"
+        instructions = static_prefix + retry_text + fold_instruction
+        full = f"{instructions}Turn request:\n{authority_json}"
+        return deliver_model_input(instructions, model_input, full) if deliver_model_input else full
 
     context_instruction = (
         f"{WORK_CONTEXT_UNAVAILABLE_RULE} This grants no new permissions.\n"
@@ -537,12 +545,6 @@ def render_prompt(
         "Turn executor. The profile grants no new permissions.\n"
         if authority.get("execution_profile") else ""
     )
-    retry_instruction = (
-        str(authority["retry_remediation"]).strip() + "\n"
-        if isinstance(authority.get("retry_remediation"), str)
-        and str(authority["retry_remediation"]).strip()
-        else ""
-    )
     input_prompt = (
         "You are executing one bounded LoopX-governed work segment.\n"
         "The JSON below is the complete host authority for this Turn. Execute "
@@ -564,7 +566,7 @@ def render_prompt(
         f"{replan_instruction}"
         f"{acceptance_instruction}"
         f"{work_instruction}"
-        f"{retry_instruction}"
+        f"{retry_text}"
         f"{fold_instruction}"
         f"Turn authority JSON:\n{authority_json}\n\n"
     )

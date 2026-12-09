@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import {compactPythonTextLength, compactPythonWhitespace, hasPythonNonWhitespaceText, stripPythonWhitespace} from "../../loopx/control_plane/coordination/python_whitespace.ts";
+import {compactPythonTextLength, compactPythonWhitespace, hasPythonNonWhitespaceText, isPythonWhitespaceCode, stripPythonWhitespace} from "../../loopx/control_plane/coordination/python_whitespace.ts";
 import {compactPythonWhitespace as agentWhitespace} from "../../loopx/control_plane/coordination/todo_agents.ts";
 import {projectTodoHandoffContext} from "../../loopx/control_plane/todos/handoff_projection.ts";
-import {compactTodoReadText, pythonJson} from "../../loopx/control_plane/todos/read_codec.ts";
+import {compactTodoReadText, ids, pythonJson} from "../../loopx/control_plane/todos/read_codec.ts";
 
 test("browser and authority text compaction retain Python's whitespace contract", () => {
   // The documented Python whitespace set, including the control separators
@@ -87,4 +87,47 @@ test("boundary fast paths preserve non-whitespace controls, surrogates, and cred
   assert.equal(projected[1]?.continuation_hint, null);
   const redactedNote = projected[1]?.note as Record<string, unknown>;
   assert.equal(redactedNote.summary, undefined);
+});
+
+test("exhaustive BMP whitespace classification, Unicode credential prefilter, and ids() fast paths match reference semantics", () => {
+  const expectedWhitespace = new Set([
+    0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x1c, 0x1d, 0x1e, 0x1f, 0x20,
+    0x85, 0xa0, 0x1680,
+    0x2000, 0x2001, 0x2002, 0x2003, 0x2004, 0x2005, 0x2006, 0x2007, 0x2008, 0x2009, 0x200a,
+    0x2028, 0x2029, 0x202f, 0x205f, 0x3000,
+  ]);
+  for (let cp = 0; cp <= 0xffff; cp += 1) {
+    assert.equal(isPythonWhitespaceCode(cp), expectedWhitespace.has(cp), `mismatch at U+${cp.toString(16)}`);
+  }
+
+  // Chinese CJK text without extra whitespace preserves exact string identity and length.
+  const cjk = "普通中文待办事项记录：推进控制面热路径优化。";
+  assert.equal(stripPythonWhitespace(cjk), cjk);
+  assert.equal(compactPythonWhitespace(cjk), cjk);
+  assert.equal(compactPythonTextLength(cjk), cjk.length);
+  assert.equal(compactTodoReadText(cjk, 8), "普通中文待办事…");
+
+  // Unicode case-folding characters (Kelvin sign U+212A -> k, long s U+017F -> s) must still be caught.
+  const unicodeCreds = projectTodoHandoffContext([
+    {
+      source: "todo",
+      metadata: {todo_id: "todo_uni001", claimed_by: "antigravity"},
+      handoff: {
+        truthy: true,
+        fields: {
+          note: "a\u212a=secret-val",
+          reason: "\u017fecret=val-2",
+          summary: "https://example.com/pr/10661 2026-12-08T18:30:00Z",
+        },
+      },
+      texts: {},
+    },
+  ]);
+  assert.equal(unicodeCreds[0]?.continuation_hint, null);
+  assert.equal((unicodeCreds[0]?.note as Record<string, unknown>).summary, "https://example.com/pr/10661 2026-12-08T18:30:00Z");
+
+  assert.deepEqual(ids(null), []);
+  assert.deepEqual(ids(""), []);
+  assert.deepEqual(ids([]), []);
+  assert.deepEqual(ids(["no match", {nested: "ref todo_abc123 and todo_def456"}, "todo_abc123"]), ["todo_abc123", "todo_def456"]);
 });
