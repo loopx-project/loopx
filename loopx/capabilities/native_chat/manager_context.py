@@ -564,10 +564,10 @@ def native_manager_context(
         # project's checkout. Do not change another directory's permissions.
         directory = Path(tempfile.mkdtemp(prefix="manager-context-", dir=capture_root))
         recovery = capture_context_projection(context, directory=directory)
-        recovered_path, digest = recovery["path"], recovery["sha256"]
-        if not isinstance(recovered_path, str) or not isinstance(digest, str):
-            raise ValueError("manager context capture returned an invalid reference")
-        path = Path(recovered_path)
+        raw_path, raw_digest = recovery["path"], recovery["sha256"]
+        if not isinstance(raw_path, (str, Path)) or not isinstance(raw_digest, str):
+            raise TypeError("context projection capture must return path and sha256 strings")
+        path, digest = Path(raw_path), raw_digest
         reference = write_context_read_reference(path, digest)
 
         # Step 1: Build the complete Turn-1 / full offloaded view (used directly on
