@@ -134,10 +134,10 @@ class ExploreResultsRequestMixin:
                 self._send_error("Choose one Goal, source and Explore view.", status=400)
                 return
             view = query.get("view", ["findings"])[0]
-            if view not in {"findings", "history", "history-timing", "recent-evidence"}:
+            if view not in {"findings", "history", "history-timing", "recent-evidence", "fold-evidence"}:
                 self._send_error("Unknown Explore view.", status=400)
                 return
-            if view in {"history-timing", "recent-evidence"} and "cursor" in query:
+            if view in {"history-timing", "recent-evidence", "fold-evidence"} and "cursor" in query:
                 self._send_error("This Explore view has no pages.", status=400)
                 return
             from .goal_source_routing import linked_goal_source
@@ -172,6 +172,9 @@ class ExploreResultsRequestMixin:
                         events, goal_id=original_goal_id, source_namespace=reader.source.namespace,
                         native_goal=native_goal,
                     )
+                elif view == "fold-evidence":
+                    self._send_error("The indexed Turn evidence is unavailable from this source.", status=404)
+                    return
                 elif view == "recent-evidence":
                     # Older linked runtimes do not expose a bounded read.
                     page = {
@@ -194,6 +197,22 @@ class ExploreResultsRequestMixin:
             runtime_root = self._goal_result_scope(goal_id)
             if runtime_root is None:
                 return
+            if view == "fold-evidence":
+                from ..control_plane.turn_driver.journal_store import TURN_KEY_RE, read_indexed_turn_fold_application
+
+                turn_key = query.get("turn_key", [""])[0]
+                if not TURN_KEY_RE.fullmatch(turn_key):
+                    self._send_error("Choose one indexed Turn.", status=400)
+                    return
+                application = read_indexed_turn_fold_application(runtime_root, goal_id=goal_id, turn_key=turn_key)
+                if linked_goal_source(self.server, goal_id) is not None:
+                    self._send_error("Source identity changed; refresh the Goal.", status=409)
+                    return
+                if application is None:
+                    self._send_error("The fold application receipt could not be verified.", status=404)
+                    return
+                self._send_json({"ok": True, "goal_id": goal_id, "application": application})
+                return
             if view == "history-timing":
                 events = load_explore_result_events_strict(
                     explore_result_log_path(runtime_root, goal_id), goal_id=goal_id,
@@ -205,17 +224,21 @@ class ExploreResultsRequestMixin:
                 self._send_json(_history_timing(events, goal_id=goal_id))
                 return
             if view == "recent-evidence":
+                from ..control_plane.turn_driver.journal_store import read_recent_turn_fold_applications
+
                 items, partial = read_recent_explore_findings(
                     explore_result_log_path(runtime_root, goal_id), goal_id=goal_id,
                 )
                 from ..capabilities.explore.checkpoint_ratchet import read_checkpoint_ratchet_overview
                 ratchets = read_checkpoint_ratchet_overview(runtime_root, goal_id)
+                fold_applications = read_recent_turn_fold_applications(runtime_root, goal_id=goal_id)
                 if linked_goal_source(self.server, goal_id) is not None:
                     self._send_error("Source identity changed; refresh the Goal.", status=409)
                     return
                 self._send_json({
                     "ok": True, "goal_id": goal_id, "available": True, "partial": partial,
                     "items": items, "total": len(items), "next_cursor": None, "ratchets": ratchets,
+                    "fold_applications": fold_applications,
                 })
                 return
             # Local HTTP view selection; canonical event vocabularies are unchanged.
