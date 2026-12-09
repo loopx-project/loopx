@@ -985,6 +985,89 @@ def test_invariant_7_verify_tree_typescript_spine_and_anti_drift_guard() -> None
     assert bindings["loopx-core-deep"]["status"] == "skipped_unmounted_public_contributor"
 
 
+@pytest.mark.parametrize("failure", [None, "execution", "checkout"])
+def test_local_verify_tree_workspace_cleans_up_without_touching_the_source(
+    tmp_path: Path, failure: str | None
+) -> None:
+    repository = tmp_path / "source"
+    repository.mkdir()
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+
+    def git(*args: str) -> str:
+        return subprocess.check_output(
+            ["git", "-c", "core.hooksPath=/dev/null", *args],
+            cwd=repository,
+            text=True,
+            timeout=15,
+        ).strip()
+
+    git("init", "--quiet", "--initial-branch=main")
+    git("config", "user.name", "Test")
+    git("config", "user.email", "test@example.invalid")
+    tracked = repository / "probe.txt"
+    tracked.write_text("committed", encoding="utf-8")
+    (repository / ".gitattributes").write_text("probe.txt filter=probe\n", encoding="utf-8")
+    git("add", "probe.txt", ".gitattributes")
+    git("commit", "--quiet", "-m", "Add verification input")
+    commit = git("rev-parse", "HEAD")
+    tracked.write_text("staged", encoding="utf-8")
+    git("add", "probe.txt")
+    tracked.write_text("working", encoding="utf-8")
+    if failure == "checkout":
+        git("config", "filter.probe.smudge", "false")
+        git("config", "filter.probe.required", "true")
+
+    before = git("worktree", "list", "--porcelain"), git("status", "--porcelain")
+    script = """
+import assert from "node:assert/strict";
+import { readFile, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
+import { withLocalVerifyTreeWorkspace } from "./loopx/control_plane/verify_tree/index.ts";
+
+const [repository, commit, failure] = process.argv.slice(1);
+const error = new Error("verification failure");
+let entered = false;
+const verify = () => withLocalVerifyTreeWorkspace({ repository, commit }, async (workspace) => {
+    entered = true;
+    assert.equal(workspace.commit, commit);
+    assert.equal(await readFile(join(workspace.cwd, "probe.txt"), "utf8"), "committed");
+    await writeFile(join(workspace.cwd, "result.json"), "result");
+    if (failure === "execution") throw error;
+    return dirname(workspace.cwd);
+});
+
+if (failure === "checkout") {
+    await assert.rejects(verify, /smudge filter probe failed/u);
+    assert.equal(entered, false);
+} else if (failure === "execution") {
+    await assert.rejects(verify, (rejection) => rejection === error);
+    assert.equal(entered, true);
+} else {
+    const scratch = await verify();
+    await assert.rejects(readFile(join(scratch, "checkout", "result.json")), { code: "ENOENT" });
+}
+"""
+    completed = subprocess.run(
+        [
+            "node", "--no-warnings", "--input-type=module", "-e", script,
+            str(repository), commit, failure or "",
+        ],
+        cwd=REPO_ROOT,
+        env={**os.environ, "TMPDIR": str(scratch), "TEMP": str(scratch), "TMP": str(scratch),
+             "GIT_INDEX_FILE": str(tmp_path / "other-index")},
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    assert list(scratch.iterdir()) == []
+    assert (git("worktree", "list", "--porcelain"), git("status", "--porcelain")) == before
+    assert git("show", ":probe.txt") == "staged"
+    assert tracked.read_text(encoding="utf-8") == "working"
+
+
 @pytest.mark.parametrize("provider", ["file", "sqlite"], ids=["file", "sqlite"])
 def test_verify_tree_workspace_guard_replan_precedence_and_bounce_escalation(
     tmp_path: Path,
