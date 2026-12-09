@@ -24,6 +24,8 @@ import {
 import type { HostTurnObservation, HostTurnThread } from '../loopx/status';
 
 import { OriginalConversationComposer } from './OriginalConversationComposer';
+import { Popover } from './Popover';
+import { IconChevron, IconCheck } from './icons';
 import { OarSessionStatus } from './OarSessionStatus';
 import { OriginalConversationTask } from './OriginalConversationTask';
 import type { GoalBinding } from '../loopx/launch';
@@ -527,7 +529,7 @@ function AgentConversations({ goalId, agentId, token, binding, directReader, act
   }
 
   const liveBubble = view.kind === 'history' && liveTurn ? (
-    <div className="original-live-turn" data-live-turn={liveTurn.turnId} role="status">
+    <div className="row assistant streaming original-live-turn" data-live-turn={liveTurn.turnId} role="status">
       <header className="original-message-meta">
         <span className="loopx-status-dot is-live" aria-hidden="true" />
         <strong>{agentId}</strong>
@@ -536,7 +538,7 @@ function AgentConversations({ goalId, agentId, token, binding, directReader, act
       {liveTurn.steered.map((item, idx) => (
         <p key={idx} className="original-live-steered">{item}</p>
       ))}
-      {liveTurn.answer && <EntityMarkdown className="markdown original-answer" text={liveTurn.answer} />}
+      {liveTurn.answer && <TurnResultMessage text={liveTurn.answer}><EntityMarkdown className="markdown original-answer" text={liveTurn.answer} /></TurnResultMessage>}
       {liveTurn.error && <p role="alert" className="goal-failure">{liveTurn.error}</p>}
     </div>
   ) : null;
@@ -614,18 +616,17 @@ function AgentConversations({ goalId, agentId, token, binding, directReader, act
         {!externalThreads.length && <p className="goal-empty">{t('loopx.original.empty')}</p>}
         {canManage && <div className="original-launch-bar" data-managed-launch="true">
           {executors.length > 0 && (
-            <select
-              aria-label={t('loopx.original.executor')}
-              value={selectedExecutor}
-              disabled={launching}
-              onChange={e => setSelectedExecutor(e.target.value)}
-            >
-              {executors.map(item => (
-                <option key={item.id} value={item.id} disabled={!item.available}>
-                  {item.label}
-                </option>
+            <Popover label={t('loopx.original.executor')} triggerClassName="ghost" placement="below"
+              disabled={launching} trigger={<>{executors.find(item => item.id === selectedExecutor)?.label || t('loopx.original.executor')} <IconChevron size={12} /></>}>
+              {close => executors.map(item => (
+                <button key={item.id} type="button" role="menuitemradio" className="pop-item"
+                  aria-checked={selectedExecutor === item.id} disabled={!item.available} title={item.reason ?? undefined}
+                  onClick={() => { setSelectedExecutor(item.id); close(); }}>
+                  <span className="pop-item-text">{item.label}</span>
+                  {selectedExecutor === item.id && <IconCheck size={14} />}
+                </button>
               ))}
-            </select>
+            </Popover>
           )}
           <button
             type="button"

@@ -330,7 +330,8 @@ export async function configureManagedContinuation(
 ): Promise<ManagedTurnControlState> {
   const path = `${base}/${encodeURIComponent(target.sessionId)}/native-turn`;
   const routes = normalizeRouteList(opts.replyRoute, opts.replyRoutes);
-  const post = async (body: Record<string, unknown>) => fetch(path, {
+  const endpoint = loopxApiPath(path);
+  const post = async (body: Record<string, unknown>) => fetch(endpoint, {
     method: 'POST',
     signal,
     headers: {

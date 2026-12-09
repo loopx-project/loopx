@@ -907,10 +907,12 @@ test('OriginalConversations starts a managed session from empty state with chose
   ctx.after(() => act(() => ui.unmount()));
 
   // Select agy-cli executor and click Start managed turn.
-  const select = ui.root.findByType('select');
-  await act(async () => {
-    select.props.onChange({ target: { value: 'agy-cli' } });
-  });
+  const { Popover } = await import('../src/components/Popover');
+  const picker = ui.root.findByType(Popover);
+  const options = picker.props.children(() => {});
+  const executor = options.find((option: React.ReactElement) => option.key === 'agy-cli');
+  assert.ok(executor && !executor.props.disabled);
+  await act(async () => { executor.props.onClick(); });
   const startBtn = ui.root.findByProps({ 'data-managed-start': 'true' });
   await act(async () => {
     startBtn.props.onClick();
@@ -1262,4 +1264,20 @@ test('OriginalConversations resets canceled controlBusy on session switch so the
   await act(async () => { secondContinue.props.onClick(); await flush(); });
   assert.equal(secondContinuePosts, 1);
   assert.equal(ui.root.findByProps({ 'data-managed-continue': 'true' }).props['aria-checked'], true);
+});
+
+test('managed continuation stays on the selected host during a compatibility retry', async ctx => {
+  const { setLoopxHostId } = await import('../src/loopx/host-url.js');
+  const { configureManagedContinuation } = await import('../src/loopx/original-conversations.js');
+  setLoopxHostId('studio');
+  ctx.after(() => setLoopxHostId(null));
+  const paths: string[] = [];
+  ctx.mock.method(globalThis, 'fetch', async (input: string | URL) => {
+    paths.push(String(input));
+    setLoopxHostId(null);
+    return paths.length === 1 ? Response.json({}, { status: 409 })
+      : Response.json({ ok: true, continue_goal: true, reply_route: 'updates' });
+  });
+  await configureManagedContinuation(target, undefined, signal, { continueGoal: true, replyRoutes: ['updates', 'reports'] });
+  assert.deepEqual(paths, Array(2).fill('/api/hosts/studio/proxy/loopx/api/chat/sessions/second/native-turn'));
 });
