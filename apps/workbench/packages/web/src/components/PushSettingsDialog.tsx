@@ -175,6 +175,20 @@ export function PushSettingsPanel({
     setQuietHoursTouched(false);
   };
 
+  /**
+   * Writes the draft and adopts what the daemon read back. Save and Send a test both come through
+   * here, so a daemon that did not keep the quiet hours the draft asked for is said either way.
+   */
+  const saveDraft = async (draft: PushSettings) => {
+    const payload = buildPushSettingsSavePayload(draft, quietHoursTouched);
+    const next = await api.savePushSettings(payload);
+    adoptSaved(next);
+    if (payload.quietHours?.enabled === true && next.quietHours === undefined) {
+      setQuietHoursNotice(t('push.quietHoursUnsupported'));
+    }
+    return next;
+  };
+
   const save = async () => {
     if (!value || busy || !quietHoursValid) return;
     setBusy(true);
@@ -182,14 +196,8 @@ export function PushSettingsPanel({
     setSavedNotice(false);
     setQuietHoursNotice('');
     try {
-      const payload = buildPushSettingsSavePayload(value, quietHoursTouched);
-      const sentQuietEnabled = payload.quietHours?.enabled === true;
-      const next = await api.savePushSettings(payload);
-      adoptSaved(next);
+      await saveDraft(value);
       setSavedNotice(true);
-      if (sentQuietEnabled && next.quietHours === undefined) {
-        setQuietHoursNotice(t('push.quietHoursUnsupported'));
-      }
     } catch (e) {
       setError(String(e));
     } finally {
@@ -202,13 +210,8 @@ export function PushSettingsPanel({
     setBusy(true);
     setError('');
     setTested(false);
-    const payload = buildPushSettingsSavePayload(value, quietHoursTouched);
-    void api
-      .savePushSettings(payload)
-      .then((next) => {
-        adoptSaved(next);
-        return api.testPush();
-      })
+    void saveDraft(value)
+      .then(() => api.testPush())
       .then(() => {
         setTested(true);
         return api.pushStatus();

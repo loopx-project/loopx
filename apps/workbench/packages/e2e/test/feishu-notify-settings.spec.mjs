@@ -3,18 +3,21 @@
  * - Two settings entries ("通知" and "飞书集成"); every legacy route lands on its section
  * - Core steward auto-notifications, periodic monitor and periodic report: preview -> confirm, readback,
  *   a refused write, and a cancel whose run has not confirmed it stopped
- * - Local session push: presets, quiet hours on a Daemon without and with them, the held list, recent records
+ * - Local session push: presets, quiet hours on a Daemon without and with them, Save and Send a test
+ *   on the one without, the held list, recent records
  * - StewardOverview bridge strip state and its deep link
  * - 390x844 and 1280x800, light and dark; >=12px type, no horizontal overflow, no scroll container inside a group
  *
  * The Workbench Daemon is the real one from this checkout. Core is a mock that answers like Core does.
+ * A push reaches a stand-in Lark CLI and its log, never a real chat.
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { mkdirSync } from 'node:fs';
-import { join } from 'node:path';
-import { startDaemon, launchBrowser, openUi } from '../harness.mjs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { startDaemon, launchBrowser, openUi, api } from '../harness.mjs';
 
 const PLAN_ID = 'b'.repeat(64);
 const BINDING_ID = 'a1b2c3d4e5f6a1b2c3d4e5f6';
@@ -361,6 +364,31 @@ async function expectPresetMatchesSwitches(pushRegion) {
   return state;
 }
 
+/** What the page says about a save that asked for quiet hours and a Daemon that did not keep them. */
+const QUIET_HOURS_UNSUPPORTED = '当前后台版本尚未启用免打扰时段，其余推送设置已保存。';
+const TEST_QUEUED = '测试已排队，可展开最近记录查看结果';
+
+/** Quiet Steward as the Daemon without quiet hours keeps it: its four switches, the preset still highlighted. */
+const QUIET_STEWARD_WITHOUT_QUIET_HOURS = {
+  enabled: true, waiting: true, failure: true, notice: false, scheduled: false, quiet: false, pressed: ['quiet_steward'],
+};
+
+/** On screen now: inside the viewport, and not scrolled or clipped out of it. */
+const onScreen = (locator) =>
+  locator.evaluate((el) => {
+    const box = el.getBoundingClientRect();
+    if (!box.width || !box.height) return false;
+    for (let node = el; node; node = node.parentElement) {
+      const { overflowY, visibility, display } = getComputedStyle(node);
+      if (visibility === 'hidden' || display === 'none') return false;
+      if (['auto', 'scroll', 'hidden', 'clip'].includes(overflowY)) {
+        const outer = node.getBoundingClientRect();
+        if (box.top < outer.top - 1 || box.bottom > outer.bottom + 1) return false;
+      }
+    }
+    return box.top >= 0 && box.bottom <= window.innerHeight && box.left >= 0 && box.right <= window.innerWidth;
+  });
+
 /** Type and width of the settings detail pane, and whether any group is a scroll container of its own. */
 const readLayout = (page) =>
   page.evaluate(() => {
@@ -416,7 +444,17 @@ test('Notifications and Feishu Integrations work across 390x844 and 1280x800 in 
   const { server: coreServer, state } = startMockCore();
   await new Promise((resolve) => coreServer.listen(0, '127.0.0.1', resolve));
   const corePort = coreServer.address().port;
-  const daemon = await startDaemon({ LOOPX_WORKBENCH_LOOPX_CORE_URL: `http://127.0.0.1:${corePort}` });
+  const standIn = mkdtempSync(join(tmpdir(), 'lx-feishu-notify-'));
+  const larkConfig = join(standIn, 'lark-config');
+  const larkLog = join(standIn, 'lark-log');
+  writeFileSync(larkConfig, '{}');
+  writeFileSync(larkLog, '');
+  const daemon = await startDaemon({
+    LOOPX_WORKBENCH_LOOPX_CORE_URL: `http://127.0.0.1:${corePort}`,
+    LOOPX_WORKBENCH_LARK_CLI: resolve(import.meta.dirname, '../../daemon/test/fixtures/fake-lark-cli.mjs'),
+    FAKE_LARK_CONFIG: larkConfig,
+    FAKE_LARK_LOG: larkLog,
+  });
   const browser = await launchBrowser();
   if (shotDir) mkdirSync(shotDir, { recursive: true });
   const shot = (page, name) =>
@@ -529,32 +567,87 @@ test('Notifications and Feishu Integrations work across 390x844 and 1280x800 in 
           const reportHead = await steward.locator('[data-testid^="steward-report-controls-"] .steward-control-title-group').innerText();
           assert.ok(reportHead.includes('未启用'), reportHead);
           assert.equal((await steward.locator('[role="alert"]').count()) === 0, true, 'an applied cancel is not an error');
-
-          // 3f. Push against the real Daemon of this checkout, which does not store quiet hours.
-          const pushRegion = page.getByRole('region', { name: '推送', exact: true });
-          await pushRegion.locator('[data-push-preset="quiet_steward"]').click();
-          // In the draft every switch, quiet hours included, is the preset.
-          assert.deepEqual(await readPushState(pushRegion), {
-            enabled: true, waiting: true, failure: true, notice: false, scheduled: false, quiet: true, pressed: ['quiet_steward'],
-          });
-          const saved = page.waitForRequest('**/api/push/settings', (request) => request.method() === 'PUT');
-          await pushRegion.getByRole('button', { name: '保存', exact: true }).click();
-          const put = (await saved).postDataJSON();
-          await pushRegion.getByRole('status').filter({ hasText: '已保存' }).waitFor();
-          // The schedule is sent as edited, and with no time zone the page picked on its own.
-          assert.equal(put.quietHours?.enabled, true);
-          assert.equal('timeZone' in put.quietHours, false);
-          // The Daemon dropped it: the page says so, puts the switch back, and keeps the four switches it could save.
-          await pushRegion.locator('[data-testid="push-quiet-hours-notice"]').waitFor();
-          const afterOldDaemon = await readPushState(pushRegion);
-          assert.deepEqual(afterOldDaemon, {
-            enabled: true, waiting: true, failure: true, notice: false, scheduled: false, quiet: false, pressed: ['quiet_steward'],
-          });
-          // It has no held list: the section stays away, and nothing is reported as an error.
-          assert.equal(await page.locator('[data-testid="push-held-section"]').count(), 0);
-          assert.equal(await pushRegion.getByRole('alert').count(), 0);
           first = false;
         }
+
+        // 3f. Push against the real Daemon of this checkout, which does not store quiet hours.
+        const writes = [];
+        page.on('request', (request) => {
+          const path = new URL(request.url()).pathname;
+          if (path === '/api/push/settings' && request.method() === 'PUT') writes.push('save');
+          if (path === '/api/push/test') writes.push('test');
+        });
+        const notice = page.locator('[data-testid="push-quiet-hours-notice"]');
+        const queuedHint = page.locator('.push-test-result');
+        /** Reads from where someone who scrolled to the group's last row to reach its buttons would. */
+        const toLastRow = (region) => region.evaluate((el) => el.scrollIntoView({ block: 'end' }));
+        /** The group has no button held back as busy. */
+        const settled = () =>
+          page.waitForFunction(() => {
+            const region = document.querySelector('.push-settings.is-embedded');
+            return !!region && [...region.querySelectorAll('button')].every((button) => !button.disabled);
+          });
+        /** Leaves the Notifications page and comes back to its push section, so the group starts over. */
+        const reopenPush = async () => {
+          await navigate(page, '#/settings/general');
+          await page.getByRole('region', { name: '常规', exact: true }).waitFor();
+          await navigate(page, '#/settings/push');
+          await page.locator('[data-settings-group="push"].is-focused').waitFor();
+          return page.getByRole('region', { name: '推送', exact: true });
+        };
+
+        // Send a test saves the draft first. The Daemon keeps the four switches and drops the
+        // schedule: the page says so, as Save does, and still says the test was queued.
+        await navigate(page, '#/settings/push');
+        await page.locator('[data-settings-group="push"].is-focused').waitFor();
+        const viaTest = page.getByRole('region', { name: '推送', exact: true });
+        await viaTest.locator('[data-push-preset="quiet_steward"]').click();
+        // In the draft every switch, quiet hours included, is the preset.
+        assert.deepEqual(await readPushState(viaTest), {
+          enabled: true, waiting: true, failure: true, notice: false, scheduled: false, quiet: true, pressed: ['quiet_steward'],
+        });
+        await toLastRow(viaTest);
+        const putViaTest = page.waitForRequest('**/api/push/settings', (request) => request.method() === 'PUT');
+        await viaTest.getByRole('button', { name: '发一条测试', exact: true }).click();
+        const put = (await putViaTest).postDataJSON();
+        await notice.waitFor();
+        await queuedHint.waitFor();
+        await settled();
+        assert.deepEqual(writes, ['save', 'test'], 'the draft is saved first, then one test is asked for');
+        // The schedule is sent as edited, with no time zone the page picked on its own.
+        assert.deepEqual(put.quietHours, { enabled: true, start: '23:00', end: '08:30' });
+        assert.equal(await notice.innerText(), QUIET_HOURS_UNSUPPORTED);
+        assert.equal(await queuedHint.innerText(), TEST_QUEUED);
+        // Both stay said, each in its own place.
+        assert.ok(await onScreen(notice), `the quiet hours note is on screen at ${size}`);
+        assert.ok(await onScreen(queuedHint), `the queued result is on screen at ${size}`);
+        assert.deepEqual(await readPushState(viaTest), QUIET_STEWARD_WITHOUT_QUIET_HOURS);
+        // What the Daemon kept: the switches, and no quiet hours.
+        const stored = await (await api(daemon, '/api/push/settings')).json();
+        assert.equal('quietHours' in stored, false);
+        assert.equal(stored.enabled, true);
+        assert.equal(stored.notice, false);
+        // It has no held list: the section stays away, and nothing is reported as an error.
+        assert.equal(await page.locator('[data-testid="push-held-section"]').count(), 0);
+        assert.equal(await viaTest.getByRole('alert').count(), 0);
+        await shot(page, `after-push-send-test-${size}.png`);
+
+        // Save reads the same Daemon the same way, and asks for no test.
+        const viaSave = await reopenPush();
+        await viaSave.locator('[data-push-preset="quiet_steward"]').click();
+        await toLastRow(viaSave);
+        const putViaSave = page.waitForRequest('**/api/push/settings', (request) => request.method() === 'PUT');
+        await viaSave.getByRole('button', { name: '保存', exact: true }).click();
+        const putAgain = (await putViaSave).postDataJSON();
+        await viaSave.getByRole('status').filter({ hasText: '已保存' }).waitFor();
+        await notice.waitFor();
+        assert.deepEqual(putAgain.quietHours, { enabled: true, start: '23:00', end: '08:30' });
+        assert.equal(await notice.innerText(), QUIET_HOURS_UNSUPPORTED);
+        assert.ok(await onScreen(notice), `the quiet hours note is on screen after Save at ${size}`);
+        assert.equal(await queuedHint.count(), 0);
+        assert.deepEqual(await readPushState(viaSave), QUIET_STEWARD_WITHOUT_QUIET_HOURS);
+        assert.deepEqual(writes, ['save', 'test', 'save']);
+        assert.equal(await viaSave.getByRole('alert').count(), 0);
 
         // 3g. Without a steward binding the page says what it needs and that it cannot create it.
         // It offers no way to the workspace form, which cannot create one either.
@@ -672,8 +765,10 @@ test('Notifications and Feishu Integrations work across 390x844 and 1280x800 in 
 
         // Recent records as the Daemon writes them: a held push is waiting, a cleared one was dropped, not failed.
         await pushRegion.getByRole('button', { name: /^最近/ }).click();
-        await pushRegion.locator('.push-records').waitFor();
-        const recent = await pushRegion.locator('.push-records').innerText();
+        // The list opens on its loading line. The records are read once the first of them is in.
+        const recentList = pushRegion.locator('.push-records:not(.push-held-records)');
+        await recentList.getByText('待发送 · 免打扰暂存').waitFor();
+        const recent = await recentList.innerText();
         assert.ok(recent.includes('待发送 · 免打扰暂存'), recent);
         assert.ok(recent.includes('暂存已清空'), recent);
         assert.ok(recent.includes('待发送 · 已并入汇总'), recent);
@@ -751,5 +846,6 @@ test('Notifications and Feishu Integrations work across 390x844 and 1280x800 in 
     await browser.close();
     await daemon.stop();
     coreServer.close();
+    rmSync(standIn, { recursive: true, force: true });
   }
 });

@@ -388,6 +388,140 @@ test('NotificationsSettings: honest empty state, quiet hours on an old daemon, a
   }
 });
 
+test('Send a test and Save explain one Daemon the same way: quiet hours it did not keep are said, and the test is still queued', async () => {
+  const savedFetch = globalThis.fetch;
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  let renderer: ReactTestRenderer | undefined;
+  let storedPush: PushSettings = {
+    enabled: false,
+    recipient: 'ou_demo',
+    baseUrl: '',
+    waiting: true,
+    failure: true,
+    notice: true,
+    scheduled: false,
+  };
+  /** `true` is a daemon that stores quiet hours. */
+  let daemonStoresQuietHours = false;
+  const savedPayloads: PushSettings[] = [];
+  /** How many saves had been answered each time a test push was asked for. */
+  const testsAfterSaves: number[] = [];
+
+  const fakeApi = {
+    pushSettings: async () => ({ ...storedPush }),
+    savePushSettings: async (next: PushSettings) => {
+      savedPayloads.push(next);
+      const { quietHours, ...rest } = next;
+      storedPush = daemonStoresQuietHours ? { ...rest, quietHours } : rest;
+      return { ...storedPush };
+    },
+    pushStatus: async () => ({ cli: true, botReady: true, recipient: 'ou_demo', reason: null, records: [], dropped: 0 }),
+    testPush: async () => {
+      testsAfterSaves.push(savedPayloads.length);
+      return { key: 't1', at: '2026-12-08T16:00:00Z', kind: 'test', title: 'Test', result: 'queued' as const, reason: null };
+    },
+    pushHeld: async (): Promise<PushHeldList> => {
+      // Only a daemon without quiet hours answers 404 for the held list.
+      if (!daemonStoresQuietHours) throw new ApiError('not found', {}, 404);
+      return { held: [], count: 0 };
+    },
+    feishuSettings: async (): Promise<FeishuSettings> => ({ enabled: false, agent: 'pi', cwd: '/demo', owner: 'ou_owner', echoWeb: false }),
+  } as unknown as Api;
+
+  try {
+    globalThis.fetch = async (input) => {
+      const url = String(input);
+      if (url.endsWith('/api/loopx/api/chat/lark/private-conversations')) {
+        return Response.json({ ok: true, revision: 1, app_steward_binding_id: null, connections: [], stop_recoveries: [] });
+      }
+      if (url.endsWith('/api/loopx/api/chat/lark/connections')) {
+        return Response.json({ ok: true, connections: [] });
+      }
+      if (url.endsWith('/api/loopx/api/chat/goal-channel/targets')) {
+        return Response.json({ ok: true, targets: [] });
+      }
+      throw new Error(`unexpected fetch ${url}`);
+    };
+
+    const mount = async () => {
+      await act(async () => {
+        renderer = create(
+          React.createElement(NotificationsSettings, {
+            api: fakeApi,
+            token: 'tok',
+            goals: [],
+            notifications: [],
+            failed: false,
+            onChanged: () => {},
+            focusSection: 'push',
+            onNavigate: () => {},
+          }),
+        );
+        await tick();
+        await tick();
+      });
+      return renderer!.root;
+    };
+    const press = async (control: ReactTestInstance) => {
+      await act(async () => {
+        control.props.onClick();
+        await tick();
+        await tick();
+      });
+    };
+    type Root = ReactTestRenderer['root'];
+    const preset = (root: Root, id: string) => root.find((n) => n.props['data-push-preset'] === id);
+    const button = (root: Root, label: string) => root.findAllByType('button').find((b) => textOf(b) === label)!;
+    const quietHoursNotes = (root: Root) => byTestId(root, 'push-quiet-hours-notice').map(textOf);
+    const queuedResults = (root: Root) => root.findAll((n) => n.props.className === 'push-test-result').map(textOf);
+    const quietHoursSwitch = (root: Root) =>
+      root.find((n) => n.props.role === 'switch' && n.props['aria-label'] === t('push.quietHours.title'));
+
+    let root = await mount();
+
+    // Quiet Steward asked for quiet hours. Send a test saved that draft first, and the daemon
+    // answered without them: said here as Save says it, and the test is still queued.
+    await press(preset(root, 'quiet_steward'));
+    await press(button(root, t('push.test')));
+    assert.deepEqual(testsAfterSaves, [1], 'one test, asked for once the draft was saved');
+    assert.deepEqual(savedPayloads[0]?.quietHours, { enabled: true, start: '23:00', end: '08:30' });
+    assert.deepEqual(quietHoursNotes(root), [t('push.quietHoursUnsupported')]);
+    assert.deepEqual(queuedResults(root), [t('push.testQueued')]);
+    assert.equal(quietHoursSwitch(root).props['aria-checked'], false);
+    assert.equal(preset(root, 'quiet_steward').props['aria-pressed'], true);
+    assert.equal(root.findAll((n) => n.props.role === 'alert').length, 0);
+
+    // Save on the same daemon: the same note. The queued result stays.
+    await press(preset(root, 'quiet_steward'));
+    await press(button(root, t('personal.save')));
+    assert.equal(savedPayloads[1]?.quietHours?.enabled, true);
+    assert.deepEqual(quietHoursNotes(root), [t('push.quietHoursUnsupported')]);
+    assert.deepEqual(queuedResults(root), [t('push.testQueued')]);
+
+    // A draft that asks for no quiet hours has nothing to explain.
+    await press(preset(root, 'all_realtime'));
+    await press(button(root, t('push.test')));
+    assert.equal('quietHours' in savedPayloads[2]!, false);
+    assert.deepEqual(quietHoursNotes(root), []);
+    assert.deepEqual(queuedResults(root), [t('push.testQueued')]);
+
+    // The daemon that stores quiet hours keeps them, and nothing is said against it.
+    renderer!.unmount();
+    daemonStoresQuietHours = true;
+    root = await mount();
+    await press(preset(root, 'quiet_steward'));
+    await press(button(root, t('push.test')));
+    assert.equal(savedPayloads[3]?.quietHours?.enabled, true);
+    assert.deepEqual(quietHoursNotes(root), []);
+    assert.deepEqual(queuedResults(root), [t('push.testQueued')]);
+    assert.equal(quietHoursSwitch(root).props['aria-checked'], true);
+    assert.equal(root.findAll((n) => n.props.role === 'alert').length, 0);
+  } finally {
+    renderer?.unmount();
+    globalThis.fetch = savedFetch;
+  }
+});
+
 test('FeishuIntegrationsSettings renders 3 orthogonal groups: bridge status without write controls, and the signal capture entry', async () => {
   const savedFetch = globalThis.fetch;
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
