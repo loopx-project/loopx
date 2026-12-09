@@ -69,9 +69,25 @@ try {
       await time.fill(nextTime);
       await panel.getByLabel('每周', { exact: true }).check();
       await panel.getByRole('button', { name: '周三', exact: true }).click();
-      await panel.getByRole('button', { name: '预览更改', exact: true }).click();
+      const preview = panel.getByRole('button', { name: '预览更改', exact: true });
       const confirm = panel.getByRole('button', { name: '确认保存排程', exact: true });
-      await confirm.waitFor();
+      const keyboardPreview = async () => {
+        await preview.focus(); await page.keyboard.press('Enter'); await confirm.waitFor();
+        if (!await confirm.evaluate(el => el === document.activeElement)) await page.keyboard.press('Tab');
+        assert.ok(await confirm.evaluate(el => el === document.activeElement), 'forward Tab reaches explicit confirmation');
+      };
+      await keyboardPreview();
+      await page.keyboard.press('Tab');
+      const edit = panel.getByRole('button', { name: '继续编辑', exact: true });
+      assert.ok(await edit.evaluate(el => el === document.activeElement));
+      await page.keyboard.press('Enter'); await time.waitFor();
+      assert.ok(await time.evaluate(el => el === document.activeElement), 'returning to editing restores the relevant field');
+      assert.equal(await time.inputValue(), nextTime);
+      assert.equal(await panel.getByLabel('每周', {exact:true}).isChecked(), true);
+      assert.equal(await panel.getByRole('button', {name:'周三',exact:true}).getAttribute('aria-pressed'), 'true');
+      assert.deepEqual((await inspect()).configuration, before.configuration, 'preview and returning to edit never write');
+      assert.equal((await inspect()).calls.slice(before.calls.length).filter(c => c.path.endsWith('/apply')).length, 0);
+      await keyboardPreview();
       assert.deepEqual((await inspect()).configuration, before.configuration, 'preview is read-only');
       if (process.env.LOOPX_SCHEDULE_SHOTS) {
         await mkdir(process.env.LOOPX_SCHEDULE_SHOTS, { recursive: true });
@@ -94,11 +110,11 @@ try {
         await page.getByText('战报排程',{exact:true}).click();await time.waitFor();
         assert.equal(await confirm.count(),0,'old preview is gone after selecting another machine');
         await time.fill(nextTime);await panel.getByLabel('每周',{exact:true}).check();await panel.getByRole('button',{name:'周三',exact:true}).click();
-        await panel.getByRole('button',{name:'预览更改',exact:true}).click();await confirm.waitFor();
+        await keyboardPreview();
       }
       await confirm.hover();
       assert.ok(await confirm.evaluate(el => getComputedStyle(el).color !== getComputedStyle(el).backgroundColor), 'hover keeps confirmation text visible');
-      await confirm.click();
+      await page.keyboard.press('Enter');
       await panel.getByText('配置已保存并核对；未来送达仍以回执为准。', { exact: true }).waitFor();
       await time.waitFor(); assert.equal(await time.inputValue(), nextTime);
       const saved = await inspect();
@@ -108,6 +124,31 @@ try {
       await page.goto(`${hub.base}/#/steward?goal=${encodeURIComponent(goalId)}&section=reports`);
       await page.getByText('战报排程', { exact: true }).click(); await time.waitFor();
       assert.equal(await time.inputValue(), nextTime);
+      // A person can leave a pending preview: its late response must not reclaim focus.
+      for (const close of [false, true]) {
+        await time.fill('10:05');
+        let release; const held = new Promise(resolve => { release = resolve; });
+        let reached; const arrived = new Promise(resolve => { reached = resolve; });
+        await page.route('**/goal-configuration/preview', async route => {
+          const response = await route.fetch(); reached(); await held; await route.fulfill({response});
+        }, {times:1});
+        await preview.focus(); await page.keyboard.press('Enter'); await arrived;
+        const summary = panel.locator('summary'); await summary.focus();
+        if (close) { await page.keyboard.press('Enter'); await page.waitForFunction(() => !document.querySelector('.report-schedule').open); }
+        release();
+        if (!close) {
+          await confirm.waitFor();
+          assert.ok(await summary.evaluate(el => el === document.activeElement), 'a late preview does not take focus back');
+          await edit.click(); await time.waitFor();
+        } else {
+          await page.waitForTimeout(100);
+          assert.equal(await confirm.count(),0,'closed preview cannot remount confirmation');
+          assert.ok(await summary.evaluate(el => el === document.activeElement), 'closed preview keeps summary focus');
+          await page.keyboard.press('Enter'); await time.waitFor();
+          assert.equal(await time.inputValue(), nextTime, 'reopening reads saved Core values, not the discarded preview');
+        }
+        assert.deepEqual((await inspect()).configuration, saved.configuration, 'leaving a preview never writes');
+      }
       // Intervening authoritative change makes the old preview unusable.
       await time.fill('10:15'); await panel.getByRole('button', { name: '预览更改', exact: true }).click(); await confirm.waitFor();
       await control('conflict'); await confirm.click();

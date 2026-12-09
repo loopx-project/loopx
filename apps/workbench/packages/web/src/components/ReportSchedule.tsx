@@ -1,5 +1,5 @@
 import { getLoopxHostId } from '../loopx/host-url';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { t } from '../i18n';
 import { applyReportSchedule, changeReportSchedule, previewReportSchedule, readReportSchedule, ReportScheduleError,
   type ReportScheduleRead, type ReportSchedulePlan, type ScheduleFields } from '../loopx/report-schedule';
@@ -20,7 +20,34 @@ function ScheduleEditor({ token, goalId, readOnly, hostId }: Props & { hostId: s
   const [error, setError] = useState<string | null>(null);
   const [saved, setSaved] = useState(false);
   const generation = useRef(0);
-  useEffect(() => () => { generation.current++; }, []);
+  const confirmation = useRef<HTMLParagraphElement>(null);
+  const timeField = useRef<HTMLInputElement>(null);
+  const focusStep = useRef<{ id: number; source: HTMLElement; target: 'confirm' | 'edit' } | null>(null);
+  useEffect(() => {
+    if (typeof document === 'undefined') return () => { generation.current++; };
+    const cancel = () => { focusStep.current = null; };
+    const moved = (event: Event) => {
+      // Disabling the submitting button can leave focus on body; an intentional move cancels handoff.
+      if (focusStep.current && event.target !== focusStep.current.source && (event.type === 'pointerdown' || event.target !== document.body)) cancel();
+    };
+    document.addEventListener('focusin', moved);
+    document.addEventListener('pointerdown', moved);
+    window.addEventListener('blur', cancel);
+    return () => {
+      generation.current++; cancel();
+      document.removeEventListener('focusin', moved);
+      document.removeEventListener('pointerdown', moved);
+      window.removeEventListener('blur', cancel);
+    };
+  }, []);
+  useLayoutEffect(() => {
+    const step = focusStep.current;
+    if (!step || busy) return;
+    focusStep.current = null;
+    if (!open || step.id !== generation.current || getLoopxHostId() !== hostId || !document.hasFocus()
+      || (document.activeElement !== document.body && document.activeElement !== step.source)) return;
+    (step.target === 'confirm' ? confirmation.current : timeField.current)?.focus();
+  }, [plan, busy, open, hostId]);
   const load = async () => {
     const id = ++generation.current;
     setBusy(true); setError(null); setRead(null); setPlan(null); setFields(null);
@@ -32,9 +59,11 @@ function ScheduleEditor({ token, goalId, readOnly, hostId }: Props & { hostId: s
     finally { if (generation.current === id) setBusy(false); }
   };
   const change = (patch: Partial<ScheduleFields>) => { setFields(f => f && { ...f, ...patch }); setPlan(null); setSaved(false); };
-  const act = async (apply: boolean) => {
+  const act = async (apply: boolean, source?: HTMLButtonElement) => {
     if (!read || !fields || !read.configuration || readOnly || busy) return;
     const id = ++generation.current;
+    focusStep.current = !apply && source && document.activeElement === source && document.hasFocus()
+      ? { id, source, target: 'confirm' } : null;
     setBusy(true); setError(null); setSaved(false);
     try {
       if (apply && plan) {
@@ -77,12 +106,16 @@ function ScheduleEditor({ token, goalId, readOnly, hostId }: Props & { hostId: s
             {fields.frequency === 'WEEKLY' ? <div className="report-schedule-days" role="group" aria-label={t('loopx.reportSchedule.weekday')}>
               {['MO', 'TU', 'WE', 'TH', 'FR', 'SA', 'SU'].map((day, i) => <button type="button" className="goal-task-btn" aria-pressed={fields.day === day} key={day} onClick={() => change({ day })}>{t('loopx.reportSchedule.day', i)}</button>)}
             </div> : null}
-            <label className="goal-task-field"><span>{t('loopx.reportSchedule.time')}</span><input type="time" required value={fields.time} onChange={e => change({ time: e.target.value })} /></label>
+            <label className="goal-task-field"><span>{t('loopx.reportSchedule.time')}</span><input ref={timeField} type="time" required value={fields.time} onChange={e => change({ time: e.target.value })} /></label>
             <label className="goal-task-field"><span>{t('loopx.reportSchedule.startDate')}</span><input type="date" value={fields.startDate} onChange={e => change({ startDate: e.target.value })} /></label>
           </fieldset> : null}
-          {plan ? <div role="status"><p>{t('loopx.reportSchedule.confirmHint')}</p><p>{fields.frequency === 'DAILY' ? t('loopx.reportSchedule.daily') : `${t('loopx.reportSchedule.weekly')} ${t('loopx.reportSchedule.day', ['MO','TU','WE','TH','FR','SA','SU'].indexOf(fields.day))}`} · {fields.time} · {String(read.configuration?.timezone)}{fields.startDate ? ` · ${fields.startDate}` : ''}</p></div> : null}
+          {plan ? <div role="status"><p ref={confirmation} tabIndex={-1}>{t('loopx.reportSchedule.confirmHint')}</p><p>{fields.frequency === 'DAILY' ? t('loopx.reportSchedule.daily') : `${t('loopx.reportSchedule.weekly')} ${t('loopx.reportSchedule.day', ['MO','TU','WE','TH','FR','SA','SU'].indexOf(fields.day))}`} · {fields.time} · {String(read.configuration?.timezone)}{fields.startDate ? ` · ${fields.startDate}` : ''}</p></div> : null}
           <div className="goal-task-action-row">
-            {plan ? <><button className="goal-task-btn is-primary" disabled={busy} onClick={() => void act(true)}>{t('loopx.reportSchedule.confirm')}</button><button className="goal-task-btn" disabled={busy} onClick={() => setPlan(null)}>{t('loopx.reportSchedule.edit')}</button></> : <button className="goal-task-btn" disabled={busy || Boolean(unchanged) || !fields.time} onClick={() => void act(false)}>{t('loopx.reportSchedule.preview')}</button>}
+            {plan ? <><button className="goal-task-btn is-primary" disabled={busy} onClick={() => void act(true)}>{t('loopx.reportSchedule.confirm')}</button><button className="goal-task-btn" disabled={busy} onClick={event => {
+              focusStep.current = document.activeElement === event.currentTarget && document.hasFocus()
+                ? { id: generation.current, source: event.currentTarget, target: 'edit' } : null;
+              setPlan(null);
+            }}>{t('loopx.reportSchedule.edit')}</button></> : <button className="goal-task-btn" disabled={busy || Boolean(unchanged) || !fields.time} onClick={event => void act(false, event.currentTarget)}>{t('loopx.reportSchedule.preview')}</button>}
           </div>
         </> : null}
       </> : null}
