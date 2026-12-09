@@ -1,6 +1,6 @@
 import type { Thread } from '../api';
 import { goalConversation, type GoalSection } from './goal-navigation';
-import { goalStatusInfo, goalTodoProgress, selectGoalSummary, type GoalStatusBadge, type GoalTodoProgress } from './goal-summary';
+import { goalStatusInfo, goalTodoProgress, isPlaceholderGoalText, selectGoalSummary, type GoalStatusBadge, type GoalTodoProgress } from './goal-summary';
 import { needsYouGoalIds, sortGoalTree, type LoopxAttention, type LoopxGoal } from './status';
 
 /** Local UI filter category for the dedicated Goals directory page. */
@@ -30,6 +30,16 @@ export interface GoalsFilterCounts {
 /** Reload-safe hash address for a Goal opened inside the dedicated Goals reader. */
 export function goalReaderHash(goalId: string, section: GoalSection = 'overview'): string {
   return `#/goals/${encodeURIComponent(goalId)}/${section}`;
+}
+
+/** Synchronize an active Goals reader request's section without cross-Goal bleed or no-op updates. */
+export function syncGoalReaderSection<T extends { goalId: string | null; section?: GoalSection | null }>(
+  current: T | null,
+  goalId: string,
+  section: GoalSection,
+): T | null {
+  if (!current || current.goalId !== goalId || current.section === section) return current;
+  return { ...current, section };
 }
 
 /** Visible filter tabs: always keep `all` and `active`; show `needs_you` and `paused` only when non-empty. */
@@ -206,11 +216,14 @@ export function filterGoalsDirectory(
     if (filter === 'active' && item.isPaused) return false;
     if (filter === 'paused' && !item.isPaused) return false;
     if (!q) return true;
+    const objective = item.goal.objective && !isPlaceholderGoalText(item.goal.objective)
+      ? item.goal.objective
+      : '';
     const haystack = [
       item.title,
       item.goal.goalId,
       item.summary ?? '',
-      item.goal.objective ?? '',
+      objective,
       item.boundThread?.cwd ?? '',
       ...item.registeredAgents,
     ]

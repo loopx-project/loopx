@@ -128,6 +128,7 @@ import {
   countNeedsYouGoals,
   goalReaderHash,
   resolveGoalDirectoryDestination,
+  syncGoalReaderSection,
   type GoalsDirectoryItem,
   type GoalsPageFilter,
 } from './loopx/goals-page';
@@ -4682,6 +4683,9 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
                 : <GoalDetails token={token} goalId={readerGoalId} goal={readerGoal} threads={threads}
                     section={goalRequest?.section ?? null}
                     directReader onChanged={goalsChanged}
+                    onSectionChange={view === 'goals' ? (nextSection) => {
+                      setGoalRequest(prev => syncGoalReaderSection(prev, readerGoalId, nextSection));
+                    } : undefined}
                     onOpenConversation={readerGoalBoundThread ? () => openGoalBoundThread(readerGoalId, readerGoalBoundThread) : undefined}
                     onBrowseFiles={id => { setFilesThreadId(id); setFiles({ path: null, seq: ++filesSeq.current }); }} />}
             </article>

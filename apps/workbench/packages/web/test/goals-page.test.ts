@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import * as React from 'react';
 import { createElement } from 'react';
 import TestRenderer, { act, type ReactTestRenderer } from 'react-test-renderer';
 import type { Thread } from '../src/api.js';
 import { GoalsPage } from '../src/components/GoalsPage.js';
-import { hasMeaningfulGoalProgress, isPlaceholderGoalText } from '../src/loopx/goal-summary.js';
+import { hasMeaningfulGoalProgress, isPlaceholderGoalText, isRedundantGoalSummary } from '../src/loopx/goal-summary.js';
 import {
   buildGoalsDirectory,
   countGoalsByFilter,
@@ -15,6 +16,7 @@ import {
   goalReaderHash,
   resolveActiveGoalFilter,
   resolveGoalDirectoryDestination,
+  syncGoalReaderSection,
   visibleGoalFilterIds,
   type GoalsDirectoryItem,
   type GoalsPageFilter,
@@ -154,6 +156,21 @@ test('needs-you parity, reload-safe reader hashes, and bound-thread-first click 
   assert.equal(hash, '#/goals/goal%2Falpha%201/overview');
   assert.deepEqual(legacyGoalRoute(hash), { goalId: 'goal/alpha 1', section: 'overview' });
 
+  const convHash = goalReaderHash('goal/alpha 1', 'conversations');
+  assert.equal(convHash, '#/goals/goal%2Falpha%201/conversations');
+  assert.deepEqual(legacyGoalRoute(convHash), { goalId: 'goal/alpha 1', section: 'conversations' });
+
+  const initialReq = { goalId: 'g-ext', section: null as null | 'overview' | 'conversations', reportId: null };
+  const synced = syncGoalReaderSection(initialReq, 'g-ext', 'conversations');
+  assert.deepEqual(synced, { goalId: 'g-ext', section: 'conversations', reportId: null });
+  assert.equal(syncGoalReaderSection(synced, 'g-ext', 'conversations'), synced, 'no-op section sync preserves identity');
+  assert.equal(syncGoalReaderSection(synced, 'g-other', 'overview'), synced, 'mismatched goalId never mutates active request');
+  assert.equal(syncGoalReaderSection(null, 'g-ext', 'conversations'), null);
+
+  // App.tsx wires GoalDetails directReader onSectionChange back into goalRequest strictly on the goals view.
+  const appSource = readFileSync(new URL('../src/App.tsx', import.meta.url), 'utf8');
+  assert.match(appSource, /onSectionChange=\{view === 'goals' \? \(nextSection\) => \{[\s\S]*?syncGoalReaderSection\(prev, readerGoalId, nextSection\)/);
+
   const thread = sampleThread('t-1', 'g-1');
   // Bound local thread ALWAYS wins over registeredAgents (no empty original-session trap).
   assert.deepEqual(
@@ -179,9 +196,21 @@ test('needs-you parity, reload-safe reader hashes, and bound-thread-first click 
   );
 });
 
-test('placeholder text and default 0/1 progress are suppressed cleanly', () => {
+test('placeholder text and default 0/1 progress are suppressed without false-positiving on real summaries', () => {
+  // Exact bootstrap boilerplate matches.
   assert.equal(isPlaceholderGoalText('Initial routing is owned by the connected domain adapter.'), true);
+  assert.equal(isPlaceholderGoalText('Initial routing is owned by the connected domain adapter'), true);
   assert.equal(isPlaceholderGoalText('Improve this project through bounded, verified goal segments.'), true);
+  assert.equal(isPlaceholderGoalText('No explicit goal document was provided during bootstrap.'), true);
+  assert.equal(isPlaceholderGoalText('- No explicit goal document was provided during bootstrap.'), true);
+
+  // Real summaries that contain similar phrases must never be suppressed.
+  const realRoutingSummary = 'Routing is owned by the edge ingress controller; migrate canary weights to v2';
+  assert.equal(isPlaceholderGoalText(realRoutingSummary), false);
+  assert.equal(isRedundantGoalSummary('Edge ingress rollout', realRoutingSummary), false);
+  assert.equal(isPlaceholderGoalText('Initial routing is owned by gateway-v2'), false);
+  assert.equal(isPlaceholderGoalText('Initial routing is owned by the connected domain adapter; verify fallback weights'), false);
+  assert.equal(isPlaceholderGoalText('Improve this project through bounded, verified goal segments for billing'), false);
   assert.equal(isPlaceholderGoalText('Verify retry budget under jitter'), false);
 
   assert.equal(hasMeaningfulGoalProgress(null), false);
@@ -198,6 +227,12 @@ test('placeholder text and default 0/1 progress are suppressed cleanly', () => {
     status: 'connected_without_run',
     registeredAgents: ['antigravity'],
   });
+  const routingGoal = sampleGoal({
+    goalId: 'g-routing',
+    title: 'Edge ingress rollout',
+    objective: realRoutingSummary,
+    status: 'active',
+  });
   const quietAtt = sampleAttention({
     goalId: 'g-quiet',
     nextAction: 'Initial routing is owned by the connected domain adapter.',
@@ -205,8 +240,15 @@ test('placeholder text and default 0/1 progress are suppressed cleanly', () => {
     userTodos: { open: 0, done: 0, total: 0 },
     agentTodos: { open: 1, done: 0, total: 1 },
   });
-  const [item] = buildGoalsDirectory([quietGoal], [quietAtt], []);
-  assert.equal(item!.summary, null);
+  const items = buildGoalsDirectory([quietGoal, routingGoal], [quietAtt], []);
+  const quietItem = items.find((i) => i.goal.goalId === 'g-quiet')!;
+  const routingItem = items.find((i) => i.goal.goalId === 'g-routing')!;
+  assert.equal(quietItem.summary, null);
+  assert.equal(routingItem.summary, realRoutingSummary);
+
+  // Hidden placeholder objective text is excluded from directory search while real objectives remain searchable.
+  assert.deepEqual(filterGoalsDirectory(items, 'all', 'bounded'), []);
+  assert.deepEqual(filterGoalsDirectory(items, 'all', 'canary weights').map((i) => i.goal.goalId), ['g-routing']);
 });
 
 test('duplicateGoalDisambiguators only annotates colliding titles without exposing UUIDs on unique rows', () => {

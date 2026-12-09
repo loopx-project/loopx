@@ -22,9 +22,9 @@ const GOAL_SUMMARY_PREFIX = /^(?:(?:推进|执行|完成|处理|继续|跟进)?(
 
 /** System-generated bootstrap / domain-adapter boilerplate that adds zero real Goal context. */
 const PLACEHOLDER_GOAL_TEXT = [
-  /^(?:initial\s+)?routing\s+is\s+owned\s+by\b/i,
+  /^initial\s+routing\s+is\s+owned\s+by\s+the\s+connected\s+domain\s+adapter\.?$/i,
   /^improve\s+this\s+project\s+through\s+bounded,\s*verified\s+goal\s+segments\.?$/i,
-  /^no\s+explicit\s+goal\s+document\s+was\s+provided\s+during\s+bootstrap\.?$/i,
+  /^(?:-\s*)?no\s+explicit\s+goal\s+document\s+was\s+provided\s+during\s+bootstrap\.?$/i,
 ];
 
 /** Returns true when `raw` is a default bootstrap or routing placeholder rather than real Goal progress. */

@@ -5,7 +5,7 @@ import { fetchGoalDetail, type LoopxGoalDetail } from '../loopx/goal-detail';
 import { goalConversation, type GoalSection } from '../loopx/goal-navigation';
 import { isPlaceholderGoalText } from '../loopx/goal-summary';
 import { statusWord } from '../loopx/launch';
-import { hasOriginalConversations } from '../loopx/original-conversations';
+import { probeOriginalConversations, type OriginalConversationsProbe } from '../loopx/original-conversations';
 import { formatDateTime, t } from '../i18n';
 import { GoalTasks } from './GoalTasks';
 import { GoalControllerProfile } from './GoalControllerProfile';
@@ -42,11 +42,13 @@ function GoalOverviewRead({
   goalId,
   goal,
   compactOverview,
+  onRefresh,
 }: {
   token?: string;
   goalId: string;
   goal?: LoopxGoal;
   compactOverview?: { hideStatus?: boolean; hideObjective?: boolean; hideTodoProgress?: boolean };
+  onRefresh?: () => void;
 }) {
   const [read, setRead] = useState<{ detail: LoopxGoalDetail | null; error: string | null }>({ detail: null, error: null });
   const [revision, setRevision] = useState(0);
@@ -60,7 +62,7 @@ function GoalOverviewRead({
     );
     return () => { active = false; controller.abort(); };
   }, [token, goalId, revision]);
-  if (read.error) return <p className="goal-failure" role="alert">{read.error} <button type="button" className="ghost" onClick={() => setRevision(value => value + 1)}>{t('common.retry')}</button></p>;
+  if (read.error) return <p className="goal-failure" role="alert">{read.error} <button type="button" className="ghost" onClick={() => { setRevision(value => value + 1); onRefresh?.(); }}>{t('common.retry')}</button></p>;
   if (!read.detail) return <p className="goal-empty" role="status">{t('common.loading')}</p>;
   const detail = read.detail;
   const observation = detail.hostTurns;
@@ -102,18 +104,20 @@ function GoalOverviewRead({
       </li>)}</ul>
     </details> : <p>{t('loopx.hostTurns.unavailable')}</p>}
     {recommendation && <p className="goal-detail-recommendation">{recommendation}</p>}
-    <button type="button" className="ghost" onClick={() => setRevision(value => value + 1)}>{t('loopx.goal.refresh')}</button>
+    <button type="button" className="ghost" onClick={() => { setRevision(value => value + 1); onRefresh?.(); }}>{t('loopx.goal.refresh')}</button>
   </div>;
 }
 
 /** Shared in-place Goal details; an unbound Core Goal is a read-only reader. */
-export function GoalDetails({ token, goalId, goal, threads, refreshKey = 0, onBrowseFiles, onOpenConversation, directReader, section = null, reportId = null, onSelectReport, onChanged, compactOverview }: {
+export function GoalDetails({ token, goalId, goal, threads, refreshKey = 0, onBrowseFiles, onOpenConversation, directReader, section = null, reportId = null, onSectionChange, onSelectReport, onChanged, compactOverview }: {
   token?: string; goalId: string; goal?: LoopxGoal; threads: Thread[]; refreshKey?: number;
   onBrowseFiles: (threadId: string) => void; onOpenConversation?: () => void;
   directReader?: boolean;
   /** The section a link named, open from the start. */
   section?: GoalSection | null;
   reportId?: string | null;
+  /** Called when the direct reader changes to a hash-addressable GoalSection (user click or auto-focus). */
+  onSectionChange?: (section: GoalSection) => void;
   onSelectReport?: (todoId: string | null) => void;
   onChanged?: () => void;
   /** Suppress overview lines already shown in a surrounding sidebar header/summary. */
@@ -122,28 +126,44 @@ export function GoalDetails({ token, goalId, goal, threads, refreshKey = 0, onBr
   const bound = goalConversation(goalId, threads);
   const boundRef = useRef(bound);
   boundRef.current = bound;
+  const sectionRef = useRef(section);
+  sectionRef.current = section;
+  const reportIdRef = useRef(reportId);
+  reportIdRef.current = reportId;
+  const onSectionChangeRef = useRef(onSectionChange);
+  onSectionChangeRef.current = onSectionChange;
   const [localRefresh, setLocalRefresh] = useState(0);
+  const [probeRefresh, setProbeRefresh] = useState(0);
   const [selectedReportId, setSelectedReportId] = useState<string | null>(reportId ?? null);
   const [reportsFocused, setReportsFocused] = useState(section === 'reports' || Boolean(reportId));
   const [activeSection, setActiveSection] = useState<GoalDetailTabId>(reportId ? 'reports' : section ?? 'overview');
   const [conversationsMounted, setConversationsMounted] = useState(
     () => (reportId ? 'reports' : section ?? 'overview') === 'conversations',
   );
-  const [hasExternalSessions, setHasExternalSessions] = useState(false);
+  const [externalSessionsProbe, setExternalSessionsProbe] = useState<OriginalConversationsProbe | null>(null);
   const [reportOpenNonce, setReportOpenNonce] = useState(0);
   const userSelectedRef = useRef(false);
+  const autoFocusAllowedRef = useRef(true);
   const prevGoalIdRef = useRef(goalId);
+  const prevReportIdRef = useRef(reportId);
+  if (prevGoalIdRef.current !== goalId) {
+    autoFocusAllowedRef.current = true;
+  }
 
   useEffect(() => {
     const initialSection: GoalDetailTabId = reportId ? 'reports' : section ?? 'overview';
     const goalChanged = prevGoalIdRef.current !== goalId;
+    const reportChanged = prevReportIdRef.current !== reportId;
     prevGoalIdRef.current = goalId;
+    prevReportIdRef.current = reportId;
     userSelectedRef.current = false;
-    setSelectedReportId(reportId ?? null);
+    if (goalChanged || reportChanged) {
+      setSelectedReportId(reportId ?? null);
+    }
     setActiveSection(initialSection);
     if (goalChanged) {
       setConversationsMounted(initialSection === 'conversations');
-      setHasExternalSessions(false);
+      setExternalSessionsProbe(null);
     } else if (initialSection === 'conversations') {
       setConversationsMounted(true);
     }
@@ -153,22 +173,28 @@ export function GoalDetails({ token, goalId, goal, threads, refreshKey = 0, onBr
   const registeredAgentsKey = goal?.registeredAgents?.join('\0') ?? '';
   useEffect(() => {
     if (!directReader || !registeredAgentsKey) {
-      setHasExternalSessions(false);
+      setExternalSessionsProbe(null);
+      return;
+    }
+    // Deep links into conversations already mount OriginalConversations directly; skip duplicate directory probe.
+    if (sectionRef.current === 'conversations') {
       return;
     }
     const controller = new AbortController();
-    void hasOriginalConversations(goalId, goal?.registeredAgents, token, controller.signal).then((found) => {
+    void probeOriginalConversations(goalId, goal?.registeredAgents, token, controller.signal).then((status) => {
       if (controller.signal.aborted) return;
-      setHasExternalSessions(found);
-      // Only auto-focus external runs when no local main thread exists and no explicit section was requested.
-      if (found && !boundRef.current && !section && !reportId && !userSelectedRef.current) {
+      setExternalSessionsProbe(status);
+      // Only auto-focus external runs on initial open when no local main thread exists and no explicit section was requested.
+      if (status === 'available' && autoFocusAllowedRef.current && !boundRef.current && !sectionRef.current && !reportIdRef.current && !userSelectedRef.current) {
+        autoFocusAllowedRef.current = false;
         setConversationsMounted(true);
         setActiveSection('conversations');
+        onSectionChangeRef.current?.('conversations');
       }
     });
     return () => controller.abort();
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [directReader, goalId, token, registeredAgentsKey, section, reportId]);
+  }, [directReader, goalId, token, registeredAgentsKey, refreshKey, localRefresh, probeRefresh]);
 
   const handleMutated = () => {
     setLocalRefresh(v => v + 1);
@@ -178,12 +204,24 @@ export function GoalDetails({ token, goalId, goal, threads, refreshKey = 0, onBr
     userSelectedRef.current = true;
     if (id === 'conversations') setConversationsMounted(true);
     setActiveSection(id);
+    if (directReader && id !== 'controller-profile') {
+      onSectionChangeRef.current?.(id);
+    }
   };
 
   const showControllerProfile = Boolean(bound?.loopx && (bound.agent === 'codex' || bound.loopx.goalAgentId === 'codex'));
   const sections: { id: GoalDetailTabId; label: string; open: boolean; body: ReactNode }[] = [
     { id: 'overview', label: t('loopx.tabOverview'), open: section === 'overview', body: (
-      <GoalOverviewRead token={token} goalId={goalId} goal={goal} compactOverview={compactOverview} />
+      <GoalOverviewRead
+        token={token}
+        goalId={goalId}
+        goal={goal}
+        compactOverview={compactOverview}
+        onRefresh={() => {
+          autoFocusAllowedRef.current = false;
+          setProbeRefresh(v => v + 1);
+        }}
+      />
     ) },
     ...(showControllerProfile && bound?.loopx ? [{
       id: 'controller-profile' as const,
@@ -228,7 +266,12 @@ export function GoalDetails({ token, goalId, goal, threads, refreshKey = 0, onBr
   const primarySections = DIRECT_PRIMARY_TABS
     .map(id => sections.find(item => item.id === id))
     .filter((item): item is (typeof sections)[number] => Boolean(item));
-  const showConversationsInMenu = hasExternalSessions || section === 'conversations' || activeSection === 'conversations' || conversationsMounted;
+  const showConversationsInMenu =
+    externalSessionsProbe === 'available'
+    || externalSessionsProbe === 'error'
+    || section === 'conversations'
+    || activeSection === 'conversations'
+    || conversationsMounted;
   const overflowSections = sections.filter(item =>
     !DIRECT_PRIMARY_TABS.includes(item.id)
     && (item.id !== 'conversations' || showConversationsInMenu),
@@ -278,6 +321,7 @@ export function GoalDetails({ token, goalId, goal, threads, refreshKey = 0, onBr
                     role="menuitemradio"
                     aria-checked={selected}
                     data-testid={`managed-goal-more-${item.id}`}
+                    data-probe-status={item.id === 'conversations' ? (externalSessionsProbe ?? 'idle') : undefined}
                     className={`managed-goal-more-item${selected ? ' is-selected' : ''}`}
                     onClick={() => {
                       selectDirectSection(item.id);

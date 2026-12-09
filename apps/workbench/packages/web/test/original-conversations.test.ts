@@ -5,6 +5,7 @@ import {
   OriginalTaskDeclined,
   originalConversations,
   originalHistory,
+  probeOriginalConversations,
   readOriginalHistory,
   originalOarStatus,
   originalTaskTurn,
@@ -554,4 +555,52 @@ test('OriginalConversations pauses polling when active=false and resumes with tr
   assert.ok(fetchCount > fetchesWhileHidden, 'returning to conversations immediately refreshes');
   assert.equal(ui.root.findAll(node => node.type === 'li').length, 2);
   assert.equal(activeTimers().length, 1, 'poll timer resumes when visible again');
+});
+
+test('probeOriginalConversations distinguishes available, confirmed empty, and Core read failure without swallowing errors', async ctx => {
+  assert.equal(await probeOriginalConversations('goal', undefined, 'tok', signal), 'empty');
+  assert.equal(await probeOriginalConversations('goal', ['  ', ''], 'tok', signal), 'empty');
+
+  const aborted = new AbortController();
+  aborted.abort();
+  assert.equal(await probeOriginalConversations('goal', ['writer'], 'tok', aborted.signal), 'error');
+
+  let mode: 'empty' | 'error' | 'partial-error' | 'recovered-second' = 'empty';
+  ctx.mock.method(globalThis, 'fetch', async (url: string) => {
+    if (mode === 'error') {
+      return Response.json({ ok: false, error: 'upstream unavailable' }, { status: 503 });
+    }
+    if (mode === 'partial-error') {
+      if (url.includes('managed_agent_id=writer')) {
+        return Response.json({ ...directory, sessions: [] });
+      }
+      return Response.json({ ok: false, error: 'timeout' }, { status: 504 });
+    }
+    if (mode === 'recovered-second') {
+      if (url.includes('managed_agent_id=broken')) {
+        return Response.json({ ok: false, error: 'unavailable' }, { status: 503 });
+      }
+      return Response.json(directory);
+    }
+    return Response.json({ ...directory, sessions: [] });
+  });
+
+  assert.equal(await probeOriginalConversations('goal', ['writer'], 'tok', signal), 'empty');
+
+  mode = 'error';
+  assert.equal(await probeOriginalConversations('goal', ['writer'], 'tok', signal), 'error');
+
+  mode = 'partial-error';
+  assert.equal(
+    await probeOriginalConversations('goal', ['writer', 'reviewer'], 'tok', signal),
+    'error',
+    'partial read failure must not collapse into confirmed empty',
+  );
+
+  mode = 'recovered-second';
+  assert.equal(
+    await probeOriginalConversations('goal', ['broken', 'writer'], 'tok', signal),
+    'available',
+    'confirmed session on a healthy agent still resolves available',
+  );
 });

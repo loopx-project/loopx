@@ -57,25 +57,30 @@ export async function originalConversations(goalId: string, agentId: string, tok
   });
 }
 
-/** Lightweight read-only probe: true iff at least one registered agent has an active Core session. */
-export async function hasOriginalConversations(
+export type OriginalConversationsProbe = 'available' | 'empty' | 'error';
+
+/** Lightweight read-only probe distinguishing active Core sessions, confirmed empty, and read failure. */
+export async function probeOriginalConversations(
   goalId: string,
   agents: readonly string[] | undefined,
   token: string | undefined,
   signal: AbortSignal,
-): Promise<boolean> {
-  if (!agents?.length) return false;
+): Promise<OriginalConversationsProbe> {
+  if (!agents?.length) return 'empty';
   const unique = [...new Set(agents.map((id) => id.trim()).filter(Boolean))];
+  if (!unique.length) return 'empty';
+  let failed = false;
   for (const agentId of unique) {
-    if (signal.aborted) return false;
+    if (signal.aborted) return 'error';
     try {
       const rows = await originalConversations(goalId, agentId, token, signal);
-      if (rows.length > 0) return true;
+      if (rows.length > 0) return 'available';
     } catch {
-      if (signal.aborted) return false;
+      if (signal.aborted) return 'error';
+      failed = true;
     }
   }
-  return false;
+  return failed ? 'error' : 'empty';
 }
 
 export async function originalHistory(target: OriginalConversation, token: string | undefined, signal: AbortSignal) {
