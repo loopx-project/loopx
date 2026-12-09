@@ -147,6 +147,70 @@ def _observed_for_rules(
     return observations
 
 
+def _visible_run_usage(
+    runtime_root: Path, goal_id: str, tracked: dict[str, set[str]],
+) -> dict[str, dict[str, float]]:
+    """Usage rows the authoritative index already holds for tracked runs.
+
+    A settled reservation releases headroom only once the run's own row is
+    visible with the settled amount; until then the caller keeps the hold.
+    Only pending settlement run ids are tracked, so the payload stays bounded.
+    """
+    if not tracked:
+        return {}
+    index_path = runtime_root / "goals" / goal_id / "runs" / "index.jsonl"
+    if not index_path.is_file():
+        return {}
+    try:
+        snapshot = load_index_snapshot(
+            index_path,
+            tolerate_undecodable=True,
+            runs_dir=index_path.parent,
+            goal_id=goal_id,
+        )
+    except (OSError, ValueError):
+        return {}
+    visible: dict[str, dict[str, float]] = {}
+    for record in snapshot.records:
+        run_id = record.get("run_id")
+        if not isinstance(run_id, str) or run_id not in tracked:
+            continue
+        try:
+            sample = collect_usage_for_run(record)
+        except UsageRowError:
+            continue
+        if sample is None:
+            continue
+        amounts = visible.setdefault(run_id, {})
+        if "tokens" in tracked[run_id]:
+            amounts["tokens"] = float(sample.input_tokens + sample.output_tokens)
+        if "usd" in tracked[run_id] and sample.cost_usd is not None:
+            amounts["usd"] = float(sample.cost_usd)
+    return visible
+
+
+def _pending_settlement_runs(readback: dict[str, Any]) -> dict[str, set[str]]:
+    """Run ids whose settled usage has not yet appeared in the index."""
+    tracked: dict[str, set[str]] = {}
+    for reservation in readback.get("outstanding_reserved") or []:
+        if not isinstance(reservation, dict):
+            continue
+        run_id = reservation.get("run_id")
+        if not run_id or reservation.get("usage_visible") is not False:
+            continue
+        tracked.setdefault(str(run_id), set()).add(str(reservation.get("unit")))
+    return tracked
+
+
+def _reservation_unit(readback: dict[str, Any], request_id: str | None) -> str | None:
+    for reservation in readback.get("outstanding_reserved") or []:
+        if isinstance(reservation, dict) and reservation.get("request_id") == request_id:
+            unit = reservation.get("unit")
+            if isinstance(unit, str):
+                return unit
+    return None
+
+
 def _rule_bindings(rules: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
     """Pin each observation to the policy revision it was measured against.
 
@@ -252,6 +316,10 @@ def register_spend_ceiling_command(subparsers: Any, add_format: Any) -> None:
         help="Release a reservation with recorded terminal evidence.",
     )
     p.add_argument("--request-id", help="Reservation identity for admit, settle and release.")
+    p.add_argument(
+        "--run-id",
+        help="Run whose usage row books the --settle amount; required for --settle.",
+    )
     p.add_argument("--actual-amount", type=float, help="Actual spend for --settle.")
     p.add_argument(
         "--terminal-evidence",
@@ -321,6 +389,8 @@ def handle_spend_ceiling_command(
                 raise ValueError(f"--{operation_flag} requires --request-id")
             if operation_flag == "settle" and args.actual_amount is None:
                 raise ValueError("--settle requires --actual-amount")
+            if operation_flag == "settle" and args.run_id is None:
+                raise ValueError("--settle requires --run-id")
             if args.terminal_evidence is None:
                 raise ValueError(f"--{operation_flag} requires --terminal-evidence")
             operation = operation_flag
@@ -409,6 +479,11 @@ def handle_spend_ceiling_command(
                         root, args.goal_id, rules
                     )
                     payload["rule_bindings"] = _rule_bindings(rules)
+                tracked = _pending_settlement_runs(readback)
+                if tracked:
+                    payload["visible_run_usage"] = _visible_run_usage(
+                        root, args.goal_id, tracked
+                    )
             if args.launch_bound_amount is not None:
                 payload["launch_bound"] = {
                     "unit": args.launch_bound_unit or args.observed_unit or rule_unit,
@@ -427,6 +502,20 @@ def handle_spend_ceiling_command(
             )
             if operation == "settle":
                 payload["actual_amount"] = args.actual_amount
+                payload["run_id"] = args.run_id
+                readback = effect_runtime_result(
+                    "quota.spend_ceiling.manage",
+                    {"runtime_root": str(root), "goal_id": args.goal_id,
+                     "agent_id": args.agent_id, "operation": "read"},
+                    retry_safe=True,
+                )
+                tracked = _pending_settlement_runs(readback)
+                unit = _reservation_unit(readback, args.request_id)
+                if unit is not None:
+                    tracked.setdefault(str(args.run_id), set()).add(unit)
+                visible = _visible_run_usage(root, args.goal_id, tracked)
+                if visible:
+                    payload["visible_run_usage"] = visible
         result = effect_runtime_result(
             "quota.spend_ceiling.manage",
             payload,

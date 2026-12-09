@@ -262,15 +262,82 @@ test("admit writes a reservation, replays it, and settle detects a breach", () =
   assert.equal((read.outstanding_reserved as unknown[]).length, 1);
   const settled = await manageSpendCeiling({
     runtime_root: root, goal_id: goal, operation: "settle", request_id: "req-1",
-    actual_amount: 75, terminal_evidence: "run usage row appended",
+    run_id: "run-1", actual_amount: 75, terminal_evidence: "run usage row appended",
   });
   assert.equal((settled.reservation as Record<string, unknown>).state, "breached");
   assert.equal(settled.reason_code, "spend_reservation_breach");
   const replayed = await manageSpendCeiling({
     runtime_root: root, goal_id: goal, operation: "settle", request_id: "req-1",
-    actual_amount: 75, terminal_evidence: "run usage row appended",
+    run_id: "run-1", actual_amount: 75, terminal_evidence: "run usage row appended",
   });
   assert.equal(replayed.replayed, true);
+}));
+
+test("a settled reservation keeps headroom until its run usage is visible", () => withRoot(async root => {
+  await manageSpendCeiling({
+    runtime_root: root, goal_id: goal, operation: "configure", execute: true,
+    unit: "tokens", mode: "hard", window: "24h", amount: 100,
+    owner_reference: "owner", expected_revision: 0,
+  });
+  const admitted = await manageSpendCeiling({
+    runtime_root: root, goal_id: goal, operation: "admit", request_id: "req-lag",
+    observations: {"": {unit: "tokens", observed: 20, coverage: "complete"}},
+    launch_bound: {unit: "tokens", amount: 50, source: "host", readback_id: "r1"},
+  });
+  assert.equal((admitted.decision as Record<string, unknown>).headroom_before, 80);
+  const settled = await manageSpendCeiling({
+    runtime_root: root, goal_id: goal, operation: "settle", request_id: "req-lag",
+    run_id: "run-lag", actual_amount: 50, terminal_evidence: "host run captured",
+  });
+  assert.equal((settled.reservation as Record<string, unknown>).usage_visible, false);
+  // The usage row has not reached the index yet: the settled actual still holds.
+  const lagging = await manageSpendCeiling({
+    runtime_root: root, goal_id: goal, operation: "preview",
+    observations: {"": {unit: "tokens", observed: 20, coverage: "complete"}},
+  });
+  assert.equal((lagging.decision as Record<string, unknown>).headroom_before, 30);
+  // The run's row is visible now: the hold releases and the aggregate counts it.
+  const caughtUp = await manageSpendCeiling({
+    runtime_root: root, goal_id: goal, operation: "preview",
+    observations: {"": {unit: "tokens", observed: 70, coverage: "complete"}},
+    visible_run_usage: {"run-lag": {tokens: 50}},
+  });
+  assert.equal((caughtUp.decision as Record<string, unknown>).headroom_before, 30);
+  const followUp = await manageSpendCeiling({
+    runtime_root: root, goal_id: goal, operation: "admit", request_id: "req-next",
+    observations: {"": {unit: "tokens", observed: 70, coverage: "complete"}},
+    visible_run_usage: {"run-lag": {tokens: 50}},
+    launch_bound: {unit: "tokens", amount: 20, source: "host", readback_id: "r2"},
+  });
+  assert.equal((followUp.decision as Record<string, unknown>).decision, "admit");
+  const read = await manageSpendCeiling({runtime_root: root, goal_id: goal, operation: "read"});
+  const outstanding = read.outstanding_reserved as Array<Record<string, unknown>>;
+  assert.deepEqual(outstanding.map(r => r.request_id), ["req-next"]);
+}));
+
+test("settlement rejects an actual amount the run's usage does not back", () => withRoot(async root => {
+  await manageSpendCeiling({
+    runtime_root: root, goal_id: goal, operation: "configure", execute: true,
+    unit: "tokens", mode: "hard", window: "24h", amount: 100,
+    owner_reference: "owner", expected_revision: 0,
+  });
+  await manageSpendCeiling({
+    runtime_root: root, goal_id: goal, operation: "admit", request_id: "req-mismatch",
+    observations: {"": {unit: "tokens", observed: 20, coverage: "complete"}},
+    launch_bound: {unit: "tokens", amount: 50, source: "host", readback_id: "r1"},
+  });
+  await assert.rejects(
+    () => manageSpendCeiling({
+      runtime_root: root, goal_id: goal, operation: "settle", request_id: "req-mismatch",
+      run_id: "run-mismatch", actual_amount: 50,
+      visible_run_usage: {"run-mismatch": {tokens: 40}},
+      terminal_evidence: "host run captured",
+    }),
+    /does not match the run's measured usage/,
+  );
+  const read = await manageSpendCeiling({runtime_root: root, goal_id: goal, operation: "read"});
+  const outstanding = read.outstanding_reserved as Array<Record<string, unknown>>;
+  assert.equal(outstanding[0].state, "reserved");
 }));
 
 test("a second admission is denied while an unmatched reservation holds headroom", () => withRoot(async root => {
@@ -453,7 +520,7 @@ test("a soft admission settles without claiming a bound was breached", () => wit
   assert.equal((admitted.reservation as Record<string, unknown>).bounded, false);
   const settled = await manageSpendCeiling({
     runtime_root: root, goal_id: goal, operation: "settle", request_id: "soft-settle",
-    actual_amount: 10, terminal_evidence: "run usage row appended",
+    run_id: "run-soft", actual_amount: 10, terminal_evidence: "run usage row appended",
   });
   assert.equal(settled.reason_code, undefined);
   assert.equal((settled.reservation as Record<string, unknown>).state, "settled");

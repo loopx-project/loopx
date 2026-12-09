@@ -59,6 +59,12 @@ type Reservation = {
   created_at: string;
   terminal_evidence: string | null;
   actual: number | null;
+  /** The run whose authoritative usage row books this settlement. */
+  run_id: string | null;
+  /** False while the settlement's run is not yet visible in the measured
+   * index; the actual amount keeps occupying headroom until it is, so a
+   * preview can never count neither the hold nor the spend. */
+  usage_visible: boolean;
   /** The typed decision that admitted this request. A replay of the same
    * request returns it unchanged instead of reconstructing a weaker answer. */
   decision: SpendDecision | null;
@@ -170,6 +176,50 @@ function storedDecision(value: unknown, goal: string, agentId: string | null): S
   };
 }
 
+/** Per-run measured usage the caller just read from the authoritative index.
+ * Only run ids of pending settlements are tracked, so the payload stays
+ * bounded; this pins settlement occupancy to the same run instead of the
+ * aggregate window total. */
+type VisibleRunUsage = Record<string, Partial<Record<SpendUnit, number>>>;
+
+function visibleRunUsage(value: unknown): VisibleRunUsage {
+  if (value == null) return {};
+  const p = requireJsonObject(value, "visible run usage");
+  const out: VisibleRunUsage = {};
+  for (const [key, raw] of Object.entries(p)) {
+    const runId = text(key, "run_id");
+    const entry = requireJsonObject(raw, "visible run usage");
+    const amounts: Partial<Record<SpendUnit, number>> = {};
+    if (entry.tokens != null) {
+      amounts.tokens = nonNegativeSpend(entry.tokens, "tokens", "run token usage");
+    }
+    if (entry.usd != null) {
+      amounts.usd = nonNegativeSpend(entry.usd, "usd", "run cost usage");
+    }
+    out[runId] = amounts;
+  }
+  return out;
+}
+
+function measuredAmount(usage: VisibleRunUsage, runId: string | null,
+  unitValue: SpendUnit): number | null {
+  if (runId === null) return null;
+  const measured = usage[runId]?.[unitValue];
+  return measured === undefined ? null : measured;
+}
+
+/** Settlement is the measurement commit point; a settled reservation releases
+ * its hold only once the run's own usage row is visible with the settled
+ * amount. Until then it keeps occupying headroom. */
+function confirmSettlements(store: Store, usage: VisibleRunUsage): void {
+  for (const r of store.reservations) {
+    if (r.usage_visible || r.actual == null) continue;
+    if (r.state !== "settled" && r.state !== "breached") continue;
+    const measured = measuredAmount(usage, r.run_id, r.unit);
+    if (measured !== null && measured === r.actual) r.usage_visible = true;
+  }
+}
+
 type RuleBinding = {
   revision: number;
   window: SpendWindow;
@@ -273,6 +323,11 @@ function decode(value: unknown, goal: string): Store {
       created_at: text(r.created_at, "created_at"),
       terminal_evidence: r.terminal_evidence == null ? null : text(r.terminal_evidence, "terminal_evidence"),
       actual: r.actual == null ? null : nonNegativeSpend(r.actual, u, "actual"),
+      run_id: r.run_id == null ? null : text(r.run_id, "run_id"),
+      // Records written before settlement visibility tracking have no flag;
+      // they already released at settlement and keep that legacy behavior.
+      usage_visible: r.usage_visible === undefined
+        ? true : requireBoolean(r.usage_visible, "usage_visible"),
       // Older reservations predate the record; they keep the legacy replay.
       decision: r.decision == null ? null : storedDecision(r.decision, goal, agentId),
     };
@@ -290,18 +345,30 @@ async function load(path: string, goal: string): Promise<Store> {
   }
 }
 
+/** Headroom a reservation still consumes: the original bound while in flight,
+ * and the settled actual until the run's authoritative usage is visible. */
+function heldByReservation(r: Reservation): number {
+  if (r.state === "reserved") return r.amount;
+  return r.actual ?? r.amount;
+}
+
+function consumesHeadroom(r: Reservation): boolean {
+  return r.state === "reserved"
+    || ((r.state === "settled" || r.state === "breached") && !r.usage_visible);
+}
+
 export function outstandingReservation(s: Store, unitValue: SpendUnit, agentId: string | null): number {
   return s.reservations
-    .filter(r => r.state === "reserved" && r.unit === unitValue
+    .filter(r => consumesHeadroom(r) && r.unit === unitValue
       && (r.agent_id === null || r.agent_id === agentId))
-    .reduce((sum, r) => sum + r.amount, 0);
+    .reduce((sum, r) => sum + heldByReservation(r), 0);
 }
 
 function outstandingForRule(reservations: Reservation[], rule: Rule): number {
   return reservations
-    .filter(r => r.state === "reserved" && r.unit === rule.unit
+    .filter(r => consumesHeadroom(r) && r.unit === rule.unit
       && (rule.agent_id === null || r.agent_id === rule.agent_id))
-    .reduce((sum, r) => sum + r.amount, 0);
+    .reduce((sum, r) => sum + heldByReservation(r), 0);
 }
 
 export function applicableSpendRule(rules: Rule[], agentId: string | null): Rule | null {
@@ -519,6 +586,7 @@ function reservationView(r: Reservation): JsonObject {
   return {
     request_id: r.request_id, agent_id: r.agent_id, unit: r.unit, amount: r.amount,
     state: r.state, bounded: r.bounded, actual: r.actual,
+    run_id: r.run_id, usage_visible: r.usage_visible,
     terminal_evidence: r.terminal_evidence, created_at: r.created_at,
   };
 }
@@ -573,7 +641,7 @@ function projection(store: Store, s: {goal_id: string; agent_id: string | null})
     // A Goal read must show every reservation that consumes the Goal ceiling,
     // including the ones held through an agent rule.
     outstanding_reserved: store.reservations
-      .filter(r => r.state === "reserved"
+      .filter(r => consumesHeadroom(r)
         && (r.agent_id === null || s.agent_id === null || r.agent_id === s.agent_id))
       .map(reservationView),
   };
@@ -609,6 +677,7 @@ export async function manageSpendCeiling(p: JsonObject): Promise<JsonObject> {
       // change in that gap must not grade old usage against the new window.
       assertRuleBindings(ruleBindings(p.rule_bindings), rules);
       const observed = observations(p.observations, rules);
+      confirmSettlements(store, visibleRunUsage(p.visible_run_usage));
       const units = new Set(rules.map(r => r.unit));
       const bound = launchBound(p.launch_bound, units.size === 1 ? [...units][0] : null);
       const decision = evaluateSpendDecision({
@@ -627,6 +696,7 @@ export async function manageSpendCeiling(p: JsonObject): Promise<JsonObject> {
         unit: heldUnit, amount: bound ? bound.amount : 0,
         bounded: bound !== null, state: "reserved",
         created_at: new Date().toISOString(), terminal_evidence: null, actual: null,
+        run_id: null, usage_visible: false,
         decision,
       };
       store.reservations = [...store.reservations, reservation];
@@ -650,10 +720,21 @@ export async function manageSpendCeiling(p: JsonObject): Promise<JsonObject> {
         const actual = nonNegativeSpend(
           p.actual_amount, reservation.unit, "actual_amount");
         const evidence = text(p.terminal_evidence, "terminal_evidence");
+        // Settlement books the run's usage, so it must name the run. The hold
+        // survives until that run's row is visible in the measured index.
+        const runId = text(p.run_id, "run_id");
+        const usage = visibleRunUsage(p.visible_run_usage);
+        const measured = measuredAmount(usage, runId, reservation.unit);
+        if (measured !== null && measured !== actual) {
+          fail("settled actual_amount does not match the run's measured usage");
+        }
+        reservation.run_id = runId;
         reservation.actual = actual;
         reservation.terminal_evidence = evidence;
+        reservation.usage_visible = actual === 0 || measured === actual;
         reservation.state = reservation.bounded && actual > reservation.amount
           ? "breached" : "settled";
+        confirmSettlements(store, usage);
         if (reservation.state === "breached") {
           await atomicWriteJson(path, store);
           return {...projection(store, s), reservation: reservationView(reservation),

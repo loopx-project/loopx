@@ -338,3 +338,69 @@ def test_stale_rule_bindings_are_rejected_before_the_reservation_write(tmp_path:
     _, after = _cli(tmp_path, root, ["spend-ceiling", "--goal-id", GOAL_ID])
     assert after["outstanding_reserved"] == []
     assert after["configuration_revision"] == readback["configuration_revision"] + 1
+
+
+def test_settle_keeps_headroom_until_the_run_usage_is_visible(tmp_path: Path) -> None:
+    rows = [_run("prior", ago=timedelta(hours=2), usage=_usage(input_tokens=20))]
+    root = _runtime(tmp_path, rows)
+    _configure(tmp_path, root, [{"amount": 100}])
+
+    rc, admitted = _cli(tmp_path, root, [
+        "spend-ceiling", "--goal-id", GOAL_ID, "--admit", "--request-id", "req-lag",
+        "--launch-bound-amount", "50", "--launch-bound-unit", "tokens",
+        "--launch-bound-source", "host", "--launch-bound-readback-id", "rb-1",
+    ])
+    assert rc == 0, admitted
+    assert admitted["decision"]["headroom_before"] == 80
+
+    rc, settled = _cli(tmp_path, root, [
+        "spend-ceiling", "--goal-id", GOAL_ID, "--settle", "--request-id", "req-lag",
+        "--run-id", "run-lag", "--actual-amount", "50",
+        "--terminal-evidence", "host run captured",
+    ])
+    assert rc == 0, settled
+    assert settled["reservation"]["usage_visible"] is False
+
+    rc, lagging = _cli(tmp_path, root, ["spend-ceiling", "--goal-id", GOAL_ID, "--preview"])
+    assert rc == 0, lagging
+    assert lagging["decision"]["headroom_before"] == 30
+
+    index = root / "goals" / GOAL_ID / "runs" / "index.jsonl"
+    with index.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(
+            _run("run-lag", ago=timedelta(0), usage=_usage(input_tokens=50))) + "\n")
+
+    rc, caught_up = _cli(tmp_path, root, ["spend-ceiling", "--goal-id", GOAL_ID, "--preview"])
+    assert rc == 0, caught_up
+    assert caught_up["decision"]["headroom_before"] == 30
+
+    rc, follow_up = _cli(tmp_path, root, [
+        "spend-ceiling", "--goal-id", GOAL_ID, "--admit", "--request-id", "req-next",
+        "--launch-bound-amount", "20", "--launch-bound-unit", "tokens",
+        "--launch-bound-source", "host", "--launch-bound-readback-id", "rb-2",
+    ])
+    assert rc == 0, follow_up
+    assert follow_up["decision"]["decision"] == "admit", follow_up["decision"]
+    _, readback = _cli(tmp_path, root, ["spend-ceiling", "--goal-id", GOAL_ID])
+    assert [r["request_id"] for r in readback["outstanding_reserved"]] == ["req-next"]
+
+
+def test_settle_rejects_an_amount_the_run_usage_does_not_match(tmp_path: Path) -> None:
+    rows = [_run("run-mismatch", ago=timedelta(hours=1), usage=_usage(input_tokens=40))]
+    root = _runtime(tmp_path, rows)
+    _configure(tmp_path, root, [{"amount": 100}])
+    rc, admitted = _cli(tmp_path, root, [
+        "spend-ceiling", "--goal-id", GOAL_ID, "--admit", "--request-id", "req-mismatch",
+        "--launch-bound-amount", "50", "--launch-bound-unit", "tokens",
+        "--launch-bound-source", "host", "--launch-bound-readback-id", "rb-1",
+    ])
+    assert rc == 0, admitted
+    rc, settled = _cli(tmp_path, root, [
+        "spend-ceiling", "--goal-id", GOAL_ID, "--settle", "--request-id", "req-mismatch",
+        "--run-id", "run-mismatch", "--actual-amount", "50",
+        "--terminal-evidence", "host run captured",
+    ])
+    assert rc == 1, settled
+    assert "does not match the run's measured usage" in settled["error"]
+    _, readback = _cli(tmp_path, root, ["spend-ceiling", "--goal-id", GOAL_ID])
+    assert readback["outstanding_reserved"][0]["state"] == "reserved"
