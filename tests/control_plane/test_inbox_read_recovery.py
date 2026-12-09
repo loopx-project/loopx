@@ -1,5 +1,6 @@
-"""A terminated native reader can replay a partially supplied page."""
+"""Peer Inbox recovery after interrupted delivery or observation."""
 import json
+import os
 import subprocess
 import time
 from pathlib import Path
@@ -77,6 +78,36 @@ def test_native_cli_keeps_exact_receipt_recovery_after_lost_read_response(tmp_pa
     assert all(path.read_bytes() == value for path, value in before.items())
     assert len(list((_root(root) / "reads").glob("*.json"))) == 2
     assert not list((_root(root) / "replies").rglob("*.consumed.json"))
+
+
+def test_peer_request_recovers_after_a_corrupted_goal_lifetime_marker(tmp_path, monkeypatch):
+    from canonical_authority_fixture import isolate_sqlite_runtime, promoted_create_fixture
+    from loopx.control_plane.goals.source_session_registry_state import guard_path
+
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    registry, root, _ = promoted_create_fixture(tmp_path, registered_agents=["source", "worker"])
+    guard = guard_path(registry, "goal-a")
+    marker = guard.with_name(f"{guard.name}.ts-effect.lock")
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.write_bytes(b'{"pid":' + str(os.getpid()).encode("ascii") + b',"token":"truncated-\xc3"}')
+    old = time.time() - 60
+    os.utime(marker, (old, old))
+
+    brief = {
+        "schema_version": "collaboration_brief_v0", "purpose": "Inspect the artifact",
+        "context": "Use the current Goal context", "constraints": [], "inputs": [],
+        "acceptance": ["Return findings"], "return_requirement": "Reply to the source",
+    }
+    args = (root, registry, "goal-a", "source", "worker", "recover-publication", brief)
+    first = request(*args)
+    assert first["ok"] and not first["replayed"]
+    entry, = (_root(root) / "entries").rglob("*.json")
+    original = entry.read_bytes()
+    replay = request(*args)
+    assert replay["ok"] and replay["replayed"] and replay["request_id"] == first["request_id"]
+    assert list((_root(root) / "entries").rglob("*.json")) == [entry]
+    assert entry.read_bytes() == original
+    assert not marker.exists()
 
 
 def test_interrupted_page_preserves_first_receipt_and_finishes_remaining_reads(tmp_path):

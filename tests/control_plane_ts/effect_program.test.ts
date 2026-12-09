@@ -74,6 +74,10 @@ function identityTypes(identity: BoundSettlementIdentity): void {
     const todo: null = identity.todo_id;
     const replan: string = identity.replan_obligation_id;
     void [todo, replan];
+  } else if (identity.binding_kind === "work_lane") {
+    const workLane: string = identity.work_lane_obligation_id;
+    const todo: null = identity.todo_id;
+    void [workLane, todo];
   } else {
     const request: "request" = identity.binding_kind;
     const todo: null = identity.todo_id;
@@ -172,6 +176,7 @@ test("settlement identity makes illegal dual bindings unrepresentable", () => {
   assert.deepEqual(settlementIdentity(identityInput), {
     ...identityInput,
     replan_obligation_id: null,
+    work_lane_obligation_id: null,
     binding_kind: "todo",
     binding_id: "todo",
     effect_id: "goal:agent:todo:turn",

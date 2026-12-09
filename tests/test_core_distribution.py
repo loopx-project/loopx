@@ -1670,10 +1670,15 @@ def test_installed_core_codex_prepares_only_an_admitted_valid_request(core_pytho
     assert original["user_todo_summary"]["gate_open_items"] == []
     assert "monitor_due_items" not in context["agent_todo_summary"]
     assert "gate_open_items" not in context["user_todo_summary"]
-    assert (
-        context["agent_todo_summary"]["first_executable_items"]
-        == original["agent_todo_summary"]["first_executable_items"]
-    )
+    if model_input.get("detail_ref", {}).get("offloaded_pointers"):
+        assert context["agent_todo_summary"]["offloaded"] is True
+        assert context["agent_todo_summary"]["open_count"] == original["agent_todo_summary"]["open_count"]
+        assert "/agent_todo_summary" in model_input["detail_ref"]["offloaded_pointers"]
+    else:
+        assert (
+            context["agent_todo_summary"]["first_executable_items"]
+            == original["agent_todo_summary"]["first_executable_items"]
+        )
     assert context["user_todo_summary"]["work_counts"] == original["user_todo_summary"]["work_counts"]
     assert model_input["source_decision_hash"] == original["contract_binding"]["content_hash"]
     assert replay["replayed"] is True and all(value is False for value in replay["effects"].values())

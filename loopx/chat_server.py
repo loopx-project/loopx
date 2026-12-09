@@ -38,6 +38,7 @@ from .chat.goal_subagent_api import (
     add_goal_subagent_capability,
     add_goal_subagent_routes,
 )
+from .chat.ingress_common import ChatTurnAcceptanceReadError
 from .chat.result_files_api import ChatResultFilesRequestMixin
 from .capabilities.native_chat.model_settings_api import ChatModelSettingsRequestMixin
 from .capabilities.native_chat.queue_api import ChatQueueRequestMixin
@@ -57,6 +58,7 @@ from .chat_manager import (
 from .control_plane.collaboration import conversation_scope
 from .chat.session_open import open_chat_session
 from .chat.ssh_source_api import SshSourceRequestMixin
+from .capabilities.native_chat.turn_feedback import project_native_turn_feedback
 from .chat_store import TERMINAL_EVENT_BY_TURN_STATE, TERMINAL_EVENT_KINDS, ChatSessionStore
 from .capabilities.native_chat.model_settings import normalize_agent_reasoning_effort, normalize_agent_model_id
 from .extensions.lark.private_conversation_api import PrivateConversationRequestMixin, PRIVATE_CONVERSATIONS_PATH
@@ -714,7 +716,7 @@ class ChatRequestHandler(
                              error_code="runtime_error" if exc.error_code == "resume_failed" else exc.error_code,
                              delivery_state="not_delivered", turn_replay_safe=True)
             return
-        except ChatTurnAcceptanceUnavailableError:
+        except (ChatTurnAcceptanceUnavailableError, ChatTurnAcceptanceReadError):
             self._send_error(
                 "Chat turn acceptance is temporarily unavailable.",
                 status=503,
@@ -784,7 +786,13 @@ class ChatRequestHandler(
                 registry=self.server.registry_path, selection=selection,
                 project_history_messages=(lambda messages: media.insert(messages, markers)) if markers else None,
                 project_provider=lambda rows: self._link_history_images(
-                    session_id, session, selection, project_private_reply_history(store, session, rows)))
+                    session_id, session, selection, project_private_reply_history(
+                        store, session, project_native_turn_feedback(
+                            rows, session_id,
+                            lambda sid, tid: (
+                                loader(sid, tid) if callable(loader := getattr(store, "load_turn", None)) else None
+                            ),
+                        ))))
             if markers and "session" in payload:
                 payload["session"] = media.summary(payload["session"], markers)
             self._send_json(payload)

@@ -1044,7 +1044,7 @@ def test_blocked_replan_closes_without_debit_and_retains_scheduled_work(
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("recovery", ["composed_closeout", "invalidated_successor"])
+@pytest.mark.parametrize("recovery", ["composed_closeout", "invalidated_successor", "legacy_receipt"])
 def test_exact_delegation_review_authorizes_successor_and_uses_current_proof(
     tmp_path, isolated_effect, provider, recovery,
 ):
@@ -1080,6 +1080,20 @@ def test_exact_delegation_review_authorizes_successor_and_uses_current_proof(
     identity = original_head["settlement_identity"]
     witness = incoming["request_id"] + ":1"
     assert original["autonomous_replan_obligation"]["triggers"][0]["frontier_revision"] == witness
+    # Pin what the current writer persists. Replay a synthetic pre-upgrade
+    # event through the same CLI and storage paths as a freshly admitted Turn.
+    log_path = runtime / "goals" / GOAL / "rollout-event-log.jsonl"
+    events = [json.loads(row) for row in log_path.read_text().splitlines()]
+    admissions = [event["details"] for event in events
+                  if event["event_kind"] == "quota_should_run" and event["run_id"] == turn]
+    assert len(admissions) == 1
+    details = admissions[0]
+    assert details["semantic_replan_review_trigger_checkpoints"] == f"unlinked_incoming_delegation:{witness}"
+    assert "semantic_replan_review_frontier_revision" not in details
+    if recovery == "legacy_receipt":
+        del details["semantic_replan_review_trigger_checkpoints"]
+        details["semantic_replan_review_frontier_revision"] = witness
+        log_path.write_text("".join(json.dumps(event) + "\n" for event in events))
     receipt = read_heartbeat_settlement(
         runtime, goal_id=GOAL, agent_id=AGENT, todo_id=None, turn_instance_id=turn,
         resolve_original_binding=True, registry_path=registry,
@@ -1096,14 +1110,7 @@ def test_exact_delegation_review_authorizes_successor_and_uses_current_proof(
               "--replan-obligation-id", identity["replan_obligation_id"])
     refused = call(*create, "--turn-instance-id", "unadmitted-turn", expected_code=1)
     assert refused.get("todo_id") is None
-    if "frontier_revision" not in source:
-        # A pre-revision receipt remains readable and cannot create a
-        # delegation-bound Todo without the original source witness.
-        denied = call(*create, "--turn-instance-id", turn, expected_code=1)
-        assert denied.get("todo_id") is None
-        return
-
-    assert source["frontier_revision"] == witness
+    assert source["trigger_checkpoints"] == f"unlinked_incoming_delegation:{witness}"
     successor = call(*create, "--turn-instance-id", turn)
     assert successor["settlement_identity"] == identity
     assert successor["replan_transition"]["outcome"] == "new_runnable_successor"

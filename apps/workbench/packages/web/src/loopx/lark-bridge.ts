@@ -8,6 +8,7 @@
  * and never retries a failed write automatically.
  */
 import { localeTag } from '../i18n';
+import { loopxApiPath } from './host-url';
 
 export type LarkListenerStatus =
   | 'listening'
@@ -319,7 +320,7 @@ async function callBridge<T>(
   };
   if (token) headers.Authorization = `Bearer ${token}`;
   if (init.body !== undefined) headers['Content-Type'] = 'application/json';
-  const res = await fetch(`/api/loopx${corePath}`, {
+  const res = await fetch(loopxApiPath(`/api/loopx${corePath}`), {
     ...init,
     headers: { ...headers, ...(init.headers as Record<string, string> | undefined) },
   });
