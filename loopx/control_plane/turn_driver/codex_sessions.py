@@ -258,6 +258,7 @@ def _store_codex_cli_session(
     require_absent: bool = False,
     checkpoint_artifact_sha256: str | None = None,
     checkpoint_artifact_root: str | None = None,
+    checkpoint_fork_history_sha256: str | None = None,
     checkpoint_context_refresh: dict[str, Any] | None = None,
     checkpoint_model_transition: Mapping[str, str] | None = None,
     expected_document: object = _UNCHECKED_SESSION_DOCUMENT,
@@ -289,6 +290,7 @@ def _store_codex_cli_session(
         prior = _session_document_value(current, lineage=lineage, session_scope=session_scope, host=host)
         retained_source = None
         retained_root = None
+        retained_fork_history = None
         retained_refresh = None
         retained_transition = None
         if prior and (prior.get("session_id"), prior.get("goal_ref"), prior.get("session_profile_digest")) == (
@@ -296,6 +298,7 @@ def _store_codex_cli_session(
         ):
             retained_source = prior.get("checkpoint_artifact_sha256")
             retained_root = prior.get("checkpoint_artifact_root")
+            retained_fork_history = prior.get("checkpoint_fork_history_sha256")
             retained_refresh = prior.get("checkpoint_context_refresh")
             retained_transition = prior.get("checkpoint_model_transition")
         if retained_source is not None:
@@ -308,6 +311,8 @@ def _store_codex_cli_session(
                 raise ValueError("stored checkpoint session source root is invalid")
             if retained_root is not None and checkpoint_artifact_root not in (None, retained_root):
                 raise ValueError("checkpoint session source root cannot change")
+            if retained_fork_history is not None and checkpoint_fork_history_sha256 not in (None, retained_fork_history):
+                raise ValueError("checkpoint fork history cannot change")
             if retained_transition is not None and checkpoint_model_transition not in (None, retained_transition):
                 raise ValueError("checkpoint model transition cannot change")
         transition = checkpoint_model_transition if checkpoint_model_transition is not None else retained_transition
@@ -331,6 +336,7 @@ def _store_codex_cli_session(
             session_file=session_file,
             checkpoint_artifact_sha256=checkpoint_artifact_sha256 or retained_source,
             checkpoint_artifact_root=checkpoint_artifact_root or retained_root,
+            checkpoint_fork_history_sha256=checkpoint_fork_history_sha256 or retained_fork_history,
             checkpoint_context_refresh=refresh_value,
             checkpoint_model_transition=transition,
         )
@@ -410,6 +416,7 @@ def restore_codex_cli_session_if_current(
             session_file=session_file,
             checkpoint_artifact_sha256=valid_prior.get("checkpoint_artifact_sha256"),
             checkpoint_artifact_root=valid_prior.get("checkpoint_artifact_root"),
+            checkpoint_fork_history_sha256=valid_prior.get("checkpoint_fork_history_sha256"),
             checkpoint_context_refresh=valid_prior.get("checkpoint_context_refresh"),
             checkpoint_model_transition=valid_prior.get("checkpoint_model_transition"),
             expected_document=dict(expected_current_document),
@@ -549,10 +556,15 @@ def _write_codex_cli_session(
     session_file: NativeSessionFile = DEFAULT_NATIVE_SESSION_FILE,
     checkpoint_artifact_sha256: str | None = None,
     checkpoint_artifact_root: str | None = None,
+    checkpoint_fork_history_sha256: str | None = None,
     checkpoint_context_refresh: dict[str, Any] | None = None,
     checkpoint_model_transition: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     schema = _host_session_schema(host)
+    if checkpoint_fork_history_sha256 is not None and (
+        not checkpoint_artifact_sha256 or not BARE_SHA256_PATTERN.fullmatch(checkpoint_fork_history_sha256)
+    ):
+        raise ValueError("checkpoint fork history requires a verified source artifact")
     if checkpoint_model_transition is not None:
         validate_checkpoint_model_transition(checkpoint_model_transition)
         if (not checkpoint_artifact_sha256 or
@@ -589,6 +601,8 @@ def _write_codex_cli_session(
                 payload["checkpoint_artifact_sha256"] = checkpoint_artifact_sha256
             if checkpoint_artifact_root is not None:
                 payload["checkpoint_artifact_root"] = checkpoint_artifact_root
+            if checkpoint_fork_history_sha256 is not None:
+                payload["checkpoint_fork_history_sha256"] = checkpoint_fork_history_sha256
             if checkpoint_context_refresh is not None:
                 payload["checkpoint_context_refresh"] = checkpoint_context_refresh
             if checkpoint_model_transition is not None:

@@ -167,7 +167,7 @@ import { machineSummaries, threadMachine, parseThreadLink } from './extensions/p
 import { createThreadFeed } from './extensions/thread-feed';
 import { cachedAgentMarks, cachedThreads, rememberAgentMarks, rememberThreads } from './thread-cache';
 import { cachedAgents, cachedDraft, cachedModels, rememberAgents, rememberDraft, rememberModels } from './host-cache';
-import { clampSidebarWidth, defaultSidebarWidth, forkGroupsByRoot, ownRows, savedSidebarWidth, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, type HostSource } from './sidebar';
+import { clampSidebarWidth, defaultSidebarWidth, forkGroupsByRoot, ownRows, savedSidebarWidth, SIDEBAR_HIDDEN_KEY, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, SIDEBAR_WIDTH_KEY, type HostSource } from './sidebar';
 import { enabledViews, extensionHash, looksLikeExtensionRoute, resolveExtensionRoute } from './extensions/routes';
 import { AgentPicker, type DiscoveredAccount, type DiscoveredAgent, effortsForModel, imagesBlocked, imagesNote, modelName, offeredAgent, resolveModel, speedsForModel, ModelPicker, PermissionPicker, UsageMeter, WorkspacePicker } from './components/Pickers';
 import { Sidebar, SIDEBAR_SHORTCUT } from './components/Sidebar';
@@ -287,10 +287,6 @@ function viewForHash(hash: string, connected: boolean): MainView | null {
   return looksLikeExtensionRoute(hash, CORE_ROUTES) ? 'ext' : null;
 }
 
-/** Whether the thread list is put away on a wide screen. */
-const SIDEBAR_HIDDEN_KEY = 'calli.sidebar.hidden';
-/** The width a person last dragged the desktop thread list to. */
-const SIDEBAR_WIDTH_KEY = 'calli.sidebar.width';
 const SIDEBAR_KEYBOARD_STEP = 16;
 
 /**
@@ -1083,6 +1079,8 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     : null;
   const onGoals = view === 'goals' && !selectedId && !readerGoalId && goalReaderAvailable;
   const readerGoal = readerGoalId ? loopxStatus?.goals.find(goal => goal.goalId === readerGoalId) : undefined;
+  const readerAwaitingInventory = !readerGoal && loopxRead.loading && !hostId
+    && view === 'goals' && goalRequest?.section === 'overview';
   const readerGoalBoundThread = useMemo(
     () => (readerGoalId ? goalConversation(readerGoalId, threads) : null),
     [readerGoalId, threads],
@@ -4682,8 +4680,9 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
           <div key={readerGoalId} className="scroller">
             <article className="managed-goal-page">
               {loopxRead.failure ? <p role="alert">{failureLabel(loopxRead.failure)} <button className="ghost" onClick={loopxRead.reload}>{t('common.retry')}</button></p>
-                : !readerGoal ? <p role="status">{t(loopxStatus ? 'loopx.goal.stateUnavailable' : 'common.loading')}</p>
+                : !readerGoal && !readerAwaitingInventory ? <p role="status">{t(loopxStatus ? 'loopx.goal.stateUnavailable' : 'common.loading')}</p>
                 : <GoalDetails machineAvailable={hostUp && (!hostId || hostsLoaded)} token={token} goalId={readerGoalId} goal={readerGoal} threads={threads}
+                    loadingInventory={readerAwaitingInventory}
                     section={goalRequest?.section ?? null}
                     directReader onChanged={goalsChanged}
                     onSectionChange={view === 'goals' ? (nextSection) => {

@@ -841,6 +841,7 @@ def admit_native_checkpoint_session(env: dict[str, str], unit: Path, expected_sh
         codex_session_profile_digest, select_codex_cli_session,
     )
     from loopx.control_plane.turn_driver.codex_agent_session import CodexAgentSession
+    from loopx.control_plane.turn_driver.checkpoint_fork_evidence import record_verified_checkpoint_fork
 
     if not math.isfinite(timeout) or timeout <= 0:
         raise ValueError("checkpoint session admission timeout must be finite and positive")
@@ -945,12 +946,18 @@ def admit_native_checkpoint_session(env: dict[str, str], unit: Path, expected_sh
             expected = {**native, "config_sha256": hashlib.sha256(config).hexdigest()}
             if binding["session_id"] == native["session_id"] or any(observed[key] != expected[key] for key in keys):
                 raise ValueError("checkpoint admitted native session advanced or differs; use its existing continuation")
-            return {"session_id": binding["session_id"], cursor_key: observed[cursor_key],
+            receipt = {"session_id": binding["session_id"], cursor_key: observed[cursor_key],
                 "visible_history_sha256": observed["visible_history_sha256"], "history_verified": True,
                 "model_calls": 0, "execution_authority_granted": False, "continuation_qualified": False,
                 "destination_goal_ref": wake.goal_ref, "destination_agent_id": lineage["agent_id"],
                 "session_binding_admitted": True, "session_profile_digest": wake.digest,
                 **({"model_transition": transition} if transition is not None else {})}
+            if binding.get("checkpoint_fork_history_sha256") == receipt["visible_history_sha256"]:
+                record_verified_checkpoint_fork(
+                    wake.root, lineage=lineage, goal_ref=wake.goal_ref,
+                    checkpoint_sha256=expected_sha256, host_readback=receipt,
+                )
+            return receipt
     result = fork_native_checkpoint(env, unit, expected_sha256, config_path,
         timeout=max(.1, deadline - time.monotonic()),
         **({"destination_config": destination_config} if destination_config is not None else {}),
@@ -971,8 +978,13 @@ def admit_native_checkpoint_session(env: dict[str, str], unit: Path, expected_sh
         # settings above. Bind the explicitly verified destination profile;
         # ordinary session resumes still require an exact profile match.
         wake._bind_verified_fork(result["session_id"], target_profile, expected_sha256, str(unit),
+            fork_history_sha256=result.get("visible_history_sha256") if result.get("history_verified") is True else None,
             **({"expected_binding": expected_binding} if expected_binding is not None else {}),
             **({"model_transition": transition} if transition is not None else {}))
+        record_verified_checkpoint_fork(
+            wake.root, lineage=lineage, goal_ref=wake.goal_ref,
+            checkpoint_sha256=expected_sha256, host_readback=result,
+        )
     return {**result, **({"model_transition": transition} if transition is not None else {}),
             "destination_goal_ref": wake.goal_ref, "destination_agent_id": lineage["agent_id"],
             "session_binding_admitted": True, "session_profile_digest": wake.digest}

@@ -900,11 +900,13 @@ test('directReader keeps an empty External runs in More only when Core can start
   const saved = globalThis.fetch;
   let renderer: ReactTestRenderer | undefined;
   let executorAvailable = true;
+  let sessionReads = 0;
   const capabilityReads: string[] = [];
   globalThis.fetch = async input => {
     const path = String(input);
     if (path.includes('status.json')) return Response.json(tasks);
     if (path.includes('/api/chat/sessions?')) {
+      sessionReads++;
       return Response.json({ ok: true, schema_version: 'loopx_chat_session_list_v1', goal_id: 'g', managed_agent_id: 'writer', goal_instance_id: null, sessions: [] });
     }
     if (path.includes('/api/chat/capabilities')) {
@@ -920,6 +922,7 @@ test('directReader keeps an empty External runs in More only when Core can start
         goalId: 'g',
         goal: { ...goal, activationState, registeredAgents: ['writer'] },
         threads: [],
+        section: 'overview',
         directReader: true,
         onBrowseFiles() {},
       }));
@@ -934,8 +937,11 @@ test('directReader keeps an empty External runs in More only when Core can start
   };
   try {
     await render('active');
+    assert.equal(sessionReads, 0, 'a cold explicit Overview does not read the session directory');
+    assert.equal(capabilityReads.length, 0, 'a cold explicit Overview does not discover executors');
     assert.equal(renderer!.root.findByProps({ 'data-testid': 'managed-goal-tab-overview' }).props['aria-current'], 'page', 'launch availability never auto-focuses External runs');
     assert.ok((await openMore()).includes(t('loopx.original.title')), 'an available executor keeps External runs reachable');
+    assert.equal(sessionReads, 1, 'More discovers the directory once');
     await act(async () => { renderer!.root.findByProps({ 'data-testid': 'managed-goal-more-conversations' }).props.onClick(); await tick(); await tick(); });
     assert.equal(renderer!.root.findAllByProps({ 'data-managed-start': 'true' }).length, 1, 'External runs opens on the managed launcher');
     await act(async () => renderer?.unmount());

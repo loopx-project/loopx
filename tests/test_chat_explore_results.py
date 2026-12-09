@@ -9,9 +9,11 @@ from urllib.request import Request, urlopen
 
 import pytest
 
+from loopx.capabilities.explore import measurements as measurement_transport
+
 from loopx.capabilities.explore.result_log import (
     append_explore_result_event, build_explore_finding_event, build_explore_node_event,
-    explore_result_log_path,
+    explore_result_log_path, read_recent_explore_findings,
 )
 from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
 from loopx.control_plane.todos.contract import (
@@ -109,6 +111,27 @@ def test_ninth_link_readback_pagination_scope_failure_and_recovery(tmp_path, mon
         assert page["total"] == 41 and len(page["items"]) == 40
         history = read(base + "evidence-goal&view=history")
         assert history["total"] == 42 and len(history["items"]) == 40
+        recent_url = base + "evidence-goal&view=recent-evidence"
+        recent = read(recent_url)
+        assert recent["available"] is True and recent["partial"] is False
+        assert recent["total"] == 41 and recent["next_cursor"] is None
+        assert recent["items"][0]["result_id"] == "finding_0"
+        assert recent["items"][-1]["result_id"] == "finding_40"
+        assert "summary" not in recent["items"][0]
+        assert read(base + "other-goal&view=recent-evidence")["items"] == []
+        with pytest.raises(HTTPError) as no_recent_pages:
+            read(recent_url + "&cursor=stale")
+        assert no_recent_pages.value.code == 400
+        with pytest.raises(HTTPError) as denied_recent:
+            read(Request(recent_url, headers={"Origin": "https://unrelated.example"}))
+        assert denied_recent.value.code == 403
+
+        # A large prefix is outside the first-screen read. The selected suffix
+        # still has to pass the same canonical reader and retain append order.
+        log.write_bytes((b"x" * (256 * 1024) + b"\n") * 8 + before)
+        recent_large = read(recent_url)
+        assert recent_large["partial"] is True and recent_large["items"] == recent["items"]
+        log.write_bytes(before)
         timing_url = base + "evidence-goal&view=history-timing"
         assert read(timing_url) == {
             "ok": True, "goal_id": "evidence-goal", "source_namespace": None,
@@ -455,3 +478,48 @@ def test_execution_feedback_survives_http_and_lark_readback_after_disable(tmp_pa
         server.shutdown()
         worker.join(timeout=5)
         server.server_close()
+
+
+def test_recent_measurements_use_one_batch_and_still_verify_persisted_rows(tmp_path, monkeypatch):
+    log = tmp_path / "explore-result-log.jsonl"
+    metric = {
+        "metric": "quality", "unit": "points", "higher_is_better": True,
+        "comparison_scope": "validation:fixed", "input_revision": "dataset-v1",
+        "evaluation_ref": "evaluator:v1", "candidate_ref": "candidate:a",
+        "evidence_ref": "result:a",
+    }
+    events = [
+        build_explore_finding_event(
+            goal_id="measured", node_id="question", finding_id=f"finding_{value}",
+            title=f"Measured observation {value}", status="confirmed",
+            evidence_refs=["result:a"], measurements=[{**metric, "value": value}],
+        ) for value in (8, 12)
+    ]
+    def write_rows(rows):
+        log.write_text("".join(json.dumps(row) + "\n" for row in rows))
+
+    original = measurement_transport.effect_runtime_result
+    requests = []
+    def observe(method, params):
+        requests.append((method, params))
+        return original(method, params)
+
+    monkeypatch.setattr(measurement_transport, "effect_runtime_result", observe)
+    write_rows(events)
+    rows, partial = read_recent_explore_findings(log, goal_id="measured")
+    assert partial is False
+    assert [row["event_id"] for row in rows] == [event["event_id"] for event in events]
+    assert [row["measurements"] for row in rows] == [[{**metric, "value": 8}], [{**metric, "value": 12}]]
+    assert read_recent_explore_findings(log, goal_id="measured") == (rows, False)
+    assert requests == [("explore.measurements.normalize", {
+        "measurement_groups": [[{**metric, "value": 8}], [{**metric, "value": 12}]],
+    })]
+
+    altered = {**events[-1], "measurements": [{**metric, "value": 99}]}
+    write_rows([events[0], altered])
+    with pytest.raises(ValueError, match="not canonical"):
+        read_recent_explore_findings(log, goal_id="measured")
+
+    write_rows(events)
+    with pytest.raises(ValueError, match="different goal"):
+        read_recent_explore_findings(log, goal_id="another-goal")

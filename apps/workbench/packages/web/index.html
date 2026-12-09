@@ -50,6 +50,60 @@
         })();
       } catch (e) {}
     </script>
+    <script id="loopx-goal-startup">
+      // A local Goal bookmark already identifies both reads needed before its evidence
+      // can render. Start them while the app loads and let the normal readers take over.
+      try {
+        (function () {
+          var route = location.hash;
+          var match = /^#\/goals\/([^/?]+)\/overview$/.exec(route);
+          if (!match || localStorage.getItem('calli.host')) return;
+          var token = localStorage.getItem('calli.token');
+          if (!token) return;
+          var goalId = decodeURIComponent(match[1]);
+          if (!/^[a-z0-9][a-z0-9_.:-]{0,127}$/i.test(goalId)) return;
+          var pending = new Map();
+          var timer = setTimeout(cancel, 1500);
+          window.addEventListener('hashchange', cancel);
+          window.addEventListener('pagehide', cancel);
+          function detach() {
+            delete window.takeLoopxStartupRead;
+            delete window.getLoopxGoalStartup;
+            clearTimeout(timer);
+            window.removeEventListener('hashchange', cancel);
+            window.removeEventListener('pagehide', cancel);
+          }
+          function cancel() {
+            for (var entry of pending.values()) entry.controller.abort();
+            pending.clear();
+            detach();
+          }
+          function prime(path) {
+            var controller = new AbortController();
+            var response = fetch(path, { signal: controller.signal, headers: { Authorization: 'Bearer ' + token } })
+              .catch(function () { return null; });
+            pending.set(path, { controller: controller, response: response });
+          }
+          var query = new URLSearchParams({ goal_id: goalId, view: 'recent-evidence' });
+          prime('/api/loopx/status.json');
+          prime('/api/loopx/api/chat/explore-results?' + query);
+          window.getLoopxGoalStartup = function () {
+            if (location.hash !== route || localStorage.getItem('calli.host') || localStorage.getItem('calli.token') !== token) return null;
+            return { goalId: goalId, route: route };
+          };
+          window.takeLoopxStartupRead = async function (path, auth, signal) {
+            if (auth !== token || location.hash !== route || (signal && signal.aborted)) return null;
+            var entry = pending.get(path);
+            if (!entry) return null;
+            var response = await entry.response;
+            if (pending.get(path) !== entry || location.hash !== route || (signal && signal.aborted)) return null;
+            pending.delete(path);
+            if (!pending.size) detach();
+            return response && response.ok ? response : null;
+          };
+        })();
+      } catch (e) {}
+    </script>
   </head>
   <body>
     <div id="root"></div>

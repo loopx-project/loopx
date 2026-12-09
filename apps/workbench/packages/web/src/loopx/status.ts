@@ -7,6 +7,7 @@
 import { t } from '../i18n';
 import { parseObservation, type Observation } from './acceptance';
 import { loopxApiPath } from './host-url';
+import { takeLoopxStartupRead } from './startup-read';
 
 export interface HostTurnThread {
   agent: string;
@@ -369,7 +370,9 @@ export function parseLoopxStatus(payload: unknown): LoopxStatus {
 export async function fetchLoopxStatus(options: { url?: string; token?: string; hostId?: string | null; signal?: AbortSignal } = {}): Promise<LoopxStatus> {
   const headers: Record<string, string> = {};
   if (options.token) headers.Authorization = `Bearer ${options.token}`;
-  const response = await fetch(options.url ?? loopxApiPath('/api/loopx/status.json', options.hostId), { headers, signal: options.signal });
+  const path = options.url ?? loopxApiPath('/api/loopx/status.json', options.hostId);
+  const initial = options.url ? null : await takeLoopxStartupRead(path, options.token, options.signal);
+  const response = initial ?? await fetch(path, { headers, signal: options.signal });
   if (response.status === 404) throw new LoopxStatusError('not-connected', 'the LoopX core is not proxied');
   if (response.status === 401) throw new LoopxStatusError('unavailable', 'the LoopX core rejected the token');
   if (response.status === 502) {

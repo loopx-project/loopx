@@ -6,6 +6,10 @@ from contextlib import redirect_stdout
 import io
 import json
 from pathlib import Path
+from threading import Thread
+from urllib.error import HTTPError
+from urllib.parse import urlencode
+from urllib.request import urlopen
 
 import pytest
 
@@ -575,6 +579,7 @@ def test_run_loopx_turn_once_todo_fold_default_off_zero_drift(tmp_path: Path) ->
     )
     assert res["ok"] is True
     assert "semantic_unit_fold" not in res
+    assert "semantic_unit_fold_application" not in res
     assert "semantic_unit_fold" not in seen[0]
     assert not (runtime / "goals" / "loopx-turn-fixture" / "semantic_unit_fold").exists()
 
@@ -591,6 +596,10 @@ def test_run_loopx_turn_once_next_turn_enforces_effective_min_net_savings_tokens
     next_obs.write_text("NEXT_OBS_THRESHOLD_OK=true\n", encoding="utf-8")
 
     from loopx.control_plane.turn_driver import semantic_unit_hook as hook_mod
+    from loopx.control_plane.turn_driver.journal_store import (
+        read_indexed_turn_fold_application,
+        read_recent_turn_fold_applications,
+    )
 
     obs_calls: list[list[str]] = []
     orig_exec = hook_mod.run_bounded_prefetch_subprocess
@@ -631,6 +640,7 @@ def test_run_loopx_turn_once_next_turn_enforces_effective_min_net_savings_tokens
     )
     assert res1["ok"] is True
     assert res1["semantic_unit_fold"]["operator"] == "FoldToReceipt"
+    assert read_recent_turn_fold_applications(runtime, goal_id="loopx-turn-fixture") == []
     assert len(obs_calls) == 1
 
     added = add_goal_todo(
@@ -656,9 +666,15 @@ def test_run_loopx_turn_once_next_turn_enforces_effective_min_net_savings_tokens
         {"todo_id": todo2_id, "step": 0, "output": "fresh todo2 kickoff note"},
     ]
 
-    def _run_turn2(turn_id: str, **extra_fold: object) -> tuple[dict, dict]:
+    def _run_turn2(turn_id: str, *, fail_host: bool = False, **extra_fold: object) -> tuple[dict, dict]:
         seen: list[dict] = []
         cb = _completion_callbacks(todo2_id, seen, result_kind="validated_progress")
+        if fail_host:
+            def host_runner(req: dict) -> dict:
+                seen.append(dict(req))
+                return {"ok": False, "reason": "Fixture host failed before returning a result."}
+
+            cb["host_runner"] = host_runner
         plan = _plan_turn(route, turn_id)
         fold_opt: dict[str, object] = {
             "enabled": True,
@@ -678,15 +694,31 @@ def test_run_loopx_turn_once_next_turn_enforces_effective_min_net_savings_tokens
             semantic_unit_fold=fold_opt,
             **cb,
         )
-        assert res["ok"] is True
+        assert res["ok"] is not fail_host
         assert len(seen) == 1
         assert len(obs_calls) == 1
         return res, seen[0]
 
     # 1. Explicit min_net_savings_tokens=64 commits FoldToReceipt and replaces Todo 1 bloat.
-    _, req_64 = _run_turn2("turn-thresh-01", min_net_savings_tokens=64)
+    res_64, req_64 = _run_turn2("turn-thresh-01", min_net_savings_tokens=64)
     fold_64 = req_64["semantic_unit_fold"]
     assert fold_64["operator"] == "FoldToReceipt"
+    assert res_64["semantic_unit_fold_application"] == {
+        "goal_id": "loopx-turn-fixture",
+        "agent_id": "codex-fixture",
+        "todo_id": todo2_id,
+        "turn_instance_id": "turn-thresh-01",
+        "turn_key": req_64["turn_key"],
+        "folded_todo_id": "todo_fixture0001",
+        "folded_turn_instance_id": res1["resume_turn_key"],
+        "receipt_sha256": fold_64["receipt_sha256"],
+    }
+    assert read_indexed_turn_fold_application(
+        runtime, goal_id="loopx-turn-fixture", turn_key=req_64["turn_key"],
+    ) == res_64["semantic_unit_fold_application"]
+    assert read_indexed_turn_fold_application(
+        runtime, goal_id="another-goal", turn_key=req_64["turn_key"],
+    ) is None
     assert req_64["exploratory_context"] != turn2_exp
     assert "verbose exploratory grep output for todo_fixture0001" not in codex_cli_prompt(req_64)
     measured_amort = int(fold_64["cold_prefill_amortization_tokens"])
@@ -703,12 +735,16 @@ def test_run_loopx_turn_once_next_turn_enforces_effective_min_net_savings_tokens
     assert int(req_eq["semantic_unit_fold"]["amortized_net_savings_tokens"]) == measured_amortized
     assert "verbose exploratory grep output for todo_fixture0001" not in codex_cli_prompt(req_eq)
 
-    _, req_above = _run_turn2(
+    res_above, req_above = _run_turn2(
         "turn-thresh-04",
         min_net_savings_tokens=measured_amortized + 1,
         cold_prefill_amortization_tokens=measured_amort,
     )
     assert req_above["semantic_unit_fold"]["operator"] == "KeepRaw"
+    assert "semantic_unit_fold_application" not in res_above
+    assert read_indexed_turn_fold_application(
+        runtime, goal_id="loopx-turn-fixture", turn_key=req_above["turn_key"],
+    ) is None
     assert req_above["semantic_unit_fold"]["fallback_reason"] == "negative_net_savings"
     assert req_above["exploratory_context"] == turn2_exp
     assert "verbose exploratory grep output for todo_fixture0001" in codex_cli_prompt(req_above)
@@ -718,6 +754,46 @@ def test_run_loopx_turn_once_next_turn_enforces_effective_min_net_savings_tokens
     assert req_inherited["semantic_unit_fold"]["operator"] == "KeepRaw"
     assert req_inherited["semantic_unit_fold"]["min_net_savings_tokens"] == 1600
     assert req_inherited["exploratory_context"] == turn2_exp
+
+    failed, failed_request = _run_turn2(
+        "turn-thresh-failed", fail_host=True, min_net_savings_tokens=64,
+    )
+    assert failed_request["semantic_unit_fold"]["operator"] == "FoldToReceipt"
+    assert "semantic_unit_fold_application" not in failed
+
+    from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+
+    with ChatHTTPServer(("127.0.0.1", 0), ChatRequestHandler) as server:
+        server.registry_path = registry
+        server.runtime_root_override = None
+        server.runtime_root = runtime
+        server.verbose = False
+        worker = Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+
+        def read_evidence(view: str, **fields: str) -> dict:
+            query = urlencode({"goal_id": "loopx-turn-fixture", "view": view, **fields})
+            with urlopen(f"http://127.0.0.1:{server.server_port}/api/chat/explore-results?{query}", timeout=5) as response:
+                return json.load(response)
+
+        try:
+            page = read_evidence("recent-evidence")
+            assert [entry["turn_key"] for entry in page["fold_applications"]] == [
+                req_eq["turn_key"], req_64["turn_key"],
+            ]
+            assert read_evidence("fold-evidence", turn_key=req_64["turn_key"])["application"] == res_64[
+                "semantic_unit_fold_application"
+            ]
+            for key in (req_above["turn_key"], failed_request["turn_key"]):
+                with pytest.raises(HTTPError) as exc:
+                    read_evidence("fold-evidence", turn_key=key)
+                assert exc.value.code == 404
+            with pytest.raises(HTTPError) as exc:
+                read_evidence("fold-evidence", turn_key="bad-key")
+            assert exc.value.code == 400
+        finally:
+            server.shutdown()
+            worker.join(timeout=5)
 
 
 def _extract_dsh_turn_request_payload(prompt: str) -> dict[str, object]:

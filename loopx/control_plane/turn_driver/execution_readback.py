@@ -8,7 +8,7 @@ from . import subagent_execution_topology as subagent
 from .epoch_prefetch import project_epoch_prefetch_receipt
 from .host_binding import managed_executor_payload_entry, managed_executor_remediation_projection
 from .host_failure import project_host_failure
-from .journal_store import LOOPX_TURN_JOURNAL_SCHEMA_VERSION
+from .journal_store import LOOPX_TURN_JOURNAL_SCHEMA_VERSION, project_turn_fold_application
 from .lane_fence import turn_lane_in_flight_projection
 from .transaction import LOOPX_TURN_EXECUTION_SCHEMA_VERSION, TRANSACTION_PHASES
 from .turn_contract_generated import LoopXTurnResultKind
@@ -112,6 +112,7 @@ def execution_payload(
         if isinstance(host_result.get(field), list)
         and host_result[field]
     }
+    fold_application = project_turn_fold_application(journal)
     return {
         "ok": journal.get("status")
         in {
@@ -154,6 +155,7 @@ def execution_payload(
            if isinstance(journal.get("epoch_prefetch"), Mapping) else {}),
         **({"quiet_turn": dict(journal["quiet_turn"])}
            if isinstance(journal.get("quiet_turn"), Mapping) else {}),
+        **({"semantic_unit_fold_application": fold_application} if fold_application else {}),
         "quota_slot_spend_count": 1 if quota_spent else 0,
         **(
             {"settlement_result": journal["settlement_result"]}
