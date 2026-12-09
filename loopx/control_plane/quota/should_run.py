@@ -838,6 +838,7 @@ def build_quota_should_run(
             receipt_bound_guard_turn_instance_id=receipt_bound_guard_turn_instance_id,
             receipt_bound_replan_review=receipt_bound_replan_review,
             reuse_fresh_canonical_snapshot=reuse_fresh_canonical_snapshot,
+            goal_ref=goal_ref,
         )
         if runtime_root is not None and turn_instance_id and prepared.agent_frontier_id:
             prepared.vision_initialization_context = {
