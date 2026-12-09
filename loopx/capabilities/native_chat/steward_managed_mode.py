@@ -503,6 +503,7 @@ class ManagedSessionTurn:
         self.validation_basis: dict[str, Any] | None = None
         self.task_validator = None
         self.validation_unavailable = False
+        self.allow_undeclared_progress = False
 
     def _request(self, session_id: str, agent_id: str, operation_id: str,
                  todo_id: str | None = None) -> dict[str, Any]:
@@ -1052,8 +1053,31 @@ class ManagedSessionTurn:
             selected = (turn_host_lineage(plan) if "work_contract" in plan or plan.get("schema_version") == COMPLETE_TURN_PLAN_SCHEMA_VERSION
                         else selected_turn_todo(plan.get("turn_envelope") or {}))
             basis = self.validation_basis
-            if not basis or not self.task_validator or basis["plan"]["todo_id"] != selected["todo_id"]:
+            if not basis or basis["plan"]["todo_id"] != selected["todo_id"]:
                 raise ValueError("the original task validation source was not captured before model work")
+            if not self.task_validator:
+                if not (self.observing_undeclared_task and self.allow_undeclared_progress):
+                    raise ValueError("the original task validation source was not captured before model work")
+                self.admit(request, turn=self.store.load_turn(actor["session_id"], turn_id))
+                self.recheck_observation(request)
+                result_kind = str(result.get("result_kind") or "")
+                if result_kind == "validated_completion":
+                    return {
+                        "status": "failed",
+                        "validator_kind": "undeclared_progress_boundary",
+                        "summary": "undeclared task cannot settle validated_completion without independent completion validation",
+                    }
+                if result_kind in {"validated_progress", "replan_required", "repair_required"}:
+                    return {
+                        "status": "passed",
+                        "validator_kind": "undeclared_progress_boundary",
+                        "summary": "write-authorized undeclared task settled non-completion progress within approved Goal write scope",
+                    }
+                return {
+                    "status": "failed",
+                    "validator_kind": "undeclared_progress_boundary",
+                    "summary": f"unsupported result_kind for undeclared task settlement: {result_kind}",
+                }
 
             def current():
                 self.admit(request, turn=self.store.load_turn(actor["session_id"], turn_id))

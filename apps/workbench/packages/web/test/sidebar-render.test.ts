@@ -767,9 +767,9 @@ test('Sidebar migrates legacy kindFilter=all, consumes draftNav once, searches a
     assert.equal(renderer.root.findAllByProps({ 'data-testid': 'sidebar-goals-entry' }).length, 1);
     assert.equal(renderer.root.findAllByProps({ 'data-core-goal': 'g-managed' }).length, 0);
 
-    // Remote host hides the local Core Goals entry; status failure stays visible with retry and no fake zero.
+    // A single remote host uses its own Core Goals entry; status failure stays visible with retry and no fake zero.
     await act(async () => { renderer.update(createElement(Sidebar, { ...baseProps, selectedId: null, threads: [], coreDirectory, hostId: 'other' })); });
-    assert.equal(renderer.root.findAllByProps({ 'data-testid': 'sidebar-goals-entry' }).length, 0);
+    assert.equal(renderer.root.findAllByProps({ 'data-testid': 'sidebar-goals-entry' }).length, 1);
     await act(async () => {
       renderer.update(createElement(Sidebar, {
         ...baseProps,

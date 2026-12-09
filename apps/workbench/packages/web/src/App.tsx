@@ -119,6 +119,7 @@ import { StewardSignalReview } from './components/StewardSignalReview';
 import { StewardOverview } from './components/StewardOverview';
 import { buildStewardBoardModel, useStewardSurface, type StewardBoardLaneId } from './loopx/steward-board';
 import { useLoopxStatus } from './loopx/use-status';
+import { setLoopxHostId } from './loopx/host-url';
 import { failureLabel, needsYouGoalIds, resolveStewardMonitorGoal, sortGoalTree, type LoopxGoal } from './loopx/status';
 import { fetchLarkBridgeSnapshot, resolveBoundStewardGoalId, type LarkBridgeSnapshot } from './loopx/lark-bridge';
 import { ActivityPage } from './components/ActivityPage';
@@ -398,6 +399,8 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   const host = hostId ? hosts.find((h) => h.id === hostId) : undefined;
   // Until the hub has said how the machine is, it is taken to be up: asking it is how the page finds out.
   const hostUp = !hostId || !hostsLoaded || host?.status === 'online';
+  // Sync the active host for LoopX Core proxy clients before any LoopX hooks fetch.
+  setLoopxHostId(hostId);
   // A machine that comes back gets a new client, so everything is read from it again.
   // eslint-disable-next-line react-hooks/exhaustive-deps
   const api = useMemo<Api>(() => showcase?.api ?? (token ? new Api(token, '', hostId) : new DemoApi()), [token, hostId, hostUp, showcase?.api]);
@@ -445,7 +448,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   const [todoRead, setTodoRead] = useState<{ api: Api; todos: Todo[]; failed: boolean } | null>(null);
   const todos = useMemo(() => todoRead?.api === api ? todoRead.todos : [], [api, todoRead]);
   // The LoopX core status: the Goals group, the work pages and the steward brief all read this.
-  const loopxRead = useLoopxStatus(token);
+  const loopxRead = useLoopxStatus(token, 15000, hostId);
   const loopxStatus = loopxRead.status;
   const loopxNeedsYou = useMemo(() => needsYouGoalIds(loopxStatus?.attention ?? []), [loopxStatus]);
   // What this device logged in with: the hub's own token, or a login link that runs out. A link
@@ -1071,14 +1074,14 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   }, [api, selectedId, threads]);
   useEffect(() => { setAgentsOpen(false); setDraftCollaboration(false); setCollaborationDirectories([]); }, [selectedId, hostId]);
   const onSettings = view === 'settings';
-  const localCoreAvailable = Boolean(token && !api.demo && !showcase && !hostId);
+  const goalReaderAvailable = Boolean(token && !api.demo && !showcase);
   // The managed conversation directory is scoped by Core Goal and employee. A host thread
   // can share that Goal while retaining an entirely different transcript.
-  const readerGoalId = !selectedId && localCoreAvailable && goalRequest?.goalId
+  const readerGoalId = !selectedId && goalReaderAvailable && goalRequest?.goalId
     && (view === 'goals' || (view === 'steward' && goalRequest.section === 'conversations'))
     ? goalRequest.goalId
     : null;
-  const onGoals = view === 'goals' && !selectedId && !readerGoalId && localCoreAvailable;
+  const onGoals = view === 'goals' && !selectedId && !readerGoalId && goalReaderAvailable;
   const readerGoal = readerGoalId ? loopxStatus?.goals.find(goal => goal.goalId === readerGoalId) : undefined;
   const readerGoalBoundThread = useMemo(
     () => (readerGoalId ? goalConversation(readerGoalId, threads) : null),
@@ -1086,7 +1089,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   );
   const onSteward = view === 'steward' && !selectedId && !readerGoalId;
   useEffect(() => {
-    if (view === 'goals' && !localCoreAvailable) {
+    if (view === 'goals' && !goalReaderAvailable) {
       setGoalOrigin(null);
       if (goalRequest?.goalId) {
         setView('steward');
@@ -1095,7 +1098,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
         setView('thread');
       }
     }
-  }, [view, localCoreAvailable, goalRequest]);
+  }, [view, goalReaderAvailable, goalRequest]);
   const onSchedules = view === 'schedules' && !selectedId;
   const onActivity = view === 'activity' && !selectedId;
   const onAgents = view === 'agents' && !selectedId;
@@ -2829,7 +2832,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     fromDirectory: boolean,
   ) => navigate(() => {
     setBackStripDismissed(false);
-    const dest = resolveGoalDirectoryDestination(goal, boundThread, localCoreAvailable);
+    const dest = resolveGoalDirectoryDestination(goal, boundThread, goalReaderAvailable);
     if (dest.kind === 'reader') {
       setFiles(null); setFilesThreadId(null); setGoalPanel(null);
       setGoalOrigin(null);
@@ -2850,7 +2853,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   const openGoalFromDirectory = (item: GoalsDirectoryItem) =>
     openGoalDestination(item.goal, item.boundThread, true);
   const openGoalDetailFromDirectory = (item: GoalsDirectoryItem) => {
-    if (localCoreAvailable) {
+    if (goalReaderAvailable) {
       openGoalDetailReader(item.goal.goalId, 'overview');
       return;
     }
@@ -2887,7 +2890,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   const openGoal = (goalId: string | null, section: GoalSection | null = null, reportId: string | null = null) => {
     const target = goalDestination(goalId, threads);
     navigate(() => {
-      if (goalId && section === 'conversations' && token && !api.demo && !hostId) {
+      if (goalId && section === 'conversations' && goalReaderAvailable) {
         setFiles(null); setFilesThreadId(null); setGoalPanel(null);
         setGoalRequest({ goalId, section });
         setGoalDetailFocus(null); setThreadLink(null); setSelectedId(null);
@@ -4133,7 +4136,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
           storagePrefix={showcase ? 'calli.showcase.sidebar' : undefined}
           showEmptySections={!showcase}
           threads={listedThreads}
-          coreDirectory={localCoreAvailable && !merging ? {
+          coreDirectory={goalReaderAvailable && !merging ? {
             active: onGoals || Boolean(readerGoalId),
             goals: loopxStatus?.goals ?? [],
             needsCount: countNeedsYouGoals(loopxStatus?.goals ?? [], loopxStatus?.attention ?? []),
@@ -4381,7 +4384,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
               : null;
             return (
             <div className={`topbar-actions${onSteward ? ' steward-actions' : ''}`}>
-              {selectedBoundGoalId && localCoreAvailable && (
+              {selectedBoundGoalId && goalReaderAvailable && (
                 <button
                   type="button"
                   className="ghost goals-action-btn topbar-goal-detail-btn"
@@ -4670,7 +4673,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
               onFilterChange={setGoalsFilter}
               onQueryChange={setGoalsQuery}
               onRetry={loopxRead.reload}
-              onNewGoal={demo ? undefined : () => newMain()}
+              onNewGoal={demo || hostId ? undefined : () => newMain()}
               onOpenGoal={openGoalFromDirectory}
               onOpenGoalDetail={openGoalDetailFromDirectory}
             />
@@ -5428,7 +5431,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
           ...(showcase || demo ? [] : [{ id: 'cmd:newMain', group: 'commands' as const, label: t('mainConv.paletteNew'), keywords: 'start goal loopx main' }]),
           { id: 'cmd:new', group: 'commands', label: t('palette.newSession'), keywords: 'new thread' },
           ...(showcase ? [] : [{ id: 'cmd:steward', group: 'commands' as const, label: t('palette.steward'), keywords: 'steward loopx' }]),
-          ...(localCoreAvailable ? [{ id: 'cmd:goals', group: 'commands' as const, label: t('loopx.goalsPage.title'), keywords: 'goals loopx directory' }] : []),
+          ...(goalReaderAvailable ? [{ id: 'cmd:goals', group: 'commands' as const, label: t('loopx.goalsPage.title'), keywords: 'goals loopx directory' }] : []),
           ...topLevelThreads.map(thread => ({ id: `thread:${thread.id}`, group: 'sessions' as const, label: thread.title, hint: thread.cwd, keywords: thread.agent })),
           ...sortGoalTree(loopxStatus?.goals ?? []).map(goal => ({ id: `goal:${goal.goalId}`, group: 'goals' as const, label: goal.title, hint: goal.status, keywords: goal.objective ?? '', needsYou: loopxNeedsYou.has(goal.goalId) })),
           ...entries.map(entry => ({ id: `settings:${entry.id}`, group: 'settings' as const, label: entry.label })),

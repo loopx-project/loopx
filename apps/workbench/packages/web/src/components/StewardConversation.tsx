@@ -991,7 +991,11 @@ export function StewardConversation({
               </div>
             </details>
           )
-          : entry.message.role === 'user'
+          : entry.message.role === 'error' ? (
+              <div key={entry.message.id} className="row assistant" data-message-key={entry.message.id}>
+                <p className="goal-failure"><strong>{t('status.error')}</strong> · {entry.message.text}</p>
+              </div>
+            ) : entry.message.role === 'user'
             ? (() => {
                 const noted = splitNotes(entry.message.text);
                 const { quote, body } = noted.notes.length > 0 ? { quote: null, body: noted.body } : splitUserQuote(noted.body);
