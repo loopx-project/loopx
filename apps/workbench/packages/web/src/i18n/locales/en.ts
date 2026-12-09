@@ -3467,6 +3467,7 @@ export const en: Messages = {
   'loopx.original.validated': 'Task validated',
   'loopx.original.taskDeclined': 'The conversation declined this task. Retry or choose another task.',
   'loopx.original.taskError': 'Could not verify the task. Refresh to read its status.',
+  'loopx.original.resultSource': 'Original result',
   'loopx.original.created': 'Session created',
   'loopx.original.lastMessage': 'Last message',
   'loopx.original.title': 'External runs',

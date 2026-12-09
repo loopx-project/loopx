@@ -16,3 +16,19 @@ export function collapsedMessagePreview(text: string): string {
   }
   return display.length > 180 ? display.slice(0, 180).trimEnd() + '…' : display;
 }
+
+/** Only an entire, typed Turn result has a separate human-facing summary. */
+export function turnResultSummary(text: string): string | null {
+  const value = text.trim();
+  if (!value.startsWith('{') || !value.endsWith('}')) return null;
+  try {
+    const result = JSON.parse(value);
+    if (result.schema_version === 'loopx_turn_result_v0' && typeof result.result_kind === 'string'
+      && result.result_kind.trim() && typeof result.summary === 'string' && result.summary.trim()) {
+      return result.summary.trim();
+    }
+  } catch {
+    // Ordinary chat, including partial or malformed JSON, keeps its original rendering.
+  }
+  return null;
+}

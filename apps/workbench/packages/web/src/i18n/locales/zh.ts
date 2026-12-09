@@ -3465,6 +3465,7 @@ export const zh = {
   'loopx.original.validated': '待办验收通过',
   'loopx.original.taskDeclined': '会话未受理这项待办。可以重试或选择其他待办。',
   'loopx.original.taskError': '无法核实待办，请刷新查看状态。',
+  'loopx.original.resultSource': '查看原始结果',
   'loopx.original.created': '会话创建',
   'loopx.original.lastMessage': '最后消息',
   'loopx.original.title': '外部会话',

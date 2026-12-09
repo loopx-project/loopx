@@ -84,7 +84,7 @@ import { extractWorkImagePaths } from '../work-images';
 import { PlanCopyButton, PlanDownloadButton } from './plan-tools';
 import { IconBell, ActivityIcon, IconArrowRight, IconCheck, IconChevron, IconClipboard, IconClose, IconCompact, IconCopy, IconEdit, IconExternal, IconFile, IconFork, IconHand, IconHandover, IconPaperclip, IconQuote, IconRead, IconSparkle, IconTray, IconWorktree } from './icons';
 import { t } from '../i18n';
-import { collapsedMessagePreview } from '../loopx/message-preview';
+import { ChatMessagePreview, TurnResultMessage } from './ChatMessagePreview';
 
 // The daemon's confirmation marker is replaced by the localized notice label.
 const PERSONAL_CONFIRMATION_TEXT = '待你确认';
@@ -1302,28 +1302,22 @@ const AssistantMessage = memo(function AssistantMessage({ text, done, roots, loa
   const images = useMemo(() => ({ roots, load: loadFile, onOpenGallery }), [roots, loadFile, onOpenGallery]);
   return (
     <div className="row assistant" data-message-key={messageKey}>
-      <div className="markdown">
-        <FileImages.Provider value={images}>
-          <Markdown remarkPlugins={plugins} rehypePlugins={MARKDOWN_REHYPE_PLUGINS} components={MARKDOWN_COMPONENTS} urlTransform={keepUrl}>
-            {text}
-          </Markdown>
-        </FileImages.Provider>
-      </div>
+      <TurnResultMessage text={done ? text : ''}>
+        <div className="markdown">
+          <FileImages.Provider value={images}>
+            <Markdown remarkPlugins={plugins} rehypePlugins={MARKDOWN_REHYPE_PLUGINS} components={MARKDOWN_COMPONENTS} urlTransform={keepUrl}>
+              {text}
+            </Markdown>
+          </FileImages.Provider>
+        </div>
+      </TurnResultMessage>
     </div>
   );
 });
 
 /** A person's own words as typed, with the addresses in them, and the paths that are there, as links. */
 function UserMessageText({ text, paths }: { text: string; paths: PathSource | null | undefined }) {
-  const [expanded, setExpanded] = useState(false);
-  const preview = useMemo(() => text.length > 4000 ? collapsedMessagePreview(text) : null, [text]);
-  if (preview === null) return <MessageText text={text} paths={paths} />;
-  return <>
-    {expanded ? <MessageText text={text} paths={paths} /> : <div>{preview}</div>}
-    <button type="button" className="ghost" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
-      {t(expanded ? 'common.collapse' : 'common.expandAll')}
-    </button>
-  </>;
+  return <ChatMessagePreview text={text}><MessageText text={text} paths={paths} /></ChatMessagePreview>;
 }
 
 const MessageText = memo(function MessageText({ text, paths }: { text: string; paths: PathSource | null | undefined }) {

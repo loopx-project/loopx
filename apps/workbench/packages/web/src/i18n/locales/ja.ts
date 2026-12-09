@@ -3463,6 +3463,7 @@ export const ja: Messages = {
   'loopx.original.validated': 'タスクの検証に合格しました',
   'loopx.original.taskDeclined': 'このタスクは受理されませんでした。再試行するか、別のタスクを選択してください。',
   'loopx.original.taskError': 'タスクを確認できません。更新して状態を確認してください。',
+  'loopx.original.resultSource': '元の結果',
   'loopx.original.created': 'セッション作成',
   'loopx.original.lastMessage': '最終メッセージ',
   'loopx.original.title': '外部セッション',
