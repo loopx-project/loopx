@@ -17,6 +17,17 @@ import {readTurnSelectionRejection} from "../turn_driver/selection_rejection.ts"
 import {EffectiveAction} from "../quota/effective_action.generated.ts";
 import {projectTurnBoundary, turnPlanWorkSource} from "../quota/turn_envelope.ts";
 import {projectGoalCreationExecutionRequest} from "../goals/creation_execution.ts";
+import {
+  evaluateDelegationObservation,
+  normalizeDelegationFilter,
+  planStewardMonitorPresets,
+  projectStewardMonitorPresets,
+  STEWARD_MONITOR_MAX_CADENCE_MINUTES,
+  STEWARD_MONITOR_MIN_CADENCE_MINUTES,
+  STEWARD_STANDARD_MONITOR_PRESETS,
+} from "./steward_monitor_presets.ts";
+
+export {projectStewardMonitorPresets, STEWARD_STANDARD_MONITOR_PRESETS};
 
 /** A stopped observation may get a new Chat carrier for the same native
  * identity. After a recovery starts, only another proven process restart or a
@@ -967,27 +978,35 @@ function isStewardNativeMonitorTodo(row: JsonObject): boolean {
 /** The monitor Todo is the configuration authority; the binding stores no toggle. */
 export function planStewardMonitor(params: JsonObject): JsonObject {
   const current = stewardManagedBasis(params, true);
-  if (!current.actor || !current.goal || params.operation === "enable" && params.goal_active !== true) {
+  if (!current.actor || !current.goal || (params.operation === "enable" && params.presets == null && params.goal_active !== true)) {
     throw new EffectRuntimeRequestError("prepare the original active steward first");
   }
   if (!["enable", "pause"].includes(String(params.operation))
       || !Number.isSafeInteger(params.cadence_minutes)
-      || Number(params.cadence_minutes) < 30 || Number(params.cadence_minutes) > 1440
+      || Number(params.cadence_minutes) < STEWARD_MONITOR_MIN_CADENCE_MINUTES
+      || Number(params.cadence_minutes) > STEWARD_MONITOR_MAX_CADENCE_MINUTES
       || !Array.isArray(params.todos)) {
-    throw new EffectRuntimeRequestError("select a monitor operation and a cadence of 30..1440 minutes");
+    throw new EffectRuntimeRequestError(
+      `select a monitor operation and a cadence of ${STEWARD_MONITOR_MIN_CADENCE_MINUTES}..${STEWARD_MONITOR_MAX_CADENCE_MINUTES} minutes`,
+    );
   }
-  const matches = params.todos.map(value => requireJsonObject(value, "native Todo"))
-    .filter(row => row.target_key === STEWARD_MONITOR_TARGET);
-  if (matches.length > 1 || matches.some(row => !isStewardMonitorTodo(row) || !["open", "blocked"].includes(String(row.status)))) {
-    throw new EffectRuntimeRequestError("the native steward monitor is ambiguous or belongs to another owner");
-  }
-  const todo = matches[0] ?? null;
+  const todos = params.todos.map(value => requireJsonObject(value, "native Todo"));
+  const {primaryTodo, plannedPresets} = planStewardMonitorPresets({
+    actor: current.actor,
+    operation: String(params.operation),
+    cadence_minutes: Number(params.cadence_minutes),
+    todos,
+    presets: params.presets,
+    enable_standard_presets: params.enable_standard_presets,
+    authorized_goals: params.authorized_goals,
+    goal_active: params.goal_active === true,
+  });
   const planId = createHash("sha256").update(JSON.stringify([
-    current.actor, params.operation, params.cadence_minutes, todo,
+    current.actor, params.operation, params.cadence_minutes, primaryTodo, plannedPresets,
   ])).digest("hex");
   return {schema_version: "loopx_steward_monitor_plan_v0", plan_id: planId,
     actor: current.actor, operation: params.operation, cadence_minutes: params.cadence_minutes,
-    target_key: STEWARD_MONITOR_TARGET, todo, model_invoked: false};
+    target_key: STEWARD_MONITOR_TARGET, todo: primaryTodo, presets: plannedPresets, model_invoked: false};
 }
 
 /** Hash observed material fields, not collection clocks or the monitor's own bookkeeping. */
@@ -1045,7 +1064,9 @@ function normalizeRepositorySlug(value: unknown, label: string): string {
 export function normalizeStewardSignalMonitorScope(value: unknown): JsonObject | null {
   if (value === undefined || value === null) return null;
   const scope = requireJsonObject(value, "steward monitor signal scope");
-  const allowedKeys = new Set(["schema_version", "include_portfolio", "include_inbox", "repositories", "pr_filter"]);
+  const allowedKeys = new Set([
+    "schema_version", "include_portfolio", "include_inbox", "repositories", "pr_filter", "delegation_filter",
+  ]);
   for (const key of Object.keys(scope)) {
     if (!allowedKeys.has(key)) {
       throw new EffectRuntimeRequestError(`unsupported signal_scope field: ${key}`);
@@ -1137,12 +1158,16 @@ export function normalizeStewardSignalMonitorScope(value: unknown): JsonObject |
     }
     normalizedFilter = nextFilter;
   }
+  const normalizedDelegationFilter = scope.delegation_filter !== undefined && scope.delegation_filter !== null
+    ? normalizeDelegationFilter(scope.delegation_filter)
+    : null;
   return {
     schema_version: SIGNAL_SCOPE_SCHEMA,
     include_portfolio: includePortfolio,
     include_inbox: includeInbox,
     ...(normalizedRepositories !== null ? { repositories: normalizedRepositories } : {}),
     ...(normalizedFilter !== null ? { pr_filter: normalizedFilter } : {}),
+    ...(normalizedDelegationFilter !== null ? { delegation_filter: normalizedDelegationFilter } : {}),
   };
 }
 
@@ -1650,6 +1675,19 @@ export function observeStewardSignalMonitor(params: JsonObject): JsonObject {
     }
   }
   const prFilter = signalScope === null ? null : jsonObject(signalScope.pr_filter);
+  const delegationFilter = signalScope === null ? null : jsonObject(signalScope.delegation_filter);
+  const delegationSnapshot = params.delegation_snapshot == null ? null
+    : requireJsonObject(params.delegation_snapshot, "delegation signal");
+  const delegationEval = delegationFilter !== null
+    ? evaluateDelegationObservation(
+      delegationSnapshot,
+      delegationFilter,
+      params.observed_at ?? delegationSnapshot?.observed_at ?? repo?.observed_at,
+    )
+    : null;
+  if (delegationEval?.observationIncomplete) {
+    return incompleteObservation;
+  }
   const rawMinStalledHours = prFilter?.min_stalled_hours;
   const usesStalledAgeFilter = typeof rawMinStalledHours === "number"
     && Number.isFinite(rawMinStalledHours)
@@ -1685,6 +1723,7 @@ export function observeStewardSignalMonitor(params: JsonObject): JsonObject {
       portfolio_hash: includePortfolio ? (portfolio?.result_hash ?? null) : null,
       inbox_items: includeInbox ? inboxItems : [],
       repository_items: hashedRepoItems,
+      ...(delegationEval !== null ? { delegation_buckets: delegationEval.hashedBuckets } : {}),
     };
   const clocks = new Set(["snapshot_id", "portfolio_snapshot_id", "collected_at",
     "collection_completed_at", "generated_at", "evaluated_at", "age_seconds", "observed_at"]);
@@ -1702,13 +1741,30 @@ export function observeStewardSignalMonitor(params: JsonObject): JsonObject {
     ? buildApprovalSourceBuckets(scopedRepoItems, multiRepo)
     : null;
   const resultHash = "sha256:" + createHash("sha256").update(JSON.stringify(canonical(facts))).digest("hex");
+  const pureDelegationBaseline =
+    delegationEval !== null
+    && previousHash === null
+    && !includePortfolio
+    && !includeInbox
+    && hashedRepoItems === null;
+  const materialChange = pureDelegationBaseline
+    ? (
+      delegationEval.buckets.newly_concluded.length
+      + delegationEval.buckets.stalled_unacknowledged.length
+      + delegationEval.buckets.stalled_in_flight.length
+    ) > 0
+    : previousHash !== resultHash;
   return {
     result_hash: resultHash,
-    material_change: previousHash !== resultHash,
+    material_change: materialChange,
     observation_incomplete: false,
     own_monitor_bookkeeping_excluded: true,
     ...(scopedRepoItems !== null ? { scoped_repository_items: scopedRepoItems } : {}),
     ...(approvalSourceBuckets !== null ? { approval_source_buckets: approvalSourceBuckets } : {}),
+    ...(delegationEval !== null ? {
+      delegation_buckets: delegationEval.buckets,
+      delegation_summary: delegationEval.summary,
+    } : {}),
   };
 }
 
