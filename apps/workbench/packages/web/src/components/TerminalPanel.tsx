@@ -2,10 +2,7 @@
 // or the daemon's idle sweep ends it. The panel reattaches to whatever terminal is alive, so
 // closing and reopening keeps the screen; the daemon replays its backlog on every connect.
 import { useEffect, useRef, useState } from 'react';
-import { Terminal } from '@xterm/xterm';
-import { FitAddon } from '@xterm/addon-fit';
-import { WebLinksAddon } from '@xterm/addon-web-links';
-import '@xterm/xterm/css/xterm.css';
+import type { Terminal } from '@xterm/xterm';
 import type { Api, TerminalFrame, TerminalInfo } from '../api';
 import { copyText } from '../clipboard';
 import { folderName } from '../paths';
@@ -38,6 +35,15 @@ const sleep = (ms: number, signal: AbortSignal) =>
 const bytes = (b64: string): Uint8Array => Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
 
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
+function loadTerminalModules() {
+  return Promise.all([
+    import('@xterm/xterm'),
+    import('@xterm/addon-fit'),
+    import('@xterm/addon-web-links'),
+    import('@xterm/xterm/css/xterm.css'),
+  ]);
+}
 
 /** Terminal colours come from the page's own variables, so themes apply without a mapping of our own. */
 function themeFromPage(): { theme: Record<string, string>; dark: boolean } {
@@ -79,6 +85,7 @@ function keys(appCursor: boolean): Array<[string, string, JSX.Element?]> {
 export function TerminalPanel({ api, cwd, terminalId, docked = false, onClose, onError }: Props) {
   // Bumped by Reopen and Retry: the whole terminal (xterm and stream) is rebuilt from scratch.
   const [nonce, setNonce] = useState(0);
+  const [modules, setModules] = useState<Awaited<ReturnType<typeof loadTerminalModules>> | null>(null);
   const [phase, setPhase] = useState<'connecting' | 'running' | 'ended' | 'failed'>('connecting');
   const [failure, setFailure] = useState('');
   const [info, setInfo] = useState<TerminalInfo | null>(null);
@@ -98,6 +105,21 @@ export function TerminalPanel({ api, cwd, terminalId, docked = false, onClose, o
   const appCursorRef = useRef<() => boolean>(() => false);
 
   useEffect(() => {
+    if (modules) return;
+    let cancelled = false;
+    void loadTerminalModules().then(loaded => {
+      if (!cancelled) setModules(loaded);
+    }, error => {
+      if (cancelled) return;
+      setFailure(message(error));
+      setPhase('failed');
+    });
+    return () => { cancelled = true; };
+  }, [modules, nonce]);
+
+  useEffect(() => {
+    if (!modules) return;
+    const [{ Terminal }, { FitAddon }, { WebLinksAddon }] = modules;
     let disposed = false;
     const abort = new AbortController();
     const host = hostRef.current;
@@ -267,7 +289,7 @@ export function TerminalPanel({ api, cwd, terminalId, docked = false, onClose, o
       if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
       term.dispose();
     };
-  }, [nonce, terminalId]);
+  }, [modules, nonce, terminalId]);
 
   const restart = () => {
     setFailure('');
