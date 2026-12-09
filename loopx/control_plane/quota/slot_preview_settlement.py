@@ -281,19 +281,46 @@ def unbound_visible_goal_settlement_failure(
     )
 
 
+_REVERSE_INDEX_CHUNK_BYTES = 64 * 1024
+
+
+def _iter_reversed_utf8_lines(index_path: Path) -> Iterator[str]:
+    """Yield lines from ``index_path`` in reverse order using bounded chunks."""
+    try:
+        handle = index_path.open("rb")
+    except OSError:
+        return
+    with handle:
+        try:
+            handle.seek(0, 2)
+            position = handle.tell()
+        except OSError:
+            return
+        carry = b""
+        while position > 0:
+            read_size = min(_REVERSE_INDEX_CHUNK_BYTES, position)
+            position -= read_size
+            try:
+                handle.seek(position)
+                chunk = handle.read(read_size)
+            except OSError:
+                return
+            buf = chunk + carry
+            parts = buf.split(b"\n")
+            carry = parts[0]
+            for raw_line in reversed(parts[1:]):
+                yield raw_line.decode("utf-8")
+        if carry:
+            yield carry.decode("utf-8")
+
+
 def iter_reversed_goal_run_index_records(
     runtime_root: Path,
     goal_id: str,
 ) -> Iterator[dict[str, object]]:
     """Yield parsed dictionary records from ``runs/index.jsonl`` newest first."""
     index_path = runtime_root / "goals" / goal_id / "runs" / "index.jsonl"
-    if not index_path.exists():
-        return
-    try:
-        lines = index_path.read_text(encoding="utf-8").split("\n")
-    except OSError:
-        return
-    for line in reversed(lines):
+    for line in _iter_reversed_utf8_lines(index_path):
         if not line.strip():
             continue
         try:

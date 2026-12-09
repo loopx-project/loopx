@@ -20,7 +20,7 @@ def _record(todo_id="todo_current", **fields):
         "archive_state": "active", "source_section": "Agent Todo", "index": 1, **fields}
 
 
-def _canonical(tmp_path, records=None, *, events=None, leases=None, native=False):
+def _canonical(tmp_path, records=None, *, events=None, leases=None, native=False, provider="file"):
     paths = _write_fixture(tmp_path, initialize=False)
     projection = build_todo_runtime_shadow_projection(goal_id=GOAL_ID,
         todos=[_record()] if records is None else records, leases=leases or [], handoff_mode="soft_claim")
@@ -37,7 +37,9 @@ def _canonical(tmp_path, records=None, *, events=None, leases=None, native=False
         projection["todo_read_model"] = {"schema_version": TODO_DOMAIN_READ_RECORD_SCHEMA_VERSION,
             "contract_fields": list(TODO_DOMAIN_RECORD_FIELDS), "todo_count": len(projection["todos"]),
             "records_sha256": sha256(canonical_bytes(projection["todos"])).hexdigest()}
-    initialize_canonical_authority(paths["runtime"], GOAL_ID, projection, state_path=paths["state_file"])
+    initialize_canonical_authority(
+        paths["runtime"], GOAL_ID, projection, state_path=paths["state_file"], provider=provider,
+    )
     if events:
         paths["state_file"].with_name("events.jsonl").write_text("retired unrelated source\n")
     return paths
@@ -105,6 +107,41 @@ def test_empty_canonical_is_authoritative_and_missing_display_is_not_repaired(tm
     assert result["source_basis"]["state_event_basis_sequence"] == 0
     assert result["frontier_basis"]["basis_source"] == "unbound"
     assert not paths["state_file"].exists()
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_governance_cli_requires_a_readable_registry_and_registered_actor(tmp_path, provider):
+    paths = _canonical(tmp_path, provider=provider)
+    command = (
+        "shared-goal-alignment", "--goal-id", GOAL_ID, "--project", str(paths["project"]),
+    )
+    registry = paths["registry"]
+    code, result = run_json_cli_result(
+        *command, "--agent-id", "agent-a", registry_path=registry,
+    )
+    assert code == 0 and result["ok"], result
+    assert result["read_only"] is True
+    assert result["source_basis"]["todo_basis"]["source_authority"] == f"{provider}_v0"
+    assert [item["todo_id"] for item in result["unclaimed_eligible_work"]] == ["todo_current"]
+
+    code, result = run_json_cli_result(
+        *command, "--agent-id", "unregistered-agent", registry_path=registry,
+    )
+    assert code != 0 and result["ok"] is False, result
+    assert "agent is not registered for goal" in result["error"]
+    assert "unclaimed_eligible_work" not in result
+
+    for invalid_registry in ("{", "[]", None):
+        if invalid_registry is None:
+            registry.unlink()
+        else:
+            registry.write_text(invalid_registry, encoding="utf-8")
+        code, result = run_json_cli_result(
+            *command, "--agent-id", "agent-a", registry_path=registry,
+        )
+        assert code != 0 and result["ok"] is False, result
+        assert "goal registry is unreadable" in result["error"]
+        assert "unclaimed_eligible_work" not in result
 
 
 @pytest.mark.parametrize("events", [False, True])

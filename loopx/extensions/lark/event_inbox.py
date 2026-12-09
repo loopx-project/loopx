@@ -6,9 +6,9 @@ import json
 import os
 import re
 import stat
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Collection, Iterator, Mapping, Sequence
 from contextlib import nullcontext
-from datetime import UTC, datetime, timedelta, timezone
+from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from time import time_ns
 from typing import Any, Literal, NotRequired, TypedDict
@@ -31,6 +31,22 @@ from .goal_channel_transport import (
     APP_ID_PATTERN,
     OPEN_ID_PATTERN,
     lark_provider_mention_identities,
+)
+from .group_history_cursor import (  # noqa: F401
+    _CREATE_TIME_TZ_PATTERN,
+    _compact_reconcile_view,
+    _create_time_evidence_rank,
+    _equivalent_create_time,
+    _is_only_unverified_legacy_timestamp,
+    _parse_create_time,
+    _parse_create_time_instants,
+    _qualified_verified_create_time,
+    _reconcile_disk_view_with_prior,
+    _reconcile_same_batch_event,
+    _recover_history_parent,
+    equivalent_create_time,
+    is_unverified_legacy_create_time,
+    local_capture_create_time_tz,
 )
 from .identity_shapes import (  # noqa: F401
     LARK_CHAT_ID_PATTERN as CHAT_ID_PATTERN,
@@ -304,6 +320,11 @@ def _event_from_payload(
         "content": content,
         "attachment_count": raw_attachment_count,
     }
+    raw_create_time_tz = payload.get("create_time_tz")
+    if isinstance(raw_create_time_tz, str) and _CREATE_TIME_TZ_PATTERN.fullmatch(
+        raw_create_time_tz.strip()
+    ):
+        event["create_time_tz"] = raw_create_time_tz.strip()
     sender_type = str(payload.get("sender_type") or "").strip().lower()
     if sender_type:
         if not SENDER_TYPE_PATTERN.fullmatch(sender_type):
@@ -363,9 +384,13 @@ def _event_from_payload(
             }
     reply_context_verified = payload.get("reply_context_verified") is True
     event["reply_context_verified"] = reply_context_verified
+    has_reply_target = bool(
+        "parent_id" in event
+        or ("root_id" in event and event["root_id"] != message_id)
+    )
     event["reply_to_bot"] = bool(
         reply_context_verified
-        and "parent_id" in event
+        and has_reply_target
         and payload.get("reply_to_bot") is True
     )
     # Transport only bounded provider text and its source identifiers. The TS
@@ -789,213 +814,6 @@ class LarkTopicInboxIntake:
             path.unlink(missing_ok=True)
 
 
-_FORMATTED_CREATE_TIME_PATTERN = re.compile(
-    r"^(?P<year>\d{4})-(?P<month>\d{2})-(?P<day>\d{2})"
-    r"[T ](?P<hour>\d{2}):(?P<minute>\d{2})"
-    r"(?::(?P<second>\d{2})(?:\.(?P<fraction>\d{1,6}))?)?"
-    r"(?P<tz>Z|[+-]\d{2}:?\d{2})?$"
-)
-_TIME_PRECISION_RANK = {"minute": 0, "second": 1, "millisecond": 2}
-_CreateTimePrecision = Literal["minute", "second", "millisecond"]
-
-
-def _parse_create_time(value: object) -> tuple[datetime, _CreateTimePrecision] | None:
-    """Parse provider epoch or formatted timestamps together with their comparison precision."""
-    if isinstance(value, bool):
-        return None
-    if isinstance(value, int):
-        raw = str(value)
-    elif isinstance(value, str):
-        raw = value.strip()
-    else:
-        return None
-    if not raw:
-        return None
-    if raw.isascii() and raw.isdigit():
-        if len(raw) <= 10:
-            seconds, ms = int(raw), 0
-            precision: _CreateTimePrecision = "second"
-        elif len(raw) <= 14:
-            seconds, ms = divmod(int(raw), 1000)
-            precision = "millisecond"
-        else:
-            return None
-        try:
-            parsed = datetime.fromtimestamp(seconds, tz=UTC) + timedelta(milliseconds=ms)
-        except (OverflowError, OSError, ValueError):
-            return None
-        return parsed, precision
-
-    match = _FORMATTED_CREATE_TIME_PATTERN.fullmatch(raw)
-    if match is None:
-        return None
-    tz_raw = match.group("tz")
-    tzinfo: timezone | None = None
-    if tz_raw == "Z":
-        tzinfo = UTC
-    elif tz_raw:
-        sign = 1 if tz_raw[0] == "+" else -1
-        digits = tz_raw[1:].replace(":", "")
-        hours, mins = int(digits[:2]), int(digits[2:4])
-        if hours > 23 or mins > 59:
-            return None
-        tzinfo = timezone(sign * timedelta(hours=hours, minutes=mins))
-    fraction = match.group("fraction")
-    microsecond = int(fraction.ljust(6, "0")) if fraction else 0
-    second = int(match.group("second")) if match.group("second") is not None else 0
-    try:
-        dt = datetime(
-            int(match.group("year")),
-            int(match.group("month")),
-            int(match.group("day")),
-            int(match.group("hour")),
-            int(match.group("minute")),
-            second,
-            microsecond,
-            tzinfo=tzinfo,
-        )
-        if tzinfo is not None:
-            dt = dt.astimezone(UTC)
-    except (OverflowError, OSError, ValueError):
-        return None
-    if fraction:
-        return dt, "millisecond"
-    if match.group("second") is not None:
-        return dt, "second"
-    return dt, "minute"
-
-
-def _truncate_create_time(dt: datetime, precision: _CreateTimePrecision) -> datetime:
-    if precision == "minute":
-        return dt.replace(second=0, microsecond=0)
-    if precision == "second":
-        return dt.replace(microsecond=0)
-    return dt.replace(microsecond=(dt.microsecond // 1000) * 1000)
-
-
-def equivalent_create_time(saved_value: object, event_value: object) -> bool:
-    """Compare timestamps at their shared precision while rejecting genuine mismatches."""
-    if saved_value == event_value:
-        return True
-    parsed_saved = _parse_create_time(saved_value)
-    parsed_event = _parse_create_time(event_value)
-    if parsed_saved is None or parsed_event is None:
-        return False
-    dt_saved, prec_saved = parsed_saved
-    dt_event, prec_event = parsed_event
-    # The offset-free formatter exposes a local clock reading. Project an
-    # explicit instant into that clock so both occurrences of a repeated minute
-    # can match it, while two explicit instants still compare in UTC.
-    if (dt_saved.tzinfo is None) != (dt_event.tzinfo is None):
-        if dt_saved.tzinfo is not None:
-            dt_saved = dt_saved.astimezone().replace(tzinfo=None)
-        else:
-            dt_event = dt_event.astimezone().replace(tzinfo=None)
-    shared_precision = min(prec_saved, prec_event, key=_TIME_PRECISION_RANK.__getitem__)
-    return _truncate_create_time(dt_saved, shared_precision) == _truncate_create_time(dt_event, shared_precision)
-
-
-_equivalent_create_time = equivalent_create_time
-
-
-def _recover_history_parent(path: Path, event: Mapping[str, Any]) -> bool:
-    """Fill a missing parent only on a matching route-bound historical capture."""
-    if not path.is_file():
-        return False
-    saved = json.loads(path.read_bytes())
-    # The direct parent belongs to this message. A sender's Open ID is
-    # app-scoped and the first capture's attribution stays exactly as stored.
-    if (not isinstance(saved, dict) or "parent_id" in saved or saved.get("reply_to_bot")
-            or not event.get("route_key")
-            or saved.get("schema_version") != EVENT_SCHEMA_VERSION
-            or any(saved.get(key) != event.get(key) for key in ("message_id", "route_key", "content"))
-            or any(saved.get(key) and event.get(key) and saved[key] != event[key]
-                   for key in ("root_id", "thread_id", "sender_type"))
-            or (saved.get("create_time") and event.get("create_time")
-                and not _equivalent_create_time(saved["create_time"], event["create_time"]))):
-        return False
-    write_private_json_atomic(path, {**saved, "parent_id": event["parent_id"]})
-    return True
-
-
-_RECONCILE_KEYS = (
-    "message_id",
-    "route_key",
-    "content",
-    "parent_id",
-    "root_id",
-    "thread_id",
-    "sender_type",
-    "create_time",
-)
-
-
-def _compact_reconcile_view(event: Mapping[str, Any]) -> dict[str, Any]:
-    return {key: event[key] for key in _RECONCILE_KEYS if key in event}
-
-
-def _create_time_evidence_rank(parsed: tuple[datetime, _CreateTimePrecision]) -> tuple[int, bool]:
-    instant, precision = parsed
-    return _TIME_PRECISION_RANK[precision], instant.tzinfo is not None
-
-
-def _reconcile_same_batch_event(
-    existing: Mapping[str, Any], candidate: Mapping[str, Any]
-) -> dict[str, Any] | None:
-    """Merge compatible duplicate observations from one page; return None on conflict."""
-    if any(existing.get(key) != candidate.get(key) for key in ("message_id", "route_key", "content")):
-        return None
-    if any(
-        existing.get(key) and candidate.get(key) and existing[key] != candidate[key]
-        for key in ("parent_id", "root_id", "thread_id", "sender_type")
-    ):
-        return None
-    if (
-        existing.get("create_time")
-        and candidate.get("create_time")
-        and not equivalent_create_time(existing["create_time"], candidate["create_time"])
-    ):
-        return None
-    merged = dict(existing)
-    for key in ("parent_id", "root_id", "thread_id", "sender_type", "sender_id", "create_time"):
-        if not merged.get(key) and candidate.get(key):
-            merged[key] = candidate[key]
-    if existing.get("create_time") and candidate.get("create_time"):
-        parsed_merged = _parse_create_time(merged.get("create_time"))
-        parsed_candidate = _parse_create_time(candidate["create_time"])
-        if (
-            parsed_merged is not None
-            and parsed_candidate is not None
-            and _create_time_evidence_rank(parsed_candidate) > _create_time_evidence_rank(parsed_merged)
-        ):
-            merged["create_time"] = candidate["create_time"]
-    return merged
-
-
-def _reconcile_disk_view_with_prior(
-    disk_view: dict[str, Any],
-    prior_verified: Mapping[str, str],
-    prior_identities: Mapping[str, Mapping[str, str]],
-) -> dict[str, Any] | None:
-    mid = disk_view["message_id"]
-    prior_time = prior_verified.get(mid)
-    prior_id_fields = prior_identities.get(mid) or {}
-    seeded_candidate: dict[str, Any] = {
-        "message_id": disk_view["message_id"],
-        "content": disk_view["content"],
-        **({"route_key": disk_view["route_key"]} if "route_key" in disk_view else {}),
-        **({"create_time": prior_time} if prior_time else {}),
-        **{
-            key: str(prior_id_fields[key])
-            for key in ("root_id", "thread_id")
-            if prior_id_fields.get(key)
-        },
-    }
-    if len(seeded_candidate) <= (3 if "route_key" in disk_view else 2):
-        return disk_view
-    return _reconcile_same_batch_event(disk_view, seeded_candidate)
-
-
 def ingest_lark_event_inbox(
     *,
     project: str | Path,
@@ -1006,6 +824,7 @@ def ingest_lark_event_inbox(
     recover_history_parent: bool = False,
     verified_create_times: Mapping[str, str] | None = None,
     verified_identities: Mapping[str, Mapping[str, str]] | None = None,
+    provider_mutable_content_ids: Collection[str] | None = None,
 ) -> dict[str, Any]:
     """Persist canonical compact events supplied by a host collector or backfill."""
 
@@ -1026,9 +845,12 @@ def ingest_lark_event_inbox(
     verified_identities_out: dict[str, dict[str, str]] = {}
     raw_disk_events: dict[str, dict[str, Any]] = {}
     conflicting_message_ids: set[str] = set()
+    unverified_timestamp_refs: list[str] = []
     seen_in_batch: dict[str, dict[str, Any]] = {}
     prior_verified = verified_create_times or {}
     prior_identities = verified_identities or {}
+    mutable_content_ids = frozenset(provider_mutable_content_ids or ())
+    batch_observations: dict[str, dict[str, Any]] = {}
 
     if not recover_history_parent:
         # Ordinary ingest only needs existing message IDs in memory so large
@@ -1140,24 +962,76 @@ def ingest_lark_event_inbox(
             if message_id in conflicting_message_ids:
                 invalid_count += 1
                 continue
-            prior = seen_in_batch.get(message_id)
-            if prior is None:
-                prior = existing_events.get(message_id)
-            if prior is not None:
-                merged = _reconcile_same_batch_event(prior, event)
+            existing_on_disk = existing_events.get(message_id)
+            prev_in_batch = batch_observations.get(message_id)
+            if prev_in_batch is not None:
+                # Observations within the same provider page must agree strictly.
+                batch_merged = _reconcile_same_batch_event(prev_in_batch, event)
+                if batch_merged is None:
+                    conflicting_message_ids.add(message_id)
+                    accepted.pop(message_id, None)
+                    parent_candidates.pop(message_id, None)
+                    invalid_count += 1
+                    continue
+                batch_observations[message_id] = batch_merged
+                if existing_on_disk is not None:
+                    allow_drift = message_id in mutable_content_ids
+                    merged = _reconcile_same_batch_event(
+                        existing_on_disk,
+                        batch_merged,
+                        allow_content_drift=allow_drift,
+                        allow_local_clock_fallback=False,
+                    )
+                    if merged is None:
+                        if _is_only_unverified_legacy_timestamp(
+                            existing_on_disk,
+                            batch_merged,
+                            allow_content_drift=allow_drift,
+                        ):
+                            ref = external_event_ref(message_id)
+                            if ref not in unverified_timestamp_refs:
+                                unverified_timestamp_refs.append(ref)
+                        conflicting_message_ids.add(message_id)
+                        accepted.pop(message_id, None)
+                        parent_candidates.pop(message_id, None)
+                        invalid_count += 1
+                        continue
+                else:
+                    merged = batch_merged
+                seen_in_batch[message_id] = merged
+                if message_id in accepted:
+                    accepted[message_id] = merged
+                if merged.get("parent_id") and (
+                    existing_on_disk is None or "parent_id" not in existing_on_disk
+                ):
+                    parent_candidates[message_id] = merged
+                duplicate_count += 1
+                continue
+            batch_observations[message_id] = event
+            if existing_on_disk is not None:
+                allow_drift = message_id in mutable_content_ids
+                merged = _reconcile_same_batch_event(
+                    existing_on_disk,
+                    event,
+                    allow_content_drift=allow_drift,
+                    allow_local_clock_fallback=False,
+                )
                 if merged is None:
+                    if _is_only_unverified_legacy_timestamp(
+                        existing_on_disk,
+                        event,
+                        allow_content_drift=allow_drift,
+                    ):
+                        ref = external_event_ref(message_id)
+                        if ref not in unverified_timestamp_refs:
+                            unverified_timestamp_refs.append(ref)
                     conflicting_message_ids.add(message_id)
                     accepted.pop(message_id, None)
                     parent_candidates.pop(message_id, None)
                     invalid_count += 1
                     continue
                 seen_in_batch[message_id] = merged
-                if message_id in accepted:
-                    accepted[message_id] = merged
-                existing_on_disk = existing_events.get(message_id)
-                if merged.get("parent_id") and (
-                    existing_on_disk is None or "parent_id" not in existing_on_disk
-                ):
+                if merged.get("parent_id") and "parent_id" not in existing_on_disk:
                     parent_candidates[message_id] = merged
                 duplicate_count += 1
                 continue
@@ -1200,16 +1074,33 @@ def ingest_lark_event_inbox(
                     disk_view = _compact_reconcile_view(on_disk)
                     raw_disk_events[message_id] = disk_view
                     seeded = _reconcile_disk_view_with_prior(disk_view, prior_verified, prior_identities)
+                    allow_drift = message_id in mutable_content_ids
                     merged = None if seeded is None else _reconcile_same_batch_event(
-                        seeded, seen_in_batch[message_id],
+                        seeded,
+                        batch_observations[message_id],
+                        allow_content_drift=allow_drift,
+                        allow_local_clock_fallback=False,
                     )
                     if merged is None:
+                        if seeded is not None and _is_only_unverified_legacy_timestamp(
+                            seeded,
+                            batch_observations[message_id],
+                            allow_content_drift=allow_drift,
+                        ):
+                            ref = external_event_ref(message_id)
+                            if ref not in unverified_timestamp_refs:
+                                unverified_timestamp_refs.append(ref)
                         conflicting_message_ids.add(message_id)
                         invalid_count += 1
                         continue
                     seen_in_batch[message_id] = merged
                     if merged.get("parent_id") and "parent_id" not in disk_view:
-                        recovered |= _recover_history_parent(path, merged)
+                        recovered |= _recover_history_parent(
+                            path,
+                            merged,
+                            allow_content_drift=allow_drift,
+                            prior_verified_time=prior_verified.get(message_id),
+                        )
 
     if recover_history_parent:
         for mid, item in seen_in_batch.items():
@@ -1221,18 +1112,25 @@ def ingest_lark_event_inbox(
             item_time = item.get("create_time")
             if item_time:
                 disk_time = disk_item.get("create_time")
+                qualified_item_time = _qualified_verified_create_time(
+                    item_time, item.get("create_time_tz")
+                )
                 if not disk_time:
-                    verified_times_out[mid] = str(item_time)
+                    verified_times_out[mid] = qualified_item_time
                 else:
                     parsed_item = _parse_create_time(item_time)
                     parsed_disk = _parse_create_time(disk_time)
                     if (
                         parsed_item is not None
                         and parsed_disk is not None
-                        and _create_time_evidence_rank(parsed_item)
-                        > _create_time_evidence_rank(parsed_disk)
+                        and _create_time_evidence_rank(
+                            parsed_item, item.get("create_time_tz")
+                        )
+                        > _create_time_evidence_rank(
+                            parsed_disk, disk_item.get("create_time_tz")
+                        )
                     ):
-                        verified_times_out[mid] = str(item_time)
+                        verified_times_out[mid] = qualified_item_time
             id_fields = {
                 key: str(item[key])
                 for key in ("root_id", "thread_id")
@@ -1255,6 +1153,11 @@ def ingest_lark_event_inbox(
             {
                 "verified_create_times": verified_times_out,
                 "verified_identities": verified_identities_out,
+                **(
+                    {"unverified_timestamp_refs": unverified_timestamp_refs}
+                    if unverified_timestamp_refs
+                    else {}
+                ),
             }
             if recover_history_parent
             else {}

@@ -2239,3 +2239,29 @@ def test_turn_prompt_prohibits_absolute_local_paths_and_renders_retry_remediatio
         assert "at least one nonempty item in retained, changed or stopped" in material_prompt
         assert "such as vision_patch.last_patch_summary" in material_prompt
         assert "When path_delta_mode is unchanged, path_delta.outcome must be continue or no_change" in material_prompt
+
+
+def test_parse_codex_turn_result_payload_recovers_unique_trailing_schema_tagged_json_only() -> None:
+    from loopx.control_plane.turn_driver.codex_cli import _parse_codex_turn_result_payload
+
+    payload = {
+        "schema_version": "loopx_turn_result_v0",
+        "turn_key": "sha256:fixture",
+        "result_kind": "validated_completion",
+        "completed_phases": ["host_execute", "typed_result"],
+        "summary": "Delivered fixture with nested {braces}.",
+    }
+    encoded = json.dumps(payload)
+    assert _parse_codex_turn_result_payload(encoded) == payload
+    assert _parse_codex_turn_result_payload(
+        f"All work delivered and validated for this bounded Turn. Final result:\n\n{encoded}"
+    ) == payload
+    assert _parse_codex_turn_result_payload(f"Summary:\n```json\n{encoded}\n```") == payload
+
+    for rejected in (
+        f"Preamble\n{encoded}\ntrailing prose",
+        'Preamble\n{"schema_version": "other_v0", "ok": true}',
+        "{",
+    ):
+        with pytest.raises(ValueError):
+            _parse_codex_turn_result_payload(rejected)

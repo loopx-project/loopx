@@ -15,9 +15,11 @@ import {
   contextSourceIdentity, resolveQuotaSummaryLanes, type ProjectionSourceValues,
 } from "./diagnostic_projection.ts";
 import { EFFECTIVE_ACTIONS, EffectiveAction } from "./effective_action.generated.ts";
-import { scopedOrdinaryWorkYardstick, scopedReplanMetaGoalMeasurements, scopedReplanYardstickReversal } from "./progressive_context.ts";
+import { scopedOrdinaryWorkYardstick, scopedReplanMetaGoalMeasurements, scopedReplanYardstickComparison } from "./progressive_context.ts";
 import { resolveSettlementWorkspaceRequirement } from "./settlement_workspace_causality.ts";
-import { capturedSuggestedOutcomeIds, SCOPED_OUTCOME_THRESHOLD } from "./turn_envelope_scoping.ts";
+import {
+  capturedSuggestedOutcomeIds, projectReplanSuccessorOutcomeUpdate, SCOPED_OUTCOME_THRESHOLD,
+} from "./turn_envelope_scoping.ts";
 import {
   CLI_VISION_AUDIT_REFERENCE, COMPLETE_TURN_DECISION_VERSION, COMPLETE_TURN_HASH_CODEC, canonicalHash, canonicalValue,
   cliVisionAuditView,
@@ -147,33 +149,36 @@ export function resolveExploreGuidance(
   })};
 }
 
-/** Keep a cue and its guidance inline when they match the selected question.
- * The original capture supplies optional details by exact pointer. */
-export function projectCapturedWorkYardstick(decision: JsonObject, context: JsonObject): JsonObject {
+/** Keep settled proof primary. Use the original reader for optional details when available. */
+export function projectHostWorkYardstick(decision: JsonObject, context: JsonObject, canReadOriginal: boolean): JsonObject {
   const selection = scopedOrdinaryWorkYardstick(decision);
   if (!selection?.hasQuestion || !Array.isArray(context.sources)) return context;
-  const {sourceIndex, cueIndex} = selection;
+  const {sourceIndex, cueIndex, deferredCueIndex} = selection;
+  if (!canReadOriginal && deferredCueIndex < 0) return context;
   const source = object(context.sources[sourceIndex]), content = object(source.content);
-  const graph = object(content.graph), capture = object(graph.work_yardstick_capture);
-  const path = `/interaction_contract/agent_channel/work_context/sources/${sourceIndex}/content/graph`;
-  const referenceField = (row: JsonObject, field: string, parentPath: string) => {
-    const referenceKey = field + "_ref", reference = parentPath + "/" + field;
-    if (!Object.hasOwn(row, field) || Object.hasOwn(row, referenceKey) ||
-        Buffer.byteLength(JSON.stringify(row[field]), "utf8") <= Buffer.byteLength(JSON.stringify(reference), "utf8") + 4) return;
-    delete row[field];
-    row[referenceKey] = reference;
-  };
-  const capturePath = path + "/work_yardstick_capture";
-  if (cueIndex < 0) {
-    delete capture.guidance;
-    capture.guidance_ref = capturePath + "/guidance";
+  const graph = object(content.graph);
+  if (canReadOriginal) {
+    const capture = object(graph.work_yardstick_capture);
+    const path = `/interaction_contract/agent_channel/work_context/sources/${sourceIndex}/content/graph`;
+    const referenceField = (row: JsonObject, field: string, parentPath: string) => {
+      const referenceKey = field + "_ref", reference = parentPath + "/" + field;
+      if (!Object.hasOwn(row, field) || Object.hasOwn(row, referenceKey) ||
+          Buffer.byteLength(JSON.stringify(row[field]), "utf8") <= Buffer.byteLength(JSON.stringify(reference), "utf8") + 4) return;
+      delete row[field];
+      row[referenceKey] = reference;
+    };
+    const capturePath = path + "/work_yardstick_capture";
+    if (cueIndex < 0) {
+      delete capture.guidance;
+      capture.guidance_ref = capturePath + "/guidance";
+    }
+    referenceField(capture, "template", capturePath);
+    graph.work_yardstick_capture = capture;
+    referenceField(graph, "work_yardstick_command", path);
   }
-  referenceField(capture, "template", capturePath);
-  graph.work_yardstick_capture = capture;
-  referenceField(graph, "work_yardstick_command", path);
   const cues = graph.work_yardsticks;
   if (Array.isArray(cues)) {
-    const retained = cueIndex >= 0 ? [cues[cueIndex]] : [];
+    const retained = cues.filter((_cue, index) => canReadOriginal ? index === cueIndex : index !== deferredCueIndex);
     graph.work_yardsticks = retained;
     const omitted = graph.omitted_work_yardsticks;
     if (typeof omitted === "number" && Number.isSafeInteger(omitted + cues.length)) {
@@ -463,7 +468,9 @@ function replanReviewOutcomeScope(payload: JsonObject, outcomes: ReadonlyMap<str
   if (sameObjects.size === outcomes.size && [...outcomes.values()].every(row => sameObjects.has(row))) {
     return scope;
   }
-  const identityKey = (value: JsonObject) => precision?.identity(value, []) ?? canonicalHash(value);
+  // Compare exact captured bodies, not carrier paths: different provenance
+  // locations can carry the same acceptance object and must scope together.
+  const identityKey = (value: JsonObject) => canonicalHash(value);
   const captured = new Set([...outcomes.values()].map(identityKey));
   const owned = new Set(ownerRows.map(identityKey));
   return owned.size === captured.size && [...owned].every(ref => captured.has(ref)) ? scope : null;
@@ -1007,20 +1014,47 @@ export function replanView(request: JsonObject, resolveWriteback: WritebackResol
   return precision ? contextProjectionChanges(payload, view, precision.values, {}) : view;
 }
 
-function reviewTodoMetaGoals(payload: JsonObject, entries: unknown): unknown[] | undefined {
+function reviewTodoMetaGoals(entries: unknown, bound: JsonObject | undefined): unknown[] | undefined {
   if (!Array.isArray(entries)) return undefined;
-  const bound = scopedReplanMetaGoalMeasurements(payload)?.entry;
   return entries.map(value => {
     const entry = jsonObject(value);
     if (!entry || entry === bound || !Array.isArray(entry.evidence)
       || !entry.evidence.some(row => (object(row).measurement_preview || object(row).verification_result))) return value;
-    return {...entry, evidence: entry.evidence.map(value => {
+    const {current_passing_verification_ref: _passingRef, ...summary} = entry;
+    return {...summary, evidence: entry.evidence.map(value => {
       const {measurement_preview: _measurements, verification_result: _verification, ...evidence} = object(value);
       return evidence;
     })};
   });
 }
 
+function compactReviewYardstickCue(
+  comparison: NonNullable<ReturnType<typeof scopedReplanYardstickComparison>>,
+  bound: JsonObject | undefined,
+  precision?: ReplanReadPrecision,
+): JsonObject {
+  const {cue, fields} = comparison;
+  const compact = compactFields(cue, fields);
+  const view = precision?.retain(compact, cue) ?? compact;
+  const probe = jsonObject(view.next_probe_candidate);
+  const receipt = jsonObject(probe?.latest_verification);
+  const result = jsonObject(receipt?.verification_result);
+  const ref = receipt?.evidence_ref;
+  if (!probe || !receipt || Object.hasOwn(probe, "latest_verification_ref") ||
+      typeof ref !== "string" || !ref || !result || Object.keys(receipt).length !== 2 ||
+      typeof probe.candidate_ref !== "string" || result.candidate_ref !== probe.candidate_ref ||
+      !Array.isArray(bound?.evidence)) return view;
+
+  const matches = bound.evidence.map(jsonObject).filter(row => row?.evidence_ref === ref);
+  const visibleResult = jsonObject(matches[0]?.verification_result);
+  if (matches.length !== 1 || !visibleResult || !isDeepStrictEqual(result, visibleResult) ||
+      (precision && precision.identity(result, []) !== precision.identity(visibleResult, []))) return view;
+
+  const {latest_verification: _receipt, ...candidate} = probe;
+  const reference = {...candidate, latest_verification_ref: ref};
+  view.next_probe_candidate = precision?.retain(reference, probe) ?? reference;
+  return view;
+}
 
 /** Share an identical hint in the review display without altering the captured
  * acceptance rows, their authority, or differently worded guidance. */
@@ -1061,8 +1095,8 @@ function projectReplanView(
   // A native journal binds its path after planning. The CLI supplies that same
   // physical source route without modifying the captured observation or hash.
   const path = request.captured_decision_path ?? payload.replan_read_path;
-  const reads = replanReadCommands(payload, path, payload.replan_read_argv ?? request.reader_argv ?? ["loopx"],
-    sourceHash, request.capture_sha256);
+  const readerArgv = payload.replan_read_argv ?? request.reader_argv ?? ["loopx"];
+  const reads = replanReadCommands(payload, path, readerArgv, sourceHash, request.capture_sha256);
   // The stateless entry already exposes its digest-checked complete context.
   // Its writer should not offer a second, unchecked whole-file route.
   const sourceRead = reads && request.capture_sha256 === undefined
@@ -1135,7 +1169,7 @@ function projectReplanView(
     // Use the captured semantic writer, which already carries the owner's
     // authoring arguments. The generic plan template omits those arguments.
     // Leave the signed plan and separate recovery actions untouched.
-    const directWriter = payload.schema_version === COMPLETE_TURN_DECISION_VERSION
+    const receiptBoundWriter = payload.schema_version === COMPLETE_TURN_DECISION_VERSION
       && payload.should_run === true && payload.effective_action === EffectiveAction.AUTONOMOUS_REPLAN_REQUIRED
       && plan.schema_version === SETTLEMENT_PLAN_SCHEMA_VERSION && identity.binding_kind === "autonomous_replan"
       && typeof identity.turn_instance_id === "string" && receipt.turn_instance_id === identity.turn_instance_id
@@ -1147,7 +1181,8 @@ function projectReplanView(
       && binding.cli_argument === "--replan-obligation-id" && semantic.kind === "autonomous_replan"
       && semantic.settlement_bound === true && semantic.id === packet.obligation_id
       && semantic.discharge === "direct_settlement" && cli.spend_after_validation === true
-      && cli.spend_allowed_now === false && cli.selection_required !== true
+      && cli.spend_allowed_now === false && cli.selection_required !== true;
+    const directWriter = receiptBoundWriter
       && typeof boundContract.successor_command !== "string"
       && refresh?.owner === "agent" && spend?.owner === "agent" && typeof spend.command_template === "string"
       && Array.isArray(actions) && actions.length === 2 && actions[1] === spend.command_template
@@ -1160,7 +1195,17 @@ function projectReplanView(
     const needsDeliveryWorkspace = directWriter !== undefined && resolveSettlementWorkspaceRequirement(
       jsonObject(receipt.delivery_workspace_causality), "autonomous_replan",
     ).requirement !== "not_required";
+    const successorOutcomeUpdate = receiptBoundWriter && reads
+      && isNonEmptyFilePath(payload.registry) && isNonEmptyFilePath(payload.runtime_root)
+      && typeof boundContract.successor_binding_args === "string" && !identity.todo_id
+      && typeof common.goal_id === "string" && typeof common.agent_id === "string"
+      && identity.goal_id === common.goal_id && identity.agent_id === common.agent_id
+      && typeof identity.effect_id === "string" ? projectReplanSuccessorOutcomeUpdate({
+        cliArgv: readerArgv as string[], registry: payload.registry, runtimeRoot: payload.runtime_root,
+        goalId: common.goal_id, agentId: common.agent_id, effectId: identity.effect_id, triggers: obligation.triggers,
+      }) : undefined;
     return retain({...common, ...sourceRead, writeback_contract: retain(boundContract, originalContract),
+      ...(successorOutcomeUpdate === undefined ? {} : {successor_outcome_update: successorOutcomeUpdate}),
       required_outcome: packet.required_outcome, allowed_terminal: packet.allowed_terminal,
       ...(packet.stride_control ? {stride_control: stride} : {}),
       writeback,
@@ -1192,8 +1237,14 @@ function projectReplanView(
   } else retain(follow, originalFollow, followFields);
   const explore = jsonObject(context.explore_basis) ?? {};
   const yardstickCount = Array.isArray(explore.work_yardsticks) ? explore.work_yardsticks.length : 0;
-  const reversal = reads ? scopedReplanYardstickReversal(payload) : undefined;
-  const todoMetaGoals = reviewTodoMetaGoals(payload, context.todo_meta_goals);
+  const comparison = reads ? scopedReplanYardstickComparison(payload) : undefined;
+  const boundMetaGoal = scopedReplanMetaGoalMeasurements(payload)?.entry;
+  const todoMetaGoals = reviewTodoMetaGoals(context.todo_meta_goals, boundMetaGoal);
+  const rawHygiene = jsonObject(context.todo_backlog_hygiene);
+  const hygieneTotals = jsonObject(rawHygiene?.totals);
+  const todoBacklogHygiene = rawHygiene && (
+    hygieneTotals?.requires_replan_triage === true || Number(hygieneTotals?.actionable_hygiene_count ?? 0) > 0
+  ) ? rawHygiene : null;
   const decisionValueReview = jsonObject(jsonObject(packet.stride_control)?.decision_value_review);
   const review = retain({...common,
     core_goal: payload.schema_version === COMPLETE_TURN_DECISION_VERSION ? compactReviewGapHints(core, retain) : core,
@@ -1203,8 +1254,10 @@ function projectReplanView(
     ...(decisionValueReview ? {decision_value_review: decisionValueReview} : {}),
     ...(acceptanceIndex ? {acceptance_index: acceptanceIndex} : {}),
     triggers: obligation.triggers,
+    ...(context.backlog_hygiene ? {backlog_hygiene: context.backlog_hygiene} : {}),
     decision_followthrough: Object.keys(follow).length ? follow : null,
     ...(todoMetaGoals ? {todo_meta_goals: todoMetaGoals} : {}),
+    ...(todoBacklogHygiene ? {todo_backlog_hygiene: todoBacklogHygiene} : {}),
     planning_horizon: payload.planning_horizon == null ? null : horizon,
     action_portfolio: payload.action_portfolio ?? null,
     ...(context.explore_basis ? {capabilities: {explore: retain({
@@ -1212,7 +1265,10 @@ function projectReplanView(
       ...(Array.isArray(explore.measurement_feedback) && explore.measurement_feedback.length
         ? {measurement_count: explore.measurement_feedback.length} : {}),
       ...(yardstickCount ? {yardstick_count: yardstickCount} : {}),
-      ...(reversal ? {work_yardstick_reversal: retain(compactFields(reversal.cue, reversal.fields), reversal.cue)} : {}),
+      ...(comparison ? {
+        [comparison.cue.proxy_order_reversed === true ? "work_yardstick_reversal" : "work_yardstick_next_probe"]:
+          compactReviewYardstickCue(comparison, boundMetaGoal, precision),
+      } : {}),
       read_action: reads?.explore ?? null,
     }, explore, ["availability", "revision"])}} : {}),
     evidence: (Array.isArray(context.evidence) ? context.evidence : []).map(value => {
@@ -1238,7 +1294,7 @@ function projectReplanView(
       ? {selection_required: true, selection_command_ref: "$.interaction_contract.cli_channel.selection_command"}
       : {writeback: reads?.writeback ?? null},
   }, context, ["evidence_count", "coverage_count", "coverage_truncated", "omitted_evidence",
-    "evidence_read_action_template", "uncovered_frontier"]);
+    "evidence_read_action_template", "uncovered_frontier", "backlog_hygiene"]);
   retain(review, obligation, ["triggers"]);
   return retain(review, packet, ["planning_guidance"]);
 }
@@ -1398,7 +1454,7 @@ export function nativeReplanPresentation(request: JsonObject): JsonObject | unde
   }
   // Preserve a bound reversal in the opening, before candidate choice.
   const question = scopedReplanMetaGoalMeasurements(source);
-  if (scopedReplanYardstickReversal(source) || question?.hasCue || question?.hasResult) return undefined;
+  if (scopedReplanYardstickComparison(source) || question?.hasCue || question?.hasResult) return undefined;
   const packet = object(source.replan_action_packet);
   const review = object(object(source.autonomous_replan_obligation).replan_context);
   // Existing staged files are presentation inputs. Do not derive a new source

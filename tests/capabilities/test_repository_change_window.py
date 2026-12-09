@@ -320,6 +320,24 @@ print(json.dumps({
     }
 
 
+def test_status_rejects_a_checkout_without_a_head_commit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    repo = _repository(tmp_path, monkeypatch)
+    _git(repo, "symbolic-ref", "HEAD", "refs/heads/unborn")
+    args = [
+        "--runtime-root", str(tmp_path / "runtime"), "--format", "json",
+        "change-window", "status", "--repo-path", str(repo),
+    ]
+
+    assert main(args) == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is False
+    assert payload["status"] == "error"
+
+
 def test_status_reports_external_and_recognized_legacy_global_guards_path_free(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

@@ -163,9 +163,11 @@ def test_new_default_goal_settles_once_and_returns_current_writes_to_file(
     assert not (
         receiver / "loopx/control_plane/coordination/runtime_shadow_writer_adapter.py"
     ).exists()
+    assert not (
+        receiver / "loopx/control_plane/coordination/local_authority_shadow_outbox.py"
+    ).exists()
     if not bridge_modules_present:
-        for name in ("runtime_shadow.py", "local_authority_shadow_adapter.py",
-                     "local_authority_shadow_outbox.py"):
+        for name in ("runtime_shadow.py", "local_authority_shadow_adapter.py"):
             (receiver / "loopx/control_plane/coordination" / name).unlink()
     # Isolated interpreter, real full entrypoint, and verified copied-package
     # provenance on every command; no fallback to the test runner's checkout.

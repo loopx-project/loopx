@@ -7,7 +7,7 @@ import {
   AUTONOMOUS_REPLAN_DEFAULT_STOP_CONDITION,
   AUTONOMOUS_REPLAN_DEFAULT_STOP_CONTRACT_ID,
   AUTONOMOUS_REPLAN_DIGEST_COMPATIBILITY_STOP_CONDITION,
-  parseDelegationReviewCheckpoints,
+  parseReceiptReviewCheckpoints,
   readDelegationReviewFrontierRevision,
 } from "../work_items/replan_semantics.ts";
 import { normalizeHeartbeatReplanObligationId as normalizeReplanObligationId } from "./heartbeat_receipt_identity.ts";
@@ -202,12 +202,12 @@ export function projectSemanticReplanGuard(
         "heartbeat receipt cannot combine checkpoint encodings", "malformed_settlement_state",
       );
     }
-    const triggers = parseDelegationReviewCheckpoints(checkpoints);
-    if (reviewKind !== "unlinked_incoming_delegation" || triggers === null ||
+    const triggers = parseReceiptReviewCheckpoints(reviewKind, checkpoints);
+    if (triggers === null ||
         (triggers.length > 1 && stopContractId === null &&
          (stop === null || stop === AUTONOMOUS_REPLAN_DIGEST_COMPATIBILITY_STOP_CONDITION))) {
       throw new EffectRuntimeRequestError(
-        "heartbeat receipt delegation checkpoints are malformed or mismatched", "malformed_settlement_state",
+        "heartbeat receipt review checkpoints are malformed or mismatched", "malformed_settlement_state",
       );
     }
   }

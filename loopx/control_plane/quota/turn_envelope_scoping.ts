@@ -71,6 +71,38 @@ function goalAcceptanceColdReadCommand(options: {
   return `${prefix} goal-acceptance inspect --goal-id ${shellQuote(options.goalId)}`;
 }
 
+export function projectReplanSuccessorOutcomeUpdate(options: {
+  cliArgv: readonly string[];
+  registry: string;
+  runtimeRoot: string;
+  goalId: string;
+  agentId: string;
+  effectId: string;
+  triggers: unknown;
+}): JsonObject | undefined {
+  if (!Array.isArray(options.triggers)) return undefined;
+  const ids = new Set(options.triggers.flatMap(value => {
+    const trigger = object(value);
+    return trigger.kind === "goal_outcome_uncovered" && trigger.agent_id === options.agentId
+      && typeof trigger.outcome_id === "string" && trigger.outcome_id ? [trigger.outcome_id] : [];
+  }));
+  if (!ids.size) return undefined;
+  return {
+    cli_option: "--goal-outcome-update-json",
+    candidate_outcome_ids: [...ids],
+    authority_read_command: goalAcceptanceColdReadCommand(options),
+    attachment_template: {
+      operation_id: `replan-successor-outcome:${canonicalHash(options.effectId)}`,
+      expected_provider_revision: "{provider_revision}",
+      refinement: {outcome_id: "{chosen_outcome_id}", todo_ids: ["{created_successor_todo_id}"]},
+    },
+    instruction: "For a successor serving one reviewed outcome, read live authority after Todo creation. " +
+      "Fill the template with that outcome, the actual successor Todo id and the current provider revision. " +
+      "Pass it to the original settlement writer and replay the identical attachment for recovery. " +
+      "A work link preserves acceptance and never certifies it. Omit the attachment when the successor has no known outcome.",
+  };
+}
+
 function goalAcceptanceCaptureReadCommand(options: {
   cliArgv: readonly string[];
   captureReferenceFile: string;
@@ -363,7 +395,7 @@ export function capturedSuggestedOutcomeIds(payload: JsonObject, source: JsonObj
     && navigation.schema_version === OUTCOME_CONTEXT_NAVIGATION_SCHEMA && navigation.coverage_complete === true
     && typeof payload.goal_id === "string" && navigation.goal_id === payload.goal_id
     && typeof agentId === "string" && agentId.length > 0 && navigation.agent_id === agentId
-    && (payload.agent_id === undefined || identityAgent === undefined || payload.agent_id === identityAgent)
+    && (payload.agent_id == null || identityAgent === undefined || payload.agent_id === identityAgent)
     && (agentScopedReview
       ? payload.selected_todo == null && navigation.todo_id === null
       : typeof todoId === "string" && navigation.todo_id === todoId)

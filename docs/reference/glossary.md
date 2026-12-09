@@ -159,7 +159,6 @@ Receipt-bound phase of a Turn journal replay settlement.
 Legal scheduler cadence state transition.
 
 - Tier / 层级: `cross_runtime`; status / 状态: `canonical`.
-- python: [`SchedulerCadenceTransition`](../../loopx/control_plane/scheduler/state_transition_rules.py).
 - typescript: [`SCHEDULER_CADENCE_TRANSITIONS`](../../loopx/control_plane/scheduler/state_transition_rules.ts).
 - Values / 值: `initial`, `identity_reset`, `retry_unacknowledged_failure`, `hold_active_initial`, `advance_after_interval`, `hold_until_interval`.
 
@@ -168,7 +167,6 @@ Legal scheduler cadence state transition.
 Legal scheduler host state transition.
 
 - Tier / 层级: `cross_runtime`; status / 状态: `canonical`.
-- python: [`SchedulerHostTransition`](../../loopx/control_plane/scheduler/state_transition_rules.py).
 - typescript: [`SCHEDULER_HOST_TRANSITIONS`](../../loopx/control_plane/scheduler/state_transition_rules.ts).
 - Values / 值: `apply_required`, `host_match_ack_required`, `recorded_failure_suppressed`, `settled`.
 
@@ -262,7 +260,7 @@ Operation accepted by the shipped native lease lifecycle request decoder; acquis
 Continuation declared by a completing Todo.
 
 - Tier / 层级: `cross_runtime`; status / 状态: `canonical`.
-- python: [`TodoCompletionContinuation`](../../loopx/control_plane/todos/completion_state.py).
+- python: [`TodoCompletionContinuation`](../../loopx/control_plane/todos/contract.py).
 - typescript: [`TODO_COMPLETION_CONTINUATIONS`](../../loopx/control_plane/todos/completion_state.ts).
 - Values / 值: `active_goal`, `successor`, `no_followup`.
 
@@ -271,7 +269,7 @@ Continuation declared by a completing Todo.
 Recovery path when a Todo completion cannot continue.
 
 - Tier / 层级: `cross_runtime`; status / 状态: `canonical`.
-- python: [`TodoCompletionRecovery`](../../loopx/control_plane/todos/completion_state.py).
+- python: [`TodoCompletionRecovery`](../../loopx/control_plane/todos/contract.py).
 - typescript: [`TODO_COMPLETION_RECOVERIES`](../../loopx/control_plane/todos/completion_state.ts).
 - Values / 值: `same_turn_terminal_closeout`, `lifecycle_reentry_terminal_closeout`.
 

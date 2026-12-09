@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import shlex
+import subprocess
 import tempfile
 
 import pytest
@@ -14,6 +15,7 @@ from loopx.control_plane.quota import turn_envelope
 from loopx.control_plane.turn_driver.decision_capture import (
     context_capture_read_command,
     context_selection_binding,
+    read_context_read_reference,
     write_context_read_reference,
     write_decision_capture,
 )
@@ -128,6 +130,65 @@ def test_full_reader_stays_independent_of_selection_runtime(tmp_path, transporte
     assert transported_contexts == []
 
 
+def test_json_context_read_requires_room_for_the_smallest_failure(tmp_path, monkeypatch, capsys):
+    from loopx.cli_commands import quota_capture
+
+    path, raw, capture = captured_reader(tmp_path, {"stop": "Keep the original capture."})
+    args = ["--format", "json", "quota", "context-read", "--capture-file", str(path),
+        "--capture-sha256", capture.capture_sha256, "--select", "/stop", "--page-bytes", "256",
+        "--max-page-output-bytes"]
+    failure = '{"ok":false}'
+    minimum = len(failure.encode("utf-8")) + len(os.linesep)
+
+    def unexpected_read(*_args, **_kwargs):
+        pytest.fail("an impossible output budget must be rejected before reading")
+
+    with monkeypatch.context() as invalid:
+        invalid.setattr(quota_capture, "read_context_capture", unexpected_read)
+        assert cli.main([*args, str(minimum - 1)]) == 1
+    rejected = capsys.readouterr()
+    assert rejected.out == ""
+    assert f"at least {minimum} bytes" in rejected.err
+
+    def unavailable_tempdir():
+        raise FileNotFoundError("fixture runtime unavailable")
+
+    monkeypatch.setenv("LOOPX_EFFECT_RUNTIME_TRANSPORT", "tcp")
+    monkeypatch.setattr(tempfile, "gettempdir", unavailable_tempdir)
+    assert cli.main([*args, str(minimum)]) == 1
+    assert capsys.readouterr().out == failure + "\n"
+    assert path.read_bytes() == raw
+
+
+@pytest.mark.parametrize(("invalid_args", "diagnostic"), [
+    (["--list-depth", "1"], "--list-depth requires context-read --list"),
+    (["--prepared-claim-operation-id", "premature-claim"], "requires quota context-project"),
+])
+def test_context_read_bounds_early_argument_failures(tmp_path, monkeypatch, capsys, invalid_args, diagnostic):
+    from loopx.cli_commands import quota_capture
+
+    path, raw, capture = captured_reader(tmp_path, {"stop": "Keep this capture unchanged."})
+    argv = ["--format", "json", "quota", "context-read", "--capture-file", str(path),
+        "--capture-sha256", capture.capture_sha256, *invalid_args, "--max-page-output-bytes"]
+    failure = '{"ok":false}'
+    minimum = len(failure) + len(os.linesep)
+
+    def unexpected_read(*_args, **_kwargs):
+        pytest.fail("invalid arguments must be rejected before reading")
+
+    monkeypatch.setattr(quota_capture, "read_context_capture", unexpected_read)
+    assert cli.main([*argv, str(minimum - 1)]) == 1
+    rejected = capsys.readouterr()
+    assert rejected.out == "" and f"at least {minimum} bytes" in rejected.err
+    assert cli.main([*argv, str(minimum)]) == 1
+    compact = capsys.readouterr()
+    assert compact.out == failure + "\n" and compact.err == ""
+    assert cli.main([*argv, "1024"]) == 1
+    detailed = capsys.readouterr()
+    assert diagnostic in json.loads(detailed.out)["reason"] and detailed.err == ""
+    assert path.read_bytes() == raw
+
+
 @pytest.mark.skipif(os.name != "posix", reason="execute the emitted POSIX reader command")
 @pytest.mark.parametrize("mode", ["explicit_cursor", "legacy_pinned_cursor", "session_lookup"])
 def test_selection_runtime_outage_retries_the_original_capture(tmp_path, monkeypatch, capsys, mode):
@@ -210,4 +271,74 @@ def test_selection_runtime_outage_retries_the_original_capture(tmp_path, monkeyp
         retry = page.get("next_command")
     assert page["eof"]
     assert json.loads("".join(pieces))["selections"] == [{"pointer": "/stop", "value": value["stop"]}]
+    assert path.read_bytes() == raw
+
+
+@pytest.mark.skipif(os.name != "posix", reason="execute the emitted POSIX reader command")
+@pytest.mark.parametrize("source", ["explicit", "session"])
+def test_selection_runtime_outage_fits_the_original_cli_output_budget(tmp_path, monkeypatch, capsys, source):
+    directory = tmp_path / ("a" * 180) / ("b" * 180) / ("c" * 180)
+    directory.mkdir(parents=True)
+    path, raw, capture = captured_reader(directory, {"stop": "保留原捕获。"})
+    monkeypatch.setenv("LOOPX_EFFECT_RUNTIME_TRANSPORT", "tcp")
+    command = context_capture_read_command(path, capture.capture_sha256, select=["/stop"], page_bytes=256)
+    argv = shlex.split(command)
+    args = argv[argv.index("--format"):]
+    if source == "session":
+        context = tmp_path / "native"
+        context.mkdir(mode=0o700)
+        session_state = context / "session.json"
+        session = {"session_id": "fixture-session", "cwd": str(tmp_path), "recovery": {
+            "path": str(path), "sha256": capture.capture_sha256,
+            "goal_id": "fixture-goal", "agent_id": "fixture-agent",
+        }}
+        write_decision_capture(session_state, session)
+        session_before = session_state.read_bytes()
+        monkeypatch.setenv("CODEX_THREAD_ID", session["session_id"])
+        args = ["--format", "json", "quota", "context-read",
+            "--codex-context-dir", str(context), "--goal-id", "fixture-goal", "--agent-id", "fixture-agent",
+            "--select", "/stop", "--page-bytes", "256"]
+    assert cli.main(args) == 0
+    normal = capsys.readouterr().out
+    original = json.loads(normal)
+    assert original["eof"]
+    budget = len(normal.encode("utf-8")) + 8
+    args += ["--max-page-output-bytes", str(budget)]
+
+    def unavailable_tempdir():
+        raise FileNotFoundError("private-directory-name")
+
+    with monkeypatch.context() as fault:
+        fault.setattr(tempfile, "gettempdir", unavailable_tempdir)
+        assert cli.main(args) == 1
+        output = capsys.readouterr().out
+
+    failure = json.loads(output)
+    assert len(output.encode("utf-8")) <= budget
+    assert failure["ok"] is False and failure["diagnostic_code"] == "runtime_request_failed"
+    assert "private-directory-name" not in output
+    if source == "session":
+        retry = shlex.split(failure["recovery_command"])
+        assert "--reference-file" in retry and "--codex-context-dir" not in retry
+        _, reference = read_context_read_reference(retry[retry.index("--reference-file") + 1])
+        assert (reference["path"], reference["sha256"]) == (str(path.resolve()), original["sha256"])
+        assert session_state.read_bytes() == session_before
+        other = tmp_path / "other.json"
+        other_digest = write_decision_capture(other, {"stop": "New session capture"})
+        session["recovery"].update(path=str(other), sha256=other_digest)
+        write_decision_capture(session_state, session, publish=os.replace)
+        assert cli.main(args) == 0
+        assert json.loads(capsys.readouterr().out)["sha256"] == other_digest
+        restored = subprocess.run(retry, check=True, capture_output=True, timeout=30).stdout.decode("utf-8")
+        page = json.loads(restored)
+        assert page["eof"] and page["offset"] == original["offset"]
+        assert page["content"] == original["content"]
+        assert hashlib.sha256(page["content"].encode()).hexdigest() == original["selection_sha256"]
+    else:
+        assert "recovery_command" not in failure
+        assert "retry" in failure["recovery"] and "same capture" in failure["recovery"]
+        assert cli.main(args) == 0
+        restored = capsys.readouterr().out
+        assert restored == normal
+    assert len(restored.encode("utf-8")) <= budget
     assert path.read_bytes() == raw
