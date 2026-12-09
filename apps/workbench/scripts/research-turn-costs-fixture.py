@@ -5,7 +5,10 @@ import json
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from loopx.capabilities.explore.result_log import build_explore_node_event
+from loopx.capabilities.explore.result_log import (
+    build_explore_node_event,
+    build_explore_finding_event,
+)
 
 goal = sys.argv[2] if len(sys.argv) > 2 else "synthetic-cost-study"
 text = "Compare observed costs; no causal benefit is established."
@@ -98,19 +101,54 @@ analysis = dict(
     usage_session_id="session",
     include_incomplete_usage=True,
 )
+events = [
+    build_explore_node_event(
+        goal_id=goal,
+        node_id="question",
+        title="Compare quality and latency",
+        status="blocked",
+        blocked_reason="Awaiting controlled follow-up",
+        recorded_at="2026-01-01T00:00:00Z",
+    )
+]
+for candidate, quality, latency in [("baseline", 8, 12), ("variant", 7, 10)]:
+    evidence = f"result:synthetic-{candidate}"
+    metrics = [
+        dict(
+            metric=metric,
+            unit=unit,
+            higher_is_better=direction,
+            value=value,
+            comparison_scope="synthetic:fixed-window",
+            input_revision="input:fixed",
+            evaluation_ref="method:fixed",
+            candidate_ref=f"candidate:{candidate}",
+            evidence_ref=evidence,
+        )
+        for metric, unit, direction, value in [
+            ("Quality", "points", True, quality),
+            ("Latency", "seconds", False, latency),
+        ]
+    ]
+    events.append(
+        build_explore_finding_event(
+            goal_id=goal,
+            node_id="question",
+            finding_id=f"finding-{candidate}",
+            title=f"Measured {candidate}",
+            status="confirmed",
+            summary="Quality and latency have different leaders.",
+            measurements=metrics,
+            evidence_refs=[evidence],
+            recorded_at="2026-01-01T01:00:00Z",
+        )
+    )
 Path(sys.argv[1]).write_text(
     json.dumps(
         dict(
             goal_id=goal,
             display_name="Synthetic cost study",
-            events=[
-                build_explore_node_event(
-                    goal_id=goal,
-                    node_id="question",
-                    title=text,
-                    recorded_at="2026-01-01T00:00:00Z",
-                )
-            ],
+            events=events,
             analyses=[
                 analysis,
                 {

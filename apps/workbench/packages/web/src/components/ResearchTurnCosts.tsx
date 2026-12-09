@@ -1,11 +1,28 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
+import { DialogSurface } from './Dialog';
+import { IconClose } from './icons';
 import { t } from '../i18n';
 import { orderTurns, readCaptures, readTurn, usageTurns, type Captures } from '../loopx/research-turn-costs';
 import { Popover } from './Popover';
 
-/** Mounted per Goal; each capture/read supersedes all earlier responses, including evidence. */
+/** Secondary Research action. Unmounting the reader cancels all capture/evidence reads. */
 export function ResearchTurnCosts({ token, goalId }: { token?: string; goalId: string }) {
   const [open, setOpen] = useState(false);
+  const titleId = useId();
+  return <>
+    <button type="button" className="ghost" aria-haspopup="dialog" onClick={() => setOpen(true)}>{t('loopx.turnCosts.title')}</button>
+    {open && createPortal(<DialogSurface labelledBy={titleId} className="research-turn-cost-dialog" onClose={() => setOpen(false)}>
+      <header className="panel-head"><h2 id={titleId} className="panel-title">{t('loopx.turnCosts.title')}</h2>
+        <button type="button" className="icon-btn" aria-label={t('common.close')} onClick={() => setOpen(false)}><IconClose size={18} /></button>
+      </header>
+      <ResearchTurnCostsContent token={token} goalId={goalId} />
+    </DialogSurface>, document.body)}
+  </>;
+}
+
+/** Mounted only in an open detail; each capture/read supersedes all earlier responses. */
+export function ResearchTurnCostsContent({ token, goalId }: { token?: string; goalId: string }) {
   const [data, setData] = useState<Captures | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -16,7 +33,7 @@ export function ResearchTurnCosts({ token, goalId }: { token?: string; goalId: s
   const evidenceRequest = useRef<AbortController | null>(null);
   const selectedPack = useRef<string | null>(null);
   const origin = useRef<HTMLButtonElement | null>(null);
-  useEffect(() => () => { request.current?.abort(); evidenceRequest.current?.abort(); }, []);
+  useEffect(() => { void load(null); return () => { request.current?.abort(); evidenceRequest.current?.abort(); }; }, []);
   async function load(pack: string | null) {
     request.current?.abort(); evidenceRequest.current?.abort(); selectedPack.current = pack;
     const controller = new AbortController(); request.current = controller;
@@ -42,13 +59,7 @@ export function ResearchTurnCosts({ token, goalId }: { token?: string; goalId: s
   const rows = usage ? orderTurns(usageTurns(usage.projection), sort) : [];
   const pages = Math.max(1, Math.ceil(rows.length / 8));
   const number = (value: number | undefined | null) => value == null ? t('loopx.turnCosts.unknown') : value.toLocaleString();
-  return <details className="research-turn-costs" open={open} onToggle={event => {
-    const next = event.currentTarget.open; setOpen(next);
-    if (next && !data && !loading && !error) void load(null);
-    if (!next) { request.current?.abort(); evidenceRequest.current?.abort(); setLoading(false); setEvidence(null); }
-  }}>
-    <summary>{t('loopx.turnCosts.title')}</summary>
-    {open ? <div className="research-turn-cost-body">
+  return <div className="research-turn-costs research-turn-cost-body">
       <div className="research-turn-cost-controls">
         {data && data.catalog.packs.length > 0 ? <Popover triggerClassName="goal-task-btn" label={t('loopx.turnCosts.capture')} trigger={capture?.title ?? t('loopx.turnCosts.capture')}>
           {close => <>{data.catalog.packs.map(pack => <button key={pack.pack_id} className="pop-item" type="button" onClick={() => { close(); void load(pack.pack_id); }}>{pack.title}</button>)}</>}
@@ -72,13 +83,12 @@ export function ResearchTurnCosts({ token, goalId }: { token?: string; goalId: s
             ['uncached', turn.usage?.uncached_input_tokens], ['output', turn.usage?.output_tokens], ['seconds', turn.seconds],
           ] as const).map(([key, value]) => <div key={key}><dt>{t(`loopx.turnCosts.${key}`)}</dt><dd>{number(value)}</dd></div>)}</dl>
           <button type="button" className="goal-task-btn" onClick={event => void inspect(turn.id, event.currentTarget)}>{t('loopx.turnCosts.evidence')}</button>
-          {evidence?.id === turn.id ? <section aria-label={t('loopx.turnCosts.evidence')} tabIndex={-1} onKeyDown={event => { if (event.key === 'Escape') closeEvidence(); }}>
+          {evidence?.id === turn.id ? <section aria-label={t('loopx.turnCosts.evidence')} tabIndex={-1} onKeyDown={event => { if (event.key === 'Escape') { event.stopPropagation(); closeEvidence(); } }}>
             <button type="button" className="goal-task-btn" onClick={closeEvidence}>{t('loopx.turnCosts.close')}</button>
             {evidence.error ? <p className="goal-failure" role="alert">{evidence.error}</p> : evidence.text ? <pre>{evidence.text}</pre> : <p role="status">{t('common.loading')}</p>}
           </section> : null}
         </li>)}</ol>
         {pages > 1 ? <nav aria-label={t('loopx.turnCosts.pages')}><button type="button" disabled={!page} onClick={() => { closeEvidence(); setPage(page - 1); }}>{t('loopx.turnCosts.previous')}</button><span>{page + 1} / {pages}</span><button type="button" disabled={page + 1 >= pages} onClick={() => { closeEvidence(); setPage(page + 1); }}>{t('loopx.turnCosts.next')}</button></nav> : null}
       </> : null}
-    </div> : null}
-  </details>;
+    </div>;
 }

@@ -20,16 +20,41 @@ try {
  browser = await launchBrowser();
  for (const width of [1280,390]) for (const theme of ['light','dark']) {
   const context = await browser.newContext({viewport:{width,height:900},colorScheme:theme});
-  const page = await context.newPage(); const writes=[];
+  const page = await context.newPage(); const writes=[]; const usageReads=[];
+  page.on('request',r=>{if(r.url().includes('/research-analysis'))usageReads.push(r.url());});
   page.on('request',r=>{if(r.method()==='POST')writes.push(r.url());});
   await page.addInitScript(theme=>localStorage.setItem('calli.appearance',JSON.stringify({mode:theme,palette:'codex'})),theme);
   await openUi(page,hub);
   await page.goto(`${hub.base}/#/steward?goal=synthetic-cost-study&section=research`);
   await page.locator('.goal-research').waitFor();
-  const costs=page.locator('.research-turn-costs');
-  if(process.env.LOOPX_EXPECT_BASE){ if(shots){await mkdir(shots,{recursive:true});await page.screenshot({path:resolve(shots,`before-${width}-${theme}.png`)});} assert.equal(await costs.count(),0); console.log('BASE: Research entry has no captured Turn usage'); await context.close(); continue; }
-  await costs.locator('summary').click();
+  const research=page.locator('.goal-research');
+  await research.locator('.goal-research-group').first().waitFor();
+  assert.equal(await research.locator('.goal-research-group').count(),2);
+  const trigger=research.getByRole('button',{name:'逐 Turn 用量',exact:true});
+  if(process.env.LOOPX_EXPECT_REVIEWED){
+    assert.equal(await trigger.count(),0);await page.locator('.research-turn-costs summary').click();
+    await page.locator('.research-turn-costs li').first().waitFor();
+    assert((await research.boundingBox()).y>900,'reviewed head pushes comparison outside viewport');
+    console.log('REVIEWED: expanded usage precedes populated Explore and displaces comparisons');await context.close();continue;
+  }
+  await trigger.waitFor();assert.equal(usageReads.length,0,'usage is not loaded before explicit open');
+  await research.scrollIntoViewIfNeeded();
+  const firstGroup=await research.locator('.goal-research-group').first().boundingBox();assert(firstGroup.y>=0 && firstGroup.y<900,'default viewport shows populated comparison');
+  if(shots){await mkdir(shots,{recursive:true});await page.screenshot({path:resolve(shots,`default-${width}-${theme}.png`)});}
+  await research.getByRole('button',{name:'结论与历程',exact:true}).click();
+  await research.getByText('Awaiting controlled follow-up',{exact:false}).waitFor();
+  assert.equal(await research.locator('.goal-research-card').count(),2);
+  await research.getByRole('button',{name:'多臂对比',exact:true}).click();
+  await research.getByRole('button',{name:'candidate:variant',exact:true}).click();
+  await trigger.scrollIntoViewIfNeeded();await trigger.focus();
+  const before=await research.boundingBox();
+  await trigger.click();
+  const dialog=page.getByRole('dialog',{name:'逐 Turn 用量',exact:true});
+  const costs=dialog.locator('.research-turn-costs');
   const rows=costs.locator('li'); await rows.first().waitFor();
+  assert(await dialog.evaluate(el=>el.contains(document.activeElement)),'detail owns focus');
+  await page.keyboard.press('Shift+Tab');await page.keyboard.press('Tab');
+  assert(await dialog.evaluate(el=>el.contains(document.activeElement)),'Tab stays inside detail');
   await costs.getByRole('button',{name:'Second capture',exact:true}).click();await page.getByRole('button',{name:'Observed session',exact:true}).click();await costs.getByRole('button',{name:'Observed session',exact:true}).waitFor();await rows.first().waitFor();
   assert.match(await rows.first().innerText(),/Turn 3/);assert.match(await rows.first().innerText(),/5,000/);
   await costs.getByRole('button',{name:'输入最多',exact:true}).click();
@@ -40,7 +65,15 @@ try {
   assert.match(await evidence.innerText(),/turn-7/);assert.match(await evidence.innerText(),/turn_aborted/);assert.match(await evidence.innerText(),/token_count/);
   assert(!(await costs.innerText()).includes('SENSITIVE_TEXT_NOT_FOR_BROWSER'));
   if(shots){await mkdir(shots,{recursive:true});await costs.scrollIntoViewIfNeeded();await page.screenshot({path:resolve(shots,`turns-${width}-${theme}.png`)});}
-  await evidence.getByRole('button',{name:'关闭证据'}).click();
+  await evidence.focus();await page.keyboard.press('Escape');assert.equal(await evidence.count(),0);assert.equal(await dialog.count(),1);
+  await dialog.getByRole('button',{name:'关闭',exact:true}).click();
+  await dialog.waitFor({state:'detached'});
+  assert(await trigger.evaluate(el=>document.activeElement===el),'closing restores trigger focus');
+  assert.equal(await research.getByRole('button',{name:'candidate:variant',exact:true}).getAttribute('aria-pressed'),'true','comparison selection retained');
+  const after=await research.boundingBox();assert(Math.abs(after.y-before.y)<2,'comparison scroll position retained');
+  await trigger.click();await rows.first().waitFor();
+  await costs.getByRole('button',{name:'Second capture',exact:true}).click();await page.getByRole('button',{name:'Observed session',exact:true}).click();await costs.getByRole('button',{name:'Observed session',exact:true}).waitFor();
+  await costs.getByRole('button',{name:'输入最多',exact:true}).click(); await page.getByRole('button',{name:'耗时最长',exact:true}).click();
   await costs.getByRole('button',{name:'耗时最长',exact:true}).click(); await page.getByRole('button',{name:'原始顺序',exact:true}).click();
   assert.match(await rows.first().innerText(),/Turn 1/);assert.match(await rows.first().innerText(),/输入\n0/);
   await costs.getByRole('button',{name:'下一页',exact:true}).click();assert.match(await rows.last().innerText(),/Turn 11.*未知/s);
@@ -60,7 +93,7 @@ try {
   let releaseCapture;const captureHeld=new Promise(r=>releaseCapture=r);let captureReady;const captureArrived=new Promise(r=>captureReady=r);
   await page.route('**/research-analysis?*',async route=>{const response=await route.fetch();captureReady();await captureHeld;await route.fulfill({response});},{times:1});
   await costs.getByRole('button',{name:'重新读取',exact:true}).click();await captureArrived;
-  await page.goto(`${hub.base}/#/steward?goal=other-goal&section=research`);await costs.locator('summary').click();
+  await page.goto(`${hub.base}/#/steward?goal=other-goal&section=research`);await page.locator('.goal-research').getByRole('button',{name:'逐 Turn 用量',exact:true}).click();
   await costs.getByRole('button',{name:'Other second capture',exact:true}).waitFor();releaseCapture();await page.waitForTimeout(100);
   assert.equal(await costs.getByRole('button',{name:'Second capture',exact:true}).count(),0);
   assert.deepEqual(writes,[]);
@@ -68,5 +101,5 @@ try {
   await context.close();
  }
  const state=await(await fetch(`${owner.base}/fixture/readback`)).json();assert.equal(state.mutation_attempts,0);assert.equal(state.source_unchanged,true);
- console.log(process.env.LOOPX_EXPECT_BASE ? 'PASS: exact baseline entry absence at both widths/themes' : 'PASS: registered Core capture, input/elapsed ranking, zero/unknown, partial evidence, capture/Goal isolation, no writes; desktop/narrow light/dark');
+ console.log(process.env.LOOPX_EXPECT_REVIEWED ? 'PASS: reviewed inline layout displaces populated Explore at both widths/themes' : 'PASS: registered Core capture, input/elapsed ranking, zero/unknown, partial evidence, capture/Goal isolation, no writes; desktop/narrow light/dark');
 } finally {await browser?.close();await hub?.stop();await owner?.close();await rm(directory,{recursive:true,force:true});}
