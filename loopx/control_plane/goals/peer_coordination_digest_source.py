@@ -21,6 +21,10 @@ from ..quota.decision_summary import quota_decision_agent_id
 from ..quota.effective_action import EffectiveAction
 from ..quota.effect_program import ReceiptBoundReplayPhase
 from ..quota.goal_boundary import registry_goal_by_id
+from ..runtime.read_scope_cache import (
+    active_portfolio_read_cache,
+    shared_work_source_cache_key,
+)
 from ..todos.contract import normalize_todo_claimed_by
 
 PEER_COORDINATION_DIGEST_EFFECT_METHOD = "goal.peer_coordination_digest.project"
@@ -248,6 +252,38 @@ def resolve_goal_project_root(
     return None
 
 
+def _read_shared_goal_work_source(
+    *,
+    goal_id: str,
+    runtime_root: Path,
+) -> Mapping[str, Any] | None:
+    scope_cache = active_portfolio_read_cache()
+    scope_key = (
+        shared_work_source_cache_key(goal_id=goal_id, runtime_root=runtime_root)
+        if scope_cache is not None
+        else None
+    )
+    if scope_cache is not None and scope_key is not None:
+        cached = scope_cache.get_shared_work_source(scope_key)
+        if cached is not None:
+            return cached
+    try:
+        raw_source = effect_runtime_result(
+            "goal.shared_goal_work_source.read",
+            {
+                "goal_id": goal_id,
+                "runtime_root": str(runtime_root),
+            },
+        )
+    except (EffectRuntimeRejected, OSError, ValueError, FileNotFoundError):
+        return None
+    if not isinstance(raw_source, Mapping) or raw_source.get("ok") is not True:
+        return None
+    if scope_cache is not None and scope_key is not None:
+        scope_cache.put_shared_work_source(scope_key, dict(raw_source))
+    return raw_source
+
+
 def project_turn_peer_coordination_digest(
     *,
     registry_goal: Mapping[str, Any] | None,
@@ -286,17 +322,11 @@ def project_turn_peer_coordination_digest(
         source_items = getattr(work_source, "items", None)
         source_observed_at = getattr(work_source, "observed_at", None)
     else:
-        try:
-            raw_source = effect_runtime_result(
-                "goal.shared_goal_work_source.read",
-                {
-                    "goal_id": normalized_goal_id,
-                    "runtime_root": str(runtime_root),
-                },
-            )
-        except (EffectRuntimeRejected, OSError, ValueError, FileNotFoundError):
-            return None, []
-        if not isinstance(raw_source, Mapping) or raw_source.get("ok") is not True:
+        raw_source = _read_shared_goal_work_source(
+            goal_id=normalized_goal_id,
+            runtime_root=runtime_root,
+        )
+        if raw_source is None:
             return None, []
         source_goal_id = raw_source.get("goal_id")
         source_items = list(raw_source.get("items") or [])

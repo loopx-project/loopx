@@ -6,6 +6,8 @@ import hashlib
 import json
 import re
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
@@ -16,6 +18,7 @@ from .control_plane.effect_runtime import effect_runtime_request_scope
 from .control_plane.goals.activation import goal_activation_state
 from .control_plane.goals.goal_ref_validation import exact_goal_ref
 from .control_plane.quota.should_run import build_quota_should_run
+from .control_plane.runtime.read_scope_cache import portfolio_read_cache_scope
 from .global_todos import _classify_goal_todos
 from .history import decode_registry_snapshot
 from .paths import resolve_runtime_root
@@ -105,7 +108,7 @@ def _source_versions(goal: dict[str, Any], runtime_root: Path) -> dict[str, str 
     paths = {"run_index": runtime_root / "goals" / goal["id"] / "runs" / "index.jsonl"}
     if goal.get("repo") and goal.get("state_file"):
         paths["declared_state"] = Path(goal["repo"]).expanduser() / goal["state_file"]
-    versions = {}
+    versions: dict[str, str | None] = {}
     for label, path in paths.items():
         try:
             stat = path.stat()
@@ -199,10 +202,14 @@ def _read_goal(
         row["source"]["revision"] = _digest(status)
         versions_after = _source_versions(goal, runtime_root)
         row["source"]["file_metadata_revisions"] = versions_after
+        run_history = status.get("run_history")
+        raw_histories = (
+            run_history.get("goals", []) if isinstance(run_history, dict) else []
+        )
         histories = [
             g
-            for g in status.get("run_history", {}).get("goals", [])
-            if g.get("id") == goal_id
+            for g in raw_histories
+            if isinstance(g, dict) and g.get("id") == goal_id
         ]
         if len(histories) != 1:
             if len(histories) > 1:
@@ -326,6 +333,148 @@ def _read_goal(
     return row
 
 
+def _read_goal_in_worker(
+    goal: dict[str, Any],
+    *,
+    registry_path: Path,
+    runtime_root_override: str | None,
+    runtime_root: Path,
+    now: datetime,
+    max_age_hours: float,
+    include_goal_lifecycle: bool,
+    include_goal_attention: bool,
+    shared_status: dict[str, Any] | None,
+    source_versions_before: dict[str, str | None] | None,
+) -> dict[str, Any]:
+    with effect_runtime_request_scope(), portfolio_read_cache_scope(isolated=True):
+        return _read_goal(
+            goal,
+            registry_path=registry_path,
+            runtime_root_override=runtime_root_override,
+            runtime_root=runtime_root,
+            now=now,
+            max_age_hours=max_age_hours,
+            include_goal_lifecycle=include_goal_lifecycle,
+            include_goal_attention=include_goal_attention,
+            shared_status=shared_status,
+            source_versions_before=source_versions_before,
+        )
+
+
+def _collect_goal_rows(
+    *,
+    selected: list[str],
+    stopped: set[str],
+    counts: Counter[str],
+    positions: dict[str, int],
+    inventory: dict[str, dict[str, Any]],
+    activation: dict[str, str],
+    registry_path: Path,
+    runtime_root_override: str | None,
+    runtime_root: Path,
+    now: datetime,
+    limit: int,
+    max_age_hours: float,
+    include_goal_lifecycle: bool,
+    include_goal_attention: bool,
+    include_goal_instance_id: bool,
+    read_status: bool,
+    shared_status: dict[str, Any] | None,
+    before: dict[str, dict[str, str | None]],
+) -> list[dict[str, Any]]:
+    readable_goal_ids = [
+        goal_id
+        for goal_id in selected
+        if read_status
+        and goal_id not in stopped
+        and counts[goal_id] == 1
+        and positions[goal_id] < limit
+    ]
+    read_rows: dict[str, dict[str, Any]] = {}
+    if read_status and shared_status is None and len(readable_goal_ids) > 1:
+        with ThreadPoolExecutor(max_workers=min(4, len(readable_goal_ids))) as executor:
+            futures = {
+                goal_id: executor.submit(
+                    copy_context().run,
+                    _read_goal_in_worker,
+                    inventory[goal_id],
+                    registry_path=registry_path,
+                    runtime_root_override=runtime_root_override,
+                    runtime_root=runtime_root,
+                    now=now,
+                    max_age_hours=max_age_hours,
+                    include_goal_lifecycle=include_goal_lifecycle,
+                    include_goal_attention=include_goal_attention,
+                    shared_status=None,
+                    source_versions_before=before.get(goal_id),
+                )
+                for goal_id in readable_goal_ids
+            }
+            for goal_id in readable_goal_ids:
+                read_rows[goal_id] = futures[goal_id].result()
+
+    rows: list[dict[str, Any]] = []
+    for goal_id in selected:
+        if goal_id in stopped:
+            row: dict[str, Any] = {
+                "goal_id": goal_id,
+                "quality": "omitted",
+                "progress": "unknown",
+                "warnings": ["stopped_goal_excluded"],
+            }
+        elif counts[goal_id] > 1:
+            row = {
+                "goal_id": goal_id,
+                "quality": "conflicting",
+                "progress": "unknown",
+                "warnings": ["duplicate_registry_identity"],
+            }
+        elif not read_status:
+            row = {
+                "goal_id": goal_id,
+                "quality": SourceQuality.OMITTED.value,
+                "progress": "unknown",
+                "warnings": ["goal_not_read"],
+            }
+        elif positions[goal_id] >= limit:
+            row = {
+                "goal_id": goal_id,
+                "quality": "omitted",
+                "progress": "unknown",
+                "warnings": ["collection_limit"],
+            }
+        elif goal_id in read_rows:
+            row = read_rows[goal_id]
+        else:
+            row = _read_goal(
+                inventory[goal_id],
+                registry_path=registry_path,
+                runtime_root_override=runtime_root_override,
+                runtime_root=runtime_root,
+                now=now,
+                max_age_hours=max_age_hours,
+                include_goal_lifecycle=include_goal_lifecycle,
+                include_goal_attention=include_goal_attention,
+                shared_status=shared_status,
+                source_versions_before=before.get(goal_id),
+            )
+        if include_goal_instance_id:
+            instance_id = _goal_instance_id(inventory[goal_id])
+            if instance_id is not None:
+                row["goal_instance_id"] = instance_id
+        row["activation_state"] = activation[goal_id]
+        if include_goal_lifecycle and "goal_lifecycle" not in row:
+            # Omitted, duplicate-identity and stopped rows are excluded before
+            # any source read, so they carry no Goal evidence at all. Their
+            # lifecycle answer says exactly that rather than leaving the field
+            # absent for the consumer to mistake for a derivation failure.
+            row["goal_lifecycle"] = lifecycle_readback_unavailable(
+                goal_id, "goal_not_read"
+            )
+        rows.append(row)
+    return rows
+
+
 def registry_semantic_revision(registry_path: Path, raw: bytes) -> str | None:
     """Hash registry content excluding benign global-sync heartbeat timestamps."""
     try:
@@ -415,80 +564,54 @@ def build_goal_portfolio(
     runtime_root = resolve_runtime_root(
         registry, runtime_root_override, registry_path=registry_path
     )
-    # One authoritative collection for a fully authorized global inventory.
-    # Restricted/limited reads stay scoped before collection, never read-all/filter-later.
-    shared_status = None
-    before = {}
-    if (
-        read_status
-        and goal_ids is None
-        and 1 < len(inspected) <= limit
-        and all(counts[g] == 1 for g in inspected)
-    ):
-        before = {g: _source_versions(inventory[g], runtime_root) for g in inspected}
-        try:
-            shared_status = collect_status(
-                registry_path=registry_path,
-                runtime_root_override=runtime_root_override,
-                limit=max(8, len(inspected)),
-                **({"activation_state_filter": "active"} if not include_stopped else {}),
-            )
-        except (OSError, ValueError, KeyError, TypeError, RuntimeError):
-            shared_status = {"ok": False}
-    rows = []
-    for goal_id in selected:
-        if goal_id in stopped:
-            rows.append({"goal_id": goal_id, "quality": "omitted", "progress": "unknown",
-                         "warnings": ["stopped_goal_excluded"]})
-        elif counts[goal_id] > 1:
-            rows.append(
-                {
-                    "goal_id": goal_id,
-                    "quality": "conflicting",
-                    "progress": "unknown",
-                    "warnings": ["duplicate_registry_identity"],
-                }
-            )
-        elif not read_status:
-            rows.append({"goal_id": goal_id, "quality": SourceQuality.OMITTED.value,
-                         "progress": "unknown", "warnings": ["goal_not_read"]})
-        elif positions[goal_id] >= limit:
-            rows.append(
-                {
-                    "goal_id": goal_id,
-                    "quality": "omitted",
-                    "progress": "unknown",
-                    "warnings": ["collection_limit"],
-                }
-            )
-        else:
-            rows.append(
-                _read_goal(
-                    inventory[goal_id],
-                    registry_path=registry_path,
-                    runtime_root_override=runtime_root_override,
-                    runtime_root=runtime_root,
-                    now=now,
-                    max_age_hours=max_age_hours,
-                    include_goal_lifecycle=include_goal_lifecycle,
-                    include_goal_attention=include_goal_attention,
-                    shared_status=shared_status,
-                    source_versions_before=before.get(goal_id),
-                )
-            )
-        if include_goal_instance_id:
-            instance_id = _goal_instance_id(inventory[goal_id])
-            if instance_id is not None:
-                rows[-1]["goal_instance_id"] = instance_id
-        rows[-1]["activation_state"] = activation[goal_id]
-        if include_goal_lifecycle and "goal_lifecycle" not in rows[-1]:
-            # Omitted, duplicate-identity and stopped rows are excluded before
-            # any source read, so they carry no Goal evidence at all. Their
-            # lifecycle answer says exactly that rather than leaving the field
-            # absent for the consumer to mistake for a derivation failure.
-            rows[-1]["goal_lifecycle"] = lifecycle_readback_unavailable(
-                goal_id, "goal_not_read"
-            )
+    with portfolio_read_cache_scope():
+        # One authoritative collection for a fully authorized global inventory.
+        # Restricted/limited reads stay scoped before collection, never read-all/filter-later.
+        shared_status = None
+        before = {}
+        if (
+            read_status
+            and goal_ids is None
+            and 1 < len(inspected) <= limit
+            and all(counts[g] == 1 for g in inspected)
+        ):
+            before = {g: _source_versions(inventory[g], runtime_root) for g in inspected}
+            try:
+                if not include_stopped:
+                    shared_status = collect_status(
+                        registry_path=registry_path,
+                        runtime_root_override=runtime_root_override,
+                        limit=max(8, len(inspected)),
+                        activation_state_filter="active",
+                    )
+                else:
+                    shared_status = collect_status(
+                        registry_path=registry_path,
+                        runtime_root_override=runtime_root_override,
+                        limit=max(8, len(inspected)),
+                    )
+            except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+                shared_status = {"ok": False}
+        rows = _collect_goal_rows(
+            selected=selected,
+            stopped=stopped,
+            counts=counts,
+            positions=positions,
+            inventory=inventory,
+            activation=activation,
+            registry_path=registry_path,
+            runtime_root_override=runtime_root_override,
+            runtime_root=runtime_root,
+            now=now,
+            limit=limit,
+            max_age_hours=max_age_hours,
+            include_goal_lifecycle=include_goal_lifecycle,
+            include_goal_attention=include_goal_attention,
+            include_goal_instance_id=include_goal_instance_id,
+            read_status=read_status,
+            shared_status=shared_status,
+            before=before,
+        )
     semantic_revision = (
         registry_semantic_revision(registry_path, registry_bytes)
         if ignore_sync_timestamp_churn
