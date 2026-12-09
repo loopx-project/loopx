@@ -583,3 +583,38 @@ def test_quota_and_replan_invalidate_stale_ack_when_17th_high_item_dependency_ch
     )
     assert mutated_pkt["backlog_hygiene_triage"]["triage_recommended"] is True
     assert mutated_pkt["backlog_hygiene_triage"]["summary_digest"] == hygiene_mutated["summary_digest"]
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_quota_cli_preserves_canonical_deferred_status(tmp_path, monkeypatch, provider):
+    from canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime, read_fixture_todos
+    from test_quota_settlement_cli import _run_cli, _write_fixture, AGENT_ID, GOAL_ID, TODO_ID
+    from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
+
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    project, runtime, registry = _write_fixture(tmp_path)
+    state = project / f".codex/goals/{GOAL_ID}/ACTIVE_GOAL_STATE.md"
+    todos = read_fixture_todos(state)
+    todos.append({
+        **todos[0], "index": 1, "todo_id": "todo_review_wait",
+        "text": "Wait for the prerequisite", "status": "deferred", "done": True,
+        "resume_when": "todo_done:todo_review_missing",
+    })
+    initialize_canonical_authority(
+        runtime, GOAL_ID, build_todo_runtime_shadow_projection(goal_id=GOAL_ID, todos=todos, handoff_mode="soft_claim"),
+        state_path=state, provider=provider,
+    )
+    before = state.read_bytes()
+
+    rc, guard = _run_cli(registry, runtime, "quota", "should-run", "--goal-id", GOAL_ID, "--agent-id", AGENT_ID, cwd=project)
+    assert rc == 0, guard
+    assert guard["effective_action"] == "normal_run" and guard["selected_todo"]["todo_id"] == TODO_ID
+    report = guard["todo_backlog_hygiene"]
+    assert report["totals"]["deferred_count"] == 1
+    assert report["findings"][0]["finding_code"] == "dangling_dependency_deferred"
+    assert guard["goal_frontier_projection"]["backlog_hygiene_triage"]["triage_recommended"] is True
+
+    rc, detail = _run_cli(registry, runtime, "todo", "list", "--goal-id", GOAL_ID, "--todo-id", "todo_review_wait", cwd=project)
+    assert rc == 0, detail
+    assert detail["todo"]["status"] == "deferred" and detail["todo"]["claimed_by"] == AGENT_ID
+    assert state.read_bytes() == before

@@ -264,10 +264,11 @@ function normalizeTodoRow(raw: unknown, fallbackIndex: number): NormalizedTodoRo
   const todoId =
     optionalTrimmedString(raw.todo_id)?.toLowerCase() ??
     `todo_unknown_${String(fallbackIndex)}`;
-  const status =
-    raw.done === true
-      ? "done"
-      : (optionalTrimmedString(raw.status) ?? "open").toLowerCase();
+  // The canonical read projection sets done=true for both deferred and done.
+  // Use that legacy checkbox only when there is no recognized status.
+  const declaredStatus = optionalTrimmedString(raw.status)?.toLowerCase() ?? "";
+  const status = ["open", "blocked", "deferred", "done"].includes(declaredStatus)
+    ? declaredStatus : raw.done === true ? "done" : "open";
   const claimedBy = optionalTrimmedString(raw.claimed_by);
   const priority = optionalTrimmedString(raw.priority);
   const reason = optionalTrimmedString(raw.reason) ?? "";
