@@ -243,9 +243,8 @@ def test_step_vocabulary_is_closed():
 
 
 def test_dashboard_reader_mirrors_the_step_vocabulary():
-    from tests.legacy_dashboard_paths import legacy_dashboard_dir
-
-    source = (legacy_dashboard_dir(Path(__file__).resolve().parents[1]) / "src/data/turn-step-contract.ts").read_text()
+    repo_root = Path(__file__).resolve().parents[1]
+    source = (repo_root / "loopx/control_plane/presentation/turn_step_contract.ts").read_text(encoding="utf-8")
 
     def mirrored(name: str) -> tuple[str, ...]:
         match = re.search(rf"export const {name} = \[([^\]]*)\] as const;", source)
@@ -255,6 +254,14 @@ def test_dashboard_reader_mirrors_the_step_vocabulary():
     assert mirrored("TURN_STEP_KINDS") == STEP_KINDS
     assert mirrored("TURN_STEP_STATES") == STEP_STATES
     assert mirrored("TURN_COMMAND_VERBS") == COMMAND_VERBS
+
+    workbench_src = repo_root / "apps/workbench/packages/web/src"
+    leaked = [
+        str(path.relative_to(repo_root))
+        for path in workbench_src.rglob("*")
+        if path.is_file() and "presentation/dashboard" in path.read_text(encoding="utf-8", errors="ignore")
+    ]
+    assert leaked == [], f"Workbench web must not import from legacy apps/presentation/dashboard: {leaked}"
 
 
 @pytest.mark.parametrize("value", [

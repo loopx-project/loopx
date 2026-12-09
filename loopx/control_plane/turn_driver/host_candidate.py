@@ -35,8 +35,6 @@ from ..quota.turn_envelope import (
     projected_host_model_input, turn_host_source_check_wire, turn_plan_host_source,
     assert_turn_host_request_version as assert_turn_host_request_version,
 )
-from ..work_items.delivery_batch_scale import DELIVERY_BATCH_SCALE_CHOICES
-from ..work_items.delivery_outcome import DELIVERY_OUTCOME_CHOICES
 from .driver import selected_turn_todo
 from ..capability_hooks import host_context_projection, project_turn_context
 from ..runtime.tcp_pool import encode_rpc_json
