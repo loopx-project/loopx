@@ -17,7 +17,7 @@ import {jsonObject, requireInteger, requireJsonObject, requireNonEmptyString, re
 import {decideCollaborationLifecycle} from "./goal_instance_lifecycle.ts";
 import {inspectCollaborationInboxReceipts, projectReceiverFollowthrough} from "./inbox_receipts.ts";
 import {recordControlledRequestRead} from "./request_control.ts";
-import {planCollaborationResult, returnMessageId} from "./result_publication.ts";
+import {collaborationResultDeliveryReady, planCollaborationResult, returnMessageId} from "./result_publication.ts";
 import {confirmedTerminalReturn, terminalReturnIdentityConflict, TERMINAL_RETURN_READBACK_SUFFIX} from "./terminal_return_readback.ts";
 import {CONVERSATION_ENTRY_SCHEMA, legacyReceiverReadAt, normalizeOriginalConversationRecipient, verifyOriginalConversationReturnRoute} from "./semantic_request.ts";
 import {projectDelegationTurnContext, projectDelegationTurnItem, projectDelegationTurnItems} from "./turn_context.ts";
@@ -667,6 +667,9 @@ function replyStatuses(root: string, row: JsonObject, reconciliation = false, re
         state.goal_ref != null && !equal(state.goal_ref, row.goal_ref) || state.result_key != null && state.result_key !== key)) {
         fail("return evidence identity mismatch");
       }
+      if (reconciliation && reply.previous_result_key !== undefined) {
+        collaborationResultDeliveryReady({result: reply, previous_delivery: null});
+      }
       if (reconciliation && state.attempt != null) {
         const attempt = normalizeManagerReturnDeliveryAttempt(state.attempt);
         attemptEvidence = {provider: attempt.provider, intent_digest: attempt.intent_digest,
@@ -706,10 +709,36 @@ function replyStatuses(root: string, row: JsonObject, reconciliation = false, re
     return {...identity, status, created_at: reply.created_at ?? null,
       delivered_at: typeof state.delivered_at === "string" && [...state.delivered_at].length <= 80 ? state.delivered_at : null,
       error, ...(reconciliation ? {mode: returnReconciliationMode({...state, status}),
-        unverified_since: error === "delivery_state_unreadable" ? null : state.unverified_since ?? null, attempt_evidence: attemptEvidence} : {}),
+        unverified_since: error === "delivery_state_unreadable" ? null : state.unverified_since ?? null,
+        attempt_evidence: attemptEvidence, previous_result_key: reply.previous_result_key} : {}),
       ...(state.verification === "reconciled_after_restart" ? {verification: state.verification} : {})};
   });
 }
+
+function reconciliationMode(reply: JsonObject): ReturnType<typeof returnReconciliationMode> {
+  if (reply.status === "explicit_unverified") return "manual";
+  return reply.mode === "automatic_check" ? reply.mode : null;
+}
+
+function blockedUpdateCounts(replies: readonly JsonObject[]): Map<string, number> {
+  const counts = new Map<string, number>();
+  let previousKey: string | undefined;
+  let blockingKey: string | undefined;
+  // The publication owner orders conclusion keys and binds each update to
+  // its preceding conclusion. A gap cannot prove a later update is blocked.
+  for (const reply of replies) {
+    if (reply.phase !== "conclusion") continue;
+    const key = String(reply.result_key ?? reply.phase);
+    if (reply.status === "queued" && blockingKey !== undefined && reply.previous_result_key === previousKey) {
+      counts.set(blockingKey, (counts.get(blockingKey) ?? 0) + 1);
+    } else {
+      blockingKey = reconciliationMode(reply) && reply.error !== "delivery_state_unreadable" ? key : undefined;
+    }
+    previousKey = key;
+  }
+  return counts;
+}
+
 /** Owner-local read of the current Goal/Agent. Count all open effects before paging. */
 async function returnReconciliation(source: InboxSource, params: JsonObject): Promise<JsonObject> {
   const offset = requireInteger(params.offset, "offset"), limit = requireInteger(params.limit, "limit");
@@ -729,9 +758,13 @@ async function returnReconciliation(source: InboxSource, params: JsonObject): Pr
     try {
       const row = entry(source, name.slice(0, -5));
       if (row.source_kind === "peer" || !lifecycle(source, "history_inspect", row)) continue;
-      for (const reply of replyStatuses(source.root, row, true)) {
-        const mode = reply.status === "explicit_unverified" ? "manual" : reply.mode;
+      const replies = replyStatuses(source.root, row, true);
+      const blocked = blockedUpdateCounts(replies);
+      for (const reply of replies) {
+        const mode = reconciliationMode(reply);
         if (!mode) continue;
+        const resultKey = String(reply.result_key ?? reply.phase);
+        const blockedUpdates = blocked.get(resultKey);
         const since = typeof reply.unverified_since === "string" && reply.unverified_since.length <= 64
           ? parseTodoTimestampMicros(reply.unverified_since) : null;
         const age = since !== null && since <= now ? Number((now - since) / 1_000_000n) : null;
@@ -740,7 +773,8 @@ async function returnReconciliation(source: InboxSource, params: JsonObject): Pr
         else oldestKnown = Math.max(oldestKnown ?? 0, age);
         if (escalate) due++;
         if (open >= offset && rows.length < limit) rows.push({request_id: row.request_id,
-          result_key: reply.result_key ?? reply.phase, status: reply.status, mode, reason: reply.error,
+          result_key: resultKey, status: reply.status, mode, reason: reply.error,
+          ...(blockedUpdates !== undefined ? {blocked_update_count: blockedUpdates} : {}),
           attempt_evidence: reply.attempt_evidence ?? null,
           unverified_since: since === null ? null : reply.unverified_since, age_seconds: age, escalation_due: escalate});
         open++;
