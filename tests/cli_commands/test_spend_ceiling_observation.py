@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -39,7 +39,7 @@ def _run(run_id: str, *, ago: timedelta, agent_id: str | None = None,
     record: dict[str, object] = {
         "goal_id": GOAL_ID,
         "run_id": run_id,
-        "generated_at": (datetime.now(timezone.utc) - ago).isoformat(),
+        "generated_at": (datetime.now(UTC) - ago).isoformat(),
     }
     if agent_id is not None:
         record["agent_id"] = agent_id
@@ -170,7 +170,7 @@ def _void_receipt(*, ago: timedelta = timedelta(hours=1), slots: int = 1) -> dic
     receipt["quota_event"] = {
         "event_type": "quota_slot_voided",
         "voided_run_generated_at": (
-            datetime.now(timezone.utc) - ago - timedelta(minutes=10)
+            datetime.now(UTC) - ago - timedelta(minutes=10)
         ).isoformat(),
         "slots": slots,
     }
@@ -383,6 +383,64 @@ def test_settle_keeps_headroom_until_the_run_usage_is_visible(tmp_path: Path) ->
     assert follow_up["decision"]["decision"] == "admit", follow_up["decision"]
     _, readback = _cli(tmp_path, root, ["spend-ceiling", "--goal-id", GOAL_ID])
     assert [r["request_id"] for r in readback["outstanding_reserved"]] == ["req-next"]
+
+
+def test_admission_reads_one_index_view_for_totals_and_settlements(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rows = [_run("prior", ago=timedelta(hours=2), usage=_usage(input_tokens=20))]
+    root = _runtime(tmp_path, rows)
+    _configure(tmp_path, root, [{"amount": 100}])
+
+    rc, admitted = _cli(tmp_path, root, [
+        "spend-ceiling", "--goal-id", GOAL_ID, "--admit", "--request-id", "req-lag",
+        "--launch-bound-amount", "50", "--launch-bound-unit", "tokens",
+        "--launch-bound-source", "host", "--launch-bound-readback-id", "rb-1",
+    ])
+    assert rc == 0, admitted
+    rc, settled = _cli(tmp_path, root, [
+        "spend-ceiling", "--goal-id", GOAL_ID, "--settle", "--request-id", "req-lag",
+        "--run-id", "run-lag", "--actual-amount", "50",
+        "--terminal-evidence", "host run captured",
+    ])
+    assert rc == 0, settled
+    assert settled["reservation"]["usage_visible"] is False
+
+    import loopx.cli_commands.spend_ceiling as spend_ceiling_module
+
+    real_loader = spend_ceiling_module.load_index_snapshot
+
+    def loader_that_races(index_path: Path, **kwargs: object) -> object:
+        loaded = real_loader(index_path, **kwargs)  # type: ignore[arg-type]
+        # The run's usage row lands only after this view was taken. Using a
+        # second read for visibility would release the hold even though the
+        # total above never counted that 50.
+        with index_path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(
+                _run("run-lag", ago=timedelta(0), usage=_usage(input_tokens=50))) + "\n")
+        return loaded
+
+    monkeypatch.setattr(spend_ceiling_module, "load_index_snapshot",
+                        loader_that_races)
+    rc, raced = _cli(tmp_path, root, ["spend-ceiling", "--goal-id", GOAL_ID, "--preview"])
+    assert rc == 0, raced
+    assert raced["decision"]["headroom_before"] == 30
+    monkeypatch.setattr(spend_ceiling_module, "load_index_snapshot", real_loader)
+
+    # A stable view counts the run once: the hold releases and the same 50 is
+    # already inside the observed total, so a further 50 still exceeds 100.
+    rc, stable = _cli(tmp_path, root, ["spend-ceiling", "--goal-id", GOAL_ID, "--preview"])
+    assert rc == 0, stable
+    assert stable["decision"]["headroom_before"] == 30
+    rc, denied = _cli(tmp_path, root, [
+        "spend-ceiling", "--goal-id", GOAL_ID, "--admit", "--request-id", "req-next",
+        "--launch-bound-amount", "50", "--launch-bound-unit", "tokens",
+        "--launch-bound-source", "host", "--launch-bound-readback-id", "rb-2",
+    ])
+    assert rc == 0, denied
+    assert denied["decision"]["decision"] == "deny", denied["decision"]
+    _, readback = _cli(tmp_path, root, ["spend-ceiling", "--goal-id", GOAL_ID])
+    assert [r["request_id"] for r in readback["outstanding_reserved"]] == ["req-lag"]
 
 
 def test_settle_rejects_an_amount_the_run_usage_does_not_match(tmp_path: Path) -> None:

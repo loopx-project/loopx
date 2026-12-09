@@ -315,6 +315,47 @@ test("a settled reservation keeps headroom until its run usage is visible", () =
   assert.deepEqual(outstanding.map(r => r.request_id), ["req-next"]);
 }));
 
+test("a mixed read that releases the hold without counting it is refused", () => withRoot(async root => {
+  await manageSpendCeiling({
+    runtime_root: root, goal_id: goal, operation: "configure", execute: true,
+    unit: "tokens", mode: "hard", window: "24h", amount: 100,
+    owner_reference: "owner", expected_revision: 0,
+  });
+  await manageSpendCeiling({
+    runtime_root: root, goal_id: goal, operation: "admit", request_id: "req-race",
+    observations: {"": {unit: "tokens", observed: 20, coverage: "complete"}},
+    launch_bound: {unit: "tokens", amount: 50, source: "host", readback_id: "r1"},
+  });
+  await manageSpendCeiling({
+    runtime_root: root, goal_id: goal, operation: "settle", request_id: "req-race",
+    run_id: "run-race", actual_amount: 50, terminal_evidence: "host run captured",
+  });
+  // The window total excludes run-race, but its own row is visible: the two
+  // reads disagree, so the settled 50 must keep occupying headroom.
+  const mixed = await manageSpendCeiling({
+    runtime_root: root, goal_id: goal, operation: "admit", request_id: "req-race-next",
+    observations: {"": {unit: "tokens", observed: 20, coverage: "complete"}},
+    visible_run_usage: {"run-race": {tokens: 50}},
+    launch_bound: {unit: "tokens", amount: 50, source: "host", readback_id: "r2"},
+  });
+  assert.equal((mixed.decision as Record<string, unknown>).decision, "deny");
+  assert.equal((mixed.decision as Record<string, unknown>).reason_code, "spend_ceiling_exceeded");
+  const read = await manageSpendCeiling({runtime_root: root, goal_id: goal, operation: "read"});
+  assert.deepEqual((read.outstanding_reserved as Record<string, unknown>[]).map(r => r.request_id),
+    ["req-race"]);
+  assert.equal((read.outstanding_reserved as Record<string, unknown>[])[0].usage_visible, false);
+  // One consistent view counts the run once: the hold releases, and the
+  // aggregate that graded the decision already contains the same 50.
+  const consistent = await manageSpendCeiling({
+    runtime_root: root, goal_id: goal, operation: "admit", request_id: "req-race-next",
+    observations: {"": {unit: "tokens", observed: 70, coverage: "complete"}},
+    visible_run_usage: {"run-race": {tokens: 50}},
+    launch_bound: {unit: "tokens", amount: 20, source: "host", readback_id: "r2"},
+  });
+  assert.equal((consistent.decision as Record<string, unknown>).decision, "admit");
+  assert.equal((consistent.decision as Record<string, unknown>).headroom_before, 30);
+}));
+
 test("settlement rejects an actual amount the run's usage does not back", () => withRoot(async root => {
   await manageSpendCeiling({
     runtime_root: root, goal_id: goal, operation: "configure", execute: true,

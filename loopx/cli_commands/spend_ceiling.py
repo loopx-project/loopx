@@ -7,16 +7,15 @@ from pathlib import Path
 from typing import Any
 
 from ..control_plane.effect_runtime import effect_runtime_result
-from ..control_plane.quota.usage_collector import UsageRowError, collect_usage_for_run
 from ..control_plane.quota.ledger_readback import (
     QUOTA_SLOT_SPENT_CLASSIFICATION,
     QUOTA_SLOT_VOIDED_CLASSIFICATION,
 )
+from ..control_plane.quota.usage_collector import UsageRowError, collect_usage_for_run
 from ..control_plane.quota.usage_summary import build_usage_summary
 from ..control_plane.runtime.time import now_utc, parse_timestamp
 from ..history import load_index_snapshot, load_registry
 from ..paths import resolve_runtime_root
-
 
 _LEDGER_RECEIPT_CLASSIFICATIONS = frozenset(
     {QUOTA_SLOT_SPENT_CLASSIFICATION, QUOTA_SLOT_VOIDED_CLASSIFICATION}
@@ -55,11 +54,37 @@ def _usage_coverage(records: list[dict[str, Any]], window: str, unit: str) -> bo
     return True
 
 
-def _observed_spend(
-    runtime_root: Path, goal_id: str, unit: str, window: str,
+_UNREADABLE_SNAPSHOT = object()
+
+
+def _spend_snapshot(runtime_root: Path, goal_id: str) -> Any:
+    """Load the run index once so every derived measurement agrees.
+
+    The window total and each pending settlement's per-run coverage must come
+    from the same index view. Reading it twice lets a usage row land between
+    the two reads: the aggregate would still exclude it while the run looks
+    visible, and a hard ceiling would grade the next launch against a total
+    that omits spend the run already booked.
+    """
+    index_path = runtime_root / "goals" / goal_id / "runs" / "index.jsonl"
+    if not index_path.is_file():
+        return None
+    try:
+        return load_index_snapshot(
+            index_path,
+            tolerate_undecodable=True,
+            runs_dir=index_path.parent,
+            goal_id=goal_id,
+        )
+    except (OSError, ValueError):
+        return _UNREADABLE_SNAPSHOT
+
+
+def _observe_scope(
+    snapshot: Any, runtime_root: Path, goal_id: str, unit: str, window: str,
     agent_id: str | None = None,
 ) -> dict[str, Any] | None:
-    """Read one rule's own measured spend from the existing usage read model.
+    """Read one rule's own measured spend from an already loaded snapshot.
 
     A rule is compared against the history it actually constrains: the Goal
     rule over the Goal's runs, an agent rule over that agent's runs, and in the
@@ -71,18 +96,10 @@ def _observed_spend(
     index row, an illegal usage row, an unreadable quota event, a window with
     runs but no usage row, or a metric that was never observed.
     """
-    index_path = runtime_root / "goals" / goal_id / "runs" / "index.jsonl"
-    if not index_path.is_file():
-        return None
-    try:
-        snapshot = load_index_snapshot(
-            index_path,
-            tolerate_undecodable=True,
-            runs_dir=index_path.parent,
-            goal_id=goal_id,
-        )
-    except (OSError, ValueError):
+    if snapshot is _UNREADABLE_SNAPSHOT:
         return {"unit": unit, "observed": 0, "coverage": "unreadable"}
+    if snapshot is None:
+        return None
     records = [
         # The index is already scoped by its directory; pin the Goal id so a
         # row that omits it cannot fall into the aggregate "unknown-goal" bucket.
@@ -130,18 +147,36 @@ def _observed_spend(
     return {"unit": unit, "observed": float(cost), "coverage": coverage}
 
 
+def _observed_spend(
+    runtime_root: Path, goal_id: str, unit: str, window: str,
+    agent_id: str | None = None,
+) -> dict[str, Any] | None:
+    """Read one rule's spend from a fresh index snapshot."""
+    return _observe_scope(
+        _spend_snapshot(runtime_root, goal_id), runtime_root, goal_id, unit, window,
+        agent_id)
+
+
 def _observed_for_rules(
     runtime_root: Path, goal_id: str, rules: list[dict[str, Any]],
 ) -> dict[str, dict[str, Any] | None]:
     """One observation per applicable rule scope, keyed by ``agent_id ?? ""``."""
+    return _observe_for_rules(
+        _spend_snapshot(runtime_root, goal_id), runtime_root, goal_id, rules)
+
+
+def _observe_for_rules(
+    snapshot: Any, runtime_root: Path, goal_id: str, rules: list[dict[str, Any]],
+) -> dict[str, dict[str, Any] | None]:
+    """Derive every scope observation from one snapshot."""
     observations: dict[str, dict[str, Any] | None] = {}
     for rule in rules:
         agent_id = rule.get("agent_id")
         key = str(agent_id) if agent_id is not None else ""
         if key in observations:
             continue
-        observations[key] = _observed_spend(
-            runtime_root, goal_id, str(rule.get("unit")), str(rule.get("window")),
+        observations[key] = _observe_scope(
+            snapshot, runtime_root, goal_id, str(rule.get("unit")), str(rule.get("window")),
             agent_id=str(agent_id) if agent_id is not None else None,
         )
     return observations
@@ -150,25 +185,36 @@ def _observed_for_rules(
 def _visible_run_usage(
     runtime_root: Path, goal_id: str, tracked: dict[str, set[str]],
 ) -> dict[str, dict[str, float]]:
-    """Usage rows the authoritative index already holds for tracked runs.
+    """Usage rows a fresh index snapshot already holds for tracked runs."""
+    return _visible_from_snapshot(_spend_snapshot(runtime_root, goal_id), tracked)
+
+
+def _observe_admission(
+    runtime_root: Path, goal_id: str, rules: list[dict[str, Any]],
+    tracked: dict[str, set[str]],
+) -> tuple[dict[str, dict[str, Any] | None], dict[str, dict[str, float]]]:
+    """One index view for both the window totals and pending settlements.
+
+    Grade and release from the same snapshot; a usage row that lands later
+    simply leaves the hold in place until the next consistent read.
+    """
+    snapshot = _spend_snapshot(runtime_root, goal_id)
+    return (
+        _observe_for_rules(snapshot, runtime_root, goal_id, rules),
+        _visible_from_snapshot(snapshot, tracked),
+    )
+
+
+def _visible_from_snapshot(
+    snapshot: Any, tracked: dict[str, set[str]],
+) -> dict[str, dict[str, float]]:
+    """Usage rows the loaded snapshot holds for tracked runs.
 
     A settled reservation releases headroom only once the run's own row is
     visible with the settled amount; until then the caller keeps the hold.
     Only pending settlement run ids are tracked, so the payload stays bounded.
     """
-    if not tracked:
-        return {}
-    index_path = runtime_root / "goals" / goal_id / "runs" / "index.jsonl"
-    if not index_path.is_file():
-        return {}
-    try:
-        snapshot = load_index_snapshot(
-            index_path,
-            tolerate_undecodable=True,
-            runs_dir=index_path.parent,
-            goal_id=goal_id,
-        )
-    except (OSError, ValueError):
+    if not tracked or snapshot is None or snapshot is _UNREADABLE_SNAPSHOT:
         return {}
     visible: dict[str, dict[str, float]] = {}
     for record in snapshot.records:
@@ -473,17 +519,19 @@ def handle_spend_ceiling_command(
                     retry_safe=True,
                 )
                 rules = readback.get("contributing_rules") or []
+                tracked = _pending_settlement_runs(readback)
+                visible: dict[str, dict[str, float]]
                 if rules:
                     rule_unit = str(rules[0].get("unit"))
-                    payload["observations"] = _observed_for_rules(
-                        root, args.goal_id, rules
+                    observations, visible = _observe_admission(
+                        root, args.goal_id, rules, tracked
                     )
+                    payload["observations"] = observations
                     payload["rule_bindings"] = _rule_bindings(rules)
-                tracked = _pending_settlement_runs(readback)
-                if tracked:
-                    payload["visible_run_usage"] = _visible_run_usage(
-                        root, args.goal_id, tracked
-                    )
+                else:
+                    visible = _visible_run_usage(root, args.goal_id, tracked)
+                if visible:
+                    payload["visible_run_usage"] = visible
             if args.launch_bound_amount is not None:
                 payload["launch_bound"] = {
                     "unit": args.launch_bound_unit or args.observed_unit or rule_unit,
@@ -513,7 +561,16 @@ def handle_spend_ceiling_command(
                 unit = _reservation_unit(readback, args.request_id)
                 if unit is not None:
                     tracked.setdefault(str(args.run_id), set()).add(unit)
-                visible = _visible_run_usage(root, args.goal_id, tracked)
+                rules = readback.get("contributing_rules") or []
+                if rules:
+                    # Settle releases a hold only from the same view that
+                    # grades the aggregate; otherwise it stays held.
+                    observations, visible = _observe_admission(
+                        root, args.goal_id, rules, tracked
+                    )
+                    payload["observations"] = observations
+                else:
+                    visible = _visible_run_usage(root, args.goal_id, tracked)
                 if visible:
                     payload["visible_run_usage"] = visible
         result = effect_runtime_result(
