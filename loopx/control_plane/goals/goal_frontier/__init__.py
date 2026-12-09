@@ -817,7 +817,7 @@ def build_goal_frontier_projection_context_from_status(
         acceptance_gaps=source_acceptance_gaps, selectable_advancement_count=selectable_advancement_count,
     )
     acceptance_gaps = (
-        [gap for gap in source_acceptance_gaps if gap.get("kind") in GOAL_ACCEPTANCE_HOLD_TRIGGERS]
+        [gap for gap in source_acceptance_gaps if gap.get("kind") != VISION_ACCEPTANCE_GAP_TRIGGER]
         if vision_wait_state else source_acceptance_gaps
     )
     fallback_gap = declared_fallback_gap_from_agent_vision(

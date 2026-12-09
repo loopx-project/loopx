@@ -15,6 +15,12 @@ VISION_FRONTIER_TODO_DELTA_ACTIONS = frozenset(
 VISION_TODO_DELTA_ID_LIMIT = 120
 VISION_ACCEPTANCE_GAP_TRIGGER = "vision_acceptance_gap"
 VISION_SUCCESSOR_GAP_TRIGGER = "vision_successor_required"
+GOAL_ACCEPTANCE_HOLD_TRIGGERS = frozenset({"goal_acceptance_stale", "goal_acceptance_unbound"})
+GOAL_OUTCOME_UNCOVERED_TRIGGER = "goal_outcome_uncovered"
+COEXISTING_GOAL_ACCEPTANCE_TRIGGERS = frozenset({
+    *GOAL_ACCEPTANCE_HOLD_TRIGGERS,
+    GOAL_OUTCOME_UNCOVERED_TRIGGER,
+})
 
 
 def _compact_projection_text(value: Any, *, limit: int = 360) -> str | None:

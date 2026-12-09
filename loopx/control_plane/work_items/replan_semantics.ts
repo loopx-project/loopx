@@ -35,11 +35,12 @@ const VISION_TRIGGERS = new Set([
 // A scoped review may quiet an unchanged, unbound open vision for one
 // scheduler backoff window. Exact dependency waits are handled separately.
 const VISION_GAP_RECHECK_MICROS = 60n * 60n * 1_000_000n;
-const ACCEPTANCE_HOLD_TRIGGERS = new Set(["goal_acceptance_stale", "goal_acceptance_unbound"]);
+export const ACCEPTANCE_HOLD_TRIGGERS = new Set(["goal_acceptance_stale", "goal_acceptance_unbound"]);
+export const GOAL_OUTCOME_UNCOVERED_TRIGGER = "goal_outcome_uncovered";
 // These review kinds carry no evidence window, capability or lifecycle duty.
 // A vision gap dominates the ordinary outcome gap's discharge policy, so the
 // same scalar receipt can retain a mixed review after its work links change.
-const SCALAR_REVIEW_KINDS = new Set(["goal_outcome_uncovered", "vision_acceptance_gap", "monitor_no_change_streak"]);
+const SCALAR_REVIEW_KINDS = new Set([GOAL_OUTCOME_UNCOVERED_TRIGGER, "vision_acceptance_gap", "monitor_no_change_streak"]);
 const RECONSTRUCTIBLE_REVIEW_KINDS = new Set([...SCALAR_REVIEW_KINDS, "periodic_review_due"]);
 const INCOMING_DELEGATION_REVIEW_KIND = "unlinked_incoming_delegation";
 
