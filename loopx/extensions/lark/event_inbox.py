@@ -960,9 +960,10 @@ def equivalent_create_time(
     *,
     saved_tz: object = None,
     event_tz: object = None,
+    allow_local_clock_fallback: bool = True,
 ) -> bool:
     """Compare timestamps at their shared precision using authoritative clock provenance."""
-    if saved_value == event_value and saved_tz == event_tz:
+    if allow_local_clock_fallback and saved_value == event_value and saved_tz == event_tz:
         return True
     parsed_saved = _parse_create_time_instants(saved_value, saved_tz)
     parsed_event = _parse_create_time_instants(event_value, event_tz)
@@ -970,6 +971,8 @@ def equivalent_create_time(
         return False
     saved_dts, prec_saved, saved_proven = parsed_saved
     event_dts, prec_event, event_proven = parsed_event
+    if not allow_local_clock_fallback and not (saved_proven and event_proven):
+        return False
     shared_precision = min(prec_saved, prec_event, key=_TIME_PRECISION_RANK.__getitem__)
     if saved_proven and event_proven:
         saved_trunc = {_truncate_create_time(dt, shared_precision) for dt in saved_dts}
@@ -979,10 +982,8 @@ def equivalent_create_time(
         return _truncate_create_time(saved_dts[0], shared_precision) == _truncate_create_time(
             event_dts[0], shared_precision
         )
-    # One side is an authoritative UTC instant while the other is an unannotated
-    # local reading; project the instant into the current host's local clock so
-    # both occurrences of a repeated DST minute on this host match, without
-    # guessing foreign timezones when source clock provenance is absent.
+    # Within a known single-host capture context, project an explicit instant
+    # into the active local clock so repeated DST minutes on this host match.
     utc_dts, naive_dt = (
         (saved_dts, _truncate_create_time(event_dts[0], shared_precision))
         if saved_proven
@@ -1000,10 +1001,15 @@ def is_unverified_legacy_create_time(
     *,
     saved_tz: object = None,
     event_tz: object = None,
+    allow_local_clock_fallback: bool = False,
 ) -> bool:
     """Return True when a retained offset-free timestamp lacks source-clock provenance."""
     if equivalent_create_time(
-        saved_value, event_value, saved_tz=saved_tz, event_tz=event_tz
+        saved_value,
+        event_value,
+        saved_tz=saved_tz,
+        event_tz=event_tz,
+        allow_local_clock_fallback=allow_local_clock_fallback,
     ):
         return False
     parsed_saved = _parse_create_time_instants(saved_value, saved_tz)
@@ -1049,12 +1055,25 @@ def _recover_history_parent(
     event: Mapping[str, Any],
     *,
     allow_content_drift: bool = False,
+    prior_verified_time: str | None = None,
 ) -> bool:
     """Fill a missing parent only on a matching route-bound historical capture."""
     if not path.is_file():
         return False
     saved = json.loads(path.read_bytes())
     exact_keys = ("message_id", "route_key") if allow_content_drift else ("message_id", "route_key", "content")
+    saved_time = saved.get("create_time") if isinstance(saved, dict) else None
+    saved_tz = saved.get("create_time_tz") if isinstance(saved, dict) else None
+    if (
+        saved_time
+        and saved_tz is None
+        and prior_verified_time
+        and (_parse_create_time_instants(prior_verified_time) or ((), "minute", False))[2]
+        and is_unverified_legacy_create_time(
+            saved_time, prior_verified_time, allow_local_clock_fallback=False
+        )
+    ):
+        saved_time = prior_verified_time
     # The direct parent belongs to this message. A sender's Open ID is
     # app-scoped and the first capture's attribution stays exactly as stored.
     if (not isinstance(saved, dict) or "parent_id" in saved or saved.get("reply_to_bot")
@@ -1063,12 +1082,13 @@ def _recover_history_parent(
             or any(saved.get(key) != event.get(key) for key in exact_keys)
             or any(saved.get(key) and event.get(key) and saved[key] != event[key]
                    for key in ("root_id", "thread_id", "sender_type"))
-            or (saved.get("create_time") and event.get("create_time")
+            or (saved_time and event.get("create_time")
                 and not _equivalent_create_time(
-                    saved["create_time"],
+                    saved_time,
                     event["create_time"],
-                    saved_tz=saved.get("create_time_tz"),
+                    saved_tz=saved_tz,
                     event_tz=event.get("create_time_tz"),
+                    allow_local_clock_fallback=False,
                 ))):
         return False
     write_private_json_atomic(path, {**saved, "parent_id": event["parent_id"]})
@@ -1132,6 +1152,7 @@ def _is_only_unverified_legacy_timestamp(
             candidate["create_time"],
             saved_tz=existing.get("create_time_tz"),
             event_tz=candidate.get("create_time_tz"),
+            allow_local_clock_fallback=False,
         )
     )
 
@@ -1141,6 +1162,7 @@ def _reconcile_same_batch_event(
     candidate: Mapping[str, Any],
     *,
     allow_content_drift: bool = False,
+    allow_local_clock_fallback: bool = True,
 ) -> dict[str, Any] | None:
     """Merge compatible duplicate observations from one page; return None on conflict."""
     exact_keys = ("message_id", "route_key") if allow_content_drift else ("message_id", "route_key", "content")
@@ -1159,6 +1181,7 @@ def _reconcile_same_batch_event(
             candidate["create_time"],
             saved_tz=existing.get("create_time_tz"),
             event_tz=candidate.get("create_time_tz"),
+            allow_local_clock_fallback=allow_local_clock_fallback,
         )
     ):
         return None
@@ -1195,10 +1218,24 @@ def _reconcile_disk_view_with_prior(
     mid = disk_view["message_id"]
     prior_time = prior_verified.get(mid)
     prior_id_fields = prior_identities.get(mid) or {}
+    effective_disk = dict(disk_view)
+    if (
+        prior_time
+        and effective_disk.get("create_time")
+        and not effective_disk.get("create_time_tz")
+        and not (_parse_create_time_instants(effective_disk["create_time"]) or ((), "minute", False))[2]
+        and (_parse_create_time_instants(prior_time) or ((), "minute", False))[2]
+        and is_unverified_legacy_create_time(
+            effective_disk["create_time"],
+            prior_time,
+            allow_local_clock_fallback=False,
+        )
+    ):
+        effective_disk["create_time"] = prior_time
     seeded_candidate: dict[str, Any] = {
-        "message_id": disk_view["message_id"],
-        "content": disk_view["content"],
-        **({"route_key": disk_view["route_key"]} if "route_key" in disk_view else {}),
+        "message_id": effective_disk["message_id"],
+        "content": effective_disk["content"],
+        **({"route_key": effective_disk["route_key"]} if "route_key" in effective_disk else {}),
         **({"create_time": prior_time} if prior_time else {}),
         **{
             key: str(prior_id_fields[key])
@@ -1206,9 +1243,11 @@ def _reconcile_disk_view_with_prior(
             if prior_id_fields.get(key)
         },
     }
-    if len(seeded_candidate) <= (3 if "route_key" in disk_view else 2):
-        return disk_view
-    return _reconcile_same_batch_event(disk_view, seeded_candidate)
+    if len(seeded_candidate) <= (3 if "route_key" in effective_disk else 2):
+        return effective_disk
+    return _reconcile_same_batch_event(
+        effective_disk, seeded_candidate, allow_local_clock_fallback=False
+    )
 
 
 def ingest_lark_event_inbox(
@@ -1270,6 +1309,10 @@ def ingest_lark_event_inbox(
             if event is None:
                 invalid_count += 1
                 continue
+            if "create_time_tz" not in event and (
+                captured_tz := local_capture_create_time_tz(event.get("create_time"))
+            ) is not None:
+                event["create_time_tz"] = captured_tz
             # Only the live receiver stamps an exact provider Bot mention or
             # verified reply-to-bot. Public ingest and history import cannot
             # supply freshness through event JSON.
@@ -1334,6 +1377,10 @@ def ingest_lark_event_inbox(
             if event is None:
                 invalid_count += 1
                 continue
+            if "create_time_tz" not in event and (
+                captured_tz := local_capture_create_time_tz(event.get("create_time"))
+            ) is not None:
+                event["create_time_tz"] = captured_tz
             # Only the live receiver stamps an exact provider Bot mention or
             # verified reply-to-bot. Public ingest and history import cannot
             # supply freshness through event JSON.
@@ -1377,6 +1424,7 @@ def ingest_lark_event_inbox(
                         existing_on_disk,
                         batch_merged,
                         allow_content_drift=allow_drift,
+                        allow_local_clock_fallback=False,
                     )
                     if merged is None:
                         if _is_only_unverified_legacy_timestamp(
@@ -1410,6 +1458,7 @@ def ingest_lark_event_inbox(
                     existing_on_disk,
                     event,
                     allow_content_drift=allow_drift,
+                    allow_local_clock_fallback=False,
                 )
                 if merged is None:
                     if _is_only_unverified_legacy_timestamp(
@@ -1474,6 +1523,7 @@ def ingest_lark_event_inbox(
                         seeded,
                         batch_observations[message_id],
                         allow_content_drift=allow_drift,
+                        allow_local_clock_fallback=False,
                     )
                     if merged is None:
                         if seeded is not None and _is_only_unverified_legacy_timestamp(
@@ -1493,6 +1543,7 @@ def ingest_lark_event_inbox(
                             path,
                             merged,
                             allow_content_drift=allow_drift,
+                            prior_verified_time=prior_verified.get(message_id),
                         )
 
     if recover_history_parent:

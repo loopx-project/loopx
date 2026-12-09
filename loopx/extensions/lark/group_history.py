@@ -577,17 +577,33 @@ def _verify_inbox_events(
             raise ValueError("Lark group-history inbox readback mismatch")
         saved_tz = payload.get("create_time_tz")
         event_tz = event.get("create_time_tz")
-        if payload.get("create_time") and event.get("create_time") and not equivalent_create_time(
-            payload["create_time"],
+        effective_saved_time = payload.get("create_time")
+        if (
+            is_retained
+            and effective_saved_time
+            and saved_tz is None
+            and prior_time
+            and equivalent_create_time(prior_time, prior_time, allow_local_clock_fallback=False)
+            and is_unverified_legacy_create_time(
+                effective_saved_time,
+                prior_time,
+                allow_local_clock_fallback=False,
+            )
+        ):
+            effective_saved_time = prior_time
+        if effective_saved_time and event.get("create_time") and not equivalent_create_time(
+            effective_saved_time,
             event["create_time"],
             saved_tz=saved_tz,
             event_tz=event_tz,
+            allow_local_clock_fallback=not is_retained,
         ):
             if is_retained and is_unverified_legacy_create_time(
-                payload["create_time"],
+                effective_saved_time,
                 event["create_time"],
                 saved_tz=saved_tz,
                 event_tz=event_tz,
+                allow_local_clock_fallback=False,
             ):
                 raise _InboxTimestampUnverified(external_event_ref(mid))
             raise ValueError("Lark group-history inbox readback mismatch")
@@ -595,11 +611,13 @@ def _verify_inbox_events(
             prior_time,
             event["create_time"],
             event_tz=event_tz,
+            allow_local_clock_fallback=not is_retained,
         ):
             if is_retained and is_unverified_legacy_create_time(
                 prior_time,
                 event["create_time"],
                 event_tz=event_tz,
+                allow_local_clock_fallback=False,
             ):
                 raise _InboxTimestampUnverified(external_event_ref(mid))
             raise ValueError("Lark group-history inbox readback mismatch")

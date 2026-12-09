@@ -2706,42 +2706,49 @@ def test_history_catch_up_legacy_unknown_source_timezone_preserves_record_and_re
             execute=True,
         )
         legacy_path = project / ".loopx/inbox/requirements-a/om_legacy_naive.json"
+        legacy_payload = json.loads(legacy_path.read_text(encoding="utf-8"))
+        legacy_payload.pop("create_time_tz", None)
+        legacy_path.write_text(json.dumps(legacy_payload), encoding="utf-8")
         original_bytes = legacy_path.read_bytes()
         assert "create_time_tz" not in json.loads(original_bytes)
         expected_ref = "sha256:" + hashlib.sha256(b"om_legacy_naive").hexdigest()[:24]
 
-        # Unknown source timezone (+08:00 vs UTC candidate shift, but no create_time_tz on disk):
-        unknown_tz_page = {
-            "messages": [
-                {
-                    **_message(
-                        "om_legacy_naive",
-                        "Legacy naive timestamp without recorded timezone.",
-                        create_time="2026-12-07 15:25",
-                    ),
-                    "chat_id": "oc_fixture_a",
-                    "reply_to": "om_parent_held",
-                }
-            ],
-            "has_more": False,
-        }
-        for execute in (False, True):
-            receipt = _catch_up(project, config, PageRunner([unknown_tz_page]), execute=execute)
-            assert receipt["ok"] is False
-            assert receipt["status"] == "group_history_inbox_readback_failed"
-            assert receipt["cursor_state_mutated"] is False
-            assert receipt["readback"]["verified"] is False
-            assert (
-                receipt["readback"]["timestamp_verification"]
-                == "unverified_missing_source_timezone"
-            )
-            assert receipt["readback"]["unverified_timestamp_message_ref"] == expected_ref
-            assert "/open-apis/im/v1/messages/" in receipt["recommended_action"]
-            assert "create_time_tz" in receipt["recommended_action"]
-            serialized = json.dumps(receipt)
-            assert "om_legacy_naive" not in serialized
-            assert "oc_fixture_a" not in serialized
-            assert legacy_path.read_bytes() == original_bytes
+        # Unknown source timezone must hold and report unverified_missing_source_timezone BOTH when
+        # wall-clock digits differ ("15:25") AND when wall-clock digits coincide on the new UTC host
+        # ("2026-12-07 23:25" formatted or epoch ms "1796685900000" = 2026-12-07T23:25:00Z, whereas
+        # an unannotated Shanghai 23:25 capture corresponded to 15:25Z):
+        for candidate_time in ("2026-12-07 15:25", "2026-12-07 23:25", "1796685900000"):
+            unknown_tz_page = {
+                "messages": [
+                    {
+                        **_message(
+                            "om_legacy_naive",
+                            "Legacy naive timestamp without recorded timezone.",
+                            create_time=candidate_time,
+                        ),
+                        "chat_id": "oc_fixture_a",
+                        "reply_to": "om_parent_held",
+                    }
+                ],
+                "has_more": False,
+            }
+            for execute in (False, True):
+                receipt = _catch_up(project, config, PageRunner([unknown_tz_page]), execute=execute)
+                assert receipt["ok"] is False
+                assert receipt["status"] == "group_history_inbox_readback_failed"
+                assert receipt["cursor_state_mutated"] is False
+                assert receipt["readback"]["verified"] is False
+                assert (
+                    receipt["readback"]["timestamp_verification"]
+                    == "unverified_missing_source_timezone"
+                )
+                assert receipt["readback"]["unverified_timestamp_message_ref"] == expected_ref
+                assert "/open-apis/im/v1/messages/" in receipt["recommended_action"]
+                assert "create_time_tz" in receipt["recommended_action"]
+                serialized = json.dumps(receipt)
+                assert "om_legacy_naive" not in serialized
+                assert "oc_fixture_a" not in serialized
+                assert legacy_path.read_bytes() == original_bytes
 
         # Non-timezone drift (1-minute or 48-hour mismatch) remains a direct conflict, not unverified timezone.
         for bad_time in ("2026-12-07 23:26", "2026-12-09 23:25"):
