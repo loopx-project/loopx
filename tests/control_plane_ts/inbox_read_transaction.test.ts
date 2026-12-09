@@ -51,6 +51,30 @@ function deliveredMessage(requestId: string, key: string): JsonObject {
     message_id: "handoff." + createHash("sha256").update(`["${requestId}", "${key}"]`).digest("hex")};
 }
 
+test("bound Turn-start observes a small scoped Inbox and defers before hydrating a larger one", async t => {
+  const f = fixture(t);
+  const unrelated = join(f.base, "entries", targets.legacy);
+  mkdirSync(unrelated);
+  for (let n = 1; n <= 21; n++) writeFileSync(join(unrelated, f.row(n).request_id + ".json"), "unrelated");
+  const bounded = {bounded_turn_start: true};
+  const empty = await f.call("turn_start", bounded);
+  assert.deepEqual((empty.result as JsonObject).items, []);
+
+  for (let n = 1; n <= 20; n++) f.publish(n);
+  assert.deepEqual(await f.call("turn_start", bounded), await f.call("turn_start"));
+
+  const late = f.publish(21);
+  const before = sourceBytes(f.folder);
+  assert.deepEqual(await f.call("turn_start", bounded), {observation_deferred: true});
+  assert.deepEqual(sourceBytes(f.folder), before);
+  assert.deepEqual(readdirSync(f.base), ["entries"]);
+  const opening = (await f.call("receiver_read", {attention_only: true, turn_instance_id: "recovery-turn"})).result as JsonObject;
+  assert.equal(opening.has_more, true);
+  const second = (await f.call("receiver_read", {attention_only: true, turn_instance_id: "recovery-turn",
+    cursor: opening.next_cursor})).result as JsonObject;
+  assert.deepEqual((second.items as JsonObject[]).map(item => item.request_id), [late.request_id]);
+});
+
 test("the native Inbox claims the guard for its effect without retiring the Python scope", async t => {
   const f = fixture(t);
   f.publish(1);

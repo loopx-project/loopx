@@ -832,7 +832,7 @@ def test_merge_readiness_cli_reads_live_pr_and_threads(
     monkeypatch.setattr(
         pr_review_cli_module,
         "fetch_github_pull_request",
-        lambda *, repo, number: _merge_ready_pr(),
+        lambda *, repo, number, **_kwargs: _merge_ready_pr(),
     )
     monkeypatch.setattr(
         pr_review_cli_module,
@@ -942,6 +942,8 @@ def test_live_queue_reuses_readiness_with_versioned_detail_query(
     def github(args: list[str], *, cwd: Path | None = None):
         del cwd
         calls.append(args)
+        if args[:1] == ["api"] and len(args) > 1 and "contents/.loopx/pr-review-profile.json" in args[1]:
+            raise RuntimeError("HTTP 404: Not Found")
         fields = args[args.index("--json") + 1].split(",")
         result = {key: pr.get(key) for key in fields}
         if args[:2] == ["pr", "list"]:
@@ -1567,6 +1569,8 @@ def test_merge_readiness_cli_retains_matrix_checks_without_job_identity(
     def github(args, *, cwd=None):
         if args[:2] == ["pr", "view"]:
             return dict(pr)
+        if args[:1] == ["api"] and len(args) > 1 and "contents/.loopx/pr-review-profile.json" in args[1]:
+            raise RuntimeError("HTTP 404: Not Found")
         assert args[:2] == ["api", "graphql"], args
         return {}  # The provider did not supply complete suite provenance.
 
