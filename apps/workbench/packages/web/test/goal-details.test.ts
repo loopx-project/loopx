@@ -895,3 +895,63 @@ test('directReader syncs URL hash via onSectionChange on auto-focus and tab swit
     await act(async () => renderer?.unmount());
   }
 });
+
+test('directReader keeps an empty External runs in More only when Core can start a managed turn, and it opens on the launcher', async () => {
+  const saved = globalThis.fetch;
+  let renderer: ReactTestRenderer | undefined;
+  let executorAvailable = true;
+  const capabilityReads: string[] = [];
+  globalThis.fetch = async input => {
+    const path = String(input);
+    if (path.includes('status.json')) return Response.json(tasks);
+    if (path.includes('/api/chat/sessions?')) {
+      return Response.json({ ok: true, schema_version: 'loopx_chat_session_list_v1', goal_id: 'g', managed_agent_id: 'writer', goal_instance_id: null, sessions: [] });
+    }
+    if (path.includes('/api/chat/capabilities')) {
+      capabilityReads.push(path);
+      return Response.json({ ok: true, adapters: [{ agent_id: 'agy-cli', display_name: 'AGY CLI', available: executorAvailable }] });
+    }
+    if (path.includes('/api/actions')) return Response.json({ proposals: [] });
+    return Response.json({ ok: true, items: [], total: 0, next_cursor: null });
+  };
+  const render = async (activationState: string) => {
+    await act(async () => {
+      renderer = create(React.createElement(GoalDetails, {
+        goalId: 'g',
+        goal: { ...goal, activationState, registeredAgents: ['writer'] },
+        threads: [],
+        directReader: true,
+        onBrowseFiles() {},
+      }));
+      await tick();
+      await tick();
+      await tick();
+    });
+  };
+  const openMore = async () => {
+    await act(async () => { renderer!.root.findByProps({ 'data-testid': 'managed-goal-more' }).props.onClick(); });
+    return renderer!.root.findAllByProps({ role: 'menuitemradio' }).map(btn => btn.findByType('span').children.join(''));
+  };
+  try {
+    await render('active');
+    assert.equal(renderer!.root.findByProps({ 'data-testid': 'managed-goal-tab-overview' }).props['aria-current'], 'page', 'launch availability never auto-focuses External runs');
+    assert.ok((await openMore()).includes(t('loopx.original.title')), 'an available executor keeps External runs reachable');
+    await act(async () => { renderer!.root.findByProps({ 'data-testid': 'managed-goal-more-conversations' }).props.onClick(); await tick(); await tick(); });
+    assert.equal(renderer!.root.findAllByProps({ 'data-managed-start': 'true' }).length, 1, 'External runs opens on the managed launcher');
+    await act(async () => renderer?.unmount());
+
+    executorAvailable = false;
+    await render('active');
+    assert.ok(!(await openMore()).includes(t('loopx.original.title')), 'no available executor keeps the empty External runs hidden');
+    await act(async () => renderer?.unmount());
+
+    executorAvailable = true;
+    const readsBeforeStopped = capabilityReads.length;
+    await render('stopped');
+    assert.ok(!(await openMore()).includes(t('loopx.original.title')), 'a stopped Goal does not offer a launch entry');
+    assert.equal(capabilityReads.length, readsBeforeStopped, 'a stopped Goal skips the executor read');
+  } finally {
+    globalThis.fetch = saved;
+    await act(async () => renderer?.unmount());
+  }
+});
