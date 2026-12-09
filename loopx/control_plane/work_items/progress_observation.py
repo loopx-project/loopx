@@ -397,6 +397,8 @@ def build_replan_context(
     explore_context: PayloadView | None = None, goal_acceptance_contract: PayloadView | None = None,
     todo_items: Iterable[PayloadView] | None = None,
     preferred_todo_id: str | None = None,
+    observed_at: str | None = None,
+    triaged_backlog_hygiene_digests: Iterable[str] | None = None,
 ) -> Payload:
     from .replan_context_codec import project_replan_context
 
@@ -407,6 +409,8 @@ def build_replan_context(
         obligation=obligation, source_status=source_status,
         goal_acceptance_contract=goal_acceptance_contract, history_newest_first=True,
         explore_context=explore_context, todo_items=todo_items, preferred_todo_id=preferred_todo_id,
+        observed_at=observed_at,
+        triaged_backlog_hygiene_digests=triaged_backlog_hygiene_digests,
     ))
 
 
@@ -506,4 +510,8 @@ def build_replan_action_packet(
         packet["bounded_frontier"] = {
             key: selected_gap[key] for key in _BOUNDED_FRONTIER_KEYS if key in selected_gap
         }
+    hygiene = context.get("todo_backlog_hygiene")
+    triage_hint = hygiene.get("replan_triage_hint") if isinstance(hygiene, Mapping) else None
+    if isinstance(triage_hint, Mapping) and triage_hint.get("triage_recommended") is True:
+        packet["backlog_hygiene_triage"] = dict(triage_hint)
     return packet

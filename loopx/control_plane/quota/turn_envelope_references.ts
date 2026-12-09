@@ -1193,6 +1193,11 @@ function projectReplanView(
   const comparison = reads ? scopedReplanYardstickComparison(payload) : undefined;
   const boundMetaGoal = scopedReplanMetaGoalMeasurements(payload)?.entry;
   const todoMetaGoals = reviewTodoMetaGoals(context.todo_meta_goals, boundMetaGoal);
+  const rawHygiene = jsonObject(context.todo_backlog_hygiene);
+  const hygieneTotals = jsonObject(rawHygiene?.totals);
+  const todoBacklogHygiene = rawHygiene && (
+    hygieneTotals?.requires_replan_triage === true || Number(hygieneTotals?.actionable_hygiene_count ?? 0) > 0
+  ) ? rawHygiene : null;
   const decisionValueReview = jsonObject(jsonObject(packet.stride_control)?.decision_value_review);
   const review = retain({...common,
     core_goal: payload.schema_version === COMPLETE_TURN_DECISION_VERSION ? compactReviewGapHints(core, retain) : core,
@@ -1204,6 +1209,7 @@ function projectReplanView(
     triggers: obligation.triggers,
     decision_followthrough: Object.keys(follow).length ? follow : null,
     ...(todoMetaGoals ? {todo_meta_goals: todoMetaGoals} : {}),
+    ...(todoBacklogHygiene ? {todo_backlog_hygiene: todoBacklogHygiene} : {}),
     planning_horizon: payload.planning_horizon == null ? null : horizon,
     action_portfolio: payload.action_portfolio ?? null,
     ...(context.explore_basis ? {capabilities: {explore: retain({

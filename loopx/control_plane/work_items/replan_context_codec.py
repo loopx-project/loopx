@@ -12,7 +12,7 @@ import json
 import shlex
 
 from ..effect_runtime import EffectRuntimeRejected, effect_runtime_result
-from ..runtime.time import parse_timestamp
+from ..runtime.time import now_utc_iso, parse_timestamp
 from ..runtime.agent_evidence_history import goal_history_runs
 from ...paths import validate_goal_id_path_segment
 
@@ -187,6 +187,8 @@ def project_replan_context(
     history_newest_first: bool | None = None,
     todo_items: Iterable[Mapping[str, Any]] | None = None,
     preferred_todo_id: str | None = None,
+    observed_at: str | None = None,
+    triaged_backlog_hygiene_digests: Iterable[str] | None = None,
 ) -> dict[str, Any]:
     from .replan_history_codec import project_replan_request
 
@@ -197,6 +199,11 @@ def project_replan_context(
         for field, option in (("registry", "--registry"), ("runtime_root", "--runtime-root")):
             if source_status.get(field):
                 prefix.extend([option, str(source_status[field])])
+    digests = (
+        [str(digest).strip() for digest in triaged_backlog_hygiene_digests if str(digest or "").strip()]
+        if triaged_backlog_hygiene_digests is not None
+        else []
+    )
     try:
         return cast(dict[str, Any], project_replan_request({
             "operation": "resolve" if evidence_ref is not None else "project",
@@ -207,11 +214,18 @@ def project_replan_context(
                 history_newest_first=history_newest_first),
             **({"settlement_runtime_root": str(Path(str(source_status["runtime_root"])).resolve())}
                if evidence_ref is None and source_status and source_status.get("runtime_root") and source_status.get("registry") else {}),
-            # Canonical caller-owned facts only. TypeScript joins the declared
-            # work with the accepted decision and causally later observations.
+            # Canonical caller-owned facts only (retaining `done` anchors for
+            # in-process TS backlog hygiene triage). TypeScript joins the
+            # declared work with the accepted decision and causally later
+            # observations.
             **({"todo_items": [{key: item[key] for key in (
-                "todo_id", "goal_id", "role", "status", "claimed_by", "task_class", "action_kind",
-            ) if key in item} for item in todo_items]} if agent_id and todo_items is not None else {}),
+                "todo_id", "goal_id", "role", "status", "done", "claimed_by", "task_class", "action_kind",
+                "priority", "reason", "resume_when", "resume_ready", "resume_condition",
+                "updated_at", "created_at", "completed_at",
+            ) if key in item} for item in todo_items],
+                "observed_at": observed_at or now_utc_iso(),
+               } if agent_id and todo_items is not None else {}),
+            **({"triaged_backlog_hygiene_digests": digests} if digests else {}),
             **({"preferred_todo_id": preferred_todo_id} if preferred_todo_id is not None else {}),
             **({"explore_context": explore_context} if explore_context is not None else {}),
             "evidence_ref": evidence_ref,
