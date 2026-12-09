@@ -2,6 +2,7 @@ const panel = document.querySelector("main");
 const status = document.querySelector("#status");
 const bootElapsed = document.querySelector("#boot-elapsed");
 const bootDetail = document.querySelector("#boot-detail");
+const runtimeRecovery = document.querySelector("#runtime-recovery");
 const pageStarted = performance.now();
 let lastTiming = null;
 let timingObservedAt = pageStarted;
@@ -27,6 +28,10 @@ function renderStartup(result) {
     lastTiming = result.startup.elapsed_ms;
     timingObservedAt = performance.now();
   }
+  const showRecovery = state?.phase === "service_error" && state.details?.show_runtime_recovery === true;
+  runtimeRecovery.hidden = !showRecovery;
+  runtimeRecovery.disabled = working || actionInFlight;
+  runtimeRecovery.textContent = forgetSelection.hidden ? "查看恢复选项" : "使用默认运行时";
   const titles = {
     installing_runtime: "正在准备所需组件",
     checking: "正在检查更新",
@@ -46,6 +51,7 @@ function renderStartup(result) {
     status.textContent = state.phase === "service_error"
       ? serviceTitles[state.details?.code] || titles.service_error
       : titles[state.phase];
+    if (showRecovery) status.textContent = "无法确认本机服务的运行时版本";
     const waiting = serviceRecoveryPending(state);
     panel.dataset.state = waiting ? "waiting" : "loading";
     panel.setAttribute("aria-busy", String(!waiting));
@@ -53,6 +59,15 @@ function renderStartup(result) {
   updateStartupElapsed();
 }
 function updateStartupElapsed() {
+  if (bootState?.phase === "service_error" && bootState.details?.show_runtime_recovery) {
+    bootElapsed.textContent = "";
+    bootDetail.textContent = runtimeExplicit
+      ? "启动参数已固定运行时。请检查 LOOPX_BIN，然后重新打开 App。"
+      : forgetSelection.hidden
+        ? "请在恢复选项中检查更新或查看诊断。"
+        : "可清除上次的版本选择，用本机默认运行时重新连接。";
+    return;
+  }
   if (serviceRecoveryPending(bootState)) {
     const remaining = Math.max(0, (bootState.details.retry_after_ms ?? 0) - (performance.now() - timingObservedAt));
     bootElapsed.textContent = remaining > 0 ? `${Math.ceil(remaining / 1000)} 秒后自动重试` : "正在重新连接";
@@ -107,6 +122,12 @@ let runtimeExplicit = false;
 let bundledRepairAvailable = true;
 const updateWorkingPhases = ["checking","downloading","installing_app","installing_runtime","connecting"];
 document.querySelector("#retry").onclick = () => window.__TAURI__ ? void run("reconnect") : location.reload();
+runtimeRecovery.onclick = () => {
+  if (!forgetSelection.hidden) return forgetSelection.click();
+  const recovery = document.querySelector(".recovery");
+  recovery.open = true;
+  recovery.querySelector("summary").focus();
+};
 channel.onchange = () => { channelInitialized = true; render({phase:"idle"}); };
 const labels = {
   idle: "检查当前通道，不会自动安装。",
