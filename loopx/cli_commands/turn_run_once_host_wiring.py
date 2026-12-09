@@ -19,7 +19,7 @@ from ..control_plane.goals.first_party_host_admission import (
 )
 from ..control_plane.quota.settlement import SettlementIdentity
 from ..control_plane.turn_driver import inspect_loopx_turn_journal
-from ..control_plane.turn_driver.executor import LocalChatHostRunner
+from ..control_plane.turn_driver.decision_capture import LocalChatHostRunner
 from ..control_plane.turn_driver.quiet_turn_store import build_cli_quiet_turn_option
 from ..hosts.capabilities import builtin_native_session_file
 from ..usage_ping import capture_failure

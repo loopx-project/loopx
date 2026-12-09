@@ -211,6 +211,7 @@ def render_dsh_session_prompt(
     fallback_prompt: str,
 ) -> str:
     """Offer an optional file delta only after OAR attests the native session."""
+    from ...cli_commands.context_delivery_session_retention import maybe_prune_for_capture_location
     from ...cli_commands.quota_capture import native_context_capture_view
     from ...control_plane.quota.error_codes import QuotaDecisionTransportError
     from ...control_plane.turn_driver.session_context import prepare_session_file_context
@@ -232,6 +233,7 @@ def render_dsh_session_prompt(
             native_session=native_id, identity=identity, surface="complete_turn",
             capture_id=request["turn_key"].removeprefix("sha256:"),
             max_page_output_bytes=DSH_CONTEXT_READ_OUTPUT_BYTES,
+            prune_root=maybe_prune_for_capture_location,
         )
         if prepared.delivery.get("mode") != "delta" or prepared.delivery.get("continuity_basis") != "captured_file":
             return fallback_prompt

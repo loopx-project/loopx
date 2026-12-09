@@ -10,6 +10,7 @@ from pathlib import Path
 import socket
 import stat
 import tempfile
+from typing import Any
 
 from ...hosts.capabilities import host_supports_capability
 from ..content_digest import BARE_SHA256_PATTERN
@@ -168,6 +169,16 @@ def open_regular_capture(path: Path) -> int:
 def read_turn_observation_text(path: Path) -> str:
     with os.fdopen(open_regular_capture(path), encoding="utf-8", newline="") as source:
         return source.read()
+
+
+@dataclass(frozen=True)
+class LocalChatHostRunner:
+    """An in-process managed chat whose native client can read local capture files."""
+
+    run: Callable[[Mapping[str, Any]], dict[str, Any]]
+
+    def __call__(self, request: Mapping[str, Any]) -> dict[str, Any]:
+        return self.run(request)
 
 
 @dataclass(frozen=True)

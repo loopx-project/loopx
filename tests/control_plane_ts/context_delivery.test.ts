@@ -1162,7 +1162,9 @@ test("selected-scope replay survives candidate invalidation and rotates into the
 test("managed file delta restores exactly and keeps unchanged execution controls literal", () => {
   const surface = "managed_model_input";
   const first = {instructions: "Original instruction. ".repeat(500), request: {turn_key: "first",
-    task_context: {normal_delivery_allowed: true, goal_boundary: {write_scope: ["stage/file"]},
+    task_context: {normal_delivery_allowed: true,
+      execution_obligation: {kind: "normal_run", must_attempt_work: true},
+      goal_boundary: {write_scope: ["stage/file"], requires_parent_approval: ["publish"], guards: ["no-secrets"]},
       interaction_contract: {agent_channel: {must_attempt: true}}}}};
   const current = {...first, request: {...first.request, turn_key: "next"}};
   const baseline = prepareContextDelivery({context: first, scope, surface, capture_id: "first"});
@@ -1172,6 +1174,9 @@ test("managed file delta restores exactly and keeps unchanged execution controls
     basis: "captured_file", capture_bytes_verified: true, target: baseline.target}});
   assert.equal(delta.mode, "delta");
   assert.match(JSON.stringify(delta.changes), /stage\/file/);
+  assert.match(JSON.stringify(delta.changes), /requires_parent_approval/);
+  assert.match(JSON.stringify(delta.changes), /no-secrets/);
+  assert.match(JSON.stringify(delta.changes), /must_attempt_work/);
   assert.match(JSON.stringify(delta.changes), /normal_delivery_allowed/);
   assert.doesNotMatch(JSON.stringify(delta.changes), /Original instruction/);
   assert.deepEqual(restoreContextDelivery({delivery: delta, baseline, current: full}).context, current);

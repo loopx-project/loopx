@@ -16,14 +16,14 @@ def prepare_session_file_context(
     payload: dict[str, Any], *, root: Path, host: str, session_scope: str,
     native_session: str, identity: Mapping[str, Any], surface: str, capture_id: str,
     continuity_generation: str | None = None, max_page_output_bytes: int | None = None,
+    prune_root: Callable[[Path], None] | None = None,
 ) -> tuple[NativeContextPreparation, Path]:
     """Use quota's private cursor and immutable recovery for an identified host session."""
-    from ...cli_commands.context_delivery_session_retention import maybe_prune_for_capture_location
-
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     cursor = captured_file_context_directory(root, host=host, session=session_scope,
         goal_id=identity["goal_id"], agent_id=identity["agent_id"])
-    maybe_prune_for_capture_location(root)
+    if prune_root is not None:
+        prune_root(root)
     offer = Path(mkdtemp(prefix="context-", dir=root))
     # The managed packet already contains quota's progressive opening. A second
     # progressive pass over the instruction wrapper would address the wrong source.
@@ -38,6 +38,7 @@ def prepare_session_file_context(
 def managed_session_model_delivery(
     *, root: Path, host: str, native_session: str, session_id: str, identity: Mapping[str, Any],
     policy: Mapping[str, Any], capture_id: str, epoch: str,
+    prune_root: Callable[[Path], None] | None = None,
 ) -> Callable[[str, Mapping[str, Any], str], str]:
     """Render warm Turns from quota's exact saved-file delta, with current controls inline."""
     from ..quota.error_codes import QuotaDecisionTransportError
@@ -55,7 +56,8 @@ def managed_session_model_delivery(
             prepared, _ = prepare_session_file_context(
                 {"instructions": instructions, "request": dict(packet)}, root=root, host=host,
                 session_scope=scope, native_session=native_session, identity=identity,
-                surface="managed_model_input", capture_id=capture_id, continuity_generation=generation)
+                surface="managed_model_input", capture_id=capture_id, continuity_generation=generation,
+                prune_root=prune_root)
             delta = prepared.delivery
             if delta.get("mode") != "delta" or delta.get("continuity_basis") != "captured_file":
                 return full

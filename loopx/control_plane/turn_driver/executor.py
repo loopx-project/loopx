@@ -42,7 +42,7 @@ from .driver import (
     COMPLETE_TURN_PLAN_SCHEMA_VERSION,
     selected_turn_todo, turn_host_lineage,
 )
-from .decision_capture import StagedTurnDecisionCapture, stage_turn_decision_capture
+from .decision_capture import LocalChatHostRunner, StagedTurnDecisionCapture, stage_turn_decision_capture
 from .epoch_prefetch import (
     attach_epoch_metadata_to_journal,
     attach_turn_replay_epoch_metadata,
@@ -194,16 +194,6 @@ Scheduler = Callable[[dict[str, Any]], dict[str, Any]]
 HostRunner = Callable[[Mapping[str, Any]], dict[str, Any]]
 RoleReceiptRemediation = Callable[[Mapping[str, Any]], str | None]
 JournalPersist = Callable[[Mapping[str, Any]], None]
-
-
-@dataclass(frozen=True)
-class LocalChatHostRunner:
-    """An in-process managed chat whose native client can read local capture files."""
-
-    run: HostRunner
-
-    def __call__(self, request: Mapping[str, Any]) -> dict[str, Any]:
-        return self.run(request)
 
 
 @dataclass(frozen=True)

@@ -211,6 +211,8 @@ def test_managed_model_input_reaches_resumed_native_turn(steward, tmp_path, monk
     assert len(prompts) == 2
     assert "Turn request:" in prompts[0]
     assert '"continuity_basis":"captured_file"' in prompts[1]
+    assert '"goal_boundary":' in prompts[1]
+    assert '"requires_parent_approval":' in prompts[1]
     assert len(prompts[1].encode()) < len(prompts[0].encode())
 
 

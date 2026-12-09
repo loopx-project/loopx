@@ -204,6 +204,7 @@ const MANAGED_FRESH_TASK_CONTROL_KEYS = [
   "goal_id", "decision", "effective_action", "should_run",
   "normal_delivery_allowed", "recovery_delivery_allowed", "workspace_repair_allowed",
   "requires_user_action", "action_required", "blocked_action_scope",
+  "goal_boundary",
 ] as const;
 
 const KNOWN_MANAGED_TASK_CONTEXT_KEYS = new Set([
@@ -211,18 +212,14 @@ const KNOWN_MANAGED_TASK_CONTEXT_KEYS = new Set([
   ...MANAGED_FRESH_TASK_CONTROL_KEYS,
   "ok", "status_health_ok", "mode", "quota", "state", "safe_bypass_allowed",
   "safe_bypass_kind", "waiting_on", "status", "lifecycle_phase", "lifecycle_flags",
-  "latest_run_recommended_action", "execution_profile", "goal_boundary",
+  "latest_run_recommended_action", "execution_profile",
   "self_repair_allowed", "capability_repair_allowed", "actionable_by_codex",
-  "execution_obligation", "agent_identity", "task_scope", "selected_todo",
+  "agent_identity", "task_scope", "selected_todo",
   "work_lane_contract", "delivery_workspace_isolation", "interaction_contract",
   "execution_preparation", "agent_context", "unavailable_context",
   "context_details", "context_reference_instruction", "heartbeat_recommendation",
   "capability_gate", "task_orchestration_contract", "execution_policy",
 ]);
-
-const MANAGED_FRESH_BOUNDARY_KEYS = [
-  "write_scope", "active_write_scope", "workspace_guard", "handoff_mode",
-] as const;
 
 const MANAGED_FRESH_AGENT_CHANNEL_KEYS = [
   "primary_action", "must_attempt", "delivery_allowed", "quiet_noop_allowed",
@@ -343,16 +340,6 @@ function freshPaths(context: JsonObject, surface: Surface, legacyQuotaFields: re
         if (Object.hasOwn(selectedTodo, key)) paths.push(["request", "task_context", "selected_todo", key]);
     } else if (Object.hasOwn(taskContext, "selected_todo")) {
       paths.push(["request", "task_context", "selected_todo"]);
-    }
-    const boundary = jsonObject(taskContext.goal_boundary);
-    if (boundary) {
-      for (const key of MANAGED_FRESH_BOUNDARY_KEYS)
-        if (Object.hasOwn(boundary, key)) paths.push(["request", "task_context", "goal_boundary", key]);
-      const cba = jsonObject(boundary.checkpointed_boundary_authority);
-      if (cba && Object.hasOwn(cba, "active_write_scope"))
-        paths.push(["request", "task_context", "goal_boundary", "checkpointed_boundary_authority", "active_write_scope"]);
-    } else if (Object.hasOwn(taskContext, "goal_boundary")) {
-      paths.push(["request", "task_context", "goal_boundary"]);
     }
     const interaction = jsonObject(taskContext.interaction_contract);
     if (interaction) {
