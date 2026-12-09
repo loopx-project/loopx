@@ -1,7 +1,7 @@
 """Session-subdirectory retention, protected-admission witness cache, and storage diagnostics."""
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 import hashlib
 import os
@@ -80,6 +80,7 @@ def protected_context_delivery_names(root: Path, *sources: object) -> frozenset[
     """Derive top-level and session-relative capture entry names under ``root`` from verified inputs."""
     abs_root, resolved_root = _resolved_variants(root)
     names: set[str] = set()
+    token_cache: dict[str, str | None] = {}
     for source in sources:
         if source is None:
             continue
@@ -87,7 +88,9 @@ def protected_context_delivery_names(root: Path, *sources: object) -> frozenset[
             text = str(source).strip()
             if not text:
                 continue
-            found = _extract_dir_name_from_path_token(text, abs_root=abs_root, resolved_root=resolved_root)
+            found = _extract_dir_name_from_path_token(
+                text, abs_root=abs_root, resolved_root=resolved_root, token_cache=token_cache,
+            )
             if found is not None:
                 names.add(found)
                 continue
@@ -110,7 +113,9 @@ def protected_context_delivery_names(root: Path, *sources: object) -> frozenset[
                         if len(rel.parts) >= 2 and _is_bare_sha256(rel.parts[0]):
                             names.add(f"{rel.parts[0]}/{rel.parts[1]}")
         elif isinstance(source, Mapping):
-            extracted, _ = _extract_capture_names_and_digests(source, abs_root=abs_root, resolved_root=resolved_root)
+            extracted, _ = _extract_capture_names_and_digests(
+                source, abs_root=abs_root, resolved_root=resolved_root, token_cache=token_cache,
+            )
             names.update(extracted)
     return frozenset(names)
 
@@ -119,7 +124,7 @@ def maybe_prune_for_capture_location(
     location: Path,
     *,
     runtime_root: Path | None = None,
-    protected_names: frozenset[str] = frozenset(),
+    protected_names: frozenset[str] | Callable[[], frozenset[str]] = frozenset(),
 ) -> None:
     """Best-effort pre-allocation sweep resolving session hash subdirs back to ``context-delivery``."""
     from .context_delivery_retention import maybe_prune_context_delivery_root
