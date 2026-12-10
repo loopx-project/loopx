@@ -33,11 +33,13 @@ from loopx.control_plane.coordination.runtime_shadow import (
     build_todo_runtime_shadow_projection,
 )
 from loopx.control_plane.effect_runtime import restart_effect_runtime
+from loopx.control_plane.goals.acceptance import inspect_goal_acceptance
 from loopx.control_plane.quota.turn_envelope import (
     build_semantic_unit_fold_swap,
     plan_next_turn_semantic_unit_fold_projection,
     record_semantic_unit_anchor,
 )
+from loopx.control_plane.testing.canary_harness import run_json_cli_result
 from loopx.control_plane.todos.contract import format_todo_metadata_line
 from loopx.control_plane.todos.text import normalize_new_todo
 from loopx.control_plane.turn_driver import load_turn_journal, turn_journal_path
@@ -66,7 +68,6 @@ from tests.test_loopx_turn_codex_cli import _fake_codex
 from tests.test_loopx_turn_driver import _write_live_fixture
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-VERIFIED_CLOSE_MODULE = REPO_ROOT / "tests/control_plane_ts/fixtures/verifier_hook_contract.ts"
 
 
 @pytest.fixture(autouse=True)
@@ -383,35 +384,15 @@ def test_verify_tree_stale_lease_generation_isolation(
     assert released["lease"]["status"] == "released"
 
 
-def _run_verified_close_contract(cases: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    script = f"""
-import {{ recommendVerifiedClose }} from {json.dumps(VERIFIED_CLOSE_MODULE.as_uri())};
-import {{ readFileSync }} from "node:fs";
-const cases = JSON.parse(readFileSync(0, "utf8"));
-const results = cases.map((item) => {{
-  const receipts = new Map(Object.entries(item.receipts));
-  const evidence = new Map(Object.entries(item.evidence));
-  return recommendVerifiedClose(item.request, {{
-    readReceipt: (ref) => receipts.get(ref),
-    readEvidence: (ref) => evidence.get(ref),
-  }});
-}});
-process.stdout.write(JSON.stringify(results));
-"""
-    proc = subprocess.run(
-        ["node", "--no-warnings", "--experimental-strip-types", "--input-type=module", "-e", script],
-        input=json.dumps(cases),
-        capture_output=True,
-        text=True,
-        timeout=30,
-        check=True,
-    )
-    return json.loads(proc.stdout)
-
-
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_verify_tree_basis_consistency_fold_guard_keeps_raw_on_mismatch(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
 ) -> None:
+    if provider == "sqlite":
+        isolate_sqlite_runtime(tmp_path, monkeypatch)
+    todo_id = "todo_fold"
+    project, runtime, registry = _write_live_fixture(tmp_path, provider=provider, todo_id=todo_id)
+    goal_id, agent_id = "loopx-turn-fixture", "codex-fixture"
     source_path = tmp_path / "unit-source.json"
     source_path.write_text('{"status":"done"}\n', encoding="utf-8")
     source_ref = {
@@ -423,21 +404,21 @@ def test_verify_tree_basis_consistency_fold_guard_keeps_raw_on_mismatch(
         "turn_envelope": {"schema_version": "loopx_turn_envelope_v0"},
         "parent_prefix": "Retain acceptance criteria and failure facts.",
         "exploratory_context": [
-            {"todo_id": "todo_fold", "text": "exploratory trace " * 512}
+            {"todo_id": todo_id, "text": "exploratory trace " * 512}
         ],
     }
     prefix_digest = compute_turn_parent_prefix_digest(
         host_request,
-        goal_id="goal-verify",
-        agent_id="agent-a",
+        goal_id=goal_id,
+        agent_id=agent_id,
         context_epoch="epoch-1",
-        ignore_exploratory_todo_id="todo_fold",
+        ignore_exploratory_todo_id=todo_id,
     )
     covered_digests = _covered_exploratory_digests(
-        recorded_baseline=None, request=host_request, todo_id="todo_fold"
+        recorded_baseline=None, request=host_request, todo_id=todo_id
     )
     anchor = record_semantic_unit_anchor(
-        todo_id="todo_fold",
+        todo_id=todo_id,
         turn_instance_id="turn-fold-1",
         anchor_step_index=2,
         anchor_surface_seq=4,
@@ -445,7 +426,7 @@ def test_verify_tree_basis_consistency_fold_guard_keeps_raw_on_mismatch(
         context_epoch="epoch-1",
     )
     completion_receipt = {
-        "todo_id": "todo_fold",
+        "todo_id": todo_id,
         "completion_receipt_id": "cqr_fold_1",
         "exit_code": 0,
         "sha256": "c" * 64,
@@ -456,7 +437,7 @@ def test_verify_tree_basis_consistency_fold_guard_keeps_raw_on_mismatch(
     base_swap_kwargs = dict(
         enabled=True,
         anchor=anchor,
-        todo_id="todo_fold",
+        todo_id=todo_id,
         turn_instance_id="turn-fold-1",
         context_epoch="epoch-1",
         prefix_digest=prefix_digest,
@@ -478,8 +459,8 @@ def test_verify_tree_basis_consistency_fold_guard_keeps_raw_on_mismatch(
         request=host_request,
         latest_fold=latest_fold,
         fold_cfg={"replace_exploratory_context": True},
-        goal_id="goal-verify",
-        agent_id="agent-a",
+        goal_id=goal_id,
+        agent_id=agent_id,
         context_epoch="epoch-1",
     )
     assert matched_projection["decision"] != "keep_raw"
@@ -502,8 +483,8 @@ def test_verify_tree_basis_consistency_fold_guard_keeps_raw_on_mismatch(
         request={**host_request, "parent_prefix": "Acceptance basis changed."},
         latest_fold=latest_fold,
         fold_cfg={"replace_exploratory_context": True},
-        goal_id="goal-verify",
-        agent_id="agent-a",
+        goal_id=goal_id,
+        agent_id=agent_id,
         context_epoch="epoch-1",
     )
     assert drifted_prefix_projection["decision"] == "keep_raw"
@@ -513,26 +494,56 @@ def test_verify_tree_basis_consistency_fold_guard_keeps_raw_on_mismatch(
     drifted_source_projection = plan_next_turn_semantic_unit_fold_projection(
         request={
             **host_request,
-            "exploratory_context": [{"todo_id": "todo_fold", "text": "tampered trace"}],
+            "exploratory_context": [{"todo_id": todo_id, "text": "tampered trace"}],
         },
         latest_fold=latest_fold,
         fold_cfg={"replace_exploratory_context": True},
-        goal_id="goal-verify",
-        agent_id="agent-a",
+        goal_id=goal_id,
+        agent_id=agent_id,
         context_epoch="epoch-1",
     )
     assert drifted_source_projection["decision"] == "keep_raw"
     assert drifted_source_projection["fold_payload"]["operator"] == "KeepRaw"
     assert drifted_source_projection["fold_payload"]["fallback_reason"] == "source_digest_mismatch"
 
-    # Also verify VerifiedClose basis-digest matching against candidate_sha and acceptance_digest.
+    def cli(*args: str) -> dict[str, Any]:
+        code, result = run_json_cli_result(
+            "goal-acceptance", *args, "--goal-id", goal_id,
+            registry_path=registry, runtime_root=runtime, cwd=project,
+        )
+        assert code == 0 and result["ok"], result
+        return result
+
+    def acceptance_basis(requirement_id: str, description: str) -> dict[str, Any]:
+        document = tmp_path / "acceptance.json"
+        document.write_text(json.dumps({
+            "outcome_id": "verified-export",
+            "owner_agent_id": agent_id,
+            "objective": "Produce a verified export",
+            "todo_ids": [todo_id],
+            "requirements": [{"id": requirement_id, "description": description}],
+            "source": {"ref": f"fixture:{requirement_id}", "summary": description},
+        }), encoding="utf-8")
+        revision = cli("inspect")["provider_revision"]
+        refined = cli(
+            "refine", "--agent-id", agent_id, "--document", str(document),
+            "--operation-id", requirement_id, "--expected-provider-revision", revision, "--execute",
+        )
+        assert refined["status"] == "applied"
+        acceptance = inspect_goal_acceptance(
+            registry_path=registry, runtime_root=str(runtime), goal_id=goal_id, todo_id=todo_id,
+            context_agent_id=agent_id, include_work_details=False,
+        )
+        return acceptance["outcome_context"]
+
+    initial_basis = acceptance_basis("content", "Verify the complete export")
     identity = {
-        "goal_id": "goal-verify",
-        "todo_id": "todo_fold",
+        "goal_id": goal_id,
+        "todo_id": todo_id,
         "parent_epoch_ref": "epoch-1",
         "child_scope_ref": "scope-1",
-        "candidate_sha": "sha256:" + ("a" * 64),
-        "acceptance_digest": "b" * 64,
+        "candidate_sha": f"sha256:{source_ref['sha256']}",
+        "acceptance_digest": initial_basis["acceptance_digest"],
         "verifier_version": "v0",
     }
     receipt = {
@@ -548,36 +559,47 @@ def test_verify_tree_basis_consistency_fold_guard_keeps_raw_on_mismatch(
         "source:1": {"ref": "source:1", "role": "source", "identity": identity},
         "summary:1": {"ref": "summary:1", "role": "summary", "identity": identity},
     }
-    base_req = {
+    verifier_gate = {
+        "enabled": True,
         "identity": identity,
+        "receipt": receipt,
         "receipt_ref": "receipt:1",
         "overlap": "low",
         "open_obligations": False,
+        "evidence": evidence,
     }
-    vc_results = _run_verified_close_contract(
-        [
-            {"request": base_req, "receipts": {"receipt:1": receipt}, "evidence": evidence},
-            {
-                "request": {
-                    **base_req,
-                    "identity": {**identity, "candidate_sha": "sha256:" + ("f" * 64)},
-                },
-                "receipts": {"receipt:1": receipt},
-                "evidence": evidence,
-            },
-            {
-                "request": {
-                    **base_req,
-                    "identity": {**identity, "acceptance_digest": "f" * 64},
-                },
-                "receipts": {"receipt:1": receipt},
-                "evidence": evidence,
-            },
-        ]
+    verified_fold = build_semantic_unit_fold_swap(
+        **base_swap_kwargs, goal_id=goal_id, verifier_gate=verifier_gate,
     )
-    assert vc_results[0]["action"] == "FoldToReceipt"
-    assert vc_results[1] == {"action": "KeepRaw"}
-    assert vc_results[2] == {"action": "KeepRaw"}
+    assert verified_fold["operator"] == "FoldToReceipt", verified_fold
+    assert verified_fold["verifier_gate"]["identity"] == identity
+    wrong_candidate = build_semantic_unit_fold_swap(
+        **base_swap_kwargs, goal_id=goal_id, verifier_gate={
+            **verifier_gate, "identity": {**identity, "candidate_sha": "sha256:" + "f" * 64},
+        },
+    )
+    assert wrong_candidate["operator"] == "KeepRaw"
+
+    def replay_fold(basis: dict[str, Any]) -> dict[str, Any]:
+        return plan_next_turn_semantic_unit_fold_projection(
+            request=host_request,
+            latest_fold={**verified_fold, "covered_exploratory_digests": covered_digests},
+            fold_cfg={
+                "replace_exploratory_context": True,
+                "verifier_gate": {"enabled": True, "acceptance_digest": basis["acceptance_digest"]},
+            },
+            goal_id=goal_id, agent_id=agent_id, context_epoch="epoch-1",
+        )
+
+    current_replay = replay_fold(initial_basis)
+    assert current_replay["projected_fold"]["operator"] == "FoldToReceipt", current_replay
+    revised_basis = acceptance_basis("ordering", "Verify that the export preserves ordering")
+    assert revised_basis["outcome_revision"] > initial_basis["outcome_revision"]
+    assert revised_basis["acceptance_digest"] != initial_basis["acceptance_digest"]
+    stale_replay = replay_fold(revised_basis)
+    assert stale_replay["decision"] == "keep_raw"
+    assert stale_replay["fold_payload"]["fallback_reason"] == "verifier_scope_mismatch"
+    assert stale_replay["fold_payload"]["preserves_raw_state"] is True
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
