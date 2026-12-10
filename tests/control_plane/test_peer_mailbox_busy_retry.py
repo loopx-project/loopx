@@ -2,12 +2,15 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from contextlib import closing
 from pathlib import Path
+from threading import Event, Thread
 from unittest.mock import patch
 
 import pytest
 
-from loopx.control_plane.collaboration import goal_instance_scope, inbox, peer_mailbox
+from loopx.capabilities.manager_context import _root
+from loopx.control_plane.collaboration import goal_instance_scope, inbox, peer_mailbox, peers
 from loopx.control_plane.effect_runtime import EffectRuntimeIOError
 from loopx.control_plane.goals.source_session_registry_state import guard_path
 from loopx.file_lock import try_exclusive_file_lock
@@ -93,3 +96,37 @@ def test_read_inbox_transaction_maps_io_busy_only(tmp_path: Path) -> None:
         with pytest.raises(OSError) as exc_info:
             inbox.read_inbox_transaction(tmp_path, {"operation": "pending"})
         assert type(exc_info.value) is OSError
+
+
+def test_peer_request_keeps_normal_wait_outside_retry_scope(tmp_path: Path) -> None:
+    registry = tmp_path / "registry.json"
+    registry.write_text(json.dumps({"goals": [{
+        "id": "delivery", "repo": str(tmp_path),
+        "coordination": {"registered_agents": ["sender", "receiver"]},
+    }]}), encoding="utf-8")
+    runtime = tmp_path / "runtime"
+    brief = {"schema_version": "collaboration_brief_v0", "purpose": "Review an artifact",
+             "context": "Check its contents", "constraints": [], "inputs": [],
+             "acceptance": ["Check the artifact"], "return_requirement": "Return findings"}
+    request_args = (runtime, registry, "delivery", "sender", "receiver")
+    peers.request(*request_args, "seed", brief)
+    database = _root(runtime) / peer_mailbox.DATABASE
+    locked = Event()
+    release = Event()
+
+    def hold_writer() -> None:
+        with closing(sqlite3.connect(database)) as writer:
+            writer.execute("BEGIN IMMEDIATE")
+            locked.set()
+            release.wait(0.65)
+            writer.rollback()
+
+    thread = Thread(target=hold_writer)
+    thread.start()
+    try:
+        assert locked.wait(3)
+        result = peers.request(*request_args, "under-contention", brief)
+        assert result["status"] == "delivered"
+    finally:
+        release.set()
+        thread.join()

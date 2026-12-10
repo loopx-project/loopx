@@ -1565,18 +1565,26 @@ def test_domain_pack_tree_checks_manifest_binding_without_running_leaves(
       }}
       const tier = "L2_private_deep";
       const sha = (value) => createHash("sha256").update(value).digest("hex");
+      mkdirSync(join(verifier, "suites"));
+      writeFileSync(join(verifier, "suites/test_oracle.py"), "def test_ok(): pass\\n");
       const externalBytes = JSON.stringify({{
-        pack_id: id, tier, suites: [{{ path: "oracle.txt", sha256: sha("fixture") }}],
+        schema_version: "domain_verify_tree_pack_manifest_v2",
+        pack_id: id, tier,
+        suite_discovery: {{ dir: "suites", pattern: "test_*.py" }},
       }});
-      writeFileSync(join(verifier, "oracle.txt"), "fixture");
       writeFileSync(join(verifier, "manifest.json"), externalBytes);
+      const v2CanonicalSha = sha([
+        "domain_verify_tree_pack_manifest_v2",
+        `manifest\\t${{sha(externalBytes)}}`,
+        `suite\\tsuites/test_oracle.py\\t${{sha("def test_ok(): pass\\n")}}`,
+      ].join("\\n") + "\\n");
       const externalHead = commit(verifier);
       writeFileSync(join(repository, "operator.ts"), "fixture");
       const candidate = commit(repository);
       const pin = {{
         pack_id: id, repository: "public/reference", tier, manifest_path: "manifest.json",
         mount_env_var: "REFERENCE_VERIFY_TREE_MOUNT",
-        pinned_revision: externalHead, manifest_sha256: sha(externalBytes),
+        pinned_revision: externalHead, manifest_sha256: v2CanonicalSha,
       }};
       const privateManifest = {{
         ...manifest, verify_tree_pack: {{

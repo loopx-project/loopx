@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { BARE_SHA256_PATTERN } from "../content_digest.ts";
@@ -245,6 +245,347 @@ function formatErrnoSuffix(err: unknown): string {
   return errCode ? ` (${errCode})` : "";
 }
 
+const MANIFEST_V2_SCHEMA_VERSION = "domain_verify_tree_pack_manifest_v2";
+const DISCOVERY_PATTERN_RE = /^[A-Za-z0-9_.*-]+$/;
+
+function isStrictlyInsideRealDir(childReal: string, parentReal: string): boolean {
+  const rel = path.relative(parentReal, childReal);
+  return rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel);
+}
+
+function compileDiscoveryPattern(pattern: string): RegExp | undefined {
+  if (!pattern || !DISCOVERY_PATTERN_RE.test(pattern) || pattern.includes("..") || !pattern.endsWith(".py")) {
+    return undefined;
+  }
+  const escaped = pattern.replace(/[.+^${}()|[\]\\-]/g, "\\$&").replace(/\*/g, ".*");
+  return new RegExp(`^${escaped}$`);
+}
+
+function sortByRelPath(entries: readonly [string, string][]): [string, string][] {
+  return [...entries].sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+}
+
+function evaluateV2ManifestAndDiscover(
+  binding: ExternalPackBinding,
+  manifestRel: string,
+  packDir: string,
+  rawManifestSha256: string,
+  parsed: Record<string, unknown>,
+  findings: DriftFinding[],
+): { readonly failed: boolean; readonly suiteCount?: number; readonly manifestSha256?: string } {
+  let failed = false;
+  if (parsed.suites !== undefined) {
+    failed = true;
+    findings.push({
+      code: "EXTERNAL_PACK_MANIFEST_MISMATCH",
+      severity: "error",
+      subject: manifestRel,
+      message: `External pack '${binding.pack_id}' v2 manifest '${manifestRel}' must not declare a suites array.`,
+    });
+  }
+  const discoveryRaw = parsed.suite_discovery;
+  if (!discoveryRaw || typeof discoveryRaw !== "object" || Array.isArray(discoveryRaw)) {
+    findings.push({
+      code: "EXTERNAL_PACK_MANIFEST_MISMATCH",
+      severity: "error",
+      subject: manifestRel,
+      message: `External pack '${binding.pack_id}' v2 manifest '${manifestRel}' must declare suite_discovery object.`,
+    });
+    return { failed: true };
+  }
+  const discovery = discoveryRaw as { dir?: unknown; pattern?: unknown; allow_empty?: unknown };
+  const dirRelRaw = discovery.dir;
+  const patternRaw = discovery.pattern;
+  const allowEmptyRaw = discovery.allow_empty;
+  if (allowEmptyRaw !== undefined && typeof allowEmptyRaw !== "boolean") {
+    failed = true;
+    findings.push({
+      code: "EXTERNAL_PACK_MANIFEST_MISMATCH",
+      severity: "error",
+      subject: manifestRel,
+      message: `External pack '${binding.pack_id}' v2 suite_discovery.allow_empty in '${manifestRel}' must be a boolean.`,
+    });
+  }
+  const allowEmpty = allowEmptyRaw === true;
+  if (typeof dirRelRaw !== "string" || !isSafeRelativeSubpath(dirRelRaw)) {
+    findings.push({
+      code: "EXTERNAL_PACK_MANIFEST_MISMATCH",
+      severity: "error",
+      subject: manifestRel,
+      message: `External pack '${binding.pack_id}' v2 suite_discovery.dir '${String(dirRelRaw)}' is invalid.`,
+    });
+    return { failed: true };
+  }
+  const patternRegex = typeof patternRaw === "string" ? compileDiscoveryPattern(patternRaw) : undefined;
+  if (!patternRegex) {
+    findings.push({
+      code: "EXTERNAL_PACK_MANIFEST_MISMATCH",
+      severity: "error",
+      subject: manifestRel,
+      message: `External pack '${binding.pack_id}' v2 suite_discovery.pattern '${String(patternRaw)}' is invalid.`,
+    });
+    return { failed: true };
+  }
+
+  let packDirReal: string;
+  try {
+    packDirReal = realpathSync(packDir);
+  } catch (err) {
+    findings.push({
+      code: "EXTERNAL_PACK_MOUNT_ERROR",
+      severity: "error",
+      subject: manifestRel,
+      message: `External pack '${binding.pack_id}' pack directory could not be resolved${formatErrnoSuffix(err)}.`,
+    });
+    return { failed: true };
+  }
+
+  const normDiscoveryDir = normalizeRelPath(dirRelRaw);
+  const discoveryAbs = path.join(packDir, normDiscoveryDir);
+  try {
+    const dirStat = statSync(discoveryAbs);
+    const dirReal = realpathSync(discoveryAbs);
+    if (!dirStat.isDirectory() || !isStrictlyInsideRealDir(dirReal, packDirReal)) {
+      findings.push({
+        code: "EXTERNAL_PACK_MOUNT_ERROR",
+        severity: "error",
+        subject: normDiscoveryDir,
+        message: `External pack '${binding.pack_id}' discovery dir '${normDiscoveryDir}' is missing or escapes pack boundary.`,
+      });
+      return { failed: true };
+    }
+  } catch (err) {
+    findings.push({
+      code: getErrnoCode(err) === "ENOENT" ? "EXTERNAL_PACK_MANIFEST_MISMATCH" : "EXTERNAL_PACK_MOUNT_ERROR",
+      severity: "error",
+      subject: normDiscoveryDir,
+      message: `External pack '${binding.pack_id}' discovery dir '${normDiscoveryDir}' could not be accessed${formatErrnoSuffix(err)}.`,
+    });
+    return { failed: true };
+  }
+
+  const suites: [string, string][] = [];
+  const helpers: [string, string][] = [];
+  const artifacts: [string, string][] = [];
+  const visitedDirs = new Set<string>();
+  const stack: string[] = [discoveryAbs];
+  while (stack.length > 0) {
+    const curDir = stack.pop()!;
+    let curReal: string;
+    try {
+      curReal = realpathSync(curDir);
+    } catch (err) {
+      failed = true;
+      findings.push({
+        code: "EXTERNAL_PACK_MOUNT_ERROR",
+        severity: "error",
+        subject: normalizeRelPath(path.relative(packDir, curDir)),
+        message: `External pack '${binding.pack_id}' directory escaped or could not be resolved${formatErrnoSuffix(err)}.`,
+      });
+      continue;
+    }
+    if (!isStrictlyInsideRealDir(curReal, packDirReal)) {
+      failed = true;
+      findings.push({
+        code: "EXTERNAL_PACK_MOUNT_ERROR",
+        severity: "error",
+        subject: normalizeRelPath(path.relative(packDir, curDir)),
+        message: `External pack '${binding.pack_id}' directory '${normalizeRelPath(path.relative(packDir, curDir))}' escapes pack boundary.`,
+      });
+      continue;
+    }
+    if (visitedDirs.has(curReal)) {
+      continue;
+    }
+    visitedDirs.add(curReal);
+
+    for (const entryName of readdirSync(curDir).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))) {
+      const entryAbs = path.join(curDir, entryName);
+      const entryRel = normalizeRelPath(path.relative(packDir, entryAbs));
+      let entryLstat;
+      let targetStat;
+      let entryReal: string;
+      try {
+        entryLstat = lstatSync(entryAbs);
+        if (!entryLstat.isSymbolicLink() && entryLstat.isDirectory() && (entryName === "__pycache__" || entryName.startsWith("."))) {
+          continue;
+        }
+        targetStat = statSync(entryAbs);
+        entryReal = realpathSync(entryAbs);
+      } catch (err) {
+        failed = true;
+        findings.push({
+          code: "EXTERNAL_PACK_MOUNT_ERROR",
+          severity: "error",
+          subject: entryRel,
+          message: `External pack '${binding.pack_id}' entry '${entryRel}' could not be read${formatErrnoSuffix(err)}.`,
+        });
+        continue;
+      }
+      if (!isStrictlyInsideRealDir(entryReal, packDirReal)) {
+        failed = true;
+        findings.push({
+          code: "EXTERNAL_PACK_MOUNT_ERROR",
+          severity: "error",
+          subject: entryRel,
+          message: `External pack '${binding.pack_id}' path '${entryRel}' escapes pack boundary.`,
+        });
+        continue;
+      }
+      if (targetStat.isDirectory()) {
+        if (entryName === "__pycache__" || entryName.startsWith(".")) {
+          continue;
+        }
+        stack.push(entryAbs);
+        continue;
+      }
+      if (!targetStat.isFile()) {
+        failed = true;
+        findings.push({
+          code: "EXTERNAL_PACK_MOUNT_ERROR",
+          severity: "error",
+          subject: entryRel,
+          message: `External pack '${binding.pack_id}' entry '${entryRel}' is not a regular file.`,
+        });
+        continue;
+      }
+      if (entryName.endsWith(".py")) {
+        const fileHash = sha256Hex(readFileSync(entryAbs));
+        if (entryName.startsWith("_")) {
+          helpers.push([entryRel, fileHash]);
+        } else if (patternRegex.test(entryName)) {
+          suites.push([entryRel, fileHash]);
+        } else {
+          failed = true;
+          findings.push({
+            code: "EXTERNAL_PACK_MANIFEST_MISMATCH",
+            severity: "error",
+            subject: entryRel,
+            message: `External pack '${binding.pack_id}' file '${entryRel}' does not match v2 pattern '${String(patternRaw)}'.`,
+          });
+        }
+      }
+    }
+  }
+
+  if (suites.length === 0 && !allowEmpty) {
+    failed = true;
+    findings.push({
+      code: "EXTERNAL_PACK_MANIFEST_MISMATCH",
+      severity: "error",
+      subject: manifestRel,
+      message: `External pack '${binding.pack_id}' v2 manifest '${manifestRel}' discovered zero matching suites under '${normDiscoveryDir}'.`,
+    });
+  }
+
+  if (parsed.artifacts !== undefined) {
+    if (!Array.isArray(parsed.artifacts)) {
+      failed = true;
+      findings.push({
+        code: "EXTERNAL_PACK_MANIFEST_MISMATCH",
+        severity: "error",
+        subject: manifestRel,
+        message: `External pack '${binding.pack_id}' v2 artifacts must be an array when present.`,
+      });
+    } else {
+      const seenArt = new Set<string>();
+      for (const rawArt of parsed.artifacts) {
+        if (!rawArt || typeof rawArt !== "object" || Array.isArray(rawArt)) {
+          failed = true;
+          findings.push({
+            code: "EXTERNAL_PACK_MANIFEST_MISMATCH",
+            severity: "error",
+            subject: manifestRel,
+            message: `External pack '${binding.pack_id}' artifact entry must be an object.`,
+          });
+          continue;
+        }
+        const art = rawArt as { path?: unknown; sha256?: unknown };
+        if (typeof art.path !== "string" || !isSafeRelativeSubpath(art.path)) {
+          failed = true;
+          findings.push({
+            code: "EXTERNAL_PACK_MANIFEST_MISMATCH",
+            severity: "error",
+            subject: manifestRel,
+            message: `External pack '${binding.pack_id}' artifact path '${String(art.path)}' is invalid.`,
+          });
+          continue;
+        }
+        const normArt = normalizeRelPath(art.path);
+        if (seenArt.has(normArt)) {
+          failed = true;
+          findings.push({
+            code: "EXTERNAL_PACK_MANIFEST_MISMATCH",
+            severity: "error",
+            subject: normArt,
+            message: `External pack '${binding.pack_id}' duplicate artifact path '${normArt}'.`,
+          });
+          continue;
+        }
+        seenArt.add(normArt);
+        if (typeof art.sha256 !== "string" || !BARE_SHA256_PATTERN.test(art.sha256)) {
+          failed = true;
+          findings.push({
+            code: "EXTERNAL_PACK_MANIFEST_MISMATCH",
+            severity: "error",
+            subject: normArt,
+            message: `External pack '${binding.pack_id}' artifact '${normArt}' declares invalid sha256.`,
+          });
+          continue;
+        }
+        const artAbs = path.join(packDir, normArt);
+        try {
+          const artStat = statSync(artAbs);
+          const artReal = realpathSync(artAbs);
+          if (!artStat.isFile() || !isStrictlyInsideRealDir(artReal, packDirReal)) {
+            failed = true;
+            findings.push({
+              code: "EXTERNAL_PACK_MOUNT_ERROR",
+              severity: "error",
+              subject: normArt,
+              message: `External pack '${binding.pack_id}' artifact '${normArt}' is not a regular file inside pack boundary.`,
+            });
+            continue;
+          }
+          const actualArtSha = sha256Hex(readFileSync(artAbs));
+          if (actualArtSha !== art.sha256) {
+            failed = true;
+            findings.push({
+              code: "EXTERNAL_PACK_MANIFEST_MISMATCH",
+              severity: "error",
+              subject: normArt,
+              message: `External pack '${binding.pack_id}' artifact '${normArt}' SHA-256 mismatch.`,
+            });
+            continue;
+          }
+          artifacts.push([normArt, actualArtSha]);
+        } catch (err) {
+          failed = true;
+          findings.push({
+            code: getErrnoCode(err) === "ENOENT" ? "EXTERNAL_PACK_MANIFEST_MISMATCH" : "EXTERNAL_PACK_MOUNT_ERROR",
+            severity: "error",
+            subject: normArt,
+            message: `External pack '${binding.pack_id}' artifact '${normArt}' could not be read${formatErrnoSuffix(err)}.`,
+          });
+        }
+      }
+    }
+  }
+
+  if (failed) {
+    return { failed: true };
+  }
+  const canonicalLines: string[] = [
+    MANIFEST_V2_SCHEMA_VERSION,
+    `manifest\t${rawManifestSha256}`,
+    ...sortByRelPath(suites).map(([rel, digest]) => `suite\t${rel}\t${digest}`),
+    ...sortByRelPath(helpers).map(([rel, digest]) => `helper\t${rel}\t${digest}`),
+    ...sortByRelPath(artifacts).map(([rel, digest]) => `artifact\t${rel}\t${digest}`),
+  ];
+  const canonicalDigest = sha256Hex(Buffer.from(`${canonicalLines.join("\n")}\n`, "utf-8"));
+  return { failed: false, suiteCount: suites.length, manifestSha256: canonicalDigest };
+}
+
 function evaluateSingleExternalPackBinding(
   binding: ExternalPackBinding,
   shouldCheckMounts: boolean,
@@ -396,26 +737,18 @@ function evaluateSingleExternalPackBinding(
     }
 
     if (manifestBytes !== undefined) {
-      actualManifestSha256 = sha256Hex(manifestBytes);
-      if (
-        pinnedManifestSha256 !== undefined &&
-        actualManifestSha256 !== pinnedManifestSha256
-      ) {
-        failed = true;
-        findings.push({
-          code: "EXTERNAL_PACK_MANIFEST_MISMATCH",
-          severity: "error",
-          subject: manifestRel,
-          message: `External pack '${binding.pack_id}' manifest SHA-256 '${actualManifestSha256}' does not match pinned '${pinnedManifestSha256}'.`,
-        });
-      }
+      const rawManifestSha256 = sha256Hex(manifestBytes);
+      actualManifestSha256 = rawManifestSha256;
 
       let parsed:
-        | {
+        | ({
+            schema_version?: unknown;
             pack_id?: unknown;
             tier?: unknown;
             suites?: unknown;
-          }
+            suite_discovery?: unknown;
+            artifacts?: unknown;
+          } & Record<string, unknown>)
         | undefined;
       try {
         const rawParsed: unknown = JSON.parse(manifestBytes.toString("utf-8"));
@@ -429,10 +762,13 @@ function evaluateSingleExternalPackBinding(
           });
         } else {
           parsed = rawParsed as {
+            schema_version?: unknown;
             pack_id?: unknown;
             tier?: unknown;
             suites?: unknown;
-          };
+            suite_discovery?: unknown;
+            artifacts?: unknown;
+          } & Record<string, unknown>;
         }
       } catch {
         failed = true;
@@ -454,105 +790,47 @@ function evaluateSingleExternalPackBinding(
             message: `External pack manifest '${manifestRel}' metadata (${String(parsed.pack_id)}/${String(parsed.tier)}) mismatches binding (${binding.pack_id}/${binding.tier}).`,
           });
         }
-        if (!Array.isArray(parsed.suites) || parsed.suites.length === 0) {
+        const packDir = path.dirname(manifestAbs);
+        if (parsed.schema_version !== MANIFEST_V2_SCHEMA_VERSION) {
           failed = true;
+          actualManifestSha256 = undefined;
           findings.push({
             code: "EXTERNAL_PACK_MANIFEST_MISMATCH",
             severity: "error",
             subject: manifestRel,
-            message: `External pack '${binding.pack_id}' manifest '${manifestRel}' must declare a non-empty suites list.`,
+            message: `External pack '${binding.pack_id}' manifest '${manifestRel}' must declare schema_version '${MANIFEST_V2_SCHEMA_VERSION}'.`,
           });
         } else {
-          suiteCount = parsed.suites.length;
-          const packDir = path.dirname(manifestAbs);
-          for (const rawSuite of parsed.suites) {
-            if (!rawSuite || typeof rawSuite !== "object" || Array.isArray(rawSuite)) {
-              failed = true;
-              findings.push({
-                code: "EXTERNAL_PACK_MANIFEST_MISMATCH",
-                severity: "error",
-                subject: manifestRel,
-                message: `External pack '${binding.pack_id}' manifest '${manifestRel}' contains a non-object suite entry.`,
-              });
-              continue;
-            }
-            const suite = rawSuite as { path?: unknown; sha256?: unknown };
-            if (typeof suite.path !== "string" || !isSafeRelativeSubpath(suite.path)) {
-              failed = true;
-              findings.push({
-                code: "EXTERNAL_PACK_MANIFEST_MISMATCH",
-                severity: "error",
-                subject: manifestRel,
-                message: `External pack '${binding.pack_id}' manifest '${manifestRel}' contains invalid suite path '${String(suite.path)}'.`,
-              });
-              continue;
-            }
-            const declaredSuiteSha = suite.sha256;
-            if (
-              declaredSuiteSha !== undefined &&
-              declaredSuiteSha !== null &&
-              (typeof declaredSuiteSha !== "string" ||
-                !BARE_SHA256_PATTERN.test(declaredSuiteSha))
-            ) {
-              failed = true;
-              findings.push({
-                code: "EXTERNAL_PACK_MANIFEST_MISMATCH",
-                severity: "error",
-                subject: suite.path,
-                message: `External pack '${binding.pack_id}' suite '${suite.path}' declares an invalid sha256 value in '${manifestRel}'.`,
-              });
-              continue;
-            }
-            const suiteAbs = path.join(packDir, normalizeRelPath(suite.path));
-            let suiteBytes: Buffer | undefined;
-            try {
-              const suiteStat = statSync(suiteAbs);
-              if (!suiteStat.isFile()) {
-                failed = true;
-                findings.push({
-                  code: "EXTERNAL_PACK_MOUNT_ERROR",
-                  severity: "error",
-                  subject: suite.path,
-                  message: `External pack '${binding.pack_id}' suite '${suite.path}' declared in '${manifestRel}' is not a regular file.`,
-                });
-                continue;
-              }
-              if (typeof declaredSuiteSha === "string") {
-                suiteBytes = readFileSync(suiteAbs);
-              }
-            } catch (err) {
-              failed = true;
-              if (getErrnoCode(err) === "ENOENT") {
-                findings.push({
-                  code: "EXTERNAL_PACK_MANIFEST_MISMATCH",
-                  severity: "error",
-                  subject: suite.path,
-                  message: `External pack '${binding.pack_id}' suite '${suite.path}' declared in '${manifestRel}' is missing.`,
-                });
-              } else {
-                findings.push({
-                  code: "EXTERNAL_PACK_MOUNT_ERROR",
-                  severity: "error",
-                  subject: suite.path,
-                  message: `External pack '${binding.pack_id}' suite '${suite.path}' declared in '${manifestRel}' could not be read${formatErrnoSuffix(err)}.`,
-                });
-              }
-              continue;
-            }
-            if (suiteBytes !== undefined) {
-              const actualSuiteHash = sha256Hex(suiteBytes);
-              if (actualSuiteHash !== declaredSuiteSha) {
-                failed = true;
-                findings.push({
-                  code: "EXTERNAL_PACK_MANIFEST_MISMATCH",
-                  severity: "error",
-                  subject: suite.path,
-                  message: `External pack '${binding.pack_id}' suite '${suite.path}' SHA-256 '${actualSuiteHash}' mismatches manifest '${String(declaredSuiteSha)}'.`,
-                });
-              }
-            }
+          const v2Result = evaluateV2ManifestAndDiscover(
+            binding,
+            manifestRel,
+            packDir,
+            rawManifestSha256,
+            parsed,
+            findings,
+          );
+          if (v2Result.failed || !v2Result.manifestSha256) {
+            failed = true;
+            actualManifestSha256 = undefined;
+          } else {
+            suiteCount = v2Result.suiteCount;
+            actualManifestSha256 = v2Result.manifestSha256;
           }
         }
+      }
+
+      if (
+        pinnedManifestSha256 !== undefined &&
+        actualManifestSha256 !== undefined &&
+        actualManifestSha256 !== pinnedManifestSha256
+      ) {
+        failed = true;
+        findings.push({
+          code: "EXTERNAL_PACK_MANIFEST_MISMATCH",
+          severity: "error",
+          subject: manifestRel,
+          message: `External pack '${binding.pack_id}' manifest SHA-256 '${actualManifestSha256}' does not match pinned '${pinnedManifestSha256}'.`,
+        });
       }
     }
   }

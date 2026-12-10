@@ -11,6 +11,7 @@ import sqlite3
 import tempfile
 from collections.abc import Callable
 from contextlib import closing, contextmanager
+from contextvars import ContextVar
 from os import fsencode
 from pathlib import Path
 from random import uniform
@@ -23,9 +24,9 @@ from ..runtime.document_io import atomic_write_state_text, fsync_state_directory
 
 DATABASE = Path("peer-mailbox-v1/messages.sqlite3")
 PROVISIONED = DATABASE.parent.with_suffix(".initialized")
-# Callers may hold a Goal or request fence. Leave time for those other callers
-# when a different Goal owns the single SQLite writer.
-_LOCK_WAIT_SECONDS = 0.25
+# Only operations with a full fenced retry use the shorter wait. Request
+# publication and result writers still rely on SQLite's ordinary wait.
+_lock_wait_seconds = ContextVar("peer_mailbox_lock_wait_seconds", default=5.0)
 _QUERIES = json.loads(Path(__file__).with_name("peer_message_queries.json").read_text(encoding="utf-8"))
 _SCHEMA = """
 CREATE TABLE requests (
@@ -62,12 +63,19 @@ _Result = TypeVar("_Result")
 
 def retry_busy(attempt: Callable[[], _Result]) -> _Result:
     """Retry a complete attempt after its caller has released all fences."""
-    for delay in (0.02, 0.06, 0.12, 0.20):
+    def run_attempt() -> _Result:
+        token = _lock_wait_seconds.set(0.25)
         try:
             return attempt()
+        finally:
+            _lock_wait_seconds.reset(token)
+
+    for delay in (0.02, 0.06, 0.12, 0.20):
+        try:
+            return run_attempt()
         except PeerMailboxBusyError:
             sleep(uniform(delay / 2, delay))
-    return attempt()
+    return run_attempt()
 
 
 def _mark_provisioned(provisioned: Path, *, sync_existing: bool = False) -> None:
@@ -114,7 +122,7 @@ def _connection(path: Path, *, write: bool = False):
     filename = quote_from_bytes(fsencode(path.absolute()), safe="")
     try:
         connection = sqlite3.connect(
-            f"file:{filename}?mode={mode}", uri=True, timeout=_LOCK_WAIT_SECONDS,
+            f"file:{filename}?mode={mode}", uri=True, timeout=_lock_wait_seconds.get(),
         )
         with closing(connection) as db, db:
             if write:

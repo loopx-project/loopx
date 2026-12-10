@@ -251,27 +251,54 @@ function rejectRequestedEffects(value: unknown): void {
   }
 }
 
-export async function commitExecutionLossCloseout(value: unknown): Promise<JsonObject> {
-  const request = requireJsonObject(value, "administrative closeout request");
-  if (request.schema_version !== EXECUTION_LOSS_COMMIT_SCHEMA || request.execution_loss_closeout !== true)
-    reject("requires its explicit typed operation");
-  const permitted = ["schema_version", "execution_loss_closeout", "runtime_root", "identity", "goal_ref",
-    "source_admission", "registry_source", "locks", "intent", "control_writer_proof", "observed_at", "requested_effects", "dry_run"];
-  if (typeof request.dry_run !== "boolean") reject("requires an explicit preview or execution mode");
-  if (Object.keys(request).some(field => !permitted.includes(field))) reject("has unsupported requested effects");
-  rejectRequestedEffects(request.requested_effects ?? {});
-  const root = requireLocalAuthorityRuntimeRoot(request.runtime_root);
-  const binding = requireJsonObject(request.identity, "original identity");
-  const identity = settlementIdentity({goal_id: requireNonEmptyString(binding.goal_id, "goal_id"),
-    agent_id: requireNonEmptyString(binding.agent_id, "agent_id"), todo_id: requireNonEmptyString(binding.todo_id, "todo_id"),
-    turn_instance_id: requireNonEmptyString(binding.turn_instance_id, "turn_instance_id")});
-  if (!isDeepStrictEqual(binding, settlementIdentityPayload(identity))) reject("identity is not canonical");
-  const intent = decodeExecutionLossCloseoutIntent(request.intent);
-  const owner = parseQuotaAccountingOwner({goalRefValue: request.goal_ref,
-    sourceAdmissionValue: request.source_admission, runtimeRoot: root, goalId: identity.goal_id});
-  if (owner.kind === "alias" && (Object.hasOwn(request, "goal_ref") || Object.hasOwn(request, "source_admission")))
-    reject("legacy ownership requires absent exact-source fields");
-  const registrySource = requireJsonObject(request.registry_source, "registry source");
+export interface AdministrativeCloseoutArtifacts {
+  jsonPath: string;
+  markdownPath: string;
+  markdownBody: string;
+  requestDigest: string;
+  event: JsonObject;
+  record: JsonObject;
+  dryRunPreviewReplay?: JsonObject;
+}
+
+export interface AdministrativeCloseoutSpec {
+  operation: string;
+  root: string;
+  identity: ReturnType<typeof settlementIdentity>;
+  binding: JsonObject;
+  owner: QuotaAccountingOwner;
+  registrySource: JsonObject;
+  rawLocks: unknown;
+  dryRun: boolean;
+  includeOriginalPreparedReceipt: boolean;
+  onReplaySettled: (params: {
+    readback: JsonObject;
+    existing: JsonObject;
+    prior: JsonObject;
+    owner: QuotaAccountingOwner;
+  }) => JsonObject;
+  artifactPath: (runsDir: string, effectDigestHex: string) => string;
+  prepare: (params: {
+    snapshot: Awaited<ReturnType<typeof readQuotaSettlementSnapshot>>;
+    readback: JsonObject;
+    existing: JsonObject | null;
+    prior: JsonObject | null;
+    jsonPath: string;
+    markdownPath: string;
+    registrySha256: string;
+    registry: JsonObject;
+    reverifySources: () => void;
+  }) => Promise<{artifacts: AdministrativeCloseoutArtifacts}>;
+  buildReply: (params: {
+    readback: JsonObject;
+    record: JsonObject;
+    replayed: boolean;
+  }) => JsonObject;
+}
+
+/** Shared lock-witnessed, digest-fenced administrative closeout transaction. */
+export async function runAdministrativeCloseoutTransaction(spec: AdministrativeCloseoutSpec): Promise<JsonObject> {
+  const {root, identity, binding, owner, registrySource} = spec;
   const registryPath = resolve(requireNonEmptyString(registrySource.path, "registry path"));
   const lifetimeSources = registrySource.lifetime_sources ?? [];
   if (!Array.isArray(lifetimeSources) || lifetimeSources.length > 1
@@ -281,18 +308,17 @@ export async function commitExecutionLossCloseout(value: unknown): Promise<JsonO
     reject("registry differs from the original source admission");
   const indexPath = join(root, "goals", identity.goal_id, "runs", "index.jsonl");
   const eventPath = goalRolloutEventLogPath(root, identity.goal_id);
-  const artifact = join(dirname(indexPath), `execution-loss-${createHash("sha256").update(identity.effect_id).digest("hex")}`);
+  const artifact = spec.artifactPath(dirname(indexPath), createHash("sha256").update(identity.effect_id).digest("hex"));
   const jsonPath = `${artifact}.json`, markdownPath = `${artifact}.md`;
   const targets = [shadowMaintenanceLockPath(root, identity.goal_id), eventPath,
     ...(owner.kind === "alias" ? [indexPath, registryPath,
       ...upstream.map(source => requireNonEmptyString(source.path, "legacy source path"))] : [])]
     .map(path => resolve(path));
-  const requestDigest = canonicalAuthoritySha256({identity: binding, goal_ref: quotaGoalRef(owner), intent});
   const claims: FileMutationLockClaim[] = [];
   try {
-    if (!Array.isArray(request.locks) || request.locks.length !== targets.length)
+    if (!Array.isArray(spec.rawLocks) || spec.rawLocks.length !== targets.length)
       reject("requires the existing writer/lifetime lock handoff");
-    for (const [index, value] of request.locks.entries()) {
+    for (const [index, value] of spec.rawLocks.entries()) {
       const witness = requireJsonObject(value, "writer lock witness");
       if (resolve(String(witness.target)) !== targets[index]) reject("writer lock target differs");
       const token = requireNonEmptyString(witness.token, "lock token");
@@ -304,7 +330,8 @@ export async function commitExecutionLossCloseout(value: unknown): Promise<JsonO
     }
     return await withBorrowedQuotaAccountingOwner(owner, async () => {
       const registryBytes = readFileSync(registryPath);
-      if (digest(registryBytes) !== registrySource.sha256) reject("current registry changed");
+      const registrySha256 = digest(registryBytes);
+      if (registrySha256 !== registrySource.sha256) reject("current registry changed");
       // The existing registry codec validated this transport observation. Bind
       // it to complete bytes; exact-source absence cannot become a legacy alias.
       const document = JSON.parse(registryBytes.toString("utf8"));
@@ -345,31 +372,111 @@ export async function commitExecutionLossCloseout(value: unknown): Promise<JsonO
             || (sourceGoal[0]?.activation != null && jsonObject(sourceGoal[0].activation)?.state !== "active"))
           reject("legacy source Goal is unavailable or stopped");
       }
-      const authority = decodeTaskLeaseAuthority({handoff_mode: "hard_lease", todos: [],
-        registered_agent_candidates: [jsonObject(goal.coordination)?.registered_agents, goal.registered_agents,
-          jsonObject(goal.spawn_policy)?.registered_agents],
-        source_receipts: [{source_id: "registry", path: registryPath, state: "file", sha256: digest(registryBytes)}]});
       rows(indexPath); rows(eventPath);
       const indexDigest = digest(bytes(indexPath)), eventDigest = digest(bytes(eventPath));
       const snapshot = await readQuotaSettlementSnapshot(root, identity.goal_id);
-      const readback = readQuotaSettlementForAdmittedOwnerFromSnapshot({
+      const readbackArgs: JsonObject = {
         schema_version: QUOTA_SETTLEMENT_READBACK_REQUEST_SCHEMA, runtime_root: root,
-        goal_id: identity.goal_id, agent_id: identity.agent_id, todo_id: identity.todo_id,
+        goal_id: identity.goal_id, agent_id: identity.agent_id,
+        ...(identity.todo_id ? {todo_id: identity.todo_id} : {}),
+        ...(identity.replan_obligation_id ? {replan_obligation_id: identity.replan_obligation_id} : {}),
         turn_instance_id: identity.turn_instance_id, infer_turn_instance_id: false, allow_unbound_binding: false,
-      }, owner, snapshot, {includeOriginalPreparedReceipt: true});
-      const receipt = jsonObject(readback.original_prepared_receipt);
-      if (receipt === null) reject("the original Turn's positive prepared admission is unavailable");
-      requireQuotaOwnerProjection(owner, receipt.goal_ref, "original heartbeat receipt");
+      };
+      const readback = readQuotaSettlementForAdmittedOwnerFromSnapshot(
+        readbackArgs, owner, snapshot, {includeOriginalPreparedReceipt: spec.includeOriginalPreparedReceipt},
+      );
       if (jsonObject(readback.identity)?.failure != null) reject("original settlement identity could not be verified");
       const existingBytes = optionalBytes(jsonPath);
       let existing: JsonObject | null = null;
       if (existingBytes !== null) {
         try {existing = requireJsonObject(JSON.parse(existingBytes.toString("utf8")), "immutable closeout Run");}
-        catch {reject("immutable Run is empty or malformed", "execution_loss_commit_unknown");}
+        catch {reject("immutable Run is empty or malformed", `${spec.operation}_commit_unknown`);}
       }
+      const prior = jsonObject(readback.writeback_run);
+      if (existing && prior && readback.replay_phase === "settled") {
+        return spec.onReplaySettled({readback, existing, prior, owner});
+      }
+      const prepared = await spec.prepare({
+        snapshot, readback, existing, prior, jsonPath, markdownPath, registrySha256, registry,
+        reverifySources: () => {
+          if (digest(readFileSync(registryPath)) !== registrySource.sha256
+              || digest(bytes(indexPath)) !== indexDigest || digest(bytes(eventPath)) !== eventDigest)
+            reject("sources changed before administrative commit");
+          if (upstream.some(source => digest(readFileSync(String(source.path))) !== source.sha256))
+            reject("legacy source changed before administrative commit");
+          requireCurrentQuotaAccountingOwner(owner);
+        },
+      });
+      const {artifacts} = prepared;
+      if (spec.dryRun) {
+        return spec.buildReply({readback, record: artifacts.record, replayed: false});
+      }
+      if (!existing) {
+        immutableText(jsonPath, JSON.stringify(artifacts.record, null, 2) + "\n");
+      }
+      immutableText(markdownPath, artifacts.markdownBody);
+      const indexed = rows(indexPath).filter(row => jsonObject(row.settlement_identity)?.effect_id === identity.effect_id);
+      if (indexed.length > 1 || (indexed.length === 1 && !isDeepStrictEqual(indexed[0], artifacts.record)))
+        reject("indexed writeback differs", `${spec.operation}_commit_unknown`);
+      const recorded = rows(eventPath).filter(row => row.event_id === artifacts.event.event_id);
+      if (recorded.length > 1 || (recorded.length === 1 && !isDeepStrictEqual(recorded[0], artifacts.event)))
+        reject("refresh receipt differs", `${spec.operation}_commit_unknown`);
+      if (!indexed.length) appendJsonLineSync(indexPath, artifacts.record);
+      if (!recorded.length) appendJsonLineSync(eventPath, artifacts.event);
+      const finalSnapshot = await readQuotaSettlementSnapshot(root, identity.goal_id);
+      const final = readQuotaSettlementForAdmittedOwnerFromSnapshot(readbackArgs, owner, finalSnapshot);
+      if (final.replay_phase !== "settled") reject("durable no-spend readback is incomplete", `${spec.operation}_commit_unknown`);
+      return spec.buildReply({readback: final, record: artifacts.record, replayed: indexed.length === 1 && recorded.length === 1});
+    });
+  } finally {for (const claim of claims.reverse()) await releaseFileMutationLockClaim(claim);}
+}
+
+export async function commitExecutionLossCloseout(value: unknown): Promise<JsonObject> {
+  const request = requireJsonObject(value, "administrative closeout request");
+  if (request.schema_version !== EXECUTION_LOSS_COMMIT_SCHEMA || request.execution_loss_closeout !== true)
+    reject("requires its explicit typed operation");
+  const permitted = ["schema_version", "execution_loss_closeout", "runtime_root", "identity", "goal_ref",
+    "source_admission", "registry_source", "locks", "intent", "control_writer_proof", "observed_at", "requested_effects", "dry_run"];
+  if (typeof request.dry_run !== "boolean") reject("requires an explicit preview or execution mode");
+  if (Object.keys(request).some(field => !permitted.includes(field))) reject("has unsupported requested effects");
+  rejectRequestedEffects(request.requested_effects ?? {});
+  const root = requireLocalAuthorityRuntimeRoot(request.runtime_root);
+  const binding = requireJsonObject(request.identity, "original identity");
+  const identity = settlementIdentity({goal_id: requireNonEmptyString(binding.goal_id, "goal_id"),
+    agent_id: requireNonEmptyString(binding.agent_id, "agent_id"), todo_id: requireNonEmptyString(binding.todo_id, "todo_id"),
+    turn_instance_id: requireNonEmptyString(binding.turn_instance_id, "turn_instance_id")});
+  if (!isDeepStrictEqual(binding, settlementIdentityPayload(identity))) reject("identity is not canonical");
+  const intent = decodeExecutionLossCloseoutIntent(request.intent);
+  const owner = parseQuotaAccountingOwner({goalRefValue: request.goal_ref,
+    sourceAdmissionValue: request.source_admission, runtimeRoot: root, goalId: identity.goal_id});
+  if (owner.kind === "alias" && (Object.hasOwn(request, "goal_ref") || Object.hasOwn(request, "source_admission")))
+    reject("legacy ownership requires absent exact-source fields");
+  const registrySource = requireJsonObject(request.registry_source, "registry source");
+  const requestDigest = canonicalAuthoritySha256({identity: binding, goal_ref: quotaGoalRef(owner), intent});
+  return await runAdministrativeCloseoutTransaction({
+    operation: "execution_loss",
+    root,
+    identity,
+    binding,
+    owner,
+    registrySource,
+    rawLocks: request.locks,
+    dryRun: request.dry_run === true,
+    includeOriginalPreparedReceipt: true,
+    artifactPath: (runsDir, effectDigestHex) => join(runsDir, `execution-loss-${effectDigestHex}`),
+    onReplaySettled: ({readback, existing, prior, owner: settledOwner}) => {
+      if (jsonObject(existing.execution_loss_commit)?.request_sha256 !== requestDigest)
+        reject("intent differs from the original immutable Run", "committed_writeback_payload_conflict");
+      if (!isDeepStrictEqual(prior, existing))
+        reject("cannot replace the original writeback", "committed_writeback_payload_conflict");
+      return closeoutReply(readback, root, binding, prior, settledOwner, request.dry_run === true, true);
+    },
+    prepare: async ({readback, existing, prior, jsonPath, markdownPath, registrySha256, registry, reverifySources}) => {
+      const receipt = jsonObject(readback.original_prepared_receipt);
+      if (receipt === null) reject("the original Turn's positive prepared admission is unavailable");
+      requireQuotaOwnerProjection(owner, receipt.goal_ref, "original heartbeat receipt");
       if (existing && jsonObject(existing.execution_loss_commit)?.request_sha256 !== requestDigest)
         reject("intent differs from the original immutable Run", "committed_writeback_payload_conflict");
-      const prior = jsonObject(readback.writeback_run);
       if (prior && (!existing || !isDeepStrictEqual(prior, existing)))
         reject("cannot replace the original writeback", "committed_writeback_payload_conflict");
       if (readback.spend_run != null || readback.spend_event != null || readback.completion_event != null
@@ -377,21 +484,20 @@ export async function commitExecutionLossCloseout(value: unknown): Promise<JsonO
         reject("cannot erase business completion or a committed debit");
       if (!existing && (readback.replay_phase !== "open" || jsonObject(readback.progress)?.state !== "writeback_required"))
         reject("requires the original unclosed first writeback");
-      if (existing && prior && readback.replay_phase === "settled") {
-        return closeoutReply(readback, root, binding, prior, owner, request.dry_run === true, true);
-      }
+      const goals = requireJsonObject({goals: registry.goals}, "registry").goals as JsonObject[];
+      const goal = goals.find(g => jsonObject(g)?.id === identity.goal_id)!;
+      const authority = decodeTaskLeaseAuthority({handoff_mode: "hard_lease", todos: [],
+        registered_agent_candidates: [jsonObject(goal.coordination)?.registered_agents, goal.registered_agents,
+          jsonObject(goal.spawn_policy)?.registered_agents],
+        source_receipts: [{source_id: "registry", path: resolve(requireNonEmptyString(registrySource.path, "registry path")),
+          state: "file", sha256: registrySha256}]});
       await requireShadowPrimaryWriteAllowed(root, identity.goal_id);
       const store = await openRuntimeAuthorityStore(root, identity.goal_id, {});
       if (!(store instanceof FileAuthorityStore) && !(store instanceof SqliteAuthorityStore))
         reject("supports only the existing File and SQLite provider fences");
-      const result = await store.withCheckpointHead((head, providerIdentity) => {
-        // No await from current canonical head through all durable writes.
-        if (digest(readFileSync(registryPath)) !== registrySource.sha256
-            || digest(bytes(indexPath)) !== indexDigest || digest(bytes(eventPath)) !== eventDigest)
-          reject("sources changed before administrative commit");
-        if (upstream.some(source => digest(readFileSync(String(source.path))) !== source.sha256))
-          reject("legacy source changed before administrative commit");
-        requireCurrentQuotaAccountingOwner(owner);
+      let artifacts: AdministrativeCloseoutArtifacts | undefined;
+      await store.withCheckpointHead((head, providerIdentity) => {
+        reverifySources();
         const projection = indexCoordinationProjection(head.head, identity.goal_id);
         if (head.head.handoff_mode !== "hard_lease") reject("requires original hard-lease authority");
         const qualification = qualifyReceiptBoundExecutionLossCloseout({
@@ -419,11 +525,9 @@ export async function commitExecutionLossCloseout(value: unknown): Promise<JsonO
             execution_loss_commit: {schema_version: EXECUTION_LOSS_COMMIT_SCHEMA, request_sha256: requestDigest,
               original_receipt_sha256: canonicalAuthoritySha256(receipt), event}};
         };
-        if (request.dry_run === true) return {record: buildRun(qualification, request.observed_at), preview: true};
         let record = existing;
         if (!record) {
           record = buildRun(qualification, request.observed_at);
-          immutableText(jsonPath, JSON.stringify(record, null, 2) + "\n");
         } else {
           const frozen = jsonObject(record.execution_loss_closeout);
           if (!frozen || !isExecutionLossCloseout(frozen, identity.todo_id)
@@ -441,29 +545,18 @@ export async function commitExecutionLossCloseout(value: unknown): Promise<JsonO
             || jsonObject(event.details)?.settlement_effect_id !== identity.effect_id
             || !isDeepStrictEqual(jsonObject(event.details)?.execution_loss_closeout, record.execution_loss_closeout))
           reject("immutable refresh receipt is invalid", "execution_loss_commit_unknown");
-        immutableText(markdownPath, `# Administrative execution-loss closeout\n\nTurn: ${identity.turn_instance_id}\nNo delivery, completion or quota spend.\n`);
-        const indexed = rows(indexPath).filter(row => jsonObject(row.settlement_identity)?.effect_id === identity.effect_id);
-        if (indexed.length > 1 || (indexed.length === 1 && !isDeepStrictEqual(indexed[0], record)))
-          reject("indexed writeback differs", "execution_loss_commit_unknown");
-        const recorded = rows(eventPath).filter(row => row.event_id === event.event_id);
-        if (recorded.length > 1 || (recorded.length === 1 && !isDeepStrictEqual(recorded[0], event)))
-          reject("refresh receipt differs", "execution_loss_commit_unknown");
-        if (!indexed.length) appendJsonLineSync(indexPath, record);
-        if (!recorded.length) appendJsonLineSync(eventPath, event);
-        return {record, replayed: indexed.length === 1 && recorded.length === 1};
+        artifacts = {
+          jsonPath, markdownPath, requestDigest, event, record,
+          markdownBody: `# Administrative execution-loss closeout\n\nTurn: ${identity.turn_instance_id}\nNo delivery, completion or quota spend.\n`,
+        };
+        return {ok: true};
       });
-      if (result.preview === true) {
-        return closeoutReply(readback, root, binding, requireJsonObject(result.record, "preview Run"), owner, true, false);
-      }
-      const finalSnapshot = await readQuotaSettlementSnapshot(root, identity.goal_id);
-      const final = readQuotaSettlementForAdmittedOwnerFromSnapshot({schema_version: QUOTA_SETTLEMENT_READBACK_REQUEST_SCHEMA,
-        runtime_root: root, goal_id: identity.goal_id, agent_id: identity.agent_id, todo_id: identity.todo_id,
-        turn_instance_id: identity.turn_instance_id, infer_turn_instance_id: false, allow_unbound_binding: false}, owner, finalSnapshot);
-      if (final.replay_phase !== "settled") reject("durable no-spend readback is incomplete", "execution_loss_commit_unknown");
-      return closeoutReply(final, root, binding, requireJsonObject(result.record, "closeout Run"), owner, false,
-        result.replayed === true);
-    });
-  } finally {for (const claim of claims.reverse()) await releaseFileMutationLockClaim(claim);}
+      if (!artifacts) reject("failed to prepare administrative closeout artifacts", "execution_loss_commit_unknown");
+      return {artifacts};
+    },
+    buildReply: ({readback, record, replayed}) =>
+      closeoutReply(readback, root, binding, record, owner, request.dry_run === true, replayed),
+  });
 }
 
 function closeoutReply(readback: JsonObject, root: string, binding: JsonObject,

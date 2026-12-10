@@ -242,7 +242,7 @@ def stage_turn_decision_capture(
     host_kind = host.get("kind") if isinstance(host, Mapping) else None
     reader_admitted = current and (
         local_capture_reader or host_kind == "generic-cli"
-        or host_kind == "oar"
+        or host_kind in ("oar", "ark-managed-agent")
         or (isinstance(host_kind, str) and host_kind in ("codex-cli", "codex-app-server", "dsh")
             and host_supports_capability(host_kind, "local_file_pointer_read"))
     )
