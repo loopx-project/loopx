@@ -965,9 +965,7 @@ def execute_turn_run_once(
         )
         dispatch_operation = wiring.dispatch_operation
 
-        from ..capabilities.explore.turn_research_hooks import (
-            resolve_turn_execution_config_for_goal,
-        )
+        from ..capabilities.turn_execution_config import resolve_turn_execution_config_for_goal
 
         resolved_exec_config = (
             dict(turn_execution_config)
