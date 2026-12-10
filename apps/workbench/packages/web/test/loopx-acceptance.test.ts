@@ -1598,3 +1598,133 @@ test('GoalResearch progressively discloses multi-point Yardstick fidelity, front
     globalThis.fetch = saved;
   }
 });
+
+test('GoalResearch Yardstick fidelity distinguishes unpaired single-arm diagnostics, true gate failures, and mixed 3-point ABBA histories', async () => {
+  const { GoalResearch, summarizeYardstickFidelity } = await import('../src/components/GoalResearch');
+  const { parseObservation } = await import('../src/loopx/acceptance');
+  const { t } = await import('../src/i18n');
+  const saved = globalThis.fetch;
+  let renderer: ReactTestRenderer | undefined;
+
+  globalThis.fetch = async () => Response.json({
+    ok: true,
+    goal_id: 'g-fid-3way',
+    items: [],
+    total: 0,
+    next_cursor: null,
+  });
+
+  const buildObs = (history: Array<Record<string, unknown>>, bestValue: number | null, bestRef: string | null) =>
+    parseObservation({
+      schema_version: 'goal_acceptance_observation_projection_v0',
+      goal_id: 'g-fid-3way',
+      coverage: 'partial',
+      goal_acceptance_contract: {
+        acceptance_tree: {
+          schema_version: 'loopx_goal_acceptance_tree_v0',
+          goal_id: 'g-fid-3way',
+          revision: 3,
+          digest: 'd'.repeat(64),
+          objective: 'Reduce query latency < 20ms',
+          capability_profile: {
+            active_tier: 'auto_escalated',
+            first_screen_mode: 'climbing_curve',
+            paired_abba_active: true,
+            out_of_tree_seal_active: false,
+            l4_stall_branching_active: false,
+            workspace_provider: 'local_git_worktree',
+          },
+          milestone_status: bestValue !== null ? 'ratchet_promoted' : 'gates_verified',
+          gates: [
+            { id: 'g-correct', kind: 'gate', title: 'Correctness passes', tier: 'default_on', verdict: 'passed', threshold: null, counterexample_ref: null, sealed_holdout_ref: null, external_pack_id: null, added_by: 'cold_start' },
+          ],
+          metrics: [{
+            id: 'm-lat',
+            kind: 'metric',
+            title: 'Query Latency',
+            metric: 'latency_ms',
+            unit: 'ms',
+            higher_is_better: false,
+            primary: true,
+            prerequisite_gate_ids: ['g-correct'],
+            runner_strategy: 'paired_abba',
+            sealed_holdout_ref: null,
+            ratchet: { baseline_value: bestValue, best_value: bestValue, best_candidate_ref: bestRef, best_turn_index: bestValue !== null ? 2 : null, consecutive_stall_count: 0, l4_counterfactual_escalated: false },
+            history,
+          }],
+          pending_owner_gate: null,
+        },
+      },
+    });
+
+  try {
+    // 1. Candidate-only diagnostic (single_shot + diagnostic_only, failing_gate_ids=[], future strategy=paired_abba):
+    // MUST NOT claim paired ABBA already executed and MUST NOT claim a gate failed!
+    const obsUnpaired = buildObs([
+      { turn_index: 0, candidate_ref: 'cand-no-base', value: 11.0, status: 'diagnostic_only', runner_strategy: 'single_shot', recorded_at: '2026-12-10T12:00:00Z', failing_gate_ids: [] },
+    ], null, null);
+    const sumUnpaired = summarizeYardstickFidelity(obsUnpaired!.contract!.acceptanceTree!);
+    assert.equal(sumUnpaired.pairedAbbaActive, false);
+    assert.equal(sumUnpaired.pairedAbbaRequired, true);
+    assert.deepEqual(sumUnpaired.voidedDiagnosticRefs, []);
+    assert.deepEqual(sumUnpaired.unpairedDiagnosticRefs, ['cand-no-base']);
+
+    const makeGoal = (obs: ReturnType<typeof parseObservation>): LoopxGoal => ({
+      goalId: 'g-fid-3way',
+      title: '3-Way Fidelity Goal',
+      status: 'active',
+      activationState: 'active',
+      objective: 'Reduce query latency < 20ms',
+      parentId: null,
+      agents: [],
+      lifecyclePhase: null,
+      updatedAt: null,
+      acceptance: obs ?? undefined,
+    });
+
+    await act(async () => {
+      renderer = create(React.createElement(GoalResearch, { goalId: 'g-fid-3way', machineAvailable: false, goal: makeGoal(obsUnpaired) }));
+      await tick();
+    });
+    const textUnpaired = nodeText(renderer!.root.findByProps({ 'data-testid': 'research-yardstick-fidelity' }));
+    assert.ok(textUnpaired.includes(t('loopx.research.fidelity.samplingPendingAbba')));
+    assert.ok(!textUnpaired.includes(t('loopx.research.fidelity.samplingAbba')));
+    assert.ok(textUnpaired.includes(t('loopx.research.fidelity.cliffClean')));
+    assert.match(textUnpaired, /cand-no-base/);
+    assert.match(textUnpaired, /--baseline-cwd/);
+
+    // 2. True gate failure (failing_gate_ids=['g-correct']) reports gate-voided point accurately
+    const obsGateFail = buildObs([
+      { turn_index: 0, candidate_ref: 'cand-gate-broken', value: 8.5, status: 'diagnostic_only', runner_strategy: 'single_shot', recorded_at: '2026-12-10T12:05:00Z', failing_gate_ids: ['g-correct'] },
+    ], null, null);
+    const sumGateFail = summarizeYardstickFidelity(obsGateFail!.contract!.acceptanceTree!);
+    assert.deepEqual(sumGateFail.voidedDiagnosticRefs, ['cand-gate-broken']);
+    assert.deepEqual(sumGateFail.unpairedDiagnosticRefs, []);
+
+    // 3. Mixed 3-point history (unpaired single-arm diagnostic + true gate failure + valid 2-arm paired_abba promotion):
+    // Reports paired ABBA observed, counts ONLY cand-gate-broken as gate-failed, and keeps cand-no-base under unpaired diagnostics!
+    const obsMixed = buildObs([
+      { turn_index: 0, candidate_ref: 'cand-no-base', value: 11.0, status: 'diagnostic_only', runner_strategy: 'single_shot', recorded_at: '2026-12-10T12:00:00Z', failing_gate_ids: [] },
+      { turn_index: 1, candidate_ref: 'cand-gate-broken', value: 8.5, status: 'diagnostic_only', runner_strategy: 'paired_abba', recorded_at: '2026-12-10T12:05:00Z', failing_gate_ids: ['g-correct'] },
+      { turn_index: 2, candidate_ref: 'cand-valid-abba', value: 10.2, status: 'promoted', runner_strategy: 'paired_abba', recorded_at: '2026-12-10T12:10:00Z', failing_gate_ids: [] },
+    ], 10.2, 'cand-valid-abba');
+    const sumMixed = summarizeYardstickFidelity(obsMixed!.contract!.acceptanceTree!);
+    assert.equal(sumMixed.pairedAbbaActive, true);
+    assert.equal(sumMixed.promotedPoints, 1);
+    assert.equal(sumMixed.totalPoints, 3);
+    assert.deepEqual(sumMixed.voidedDiagnosticRefs, ['cand-gate-broken']);
+    assert.deepEqual(sumMixed.unpairedDiagnosticRefs, ['cand-no-base']);
+
+    await act(async () => {
+      renderer!.update(React.createElement(GoalResearch, { goalId: 'g-fid-3way', machineAvailable: false, goal: makeGoal(obsMixed) }));
+      await tick();
+    });
+    const textMixed = nodeText(renderer!.root.findByProps({ 'data-testid': 'research-yardstick-fidelity' }));
+    assert.ok(textMixed.includes(t('loopx.research.fidelity.samplingAbba')));
+    assert.ok(textMixed.includes(t('loopx.research.fidelity.cliffVoided', 1, 'cand-gate-broken')));
+    assert.ok(textMixed.includes(t('loopx.research.fidelity.unpairedDiagnostic', 1, 'cand-no-base')));
+  } finally {
+    await act(async () => renderer?.unmount());
+    globalThis.fetch = saved;
+  }
+});

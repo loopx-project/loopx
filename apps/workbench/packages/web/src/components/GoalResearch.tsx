@@ -825,31 +825,42 @@ function ExploreResearch({
 
 export interface YardstickFidelitySummary {
   pairedAbbaActive: boolean;
+  pairedAbbaRequired: boolean;
   sealedHoldoutCount: number;
   externalPackCount: number;
   promotedPoints: number;
   totalPoints: number;
   voidedDiagnosticRefs: string[];
+  unpairedDiagnosticRefs: string[];
   bestCandidateRef: string | null;
   branchingRecommended: boolean;
 }
 
 /** Pure projection of multi-point Yardstick fidelity, M1 frontier-bias cliff protection, and counterfactual continuation anchor. */
 export function summarizeYardstickFidelity(tree: AcceptanceTreeView): YardstickFidelitySummary {
-  const pairedAbbaActive =
-    tree.pairedAbbaActive
-    || tree.metrics.some(m => m.runnerStrategy === 'paired_abba' || m.history.some(pt => pt.runnerStrategy === 'paired_abba'));
+  const pairedAbbaObserved = tree.metrics.some(m =>
+    m.history.some(pt => pt.runnerStrategy === 'paired_abba'),
+  );
+  const pairedAbbaRequired =
+    tree.pairedAbbaActive || tree.metrics.some(m => m.runnerStrategy === 'paired_abba');
   const sealedHoldoutCount =
     tree.gates.filter(g => g.sealedHoldout).length + tree.metrics.filter(m => m.sealedHoldout).length;
   const externalPackIds = new Set(tree.gates.map(g => g.externalPackId).filter((id): id is string => Boolean(id)));
   let promotedPoints = 0;
   let totalPoints = 0;
   const voidedSet = new Set<string>();
+  const unpairedSet = new Set<string>();
   for (const metric of tree.metrics) {
     for (const pt of metric.history) {
       totalPoints += 1;
       if (pt.status === 'promoted') promotedPoints += 1;
-      if (pt.status === 'diagnostic_only') voidedSet.add(pt.candidateRef);
+      if (pt.status === 'diagnostic_only') {
+        if (pt.failingGateIds.length > 0) {
+          voidedSet.add(pt.candidateRef);
+        } else {
+          unpairedSet.add(pt.candidateRef);
+        }
+      }
     }
   }
   const primary = tree.metrics.find(m => m.primary) ?? tree.metrics[0] ?? null;
@@ -860,12 +871,14 @@ export function summarizeYardstickFidelity(tree: AcceptanceTreeView): YardstickF
     || tree.turnGuidance?.kind === 'stalled_l4_branching'
     || tree.metrics.some(m => m.l4Escalated);
   return {
-    pairedAbbaActive,
+    pairedAbbaActive: pairedAbbaObserved,
+    pairedAbbaRequired,
     sealedHoldoutCount,
     externalPackCount: externalPackIds.size,
     promotedPoints,
     totalPoints,
     voidedDiagnosticRefs: [...voidedSet],
+    unpairedDiagnosticRefs: [...unpairedSet],
     bestCandidateRef,
     branchingRecommended,
   };
@@ -875,7 +888,9 @@ function ResearchYardstickFidelity({ tree }: { tree: AcceptanceTreeView }) {
   const summary = useMemo(() => summarizeYardstickFidelity(tree), [tree]);
   const samplingLabel = summary.pairedAbbaActive
     ? t('loopx.research.fidelity.samplingAbba')
-    : t('loopx.research.fidelity.samplingSingle');
+    : summary.pairedAbbaRequired
+      ? t('loopx.research.fidelity.samplingPendingAbba')
+      : t('loopx.research.fidelity.samplingSingle');
   return (
     <details className="goal-research-provenance goal-research-fidelity" data-testid="research-yardstick-fidelity">
       <summary>
@@ -892,6 +907,9 @@ function ResearchYardstickFidelity({ tree }: { tree: AcceptanceTreeView }) {
             {summary.voidedDiagnosticRefs.length > 0
               ? t('loopx.research.fidelity.cliffVoided', summary.voidedDiagnosticRefs.length, summary.voidedDiagnosticRefs.join(', '))
               : t('loopx.research.fidelity.cliffClean')}
+            {summary.unpairedDiagnosticRefs.length > 0
+              ? ` · ${t('loopx.research.fidelity.unpairedDiagnostic', summary.unpairedDiagnosticRefs.length, summary.unpairedDiagnosticRefs.join(', '))}`
+              : ''}
           </dd>
         </div>
         <div>

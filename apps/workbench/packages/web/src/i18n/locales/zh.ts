@@ -4762,6 +4762,7 @@ export const zh = {
   'loopx.research.fidelity.toggle': (sampling: string, promoted: number, total: number) =>
     `标尺保真度与续跑证据 · ${sampling} · ${promoted}/${total} 个有效推进点`,
   'loopx.research.fidelity.samplingSingle': '单次测量',
+  'loopx.research.fidelity.samplingPendingAbba': '单臂诊断采样（后续晋升需 ABBA 配对基线）',
   'loopx.research.fidelity.samplingAbba': 'ABBA 同父交替配对采样',
   'loopx.research.fidelity.holdoutLabel': '评估隔离与盲测',
   'loopx.research.fidelity.holdoutValue': (sealed: number, externalPacks: number) =>
@@ -4770,6 +4771,8 @@ export const zh = {
   'loopx.research.fidelity.cliffClean': '全部已记录测量均通过前置门禁，无作废虚高点',
   'loopx.research.fidelity.cliffVoided': (count: number, refs: string) =>
     `已拦截 ${count} 个前置门禁未过的虚高/诊断点（${refs}），未计入最优棘轮`,
+  'loopx.research.fidelity.unpairedDiagnostic': (count: number, refs: string) =>
+    `另有 ${count} 次高抖动单臂采样（${refs}）未提供 --baseline-cwd 独立基线，仅作诊断不推进棘轮`,
   'loopx.research.fidelity.checkpointLabel': '同检查点反事实续跑',
   'loopx.research.fidelity.checkpointReady': (ref: string) => `当前已验证最优基点：${ref}`,
   'loopx.research.fidelity.checkpointBranching': (ref: string) =>

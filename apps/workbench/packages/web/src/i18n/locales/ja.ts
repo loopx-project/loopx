@@ -4760,6 +4760,7 @@ export const ja: Messages = {
   'loopx.research.fidelity.toggle': (sampling: string, promoted: number, total: number) =>
     `尺度忠実度と反事実継続 · ${sampling} · 有効推進 ${promoted}/${total}`,
   'loopx.research.fidelity.samplingSingle': '単発計測',
+  'loopx.research.fidelity.samplingPendingAbba': '単腕診断計測（昇格には ABBA ペアベースラインが必要）',
   'loopx.research.fidelity.samplingAbba': 'ABBA ペア交互サンプリング',
   'loopx.research.fidelity.holdoutLabel': '評価隔離とホールドアウト',
   'loopx.research.fidelity.holdoutValue': (sealed: number, externalPacks: number) =>
@@ -4768,6 +4769,8 @@ export const ja: Messages = {
   'loopx.research.fidelity.cliffClean': '全計測が前提ゲートを通過（無効化されたスパイクなし）',
   'loopx.research.fidelity.cliffVoided': (count: number, refs: string) =>
     `前提ゲート未通過の診断点 ${count} 件（${refs}）を最良ラチェットから除外`,
+  'loopx.research.fidelity.unpairedDiagnostic': (count: number, refs: string) =>
+    `ほか高ジッター単腕計測 ${count} 件（${refs}）は独立 --baseline-cwd 未指定のため診断のみ`,
   'loopx.research.fidelity.checkpointLabel': '同一チェックポイント反事実継続',
   'loopx.research.fidelity.checkpointReady': (ref: string) => `検証済み最良チェックポイント：${ref}`,
   'loopx.research.fidelity.checkpointBranching': (ref: string) =>

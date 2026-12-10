@@ -4765,6 +4765,7 @@ export const en: Messages = {
   'loopx.research.fidelity.toggle': (sampling: string, promoted: number, total: number) =>
     `Yardstick fidelity & continuation · ${sampling} · ${promoted}/${total} promoted checkpoints`,
   'loopx.research.fidelity.samplingSingle': 'Single-shot measurement',
+  'loopx.research.fidelity.samplingPendingAbba': 'Single-arm diagnostic (paired ABBA baseline required next)',
   'loopx.research.fidelity.samplingAbba': 'Paired ABBA anti-jitter sampling',
   'loopx.research.fidelity.holdoutLabel': 'Holdout & isolation',
   'loopx.research.fidelity.holdoutValue': (sealed: number, externalPacks: number) =>
@@ -4773,6 +4774,8 @@ export const en: Messages = {
   'loopx.research.fidelity.cliffClean': 'All recorded measurements passed prerequisite gates; zero voided spikes',
   'loopx.research.fidelity.cliffVoided': (count: number, refs: string) =>
     `Withheld ${count} gate-failed diagnostic ${count === 1 ? 'point' : 'points'} (${refs}) from advancing the best-so-far frontier`,
+  'loopx.research.fidelity.unpairedDiagnostic': (count: number, refs: string) =>
+    `${count} high-jitter single-arm ${count === 1 ? 'reading' : 'readings'} (${refs}) lacked a distinct --baseline-cwd baseline and stayed diagnostic-only`,
   'loopx.research.fidelity.checkpointLabel': 'Same-checkpoint counterfactual continuation',
   'loopx.research.fidelity.checkpointReady': (ref: string) => `Verified best checkpoint anchor: ${ref}`,
   'loopx.research.fidelity.checkpointBranching': (ref: string) =>
