@@ -16,9 +16,16 @@ OV_MANAGED_TURN_MEMORY_TYPES: tuple[str, ...] = ("profile", "entities", "events"
 class OpenVikingTransportError(RuntimeError):
     """Typed, secret-redacted error raised by OpenViking HTTP operations."""
 
-    def __init__(self, message: str, *, status_code: int | None = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int | None = None,
+        outcome_uncertain: bool = False,
+    ) -> None:
         super().__init__(message)
         self.status_code = status_code
+        self.outcome_uncertain = outcome_uncertain
 
 
 def _redact_secret(text: str, secret: str | None) -> str:
@@ -60,11 +67,15 @@ class OpenVikingManagedTurnClient:
         path: str,
         *,
         body: Mapping[str, Any] | None = None,
+        extra_headers: Mapping[str, str] | None = None,
         timeout_seconds: float = 3.0,
     ) -> dict[str, Any]:
         url = f"{self.service_url}{path}"
         data = json.dumps(dict(body), ensure_ascii=False).encode("utf-8") if body is not None else None
-        req = urllib.request.Request(url, data=data, headers=self._headers(), method=method)
+        headers = self._headers()
+        if extra_headers:
+            headers.update(extra_headers)
+        req = urllib.request.Request(url, data=data, headers=headers, method=method)
         try:
             with urllib.request.urlopen(req, timeout=max(0.2, float(timeout_seconds))) as resp:
                 raw = resp.read(262144).decode("utf-8", errors="replace")
@@ -78,19 +89,25 @@ class OpenVikingManagedTurnClient:
             raise OpenVikingTransportError(
                 f"OpenViking {method} {path} returned {exc.code}: {_redact_secret(detail, self._api_key)}",
                 status_code=int(exc.code),
+                outcome_uncertain=False,
             ) from exc
         except (urllib.error.URLError, TimeoutError, http.client.HTTPException, OSError) as exc:
             raise OpenVikingTransportError(
-                f"OpenViking {method} {path} failed: {_redact_secret(str(exc), self._api_key)}"
+                f"OpenViking {method} {path} failed: {_redact_secret(str(exc), self._api_key)}",
+                outcome_uncertain=(method.upper() == "POST"),
             ) from exc
         try:
             parsed = json.loads(raw)
         except ValueError as exc:
             raise OpenVikingTransportError(
-                f"OpenViking {method} {path} returned non-JSON payload"
+                f"OpenViking {method} {path} returned non-JSON payload",
+                outcome_uncertain=(method.upper() == "POST"),
             ) from exc
         if not isinstance(parsed, dict):
-            raise OpenVikingTransportError(f"OpenViking {method} {path} returned non-object JSON")
+            raise OpenVikingTransportError(
+                f"OpenViking {method} {path} returned non-object JSON",
+                outcome_uncertain=(method.upper() == "POST"),
+            )
         return parsed
 
     def resolve_namespace(self, *, timeout_seconds: float = 3.0) -> str:
@@ -140,14 +157,17 @@ class OpenVikingManagedTurnClient:
         *,
         role: str,
         content: str,
+        idempotency_key: str | None = None,
         timeout_seconds: float = 5.0,
     ) -> dict[str, Any]:
         """Append one observable inbound/outbound summary without peer_id."""
         quoted = urllib.parse.quote(session_id, safe="")
+        extra = {"X-Idempotency-Key": idempotency_key} if idempotency_key else None
         res = self._request_json(
             "POST",
             f"/api/v1/sessions/{quoted}/messages",
             body={"role": role, "content": content},
+            extra_headers=extra,
             timeout_seconds=timeout_seconds,
         )
         result = res.get("result")

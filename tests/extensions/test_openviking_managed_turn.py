@@ -457,3 +457,128 @@ def test_openviking_plugin_unifies_turn_context_post_settlement_and_quota_spend(
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_openviking_sync_partial_503_retry_and_ambiguous_lost_response_no_duplicate_writes(tmp_path: Path) -> None:
+    """Partial 503 retries only the missing step; lost responses after commit halt automatic replay."""
+    clear_managed_turn_memory_cache()
+    create_calls = [0]
+    recorded_roles: list[str] = []
+    recorded_keys: list[str | None] = []
+    fail_first_assistant = [True]
+    drop_after_commit_next_user = [False]
+
+    class PartialFaultHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+        def _json(self, code: int, payload: dict[str, Any]) -> None:
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self) -> None:  # noqa: N802
+            if urlparse(self.path).path == "/health":
+                self._json(200, {"status": "ok", "account_id": "acct-fault", "user_id": "owner"})
+                return
+            self._json(404, {"error": "not found"})
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length") or "0")
+            body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+            parsed = urlparse(self.path)
+            if parsed.path == "/api/v1/sessions":
+                create_calls[0] += 1
+                self._json(200, {"result": {"session_id": body["session_id"]}})
+                return
+            if parsed.path.endswith("/messages"):
+                role = str(body.get("role") or "")
+                if role == "assistant" and fail_first_assistant[0]:
+                    fail_first_assistant[0] = False
+                    self._json(503, {"error": "transient backend overload"})
+                    return
+                recorded_roles.append(role)
+                recorded_keys.append(self.headers.get("X-Idempotency-Key"))
+                if role == "user" and drop_after_commit_next_user[0]:
+                    drop_after_commit_next_user[0] = False
+                    # Upstream committed the write, then dropped the socket before replying.
+                    self.close_connection = True
+                    return
+                self._json(200, {"result": {"ok": True}})
+                return
+            self._json(404, {"error": "not found"})
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), PartialFaultHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    host, port = server.server_address
+    try:
+        _write_machine_config(tmp_path)
+        _write_credentials(tmp_path, service_url=f"http://{host}:{port}", account_id="acct-fault")
+
+        # Case 1: create_session + user succeed, assistant gets 503 -> retry sends ONLY assistant.
+        first = sync_managed_turn_memory(
+            runtime_root=tmp_path,
+            goal_id="g-fault",
+            agent_id="a-fault",
+            epoch="ep-fault",
+            turn_key="tk-partial-1",
+            inbound_summary="First step succeeds",
+            outbound_summary="Second step fails with 503 first time",
+        )
+        assert first["status"] == "unavailable"
+        assert first["appended"] == 1
+        assert first["external_writes_performed"] is True
+        assert create_calls[0] == 1
+        assert recorded_roles == ["user"]
+
+        retry = sync_managed_turn_memory(
+            runtime_root=tmp_path,
+            goal_id="g-fault",
+            agent_id="a-fault",
+            epoch="ep-fault",
+            turn_key="tk-partial-1",
+            inbound_summary="First step succeeds",
+            outbound_summary="Second step fails with 503 first time",
+        )
+        assert retry["status"] == "synced"
+        assert retry["appended"] == 1
+        assert create_calls[0] == 1, "session creation must not be replayed after commit"
+        assert recorded_roles == ["user", "assistant"], f"duplicate write detected: {recorded_roles}"
+        assert all(isinstance(k, str) and len(k) == 24 for k in recorded_keys)
+
+        # Case 2: upstream commits user message but drops connection before returning HTTP response ->
+        # status is uncertain_pending and subsequent retry refuses blind replay (0 duplicate writes).
+        recorded_roles.clear()
+        drop_after_commit_next_user[0] = True
+        ambiguous = sync_managed_turn_memory(
+            runtime_root=tmp_path,
+            goal_id="g-fault",
+            agent_id="a-fault",
+            epoch="ep-fault",
+            turn_key="tk-lost-resp-2",
+            inbound_summary="Upstream commits then drops response",
+            outbound_summary="Should never run while user write is uncertain",
+        )
+        assert ambiguous["status"] == "uncertain_pending"
+        assert ambiguous["external_writes_performed"] is None
+        assert recorded_roles == ["user"]
+
+        replay = sync_managed_turn_memory(
+            runtime_root=tmp_path,
+            goal_id="g-fault",
+            agent_id="a-fault",
+            epoch="ep-fault",
+            turn_key="tk-lost-resp-2",
+            inbound_summary="Upstream commits then drops response",
+            outbound_summary="Should never run while user write is uncertain",
+        )
+        assert replay["status"] == "uncertain_pending"
+        assert replay["external_writes_performed"] is None
+        assert recorded_roles == ["user"], "must not blindly replay after ambiguous lost response"
+    finally:
+        server.shutdown()
+        server.server_close()

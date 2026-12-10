@@ -71,6 +71,54 @@ def _load_epoch_state(path: Path) -> dict[str, Any] | None:
     return dict(raw)
 
 
+def _step_idempotency_key(ov_session_id: str, turn_key: str, role: str) -> str:
+    raw = f"{ov_session_id}\0{turn_key}\0{role}".encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()[:24]
+
+
+def _persist_epoch_state(path: Path, state: dict[str, Any]) -> None:
+    state["updated_at"] = datetime.now(timezone.utc).isoformat()
+    write_private_json_atomic(path, state)
+
+
+def _sync_single_message_step(
+    *,
+    ov_client: OpenVikingManagedTurnClient,
+    state_path: Path,
+    state: dict[str, Any],
+    entry: dict[str, str],
+    ov_session_id: str,
+    turn_key: str,
+    role: str,
+    content: str,
+    timeout_sec: float,
+) -> tuple[str, int]:
+    current = entry.get(role)
+    if current == "committed":
+        return "committed", 0
+    if current == "uncertain":
+        return "uncertain", 0
+    entry[role] = "uncertain"
+    _persist_epoch_state(state_path, state)
+    try:
+        ov_client.append_message(
+            ov_session_id,
+            role=role,
+            content=content,
+            idempotency_key=_step_idempotency_key(ov_session_id, turn_key, role),
+            timeout_seconds=timeout_sec,
+        )
+    except OpenVikingTransportError as exc:
+        if exc.outcome_uncertain:
+            return "uncertain", 0
+        entry[role] = "failed_retryable"
+        _persist_epoch_state(state_path, state)
+        return "failed_retryable", 0
+    entry[role] = "committed"
+    _persist_epoch_state(state_path, state)
+    return "committed", 1
+
+
 def _build_client(runtime_root: Path, client: OpenVikingManagedTurnClient | None) -> OpenVikingManagedTurnClient | None:
     if client is not None:
         return client
@@ -259,47 +307,120 @@ def sync_managed_turn_memory(
                     "namespace": namespace,
                     "ov_session_id": ov_session_id,
                     "created": False,
+                    "create_status": "pending",
                     "synced_turn_keys": [],
+                    "turn_ledger": {},
                 }
             ov_session_id = str(state["ov_session_id"])
             synced_keys = [str(k) for k in state.get("synced_turn_keys") or [] if isinstance(k, str)]
+            raw_ledger = state.get("turn_ledger")
+            turn_ledger: dict[str, dict[str, str]] = (
+                {str(k): dict(v) for k, v in raw_ledger.items() if isinstance(v, Mapping)}
+                if isinstance(raw_ledger, Mapping)
+                else {}
+            )
+            state["turn_ledger"] = turn_ledger
             already_synced = bool(turn_key) and turn_key in synced_keys
             if state.get("created") is not True:
-                ov_client.create_session(
-                    ov_session_id,
-                    memory_types=OV_MANAGED_TURN_MEMORY_TYPES,
-                    timeout_seconds=timeout_sec,
-                )
-                state["created"] = True
+                if state.get("create_status") == "uncertain":
+                    return {
+                        "schema_version": "openviking_managed_turn_sync_v0",
+                        "status": "uncertain_pending",
+                        "ov_session_id": ov_session_id,
+                        "appended": 0,
+                        "committed": False,
+                        "external_writes_performed": None,
+                    }
+                state["create_status"] = "uncertain"
+                _persist_epoch_state(state_path, state)
+                try:
+                    ov_client.create_session(
+                        ov_session_id,
+                        memory_types=OV_MANAGED_TURN_MEMORY_TYPES,
+                        timeout_seconds=timeout_sec,
+                    )
+                except OpenVikingTransportError as exc:
+                    if exc.status_code == 409:
+                        state["created"] = True
+                        state["create_status"] = "committed"
+                        _persist_epoch_state(state_path, state)
+                    elif exc.outcome_uncertain:
+                        return {
+                            "schema_version": "openviking_managed_turn_sync_v0",
+                            "status": "uncertain_pending",
+                            "ov_session_id": ov_session_id,
+                            "appended": 0,
+                            "committed": False,
+                            "external_writes_performed": None,
+                        }
+                    else:
+                        state["create_status"] = "failed_retryable"
+                        _persist_epoch_state(state_path, state)
+                        return {
+                            "schema_version": "openviking_managed_turn_sync_v0",
+                            "status": "unavailable",
+                            "ov_session_id": ov_session_id,
+                            "appended": 0,
+                            "committed": False,
+                            "external_writes_performed": False,
+                        }
+                else:
+                    state["created"] = True
+                    state["create_status"] = "committed"
+                    _persist_epoch_state(state_path, state)
             appended = 0
+            effective_key = turn_key or f"anon:{hashlib.sha256((clean_inbound + clean_outbound).encode('utf-8')).hexdigest()[:16]}"
             if not already_synced:
+                entry = turn_ledger.setdefault(effective_key, {})
+                steps: list[tuple[str, str]] = []
                 if clean_inbound:
-                    ov_client.append_message(
-                        ov_session_id,
-                        role="user",
-                        content=f"[goal={goal_id} agent={agent_id}] {clean_inbound}",
-                        timeout_seconds=timeout_sec,
-                    )
-                    appended += 1
+                    steps.append(("user", f"[goal={goal_id} agent={agent_id}] {clean_inbound}"))
                 if clean_outbound:
-                    ov_client.append_message(
-                        ov_session_id,
-                        role="assistant",
-                        content=clean_outbound,
-                        timeout_seconds=timeout_sec,
+                    steps.append(("assistant", clean_outbound))
+                for role, content in steps:
+                    step_status, added = _sync_single_message_step(
+                        ov_client=ov_client,
+                        state_path=state_path,
+                        state=state,
+                        entry=entry,
+                        ov_session_id=ov_session_id,
+                        turn_key=effective_key,
+                        role=role,
+                        content=content,
+                        timeout_sec=timeout_sec,
                     )
-                    appended += 1
+                    appended += added
+                    if step_status == "uncertain":
+                        return {
+                            "schema_version": "openviking_managed_turn_sync_v0",
+                            "status": "uncertain_pending",
+                            "ov_session_id": ov_session_id,
+                            "appended": appended,
+                            "committed": False,
+                            "external_writes_performed": None,
+                        }
+                    if step_status == "failed_retryable":
+                        return {
+                            "schema_version": "openviking_managed_turn_sync_v0",
+                            "status": "unavailable",
+                            "ov_session_id": ov_session_id,
+                            "appended": appended,
+                            "committed": False,
+                            "external_writes_performed": appended > 0,
+                        }
                 if turn_key:
                     synced_keys.append(turn_key)
                     if len(synced_keys) > SYNCED_TURN_HISTORY_LIMIT:
                         synced_keys = synced_keys[-SYNCED_TURN_HISTORY_LIMIT:]
                     state["synced_turn_keys"] = synced_keys
+                if len(turn_ledger) > SYNCED_TURN_HISTORY_LIMIT:
+                    for old_key in list(turn_ledger)[:-SYNCED_TURN_HISTORY_LIMIT]:
+                        turn_ledger.pop(old_key, None)
             committed = False
             if compacted and setting.get("commit_on_compaction") is True:
                 ov_client.commit_session(ov_session_id, final=True, timeout_seconds=timeout_sec)
                 committed = True
-            state["updated_at"] = datetime.now(timezone.utc).isoformat()
-            write_private_json_atomic(state_path, state)
+            _persist_epoch_state(state_path, state)
             return {
                 "schema_version": "openviking_managed_turn_sync_v0",
                 "status": "deduped" if already_synced and not committed else "synced",
