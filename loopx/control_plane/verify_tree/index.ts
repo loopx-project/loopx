@@ -50,6 +50,16 @@ export {
   type EvaluateVerifyTreeDriftOptions,
 } from "./drift_guard.ts";
 
+export { withLocalVerifyTreeWorkspace, type LocalVerifyTreeWorkspace } from "./local_workspace.ts";
+
+export {
+  runDomainPackOperator,
+  validateDomainPackTree,
+  type DomainPackOperatorHost,
+  type DomainPackOperatorResult,
+  type DomainPackTreeValidationResult,
+} from "./domain_pack_validation.ts";
+
 export {
   DEFAULT_FRONTIER_MAX_ITEMS,
   MAX_FRONTIER_ITEMS,

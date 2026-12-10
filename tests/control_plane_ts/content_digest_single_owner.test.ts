@@ -183,6 +183,7 @@ const CANONICAL_CONSUMERS = [
   "control_plane/runtime/usage_statistics_goal_contract.ts",
   "control_plane/runtime/usage_statistics_goals.ts",
   "control_plane/state_recovery_contract.ts",
+  "control_plane/todos/backlog_hygiene.ts",
   "control_plane/todos/completion_transaction.ts",
   "control_plane/todos/completion_validation_revision.ts",
   "control_plane/todos/read_transport.ts",
@@ -209,6 +210,7 @@ const CANONICAL_CONSUMERS = [
   "control_plane/work_items/task_lease_lifecycle.ts",
   "control_plane/work_items/task_lease_lifecycle_request.ts",
   "control_plane/work_items/task_lease_workspace.ts",
+  "control_plane/work_items/yardstick_decision.ts",
   "zcode_goal_mode/cli.ts",
   "zcode_goal_mode/runtime.ts",
 ];

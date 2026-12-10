@@ -119,32 +119,31 @@ def test_measured_host_reads_optional_explore_guidance_from_original_capture(
         model = json.loads(_prompt(request).split("Turn request:\n", 1)[1])
         model_context = model["task_context"]["interaction_contract"]["agent_channel"]["work_context"]
         assert model_context["stride_meta_goal"] == measurement
-        return model, model_context["sources"][-1]["content"]["graph"]
+        return model, model_context
 
-    _, graph = render()
-    if not mode.startswith("optional_"):
-        assert graph["result_writeback_guidance"] == guidance
-        assert "result_writeback_guidance_cold_read_command" not in graph
-        return
-
-    assert "result_writeback_guidance" not in graph
-    assert "result_writeback_guidance_ref" not in graph
-    reader = shlex.split(graph["result_writeback_guidance_cold_read_command"])
+    model, model_context = render()
+    assert "sources" not in model_context and model_context["sources_offloaded"] is True
+    assert model_context["source_index"][-1]["kind"] == "explore_turn_context"
+    assert "/interaction_contract/agent_channel/work_context/sources" in model["detail_ref"]["offloaded_pointers"]
     capture = request["detail_ref"]["captured_decision"]
     pointer = (f"/interaction_contract/agent_channel/work_context/sources/{source_index}/content/graph/result_writeback_guidance"
                if mode == "optional_inline" else
                f"/interaction_contract/cli_channel/settlement_plan/ordered_steps/{step_index}/optional_attachments/{attachment_index}/guidance")
+    reader = [*shlex.split(model["detail_ref"]["context_read"]), "--select", pointer]
     assert reader[reader.index("--capture-file") + 1] == capture["path"]
     assert reader[reader.index("--capture-sha256") + 1] == capture["sha256"]
     page = json.loads(subprocess.check_output(reader, text=True, timeout=30))
     assert page["sha256"] == capture["sha256"] and page["eof"]
     assert json.loads(page["content"])["selections"] == [{"pointer": pointer, "value": guidance}]
+    if not mode.startswith("optional_"):
+        return
 
     def assert_inline_fallback():
-        model, fallback = render()
+        fallback_model, fallback_context = render()
+        fallback = fallback_context["sources"][-1]["content"]["graph"]
         assert fallback["result_writeback_guidance"] == guidance
         assert "result_writeback_guidance_cold_read_command" not in fallback
-        assert "context_read" not in model["detail_ref"]
+        assert "context_read" not in fallback_model["detail_ref"]
 
     path = Path(capture["path"])
     original_bytes = path.read_bytes()
@@ -169,7 +168,7 @@ def test_measured_host_reads_optional_explore_guidance_from_original_capture(
         assert_inline_fallback()
     finally:
         path.chmod(original_mode)
-    assert render()[1] == graph
+    assert render()[1] == model_context
 
     if mode == "optional_attachment":
         from loopx.control_plane.turn_driver.codex_cli import run_codex_cli_host

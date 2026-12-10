@@ -169,7 +169,6 @@ def run_oar_turn_host(
     # Validate the original authority before launching a native process. The
     # shared owner handles both complete v1 requests and historical envelopes.
     authority = extract_turn_authority(request)
-    prompt_text = render_prompt(authority)
     lineage = turn_host_lineage(request)
     plan = request.get("session") or {}
     context_policy = plan.get("context_policy") or {}
@@ -273,6 +272,21 @@ def run_oar_turn_host(
         if resume_id and native_session_id != resume_id:
             raise BuiltInHostError("OAR did not resume the selected native session", failure_kind="contract_rejected")
         store_session(native_session_id)
+        deliver_model_input = None
+        if native_session_id and isinstance(authority.get("_work_identity"), Mapping):
+            from .session_context import managed_session_model_delivery
+
+            deliver_model_input = managed_session_model_delivery(
+                root=runtime_root / "context-delivery",
+                host=f"oar:{resolved_runtime}",
+                native_session=native_session_id,
+                session_id=session_scope,
+                identity=authority["_work_identity"],
+                policy={"permission_mode": permission_mode, "profile_digest": profile_digest},
+                capture_id=str(request["turn_key"]),
+                epoch=native_session_id,
+            )
+        prompt_text = render_prompt(authority, deliver_model_input=deliver_model_input)
         prompt: dict[str, object] = {"sessionKey": session_key, "input": prompt_text}
         if isinstance(client, OarSessionClient):
             prompt_result = client.run_guarded_turn(

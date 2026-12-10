@@ -27,6 +27,7 @@ from ..control_plane.goals.goal_vision_policy import (
     GOAL_VISION_ADVANCEMENT_POLICY_CHOICES,
 )
 from ..control_plane.quota.settlement import (
+    attach_settled_replan_scheduler_handoff,
     attach_settlement_progress,
     read_heartbeat_settlement,
     settlement_result_payload,
@@ -843,6 +844,10 @@ def handle_refresh_state_command(
             elif settlement_receipt_repair:
                 payload["receipt_repair_required"] = False
                 payload["receipt_repaired"] = True
+            attach_settled_replan_scheduler_handoff(
+                payload, settlement_readback, registry_path=registry_path,
+                runtime_root=runtime_root, goal_ref=goal_ref,
+            )
             candidate = payload.get("reward_memory_outcome_candidate")
             if (material_refresh_ready and isinstance(candidate, Mapping)
                     and candidate.get("validation_bound") is True):

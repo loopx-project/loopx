@@ -133,6 +133,11 @@ bounds `null`) and evaluates candidate continuation routes:
   cooldown expiry.
 - Uses the sum of known nonnegative token costs as a lower bound. A route
   above the ceiling is infeasible even when its full cost is unknown.
+- Under a finite token budget, a reversible probe requires known estimates that
+  cover the probe plus the baseline continuation and its confirmation. When the
+  candidate combines probe and implementation tokens, its full non-confirmation
+  token estimate bounds the probe. Unknown or insufficient fallback affordability
+  keeps `reversible_probe_window_feasible` false.
 - Uses a baseline route's expected gain as a decision reference only when its
   costs fit the known budget. Otherwise the measured incumbent supplies a
   zero-gain reference. Without a measured incumbent the reference is `null`.

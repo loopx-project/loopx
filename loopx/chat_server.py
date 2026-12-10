@@ -38,6 +38,7 @@ from .chat.goal_subagent_api import (
     add_goal_subagent_capability,
     add_goal_subagent_routes,
 )
+from .chat.ingress_common import ChatTurnAcceptanceReadError
 from .chat.result_files_api import ChatResultFilesRequestMixin
 from .capabilities.native_chat.model_settings_api import ChatModelSettingsRequestMixin
 from .capabilities.native_chat.queue_api import ChatQueueRequestMixin
@@ -715,7 +716,7 @@ class ChatRequestHandler(
                              error_code="runtime_error" if exc.error_code == "resume_failed" else exc.error_code,
                              delivery_state="not_delivered", turn_replay_safe=True)
             return
-        except ChatTurnAcceptanceUnavailableError:
+        except (ChatTurnAcceptanceUnavailableError, ChatTurnAcceptanceReadError):
             self._send_error(
                 "Chat turn acceptance is temporarily unavailable.",
                 status=503,
@@ -1532,12 +1533,49 @@ class ChatRequestHandler(
             return
         if path == "/api/attached-sessions":
             # Read-only list of the external-session bindings the registry
-            # accepts (host, session id, Goal, Agent); it opens nothing.
+            # accepts (host, session id, Goal, Agent) plus Core-owned managed
+            # upstream session IDs so local session scanners suppress them from
+            # ordinary chat lists and never auto-import/dual-write them.
             try:
                 goals = registry_goals(load_registry(self.server.registry_path))
             except (OSError, ValueError):
                 goals = []
-            self._send_json({"ok": True, "bindings": list_attached_session_bindings(goals)})
+            managed_upstream: list[dict[str, str | None]] = []
+            managed_upstream_complete = True
+
+            def _mark_incomplete(_path: Path, _exc: Exception) -> None:
+                nonlocal managed_upstream_complete
+                managed_upstream_complete = False
+
+            try:
+                for _, row in self.server.chat_store.iter_session_metadata(on_error=_mark_incomplete):
+                    if row.get("status") == "closed":
+                        continue
+                    if row.get("session_mode") != "managed_runtime":
+                        continue
+                    upstream = str(row.get("upstream_thread_id") or "").strip()
+                    if not upstream:
+                        continue
+                    managed_upstream.append(
+                        {
+                            "session_id": upstream,
+                            "core_session_id": str(row.get("session_id") or ""),
+                            "goal_id": str(row.get("goal_id") or "") or None,
+                            "managed_agent_id": str(row.get("managed_agent_id") or "") or None,
+                            "adapter_kind": str(row.get("adapter_kind") or "") or None,
+                        }
+                    )
+            except (OSError, ValueError):
+                managed_upstream = []
+                managed_upstream_complete = False
+            self._send_json(
+                {
+                    "ok": True,
+                    "bindings": list_attached_session_bindings(goals),
+                    "managed_upstream_sessions": managed_upstream,
+                    "managed_upstream_complete": managed_upstream_complete,
+                }
+            )
             return
         if path == CHAT_READINESS_PATH:
             # Readiness pairs the frontend with this loaded service artifact.

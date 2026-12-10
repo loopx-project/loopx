@@ -537,6 +537,16 @@ function evaluateSingleExternalPackBinding(
   };
 }
 
+/** Observe an explicit host-owned external checkout using the drift guard's mount checks. */
+export function observeExternalVerifyTreeBinding(
+  binding: ExternalPackBinding,
+  env: Readonly<Record<string, string | undefined>>,
+): { readonly result: ExternalPackBindingResult; readonly findings: readonly DriftFinding[] } {
+  const findings: DriftFinding[] = [];
+  const result = evaluateSingleExternalPackBinding(binding, true, env, findings);
+  return { result, findings };
+}
+
 /**
  * Validates any `DomainVerifyTreePack` (Pack 0 self-hosting or customer BYOC RSI pack)
  * and, when `checkRepoFilesystem` is enabled, enforces zero-orphan test/ledger/RFC parity

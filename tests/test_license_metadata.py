@@ -5,6 +5,8 @@ import json
 import tomllib
 from pathlib import Path
 
+from tests.legacy_dashboard_paths import legacy_dashboard_relpath
+
 
 ROOT = Path(__file__).resolve().parents[1]
 APACHE_2_LICENSE_SHA256 = (
@@ -45,7 +47,11 @@ def test_python_distributions_declare_apache_2() -> None:
 
 
 def test_npm_workspace_metadata_declares_apache_2() -> None:
-    for package_dir in ("apps/presentation/site", "apps/presentation/dashboard"):
+    package_dirs = ["apps/presentation/site"]
+    legacy_dashboard = legacy_dashboard_relpath(ROOT)
+    if (ROOT / legacy_dashboard / "package.json").is_file():
+        package_dirs.append(legacy_dashboard)
+    for package_dir in package_dirs:
         manifest = json.loads((ROOT / package_dir / "package.json").read_text())
         lock = json.loads((ROOT / package_dir / "package-lock.json").read_text())
         assert manifest["license"] == "Apache-2.0"

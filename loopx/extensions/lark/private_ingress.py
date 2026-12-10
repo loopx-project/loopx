@@ -77,6 +77,21 @@ def recovery_source_matches(record: Mapping[str, Any], source: Mapping[str, Any]
                                           or frozen.strip() != expected))):
             return False
         expected = frozen
+    elif message_type == "audio":
+        from .private_voice import VoiceInputError, voice_resource_sha256
+
+        try:
+            digest = voice_resource_sha256(source)
+        except VoiceInputError:
+            return False
+        transcript = record.get("voice_transcript")
+        return (
+            isinstance(transcript, str) and bool(transcript.strip())
+            and transcript == expected
+            and not native.get("attachments")
+            and record.get("reply_context_message", transcript) == native.get("message")
+            and digest == record.get("voice_resource_sha256")
+        )
     elif message_type != "text":
         return False
     observed = source.get("content")

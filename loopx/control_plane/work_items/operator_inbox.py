@@ -93,6 +93,14 @@ def _pending_events(
         message_id = str(payload.get("message_id") or "").strip()
         event_id = str(payload.get("event_id") or message_id).strip()
         parent_id = str(payload.get("parent_id") or "").strip()
+        root_id = str(payload.get("root_id") or "").strip()
+        has_reply_target = bool(
+            source_contract.message_id_pattern.fullmatch(parent_id)
+            or (
+                source_contract.message_id_pattern.fullmatch(root_id)
+                and root_id != message_id
+            )
+        )
         content = " ".join(str(payload.get("content") or "").split())[:1200]
         raw_attachment_count = payload.get(source_contract.attachment_count_field, 0)
         if (
@@ -117,7 +125,7 @@ def _pending_events(
             "reply_context_verified": payload.get("reply_context_verified") is True,
             "reply_to_operator": bool(
                 payload.get("reply_context_verified") is True
-                and source_contract.message_id_pattern.fullmatch(parent_id)
+                and has_reply_target
                 and payload.get(source_contract.reply_flag_field) is True
             ),
         }

@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ResearchTurnCosts } from './ResearchTurnCosts';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { formatDateTime, t } from '../i18n';
 import { ActionError } from '../loopx/actions';
 import {
@@ -336,13 +337,15 @@ function downloadJsonSnapshot(filename: string, content: string): void {
 }
 
 /** Read-only Explore research & multi-arm benchmark comparison section inside GoalDetails. */
-export function GoalResearch({
+function ExploreResearch({
   token,
   goalId,
   onExportSnapshot,
+  secondaryAction,
 }: {
   token?: string;
   goalId: string;
+  secondaryAction?: ReactNode;
   onExportSnapshot?: (payload: { filename: string; content: string; recordCount: number }) => void;
 }) {
   const [state, setState] = useState<ResearchLoadState>(INITIAL_STATE);
@@ -565,6 +568,7 @@ export function GoalResearch({
   if (state.error && !state.loaded) {
     return (
       <div className="goal-research" aria-busy="false">
+        <div className="goal-research-toolbar">{secondaryAction}</div>
         <p className="goal-failure" role="alert">
           {state.error.message}{' '}
           <button type="button" className="ghost" onClick={() => void loadInitial()}>{t('common.retry')}</button>
@@ -590,6 +594,7 @@ export function GoalResearch({
       <div className="goal-research">
         <div className="goal-research-toolbar">
           <span className="goal-empty">{t('loopx.research.empty')}</span>
+          {secondaryAction}
           <button type="button" className="ghost" onClick={() => void loadInitial()}>{t('loopx.research.refresh')}</button>
         </div>
       </div>
@@ -624,6 +629,7 @@ export function GoalResearch({
           )}
         </div>
         <div className="goal-research-actions">
+          {secondaryAction}
           <button
             type="button"
             className="ghost"
@@ -812,4 +818,8 @@ export function GoalResearch({
       ))}
     </div>
   );
+}
+
+export function GoalResearch(props: Parameters<typeof ExploreResearch>[0] & { machineAvailable?: boolean }) {
+  return <ExploreResearch {...props} secondaryAction={props.machineAvailable === false ? null : <ResearchTurnCosts key={`${props.goalId}:${props.token ?? ""}`} token={props.token} goalId={props.goalId} />} />;
 }

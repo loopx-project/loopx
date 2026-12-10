@@ -121,6 +121,8 @@ def execute_turn_run_once(
     native_task_validator: Callable[[Mapping[str, Any], Mapping[str, Any]], Mapping[str, Any]] | None = None,
     recorded_execution_context: dict[str, Any] | None = None,
     cli_start_replay: CliStartReplay | None = None,
+    turn_execution_config: Mapping[str, Any] | None = None,
+    terminal_role_replay: bool = False,
 ) -> dict[str, Any]:
     """Adapt one prepared CLI Turn plan to the bounded Turn driver."""
     execution_started = False
@@ -142,7 +144,8 @@ def execute_turn_run_once(
         )
         role_preview = bind_codex_role_preview(args, payload, project=project,
             runtime_root=runtime_root, registry_path=registry_path, has_validator=task_validator is not None,
-            goal_admission=goal_admission if args.execute else None)
+            goal_admission=goal_admission if args.execute else None,
+            terminal_role_replay=terminal_role_replay)
         selected_todo = execution_context["selected_todo"]
         owned_validation = getattr(args, "role_task_validation", None)
         if owned_validation is not None:
@@ -960,6 +963,25 @@ def execute_turn_run_once(
         )
         dispatch_operation = wiring.dispatch_operation
 
+        from ..capabilities.explore.turn_research_hooks import (
+            resolve_turn_execution_config_for_goal,
+        )
+
+        resolved_exec_config = (
+            dict(turn_execution_config)
+            if isinstance(turn_execution_config, Mapping)
+            else resolve_turn_execution_config_for_goal(
+                cli_fold_mode=getattr(args, "fold_mode", None),
+                cli_semantic_unit_fold=getattr(args, "semantic_unit_fold_json", None),
+                cli_research_mode=getattr(args, "research_mode", None),
+                cli_research_mode_json=getattr(args, "research_mode_json", None),
+                registry_path=registry_path,
+                goal_id=args.goal_id,
+            )
+        )
+        effective_semantic_unit_fold = resolved_exec_config.get("semantic_unit_fold")
+        effective_research_mode = resolved_exec_config.get("research_mode")
+
         execution_started = bool(args.execute)
         result = run_loopx_turn_once(
             payload,
@@ -980,6 +1002,7 @@ def execute_turn_run_once(
             and bool(getattr(args, "resume_turn_key", None)),
             explicit_replay=bool(getattr(args, "resume_turn_key", None)),
             cli_start_replay=cli_start_replay,
+            terminal_role_replay=terminal_role_replay,
             task_validator=task_validator,
             settlement_admission=wiring.settlement_admission,
             defer_progress_settlement=wiring.defer_progress_settlement,
@@ -998,6 +1021,9 @@ def execute_turn_run_once(
             post_settlement=(configured_post_settlement(
                 payload, registry_path=registry_path, goal_id=args.goal_id, agent_id=args.agent_id,
                 runtime_root=runtime_root, project=project, context_strategy_config=wiring.strategy_config,
+                research_mode_config=(
+                    effective_research_mode if isinstance(effective_research_mode, Mapping) else {}
+                ),
             ) if args.execute else None),
             admit_start=wiring.admit_managed_start if args.execute else None,
             confirm_start=wiring.confirm_managed_start if args.execute else None,
@@ -1011,10 +1037,14 @@ def execute_turn_run_once(
             ) if args.host in {"codex-cli", "dsh"} else None),
             epoch_prefetch=getattr(args, "epoch_prefetch_json", None),
             quiet_turn=wiring.quiet_turn_option,
-            semantic_unit_fold=getattr(args, "semantic_unit_fold_json", None),
+            semantic_unit_fold=(
+                effective_semantic_unit_fold
+                if isinstance(effective_semantic_unit_fold, Mapping)
+                else None
+            ),
             host_input_renderer=resolve_host_input_renderer(args.host, options=vars(args)),
         )
-        return finalize_turn_run_once_result(
+        finalized = finalize_turn_run_once_result(
             result,
             args=args,
             payload=payload,
@@ -1029,6 +1059,9 @@ def execute_turn_run_once(
             writeback_abort_metadata=writeback_abort_metadata,
             run_once_module=_sys.modules[__name__],
         )
+        if resolved_exec_config.get("active") is True and isinstance(finalized, dict):
+            finalized["turn_execution_config"] = dict(resolved_exec_config["projection"])
+        return finalized
     except Exception as exc:  # noqa: BLE001 - CLI boundary renders typed JSON failure
         return build_turn_run_once_exception_payload(
             exc,

@@ -273,7 +273,7 @@ export function projectExploreTurnContext(params: JsonObject, yardstick?: Yardst
   const currentWorkCues = evaluation ? workTodos.map(todo => evaluation.projectWorkYardstickCue({enabled: true, goal_id: goal, agent_id: agent, todo_id: todo.todo_id,
       findings: findings.filter(row => (todo.explore_result_node_refs as unknown[] ?? []).includes(row.node_id)),
       cited_sources: params.yardstick_sources,
-      measurement_feedback: measurementFeedback}))
+      measurement_feedback: measurementFeedback}, resultNode === null && todo.todo_id === params.preferred_yardstick_todo_id))
     .filter((cue): cue is JsonObject => cue !== null) : [];
   const workCues = currentWorkCues.filter(cue => resultNode === null || cue.node_id === resultNode);
   // A first decision may use measurements recorded before any Yardstick
@@ -297,16 +297,18 @@ export function projectExploreTurnContext(params: JsonObject, yardstick?: Yardst
       counts: projection.counts ?? {},
       ...(evaluation ? {
         work_yardstick_capture: {optional: true, field: "work_yardstick_decision", schema_version: evaluation.WORK_YARDSTICK_DECISION_SCHEMA,
-          guidance: "Before a proxy would discard a viable candidate or redirect work, check agreement with the accepted outcome in this scope. When agreement is unknown or the signals disagree, use one bounded accepted-outcome comparison if available within the existing constraints. At a meaningful target, yardstick or method change, optionally record that decision and its counterevidence in the same Todo's Explore result. Cite its prior_finding_id (null initially); omit the attachment when the decision is unchanged. For a measured Todo question, use its question_ref or shared acceptance_ref as target.acceptance_ref. Cite that ref and the executed candidate's result in the settled verification. Read the task-scoped Explore context for the template and omitted decisions." + (todoId === null ? "" : " " + exploreInTurnFeedbackGuidance()),
+          guidance: "Before a proxy would discard a viable candidate or redirect work, check agreement with the accepted outcome in this scope. When agreement is unknown or the signals disagree, use one bounded accepted-outcome comparison if available within the existing constraints. At a meaningful target, yardstick or method change, optionally record that decision and its counterevidence in the same Todo's Explore result. Cite its prior_finding_id (null initially); omit the attachment when the decision is unchanged. For a measured Todo question, use its question_ref or shared acceptance_ref as target.acceptance_ref. Cite that ref and the executed candidate's result in the settled verification. When sampling, keep the label of a candidate already settled as failing the same full check, and measure the candidates still awaiting that check. Read the task-scoped Explore context for the template and omitted decisions." + (todoId === null ? "" : " " + exploreInTurnFeedbackGuidance()),
           template: {schema_version: evaluation.WORK_YARDSTICK_DECISION_SCHEMA,
             target: {summary: "", scope: "", acceptance_ref: ""},
             authoritative: {metric: "", unit: "", higher_is_better: true, comparison_scope: "", input_revision: "", evaluation_ref: ""},
-            proxy: null, counterevidence_refs: [], next_action: {method_id: "", reason: "", cost_bound: ""}, prior_finding_id: null}},
+            proxy: null, candidate_labels: [], counterevidence_refs: [],
+            next_action: {method_id: "", reason: "", cost_bound: ""}, prior_finding_id: null}},
         ...(workMeasurements.length ? {work_measurements: boundedWorkMeasurements.visible,
           omitted_work_measurements: boundedWorkMeasurements.omitted_count} : {}),
         ...(workCues.length ? {work_yardsticks: boundedWorkCues.visible.map(cue => {
           if (resultNode !== null) return cue;
           const comparison = cue.search_comparison as JsonObject | undefined;
+          const labeledPoints = comparison?.labeled_comparison_points ?? cue.labeled_comparison_points;
           const fidelity = cue.yardstick_fidelity as JsonObject | undefined;
           const goalPair = comparison?.goal as JsonObject | undefined;
           const proxyPair = comparison?.proxy as JsonObject | undefined;
@@ -318,7 +320,9 @@ export function projectExploreTurnContext(params: JsonObject, yardstick?: Yardst
             todo_id: (cue.binding as JsonObject).todo_id, target: (cue.target as JsonObject).summary,
             ...((cue.binding as JsonObject).todo_id === params.preferred_yardstick_todo_id ? {
               acceptance_ref: (cue.target as JsonObject).acceptance_ref, authoritative: cue.authoritative,
-              method_id: (cue.next_action as JsonObject).method_id} : {}),
+              method_id: (cue.next_action as JsonObject).method_id,
+              ...(Array.isArray(labeledPoints)
+                ? {candidate_labels: cue.candidate_labels, labeled_comparison_points: labeledPoints} : {})} : {}),
             cue: (cue.next_action as JsonObject).reason, counterevidence_refs: cue.counterevidence_refs,
             ...(comparison ? {comparison_cue: comparison.guidance,
               comparison_candidate_ref: goalPair?.preferred_candidate_ref,

@@ -91,6 +91,10 @@ def project_scheduler_observation(payload: Mapping[str, object]) -> dict[str, ob
     view["interaction_contract"] = {"agent_channel": select(contract.get("agent_channel"), "must_attempt")}
     hint = select(payload.get("scheduler_hint"), "action", "cadence_class", "reason")
     if isinstance(source := payload.get("scheduler_hint"), Mapping):
+        app = select(source.get("app_automation"), "applicability", "host_surface",
+                     "recommended_interval_minutes", "recommended_rrule", "next_eligible_at_ms")
+        if app.get("applicability") == "applicable":
+            hint["app_automation"] = app
         for key, field in (
             ("unchanged_poll", "local_scheduler"),
             ("reset_policy", "reset_token"),

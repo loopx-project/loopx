@@ -6,7 +6,7 @@ import { leaseEpoch } from "../work_items/task_lease_record.ts";
 import { capturedContextSelection } from "./context_selection.ts";
 import {
   contextReadSectionDigests, inlineNormalWorkOpening, pendingInboxSettlementSelectors, initialContextReadPointers, normalWorkReadContext,
-  prepareProgressiveContext, prepareProgressiveContextDelivery, progressiveContextPlan,
+  prepareProgressiveContext, prepareProgressiveContextDelivery, progressiveContextPlan, statelessProgressiveView,
   type PreparationScopeDetail, type ReusableExactBody,
 } from "./progressive_context.ts";
 import type { LoopXTurnRouteValue } from "../turn_driver/turn_contract_generated.ts";
@@ -31,7 +31,7 @@ import { ENVELOPED_SHA256_PATTERN } from "../content_digest.ts";
 import {
   omitUnboundExploreResultWriteback, referenceExploreResultDelivery,
 } from "../capabilities/explore_context_delivery.ts";
-import { prepareContextDelivery, restoreContextDelivery } from "./context_delivery.ts";
+import { compactTodoContextSource, prepareContextDelivery, restoreContextDelivery } from "./context_delivery.ts";
 import { updateNativeContextLifecycle } from "./native_context_lifecycle.ts";
 import {
   buildSemanticUnitFoldSwap,
@@ -88,7 +88,7 @@ import {
   expandCliVisionAuditForRead, referenceReplanAuthoring, referenceVisionContinuation, replanActionPacket, replanAuthoringContract,
   replanCliView, replanGoalContext, replanReadCommands, replanReadPrecision, replanView, replanWorkContext,
   requiredReads, requireCompleteDecisionSource, requireCompleteTurnDecision,
-  resolveExploreGuidance, projectCapturedWorkYardstick, responsePlan, selectedTodo, unboundExploreReplan, userChannel,
+  resolveExploreGuidance, projectHostWorkYardstick, responsePlan, selectedTodo, unboundExploreReplan, userChannel,
 } from "./turn_envelope_references.ts";
 
 export { TURN_ENVELOPE_BUDGET_BYTES } from "./turn_envelope_budget.ts";
@@ -924,10 +924,209 @@ function usesStandardOwnerBlockerGuidance(decision: JsonObject): boolean {
     writeHint.rule === STANDARD_TODO_WRITE_HINT_RULE;
 }
 
+const THIN_OFFLOAD_TOP_LEVEL_KEYS = [
+  "active_state_next_action",
+  "agent_lane_next_action",
+  "autonomous_backlog_candidates",
+  "goal_frontier_projection",
+  "goal_route_hint",
+  "handoff_readiness",
+  "plan_summary",
+  "planning_horizon",
+] as const;
+
+const THIN_INLINE_SECTION_CAP_BYTES = 1024;
+const THIN_SOURCE_INDEX_LIMIT = 16;
+
+function sectionDigest16(value: unknown): string {
+  return canonicalHash(value).slice(7, 23);
+}
+
+function jsonByteLength(value: unknown): number {
+  return Buffer.byteLength(JSON.stringify(value), "utf8");
+}
+
+function pickTyped(source: JsonObject, spec: Record<string, "string" | "number" | "boolean">): JsonObject {
+  const out: JsonObject = {};
+  for (const [key, expected] of Object.entries(spec)) {
+    if (typeof source[key] === expected) out[key] = source[key];
+  }
+  return out;
+}
+
+/** Compact a captured model view into a thin actionable frame when the original
+ * byte-verified capture is readable via `loopx quota context-read`. Returns the
+ * thin view plus exact RFC 6901 pointers and sha256_16 digests for every
+ * offloaded section. When no verified capture reader exists, callers skip this
+ * helper and retain the full inline view. */
+function projectThinCapturedModelContext(decision: JsonObject, view: JsonObject): {
+  view: JsonObject;
+  offloaded_pointers: string[];
+  section_digests: Record<string, string>;
+} {
+  const thin: JsonObject = {...view};
+  const digests = new Map<string, string>();
+  const recordOffload = (pointer: string, sourceValue: unknown): void => {
+    if (sourceValue === undefined) return;
+    digests.set(pointer, sectionDigest16(sourceValue));
+  };
+
+  // 0. Reuse quota/context_delivery's selected_todo title==text deduplication.
+  const selectedTodoRow = jsonObject(thin.selected_todo);
+  if (selectedTodoRow) {
+    const compactedSelected = jsonObject(compactTodoContextSource({todo: selectedTodoRow}).todo);
+    if (compactedSelected) thin.selected_todo = compactedSelected;
+  }
+
+  // 1. Offload heavy work_context.sources (keeping metadata + per-source index/digests).
+  // Replan turns retain work_context.sources inline so Explore guidance & material readers remain directly readable.
+  const isReplanTurn = decision.replan_action_packet != null || decision.autonomous_replan_obligation != null;
+  const interaction = jsonObject(thin.interaction_contract);
+  const agent = jsonObject(interaction?.agent_channel);
+  const work = jsonObject(agent?.work_context);
+  const origWork = jsonObject(jsonObject(jsonObject(decision.interaction_contract)?.agent_channel)?.work_context);
+  if (interaction && agent && work) {
+    const compactWork: JsonObject = {...work};
+    if (!isReplanTurn && Array.isArray(origWork?.sources) && origWork.sources.length > 0 && Object.hasOwn(compactWork, "sources")) {
+      const origSources = origWork.sources;
+      const pointer = "/interaction_contract/agent_channel/work_context/sources";
+      recordOffload(pointer, origSources);
+      delete compactWork.sources;
+      compactWork.sources_offloaded = true;
+      compactWork.sources_pointer = pointer;
+      compactWork.source_count = origSources.length;
+      compactWork.source_index = origSources.slice(0, THIN_SOURCE_INDEX_LIMIT).map((entry, index) => {
+        const row = object(entry);
+        return {
+          index,
+          source: typeof row.source === "string" ? row.source : null,
+          ...(typeof row.kind === "string" && row.kind ? {kind: row.kind} : {}),
+          pointer: `${pointer}/${index}`,
+          bytes: jsonByteLength(entry),
+          sha256_16: sectionDigest16(entry),
+        };
+      });
+      if (origSources.length > THIN_SOURCE_INDEX_LIMIT) {
+        compactWork.source_index_omitted_count = origSources.length - THIN_SOURCE_INDEX_LIMIT;
+      }
+    }
+    if (Object.hasOwn(compactWork, "user_todos") && jsonByteLength(compactWork.user_todos) > THIN_INLINE_SECTION_CAP_BYTES) {
+      const pointer = "/interaction_contract/agent_channel/work_context/user_todos";
+      recordOffload(pointer, origWork?.user_todos ?? compactWork.user_todos);
+      delete compactWork.user_todos;
+      compactWork.user_todos_offloaded = true;
+      compactWork.user_todos_pointer = pointer;
+    }
+    thin.interaction_contract = {
+      ...interaction,
+      agent_channel: {...agent, work_context: compactWork},
+    };
+  }
+
+  // 2. Compact agent_todo_summary and user_todo_summary to actionable scalar counts.
+  const origAgentSummary = jsonObject(decision.agent_todo_summary);
+  if (origAgentSummary && Object.hasOwn(thin, "agent_todo_summary")) {
+    recordOffload("/agent_todo_summary", origAgentSummary);
+    const deferred = jsonObject(origAgentSummary.deferred_work_counts);
+    const executableCount = typeof origAgentSummary.executable_count === "number"
+      ? origAgentSummary.executable_count
+      : (Array.isArray(origAgentSummary.first_executable_items) ? origAgentSummary.first_executable_items.length : 0);
+    const blockedCount = typeof origAgentSummary.blocked_count === "number"
+      ? origAgentSummary.blocked_count
+      : (typeof deferred?.blocked === "number" ? deferred.blocked : 0);
+    thin.agent_todo_summary = {
+      ...pickTyped(origAgentSummary, {schema_version: "string", open_count: "number", done_count: "number", total_count: "number"}),
+      executable_count: executableCount,
+      blocked_count: blockedCount,
+      offloaded: true,
+      pointer: "/agent_todo_summary",
+    };
+  }
+  const origUserSummary = jsonObject(decision.user_todo_summary);
+  if (origUserSummary && Object.hasOwn(thin, "user_todo_summary")) {
+    recordOffload("/user_todo_summary", origUserSummary);
+    thin.user_todo_summary = {
+      ...pickTyped(origUserSummary, {
+        schema_version: "string", open_count: "number", gate_open_count: "number",
+        action_open_count: "number", done_count: "number",
+      }),
+      offloaded: true,
+      pointer: "/user_todo_summary",
+    };
+  }
+
+  // 3. Offload heavy diagnostic / backlog / horizon top-level sections.
+  for (const field of THIN_OFFLOAD_TOP_LEVEL_KEYS) {
+    if (Object.hasOwn(thin, field) && thin[field] !== null && thin[field] !== undefined) {
+      recordOffload(`/${field}`, decision[field] ?? thin[field]);
+      delete thin[field];
+    }
+  }
+  if (Object.hasOwn(thin, "recommended_action") && typeof agent?.primary_action === "string" && agent.primary_action) {
+    recordOffload("/recommended_action", decision.recommended_action ?? thin.recommended_action);
+    delete thin.recommended_action;
+  }
+
+  // 4. Offload turn_start_capability_hook_dispatch (keep compact status for non-empty/failing hooks).
+  const origHooks = jsonObject(decision.turn_start_capability_hook_dispatch);
+  if (origHooks && Object.hasOwn(thin, "turn_start_capability_hook_dispatch")) {
+    recordOffload("/turn_start_capability_hook_dispatch", origHooks);
+    const results = Array.isArray(origHooks.results) ? origHooks.results : [];
+    const active = results.map(row => object(row)).filter(row =>
+      row.status !== "empty" && row.status !== "not_applicable");
+    if (active.length > 0) {
+      thin.turn_start_capability_hook_dispatch = {
+        ...(Array.isArray(origHooks.failures) ? {failures: origHooks.failures} : {}),
+        results: active.map(row => pickTyped(row, {
+          hook_id: "string", capability_id: "string", status: "string",
+          observation_count: "number", agent_read_required: "boolean", error_code: "string",
+        })),
+        offloaded: true,
+        pointer: "/turn_start_capability_hook_dispatch",
+      };
+    } else {
+      delete thin.turn_start_capability_hook_dispatch;
+    }
+  }
+
+  const origBoundary = jsonObject(decision.goal_boundary);
+  if (origBoundary && Object.hasOwn(thin, "goal_boundary")) {
+    const compactBoundary: JsonObject = {...origBoundary};
+    const cba = jsonObject(compactBoundary.checkpointed_boundary_authority);
+    const origCba = jsonObject(origBoundary.checkpointed_boundary_authority);
+    if (cba && origCba && Array.isArray(origCba.entries) && origCba.entries.length > 0 && Object.hasOwn(cba, "entries")) {
+      const pointer = "/goal_boundary/checkpointed_boundary_authority/entries";
+      recordOffload(pointer, origCba.entries);
+      const compactCba: JsonObject = {...cba, entries_offloaded: true, entries_count: origCba.entries.length, entries_pointer: pointer};
+      delete compactCba.entries;
+      compactBoundary.checkpointed_boundary_authority = compactCba;
+    }
+    thin.goal_boundary = compactBoundary;
+  }
+
+  const offloaded_pointers = [...digests.keys()].sort();
+  const section_digests = Object.fromEntries(offloaded_pointers.map(pointer => [pointer, digests.get(pointer)!]));
+  return {view: thin, offloaded_pointers, section_digests};
+}
+
 function hostModelContextChanges(
   decision: JsonObject, request: JsonObject, canReadOriginal: boolean, numberTokens?: unknown,
-): JsonObject {
-  const context = {...decision};
+): {
+  projection: JsonObject;
+  offloaded_pointers: string[];
+  section_digests: Record<string, string>;
+} {
+  let opening = decision;
+  if (canReadOriginal) {
+    const capture = object(object(object(request.complete_host_request).detail_ref).captured_decision);
+    const source = {surface: "complete_turn", context: decision,
+      source_number_tokens: sourceNumberTokens(decision, numberTokens)
+        .map(({path, token}) => [["context", ...path], token]),
+      native_projection: {path: capture.path, sha256: capture.sha256,
+        command_template: request.model_context_read_command}};
+    opening = statelessProgressiveView(source, completeTurnPresentationPlan(source, decision)).context;
+  }
+  const context = {...opening};
   // Maintenance warnings are actionable in the operator's quota/status view.
   for (const field of ["schema_version", "contract_binding", "projection_envelope",
     "scheduler_hint", "automation_cadence_readback", "automation_liveness",
@@ -964,7 +1163,7 @@ function hostModelContextChanges(
   if (emptyObservations) context.turn_start_capability_hook_dispatch = emptyObservations;
   const disabledRecall = disabledRewardMemoryView(decision.reward_memory_recall);
   if (disabledRecall) context.reward_memory_recall = disabledRecall;
-  const interaction = {...object(decision.interaction_contract)};
+  const interaction = {...object(opening.interaction_contract)};
   const agent = object(interaction.agent_channel);
   // Start and settlement use the original preparation. Keep unfamiliar
   // records and disagreements visible even when the rest of the task is ready.
@@ -988,7 +1187,7 @@ function hostModelContextChanges(
       object(request.complete_host_request), request.model_context_reader_argv) : null;
     const work = resolveExploreGuidance(decision, workContext, guidanceReader);
     interaction.agent_channel = {...agent,
-      work_context: canReadOriginal ? projectCapturedWorkYardstick(decision, work) : work};
+      work_context: projectHostWorkYardstick(decision, work, canReadOriginal)};
   }
   const packet = object(decision.replan_action_packet);
   if (Object.hasOwn(object(packet.writeback_contract), "vision_authoring_ref"))
@@ -996,19 +1195,29 @@ function hostModelContextChanges(
   delete interaction.cli_channel;
   context.interaction_contract = interaction;
   const ordinary = decision.effective_action === EffectiveAction.NORMAL_RUN && decision.normal_delivery_allowed === true;
-  const view = ordinary ? omitEmptyTaskTodoLanes(context) : context;
-  const projection = contextProjectionChanges(decision, view);
-  if (!ordinary || Object.hasOwn(view, "context_reference_instruction")) return projection;
+  const baseView = ordinary ? omitEmptyTaskTodoLanes(context) : context;
+  if (canReadOriginal) {
+    const thin = projectThinCapturedModelContext(decision, baseView);
+    return {
+      projection: contextProjectionChanges(decision, thin.view),
+      offloaded_pointers: thin.offloaded_pointers,
+      section_digests: thin.section_digests,
+    };
+  }
+  const projection = contextProjectionChanges(decision, baseView);
+  if (!ordinary || Object.hasOwn(baseView, "context_reference_instruction")) {
+    return {projection, offloaded_pointers: [], section_digests: {}};
+  }
   // Use the same in-view references as the attached reader. The complete
   // checked source and the original literal row retain all work facts.
   const guidance = {context_reference_instruction: TODO_CONTEXT_REFERENCE_INSTRUCTION};
-  const rows = quotaSummaryReferences(view, Buffer.byteLength(JSON.stringify(guidance), "utf8"),
+  const rows = quotaSummaryReferences(baseView, Buffer.byteLength(JSON.stringify(guidance), "utf8"),
     contextSourceIdentity(decision, numberTokens));
   if (rows.length) projection.changes.push(
     ...rows.map(({path, value}) => ({path, value})),
     {path: ["context_reference_instruction"], value: TODO_CONTEXT_REFERENCE_INSTRUCTION},
   );
-  return projection;
+  return {projection, offloaded_pointers: [], section_digests: {}};
 }
 
 /** A current private plan stores its one admitted source and transport header.
@@ -1205,6 +1414,11 @@ function checkedContextPresentationPlan(request: JsonObject): JsonObject {
   const context = checkedContextPresentationSource(request);
   if (request.surface !== "complete_turn")
     return nativeReplanPresentation(request) ?? contextPresentationPlan(request, flags);
+  return completeTurnPresentationPlan(request, context, flags);
+}
+
+function completeTurnPresentationPlan(request: JsonObject, context: JsonObject,
+    flags = presentationDetailFlags(request)): JsonObject {
   const effectiveFlags = hasBoundVisionDetail(context) && !flags.includeVisionDetail
     ? {...flags, includeVisionDetail: true} : flags;
   const source = {...context};
@@ -1327,7 +1541,8 @@ export function composeCompleteTurnDecision(value: unknown): JsonObject {
   }
   requireCompleteDecisionSource(payload);
   const cliSource = object(object(payload.interaction_contract).cli_channel);
-  const composedCli = composedSettlement ? completeCliSettlementChannel(payload) : cliSource;
+  const composedCli = composedSettlement
+    ? completeCliSettlementChannel(payload, jsonObject(payload.work_lane_contract)) : cliSource;
   const prepared = composedCli === cliSource ? payload : {...payload,
     interaction_contract: {...object(payload.interaction_contract), cli_channel: composedCli}};
   const sourceIdentity = contextSourceIdentity(prepared, request.source_number_tokens ?? []);
@@ -1946,16 +2161,23 @@ export function evaluateTurnEnvelope(value: unknown): JsonObject {
     }
     // The caller already holds this exact checked source. Return only the
     // resolved facts it needs, not another full copy over the transport.
+    const modelContext = request.include_model_context === true
+      ? hostModelContextChanges(
+          decision, request, request.original_context_readable === true && legacy === null,
+          request.source_number_tokens)
+      : null;
     return {primary_action: primaryAction, replan_admitted: replanPacket !== null,
       checkpointed_write_approval: checkpointedBoundaryAuthority(object(decision.goal_boundary)) !== null,
       execution_profile_present: Object.keys(object(decision.execution_profile)).length > 0,
       ordinary_work_segment_guidance: usesStandardOneStepWorkSegment(decision),
       owner_blocker_guidance: usesStandardOwnerBlockerGuidance(decision),
-      ...(request.include_model_context === true
+      ...(modelContext !== null
         ? {model_context_schema_version: "loopx_turn_model_context_v0",
-          model_context_changes: hostModelContextChanges(
-            decision, request, request.original_context_readable === true && legacy === null,
-            request.source_number_tokens)} : {}),
+          model_context_changes: modelContext.projection,
+          ...(modelContext.offloaded_pointers.length > 0 ? {
+            model_context_offloaded_pointers: modelContext.offloaded_pointers,
+            model_context_section_digests: modelContext.section_digests,
+          } : {})} : {}),
       ...(operation === "host_dispatch_context" ? {work_identity: completeWorkIdentity(decision),
         ...(request.include_session_lineage === true ? {session_lineage: completeSessionLineage(decision)} : {})} : {})};
   }

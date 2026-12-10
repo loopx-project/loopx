@@ -37,6 +37,9 @@ export interface LocalSessionsDeps {
   /** Every thread's agent session, sessionId → instance id, read once per page call: a session
    *  that is a thread anywhere is not external. */
   importedSessions: () => Map<string, string>;
+  /** Upstream host session ids already owned by Core managed_runtime sessions; suppressed from
+   *  ordinary local chat lists so Core employees never leak into `对话`. */
+  coreManagedSessions?: () => ReadonlySet<string>;
   /** The instances live: hidden ones are left out, and `store` names the session store each one's
    *  sessions live in (same adapter, same account env): one store is asked once, so a session
    *  never appears under two instances. */
@@ -227,12 +230,16 @@ export class LocalSessions {
     const limit = Number.isFinite(Number(limitRaw)) ? Math.min(Math.max(Number(limitRaw), 1), 500) : 100;
     const cursor = typeof cursorRaw === 'string' && cursorRaw ? cursorRaw : null;
     const owners = this.deps.importedSessions();
+    const coreManaged = this.deps.coreManagedSessions?.();
     const listAll = this.deps.listAll?.() ?? true;
     const all: ExternalSession[] = [];
     let scannedAt: string | null = null;
     for (const { at, sessions } of this.cache.values()) {
       if (scannedAt === null || at > Date.parse(scannedAt)) scannedAt = new Date(at).toISOString();
-      for (const session of sessions) if (!owners.has(session.sessionId) && (listAll || session.loopx)) all.push(session);
+      for (const session of sessions) {
+        if (owners.has(session.sessionId) || coreManaged?.has(session.sessionId)) continue;
+        if (listAll || session.loopx) all.push(session);
+      }
     }
     const key = (s: ExternalSession) => `${s.updatedAt ?? ''}|${s.agent}/${s.sessionId}`;
     all.sort((a, b) => key(b).localeCompare(key(a)));

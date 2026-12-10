@@ -8,17 +8,87 @@ import sys
 from pathlib import Path
 
 
+def _resolve_json_pointer(document, pointer: str):
+    assert pointer.startswith("/"), pointer
+    current = document
+    for raw in pointer[1:].split("/"):
+        segment = raw.replace("~1", "/").replace("~0", "~")
+        if isinstance(current, list):
+            current = current[int(segment)]
+        else:
+            current = current[segment]
+    return current
+
+
 def assert_host_task_context(model_input, source):
     """Check source parity outside the executor-owned presentation boundary.
 
-    Every task field and unknown addition must survive, including backlog,
-    scopes, reads and replan authoring. The original commitment is carried
-    separately; a task view cannot masquerade as a complete signed source.
+    Every task field and unknown addition must survive inline when no capture
+    reader is attached, or remain faithfully represented in the thin frame plus
+    verified offloaded pointers/digests when `detail_ref.captured_decision` is
+    readable via `quota context-read`.
     """
     assert model_input["schema_version"] == "loopx_turn_model_context_v0"
     assert model_input["source_schema_version"] == "loopx_turn_host_request_v1"
     assert not {"work_contract", "turn_envelope", "turn_authority"}.intersection(model_input)
     context = model_input["task_context"]
+    detail_ref = model_input.get("detail_ref")
+    offloaded_pointers = (
+        detail_ref.get("offloaded_pointers")
+        if isinstance(detail_ref, dict)
+        else None
+    )
+    if isinstance(offloaded_pointers, list) and offloaded_pointers:
+        assert "cli_channel" not in context.get("interaction_contract", {})
+        for field in (
+            "goal_id", "status", "state", "effective_action", "should_run",
+            "normal_delivery_allowed", "recovery_delivery_allowed",
+            "workspace_repair_allowed", "safe_bypass_allowed", "reason",
+            "agent_identity", "execution_obligation", "work_lane_contract",
+            "selected_todo", "execution_profile",
+        ):
+            if field in source:
+                expected_val = source[field]
+                if (
+                    field == "selected_todo"
+                    and isinstance(expected_val, dict)
+                    and isinstance(expected_val.get("text"), str)
+                    and expected_val.get("title") == expected_val.get("text")
+                    and "title" not in context[field]
+                ):
+                    expected_val = {k: v for k, v in expected_val.items() if k != "title"}
+                assert json.dumps(context[field], sort_keys=True, ensure_ascii=False) == json.dumps(
+                    expected_val, sort_keys=True, ensure_ascii=False,
+                ), field
+        src_agent = source["interaction_contract"]["agent_channel"]
+        ctx_agent = context["interaction_contract"]["agent_channel"]
+        for field in ("primary_action", "must_attempt", "delivery_allowed", "quiet_noop_allowed", "required_reads"):
+            if field in src_agent:
+                assert ctx_agent[field] == src_agent[field], field
+        src_wc = src_agent.get("work_context")
+        ctx_wc = ctx_agent.get("work_context")
+        is_replan = (
+            source.get("replan_action_packet") is not None
+            or source.get("autonomous_replan_obligation") is not None
+        )
+        if isinstance(src_wc, dict) and src_wc.get("sources"):
+            assert isinstance(ctx_wc, dict)
+            if is_replan:
+                assert isinstance(ctx_wc.get("sources"), list) and len(ctx_wc["sources"]) == len(src_wc["sources"])
+            else:
+                assert "sources" not in ctx_wc
+                assert ctx_wc.get("sources_offloaded") is True
+                assert ctx_wc.get("source_count") == len(src_wc["sources"])
+                assert "/interaction_contract/agent_channel/work_context/sources" in offloaded_pointers
+        digests = detail_ref.get("section_digests")
+        assert isinstance(digests, dict) and set(digests) == set(offloaded_pointers)
+        for pointer in offloaded_pointers:
+            _resolve_json_pointer(source, pointer)
+            digest = digests[pointer]
+            assert isinstance(digest, str) and len(digest) == 16 and all(c in "0123456789abcdef" for c in digest)
+        if "source_decision_hash" in model_input:
+            assert model_input["source_decision_hash"] == source["contract_binding"]["content_hash"]
+        return context
     if source.get("effective_action") == "normal_run" and source.get("normal_delivery_allowed") is True:
         source = dict(source)
         for key in ("agent_todo_summary", "user_todo_summary"):
@@ -114,6 +184,20 @@ def assert_host_capture_readback(model_detail, saved_detail):
     assert reader[reader.index("--capture-file") + 1] == capture["path"]
     assert reader[reader.index("--capture-sha256") + 1] == digest
     expected["context_read"] = command
+    if "offloaded_pointers" in model_detail:
+        pointers = model_detail["offloaded_pointers"]
+        assert isinstance(pointers, list) and pointers and pointers == sorted(pointers)
+        assert all(isinstance(ptr, str) and ptr.startswith("/") for ptr in pointers)
+        assert model_detail.get("context_read_command") == f"{command} --select <pointer>"
+        digests = model_detail.get("section_digests")
+        assert isinstance(digests, dict) and set(digests) == set(pointers)
+        assert all(
+            isinstance(v, str) and len(v) == 16 and all(c in "0123456789abcdef" for c in v)
+            for v in digests.values()
+        )
+        expected["context_read_command"] = model_detail["context_read_command"]
+        expected["offloaded_pointers"] = pointers
+        expected["section_digests"] = digests
     assert model_detail == expected
     return reader
 

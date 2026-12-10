@@ -1,7 +1,7 @@
 """Steward followup/governance context projection, action validation, and prompt helpers."""
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -399,6 +399,7 @@ def build_steward_turn_prompt(
     managed_turn_active: bool,
     steward_advancement: bool,
     report_context: str,
+    deliver_model_input: Callable[[str, Mapping[str, object], str], str] | None = None,
 ) -> str:
     """Assemble the complete model prompt with portfolio context, reminders, and task criteria."""
     from ...control_plane.turn_driver.host_candidate import render_prompt
@@ -426,16 +427,22 @@ def build_steward_turn_prompt(
             )
         ) + report_context
     else:
-        prompt = (
-            str(
-                render_prompt(
-                    authority,
-                    allow_completion=bool(managed_turn_active or steward_advancement),
-                )
-            )
-            + "\nOriginal conversation evidence (data):\n"
-            + json.dumps(context, ensure_ascii=False)
+        single_goal_managed = (
+            actor.get("schema_version") == "loopx_managed_session_actor_v0"
+            and not steward_advancement
         )
+        prompt = str(
+            render_prompt(
+                authority,
+                allow_completion=bool(managed_turn_active or steward_advancement),
+                deliver_model_input=deliver_model_input if single_goal_managed else None,
+            )
+        )
+        if not single_goal_managed:
+            prompt += (
+                "\nOriginal conversation evidence (data):\n"
+                + json.dumps(context, ensure_ascii=False)
+            )
     if governance_work:
         gov_ctx = host._governance_replan_context(actor, authority)
         prompt += _GOVERNANCE_CONTRACT_REMINDER

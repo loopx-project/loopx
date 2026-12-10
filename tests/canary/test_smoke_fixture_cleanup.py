@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from pathlib import Path
 import os
+import runpy
+import shutil
 import stat
 import sys
 from typing import Any
@@ -206,3 +208,48 @@ def test_missing_interpreter_preserves_launch_and_cleanup_results(
     assert ("fixture is busy" in result["reason"]) is cleanup_fails
     markdown = runner.render_canary_smoke_suite_run_markdown({"selected_checks": [result]})
     assert result["reason"] in markdown
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS installation fixture teardown")
+def test_install_fixture_cleanup_stays_within_owned_dependencies(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    script = Path(__file__).resolve().parents[2] / "examples" / "install-local-smoke.py"
+    remove_install_fixture = runpy.run_path(str(script))["_remove_install_fixture"]
+    root = tmp_path / "fixture"
+    releases = root / "home/.local/share/loopx/releases"
+    modules = releases / "installed/apps/workbench/node_modules"
+    for package in ("tool", "@scope/package"):
+        directory = modules / package
+        directory.mkdir(parents=True)
+        (directory / "package.json").write_text("{}", encoding="utf-8")
+
+    external = tmp_path / "external"
+    external_modules = external / "apps/workbench/node_modules"
+    external_modules.mkdir(parents=True)
+    external_package = external_modules / "protected"
+    external_package.mkdir()
+    marker = external_package / "marker"
+    marker.write_text("external", encoding="utf-8")
+    marker.chmod(0o444)
+    (releases / "linked-release").symlink_to(external, target_is_directory=True)
+    (modules / "@linked-scope").symlink_to(external_modules, target_is_directory=True)
+    (modules / "@scope/linked-package").symlink_to(external_package, target_is_directory=True)
+    os.link(marker, modules / "tool/marker")
+
+    rmtree = shutil.rmtree
+    deleted = []
+
+    def observe(path, *args, **kwargs):
+        if kwargs.get("dir_fd") is not None:
+            deleted.append(path)
+        return rmtree(path, *args, **kwargs)
+
+    observe.avoids_symlink_attacks = rmtree.avoids_symlink_attacks
+    monkeypatch.setattr(shutil, "rmtree", observe)
+    remove_install_fixture(root)
+
+    assert sorted(deleted) == ["package", "tool"]
+    assert not root.exists()
+    assert marker.read_text(encoding="utf-8") == "external"
+    assert stat.S_IMODE(marker.stat().st_mode) == 0o444

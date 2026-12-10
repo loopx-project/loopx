@@ -219,7 +219,9 @@ async function loadCanonicalWorkItems(
   const nowSeconds = Date.now() / 1000;
   const observedAt = new Date(nowSeconds * 1000).toISOString();
   const projectedFields = await projectCanonicalTodoFields({
-    kind: "fields",
+    kind: "query",
+    query: { role: "agent" },
+    include_acceptance: false,
     todos: canonical.todos as JsonObject[],
     rollout_events: [],
     observed_at: nowSeconds,

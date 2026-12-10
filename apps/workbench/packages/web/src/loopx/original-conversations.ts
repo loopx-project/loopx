@@ -1,17 +1,46 @@
-import { parseManagerHistory } from './manager';
+import {
+  buildManagerTurnEventsPath,
+  parseManagerActiveTurn,
+  parseManagerHistory,
+  type ManagerActiveTurn,
+} from './manager';
+import { loopxApiPath } from './host-url';
+import type { HostTurnObservation } from './status';
 
 export interface OriginalConversation {
   sessionId: string;
   goalId: string;
   agentId: string;
   instance: string | null;
+  createdAt?: string;
   updatedAt: string | null;
   transcriptRevision?: string | null;
+  activeTurnId?: string | null;
+  status?: string | null;
+  executorId?: string | null;
+}
+
+export interface ManagedExecutorOption {
+  id: string;
+  label: string;
+  available: boolean;
+  steering: boolean;
+  managedUnrestrictedAvailable: boolean;
+  reason: string | null;
+}
+
+export interface ManagedTurnControlState {
+  available: boolean;
+  reason: string | null;
+  continueGoal: boolean;
+  replyRoute: string | null;
+  replyRoutes: string[];
 }
 
 export class OriginalSessionUnavailableError extends Error {}
 
 const base = '/api/loopx/api/chat/sessions';
+const capabilitiesPath = '/api/loopx/api/chat/capabilities';
 type Row = Record<string, unknown>;
 
 function object(value: unknown): value is Row {
@@ -22,8 +51,46 @@ function parseTranscriptRevision(value: unknown): string | null {
   return typeof value === 'string' && value.trim().length > 0 ? value : null;
 }
 
-async function get(path: string, token: string | undefined, signal: AbortSignal): Promise<Row> {
-  const response = await fetch(path, { headers: { Authorization: `Bearer ${token ?? ''}` }, signal });
+function normalizeRouteList(single: unknown, multi: unknown): string[] {
+  const routes: string[] = [];
+  const seen = new Set<string>();
+  if (Array.isArray(multi)) {
+    for (const item of multi) {
+      if (typeof item === 'string' && item.trim() && !seen.has(item.trim())) {
+        const clean = item.trim();
+        seen.add(clean);
+        routes.push(clean);
+      }
+    }
+  }
+  if (typeof single === 'string' && single.trim() && !seen.has(single.trim())) {
+    routes.unshift(single.trim());
+  }
+  return routes;
+}
+
+function parseOriginalRow(row: Row, goalId: string, agentId: string, instance: string | null): OriginalConversation {
+  if (typeof row.session_id !== 'string' || !row.session_id) throw new Error('Invalid session identity');
+  return {
+    goalId,
+    agentId,
+    instance,
+    sessionId: row.session_id,
+    ...(typeof row.created_at === 'string' && Number.isFinite(Date.parse(row.created_at)) ? { createdAt: row.created_at } : {}),
+    updatedAt: typeof row.updated_at === 'string' ? row.updated_at : null,
+    transcriptRevision: parseTranscriptRevision(row.transcript_revision),
+    activeTurnId: typeof row.active_turn_id === 'string' && row.active_turn_id.trim() ? row.active_turn_id.trim() : null,
+    status: typeof row.status === 'string' ? row.status : null,
+    executorId: typeof row.executor_endpoint_id === 'string' && row.executor_endpoint_id.trim()
+      ? row.executor_endpoint_id.trim()
+      : typeof row.agent_id === 'string' && row.agent_id.trim()
+        ? row.agent_id.trim()
+        : null,
+  };
+}
+
+async function get(path: string, token: string | undefined, signal: AbortSignal, hostId?: string | null): Promise<Row> {
+  const response = await fetch(loopxApiPath(path, hostId), { headers: { Authorization: `Bearer ${token ?? ''}` }, signal });
   if (!response.ok) throw new Error('Core conversation read failed');
   const result: unknown = await response.json();
   if (!object(result) || result.ok !== true) throw new Error('Invalid Core reply');
@@ -36,25 +103,54 @@ function matches(row: unknown, goalId: string, agentId: string, instance: string
     && row.session_mode === 'managed_runtime' && row.status !== 'closed';
 }
 
-export async function originalConversations(goalId: string, agentId: string, token: string | undefined, signal: AbortSignal) {
+export async function originalConversations(goalId: string, agentId: string, token: string | undefined, signal: AbortSignal, hostId?: string | null) {
   const query = new URLSearchParams({ goal_id: goalId, managed_agent_id: agentId });
-  const result = await get(`${base}?${query}`, token, signal);
+  const result = await get(`${base}?${query}`, token, signal, hostId);
   const instance = result.goal_instance_id;
   if (result.schema_version !== 'loopx_chat_session_list_v1' || result.goal_id !== goalId || result.managed_agent_id !== agentId
     || !(instance === null || typeof instance === 'string' && instance.length > 0) || !Array.isArray(result.sessions)) {
     throw new Error('Unverified conversation directory');
   }
   return result.sessions.map((row: unknown): OriginalConversation => {
-    if (!matches(row, goalId, agentId, instance) || typeof row.session_id !== 'string' || !row.session_id) throw new Error('Invalid session identity');
-    return {
-      goalId,
-      agentId,
-      instance,
-      sessionId: row.session_id,
-      updatedAt: typeof row.updated_at === 'string' ? row.updated_at : null,
-      transcriptRevision: parseTranscriptRevision(row.transcript_revision),
-    };
+    if (!matches(row, goalId, agentId, instance)) throw new Error('Invalid session identity');
+    return parseOriginalRow(row, goalId, agentId, instance);
   });
+}
+
+export type OriginalConversationsProbe = 'available' | 'empty' | 'error';
+
+/** Lightweight read-only probe distinguishing active Core sessions, confirmed empty, and read failure. */
+/** True when a registered agent has an observed external host thread, so External runs has real read-only rows without any Core session. */
+export function hasRegisteredExternalThreads(
+  agents: readonly string[] | undefined,
+  hostTurns: HostTurnObservation | null | undefined,
+): boolean {
+  if (!agents?.length || !hostTurns?.threads.length) return false;
+  const registered = new Set(agents.map((id) => id.trim()).filter(Boolean));
+  return hostTurns.threads.some((row) => registered.has(row.agent));
+}
+
+export async function probeOriginalConversations(
+  goalId: string,
+  agents: readonly string[] | undefined,
+  token: string | undefined,
+  signal: AbortSignal,
+): Promise<OriginalConversationsProbe> {
+  if (!agents?.length) return 'empty';
+  const unique = [...new Set(agents.map((id) => id.trim()).filter(Boolean))];
+  if (!unique.length) return 'empty';
+  let failed = false;
+  for (const agentId of unique) {
+    if (signal.aborted) return 'error';
+    try {
+      const rows = await originalConversations(goalId, agentId, token, signal);
+      if (rows.length > 0) return 'available';
+    } catch {
+      if (signal.aborted) return 'error';
+      failed = true;
+    }
+  }
+  return failed ? 'error' : 'empty';
 }
 
 export async function originalHistory(target: OriginalConversation, token: string | undefined, signal: AbortSignal) {
@@ -69,15 +165,248 @@ export async function readOriginalHistory(target: OriginalConversation, token: s
   const row = current.find(row => row.sessionId === target.sessionId && row.instance === target.instance);
   if (!row) throw new OriginalSessionUnavailableError('Session no longer registered');
   const rowRevision = row.transcriptRevision ?? null;
-  if (rowRevision !== null && previousRevision != null && rowRevision === previousRevision) return null;
+  if (rowRevision !== null && previousRevision != null && rowRevision === previousRevision && !row.activeTurnId) return null;
   const snapshot = await get(`${base}/${encodeURIComponent(target.sessionId)}`, token, signal);
   if (snapshot.schema_version !== 'loopx_chat_store_v1' || !matches(snapshot.session, target.goalId, target.agentId, target.instance)
     || snapshot.session.session_id !== target.sessionId || !Array.isArray(snapshot.messages)) throw new OriginalSessionUnavailableError('Unverified conversation history');
   const snapshotRevision = parseTranscriptRevision(snapshot.session.transcript_revision);
+  const activeTurn: ManagerActiveTurn | null = parseManagerActiveTurn(target.sessionId, snapshot);
   return {
     messages: parseManagerHistory(snapshot.messages),
     transcriptRevision: snapshotRevision ?? rowRevision,
     updatedAt: row.updatedAt,
+    activeTurn,
+  };
+}
+
+/** Discover available Core executors (`codex`, `agy-cli`, etc.) from `/api/chat/capabilities`. */
+export async function fetchManagedExecutors(
+  token: string | undefined,
+  signal: AbortSignal,
+): Promise<ManagedExecutorOption[]> {
+  const result = await get(capabilitiesPath, token, signal);
+  const rawAdapters = result.adapters;
+  const rows: Row[] = Array.isArray(rawAdapters)
+    ? rawAdapters.filter(object)
+    : object(rawAdapters)
+      ? Object.entries(rawAdapters).flatMap(([id, value]) => (object(value) ? [{ agent_id: id, ...value }] : []))
+      : [];
+  const options: ManagedExecutorOption[] = [];
+  const seen = new Set<string>();
+  for (const row of rows) {
+    const id = typeof row.agent_id === 'string' && row.agent_id.trim()
+      ? row.agent_id.trim()
+      : typeof row.id === 'string' && row.id.trim()
+        ? row.id.trim()
+        : '';
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    const label = typeof row.display_name === 'string' && row.display_name.trim()
+      ? row.display_name.trim()
+      : typeof row.label === 'string' && row.label.trim()
+        ? row.label.trim()
+        : id;
+    const reason = typeof row.unavailable_reason === 'string' && row.unavailable_reason.trim()
+      ? row.unavailable_reason.trim()
+      : typeof row.reason === 'string' && row.reason.trim()
+        ? row.reason.trim()
+        : null;
+    options.push({
+      id,
+      label,
+      available: row.available !== false,
+      steering: row.steering === true,
+      managedUnrestrictedAvailable: row.managed_unrestricted_available === true,
+      reason,
+    });
+  }
+  return options;
+}
+
+/** Open or resume a Core `managed_runtime` session for a registered Goal employee. */
+export async function startManagedSession(params: {
+  goalId: string;
+  managedAgentId: string;
+  executorId?: string;
+  token?: string;
+  signal: AbortSignal;
+}): Promise<OriginalConversation> {
+  const body: Record<string, unknown> = {
+    goal_id: params.goalId,
+    managed_agent_id: params.managedAgentId,
+    mode: 'resume_latest',
+  };
+  if (params.executorId && params.executorId.trim()) body.agent_id = params.executorId.trim();
+  const res = await fetch(loopxApiPath(base), {
+    method: 'POST',
+    signal: params.signal,
+    headers: {
+      Authorization: `Bearer ${params.token ?? ''}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify(body),
+  });
+  const payload: unknown = await res.json().catch(() => null);
+  if (!res.ok || !object(payload) || payload.ok !== true || !object(payload.session)) {
+    const message = object(payload) && typeof payload.error === 'string' && payload.error.trim()
+      ? payload.error.trim()
+      : 'Could not start managed session';
+    throw new Error(message);
+  }
+  const session = payload.session;
+  const instance = session.goal_instance_id === null || typeof session.goal_instance_id === 'string'
+    ? session.goal_instance_id
+    : null;
+  if (!matches(session, params.goalId, params.managedAgentId, instance)) {
+    throw new Error('Unverified managed session');
+  }
+  return parseOriginalRow(session, params.goalId, params.managedAgentId, instance);
+}
+
+/** Inspect governed `loopx turn` availability and continuation settings for one Core session. */
+export async function inspectManagedTurn(
+  target: OriginalConversation,
+  token: string | undefined,
+  signal: AbortSignal,
+): Promise<ManagedTurnControlState | null> {
+  const path = `${base}/${encodeURIComponent(target.sessionId)}/native-turn?${new URLSearchParams({ agent_id: target.agentId })}`;
+  const res = await get(path, token, signal);
+  if (res.session_id !== target.sessionId || typeof res.available !== 'boolean') return null;
+  const replyRoutes = normalizeRouteList(res.reply_route, res.reply_routes);
+  return {
+    available: res.available,
+    reason: typeof res.reason === 'string' && res.reason.trim() ? res.reason.trim() : null,
+    continueGoal: res.continue_goal === true,
+    replyRoute: replyRoutes[0] ?? null,
+    replyRoutes,
+  };
+}
+
+/** Submit one governed `loopx turn` on a managed Core session. */
+export async function runManagedTurn(
+  target: OriginalConversation,
+  token: string | undefined,
+  signal: AbortSignal,
+  operationId: string,
+): Promise<{ turnId: string; status: string; eventsPath: string }> {
+  const path = `${base}/${encodeURIComponent(target.sessionId)}/native-turn`;
+  const res = await fetch(loopxApiPath(path), {
+    method: 'POST',
+    signal,
+    headers: {
+      Authorization: `Bearer ${token ?? ''}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ agent_id: target.agentId, operation_id: operationId }),
+  });
+  const payload: unknown = await res.json().catch(() => null);
+  if (!res.ok || !object(payload) || payload.ok !== true || !object(payload.turn)) {
+    if (res.status === 409 && object(payload) && payload.error_code === 'managed_turn_unavailable') {
+      throw new OriginalTaskDeclined(
+        typeof payload.error === 'string' && payload.error.trim() ? payload.error.trim() : 'Managed turn declined',
+      );
+    }
+    const message = object(payload) && typeof payload.error === 'string' && payload.error.trim()
+      ? payload.error.trim()
+      : 'Managed turn submission failed';
+    throw new Error(message);
+  }
+  const turn = payload.turn;
+  const turnId = typeof turn.turn_id === 'string' ? turn.turn_id.trim() : '';
+  if (!turnId || turn.session_id !== target.sessionId) throw new Error('Invalid managed turn acknowledgement');
+  return {
+    turnId,
+    status: typeof turn.status === 'string' ? turn.status : 'queued',
+    eventsPath: buildManagerTurnEventsPath(target.sessionId, turnId),
+  };
+}
+
+/** Toggle autonomous continuation (`continue_goal`) while preserving configured Lark reply routes. */
+export async function configureManagedContinuation(
+  target: OriginalConversation,
+  token: string | undefined,
+  signal: AbortSignal,
+  opts: { continueGoal: boolean; replyRoute?: string | null; replyRoutes?: string[] },
+): Promise<ManagedTurnControlState> {
+  const path = `${base}/${encodeURIComponent(target.sessionId)}/native-turn`;
+  const routes = normalizeRouteList(opts.replyRoute, opts.replyRoutes);
+  const endpoint = loopxApiPath(path);
+  const post = async (body: Record<string, unknown>) => fetch(endpoint, {
+    method: 'POST',
+    signal,
+    headers: {
+      Authorization: `Bearer ${token ?? ''}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify(body),
+  });
+
+  const primaryBody: Record<string, unknown> = {
+    agent_id: target.agentId,
+    continue_goal: opts.continueGoal,
+  };
+  if (opts.continueGoal && routes.length > 1) {
+    primaryBody.reply_routes = routes;
+  } else if (opts.continueGoal && routes.length === 1) {
+    primaryBody.reply_route = routes[0];
+  }
+
+  let res = await post(primaryBody);
+  // Gracefully fall back to singular reply_route when talking to a pre-#10631 Core server.
+  if (res.status === 409 && opts.continueGoal && routes.length > 1) {
+    res = await post({
+      agent_id: target.agentId,
+      continue_goal: true,
+      reply_route: routes[0],
+    });
+  }
+  const payload: unknown = await res.json().catch(() => null);
+  if (!res.ok || !object(payload) || payload.ok !== true) {
+    const message = object(payload) && typeof payload.error === 'string' && payload.error.trim()
+      ? payload.error.trim()
+      : 'Could not update continuation settings';
+    throw new Error(message);
+  }
+  const savedRoutes = normalizeRouteList(payload.reply_route, payload.reply_routes);
+  return {
+    available: true,
+    reason: null,
+    continueGoal: payload.continue_goal === true,
+    replyRoute: savedRoutes[0] ?? null,
+    replyRoutes: savedRoutes,
+  };
+}
+
+/** Steer an active Core turn in place via `POST /api/chat/sessions/:sid/turns/:tid/steer`. */
+export async function steerOriginalTurn(
+  target: OriginalConversation,
+  token: string | undefined,
+  turnId: string,
+  message: string,
+  clientIngressId: string,
+  signal: AbortSignal,
+): Promise<{ turnId: string; status: string; created: boolean }> {
+  const path = `${base}/${encodeURIComponent(target.sessionId)}/turns/${encodeURIComponent(turnId)}/steer`;
+  const res = await fetch(loopxApiPath(path), {
+    method: 'POST',
+    signal,
+    headers: {
+      Authorization: `Bearer ${token ?? ''}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ message, client_ingress_id: clientIngressId }),
+  });
+  const payload: unknown = await res.json().catch(() => null);
+  if (!res.ok || !object(payload) || payload.ok !== true) {
+    const err = object(payload) && typeof payload.error === 'string' && payload.error.trim()
+      ? payload.error.trim()
+      : 'Could not steer active turn';
+    throw new Error(err);
+  }
+  return {
+    turnId: typeof payload.turn_id === 'string' && payload.turn_id ? payload.turn_id : turnId,
+    status: typeof payload.status === 'string' ? payload.status : 'delivered',
+    created: payload.created !== false,
   };
 }
 
@@ -159,7 +488,7 @@ export async function originalTaskTurn(target: OriginalConversation, token: stri
   if (turn === null && submit) {
     if (before.available !== true) throw new Error('Managed turn unavailable');
     beforePost?.();
-    const res = await fetch(path, { method: 'POST', signal, headers: { Authorization: 'Bearer ' + (token ?? ''), 'Content-Type': 'application/json' },
+    const res = await fetch(loopxApiPath(path), { method: 'POST', signal, headers: { Authorization: 'Bearer ' + (token ?? ''), 'Content-Type': 'application/json' },
       body: JSON.stringify({ agent_id: target.agentId, todo_id: attempt.todo, operation_id: attempt.operation }) });
     if (!res.ok) {
       const error: unknown = res.status === 409 ? await res.json() : null;

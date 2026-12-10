@@ -28,7 +28,7 @@ from ..control_plane.work_items.recommendation_source_io import (
     load_recommendation_source_goal,
 )
 from ..control_plane.todos.resume_condition import TodoResumeRolloutEvents
-from ..control_plane.work_items.refresh_recommendation import RefreshPlanningSource
+from ..control_plane.work_items.recommendation_source_io import RefreshPlanningSource
 from ..file_lock import exclusive_file_lock
 from ..paths import resolve_runtime_root
 
