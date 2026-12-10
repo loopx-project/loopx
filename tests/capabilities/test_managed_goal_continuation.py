@@ -275,3 +275,77 @@ def test_real_quota_advances_independent_todo_when_selected_todo_retained(
     second_result = continuation.advance_idle_session(service, monitor, employee_actor)
     assert second_result is None
     assert len(submitted) == 1
+
+
+def test_acquire_steward_task_lease_recovers_from_historical_identity_mismatch(monkeypatch):
+    import pytest
+
+    from loopx.capabilities.native_chat import steward_commands
+
+    acquire_keys: list[str] = []
+
+    def fake_native_command(_controller, argv, **_kwargs):
+        if argv[:2] == ["task-lease", "inspect"]:
+            return {
+                "ok": True,
+                "active": False,
+                "lease": {
+                    "version": 14,
+                    "idempotency_key": "managed-session.other-turn-in-between",
+                    "owner": "worker",
+                },
+            }
+        assert argv[:2] == ["task-lease", "acquire"]
+        key = argv[argv.index("--idempotency-key") + 1]
+        acquire_keys.append(key)
+        if key == "managed-session.advancement.abc":
+            raise steward_commands.NativeStewardCommandError(
+                {
+                    "ok": False,
+                    "error_code": "coordination_operation_identity_mismatch",
+                    "error": "operation id already names a different coordination request",
+                }
+            )
+        return {"ok": True, "lease": {"version": 15, "idempotency_key": key, "owner": "worker"}}
+
+    monkeypatch.setattr(steward_commands, "native_command", fake_native_command)
+    request = {
+        "actor": {"goal_id": "g1", "agent_id": "worker"},
+        "todo_id": "todo_1",
+        "turn_instance_id": "managed-session.advancement.abc",
+    }
+    lease = steward_commands.acquire_steward_task_lease(
+        Mock(),
+        request,
+        "turn-99",
+        recovery=False,
+        admission_retry=False,
+        claim_args=None,
+    )
+    assert acquire_keys == [
+        "managed-session.advancement.abc",
+        "managed-session.advancement.abc.admission-retry.turn-99",
+    ]
+    assert lease["version"] == 15
+
+    active_keys: list[str] = []
+
+    def fake_active_command(_controller, argv, **_kwargs):
+        if argv[:2] == ["task-lease", "inspect"]:
+            return {"ok": True, "active": True, "lease": {"version": 15, "idempotency_key": "other", "owner": "peer"}}
+        active_keys.append(argv[argv.index("--idempotency-key") + 1])
+        raise steward_commands.NativeStewardCommandError(
+            {"ok": False, "error_code": "coordination_operation_identity_mismatch", "error": "mismatch"}
+        )
+
+    monkeypatch.setattr(steward_commands, "native_command", fake_active_command)
+    with pytest.raises(steward_commands.NativeStewardCommandError):
+        steward_commands.acquire_steward_task_lease(
+            Mock(),
+            request,
+            "turn-100",
+            recovery=False,
+            admission_retry=False,
+            claim_args=None,
+        )
+    assert active_keys == ["managed-session.advancement.abc"]
