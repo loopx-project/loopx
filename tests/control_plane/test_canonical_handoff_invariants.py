@@ -949,7 +949,7 @@ def test_invalid_requested_policy_leaves_canonical_authority_unchanged(
 
 
 @pytest.mark.parametrize("status", ["open", "deferred"])
-def test_hard_lease_prunes_retired_unregistered_excluded_agent_and_restores_contract(
+def test_hard_lease_prunes_retired_unregistered_excluded_agent_and_clears_warning(
     tmp_path, canonical_workspace, status
 ):
     registry, state = canonical_workspace(tmp_path, handoff_mode="hard_lease")
@@ -980,11 +980,11 @@ def test_hard_lease_prunes_retired_unregistered_excluded_agent_and_restores_cont
     else:
         _acquire(registry, tmp_path, todo["todo_id"], owner=AGENT_A)
 
-    # Retire the agent from the Goal registry, triggering todo_excludes_unregistered_agent.
+    # Retire the agent from the Goal registry, leaving its exclusion persisted.
     raw_reg["goals"][0]["coordination"]["registered_agents"] = [AGENT_A, AGENT_B, ORCHESTRATOR]
     registry.write_text(json.dumps(raw_reg), encoding="utf-8")
 
-    failing_contract = check_contract(
+    contract_before = check_contract(
         registry_path=registry,
         runtime_root_override=str(tmp_path / "runtime"),
         scan_roots=[],
@@ -992,11 +992,12 @@ def test_hard_lease_prunes_retired_unregistered_excluded_agent_and_restores_cont
         goal_id_filter=GOAL_ID,
         include_public_boundary_scan=False,
     )
-    assert not failing_contract["ok"]
-    assert any(
-        diag["code"] == "todo_excludes_unregistered_agent"
-        for diag in failing_contract["error_diagnostics"]
+    warning = (
+        f"{GOAL_ID}: canonical todo {todo['todo_id']} agent todo excludes an agent "
+        "that is not registered for this goal"
     )
+    assert contract_before["ok"], contract_before["error_diagnostics"]
+    assert warning in contract_before["warnings"]
 
     leases_before = _snapshot(registry)["leases"]
     updated = update_goal_todo(
@@ -1019,6 +1020,7 @@ def test_hard_lease_prunes_retired_unregistered_excluded_agent_and_restores_cont
         include_public_boundary_scan=False,
     )
     assert healthy_contract["ok"]
+    assert warning not in healthy_contract["warnings"]
 
     # Registered exclusion removal still requires lifecycle rejection on hard_lease.
     with pytest.raises(LocalCoordinationAuthorityRejection) as error:
