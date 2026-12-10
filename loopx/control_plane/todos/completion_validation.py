@@ -26,10 +26,6 @@ from ..runtime.validation_command import (
     run_caller_validation,
 )
 from .active_state_editing import find_todo_block
-from .completion_policy import (
-    build_completion_policy_request,
-    linked_successors_from_state,
-)
 from .completion_validation_projection import (
     completion_validation_declaration,
     completion_validation_declaration_sha256,
@@ -507,34 +503,6 @@ def resolve_private_completion_validation_declaration(
             declaration=declaration,
         )
     return declaration
-
-
-def completion_policy_source_from_state(
-    *,
-    registry_path: Path,
-    goal_id: str,
-    lines: list[str],
-    successor_todo_ids: list[str],
-    facts: Mapping[str, Any],
-) -> dict[str, Any]:
-    """Project lock-comparable facts for the TS completion policy."""
-
-    return build_completion_policy_request(
-        registry_path=registry_path,
-        goal_id=goal_id,
-        claimed_by=facts.get("claimed_by"),
-        next_claimed_by=facts.get("next_claimed_by"),
-        next_agent_todo=facts.get("next_agent_todo"),
-        next_action_kind=facts.get("next_action_kind"),
-        next_continuation_policy=facts.get("next_continuation_policy"),
-        next_excluded_agents=facts.get("next_excluded_agents") or [],
-        self_merged=bool(facts.get("self_merged")),
-        evidence=facts.get("evidence"),
-        linked_successors=linked_successors_from_state(
-            lines=lines,
-            successor_todo_ids=successor_todo_ids,
-        ),
-    )
 
 
 def execute_completion_validation_effects(

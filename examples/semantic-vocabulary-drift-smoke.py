@@ -249,7 +249,7 @@ RETURN_PATH_ANCHOR = {
     "turn_result_kind": {"loopx/control_plane/turn_driver/executor.py::_task_validation_receipt": ["recovery_kind"]},
 }
 TWIN_ROOT_ANCHOR = "loopx/control_plane"
-TWIN_BUDGET_ANCHOR = 39
+TWIN_BUDGET_ANCHOR = 35
 # Net non-generated Python line-growth ceiling across loopx/control_plane/**/*.py
 # (including __init__.py, excluding verified generated outputs). Equal-size basename
 # renames preserve this line total and still require independent retirement evidence.

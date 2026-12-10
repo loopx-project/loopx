@@ -1296,7 +1296,7 @@
   "dual_runtime_twins": {
     "meaning": "Same-basename .py/.ts module pairs under the control plane plus a net non-generated Python line-growth ceiling across loopx/control_plane/**/*.py (including __init__.py, excluding verified generated outputs). This ceiling caps additive Python growth; reducing the same-basename twin count still requires independent retirement evidence because equal-size basename renames preserve the total line count.",
     "root": "loopx/control_plane",
-    "module_budget": 39,
+    "module_budget": 35,
     "non_generated_python_line_budget": 187543
   },
   "inventory_ratchets": {

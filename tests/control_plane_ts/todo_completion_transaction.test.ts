@@ -404,3 +404,91 @@ test("runtime input and validation receipts fail closed", () => {
     /cannot record both no_followup and a successor/,
   );
 });
+
+test("completion policy preserves Python-whitespace agent identity and evidence semantics", () => {
+  const unicodeRequest = {
+    ...completionPolicyRequest,
+    claimed_by: "agent\u0085a",
+    registered_agents: ["agent\u0085a", "agent-b"],
+    next_claimed_by: "agent\u0085b",
+    next_continuation_policy: null,
+    next_excluded_agents: ["agent\u0085a"],
+    self_merged: false,
+    evidence: null,
+  };
+
+  const normalized = reduceTodoCompletionTransaction(
+    request({
+      requested_has_successor: true,
+      completion_policy_request: unicodeRequest,
+    }),
+  );
+  assert.equal(normalized.decision, "commit");
+  assert.deepEqual(normalized.completion_policy, {
+    schema_version: "loopx_todo_completion_policy_result_v0",
+    effective_claimed_by: "agent-a",
+    registered_agents: ["agent-a", "agent-b"],
+    effective_next_claimed_by: "agent-b",
+    effective_next_excluded_agents: ["agent-a"],
+    self_merged: false,
+    linked_successor_id: null,
+  });
+
+  const continuation = reduceTodoCompletionTransaction(
+    request({
+      requested_has_successor: true,
+      completion_policy_request: {
+        ...unicodeRequest,
+        next_claimed_by: null,
+        next_continuation_policy: "\u0085same_agent_non_delivery\u0085",
+        next_excluded_agents: [],
+        self_merged: true,
+        evidence: "\ufeff",
+      },
+    }),
+  );
+  assert.equal(continuation.decision, "commit");
+  assert.deepEqual(continuation.completion_policy, {
+    schema_version: "loopx_todo_completion_policy_result_v0",
+    effective_claimed_by: "agent-a",
+    registered_agents: ["agent-a", "agent-b"],
+    effective_next_claimed_by: "agent-a",
+    effective_next_excluded_agents: [],
+    self_merged: true,
+    linked_successor_id: null,
+  });
+
+  const rejectedEvidence = reduceTodoCompletionTransaction(
+    request({
+      requested_has_successor: false,
+      completion_policy_request: {
+        ...unicodeRequest,
+        next_claimed_by: null,
+        next_agent_todo: null,
+        next_excluded_agents: [],
+        self_merged: true,
+        evidence: "\u0085",
+      },
+    }),
+  );
+  assert.equal(rejectedEvidence.decision, "policy_reject");
+  assert.match(
+    rejectedEvidence.completion_policy_failure.summary,
+    /--self-merged requires --evidence/,
+  );
+
+  const rejectedAgent = reduceTodoCompletionTransaction(
+    request({
+      requested_has_successor: true,
+      completion_policy_request: {
+        ...unicodeRequest,
+        claimed_by: "\ufeffagent-a",
+      },
+    }),
+  );
+  assert.equal(rejectedAgent.decision, "policy_reject");
+  assert.match(
+    rejectedAgent.completion_policy_failure.summary,
+    /public-safe registered agent id/,
+  );
+});
