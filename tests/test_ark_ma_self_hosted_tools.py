@@ -442,3 +442,87 @@ def test_ark_ma_self_hosted_cancel_during_tool_execution_skips_tool_result_post(
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_ark_ma_self_hosted_timeout_matches_deadline_without_post_deadline_interrupt(tmp_path: Path) -> None:
+    import time
+    import pytest
+    from loopx.control_plane.turn_driver.ark_ma_http_transport import ArkMaClientError
+
+    posted_types: list[str] = []
+    post_counter = 0
+    events: list[dict[str, Any]] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+        def _json(self, code: int, payload: dict[str, Any]) -> None:
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self) -> None:  # noqa: N802
+            parsed = urlparse(self.path)
+            parts = [p for p in parsed.path.split("/") if p]
+            if len(parts) == 4 and parts[:3] == ["api", "v3", "sessions"]:
+                self._json(200, {"id": parts[3], "status": "running"})
+                return
+            if len(parts) == 5 and parts[:3] == ["api", "v3", "sessions"] and parts[4] == "events":
+                qs = parse_qs(parsed.query)
+                data = list(reversed(events)) if qs.get("order", ["asc"])[0] == "desc" else list(events)
+                limit = int(qs.get("limit", ["50"])[0])
+                self._json(200, {"data": data[:limit], "next_page": None})
+                return
+            self._json(404, {"error": "not found"})
+
+        def do_POST(self) -> None:  # noqa: N802
+            nonlocal post_counter
+            length = int(self.headers.get("Content-Length") or "0")
+            payload = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+            ev0 = payload["events"][0]
+            ev_type = ev0["type"]
+            posted_types.append(ev_type)
+            post_counter += 1
+            if ev_type == "user.interrupt":
+                # Would severely overshoot the 0.4s turn deadline if called synchronously after timeout.
+                time.sleep(1.5)
+                self._json(200, {"data": [{"id": f"sevt-int-{post_counter}", "type": "user.interrupt"}]})
+                return
+            uid = f"sevt-u-{post_counter}"
+            events.append({"id": uid, "type": "user.message", "content": ev0["content"]})
+            self._json(200, {"data": [{"id": uid, "type": "user.message"}]})
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    host, port = server.server_address
+    try:
+        client = ArkMaHttpClient(
+            base_url=f"http://{host}:{port}",
+            api_key_env="ARK_API_KEY",
+            poll_interval_seconds=0.05,
+            environ={"ARK_API_KEY": "plat-secret-123456"},
+        )
+        base_executor = build_workspace_self_hosted_tool_executor(work_dir=tmp_path)
+
+        for label, executor in (("off", None), ("self_hosted", base_executor)):
+            posted_types.clear()
+            started = time.monotonic()
+            with pytest.raises(ArkMaClientError) as exc_info:
+                client.send_turn_events(
+                    session_id="sesn-deadline",
+                    text=f"poll timeout {label}",
+                    timeout_seconds=0.4,
+                    tool_executor=executor,
+                )
+            elapsed = time.monotonic() - started
+            assert exc_info.value.failure_kind == "executor_timeout"
+            assert posted_types == ["user.message"], f"{label} sent post-deadline interrupt: {posted_types}"
+            assert elapsed < 0.85, f"{label} overshot deadline: {elapsed:.3f}s"
+    finally:
+        server.shutdown()
+        server.server_close()
