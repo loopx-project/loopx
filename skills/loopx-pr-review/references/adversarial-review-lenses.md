@@ -10,7 +10,13 @@ extra packet gates:
   transitions, permissions, untracked/external state, error/retry paths); where
   material to the diff's claims, verify the boundary holds or reproduce a
   minimal executable counterexample at the exact head. Report only concrete,
-  evidenced defects; never invent speculative blockers.
+  evidenced defects; never invent speculative blockers. **Reproducible ≠
+  Blocking:** a synthetic or narrow transient counterexample still must pass
+  `verdict_policy.finding_proportionality` (real deployment boundary,
+  consistency with established repository architecture conventions, and
+  `minimum_repair` maintenance cost vs. risk) before justifying
+  `REQUEST_CHANGES`; otherwise record it as non-blocking residual risk and
+  `APPROVE`.
 - **Delete half the codebase without breaking anything (deletion pressure):**
   Challenge added layers, wrappers, helpers, branches, or duplicate authority
   against what can be deleted now without breaking callers or contracts. Keep

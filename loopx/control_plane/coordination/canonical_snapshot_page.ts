@@ -149,7 +149,10 @@ export async function readCanonicalSnapshotFromStore(value: unknown, store: Auth
   if (after === null && completeBytes > 0) {
     completeGuards = hasChecks ? projectWorkGuards(todoIds) : {};
     const complete = result(todoIds, leaseIds, completeGuards);
-    if (bytes(complete) <= Math.min(completeBytes, CANONICAL_SNAPSHOT_LOCAL_BYTES)) return complete;
+    if (completeBytes === Number.POSITIVE_INFINITY ||
+        bytes(complete) <= Math.min(completeBytes, CANONICAL_SNAPSHOT_LOCAL_BYTES)) {
+      return complete;
+    }
   }
   // A snapshot beyond the private-file capacity still uses the original page
   // bounds and continuation checks. No lost oversized response or retry occurs.
@@ -197,4 +200,11 @@ export async function readCanonicalSnapshotPage(value: unknown,
 export async function readCanonicalSnapshot(value: unknown,
   dependencies: LocalAuthorityProviderDependencies = {}): Promise<JsonObject> {
   return readCanonicalSnapshotPage(value, dependencies, CANONICAL_SNAPSHOT_LOCAL_BYTES);
+}
+
+/** Same canonical contract for in-process Node callers that immediately consume
+ * the complete validated snapshot without RPC framing serialization. */
+export async function readCanonicalSnapshotInProcess(value: unknown,
+  dependencies: LocalAuthorityProviderDependencies = {}): Promise<JsonObject> {
+  return readCanonicalSnapshotPage(value, dependencies, Number.POSITIVE_INFINITY);
 }

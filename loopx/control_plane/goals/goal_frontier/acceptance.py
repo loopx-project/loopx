@@ -15,11 +15,13 @@ from ...agents.profile import agent_profile_requires_vision
 from ...effect_runtime import CANONICAL_AUTHORITY_READ_TIMEOUT_SECONDS, effect_runtime_result
 from ...todos.contract import normalize_todo_replan_obligation_id
 from ..acceptance_readback import configured_checks
+from ..goal_vision_read_model import (
+    GOAL_ACCEPTANCE_HOLD_TRIGGERS as GOAL_ACCEPTANCE_HOLD_TRIGGERS,
+)
 
 Payload = dict[str, object]
 PayloadView = Mapping[str, object]
 
-GOAL_ACCEPTANCE_HOLD_TRIGGERS = frozenset({"goal_acceptance_stale", "goal_acceptance_unbound"})
 VISION_PROFILE_MISSING_TRIGGER = "required_agent_vision_missing"
 
 

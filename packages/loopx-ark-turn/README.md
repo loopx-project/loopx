@@ -199,3 +199,23 @@ outside this profile's qualification.
 
 For a runnable multi-Agent example with actual dependent artifacts, see the
 [synthetic research team](../../examples/managed-research-team/README.md).
+
+### Recover an original Turn through Core
+
+On platforms with private capture support, configure a complete-source generic CLI
+Turn with `--host-recovery-command-json`. Use the original Ark command and its profile
+options, followed by `--read-result-turn-key` as the last array item. LoopX
+supplies the Turn key, so omit it from the array. Also configure an independent
+`--validation-command-json`.
+
+Before dispatch, Core saves the exact stdin request in an owner-only capture
+next to the private Turn journal. The journal pins the capture's SHA-256 for
+that attempt and contains no stdin content. Keep the capture, the original Ark
+profile and the receipt store when restarting. The command argv, execution directory
+and original request are bound to the captured attempt. To recover, use
+`--resume-turn-key <original-key>` with `--execute`, the same recovery argv and
+the independent validator. Core does not require the execution argv on this
+resume. The lookup runs only for an unknown original Host outcome. A missing
+or mismatched capture or receipt leaves the Turn blocked. A matching candidate
+still goes through Core's result and task validation and the original
+settlement path, with no replacement Host invocation.

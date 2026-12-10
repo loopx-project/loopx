@@ -106,13 +106,18 @@ def _host_attempt_usage_row(
     model = measurement.get("model")
     if not isinstance(model, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,119}", model):
         return None
+    raw_provider = measurement.get("provider")
+    provider = CODEX_USAGE_PROVIDER if raw_provider is None else raw_provider
+    if not isinstance(provider, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", provider):
+        return None
     try:
-        validate_public_safe_text("Codex model", model)
+        validate_public_safe_text("Host usage provider", provider)
+        validate_public_safe_text("Host usage model", model)
         return build_compact_usage_row(
             input_tokens=counts[0],
             output_tokens=counts[1],
             cache_tokens=measurement.get("cache_tokens"),
-            provider=CODEX_USAGE_PROVIDER,
+            provider=provider,
             model=model,
             source_snapshot_id=f"{turn_key}:host-attempt:{attempt}",
         )
@@ -347,6 +352,7 @@ def find_loopx_turn_key_by_settlement_identity(
     todo_id: str | None,
     turn_instance_id: str,
     request_subject: Mapping[str, Any] | None = None,
+    work_lane_obligation_id: str | None = None,
 ) -> str | None:
     """Find one validated history; unreadable or conflicting history blocks retry."""
 
@@ -357,6 +363,7 @@ def find_loopx_turn_key_by_settlement_identity(
         "todo_id": todo_id,
         "turn_instance_id": turn_instance_id,
         **({"request_subject": dict(request_subject)} if request_subject is not None else {}),
+        **({"work_lane_obligation_id": work_lane_obligation_id} if work_lane_obligation_id is not None else {}),
     })
 
 

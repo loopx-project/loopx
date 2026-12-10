@@ -77,32 +77,46 @@ def _stable_iso_timestamp_text(text: str) -> str | None:
     )
 
 
-def _try_parse_fast_utc_timestamp(text: str) -> datetime | None:
-    # Fast path the overwhelmingly common UTC ISO form without regex overhead,
-    # keeping hour 24 and non-ASCII/extended forms on the full normalizer.
+def _try_parse_fast_iso_timestamp(text: str) -> datetime | None:
+    # Fast path standard ASCII UTC (`Z`/`z`) and `±HH:MM` ISO-8601 forms without
+    # regex overhead, keeping hour 24, fractional offsets, and extended/non-ASCII
+    # forms on the full normalizer.
     length = len(text)
     if (
         length < 20
+        or not text.isascii()
         or text[4] != "-"
         or text[7] != "-"
         or text[10] != "T"
         or text[13] != ":"
         or text[16] != ":"
-        or (text[-1] != "Z" and text[-1] != "z")
         or text[11:13] == "24"
     ):
         return None
-    if length == 20 or (text[19] == "." and text[20:-1].isdigit()):
-        try:
-            return datetime.fromisoformat(text[:-1]).replace(tzinfo=timezone.utc)
-        except (ValueError, OverflowError):
-            return None
+    last = text[-1]
+    if last == "Z" or last == "z":
+        if length == 20 or (text[19] == "." and text[20:-1].isdigit()):
+            try:
+                return datetime.fromisoformat(text[:-1]).replace(tzinfo=timezone.utc)
+            except (ValueError, OverflowError):
+                return None
+        return None
+    if length >= 25 and text[-3] == ":" and (text[-6] == "+" or text[-6] == "-"):
+        if text[-5:-3].isdigit() and text[-2:].isdigit():
+            body_end = length - 6
+            if body_end == 19 or (
+                body_end > 20 and text[19] == "." and text[20:body_end].isdigit()
+            ):
+                try:
+                    return datetime.fromisoformat(text).astimezone(timezone.utc)
+                except (ValueError, OverflowError):
+                    return None
     return None
 
 
 @lru_cache(maxsize=32768)
 def _parse_timestamp_text(text: str) -> datetime | None:
-    fast = _try_parse_fast_utc_timestamp(text)
+    fast = _try_parse_fast_iso_timestamp(text)
     if fast is not None:
         return fast
     stable_text = _stable_iso_timestamp_text(text)

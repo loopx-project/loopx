@@ -169,15 +169,44 @@ def test_runtime_roots_do_not_share_defaults_and_null_legacy_fields_are_absent(s
 def test_todo_settlement_plan_uses_selected_runtime(setup, tmp_path, registry_mode, selected_mode):
     import argparse
     from loopx.cli_commands.todo import _todo_settlement_plan
-    from loopx.control_plane.quota.settlement import SettlementIdentity
+    from loopx.control_plane.quota.settlement import (
+        QuotaSettlementReadback,
+        SettlementIdentity,
+        SettlementResult,
+        SettlementStepKind,
+    )
 
     path, root, _ = setup
     selected = tmp_path / "selected-runtime"
     configure_machine(root, registry_mode)
     configure_machine(selected, selected_mode)
+    identity = SettlementIdentity(
+        goal_id="research", agent_id="worker", todo_id="todo_explore_scope", turn_instance_id="fixture-turn",
+    )
+    # Render a plan for the original Turn before its first writeback.
+    missing: SettlementResult[dict[str, object]] = SettlementResult(value=None)
+    readback = QuotaSettlementReadback(
+        identity=SettlementResult.pure(identity),
+        writeback=missing,
+        spend=missing,
+        delivery=missing,
+        settlement=missing,
+        terminal_closeout=missing,
+        terminal_settlement=missing,
+        workspace_causality=None,
+        semantic_replan_guard=None,
+        writeback_run=None,
+        spend_run=None,
+        heartbeat_receipt=None,
+        writeback_event=None,
+        spend_event=None,
+        completion_event=None,
+        monitor_phase=None,
+        replay_phase=None,
+        progress={"next_step": SettlementStepKind.DURABLE_WRITEBACK.value, "quota_spend_source": "heartbeat"},
+    )
     plan = _todo_settlement_plan(
-        SettlementIdentity(goal_id="research", agent_id="worker", todo_id="todo-one", turn_instance_id="fixture-turn"),
-        args=argparse.Namespace(), registry_path=path, runtime_root=selected, goal_ref=None,
+        readback, args=argparse.Namespace(), registry_path=path, runtime_root=selected, goal_ref=None,
     )
     writeback = next(step for step in plan["ordered_steps"] if step["kind"] == "durable_writeback")
     assert bool(writeback.get("optional_attachments")) is (selected_mode == "planning")
@@ -339,7 +368,9 @@ def test_sparse_goal_form_roundtrip_preserves_mode_intent(setup, override):
     before = settings()
     # Use the shipped form projector and writer, then the real configuration
     # handler. Neither the readback nor the submitted mode is hand-filled.
-    module = Path(__file__).resolve().parents[2] / "apps/presentation/dashboard/src/data/capability-configuration.ts"
+    from tests.legacy_dashboard_paths import legacy_dashboard_dir
+
+    module = legacy_dashboard_dir(Path(__file__).resolve().parents[2]) / "src/data/capability-configuration.ts"
     script = """
 import {goalExploreEditorValue, goalExploreWriteValue, projectEditableCapabilityConfiguration} from process.env.EDITOR_MODULE;
 """.replace("from process.env.EDITOR_MODULE", f"from {json.dumps(module.as_uri())}") + """

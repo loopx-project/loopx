@@ -1933,12 +1933,19 @@ export class Store {
     this.db.prepare('UPDATE threads SET writing = ? WHERE id = ?').run(writing ? JSON.stringify(writing) : null, id);
   }
 
-  /** The events of one turn, oldest first. */
-  listTurnEvents(threadId: string, turnId: string): StoredEvent[] {
+  /** The events of one turn, oldest first. Callers with the authoritative start can seek to it. */
+  listTurnEvents(threadId: string, turnId: string, startSeq = -Infinity): StoredEvent[] {
     const rows = this.db
-      .prepare('SELECT * FROM events WHERE thread_id = ? AND turn_id = ? ORDER BY seq ASC')
-      .all(threadId, turnId) as unknown as EventRow[];
+      .prepare('SELECT * FROM events WHERE thread_id = ? AND turn_id = ? AND seq >= ? ORDER BY seq ASC')
+      .all(threadId, turnId, startSeq) as unknown as EventRow[];
     return rows.map(toEvent);
+  }
+
+  latestStartedTurn(threadId: string): { turnId: string; seq: number } | null {
+    const row = this.db.prepare(
+      "SELECT turn_id, seq FROM events WHERE thread_id=? AND type='turn.started' AND turn_id IS NOT NULL ORDER BY seq DESC LIMIT 1",
+    ).get(threadId) as { turn_id: string; seq: number } | undefined;
+    return row ? { turnId: row.turn_id, seq: row.seq } : null;
   }
 
   /** Bounded conversation context for a voice coordinator; never reads tool payloads. */

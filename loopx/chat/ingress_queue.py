@@ -15,15 +15,14 @@ from .attachments import normalize_chat_attachments, validate_chat_turn_envelope
 from .ingress_common import (
     IngressStoreHostProtocol,
     LockFileFn,
-    NONTERMINAL_TURN_STATES,
     QUEUED_TURN_ATTACHMENTS_INVALID_CODE,
     QueuedTurnAttachmentRecoveryError,
     as_dict,
     as_mapping,
-    is_valid_turn_record,
     read_chat_json,
     validate_recoverable_attachments,
 )
+from .ingress_discovery import admission_turn_rows, read_strict_turn_state
 
 def queued_turns(
     host: IngressStoreHostProtocol,
@@ -34,7 +33,6 @@ def queued_turns(
     capacity_at: str | None = None,
 ) -> list[dict[str, object]]:
     """List ordered queued Turns projected through the TS queue selection owner."""
-    from ..chat_store import TERMINAL_TURN_STATES
     from ..control_plane.collaboration.source_chat_observation import CHAT_TURN_SCHEMA_VERSION
 
     session = host.load_session(session_id)
@@ -43,23 +41,10 @@ def queued_turns(
     active_turn_id = str(session.get("active_turn_id") or "")
     turns_dir = host._session_dir(session_id) / "turns"
     rows: list[dict[str, object]] = []
-    valid_statuses = TERMINAL_TURN_STATES | NONTERMINAL_TURN_STATES
 
     def read(path: Path) -> dict[str, object]:
         if strict:
-            try:
-                raw_payload: object = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, ValueError) as exc:
-                raise OSError("Queued Turn state is unreadable") from exc
-            if not is_valid_turn_record(
-                raw_payload,
-                schema_version=CHAT_TURN_SCHEMA_VERSION,
-                valid_statuses=valid_statuses,
-                session_id=session_id,
-                turn_id=path.stem,
-            ):
-                raise OSError("Queued Turn state is invalid")
-            return raw_payload
+            return read_strict_turn_state(path, session_id=session_id)
         return read_chat_json(path)
 
     for _, payload, _ in host._turn_discovery_rows(session_id, turns_dir, read):
@@ -446,7 +431,7 @@ def create_queued_turn(
     source revalidation and Stop remain independent bounds.
     """
     from ..chat import require_matching_replay
-    from ..chat_store import CHAT_TURN_SCHEMA_VERSION, _atomic_write_json, _read_json, utc_now
+    from ..chat_store import CHAT_TURN_SCHEMA_VERSION, _atomic_write_json, utc_now
     from ..control_plane.chat_turn_acceptance import queued_chat_turn_ids
     from ..control_plane.collaboration.source_chat_observation import (
         _opaque_id,
@@ -469,11 +454,7 @@ def create_queued_turn(
             if existing is None:
                 turns_dir = host._session_dir(session_id) / "turns"
                 if turns_dir.is_dir():
-                    for path, observation, fresh_row in host._turn_discovery_rows(
-                        session_id,
-                        turns_dir,
-                        _read_json,
-                    ):
+                    for path, observation, fresh_row in admission_turn_rows(host, session_id, turns_dir):
                         if observation.get("client_turn_id") == client_id:
                             existing = host._matched_discovered_turn(
                                 session_id,
@@ -483,16 +464,8 @@ def create_queued_turn(
                             )
                             host._remember_client_turn_hint(session_id, client_id, path)
                             break
-                        if (
-                            observation.get("schema_version") == CHAT_TURN_SCHEMA_VERSION
-                            and observation.get("status") == "queued"
-                        ):
-                            body = fresh_row if fresh_row is not None else _read_json(path)
-                            if (
-                                body.get("schema_version") == CHAT_TURN_SCHEMA_VERSION
-                                and body.get("status") == "queued"
-                            ):
-                                queued_candidates.append(body)
+                        if observation.get("status") == "queued":
+                            queued_candidates.append(observation)
             if existing is not None:
                 require_matching_replay(
                     {**existing, "message": existing.get("_queue_original_message", existing.get("message"))},

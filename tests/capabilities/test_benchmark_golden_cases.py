@@ -100,10 +100,11 @@ def test_shipped_seed_golden_cases_catalog_is_valid_and_balanced() -> None:
     summary = normalized["summary"]
     assert isinstance(summary, dict)
     assert summary["anti_cherry_pick_balanced"] is True
-    assert summary["case_count"] == 20
-    assert summary["benchmark_count"] == 7
+    assert summary["case_count"] == 24
+    assert summary["benchmark_count"] == 8
     assert set(summary["benchmarks"]) == {
         "deepswe",
+        "dsh-loopx-plugin",
         "edgebench",
         "frontiercs2",
         "lhtb",
@@ -112,10 +113,24 @@ def test_shipped_seed_golden_cases_catalog_is_valid_and_balanced() -> None:
         "widesearch",
     }
     roles = summary["role_counts"]
-    assert roles["uplift_discriminator"] >= 4
-    assert roles["regression_sentinel"] >= 4
+    assert roles["uplift_discriminator"] >= 5
+    assert roles["regression_sentinel"] >= 7
     assert roles["capability_probe"] >= 6
     assert roles["fast_gate"] >= 1
+
+    dsh_cases = {
+        item["case_id"]: item
+        for item in normalized["cases"]
+        if item["benchmark_id"] == "dsh-loopx-plugin"
+    }
+    assert set(dsh_cases) == {
+        "dispatch_routing_plateau_and_yardstick_5todo",
+        "graph_motif_and_cut_search_5todo",
+        "image_resampler_kernel_speedup_5todo",
+        "tier3a_4todo_python_fix_and_e2e",
+    }
+    assert dsh_cases["dispatch_routing_plateau_and_yardstick_5todo"]["selection_role"] == "uplift_discriminator"
+    assert dsh_cases["image_resampler_kernel_speedup_5todo"]["selection_role"] == "regression_sentinel"
 
 
 def test_catalog_validation_rejects_duplicates_private_paths_and_unbalanced_cherry_picking() -> None:
@@ -294,8 +309,8 @@ def test_selection_maximizes_cross_benchmark_diversity_and_enforces_sentinel_bal
     cov = short_wave["coverage_summary"]
     assert cov["selected_count"] == 6
     assert cov["regression_sentinel_included"] is True
-    # Must span all 5 benchmarks that have short-tier cases (deepswe, edgebench, frontiercs2, lhtb, widesearch):
-    assert cov["distinct_benchmark_count"] == 5
+    # Must span all 6 benchmarks that have short-tier cases (deepswe, dsh-loopx-plugin, edgebench, frontiercs2, lhtb, widesearch):
+    assert cov["distinct_benchmark_count"] == 6
 
     # Filtering to uplift_discriminator only with max_cases=3 fails closed unless allow_unbalanced_diagnostic=True:
     with pytest.raises(ValueError, match="requires at least one regression_sentinel"):
@@ -748,3 +763,141 @@ def test_curation_and_selection_preserve_untested_cases_across_planned_running_a
     assert ws_obs["completed_runs"] == 1
     assert ws_obs["running_runs"] == 1
     assert ws_obs["runner_invalid_runs"] == 1
+
+
+def test_dsh_redacted_observation_board_reproduces_catalog_pair_counts_and_roles() -> None:
+    seed = _load_seed_catalog()
+    normalized = normalize_benchmark_golden_cases_catalog(seed, require_balanced=True)
+    dsh_board_path = (
+        REPO_ROOT
+        / "benchmark"
+        / "golden-cases"
+        / "dsh-multi-todo-observations-202612.board.json"
+    )
+    dsh_doc_path = (
+        REPO_ROOT
+        / "benchmark"
+        / "golden-cases"
+        / "dsh-multi-todo-observations-202612.md"
+    )
+    assert dsh_board_path.is_file()
+    assert dsh_doc_path.is_file()
+
+    dsh_rows = cast(
+        list[dict[str, object]], json.loads(dsh_board_path.read_text(encoding="utf-8"))
+    )
+    curated = build_benchmark_golden_cases_curation(dsh_rows, catalog=seed)
+    assert curated["ok"] is True
+    assert curated["total_board_runs"] == 54
+    assert curated["role_mismatches"] == []
+
+    untested_keys = {u["case_key"] for u in curated["untested_catalog_cases"]}
+    observed_by_key = {item["case_key"]: item for item in curated["observed_cases"]}
+
+    expected_pairs = {
+        "dsh-loopx-plugin:dispatch_routing_plateau_and_yardstick_5todo": (15, 10, 10, 0, 0),
+        "dsh-loopx-plugin:graph_motif_and_cut_search_5todo": (13, 9, 4, 0, 5),
+        "dsh-loopx-plugin:image_resampler_kernel_speedup_5todo": (17, 12, 9, 0, 3),
+        "dsh-loopx-plugin:tier3a_4todo_python_fix_and_e2e": (9, 6, 0, 6, 0),
+    }
+
+    for item in normalized["cases"]:
+        if item["benchmark_id"] != "dsh-loopx-plugin":
+            continue
+        key = item["case_key"]
+        basis = item["historical_basis"]
+        assert basis["status"] == "exploratory"
+        assert "doc:benchmark/golden-cases/dsh-multi-todo-observations-202612.md" in basis["evidence_refs"]
+        assert "board:benchmark/golden-cases/dsh-multi-todo-observations-202612.board.json" in basis["evidence_refs"]
+        assert key not in untested_keys
+        obs = observed_by_key[key]
+        runs, pairs, imp, flat, reg = expected_pairs[key]
+        assert basis["run_count"] == runs
+        assert basis["matched_pair_count"] == pairs
+        assert obs["total_runs"] == runs
+        assert obs["completed_runs"] == runs
+        assert obs["score_countable_runs"] == runs
+        assert obs["matched_pair_countable_count"] == pairs
+        assert obs["improved_pairs"] == imp
+        assert obs["flat_pairs"] == flat
+        assert obs["regressed_pairs"] == reg
+
+    assert (
+        observed_by_key["dsh-loopx-plugin:dispatch_routing_plateau_and_yardstick_5todo"]["suggested_role"]
+        == "uplift_discriminator"
+    )
+    assert (
+        observed_by_key["dsh-loopx-plugin:graph_motif_and_cut_search_5todo"]["suggested_role"]
+        == "regression_sentinel"
+    )
+    assert (
+        observed_by_key["dsh-loopx-plugin:image_resampler_kernel_speedup_5todo"]["suggested_role"]
+        == "regression_sentinel"
+    )
+
+    cli_res = run_source_cli(
+        [
+            "--format",
+            "json",
+            "benchmark",
+            "golden-cases-curate",
+            "--board-rows-json",
+            str(dsh_board_path),
+            "--catalog-json",
+            str(SEED_CATALOG_PATH),
+        ]
+    )
+    assert cli_res.returncode == 0, cli_res.stderr
+    cli_doc = json.loads(cli_res.stdout)
+    assert cli_doc["total_board_runs"] == 54
+    assert cli_doc["role_mismatches"] == []
+
+    # Recompute secondary metric deltas directly from comparison_anchor_run_id per treatment arm:
+    rows_by_id = {str(r["run_id"]): r for r in dsh_rows}
+    dispatch_ctx_savings: dict[str, list[float]] = {}
+    resamp_ctx_savings: dict[str, list[float]] = {}
+    tier3a_wall_deltas: dict[str, list[float]] = {}
+    for row in dsh_rows:
+        if row["arm_role"] != "treatment":
+            continue
+        anchor = rows_by_id[str(row["comparison_anchor_run_id"])]
+        arm = str(row["arm_id"])
+        cid = str(row["case_id"])
+        row_metrics = cast(dict[str, dict[str, Any]], row["metrics"])
+        anc_metrics = cast(dict[str, dict[str, Any]], anchor["metrics"])
+        if cid == "dispatch_routing_plateau_and_yardstick_5todo":
+            assert arm in {"hwm_fold", "keep_raw_h2", "hwm_fold_h2"}
+            base_ctx = float(anc_metrics["peak_context_tokens"]["value"])
+            treat_ctx = float(row_metrics["peak_context_tokens"]["value"])
+            dispatch_ctx_savings.setdefault(arm, []).append(
+                round((base_ctx - treat_ctx) / base_ctx * 100.0, 2)
+            )
+        elif cid == "image_resampler_kernel_speedup_5todo":
+            base_ctx = float(anc_metrics["peak_context_tokens"]["value"])
+            treat_ctx = float(row_metrics["peak_context_tokens"]["value"])
+            resamp_ctx_savings.setdefault(arm, []).append(
+                round((base_ctx - treat_ctx) / base_ctx * 100.0, 2)
+            )
+        elif cid == "tier3a_4todo_python_fix_and_e2e":
+            base_sec = float(anc_metrics["wall_clock_sec"]["value"])
+            treat_sec = float(row_metrics["wall_clock_sec"]["value"])
+            tier3a_wall_deltas.setdefault(arm, []).append(
+                round((treat_sec - base_sec) / base_sec * 100.0, 2)
+            )
+
+    assert min(dispatch_ctx_savings["hwm_fold"]) == -0.89
+    assert max(dispatch_ctx_savings["hwm_fold"]) == 25.35
+    assert dispatch_ctx_savings["keep_raw_h2"] == [2.53]
+    assert min(dispatch_ctx_savings["hwm_fold_h2"]) == 39.31
+    assert max(dispatch_ctx_savings["hwm_fold_h2"]) == 50.97
+    assert min(resamp_ctx_savings["hwm_fold"]) == 38.37
+    assert max(resamp_ctx_savings["hwm_fold"]) == 48.55
+    assert resamp_ctx_savings["keep_raw_h2"] == [14.83]
+    assert min(resamp_ctx_savings["hwm_fold_h2"]) == 25.41
+    assert max(resamp_ctx_savings["hwm_fold_h2"]) == 45.45
+    assert tier3a_wall_deltas == {
+        "hwm_fold": [1.07, 107.25],
+        "hwm_fold_h2": [1.55, 101.96],
+        "hwm_fold_late_maint": [24.00],
+        "keep_raw_h2": [41.70],
+    }

@@ -6,6 +6,7 @@
 
 import { t } from '../i18n';
 import { parseObservation, type Observation } from './acceptance';
+import { loopxApiPath } from './host-url';
 
 export interface HostTurnThread {
   agent: string;
@@ -250,7 +251,7 @@ export function parseHostTurns(activityRaw: unknown): HostTurnObservation | null
 
 function summarizeMonitors(raw: RawTodoSummary | undefined, nowMs = Date.now()): MonitorQueueSummary | null {
   const items = (raw?.items ?? []).filter(
-    item => item.task_class === 'continuous_monitor' && item.done !== true && item.status !== 'done',
+    item => item.task_class === 'continuous_monitor' && item.done !== true && (item.status === 'open' || item.status == null),
   );
   if (items.length === 0) return null;
   const dated = items
@@ -365,10 +366,10 @@ export function parseLoopxStatus(payload: unknown): LoopxStatus {
 }
 
 /** Fetch and classify. 404 means the proxy is not serving the core yet; that is a state, not an error. */
-export async function fetchLoopxStatus(options: { url?: string; token?: string; signal?: AbortSignal } = {}): Promise<LoopxStatus> {
+export async function fetchLoopxStatus(options: { url?: string; token?: string; hostId?: string | null; signal?: AbortSignal } = {}): Promise<LoopxStatus> {
   const headers: Record<string, string> = {};
   if (options.token) headers.Authorization = `Bearer ${options.token}`;
-  const response = await fetch(options.url ?? '/api/loopx/status.json', { headers, signal: options.signal });
+  const response = await fetch(options.url ?? loopxApiPath('/api/loopx/status.json', options.hostId), { headers, signal: options.signal });
   if (response.status === 404) throw new LoopxStatusError('not-connected', 'the LoopX core is not proxied');
   if (response.status === 401) throw new LoopxStatusError('unavailable', 'the LoopX core rejected the token');
   if (response.status === 502) {

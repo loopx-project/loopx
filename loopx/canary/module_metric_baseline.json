@@ -12,7 +12,7 @@
     },
     "loopx/bootstrap_command_pack.py": {
       "any_count": 26,
-      "dict_any_count": 0
+      "dict_any_count": 23
     },
     "loopx/canary/planner.py": {
       "any_count": 0,
@@ -30,7 +30,7 @@
     },
     "loopx/capabilities/catalog.py": {
       "any_count": 9,
-      "dict_any_count": 0
+      "dict_any_count": 7
     },
     "loopx/capabilities/content_ops/surface.py": {
       "any_count": 0,
@@ -68,11 +68,11 @@
     },
     "loopx/chat_runtime.py": {
       "any_count": 29,
-      "dict_any_count": 0
+      "dict_any_count": 28
     },
     "loopx/chat_server.py": {
       "any_count": 16,
-      "dict_any_count": 0
+      "dict_any_count": 12
     },
     "loopx/collaboration_mcp.py": {
       "any_count": 0,
@@ -187,7 +187,7 @@
     },
     "loopx/pr_review.py": {
       "any_count": 49,
-      "dict_any_count": 0
+      "dict_any_count": 43
     },
     "loopx/presentation/renderers/status_markdown.py": {
       "any_count": 0,
@@ -233,7 +233,7 @@
     },
     "loopx/worker_bridge.py": {
       "any_count": 15,
-      "dict_any_count": 0
+      "dict_any_count": 14
     }
   },
   "schema_version": "control_plane_module_metric_baseline_v0"

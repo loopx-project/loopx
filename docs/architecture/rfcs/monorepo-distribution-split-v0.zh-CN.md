@@ -164,6 +164,8 @@ Host 承担记账；必要的权限、预算、不确定性与恢复决策仍在
 | `loopx-capability-<name>`（位于 `packages/`） | 单个 capability 的契约、provider、CLI 子命令、文档 | CODEOWNERS 中的 capability owner | `loopx-core`；可选依赖其他 capability 包 |
 | `loopx`（meta） | 无代码 | 发布负责人 | 以上全部，钉在同一发布列车 |
 
+拆包 meta-package 同版本钉住 `loopx-cli-compat`。该过渡发行物承载现有完整 parser 和 canary 模块。Core 持有 console 入口，在调用 fallback 前核对已安装装配。裸 Core 和独立安装的配套发行物继续沿用现有安装及激活边界。
+
 这是安装布局。`loopx-core` 中的 CLI handler 和宿主设施不因此进入每次启动的依赖闭包。
 可选 provider 发行物继续遵守 `packages/<package-id>/` 惯例；capability 包这一行不要求每个 provider
 都创建一个 capability。
@@ -270,6 +272,23 @@ stdio relay 在父进程 EOF、SIGTERM 或 SIGINT 时取消所持进程组，并
 显式传入 `--write-dir` 时，将项目内的一个目录绑定为 Goal 和 Task 的写范围。原生适配器使用
 仅对本次运行生效的 Codex 权限配置，把文件写入限制在该目录。检查器及验证规则放在目录外。
 通用入口接受调用方批准的适配器。两条路径都使用调用方提供的独立检查，并沿原执行器恢复。
+若首个任务需要双角色，可用
+`--codex-controller-worker-preview WORKSPACE_SUBDIR --timeout-seconds SECONDS`
+替代 `--write-dir`。该配置启动全新的 Controller 和 Worker 会话，以指定的现有目录
+作为 Goal 和 Task 的精确写范围，并关闭本轮的自动上下文。Controller 保持只读。
+原启动请求绑定目录和时限。重试时使用相同请求可恢复原 Turn，也可以查询原 Turn
+读取实际生效的角色配置。
+如果启动响应丢失而调用方持有请求的实例 ID，
+`turn inspect-journal --goal-id GOAL --agent-id AGENT --turn-instance-id INSTANCE`
+可以只读查询唯一的原日志，无需启动或恢复执行。
+Workbench 可以用该地址读取已知的 Controller 对话。Core 仍核对原生会话和 Goal
+的生命周期。提交输入时使用读回并核验后的 Turn key。
+
+对于已有的受限 Codex 双角色任务，`turn run-once --todo-id TODO
+--validation-from-task` 从选定 Todo 的当前声明读取独立校验程序。此配置支持
+Worker 目录之外、无需参数的单个可执行程序。Turn 绑定原验收声明，在执行校验前后
+复核 Todo。恢复原 Turn 时继续使用同一验收来源。
+
 首次注册时会检查所选的 Codex 可执行文件。对于适配器和检查命令，POSIX 按任务工作目录
 解析路径，Windows 检查显式的绝对路径。程序不可用时，在创建本地 Goal 状态或派发任务前提示调用方修正
 启动配置并重试。即使 Effect daemon 已在运行，首次注册也会检查调用端的 Node。
@@ -638,8 +657,10 @@ R0 可以先于目录移动交付，但不代表内核合格。R3/R4 可选，�
 
    当前 Effect 和 OAR 的 Node.js 最低版本为 24.21.0。Split Release Candidate 从已有
    Python 预发布标签构建，将校验后的制品上传到 GitHub Actions。公开的 Release Artifacts
-   流程构建单体 Python 发行物。拆包校验要求每个发行物恰好有一个 wheel 和一个 sdist。
-   若以多个平台 wheel 发布捆绑运行时，M3 前需更新制品校验并补齐平台验证证据。
+   流程构建单体 Python 发行物。拆包候选要求每个发行物有一个 sdist，元包只有一个
+   纯元数据 wheel。每个固定版本的伴包可以有多个 tag 互不重叠的 wheel。隔离安装按
+   发布摘要核对每个发行物在本机选用的兼容 wheel。若捆绑运行时，M3 前仍需补齐
+   各支持平台的实装证据。
    [运行时要求](../../../loopx/control_plane/runtime/node_version.ts)、
    [候选制品流程](../../../.github/workflows/split-release-candidate.yml)、
    [公开发布流程](../../../.github/workflows/release-artifacts.yml)、

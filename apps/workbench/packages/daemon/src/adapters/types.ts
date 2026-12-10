@@ -18,6 +18,10 @@ export interface UserQuestion {
   options: Array<{ value: string; label: string; description?: string }>;
   multiple?: boolean;
   freeText?: boolean;
+  /** Schema field that receives custom text instead of enum selections. */
+  customFieldId?: string;
+  /** Original JSON Schema type; absent on native lists and old split events. */
+  schemaType?: 'string' | 'array' | 'boolean';
   required?: boolean;
 }
 export interface UserInputRequest {

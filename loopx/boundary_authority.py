@@ -64,7 +64,9 @@ def build_checkpointed_boundary_authority_entry(
     if not normalized_source:
         raise ValueError("boundary authority source is required")
     normalized_decision_id = _clean_text(decision_id, limit=120)
-    normalized_status = str(status or "active").strip().lower() or "active"
+    normalized_status = str(status or "").strip().lower()
+    if not normalized_status:
+        raise ValueError("boundary authority status is required")
     recorded = str(recorded_at or _now().replace(microsecond=0).isoformat()).strip()
     if not _parse_timestamp(recorded):
         raise ValueError("boundary authority recorded_at must be an ISO timestamp")
@@ -103,10 +105,13 @@ def normalize_checkpointed_boundary_authority_entries(
             or raw.get("scope")
             or raw.get("scopes")
         )
-        decision = str(raw.get("decision") or raw.get("operator_decision") or "approve").strip().lower()
+        raw_decision = raw.get("decision")
+        if raw_decision is None or not str(raw_decision).strip():
+            raw_decision = raw.get("operator_decision")
+        decision = str(raw_decision or "").strip().lower()
         if decision not in BOUNDARY_AUTHORITY_DECISIONS:
             decision = "defer"
-        status = str(raw.get("status") or "active").strip().lower() or "active"
+        status = str(raw.get("status") or "").strip().lower() or "inactive"
         source = _clean_text(raw.get("source") or raw.get("provenance") or raw.get("reason_summary"))
         decision_id = _clean_text(raw.get("decision_id") or raw.get("run_id") or raw.get("gate_id"), limit=120)
         recorded_at = str(raw.get("recorded_at") or raw.get("decision_at") or "").strip()
@@ -192,23 +197,41 @@ def _compact_checkpointed_boundary_authority_summary(
     }
 
 
+def checkpointed_boundary_authority_display_summary(
+    coordination: dict[str, Any] | None,
+    *,
+    goal_repo: str | Path | None = None,
+) -> dict[str, Any] | None:
+    """Project compact display-only authority counts; never use as authority."""
+    if not isinstance(coordination, dict):
+        return None
+    summary = checkpointed_boundary_authority_summary(
+        coordination,
+        goal_repo=goal_repo,
+    )
+    if summary is not None:
+        return {key: value for key, value in summary.items() if key != "entries"}
+    checkpointed_authority = coordination.get("checkpointed_boundary_authority")
+    if isinstance(checkpointed_authority, dict) and "entries" not in checkpointed_authority:
+        return _compact_checkpointed_boundary_authority_summary(
+            checkpointed_authority,
+            goal_repo=goal_repo,
+        )
+    return None
+
+
 def checkpointed_boundary_authority_summary(
     coordination: dict[str, Any] | None,
     *,
     goal_repo: str | Path | None = None,
 ) -> dict[str, Any] | None:
+    """Resolve verifiable checkpointed authority strictly from raw entries."""
     if not isinstance(coordination, dict):
         return None
     from .control_plane.coordination.configuration import fold_write_scope_subpaths
 
     checkpointed_authority = coordination.get("checkpointed_boundary_authority")
     if isinstance(checkpointed_authority, dict):
-        compact_summary = _compact_checkpointed_boundary_authority_summary(
-            checkpointed_authority,
-            goal_repo=goal_repo,
-        )
-        if compact_summary is not None and "entries" not in checkpointed_authority:
-            return compact_summary
         checkpointed_authority = checkpointed_authority.get("entries")
     entries = normalize_checkpointed_boundary_authority_entries(
         checkpointed_authority

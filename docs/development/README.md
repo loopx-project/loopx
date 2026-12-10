@@ -206,6 +206,34 @@ it. A PR that removes an unused abstraction, narrows a smoke to the real
 contract, or moves a rule into the right bounded context is often more valuable
 than one that adds a larger framework around the same behavior.
 
+### Review Disputes And Won't-Fix Decisions
+
+Before writing compatibility code to satisfy a `REQUEST_CHANGES` review
+finding (especially `[P2]`), evaluate three questions independently:
+
+1. **Deployment boundary and trigger likelihood:** Does the failure happen in
+   normal same-version operation or an evidenced hot path, or only in an
+   artificially constructed transient overlap during rolling upgrade/rollback?
+2. **Repository architecture consistency:** Does the suggested repair violate an
+   established single-track repository convention (for example, re-coupling a
+   native TypeScript single-authority writer to a retired Python kernel lock) or
+   create a precedent of carrying transitional debt in every future retirement PR?
+3. **Proportional net value:** Is the ongoing maintenance, complexity, and test
+   burden smaller than `trigger_frequency × blast_radius`?
+
+If check (2) fails or check (3) is negative, choose `won't fix` instead of
+adding placating compatibility code: post a reply on the exact unchanged head
+citing the owning codebase contract, active-caller scan, persisted-format
+boundary, and bounded residual risk, and request reviewer reassessment to
+non-blocking or maintainer decision.
+
+作者收到 `REQUEST_CHANGES`（尤其是 `[P2]`）时须先独立评估再决定改代码还是
+`won't fix`，避免为通过评审而写入违背仓库单轨约定的迎合式兼容层：依次核对
+真实部署边界与触发概率、是否违背既有单轨架构约定、以及长期维护成本是否大于
+风险本身。一旦命中架构冲突或净收益为负，应在当前精确 head 下引用
+源码/既有约定与残余风险边界回复 `won't fix`，交由 reviewer 复核降级为
+non-blocking `APPROVE`，或由维护者最终裁决。
+
 ## Agent Instruction Loading And Maintenance
 
 The repository shares one policy entry: `AGENTS.md` for Codex and the explicit

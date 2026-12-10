@@ -253,6 +253,47 @@ export function parseChildTaskReport(raw: unknown): ChildTaskReport | null {
   return { count, items };
 }
 
+const LEGACY_CHILD_TASK_REPORT_ENVELOPE_RE =
+  /<loopx-context\s+kind=["']child-task-report["']\s*>([\s\S]*?)<\/loopx-context>/i;
+
+/**
+ * Reconstruct typed `ChildTaskReport` metadata for legacy daemon-originated child-task-report turns
+ * persisted before `ev.data.childTaskReport` was introduced. Strictly requires `userOrigin === 'hub'`
+ * and `hiddenPrompt === true` plus the exact `<loopx-context kind="child-task-report">` protocol
+ * envelope so ordinary human messages are never misclassified.
+ */
+export function parseLegacyChildTaskReport(data: Record<string, any> | null | undefined): ChildTaskReport | null {
+  if (!data || data.userOrigin !== 'hub' || data.hiddenPrompt !== true || typeof data.text !== 'string') {
+    return null;
+  }
+  const match = LEGACY_CHILD_TASK_REPORT_ENVELOPE_RE.exec(data.text);
+  if (!match) return null;
+
+  const body = match[1] ?? '';
+  const blocks = body.split(/\r?\n(?=\[\d+\]\s+)/).slice(1);
+  const items: ChildTaskReportEntry[] = [];
+  for (let i = 0; i < blocks.length; i += 1) {
+    const block = blocks[i]!;
+    const headingTitle = /^\[\d+\][^「\r\n]*「([^」\r\n]+)」/.exec(block)?.[1]?.trim() ?? '';
+    const taskId = /^- taskId:\s*(.+)$/m.exec(block)?.[1]?.trim() ?? '';
+    const title = /^- title:\s*(.+)$/m.exec(block)?.[1]?.trim() || headingTitle || taskId;
+    const rawStatus = /^- status:\s*([a-z_]+)/m.exec(block)?.[1]?.trim() ?? 'idle';
+    const threadId = /^- threadId:\s*(.+)$/m.exec(block)?.[1]?.trim() || '';
+    if (!title) continue;
+    items.push({
+      taskId: taskId || `legacy-child-report-${i + 1}`,
+      title,
+      status: normalizeChildTaskReportStatus(rawStatus),
+      ...(threadId ? { threadId } : {}),
+    });
+  }
+  if (items.length > 0) {
+    return { count: items.length, items };
+  }
+
+  return { count: 1, items: [] };
+}
+
 export function childTaskReportStatusLabel(status: ChildTaskReportStatus): string {
   switch (status) {
     case 'completed': return t('view.childTaskReportStatus.completed');
@@ -727,7 +768,7 @@ export function buildTimeline(events: StoredEvent[], speech: readonly VoiceTrans
         if (ev.data.imported) imported.add(turn);
         const shown = String(ev.data.displayText ?? ev.data.text ?? '');
         const delivered = ev.data.coordination ? coordinationNote(shown) : null;
-        const childTaskReport = parseChildTaskReport(ev.data.childTaskReport);
+        const childTaskReport = parseChildTaskReport(ev.data.childTaskReport) ?? parseLegacyChildTaskReport(ev.data);
         if (childTaskReport && turn) childReportTurns.add(turn);
         items.push({
           kind: 'user',

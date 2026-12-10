@@ -22,6 +22,7 @@ export function requiresReentrySettlement(input: CoordinationTodoTerminalLifecyc
 export async function verifyReentrySettlement(runtimeRoot: string,
   input: CoordinationTodoTerminalLifecycleInput): Promise<JsonObject> {
   const {readQuotaSettlementSnapshot, readQuotaSettlementFromSnapshot,
+    isHistoricalNonCloseoutSuccessorReplanCompletion,
     QUOTA_SETTLEMENT_READBACK_REQUEST_SCHEMA} = await import("../quota/settlement_readback.ts");
   const snapshot = await readQuotaSettlementSnapshot(runtimeRoot, input.goal_id);
   const event = snapshot.events.find(event => {
@@ -37,23 +38,37 @@ export async function verifyReentrySettlement(runtimeRoot: string,
   const turn = event?.run_id;
   const details = jsonObject(event?.details);
   const identity = jsonObject(details?.settlement_identity);
-  const expectedEffectId = typeof turn === "string" && input.actor_agent_id !== null
+  const resolvedIdentity = typeof turn === "string" && input.actor_agent_id !== null
     ? settlementIdentity({goal_id: input.goal_id, agent_id: input.actor_agent_id,
-      todo_id: input.todo_id, turn_instance_id: turn}).effect_id
+      todo_id: input.todo_id, turn_instance_id: turn})
     : null;
+  const expectedEffectId = resolvedIdentity?.effect_id ?? null;
   const matchesTurnKey = expectedEffectId !== null && (
     expectedEffectId === input.requested_completion_turn_key ||
     (turn === input.requested_completion_turn_key &&
       (details?.settlement_effect_id === expectedEffectId || identity?.effect_id === expectedEffectId))
   );
-  if (typeof turn !== "string" || input.actor_agent_id === null || !matchesTurnKey) {
+  if (typeof turn !== "string" || input.actor_agent_id === null || resolvedIdentity === null || !matchesTurnKey) {
     throw new AuthorityStoreProtocolError("Lifecycle closeout requires the original quota identity and settled receipts");
   }
   const readback = readQuotaSettlementFromSnapshot({schema_version: QUOTA_SETTLEMENT_READBACK_REQUEST_SCHEMA,
     runtime_root: runtimeRoot, goal_id: input.goal_id, agent_id: input.actor_agent_id,
     todo_id: input.todo_id, turn_instance_id: turn,
     infer_turn_instance_id: false, allow_unbound_binding: false}, snapshot);
-  if (jsonObject(jsonObject(readback.settlement)?.payload)?.ok !== true) {
+  const historicalNonCloseoutSuccessorReplan = isHistoricalNonCloseoutSuccessorReplanCompletion(
+    snapshot.eventsByTurn.get(turn) ?? [],
+    resolvedIdentity,
+    jsonObject(readback.heartbeat_receipt),
+    jsonObject(readback.completion_event),
+    jsonObject(readback.writeback_event),
+    jsonObject(readback.spend_event),
+    jsonObject(readback.writeback_run),
+    jsonObject(readback.spend_run),
+  );
+  if (
+    jsonObject(jsonObject(readback.settlement)?.payload)?.ok !== true &&
+    !historicalNonCloseoutSuccessorReplan
+  ) {
     throw new AuthorityStoreProtocolError("Lifecycle closeout requires matching writeback and quota spend receipts");
   }
   return settlementIdentityPayload({goal_id: input.goal_id, agent_id: input.actor_agent_id,

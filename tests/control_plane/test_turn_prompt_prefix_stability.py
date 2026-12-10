@@ -758,15 +758,17 @@ def test_property_all_four_keep_raw_renderers_are_key_order_invariant() -> None:
             "PreToolUse",
             {**ep_hook_meta, "preserved_failure_facts": facts_a, "preserved_open_obligations": obls_a},
             continuation_text="continuation.md",
-            raw_guidance_text="",
+            raw_recovery_text="Use the original capture reader.",
         )
         ep_out_b = _format_epoch_prefetch_hook_output(
             "PreToolUse",
             {**ep_hook_meta, "preserved_failure_facts": facts_b, "preserved_open_obligations": obls_b},
             continuation_text="continuation.md",
-            raw_guidance_text="",
+            raw_recovery_text="Use the original capture reader.",
         )
-        assert ep_out_a["hookSpecificOutput"]["additionalContext"] == ep_out_b["hookSpecificOutput"]["additionalContext"]
+        additional_context = ep_out_a["hookSpecificOutput"]["additionalContext"]
+        assert additional_context == ep_out_b["hookSpecificOutput"]["additionalContext"]
+        assert additional_context.startswith("Use the original capture reader.\nPreserved failure facts: ")
 
         # 4. semantic_unit_hook formatter
         su_out_a = _format_semantic_unit_hook_output("PostToolUse", sf_a)

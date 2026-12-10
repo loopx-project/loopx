@@ -135,6 +135,28 @@ def _prepare_app_change(repo: Path, registry: Path) -> dict[str, Any]:
     )
 
 
+def test_prepare_projects_advisory_for_same_committed_change_without_changing_scope(tmp_path: Path):
+    repo, registry, runtime_root = _fixture(tmp_path)
+    _enable(registry)
+    base = _git(repo, "rev-parse", "HEAD")
+    file = repo / "observations.txt"
+    file.write_text("observation\n" * 1200, encoding="utf-8")
+    _git(repo, "add", "observations.txt")
+    _git(repo, "commit", "-m", "Merge title without a second parent")
+    options = {"registry_path": registry, "goal_id": GOAL_ID, "repo_path": repo, "base_ref": base}
+    prepared = build_change_quality_prepare_packet(**options)
+    advisory = prepared["scope"]["scope_budget"]
+    assert prepared["review_required"] is True
+    assert advisory["status"] == "elevated_scope"
+    assert advisory["commit_count"] == 1
+    assert advisory["merge_commit_count"] == 0
+    assert advisory["request_changes_rounds"] is None
+    verified = verify_change_quality_receipt(**options, runtime_root=runtime_root)
+    assert verified["scope"]["scope_fingerprint"] == prepared["scope"]["scope_fingerprint"]
+    file.write_text("unsaved staging boundary\n", encoding="utf-8")
+    assert build_change_quality_prepare_packet(**options)["scope"]["scope_budget"] is None
+
+
 def test_policy_defaults_off_and_configures_independent_controls(
     tmp_path: Path,
 ) -> None:

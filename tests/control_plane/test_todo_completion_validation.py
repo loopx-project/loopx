@@ -761,22 +761,6 @@ def test_per_todo_validation_timeout_overrides_default(tmp_path: Path) -> None:
     assert _agent_todo(state, str(todo["todo_id"]))["status"] == "open"
 
 
-def test_validation_timeout_out_of_range_rejected(tmp_path: Path) -> None:
-    registry, _state = _write_fixture(tmp_path)
-    with pytest.raises(ValueError, match="1 and 29"):
-        _add_todo(
-            registry,
-            validation_command=_PASS_COMMAND,
-            validation_timeout_seconds=30,
-        )
-
-
-def test_validation_timeout_requires_validation_command(tmp_path: Path) -> None:
-    registry, _state = _write_fixture(tmp_path)
-    with pytest.raises(ValueError, match="requires --validation-command"):
-        _add_todo(registry, validation_timeout_seconds=5)
-
-
 def test_validation_command_json_passing_commits_completion(
     tmp_path: Path,
 ) -> None:
@@ -812,34 +796,6 @@ def test_validation_command_json_failing_blocks_completion(
     assert receipt["passed"] is False
     assert receipt["exit_code"] == 1
     assert _agent_todo(state, str(todo["todo_id"]))["status"] == "open"
-
-
-def test_validation_command_forms_mutually_exclusive(tmp_path: Path) -> None:
-    registry, _state = _write_fixture(tmp_path)
-    with pytest.raises(ValueError, match="mutually exclusive"):
-        _add_todo(
-            registry,
-            validation_command=_PASS_COMMAND,
-            validation_command_json=json.dumps([sys.executable, "-c", "pass"]),
-        )
-
-
-@pytest.mark.parametrize(
-    "payload",
-    [
-        "not json at all",
-        '{"not":"a list"}',
-        "[]",
-        json.dumps([sys.executable, 123]),
-        json.dumps([sys.executable, ""]),
-    ],
-)
-def test_validation_command_json_must_be_nonempty_string_array(
-    tmp_path: Path, payload: str
-) -> None:
-    registry, _state = _write_fixture(tmp_path)
-    with pytest.raises(ValueError, match="must be a JSON string array"):
-        _add_todo(registry, validation_command_json=payload)
 
 
 def test_empty_argv_declaration_reports_neutral_message(

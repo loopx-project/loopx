@@ -7,7 +7,7 @@ import {
   AUTONOMOUS_REPLAN_DEFAULT_STOP_CONDITION,
   AUTONOMOUS_REPLAN_DEFAULT_STOP_CONTRACT_ID,
   AUTONOMOUS_REPLAN_DIGEST_COMPATIBILITY_STOP_CONDITION,
-  parseMixedReviewCheckpoints,
+  parseReceiptReviewCheckpoints,
   readDelegationReviewFrontierRevision,
 } from "../work_items/replan_semantics.ts";
 import { normalizeHeartbeatReplanObligationId as normalizeReplanObligationId } from "./heartbeat_receipt_identity.ts";
@@ -117,14 +117,16 @@ export function projectSemanticReplanGuard(
         "receipt review kind",
       )
     : null;
-  const rawReviewRevision = receiptDetails.semantic_replan_review_frontier_revision;
-  const reviewRevision = readDelegationReviewFrontierRevision(reviewKind, rawReviewRevision);
-  if (Object.hasOwn(receiptDetails, "semantic_replan_review_frontier_revision") && reviewRevision === null) {
+  // Normalize pre-checkpoint receipts at the storage boundary.
+  const legacyField = "semantic_replan_review_frontier_revision";
+  const legacyRevision = readDelegationReviewFrontierRevision(reviewKind, receiptDetails[legacyField]);
+  if (Object.hasOwn(receiptDetails, legacyField) && legacyRevision === null) {
     throw new EffectRuntimeRequestError(
-      "heartbeat receipt review frontier revision is malformed or mismatched",
-      "malformed_settlement_state",
+      "heartbeat receipt review frontier revision is malformed or mismatched", "malformed_settlement_state",
     );
   }
+  const checkpointField = "semantic_replan_review_trigger_checkpoints";
+  const checkpoints = legacyRevision === null ? receiptDetails[checkpointField] : `${reviewKind}:${legacyRevision}`;
   const stop = Object.hasOwn(
     receiptDetails,
     "semantic_replan_review_stop_condition",
@@ -194,24 +196,20 @@ export function projectSemanticReplanGuard(
       "malformed_settlement_state",
     );
   }
-  const mixedCheckpoints = receiptDetails.semantic_replan_review_trigger_checkpoints;
-  if (
-    Object.hasOwn(receiptDetails, "semantic_replan_review_frontier_revision") &&
-    Object.hasOwn(receiptDetails, "semantic_replan_review_trigger_checkpoints")
-  ) {
-    throw new EffectRuntimeRequestError(
-      "heartbeat receipt cannot combine solo and mixed delegation review checkpoints",
-      "malformed_settlement_state",
-    );
-  }
-  if (Object.hasOwn(receiptDetails, "semantic_replan_review_trigger_checkpoints") &&
-      (reviewKind !== "unlinked_incoming_delegation" ||
-       (stopContractId === null && (stop === null || stop === AUTONOMOUS_REPLAN_DIGEST_COMPATIBILITY_STOP_CONDITION)) ||
-       parseMixedReviewCheckpoints(mixedCheckpoints) === null)) {
-    throw new EffectRuntimeRequestError(
-      "heartbeat receipt mixed review checkpoints are malformed or mismatched",
-      "malformed_settlement_state",
-    );
+  if (Object.hasOwn(receiptDetails, checkpointField)) {
+    if (legacyRevision !== null) {
+      throw new EffectRuntimeRequestError(
+        "heartbeat receipt cannot combine checkpoint encodings", "malformed_settlement_state",
+      );
+    }
+    const triggers = parseReceiptReviewCheckpoints(reviewKind, checkpoints);
+    if (triggers === null ||
+        (triggers.length > 1 && stopContractId === null &&
+         (stop === null || stop === AUTONOMOUS_REPLAN_DIGEST_COMPATIBILITY_STOP_CONDITION))) {
+      throw new EffectRuntimeRequestError(
+        "heartbeat receipt review checkpoints are malformed or mismatched", "malformed_settlement_state",
+      );
+    }
   }
   return {
     schema_version: SEMANTIC_REPLAN_GUARD_SCHEMA,
@@ -221,8 +219,7 @@ export function projectSemanticReplanGuard(
       ? {
           selected_review_source: {
             kind: reviewKind,
-            ...(mixedCheckpoints === undefined ? {} : { trigger_checkpoints: mixedCheckpoints }),
-            ...(reviewRevision === null ? {} : { frontier_revision: reviewRevision }),
+            ...(checkpoints === undefined ? {} : { trigger_checkpoints: checkpoints }),
             ...(stop === null ? {} : { stop_condition: stop }),
             ...(stopDigest === null
               ? {}

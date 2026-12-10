@@ -21,7 +21,7 @@ from .result import (
     derive_change_quality_guardrails,
     normalize_change_quality_result,
 )
-from .scope import build_change_quality_scope, resolve_git_root
+from .scope import assess_committed_scope_budget, build_change_quality_scope, resolve_git_root
 
 CHANGE_QUALITY_PREPARE_SCHEMA_VERSION = "change_quality_prepare_packet_v2"
 CHANGE_QUALITY_RECEIPT_SCHEMA_VERSION = "change_quality_receipt_v2"
@@ -190,6 +190,8 @@ def build_change_quality_prepare_packet(
         status = "no_changes"
     else:
         status = "review_required"
+    if status == "review_required":
+        scope["scope_budget"] = assess_committed_scope_budget(repo_path, scope)
     return {
         "ok": True,
         "schema_version": CHANGE_QUALITY_PREPARE_SCHEMA_VERSION,

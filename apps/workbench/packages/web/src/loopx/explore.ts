@@ -5,6 +5,7 @@
  */
 
 import { ActionError } from './actions';
+import { loopxApiPath } from './host-url';
 import {
   parseExploreHistoryPage as parseCoreExploreHistoryPage,
 } from '../../../../../../loopx/control_plane/presentation/explore_history.ts';
@@ -256,7 +257,7 @@ export async function fetchExploreHistoryPage(
 ): Promise<ExploreHistoryPage> {
   const query = new URLSearchParams({ goal_id: goalId, view: 'history' });
   if (cursor) query.set('cursor', cursor);
-  const res = await fetch(`/api/loopx/api/chat/explore-results?${query.toString()}`, {
+  const res = await fetch(loopxApiPath(`/api/loopx/api/chat/explore-results?${query.toString()}`), {
     method: 'GET',
     signal,
     headers: token ? { Authorization: `Bearer ${token}` } : undefined,
