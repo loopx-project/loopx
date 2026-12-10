@@ -1382,6 +1382,10 @@ def collect_doctor(
             agy_home,
             antigravity_config_home,
         )
+        from .hosts.agy.thread_activity import (
+             inspect_hooks_missing_antigravity_watchdogs,
+            installed_antigravity_watchdogs,
+        )
         from .slash_command_install import inspect_skill_facades
 
         agy_cfg_home = antigravity_config_home()
@@ -1408,6 +1412,9 @@ def collect_doctor(
             or agy_facades_ready
             or legacy_loopx_exists
         )
+        hooks_cfg_path = agy_cfg_home / ANTIGRAVITY_HOOKS_CONFIG_FILENAME
+        installed_wds = installed_antigravity_watchdogs()
+        missing_wds = inspect_hooks_missing_antigravity_watchdogs(hooks_cfg_path)
         payload["antigravity"] = {
             "config_home": str(agy_cfg_home),
             "legacy_cli_home": str(legacy_agy_home),
@@ -1421,17 +1428,18 @@ def collect_doctor(
             "mcp_config_exists": _path_is_file(
                 agy_cfg_home / ANTIGRAVITY_MCP_CONFIG_FILENAME
             ),
-            "hooks_config_path": str(agy_cfg_home / ANTIGRAVITY_HOOKS_CONFIG_FILENAME),
-            "hooks_config_exists": _path_is_file(
-                agy_cfg_home / ANTIGRAVITY_HOOKS_CONFIG_FILENAME
-            ),
+            "hooks_config_path": str(hooks_cfg_path),
+            "hooks_config_exists": _path_is_file(hooks_cfg_path),
             "sidecar_config_path": str(agy_cfg_home / "sidecars" / "loopx-antigravity-heartbeat" / ANTIGRAVITY_SIDECAR_FILENAME),
             "sidecar_config_exists": _path_is_file(
                 agy_cfg_home / "sidecars" / "loopx-antigravity-heartbeat" / ANTIGRAVITY_SIDECAR_FILENAME
             ),
+            "installed_watchdog_count": len(installed_wds),
+            "missing_launchd_watchdogs": missing_wds,
             "repair_commands": [
                 "loopx workflow-skills --install --host-surface antigravity-app",
                 "loopx slash-commands --install --surface antigravity-app --with-agy-mcp --with-agy-hooks",
+                *[entry["repair_command"] for entry in missing_wds],
             ],
         }
         checks.append(
