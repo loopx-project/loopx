@@ -183,12 +183,14 @@ export function GoalReportReviews({goalId, sourceId, zh, focusTodoId, refreshKey
   }
   const attention: WorkspaceAttention | null = selected ? {goalId, sourceId, todoId: selected.review.todo_id,
     text: selected.review.title, blocking: false, decisionSource: "todo", details: {...attentionDetails(selected.todo),
+      reportBundleSha256: selected.review.bundle_sha256, reportFeedbackRoute: selected.feedback_route,
       ...(selected.source_session_id ? {reportSessionId: selected.source_session_id} : {})}} : null;
+  const feedbackUnavailable = selected?.feedback_route === null;
   if (loaded && !rows.length && !reading && !error && !search && !searchDraft) return null;
   return <section ref={focus.root} className="goal-report-reviews" aria-label={zh ? "审阅材料" : "Review materials"} aria-busy={busy}>
     <header data-result-reader={reading ? "" : undefined} tabIndex={reading ? -1 : undefined}>{reading ? <ResultCatalogReturn zh={zh} onReturn={returnToCatalog}/> : <h3>{zh ? "审阅材料" : "Review materials"}</h3>}
       <div className="report-review-tools"><ContextHelp label={zh ? "审阅与验收范围" : "Review scope"}>
-      <p>{zh ? "阅读不会完成验收。每份材料的审阅分别记录；处理材料不等于整个 Goal 验收通过。反馈回到负责 Agent 的原工作对话。页面版保留静态目录；外部来源可从文字版打开。" : "Reading does not accept a result. Each edition has its own review; handling it does not accept the entire Goal. Feedback returns to its responsible Agent's work conversation. Page view keeps the static index; open external sources from text view."}</p>
+      <p>{zh ? "阅读不会完成验收。每份材料的审阅分别记录；处理材料不等于整个 Goal 验收通过。反馈回到原工作对话或已授权的管家会话。页面版保留静态目录；外部来源可从文字版打开。" : "Reading does not accept a result. Each edition has its own review; handling it does not accept the entire Goal. Feedback returns to the original work conversation or the authorized steward conversation. Page view keeps the static index; open external sources from text view."}</p>
     </ContextHelp><button type="button" disabled={busy} onClick={() => {
       if (reading) pendingFocus.current = {scope: storageKey};
       void load();
@@ -224,8 +226,10 @@ export function GoalReportReviews({goalId, sourceId, zh, focusTodoId, refreshKey
       {selected ? <><div className="report-review-masthead"><h2>{selected.document.title}</h2>
         <div><span>{label(selected.review)}</span><time dateTime={selected.document.generated_at}>{new Date(selected.document.generated_at).toLocaleString(zh ? "zh-CN" : "en")}</time>
           {html && markdown ? <button type="button" onClick={() => setTextOnly(value => !value)}>{textOnly ? (zh ? "页面版" : "Page view") : (zh ? "文字版" : "Text view")}</button> : null}</div></div>
-        {attention ? <div className="report-review-actions"><AttentionActions item={attention} callbacks={callbacks}
+        {attention ? <div className="report-review-actions"><AttentionActions item={attention}
+          callbacks={feedbackUnavailable ? {...callbacks, onReplyToAttention: undefined} : callbacks}
           fallbackAgentId={selected.review.bound_agent ?? ""} readOnly={readOnly}/></div> : null}
+        {feedbackUnavailable && !readOnly ? <p role="status">{zh ? "反馈会话暂不可用。请检查连接后刷新。" : "Feedback conversation unavailable. Check the connection and refresh."}</p> : null}
         {attention?.details?.reason ? <details className="report-review-note">
           <summary>{zh ? "审阅备注" : "Review note"}</summary>
           <p>{attention.details.reason}</p>

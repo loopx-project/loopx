@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeout
 from pathlib import Path
@@ -602,7 +604,8 @@ def test_read_material_disposition_tracks_event_and_never_acknowledges(tmp_path:
     }
     processed = (inbox / "processed.json").read_bytes()
     (inbox / "processed.json").unlink()
-    assert lookup("om_material_text") == observed
+    assert observed["acknowledged"] is True
+    assert lookup("om_material_text") == {**observed, "acknowledged": False}
     (inbox / "processed.json").write_bytes(processed)
     for key, bad in (("event_ref", "wrong"), ("effect_ref", "raw effect id"), ("effect_kind", "unknown"), ("status", "proposed")):
         receipt_path.write_text(json.dumps({**ledger, "receipts": {"om_material_text": {**row, key: bad}}}))
@@ -666,7 +669,7 @@ def test_read_material_disposition_fails_closed_on_unreadable_ack_or_ledger(
 
     # Restore original ledger: committed receipt summary is read back intact.
     receipt_path.write_bytes(receipt_bytes)
-    assert lookup("om_material_text") == committed
+    assert lookup("om_material_text") == {**committed, "acknowledged": True}
 
     # Dangling ACK file also fails closed instead of ignoring processed state.
     processed_path.unlink()
@@ -678,7 +681,7 @@ def test_read_material_disposition_fails_closed_on_unreadable_ack_or_ledger(
     # Restoring ACK brings back committed summary.
     processed_path.unlink()
     processed_path.write_bytes(processed_bytes)
-    assert lookup("om_material_text") == committed
+    assert lookup("om_material_text") == {**committed, "acknowledged": True}
 
 
 def test_read_material_disposition_keeps_not_material_review_after_ordinary_ack(
@@ -725,3 +728,202 @@ def test_read_material_disposition_keeps_not_material_review_after_ordinary_ack(
     config.write_text(json.dumps(cfg_payload), encoding="utf-8")
     assert lookup("om_material_attachment")["status"] == "committed"
     assert lookup("om_material_text")["status"] == "not_material_review"
+
+
+def test_quota_material_drain_binds_the_exact_reviewable_page(tmp_path: Path) -> None:
+    from loopx.extensions.lark.routed_inbox import (
+        inspect_routed_lark_event_inbox,
+        material_review_page,
+        project_routed_lark_event_inbox_urgency,
+    )
+
+    config = _config(tmp_path)
+    raw = json.loads(config.read_text())
+    raw["material_review"]["drain_limit"] = 1
+    config.write_text(json.dumps(raw))
+    _ingest(tmp_path, config)
+    args = {"project": tmp_path, "config_path": config}
+    # An older addressed item can legitimately remain pending under a separate reply owner.
+    inbox = tmp_path / raw["inbox_dir"]
+    direct = inbox / "om_direct.json"
+    direct_payload = json.loads(direct.read_text())
+    direct_payload["create_time"] = "2026-08-25T00:00:00Z"
+    direct.write_text(json.dumps(direct_payload))
+    assert inspect_routed_lark_event_inbox(**args, limit=1)["items"][0]["message_id"] == "om_direct"
+    urgency = project_routed_lark_event_inbox_urgency(**args)
+    lane = operator_inbox_material_review_due_work_lane_contract(_boundary(urgency), current_contract=None)
+    ref = lane["material_review_page_ref"]
+    assert f"--expect-material-page {ref} --limit 1" in lane["drain_command"]
+    page = material_review_page(**args, limit=1, expected=ref)
+    assert [item["message_id"] for item in page["items"]] == ["om_material_text"]
+    assert material_review_page(**args, limit=1, expected=ref) == page
+    assert not (inbox / "processed.json").exists()
+    event = inbox / "om_material_text.json"
+    edited = json.loads(event.read_text())
+    edited["content"] = "A revised requirement."
+    event.write_text(json.dumps(edited))
+    with pytest.raises(ValueError, match="page changed"):
+        material_review_page(**args, limit=1, expected=ref)
+    updated = project_routed_lark_event_inbox_urgency(**args)
+    assert updated["material_review_count"] == urgency["material_review_count"]
+    assert updated["material_review_page_ref"] != ref
+
+
+def test_bound_material_drain_requires_fresh_quota_after_goal_unbind(tmp_path: Path) -> None:
+    from loopx.extensions.lark.routed_inbox import project_routed_lark_event_inbox_urgency
+
+    config = _config(tmp_path)
+    _ingest(tmp_path, config)
+    urgency = project_routed_lark_event_inbox_urgency(project=tmp_path, config_path=config)
+    lane = operator_inbox_material_review_due_work_lane_contract(_boundary(urgency), current_contract=None)
+    registry = tmp_path / "registry.json"
+    goal = {
+        "id": "fixture",
+        "repo": str(tmp_path),
+        "control_plane": {"lark_event_inbox": {"enabled": True, "config_path": str(config)}},
+    }
+    registry.write_text(json.dumps({"goals": [goal]}))
+    cli = [
+        sys.executable, "-m", "loopx.entrypoint", "--format", "json", "--registry", str(registry),
+        "--runtime-root", str(tmp_path / "runtime"),
+    ]
+
+    def run(*args: str) -> tuple[int, dict]:
+        result = subprocess.run([*cli, *args], cwd=tmp_path, capture_output=True, text=True, timeout=30)
+        return result.returncode, json.loads(result.stdout)
+
+    assert run("extension", "install", "--bundled", "loopx-lark", "--execute")[0] == 0
+    drain = ["lark-inbox", "drain", "--goal-id", "fixture"]
+    bound = ["--expect-material-page", lane["material_review_page_ref"], "--limit", "3"]
+    status, page = run(*drain, *bound)
+    assert status == 0 and len(page["items"]) == 2
+
+    goal["control_plane"] = {}
+    registry.write_text(json.dumps({"goals": [goal]}))
+    status, stale = run(*drain, *bound)
+    assert status == 1 and stale["ok"] is False
+    assert "read a fresh quota decision" in stale["error"]
+    assert "items" not in stale
+
+    status, plain = run(*drain)
+    assert status == 0 and plain["configured"] is False and plain["items"] == []
+    assert not (tmp_path / ".loopx/inbox/lark/material-review/processed.json").exists()
+
+
+@pytest.mark.parametrize("disposition", ["no_follow_up", "todo_update"])
+def test_promoted_mention_stays_pending_if_material_settlement_races(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, disposition: str,
+) -> None:
+    from contextlib import contextmanager
+    from loopx.extensions.lark import event_inbox
+
+    config = _config(tmp_path)
+    message = "om_shared_mention"
+    event_id = "evt_shared_mention"
+    captured = ingest_lark_event_inbox(
+        project=tmp_path, config_path=config, execute=True,
+        events=[{"schema_version": "lark_event_inbox_event_v0", "create_time": "2026-08-26T01:00:00Z",
+                 "event_id": event_id, "message_id": message,
+                 "content": "Please confirm.", "worker_co_addressed": True,
+                 "mentions": [{"name": "Context Bot"}]}],
+    )
+    assert captured["accepted_count"] == 1
+    original_lock = event_inbox.exclusive_file_lock
+    promotion_locks = []
+
+    @contextmanager
+    def promote_before_settlement(path, *, operation):
+        if operation == "settle_lark_event_inbox_material_review":
+            assert event_inbox.promote_lark_event_inbox_co_addressed_item(
+                project=tmp_path, config_path=config, message_id=message,
+                observed_event={"message_id": message, "mentions": [{"name": "Context Bot"}]},
+            )
+        else:
+            promotion_locks.append(path)
+        with original_lock(path, operation=operation):
+            yield
+
+    monkeypatch.setattr(event_inbox, "exclusive_file_lock", promote_before_settlement)
+    args = {"no_follow_up_reason": "Already recorded."} if disposition == "no_follow_up" else {
+        "effect_receipt": {"schema_version": EFFECT_RECEIPT_SCHEMA_VERSION, "event_id": event_id,
+                           "effect_id": "fixture-todo", "effect_kind": disposition, "status": "committed"}
+    }
+    with pytest.raises(ValueError, match="source changed|reply_due"):
+        settle_lark_event_inbox_material_review(
+            project=tmp_path, config_path=config, message_id=message, execute=True, **args,
+        )
+    inbox = tmp_path / ".loopx/inbox/lark/material-review"
+    assert promotion_locks == [inbox / ".state/settlement"]
+    assert not (inbox / "processed.json").exists()
+    assert not (inbox / "material-review/receipts.json").exists()
+    urgency = project_lark_event_inbox_urgency(project=tmp_path, config_path=config)
+    assert urgency["reply_due"] and urgency["pending_count"] == 1
+
+
+@pytest.mark.parametrize(("observed_id", "mention", "promoted"), [
+    ("om_other", "Context Bot", False),
+    ("om_context", "Other Bot", True),
+    ("om_context", None, True),
+])
+def test_promotion_cannot_borrow_another_messages_or_bots_mention(
+    tmp_path: Path, observed_id: str, mention: str | None, promoted: bool,
+) -> None:
+    from loopx.extensions.lark.event_inbox import promote_lark_event_inbox_co_addressed_item
+
+    config = _config(tmp_path)
+    args = {"project": tmp_path, "config_path": config}
+    message = "om_context"
+    recorded = ingest_lark_event_inbox(
+        **args, execute=True,
+        events=[{"schema_version": "lark_event_inbox_event_v0", "event_id": "evt_context",
+                 "message_id": message, "content": "@Context Bot", "worker_co_addressed": True,
+                 "mentions": [{"name": "Context Bot"}]}],
+    )
+    assert recorded["accepted_count"] == 1
+    observed = {"message_id": observed_id, "mentions": [{"name": mention}] if mention else []}
+    assert promote_lark_event_inbox_co_addressed_item(
+        **args, message_id=message, observed_event=observed,
+    ) is promoted
+    urgency = project_lark_event_inbox_urgency(**args)
+    assert urgency["material_review_count"] == 1 and not urgency["reply_due"]
+
+
+def test_verify_original_material_page_requires_matching_captures_receipts_and_acks(tmp_path: Path) -> None:
+    from loopx.extensions.lark.routed_inbox import material_review_page, verify_material_review_page
+
+    config = _config(tmp_path)
+    _ingest(tmp_path, config)
+    scope = {"project": tmp_path, "config_path": config}
+    page = material_review_page(**scope, limit=2)
+    reference = page["material_review_page_ref"]
+    inbox = tmp_path / json.loads(config.read_text())["inbox_dir"]
+
+    def verify(snapshot=page):
+        before = {p: p.read_bytes() for p in inbox.rglob("*") if p.is_file()}
+        result = verify_material_review_page(**scope, page=snapshot, expected=reference)
+        assert before == {p: p.read_bytes() for p in inbox.rglob("*") if p.is_file()}
+        assert "items" not in result
+        return result
+
+    assert not verify()["ok"]
+    for number, item in enumerate(page["items"], 1):
+        assert settle_lark_event_inbox_material_review(
+            **scope, message_id=item["message_id"], no_follow_up_reason="Reviewed.", execute=True
+        )["ok"]
+        result = verify()
+        assert result["settled_count"] == number
+        assert result["ok"] == (number == len(page["items"]))
+    assert verify() == result
+    assert material_review_page(**scope, limit=2)["items"] == []
+    with pytest.raises(ValueError, match="original material page"):
+        verify({**page, "items": page["items"][:1]})
+    ack_path = inbox / "processed.json"
+    acks = ack_path.read_bytes()
+    ack_path.unlink()
+    assert verify()["settled_count"] == 0
+    ack_path.write_bytes(acks)
+    item_path = inbox / (page["items"][0]["message_id"] + ".json")
+    captured = json.loads(item_path.read_text())
+    item_path.write_text(json.dumps({**captured, "content": "Edited after review."}))
+    assert verify()["settled_count"] == 1
+    assert not verify()["ok"]

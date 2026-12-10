@@ -53,6 +53,7 @@ export interface EfficiencyGateSpec {
   readonly metricSummary: string;
   readonly maxControlPlaneTaxRatio?: number;
   readonly requirePairedCausalUplift?: boolean;
+  /** IDs of nodes whose checks can reach qualified_on_main. */
   readonly hardPrerequisiteIds: readonly string[];
   readonly onPrerequisiteFailure: "diagnostic_only";
 }
@@ -187,6 +188,12 @@ export interface DomainVerifyTreePack {
   readonly benchmarks: readonly BenchmarkNode[];
   readonly externalPackBindings?: readonly ExternalPackBinding[];
   readonly relatedOpenPrWatches?: readonly RelatedOpenPrWatch[];
+}
+
+export type VerifyTreeCheckNode = SystemInvariantNode | SubsystemBranchNode | JourneyNode | BenchmarkNode;
+
+export function verifyTreeCheckNodes(pack: DomainVerifyTreePack): readonly VerifyTreeCheckNode[] {
+  return [...pack.systemInvariants, ...pack.subsystemBranches, ...pack.journeys, ...pack.benchmarks];
 }
 
 export type DriftFindingCode =

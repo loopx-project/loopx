@@ -11,6 +11,8 @@ import re
 import sys
 from pathlib import Path
 
+import pytest
+
 from loopx.control_plane.quota.turn_envelope import build_turn_envelope
 from loopx.control_plane.turn_driver import (
     BoundedTurnBudget,
@@ -161,6 +163,27 @@ class TestTransactionPlan:
 
 
 class TestIndependentValidation:
+    def test_role_validator_rechecks_the_resolved_executable(self, tmp_path):
+        role_workspace = tmp_path / "output"
+        role_workspace.mkdir()
+        executable = Path(sys.executable).resolve()
+        link = tmp_path / executable.name
+        try:
+            link.symlink_to(executable)
+        except OSError:
+            pytest.skip("executable symlinks are unavailable")
+        marker = tmp_path / "validation-ran"
+        command = [str(link), "-c", f"from pathlib import Path; Path({str(marker)!r}).touch()"]
+        validator = build_loopx_turn_command_validator(
+            command, project=tmp_path, timeout_seconds=10.0, role_workspace=role_workspace,
+        )
+        assert validator({}, {})["status"] == "passed" and marker.exists()
+        marker.unlink()
+        link.unlink()
+        link.symlink_to(role_workspace / executable.name)
+        assert validator({}, {})["status"] == "inconclusive"
+        assert not marker.exists()
+
     def test_pass_validator(self):
         v = build_loopx_turn_command_validator(
             [sys.executable, "-c", "import sys; sys.exit(0)"],

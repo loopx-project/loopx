@@ -623,8 +623,8 @@ export async function inspectGoalAcceptance(
       : {todo_id: key, state: "unbound", criterion_ids: [], applicable: false}),
   }));
   const contract = projectGoalAcceptance(head.head, goalId, registeredAgents);
-  const context = !includeWorkDetails && contextAgentId !== undefined && todoId !== undefined
-    ? outcomeContextNavigation(head.head, goalId, contextAgentId, todoId, contract) : null;
+  const context = !includeWorkDetails && contextAgentId !== undefined
+    ? outcomeContextNavigation(head.head, goalId, contextAgentId, todoId ?? null, contract) : null;
   if (context && (!Array.isArray(registeredAgents) || !registeredAgents.includes(contextAgentId))) {
     context.coverage_complete = false;
     context.limitations = [...context.limitations as string[], "context_agent_unavailable"];

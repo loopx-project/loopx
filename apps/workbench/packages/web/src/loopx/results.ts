@@ -3,6 +3,7 @@
  * An inventory row is a pointer, not proof; opening one re-verifies it against the same row.
  */
 import { ActionError } from './actions';
+import { loopxApiPath } from './host-url';
 
 export interface ResultRow {
   todoId: string;
@@ -19,7 +20,7 @@ export interface ResultRead { row: ResultRow; text: string }
 const record = (v: unknown): Record<string, unknown> => (typeof v === 'object' && v !== null && !Array.isArray(v) ? v as Record<string, unknown> : {});
 
 async function call(token: string | undefined, path: string, signal?: AbortSignal): Promise<Record<string, unknown>> {
-  const res = await fetch(path, { signal, headers: { Authorization: `Bearer ${token ?? ''}` } });
+  const res = await fetch(loopxApiPath(path), { signal, headers: { Authorization: `Bearer ${token ?? ''}` } });
   const json = record(await res.json().catch(() => ({})));
   if (!res.ok) throw new ActionError(res.status, typeof json.error_code === 'string' ? json.error_code : `http_${res.status}`, typeof json.error === 'string' ? json.error : `HTTP ${res.status}`);
   return json;

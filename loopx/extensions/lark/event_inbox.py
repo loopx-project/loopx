@@ -6,7 +6,7 @@ import json
 import os
 import re
 import stat
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Collection, Iterator, Mapping, Sequence
 from contextlib import nullcontext
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
@@ -31,6 +31,22 @@ from .goal_channel_transport import (
     APP_ID_PATTERN,
     OPEN_ID_PATTERN,
     lark_provider_mention_identities,
+)
+from .group_history_cursor import (  # noqa: F401
+    _CREATE_TIME_TZ_PATTERN,
+    _compact_reconcile_view,
+    _create_time_evidence_rank,
+    _equivalent_create_time,
+    _is_only_unverified_legacy_timestamp,
+    _parse_create_time,
+    _parse_create_time_instants,
+    _qualified_verified_create_time,
+    _reconcile_disk_view_with_prior,
+    _reconcile_same_batch_event,
+    _recover_history_parent,
+    equivalent_create_time,
+    is_unverified_legacy_create_time,
+    local_capture_create_time_tz,
 )
 from .identity_shapes import (  # noqa: F401
     LARK_CHAT_ID_PATTERN as CHAT_ID_PATTERN,
@@ -304,6 +320,11 @@ def _event_from_payload(
         "content": content,
         "attachment_count": raw_attachment_count,
     }
+    raw_create_time_tz = payload.get("create_time_tz")
+    if isinstance(raw_create_time_tz, str) and _CREATE_TIME_TZ_PATTERN.fullmatch(
+        raw_create_time_tz.strip()
+    ):
+        event["create_time_tz"] = raw_create_time_tz.strip()
     sender_type = str(payload.get("sender_type") or "").strip().lower()
     if sender_type:
         if not SENDER_TYPE_PATTERN.fullmatch(sender_type):
@@ -363,9 +384,13 @@ def _event_from_payload(
             }
     reply_context_verified = payload.get("reply_context_verified") is True
     event["reply_context_verified"] = reply_context_verified
+    has_reply_target = bool(
+        "parent_id" in event
+        or ("root_id" in event and event["root_id"] != message_id)
+    )
     event["reply_to_bot"] = bool(
         reply_context_verified
-        and "parent_id" in event
+        and has_reply_target
         and payload.get("reply_to_bot") is True
     )
     # Transport only bounded provider text and its source identifiers. The TS
@@ -508,7 +533,10 @@ def _event_from_file(path: Path) -> dict[str, Any] | None:
         payload = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return None
-    return _event_from_payload(payload)
+    event = _event_from_payload(payload)
+    if event and type(stamp := payload.get("live_mention_received_at_ms")) is int and stamp > 0:
+        event["live_mention_received_at_ms"] = stamp
+    return event
 
 
 def _pending_events(config: Mapping[str, Any]) -> tuple[list[dict[str, Any]], int, int]:
@@ -791,7 +819,12 @@ def ingest_lark_event_inbox(
     project: str | Path,
     config_path: str | Path,
     events: Sequence[object],
+    live_received_at_ms: int | None = None,
     execute: bool = False,
+    recover_history_parent: bool = False,
+    verified_create_times: Mapping[str, str] | None = None,
+    verified_identities: Mapping[str, Mapping[str, str]] | None = None,
+    provider_mutable_content_ids: Collection[str] | None = None,
 ) -> dict[str, Any]:
     """Persist canonical compact events supplied by a host collector or backfill."""
 
@@ -799,55 +832,314 @@ def ingest_lark_event_inbox(
     if not config["enabled"]:
         raise ValueError("lark event inbox is not enabled")
     inbox = config["inbox_path"]
-    # Perform full-directory duplicate pre-scan and payload normalization outside
-    # the settlement lock so historical backfill never stalls live intake; inside
-    # the lock we only do an O(1) per-message existence recheck before writing.
-    existing_message_ids = {
-        event["message_id"]
-        for path in sorted(inbox.glob("*.json"))
-        if inbox.is_dir()
-        if path.name != "processed.json"
-        if (event := _event_from_file(path)) is not None
-    }
-    candidates: dict[str, dict[str, Any]] = {}
-    invalid_count = 0
-    duplicate_count = 0
-    for payload in events:
-        event = _event_from_payload(
-            payload,
-            bot_display_name=str(config["reply"].get("bot_display_name") or ""),
-            bot_app_id=str(config["reply"].get("bot_app_id") or ""),
-            bot_open_id=str(config["reply"].get("bot_open_id") or ""),
-            allow_text_addressing=config["capture_scope"] == "addressed_only",
-        )
-        if event is None:
-            invalid_count += 1
-            continue
-        message_id = event["message_id"]
-        if message_id in existing_message_ids or message_id in candidates:
-            duplicate_count += 1
-            continue
-        candidates[message_id] = event
+    bot_display_name = str(config["reply"].get("bot_display_name") or "")
+    bot_app_id = str(config["reply"].get("bot_app_id") or "")
+    bot_open_id = str(config["reply"].get("bot_open_id") or "")
+    allow_text_addressing = config["capture_scope"] == "addressed_only"
 
     accepted: dict[str, dict[str, Any]] = {}
-    if execute and candidates:
-        inbox.mkdir(parents=True, exist_ok=True)
-        os.chmod(inbox, 0o700)
-        for message_id, event in candidates.items():
-            path = inbox / f"{message_id}.json"
-            with exclusive_file_lock(
-                inbox / ".state" / "settlement",
-                operation="ingest_lark_event_inbox",
+    parent_candidates: dict[str, dict[str, Any]] = {}
+    invalid_count = 0
+    duplicate_count = 0
+    verified_times_out: dict[str, str] = {}
+    verified_identities_out: dict[str, dict[str, str]] = {}
+    raw_disk_events: dict[str, dict[str, Any]] = {}
+    conflicting_message_ids: set[str] = set()
+    unverified_timestamp_refs: list[str] = []
+    seen_in_batch: dict[str, dict[str, Any]] = {}
+    prior_verified = verified_create_times or {}
+    prior_identities = verified_identities or {}
+    mutable_content_ids = frozenset(provider_mutable_content_ids or ())
+    batch_observations: dict[str, dict[str, Any]] = {}
+
+    if not recover_history_parent:
+        # Ordinary ingest only needs existing message IDs in memory so large
+        # inboxes never retain historical bodies across thousands of files.
+        existing_message_ids = {
+            event["message_id"]
+            for path in sorted(inbox.glob("*.json"))
+            if inbox.is_dir()
+            if path.name != "processed.json"
+            if (event := _event_from_file(path)) is not None
+        }
+        for payload in events:
+            event = _event_from_payload(
+                payload,
+                bot_display_name=bot_display_name,
+                bot_app_id=bot_app_id,
+                bot_open_id=bot_open_id,
+                allow_text_addressing=allow_text_addressing,
+            )
+            if event is None:
+                invalid_count += 1
+                continue
+            # Only the live receiver stamps an exact provider Bot mention or
+            # verified reply-to-bot. Public ingest and history import cannot
+            # supply freshness through event JSON.
+            live_bot_mention = (
+                event.get("target_mention_count") == 1
+                and isinstance(payload, Mapping)
+                and isinstance(payload.get("mentions"), list)
+                and (bot_app_id or bot_open_id)
+            )
+            live_verified_reply = (
+                event.get("reply_context_verified") is True
+                and event.get("reply_to_bot") is True
+            )
+            if (
+                type(live_received_at_ms) is int
+                and live_received_at_ms > 0
+                and not event.get("historical_context_only")
+                and event.get("sender_type") == "user"
+                and (live_bot_mention or live_verified_reply)
             ):
-                if _event_from_file(path) is not None:
-                    duplicate_count += 1
-                    continue
-                write_private_json_atomic(
-                    path, {"schema_version": EVENT_SCHEMA_VERSION, **event},
-                )
+                event["live_mention_received_at_ms"] = live_received_at_ms
+            message_id = event["message_id"]
+            if message_id in existing_message_ids or message_id in accepted:
+                duplicate_count += 1
+                continue
             accepted[message_id] = event
     else:
-        accepted = candidates
+        parsed_events = [
+            _event_from_payload(
+                payload,
+                bot_display_name=bot_display_name,
+                bot_app_id=bot_app_id,
+                bot_open_id=bot_open_id,
+                allow_text_addressing=allow_text_addressing,
+            )
+            for payload in events
+        ]
+        incoming_ids = {
+            event["message_id"] for event in parsed_events if event is not None
+        }
+        existing_events: dict[str, dict[str, Any]] = {}
+        if inbox.is_dir() and incoming_ids:
+            for path in inbox.glob("*.json"):
+                if path.name == "processed.json":
+                    continue
+                existing = _event_from_file(path)
+                if existing is not None and existing["message_id"] in incoming_ids:
+                    existing_events.setdefault(
+                        existing["message_id"], _compact_reconcile_view(existing)
+                    )
+        raw_disk_events = dict(existing_events)
+        for mid, existing in list(existing_events.items()):
+            seeded = _reconcile_disk_view_with_prior(
+                existing, prior_verified, prior_identities
+            )
+            if seeded is None:
+                conflicting_message_ids.add(mid)
+            else:
+                existing_events[mid] = seeded
+
+        for raw_payload, event in zip(events, parsed_events):
+            if event is None:
+                invalid_count += 1
+                continue
+            # Only the live receiver stamps an exact provider Bot mention or
+            # verified reply-to-bot. Public ingest and history import cannot
+            # supply freshness through event JSON.
+            live_bot_mention = (
+                event.get("target_mention_count") == 1
+                and isinstance(raw_payload, Mapping)
+                and isinstance(raw_payload.get("mentions"), list)
+                and (bot_app_id or bot_open_id)
+            )
+            live_verified_reply = (
+                event.get("reply_context_verified") is True
+                and event.get("reply_to_bot") is True
+            )
+            if (
+                type(live_received_at_ms) is int
+                and live_received_at_ms > 0
+                and not event.get("historical_context_only")
+                and event.get("sender_type") == "user"
+                and (live_bot_mention or live_verified_reply)
+            ):
+                event["live_mention_received_at_ms"] = live_received_at_ms
+            message_id = event["message_id"]
+            if message_id in conflicting_message_ids:
+                invalid_count += 1
+                continue
+            existing_on_disk = existing_events.get(message_id)
+            prev_in_batch = batch_observations.get(message_id)
+            if prev_in_batch is not None:
+                # Observations within the same provider page must agree strictly.
+                batch_merged = _reconcile_same_batch_event(prev_in_batch, event)
+                if batch_merged is None:
+                    conflicting_message_ids.add(message_id)
+                    accepted.pop(message_id, None)
+                    parent_candidates.pop(message_id, None)
+                    invalid_count += 1
+                    continue
+                batch_observations[message_id] = batch_merged
+                if existing_on_disk is not None:
+                    allow_drift = message_id in mutable_content_ids
+                    merged = _reconcile_same_batch_event(
+                        existing_on_disk,
+                        batch_merged,
+                        allow_content_drift=allow_drift,
+                        allow_local_clock_fallback=False,
+                    )
+                    if merged is None:
+                        if _is_only_unverified_legacy_timestamp(
+                            existing_on_disk,
+                            batch_merged,
+                            allow_content_drift=allow_drift,
+                        ):
+                            ref = external_event_ref(message_id)
+                            if ref not in unverified_timestamp_refs:
+                                unverified_timestamp_refs.append(ref)
+                        conflicting_message_ids.add(message_id)
+                        accepted.pop(message_id, None)
+                        parent_candidates.pop(message_id, None)
+                        invalid_count += 1
+                        continue
+                else:
+                    merged = batch_merged
+                seen_in_batch[message_id] = merged
+                if message_id in accepted:
+                    accepted[message_id] = merged
+                if merged.get("parent_id") and (
+                    existing_on_disk is None or "parent_id" not in existing_on_disk
+                ):
+                    parent_candidates[message_id] = merged
+                duplicate_count += 1
+                continue
+            batch_observations[message_id] = event
+            if existing_on_disk is not None:
+                allow_drift = message_id in mutable_content_ids
+                merged = _reconcile_same_batch_event(
+                    existing_on_disk,
+                    event,
+                    allow_content_drift=allow_drift,
+                    allow_local_clock_fallback=False,
+                )
+                if merged is None:
+                    if _is_only_unverified_legacy_timestamp(
+                        existing_on_disk,
+                        event,
+                        allow_content_drift=allow_drift,
+                    ):
+                        ref = external_event_ref(message_id)
+                        if ref not in unverified_timestamp_refs:
+                            unverified_timestamp_refs.append(ref)
+                    conflicting_message_ids.add(message_id)
+                    accepted.pop(message_id, None)
+                    parent_candidates.pop(message_id, None)
+                    invalid_count += 1
+                    continue
+                seen_in_batch[message_id] = merged
+                if merged.get("parent_id") and "parent_id" not in existing_on_disk:
+                    parent_candidates[message_id] = merged
+                duplicate_count += 1
+                continue
+            seen_in_batch[message_id] = event
+            if event.get("parent_id"):
+                parent_candidates[message_id] = event
+            accepted[message_id] = event
+
+    recovered = False
+    if execute and (accepted or parent_candidates):
+        inbox.mkdir(parents=True, exist_ok=True)
+        os.chmod(inbox, 0o700)
+        settlement_lock = inbox / ".state" / "settlement"
+        if not recover_history_parent:
+            for message_id, event in list(accepted.items()):
+                path = inbox / f"{message_id}.json"
+                with exclusive_file_lock(settlement_lock, operation="ingest_lark_event_inbox"):
+                    if _event_from_file(path) is not None:
+                        del accepted[message_id]
+                        duplicate_count += 1
+                        continue
+                    write_private_json_atomic(path, {"schema_version": EVENT_SCHEMA_VERSION, **event})
+        else:
+            # Reconcile with the actual capture under the same lock used by
+            # realtime delivery and settlement. Release it between messages.
+            for message_id in dict.fromkeys([*accepted, *parent_candidates]):
+                path = inbox / f"{message_id}.json"
+                with exclusive_file_lock(settlement_lock, operation="capture_lark_event_inbox"):
+                    event = accepted.get(message_id)
+                    on_disk = _event_from_file(path)
+                    if event is not None and on_disk is None:
+                        write_private_json_atomic(path, {"schema_version": EVENT_SCHEMA_VERSION, **event})
+                        continue
+                    if event is not None:
+                        del accepted[message_id]
+                        duplicate_count += 1
+                    if on_disk is None:
+                        invalid_count += 1
+                        continue
+                    disk_view = _compact_reconcile_view(on_disk)
+                    raw_disk_events[message_id] = disk_view
+                    seeded = _reconcile_disk_view_with_prior(disk_view, prior_verified, prior_identities)
+                    allow_drift = message_id in mutable_content_ids
+                    merged = None if seeded is None else _reconcile_same_batch_event(
+                        seeded,
+                        batch_observations[message_id],
+                        allow_content_drift=allow_drift,
+                        allow_local_clock_fallback=False,
+                    )
+                    if merged is None:
+                        if seeded is not None and _is_only_unverified_legacy_timestamp(
+                            seeded,
+                            batch_observations[message_id],
+                            allow_content_drift=allow_drift,
+                        ):
+                            ref = external_event_ref(message_id)
+                            if ref not in unverified_timestamp_refs:
+                                unverified_timestamp_refs.append(ref)
+                        conflicting_message_ids.add(message_id)
+                        invalid_count += 1
+                        continue
+                    seen_in_batch[message_id] = merged
+                    if merged.get("parent_id") and "parent_id" not in disk_view:
+                        recovered |= _recover_history_parent(
+                            path,
+                            merged,
+                            allow_content_drift=allow_drift,
+                            prior_verified_time=prior_verified.get(message_id),
+                        )
+
+    if recover_history_parent:
+        for mid, item in seen_in_batch.items():
+            if mid in conflicting_message_ids or mid in accepted:
+                continue
+            disk_item = raw_disk_events.get(mid)
+            if disk_item is None:
+                continue
+            item_time = item.get("create_time")
+            if item_time:
+                disk_time = disk_item.get("create_time")
+                qualified_item_time = _qualified_verified_create_time(
+                    item_time, item.get("create_time_tz")
+                )
+                if not disk_time:
+                    verified_times_out[mid] = qualified_item_time
+                else:
+                    parsed_item = _parse_create_time(item_time)
+                    parsed_disk = _parse_create_time(disk_time)
+                    if (
+                        parsed_item is not None
+                        and parsed_disk is not None
+                        and _create_time_evidence_rank(
+                            parsed_item, item.get("create_time_tz")
+                        )
+                        > _create_time_evidence_rank(
+                            parsed_disk, disk_item.get("create_time_tz")
+                        )
+                    ):
+                        verified_times_out[mid] = qualified_item_time
+            id_fields = {
+                key: str(item[key])
+                for key in ("root_id", "thread_id")
+                if isinstance(item.get(key), str)
+                and item[key]
+                and not disk_item.get(key)
+            }
+            if id_fields:
+                verified_identities_out[mid] = id_fields
     return {
         "ok": True,
         "schema_version": "lark_event_inbox_ingest_v0",
@@ -856,7 +1148,20 @@ def ingest_lark_event_inbox(
         "accepted_count": len(accepted),
         "invalid_count": invalid_count,
         "duplicate_count": duplicate_count,
-        "write_performed": bool(execute and accepted),
+        "write_performed": bool(execute and (accepted or recovered)),
+        **(
+            {
+                "verified_create_times": verified_times_out,
+                "verified_identities": verified_identities_out,
+                **(
+                    {"unverified_timestamp_refs": unverified_timestamp_refs}
+                    if unverified_timestamp_refs
+                    else {}
+                ),
+            }
+            if recover_history_parent
+            else {}
+        ),
         "local_private_content_returned": False,
         "external_reads_performed": False,
         "external_writes_performed": False,
@@ -864,7 +1169,8 @@ def ingest_lark_event_inbox(
 
 
 def promote_lark_event_inbox_co_addressed_item(
-    *, project: str | Path, config_path: str | Path, message_id: str
+    *, project: str | Path, config_path: str | Path, message_id: str,
+    observed_event: Mapping[str, object] | None = None,
 ) -> bool:
     """Restore direct manager addressing when a deferred item recovers uncompleted."""
 
@@ -874,28 +1180,37 @@ def promote_lark_event_inbox_co_addressed_item(
     if not config["enabled"]:
         return False
     path = Path(config["inbox_path"]) / f"{message_id}.json"
-    try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    if not path.is_file() or (observed_event is not None and observed_event.get("message_id") != message_id):
         return False
-    if not isinstance(payload, dict) or payload.get("worker_co_addressed") is not True:
-        return False
-    updated = dict(payload)
-    updated.pop("worker_co_addressed", None)
-    updated.pop("addressed_to_bot", None)
-    normalized = _event_from_payload(
-        updated,
-        bot_display_name=str(config["reply"].get("bot_display_name") or ""),
-        bot_app_id=str(config["reply"].get("bot_app_id") or ""),
-        bot_open_id=str(config["reply"].get("bot_open_id") or ""),
-        allow_text_addressing=config["capture_scope"] == "addressed_only",
-    )
-    if normalized is None:
-        return False
-    write_private_json_atomic(
-        path, {"schema_version": EVENT_SCHEMA_VERSION, **normalized}
-    )
-    return True
+    with exclusive_file_lock(
+        path.parent / ".state" / "settlement", operation="promote_lark_event_inbox_co_addressed_item",
+    ):
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return False
+        if not isinstance(payload, dict) or payload.get("worker_co_addressed") is not True:
+            return False
+        updated = dict(payload)
+        # Stored events keep mention counts only. Re-evaluate the provider's
+        # audience evidence from this delivery against the current bot.
+        if observed_event is not None and isinstance(observed_event.get("mentions"), list):
+            updated["mentions"] = observed_event["mentions"]
+        updated.pop("worker_co_addressed", None)
+        updated.pop("addressed_to_bot", None)
+        normalized = _event_from_payload(
+            updated,
+            bot_display_name=str(config["reply"].get("bot_display_name") or ""),
+            bot_app_id=str(config["reply"].get("bot_app_id") or ""),
+            bot_open_id=str(config["reply"].get("bot_open_id") or ""),
+            allow_text_addressing=config["capture_scope"] == "addressed_only",
+        )
+        if normalized is None:
+            return False
+        write_private_json_atomic(
+            path, {"schema_version": EVENT_SCHEMA_VERSION, **normalized}
+        )
+        return True
 
 
 def mark_lark_event_inbox_bot_loop_guarded(
@@ -1024,7 +1339,7 @@ def mark_lark_event_inbox_bot_loop_admitted(
 
 
 def inspect_lark_event_inbox(
-    *, project: str | Path, config_path: str | Path, limit: int = 20
+    *, project: str | Path, config_path: str | Path, limit: int = 20, material_only: bool = False
 ) -> dict[str, Any]:
     config = load_lark_event_inbox_config(project=project, config_path=config_path)
     if not config["enabled"]:
@@ -1043,6 +1358,16 @@ def inspect_lark_event_inbox(
     inbox = config["inbox_path"]
     processed = _load_processed(inbox / "processed.json")
     pending, captured_count, invalid_count = _pending_events(config)
+    pending_count = len(pending)
+    if material_only:
+        pending = [
+            event for event in pending
+            if config["material_review"]["enabled"] and _event_attention_kind(
+                event,
+                bot_display_name=str(config["reply"].get("bot_display_name") or ""),
+                capture_scope=config["capture_scope"],
+            ) is None
+        ]
     requested_limit = int(limit)
     # Internal retention/retry callers use zero to read the complete pending
     # projection. Public callers retain the historical 1..100 bound.
@@ -1067,7 +1392,7 @@ def inspect_lark_event_inbox(
             if config["thread_complete"]
             else "addressed_only capture does not include unaddressed thread replies"
         ),
-        "pending_count": len(pending),
+        "pending_count": pending_count,
         "captured_count": captured_count,
         "returned_count": len(bounded),
         "processed_count": len(processed),
@@ -1154,7 +1479,9 @@ def read_captured_material_review_event(
         return "unavailable", None
 
 
-def read_material_review(config: Mapping[str, Any], message: str) -> dict[str, Any]:
+def read_material_review(
+    config: Mapping[str, Any], message: str, *, reviewed_event: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
     """Observe the event-bound decision; ledger commit and inbox ACK are separate facts."""
     if not MESSAGE_ID_PATTERN.fullmatch(message):
         raise ValueError("material review requires a valid Lark message id")
@@ -1172,6 +1499,8 @@ def read_material_review(config: Mapping[str, Any], message: str) -> dict[str, A
         return {**result, "status": "not_captured"}
     if capture_state == "unavailable" or event is None:
         return {**result, "ok": False, "status": "readback_unavailable"}
+    if reviewed_event is not None and event != reviewed_event:
+        return {**result, "ok": False, "status": "source_changed"}
     try:
         # The writer saves the decision before the ACK. Read the ACK first to avoid
         # treating a concurrent successful settlement as an ACK without a receipt.
@@ -1210,7 +1539,7 @@ def read_material_review(config: Mapping[str, Any], message: str) -> dict[str, A
                     or not isinstance(effect_ref, str) or not re.fullmatch(r"sha256:[0-9a-f]{24}", effect_ref)):
                 raise ValueError("invalid disposition reference")
             effect = ExternalEffectKind(receipt.get("effect_kind"))
-            return {**result, "status": "committed", "receipt": {
+            return {**result, "status": "committed", "acknowledged": processed, "receipt": {
                 "event_ref": event_ref, "effect_ref": effect_ref, "effect_kind": effect.value,
             }}
         addressed = _event_attention_kind(
@@ -1353,6 +1682,10 @@ def settle_lark_event_inbox_material_review(
         else nullcontext()
     )
     with lock:
+        # A concurrent delivery can promote material to reply_due while the
+        # effect is being checked. Commit only against the event we reviewed.
+        if execute and _event_from_file(inbox / f"{message}.json") != event:
+            raise ValueError("material review source changed; read a fresh quota decision")
         ledger_path, ledger = _material_review_ledger(inbox)
         receipts = dict(ledger["receipts"])
         existing_receipt = receipts.get(message)

@@ -1262,9 +1262,17 @@ def test_connect_batch_preview_and_full_failure_do_not_refresh_runtime(
     assert [response["http_status"] for response in responses] == [200, 400]
 
 
+@pytest.mark.parametrize(("mode", "advertised", "execute", "allowed"), [
+    ("session_queue", False, True, True),
+    ("live_steering", True, True, True),
+    ("live_steering", False, False, False),
+    ("live_steering", False, True, False),
+    ("live_steering", None, True, False),
+])
 def test_session_ingress_resolves_the_exact_goal_agent_session(
     monkeypatch: Any,
     tmp_path: Path,
+    mode: str, advertised: bool | None, execute: bool, allowed: bool,
 ) -> None:
     import loopx.chat.lark_api as api
 
@@ -1278,11 +1286,18 @@ def test_session_ingress_resolves_the_exact_goal_agent_session(
     )
     latest_calls: list[dict[str, Any]] = []
 
+    session = {
+        "session_id": "session-alpha", "session_mode": "attached_host", "goal_id": "goal-alpha",
+        "agent_id": "agent-alpha", "channel_id": "goal.goal-alpha", "status": "ready",
+        "attached_capabilities": {"session_queue": True, "live_steering": advertised},
+    }
+    errors = []
+
     class Handler(LarkChatRequestMixin):
         server = SimpleNamespace(
             chat_store=SimpleNamespace(
                 latest_session=lambda **kwargs: (
-                    latest_calls.append(kwargs) or {"session_id": "session-alpha"}
+                    latest_calls.append(kwargs) or session
                 )
             ),
             lark_goal_topic_runtime=SimpleNamespace(refresh=lambda: None),
@@ -1295,8 +1310,8 @@ def test_session_ingress_resolves_the_exact_goal_agent_session(
                 "chat_id": "oc_public_fixture",
                 "chat_name": "Product",
                 "agent_id": "agent-alpha",
-                "ingress_mode": "session_queue",
-                "execute": True,
+                "ingress_mode": mode,
+                "execute": execute,
             }
 
         def _goal_channel_context(self, _goal_id: str):
@@ -1312,7 +1327,7 @@ def test_session_ingress_resolves_the_exact_goal_agent_session(
             assert status == 200
 
         def _send_error(self, message: str, **_kwargs: Any) -> None:
-            raise AssertionError(message)
+            errors.append(message)
 
     Handler()._lark_connect()
 
@@ -1323,8 +1338,18 @@ def test_session_ingress_resolves_the_exact_goal_agent_session(
             "channel_id": "goal.goal-alpha",
         }
     ]
+    from loopx.extensions.lark.goal_topic_runtime import capture_topic_mention
+
+    route = {"session_id": "session-alpha", "goal_id": "goal-alpha", "agent_id": "agent-alpha", "ingress_mode": mode}
+    controller = SimpleNamespace(store=SimpleNamespace(load_session=lambda sid: session))
+    assert capture_topic_mention(route, controller)["binding_matches"] is allowed
+    if not allowed:
+        assert errors == ["The selected attached session does not support live steering."]
+        assert not connect_calls
+        return
+    assert not errors
     assert connect_calls[0]["session_id"] == "session-alpha"
-    assert connect_calls[0]["ingress_mode"] == "session_queue"
+    assert connect_calls[0]["ingress_mode"] == mode
 
 
 def test_manager_route_reconciliation_opens_before_atomic_binding_swap(

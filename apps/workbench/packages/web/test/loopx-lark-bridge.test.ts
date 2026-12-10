@@ -3,14 +3,28 @@ import { test } from 'node:test';
 import * as React from 'react';
 import { act, create, type ReactTestInstance, type ReactTestRenderer } from 'react-test-renderer';
 import {
-  LarkBridgeError,
+  applyStewardMonitor,
+  applyStewardReport,
   connectLarkBridge,
   disconnectLarkBridge,
   fetchLarkBridgeSnapshot,
+  formatStewardReportScheduleText,
   isBridgeListenerLive,
+  LarkBridgeError,
+  previewStewardMonitor,
+  previewStewardReport,
+  setStewardOwnerNotifications,
+  configureLarkStewardPresets,
+  isStewardMonitorCadence,
+  parsePrivateConnections,
+  type LarkBridgeSnapshot,
 } from '../src/loopx/lark-bridge';
 import { LoopxLarkBridgeSettings } from '../src/components/LoopxLarkBridgeSettings';
-import { t } from '../src/i18n';
+import { NotificationsSettings } from '../src/components/NotificationsSettings';
+import { StewardOverview } from '../src/components/StewardOverview';
+import { StewardLarkNotifyControls } from '../src/components/StewardLarkNotifyControls';
+import { ApiError, type Api } from '../src/api';
+import { formatDateTime, t } from '../src/i18n';
 
 (globalThis as unknown as { React: typeof React }).React = React;
 const tick = () => new Promise<void>(resolve => setImmediate(resolve));
@@ -19,6 +33,172 @@ function textOf(node: ReactTestInstance | string): string {
   if (typeof node === 'string') return node;
   return node.children.map(textOf).join('');
 }
+
+test('standard Steward monitors keep native settings and distinguish legacy and unavailable state', () => {
+  const connection = (managedSteward: object) => parsePrivateConnections({ revision: 1, connections: [{
+    binding_id: 'steward', app_ref: 'bot', project_ref: 'steward', context_kind: 'steward',
+    managed_steward: managedSteward,
+  }] }).connections[0]!.managedSteward!;
+
+  const monitor = { todo_id: 'legacy', status: 'open', cadence_minutes: 45 };
+  assert.equal(connection({ monitor }).presets, null);
+  assert.equal(connection({ monitor }).monitor?.cadenceMinutes, 45);
+  assert.deepEqual(connection({ monitor, presets: [] }).presets, []);
+
+  const presets = connection({ monitor, presets: [
+    { preset_id: 'steward-portfolio-watch', default_enabled: true, status: 'open', enabled: true,
+      default_cadence_minutes: 300, cadence_minutes: 10080, available: true, todo_id: 'portfolio' },
+    { preset_id: 'steward-delegation-followthrough', status: 'unconfigured', enabled: false },
+    { preset_id: 'steward-stalled-pr-followthrough', available: false,
+      skipped_reason: 'no_authorized_github_repositories' },
+    { preset_id: 'unrecognized-custom-monitor', default_cadence_minutes: 30 },
+  ] }).presets!;
+  assert.deepEqual(presets.map(row => row.defaultCadenceMinutes), [300, 720, 1440]);
+  assert.equal(presets[0]!.cadenceMinutes, 10080);
+  assert.equal(presets[1]!.available, null);
+  assert.equal(presets[2]!.available, false);
+  assert.equal(presets[2]!.skippedReason, 'no_authorized_github_repositories');
+  assert.deepEqual([29, 30, 10080, 10081, 30.5, '60'].map(isStewardMonitorCadence), [false, true, true, false, false, false]);
+});
+
+test('saving Steward presets applies only the previewed settings and verifies the original binding', async () => {
+  const saved = globalThis.fetch;
+  const posts: unknown[] = [];
+  let scenario: 'normal' | 'skip' | 'wrong-readback' | 'unexpected-mutation' = 'normal';
+  const delegation = 'steward-delegation-followthrough';
+  const portfolio = 'steward-portfolio-watch';
+  const settings = [
+    { id: delegation, enabled: true, cadenceMinutes: 720 },
+    { id: portfolio, enabled: false },
+  ] as const;
+  const input = { bindingId: 'binding', goalId: 'goal', settings: [...settings] };
+  const expectedBody = {
+    binding_id: 'binding', operation: 'enable', presets: [
+      { preset_id: delegation, enabled: true, cadence_minutes: 720 },
+      { preset_id: portfolio, enabled: false },
+    ],
+  };
+
+  try {
+    globalThis.fetch = async (request, init) => {
+      const url = String(request);
+      if (url.endsWith('/managed-steward/monitor') && init?.method === 'POST') {
+        const body = JSON.parse(String(init.body));
+        posts.push(body);
+        if (body.execute === true) return Response.json({ ok: true, applied: true });
+        return Response.json({ ok: true, applied: false, plan: {
+          plan_id: 'original-preview', actor: { goal_id: 'goal' }, presets: [
+            { preset_id: delegation, planned_action: scenario === 'skip' ? 'skip' : 'enable', cadence_minutes: 720 },
+            { preset_id: portfolio, planned_action: 'pause' },
+            { preset_id: 'steward-stalled-pr-followthrough',
+              planned_action: scenario === 'unexpected-mutation' ? 'pause' : 'keep' },
+          ],
+        } });
+      }
+      if (url.endsWith('/api/chat/lark/private-conversations')) return Response.json({ revision: 2, connections: [{
+        binding_id: scenario === 'wrong-readback' ? 'different-binding' : 'binding',
+        app_ref: 'bot', project_ref: 'steward', managed_steward: { goal_id: 'goal', presets: [
+          { preset_id: delegation, enabled: true, cadence_minutes: 720 },
+          { preset_id: portfolio, enabled: false },
+          { preset_id: 'steward-stalled-pr-followthrough', enabled: true, cadence_minutes: 1440 },
+        ] },
+      }] });
+      if (url.endsWith('/api/chat/lark/connections')) return Response.json({ connections: [] });
+      throw new Error(`unexpected ${url}`);
+    };
+
+    const snapshot = await configureLarkStewardPresets('tok', input);
+    assert.deepEqual(posts, [expectedBody, { ...expectedBody, plan_id: 'original-preview', execute: true }]);
+    assert.equal(snapshot.connections[0]!.managedSteward?.presets?.[2]?.cadenceMinutes, 1440);
+
+    posts.length = 0;
+    scenario = 'skip';
+    await assert.rejects(() => configureLarkStewardPresets('tok', input),
+      (error: unknown) => error instanceof LarkBridgeError && !error.maybeApplied);
+    assert.deepEqual(posts, [expectedBody]);
+
+    posts.length = 0;
+    scenario = 'unexpected-mutation';
+    await assert.rejects(() => configureLarkStewardPresets('tok', input),
+      (error: unknown) => error instanceof LarkBridgeError && !error.maybeApplied);
+    assert.deepEqual(posts, [expectedBody]);
+
+    posts.length = 0;
+    scenario = 'wrong-readback';
+    await assert.rejects(() => configureLarkStewardPresets('tok', input),
+      (error: unknown) => error instanceof LarkBridgeError && error.maybeApplied);
+    assert.equal(posts.length, 2);
+  } finally {
+    globalThis.fetch = saved;
+  }
+});
+
+test('the Steward settings dialog suggests defaults only before the first configuration', async () => {
+  const savedFetch = globalThis.fetch;
+  const savedDocument = Object.getOwnPropertyDescriptor(globalThis, 'document');
+  Object.defineProperty(globalThis, 'document', { configurable: true, value: {
+    addEventListener() {}, removeEventListener() {},
+  } });
+  let renderer: ReactTestRenderer | undefined;
+  let configured = false;
+  try {
+    globalThis.fetch = async (request) => {
+      const url = String(request);
+      if (url.endsWith('/api/chat/lark/connections')) return Response.json({ connections: [] });
+      if (url.endsWith('/api/chat/lark/private-conversations')) return Response.json({
+        revision: 1, app_steward_binding_id: 'steward', connections: [{
+          binding_id: 'steward', app_ref: 'bot', project_ref: 'steward',
+          context_kind: 'steward', audience: 'owner', context_available: true, managed_steward: {
+            available: true, prepared: true, goal_active: true, goal_id: 'goal', presets: [
+              'steward-portfolio-watch', 'steward-delegation-followthrough', 'steward-stalled-pr-followthrough',
+            ].map((preset_id, index) => {
+              const saved = configured && index !== 1;
+              return {
+                preset_id, available: true, enabled: saved, default_enabled: true,
+                status: saved ? 'open' : 'unconfigured', todo_id: saved ? `preset-${index}` : null,
+              };
+            }),
+          },
+        }],
+      });
+      throw new Error(`unexpected ${url}`);
+    };
+    const mountControls = async () => {
+      const snapshot = await fetchLarkBridgeSnapshot('tok');
+      await act(async () => {
+        renderer = create(React.createElement(StewardLarkNotifyControls, {
+          conn: snapshot.connections[0]!, revision: snapshot.revision!, token: 'tok', busy: false,
+          onBusy: () => {}, onReload: () => {}, onSnapshot: () => {},
+        }));
+      });
+    };
+    await mountControls();
+    const button = (label: string) => renderer!.root.findAllByType('button').find(row => textOf(row) === label)!;
+    await act(async () => button(t('loopx.bridge.configurePresets')).props.onClick());
+    const inputs = (type: string) => renderer!.root.findAllByType('input').filter(el => el.props.type === type);
+    assert.deepEqual(inputs('checkbox').map(el => el.props.checked), [true, true, true]);
+    assert.deepEqual(inputs('number').map(el => el.props.value), ['120', '720', '1440']);
+    await act(async () => inputs('checkbox')[1]!.props.onChange({ target: { checked: false } }));
+    assert.deepEqual(inputs('checkbox').map(el => el.props.checked), [true, false, true]);
+    assert.equal(inputs('number')[1]!.props.disabled, true);
+    await act(async () => inputs('number')[0]!.props.onChange({ target: { value: '10081' } }));
+    assert.equal(button(t('loopx.bridge.savePresets')).props.disabled, true);
+    await act(async () => inputs('number')[0]!.props.onChange({ target: { value: '10080' } }));
+    assert.equal(button(t('loopx.bridge.savePresets')).props.disabled, false);
+
+    await act(async () => renderer!.unmount());
+    configured = true;
+    await mountControls();
+    await act(async () => button(t('loopx.bridge.configurePresets')).props.onClick());
+    assert.deepEqual(inputs('checkbox').map(el => el.props.checked), [true, false, true]);
+    assert.equal(button(t('loopx.bridge.savePresets')).props.disabled, true);
+  } finally {
+    await act(async () => renderer?.unmount());
+    globalThis.fetch = savedFetch;
+    if (savedDocument) Object.defineProperty(globalThis, 'document', savedDocument);
+    else Reflect.deleteProperty(globalThis, 'document');
+  }
+});
 
 test('lark-bridge client reads private + goal connections, handles missing lark-cli, and verifies mutations by readback', async () => {
   const saved = globalThis.fetch;
@@ -216,7 +396,7 @@ test('LoopxLarkBridgeSettings renders steward + goal connections, inline disconn
     };
 
     await act(async () => {
-      renderer = create(React.createElement(LoopxLarkBridgeSettings, { token: 'tok', failed: false }));
+      renderer = create(React.createElement(LoopxLarkBridgeSettings, { token: 'tok', failed: false, onManageNotify: () => {} }));
       await tick();
       await tick();
     });
@@ -244,7 +424,7 @@ test('LoopxLarkBridgeSettings renders steward + goal connections, inline disconn
     renderer!.unmount();
 
     await act(async () => {
-      renderer = create(React.createElement(LoopxLarkBridgeSettings, { token: 'tok', failed: true }));
+      renderer = create(React.createElement(LoopxLarkBridgeSettings, { token: 'tok', failed: true, onManageNotify: () => {} }));
       await tick();
     });
     assert.ok(textOf(renderer!.root).includes(t('loopx.bridge.coreDown')));
@@ -367,7 +547,7 @@ test('disconnectLarkBridge fails closed on missing connections or truncated JSON
     };
 
     await act(async () => {
-      renderer = create(React.createElement(LoopxLarkBridgeSettings, { token: 'tok', failed: false }));
+      renderer = create(React.createElement(LoopxLarkBridgeSettings, { token: 'tok', failed: false, onManageNotify: () => {} }));
       await tick();
       await tick();
     });
@@ -392,6 +572,556 @@ test('disconnectLarkBridge fails closed on missing connections or truncated JSON
     assert.ok(afterText.includes('LoopX Core'), 'last known connection must remain visible on readback failure');
     assert.ok(!afterText.includes(t('loopx.bridge.empty')), 'UI must not fall back to empty state on incomplete readback');
     assert.ok(afterText.includes('incomplete Lark Bridge settings response'), 'UI must surface readback failure error');
+  } finally {
+    renderer?.unmount();
+    globalThis.fetch = saved;
+  }
+});
+
+
+const SAMPLE_PLAN_ID = 'a'.repeat(64);
+const BINDING = 'a1b2c3d4e5f6a1b2c3d4e5f6';
+const DAILY_SCHEDULE = {
+  schema_version: 'periodic_report_schedule_v0',
+  schedule_id: 'steward-report',
+  timezone: 'Asia/Shanghai',
+  rrule: 'FREQ=DAILY;BYHOUR=9;BYMINUTE=0',
+};
+
+function byTestId(node: ReactTestInstance, id: string): ReactTestInstance[] {
+  return node.findAll((n) => n.props['data-testid'] === id);
+}
+
+function findButton(node: ReactTestInstance, label: string): ReactTestInstance {
+  const button = node.findAllByType('button').find((b) => textOf(b) === label);
+  assert.ok(button, `no button "${label}"`);
+  return button;
+}
+
+/**
+ * Core's steward endpoints as Core answers them: a bare 400 for every refused notification change,
+ * no route readiness anywhere, and a monitor that keeps its due time after it is paused.
+ */
+function stewardCore() {
+  const state = {
+    ownerEnabled: false,
+    ownerRevision: 2,
+    ownerRefuse400: false,
+    ownerPosts: 0,
+    prepared: true,
+    monitorEnabled: false,
+    monitorCadence: 60,
+    monitorBodies: [] as Array<Record<string, unknown>>,
+    reportEnabled: false,
+    reportConfigured: true,
+    reportSchedule: DAILY_SCHEDULE as Record<string, unknown>,
+    reportPending409: false,
+    reportStopUnconfirmed: false,
+    reportRefusesCancel: false,
+    reportBodies: [] as Array<Record<string, unknown>>,
+  };
+  const payload = () => ({
+    ok: true,
+    revision: 9,
+    app_steward_binding_id: BINDING,
+    connections: [{
+      binding_id: BINDING,
+      app_ref: 'demo-steward-bot',
+      context_kind: 'steward',
+      project_ref: 'proj-demo',
+      project_title: 'Demo Workspace',
+      context_available: true,
+      executor_endpoint_id: 'codex',
+      grant: 'portfolio_read',
+      audience: 'owner',
+      group_count: 0,
+      goal_count: 2,
+      goal_scope: 'all_registered',
+      listener_status: 'listening',
+      pending_count: 0,
+      recovery_count: 0,
+      owner_attention: {
+        available: true,
+        enabled: state.ownerEnabled,
+        revision: state.ownerRevision,
+        last_checked_at: 1765180000,
+        error_code: null,
+        pending_count: 1,
+        unconfirmed_count: 0,
+        failed_count: 0,
+        source_coverage: { goal_count: 2, read_goal_count: 2, unavailable_goal_count: 0 },
+        source_failures: [],
+      },
+      managed_steward: {
+        available: true,
+        prepared: state.prepared,
+        scheduling_enabled: state.monitorEnabled,
+        execution_available: true,
+        goal_active: true,
+        goal_id: 'steward-demo',
+        agent_id: 'steward',
+        monitor: {
+          todo_id: 'todo_mon_1',
+          status: state.monitorEnabled ? 'open' : 'paused',
+          cadence_minutes: state.monitorCadence,
+          next_due_at: '2026-12-09T02:00:00Z',
+          last_checked_at: '2026-12-08T08:00:00Z',
+        },
+        report: {
+          available: true,
+          configured: state.reportConfigured,
+          enabled: state.reportEnabled,
+          schedule: state.reportSchedule,
+          next_due_at: '2026-12-09T01:00:00Z',
+          delivery_status: 'delivered',
+        },
+      },
+    }],
+    stop_recoveries: [],
+  });
+  let reads = 0;
+  const fetch = async (input: unknown, init?: RequestInit) => {
+    const url = String(input);
+    const method = init?.method ?? 'GET';
+    const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+    if (url.endsWith('/api/loopx/api/chat/lark/private-conversations') && method === 'GET') {
+      reads++;
+      return Response.json(payload());
+    }
+    if (url.endsWith('/api/loopx/api/chat/lark/connections') && method === 'GET') {
+      return Response.json({ ok: true, connections: [] });
+    }
+    if (url.endsWith('/api/loopx/api/chat/goal-channel/targets')) {
+      return Response.json({ ok: true, targets: [] });
+    }
+    if (url.endsWith('/api/loopx/api/chat/lark/private-conversations/owner-notifications') && method === 'POST') {
+      state.ownerPosts++;
+      if (state.ownerRefuse400) {
+        return Response.json(
+          { ok: false, error: 'Notification settings could not be changed. Refresh the connection and verify the original private Chat.' },
+          { status: 400 },
+        );
+      }
+      state.ownerEnabled = body.enabled === true;
+      state.ownerRevision += 1;
+      return Response.json(payload());
+    }
+    if (url.endsWith('/api/loopx/api/chat/lark/private-conversations/managed-steward/monitor') && method === 'POST') {
+      state.monitorBodies.push(body);
+      if (body.execute === false) {
+        return Response.json({ ok: true, applied: false, plan: { schema_version: 'loopx_steward_monitor_plan_v0', plan_id: SAMPLE_PLAN_ID } });
+      }
+      state.monitorEnabled = body.operation === 'enable';
+      if (typeof body.cadence_minutes === 'number') state.monitorCadence = body.cadence_minutes;
+      return Response.json({ ok: true, applied: true, plan: { schema_version: 'loopx_steward_monitor_plan_v0', plan_id: SAMPLE_PLAN_ID } });
+    }
+    if (url.endsWith('/api/loopx/api/chat/lark/private-conversations/managed-steward/report') && method === 'POST') {
+      state.reportBodies.push(body);
+      if (state.reportPending409) {
+        return Response.json(
+          { ok: false, error_code: 'managed_steward_report_pending', error: 'The frozen report still awaits verified delivery.' },
+          { status: 409 },
+        );
+      }
+      if (body.execute === false) {
+        return Response.json({ ok: true, applied: false, plan: { schema_version: 'loopx_steward_report_plan_v0', plan_id: SAMPLE_PLAN_ID } });
+      }
+      let stopStatus: string | undefined;
+      if (body.operation === 'cancel' && !state.reportRefusesCancel) {
+        state.reportEnabled = false;
+        state.reportConfigured = false;
+      }
+      if (body.operation === 'cancel' && state.reportStopUnconfirmed) stopStatus = 'unconfirmed';
+      if (body.operation === 'enable') {
+        state.reportEnabled = true;
+        state.reportConfigured = true;
+        if (body.schedule) state.reportSchedule = body.schedule as Record<string, unknown>;
+      }
+      return Response.json({
+        ok: true,
+        applied: true,
+        ...(stopStatus ? { stop_status: stopStatus } : {}),
+        plan: { schema_version: 'loopx_steward_report_plan_v0', plan_id: SAMPLE_PLAN_ID },
+      });
+    }
+    throw new Error(`unexpected ${method} ${url}`);
+  };
+  return { state, fetch, reads: () => reads };
+}
+
+test('steward writes go preview then apply with Core readback and are never retried; a cancel with an unconfirmed stop still hands back its snapshot', async () => {
+  const saved = globalThis.fetch;
+  const core = stewardCore();
+  try {
+    globalThis.fetch = core.fetch;
+
+    // 1. owner_attention as Core sends it: no route readiness, so none is invented
+    const snap = await fetchLarkBridgeSnapshot('tok');
+    const attn = snap.connections[0]!.ownerAttention!;
+    assert.equal(attn.available, true);
+    assert.equal(attn.enabled, false);
+    assert.equal(attn.revision, 2);
+    assert.equal(attn.pendingCount, 1);
+    assert.equal(attn.failedCount, 0);
+    assert.equal(attn.sourceCoverage?.goalCount, 2);
+    assert.equal('routeReady' in attn, false);
+
+    // 2. Owner notifications: one POST, confirmed by the revision that comes back
+    const afterOwner = await setStewardOwnerNotifications('tok', { bindingId: BINDING, bindingRevision: 9, revision: 2, enabled: true });
+    assert.equal(core.state.ownerPosts, 1);
+    assert.equal(afterOwner.connections[0]!.ownerAttention?.enabled, true);
+    assert.equal(afterOwner.connections[0]!.ownerAttention?.revision, 3);
+
+    // 3. Monitor: what is not valid never reaches Core; apply carries the plan the preview returned
+    await assert.rejects(
+      () => previewStewardMonitor('tok', { bindingId: BINDING, operation: 'enable', cadenceMinutes: 10 }),
+      (err: unknown) => err instanceof LarkBridgeError && err.code === 'invalid_cadence_minutes',
+    );
+    assert.equal(core.state.monitorBodies.length, 0);
+    const monitorPreview = await previewStewardMonitor('tok', { bindingId: BINDING, operation: 'enable', cadenceMinutes: 120 });
+    await assert.rejects(
+      () => applyStewardMonitor('tok', { bindingId: BINDING, operation: 'enable', cadenceMinutes: 120, planId: 'not-a-plan' }),
+      (err: unknown) => err instanceof LarkBridgeError && err.code === 'invalid_plan_id',
+    );
+    assert.equal(core.state.monitorBodies.length, 1, 'an apply without a verified plan sends nothing');
+    const afterMonitor = await applyStewardMonitor('tok', {
+      bindingId: BINDING,
+      operation: 'enable',
+      cadenceMinutes: 120,
+      planId: monitorPreview.planId,
+    });
+    assert.deepEqual(core.state.monitorBodies.map((body) => body.execute), [false, true]);
+    assert.equal(core.state.monitorBodies[1]!.plan_id, SAMPLE_PLAN_ID);
+    assert.equal(afterMonitor.snapshot.connections[0]!.managedSteward?.monitor?.cadenceMinutes, 120);
+
+    // 4. Report: 409 managed_steward_report_pending is surfaced once, without a retry
+    core.state.reportPending409 = true;
+    await assert.rejects(
+      () => previewStewardReport('tok', { bindingId: BINDING, operation: 'enable', schedule: DAILY_SCHEDULE }),
+      (err: unknown) => err instanceof LarkBridgeError && err.status === 409 && err.code === 'managed_steward_report_pending',
+    );
+    assert.equal(core.state.reportBodies.length, 1);
+    core.state.reportPending409 = false;
+    const reportPreview = await previewStewardReport('tok', { bindingId: BINDING, operation: 'enable', schedule: DAILY_SCHEDULE });
+    const afterReport = await applyStewardReport('tok', {
+      bindingId: BINDING,
+      operation: 'enable',
+      schedule: DAILY_SCHEDULE,
+      planId: reportPreview.planId,
+    });
+    assert.equal(afterReport.stopUnconfirmed, false);
+    assert.equal(afterReport.snapshot.connections[0]!.managedSteward?.report?.enabled, true);
+
+    // 5. A cancel whose run has not confirmed it stopped still cancelled the plan: the snapshot shows that
+    core.state.reportStopUnconfirmed = true;
+    const cancelPreview = await previewStewardReport('tok', { bindingId: BINDING, operation: 'cancel' });
+    const afterCancel = await applyStewardReport('tok', { bindingId: BINDING, operation: 'cancel', planId: cancelPreview.planId });
+    assert.equal(afterCancel.applied, true);
+    assert.equal(afterCancel.stopStatus, 'unconfirmed');
+    assert.equal(afterCancel.stopUnconfirmed, true);
+    assert.equal(afterCancel.snapshot.connections[0]!.managedSteward?.report?.enabled, false);
+
+    // 6. Readback that does not show the change is still refused, open stop or not
+    core.state.reportEnabled = true;
+    core.state.reportConfigured = true;
+    core.state.reportRefusesCancel = true;
+    await assert.rejects(
+      () => applyStewardReport('tok', { bindingId: BINDING, operation: 'cancel', planId: cancelPreview.planId }),
+      (err: unknown) => err instanceof LarkBridgeError && err.code === 'steward_report_readback_unconfirmed',
+    );
+    assert.equal(core.state.reportBodies.filter((body) => body.execute === true).length, 3, 'three applies, one per call');
+
+    // 7. A schedule line names the weekday in the words on screen when the page asks for it
+    const weekly = { ...DAILY_SCHEDULE, rrule: 'FREQ=WEEKLY;BYDAY=MO;BYHOUR=9;BYMINUTE=0' };
+    assert.equal(formatStewardReportScheduleText(weekly), 'MO 09:00 (Asia/Shanghai)');
+    assert.equal(formatStewardReportScheduleText(weekly, (day) => (day === 'MO' ? '周一' : day)), '周一 09:00 (Asia/Shanghai)');
+  } finally {
+    globalThis.fetch = saved;
+  }
+});
+
+test('owner notification recovery, read-only legacy monitors and unconfirmed report stops on Notifications', async () => {
+  const saved = globalThis.fetch;
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  const core = stewardCore();
+  let renderer: ReactTestRenderer | undefined;
+  const navigated: string[] = [];
+
+  // A daemon without quiet hours, so the push group stays out of the way of this test.
+  const fakeApi = {
+    pushSettings: async () => ({ enabled: false, recipient: 'ou_demo', baseUrl: '', waiting: true, failure: true, notice: true, scheduled: false }),
+    savePushSettings: async (next: unknown) => next,
+    pushStatus: async () => ({ cli: true, botReady: true, recipient: 'ou_demo', reason: null, records: [], dropped: 0 }),
+    // No quiet hours on this daemon: its held list is a 404, which the page takes as absent.
+    pushHeld: async () => {
+      throw new ApiError('not found', {}, 404);
+    },
+    feishuSettings: async () => ({ enabled: false, agent: 'pi', cwd: '/demo', owner: 'ou_owner', echoWeb: false }),
+  } as unknown as Api;
+
+  const settle = async () => {
+    await tick();
+    await tick();
+    await tick();
+  };
+
+  try {
+    globalThis.fetch = core.fetch;
+    await act(async () => {
+      renderer = create(
+        React.createElement(NotificationsSettings, {
+          api: fakeApi,
+          token: 'tok',
+          goals: [],
+          notifications: [],
+          failed: false,
+          onChanged: () => {},
+          focusSection: 'steward',
+          onNavigate: (path: string) => navigated.push(path),
+        }),
+      );
+      await settle();
+    });
+    const root = renderer!.root;
+    const ownerSwitch = () =>
+      root.find((n) => n.type === 'button' && n.props.role === 'switch' && n.props['aria-label'] === t('loopx.bridge.ownerNotify.switchAria', 'Demo Workspace'));
+    const health = () => textOf(byTestId(root, `steward-owner-notify-${BINDING}`)[0]!);
+
+    // Core's 400 is the same for a stale revision, a changed binding and a missing private-chat route.
+    // The page does not claim to know which: it says the change was refused and reads the connection again.
+    core.state.ownerRefuse400 = true;
+    const readsBefore = core.reads();
+    assert.equal(ownerSwitch().props['aria-checked'], false);
+    await act(async () => {
+      ownerSwitch().props.onClick();
+      await settle();
+    });
+    assert.equal(core.state.ownerPosts, 1, 'a refused change is not retried');
+    assert.equal(core.reads(), readsBefore + 1, 'the connection is read again after Core refuses');
+    assert.equal(ownerSwitch().props['aria-checked'], false);
+    assert.ok(health().includes(t('loopx.bridge.ownerNotify.enableRefused')), health());
+    assert.ok(textOf(root).includes('Notification settings could not be changed'), "Core's own reason stays on screen");
+
+    // The next attempt lands, and the hint leaves with it
+    core.state.ownerRefuse400 = false;
+    await act(async () => {
+      ownerSwitch().props.onClick();
+      await settle();
+    });
+    assert.equal(core.state.ownerPosts, 2);
+    assert.equal(ownerSwitch().props['aria-checked'], true);
+    assert.equal(health().includes(t('loopx.bridge.ownerNotify.enableRefused')), false, health());
+
+    const monitorPanel = byTestId(root, `steward-monitor-controls-${BINDING}`)[0]!;
+    assert.ok(textOf(monitorPanel).includes(t('loopx.bridge.stewardMonitorPaused')));
+    assert.equal(monitorPanel.findAllByType('input').length, 0);
+    assert.equal(monitorPanel.findAllByType('button').length, 0);
+    assert.equal(core.state.monitorBodies.length, 0);
+
+    // A weekly report is confirmed as a weekday, not as its rule code
+    await act(async () => {
+      findButton(root, t('loopx.bridge.reportControl.configure')).props.onClick();
+      await tick();
+    });
+    await act(async () => {
+      root.find((n) => n.type === 'select' && String(n.props.id ?? '').endsWith('-rep-freq')).props.onChange({ target: { value: 'WEEKLY' } });
+      await tick();
+    });
+    await act(async () => {
+      findButton(root, t('loopx.bridge.reportControl.enable')).props.onClick();
+      await settle();
+    });
+    const reportConfirm = byTestId(root, 'steward-report-confirm')[0]!;
+    const monday = `${t('loopx.bridge.reportControl.day.MO')} 09:00 (Asia/Shanghai)`;
+    assert.ok(textOf(reportConfirm).includes(t('loopx.bridge.reportControl.confirmEnable', monday)), textOf(reportConfirm));
+    assert.equal(textOf(reportConfirm).includes('MO 09:00'), false, textOf(reportConfirm));
+    await act(async () => {
+      findButton(reportConfirm, t('loopx.bridge.previewConfirm')).props.onClick();
+      await settle();
+    });
+    assert.equal(core.state.reportEnabled, true);
+    assert.equal(core.state.reportBodies.at(-1)!.execute, true);
+    assert.equal((core.state.reportBodies.at(-1)!.schedule as { rrule: string }).rrule, 'FREQ=WEEKLY;BYDAY=MO;BYHOUR=9;BYMINUTE=0');
+    const reportHead = () => textOf(byTestId(root, `steward-report-controls-${BINDING}`)[0]!.find((n) => n.props.className === 'steward-control-title-group'));
+    assert.ok(reportHead().includes(monday), reportHead());
+
+    // A cancel whose run has not confirmed it stopped is still a cancelled plan: the page adopts that first, then says what is open
+    core.state.reportStopUnconfirmed = true;
+    await act(async () => {
+      findButton(root, t('loopx.bridge.reportControl.cancel')).props.onClick();
+      await settle();
+    });
+    await act(async () => {
+      findButton(byTestId(root, 'steward-report-confirm')[0]!, t('loopx.bridge.previewConfirm')).props.onClick();
+      await settle();
+    });
+    assert.equal(core.state.reportEnabled, false);
+    assert.equal(byTestId(root, 'steward-report-confirm').length, 0, 'the confirmation closes once the plan is cancelled');
+    assert.ok(reportHead().includes(t('loopx.bridge.reportControl.notEnabled')), reportHead());
+    assert.equal(textOf(byTestId(root, 'steward-report-notice')[0]!), t('loopx.bridge.reportControl.stopUnconfirmed'));
+    assert.equal(root.findAll((n) => n.props.role === 'alert').length, 0, 'an applied cancel is not an error');
+
+    // A binding whose steward identity is not prepared says so instead of hiding its schedule controls
+    core.state.prepared = false;
+    await act(async () => {
+      findButton(root, t('loopx.bridge.refresh')).props.onClick();
+      await settle();
+    });
+    const stateLine = byTestId(root, `steward-schedule-state-${BINDING}`);
+    assert.equal(stateLine.length, 1);
+    assert.equal(textOf(stateLine[0]!), t('loopx.bridge.stewardNotPrepared'));
+    assert.equal(byTestId(root, `steward-monitor-controls-${BINDING}`).length, 0);
+    assert.equal(byTestId(root, `steward-report-controls-${BINDING}`).length, 0);
+    assert.equal(ownerSwitch().props.disabled, false, 'automatic notifications do not wait for the prepared identity');
+
+    // With a steward binding to look at, the bridge page is one step away
+    byTestId(root, 'notifications-manage-bridge')[0]!.props.onClick();
+    assert.deepEqual(navigated, ['feishu-integrations/bridge']);
+  } finally {
+    renderer?.unmount();
+    globalThis.fetch = saved;
+  }
+});
+
+test('the bridge page states how a steward binding stands and points at its notifications; a paused monitor has no next wakeup', async () => {
+  const saved = globalThis.fetch;
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  const core = stewardCore();
+  let renderer: ReactTestRenderer | undefined;
+  const navigated: string[] = [];
+
+  try {
+    globalThis.fetch = async (input, init) => {
+      const url = String(input);
+      if (url.includes('/api/chat/lark/apps')) return Response.json({ ok: true, apps: [] });
+      if (url.endsWith('/api/loopx/api/chat/projects')) return Response.json({ ok: true, projects: [] });
+      if (url.endsWith('/api/loopx/api/chat/capabilities')) return Response.json({ ok: true, adapters: [], lark_cli: { available: true } });
+      return core.fetch(input, init);
+    };
+    const mount = async () => {
+      await act(async () => {
+        renderer = create(
+          React.createElement(LoopxLarkBridgeSettings, { token: 'tok', failed: false, onManageNotify: () => navigated.push('notifications/steward') }),
+        );
+        await tick();
+        await tick();
+      });
+      return renderer!.root;
+    };
+
+    core.state.ownerEnabled = true;
+    core.state.monitorEnabled = true;
+    let root = await mount();
+    const summary = () => textOf(byTestId(root, `steward-notify-summary-${BINDING}`)[0]!);
+    assert.ok(summary().includes(t('loopx.bridge.stripOwnerNotifyOn')), summary());
+    assert.ok(summary().includes(t('loopx.bridge.stewardMonitor', '1h')), summary());
+    assert.ok(summary().includes(t('loopx.bridge.nextWakeup', formatDateTime('2026-12-09T02:00:00Z'))), summary());
+    assert.ok(summary().includes(`${t('loopx.bridge.reportControl.label')} · ${t('loopx.bridge.reportControl.paused')}`), summary());
+    // The writes live on the Notifications page: nothing here can change a notification setting.
+    assert.equal(root.findAll((n) => n.props.role === 'switch').length, 0);
+    assert.equal(root.findAllByType('input').length, 0);
+    assert.equal(root.findAll((n) => String(n.props['data-testid'] ?? '').startsWith('steward-monitor-controls-')).length, 0);
+    assert.equal(root.findAll((n) => String(n.props['data-testid'] ?? '').startsWith('steward-report-controls-')).length, 0);
+    byTestId(root, `steward-manage-notify-${BINDING}`)[0]!.props.onClick();
+    assert.deepEqual(navigated, ['notifications/steward']);
+    renderer!.unmount();
+
+    // Paused: Core still returns the monitor's due time; the page does not call it the next wakeup.
+    core.state.monitorEnabled = false;
+    root = await mount();
+    assert.equal(summary().includes(t('loopx.bridge.stewardMonitorPaused')), true, summary());
+    assert.equal(summary().includes(t('loopx.bridge.nextWakeup', 'x').slice(0, 4)), false, summary());
+    renderer!.unmount();
+
+    // Not prepared: the reason is on the row, and the notifications it can still change are one step away.
+    core.state.prepared = false;
+    root = await mount();
+    assert.ok(summary().includes(t('loopx.bridge.stewardNotPrepared')), summary());
+    byTestId(root, `steward-manage-notify-${BINDING}`)[0]!.props.onClick();
+    assert.deepEqual(navigated, ['notifications/steward', 'notifications/steward']);
+  } finally {
+    renderer?.unmount();
+    globalThis.fetch = saved;
+  }
+});
+
+test('StewardOverview bridge strip links to notifications and shows only the next active wakeup', async () => {
+  const saved = globalThis.fetch;
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  let renderer: ReactTestRenderer | undefined;
+  const core = stewardCore();
+
+  try {
+    globalThis.fetch = core.fetch;
+    core.state.ownerEnabled = true;
+    let opened = '';
+    const render = async (snap: LarkBridgeSnapshot) => {
+      await act(async () => {
+        const view = React.createElement(StewardOverview, {
+          token: 'tok',
+          goals: [],
+          attention: [],
+          failure: null,
+          loading: false,
+          onChanged: () => {},
+          onRetry: () => {},
+          threads: [],
+          onOpenThread: () => {},
+          defaultAgent: 'codex',
+          bridgeSnap: snap,
+          onOpenLarkBridge: () => {},
+          onOpenStewardNotify: () => {
+            opened = 'notifications/steward';
+          },
+        });
+        if (renderer) renderer.update(view);
+        else renderer = create(view);
+        await tick();
+      });
+      return textOf(renderer!.root.findByProps({ 'data-testid': 'steward-bridge-strip' }));
+    };
+    const legacyPaused = await render(await fetchLarkBridgeSnapshot('tok'));
+    const notifyChip = renderer!.root.find((n) => n.props['data-testid'] === 'steward-bridge-owner-notify');
+    assert.ok(textOf(notifyChip).includes(t('loopx.bridge.stripOwnerNotifyOn')));
+    notifyChip.props.onClick();
+    assert.equal(opened, 'notifications/steward');
+    // The mock monitor is paused and still carries a due time: the strip says nothing about a next wakeup.
+    const wakeup = t('loopx.bridge.nextWakeup', 'x').slice(0, 4);
+    assert.equal(legacyPaused.includes(wakeup), false);
+
+    core.state.monitorEnabled = true;
+    const running = await fetchLarkBridgeSnapshot('tok');
+    const legacyTime = t('loopx.bridge.nextWakeup', formatDateTime('2026-12-09T02:00:00Z'));
+    assert.ok((await render(running)).includes(legacyTime));
+
+    const upcoming = '2026-12-09T03:00:00Z';
+    const native = parsePrivateConnections({ revision: running.revision, connections: [{
+      binding_id: BINDING, app_ref: 'bot', project_ref: 'steward',
+      managed_steward: {
+        available: true, prepared: true, goal_active: true, scheduling_enabled: true,
+        monitor: { todo_id: 'portfolio', status: 'blocked', next_due_at: '2026-12-09T02:00:00Z' },
+        presets: [
+          { preset_id: 'steward-portfolio-watch', available: true, enabled: false,
+            status: 'blocked', next_due_at: '2026-12-09T02:00:00Z' },
+          { preset_id: 'steward-stalled-pr-followthrough', available: true, enabled: true,
+            status: 'open', next_due_at: '2026-12-09T04:00:00Z' },
+          { preset_id: 'steward-delegation-followthrough', available: true, enabled: true,
+            status: 'open', next_due_at: upcoming },
+        ],
+      },
+    }] }).connections[0]!.managedSteward!;
+    const [connection, ...others] = running.connections;
+    const withSteward = (managedSteward: typeof native) => ({
+      ...running,
+      connections: [{ ...connection!, managedSteward }, ...others],
+    });
+    const mixed = await render(withSteward(native));
+    assert.ok(mixed.includes(t('loopx.bridge.nextWakeup', formatDateTime(upcoming))), mixed);
+    assert.equal(mixed.includes(legacyTime), false, mixed);
+    const inactive = await render(withSteward({ ...native, goalActive: false }));
+    assert.equal(inactive.includes(wakeup), false, inactive);
+    const empty = await render(withSteward({ ...native, presets: [] }));
+    assert.equal(empty.includes(wakeup), false, empty);
   } finally {
     renderer?.unmount();
     globalThis.fetch = saved;

@@ -28,6 +28,7 @@ from .capabilities.pr_review_queue.github_source import (
     attach_pr_review_details as _attach_pr_review_details,
 )
 from .capabilities.pr_review_queue.github_source import run_gh_json as _run_gh_json
+from .capabilities.pr_review_queue.selection_execution import normalize_merge_comparison
 from .capabilities.pr_review_queue.github_source import (
     attach_pr_review_details_concurrently as _attach_pr_review_details_concurrently,
 )
@@ -40,10 +41,18 @@ from .capabilities.pr_review_queue.review_body import (
     author_owned_review_title_matches,
     check_review_body,
     english_review_verdict as _english_review_verdict,
+    reviewer_declaration_lines,
 )
 from .capabilities.pr_review_queue.review_contract import (
     CODE_AREAS as CODE_AREAS,
     BEHAVIORAL_POLICY_AREAS as BEHAVIORAL_POLICY_AREAS,
+)
+from .capabilities.pr_review_queue.repository_profile import (
+    REPOSITORY_REVIEW_PROFILE_PATH,
+    is_behavior_bearing_areas,
+    match_profile_file_area,
+    pr_touches_review_profile,
+    resolve_pr_base_review_profile,
 )
 from .control_plane.runtime.time import now_utc_iso
 from .presentation.markdown import as_dict as _as_dict
@@ -227,6 +236,7 @@ def scan_github_pull_requests(
     since: str | None = None,
     wait_for_ci: bool = True,
     model_review_coverage: bool = False,
+    load_base_profiles: bool = False,
 ) -> dict[str, Any]:
     repo_args = ["--repo", repo] if repo else []
     api_repository = repo or resolve_current_github_repository(cwd=cwd)
@@ -313,6 +323,14 @@ def scan_github_pull_requests(
         append_state("closed")
     else:
         append_state(normalized_state)
+    if load_base_profiles:
+        from .capabilities.pr_review_queue.repository_profile import attach_base_review_profiles_from_github
+        attach_base_review_profiles_from_github(
+            detailed,
+            repository=api_repository,
+            cwd=cwd,
+            run_gh_json=_run_gh_json,
+        )
     return {
         "schema_version": "pr_review_source_scan_v0",
         "complete": all(
@@ -387,7 +405,14 @@ def _commit_headlines(pr: dict[str, Any], *, limit: int = 5) -> list[str]:
     return commits
 
 
-def _file_area(path: str) -> str:
+def _file_area(
+    path: str,
+    *,
+    repository_profile: Mapping[str, object] | None = None,
+) -> str:
+    profile_match = match_profile_file_area(path, repository_profile)
+    if profile_match is not None:
+        return profile_match[0]
     name = path.rsplit("/", 1)[-1]
     lowered = path.lower()
     if (
@@ -432,7 +457,11 @@ def _file_area(path: str) -> str:
     return "other"
 
 
-def _files(pr: dict[str, Any]) -> list[dict[str, Any]]:
+def _files(
+    pr: dict[str, Any],
+    *,
+    repository_profile: Mapping[str, object] | None = None,
+) -> list[dict[str, Any]]:
     files: list[dict[str, Any]] = []
     for item in _as_list(pr.get("files")):
         if isinstance(item, str):
@@ -450,7 +479,7 @@ def _files(pr: dict[str, Any]) -> list[dict[str, Any]]:
         files.append(
             {
                 "path": _redact_text(path, limit=180),
-                "area": _file_area(path),
+                "area": _file_area(path, repository_profile=repository_profile),
                 "additions": additions,
                 "deletions": deletions,
             }
@@ -801,6 +830,7 @@ def _review_conclusion(
     reviewer_login: str | None,
     behavior_bearing: bool = True,
     reviewer_model_family: str | None = None,
+    include_selected_review_body: bool = False,
 ) -> dict[str, Any]:
     head_oid = str(pr.get("headRefOid") or pr.get("head_oid") or "").strip()
     pr_author = str(
@@ -828,10 +858,12 @@ def _review_conclusion(
             "invalid_reasons": ["no_review_conclusion_available"],
         }
 
-    def evaluate(review: Mapping[str, Any]) -> tuple[dict[str, Any], bool]:
+    def evaluate(review: Mapping[str, Any]) -> tuple[dict[str, Any], bool, str | None]:
         state = str(review.get("state") or "").strip().upper()
         body = str(review.get("body") or "")
         english_verdict = _english_review_verdict(body)
+        decls = reviewer_declaration_lines(body)
+        reviewer_declaration = decls[0] if decls else None
         review_author = str(_as_dict(review.get("author")).get("login") or "").strip()
         commit_oid = str(_as_dict(review.get("commit")).get("oid") or "").strip()
         review_is_by_pr_author = bool(
@@ -869,11 +901,15 @@ def _review_conclusion(
             "reviewer": review_author or reviewer_login,
             "submitted_at": review.get("submittedAt"),
             "invalid_reasons": reasons,
-        }, body_check["valid"] is True
+            "head_binding": body_check["head_binding"],
+        }, body_check["valid"] is True, reviewer_declaration
 
     evaluations = [evaluate(review) for review in reviews]
     if len(reviews) == 1 and pr.get("reviews_complete") is not True:
-        return evaluations[0][0]
+        selected = dict(evaluations[0][0])
+        if include_selected_review_body:
+            selected["selected_review_body"] = str(reviews[0].get("body") or "")
+        return selected
     from .capabilities.pr_review_queue.approval_closeout import select_review_history
     include_model_coverage = bool(reviewer_model_family and pr.get("reviews_complete") is True)
     review_rows: list[dict[str, object]] = [
@@ -886,11 +922,12 @@ def _review_conclusion(
             "is_bot": _as_dict(review.get("author")).get("is_bot"),
             "submitted_at": review.get("submittedAt"),
             "conclusion": conclusion,
+            **({"reviewer_declaration": reviewer_declaration} if reviewer_declaration else {}),
             **({"comment_provenance": review["comment_provenance"]}
                if isinstance(review.get("comment_provenance"), str) else {}),
             **({"thread_reply_only": True} if review.get("thread_reply_only") is True else {}),
             **({"review_body_valid": body_valid} if include_model_coverage else {})}
-            for review, (conclusion, body_valid) in zip(reviews, evaluations, strict=True)
+            for review, (conclusion, body_valid, reviewer_declaration) in zip(reviews, evaluations, strict=True)
     ]
     history = {"head": head_oid, "author": pr_author,
         "reviews_complete": pr.get("reviews_complete") is True, "reviews": review_rows}
@@ -902,36 +939,23 @@ def _review_conclusion(
     ), None)
     if head_committed_at is not None:
         history["head_committed_at"] = head_committed_at
-    model_reports: list[tuple[str, str] | None] = []
     if include_model_coverage:
         from .capabilities.pr_review_queue.model_coverage import published_review_model
 
-        model_reports = [published_review_model(review.get("body")) for review in reviews]
         history["include_independent_coverage"] = True
-        for row, report in zip(review_rows, model_reports, strict=True):
-            row["review_model_family"] = report[0] if report else None
+        history["reviewer_model_family"] = reviewer_model_family
+        for row, review in zip(review_rows, reviews, strict=True):
+            report = published_review_model(review.get("body"))
+            if report is not None:
+                row["review_model_family"], row["review_model_declaration_source"] = report
     selection = select_review_history(history)
     index = cast(int, selection["index"])
     independent = selection.get("independent_review")
-    conclusion = evaluations[index][0]
-    coverage_ids = selection.get("independent_coverage_review_ids")
-    activity_ids = selection.get("independent_review_activity_ids")
-    if (
-        reviewer_model_family
-        and isinstance(coverage_ids, list)
-        and isinstance(activity_ids, list)
-        and (conclusion["valid"] or independent)
-    ):
-        from .capabilities.pr_review_queue.model_coverage import needs_cross_model_review
-
-        if needs_cross_model_review(
-            family=reviewer_model_family,
-            history=history,
-            independent_coverage_ids=coverage_ids,
-            independent_activity_ids=activity_ids,
-            model_reports=model_reports,
-        ):
-            conclusion["cross_model_review_needed"] = True
+    conclusion = dict(evaluations[index][0])
+    if selection.get("cross_model_review_needed") is True:
+        conclusion["cross_model_review_needed"] = True
+    if include_selected_review_body:
+        conclusion["selected_review_body"] = str(reviews[index].get("body") or "")
     return conclusion | ({"independent_review": independent} if independent else {})
 
 
@@ -977,8 +1001,17 @@ def _normalize_pr(
     owner_authored: bool | None = None,
     reviewer_model_family: str | None = None,
     private_verify_tree_mount: Mapping[str, object] | None = None,
+    repository_profiles: Mapping[tuple[str | None, str], Mapping[str, object] | None] | None = None,
 ) -> dict[str, Any]:
-    files = _files(pr)
+    repository_profile = resolve_pr_base_review_profile(
+        pr,
+        repository=repository,
+        repository_profiles=repository_profiles,
+    )
+    files = _files(pr, repository_profile=repository_profile)
+    governance_profile_change = pr_touches_review_profile(
+        [str(entry.get("path") or "") for entry in files]
+    )
     checks = _checks(pr)
     number = pr.get("number")
     item_repository = str(pr.get("repository") or "").strip() or None
@@ -1001,11 +1034,26 @@ def _normalize_pr(
         if ready_at is not None
         else 0.0
     )
-    conclusion = _review_conclusion(pr, reviewer_login=reviewer_login,
-        behavior_bearing=bool({item["area"] for item in files} & (CODE_AREAS | BEHAVIORAL_POLICY_AREAS)),
-        reviewer_model_family=reviewer_model_family if raw_state == "OPEN" and not pr.get("isDraft") else None)
+    active_model_family = reviewer_model_family if raw_state == "OPEN" and not pr.get("isDraft") else None
+    conclusion = _review_conclusion(
+        pr,
+        reviewer_login=reviewer_login,
+        behavior_bearing=is_behavior_bearing_areas(
+            {item["area"] for item in files},
+            repository_profile,
+        ),
+        reviewer_model_family=active_model_family,
+        include_selected_review_body=repository_profile is not None,
+    )
     independent = conclusion.pop("independent_review", None)
     cross_model_review_needed = conclusion.pop("cross_model_review_needed", False)
+    selected_review_body = conclusion.pop("selected_review_body", None)
+    risk_notes = _risk_notes(pr, files, wait_for_ci=wait_for_ci)
+    if governance_profile_change:
+        risk_notes.append(
+            f"Governance contract change: modifies {REPOSITORY_REVIEW_PROFILE_PATH}; "
+            "review stays anchored to the trusted base branch profile and requires explicit disclosure."
+        )
     item: dict[str, Any] = {
         **({"repository": item_repository} if item_repository else {}),
         "number": number,
@@ -1050,6 +1098,8 @@ def _normalize_pr(
         },
         "areas": _area_counts(files),
         "key_files": files[:10],
+        **({"repository_review_profile": repository_profile} if repository_profile is not None else {}),
+        **({"governance_profile_change": True} if governance_profile_change else {}),
         "pr_body_visual_evidence": assess_pr_body_visual_evidence(
             pr.get("body"),
             [str(entry.get("path") or "") for entry in files],
@@ -1059,10 +1109,19 @@ def _normalize_pr(
         "checks": checks,
         "wait_for_ci": wait_for_ci,
         "review_depth": _review_depth(files),
-        "risk_notes": _risk_notes(pr, files, wait_for_ci=wait_for_ci),
+        "risk_notes": risk_notes,
         "metadata_risk_hint": _metadata_risk_hint(pr, files, checks, wait_for_ci=wait_for_ci),
         "main_regression_analysis": _main_regression_analysis(pr, files, wait_for_ci=wait_for_ci),
     }
+    if "scope_budget" in pr:
+        item["scope_budget"] = pr["scope_budget"]
+        if _as_dict(item["scope_budget"]).get("status") == "large_scope":
+            item["risk_notes"].append(
+                "Scope signals suggest checking whether the full diff is proportionate to the goal."
+            )
+    comparison = normalize_merge_comparison(pr.get("merge_comparison"), head_oid=item["head_oid"])
+    if comparison is not None:
+        item["merge_comparison"] = comparison
     item.update(
         materialize_review_execution(
             item,
@@ -1071,7 +1130,9 @@ def _normalize_pr(
             repository=effective_repository,
             review_threads=_as_dict(pr.get("review_thread_summary")),
             cross_model_review_needed=cross_model_review_needed,
+            review_history_incomplete=bool(active_model_family) and pr.get("reviews_complete") is False,
             private_verify_tree_mount=private_verify_tree_mount,
+            prior_review_body=selected_review_body if repository_profile is not None else None,
         )
     )
     if owner_authored is not None:
@@ -1108,6 +1169,7 @@ def build_pr_review_packet(
     reviewer_model_family: str | None = None,
     repositories: Sequence[str] = (),
     private_verify_tree_mount: Mapping[str, object] | None = None,
+    repository_profiles: Mapping[tuple[str | None, str], Mapping[str, object] | None] | None = None,
 ) -> dict[str, Any]:
     normalized_state_filter = normalize_pr_state_filter(state_filter)
     normalized_priority = normalize_review_priority(review_priority)
@@ -1134,6 +1196,7 @@ def build_pr_review_packet(
             owner_authored=owner_identity["owner_authored"][index] if owner_identity else None,
             reviewer_model_family=reviewer_model_family,
             private_verify_tree_mount=private_verify_tree_mount,
+            repository_profiles=repository_profiles,
         )
         for index, item in enumerate(pull_requests)
     ]
@@ -1533,6 +1596,12 @@ def render_pr_review_markdown(payload: dict[str, Any]) -> str:
             ]
         )
         applicability = _as_dict(review_plan.get("applicability"))
+        comparison = _as_dict(pr.get("merge_comparison"))
+        if comparison:
+            lines.append(
+                f"- GitHub proposal snapshot base `{pr.get('base_oid')}` and "
+                f"target tip `{comparison.get('base_oid')}` for candidate `{comparison.get('merge_oid')}`"
+            )
         memory = _as_dict(pr.get("repository_experience"))
         if memory:
             lines.extend(["", "### Repository experience (advisory)", "",
@@ -1581,7 +1650,7 @@ def render_pr_review_markdown(payload: dict[str, Any]) -> str:
         commands = [item for item in _as_list(pr.get("evidence_commands")) if item]
         if commands:
             lines.append("- suggested read commands:")
-            for item in commands[:4]:
+            for item in commands[:5]:
                 lines.append(f"  - `{item}`")
         review_order = [str(item) for item in _as_list(template.get("review_order")) if item]
         if review_order:

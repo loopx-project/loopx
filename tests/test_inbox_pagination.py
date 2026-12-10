@@ -5,6 +5,7 @@ from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 import hashlib
 import json
+import shlex
 import sqlite3
 import subprocess
 import sys
@@ -140,6 +141,7 @@ def test_bound_attention_cli_keeps_peer_results_on_their_own_cursor(tmp_path, mo
     from loopx.control_plane.turn_driver.codex_context import codex_context_hook
     from loopx.thread_agent_binding import bind_thread_agent_in_registry
     from tests.control_plane.canonical_authority_fixture import initialize_canonical_source_fixture, isolate_sqlite_runtime
+    from tests.control_plane.codex_checkpoint_fixture import selected_context_values
     from tests.control_plane.test_quota_settlement_cli import AGENT_ID, GOAL_ID, TODO_ID, _run_cli, _write_fixture
 
     isolate_sqlite_runtime(tmp_path, monkeypatch)
@@ -191,9 +193,29 @@ def test_bound_attention_cli_keeps_peer_results_on_their_own_cursor(tmp_path, mo
                            "--decision-output-root", str(captures), cwd=project)
     assert code == 0 and guard["ok"], (guard.get("reason"), guard.get("error"))
 
-    def read(*arguments, ok=True):
-        return cli(root, registry, "read", "--attention-only", "--codex-context-dir", str(context),
-                   *arguments, agent=AGENT_ID, goal=GOAL_ID, ok=ok)
+    def run_native_command(argv, *, ok=True):
+        result = subprocess.run(argv, cwd=project, capture_output=True, text=True, timeout=60)
+        assert result.returncode == (0 if ok else 1), (result.stdout, result.stderr)
+        return json.loads(result.stdout)
+
+    command = guard["first_read_command"]
+    content = []
+    while command:
+        page = run_native_command(shlex.split(command))
+        content.append(page["content"])
+        command = None if page["eof"] else page["next_command"]
+    opening = selected_context_values("".join(content))
+    required_reads = opening["/interaction_contract/agent_channel/required_reads"]
+    inbox = next(item for item in required_reads if item["kind"] == "operator_inbox")
+    inbox_argv = shlex.split(inbox["command"])
+    turn_index = inbox_argv.index("--turn-instance-id") + 1
+    assert inbox_argv[turn_index] == turn
+    inbox_argv[inbox_argv.index("--format") + 1] = "json"
+
+    def read(*arguments, ok=True, turn_id=turn):
+        argv = inbox_argv.copy()
+        argv[turn_index] = turn_id
+        return run_native_command([*argv, *arguments], ok=ok)
 
     first = read()
     peer = first["peer_returns"]
@@ -207,7 +229,8 @@ def test_bound_attention_cli_keeps_peer_results_on_their_own_cursor(tmp_path, mo
         assert "peer_returns" not in page.keys(), "the incoming continuation repeats the independent return page"
 
     assert "cursor" in read("--cursor", first["next_cursor"] + "x", ok=False)["error"]
-    assert "Turn identity" in read("--cursor", peer["next_cursor"], "--turn-instance-id", "different-turn", ok=False)["error"]
+    wrong_turn = read("--cursor", peer["next_cursor"], turn_id="different-turn", ok=False)
+    assert "cursor scope mismatch" in wrong_turn["error"]
     tail = read("--cursor", peer["next_cursor"])
     assert not tail["items"] and "unfinished_delegations" not in tail
     assert len(tail["peer_returns"]["items"]) == 3 and not tail["peer_returns"]["has_more"]
@@ -226,10 +249,29 @@ def test_bound_attention_cli_keeps_peer_results_on_their_own_cursor(tmp_path, mo
         row["result_key"] for row in tail_items[:-1]
     }
 
-    unbound = read("--turn-instance-id", "different-turn")
-    assert unbound["peer_returns"]["items"] and "next_cursor" not in unbound["peer_returns"]
-    unbound_next = read("--turn-instance-id", "different-turn", "--cursor", unbound["next_cursor"])
+    unbound = read(turn_id="different-turn")
+    unbound_peer = unbound["peer_returns"]
+    assert len(unbound_peer["items"]) == 20 and unbound_peer["has_more"]
+    unbound_next = read("--cursor", unbound["next_cursor"], turn_id="different-turn")
     assert ids(unbound_next) == incoming[20:40] and "peer_returns" not in unbound_next
+    unbound_tail = read("--cursor", unbound_peer["next_cursor"], turn_id="different-turn")
+    assert unbound_tail["items"] == [] and not unbound_tail["peer_returns"]["has_more"]
+    unbound_returns = unbound_peer["items"] + unbound_tail["peer_returns"]["items"]
+    assert {row.get("result_key", "conclusion"): row["text"] for row in unbound_returns} == {
+        key: text for key, text in expected_returns.items() if key != latest["result_key"]
+    }
+    assert all("read_token" not in row and "acknowledge_command" not in row for row in unbound_returns)
+
+    adopted = incoming[0]
+    original_message = first["items"][0]["message"]
+    acknowledge(root, GOAL_ID, AGENT_ID, adopted, "adopt", "Check the reserve.", registry=registry)
+    bound = read()
+    assert adopted not in ids(bound)
+    summary = next(row for row in bound["open_request_summaries"] if row["request_id"] == adopted)
+    assert summary["step"] == "review_request_work" and "message" not in summary
+    exact = cli(root, registry, "read", "--request-id", adopted, "--turn-instance-id", turn,
+                agent=AGENT_ID, goal=GOAL_ID)
+    assert ids(exact) == [adopted] and exact["items"][0]["message"] == original_message
 
 
 def test_cli_recovers_later_context_without_concluding_deferred_requests(inbox):
@@ -414,8 +456,8 @@ def test_unreadable_or_conflicting_entries_fail_without_read_receipts(pagination
     assert read_ids(root) == set()
 
 
-def test_mcp_continuation_survives_restart_and_rechecks_registration(inbox):
-    root, registry, seed, brief = inbox
+def test_mcp_continuation_survives_restart_and_rechecks_registration(pagination_inbox):
+    root, registry, seed, brief = pagination_inbox
     expected = seed(45)
     params = StdioServerParameters(command=sys.executable, args=[
         "-m", "loopx.collaboration_mcp", "--runtime-root", str(root),
@@ -428,7 +470,6 @@ def test_mcp_continuation_survives_restart_and_rechecks_registration(inbox):
             await session.initialize()
             tools = await session.list_tools()
             read_tool = next(tool for tool in tools.tools if tool.name == "read_context")
-            assert set(read_tool.inputSchema["properties"]) == {"cursor"}
             result = await session.call_tool("read_context", {})
             assert not result.isError
             first = json.loads(result.content[0].text)
@@ -436,12 +477,25 @@ def test_mcp_continuation_survives_restart_and_rechecks_registration(inbox):
             assert read_ids(root) == set(expected[:20])
         async with stdio_client(params) as (read, write), ClientSession(read, write) as session:
             await session.initialize()
+            resumed_id = expected[-1]
+            result = await session.call_tool("read_context", {"request_id": resumed_id})
+            assert not result.isError
+            resumed = json.loads(result.content[0].text)
+            assert ids(resumed) == [resumed_id]
+            assert resumed["items"][0]["brief"] == brief and resumed["next_cursor"] is None
+            assert read_ids(root) == set(expected[:20]) | {resumed_id}
+            assert set(read_tool.inputSchema["properties"]) == {"cursor", "request_id"}
+            ambiguous = await session.call_tool("read_context", {
+                "request_id": expected[25], "cursor": first["next_cursor"],
+            })
+            assert ambiguous.isError and "cursor" in ambiguous.content[0].text
+            assert read_ids(root) == set(expected[:20]) | {resumed_id}
             result = await session.call_tool("read_context", {"cursor": first["next_cursor"]})
             assert not result.isError
             second = json.loads(result.content[0].text)
             assert ids(second) == expected[20:40]
             assert second["items"][0]["brief"] == brief
-            assert read_ids(root) == set(expected[:40])
+            assert read_ids(root) == set(expected[:40]) | {resumed_id}
             result = await session.call_tool("read_context", {"cursor": "../invalid"})
             assert result.isError
             # Revocation affects the same running server and an otherwise valid cursor.
@@ -450,7 +504,9 @@ def test_mcp_continuation_survives_restart_and_rechecks_registration(inbox):
             registry.write_text(json.dumps(config))
             result = await session.call_tool("read_context", {"cursor": second["next_cursor"]})
             assert result.isError
-            assert read_ids(root) == set(expected[:40])
+            result = await session.call_tool("read_context", {"request_id": expected[40]})
+            assert result.isError
+            assert read_ids(root) == set(expected[:40]) | {resumed_id}
             config["goals"][0]["coordination"]["registered_agents"].append("receiver")
             config["goals"][0]["activation"] = build_goal_activation(
                 state=GoalActivationState.STOPPED,

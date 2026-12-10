@@ -1743,3 +1743,23 @@ def test_mcp_pin_has_one_source_of_truth() -> None:
     assert cli.MCP_REQUIREMENT.startswith("mcp==")
     assert cli.MCP_SDK_VERSION not in probe_source
     assert "MCP_SDK_VERSION" in probe_source
+
+
+def test_mcp_pin_matches_pyproject_security_pin() -> None:
+    """Prevent KunlunCode's MCP pin from drifting behind pyproject.toml security pins."""
+    import importlib.util
+    import sys
+    import tomllib
+
+    pyproject_path = Path(__file__).resolve().parents[1] / "pyproject.toml"
+    pyproject = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
+    optional_deps = pyproject["project"]["optional-dependencies"]
+    pyproject_pins = {
+        dep
+        for group in ("ego-source-reader", "public-source-reader", "test")
+        for dep in optional_deps[group]
+        if dep.startswith("mcp==")
+    }
+    assert pyproject_pins == {cli.MCP_REQUIREMENT}
+    if importlib.util.find_spec("mcp") is not None:
+        assert cli._compatible_python(sys.executable) is True

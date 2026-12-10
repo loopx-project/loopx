@@ -215,7 +215,13 @@ class GoalModeMCPControlPlane:
         output = self.run_cli(args, legacy_args=legacy_args)
         if (self.config.legacy_host_surface == "claude_code" and context_delivery == "auto"
                 and os.environ.get("LOOPX_CONTEXT_DELIVERY") != "off"):
-            return project_host_interaction(output, replan_reader_argv=self.command_prefix())
+            from .cli_commands.context_machine import prune_context_delivery_before_allocate
+
+            return project_host_interaction(
+                output,
+                replan_reader_argv=self.command_prefix(),
+                before_recovery_allocate=prune_context_delivery_before_allocate,
+            )
         return project_host_interaction(output)
 
     def list_todos(self) -> str:

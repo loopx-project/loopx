@@ -98,6 +98,11 @@ def _same_path(left: Path | None, right: Path | None) -> bool:
     return _resolve_path(left) == _resolve_path(right)
 
 
+def worktree_shares_repository(workspace: Path, project: Path) -> bool:
+    """Check Git lineage against a project the caller has already authorized."""
+    return _same_path(_git_common_dir(workspace), _git_common_dir(project))
+
+
 def resolve_canonical_project_alias(
     project: Path,
     *,

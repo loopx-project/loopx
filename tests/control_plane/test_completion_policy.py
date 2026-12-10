@@ -1,13 +1,16 @@
 from __future__ import annotations
 
 import json
-from dataclasses import fields
 from pathlib import Path
+
+import pytest
 
 from loopx.control_plane.coordination.goal_storage_initialization import (
     initialize_goal_storage_target,
 )
-from loopx.control_plane.todos.completion_policy import CompletionPolicy
+from loopx.control_plane.todos.provider_terminal_lifecycle import (
+    require_completion_successor_todo_ids,
+)
 from loopx.control_plane.testing.canary_harness import (
     run_json_cli,
     run_json_cli_result,
@@ -19,8 +22,22 @@ GOAL_ID = "completion-policy-fixture"
 AGENT_ID = "codex-quality-qualification"
 
 
-def test_completion_policy_does_not_duplicate_runtime_model_authority() -> None:
-    assert "agent_model" not in {field.name for field in fields(CompletionPolicy)}
+def test_completion_policy_and_transaction_python_twins_are_retired() -> None:
+    todos_dir = Path(__file__).resolve().parents[2] / "loopx" / "control_plane" / "todos"
+    for stem in ("completion_policy", "completion_transaction"):
+        assert not (todos_dir / f"{stem}.py").exists()
+        assert (todos_dir / f"{stem}.ts").is_file()
+
+
+def test_require_completion_successor_todo_ids_validates_tokens() -> None:
+    assert require_completion_successor_todo_ids(None) == []
+    assert require_completion_successor_todo_ids([]) == []
+    assert require_completion_successor_todo_ids(["todo_alpha1", "todo_beta-2"]) == [
+        "todo_alpha1",
+        "todo_beta-2",
+    ]
+    with pytest.raises(ValueError, match="successor_todo_ids must contain public"):
+        require_completion_successor_todo_ids(["not-a-todo-id"])
 
 
 def test_completion_rejects_unknown_runtime_model_before_write(

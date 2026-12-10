@@ -1,6 +1,12 @@
 import {assertActionSelectionConsistency} from "./work_items/action_selection_admission.ts";
 import { EffectRuntimeRequestError } from "./effect_runtime_errors.ts";
-import { isStringLiteral, pythonString, type JsonObject } from "./runtime_decode.ts";
+import {
+  isStringLiteral,
+  optionalNonEmptyString,
+  pythonString,
+  requireBoolean,
+  type JsonObject,
+} from "./runtime_decode.ts";
 import { decodeInteractionContract } from "./work_items/interaction_contract.ts";
 import { EffectiveAction } from "./quota/effective_action.generated.ts";
 import {BARE_SHA256_PATTERN} from "./content_digest.ts";
@@ -110,9 +116,46 @@ export const SETTLEMENT_BINDING_KINDS = [
   "todo",
   "autonomous_replan",
   "request",
+  "work_lane",
   "unbound",
 ] as const;
 export type SettlementBindingKind = (typeof SETTLEMENT_BINDING_KINDS)[number];
+
+export const WORK_LANE_OBLIGATION_ID_PATTERN = /^work_lane-[a-f0-9]{16}$/;
+
+export function normalizeWorkLaneObligationId(value: unknown): string | null {
+  if (value === undefined || value === null) return null;
+  const candidate = String(value).trim();
+  if (!candidate) return null;
+  if (!WORK_LANE_OBLIGATION_ID_PATTERN.test(candidate)) {
+    throw new EffectRuntimeRequestError(
+      "work_lane_obligation_id must match work_lane-<16 lowercase hex chars>",
+    );
+  }
+  return candidate;
+}
+
+export function deriveWorkLaneObligationId(input: {
+  goal_id: string;
+  agent_id: string;
+  effective_action: string;
+  lane: string;
+  obligation: string;
+  material_review_page_ref?: string | null;
+}): string {
+  const payload: JsonObject = {
+    schema_version: "work_lane_obligation_v1",
+    goal_id: input.goal_id,
+    agent_id: input.agent_id,
+    effective_action: input.effective_action,
+    lane: input.lane,
+    obligation: input.obligation,
+    ...(input.material_review_page_ref
+      ? { material_review_page_ref: input.material_review_page_ref }
+      : {}),
+  };
+  return `work_lane-${canonicalAuthoritySha256(payload).slice(0, 16)}`;
+}
 
 export const SETTLEMENT_FAILURE_KINDS = [
   "invalid_identity",
@@ -137,6 +180,7 @@ export interface SettlementIdentityInput {
   turn_instance_id: string;
   replan_obligation_id?: string | null;
   request_subject?: ExecutionRequestSubject | null;
+  work_lane_obligation_id?: string | null;
 }
 
 /** Identity of already admitted work, never an execution or permission grant. */
@@ -167,11 +211,13 @@ export type SettlementIdentity = Readonly<{
   turn_instance_id: string;
   effect_id: string;
   request_subject?: ExecutionRequestSubject | null;
+  work_lane_obligation_id?: string | null;
 } & (
-  | { binding_kind: "todo"; binding_id: string; todo_id: string; replan_obligation_id: null }
-  | { binding_kind: "autonomous_replan"; binding_id: string; todo_id: null; replan_obligation_id: string }
-  | { binding_kind: "request"; binding_id: string; todo_id: null; replan_obligation_id: null }
-  | { binding_kind: "unbound"; binding_id: ""; todo_id: null; replan_obligation_id: null }
+  | { binding_kind: "todo"; binding_id: string; todo_id: string; replan_obligation_id: null; work_lane_obligation_id?: null }
+  | { binding_kind: "autonomous_replan"; binding_id: string; todo_id: null; replan_obligation_id: string; work_lane_obligation_id?: null }
+  | { binding_kind: "request"; binding_id: string; todo_id: null; replan_obligation_id: null; work_lane_obligation_id?: null }
+  | { binding_kind: "work_lane"; binding_id: string; todo_id: null; replan_obligation_id: null; work_lane_obligation_id: string }
+  | { binding_kind: "unbound"; binding_id: ""; todo_id: null; replan_obligation_id: null; work_lane_obligation_id?: null }
 )>;
 
 export type BoundSettlementIdentity = Exclude<SettlementIdentity, { binding_kind: "unbound" }>;
@@ -267,9 +313,17 @@ function nullableTruthyString(value: unknown): string | null {
   return rendered || null;
 }
 
+function strictOptionalBoolean(value: unknown, label: string): boolean {
+  if (value === undefined) return false;
+  return requireBoolean(value, label);
+}
+
 function stringArray(value: unknown): string[] {
   if (!Array.isArray(value)) return [];
-  return value.map(pythonString).filter((item) => item.trim().length > 0);
+  return value
+    .filter((item) => item !== null && item !== undefined)
+    .map(pythonString)
+    .filter((item) => item.trim().length > 0);
 }
 
 function requireStepKind(value: unknown): SettlementStepKind {
@@ -367,13 +421,15 @@ export function interpretQuotaShouldRunPacket(
       route: truthyString(lane.lane),
       obligation: truthyString(lane.obligation),
       interaction_mode: truthyString(interaction.mode),
-      capability_action:
-        Object.keys(gate).length > 0 ? pythonString(gate.action) : null,
+      capability_action: optionalNonEmptyString(
+        gate.action,
+        "capability_gate.action",
+      ),
       cadence_class: nullableTruthyString(scheduler.cadence_class),
     },
     observation: {
       decision: truthyString(packet.decision),
-      should_run: Boolean(packet.should_run),
+      should_run: strictOptionalBoolean(packet.should_run, "should_run"),
       effective_action: truthyString(packet.effective_action),
       recommended_action: truthyString(packet.recommended_action),
       action_portfolio:
@@ -464,9 +520,13 @@ export function settlementIdentity(
   const replanObligationId =
     truthyString(input.replan_obligation_id).trim() || null;
   const requestSubject = executionRequestSubject(input.request_subject);
-  if ([todoId, replanObligationId, requestSubject].filter(Boolean).length > 1) {
+  const workLaneObligationId = normalizeWorkLaneObligationId(
+    input.work_lane_obligation_id,
+  );
+  if ([todoId, replanObligationId, requestSubject, workLaneObligationId].filter(Boolean).length > 1) {
     throw new EffectRuntimeRequestError(
-      requestSubject ? "settlement identity requires one Todo, replan obligation or request subject"
+      requestSubject || workLaneObligationId
+        ? "settlement identity requires one Todo, replan obligation, request subject or work lane obligation"
         : "settlement identity cannot bind both todo_id and replan_obligation_id",
     );
   }
@@ -481,6 +541,7 @@ export function settlementIdentity(
       ...common,
       todo_id: todoId,
       replan_obligation_id: null,
+      work_lane_obligation_id: null,
       binding_kind: "todo",
       binding_id: todoId,
       effect_id: `${input.goal_id}:${input.agent_id}:${todoId}:${input.turn_instance_id}`,
@@ -491,6 +552,7 @@ export function settlementIdentity(
       ...common,
       todo_id: null,
       replan_obligation_id: replanObligationId,
+      work_lane_obligation_id: null,
       binding_kind: "autonomous_replan",
       binding_id: replanObligationId,
       effect_id: `${input.goal_id}:${input.agent_id}:autonomous_replan:${replanObligationId}:${input.turn_instance_id}`,
@@ -498,14 +560,26 @@ export function settlementIdentity(
   }
   if (requestSubject) {
     const bindingId = canonicalAuthoritySha256(requestSubject);
-    return {...common, todo_id: null, replan_obligation_id: null,
+    return {...common, todo_id: null, replan_obligation_id: null, work_lane_obligation_id: null,
       binding_kind: "request", binding_id: bindingId,
       effect_id: `${input.goal_id}:${input.agent_id}:request:${bindingId}:${input.turn_instance_id}`};
+  }
+  if (workLaneObligationId) {
+    return {
+      ...common,
+      todo_id: null,
+      replan_obligation_id: null,
+      work_lane_obligation_id: workLaneObligationId,
+      binding_kind: "work_lane",
+      binding_id: workLaneObligationId,
+      effect_id: `${input.goal_id}:${input.agent_id}:work_lane:${workLaneObligationId}:${input.turn_instance_id}`,
+    };
   }
   return {
     ...common,
     todo_id: null,
     replan_obligation_id: null,
+    work_lane_obligation_id: null,
     binding_kind: "unbound",
     binding_id: "",
     effect_id: `${input.goal_id}:${input.agent_id}::${input.turn_instance_id}`,
@@ -534,8 +608,11 @@ export function settlementIdentityPayload(
     turn_instance_id: identity.turn_instance_id,
     binding_kind: identity.binding_kind,
     binding_id: identity.binding_id,
-    ...(identity.request_subject ? {request_subject: identity.request_subject}
-      : {replan_obligation_id: identity.replan_obligation_id}),
+    ...(identity.request_subject
+      ? {request_subject: identity.request_subject}
+      : identity.work_lane_obligation_id
+        ? {work_lane_obligation_id: identity.work_lane_obligation_id}
+        : {replan_obligation_id: identity.replan_obligation_id}),
   };
 }
 
@@ -729,7 +806,7 @@ export function settlementIdentityFromPlan(
     typeof goalId !== "string" || !goalId.trim() ||
     typeof agentId !== "string" || !agentId.trim() ||
     typeof turnInstanceId !== "string" || !turnInstanceId.trim() ||
-    ["todo_id", "replan_obligation_id"].some(
+    ["todo_id", "replan_obligation_id", "work_lane_obligation_id"].some(
       (field) => identityObject[field] != null && typeof identityObject[field] !== "string",
     )
   ) {
@@ -744,14 +821,18 @@ export function settlementIdentityFromPlan(
     identityObject.replan_obligation_id,
   ).trim();
   let requestSubject: ExecutionRequestSubject | null;
-  try { requestSubject = executionRequestSubject(identityObject.request_subject); }
+  let workLaneObligationId: string | null;
+  try {
+    requestSubject = executionRequestSubject(identityObject.request_subject);
+    workLaneObligationId = normalizeWorkLaneObligationId(identityObject.work_lane_obligation_id);
+  }
   catch (error) { return settlementFailed({kind: "invalid_identity", step_kind: "validation", reason: (error as Error).message}); }
-  if ([todoId, replanObligationId, requestSubject].filter(Boolean).length > 1) {
+  if ([todoId, replanObligationId, requestSubject, workLaneObligationId].filter(Boolean).length > 1) {
     return settlementFailed({
       kind: "invalid_identity",
       step_kind: "validation",
       reason:
-        "Turn settlement plan requires exactly one Todo or autonomous replan obligation binding",
+        "Turn settlement plan requires exactly one Todo, autonomous replan, request or work lane obligation binding",
     });
   }
   const built = settlementIdentity({
@@ -761,6 +842,7 @@ export function settlementIdentityFromPlan(
     turn_instance_id: turnInstanceId,
     replan_obligation_id: replanObligationId || null,
     request_subject: requestSubject,
+    work_lane_obligation_id: workLaneObligationId,
   });
   // Unbound identities remain useful for non-executable plans, never settlement.
   if (built.binding_kind === "unbound") {

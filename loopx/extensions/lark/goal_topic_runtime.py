@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal, Protocol, overload
 
 from ...chat_manager import MANAGER_AGENT_OBJECTIVE
+from ...chat_store import attached_live_steering_unavailable
 from ...control_plane.collaboration import conversation_reply_context
 from ...control_plane.effect_runtime import effect_runtime_request_scope
 from ...file_lock import exclusive_file_lock
@@ -103,9 +104,12 @@ from .manager_context import (
 from .manager_reply_parts import (
     manager_part_delivery_readback,
 )
-from .manager_reply_format import repair_manager_reply_text
+from .conversation_interaction import (
+    format_lark_markdown_reply,
+    format_steering_feedback_text,
+)
 from .private_json import write_private_json_atomic
-from .outbound import LarkOutboundTextError, present_lark_conversation_text
+from .outbound import LarkOutboundTextError
 from .inbox_reactions import (
     _create_reaction,
     _delete_reaction,
@@ -745,6 +749,7 @@ def _bound_topic_session(
     channel_id = str(route.get("manager_channel_id") or "") if manager else f"goal.{goal_id}"
     if (
         not isinstance(session, Mapping) or session.get("status") == "closed"
+        or (route.get("ingress_mode") == "live_steering" and attached_live_steering_unavailable(session))
         or (not manager and session.get("goal_id") != goal_id)
         or session.get("agent_id") != agent_id or session.get("channel_id") != channel_id
     ):
@@ -790,18 +795,14 @@ def _route_native_mention(event: Mapping[str, object], route: Mapping[str, objec
 
 def _steering_reply(route: Mapping[str, object], decision: Mapping[str, object]) -> dict[str, object]:
     receipt = _session_turn_effect(route)
-    if decision["action"] == "delivered":
-        return {"response_text": "已送达当前回合。", "effect_receipt": receipt}
-    receipt["effect_kind"] = ExternalEffectKind.NO_FOLLOW_UP.value
-    if decision["action"] == "unresolved":
-        return {"response_text": "送达状态待核实。原消息保留在 Lark。", "effect_receipt": receipt}
-    text = {
-        "queue_steering_attachments_unavailable": "本轮调整仅支持文字。原消息和附件保留在 Lark。",
-        "live_steering_turn_mismatch": "接收时的回合已结束或切换。原消息保留在 Lark。",
-        "live_steering_turn_not_started": "接收时的回合尚未就绪。原消息保留在 Lark。",
-        "live_steering_requires_active_turn": "接收消息时没有活动回合。原消息保留在 Lark。",
-    }.get(str(decision.get("error_code")), "当前会话无法调整本轮。原消息保留在 Lark。")
-    return {"response_text": text, "effect_receipt": receipt}
+    action = str(decision["action"])
+    if action != "delivered":
+        receipt["effect_kind"] = ExternalEffectKind.NO_FOLLOW_UP.value
+    error_code = str(decision.get("error_code") or "") or None
+    return {
+        "response_text": format_steering_feedback_text(action=action, error_code=error_code),
+        "effect_receipt": receipt,
+    }
 
 
 def answer_lark_goal_topic(
@@ -1231,7 +1232,7 @@ def _process_lark_goal_topic_event(
         )
     if manager and authority_mode is ManagerAuthorityMode.TURN_AUTHORIZED:
         promote_lark_event_inbox_co_addressed_item(
-            project=root, config_path=config_path, message_id=source_message_id,
+            project=root, config_path=config_path, message_id=source_message_id, observed_event=canonical,
         )
         _record_source_assignment(
             root, chat_id=chat_id, message_id=source_message_id,
@@ -1405,9 +1406,7 @@ def _process_lark_goal_topic_event(
         # those defects before the first send: the strict validator keeps
         # owning unsafe markup, and a repaired markdown answer stays markdown
         # instead of degrading to plain text.
-        reply_text, repairs = repair_manager_reply_text(reply_text)
-        rich_text_repairs = [dict(item) for item in repairs]
-        reply_text = present_lark_conversation_text(reply_text)
+        reply_text, rich_text_repairs = format_lark_markdown_reply(reply_text)
     if manager and delivery_state is None:
         assert delivery_path is not None
         delivery_state = _pending_manager_delivery(

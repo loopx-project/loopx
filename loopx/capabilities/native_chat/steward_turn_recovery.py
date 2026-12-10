@@ -719,7 +719,9 @@ def settle_stopped_report_candidate(
     if request.get("validation_command") is not None:
         argv += ["--validation-command-json", json.dumps(request["validation_command"])]
     args = _build_selected_parser("turn").parse_args(argv)
-    args.host, args.session_scope = "codex-app-server", "agent"
+    args.host, args.session_scope = str(request.get("host") or "codex-app-server"), "agent"
+    if args.host == "oar":
+        args.oar_runtime = "antigravity"
     result: dict[str, object] = {}
     host_runner = host._build_replay_runner(normalize_report_candidate(raw_candidate))
     with host._task_execution_lease(request, str(original["turn_id"]), recovery=True) as lease:
@@ -874,7 +876,9 @@ def recover_report_settlement(
                 "--execute",
             ]
         )
-        args.host, args.session_scope = "codex-app-server", "agent"
+        args.host, args.session_scope = str(request.get("host") or "codex-app-server"), "agent"
+        if args.host == "oar":
+            args.oar_runtime = "antigravity"
         result: dict[str, object] = {}
         with (
             host._task_execution_lease(request, original_turn_id, recovery=True)

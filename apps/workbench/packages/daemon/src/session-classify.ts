@@ -1,72 +1,141 @@
-import { open, stat } from 'node:fs/promises';
+import { open } from 'node:fs/promises';
 
-/** The heading of the loader a LoopX heartbeat saves into a host, v1 and v2. */
-const BOOTSTRAP = /LoopX managed heartbeat bootstrap/;
-/** `--goal-id <id>`, quoted or not, also inside a JSON-escaped transcript line. */
-const GOAL_FLAG = /--goal-id(?:\s+|=)\\?["']?([A-Za-z0-9][A-Za-z0-9._-]*)/g;
-/** How far before the flag the command or the bootstrap heading may sit. */
-const LOOKBACK = 1500;
+const BOOTSTRAP = /^LoopX managed (?:heartbeat bootstrap(?: v[12])?|host bootstrap v1)(?:\r?\n|$)/;
+const TEMP_STATE_FLAG = /--(?:registry|runtime-root)(?:\s+|=)["']?(?:\/private)?(?:\/tmp\/|\/var\/tmp\/|\/var\/folders\/)/;
+const ACTIVATION = /(?:^|\s)heartbeat-prompt(?:\s+[^\x60]*?)?\s+--goal-id(?:\s+|=)["']?([A-Za-z0-9][A-Za-z0-9._-]*)(?=$|[\s"'])/;
+const SCHEDULED_MESSAGE = /^\[Message\][^\n]*\bsender=scheduler\b[^\n]*\bcontent=/;
 
 export interface GoalClue {
   goalId: string;
-  /** `bootstrap`: the heartbeat loader text; `activation`: a `loopx … heartbeat-prompt … --goal-id` command. */
   kind: 'bootstrap' | 'activation';
 }
 
-/**
- * The Goals a session's text names, in the order they appear. Only the two shapes a LoopX heartbeat
- * leaves behind count: the activation command (`loopx … heartbeat-prompt … --goal-id <id>`), whether it
- * stands alone or sits in the loader text (`LoopX managed heartbeat bootstrap`) a heartbeat saves. Other `loopx --goal-id` commands, such
- * as a status read while talking about a Goal, do not make a session a Goal session.
- */
-export function goalClues(text: string): GoalClue[] {
+function promptClues(prompt: string): GoalClue[] {
+  const content = prompt.trim().replace(/^<USER_REQUEST>\s*/, '').replace(/\s*<\/USER_REQUEST>$/, '');
+  const bootstrap = BOOTSTRAP.test(content);
+  const lines = content.split(/\r?\n/);
+  if (!bootstrap && lines.length !== 1) return [];
   const clues: GoalClue[] = [];
-  for (const match of text.matchAll(GOAL_FLAG)) {
-    const before = text.slice(Math.max(0, match.index - LOOKBACK), match.index);
-    // The heartbeat command reads `loopx … heartbeat-prompt … --goal-id`; nothing but one command line sits between.
-    if (!/heartbeat-prompt[^\n`]*$/.test(before.replace(/\\n/g, '\n'))) continue;
-    clues.push({ goalId: match[1], kind: BOOTSTRAP.test(before) ? 'bootstrap' : 'activation' });
+  for (const line of lines) {
+    if (TEMP_STATE_FLAG.test(line)) continue;
+    if (!bootstrap) {
+      const command = /^\s*(?:'([^']+)'|"([^"]+)"|(\S+))\s/.exec(line);
+      const executable = command && (command[1] ?? command[2] ?? command[3]).split(/[\\/]/).at(-1);
+      if (executable !== 'loopx' && executable !== 'loopx.exe') continue;
+    }
+    const match = ACTIVATION.exec(line);
+    if (match) clues.push({ goalId: match[1], kind: bootstrap ? 'bootstrap' : 'activation' });
   }
   return clues;
 }
 
-/** The Goal a session is on: the last one it activated. `all` lists every distinct Goal, oldest first. */
+function record(value: unknown): Record<string, unknown> | undefined {
+  return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
+}
+
+function userText(content: unknown): string[] {
+  if (typeof content === 'string') return [content];
+  if (!Array.isArray(content)) return [];
+  return content.flatMap((item: unknown) => {
+    const block = record(item);
+    return (block?.type === 'text' || block?.type === 'input_text') && typeof block.text === 'string' ? [block.text] : [];
+  });
+}
+
+/** A missing decoder cannot establish that an existing binding is stale. */
+function nativePromptTexts(row: Record<string, unknown>): string[] | undefined {
+  if (row.type === 'USER_INPUT' && typeof row.content === 'string') return [row.content];
+  if (row.type === 'SYSTEM_MESSAGE' && typeof row.content === 'string') {
+    const message = row.content.trim().replace(/^<SYSTEM_MESSAGE>\s*/, '').replace(/\s*<\/SYSTEM_MESSAGE>$/, '');
+    const scheduled = message.replace(SCHEDULED_MESSAGE, '');
+    return BOOTSTRAP.test(scheduled) ? [scheduled] : [];
+  }
+  // Antigravity tool/assistant records also carry a step index and source.
+  if (typeof row.step_index === 'number' && typeof row.source === 'string' &&
+      row.source !== 'USER' && row.source !== 'USER_EXPLICIT') return [];
+  if (row.type === 'response_item' || row.type === 'event_msg') {
+    const payload = record(row.payload);
+    if (typeof payload?.type !== 'string') return undefined;
+    if (payload.type === 'message' && payload.role === 'user') return userText(payload.content);
+    return payload.type === 'user_message' && typeof payload.message === 'string' ? [payload.message] : [];
+  }
+  if (row.type === 'user' || row.type === 'message') {
+    const message = record(row.message);
+    if (typeof message?.role !== 'string') return undefined;
+    return !row.isMeta && message.role === 'user' ? userText(message.content) : [];
+  }
+  return undefined;
+}
+
+/** Only complete native JSONL records can contribute an activation. */
+export function goalClues(text: string): { clues: GoalClue[]; understood: boolean } {
+  const clues: GoalClue[] = [];
+  let sawNativeRecord = false;
+  let undecodedClue = false;
+  for (const raw of text.split('\n')) {
+    const line = raw.trim();
+    if (!line) continue;
+    if (!line.startsWith('{') || !line.endsWith('}')) {
+      undecodedClue = true;
+      continue;
+    }
+    const mayNameGoal = line.includes('heartbeat-prompt') || line.includes('\\u');
+    if (!mayNameGoal && sawNativeRecord) continue;
+    try {
+      const row = record(JSON.parse(line));
+      const texts = row && nativePromptTexts(row);
+      if (texts === undefined) {
+        if (mayNameGoal) undecodedClue = true;
+        continue;
+      }
+      sawNativeRecord = true;
+      for (const prompt of texts) clues.push(...promptClues(prompt));
+    } catch {
+      undecodedClue = true;
+    }
+  }
+  return { clues, understood: sawNativeRecord && !undecodedClue };
+}
+
+/** The last Goal activated, with every distinct Goal in the order first seen. */
 export function lastGoal(clues: GoalClue[]): { goalId: string; kind: GoalClue['kind']; all: string[] } | null {
   const last = clues.at(-1);
   if (!last) return null;
-  const all = [...new Set(clues.map((c) => c.goalId))];
-  return { ...last, all };
+  return { ...last, all: [...new Set(clues.map((clue) => clue.goalId))] };
 }
 
 const HEAD_BYTES = 256 * 1024;
 const TAIL_BYTES = 4 * 1024 * 1024;
 
-/**
- * What of a session file is worth reading: the start (where the loader is first sent) and the end
- * (where the latest wake-up is), so one enormous transcript costs a bounded read. The first line
- * is returned apart, for the agent to say where the session came from.
- */
-export async function readSessionEnds(path: string): Promise<{ firstLine: string; text: string; mtimeMs: number } | null> {
-  let file;
+/** Use the whole file when possible, otherwise keep only whole records at both ends. */
+export async function readSessionEnds(path: string): Promise<{ firstLine: string; text: string; complete: boolean } | null> {
+  const file = await open(path, 'r').catch(() => null);
+  if (!file) return null;
   try {
-    file = await open(path, 'r');
-  } catch {
-    return null;
-  }
-  try {
-    const { size, mtimeMs } = await stat(path);
-    const head = Buffer.alloc(Math.min(size, HEAD_BYTES));
-    await file.read(head, 0, head.length, 0);
-    const headText = head.toString('utf8');
-    let text = headText;
-    if (size > HEAD_BYTES) {
-      const tailLen = Math.min(size - HEAD_BYTES, TAIL_BYTES);
-      const tail = Buffer.alloc(tailLen);
-      await file.read(tail, 0, tailLen, size - tailLen);
-      text += `\n${tail.toString('utf8')}`;
+    const before = await file.stat();
+    if (!before.isFile()) return null;
+    const complete = before.size <= HEAD_BYTES + TAIL_BYTES;
+    const read = async (size: number, position: number) => {
+      const bytes = Buffer.alloc(size);
+      const { bytesRead } = await file.read(bytes, 0, size, position);
+      return bytesRead === size ? bytes : null;
+    };
+    const head = await read(complete ? before.size : HEAD_BYTES, 0);
+    if (head === null) return null;
+    let text = head.toString('utf8');
+    const firstLine = text.split('\n', 1)[0];
+    if (!complete) {
+      // Read one byte of overlap to tell a line boundary from the middle of a record.
+      const tail = await read(TAIL_BYTES + 1, before.size - TAIL_BYTES - 1);
+      if (tail === null) return null;
+      const headEnd = head.lastIndexOf(10);
+      const tailStart = tail.indexOf(10);
+      text = (headEnd < 0 ? '' : head.subarray(0, headEnd + 1).toString('utf8')) +
+        (tailStart < 0 ? '' : tail.subarray(tailStart + 1).toString('utf8'));
     }
-    const newline = headText.indexOf('\n');
-    return { firstLine: newline < 0 ? headText : headText.slice(0, newline), text, mtimeMs };
+    const after = await file.stat();
+    if (after.size !== before.size || after.mtimeMs !== before.mtimeMs || after.ctimeMs !== before.ctimeMs) return null;
+    return { firstLine, text, complete };
   } finally {
     await file.close();
   }

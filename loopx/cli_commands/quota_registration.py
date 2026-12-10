@@ -54,6 +54,7 @@ def register_quota_command(
             "context-project",
             "context-hook",
             "context-config",
+            "context-prune",
             "replan-view",
             "monitor-poll",
             "scheduler-ack",
@@ -115,6 +116,10 @@ def register_quota_command(
             "Return the shell worker's scheduler facts as JSON from should-run, "
             "without starting a Turn or preparing model context."
         ),
+    )
+    quota_parser.add_argument(
+        "--settled-replan-turn-id",
+        help="Bind a read-only Codex App scheduler observation to a settled replan without starting a Turn.",
     )
     quota_parser.add_argument(
         "--verbose",
@@ -288,6 +293,7 @@ def register_quota_command(
     quota_parser.add_argument("--max-page-output-bytes", type=int,
         help="For JSON context-read, native should-run/context-project, progressive context-project --initial-read, "
              "or Turn-bound JSON spend-slot: optional positive output byte limit. "
+             "JSON context-read requires room for its smallest JSON failure frame and newline. "
              "Reader pages shrink at UTF-8 boundaries; oversized settlement diagnostics remain complete in a private immutable result with reader references. "
              "An insufficient metadata budget returns an error; this option does not enable native context continuity.")
     quota_parser.add_argument(
@@ -447,5 +453,25 @@ def register_quota_command(
         "--include-settlement",
         action="store_true",
         help="For `quota receipt`, also verify committed Todo completion settlement readback (default-off).",
+    )
+    quota_parser.add_argument(
+        "--drain",
+        action="store_true",
+        help="For `quota context-prune --execute`: run bounded sweeps repeatedly until eligible expired captures are drained.",
+    )
+    quota_parser.add_argument(
+        "--prune-min-age-seconds",
+        type=float,
+        help="For `quota context-prune`: minimum age in seconds before excess captures are eligible (default: 86400).",
+    )
+    quota_parser.add_argument(
+        "--prune-keep-recent",
+        type=int,
+        help="For `quota context-prune`: recent captures retained per prefix regardless of age (default: 64).",
+    )
+    quota_parser.add_argument(
+        "--prune-max-sweeps",
+        type=int,
+        help="For `quota context-prune --execute --drain`: maximum sweeps to execute in one invocation (default: 64).",
     )
     quota_parser.add_argument("--limit", type=int, default=5)

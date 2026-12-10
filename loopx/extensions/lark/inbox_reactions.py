@@ -147,29 +147,55 @@ def _load_turn_start_reads(inbox: Path) -> set[str]:
     return set(message_ids)
 
 
-def record_lark_inbox_turn_start_read(*, inbox: Path, message_id: str) -> bool:
-    """Record the first Agent-owned turn-start read independently of reactions."""
+def record_lark_inbox_turn_start_reads(
+    *, inbox: Path, message_ids: Sequence[str]
+) -> int:
+    """Batch-record first Agent-owned turn-start reads under one ledger lock."""
 
-    normalized = str(message_id or "").strip()
-    if not MESSAGE_ID_PATTERN.fullmatch(normalized):
-        raise ValueError("turn-start read requires a valid Lark message id")
+    normalized_ids: list[str] = []
+    seen: set[str] = set()
+    for raw_id in message_ids:
+        normalized = str(raw_id or "").strip()
+        if not MESSAGE_ID_PATTERN.fullmatch(normalized):
+            raise ValueError("turn-start read requires a valid Lark message id")
+        if normalized not in seen:
+            seen.add(normalized)
+            normalized_ids.append(normalized)
+    if not normalized_ids:
+        return 0
     path = _turn_start_reads_path(inbox)
     with exclusive_file_lock(path, operation="lark_inbox_turn_start_reads"):
-        message_ids = _load_turn_start_reads(inbox)
-        if normalized in message_ids:
-            return False
-        if not _captured_pending_message(inbox=inbox, message_id=normalized):
-            return False
-        message_ids.add(normalized)
+        existing = _load_turn_start_reads(inbox)
+        unrecorded = {mid for mid in normalized_ids if mid not in existing}
+        if not unrecorded:
+            return 0
+        processed = _load_processed(inbox / PROCESSED_STATE_FILENAME)
+        newly_recorded = _captured_pending_message_ids(
+            inbox=inbox,
+            candidate_ids=unrecorded,
+            processed=processed,
+        )
+        if not newly_recorded:
+            return 0
+        existing.update(newly_recorded)
         write_private_json_atomic(
             path,
             {
                 "schema_version": TURN_START_READS_SCHEMA_VERSION,
-                "message_ids": sorted(message_ids),
+                "message_ids": sorted(existing),
                 "updated_at": datetime.now(UTC).isoformat(),
             },
         )
-        return True
+        return len(newly_recorded)
+
+
+def record_lark_inbox_turn_start_read(*, inbox: Path, message_id: str) -> bool:
+    """Record the first Agent-owned turn-start read independently of reactions."""
+
+    return (
+        record_lark_inbox_turn_start_reads(inbox=inbox, message_ids=(message_id,))
+        == 1
+    )
 
 
 def lark_inbox_pending_turn_start_read_message_ids(*, inbox: Path) -> list[str]:
@@ -178,15 +204,14 @@ def lark_inbox_pending_turn_start_read_message_ids(*, inbox: Path) -> list[str]:
     path = _turn_start_reads_path(inbox)
     with exclusive_file_lock(path, operation="lark_inbox_turn_start_reads"):
         message_ids = _load_turn_start_reads(inbox)
+        if not message_ids:
+            return []
         processed = _load_processed(inbox / PROCESSED_STATE_FILENAME)
-        captured = {
-            str(event["message_id"])
-            for event_path in (inbox.glob("*.json") if inbox.is_dir() else [])
-            if event_path.name != PROCESSED_STATE_FILENAME
-            if (event := _event_from_file(event_path)) is not None
-            if isinstance(event.get("message_id"), str)
-        }
-        pending = message_ids.intersection(captured).difference(processed)
+        pending = _captured_pending_message_ids(
+            inbox=inbox,
+            candidate_ids=message_ids,
+            processed=processed,
+        )
         if pending != message_ids:
             write_private_json_atomic(
                 path,
@@ -521,14 +546,47 @@ def _delete_reaction(
     )
 
 
+def _captured_pending_message_ids(
+    *, inbox: Path, candidate_ids: set[str], processed: set[str]
+) -> set[str]:
+    """Verify pending captured message IDs in O(|candidates|) via canonical files."""
+
+    targets = candidate_ids.difference(processed)
+    if not targets or not inbox.is_dir():
+        return set()
+    found: set[str] = set()
+    checked_paths: set[str] = set()
+    for mid in targets:
+        direct_name = f"{mid}.json"
+        direct = inbox / direct_name
+        if direct.is_file():
+            checked_paths.add(direct_name)
+            event = _event_from_file(direct)
+            if event is not None and event.get("message_id") == mid:
+                found.add(mid)
+    remaining = targets.difference(found)
+    if remaining:
+        for path in inbox.glob("*.json"):
+            if path.name == PROCESSED_STATE_FILENAME or path.name in checked_paths:
+                continue
+            event = _event_from_file(path)
+            if event is not None and event.get("message_id") in remaining:
+                mid = str(event["message_id"])
+                found.add(mid)
+                remaining.discard(mid)
+                if not remaining:
+                    break
+    return found
+
+
 def _captured_pending_message(*, inbox: Path, message_id: str) -> bool:
-    if message_id in _load_processed(inbox / PROCESSED_STATE_FILENAME):
-        return False
-    return any(
-        event.get("message_id") == message_id
-        for path in (inbox.glob("*.json") if inbox.is_dir() else [])
-        if path.name != PROCESSED_STATE_FILENAME
-        if (event := _event_from_file(path)) is not None
+    processed = _load_processed(inbox / PROCESSED_STATE_FILENAME)
+    return bool(
+        _captured_pending_message_ids(
+            inbox=inbox,
+            candidate_ids={message_id},
+            processed=processed,
+        )
     )
 
 

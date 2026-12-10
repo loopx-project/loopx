@@ -10,6 +10,7 @@ from pathlib import Path
 import socket
 import stat
 import tempfile
+from typing import Any
 
 from ...hosts.capabilities import host_supports_capability
 from ..content_digest import BARE_SHA256_PATTERN
@@ -171,6 +172,16 @@ def read_turn_observation_text(path: Path) -> str:
 
 
 @dataclass(frozen=True)
+class LocalChatHostRunner:
+    """An in-process managed chat whose native client can read local capture files."""
+
+    run: Callable[[Mapping[str, Any]], dict[str, Any]]
+
+    def __call__(self, request: Mapping[str, Any]) -> dict[str, Any]:
+        return self.run(request)
+
+
+@dataclass(frozen=True)
 class StagedTurnDecisionCapture:
     """Validated private IO, published only after the native start is admitted."""
 
@@ -206,6 +217,7 @@ class StagedTurnDecisionCapture:
 
 def stage_turn_decision_capture(
     plan: PayloadView, *, journal_path: Path, decision: PayloadView | None, existing_journal: bool,
+    local_capture_reader: bool = False,
 ) -> StagedTurnDecisionCapture:
     """Validate under the journal lock before admission, without publishing IO.
 
@@ -229,14 +241,15 @@ def stage_turn_decision_capture(
     host = plan.get("host")
     host_kind = host.get("kind") if isinstance(host, Mapping) else None
     reader_admitted = current and (
-        host_kind == "generic-cli"
-        or (isinstance(host_kind, str) and host_kind in ("codex-cli", "codex-app-server")
+        local_capture_reader or host_kind == "generic-cli"
+        or host_kind == "oar"
+        or (isinstance(host_kind, str) and host_kind in ("codex-cli", "codex-app-server", "dsh")
             and host_supports_capability(host_kind, "local_file_pointer_read"))
     )
     expected_byte_digest: str | None = None
     text = read_turn_observation_text(path) if existed else None
     if text is not None:
-        if reader_admitted and isinstance(capture, Mapping) and "sha256" in capture:
+        if current and isinstance(capture, Mapping) and "sha256" in capture:
             raw_digest = capture["sha256"]
             if (not isinstance(raw_digest, str)
                     or hashlib.sha256(text.encode("utf-8")).hexdigest() != raw_digest):
@@ -426,7 +439,7 @@ def context_capture_read_command(
     max_page_output_bytes: int | None = None, select: list[str] | None = None,
     selection_sha256: str | None = None, list_fields: bool = False, list_depth: int | None = None,
     initial_read: bool = False, reference_file: Path | None = None,
-    reader_argv: list[str] | None = None, compact: bool = False,
+    reader_argv: list[str] | None = None, compact: bool = False, output_format: str = "json",
 ) -> str:
     from ...command_invocation import loopx_cli_argv
     from ...install_contract import render_host_cli_command
@@ -437,7 +450,7 @@ def context_capture_read_command(
             max_page_output_bytes = NATIVE_CONTEXT_PAGE_OUTPUT_BYTES
     route = reader_argv if reader_argv is not None else loopx_cli_argv()
     return render_host_cli_command([
-        *route, "--format", "json", "quota", "context-read",
+        *route, "--format", output_format, "quota", "context-read",
         *(["--reference-file", str(reference_file)] if reference_file is not None
           else ["--capture-file", str(path), "--capture-sha256", digest]),
         *(["--offset", str(offset)] if offset or not compact else []),
@@ -585,7 +598,13 @@ def capture_context_projection(
     }
 
 
-def capture_context_recovery(value: PayloadView, *, runtime_root: Path, index_and_select: bool = True) -> Payload:
+def capture_context_recovery(
+    value: PayloadView,
+    *,
+    runtime_root: Path,
+    index_and_select: bool = True,
+    before_allocate: Callable[[Path, Path, PayloadView], None] | None = None,
+) -> Payload:
     """Publish exact write-time facts through the existing generic file reader.
 
     This does not present a delta, advance a native baseline or rerun admission.
@@ -609,6 +628,11 @@ def capture_context_recovery(value: PayloadView, *, runtime_root: Path, index_an
                 raise ValueError("machine context transport requires a private physical directory owned by this user") from error
         else:
             protect_private_path(root, directory=True)
+        if before_allocate is not None:
+            try:
+                before_allocate(root, runtime_root, value)
+            except Exception:  # noqa: BLE001 - best-effort pre-allocation pruning is non-blocking.
+                pass
         directory = Path(tempfile.mkdtemp(prefix="recovery-", dir=root))
         protect_private_path(directory, directory=True)
         reference = capture_context_projection(value, directory=directory, filename="required-context.json")

@@ -35,6 +35,7 @@ CASES = (
     ({"replan_obligation_id": "r1"}, "autonomous_replan"),
     ({"request_subject": {"request_id": "a" * 64, "request_revision": 1,
                           "request_digest": "b" * 64, "execution_scope_sha256": "c" * 64}}, "request"),
+    ({"work_lane_obligation_id": "work_lane-0123456789abcdef"}, "work_lane"),
     ({}, "unbound"),
 )
 
@@ -78,6 +79,7 @@ def test_the_python_bridge_reaches_the_same_builder(probe: dict, expected: str) 
         todo_id=probe.get("todo_id"),
         replan_obligation_id=probe.get("replan_obligation_id"),
         request_subject=probe.get("request_subject"),
+        work_lane_obligation_id=probe.get("work_lane_obligation_id"),
     )
     assert identity.binding_kind is SettlementBindingKind(expected)
 
@@ -123,12 +125,16 @@ def test_the_witness_refuses_a_value_set_it_does_not_cover() -> None:
 
 def test_the_wire_payload_shape_is_recorded_rather_than_assumed() -> None:
     """``binding_kind`` is not on every payload; changing that must be visible."""
-    todo, replan, request, unbound = _run_probe([probe for probe, _ in CASES])
+    todo, replan, request, work_lane, unbound = _run_probe([probe for probe, _ in CASES])
     assert todo["payload_schema_version"] == "quota_settlement_identity_v0"
     assert todo["payload_has_binding_kind"] is False
     assert unbound["payload_schema_version"] == "quota_settlement_identity_v0"
     assert unbound["payload_has_binding_kind"] is False
     assert replan["payload_schema_version"] == "quota_settlement_identity_v1"
     assert replan["payload_has_binding_kind"] is True
+    assert request["payload_schema_version"] == "quota_settlement_identity_v1"
+    assert request["payload_has_binding_kind"] is True
+    assert work_lane["payload_schema_version"] == "quota_settlement_identity_v1"
+    assert work_lane["payload_has_binding_kind"] is True
     assert request["payload_schema_version"] == "quota_settlement_identity_v1"
     assert request["payload_has_binding_kind"] is True

@@ -6,7 +6,7 @@ from collections.abc import Callable, Mapping, Sequence
 import inspect
 import math
 from pathlib import Path
-from typing import Protocol
+from typing import Protocol, cast
 
 from ...chat_store import _atomic_write_json
 from ...control_plane.runtime.time import now_utc
@@ -87,18 +87,301 @@ def _read_pending_inbox_items(
         raise RuntimeError("steward monitor inbox signal temporarily unavailable") from exc
 
 
+def _normalize_repo_slug(raw_slug: object) -> str | None:
+    """Validate a canonical owner/repo slug (rejecting path traversal segments)."""
+    if not isinstance(raw_slug, str):
+        return None
+    slug = raw_slug.strip()
+    if not _REPO_PATTERN.fullmatch(slug):
+        return None
+    owner, repo = slug.split("/", 1)
+    if owner in {".", ".."} or repo in {".", ".."}:
+        return None
+    return slug
+
+
+def _configured_repository_slugs(
+    todo: Mapping[str, object],
+    signal_scope: Mapping[str, object] | None,
+) -> tuple[list[str], bool]:
+    """Resolve ordered GitHub owner/repo slugs and whether signal_scope.repositories was explicit."""
+    if isinstance(signal_scope, Mapping):
+        raw_repos = signal_scope.get("repositories")
+        if isinstance(raw_repos, Sequence) and not isinstance(raw_repos, (str, bytes)):
+            slugs: list[str] = []
+            seen: set[str] = set()
+            for entry in raw_repos:
+                slug = _normalize_repo_slug(entry)
+                if slug is None:
+                    raise ValueError(f"invalid signal_scope.repositories entry: {entry!r}")
+                if slug not in seen:
+                    seen.add(slug)
+                    slugs.append(slug)
+            if not slugs:
+                raise ValueError("signal_scope.repositories must be a non-empty list")
+            return sorted(slugs), True
+    repo_slug = _github_repo_slug(todo.get("task_repository"))
+    return ([repo_slug], False) if repo_slug else ([], False)
+
+
+def _observe_single_repository(
+    repo_slug: str,
+    observe_github_prs: Callable[..., dict[str, object]],
+    *,
+    backfill_comments: bool,
+) -> dict[str, object]:
+    if backfill_comments and _accepts_backfill_comments(observe_github_prs):
+        return observe_github_prs(repo_slug, backfill_comments=True)
+    return observe_github_prs(repo_slug)
+
+
+def _pr_sort_key(item: Mapping[str, object]) -> tuple[str, int, str]:
+    repo = str(item.get("repository") or "")
+    raw_number = item.get("number")
+    number = raw_number if isinstance(raw_number, int) and not isinstance(raw_number, bool) else -1
+    head = str(item.get("headRefOid") or "")
+    return (repo, number, head)
+
+
 def _read_repository_snapshot(
     todo: Mapping[str, object],
     signal_scope: Mapping[str, object] | None,
     observe_github_prs: Callable[..., dict[str, object]],
 ) -> dict[str, object] | None:
-    repo_slug = _github_repo_slug(todo.get("task_repository"))
-    if not repo_slug:
+    repo_slugs, explicit_repositories = _configured_repository_slugs(todo, signal_scope)
+    if not repo_slugs:
         return None
     backfill_comments = _signal_scope_uses_stalled_age(signal_scope)
-    if backfill_comments and _accepts_backfill_comments(observe_github_prs):
-        return observe_github_prs(repo_slug, backfill_comments=True)
-    return observe_github_prs(repo_slug)
+    if not explicit_repositories and len(repo_slugs) == 1:
+        return _observe_single_repository(
+            repo_slugs[0],
+            observe_github_prs,
+            backfill_comments=backfill_comments,
+        )
+    aggregated_items: list[dict[str, object]] = []
+    repository_statuses: list[dict[str, object]] = []
+    any_unavailable = False
+    any_truncated = False
+    latest_observed_at: str | None = None
+    for slug in repo_slugs:
+        snapshot = _observe_single_repository(
+            slug,
+            observe_github_prs,
+            backfill_comments=backfill_comments,
+        )
+        if not isinstance(snapshot, Mapping):
+            any_unavailable = True
+            repository_statuses.append({"repository": slug, "status": "unavailable", "truncated": False, "count": 0})
+            continue
+        status = str(snapshot.get("status") or "ok")
+        truncated = snapshot.get("truncated") is True
+        raw_items = snapshot.get("items")
+        obs_at = snapshot.get("observed_at")
+        if isinstance(obs_at, str) and obs_at and (latest_observed_at is None or obs_at > latest_observed_at):
+            latest_observed_at = obs_at
+        if status == "unavailable" or truncated or not isinstance(raw_items, list):
+            if status == "unavailable" or not isinstance(raw_items, list):
+                any_unavailable = True
+            if truncated:
+                any_truncated = True
+            repository_statuses.append(
+                {
+                    "repository": slug,
+                    "status": "unavailable" if (status == "unavailable" or not isinstance(raw_items, list)) else status,
+                    "truncated": truncated,
+                    "count": len(raw_items) if isinstance(raw_items, list) else 0,
+                }
+            )
+            continue
+        count = 0
+        for raw_item in raw_items:
+            if isinstance(raw_item, Mapping):
+                aggregated_items.append({**{str(k): v for k, v in raw_item.items()}, "repository": slug})
+                count += 1
+        repository_statuses.append(
+            {
+                "repository": slug,
+                "status": status,
+                "truncated": False,
+                "count": count,
+            }
+        )
+    aggregated_items.sort(key=_pr_sort_key)
+    result: dict[str, object] = {
+        "status": "unavailable" if any_unavailable else "ok",
+        "truncated": any_truncated,
+        "repositories": repo_slugs,
+        "repository_statuses": repository_statuses,
+        "items": [] if any_unavailable else aggregated_items,
+    }
+    if len(repo_slugs) == 1:
+        result["repository"] = repo_slugs[0]
+    if latest_observed_at is not None:
+        result["observed_at"] = latest_observed_at
+    return result
+
+
+_MAX_DELEGATION_SCAN_ROWS = 120
+_DELEGATION_PAGE_SIZE = 12
+
+
+def _extract_open_user_gate_goal_ids(context: Mapping[str, object]) -> list[str]:
+    """Identify authorized Goals currently exposing an open Owner user_gate."""
+    raw_goals = context.get("goals")
+    if not isinstance(raw_goals, Sequence) or isinstance(raw_goals, (str, bytes)):
+        return []
+    closed_statuses = {"done", "completed", "cancelled", "superseded"}
+    gate_kinds = {"user_gate", "user_action", "approval_required", "owner_gate"}
+    flagged: set[str] = set()
+    for raw_goal in raw_goals:
+        if not isinstance(raw_goal, Mapping):
+            continue
+        gid = raw_goal.get("goal_id")
+        if not isinstance(gid, str) or not gid.strip():
+            continue
+        attention = raw_goal.get("attention")
+        raw_items: object = (
+            attention.get("items")
+            if isinstance(attention, Mapping)
+            else attention
+        )
+        if not isinstance(raw_items, Sequence) or isinstance(raw_items, (str, bytes)):
+            continue
+        for item in raw_items:
+            if not isinstance(item, Mapping):
+                continue
+            status = str(item.get("status") or "").strip().lower()
+            if status in closed_statuses:
+                continue
+            kind = str(item.get("kind") or "").strip().lower()
+            task_class = str(item.get("task_class") or "").strip().lower()
+            action_kind = str(item.get("action_kind") or "").strip().lower()
+            role = str(item.get("role") or "").strip().lower()
+            if (
+                kind in gate_kinds
+                or task_class == "user_action"
+                or action_kind == "user_gate"
+                or role == "user"
+            ):
+                flagged.add(gid.strip())
+                break
+    return sorted(flagged)
+
+
+def _read_delegation_snapshot(
+    *,
+    runtime_root: Path,
+    registry_path: Path | None,
+    actor: Mapping[str, object],
+    context: Mapping[str, object],
+    signal_scope: Mapping[str, object] | None,
+    session_scope_for_actor: _SessionScopeFn,
+    observed_at: str,
+) -> dict[str, object] | None:
+    """Collect outgoing steward delegation receipts via manager_context.tracking.
+
+    Fails closed by returning status='unavailable' on transient read errors so
+    observeStewardSignalMonitor never overwrites the last verified hash or wakes
+    the model spuriously.
+    """
+    if not isinstance(signal_scope, Mapping) or not isinstance(
+        signal_scope.get("delegation_filter"), Mapping
+    ):
+        return None
+    if not isinstance(registry_path, Path):
+        return {
+            "status": "unavailable",
+            "truncated": False,
+            "items": [],
+            "error": "delegation_tracking_unavailable",
+        }
+    from ..manager_context.inspection import handoff_receipt_readbacks
+    from ..manager_context.tracking import query as tracking_query
+
+    query_fn = cast(Callable[..., Mapping[str, object]], tracking_query)
+    readbacks_fn = cast(
+        Callable[[Path, Path, Sequence[Mapping[str, object]]], Sequence[Mapping[str, object]]],
+        handoff_receipt_readbacks,
+    )
+
+    actor_goal_id = str(actor.get("goal_id") or "")
+    try:
+        scoped_goals = session_scope_for_actor(actor)
+        if scoped_goals is None:
+            raw_goals = context.get("goals")
+            scoped_goals = [
+                str(row["goal_id"])
+                for row in (raw_goals if isinstance(raw_goals, Sequence) else [])
+                if isinstance(row, Mapping) and isinstance(row.get("goal_id"), str)
+            ]
+        target_goal_ids = sorted(
+            {gid for gid in scoped_goals if isinstance(gid, str) and gid and gid != actor_goal_id}
+        )
+        open_user_gate_goal_ids = _extract_open_user_gate_goal_ids(context)
+        if not target_goal_ids:
+            return {
+                "status": "ok",
+                "truncated": False,
+                "observed_at": observed_at,
+                "open_user_gate_goal_ids": open_user_gate_goal_ids,
+                "coverage": {"scan_complete": True, "unreadable": 0},
+                "items": [],
+            }
+        items: list[dict[str, object]] = []
+        offset = 0
+        matched = 0
+        scan_complete = True
+        unreadable = 0
+        latest_observed_at = observed_at
+        while offset < _MAX_DELEGATION_SCAN_ROWS:
+            page_result = query_fn(
+                runtime_root,
+                registry_path,
+                goal_ids=target_goal_ids,
+                owner_scope=True,
+                channel_id=None,
+                offset=offset,
+                limit=_DELEGATION_PAGE_SIZE,
+            )
+            if not isinstance(page_result, Mapping):
+                raise TypeError("delegation tracking query returned invalid payload")
+            raw_rows = page_result.get("rows")
+            if not isinstance(raw_rows, list):
+                raise TypeError("delegation tracking rows must be a list")
+            raw_matched = page_result.get("matched")
+            matched = raw_matched if isinstance(raw_matched, int) and not isinstance(raw_matched, bool) else 0
+            coverage = page_result.get("coverage")
+            if isinstance(coverage, Mapping):
+                if coverage.get("scan_complete") is False:
+                    scan_complete = False
+                raw_unreadable = coverage.get("unreadable")
+                if isinstance(raw_unreadable, int) and raw_unreadable > unreadable:
+                    unreadable = raw_unreadable
+            obs_at = page_result.get("observed_at")
+            if isinstance(obs_at, str) and obs_at:
+                latest_observed_at = obs_at
+            enriched = readbacks_fn(runtime_root, registry_path, raw_rows)
+            for row in enriched:
+                if isinstance(row, Mapping):
+                    items.append({str(k): v for k, v in row.items()})
+            offset += len(raw_rows)
+            if not raw_rows or offset >= matched:
+                break
+        return {
+            "status": "ok",
+            "truncated": matched > _MAX_DELEGATION_SCAN_ROWS,
+            "observed_at": latest_observed_at,
+            "open_user_gate_goal_ids": open_user_gate_goal_ids,
+            "coverage": {"scan_complete": scan_complete, "unreadable": unreadable},
+            "items": items,
+        }
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError):
+        return {
+            "status": "unavailable",
+            "truncated": False,
+            "items": [],
+            "error": "delegation_tracking_unavailable",
+        }
 
 
 def _persist_signal_snapshot(
@@ -137,6 +420,16 @@ def _persist_signal_snapshot(
             **(
                 {"approval_source_buckets": observation["approval_source_buckets"]}
                 if isinstance(observation.get("approval_source_buckets"), Mapping)
+                else {}
+            ),
+            **(
+                {"delegation_buckets": observation["delegation_buckets"]}
+                if isinstance(observation.get("delegation_buckets"), Mapping)
+                else {}
+            ),
+            **(
+                {"delegation_summary": observation["delegation_summary"]}
+                if isinstance(observation.get("delegation_summary"), Mapping)
                 else {}
             ),
             "observed_at": observed_at,
@@ -219,12 +512,24 @@ def collect_signal_monitor(
     )
     repo_snapshot = _read_repository_snapshot(todo, signal_scope, observe_github_prs)
     observed_at = now_utc().isoformat()
+    raw_registry_path = getattr(controller, "registry_path", None)
+    delegation_snapshot = _read_delegation_snapshot(
+        runtime_root=runtime_root,
+        registry_path=raw_registry_path if isinstance(raw_registry_path, Path) else None,
+        actor=actor,
+        context=context,
+        signal_scope=signal_scope,
+        session_scope_for_actor=session_scope_for_actor,
+        observed_at=observed_at,
+    )
     signal_request: dict[str, object] = {
         "portfolio_observation": portfolio,
         "inbox_items": inbox_items,
         "repository_snapshot": repo_snapshot,
         "previous_hash": todo.get("result_hash"),
     }
+    if delegation_snapshot is not None:
+        signal_request["delegation_snapshot"] = delegation_snapshot
     if signal_scope is not None:
         signal_request["signal_scope"] = signal_scope
         signal_request["observed_at"] = observed_at

@@ -16,10 +16,10 @@ from pathlib import Path
 from . import __version__, doctor_git
 from .command_invocation import resolve_command_path
 from .control_plane.runtime.promotion_readiness import (
-    PROMOTION_READINESS_CLASSIFICATION,
-    PROMOTION_READINESS_RUNTIME_INDEX,
+    PROMOTION_READINESS_CLASSIFICATIONS as PROMOTION_READINESS_CLASSIFICATIONS,
+    add_promotion_readiness_freshness,
+    latest_promotion_readiness_event,
 )
-from .control_plane.runtime.time import chronology_key
 from .install_contract import (
     NO_CLONE_INSTALL_URL,
     local_install_command,
@@ -29,6 +29,8 @@ from .install_contract import (
 from .paths import configured_runtime_route, default_runtime_route, global_registry_path
 from .python_install_owner import (
     PythonInstallOwner,
+    SPLIT_UPDATE_GUIDANCE,
+    core_upgrade_requires_matched_release,
     distribution_record_path,
     installed_loopx_distribution,
     python_distribution_upgrade_command,
@@ -47,10 +49,6 @@ from .skill_install_readback import (
 )
 
 
-PROMOTION_READINESS_CLASSIFICATIONS = {
-    PROMOTION_READINESS_CLASSIFICATION,
-}
-PROMOTION_READINESS_FRESHNESS_HOURS = 24
 INSTALL_FRESHNESS_STALE_HOURS = 168
 RELEASE_ID_TIMESTAMP_RE = re.compile(r"^\d{8}T\d{6}Z$")
 REQUIRED_INSTALLED_SKILL_PHRASES = {
@@ -224,6 +222,7 @@ def python_distribution_install(module_path: Path) -> dict[str, Any]:
         return {"available": False}
     installer = (installed.read_text("INSTALLER") or "").strip() or "unknown"
     owner = resolve_python_install_owner(default_installer=installer, prefix=Path(sys.prefix))
+    is_core = getattr(installed, "name", "loopx") == "loopx-core"
     return {
         "available": True,
         "kind": "python_distribution",
@@ -231,8 +230,8 @@ def python_distribution_install(module_path: Path) -> dict[str, Any]:
         "installer": owner.manager,
         "installer_environment": owner.environment,
         "root": str(Path(cast(Path, installed.locate_file(""))).resolve()),
-        **({"distribution_name": "loopx-core"}
-           if getattr(installed, "name", "loopx") == "loopx-core" else {}),
+        **({"distribution_name": "loopx-core",
+            "requires_matched_release": core_upgrade_requires_matched_release()} if is_core else {}),
     }
 
 
@@ -377,12 +376,18 @@ def build_install_freshness(
         str(distribution_install.get("installer") or "unknown"),
         distribution_install.get("installer_environment"),
     ) if distribution_install else None
-    upgrade_command = python_distribution_upgrade_command(
-        owner=distribution_owner,
-        python_executable=sys.executable,
-        doctor_command=f"loopx doctor{doctor_agent_arg}",
-        distribution_name=str((distribution_install or {}).get("distribution_name") or "loopx"),
-    ) if distribution_owner else no_clone_command
+    distribution_name = str((distribution_install or {}).get("distribution_name") or "loopx")
+    matched_release = (distribution_install or {}).get("requires_matched_release")
+    requires_matched_release = matched_release is True
+    upgrade_command: str | None = no_clone_command
+    if distribution_owner:
+        upgrade_command = None if requires_matched_release else python_distribution_upgrade_command(
+            owner=distribution_owner,
+            python_executable=sys.executable,
+            doctor_command=f"loopx doctor{doctor_agent_arg}",
+            distribution_name=distribution_name,
+            standalone_core_qualified=matched_release is False,
+        )
     manifest_source_git_commit = manifest_source.get("git_commit")
     manifest_source_revision = (
         manifest_source_git_commit
@@ -447,6 +452,8 @@ def build_install_freshness(
         "release_id": release_id,
         "release_age_hours": age_hours,
         "upgrade_command": upgrade_command,
+        **({"upgrade_guidance": SPLIT_UPDATE_GUIDANCE + " Keep the current environment for rollback."}
+           if requires_matched_release else {}),
         "no_clone_upgrade_command": no_clone_command,
         "contributor_upgrade_command": contributor_upgrade_command,
         "doctor_after_upgrade": f"loopx doctor{doctor_agent_arg}",
@@ -505,72 +512,6 @@ def build_install_freshness(
         "manifest_archive_sha256": manifest_source.get("archive_sha256"),
         "manifest_skills_digest": manifest_skills.get("digest"),
     }
-
-
-def parse_event_time(value: Any) -> datetime | None:
-    if not value:
-        return None
-    text = str(value).strip()
-    if not text:
-        return None
-    if text.endswith("Z"):
-        text = text[:-1] + "+00:00"
-    try:
-        parsed = datetime.fromisoformat(text)
-    except ValueError:
-        return None
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=timezone.utc)
-    return parsed.astimezone(timezone.utc)
-
-
-def add_promotion_readiness_freshness(
-    event: dict[str, Any],
-    *,
-    now: datetime | None = None,
-    freshness_hours: int = PROMOTION_READINESS_FRESHNESS_HOURS,
-) -> dict[str, Any]:
-    result = dict(event)
-    result["freshness_window_hours"] = freshness_hours
-    if not result.get("available"):
-        result.update(
-            {
-                "freshness_status": "missing",
-                "is_fresh": False,
-                "requires_readiness_run": True,
-                "age_seconds": None,
-                "age_hours": None,
-            }
-        )
-        return result
-
-    reference = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
-    generated_at = parse_event_time(result.get("generated_at"))
-    if generated_at is None:
-        result.update(
-            {
-                "freshness_status": "unknown",
-                "is_fresh": False,
-                "requires_readiness_run": True,
-                "age_seconds": None,
-                "age_hours": None,
-            }
-        )
-        return result
-
-    age_seconds = max(0, int((reference - generated_at).total_seconds()))
-    is_fresh = age_seconds <= freshness_hours * 3600
-    result.update(
-        {
-            "freshness_status": "fresh" if is_fresh else "stale",
-            "is_fresh": is_fresh,
-            "requires_readiness_run": not is_fresh,
-            "age_seconds": age_seconds,
-            "age_hours": round(age_seconds / 3600, 2),
-            "freshness_reference_time": reference.isoformat(),
-        }
-    )
-    return result
 
 
 def skill_has_required_phrases(skill_path: Path, phrases: tuple[str, ...]) -> bool:
@@ -652,142 +593,6 @@ def optional_installation_script_check(
             else "not applicable: Python package installs do not include release installer scripts"
         ),
     }
-
-
-def _promotion_goal_segment(goal_id: object) -> str | None:
-    segment = str(goal_id or "").strip()
-    if not segment or segment in {".", ".."} or "/" in segment or "\\" in segment:
-        return None
-    return segment
-
-
-def _promotion_artifact_exists(
-    raw_path: object,
-    *,
-    extension: str,
-    runtime_root: Path,
-    goal_id: str | None,
-) -> bool:
-    """Stored path, or the same-named regular file copied into this goal's runs."""
-
-    text = str(raw_path or "")
-    path = Path(text)
-    # Path("") is ".", so a missing path still probes the working directory.
-    # That matches the previous ``Path(stored).exists()`` check.
-    if str(path):
-        try:
-            if path.exists():
-                return True
-        except (OSError, RuntimeError):
-            # A historical path can name an account that does not exist here.
-            # It is evidence of missing promotion output, not a doctor failure.
-            pass
-    segment = _promotion_goal_segment(goal_id)
-    stored = text.strip()
-    if segment is None or not stored:
-        return False
-    from .control_plane.quota.ledger_readback import relocated_run_artifact_path
-
-    runs_dir = runtime_root / "goals" / segment / "runs"
-    return relocated_run_artifact_path(runs_dir, segment, stored, extension) is not None
-
-
-def latest_promotion_readiness_event(runtime_root: Path, goal_id: str | None = None) -> dict[str, Any]:
-    goals_dir = runtime_root / "goals"
-    runtime_index = runtime_root / PROMOTION_READINESS_RUNTIME_INDEX
-    goals_exists = _path_exists(goals_dir)
-    runtime_index_is_file = _path_is_file(runtime_index)
-    if not goals_exists and not runtime_index_is_file:
-        return {
-            "available": False,
-            "runtime_root": str(runtime_root),
-            "reason": "promotion readiness ledger does not exist",
-        }
-
-    runtime_matches: list[dict[str, Any]] = []
-    legacy_matches: list[dict[str, Any]] = []
-    indexes: list[tuple[Path, str | None, str]] = []
-    if runtime_index_is_file:
-        indexes.append((runtime_index, None, "runtime_release_ledger"))
-    if goals_exists:
-        index_glob = f"{goal_id}/runs/index.jsonl" if goal_id else "*/runs/index.jsonl"
-        indexes.extend(
-            (path, path.parent.parent.name, "goal_run_history_legacy")
-            for path in goals_dir.glob(index_glob)
-        )
-    for index_path, current_goal_id, source in indexes:
-        try:
-            lines = index_path.read_text(encoding="utf-8").split("\n")
-        except OSError:
-            continue
-        for line in lines:
-            if not line.strip():
-                continue
-            try:
-                item = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if not isinstance(item, dict):
-                continue
-            classification = str(item.get("classification") or "")
-            if classification not in PROMOTION_READINESS_CLASSIFICATIONS:
-                continue
-            target_matches = (
-                runtime_matches if source == "runtime_release_ledger" else legacy_matches
-            )
-            # Legacy indexes live under goals/<id>/runs. A release-ledger row
-            # remaps only when its own goal id and path use that same shape.
-            remap_goal_id = current_goal_id or _promotion_goal_segment(item.get("goal_id"))
-            target_matches.append(
-                {
-                    "available": True,
-                    "source": source,
-                    "goal_id": str(item.get("goal_id") or current_goal_id or "") or None,
-                    "generated_at": item.get("generated_at"),
-                    "classification": classification,
-                    "evidence_scope": item.get("evidence_scope") or (
-                        "goal_run_history" if current_goal_id else "runtime_release"
-                    ),
-                    "dashboard_readiness": item.get("dashboard_readiness"),
-                    "delivery_batch_scale": item.get("delivery_batch_scale"),
-                    "delivery_outcome": item.get("delivery_outcome"),
-                    "recommended_action": item.get("recommended_action"),
-                    "json_exists": _promotion_artifact_exists(
-                        item.get("json_path"),
-                        extension=".json",
-                        runtime_root=runtime_root,
-                        goal_id=remap_goal_id,
-                    ),
-                    "markdown_exists": _promotion_artifact_exists(
-                        item.get("markdown_path"),
-                        extension=".md",
-                        runtime_root=runtime_root,
-                        goal_id=remap_goal_id,
-                    ),
-                }
-            )
-        if runtime_matches:
-            break
-
-    matches = runtime_matches or legacy_matches
-    if not matches:
-        return {
-            "available": False,
-            "runtime_root": str(runtime_root),
-            "goal_id": goal_id,
-            "reason": (
-                f"no canary promotion readiness run found for `{goal_id}`"
-                if goal_id
-                else "no canary promotion readiness run found"
-            ),
-        }
-    matches.sort(
-        key=lambda item: chronology_key(item.get("generated_at")),
-        reverse=True,
-    )
-    latest = matches[0]
-    latest["runtime_root"] = str(runtime_root)
-    return latest
 
 
 def _oar_runtime_from_effect_readiness(
@@ -1233,10 +1038,17 @@ def collect_doctor(
         route_status=str(local_state_route["status"]),
     )
 
+    from .cli_commands.quota_context_prune import (
+        collect_context_delivery_storage_diagnostics,
+    )
+
     decision_context_capture = collect_capture_host_diagnostics(selected_runtime_root)
     verify_tree_packs_check, verify_tree_packs = collect_verify_tree_pack_doctor_diagnostics(
         selected_runtime_root,
         repo_root=repo_root,
+    )
+    context_delivery_storage = collect_context_delivery_storage_diagnostics(
+        selected_runtime_root
     )
     typescript_control_plane = collect_effect_runtime_readiness(deep=deep)
     oar_runtime = _oar_runtime_from_effect_readiness(typescript_control_plane)
@@ -1394,6 +1206,17 @@ def collect_doctor(
         },
         verify_tree_packs_check,
         {
+            "id": "context_delivery_storage_healthy",
+            "required": False,
+            "ok": bool(context_delivery_storage["healthy"]),
+            "detail": (
+                f"total_ephemeral={context_delivery_storage['total_ephemeral_count']} "
+                f"(top={context_delivery_storage['top_level_ephemeral_count']}, "
+                f"session_subdirs={context_delivery_storage['session_ephemeral_count']}, "
+                f"aged_excess={context_delivery_storage['aged_excess_estimate']})"
+            ),
+        },
+        {
             "id": "typescript_effect_runtime_ready",
             "required": typescript_runtime_required,
             "ok": bool(typescript_control_plane.get("ready")),
@@ -1463,6 +1286,7 @@ def collect_doctor(
         "global_registry_writability": global_registry_writability,
         "runtime_projection_routes": runtime_projection_routes,
         "decision_context_capture": decision_context_capture,
+        "context_delivery_storage": context_delivery_storage,
         "host_prompt_delivery": host_delivery_diagnosis,
         "typescript_control_plane": typescript_control_plane,
         "oar_runtime": oar_runtime,
@@ -1503,8 +1327,11 @@ def collect_doctor(
                     else (
                         "Run `loopx workflow-skills --install`, then "
                         "`loopx slash-commands --install`, and rerun doctor. "
-                        "Use the original package manager "
-                        f"({python_distribution.get('installer') or 'unknown installer'}) to upgrade this installation."
+                        + (
+                            install_freshness.get("upgrade_guidance")
+                            or "Use the original package manager "
+                            f"({python_distribution.get('installer') or 'unknown installer'}) to upgrade this installation."
+                        )
                     )
                 )
                 if python_distribution.get("available")
@@ -1687,6 +1514,17 @@ def render_doctor_markdown(payload: dict[str, Any]) -> str:
         f"- decision_context_capture_hosts_healthy: `{(payload.get('decision_context_capture') or {}).get('healthy')}`"
         f" (hosts=`{(payload.get('decision_context_capture') or {}).get('host_count')}`,"
         f" unhealthy=`{(payload.get('decision_context_capture') or {}).get('unhealthy_count')}`)",
+        *(
+            [
+                f"- context_delivery_storage_healthy: `{payload['context_delivery_storage'].get('healthy')}`"
+                f" (total=`{payload['context_delivery_storage'].get('total_ephemeral_count')}`,"
+                f" top=`{payload['context_delivery_storage'].get('top_level_ephemeral_count')}`,"
+                f" session_subdirs=`{payload['context_delivery_storage'].get('session_ephemeral_count')}`,"
+                f" aged_excess=`{payload['context_delivery_storage'].get('aged_excess_estimate')}`)"
+            ]
+            if isinstance(payload.get("context_delivery_storage"), dict)
+            else []
+        ),
         f"- user_local_bin_on_path: `{(payload.get('path') or {}).get('user_local_bin_on_path')}`",
         f"- python: `{(payload.get('python') or {}).get('executable')}`",
         f"- typescript_control_plane: `{typescript_control_plane.get('status')}`",
@@ -1809,12 +1647,17 @@ def render_doctor_markdown(payload: dict[str, Any]) -> str:
                 f"- manifest_source_freshness_relation: `{freshness.get('manifest_source_freshness_relation')}`",
                 f"- manifest_archive_sha256: `{freshness.get('manifest_archive_sha256')}`",
                 f"- manifest_skills_digest: `{freshness.get('manifest_skills_digest')}`",
+            ]
+        )
+        if freshness.get("upgrade_guidance"):
+            lines.append(f"- Upgrade: {freshness['upgrade_guidance']}")
+        else:
+            lines.extend([
                 "- upgrade_command:",
                 "```bash",
                 str(freshness.get("upgrade_command") or ""),
                 "```",
-            ]
-        )
+            ])
     if typescript_control_plane:
         lines.extend(
             [

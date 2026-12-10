@@ -21,6 +21,7 @@ const MUTATION_LOCK_POLL_MS = 25;
 const INVALID_LOCK_STALE_MS = 10_000;
 export const MUTATION_LOCK_TOKEN_MAX_LENGTH = 256;
 const INVALID_LOCK_CLAIM_TOKEN = "__invalid_lock_reclaim__";
+const MUTATION_OWNER_UTF8 = new TextDecoder("utf-8", {fatal: true, ignoreBOM: true});
 
 export interface MutationLockOwner {
   pid: number;
@@ -91,7 +92,7 @@ function processIsAlive(pid: number): boolean {
 
 async function readMutationLockOwner(path: string): Promise<MutationLockOwner | null> {
   try {
-    const payload: unknown = JSON.parse(await readFile(path, "utf8"));
+    const payload: unknown = JSON.parse(MUTATION_OWNER_UTF8.decode(await readFile(path)));
     if (
       typeof payload === "object" &&
       payload !== null &&
@@ -152,6 +153,10 @@ function mutationLockClaimPath(targetPath: string, token: string): string {
   const lockPath = `${targetPath}.ts-effect.lock`;
   const tokenDigest = createHash("sha256").update(token, "utf8").digest("hex");
   return `${lockPath}.claim.${tokenDigest}`;
+}
+
+function mutationLockAbandonmentPath(lockPath: string, token: string): string {
+  return `${lockPath}.abandoned.${createHash("sha256").update(token, "utf8").digest("hex")}`;
 }
 
 export async function mutationLockOwner(
@@ -252,7 +257,11 @@ async function reclaimStaleMutationLock(path: string): Promise<boolean> {
   const identity = await readFileIdentity(path);
   if (!identity) return false;
   const owner = await readMutationLockOwner(path);
-  if (owner && processIsAlive(owner.pid)) return false;
+  const abandonment = owner ? mutationLockAbandonmentPath(path, owner.token) : null;
+  const abandoned = abandonment !== null && await stat(abandonment).then(
+    (entry) => entry.isFile(), () => false,
+  );
+  if (owner && !abandoned && processIsAlive(owner.pid)) return false;
   if (!owner) {
     try {
       if (Date.now() - (await stat(path)).mtimeMs < INVALID_LOCK_STALE_MS) return false;
@@ -270,7 +279,7 @@ async function reclaimStaleMutationLock(path: string): Promise<boolean> {
   try {
     const current = await readMutationLockOwner(path);
     if (owner && (!current || current.token !== owner.token)) return false;
-    if (current && processIsAlive(current.pid)) return false;
+    if (current && !abandoned && processIsAlive(current.pid)) return false;
     if (!current) {
       try {
         if (Date.now() - (await stat(path)).mtimeMs < INVALID_LOCK_STALE_MS) {
@@ -298,6 +307,7 @@ async function reclaimStaleMutationLock(path: string): Promise<boolean> {
     }
   }
   await rm(stalePath, { force: true });
+  if (abandoned && abandonment) await rm(abandonment, { force: true }).catch(() => {});
   return true;
 }
 
