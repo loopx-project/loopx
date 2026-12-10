@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { CodexAppServerAdapter } from '../src/adapters/codex.js';
+import { piSessionKey, PiRpcAdapter } from '../src/adapters/pi.js';
 import { LoopxService } from '../src/adapters/loopx/service.js';
 import { LocalSessions } from '../src/local-sessions.js';
 import { goalClues, lastGoal, readSessionEnds } from '../src/session-classify.js';
@@ -510,3 +511,128 @@ for (const available of [true, false]) {
     }
   });
 }
+
+test('session-classify recognises Pi loopx_goal_activate tool calls and guided packets while rejecting temp fixtures', () => {
+  const piToolCall = JSON.stringify({
+    type: 'message',
+    message: {
+      role: 'assistant',
+      content: [
+        { type: 'toolCall', id: 'c1', name: 'loopx_goal_activate', arguments: { goal_id: 'g-pi-tool', registry_path: '/work/proj/.loopx/registry.json' } },
+      ],
+    },
+  });
+  const piGuided = JSON.stringify({
+    type: 'message',
+    message: {
+      role: 'user',
+      content: [
+        { type: 'text', text: JSON.stringify({ ok: true, schema_version: 'loopx_start_goal_guided_v0', goal_id: 'g-pi-guided', project: '/work/proj' }) },
+      ],
+    },
+  });
+  const piTemp = JSON.stringify({
+    type: 'message',
+    message: {
+      role: 'assistant',
+      content: [
+        { type: 'toolCall', id: 'c2', name: 'loopx_goal_activate', arguments: { goal_id: 'g-tmp', registry_path: '/tmp/test/.loopx/registry.json' } },
+      ],
+    },
+  });
+  assert.deepEqual(clues(piToolCall), [{ goalId: 'g-pi-tool', kind: 'activation' }]);
+  assert.deepEqual(clues(piGuided), [{ goalId: 'g-pi-guided', kind: 'activation' }]);
+  assert.deepEqual(clues(piTemp), []);
+});
+
+test('Pi sessions match Core path-digested bindings and .loopx/pi bridge state to bind existing Workbench threads into Loop', async () => {
+  const piBase = mkdtempSync(join(tmpdir(), 'pi-loopx-enrich-'));
+  const piConfigDir = join(piBase, 'pi-agent');
+  const piSessionDir = join(piConfigDir, 'sessions', '--goal-work--');
+  mkdirSync(piSessionDir, { recursive: true });
+  mkdirSync(join(goalRoot, '.loopx', 'pi'), { recursive: true });
+
+  const uuidCore = '01a2608e-dc8e-7067-b37e-84727cbb0e6a';
+  const fileCore = join(piSessionDir, `2026-12-10T15-25-05-038Z_${uuidCore}.jsonl`);
+  writeFileSync(fileCore, `${JSON.stringify({ type: 'session', version: 3, id: uuidCore, cwd: goalRoot })}\n${JSON.stringify({ type: 'message', message: { role: 'user', content: [{ type: 'text', text: 'continue' }] } })}\n`);
+  const keyCore = piSessionKey(fileCore);
+
+  const uuidBridge = '01a2608e-dc8e-7067-b37e-111111111111';
+  const fileBridge = join(piSessionDir, `2026-12-10T16-00-00-000Z_${uuidBridge}.jsonl`);
+  writeFileSync(fileBridge, `${JSON.stringify({ type: 'session', version: 3, id: uuidBridge, cwd: goalRoot })}\n${JSON.stringify({ type: 'message', message: { role: 'user', content: [{ type: 'text', text: 'check bridge' }] } })}\n`);
+  const keyBridge = piSessionKey(fileBridge);
+  writeFileSync(join(goalRoot, '.loopx', 'pi', `${keyBridge}.json`), JSON.stringify({
+    schemaVersion: 'loopx_pi_goal_bridge_v0',
+    directory: goalRoot,
+    goalId: 'g-text',
+    agentId: 'pi',
+    autoResume: false,
+    terminal: false,
+    pauseReason: 'user_prompt',
+    sessionKey: keyBridge,
+  }));
+
+  coreBindings.length = 0;
+  coreBindings.push({
+    host_surface: 'pi',
+    session_id: keyCore,
+    goal_id: 'g-core',
+    goal_title: 'LoopX Core Goal',
+    agent_id: 'edgebench-analysis-20261004',
+  });
+
+  const piAdapter = new PiRpcAdapter(['pi'], { PI_CODING_AGENT_DIR: piConfigDir });
+  const adapters = new Map([['pi', piAdapter]]);
+  const registry = join(mkdtempSync(join(tmpdir(), 'pi-loopx-reg-')), 'registry.json');
+  writeFileSync(registry, JSON.stringify({ goals: [{ id: 'g-core', repo: goalRoot }, { id: 'g-text', repo: goalRoot }] }));
+  const fake = fileURLToPath(new URL('./fixtures/fake-loopx.mjs', import.meta.url));
+  const service = new LoopxService({
+    dataDir: mkdtempSync(join(tmpdir(), 'pi-loopx-data-')),
+    core,
+    adapters: adapters as never,
+    dirs: { all: () => [root] } as never,
+    cli: { command: [process.execPath, fake], registry },
+  });
+  const announced: string[] = [];
+  const existingThread = { id: 'thread-bench-pi', agent: 'pi', cwd: goalRoot };
+  const threads = new Map<string, { id: string; agent: string; cwd: string }>([
+    [`pi/${uuidCore}`, existingThread],
+  ]);
+  service.attach({
+    threadOfSession: (agent: string, id: string) => threads.get(`${agent}/${id}`) ?? null,
+    importSession: async ({ agent, sessionId }: { agent: string; sessionId: string }) => {
+      const thread = { id: `thread-${sessionId}`, agent, cwd: goalRoot };
+      threads.set(`${agent}/${sessionId}`, thread);
+      return thread;
+    },
+    announceLoopx: (id: string) => announced.push(id),
+    autoHandover: { setOverride: () => {} },
+  } as never);
+  const local = new LocalSessions({
+    adapters: adapters as never,
+    workdirs: () => [root],
+    importedSessions: () => new Map([[uuidCore, 'pi']]),
+    coreManagedSessions: () => service.coreManagedUpstreamIds(),
+    instances: () => [{ id: 'pi', hidden: false, store: 'pi:' }],
+    enricher: new SessionEnricher(service.lookup()),
+    onScanned: () => service.syncSoon(() => local.all()),
+  });
+
+  await local.scan();
+  await service.syncSessions(local.all(), 0);
+
+  const coreRow = local.find(uuidCore)!;
+  assert.equal(coreRow.loopx?.basis, 'core');
+  assert.equal(coreRow.loopx?.source, 'pi');
+  assert.equal(coreRow.loopx?.goalId, 'g-core');
+
+  const bridgeRow = local.find(uuidBridge)!;
+  assert.equal(bridgeRow.loopx?.basis, 'content');
+  assert.equal(bridgeRow.loopx?.goalId, 'g-text');
+
+  // Existing Workbench Pi thread now receives LoopxBinding -> moves from "对话" into "Loop".
+  const bound = service.binding('thread-bench-pi');
+  assert.equal(bound?.goalId, 'g-core');
+  assert.equal(bound?.goalAgentId, 'pi');
+  assert.ok(announced.includes('thread-bench-pi'));
+});
