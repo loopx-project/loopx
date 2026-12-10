@@ -3891,6 +3891,8 @@ export const en: Messages = {
   'loopx.accept.tree.gatesSummary': (passed: number, total: number) => `Gates ${passed}/${total} passed`,
   'loopx.accept.tree.baseline': 'Baseline',
   'loopx.accept.tree.best': 'Verified best',
+  'loopx.accept.tree.historicalBest': 'Prior-basis best',
+  'loopx.accept.tree.historicalTag': 'prior basis',
   'loopx.accept.tree.unmeasured': 'Awaiting baseline',
   'loopx.accept.tree.m1Voided': (count: number) => `${count} reading(s) diagnostic-only (prerequisite gate failed)`,
   'loopx.accept.tree.badgeAbba': 'ABBA paired',

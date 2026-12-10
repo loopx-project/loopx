@@ -34,9 +34,14 @@ class GoalAcceptanceRequestMixin:
     def _send_error(self, message: str, *, status: int, error_code: str) -> None:
         raise NotImplementedError
 
+    def _inspect_mounted_verify_tree(self, *, runtime_root: Path, repo_root: Path | None, acceptance_contract: Any) -> dict[str, Any] | None:
+        return None
+
+    def _dispatch_capability_acceptance_action(self, *, action: str, goal_id: str, revision: str, body: dict[str, Any]) -> dict[str, Any] | None:
+        return None
+
     def _goal_acceptance_inspect(self) -> None:
         from .acceptance import inspect_goal_acceptance, load_goal_from_registry, public_goal_acceptance, goal_acceptance_route
-        from ...capabilities.machine_configuration.verify_tree_packs import build_mounted_verify_tree_explorer
 
         try:
             query = parse_qs(urlparse(self.path).query, keep_blank_values=True)
@@ -52,10 +57,10 @@ class GoalAcceptanceRequestMixin:
             goal = load_goal_from_registry(route["registry_path"], gid) or {}
             repo_val = goal.get("repo") or goal.get("project")
             repo_root = Path(str(repo_val)) if isinstance(repo_val, str) and repo_val.strip() else None
-            explorer = build_mounted_verify_tree_explorer(
-                self.server.runtime_root, repo_root=repo_root,
-                acceptance_contract=result.get("goal_acceptance_contract"), include_local_suites=True)
-            extra = {"mounted_verify_tree": explorer} if (explorer["external_packs"] or explorer["public_pack"]) else {}
+            explorer = self._inspect_mounted_verify_tree(
+                runtime_root=self.server.runtime_root, repo_root=repo_root,
+                acceptance_contract=result.get("goal_acceptance_contract"))
+            extra = {"mounted_verify_tree": explorer} if explorer else {}
             self._send_json({**result, "goal_id": gid, **extra})
         except (OSError, TypeError, ValueError, RuntimeError):
             self._send_error(
@@ -123,13 +128,11 @@ class GoalAcceptanceRequestMixin:
                     **common, expected_provider_revision=revision
                 )
             elif action == "bind-mounted-packs":
-                from ...capabilities.machine_configuration.verify_tree_packs import bind_mounted_verify_tree_packs_to_goal
-                op_id = body.get("operation_id")
-                if not isinstance(op_id, str) or not op_id:
-                    raise ValueError("bind-mounted-packs requires operation_id")
-                result = bind_mounted_verify_tree_packs_to_goal(
-                    registry_path=self.server.registry_path, runtime_root=self.server.runtime_root,
-                    goal_id=goal_id, expected_provider_revision=revision, operation_id=op_id)
+                dispatched = self._dispatch_capability_acceptance_action(
+                    action=str(action), goal_id=goal_id, revision=revision, body=body)
+                if dispatched is None:
+                    raise ValueError("unknown acceptance operation")
+                result = dispatched
             elif action in _TREE_ACTION_MAP:
                 document, operation_id = body.get("document"), body.get("operation_id")
                 if (document is not None and not isinstance(document, dict)) or not isinstance(operation_id, str) or not operation_id:

@@ -3889,6 +3889,8 @@ export const zh = {
   'loopx.accept.tree.gatesSummary': (passed: number, total: number) => `门禁 ${passed}/${total} 已通过`,
   'loopx.accept.tree.baseline': '基线',
   'loopx.accept.tree.best': '保优最优值',
+  'loopx.accept.tree.historicalBest': '历史旧口径最优',
+  'loopx.accept.tree.historicalTag': '历史旧口径',
   'loopx.accept.tree.unmeasured': '待首轮基线',
   'loopx.accept.tree.m1Voided': (count: number) => `${count} 次读数因前置门禁未过已作废（仅诊断）`,
   'loopx.accept.tree.badgeAbba': 'ABBA 同父配对',

@@ -3887,6 +3887,8 @@ export const ja: Messages = {
   'loopx.accept.tree.gatesSummary': (passed: number, total: number) => `ゲート ${passed}/${total} 合格`,
   'loopx.accept.tree.baseline': 'ベースライン',
   'loopx.accept.tree.best': '検証済み最良値',
+  'loopx.accept.tree.historicalBest': '旧基準の最良値',
+  'loopx.accept.tree.historicalTag': '旧基準',
   'loopx.accept.tree.unmeasured': '初回計測待ち',
   'loopx.accept.tree.m1Voided': (count: number) => `${count} 件の計測は前提ゲート未達のため無効（診断のみ）`,
   'loopx.accept.tree.badgeAbba': 'ABBA ペア計測',

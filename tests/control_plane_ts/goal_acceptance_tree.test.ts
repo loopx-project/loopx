@@ -793,4 +793,76 @@ test("Mixed-candidate batch matches sequential evaluation parity, rejects missin
   assert.ok(rolling.metrics[0]!.history.every((pt) => pt.status === "regressed" && pt.value === 10.0));
   assert.equal(rolling.metrics[0]!.ratchet.best_value, 1.0);
   assert.equal(rolling.metrics[0]!.ratchet.window_start_best_value, 1.0);
+
+  // 5. Tightening acceptance (evolve -> inspect -> diagnostic -> first qualified under new basis):
+  // Immediately separates prior-basis historical best (9 ms) from current-basis best (null / cold_start_ready)
+  // until the first candidate passes all current gates.
+  let transition = bootstrapAcceptanceTree({
+    goal_id: "basis-transition",
+    objective: "Reduce latency < 20ms",
+  });
+  const tMid = transition.metrics[0]!.id;
+  transition = evaluateAcceptanceTree(transition, {
+    candidate_ref: "cand-A",
+    gate_results: [
+      { gate_id: "gate.correctness_invariants", passed: true },
+      { gate_id: "gate.target_threshold", passed: true, observed_value: 9.0 },
+    ],
+    metric_readings: [{ metric_id: tMid, value: 9.0, candidate_ref: "cand-A", turn_index: 0 }],
+  });
+  assert.equal(transition.milestone_status, "ratchet_promoted");
+  assert.equal(transition.metrics[0]!.ratchet.best_value, 9.0);
+
+  const evolved = evolveAcceptanceTree(
+    transition,
+    {
+      append_gates: [
+        {
+          id: "gate.memory_ceiling",
+          title: "Peak RSS <= 256MB",
+          verdict: "passed", // self-reported passed on append must still be forced to unverified
+        },
+      ],
+    },
+    "antigravity-architect",
+  );
+  assert.equal(evolved.status, "applied");
+  const afterEvolve = evolved.tree;
+  assert.equal(afterEvolve.gates.find((g) => g.id === "gate.memory_ceiling")?.verdict, "unverified");
+  assert.equal(afterEvolve.milestone_status, "cold_start_ready");
+  assert.equal(afterEvolve.metrics[0]!.ratchet.best_value, null);
+  assert.equal(afterEvolve.metrics[0]!.ratchet.best_candidate_ref, null);
+  assert.equal(afterEvolve.metrics[0]!.ratchet.historical_best_value, 9.0);
+  assert.equal(afterEvolve.metrics[0]!.ratchet.historical_best_candidate_ref, "cand-A");
+  assert.equal(afterEvolve.metrics[0]!.history.length, 1);
+
+  const afterDiag = evaluateAcceptanceTree(afterEvolve, {
+    candidate_ref: "cand-B",
+    gate_results: [
+      { gate_id: "gate.correctness_invariants", passed: true },
+      { gate_id: "gate.target_threshold", passed: true, observed_value: 7.0 },
+      { gate_id: "gate.memory_ceiling", passed: false, counterexample_ref: "rss=310MB" },
+    ],
+    metric_readings: [{ metric_id: tMid, value: 7.0, candidate_ref: "cand-B", turn_index: 1 }],
+  });
+  assert.equal(afterDiag.milestone_status, "blocked_m1_prerequisite");
+  assert.equal(afterDiag.metrics[0]!.history.at(-1)?.status, "diagnostic_only");
+  assert.equal(afterDiag.metrics[0]!.ratchet.best_value, null);
+  assert.equal(afterDiag.metrics[0]!.ratchet.historical_best_value, 9.0);
+
+  const afterQual = evaluateAcceptanceTree(afterDiag, {
+    candidate_ref: "cand-C",
+    gate_results: [
+      { gate_id: "gate.correctness_invariants", passed: true },
+      { gate_id: "gate.target_threshold", passed: true, observed_value: 13.0 },
+      { gate_id: "gate.memory_ceiling", passed: true },
+    ],
+    metric_readings: [{ metric_id: tMid, value: 13.0, candidate_ref: "cand-C", turn_index: 2 }],
+  });
+  assert.equal(afterQual.milestone_status, "ratchet_promoted");
+  assert.equal(afterQual.metrics[0]!.history.at(-1)?.status, "promoted");
+  assert.equal(afterQual.metrics[0]!.ratchet.best_value, 13.0);
+  assert.equal(afterQual.metrics[0]!.ratchet.best_candidate_ref, "cand-C");
+  assert.equal(afterQual.metrics[0]!.ratchet.historical_best_value, 9.0);
+  assert.equal(afterQual.metrics[0]!.history.length, 3);
 });

@@ -1027,8 +1027,42 @@ def bind_mounted_verify_tree_packs_to_goal(
     return result
 
 
+class VerifyTreePacksAcceptanceHttpMixin:
+    """Capability-layer HTTP extension for ``GoalAcceptanceRequestMixin``."""
+
+    server: Any
+
+    def _inspect_mounted_verify_tree(
+        self, *, runtime_root: Path, repo_root: Path | None, acceptance_contract: Any
+    ) -> dict[str, Any] | None:
+        explorer = build_mounted_verify_tree_explorer(
+            runtime_root,
+            repo_root=repo_root,
+            acceptance_contract=acceptance_contract if isinstance(acceptance_contract, Mapping) else None,
+            include_local_suites=True,
+        )
+        return explorer if (explorer["external_packs"] or explorer["public_pack"]) else None
+
+    def _dispatch_capability_acceptance_action(
+        self, *, action: str, goal_id: str, revision: str, body: dict[str, Any]
+    ) -> dict[str, Any] | None:
+        if action == "bind-mounted-packs":
+            op_id = body.get("operation_id")
+            if not isinstance(op_id, str) or not op_id:
+                raise ValueError("bind-mounted-packs requires operation_id")
+            return bind_mounted_verify_tree_packs_to_goal(
+                registry_path=self.server.registry_path,
+                runtime_root=self.server.runtime_root,
+                goal_id=goal_id,
+                expected_provider_revision=revision,
+                operation_id=op_id,
+            )
+        return None
+
+
 __all__ = [
     "EXTERNAL_PACK_BINDINGS_RELATIVE_PATH",
+    "VerifyTreePacksAcceptanceHttpMixin",
     "VERIFY_TREE_PACKS_CAPABILITY_ID",
     "VERIFY_TREE_PACKS_CONTEXT_KIND",
     "VERIFY_TREE_PACKS_HOOK_ID",
