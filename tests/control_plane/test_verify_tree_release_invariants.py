@@ -985,6 +985,37 @@ def test_invariant_7_verify_tree_typescript_spine_and_anti_drift_guard() -> None
     assert bindings["loopx-core-deep"]["status"] == "skipped_unmounted_public_contributor"
 
 
+def test_verify_tree_frontier_blocks_metrics_when_a_transitive_behavior_gate_regresses() -> None:
+    script = """
+import assert from "node:assert/strict";
+import { LOOPX_VERIFY_TREE_PACK, projectVerifyTreeFrontier } from "./loopx/control_plane/verify_tree/index.ts";
+
+const pack = LOOPX_VERIFY_TREE_PACK;
+const projectBenchmark = (candidate) => projectVerifyTreeFrontier({ pack: candidate, maxItems: 32 })
+  .gap_frontier.find((item) => item.node_id === "B02");
+assert.equal(pack.benchmarks.find((node) => node.id === "B01").maturity, "qualified_on_main");
+assert.equal(projectBenchmark(pack).m1_unblocked, true);
+
+// B02 reaches SYS-2 only through B01 and reaches SYS-4 through both paths.
+for (const prerequisite of ["SYS-2", "SYS-4"]) {
+  const regressed = {
+    ...pack,
+    systemInvariants: pack.systemInvariants.map((node) =>
+      node.id === prerequisite ? { ...node, maturity: "candidate_in_review" } : node),
+  };
+  const metric = projectBenchmark(regressed);
+  assert.equal(metric.m1_unblocked, false);
+  assert.equal(metric.m1_priority_rank, 5);
+  assert.deepEqual(metric.blocking_prerequisite_ids, [prerequisite]);
+}
+"""
+    completed = subprocess.run(
+        ["node", "--no-warnings", "--input-type=module", "-e", script],
+        cwd=REPO_ROOT, capture_output=True, text=True, timeout=30, check=False,
+    )
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+
+
 @pytest.mark.parametrize("failure", [None, "execution", "checkout"])
 def test_local_verify_tree_workspace_cleans_up_without_touching_the_source(
     tmp_path: Path, failure: str | None
@@ -1314,6 +1345,19 @@ def test_domain_pack_tree_checks_manifest_binding_without_running_leaves(
       }};
       const badManifest = await runDomainPackOperator({{ ...input, manifest: null }}, host);
       assert.equal(badManifest.ok, false);
+      const group = {{ kind: "domain", id: "other-domain", title: "Other domain",
+                      journeyIds: [], benchmarkIds: [] }};
+      const structuralGate = {{
+        ...tree,
+        rootOutcome: {{ ...tree.rootOutcome, domainIds: [...tree.rootOutcome.domainIds, group.id] }},
+        domains: [...tree.domains, group],
+        journeys: [{{ ...tree.journeys[0], efficiencyGate: {{ metricSummary: "Cost",
+          hardPrerequisiteIds: [group.id], onPrerequisiteFailure: "diagnostic_only" }} }}],
+      }};
+      const invalidGate = validateDomainPackTree(manifest, structuralGate);
+      assert.equal(invalidGate.ok, false, "A structural Domain cannot qualify an efficiency gate");
+      assert.deepEqual(invalidGate.findings.map((finding) => [finding.code, finding.subject]),
+        [["BROKEN_NODE_REF", "journey"]]);
       const wrongBinding = await runDomainPackOperator({{
         ...input, tree: {{ ...tree, packId: "other.tree" }},
       }}, host);
