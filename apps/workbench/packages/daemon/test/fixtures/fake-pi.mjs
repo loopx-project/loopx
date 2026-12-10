@@ -283,6 +283,23 @@ rl.on('line', (line) => {
       const askBody = cmd.message
         .replace(/<loopx-context kind="(?:fork-anchor|forks)">[\s\S]*?<\/loopx-context>/g, '')
         .replace(/<loochat-(?:fork-anchor|forks)>[\s\S]*?<\/loochat-(?:fork-anchor|forks)>/g, '');
+      if (cmd.message === '/handled-noop') {
+        reply({ disposition: 'handled' });
+        return;
+      }
+      if (cmd.message.startsWith('/handled-followup')) {
+        running = true;
+        reply({ disposition: 'handled' });
+        setTimeout(() => {
+          out({ type: 'agent_start' });
+          out({ type: 'message_start', message: { role: 'assistant', timestamp: Date.now() } });
+          out({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: 'extension follow-up streamed' } });
+          out({ type: 'message_end', message: { role: 'assistant', stopReason: 'stop' } });
+          running = false;
+          out({ type: 'agent_settled', aborted: false });
+        }, 25);
+        return;
+      }
       if (cmd.message.startsWith('auto-compact')) {
         reply({ disposition: 'started' });
         const prefix = cmd.message.includes('legacy') ? 'auto_' : '';

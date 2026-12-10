@@ -403,7 +403,7 @@ class PiSession implements AgentSession {
   private firstTokenMs: number | undefined;
   private readonly pending = new Map<string, { resolve(v: any): void; reject(e: Error): void }>();
   private hooks: TurnHooks | null = null;
-  private turn: { resolve(r: TurnResult): void; error?: string; plan?: PlanReply; submitted?: boolean } | null = null;
+  private turn: { resolve(r: TurnResult): void; error?: string; plan?: PlanReply; submitted?: boolean; started?: boolean } | null = null;
   private buffer = '';
   private exited = false;
   private closing: Promise<void> | null = null;
@@ -531,10 +531,30 @@ class PiSession implements AgentSession {
         this.turn.error = record.error ?? 'pi command failed';
       }
       if (record.command === 'prompt' && record.success && record.data?.disposition === 'handled' && this.turn) {
-        // Handled by an extension or input hook: no run starts, so there is no agent_settled.
-        this.finishTurn('end_turn');
+        // An extension command (such as `/loopx <goal>`) can reply `disposition: "handled"`
+        // and still trigger an agent run via `pi.sendUserMessage(..., { triggerTurn: true })`.
+        // Probe `get_state` on the ordered RPC stream before closing the turn so extension-driven
+        // runs stay attached until `agent_settled`, while no-op handled commands finish promptly.
+        const activeTurn = this.turn;
+        if (!activeTurn.started) {
+          void this.request('get_state', {}).then(
+            state => {
+              if (this.turn !== activeTurn || activeTurn.started) return;
+              const busy = state?.isStreaming === true
+                || (typeof state?.pendingMessageCount === 'number' && state.pendingMessageCount > 0);
+              if (!busy) this.finishTurn('end_turn');
+            },
+            () => {
+              if (this.turn === activeTurn && !activeTurn.started) this.finishTurn('end_turn');
+            },
+          );
+        }
       }
       return;
+    }
+
+    if (record.type === 'agent_start' && this.turn) {
+      this.turn.started = true;
     }
 
     if (record.type === 'message_start' && record.message?.role === 'assistant') {

@@ -61,3 +61,23 @@ test('model request milestone is emitted before the first output and cancellatio
     assert.equal((await result).stopReason, 'cancelled');
   } finally { await session.close(); }
 });
+
+test('handled slash command stays attached when extension triggers a follow-up turn and finishes promptly when idle', async () => {
+  const session = await new PiRpcAdapter([process.execPath, fixture]).start({ cwd: process.cwd() });
+  try {
+    // 1. Extension-triggered follow-up turn after `disposition: "handled"` must stream deltas until `agent_settled`.
+    const streamed: EmittedEvent[] = [];
+    const followUp = await session.prompt({ text: '/handled-followup run goal', images: [] }, hooks(streamed));
+    assert.equal(followUp.stopReason, 'end_turn');
+    assert.equal(
+      streamed.filter(e => e.type === 'message.delta').map(e => e.data.text).join(''),
+      'extension follow-up streamed',
+    );
+
+    // 2. No-op handled command (`isStreaming: false`) must finish immediately without hanging.
+    const idleEvents: EmittedEvent[] = [];
+    const noop = await session.prompt({ text: '/handled-noop', images: [] }, hooks(idleEvents));
+    assert.equal(noop.stopReason, 'end_turn');
+    assert.equal(idleEvents.filter(e => e.type === 'message.delta').length, 0);
+  } finally { await session.close(); }
+});
