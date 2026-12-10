@@ -1,9 +1,9 @@
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from collections.abc import Mapping
 
 from .. import compact_control_plane_policy
+from ..effect_runtime import effect_runtime_result
 from ..goals.goal_frontier import (
     build_autonomous_replan_recommendation,
     select_autonomous_replan_obligation,
@@ -45,39 +45,9 @@ HEARTBEAT_POST_HANDOFF_RUN_COMPACT_FIELDS = (
     "markdown_exists",
 )
 
+
 def _as_payload(value: object) -> Payload:
     return {str(key): entry for key, entry in value.items()} if isinstance(value, Mapping) else {}
-
-
-def _non_negative_int(value: object) -> int:
-    if not value or not isinstance(value, (int, float, str)):
-        return 0
-    return max(0, int(value))
-
-
-def _supports_read_only_project_map(adapter_kind: object) -> bool:
-    kind = str(adapter_kind or "").strip()
-    return kind == "read_only_project_map_v0" or kind.endswith(
-        HEARTBEAT_READ_ONLY_MAP_ADAPTER_SUFFIX
-    )
-
-
-def _text_values(value: object) -> list[str]:
-    if value is None:
-        return []
-    if isinstance(value, str):
-        return [value]
-    if isinstance(value, (list, tuple, set)):
-        values: list[str] = []
-        for item in value:
-            values.extend(_text_values(item))
-        return values
-    return [str(value)]
-
-
-def _has_lifecycle_marker(*values: object, marker: str) -> bool:
-    target = marker.strip().lower()
-    return any(text.strip().lower() == target for value in values for text in _text_values(value))
 
 
 def _compact_latest_run(run: PayloadView) -> Payload:
@@ -88,112 +58,11 @@ def _compact_latest_run(run: PayloadView) -> Payload:
     }
 
 
-def _handoff_readiness_latest_run(item: PayloadView) -> tuple[Payload, Payload]:
-    readiness = _as_payload(item.get("handoff_readiness"))
-    return readiness, _as_payload(readiness.get("post_handoff_latest_run"))
-
-
-def _control_plane_post_handoff_observation_hint(item: PayloadView) -> Payload | None:
-    control_plane = compact_control_plane_policy(item.get("control_plane"))
-    self_repair = _as_payload(control_plane.get("self_repair"))
-    if self_repair.get("enabled") is not True:
-        return None
-    if str(item.get("adapter_kind") or "") != "harness_self_improvement":
-        return None
-    if item.get("agent_command"):
-        return None
-
-    handoff_readiness, latest_run = _handoff_readiness_latest_run(item)
-    if handoff_readiness.get("post_handoff_run_seen") is not True:
-        return None
-    if str(handoff_readiness.get("handoff_status") or "") != "post_handoff_run_seen":
-        return None
-    if normalize_delivery_outcome(latest_run.get("delivery_outcome")) != DeliveryOutcome.PRIMARY_GOAL_OUTCOME:
-        return None
-
-    return {
-        "source": "quota.should-run",
-        "recommended_mode": "post_handoff_observe_if_unchanged",
-        "stop_if_unchanged": True,
-        "notify": "DONT_NOTIFY",
-        "reason": (
-            "control-plane self-repair is enabled and the latest post-handoff "
-            "implementation run already reached the primary outcome; inspect "
-            "registry/status/run history/repo state, then stay quiet if no new "
-            "evidence or concrete safe work is found"
-        ),
-        "spend_policy": (
-            "do not append quota spend for an unchanged post-handoff observation; "
-            "spend only after a new validated artifact, repair, or durable state "
-            "writeback advances the control-plane contract"
-        ),
-        "latest_run": _compact_latest_run(latest_run),
-    }
-
-
-_BASE_RECOMMENDATION: Payload = {
-    "source": "quota.should-run",
-    "recommended_mode": "skip",
-    "notify": "DONT_NOTIFY",
-    "spend_policy": (
-        "do not append quota spend unless a completed bounded progress segment "
-        "produced substantive progress"
-    ),
-}
-
-_CAPABILITY_GATE_RECOMMENDATION_OVERRIDES: dict[str, Payload] = {
-    "repair_bridge": {
-        "recommended_mode": "repair_capability_bridge",
-        "notify": "DONT_NOTIFY",
-        "spend_policy": (
-            "append exactly one quota spend only after a validated bridge "
-            "repair, todo rewrite, or compact blocker writeback"
-        ),
-    },
-    "ask_owner": {
-        "recommended_mode": "ask_owner_for_capability",
-        "notify": "NOTIFY",
-        "spend_policy": "do not append quota spend while asking for missing capability",
-    },
-    "skip": {
-        "recommended_mode": "capability_skip",
-        "notify": "DONT_NOTIFY",
-        "spend_policy": (
-            "do not append quota spend while all executable todos lack "
-            "current capabilities"
-        ),
-    },
-}
-
-_GUARD_RECOMMENDATION_OVERRIDES: dict[str, Payload] = {
-    "workspace_guard": {
-        "recommended_mode": "repair_agent_workspace",
-        "notify": "DONT_NOTIFY",
-        "spend_policy": (
-            "do not append quota spend for workspace relocation; rerun quota "
-            "from the independent worktree before delivery"
-        ),
-    },
-    "automation_prompt_upgrade": {
-        "recommended_mode": "automation_prompt_upgrade",
-        "notify": "DONT_NOTIFY",
-        "spend_policy": (
-            "do not append quota spend for stale/unscoped automation; "
-            "rerun quota should-run from an identity-scoped prompt"
-        ),
-    },
-}
-
-
-def _apply_override(
-    refined: Payload,
-    override: PayloadView,
-    reason_source: PayloadView | None,
-) -> None:
-    refined.update(override)
-    refined["reason"] = (
-        reason_source.get("reason") if reason_source else None
-    ) or refined.get("reason")
+def _call_policy(method: str, params: Payload) -> Payload:
+    result = effect_runtime_result(method, params)
+    if not isinstance(result, dict):
+        raise TypeError(f"{method} returned non-object payload")
+    return result
 
 
 def refine_heartbeat_recommendation(
@@ -209,82 +78,29 @@ def refine_heartbeat_recommendation(
 ) -> Payload:
     """Apply the ordered execution-guard refinements to heartbeat guidance."""
 
-    refined: Payload = dict(recommendation)
-    capability_action = (
-        str(capability_gate.get("action") or "")
-        if capability_gate and not capability_monitor_fallback
-        else ""
-    )
-    capability_override = _CAPABILITY_GATE_RECOMMENDATION_OVERRIDES.get(
-        capability_action
-    )
-    if capability_override:
-        _apply_override(refined, capability_override, capability_gate)
-
-    if workspace_guard:
-        _apply_override(
-            refined,
-            _GUARD_RECOMMENDATION_OVERRIDES["workspace_guard"],
-            workspace_guard,
-        )
-
-    if automation_prompt_upgrade_required:
-        _apply_override(
-            refined,
-            _GUARD_RECOMMENDATION_OVERRIDES["automation_prompt_upgrade"],
-            automation_prompt_upgrade,
-        )
-
-    if blocked_priority_fallback and should_run:
-        refined["blocked_priority_fallback"] = blocked_priority_fallback
-        if blocked_priority_fallback.get("notify_user") is True:
-            refined["notify"] = "NOTIFY"
-            refined["reason"] = (
-                blocked_priority_fallback.get("reason") or refined.get("reason")
-            )
-
-    return refined
-
-
-@dataclass(frozen=True)
-class _HeartbeatRecommendationFacts:
-    item: Payload
-    goal_id: str
-    state: str
-    should_run: bool
-    status: str
-    waiting_on: str
-    adapter_kind: str
-    lifecycle_phase: object
-    lifecycle_flags: object
-    quota: Payload
-    replan_obligation: Payload | None
-    has_user_todos: bool
-    has_agent_todos: bool
-    work_lane_contract: Payload
-    stall_self_repair: Payload | None
-
-
-_HeartbeatRecommendationRule = Callable[[_HeartbeatRecommendationFacts], Payload | None]
-
-
-def _recommendation(*parts: PayloadView) -> Payload:
-    payload: Payload = dict(_BASE_RECOMMENDATION)
-    for part in parts:
-        payload.update(part)
-    return payload
-
-
-def _follow_work_lane_recommendation(*parts: PayloadView, reason: str) -> Payload:
-    return _recommendation(
-        *parts,
+    return _call_policy(
+        "quota.heartbeat_guidance.refine",
         {
-            "recommended_mode": "follow_work_lane_contract",
-            "spend_policy": (
-                "follow work_lane_contract.obligation; spend only after validated "
-                "advancement, concrete blocker writeback, or a material monitor transition"
+            "recommendation": _as_payload(recommendation),
+            "should_run": bool(should_run),
+            "capability_gate": _as_payload(capability_gate) if capability_gate is not None else None,
+            "capability_monitor_fallback": (
+                _as_payload(capability_monitor_fallback)
+                if capability_monitor_fallback is not None
+                else None
             ),
-            "reason": reason,
+            "workspace_guard": _as_payload(workspace_guard) if workspace_guard is not None else None,
+            "automation_prompt_upgrade": (
+                _as_payload(automation_prompt_upgrade)
+                if automation_prompt_upgrade is not None
+                else None
+            ),
+            "automation_prompt_upgrade_required": bool(automation_prompt_upgrade_required),
+            "blocked_priority_fallback": (
+                _as_payload(blocked_priority_fallback)
+                if blocked_priority_fallback is not None
+                else None
+            ),
         },
     )
 
@@ -292,396 +108,9 @@ def _follow_work_lane_recommendation(*parts: PayloadView, reason: str) -> Payloa
 def build_action_selection_recovery_recommendation(*, reason: str) -> Payload:
     """Project closed heartbeat guidance after a typed selection refusal."""
 
-    return _recommendation(
-        {
-            "source": "action_selection_recovery",
-            "recommended_mode": "quota_skip",
-            "notify": "DONT_NOTIFY",
-            "spend_policy": "no quota spend until an eligible Todo is selected",
-            "reason": reason,
-            "agent_must_attempt": False,
-        }
-    )
-
-
-def _stall_self_repair_rule(facts: _HeartbeatRecommendationFacts) -> Payload | None:
-    repair = facts.stall_self_repair
-    if not repair or not repair.get("allowed"):
-        return None
-    if (
-        facts.state == "operator_gate"
-        and repair.get("trigger") != "user_gate_scope_projection_drift"
-    ):
-        return None
-    return _recommendation(
-        {
-            "recommended_mode": repair.get("recommended_mode")
-            or "repair_control_plane_stall",
-            "notify": repair.get("notify") or "DONT_NOTIFY",
-            "spend_policy": repair.get("spend_policy")
-            or _BASE_RECOMMENDATION["spend_policy"],
-            "reason": repair.get("reason")
-            or "control-plane stall requires bounded repair",
-            "repair_focus": repair.get("repair_focus"),
-        }
-    )
-
-
-def _operator_gate_rule(facts: _HeartbeatRecommendationFacts) -> Payload | None:
-    if facts.state != "operator_gate":
-        return None
-    return _recommendation(
-        {
-            "recommended_mode": "ask_operator_gate",
-            "notify": "NOTIFY",
-            "spend_policy": "do not append quota spend while asking the operator gate",
-            "reason": "operator gate blocks the gated delivery path",
-        }
-    )
-
-
-def _autonomous_replan_rule(facts: _HeartbeatRecommendationFacts) -> Payload | None:
-    obligation = facts.replan_obligation
-    if not facts.should_run or not obligation or not obligation.get("required"):
-        return None
-    return _recommendation(build_autonomous_replan_recommendation(obligation))
-
-
-def _waiting_user_todo_rule(facts: _HeartbeatRecommendationFacts) -> Payload | None:
-    if facts.state not in {"focus_wait", "waiting"} or not facts.has_user_todos:
-        return None
-    return _recommendation(
-        {
-            "recommended_mode": "blocker_push_notify",
-            "notify": "NOTIFY",
-            "repeat_notification_required": True,
-            "spend_policy": "do not append quota spend for the blocker-push turn",
-            "reason": open_todo_notify_reason(
-                state=facts.state,
-                waiting_on=facts.waiting_on,
-            ),
-        }
-    )
-
-
-def _outcome_floor_rule(facts: _HeartbeatRecommendationFacts) -> Payload | None:
-    quota = facts.quota
-    if facts.state != "focus_wait" or not quota.get("handoff_outcome_floor_block"):
-        return None
-    if quota.get("outcome_floor_blocker_projected"):
-        return _recommendation(
-            {
-                "recommended_mode": "outcome_floor_blocker_projected_noop",
-                "notify": "DONT_NOTIFY",
-                "spend_policy": (
-                    "do not append quota spend while the same concrete outcome-floor "
-                    "blocker is already projected and no executable agent todo exists"
-                ),
-                "reason": str(
-                    quota.get("reason")
-                    or "outcome-floor blocker is already projected; wait for fresh outcome evidence"
-                ),
-            }
-        )
-    reason = str(quota.get("reason") or "handoff outcome floor is not met")
-    if quota.get("safe_bypass_allowed"):
-        return _recommendation(
-            {
-                "recommended_mode": "outcome_floor_recovery",
-                "notify": "DONT_NOTIFY",
-                "spend_policy": (
-                    "append exactly one quota spend only after a validated "
-                    "ranker/cross-domain evidence artifact or concrete blocker writeback; "
-                    "do not spend for another surface-only report"
-                ),
-                "reason": reason,
-            }
-        )
-    return _recommendation(
-        {
-            "recommended_mode": "report_handoff_outcome_blocker",
-            "notify": "NOTIFY",
-            "spend_policy": (
-                "do not append quota spend while reporting the handoff "
-                "outcome-floor blocker"
-            ),
-            "reason": reason,
-        }
-    )
-
-
-def _quota_skip_rule(facts: _HeartbeatRecommendationFacts) -> Payload | None:
-    if facts.should_run:
-        return None
-    return _recommendation(
-        {
-            "recommended_mode": "quota_skip",
-            "reason": f"quota state is {facts.state}; skip delivery compute",
-        }
-    )
-
-
-def _agent_command_rule(facts: _HeartbeatRecommendationFacts) -> Payload | None:
-    command = facts.item.get("agent_command")
-    if not command:
-        return None
-    return _recommendation(
-        {
-            "recommended_mode": "run_agent_command",
-            "command": str(command),
-            "notify": "DONT_NOTIFY",
-            "spend_policy": (
-                "append exactly one heartbeat spend after the command completes "
-                "and validation/writeback are saved"
-            ),
-            "reason": "current status exposes an approved project-agent command",
-        }
-    )
-
-
-def _monitor_lane_rule(facts: _HeartbeatRecommendationFacts) -> Payload | None:
-    lane = facts.work_lane_contract
-    if lane.get("lane") != "continuous_monitor":
-        return None
-    must_attempt_work = lane.get("must_attempt_work")
-    if must_attempt_work is False:
-        if facts.has_user_todos:
-            return _recommendation(
-                {
-                    "recommended_mode": "monitor_quiet_until_material_transition",
-                    "spend_policy": (
-                        "do not append quota spend or repeat a blocker notification "
-                        "for a monitor-only poll; keep the open user todo visible in "
-                        "the payload and wait for a material monitor transition"
-                    ),
-                    "reason": (
-                        "monitor-only polling has no material transition to write "
-                        "back; the current open user todo is already part of the "
-                        "durable active state"
-                    ),
-                }
-            )
-        non_runnable_non_monitor_count = _non_negative_int(
-            lane.get("non_runnable_non_monitor_count")
-        )
-        reason = (
-            (
-                "no executable advancement todo is runnable; "
-                f"{non_runnable_non_monitor_count} non-monitor todo(s) are "
-                "blocked or otherwise non-executable, and the remaining "
-                "schedulable work is non-due monitor-class"
-            )
-            if non_runnable_non_monitor_count
-            else (
-                "all visible open agent todos are monitor-class work with no "
-                "material transition to record"
-            )
-        )
-        return _recommendation(
-            {
-                "recommended_mode": "monitor_quiet_until_material_transition",
-                "spend_policy": (
-                    "do not append quota spend until a material monitor transition, "
-                    "regression, or concrete blocker is validated and written back"
-                ),
-                "reason": reason,
-            }
-        )
-    if must_attempt_work is not True or facts.has_user_todos:
-        return None
-
-    _, latest_handoff_run = _handoff_readiness_latest_run(facts.item)
-    latest_run: Payload = {}
-    if latest_handoff_run:
-        latest_run = _compact_latest_run(latest_handoff_run)
-        latest_run["progress_scope"] = latest_run_progress_scope(latest_handoff_run)
-    payload = _follow_work_lane_recommendation(
-        reason=(
-            "work_lane_contract is the machine contract for "
-            "monitor-vs-advancement routing"
-        )
-    )
-    if latest_run:
-        payload["latest_run"] = latest_run
-    return payload
-
-
-def _first_read_only_map_rule(facts: _HeartbeatRecommendationFacts) -> Payload | None:
-    if facts.status != "connected_without_run" or not _supports_read_only_project_map(
-        facts.adapter_kind
-    ):
-        return None
-    return _recommendation(
-        {
-            "recommended_mode": "run_first_read_only_map",
-            "command": f"loopx read-only-map --goal-id {facts.goal_id}",
-            "notify": "NOTIFY",
-            "spend_policy": (
-                "append exactly one heartbeat spend after the read-only map "
-                "run is saved and validated"
-            ),
-            "reason": "connected read-only project has no saved compact run yet",
-        }
-    )
-
-
-def _mapped_noop_rule(facts: _HeartbeatRecommendationFacts) -> Payload | None:
-    mapped = facts.status == "read_only_project_map" or _has_lifecycle_marker(
-        facts.lifecycle_phase,
-        facts.lifecycle_flags,
-        marker="mapped",
-    )
-    if (
-        not mapped
-        or facts.has_user_todos
-        or facts.has_agent_todos
-        or facts.item.get("agent_command")
-    ):
-        return None
-    return _recommendation(
-        {
-            "recommended_mode": "mapped_noop_if_unchanged",
-            "stop_if_unchanged": True,
-            "spend_policy": (
-                "do not run another dry-run or append quota spend when the latest "
-                "read-only map is still current and there is no new user instruction, "
-                "owner evidence, agent todo, stale source, or safe handoff"
-            ),
-            "reason": (
-                "latest compact read-only map already exists; wait for new "
-                "evidence or a concrete safe action"
-            ),
-        }
-    )
-
-
-def _post_handoff_observation_rule(facts: _HeartbeatRecommendationFacts) -> Payload | None:
-    post_handoff = _control_plane_post_handoff_observation_hint(facts.item)
-    if not post_handoff or facts.has_user_todos:
-        return None
-    latest_run = _as_payload(post_handoff.get("latest_run"))
-    progress_scope = latest_run_progress_scope(latest_run)
-    if latest_run:
-        latest_run.setdefault("progress_scope", progress_scope)
-        post_handoff["latest_run"] = latest_run
-    active_observation = {
-        key: value for key, value in post_handoff.items() if key != "stop_if_unchanged"
-    }
-    if facts.has_agent_todos and progress_scope == "dependency_observation":
-        return _follow_work_lane_recommendation(
-            active_observation,
-            reason=(
-                "latest post-handoff run was dependency observation; the work "
-                "lane contract decides whether to advance backlog or record a "
-                "material transition"
-            ),
-        )
-    if facts.has_agent_todos:
-        return _recommendation(
-            active_observation,
-            {
-                "recommended_mode": "post_handoff_observe_then_backlog_step",
-                "spend_policy": (
-                    "observe registry/status/run history/repo state first; if unchanged, "
-                    "advance scope-bounded agent-todo work and append "
-                    "quota spend only after validation and durable writeback"
-                ),
-                "reason": (
-                    "latest post-handoff implementation reached the primary outcome, "
-                    "but an open agent todo remains; observe for new blockers first, "
-                    "then advance scope-bounded backlog work instead of quiet idling"
-                ),
-            },
-        )
-    return _recommendation(post_handoff)
-
-
-def _default_rule(facts: _HeartbeatRecommendationFacts) -> Payload | None:
-    del facts
-    return _recommendation(
-        {
-            "recommended_mode": "steering_audit_then_one_step",
-            "spend_policy": (
-                "append exactly one heartbeat spend only after scope-bounded work "
-                "is validated and written back; one_step: mode, not an operation limit"
-            ),
-            "reason": (
-                "eligible Codex-ready goal requires the standard steering audit "
-                "before delivery"
-            ),
-        }
-    )
-
-
-_HEARTBEAT_RECOMMENDATION_RULES: tuple[_HeartbeatRecommendationRule, ...] = (
-    _stall_self_repair_rule,
-    _operator_gate_rule,
-    _autonomous_replan_rule,
-    _waiting_user_todo_rule,
-    _outcome_floor_rule,
-    _quota_skip_rule,
-    _agent_command_rule,
-    _monitor_lane_rule,
-    _first_read_only_map_rule,
-    _mapped_noop_rule,
-    _post_handoff_observation_rule,
-    _default_rule,
-)
-
-
-def _build_recommendation_facts(
-    item: PayloadView,
-    *,
-    goal_id: str,
-    state: str,
-    should_run: bool,
-    user_todo_summary: PayloadView | None,
-    agent_todo_summary: PayloadView | None,
-    work_lane_contract: PayloadView | None,
-    stall_self_repair: PayloadView | None,
-    replan_obligation: PayloadView | None,
-    select_replan_obligation: bool,
-    monitor_due_item_limit: int,
-) -> _HeartbeatRecommendationFacts:
-    item_payload = _as_payload(item)
-    project_asset = _as_payload(item_payload.get("project_asset"))
-    agent_summary = _as_payload(agent_todo_summary) if agent_todo_summary is not None else None
-    user_summary = _as_payload(user_todo_summary) if user_todo_summary is not None else None
-    resolved_replan_obligation = (
-        _as_payload(replan_obligation)
-        if isinstance(replan_obligation, Mapping)
-        else select_autonomous_replan_obligation(item_payload, project_asset)
-        if select_replan_obligation
-        else None
-    )
-    resolved_work_lane = (
-        _as_payload(work_lane_contract)
-        if work_lane_contract
-        else (
-            build_work_lane_context_contract(
-                item_payload,
-                agent_todo_summary=agent_summary,
-                monitor_due_item_limit=monitor_due_item_limit,
-            )
-            or {}
-        )
-    )
-    return _HeartbeatRecommendationFacts(
-        item=item_payload,
-        goal_id=goal_id,
-        state=state,
-        should_run=should_run,
-        status=str(item_payload.get("status") or ""),
-        waiting_on=str(item_payload.get("waiting_on") or ""),
-        adapter_kind=str(item_payload.get("adapter_kind") or ""),
-        lifecycle_phase=item_payload.get("lifecycle_phase"),
-        lifecycle_flags=item_payload.get("lifecycle_flags"),
-        quota=_as_payload(item_payload.get("quota")),
-        replan_obligation=resolved_replan_obligation,
-        has_user_todos=_open_todo_count(user_summary) > 0,
-        has_agent_todos=_open_todo_count(agent_summary) > 0,
-        work_lane_contract=resolved_work_lane,
-        stall_self_repair=_as_payload(stall_self_repair) if stall_self_repair is not None else None,
+    return _call_policy(
+        "quota.heartbeat_guidance.action_selection_recovery",
+        {"reason": reason},
     )
 
 
@@ -699,21 +128,76 @@ def build_heartbeat_recommendation(
     select_replan_obligation: bool = True,
     monitor_due_item_limit: int = 1,
 ) -> Payload:
-    facts = _build_recommendation_facts(
-        item,
-        goal_id=goal_id,
-        state=state,
-        should_run=should_run,
-        user_todo_summary=user_todo_summary,
-        agent_todo_summary=agent_todo_summary,
-        work_lane_contract=work_lane_contract,
-        stall_self_repair=stall_self_repair,
-        replan_obligation=replan_obligation,
-        select_replan_obligation=select_replan_obligation,
-        monitor_due_item_limit=monitor_due_item_limit,
+    item_payload = _as_payload(item)
+    project_asset = _as_payload(item_payload.get("project_asset"))
+    agent_summary = _as_payload(agent_todo_summary) if agent_todo_summary is not None else None
+    user_summary = _as_payload(user_todo_summary) if user_todo_summary is not None else None
+    resolved_replan = (
+        _as_payload(replan_obligation)
+        if isinstance(replan_obligation, Mapping)
+        else select_autonomous_replan_obligation(item_payload, project_asset)
+        if select_replan_obligation
+        else None
     )
-    for rule in _HEARTBEAT_RECOMMENDATION_RULES:
-        recommendation = rule(facts)
-        if recommendation is not None:
-            return recommendation
-    raise AssertionError("heartbeat recommendation rule table requires a fallback")
+    replan_recommendation = (
+        build_autonomous_replan_recommendation(resolved_replan)
+        if should_run and resolved_replan and resolved_replan.get("required")
+        else None
+    )
+    resolved_work_lane = (
+        _as_payload(work_lane_contract)
+        if work_lane_contract
+        else (
+            build_work_lane_context_contract(
+                item_payload,
+                agent_todo_summary=agent_summary,
+                monitor_due_item_limit=monitor_due_item_limit,
+            )
+            or {}
+        )
+    )
+    has_user_todos = _open_todo_count(user_summary) > 0
+    has_agent_todos = _open_todo_count(agent_summary) > 0
+    waiting_on = str(item_payload.get("waiting_on") or "")
+    waiting_notify_reason = (
+        open_todo_notify_reason(state=state, waiting_on=waiting_on)
+        if state in {"focus_wait", "waiting"} and has_user_todos
+        else ""
+    )
+    control_plane = compact_control_plane_policy(item_payload.get("control_plane"))
+    self_repair_enabled = _as_payload(control_plane.get("self_repair")).get("enabled") is True
+    handoff_readiness = _as_payload(item_payload.get("handoff_readiness"))
+    latest_run = _as_payload(handoff_readiness.get("post_handoff_latest_run"))
+    compacted_latest = _compact_latest_run(latest_run)
+    post_handoff_primary = (
+        normalize_delivery_outcome(latest_run.get("delivery_outcome"))
+        == DeliveryOutcome.PRIMARY_GOAL_OUTCOME
+    )
+    return _call_policy(
+        "quota.heartbeat_guidance.build",
+        {
+            "goal_id": goal_id,
+            "state": state,
+            "should_run": bool(should_run),
+            "status": str(item_payload.get("status") or ""),
+            "adapter_kind": str(item_payload.get("adapter_kind") or ""),
+            "agent_command": item_payload.get("agent_command"),
+            "lifecycle_phase": item_payload.get("lifecycle_phase"),
+            "lifecycle_flags": item_payload.get("lifecycle_flags"),
+            "quota": _as_payload(item_payload.get("quota")),
+            "replan_recommendation": replan_recommendation,
+            "waiting_notify_reason": waiting_notify_reason,
+            "has_user_todos": has_user_todos,
+            "has_agent_todos": has_agent_todos,
+            "work_lane_contract": resolved_work_lane,
+            "stall_self_repair": _as_payload(stall_self_repair) if stall_self_repair is not None else None,
+            "self_repair_enabled": self_repair_enabled,
+            "handoff_readiness": handoff_readiness,
+            "post_handoff_latest_run": latest_run,
+            "post_handoff_primary_outcome": post_handoff_primary,
+            "latest_run_progress_scope_raw": latest_run_progress_scope(latest_run) if latest_run else "",
+            "latest_run_progress_scope_compact": (
+                latest_run_progress_scope(compacted_latest) if compacted_latest else ""
+            ),
+        },
+    )
