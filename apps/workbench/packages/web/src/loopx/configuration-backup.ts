@@ -8,6 +8,7 @@
  * (`loopx/control_plane/state_recovery_contract.ts`). Isolated checkpoints never activate live
  * settings or resume Goal execution.
  */
+import { loopxApiPath } from './host-url';
 import {
   decodeStateRecoveryAudit,
   type RecoveryComponent,
@@ -119,7 +120,7 @@ async function requestJson<T>(
   url: string,
   init: { method?: 'GET' | 'POST'; body?: string | Blob | ArrayBuffer; contentType?: string } = {},
 ): Promise<T> {
-  const res = await fetch(url, {
+  const res = await fetch(loopxApiPath(url), {
     method: init.method ?? 'GET',
     headers: authHeaders(token, init.contentType),
     ...(init.body !== undefined ? { body: init.body } : {}),

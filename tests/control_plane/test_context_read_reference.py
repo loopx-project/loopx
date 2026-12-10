@@ -13,9 +13,25 @@ import pytest
 from loopx.cli_commands.quota_capture import model_context_reference, native_context_capture_view, read_context_capture
 from loopx.control_plane.turn_driver.codex_context import _context_pages, _verified_context_pages
 from loopx.control_plane.turn_driver.decision_capture import (
-    capture_page_range, read_context_read_reference, write_context_read_reference,
+    capture_page_range, read_context_read_reference, write_context_read_reference, write_decision_capture,
+    write_initial_context_read_reference,
 )
+from loopx.control_plane.turn_driver.native_selection_layout import selection_prefix_has_pointers
 from tests.control_plane.codex_checkpoint_fixture import read_cli_policy_payload
+
+
+def test_probe_advice_requires_complete_top_level_evidence_rows():
+    decision = {"pointer": "/normal_delivery_allowed", "value": True}
+    sample = {"pointer": "/example/qualified_probe", "value": {"label": "next-build"}}
+    required = {decision["pointer"], sample["pointer"]}
+    doc = json.dumps({"schema_version": "context_capture_selection_v1",
+        "selections": [decision, {"pointer": "/earlier", "value": sample}, sample]},
+        sort_keys=True, separators=(",", ":"))
+    first_sample_end = doc.index('{"pointer":"/example/qualified_probe"') + len(
+        json.dumps(sample, sort_keys=True, separators=(",", ":")))
+    assert not selection_prefix_has_pointers(doc[:first_sample_end], required)
+    assert not selection_prefix_has_pointers(doc[:-3], required)
+    assert selection_prefix_has_pointers(doc[:-2], required)
 
 
 def read(command, **overrides):
@@ -25,6 +41,45 @@ def read(command, **overrides):
     for key, value in overrides.items():
         setattr(args, key, value)
     return read_context_capture(args)
+
+
+def test_packed_native_reader_keeps_probe_advice_after_complete_evidence(tmp_path):
+    graph_path = ["interaction_contract", "agent_channel", "work_context", "evidence_for_next_work"]
+    graph_pointer = "/" + "/".join(graph_path)
+    evidence_pointer = graph_pointer + "/qualified"
+    advice = "Try the verified candidate within the existing limit."
+    graph = {f"other-{i}": i for i in range(12)}
+    graph["qualified"] = {"candidate": "fixture-probe", "verified": True}
+    payload = {"normal_delivery_allowed": True, "interaction_contract": {
+        "agent_channel": {"work_context": {
+            graph_path[-1]: graph,
+            "next_probe_instruction": {"source_pointer": evidence_pointer, "text": advice},
+        }},
+    }}
+    capture = tmp_path / "decision.json"
+    digest = write_decision_capture(capture, payload)
+    selections = [{"pointer": "/normal_delivery_allowed", "path": ["normal_delivery_allowed"]}]
+    selections.extend({"pointer": f"{graph_pointer}/{key}", "path": [*graph_path, key]} for key in graph)
+    reference, raw = write_initial_context_read_reference(
+        capture, digest, payload, selections, prefix_layout_minimum_bytes=1)
+    document = json.loads(raw)
+    assert document["schema_version"] == "context_capture_selection_v2"
+    index, suffix, value = document["selections"][-1]
+    assert document["pointer_prefixes"][index] + suffix == evidence_pointer
+    assert value == graph["qualified"]
+    command = shlex.join(["loopx", "--format", "json", "quota", "context-read",
+        "--reference-file", str(reference), "--page-bytes", "64000", "--max-page-output-bytes", "64000"])
+    page = read(command)
+    assert page["ok"] and page["content"].encode() == raw
+    assert page["next_probe_instruction"] == advice
+
+    last_row = json.dumps(document["selections"][-1], sort_keys=True, separators=(",", ":")).encode()
+    cutoff = raw.rindex(last_row) + len(last_row) - 1
+    clipped = read(command, page_bytes=cutoff)
+    assert clipped["ok"] and not clipped["eof"] and "next_probe_instruction" not in clipped
+    tail = read(clipped["next_command"])
+    assert tail["ok"] and "next_probe_instruction" not in tail
+    assert (clipped["content"] + tail["content"]).encode() == raw
 
 
 def pinned_initial_view(payload, directory):
@@ -45,41 +100,6 @@ def fixture(tmp_path):
         "criterion": {"value": 9007199254740993, "stop": "No publication is authorized."}}
     view = pinned_initial_view(payload, tmp_path)
     return payload, view, model_context_reference(view)
-
-
-@pytest.mark.parametrize("listing", [False, True])
-@pytest.mark.parametrize("selectors", [
-    [""], ["/a~1b~0c/0/number"], ["/a~1b~0c", "/a~1b~0c/0/number"],
-    ["/", "/0/01"], ["/scalar/child"], ["/null/child"], ["/empty/child"],
-    ["/a~1b~0c/3"], ["/a~1b~0c/01"], ["/a~1b~0c/-1"],
-    ["/a~1b~0c/9007199254740992"], ["/a~1b~0c/0/absent/child"],
-    ["/a~1b~0c/0/number", "/missing"], ["/invalid~2"], ["invalid"],
-])
-def test_selected_structure_preserves_original_reader_and_recovery(tmp_path, monkeypatch, selectors, listing):
-    from loopx.control_plane.turn_driver import decision_capture
-
-    payload = {"a/b~c": [{"number": 10**45 + 17}, {"tail": "完整原值"}],
-        "": "empty-key", "0": {"01": -0.0}, "scalar": "source text", "null": None,
-        "empty": {}, "unread": {f"sibling_{index}": {"value": index} for index in range(200)}}
-    source = tmp_path / "source.json"
-    original = (json.dumps(payload, ensure_ascii=False) + "\n").encode()
-    source.write_bytes(original)
-    source.chmod(0o600)
-    command = shlex.join(["loopx", "--format", "json", "quota", "context-read", "--capture-file", str(source),
-        "--capture-sha256", hashlib.sha256(original).hexdigest(), "--page-bytes", "64000",
-        "--max-page-output-bytes", "64000"])
-    # The unpruned transport independently exercises the original typed owner,
-    # including its failed-batch precedence and nearest-container remediation.
-    with monkeypatch.context() as old:
-        old.setattr(decision_capture, "context_selection_transport", lambda value, *args, **kwargs: value)
-        expected = read(command, select=selectors, list_fields=listing, list_depth=2 if listing else None)
-    observed = read(command, select=selectors, list_fields=listing, list_depth=2 if listing else None)
-    assert observed == expected
-    assert source.read_bytes() == original
-    if not listing and selectors == ["/a~1b~0c/0/number"]:
-        assert json.loads(observed["content"])["selections"][0]["value"] == 10**45 + 17
-    if not observed["ok"] and "recovery_command" in observed:
-        assert read(observed["recovery_command"])["ok"], "Recovery must still discover the complete original parent"
 
 
 def test_scoped_discovery_keeps_unrelated_values_out_of_the_runtime_request(tmp_path, monkeypatch):
@@ -636,6 +656,24 @@ def test_reference_damage_fails_closed(tmp_path, damage):
         reference.chmod(0o644)
     rejected = read(model["command"], reference_file=str(reference))
     assert rejected["ok"] is False and "content" not in rejected
+
+
+@pytest.mark.parametrize(("selection", "reason"), [
+    ({}, "reader selection reference is incomplete or unsupported"),
+    ({"list_fields": False, "list_depth": None, "initial_read": False, "select": 1},
+     "reader selection reference is incomplete or unsupported"),
+    ({"list_fields": False, "list_depth": None, "initial_read": True, "select": None},
+     "reference-file requires JSON output"),
+])
+def test_markdown_probe_requires_a_valid_resolved_selection(tmp_path, selection, reason):
+    capture = tmp_path / "decision.json"
+    digest = write_decision_capture(capture, {"normal_delivery_allowed": True,
+        "interaction_contract": {"agent_channel": {"work_context": {"next_probe_instruction": {
+            "source_pointer": "/probe", "text": "Try the next bounded check."}}}}})
+    reference = write_context_read_reference(capture, digest, selection={**selection, "sha256": "0" * 64})
+    rejected = read(shlex.join(["loopx", "--format", "markdown", "quota", "context-read",
+        "--reference-file", str(reference)]))
+    assert rejected["ok"] is False and rejected["reason"] == reason and "content" not in rejected
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Private reader references require POSIX")

@@ -842,3 +842,68 @@ test("shared acceptance stays in the review basis when another outcome owner cha
   assert.deepEqual((current.core_goal as JsonObject).acceptance_contract, changed);
   assert.equal((original.core_goal as JsonObject).objective, (current.core_goal as JsonObject).objective);
 });
+
+test("replan_context runs todo_backlog_hygiene_v0 in-process with done anchors and anti-spin digest suppression", () => {
+  const healthyTodos = [
+    {todo_id: "todo_open_01", role: "agent", status: "open", claimed_by: "agent-a"},
+    {todo_id: "todo_wait_02", role: "agent", status: "deferred", claimed_by: "agent-a",
+      resume_when: "resume_at:2026-12-10T00:00:00Z", resume_ready: false},
+  ];
+  const healthy = projectReplanContext({
+    ...request,
+    observed_at: "2026-12-07T10:00:00Z",
+    todo_items: healthyTodos,
+  });
+  const healthyHygiene = healthy.todo_backlog_hygiene as JsonObject;
+  assert.equal(healthyHygiene.schema_version, "todo_backlog_hygiene_v0");
+  assert.equal((healthyHygiene.totals as JsonObject).requires_replan_triage, false);
+  assert.equal((healthyHygiene.replan_triage_hint as JsonObject).triage_recommended, false);
+  assert.equal(validateReplanContext(healthy), healthy);
+
+  const highSeverityTodos = [
+    {todo_id: "todo_done_anchor", role: "agent", status: "done", done: true, claimed_by: "agent-a"},
+    {todo_id: "todo_stale_done", role: "agent", status: "deferred", claimed_by: "agent-a",
+      resume_when: "todo_done:todo_done_anchor", resume_ready: false},
+    {todo_id: "todo_dangling_dep", role: "agent", status: "deferred", claimed_by: "agent-a",
+      resume_when: "todo_done:todo_missing_999", resume_ready: false},
+  ];
+  const flagged = projectReplanContext({
+    ...request,
+    observed_at: "2026-12-07T10:00:00Z",
+    todo_items: highSeverityTodos,
+  });
+  const flaggedHygiene = flagged.todo_backlog_hygiene as JsonObject;
+  assert.equal((flaggedHygiene.counts_by_finding as JsonObject).stale_unsatisfied_done_dependency, 1);
+  assert.equal((flaggedHygiene.counts_by_finding as JsonObject).dangling_dependency_deferred, 1);
+  assert.equal((flaggedHygiene.totals as JsonObject).requires_replan_triage, true);
+  assert.equal((flaggedHygiene.replan_triage_hint as JsonObject).triage_recommended, true);
+  assert.equal((flaggedHygiene.replan_triage_hint as JsonObject).suppressed_by_digest, false);
+  assert.equal(validateReplanContext(flagged), flagged);
+  assert.notEqual(flagged.context_id, healthy.context_id);
+
+  // Accepted prior decision citing backlog-hygiene:<summary_digest> suppresses repeat spin on unchanged backlog.
+  const digest = String(flaggedHygiene.summary_digest);
+  const ackRow = reviewed(0);
+  const ackFacts = ackRow._source_facts as JsonObject;
+  const ackVision = ackFacts.agent_vision as JsonObject;
+  const ackPath = ackVision.path_delta as JsonObject;
+  ackPath.evidence_refs = ["evidence:review-basis", `backlog-hygiene:${digest}`];
+  const suppressed = projectReplanContext({
+    ...request,
+    rows: [ackRow],
+    observed_at: "2026-12-07T14:00:00Z",
+    todo_items: highSeverityTodos,
+  });
+  const suppressedHygiene = suppressed.todo_backlog_hygiene as JsonObject;
+  assert.equal(suppressedHygiene.summary_digest, digest);
+  assert.equal((suppressedHygiene.totals as JsonObject).requires_replan_triage, true);
+  assert.equal((suppressedHygiene.replan_triage_hint as JsonObject).suppressed_by_digest, true);
+  assert.equal((suppressedHygiene.replan_triage_hint as JsonObject).triage_recommended, false);
+  assert.equal(validateReplanContext(suppressed), suppressed);
+
+  // Malformed todo_backlog_hygiene fails closed in validateReplanContext.
+  assert.throws(() => validateReplanContext({
+    ...flagged,
+    todo_backlog_hygiene: {...flaggedHygiene, summary_digest: "not-a-sha256"},
+  }), /summary_digest/);
+});

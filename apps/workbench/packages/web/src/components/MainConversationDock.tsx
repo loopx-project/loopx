@@ -15,6 +15,7 @@ import {
   cleanCardDisplayText,
   cleanReadableSummary,
   filterMainDockApprovalCards,
+  formatScopeFolderTail,
   recordLoopTaskSeen,
   useLoopMatterState,
   type ClassifiedLoopTask,
@@ -23,7 +24,14 @@ import {
 } from '../loopx/supervision';
 import { GoalTasks } from './GoalTasks';
 import { taskPermissionLabel, taskWorkspaceName } from './LoopInlineTaskCards';
-import { CoreActionProposalCard } from './StewardInlineCards';
+import {
+  CoreActionProposalCard,
+  EscalationApprovalCard,
+  EscalationReceiptBar,
+  formatEscalationPermissionMode,
+  type EscalationApprovalCardData,
+  type EscalationResolvedReceipt,
+} from './StewardInlineCards';
 import { AgentMark, IconCheck, IconClose, IconPlus, IconShield } from './icons';
 
 export { filterMainDockApprovalCards };
@@ -497,6 +505,9 @@ export function MainConversationDock({
   const [doneOpenByScope, setDoneOpenByScope] = useState<Record<string, boolean>>({});
   const [supScopeOpenByScope, setSupScopeOpenByScope] = useState<Record<string, boolean>>({});
   const [partialFailureByScope, setPartialFailureByScope] = useState<Record<string, ScopedSupervisionPartialFailure | null>>({});
+  const [escalationReceiptsByScope, setEscalationReceiptsByScope] = useState<
+    Record<string, EscalationResolvedReceipt[]>
+  >({});
   const partialFailureByScopeRef = useRef(partialFailureByScope);
   partialFailureByScopeRef.current = partialFailureByScope;
 
@@ -773,6 +784,22 @@ export function MainConversationDock({
   }
 
   const buildApprovalRowMeta = useCallback((card: StewardInlineCard): ApprovalRowMeta => {
+    if (card.kind === 'escalation_approval') {
+      const targetShort = formatScopeFolderTail(card.requestedCwd) || card.requestedCwd;
+      const permLabel = formatEscalationPermissionMode(card.requestedPermissionMode);
+      const subtitle =
+        card.reason === 'permission_escalation' && permLabel
+          ? t('loopx.stewardCard.escalation.subPermission', permLabel)
+          : t('loopx.stewardCard.escalation.subCrossDir', targetShort);
+      return {
+        id: card.id,
+        kind: card.kind,
+        title: cleanCardDisplayText(card.title) || t('mainConv.decision.proceedTitle'),
+        subtitle,
+        badgeKind: 'shield',
+        statusTag: t('mainConv.sup.tagApprove'),
+      };
+    }
     if (card.kind === 'review_escalated') {
       const cleaned = cleanReadableSummary(card.summary);
       const sub = cleaned && cleaned.length <= 42
@@ -912,6 +939,18 @@ export function MainConversationDock({
         preview: null as string | null,
         options: opts,
         coreProposal: null as Extract<StewardInlineCard, { kind: 'core_action_proposal' }> | null,
+        escalationCard: null as EscalationApprovalCardData | null,
+      };
+    }
+    if (card.kind === 'escalation_approval') {
+      return {
+        title: cleanCardDisplayText(card.title) || t('mainConv.decision.proceedTitle'),
+        sourceLabel: t('mainConv.dock.approvals'),
+        sourceThreadId: null,
+        preview: null,
+        options: [],
+        coreProposal: null,
+        escalationCard: card,
       };
     }
     if (card.kind === 'plan_approval') {
@@ -939,6 +978,7 @@ export function MainConversationDock({
           },
         ],
         coreProposal: null,
+        escalationCard: null,
       };
     }
     if (card.kind === 'review_escalated') {
@@ -973,6 +1013,7 @@ export function MainConversationDock({
           },
         ],
         coreProposal: null,
+        escalationCard: null,
       };
     }
     if (card.kind === 'thread_input') {
@@ -993,6 +1034,7 @@ export function MainConversationDock({
           },
         ],
         coreProposal: null,
+        escalationCard: null,
       };
     }
     if (card.kind === 'free_text_question') {
@@ -1025,6 +1067,7 @@ export function MainConversationDock({
           },
         ],
         coreProposal: null,
+        escalationCard: null,
       };
     }
     if (card.kind === 'supervision_alert') {
@@ -1057,6 +1100,7 @@ export function MainConversationDock({
           },
         ],
         coreProposal: null,
+        escalationCard: null,
       };
     }
     if (card.kind === 'core_action_proposal') {
@@ -1067,6 +1111,7 @@ export function MainConversationDock({
         preview: null,
         options: [],
         coreProposal: card,
+        escalationCard: null,
       };
     }
     return null;
@@ -1119,6 +1164,40 @@ export function MainConversationDock({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [showDetailCard, clearSelectedCard]);
 
+  const activeScopeEscalationIds = new Set(
+    dockApprovalCards
+      .filter((c): c is EscalationApprovalCardData => c.kind === 'escalation_approval')
+      .map((c) => c.proposalId),
+  );
+  const retainedEscalationReceipts = (escalationReceiptsByScope[scopeKey] ?? []).filter(
+    (r) => r.decision === 'approve' && !activeScopeEscalationIds.has(r.proposalId),
+  );
+  const recordEscalationReceipt = useCallback(
+    (receipt: EscalationResolvedReceipt) => {
+      if (receipt.decision !== 'approve') return;
+      const originScope = scopeKey;
+      setEscalationReceiptsByScope((prev) => ({
+        ...prev,
+        [originScope]: [
+          receipt,
+          ...(prev[originScope] ?? []).filter((item) => item.proposalId !== receipt.proposalId),
+        ],
+      }));
+      setSelectedCardIdByScope((prev) => ({ ...prev, [originScope]: null }));
+    },
+    [scopeKey],
+  );
+  const dismissEscalationReceipt = useCallback(
+    (proposalId: string) => {
+      const originScope = scopeKey;
+      setEscalationReceiptsByScope((prev) => ({
+        ...prev,
+        [originScope]: (prev[originScope] ?? []).filter((item) => item.proposalId !== proposalId),
+      }));
+    },
+    [scopeKey],
+  );
+
   // Derived loop supervision state for the "In progress" panel toggle.
   const activeGrantCount = state.activeGrantsByTaskId.size;
   const isArmedWaitingTasks = Boolean(state.standingIntent) && state.eligibleTaskCount === 0 && approvalCards.length === 0;
@@ -1130,6 +1209,7 @@ export function MainConversationDock({
   const showActiveSupervision = isFullySupervised || (isArmedWaitingTasks && state.globalSupervisionEnabled) || (state.globalSupervisionEnabled && activeGrantCount > 0);
   const hasAnySupervisionSurface =
     approvalCards.length > 0 ||
+    retainedEscalationReceipts.length > 0 ||
     classifiedTasks.length > 0 ||
     state.hasAnyLoopGrant ||
     Boolean(state.standingIntent) ||
@@ -1279,6 +1359,18 @@ export function MainConversationDock({
       data-thread-id={thread.id}
       aria-label={t('mainConv.dock.label')}
     >
+      {retainedEscalationReceipts.length > 0 && (
+        <div className="steward-chat-retained-receipts">
+          {retainedEscalationReceipts.map((receipt) => (
+            <EscalationReceiptBar
+              key={receipt.proposalId}
+              receipt={receipt}
+              onOpenThread={(targetThreadId) => handleOpenCardThread(targetThreadId)}
+              onDismiss={dismissEscalationReceipt}
+            />
+          ))}
+        </div>
+      )}
       {inlineDecision && activeSupPanel === 'approvals' && (dockApprovalCards.length > 0 || Boolean(activePartialFailure)) && (
         <article
           className="wb-sup-card"
@@ -1351,6 +1443,16 @@ export function MainConversationDock({
                     }
                   />
                 </div>
+              ) : inlineDecisionMeta.escalationCard ? (
+                <div className="wb-sup-detail-body">
+                  <EscalationApprovalCard
+                    card={inlineDecisionMeta.escalationCard}
+                    api={api}
+                    onChanged={reloadNow}
+                    onOpenThread={(targetThreadId) => handleOpenCardThread(targetThreadId)}
+                    onResolved={recordEscalationReceipt}
+                  />
+                </div>
               ) : (
                 <div className="wb-sup-detail-body">
                   <div className="wb-decision-title">{inlineDecisionMeta.title}</div>
@@ -1408,38 +1510,50 @@ export function MainConversationDock({
                 </div>
               </div>
               {renderPartialFailureAlert()}
-              <div className="wb-sup-list" role="list">
-                {visibleApprovalCards.map((card) => {
-                  const row = buildApprovalRowMeta(card);
-                  return (
-                    <button
-                      key={card.id}
-                      type="button"
-                      role="listitem"
-                      className="wb-sup-row"
-                      data-testid="wb-sup-row"
-                      data-card-id={card.id}
-                      data-card-kind={card.kind}
-                      onClick={() => setSelectedCardIdByScope((prev) => ({ ...prev, [scopeKey]: card.id }))}
-                    >
-                      <span className={`wb-sup-dot is-${row.badgeKind}`} aria-hidden="true" />
-                      <span className="wb-sup-row-main">
-                        <span className="wb-sup-row-title">{row.title}</span>
-                        <span className="wb-sup-row-sub">
-                          <span className={`wb-sup-sub-badge is-${row.badgeKind}`} aria-hidden="true">
-                            {row.badgeKind === 'check' ? '✓' : row.badgeKind === 'question' ? '?' : '!'}
+              {dockApprovalCards.length === 1 && dockApprovalCards[0]!.kind === 'escalation_approval' ? (
+                <div className="wb-sup-detail-body">
+                  <EscalationApprovalCard
+                    card={dockApprovalCards[0]!}
+                    api={api}
+                    onChanged={reloadNow}
+                    onOpenThread={(targetThreadId) => handleOpenCardThread(targetThreadId)}
+                    onResolved={recordEscalationReceipt}
+                  />
+                </div>
+              ) : (
+                <div className="wb-sup-list" role="list">
+                  {visibleApprovalCards.map((card) => {
+                    const row = buildApprovalRowMeta(card);
+                    return (
+                      <button
+                        key={card.id}
+                        type="button"
+                        role="listitem"
+                        className="wb-sup-row"
+                        data-testid="wb-sup-row"
+                        data-card-id={card.id}
+                        data-card-kind={card.kind}
+                        onClick={() => setSelectedCardIdByScope((prev) => ({ ...prev, [scopeKey]: card.id }))}
+                      >
+                        <span className={`wb-sup-dot is-${row.badgeKind}`} aria-hidden="true" />
+                        <span className="wb-sup-row-main">
+                          <span className="wb-sup-row-title">{row.title}</span>
+                          <span className="wb-sup-row-sub">
+                            <span className={`wb-sup-sub-badge is-${row.badgeKind}`} aria-hidden="true">
+                              {row.badgeKind === 'check' ? '✓' : row.badgeKind === 'question' ? '?' : '!'}
+                            </span>
+                            <span className="wb-sup-row-sub-text">{row.subtitle}</span>
                           </span>
-                          <span className="wb-sup-row-sub-text">{row.subtitle}</span>
                         </span>
-                      </span>
-                      <span className="wb-sup-row-right">
-                        <span className="wb-sup-row-status">{row.statusTag}</span>
-                        <span className="wb-sup-row-chev" aria-hidden="true">›</span>
-                      </span>
-                    </button>
-                  );
-                })}
-              </div>
+                        <span className="wb-sup-row-right">
+                          <span className="wb-sup-row-status">{row.statusTag}</span>
+                          <span className="wb-sup-row-chev" aria-hidden="true">›</span>
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
             </>
           ) : (
             renderPartialFailureAlert()
@@ -2157,6 +2271,18 @@ export function MainConversationDock({
                               </button>
                             </div>
                           </article>
+                        );
+                      }
+                      if (card.kind === 'escalation_approval') {
+                        return (
+                          <EscalationApprovalCard
+                            key={card.id}
+                            card={card}
+                            api={api}
+                            onChanged={reloadNow}
+                            onOpenThread={(targetThreadId) => handleOpenCardThread(targetThreadId)}
+                            onResolved={recordEscalationReceipt}
+                          />
                         );
                       }
                       if (card.kind === 'core_action_proposal') {

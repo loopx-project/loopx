@@ -18,7 +18,8 @@ import type { AuthorityStore, AuthorityStoreCommit, AuthorityStoreCommitResult, 
   AuthorityStoreReceiptResult, AuthorityStoreReceiptBatchResult, AuthorityStoreScanResult } from "./authority_store.ts";
 import { AuthorityStoreProtocolError, canonicalAuthorityBytes, canonicalAuthorityObject,
   canonicalAuthorityObjectList, canonicalAuthoritySha256, hashCanonicalCommitEnvelope,
-  normalizeAuthorityStoreCommit, requireAuthorityStoreId } from "./authority_store_codec.ts";
+  isAuthorityJsonObject, isCanonicalParsedAuthorityJson, normalizeAuthorityStoreCommit,
+  requireAuthorityStoreId } from "./authority_store_codec.ts";
 import {
   AUTHORITY_STATE_CHECKPOINT_INTERVAL,
   AuthorityStateReplay,
@@ -1183,16 +1184,17 @@ export class SqliteAuthorityStore implements AuthorityStore {
     // must reproduce its exact commit proof, and the cursor bounds must stay
     // contiguous with the head. Projection decoding never replays history;
     // the indexed continuity count still depends on retained cursor count.
-    const bounds = db.prepare(`SELECT
+    const bounds = cachedPrepare(db, `SELECT
       (SELECT CAST(MIN(cursor) AS TEXT) FROM commits) AS first,
       (SELECT CAST(MAX(cursor) AS TEXT) FROM commits) AS last,
       CAST((SELECT COUNT(*) FROM commits) AS TEXT) AS count`).get();
-    const row = db.prepare(
+    const row = cachedPrepare(
+      db,
       "SELECT CAST(cursor AS TEXT) AS sequence, projection, state_digest FROM head WHERE singleton = 1",
     ).get();
     if (!row) {
-      if (db.prepare("SELECT 1 FROM commits LIMIT 1").get() ||
-          db.prepare("SELECT 1 FROM checkpoints LIMIT 1").get()) {
+      if (cachedPrepare(db, "SELECT 1 FROM commits LIMIT 1").get() ||
+          cachedPrepare(db, "SELECT 1 FROM checkpoints LIMIT 1").get()) {
         protocol("SQLite authority head is missing for retained transactions");
       }
       return null;
@@ -1205,18 +1207,20 @@ export class SqliteAuthorityStore implements AuthorityStore {
         (bounds?.first !== "1" || bounds.last !== bounds.count || bounds.last !== row.sequence)) {
       protocol("SQLite authority store is not a contiguous committed lineage");
     }
-    const projection = canonicalAuthorityObject(this.parseJson(row.projection, "SQLite head projection"),
-      "SQLite head projection");
+    const parsedProjection = this.parseJson(row.projection, "SQLite head projection");
+    const projection = isAuthorityJsonObject(parsedProjection) && isCanonicalParsedAuthorityJson(parsedProjection)
+      ? parsedProjection
+      : canonicalAuthorityObject(parsedProjection, "SQLite head projection");
     const projectionBytes = Buffer.from(JSON.stringify(projection), "utf8");
     const digest = this.requireDigest(row.state_digest, "SQLite head state digest");
     if (createHash("sha256").update(projectionBytes).digest("hex") !== digest) {
       protocol("SQLite authority head digest mismatch");
     }
-    const retained = db.prepare(`SELECT ${COMMIT_COLUMNS} FROM commits WHERE cursor = ?`).get(row.sequence);
+    const retained = cachedPrepare(db, `SELECT ${COMMIT_COLUMNS} FROM commits WHERE cursor = ?`).get(row.sequence);
     if (!retained) protocol("SQLite authority head has no retained transaction");
     const newest = this.decodeCommitRow(retained as unknown as Record<string, unknown>);
     if (newest.state_digest !== digest) protocol("SQLite authority head state digest is not retained");
-    const parent = cursor === 1n ? null : db.prepare("SELECT state_digest FROM commits WHERE cursor = ?")
+    const parent = cursor === 1n ? null : cachedPrepare(db, "SELECT state_digest FROM commits WHERE cursor = ?")
       .get((cursor - 1n).toString());
     if (cursor === 1n
       ? newest.parent_state_digest !== null
@@ -1232,7 +1236,7 @@ export class SqliteAuthorityStore implements AuthorityStore {
     // Recovery of this head resumes from one retained checkpoint, so its
     // existence is part of the live contract even though its content is proven
     // when history is actually materialized.
-    if (!db.prepare("SELECT 1 FROM checkpoints WHERE cursor = ?")
+    if (!cachedPrepare(db, "SELECT 1 FROM checkpoints WHERE cursor = ?")
       .get(authorityStateCheckpointCursor(cursor).toString())) {
       protocol("SQLite authority checkpoint is missing for the live window");
     }

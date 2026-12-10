@@ -6,6 +6,11 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+from ...control_plane.effect_runtime import (
+    EffectRuntimeRemoteError,
+    EffectRuntimeStartupError,
+    effect_runtime_result,
+)
 from ...extensions.process_runtime import retire_owned_process
 
 CHANGE_QUALITY_SCOPE_SCHEMA_VERSION = "change_quality_scope_v0"
@@ -259,3 +264,43 @@ def build_change_quality_scope(
             "untracked": untracked,
         },
     }
+
+
+def assess_committed_scope_budget(repo_path: Path, scope: dict[str, Any]) -> dict[str, Any] | None:
+    """An advisory over the same committed tree that a PR reviewer can observe."""
+    sources = scope["sources"]
+    if not sources["committed"] or any(sources[key] for key in ("staged", "unstaged", "untracked")):
+        return None
+    base, head = scope["base_commit"], scope["head_commit"]
+    try:
+        result = _git(repo_path, "--no-replace-objects", "diff", "--no-ext-diff", "--no-textconv",
+                      "--numstat", "-z", f"{base}...{head}", "--")
+        if result.returncode != 0:
+            return None
+        entries = iter(result.stdout.split(b"\0")[:-1])
+        additions = deletions = 0
+        for entry in entries:
+            added, deleted, path = entry.split(b"\t", 2)
+            if not path:  # Git's -z rename/copy format carries two following path records.
+                next(entries)
+                next(entries)
+            if added != b"-" or deleted != b"-":
+                additions += int(added)
+                deletions += int(deleted)
+        history = {}
+        if _required_git_text(repo_path, "rev-parse", "--is-shallow-repository") == "false":
+            revision_range = f"{base}..{head}"
+            history = {
+                "commit_count": int(_required_git_text(repo_path, "--no-replace-objects",
+                                                       "rev-list", "--count", revision_range)),
+                "merge_commit_count": int(_required_git_text(repo_path, "--no-replace-objects",
+                                                             "rev-list", "--merges", "--count", revision_range)),
+            }
+        assessment = effect_runtime_result(
+            "capabilities.change_scope_budget.assess",
+            {"changed_files": scope["changed_file_count"], "additions": additions,
+             "deletions": deletions, **history},
+        )
+        return assessment if isinstance(assessment, dict) else None
+    except (ValueError, StopIteration, EffectRuntimeRemoteError, EffectRuntimeStartupError):
+        return None

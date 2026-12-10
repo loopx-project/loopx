@@ -11,6 +11,12 @@ from .control_plane.work_items.replan_history_codec import (
 from .control_plane import compact_control_plane_policy
 from .control_plane.coordination.local_authority import CanonicalTodoSnapshot as _CanonicalTodoSnapshot
 from .control_plane.effect_runtime import effect_runtime_request_scope
+from .control_plane.runtime.promotion_readiness import (
+    PROMOTION_READINESS_CLASSIFICATIONS,
+    PROMOTION_READINESS_FRESHNESS_HOURS,
+    add_promotion_readiness_freshness,
+    latest_promotion_readiness_event,
+)
 from .control_plane.status.adapter_status_vocabulary import (
     CONNECTED_ADAPTER_STATUSES as CONNECTED_ADAPTER_STATUSES,
     CONNECTED_DELIVERY_ADAPTER_STATUSES as CONNECTED_DELIVERY_ADAPTER_STATUSES,
@@ -46,12 +52,6 @@ from .control_plane.status.runtime_summaries import (
     build_status_runtime_summaries as _build_status_runtime_summaries_read_model,
 )
 from .contract import check_contract
-from .doctor import (
-    PROMOTION_READINESS_CLASSIFICATIONS,
-    PROMOTION_READINESS_FRESHNESS_HOURS,
-    add_promotion_readiness_freshness,
-    latest_promotion_readiness_event,
-)
 from .execution_profile import (
     compact_execution_profile,
     execution_profile_outcome_floor,
@@ -278,20 +278,6 @@ EVENT_LEDGER_EVIDENCE_CLASSIFICATIONS = {
     "needs_more_read_only_evidence",
     "read_only_project_map",
 }
-EVENT_LEDGER_EVIDENCE_HINTS = (
-    "artifact",
-    "blocker",
-    "ci",
-    "data",
-    "deploy",
-    "done",
-    "eval",
-    "evidence",
-    "failure",
-    "fail",
-    "metric",
-    "validation",
-)
 
 
 RUN_COMPACT_FIELDS = RUN_BASE_COMPACT_FIELDS
@@ -1214,7 +1200,6 @@ def build_status_runtime_summary_context() -> StatusRuntimeSummaryContext:
         run_has_external_evidence_watch_signal=run_has_external_evidence_watch_signal,
         decision_classifications=EVENT_LEDGER_DECISION_CLASSIFICATIONS,
         evidence_classifications=EVENT_LEDGER_EVIDENCE_CLASSIFICATIONS,
-        evidence_hints=EVENT_LEDGER_EVIDENCE_HINTS,
         state_classifications=EVENT_LEDGER_STATE_CLASSIFICATIONS,
         promotion_readiness_classifications=PROMOTION_READINESS_CLASSIFICATIONS,
         add_promotion_readiness_freshness=add_promotion_readiness_freshness,

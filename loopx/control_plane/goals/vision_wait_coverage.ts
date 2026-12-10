@@ -3,6 +3,7 @@ import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import { optionalNonEmptyString, requireInteger, requireJsonObject, requireStringArray } from "../runtime_decode.ts";
 import { projectTodoResumePlanning } from "../todos/resume_planning.ts";
 import { automaticResumeFields, normalizedTodoId, selectPendingResume } from "../todos/automatic_resume.ts";
+import { ACCEPTANCE_HOLD_TRIGGERS, GOAL_OUTCOME_UNCOVERED_TRIGGER } from "../work_items/replan_semantics.ts";
 
 const WAIT_STATE_SCHEMA = "goal_vision_wait_state_v0";
 const VISION_GAP = "vision_acceptance_gap";
@@ -187,12 +188,22 @@ function projectVisionWaitFromFacts(input: {request: JsonObject; gaps: JsonObjec
     waitItems: waitSelection.waitItems, agentId, automatic: waitSelection.automatic});
 }
 
+function isCoexistingAcceptanceContractGap(gap: JsonObject): boolean {
+  return gap.source === "goal_acceptance_contract" &&
+    typeof gap.kind === "string" &&
+    (gap.kind === GOAL_OUTCOME_UNCOVERED_TRIGGER || ACCEPTANCE_HOLD_TRIGGERS.has(gap.kind));
+}
+
 /** Composes resume planning and causal witness evaluation in one runtime call. */
 export function projectGoalVisionWaitState(requestValue: unknown): JsonObject | null {
   const request = requireJsonObject(requestValue, "vision wait state");
-  const gaps = visionGapRows(request.acceptance_gaps);
+  const allGaps = visionGapRows(request.acceptance_gaps);
   const selectableCount = requireInteger(request.selectable_advancement_count, "selectable_advancement_count");
-  if (!gaps.length || gaps.some(gap => gap.kind !== VISION_GAP) || selectableCount !== 0) return null;
+  if (selectableCount !== 0 || allGaps.some(gap => gap.kind !== VISION_GAP && !isCoexistingAcceptanceContractGap(gap))) {
+    return null;
+  }
+  const gaps = allGaps.filter(gap => gap.kind === VISION_GAP);
+  if (!gaps.length) return null;
   const causalIds = causalTodoIds(gaps);
   return causalIds ? projectVisionWaitFromFacts({request, gaps, causalIds}) : null;
 }

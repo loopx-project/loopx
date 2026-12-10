@@ -166,6 +166,7 @@ CONSUMER_MODULES = (
     "loopx.capabilities.benchmark_toolkit.factorial_contrast",
     "loopx.capabilities.benchmark_toolkit.integrity",
     "loopx.capabilities.benchmark_toolkit.runtime_continuity",
+    "loopx.capabilities.benchmark_toolkit.source_revision_fence",
     "loopx.capabilities.benchmark_toolkit.study_projection",
     "loopx.capabilities.benchmark_toolkit.trajectory_assessment_store",
     "loopx.capabilities.content_ops.item_lifecycle",
@@ -185,6 +186,7 @@ CONSUMER_MODULES = (
     "loopx.capabilities.periodic_report.incremental",
     "loopx.capabilities.periodic_report.machine_defaults",
     "loopx.capabilities.periodic_report.review",
+    "loopx.capabilities.pr_review_queue.review_body",
     "loopx.capabilities.progress_review.receipt",
     "loopx.chat.action_normalization",
     "loopx.chat.goal_lifecycle_actions",
@@ -210,7 +212,6 @@ CONSUMER_MODULES = (
     "loopx.control_plane.effect_runtime",
     "loopx.control_plane.goals.activation_service",
     "loopx.control_plane.goals.deletion_service",
-    "loopx.control_plane.goals.goal_amendment_proposal",
     "loopx.control_plane.projects.registry_codec",
     "loopx.control_plane.quota.heartbeat_receipt",
     "loopx.control_plane.quota.turn_envelope",
@@ -221,7 +222,6 @@ CONSUMER_MODULES = (
     "loopx.control_plane.testing.release_commit_qualification",
     "loopx.control_plane.testing.release_evaluation_gate",
     "loopx.control_plane.todos.completion_result",
-    "loopx.control_plane.todos.completion_transaction",
     "loopx.control_plane.todos.completion_validation",
     "loopx.control_plane.todos.completion_validation_store",
     "loopx.control_plane.todos.machine_section_projection",
@@ -231,10 +231,12 @@ CONSUMER_MODULES = (
     "loopx.control_plane.turn_driver.codex_sessions",
     "loopx.control_plane.turn_driver.decision_capture",
     "loopx.control_plane.turn_driver.epoch_prefetch",
+    "loopx.control_plane.turn_driver.host_recovery",
     "loopx.control_plane.turn_driver.operation_requests",
     "loopx.control_plane.turn_driver.session_recovery",
     "loopx.control_plane.work_items.governed_transition_proposal",
     "loopx.control_plane.work_items.progress_review_policy",
+    "loopx.control_plane.work_items.work_lane",
     "loopx.domain_packs.issue_fix",
     "loopx.extensions.lark.document_comment_provider",
     "loopx.extensions.lark.private_delivery_discovery",
@@ -1670,7 +1672,7 @@ def test_governed_transition_receipt_checks_the_intent_basis_field_only() -> Non
 
 
 def test_shadow_outbox_cursor_keeps_its_envelope_and_its_absent_option() -> None:
-    from loopx.control_plane.coordination.local_authority_shadow_outbox import (
+    from loopx.control_plane.coordination.local_authority_shadow_history import (
         DRAIN_CURSOR_SCHEMA,
         OutboxError,
         decode_cursor,

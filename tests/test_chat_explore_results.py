@@ -257,8 +257,9 @@ def test_populated_history_preserves_pages_and_original_comparisons(tmp_path, mo
     from loopx.control_plane import effect_runtime
     from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
     from loopx.control_plane.work_items import yardstick_decision as transport
+    from tests.legacy_dashboard_paths import legacy_dashboard_dir
 
-    fixture_path = Path(__file__).resolve().parents[1] / "apps/presentation/dashboard/smoke/research-verification-fixture.py"
+    fixture_path = legacy_dashboard_dir(Path(__file__).resolve().parents[1]) / "smoke/research-verification-fixture.py"
     fixture = run_path(str(fixture_path))
     goal_id = fixture["GOAL"]
     isolate_sqlite_runtime(tmp_path, monkeypatch)

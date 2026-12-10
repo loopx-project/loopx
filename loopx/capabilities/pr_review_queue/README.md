@@ -1029,6 +1029,27 @@ GitHub 检查汇总只有数字矩阵作业显示名时，旧取消占位和失�
 They must not include raw logs, private connector payloads, credentials, local
 absolute paths, private source bodies, or hidden CI artifacts.
 
+For explicitly targeted GitHub.com PRs that are open and ready for review,
+`merge_comparison` identifies the candidate merge commit and its parents.
+The proposal evidence commands and review plan use the same resolved repository,
+so they can be used from another Git checkout.
+GitHub's recorded `baseRefOid`
+still versions the proposal inventory. The packet supplies the comparison
+when the candidate's first parent matches the current target tip and its
+second parent matches the exact PR head. If the second read finds the PR has
+become a draft, refresh the target before scheduling a review. The integration
+diff command checks all three OIDs again after fetching the candidate. Refresh the exact target
+before publication and keep integration evidence bound to the comparison
+that was exercised.
+
+对显式指定且已就绪的开放 GitHub.com PR，`merge_comparison` 提供候选合并提交与
+两个父提交。提案证据命令和评审计划使用同一已解析仓库，可从其他 Git 工作区执行。
+`baseRefOid` 继续标识提案文件清单的版本。只有候选提交的第一父代
+是当前目标分支顶端、第二父代是指定 PR 头时，评审包才提供这组比较证据。如二次读取
+发现 PR 已转回草稿，重新读取目标后再安排评审。集成
+差异命令下载后会复核三个提交。发布评审前重新读取同一目标，并将集成验证
+证据绑定到实际验证过的比较版本。
+
 ## Response Shape
 
 `loopx_pr_review_command_response_v0`:

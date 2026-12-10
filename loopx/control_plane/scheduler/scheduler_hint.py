@@ -390,7 +390,7 @@ def _projection_facts(payload: Mapping[str, object]) -> dict[str, object]:
         ),
         "interaction_contract": {
             "agent_channel": _fields(
-                contract.get("agent_channel"), ("delivery_allowed",)
+                contract.get("agent_channel"), ("delivery_allowed", "selection_required")
             )
         },
         "agent_todo_summary": projected_summary,

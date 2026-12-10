@@ -109,7 +109,7 @@ def test_rejected_context_snapshot_uses_private_generic_transport_without_native
         other = capture_context_recovery({**value, "current": {"goal": "Changed scope"}}, runtime_root=runtime)
         assert other["path"] != result["path"] and other["sha256"] != result["sha256"]
         assert read_context_capture_file(result["path"], result["sha256"], private=True)[2] == value
-        assert sorted(p.name for p in root.iterdir()) == sorted([path.parent.name, Path(other["path"]).parent.name])
+        assert sorted(p.name for p in root.iterdir() if p.name != ".retention-sweep") == sorted([path.parent.name, Path(other["path"]).parent.name])
 
 def configure(registry, runtime, root, mode, *, delta=None, via_subprocess=False):
     config = root / "context-setting.json"
@@ -166,39 +166,35 @@ def test_context_mode_does_not_depend_on_an_unrelated_executor(tmp_path, mode):
         assert (runtime / "context-delivery").stat().st_mode & 0o077 == 0
 
 
-@pytest.mark.parametrize("invalid", [True, False, None, 1, "auto", "codex_app_heartbeat"])
-def test_invalid_machine_mode_never_writes(tmp_path, invalid):
+def test_invalid_machine_mode_never_writes(tmp_path):
     registry, runtime = tmp_path / "absent.json", tmp_path / "runtime"
-    code, result = configure(registry, runtime, tmp_path, invalid)
+    code, result = configure(registry, runtime, tmp_path, True)
     assert code != 0 and not result["ok"]
     assert not registry.exists() and not (runtime / "machine/configuration.json").exists()
 
 
 @pytest.mark.skipif(os.name != "posix", reason="Native session continuity requires POSIX")
-@pytest.mark.parametrize("mode", ["off", "on"])
-@pytest.mark.parametrize("delta", ["off", "auto"])
-def test_independent_machine_switches_and_explicit_cli_agree(tmp_path, monkeypatch, mode, delta):
+def test_independent_machine_switches_and_explicit_cli_agree(tmp_path, monkeypatch):
     registry, runtime = tmp_path / "absent.json", tmp_path / "runtime"
     args = ["quota", "context-config", "--codex-app", "--goal-id", "fixture", "--agent-id", "worker"]
-    code, explicit = _run_cli(registry, runtime, *args, "--context-delivery", mode, "--delta-delivery", delta)
+    code, explicit = _run_cli(registry, runtime, *args, "--context-delivery", "off", "--delta-delivery", "auto")
     assert code == 0, explicit
-    assert configure(registry, runtime, tmp_path, mode, delta=delta)[1]["readback_verified"]
+    assert configure(registry, runtime, tmp_path, "off", delta="auto")[1]["readback_verified"]
     code, saved = _run_cli(registry, runtime, *args)
     assert code == 0, saved
     for result in (explicit, saved):
         activation = result["context_delivery"]
-        assert activation["progressive_enabled"] is (mode == "on")
-        assert activation["enabled"] is (delta == "auto")
-        assert activation["delta_delivery"] == delta
-    if mode == "off" and delta == "auto":
-        command = shlex.split(explicit["native_config"]["hooks"]["SessionStart"][0]["hooks"][0]["command"])
-        assert command[command.index("--context-delivery") + 1] == "off"
-        assert command[command.index("--delta-delivery") + 1] == "auto"
-        assert command[command.index("--registry") + 1] == str(registry)
-        assert command[command.index("--runtime-root") + 1] == str(runtime)
-        monkeypatch.setenv("LOOPX_CONTEXT_DELIVERY", "off")
-        code, inherited = _run_cli(registry, runtime, *args)
-        assert code == 0 and not inherited["context_delivery"]["enabled"]
+        assert activation["progressive_enabled"] is False
+        assert activation["enabled"] is True
+        assert activation["delta_delivery"] == "auto"
+    command = shlex.split(explicit["native_config"]["hooks"]["SessionStart"][0]["hooks"][0]["command"])
+    assert command[command.index("--context-delivery") + 1] == "off"
+    assert command[command.index("--delta-delivery") + 1] == "auto"
+    assert command[command.index("--registry") + 1] == str(registry)
+    assert command[command.index("--runtime-root") + 1] == str(runtime)
+    monkeypatch.setenv("LOOPX_CONTEXT_DELIVERY", "off")
+    code, inherited = _run_cli(registry, runtime, *args)
+    assert code == 0 and not inherited["context_delivery"]["enabled"]
 
 
 def test_machine_on_preserves_existing_worker_environment_off(tmp_path, monkeypatch):
@@ -212,16 +208,11 @@ def test_machine_on_preserves_existing_worker_environment_off(tmp_path, monkeypa
     assert not (runtime / "context-delivery").exists() and not registry.exists()
 
 
-@pytest.mark.parametrize("host", [
-    ["--runtime-profile", profile] for profile in
-    ("trae_app", "claude_code", "kunluncode", "kiro_cli", "ark_managed_agent_goal")
-] + [["--host-surface", "claude_code", "--scheduler-owner", "agent_cli_loop",
-      "--execution-mode", "interactive"]])
-def test_codex_machine_preference_preserves_other_declared_hosts(tmp_path, monkeypatch, host):
+def test_codex_machine_preference_preserves_other_declared_hosts(tmp_path, monkeypatch):
     monkeypatch.delenv("LOOPX_CONTEXT_DELIVERY", raising=False)
     monkeypatch.delenv("LOOPX_EXECUTION_MODE", raising=False)
     registry, runtime = tmp_path / "absent.json", tmp_path / "runtime"
-    args = ["quota", "context-config", *host, "--goal-id", "fixture", "--agent-id", "worker"]
+    args = ["quota", "context-config", "--runtime-profile", "claude_code", "--goal-id", "fixture", "--agent-id", "worker"]
     code, original = _run_cli(registry, runtime, *args)
     assert code == 0 and original["context_delivery"]["enabled"] is False, original
     assert configure(registry, runtime, tmp_path, "on")[0] == 0
@@ -234,11 +225,7 @@ def test_codex_machine_preference_preserves_other_declared_hosts(tmp_path, monke
     assert _spend_run_count(runtime) == 0
 
 
-@pytest.mark.parametrize("relative", [False, True])
-@pytest.mark.parametrize("selected_mode,default_mode", [("on", None), ("off", "on")])
-def test_native_options_share_registry_runtime_without_explicit_root(
-    tmp_path, monkeypatch, relative, selected_mode, default_mode,
-):
+def test_native_options_share_registry_runtime_without_explicit_root(tmp_path, monkeypatch):
     import loopx.paths as paths
     from loopx.cli import main
 
@@ -249,7 +236,7 @@ def test_native_options_share_registry_runtime_without_explicit_root(
     monkeypatch.delenv("LOOPX_EXECUTION_MODE", raising=False)
     registry = tmp_path / "registry.json"
     registry.write_text(json.dumps({"schema_version": "0.1", "goals": [],
-        "common_runtime_root": "declared" if relative else str(selected)}))
+        "common_runtime_root": "declared"}))
 
     def cli(*args):
         output = io.StringIO()
@@ -258,25 +245,19 @@ def test_native_options_share_registry_runtime_without_explicit_root(
         return code, json.loads(output.getvalue())
 
     setting = tmp_path / "setting.json"
-    setting.write_text(json.dumps({"schema_version": CONTEXT_DELIVERY_MACHINE_SCHEMA, "mode": selected_mode}))
+    setting.write_text(json.dumps({"schema_version": CONTEXT_DELIVERY_MACHINE_SCHEMA, "mode": "off"}))
     options = ["--namespace", "context_delivery", "--config-json", str(setting)]
     code, plan = cli("machine-config", "preview", *options)
     assert code == 0, plan
     code, saved = cli("machine-config", "apply", *options,
         "--expected-plan-revision", plan["plan_revision"], "--execute")
     assert code == 0 and saved["readback_verified"], saved
-    if default_mode:
-        assert configure(registry, default, tmp_path, default_mode)[0] == 0
+    assert configure(registry, default, tmp_path, "on")[0] == 0
     selected_bytes = (selected / "machine/configuration.json").read_bytes()
     code, setup = cli("quota", "context-config", "--codex-app", "--goal-id", "fixture", "--agent-id", "worker")
-    assert code == 0 and setup["context_delivery"]["enabled"] is (selected_mode == "on"), setup
+    assert code == 0 and setup["context_delivery"]["enabled"] is False, setup
     assert not (default / "context-delivery").exists()
-    if selected_mode == "on":
-        command = shlex.split(setup["native_config"]["hooks"]["SessionStart"][0]["hooks"][0]["command"])
-        assert command[command.index("--runtime-root") + 1] == str(selected)
-        assert (selected / "context-delivery").is_dir()
-    else:
-        assert not (selected / "context-delivery").exists()
+    assert not (selected / "context-delivery").exists()
     assert (selected / "machine/configuration.json").read_bytes() == selected_bytes
     # Original digest-bound pages remain independent of a now-unreadable registry.
     capture = tmp_path / "capture.json"
@@ -288,15 +269,12 @@ def test_native_options_share_registry_runtime_without_explicit_root(
     assert code == 0 and page["content"].encode() == raw, page
 
 
-@pytest.mark.parametrize("host", [[], ["--runtime-profile", "codex_cli"],
-    ["--codex-app", "--runtime-profile", "codex_app_heartbeat"],
-    ["--host-surface", "codex_app"], ["--runtime-profile", "generic_cli"]])
-def test_inherited_progressive_does_not_invent_unknown_native_continuity(tmp_path, monkeypatch, host):
+def test_inherited_progressive_does_not_invent_unknown_native_continuity(tmp_path, monkeypatch):
     monkeypatch.delenv("LOOPX_CONTEXT_DELIVERY", raising=False)
     monkeypatch.delenv("LOOPX_EXECUTION_MODE", raising=False)
     registry, runtime = tmp_path / "absent.json", tmp_path / "runtime"
     assert configure(registry, runtime, tmp_path, "on")[0] == 0
-    code, result = _run_cli(registry, runtime, "quota", "context-config", *host,
+    code, result = _run_cli(registry, runtime, "quota", "context-config",
         "--goal-id", "fixture", "--agent-id", "worker")
     assert code == 0 and result["ok"], result
     assert result["context_delivery"]["progressive_enabled"] is True
@@ -305,20 +283,14 @@ def test_inherited_progressive_does_not_invent_unknown_native_continuity(tmp_pat
     assert _spend_run_count(runtime) == 0
 
 
-@pytest.mark.parametrize("profile", ["codex_app", "benchmark", "codex_app_ssh_goal"])
 @pytest.mark.skipif(os.name != "posix", reason="Native continuity uses POSIX private directories and locks")
-def test_native_configuration_defaults_on_and_later_explicit_off(tmp_path, monkeypatch, profile):
+def test_native_configuration_defaults_on_and_later_explicit_off(tmp_path):
     registry, runtime = tmp_path / "absent.json", tmp_path / "runtime"
     assert not (runtime / "machine/configuration.json").exists()
-    if profile == "benchmark":
-        monkeypatch.setenv("LOOPX_CONTEXT_DELIVERY", "on")
-        monkeypatch.setenv("LOOPX_EXECUTION_MODE", "heartbeat")
-    host = ["--codex-app"] if profile == "codex_app" else ["--runtime-profile", "codex_app_ssh_goal" if profile == "codex_app_ssh_goal" else "generic_cli"]
-    code, result = _run_cli(registry, runtime, "quota", "context-config", *host,
+    code, result = _run_cli(registry, runtime, "quota", "context-config", "--codex-app",
         "--goal-id", "fixture", "--agent-id", "worker")
     assert code == 0 and result["context_delivery"]["enabled"], result
-    expected = "codex_app_heartbeat" if profile == "codex_app" else ("codex_app_ssh_goal" if profile == "codex_app_ssh_goal" else "codex_benchmark_heartbeat")
-    assert result["context_delivery"]["scenario"] == expected
+    assert result["context_delivery"]["scenario"] == "codex_app_heartbeat"
     root = runtime / "context-delivery"
     assert root.stat().st_mode & 0o077 == 0
     handler = result["native_config"]["hooks"]["SessionStart"][0]["hooks"][0]

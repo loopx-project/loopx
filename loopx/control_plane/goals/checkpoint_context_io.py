@@ -264,6 +264,11 @@ def checkpoint_commit_guard(
         yield result
 
 
+def _file_sha256(path: Path) -> str:
+    with path.open("rb") as handle:
+        return hashlib.file_digest(handle, "sha256").hexdigest()
+
+
 def commit_checkpoint_run(
     *,
     runtime_root: Path,
@@ -291,8 +296,8 @@ def commit_checkpoint_run(
         "state_file": str(state_file.resolve()),
         "identity": identity.as_dict(),
         "locks": [cross_runtime_lock_witness(target) for target in targets],
-        "state_sha256": hashlib.sha256(state_file.read_bytes()).hexdigest(),
-        "index_sha256": hashlib.sha256(index.read_bytes()).hexdigest(),
+        "state_sha256": _file_sha256(state_file),
+        "index_sha256": _file_sha256(index),
         "facts": _local_source_facts(
             root,
             registry_path,

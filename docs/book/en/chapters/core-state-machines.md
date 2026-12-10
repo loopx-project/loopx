@@ -255,7 +255,7 @@ Here, “CAS” is a concurrency-control principle, not a claim that the entire 
 - settlement binds writeback, spend, and scheduler receipts to `goal_id + agent_id + turn_instance_id`.
 
 The matching source anchors are
-[`completion_transaction.py`](https://github.com/loopx-project/loopx/blob/main/loopx/control_plane/todos/completion_transaction.py),
+[`completion_transaction.ts`](https://github.com/loopx-project/loopx/blob/main/loopx/control_plane/todos/completion_transaction.ts),
 [`local_state_write_correctness.py`](https://github.com/loopx-project/loopx/blob/main/loopx/control_plane/runtime/local_state_write_correctness.py),
 [`authority_store.ts`](https://github.com/loopx-project/loopx/blob/main/loopx/control_plane/coordination/authority_store.ts),
 [`coordination/authority_core.py`](https://github.com/loopx-project/loopx/blob/main/loopx/control_plane/coordination/authority_core.py),

@@ -121,14 +121,12 @@ def attach_reward_memory_recall_after_should_run(
     agent_id: str,
     decision: Mapping[str, Any] | None = None,
 ) -> None:
-    heartbeat_receipt = payload.get("heartbeat_receipt")
+    from ..control_plane.quota.heartbeat_receipt import turn_context_heartbeat_receipt
+
     if (
         quota_command != "should-run"
         or not heartbeat_turn_id
-        or payload.get("ok") is not True
-        or payload.get("should_run") is not True
-        or not isinstance(heartbeat_receipt, Mapping)
-        or heartbeat_receipt.get("status") not in {"committed", "replayed"}
+        or turn_context_heartbeat_receipt(payload) is None
     ):
         return
     from ..capabilities.turn_context import attach_turn_context

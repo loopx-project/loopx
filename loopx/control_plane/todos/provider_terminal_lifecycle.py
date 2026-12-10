@@ -12,6 +12,7 @@ from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
+from ...agent_registry import load_goal_from_registry
 from ...state_refresh import now_local
 from ..coordination.local_authority import (
     LOCAL_AUTHORITY_SOURCES,
@@ -30,15 +31,13 @@ from ..effect_runtime import (
     effect_runtime_request_scope,
     effect_runtime_result,
 )
-from .completion_policy import build_completion_policy_request
-from .completion_transaction import require_completion_successor_todo_ids
 from .completion_validation import (
     completion_validation_execution,
     completion_validation_failure,
     execute_completion_validation_effects,
     resolve_private_completion_validation_declaration,
 )
-from .contract import resolve_next_user_task_class
+from .contract import normalize_todo_id_list, resolve_next_user_task_class
 from .mutation_authority import todo_lifecycle_facts
 from ..coordination.authority_source_capture import authority_registry_source
 from .path_resolution import resolve_todo_state_path
@@ -47,9 +46,62 @@ from .successor_derivation import build_successor_intents
 from .completion_result import read_completion_result, store_completion_result
 
 _TERMINAL_REQUEST_SCHEMA = "loopx_local_coordination_todo_terminal_lifecycle_request_v3"
+_COMPLETION_POLICY_REQUEST_SCHEMA = "loopx_todo_completion_policy_request_v0"
 _ARCHIVE_REQUEST_SCHEMA = "loopx_local_coordination_todo_archive_request_v0"
 _ARCHIVE_ACK_REQUEST_SCHEMA = "loopx_local_coordination_todo_archive_ack_request_v0"
 _ACCEPTED = {"applied", "recovered", "replayed", "no_change", "planned"}
+
+
+def require_completion_successor_todo_ids(
+    value: list[str] | None,
+) -> list[str]:
+    """Normalize caller-declared successors without silently dropping bad ids."""
+
+    normalized = normalize_todo_id_list(value)
+    if value and not normalized:
+        raise ValueError(
+            "successor_todo_ids must contain public "
+            "todo_<letters-digits-underscore-hyphen> tokens"
+        )
+    return normalized
+
+
+def _build_completion_policy_request(
+    *,
+    registry_path: Path,
+    goal_id: str,
+    registered_agents: list[str],
+    claimed_by: str | None = None,
+    next_claimed_by: str | None = None,
+    next_agent_todo: str | None = None,
+    next_continuation_policy: str | None = None,
+    next_excluded_agents: Iterable[str] = (),
+    self_merged: bool = False,
+    evidence: str | None = None,
+) -> dict[str, Any]:
+    """Project registry and caller facts for the TypeScript completion policy."""
+
+    goal = load_goal_from_registry(registry_path, goal_id)
+    coordination = goal.get("coordination") if isinstance(goal, Mapping) else None
+    agent_model = (
+        coordination.get("agent_model") if isinstance(coordination, Mapping) else None
+    )
+    if not agent_model and isinstance(goal, Mapping):
+        agent_model = goal.get("agent_model")
+    return {
+        "schema_version": _COMPLETION_POLICY_REQUEST_SCHEMA,
+        "goal_id": goal_id,
+        "agent_model": agent_model,
+        "claimed_by": claimed_by,
+        "registered_agents": list(registered_agents),
+        "next_claimed_by": next_claimed_by,
+        "next_agent_todo": next_agent_todo,
+        "next_continuation_policy": next_continuation_policy,
+        "next_excluded_agents": list(next_excluded_agents),
+        "self_merged": bool(self_merged),
+        "evidence": evidence,
+        "linked_successors": [],
+    }
 
 
 def _non_negative_integer(value: Any, label: str, *, optional: bool) -> int | None:
@@ -435,13 +487,13 @@ def terminal_canonical_todo_if_promoted(
             next_excluded_agents=next_excluded_agents,
         )
         completion_policy_request = (
-            build_completion_policy_request(
+            _build_completion_policy_request(
                 registry_path=registry_path,
                 goal_id=goal_id,
+                registered_agents=registered,
                 claimed_by=claimed_by,
                 next_claimed_by=next_claimed_by,
                 next_agent_todo=next_agent_todo,
-                next_action_kind=next_action_kind,
                 next_continuation_policy=next_continuation_policy,
                 next_excluded_agents=next_excluded_agents or [],
                 self_merged=self_merged,

@@ -303,18 +303,27 @@ def test_plan_uses_one_complete_source_check_without_weakening_refusal(monkeypat
     planning_source = build_turn_envelope(source) if case == "historical" else contract
     original = copy.deepcopy(planning_source)
     calls = []
-    invoke = transport.effect_runtime_projection_result
+    invoke_projection = transport.effect_runtime_projection_result
+    invoke_planning = transport.effect_runtime_result
 
-    def observed(method, params, **kwargs):
+    def observe_projection(method, params, **kwargs):
         if method == "quota.turn_envelope.evaluate":
             calls.append(params["operation"])
             if params["operation"] == "session_plan":
                 # Session reuse consumes validated lineage, never the full Goal body.
                 assert {"payload", "context", "envelope", "complete_host_request",
                         "source_transport"}.isdisjoint(params)
-        return invoke(method, params, **kwargs)
+        return invoke_projection(method, params, **kwargs)
 
-    monkeypatch.setattr(transport, "effect_runtime_projection_result", observed)
+    def observe_planning(method, params, **kwargs):
+        if method == "quota.turn_envelope.evaluate":
+            assert params["operation"] == "planning_facts"
+            assert kwargs.get("large_local_snapshot") is True
+            calls.append(params["operation"])
+        return invoke_planning(method, params, **kwargs)
+
+    monkeypatch.setattr(transport, "effect_runtime_projection_result", observe_projection)
+    monkeypatch.setattr(transport, "effect_runtime_result", observe_planning)
 
     def plan():
         return build_loopx_turn_plan(planning_source, host="dsh", execution_mode="isolated-headless",
@@ -776,15 +785,18 @@ def test_real_turn_preview_reaches_complete_codex_input(tmp_path, monkeypatch, p
     observed = json.loads((workspace / "received.txt").read_text().split("Turn request:\n", 1)[1])
     assert observed["schema_version"] == "loopx_turn_model_context_v0"
     assert "turn_envelope" not in observed
-    acceptance_sources = observed["task_context"]["interaction_contract"]["agent_channel"]["work_context"]["sources"]
-    acceptance_index = next(i for i, row in enumerate(acceptance_sources) if row["source"] == "goal_acceptance")
-    assert acceptance_sources[acceptance_index]["content"]["goal_acceptance_contract"] == expected_acceptance
-    assert observed["task_context"]["agent_todo_summary"]["goal_acceptance_contract_ref"] == (
-        f"$.interaction_contract.agent_channel.work_context.sources[{acceptance_index}].content.goal_acceptance_contract")
     saved = list(runtime.rglob("decisions/*.json"))
     assert len(saved) == 1
     saved_bytes = saved[0].read_bytes()
     original_source = json.loads(saved_bytes)
+    acceptance_sources = original_source["interaction_contract"]["agent_channel"]["work_context"]["sources"]
+    acceptance_index = next(i for i, row in enumerate(acceptance_sources) if row["source"] == "goal_acceptance")
+    assert acceptance_sources[acceptance_index]["content"]["goal_acceptance_contract"] == expected_acceptance
+    assert original_source["agent_todo_summary"]["goal_acceptance_contract_ref"] == (
+        f"$.interaction_contract.agent_channel.work_context.sources[{acceptance_index}].content.goal_acceptance_contract")
+    if observed.get("detail_ref", {}).get("offloaded_pointers"):
+        assert "/interaction_contract/agent_channel/work_context/sources" in observed["detail_ref"]["offloaded_pointers"]
+        assert "/agent_todo_summary" in observed["detail_ref"]["offloaded_pointers"]
     assert_host_task_context(observed, original_source)
     journal = json.loads((saved[0].parent.parent / saved[0].name).read_text())
     # Native journal persistence must preserve the captured source's number
@@ -807,6 +819,9 @@ def test_real_turn_preview_reaches_complete_codex_input(tmp_path, monkeypatch, p
             assert (workspace / "received.txt").read_bytes() == received
             assert f._quota_spend_count(runtime) == 0
             saved[0].write_bytes(saved_bytes)
+            import os as _os
+            if _os.name == "posix":
+                saved[0].chmod(0o600)
         code, recovered = f._run_cli(retry_args)
         assert code == 0 and recovered["status"] == "committed", recovered
         restored = json.loads((workspace / "received.txt").read_text().split("Turn request:\n", 1)[1])

@@ -174,6 +174,10 @@ def render_state_refresh_markdown(payload: Mapping[str, object]) -> str:
     ]
     lines.extend(delivery_lines)
     lines.extend(render_settlement_progress_markdown(payload_dict))
+    handoff = _mapping_value(payload_dict, "scheduler_handoff")
+    if handoff.get("read_only") is True and handoff.get("command"):
+        lines.extend(["", "## Scheduler Handoff", str(handoff["instruction"]), "",
+                      f'`{handoff["command"]}`'])
     if "external_sink_delivery_authorized" in payload_dict:
         lines.append(
             "- external_sink_delivery_authorized: "

@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+from contextlib import ExitStack
+import errno
 import json
 from pathlib import Path
 import sys
 import tempfile
 import threading
-from typing import Any
+from typing import Any, Callable
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[4]))
 
@@ -17,6 +20,9 @@ from loopx.chat_store import CHAT_TURN_SCHEMA_VERSION, ChatSessionStore
 class _HealthyAdapter:
     upstream_thread_id = "fixture-upstream"
 
+    def __init__(self, complete: Callable[[], dict[str, Any]] | None = None) -> None:
+        self.complete = complete
+
     def capabilities(self) -> dict[str, Any]:
         return {}
 
@@ -26,7 +32,9 @@ class _HealthyAdapter:
         event_sink: Any,
     ) -> dict[str, Any]:
         del message, event_sink
-        raise AssertionError("the fixture replaces runtime dispatch")
+        if self.complete is None:
+            raise AssertionError("the fixture replaces runtime dispatch")
+        return self.complete()
 
     def interrupt_turn(self, turn_id: str | None = None) -> None:
         del turn_id
@@ -49,12 +57,7 @@ def _turn_count(store: ChatSessionStore, session_id: str) -> int:
     return count
 
 
-def main() -> int:
-    scenario = sys.argv[1] if len(sys.argv) > 1 else ""
-    if scenario not in {"before_transcript", "after_queued"}:
-        raise ValueError("unknown acceptance fault scenario")
-
-    root = Path(tempfile.mkdtemp(prefix="loopx-chat-acceptance-http-"))
+def run(scenario: str, root: Path) -> int:
     project = root / "project"
     project.mkdir()
     registry_path = root / "registry.json"
@@ -102,11 +105,15 @@ def main() -> int:
             codex_home=str(root / "other-codex-home"),
         )["session_id"]
     )
-    runtime.adapters[session_id] = _HealthyAdapter()
-
     dispatch_started = threading.Event()
     dispatch_release = threading.Event()
     dispatch_count = 0
+
+    def complete_turn() -> dict[str, Any]:
+        nonlocal dispatch_count
+        dispatch_count += 1
+        dispatch_started.set()
+        return {"ok": True, "text": "Fixture reply."}
 
     def blocked_run_turn(**kwargs: object) -> None:
         nonlocal dispatch_count
@@ -123,7 +130,11 @@ def main() -> int:
             )
         done_event.set()
 
-    runtime._run_turn = blocked_run_turn
+    runtime.adapters[session_id] = _HealthyAdapter(
+        complete_turn if scenario == "readback" else None,
+    )
+    if scenario != "readback":
+        runtime._run_turn = blocked_run_turn
 
     failed = False
     if scenario == "before_transcript":
@@ -140,7 +151,7 @@ def main() -> int:
             return result
 
         store.append_message = fail_before_transcript
-    else:
+    elif scenario == "after_queued":
         original_append_event = store.append_event
 
         def fail_after_queued(*args: Any, **kwargs: Any) -> dict[str, Any]:
@@ -174,8 +185,43 @@ def main() -> int:
     )
 
     try:
-        if sys.stdin.readline().strip() != "inspect":
-            raise ValueError("fixture did not receive an inspect request")
+        original = None
+        with ExitStack() as fault:
+            if scenario == "readback":
+                if sys.stdin.readline().strip() != "arm":
+                    raise ValueError("fixture did not receive a readback request")
+                first = store.turn_for_client(session_id, "recoverable-request")
+                if first is None:
+                    raise AssertionError("original accepted Turn is missing")
+                turn_id = str(first["turn_id"])
+                settled = runtime.wait_for_turn(session_id=session_id, turn_id=turn_id, timeout_sec=10)
+                if settled["status"] != "completed":
+                    raise AssertionError("original Turn did not complete")
+                with runtime.lock:
+                    queue_worker = runtime.session_queue_threads.get(session_id)
+                if queue_worker is not None:
+                    queue_worker.join(timeout=5)
+                    if queue_worker.is_alive():
+                        raise TimeoutError("original queue dispatch did not finish")
+
+                path = store._turn_path(session_id, turn_id)
+                original = path, path.read_bytes(), store.messages(session_id)
+                store.__dict__.pop("_terminal_turn_discovery", None)
+                store._forget_client_turn_hint(session_id, "recoverable-request")
+                read_text = Path.read_text
+
+                def fail_once(candidate: Path, *args: Any, **kwargs: Any) -> str:
+                    nonlocal failed
+                    if candidate == path and not failed:
+                        failed = True
+                        raise OSError(errno.EIO, "private Turn read fault detail")
+                    return read_text(candidate, *args, **kwargs)
+
+                fault.enter_context(patch.object(Path, "read_text", fail_once))
+                print(json.dumps({"armed": True}), flush=True)
+
+            if sys.stdin.readline().strip() != "inspect":
+                raise ValueError("fixture did not receive an inspect request")
         if not dispatch_started.wait(timeout=5):
             raise TimeoutError("accepted turn was not dispatched")
         turn = store.turn_for_client(session_id, "recoverable-request")
@@ -197,6 +243,13 @@ def main() -> int:
         ]
         mismatch_turns = _turn_count(store, mismatched_session_id)
         mismatch_messages = store.messages(mismatched_session_id)
+        readback = {}
+        if original is not None:
+            path, original_record, original_messages = original
+            readback["original_readback_unchanged"] = (
+                path.read_bytes() == original_record
+                and store.messages(session_id) == original_messages
+            )
         print(
             json.dumps(
                 {
@@ -211,6 +264,7 @@ def main() -> int:
                     "mismatched_session_status": (
                         store.load_session(mismatched_session_id) or {}
                     ).get("status"),
+                    **readback,
                 }
             ),
             flush=True,
@@ -222,6 +276,14 @@ def main() -> int:
         server_thread.join(timeout=5)
         runtime.close()
     return 0
+
+
+def main() -> int:
+    scenario = sys.argv[1] if len(sys.argv) > 1 else ""
+    if scenario not in {"before_transcript", "after_queued", "readback"}:
+        raise ValueError("unknown acceptance fault scenario")
+    with tempfile.TemporaryDirectory(prefix="loopx-chat-acceptance-http-") as directory:
+        return run(scenario, Path(directory))
 
 
 if __name__ == "__main__":
