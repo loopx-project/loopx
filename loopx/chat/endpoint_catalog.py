@@ -18,6 +18,12 @@ from pathlib import Path
 from typing import Any
 
 from .dsh import STEWARD_SEGMENT_ENV, managed_dsh_chat_binding
+from .ark_ma_chat_adapter import (
+    ARK_MA_CHAT_ADAPTER_KIND,
+    ARK_MA_CHAT_AGENT_ID,
+    ARK_MA_CHAT_DISPLAY_NAME,
+    ark_ma_chat_readiness,
+)
 from ..control_plane.operator_provider import operator_provider_environ
 from ..control_plane.turn_driver.host_binding import MANAGED_TURN_HOST
 from ..hosts.kiro_cli import (
@@ -116,6 +122,23 @@ def managed_host_capability(runtime_root: Path | None = None, *, verify_installa
         "sandbox_mode": STEWARD_SEGMENT_ENV["DSH_PERMISSION_MODE"],
         "execution_profile": profile,
         "output_token_budget": binding.get("output_token_budget"),
+        "source": "builtin",
+    }
+
+
+def ark_ma_chat_capability() -> dict[str, Any]:
+    """Live readiness row for Ark Managed Agent sessions (default-off until configured)."""
+    return {
+        "agent_id": ARK_MA_CHAT_AGENT_ID,
+        "display_name": ARK_MA_CHAT_DISPLAY_NAME,
+        "adapter_kind": ARK_MA_CHAT_ADAPTER_KIND,
+        **ark_ma_chat_readiness(),
+        "streaming": True,
+        "resume": True,
+        "interrupt": True,
+        "steering": False,
+        "tool_calls": True,
+        "trust_scope": "remote_sandbox",
         "source": "builtin",
     }
 
@@ -253,5 +276,6 @@ def builtin_chat_endpoints(
             "source": "builtin",
         },
         managed_host_capability(runtime_root),
+        ark_ma_chat_capability(),
         *oar_chat_endpoints(include_unavailable=include_unavailable_oar),
     ]

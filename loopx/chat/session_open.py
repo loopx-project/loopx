@@ -75,6 +75,7 @@ from ..control_plane.turn_driver.execution_profile import managed_execution_prof
 from ..control_plane.turn_driver.host_binding import MANAGED_TURN_HOST
 from ..file_lock import exclusive_cross_runtime_file_lock
 from ..hosts.kiro_cli import KIRO_CLI_CHAT_AGENT_ID, kiro_cli_chat_command
+from .ark_ma_chat_adapter import ARK_MA_CHAT_AGENT_ID, ArkMaChatAdapter
 from .coordination import PROJECT_CONTEXT_VERSION
 
 if TYPE_CHECKING:
@@ -300,8 +301,9 @@ def goal_creation_display_message(store: ChatSessionStore, *, session_id: str, c
 
 def _supports_live_model_id(adapter: object) -> bool:
     from .oar_chat_adapter import OarChatAdapter
+    from .ark_ma_chat_adapter import ArkMaChatAdapter
 
-    return isinstance(adapter, (ACPStdioAdapter, CodexAppServerAdapter, OarChatAdapter)) or (
+    return isinstance(adapter, (ACPStdioAdapter, CodexAppServerAdapter, OarChatAdapter, ArkMaChatAdapter)) or (
         getattr(adapter, "adapter_kind", None) == "antigravity_ls"
     )
 
@@ -499,6 +501,13 @@ class ChatSessionLifecycleMixin:
             return self._start_acp_adapter(
                 command=kiro_cli_chat_command(self.kiro_cli_bin), work_dir=work_dir,
                 resume_thread_id=resume_thread_id, execution_mode=execution_mode, agent_config=agent_config)
+        if agent_id == ARK_MA_CHAT_AGENT_ID:
+            return ArkMaChatAdapter.start(
+                work_dir=work_dir,
+                resume_thread_id=resume_thread_id,
+                context_summary=f"{goal_id}: {objective}".strip() if goal_id is not None else objective.strip(),
+                timeout_sec=self.hard_timeout_sec if self.hard_timeout_sec is not None else 600.0,
+            )
         endpoint = self.endpoint_registry.get(agent_id)
         if endpoint is not None:
             return self._start_acp_adapter(

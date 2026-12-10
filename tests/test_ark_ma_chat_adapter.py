@@ -1,0 +1,523 @@
+from __future__ import annotations
+
+from contextlib import nullcontext
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+from pathlib import Path
+import threading
+from typing import Any
+
+import pytest
+
+from loopx.capabilities.native_chat.steward_managed_mode import (
+    MANAGED_SESSION_EXECUTOR_HOSTS,
+    managed_session_host_for_session,
+)
+from loopx.chat.ark_ma_chat_adapter import (
+    ARK_MA_CHAT_ADAPTER_KIND,
+    ARK_MA_CHAT_AGENT_ID,
+    ArkMaChatAdapter,
+    ark_ma_chat_readiness,
+)
+from loopx.chat.endpoint_catalog import ark_ma_chat_capability
+from loopx.chat_agent import CodexChatAgentError, CodexChatTimeoutError
+from loopx.control_plane.effect_runtime import effect_runtime_result
+from loopx.control_plane.turn_driver.ark_ma_turn_host import (
+    ArkMaClientError,
+    ArkMaHttpClient,
+    resolve_ark_ma_client_from_env,
+)
+
+
+class _FakeMaServerState:
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.created_sessions: list[dict[str, Any]] = []
+        self.received_headers: list[dict[str, str]] = []
+        self.events_by_session: dict[str, list[dict[str, Any]]] = {}
+        self.session_status: dict[str, str] = {}
+        self.turn_counter = 0
+        self.fail_next_post_status: int | None = None
+        self.fail_next_post_body: str = ""
+        self.emit_error_on_next_turn: bool = False
+        self.emit_compaction_on_next_turn: bool = False
+
+
+def _start_fake_ma_server(state: _FakeMaServerState) -> tuple[ThreadingHTTPServer, str]:
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+        def _send_json(self, code: int, payload: dict[str, Any]) -> None:
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self) -> None:  # noqa: N802
+            path = self.path.split("?", 1)[0]
+            parts = [p for p in path.split("/") if p]
+            if len(parts) == 4 and parts[:3] == ["api", "v3", "sessions"]:
+                sid = parts[3]
+                with state.lock:
+                    status = state.session_status.get(sid, "idle")
+                self._send_json(200, {"id": sid, "status": status})
+                return
+            if len(parts) == 5 and parts[:3] == ["api", "v3", "sessions"] and parts[4] == "events":
+                sid = parts[3]
+                with state.lock:
+                    events = list(state.events_by_session.get(sid, []))
+                self._send_json(200, {"data": events, "has_more": False})
+                return
+            self._send_json(404, {"error": "not found"})
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length") or "0")
+            raw = self.rfile.read(length).decode("utf-8") if length else "{}"
+            payload = json.loads(raw)
+            headers = {k.lower(): v for k, v in self.headers.items()}
+            path = self.path.split("?", 1)[0]
+            parts = [p for p in path.split("/") if p]
+            if parts == ["api", "v3", "sessions"]:
+                with state.lock:
+                    sid = f"sesn-fake-{len(state.created_sessions) + 1}"
+                    state.created_sessions.append(payload)
+                    state.events_by_session[sid] = []
+                    state.session_status[sid] = "idle"
+                self._send_json(200, {"id": sid, "status": "idle"})
+                return
+            if len(parts) == 5 and parts[:3] == ["api", "v3", "sessions"] and parts[4] == "events":
+                sid = parts[3]
+                with state.lock:
+                    state.received_headers.append(headers)
+                    if state.fail_next_post_status is not None:
+                        code = state.fail_next_post_status
+                        body = state.fail_next_post_body
+                        state.fail_next_post_status = None
+                        state.fail_next_post_body = ""
+                        self.send_response(code)
+                        self.send_header("Content-Type", "text/plain")
+                        self.end_headers()
+                        self.wfile.write(body.encode("utf-8"))
+                        return
+                    state.turn_counter += 1
+                    tnum = state.turn_counter
+                    user_ev_id = f"sevt-user-{tnum}"
+                    user_text = payload["events"][0]["content"][0]["text"]
+                    turn_events: list[dict[str, Any]] = [
+                        {"id": user_ev_id, "type": "user.message", "content": [{"type": "text", "text": user_text}]},
+                        {"id": f"sevt-start-{tnum}", "type": "span.model_request_start"},
+                    ]
+                    if state.emit_compaction_on_next_turn:
+                        state.emit_compaction_on_next_turn = False
+                        turn_events.append({"id": f"sevt-compact-{tnum}", "type": "session.context_compaction"})
+                    if state.emit_error_on_next_turn:
+                        state.emit_error_on_next_turn = False
+                        turn_events.append(
+                            {
+                                "id": f"sevt-err-{tnum}",
+                                "type": "session.error",
+                                "error": {"type": "provider_error", "message": "upstream model failure"},
+                            }
+                        )
+                    else:
+                        turn_events.extend(
+                            [
+                                {"id": f"sevt-tool-{tnum}", "type": "agent.tool_use", "name": "bash"},
+                                {
+                                    "id": f"sevt-msg-{tnum}",
+                                    "type": "agent.message",
+                                    "session_thread_id": f"sthr-{sid}",
+                                    "turn_id": f"turn-{tnum}",
+                                    "content": [{"type": "text", "text": f"reply-{tnum}: {user_text[:40]}"}],
+                                },
+                                {
+                                    "id": f"sevt-end-{tnum}",
+                                    "type": "span.model_request_end",
+                                    "provider": "byok-provider",
+                                    "model_id": "test-model-v1",
+                                    "model_usage": {
+                                        "input_tokens": 1000 * tnum,
+                                        "output_tokens": 120,
+                                        "cache_read_input_tokens": 600 * (tnum - 1),
+                                        "cache_creation_input_tokens": 0,
+                                    },
+                                },
+                                {
+                                    "id": f"sevt-idle-{tnum}",
+                                    "type": "session.status_idle",
+                                    "stop_reason": {"type": "end_turn"},
+                                },
+                            ]
+                        )
+                    state.events_by_session.setdefault(sid, []).extend(turn_events)
+                    state.session_status[sid] = "idle"
+                self._send_json(200, {"data": [{"id": user_ev_id, "type": "user.message"}]})
+                return
+            self._send_json(404, {"error": "not found"})
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    host, port = server.server_address
+    return server, f"http://{host}:{port}"
+
+
+def test_ark_ma_readiness_is_default_off_and_supports_http_byok() -> None:
+    off = ark_ma_chat_readiness({})
+    assert off["available"] is False
+    assert off["unavailable_reason"] == "ark_ma_not_configured"
+
+    missing_byok = ark_ma_chat_readiness(
+        {
+            "LOOPX_ARK_MA_AGENT_ID": "agent-demo",
+            "LOOPX_ARK_MA_BASE_URL": "https://example.invalid",
+            "ARK_API_KEY": "platform-secret-123456",
+            "LOOPX_ARK_MA_MODEL_AUTH_ENV": "MODEL_SECRET_TOKEN",
+        }
+    )
+    assert missing_byok["available"] is False
+    assert missing_byok["unavailable_reason"] == "api_key_not_set"
+    assert missing_byok["environment_variable"] == "MODEL_SECRET_TOKEN"
+
+    ready = ark_ma_chat_readiness(
+        {
+            "LOOPX_ARK_MA_AGENT_ID": "agent-demo",
+            "LOOPX_ARK_MA_BASE_URL": "https://example.invalid",
+            "ARK_API_KEY": "platform-secret-123456",
+            "LOOPX_ARK_MA_MODEL_AUTH_ENV": "MODEL_SECRET_TOKEN",
+            "MODEL_SECRET_TOKEN": "byok-secret-987654",
+        }
+    )
+    assert ready["available"] is True
+    assert ready["transport"] == "http"
+
+    client = resolve_ark_ma_client_from_env(
+        environ={
+            "LOOPX_ARK_MA_BASE_URL": "https://example.invalid",
+            "ARK_API_KEY": "platform-secret-123456",
+            "LOOPX_ARK_MA_MODEL_AUTH_ENV": "MODEL_SECRET_TOKEN",
+            "MODEL_SECRET_TOKEN": "byok-secret-987654",
+        }
+    )
+    assert isinstance(client, ArkMaHttpClient)
+
+
+def test_ark_ma_http_client_and_chat_adapter_two_turns_byok_headers_and_redaction(tmp_path: Path) -> None:
+    state = _FakeMaServerState()
+    server, base_url = _start_fake_ma_server(state)
+    try:
+        env = {
+            "LOOPX_ARK_MA_AGENT_ID": "agent-test-001",
+            "LOOPX_ARK_MA_ENVIRONMENT_ID": "env-test-001",
+            "LOOPX_ARK_MA_BASE_URL": base_url,
+            "ARK_API_KEY": "plat-key-secret-abcdef",
+            "LOOPX_ARK_MA_MODEL_AUTH_ENV": "TEST_BYOK_TOKEN",
+            "TEST_BYOK_TOKEN": "byok-token-secret-xyz123",
+        }
+        client = ArkMaHttpClient(
+            base_url=base_url,
+            api_key_env="ARK_API_KEY",
+            model_auth_env="TEST_BYOK_TOKEN",
+            poll_interval_seconds=0.05,
+            environ=env,
+        )
+        adapter = ArkMaChatAdapter.start(
+            work_dir=tmp_path,
+            context_summary="Test goal",
+            client=client,
+            environ=env,
+        )
+        assert adapter.upstream_thread_id == "sesn-fake-1"
+        assert adapter.healthcheck() is True
+
+        seen_events: list[tuple[str, dict[str, Any]]] = []
+        seen_usage: list[dict[str, Any]] = []
+        resp1 = adapter.start_turn(
+            "first question",
+            lambda kind, payload: seen_events.append((kind, payload)),
+            on_usage=seen_usage.append,
+        )
+        assert "reply-1:" in str(resp1.get("message") or "")
+        assert any(k == "agent.phase" and p.get("phase") == "tool_use" for k, p in seen_events)
+        assert any(k == "answer.final" for k, _ in seen_events)
+        assert seen_usage[-1]["model"] == "test-model-v1"
+        assert seen_usage[-1]["input_tokens"] == 1000
+        assert adapter.current_model_id == "test-model-v1"
+
+        # Verify per-request BYOK header & beta header were sent
+        sent_headers = state.received_headers[0]
+        assert sent_headers["authorization"] == "Bearer plat-key-secret-abcdef"
+        assert sent_headers["x-ark-beta"] == "agentic-2026-06-01"
+        assert sent_headers["x-user-model-header-authorization"] == "Bearer byok-token-secret-xyz123"
+        assert sent_headers["x-client-request-id"] == sent_headers["x-request-id"]
+
+        # Turn 2 with compaction signal: must not replay Turn 1 assistant text, must rotate context_generation
+        gen_before = adapter.context_generation
+        state.emit_compaction_on_next_turn = True
+        resp2 = adapter.start_turn("second question", None, on_usage=seen_usage.append)
+        assert "reply-2:" in str(resp2.get("message") or "")
+        assert "reply-1:" not in str(resp2.get("message") or "")
+        assert adapter.last_compaction_observed is True
+        assert adapter.context_generation != gen_before
+        assert seen_usage[-1]["cache_tokens"] == 600
+
+        # Error turn must fail closed
+        state.emit_error_on_next_turn = True
+        with pytest.raises(CodexChatAgentError) as exc_info:
+            adapter.start_turn("trigger error", None)
+        assert exc_info.value.error_code == "ark_ma_session_error"
+
+        # Upstream HTTP error echoing secret must be redacted
+        state.fail_next_post_status = 401
+        state.fail_next_post_body = "invalid credential: byok-token-secret-xyz123"
+        with pytest.raises(ArkMaClientError) as http_exc:
+            client.send_turn_events(session_id="sesn-fake-1", text="hi", timeout_seconds=5.0)
+        assert "byok-token-secret-xyz123" not in str(http_exc.value)
+        assert "[REDACTED]" in str(http_exc.value)
+
+        # Expired deadline fails with timeout
+        with pytest.raises(CodexChatTimeoutError):
+            adapter.timeout_sec = -1.0
+            adapter.start_turn("expired", None)
+        adapter.close_session()
+        assert adapter.healthcheck() is False
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_ark_ma_native_task_policy_and_ts_control_plane_authority(tmp_path: Path) -> None:
+    state = _FakeMaServerState()
+    server, base_url = _start_fake_ma_server(state)
+    try:
+        env = {
+            "LOOPX_ARK_MA_AGENT_ID": "agent-test-002",
+            "LOOPX_ARK_MA_BASE_URL": base_url,
+            "ARK_API_KEY": "plat-key-secret-abcdef",
+        }
+        client = ArkMaHttpClient(base_url=base_url, poll_interval_seconds=0.05, environ=env)
+        adapter = ArkMaChatAdapter.start(work_dir=tmp_path, client=client, environ=env)
+        adapter._launch_guard = lambda: nullcontext()
+
+        # Rejects Codex local sandbox policy claims fail-closed
+        with pytest.raises(ValueError, match="remote_managed_sandbox"):
+            adapter.start_native_task_turn(
+                "run task",
+                None,
+                {"type": "workspaceWrite", "writableRoots": [str(tmp_path)]},
+            )
+
+        # Accepts canonical remote_managed_sandbox policy
+        policy = effect_runtime_result(
+            "collaboration.session.managed_turn.sandbox_policy",
+            {
+                "host": "ark-managed-agent",
+                "actor": {
+                    "schema_version": "loopx_managed_session_actor_v0",
+                    "goal_id": "demo-goal",
+                    "agent_id": "demo-agent",
+                    "workspace_path": str(tmp_path),
+                },
+                "authority": {
+                    "should_run": True,
+                    "normal_delivery_allowed": True,
+                    "_work_identity": {
+                        "goal_id": "demo-goal",
+                        "agent_id": "demo-agent",
+                        "todo_id": "todo_1",
+                    },
+                    "execution_preparation": {
+                        "todo_id": "todo_1",
+                        "agent_id": "demo-agent",
+                        "state": "ready",
+                        "delivery_allowed": True,
+                    },
+                    "goal_boundary": {"write_scope": ["**"]},
+                },
+                "validation": {
+                    "todo_id": "todo_1",
+                    "state": "ready",
+                    "reason": "ok",
+                    "source": "declared",
+                    "canonical_done": False,
+                    "effects": [],
+                },
+                "task_lease": {
+                    "schema_version": "task_lease_v0",
+                    "status": "active",
+                    "goal_id": "demo-goal",
+                    "todo_id": "todo_1",
+                    "owner": "demo-agent",
+                    "version": 1,
+                    "write_scopes": ["**"],
+                },
+            },
+        )
+        assert policy["type"] == "remote_managed_sandbox"
+        assert policy["admittedWriteScope"] == "workspace_write"
+
+        observed_usage: list[dict[str, Any]] = []
+        resp = adapter.start_native_task_turn(
+            "execute governed task",
+            None,
+            policy,
+            on_usage_observed=observed_usage.append,
+        )
+        assert "reply-1:" in str(resp.get("message") or "")
+        assert len(observed_usage) == 1
+        assert observed_usage[0]["provider"] == "ark-managed-agent"
+        assert observed_usage[0]["model"] == "test-model-v1"
+
+        assert MANAGED_SESSION_EXECUTOR_HOSTS[ARK_MA_CHAT_AGENT_ID] == "ark-managed-agent"
+        assert (
+            managed_session_host_for_session(
+                {
+                    "agent_id": ARK_MA_CHAT_AGENT_ID,
+                    "executor_endpoint_id": ARK_MA_CHAT_AGENT_ID,
+                    "adapter_kind": ARK_MA_CHAT_ADAPTER_KIND,
+                }
+            )
+            == "ark-managed-agent"
+        )
+        cap = ark_ma_chat_capability()
+        assert cap["agent_id"] == ARK_MA_CHAT_AGENT_ID
+        assert cap["adapter_kind"] == ARK_MA_CHAT_ADAPTER_KIND
+        assert cap["trust_scope"] == "remote_sandbox"
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_managed_inbox_steering_queues_mentions_for_ark_managed_agent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from datetime import datetime, timezone
+
+    from loopx.extensions.lark import managed_inbox_steering as mod
+
+    inbox_dir = tmp_path / ".loopx" / "inbox" / "demo"
+    inbox_dir.mkdir(parents=True, exist_ok=True)
+    (inbox_dir / "events.ndjson").write_text("{}\n", encoding="utf-8")
+    cfg_path = tmp_path / "route.json"
+    cfg_path.write_text(
+        json.dumps(
+            {"schema_version": "lark_event_inbox_config_v0", "enabled": True, "inbox_dir": ".loopx/inbox/demo"}
+        ),
+        encoding="utf-8",
+    )
+    reg_path = tmp_path / "registry.json"
+    reg_path.write_text("{}", encoding="utf-8")
+
+    enqueued: list[dict[str, Any]] = []
+    delivered_receipts: list[dict[str, Any]] = []
+    recorded_bindings: list[dict[str, Any]] = []
+
+    class _FakeStore:
+        root = tmp_path / "chat"
+
+        def load_session(self, sid: str) -> dict[str, Any]:
+            return {
+                "session_id": sid,
+                "goal_id": "g1",
+                "managed_agent_id": "agent-1",
+                "continue_goal": True,
+                "continuation_reply_routes": ["demo-route"],
+                "active_turn_id": "turn-active",
+                "adapter_kind": ARK_MA_CHAT_ADAPTER_KIND,
+            }
+
+        def turn_for_client(self, sid: str, client_id: str) -> None:
+            return None
+
+        def steering_receipt(self, sid: str, client_id: str) -> None:
+            return None
+
+    class _FakeController:
+        adapters: dict[str, Any] = {}
+        coordination_runtime_root = tmp_path / "runtime"
+
+        def steer_active_turn(self, **kwargs: Any) -> Any:
+            raise AssertionError("steer_active_turn must not be called for ark_managed_agent")
+
+        def enqueue_turn(self, **kwargs: Any) -> tuple[dict[str, Any], bool]:
+            enqueued.append(kwargs)
+            return {"turn_id": "turn-queued-1", "status": "queued"}, True
+
+    class _FakeService:
+        store = _FakeStore()
+        controller = _FakeController()
+
+        def _request(self, sid: str, agent_id: str, kind: str) -> dict[str, Any]:
+            return {"session_id": sid, "agent_id": agent_id, "kind": kind}
+
+        def admit(self, req: Any, turn: Any = None) -> None:
+            return None
+
+    now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    monkeypatch.setattr(
+        mod,
+        "_resolve_route_inbox",
+        lambda *_a, **_kw: (reg_path, tmp_path / "runtime", {"goal_id": "g1"}, tmp_path, cfg_path),
+    )
+    monkeypatch.setattr(mod, "_resolve_lark_activation", lambda *_a, **_kw: None)
+    monkeypatch.setattr(
+        mod,
+        "inspect_lark_event_inbox",
+        lambda **_kw: {
+            "items": [
+                {
+                    "message_id": "om_live_1",
+                    "route_key": "demo-route",
+                    "received_at": now,
+                    "create_time": now,
+                    "delivery_mode": "mention",
+                    "requires_reply": True,
+                    "text": "hello while busy",
+                }
+            ]
+        },
+    )
+    monkeypatch.setattr(mod, "_live_mention", lambda *_a, **_kw: True)
+    monkeypatch.setattr(mod, "emit_received_feedback", lambda **_kw: None)
+    monkeypatch.setattr(mod, "emit_processing_feedback", lambda **_kw: None)
+    monkeypatch.setattr(
+        mod,
+        "deliver_lark_markdown_reply",
+        lambda **kwargs: delivered_receipts.append(kwargs),
+    )
+    monkeypatch.setattr(
+        mod,
+        "_record_managed_delivery_binding",
+        lambda **kwargs: recorded_bindings.append(kwargs),
+    )
+    monkeypatch.setattr(mod, "_reconcile_turn_binding_if_terminal", lambda *_a, **_kw: None)
+
+    session = {
+        "session_id": "sess-1",
+        "goal_id": "g1",
+        "managed_agent_id": "agent-1",
+        "managed_workspace_path": str(tmp_path),
+        "continue_goal": True,
+        "continuation_reply_routes": ["demo-route"],
+        "active_turn_id": "turn-active",
+        "adapter_kind": ARK_MA_CHAT_ADAPTER_KIND,
+    }
+    turn = {
+        "turn_id": "turn-active",
+        "status": "running",
+        "origin": "lark",
+        "client_turn_id": "inbox.demo-route.om_prev",
+        "upstream_turn_id": "sesn-fake:abc",
+        "started_at": now,
+    }
+    mod.steer_running_inbox(_FakeService(), session, turn, {})
+    assert len(enqueued) == 1
+    assert enqueued[0]["session_id"] == "sess-1"
+    assert len(recorded_bindings) == 1
+    assert recorded_bindings[0]["turn_id"] == "turn-queued-1"
+    assert len(delivered_receipts) == 1
+    assert "队列" in delivered_receipts[0]["text"]
+    assert delivered_receipts[0]["finalize_reactions"] is False

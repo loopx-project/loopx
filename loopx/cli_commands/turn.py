@@ -142,7 +142,7 @@ def _handle_turn_command_scoped(
 
             args.oar_runtime = normalize_oar_turn_runtime_id(getattr(args, "oar_runtime", None))
         if (native_host_runner is not None or native_session_binding_resolver is not None) and (
-            args.host not in {"codex-app-server", "oar"}
+            args.host not in {"codex-app-server", "oar", "ark-managed-agent"}
             or native_host_runner is None
             or native_session_binding_resolver is None
         ):
@@ -586,7 +586,9 @@ def _handle_turn_command_scoped(
                     return 1
             # Operation-equipped app-server sessions retain their Todo-bound
             # approval/handoff contract; this option controls exec conversation reuse.
-            native_in_process_oar = bool(args.host == "oar" and native_host_runner is not None)
+            native_in_process_oar = bool(
+                args.host in {"oar", "ark-managed-agent"} and native_host_runner is not None
+            )
             session_scope = resolve_turn_session_scope(
                 host=args.host,
                 requested_session_scope=args.session_scope,

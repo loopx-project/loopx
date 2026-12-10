@@ -904,7 +904,9 @@ def execute_turn_run_once(
                 operator_inbox_urgency_projector=operator_inbox_urgency_projector,
                 turn_start_hook_dispatch=turn_start_hook_dispatch, goal_ref=goal_ref,
                 fresh_dispatch=dispatch_operation is not None,
-                native_in_process_host=bool(args.host == "oar" and native_host_runner is not None),
+                native_in_process_host=bool(
+                    args.host in {"oar", "ark-managed-agent"} and native_host_runner is not None
+                ),
             )
             if dispatch_operation is not None:
                 current = launch["current"]

@@ -540,6 +540,20 @@ export const OAR_HOST_CAPABILITIES: HostHarnessCapabilities =
       "Open Agent Runtime boundary CLI Turn host with lineage-bound local sessions and LoopX-owned Goal admission.",
   });
 
+export const ARK_MANAGED_AGENT_HOST_CAPABILITIES: HostHarnessCapabilities =
+  defineHostHarnessCapabilities({
+    host_id: "ark-managed-agent",
+    integration_tier: "boundary_cli",
+    adapter_module: "loopx.control_plane.turn_driver.ark_ma_turn_host",
+    supported_capabilities: ["session_identity_binding"],
+    hook_events: [],
+    requires_utf8_stdio: true,
+    native_goal_primitive: false,
+    native_scheduler_primitive: false,
+    description:
+      "Ark Managed Agent remote session Turn host with lineage-bound remote sessions, compaction epoch tracking, and LoopX-owned Goal admission.",
+  });
+
 export const TRAE_APP_HOST_CAPABILITIES: HostHarnessCapabilities =
   defineHostHarnessCapabilities({
     host_id: "trae-app",
@@ -557,6 +571,7 @@ export const CANONICAL_HOST_HARNESS_CAPABILITIES: readonly HostHarnessCapabiliti
   Object.freeze([
     AGY_HOST_CAPABILITIES,
     ANTIGRAVITY_APP_HOST_CAPABILITIES,
+    ARK_MANAGED_AGENT_HOST_CAPABILITIES,
     CLAUDE_HOST_CAPABILITIES,
     CODEX_APP_HOST_CAPABILITIES,
     CODEX_APP_SERVER_HOST_CAPABILITIES,
@@ -574,6 +589,7 @@ export const DEFAULT_HOST_CAPABILITIES_REGISTRY: HostCapabilitiesRegistry =
 // Resolve only their exact aliases. A distinct surface needs its own facts.
 const RUNTIME_HOST_ALIASES: ReadonlyMap<string, string> = new Map([
   ["antigravity_app", "antigravity-app"],
+  ["ark_managed_agent", "ark-managed-agent"],
   ["claude-code", "claude"],
   ["claude_code", "claude"],
   ["codex_app", "codex-app"],
