@@ -535,6 +535,7 @@ class ArkMaHttpClient:
         *,
         session_thread_id: str | None = None,
         timeout_seconds: float = 5.0,
+        deadline: float | None = None,
     ) -> bool:
         """Send a best-effort ``user.interrupt`` to clear a running turn or stale requires_action barrier."""
         quoted = urllib.parse.quote(session_id, safe="")
@@ -542,13 +543,20 @@ class ArkMaHttpClient:
         if session_thread_id and session_thread_id.strip():
             event_item["session_thread_id"] = session_thread_id.strip()
         req_id = f"loopx_int_{uuid.uuid4().hex[:14]}"
+        effective_timeout = max(0.05, timeout_seconds)
+        if deadline is not None:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                return False
+            effective_timeout = min(effective_timeout, rem)
         try:
             self._request_json(
                 "POST",
                 f"/sessions/{quoted}/events",
                 body={"events": [event_item]},
                 extra_headers={"X-Client-Request-Id": req_id, "X-Request-Id": req_id},
-                timeout_seconds=max(1.0, timeout_seconds),
+                timeout_seconds=effective_timeout,
+                deadline=deadline,
             )
             return True
         except ArkMaClientError:
@@ -610,11 +618,33 @@ class ArkMaHttpClient:
         prior_events = self._list_session_events(session_id, limit=5, max_pages=1, deadline=deadline)
         if clear_stale_requires_action and self._latest_event_needs_pre_interrupt(prior_events):
             rem = (deadline - time.monotonic()) if deadline is not None else 5.0
-            if self.interrupt_session(session_id, session_thread_id=session_thread_id, timeout_seconds=min(5.0, max(1.0, rem))):
+            if deadline is not None and rem <= 0:
+                raise ArkMaClientError(
+                    "Ark MA turn exceeded timeout_seconds before preflight interrupt",
+                    failure_kind="executor_timeout",
+                )
+            if self.interrupt_session(
+                session_id,
+                session_thread_id=session_thread_id,
+                timeout_seconds=min(5.0, max(0.05, rem)),
+                deadline=deadline,
+            ):
                 rem_wait = (deadline - time.monotonic()) if deadline is not None else None
-                if rem_wait is None or rem_wait > 0.2:
-                    time.sleep(min(0.25, rem_wait) if rem_wait is not None else 0.25)
+                if rem_wait is not None and rem_wait <= 0:
+                    raise ArkMaClientError(
+                        "Ark MA turn exceeded timeout_seconds after preflight interrupt",
+                        failure_kind="executor_timeout",
+                    )
+                if rem_wait is None:
+                    time.sleep(0.25)
+                elif rem_wait > 0.2:
+                    time.sleep(min(0.25, rem_wait - 0.1))
                 prior_events = self._list_session_events(session_id, limit=5, max_pages=1, deadline=deadline)
+            elif deadline is not None and deadline - time.monotonic() <= 0:
+                raise ArkMaClientError(
+                    "Ark MA turn exceeded timeout_seconds during preflight interrupt",
+                    failure_kind="executor_timeout",
+                )
         seen_ids: set[str] = {
             str(item.get("id")) for item in prior_events if isinstance(item.get("id"), str) and item.get("id")
         }
@@ -648,6 +678,7 @@ class ArkMaHttpClient:
             session_id,
             session_thread_id=session_thread_id,
             timeout_seconds=min(5.0, rem),
+            deadline=deadline,
         )
 
     def _execute_requires_action_round(
