@@ -367,3 +367,35 @@ test('a long multiline prompt passes Core bounded-text validation while keeping 
 
   await rejects(service.preview({ agent: 'codex', cwd: granted, permission: 'read_only', objective: '\u0007\u0000\r\n\t' }), 400);
 });
+
+test('pi and opencode adapters support workspace_auto Goal launch while rejecting read_only fail-closed', async () => {
+  const registry = join(mkdtempSync(join(tmpdir(), 'loopx-reg-pi-')), 'registry.json');
+  writeFileSync(registry, JSON.stringify({ goals: [{ id: 'g-pi', repo: granted }] }));
+  const fake = fileURLToPath(new URL('./fixtures/fake-loopx.mjs', import.meta.url));
+  const dataDir = mkdtempSync(join(tmpdir(), 'loopx-data-pi-'));
+  const service = new LoopxService({
+    dataDir, core,
+    adapters: new Map([
+      ['pi', { id: 'pi', capabilities: { permissionModes: [] } }],
+      ['opencode', { id: 'opencode', capabilities: { permissionModes: [] } }],
+    ]) as never,
+    dirs: { all: () => [root] } as never,
+    cli: { command: [process.execPath, fake], registry },
+  });
+  const manager = fakeManager('none', 'pi');
+  service.attach(manager.api as never);
+
+  const caps = service.capabilities();
+  for (const agentId of ['pi', 'opencode']) {
+    const row = caps.find((entry) => entry.agent === agentId);
+    assert.ok(row, `expected ${agentId} in Goal capabilities`);
+    assert.equal(row.permissions.find((p) => p.id === 'workspace_auto')?.available, true);
+    assert.equal(row.permissions.find((p) => p.id === 'read_only')?.available, false);
+    await rejects(service.preview({ agent: agentId, cwd: granted, permission: 'read_only', objective: 'Check read-only rejection' }), 400);
+    const preview = await service.preview({ agent: agentId, cwd: granted, permission: 'workspace_auto', objective: `Run public benchmark on ${agentId}` });
+    assert.equal(preview.workspace, granted);
+    assert.equal(proposals.get(preview.proposalId)?.normalized_parameters?.agent_id, agentId);
+    const applied = await service.apply({ proposalId: preview.proposalId, agent: agentId, permission: 'workspace_auto' });
+    assert.equal(applied.adapter, agentId);
+  }
+});

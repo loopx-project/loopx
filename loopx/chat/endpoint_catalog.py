@@ -56,7 +56,11 @@ OAR_CHAT_RUNTIME_BY_AGENT_ID: dict[str, dict[str, str]] = {
 # Built-in OAR CLI endpoints explicitly authorized for managed Goal sessions
 # running with disclosed `unrestricted_explicit` permissions. Ordinary read-only
 # chats remain fail-closed with `oar_read_only_unavailable`.
-OAR_MANAGED_UNRESTRICTED_AGENT_IDS: frozenset[str] = frozenset({"agy-cli"})
+OAR_MANAGED_UNRESTRICTED_AGENT_IDS: frozenset[str] = frozenset({"agy-cli", "pi", "opencode"})
+OAR_MANAGED_UNRESTRICTED_RUNTIME_IDS: frozenset[str] = frozenset(
+    OAR_CHAT_RUNTIME_BY_AGENT_ID[agent_id]["runtime_id"]
+    for agent_id in OAR_MANAGED_UNRESTRICTED_AGENT_IDS
+)
 
 
 def oar_chat_endpoints(*, include_unavailable: bool = False) -> list[dict[str, Any]]:

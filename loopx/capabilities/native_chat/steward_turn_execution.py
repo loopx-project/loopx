@@ -433,7 +433,9 @@ def execute_steward_turn(
                 "task_lease": managed_lease,
             }
             if request["host"] == "oar":
-                policy_params["oar_runtime_id"] = "antigravity"
+                policy_params["oar_runtime_id"] = (
+                    adapter.runtime_id if isinstance(adapter, OarChatAdapter) else ""
+                )
             managed_policy = as_dict(
                 effect_runtime_result(
                     "collaboration.session.managed_turn.sandbox_policy",
