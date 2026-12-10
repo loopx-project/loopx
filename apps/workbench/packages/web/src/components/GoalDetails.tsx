@@ -12,7 +12,7 @@ import { GoalControllerProfile } from './GoalControllerProfile';
 import { OriginalConversations } from './OriginalConversations';
 import { GoalFiles } from './GoalFiles';
 import { AcceptanceTreeAdaptiveCard, GoalAcceptance } from './GoalAcceptance';
-import { resolveAcceptanceTreeView } from '../loopx/acceptance';
+import { readAcceptance, resolveAcceptanceTreeView, resolveTreeOwnerGate } from '../loopx/acceptance';
 import { GoalResearch } from './GoalResearch';
 import { GoalReports } from './GoalReports';
 import { GoalGovernance } from './GoalGovernance';
@@ -42,17 +42,29 @@ function GoalOverviewRead({
   token,
   goalId,
   goal,
+  writable = false,
   compactOverview,
+  onOpenAcceptance,
+  onMutated,
   onRefresh,
 }: {
   token?: string;
   goalId: string;
   goal?: LoopxGoal;
+  writable?: boolean;
   compactOverview?: { hideStatus?: boolean; hideObjective?: boolean; hideTodoProgress?: boolean };
+  onOpenAcceptance?: () => void;
+  onMutated?: () => void;
   onRefresh?: () => void;
 }) {
   const [read, setRead] = useState<{ detail: LoopxGoalDetail | null; error: string | null }>({ detail: null, error: null });
   const [revision, setRevision] = useState(0);
+  const [gateBusy, setGateBusy] = useState(false);
+  const [gateError, setGateError] = useState('');
+  const gateFlight = useRef(false);
+  useEffect(() => {
+    setGateError('');
+  }, [goalId]);
   useEffect(() => {
     let active = true;
     const controller = new AbortController();
@@ -77,10 +89,42 @@ function GoalOverviewRead({
   const objective = goal?.objective && !isPlaceholderGoalText(goal.objective) ? goal.objective : null;
   const recommendation = detail.recommendedAction && !isPlaceholderGoalText(detail.recommendedAction) ? detail.recommendedAction : null;
   const overviewTree = goal?.acceptance?.goalId === goalId ? resolveAcceptanceTreeView(goal.acceptance.contract) : null;
+  const handleOverviewOwnerGate = async (decision: 'approve' | 'reject') => {
+    if (gateFlight.current || !writable || !overviewTree?.pendingOwnerGate) return;
+    const expectedGateId = overviewTree.pendingOwnerGate.gateId;
+    gateFlight.current = true;
+    setGateBusy(true);
+    setGateError('');
+    try {
+      const readback = await readAcceptance(token, goalId);
+      const liveGateId = readback.contract?.acceptanceTree?.pendingOwnerGate?.gateId ?? null;
+      if (liveGateId !== expectedGateId) {
+        throw new Error('stale_owner_gate');
+      }
+      await resolveTreeOwnerGate(token, goalId, decision, readback.providerRevision);
+      setRevision(v => v + 1);
+      onMutated?.();
+    } catch {
+      setGateError(t('loopx.accept.unconfirmed'));
+    } finally {
+      gateFlight.current = false;
+      setGateBusy(false);
+    }
+  };
   return <div className="goal-detail-overview">
     {!compactOverview?.hideStatus && <p>{statusWord(detail.status ?? goal?.status ?? 'unknown')}</p>}
     {!compactOverview?.hideObjective && objective && <p className="goal-detail-objective">{objective}</p>}
-    {overviewTree && <AcceptanceTreeAdaptiveCard tree={overviewTree} compact />}
+    {overviewTree && (
+      <AcceptanceTreeAdaptiveCard
+        tree={overviewTree}
+        compact
+        writable={writable}
+        busy={gateBusy}
+        onResolveOwnerGate={decision => void handleOverviewOwnerGate(decision)}
+        onOpenAcceptance={onOpenAcceptance}
+      />
+    )}
+    {gateError ? <p role="alert" className="goal-failure">{gateError}</p> : null}
     {!compactOverview?.hideTodoProgress && <p>{t('loopx.overview.todoProgress', detail.userTodos.done + detail.agentTodos.done, detail.userTodos.total + detail.agentTodos.total)}</p>}
     {detail.monitors.length > 0 && (
       <p className="goal-detail-monitors">
@@ -146,6 +190,7 @@ export function GoalDetails({ token, goalId, machineAvailable = true, goal, thre
   );
   const [externalSessionsProbe, setExternalSessionsProbe] = useState<OriginalConversationsProbe | null>(null);
   const [reportOpenNonce, setReportOpenNonce] = useState(0);
+  const [acceptanceOpenNonce, setAcceptanceOpenNonce] = useState(0);
   const userSelectedRef = useRef(false);
   const autoFocusAllowedRef = useRef(true);
   const prevGoalIdRef = useRef(goalId);
@@ -235,7 +280,13 @@ export function GoalDetails({ token, goalId, machineAvailable = true, goal, thre
         token={token}
         goalId={goalId}
         goal={goal}
+        writable={Boolean(bound) && goal?.activationState === 'active'}
         compactOverview={compactOverview}
+        onOpenAcceptance={() => {
+          setAcceptanceOpenNonce(n => n + 1);
+          selectDirectSection('acceptance');
+        }}
+        onMutated={handleMutated}
         onRefresh={() => {
           autoFocusAllowedRef.current = false;
           setProbeRefresh(v => v + 1);
@@ -376,6 +427,6 @@ export function GoalDetails({ token, goalId, machineAvailable = true, goal, thre
       )}
       {!conversationsActive && activePanel?.body}
     </> : sections.map(item => <GoalDetailSection key={item.id} label={item.label} initiallyOpen={item.open}
-      forceOpenSignal={item.id === 'reports' ? reportOpenNonce : 0}>{item.body}</GoalDetailSection>)}
+      forceOpenSignal={item.id === 'reports' ? reportOpenNonce : item.id === 'acceptance' ? acceptanceOpenNonce : 0}>{item.body}</GoalDetailSection>)}
   </div>;
 }

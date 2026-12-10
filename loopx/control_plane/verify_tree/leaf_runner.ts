@@ -20,7 +20,7 @@
  *      deterministic metrics.
  */
 
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   chmodSync,
   existsSync,
@@ -29,6 +29,8 @@ import {
   mkdirSync,
   readFileSync,
   realpathSync,
+  renameSync,
+  rmSync,
   statSync,
   writeFileSync,
 } from "node:fs";
@@ -124,6 +126,11 @@ export function freezeOutOfTreeSealedHoldout(
     throw new Error("relativePaths must contain 1..512 explicit holdout files");
   }
 
+  const sortedRelPaths = [...new Set(options.relativePaths.map(normalizeSafeRelPath))].sort();
+  if (sortedRelPaths.length !== options.relativePaths.length) {
+    throw new Error("relativePaths contains duplicate holdout file paths");
+  }
+
   const sourceRoot = realpathSync(options.sourceRoot);
   const solverRoot = realpathSync(options.solverWritableRoot);
   mkdirSync(options.sealDestinationRoot, { recursive: true });
@@ -139,79 +146,111 @@ export function freezeOutOfTreeSealedHoldout(
     throw new Error(`Sealed holdout '${options.sealId}' already exists and is immutable`);
   }
 
-  mkdirSync(sealedRoot, { recursive: true, mode: 0o755 });
-  const createdDirs = new Set<string>([sealedRoot]);
-  const sortedRelPaths = [...new Set(options.relativePaths.map(normalizeSafeRelPath))].sort();
-  if (sortedRelPaths.length !== options.relativePaths.length) {
-    throw new Error("relativePaths contains duplicate holdout file paths");
-  }
+  const stagingRoot = path.join(
+    destParent,
+    `.${options.sealId}.staging-${process.pid}-${randomUUID().slice(0, 8)}`,
+  );
+  mkdirSync(stagingRoot, { recursive: true, mode: 0o755 });
+  const stagingDirs = new Set<string>([stagingRoot]);
+  const stagedFiles: string[] = [];
 
-  const entries: SealedHoldoutFileEntry[] = [];
-  for (const relPath of sortedRelPaths) {
-    const srcFile = assertNoSymlinkChain(sourceRoot, relPath);
-    const srcStat = statSync(srcFile);
-    if (!srcStat.isFile()) {
-      throw new Error(`Holdout source '${relPath}' must be a regular file`);
-    }
-
-    const dstFile = path.join(sealedRoot, ...relPath.split("/"));
-    const dstDir = path.dirname(dstFile);
-    if (!createdDirs.has(dstDir)) {
-      mkdirSync(dstDir, { recursive: true, mode: 0o755 });
-      let walk = dstDir;
-      while (walk.startsWith(sealedRoot) && walk.length >= sealedRoot.length) {
-        createdDirs.add(walk);
-        const parent = path.dirname(walk);
-        if (parent === walk) break;
-        walk = parent;
+  try {
+    const entries: SealedHoldoutFileEntry[] = [];
+    for (const relPath of sortedRelPaths) {
+      const srcFile = assertNoSymlinkChain(sourceRoot, relPath);
+      const srcStat = statSync(srcFile);
+      if (!srcStat.isFile()) {
+        throw new Error(`Holdout source '${relPath}' must be a regular file`);
       }
+
+      const dstFile = path.join(stagingRoot, ...relPath.split("/"));
+      const dstDir = path.dirname(dstFile);
+      if (!stagingDirs.has(dstDir)) {
+        mkdirSync(dstDir, { recursive: true, mode: 0o755 });
+        let walk = dstDir;
+        while (walk.startsWith(stagingRoot) && walk.length >= stagingRoot.length) {
+          stagingDirs.add(walk);
+          const parent = path.dirname(walk);
+          if (parent === walk) break;
+          walk = parent;
+        }
+      }
+
+      // Hardlink (`os.link`) without symlink traversal, then lock read-only (`0o444`).
+      linkSync(srcFile, dstFile);
+      stagedFiles.push(dstFile);
+      chmodSync(dstFile, 0o444);
+
+      const bytes = readFileSync(dstFile);
+      const dstStat = lstatSync(dstFile);
+      if (dstStat.isSymbolicLink() || !dstStat.isFile()) {
+        throw new Error(`Sealed holdout file '${relPath}' failed post-link verification`);
+      }
+      entries.push({
+        relative_path: relPath,
+        sha256: sha256Hex(bytes),
+        size_bytes: dstStat.size,
+        inode: Number(dstStat.ino),
+      });
     }
 
-    // Hardlink (`os.link`) without symlink traversal, then lock read-only (`0o444`).
-    linkSync(srcFile, dstFile);
-    chmodSync(dstFile, 0o444);
-
-    const bytes = readFileSync(dstFile);
-    const dstStat = lstatSync(dstFile);
-    if (dstStat.isSymbolicLink() || !dstStat.isFile()) {
-      throw new Error(`Sealed holdout file '${relPath}' failed post-link verification`);
-    }
-    entries.push({
-      relative_path: relPath,
-      sha256: sha256Hex(bytes),
-      size_bytes: dstStat.size,
-      inode: Number(dstStat.ino),
+    const canonicalPayload = JSON.stringify({
+      schema_version: OUT_OF_TREE_SEAL_SCHEMA_VERSION,
+      seal_id: options.sealId,
+      files: entries.map((e) => ({
+        relative_path: e.relative_path,
+        sha256: e.sha256,
+        size_bytes: e.size_bytes,
+      })),
     });
+    const sealDigest = `sha256:${sha256Hex(canonicalPayload)}`;
+    const stagingManifestPath = path.join(stagingRoot, ".seal_manifest.json");
+    const manifest: OutOfTreeSealedHoldoutManifest = {
+      schema_version: OUT_OF_TREE_SEAL_SCHEMA_VERSION,
+      seal_id: options.sealId,
+      seal_digest: sealDigest,
+      sealed_root: sealedRoot,
+      files: entries,
+    };
+    writeFileSync(stagingManifestPath, JSON.stringify(manifest, null, 2), { mode: 0o444 });
+    stagedFiles.push(stagingManifestPath);
+    chmodSync(stagingManifestPath, 0o444);
+
+    if (existsSync(sealedRoot)) {
+      throw new Error(`Sealed holdout '${options.sealId}' already exists and is immutable`);
+    }
+    // Atomically publish completed staging directory to final `sealedRoot`.
+    renameSync(stagingRoot, sealedRoot);
+
+    // Lock published directories deepest-first to read-only (`0o555`) so solver processes cannot unlink or inject files.
+    const publishedDirs = [...stagingDirs]
+      .map((d) => (d === stagingRoot ? sealedRoot : path.join(sealedRoot, path.relative(stagingRoot, d))))
+      .sort((a, b) => b.length - a.length);
+    for (const dir of publishedDirs) {
+      chmodSync(dir, 0o555);
+    }
+
+    return manifest;
+  } catch (err) {
+    if (existsSync(stagingRoot)) {
+      for (const d of [...stagingDirs].sort((a, b) => a.length - b.length)) {
+        try {
+          chmodSync(d, 0o755);
+        } catch {
+          // Best-effort unlock before cleanup
+        }
+      }
+      for (const f of stagedFiles) {
+        try {
+          chmodSync(f, 0o644);
+        } catch {
+          // Best-effort unlock before cleanup
+        }
+      }
+      rmSync(stagingRoot, { recursive: true, force: true });
+    }
+    throw err;
   }
-
-  const canonicalPayload = JSON.stringify({
-    schema_version: OUT_OF_TREE_SEAL_SCHEMA_VERSION,
-    seal_id: options.sealId,
-    files: entries.map((e) => ({
-      relative_path: e.relative_path,
-      sha256: e.sha256,
-      size_bytes: e.size_bytes,
-    })),
-  });
-  const sealDigest = `sha256:${sha256Hex(canonicalPayload)}`;
-  const manifestPath = path.join(sealedRoot, ".seal_manifest.json");
-  const manifest: OutOfTreeSealedHoldoutManifest = {
-    schema_version: OUT_OF_TREE_SEAL_SCHEMA_VERSION,
-    seal_id: options.sealId,
-    seal_digest: sealDigest,
-    sealed_root: sealedRoot,
-    files: entries,
-  };
-  writeFileSync(manifestPath, JSON.stringify(manifest, null, 2), { mode: 0o444 });
-  chmodSync(manifestPath, 0o444);
-
-  // Lock directories deepest-first to read-only (`0o555`) so solver processes cannot unlink or inject files.
-  const dirsDeepFirst = [...createdDirs].sort((a, b) => b.length - a.length);
-  for (const dir of dirsDeepFirst) {
-    chmodSync(dir, 0o555);
-  }
-
-  return manifest;
 }
 
 export interface VerifyOutOfTreeHoldoutResult {

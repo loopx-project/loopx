@@ -249,7 +249,10 @@ test('Goal Overview first screen auto-renders ratchet climbing curve for MetricN
     assert.equal(card.props['data-first-screen-mode'], 'climbing_curve');
     assert.equal(renderer!.root.findAllByType('svg').some(n => n.props.className === 'acceptance-tree-curve'), true);
     assert.equal(renderer!.root.findAllByProps({ 'data-testid': 'acceptance-tree-m1-voided' }).length, 1);
-    assert.equal(renderer!.root.findAllByProps({ 'data-testid': 'acceptance-owner-gate' }).length, 1);
+    const overviewOwnerGate = renderer!.root.findByProps({ 'data-testid': 'acceptance-owner-gate' });
+    // Even on an unbound read-only Overview, the pending Owner Gate card exposes a navigation button to Acceptance (never 0 buttons).
+    assert.ok(overviewOwnerGate.findAllByType('button').length >= 1);
+    assert.equal(overviewOwnerGate.findAllByProps({ 'data-testid': 'acceptance-owner-gate-open-section' }).length, 1);
 
     // Gate-only contract renders compact_gates with zero SVG chart chrome
     const gateOnlyContract = parseContract({
@@ -326,6 +329,109 @@ test('GoalAcceptance Owner Gate resolves relaxation requests in place via resolv
     });
     assert.equal(posts.length, 1);
     assert.equal(posts[0]!.action, 'resolve-tree-gate');
+    assert.deepEqual(posts[0]!.document, { decision: 'reject' });
+  } finally {
+    await act(async () => renderer?.unmount());
+    globalThis.fetch = saved;
+  }
+});
+
+test('GoalDetails Overview resolves pending Owner Gate in place when bound without eager acceptance polling', async () => {
+  const saved = globalThis.fetch;
+  const fetches: string[] = [];
+  const posts: Array<Record<string, unknown>> = [];
+  let renderer: ReactTestRenderer | undefined;
+  globalThis.fetch = async (input, init) => {
+    const url = String(input);
+    fetches.push(`${init?.method ?? 'GET'}:${url}`);
+    if (url.includes('status.json')) {
+      return Response.json({
+        goal_filter: 'g-quant',
+        attention_queue: {
+          items: [{
+            goal_id: 'g-quant',
+            status: 'active',
+            user_todos: { items: [], total_count: 0, open_count: 0, done_count: 0 },
+            agent_todos: { items: [], total_count: 1, open_count: 1, done_count: 0 },
+          }],
+        },
+      });
+    }
+    if (init?.method === 'POST' && url.includes('goal-acceptance')) {
+      const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+      posts.push(body);
+      return Response.json({
+        ok: true,
+        goal_id: 'g-quant',
+        provider_revision: 'rev-overview-2',
+        goal_acceptance_contract: {
+          acceptance_tree: { ...rawQuantitativeTree, revision: 4, pending_owner_gate: null },
+        },
+      });
+    }
+    if (url.includes('goal-acceptance')) {
+      return Response.json({
+        ok: true,
+        goal_id: 'g-quant',
+        provider_revision: 'rev-overview-1',
+        goal_acceptance_contract: { acceptance_tree: rawQuantitativeTree },
+      });
+    }
+    return Response.json({ ok: true });
+  };
+  try {
+    const parsedObs = parseObservation({
+      schema_version: 'goal_acceptance_observation_projection_v0',
+      goal_id: 'g-quant',
+      coverage: 'partial',
+      missing_sources: [],
+      truncated: false,
+      acceptance_gaps: [],
+      guards: [],
+      goal_acceptance_contract: { acceptance_tree: rawQuantitativeTree },
+    });
+    const quantGoal: LoopxGoal = {
+      goalId: 'g-quant',
+      title: 'CLI Trajectory Retrieval',
+      status: 'active',
+      activationState: 'active',
+      objective: 'Optimize CLI trajectory search latency <= 15ms',
+      parentId: null,
+      agents: ['antigravity-architect'],
+      lifecyclePhase: null,
+      updatedAt: null,
+      acceptance: parsedObs,
+    };
+    const boundThread = {
+      id: 't-bound',
+      status: 'idle',
+      loopxInfo: { goalId: 'g-quant', goalTitle: 'CLI Trajectory Retrieval' },
+    } as never;
+
+    await act(async () => {
+      renderer = create(React.createElement(GoalDetails, {
+        token: 'tok',
+        goalId: 'g-quant',
+        goal: quantGoal,
+        threads: [boundThread],
+        directReader: true,
+        onBrowseFiles() {},
+      }));
+      await tick();
+    });
+
+    // Overview does NOT eagerly poll goal-acceptance before user clicks an Owner Gate button
+    assert.equal(fetches.some(f => f.includes('goal-acceptance')), false);
+    const gateCard = renderer!.root.findByProps({ 'data-testid': 'acceptance-owner-gate' });
+    const buttons = gateCard.findAllByType('button');
+    assert.equal(buttons.length, 3); // Reject, Approve, Open Acceptance
+    await act(async () => {
+      buttons[0]!.props.onClick();
+      await tick();
+    });
+    assert.equal(posts.length, 1);
+    assert.equal(posts[0]!.action, 'resolve-tree-gate');
+    assert.equal(posts[0]!.expected_provider_revision, 'rev-overview-1');
     assert.deepEqual(posts[0]!.document, { decision: 'reject' });
   } finally {
     await act(async () => renderer?.unmount());

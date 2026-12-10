@@ -92,9 +92,17 @@ test("Meta-Invariant M1 degrades MetricNode readings to diagnostic_only whenever
   assert.equal(tree1.metrics[0]!.ratchet.best_value, null);
   assert.equal(tree1.milestone_status, "blocked_m1_prerequisite");
 
-  // Fix correctness gate -> metric promotes baseline & best_value, and >1% variance auto-escalates paired_abba
+  const passingGates = [
+    { gate_id: "gate.correctness_invariants", passed: true },
+    { gate_id: "gate.target_threshold", passed: true, observed_value: 8.2 },
+  ];
+
+  // Fix correctness gate for cand-baseline -> metric promotes baseline & best_value, and >1% variance auto-escalates paired_abba
   const tree2 = evaluateAcceptanceTree(tree1, {
-    gate_results: [{ gate_id: "gate.correctness_invariants", passed: true }],
+    gate_results: [
+      { gate_id: "gate.correctness_invariants", passed: true },
+      { gate_id: "gate.target_threshold", passed: true, observed_value: 14.0 },
+    ],
     metric_readings: [
       {
         metric_id: metricId,
@@ -112,14 +120,27 @@ test("Meta-Invariant M1 degrades MetricNode readings to diagnostic_only whenever
   assert.equal(tree2.capability_profile.paired_abba_active, true);
   assert.equal(tree2.milestone_status, "ratchet_promoted");
 
-  // Two <1.5% marginal stalls trigger L4 counterfactual escalation; healthy >=1.5% gain resets stall count
+  // Same-candidate M1 provenance invariant: a NEW candidate submitting a metric reading BEFORE its own gate checks
+  // MUST NOT inherit cand-baseline's passing gates and MUST stay diagnostic_only!
+  const treeUnverifiedNext = evaluateAcceptanceTree(tree2, {
+    metric_readings: [
+      { metric_id: metricId, value: 9.0, candidate_ref: "cand-unverified-b", turn_index: 3 },
+    ],
+  });
+  assert.equal(treeUnverifiedNext.metrics[0]!.history.at(-1)!.status, "diagnostic_only");
+  assert.equal(treeUnverifiedNext.metrics[0]!.ratchet.best_value, 14.0);
+  assert.equal(treeUnverifiedNext.metrics[0]!.ratchet.best_candidate_ref, "cand-baseline");
+
+  // Two <1.5% marginal stalls (with each candidate's own verified gates) trigger L4 counterfactual escalation; healthy >=1.5% gain resets stall count
   const tree3 = evaluateAcceptanceTree(tree2, {
+    gate_results: passingGates,
     metric_readings: [{ metric_id: metricId, value: 13.9, candidate_ref: "cand-tiny-1", turn_index: 3 }],
   });
   assert.equal(tree3.metrics[0]!.ratchet.consecutive_stall_count, 1);
   assert.equal(tree3.metrics[0]!.ratchet.l4_counterfactual_escalated, false);
 
   const tree4 = evaluateAcceptanceTree(tree3, {
+    gate_results: passingGates,
     metric_readings: [{ metric_id: metricId, value: 13.85, candidate_ref: "cand-tiny-2", turn_index: 4 }],
   });
   assert.equal(tree4.metrics[0]!.ratchet.consecutive_stall_count, 2);
@@ -127,9 +148,11 @@ test("Meta-Invariant M1 degrades MetricNode readings to diagnostic_only whenever
   assert.equal(tree4.milestone_status, "stalled_l4_branching");
 
   const tree5 = evaluateAcceptanceTree(tree4, {
+    gate_results: passingGates,
     metric_readings: [{ metric_id: metricId, value: 10.5, candidate_ref: "cand-breakthrough", turn_index: 5 }],
   });
   assert.equal(tree5.metrics[0]!.ratchet.best_value, 10.5);
+  assert.equal(tree5.metrics[0]!.ratchet.best_candidate_ref, "cand-breakthrough");
   assert.equal(tree5.metrics[0]!.ratchet.consecutive_stall_count, 0);
   assert.equal(tree5.metrics[0]!.ratchet.l4_counterfactual_escalated, false);
 });
@@ -246,6 +269,7 @@ test("external loopx-verify-trees held_out_verify_tree_attestation_v0 binds cryp
 
   const passAttestation = buildSignedAttestation({ passed_count: 14, failed_count: 0, exit_code: 0 });
   const afterPass = evaluateAcceptanceTree(afterFail, {
+    gate_results: [{ gate_id: "gate.l0_public", passed: true }],
     external_attestations: [passAttestation],
     metric_readings: [{ metric_id: metricId, value: 33.5, candidate_ref: "cand-clean-l2" }],
   });
@@ -314,6 +338,20 @@ test("LeafRunner out_of_tree_seal freezes hardlinked read-only holdout and paire
       /symbolic links/,
     );
 
+    // Mid-seal failure (first file readable, second file missing) cleans up staging and does NOT claim final sealId;
+    // retrying the same sealId after fixing relativePaths succeeds, and repeating after completion rejects!
+    assert.throws(
+      () =>
+        freezeOutOfTreeSealedHoldout({
+          sealId: "turn0-holdout",
+          sourceRoot: sourceDir,
+          relativePaths: ["split/tier2.jsonl", "split/missing-second.jsonl"],
+          sealDestinationRoot: sealParent,
+          solverWritableRoot: solverDir,
+        }),
+      /ENOENT/,
+    );
+
     const manifest = freezeOutOfTreeSealedHoldout({
       sealId: "turn0-holdout",
       sourceRoot: sourceDir,
@@ -324,6 +362,18 @@ test("LeafRunner out_of_tree_seal freezes hardlinked read-only holdout and paire
     assert.match(manifest.seal_digest, /^sha256:[0-9a-f]{64}$/);
     const verified = verifyOutOfTreeSealedHoldout(manifest, solverDir);
     assert.equal(verified.ok, true);
+
+    assert.throws(
+      () =>
+        freezeOutOfTreeSealedHoldout({
+          sealId: "turn0-holdout",
+          sourceRoot: sourceDir,
+          relativePaths: ["split/tier2.jsonl"],
+          sealDestinationRoot: sealParent,
+          solverWritableRoot: solverDir,
+        }),
+      /already exists and is immutable/,
+    );
 
     // Deterministic metric -> single_shot
     const detProbe = await probeMetricVariance(async () => 42.0);

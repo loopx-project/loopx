@@ -239,3 +239,80 @@ def test_goal_acceptance_tree_cli_cold_start_m1_and_asymmetric_evolution(tmp_pat
     )
     assert code == 0, resolved
     assert resolved["goal_acceptance_contract"]["acceptance_tree"]["pending_owner_gate"] is None  # type: ignore[index]
+    rev5 = str(resolved["provider_revision"])
+
+    # 5. Candidate A passes all gates -> promotes to 12.0; Candidate B submitting 10.0 without its own gate results stays diagnostic_only
+    eval_cand_a = tmp_path / "eval_cand_a.json"
+    eval_cand_a.write_text(
+        json.dumps(
+            {
+                "gate_results": [
+                    {"gate_id": "gate.correctness_invariants", "passed": True},
+                    {"gate_id": "gate.target_threshold", "passed": True, "observed_value": 12.0},
+                ],
+                "external_attestations": [_build_signed_attestation(failed_count=0, exit_code=0)],
+                "metric_readings": [
+                    {"metric_id": metric_id, "value": 12.0, "candidate_ref": "cand-A"}
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    code, res_a = _run_cli(
+        repo_root,
+        home,
+        *base_opts,
+        "goal-acceptance",
+        "evaluate-tree",
+        "--goal-id",
+        goal_id,
+        "--agent-id",
+        "solver",
+        "--document",
+        str(eval_cand_a),
+        "--expected-provider-revision",
+        rev5,
+        "--operation-id",
+        "op-eval-cand-a",
+        "--execute",
+    )
+    assert code == 0, res_a
+    m_a = res_a["goal_acceptance_contract"]["acceptance_tree"]["metrics"][0]  # type: ignore[index]
+    assert m_a["ratchet"]["best_value"] == 12.0
+    assert m_a["ratchet"]["best_candidate_ref"] == "cand-A"
+    rev6 = str(res_a["provider_revision"])
+
+    eval_cand_b_unverified = tmp_path / "eval_cand_b_unverified.json"
+    eval_cand_b_unverified.write_text(
+        json.dumps(
+            {
+                "metric_readings": [
+                    {"metric_id": metric_id, "value": 10.0, "candidate_ref": "cand-B"}
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    code, res_b = _run_cli(
+        repo_root,
+        home,
+        *base_opts,
+        "goal-acceptance",
+        "evaluate-tree",
+        "--goal-id",
+        goal_id,
+        "--agent-id",
+        "solver",
+        "--document",
+        str(eval_cand_b_unverified),
+        "--expected-provider-revision",
+        rev6,
+        "--operation-id",
+        "op-eval-cand-b-unverified",
+        "--execute",
+    )
+    assert code == 0, res_b
+    m_b = res_b["goal_acceptance_contract"]["acceptance_tree"]["metrics"][0]  # type: ignore[index]
+    assert m_b["history"][-1]["status"] == "diagnostic_only"
+    assert m_b["ratchet"]["best_value"] == 12.0
+    assert m_b["ratchet"]["best_candidate_ref"] == "cand-A"

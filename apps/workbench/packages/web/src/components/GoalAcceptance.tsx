@@ -156,12 +156,14 @@ export function AcceptanceTreeAdaptiveCard({
   busy = false,
   compact = false,
   onResolveOwnerGate,
+  onOpenAcceptance,
 }: {
   tree: AcceptanceTreeView;
   writable?: boolean;
   busy?: boolean;
   compact?: boolean;
   onResolveOwnerGate?: (decision: 'approve' | 'reject') => void;
+  onOpenAcceptance?: () => void;
 }) {
   const passedGates = tree.gates.filter(g => g.verdict === 'passed').length;
   const gateSummaryStatus: AcceptanceStatus =
@@ -202,24 +204,39 @@ export function AcceptanceTreeAdaptiveCard({
               </li>
             ))}
           </ul>
-          {writable && onResolveOwnerGate && (
+          {((writable && onResolveOwnerGate) || onOpenAcceptance) && (
             <div className="goal-accept-actions">
-              <button
-                type="button"
-                className="primary"
-                disabled={busy}
-                onClick={() => onResolveOwnerGate('reject')}
-              >
-                {t('loopx.accept.tree.ownerGateReject')}
-              </button>
-              <button
-                type="button"
-                className="ghost"
-                disabled={busy}
-                onClick={() => onResolveOwnerGate('approve')}
-              >
-                {t('loopx.accept.tree.ownerGateApprove')}
-              </button>
+              {writable && onResolveOwnerGate && (
+                <>
+                  <button
+                    type="button"
+                    className="primary"
+                    disabled={busy}
+                    onClick={() => onResolveOwnerGate('reject')}
+                  >
+                    {t('loopx.accept.tree.ownerGateReject')}
+                  </button>
+                  <button
+                    type="button"
+                    className="ghost"
+                    disabled={busy}
+                    onClick={() => onResolveOwnerGate('approve')}
+                  >
+                    {t('loopx.accept.tree.ownerGateApprove')}
+                  </button>
+                </>
+              )}
+              {onOpenAcceptance && (
+                <button
+                  type="button"
+                  className="ghost"
+                  disabled={busy}
+                  data-testid="acceptance-owner-gate-open-section"
+                  onClick={onOpenAcceptance}
+                >
+                  {t('loopx.accept.title')}
+                </button>
+              )}
             </div>
           )}
         </div>

@@ -93,6 +93,8 @@ export interface GateNode extends JsonObject {
   sealed_holdout_ref: string | null;
   external_pack_id: string | null;
   added_by: GateNodeOrigin;
+  verified_candidate_ref: string | null;
+  verified_basis_digest: string | null;
 }
 
 export const HELD_OUT_VERIFY_TREE_ATTESTATION_SCHEMA =
@@ -334,6 +336,18 @@ export function normalizeGateNode(
     raw.counterexample_ref === ""
       ? null
       : boundedText(raw.counterexample_ref, "GateNode counterexample_ref", 512);
+  const verifiedCandidateRef =
+    raw.verified_candidate_ref === undefined ||
+    raw.verified_candidate_ref === null ||
+    raw.verified_candidate_ref === ""
+      ? null
+      : boundedText(raw.verified_candidate_ref, "GateNode verified_candidate_ref", 160);
+  const verifiedBasisDigest =
+    raw.verified_basis_digest === undefined ||
+    raw.verified_basis_digest === null ||
+    raw.verified_basis_digest === ""
+      ? null
+      : boundedText(raw.verified_basis_digest, "GateNode verified_basis_digest", 128);
   return {
     id,
     kind: "gate",
@@ -347,6 +361,8 @@ export function normalizeGateNode(
     sealed_holdout_ref: sealRef,
     external_pack_id: externalPackId,
     added_by: originRaw as GateNodeOrigin,
+    verified_candidate_ref: verdictRaw === "passed" ? verifiedCandidateRef : null,
+    verified_basis_digest: verdictRaw === "passed" ? verifiedBasisDigest : null,
   };
 }
 
@@ -560,6 +576,34 @@ function computeMilestoneStatus(
   return "cold_start_ready";
 }
 
+function acceptanceBasisDigest(fields: {
+  goal_id: string;
+  gates: readonly GateNode[];
+  metrics: readonly MetricNode[];
+}): string {
+  return canonicalAuthoritySha256({
+    schema_version: GOAL_ACCEPTANCE_TREE_SCHEMA,
+    goal_id: fields.goal_id,
+    gates: fields.gates.map((g) => ({
+      id: g.id,
+      check_argv: g.check_argv,
+      timeout_seconds: g.timeout_seconds,
+      threshold: g.threshold,
+      sealed_holdout_ref: g.sealed_holdout_ref,
+      external_pack_id: g.external_pack_id,
+    })),
+    metrics: fields.metrics.map((m) => ({
+      id: m.id,
+      metric: m.metric,
+      unit: m.unit,
+      higher_is_better: m.higher_is_better,
+      primary: m.primary,
+      prerequisite_gate_ids: m.prerequisite_gate_ids,
+      sealed_holdout_ref: m.sealed_holdout_ref,
+    })),
+  });
+}
+
 function treeContentDigest(fields: {
   goal_id: string;
   objective: string;
@@ -694,6 +738,8 @@ export function extractColdStartNodesFromObjective(
       sealed_holdout_ref: null,
       external_pack_id: null,
       added_by: "cold_start",
+      verified_candidate_ref: null,
+      verified_basis_digest: null,
     },
   ];
 
@@ -722,6 +768,8 @@ export function extractColdStartNodesFromObjective(
         sealed_holdout_ref: null,
         external_pack_id: null,
         added_by: "cold_start",
+        verified_candidate_ref: null,
+        verified_basis_digest: null,
       });
     }
   }
@@ -740,6 +788,8 @@ export function extractColdStartNodesFromObjective(
       sealed_holdout_ref: sealedHoldoutRef,
       external_pack_id: null,
       added_by: "cold_start",
+      verified_candidate_ref: null,
+      verified_basis_digest: null,
     });
   }
 
@@ -1007,7 +1057,7 @@ export function evolveAcceptanceTree(
     const gid = nodeId(incoming.id, "GateNode id");
     const existing = gateMap.get(gid);
     treeRequire(existing !== undefined, `update_gates references unknown GateNode '${gid}'`);
-    const merged = normalizeGateNode(
+    const mergedRaw = normalizeGateNode(
       {
         ...existing,
         ...incoming,
@@ -1016,6 +1066,22 @@ export function evolveAcceptanceTree(
       },
       origin,
     );
+    const contractChanged =
+      canonicalAuthoritySha256(existing.threshold) !==
+        canonicalAuthoritySha256(mergedRaw.threshold) ||
+      canonicalAuthoritySha256(existing.check_argv) !==
+        canonicalAuthoritySha256(mergedRaw.check_argv) ||
+      existing.sealed_holdout_ref !== mergedRaw.sealed_holdout_ref ||
+      existing.external_pack_id !== mergedRaw.external_pack_id;
+    const merged: GateNode = contractChanged
+      ? {
+          ...mergedRaw,
+          verdict: "unverified",
+          counterexample_ref: null,
+          verified_candidate_ref: null,
+          verified_basis_digest: null,
+        }
+      : mergedRaw;
     if (!isThresholdTightening(existing.threshold, merged.threshold)) {
       violations.push({
         code: "gate_threshold_relaxed",
@@ -1086,12 +1152,18 @@ export function evolveAcceptanceTree(
           sealed_holdout_ref: nextSeal,
           external_pack_id: null,
           added_by: origin,
+          verified_candidate_ref: null,
+          verified_basis_digest: null,
         });
       } else if (existingSealGate.sealed_holdout_ref === null) {
         gateMap.set(sealGateId, {
           ...existingSealGate,
           tier: "auto_escalated",
+          verdict: "unverified",
+          counterexample_ref: null,
           sealed_holdout_ref: nextSeal,
+          verified_candidate_ref: null,
+          verified_basis_digest: null,
         });
       }
     }
@@ -1358,7 +1430,8 @@ export interface MetricEvaluationInput {
 }
 
 export interface AcceptanceTreeEvaluationInput {
-  readonly gate_results?: readonly GateEvaluationInput[];
+  readonly candidate_ref?: string;
+  readonly gate_results?: readonly (GateEvaluationInput & { readonly candidate_ref?: string })[];
   readonly external_attestations?: readonly unknown[];
   readonly metric_readings?: readonly MetricEvaluationInput[];
   readonly recorded_at?: string;
@@ -1492,6 +1565,24 @@ export function evaluateAcceptanceTree(
     typeof input.recorded_at === "string" && input.recorded_at.trim()
       ? boundedText(input.recorded_at, "recorded_at", 64)
       : new Date().toISOString();
+  const topCandidateRef =
+    typeof input.candidate_ref === "string" && input.candidate_ref.trim()
+      ? boundedText(input.candidate_ref, "candidate_ref", 160)
+      : null;
+  const metricReadings = Array.isArray(input.metric_readings) ? input.metric_readings : [];
+  const metricBatchCandidateRefs = new Set<string>();
+  for (const rawReading of metricReadings) {
+    const mr = canonicalAuthorityObject(rawReading, "MetricEvaluationInput");
+    metricBatchCandidateRefs.add(boundedText(mr.candidate_ref, "candidate_ref", 160));
+  }
+  const defaultGateCandidateRef =
+    topCandidateRef ??
+    (metricBatchCandidateRefs.size === 1 ? [...metricBatchCandidateRefs][0]! : null);
+  const basisDigest = acceptanceBasisDigest({
+    goal_id: current.goal_id,
+    gates: current.gates,
+    metrics: current.metrics,
+  });
 
   const gateMap = new Map<string, GateNode>(current.gates.map((g) => [g.id, g]));
   const gateResults = Array.isArray(input.gate_results) ? input.gate_results : [];
@@ -1522,10 +1613,16 @@ export function evaluateAcceptanceTree(
       : gr.counterexample_ref === undefined || gr.counterexample_ref === null || gr.counterexample_ref === ""
         ? gate.counterexample_ref ?? `counterexample:${gid}`
         : boundedText(gr.counterexample_ref, "counterexample_ref", 512);
+    const gateCandidateRef =
+      typeof gr.candidate_ref === "string" && gr.candidate_ref.trim()
+        ? boundedText(gr.candidate_ref, "candidate_ref", 160)
+        : defaultGateCandidateRef;
     gateMap.set(gid, {
       ...gate,
       verdict: effectivePassed ? "passed" : "failed",
       counterexample_ref: counterexample,
+      verified_candidate_ref: effectivePassed ? gateCandidateRef : null,
+      verified_basis_digest: effectivePassed ? basisDigest : null,
     });
   }
 
@@ -1545,6 +1642,7 @@ export function evaluateAcceptanceTree(
       verified.exit_code === 0 &&
       verified.failed_count === 0 &&
       verified.passed_count > 0;
+    const attestedCandidateRef = defaultGateCandidateRef ?? verified.candidate_core_sha;
     for (const gate of matchingGates) {
       gateMap.set(gate.id, {
         ...gate,
@@ -1552,13 +1650,14 @@ export function evaluateAcceptanceTree(
         counterexample_ref: passed
           ? null
           : `attestation:${verified.pack_id}:${verified.attestation_sha256.slice(0, 16)}`,
+        verified_candidate_ref: passed ? attestedCandidateRef : null,
+        verified_basis_digest: passed ? basisDigest : null,
       });
     }
   }
 
   const nextGates = [...gateMap.values()];
   const metricMap = new Map<string, MetricNode>(current.metrics.map((m) => [m.id, m]));
-  const metricReadings = Array.isArray(input.metric_readings) ? input.metric_readings : [];
 
   for (const rawReading of metricReadings) {
     const mr = canonicalAuthorityObject(rawReading, "MetricEvaluationInput");
@@ -1597,13 +1696,20 @@ export function evaluateAcceptanceTree(
       : "single_shot";
 
     // Meta-Invariant M1 check: EVERY prerequisite GateNode must be "passed"
+    // FOR THIS EXACT CANDIDATE AND CURRENT ACCEPTANCE BASIS (same candidate & acceptance basis).
     const requiredGateIds =
       metric.prerequisite_gate_ids.length > 0
         ? metric.prerequisite_gate_ids
         : nextGates.map((g) => g.id);
-    const failingGateIds = requiredGateIds.filter(
-      (gid) => gateMap.get(gid)?.verdict !== "passed",
-    );
+    const failingGateIds = requiredGateIds.filter((gid) => {
+      const gate = gateMap.get(gid);
+      return (
+        gate === undefined ||
+        gate.verdict !== "passed" ||
+        gate.verified_candidate_ref !== candidateRef ||
+        gate.verified_basis_digest !== basisDigest
+      );
+    });
 
     let pointStatus: MetricPointStatus;
     let nextRatchet = metric.ratchet;
