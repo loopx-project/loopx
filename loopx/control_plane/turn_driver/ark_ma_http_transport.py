@@ -345,6 +345,10 @@ class ArkMaHttpClient:
                         effective_deadline,
                         max_bytes=4096,
                     )
+                except http.client.IncompleteRead as read_exc:
+                    raw_detail = (read_exc.partial or b"").decode("utf-8", errors="replace")
+                except (http.client.HTTPException, OSError):
+                    raw_detail = ""
                 finally:
                     exc.close()
                 detail = _redact_secrets(raw_detail.strip()[:400], secrets)

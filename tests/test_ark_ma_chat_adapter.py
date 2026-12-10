@@ -959,6 +959,97 @@ def test_ark_ma_http_client_aborts_slow_503_error_body_at_wall_deadline() -> Non
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_ark_ma_http_client_retries_get_on_truncated_503_error_body() -> None:
+    from urllib.parse import parse_qs, urlparse
+
+    post_count = [0]
+    poll_attempts = [0]
+    fail_forever = [False]
+
+    class Truncated503Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+        def do_GET(self) -> None:  # noqa: N802
+            qs = parse_qs(urlparse(self.path).query)
+            limit = int(qs.get("limit", ["50"])[0])
+            if limit <= 5:
+                body = json.dumps({"data": [], "next_page": None}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            poll_attempts[0] += 1
+            if fail_forever[0] or poll_attempts[0] == 1:
+                # Advertise 200 bytes in Content-Length, send only 18 bytes, and close socket -> IncompleteRead.
+                self.send_response(503)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", "200")
+                self.end_headers()
+                self.wfile.write(b'{"error":"cut_off"')
+                self.wfile.flush()
+                self.close_connection = True
+                return
+            body = json.dumps(
+                {
+                    "data": [
+                        {"id": "sevt-idle-1", "type": "session.status_idle", "stop_reason": {"type": "end_turn"}},
+                        {"id": "sevt-msg-1", "type": "agent.message", "content": [{"type": "text", "text": "RECOVERED"}]},
+                        {"id": "sevt-u-1", "type": "user.message", "content": [{"type": "text", "text": "hi"}]},
+                    ],
+                    "next_page": None,
+                }
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self) -> None:  # noqa: N802
+            post_count[0] += 1
+            length = int(self.headers.get("Content-Length") or "0")
+            if length:
+                self.rfile.read(length)
+            body = json.dumps({"data": [{"id": "sevt-u-1", "type": "user.message"}]}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Truncated503Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    host, port = server.server_address
+    try:
+        client = ArkMaHttpClient(
+            base_url=f"http://{host}:{port}",
+            api_key_env="ARK_API_KEY",
+            poll_interval_seconds=0.02,
+            environ={"ARK_API_KEY": "plat-key-secret-abcdef"},
+        )
+        events = client.send_turn_events(session_id="sesn-trunc-503", text="hi", timeout_seconds=5.0)
+        assert any(ev.get("type") == "agent.message" for ev in events)
+        assert post_count[0] == 1
+        assert poll_attempts[0] == 2
+
+        post_count[0] = 0
+        poll_attempts[0] = 0
+        fail_forever[0] = True
+        with pytest.raises(ArkMaClientError) as exc_info:
+            client.send_turn_events(session_id="sesn-trunc-503", text="hi", timeout_seconds=5.0)
+        assert exc_info.value.failure_kind == "contract_rejected"
+        assert "503" in str(exc_info.value)
+        assert post_count[0] == 1
+        assert poll_attempts[0] >= 2
+    finally:
+        server.shutdown()
+        server.server_close()
 def test_remote_ark_ma_prompt_uses_inline_provenance_without_local_host_capture_dependency() -> None:
     from loopx.control_plane.turn_driver.ark_ma_turn_host import ARK_MA_REMOTE_DETAIL_READ_INSTRUCTION
     from loopx.control_plane.turn_driver.host_candidate import render_prompt
