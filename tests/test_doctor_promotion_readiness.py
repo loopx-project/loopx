@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
 from loopx.control_plane.runtime.promotion_readiness import (
     PROMOTION_READINESS_CLASSIFICATION,
     PROMOTION_READINESS_RUNTIME_INDEX,
@@ -76,20 +78,49 @@ def test_promotion_readiness_checks_artifacts_only_for_the_winner(
         encoding="utf-8",
     )
     probes = []
-    real_exists = Path.exists
+    real_is_file = Path.is_file
 
     def record_artifact_probe(path: Path) -> bool:
         if path in artifacts:
             probes.append(path)
-        return real_exists(path)
+        return real_is_file(path)
 
-    monkeypatch.setattr(Path, "exists", record_artifact_probe)
+    monkeypatch.setattr(Path, "is_file", record_artifact_probe)
     result = latest_promotion_readiness_event(tmp_path)
 
     assert result["recommended_action"] == "first-winner"
     assert result["json_exists"] is True
     assert result["markdown_exists"] is False
     assert probes == [tmp_path / "first-winner.json", missing_markdown]
+
+
+@pytest.mark.parametrize(
+    "index_path",
+    [PROMOTION_READINESS_RUNTIME_INDEX, Path("goals/historical/runs/index.jsonl")],
+    ids=["release", "legacy"],
+)
+@pytest.mark.parametrize("artifact_input", ["omitted", "blank", "directory"])
+def test_promotion_readiness_reports_presence_only_for_artifact_files(
+    tmp_path: Path, index_path: Path, artifact_input: str
+) -> None:
+    index = tmp_path / index_path
+    index.parent.mkdir(parents=True)
+    row = {
+        "classification": PROMOTION_READINESS_CLASSIFICATION,
+        "generated_at": "2026-01-01T00:00:00Z",
+    }
+    if artifact_input == "blank":
+        row.update(json_path="", markdown_path="  ")
+    elif artifact_input == "directory":
+        row.update(json_path=str(index.parent), markdown_path=str(index.parent))
+    index.write_text(json.dumps(row) + "\n", encoding="utf-8")
+
+    result = latest_promotion_readiness_event(tmp_path)
+
+    assert result["available"] is True
+    assert result["generated_at"] == row["generated_at"]
+    assert result["json_exists"] is False
+    assert result["markdown_exists"] is False
 
 
 def test_latest_promotion_readiness_runtime_hit_skips_goals_directory_scan(

@@ -116,23 +116,20 @@ def _promotion_artifact_exists(
     runtime_root: Path,
     goal_id: str | None,
 ) -> bool:
-    """Stored path, or the same-named regular file copied into this goal's runs."""
+    """Read an artifact file at its stored path or in the relocated goal runs."""
 
     text = str(raw_path or "")
-    path = Path(text)
-    # Path("") is ".", so a missing path still probes the working directory.
-    # That matches the previous ``Path(stored).exists()`` check.
-    if str(path):
-        try:
-            if path.exists():
-                return True
-        except (OSError, RuntimeError):
-            # A historical path can name an account that does not exist here.
-            # It is evidence of missing promotion output, not a doctor failure.
-            pass
-    segment = _promotion_goal_segment(goal_id)
     stored = text.strip()
-    if segment is None or not stored:
+    if not stored:
+        return False
+    try:
+        if Path(text).is_file():
+            return True
+    except (OSError, RuntimeError):
+        # Historical paths sometimes name an account unavailable on this machine.
+        pass
+    segment = _promotion_goal_segment(goal_id)
+    if segment is None:
         return False
     from ..quota.ledger_readback import relocated_run_artifact_path
 
