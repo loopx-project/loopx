@@ -355,6 +355,7 @@ def test_builtin_catalog_lists_every_owner_in_namespace_order() -> None:
         "goal_closeout",
         "goal_storage",
         "manager_runtime",
+        "openviking_managed_turn",
         "periodic_report",
         "pull_request_review",
         "steward_executor",
@@ -455,6 +456,7 @@ unrelated = sorted(
         "loopx.capabilities.steward_executor.machine_defaults",
         "loopx.capabilities.steward_memory.machine_defaults",
         "loopx.capabilities.todo_replan_cadence.machine_defaults",
+        "loopx.extensions.openviking_managed_turn.config",
     )
     if module in sys.modules
 )
