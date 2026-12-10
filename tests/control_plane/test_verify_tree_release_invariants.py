@@ -1360,6 +1360,20 @@ def test_domain_pack_tree_checks_manifest_binding_without_running_leaves(
       const privateInput = {{ ...input, manifest: privateManifest }};
       assert.ok(validateDomainPackTree(privateManifest, {{ ...tree, externalPackBindings: [pin] }}).ok);
 
+      const behaviorGate = {{
+        kind: "system_invariant", id: "behavior", title: invariant,
+        ownerContract: "sample contract", maturity: "qualified_on_main",
+        predicateSummary: invariant, counterexample: "The invariant fails",
+        leafBindings: tree.journeys[0].leafBindings,
+      }};
+      const withTaxLimit = (maxControlPlaneTaxRatio) => ({{
+        ...tree, systemInvariants: [behaviorGate],
+        journeys: [{{ ...tree.journeys[0], efficiencyGate: {{
+          metricSummary: "Control-plane tax", hardPrerequisiteIds: [behaviorGate.id],
+          maxControlPlaneTaxRatio, onPrerequisiteFailure: "diagnostic_only",
+        }} }}],
+      }});
+
       let calls = 0;
       let workspacePath;
       const externalHost = {{
@@ -1379,7 +1393,16 @@ def test_domain_pack_tree_checks_manifest_binding_without_running_leaves(
           }},
         }},
       }};
-      const verified = await runDomainPackOperator(privateInput, externalHost);
+      for (const invalidLimit of [NaN, Infinity, -Infinity, -0.01, 0, 0.2501]) {{
+        const thresholdInput = {{ ...privateInput, tree: withTaxLimit(invalidLimit) }};
+        const invalid = await runDomainPackOperator(thresholdInput, externalHost);
+        assert.equal(invalid.ok, false, `Accepted tax limit ${{invalidLimit}}`);
+        assert.deepEqual(invalid.findings.map((item) => [item.code, item.subject]),
+          [["INVALID_EFFICIENCY_GATE", "journey"]]);
+        assert.equal(calls, 0);
+      }}
+      assert.ok(validateDomainPackTree(manifest, withTaxLimit(0.25)).ok);
+      const verified = await runDomainPackOperator({{ ...privateInput, tree: withTaxLimit(0.05) }}, externalHost);
       assert.ok(verified.ok, JSON.stringify(verified));
       assert.equal(verified.output, candidate);
       assert.deepEqual(verified.observedExternalVerifyTree, {{
