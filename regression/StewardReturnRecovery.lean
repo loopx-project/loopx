@@ -68,4 +68,10 @@ theorem takeover_requires_untouched (s : Admission) (t g : Nat) (w a c : Bool)
 theorem can_take_over_at_deadline (n t : Nat) :
     takeover ⟨n,t,true,false⟩ t true true true = some (n + 1) := by simp [takeover]
 
+
+#print axioms send_requires_surviving_zero_effect
+#print axioms an_inflight_request_cannot_be_redispatched
+#print axioms a_missing_record_never_becomes_a_fresh_request
+#print axioms takeover_requires_untouched
+#print axioms can_take_over_at_deadline
 end StewardReturnRecovery

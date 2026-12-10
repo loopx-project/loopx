@@ -46,4 +46,11 @@ example : mainChatReadback true true true true true .absent = .unknown := rfl
 example : mainChatReadback true true true true false .child = .conflict := rfl
 example : mainChatReadback true true true true true .mainChat = .verified := rfl
 
+
+#print axioms cli_parent_conflicts_with_main_chat
+#print axioms source_is_never_a_new_result
+#print axioms conflicting_parents_block_readback
+#print axioms main_chat_position_blocks_thread
+#print axioms missing_parent_stays_unknown
+#print axioms exact_parent_verifies_thread
 end StewardChatRootReadback

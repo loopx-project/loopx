@@ -1,7 +1,7 @@
 import Std
 
 /-
-Run with Lean 4.22.0: `lean -DwarningAsError=true regression/StewardDueMonitorOrder.lean`.
+Run with Lean 4.36.0: `lean -DwarningAsError=true regression/StewardDueMonitorOrder.lean`.
 
 Eligible rows have deadlines parsed to UTC microseconds. The raw deadline
 and Todo ID ranks represent the two Python string tie breakers. An independent
@@ -34,7 +34,7 @@ theorem due_keeps_exactly_the_eligible_rows (rows : List Monitor) :
 theorem due_is_ordered (rows : List Monitor) :
     (due rows).Pairwise (fun a b => beforeOrAt a b = true) := by
   unfold due
-  apply List.sorted_mergeSort
+  apply List.pairwise_mergeSort
   · intro a b c ab bc
     simp only [beforeOrAt, decide_eq_true_eq] at *
     omega
@@ -70,5 +70,6 @@ theorem text_sort_can_attempt_a_later_deadline_first :
 #print axioms due_keeps_exactly_the_eligible_rows
 #print axioms first_attempt_has_earliest_ready_deadline
 #print axioms text_sort_can_attempt_a_later_deadline_first
+#print axioms due_is_ordered
 
 end StewardDueMonitorOrder

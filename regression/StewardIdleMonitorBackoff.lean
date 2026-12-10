@@ -1,7 +1,7 @@
 import Std
 
 /-
-Run with Lean 4.22.0: `lean -DwarningAsError=true regression/StewardIdleMonitorBackoff.lean`.
+Run with Lean 4.36.0: `lean -DwarningAsError=true regression/StewardIdleMonitorBackoff.lean`.
 
 Times are integer microseconds. The model begins with the scheduler parser's
 accepted clock and offset fields. An omitted offset means UTC. The portfolio

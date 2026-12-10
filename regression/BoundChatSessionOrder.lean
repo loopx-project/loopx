@@ -1,7 +1,7 @@
 import Std
 
 /-
-Run with Lean 4.22.0 using
+Run with Lean 4.36.0 using
 `lean -DwarningAsError=true regression/BoundChatSessionOrder.lean`.
 
 `approved` represents Core's validated Session list. Rejection has no list.
@@ -44,7 +44,7 @@ theorem displayed_rows_have_recency_order (approved displayed : List Row)
   have ordered : approved.mergeSort beforeOrAt = displayed := by
     simpa [display] using result
   rw [← ordered]
-  apply List.sorted_mergeSort
+  apply List.pairwise_mergeSort
   · rintro ⟨s, a, ar⟩ ⟨t, b, br⟩ ⟨u, c, cr⟩ hab hbc
     cases a <;> cases b <;> cases c <;> simp [beforeOrAt] at * <;> omega
   · rintro ⟨s, a, ar⟩ ⟨t, b, br⟩
