@@ -66,7 +66,10 @@ export function StewardPreparation({ token, hostId, connection, onClose }: {
     try { await client.apply(plan); }
     catch (err) { failure = err instanceof Error ? err.message : String(err); }
     // An interrupted request does not cancel a committed write. Always inspect the original actor.
-    try { await read(plan); }
+    try {
+      // Only a current, matching authoritative readback supersedes the POST error.
+      if (await read(plan)) failure = null;
+    }
     catch (err) { failure = [failure, err instanceof Error ? err.message : String(err)].filter(Boolean).join(' '); }
     if (active()) { setError(failure); setBusy(false); }
     pending.current = false;

@@ -107,12 +107,22 @@ try {
     }
 
     // The remote case loses only the committed response, then verifies the original actor by GET.
-    let releaseWrite, applied = false, failReadback = remote && width === 390;
-    if (failReadback) await page.route('**/private-conversations', async route => {
-      if (applied && failReadback && route.request().method() === 'GET') {
-        failReadback = false;
+    let releaseWrite, applied = false, readbackMode = 'unavailable', recoveryReads = 0;
+    if (remote && width === 390) await page.route('**/private-conversations', async route => {
+      if (!applied || route.request().method() !== 'GET') return route.continue();
+      recoveryReads++;
+      if (readbackMode === 'unavailable') {
         await route.fulfill({ status: 503, json: { error: 'Synthetic readback unavailable' } });
-      } else await route.continue();
+      } else {
+        const response = await route.fetch();
+        const json = await response.json();
+        if (readbackMode !== 'match') {
+          // Synthetic readback fault only; the real Core's persisted identity is unchanged.
+          const row = json.connections.find(row => row.binding_id === bindingId);
+          row.managed_steward[readbackMode] = 'different-synthetic-identity';
+        }
+        await route.fulfill({ response, json });
+      }
     });
     if (remote) await page.route(pattern, async route => {
       if (route.request().postDataJSON().execute) {
@@ -129,16 +139,35 @@ try {
     for (let i = 0; i < 3 && !await confirm.evaluate(el => el === document.activeElement); i++) await page.keyboard.press('Tab');
     assert.ok(await confirm.evaluate(el => el === document.activeElement), 'natural forward Tab reaches explicit confirmation');
     const beforeApply = (await inspect()).posts.filter(p => p.execute).length;
-    await page.keyboard.press('Enter');
+    if (remote && width === 390) await confirm.evaluate(button => { button.click(); button.click(); });
+    else await page.keyboard.press('Enter');
     if (remote && width === 390) {
       await dialog.getByText('尚未验证准备结果。请重新核对原连接；不会自动重试写入。', { exact: true }).waitFor();
       assert.equal(await confirm.count(), 0);
       assert.equal((await inspect()).posts.filter(p => p.execute).length, beforeApply + 1);
       await dialog.getByText(sessionId, { exact: true }).waitFor();
-      await dialog.getByRole('button', { name: '重新核对', exact: true }).click();
+      const recheck = dialog.getByRole('button', { name: '重新核对', exact: true });
+      for (const mismatch of ['goal_id', 'agent_id', 'session_id']) {
+        readbackMode = mismatch;
+        const beforeReads = recoveryReads;
+        await recheck.evaluate(button => { button.click(); button.click(); });
+        await recheck.waitFor();
+        assert.equal(recoveryReads, beforeReads + 1, 'repeated clicks admit only one pending GET');
+        assert.equal(await dialog.getByRole('alert').count(), 1, 'mismatched identity remains unverified');
+        assert.equal(await dialog.getByText('Core 已确认原始会话与管家身份。', { exact: true }).count(), 0);
+        assert.equal(await confirm.count(), 0);
+        assert.equal((await inspect()).posts.filter(p => p.execute).length, beforeApply + 1, 'rechecking never repeats the POST');
+      }
+      readbackMode = 'match';
+      await recheck.click();
     }
     await dialog.getByText('Core 已确认原始会话与管家身份。', { exact: true }).waitFor();
     releaseWrite?.();
+    assert.equal(await dialog.getByRole('alert').count(), 0, 'matching authoritative readback clears the obsolete POST transport alert');
+    if (shots && remote && width === 1280) {
+      await mkdir(shots, { recursive: true });
+      await page.screenshot({ path: join(shots, 'relay-timeout-verified.png'), animations: 'disabled' });
+    }
     const after = await inspect();
     assert.equal(after.posts.filter(p => p.execute).length, beforeApply + 1, 'one explicit confirmation, one write');
     assert.equal(after.goals.length, 1);
