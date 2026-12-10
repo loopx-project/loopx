@@ -222,7 +222,6 @@ CONSUMER_MODULES = (
     "loopx.control_plane.testing.release_commit_qualification",
     "loopx.control_plane.testing.release_evaluation_gate",
     "loopx.control_plane.todos.completion_result",
-    "loopx.control_plane.todos.completion_transaction",
     "loopx.control_plane.todos.completion_validation",
     "loopx.control_plane.todos.completion_validation_store",
     "loopx.control_plane.todos.machine_section_projection",
