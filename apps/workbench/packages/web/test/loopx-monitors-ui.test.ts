@@ -4,10 +4,10 @@ import * as React from 'react';
 import { act, create, type ReactTestInstance, type ReactTestRenderer } from 'react-test-renderer';
 import { countHostTurnStates, parseLoopxStatus } from '../src/loopx/status';
 import { parseGoalDetail } from '../src/loopx/goal-detail';
-import { monitorTasks, parseGoalTasks } from '../src/loopx/tasks';
+import { monitorTasks, parseGoalTasks, TodoApiError } from '../src/loopx/tasks';
 import type { Api } from '../src/api';
 import { GoalTasks } from '../src/components/GoalTasks';
-import { StewardOverview } from '../src/components/StewardOverview';
+import { formatStewardMonitorError, StewardOverview } from '../src/components/StewardOverview';
 import { t } from '../src/i18n';
 
 (globalThis as unknown as { React: typeof React }).React = React;
@@ -1266,6 +1266,137 @@ test('StewardOverview obeys parent single-owner stewardMonitorGoal while bridge 
     });
     assert.equal(renderer!.root.find(n => Boolean(n.props['data-steward-monitors-goal'])).props['data-steward-monitors-goal'], 'steward-agent-b');
     assert.equal(renderer!.root.findAll(n => n.props['data-monitor-run-now'] === 'todo_b1').length, 1);
+  } finally {
+    renderer?.unmount();
+    globalThis.fetch = saved;
+  }
+});
+
+test('StewardMonitorGroup shows in-flight triggering label and formats monitor_carrier_busy / structured Core gates clearly', async () => {
+  const saved = globalThis.fetch;
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  let renderer: ReactTestRenderer | undefined;
+  let resolveApply!: (res: Response) => void;
+  const pendingApply = new Promise<Response>(resolve => { resolveApply = resolve; });
+
+  assert.equal(
+    formatStewardMonitorError(new TodoApiError(409, 'protected_action', 'This action requires a protected canonical LoopX transition.', {
+      kind: 'monitor_carrier_busy',
+      summary: 'background monitor carrier already busy',
+      nextAction: 'Wait for the active background monitor turn to finish, then retry.',
+    })),
+    t('loopx.stewardMonitors.carrierBusy'),
+  );
+  assert.equal(
+    formatStewardMonitorError(new TodoApiError(409, 'protected_action', 'This action requires a protected canonical LoopX transition.', {
+      kind: 'runtime_unavailable',
+      summary: 'A recoverable Agent runtime is required.',
+      nextAction: 'Open the Goal channel and retry.',
+    })),
+    'A recoverable Agent runtime is required. Open the Goal channel and retry.',
+  );
+
+  globalThis.fetch = async (input) => {
+    const url = String(input);
+    if (url.includes('/api/loopx/status.json?goal_id=steward-agent-busy')) {
+      return Response.json({
+        goal_filter: 'steward-agent-busy',
+        served_at: '2026-12-10T08:00:00Z',
+        attention_queue: {
+          items: [{
+            goal_id: 'steward-agent-busy',
+            status: 'ok',
+            user_todos: { items: [], open_count: 0, done_count: 0, total_count: 0 },
+            agent_todos: {
+              items: [{
+                todo_id: 'todo_custom_mon',
+                text: 'Custom PR monitor',
+                status: 'open',
+                done: false,
+                task_class: 'continuous_monitor',
+                claimed_by: 'steward',
+                cadence: '6h',
+                next_due_at: '2026-12-10T14:00:00Z',
+              }],
+              open_count: 1,
+              done_count: 0,
+              total_count: 1,
+            },
+          }],
+        },
+      });
+    }
+    if (url.endsWith('/api/loopx/api/actions/preview')) {
+      return Response.json({ proposal: { proposal_id: 'prop-busy-1', action_kind: 'monitor.update', status: 'preview_ready', summary: 'Run now' } }, { status: 201 });
+    }
+    if (url.endsWith('/api/loopx/api/actions/prop-busy-1/apply')) {
+      return pendingApply;
+    }
+    throw new Error(`unexpected fetch: ${url}`);
+  };
+
+  try {
+    const stewardGoal = {
+      goalId: 'steward-agent-busy',
+      title: 'Steward monitoring',
+      status: 'active',
+      activationState: 'active',
+      updatedAt: '2026-12-10T08:00:00Z',
+      openUserTodos: 0,
+      openAgentTodos: 1,
+      hostTurns: null,
+    };
+    await act(async () => {
+      renderer = create(React.createElement(StewardOverview, {
+        token: 'tok',
+        goals: [stewardGoal],
+        attention: [],
+        failure: null,
+        loading: false,
+        onChanged() {},
+        onRetry() {},
+        threads: [],
+        onOpenThread() {},
+        defaultAgent: 'codex',
+        bridgeSnap: null,
+        stewardMonitorGoal: stewardGoal,
+      }));
+      await tick();
+      await tick();
+    });
+
+    const runBtn = renderer!.root.find(n => n.props['data-monitor-run-now'] === 'todo_custom_mon');
+    assert.equal(textOf(runBtn), t('loopx.monitors.runNow'));
+
+    await act(async () => {
+      runBtn.props.onClick();
+      await tick();
+      await tick();
+    });
+
+    // While in flight, button shows triggering label instead of static Run now.
+    const busyBtn = renderer!.root.find(n => n.props['data-monitor-run-now'] === 'todo_custom_mon');
+    assert.equal(textOf(busyBtn), t('loopx.stewardMonitors.triggering'));
+    assert.equal(busyBtn.props.disabled, true);
+
+    await act(async () => {
+      resolveApply(Response.json({
+        ok: false,
+        error: 'This action requires a protected canonical LoopX transition.',
+        error_code: 'protected_action',
+        gate: {
+          kind: 'monitor_carrier_busy',
+          summary: 'active monitor turn running',
+          next_action: 'Wait for the active background monitor turn to finish, then retry.',
+        },
+      }, { status: 409 }));
+      await tick();
+      await tick();
+    });
+
+    const alerts = renderer!.root.findAllByProps({ role: 'alert' }).map(textOf);
+    assert.ok(alerts.includes(t('loopx.stewardMonitors.carrierBusy')), `expected carrierBusy alert, got: ${JSON.stringify(alerts)}`);
+    assert.ok(!alerts.some(msg => msg.includes('protected canonical LoopX transition')), 'must not leak raw protocol gate boilerplate');
   } finally {
     renderer?.unmount();
     globalThis.fetch = saved;

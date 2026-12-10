@@ -36,10 +36,22 @@ export interface ManagerActiveTurn {
   startedAt: string | null;
 }
 
+export interface ManagerHistoryPage {
+  total: number;
+  offset: number;
+  prevCursor: string | null;
+  nextCursor: string | null;
+  order: 'tail' | 'forward';
+}
+
 export interface ManagerSessionSnapshot {
   messages: ManagerMessage[];
   activeTurn: ManagerActiveTurn | null;
+  historyPage?: ManagerHistoryPage | null;
 }
+
+/** Number of recent messages loaded on initial Steward open and refresh. */
+export const DEFAULT_MANAGER_HISTORY_LIMIT = 30;
 
 export interface ManagerTurn {
   turnId: string;
@@ -102,13 +114,18 @@ export async function openManagerSession(
   token: string | undefined,
   signal?: AbortSignal,
   agentId?: string,
-): Promise<{ sessionId: string; messages: ManagerMessage[]; activeTurn: ManagerActiveTurn | null }> {
+): Promise<{ sessionId: string; messages: ManagerMessage[]; activeTurn: ManagerActiveTurn | null; historyPage: ManagerHistoryPage | null }> {
   const created = await call<{ session_id: string }>(token, '/api/loopx/api/chat/sessions', {
     method: 'POST', body: JSON.stringify({ context_kind: 'manager', ...(agentId ? { agent_id: agentId } : {}) }), signal,
   });
   if (!created.session_id) throw new ManagerError(502, 'bad_session_answer', 'the core did not name the manager session');
   const snapshot = await readManagerSessionSnapshot(token, created.session_id, signal);
-  return { sessionId: created.session_id, messages: snapshot.messages, activeTurn: snapshot.activeTurn };
+  return {
+    sessionId: created.session_id,
+    messages: snapshot.messages,
+    activeTurn: snapshot.activeTurn,
+    historyPage: snapshot.historyPage ?? null,
+  };
 }
 
 /** Read the core's adapter readiness and steward channel policy when opening the steward fails. */
@@ -197,7 +214,7 @@ export async function switchManagerAgent(
   agentId: string,
   capabilities?: ManagerCapabilities | null,
   signal?: AbortSignal,
-): Promise<{ sessionId: string; messages: ManagerMessage[]; activeTurn: ManagerActiveTurn | null }> {
+): Promise<{ sessionId: string; messages: ManagerMessage[]; activeTurn: ManagerActiveTurn | null; historyPage: ManagerHistoryPage | null }> {
   const priorProfile = capabilities?.runtimeProfile;
   let runtimeTransactionId: string | null = null;
 
@@ -286,17 +303,89 @@ export function parseManagerActiveTurn(sessionId: string, raw: unknown): Manager
   return null;
 }
 
+export function parseManagerHistoryPage(raw: unknown): ManagerHistoryPage | null {
+  if (typeof raw !== 'object' || raw === null) return null;
+  const page = raw as Record<string, unknown>;
+  const total = typeof page.total === 'number' && Number.isInteger(page.total) && page.total >= 0 ? page.total : null;
+  const offset = typeof page.offset === 'number' && Number.isInteger(page.offset) && page.offset >= 0 ? page.offset : null;
+  if (total === null || offset === null) return null;
+  const prevCursor = typeof page.prev_cursor === 'string' && page.prev_cursor.trim() ? page.prev_cursor.trim() : null;
+  const nextCursor = typeof page.next_cursor === 'string' && page.next_cursor.trim() ? page.next_cursor.trim() : null;
+  const order = page.order === 'tail' ? 'tail' : 'forward';
+  return { total, offset, prevCursor, nextCursor, order };
+}
+
+/**
+ * Merge a freshly fetched latest window into an already-expanded Steward history without
+ * duplicating overlapping rows or losing older pages loaded earlier in this session.
+ */
+export function mergeManagerMessages(
+  existing: readonly ManagerMessage[] | null,
+  latest: readonly ManagerMessage[],
+): ManagerMessage[] {
+  if (!existing || existing.length === 0) return [...latest];
+  if (latest.length === 0) return [];
+  const firstLatestId = latest[0]?.id;
+  if (!firstLatestId) return [...latest];
+  const overlapIdx = existing.findIndex(item => item.id === firstLatestId);
+  if (overlapIdx <= 0) return [...latest];
+  const latestIds = new Set(latest.map(item => item.id).filter(Boolean));
+  const preservedOlder = existing.slice(0, overlapIdx).filter(item => !item.id || !latestIds.has(item.id));
+  return [...preservedOlder, ...latest];
+}
+
+/** Prepend an older history page ahead of currently displayed messages without duplicates. */
+export function prependOlderManagerMessages(
+  older: readonly ManagerMessage[],
+  current: readonly ManagerMessage[] | null,
+): ManagerMessage[] {
+  if (!current || current.length === 0) return [...older];
+  if (older.length === 0) return [...current];
+  const currentIds = new Set(current.map(item => item.id).filter(Boolean));
+  const uniqueOlder = older.filter(item => !item.id || !currentIds.has(item.id));
+  return [...uniqueOlder, ...current];
+}
+
 /** Read the stored conversation and any currently running turn from `GET /api/chat/sessions/:id`. */
 export async function readManagerSessionSnapshot(
   token: string | undefined,
   sessionId: string,
   signal?: AbortSignal,
+  options: { limit?: number; cursor?: string | null } = {},
 ): Promise<ManagerSessionSnapshot> {
-  const snapshot = await call<Record<string, unknown>>(token, `/api/loopx/api/chat/sessions/${encodeURIComponent(sessionId)}`, { signal });
+  const limit = Math.max(1, Math.min(200, Math.floor(options.limit ?? DEFAULT_MANAGER_HISTORY_LIMIT)));
+  const cursor = options.cursor?.trim() || null;
+  const basePath = `/api/loopx/api/chat/sessions/${encodeURIComponent(sessionId)}`;
+  const params = new URLSearchParams({ message_limit: String(limit), message_order: 'tail' });
+  if (cursor) params.set('message_cursor', cursor);
+  let snapshot: Record<string, unknown>;
+  try {
+    snapshot = await call<Record<string, unknown>>(token, `${basePath}?${params}`, { signal });
+  } catch (cause) {
+    // Older Core services predating `message_order=tail` return HTTP 400; fall back gracefully once.
+    if (!cursor && cause instanceof ManagerError && cause.status === 400) {
+      snapshot = await call<Record<string, unknown>>(token, basePath, { signal });
+    } else {
+      throw cause;
+    }
+  }
   return {
     messages: parseManagerHistory(snapshot.messages),
     activeTurn: parseManagerActiveTurn(sessionId, snapshot),
+    historyPage: parseManagerHistoryPage(snapshot.message_page),
   };
+}
+
+/** Load one older page of stored Steward messages using the `prevCursor` from the previous read. */
+export async function loadOlderManagerHistory(
+  token: string | undefined,
+  sessionId: string,
+  cursor: string,
+  signal?: AbortSignal,
+  limit = DEFAULT_MANAGER_HISTORY_LIMIT,
+): Promise<{ messages: ManagerMessage[]; historyPage: ManagerHistoryPage | null }> {
+  const snapshot = await readManagerSessionSnapshot(token, sessionId, signal, { limit, cursor });
+  return { messages: snapshot.messages, historyPage: snapshot.historyPage ?? null };
 }
 
 /** The stored conversation, oldest first, ready to render before any new turn runs. */

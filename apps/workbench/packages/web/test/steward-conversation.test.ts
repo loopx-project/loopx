@@ -723,7 +723,7 @@ test('retry a lost POST receipt with the same identity only for the restored dra
   let renderer: ReactTestRenderer | undefined;
   let loseReceipt = true;
   t.mock.method(globalThis, 'fetch', async (input: RequestInfo | URL, init: RequestInit) => {
-    const url = String(input);
+    const url = new URL(String(input), 'http://localhost').pathname;
     if (url.endsWith('/sessions')) return json({ session_id: 'original' });
     if (url.endsWith('/sessions/original')) return json({ messages: [] });
     if (url.endsWith('/turns')) {
@@ -1291,5 +1291,78 @@ test('visibilitychange and window focus silently recover active turns or complet
     if (oldLocation) Object.defineProperty(globalThis, 'location', oldLocation); else Reflect.deleteProperty(globalThis, 'location');
     if (oldDocument) Object.defineProperty(globalThis, 'document', oldDocument); else Reflect.deleteProperty(globalThis, 'document');
     if (oldWindow) Object.defineProperty(globalThis, 'window', oldWindow); else Reflect.deleteProperty(globalThis, 'window');
+  }
+});
+
+test('StewardConversation loads earlier tail-paged messages on demand and preserves them across foreground refresh', async () => {
+  const saved = globalThis.fetch;
+  const oldLocation = Object.getOwnPropertyDescriptor(globalThis, 'location');
+  Object.defineProperty(globalThis, 'location', { configurable: true, value: { origin: 'http://localhost' } });
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  let renderer: ReactTestRenderer | undefined;
+  const seenQueries: string[] = [];
+
+  globalThis.fetch = async (input) => {
+    const u = new URL(String(input), 'http://localhost');
+    if (u.pathname.endsWith('/sessions')) return json({ session_id: 'paged-steward' });
+    if (u.pathname.endsWith('/sessions/paged-steward')) {
+      seenQueries.push(u.search);
+      if (u.searchParams.get('message_cursor') === 'cursor-prev-1') {
+        return json({
+          messages: [
+            { message_id: 'm1', role: 'user', text: '旧问题一', turn_id: 't1' },
+            { message_id: 'm2', role: 'agent', text: '旧回复一', turn_id: 't1' },
+          ],
+          message_page: { offset: 0, total: 4, prev_cursor: null, next_cursor: null, order: 'tail' },
+        });
+      }
+      return json({
+        messages: [
+          { message_id: 'm3', role: 'user', text: '最新问题', turn_id: 't2' },
+          { message_id: 'm4', role: 'agent', text: '最新回复', turn_id: 't2' },
+        ],
+        message_page: { offset: 2, total: 4, prev_cursor: 'cursor-prev-1', next_cursor: null, order: 'tail' },
+      });
+    }
+    throw new Error(`unexpected request: ${u.pathname}${u.search}`);
+  };
+
+  try {
+    await act(async () => {
+      renderer = create(createElement(StewardConversation, { token: 'paged-tok', failure: null }), {
+        createNodeMock: () => ({
+          scrollIntoView() {},
+          scrollHeight: 400,
+          scrollTop: 0,
+          getBoundingClientRect: () => ({ top: 0, bottom: 0 }),
+          style: { setProperty() {}, getPropertyValue: () => '0' },
+        }),
+      });
+      await tick();
+      await tick();
+    });
+
+    assert.equal(seenQueries.length, 1);
+    assert.match(seenQueries[0]!, /message_order=tail/);
+    const loadBtn = renderer!.root.findByProps({ 'data-steward-load-earlier': 'true' });
+    assert.match(JSON.stringify(renderer!.toJSON()), /最新回复/);
+    assert.doesNotMatch(JSON.stringify(renderer!.toJSON()), /旧回复一/);
+
+    await act(async () => {
+      loadBtn.props.onClick();
+      await tick();
+      await tick();
+    });
+
+    assert.equal(seenQueries.length, 2);
+    assert.match(seenQueries[1]!, /message_cursor=cursor-prev-1/);
+    const html = JSON.stringify(renderer!.toJSON());
+    assert.match(html, /旧回复一/);
+    assert.match(html, /最新回复/);
+    assert.equal(renderer!.root.findAllByProps({ 'data-steward-load-earlier': 'true' }).length, 0, 'button hides once prevCursor is exhausted');
+  } finally {
+    await act(async () => renderer?.unmount());
+    globalThis.fetch = saved;
+    if (oldLocation) Object.defineProperty(globalThis, 'location', oldLocation); else Reflect.deleteProperty(globalThis, 'location');
   }
 });

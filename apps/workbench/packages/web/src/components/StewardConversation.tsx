@@ -26,11 +26,13 @@ import type {
 import { formatScopeFolderTail } from '../loopx/supervision';
 import { StewardWorkSteps } from './StewardWorkSteps';
 import {
-  applyManagerEvent, buildManagerTurnEventsPath, interruptManagerTurn, openManagerSession,
-  readManagerCapabilities, readManagerHistory, readManagerSessionSnapshot,
+  applyManagerEvent, buildManagerTurnEventsPath, interruptManagerTurn, loadOlderManagerHistory,
+  mergeManagerMessages, openManagerSession, prependOlderManagerMessages,
+  readManagerCapabilities, readManagerSessionSnapshot,
   restoreTrustedOwnerProfile, sendManagerTurn, streamManagerEvents, switchManagerAgent,
   ManagerError, TRUSTED_OWNER_ENDPOINTS,
-  type ManagerActiveTurn, type ManagerCapabilities, type ManagerEvent, type ManagerMessage, type ManagerTurn,
+  type ManagerActiveTurn, type ManagerCapabilities, type ManagerEvent, type ManagerHistoryPage,
+  type ManagerMessage, type ManagerTurn,
 } from '../loopx/manager';
 import type { LoopxStatusFailure } from '../loopx/status';
 
@@ -285,6 +287,13 @@ export function StewardConversation({
   const surfaceControlled = controlledSurface !== undefined;
   const surface = surfaceControlled ? controlledSurface : localSurface;
   const [escalationReceipts, setEscalationReceipts] = useState<EscalationResolvedReceipt[]>([]);
+  const [historyPage, setHistoryPage] = useState<ManagerHistoryPage | null>(null);
+  const [loadingOlder, setLoadingOlder] = useState(false);
+  const [loadOlderError, setLoadOlderError] = useState<string | null>(null);
+  const olderAbortRef = useRef<AbortController | null>(null);
+  const expandedOlderRef = useRef(false);
+  const suppressNextBottomScrollRef = useRef(false);
+  const pendingScrollRestoreRef = useRef<{ scrollHeight: number; scrollTop: number } | null>(null);
   const [sessionOpening, setSessionOpening] = useState(false);
   const openingSession = useRef<AbortController | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -417,10 +426,16 @@ export function StewardConversation({
       streamAbort.current?.abort();
       foregroundSyncAbort.current?.abort();
       foregroundSyncAbort.current = null;
+      olderAbortRef.current?.abort();
+      olderAbortRef.current = null;
+      expandedOlderRef.current = false;
       lastForegroundSyncAt.current = 0;
       sessionRef.current = null;
       openedFor.current = null;
       setSessionId(null);
+      setHistoryPage(null);
+      setLoadingOlder(false);
+      setLoadOlderError(null);
       selectedAgentRef.current = undefined;
       setDraft(''); updateNotes([]); setSelectionSheetText(null); setContextMenu(null); setError(null); setCapabilities(null);
       setMessages(deferSessionOpen ? [] : null);
@@ -437,12 +452,15 @@ export function StewardConversation({
     setCapabilities(null);
     if (!sessionRef.current) setMessages(null);
     openManagerSession(token, controller.signal, selectedAgentRef.current)
-      .then(({ sessionId: id, messages: history, activeTurn }) => {
+      .then(({ sessionId: id, messages: history, activeTurn, historyPage: page }) => {
         if (!alive) return;
         sessionRef.current = id;
         openedFor.current = token;
+        expandedOlderRef.current = false;
         setSessionId(id);
         setMessages(history);
+        setHistoryPage(page);
+        setLoadOlderError(null);
         if (activeTurn) attachActiveTurnRef.current(id, activeTurn);
       })
       .catch(cause => {
@@ -464,8 +482,20 @@ export function StewardConversation({
   };
   const { streamCards } = partitionStewardSurfaceCards(surface?.inlineCards ?? [], sessionId);
   const streamCardCount = streamCards.length;
+  useLayoutEffect(() => {
+    const restore = pendingScrollRestoreRef.current;
+    const container = messagesRef.current;
+    if (!restore || !container) return;
+    pendingScrollRestoreRef.current = null;
+    const delta = container.scrollHeight - restore.scrollHeight;
+    if (delta > 0) container.scrollTop = restore.scrollTop + delta;
+  }, [messages?.length]);
   useEffect(() => {
     measureComposerClearance();
+    if (suppressNextBottomScrollRef.current) {
+      suppressNextBottomScrollRef.current = false;
+      return;
+    }
     scrollAnchor.current?.scrollIntoView({ block: 'end' });
   }, [messages?.length, turn?.state, turn?.steps.length, turn?.workSteps?.length, turn?.answer, composerUnavailable, streamCardCount]);
   useEffect(() => {
@@ -493,6 +523,7 @@ export function StewardConversation({
     sendAbort.current?.abort();
     streamAbort.current?.abort();
     foregroundSyncAbort.current?.abort();
+    olderAbortRef.current?.abort();
   }, []);
 
   useEffect(() => {
@@ -515,8 +546,14 @@ export function StewardConversation({
           if (controller.signal.aborted || sessionRef.current !== id) return;
           const currentTurn = turnRef.current;
           if (currentTurn && currentTurn.state !== 'idle') return;
-          if (!sameManagerMessages(messagesStateRef.current, snapshot.messages)) {
-            setMessages(snapshot.messages);
+          const merged = expandedOlderRef.current
+            ? mergeManagerMessages(messagesStateRef.current, snapshot.messages)
+            : snapshot.messages;
+          if (!sameManagerMessages(messagesStateRef.current, merged)) {
+            setMessages(merged);
+            if (!expandedOlderRef.current && snapshot.historyPage !== undefined) {
+              setHistoryPage(snapshot.historyPage);
+            }
             if (!snapshot.activeTurn && currentTurn?.state === 'idle') {
               showTurn(null);
             }
@@ -638,14 +675,48 @@ export function StewardConversation({
     onPeekSession?.(hit.jumpTarget, hit.title);
   };
 
+  const loadEarlierHistory = async () => {
+    const id = sessionRef.current ?? sessionId;
+    const cursor = historyPage?.prevCursor;
+    if (!id || !cursor || loadingOlder) return;
+    olderAbortRef.current?.abort();
+    const controller = new AbortController();
+    olderAbortRef.current = controller;
+    setLoadingOlder(true);
+    setLoadOlderError(null);
+    try {
+      const older = await loadOlderManagerHistory(token, id, cursor, controller.signal);
+      if (controller.signal.aborted || sessionRef.current !== id) return;
+      if (messagesRef.current) {
+        pendingScrollRestoreRef.current = {
+          scrollHeight: messagesRef.current.scrollHeight,
+          scrollTop: messagesRef.current.scrollTop,
+        };
+      }
+      suppressNextBottomScrollRef.current = true;
+      expandedOlderRef.current = true;
+      setMessages(current => prependOlderManagerMessages(older.messages, current));
+      setHistoryPage(older.historyPage);
+    } catch (cause) {
+      if (controller.signal.aborted || sessionRef.current !== id) return;
+      setLoadOlderError(cause instanceof Error ? cause.message : t('loopx.stewardHistory.loadEarlierFailed'));
+    } finally {
+      if (olderAbortRef.current === controller) olderAbortRef.current = null;
+      setLoadingOlder(false);
+    }
+  };
+
   const finishTurn = (ended: ManagerTurn | null, id: string, attempt: number) => {
     if (!ended || attemptRef.current !== attempt || sessionRef.current !== id) return;
     // The stored history is the truth; the live turn is only its preview. Read it back once.
     const stillCurrent = () => attemptRef.current === attempt && sessionRef.current === id && turnRef.current?.turnId === ended.turnId;
-    readManagerHistory(token, id)
-      .then(history => {
+    readManagerSessionSnapshot(token, id)
+      .then(snapshot => {
         if (stillCurrent()) {
-          setMessages(history);
+          setMessages(current => (expandedOlderRef.current ? mergeManagerMessages(current, snapshot.messages) : snapshot.messages));
+          if (!expandedOlderRef.current && snapshot.historyPage !== undefined) {
+            setHistoryPage(snapshot.historyPage);
+          }
           showTurn(null);
           refreshSurface();
         }
@@ -805,8 +876,11 @@ export function StewardConversation({
       if (controller.signal.aborted) return;
       sessionRef.current = opened.sessionId;
       openedFor.current = token;
+      expandedOlderRef.current = false;
       setSessionId(opened.sessionId);
       setMessages(opened.messages);
+      setHistoryPage(opened.historyPage);
+      setLoadOlderError(null);
       if (opened.activeTurn) {
         if (text.trim()) setDraft(text.trim());
         attachActiveTurn(opened.sessionId, opened.activeTurn);
@@ -867,11 +941,14 @@ export function StewardConversation({
         <button type="button" disabled={switchingAgent !== null} onClick={() => {
           setError(null); setMessages(null); setCapabilities(null);
           openManagerSession(token, undefined, selectedAgentRef.current)
-            .then(({ sessionId: id, messages: history, activeTurn }) => {
+            .then(({ sessionId: id, messages: history, activeTurn, historyPage: page }) => {
               sessionRef.current = id;
               openedFor.current = token;
+              expandedOlderRef.current = false;
               setSessionId(id);
               setMessages(history);
+              setHistoryPage(page);
+              setLoadOlderError(null);
               if (activeTurn) attachActiveTurn(id, activeTurn);
             })
             .catch(cause => recordOpenFailure(cause));
@@ -892,13 +969,16 @@ export function StewardConversation({
             <button key={alt.agentId} type="button" disabled={switchingAgent !== null} onClick={() => {
               setSwitchingAgent(alt.agentId); setError(null); setMessages(null);
               switchManagerAgent(token, alt.agentId, capabilities)
-                .then(({ sessionId: id, messages: history, activeTurn }) => {
+                .then(({ sessionId: id, messages: history, activeTurn, historyPage: page }) => {
                   selectedAgentRef.current = alt.agentId;
                   sessionRef.current = id;
                   openedFor.current = token;
+                  expandedOlderRef.current = false;
                   setCapabilities(null);
                   setSessionId(id);
                   setMessages(history);
+                  setHistoryPage(page);
+                  setLoadOlderError(null);
                   if (activeTurn) attachActiveTurn(id, activeTurn);
                 })
                 .catch(cause => recordOpenFailure(cause))
@@ -971,6 +1051,21 @@ export function StewardConversation({
       </div>
     </div> : null}
     <div className="steward-messages" ref={messagesRef} data-note-target={noteTargetKey} hidden={empty} {...gestures}>
+      {groupedMessages !== null && historyPage?.prevCursor ? (
+        <div className="steward-history-more">
+          <button
+            type="button"
+            className="steward-history-more-btn"
+            data-steward-load-earlier="true"
+            disabled={loadingOlder}
+            aria-busy={loadingOlder}
+            onClick={() => void loadEarlierHistory()}
+          >
+            {loadingOlder ? t('loopx.stewardHistory.loadingEarlier') : t('loopx.stewardHistory.loadEarlier')}
+          </button>
+          {loadOlderError ? <p className="steward-history-more-error" role="alert">{loadOlderError}</p> : null}
+        </div>
+      ) : null}
       {groupedMessages === null ? <p className="steward-hint">{t('common.loading')}</p>
         : groupedMessages.map(entry => entry.kind === 'background_fold'
           ? (

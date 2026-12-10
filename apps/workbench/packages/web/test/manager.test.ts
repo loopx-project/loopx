@@ -2,8 +2,10 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import {
-  applyManagerEvent, buildManagerTurnEventsPath, openManagerSession, parseManagerActiveTurn,
-  parseManagerHistory, parseSseFrame, proxyPathOfCorePath, readManagerSessionSnapshot,
+  applyManagerEvent, buildManagerTurnEventsPath, DEFAULT_MANAGER_HISTORY_LIMIT,
+  loadOlderManagerHistory, mergeManagerMessages, openManagerSession, parseManagerActiveTurn,
+  parseManagerHistory, parseManagerHistoryPage, parseSseFrame, prependOlderManagerMessages,
+  proxyPathOfCorePath, readManagerSessionSnapshot,
   streamManagerEvents, switchManagerAgent, type ManagerTurn,
 } from '../src/loopx/manager.js';
 
@@ -254,4 +256,60 @@ test('readManagerSessionSnapshot, openManagerSession and switchManagerAgent surf
   const switched = await switchManagerAgent('tok', 'codex', null);
   assert.equal(switched.sessionId, 'mgr-1');
   assert.equal(switched.activeTurn?.turnId, 't-active');
+});
+
+test('readManagerSessionSnapshot requests tail-paged history, parses prevCursor, and falls back on HTTP 400', async t => {
+  const seenUrls: string[] = [];
+  let rejectTail = false;
+  t.mock.method(globalThis, 'fetch', async (input: RequestInfo | URL) => {
+    const raw = String(input);
+    seenUrls.push(raw);
+    const u = new URL(raw, 'http://localhost');
+    if (rejectTail && u.searchParams.get('message_order') === 'tail') {
+      return new Response(JSON.stringify({ ok: false, error: 'invalid history page arguments' }), { status: 400 });
+    }
+    if (u.searchParams.get('message_cursor') === 'cur-older') {
+      return new Response(JSON.stringify({
+        messages: [
+          { message_id: 'm1', role: 'user', text: 'earlier q', turn_id: 't1' },
+          { message_id: 'm2', role: 'agent', text: 'earlier a', turn_id: 't1' },
+        ],
+        message_page: { offset: 0, total: 4, prev_cursor: null, next_cursor: null, order: 'tail' },
+      }));
+    }
+    return new Response(JSON.stringify({
+      messages: [
+        { message_id: 'm3', role: 'user', text: 'latest q', turn_id: 't2' },
+        { message_id: 'm4', role: 'agent', text: 'latest a', turn_id: 't2' },
+      ],
+      message_page: { offset: 2, total: 4, prev_cursor: 'cur-older', next_cursor: null, order: 'tail' },
+    }));
+  });
+
+  const latest = await readManagerSessionSnapshot('tok', 'mgr-tail');
+  assert.equal(seenUrls[0], `/api/loopx/api/chat/sessions/mgr-tail?message_limit=${DEFAULT_MANAGER_HISTORY_LIMIT}&message_order=tail`);
+  assert.deepEqual(latest.messages.map(m => m.id), ['m3', 'm4']);
+  assert.deepEqual(latest.historyPage, { total: 4, offset: 2, prevCursor: 'cur-older', nextCursor: null, order: 'tail' });
+
+  const older = await loadOlderManagerHistory('tok', 'mgr-tail', 'cur-older');
+  assert.match(seenUrls[1]!, /message_cursor=cur-older/);
+  assert.deepEqual(older.messages.map(m => m.id), ['m1', 'm2']);
+  assert.equal(older.historyPage?.prevCursor, null);
+
+  const combined = prependOlderManagerMessages(older.messages, latest.messages);
+  assert.deepEqual(combined.map(m => m.id), ['m1', 'm2', 'm3', 'm4']);
+
+  const merged = mergeManagerMessages(combined, [
+    { id: 'm3', role: 'user', text: 'latest q', createdAt: null, turnId: 't2' },
+    { id: 'm4', role: 'agent', text: 'latest a', createdAt: null, turnId: 't2' },
+    { id: 'm5', role: 'user', text: 'new q', createdAt: null, turnId: 't3' },
+  ]);
+  assert.deepEqual(merged.map(m => m.id), ['m1', 'm2', 'm3', 'm4', 'm5']);
+
+  // Older Core that rejects message_order=tail with 400 falls back once to unparameterized snapshot.
+  rejectTail = true;
+  const fallback = await readManagerSessionSnapshot('tok', 'mgr-legacy');
+  assert.deepEqual(fallback.messages.map(m => m.id), ['m3', 'm4']);
+  assert.equal(seenUrls.at(-1), '/api/loopx/api/chat/sessions/mgr-legacy');
+  assert.equal(parseManagerHistoryPage(null), null);
 });
