@@ -1,0 +1,854 @@
+"""Native managed `loopx turn` continuation, thin `@ -> steering`, and Turn inbox hooks."""
+
+import json
+import subprocess
+import sys
+import time
+
+import pytest
+
+from test_explore_source_runtime_route import _activate_lark
+from test_original_task_entry import (
+    cart_host as cart_host,
+    create_cart,
+    environment as environment,
+)
+from tests.extensions.test_operator_inbox_material_review import _config
+from loopx.capabilities.native_chat.managed_goal_continuation import (
+    advance_idle_session,
+)
+from loopx.capabilities.native_chat.steward_commands import native_command
+from loopx.capabilities.native_chat.steward_managed_mode import ManagedSessionTurn
+from loopx.capabilities.native_chat.steward_monitor_pump import (
+    pump_managed_session_monitors,
+)
+from loopx.capabilities.native_chat.steward_monitor import StewardMonitor
+from loopx.extensions.lark.event_inbox import (
+    acknowledge_lark_event_inbox,
+    ingest_lark_event_inbox,
+    inspect_lark_event_inbox,
+)
+from loopx.extensions.lark.managed_inbox_steering import deliver_idle_mention
+
+
+def configure_inbox(controller, runtime, project, goal_id, config_path=None):
+    for root in {runtime.resolve(), controller.coordination_runtime_root.resolve()}:
+        _activate_lark(root)
+    config = config_path if config_path is not None else _config(project)
+    prefix = [
+        sys.executable,
+        "-m",
+        "loopx.entrypoint",
+        "--registry",
+        str(controller.registry_path),
+        "--runtime-root",
+        str(runtime),
+        "--format",
+        "json",
+    ]
+    subprocess.run(
+        [
+            *prefix,
+            "configure-goal",
+            "--goal-id",
+            goal_id,
+            "--lark-event-inbox-config",
+            str(config.relative_to(project)),
+            "--execute",
+        ],
+        capture_output=True,
+        check=True,
+    )
+    return config
+
+
+def configure_dual_group_collector(controller, runtime, project, goal_id):
+    cfg_dir = project / ".loopx" / "config"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    inbox_a = cfg_dir / "inbox-a.json"
+    inbox_b = cfg_dir / "inbox-b.json"
+    for path, route_key, chat_id in (
+        (inbox_a, "group_a", "oc_group_a"),
+        (inbox_b, "group_b", "oc_group_b"),
+    ):
+        path.write_text(
+            json.dumps(
+                {
+                    "schema_version": "lark_event_inbox_config_v0",
+                    "enabled": True,
+                    "route_key": route_key,
+                    "inbox_dir": f".loopx/inbox/{route_key}",
+                    "capture_scope": "configured_chat_all",
+                    "reply": {
+                        "enabled": True,
+                        "sender_profile": "context-bot",
+                        "sender_identity": "bot",
+                        "bot_display_name": "Context Bot",
+                        "bot_app_id": "cli_test",
+                        "chat_id": chat_id,
+                        "placement_policy": "source_context",
+                    },
+                    "material_review": {"enabled": True, "drain_limit": 3},
+                }
+            ),
+            encoding="utf-8",
+        )
+    collector = cfg_dir / "collector.json"
+    collector.write_text(
+        json.dumps(
+            {
+                "schema_version": "lark_event_collector_config_v1",
+                "enabled": True,
+                "service_name": "loopx-test-collector",
+                "event_key": "im.message.receive_v1",
+                "identity": "bot",
+                "supervisor": "systemd",
+                "consume_timeout": "30m",
+                "lark_cli_bin": "lark-cli",
+                "routes": [
+                    {
+                        "route_key": "group_a",
+                        "chat_id": "oc_group_a",
+                        "event_inbox_config": ".loopx/config/inbox-a.json",
+                    },
+                    {
+                        "route_key": "group_b",
+                        "chat_id": "oc_group_b",
+                        "event_inbox_config": ".loopx/config/inbox-b.json",
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    configure_inbox(controller, runtime, project, goal_id, config_path=collector)
+    return collector, inbox_a, inbox_b
+
+
+@pytest.mark.parametrize(
+    ("storage_provider", "reply_route"),
+    [
+        ("file", "group_a"),
+        ("file", None),
+        ("sqlite", "group_a"),
+        ("sqlite", None),
+    ],
+    ids=["file_enrolled_a", "file_no_route", "sqlite_enrolled_a", "sqlite_no_route"],
+)
+def test_dual_group_collector_does_not_preempt_enrolled_employee_goal_work(
+    environment, cart_host, storage_provider, reply_route
+):
+    """Unanswered messages in foreign group B never starve group A employee's Goal Todos."""
+    configure, *_ = environment
+    configure(storage_provider)
+    actions, request, controller, capture, project, runtime = cart_host
+    _, ids, _ = create_cart(cart_host)
+    sid = ids["session_id"]
+    (check,) = [
+        p
+        for p in actions.list(goal_id="cart-repair", context_kind="goal")
+        if p["action_kind"] == "goal.acceptance.check"
+    ]
+    assert request(f"/api/actions/{check['proposal_id']}/apply", {})[0] == 200
+    original = controller.store.load_session(sid)
+    settings = {"agent_id": "codex", "continue_goal": True}
+    if reply_route is not None:
+        settings["reply_route"] = reply_route
+    status, saved = request(f"/api/chat/sessions/{sid}/native-turn", settings)
+    assert status == 200, saved
+
+    employee = ManagedSessionTurn(controller)
+    actor = employee._request(sid, "codex", "read")["actor"]
+    _, _, inbox_b = configure_dual_group_collector(
+        controller, runtime, project, actor["goal_id"]
+    )
+    assert (
+        ingest_lark_event_inbox(
+            project=project,
+            config_path=inbox_b,
+            events=[
+                {
+                    "schema_version": "lark_event_inbox_event_v0",
+                    "event_id": "evt_foreign_b",
+                    "message_id": "om_foreign_b",
+                    "route_key": "group_b",
+                    "content": "@Context Bot answer in foreign group B",
+                    "mentions": [{"name": "Context Bot", "id": {"open_id": "cli_test"}}],
+                }
+            ],
+            execute=True,
+        )["accepted_count"]
+        == 1
+    )
+
+    # Unscoped non-managed quota should-run preserves full-route reply_due parity.
+    unscoped = native_command(
+        controller,
+        [
+            "quota",
+            "should-run",
+            "--goal-id",
+            actor["goal_id"],
+            "--agent-id",
+            "codex",
+            "--dry-run",
+            "--context-delivery",
+            "off",
+        ],
+    )
+    assert unscoped["effective_action"] == "lark_inbox_reply_due"
+
+    # Enrolled employee advances its original Goal Todo via managed loopx turn.
+    (project / "execute-native").write_text("goal-work")
+    offset = capture.stat().st_size
+    turn = advance_idle_session(employee, StewardMonitor(controller), actor)
+    assert turn is not None
+    assert turn["origin"] == "native_loopx" and turn["loopx_execution"] is True
+    assert turn["loopx_request"]["todo_id"] == ids["todo_ids"][0]
+    finished = controller.wait_for_turn(
+        session_id=sid, turn_id=turn["turn_id"], timeout_sec=20
+    )
+    assert finished["status"] == "completed", finished.get("error")
+
+    # Reused the original session thread and left group B's message untouched.
+    calls = [json.loads(line) for line in capture.read_bytes()[offset:].splitlines()]
+    assert not any(call.get("method") == "thread/start" for call in calls)
+    assert (
+        controller.store.load_session(sid)["upstream_thread_id"]
+        == original["upstream_thread_id"]
+    )
+    pending_b = inspect_lark_event_inbox(project=project, config_path=inbox_b, limit=10)["items"]
+    assert [row["message_id"] for row in pending_b] == ["om_foreign_b"]
+
+
+@pytest.mark.parametrize("storage_provider", ["file", "sqlite"])
+def test_idle_enrolled_mention_runs_same_steering_message_on_original_session(
+    environment, cart_host, storage_provider
+):
+    """Idle @mention on bound route runs on the original session via native enqueue + dedup."""
+    configure, *_ = environment
+    configure(storage_provider)
+    actions, request, controller, capture, project, runtime = cart_host
+    _, ids, _ = create_cart(cart_host)
+    sid = ids["session_id"]
+    (check,) = [
+        p
+        for p in actions.list(goal_id="cart-repair", context_kind="goal")
+        if p["action_kind"] == "goal.acceptance.check"
+    ]
+    assert request(f"/api/actions/{check['proposal_id']}/apply", {})[0] == 200
+    original = controller.store.load_session(sid)
+    assert (
+        request(
+            f"/api/chat/sessions/{sid}/native-turn",
+            {"agent_id": "codex", "continue_goal": True, "reply_route": "group_a"},
+        )[0]
+        == 200
+    )
+    employee = ManagedSessionTurn(controller)
+    actor = employee._request(sid, "codex", "read")["actor"]
+    _, inbox_a, inbox_b = configure_dual_group_collector(
+        controller, runtime, project, actor["goal_id"]
+    )
+    event_a = {
+        "schema_version": "lark_event_inbox_event_v0",
+        "event_id": "evt_a_idle",
+        "message_id": "om_a_idle",
+        "route_key": "group_a",
+        "content": "@Context Bot what was verified?",
+        "mentions": [{"name": "Context Bot", "id": {"open_id": "cli_test"}}],
+    }
+    event_b = {
+        "schema_version": "lark_event_inbox_event_v0",
+        "event_id": "evt_b_foreign",
+        "message_id": "om_b_foreign",
+        "route_key": "group_b",
+        "content": "@Context Bot foreign group question",
+        "mentions": [{"name": "Context Bot", "id": {"open_id": "cli_test"}}],
+    }
+    assert ingest_lark_event_inbox(project=project, config_path=inbox_a, events=[event_a], execute=True)["accepted_count"] == 1
+    assert ingest_lark_event_inbox(project=project, config_path=inbox_b, events=[event_b], execute=True)["accepted_count"] == 1
+
+    offset = capture.stat().st_size
+    turn = advance_idle_session(employee, StewardMonitor(controller), actor)
+    assert turn is not None
+    assert turn["origin"] == "lark" and not turn.get("loopx_execution")
+    finished = controller.wait_for_turn(session_id=sid, turn_id=turn["turn_id"], timeout_sec=20)
+    assert finished["status"] == "completed", finished.get("error")
+
+    calls = [json.loads(line) for line in capture.read_bytes()[offset:].splitlines()]
+    starts = [call["params"] for call in calls if call.get("method") == "turn/start"]
+    assert len(starts) == 1
+    assert not any(call.get("method") == "thread/start" for call in calls)
+    assert controller.store.load_session(sid)["upstream_thread_id"] == original["upstream_thread_id"]
+    payload_text = json.dumps(starts[0])
+    assert "om_a_idle" in payload_text
+    assert "what was verified?" in payload_text
+    assert "lark-inbox reply" in payload_text
+    assert "om_b_foreign" not in payload_text
+
+    # Re-ingest is deduplicated; second idle wake does not duplicate the mention turn
+    # and falls back to normal Goal work instead of deadlocking.
+    replay = ingest_lark_event_inbox(project=project, config_path=inbox_a, events=[event_a], execute=True)
+    assert replay["duplicate_count"] == 1 and replay["accepted_count"] == 0
+    assert deliver_idle_mention(employee, actor, "group_a") is None
+    (project / "execute-native").write_text("after-mention")
+    next_turn = advance_idle_session(employee, StewardMonitor(controller), actor)
+    assert next_turn is not None
+    assert next_turn["origin"] == "native_loopx" and next_turn["loopx_execution"] is True
+    finished_next = controller.wait_for_turn(session_id=sid, turn_id=next_turn["turn_id"], timeout_sec=20)
+    assert finished_next["status"] == "completed", finished_next.get("error")
+
+
+@pytest.mark.parametrize("storage_provider", ["file", "sqlite"])
+def test_ordinary_non_at_group_message_flows_through_native_turn_inbox_hook(
+    environment, cart_host, storage_provider
+):
+    """Ordinary non-@ messages never steer or preempt normal_run; they enter via turn_start hook."""
+    configure, *_ = environment
+    configure(storage_provider)
+    actions, request, controller, capture, project, runtime = cart_host
+    _, ids, _ = create_cart(cart_host)
+    sid = ids["session_id"]
+    (check,) = [
+        p
+        for p in actions.list(goal_id="cart-repair", context_kind="goal")
+        if p["action_kind"] == "goal.acceptance.check"
+    ]
+    assert request(f"/api/actions/{check['proposal_id']}/apply", {})[0] == 200
+    assert (
+        request(
+            f"/api/chat/sessions/{sid}/native-turn",
+            {"agent_id": "codex", "continue_goal": True, "reply_route": "updates"},
+        )[0]
+        == 200
+    )
+    employee = ManagedSessionTurn(controller)
+    actor = employee._request(sid, "codex", "read")["actor"]
+    config = configure_inbox(controller, runtime, project, actor["goal_id"])
+    assert (
+        ingest_lark_event_inbox(
+            project=project,
+            config_path=config,
+            events=[
+                {
+                    "schema_version": "lark_event_inbox_event_v0",
+                    "event_id": "evt_plain_note",
+                    "message_id": "om_plain_note",
+                    "route_key": "updates",
+                    "content": "Heads up: staging tests finished.",
+                },
+                {
+                    "schema_version": "lark_event_inbox_event_v0",
+                    "event_id": "evt_attachment",
+                    "message_id": "om_attachment",
+                    "route_key": "updates",
+                    "content": "",
+                    "attachment_count": 1,
+                },
+            ],
+            execute=True,
+        )["accepted_count"]
+        == 2
+    )
+
+    # Non-managed quota should-run preserves operator_inbox_material_review_due parity.
+    unscoped = native_command(
+        controller,
+        [
+            "quota",
+            "should-run",
+            "--goal-id",
+            actor["goal_id"],
+            "--agent-id",
+            "codex",
+            "--dry-run",
+            "--context-delivery",
+            "off",
+        ],
+    )
+    assert unscoped["effective_action"] == "operator_inbox_material_review_due"
+
+    # Managed continuation runs normal_run natively and surfaces pending messages via turn_start hook.
+    (project / "execute-native").write_text("with-inbox-hook")
+    offset = capture.stat().st_size
+    turn = advance_idle_session(employee, StewardMonitor(controller), actor)
+    assert turn is not None
+    assert turn["origin"] == "native_loopx" and turn["loopx_execution"] is True
+    assert turn["loopx_request"]["todo_id"] == ids["todo_ids"][0]
+    finished = controller.wait_for_turn(session_id=sid, turn_id=turn["turn_id"], timeout_sec=20)
+    assert finished["status"] == "completed", finished.get("error")
+
+    authority = json.loads((runtime / "native-authority.json").read_text(encoding="utf-8"))
+    task_context = authority.get("_model_input", {}).get("task_context") or {}
+    reads = (
+        task_context.get("interaction_contract", {})
+        .get("agent_channel", {})
+        .get("required_reads")
+        or authority.get("required_reads")
+        or []
+    )
+    lark_reads = [
+        row
+        for row in reads
+        if row.get("kind") == "operator_inbox"
+        and row.get("hook_id") == "lark.turn_start_inbox_sync"
+        and "lark-inbox drain" in str(row.get("command") or "")
+    ]
+    assert len(lark_reads) == 1
+    hook_dispatch = task_context.get("turn_start_capability_hook_dispatch") or {}
+    assert hook_dispatch.get("failures") == []
+    lark_hook_results = [
+        row
+        for row in hook_dispatch.get("results") or []
+        if row.get("hook_id") == "lark.turn_start_inbox_sync"
+    ]
+    assert len(lark_hook_results) == 1
+    assert lark_hook_results[0]["status"] == "observed"
+    assert lark_hook_results[0]["observation_count"] == 2
+    assert lark_hook_results[0]["agent_read_required"] is True
+    calls = [json.loads(line) for line in capture.read_bytes()[offset:].splitlines()]
+    assert not any(call.get("method") == "turn/steer" for call in calls)
+
+
+def test_original_native_plan_observes_manager_inbox(cart_host):
+    from loopx.capabilities.manager_context import deliver
+
+    _, _, controller, _, _, runtime = cart_host
+    _, ids, _ = create_cart(cart_host)
+    goal = controller.store.load_session(ids["session_id"])["goal_id"]
+    received = deliver(
+        runtime,
+        controller.registry_path,
+        session={"session_id": "source", "channel_id": "manager"},
+        turn={
+            "client_turn_id": "manager-note",
+            "origin": "web",
+            "message": "Review the cart.",
+        },
+        request={"goal_id": goal, "agent_id": "codex"},
+    )
+    command = [
+        sys.executable,
+        "-m",
+        "loopx.entrypoint",
+        "--registry",
+        str(controller.registry_path),
+        "--runtime-root",
+        str(runtime),
+        "--format",
+        "json",
+        "turn",
+        "plan",
+        "--goal-id",
+        goal,
+        "--agent-id",
+        "codex",
+        "--host",
+        "generic-cli",
+        "--turn-instance-id",
+        "observe.manager",
+    ]
+    for _ in range(2):
+        result = json.loads(subprocess.check_output(command))
+        reads = result["turn_start_capability_hook_dispatch"]["required_reads"]
+        (read,) = [item for item in reads if item["hook_id"] == "manager.context_inbox"]
+        assert "--agent-id codex" in read["command"]
+        assert received["request_id"] in json.dumps(
+            result["turn_start_capability_hook_dispatch"]
+        )
+
+
+@pytest.mark.parametrize("storage_provider", ["file", "sqlite"])
+def test_live_group_mention_steers_running_turn_and_deduplicates_idle_fallback(
+    environment, cart_host, storage_provider
+):
+    configure, *_ = environment
+    configure(storage_provider)
+    actions, request, controller, capture, project, runtime = cart_host
+    binary = runtime / "synthetic-codex"
+    marker = '        if "typed terminal failure" in json.dumps'
+    code = binary.read_text()
+    assert code.count(marker) == 1
+    binary.write_text(
+        code.replace(
+            marker,
+            f'        if __import__("pathlib").Path({str(project / "hold-turn")!r}).exists():\n            continue\n'
+            + marker,
+        )
+    )
+    _, ids, _ = create_cart(cart_host)
+    sid = ids["session_id"]
+    (check,) = [
+        p
+        for p in actions.list(goal_id="cart-repair", context_kind="goal")
+        if p["action_kind"] == "goal.acceptance.check"
+    ]
+    assert request(f"/api/actions/{check['proposal_id']}/apply", {})[0] == 200
+    config = configure_inbox(controller, runtime, project, "cart-repair")
+    cfg = json.loads(config.read_text())
+    cfg["reply"]["bot_app_id"] = "cli_test"
+    config.write_text(json.dumps(cfg))
+    endpoint = f"/api/chat/sessions/{sid}/native-turn"
+    assert (
+        request(
+            endpoint,
+            {"agent_id": "codex", "continue_goal": True, "reply_route": "default"},
+        )[0]
+        == 200
+    )
+    (project / "execute-native").write_text("read-only")
+    (project / "hold-turn").touch()
+    offset = capture.stat().st_size
+    status, accepted = request(
+        endpoint,
+        {
+            "agent_id": "codex",
+            "operation_id": "cart-business",
+            "todo_id": ids["todo_ids"][0],
+        },
+    )
+    assert status == 202, accepted
+    tid = accepted["turn"]["turn_id"]
+    for _ in range(150):
+        turn = controller.store.load_turn(sid, tid)
+        if turn.get("upstream_turn_id") and turn["status"] == "running":
+            break
+        time.sleep(0.05)
+    assert turn.get("upstream_turn_id"), (
+        turn["status"],
+        turn.get("error_code"),
+        turn.get("response"),
+    )
+    stamp = str(int(time.time() * 1000))
+    event = {
+        "schema_version": "lark_event_inbox_event_v0",
+        "message_id": "om_live",
+        "event_id": "evt_live",
+        "route_key": "default",
+        "content": "Please check the cart total.",
+        "sender_type": "user",
+        "sender_id": "ou_reader",
+        "create_time": stamp,
+        "mentions": [{"name": "Context Bot", "id": {"open_id": "cli_test"}}],
+    }
+    ordinary = {
+        "schema_version": "lark_event_inbox_event_v0",
+        "message_id": "om_ordinary",
+        "event_id": "evt_ordinary",
+        "route_key": "default",
+        "content": "Ordinary chat message without mention.",
+        "sender_type": "user",
+        "sender_id": "ou_reader",
+        "create_time": stamp,
+    }
+    for row, received in [
+        (dict(event, event_id="evt_old", message_id="om_old"), 1000000000000),
+        (
+            dict(
+                event,
+                event_id="evt_history",
+                message_id="om_history",
+                historical_context_only=True,
+            ),
+            int(stamp),
+        ),
+        (
+            dict(
+                event,
+                event_id="evt_import",
+                message_id="om_import",
+                live_mention_received_at_ms=int(stamp),
+            ),
+            None,
+        ),
+        (ordinary, int(stamp)),
+        (event, int(stamp)),
+    ]:
+        if row["message_id"] not in {event["message_id"], ordinary["message_id"]}:
+            row["content"] = "An older message to leave in the Inbox."
+        assert (
+            ingest_lark_event_inbox(
+                project=project,
+                config_path=config,
+                events=[row],
+                live_received_at_ms=received,
+                execute=True,
+            )["accepted_count"]
+            == 1
+        )
+    try:
+        pump_managed_session_monitors(controller)
+        controller.wait_for_turn(session_id=sid, turn_id=tid, timeout_sec=6)
+        calls = [
+            json.loads(line) for line in capture.read_bytes()[offset:].splitlines()
+        ]
+        starts = [c for c in calls if c.get("method") == "turn/start"]
+        steers = [c["params"] for c in calls if c.get("method") == "turn/steer"]
+        assert len(starts) == len(steers) == 1
+        assert steers[0]["expectedTurnId"] == turn["upstream_turn_id"]
+        steer_text = json.dumps(steers[0])
+        assert event["content"] in steer_text
+        assert "om_live" in steer_text
+        assert "lark-inbox reply" in steer_text
+        assert "om_ordinary" not in steer_text
+    finally:
+        if controller.store.load_session(sid).get("active_turn_id") == tid:
+            controller.interrupt_turn(session_id=sid, turn_id=tid)
+        if (project / "hold-turn").exists():
+            (project / "hold-turn").unlink()
+        controller.wait_for_turn(session_id=sid, turn_id=tid, timeout_sec=10)
+
+    # Settle decoys; om_live was already delivered via steering receipt so idle delivery must not duplicate it.
+    acknowledge_lark_event_inbox(
+        project=project,
+        config_path=config,
+        message_ids=["om_old", "om_history", "om_import", "om_ordinary"],
+        execute=True,
+    )
+    employee = ManagedSessionTurn(controller)
+    actor = employee._request(sid, "codex", "read")["actor"]
+    assert deliver_idle_mention(employee, actor, "default") is None
+    duplicate = ingest_lark_event_inbox(
+        project=project, config_path=config, events=[event], execute=True
+    )
+    assert duplicate["duplicate_count"] == 1 and duplicate["accepted_count"] == 0
+
+
+@pytest.mark.parametrize("storage_provider", ["file", "sqlite"])
+def test_live_steering_completing_while_immediate_post_in_flight_settles_final_answer(
+    environment, cart_host, storage_provider, monkeypatch
+):
+    """If the steered Turn finishes while the immediate receipt post is paused, final answer, OnIt cleanup, and ACK still settle."""
+    import threading
+
+    from loopx.extensions.lark import inbox_reply
+    from loopx.extensions.lark.event_inbox import is_lark_event_inbox_processed
+
+    configure, *_ = environment
+    configure(storage_provider)
+    actions, request, controller, capture, project, runtime = cart_host
+    binary = runtime / "synthetic-codex"
+    marker = '        if "typed terminal failure" in json.dumps'
+    code = binary.read_text()
+    assert code.count(marker) == 1
+    binary.write_text(
+        code.replace(
+            marker,
+            f'        if __import__("pathlib").Path({str(project / "hold-turn")!r}).exists():\n            continue\n'
+            + marker,
+        )
+    )
+    _, ids, _ = create_cart(cart_host)
+    sid = ids["session_id"]
+    (check,) = [
+        p
+        for p in actions.list(goal_id="cart-repair", context_kind="goal")
+        if p["action_kind"] == "goal.acceptance.check"
+    ]
+    assert request(f"/api/actions/{check['proposal_id']}/apply", {})[0] == 200
+    config = configure_inbox(controller, runtime, project, "cart-repair")
+    cfg = json.loads(config.read_text())
+    cfg["reply"]["bot_app_id"] = "cli_test"
+    cfg["reply"]["received_reaction_emoji"] = "Get"
+    cfg["reply"]["processing_reaction_emoji"] = "OnIt"
+    chat_id = str(cfg["reply"]["chat_id"])
+    bot_name = str(cfg["reply"]["bot_display_name"])
+    config.write_text(json.dumps(cfg))
+    endpoint = f"/api/chat/sessions/{sid}/native-turn"
+    assert (
+        request(
+            endpoint,
+            {"agent_id": "codex", "continue_goal": True, "reply_route": "default"},
+        )[0]
+        == 200
+    )
+
+    immediate_post_entered = threading.Event()
+    release_immediate_post = threading.Event()
+    lock = threading.Lock()
+    state: dict[str, object] = {
+        "seq": 0,
+        "created_reactions": [],
+        "deleted_reactions": [],
+        "sent_replies": [],
+        "messages": {},
+    }
+
+    def controlled_runner(args):
+        call = list(args)
+        if call[3:6] == ["auth", "status", "--verify"]:
+            return {
+                "returncode": 0,
+                "stdout": json.dumps(
+                    {
+                        "identities": {
+                            "bot": {
+                                "available": True,
+                                "verified": True,
+                                "appName": bot_name,
+                            }
+                        }
+                    }
+                ),
+                "stderr": "",
+            }
+        if call[3:6] == ["im", "chats", "get"]:
+            return {"returncode": 0, "stdout": "{}", "stderr": ""}
+        if call[3:6] == ["im", "reactions", "create"]:
+            message_id = call[call.index("--message-id") + 1]
+            data = json.loads(call[call.index("--data") + 1])
+            emoji = data["reaction_type"]["emoji_type"]
+            with lock:
+                state["seq"] = int(state["seq"]) + 1
+                rid = f"react_{state['seq']}_{emoji}"
+                state["created_reactions"].append((message_id, emoji, rid))
+            return {
+                "returncode": 0,
+                "stdout": json.dumps({"ok": True, "data": {"reaction_id": rid}}),
+                "stderr": "",
+            }
+        if call[3:6] == ["im", "reactions", "delete"]:
+            message_id = call[call.index("--message-id") + 1]
+            rid = call[call.index("--reaction-id") + 1]
+            with lock:
+                state["deleted_reactions"].append((message_id, rid))
+            return {"returncode": 0, "stdout": json.dumps({"ok": True}), "stderr": ""}
+        if "+messages-reply" in call or "+messages-send" in call:
+            msg_type = call[call.index("--msg-type") + 1] if "--msg-type" in call else "text"
+            content = call[call.index("--content") + 1] if "--content" in call else ""
+            if "--dry-run" in call:
+                return {
+                    "returncode": 0,
+                    "stdout": json.dumps(
+                        {"data": {"api": [{"body": {"msg_type": msg_type, "content": content}}]}},
+                        ensure_ascii=False,
+                    ),
+                    "stderr": "",
+                }
+            text = ""
+            if msg_type == "post" and content:
+                text = json.loads(content)["zh_cn"]["content"][0][0]["text"]
+            if text == "已送达当前回合。":
+                immediate_post_entered.set()
+                assert release_immediate_post.wait(timeout=15)
+            with lock:
+                state["seq"] = int(state["seq"]) + 1
+                reply_id = f"om_reply_{state['seq']}"
+                source_id = call[call.index("--message-id") + 1] if "--message-id" in call else None
+                state["sent_replies"].append(
+                    {
+                        "reply_id": reply_id,
+                        "source_message_id": source_id,
+                        "msg_type": msg_type,
+                        "text": text,
+                    }
+                )
+                state["messages"][reply_id] = {
+                    "message_id": reply_id,
+                    "chat_id": chat_id,
+                    "msg_type": msg_type,
+                    "content": text,
+                }
+            return {"returncode": 0, "stdout": json.dumps({"message_id": reply_id}), "stderr": ""}
+        if "+messages-mget" in call:
+            mid = call[call.index("--message-ids") + 1]
+            with lock:
+                row = state["messages"].get(mid)
+            return {
+                "returncode": 0,
+                "stdout": json.dumps({"items": [row] if row else []}, ensure_ascii=False),
+                "stderr": "",
+            }
+        raise AssertionError(f"unexpected lark-cli call: {call}")
+
+    monkeypatch.setattr(inbox_reply, "_default_runner", controlled_runner)
+
+    (project / "execute-native").write_text("read-only")
+    (project / "hold-turn").touch()
+    offset = capture.stat().st_size
+    status, accepted = request(
+        endpoint,
+        {
+            "agent_id": "codex",
+            "operation_id": "cart-race",
+            "todo_id": ids["todo_ids"][0],
+        },
+    )
+    assert status == 202, accepted
+    tid = accepted["turn"]["turn_id"]
+    for _ in range(150):
+        turn = controller.store.load_turn(sid, tid)
+        if turn.get("upstream_turn_id") and turn["status"] == "running":
+            break
+        time.sleep(0.05)
+    assert turn.get("upstream_turn_id")
+
+    stamp = str(int(time.time() * 1000))
+    event = {
+        "schema_version": "lark_event_inbox_event_v0",
+        "message_id": "om_live_race",
+        "event_id": "evt_live_race",
+        "route_key": "default",
+        "content": "Please report cart verification result.",
+        "sender_type": "user",
+        "sender_id": "ou_reader",
+        "create_time": stamp,
+        "mentions": [{"name": bot_name, "id": {"open_id": "cli_test"}}],
+    }
+    assert (
+        ingest_lark_event_inbox(
+            project=project,
+            config_path=config,
+            events=[event],
+            live_received_at_ms=int(stamp),
+            execute=True,
+        )["accepted_count"]
+        == 1
+    )
+
+    pump_errors: list[Exception] = []
+
+    def _run_pump() -> None:
+        try:
+            pump_managed_session_monitors(controller)
+        except Exception as exc:  # pragma: no cover - surfaced below
+            pump_errors.append(exc)
+
+    pump_thread = threading.Thread(target=_run_pump, daemon=True)
+    pump_thread.start()
+    try:
+        # Pause while immediate "已送达当前回合。" post is in flight.
+        assert immediate_post_entered.wait(timeout=10), "immediate receipt post did not start"
+        if (project / "hold-turn").exists():
+            (project / "hold-turn").unlink()
+        # Turn completes BEFORE immediate receipt post is released.
+        finished = controller.wait_for_turn(session_id=sid, turn_id=tid, timeout_sec=10)
+        assert finished["status"] == "completed", finished.get("error")
+    finally:
+        release_immediate_post.set()
+        pump_thread.join(timeout=10)
+        if (project / "hold-turn").exists():
+            (project / "hold-turn").unlink()
+
+    assert not pump_thread.is_alive()
+    assert not pump_errors
+
+    calls = [json.loads(line) for line in capture.read_bytes()[offset:].splitlines()]
+    steers = [c["params"] for c in calls if c.get("method") == "turn/steer"]
+    assert len(steers) == 1
+
+    sent_replies = list(state["sent_replies"])
+    immediate_replies = [r for r in sent_replies if r["text"] == "已送达当前回合。"]
+    final_replies = [r for r in sent_replies if r["text"] != "已送达当前回合。"]
+    assert len(immediate_replies) == 1
+    assert len(final_replies) == 1
+    assert final_replies[0]["msg_type"] == "post"
+    assert final_replies[0]["text"].strip()
+
+    created_pairs = [(m, e) for m, e, _r in state["created_reactions"]]
+    assert ("om_live_race", "Get") in created_pairs
+    assert ("om_live_race", "OnIt") in created_pairs
+    deleted_onit = [m for m, r in state["deleted_reactions"] if "OnIt" in r]
+    assert deleted_onit == ["om_live_race"]
+    assert is_lark_event_inbox_processed(project=project, config_path=config, message_id="om_live_race") is True

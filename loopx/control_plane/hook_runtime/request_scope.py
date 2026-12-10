@@ -110,10 +110,40 @@ def _invoke_registry_loader(
     return dict(loader(path))
 
 
-def _extract_goals_by_id(
-    payload: dict[str, object],
+def _clone_json_value(value: object) -> object:
+    """Fast deep clone for plain JSON containers, falling back to copy.deepcopy."""
+    val_type = type(value)
+    if (
+        val_type is str
+        or val_type is int
+        or val_type is bool
+        or value is None
+        or val_type is float
+    ):
+        return value
+    if val_type is dict:
+        dict_value = cast(dict[object, object], value)
+        return {
+            (k if type(k) is str else _clone_json_value(k)): _clone_json_value(v)
+            for k, v in dict_value.items()
+        }
+    if val_type is list:
+        list_value = cast(list[object], value)
+        return [_clone_json_value(item) for item in list_value]
+    return copy.deepcopy(value)
+
+
+def _clone_json_dict(payload: dict[str, object]) -> dict[str, object]:
+    try:
+        return cast(dict[str, object], _clone_json_value(payload))
+    except RecursionError:
+        return copy.deepcopy(payload)
+
+
+def _index_goals_by_id(
+    isolated_payload: dict[str, object],
 ) -> dict[str, dict[str, object]]:
-    goals = payload.get("goals")
+    goals = isolated_payload.get("goals")
     if not isinstance(goals, list):
         return {}
     indexed: dict[str, dict[str, object]] = {}
@@ -121,7 +151,7 @@ def _extract_goals_by_id(
         if isinstance(goal, dict) and goal.get("id"):
             goal_id = str(goal["id"])
             if goal_id not in indexed:
-                indexed[goal_id] = copy.deepcopy(goal)
+                indexed[goal_id] = goal
     return indexed
 
 
@@ -156,7 +186,7 @@ class CapabilityHookRequestScope:
         route = _safe_absolute(expanded) or expanded
         cache_key = (route, expanded.name)
         if cache_key in self._decoded_registries:
-            return copy.deepcopy(self._decoded_registries[cache_key])
+            return _clone_json_dict(self._decoded_registries[cache_key])
         resolved_before = _safe_resolve(expanded)
         before_keys = set(self.registry_snapshots)
         observed = _ObservedSnapshotDict(self.registry_snapshots)
@@ -171,8 +201,9 @@ class CapabilityHookRequestScope:
         resolved_after = _safe_resolve(expanded)
         touched_keys = (observed.observed_keys | (set(observed) - before_keys)) - {route}
         self._record_targets(route, resolved_before, resolved_after, *touched_keys)
-        self._decoded_registries[cache_key] = copy.deepcopy(payload)
-        self._goals_by_path[cache_key] = _extract_goals_by_id(payload)
+        cached_registry = _clone_json_dict(payload)
+        self._decoded_registries[cache_key] = cached_registry
+        self._goals_by_path[cache_key] = _index_goals_by_id(cached_registry)
         return payload
 
     def load_goal(
@@ -196,7 +227,7 @@ class CapabilityHookRequestScope:
                 return None
             self.load_registry(path, loader=loader)
         goal = self._goals_by_path.get(cache_key, {}).get(str(goal_id))
-        return copy.deepcopy(goal) if goal is not None else None
+        return _clone_json_dict(goal) if goal is not None else None
 
     def invalidate(self, path: Path) -> None:
         """Drop cached state and all alias snapshots resolving to `path`."""

@@ -337,8 +337,10 @@ def test_configuration_and_prose_guard_load_without_capture_modules(tmp_path, mo
     from test_cold_source_import_cli import workspace
 
     _, state, _, _, runtime, receiver, env = workspace(tmp_path, monkeypatch)
-    for name in ("runtime_shadow.py", "local_authority_shadow_adapter.py",
-                 "local_authority_shadow_outbox.py"):
+    assert not (
+        receiver / "loopx/control_plane/coordination/local_authority_shadow_outbox.py"
+    ).exists()
+    for name in ("runtime_shadow.py", "local_authority_shadow_adapter.py"):
         (receiver / "loopx/control_plane/coordination" / name).unlink()
     registry = tmp_path / "project/.loopx/registry.json"
     child = subprocess.run([sys.executable, "-c", """

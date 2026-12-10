@@ -433,20 +433,31 @@ def _verify_services(
 
 
 def align_managed_runtime(
-    executable: str, *, expected_python_identity: dict | None = None,
+    executable: str,
+    *,
+    service: str = "all",
+    expected_python_identity: dict | None = None,
 ) -> dict:
-    """Align the standard desktop services once, with rollback and Chat fencing.
+    """Align managed macOS services once, with rollback and Chat fencing.
 
     This is an explicit activation operation, not an installer or a change to
     the user's default CLI. Unsupported custom launchers remain untouched.
+    ``service="chat"`` aligns only Core Chat (plus any bound native observer)
+    so an installed-but-stopped optional Status LaunchAgent never blocks
+    Desktop startup or gets restarted unexpectedly.
     """
+    if service not in {"all", "chat"}:
+        raise ValueError("service_runtime_route_unverified")
     directory = Path.home() / "Library/LaunchAgents"
     directory.mkdir(parents=True, exist_ok=True)
     journal = directory / ".loopx-runtime-activation.json"
     with exclusive_file_lock(directory / ".loopx-runtime-activation.lock", timeout_seconds=2):
         _recover_alignment(journal)
         return _align_managed_runtime(
-            executable, journal, expected_python_identity=expected_python_identity,
+            executable,
+            journal,
+            service=service,
+            expected_python_identity=expected_python_identity,
         )
 
 
@@ -574,14 +585,21 @@ def qualify_expected_python_runtime(
 
 
 def _align_managed_runtime(
-    executable: str, journal: Path, *, expected_python_identity: dict | None = None,
+    executable: str,
+    journal: Path,
+    *,
+    service: str = "all",
+    expected_python_identity: dict | None = None,
 ) -> dict:
+    if service not in {"all", "chat"}:
+        raise ValueError("service_runtime_route_unverified")
+    service_kinds = ("chat",) if service == "chat" else ("status", "chat")
     target, identity, python = (
         qualify_expected_python_runtime(executable, expected_python_identity)
         if expected_python_identity is not None else _qualified_runtime(executable)
     )
     plists = [Path.home() / "Library/LaunchAgents" / f"com.loopx.{kind}.plist"
-        for kind in ("status", "chat")]
+        for kind in service_kinds]
     originals, updates, pids, endpoints = {}, {}, {}, {}
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     for plist in plists:

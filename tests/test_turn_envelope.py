@@ -1135,3 +1135,44 @@ def test_turn_envelope_retains_configured_cadence_floor_and_host_boundary() -> N
     projected = envelope["scheduler"]["codex_app"]
     assert projected["execution_interval_policy"] == policy
     assert projected["guarantee"] == guarantee
+
+
+def test_material_plan_identifies_original_page_without_authorizing_execution() -> None:
+    from loopx.cli_commands.turn_rendering import render_loopx_turn_plan_markdown
+    from loopx.control_plane.quota.turn_envelope import compose_turn_decision
+    from loopx.control_plane.turn_driver import build_loopx_turn_plan
+
+    page = "sha256:" + "a" * 64
+    source = _full_decision()
+    del source["selected_todo"]
+    source.update(effective_action="operator_inbox_material_review_due", requires_user_action=False)
+    source["agent_identity"]["registered"] = True
+    source["work_lane_contract"].update(
+        lane="operator_inbox_material_review", obligation="drain_operator_inbox_material_review_due",
+        material_review_page_ref=page, material_review_count=2,
+    )
+    inbox = {"enabled": True, "binding": {"status": "verified", "binding_verified": True,
+             "config_available": True, "digest_recorded": True},
+             "urgency": {"material_review_due": True, "reply_due": False,
+                        "material_review_page_ref": page, "material_review_count": 2}}
+    source["goal_boundary"]["capabilities"] = {"lark_event_inbox": inbox}
+    args = dict(host="codex-cli", execution_mode="isolated-headless", session_scope="agent")
+    # An inline source can have a larger paired work/signature response.
+    source["interaction_contract"]["agent_channel"]["work_context"] = {
+        "sources": [{"source": "goal_state", "text": "x" * (5 * 1024 * 1024)}],
+    }
+    decision = compose_turn_decision(source)
+    plan = build_loopx_turn_plan(decision, inspect_material=True, **args)
+    assert plan["route"]["kind"] == "blocked"
+    assert plan["route"]["material_review_source"] == {
+        "goal_id": source["goal_id"], "agent_id": source["agent_identity"]["agent_id"],
+        "material_review_page_ref": page, "material_review_count": 2,
+    }
+    assert not plan["route"]["would_invoke_host"] and not any(plan["effects"].values())
+    assert plan["route"]["reason"] in render_loopx_turn_plan_markdown(plan)
+    executable = build_loopx_turn_plan(decision, **args)
+    assert not executable["ok"] and not executable["route"]["would_invoke_host"]
+    assert "material_review_source" not in executable["route"]
+    inbox["urgency"]["material_review_page_ref"] = "sha256:" + "b" * 64
+    stale = build_loopx_turn_plan(compose_turn_decision(source), inspect_material=True, **args)
+    assert not stale["ok"] and "material_review_source" not in stale["route"]

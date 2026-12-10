@@ -1,6 +1,15 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { OriginalTaskDeclined, originalConversations, originalHistory, originalOarStatus, originalTaskTurn } from '../src/loopx/original-conversations.js';
+import {
+  OriginalSessionUnavailableError,
+  OriginalTaskDeclined,
+  originalConversations,
+  originalHistory,
+  probeOriginalConversations,
+  readOriginalHistory,
+  originalOarStatus,
+  originalTaskTurn,
+} from '../src/loopx/original-conversations.js';
 import { parseLoopxStatus } from '../src/loopx/status.js';
 
 const session = { session_id: 'second', goal_id: 'goal', managed_agent_id: 'writer', agent_id: 'codex',
@@ -28,6 +37,53 @@ test('selecting a sibling verifies its registration and requests only its histor
   });
   assert.deepEqual((await originalHistory(target, undefined, signal)).map(row => row.text), ['Only the selected history']);
   assert.deepEqual(reads, ['/api/loopx/api/chat/sessions?goal_id=goal&managed_agent_id=writer', '/api/loopx/api/chat/sessions/second']);
+});
+
+test('a visible reader keys polling on transcript_revision, fetches when updated_at is unchanged, and falls back when revision is absent', async t => {
+  const rev1Session = { ...session, updated_at: '2026-12-08T10:00:00Z', transcript_revision: 'rev1' };
+  const rev2Session = { ...session, updated_at: '2026-12-08T10:00:00Z', transcript_revision: 'rev2' };
+  const legacySession = { ...session, updated_at: '2026-12-08T10:00:00Z' };
+  const snapshotRev2 = {
+    ...snapshot,
+    session: rev2Session,
+    messages: [
+      { role: 'user', text: 'Only the selected history', message_id: 'm1' },
+      { role: 'agent', text: 'Appended without changing updated_at', message_id: 'm2' },
+    ],
+  };
+  const reads: string[] = [];
+  const replies = [
+    { ...directory, sessions: [rev2Session] },
+    { ...directory, sessions: [rev2Session] },
+    snapshotRev2,
+    { ...directory, sessions: [legacySession] },
+    snapshot,
+    { ...directory, sessions: [rev1Session] },
+    { ...directory, sessions: [] },
+  ];
+  t.mock.method(globalThis, 'fetch', async (url: string) => {
+    reads.push(url);
+    return Response.json(replies.shift());
+  });
+  // Unchanged transcript_revision skips the snapshot fetch.
+  assert.equal(await readOriginalHistory(target, undefined, signal, 'rev2'), null);
+  // Same updated_at with a new transcript_revision fetches the appended transcript.
+  const result = await readOriginalHistory(target, undefined, signal, 'rev1');
+  assert.equal(result?.transcriptRevision, 'rev2');
+  assert.equal(result?.updatedAt, '2026-12-08T10:00:00Z');
+  assert.deepEqual(result?.messages.map(m => m.text), ['Only the selected history', 'Appended without changing updated_at']);
+  // Legacy Core without transcript_revision conservatively fetches snapshot instead of skipping.
+  const legacy = await readOriginalHistory(target, undefined, signal, 'rev2');
+  assert.equal(legacy?.transcriptRevision, null);
+  assert.equal(legacy?.messages[0]?.text, 'Only the selected history');
+  // Unchanged rev1 skips again; deregistered session throws OriginalSessionUnavailableError.
+  assert.equal(await readOriginalHistory(target, undefined, signal, 'rev1'), null);
+  await assert.rejects(
+    readOriginalHistory(target, undefined, signal, 'rev1'),
+    (err: unknown) => err instanceof OriginalSessionUnavailableError,
+  );
+  assert.equal(replies.length, 0);
+  assert.equal(reads.filter(url => url.endsWith('/second')).length, 2);
 });
 
 test('a replaced registration or lifetime cannot open an earlier selection', async t => {
@@ -174,4 +230,1054 @@ test('original OAR status refuses a removed, reassigned or unverified managed se
     { ...response, goal_instance_id: null }, { ...response, goal_instance_id: 'replacement' }, { ...response, goal_instance_id: undefined }];
   ctx.mock.method(globalThis, 'fetch', async () => Response.json(replies.shift()));
   while (replies.length) await assert.rejects(originalOarStatus(target, 'tok', signal), /identity mismatch/);
+});
+
+test('newestTurnsFirst keeps prompt-before-reply causality for null, empty, and mixed turn IDs', async () => {
+  const { newestTurnsFirst, originalPollDelayMs } = await import('../src/components/OriginalConversations');
+  const msg = (id: string, role: 'user' | 'agent', turnId: string | null) => ({
+    id, role, text: id, createdAt: null, turnId,
+  });
+
+  // Single untagged exchange must never invert agent reply above user prompt.
+  assert.deepEqual(
+    newestTurnsFirst([msg('u1', 'user', null), msg('a1', 'agent', null)]).map(m => m.id),
+    ['u1', 'a1'],
+  );
+
+  // Multiple untagged exchanges order newest-first while preserving prompt -> reply inside each group.
+  assert.deepEqual(
+    newestTurnsFirst([
+      msg('u1', 'user', null),
+      msg('a1a', 'agent', null),
+      msg('a1b', 'agent', null),
+      msg('u2a', 'user', null),
+      msg('u2b', 'user', null),
+      msg('a2', 'agent', null),
+    ]).map(m => m.id),
+    ['u2a', 'u2b', 'a2', 'u1', 'a1a', 'a1b'],
+  );
+
+  // Empty/whitespace turnId is treated as untagged rather than merged into one shared bucket.
+  assert.deepEqual(
+    newestTurnsFirst([
+      msg('u1', 'user', ''),
+      msg('a1', 'agent', '   '),
+      msg('u2', 'user', ''),
+      msg('a2', 'agent', ''),
+    ]).map(m => m.id),
+    ['u2', 'a2', 'u1', 'a1'],
+  );
+
+  // Mixed explicit turnId and untagged exchanges preserve both explicit grouping and causality.
+  assert.deepEqual(
+    newestTurnsFirst([
+      msg('u1', 'user', 't1'),
+      msg('a1', 'agent', 't1'),
+      msg('u2', 'user', null),
+      msg('a2', 'agent', null),
+      msg('u3', 'user', 't3'),
+      msg('a3', 'agent', 't3'),
+    ]).map(m => m.id),
+    ['u3', 'a3', 'u2', 'a2', 'u1', 'a1'],
+  );
+
+  // Backoff schedule doubles from 10s up to 60s.
+  assert.equal(originalPollDelayMs(0), 10_000);
+  assert.equal(originalPollDelayMs(1), 20_000);
+  assert.equal(originalPollDelayMs(2), 40_000);
+  assert.equal(originalPollDelayMs(3), 60_000);
+  assert.equal(originalPollDelayMs(5), 60_000);
+});
+
+test('OriginalConversations preserves visible transcript and composer draft on transient poll errors with backoff, and exits on deregistration', async ctx => {
+  const React = await import('react');
+  const { act, create } = await import('react-test-renderer');
+  const { OriginalConversations } = await import('../src/components/OriginalConversations');
+  const { t } = await import('../src/i18n');
+  Object.assign(globalThis, { React });
+
+  const oldStorage = Object.getOwnPropertyDescriptor(globalThis, 'sessionStorage');
+  const store = new Map<string, string>();
+  Object.defineProperty(globalThis, 'sessionStorage', {
+    configurable: true,
+    value: {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => { store.set(k, v); },
+      removeItem: (k: string) => { store.delete(k); },
+    },
+  });
+  ctx.after(() => {
+    if (oldStorage) Object.defineProperty(globalThis, 'sessionStorage', oldStorage);
+    else Reflect.deleteProperty(globalThis, 'sessionStorage');
+  });
+
+  // Intercept setTimeout to observe scheduled backoff delays and fire polls deterministically.
+  const scheduled: { fn: () => void; delay: number; cleared: boolean }[] = [];
+  const origSetTimeout = globalThis.setTimeout;
+  const origClearTimeout = globalThis.clearTimeout;
+  const flush = () => new Promise<void>(resolve => origSetTimeout(resolve, 0));
+  ctx.mock.method(globalThis, 'setTimeout', ((fn: () => void, delay = 0) => {
+    const entry = { fn, delay, cleared: false };
+    scheduled.push(entry);
+    return entry as unknown as ReturnType<typeof setTimeout>;
+  }) as typeof setTimeout);
+  ctx.mock.method(globalThis, 'clearTimeout', ((handle: unknown) => {
+    if (handle && typeof handle === 'object' && 'cleared' in handle) {
+      (handle as { cleared: boolean }).cleared = true;
+    }
+  }) as typeof clearTimeout);
+
+  const singleSession = { ...session, updated_at: '2026-12-08T10:00:00Z', transcript_revision: 'rev1' };
+  const updatedSession = { ...session, updated_at: '2026-12-08T10:00:00Z', transcript_revision: 'rev2' };
+  const singleDir = { ...directory, sessions: [singleSession] };
+  const initialSnapshot = {
+    ...snapshot,
+    session: singleSession,
+    messages: [
+      { role: 'user', text: 'First prompt', message_id: 'm1', turn_id: null },
+      { role: 'agent', text: 'First answer', message_id: 'm2', turn_id: null },
+    ],
+  };
+  const updatedSnapshot = {
+    ...snapshot,
+    session: updatedSession,
+    messages: [
+      ...initialSnapshot.messages,
+      { role: 'agent', text: 'Second answer', message_id: 'm3', turn_id: null },
+    ],
+  };
+
+  let phase: 'initial' | 'transient-error' | 'recovered' | 'deregistered' = 'initial';
+  ctx.mock.method(globalThis, 'fetch', async (url: string) => {
+    if (url.endsWith('/oar-status')) {
+      return Response.json({ ok: true, session_id: 'second', goal_id: 'goal', managed_agent_id: 'writer', goal_instance_id: 'lifetime', observation: null });
+    }
+    if (url.includes('/native-turn')) {
+      return Response.json({ ...preview, turn: null });
+    }
+    if (phase === 'transient-error') {
+      return Response.json({ ok: false, error: 'temporary gateway error' }, { status: 502 });
+    }
+    if (phase === 'deregistered') {
+      return Response.json({ ...directory, sessions: [] });
+    }
+    if (url.includes('?')) {
+      return Response.json(phase === 'recovered' ? { ...directory, sessions: [updatedSession] } : singleDir);
+    }
+    return Response.json(phase === 'recovered' ? updatedSnapshot : initialSnapshot);
+  });
+
+  const binding = {
+    goalId: 'goal',
+    goalTitle: 'Goal',
+    goalAgentId: 'codex',
+    managedAgentId: 'writer',
+    goalInstanceId: 'lifetime',
+    workspace: '/workspace',
+    permission: 'workspace_auto' as const,
+  };
+  let ui!: ReturnType<typeof create>;
+  await act(async () => {
+    ui = create(React.createElement(OriginalConversations, {
+      goalId: 'goal',
+      agents: ['writer'],
+      token: 'tok',
+      binding,
+      directReader: true,
+    }));
+    await flush();
+    await flush();
+  });
+  ctx.after(() => act(() => ui.unmount()));
+
+  const textOf = (node: unknown): string => {
+    if (typeof node === 'string' || typeof node === 'number') return String(node);
+    if (!node || typeof node !== 'object') return '';
+    const children = (node as { children?: unknown[] }).children;
+    return Array.isArray(children) ? children.map(textOf).join('') : '';
+  };
+
+  // Prompt stays above reply when turn_id is null.
+  const listItems = () => ui.root.findAll(node => node.type === 'li');
+  assert.equal(listItems().length, 2);
+  assert.match(textOf(listItems()[0]), /First prompt/);
+  assert.match(textOf(listItems()[1]), /First answer/);
+
+  // Enter a composer draft and verify it survives transient poll errors.
+  const textarea = () => ui.root.findByType('textarea');
+  await act(async () => {
+    textarea().props.onChange({ target: { value: 'Unsent follow-up draft' } });
+  });
+  assert.equal(textarea().props.value, 'Unsent follow-up draft');
+
+  // Fire scheduled poll during transient 502 error.
+  phase = 'transient-error';
+  const poll1 = scheduled.filter(item => !item.cleared && item.delay === 10_000).at(-1)!;
+  assert.ok(poll1, 'initial 10s poll should be scheduled');
+  await act(async () => {
+    poll1.fn();
+    await flush();
+    await flush();
+  });
+
+  // Transcript and composer draft remain intact, inline alert appears, and backoff increases to 20s.
+  assert.equal(listItems().length, 2);
+  assert.equal(textarea().props.value, 'Unsent follow-up draft');
+  const alertBanner = ui.root.findByProps({ 'data-original-refresh-error': 'true' });
+  assert.ok(alertBanner);
+  const poll2 = scheduled.filter(item => !item.cleared && item.delay === 20_000).at(-1)!;
+  assert.ok(poll2, 'transient poll error should back off to 20s');
+
+  // Second consecutive failure backs off to 40s without unmounting draft.
+  await act(async () => {
+    poll2.fn();
+    await flush();
+    await flush();
+  });
+  assert.equal(textarea().props.value, 'Unsent follow-up draft');
+  assert.ok(scheduled.some(item => !item.cleared && item.delay === 40_000), 'second failure should back off to 40s');
+
+  // Clicking inline Retry recovers updated transcript (same updated_at, new transcript_revision) without losing draft.
+  phase = 'recovered';
+  const retryButton = alertBanner.findByType('button');
+  assert.equal(retryButton.children.join(''), t('common.retry'));
+  await act(async () => {
+    retryButton.props.onClick();
+    await flush();
+    await flush();
+  });
+  assert.equal(ui.root.findAllByProps({ 'data-original-refresh-error': 'true' }).length, 0);
+  assert.equal(textarea().props.value, 'Unsent follow-up draft');
+  assert.equal(listItems().length, 3);
+  assert.match(textOf(listItems()[2]), /Second answer/);
+
+  // Explicit deregistration exits history view and stops further polling.
+  phase = 'deregistered';
+  const pollAfterRecover = scheduled.filter(item => !item.cleared && item.delay === 10_000).at(-1)!;
+  assert.ok(pollAfterRecover, 'successful retry should reset polling back to 10s');
+  const countBeforeDeregister = scheduled.length;
+  await act(async () => {
+    pollAfterRecover.fn();
+    await flush();
+    await flush();
+  });
+  assert.equal(ui.root.findAllByType('textarea').length, 0);
+  assert.equal(ui.root.findAllByProps({ role: 'alert' }).length, 1);
+  assert.equal(scheduled.length, countBeforeDeregister, 'deregistered session should stop polling');
+});
+
+test('OriginalConversations pauses polling when active=false and resumes with transcript_revision check when active=true', async ctx => {
+  const React = await import('react');
+  const { act, create } = await import('react-test-renderer');
+  const { OriginalConversations } = await import('../src/components/OriginalConversations');
+  Object.assign(globalThis, { React });
+
+  const scheduled: { fn: () => void; delay: number; cleared: boolean }[] = [];
+  const origSetTimeout = globalThis.setTimeout;
+  const flush = () => new Promise<void>(resolve => origSetTimeout(resolve, 0));
+  ctx.mock.method(globalThis, 'setTimeout', ((fn: () => void, delay = 0) => {
+    const entry = { fn, delay, cleared: false };
+    scheduled.push(entry);
+    return entry as unknown as ReturnType<typeof setTimeout>;
+  }) as typeof setTimeout);
+  ctx.mock.method(globalThis, 'clearTimeout', ((handle: unknown) => {
+    if (handle && typeof handle === 'object' && 'cleared' in handle) {
+      (handle as { cleared: boolean }).cleared = true;
+    }
+  }) as typeof clearTimeout);
+
+  const s1 = { ...session, updated_at: '2026-12-08T10:00:00Z', transcript_revision: 'rev1' };
+  const s2 = { ...session, updated_at: '2026-12-08T10:00:00Z', transcript_revision: 'rev2' };
+  let rev = 1;
+  let fetchCount = 0;
+  ctx.mock.method(globalThis, 'fetch', async (url: string) => {
+    fetchCount += 1;
+    if (url.endsWith('/oar-status')) {
+      return Response.json({ ok: true, session_id: 'second', goal_id: 'goal', managed_agent_id: 'writer', goal_instance_id: 'lifetime', observation: null });
+    }
+    if (url.includes('?')) return Response.json({ ...directory, sessions: [rev === 1 ? s1 : s2] });
+    return Response.json({
+      ...snapshot,
+      session: rev === 1 ? s1 : s2,
+      messages: rev === 1
+        ? [{ role: 'user', text: 'Initial message', message_id: 'm1', turn_id: null }]
+        : [
+            { role: 'user', text: 'Initial message', message_id: 'm1', turn_id: null },
+            { role: 'agent', text: 'Arrived while hidden', message_id: 'm2', turn_id: null },
+          ],
+    });
+  });
+
+  let ui!: ReturnType<typeof create>;
+  await act(async () => {
+    ui = create(React.createElement(OriginalConversations, {
+      goalId: 'goal',
+      agents: ['writer'],
+      token: 'tok',
+      directReader: true,
+      active: true,
+    }));
+    await flush();
+    await flush();
+  });
+  ctx.after(() => act(() => ui.unmount()));
+
+  const activeTimers = () => scheduled.filter(entry => !entry.cleared);
+  assert.equal(activeTimers().length, 1, 'active reader schedules a poll timer');
+
+  // Hide panel: timer is cleared and no background fetches happen.
+  await act(async () => {
+    ui.update(React.createElement(OriginalConversations, {
+      goalId: 'goal',
+      agents: ['writer'],
+      token: 'tok',
+      directReader: true,
+      active: false,
+    }));
+    await flush();
+  });
+  assert.equal(activeTimers().length, 0, 'hidden reader clears pending poll timer');
+  const fetchesWhileHidden = fetchCount;
+
+  // Return to panel: immediately checks transcript_revision, loads new message, and resumes 10s poll timer.
+  rev = 2;
+  await act(async () => {
+    ui.update(React.createElement(OriginalConversations, {
+      goalId: 'goal',
+      agents: ['writer'],
+      token: 'tok',
+      directReader: true,
+      active: true,
+    }));
+    await flush();
+    await flush();
+  });
+  assert.ok(fetchCount > fetchesWhileHidden, 'returning to conversations immediately refreshes');
+  assert.equal(ui.root.findAll(node => node.type === 'li').length, 2);
+  assert.equal(activeTimers().length, 1, 'poll timer resumes when visible again');
+});
+
+test('probeOriginalConversations distinguishes available, confirmed empty, and Core read failure without swallowing errors', async ctx => {
+  assert.equal(await probeOriginalConversations('goal', undefined, 'tok', signal), 'empty');
+  assert.equal(await probeOriginalConversations('goal', ['  ', ''], 'tok', signal), 'empty');
+
+  const aborted = new AbortController();
+  aborted.abort();
+  assert.equal(await probeOriginalConversations('goal', ['writer'], 'tok', aborted.signal), 'error');
+
+  let mode: 'empty' | 'error' | 'partial-error' | 'recovered-second' = 'empty';
+  ctx.mock.method(globalThis, 'fetch', async (url: string) => {
+    if (mode === 'error') {
+      return Response.json({ ok: false, error: 'upstream unavailable' }, { status: 503 });
+    }
+    if (mode === 'partial-error') {
+      if (url.includes('managed_agent_id=writer')) {
+        return Response.json({ ...directory, sessions: [] });
+      }
+      return Response.json({ ok: false, error: 'timeout' }, { status: 504 });
+    }
+    if (mode === 'recovered-second') {
+      if (url.includes('managed_agent_id=broken')) {
+        return Response.json({ ok: false, error: 'unavailable' }, { status: 503 });
+      }
+      return Response.json(directory);
+    }
+    return Response.json({ ...directory, sessions: [] });
+  });
+
+  assert.equal(await probeOriginalConversations('goal', ['writer'], 'tok', signal), 'empty');
+
+  mode = 'error';
+  assert.equal(await probeOriginalConversations('goal', ['writer'], 'tok', signal), 'error');
+
+  mode = 'partial-error';
+  assert.equal(
+    await probeOriginalConversations('goal', ['writer', 'reviewer'], 'tok', signal),
+    'error',
+    'partial read failure must not collapse into confirmed empty',
+  );
+
+  mode = 'recovered-second';
+  assert.equal(
+    await probeOriginalConversations('goal', ['broken', 'writer'], 'tok', signal),
+    'available',
+    'confirmed session on a healthy agent still resolves available',
+  );
+});
+
+test('bound external host threads render honestly as read-only rows alongside or without Core managed sessions', async t => {
+  const React = await import('react');
+  const { act, create } = await import('react-test-renderer');
+  const { OriginalConversations } = await import('../src/components/OriginalConversations.js');
+  const { t: tr } = await import('../src/i18n/index.js');
+  const flush = () => new Promise<void>(resolve => setImmediate(resolve));
+
+  const parsed = parseLoopxStatus({
+    run_history: {
+      goals: [{
+        id: 'loopx-meta',
+        display_name: 'LoopX Meta',
+        status: 'running',
+        activation_state: 'active',
+        coordination: { registered_agents: ['codex-workbench-supervisor'] },
+        host_thread_activity: {
+          schema_version: 'loopx_host_thread_activity_v0',
+          observed_at: '2026-12-08T10:45:03Z',
+          completeness: 'complete',
+          threads: [
+            {
+              agent_id: 'codex-workbench-supervisor',
+              host_surface: 'agy',
+              state: 'turn_open',
+              thread_id: 'opaque-should-stay-redacted',
+              last_event_at: '2026-12-08T10:44:59Z',
+            },
+            {
+              agent_id: 'other-agent',
+              host_surface: 'codex-app',
+              state: 'idle',
+              last_event_at: '2026-12-08T09:00:00Z',
+            },
+          ],
+        },
+      }],
+    },
+  }).goals[0]!;
+  assert.equal(parsed.hostTurns?.threads.length, 2);
+  assert.equal('threadId' in (parsed.hostTurns?.threads[0] ?? {}), false, 'opaque thread_id stays redacted');
+
+  let coreSessions: unknown[] = [];
+  t.mock.method(globalThis, 'fetch', async () => Response.json({
+    ok: true,
+    schema_version: 'loopx_chat_session_list_v1',
+    goal_id: 'loopx-meta',
+    managed_agent_id: 'codex-workbench-supervisor',
+    goal_instance_id: null,
+    sessions: coreSessions,
+  }));
+
+  let ui!: ReturnType<typeof create>;
+  try {
+    // Case 1: No Core managed session, only bound external AGY thread -> renders honest read-only row, never empty state, never clickable button.
+    await act(async () => {
+      ui = create(React.createElement(OriginalConversations, {
+        goalId: 'loopx-meta',
+        agents: ['codex-workbench-supervisor'],
+        hostTurns: parsed.hostTurns,
+        token: 'tok',
+        directReader: true,
+      }));
+      await flush();
+    });
+    const externalRows = ui.root.findAllByProps({ 'data-external-conversation': 'true' });
+    assert.equal(externalRows.length, 1, 'only the selected agent external thread is shown');
+    assert.equal(externalRows[0]!.type, 'div', 'external thread is non-interactive read-only, not a clickable Core session button');
+    const rendered = JSON.stringify(ui.toJSON());
+    assert.match(rendered, /agy/);
+    assert.ok(rendered.includes(tr('loopx.hostTurns.turn_open')));
+    assert.ok(rendered.includes(tr('loopx.original.externalReadOnly')));
+    assert.ok(!rendered.includes('opaque-should-stay-redacted'), 'raw opaque thread id is never leaked into UI');
+    assert.ok(!rendered.includes(tr('loopx.original.empty')), 'does not show empty state when external bound thread exists');
+    assert.ok(!rendered.includes('other-agent'));
+
+    // Case 2: Both a Core managed session (in list mode) and an external thread coexist cleanly.
+    coreSessions = [{
+      session_id: 'core-1',
+      goal_id: 'loopx-meta',
+      managed_agent_id: 'codex-workbench-supervisor',
+      agent_id: 'agy-cli',
+      goal_instance_id: null,
+      channel_id: 'agent.codex-workbench-supervisor',
+      session_mode: 'managed_runtime',
+      status: 'active',
+    }];
+    await act(async () => {
+      ui.update(React.createElement(OriginalConversations, {
+        goalId: 'loopx-meta',
+        agents: ['codex-workbench-supervisor'],
+        hostTurns: parsed.hostTurns,
+        token: 'tok',
+        directReader: false,
+      }));
+      await flush();
+    });
+    const buttons = ui.root.findAll(node => node.type === 'button' && node.props.className === 'goal-files-row');
+    assert.equal(buttons.length, 1, 'Core managed session stays interactive');
+    assert.equal(ui.root.findAllByProps({ 'data-external-conversation': 'true' }).length, 1, 'external bound thread coexists');
+  } finally {
+    await act(async () => ui?.unmount());
+  }
+});
+
+test('observed external host threads stay visible when directReader auto-opens a Core session and when Core directory returns 502', async ctx => {
+  const React = await import('react');
+  const { act, create } = await import('react-test-renderer');
+  const { OriginalConversations } = await import('../src/components/OriginalConversations.js');
+  const { t: tr } = await import('../src/i18n/index.js');
+  Object.assign(globalThis, { React });
+
+  const origSetTimeout = globalThis.setTimeout;
+  const flush = () => new Promise<void>(resolve => origSetTimeout(resolve, 0));
+  ctx.mock.method(globalThis, 'setTimeout', ((_fn: () => void, _delay = 0) => ({ cleared: false }) as unknown as ReturnType<typeof setTimeout>) as typeof setTimeout);
+  ctx.mock.method(globalThis, 'clearTimeout', (() => {}) as typeof clearTimeout);
+
+  const parsed = parseLoopxStatus({
+    run_history: {
+      goals: [{
+        id: 'goal',
+        display_name: 'Goal',
+        status: 'running',
+        activation_state: 'active',
+        coordination: { registered_agents: ['writer'] },
+        host_thread_activity: {
+          schema_version: 'loopx_host_thread_activity_v0',
+          observed_at: '2026-12-08T10:45:03Z',
+          completeness: 'complete',
+          threads: [{
+            agent_id: 'writer',
+            host_surface: 'agy',
+            state: 'turn_open',
+            thread_id: 'opaque-external-secret',
+            last_event_at: '2026-12-08T10:44:59Z',
+          }],
+        },
+      }],
+    },
+  }).goals[0]!;
+
+  // Case 1: directReader auto-opens the sole Core session into history view -> external thread row stays visible on first screen.
+  const singleSession = { ...session, updated_at: '2026-12-08T10:00:00Z', transcript_revision: 'rev1' };
+  let mode: 'auto-open' | 'core-502' = 'auto-open';
+  ctx.mock.method(globalThis, 'fetch', async (url: string) => {
+    if (mode === 'core-502') {
+      return new Response('Bad Gateway', { status: 502 });
+    }
+    if (url.includes('/oar-status')) {
+      return Response.json({ ok: true, session_id: singleSession.session_id, goal_id: 'goal', managed_agent_id: 'writer', goal_instance_id: 'lifetime', observation: null });
+    }
+    if (url.includes('/api/chat/sessions/second')) {
+      return Response.json({
+        ...snapshot,
+        session: singleSession,
+        messages: [{ role: 'agent', text: 'Core managed answer', message_id: 'm1', turn_id: 't1' }],
+      });
+    }
+    return Response.json({ ...directory, sessions: [singleSession] });
+  });
+
+  let ui!: ReturnType<typeof create>;
+  try {
+    await act(async () => {
+      ui = create(React.createElement(OriginalConversations, {
+        goalId: 'goal',
+        agents: ['writer'],
+        hostTurns: parsed.hostTurns,
+        token: 'tok',
+        directReader: true,
+      }));
+      await flush();
+      await flush();
+      await flush();
+    });
+    const externalInHistory = ui.root.findAllByProps({ 'data-external-conversation': 'true' });
+    assert.equal(externalInHistory.length, 1, 'external thread stays visible on first screen even when directReader auto-opens Core history');
+    assert.equal(externalInHistory[0]!.type, 'div');
+    const historyRendered = JSON.stringify(ui.toJSON());
+    assert.ok(historyRendered.includes('Core managed answer'), 'auto-opened Core session history is rendered');
+    assert.ok(historyRendered.includes(tr('loopx.original.externalReadOnly')));
+    assert.ok(!historyRendered.includes('opaque-external-secret'), 'opaque thread_id stays redacted');
+
+    // Case 2: Core directory returns 502 -> both the read-only external thread row AND the real Core error remain visible.
+    mode = 'core-502';
+    await act(async () => {
+      ui.unmount();
+      ui = create(React.createElement(OriginalConversations, {
+        goalId: 'goal',
+        agents: ['writer'],
+        hostTurns: parsed.hostTurns,
+        token: 'tok',
+        directReader: true,
+      }));
+      await flush();
+      await flush();
+    });
+    const externalOn502 = ui.root.findAllByProps({ 'data-external-conversation': 'true' });
+    assert.equal(externalOn502.length, 1, 'external thread stays visible when Core directory returns 502');
+    const alerts = ui.root.findAllByProps({ role: 'alert' });
+    assert.equal(alerts.length, 1, 'real Core error remains visible alongside external thread');
+    const errorRendered = JSON.stringify(ui.toJSON());
+    assert.ok(errorRendered.includes(tr('loopx.original.error')));
+    assert.ok(errorRendered.includes(tr('loopx.original.externalReadOnly')));
+    assert.ok(!errorRendered.includes('opaque-external-secret'));
+  } finally {
+    await act(async () => ui?.unmount());
+  }
+});
+
+test('OriginalConversations starts a managed session from empty state with chosen executor and launches first turn', async ctx => {
+  const React = await import('react');
+  const { act, create } = await import('react-test-renderer');
+  const { OriginalConversations } = await import('../src/components/OriginalConversations');
+  Object.assign(globalThis, { React });
+
+  const oldLocation = Object.getOwnPropertyDescriptor(globalThis, 'location');
+  Object.defineProperty(globalThis, 'location', { configurable: true, value: new URL('http://127.0.0.1:8796/') });
+  ctx.after(() => {
+    if (oldLocation) Object.defineProperty(globalThis, 'location', oldLocation);
+    else Reflect.deleteProperty(globalThis, 'location');
+  });
+
+  const origSetTimeout = globalThis.setTimeout;
+  const flush = () => new Promise<void>(resolve => origSetTimeout(resolve, 0));
+  const posts: { url: string; body: Record<string, unknown> }[] = [];
+  let created = false;
+  const openedSession = {
+    ...session,
+    session_id: 'managed-new-1',
+    agent_id: 'agy-cli',
+    executor_endpoint_id: 'agy-cli',
+    transcript_revision: 'rev0',
+  };
+
+  ctx.mock.method(globalThis, 'fetch', async (input: string | URL, init?: RequestInit) => {
+    const url = String(input);
+    if (init?.method === 'POST') {
+      const body = JSON.parse(String(init.body ?? '{}')) as Record<string, unknown>;
+      posts.push({ url, body });
+      if (url === '/api/loopx/api/chat/sessions') {
+        created = true;
+        return Response.json({ ok: true, session: openedSession }, { status: 201 });
+      }
+      if (url === '/api/loopx/api/chat/sessions/managed-new-1/native-turn') {
+        return Response.json({
+          ok: true,
+          session_id: 'managed-new-1',
+          created: true,
+          turn: { turn_id: 'turn-launch-1', session_id: 'managed-new-1', status: 'running' },
+        }, { status: 202 });
+      }
+    }
+    if (url === '/api/loopx/api/chat/capabilities') {
+      return Response.json({
+        ok: true,
+        adapters: [
+          { agent_id: 'codex', display_name: 'Codex', available: true, steering: true },
+          { agent_id: 'agy-cli', display_name: 'AGY CLI', available: true, steering: true, managed_unrestricted_available: true },
+        ],
+      });
+    }
+    if (url.includes('/events')) {
+      const encoder = new TextEncoder();
+      const stream = new ReadableStream({
+        start(controller) {
+          controller.enqueue(encoder.encode('id: 1\nevent: turn.completed\ndata: {"payload":{"response":{"message":"Bootstrapped"}}}\n\n'));
+          controller.close();
+        },
+      });
+      return new Response(stream, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+    }
+    if (url.endsWith('/oar-status')) {
+      return Response.json({ ok: true, session_id: 'managed-new-1', goal_id: 'goal', managed_agent_id: 'writer', goal_instance_id: 'lifetime', observation: null });
+    }
+    if (url.includes('/native-turn?')) {
+      return Response.json({ ok: true, session_id: 'managed-new-1', managed_agent_id: 'writer', available: true, continue_goal: false, reply_routes: [] });
+    }
+    if (url.includes('/api/loopx/api/chat/sessions?')) {
+      return Response.json({ ...directory, sessions: created ? [openedSession] : [] });
+    }
+    return Response.json({
+      ...snapshot,
+      session: openedSession,
+      messages: [{ role: 'agent', text: 'Bootstrapped', message_id: 'm-boot', turn_id: 'turn-launch-1' }],
+    });
+  });
+
+  let ui!: ReturnType<typeof create>;
+  await act(async () => {
+    ui = create(React.createElement(OriginalConversations, {
+      goalId: 'goal',
+      agents: ['writer'],
+      token: 'tok',
+      directReader: true,
+      active: true,
+    }));
+    await flush();
+    await flush();
+  });
+  ctx.after(() => act(() => ui.unmount()));
+
+  // Select agy-cli executor and click Start managed turn.
+  const { Popover } = await import('../src/components/Popover');
+  const picker = ui.root.findByType(Popover);
+  const options = picker.props.children(() => {});
+  const executor = options.find((option: React.ReactElement) => option.key === 'agy-cli');
+  assert.ok(executor && !executor.props.disabled);
+  await act(async () => { executor.props.onClick(); });
+  const startBtn = ui.root.findByProps({ 'data-managed-start': 'true' });
+  await act(async () => {
+    startBtn.props.onClick();
+    await flush();
+    await flush();
+    await flush();
+  });
+
+  assert.equal(posts.length, 2);
+  assert.equal(posts[0]!.url, '/api/loopx/api/chat/sessions');
+  assert.deepEqual(posts[0]!.body, { goal_id: 'goal', managed_agent_id: 'writer', agent_id: 'agy-cli', mode: 'resume_latest' });
+  assert.equal(posts[1]!.url, '/api/loopx/api/chat/sessions/managed-new-1/native-turn');
+  assert.equal(posts[1]!.body.agent_id, 'writer');
+  assert.equal(typeof posts[1]!.body.operation_id, 'string');
+});
+
+test('OriginalConversations streams active turns live via SSE, steers running turns, toggles auto-continue preserving reply_routes, and recovers from errors', async ctx => {
+  const React = await import('react');
+  const { act, create } = await import('react-test-renderer');
+  const { OriginalConversations } = await import('../src/components/OriginalConversations');
+  Object.assign(globalThis, { React });
+
+  const oldLocation = Object.getOwnPropertyDescriptor(globalThis, 'location');
+  Object.defineProperty(globalThis, 'location', { configurable: true, value: new URL('http://127.0.0.1:8796/') });
+  ctx.after(() => {
+    if (oldLocation) Object.defineProperty(globalThis, 'location', oldLocation);
+    else Reflect.deleteProperty(globalThis, 'location');
+  });
+
+  const oldStorage = Object.getOwnPropertyDescriptor(globalThis, 'sessionStorage');
+  const storageMap = new Map<string, string>();
+  Object.defineProperty(globalThis, 'sessionStorage', {
+    configurable: true,
+    value: {
+      getItem: (k: string) => storageMap.get(k) ?? null,
+      setItem: (k: string, v: string) => { storageMap.set(k, v); },
+      removeItem: (k: string) => { storageMap.delete(k); },
+    },
+  });
+  ctx.after(() => {
+    if (oldStorage) Object.defineProperty(globalThis, 'sessionStorage', oldStorage);
+    else Reflect.deleteProperty(globalThis, 'sessionStorage');
+  });
+
+  const origSetTimeout = globalThis.setTimeout;
+  const flush = () => new Promise<void>(resolve => origSetTimeout(resolve, 0));
+
+  let continueGoal = true;
+  let replyRoutes = ['group_a', 'group_b'];
+  let streamControllerRef: ReadableStreamDefaultController<Uint8Array> | null = null;
+  let completedTranscript = false;
+  let failNextAdvance = false;
+  const encoder = new TextEncoder();
+  const posts: { url: string; body: Record<string, unknown> }[] = [];
+
+  const liveSession = { ...session, updated_at: '2026-12-08T10:00:00Z', transcript_revision: 'rev1' };
+  const doneSession = { ...session, updated_at: '2026-12-08T10:01:00Z', transcript_revision: 'rev2' };
+
+  ctx.mock.method(globalThis, 'fetch', async (input: string | URL, init?: RequestInit) => {
+    const url = String(input);
+    if (init?.method === 'POST') {
+      const body = JSON.parse(String(init.body ?? '{}')) as Record<string, unknown>;
+      posts.push({ url, body });
+      if (url.endsWith('/native-turn') && 'continue_goal' in body) {
+        continueGoal = body.continue_goal === true;
+        replyRoutes = continueGoal
+          ? (Array.isArray(body.reply_routes) ? body.reply_routes.map(String) : typeof body.reply_route === 'string' ? [body.reply_route] : [])
+          : [];
+        return Response.json({
+          ok: true,
+          continue_goal: continueGoal,
+          reply_route: replyRoutes[0] ?? null,
+          reply_routes: replyRoutes,
+        });
+      }
+      if (url.endsWith('/native-turn')) {
+        if (failNextAdvance) {
+          failNextAdvance = false;
+          return Response.json({ ok: false, error_code: 'managed_turn_unavailable', error: 'quota_paused' }, { status: 409 });
+        }
+        return Response.json({
+          ok: true,
+          session_id: 'second',
+          created: true,
+          turn: { turn_id: 'turn-live-99', session_id: 'second', status: 'running' },
+        }, { status: 202 });
+      }
+      if (url.endsWith('/turns/turn-live-99/steer')) {
+        return Response.json({ ok: true, turn_id: 'turn-live-99', status: 'delivered', created: true });
+      }
+    }
+    if (url.includes('/turns/turn-live-99/events')) {
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          streamControllerRef = controller;
+          controller.enqueue(encoder.encode('id: 1\nevent: agent.phase\ndata: {"payload":{"label":"Running tests"}}\n\n'));
+          controller.enqueue(encoder.encode('id: 2\nevent: answer.delta\ndata: {"payload":{"text":"Streaming partial output"}}\n\n'));
+        },
+      });
+      return new Response(stream, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+    }
+    if (url.endsWith('/oar-status')) {
+      return Response.json({ ok: true, session_id: 'second', goal_id: 'goal', managed_agent_id: 'writer', goal_instance_id: 'lifetime', observation: null });
+    }
+    if (url.includes('/native-turn?')) {
+      return Response.json({
+        ok: true,
+        session_id: 'second',
+        managed_agent_id: 'writer',
+        available: true,
+        continue_goal: continueGoal,
+        reply_route: replyRoutes[0] ?? null,
+        reply_routes: replyRoutes,
+      });
+    }
+    if (url.includes('?')) {
+      return Response.json({ ...directory, sessions: [completedTranscript ? doneSession : liveSession] });
+    }
+    return Response.json({
+      ...snapshot,
+      session: completedTranscript ? doneSession : liveSession,
+      messages: completedTranscript
+        ? [
+            { role: 'user', text: 'Initial prompt', message_id: 'm1', turn_id: 't0' },
+            { role: 'agent', text: 'Final persisted output', message_id: 'm2', turn_id: 'turn-live-99' },
+          ]
+        : [{ role: 'user', text: 'Initial prompt', message_id: 'm1', turn_id: 't0' }],
+    });
+  });
+
+  const textOf = (node: unknown): string => {
+    if (typeof node === 'string' || typeof node === 'number') return String(node);
+    if (!node || typeof node !== 'object') return '';
+    const children = (node as { children?: unknown[] }).children;
+    return Array.isArray(children) ? children.map(textOf).join('') : '';
+  };
+
+  let ui!: ReturnType<typeof create>;
+  await act(async () => {
+    ui = create(React.createElement(OriginalConversations, {
+      goalId: 'goal',
+      agents: ['writer'],
+      token: 'tok',
+      directReader: true,
+      active: true,
+    }));
+    await flush();
+    await flush();
+    await flush();
+  });
+  ctx.after(() => act(() => ui.unmount()));
+
+  // 1. Control strip displays bound reply routes and auto-continue switch ON.
+  const routeTags = ui.root.findByProps({ 'data-managed-routes': 'true' });
+  assert.match(textOf(routeTags), /group_a/);
+  assert.match(textOf(routeTags), /group_b/);
+  const toggleBtn = () => ui.root.findByProps({ 'data-managed-continue': 'true' });
+  assert.equal(toggleBtn().props['aria-checked'], true);
+
+  // Toggle auto-continue OFF then ON: preserves reply_routes ['group_a', 'group_b'].
+  await act(async () => { toggleBtn().props.onClick(); await flush(); });
+  assert.equal(toggleBtn().props['aria-checked'], false);
+  await act(async () => { toggleBtn().props.onClick(); await flush(); });
+  assert.equal(toggleBtn().props['aria-checked'], true);
+  const reenablePost = posts.at(-1)!;
+  assert.deepEqual(reenablePost.body, { agent_id: 'writer', continue_goal: true, reply_routes: ['group_a', 'group_b'] });
+
+  // 2. Transient refusal on advance shows inline alert without losing transcript.
+  failNextAdvance = true;
+  await act(async () => { ui.root.findByProps({ 'data-managed-advance': 'true' }).props.onClick(); await flush(); });
+  assert.match(textOf(ui.root.findByProps({ role: 'alert' })), /quota_paused/);
+  assert.equal(ui.root.findAll(node => node.type === 'li').length, 1);
+
+  // 3. Advance turn succeeds -> attaches SSE stream immediately without 10s wait.
+  await act(async () => {
+    ui.root.findByProps({ 'data-managed-advance': 'true' }).props.onClick();
+    await flush();
+    await flush();
+    await flush();
+  });
+  const liveBox = ui.root.findByProps({ 'data-live-turn': 'turn-live-99' });
+  assert.match(textOf(liveBox), /Running tests/);
+  assert.match(textOf(liveBox), /Streaming partial output/);
+
+  // 4. Composer switches to steer mode during active turn and posts to /turns/:tid/steer.
+  const form = ui.root.findByProps({ 'data-original-composer-mode': 'steer' });
+  const textarea = ui.root.findByType('textarea');
+  await act(async () => { textarea.props.onChange({ target: { value: 'Prioritize regression tests' } }); });
+  await act(async () => { form.props.onSubmit({ preventDefault() {} }); await flush(); });
+  const steerPost = posts.find(p => p.url.endsWith('/turns/turn-live-99/steer'));
+  assert.ok(steerPost, 'active turn message must call /steer endpoint');
+  assert.equal(steerPost.body.message, 'Prioritize regression tests');
+  assert.equal(ui.root.findByType('textarea').props.value, '');
+
+  // 5. SSE emits turn.completed -> live box clears and canonical history reloads immediately.
+  completedTranscript = true;
+  await act(async () => {
+    streamControllerRef!.enqueue(encoder.encode('id: 3\nevent: turn.completed\ndata: {"payload":{"response":{"message":"Final persisted output"}}}\n\n'));
+    streamControllerRef!.close();
+    await flush();
+    await flush();
+    await flush();
+  });
+  assert.equal(ui.root.findAllByProps({ 'data-live-turn': 'turn-live-99' }).length, 0);
+  const items = ui.root.findAll(node => node.type === 'li');
+  assert.equal(items.length, 2);
+  assert.match(textOf(items[0]), /Final persisted output/);
+});
+
+test('OriginalConversations resets canceled controlBusy on session switch so the next available session stays operable', async ctx => {
+  const React = await import('react');
+  const { act, create } = await import('react-test-renderer');
+  const { OriginalConversations } = await import('../src/components/OriginalConversations');
+  const flush = () => new Promise<void>(resolve => setImmediate(resolve));
+  Object.assign(globalThis, { React });
+
+  const sessions = [
+    {
+      session_id: 'sess-one',
+      goal_id: 'goal-switch',
+      managed_agent_id: 'writer',
+      goal_instance_id: null,
+      channel_id: 'agent.writer',
+      session_mode: 'managed_runtime',
+      updated_at: '2026-12-08T01:00:00Z',
+      transcript_revision: 'rev-s1',
+      status: 'idle',
+    },
+    {
+      session_id: 'sess-two',
+      goal_id: 'goal-switch',
+      managed_agent_id: 'writer',
+      goal_instance_id: null,
+      channel_id: 'agent.writer',
+      session_mode: 'managed_runtime',
+      updated_at: '2026-12-08T02:00:00Z',
+      transcript_revision: 'rev-s2',
+      status: 'idle',
+    },
+  ];
+  let abortedFirstAdvance = false;
+  let secondContinuePosts = 0;
+
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    const method = (init?.method ?? 'GET').toUpperCase();
+    if (url.includes('/api/chat/sessions?goal_id=goal-switch')) {
+      return new Response(JSON.stringify({
+        ok: true,
+        schema_version: 'loopx_chat_session_list_v1',
+        goal_id: 'goal-switch',
+        managed_agent_id: 'writer',
+        goal_instance_id: null,
+        sessions,
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    if (url.includes('/api/chat/sessions/sess-one/native-turn') && method === 'POST') {
+      return await new Promise<Response>((_resolve, reject) => {
+        const signal = init?.signal;
+        if (signal) {
+          signal.addEventListener('abort', () => {
+            abortedFirstAdvance = true;
+            reject(new DOMException('aborted', 'AbortError'));
+          });
+        }
+      });
+    }
+    if (url.includes('/api/chat/sessions/sess-two/native-turn') && method === 'POST') {
+      secondContinuePosts += 1;
+      return new Response(JSON.stringify({
+        ok: true,
+        continue_goal: true,
+        reply_routes: [],
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    if (url.includes('/native-turn?')) {
+      const sid = url.includes('sess-two') ? 'sess-two' : 'sess-one';
+      return new Response(JSON.stringify({
+        ok: true,
+        session_id: sid,
+        available: true,
+        continue_goal: false,
+        reply_routes: [],
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    if (url.includes('/api/chat/sessions/sess-one')) {
+      return new Response(JSON.stringify({
+        ok: true,
+        schema_version: 'loopx_chat_store_v1',
+        session: sessions[0],
+        messages: [{ role: 'agent', text: 'First session reply', message_id: 'm1', turn_id: 't1', created_at: '2026-12-08T01:00:00Z' }],
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    if (url.includes('/api/chat/sessions/sess-two')) {
+      return new Response(JSON.stringify({
+        ok: true,
+        schema_version: 'loopx_chat_store_v1',
+        session: sessions[1],
+        messages: [{ role: 'agent', text: 'Second session reply', message_id: 'm2', turn_id: 't2', created_at: '2026-12-08T02:00:00Z' }],
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    return new Response(JSON.stringify({ ok: true, tasks: [], observation: null }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }) as typeof fetch;
+
+  const ui = create(React.createElement(OriginalConversations, {
+    goalId: 'goal-switch',
+    agents: ['writer'],
+    token: 'tok',
+    directReader: true,
+  }));
+  ctx.after(async () => {
+    await act(async () => { ui.unmount(); });
+    globalThis.fetch = originalFetch;
+  });
+
+  // 1. Directory shows both sessions; select sess-one.
+  await act(async () => { await flush(); await flush(); });
+  const listButtons = ui.root.findAllByProps({ className: 'goal-files-row' });
+  assert.equal(listButtons.length, 2);
+  await act(async () => { listButtons[0]!.props.onClick(); await flush(); await flush(); });
+
+  // 2. Trigger delayed advance on sess-one -> controls become busy while in-flight.
+  await act(async () => {
+    ui.root.findByProps({ 'data-managed-advance': 'true' }).props.onClick();
+    await flush();
+  });
+  assert.equal(ui.root.findByProps({ 'data-managed-advance': 'true' }).props.disabled, true);
+  assert.equal(ui.root.findByProps({ 'data-managed-continue': 'true' }).props.disabled, true);
+
+  // 3. Click Back and switch to sess-two while sess-one's advance is still pending.
+  const backButton = ui.root.findByProps({ className: 'original-selection' }).findByType('button');
+  await act(async () => { backButton.props.onClick(); await flush(); await flush(); });
+  assert.equal(abortedFirstAdvance, true, 'switching back must abort in-flight sess-one request');
+
+  const secondRow = ui.root.findAllByProps({ className: 'goal-files-row' })[1]!;
+  await act(async () => { secondRow.props.onClick(); await flush(); await flush(); });
+
+  // 4. sess-two loads available=true with advance and auto-continue immediately enabled & operable.
+  const secondAdvance = ui.root.findByProps({ 'data-managed-advance': 'true' });
+  const secondContinue = ui.root.findByProps({ 'data-managed-continue': 'true' });
+  assert.equal(secondAdvance.props.disabled, false, 'sess-two advance must not inherit canceled sess-one controlBusy');
+  assert.equal(secondContinue.props.disabled, false, 'sess-two auto-continue must not inherit canceled sess-one controlBusy');
+
+  // Trigger auto-continue on sess-two and verify it succeeds cleanly.
+  await act(async () => { secondContinue.props.onClick(); await flush(); });
+  assert.equal(secondContinuePosts, 1);
+  assert.equal(ui.root.findByProps({ 'data-managed-continue': 'true' }).props['aria-checked'], true);
+});
+
+test('managed continuation stays on the selected host during a compatibility retry', async ctx => {
+  const { setLoopxHostId } = await import('../src/loopx/host-url.js');
+  const { configureManagedContinuation } = await import('../src/loopx/original-conversations.js');
+  setLoopxHostId('studio');
+  ctx.after(() => setLoopxHostId(null));
+  const paths: string[] = [];
+  ctx.mock.method(globalThis, 'fetch', async (input: string | URL) => {
+    paths.push(String(input));
+    setLoopxHostId(null);
+    return paths.length === 1 ? Response.json({}, { status: 409 })
+      : Response.json({ ok: true, continue_goal: true, reply_route: 'updates' });
+  });
+  await configureManagedContinuation(target, undefined, signal, { continueGoal: true, replyRoutes: ['updates', 'reports'] });
+  assert.deepEqual(paths, Array(2).fill('/api/hosts/studio/proxy/loopx/api/chat/sessions/second/native-turn'));
 });

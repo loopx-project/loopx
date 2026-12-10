@@ -118,6 +118,10 @@ def test_native_inbox_preserves_unconsumed_results_across_corrections(source_goa
     assert attention["items"] == []
     assert attention["open_request_summaries"][0]["request_id"] == rid
     assert attention["open_request_summaries"][0]["request_revision"] == 1
+    replan_attention = read_inbox(root, registry, goal, "agent-a", attention_only=True,
+                                 summarize_assessed_requests=True)
+    assert replan_attention["items"] == []
+    assert replan_attention["open_request_summaries"] == attention["open_request_summaries"]
     report(root, goal, "agent-a", rid, "conclusion", "Original checked result", registry=registry)
     view = _control(f, rid, "inspect")["view"]
     revised = _control(f, rid, "revise", {"operation_id": "correct-return", **_basis(view),
@@ -128,6 +132,11 @@ def test_native_inbox_preserves_unconsumed_results_across_corrections(source_goa
     assert corrected["items"][0]["request_revision"] == 2
     assert corrected["items"][0]["brief"]["purpose"] == "Check the corrected contract"
     assert corrected["items"][0]["recorded_decision"] is None
+    replan_corrected = read_inbox(root, registry, goal, "agent-a", attention_only=True,
+                                 summarize_assessed_requests=True)
+    assert replan_corrected["open_request_summaries"] == []
+    assert replan_corrected["items"][0]["request_revision"] == 2
+    assert replan_corrected["items"][0]["brief"] == corrected["items"][0]["brief"]
     acknowledge(root, goal, "agent-a", rid, "adopt", "Check the corrected evidence", registry=registry,
         request_revision=2, request_revision_digest=revised["revision_digest"])
     result = report(root, goal, "agent-a", rid, "conclusion", "Corrected checked result", registry=registry, request_revision=2)

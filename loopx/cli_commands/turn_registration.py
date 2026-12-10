@@ -23,8 +23,8 @@ from .turn_dsh_options import register_dsh_turn_options
 # Explicit host choices stay per-command: planning may name any host the Turn
 # driver routes, while run-once ships built-in adapters for codex-cli, dsh,
 # unified OAR runtimes, and generic-cli.
-PLANNED_TURN_HOST_CHOICES = ["codex-cli", "claude-code", "dsh", "oar", "generic-cli"]
-RUN_ONCE_TURN_HOST_CHOICES = ["codex-cli", "dsh", "oar", "generic-cli"]
+PLANNED_TURN_HOST_CHOICES = ["codex-cli", "claude-code", "dsh", "oar", "ark-managed-agent", "generic-cli"]
+RUN_ONCE_TURN_HOST_CHOICES = ["codex-cli", "dsh", "oar", "ark-managed-agent", "generic-cli"]
 
 AddFormat = Callable[[argparse.ArgumentParser], None]
 
@@ -32,7 +32,11 @@ AddFormat = Callable[[argparse.ArgumentParser], None]
 def turn_cli_execution_mode(host: str, requested: str | None) -> str:
     """Resolve the mode from the selected public host before planning."""
     if requested is None:
-        return "isolated-headless" if host in (MANAGED_TURN_HOST, "oar", "generic-cli") else "interactive-visible"
+        return (
+            "isolated-headless"
+            if host in (MANAGED_TURN_HOST, "oar", "ark-managed-agent", "generic-cli")
+            else "interactive-visible"
+        )
     if (requested == "isolated-headless" and host in PLANNED_TURN_HOST_CHOICES
             and host not in RUN_ONCE_TURN_HOST_CHOICES):
         raise ValueError(
@@ -59,7 +63,12 @@ def register_turn_commands(
     add_subcommand_format(inspect_journal)
     inspect_journal.add_argument("--goal-id")
     inspect_journal.add_argument("--agent-id")
-    inspect_journal.add_argument("--turn-key")
+    journal_address = inspect_journal.add_mutually_exclusive_group()
+    journal_address.add_argument("--turn-key")
+    journal_address.add_argument(
+        "--turn-instance-id",
+        help="Read the original Turn by its exact request identity, even if its reply was lost.",
+    )
     inspect_journal.add_argument(
         "--match-codex-controller-session",
         help="Read the exact Turn, or discover it from its original Controller session.",
@@ -227,11 +236,28 @@ def register_turn_commands(
         help="Request schema supported by the generic CLI adapter. Required for a v1 Host invocation.",
     )
     run_once.add_argument(
+        "--host-recovery-command-json",
+        help=(
+            "Trusted generic-cli argv prefix for read-only receipt lookup. LoopX appends "
+            "the original Turn key and sends the captured request on stdin. Supply the same "
+            "prefix at dispatch and explicit resume, with an independent validation command."
+        ),
+    )
+    validation_source = run_once.add_mutually_exclusive_group()
+    validation_source.add_argument(
         "--validation-command-json",
         help=(
             "Trusted JSON argv array for independent task/postcondition validation. "
             "The normalized host result is provided on stdin; shell parsing is never used."
         ),
+    )
+    validation_source.add_argument(
+        "--validation-from-task", action="store_true",
+        help="Use the selected Todo's existing independent executable for a scoped Codex role Turn.",
+    )
+    run_once.add_argument(
+        "--expect-role-launch-fingerprint",
+        help="When executing a fresh reviewed role launch, require the same exact preview.",
     )
     run_once.add_argument(
         "--validation-command-scope",
@@ -266,9 +292,14 @@ def register_turn_commands(
     )
     run_once.add_argument(
         "--oar-sandbox",
-        choices=["read-only", "workspace-write"],
+        choices=["read-only", "workspace-write", "danger-full-access"],
         default="workspace-write",
-        help="Permission posture enforced by LoopX session policy for --host oar (default: workspace-write).",
+        help=(
+            "Permission posture enforced by LoopX session policy for --host oar "
+            "(default: workspace-write). danger-full-access explicitly authorizes "
+            "unrestricted_explicit for runtimes without verified native sandbox "
+            "enforcement; callers must provide their own isolation."
+        ),
     )
     run_once.add_argument("--codex-model")
     run_once.add_argument(
@@ -400,8 +431,38 @@ def _add_turn_decision_arguments(
     parser.add_argument("--agent-id", required=True)
     parser.add_argument(
         "--host",
-        choices=host_choices or ["codex-cli", "claude-code", "oar", "generic-cli"],
+        choices=host_choices or ["codex-cli", "claude-code", "oar", "ark-managed-agent", "generic-cli"],
         default=default_host,
+    )
+    parser.add_argument(
+        "--ark-ma-agent-id",
+        help="Ark Managed Agent ID to execute when --host ark-managed-agent is selected.",
+    )
+    parser.add_argument(
+        "--ark-ma-environment-id",
+        help="Optional Ark Managed Agent environment ID.",
+    )
+    parser.add_argument(
+        "--ark-ma-env",
+        help="Optional Ark Managed Agent control-plane environment token.",
+    )
+    parser.add_argument(
+        "--ark-ma-profile",
+        help="Optional managed-agent CLI profile name for --host ark-managed-agent.",
+    )
+    parser.add_argument(
+        "--ark-ma-base-url",
+        help="Optional Ark Managed Agent data-plane base URL.",
+    )
+    parser.add_argument(
+        "--ark-ma-vault-id",
+        action="append",
+        default=[],
+        help="Optional Ark MA credential vault ID (repeatable).",
+    )
+    parser.add_argument(
+        "--ark-ma-cli",
+        help="Managed-agent CLI executable name/path for --host ark-managed-agent (or LOOPX_ARK_MA_CLI).",
     )
     parser.add_argument(
         "--oar-runtime",
@@ -491,4 +552,43 @@ def _add_turn_decision_arguments(
         type=json.loads,
         default=None,
         help="Optional context-strategy threshold and policy parameters JSON (default-off).",
+    )
+    parser.add_argument(
+        "--fold-mode",
+        choices=["off", "high_watermark"],
+        default=None,
+        help=(
+            "Opt-in Todo semantic-unit fold mode (default off; high_watermark "
+            "activates shared FoldAndPrefetch settlement folding across all hosts, "
+            "overriding Goal policy.turn_execution.fold_mode when explicit)."
+        ),
+    )
+    research_mode_group = parser.add_mutually_exclusive_group()
+    research_mode_group.add_argument(
+        "--research-mode",
+        dest="research_mode",
+        action="store_true",
+        default=None,
+        help=(
+            "Opt-in 5-stage H2 research mode (checkpoint-ratchet probe, multi-file "
+            "Git tree restore, automatic clean-session fork, and bounded dead_end_ledger "
+            "injection). Uses Goal policy or --research-mode-json parameters."
+        ),
+    )
+    research_mode_group.add_argument(
+        "--no-research-mode",
+        dest="research_mode",
+        action="store_false",
+        help="Explicitly disable H2 research mode, overriding Goal policy.",
+    )
+    parser.add_argument(
+        "--research-mode-json",
+        type=json.loads,
+        default=None,
+        help=(
+            "Opt-in 5-stage H2 research-mode JSON configuration (profiles_path or "
+            "inline authoritative/proxy profile, shell=False eval_cmd argv, "
+            "eval_timeout_seconds, node_id, min_stall_steps, theoretical_bound, "
+            "settle_trigger; default-off)."
+        ),
     )

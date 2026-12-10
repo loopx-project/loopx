@@ -47,17 +47,23 @@ OAR_CHAT_RUNTIME_BY_AGENT_ID: dict[str, dict[str, str]] = {
     spec["agent_id"]: spec for spec in OAR_CHAT_RUNTIME_SPECS
 }
 
+# Built-in OAR CLI endpoints explicitly authorized for managed Goal sessions
+# running with disclosed `unrestricted_explicit` permissions. Ordinary read-only
+# chats remain fail-closed with `oar_read_only_unavailable`.
+OAR_MANAGED_UNRESTRICTED_AGENT_IDS: frozenset[str] = frozenset({"agy-cli"})
+
 
 def oar_chat_endpoints(*, include_unavailable: bool = False) -> list[dict[str, Any]]:
     """Live PATH-probed capability rows for additional built-in OAR CLI runtimes."""
     rows: list[dict[str, Any]] = []
     for spec in OAR_CHAT_RUNTIME_SPECS:
         readiness = _executable_readiness(spec["executable"])
-        if not include_unavailable and readiness.get("available") is not True:
+        executable_installed = readiness.get("available") is True
+        if not include_unavailable and not executable_installed:
             continue
         # Core Chat opens these runtimes read-only. Their native tools currently
         # have no verified read-only mode, even when the executable is installed.
-        if readiness["available"]:
+        if executable_installed:
             readiness.update(available=False, unavailable_reason="oar_read_only_unavailable")
         rows.append(
             {
@@ -66,9 +72,14 @@ def oar_chat_endpoints(*, include_unavailable: bool = False) -> list[dict[str, A
                 "adapter_kind": OAR_CHAT_ADAPTER_KIND,
                 "oar_runtime_id": spec["runtime_id"],
                 **readiness,
+                "executable_installed": executable_installed,
+                "managed_unrestricted_available": bool(
+                    executable_installed and spec["agent_id"] in OAR_MANAGED_UNRESTRICTED_AGENT_IDS
+                ),
                 "streaming": True,
                 "resume": True,
                 "interrupt": True,
+                "steering": True,
                 "tool_calls": True,
                 # These OAR CLI runtimes refuse per-session native permission
                 # overrides and cannot enforce a read-only native tool sandbox.

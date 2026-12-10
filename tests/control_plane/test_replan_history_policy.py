@@ -303,3 +303,31 @@ def test_snapshot_transport_is_private_compact_and_always_removed(monkeypatch) -
     with pytest.raises(ValueError, match="synthetic rejection"):
         codec.project_replan_history(rows, agent_id=AGENT)
     assert all(not path.parent.exists() for path in snapshots)
+
+
+def test_codec_omits_unused_monitor_and_observed_at_on_non_poll_rows(monkeypatch) -> None:
+    from loopx.control_plane.work_items import replan_history_codec as codec
+
+    captured = []
+
+    def capture(method, params):
+        captured.append((method, params))
+        return {"schema_version": "replan_history_result_v0", "trigger": None}
+
+    monkeypatch.setattr(codec, "effect_runtime_result", capture)
+    rows = [
+        run(3, turn="work-3"),
+        monitor(2, turn="poll-2"),
+        {**run(1, turn="work-1"), "agent_id": None, "monitor_target": {"agent_id": AGENT}},
+    ]
+    codec.project_replan_history(rows, agent_id=AGENT)
+    assert len(captured) == 1
+    wire_runs = captured[0][1]["runs"]
+    assert wire_runs[0]["monitor"] is None
+    assert wire_runs[0]["observed_at"] is None
+    assert isinstance(wire_runs[1]["monitor"], dict)
+    assert wire_runs[1]["monitor"]["target_id"] == "target-fixture"
+    assert isinstance(wire_runs[1]["observed_at"], float)
+    # Non-poll row lacking top-level agent_id still resolves agent_id via monitor_target.
+    assert wire_runs[2]["agent_id"] == AGENT
+    assert wire_runs[2]["monitor"] is None

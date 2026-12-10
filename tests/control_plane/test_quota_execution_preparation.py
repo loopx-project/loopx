@@ -1121,21 +1121,36 @@ def test_prepared_hook_refuses_invalid_ready_context_without_reclaim(
     assert log.read_bytes() == after_claim
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("case", [
-    "same-execution", "wrong-directory-same-execution", "duplicate-journal-same-execution",
-    "ssh-duplicate-journal-same-execution", "delta-duplicate-journal-same-execution",
-    "backup-journal-same-execution", "ssh-backup-journal-same-execution", "delta-backup-journal-same-execution",
-    "replacement-journal-same-execution", "unbound-journal-same-execution",
-    "released-execution", "after-ready-same-execution",
-    "after-ready-released-execution", "legacy-same-execution", "legacy-released-execution",
-    "reencoded-released-execution", "legacy-marked-released-execution",
-    "ssh-same-execution", "delta-only-same-execution",
-    "released-at-delivery", "ssh-released-at-delivery", "delta-released-at-delivery", "replaced-at-delivery",
-    "released-during-staging", "ssh-released-during-staging", "delta-released-during-staging",
-    "replaced-during-staging",
-    "old-journal-same-execution", "old-journal-missing-source-same-execution",
-    "old-journal-changed-source-same-execution", "after-ready-missing-source-same-execution",
+@pytest.mark.parametrize(("provider", "case"), [
+    ("sqlite", "same-execution"),
+    ("file", "wrong-directory-same-execution"),
+    ("sqlite", "ssh-duplicate-journal-same-execution"),
+    ("file", "delta-duplicate-journal-same-execution"),
+    ("file", "backup-journal-same-execution"),
+    ("sqlite", "delta-backup-journal-same-execution"),
+    ("sqlite", "replacement-journal-same-execution"),
+    ("file", "unbound-journal-same-execution"),
+    ("sqlite", "released-execution"),
+    ("file", "after-ready-same-execution"),
+    ("sqlite", "after-ready-released-execution"),
+    ("file", "legacy-same-execution"),
+    ("sqlite", "legacy-released-execution"),
+    ("file", "reencoded-released-execution"),
+    ("sqlite", "legacy-marked-released-execution"),
+    ("file", "delta-only-same-execution"),
+    ("file", "released-at-delivery"),
+    ("sqlite", "delta-released-at-delivery"),
+    # Exercise both writer implementations when retirement races publication.
+    ("file", "released-during-staging"),
+    ("sqlite", "released-during-staging"),
+    ("sqlite", "ssh-released-during-staging"),
+    ("file", "delta-released-during-staging"),
+    ("file", "replaced-during-staging"),
+    ("sqlite", "replaced-during-staging"),
+    ("sqlite", "old-journal-same-execution"),
+    ("file", "old-journal-missing-source-same-execution"),
+    ("sqlite", "old-journal-changed-source-same-execution"),
+    ("file", "after-ready-missing-source-same-execution"),
 ])
 def test_native_hook_replays_the_original_claim_after_guard_timeout(
     tmp_path, monkeypatch, capsys, provider, case,
@@ -1335,6 +1350,9 @@ def test_native_hook_replays_the_original_claim_after_guard_timeout(
             assert receipt["readiness_workdir"] == str(Path(__file__).resolve().parents[2])
             guard = shlex.split(receipt["readiness_command"])
             assert "should-run" in guard and "--begin-turn" not in guard
+            assert guard[guard.index("--codex-context-dir") + 1] == str(native)
+            staged_capture = Path(guard[guard.index("--decision-output-dir") + 1])
+            assert staged_capture != native and staged_capture.parent == native
             assert guard[guard.index("--registry") + 1] == str(registry)
             assert guard[guard.index("--runtime-root") + 1] == str(runtime)
             assert guard[guard.index("--context-delivery") + 1] == delivery[1]

@@ -88,6 +88,66 @@ def test_dashboard_acceptance_and_kernel_checks_run_independently() -> None:
     ) in aggregate
 
 
+def test_cli_output_uses_the_base_of_the_tested_pull_request_merge(tmp_path: Path) -> None:
+    step = next(
+        step for step in yaml.load(WORKFLOW, Loader=yaml.BaseLoader)["jobs"]["kernel-contracts"]["steps"]
+        if step.get("name") == "Qualify agent-facing CLI output"
+    )
+    env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "Workflow Test",
+        "GIT_AUTHOR_EMAIL": "workflow@example.invalid",
+        "GIT_COMMITTER_NAME": "Workflow Test",
+        "GIT_COMMITTER_EMAIL": "workflow@example.invalid",
+    }
+
+    def git(*args: str) -> str:
+        return subprocess.check_output(["git", *args], cwd=tmp_path, env=env, text=True).strip()
+
+    git("init", "--quiet", "--initial-branch=main")
+    tree = git("write-tree")
+    event_base = git("commit-tree", tree, "-m", "Event base")
+    checkout_base = git("commit-tree", tree, "-p", event_base, "-m", "Newer target branch")
+    pr_head = git("commit-tree", tree, "-p", event_base, "-m", "Pull request head")
+    merge = git("commit-tree", tree, "-p", checkout_base, "-p", pr_head, "-m", "Synthetic merge")
+    git("checkout", "--quiet", "--detach", merge)
+
+    smoke = tmp_path / "examples/control_plane/cli-output-budget-regression-smoke.py"
+    smoke.parent.mkdir(parents=True)
+    smoke.write_text(
+        "import os\n"
+        'print(os.environ["LOOPX_CLI_OUTPUT_BASE_REF"])\n'
+        'print(os.environ["LOOPX_CLI_OUTPUT_MAIN_REF"])\n',
+        encoding="utf-8",
+    )
+    env.update(
+        PR_HEAD_SHA=pr_head,
+        LOOPX_CLI_OUTPUT_BASE_REF=event_base,
+        LOOPX_CLI_OUTPUT_MAIN_REF=event_base,
+    )
+
+    def run(event: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["bash", "-e", "-o", "pipefail", "-c", step["run"]],
+            cwd=tmp_path, env={**env, "GITHUB_EVENT_NAME": event},
+            capture_output=True, text=True, check=False,
+        )
+
+    pr = run("pull_request")
+    assert pr.returncode == 0, pr.stderr
+    assert pr.stdout.splitlines() == [checkout_base, checkout_base]
+
+    for event in ("merge_group", "push"):
+        other = run(event)
+        assert other.returncode == 0, other.stderr
+        assert other.stdout.splitlines() == [event_base, event_base]
+
+    env["PR_HEAD_SHA"] = event_base
+    mismatch = run("pull_request")
+    assert mismatch.returncode != 0
+    assert mismatch.stdout.strip() == "::error::The checkout does not merge the expected pull request head."
+
+
 def test_minimum_node_lane_exercises_sqlite_without_a_skip_list() -> None:
     minimum = WORKFLOW.split("  node-minimum-compatibility:\n", 1)[1].split(
         "  node-forward-compatibility:\n", 1,

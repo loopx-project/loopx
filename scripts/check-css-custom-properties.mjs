@@ -37,19 +37,22 @@
  * Exit codes: 0 = clean, 1 = undefined token references found.
  */
 
-import { readFileSync, readdirSync, statSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { join, relative, resolve, sep } from "node:path";
 import { createRequire } from "node:module";
 import ts from "typescript";
 
 const REPO_ROOT = resolve(import.meta.dirname, "..");
-const requireDashboard = createRequire(join(REPO_ROOT, "apps/presentation/dashboard/package.json"));
+const DASHBOARD_REL = existsSync(join(REPO_ROOT, "deprecated/dashboard/package.json"))
+  ? "deprecated/dashboard"
+  : "apps/presentation/dashboard";
+const requireDashboard = createRequire(join(REPO_ROOT, DASHBOARD_REL, "package.json"));
 const postcss = requireDashboard("postcss");
 const parseValue = requireDashboard("postcss-value-parser");
 
 const SCOPES = {
   dashboard: {
-    roots: ["apps/presentation/dashboard/src"],
+    roots: [`${DASHBOARD_REL}/src`],
     // Files that legitimately reference tokens owned by another surface.
     // Keep this list empty unless review establishes why a token is genuinely
     // out of scope for this surface.
@@ -313,4 +316,9 @@ function main() {
 // classifier's negative case directly. Running the script still scans.
 export { collectDefinitions };
 
-if (import.meta.filename === process.argv[1]) main();
+function isDirectEntrypoint() {
+  if (!process.argv[1] || !existsSync(process.argv[1])) return false;
+  return realpathSync(import.meta.filename) === realpathSync(process.argv[1]);
+}
+
+if (isDirectEntrypoint()) main();

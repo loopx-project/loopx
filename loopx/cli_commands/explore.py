@@ -33,7 +33,11 @@ from .explore_feishu_commands import (
     handle_explore_feishu_command,
     register_explore_feishu_commands,
 )
-from .explore_planning_commands import register_explore_planning_commands
+from .explore_planning_commands import (
+    STATELESS_EXPLORE_PLANNING_COMMANDS,
+    handle_stateless_explore_planning_command,
+    register_explore_planning_commands,
+)
 from .explore_turn_context import (
     OutputFormat,
     PrintPayload,
@@ -340,6 +344,11 @@ def _tree_lines(tree: object, *, indent: int = 0) -> list[str]:
 def render_explore_markdown(payload: dict[str, object]) -> str:
     if not payload.get("ok") or ("graph_enabled" in payload and "harness_enabled" in payload):
         return render_explore_turn_context_markdown(payload)
+    from ..capabilities.explore.quantitative_planning import render_quantitative_planning_markdown
+
+    quant_md = render_quantitative_planning_markdown(payload)
+    if quant_md is not None:
+        return quant_md
     lines = ["# LoopX Explore", ""]
     for key in (
         "schema_version",
@@ -525,6 +534,10 @@ def handle_explore_command(
     fmt = output_format(args)
     activation: dict[str, object] | None = None
     try:
+        if args.explore_command in STATELESS_EXPLORE_PLANNING_COMMANDS:
+            payload = handle_stateless_explore_planning_command(args)
+            print_payload(payload, fmt, render_explore_markdown)
+            return 0 if payload.get("ok") else 1
         registry = load_registry(registry_path)
         runtime_root = resolve_runtime_root(registry, runtime_root_arg)
         if args.explore_command in (
@@ -873,6 +886,118 @@ def handle_explore_command(
                     "state_file": todo_payload.get("state_file"),
                     "todo_count": todo_payload.get("todo_count"),
                 }
+        elif args.explore_command == "yardstick-fidelity":
+            from ..capabilities.explore.quantitative_planning import build_goal_yardstick_fidelity
+
+            profiles_override = (
+                json.loads(Path(args.profiles_json).read_text(encoding="utf-8-sig"))
+                if getattr(args, "profiles_json", None)
+                else None
+            )
+            payload = build_goal_yardstick_fidelity(
+                runtime_root=runtime_root,
+                goal_id=args.goal_id,
+                node_id=getattr(args, "node_id", None),
+                todo_id=getattr(args, "todo_id", None),
+                agent_id=getattr(args, "agent_id", None),
+                frontier_k=getattr(args, "frontier_k", None),
+                profiles_override=profiles_override,
+            )
+        elif args.explore_command == "evolutionary-plan":
+            from ..capabilities.explore.quantitative_planning import build_goal_evolutionary_population
+
+            profiles_override = (
+                json.loads(Path(args.profiles_json).read_text(encoding="utf-8-sig"))
+                if getattr(args, "profiles_json", None)
+                else None
+            )
+            payload = build_goal_evolutionary_population(
+                runtime_root=runtime_root,
+                goal_id=args.goal_id,
+                node_id=getattr(args, "node_id", None),
+                todo_id=getattr(args, "todo_id", None),
+                agent_id=getattr(args, "agent_id", None),
+                elite_limit=getattr(args, "elite_limit", None),
+                crossover_limit=getattr(args, "crossover_limit", None),
+                mutation_limit=getattr(args, "mutation_limit", None),
+                profiles_override=profiles_override,
+            )
+        elif args.explore_command == "plateau-gate":
+            from ..capabilities.explore.quantitative_planning import build_goal_trajectory_plateau
+
+            profiles_override = (
+                json.loads(Path(args.profiles_json).read_text(encoding="utf-8-sig"))
+                if getattr(args, "profiles_json", None)
+                else None
+            )
+            payload = build_goal_trajectory_plateau(
+                runtime_root=runtime_root,
+                goal_id=args.goal_id,
+                node_id=getattr(args, "node_id", None),
+                todo_id=getattr(args, "todo_id", None),
+                agent_id=getattr(args, "agent_id", None),
+                min_stall_steps=getattr(args, "min_stall_steps", None),
+                theoretical_bound=getattr(args, "theoretical_bound", None),
+                profiles_override=profiles_override,
+            )
+        elif args.explore_command == "checkpoint-ratchet":
+            from ..capabilities.explore.checkpoint_ratchet import run_goal_checkpoint_ratchet
+            from ..control_plane.todos.list_readback import list_goal_todos
+
+            profiles_doc = json.loads(Path(args.profiles_json).read_text(encoding="utf-8-sig"))
+            if not isinstance(profiles_doc, dict):
+                raise ValueError("--profiles-json must contain a JSON object")
+            resolved_node = str(profiles_doc.get("node_id") or args.node_id or "node:checkpoint_ratchet").strip()
+            eval_cmd: list[str] | None = None
+            if getattr(args, "eval_cmd_json", None):
+                parsed_cmd = json.loads(args.eval_cmd_json)
+                if not isinstance(parsed_cmd, list) or not all(isinstance(x, str) for x in parsed_cmd):
+                    raise ValueError("--eval-cmd-json must decode to a JSON list of strings")
+                eval_cmd = parsed_cmd
+            open_remaining = getattr(args, "open_todos_remaining", None)
+            if open_remaining is None:
+                todo_payload = list_goal_todos(
+                    registry_path=registry_path,
+                    goal_id=args.goal_id,
+                    role="agent",
+                    status="open",
+                    agent_id=getattr(args, "agent_id", None),
+                    include_acceptance=False,
+                )
+                open_remaining = len([t for t in todo_payload.get("todos") or [] if isinstance(t, dict)])
+            bound_val = (
+                args.theoretical_bound
+                if getattr(args, "theoretical_bound", None) is not None
+                else profiles_doc.get("theoretical_bound")
+            )
+            payload = run_goal_checkpoint_ratchet(
+                runtime_root=runtime_root,
+                workspace_dir=Path(args.workspace_dir),
+                goal_id=args.goal_id,
+                node_id=resolved_node,
+                authoritative=profiles_doc.get("authoritative"),  # type: ignore[arg-type]
+                proxy=profiles_doc.get("proxy"),
+                checkpoint_id=args.checkpoint_id,
+                candidate_ref=getattr(args, "candidate_ref", None),
+                todo_id=getattr(args, "todo_id", None),
+                verification_passed=getattr(args, "verification_passed", None),
+                authoritative_value=getattr(args, "authoritative_value", None),
+                repeat_authoritative_values=list(getattr(args, "repeat_authoritative_value", []) or []),
+                proxy_value=getattr(args, "proxy_value", None),
+                token_cost=getattr(args, "token_cost", None),
+                mechanism_family=getattr(args, "mechanism_family", None),
+                summary=getattr(args, "summary", None),
+                eval_cmd=eval_cmd,
+                eval_timeout_seconds=float(getattr(args, "eval_timeout_seconds", 60.0)),
+                open_todos_remaining=int(open_remaining),
+                is_terminal_boundary=getattr(args, "terminal_boundary", None),
+                min_stall_steps=getattr(args, "min_stall_steps", None),
+                theoretical_bound=float(bound_val) if bound_val is not None else None,
+                calibration_repeats=profiles_doc.get("calibration_repeats"),
+                fork_on_verification_failure=getattr(args, "fork_on_verification_failure", None),
+                fork_on_incumbent_regression=getattr(args, "fork_on_incumbent_regression", None),
+                execute=bool(getattr(args, "execute", False)),
+            )
         elif args.explore_command in FEISHU_SINK_EXPLORE_COMMANDS:
             from ..extensions.lark.presentation.explore_singleflight import default_lark_explore_config_path
 

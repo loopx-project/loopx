@@ -258,10 +258,8 @@ def activate_runtime_services(*, service: str = "all", port: int = 8767,
             "reason": "managed_service_activation_unavailable"}
     try:
         if runtime_executable is not None:
-            if service != "all":
-                raise ValueError("service_runtime_route_unverified")
             from .hosts.managed_service_runtime import align_managed_runtime
-            return {**payload, "ok": True, **align_managed_runtime(runtime_executable)}
+            return {**payload, "ok": True, **align_managed_runtime(runtime_executable, service=service)}
         if service == "chat":
             observed = replace_managed_loopx_chat("127.0.0.1", port, restart_managed=True)
             status = "not_running" if observed == "unavailable" else "restart_requested"

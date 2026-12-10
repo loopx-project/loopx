@@ -220,7 +220,62 @@ export interface StewardReviewFinding {
   detail: string;
 }
 
+export type StewardEscalationReason = 'cwd_outside_goal_workspace' | 'permission_escalation';
+
+export type StewardEscalationStatus = 'pending' | 'approved' | 'consumed' | 'rejected' | 'expired' | 'failed';
+
+export interface StewardEscalationProposal {
+  id: string;
+  goalId: string;
+  parentThreadId: string;
+  reason: StewardEscalationReason;
+  title: string;
+  goalWorkspace: string;
+  requestedCwd: string;
+  requestedPermissionMode: string | null;
+  impactSummary: string | null;
+  objective: string;
+  agent: string | null;
+  model: string | null;
+  effort?: string | null;
+  clientRequestId?: string | null;
+  status: StewardEscalationStatus;
+  decisionNote?: string | null;
+  decidedAt?: string | null;
+  dispatchedTaskId?: string | null;
+  dispatchedThreadId?: string | null;
+  errorMessage?: string | null;
+  expiresAt: string;
+  createdAt: string;
+  updatedAt?: string;
+}
+
+export interface StewardEscalationDecisionResult {
+  ok: true;
+  proposal: StewardEscalationProposal;
+  task?: { id: string; threadId?: string | null };
+  threadId?: string | null;
+}
+
 export type StewardInlineCard =
+  | {
+      kind: 'escalation_approval';
+      id: string;
+      proposalId: string;
+      goalId: string;
+      parentThreadId: string;
+      reason: StewardEscalationReason;
+      title: string;
+      goalWorkspace: string;
+      requestedCwd: string;
+      requestedPermissionMode: string | null;
+      impactSummary: string | null;
+      objective: string;
+      agent: string | null;
+      model: string | null;
+      expiresAt: string;
+      createdAt: string;
+    }
   | {
       id: string;
       kind: 'plan_approval';
@@ -284,6 +339,7 @@ export type StewardInlineCard =
       threadTitle: string;
       turnId: string;
       question: string;
+      headline?: string;
       options: string[];
       verbatimVerified: true;
       detectedAt: string;
@@ -412,6 +468,53 @@ export interface StewardSupervisionStatus {
   recentEvents?: StewardSupervisionEventRecord[];
 }
 
+export type StewardReviewAgeBucket = 'recent' | 'stale_backlog';
+
+export interface WorkerCloseoutArtifact {
+  kind: string;
+  ref: string;
+}
+
+export interface WorkerCloseout {
+  status: 'done' | 'not_done' | 'blocked';
+  merged: 'yes' | 'no' | null;
+  deployed: 'yes' | 'no' | null;
+  did: string[];
+  artifacts: WorkerCloseoutArtifact[];
+  verified: string | null;
+  missing: string | null;
+  waiting: string | null;
+  unblock: 'user' | 'agent' | 'other' | null;
+  next: string | null;
+  verification: 'agent_reported';
+}
+
+export interface StewardTaskReviewRecord {
+  id: string;
+  taskId: string;
+  threadId: string | null;
+  turnId: string | null;
+  round: number;
+  verdict: 'accepted' | 'rework' | 'escalated' | 'pending_verification';
+  blockingCount: number;
+  findings: StewardReviewFinding[];
+  summary: string;
+  gitEvidence: string | null;
+  closeout: WorkerCloseout | null;
+  reviewerThreadId: string | null;
+  createdAt: string;
+}
+
+export type StewardBatchReviewAction = 'accept' | 'dismiss';
+
+export interface StewardBatchReviewResult {
+  ok: true;
+  action: StewardBatchReviewAction;
+  updated: string[];
+  skipped: Array<{ taskId: string; reason: string }>;
+  failed: Array<{ taskId: string; error: string }>;
+}
+
 export interface StewardSurfaceItem {
   id: string;
   kind: 'task' | 'thread';
@@ -427,6 +530,8 @@ export interface StewardSurfaceItem {
   supervisionGrant?: StewardSupervisionGrant | null;
   reviewStatus?: string | null;
   reviewSummary?: string | null;
+  reviewAgeBucket?: StewardReviewAgeBucket;
+  summarySource?: 'worker_closeout' | 'thread_report' | 'criteria_count';
   updatedAt: string;
 }
 
@@ -587,6 +692,8 @@ export interface StewardSurfaceSnapshot {
     coreActions?: number;
     inProgress: number;
     stewardReviewing: number;
+    stewardReviewingRecent?: number;
+    stewardReviewingBacklog?: number;
     openConcerns: number;
     dueFollowups: number;
   };
@@ -604,7 +711,7 @@ export type { DraftModelPreference } from '../../daemon/src/model-preferences';
 import type { DispatchPreset, DispatchPresetPatch, DispatchPresetSettings } from '../../daemon/src/dispatch-presets';
 export type { DispatchPreset, DispatchPresetPatch, DispatchPresetSettings } from '../../daemon/src/dispatch-presets';
 export type StewardPlanRememberScope = 'none' | 'thread' | 'global';
-export interface UserQuestion { id: string; question: string; header?: string; options: Array<{ value: string; label: string; description?: string }>; multiple?: boolean; freeText?: boolean; required?: boolean }
+export interface UserQuestion { id: string; question: string; header?: string; options: Array<{ value: string; label: string; description?: string }>; multiple?: boolean; freeText?: boolean; customFieldId?: string; schemaType?: 'string' | 'array' | 'boolean'; required?: boolean }
 export type UserInputAnswer = { answers: Record<string, string[]> } | { cancelled: true };
 import type { UsageReport, AgentDiagnostic, CostReport, DailyUsage } from './observability';
 import type { StoredEvent } from './timeline';
@@ -1202,9 +1309,28 @@ export interface TodoNote { text: string; updatedAt: string | null; threadId: st
 export interface PetStatus { id: string; commit: string; installed: boolean; installing: boolean; error: string | null; clips: Record<string, number>; frameMs: number }
 export interface TodoSummaryStatus { threadId: string | null; running: boolean; days: number | null; startedAt: string | null }
 export interface Wish { id: string; threadId: string; text: string; createdAt: string }
-export interface PushSettings { enabled: boolean; recipient: string; baseUrl: string; waiting: boolean; failure: boolean; notice: boolean; scheduled: boolean }
+export interface PushQuietHours {
+  enabled: boolean;
+  start: string;
+  end: string;
+  timeZone?: string;
+  allowP0?: boolean;
+}
+export interface PushSettings {
+  enabled: boolean;
+  recipient: string;
+  baseUrl: string;
+  waiting: boolean;
+  failure: boolean;
+  notice: boolean;
+  scheduled: boolean;
+  quietHours?: PushQuietHours;
+}
 export interface PushRecord { key: string; at: string; kind: string; title: string; result: 'queued' | 'sent' | 'failed' | 'dropped'; reason: string | null }
 export interface PushStatus { cli: boolean; botReady: boolean; recipient: string; reason: string | null; records: PushRecord[]; dropped: number }
+/** A push that quiet hours kept back. `released` marks one a digest has already carried; it stays listed until cleared. */
+export interface PushHeld { key: string; at: string; kind: string; threadId: string | null; title: string; summary: string; released: boolean }
+export interface PushHeldList { held: PushHeld[]; count: number }
 export interface FeishuSettings { enabled: boolean; agent: string; cwd: string; owner: string; echoWeb: boolean }
 export type FeishuRealtime = 'off' | 'connecting' | 'live' | 'console-off' | 'busy-elsewhere' | 'unavailable' | 'error';
 export interface FeishuRecord { key: string; at: string; direction: 'in' | 'out'; threadId: string | null; title: string; result: 'received' | 'sent' | 'failed' | 'dropped'; reason: string | null }
@@ -2028,6 +2154,17 @@ export class Api {
   stewardRejectPlan(planId: string, reason?: string): Promise<{ id: string; cancelledCount: number }> {
     return this.request('POST', `/api/steward/plans/${encodeURIComponent(planId)}/reject`, reason ? { reason } : {});
   }
+  stewardDecideEscalation(
+    proposalId: string,
+    decision: 'approve' | 'reject',
+    note?: string,
+  ): Promise<StewardEscalationDecisionResult> {
+    return this.request(
+      'POST',
+      `/api/steward/escalations/${encodeURIComponent(proposalId)}/decide`,
+      note ? { decision, note } : { decision },
+    );
+  }
   stewardInterruptAgent(threadId: string): Promise<{ threadId: string; wasRunning: boolean; dequeuedTaskId: string | null }> {
     return this.request('POST', `/api/steward/agents/${encodeURIComponent(threadId)}/interrupt`, {});
   }
@@ -2060,6 +2197,32 @@ export class Api {
     body: { action?: 'accept' | 'rework'; verdict?: 'accepted' | 'rework'; feedback?: string; summary?: string } = {},
   ): Promise<StewardTaskReviewResult> {
     return this.request('POST', `/api/steward/tasks/${encodeURIComponent(taskId)}/review`, body);
+  }
+  stewardTaskReviews(
+    taskId: string,
+    limit = 5,
+    signal?: AbortSignal,
+  ): Promise<{ reviews: StewardTaskReviewRecord[] }> {
+    const q = new URLSearchParams();
+    if (limit > 0) q.set('limit', String(limit));
+    const suffix = q.toString();
+    return this.request(
+      'GET',
+      `/api/steward/tasks/${encodeURIComponent(taskId)}/reviews${suffix ? `?${suffix}` : ''}`,
+      undefined,
+      { signal },
+    );
+  }
+  stewardBatchReviewTasks(
+    taskIds: readonly string[],
+    action: StewardBatchReviewAction,
+    reason?: string,
+  ): Promise<StewardBatchReviewResult> {
+    return this.request('POST', '/api/steward/tasks/review/batch', {
+      taskIds: [...taskIds],
+      action,
+      ...(reason ? { reason } : {}),
+    });
   }
   stewardPromoteTask(taskId: string, body: StewardPromoteTaskInput): Promise<StewardPromoteTaskResult> {
     return this.request('POST', `/api/steward/tasks/${encodeURIComponent(taskId)}/promote-goal`, body);
@@ -2160,6 +2323,10 @@ export class Api {
   savePushSettings(value: PushSettings): Promise<PushSettings> { return this.request('PUT', '/api/push/settings', value); }
   pushStatus(full = false): Promise<PushStatus> { return this.request('GET', `/api/push/status${full ? '' : '?summary=true'}`); }
   testPush(): Promise<PushRecord> { return this.request('POST', '/api/push/test', {}); }
+  /** What quiet hours kept back, newest first. A daemon without quiet hours answers 404. */
+  pushHeld(): Promise<PushHeldList> { return this.request('GET', '/api/push/held'); }
+  /** Forgets the held list; what was still waiting there is not sent after all. */
+  clearPushHeld(): Promise<PushHeldList> { return this.request('DELETE', '/api/push/held'); }
   feishuSettings(): Promise<FeishuSettings> { return this.request('GET', '/api/feishu/settings'); }
   saveFeishuSettings(value: FeishuSettings): Promise<FeishuSettings> { return this.request('PUT', '/api/feishu/settings', value); }
   feishuStatus(full = false): Promise<FeishuStatus> { return this.request('GET', `/api/feishu/status${full ? '' : '?summary=true'}`); }

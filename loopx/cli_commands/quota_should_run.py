@@ -77,7 +77,6 @@ def dispatch_quota_turn_start_hooks(
         return None, False
     from ..control_plane.capability_hooks import (
         capability_hook_request_scope,
-        dispatch_turn_start_hooks,
         load_scoped_registry,
     )
 
@@ -121,16 +120,7 @@ def dispatch_quota_turn_start_hooks(
                     agent_id=args.agent_id,
                 )
         if args.agent_id:
-            from ..capabilities.decision_context.turn_start_hook import (
-                extend_turn_start_dispatch as extend_decision_context,
-            )
-            from ..control_plane.collaboration.inbox_turn_start import turn_start_hook
-            from ..capabilities.machine_configuration.verify_tree_packs import (
-                extend_turn_start_dispatch as extend_verify_tree_packs,
-            )
-            from ..capabilities.semantic_preference.agent_preferences import (
-                extend_turn_start_dispatch as extend_preferences,
-            )
+            from ..capabilities.turn_start import observe_agent_turn_context
 
             if not preview:
                 from ..capabilities.turn_start import (
@@ -161,51 +151,12 @@ def dispatch_quota_turn_start_hooks(
                 native_location = ("--codex-context-root", context_root)
             if not native_inbox_read:
                 native_location = None
-            context_dispatch = dispatch_turn_start_hooks(
-                (
-                    turn_start_hook(
-                        root,
-                        registry_path,
-                        args.goal_id,
-                        args.agent_id,
-                        model_read=model_read,
-                        native_location=native_location,
-                        turn_instance_id=(turn_instance_id or supplied_turn_id) if native_inbox_read else None,
-                    ),
-                )
+            dispatch = observe_agent_turn_context(
+                dispatch, registry_path=registry_path, runtime_root=root,
+                goal_id=args.goal_id, agent_id=args.agent_id, read_inbox=True,
+                model_read=model_read, native_location=native_location,
+                turn_instance_id=(turn_instance_id or supplied_turn_id) if native_inbox_read else None,
             )
-            context_dispatch = extend_preferences(
-                context_dispatch,
-                runtime_root=root,
-                registry_path=registry_path,
-                goal_id=args.goal_id,
-                agent_id=args.agent_id,
-            )
-            context_dispatch = extend_decision_context(
-                context_dispatch,
-                runtime_root=root,
-                registry_path=registry_path,
-                goal_id=args.goal_id,
-                agent_id=args.agent_id,
-            )
-            context_dispatch = extend_verify_tree_packs(
-                context_dispatch,
-                runtime_root=root,
-                registry_path=registry_path,
-                goal_id=args.goal_id,
-                agent_id=args.agent_id,
-            )
-            dispatch = dict(dispatch)
-            for key in ("results", "required_reads", "failures", "contexts"):
-                if key == "contexts" and not context_dispatch.get(key):
-                    continue
-                dispatch[key] = list(dispatch.get(key) or []) + list(
-                    context_dispatch.get(key) or []
-                )
-            for key in ("registered_count", "invoked_count"):
-                dispatch[key] = int(dispatch.get(key) or 0) + int(
-                    context_dispatch.get(key) or 0
-                )
             if not preview:
                 from ..capabilities.periodic_report.runtime_hooks import (
                     extend_cadence_turn_start_dispatch,
