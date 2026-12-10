@@ -33,7 +33,8 @@ from . import subagent_execution_topology as subagent
 from .command_validation import (
     TaskValidator,
     build_loopx_turn_command_validator,
-    normalize_host_argv,
+    normalize_host_argv as normalize_host_argv,
+    prepare_host_invocation,
     host_request_schema_mismatch,
     normalize_reward_memory_reflection_validation,
     reward_memory_reflection_digest,
@@ -1473,22 +1474,6 @@ def _typed_settlement_stage(
     )
 
 
-def _prepare_host_invocation(
-    plan: Mapping[str, Any], *, host_argv: Sequence[str] | None,
-    host_runner: HostRunner | None, resume_existing_turn: bool,
-) -> tuple[list[str] | None, dict[str, str | int]]:
-    """Normalize the existing external or built-in transport before admission."""
-    if host_runner is not None and host_argv is not None:
-        raise ValueError("run-once accepts either host_argv or host_runner, not both")
-    if host_runner is None:
-        if host_argv is None and resume_existing_turn:
-            return None, {}
-        argv = normalize_host_argv(host_argv or [])
-        return argv, {"executable": Path(argv[0]).name, "argv_count": len(argv)}
-    planned_host = plan.get("host") if isinstance(plan.get("host"), dict) else {}
-    return None, {"executable": "built-in", "kind": str(planned_host.get("kind") or "codex-cli")}
-
-
 def _turn_transport_refusal(
     *,
     argv: Sequence[str] | None,
@@ -1668,7 +1653,12 @@ def run_loopx_turn_once(
     semantic_unit_fold: Mapping[str, Any] | None = None,
     host_input_renderer: HostInputRenderer | None | object = UNSET_HOST_INPUT_RENDERER,
 ) -> dict[str, Any]:
-    argv, host_projection = _prepare_host_invocation(plan, host_argv=host_argv, host_runner=host_runner, resume_existing_turn=resume_existing_turn)
+    argv, host_projection = prepare_host_invocation(
+        plan,
+        host_argv=host_argv,
+        built_in=host_runner is not None,
+        resume_existing_turn=resume_existing_turn,
+    )
     transaction_plan = plan.get("transaction") if isinstance(plan.get("transaction"), dict) else {}
     settlement_lineage = _ensure_turn_settlement_plan(plan, transaction_plan)
     planned_host = plan.get("host") if isinstance(plan.get("host"), Mapping) else {}

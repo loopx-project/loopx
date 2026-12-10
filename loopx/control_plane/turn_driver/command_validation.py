@@ -45,6 +45,27 @@ def normalize_host_argv(value: Sequence[str]) -> list[str]:
     return _normalize_argv(value, label="host")
 
 
+def prepare_host_invocation(
+    plan: Mapping[str, Any],
+    *,
+    host_argv: Sequence[str] | None,
+    built_in: bool,
+    resume_existing_turn: bool,
+) -> tuple[list[str] | None, dict[str, str | int]]:
+    """Normalize host input and return its public transport description."""
+
+    if built_in and host_argv is not None:
+        raise ValueError("run-once accepts either host_argv or host_runner, not both")
+    if built_in:
+        planned_host = plan.get("host")
+        kind = planned_host.get("kind") if isinstance(planned_host, dict) else None
+        return None, {"executable": "built-in", "kind": str(kind or "codex-cli")}
+    if host_argv is None and resume_existing_turn:
+        return None, {}
+    argv = normalize_host_argv(host_argv or [])
+    return argv, {"executable": Path(argv[0]).name, "argv_count": len(argv)}
+
+
 def host_request_schema_mismatch(required_schema: str, declared_schema: str | None) -> str | None:
     """Refuse incompatible generic adapters before capture or host admission."""
     from ..quota.turn_envelope import LOOPX_TURN_HOST_REQUEST_SCHEMA
