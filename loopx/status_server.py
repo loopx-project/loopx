@@ -4,6 +4,7 @@ import errno
 import hashlib
 import json
 import math
+import re
 import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -165,19 +166,46 @@ def _optional_json_boolean(body: dict[str, Any], field: str) -> bool | None:
     return _json_boolean(body, field) if field in body else None
 
 
+_LOOPBACK_HOST_AUTHORITY = re.compile(
+    r"(127\.0\.0\.1|localhost|\[::1\])(?::([0-9]{1,5}))?", re.ASCII | re.IGNORECASE
+)
+
+
 def is_loopback_host(host: str) -> bool:
     hostname = host.strip().lower()
     return hostname in {"127.0.0.1", "localhost", "::1", "[::1]"}
 
 
+def loopback_authority(value: str) -> tuple[str, int] | None:
+    """Parse a single loopback HTTP Host authority (hostname + optional port)."""
+    match = _LOOPBACK_HOST_AUTHORITY.fullmatch(value)
+    if match is None:
+        return None
+    port = int(match.group(2) or 80)
+    if not 1 <= port <= 65535:
+        return None
+    return match.group(1).lower(), port
+
+
 def is_loopback_origin(origin: str | None) -> bool:
-    if not origin:
+    if origin is None:
         return True
+    if not origin or origin != origin.strip():
+        return False
     try:
         parsed = urlparse(origin)
     except ValueError:
         return False
-    return parsed.scheme in {"http", "https"} and is_loopback_host(parsed.hostname or "")
+    return (
+        parsed.scheme in {"http", "https"}
+        and parsed.username is None
+        and parsed.password is None
+        and parsed.path in {"", "/"}
+        and not parsed.params
+        and not parsed.query
+        and not parsed.fragment
+        and loopback_authority(parsed.netloc) is not None
+    )
 
 
 def cors_response_headers(origin: str | None) -> dict[str, str]:
@@ -510,6 +538,19 @@ class StatusSurfaceRequestMixin(ExtensionPresentationRequestMixin):
         )
 
     def _handle_reward_dry_run(self) -> None:
+        if not is_loopback_host(str(self.server.server_address[0])) or not is_loopback_origin(
+            self.headers.get("Origin")
+        ):
+            self._send_json(
+                {
+                    "ok": False,
+                    "dry_run": True,
+                    "appended": False,
+                    "error": "reward dry-run only accepts loopback browser origins",
+                },
+                status=403,
+            )
+            return
         try:
             body = self._read_json_body()
             payload = self._reward_dry_run_payload(body)
@@ -798,6 +839,20 @@ class StatusSurfaceRequestMixin(ExtensionPresentationRequestMixin):
         }
 
     def _handle_configure_goal_dry_run(self) -> None:
+        if not is_loopback_host(str(self.server.server_address[0])) or not is_loopback_origin(
+            self.headers.get("Origin")
+        ):
+            self._send_json(
+                {
+                    "ok": False,
+                    "dry_run": True,
+                    "execute": False,
+                    "written": False,
+                    "error": "control-plane dry-run only accepts loopback browser origins",
+                },
+                status=403,
+            )
+            return
         try:
             payload = self._configure_goal_payload(self._read_json_body(), apply=False, execute=False)
         except Exception as exc:  # noqa: BLE001 - preserve validation diagnostics for the local UI.
@@ -879,6 +934,15 @@ class StatusSurfaceRequestMixin(ExtensionPresentationRequestMixin):
                 {
                     "ok": False,
                     "error": "review material reads require a loopback status server",
+                },
+                status=403,
+            )
+            return
+        if not is_loopback_origin(self.headers.get("Origin")):
+            self._send_json(
+                {
+                    "ok": False,
+                    "error": "review material reads only accept loopback browser origins",
                 },
                 status=403,
             )
@@ -1011,14 +1075,38 @@ class StatusSurfaceRequestMixin(ExtensionPresentationRequestMixin):
 class StatusRequestHandler(StatusSurfaceRequestMixin, BaseHTTPRequestHandler):
     server: StatusHTTPServer
 
-    def _send_json(self, payload: dict[str, Any], *, status: int = 200) -> None:
+    def parse_request(self) -> bool:
+        if not super().parse_request():
+            return False
+        hosts = self.headers.get_all("Host", [])
+        origins = self.headers.get_all("Origin", [])
+        if len(hosts) != 1 or loopback_authority(hosts[0]) is None or len(origins) > 1:
+            self._send_json(
+                {
+                    "ok": False,
+                    "error": "LoopX status server requires a loopback Host header.",
+                },
+                status=403,
+                include_cors=False,
+            )
+            return False
+        return True
+
+    def _send_json(
+        self,
+        payload: dict[str, Any],
+        *,
+        status: int = 200,
+        include_cors: bool = True,
+    ) -> None:
         body = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
-        for key, value in cors_response_headers(self.headers.get("Origin")).items():
-            self.send_header(key, value)
+        if include_cors:
+            for key, value in cors_response_headers(self.headers.get("Origin")).items():
+                self.send_header(key, value)
         send_http_response(self, body)
 
     def do_OPTIONS(self) -> None:
@@ -1131,12 +1219,18 @@ class StatusRequestHandler(StatusSurfaceRequestMixin, BaseHTTPRequestHandler):
                     status=400,
                 )
                 return
-            if readiness is not None and (
-                not is_loopback_host(str(self.server.server_address[0]))
-                or not is_loopback_origin(self.headers.get("Origin"))
+            if not is_loopback_host(str(self.server.server_address[0])) or not is_loopback_origin(
+                self.headers.get("Origin")
             ):
                 self._send_json(
-                    {"ok": False, "error": "readiness requires loopback access"},
+                    {
+                        "ok": False,
+                        "error": (
+                            "readiness requires loopback access"
+                            if readiness is not None
+                            else "status server only accepts loopback browser origins"
+                        ),
+                    },
                     status=403,
                 )
                 return
@@ -1156,6 +1250,17 @@ class StatusRequestHandler(StatusSurfaceRequestMixin, BaseHTTPRequestHandler):
                     "status_url": self.server.status_path,
                 },
                 status=404,
+            )
+            return
+        if not is_loopback_host(str(self.server.server_address[0])) or not is_loopback_origin(
+            self.headers.get("Origin")
+        ):
+            self._send_json(
+                {
+                    "ok": False,
+                    "error": "status reads only accept loopback browser origins",
+                },
+                status=403,
             )
             return
 
@@ -1256,10 +1361,10 @@ def serve_status(
     enable_goal_subagent_configuration: bool = False,
 ) -> None:
     normalized_path = normalize_status_path(status_path)
-    if enable_reward_write_api and not is_loopback_host(host):
-        raise ValueError("--enable-reward-write-api requires a loopback --host such as 127.0.0.1")
-    if enable_control_plane_write_api and not is_loopback_host(host):
-        raise ValueError("--enable-control-plane-write-api requires a loopback --host such as 127.0.0.1")
+    if not is_loopback_host(host):
+        raise ValueError(
+            "loopx serve-status requires a loopback --host such as 127.0.0.1"
+        )
     server = StatusHTTPServer((host, port), StatusRequestHandler)
     server.registry_path = registry_path
     server.runtime_root_override = runtime_root_override

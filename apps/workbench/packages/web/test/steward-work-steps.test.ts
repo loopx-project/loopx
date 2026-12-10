@@ -11,6 +11,7 @@ import {
   groupStewardWorkSteps,
   isNoiseStatusLabel,
   pickLatestStatusLabel,
+  resolveActiveWorkSummary,
   resolveStewardProgressLabel,
 } from '../src/loopx/steward-work-steps.js';
 import { StewardWorkSteps } from '../src/components/StewardWorkSteps.js';
@@ -88,7 +89,7 @@ test('denoises 16 noisy protocol-ack status lines across zh/en/ja into a single 
   // Only noise while live falls back to a calm working label; when not live it stays null.
   assert.equal(
     resolveStewardProgressLabel({ statusSteps: ['Agent 已开始处理', 'Agent 已收到消息'], workSteps: [], live: true }),
-    '正在处理',
+    '处理中',
   );
   assert.equal(
     resolveStewardProgressLabel({ statusSteps: ['Agent 已开始处理', 'Agent 已收到消息'], workSteps: [], live: false }),
@@ -107,6 +108,8 @@ test('humanizes raw shell commands, regex searches, long filenames and Steward t
     exit_code: 0,
   });
   assert.equal(skillRead.title, '读取 SKILL.md');
+  assert.equal(skillRead.activityKind, 'read');
+  assert.equal(skillRead.isShellCommand, true);
   assert.equal(skillRead.rawDetail, 'cat [local-path]/skills/loopx-project/SKILL.md');
 
   const redactedCat = formatWorkStepDisplay({
@@ -140,6 +143,8 @@ test('humanizes raw shell commands, regex searches, long filenames and Steward t
     exit_code: 0,
   });
   assert.equal(rgRegex.title, '检索 Goal 相关内容');
+  assert.equal(rgRegex.activityKind, 'search');
+  assert.equal(rgRegex.isShellCommand, true);
   assert.equal(rgRegex.rawDetail, "rg -n 'Goal|完成|阻塞|待验收' [local-path]");
 
   const gitStatus = formatWorkStepDisplay({
@@ -160,8 +165,20 @@ test('humanizes raw shell commands, regex searches, long filenames and Steward t
     detail: '{"scope":"goals"}',
   });
   assert.equal(managerRead.title, '读取管家状态');
+  assert.equal(managerRead.activityKind, 'read');
+  assert.equal(managerRead.isShellCommand, false);
   assert.equal(managerRead.groupKey, 'tool:manager_read');
   assert.equal(managerRead.mergeable, true);
+
+  const genericTool = formatWorkStepDisplay({
+    id: 's-tool',
+    kind: 'tool',
+    state: 'completed',
+    title: 'mcp · custom_dispatch',
+    detail: '{"ok":true}',
+  });
+  assert.equal(genericTool.activityKind, 'tool');
+  assert.equal(genericTool.isShellCommand, false);
 
   const longFile = '2026-12-03T16-34-33-918Z-steward-daily-summary-and-handoff-notes.md';
   const longRead = formatWorkStepDisplay({
@@ -207,7 +224,7 @@ test('aggregates consecutive identical read-only tools without ever merging a fa
   assert.equal(groups[2]!.state, 'completed');
 });
 
-test('StewardWorkSteps renders a single-line status bar, compact timeline without liveOnly/exit-0 noise, and on-demand command preview', async () => {
+test('StewardWorkSteps renders a ThreadView-aligned borderless progress line, hairline timeline, elapsed time and on-demand command preview', async () => {
   const steps: ManagerWorkStep[] = [
     { id: 't1', kind: 'tool', state: 'completed', title: 'loopx · loopx_manager_read', detail: '{"scope":"goals"}' },
     { id: 't2', kind: 'tool', state: 'completed', title: 'loopx · loopx_manager_read', detail: '{"scope":"todos"}' },
@@ -224,21 +241,39 @@ test('StewardWorkSteps renders a single-line status bar, compact timeline withou
     'Agent 返回了处理状态',
   ];
 
+  // resolveActiveWorkSummary picks the running step when live and yields empty when idle.
+  const liveGroups = groupStewardWorkSteps(steps, true);
+  assert.deepEqual(resolveActiveWorkSummary(liveGroups, statusSteps, true), {
+    activeCount: 1,
+    activeTitle: '读取 2026-12-03T16-34-33-918Z-steward-long-report-archive.md',
+  });
+  assert.deepEqual(resolveActiveWorkSummary(liveGroups, statusSteps, false), {
+    activeCount: 0,
+    activeTitle: '',
+  });
+
   let renderer: ReactTestRenderer | undefined;
   try {
     await act(async () => {
       renderer = create(createElement(StewardWorkSteps, { statusSteps, steps, live: true }));
     });
 
-    // Collapsed: single summary button, no panel, no vertical status spam.
+    // Collapsed while live with active running step: ThreadView-style "处理中 · 运行中：<step> · 1 步失败".
     const trigger = renderer!.root.findByProps({ 'data-steward-progress-bar': 'steps' });
     assert.equal(trigger.props['aria-expanded'], false);
-    assert.equal(textOf(trigger.children), '正在执行命令 · 已执行 6 步 · 1 步失败');
+    assert.match(trigger.props.className, /\bwork-toggle\b/);
+    assert.equal(renderer!.root.findAllByProps({ className: 'steward-work-breath-dot' }).length, 1);
+    assert.equal(
+      textOf(trigger.children),
+      '处理中· 运行中：读取 2026-12-03T16-34-33-918Z-steward-long-report-archive.md· 1 步失败',
+    );
     assert.equal(renderer!.root.findAllByProps({ 'data-steward-steps-panel': 'true' }).length, 0);
 
-    // Expand timeline.
+    // Expand timeline: header switches to step count and renders hairline .work-body without card chrome.
     await act(async () => { trigger.props.onClick(); });
+    assert.equal(textOf(trigger.children), '处理中· 6 步· 1 步失败');
     const panel = renderer!.root.findByProps({ 'data-steward-steps-panel': 'true' });
+    assert.match(panel.props.className, /\bwork-body\b/);
     const panelText = textOf(panel.children);
 
     // No liveOnly subtitle, no numbered <ol>, no repeated "已结束" / "退出码 0".
@@ -252,33 +287,57 @@ test('StewardWorkSteps renders a single-line status bar, compact timeline withou
     assert.match(panelText, /读取 SKILL\.md/);
     assert.match(panelText, /检索 Goal 相关内容/);
     assert.match(panelText, /运行测试/);
-    assert.match(panelText, /失败 · 退出码 7/);
+    assert.match(panelText, /退出码 7/);
+    assert.doesNotMatch(panelText, /失败 · 退出码 7/);
     assert.doesNotMatch(panelText, /cat \[local-path\]\/SKILL\.md/);
     assert.doesNotMatch(panelText, /rg -n 'Goal\|完成\|阻塞'/);
 
-    // Click single step row to reveal its raw command in <code>.
+    // Click single shell command row to reveal raw command with ThreadView .step-command styling.
     const rgItem = renderer!.root.findByProps({ 'data-work-step': 'c2' });
     const rgBtn = rgItem.findByType('button');
     await act(async () => { rgBtn.props.onClick(); });
+    const rgPre = rgItem.findByType('pre');
+    assert.match(rgPre.props.className, /\bstep-command\b/);
     const codeNodes = rgItem.findAllByType('code');
     assert.equal(codeNodes.length, 1);
     assert.equal(textOf(codeNodes[0]!.children), "rg -n 'Goal|完成|阻塞' [local-path]");
 
-    // Click merged group row to reveal its individual sub-calls.
+    // Click merged tool group row to reveal its individual sub-calls (without .step-command prefix).
     const mgrGroup = renderer!.root.findByProps({ 'data-work-step-group': 'tool:manager_read' });
     await act(async () => { mgrGroup.findByType('button').props.onClick(); });
     assert.equal(mgrGroup.findAllByProps({ 'data-work-step': 't1' }).length, 1);
     assert.equal(mgrGroup.findAllByProps({ 'data-work-step': 't2' }).length, 1);
+    assert.doesNotMatch(mgrGroup.findAllByType('pre')[0]!.props.className, /\bstep-command\b/);
     assert.match(textOf(mgrGroup.children), /\{"scope":"goals"\}/);
     assert.match(textOf(mgrGroup.children), /\{"scope":"todos"\}/);
 
-    // When stream drops (!live), the running step visibly marks itself as Outcome unconfirmed.
+    // When stream drops (!live) while a step is still running, mark Outcome unconfirmed.
     await act(async () => {
       renderer!.update(createElement(StewardWorkSteps, { statusSteps, steps, live: false }));
     });
+    assert.equal(renderer!.root.findAllByProps({ className: 'steward-work-breath-dot' }).length, 0);
     const unconfirmedItem = renderer!.root.findByProps({ 'data-work-step': 'c4' });
     assert.match(textOf(unconfirmedItem.children), /结果未确认/);
-    assert.match(textOf(renderer!.root.findByProps({ 'data-steward-progress-bar': 'steps' }).children), /结果未确认 · 已执行 6 步 · 1 步失败/);
+    assert.equal(
+      textOf(renderer!.root.findByProps({ 'data-steward-progress-bar': 'steps' }).children),
+      '结果未确认· 6 步· 1 步失败',
+    );
+
+    // When all steps settle cleanly with start/end timestamps, render ThreadView "用时 23 秒 · 6 步 · 1 步失败".
+    const settledSteps = steps.map(step => (step.state === 'running' ? { ...step, state: 'completed' as const, exit_code: 0 } : step));
+    await act(async () => {
+      renderer!.update(createElement(StewardWorkSteps, {
+        statusSteps,
+        steps: settledSteps,
+        live: false,
+        startedAt: '2026-12-08T01:00:00.000Z',
+        endedAt: '2026-12-08T01:00:23.000Z',
+      }));
+    });
+    assert.equal(
+      textOf(renderer!.root.findByProps({ 'data-steward-progress-bar': 'steps' }).children),
+      '用时 23 秒· 6 步· 1 步失败',
+    );
   } finally {
     await act(async () => renderer?.unmount());
   }
@@ -325,5 +384,97 @@ test('English locale formats progress summary and humanized steps cleanly', () =
     assert.equal(search.title, 'Search for Goal');
   } finally {
     setLocale('zh');
+  }
+});
+
+test('0-step sending/streaming/stopping progress labels work across zh/en/ja and render ThreadView-aligned elapsed bar', async () => {
+  const expectedByLocale = [
+    ['zh', '正在发送给管家…', '正在思考…', '正在停止…'],
+    ['en', 'Sending to steward…', 'Thinking…', 'Stopping…'],
+    ['ja', '執事へ送信中…', '思考中…', '停止しています…'],
+  ] as const;
+
+  for (const [loc, sending, thinking, stopping] of expectedByLocale) {
+    setLocale(loc);
+    try {
+      assert.equal(resolveStewardProgressLabel({ statusSteps: [], workSteps: [], live: true, turnState: 'sending' }), sending);
+      assert.equal(resolveStewardProgressLabel({ statusSteps: [], workSteps: [], live: true, turnState: 'streaming' }), thinking);
+      assert.equal(resolveStewardProgressLabel({ statusSteps: [], workSteps: [], live: true, stopping: true, turnState: 'stopping' }), stopping);
+    } finally {
+      setLocale('zh');
+    }
+  }
+
+  let renderer: ReactTestRenderer | undefined;
+  try {
+    const startedAt = new Date(Date.now() - 18_200).toISOString();
+
+    // 1) 0-step sending state renders breathing dot + direct sending phase + elapsed duration.
+    await act(async () => {
+      renderer = create(createElement(StewardWorkSteps, {
+        statusSteps: [],
+        steps: [],
+        live: true,
+        turnState: 'sending',
+        startedAt,
+      }));
+    });
+    const sendingBar = renderer!.root.findByProps({ 'data-steward-progress-bar': 'status-only' });
+    assert.equal(sendingBar.props['data-turn-state'], 'sending');
+    assert.match(sendingBar.props.className, /\bwork-toggle\b/);
+    assert.equal(renderer!.root.findAllByProps({ className: 'steward-work-breath-dot' }).length, 1);
+    assert.match(textOf(sendingBar.children), /^正在发送给管家… · 1[89] 秒$/);
+
+    // 2) 0-step streaming state (e.g. reopened active_turn before SSE replay) renders thinking + elapsed.
+    await act(async () => {
+      renderer!.update(createElement(StewardWorkSteps, {
+        statusSteps: [],
+        steps: [],
+        live: true,
+        turnState: 'streaming',
+        startedAt,
+      }));
+    });
+    const thinkingBar = renderer!.root.findByProps({ 'data-steward-progress-bar': 'status-only' });
+    assert.equal(thinkingBar.props['data-turn-state'], 'streaming');
+    assert.match(textOf(thinkingBar.children), /^正在思考… · 1[89] 秒$/);
+
+    // 3) 0-step stopping state renders stopping + elapsed.
+    await act(async () => {
+      renderer!.update(createElement(StewardWorkSteps, {
+        statusSteps: [],
+        steps: [],
+        live: true,
+        stopping: true,
+        turnState: 'stopping',
+        startedAt,
+      }));
+    });
+    const stoppingBar = renderer!.root.findByProps({ 'data-steward-progress-bar': 'status-only' });
+    assert.equal(stoppingBar.props['data-turn-state'], 'stopping');
+    assert.match(textOf(stoppingBar.children), /^正在停止… · 1[89] 秒$/);
+
+    // 4) Once steps arrive, switches cleanly into ThreadView-aligned steps trigger with elapsed time.
+    await act(async () => {
+      renderer!.update(createElement(StewardWorkSteps, {
+        statusSteps: ['正在读取 Goal 状态'],
+        steps: [
+          { id: 's1', kind: 'tool', state: 'completed', title: 'loopx · loopx_manager_read', detail: '{}' },
+          { id: 's2', kind: 'tool', state: 'completed', title: 'loopx · loopx_manager_read', detail: '{}' },
+          { id: 's3', kind: 'command', verb: 'read', state: 'completed', title: 'README.md', detail: 'cat README.md', exit_code: 0 },
+          { id: 's4', kind: 'command', verb: 'run', state: 'running', title: 'git status', detail: 'git status' },
+        ],
+        live: true,
+        turnState: 'streaming',
+        startedAt,
+      }));
+    });
+    const trigger = renderer!.root.findByProps({ 'data-steward-progress-bar': 'steps' });
+    assert.equal(trigger.props['data-turn-state'], 'streaming');
+    assert.match(textOf(trigger.children), /^处理中 · 1[89] 秒· 运行中：检查工作区状态$/);
+    await act(async () => { trigger.props.onClick(); });
+    assert.match(textOf(trigger.children), /^处理中 · 1[89] 秒· 4 步$/);
+  } finally {
+    await act(async () => renderer?.unmount());
   }
 });

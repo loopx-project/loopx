@@ -40,6 +40,8 @@ export interface TodoUnitFoldRetentionSlice {
   todoUnitAnchors?: Map<string, TodoUnitAnchor> | undefined
   todoUnitFolds?: Map<string, TodoUnitFoldOutcome> | undefined
   todoUnitFoldsInFlight?: Map<string, Promise<TodoUnitFoldOutcome>> | undefined
+  todoUnitMetaDecisions?: Map<string, unknown> | undefined
+  counterfactualSessionRetired?: boolean | undefined
 }
 
 export interface TodoUnitPrefetchPin {
@@ -171,6 +173,7 @@ export function detectTodoUnitPrefetchInterference(
 export function clearTodoUnitSessionRetention(retained: TodoUnitFoldRetentionSlice): void {
   retained.todoUnitAnchors?.clear()
   retained.todoUnitFolds?.clear()
+  retained.todoUnitMetaDecisions?.clear()
   retained.activeTodoUnit = undefined
   retained.todoUnitContextEpoch = undefined
   retained.todoUnitStepCount = 0
@@ -194,16 +197,18 @@ export function anchorQueuedTodoUnit(params: {
   readonly agent: Agent
   readonly retained: TodoUnitFoldRetentionSlice
   readonly policy: TodoUnitFoldPolicy | undefined
+  readonly trackActiveUnit?: boolean | undefined
   readonly goalId: string
   readonly agentId: string
   readonly turnInstanceId: string
   readonly todoId?: string | undefined
 }): void {
-  if (params.policy?.enabled !== true) return
+  const foldEnabled = params.policy?.enabled === true
+  if (!foldEnabled && params.trackActiveUnit !== true) return
   const contextEpoch = params.retained.todoUnitContextEpoch
     ??= `dsh:${params.agent.session.header.id}:${randomUUID()}`
   const startStepIndex = params.retained.todoUnitStepCount ?? 0
-  const anchor = params.todoId !== undefined
+  const anchor = foldEnabled && params.todoId !== undefined
     ? anchorTodoUnitOnSession(params.agent, params.retained, params.policy, {
       todoId: params.todoId,
       turnInstanceId: params.turnInstanceId,

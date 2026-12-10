@@ -248,10 +248,19 @@ def test_http_preparation_requires_current_preview_and_reads_original_binding(st
         code, readback = request(base)
         assert code == 200
         row = next(row for row in readback["connections"] if row["binding_id"] == binding["binding_id"])
-        assert row["managed_steward"] == {"available": True, "prepared": True, "scheduling_enabled": False,
+        managed_steward = row["managed_steward"]
+        assert {k: v for k, v in managed_steward.items() if k != "presets"} == {
+            "available": True, "prepared": True, "scheduling_enabled": False,
             "goal_active": True, "monitor": None,
             "report": {"available": True, "configured": False, "enabled": False},
-            "goal_id": applied["actor"]["goal_id"], "agent_id": "steward", "session_id": sid}
+            "goal_id": applied["actor"]["goal_id"], "agent_id": "steward", "session_id": sid,
+        }
+        assert [p["preset_id"] for p in managed_steward["presets"]] == [
+            "steward-portfolio-watch",
+            "steward-delegation-followthrough",
+            "steward-stalled-pr-followthrough",
+        ]
+        assert all(p["default_enabled"] is True and p["enabled"] is False for p in managed_steward["presets"])
         assert store.messages(sid) == before_history and capture.read_bytes() == before_calls
         assert request(route, {**body, "plan_id": preview["plan"]["plan_id"]})[1]["idempotent"]
         monitor_route = route + "/monitor"

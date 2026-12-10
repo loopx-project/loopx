@@ -3,13 +3,19 @@ import {
   STEWARD_NOISE_STATUS_LABELS,
   stripStewardStatusActorPrefix,
 } from '../i18n/steward-status-noise';
+import type { ManagerTurnState } from './manager';
 import type { ManagerWorkStep } from './manager-steps';
 
 export type WorkStepVisualState = 'running' | 'completed' | 'failed' | 'unknown';
+export type WorkStepActivityKind = 'read' | 'search' | 'execute' | 'edit' | 'tool';
 
 export interface FormattedWorkStep {
   step: ManagerWorkStep;
   title: string;
+  /** Activity icon kind shared with ThreadView's ActivityIcon. */
+  activityKind: WorkStepActivityKind;
+  /** True when rawDetail is a shell command (rendered with `$ ` prefix in StepDetail). */
+  isShellCommand: boolean;
   /** Raw command, query or tool detail revealed on click. */
   rawDetail: string | null;
   /** Complete original target when a long filename is clamped in the single-line row and not repeated inside rawDetail. */
@@ -23,6 +29,7 @@ export interface StewardWorkStepGroup {
   id: string;
   groupKey: string;
   title: string;
+  activityKind: WorkStepActivityKind;
   state: WorkStepVisualState;
   exitCode?: number;
   items: FormattedWorkStep[];
@@ -94,13 +101,16 @@ export function resolveStewardProgressLabel({
   workSteps = [],
   live,
   stopping = false,
+  turnState,
 }: {
   statusSteps?: readonly string[];
   workSteps?: readonly ManagerWorkStep[];
   live: boolean;
   stopping?: boolean;
+  turnState?: ManagerTurnState;
 }): string | null {
-  if (stopping) return t('loopx.stopping');
+  if (stopping || turnState === 'stopping') return t('loopx.stopping');
+  if (turnState === 'sending') return t('loopx.stewardSending');
   if (!live) {
     if (workSteps.some(step => step.state === 'running')) {
       return t('loopx.workSteps.unknown');
@@ -115,6 +125,9 @@ export function resolveStewardProgressLabel({
   }
   if (statusSteps.length > 0) {
     return t('loopx.workSteps.working');
+  }
+  if (turnState === 'streaming') {
+    return t('loopx.stewardThinking');
   }
   return null;
 }
@@ -289,7 +302,9 @@ function extractFirstPathArg(args: readonly string[]): string | null {
   return null;
 }
 
-function formatShellCommand(rawCommand: string): { title: string; mergeable: boolean; groupKey: string } | null {
+function formatShellCommand(
+  rawCommand: string,
+): { title: string; activityKind: WorkStepActivityKind; mergeable: boolean; groupKey: string } | null {
   const unwrapped = unwrapShellPrefix(rawCommand);
   const tokens = splitShellTokens(unwrapped);
   if (tokens.length === 0) return null;
@@ -300,45 +315,45 @@ function formatShellCommand(rawCommand: string): { title: string; mergeable: boo
     const operand = extractReadOperand(bin, args);
     const filename = operand ? extractReadableFilename(operand) : null;
     const title = filename ? t('loopx.workSteps.actionRead', filename) : t('loopx.workSteps.actionReadFile');
-    return { title, mergeable: true, groupKey: `read:${filename ?? 'file'}` };
+    return { title, activityKind: 'read', mergeable: true, groupKey: `read:${filename ?? 'file'}` };
   }
 
   if (['rg', 'grep', 'egrep', 'fgrep', 'ag', 'ack'].includes(bin)) {
     const pattern = extractSearchPattern(args);
     const title = humanizeSearchQuery(pattern ?? '');
-    return { title, mergeable: true, groupKey: `search:${title}` };
+    return { title, activityKind: 'search', mergeable: true, groupKey: `search:${title}` };
   }
 
   if (['ls', 'll', 'tree', 'find', 'fd'].includes(bin)) {
     const dirArg = extractFirstPathArg(args);
     const name = dirArg ? extractReadableFilename(dirArg) : null;
     const title = name ? t('loopx.workSteps.actionList', name) : t('loopx.workSteps.actionListDir');
-    return { title, mergeable: true, groupKey: `list:${name ?? 'dir'}` };
+    return { title, activityKind: 'search', mergeable: true, groupKey: `list:${name ?? 'dir'}` };
   }
 
   if (bin === 'git') {
     const sub = (args.find(a => !a.startsWith('-')) ?? '').toLowerCase();
     if (sub === 'status') {
       const title = t('loopx.workSteps.actionCheckWorkspace');
-      return { title, mergeable: true, groupKey: 'git:status' };
+      return { title, activityKind: 'execute', mergeable: true, groupKey: 'git:status' };
     }
     if (sub === 'diff') {
       const title = t('loopx.workSteps.actionGitDiff');
-      return { title, mergeable: true, groupKey: 'git:diff' };
+      return { title, activityKind: 'execute', mergeable: true, groupKey: 'git:diff' };
     }
     if (sub === 'log' || sub === 'show') {
       const title = t('loopx.workSteps.actionGitLog');
-      return { title, mergeable: true, groupKey: 'git:log' };
+      return { title, activityKind: 'execute', mergeable: true, groupKey: 'git:log' };
     }
     if (sub === 'branch' || sub === 'rev-parse' || sub === 'worktree') {
       const title = t('loopx.workSteps.actionGitBranch');
-      return { title, mergeable: true, groupKey: 'git:branch' };
+      return { title, activityKind: 'execute', mergeable: true, groupKey: 'git:branch' };
     }
     if (sub === 'grep') {
       const idx = args.indexOf(sub);
       const pattern = extractSearchPattern(args.slice(idx + 1));
       const title = humanizeSearchQuery(pattern ?? '');
-      return { title, mergeable: true, groupKey: `search:${title}` };
+      return { title, activityKind: 'search', mergeable: true, groupKey: `search:${title}` };
     }
   }
 
@@ -346,50 +361,53 @@ function formatShellCommand(rawCommand: string): { title: string; mergeable: boo
     const sub = (args.find(a => !a.startsWith('-')) ?? '').toLowerCase();
     if (sub === 'status') {
       const title = t('loopx.workSteps.actionReadLoopxStatus');
-      return { title, mergeable: true, groupKey: 'loopx:status' };
+      return { title, activityKind: 'read', mergeable: true, groupKey: 'loopx:status' };
     }
   }
 
   const lower = unwrapped.toLowerCase();
   if (/\b(?:pytest|vitest|jest)\b|\b(?:npm|pnpm|yarn)\s+(?:run\s+)?test\b|\b(?:node|tsx)\s+--test\b|\b(?:cargo|go)\s+test\b/.test(lower)) {
     const title = t('loopx.workSteps.actionRunTests');
-    return { title, mergeable: false, groupKey: 'cmd:test' };
+    return { title, activityKind: 'execute', mergeable: false, groupKey: 'cmd:test' };
   }
   if (/\b(?:npm|pnpm|yarn)\s+run\s+(?:build|typecheck)\b|\bvite\s+build\b|\btsc\b/.test(lower)) {
     const title = t('loopx.workSteps.actionBuildCheck');
-    return { title, mergeable: false, groupKey: 'cmd:build' };
+    return { title, activityKind: 'execute', mergeable: false, groupKey: 'cmd:build' };
   }
 
   return null;
 }
 
-const KNOWN_TOOL_KEYS: ReadonlyArray<[RegExp, () => string, string, boolean]> = [
-  [/(?:^|[_.-])manager[_.-]read$/i, () => t('loopx.workSteps.toolManagerRead'), 'tool:manager_read', true],
-  [/(?:^|[_.-])manager[_.-]write$/i, () => t('loopx.workSteps.toolManagerWrite'), 'tool:manager_write', false],
-  [/(?:^|[_.-])goal[_.-]status$/i, () => t('loopx.workSteps.toolGoalStatus'), 'tool:goal_status', true],
-  [/(?:^|[_.-])goal[_.-]read$/i, () => t('loopx.workSteps.toolGoalRead'), 'tool:goal_read', true],
-  [/(?:^|[_.-])sessions?[_.-]find$/i, () => t('loopx.workSteps.toolSessionsFind'), 'tool:sessions_find', true],
-  [/(?:^|[_.-])sessions?[_.-]read$/i, () => t('loopx.workSteps.toolSessionsRead'), 'tool:sessions_read', true],
-  [/(?:^|[_.-])todos?[_.-](?:list|read)$/i, () => t('loopx.workSteps.toolTodoRead'), 'tool:todo_read', true],
-  [/(?:^|[_.-])memory[_.-]recall$/i, () => t('loopx.workSteps.toolMemoryRecall'), 'tool:memory_recall', true],
+const KNOWN_TOOL_KEYS: ReadonlyArray<[RegExp, () => string, string, boolean, WorkStepActivityKind]> = [
+  [/(?:^|[_.-])manager[_.-]read$/i, () => t('loopx.workSteps.toolManagerRead'), 'tool:manager_read', true, 'read'],
+  [/(?:^|[_.-])manager[_.-]write$/i, () => t('loopx.workSteps.toolManagerWrite'), 'tool:manager_write', false, 'edit'],
+  [/(?:^|[_.-])goal[_.-]status$/i, () => t('loopx.workSteps.toolGoalStatus'), 'tool:goal_status', true, 'read'],
+  [/(?:^|[_.-])goal[_.-]read$/i, () => t('loopx.workSteps.toolGoalRead'), 'tool:goal_read', true, 'read'],
+  [/(?:^|[_.-])sessions?[_.-]find$/i, () => t('loopx.workSteps.toolSessionsFind'), 'tool:sessions_find', true, 'search'],
+  [/(?:^|[_.-])sessions?[_.-]read$/i, () => t('loopx.workSteps.toolSessionsRead'), 'tool:sessions_read', true, 'read'],
+  [/(?:^|[_.-])todos?[_.-](?:list|read)$/i, () => t('loopx.workSteps.toolTodoRead'), 'tool:todo_read', true, 'read'],
+  [/(?:^|[_.-])memory[_.-]recall$/i, () => t('loopx.workSteps.toolMemoryRecall'), 'tool:memory_recall', true, 'search'],
 ];
 
-function formatToolStep(rawTitle: string): { title: string; groupKey: string; mergeable: boolean } {
+function formatToolStep(
+  rawTitle: string,
+): { title: string; groupKey: string; mergeable: boolean; activityKind: WorkStepActivityKind } {
   const parts = rawTitle.split(/\s*·\s*|\//).map(s => s.trim()).filter(Boolean);
   const toolName = parts[parts.length - 1] ?? rawTitle.trim();
-  for (const [pattern, label, groupKey, mergeable] of KNOWN_TOOL_KEYS) {
+  for (const [pattern, label, groupKey, mergeable, activityKind] of KNOWN_TOOL_KEYS) {
     if (pattern.test(toolName)) {
-      return { title: label(), groupKey, mergeable };
+      return { title: label(), groupKey, mergeable, activityKind };
     }
   }
   if (!toolName) {
     const fallback = t('loopx.workSteps.untitled');
-    return { title: fallback, groupKey: `tool:${fallback}`, mergeable: true };
+    return { title: fallback, groupKey: `tool:${fallback}`, mergeable: true, activityKind: 'tool' };
   }
   return {
     title: t('loopx.workSteps.actionToolCall', toolName),
     groupKey: `tool:${toolName.toLowerCase()}`,
     mergeable: true,
+    activityKind: 'tool',
   };
 }
 
@@ -401,12 +419,15 @@ export function formatWorkStepDisplay(step: ManagerWorkStep): FormattedWorkStep 
   let displayTitle = rawTitle || t('loopx.workSteps.untitled');
   let groupKey = `${step.kind}:${displayTitle}`;
   let mergeable = false;
+  let activityKind: WorkStepActivityKind = 'execute';
+  const isShellCommand = step.kind === 'command';
 
   if (step.kind === 'tool') {
     const formatted = formatToolStep(rawTitle);
     displayTitle = formatted.title;
     groupKey = formatted.groupKey;
     mergeable = formatted.mergeable;
+    activityKind = formatted.activityKind;
   } else if (step.kind === 'file_change') {
     const filename = extractReadableFilename(rawTitle) ?? (rawTitle || t('loopx.workSteps.untitled'));
     displayTitle = step.count && step.count > 1
@@ -414,10 +435,12 @@ export function formatWorkStepDisplay(step: ManagerWorkStep): FormattedWorkStep 
       : t('loopx.workSteps.actionEditFile', filename);
     groupKey = `file_change:${filename}`;
     mergeable = false;
+    activityKind = 'edit';
   } else if (step.kind === 'search') {
     displayTitle = humanizeSearchQuery(rawTitle);
     groupKey = `web_search:${displayTitle}`;
     mergeable = true;
+    activityKind = 'search';
   } else if (step.kind === 'command') {
     if (step.verb === 'read') {
       const fromTitle = extractReadableFilename(rawTitle);
@@ -433,26 +456,31 @@ export function formatWorkStepDisplay(step: ManagerWorkStep): FormattedWorkStep 
         groupKey = 'read:file';
       }
       mergeable = true;
+      activityKind = 'read';
     } else if (step.verb === 'search') {
       displayTitle = humanizeSearchQuery(rawTitle);
       groupKey = `search:${displayTitle}`;
       mergeable = true;
+      activityKind = 'search';
     } else if (step.verb === 'list') {
       const name = extractReadableFilename(rawTitle);
       displayTitle = name ? t('loopx.workSteps.actionList', name) : t('loopx.workSteps.actionListDir');
       groupKey = `list:${name ?? 'dir'}`;
       mergeable = true;
+      activityKind = 'search';
     } else {
       const shell = formatShellCommand(rawTitle);
       if (shell) {
         displayTitle = shell.title;
         groupKey = shell.groupKey;
         mergeable = shell.mergeable;
+        activityKind = shell.activityKind;
       } else {
         // Keep already human-readable non-shell titles intact (e.g. "Read synthetic fixture").
         displayTitle = rawTitle || t('loopx.workSteps.untitled');
         groupKey = `command:${displayTitle}`;
         mergeable = false;
+        activityKind = 'execute';
       }
     }
   }
@@ -464,6 +492,8 @@ export function formatWorkStepDisplay(step: ManagerWorkStep): FormattedWorkStep 
   return {
     step,
     title: displayTitle,
+    activityKind,
+    isShellCommand,
     rawDetail,
     fullTarget,
     groupKey,
@@ -505,6 +535,7 @@ export function groupStewardWorkSteps(steps: readonly ManagerWorkStep[], live: b
         id: step.id,
         groupKey: formatted.groupKey,
         title: formatted.title,
+        activityKind: formatted.activityKind,
         state,
         exitCode: step.exit_code,
         items: [formatted],
@@ -513,4 +544,24 @@ export function groupStewardWorkSteps(steps: readonly ManagerWorkStep[], live: b
     }
   }
   return groups;
+}
+
+/** Resolves the active step summary for ThreadView-style collapsed live progress lines. */
+export function resolveActiveWorkSummary(
+  groups: readonly StewardWorkStepGroup[],
+  statusSteps: readonly string[],
+  live: boolean,
+): { activeCount: number; activeTitle: string } {
+  if (!live) return { activeCount: 0, activeTitle: '' };
+  const activeGroups = groups.filter(group => group.state === 'running');
+  if (activeGroups.length > 0) {
+    const activeCount = activeGroups.reduce(
+      (sum, group) => sum + group.items.filter(item => item.step.state === 'running').length,
+      0,
+    );
+    const latest = activeGroups[activeGroups.length - 1]!;
+    return { activeCount: Math.max(1, activeCount), activeTitle: latest.title };
+  }
+  const latestStatus = pickLatestStatusLabel(statusSteps);
+  return { activeCount: 0, activeTitle: latestStatus ?? '' };
 }

@@ -45,6 +45,7 @@ from ..control_plane.turn_driver import (
     run_loopx_turn_once,
 )
 from ..control_plane.turn_driver.host_input import resolve_host_input_renderer
+from ..control_plane.turn_driver.host_recovery import GenericHostRecoveryDescriptor
 from ..control_plane.turn_driver.recovery import CliStartReplay
 from ..control_plane.turn_driver.transaction import LoopXTurnResultKind
 from ..quota import spend_quota_slot
@@ -116,10 +117,14 @@ def execute_turn_run_once(
     turn_start_hook_dispatch: Mapping[str, Any] | None = None,
     native_host_runner: Callable[..., dict[str, Any]] | None = None,
     native_session_binding_resolver: Callable[[Mapping[str, Any]], dict[str, Any]] | None = None,
+    native_host_usage_readback: Callable[[], Mapping[str, Any] | None] | None = None,
     native_completion_lease_resolver: Callable[[], Mapping[str, Any]] | None = None,
     native_task_validator: Callable[[Mapping[str, Any], Mapping[str, Any]], Mapping[str, Any]] | None = None,
     recorded_execution_context: dict[str, Any] | None = None,
     cli_start_replay: CliStartReplay | None = None,
+    turn_execution_config: Mapping[str, Any] | None = None,
+    terminal_role_replay: bool = False,
+    host_recovery: GenericHostRecoveryDescriptor | None = None,
 ) -> dict[str, Any]:
     """Adapt one prepared CLI Turn plan to the bounded Turn driver."""
     execution_started = False
@@ -141,8 +146,39 @@ def execute_turn_run_once(
         )
         role_preview = bind_codex_role_preview(args, payload, project=project,
             runtime_root=runtime_root, registry_path=registry_path, has_validator=task_validator is not None,
-            goal_admission=goal_admission if args.execute else None)
+            goal_admission=goal_admission if args.execute else None,
+            terminal_role_replay=terminal_role_replay)
         selected_todo = execution_context["selected_todo"]
+        owned_validation = getattr(args, "role_task_validation", None)
+        if owned_validation is not None:
+            from .turn_host_request import read_role_task_validation
+
+            validation_todo = owned_validation["todo_id"]
+            if selected_todo.get("todo_id") != validation_todo or task_validator is None:
+                raise ValueError("the selected Todo does not match the original role validation")
+            approved_basis = owned_validation["observation"]["basis_sha256"]
+
+            def read_original_validation():
+                current = read_role_task_validation(args, registry_path=registry_path,
+                    runtime_root=runtime_root, todo_id=validation_todo)
+                if current["observation"]["basis_sha256"] != approved_basis:
+                    raise ValueError("the original role validation declaration changed")
+                return current
+
+            # The execution claim may change between preflight and the admitted
+            # plan. Fence work and its current claim after that claim is read.
+            admitted_task_basis = read_original_validation()["task_basis_sha256"]
+            validate_role_result = task_validator
+
+            def validate_owned_role_result(plan: Mapping[str, Any], result: Mapping[str, Any]) -> Mapping[str, Any]:
+                if read_original_validation()["task_basis_sha256"] != admitted_task_basis:
+                    raise ValueError("the selected role task or claim changed before validation")
+                receipt = validate_role_result(plan, result)
+                if read_original_validation()["task_basis_sha256"] != admitted_task_basis:
+                    raise ValueError("the selected role task or claim changed during validation")
+                return receipt
+
+            task_validator = validate_owned_role_result
         expected_todo_text_sha256 = execution_context["sha256"]
         initial_lease_proof = execution_context.get("task_lease_proof") or None
         initial_lease_epoch = execution_context.get("task_lease_epoch")
@@ -225,6 +261,8 @@ def execute_turn_run_once(
             replan_obligation_id=(raw_identity.get("replan_obligation_id")
                                   if isinstance(raw_identity, Mapping) else None),
             request_subject=raw_identity.get("request_subject"),
+            work_lane_obligation_id=(raw_identity.get("work_lane_obligation_id")
+                                     if isinstance(raw_identity, Mapping) else None),
         )
         persisted_effect_id = str(raw_identity.get("effect_id") or "")
         if (
@@ -343,7 +381,7 @@ def execute_turn_run_once(
                 retain_pending_completion=isinstance(payload.get("delegation_operation_locator"), Mapping),
             )
         if (
-            args.host == "generic-cli"
+            (args.host == "generic-cli" or owned_validation is not None)
             and task_validator is not None
             and initial_lease_proof
             and selected_todo.get("todo_id")
@@ -528,6 +566,8 @@ def execute_turn_run_once(
                 raise ValueError(
                     "validated_completion requires one selected todo for lifecycle writeback"
                 )
+            if owned_validation is not None:
+                read_original_validation()
             completion = write_turn_validated_completion(
                 registry_path=registry_path,
                 runtime_root_arg=runtime_root_arg,
@@ -736,12 +776,23 @@ def execute_turn_run_once(
                 execute=True,
                 source=(quota_spend_source_for_execution_context(
                     payload.get("scheduler_execution_context"),
-                ) if settlement_identity.replan_obligation_id or settlement_identity.request_subject is not None else "adapter"),
+                ) if (
+                    settlement_identity.replan_obligation_id
+                    or settlement_identity.request_subject is not None
+                    or settlement_identity.work_lane_obligation_id
+                ) else "adapter"),
                 agent_id=args.agent_id,
                 workspace_path=delivery_workspace_path,
                 replan_obligation_id=settlement_identity.replan_obligation_id,
-                turn_instance_id=(settlement_identity.turn_instance_id
-                                  if settlement_identity.replan_obligation_id or settlement_identity.request_subject is not None else None),
+                turn_instance_id=(
+                    settlement_identity.turn_instance_id
+                    if (
+                        settlement_identity.replan_obligation_id
+                        or settlement_identity.request_subject is not None
+                        or settlement_identity.work_lane_obligation_id
+                    )
+                    else None
+                ),
                 available_capabilities=args.available_capabilities,
                 scheduler_execution_context=(
                     payload.get("scheduler_execution_context")
@@ -853,6 +904,7 @@ def execute_turn_run_once(
                 operator_inbox_urgency_projector=operator_inbox_urgency_projector,
                 turn_start_hook_dispatch=turn_start_hook_dispatch, goal_ref=goal_ref,
                 fresh_dispatch=dispatch_operation is not None,
+                native_in_process_host=bool(args.host == "oar" and native_host_runner is not None),
             )
             if dispatch_operation is not None:
                 current = launch["current"]
@@ -877,7 +929,11 @@ def execute_turn_run_once(
                 semantic_replan_capability_guard=capability_guard,
                 quota_spend_source=(
                     quota_spend_source_for_execution_context(payload.get("scheduler_execution_context"))
-                    if settlement_identity.replan_obligation_id or settlement_identity.request_subject is not None
+                    if (
+                        settlement_identity.replan_obligation_id
+                        or settlement_identity.request_subject is not None
+                        or settlement_identity.work_lane_obligation_id
+                    )
                     else None
                 ),
                 goal_ref=goal_ref,
@@ -909,6 +965,23 @@ def execute_turn_run_once(
         )
         dispatch_operation = wiring.dispatch_operation
 
+        from ..capabilities.turn_execution_config import resolve_turn_execution_config_for_goal
+
+        resolved_exec_config = (
+            dict(turn_execution_config)
+            if isinstance(turn_execution_config, Mapping)
+            else resolve_turn_execution_config_for_goal(
+                cli_fold_mode=getattr(args, "fold_mode", None),
+                cli_semantic_unit_fold=getattr(args, "semantic_unit_fold_json", None),
+                cli_research_mode=getattr(args, "research_mode", None),
+                cli_research_mode_json=getattr(args, "research_mode_json", None),
+                registry_path=registry_path,
+                goal_id=args.goal_id,
+            )
+        )
+        effective_semantic_unit_fold = resolved_exec_config.get("semantic_unit_fold")
+        effective_research_mode = resolved_exec_config.get("research_mode")
+
         execution_started = bool(args.execute)
         result = run_loopx_turn_once(
             payload,
@@ -916,8 +989,9 @@ def execute_turn_run_once(
             require_decision_capture=True,
             host_argv=raw_argv,
             host_adapter_request_schema=getattr(args, "host_adapter_request_schema", None),
+            host_recovery=host_recovery,
             host_runner=wiring.host_runner,
-            host_usage_readback=wiring.read_host_usage if wiring.observe_codex_usage else None,
+            host_usage_readback=wiring.read_host_usage if wiring.observe_codex_usage else native_host_usage_readback,
             session_binding_resolver=wiring.session_binding_resolver,
             project=project,
             runtime_root=runtime_root,
@@ -929,6 +1003,7 @@ def execute_turn_run_once(
             and bool(getattr(args, "resume_turn_key", None)),
             explicit_replay=bool(getattr(args, "resume_turn_key", None)),
             cli_start_replay=cli_start_replay,
+            terminal_role_replay=terminal_role_replay,
             task_validator=task_validator,
             settlement_admission=wiring.settlement_admission,
             defer_progress_settlement=wiring.defer_progress_settlement,
@@ -947,6 +1022,9 @@ def execute_turn_run_once(
             post_settlement=(configured_post_settlement(
                 payload, registry_path=registry_path, goal_id=args.goal_id, agent_id=args.agent_id,
                 runtime_root=runtime_root, project=project, context_strategy_config=wiring.strategy_config,
+                research_mode_config=(
+                    effective_research_mode if isinstance(effective_research_mode, Mapping) else {}
+                ),
             ) if args.execute else None),
             admit_start=wiring.admit_managed_start if args.execute else None,
             confirm_start=wiring.confirm_managed_start if args.execute else None,
@@ -960,10 +1038,14 @@ def execute_turn_run_once(
             ) if args.host in {"codex-cli", "dsh"} else None),
             epoch_prefetch=getattr(args, "epoch_prefetch_json", None),
             quiet_turn=wiring.quiet_turn_option,
-            semantic_unit_fold=getattr(args, "semantic_unit_fold_json", None),
+            semantic_unit_fold=(
+                effective_semantic_unit_fold
+                if isinstance(effective_semantic_unit_fold, Mapping)
+                else None
+            ),
             host_input_renderer=resolve_host_input_renderer(args.host, options=vars(args)),
         )
-        return finalize_turn_run_once_result(
+        finalized = finalize_turn_run_once_result(
             result,
             args=args,
             payload=payload,
@@ -978,6 +1060,9 @@ def execute_turn_run_once(
             writeback_abort_metadata=writeback_abort_metadata,
             run_once_module=_sys.modules[__name__],
         )
+        if resolved_exec_config.get("active") is True and isinstance(finalized, dict):
+            finalized["turn_execution_config"] = dict(resolved_exec_config["projection"])
+        return finalized
     except Exception as exc:  # noqa: BLE001 - CLI boundary renders typed JSON failure
         return build_turn_run_once_exception_payload(
             exc,

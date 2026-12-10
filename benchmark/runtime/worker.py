@@ -1146,9 +1146,15 @@ def run_once(env: dict[str, str], *, codex_controller_worker_preview: str | None
                         finally:
                             work_wall_seconds += max(0.0, time.monotonic() - work_started)
                 if stage == "plan" and receipt["ok"]:
-                    from benchmark.runtime.planning import task_plan_packet, validate_plan_readback
+                    from benchmark.runtime.planning import (
+                        parse_planning_result_payload,
+                        task_plan_packet,
+                        validate_plan_readback,
+                    )
 
-                    result = read_json((wake / "planning-result.json").read_text())
+                    result = parse_planning_result_payload(
+                        (wake / "planning-result.json").read_text(encoding="utf-8")
+                    )
                     receipt["planning"] = validate_plan_readback(
                         result, planning_before, task_plan_packet(env, loopx_command(env)),
                     )

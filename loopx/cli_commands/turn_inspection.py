@@ -11,6 +11,7 @@ from ..control_plane.runtime.runtime_projection_route import resolve_goal_comman
 from ..control_plane.runtime.status_projection_cache import (
     resolve_status_projection_cache_runtime_root,
 )
+from ..turn_identity import normalize_turn_instance_id
 from .turn_rendering import render_loopx_turn_journal_inspection_markdown
 
 PrintPayload = Callable[
@@ -40,7 +41,8 @@ def handle_turn_journal_inspection(
     )
 
     try:
-        identity = (args.goal_id, args.agent_id, args.turn_key)
+        instance = normalize_turn_instance_id(args.turn_instance_id)
+        identity = (args.goal_id, args.agent_id, instance if instance is not None else args.turn_key)
         session_id = args.match_codex_controller_session
         discover = all(value is None for value in identity)
         if discover:
@@ -58,7 +60,8 @@ def handle_turn_journal_inspection(
                 return 0
             args.goal_id, args.agent_id, args.turn_key = (original[key] for key in ("goal_id", "agent_id", "turn_key"))
         elif not all(identity):
-            raise ValueError("Goal, Agent and Turn key must be specified together")
+            address = "Turn instance ID" if instance is not None else "Turn key"
+            raise ValueError(f"Goal, Agent and {address} must be specified together")
         registry_path, runtime_root_arg = resolve_goal_command_source(
             registry_path, runtime_root_arg, args.goal_id,
         )
@@ -66,6 +69,14 @@ def handle_turn_journal_inspection(
             registry_path=registry_path,
             runtime_root_override=runtime_root_arg,
         )
+        if instance is not None:
+            from ..control_plane.turn_driver.journal_store import find_loopx_turn_key_by_instance
+
+            args.turn_key = find_loopx_turn_key_by_instance(
+                runtime_root, goal_id=args.goal_id, agent_id=args.agent_id, turn_instance_id=instance,
+            )
+            if args.turn_key is None:
+                raise ValueError("No confirmed journal for the original Turn instance")
         attachment = {}
         if session_id is not None:
             if not session_id.strip() or args.retry_failed_turn:
@@ -202,6 +213,11 @@ def handle_turn_journal_inspection(
         )
         if discover:
             payload["controller_turn"] = original
+        if instance is not None and payload.get("journal_consistent") is True:
+            payload["turn_address"] = {
+                "goal_id": args.goal_id, "agent_id": args.agent_id,
+                "turn_instance_id": instance, "turn_key": args.turn_key,
+            }
     except Exception as exc:  # noqa: BLE001 - typed CLI failure boundary
         payload = {
             "ok": False,

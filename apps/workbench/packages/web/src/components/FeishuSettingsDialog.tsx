@@ -4,7 +4,7 @@ import { t } from '../i18n';
 import { copyText } from '../clipboard';
 import { useIsCompact } from '../hooks';
 import { feishuLine, feishuLoginPending, feishuReason, feishuResult, feishuSetupCopy, type FeishuSetupKind } from '../feishu';
-import { SettingsSection, usePageDraft } from './PageNavigation';
+import { usePageDraft } from './PageNavigation';
 import { DirectoryPicker } from './DirectoryPicker';
 import { AgentPicker } from './Pickers';
 import { IconChevron, IconCopy, IconFolder } from './icons';
@@ -67,8 +67,14 @@ function CopyLink({ url }: { url: string }) {
   </button>;
 }
 
-export function FeishuSettingsDialog({ api, agents, onClose }: { api: Api; agents: AgentInfo[]; onClose: () => void }) {
-  const compact = useIsCompact();
+/** The Workbench's own Feishu private chat bot: pairing, the owner's identity, the agent and the directory. */
+export function FeishuSettingsDialog({
+  api,
+  agents,
+}: {
+  api: Api;
+  agents: AgentInfo[];
+}) {
   const [value, setValue] = useState<FeishuSettings | null>(null);
   const [status, setStatus] = useState<FeishuStatus | null>(null);
   const [roots, setRoots] = useState<string[] | null>(null);
@@ -164,64 +170,80 @@ export function FeishuSettingsDialog({ api, agents, onClose }: { api: Api; agent
   };
   if (picking && roots) return <DirectoryPicker api={api} allowedOnly roots={roots} selected={value?.cwd ?? ''} machine=""
     onRootsChange={() => {}} onManageRoots={() => {}} onSelect={cwd => value && setValue({ ...value, cwd })} onClose={() => setPicking(false)} />;
-  return <SettingsSection busy={busy} title={t('feishu.title')} hint={t(compact ? 'feishu.hintShort' : 'feishu.hint')} className="feishu-settings push-settings"
-    actions={configured ? <>
+  const saveActions = configured ? (
+    <div className="push-save-controls">
       <span role="status">{savedNotice && value && JSON.stringify(value) === saved ? t('settings.saved') : ''}</span>
-      <button className="primary" disabled={!value || busy} onClick={() => void save()}>{t(busy ? 'general.saving' : 'personal.save')}</button>
-    </> : undefined}>
-    {!value && !error && <p>{t('common.loading')}</p>}
-    {value && !configured && <SetupPane api={api} status={status} kind="create" onStatus={onStatus} />}
-    {value && configured && <>
-      <div className="personal-setting-line">
-        <span>{t('feishu.enabled')}<small className={line?.warn ? 'personal-warning' : ''}>{status ? line?.text ?? '' : t('common.loading')}</small></span>
-        <button className="personal-switch" role="switch" aria-label={t('feishu.enabled')} aria-checked={value.enabled} disabled={busy} onClick={() => setValue({ ...value, enabled: !value.enabled })}><span /></button>
-      </div>
-      <div className="personal-setting-line feishu-owner-line">
-        <span>{t('feishu.owner')}</span>
-        <div className="feishu-owner">
-          <div className="feishu-owner-main">
-            {value.owner
-              ? <button className="text-btn" disabled={busy || loginStarting || loginOut} onClick={startLogin}>{t('feishu.rescan')}</button>
-              : <button className="primary" disabled={busy || loginStarting || loginOut || !status} onClick={startLogin}>{t('feishu.scanIdentity')}</button>}
-            <input value={value.owner} placeholder={t('feishu.ownerPlaceholder')} aria-label={t('feishu.owner')} spellCheck={false} disabled={busy} onChange={e => setValue({ ...value, owner: e.target.value })} />
-          </div>
-          {!value.owner && status && <div className="feishu-owner-alt">
-            <small>{t(status.pendingOwner ? 'feishu.pendingOwnerHint' : 'feishu.ownerEmptyHint')}</small>
-            {status.pendingOwner && <button className="ghost" disabled={busy} onClick={() => void save({ owner: status.pendingOwner! })}>{t('feishu.bindOwner')}</button>}
-          </div>}
+      <button type="button" className="primary" disabled={!value || busy} onClick={() => void save()}>{t(busy ? 'general.saving' : 'personal.save')}</button>
+    </div>
+  ) : null;
+
+  const content = (
+    <>
+      {!value && !error && <p>{t('common.loading')}</p>}
+      {value && !configured && <SetupPane api={api} status={status} kind="create" onStatus={onStatus} />}
+      {value && configured && <>
+        <div className="personal-setting-line">
+          <span>{t('feishu.enabled')}<small className={line?.warn ? 'personal-warning' : ''}>{status ? line?.text ?? '' : t('common.loading')}</small></span>
+          <button type="button" className="personal-switch" role="switch" aria-label={t('feishu.enabled')} aria-checked={value.enabled} disabled={busy} onClick={() => setValue({ ...value, enabled: !value.enabled })}><span /></button>
         </div>
-      </div>
-      {loginOut && <SetupPane api={api} status={status} kind="login" onStatus={onStatus} />}
-      <div className="personal-setting-line"><span>{t('personal.agent')}</span>
-        <AgentPicker api={api} agents={agents} value={value.agent} onChange={agent => setValue({ ...value, agent })} />
-      </div>
-      <div className="personal-setting-line"><span>{t('personal.directory')}</span>
-        <button className="context-btn personal-directory" disabled={!roots} onClick={() => setPicking(true)}><IconFolder size={16} />{value.cwd || t('personal.chooseDirectory')}</button>
-      </div>
-      <div className="personal-setting-line">
-        <span>{t('feishu.echoWeb')}<small>{t('feishu.echoWebHint')}</small></span>
-        <button className="personal-switch" role="switch" aria-label={t('feishu.echoWeb')} aria-checked={value.echoWeb} disabled={busy} onClick={() => setValue({ ...value, echoWeb: !value.echoWeb })}><span /></button>
-      </div>
-      <div className="push-bottom feishu-bottom">
-        <button className="text-btn" aria-expanded={expanded} onClick={() => { if (!expanded) loadRecords(); setExpanded(!expanded); }}>
-          {t('feishu.recent')} {last ? `${new Date(last.at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })} ${recordSummary(last)}` : t('feishu.none')}
-          {status && status.dropped > 0 && ` · ${t('feishu.droppedCount', status.dropped)}`}<IconChevron size={12} open={expanded} />
-        </button>
-        <button className="ghost" disabled={busy || !status?.botReady} onClick={() => { setBusy(true); setError(''); setTested(false); void api.testFeishu().then(() => { setTested(true); return api.feishuStatus(); }).then(s => { setStatus(s); if (expanded) loadRecords(); }).catch(e => setError(e instanceof Error ? e.message : String(e))).finally(() => setBusy(false)); }}>{t('feishu.test')}</button>
-      </div>
-      {tested && <p className="push-test-result" role="status">{t('feishu.testSent')}</p>}
-      {expanded && <div className="push-records feishu-records">
-        {!records && !recordError && <p>{t('common.loading')}</p>}
-        {recordError && <p role="alert">{recordError} <button className="ghost" onClick={loadRecords}>{t('common.retry')}</button></p>}
-        {records?.length === 0 && <p>{t('feishu.none')}</p>}
-        {records?.map(record => <div key={record.key}>
-          <time>{new Date(record.at).toLocaleString()}</time>
-          <span className="feishu-dir">{t(`feishu.dir.${record.direction}`)}</span>
-          <span className="feishu-record-title">{record.title || t('feishu.test')}</span>
-          <span className={record.result === 'failed' || record.result === 'dropped' ? 'personal-warning' : ''}>{feishuResult(record.result)}{record.reason && ` · ${feishuReason(record.reason) ?? record.reason}`}</span>
-        </div>)}
-      </div>}
-    </>}
-    {error && <p className="panel-error" role="alert">{error} {!value && <button className="ghost" onClick={load}>{t('common.retry')}</button>}</p>}
-  </SettingsSection>;
+        <div className="personal-setting-line feishu-owner-line">
+          <span>{t('feishu.owner')}</span>
+          <div className="feishu-owner">
+            <div className="feishu-owner-main">
+              {value.owner
+                ? <button type="button" className="text-btn" disabled={busy || loginStarting || loginOut} onClick={startLogin}>{t('feishu.rescan')}</button>
+                : <button type="button" className="primary" disabled={busy || loginStarting || loginOut || !status} onClick={startLogin}>{t('feishu.scanIdentity')}</button>}
+              <input value={value.owner} placeholder={t('feishu.ownerPlaceholder')} aria-label={t('feishu.owner')} spellCheck={false} disabled={busy} onChange={e => setValue({ ...value, owner: e.target.value })} />
+            </div>
+            {!value.owner && status && <div className="feishu-owner-alt">
+              <small>{t(status.pendingOwner ? 'feishu.pendingOwnerHint' : 'feishu.ownerEmptyHint')}</small>
+              {status.pendingOwner && <button type="button" className="ghost" disabled={busy} onClick={() => void save({ owner: status.pendingOwner! })}>{t('feishu.bindOwner')}</button>}
+            </div>}
+          </div>
+        </div>
+        {loginOut && <SetupPane api={api} status={status} kind="login" onStatus={onStatus} />}
+        <div className="personal-setting-line"><span>{t('personal.agent')}</span>
+          <AgentPicker api={api} agents={agents} value={value.agent} onChange={agent => setValue({ ...value, agent })} />
+        </div>
+        <div className="personal-setting-line"><span>{t('personal.directory')}</span>
+          <button type="button" className="context-btn personal-directory" disabled={!roots} onClick={() => setPicking(true)}><IconFolder size={16} />{value.cwd || t('personal.chooseDirectory')}</button>
+        </div>
+        <div className="personal-setting-line">
+          <span>{t('feishu.echoWeb')}<small>{t('feishu.echoWebHint')}</small></span>
+          <button type="button" className="personal-switch" role="switch" aria-label={t('feishu.echoWeb')} aria-checked={value.echoWeb} disabled={busy} onClick={() => setValue({ ...value, echoWeb: !value.echoWeb })}><span /></button>
+        </div>
+        <div className="push-bottom feishu-bottom">
+          <button type="button" className="text-btn" aria-expanded={expanded} onClick={() => { if (!expanded) loadRecords(); setExpanded(!expanded); }}>
+            {t('feishu.recent')} {last ? `${new Date(last.at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })} ${recordSummary(last)}` : t('feishu.none')}
+            {status && status.dropped > 0 && ` · ${t('feishu.droppedCount', status.dropped)}`}<IconChevron size={12} open={expanded} />
+          </button>
+          <div className="settings-actions-inline">
+            <button type="button" className="ghost" disabled={busy || !status?.botReady} onClick={() => { setBusy(true); setError(''); setTested(false); void api.testFeishu().then(() => { setTested(true); return api.feishuStatus(); }).then(s => { setStatus(s); if (expanded) loadRecords(); }).catch(e => setError(e instanceof Error ? e.message : String(e))).finally(() => setBusy(false)); }}>{t('feishu.test')}</button>
+            {saveActions}
+          </div>
+        </div>
+        {tested && <p className="push-test-result" role="status">{t('feishu.testSent')}</p>}
+        {expanded && <div className="push-records feishu-records">
+          {!records && !recordError && <p>{t('common.loading')}</p>}
+          {recordError && <p role="alert">{recordError} <button type="button" className="ghost" onClick={loadRecords}>{t('common.retry')}</button></p>}
+          {records?.length === 0 && <p>{t('feishu.none')}</p>}
+          {records?.map(record => <div key={record.key}>
+            <time>{new Date(record.at).toLocaleString()}</time>
+            <span className="feishu-dir">{t(`feishu.dir.${record.direction}`)}</span>
+            <span className="feishu-record-title">{record.title || t('feishu.test')}</span>
+            <span className={record.result === 'failed' || record.result === 'dropped' ? 'personal-warning' : ''}>{feishuResult(record.result)}{record.reason && ` · ${feishuReason(record.reason) ?? record.reason}`}</span>
+          </div>)}
+        </div>}
+      </>}
+      {error && <p className="panel-error" role="alert">{error} {!value && <button type="button" className="ghost" onClick={load}>{t('common.retry')}</button>}</p>}
+    </>
+  );
+
+  return (
+    <section className="feishu-settings push-settings is-embedded" aria-label={t('feishu.title')}>
+      <fieldset className="settings-fields" disabled={busy}>
+        {content}
+      </fieldset>
+    </section>
+  );
 }

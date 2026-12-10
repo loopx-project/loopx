@@ -9,6 +9,7 @@ import {
   buildTimeline,
   isExactChildTaskSilentReply,
   isPendingChildTaskSilentPrefix,
+  parseLegacyChildTaskReport,
   toMarkdown,
   turnPreviews,
   type ChildTaskReport,
@@ -118,10 +119,21 @@ test('typed childTaskReport renders a quiet system strip instead of a user bubbl
 
   assert.equal(userRows.length, 1, 'only the real human turn may render .row.user');
   assert.equal(bubbles.length, 1, 'child-task-report wake must never render .bubble');
-  assert.equal(reportRows.length, 1, 'child-task-report renders one quiet system strip');
+  assert.equal(reportRows.length, 1, 'child-task-report renders one quiet collapsible system strip');
   assert.equal(reportRows[0]!.props['data-turn'], 't-wake-1');
   assert.match(textOf(reportRows[0]!), /后台子任务回传.*Add login retry timeout.*已完成/);
 
+  // Single-item report also starts collapsed as a single-line system event strip and unfolds on click
+  const singleToggle = reportRows[0]!.find((node) => node.type === 'button' && hasClass(node, 'child-report-line'));
+  assert.equal(singleToggle.props['aria-expanded'], false);
+  assert.equal(reportRows[0]!.findAll((node) => node.type === 'ul' && hasClass(node, 'child-report-list')).length, 0);
+  await act(async () => {
+    singleToggle.props.onClick();
+  });
+  assert.equal(singleToggle.props['aria-expanded'], true);
+  const singleItems = reportRows[0]!.findAll((node) => node.type === 'li' && hasClass(node, 'child-report-item'));
+  assert.equal(singleItems.length, 1);
+  assert.match(textOf(singleItems[0]!), /Add login retry timeout.*已完成/);
   const openBtn = reportRows[0]!.find((node) => node.type === 'button' && hasClass(node, 'child-report-open'));
   await act(async () => {
     openBtn.props.onClick();
@@ -255,6 +267,154 @@ test('streaming anti-flicker buffers initial NO_REPLY prefix on child-task-repor
   ]);
   assert.equal(atError.running, false);
   assert.equal(atError.items.some((item) => item.kind === 'error'), true);
+});
+
+test('legacy historical child-task-report turns without typed metadata render as quiet collapsible strips instead of user bubbles', async () => {
+  const legacySingleText = [
+    '<loopx-context kind="goal">Goal context header</loopx-context>',
+    '<loopx-context kind="child-task-report">',
+    '这是后台子任务的状态回传，不是用户直接发的消息。',
+    '',
+    '[1] 任务「Fix flaky parser」',
+    '- taskId: task_legacy_1',
+    '- title: Fix flaky parser',
+    '- agent: codex',
+    '- status: completed（已完成）',
+    '- threadId: child-legacy-1',
+    '- resolvedCwd: /workspaces/demo',
+    '</loopx-context>',
+  ].join('\n');
+
+  const legacyMultiText = [
+    '<loopx-context kind="child-task-report">',
+    '这是后台子任务的状态回传，不是用户直接发的消息。',
+    '',
+    '[1] 任务「Migrate SQLite index」',
+    '- taskId: task_legacy_a',
+    '- title: Migrate SQLite index',
+    '- agent: codex',
+    '- status: idle（本轮已结束）',
+    '- threadId: child-legacy-a',
+    '',
+    '[2] 任务「Verify release build」',
+    '- taskId: task_legacy_b',
+    '- title: Verify release build',
+    '- agent: codex',
+    '- status: failed（失败）',
+    '- threadId: child-legacy-b',
+    '</loopx-context>',
+  ].join('\n');
+
+  assert.deepEqual(
+    parseLegacyChildTaskReport({
+      text: legacySingleText,
+      displayText: '后台子任务回传：Fix flaky parser（已完成）',
+      hiddenPrompt: true,
+      userOrigin: 'hub',
+    }),
+    {
+      count: 1,
+      items: [{ taskId: 'task_legacy_1', title: 'Fix flaky parser', status: 'completed', threadId: 'child-legacy-1' }],
+    },
+  );
+  // Person-originated text containing the same envelope must NEVER be reclassified.
+  assert.equal(
+    parseLegacyChildTaskReport({
+      text: legacySingleText,
+      hiddenPrompt: false,
+      userOrigin: 'person',
+    }),
+    null,
+  );
+
+  const events: StoredEvent[] = [
+    ev('turn.started', { text: 'Check parser status', userOrigin: 'person' }, 't-legacy-human', '2026-12-07T09:00:00.000Z'),
+    ev('message.delta', { text: 'Dispatched.' }, 't-legacy-human', '2026-12-07T09:00:01.000Z'),
+    ev('turn.done', { stopReason: 'end_turn' }, 't-legacy-human', '2026-12-07T09:00:02.000Z'),
+
+    // Legacy single-item wake without `ev.data.childTaskReport` and WITH a non-NO_REPLY assistant answer
+    ev(
+      'turn.started',
+      {
+        text: legacySingleText,
+        displayText: '后台子任务回传：Fix flaky parser（已完成）',
+        hiddenPrompt: true,
+        userOrigin: 'hub',
+      },
+      't-legacy-wake-1',
+      '2026-12-07T09:05:00.000Z',
+    ),
+    ev('message.delta', { text: 'Parser fix is complete.' }, 't-legacy-wake-1', '2026-12-07T09:05:02.000Z'),
+    ev('turn.done', { stopReason: 'end_turn' }, 't-legacy-wake-1', '2026-12-07T09:05:03.000Z'),
+
+    // Legacy multi-item wake without `ev.data.childTaskReport`
+    ev(
+      'turn.started',
+      {
+        text: legacyMultiText,
+        displayText: '后台子任务回传（2 项）：Migrate SQLite index、Verify release build',
+        hiddenPrompt: true,
+        userOrigin: 'hub',
+      },
+      't-legacy-wake-2',
+      '2026-12-07T09:10:00.000Z',
+    ),
+    ev('message.delta', { text: 'Index migrated; build failed.' }, 't-legacy-wake-2', '2026-12-07T09:10:02.000Z'),
+    ev('turn.done', { stopReason: 'end_turn' }, 't-legacy-wake-2', '2026-12-07T09:10:03.000Z'),
+
+    // Legacy wake that replied NO_REPLY -> silently hidden even without typed metadata
+    ev(
+      'turn.started',
+      {
+        text: legacySingleText,
+        displayText: '后台子任务回传：Fix flaky parser（已完成）',
+        hiddenPrompt: true,
+        userOrigin: 'hub',
+      },
+      't-legacy-silent',
+      '2026-12-07T09:15:00.000Z',
+    ),
+    ev('message.delta', { text: 'NO_REPLY' }, 't-legacy-silent', '2026-12-07T09:15:01.000Z'),
+    ev('turn.done', { stopReason: 'end_turn' }, 't-legacy-silent', '2026-12-07T09:15:02.000Z'),
+  ];
+
+  const timeline = buildTimeline(events);
+  assert.equal(timeline.items.some((item) => item.turnId === 't-legacy-silent'), false);
+
+  const opened: string[] = [];
+  setLocale('zh');
+  const renderer = await renderThread(timeline.items, { onOpenThread: (id) => opened.push(id) });
+
+  const userRows = renderer.root.findAll((node) => node.type === 'div' && hasClass(node, 'row') && hasClass(node, 'user'));
+  const bubbles = renderer.root.findAll((node) => node.type === 'div' && hasClass(node, 'bubble'));
+  const reportRows = renderer.root.findAll((node) => node.type === 'div' && hasClass(node, 'child-report-note'));
+
+  assert.equal(userRows.length, 1, 'legacy child-task-report turns must NEVER render .row.user');
+  assert.equal(bubbles.length, 1, 'legacy child-task-report turns must NEVER render .bubble');
+  assert.equal(reportRows.length, 2, 'both non-silent legacy reports render as quiet collapsible strips');
+
+  // Expand first legacy report and click jump button
+  const firstToggle = reportRows[0]!.find((node) => node.type === 'button' && hasClass(node, 'child-report-line'));
+  assert.equal(firstToggle.props['aria-expanded'], false);
+  await act(async () => {
+    firstToggle.props.onClick();
+  });
+  const firstOpen = reportRows[0]!.find((node) => node.type === 'button' && hasClass(node, 'child-report-open'));
+  await act(async () => {
+    firstOpen.props.onClick();
+  });
+  assert.deepEqual(opened, ['child-legacy-1']);
+
+  // Expand second legacy batch report and check both items
+  const secondToggle = reportRows[1]!.find((node) => node.type === 'button' && hasClass(node, 'child-report-line'));
+  assert.equal(secondToggle.props['aria-expanded'], false);
+  await act(async () => {
+    secondToggle.props.onClick();
+  });
+  const secondItems = reportRows[1]!.findAll((node) => node.type === 'li' && hasClass(node, 'child-report-item'));
+  assert.equal(secondItems.length, 2);
+  assert.match(textOf(secondItems[0]!), /Migrate SQLite index.*已结束/);
+  assert.match(textOf(secondItems[1]!), /Verify release build.*失败/);
 });
 
 test('ordinary user turns stay 100% unchanged even with Chinese lookalike text or literal NO_REPLY answers', async () => {

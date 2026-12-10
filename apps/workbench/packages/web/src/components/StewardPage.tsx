@@ -1,4 +1,5 @@
 import { StewardConversation, type StewardWaitingItem } from './StewardConversation';
+import type { DraftNote } from './Composer';
 import type { EntityTarget } from './EntityMarkdown';
 import type { EntityLinkItem } from '../markdown-links';
 import type { Api, StewardLedgerItem, StewardLedgerSnapshot, StewardSurfaceSnapshot } from '../api';
@@ -27,6 +28,10 @@ export function StewardPage({
   onOpenGoal,
   onOpenThread,
   onOpenGoalsOverview,
+  noteTargetKey,
+  note,
+  onNoteConsumed,
+  onNotesChange,
 }: {
   token: string | undefined;
   failure: LoopxStatusFailure | null;
@@ -48,6 +53,10 @@ export function StewardPage({
   onOpenGoal?: (goalId: string) => void;
   onOpenThread?: (threadId: string) => void;
   onOpenGoalsOverview?: () => void;
+  noteTargetKey?: string;
+  note?: (DraftNote & { nonce: number }) | null;
+  onNoteConsumed?: (id: string) => void;
+  onNotesChange?: (notes: DraftNote[]) => void;
 }) {
   return <div className="steward-page is-chat">
     <StewardConversation
@@ -71,6 +80,10 @@ export function StewardPage({
       onOpenGoal={onOpenGoal}
       onOpenThread={onOpenThread}
       onOpenGoalsOverview={onOpenGoalsOverview}
+      noteTargetKey={noteTargetKey}
+      note={note}
+      onNoteConsumed={onNoteConsumed}
+      onNotesChange={onNotesChange}
     />
   </div>;
 }

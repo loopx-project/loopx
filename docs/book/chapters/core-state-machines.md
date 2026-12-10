@@ -227,7 +227,7 @@ flowchart TD
 - settlement 再以 `goal_id + agent_id + turn_instance_id` 绑定 writeback、spend 与 scheduler receipt。
 
 对应的源码锚点分别是
-[`completion_transaction.py`](https://github.com/loopx-project/loopx/blob/main/loopx/control_plane/todos/completion_transaction.py)、
+[`completion_transaction.ts`](https://github.com/loopx-project/loopx/blob/main/loopx/control_plane/todos/completion_transaction.ts)、
 [`local_state_write_correctness.py`](https://github.com/loopx-project/loopx/blob/main/loopx/control_plane/runtime/local_state_write_correctness.py)、
 [`authority_store.ts`](https://github.com/loopx-project/loopx/blob/main/loopx/control_plane/coordination/authority_store.ts)、
 [`coordination/authority_core.py`](https://github.com/loopx-project/loopx/blob/main/loopx/control_plane/coordination/authority_core.py)

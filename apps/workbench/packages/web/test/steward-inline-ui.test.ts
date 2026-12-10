@@ -186,11 +186,9 @@ test('StewardConversation renders inline cards, separated status dock pills, and
     const folds = renderer!.root.findAllByProps({ className: 'steward-bg-fold' });
     assert.equal(folds.length, 1);
 
-    // Steward chat renders at most 2 quiet board-entry pills (Needs you + In progress) and no 6-pill dock / floating tray.
-    const quietBar = renderer!.root.findByProps({ 'data-testid': 'steward-quiet-bar' });
-    assert.equal(quietBar.findAllByType('button').length, 2);
-    assert.equal(renderer!.root.findByProps({ 'data-steward-quiet-pill': 'needs_you' }).props['data-steward-quiet-count'], 4);
-    assert.equal(renderer!.root.findByProps({ 'data-steward-quiet-pill': 'in_progress' }).props['data-steward-quiet-count'], 2);
+    // Steward chat omits duplicate bottom status pills (topbar Matters entry owns StewardBoard) and keeps no 6-pill dock / floating tray.
+    assert.equal(renderer!.root.findAllByProps({ 'data-testid': 'steward-quiet-bar' }).length, 0);
+    assert.equal(renderer!.root.findAllByProps({ 'data-steward-quiet-pill': 'needs_you' }).length, 0);
     assert.equal(renderer!.root.findAllByProps({ 'data-dock-pill': 'reviewing' }).length, 0);
     assert.equal(renderer!.root.findAllByProps({ 'data-dock-pill': 'concerns' }).length, 0);
 
@@ -367,11 +365,11 @@ test('StewardConversation renders Slice 3 supervision cards (free_text_question,
       await tick();
     });
 
-    // Cross-thread Slice 3 supervision cards stay consolidated in the StewardBoard instead of duplicating in-stream.
+    // Cross-thread Slice 3 supervision cards stay consolidated in the StewardBoard instead of duplicating in-stream or adding bottom status bars.
     assert.equal(renderer!.root.findAllByProps({ 'data-card-kind': 'free_text_question' }).length, 0);
     assert.equal(renderer!.root.findAllByProps({ 'data-card-kind': 'supervision_alert' }).length, 0);
     assert.equal(renderer!.root.findAllByProps({ 'data-card-kind': 'review_escalated' }).length, 0);
-    assert.equal(renderer!.root.findByProps({ 'data-steward-quiet-pill': 'needs_you' }).props['data-steward-quiet-count'], 3);
+    assert.equal(renderer!.root.findAllByProps({ 'data-testid': 'steward-quiet-bar' }).length, 0);
 
     const boardModel = buildStewardBoardModel({ surface });
     let boardRenderer: ReactTestRenderer | undefined;
@@ -538,9 +536,9 @@ test('StewardConversation consolidates cross-Goal core_action_proposal cards int
       await tick();
     });
 
-    // Quiet status pill reflects total pending Core Action count (2) in needsYou.
-    const needsPill = renderer!.root.findByProps({ 'data-steward-quiet-pill': 'needs_you' });
-    assert.equal(needsPill.props['data-steward-quiet-count'], 2);
+    // Topbar Matters entry owns the authoritative count (2); no duplicate bottom quiet bar above composer.
+    assert.equal(renderer!.root.findAllByProps({ 'data-testid': 'steward-quiet-bar' }).length, 0);
+    assert.equal(buildStewardBoardModel({ surface }).topbarBadge?.count, 2);
 
     // ONLY the session-bound proposal renders in the chat stream;
     // the cross-Goal/historical proposal stays out of the chat stream.

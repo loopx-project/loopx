@@ -9,25 +9,29 @@ import { fileURLToPath } from 'node:url';
 import { CodexAppServerAdapter } from '../src/adapters/codex.js';
 import { LoopxService } from '../src/adapters/loopx/service.js';
 import { LocalSessions } from '../src/local-sessions.js';
-import { goalClues, lastGoal } from '../src/session-classify.js';
-import { SessionEnricher } from '../src/session-enrich.js';
+import { goalClues, lastGoal, readSessionEnds } from '../src/session-classify.js';
+import { isSessionLoopxCleared, SessionEnricher } from '../src/session-enrich.js';
 
 const command = (goal: string) => `loopx --format json --registry /r/registry.json heartbeat-prompt --thin --goal-id ${goal} --agent-id codex`;
 const bootstrap = (goal: string) => `LoopX managed heartbeat bootstrap v2\n每次唤醒先执行：\n\`\`\`sh\n${command(goal)}\n\`\`\`\n读取完整结果`;
 
-test('the heartbeat loader and its activation command name the Goal; talk about other loopx commands does not', () => {
-  assert.deepEqual(goalClues(bootstrap('g-one')), [{ goalId: 'g-one', kind: 'bootstrap' }]);
-  assert.deepEqual(goalClues(`ran ${command('g-two')}`), [{ goalId: 'g-two', kind: 'activation' }]);
-  assert.deepEqual(goalClues('loopx status --goal-id g-three --limit 1'), []);
-  assert.deepEqual(goalClues('see --goal-id g-four in the docs'), []);
+const codexUser = (text: string) => JSON.stringify({ type: 'event_msg', payload: { type: 'user_message', message: text } });
+const clues = (jsonl: string) => goalClues(jsonl).clues;
+
+test('the heartbeat loader and its activation command name the Goal; discussion does not', () => {
+  assert.deepEqual(clues(codexUser(bootstrap('g-one'))), [{ goalId: 'g-one', kind: 'bootstrap' }]);
+  assert.deepEqual(clues(codexUser(command('g-two'))), [{ goalId: 'g-two', kind: 'activation' }]);
+  assert.deepEqual(clues(codexUser(`ran ${command('g-two')}`)), []);
+  assert.deepEqual(clues(codexUser('loopx status --goal-id g-three --limit 1')), []);
+  assert.deepEqual(clues(codexUser(`${command('g-four')} --runtime-root /tmp/fixture`)), []);
 });
 
-test('a transcript line that escapes the text is read the same, and the last Goal activated wins', () => {
-  const escaped = JSON.stringify({ text: bootstrap('g-old') + '\n' + bootstrap('g-new') });
-  const found = lastGoal(goalClues(escaped));
+test('JSONL user records preserve escaped prompt text and the last Goal activated wins', () => {
+  const escaped = [codexUser(bootstrap('g-old')), codexUser(bootstrap('g-new'))].join('\n');
+  const found = lastGoal(clues(escaped));
   assert.equal(found?.goalId, 'g-new');
   assert.deepEqual(found?.all, ['g-old', 'g-new']);
-  assert.equal(lastGoal(goalClues('nothing here')), null);
+  assert.equal(lastGoal(clues(codexUser('nothing here'))), null);
 });
 
 test('Codex tells its app from its terminal client by the rollout originator', () => {
@@ -47,11 +51,32 @@ mkdirSync(goalRoot);
 let server: Server;
 let core: URL;
 const coreBindings: Array<Record<string, string>> = [];
+const coreManagedUpstreams: Array<Record<string, string>> = [];
+let coreManagedUpstreamComplete: boolean | undefined = true;
+let coreAttachedSessionsAvailable = true;
 
 before(async () => {
   server = createServer((req, res) => {
+    if (req.url === '/api/attached-sessions' && !coreAttachedSessionsAvailable) {
+      res.writeHead(503);
+      res.end();
+      return;
+    }
     res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify(req.url === '/api/attached-sessions' ? { ok: true, bindings: coreBindings } : { ok: true }));
+    res.end(
+      JSON.stringify(
+        req.url === '/api/attached-sessions'
+          ? {
+              ok: true,
+              bindings: coreBindings,
+              ...(coreManagedUpstreamComplete === undefined ? {} : {
+                managed_upstream_sessions: coreManagedUpstreams,
+                managed_upstream_complete: coreManagedUpstreamComplete,
+              }),
+            }
+          : { ok: true },
+      ),
+    );
   });
   await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
   core = new URL(`http://127.0.0.1:${(server.address() as AddressInfo).port}`);
@@ -66,7 +91,7 @@ function world(fixtures: Fixture[]) {
   const files = new Map<string, string>();
   for (const f of fixtures) {
     const path = join(dir, `${f.id}.jsonl`);
-    writeFileSync(path, `${JSON.stringify({ type: 'session_meta', payload: { originator: f.originator ?? 'Codex Desktop' } })}\n${JSON.stringify({ text: f.text })}\n`);
+    writeFileSync(path, `${JSON.stringify({ type: 'session_meta', payload: { originator: f.originator ?? 'Codex Desktop' } })}\n${codexUser(f.text)}\n`);
     files.set(f.id, path);
   }
   const imports: string[] = [];
@@ -90,7 +115,7 @@ function world(fixtures: Fixture[]) {
     threadOfSession: (agent: string, id: string) => threads.get(`${agent}/${id}`) ?? null,
     importSession: async ({ agent, sessionId }: { agent: string; sessionId: string }) => {
       imports.push(sessionId);
-      const thread = { id: `thread-${sessionId}`, agent, cwd: goalRoot };
+      const thread = { id: `thread-${sessionId}`, agent, cwd: fixtures.find((f) => f.id === sessionId)?.cwd ?? goalRoot };
       threads.set(`${agent}/${sessionId}`, thread);
       return thread;
     },
@@ -99,6 +124,7 @@ function world(fixtures: Fixture[]) {
   } as never);
   const local: LocalSessions = new LocalSessions({
     adapters: adapters as never, workdirs: () => [root], importedSessions: () => new Map([...threads.values()].map((t) => [t.id.replace('thread-', ''), t.agent])),
+    coreManagedSessions: () => service.coreManagedUpstreamIds(),
     instances: () => [{ id: 'codex', hidden: false, store: 'codex:' }],
     enricher: new SessionEnricher(service.lookup()),
     onScanned: () => service.syncSoon(() => local.all()),
@@ -208,3 +234,279 @@ test('a stopped registered Goal clears a previously mistaken deleted marker', as
   assert.equal(await service.lookup().goal('missing'), 'missing');
   assert.equal(await service.lookup().goal('invalid'), null);
 });
+
+test('tool outputs, assistant replies, temp smoke registries, and manager chats never masquerade as Goal loops', () => {
+  const agyManagerAndToolOutput = [
+    JSON.stringify({
+      step_index: 0,
+      source: 'USER_EXPLICIT',
+      type: 'USER_INPUT',
+      content: "<USER_REQUEST>\nServe as the user's global LoopX manager, independent of the currently selected Goal or project.\n</USER_REQUEST>",
+    }),
+    JSON.stringify({
+      step_index: 82,
+      source: 'MODEL',
+      type: 'GENERIC',
+      content: `Command exited with code 0.\n\nCommand output:\n${bootstrap('g-from-tool-output')}`,
+    }),
+  ].join('\n');
+  assert.deepEqual(clues(agyManagerAndToolOutput), []);
+
+  const nativeNonPromptLines = [
+    // Antigravity tool output, planner response, background command task, and peer subagent message
+    JSON.stringify({ step_index: 1, source: 'MODEL', type: 'GENERIC', content: bootstrap('g-agy-generic') }),
+    JSON.stringify({
+      step_index: 2,
+      source: 'MODEL',
+      type: 'PLANNER_RESPONSE',
+      thinking: bootstrap('g-agy-thinking'),
+      content: command('g-agy-reply'),
+      tool_calls: [{ name: 'edit_file', args: { Replacement: bootstrap('g-agy-edit') } }],
+    }),
+    JSON.stringify({
+      step_index: 3,
+      source: 'SYSTEM',
+      type: 'SYSTEM_MESSAGE',
+      content: `<SYSTEM_MESSAGE>\n[Message] sender=conv/task-3 content=Task id "conv/task-3" finished with result:\n${bootstrap('g-agy-bg-task')}\n</SYSTEM_MESSAGE>`,
+    }),
+    JSON.stringify({
+      step_index: 4,
+      source: 'SYSTEM',
+      type: 'SYSTEM_MESSAGE',
+      content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-06T00:00:00Z sender=073d499f-916e-42d8-bd5f-e074ce890d21 content=${bootstrap('g-agy-peer')}\n</SYSTEM_MESSAGE>`,
+    }),
+    // Codex tool call + tool output + assistant message
+    JSON.stringify({ type: 'response_item', payload: { type: 'function_call_output', output: bootstrap('g-codex-out') } }),
+    JSON.stringify({ type: 'response_item', payload: { type: 'custom_tool_call_output', output: bootstrap('g-codex-custom-out') } }),
+    JSON.stringify({ type: 'response_item', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: bootstrap('g-codex-assistant') }] } }),
+    JSON.stringify({ type: 'event_msg', payload: { type: 'item_completed', item: { text: bootstrap('g-codex-event') } } }),
+    // Claude tool_result wrapped inside a `type: "user"` record
+    JSON.stringify({
+      type: 'user',
+      message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'toolu_1', content: bootstrap('g-claude-tool-result') }] },
+    }),
+    // Ephemeral /tmp registry smoke command
+    JSON.stringify({
+      type: 'user',
+      message: { role: 'user', content: 'loopx --registry /tmp/smoke/registry.json heartbeat-prompt --thin --goal-id g-tmp' },
+    }),
+  ].join('\n');
+  assert.deepEqual(clues(nativeNonPromptLines), []);
+});
+
+test('real user and scheduled heartbeat prompts across Antigravity, Codex, Claude, and Pi are recognized', () => {
+  const realPrompts = [
+    JSON.stringify({ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: `<USER_REQUEST>\n${bootstrap('g-agy-user')}\n</USER_REQUEST>` }),
+    JSON.stringify({
+      step_index: 5,
+      source: 'SYSTEM',
+      type: 'SYSTEM_MESSAGE',
+      content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-06T00:00:00Z sender=scheduler priority=HIGH content=${bootstrap('g-agy-schedule')}\n</SYSTEM_MESSAGE>`,
+    }),
+    JSON.stringify({
+      type: 'response_item',
+      payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: command('g-codex-user') }] },
+    }),
+    JSON.stringify({
+      type: 'user',
+      message: { role: 'user', content: [{ type: 'text', text: bootstrap('g-claude-user') }] },
+    }),
+    JSON.stringify({
+      type: 'message',
+      message: { role: 'user', content: [{ type: 'text', text: command('g-pi-user') }] },
+    }),
+  ].join('\n');
+  assert.deepEqual(clues(realPrompts), [
+    { goalId: 'g-agy-user', kind: 'bootstrap' },
+    { goalId: 'g-agy-schedule', kind: 'bootstrap' },
+    { goalId: 'g-codex-user', kind: 'activation' },
+    { goalId: 'g-claude-user', kind: 'bootstrap' },
+    { goalId: 'g-pi-user', kind: 'activation' },
+  ]);
+});
+
+test('workspace markers distinguish a real Manager from a registered Goal in a same-named directory', async () => {
+  const subdir = join('chat', 'manager-workspaces', '3b5dae557104d32dd3c0c2ed');
+  const managerDir = join(root, 'runtime', subdir);
+  const namesake = join(goalRoot, subdir);
+  const skill = join(managerDir, '.agents', 'skills', 'loopx-manager');
+  mkdirSync(skill, { recursive: true });
+  writeFileSync(join(managerDir, 'AGENTS.md'), '# LoopX managed manager instructions\n\nSynthetic manager.\n');
+  writeFileSync(join(skill, 'SKILL.md'), 'Synthetic skill\n');
+  mkdirSync(namesake, { recursive: true });
+
+  const { local, service, imports, threads, files } = world([
+    { id: 's-mgr', text: bootstrap('g-text'), cwd: managerDir },
+    { id: 's-namesake', text: bootstrap('g-text'), cwd: namesake },
+    { id: 's-new-namesake', text: bootstrap('g-text'), cwd: namesake },
+    { id: 's-stale', text: 'plain chat first' },
+    { id: 's-wb', text: 'plain chat first' },
+    { id: 's-core-binding', text: 'plain chat first' },
+    { id: 's-unknown', text: 'plain chat first' },
+    { id: 's-broken', text: 'plain chat first' },
+  ]);
+  for (const [id, cwd, basis] of [
+    ['s-mgr', managerDir, 'content'],
+    ['s-namesake', namesake, 'content'],
+    ['s-stale', goalRoot, 'content'],
+    ['s-wb', goalRoot, 'workbench'],
+    ['s-core-binding', goalRoot, 'core'],
+    ['s-unknown', goalRoot, 'content'],
+    ['s-broken', goalRoot, 'content'],
+  ] as const) {
+    threads.set(`codex/${id}`, { id: `thread-${id}`, agent: 'codex', cwd });
+    service.bindings.set(`thread-${id}`, {
+      goalId: 'g-text', goalAgentId: 'codex', managedAgentId: null, goalInstanceId: null,
+      workspace: goalRoot, permission: 'read_only', goalTitle: 'Goal text', basis, source: 'bootstrap',
+    });
+  }
+  writeFileSync(files.get('s-stale')!, JSON.stringify({
+    type: 'response_item', payload: { type: 'function_call_output', output: bootstrap('g-text') },
+  }) + '\n');
+  writeFileSync(files.get('s-unknown')!, JSON.stringify({ type: 'future_message', text: bootstrap('g-text') }) + '\n');
+  writeFileSync(files.get('s-broken')!, `${codexUser('ordinary user')}\n${command('g-text')}\n`);
+
+  await local.scan();
+  assert.equal(local.find('s-mgr')?.loopx, undefined);
+  assert.equal(service.bindings.get('thread-s-mgr'), null);
+  assert.equal(local.find('s-namesake')?.loopx?.goalId, 'g-text');
+  assert.equal(service.bindings.get('thread-s-namesake')?.basis, 'content');
+  assert.deepEqual(imports, ['s-new-namesake']);
+  assert.equal(service.bindings.get('thread-s-new-namesake')?.basis, 'content');
+  assert.equal(service.bindings.get('thread-s-stale'), null);
+  assert.equal(service.bindings.get('thread-s-wb')?.basis, 'workbench');
+  assert.equal(service.bindings.get('thread-s-core-binding')?.basis, 'core');
+  for (const id of ['s-unknown', 's-broken']) {
+    assert.equal(local.find(id)?.loopx, undefined);
+    assert.equal(isSessionLoopxCleared(local.find(id)!), false);
+    assert.equal(service.bindings.get(`thread-${id}`)?.basis, 'content');
+  }
+});
+
+test('later discussion of the Manager prompt does not hide a real Goal', () => {
+  const messages = [
+    codexUser(bootstrap('g-text')),
+    codexUser("Explain the phrase: Serve as the user's global LoopX manager, independent of the currently selected Goal or project."),
+  ];
+  assert.deepEqual(clues(messages.join('\n')), [{ goalId: 'g-text', kind: 'bootstrap' }]);
+});
+
+test('readSessionEnds trims cut boundaries to whole JSONL lines when transcripts exceed head + tail budget', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'loopx-ends-'));
+  const bigPath = join(dir, 'huge.jsonl');
+  const first = JSON.stringify({ type: 'session_meta', payload: { originator: 'Codex Desktop' } });
+  const fillerLine = JSON.stringify({
+    type: 'response_item',
+    payload: { type: 'function_call_output', output: `${'x'.repeat(2048)} ${bootstrap('g-tool-noise')}` },
+  });
+  const count = Math.ceil((5 * 1024 * 1024) / (fillerLine.length + 1));
+  writeFileSync(bigPath, `${first}\n${Array.from({ length: count }, () => fillerLine).join('\n')}\n`);
+  const ends = await readSessionEnds(bigPath);
+  assert.ok(ends);
+  assert.equal(ends.complete, false);
+  assert.equal(ends.firstLine, first);
+  assert.deepEqual(clues(ends.text), []);
+});
+
+test('an activation at the exact beginning of the tail survives a partial read', async () => {
+  const path = join(mkdtempSync(join(tmpdir(), 'loopx-aligned-tail-')), 'session.jsonl');
+  const tool = (output: string) => JSON.stringify({ type: 'response_item', payload: { type: 'function_call_output', output } }) + '\n';
+  const activation = codexUser(command('g-tail')) + '\n';
+  const filler = tool('x'.repeat(4 * 1024 * 1024 - activation.length - tool('').length));
+  writeFileSync(path, tool('x'.repeat(256 * 1024)) + activation + filler);
+  const partial = await readSessionEnds(path);
+  assert.ok(partial);
+  assert.equal(partial.complete, false);
+  assert.deepEqual(clues(partial.text), [{ goalId: 'g-tail', kind: 'activation' }]);
+});
+
+test('Core-owned managed_runtime upstream sessions stay out of ordinary local sessions and never auto-import', async () => {
+  coreBindings.length = 0;
+  coreManagedUpstreams.length = 0;
+  coreManagedUpstreams.push(
+    { session_id: 's-managed-plain', core_session_id: 'core-1', goal_id: 'g-core', managed_agent_id: 'codex', adapter_kind: 'oar_runtime' },
+    { session_id: 's-managed-with-clue', core_session_id: 'core-2', goal_id: 'g-text', managed_agent_id: 'codex', adapter_kind: 'codex_app_server' },
+  );
+  try {
+    const { local, service, imports } = world([
+      { id: 's-managed-plain', text: 'Core OAR agy-cli managed turn transcript' },
+      { id: 's-managed-with-clue', text: bootstrap('g-text') },
+      { id: 's-ordinary', text: 'Regular local conversation' },
+    ]);
+    await local.scan();
+
+    // Neither Core-owned upstream session leaks into LocalSessions.page() (`对话`).
+    const pageIds = local.page(50, null).sessions.map((s) => s.sessionId);
+    assert.deepEqual(pageIds, ['s-ordinary']);
+
+    // Neither Core-owned upstream session is tagged with session.loopx or auto-imported by syncSessions().
+    const byId = new Map(local.all().map((s) => [s.sessionId, s]));
+    assert.equal(byId.get('s-managed-plain')?.loopx, undefined);
+    assert.equal(byId.get('s-managed-with-clue')?.loopx, undefined);
+    assert.deepEqual(imports, []);
+    assert.deepEqual([...service.coreManagedUpstreamIds()].sort(), ['s-managed-plain', 's-managed-with-clue']);
+
+    // Transient Core metadata read failure (incomplete empty list) must retain
+    // previously confirmed ownership and never auto-import Core-owned upstreams.
+    coreManagedUpstreams.length = 0;
+    coreManagedUpstreamComplete = false;
+    await local.scan();
+    assert.deepEqual(local.page(50, null).sessions.map((s) => s.sessionId), ['s-ordinary']);
+    assert.deepEqual(imports, []);
+    assert.deepEqual([...service.coreManagedUpstreamIds()].sort(), ['s-managed-plain', 's-managed-with-clue']);
+
+    // Once Core returns a complete snapshot explicitly releasing closed upstreams,
+    // the known set updates cleanly.
+    coreManagedUpstreamComplete = true;
+    coreManagedUpstreams.push(
+      { session_id: 's-managed-plain', core_session_id: 'core-1', goal_id: 'g-core', managed_agent_id: 'codex', adapter_kind: 'oar_runtime' },
+    );
+    await local.scan();
+    assert.deepEqual([...service.coreManagedUpstreamIds()], ['s-managed-plain']);
+  } finally {
+    coreManagedUpstreams.length = 0;
+    coreManagedUpstreamComplete = true;
+  }
+});
+
+test('a successful legacy Core bindings response still permits an ordinary Goal session import', async () => {
+  coreBindings.length = 0;
+  coreManagedUpstreamComplete = undefined;
+  try {
+    const { local, imports } = world([{ id: 's-legacy-goal', text: bootstrap('g-text') }]);
+    await local.scan();
+    assert.deepEqual(imports, ['s-legacy-goal']);
+  } finally {
+    coreManagedUpstreamComplete = true;
+  }
+});
+
+for (const available of [true, false]) {
+  test(`a first scan waits to auto-import until Core ownership is ${available ? 'complete' : 'available'}`, async () => {
+    coreBindings.length = 0;
+    coreManagedUpstreams.length = 0;
+    coreManagedUpstreamComplete = false;
+    coreAttachedSessionsAvailable = available;
+    try {
+      const { local, imports } = world([
+        { id: 's-unconfirmed-managed', text: bootstrap('g-text') },
+        { id: 's-ordinary-goal', text: bootstrap('g-text') },
+        { id: 's-ordinary-chat', text: 'Regular local conversation' },
+      ]);
+      await local.scan();
+      assert.deepEqual(imports, []);
+      assert.ok(local.page(50, null).sessions.some((row) => row.sessionId === 's-ordinary-chat'));
+
+      coreAttachedSessionsAvailable = true;
+      coreManagedUpstreamComplete = true;
+      coreManagedUpstreams.push({ session_id: 's-unconfirmed-managed' });
+      await local.scan();
+      assert.deepEqual(imports, ['s-ordinary-goal']);
+      assert.ok(!local.page(50, null).sessions.some((row) => row.sessionId === 's-unconfirmed-managed'));
+    } finally {
+      coreAttachedSessionsAvailable = true;
+      coreManagedUpstreamComplete = true;
+      coreManagedUpstreams.length = 0;
+    }
+  });
+}

@@ -92,14 +92,18 @@ class UpdateRedirectHandler(HTTPRedirectHandler):
         return super().redirect_request(request, response, code, message, headers, new_url)
 
 
+def read_update_bytes(url: str, *, timeout: float = 10, accept: str = "*/*") -> bytes:
+    request = Request(safe_url(url), headers={"User-Agent": "LoopX-update", "Accept": accept})
+    with build_opener(UpdateRedirectHandler()).open(request, timeout=timeout) as response:
+        raw = response.read(MAX_MANIFEST + 1)
+    if len(raw) > MAX_MANIFEST:
+        raise ValueError("Update resource exceeds its size limit")
+    return raw
+
+
 def read_json(url: str) -> dict[str, Any]:
-    request = Request(safe_url(url), headers={"User-Agent": "LoopX-update", "Accept": "application/json"})
     try:
-        with build_opener(UpdateRedirectHandler()).open(request, timeout=10) as response:
-            raw = response.read(MAX_MANIFEST + 1)
-        if len(raw) > MAX_MANIFEST:
-            raise ValueError("Update metadata exceeds its size limit")
-        result = json.loads(raw)
+        result = json.loads(read_update_bytes(url, accept="application/json"))
     except (OSError, ValueError, HTTPException) as exc:
         # Do not echo proxy credentials, signed URLs or response bodies.
         raise ValueError("Update metadata unavailable; retry online or explicitly use --source") from exc

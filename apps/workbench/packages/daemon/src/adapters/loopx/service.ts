@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { realpathSync, statSync } from 'node:fs';
-import { lstat } from 'node:fs/promises';
-import { basename, dirname, join } from 'node:path';
+import { constants, existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import { access, lstat } from 'node:fs/promises';
+import { basename, dirname, isAbsolute, join, relative } from 'node:path';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { HttpError } from '../../errors.js';
 import type { AgentAdapter, ApprovalRequest } from '../types.js';
@@ -10,10 +10,10 @@ import type { ThreadManager, ThreadView } from '../../threads.js';
 import { corePermission, fromCorePermission, goalAgentFor, goalThreadMode, LOOPX_PERMISSIONS, workspaceSandboxed, LoopxBindings, permissionAvailable, type GoalAdapter, type LoopxBinding, type LoopxPermission } from './binding.js';
 import { imagePathNote } from '../../attachments.js';
 import { goalContextBlock } from './context.js';
-import { applyProposal, CoreError, coreJson, goalLocale, grantedWorkspaces, loadProposal, previewGoalCreate, registeredGoalRoot, workspaceRef, type GoalDraft } from './core.js';
+import { applyProposal, boundedVisibleText, CoreError, coreJson, goalLocale, grantedWorkspaces, loadProposal, previewGoalCreate, registeredGoalRoot, workspaceRef, type GoalDraft } from './core.js';
 import { coreUrl } from './proxy.js';
-import { cliFromEnv, GoalStateCache, GoalStatusUnavailable, readControllerTurn, readGoalState, submitControllerInput, type GoalState, type LoopxCli } from './status.js';
-import type { LoopxLookup, SessionLoopx } from '../../session-enrich.js';
+import { cliFromEnv, ControllerProfileContextConflict, GoalStateCache, GoalStatusUnavailable, previewControllerProfile, readControllerLaunch, readControllerTurn, readGoalState, startControllerRole, submitControllerInput, type ControllerProfileInput, type ControllerTurnSubject, type GoalState, type LoopxCli } from './status.js';
+import { isSessionLoopxCleared, type LoopxLookup, type SessionLoopx } from '../../session-enrich.js';
 
 export interface LoopxDeps {
   dataDir: string;
@@ -21,6 +21,14 @@ export interface LoopxDeps {
   dirs: Workdirs;
   cli?: LoopxCli;
   core?: URL;
+}
+
+interface ReviewedControllerLaunch {
+  threadId: string;
+  goalInstanceId: string | null;
+  profile: ControllerProfileInput;
+  fingerprint: string;
+  configDir?: string;
 }
 
 /** What the thread manager asks of this adapter. It has no other knowledge of Goals. */
@@ -117,7 +125,8 @@ export class LoopxService implements LoopxHooks {
    * the confirmation request says. Held in memory: after a restart the person previews again.
    */
   private readonly launching = new Map<string, Promise<unknown>>();
-  private readonly previews = new Map<string, { agent: string; goalAgentId: string; permission: LoopxPermission; path: string; ref: string; granted: boolean }>();
+  private readonly previews = new Map<string, { agent: string; goalAgentId: string; permission: LoopxPermission; path: string; ref: string; granted: boolean; fullObjective?: string }>();
+  private readonly runningControllerLaunches = new Set<string>();
 
   constructor(private readonly deps: LoopxDeps) {
     this.bindings = new LoopxBindings(join(deps.dataDir, 'loopx-threads.json'));
@@ -141,17 +150,49 @@ export class LoopxService implements LoopxHooks {
     };
   }
 
-  /** The core's side of a session scan: its external-session bindings, and whether a Goal still exists. */
+  private managedUpstream = new Set<string>();
+  private managedUpstreamComplete = false;
+  private bindingsRead: ReturnType<LoopxLookup['bindings']> | null = null;
+
+  /** Upstream host session IDs currently owned by Core managed_runtime sessions. */
+  coreManagedUpstreamIds(): ReadonlySet<string> {
+    return this.managedUpstream;
+  }
+
+  /** The core's side of a session scan: its external-session bindings, Core-owned upstreams, and whether a Goal still exists. */
   lookup(): LoopxLookup {
     return {
-      bindings: async () => {
-        const res = await coreJson<{ bindings?: Array<{ session_id?: string; goal_id?: string; goal_title?: string | null; host_surface?: string }> }>('/api/attached-sessions', {}, this.core);
-        const out = new Map<string, { goalId: string; goalTitle: string | null; hostSurface: string }>();
-        for (const row of res.bindings ?? []) {
-          if (typeof row.session_id === 'string' && typeof row.goal_id === 'string') out.set(row.session_id, { goalId: row.goal_id, goalTitle: row.goal_title ?? null, hostSurface: String(row.host_surface ?? '') });
-        }
-        return out;
+      bindings: () => {
+        this.bindingsRead ??= coreJson<{
+          bindings?: Array<{ session_id?: string; goal_id?: string; goal_title?: string | null; host_surface?: string }>;
+          managed_upstream_sessions?: Array<{ session_id?: string }>;
+          managed_upstream_complete?: boolean;
+        }>('/api/attached-sessions', {}, this.core).then((res) => {
+          const out = new Map<string, { goalId: string; goalTitle: string | null; hostSurface: string }>();
+          for (const row of res.bindings ?? []) {
+            if (typeof row.session_id === 'string' && typeof row.goal_id === 'string') out.set(row.session_id, { goalId: row.goal_id, goalTitle: row.goal_title ?? null, hostSurface: String(row.host_surface ?? '') });
+          }
+          const sessions = res.managed_upstream_sessions;
+          const complete = res.managed_upstream_complete === undefined
+            || (res.managed_upstream_complete === true && Array.isArray(sessions));
+          if (Array.isArray(sessions)) {
+            const known = complete ? new Set<string>() : new Set(this.managedUpstream);
+            for (const row of sessions) {
+              if (typeof row?.session_id === 'string' && row.session_id.trim()) known.add(row.session_id.trim());
+            }
+            this.managedUpstream = known;
+          }
+          this.managedUpstreamComplete = complete;
+          return out;
+        }).catch((error: unknown) => {
+          this.managedUpstreamComplete = false;
+          throw error;
+        }).finally(() => {
+          this.bindingsRead = null;
+        });
+        return this.bindingsRead;
       },
+      managedUpstreamIds: () => this.managedUpstream,
       goal: async (goalId) => {
         try { return { title: (await this.states.get(goalId)).title }; }
         catch (err) {
@@ -185,6 +226,15 @@ export class LoopxService implements LoopxHooks {
     if (!manager) return;
     const titles = new Map<string, string>();
     for (const s of sessions) if (s.loopx && !s.loopx.missing) titles.set(s.loopx.goalId, s.loopx.goalTitle);
+    // A failed or partial scan says nothing about a previously bound session.
+    for (const session of sessions) {
+      if (session.loopx || !isSessionLoopxCleared(session)) continue;
+      const thread = manager.threadOfSession(session.agent, session.sessionId);
+      if (thread && this.bindings.get(thread.id)?.basis === 'content') {
+        this.bindings.delete(thread.id);
+        manager.announceLoopx(thread.id);
+      }
+    }
     // Bindings made here or earlier follow the core: a renamed Goal is renamed, a deleted one is marked.
     for (const [threadId, binding] of this.bindings.entries()) {
       const found = await this.lookup().goal(binding.goalId);
@@ -193,10 +243,13 @@ export class LoopxService implements LoopxHooks {
       if (Boolean(binding.goalMissing) !== Boolean(patch.goalMissing) || (found !== 'missing' && binding.goalTitle !== found.title)) { this.bindings.update(threadId, patch); manager.announceLoopx(threadId); }
     }
     for (const session of sessions) {
+      if (this.managedUpstream.has(session.sessionId)) continue;
       const info = session.loopx;
       if (!info || info.missing) continue;
       let thread = manager.threadOfSession(session.agent, session.sessionId);
       if (!thread) {
+        // An incomplete Core scan cannot establish that this upstream is free to import.
+        if (!this.managedUpstreamComplete) continue;
         // A conversation that is still being written to by its host is left until it has been quiet a while.
         if (session.updatedAt && Date.now() - Date.parse(session.updatedAt) < idleMs) continue;
         // The list shows sessions from every directory, but this sync never widens the workdirs: one
@@ -307,21 +360,26 @@ export class LoopxService implements LoopxHooks {
   async preview(input: any, acceptLanguage?: unknown) {
     const { goalAgentId, permission } = this.pick(input.agent, input.permission);
     const ws = await this.workspace(input.cwd);
-    const objective = asText(input.objective, 'objective');
+    const objective = asText(input.objective, 'objective', 32000);
+    if (!boundedVisibleText(objective, 1)) throw new HttpError(400, 'objective must be bounded visible text');
     const completion = typeof input.completion === 'string' ? input.completion.trim() : '';
     const boundary = typeof input.boundary === 'string' ? input.boundary.trim() : '';
     const operationId = randomUUID();
+    const title = (typeof input.title === 'string' ? boundedVisibleText(input.title, 200) : '') || boundedVisibleText(objective, 80);
     const draft: GoalDraft = {
       goalId: `goal-${operationId}`,
-      title: (typeof input.title === 'string' && input.title.trim() ? input.title.trim() : Array.from(objective).slice(0, 80).join('')),
+      title,
       objective, completion, boundary, goalAgentId, workspaceRef: ws.ref,
       ...(ws.granted ? {} : { workspacePath: ws.path }),
       permission: corePermission(permission), operationId, locale: goalLocale(acceptLanguage),
     };
     try {
       const { proposal } = await previewGoalCreate(draft, this.core);
-      this.previews.set(proposal.proposal_id, { agent: input.agent, goalAgentId, permission, path: ws.path, ref: ws.ref, granted: ws.granted });
-      return { proposalId: proposal.proposal_id as string, goalId: draft.goalId, title: draft.title, workspace: ws.path, agent: input.agent, goalAgent: goalAgentId, permission, objective, completion, boundary, status: proposal.status };
+      const resolvedTitle = typeof proposal.normalized_parameters?.title === 'string' && proposal.normalized_parameters.title.trim()
+        ? proposal.normalized_parameters.title.trim()
+        : draft.title;
+      this.previews.set(proposal.proposal_id, { agent: input.agent, goalAgentId, permission, path: ws.path, ref: ws.ref, granted: ws.granted, fullObjective: objective });
+      return { proposalId: proposal.proposal_id as string, goalId: draft.goalId, title: resolvedTitle, workspace: ws.path, agent: input.agent, goalAgent: goalAgentId, permission, objective, completion, boundary, status: proposal.status };
     } catch (err) { return this.fail(err); }
   }
 
@@ -375,7 +433,13 @@ export class LoopxService implements LoopxHooks {
         ...(typeof input.model === 'string' && input.model ? { model: input.model } : {}),
         ...(typeof input.effort === 'string' && input.effort ? { effort: input.effort } : {}),
       });
-      const text = typeof input.text === 'string' && input.text.trim() ? input.text.trim() : `开始推进 Goal「${params.title}」。先核对目标边界和现有待办，再汇报你的计划；遇到权限边界时停下来说明。`;
+      const defaultPrompt = `开始推进 Goal「${params.title}」。先核对目标边界和现有待办，再汇报你的计划；遇到权限边界时停下来说明。`;
+      const fullObjective = asked.fullObjective?.trim();
+      const text = typeof input.text === 'string' && input.text.trim()
+        ? input.text.trim()
+        : fullObjective && fullObjective !== String(params.title ?? '').trim()
+          ? `${defaultPrompt}\n\n${fullObjective}`
+          : defaultPrompt;
       this.bindings.set(thread.id, {
         goalId, goalAgentId: asked.goalAgentId, managedAgentId: typeof ids.managed_agent_id === 'string' ? ids.managed_agent_id : null,
         goalInstanceId: typeof ids.goal_instance_id === 'string' ? ids.goal_instance_id : null,
@@ -836,8 +900,9 @@ export class LoopxService implements LoopxHooks {
         });
       }
     }
-    const objective = asText(input.objective, 'objective');
-    const title = (input.title ?? '').trim() || Array.from(objective).slice(0, 80).join('');
+    const objective = asText(input.objective, 'objective', 32000);
+    if (!boundedVisibleText(objective, 1)) throw new HttpError(400, 'objective must be bounded visible text');
+    const title = boundedVisibleText(input.title ?? '', 200) || boundedVisibleText(objective, 80);
     const completion = (input.completion ?? '').trim();
     const boundary = (input.boundary ?? '').trim();
     const operationId = randomUUID();
@@ -920,14 +985,120 @@ export class LoopxService implements LoopxHooks {
     return true;
   }
 
+  async controllerProfile(threadId: string, input: { workspace?: unknown; validator?: unknown; todoId?: unknown; deadline?: unknown; contextStrategy?: unknown }) {
+    const binding = this.bindings.get(threadId);
+    const thread = binding && this.manager?.threadView(threadId);
+    if (!binding || !thread || this.deps.adapters.get(thread.agent)?.id !== 'codex') {
+      throw new HttpError(404, 'controller_profile_unavailable', { code: 'controller_profile_unavailable' });
+    }
+    if (binding.permission !== 'workspace_auto') {
+      throw new HttpError(409, 'controller_profile_read_only', { code: 'controller_profile_read_only' });
+    }
+    const workspaceInput = asText(input?.workspace, 'workspace', 1024);
+    const todoId = input?.todoId === undefined ? undefined : asText(input.todoId, 'todoId', 200);
+    const validatorInput = todoId === undefined ? asText(input?.validator, 'validator', 1024) : undefined;
+    const deadline = input?.deadline;
+    const contextStrategy = input?.contextStrategy;
+    if (isAbsolute(workspaceInput) || (validatorInput !== undefined && isAbsolute(validatorInput))
+        || (todoId !== undefined && input.validator !== undefined)
+        || typeof deadline !== 'number' || !Number.isSafeInteger(deadline) || deadline <= 0
+        || (contextStrategy !== undefined && contextStrategy !== 'off')) {
+      throw new HttpError(400, 'controller_profile_invalid', { code: 'controller_profile_invalid' });
+    }
+    const project = await this.resolveGoalWorkspace(binding.goalId, [binding.workspace]);
+    let workspace: string;
+    let validator: string | undefined;
+    try {
+      workspace = realpathSync(join(project, workspaceInput));
+      if (workspace === project || !isWithinWorkdirs(workspace, [project]) || !statSync(workspace).isDirectory()) {
+        throw new Error('invalid role workspace');
+      }
+      if (validatorInput !== undefined) {
+        validator = realpathSync(join(project, validatorInput));
+        if (!isWithinWorkdirs(validator, [project]) || isWithinWorkdirs(validator, [workspace])
+            || !statSync(validator).isFile()) throw new Error('invalid validator');
+        await access(validator, constants.X_OK);
+      }
+    } catch {
+      throw new HttpError(400, 'controller_profile_invalid', { code: 'controller_profile_invalid' });
+    }
+    const instance = randomUUID();
+    const profile: ControllerProfileInput = { goalId: binding.goalId,
+      agentId: binding.managedAgentId ?? binding.goalAgentId, project, workspace, deadline, contextStrategy,
+      ...(todoId === undefined ? { validator: validator! } : { todoId, instance }) };
+    const configDir = todoId === undefined ? undefined
+      : (await this.deps.adapters.get(thread.agent)?.sessionLocation?.(null, thread.cwd))?.configDir;
+    const { fingerprint, ...preview } = await previewControllerProfile(this.cli, profile, configDir)
+      .catch((cause: unknown) => {
+        const code = cause instanceof ControllerProfileContextConflict
+          ? ControllerProfileContextConflict.code : 'controller_profile_unavailable';
+        throw new HttpError(409, code, { code });
+      });
+    if (!fingerprint) return preview;
+    const dir = join(this.deps.dataDir, 'loopx-controller-launches');
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const reviewed: ReviewedControllerLaunch = { threadId, goalInstanceId: binding.goalInstanceId, profile, fingerprint, configDir };
+    writeFileSync(join(dir, instance + '.json'), JSON.stringify(reviewed), { flag: 'wx', mode: 0o600, flush: true });
+    return { ...preview, launchId: instance, workerWorkspace: relative(profile.project, profile.workspace) };
+  }
+
+  private async controllerLaunch(threadId: string, value: unknown, execute: boolean) {
+    const launchId = asText(value, 'launchId', 36);
+    if (!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(launchId)) {
+      throw new HttpError(400, 'Invalid role launch ID');
+    }
+    const file = join(this.deps.dataDir, 'loopx-controller-launches', launchId);
+    let reviewed: ReviewedControllerLaunch;
+    try { reviewed = JSON.parse(readFileSync(file + '.json', 'utf8')); }
+    catch { throw new HttpError(404, 'Role launch review is unavailable', { code: 'controller_profile_unavailable' }); }
+    const binding = this.bindings.get(threadId);
+    const thread = this.manager?.threadView(threadId);
+    if (reviewed.threadId !== threadId || reviewed.profile?.instance !== launchId || !thread
+      || !binding || binding.permission !== 'workspace_auto' || binding.goalId !== reviewed.profile.goalId
+      || (binding.managedAgentId ?? binding.goalAgentId) !== reviewed.profile.agentId
+      || binding.goalInstanceId !== reviewed.goalInstanceId || !isWithinWorkdirs(thread.cwd, this.deps.dirs.all())) {
+      throw new HttpError(409, 'Role launch does not match the current Goal conversation');
+    }
+    const started = file + '.started';
+    const reviewChanged = file + '.review-changed';
+    if (execute && !existsSync(started)) {
+      const adapter = this.deps.adapters.get(thread.agent);
+      const configDir = (await adapter?.sessionLocation?.(null, thread.cwd))?.configDir;
+      if (adapter?.id !== 'codex' || configDir !== reviewed.configDir
+        || await this.resolveGoalWorkspace(binding.goalId, [binding.workspace]) !== reviewed.profile.project
+        || this.bindings.get(threadId) !== binding) throw new HttpError(409, 'The reviewed Goal conversation changed');
+      try {
+        writeFileSync(started, '', { flag: 'wx', mode: 0o600, flush: true });
+        this.runningControllerLaunches.add(launchId);
+        void startControllerRole(this.cli, reviewed.profile, reviewed.fingerprint, configDir)
+          .then(status => {
+            if (status === 'review_changed') {
+              writeFileSync(reviewChanged, '', { flag: 'wx', mode: 0o600, flush: true });
+            }
+          })
+          .catch(() => { /* Only observed Core evidence can establish the result. */ })
+          .finally(() => { this.runningControllerLaunches.delete(launchId); });
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+      }
+    }
+    if (this.runningControllerLaunches.has(launchId)) return { launchId, status: 'pending' };
+    if (!existsSync(started)) return { launchId, status: 'reviewed' };
+    const observed = await readControllerLaunch(this.cli, reviewed.profile);
+    return { launchId, ...(observed ?? { status: existsSync(reviewChanged) ? 'review_changed' : 'unconfirmed' }) };
+  }
+
   private async controllerTurn(threadId: string, query: URLSearchParams, input?: { workerSequence: number; operationId: string; text: string }) {
     if (!this.manager) throw new HttpError(503, 'Original Turn reader is unavailable');
-    const subject = input || query.size > 0 ? {
+    const instance = query.get('turnInstanceId');
+    if (instance !== null && (input || query.has('turnKey'))) throw new HttpError(400, 'Turn instance ID is for readback only');
+    const subject: ControllerTurnSubject | undefined = input || query.size > 0 ? {
       goalId: asText(query.get('goalId'), 'goalId', 200),
       agentId: asText(query.get('agentId'), 'agentId', 200),
-      turnKey: asText(query.get('turnKey'), 'turnKey', 71),
+      ...(instance === null ? { turnKey: asText(query.get('turnKey'), 'turnKey', 71) }
+        : { turnInstanceId: asText(instance, 'turnInstanceId', 200) }),
     } : undefined;
-    if (subject && !/^sha256:[a-f0-9]{64}$/.test(subject.turnKey)) throw new HttpError(400, 'Invalid Turn key');
+    if (subject?.turnKey && !/^sha256:[a-f0-9]{64}$/.test(subject.turnKey)) throw new HttpError(400, 'Invalid Turn key');
     const thread = this.manager.getThread(threadId);
     const session = thread.agentSessionId;
     const binding = this.bindings.get(threadId);
@@ -946,7 +1117,7 @@ export class LoopxService implements LoopxHooks {
     if ((binding && subject && binding.goalId !== subject.goalId) || !isWithinWorkdirs(thread.cwd, this.deps.dirs.all())) {
       throw new HttpError(409, 'Conversation does not match the original Controller');
     }
-    const requested = input && subject
+    const requested = input && subject?.turnKey
       ? submitControllerInput(this.cli, subject.goalId, subject.agentId, subject.turnKey, session, input)
       : readControllerTurn(this.cli, session, subject, configDir);
     const turn = await requested.catch((error: Error) => {
@@ -996,6 +1167,21 @@ export class LoopxService implements LoopxHooks {
     if (path === '/api/loopx/launch/join' && method === 'POST') { send(res, 200, await this.join(await body(req))); return true; }
     const goal = /^\/api\/loopx\/goal\/([^/]+)$/.exec(path);
     if (goal && method === 'GET') { send(res, 200, await this.goal(decodeURIComponent(goal[1]), url.searchParams.get('refresh') === '1')); return true; }
+    const profile = /^\/api\/loopx\/controller-profile\/([^/]+)$/.exec(path);
+    if (profile && method === 'POST') {
+      send(res, 200, await this.controllerProfile(decodeURIComponent(profile[1]), await body(req, 8192)));
+      return true;
+    }
+    const launch = /^\/api\/loopx\/controller-launch\/([^/]+)$/.exec(path);
+    if (launch && method === 'POST') {
+      const input = await body(req, 2048);
+      send(res, 202, await this.controllerLaunch(decodeURIComponent(launch[1]), input?.launchId, true));
+      return true;
+    }
+    if (launch && method === 'GET') {
+      send(res, 200, await this.controllerLaunch(decodeURIComponent(launch[1]), url.searchParams.get('launchId'), false));
+      return true;
+    }
     const turn = /^\/api\/loopx\/controller-turn\/([^/]+)$/.exec(path);
     if (turn && method === 'GET') { send(res, 200, await this.controllerTurn(decodeURIComponent(turn[1]), url.searchParams)); return true; }
     if (turn && method === 'POST') {

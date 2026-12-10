@@ -2,7 +2,8 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, isAbsolute, resolve } from 'node:path';
-import type { AgentAdapter } from './adapters/types.js';
+import type { AgentAdapter, UserQuestion } from './adapters/types.js';
+import { mergeQuestionCompanions } from './adapters/questions.js';
 import type { LoopxPermission } from './adapters/loopx/binding.js';
 import type {
   LoopxService,
@@ -282,6 +283,8 @@ export interface StewardDispatchDeps {
   manager: ThreadManager;
   adapters?: Map<string, AgentAdapter>;
   loopx?: LoopxService;
+  /** Opt-in flag for automatic child-task -> Main Conversation wake turns (defaults to `false`). */
+  wakeEnabled?: boolean;
   /** Debounce/batching window (ms) for waking Main Conversations on child task results; 0 for deterministic tests. */
   wakeDebounceMs?: number;
   /** Optional clock override for MainConversationWakeRelay freshness guards. */
@@ -559,6 +562,7 @@ export class StewardDispatchService {
       getTask: (taskId) => this.getTask(taskId),
       latestTaskForThread: (threadId) => this.latestTaskForThread(threadId),
       markDelivered: (taskId, fingerprint, wokenAt) => this.markMainWakeDelivered(taskId, fingerprint, wokenAt),
+      enabled: deps.wakeEnabled,
       debounceMs: deps.wakeDebounceMs,
       now: deps.wakeNow,
       startedAtMs: deps.wakeStartedAtMs,
@@ -2885,7 +2889,7 @@ export class StewardDispatchService {
             : ('question' as const);
         const title = typeof ev.data?.title === 'string' ? ev.data.title.trim() : '';
         const questions = Array.isArray(ev.data?.questions)
-          ? (ev.data.questions as Array<{ question?: unknown }>)
+          ? mergeQuestionCompanions(ev.data.questions as UserQuestion[])
               .map((q) => (typeof q?.question === 'string' ? q.question.trim() : ''))
               .filter(Boolean)
           : [];

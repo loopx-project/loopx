@@ -1,59 +1,59 @@
-import { useId, useMemo, useState } from 'react';
+import { useEffect, useId, useMemo, useState } from 'react';
 import { t } from '../i18n';
+import { durationLabel } from '../timeline';
+import type { ManagerTurnState } from '../loopx/manager';
 import type { ManagerWorkStep } from '../loopx/manager-steps';
 import {
   groupStewardWorkSteps,
+  resolveActiveWorkSummary,
   resolveStewardProgressLabel,
-  type WorkStepVisualState,
 } from '../loopx/steward-work-steps';
-import { IconChevron } from './icons';
+import { ActivityIcon, IconChevron } from './icons';
 
-function StepStateGlyph({ state }: { state: WorkStepVisualState }) {
-  if (state === 'running') {
-    return (
-      <span className="steward-step-glyph is-running" aria-hidden="true">
-        <svg width={14} height={14} viewBox="0 0 16 16" fill="none">
-          <circle cx={8} cy={8} r={5.75} stroke="currentColor" strokeOpacity={0.22} strokeWidth={1.6} />
-          <path
-            className="steward-step-glyph-arc"
-            d="M8 2.25A5.75 5.75 0 0 1 13.75 8"
-            stroke="currentColor"
-            strokeWidth={1.7}
-            strokeLinecap="round"
-          />
-          <circle cx={8} cy={8} r={1.8} fill="currentColor" />
-        </svg>
-      </span>
-    );
+/** Only this small label ticks while live; the tool rows and markdown do not rerender every second. */
+function StewardWorkLabel({
+  live,
+  stopping,
+  hasUnconfirmed,
+  startedAt,
+  endedAt,
+  phaseLabel,
+}: {
+  live: boolean;
+  stopping: boolean;
+  hasUnconfirmed: boolean;
+  startedAt?: string | null;
+  endedAt?: string | null;
+  phaseLabel?: string;
+}) {
+  const [now, setNow] = useState(() => new Date(Date.now()).toISOString());
+  useEffect(() => {
+    if (!live || !startedAt) return;
+    const tick = () => setNow(new Date(Date.now()).toISOString());
+    tick();
+    const timer = setInterval(tick, 1000);
+    const hasDoc = typeof document !== 'undefined' && typeof document.addEventListener === 'function';
+    if (hasDoc) document.addEventListener('visibilitychange', tick);
+    return () => {
+      clearInterval(timer);
+      if (hasDoc) document.removeEventListener('visibilitychange', tick);
+    };
+  }, [live, startedAt]);
+
+  const time = startedAt ? durationLabel(startedAt, live ? now : (endedAt ?? now)) : '';
+  let label: string;
+  if (stopping) {
+    label = time ? `${t('loopx.stopping')} · ${time}` : t('loopx.stopping');
+  } else if (phaseLabel) {
+    label = time ? `${phaseLabel} · ${time}` : phaseLabel;
+  } else if (live) {
+    label = time ? `${t('loopx.workSteps.working')} · ${time}` : t('loopx.workSteps.working');
+  } else if (hasUnconfirmed) {
+    label = t('loopx.workSteps.unknown');
+  } else {
+    label = time ? t('view.workedFor', time) : t('view.processed');
   }
-  if (state === 'failed') {
-    return (
-      <span className="steward-step-glyph is-failed" aria-hidden="true">
-        <svg width={14} height={14} viewBox="0 0 16 16" fill="none">
-          <circle cx={8} cy={8} r={6} stroke="currentColor" strokeWidth={1.4} />
-          <path d="M5.75 5.75l4.5 4.5M10.25 5.75l-4.5 4.5" stroke="currentColor" strokeWidth={1.5} strokeLinecap="round" />
-        </svg>
-      </span>
-    );
-  }
-  if (state === 'unknown') {
-    return (
-      <span className="steward-step-glyph is-unknown" aria-hidden="true">
-        <svg width={14} height={14} viewBox="0 0 16 16" fill="none">
-          <circle cx={8} cy={8} r={6} stroke="currentColor" strokeWidth={1.4} strokeDasharray="2.5 2.5" />
-          <path d="M6.6 6.3a1.5 1.5 0 1 1 2.15 1.35c-.5.24-.75.5-.75 1.1" stroke="currentColor" strokeWidth={1.4} strokeLinecap="round" />
-          <circle cx={8} cy={11.3} r={0.8} fill="currentColor" />
-        </svg>
-      </span>
-    );
-  }
-  return (
-    <span className="steward-step-glyph is-completed" aria-hidden="true">
-      <svg width={14} height={14} viewBox="0 0 16 16" fill="none">
-        <path d="M3.5 8.4l2.9 2.9L12.6 5.1" stroke="currentColor" strokeWidth={1.7} strokeLinecap="round" strokeLinejoin="round" />
-      </svg>
-    </span>
-  );
+  return <span className="work-label">{label}</span>;
 }
 
 export interface StewardWorkStepsProps {
@@ -63,10 +63,14 @@ export interface StewardWorkStepsProps {
   steps: readonly ManagerWorkStep[];
   live: boolean;
   stopping?: boolean;
+  /** Turn lifecycle phase so 0-step sending/streaming/stopping windows show immediate progress. */
+  turnState?: ManagerTurnState;
+  startedAt?: string | null;
+  endedAt?: string | null;
 }
 
 /**
- * Unified single-line live execution bar and compact collapsible work timeline for the steward.
+ * ThreadView-aligned borderless execution line and hairline compact tool timeline for the steward.
  * Live preview only: terminal readback replaces this with the Core's stored conversation.
  */
 export function StewardWorkSteps({
@@ -74,24 +78,56 @@ export function StewardWorkSteps({
   steps,
   live,
   stopping = false,
+  turnState,
+  startedAt = null,
+  endedAt = null,
 }: StewardWorkStepsProps) {
   const [open, setOpen] = useState(false);
   const [expandedIds, setExpandedIds] = useState<ReadonlySet<string>>(() => new Set());
   const panelId = useId();
+  const isStopping = stopping || turnState === 'stopping';
 
   const headline = useMemo(
-    () => resolveStewardProgressLabel({ statusSteps, workSteps: steps, live, stopping }),
-    [statusSteps, steps, live, stopping],
+    () => resolveStewardProgressLabel({ statusSteps, workSteps: steps, live, stopping: isStopping, turnState }),
+    [statusSteps, steps, live, isStopping, turnState],
   );
   const groups = useMemo(() => groupStewardWorkSteps(steps, live), [steps, live]);
+  const { activeCount, activeTitle } = useMemo(
+    () => resolveActiveWorkSummary(groups, statusSteps, live),
+    [groups, statusSteps, live],
+  );
 
   if (steps.length === 0) {
     if (!headline) return null;
+    const isDirectPhase =
+      headline === t('loopx.workSteps.working') ||
+      headline === t('loopx.stopping') ||
+      headline === t('loopx.stewardSending') ||
+      headline === t('loopx.stewardThinking');
     return (
-      <section className="steward-work-steps is-status-only" aria-label={t('loopx.stewardSteps')}>
-        <div className="steward-work-steps-bar" role="status" data-steward-progress-bar="status-only">
-          <StepStateGlyph state={live ? 'running' : 'unknown'} />
-          <span className="steward-work-steps-status">{headline}</span>
+      <section className="row work steward-work-steps is-status-only" aria-label={t('loopx.stewardSteps')}>
+        <div
+          className="work-toggle steward-work-steps-bar"
+          role="status"
+          data-steward-progress-bar="status-only"
+          {...(turnState ? { 'data-turn-state': turnState } : {})}
+        >
+          {live ? <span className="steward-work-breath-dot" aria-hidden="true" /> : null}
+          {isDirectPhase || startedAt ? (
+            <StewardWorkLabel
+              live={live}
+              stopping={isStopping}
+              hasUnconfirmed={!live}
+              startedAt={startedAt}
+              endedAt={endedAt}
+              phaseLabel={isDirectPhase ? headline : undefined}
+            />
+          ) : null}
+          {!isDirectPhase ? (
+            <span className="work-active" title={headline}>
+              {startedAt ? `· ${headline}` : headline}
+            </span>
+          ) : null}
         </div>
       </section>
     );
@@ -99,14 +135,8 @@ export function StewardWorkSteps({
 
   const failed = steps.filter(step => step.state === 'failed').length;
   const hasUnconfirmed = !live && steps.some(step => step.state === 'running');
-  const barState: WorkStepVisualState = live
-    ? 'running'
-    : hasUnconfirmed
-      ? 'unknown'
-      : failed > 0
-        ? 'failed'
-        : 'completed';
-  const countLabel = t('loopx.workSteps.executedCount', steps.length);
+  const showActiveSummary = live && !open && activeCount > 0 && Boolean(activeTitle);
+  const showStatusHeadline = live && !open && !showActiveSummary && Boolean(activeTitle) && activeTitle !== t('loopx.workSteps.working');
 
   const toggleRow = (id: string) => {
     setExpandedIds(current => {
@@ -118,36 +148,41 @@ export function StewardWorkSteps({
   };
 
   return (
-    <section className="steward-work-steps" aria-label={t('loopx.stewardSteps')}>
+    <section className="row work steward-work-steps" aria-label={t('loopx.stewardSteps')}>
       <button
         type="button"
-        className={`steward-work-steps-trigger${open ? ' is-open' : ''}`}
+        className={`work-toggle steward-work-steps-trigger${open ? ' is-open' : ''}`}
         data-steward-progress-bar="steps"
+        {...(turnState ? { 'data-turn-state': turnState } : {})}
         aria-expanded={open}
         aria-controls={panelId}
         onClick={() => setOpen(value => !value)}
       >
-        <StepStateGlyph state={barState} />
-        {headline ? (
-          <>
-            <span className="steward-work-steps-status">{headline}</span>
-            <span className="steward-work-steps-sep"> · </span>
-          </>
+        {live ? <span className="steward-work-breath-dot" aria-hidden="true" /> : null}
+        <StewardWorkLabel
+          live={live}
+          stopping={isStopping}
+          hasUnconfirmed={hasUnconfirmed}
+          startedAt={startedAt}
+          endedAt={endedAt}
+        />
+        {!showActiveSummary ? (
+          <span className="muted steward-work-steps-count">· {t('view.steps', steps.length)}</span>
         ) : null}
-        <span className="steward-work-steps-count">{countLabel}</span>
+        {showActiveSummary ? (
+          <span className="work-active" title={activeTitle}>· {t('view.runningSteps', activeCount, activeTitle)}</span>
+        ) : null}
+        {showStatusHeadline ? (
+          <span className="work-active" title={activeTitle}>· {activeTitle}</span>
+        ) : null}
         {failed > 0 ? (
-          <>
-            <span className="steward-work-steps-sep"> · </span>
-            <span className="steward-work-steps-failures">{t('loopx.workSteps.failures', failed)}</span>
-          </>
+          <span className="steward-work-steps-failures">· {t('loopx.workSteps.failures', failed)}</span>
         ) : null}
-        <span className="steward-work-steps-chevron" aria-hidden="true">
-          <IconChevron size={13} open={open} />
-        </span>
+        <IconChevron size={14} open={open} />
       </button>
 
       {open ? (
-        <div id={panelId} className="steward-work-steps-panel" data-steward-steps-panel="true">
+        <div id={panelId} className="work-body steward-work-steps-panel" data-steward-steps-panel="true">
           <ul className="steward-work-steps-list">
             {groups.map(group => {
               const single = group.items.length === 1 ? group.items[0]! : null;
@@ -155,26 +190,25 @@ export function StewardWorkSteps({
               const detailId = `${panelId}-detail-${group.id}`;
               const badge = group.state === 'failed'
                 ? (group.exitCode !== undefined && group.exitCode !== 0
-                  ? `${t('loopx.workSteps.failed')} · ${t('loopx.workSteps.exit', group.exitCode)}`
+                  ? t('loopx.workSteps.exit', group.exitCode)
                   : t('loopx.workSteps.failed'))
                 : group.state === 'unknown'
                   ? t('loopx.workSteps.unknown')
-                  : null;
+                  : group.state === 'running'
+                    ? t('step.running')
+                    : null;
 
               const rowInner = (
                 <>
-                  <StepStateGlyph state={group.state} />
-                  <span className="steward-work-step-title" title={group.title}>{group.title}</span>
+                  <span className={`steward-step-ico is-${group.state}`} aria-hidden="true">
+                    <ActivityIcon kind={group.activityKind} size={15} />
+                  </span>
+                  <span className="step-title steward-work-step-title" title={group.title}>{group.title}</span>
                   {group.items.length > 1 ? (
                     <span className="steward-work-step-mult">×{group.items.length}</span>
                   ) : null}
                   {badge ? (
-                    <span className={`steward-work-step-badge is-${group.state}`}>{badge}</span>
-                  ) : null}
-                  {group.expandable ? (
-                    <span className="steward-work-step-chev" aria-hidden="true">
-                      <IconChevron size={12} open={isExpanded} />
-                    </span>
+                    <span className={`step-status steward-work-step-badge is-${group.state}`}>{badge}</span>
                   ) : null}
                 </>
               );
@@ -182,7 +216,7 @@ export function StewardWorkSteps({
               return (
                 <li
                   key={group.id}
-                  className={`steward-work-step-item is-${group.state}${isExpanded ? ' is-expanded' : ''}`}
+                  className={`step ${group.state} steward-work-step-item is-${group.state}${isExpanded ? ' is-expanded' : ''}`}
                   data-step-state={group.state}
                   {...(single
                     ? { 'data-work-step': single.step.id }
@@ -191,7 +225,7 @@ export function StewardWorkSteps({
                   {group.expandable ? (
                     <button
                       type="button"
-                      className="steward-work-step-row is-expandable"
+                      className="step-head steward-work-step-row is-expandable"
                       aria-expanded={isExpanded}
                       aria-controls={detailId}
                       onClick={() => toggleRow(group.id)}
@@ -199,39 +233,49 @@ export function StewardWorkSteps({
                       {rowInner}
                     </button>
                   ) : (
-                    <div className="steward-work-step-row">{rowInner}</div>
+                    <div className="step-head steward-work-step-row">{rowInner}</div>
                   )}
 
                   {isExpanded ? (
                     single ? (
-                      <div id={detailId} className="steward-work-step-detail">
-                        {single.fullTarget ? (
-                          <div className="steward-work-step-target">{single.fullTarget}</div>
-                        ) : null}
-                        {single.rawDetail ? (
-                          <pre className="steward-work-step-code"><code>{single.rawDetail}</code></pre>
-                        ) : null}
+                      <div id={detailId} className="step-detail steward-work-step-detail">
+                        <div className="step-detail-content">
+                          {single.fullTarget ? (
+                            <div className="steward-work-step-target">{single.fullTarget}</div>
+                          ) : null}
+                          {single.rawDetail ? (
+                            <pre className={single.isShellCommand ? 'step-command steward-work-step-code' : 'steward-work-step-code'}>
+                              <code>{single.rawDetail}</code>
+                            </pre>
+                          ) : null}
+                        </div>
                       </div>
                     ) : (
-                      <div id={detailId} className="steward-work-step-detail is-group">
-                        <ul className="steward-work-step-sublist">
-                          {group.items.map((item, idx) => (
-                            <li
-                              key={item.step.id}
-                              className="steward-work-step-subitem"
-                              data-work-step={item.step.id}
-                            >
-                              <div className="steward-work-step-subhead">
-                                <StepStateGlyph state={item.step.state === 'running' && !live ? 'unknown' : item.step.state} />
-                                <span className="steward-work-step-sublabel">{item.step.title || item.title}</span>
-                                <span className="steward-work-step-subidx">#{idx + 1}</span>
-                              </div>
-                              {item.rawDetail && item.rawDetail !== item.step.title ? (
-                                <pre className="steward-work-step-code"><code>{item.rawDetail}</code></pre>
-                              ) : null}
-                            </li>
-                          ))}
-                        </ul>
+                      <div id={detailId} className="step-detail steward-work-step-detail is-group">
+                        <div className="step-detail-content">
+                          <ul className="steward-work-step-sublist">
+                            {group.items.map((item, idx) => (
+                              <li
+                                key={item.step.id}
+                                className="steward-work-step-subitem"
+                                data-work-step={item.step.id}
+                              >
+                                <div className="steward-work-step-subhead">
+                                  <span className={`steward-step-ico is-${item.step.state === 'running' && !live ? 'unknown' : item.step.state}`} aria-hidden="true">
+                                    <ActivityIcon kind={item.activityKind} size={13} />
+                                  </span>
+                                  <span className="steward-work-step-sublabel">{item.step.title || item.title}</span>
+                                  <span className="steward-work-step-subidx">#{idx + 1}</span>
+                                </div>
+                                {item.rawDetail && item.rawDetail !== item.step.title ? (
+                                  <pre className={item.isShellCommand ? 'step-command steward-work-step-code' : 'steward-work-step-code'}>
+                                    <code>{item.rawDetail}</code>
+                                  </pre>
+                                ) : null}
+                              </li>
+                            ))}
+                          </ul>
+                        </div>
                       </div>
                     )
                   ) : null}

@@ -4,7 +4,7 @@ from __future__ import annotations
 import pytest
 
 from loopx.control_plane import effect_runtime
-from loopx.control_plane.todos import completion_state
+from loopx.control_plane.todos import contract as completion_state
 
 
 @pytest.mark.parametrize(("raw", "expected"), [

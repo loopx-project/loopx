@@ -1,5 +1,6 @@
 import React, { useEffect, useId, useRef, useState } from 'react';
 import { formatDateTime, t } from '../i18n';
+import { normalizeUserQuestions } from '../user-questions';
 import {
   ApiError,
   type Api,
@@ -1248,8 +1249,9 @@ export function StewardInlineCards({
         }
 
         if (card.kind === 'thread_input') {
-          const firstQuestion = card.questions[0];
-          const singleQuestion = card.questions.length === 1 && firstQuestion;
+          const questions = normalizeUserQuestions(card.questions, true);
+          const firstQuestion = questions[0];
+          const singleQuestion = questions.length === 1 && firstQuestion && !firstQuestion.multiple;
           const draftKey = `${card.inputId}:${firstQuestion?.id ?? ''}`;
           const replyOpen = Boolean(openReplyMap[draftKey]);
           return (
@@ -1296,7 +1298,7 @@ export function StewardInlineCards({
                       const val = (freeTextMap[draftKey] ?? '').trim();
                       if (!val) return;
                       void runAction(card.id, async () => {
-                        await api.answerInput(card.inputId, { answers: { [firstQuestion.id]: [val] } });
+                        await api.answerInput(card.inputId, { answers: { [firstQuestion.customFieldId ?? firstQuestion.id]: [val] } });
                         setFreeTextMap((prev) => ({ ...prev, [draftKey]: '' }));
                         setOpenReplyMap((prev) => ({ ...prev, [draftKey]: false }));
                       });
@@ -2304,7 +2306,8 @@ export function StewardStatusDock({
                 const actionKey = `monitor:${loadedMonitorGoalId}:${task.id}`;
                 const isBusy = busyKey === actionKey;
                 const err = trayError[actionKey];
-                const triggered = triggeredMonitors[task.id] === true;
+                const isOpen = task.state === 'open';
+                const triggered = isOpen && triggeredMonitors[task.id] === true;
                 const rowGoalId = loadedMonitorGoalId;
                 return (
                   <li key={`${rowGoalId}:${task.id}`} className="steward-tray-item steward-tray-with-action" data-steward-monitor={task.id}>
@@ -2312,7 +2315,7 @@ export function StewardStatusDock({
                       <span className="steward-tray-title" title={task.text}>{task.text}</span>
                       <span className="steward-tray-sub">
                         {task.cadence ? `${task.cadence} · ` : ''}
-                        {formatMonitorDueLabel(task.nextDueAt)}
+                        {isOpen ? formatMonitorDueLabel(task.nextDueAt) : t(`loopx.tasks.state.${task.state}`)}
                         {triggered ? ` · ${t('loopx.stewardMonitors.triggered')}` : ''}
                       </span>
                       {err && <p className="steward-card-err" role="alert">{err}</p>}
@@ -2321,10 +2324,10 @@ export function StewardStatusDock({
                       type="button"
                       className="steward-tray-stop"
                       data-monitor-run-now={task.id}
-                      disabled={isBusy || rowGoalId !== stewardGoalId}
+                      disabled={isBusy || rowGoalId !== stewardGoalId || !isOpen}
                       aria-busy={isBusy}
                       onClick={() => {
-                        if (rowGoalId !== stewardGoalId) return;
+                        if (rowGoalId !== stewardGoalId || !isOpen) return;
                         void runTrayAction(actionKey, async () => {
                           const res = await executeTodoMutationOneClick(token, {
                             goalId: rowGoalId,
@@ -2370,7 +2373,7 @@ export function StewardStatusDock({
 
       {openTab === 'ledger' && ledgerItems.length > 0 && (
         <>
-          <div className="steward-tier-filters is-compact" role="tablist" aria-label={t('loopx.ledger.filter.all')}>
+          <div className="steward-tier-filters is-compact" data-no-list-swipe="true" role="tablist" aria-label={t('loopx.ledger.filter.all')}>
             {(['all', 'goal', 'supervised', 'observed'] as const).map((tier) => (
               <button
                 key={tier}

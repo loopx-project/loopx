@@ -7,6 +7,7 @@ import {parseTodoTimestampMicros} from "../runtime_timestamp.ts";
 import {currentWorkYardstickFinding, normalizeWorkYardstickCapture,
   normalizeWorkYardstickDecision, normalizeWorkYardstickSourceSnapshot, projectHistoricalYardstickMeasurements,
   workYardstickTodos, type WorkYardstickCapture} from "./yardstick_decision.ts";
+import {evaluateScopedYardstickFidelity} from "../capabilities/yardstick_fidelity.ts";
 
 /** The adapter supplies strictly validated canonical events, never attachment fields.
  * Event ids bind the complete event contents through the existing log validator. */
@@ -35,12 +36,44 @@ export function projectWorkYardstickPresentations(params: JsonObject): JsonObjec
     const request = requireJsonObject(value, "capture request");
     return {
       eventId: typeof request.event_id === "string" ? request.event_id : "",
+      nodeId: typeof request.node_id === "string" ? request.node_id : "",
       capture: normalizeWorkYardstickCapture(request),
     };
   });
   const captures = requests.map(({capture: {decision, binding}}) => ({decision, binding}));
   const history = jsonObject(params.history_sources);
-  return {captures, ...(history ? {comparisons: historyComparisons(history.source_events, requests)} : {})};
+  let yardstickFidelities: Array<JsonObject | null> | undefined;
+  if (Array.isArray(params.findings)) {
+    const byNode = new Map<string, JsonObject[]>();
+    for (const item of params.findings) {
+      const row = requireJsonObject(item, "Explore finding");
+      const node = String(row.node_id ?? "");
+      const list = byNode.get(node) ?? [];
+      list.push(row);
+      byNode.set(node, list);
+    }
+    const fidelityCache = new Map<string, JsonObject>();
+    yardstickFidelities = requests.map(({nodeId, capture: {decision}}) => {
+      if (!nodeId || decision.proxy === null) return null;
+      const key = JSON.stringify([nodeId, decision.authoritative, decision.proxy]);
+      let cached = fidelityCache.get(key);
+      if (!cached) {
+        cached = evaluateScopedYardstickFidelity({
+          node_id: nodeId,
+          authoritative: decision.authoritative as unknown as JsonObject,
+          proxy: decision.proxy as unknown as JsonObject,
+          findings: byNode.get(nodeId) ?? [],
+        }) as unknown as JsonObject;
+        fidelityCache.set(key, cached);
+      }
+      return cached;
+    });
+  }
+  return {
+    captures,
+    ...(history ? {comparisons: historyComparisons(history.source_events, requests)} : {}),
+    ...(yardstickFidelities ? {yardstick_fidelities: yardstickFidelities} : {}),
+  };
 }
 
 function historyComparisons(
