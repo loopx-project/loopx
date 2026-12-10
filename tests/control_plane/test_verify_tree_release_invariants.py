@@ -1215,6 +1215,60 @@ def test_verify_tree_workspace_guard_replan_precedence_and_bounce_escalation(
     assert wake3["autonomous_replan_obligation"]["triggers"][0]["kind"] == "workspace_guard_stall"
 
 
+def test_verify_tree_rejects_one_sided_subsystem_links() -> None:
+    script = """
+      import assert from "node:assert/strict";
+      import { evaluateVerifyTreeDrift } from "./loopx/control_plane/verify_tree/drift_guard.ts";
+      import { LOOPX_VERIFY_TREE_PACK } from "./loopx/control_plane/verify_tree/pack_loopx.ts";
+
+      const validate = (pack) => evaluateVerifyTreeDrift({ pack, checkRepoFilesystem: false });
+      assert.ok(validate(LOOPX_VERIFY_TREE_PACK).ok);
+
+      for (const [collection, parentId, parentField] of [
+        ["journeys", "J08", "parentJourneyIds"],
+        ["benchmarks", "B01", "parentBenchmarkIds"],
+      ]) {
+        for (const missingParentDeclaration of [false, true]) {
+          const pack = structuredClone(LOOPX_VERIFY_TREE_PACK);
+          const branch = pack.subsystemBranches.find(({ id }) => id === "S3");
+          const parent = pack[collection].find(({ id }) => id === parentId);
+          assert.ok(branch[parentField].includes(parentId));
+          assert.ok(parent.subsystemBranchIds.includes(branch.id));
+
+          if (missingParentDeclaration) {
+            parent.subsystemBranchIds = parent.subsystemBranchIds.filter((id) => id !== branch.id);
+          } else {
+            branch[parentField] = branch[parentField].filter((id) => id !== parentId);
+          }
+
+          const report = validate(pack);
+          const subject = missingParentDeclaration ? branch.id : parentId;
+          assert.equal(report.ok, false);
+          assert.ok(report.findings.some((finding) =>
+            finding.code === "BROKEN_NODE_REF" && finding.subject === subject));
+        }
+      }
+
+      const cyclic = structuredClone(LOOPX_VERIFY_TREE_PACK);
+      const branch = cyclic.subsystemBranches.find(({ id }) => id === "S3");
+      branch.efficiencyGate = {
+        metricSummary: "Branch impact",
+        hardPrerequisiteIds: ["J08"],
+        onPrerequisiteFailure: "diagnostic_only",
+      };
+      assert.ok(validate(cyclic).findings.some((finding) => finding.code === "DAG_CYCLE"));
+    """
+    result = subprocess.run(
+        ["node", "--no-warnings", "--experimental-strip-types", "--input-type=module", "-e", script],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
 @pytest.mark.parametrize(
     ("pack_id", "invariant"),
     [
