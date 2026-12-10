@@ -39,6 +39,59 @@ def test_latest_promotion_readiness_uses_utc_instant_across_offsets(
     assert result["recommended_action"] == "Newer UTC readiness."
 
 
+def test_promotion_readiness_checks_artifacts_only_for_the_winner(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    index = tmp_path / PROMOTION_READINESS_RUNTIME_INDEX
+    index.parent.mkdir(parents=True)
+    rows = [
+        ("2026-01-01T00:00:00Z", "older"),
+        ("2026-01-02T00:00:00Z", "first-winner"),
+        ("2026-01-02T00:00:00Z", "equal-key"),
+    ]
+    artifacts = {
+        tmp_path / f"{name}.{extension}"
+        for _, name in rows
+        for extension in ("json", "md")
+    }
+    missing_markdown = tmp_path / "first-winner.md"
+    for artifact in artifacts - {missing_markdown}:
+        artifact.touch()
+
+    index.write_text(
+        "".join(
+            json.dumps(
+                {
+                    "classification": PROMOTION_READINESS_CLASSIFICATION,
+                    "generated_at": timestamp,
+                    "recommended_action": name,
+                    "json_path": str(tmp_path / f"{name}.json"),
+                    "markdown_path": str(tmp_path / f"{name}.md"),
+                }
+            )
+            + "\n"
+            for timestamp, name in rows
+        ),
+        encoding="utf-8",
+    )
+    probes = []
+    real_exists = Path.exists
+
+    def record_artifact_probe(path: Path) -> bool:
+        if path in artifacts:
+            probes.append(path)
+        return real_exists(path)
+
+    monkeypatch.setattr(Path, "exists", record_artifact_probe)
+    result = latest_promotion_readiness_event(tmp_path)
+
+    assert result["recommended_action"] == "first-winner"
+    assert result["json_exists"] is True
+    assert result["markdown_exists"] is False
+    assert probes == [tmp_path / "first-winner.json", missing_markdown]
+
+
 def test_latest_promotion_readiness_runtime_hit_skips_goals_directory_scan(
     tmp_path: Path,
     monkeypatch,
