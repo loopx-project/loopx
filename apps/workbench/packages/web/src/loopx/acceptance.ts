@@ -37,6 +37,67 @@ export interface Contract {
   lifecycleState: string | null;
   outcomes: Outcome[];
   checks: Checks | null;
+  acceptanceTree?: AcceptanceTreeView;
+}
+
+export interface GateNodeView {
+  id: string;
+  title: string;
+  tier: 'default_on' | 'auto_escalated' | 'owner_gated';
+  verdict: 'unverified' | 'passed' | 'failed';
+  thresholdLabel: string | null;
+  counterexampleRef: string | null;
+  sealedHoldout: boolean;
+  externalPackId: string | null;
+  addedBy: 'cold_start' | 'agent_tightening' | 'owner';
+}
+
+export interface MetricPointView {
+  turnIndex: number;
+  candidateRef: string;
+  value: number;
+  status: 'promoted' | 'regressed' | 'diagnostic_only';
+  runnerStrategy: 'single_shot' | 'paired_abba';
+  recordedAt: string;
+  failingGateIds: string[];
+}
+
+export interface MetricNodeView {
+  id: string;
+  title: string;
+  metric: string;
+  unit: string;
+  higherIsBetter: boolean;
+  primary: boolean;
+  runnerStrategy: 'single_shot' | 'paired_abba';
+  sealedHoldout: boolean;
+  baselineValue: number | null;
+  bestValue: number | null;
+  bestCandidateRef: string | null;
+  l4Escalated: boolean;
+  history: MetricPointView[];
+}
+
+export interface OwnerGateView {
+  gateId: string;
+  requestedBy: string;
+  requestedAt: string;
+  reason: string;
+  violations: Array<{ code: string; subject: string; detail: string }>;
+}
+
+export interface AcceptanceTreeView {
+  revision: number;
+  objective: string;
+  firstScreenMode: 'climbing_curve' | 'compact_gates';
+  activeTier: 'default_on' | 'auto_escalated' | 'owner_gated';
+  pairedAbbaActive: boolean;
+  outOfTreeSealActive: boolean;
+  l4BranchingActive: boolean;
+  milestoneStatus: string;
+  gates: GateNodeView[];
+  metrics: MetricNodeView[];
+  pendingOwnerGate: OwnerGateView | null;
 }
 
 export interface Gap { reason: string | null; resolutionHint: string | null; evidenceRequired: string | null; owner: string | null; failedChecks: number }
@@ -81,11 +142,166 @@ function parseOutcomes(raw: unknown): Outcome[] {
   }).filter(o => o.id);
 }
 
+function parseAcceptanceTree(raw: unknown): AcceptanceTreeView | null {
+  const tr = record(raw);
+  if (tr.schema_version !== 'loopx_goal_acceptance_tree_v0') return null;
+  const profile = record(tr.capability_profile);
+  const gates: GateNodeView[] = list(tr.gates).map(item => {
+    const g = record(item);
+    const th = g.threshold ? record(g.threshold) : null;
+    const thresholdLabel = th && typeof th.operator === 'string' && typeof th.value === 'number'
+      ? `${th.operator} ${th.value}${typeof th.unit === 'string' && th.unit ? ` ${th.unit}` : ''}`
+      : null;
+    const verdict: GateNodeView['verdict'] = g.verdict === 'passed' || g.verdict === 'failed' ? g.verdict : 'unverified';
+    const tier: GateNodeView['tier'] = g.tier === 'auto_escalated' || g.tier === 'owner_gated' ? g.tier : 'default_on';
+    const addedBy: GateNodeView['addedBy'] = g.added_by === 'agent_tightening' || g.added_by === 'owner' ? g.added_by : 'cold_start';
+    return {
+      id: String(g.id ?? ''),
+      title: text(g.title) ?? String(g.id ?? ''),
+      tier,
+      verdict,
+      thresholdLabel,
+      counterexampleRef: text(g.counterexample_ref),
+      sealedHoldout: Boolean(text(g.sealed_holdout_ref)),
+      externalPackId: text(g.external_pack_id),
+      addedBy,
+    };
+  }).filter(g => Boolean(g.id));
+
+  const metrics: MetricNodeView[] = list(tr.metrics).map(item => {
+    const m = record(item);
+    const ratchet = record(m.ratchet);
+    const history: MetricPointView[] = list(m.history)
+      .map(ptRaw => {
+        const pt = record(ptRaw);
+        if (typeof pt.value !== 'number' || !Number.isFinite(pt.value)) return null;
+        const ptStatus = pt.status === 'promoted' || pt.status === 'diagnostic_only' ? pt.status : 'regressed';
+        return {
+          turnIndex: typeof pt.turn_index === 'number' ? pt.turn_index : 0,
+          candidateRef: text(pt.candidate_ref) ?? 'candidate',
+          value: pt.value,
+          status: ptStatus,
+          runnerStrategy: pt.runner_strategy === 'paired_abba' ? 'paired_abba' : 'single_shot',
+          recordedAt: text(pt.recorded_at) ?? '',
+          failingGateIds: list(pt.failing_gate_ids).filter((id): id is string => typeof id === 'string'),
+        } satisfies MetricPointView;
+      })
+      .filter((pt): pt is MetricPointView => pt !== null);
+
+    return {
+      id: String(m.id ?? ''),
+      title: text(m.title) ?? String(m.metric ?? m.id ?? ''),
+      metric: text(m.metric) ?? String(m.id ?? ''),
+      unit: typeof m.unit === 'string' ? m.unit : '',
+      higherIsBetter: m.higher_is_better === true,
+      primary: m.primary !== false,
+      runnerStrategy: (m.runner_strategy === 'paired_abba' ? 'paired_abba' : 'single_shot') as MetricNodeView['runnerStrategy'],
+      sealedHoldout: Boolean(text(m.sealed_holdout_ref)),
+      baselineValue: typeof ratchet.baseline_value === 'number' && Number.isFinite(ratchet.baseline_value) ? ratchet.baseline_value : null,
+      bestValue: typeof ratchet.best_value === 'number' && Number.isFinite(ratchet.best_value) ? ratchet.best_value : null,
+      bestCandidateRef: text(ratchet.best_candidate_ref),
+      l4Escalated: ratchet.l4_counterfactual_escalated === true,
+      history,
+    };
+  }).filter(m => Boolean(m.id));
+
+  let pendingOwnerGate: OwnerGateView | null = null;
+  if (tr.pending_owner_gate && typeof tr.pending_owner_gate === 'object') {
+    const pog = record(tr.pending_owner_gate);
+    if (text(pog.gate_id)) {
+      pendingOwnerGate = {
+        gateId: String(pog.gate_id),
+        requestedBy: text(pog.requested_by_agent_id) ?? 'agent',
+        requestedAt: text(pog.requested_at) ?? '',
+        reason: text(pog.reason) ?? '',
+        violations: list(pog.violations).map(v => {
+          const vr = record(v);
+          return {
+            code: text(vr.code) ?? 'relaxation',
+            subject: text(vr.subject) ?? '',
+            detail: text(vr.detail) ?? '',
+          };
+        }),
+      };
+    }
+  }
+
+  return {
+    revision: typeof tr.revision === 'number' ? tr.revision : 1,
+    objective: text(tr.objective) ?? '',
+    firstScreenMode: metrics.length > 0 || profile.first_screen_mode === 'climbing_curve' ? 'climbing_curve' : 'compact_gates',
+    activeTier: profile.active_tier === 'owner_gated' || profile.active_tier === 'auto_escalated' ? profile.active_tier : 'default_on',
+    pairedAbbaActive: profile.paired_abba_active === true,
+    outOfTreeSealActive: profile.out_of_tree_seal_active === true,
+    l4BranchingActive: profile.l4_stall_branching_active === true,
+    milestoneStatus: text(tr.milestone_status) ?? 'cold_start_ready',
+    gates,
+    metrics,
+    pendingOwnerGate,
+  };
+}
+
+/** Unified AcceptanceTree read model: prefers native `acceptance_tree` and seamlessly projects legacy checks/outcomes into compact `GateNodeView`s so UI renders a single unified model. */
+export function resolveAcceptanceTreeView(contract: Contract | null | undefined): AcceptanceTreeView | null {
+  if (!contract) return null;
+  if (contract.acceptanceTree) return contract.acceptanceTree;
+  const gates: GateNodeView[] = [];
+  const seen = new Set<string>();
+  if (contract.checks) {
+    for (const c of criterionStates(contract.checks)) {
+      seen.add(c.id);
+      gates.push({
+        id: c.id,
+        title: c.description || c.id,
+        tier: 'default_on',
+        verdict: c.state === 'accepted' ? 'passed' : c.state === 'failed' ? 'failed' : 'unverified',
+        thresholdLabel: null,
+        counterexampleRef: null,
+        sealedHoldout: false,
+        externalPackId: null,
+        addedBy: 'owner',
+      });
+    }
+  }
+  for (const out of contract.outcomes) {
+    for (const req of out.requirements) {
+      if (seen.has(req.id)) continue;
+      seen.add(req.id);
+      gates.push({
+        id: req.id,
+        title: req.description || req.id,
+        tier: 'default_on',
+        verdict: req.status === 'accepted' ? 'passed' : req.status === 'failed' ? 'failed' : 'unverified',
+        thresholdLabel: null,
+        counterexampleRef: null,
+        sealedHoldout: false,
+        externalPackId: null,
+        addedBy: 'cold_start',
+      });
+    }
+  }
+  if (gates.length === 0) return null;
+  return {
+    revision: contract.checks?.revision ?? 1,
+    objective: contract.checks?.objective ?? contract.outcomes[0]?.objective ?? '',
+    firstScreenMode: 'compact_gates',
+    activeTier: 'default_on',
+    pairedAbbaActive: false,
+    outOfTreeSealActive: false,
+    l4BranchingActive: false,
+    milestoneStatus: gates.every(g => g.verdict === 'passed') ? 'gates_verified' : 'cold_start_ready',
+    gates,
+    metrics: [],
+    pendingOwnerGate: null,
+  };
+}
+
 /** The contract as the owner supplies it; `{}` (nothing declared) is a contract with nothing in it, not an error. */
 export function parseContract(raw: unknown): Contract | null {
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return null;
   const c = record(raw);
   const outcomes = parseOutcomes(c.outcome_requirements);
+  const acceptanceTree = parseAcceptanceTree(c.acceptance_tree);
   let checks: Checks | null = null;
   if (Array.isArray(c.criteria)) {
     const v = record(c.verification);
@@ -104,7 +320,12 @@ export function parseContract(raw: unknown): Contract | null {
       } : null,
     };
   }
-  return { lifecycleState: text(c.lifecycle_state), outcomes, checks };
+  return {
+    lifecycleState: text(c.lifecycle_state),
+    outcomes,
+    checks,
+    ...(acceptanceTree ? { acceptanceTree } : {}),
+  };
 }
 
 export function parseObservation(raw: unknown): Observation | null {
@@ -193,6 +414,24 @@ export const operateAcceptance = (token: string | undefined, goalId: string, act
     body: JSON.stringify({
       goal_id: goalId, action, expected_provider_revision: providerRevision,
       ...(action === 'verify' ? {} : { operation_id: `acceptance-ui:${crypto.randomUUID?.() ?? `${Date.now()}-${Math.random()}`}` }),
+    }),
+  }).then(raw => parseReadback(goalId, raw));
+
+/** Owner-only adjudication of an Agent's blocked AcceptanceTree relaxation/redefinition request. */
+export const resolveTreeOwnerGate = (
+  token: string | undefined,
+  goalId: string,
+  decision: 'approve' | 'reject',
+  providerRevision: string,
+): Promise<Readback> =>
+  call<Record<string, unknown>>(token, ACCEPTANCE, {
+    method: 'POST',
+    body: JSON.stringify({
+      goal_id: goalId,
+      action: 'resolve-tree-gate',
+      expected_provider_revision: providerRevision,
+      operation_id: `acceptance-tree-gate:${decision}:${crypto.randomUUID?.() ?? `${Date.now()}-${Math.random()}`}`,
+      document: { decision },
     }),
   }).then(raw => parseReadback(goalId, raw));
 

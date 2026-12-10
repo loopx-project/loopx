@@ -14,6 +14,7 @@ from ..control_plane.goals.acceptance import (
     GoalAcceptanceRejected,
     configure_goal_acceptance,
     handoff_goal_outcomes,
+    mutate_goal_acceptance_tree,
     refine_goal_outcome,
     update_goal_objective,
     inspect_goal_acceptance,
@@ -87,7 +88,28 @@ Owner check-scope reconciliation (configure without --agent-id):
   docs/reference/goal-acceptance-observations.md#owner-check-scope-reconciliation''',
     )
     add_format(parser)
-    parser.add_argument("action", type=lambda value: "clear-checks" if value == "disable" else value, choices=("inspect", "prepare", "configure", "verify", "clear-checks", "refine", "handoff", "prepare-objective", "inspect-proposal", "apply-proposal", "revise-objective", "adopt-objective"))
+    parser.add_argument(
+        "action",
+        type=lambda value: "clear-checks" if value == "disable" else value,
+        choices=(
+            "inspect",
+            "prepare",
+            "configure",
+            "verify",
+            "clear-checks",
+            "refine",
+            "handoff",
+            "prepare-objective",
+            "inspect-proposal",
+            "apply-proposal",
+            "revise-objective",
+            "adopt-objective",
+            "bootstrap-tree",
+            "evolve-tree",
+            "evaluate-tree",
+            "resolve-tree-gate",
+        ),
+    )
     parser.add_argument("--goal-id", required=True)
     parser.add_argument(
         "--proposal-id", help="Existing objective proposal ID for inspect-proposal/apply-proposal; reuses the original reviewed request and recovery identity.",
@@ -181,6 +203,33 @@ def render_goal_acceptance(payload: dict[str, Any]) -> str:
         lines.append("  work: " + (", ".join(f"{work['todo_id']} ({work['status']})" for work in outcome["work"]) or "not linked"))
     for gap in (contract.get("outcome_requirements") or {}).get("acceptance_gaps", []):
         lines.append(f"- next work for {gap['outcome_id']}: {', '.join(gap['requirement_ids'])} still needs evidence or linked work; use existing replan")
+    tree = contract.get("acceptance_tree")
+    if isinstance(tree, dict):
+        profile = tree.get("capability_profile") or {}
+        gates = tree.get("gates") or []
+        metrics = tree.get("metrics") or []
+        lines.append(
+            f"- acceptance tree (revision {tree.get('revision')}): "
+            f"{len(gates)} gate(s), {len(metrics)} metric(s), "
+            f"view={profile.get('first_screen_mode')}, tier={profile.get('active_tier')}, "
+            f"milestone={tree.get('milestone_status')}"
+        )
+        for gate in gates:
+            lines.append(f"  - gate {gate.get('id')}: {gate.get('title')} [{gate.get('verdict')}]")
+        for metric in metrics:
+            ratchet = metric.get("ratchet") or {}
+            lines.append(
+                f"  - metric {metric.get('id')} ({metric.get('metric')}): "
+                f"best={ratchet.get('best_value')} {metric.get('unit') or ''} "
+                f"baseline={ratchet.get('baseline_value')} runner={metric.get('runner_strategy')}"
+            )
+        if pending_gate := tree.get("pending_owner_gate"):
+            lines.append(
+                f"  - owner gate required ({pending_gate.get('gate_id')}): "
+                f"requested by {pending_gate.get('requested_by_agent_id')} — {pending_gate.get('reason')}"
+            )
+    if payload.get("tree_evolution_status") == "owner_gate_required":
+        lines.append("- evolution held: relaxation or metric redefinition escalated to Owner Gate")
     return "\n".join(lines)
 
 
@@ -250,6 +299,41 @@ def handle_goal_acceptance_command(
                 raise ValueError("acceptance document must be a JSON object")
             payload = prepare_acceptance_check(**common, document=document,
                 operation_id=args.operation_id, execute=args.execute)
+        elif args.action in {
+            "bootstrap-tree",
+            "evolve-tree",
+            "evaluate-tree",
+            "resolve-tree-gate",
+        }:
+            if not args.expected_provider_revision or not args.operation_id:
+                raise ValueError(
+                    f"{args.action} requires --expected-provider-revision from inspect and a stable --operation-id"
+                )
+            document = (
+                json.loads(args.document.read_text(encoding="utf-8"))
+                if args.document is not None
+                else {}
+            )
+            if not isinstance(document, dict):
+                raise ValueError("AcceptanceTree document must be a JSON object")
+            if args.action != "bootstrap-tree" and args.document is None:
+                raise ValueError(f"{args.action} requires --document")
+            tree_op_map = {
+                "bootstrap-tree": "bootstrap",
+                "evolve-tree": "evolve",
+                "evaluate-tree": "evaluate",
+                "resolve-tree-gate": "resolve_owner_gate",
+            }
+            payload = public_goal_acceptance(
+                mutate_goal_acceptance_tree(
+                    **common,
+                    tree_operation=tree_op_map[args.action],
+                    document=document,
+                    expected_provider_revision=args.expected_provider_revision,
+                    operation_id=args.operation_id,
+                    execute=args.execute,
+                )
+            )
         elif args.action in {"configure", "clear-checks"}:
             if not args.expected_provider_revision:
                 raise ValueError(

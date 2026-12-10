@@ -1,0 +1,441 @@
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { chmod, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { FileAuthorityStore } from "../../loopx/control_plane/coordination/file_authority_store.ts";
+import { SqliteAuthorityStore } from "../../loopx/control_plane/coordination/sqlite_authority_store.ts";
+import { mutateGoalAcceptanceTree } from "../../loopx/control_plane/goals/acceptance_authority.ts";
+import { projectGoalAcceptance } from "../../loopx/control_plane/goals/acceptance_contract.ts";
+import {
+  bootstrapAcceptanceTree,
+  evaluateAcceptanceTree,
+  evolveAcceptanceTree,
+  freezeOutOfTreeSealedHoldout,
+  probeMetricVariance,
+  resolveAcceptanceTreeOwnerGate,
+  runAdaptiveMetricLeaf,
+  runPairedAbbaLeaf,
+  verifyHeldOutVerifyTreeAttestation,
+  verifyOutOfTreeSealedHoldout,
+} from "../../loopx/control_plane/verify_tree/index.ts";
+import { authorityProjectionFixture, todoFixtureRecord } from "./authority_projection_fixture.ts";
+
+function buildSignedAttestation(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  const payload: Record<string, unknown> = {
+    schema_version: "held_out_verify_tree_attestation_v0",
+    pack_id: "loopx-core-deep",
+    tier: "L2_private_deep",
+    candidate_core_sha: "a".repeat(40),
+    pinned_tree_sha: "b".repeat(40),
+    manifest_sha256: "c".repeat(64),
+    passed_count: 14,
+    failed_count: 0,
+    skipped_count: 0,
+    exit_code: 0,
+    generated_at: "2026-12-10T08:00:00Z",
+    ...overrides,
+  };
+  const keys = Object.keys(payload).filter((k) => k !== "attestation_sha256").sort();
+  const canonical = `{${keys.map((k) => `${JSON.stringify(k)}:${JSON.stringify(payload[k])}`).join(",")}}`;
+  payload.attestation_sha256 = createHash("sha256").update(canonical).digest("hex");
+  return payload;
+}
+
+test("cold-start bootstrapAcceptanceTree adapts between climbing_curve and compact_gates without manual Research Mode", () => {
+  const quantTree = bootstrapAcceptanceTree({
+    goal_id: "cli-retrieval",
+    objective: "Optimize composable CLI trajectory search latency <= 15ms while preserving recall",
+    sealed_holdout_ref: `sha256:${"e".repeat(64)}`,
+  });
+  assert.equal(quantTree.capability_profile.first_screen_mode, "climbing_curve");
+  assert.equal(quantTree.capability_profile.out_of_tree_seal_active, true);
+  assert.equal(quantTree.capability_profile.active_tier, "auto_escalated");
+  assert.ok(quantTree.gates.length >= 3);
+  assert.equal(quantTree.metrics.length, 1);
+  assert.equal(quantTree.metrics[0]!.higher_is_better, false);
+  assert.deepEqual(
+    quantTree.metrics[0]!.prerequisite_gate_ids,
+    quantTree.gates.map((g) => g.id).sort(),
+  );
+
+  const bugfixTree = bootstrapAcceptanceTree({
+    goal_id: "fix-crash",
+    objective: "Fix null pointer crash when reloading empty configuration file",
+  });
+  assert.equal(bugfixTree.capability_profile.first_screen_mode, "compact_gates");
+  assert.equal(bugfixTree.capability_profile.active_tier, "default_on");
+  assert.equal(bugfixTree.metrics.length, 0);
+  assert.equal(bugfixTree.gates.length, 1);
+});
+
+test("Meta-Invariant M1 degrades MetricNode readings to diagnostic_only whenever any prerequisite GateNode fails or is unverified", () => {
+  const tree0 = bootstrapAcceptanceTree({
+    goal_id: "kernel-opt",
+    objective: "Optimize RMSNorm kernel latency <= 15ms",
+  });
+  const metricId = tree0.metrics[0]!.id;
+
+  // Attempt metric promotion before gates pass -> M1 voids promotion to diagnostic_only
+  const tree1 = evaluateAcceptanceTree(tree0, {
+    gate_results: [
+      { gate_id: "gate.correctness_invariants", passed: false, counterexample_ref: "nan_on_fp16_tail" },
+      { gate_id: "gate.target_threshold", passed: true, observed_value: 8.2 },
+    ],
+    metric_readings: [
+      { metric_id: metricId, value: 8.2, candidate_ref: "cand-broken-fast", turn_index: 1 },
+    ],
+  });
+  assert.equal(tree1.metrics[0]!.history[0]!.status, "diagnostic_only");
+  assert.deepEqual(tree1.metrics[0]!.history[0]!.failing_gate_ids, ["gate.correctness_invariants"]);
+  assert.equal(tree1.metrics[0]!.ratchet.best_value, null);
+  assert.equal(tree1.milestone_status, "blocked_m1_prerequisite");
+
+  // Fix correctness gate -> metric promotes baseline & best_value, and >1% variance auto-escalates paired_abba
+  const tree2 = evaluateAcceptanceTree(tree1, {
+    gate_results: [{ gate_id: "gate.correctness_invariants", passed: true }],
+    metric_readings: [
+      {
+        metric_id: metricId,
+        value: 14.0,
+        candidate_ref: "cand-baseline",
+        turn_index: 2,
+        relative_variance: 0.025,
+      },
+    ],
+  });
+  assert.equal(tree2.metrics[0]!.history.at(-1)!.status, "promoted");
+  assert.equal(tree2.metrics[0]!.ratchet.baseline_value, 14.0);
+  assert.equal(tree2.metrics[0]!.ratchet.best_value, 14.0);
+  assert.equal(tree2.metrics[0]!.runner_strategy, "paired_abba");
+  assert.equal(tree2.capability_profile.paired_abba_active, true);
+  assert.equal(tree2.milestone_status, "ratchet_promoted");
+
+  // Two <1.5% marginal stalls trigger L4 counterfactual escalation; healthy >=1.5% gain resets stall count
+  const tree3 = evaluateAcceptanceTree(tree2, {
+    metric_readings: [{ metric_id: metricId, value: 13.9, candidate_ref: "cand-tiny-1", turn_index: 3 }],
+  });
+  assert.equal(tree3.metrics[0]!.ratchet.consecutive_stall_count, 1);
+  assert.equal(tree3.metrics[0]!.ratchet.l4_counterfactual_escalated, false);
+
+  const tree4 = evaluateAcceptanceTree(tree3, {
+    metric_readings: [{ metric_id: metricId, value: 13.85, candidate_ref: "cand-tiny-2", turn_index: 4 }],
+  });
+  assert.equal(tree4.metrics[0]!.ratchet.consecutive_stall_count, 2);
+  assert.equal(tree4.metrics[0]!.ratchet.l4_counterfactual_escalated, true);
+  assert.equal(tree4.milestone_status, "stalled_l4_branching");
+
+  const tree5 = evaluateAcceptanceTree(tree4, {
+    metric_readings: [{ metric_id: metricId, value: 10.5, candidate_ref: "cand-breakthrough", turn_index: 5 }],
+  });
+  assert.equal(tree5.metrics[0]!.ratchet.best_value, 10.5);
+  assert.equal(tree5.metrics[0]!.ratchet.consecutive_stall_count, 0);
+  assert.equal(tree5.metrics[0]!.ratchet.l4_counterfactual_escalated, false);
+});
+
+test("Asymmetric Autonomous Evolution Law permits Agent rightward tightening and blocks leftward relaxation behind an Owner Gate", () => {
+  const base = bootstrapAcceptanceTree({
+    goal_id: "prefix-sched",
+    objective: "Optimize scheduler latency <= 15ms",
+  });
+
+  // Rightward tightening by Agent succeeds automatically
+  const tightened = evolveAcceptanceTree(
+    base,
+    {
+      append_gates: [
+        {
+          id: "gate.crash_recovery_zero_dirty_read",
+          title: "Crash restart produces zero dirty reads on replay",
+        },
+      ],
+      update_gates: [
+        {
+          id: "gate.target_threshold",
+          threshold: { operator: "<=", value: 12, unit: "ms" },
+        },
+      ],
+      sealed_holdout_ref: `sha256:${"f".repeat(64)}`,
+    },
+    "antigravity-architect",
+  );
+  assert.equal(tightened.status, "applied");
+  assert.ok(
+    tightened.tree.metrics[0]!.prerequisite_gate_ids.includes(
+      "gate.crash_recovery_zero_dirty_read",
+    ),
+  );
+  assert.equal(
+    tightened.tree.gates.find((g) => g.id === "gate.target_threshold")?.threshold?.value,
+    12,
+  );
+
+  // Leftward relaxation by Agent is deterministically intercepted into pending_owner_gate
+  const relaxedAttempt = evolveAcceptanceTree(
+    tightened.tree,
+    {
+      remove_gate_ids: ["gate.crash_recovery_zero_dirty_read"],
+      update_gates: [
+        {
+          id: "gate.target_threshold",
+          threshold: { operator: "<=", value: 25, unit: "ms" },
+        },
+      ],
+      reason: "Cannot hit 12ms budget under skewed load",
+    },
+    "antigravity-architect",
+  );
+  assert.equal(relaxedAttempt.status, "owner_gate_required");
+  assert.equal(
+    relaxedAttempt.reason_code,
+    "acceptance_tree_relaxation_requires_owner_gate",
+  );
+  assert.equal(relaxedAttempt.violations.length, 2);
+  // Active gates remain strictly unchanged while pending_owner_gate is surfaced
+  assert.equal(relaxedAttempt.tree.gates.length, tightened.tree.gates.length);
+  assert.equal(
+    relaxedAttempt.tree.gates.find((g) => g.id === "gate.target_threshold")?.threshold?.value,
+    12,
+  );
+  assert.equal(relaxedAttempt.tree.milestone_status, "awaiting_owner_gate");
+  assert.ok(relaxedAttempt.tree.pending_owner_gate !== null);
+
+  // Owner rejection keeps strict tree and clears pending_owner_gate
+  const rejected = resolveAcceptanceTreeOwnerGate(relaxedAttempt.tree, "reject");
+  assert.equal(rejected.pending_owner_gate, null);
+  assert.equal(rejected.gates.length, tightened.tree.gates.length);
+
+  // Owner approval applies the proposed relaxation cleanly
+  const approved = resolveAcceptanceTreeOwnerGate(relaxedAttempt.tree, "approve");
+  assert.equal(approved.pending_owner_gate, null);
+  assert.equal(
+    approved.gates.find((g) => g.id === "gate.target_threshold")?.threshold?.value,
+    25,
+  );
+  assert.ok(!approved.gates.some((g) => g.id === "gate.crash_recovery_zero_dirty_read"));
+});
+
+test("external loopx-verify-trees held_out_verify_tree_attestation_v0 binds cryptographically without private path leaks", () => {
+  const tree = bootstrapAcceptanceTree({
+    goal_id: "loopx-release",
+    objective: "Improve Turn dispatch latency <= 50ms",
+    gates: [
+      { id: "gate.l0_public", title: "Public L0 invariants pass" },
+      {
+        id: "gate.l2_private_deep",
+        title: "Mounted private L2 deep pack passes",
+        external_pack_id: "loopx-core-deep",
+      },
+    ],
+  });
+  const metricId = tree.metrics[0]!.id;
+
+  const failAttestation = buildSignedAttestation({ passed_count: 13, failed_count: 1, exit_code: 1 });
+  const afterFail = evaluateAcceptanceTree(tree, {
+    gate_results: [{ gate_id: "gate.l0_public", passed: true }],
+    external_attestations: [failAttestation],
+    metric_readings: [{ metric_id: metricId, value: 32.0, candidate_ref: "cand-regressed-l2" }],
+  });
+  assert.equal(
+    afterFail.gates.find((g) => g.id === "gate.l2_private_deep")?.verdict,
+    "failed",
+  );
+  assert.equal(afterFail.metrics[0]!.history[0]!.status, "diagnostic_only");
+  assert.equal(afterFail.metrics[0]!.ratchet.best_value, null);
+
+  const passAttestation = buildSignedAttestation({ passed_count: 14, failed_count: 0, exit_code: 0 });
+  const afterPass = evaluateAcceptanceTree(afterFail, {
+    external_attestations: [passAttestation],
+    metric_readings: [{ metric_id: metricId, value: 33.5, candidate_ref: "cand-clean-l2" }],
+  });
+  assert.equal(
+    afterPass.gates.find((g) => g.id === "gate.l2_private_deep")?.verdict,
+    "passed",
+  );
+  assert.equal(afterPass.metrics[0]!.ratchet.best_value, 33.5);
+
+  // Reject dry-run verify-only and tampered/path-leaking attestations
+  assert.throws(
+    () => verifyHeldOutVerifyTreeAttestation({ ...passAttestation, verified_only: true }),
+    /verify-only/,
+  );
+  assert.throws(
+    () => verifyHeldOutVerifyTreeAttestation({ ...passAttestation, passed_count: 999 }),
+    /digest mismatch/,
+  );
+  assert.throws(
+    () =>
+      verifyHeldOutVerifyTreeAttestation({
+        ...passAttestation,
+        pack_id: "/Users/secret/private-pack",
+      }),
+    /private local paths/,
+  );
+});
+
+test("LeafRunner out_of_tree_seal freezes hardlinked read-only holdout and paired_abba cancels linear drift", async () => {
+  const scratch = await mkdtemp(join(tmpdir(), "loopx-leaf-runner-"));
+  const unfreezePermissions = async (dir: string) => {
+    await chmod(dir, 0o755).catch(() => undefined);
+  };
+  try {
+    const sourceDir = join(scratch, "raw-dataset");
+    const solverDir = join(scratch, "solver-worktree");
+    const sealParent = join(scratch, "out-of-tree-seals");
+    await mkdir(join(sourceDir, "split"), { recursive: true });
+    await mkdir(solverDir, { recursive: true });
+    await writeFile(join(sourceDir, "split", "tier2.jsonl"), '{"id":1,"q":"test"}\n');
+
+    // Refuse sealing inside solver writable workspace
+    assert.throws(
+      () =>
+        freezeOutOfTreeSealedHoldout({
+          sealId: "bad-inside-solver",
+          sourceRoot: sourceDir,
+          relativePaths: ["split/tier2.jsonl"],
+          sealDestinationRoot: solverDir,
+          solverWritableRoot: solverDir,
+        }),
+      /strictly outside/,
+    );
+
+    // Refuse symlink holdout sources
+    await symlink(join(sourceDir, "split", "tier2.jsonl"), join(sourceDir, "link.jsonl"));
+    assert.throws(
+      () =>
+        freezeOutOfTreeSealedHoldout({
+          sealId: "bad-symlink",
+          sourceRoot: sourceDir,
+          relativePaths: ["link.jsonl"],
+          sealDestinationRoot: sealParent,
+          solverWritableRoot: solverDir,
+        }),
+      /symbolic links/,
+    );
+
+    const manifest = freezeOutOfTreeSealedHoldout({
+      sealId: "turn0-holdout",
+      sourceRoot: sourceDir,
+      relativePaths: ["split/tier2.jsonl"],
+      sealDestinationRoot: sealParent,
+      solverWritableRoot: solverDir,
+    });
+    assert.match(manifest.seal_digest, /^sha256:[0-9a-f]{64}$/);
+    const verified = verifyOutOfTreeSealedHoldout(manifest, solverDir);
+    assert.equal(verified.ok, true);
+
+    // Deterministic metric -> single_shot
+    const detProbe = await probeMetricVariance(async () => 42.0);
+    assert.equal(detProbe.recommended_strategy, "single_shot");
+
+    // High-jitter metric with linear thermal drift (t = 1..4: +10ms per step, B is 10ms faster than A)
+    let step = 0;
+    const abba = await runPairedAbbaLeaf({
+      higherIsBetter: false,
+      rounds: 1,
+      measureBaseline: async () => {
+        step += 1;
+        return 100 + 10 * step;
+      },
+      measureCandidate: async () => {
+        step += 1;
+        return 90 + 10 * step;
+      },
+    });
+    assert.deepEqual(abba.execution_order, ["A", "B", "B", "A"]);
+    // A runs at step 1 (110) and step 4 (140) => mean 125
+    // B runs at step 2 (110) and step 3 (120) => mean 115 => exact -10ms drift-cancelled delta!
+    assert.equal(abba.mean_a, 125);
+    assert.equal(abba.mean_b, 115);
+    assert.equal(abba.paired_delta, -10);
+    assert.equal(abba.improved, true);
+
+    let jitterToggle = 0;
+    const adaptive = await runAdaptiveMetricLeaf({
+      strategy: "auto",
+      higherIsBetter: false,
+      sealedHoldout: { manifest, solverWritableRoot: solverDir },
+      measureBaseline: async () => {
+        jitterToggle += 1;
+        return jitterToggle % 2 === 1 ? 100 : 105; // ~4.88% variance > 1%
+      },
+      measureCandidate: async () => 92,
+    });
+    assert.equal(adaptive.runner_strategy, "paired_abba");
+    assert.equal(adaptive.seal_verified, true);
+    assert.equal(adaptive.value, 92);
+
+    await unfreezePermissions(join(manifest.sealed_root, "split"));
+    await unfreezePermissions(manifest.sealed_root);
+  } finally {
+    await rm(scratch, { recursive: true, force: true });
+  }
+});
+
+for (const provider of ["file", "sqlite"] as const) {
+  test(`${provider}: AuthorityStore preserves default-off parity and persists AcceptanceTree CAS mutations + idempotent replay`, async () => {
+    const scratch = await mkdtemp(join(tmpdir(), `loopx-tree-store-${provider}-`));
+    try {
+      const goalId = "goal-tree-cas";
+      const store =
+        provider === "file"
+          ? new FileAuthorityStore(scratch, goalId)
+          : new SqliteAuthorityStore(scratch, goalId);
+      const seeded = await store.commitAuthority({
+        operation_id: "seed",
+        expected_provider_revision: null,
+        next_projection: authorityProjectionFixture(goalId, [
+          todoFixtureRecord({
+            todo_id: "todo_1",
+            role: "agent",
+            status: "open",
+            done: false,
+            text: "Implement cold-start AcceptanceTree",
+            archive_state: "active",
+          }),
+        ]),
+        events: [],
+        receipts: [],
+      });
+      assert.equal(seeded.status, "applied");
+      const loaded0 = await store.loadAuthority();
+      assert.equal(loaded0.status, "loaded");
+      // Default-off parity: empty contract projection before AcceptanceTree is bootstrapped
+      assert.deepEqual(projectGoalAcceptance(loaded0.head, goalId), {});
+
+      const bootReq = {
+        goal_id: goalId,
+        operation_id: "op-tree-boot-1",
+        actor_agent_id: "antigravity-architect",
+        expected_provider_revision: loaded0.provider_revision,
+        tree_operation: "bootstrap",
+        document: {
+          objective: "Optimize retrieval search latency <= 15ms",
+        },
+      };
+      const bootRes = await mutateGoalAcceptanceTree(store, bootReq);
+      assert.equal(bootRes.status, "applied");
+      const treeProj = (bootRes.goal_acceptance_contract as Record<string, unknown>)
+        .acceptance_tree as Record<string, unknown>;
+      assert.equal(treeProj.revision, 1);
+
+      // Idempotent replay with same operation_id
+      const replayRes = await mutateGoalAcceptanceTree(store, bootReq);
+      assert.equal(replayRes.status, "replayed");
+
+      // Agent cannot re-bootstrap an existing tree to wipe counterexample gates
+      const loaded1 = await store.loadAuthority();
+      assert.equal(loaded1.status, "loaded");
+      const wipeAttempt = await mutateGoalAcceptanceTree(store, {
+        ...bootReq,
+        operation_id: "op-tree-wipe",
+        expected_provider_revision: loaded1.provider_revision,
+      });
+      assert.equal(wipeAttempt.status, "failed");
+      assert.equal(wipeAttempt.reason_code, "acceptance_tree_already_initialized");
+    } finally {
+      await rm(scratch, { recursive: true, force: true });
+    }
+  });
+}

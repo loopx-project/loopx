@@ -1,0 +1,241 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+
+def _run_cli(repo_root: Path, home_dir: Path, *args: str) -> tuple[int, dict[str, object]]:
+    env = {**os.environ, "HOME": str(home_dir)}
+    proc = subprocess.run(
+        [sys.executable, "-m", "loopx.cli", "--format", "json", *args],
+        cwd=repo_root,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    payload = json.loads(proc.stdout)
+    return proc.returncode, payload
+
+
+def _build_signed_attestation(
+    *,
+    pack_id: str = "loopx-core-deep",
+    passed_count: int = 12,
+    failed_count: int = 0,
+    exit_code: int = 0,
+) -> dict[str, object]:
+    payload: dict[str, object] = {
+        "schema_version": "held_out_verify_tree_attestation_v0",
+        "pack_id": pack_id,
+        "tier": "L2_private_deep",
+        "candidate_core_sha": "a" * 40,
+        "pinned_tree_sha": "b" * 40,
+        "manifest_sha256": "c" * 64,
+        "passed_count": passed_count,
+        "failed_count": failed_count,
+        "skipped_count": 0,
+        "exit_code": exit_code,
+        "generated_at": "2026-12-10T08:00:00+00:00",
+    }
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    payload["attestation_sha256"] = hashlib.sha256(canonical).hexdigest()
+    return payload
+
+
+def test_goal_acceptance_tree_cli_cold_start_m1_and_asymmetric_evolution(tmp_path: Path) -> None:
+    repo_root = Path(__file__).resolve().parents[2]
+    home = tmp_path / "home"
+    home.mkdir()
+    project = tmp_path / "proj"
+    project.mkdir()
+    runtime = home / ".loopx"
+    registry = project / ".loopx" / "registry.json"
+    goal_id = "cli-tree-e2e"
+    base_opts = ("--registry", str(registry), "--runtime-root", str(runtime))
+
+    code, boot = _run_cli(
+        repo_root,
+        home,
+        *base_opts,
+        "bootstrap",
+        "--project",
+        str(project),
+        "--goal-id",
+        goal_id,
+        "--objective",
+        "Optimize CLI trajectory retrieval latency <= 15ms",
+    )
+    assert code == 0, boot
+    code, reg = _run_cli(
+        repo_root,
+        home,
+        *base_opts,
+        "register-agent",
+        "--goal-id",
+        goal_id,
+        "--agent-id",
+        "solver",
+        "--execute",
+    )
+    assert code == 0, reg
+
+    code, inspected = _run_cli(repo_root, home, *base_opts, "goal-acceptance", "inspect", "--goal-id", goal_id)
+    assert code == 0, inspected
+    rev0 = str(inspected["provider_revision"])
+
+    # 1. Turn-1 cold-start bootstrap-tree by Agent without bespoke config
+    code, tree_boot = _run_cli(
+        repo_root,
+        home,
+        *base_opts,
+        "goal-acceptance",
+        "bootstrap-tree",
+        "--goal-id",
+        goal_id,
+        "--agent-id",
+        "solver",
+        "--expected-provider-revision",
+        rev0,
+        "--operation-id",
+        "op-boot-1",
+        "--execute",
+    )
+    assert code == 0, tree_boot
+    tree = tree_boot["goal_acceptance_contract"]["acceptance_tree"]  # type: ignore[index]
+    assert tree["capability_profile"]["first_screen_mode"] == "climbing_curve"
+    metric_id = tree["metrics"][0]["id"]
+    rev1 = str(tree_boot["provider_revision"])
+
+    # 2. Rightward monotonic tightening by Agent commits automatically
+    tighten_doc = tmp_path / "tighten.json"
+    tighten_doc.write_text(
+        json.dumps(
+            {
+                "append_gates": [
+                    {
+                        "id": "gate.l2_private",
+                        "title": "Mounted private L2 pack passes",
+                        "external_pack_id": "loopx-core-deep",
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    code, tightened = _run_cli(
+        repo_root,
+        home,
+        *base_opts,
+        "goal-acceptance",
+        "evolve-tree",
+        "--goal-id",
+        goal_id,
+        "--agent-id",
+        "solver",
+        "--document",
+        str(tighten_doc),
+        "--expected-provider-revision",
+        rev1,
+        "--operation-id",
+        "op-tighten-1",
+        "--execute",
+    )
+    assert code == 0, tightened
+    assert tightened["tree_evolution_status"] == "applied"
+    rev2 = str(tightened["provider_revision"])
+
+    # 3. M1 invariant: failed L2 attestation degrades MetricNode reading to diagnostic_only
+    eval_fail_doc = tmp_path / "eval_fail.json"
+    eval_fail_doc.write_text(
+        json.dumps(
+            {
+                "gate_results": [
+                    {"gate_id": "gate.correctness_invariants", "passed": True},
+                    {"gate_id": "gate.target_threshold", "passed": True, "observed_value": 9.5},
+                ],
+                "external_attestations": [_build_signed_attestation(failed_count=1, exit_code=1)],
+                "metric_readings": [
+                    {"metric_id": metric_id, "value": 9.5, "candidate_ref": "cand-unsafe"}
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    code, eval_fail = _run_cli(
+        repo_root,
+        home,
+        *base_opts,
+        "goal-acceptance",
+        "evaluate-tree",
+        "--goal-id",
+        goal_id,
+        "--agent-id",
+        "solver",
+        "--document",
+        str(eval_fail_doc),
+        "--expected-provider-revision",
+        rev2,
+        "--operation-id",
+        "op-eval-fail",
+        "--execute",
+    )
+    assert code == 0, eval_fail
+    m_after_fail = eval_fail["goal_acceptance_contract"]["acceptance_tree"]["metrics"][0]  # type: ignore[index]
+    assert m_after_fail["history"][-1]["status"] == "diagnostic_only"
+    assert m_after_fail["ratchet"]["best_value"] is None
+    rev3 = str(eval_fail["provider_revision"])
+
+    # 4. Leftward relaxation by Agent triggers Owner Gate; Owner rejects cleanly
+    relax_doc = tmp_path / "relax.json"
+    relax_doc.write_text(
+        json.dumps({"remove_gate_ids": ["gate.l2_private"], "reason": "Try dropping L2 gate"}),
+        encoding="utf-8",
+    )
+    code, held = _run_cli(
+        repo_root,
+        home,
+        *base_opts,
+        "goal-acceptance",
+        "evolve-tree",
+        "--goal-id",
+        goal_id,
+        "--agent-id",
+        "solver",
+        "--document",
+        str(relax_doc),
+        "--expected-provider-revision",
+        rev3,
+        "--operation-id",
+        "op-relax-1",
+        "--execute",
+    )
+    assert code == 0, held
+    assert held["tree_evolution_status"] == "owner_gate_required"
+    assert held["goal_acceptance_contract"]["acceptance_tree"]["pending_owner_gate"] is not None  # type: ignore[index]
+    rev4 = str(held["provider_revision"])
+
+    resolve_doc = tmp_path / "resolve.json"
+    resolve_doc.write_text(json.dumps({"decision": "reject"}), encoding="utf-8")
+    code, resolved = _run_cli(
+        repo_root,
+        home,
+        *base_opts,
+        "goal-acceptance",
+        "resolve-tree-gate",
+        "--goal-id",
+        goal_id,
+        "--document",
+        str(resolve_doc),
+        "--expected-provider-revision",
+        rev4,
+        "--operation-id",
+        "op-resolve-1",
+        "--execute",
+    )
+    assert code == 0, resolved
+    assert resolved["goal_acceptance_contract"]["acceptance_tree"]["pending_owner_gate"] is None  # type: ignore[index]

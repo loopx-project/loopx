@@ -1,6 +1,14 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { criterionStates, displayStatus, parseContract, parseObservation, pickPreparedPlan, type Checks } from '../src/loopx/acceptance.js';
+import * as React from 'react';
+import { act, create, type ReactTestRenderer } from 'react-test-renderer';
+import { AcceptanceTreeAdaptiveCard, GoalAcceptance } from '../src/components/GoalAcceptance.js';
+import { GoalDetails } from '../src/components/GoalDetails.js';
+import { criterionStates, displayStatus, parseContract, parseObservation, pickPreparedPlan, resolveAcceptanceTreeView, type Checks } from '../src/loopx/acceptance.js';
+import type { LoopxGoal } from '../src/loopx/status.js';
+
+(globalThis as unknown as { React: typeof React }).React = React;
+const tick = () => new Promise<void>(resolve => setImmediate(resolve));
 
 const checks = (over: Partial<Checks> = {}): Checks => ({
   revision: 2, digest: 'd2', objective: 'ship', status: 'accepted', scope: 'goal',
@@ -77,4 +85,250 @@ test('only the newest applicable plan for this Goal is offered', () => {
   // An older draft is not resurrected once a newer one exists, and two made at the same instant are ambiguous.
   assert.equal(pickPreparedPlan([proposal(), proposal({ proposal_id: 'p2', created_at: '2026-11-16T02:00:00Z', status: 'cancelled' })], 'g'), null);
   assert.equal(pickPreparedPlan([proposal(), proposal({ proposal_id: 'p2' })], 'g'), null);
+});
+
+const rawQuantitativeTree = {
+  schema_version: 'loopx_goal_acceptance_tree_v0',
+  goal_id: 'g-quant',
+  revision: 3,
+  digest: 'd'.repeat(64),
+  objective: 'Optimize CLI trajectory search latency <= 15ms',
+  capability_profile: {
+    active_tier: 'auto_escalated',
+    first_screen_mode: 'climbing_curve',
+    paired_abba_active: true,
+    out_of_tree_seal_active: true,
+    l4_stall_branching_active: false,
+    workspace_provider: 'local_git_worktree',
+  },
+  milestone_status: 'ratchet_promoted',
+  gates: [
+    {
+      id: 'gate.correctness',
+      kind: 'gate',
+      title: 'Zero recall regression on LongMemEval',
+      tier: 'default_on',
+      verdict: 'passed',
+      threshold: null,
+      counterexample_ref: null,
+      sealed_holdout_ref: null,
+      external_pack_id: null,
+      added_by: 'cold_start',
+    },
+    {
+      id: 'gate.crash_replay',
+      kind: 'gate',
+      title: 'Crash replay zero dirty reads',
+      tier: 'default_on',
+      verdict: 'passed',
+      threshold: null,
+      counterexample_ref: null,
+      sealed_holdout_ref: null,
+      external_pack_id: null,
+      added_by: 'agent_tightening',
+    },
+  ],
+  metrics: [
+    {
+      id: 'metric.latency',
+      kind: 'metric',
+      title: 'End-to-end latency',
+      metric: 'latency_ms',
+      unit: 'ms',
+      higher_is_better: false,
+      primary: true,
+      prerequisite_gate_ids: ['gate.correctness', 'gate.crash_replay'],
+      runner_strategy: 'paired_abba',
+      sealed_holdout_ref: `sha256:${'f'.repeat(64)}`,
+      ratchet: {
+        baseline_value: 24.5,
+        best_value: 11.2,
+        best_candidate_ref: 'cand-fts5-mmap',
+        best_turn_index: 2,
+        consecutive_stall_count: 0,
+        l4_counterfactual_escalated: false,
+      },
+      history: [
+        {
+          turn_index: 0,
+          candidate_ref: 'cand-baseline',
+          value: 24.5,
+          status: 'promoted',
+          relative_variance: 0.03,
+          runner_strategy: 'paired_abba',
+          recorded_at: '2026-12-10T01:00:00Z',
+          failing_gate_ids: [],
+        },
+        {
+          turn_index: 1,
+          candidate_ref: 'cand-broken-unsafe',
+          value: 6.1,
+          status: 'diagnostic_only',
+          relative_variance: 0.02,
+          runner_strategy: 'paired_abba',
+          recorded_at: '2026-12-10T01:10:00Z',
+          failing_gate_ids: ['gate.correctness'],
+        },
+        {
+          turn_index: 2,
+          candidate_ref: 'cand-fts5-mmap',
+          value: 11.2,
+          status: 'promoted',
+          relative_variance: 0.015,
+          runner_strategy: 'paired_abba',
+          recorded_at: '2026-12-10T01:20:00Z',
+          failing_gate_ids: [],
+        },
+      ],
+    },
+  ],
+  pending_owner_gate: {
+    gate_id: 'owner_gate_relax_1',
+    requested_by_agent_id: 'worker-1',
+    requested_at: '2026-12-10T02:00:00Z',
+    reason: 'Requested relaxing crash replay gate',
+    violations: [{ code: 'gate_deleted', subject: 'gate.crash_replay', detail: 'Deleting gate relaxes coverage' }],
+  },
+};
+
+test('Goal Overview first screen auto-renders ratchet climbing curve for MetricNode and compact gates without MetricNode', async () => {
+  const saved = globalThis.fetch;
+  let renderer: ReactTestRenderer | undefined;
+  globalThis.fetch = async input => {
+    if (String(input).includes('status.json')) {
+      return Response.json({
+        goal_filter: 'g-quant',
+        attention_queue: {
+          items: [{
+            goal_id: 'g-quant',
+            status: 'active',
+            user_todos: { items: [], total_count: 0, open_count: 0, done_count: 0 },
+            agent_todos: { items: [], total_count: 1, open_count: 1, done_count: 0 },
+          }],
+        },
+      });
+    }
+    return Response.json({ ok: true });
+  };
+  try {
+    const parsedObs = parseObservation({
+      schema_version: 'goal_acceptance_observation_projection_v0',
+      goal_id: 'g-quant',
+      coverage: 'partial',
+      missing_sources: [],
+      truncated: false,
+      acceptance_gaps: [],
+      guards: [],
+      goal_acceptance_contract: { acceptance_tree: rawQuantitativeTree },
+    });
+    const quantGoal: LoopxGoal = {
+      goalId: 'g-quant',
+      title: 'CLI Trajectory Retrieval',
+      status: 'active',
+      activationState: 'active',
+      objective: 'Optimize CLI trajectory search latency <= 15ms',
+      parentId: null,
+      agents: ['antigravity-architect'],
+      lifecyclePhase: null,
+      updatedAt: null,
+      acceptance: parsedObs,
+    };
+
+    await act(async () => {
+      renderer = create(React.createElement(GoalDetails, {
+        goalId: 'g-quant',
+        goal: quantGoal,
+        threads: [],
+        directReader: true,
+        onBrowseFiles() {},
+      }));
+      await tick();
+    });
+
+    const card = renderer!.root.findByProps({ 'data-testid': 'acceptance-tree-card' });
+    assert.equal(card.props['data-first-screen-mode'], 'climbing_curve');
+    assert.equal(renderer!.root.findAllByType('svg').some(n => n.props.className === 'acceptance-tree-curve'), true);
+    assert.equal(renderer!.root.findAllByProps({ 'data-testid': 'acceptance-tree-m1-voided' }).length, 1);
+    assert.equal(renderer!.root.findAllByProps({ 'data-testid': 'acceptance-owner-gate' }).length, 1);
+
+    // Gate-only contract renders compact_gates with zero SVG chart chrome
+    const gateOnlyContract = parseContract({
+      criteria: [{ id: 'c1', description: 'Build passes' }],
+      revision: 1,
+      digest: 'abc',
+      objective: 'Fix crash',
+      status: 'accepted',
+      verification: { operation_id: 'op1', contract_revision: 1, contract_digest: 'abc', todo_id: null, results: [{ criterion_id: 'c1', passed: true, exit_code: 0 }] },
+    });
+    const gateOnlyView = resolveAcceptanceTreeView(gateOnlyContract)!;
+    assert.equal(gateOnlyView.firstScreenMode, 'compact_gates');
+    let compactRenderer: ReactTestRenderer | undefined;
+    await act(async () => {
+      compactRenderer = create(React.createElement(AcceptanceTreeAdaptiveCard, { tree: gateOnlyView }));
+    });
+    assert.equal(compactRenderer!.root.findAllByType('svg').length, 0);
+    await act(async () => compactRenderer?.unmount());
+  } finally {
+    await act(async () => renderer?.unmount());
+    globalThis.fetch = saved;
+  }
+});
+
+test('GoalAcceptance Owner Gate resolves relaxation requests in place via resolve-tree-gate', async () => {
+  const saved = globalThis.fetch;
+  const posts: Array<Record<string, unknown>> = [];
+  let renderer: ReactTestRenderer | undefined;
+  globalThis.fetch = async (input, init) => {
+    const url = String(input);
+    if (init?.method === 'POST') {
+      const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+      posts.push(body);
+      return Response.json({
+        ok: true,
+        goal_id: 'g-quant',
+        provider_revision: 'rev-2',
+        goal_acceptance_contract: {
+          acceptance_tree: { ...rawQuantitativeTree, revision: 4, pending_owner_gate: null },
+        },
+      });
+    }
+    if (url.includes('goal-acceptance')) {
+      return Response.json({
+        ok: true,
+        goal_id: 'g-quant',
+        provider_revision: 'rev-1',
+        goal_acceptance_contract: { acceptance_tree: rawQuantitativeTree },
+      });
+    }
+    return Response.json({ proposals: [] });
+  };
+  try {
+    const quantGoal: LoopxGoal = {
+      goalId: 'g-quant',
+      title: 'CLI Trajectory Retrieval',
+      status: 'active',
+      activationState: 'active',
+      objective: 'Optimize CLI trajectory search latency <= 15ms',
+      parentId: null,
+      agents: [],
+      lifecyclePhase: null,
+      updatedAt: null,
+    };
+    await act(async () => {
+      renderer = create(React.createElement(GoalAcceptance, { token: 'tok', goal: quantGoal }));
+      await tick();
+    });
+    const gateCard = renderer!.root.findByProps({ 'data-testid': 'acceptance-owner-gate' });
+    const rejectBtn = gateCard.findAllByType('button')[0]!;
+    await act(async () => {
+      rejectBtn.props.onClick();
+      await tick();
+    });
+    assert.equal(posts.length, 1);
+    assert.equal(posts[0]!.action, 'resolve-tree-gate');
+    assert.deepEqual(posts[0]!.document, { decision: 'reject' });
+  } finally {
+    await act(async () => renderer?.unmount());
+    globalThis.fetch = saved;
+  }
 });

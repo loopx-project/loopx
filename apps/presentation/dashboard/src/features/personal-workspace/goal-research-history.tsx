@@ -514,11 +514,6 @@ export function GoalResearchHistory({goalId, originalGoalId = goalId, preferHist
     setRevision(n => n + 1);
     void analysis.read().catch(() => undefined);
   };
-  const focusResearchMode = () => {
-    const control = document.querySelector<HTMLElement>("[data-testid='goal-research-mode']");
-    control?.scrollIntoView({block: "nearest"});
-    control?.querySelector<HTMLElement>("button:not(:disabled)")?.focus({preventScroll: true});
-  };
   const readFailure = error || history.error;
   const emptyHistory = !busy && !readFailure && read.complete && read.total === 0;
   const recordUnit = read.complete && history.canonical && read.events.length > history.canonical.events.length
@@ -625,8 +620,7 @@ export function GoalResearchHistory({goalId, originalGoalId = goalId, preferHist
       <GoalSourceStrategies key={strategies.scope} goalId={goalId} originalGoalId={originalGoalId}
         sourceUrl={readSourceUrl} zh={zh} selection={strategies.selection ?? "all"} onSelect={strategies.choose} embedded/>
     </> : emptyHistory && !emptyWithAnalysis ? <div className="research-history-empty">
-      <div role="status"><strong>{emptyHistoryMessage}</strong><ContextHelp icon={FlaskConical} label={zh ? "研究历程来源" : "Research history source"}><p>{zh ? "开启研究模式后，后续研究问题、尝试与证据会在这里形成可回读的历程。" : "Enable research mode to build a readable history of questions, attempts and evidence from later work."}</p></ContextHelp></div>
-      <button type="button" onClick={focusResearchMode}>{zh ? "查看研究模式" : "Review research mode"}</button>
+      <div role="status"><strong>{emptyHistoryMessage}</strong><ContextHelp icon={FlaskConical} label={zh ? "研究历程来源" : "Research history source"}><p>{zh ? "当 Goal 的 AcceptanceTree 含定量 MetricNode 或产生研究问题与测量回执时，这里会自动形成可回读历程，无需手动开启研究模式。" : "When a Goal's AcceptanceTree defines a MetricNode or records research findings and measurements, readable history appears here automatically without a manual research-mode switch."}</p></ContextHelp></div>
     </div> : null}
     {!progressiveOverview ? <ResearchAnalysisStatus analysis={analysis}/> : null}
     {[

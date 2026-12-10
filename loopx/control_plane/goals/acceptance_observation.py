@@ -64,6 +64,18 @@ def _text(value: Any) -> str | None:
     return public_safe_compact_text(value, limit=420)
 
 
+def _resolve_attached_contract(item: dict[str, Any], asset: dict[str, Any]) -> dict[str, Any] | None:
+    keys = {"outcome_requirements", "goal_objective", "acceptance_tree"}
+    for candidate in (
+        item.get("goal_acceptance_contract"), asset.get("goal_acceptance_contract"),
+        _dict(item.get("agent_todos")).get("goal_acceptance_contract"),
+        _dict(asset.get("agent_todos")).get("goal_acceptance_contract"),
+    ):
+        if isinstance(candidate, dict) and (configured_checks(candidate) is not None or any(candidate.get(k) for k in keys)):
+            return candidate
+    return None
+
+
 def build_goal_acceptance_observation(
     goal: dict[str, Any], item: dict[str, Any] | None
 ) -> dict[str, Any]:
@@ -205,20 +217,14 @@ def build_goal_acceptance_observation(
                 "decision_scope": None,
             }
         )
-    sources_missing = []
-    if not item:
-        sources_missing.append("attention_queue")
-    if not agents:
-        sources_missing.append("agent_vision")
-    if item.get("todo_projection_gap") or asset.get("todo_projection_gap"):
-        sources_missing.append("todo_projection")
-    if item.get("stale_latest_run_warning"):
-        sources_missing.append("current_run")
-    acceptance_contract = next((candidate for candidate in (
-        item.get("goal_acceptance_contract"), asset.get("goal_acceptance_contract"),
-        _dict(item.get("agent_todos")).get("goal_acceptance_contract"),
-        _dict(asset.get("agent_todos")).get("goal_acceptance_contract"),
-    ) if isinstance(candidate, dict) and (configured_checks(candidate) is not None or candidate.get("outcome_requirements") or candidate.get("goal_objective"))), None)
+    sources_missing = [
+        name for cond, name in (
+            (not item, "attention_queue"), (not agents, "agent_vision"),
+            (bool(item.get("todo_projection_gap") or asset.get("todo_projection_gap")), "todo_projection"),
+            (bool(item.get("stale_latest_run_warning")), "current_run"),
+        ) if cond
+    ]
+    acceptance_contract = _resolve_attached_contract(item, asset)
     return {
         "schema_version": GOAL_ACCEPTANCE_OBSERVATION_SCHEMA_VERSION,
         "goal_id": goal_id,

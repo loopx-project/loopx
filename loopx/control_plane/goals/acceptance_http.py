@@ -15,6 +15,12 @@ class _AcceptanceServer(Protocol):
     runtime_root: Path
 
 
+_TREE_ACTION_MAP: dict[str, str] = {
+    "bootstrap-tree": "bootstrap", "evolve-tree": "evolve",
+    "evaluate-tree": "evaluate", "resolve-tree-gate": "resolve_owner_gate",
+}
+
+
 class GoalAcceptanceRequestMixin:
     server: _AcceptanceServer
     path: str
@@ -57,6 +63,7 @@ class GoalAcceptanceRequestMixin:
         from .acceptance import (
             configure_goal_acceptance,
             handoff_goal_outcomes,
+            mutate_goal_acceptance_tree,
             refine_goal_outcome,
             public_goal_acceptance,
             verify_goal_acceptance, goal_acceptance_route,
@@ -110,6 +117,13 @@ class GoalAcceptanceRequestMixin:
                 result = verify_goal_acceptance(
                     **common, expected_provider_revision=revision
                 )
+            elif action in _TREE_ACTION_MAP:
+                document, operation_id = body.get("document"), body.get("operation_id")
+                if (document is not None and not isinstance(document, dict)) or not isinstance(operation_id, str) or not operation_id:
+                    raise ValueError("AcceptanceTree mutation requires a JSON document and stable operation identity")
+                result = public_goal_acceptance(mutate_goal_acceptance_tree(
+                    **common, tree_operation=_TREE_ACTION_MAP[action], document=document,
+                    expected_provider_revision=revision, operation_id=operation_id))
             elif action in {"configure", "clear-checks"}:
                 document = body.get("document")
                 if (

@@ -22,7 +22,9 @@ export type LeafRunnerKind =
   | "pytest_release_invariant"
   | "workbench_e2e"
   | "paired_microbench"
-  | "out_of_tree_oracle";
+  | "paired_abba"
+  | "out_of_tree_oracle"
+  | "out_of_tree_seal";
 
 export type LeafBindingLifecycle = "active" | "pending_pr_reservation";
 

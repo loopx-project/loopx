@@ -1,13 +1,256 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { t } from '../i18n';
 import {
-  adoptPlan, criterionStates, displayStatus, operateAcceptance, readAcceptance, readPreparedPlan,
-  type AcceptanceOperation, type AcceptanceStatus, type Contract, type Observation, type PreparedPlan, type Readback,
+  adoptPlan,
+  criterionStates,
+  displayStatus,
+  operateAcceptance,
+  readAcceptance,
+  readPreparedPlan,
+  resolveAcceptanceTreeView,
+  resolveTreeOwnerGate,
+  type AcceptanceOperation,
+  type AcceptanceStatus,
+  type AcceptanceTreeView,
+  type Contract,
+  type MetricNodeView,
+  type Observation,
+  type PreparedPlan,
+  type Readback,
 } from '../loopx/acceptance';
 import type { LoopxGoal } from '../loopx/status';
 import { Dialog } from './Dialog';
 
 const REFRESH_MS = 15000;
+
+function formatTreeValue(value: number | null, unit: string): string {
+  if (value === null) return t('loopx.accept.tree.unmeasured');
+  const formatted = Number.isInteger(value) ? String(value) : String(Number(value.toFixed(4)));
+  return unit ? `${formatted} ${unit}` : formatted;
+}
+
+/** Inline responsive SVG ratchet climbing curve: promoted step curve, muted regressions, and M1-voided diagnostic_only markers. */
+function MetricRatchetClimbingCurve({ metric }: { metric: MetricNodeView }) {
+  const pts = metric.history;
+  const voidedCount = pts.filter(p => p.status === 'diagnostic_only').length;
+  const width = 360;
+  const height = 112;
+  const padX = 16;
+  const padY = 16;
+
+  const values = [
+    ...pts.map(p => p.value),
+    ...(metric.baselineValue !== null ? [metric.baselineValue] : []),
+    ...(metric.bestValue !== null ? [metric.bestValue] : []),
+  ];
+  const hasValues = values.length > 0;
+  const minVal = hasValues ? Math.min(...values) : 0;
+  const maxVal = hasValues ? Math.max(...values) : 1;
+  const span = maxVal - minVal || Math.max(Math.abs(maxVal) * 0.1, 1);
+
+  const xOf = (idx: number, total: number) =>
+    total <= 1 ? width / 2 : padX + (idx / (total - 1)) * (width - padX * 2);
+  // Orient vertically so "up on screen" ALWAYS means improvement toward the ratchet best!
+  const yOf = (val: number) => {
+    const normalized = metric.higherIsBetter
+      ? (val - minVal) / span
+      : (maxVal - val) / span;
+    return height - padY - normalized * (height - padY * 2);
+  };
+
+  // Build monotone ratchet step path across turns (skipping M1-voided diagnostic_only readings)
+  let runningBest: number | null = null;
+  const ratchetCoords: Array<{ x: number; y: number }> = [];
+  pts.forEach((pt, idx) => {
+    if (pt.status !== 'diagnostic_only') {
+      if (runningBest === null) {
+        runningBest = pt.value;
+      } else if (metric.higherIsBetter ? pt.value > runningBest : pt.value < runningBest) {
+        runningBest = pt.value;
+      }
+    }
+    if (runningBest !== null) {
+      ratchetCoords.push({ x: xOf(idx, pts.length), y: yOf(runningBest) });
+    }
+  });
+
+  const stepPath = ratchetCoords
+    .map((coord, idx) => {
+      if (idx === 0) return `M ${coord.x.toFixed(1)} ${coord.y.toFixed(1)}`;
+      const prev = ratchetCoords[idx - 1]!;
+      return `H ${coord.x.toFixed(1)} V ${coord.y.toFixed(1)}`;
+    })
+    .join(' ');
+
+  return (
+    <div className="acceptance-tree-metric" data-testid={`acceptance-metric-${metric.id}`}>
+      <div className="acceptance-tree-metric-head">
+        <div className="acceptance-tree-metric-title">
+          <strong>{metric.title}</strong>
+          <span className="goal-accept-chip">
+            {metric.higherIsBetter ? t('loopx.research.higherIsBetter') : t('loopx.research.lowerIsBetter')}
+          </span>
+        </div>
+        <div className="acceptance-tree-metric-stats">
+          <span>
+            {t('loopx.accept.tree.baseline')}: <strong>{formatTreeValue(metric.baselineValue, metric.unit)}</strong>
+          </span>
+          <span>
+            {t('loopx.accept.tree.best')}: <strong>{formatTreeValue(metric.bestValue, metric.unit)}</strong>
+          </span>
+        </div>
+      </div>
+
+      <svg
+        className="acceptance-tree-curve"
+        viewBox={`0 0 ${width} ${height}`}
+        role="img"
+        aria-label={`${metric.title}: ${formatTreeValue(metric.bestValue, metric.unit)}`}
+      >
+        <line x1={padX} y1={height - padY} x2={width - padX} y2={height - padY} className="curve-axis" />
+        {metric.baselineValue !== null && (
+          <line
+            x1={padX}
+            y1={yOf(metric.baselineValue)}
+            x2={width - padX}
+            y2={yOf(metric.baselineValue)}
+            className="curve-baseline"
+          />
+        )}
+        {stepPath && <path d={stepPath} className="curve-ratchet" fill="none" />}
+        {pts.map((pt, idx) => {
+          const cx = xOf(idx, pts.length);
+          const cy = yOf(pt.value);
+          return (
+            <circle
+              key={`${pt.turnIndex}-${pt.candidateRef}-${idx}`}
+              cx={cx}
+              cy={cy}
+              r={pt.status === 'promoted' ? 4 : 3}
+              className={`curve-point is-${pt.status}`}
+            >
+              <title>{`${pt.candidateRef}: ${formatTreeValue(pt.value, metric.unit)} (${pt.status})`}</title>
+            </circle>
+          );
+        })}
+      </svg>
+
+      {voidedCount > 0 && (
+        <p className="acceptance-tree-m1-note" data-testid="acceptance-tree-m1-voided">
+          {t('loopx.accept.tree.m1Voided', voidedCount)}
+        </p>
+      )}
+    </div>
+  );
+}
+
+/**
+ * Adaptive AcceptanceTree card shared across Goal Overview first screen, Acceptance, and Research:
+ * - Renders Ratchet Climbing Curve automatically whenever a MetricNode exists (zero manual research-mode toggle).
+ * - Renders calm compact GateNode indicators when only boolean invariant gates exist.
+ * - Surfaces in-place Owner Gate approval/rejection whenever an Agent requests relaxation or metric redefinition.
+ */
+export function AcceptanceTreeAdaptiveCard({
+  tree,
+  writable = false,
+  busy = false,
+  compact = false,
+  onResolveOwnerGate,
+}: {
+  tree: AcceptanceTreeView;
+  writable?: boolean;
+  busy?: boolean;
+  compact?: boolean;
+  onResolveOwnerGate?: (decision: 'approve' | 'reject') => void;
+}) {
+  const passedGates = tree.gates.filter(g => g.verdict === 'passed').length;
+  const gateSummaryStatus: AcceptanceStatus =
+    tree.gates.some(g => g.verdict === 'failed')
+      ? 'failed'
+      : tree.gates.length > 0 && passedGates === tree.gates.length
+        ? 'accepted'
+        : 'unverified';
+
+  return (
+    <div
+      className={`acceptance-tree-card${compact ? ' is-compact' : ''}`}
+      data-testid="acceptance-tree-card"
+      data-first-screen-mode={tree.firstScreenMode}
+    >
+      <div className="acceptance-tree-bar">
+        <span className={`goal-accept-chip is-${gateSummaryStatus}`}>
+          {t('loopx.accept.tree.gatesSummary', passedGates, tree.gates.length)}
+        </span>
+        <div className="acceptance-tree-escalations">
+          {tree.pairedAbbaActive && <span className="goal-accept-chip">{t('loopx.accept.tree.badgeAbba')}</span>}
+          {tree.outOfTreeSealActive && <span className="goal-accept-chip">{t('loopx.accept.tree.badgeSealed')}</span>}
+          {tree.l4BranchingActive && <span className="goal-accept-chip is-stale">{t('loopx.accept.tree.badgeL4')}</span>}
+        </div>
+      </div>
+
+      {tree.pendingOwnerGate && (
+        <div className="acceptance-tree-owner-gate" role="region" aria-label={t('loopx.accept.tree.ownerGateTitle')} data-testid="acceptance-owner-gate">
+          <strong>{t('loopx.accept.tree.ownerGateTitle')}</strong>
+          <p className="goal-acceptance-note">
+            {tree.pendingOwnerGate.requestedBy}: {tree.pendingOwnerGate.reason}
+          </p>
+          <ul>
+            {tree.pendingOwnerGate.violations.map((v, idx) => (
+              <li key={`${v.code}-${v.subject}-${idx}`}>
+                <code>{v.subject || v.code}</code>
+                <span>{v.detail}</span>
+              </li>
+            ))}
+          </ul>
+          {writable && onResolveOwnerGate && (
+            <div className="goal-accept-actions">
+              <button
+                type="button"
+                className="primary"
+                disabled={busy}
+                onClick={() => onResolveOwnerGate('reject')}
+              >
+                {t('loopx.accept.tree.ownerGateReject')}
+              </button>
+              <button
+                type="button"
+                className="ghost"
+                disabled={busy}
+                onClick={() => onResolveOwnerGate('approve')}
+              >
+                {t('loopx.accept.tree.ownerGateApprove')}
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
+      {tree.firstScreenMode === 'climbing_curve' && tree.metrics.map(metric => (
+        <MetricRatchetClimbingCurve key={metric.id} metric={metric} />
+      ))}
+
+      <ul className="acceptance-tree-gates" data-testid="acceptance-tree-gates">
+        {(compact ? tree.gates.slice(0, 4) : tree.gates).map(gate => {
+          const chipState: AcceptanceStatus =
+            gate.verdict === 'passed' ? 'accepted' : gate.verdict === 'failed' ? 'failed' : 'unverified';
+          return (
+            <li key={gate.id}>
+              <span className={`goal-accept-chip is-${chipState}`}>
+                {t(`loopx.accept.status.${chipState}`)}
+              </span>
+              <span>{gate.title}</span>
+              {gate.thresholdLabel && <code>{gate.thresholdLabel}</code>}
+              {gate.addedBy === 'agent_tightening' && (
+                <span className="goal-accept-chip">{t('loopx.accept.tree.tightenedTag')}</span>
+              )}
+              {gate.counterexampleRef && <small>{gate.counterexampleRef}</small>}
+            </li>
+          );
+        })}
+      </ul>
+    </div>
+  );
+}
 
 /** The write basis and the prepared plan, read together and refreshed while the page is open. */
 function useAcceptance(token: string | undefined, goalId: string) {
@@ -23,7 +266,7 @@ function useAcceptance(token: string | undefined, goalId: string) {
         // A plan that cannot be read only hides the plan; the contract above it stays true.
         const plan = await readPreparedPlan(token, goalId, controller.signal).catch(() => null);
         if (alive) setState({ readback, plan, failed: false });
-      } catch (cause) {
+      } catch {
         if (!alive || controller.signal.aborted) return;
         setState(prev => ({ ...prev, failed: true }));
       } finally {
@@ -40,12 +283,12 @@ const statusWord = (status: AcceptanceStatus) => t(`loopx.accept.status.${status
 
 type Pending = { kind: 'verify' | 'clear-checks' } | { kind: 'adopt' };
 
-/** The Goal overview's acceptance card: what the core says is accepted, the checks and their last receipt, and the two actions the owner may take. */
+/** The Goal's unified AcceptanceTree & owner check surface. */
 export function GoalAcceptance({ token, goal, readOnly = false }: { token: string | undefined; goal: LoopxGoal; readOnly?: boolean }) {
   const { readback, plan, failed, reload } = useAcceptance(token, goal.goalId);
   const observation: Observation | null = goal.acceptance?.goalId === goal.goalId ? goal.acceptance : null;
-  // The fresh readback wins; the status snapshot is what the card shows while that read is on its way.
   const contract: Contract | null = readback?.contract ?? observation?.contract ?? null;
+  const treeView = resolveAcceptanceTreeView(contract);
   const [pending, setPending] = useState<Pending | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -55,7 +298,6 @@ export function GoalAcceptance({ token, goal, readOnly = false }: { token: strin
   const active = (contract?.lifecycleState ?? 'active') === 'active' && goal.activationState === 'active';
   const writable = !readOnly && readback !== null && !failed && active;
   const checks = contract?.checks ?? null;
-  // A check bound to a retained outcome requirement is that requirement; list it once, under the outcome.
   const outcomeReqs = (contract?.outcomes ?? []).flatMap(o => o.requirements);
   const ownCriteria = checks ? criterionStates(checks).filter(c => !outcomeReqs.some(r => r.id === c.id && r.description === c.description)) : [];
   const outcomeStates = new Map(checks ? criterionStates(checks).map(c => [c.id, c.state]) : []);
@@ -68,10 +310,22 @@ export function GoalAcceptance({ token, goal, readOnly = false }: { token: strin
       else await operateAcceptance(token, goal.goalId, action as AcceptanceOperation, readback!.providerRevision);
       setNotice(action === 'clear-checks' ? t('loopx.accept.cleared') : action === 'adopt' ? t('loopx.accept.adopted') : t('loopx.accept.verified'));
     } catch {
-      // The run may or may not have happened; read the current result before anyone tries again. Nothing is replayed.
       setError(t('loopx.accept.unconfirmed'));
     } finally {
       flight.current = false; setBusy(false); setPending(null); reload();
+    }
+  };
+
+  const handleResolveOwnerGate = async (decision: 'approve' | 'reject') => {
+    if (flight.current || !writable || !readback) return;
+    flight.current = true; setBusy(true); setError(''); setNotice('');
+    try {
+      await resolveTreeOwnerGate(token, goal.goalId, decision, readback.providerRevision);
+      setNotice(t('loopx.accept.tree.ownerGateResolved'));
+    } catch {
+      setError(t('loopx.accept.unconfirmed'));
+    } finally {
+      flight.current = false; setBusy(false); reload();
     }
   };
 
@@ -84,6 +338,15 @@ export function GoalAcceptance({ token, goal, readOnly = false }: { token: strin
     </div>
     <p className="goal-acceptance-note">{t('loopx.accept.note')}</p>
     {failed ? <p className="goal-failure" role="alert">{t('loopx.accept.unavailable')} <button type="button" className="ghost" onClick={reload}>{t('common.retry')}</button></p> : null}
+
+    {contract?.acceptanceTree ? (
+      <AcceptanceTreeAdaptiveCard
+        tree={contract.acceptanceTree}
+        writable={writable}
+        busy={busy}
+        onResolveOwnerGate={decision => void handleResolveOwnerGate(decision)}
+      />
+    ) : null}
 
     {contract?.outcomes.map(outcome => <div className="goal-accept-outcome" key={outcome.id}>
       <p className="goal-accept-objective">{outcome.objective}</p>
@@ -127,7 +390,7 @@ export function GoalAcceptance({ token, goal, readOnly = false }: { token: strin
         <button type="button" className="ghost" disabled={busy || !writable} onClick={() => setPending({ kind: 'clear-checks' })}>{t('loopx.accept.clear')}</button>
       </div>}
       {!active ? <p className="goal-acceptance-note">{t('loopx.accept.stopped')}</p> : null}
-    </div> : !plan && !failed ? <p className="goal-empty" role={readback || observation ? undefined : 'status'}>{t(readback || observation ? 'loopx.accept.noChecks' : 'common.loading')}</p> : null}
+    </div> : !treeView && !plan && !failed ? <p className="goal-empty" role={readback || observation ? undefined : 'status'}>{t(readback || observation ? 'loopx.accept.noChecks' : 'common.loading')}</p> : null}
 
     {notice ? <p role="status" className="goal-acceptance-note">{notice}</p> : null}
     {error ? <p role="alert" className="goal-failure">{error}</p> : null}
