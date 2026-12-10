@@ -63,7 +63,7 @@ import {
 } from "../effect_program.ts";
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import { projectEmptyTurnStartObservations, projectTurnStartUnavailableContext } from "../capability_hooks.ts";
-import { TODO_BACKLOG_HYGIENE_SCHEMA_VERSION } from "../todos/backlog_hygiene.ts";
+import { isCleanTodoBacklogHygieneProjection } from "../todos/backlog_hygiene.ts";
 import {
   jsonObject, pythonString, requireBoolean, requireJsonObject,
   requireNonEmptyString, requireStringLiteral, sourceNumberTokens,
@@ -1497,13 +1497,7 @@ function sealCompleteTurnDecision(
 }
 
 function omitEmptyBacklogHygiene(source: JsonObject): JsonObject {
-  const report = object(source.todo_backlog_hygiene);
-  const totals = object(report.totals);
-  if (report.schema_version !== TODO_BACKLOG_HYGIENE_SCHEMA_VERSION
-      || totals.blocked_count !== 0 || totals.deferred_count !== 0
-      || totals.actionable_hygiene_count !== 0 || totals.requires_replan_triage !== false
-      || !Array.isArray(report.findings) || report.findings.length !== 0
-      || report.truncated_finding_count !== 0) return source;
+  if (!isCleanTodoBacklogHygieneProjection(source.todo_backlog_hygiene)) return source;
   const {todo_backlog_hygiene: _emptyReport, ...remaining} = source;
   return remaining;
 }

@@ -117,6 +117,30 @@ def _forbid_node_subprocess(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(subprocess, "run", _guarded_run)
 
 
+def test_quota_should_run_omits_clean_hygiene_before_turn_composition(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _forbid_node_subprocess(monkeypatch)
+    item = {
+        "todo_id": "todo_open_01",
+        "status": "open",
+        "task_class": "advancement_task",
+        "action_kind": "implement",
+        "claimed_by": "builder-a",
+        "priority": "P1",
+        "text": "Continue the selected work.",
+    }
+    payload = build_quota_should_run(
+        _status_payload(agent_items=[item]),
+        goal_id="demo-hygiene-goal",
+        agent_id="builder-a",
+    )
+    assert payload["should_run"] is True
+    assert payload["selected_todo"]["todo_id"] == item["todo_id"]
+    assert "todo_backlog_hygiene" not in payload
+    assert "backlog_hygiene_triage" not in payload["goal_frontier_projection"]
+
+
 def test_quota_should_run_healthy_queue_stays_quiet_and_in_process(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

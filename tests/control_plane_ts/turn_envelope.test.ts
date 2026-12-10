@@ -883,7 +883,9 @@ test("the Turn omits backlog diagnostics only when there is no blocked or deferr
   }], options});
   assert.equal(wait.totals.deferred_count, 1);
   assert.ok(finding.findings.length > 0);
-  for (const report of [wait, finding]) {
+  const incomplete = {...clean, totals: {blocked_count: 0, deferred_count: 0}};
+  const unknownSchema = {...clean, schema_version: "todo_backlog_hygiene_future"};
+  for (const report of [wait, finding, incomplete, unknownSchema]) {
     const decision = compose({...source, todo_backlog_hygiene: report});
     assert.deepEqual(decision.todo_backlog_hygiene, report);
     assert.deepEqual(compose(decision), decision);
