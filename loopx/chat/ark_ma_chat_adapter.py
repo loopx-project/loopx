@@ -50,6 +50,7 @@ ARK_MA_CHAT_AGENT_ID = ARK_MA_HOST_KIND
 ARK_MA_CHAT_ADAPTER_KIND = "ark_managed_agent"
 ARK_MA_CHAT_DISPLAY_NAME = "Ark Managed Agent"
 DEFAULT_ARK_MA_TIMEOUT_SECONDS_ENV = "LOOPX_ARK_MA_TIMEOUT_SECONDS"
+DEFAULT_ARK_MA_IDLE_TIMEOUT_SECONDS_ENV = "LOOPX_ARK_MA_IDLE_TIMEOUT_SECONDS"
 
 
 def _ark_ma_chat_error(
@@ -139,6 +140,21 @@ def _resolve_timeout_seconds(default_timeout: float | None, environ: Mapping[str
     return max(30.0, parsed)
 
 
+def _resolve_idle_timeout_seconds(default_idle: float | None, environ: Mapping[str, str]) -> float | None:
+    raw = str(environ.get(DEFAULT_ARK_MA_IDLE_TIMEOUT_SECONDS_ENV) or "").strip()
+    if not raw:
+        return default_idle
+    if raw.lower() in {"0", "none", "off", "false", "unlimited", "unbounded"}:
+        return None
+    try:
+        parsed = float(raw)
+    except ValueError:
+        return default_idle
+    if not math.isfinite(parsed) or parsed <= 0:
+        return None
+    return max(30.0, parsed)
+
+
 @dataclass
 class ArkMaChatAdapter:
     """Stateful LoopX ChatRuntimeAdapter backed by a remote Ark Managed Agent session."""
@@ -150,6 +166,7 @@ class ArkMaChatAdapter:
     vault_ids: tuple[str, ...] = ()
     context_summary: str = ""
     timeout_sec: float | None = None
+    idle_timeout_sec: float | None = 600.0
     client: ArkMaClient | None = None
     self_hosted_tools: bool = False
     adapter_kind: str = ARK_MA_CHAT_ADAPTER_KIND
@@ -191,6 +208,7 @@ class ArkMaChatAdapter:
         environment_id: str | None = None,
         vault_ids: Sequence[str] | None = None,
         timeout_sec: float | None = None,
+        idle_timeout_sec: float | None = 600.0,
         client: ArkMaClient | None = None,
         self_hosted_tools: bool | None = None,
         environ: Mapping[str, str] | None = None,
@@ -226,6 +244,7 @@ class ArkMaChatAdapter:
             vault_ids=resolved_vaults,
             context_summary=context_summary,
             timeout_sec=_resolve_timeout_seconds(timeout_sec, source),
+            idle_timeout_sec=_resolve_idle_timeout_seconds(idle_timeout_sec, source),
             client=resolved_client,
             self_hosted_tools=(
                 bool(self_hosted_tools)
@@ -356,6 +375,7 @@ class ArkMaChatAdapter:
                         text=prompt,
                         session_thread_id=self._session_thread_id,
                         timeout_seconds=self.timeout_sec,
+                        idle_timeout_seconds=self.idle_timeout_sec,
                         on_event=on_stream_event,
                         cancel_event=cancel_event,
                         tool_executor=executor,

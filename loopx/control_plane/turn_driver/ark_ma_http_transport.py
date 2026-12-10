@@ -816,6 +816,7 @@ class ArkMaHttpClient:
         text: str,
         session_thread_id: str | None = None,
         timeout_seconds: float | None = None,
+        idle_timeout_seconds: float | None = None,
         on_event: Callable[[dict[str, Any]], None] | None = None,
         cancel_event: threading.Event | None = None,
         tool_executor: Callable[[Mapping[str, Any], float | None], tuple[str, bool]] | None = None,
@@ -826,19 +827,49 @@ class ArkMaHttpClient:
                 "Ark MA HTTP session events send exceeded timeout_seconds",
                 failure_kind="executor_timeout",
             )
+        if idle_timeout_seconds is not None and idle_timeout_seconds <= 0:
+            raise ArkMaClientError(
+                "Ark MA HTTP session events send exceeded idle_timeout_seconds",
+                failure_kind="executor_timeout",
+            )
         deadline = time.monotonic() + timeout_seconds if timeout_seconds is not None else None
+        last_activity = time.monotonic()
         quoted = urllib.parse.quote(session_id, safe="")
 
-        def remaining() -> float | None:
+        def active_deadline() -> float | None:
+            idle_dl = (last_activity + idle_timeout_seconds) if idle_timeout_seconds is not None else None
             if deadline is None:
-                return None
-            rem = deadline - time.monotonic()
-            if rem <= 0:
+                return idle_dl
+            if idle_dl is None:
+                return deadline
+            return min(deadline, idle_dl)
+
+        def raise_if_idle_stalled(exc: ArkMaClientError | None = None) -> None:
+            now_ts = time.monotonic()
+            if deadline is not None and deadline - now_ts <= 0:
+                if exc is not None:
+                    raise exc
                 raise ArkMaClientError(
                     "Ark MA HTTP session events send exceeded timeout_seconds",
                     failure_kind="executor_timeout",
                 )
-            return rem
+            if idle_timeout_seconds is not None and (last_activity + idle_timeout_seconds) - now_ts <= 0:
+                self._interrupt_within_deadline(
+                    session_id,
+                    session_thread_id=session_thread_id,
+                    deadline=deadline,
+                )
+                raise ArkMaClientError(
+                    "Ark MA HTTP session stalled without new events (idle_timeout_seconds)",
+                    failure_kind="executor_timeout",
+                ) from exc
+
+        def remaining() -> float | None:
+            raise_if_idle_stalled()
+            step_dl = active_deadline()
+            if step_dl is None:
+                return None
+            return max(0.0, step_dl - time.monotonic())
 
         seen_ids, latest_prior_id = self._prepare_prior_events(
             session_id,
@@ -869,14 +900,20 @@ class ArkMaHttpClient:
                         session_id, session_thread_id=session_thread_id, deadline=deadline
                     )
                 return collected
-            recent_events = self._list_session_events(
-                session_id,
-                stop_ids=seen_ids,
-                latest_prior_id=latest_prior_id if anchor_event_id is None else None,
-                anchor_event_id=anchor_event_id,
-                limit=50,
-                deadline=deadline,
-            )
+            try:
+                recent_events = self._list_session_events(
+                    session_id,
+                    stop_ids=seen_ids,
+                    latest_prior_id=latest_prior_id if anchor_event_id is None else None,
+                    anchor_event_id=anchor_event_id,
+                    limit=50,
+                    deadline=active_deadline(),
+                )
+            except ArkMaClientError as exc:
+                if exc.failure_kind == "executor_timeout":
+                    raise_if_idle_stalled(exc)
+                raise
+            prev_count = len(collected)
             remaining()
             anchor_seen, batch_terminal, requires_action_ids, saw_non_action_terminal = (
                 self._consume_polled_events(
@@ -891,6 +928,8 @@ class ArkMaHttpClient:
                     submitted_tool_use_ids=submitted_tool_use_ids,
                 )
             )
+            if len(collected) > prev_count:
+                last_activity = time.monotonic()
             terminal_seen = terminal_seen or batch_terminal
             if requires_action_ids and not saw_non_action_terminal and tool_executor is not None:
                 if max_tool_rounds is not None and tool_rounds >= max(1, max_tool_rounds):
@@ -914,6 +953,7 @@ class ArkMaHttpClient:
                 )
                 if not resumed:
                     return collected
+                last_activity = time.monotonic()
                 if new_anchor:
                     anchor_event_id = new_anchor
                     anchor_seen = False
@@ -923,11 +963,16 @@ class ArkMaHttpClient:
             if terminal_seen:
                 remaining()
                 return collected
-            session_state = self._request_json(
-                "GET",
-                f"/sessions/{quoted}",
-                deadline=deadline,
-            )
+            try:
+                session_state = self._request_json(
+                    "GET",
+                    f"/sessions/{quoted}",
+                    deadline=active_deadline(),
+                )
+            except ArkMaClientError as exc:
+                if exc.failure_kind == "executor_timeout":
+                    raise_if_idle_stalled(exc)
+                raise
             status = str(session_state.get("status") or "").strip().lower()
             if status == "idle" and any(
                 str(ev.get("type") or "").strip() in {"agent.message", "assistant.message", "session.error"}

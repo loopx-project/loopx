@@ -331,6 +331,18 @@ def test_ark_ma_http_client_clears_stale_requires_action_and_respects_timeout_en
             },
         )
         assert unbounded_zero.timeout_sec is None
+        assert unbounded_default.idle_timeout_sec == 600.0
+
+        unbounded_idle_zero = ArkMaChatAdapter.start(
+            work_dir=tmp_path,
+            resume_thread_id="sesn-unbounded-idle-zero",
+            client=client,
+            environ={
+                "LOOPX_ARK_MA_AGENT_ID": "agent-sh-2",
+                "LOOPX_ARK_MA_IDLE_TIMEOUT_SECONDS": "0",
+            },
+        )
+        assert unbounded_idle_zero.idle_timeout_sec is None
     finally:
         server.shutdown()
         server.server_close()
@@ -546,6 +558,112 @@ def test_ark_ma_self_hosted_timeout_matches_deadline_without_post_deadline_inter
             assert exc_info.value.failure_kind == "executor_timeout"
             assert posted_types == ["user.message"], f"{label} sent post-deadline interrupt: {posted_types}"
             assert elapsed < 0.85, f"{label} overshot deadline: {elapsed:.3f}s"
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_ark_ma_idle_stall_watchdog_resets_on_events_and_interrupts_on_stall() -> None:
+    import time
+    import pytest
+    from loopx.control_plane.turn_driver.ark_ma_http_transport import ArkMaClientError
+
+    posted_types: list[str] = []
+    events: list[dict[str, Any]] = []
+    post_counter = 0
+    turn_start = [0.0]
+    mode = ["active"]
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+        def _json(self, code: int, payload: dict[str, Any]) -> None:
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self) -> None:  # noqa: N802
+            parsed = urlparse(self.path)
+            parts = [p for p in parsed.path.split("/") if p]
+            if len(parts) == 4 and parts[:3] == ["api", "v3", "sessions"]:
+                self._json(200, {"id": parts[3], "status": "running"})
+                return
+            if len(parts) == 5 and parts[:3] == ["api", "v3", "sessions"] and parts[4] == "events":
+                if mode[0] == "active" and turn_start[0] > 0:
+                    elapsed = time.monotonic() - turn_start[0]
+                    for idx, mark in enumerate((0.15, 0.30, 0.45), 1):
+                        ev_id = f"sevt-prog-{idx}"
+                        if elapsed >= mark and not any(e["id"] == ev_id for e in events):
+                            events.append({"id": ev_id, "type": "agent.thinking"})
+                    if elapsed >= 0.55 and not any(e["id"] == "sevt-done-active" for e in events):
+                        events.append(
+                            {"id": "sevt-msg-active", "type": "agent.message", "content": [{"type": "text", "text": "ACTIVE_OK"}]}
+                        )
+                        events.append(
+                            {"id": "sevt-done-active", "type": "session.status_idle", "stop_reason": {"type": "end_turn"}}
+                        )
+                qs = parse_qs(parsed.query)
+                data = list(reversed(events)) if qs.get("order", ["asc"])[0] == "desc" else list(events)
+                limit = int(qs.get("limit", ["50"])[0])
+                self._json(200, {"data": data[:limit], "next_page": None})
+                return
+            self._json(404, {"error": "not found"})
+
+        def do_POST(self) -> None:  # noqa: N802
+            nonlocal post_counter
+            length = int(self.headers.get("Content-Length") or "0")
+            payload = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+            ev0 = payload["events"][0]
+            ev_type = ev0["type"]
+            posted_types.append(ev_type)
+            post_counter += 1
+            if ev_type == "user.interrupt":
+                self._json(200, {"data": [{"id": f"sevt-int-{post_counter}", "type": "user.interrupt"}]})
+                return
+            uid = f"sevt-u-{post_counter}"
+            turn_start[0] = time.monotonic()
+            events.append({"id": uid, "type": "user.message", "content": ev0["content"]})
+            self._json(200, {"data": [{"id": uid, "type": "user.message"}]})
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    host, port = server.server_address
+    try:
+        client = ArkMaHttpClient(
+            base_url=f"http://{host}:{port}",
+            api_key_env="ARK_API_KEY",
+            poll_interval_seconds=0.05,
+            environ={"ARK_API_KEY": "plat-secret-123456"},
+        )
+        res = client.send_turn_events(
+            session_id="sesn-idle",
+            text="long active turn",
+            timeout_seconds=None,
+            idle_timeout_seconds=0.35,
+        )
+        assert any(ev.get("type") == "agent.message" for ev in res)
+        assert posted_types == ["user.message"]
+
+        mode[0] = "stall"
+        posted_types.clear()
+        started = time.monotonic()
+        with pytest.raises(ArkMaClientError) as exc_info:
+            client.send_turn_events(
+                session_id="sesn-idle",
+                text="silently hung turn",
+                timeout_seconds=None,
+                idle_timeout_seconds=0.35,
+            )
+        elapsed = time.monotonic() - started
+        assert exc_info.value.failure_kind == "executor_timeout"
+        assert "idle_timeout_seconds" in str(exc_info.value)
+        assert posted_types == ["user.message", "user.interrupt"]
+        assert elapsed < 1.2, f"stall watchdog took too long: {elapsed:.3f}s"
     finally:
         server.shutdown()
         server.server_close()
