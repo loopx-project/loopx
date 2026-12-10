@@ -159,13 +159,14 @@ Paired diffs do not certify translation accuracy.
 
 - [Monorepo Distribution and Small-Kernel Runtime Composition v0](monorepo-distribution-split-v0.md)
   ([中文版](monorepo-distribution-split-v0.zh-CN.md))
-  - **Delivery on `main`:** Proposal only; tracking [#5072](https://github.com/loopx-project/loopx/issues/5072) (paired with `#9852` P2-1 physical split & slim CLI proposal).
+  - **Delivery on `main`:** Proposal only for split packaging; tracking [#5072](https://github.com/loopx-project/loopx/issues/5072), paired with `#10640` (Python line ratchet), `#10615` (anti-bloat gate), `#10311` (legacy Dashboard test decoupling), and `#9852` P2-1 (`<150K LOC` physical core split).
   - **Current boundary:** One design for directory ownership, `loopx-core` /
     `loopx-workspace` / optional distributions, and minimal/standard runtime
     composition over one governance implementation. Current `prepare.py` copy
     still leaves ~85% in `loopx-core`; `#9852` P2-1 targets physical
-    `importlib.metadata.entry_points` extraction (`<150K LOC` core) and
-    converging the CLI onto ~15 core verbs after P0-2/P0-3 twin deletion.
+    `importlib.metadata.entry_points` extraction (`<150K LOC` core), direct
+    `git rm` retirement without `deprecated/` copies, and converging the CLI
+    onto ~15 core verbs after P0-2/P0-3 twin deletion.
     Original packaging milestones and decisions remain; no runtime, default,
     licence or schema change.
 
@@ -374,13 +375,13 @@ Paired diffs do not certify translation accuracy.
 
 - [Mechanism Convergence and the Experience Reuse Loop v0](mechanism-convergence-and-learning-loop-v0.md)
   ([中文版](mechanism-convergence-and-learning-loop-v0.zh-CN.md))
-  - **Delivery on `main`:** Proposal only; budgeted method feedback and structural convergence, with no runtime change.
+  - **Delivery on `main`:** Partial (`#8956`/`#9176` C1 contracts, `#10535` unified config, `#10599`/`#10606` context/settlement, `#10024` C9 planning, `#9664` Verify Tree); budgeted method-feedback loop & matched-budget benefit remain proposals.
   - **Current boundary:** Reuses Controller C1/C4/C9 and Target/Stride/Explore to
     connect prior expectations, execution, feedback and the next real choice.
-    Defines caller migration and duplicate-producer retirement, then staged
-    forecast calibration and policy learning. Memory/Skills carry qualified
-    knowledge; application receipts are optional adoption evidence, not the
-    first-loop prerequisite. No default, training or experiment is activated.
+    Prioritizes retiring legacy C9 producers/readers directly on `main`,
+    keeping Workbench/research settings on `#10535`'s single config pipeline,
+    and moving heavy multi-turn/process invariant harnesses to Verify Tree.
+    Memory/Skills carry qualified knowledge; application receipts stay optional.
 
 - [LoopX × LayerFS — Engineering Exploration and Evaluation v0](layerfs-engineering-exploration-evaluation-v0.md)
   ([中文版](layerfs-engineering-exploration-evaluation-v0.zh-CN.md))
@@ -606,11 +607,20 @@ Paired diffs do not certify translation accuracy.
     shipped as an integrated path.
 - [SQLite-Backed Multi-Agent Collaboration Inbox and Outbox v0](sqlite-collaboration-mailbox-v0.md)
   ([中文版](sqlite-collaboration-mailbox-v0.zh-CN.md))
-  - **Delivery on `main`:** Proposal only; candidate Core peer mailbox SQLite
-    storage, offline bidirectional conversion, and bounded recovery/latency
-    measurements are under review in open PR
-    [#9880](https://github.com/loopx-project/loopx/pull/9880) (not yet merged
-    to `main`).
+  - **Delivery on `main`:** Shipped Core peer mailbox SQLite storage
+    ([#9880](https://github.com/loopx-project/loopx/pull/9880)), atomic local
+    peer return routes ([#9911](https://github.com/loopx-project/loopx/pull/9911)),
+    per-request snapshot caching and prepared SQLite reads
+    ([#10666](https://github.com/loopx-project/loopx/pull/10666)), session
+    directory slimming ([#10255](https://github.com/loopx-project/loopx/pull/10255)),
+    incomplete-observation recovery
+    ([#10643](https://github.com/loopx-project/loopx/pull/10643)), and the
+    zero-schema 2 ms scan yield + bounded busy-retry slice
+    ([#10807](https://github.com/loopx-project/loopx/pull/10807), replacing
+    closed [#9924](https://github.com/loopx-project/loopx/pull/9924)).
+  - **Current boundary:** Rejects Python-side SQLite `v1..v3` trigger state
+    machines; any future open-item index belongs solely under the single
+    TypeScript Effect runtime read/write owner.
   - **Current boundary:** Single-host Core peer requests and result returns
     with rollback journaling and FULL synchronization remain proposed; live
     admission fencing, production-scale migration, WAL concurrency
