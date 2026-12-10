@@ -1183,14 +1183,16 @@
 }
 
 /* Lark Bridge settings & Steward/Goal readback (tokens only, hairline layout) */
-.loopx-bridge-section-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 12px; }
+.loopx-bridge-section-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px 12px; margin-top: 12px; }
 .loopx-bridge-section-head .settings-subtitle { margin: 0; }
+.loopx-bridge-section-head button,
+.settings-group-head button { white-space: nowrap; }
 .loopx-bridge-count { font-weight: 500; color: var(--muted); }
 .loopx-bridge-list { list-style: none; margin: 6px 0 14px; padding: 0; }
 .loopx-bridge-row { padding: 12px 0; border-bottom: 1px solid var(--border); display: grid; gap: 6px; }
 .loopx-bridge-row-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
 .loopx-bridge-row-title { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
-.loopx-bridge-tag { padding: 1px 8px; border: 1px solid var(--border); border-radius: var(--radius-pill); background: var(--surface-2); color: var(--muted); font-size: 11.5px; }
+.loopx-bridge-tag { padding: 2px 8px; border: 1px solid var(--border); border-radius: var(--radius-pill); background: var(--surface-2); color: var(--muted); font-size: 12px; line-height: 1.4; }
 .loopx-bridge-tag.is-accent { border-color: var(--loopx-blue); background: var(--loopx-blue-soft); color: var(--loopx-blue); }
 .loopx-bridge-status { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); flex: none; }
 .loopx-bridge-status.is-live { color: var(--positive); }
@@ -1207,6 +1209,265 @@
 .loopx-bridge-diag-grid { margin: 6px 0 0; display: grid; grid-template-columns: max-content 1fr; gap: 3px 10px; }
 .loopx-bridge-diag-grid dt { color: var(--muted); }
 .loopx-bridge-diag-grid dd { margin: 0; overflow-wrap: anywhere; }
+
+/* Consolidated Notifications & Feishu Integrations settings (monochrome hairlines, >=12px) */
+.settings-consolidated-groups { display: grid; gap: 28px; min-width: 0; }
+.settings-group-block {
+  display: grid;
+  gap: 8px;
+  padding-top: 20px;
+  border-top: 1px solid var(--border);
+  min-width: 0;
+}
+.settings-group-block:first-child { padding-top: 0; border-top: 0; }
+.settings-section .settings-group-block .browser-notify-row,
+.settings-section .settings-group-block .loopx-bridge-list > .loopx-bridge-row:last-child,
+.settings-section .settings-group-block .loopx-notify-list > .loopx-notify-row:last-child {
+  border-bottom: 0;
+  padding-bottom: 4px;
+}
+.settings-group-block .loopx-bridge-list { margin-bottom: 4px; }
+.settings-group-block.is-focused {
+  border-top-color: var(--loopx-blue);
+  scroll-margin-top: 20px;
+}
+.settings-group-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  flex-wrap: wrap;
+}
+.settings-group-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--text);
+  letter-spacing: -0.01em;
+}
+/* Groups inside a settings page are not sheets of their own: the page scrolls, so on a phone too
+   they keep no height, scrolling, rounding or margin. */
+.push-settings.is-embedded,
+.feishu-settings.is-embedded,
+.loopx-bridge-settings.is-embedded {
+  width: 100%;
+  max-width: none;
+  max-height: none;
+  padding: 0;
+  margin: 0;
+  overflow: visible;
+  border-radius: 0;
+}
+/* Action labels stay on one line: a phone wraps the row before it squeezes a button. */
+.push-bottom { flex-wrap: wrap; row-gap: 10px; }
+.push-bottom .settings-actions-inline { flex-wrap: wrap; margin-left: auto; }
+.push-bottom button { white-space: nowrap; }
+.push-save-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 13px;
+  color: var(--muted);
+}
+
+/* One-click notification presets & quiet hours / held viewer */
+.notify-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 4px 0 12px;
+  border-bottom: 1px solid var(--border);
+}
+.notify-preset-btn {
+  min-height: 36px;
+  padding: 6px 14px;
+  border: 1px solid var(--border-strong, var(--border));
+  border-radius: var(--radius-sm, 6px);
+  background: var(--surface, var(--bg));
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.notify-preset-btn.is-active {
+  background: var(--fg, var(--text));
+  color: var(--bg, var(--surface));
+  border-color: var(--fg, var(--text));
+}
+.notify-preset-btn:disabled { opacity: 0.55; cursor: not-allowed; }
+.push-feishu-dedup-line {
+  margin: 10px 0 0;
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm, 6px);
+  background: var(--surface-2);
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.5;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  flex-wrap: wrap;
+}
+.push-quiet-hours { display: grid; gap: 8px; }
+.push-quiet-hours-fields {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px 12px;
+  padding: 4px 0 12px;
+  border-bottom: 1px solid var(--border);
+}
+.push-held-section {
+  padding: 10px 0 2px;
+  border-bottom: 1px solid var(--border);
+  display: grid;
+  gap: 8px;
+}
+.push-held-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  flex-wrap: wrap;
+}
+/* What a held push says takes its own line under its title. */
+.push-held-summary { flex-basis: 100%; }
+
+/* Core steward auto-notify, periodic monitor & periodic report inline controls */
+.steward-notify-controls {
+  display: grid;
+  gap: 10px;
+  padding-top: 8px;
+  margin-top: 4px;
+  border-top: 1px solid var(--border);
+  font-size: 13px;
+}
+.steward-notify-switch-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  min-height: 44px;
+}
+.steward-notify-switch-copy {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+}
+.steward-notify-label {
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--text);
+}
+.steward-notify-health {
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.steward-notify-error { margin: 0; font-size: 13px; line-height: 1.5; }
+.steward-source-failures {
+  margin: 6px 0 0;
+  padding-left: 18px;
+  display: grid;
+  gap: 4px;
+  font-size: 12px;
+}
+.loopx-steward-preset-field { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px 14px; padding: 8px 0; border-bottom: 1px solid var(--border); }
+.loopx-steward-preset-field .dialog-option { margin: 0; }
+.loopx-steward-preset-cadence.dialog-field { display: flex; flex: 0 0 auto; align-items: center; gap: 7px; margin: 0; color: var(--muted); font-size: 12px; white-space: nowrap; }
+.loopx-steward-preset-cadence input { width: 6.5em; }
+@media (max-width: 520px) {
+  .loopx-steward-preset-field { align-items: flex-start; flex-direction: column; gap: 6px; }
+  .loopx-steward-preset-cadence.dialog-field { margin-inline-start: 24px; }
+}
+
+.steward-schedule-controls {
+  display: grid;
+  gap: 10px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+.steward-control-block { display: grid; gap: 8px; min-width: 0; }
+.steward-control-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  flex-wrap: wrap;
+}
+.steward-control-title-group {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+.steward-control-inline {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.steward-cadence-input {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  color: var(--muted);
+}
+.steward-cadence-input input {
+  width: 76px;
+  padding: 6px 8px;
+  font-size: 13px;
+  color: var(--text);
+  background: var(--surface-2);
+  border: 1px solid var(--border-strong, var(--border));
+  border-radius: var(--radius-sm, 6px);
+}
+.steward-preview-confirm {
+  padding: 10px 12px;
+  border: 1px solid var(--border-strong, var(--border));
+  border-radius: var(--radius-sm, 6px);
+  background: var(--surface-2);
+  display: grid;
+  gap: 8px;
+  font-size: 13px;
+}
+.steward-preview-confirm p { margin: 0; line-height: 1.5; }
+.steward-report-editor {
+  display: grid;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm, 6px);
+  background: var(--surface-2);
+}
+.steward-report-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  gap: 8px 10px;
+}
+.steward-bridge-notify-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  background: var(--surface-2);
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.4;
+  cursor: pointer;
+}
+.steward-bridge-notify-btn.is-on { color: var(--positive); }
+.steward-bridge-notify-btn.is-warn { color: var(--warn); }
+.feishu-signals-row { border-bottom: 0; padding-top: 8px; }
+
+@media (max-width: 640px) {
+  .push-quiet-hours-fields { grid-template-columns: 1fr; }
+  .steward-control-head { align-items: flex-start; }
+}
 
 .loopx-backup-tabs {
   display: inline-flex;
@@ -1336,6 +1597,7 @@
 .steward-bridge-strip-sub { color: var(--muted); font-size: 12px; }
 
 .overview-goal-vitals { display: flex; flex-wrap: wrap; gap: 4px 10px; font-size: 12px; color: var(--muted); margin-top: 2px; }
+.steward-monitor-group-heading { margin: 8px 8px 0; font-size: 12px; font-weight: 560; color: var(--muted); }
 .goal-detail-monitors { margin: 4px 0; font-size: 12.5px; color: var(--muted); }
 .goal-detail-lark-channels { list-style: none; margin: 6px 0; padding: 0; display: grid; gap: 4px; font-size: 12.5px; color: var(--muted); }
 .goal-detail-lark-channels li { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }

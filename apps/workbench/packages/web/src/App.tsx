@@ -3,16 +3,20 @@ import { AgentInstallRecovery } from './components/AgentInstallRecovery';
 import { createPortal } from 'react-dom';
 import { GitPanel } from './components/GitPanel';
 import { SettingsPage, type SettingsGroup } from './components/SettingsPage';
-import { AssistantSettingsPage, assistantTitle } from './components/AssistantSettingsPage';
+import { assistantTitle } from './components/AssistantSettingsPage';
 import { PageNavigation, SettingsSection, usePageNavigation } from './components/PageNavigation';
-import { PushSettingsDialog } from './components/PushSettingsDialog';
-import { LoopxNotifySettings } from './components/LoopxNotifySettings';
-import { LoopxLarkBridgeSettings } from './components/LoopxLarkBridgeSettings';
+import { NotificationsSettings } from './components/NotificationsSettings';
+import { FeishuIntegrationsSettings } from './components/FeishuIntegrationsSettings';
+import {
+  resolveSettingsParentPath,
+  resolveSettingsRoute,
+  type FeishuIntegrationsSectionId,
+  type NotificationsSectionId,
+} from './settings-routes';
 import { LoopxBackupSettings } from './components/LoopxBackupSettings';
 import { CommandPalette } from './components/CommandPalette';
 import { isPaletteChord, type PaletteItem } from './command-palette';
 import { browserAlertsWanted, browserPermission, newlyWaiting } from './loopx/notify';
-import { FeishuSettingsDialog } from './components/FeishuSettingsDialog';
 import { GeneralSettingsDialog } from './components/GeneralSettingsDialog';
 import { AutoHandoverNotice, HandoverSettingsDialog } from './components/AutoHandover';
 import { useWorkSources, WorkSummary } from './extensions/work';
@@ -503,7 +507,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   const goalFocusSeq = useRef(0);
   const [goalDetailFocus, setGoalDetailFocus] = useState<(GoalDetailFocusState & { api: Api }) | null>(null);
   const [machinePath, setMachinePath] = useState(() => window.location.hash.startsWith('#/machines/') ? window.location.hash.slice('#/machines/'.length) : '');
-  const [settingsPath, setSettingsPath] = useState(() => start === 'machines' ? 'machines' : window.location.hash.replace(/^#\/settings\/?/, ''));
+  const [settingsPath, setSettingsPath] = useState(() => start === 'machines' ? 'machines' : resolveSettingsRoute(window.location.hash.replace(/^#\/settings\/?/, '')).canonicalPath);
   // `list`: the phone's thread list was open, so closing settings goes back to it.
   const settingsOrigin = useRef<{ view: MainView; thread: string | null; hash: string; scroll: number; pinned: boolean; entry: string; list: boolean } | null>(null);
   // The hub's "back" (what the top-left button does), run when a back swipe reaches the history
@@ -1238,7 +1242,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
         setView(next);
         if (next === 'schedules') setSchedulePath(hash.startsWith('#/schedules/') ? hash.slice('#/schedules/'.length) : '');
       if (next === 'machines') setMachinePath(hash.startsWith('#/machines/') ? hash.slice('#/machines/'.length) : '');
-        if (next === 'settings') setSettingsPath(hash.replace(/^#\/settings\/?/, ''));
+        if (next === 'settings') setSettingsPath(resolveSettingsRoute(hash.replace(/^#\/settings\/?/, '')).canonicalPath);
         if (next !== 'steward' && next !== 'goals') {
           setGoalRequest(null);
           setGoalOrigin(null);
@@ -2721,7 +2725,8 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     setView('thread'); setSelectedId(id); setDrawer(false);
   });
 
-  const openSettings = (path = '') => {
+  const openSettings = (rawPath = '') => {
+    const path = rawPath ? resolveSettingsRoute(rawPath).canonicalPath : '';
     if (onSettings && settingsPath === path) return;
     navigate(() => {
       if (!onSettings) {
@@ -2751,7 +2756,8 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     if (termOpen) { setTermOpen(false); setTerminalTarget(null); setTerminalClient(null); return true; }
     if (activeOverviewDetail) { closeOverviewDetail(); return true; }
     if (onSettings) {
-      if (settingsPath.includes('/')) openSettings(settingsPath.slice(0, settingsPath.lastIndexOf('/')));
+      const parent = resolveSettingsParentPath(settingsPath);
+      if (parent !== null) openSettings(parent);
       else if (settingsPath && !(settingsOrigin.current?.entry === 'quota' && settingsPath === 'quota')) openSettings('');
       else closeSettings();
       return true;
@@ -3964,6 +3970,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     </>
   );
 
+  const resolvedSettings = resolveSettingsRoute(settingsPath);
   const settingsGroups: SettingsGroup[] = [
     { label: t('settings.preferences'), entries: [
       ...(!demo ? [{ id: 'general', label: t('general.title'), icon: IconSettings, render: () => <GeneralSettingsDialog api={api} onSave={value => { setStartupSettings(value); setExternalNonce(n => n + 1); setTodosKey(k => k + 1); goalsChanged(); }} onClose={closeSettings} /> }] : []),
@@ -3973,11 +3980,40 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
         {[{ id: 'system' as const, name: t('locale.system') }, ...LOCALES].map(l => <button key={l.id} className="settings-link-row" role="radio" aria-checked={localeChoice() === l.id} onClick={() => navigate(() => chooseLocale(l.id))}><span>{l.name}</span>{localeChoice() === l.id && <IconCheck size={16} />}</button>)}
       </div></SettingsSection> },
       ...(!demo ? [
-        { id: 'push', label: t('push.title'), icon: IconBell, render: () => <PushSettingsDialog api={api} onClose={closeSettings} /> },
-        { id: 'loopx-notify', label: t('loopx.notify.title'), icon: IconBell, render: () => <LoopxNotifySettings token={token} goals={loopxStatus?.goals ?? []} notifications={loopxStatus?.notifications ?? []} failed={loopxRead.failure !== null} onChanged={loopxRead.reload} /> },
-        { id: 'loopx-lark-bridge', label: t('loopx.bridge.title'), icon: IconGlobe, render: () => <LoopxLarkBridgeSettings token={token} failed={loopxRead.failure !== null} /> },
+        {
+          id: 'notifications',
+          label: t('notifications.title'),
+          icon: IconBell,
+          render: () => (
+            <NotificationsSettings
+              api={api}
+              token={token}
+              goals={loopxStatus?.goals ?? []}
+              notifications={loopxStatus?.notifications ?? []}
+              failed={loopxRead.failure !== null}
+              onChanged={loopxRead.reload}
+              focusSection={resolvedSettings.entryId === 'notifications' ? (resolvedSettings.focusSection as NotificationsSectionId | null) : null}
+              onNavigate={openSettings}
+            />
+          ),
+        },
+        {
+          id: 'feishu-integrations',
+          label: t('feishuIntegrations.title'),
+          icon: IconGlobe,
+          render: () => (
+            <FeishuIntegrationsSettings
+              api={api}
+              agents={agents}
+              token={token}
+              failed={loopxRead.failure !== null}
+              focusSection={resolvedSettings.entryId === 'feishu-integrations' ? (resolvedSettings.focusSection as FeishuIntegrationsSectionId | null) : null}
+              subview={resolvedSettings.entryId === 'feishu-integrations' ? resolvedSettings.subview : null}
+              onNavigate={openSettings}
+            />
+          ),
+        },
         { id: 'loopx-backup', label: t('loopx.backup.title'), icon: IconArchive, render: () => <LoopxBackupSettings token={token} goals={loopxStatus?.goals ?? []} failed={loopxRead.failure !== null} /> },
-        { id: 'feishu', label: t('feishu.title'), icon: IconSideChat, render: () => <FeishuSettingsDialog api={api} agents={agents} onClose={closeSettings} /> },
         { id: 'dispatch', label: t('dispatchSettings.title'), icon: IconFork, render: () => <DispatchSettingsSection api={api} agents={agents} modelsByAgent={modelsByAgent} threads={threads} settings={dispatchPresets} onSettingsChange={setDispatchPresets} onNeedModels={(agentId) => needModels(agentId)} /> },
         { id: 'handover', label: t('auto.title'), icon: IconAgents, render: () => <HandoverSettingsDialog api={api} agents={agents} onClose={closeSettings} /> },
       ] : []),
@@ -4021,7 +4057,8 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
         toggleGoalPanel({ threadId: null, goalId: goal.goalId, section: opts?.section ?? null, reportId: opts?.reportId ?? null });
       }}
       onPeekSession={(target, title) => { if (!persistent) close(); peekStewardSession(target, title); }}
-      onOpenLarkBridge={() => openSettings('loopx-lark-bridge')}
+      onOpenLarkBridge={() => openSettings('feishu-integrations/bridge')}
+      onOpenStewardNotify={() => openSettings('notifications/steward')}
       onOpenThread={id => { if (!persistent) close(); openThreadById(id); }}
       onBrowseFiles={threadId => { if (!persistent) close(); setFilesThreadId(threadId); setFiles({ path: null, seq: ++filesSeq.current }); }}
       onOpenAll={showcase ? undefined : () => { if (!persistent) close(); openGoalsBoard(); }} />
@@ -5074,7 +5111,8 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
             toggleGoalPanel({ threadId: null, goalId: goal.goalId, section: opts?.section ?? null, reportId: opts?.reportId ?? null });
           }}
           workerReview={workerReviewCount || workerReviewFailed ? { api, matters: workerReviewMatters, retry: workerReviewFailed ? reloadTodos : undefined } : undefined}
-          onOpenLarkBridge={() => openSettings('loopx-lark-bridge')}
+          onOpenLarkBridge={() => openSettings('feishu-integrations/bridge')}
+          onOpenStewardNotify={() => openSettings('notifications/steward')}
           onClose={closeStewardBoard}
           onRefresh={() => {
             loopxRead.reload();
