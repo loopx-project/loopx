@@ -509,6 +509,11 @@ def _turn_scoped_cli_settlement_context(
 ) -> tuple[dict[str, object] | None, dict[str, object] | None]:
     if selection.action_portfolio_requires_explicit_selection(payload):
         return None, None
+    if payload.get("effective_action") in {
+        EffectiveAction.LARK_INBOX_REPLY_DUE.value,
+        EffectiveAction.OPERATOR_INBOX_MATERIAL_REVIEW_DUE.value,
+    }:
+        return None, None
     agent_identity = _as_mapping(payload.get("agent_identity"))
     selected_todo = _as_mapping(payload.get("selected_todo"))
     goal_id = str(payload.get("goal_id") or "").strip()

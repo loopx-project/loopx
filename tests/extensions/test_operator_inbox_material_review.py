@@ -131,6 +131,10 @@ def test_material_review_projection_is_separate_from_reply_due(tmp_path: Path) -
         "no_follow_up",
     ]
     assert "before ordinary work" in str(material["action"])
+    assert "decide autonomously" in str(material["action"])
+    assert "do not send a reply" not in str(material["action"])
+    drained = inspect_lark_event_inbox(project=tmp_path, config_path=config, limit=10)
+    assert "Decide autonomously" in drained["instruction"]
 
     reply = lark_inbox_reply_due_work_lane_contract(
         _boundary(urgency),

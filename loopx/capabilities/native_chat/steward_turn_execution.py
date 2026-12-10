@@ -193,6 +193,56 @@ def _append_native_result_with_readback(
             raise
 
 
+_MATERIAL_REVIEW_WORK_LANE_REMINDER = (
+    "\nOperator inbox material review work lane: Your final JSON response in this turn "
+    "is NOT auto-posted to any group—staying silent is the default unless you explicitly "
+    "run `loopx lark-inbox reply`. Drain pending items using the inbox drain command in "
+    "`work_lane_contract`/`required_reads`, decide autonomously per message whether to "
+    "reply in thread and ACK, create/update/replan canonical work, or settle silently "
+    "via `loopx lark-inbox material-review`, then return `result_kind='validated_progress'` "
+    "(or `'replan_required'`/`'wait'`; never `'validated_completion'`)."
+)
+
+
+def _managed_work_lane_validator(
+    host: StewardTurnHostProtocol,
+    managed_turn: object,
+    request: Mapping[str, object],
+    *,
+    session_id: str,
+    turn_id: str,
+) -> Callable[[Mapping[str, object], Mapping[str, object]], Mapping[str, object]]:
+    todo_validator = cast(
+        Callable[[Mapping[str, object], Mapping[str, object]], Mapping[str, object]],
+        getattr(managed_turn, "validator")(dict(request), turn_id=turn_id),
+    )
+
+    def validate(plan: Mapping[str, object], result: Mapping[str, object]) -> Mapping[str, object]:
+        route = as_mapping(plan.get("route"))
+        identity = as_mapping(as_mapping(as_mapping(plan.get("transaction")).get("settlement_plan")).get("identity"))
+        if (
+            route.get("effective_action") == "operator_inbox_material_review_due"
+            and not identity.get("todo_id")
+            and identity.get("work_lane_obligation_id")
+        ):
+            getattr(managed_turn, "admit")(dict(request), turn=host.store.load_turn(session_id, turn_id))
+            result_kind = str(result.get("result_kind") or "")
+            if result_kind in {"validated_progress", "replan_required", "repair_required"}:
+                return {
+                    "status": "passed",
+                    "validator_kind": "work_lane",
+                    "summary": "operator inbox material review work lane completed",
+                }
+            return {
+                "status": "failed",
+                "validator_kind": "work_lane",
+                "summary": f"unsupported result_kind for operator inbox material review work lane: {result_kind}",
+            }
+        return todo_validator(plan, result)
+
+    return validate
+
+
 def execute_steward_turn(
     host: StewardTurnHostProtocol,
     *,
@@ -362,11 +412,20 @@ def execute_steward_turn(
         )
         # The checked envelope can select governance even on an ordinary managed
         # submission. Only the core replan validator owns this Todo-less result.
+        dispatch_work_lane = bool(
+            managed_native
+            and request.get("todo_id") is None
+            and authority.get("effective_action") == "operator_inbox_material_review_due"
+            and as_mapping(authority.get("_work_identity")).get("todo_id") == ""
+        )
         dispatch_governance = governance_work or bool(
-            managed_native and request.get("todo_id") is None
+            managed_native
+            and not dispatch_work_lane
+            and request.get("todo_id") is None
             and authority.get("replan_action_packet")
             and as_mapping(authority.get("_work_identity")).get("todo_id") == ""
         )
+        managed_todo_execution = bool(managed_turn and not dispatch_governance and not dispatch_work_lane)
         if dispatch_governance and not authority.get("replan_action_packet"):
             return as_dict(
                 build_result(
@@ -378,7 +437,7 @@ def execute_steward_turn(
                     },
                 )
             )
-        if managed_turn and not dispatch_governance:
+        if managed_todo_execution:
             raw_work_identity = authority.get("_work_identity")
             checked_identity = (
                 {str(k): str(v) for k, v in as_mapping(raw_work_identity).items()}
@@ -421,7 +480,7 @@ def execute_steward_turn(
             host._task_lease_proof(selected_request, managed_lease)
 
         managed_policy: dict[str, object] | None = None
-        if managed_turn and not dispatch_governance:
+        if managed_todo_execution:
             from ...control_plane.effect_runtime import effect_runtime_result
 
             validation_basis = as_mapping(managed_turn.validation_basis)
@@ -443,7 +502,7 @@ def execute_steward_turn(
                 )
             )
         undeclared_task = bool(
-            managed_turn and not dispatch_governance and managed_turn.observing_undeclared_task
+            managed_todo_execution and managed_turn is not None and managed_turn.observing_undeclared_task
         )
         write_authorized_undeclared = bool(
             undeclared_task
@@ -487,11 +546,13 @@ def execute_steward_turn(
             context=context,
             report_work=report_work,
             governance_work=dispatch_governance,
-            managed_turn_active=managed_turn is not None and not undeclared_task,
+            managed_turn_active=managed_todo_execution and not undeclared_task,
             steward_advancement=steward_advancement,
             report_context=report_context,
             deliver_model_input=deliver_model_input,
         )
+        if dispatch_work_lane:
+            prompt += _MATERIAL_REVIEW_WORK_LANE_REMINDER
         if observation_only:
             prompt += ("\nInspect available task evidence in this read-only turn. Return result_kind=wait "
                        "with your concrete observations in summary and the actionable next step in next_action. "
@@ -577,7 +638,7 @@ def execute_steward_turn(
                 response = as_mapping(typed_adapter.start_native_task_turn(
                     prompt, invocation_sink, governance_policy,
                 ))
-            elif managed_turn and not dispatch_governance:
+            elif managed_todo_execution:
                 assert managed_policy is not None
                 response = as_mapping(
                     typed_adapter.start_native_task_turn(
@@ -617,7 +678,7 @@ def execute_steward_turn(
             reports=reports,
             governance_work=dispatch_governance,
             report_work=report_work,
-            managed_turn_active=managed_turn is not None and not undeclared_task,
+            managed_turn_active=managed_todo_execution and not undeclared_task,
             steward_advancement=steward_advancement,
             steward_actions_state=steward_actions_state,
             current_fn=current,
@@ -780,13 +841,24 @@ def execute_steward_turn(
         def managed_completion_lease_proof() -> dict[str, object]:
             return host._task_lease_proof(managed_lease_request or request, managed_lease)
 
+        dispatch_material_review = bool(
+            managed_native
+            and request.get("todo_id") is None
+            and str(request.get("turn_instance_id") or "").startswith("managed-session.material-review.")
+        )
         task_validator: Callable[[Mapping[str, object], Mapping[str, object]], Mapping[str, object]] | None = None
         completion_lease_resolver: Callable[[], Mapping[str, object]] | None = None
         if report_work:
             task_validator = host._report_validator(request)
             completion_lease_resolver = report_lease_proof
         elif managed_turn is not None:
-            task_validator = managed_turn.validator(dict(request), turn_id=turn_id)
+            task_validator = (
+                _managed_work_lane_validator(
+                    host, managed_turn, request, session_id=session_id, turn_id=turn_id
+                )
+                if dispatch_material_review
+                else managed_turn.validator(dict(request), turn_id=turn_id)
+            )
             completion_lease_resolver = managed_completion_lease_proof
         elif steward_advancement:
             task_validator = steward_validator
@@ -804,7 +876,7 @@ def execute_steward_turn(
                 managed_inbox_urgency_projector = build_lark_operator_inbox_urgency_projector(
                     runtime_root_arg=runtime_root,
                     allowed_reply_routes=(),
-                    defer_material_review_preemption=True,
+                    defer_material_review_preemption=not dispatch_material_review,
                 )
 
         def run_primary_turn() -> None:

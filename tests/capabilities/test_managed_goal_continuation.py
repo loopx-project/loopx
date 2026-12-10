@@ -1,3 +1,4 @@
+import hashlib
 from unittest.mock import Mock
 
 from loopx.capabilities.native_chat import managed_goal_continuation as continuation
@@ -349,3 +350,138 @@ def test_acquire_steward_task_lease_recovers_from_historical_identity_mismatch(m
             claim_args=None,
         )
     assert active_keys == ["managed-session.advancement.abc"]
+
+
+def test_idle_employee_submits_native_material_review_and_deduplicates_page(monkeypatch):
+    calls: list[dict[str, object]] = []
+    page_ref = "sha256:" + "a" * 64
+    expected_op = "material-review." + hashlib.sha256(page_ref.encode()).hexdigest()[:40]
+
+    def fake_guard(_controller, *, goal_id, agent_id, allowed_reply_routes, defer_material_review_preemption=True):
+        calls.append(
+            {
+                "goal_id": goal_id,
+                "agent_id": agent_id,
+                "allowed_reply_routes": tuple(allowed_reply_routes),
+                "defer_material_review_preemption": defer_material_review_preemption,
+            }
+        )
+        if defer_material_review_preemption:
+            return {
+                "should_run": False,
+                "effective_action": "terminal_no_followup",
+                "automation_cadence_readback": {"eligibility": {"eligible_now": True}},
+            }
+        return {
+            "should_run": True,
+            "effective_action": "operator_inbox_material_review_due",
+            "automation_cadence_readback": {"eligibility": {"eligible_now": True}},
+            "work_lane_contract": {
+                "lane": "operator_inbox_material_review",
+                "material_review_page_ref": page_ref,
+            },
+        }
+
+    monkeypatch.setattr(continuation, "_should_run_guard", fake_guard)
+    submitted: list[dict[str, object]] = []
+    existing_turns: dict[str, dict[str, object]] = {}
+
+    class _Store:
+        def load_session(self, _sid):
+            return {"continue_goal": True, "continuation_reply_route": "updates"}
+
+        def turn_for_client(self, _sid, client_id):
+            return existing_turns.get(client_id)
+
+    class _Service:
+        controller = object()
+        store = _Store()
+
+        def submit(self, session_id, **kwargs):
+            submitted.append({"session_id": session_id, **kwargs})
+            turn = {"turn_id": "t_mat", "operation_id": kwargs["operation_id"]}
+            existing_turns["managed." + kwargs["operation_id"]] = turn
+            return turn, True
+
+    actor = {"goal_id": "g1", "agent_id": "worker", "session_id": "s1"}
+    first = continuation.advance_idle_session(_Service(), Mock(), actor)
+    assert first == {"turn_id": "t_mat", "operation_id": expected_op}
+    assert submitted == [
+        {"session_id": "s1", "agent_id": "worker", "operation_id": expected_op, "_automatic": True}
+    ]
+    assert calls == [
+        {
+            "goal_id": "g1",
+            "agent_id": "worker",
+            "allowed_reply_routes": ("updates",),
+            "defer_material_review_preemption": True,
+        },
+        {
+            "goal_id": "g1",
+            "agent_id": "worker",
+            "allowed_reply_routes": (),
+            "defer_material_review_preemption": False,
+        },
+    ]
+
+    # Unchanged material_review_page_ref is deduplicated via ChatSessionStore.
+    second = continuation.advance_idle_session(_Service(), Mock(), actor)
+    assert second is None
+
+
+def test_idle_material_review_runs_when_replan_retained_and_skips_when_ineligible(monkeypatch):
+    page_ref = "sha256:" + "b" * 64
+    expected_op = "material-review." + hashlib.sha256(page_ref.encode()).hexdigest()[:40]
+    obligation_op = "replan." + hashlib.sha256(b"ob_1").hexdigest()[:40]
+
+    def fake_guard(_controller, *, goal_id, agent_id, allowed_reply_routes, defer_material_review_preemption=True):
+        if defer_material_review_preemption:
+            return {
+                "should_run": True,
+                "effective_action": "autonomous_replan_required",
+                "replan_action_packet": {"obligation_id": "ob_1"},
+                "automation_cadence_readback": {"eligibility": {"eligible_now": True}},
+            }
+        return {
+            "should_run": True,
+            "effective_action": "operator_inbox_material_review_due",
+            "automation_cadence_readback": {"eligibility": {"eligible_now": True}},
+            "work_lane_contract": {"material_review_page_ref": page_ref},
+        }
+
+    monkeypatch.setattr(continuation, "_should_run_guard", fake_guard)
+    submitted: list[str] = []
+
+    class _Store:
+        def load_session(self, _sid):
+            return {"continue_goal": True}
+
+        def turn_for_client(self, _sid, client_id):
+            return {"turn_id": "retained_replan"} if client_id == "managed." + obligation_op else None
+
+    class _Service:
+        controller = object()
+        store = _Store()
+
+        def submit(self, _sid, **kwargs):
+            submitted.append(kwargs["operation_id"])
+            return {"turn_id": "t_mat"}, True
+
+    actor = {"goal_id": "g1", "agent_id": "worker", "session_id": "s1"}
+    assert continuation.advance_idle_session(_Service(), Mock(), actor) == {"turn_id": "t_mat"}
+    assert submitted == [expected_op]
+
+    # Quota-stopped actions (e.g. quota_exhausted) must not fall back to material review.
+    guard_calls: list[bool] = []
+
+    def fake_stopped(_controller, *, defer_material_review_preemption=True, **_kwargs):
+        guard_calls.append(defer_material_review_preemption)
+        return {
+            "should_run": False,
+            "effective_action": "quota_exhausted",
+            "automation_cadence_readback": {"eligibility": {"eligible_now": True}},
+        }
+
+    monkeypatch.setattr(continuation, "_should_run_guard", fake_stopped)
+    assert continuation.advance_idle_session(_Service(), Mock(), actor) is None
+    assert guard_calls == [True]

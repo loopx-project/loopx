@@ -1403,12 +1403,16 @@ def inspect_lark_event_inbox(
         "instruction": (
             "For an actionable item, first run `loopx lark-inbox processing` for "
             "its message_id, then translate it into a todo, vision correction, PR "
-            "update, or no-follow-up rationale. Send and verify any required reply "
-            "before acknowledging the message_id. Follow reply_guidance for "
-            "placement and editorial style. If no reply is required, run "
+            "update, or no-follow-up rationale. Decide autonomously for each "
+            "message—including ordinary unaddressed group messages when reply is "
+            "enabled—whether replying in the source thread adds concrete value "
+            "(send and verify the reply before acknowledging the message_id, "
+            "following reply_guidance for placement and editorial style) or "
+            "whether staying silent is better (for casual, already-answered, "
+            "unrelated, or historical_context_only items, run "
             "`loopx lark-inbox material-review` with a committed effect receipt "
-            "or an explicit no-follow-up rationale; the command settles the "
-            "message idempotently without sending a reply."
+            "or an explicit no-follow-up rationale to settle idempotently "
+            "without sending a reply)."
         ),
     }
 

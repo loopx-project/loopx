@@ -34,6 +34,7 @@ from ..capabilities.periodic_report.runtime_hooks import (
 from ..capabilities.progress_review.context import external_progress_review_context
 from ..control_plane.quota.live_decision import build_live_quota_should_run_decision
 from ..control_plane.capability_hooks import TurnStartContextProjector
+from ..control_plane.quota.effective_action import EffectiveAction
 from ..control_plane.quota.error_codes import TURN_RECEIPT_IDENTITY_CONFLICT_MESSAGE
 from ..control_plane.quota.turn_envelope import (
     compose_turn_decision,
@@ -76,6 +77,11 @@ def _attach_original_replan_settlement(
     """
     obligation = replan_obligation_id_from_packet(decision.get("replan_action_packet"))
     if not turn_instance_id or not obligation or decision.get("should_run") is not True:
+        return decision
+    if decision.get("effective_action") in {
+        EffectiveAction.LARK_INBOX_REPLY_DUE.value,
+        EffectiveAction.OPERATOR_INBOX_MATERIAL_REVIEW_DUE.value,
+    }:
         return decision
     agent = (decision.get("interaction_contract") or {}).get("agent_channel") or {}
     selected = decision.get("selected_todo")

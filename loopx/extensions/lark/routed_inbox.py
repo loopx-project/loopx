@@ -147,9 +147,13 @@ def inspect_routed_lark_event_inbox(
         "profiles_returned": False,
         "instruction": (
             "Use each item's route_key to bind it to the stable requirement "
-            "context, then process it through the same Agent lane. Message-scoped reply, "
-            "reaction, and ACK commands resolve the unique routed inbox while "
-            "preserving the item's source-context guidance."
+            "context, then process it through the same Agent lane. Decide "
+            "autonomously per message—including ordinary unaddressed messages on "
+            "reply-enabled routes—whether to reply in thread and ACK, update or "
+            "replan canonical work, or settle silently via "
+            "`loopx lark-inbox material-review`. Message-scoped reply, reaction, "
+            "and ACK commands resolve the unique routed inbox while preserving "
+            "the item's source-context guidance."
         ),
     }
 

@@ -275,7 +275,7 @@ def execute_turn_run_once(
             replan_obligation_id_from_packet(
                 execution_context["replan_action_packet"]
             )
-            if replan_guard_scoped
+            if replan_guard_scoped and not settlement_identity.work_lane_obligation_id
             else None
         )
 

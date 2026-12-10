@@ -411,6 +411,150 @@ def test_ordinary_non_at_group_message_flows_through_native_turn_inbox_hook(
     assert not any(call.get("method") == "turn/steer" for call in calls)
 
 
+@pytest.mark.parametrize("storage_provider", ["file", "sqlite"])
+def test_idle_managed_employee_runs_native_material_review_work_lane_and_deduplicates(
+    environment, cart_host, storage_provider, monkeypatch
+):
+    """When idle with no runnable Todo, ordinary group messages wake a native material-review Turn."""
+    configure, *_ = environment
+    configure(storage_provider)
+    _actions, request, controller, _capture, project, runtime = cart_host
+    _, ids, _ = create_cart(cart_host)
+    sid = ids["session_id"]
+    assert (
+        request(
+            f"/api/chat/sessions/{sid}/native-turn",
+            {"agent_id": "codex", "continue_goal": True, "reply_route": "updates"},
+        )[0]
+        == 200
+    )
+
+    # Complete all open advancement Todos so the managed employee becomes idle.
+    for todo_id in ids["todo_ids"]:
+        native_command(
+            controller,
+            [
+                "todo",
+                "complete",
+                "--goal-id",
+                "cart-repair",
+                "--todo-id",
+                todo_id,
+                "--agent-id",
+                "codex",
+                "--recover-execution",
+                "--no-follow-up",
+                "--note",
+                "fixture idle",
+                "--evidence",
+                "fixture completed",
+                "--execute",
+            ],
+        )
+
+    employee = ManagedSessionTurn(controller)
+    actor = employee._request(sid, "codex", "read")["actor"]
+    config = configure_inbox(controller, runtime, project, actor["goal_id"])
+    # Drain any initial replan turn triggered by closing the last Todo so the employee is truly idle.
+    replan_turn = advance_idle_session(employee, StewardMonitor(controller), actor)
+    if replan_turn is not None:
+        controller.wait_for_turn(session_id=sid, turn_id=replan_turn["turn_id"], timeout_sec=20)
+    assert advance_idle_session(employee, StewardMonitor(controller), actor) is None
+
+    assert (
+        ingest_lark_event_inbox(
+            project=project,
+            config_path=config,
+            events=[
+                {
+                    "schema_version": "lark_event_inbox_event_v0",
+                    "event_id": "evt_idle_plain_1",
+                    "message_id": "om_idle_plain_1",
+                    "route_key": "updates",
+                    "content": "Should we schedule the rollout checklist before Friday?",
+                }
+            ],
+            execute=True,
+        )["accepted_count"]
+        == 1
+    )
+
+    captured_prompts: list[str] = []
+    adapter = controller.adapters[sid]
+
+    def fake_start_turn(prompt, event_sink=None, **_kwargs):
+        captured_prompts.append(prompt)
+        return {
+            "message": json.dumps(
+                {
+                    "result_kind": "validated_progress",
+                    "classification": "operator_inbox_material_review",
+                    "summary": "Reviewed ordinary group message and decided autonomously.",
+                    "next_action": "Await next group or Goal update.",
+                    "delivery_batch_scale": "single_surface",
+                    "delivery_outcome": "outcome_progress",
+                    "vision_unchanged_reason": "Group triage did not alter Goal path.",
+                    "work_evidence": ["Reviewed om_idle_plain_1 via lark-inbox drain"],
+                    "validation_evidence": ["Settled autonomous triage decision cleanly"],
+                }
+            )
+        }
+
+    monkeypatch.setattr(adapter, "start_turn", fake_start_turn)
+
+    turn = advance_idle_session(employee, StewardMonitor(controller), actor)
+    assert turn is not None
+    assert turn["origin"] == "native_loopx" and turn["loopx_execution"] is True
+    assert turn["client_turn_id"].startswith("managed.material-review.")
+    assert turn["loopx_request"]["todo_id"] is None
+    finished = controller.wait_for_turn(session_id=sid, turn_id=turn["turn_id"], timeout_sec=20)
+    assert finished["status"] == "completed", finished.get("error")
+    native_result = finished["response"]["native_loopx"]
+    assert native_result.get("status") == "committed", native_result
+    assert native_result["effects"]["quota_spent"] is True
+    assert native_result["effects"]["state_written"] is True
+    assert native_result["receipt"]["lineage"]["work_lane_obligation_id"].startswith("work_lane-")
+    assert len(captured_prompts) == 1
+    assert "operator_inbox_material_review_due" in captured_prompts[0]
+    assert "lark-inbox drain" in captured_prompts[0]
+    assert "NOT auto-posted" in captured_prompts[0]
+
+    # Unchanged unsettled page must not loop (drain any replan turn triggered by committed state writeback).
+    post_replan = advance_idle_session(employee, StewardMonitor(controller), actor)
+    if post_replan is not None:
+        assert post_replan["client_turn_id"].startswith("managed.replan.")
+        controller.wait_for_turn(session_id=sid, turn_id=post_replan["turn_id"], timeout_sec=20)
+    assert advance_idle_session(employee, StewardMonitor(controller), actor) is None
+
+    # A new ordinary message changes material_review_page_ref and wakes the idle agent again.
+    assert (
+        ingest_lark_event_inbox(
+            project=project,
+            config_path=config,
+            events=[
+                {
+                    "schema_version": "lark_event_inbox_event_v0",
+                    "event_id": "evt_idle_plain_2",
+                    "message_id": "om_idle_plain_2",
+                    "route_key": "updates",
+                    "content": "Also check whether staging telemetry is enabled.",
+                }
+            ],
+            execute=True,
+        )["accepted_count"]
+        == 1
+    )
+    second_turn = advance_idle_session(employee, StewardMonitor(controller), actor)
+    assert second_turn is not None
+    assert second_turn["client_turn_id"].startswith("managed.material-review.")
+    assert second_turn["client_turn_id"] != turn["client_turn_id"]
+    finished_second = controller.wait_for_turn(
+        session_id=sid, turn_id=second_turn["turn_id"], timeout_sec=20
+    )
+    assert finished_second["status"] == "completed", finished_second.get("error")
+    assert finished_second["response"]["native_loopx"]["status"] == "committed"
+
+
 def test_original_native_plan_observes_manager_inbox(cart_host):
     from loopx.capabilities.manager_context import deliver
 

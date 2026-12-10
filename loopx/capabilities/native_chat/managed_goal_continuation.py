@@ -15,6 +15,7 @@ def _scoped_inbox_projector(
     goal_id: str,
     *,
     allowed_reply_routes: Sequence[str],
+    defer_material_review_preemption: bool = True,
 ) -> Callable[..., dict[str, Any]]:
     runtime_root_arg: Any = None
     if getattr(controller, "registry_path", None) is not None:
@@ -25,7 +26,7 @@ def _scoped_inbox_projector(
     return build_lark_operator_inbox_urgency_projector(
         runtime_root_arg=runtime_root_arg,
         allowed_reply_routes=allowed_reply_routes,
-        defer_material_review_preemption=True,
+        defer_material_review_preemption=defer_material_review_preemption,
     )
 
 
@@ -37,6 +38,7 @@ _NON_EXECUTABLE_SUMMARY_LANES = (
     "current_agent_blocker_items",
     "blocker_items",
 )
+_IDLE_MATERIAL_REVIEW_ACTIONS = frozenset({"terminal_no_followup", "monitor_quiet_skip"})
 
 
 def _should_run_guard(
@@ -45,6 +47,7 @@ def _should_run_guard(
     goal_id: str,
     agent_id: str,
     allowed_reply_routes: Sequence[str],
+    defer_material_review_preemption: bool = True,
 ) -> dict[str, Any]:
     return native_command(
         controller,
@@ -56,8 +59,38 @@ def _should_run_guard(
             controller,
             goal_id,
             allowed_reply_routes=allowed_reply_routes,
+            defer_material_review_preemption=defer_material_review_preemption,
         ),
     )
+
+
+def _submit_idle_material_review(
+    service: Any,
+    actor: dict[str, Any],
+    *,
+    agent: str,
+    session: str,
+) -> dict[str, Any] | None:
+    guard = _should_run_guard(
+        service.controller,
+        goal_id=actor["goal_id"],
+        agent_id=agent,
+        allowed_reply_routes=(),
+        defer_material_review_preemption=False,
+    )
+    cadence = guard.get("automation_cadence_readback") or {}
+    if (cadence.get("eligibility") or {}).get("eligible_now") is False:
+        return None
+    if guard.get("should_run") is not True or guard.get("effective_action") != "operator_inbox_material_review_due":
+        return None
+    page_ref = (guard.get("work_lane_contract") or {}).get("material_review_page_ref")
+    if not isinstance(page_ref, str) or not page_ref:
+        return None
+    operation = "material-review." + hashlib.sha256(page_ref.encode()).hexdigest()[:40]
+    if service.store.turn_for_client(session, "managed." + operation) is not None:
+        return None
+    turn, created = service.submit(session, agent_id=agent, operation_id=operation, _automatic=True)
+    return turn if created else None
 
 
 def _excluded_summary_todo_ids(guard: dict[str, Any]) -> set[str]:
@@ -128,12 +161,14 @@ def advance_idle_session(service: Any, monitor: Any, actor: dict[str, Any]) -> d
         agent_id=agent,
         allowed_reply_routes=reply_routes,
     )
-    if guard.get("should_run") is not True:
-        return None
     cadence = guard.get("automation_cadence_readback") or {}
     if (cadence.get("eligibility") or {}).get("eligible_now") is False:
         return None
     action = guard.get("effective_action")
+    if guard.get("should_run") is not True:
+        if action in _IDLE_MATERIAL_REVIEW_ACTIONS:
+            return _submit_idle_material_review(service, actor, agent=agent, session=session)
+        return None
     if action == "lark_inbox_reply_due":
         if reply_routes:
             from ...extensions.lark.managed_inbox_steering import deliver_idle_mention
@@ -152,19 +187,21 @@ def advance_idle_session(service: Any, monitor: Any, actor: dict[str, Any]) -> d
             agent_id=agent,
             allowed_reply_routes=(),
         )
-        if guard.get("should_run") is not True:
-            return None
         cadence = guard.get("automation_cadence_readback") or {}
         if (cadence.get("eligibility") or {}).get("eligible_now") is False:
             return None
         action = guard.get("effective_action")
+        if guard.get("should_run") is not True:
+            if action in _IDLE_MATERIAL_REVIEW_ACTIONS:
+                return _submit_idle_material_review(service, actor, agent=agent, session=session)
+            return None
     if action == "autonomous_replan_required":
         obligation = (guard.get("replan_action_packet") or {}).get("obligation_id")
         if not isinstance(obligation, str) or not obligation:
             return None
         operation = "replan." + hashlib.sha256(obligation.encode()).hexdigest()[:40]
         if service.store.turn_for_client(session, "managed." + operation) is not None:
-            return None
+            return _submit_idle_material_review(service, actor, agent=agent, session=session)
         turn, created = service.submit(session, agent_id=agent, operation_id=operation, _automatic=True)
         return turn if created else None
     if action != "normal_run":
@@ -221,4 +258,4 @@ def advance_idle_session(service: Any, monitor: Any, actor: dict[str, Any]) -> d
         )
         if created:
             return accepted
-    return None
+    return _submit_idle_material_review(service, actor, agent=agent, session=session)
