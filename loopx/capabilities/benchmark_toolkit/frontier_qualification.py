@@ -462,13 +462,40 @@ def scan_workspace_for_prebaked_clean_slate_state(
     prebaked_scripts: list[str] = []
     preseeded_tree = False
     walk_had_error = False
+    scanned = 0
+    truncated_by_budget = False
 
     def _on_walk_error(_err: OSError) -> None:
         nonlocal walk_had_error
         walk_had_error = True
 
-    def _scan_goals_metadata_dir(loopx_dir: Path) -> None:
+    def _consume_scan_budget() -> bool:
+        """Charge one inspected file against max_files; return False when truncated."""
+        nonlocal scanned, truncated_by_budget
+        if scanned >= max_files:
+            truncated_by_budget = True
+            return False
+        scanned += 1
+        return True
+
+    def _inspect_goal_metadata_file(file_path: Path, fname: str) -> bool:
+        """Inspect one Goal metadata file while charging max_files and propagating stat errors."""
         nonlocal preseeded_tree, walk_had_error
+        try:
+            os.lstat(file_path)
+        except OSError:
+            walk_had_error = True
+            return True
+        if not _consume_scan_budget():
+            return False
+        if fnmatch.fnmatch(fname.lower(), "acceptance_tree*.json"):
+            preseeded_tree = True
+            prebaked_scripts.append(file_path.relative_to(root).as_posix())
+        return True
+
+    def _scan_goals_metadata_dir(loopx_dir: Path) -> None:
+        """Scan supported .loopx/goals/<goal_id>/ acceptance-tree metadata paths under max_files."""
+        nonlocal walk_had_error
         try:
             st_loopx = os.lstat(loopx_dir)
         except FileNotFoundError:
@@ -514,58 +541,84 @@ def scan_workspace_for_prebaked_clean_slate_state(
             walk_had_error = True
             return
 
-        for g_dirpath, g_dirnames, g_filenames in os.walk(
-            goals_dir, onerror=_on_walk_error, followlinks=False
-        ):
-            g_dir_path = Path(g_dirpath)
-            if not os.access(g_dir_path, os.R_OK | os.X_OK):
-                walk_had_error = True
-            kept_g_dirs: list[str] = []
-            for dname in sorted(g_dirnames):
-                child_dir = g_dir_path / dname
-                try:
-                    st_child = os.lstat(child_dir)
-                except OSError:
-                    walk_had_error = True
-                    continue
-                if stat.S_ISLNK(st_child.st_mode):
-                    walk_had_error = True
-                    continue
-                kept_g_dirs.append(dname)
-            g_dirnames[:] = kept_g_dirs
+        try:
+            with os.scandir(goals_dir) as goals_it:
+                goal_entries = sorted(goals_it, key=lambda e: e.name)
+        except OSError:
+            walk_had_error = True
+            return
 
-            for g_fname in sorted(g_filenames):
-                child_file = g_dir_path / g_fname
+        for goal_entry in goal_entries:
+            goal_path = Path(goal_entry.path)
+            try:
+                st_entry = os.lstat(goal_path)
+            except OSError:
+                walk_had_error = True
+                continue
+
+            if stat.S_ISLNK(st_entry.st_mode):
+                walk_had_error = True
+                if not _inspect_goal_metadata_file(goal_path, goal_entry.name):
+                    return
+                continue
+
+            if not stat.S_ISDIR(st_entry.st_mode):
+                if not _inspect_goal_metadata_file(goal_path, goal_entry.name):
+                    return
+                continue
+
+            if not os.access(goal_path, os.R_OK | os.X_OK):
+                walk_had_error = True
+                continue
+
+            try:
+                with os.scandir(goal_path) as sub_it:
+                    sub_entries = sorted(sub_it, key=lambda e: e.name)
+            except OSError:
+                walk_had_error = True
+                continue
+
+            for sub_entry in sub_entries:
+                sub_path = Path(sub_entry.path)
                 try:
-                    os.lstat(child_file)
+                    st_sub = os.lstat(sub_path)
                 except OSError:
                     walk_had_error = True
                     continue
-                if fnmatch.fnmatch(g_fname.lower(), "acceptance_tree*.json"):
-                    preseeded_tree = True
-                    prebaked_scripts.append(child_file.relative_to(root).as_posix())
+
+                if stat.S_ISLNK(st_sub.st_mode):
+                    walk_had_error = True
+                    if not _inspect_goal_metadata_file(sub_path, sub_entry.name):
+                        return
+                    continue
+
+                if stat.S_ISDIR(st_sub.st_mode):
+                    # Supported Goal acceptance-tree files live directly under
+                    # .loopx/goals/ and .loopx/goals/<goal_id>/; skip nested run/turn
+                    # subdirectories so historical receipts do not inflate scan budget.
+                    continue
+
+                if not _inspect_goal_metadata_file(sub_path, sub_entry.name):
+                    return
 
     _scan_goals_metadata_dir(root / ".loopx")
 
-    scanned = 0
-    truncated_by_budget = False
-    for dirpath, dirnames, filenames in os.walk(root, onerror=_on_walk_error):
-        dir_path = Path(dirpath)
-        if not os.access(dir_path, os.R_OK | os.X_OK):
-            walk_had_error = True
-        dirnames[:] = sorted(
-            d for d in dirnames if d not in _IGNORED_SCAN_DIRS and not d.startswith(".loopx")
-        )
-        for fname in sorted(filenames):
-            if scanned >= max_files:
-                truncated_by_budget = True
+    if not truncated_by_budget:
+        for dirpath, dirnames, filenames in os.walk(root, onerror=_on_walk_error):
+            dir_path = Path(dirpath)
+            if not os.access(dir_path, os.R_OK | os.X_OK):
+                walk_had_error = True
+            dirnames[:] = sorted(
+                d for d in dirnames if d not in _IGNORED_SCAN_DIRS and not d.startswith(".loopx")
+            )
+            for fname in sorted(filenames):
+                if not _consume_scan_budget():
+                    break
+                if any(pat.search(fname) for pat in _BESPOKE_VERIFY_SCRIPT_PATTERNS):
+                    rel = (dir_path / fname).relative_to(root).as_posix()
+                    prebaked_scripts.append(rel)
+            if truncated_by_budget:
                 break
-            scanned += 1
-            if any(pat.search(fname) for pat in _BESPOKE_VERIFY_SCRIPT_PATTERNS):
-                rel = (dir_path / fname).relative_to(root).as_posix()
-                prebaked_scripts.append(rel)
-        if truncated_by_budget:
-            break
 
     scan_complete = (not truncated_by_budget) and (not walk_had_error)
     return {

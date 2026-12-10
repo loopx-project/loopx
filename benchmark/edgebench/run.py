@@ -227,7 +227,7 @@ def main(argv=None):
         )
         from benchmark.runtime.codex import enforce_benchmark_model_routing_guard
 
-        enforce_benchmark_model_routing_guard(
+        qualified_route = enforce_benchmark_model_routing_guard(
             args.model,
             effort=args.effort,
             workload_class=args.workload_class,
@@ -490,6 +490,8 @@ def main(argv=None):
                          replan_after_turns=args.replan_after_turns,
                          replan_after_todos=args.replan_after_todos,
                          planning_horizon_goal=args.planning_horizon_goal,
+                         workload_class=str(qualified_route["workload_class"]),
+                         allow_frontier_models=tuple(args.allow_frontier_model),
                          **({"checkpoint_request": checkpoint_request}
                             if checkpoint_request is not None else {}))
     if args.api_proxy_url:

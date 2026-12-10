@@ -1371,3 +1371,448 @@ class TestStage2CleanSlateReadinessAudit:
             assert "workspace_scan_incomplete" in root_payload["blocking_reasons"]
         finally:
             goals_root.chmod(0o755)
+
+    def test_allowlisted_frontier_model_propagates_from_preflight_to_codex_home_and_worker_env(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from benchmark.runtime.codex import (
+            Execution,
+            LOOPX_BENCHMARK_ALLOW_FRONTIER_MODELS_ENV,
+            LOOPX_BENCHMARK_WORKLOAD_CLASS_ENV,
+            codex_settings,
+            enforce_benchmark_model_routing_guard,
+            format_frontier_allowlist_env,
+            prepare_codex_home,
+        )
+
+        monkeypatch.setenv(LOOPX_BENCHMARK_WORKLOAD_CLASS_ENV, "systems_reasoning")
+        monkeypatch.delenv(LOOPX_BENCHMARK_ALLOW_FRONTIER_MODELS_ENV, raising=False)
+
+        workspace = tmp_path / "ws"
+        workspace.mkdir()
+        custom_slug = "custom-frontier-eval-x1"
+
+        # 1. Without allowlist, both preflight and prepare_codex_home reject custom_slug under systems_reasoning:
+        with pytest.raises(FrontierModelQualificationError) as pre_err:
+            enforce_benchmark_model_routing_guard(custom_slug, effort="xhigh")
+        assert pre_err.value.receipt["rejection_code"] == "unrecognized_non_frontier_model"
+
+        blocked_home = tmp_path / "home_blocked"
+        with pytest.raises(FrontierModelQualificationError) as home_err:
+            prepare_codex_home(
+                blocked_home,
+                execution=Execution(mode="plain"),
+                workspace=workspace,
+                model=custom_slug,
+                effort="xhigh",
+                base_url="https://gateway.example/v1",
+                api_key="test-token",
+                wire_api="responses",
+                skills=None,
+            )
+        assert home_err.value.receipt["rejection_code"] == "unrecognized_non_frontier_model"
+
+        # 2. Paired preflight + host prepare_codex_home (official/single SForge path) share workload + allowlist:
+        qualified = enforce_benchmark_model_routing_guard(
+            custom_slug,
+            effort="xhigh",
+            workload_class="systems_reasoning",
+            explicit_frontier_allowlist=(custom_slug,),
+        )
+        assert qualified["qualified"] is True
+        assert qualified["frontier_family"] == "explicit_allowlist"
+
+        host_home = tmp_path / "home_host"
+        prepare_codex_home(
+            host_home,
+            execution=Execution(mode="plain"),
+            workspace=workspace,
+            model=custom_slug,
+            effort="xhigh",
+            base_url="https://gateway.example/v1",
+            api_key="test-token",
+            wire_api="responses",
+            skills=None,
+            workload_class=str(qualified["workload_class"]),
+            explicit_frontier_allowlist=(custom_slug,),
+        )
+        assert f'model = "{custom_slug}"' in (host_home / "config.toml").read_text(encoding="utf-8")
+
+        # 3. Container worker path (worker.py -> prepare_codex_home(..., env=worker_env)) honors serialized allowlist:
+        worker_env = {
+            LOOPX_BENCHMARK_WORKLOAD_CLASS_ENV: str(qualified["workload_class"]),
+            LOOPX_BENCHMARK_ALLOW_FRONTIER_MODELS_ENV: format_frontier_allowlist_env(
+                (custom_slug,)
+            ),
+        }
+        worker_home = tmp_path / "home_worker"
+        prepare_codex_home(
+            worker_home,
+            execution=Execution(mode="plain"),
+            workspace=workspace,
+            model=custom_slug,
+            effort="xhigh",
+            base_url="https://gateway.example/v1",
+            api_key="test-token",
+            wire_api="responses",
+            skills=None,
+            env=worker_env,
+        )
+        rendered = codex_settings(
+            execution=Execution(mode="plain"),
+            workspace=workspace,
+            model=custom_slug,
+            effort="xhigh",
+            base_url="https://gateway.example/v1",
+            wire_api="responses",
+            env=worker_env,
+        )
+        assert (worker_home / "config.toml").read_text(encoding="utf-8") == rendered
+
+        # Unlisted models still fail closed under the same worker_env:
+        with pytest.raises(FrontierModelQualificationError):
+            codex_settings(
+                execution=Execution(mode="plain"),
+                workspace=workspace,
+                model="unlisted-non-frontier-v1",
+                effort="xhigh",
+                base_url="https://gateway.example/v1",
+                wire_api="responses",
+                env=worker_env,
+            )
+
+        # 4. End-to-end launcher -> SForgeWorker -> prepare_codex_home paired regression:
+        from dataclasses import dataclass
+        import importlib
+        import importlib.util
+        from types import ModuleType, SimpleNamespace
+
+        used_stubs = (
+            importlib.util.find_spec("sforge") is None
+            or importlib.util.find_spec("harbor") is None
+        )
+        with monkeypatch.context() as mp:
+            if used_stubs:
+                @dataclass
+                class _StubSForgeConfig:
+                    agent_api_base_url: str | None = None
+                    agent_api_key: str | None = None
+                    agent_model: str = ""
+                    agent_effort: str = ""
+                    agent_timeout: int = 60
+                    log_dir: Path | None = None
+                    tasks_dir: Path | None = None
+                    work_cpu_limit: int | None = None
+                    work_mem_limit: str | None = None
+                    judge_cpu_limit: int | None = None
+                    judge_mem_limit: str | None = None
+                    agent_extra_env: dict[str, str] | None = None
+                    provider_rate_limit_retry_seconds: int = 0
+
+                class _StubCodexAgent:
+                    def __init__(self, config: Any) -> None:
+                        self._config = config
+
+                    def install_stop_hook(self, *args: Any, **kwargs: Any) -> None:
+                        pass
+
+                class _StubBaseEnv:
+                    pass
+
+                for mod_name in (
+                    "sforge",
+                    "sforge.harness",
+                    "sforge.harness.agent",
+                    "sforge.harness.agent.codex",
+                    "sforge.harness.backend",
+                    "sforge.harness.backend.docker_backend",
+                    "sforge.harness.benchmark",
+                    "sforge.harness.config",
+                    "sforge.harness.constants",
+                    "sforge.harness.network_isolation",
+                    "sforge.harness.run_agent",
+                    "sforge.harness.selection",
+                    "sforge.harness.task_spec",
+                    "harbor",
+                    "harbor.agents",
+                    "harbor.agents.installed",
+                    "harbor.agents.installed.base",
+                    "harbor.agents.installed.codex",
+                    "harbor.environments",
+                    "harbor.environments.base",
+                    "harbor.models",
+                    "harbor.models.agent",
+                    "harbor.models.agent.context",
+                    "harbor.models.trajectories",
+                    "harbor.utils",
+                    "harbor.utils.trajectory_utils",
+                ):
+                    stub_mod = ModuleType(mod_name)
+                    stub_mod.__path__ = []  # type: ignore[attr-defined]
+                    mp.setitem(sys.modules, mod_name, stub_mod)
+
+                sys.modules["sforge.harness.agent.codex"].CodexAgent = _StubCodexAgent  # type: ignore[attr-defined]
+                sys.modules["sforge.harness.backend.docker_backend"].DockerBackend = object  # type: ignore[attr-defined]
+                sys.modules["sforge.harness.benchmark"].BENCHMARK_FILENAME = "benchmark.json"  # type: ignore[attr-defined]
+                sys.modules["sforge.harness.benchmark"].load_benchmark = lambda _d: SimpleNamespace()  # type: ignore[attr-defined]
+                sys.modules["sforge.harness.config"].SForgeConfig = _StubSForgeConfig  # type: ignore[attr-defined]
+                sys.modules["sforge.harness.config"].load_config = _StubSForgeConfig  # type: ignore[attr-defined]
+                sys.modules["sforge.harness.constants"].get_admin_secret = lambda _d: "secret"  # type: ignore[attr-defined]
+                sys.modules["sforge.harness.network_isolation"].AllowedEndpoint = object  # type: ignore[attr-defined]
+                sys.modules["sforge.harness.network_isolation"].resolve_hostname = lambda h: h  # type: ignore[attr-defined]
+                sys.modules["sforge.harness.run_agent"].run_agent = lambda **_kw: None  # type: ignore[attr-defined]
+                sys.modules["sforge.harness.run_agent"]._extract_archive_from_container = lambda *_a: None  # type: ignore[attr-defined]
+                sys.modules["sforge.harness.selection"].select_best = lambda *_a, **_kw: None  # type: ignore[attr-defined]
+                sys.modules["sforge.harness.task_spec"].make_task_spec = lambda *_a: None  # type: ignore[attr-defined]
+                sys.modules["harbor.agents.installed.base"].with_prompt_template = lambda fn: fn  # type: ignore[attr-defined]
+                sys.modules["harbor.agents.installed.codex"].Codex = object  # type: ignore[attr-defined]
+                sys.modules["harbor.environments.base"].BaseEnvironment = _StubBaseEnv  # type: ignore[attr-defined]
+                sys.modules["harbor.models.agent.context"].AgentContext = object  # type: ignore[attr-defined]
+                sys.modules["harbor.models.trajectories"].FinalMetrics = object  # type: ignore[attr-defined]
+                sys.modules["harbor.models.trajectories"].Trajectory = object  # type: ignore[attr-defined]
+                sys.modules["harbor.utils.trajectory_utils"].format_trajectory_json = lambda x: x  # type: ignore[attr-defined]
+                online_sampling_stub = ModuleType("benchmark.edgebench.online_sampling")
+                online_sampling_stub.OnlineSampler = object  # type: ignore[attr-defined]
+                mp.setitem(
+                    sys.modules,
+                    "benchmark.edgebench.online_sampling",
+                    online_sampling_stub,
+                )
+
+            before_modules = set(sys.modules)
+            try:
+                edgebench_run = importlib.import_module("benchmark.edgebench.run")
+                tasks_dir = tmp_path / "tasks"
+                tasks_dir.mkdir()
+                (tasks_dir / "benchmark.json").write_text(
+                    json.dumps({"name": "fixture"}), encoding="utf-8"
+                )
+                (tasks_dir / "fixture.json").write_text(
+                    json.dumps({"task_id": "fixture"}), encoding="utf-8"
+                )
+                log_dir = tmp_path / "logs"
+
+                mp.setenv("OPENAI_BASE_URL", "https://gateway.example/v1")
+                mp.setenv("OPENAI_API_KEY", "test-token")
+                mp.setenv("LOOPX_SRC_DIR", str(tmp_path))
+                mp.setenv("LOOPX_EXPECTED_COMMIT", "0" * 40)
+                mp.setattr(edgebench_run, "load_benchmark", lambda _d: SimpleNamespace())
+                mp.setattr(
+                    edgebench_run,
+                    "make_task_spec",
+                    lambda _path, _bm: SimpleNamespace(
+                        task_id="fixture",
+                        cwd=str(workspace),
+                        game_mode=False,
+                        internet=False,
+                        submit_paths=[],
+                        work_image_key="work",
+                        judge_image_key="judge",
+                        judge=SimpleNamespace(selection="best", score_direction="maximize"),
+                        work=SimpleNamespace(agent_query="Optimize fixture."),
+                    ),
+                )
+                mp.setattr(
+                    edgebench_run, "source_pins", lambda *_a, **_kw: ("0" * 40, "0" * 40)
+                )
+                mp.setattr(
+                    edgebench_run, "active_source_receipt", lambda: {"source": "fixture"}
+                )
+                mp.setattr(edgebench_run, "archive_source", lambda *_a, **_kw: None)
+
+                captured_launcher: dict[str, Any] = {}
+                launcher_home = tmp_path / "home_from_launcher"
+
+                class _VerifyingWorker:
+                    name = "verifying-worker"
+                    resume_cmd = None
+
+                    def __init__(self, config: Any, **kwargs: Any) -> None:
+                        captured_launcher["workload_class"] = kwargs.get("workload_class")
+                        captured_launcher["allow_frontier_models"] = kwargs.get(
+                            "allow_frontier_models"
+                        )
+                        self.task_entry = "loopx-planned"
+                        self.replan_after_turns = 6
+                        self.replan_after_todos = None
+                        self.planning_horizon_goal = True
+                        self.stride_strategy = "adaptive"
+                        prepare_codex_home(
+                            launcher_home,
+                            execution=Execution(mode="plain"),
+                            workspace=workspace,
+                            model=config.agent_model,
+                            effort=config.agent_effort,
+                            base_url=config.agent_api_base_url or "",
+                            api_key=config.agent_api_key or "",
+                            wire_api="responses",
+                            skills=None,
+                            workload_class=kwargs.get("workload_class"),
+                            explicit_frontier_allowlist=kwargs.get("allow_frontier_models")
+                            or (),
+                        )
+
+                class _StubBackend:
+                    execution_receipt = {
+                        "execution_started": True,
+                        "exit_code": 0,
+                        "timed_out": False,
+                    }
+                    native_goal_receipt = {}
+
+                    def __init__(self, **_kwargs: Any) -> None:
+                        pass
+
+                    def observe_local_images(self, **_kwargs: Any) -> dict[str, Any]:
+                        return {}
+
+                    def registration_options(self, _fn: Any) -> dict[str, Any]:
+                        return {}
+
+                mp.setattr(edgebench_run, "SForgeWorker", _VerifyingWorker)
+                mp.setattr(edgebench_run, "RecordingDockerBackend", _StubBackend)
+                mp.setattr(
+                    edgebench_run,
+                    "run_agent",
+                    lambda **_kwargs: SimpleNamespace(
+                        runtime_seconds=1.0, timed_out=False, best_score=1.0, total_rounds=1
+                    ),
+                )
+                mp.setattr(
+                    edgebench_run, "_write_native_final_result", lambda *_a, **_kw: None
+                )
+
+                edgebench_run.main(
+                    [
+                        "--log-dir",
+                        str(log_dir),
+                        "--task",
+                        "fixture",
+                        "--tasks-dir",
+                        str(tasks_dir),
+                        "--run-id",
+                        "run-allowlist-e2e",
+                        "--worker",
+                        "official",
+                        "--model",
+                        custom_slug,
+                        "--effort",
+                        "xhigh",
+                        "--workload-class",
+                        "systems_reasoning",
+                        "--allow-frontier-model",
+                        custom_slug,
+                        "--timeout",
+                        "60",
+                        "--judge-url",
+                        "http://127.0.0.1:18080",
+                    ]
+                )
+                assert captured_launcher["workload_class"] == "systems_reasoning"
+                assert captured_launcher["allow_frontier_models"] == (custom_slug,)
+                assert f'model = "{custom_slug}"' in (
+                    launcher_home / "config.toml"
+                ).read_text(encoding="utf-8")
+            finally:
+                if used_stubs:
+                    for added in set(sys.modules) - before_modules:
+                        if added.startswith(("benchmark.edgebench", "benchmark.runtime.sforge", "benchmark.runtime.harbor", "benchmark.runtime.codex_offline")):
+                            sys.modules.pop(added, None)
+
+    def test_audit_clean_slate_cli_counts_goal_metadata_and_workspace_files_under_unified_budget(
+        self, tmp_path: Path
+    ) -> None:
+        verified_cp = _create_verified_stage1_control_plane_fixture(tmp_path)
+        ws = tmp_path / "unified_budget_ws"
+        goal_dir = ws / ".loopx" / "goals" / "g1"
+        runs_dir = goal_dir / "runs"
+        src_dir = ws / "src"
+        runs_dir.mkdir(parents=True)
+        src_dir.mkdir(parents=True)
+
+        # 3 supported Goal metadata files under .loopx/goals/g1/:
+        for idx in range(3):
+            (goal_dir / f"meta_{idx:02d}.json").write_text("{}\n", encoding="utf-8")
+        # Nested historical run receipts must NOT inflate supported acceptance-tree scan budget:
+        for idx in range(6):
+            (runs_dir / f"turn_{idx:02d}.json").write_text("{}\n", encoding="utf-8")
+        # 2 regular workspace files => 3 + 2 = 5 supported inspected files total:
+        (ws / "README.md").write_text("# Clean Corpus\n", encoding="utf-8")
+        (src_dir / "reference.py").write_text("def op(x):\n    return x\n", encoding="utf-8")
+
+        cmd_base = [
+            sys.executable,
+            "-m",
+            "loopx.cli",
+            "--format",
+            "json",
+            "benchmark",
+            "audit-clean-slate",
+            "--workspace",
+            str(ws),
+            "--model",
+            "gpt-6.2-sol",
+            "--effort",
+            "xhigh",
+            "--workload-class",
+            "systems_reasoning",
+            "--goal-prompt",
+            "Optimize the reference operator while preserving exact numerical equivalence.",
+            "--runtime-control-plane-root",
+            str(verified_cp),
+            "--require-ready",
+        ]
+
+        # 1. Budget=2 truncates inside .loopx/goals/g1/ metadata and blocks --require-ready:
+        under_goal_budget = subprocess.run(
+            [*cmd_base, "--max-scan-files", "2"],
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        assert under_goal_budget.returncode == 1
+        p2 = json.loads(under_goal_budget.stdout)
+        assert p2["workspace_scan_complete"] is False
+        assert p2["ready"] is False
+        assert "workspace_scan_incomplete" in p2["blocking_reasons"]
+        assert p2["scanned_file_count"] == 2
+
+        # 2. Budget=4 clears 3 Goal metadata files + 1 regular file, truncates on 2nd regular file:
+        under_combined_budget = subprocess.run(
+            [*cmd_base, "--max-scan-files", "4"],
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        assert under_combined_budget.returncode == 1
+        p4 = json.loads(under_combined_budget.stdout)
+        assert p4["workspace_scan_complete"] is False
+        assert p4["ready"] is False
+        assert "workspace_scan_incomplete" in p4["blocking_reasons"]
+        assert p4["scanned_file_count"] == 4
+
+        # 3. Budget=5 covers all 3 Goal metadata files + 2 regular files (ignoring nested runs/):
+        exact_budget = subprocess.run(
+            [*cmd_base, "--max-scan-files", "5"],
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        p5 = json.loads(exact_budget.stdout)
+        assert p5["workspace_scan_complete"] is True
+        assert p5["workspace_clean"] is True
+        assert p5["ready"] is True
+        assert p5["scanned_file_count"] == 5
+
+        # 4. Pre-seeded acceptance_tree.json beyond a truncated Goal metadata budget still fails closed:
+        (goal_dir / "z_acceptance_tree.json").write_text("{}\n", encoding="utf-8")
+        hidden_by_goal_budget = subprocess.run(
+            [*cmd_base, "--max-scan-files", "2"],
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        assert hidden_by_goal_budget.returncode == 1
+        ph = json.loads(hidden_by_goal_budget.stdout)
+        assert ph["ready"] is False
+        assert "workspace_scan_incomplete" in ph["blocking_reasons"]
