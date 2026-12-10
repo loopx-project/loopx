@@ -596,10 +596,7 @@ def _handle_turn_command_scoped(
                 prepare_planned_iteration_context_for_strategy,
                 resolve_context_strategy_config,
             )
-            from ..capabilities.explore.turn_research_hooks import (
-                prepare_planned_iteration_context_for_research_mode,
-                resolve_turn_execution_config_for_goal,
-            )
+            from ..capabilities.turn_execution_config import resolve_turn_execution_config_for_goal
 
             strategy_config = resolve_context_strategy_config(
                 cli_mode=getattr(args, "context_strategy_mode", None),
@@ -630,8 +627,13 @@ def _handle_turn_command_scoped(
                 resume_turn_key=getattr(args, "resume_turn_key", None),
                 persist_backup=False,
             )
-            effective_iteration_context, _research_fork_pending = (
-                prepare_planned_iteration_context_for_research_mode(
+            _research_fork_pending: dict[str, Any] | None = None
+            if turn_execution_config.get("research_mode_enabled") is True:
+                from ..capabilities.explore.turn_research_hooks import (
+                    prepare_planned_iteration_context_for_research_mode,
+                )
+
+                effective_iteration_context, _research_fork_pending = prepare_planned_iteration_context_for_research_mode(
                     runtime_root=runtime_root,
                     goal_id=args.goal_id,
                     agent_id=args.agent_id,
@@ -640,7 +642,6 @@ def _handle_turn_command_scoped(
                     resume_requested=resume_requested,
                     resume_turn_key=getattr(args, "resume_turn_key", None),
                 )
-            )
 
             inspect_codex_binding = (
                 args.turn_command == "plan"
@@ -751,7 +752,7 @@ def _handle_turn_command_scoped(
                         **strategy_config,
                         "finalize_auto_epoch_reset": auto_epoch_reset_candidate,
                     },
-                    research_mode_config=turn_execution_config.get("research_mode"),
+                    research_mode_config=turn_execution_config.get("research_mode") or {},
                 )
                 cs_readback = (
                     payload.get("context_strategy_state")
@@ -785,7 +786,7 @@ def _handle_turn_command_scoped(
                                 **strategy_config,
                                 "finalize_auto_epoch_reset": False,
                             },
-                            research_mode_config=turn_execution_config.get("research_mode"),
+                            research_mode_config=turn_execution_config.get("research_mode") or {},
                         )
             capability_action = payload.get("capability_action")
             if isinstance(capability_action, dict):
