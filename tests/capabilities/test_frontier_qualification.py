@@ -29,6 +29,35 @@ from loopx.capabilities.benchmark_toolkit import (
     require_qualified_frontier_model_route,
 )
 
+FRONTIER_WORKLOADS = (
+    "systems_reasoning",
+    "multi_hop_cli",
+    "autonomous_acceptance_evolution",
+)
+
+
+def _create_verified_stage1_control_plane_fixture(root: Path) -> Path:
+    """Create a minimal synthetic control-plane directory exporting verified Stage-1 modules."""
+    cp = root / "synthetic_control_plane"
+    (cp / "goals").mkdir(parents=True)
+    (cp / "verify_tree").mkdir(parents=True)
+    (cp / "capabilities").mkdir(parents=True)
+    (cp / "goals" / "acceptance_tree.ts").write_text(
+        'export const GOAL_ACCEPTANCE_TREE_SCHEMA = "loopx_goal_acceptance_tree_v0";\n'
+        "export function normalizeGateNode(x: unknown): unknown { return x; }\n",
+        encoding="utf-8",
+    )
+    (cp / "verify_tree" / "leaf_runner.ts").write_text(
+        "export function runPairedAbbaLeaf(x: unknown): unknown { return x; }\n"
+        "export function freezeOutOfTreeSealedHoldout(x: unknown): unknown { return x; }\n",
+        encoding="utf-8",
+    )
+    (cp / "capabilities" / "benchmark_frontier_qualification.ts").write_text(
+        "export function buildAcceptanceMetricEfficiencyReceipt(x: unknown): unknown { return x; }\n",
+        encoding="utf-8",
+    )
+    return cp
+
 
 class TestFrontierModelRoutingGuard:
     @pytest.mark.parametrize(
@@ -44,15 +73,11 @@ class TestFrontierModelRoutingGuard:
     def test_hard_blocks_legacy_1017_across_all_workloads_and_allowlists(
         self, legacy_model: str
     ) -> None:
-        for workload in (
-            "systems_reasoning",
-            "multi_hop_cli",
-            "autonomous_acceptance_evolution",
-            "routine_smoke",
-        ):
+        for workload in (*FRONTIER_WORKLOADS, "routine_smoke"):
             receipt = qualify_frontier_model_route(
                 legacy_model,
                 workload_class=workload,
+                effort="xhigh",
                 explicit_frontier_allowlist=[legacy_model],
             )
             assert receipt["schema_version"] == BENCHMARK_FRONTIER_QUALIFICATION_SCHEMA_VERSION
@@ -63,6 +88,7 @@ class TestFrontierModelRoutingGuard:
                 require_qualified_frontier_model_route(
                     legacy_model,
                     workload_class=workload,
+                    effort="xhigh",
                     explicit_frontier_allowlist=[legacy_model],
                 )
             assert exc_info.value.rejection_code == "legacy_1017_weak_model_forbidden"
@@ -82,31 +108,54 @@ class TestFrontierModelRoutingGuard:
     def test_rejects_sub_frontier_and_regressed_models_on_frontier_workloads(
         self, weak_model: str, expected_code: str
     ) -> None:
-        for workload in (
-            "systems_reasoning",
-            "multi_hop_cli",
-            "autonomous_acceptance_evolution",
-        ):
-            receipt = qualify_frontier_model_route(weak_model, workload_class=workload)
+        for workload in FRONTIER_WORKLOADS:
+            receipt = qualify_frontier_model_route(
+                weak_model,
+                workload_class=workload,
+                effort="high",
+            )
             assert receipt["qualified"] is False
             assert receipt["rejection_code"] == expected_code
 
-    def test_rejects_implicit_fallback_and_low_effort_on_systems_reasoning(self) -> None:
+    @pytest.mark.parametrize("workload", FRONTIER_WORKLOADS)
+    def test_uniform_high_reasoning_effort_across_all_three_frontier_workloads(
+        self, workload: str
+    ) -> None:
+        missing = qualify_frontier_model_route(
+            "gpt-6.2-sol",
+            workload_class=workload,
+            effort=None,
+        )
+        assert missing["qualified"] is False
+        assert missing["rejection_code"] == "missing_frontier_reasoning_effort"
+
+        for bad_effort in ("minimal", "low", "medium"):
+            low = qualify_frontier_model_route(
+                "gpt-6.2-sol",
+                workload_class=workload,
+                effort=bad_effort,
+            )
+            assert low["qualified"] is False
+            assert low["rejection_code"] == "insufficient_reasoning_effort"
+
+        for good_effort in ("high", "xhigh"):
+            ok = require_qualified_frontier_model_route(
+                "gpt-6.2-sol",
+                workload_class=workload,
+                effort=good_effort,
+            )
+            assert ok["qualified"] is True
+            assert ok["frontier_family"] == "openai_frontier"
+
+    def test_rejects_implicit_fallback(self) -> None:
         fallback = qualify_frontier_model_route(
             "gpt-6.2-sol",
             workload_class="multi_hop_cli",
             model_source="implicit_fallback",
+            effort="xhigh",
         )
         assert fallback["qualified"] is False
         assert fallback["rejection_code"] == "implicit_model_fallback_forbidden"
-
-        low_effort = qualify_frontier_model_route(
-            "gpt-6.2-sol",
-            workload_class="systems_reasoning",
-            effort="low",
-        )
-        assert low_effort["qualified"] is False
-        assert low_effort["rejection_code"] == "insufficient_reasoning_effort"
 
     @pytest.mark.parametrize(
         ("frontier_model", "effort", "expected_family"),
@@ -125,14 +174,15 @@ class TestFrontierModelRoutingGuard:
     def test_qualifies_frontier_reasoning_models(
         self, frontier_model: str, effort: str, expected_family: str
     ) -> None:
-        receipt = require_qualified_frontier_model_route(
-            frontier_model,
-            workload_class="systems_reasoning",
-            effort=effort,
-        )
-        assert receipt["qualified"] is True
-        assert receipt["frontier_family"] == expected_family
-        assert receipt["rejection_code"] is None
+        for workload in FRONTIER_WORKLOADS:
+            receipt = require_qualified_frontier_model_route(
+                frontier_model,
+                workload_class=workload,
+                effort=effort,
+            )
+            assert receipt["qualified"] is True
+            assert receipt["frontier_family"] == expected_family
+            assert receipt["rejection_code"] is None
 
     def test_codex_settings_blocks_1017_and_honors_workload_class(
         self, tmp_path: Path
@@ -153,6 +203,18 @@ class TestFrontierModelRoutingGuard:
                 base_url="",
                 wire_api="responses",
             )
+
+        with pytest.raises(FrontierModelQualificationError) as low_exc:
+            codex_settings(
+                execution=exec_cfg,
+                workspace=tmp_path,
+                model="gpt-6.2-sol",
+                effort="low",
+                base_url="",
+                wire_api="responses",
+                workload_class="multi_hop_cli",
+            )
+        assert low_exc.value.rejection_code == "insufficient_reasoning_effort"
 
         with pytest.raises(FrontierModelQualificationError):
             enforce_benchmark_model_routing_guard(
@@ -175,29 +237,107 @@ class TestFrontierModelRoutingGuard:
 
 
 class TestAcceptanceMetricEfficiencyReceipt:
-    def test_promoted_and_m1_diagnostic_degradation(self) -> None:
-        promoted = build_acceptance_metric_efficiency_receipt(
-            metric_node_id="cli_retrieval_latency",
-            metric="p95_latency_ms",
-            unit="ms",
-            higher_is_better=False,
-            turn_index=2,
-            candidate_ref="commit:abc1234",
-            value=11.5,
-            baseline_value=24.0,
-            previous_best_value=14.0,
-            runner_strategy="paired_abba",
-            relative_variance=0.006,
-            prerequisite_gate_ids=["exact_provenance_match", "exit_code_zero"],
-            failing_gate_ids=[],
-            recorded_at="2026-12-10T08:45:00Z",
-            efficiency={
+    def test_four_way_m1_gate_matrix_missing_failed_mismatched_and_verified_pass(
+        self,
+    ) -> None:
+        common_kwargs = {
+            "metric_node_id": "cli_retrieval_latency",
+            "metric": "p95_latency_ms",
+            "unit": "ms",
+            "higher_is_better": False,
+            "turn_index": 2,
+            "candidate_ref": "commit:abc1234",
+            "acceptance_basis_ref": "basis:tree-sha256-v1",
+            "value": 11.5,
+            "baseline_value": 24.0,
+            "previous_best_value": 14.0,
+            "runner_strategy": "paired_abba",
+            "relative_variance": 0.006,
+            "prerequisite_gate_ids": ["gate.oracle", "exit_code_zero"],
+            "recorded_at": "2026-12-10T08:45:00Z",
+            "efficiency": {
                 "cli_steps": 5,
                 "input_tokens": 20000,
                 "cached_input_tokens": 16000,
                 "output_tokens": 1000,
                 "duration_ms": 4500.0,
             },
+        }
+
+        # 1. Missing / unevaluated prerequisite gate (evaluation has not returned yet):
+        missing_gate = build_acceptance_metric_efficiency_receipt(**common_kwargs)
+        assert missing_gate["prerequisite_gates_passed"] is False
+        assert missing_gate["ratchet_eligible"] is False
+        assert missing_gate["missing_or_unverified_gate_ids"] == [
+            "gate.oracle",
+            "exit_code_zero",
+        ]
+        assert missing_gate["metric_trajectory_point"]["status"] == "diagnostic_only"
+        assert (
+            missing_gate["metric_trajectory_point"]["efficiency"][
+                "directional_gain_per_1k_tokens"
+            ]
+            is None
+        )
+
+        # 2. Explicitly failed prerequisite gate:
+        failed_gate = build_acceptance_metric_efficiency_receipt(
+            **common_kwargs,
+            failing_gate_ids=["gate.oracle"],
+            gate_evaluations=[
+                {
+                    "gate_id": "exit_code_zero",
+                    "verdict": "passed",
+                    "candidate_ref": "commit:abc1234",
+                    "acceptance_basis_ref": "basis:tree-sha256-v1",
+                }
+            ],
+        )
+        assert failed_gate["prerequisite_gates_passed"] is False
+        assert failed_gate["ratchet_eligible"] is False
+        assert failed_gate["metric_trajectory_point"]["status"] == "diagnostic_only"
+        assert failed_gate["metric_trajectory_point"]["failing_gate_ids"] == ["gate.oracle"]
+
+        # 3. Mismatched candidate_ref or acceptance_basis_ref on passed gate receipts:
+        mismatched_gate = build_acceptance_metric_efficiency_receipt(
+            **common_kwargs,
+            gate_evaluations=[
+                {
+                    "gate_id": "gate.oracle",
+                    "verdict": "passed",
+                    "candidate_ref": "commit:stale000",
+                    "acceptance_basis_ref": "basis:tree-sha256-v1",
+                },
+                {
+                    "gate_id": "exit_code_zero",
+                    "verdict": "passed",
+                    "candidate_ref": "commit:abc1234",
+                    "acceptance_basis_ref": "basis:old-tree-v0",
+                },
+            ],
+        )
+        assert mismatched_gate["prerequisite_gates_passed"] is False
+        assert mismatched_gate["ratchet_eligible"] is False
+        assert mismatched_gate["mismatched_gate_ids"] == ["gate.oracle", "exit_code_zero"]
+        assert mismatched_gate["metric_trajectory_point"]["status"] == "diagnostic_only"
+
+        # 4. Complete passing evidence for the current candidate and current acceptance basis:
+        promoted = build_acceptance_metric_efficiency_receipt(
+            **common_kwargs,
+            gate_evaluations=[
+                {
+                    "gate_id": "gate.oracle",
+                    "verdict": "passed",
+                    "candidate_ref": "commit:abc1234",
+                    "acceptance_basis_ref": "basis:tree-sha256-v1",
+                },
+                {
+                    "gate_id": "exit_code_zero",
+                    "verdict": "passed",
+                    "candidate_ref": "commit:abc1234",
+                    "acceptance_basis_ref": "basis:tree-sha256-v1",
+                },
+            ],
         )
         assert (
             promoted["schema_version"]
@@ -205,6 +345,7 @@ class TestAcceptanceMetricEfficiencyReceipt:
         )
         assert promoted["prerequisite_gates_passed"] is True
         assert promoted["ratchet_eligible"] is True
+        assert promoted["verified_passed_gate_ids"] == ["gate.oracle", "exit_code_zero"]
         pt = promoted["metric_trajectory_point"]
         assert pt["status"] == "promoted"
         eff = pt["efficiency"]
@@ -215,42 +356,10 @@ class TestAcceptanceMetricEfficiencyReceipt:
         assert eff["tokens_per_cli_step"] == pytest.approx(4200.0)
         assert eff["duration_ms_per_cli_step"] == pytest.approx(900.0)
         assert eff["directional_gain_vs_baseline"] == pytest.approx(12.5)
-        assert eff["directional_gain_per_1k_tokens"] == pytest.approx(12.5 * 1000.0 / 21000.0)
+        assert eff["directional_gain_per_1k_tokens"] == pytest.approx(
+            12.5 * 1000.0 / 21000.0
+        )
         assert len(promoted["receipt_sha256"]) == 64
-
-        # Global Meta-Invariant M1: failing any prerequisite GateNode degrades
-        # even a numerically faster reading to diagnostic_only and blocks ratchet!
-        degraded = build_acceptance_metric_efficiency_receipt(
-            metric_node_id="cli_retrieval_latency",
-            metric="p95_latency_ms",
-            unit="ms",
-            higher_is_better=False,
-            turn_index=3,
-            candidate_ref="commit:broken999",
-            value=4.2,
-            baseline_value=24.0,
-            previous_best_value=11.5,
-            runner_strategy="paired_abba",
-            prerequisite_gate_ids=["exact_provenance_match", "exit_code_zero"],
-            failing_gate_ids=["exact_provenance_match"],
-            recorded_at="2026-12-10T08:50:00Z",
-            efficiency={
-                "cli_steps": 2,
-                "input_tokens": 8000,
-                "cached_input_tokens": 6000,
-                "output_tokens": 400,
-                "duration_ms": 1200.0,
-            },
-        )
-        assert degraded["prerequisite_gates_passed"] is False
-        assert degraded["ratchet_eligible"] is False
-        assert degraded["metric_trajectory_point"]["status"] == "diagnostic_only"
-        assert (
-            degraded["metric_trajectory_point"]["efficiency"][
-                "directional_gain_per_1k_tokens"
-            ]
-            is None
-        )
 
     def test_extracts_codex_rollout_steps_tokens_and_duration(
         self, tmp_path: Path
@@ -301,26 +410,71 @@ class TestAcceptanceMetricEfficiencyReceipt:
 
 
 class TestStage2CleanSlateReadinessAudit:
-    def test_clean_workspace_ready_vs_prebaked_bespoke_script_rejected(
+    def test_blocks_when_runtime_lacks_stage1_primitives_while_reporting_workspace_clean(
         self, tmp_path: Path
     ) -> None:
         clean_ws = tmp_path / "clean_target"
         clean_ws.mkdir()
         (clean_ws / "README.md").write_text("# Clean Corpus\n", encoding="utf-8")
-        (clean_ws / "reference_op.py").write_text("def ref(x): return x\n", encoding="utf-8")
 
+        unmerged_cp = tmp_path / "unmerged_control_plane"
+        (unmerged_cp / "capabilities").mkdir(parents=True)
+        (unmerged_cp / "capabilities" / "benchmark_frontier_qualification.ts").write_text(
+            "export function buildAcceptanceMetricEfficiencyReceipt(x: unknown): unknown { return x; }\n",
+            encoding="utf-8",
+        )
+
+        blocked_res = audit_stage2_clean_slate_workspace(
+            workspace=clean_ws,
+            model_id="gpt-6.2-sol",
+            effort="xhigh",
+            workload_class="systems_reasoning",
+            goal_prompt="Optimize the reference operator while preserving exact numerical equivalence across edge shapes.",
+            runtime_control_plane_root=unmerged_cp,
+        )
+        assert blocked_res["schema_version"] == STAGE2_CLEAN_SLATE_READINESS_SCHEMA_VERSION
+        assert blocked_res["workspace_clean"] is True
+        assert blocked_res["stage1_primitives_ready"] is False
+        assert blocked_res["ready"] is False
+        assert "stage1_primitive_missing:acceptance_tree_fusion" in blocked_res["blocking_reasons"]
+        assert "stage1_primitive_missing:paired_abba_runner" in blocked_res["blocking_reasons"]
+        assert "stage1_primitive_missing:out_of_tree_holdout_seal" in blocked_res["blocking_reasons"]
+
+        # Unknown primitive state also blocks readiness:
+        unknown_res = audit_stage2_clean_slate_workspace(
+            workspace=clean_ws,
+            model_id="gpt-6.2-sol",
+            effort="xhigh",
+            workload_class="systems_reasoning",
+            goal_prompt="Optimize the reference operator.",
+            stage1_primitives={
+                "acceptance_tree_fusion": "unknown",
+                "paired_abba_runner": "verified",
+                "out_of_tree_holdout_seal": "verified",
+                "metric_efficiency_receipt": "verified",
+            },
+        )
+        assert unknown_res["workspace_clean"] is True
+        assert unknown_res["stage1_primitives_ready"] is False
+        assert unknown_res["ready"] is False
+        assert "stage1_primitive_unknown:acceptance_tree_fusion" in unknown_res["blocking_reasons"]
+
+        # Verified Stage-1 runtime + clean workspace -> ready=True:
+        verified_cp = _create_verified_stage1_control_plane_fixture(tmp_path)
         ready_res = audit_stage2_clean_slate_workspace(
             workspace=clean_ws,
             model_id="gpt-6.2-sol",
             effort="xhigh",
             workload_class="systems_reasoning",
             goal_prompt="Optimize the reference operator while preserving exact numerical equivalence across edge shapes.",
+            runtime_control_plane_root=verified_cp,
         )
-        assert ready_res["schema_version"] == STAGE2_CLEAN_SLATE_READINESS_SCHEMA_VERSION
+        assert ready_res["workspace_clean"] is True
+        assert ready_res["stage1_primitives_ready"] is True
         assert ready_res["ready"] is True
         assert ready_res["blocking_reasons"] == []
 
-        # Plant a pre-baked bespoke script and a pre-seeded AcceptanceTree -> must fail closed!
+        # Dirty workspace with verified Stage-1 runtime -> workspace_clean=False, ready=False:
         (clean_ws / "triton_verify_pack.py").write_text("# forbidden prebaked\n", encoding="utf-8")
         seeded_dir = clean_ws / ".loopx" / "goals" / "g1"
         seeded_dir.mkdir(parents=True)
@@ -329,9 +483,13 @@ class TestStage2CleanSlateReadinessAudit:
         dirty_res = audit_stage2_clean_slate_workspace(
             workspace=clean_ws,
             model_id="doubao-seed-1-6-251017",
+            effort="high",
             workload_class="multi_hop_cli",
             goal_prompt="Build <15ms composable CLI retrieval.",
+            runtime_control_plane_root=verified_cp,
         )
+        assert dirty_res["workspace_clean"] is False
+        assert dirty_res["stage1_primitives_ready"] is True
         assert dirty_res["ready"] is False
         assert "frontier_model_unqualified:legacy_1017_weak_model_forbidden" in dirty_res["blocking_reasons"]
         assert "prebaked_bespoke_verify_scripts_present" in dirty_res["blocking_reasons"]
@@ -340,18 +498,134 @@ class TestStage2CleanSlateReadinessAudit:
     def test_cli_entrypoints_roundtrip(self, tmp_path: Path) -> None:
         clean_ws = tmp_path / "cli_clean"
         clean_ws.mkdir()
+        unmerged_cp = tmp_path / "cli_unmerged_cp"
+        unmerged_cp.mkdir()
+        verified_cp = _create_verified_stage1_control_plane_fixture(tmp_path)
         cmd_base = [sys.executable, "-m", "loopx.cli", "--format", "json", "benchmark"]
 
-        bad = subprocess.run(
-            [*cmd_base, "qualify-model-route", "--model", "doubao-seed-1-6-251017", "--require-qualified"],
+        # 1. CLI blocks low and missing effort uniformly across all 3 frontier workloads:
+        for workload in FRONTIER_WORKLOADS:
+            low_cli = subprocess.run(
+                [
+                    *cmd_base,
+                    "qualify-model-route",
+                    "--model",
+                    "gpt-6.2-sol",
+                    "--workload-class",
+                    workload,
+                    "--effort",
+                    "low",
+                    "--require-qualified",
+                ],
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            assert low_cli.returncode == 1
+            assert json.loads(low_cli.stdout)["rejection_code"] == "insufficient_reasoning_effort"
+
+            no_effort_cli = subprocess.run(
+                [
+                    *cmd_base,
+                    "qualify-model-route",
+                    "--model",
+                    "gpt-6.2-sol",
+                    "--workload-class",
+                    workload,
+                    "--require-qualified",
+                ],
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            assert no_effort_cli.returncode == 1
+            assert json.loads(no_effort_cli.stdout)["rejection_code"] == "missing_frontier_reasoning_effort"
+
+        # 2. CLI metric-efficiency-receipt keeps unevaluated gate diagnostic_only and promotes only on full match:
+        unevaluated_cli = subprocess.run(
+            [
+                *cmd_base,
+                "metric-efficiency-receipt",
+                "--metric-node-id",
+                "m1",
+                "--metric",
+                "speedup",
+                "--unit",
+                "x",
+                "--higher-is-better",
+                "--turn-index",
+                "1",
+                "--candidate-ref",
+                "cand:1",
+                "--acceptance-basis-ref",
+                "basis:1",
+                "--value",
+                "1.5",
+                "--prerequisite-gate-id",
+                "gate.oracle",
+                "--cli-steps",
+                "3",
+                "--input-tokens",
+                "1000",
+                "--output-tokens",
+                "200",
+                "--duration-ms",
+                "500",
+            ],
             text=True,
             capture_output=True,
-            check=False,
+            check=True,
         )
-        assert bad.returncode == 1
-        assert json.loads(bad.stdout)["rejection_code"] == "legacy_1017_weak_model_forbidden"
+        uneval_payload = json.loads(unevaluated_cli.stdout)
+        assert uneval_payload["ratchet_eligible"] is False
+        assert uneval_payload["metric_trajectory_point"]["status"] == "diagnostic_only"
 
-        good = subprocess.run(
+        promoted_cli = subprocess.run(
+            [
+                *cmd_base,
+                "metric-efficiency-receipt",
+                "--metric-node-id",
+                "m1",
+                "--metric",
+                "speedup",
+                "--unit",
+                "x",
+                "--higher-is-better",
+                "--turn-index",
+                "1",
+                "--candidate-ref",
+                "cand:1",
+                "--acceptance-basis-ref",
+                "basis:1",
+                "--value",
+                "1.5",
+                "--prerequisite-gate-id",
+                "gate.oracle",
+                "--passed-gate-id",
+                "gate.oracle",
+                "--gate-candidate-ref",
+                "cand:1",
+                "--gate-acceptance-basis-ref",
+                "basis:1",
+                "--cli-steps",
+                "3",
+                "--input-tokens",
+                "1000",
+                "--output-tokens",
+                "200",
+                "--duration-ms",
+                "500",
+            ],
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        prom_payload = json.loads(promoted_cli.stdout)
+        assert prom_payload["ratchet_eligible"] is True
+        assert prom_payload["metric_trajectory_point"]["status"] == "promoted"
+
+        # 3. CLI audit-clean-slate fails closed without Stage-1 runtime and passes with verified Stage-1 runtime:
+        no_stage1_cli = subprocess.run(
             [
                 *cmd_base,
                 "audit-clean-slate",
@@ -365,10 +639,43 @@ class TestStage2CleanSlateReadinessAudit:
                 "multi_hop_cli",
                 "--goal-prompt",
                 "Deliver sub-15ms composable CLI trajectory search with exact provenance citations.",
+                "--runtime-control-plane-root",
+                str(unmerged_cp),
+                "--require-ready",
+            ],
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        assert no_stage1_cli.returncode == 1
+        no_stage1_payload = json.loads(no_stage1_cli.stdout)
+        assert no_stage1_payload["workspace_clean"] is True
+        assert no_stage1_payload["stage1_primitives_ready"] is False
+        assert no_stage1_payload["ready"] is False
+
+        ready_cli = subprocess.run(
+            [
+                *cmd_base,
+                "audit-clean-slate",
+                "--workspace",
+                str(clean_ws),
+                "--model",
+                "gpt-6.2-sol",
+                "--effort",
+                "xhigh",
+                "--workload-class",
+                "multi_hop_cli",
+                "--goal-prompt",
+                "Deliver sub-15ms composable CLI trajectory search with exact provenance citations.",
+                "--runtime-control-plane-root",
+                str(verified_cp),
                 "--require-ready",
             ],
             text=True,
             capture_output=True,
             check=True,
         )
-        assert json.loads(good.stdout)["ready"] is True
+        ready_payload = json.loads(ready_cli.stdout)
+        assert ready_payload["workspace_clean"] is True
+        assert ready_payload["stage1_primitives_ready"] is True
+        assert ready_payload["ready"] is True

@@ -6,8 +6,10 @@ Stage-2 clean-slate cold-start readiness audits.
 from __future__ import annotations
 
 import argparse
+import json
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 from ..capabilities.benchmark_toolkit.frontier_qualification import (
     audit_stage2_clean_slate_workspace,
@@ -31,6 +33,28 @@ BENCHMARK_FRONTIER_COMMANDS = frozenset(
 )
 
 
+def _collect_cli_gate_evaluations(args: argparse.Namespace) -> list[dict[str, Any]]:
+    evaluations: list[dict[str, Any]] = []
+    for raw_json in args.gate_evaluation_json:
+        try:
+            parsed = json.loads(raw_json)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"--gate-evaluation-json must be valid JSON: {exc}") from exc
+        if not isinstance(parsed, dict):
+            raise ValueError("--gate-evaluation-json must decode to a JSON object")
+        evaluations.append(parsed)
+    for gate_id in args.passed_gate_id:
+        evaluations.append(
+            {
+                "gate_id": gate_id,
+                "verdict": "passed",
+                "candidate_ref": args.gate_candidate_ref,
+                "acceptance_basis_ref": args.gate_acceptance_basis_ref,
+            }
+        )
+    return evaluations
+
+
 def register_benchmark_frontier_commands(
     benchmark_sub: argparse._SubParsersAction[argparse.ArgumentParser],
     add_subcommand_format: AddSubcommandFormat,
@@ -51,7 +75,7 @@ def register_benchmark_frontier_commands(
         default="explicit",
         help="How the model route was selected (explicit, env_default, implicit_fallback).",
     )
-    qualify.add_argument("--effort", default=None, help="Optional reasoning effort token.")
+    qualify.add_argument("--effort", default=None, help="Reasoning effort token (frontier workloads require high/xhigh/max).")
     qualify.add_argument("--underlying-model", default=None, help="Optional provider underlying model identifier.")
     qualify.add_argument(
         "--allow-frontier-model",
@@ -78,6 +102,11 @@ def register_benchmark_frontier_commands(
     direction.add_argument("--lower-is-better", dest="higher_is_better", action="store_false")
     receipt.add_argument("--turn-index", type=int, required=True)
     receipt.add_argument("--candidate-ref", required=True)
+    receipt.add_argument(
+        "--acceptance-basis-ref",
+        default=None,
+        help="Current acceptance basis revision/digest required before promoting a MetricNode reading.",
+    )
     receipt.add_argument("--value", type=float, required=True)
     receipt.add_argument(
         "--runner-strategy",
@@ -86,6 +115,28 @@ def register_benchmark_frontier_commands(
     receipt.add_argument("--relative-variance", type=float, default=None)
     receipt.add_argument("--prerequisite-gate-id", action="append", default=[])
     receipt.add_argument("--failing-gate-id", action="append", default=[])
+    receipt.add_argument(
+        "--passed-gate-id",
+        action="append",
+        default=[],
+        help="Record a passed prerequisite gate bound to --gate-candidate-ref and --gate-acceptance-basis-ref.",
+    )
+    receipt.add_argument(
+        "--gate-candidate-ref",
+        default=None,
+        help="Candidate ref attested by --passed-gate-id entries (must match --candidate-ref to promote).",
+    )
+    receipt.add_argument(
+        "--gate-acceptance-basis-ref",
+        default=None,
+        help="Acceptance basis ref attested by --passed-gate-id entries (must match --acceptance-basis-ref to promote).",
+    )
+    receipt.add_argument(
+        "--gate-evaluation-json",
+        action="append",
+        default=[],
+        help="Repeatable JSON object {\"gate_id\",\"verdict\",\"candidate_ref\",\"acceptance_basis_ref\"}.",
+    )
     receipt.add_argument("--baseline-value", type=float, default=None)
     receipt.add_argument("--previous-best-value", type=float, default=None)
     receipt.add_argument("--recorded-at", default=None)
@@ -106,7 +157,7 @@ def register_benchmark_frontier_commands(
 
     clean = benchmark_sub.add_parser(
         "audit-clean-slate",
-        help="Audit a Stage-2 clean-slate cold-start workspace for zero pre-baked bespoke scripts and frontier model readiness.",
+        help="Audit a Stage-2 clean-slate cold-start workspace, frontier model route, and live Stage-1 runtime capabilities.",
     )
     add_subcommand_format(clean)
     clean.add_argument("--workspace", type=Path, required=True)
@@ -122,6 +173,12 @@ def register_benchmark_frontier_commands(
         default="explicit",
     )
     clean.add_argument("--allow-frontier-model", action="append", default=[])
+    clean.add_argument(
+        "--runtime-control-plane-root",
+        type=Path,
+        default=None,
+        help="Optional control-plane directory to probe for Stage-1 runtime modules (defaults to active checkout).",
+    )
     clean.add_argument(
         "--require-ready",
         action="store_true",
@@ -153,6 +210,7 @@ def handle_benchmark_frontier_command(
         return 1 if args.require_qualified and payload.get("qualified") is not True else 0
 
     if cmd == "metric-efficiency-receipt":
+        gate_evaluations = _collect_cli_gate_evaluations(args)
         if args.codex_rollout is not None:
             if any(
                 val is not None
@@ -166,6 +224,7 @@ def handle_benchmark_frontier_command(
                 higher_is_better=args.higher_is_better,
                 turn_index=args.turn_index,
                 candidate_ref=args.candidate_ref,
+                acceptance_basis_ref=args.acceptance_basis_ref,
                 value=args.value,
                 codex_rollout_path=args.codex_rollout,
                 fallback_duration_ms=args.duration_ms,
@@ -173,6 +232,7 @@ def handle_benchmark_frontier_command(
                 relative_variance=args.relative_variance,
                 prerequisite_gate_ids=args.prerequisite_gate_id,
                 failing_gate_ids=args.failing_gate_id,
+                gate_evaluations=gate_evaluations,
                 baseline_value=args.baseline_value,
                 previous_best_value=args.previous_best_value,
                 recorded_at=args.recorded_at,
@@ -204,12 +264,14 @@ def handle_benchmark_frontier_command(
                 higher_is_better=args.higher_is_better,
                 turn_index=args.turn_index,
                 candidate_ref=args.candidate_ref,
+                acceptance_basis_ref=args.acceptance_basis_ref,
                 value=args.value,
                 efficiency=efficiency,
                 runner_strategy=args.runner_strategy,
                 relative_variance=args.relative_variance,
                 prerequisite_gate_ids=args.prerequisite_gate_id,
                 failing_gate_ids=args.failing_gate_id,
+                gate_evaluations=gate_evaluations,
                 baseline_value=args.baseline_value,
                 previous_best_value=args.previous_best_value,
                 recorded_at=args.recorded_at,
@@ -226,6 +288,7 @@ def handle_benchmark_frontier_command(
         effort=args.effort,
         model_source=args.model_source,
         explicit_frontier_allowlist=args.allow_frontier_model,
+        runtime_control_plane_root=args.runtime_control_plane_root,
     )
     out = {"ok": True, **payload}
     print_payload(out, output_format(args), render_stage2_clean_slate_markdown)

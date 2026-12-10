@@ -7,15 +7,21 @@
  * 1. Hard-blocks systems-level (`systems_reasoning`), multi-hop CLI composition
  *    (`multi_hop_cli`), and autonomous `AcceptanceTree` evolution workloads from
  *    routing or silently falling back to legacy `1017` / `seed-1.6`, sub-frontier
- *    lightweight tiers (`lite`/`mini`/`nano`/`turbo`/`haiku`), or regressed
- *    `deepseek-v4-pro` models.
+ *    lightweight tiers (`lite`/`mini`/`nano`/`turbo`/`haiku`), regressed
+ *    `deepseek-v4-pro`, or missing/sub-high reasoning effort.
  * 2. Projects single-evaluation CLI step count, token consumption (including KV
  *    cache hit breakdown), and wall duration into a content-addressed
  *    `MetricNode` efficiency receipt (`MetricTrajectoryPoint`-compatible) that
- *    degrades to `diagnostic_only` whenever any prerequisite `GateNode` fails.
- * 3. Audits Stage-2 zero-state session readiness so brand-new sessions start
- *    from a single natural-language goal without pre-baked bespoke task scripts.
+ *    requires complete passing `GateNode` evidence for the current candidate and
+ *    current acceptance basis before promotion, leaving failed, missing, unknown,
+ *    or basis-mismatched readings `diagnostic_only`.
+ * 3. Audits Stage-2 zero-state session readiness against both workspace cleanliness
+ *    and live runtime Stage-1 primitive availability (`AcceptanceTree` & `LeafRunner`).
  */
+
+import { existsSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { canonicalAuthoritySha256 } from "../coordination/authority_store_codec.ts";
 import type { JsonObject } from "../effect_program.ts";
@@ -62,10 +68,30 @@ export const METRIC_POINT_STATUSES = [
 ] as const;
 export type MetricPointStatus = (typeof METRIC_POINT_STATUSES)[number];
 
+const GATE_EVALUATION_VERDICTS = ["passed", "failed", "unverified"] as const;
+type GateEvaluationVerdict = (typeof GATE_EVALUATION_VERDICTS)[number];
+
+const STAGE1_PRIMITIVE_STATES = ["verified", "missing", "unknown"] as const;
+type Stage1PrimitiveState = (typeof STAGE1_PRIMITIVE_STATES)[number];
+
+const STAGE1_PRIMITIVE_KEYS = [
+  "acceptance_tree_fusion",
+  "paired_abba_runner",
+  "out_of_tree_holdout_seal",
+  "metric_efficiency_receipt",
+] as const;
+type Stage1PrimitiveKey = (typeof STAGE1_PRIMITIVE_KEYS)[number];
+
 const FRONTIER_REQUIRED_WORKLOADS = new Set<EvaluationWorkloadClass>([
   "systems_reasoning",
   "multi_hop_cli",
   "autonomous_acceptance_evolution",
+]);
+
+const QUALIFIED_FRONTIER_REASONING_EFFORTS = new Set<string>([
+  "high",
+  "xhigh",
+  "max",
 ]);
 
 const MODEL_TOKEN_PATTERN = /^[A-Za-z0-9._:/@-]{1,128}$/;
@@ -144,6 +170,15 @@ function validateCompactId(value: unknown, label: string): string {
   const cleaned = requireNonEmptyString(value, label).trim();
   if (!COMPACT_ID_PATTERN.test(cleaned)) {
     throw new EffectRuntimeRequestError(`${label} must be a compact identifier`);
+  }
+  return cleaned;
+}
+
+function optionalTrimmedString(value: unknown, label: string): string | null {
+  if (value === undefined || value === null) return null;
+  const cleaned = requireNonEmptyString(value, label).trim();
+  if (!cleaned) {
+    throw new EffectRuntimeRequestError(`${label} must not be empty`);
   }
   return cleaned;
 }
@@ -236,7 +271,7 @@ export function qualifyFrontierModelRoute(value: unknown): JsonObject {
       : requireBoolean(request.require_frontier, "require_frontier");
   const requireHighEffort =
     request.require_high_effort === undefined
-      ? false
+      ? requireFrontier
       : requireBoolean(request.require_high_effort, "require_high_effort");
 
   const allowlistRaw = optionalStringArray(
@@ -264,6 +299,7 @@ export function qualifyFrontierModelRoute(value: unknown): JsonObject {
     model_source: modelSource,
     effort,
     require_frontier: requireFrontier,
+    require_high_effort: requireHighEffort,
     frontier_family: null,
     rejection_code: rejectionCode,
     reason,
@@ -298,17 +334,6 @@ export function qualifyFrontierModelRoute(value: unknown): JsonObject {
     );
   }
 
-  if (
-    effort !== null &&
-    (requireHighEffort || workloadClass === "systems_reasoning") &&
-    (effort === "minimal" || effort === "low")
-  ) {
-    return deny(
-      "insufficient_reasoning_effort",
-      `Workload '${workloadClass}' requires medium/high/xhigh/max reasoning effort, got '${effort}'.`,
-    );
-  }
-
   const candidateBareSlugs = [
     bareModelSlug(modelId),
     ...(underlyingModel ? [bareModelSlug(underlyingModel)] : []),
@@ -337,6 +362,23 @@ export function qualifyFrontierModelRoute(value: unknown): JsonObject {
     );
   }
 
+  // Uniform high-reasoning effort enforcement across all frontier workloads
+  // (`systems_reasoning`, `multi_hop_cli`, `autonomous_acceptance_evolution`).
+  if (requireFrontier || requireHighEffort) {
+    if (effort === null) {
+      return deny(
+        "missing_frontier_reasoning_effort",
+        `Workload '${workloadClass}' requires explicit high/xhigh/max reasoning effort; none was supplied.`,
+      );
+    }
+    if (!QUALIFIED_FRONTIER_REASONING_EFFORTS.has(effort)) {
+      return deny(
+        "insufficient_reasoning_effort",
+        `Workload '${workloadClass}' requires high/xhigh/max reasoning effort, got '${effort}'.`,
+      );
+    }
+  }
+
   return {
     schema_version: BENCHMARK_FRONTIER_QUALIFICATION_SCHEMA,
     qualified: true,
@@ -346,10 +388,48 @@ export function qualifyFrontierModelRoute(value: unknown): JsonObject {
     model_source: modelSource,
     effort,
     require_frontier: requireFrontier,
+    require_high_effort: requireHighEffort,
     frontier_family: matchedFamily ?? "routine_smoke_unrestricted",
     rejection_code: null,
     reason: "Model route satisfies frontier qualification policy.",
   };
+}
+
+interface NormalizedGateEvaluation {
+  readonly gate_id: string;
+  readonly verdict: GateEvaluationVerdict;
+  readonly candidate_ref: string | null;
+  readonly acceptance_basis_ref: string | null;
+}
+
+function parseGateEvaluations(value: unknown): NormalizedGateEvaluation[] {
+  if (value === undefined || value === null) return [];
+  if (!Array.isArray(value)) {
+    throw new EffectRuntimeRequestError("gate_evaluations must be an array");
+  }
+  return value.map((item, idx) => {
+    const obj = requireJsonObject(item, `gate_evaluations[${idx}]`);
+    const gateId = validateCompactId(obj.gate_id, `gate_evaluations[${idx}].gate_id`);
+    const verdict = requireStringLiteral(
+      obj.verdict,
+      GATE_EVALUATION_VERDICTS,
+      `gate_evaluations[${idx}].verdict`,
+    );
+    const candidateRef = optionalTrimmedString(
+      obj.candidate_ref,
+      `gate_evaluations[${idx}].candidate_ref`,
+    );
+    const acceptanceBasisRef = optionalTrimmedString(
+      obj.acceptance_basis_ref,
+      `gate_evaluations[${idx}].acceptance_basis_ref`,
+    );
+    return {
+      gate_id: gateId,
+      verdict,
+      candidate_ref: candidateRef,
+      acceptance_basis_ref: acceptanceBasisRef,
+    };
+  });
 }
 
 export function buildAcceptanceMetricEfficiencyReceipt(value: unknown): JsonObject {
@@ -360,6 +440,10 @@ export function buildAcceptanceMetricEfficiencyReceipt(value: unknown): JsonObje
   const higherIsBetter = requireBoolean(request.higher_is_better, "higher_is_better");
   const turnIndex = requireNonNegativeSafeInt(request.turn_index, "turn_index");
   const candidateRef = requireNonEmptyString(request.candidate_ref, "candidate_ref").trim();
+  const acceptanceBasisRef = optionalTrimmedString(
+    request.acceptance_basis_ref,
+    "acceptance_basis_ref",
+  );
   const measuredValue = requireFiniteNumber(request.value, "value");
   const runnerStrategy = requireStringLiteral(
     request.runner_strategy ?? "single_shot",
@@ -374,10 +458,11 @@ export function buildAcceptanceMetricEfficiencyReceipt(value: unknown): JsonObje
     request.prerequisite_gate_ids,
     "prerequisite_gate_ids",
   ).map((id) => validateCompactId(id, "prerequisite_gate_ids"));
-  const failingGateIds = optionalStringArray(
+  const explicitFailingGateIds = optionalStringArray(
     request.failing_gate_ids,
     "failing_gate_ids",
   ).map((id) => validateCompactId(id, "failing_gate_ids"));
+  const gateEvaluations = parseGateEvaluations(request.gate_evaluations);
   const baselineValue =
     request.baseline_value === undefined || request.baseline_value === null
       ? null
@@ -441,9 +526,84 @@ export function buildAcceptanceMetricEfficiencyReceipt(value: unknown): JsonObje
     "efficiency.duration_ms",
   );
 
-  // Global Meta-Invariant M1: any failed prerequisite GateNode degrades the
-  // MetricNode reading to `diagnostic_only` and blocks ratchet advancement.
-  const prerequisiteGatesPassed = failingGateIds.length === 0;
+  // Global Meta-Invariant M1 + Verify Tree §5 Current-Candidate & Current-Basis Rule:
+  // Promotion requires complete passing evidence for every prerequisite gate on the
+  // exact same `candidate_ref` and current `acceptance_basis_ref`. Failed, missing,
+  // unknown/unverified, or candidate/basis-mismatched gates stay `diagnostic_only`.
+  const evalsByGate = new Map<string, NormalizedGateEvaluation[]>();
+  for (const ev of gateEvaluations) {
+    const bucket = evalsByGate.get(ev.gate_id);
+    if (bucket) {
+      bucket.push(ev);
+    } else {
+      evalsByGate.set(ev.gate_id, [ev]);
+    }
+  }
+
+  const failedGateSet = new Set<string>(explicitFailingGateIds);
+  for (const ev of gateEvaluations) {
+    if (ev.verdict === "failed") {
+      failedGateSet.add(ev.gate_id);
+    }
+  }
+
+  const allInspectedGateIds = Array.from(
+    new Set<string>([
+      ...prerequisiteGateIds,
+      ...explicitFailingGateIds,
+      ...gateEvaluations.map((ev) => ev.gate_id),
+    ]),
+  );
+
+  const effectiveFailingGateIds: string[] = [];
+  const missingOrUnverifiedGateIds: string[] = [];
+  const mismatchedGateIds: string[] = [];
+  const verifiedPassedGateIds: string[] = [];
+
+  for (const gateId of allInspectedGateIds) {
+    if (failedGateSet.has(gateId)) {
+      effectiveFailingGateIds.push(gateId);
+      continue;
+    }
+    const evals = evalsByGate.get(gateId) ?? [];
+    if (evals.length === 0 || evals.some((ev) => ev.verdict === "unverified")) {
+      missingOrUnverifiedGateIds.push(gateId);
+      continue;
+    }
+    const allMatchCurrentCandidateAndBasis =
+      acceptanceBasisRef !== null &&
+      evals.every(
+        (ev) =>
+          ev.verdict === "passed" &&
+          ev.candidate_ref === candidateRef &&
+          ev.acceptance_basis_ref === acceptanceBasisRef,
+      );
+    if (!allMatchCurrentCandidateAndBasis) {
+      mismatchedGateIds.push(gateId);
+      continue;
+    }
+    verifiedPassedGateIds.push(gateId);
+  }
+
+  const gateHoldReasons: string[] = [];
+  if (acceptanceBasisRef === null) {
+    gateHoldReasons.push("missing_acceptance_basis_ref");
+  }
+  if (effectiveFailingGateIds.length > 0) {
+    gateHoldReasons.push("prerequisite_gate_failed");
+  }
+  if (missingOrUnverifiedGateIds.length > 0) {
+    gateHoldReasons.push("prerequisite_gate_missing_or_unverified");
+  }
+  if (mismatchedGateIds.length > 0) {
+    gateHoldReasons.push("prerequisite_gate_candidate_or_basis_mismatch");
+  }
+
+  const verifiedPassedSet = new Set(verifiedPassedGateIds);
+  const prerequisiteGatesPassed =
+    gateHoldReasons.length === 0 &&
+    prerequisiteGateIds.every((id) => verifiedPassedSet.has(id));
+
   let status: MetricPointStatus;
   let ratchetEligible: boolean;
   if (!prerequisiteGatesPassed) {
@@ -498,12 +658,15 @@ export function buildAcceptanceMetricEfficiencyReceipt(value: unknown): JsonObje
   const trajectoryPoint: JsonObject = {
     turn_index: turnIndex,
     candidate_ref: candidateRef,
+    acceptance_basis_ref: acceptanceBasisRef,
     value: measuredValue,
     status,
     relative_variance: relativeVariance,
     runner_strategy: runnerStrategy,
     recorded_at: recordedAt,
-    failing_gate_ids: failingGateIds,
+    failing_gate_ids: effectiveFailingGateIds,
+    unverified_gate_ids: missingOrUnverifiedGateIds,
+    mismatched_gate_ids: mismatchedGateIds,
     efficiency: efficiencySummary,
   };
 
@@ -513,7 +676,12 @@ export function buildAcceptanceMetricEfficiencyReceipt(value: unknown): JsonObje
     metric,
     unit,
     higher_is_better: higherIsBetter,
+    acceptance_basis_ref: acceptanceBasisRef,
     prerequisite_gate_ids: prerequisiteGateIds,
+    verified_passed_gate_ids: verifiedPassedGateIds,
+    missing_or_unverified_gate_ids: missingOrUnverifiedGateIds,
+    mismatched_gate_ids: mismatchedGateIds,
+    gate_hold_reasons: gateHoldReasons,
     prerequisite_gates_passed: prerequisiteGatesPassed,
     ratchet_eligible: ratchetEligible,
     baseline_value: baselineValue,
@@ -527,7 +695,113 @@ export function buildAcceptanceMetricEfficiencyReceipt(value: unknown): JsonObje
   };
 }
 
-export function auditStage2CleanSlateReadiness(value: unknown): JsonObject {
+function defaultControlPlaneRoot(): string {
+  return path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+}
+
+function normalizeDeclaredStage1PrimitiveState(
+  value: unknown,
+  label: string,
+): Stage1PrimitiveState {
+  if (value === undefined || value === null) {
+    return "unknown";
+  }
+  if (typeof value === "boolean") {
+    return value ? "verified" : "missing";
+  }
+  return requireStringLiteral(value, STAGE1_PRIMITIVE_STATES, label);
+}
+
+async function probeRuntimeStage1Primitives(
+  controlPlaneRoot: string,
+): Promise<Record<Stage1PrimitiveKey, Stage1PrimitiveState>> {
+  const resolvedRoot = path.resolve(controlPlaneRoot);
+  if (!existsSync(resolvedRoot)) {
+    return {
+      acceptance_tree_fusion: "unknown",
+      paired_abba_runner: "unknown",
+      out_of_tree_holdout_seal: "unknown",
+      metric_efficiency_receipt: "unknown",
+    };
+  }
+
+  let acceptanceTreeState: Stage1PrimitiveState = "missing";
+  const acceptanceTreePath = path.join(resolvedRoot, "goals", "acceptance_tree.ts");
+  if (existsSync(acceptanceTreePath)) {
+    try {
+      const mod = (await import(pathToFileURL(acceptanceTreePath).href)) as Record<
+        string,
+        unknown
+      >;
+      acceptanceTreeState =
+        typeof mod.GOAL_ACCEPTANCE_TREE_SCHEMA === "string" &&
+        typeof mod.normalizeGateNode === "function"
+          ? "verified"
+          : "unknown";
+    } catch {
+      acceptanceTreeState = "unknown";
+    }
+  }
+
+  let pairedAbbaState: Stage1PrimitiveState = "missing";
+  let outOfTreeSealState: Stage1PrimitiveState = "missing";
+  const leafRunnerPath = path.join(resolvedRoot, "verify_tree", "leaf_runner.ts");
+  if (existsSync(leafRunnerPath)) {
+    try {
+      const mod = (await import(pathToFileURL(leafRunnerPath).href)) as Record<
+        string,
+        unknown
+      >;
+      pairedAbbaState =
+        typeof mod.runPairedAbbaLeaf === "function" ? "verified" : "unknown";
+      outOfTreeSealState =
+        typeof mod.freezeOutOfTreeSealedHoldout === "function"
+          ? "verified"
+          : "unknown";
+    } catch {
+      pairedAbbaState = "unknown";
+      outOfTreeSealState = "unknown";
+    }
+  }
+
+  let metricEfficiencyState: Stage1PrimitiveState = "missing";
+  const activeRoot = defaultControlPlaneRoot();
+  if (resolvedRoot === activeRoot) {
+    metricEfficiencyState =
+      typeof buildAcceptanceMetricEfficiencyReceipt === "function"
+        ? "verified"
+        : "unknown";
+  } else {
+    const frontierQualPath = path.join(
+      resolvedRoot,
+      "capabilities",
+      "benchmark_frontier_qualification.ts",
+    );
+    if (existsSync(frontierQualPath)) {
+      try {
+        const mod = (await import(pathToFileURL(frontierQualPath).href)) as Record<
+          string,
+          unknown
+        >;
+        metricEfficiencyState =
+          typeof mod.buildAcceptanceMetricEfficiencyReceipt === "function"
+            ? "verified"
+            : "unknown";
+      } catch {
+        metricEfficiencyState = "unknown";
+      }
+    }
+  }
+
+  return {
+    acceptance_tree_fusion: acceptanceTreeState,
+    paired_abba_runner: pairedAbbaState,
+    out_of_tree_holdout_seal: outOfTreeSealState,
+    metric_efficiency_receipt: metricEfficiencyState,
+  };
+}
+
+export async function auditStage2CleanSlateReadiness(value: unknown): Promise<JsonObject> {
   const request = requireJsonObject(value, "Stage-2 clean-slate readiness audit");
   const workloadClass = requireStringLiteral(
     request.workload_class,
@@ -557,15 +831,43 @@ export function auditStage2CleanSlateReadiness(value: unknown): JsonObject {
     workspaceObs.preseeded_acceptance_tree_present ?? false,
     "workspace_observation.preseeded_acceptance_tree_present",
   );
-  const primitives = requireJsonObject(
-    request.stage1_primitives ?? {
-      acceptance_tree_fusion: true,
-      paired_abba_runner: true,
-      out_of_tree_holdout_seal: true,
-      metric_efficiency_receipt: true,
-    },
-    "stage1_primitives",
-  );
+  const workspaceClean = prebakedScripts.length === 0 && !preseededTreePresent;
+
+  let primitiveStates: Record<Stage1PrimitiveKey, Stage1PrimitiveState>;
+  let stage1PrimitivesSource: "runtime_probed" | "caller_declared";
+  if (request.stage1_primitives !== undefined && request.stage1_primitives !== null) {
+    const rawPrimitives = requireJsonObject(
+      request.stage1_primitives,
+      "stage1_primitives",
+    );
+    primitiveStates = {
+      acceptance_tree_fusion: normalizeDeclaredStage1PrimitiveState(
+        rawPrimitives.acceptance_tree_fusion,
+        "stage1_primitives.acceptance_tree_fusion",
+      ),
+      paired_abba_runner: normalizeDeclaredStage1PrimitiveState(
+        rawPrimitives.paired_abba_runner,
+        "stage1_primitives.paired_abba_runner",
+      ),
+      out_of_tree_holdout_seal: normalizeDeclaredStage1PrimitiveState(
+        rawPrimitives.out_of_tree_holdout_seal,
+        "stage1_primitives.out_of_tree_holdout_seal",
+      ),
+      metric_efficiency_receipt: normalizeDeclaredStage1PrimitiveState(
+        rawPrimitives.metric_efficiency_receipt,
+        "stage1_primitives.metric_efficiency_receipt",
+      ),
+    };
+    stage1PrimitivesSource = "caller_declared";
+  } else {
+    const controlPlaneRoot =
+      optionalTrimmedString(
+        request.runtime_control_plane_root,
+        "runtime_control_plane_root",
+      ) ?? defaultControlPlaneRoot();
+    primitiveStates = await probeRuntimeStage1Primitives(controlPlaneRoot);
+    stage1PrimitivesSource = "runtime_probed";
+  }
 
   const blockingReasons: string[] = [];
   if (modelQualification.qualified !== true) {
@@ -582,20 +884,23 @@ export function auditStage2CleanSlateReadiness(value: unknown): JsonObject {
   if (preseededTreePresent) {
     blockingReasons.push("preseeded_acceptance_tree_present");
   }
-  for (const key of [
-    "acceptance_tree_fusion",
-    "paired_abba_runner",
-    "out_of_tree_holdout_seal",
-    "metric_efficiency_receipt",
-  ] as const) {
-    if (primitives[key] !== true) {
-      blockingReasons.push(`stage1_primitive_missing:${key}`);
+  for (const key of STAGE1_PRIMITIVE_KEYS) {
+    const state = primitiveStates[key];
+    if (state !== "verified") {
+      blockingReasons.push(`stage1_primitive_${state}:${key}`);
     }
   }
+  const stage1PrimitivesReady = STAGE1_PRIMITIVE_KEYS.every(
+    (key) => primitiveStates[key] === "verified",
+  );
 
   return {
     schema_version: STAGE2_CLEAN_SLATE_READINESS_SCHEMA,
     ready: blockingReasons.length === 0,
+    workspace_clean: workspaceClean,
+    stage1_primitives_ready: stage1PrimitivesReady,
+    stage1_primitives_source: stage1PrimitivesSource,
+    stage1_primitives: primitiveStates,
     workload_class: workloadClass,
     goal_prompt_char_count: goalPrompt.length,
     model_qualification: modelQualification,
@@ -614,7 +919,9 @@ export function auditStage2CleanSlateReadiness(value: unknown): JsonObject {
   };
 }
 
-export function evaluateBenchmarkFrontierQualification(value: unknown): JsonObject {
+export async function evaluateBenchmarkFrontierQualification(
+  value: unknown,
+): Promise<JsonObject> {
   const request = requireJsonObject(value, "benchmark frontier qualification request");
   const operation = requireStringLiteral(
     request.operation,
@@ -631,5 +938,5 @@ export function evaluateBenchmarkFrontierQualification(value: unknown): JsonObje
   if (operation === "build_metric_efficiency_receipt") {
     return buildAcceptanceMetricEfficiencyReceipt(request.payload ?? request);
   }
-  return auditStage2CleanSlateReadiness(request.payload ?? request);
+  return await auditStage2CleanSlateReadiness(request.payload ?? request);
 }

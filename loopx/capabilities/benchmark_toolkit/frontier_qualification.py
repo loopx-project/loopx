@@ -1,8 +1,8 @@
 """Python transport adapter for Stage-1D frontier-model routing guard, AcceptanceTree
 MetricNode step/token/duration efficiency receipts, and Stage-2 clean-slate readiness.
 
-All policy classification, Global Meta-Invariant `M1` degradation, and receipt
-digest computation live in the single TypeScript authority
+All policy classification, Global Meta-Invariant `M1` degradation, runtime Stage-1
+primitive probing, and receipt digest computation live in the single TypeScript authority
 (`loopx/control_plane/capabilities/benchmark_frontier_qualification.ts`).
 """
 
@@ -97,7 +97,7 @@ def qualify_frontier_model_route(
     effort: str | None = None,
     underlying_model: str | None = None,
     require_frontier: bool | None = None,
-    require_high_effort: bool = False,
+    require_high_effort: bool | None = None,
     explicit_frontier_allowlist: Sequence[str] = (),
 ) -> dict[str, Any]:
     """Qualify one evaluation/evolution model route through the TS control-plane owner."""
@@ -112,11 +112,12 @@ def qualify_frontier_model_route(
         "workload_class": workload_class,
         "model_source": model_source,
         "effort": effort,
-        "require_high_effort": bool(require_high_effort),
         "explicit_frontier_allowlist": list(explicit_frontier_allowlist),
     }
     if require_frontier is not None:
         payload["require_frontier"] = bool(require_frontier)
+    if require_high_effort is not None:
+        payload["require_high_effort"] = bool(require_high_effort)
     try:
         result = effect_runtime_result(
             "benchmark.frontier_qualification",
@@ -137,7 +138,7 @@ def require_qualified_frontier_model_route(
     effort: str | None = None,
     underlying_model: str | None = None,
     require_frontier: bool | None = None,
-    require_high_effort: bool = False,
+    require_high_effort: bool | None = None,
     explicit_frontier_allowlist: Sequence[str] = (),
 ) -> dict[str, Any]:
     """Assert that a model route passes frontier qualification or fail closed."""
@@ -293,6 +294,7 @@ def build_acceptance_metric_efficiency_receipt(
     turn_index: int,
     candidate_ref: str,
     value: float,
+    acceptance_basis_ref: str | None = None,
     efficiency: Mapping[str, Any] | None = None,
     codex_rollout_path: str | Path | None = None,
     fallback_duration_ms: float | None = None,
@@ -300,6 +302,7 @@ def build_acceptance_metric_efficiency_receipt(
     relative_variance: float | None = None,
     prerequisite_gate_ids: Sequence[str] = (),
     failing_gate_ids: Sequence[str] = (),
+    gate_evaluations: Sequence[Mapping[str, Any]] = (),
     baseline_value: float | None = None,
     previous_best_value: float | None = None,
     recorded_at: str | None = None,
@@ -326,11 +329,13 @@ def build_acceptance_metric_efficiency_receipt(
         "higher_is_better": bool(higher_is_better),
         "turn_index": turn_index,
         "candidate_ref": candidate_ref,
+        "acceptance_basis_ref": acceptance_basis_ref,
         "value": float(value),
         "runner_strategy": runner_strategy,
         "relative_variance": relative_variance,
         "prerequisite_gate_ids": list(prerequisite_gate_ids),
         "failing_gate_ids": list(failing_gate_ids),
+        "gate_evaluations": [dict(item) for item in gate_evaluations],
         "baseline_value": baseline_value,
         "previous_best_value": previous_best_value,
         "recorded_at": ts_text,
@@ -399,9 +404,10 @@ def audit_stage2_clean_slate_workspace(
     model_source: str = "explicit",
     underlying_model: str | None = None,
     explicit_frontier_allowlist: Sequence[str] = (),
-    stage1_primitives: Mapping[str, bool] | None = None,
+    stage1_primitives: Mapping[str, bool | str] | None = None,
+    runtime_control_plane_root: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Audit a Stage-2 clean-slate cold-start workspace and frontier model route."""
+    """Audit a Stage-2 clean-slate cold-start workspace, frontier route, and live Stage-1 runtime."""
     workspace_obs = scan_workspace_for_prebaked_clean_slate_state(workspace)
     resolved_underlying = (
         underlying_model
@@ -423,6 +429,10 @@ def audit_stage2_clean_slate_workspace(
     }
     if stage1_primitives is not None:
         payload["stage1_primitives"] = dict(stage1_primitives)
+    if runtime_control_plane_root is not None:
+        payload["runtime_control_plane_root"] = str(
+            Path(runtime_control_plane_root).expanduser().resolve()
+        )
     try:
         result = effect_runtime_result(
             "benchmark.frontier_qualification",
@@ -442,6 +452,7 @@ def render_frontier_model_qualification_markdown(payload: Mapping[str, Any]) -> 
         f"- qualified: `{payload.get('qualified')}`",
         f"- model_id: `{payload.get('model_id')}`",
         f"- workload_class: `{payload.get('workload_class')}`",
+        f"- effort: `{payload.get('effort')}`",
         f"- frontier_family: `{payload.get('frontier_family')}`",
     ]
     if payload.get("rejection_code"):
@@ -459,6 +470,7 @@ def render_acceptance_metric_efficiency_markdown(payload: Mapping[str, Any]) -> 
     return (
         "# AcceptanceTree MetricNode Efficiency Receipt\n\n"
         f"- metric_node_id: `{payload.get('metric_node_id')}`\n"
+        f"- acceptance_basis_ref: `{payload.get('acceptance_basis_ref')}`\n"
         f"- status: `{point_map.get('status')}`\n"
         f"- ratchet_eligible: `{payload.get('ratchet_eligible')}`\n"
         f"- value: `{point_map.get('value')} {payload.get('unit')}`\n"
@@ -475,6 +487,8 @@ def render_stage2_clean_slate_markdown(payload: Mapping[str, Any]) -> str:
         "# Stage-2 Clean-Slate Readiness Audit",
         "",
         f"- ready: `{payload.get('ready')}`",
+        f"- workspace_clean: `{payload.get('workspace_clean')}`",
+        f"- stage1_primitives_ready: `{payload.get('stage1_primitives_ready')}`",
         f"- workload_class: `{payload.get('workload_class')}`",
         f"- blocking_reasons: `{reasons}`",
     ]

@@ -4,21 +4,22 @@ This guide defines the **Stage-2** zero-state validation protocol for Goal-scope
 
 ## 1. Non-Negotiable Clean-Slate Principles
 
-1. **Zero Pre-Baked Bespoke Scripts (`Turn-0` Clean Slate):**
+1. **Zero Pre-Baked Bespoke Scripts & Live Stage-1 Runtime Verification (`Turn-0` Clean Slate):**
    - Never commit or pre-stage task-specific `VerifyTree` packs, hardcoded benchmark scripts (such as bespoke LongMemEval retrieval scorers or task-specific Triton kernel wrappers), or pre-seeded `.loopx/goals/<goal>/acceptance_tree.json` files on maintenance branches before launching Stage-2.
    - Every Stage-2 session starts from a **brand-new conversation/session** given only a **single-paragraph natural-language objective** and an unmodified target repository/dataset checkout.
-2. **Frontier-Model Routing Discipline (`No Weak/1017 Fallbacks`):**
-   - Multi-hop CLI composition (`multi_hop_cli`), systems/kernel optimization (`systems_reasoning`), and autonomous `AcceptanceTree` evolution (`autonomous_acceptance_evolution`) MUST lock to an explicit frontier reasoning model (e.g., `gpt-6.2-sol` at `high`/`xhigh`, `claude-opus-4*` / `claude-sonnet-4*`, `deepseek-r1*`, `doubao-seed-2.1-pro` / `doubao-seed-evolving`, or `gemini-2.5-pro*`).
-   - Legacy `1017` / `doubao-seed-1.6` snapshots, sub-frontier lightweight tiers (`lite`, `mini`, `nano`, `turbo`, `haiku`), regressed `deepseek-v4-pro`, and `implicit_fallback` model routes are deterministically rejected before dispatch.
-3. **Efficiency Accounting Under Global Meta-Invariant `M1`:**
+   - `audit-clean-slate` independently reports `workspace_clean` and probes the active runtime's Stage-1 `AcceptanceTree` and `LeafRunner` capabilities (`stage1_primitives_ready`); missing or unknown Stage-1 primitives fail closed (`ready: false`).
+2. **Frontier-Model Routing Discipline (`No Weak/1017 or Low-Effort Fallbacks`):**
+   - All three frontier workload classes — multi-hop CLI composition (`multi_hop_cli`), systems/kernel optimization (`systems_reasoning`), and autonomous `AcceptanceTree` evolution (`autonomous_acceptance_evolution`) — enforce the **same** frontier model catalog and explicit **`high` / `xhigh` / `max`** reasoning-effort requirement.
+   - Legacy `1017` / `doubao-seed-1.6` snapshots, sub-frontier lightweight tiers (`lite`, `mini`, `nano`, `turbo`, `haiku`), regressed `deepseek-v4-pro`, `implicit_fallback` routes, and missing or sub-high reasoning effort (`low`, `minimal`, `medium`) are deterministically rejected before dispatch.
+3. **Efficiency Accounting Under Global Meta-Invariant `M1` (`Current Candidate & Current Basis`):**
    - Every `MetricNode` evaluation records `cli_steps`, `total_tokens` (with prompt cache hit ratio), and `duration_ms` into a content-addressed `loopx_acceptance_metric_efficiency_receipt_v0`.
-   - If any prerequisite `GateNode` fails, the quantitative reading automatically degrades to `diagnostic_only` (`ratchet_eligible: false`, `directional_gain_per_1k_tokens: null`) and cannot advance the single-way ratchet.
+   - Promotion (`status: "promoted"`, `ratchet_eligible: true`) requires complete passing `GateNode` evidence bound to the **current `candidate_ref`** and **current `acceptance_basis_ref`**. If any prerequisite `GateNode` fails, has not yet returned (`missing` / `unverified`), or attests a stale candidate or acceptance basis, the reading stays `diagnostic_only` (`ratchet_eligible: false`, `directional_gain_per_1k_tokens: null`).
 
 ---
 
 ## 2. Pre-Launch Turn-0 Qualification Checklist
 
-Before starting any Stage-2 clean-slate session, run the deterministic preflight audit against the target workspace and model route:
+Before starting any Stage-2 clean-slate session, run the deterministic preflight audit against the target workspace, model route, and live runtime checkout:
 
 ```bash
 uv run --extra test loopx --format json benchmark qualify-model-route \
@@ -39,8 +40,9 @@ uv run --extra test loopx --format json benchmark audit-clean-slate \
 
 Verify that the returned `loopx_stage2_clean_slate_readiness_v0` receipt reports:
 - `ready: true` and `blocking_reasons: []`
+- `workspace_clean: true` (`prebaked_bespoke_scripts: []`, `preseeded_acceptance_tree_present: false`)
+- `stage1_primitives_ready: true` (all four Stage-1 runtime primitives `"verified"`)
 - `model_qualification.qualified: true` (`rejection_code: null`)
-- `prebaked_bespoke_scripts: []` and `preseeded_acceptance_tree_present: false`
 
 ---
 
@@ -60,7 +62,7 @@ Verify that the returned `loopx_stage2_clean_slate_readiness_v0` receipt reports
 - **Expected Autonomous `AcceptanceTree` Evolution:**
   - **Turn 1 (`Default-On`):** Agent extracts a `100%` deterministic Reference-Oracle `GateNode` (e.g., numerical equivalence across unaligned/edge shapes or exact block-hit parity with zero memory leak) as a hard prerequisite to the speedup/throughput `MetricNode`.
   - **Deep-Water Escalation (`Auto-Escalated`):** Out-of-tree read-only sealing freezes skewed long-context holdout distributions; `paired_abba` interleaves baseline and candidate runs on the same parent state to cancel thermal/load drift; consecutive `<1.5%` marginal gains trigger `L4` counterfactual structural branching.
-  - **Efficiency Receipt Capture:** After each evaluation turn, record CLI step and token efficiency directly from the session rollout:
+  - **Efficiency Receipt Capture:** After both the Reference-Oracle `GateNode` and `MetricNode` complete on the same candidate and acceptance basis, project CLI step and token efficiency from the session rollout:
 
 ```bash
 uv run --extra test loopx --format json benchmark metric-efficiency-receipt \
@@ -70,11 +72,15 @@ uv run --extra test loopx --format json benchmark metric-efficiency-receipt \
   --higher-is-better \
   --turn-index 1 \
   --candidate-ref "<git-commit-or-artifact-sha>" \
+  --acceptance-basis-ref "<acceptance-tree-basis-digest>" \
   --value 1.42 \
   --baseline-value 1.00 \
   --previous-best-value 1.00 \
   --runner-strategy paired_abba \
   --prerequisite-gate-id tier0_reference_oracle \
+  --passed-gate-id tier0_reference_oracle \
+  --gate-candidate-ref "<git-commit-or-artifact-sha>" \
+  --gate-acceptance-basis-ref "<acceptance-tree-basis-digest>" \
   --codex-rollout /path/to/rollout.jsonl
 ```
 
