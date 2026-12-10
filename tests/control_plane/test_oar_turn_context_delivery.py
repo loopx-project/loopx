@@ -1,0 +1,287 @@
+"""Offline parity verification of OAR native Turn context delivery vs generic-cli.
+
+Exercises real-shaped sanitized Turn requests with an offline OAR client (zero
+model spend, zero live agent/AGY launch):
+- private readable snapshot requires identity + byte digest for progressive readback
+- same-epoch warm Turn reuses confirmed delivered sections with strictly smaller bytes
+- compaction rotates the persisted OAR epoch and re-baselines the next Turn
+- insufficient permission / reachability cleanly falls back to full inline context
+"""
+from __future__ import annotations
+
+import copy
+import importlib.util
+import json
+import os
+from pathlib import Path
+from typing import Any
+
+import pytest
+from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
+from loopx.control_plane.todos.active_state_todo_parser import parse_active_state_todos
+from tests.control_plane.canonical_authority_fixture import (
+    initialize_canonical_authority,
+    isolate_sqlite_runtime,
+)
+from loopx.control_plane.turn_driver.decision_capture import prepare_turn_decision_capture
+from loopx.control_plane.turn_driver.executor import build_loopx_turn_host_request
+from loopx.control_plane.turn_driver.host_candidate import (
+    build_result as build_host_result,
+    extract_turn_authority,
+    parse_model_json,
+    render_prompt,
+)
+from loopx.control_plane.turn_driver.oar_turn_host import run_oar_turn_host
+
+
+def _fixture_module():
+    path = Path(__file__).resolve().parents[2] / "examples/loopx-turn-codex-cli-e2e-smoke.py"
+    spec = importlib.util.spec_from_file_location("oar_context_parity_fixture", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class _OfflineOarClient:
+    """Minimal offline OAR client recording exact prompt bytes and emitting optional compaction."""
+
+    def __init__(self, *, native_session_id: str, candidate: dict[str, Any]) -> None:
+        self.native_session_id = native_session_id
+        self.candidate = candidate
+        self.sent_prompts: list[str] = []
+        self.emit_compaction_on_turns: set[int] = set()
+
+    def open_session(self, params: dict[str, Any], **_kwargs: Any) -> dict[str, Any]:
+        return {
+            "session_key": "sk-oar-offline",
+            "native_session_id": params.get("resume") or self.native_session_id,
+        }
+
+    def prompt_stream(
+        self,
+        params: dict[str, Any],
+        *,
+        on_event=None,
+        **_kwargs: Any,
+    ) -> dict[str, Any]:
+        turn_index = len(self.sent_prompts) + 1
+        prompt_text = str(params.get("input") or "")
+        self.sent_prompts.append(prompt_text)
+        if on_event is not None and turn_index in self.emit_compaction_on_turns:
+            on_event({"kind": "context_compaction", "turn_id": params.get("turn_id")})
+        return {
+            "kind": "ended",
+            "outcome": {"kind": "completed"},
+            "native_session_id": self.native_session_id,
+            "text": json.dumps(self.candidate),
+        }
+
+    def close_session(self, *_args: Any, **_kwargs: Any) -> None:
+        pass
+
+
+def _build_sanitized_request(
+    tmp_path: Path,
+    fixture: Any,
+    project: Path,
+    runtime: Path,
+    registry: Path,
+    *,
+    tid: str,
+    action: str,
+) -> dict[str, Any]:
+    code, plan = fixture._run_cli(
+        [
+            "--registry",
+            str(registry),
+            "--runtime-root",
+            str(runtime),
+            "--format",
+            "json",
+            "turn",
+            "plan",
+            "--goal-id",
+            fixture.GOAL_ID,
+            "--agent-id",
+            fixture.AGENT_ID,
+            "--turn-instance-id",
+            tid,
+            "--host",
+            "generic-cli",
+            "--iteration-context",
+            "fresh",
+            "--execution-mode",
+            "isolated-headless",
+            "--include-transaction-detail",
+        ]
+    )
+    assert code == 0, plan
+    captured = prepare_turn_decision_capture(
+        copy.deepcopy(plan),
+        journal_path=tmp_path / tid / "journal.json",
+        decision=plan["work_contract"],
+        existing_journal=False,
+    )
+    req = build_loopx_turn_host_request(captured)
+    req["session"] = {
+        **(req.get("session") or {}),
+        "action": action,
+        "context_policy": {"mode": "fresh" if action == "start_new" else "resume", "binding_scope": "todo"},
+    }
+    return req
+
+
+def test_oar_turn_context_delivery_offline_parity_with_generic_cli(tmp_path: Path, monkeypatch):
+    """Compare generic-cli vs OAR across cold, warm same-epoch delta, post-compaction re-baseline, and fallback."""
+    if os.name != "posix" or not hasattr(os, "getuid"):
+        pytest.skip("private capture context-read requires POSIX")
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    fixture = _fixture_module()
+    project, runtime, _workspace, registry = fixture._write_fixture(tmp_path, turn_count=6)
+    state = project / ".codex/goals" / fixture.GOAL_ID / "ACTIVE_GOAL_STATE.md"
+    summary = parse_active_state_todos(state.read_text(encoding="utf-8"), state_path=state, item_limit=None)
+    initialize_canonical_authority(
+        runtime,
+        fixture.GOAL_ID,
+        build_todo_runtime_shadow_projection(
+            goal_id=fixture.GOAL_ID,
+            handoff_mode="soft_claim",
+            todos=summary["agent_todos"]["items"],
+        ),
+        state_path=state,
+        provider="sqlite",
+    )
+    candidate = {
+        "result_kind": "validated_progress",
+        "classification": "offline_oar_parity",
+        "summary": "Verified offline OAR context delivery parity.",
+        "recommended_action": "Continue next work item.",
+        "next_action": "Proceed to next bounded step.",
+        "delivery_batch_scale": "single_surface",
+        "delivery_outcome": "outcome_progress",
+        "path_delta_mode": "unchanged",
+        "vision_unchanged_reason": "Offline parity validation turn.",
+        "work_evidence": ["Verified offline artifact"],
+        "validation_evidence": ["Offline parity check passed"],
+    }
+    client = _OfflineOarClient(native_session_id="oar-sess-parity-01", candidate=candidate)
+    client.emit_compaction_on_turns.add(2)
+
+    # Turn 1 (cold start): OAR sends full baseline identical to generic-cli; capture records identity + digest.
+    req1 = _build_sanitized_request(tmp_path, fixture, project, runtime, registry, tid="oar-parity-t1", action="start_new")
+    generic_prompt_1 = render_prompt(extract_turn_authority(req1))
+    generic_result_1 = build_host_result(req1, parse_model_json(json.dumps(candidate)), host_name="generic-cli")
+    oar_result_1 = run_oar_turn_host(
+        req1,
+        runtime_id="codex",
+        runtime_root=runtime,
+        project=project,
+        permission_mode="read_only",
+        oar_client=client,
+    )
+    assert oar_result_1["result_kind"] == generic_result_1["result_kind"]
+    assert oar_result_1["classification"] == generic_result_1["classification"]
+    assert oar_result_1 == generic_result_1
+    t1_bytes = len(client.sent_prompts[0].encode("utf-8"))
+    generic_t1_bytes = len(generic_prompt_1.encode("utf-8"))
+    assert t1_bytes == generic_t1_bytes
+
+    # Verify private snapshot on disk has identity + byte digest for progressive readback.
+    capture_files = [
+        p for p in (runtime / "context-delivery").rglob("*.json") if p.parent.name != "oar-epochs"
+    ]
+    assert capture_files, "expected private context-delivery capture snapshot on disk"
+    serialized_captures = [p.read_text(encoding="utf-8") for p in capture_files]
+    assert any("context_digest" in raw or "sha256" in raw for raw in serialized_captures)
+
+    # Turn 2 (same epoch, warm resume): OAR reuses confirmed baseline via delta with strictly fewer sent bytes,
+    # and emits a compaction event so the persisted epoch rotates for Turn 3.
+    req2 = _build_sanitized_request(tmp_path, fixture, project, runtime, registry, tid="oar-parity-t2", action="resume")
+    generic_prompt_2 = render_prompt(extract_turn_authority(req2))
+    oar_result_2 = run_oar_turn_host(
+        req2,
+        runtime_id="codex",
+        runtime_root=runtime,
+        project=project,
+        permission_mode="read_only",
+        oar_client=client,
+    )
+    assert oar_result_2["result_kind"] == "validated_progress"
+    t2_prompt = client.sent_prompts[1]
+    t2_bytes = len(t2_prompt.encode("utf-8"))
+    generic_t2_bytes = len(generic_prompt_2.encode("utf-8"))
+    assert '"mode":"delta"' in t2_prompt
+    assert '"continuity_basis":"captured_file"' in t2_prompt
+    assert "recovery" in t2_prompt
+    assert t2_bytes < t1_bytes
+    assert t2_bytes < generic_t2_bytes
+
+    # Turn 3 (after compaction in Turn 2): persisted OAR epoch rotated -> re-establishes full baseline.
+    req3 = _build_sanitized_request(tmp_path, fixture, project, runtime, registry, tid="oar-parity-t3", action="resume")
+    generic_prompt_3 = render_prompt(extract_turn_authority(req3))
+    oar_result_3 = run_oar_turn_host(
+        req3,
+        runtime_id="codex",
+        runtime_root=runtime,
+        project=project,
+        permission_mode="read_only",
+        oar_client=client,
+    )
+    assert oar_result_3["result_kind"] == "validated_progress"
+    t3_prompt = client.sent_prompts[2]
+    t3_bytes = len(t3_prompt.encode("utf-8"))
+    assert '"mode":"delta"' not in t3_prompt
+    assert t3_bytes == len(generic_prompt_3.encode("utf-8"))
+
+    # Turn 4 (warm resume inside the new post-compaction epoch): delta resumes cleanly again.
+    req4 = _build_sanitized_request(tmp_path, fixture, project, runtime, registry, tid="oar-parity-t4", action="resume")
+    oar_result_4 = run_oar_turn_host(
+        req4,
+        runtime_id="codex",
+        runtime_root=runtime,
+        project=project,
+        permission_mode="read_only",
+        oar_client=client,
+    )
+    assert oar_result_4["result_kind"] == "validated_progress"
+    assert '"mode":"delta"' in client.sent_prompts[3]
+    assert len(client.sent_prompts[3].encode("utf-8")) < t3_bytes
+
+    # Turn 5 (fallback when private capture is unavailable / permission denied): falls back cleanly to full prompt.
+    monkeypatch.setattr(
+        "loopx.control_plane.turn_driver.native_context_profile.private_capture_supported",
+        lambda: False,
+    )
+    req5 = _build_sanitized_request(tmp_path, fixture, project, runtime, registry, tid="oar-parity-t5", action="resume")
+    generic_prompt_5 = render_prompt(extract_turn_authority(req5))
+    oar_result_5 = run_oar_turn_host(
+        req5,
+        runtime_id="codex",
+        runtime_root=runtime,
+        project=project,
+        permission_mode="read_only",
+        oar_client=client,
+    )
+    assert oar_result_5["result_kind"] == "validated_progress"
+    assert '"mode":"delta"' not in client.sent_prompts[4]
+    assert len(client.sent_prompts[4].encode("utf-8")) == len(generic_prompt_5.encode("utf-8"))
+
+    # Turn 6 (explicit LOOPX_CONTEXT_DELIVERY=off fallback): matches generic-cli bytes exactly.
+    monkeypatch.setattr(
+        "loopx.control_plane.turn_driver.native_context_profile.private_capture_supported",
+        lambda: True,
+    )
+    monkeypatch.setenv("LOOPX_CONTEXT_DELIVERY", "off")
+    req6 = _build_sanitized_request(tmp_path, fixture, project, runtime, registry, tid="oar-parity-t6", action="resume")
+    generic_prompt_6 = render_prompt(extract_turn_authority(req6))
+    run_oar_turn_host(
+        req6,
+        runtime_id="codex",
+        runtime_root=runtime,
+        project=project,
+        permission_mode="read_only",
+        oar_client=client,
+    )
+    assert '"mode":"delta"' not in client.sent_prompts[5]
+    assert len(client.sent_prompts[5].encode("utf-8")) == len(generic_prompt_6.encode("utf-8"))
