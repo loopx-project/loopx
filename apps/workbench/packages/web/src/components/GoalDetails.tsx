@@ -262,6 +262,7 @@ export function GoalDetails({ token, goalId, machineAvailable = true, goal, thre
     ) },
     { id: 'reports', label: t('loopx.tabReports'), open: reportsFocused, body: (
       <GoalReports
+        machineAvailable={machineAvailable}
         token={token}
         goalId={goalId}
         readOnly={!bound}

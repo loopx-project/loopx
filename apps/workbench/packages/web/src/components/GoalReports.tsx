@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import Markdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { formatDateTime, t } from '../i18n';
+import { ReportSchedule } from './ReportSchedule';
 import { downloadBlob } from '../images';
 import { ActionError } from '../loopx/actions';
 import { goalOverviewHash } from '../loopx/goal-navigation';
@@ -40,6 +41,7 @@ export function GoalReports({
   token,
   goalId,
   readOnly = false,
+  machineAvailable = true,
   availableAgents = [],
   initialReportId = null,
   onSelectReport,
@@ -48,6 +50,7 @@ export function GoalReports({
   token: string | undefined;
   goalId: string;
   readOnly?: boolean;
+  machineAvailable?: boolean;
   availableAgents?: readonly string[];
   initialReportId?: string | null;
   onSelectReport?: (todoId: string | null) => void;
@@ -293,6 +296,8 @@ export function GoalReports({
           {t('loopx.reports.refresh')}
         </button>
       </div>
+
+      <ReportSchedule key={`${goalId}:${token ?? ""}`} token={token} goalId={goalId} readOnly={readOnly} machineAvailable={machineAvailable} />
 
       {busy && !detail ? <p role="status" className="goal-acceptance-note">{t('loopx.reports.loading')}</p> : null}
       {error ? <p role="alert" className="goal-failure">{error}</p> : null}
