@@ -44,8 +44,8 @@ type Icon = (props: { size?: number }) => ReactElement;
 const TONES: readonly Tone[] = ['neutral', 'positive', 'warn', 'danger', 'info'];
 const DIRECTIONS: readonly MetricDirection[] = ['higher_is_better', 'lower_is_better'];
 const FRESHNESS: readonly MetricFreshness[] = ['fresh', 'stale', 'unavailable'];
-const CHART_HEIGHT = 196;
-const CHART_BOX = { left: 50, right: 16, top: 16, bottom: 26 };
+const CHART_HEIGHT = 172;
+const CHART_BOX = { left: 50, right: 16, top: 16, bottom: 24 };
 /** How many diff lines show before the rest wait behind "show all". */
 const DIFF_ROWS = 14;
 
@@ -301,7 +301,7 @@ function TrendChart({ component, resolve, ctx }: NodeProps<A2UITrendChart>) {
         </g>)}
         {target !== null && <g>
           <line className="gs-chart-target" x1={CHART_BOX.left} x2={width - CHART_BOX.right} y1={y(target)} y2={y(target)} />
-          <text className="gs-chart-target-label" x={CHART_BOX.left + 2} y={y(target) - 6}>{t('a2ui.metric.target', reading(target, unit))}</text>
+          <text className="gs-chart-target-label" x={width - CHART_BOX.right - 2} y={y(target) < CHART_BOX.top + 16 ? y(target) + 14 : y(target) - 6} textAnchor="end">{t('a2ui.metric.target', reading(target, unit))}</text>
         </g>}
         <path className="gs-chart-line" d={line} />
         {cursor !== null && <line className="gs-chart-cursor" x1={cursorX} x2={cursorX} y1={CHART_BOX.top} y2={CHART_HEIGHT - CHART_BOX.bottom} />}
@@ -458,7 +458,12 @@ function DiffPreview({ component, resolve }: NodeProps<A2UIDiffPreview>) {
     </div>
     {text(pr.testReport) && <p className="gs-meta">{pr.testReport}</p>}
     {lines.length ? <>
-      <ol className="gs-diff-lines">{shown.map((line, index) => <li key={index} data-kind={line.t}>{line.s}</li>)}</ol>
+      <ol className="gs-diff-lines">{shown.map((line, index) => {
+        const mark = line.t === 'add' ? (line.s.startsWith('+') ? '' : '+')
+          : line.t === 'del' ? (line.s.startsWith('-') ? '' : '-')
+          : line.t === 'ctx' ? ' ' : '';
+        return <li key={index} data-kind={line.t}>{mark && <span className="gs-diff-mark" aria-hidden="true">{mark}</span>}{line.s}</li>;
+      })}</ol>
       {lines.length > DIFF_ROWS && !expanded && <button type="button" className="ghost gs-show-all" onClick={() => setExpanded(true)}>
         {t('a2ui.pr.showAll', lines.length)}
       </button>}
