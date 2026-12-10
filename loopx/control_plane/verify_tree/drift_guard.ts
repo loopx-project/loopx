@@ -8,6 +8,7 @@ import {
   LOOPX_VERIFY_TREE_PACK,
   TRANSITIONAL_PYTHON_VERIFY_TREE_ALLOWLIST,
 } from "./pack_loopx.ts";
+import { verifyTreeCheckNodes } from "./types.ts";
 import type {
   DomainVerifyTreePack,
   DriftFinding,
@@ -96,7 +97,7 @@ function addUniqueId(
 function validateEfficiencyGate(
   ownerId: string,
   gate: EfficiencyGateSpec | undefined,
-  knownNodeIds: ReadonlySet<string>,
+  checkNodeIds: ReadonlySet<string>,
   edges: Map<string, Set<string>>,
   findings: DriftFinding[],
 ): void {
@@ -126,12 +127,12 @@ function validateEfficiencyGate(
     });
   }
   for (const prereqId of gate.hardPrerequisiteIds) {
-    if (!knownNodeIds.has(prereqId)) {
+    if (!checkNodeIds.has(prereqId)) {
       findings.push({
         code: "BROKEN_NODE_REF",
         severity: "error",
         subject: ownerId,
-        message: `EfficiencyGateSpec on '${ownerId}' references unknown hardPrerequisiteId '${prereqId}'.`,
+        message: `EfficiencyGateSpec on '${ownerId}' requires '${prereqId}' to identify a node that can qualify.`,
       });
     } else {
       let targets = edges.get(ownerId);
@@ -570,6 +571,7 @@ export function evaluateVerifyTreeDrift(
 
   const findings: DriftFinding[] = [];
   const allNodeIds = new Set<string>();
+  const checkNodeIds = new Set(verifyTreeCheckNodes(pack).map(node => node.id));
   const domainIds = new Set<string>();
   const sysIds = new Set<string>();
   const branchIds = new Set<string>();
@@ -794,7 +796,7 @@ export function evaluateVerifyTreeDrift(
     validateEfficiencyGate(
       branch.id,
       branch.efficiencyGate,
-      allNodeIds,
+      checkNodeIds,
       edges,
       findings,
     );
@@ -842,7 +844,7 @@ export function evaluateVerifyTreeDrift(
     validateEfficiencyGate(
       journey.id,
       journey.efficiencyGate,
-      allNodeIds,
+      checkNodeIds,
       edges,
       findings,
     );
@@ -885,7 +887,7 @@ export function evaluateVerifyTreeDrift(
     validateEfficiencyGate(
       bench.id,
       bench.efficiencyGate,
-      allNodeIds,
+      checkNodeIds,
       edges,
       findings,
     );
