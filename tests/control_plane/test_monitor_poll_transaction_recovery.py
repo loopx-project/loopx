@@ -25,7 +25,8 @@ from loopx.control_plane.coordination.local_authority_shadow_history import outb
 from loopx.control_plane.scheduler.monitor_poll_writeback import (
     write_monitor_poll_todo_state,
 )
-from loopx.control_plane.testing.canary_harness import write_fixture_registry
+from loopx.control_plane.testing.canary_harness import read_run_index, write_fixture_registry
+from monitor_poll_canonical_fixture import _cli, _poll_events
 
 
 GOAL = "synthetic-monitor-recovery"
@@ -311,6 +312,64 @@ def test_historical_receipt_cannot_mask_selected_provider_loss(tmp_path, monkeyp
     finally:
         offline.rename(backend)
     assert read_canonical_todos_if_promoted(runtime_root=runtime, goal_id=GOAL) == before
+
+
+def _restore_1x_poll(tmp_path: Path):
+    # Fixed output of the ordinary CLI at 19c725e3f, interrupted after its
+    # Markdown business write and before quota settlement. Only filesystem
+    # roots are rebound. The quota fingerprint includes that physical root,
+    # so re-encode its frozen input with the original Python JSON contract;
+    # the current transaction implementation is not the expected-value oracle.
+    frozen = Path(__file__).parent / "fixtures" / "retained_monitor_receipts_1x.json"
+    history = json.loads(frozen.read_text().replace("$FIXTURE_ROOT", str(tmp_path)))
+    registry, runtime, state = _fixture(tmp_path)
+    receipt = history["business_receipt"]
+    digest = hashlib.sha256(receipt["operation_id"].encode()).hexdigest()
+    encoded = base64.b64encode(json.dumps(receipt).encode()).decode()
+    marker = f"<!-- loopx:monitor-batch:{digest} {encoded} -->\n"
+    state.write_text(history["source_state"] + "\n" + marker)
+    runs = runtime / "goals" / GOAL / "runs"
+    pending = runs / ".transactions" / "quota-monitor-poll" / f"{digest[:24]}.json"
+    pending.parent.mkdir(parents=True)
+    history["pending"]["request_digest"] = "sha256:" + hashlib.sha256(
+        json.dumps(history["request_fingerprint_input"], sort_keys=True, ensure_ascii=False).encode()
+    ).hexdigest()
+    pending.write_text(json.dumps(history["pending"]))
+    (runs.parent / "rollout-event-log.jsonl").write_text(json.dumps(history["heartbeat"]) + "\n")
+    return registry, runtime, state, pending, history["poll"], marker
+
+
+def test_original_1x_cli_poll_settles_once_without_repeating_business(tmp_path, monkeypatch):
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    registry, runtime, state, pending, poll, _marker = _restore_1x_poll(tmp_path)
+    display, reservation = state.read_bytes(), pending.read_bytes()
+    _promote(runtime, state, "sqlite")
+    provider_before = read_canonical_todos_if_promoted(runtime_root=runtime, goal_id=GOAL)
+
+    changed = list(poll)
+    changed[changed.index("--result-hash") + 1] = "changed-original-observation"
+    rc, rejected = _cli(registry, runtime, *changed)
+    assert rc != 0 and rejected["error_code"] == "heartbeat_receipt_identity_conflict", rejected
+    assert state.read_bytes() == display and pending.read_bytes() == reservation
+    assert _poll_events(runtime) == []
+
+    rc, recovered = _cli(registry, runtime, *poll)
+    assert rc == 0 and recovered["appended"] is True, recovered
+    # The index is the commit proof; current quota may retain a prepared WAL.
+    assert state.read_bytes() == display
+    assert read_canonical_todos_if_promoted(runtime_root=runtime, goal_id=GOAL) == provider_before
+    events = _poll_events(runtime)
+    assert len(events) == 1
+    assert events[0]["todo_id"] == "todo_7f667db6fd16"
+    assert events[0]["agent_id"] == AGENT
+    committed = pending.read_bytes()
+
+    rc, replay = _cli(registry, runtime, *poll)
+    assert rc == 0 and replay["replayed"] is True, replay
+    assert state.read_bytes() == display and pending.read_bytes() == committed
+    assert _poll_events(runtime) == events
+    assert read_canonical_todos_if_promoted(runtime_root=runtime, goal_id=GOAL) == provider_before
+    assert not any(row.get("classification") == "quota_slot_spent" for row in read_run_index(runtime, GOAL))
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
