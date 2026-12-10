@@ -757,6 +757,7 @@ def read_inbox(
     caller_goal_ref=None,
     turn_instance_id=None,
     attention_only=False,
+    summarize_assessed_requests=False,
 ):
     """Read the Inbox. Only the host's invocation-bound reader supplies a Turn ID."""
     from .inbox import _pending_result
@@ -774,6 +775,8 @@ def read_inbox(
         **({"turn_instance_id": turn_instance_id} if turn_instance_id else {})}
     if attention_only:
         read_arguments["attention_only"] = True
+        if summarize_assessed_requests:
+            read_arguments["summarize_assessed_requests"] = True
     # Resolve the observation and receipt runtime revision before taking the
     # Goal lock. Authority is still loaded and checked at each read stage.
     _runtime_fingerprint_for_request()

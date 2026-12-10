@@ -760,6 +760,83 @@ def _write_dead_monitor_replan_runs(runtime: Path) -> None:
     )
 
 
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_original_native_replan_summarizes_assessed_inbox_requests(tmp_path, monkeypatch, provider):
+    from loopx.control_plane.collaboration.inbox import acknowledge
+    from loopx.control_plane.collaboration.peers import request as peer_request
+    from loopx.thread_agent_binding import bind_thread_agent_in_registry
+
+    project, runtime, registry_path = _write_fixture(tmp_path)
+    _configure_autonomous_replan_fixture(project, runtime, registry_path)
+    _write_dead_monitor_replan_runs(runtime)
+    peer, session, turn = "settlement-peer", "native-replan-inbox", "turn-replan-inbox"
+    registry = json.loads(registry_path.read_text())
+    registry["goals"][0]["coordination"]["registered_agents"].append(peer)
+    registry_path.write_text(json.dumps(registry))
+    _initialize_fixture_authority(project, runtime, provider=provider)
+    assert bind_thread_agent_in_registry(
+        registry_path=registry_path, goal_id=GOAL_ID, host_surface="codex-app",
+        thread_id=session, agent_id=AGENT_ID, execute=True,
+    )["ok"]
+    monkeypatch.setenv("CODEX_THREAD_ID", session)
+    monkeypatch.delenv("LOOPX_CONTEXT_DELIVERY", raising=False)
+    brief = {"schema_version": "collaboration_brief_v0", "purpose": "Review the local evidence",
+             "context": ("Keep the original evidence available. " * 140).strip(),
+             "constraints": ["Use the local fixture"], "inputs": [],
+             "acceptance": ["Return one verified observation"], "return_requirement": "Return the observation"}
+    assessed = peer_request(runtime, registry_path, GOAL_ID, peer, AGENT_ID, "assessed-inbox", brief)["request_id"]
+    inbox_args = ("manager-inbox", "read", "--goal-id", GOAL_ID, "--agent-id", AGENT_ID)
+    rc, full = _run_cli(registry_path, runtime, *inbox_args, "--request-id", assessed, cwd=project)
+    assert rc == 0 and full["items"][0]["brief"] == brief
+    acknowledge(runtime, GOAL_ID, AGENT_ID, assessed, "adopt", "Review this evidence", registry=registry_path)
+
+    native_root = runtime / "context-delivery"
+    native_root.mkdir(mode=0o700, exist_ok=True)
+    hook = subprocess.run(
+        [sys.executable, "-m", "loopx.entrypoint", "--registry", str(registry_path),
+         "--runtime-root", str(runtime), "--format", "json", "quota", "context-hook",
+         "--context-delivery", "on", "--codex-app", "--codex-context-root", str(native_root)],
+        input=json.dumps({"session_id": session, "cwd": str(project), "hook_event_name": "SessionStart", "source": "startup"}),
+        cwd=project, capture_output=True, text=True, check=True, timeout=20,
+    )
+    assert json.loads(hook.stdout) == {}
+    capture_root = project / "guard-captures"
+    capture_root.mkdir(mode=0o700)
+    rc, guard_view = _run_cli(
+        registry_path, runtime, "quota", "should-run", "--codex-app", "--goal-id", GOAL_ID,
+        "--agent-id", AGENT_ID, "--turn-instance-id", turn, "--context-delivery", "on",
+        "--codex-context-root", str(native_root), "--decision-output-root", str(capture_root),
+        cwd=project,
+    )
+    assert rc == 0 and guard_view["ok"], guard_view
+    guard = json.loads(next(capture_root.glob("*/decision.json")).read_text())
+    assert guard["effective_action"] == "autonomous_replan_required"
+    assert guard["normal_delivery_allowed"] is False
+    receipt = guard["heartbeat_receipt"]
+    assert receipt["settlement_identity"]["binding_kind"] == "autonomous_replan"
+    read = next(row["command"] for row in guard["interaction_contract"]["agent_channel"]["required_reads"]
+                if row.get("hook_id") == "manager.context_inbox")
+
+    fresh = peer_request(runtime, registry_path, GOAL_ID, peer, AGENT_ID, "new-inbox",
+                         {**brief, "purpose": "Check new evidence"})["request_id"]
+    with monkeypatch.context() as generic:
+        generic.delenv("CODEX_THREAD_ID")
+        rc, fallback = _run_cli(registry_path, runtime, *inbox_args, "--attention-only",
+                                "--turn-instance-id", turn, cwd=project)
+    assert rc == 0 and {item["request_id"] for item in fallback["items"]} == {assessed, fresh}
+    read_args = shlex.split(read)[1:]
+    read_args[read_args.index("--format") + 1] = "json"
+    rc, stdout = _invoke_loopx_cli(read_args, cwd=project)
+    compact = json.loads(stdout)
+    assert rc == 0 and [item["request_id"] for item in compact["items"]] == [fresh]
+    assert [item["request_id"] for item in compact["open_request_summaries"]] == [assessed]
+    assert compact["items"][0]["brief"]["purpose"] == "Check new evidence"
+    assert _spend_run_count(runtime) == 0
+    rc, exact = _run_cli(registry_path, runtime, *inbox_args, "--request-id", assessed,
+                         "--turn-instance-id", turn, cwd=project)
+    assert rc == 0 and exact["items"][0]["brief"] == brief
+
+
 def _configure_selected_todo_replan_fixture(
     project: Path,
     registry_path: Path,
