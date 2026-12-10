@@ -308,6 +308,29 @@ def test_ark_ma_http_client_clears_stale_requires_action_and_respects_timeout_en
         resp = adapter.start_turn("recover from stale requires_action", None)
         assert "RECOVERED_OK" in str(resp.get("message") or "")
         assert posted_types == ["user.interrupt", "user.message"]
+
+        unbounded_default = ArkMaChatAdapter.start(
+            work_dir=tmp_path,
+            resume_thread_id="sesn-unbounded-default",
+            client=client,
+            environ={
+                "LOOPX_ARK_MA_AGENT_ID": "agent-sh-2",
+                "LOOPX_ARK_MA_SELF_HOSTED_TOOLS": "1",
+            },
+        )
+        assert unbounded_default.timeout_sec is None
+
+        unbounded_zero = ArkMaChatAdapter.start(
+            work_dir=tmp_path,
+            resume_thread_id="sesn-unbounded-zero",
+            client=client,
+            timeout_sec=600.0,
+            environ={
+                "LOOPX_ARK_MA_AGENT_ID": "agent-sh-2",
+                "LOOPX_ARK_MA_TIMEOUT_SECONDS": "0",
+            },
+        )
+        assert unbounded_zero.timeout_sec is None
     finally:
         server.shutdown()
         server.server_close()

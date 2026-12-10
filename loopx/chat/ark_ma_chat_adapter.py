@@ -11,6 +11,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
+import math
 import os
 from pathlib import Path
 import shutil
@@ -127,13 +128,15 @@ def _resolve_timeout_seconds(default_timeout: float | None, environ: Mapping[str
     raw = str(environ.get(DEFAULT_ARK_MA_TIMEOUT_SECONDS_ENV) or "").strip()
     if not raw:
         return default_timeout
+    if raw.lower() in {"0", "none", "off", "false", "unlimited", "unbounded"}:
+        return None
     try:
         parsed = float(raw)
     except ValueError:
         return default_timeout
-    if parsed <= 0:
-        return default_timeout
-    return min(3600.0, max(30.0, parsed))
+    if not math.isfinite(parsed) or parsed <= 0:
+        return None
+    return max(30.0, parsed)
 
 
 @dataclass
@@ -146,7 +149,7 @@ class ArkMaChatAdapter:
     environment_id: str | None = None
     vault_ids: tuple[str, ...] = ()
     context_summary: str = ""
-    timeout_sec: float | None = 600.0
+    timeout_sec: float | None = None
     client: ArkMaClient | None = None
     self_hosted_tools: bool = False
     adapter_kind: str = ARK_MA_CHAT_ADAPTER_KIND
@@ -187,7 +190,7 @@ class ArkMaChatAdapter:
         ark_agent_id: str | None = None,
         environment_id: str | None = None,
         vault_ids: Sequence[str] | None = None,
-        timeout_sec: float | None = 600.0,
+        timeout_sec: float | None = None,
         client: ArkMaClient | None = None,
         self_hosted_tools: bool | None = None,
         environ: Mapping[str, str] | None = None,

@@ -819,7 +819,7 @@ class ArkMaHttpClient:
         on_event: Callable[[dict[str, Any]], None] | None = None,
         cancel_event: threading.Event | None = None,
         tool_executor: Callable[[Mapping[str, Any], float | None], tuple[str, bool]] | None = None,
-        max_tool_rounds: int = 40,
+        max_tool_rounds: int | None = None,
     ) -> list[dict[str, Any]]:
         if timeout_seconds is not None and timeout_seconds <= 0:
             raise ArkMaClientError(
@@ -893,7 +893,7 @@ class ArkMaHttpClient:
             )
             terminal_seen = terminal_seen or batch_terminal
             if requires_action_ids and not saw_non_action_terminal and tool_executor is not None:
-                if tool_rounds >= max(1, max_tool_rounds):
+                if max_tool_rounds is not None and tool_rounds >= max(1, max_tool_rounds):
                     raise ArkMaClientError(
                         f"Ark MA self-hosted tool continuation exceeded max_tool_rounds ({max_tool_rounds})",
                         failure_kind="contract_rejected",
