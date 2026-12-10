@@ -205,3 +205,109 @@ def test_ark_ma_http_client_self_hosted_requires_action_continuation_and_permiss
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_ark_ma_http_client_clears_stale_requires_action_and_respects_timeout_env(tmp_path: Path) -> None:
+    posted_types: list[str] = []
+    events: list[dict[str, Any]] = [
+        {
+            "id": "sevt-stale-ra",
+            "type": "session.status_idle",
+            "stop_reason": {"type": "requires_action", "event_ids": ["call-old-orphaned"]},
+            "created_at": "2026-12-10T08:00:00Z",
+        }
+    ]
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+        def _json(self, code: int, payload: dict[str, Any]) -> None:
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self) -> None:  # noqa: N802
+            parsed = urlparse(self.path)
+            parts = [p for p in parsed.path.split("/") if p]
+            if len(parts) == 4 and parts[:3] == ["api", "v3", "sessions"]:
+                self._json(200, {"id": parts[3], "status": "idle"})
+                return
+            if len(parts) == 5 and parts[:3] == ["api", "v3", "sessions"] and parts[4] == "events":
+                qs = parse_qs(parsed.query)
+                data = list(reversed(events)) if qs.get("order", ["asc"])[0] == "desc" else list(events)
+                limit = int(qs.get("limit", ["50"])[0])
+                self._json(200, {"data": data[:limit], "next_page": None})
+                return
+            self._json(404, {"error": "not found"})
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length") or "0")
+            payload = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+            parts = [p for p in urlparse(self.path).path.split("/") if p]
+            if parts == ["api", "v3", "sessions"]:
+                self._json(200, {"id": "sesn-sh-stale", "status": "idle"})
+                return
+            ev0 = payload["events"][0]
+            ev_type = ev0["type"]
+            posted_types.append(ev_type)
+            if ev_type == "user.interrupt":
+                events.extend(
+                    [
+                        {"id": "sevt-int-1", "type": "user.interrupt", "created_at": "2026-12-10T08:01:00Z"},
+                        {
+                            "id": "sevt-int-idle",
+                            "type": "session.status_idle",
+                            "stop_reason": {"type": "end_turn"},
+                            "created_at": "2026-12-10T08:01:01Z",
+                        },
+                    ]
+                )
+                self._json(200, {"data": [{"id": "sevt-int-1", "type": "user.interrupt"}]})
+                return
+            if ev_type == "user.message":
+                events.extend(
+                    [
+                        {"id": "sevt-u-new", "type": "user.message", "content": ev0["content"], "created_at": "2026-12-10T08:02:00Z"},
+                        {"id": "sevt-m-new", "type": "agent.message", "content": [{"type": "text", "text": "RECOVERED_OK"}], "created_at": "2026-12-10T08:02:01Z"},
+                        {"id": "sevt-i-new", "type": "session.status_idle", "stop_reason": {"type": "end_turn"}, "created_at": "2026-12-10T08:02:02Z"},
+                    ]
+                )
+                self._json(200, {"data": [{"id": "sevt-u-new", "type": "user.message"}]})
+                return
+            self._json(404, {"error": "not found"})
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    host, port = server.server_address
+    try:
+        env = {
+            "LOOPX_ARK_MA_AGENT_ID": "agent-sh-2",
+            "LOOPX_ARK_MA_BASE_URL": f"http://{host}:{port}",
+            "ARK_API_KEY": "plat-secret-123456",
+            "LOOPX_ARK_MA_SELF_HOSTED_TOOLS": "1",
+            "LOOPX_ARK_MA_TIMEOUT_SECONDS": "1200",
+        }
+        client = ArkMaHttpClient(
+            base_url=f"http://{host}:{port}",
+            api_key_env="ARK_API_KEY",
+            poll_interval_seconds=0.02,
+            environ=env,
+        )
+        adapter = ArkMaChatAdapter.start(
+            work_dir=tmp_path,
+            resume_thread_id="sesn-sh-stale",
+            client=client,
+            environ=env,
+        )
+        assert adapter.timeout_sec == 1200.0
+        resp = adapter.start_turn("recover from stale requires_action", None)
+        assert "RECOVERED_OK" in str(resp.get("message") or "")
+        assert posted_types == ["user.interrupt", "user.message"]
+    finally:
+        server.shutdown()
+        server.server_close()

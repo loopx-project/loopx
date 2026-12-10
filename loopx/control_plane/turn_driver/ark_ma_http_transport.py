@@ -529,6 +529,46 @@ class ArkMaHttpClient:
             anchor_event_id=anchor_event_id,
         )
 
+    def interrupt_session(
+        self,
+        session_id: str,
+        *,
+        session_thread_id: str | None = None,
+        timeout_seconds: float = 5.0,
+    ) -> bool:
+        """Send a best-effort ``user.interrupt`` to clear a running turn or stale requires_action barrier."""
+        quoted = urllib.parse.quote(session_id, safe="")
+        event_item: dict[str, Any] = {"type": "user.interrupt"}
+        if session_thread_id and session_thread_id.strip():
+            event_item["session_thread_id"] = session_thread_id.strip()
+        req_id = f"loopx_int_{uuid.uuid4().hex[:14]}"
+        try:
+            self._request_json(
+                "POST",
+                f"/sessions/{quoted}/events",
+                body={"events": [event_item]},
+                extra_headers={"X-Client-Request-Id": req_id, "X-Request-Id": req_id},
+                timeout_seconds=max(1.0, timeout_seconds),
+            )
+            return True
+        except ArkMaClientError:
+            return False
+
+    @staticmethod
+    def _latest_event_is_requires_action(events: Sequence[Mapping[str, Any]]) -> bool:
+        if not events:
+            return False
+        first_ts = str(events[0].get("created_at") or "")
+        last_ts = str(events[-1].get("created_at") or "")
+        latest = events[-1] if (len(events) >= 2 and first_ts and last_ts and first_ts <= last_ts) else events[0]
+        ev_type = str(latest.get("type") or "").strip()
+        reason = latest.get("stop_reason")
+        return (
+            ev_type in {"session.status_idle", "session.thread_status_idle"}
+            and isinstance(reason, Mapping)
+            and str(reason.get("type") or "").strip() == "requires_action"
+        )
+
     def send_turn_events(
         self,
         *,
@@ -566,6 +606,21 @@ class ArkMaHttpClient:
             max_pages=1,
             deadline=deadline,
         )
+        if tool_executor is not None and self._latest_event_is_requires_action(prior_events):
+            if self.interrupt_session(
+                session_id,
+                session_thread_id=session_thread_id,
+                timeout_seconds=min(5.0, remaining() or 5.0),
+            ):
+                rem_wait = remaining()
+                if rem_wait is None or rem_wait > 0.2:
+                    time.sleep(min(0.25, rem_wait) if rem_wait is not None else 0.25)
+                prior_events = self._list_session_events(
+                    session_id,
+                    limit=5,
+                    max_pages=1,
+                    deadline=deadline,
+                )
         seen_ids: set[str] = {
             str(item.get("id")) for item in prior_events if isinstance(item.get("id"), str) and item.get("id")
         }
@@ -619,16 +674,23 @@ class ArkMaHttpClient:
 
         while True:
             if cancel_event is not None and cancel_event.is_set():
+                if tool_executor is not None:
+                    self.interrupt_session(session_id, session_thread_id=session_thread_id)
                 return collected
-            recent_events = self._list_session_events(
-                session_id,
-                stop_ids=seen_ids,
-                latest_prior_id=latest_prior_id if anchor_event_id is None else None,
-                anchor_event_id=anchor_event_id,
-                limit=50,
-                deadline=deadline,
-            )
-            remaining()
+            try:
+                recent_events = self._list_session_events(
+                    session_id,
+                    stop_ids=seen_ids,
+                    latest_prior_id=latest_prior_id if anchor_event_id is None else None,
+                    anchor_event_id=anchor_event_id,
+                    limit=50,
+                    deadline=deadline,
+                )
+                remaining()
+            except ArkMaClientError as exc:
+                if tool_executor is not None and exc.failure_kind == "executor_timeout":
+                    self.interrupt_session(session_id, session_thread_id=session_thread_id)
+                raise
             requires_action_ids: list[str] = []
             saw_non_action_terminal = False
             for item in recent_events:
@@ -688,8 +750,14 @@ class ArkMaHttpClient:
                 tool_results: list[dict[str, Any]] = []
                 for ev in pending_uses:
                     if cancel_event is not None and cancel_event.is_set():
+                        self.interrupt_session(session_id, session_thread_id=session_thread_id)
                         return collected
-                    rem_for_tool = remaining()
+                    try:
+                        rem_for_tool = remaining()
+                    except ArkMaClientError as exc:
+                        if exc.failure_kind == "executor_timeout":
+                            self.interrupt_session(session_id, session_thread_id=session_thread_id)
+                        raise
                     tid = str(ev["id"])
                     out_text, is_error = tool_executor(ev, rem_for_tool)
                     result_ev: dict[str, Any] = {
@@ -729,26 +797,48 @@ class ArkMaHttpClient:
                 terminal_seen = False
                 continue
             if terminal_seen:
-                remaining()
+                try:
+                    remaining()
+                except ArkMaClientError as exc:
+                    if tool_executor is not None and exc.failure_kind == "executor_timeout":
+                        self.interrupt_session(session_id, session_thread_id=session_thread_id)
+                    raise
                 return collected
-            session_state = self._request_json(
-                "GET",
-                f"/sessions/{quoted}",
-                deadline=deadline,
-            )
+            try:
+                session_state = self._request_json(
+                    "GET",
+                    f"/sessions/{quoted}",
+                    deadline=deadline,
+                )
+            except ArkMaClientError as exc:
+                if tool_executor is not None and exc.failure_kind == "executor_timeout":
+                    self.interrupt_session(session_id, session_thread_id=session_thread_id)
+                raise
             status = str(session_state.get("status") or "").strip().lower()
             if status == "idle" and any(
                 str(ev.get("type") or "").strip() in {"agent.message", "assistant.message", "session.error"}
                 for ev in collected
             ):
-                remaining()
+                try:
+                    remaining()
+                except ArkMaClientError as exc:
+                    if tool_executor is not None and exc.failure_kind == "executor_timeout":
+                        self.interrupt_session(session_id, session_thread_id=session_thread_id)
+                    raise
                 return collected
             if status in {"failed", "error", "terminated", "deleted"}:
                 raise ArkMaClientError(f"Ark MA session entered terminal status '{status}' during turn")
-            rem = remaining()
+            try:
+                rem = remaining()
+            except ArkMaClientError as exc:
+                if tool_executor is not None and exc.failure_kind == "executor_timeout":
+                    self.interrupt_session(session_id, session_thread_id=session_thread_id)
+                raise
             wait_for = min(poll_step, rem) if rem is not None else poll_step
             if cancel_event is not None:
                 if cancel_event.wait(timeout=wait_for):
+                    if tool_executor is not None:
+                        self.interrupt_session(session_id, session_thread_id=session_thread_id)
                     return collected
             else:
                 time.sleep(wait_for)

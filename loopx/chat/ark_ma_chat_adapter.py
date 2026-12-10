@@ -48,6 +48,7 @@ EventSink = Callable[[str, dict[str, Any]], None]
 ARK_MA_CHAT_AGENT_ID = ARK_MA_HOST_KIND
 ARK_MA_CHAT_ADAPTER_KIND = "ark_managed_agent"
 ARK_MA_CHAT_DISPLAY_NAME = "Ark Managed Agent"
+DEFAULT_ARK_MA_TIMEOUT_SECONDS_ENV = "LOOPX_ARK_MA_TIMEOUT_SECONDS"
 
 
 def _ark_ma_chat_error(
@@ -120,6 +121,19 @@ def _parse_vault_ids(raw: str | None) -> tuple[str, ...]:
     if not raw or not raw.strip():
         return ()
     return tuple(part.strip() for part in raw.split(",") if part.strip())
+
+
+def _resolve_timeout_seconds(default_timeout: float | None, environ: Mapping[str, str]) -> float | None:
+    raw = str(environ.get(DEFAULT_ARK_MA_TIMEOUT_SECONDS_ENV) or "").strip()
+    if not raw:
+        return default_timeout
+    try:
+        parsed = float(raw)
+    except ValueError:
+        return default_timeout
+    if parsed <= 0:
+        return default_timeout
+    return min(3600.0, max(30.0, parsed))
 
 
 @dataclass
@@ -208,7 +222,7 @@ class ArkMaChatAdapter:
             environment_id=resolved_env_id,
             vault_ids=resolved_vaults,
             context_summary=context_summary,
-            timeout_sec=timeout_sec,
+            timeout_sec=_resolve_timeout_seconds(timeout_sec, source),
             client=resolved_client,
             self_hosted_tools=(
                 bool(self_hosted_tools)
