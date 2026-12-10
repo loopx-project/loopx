@@ -263,10 +263,10 @@ def handle_heartbeat_prompt_command(
             from ..control_plane.heartbeat.budget import build_interface_budget
             from ..hosts.agy import ANTIGRAVITY_CONVERSATION_ID_ENV
             from ..hosts.agy.thread_activity import (
-                resolve_missing_antigravity_watchdogs_for_goal,
+                inspect_goal_antigravity_watchdog_health,
             )
 
-            missing_wds = resolve_missing_antigravity_watchdogs_for_goal(
+            wd_health = inspect_goal_antigravity_watchdog_health(
                 registry_goal,
                 goal_id=args.goal_id,
                 agent_id=effective_agent_id,
@@ -274,10 +274,17 @@ def handle_heartbeat_prompt_command(
                 cli_bin=args.cli_bin,
                 runtime_root=args.runtime_root,
             )
+            missing_wds = wd_health["missing"]
+            unknown_wds = wd_health["unknown"]
             if missing_wds:
                 wd = missing_wds[0]
+                prefix_label = (
+                    "Unloaded macOS LaunchAgent watchdog"
+                    if wd.get("written")
+                    else "Missing macOS LaunchAgent watchdog"
+                )
                 repair_line = (
-                    f"Missing macOS LaunchAgent watchdog (`{wd['expected_label']}`): "
+                    f"{prefix_label} (`{wd['expected_label']}`): "
                     f"run `{wd['repair_command']}` before ending this turn."
                 )
                 candidate_body = f"{payload['task_body']}\n\n{repair_line}"
@@ -302,6 +309,11 @@ def handle_heartbeat_prompt_command(
                 payload["antigravity_watchdog"] = {
                     "status": "missing_launchd_watchdog",
                     "missing": missing_wds,
+                }
+            elif unknown_wds:
+                payload["antigravity_watchdog"] = {
+                    "status": "readback_unknown",
+                    "unknown": unknown_wds,
                 }
         if args.bootstrap and payload.get("ok"):
             from ..control_plane.heartbeat.bootstrap_prompt import goal_bootstrap
