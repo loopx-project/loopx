@@ -354,6 +354,16 @@ def extract_codex_rollout_efficiency_metrics(
     }
 
 
+def _load_acceptance_tree_json(path: str | Path) -> dict[str, Any]:
+    tree_path = Path(path).expanduser().resolve()
+    if not tree_path.is_file():
+        raise FileNotFoundError(f"AcceptanceTree JSON file not found: {tree_path}")
+    parsed = json.loads(tree_path.read_text(encoding="utf-8"))
+    if not isinstance(parsed, dict):
+        raise ValueError("AcceptanceTree JSON must decode to a JSON object")
+    return parsed
+
+
 def build_acceptance_metric_efficiency_receipt(
     *,
     metric_node_id: str,
@@ -370,6 +380,9 @@ def build_acceptance_metric_efficiency_receipt(
     runner_strategy: str = "single_shot",
     relative_variance: float | None = None,
     prerequisite_gate_ids: Sequence[str] = (),
+    no_prerequisite_gates: bool = False,
+    acceptance_tree: Mapping[str, Any] | None = None,
+    acceptance_tree_path: str | Path | None = None,
     failing_gate_ids: Sequence[str] = (),
     gate_evaluations: Sequence[Mapping[str, Any]] = (),
     baseline_value: float | None = None,
@@ -379,6 +392,13 @@ def build_acceptance_metric_efficiency_receipt(
     """Build a content-addressed AcceptanceTree MetricNode efficiency receipt via TS owner."""
     if (efficiency is None) == (codex_rollout_path is None):
         raise ValueError("Provide exactly one of efficiency mapping or codex_rollout_path")
+    if acceptance_tree is not None and acceptance_tree_path is not None:
+        raise ValueError("Provide at most one of acceptance_tree or acceptance_tree_path")
+    resolved_tree: dict[str, Any] | None = None
+    if acceptance_tree is not None:
+        resolved_tree = dict(acceptance_tree)
+    elif acceptance_tree_path is not None:
+        resolved_tree = _load_acceptance_tree_json(acceptance_tree_path)
     resolved_efficiency = (
         dict(efficiency)
         if efficiency is not None
@@ -403,6 +423,7 @@ def build_acceptance_metric_efficiency_receipt(
         "runner_strategy": runner_strategy,
         "relative_variance": relative_variance,
         "prerequisite_gate_ids": list(prerequisite_gate_ids),
+        "no_prerequisite_gates": bool(no_prerequisite_gates),
         "failing_gate_ids": list(failing_gate_ids),
         "gate_evaluations": [dict(item) for item in gate_evaluations],
         "baseline_value": baseline_value,
@@ -410,6 +431,8 @@ def build_acceptance_metric_efficiency_receipt(
         "recorded_at": ts_text,
         "efficiency": resolved_efficiency,
     }
+    if resolved_tree is not None:
+        payload["acceptance_tree"] = resolved_tree
     try:
         result = effect_runtime_result(
             "benchmark.frontier_qualification",

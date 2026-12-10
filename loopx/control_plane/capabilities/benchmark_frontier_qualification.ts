@@ -71,6 +71,11 @@ export type MetricPointStatus = (typeof METRIC_POINT_STATUSES)[number];
 const GATE_EVALUATION_VERDICTS = ["passed", "failed", "unverified"] as const;
 type GateEvaluationVerdict = (typeof GATE_EVALUATION_VERDICTS)[number];
 
+type PrerequisiteInventoryState =
+  | "unverified"
+  | "verified_empty"
+  | "verified_non_empty";
+
 const STAGE1_PRIMITIVE_STATES = ["verified", "missing", "unknown"] as const;
 type Stage1PrimitiveState = (typeof STAGE1_PRIMITIVE_STATES)[number];
 
@@ -450,7 +455,7 @@ export function buildAcceptanceMetricEfficiencyReceipt(value: unknown): JsonObje
   const higherIsBetter = requireBoolean(request.higher_is_better, "higher_is_better");
   const turnIndex = requireNonNegativeSafeInt(request.turn_index, "turn_index");
   const candidateRef = requireNonEmptyString(request.candidate_ref, "candidate_ref").trim();
-  const acceptanceBasisRef = optionalTrimmedString(
+  const requestedBasisRef = optionalTrimmedString(
     request.acceptance_basis_ref,
     "acceptance_basis_ref",
   );
@@ -464,15 +469,134 @@ export function buildAcceptanceMetricEfficiencyReceipt(value: unknown): JsonObje
     request.relative_variance === undefined || request.relative_variance === null
       ? null
       : requireNonNegativeFinite(request.relative_variance, "relative_variance");
-  const prerequisiteGateIds = optionalStringArray(
+  const callerPrereqIds = optionalStringArray(
     request.prerequisite_gate_ids,
     "prerequisite_gate_ids",
   ).map((id) => validateCompactId(id, "prerequisite_gate_ids"));
+  const confirmedEmptyPrereqs =
+    request.no_prerequisite_gates === undefined || request.no_prerequisite_gates === null
+      ? false
+      : requireBoolean(request.no_prerequisite_gates, "no_prerequisite_gates");
+  if (confirmedEmptyPrereqs && callerPrereqIds.length > 0) {
+    throw new EffectRuntimeRequestError(
+      "no_prerequisite_gates cannot be combined with non-empty prerequisite_gate_ids",
+    );
+  }
   const explicitFailingGateIds = optionalStringArray(
     request.failing_gate_ids,
     "failing_gate_ids",
   ).map((id) => validateCompactId(id, "failing_gate_ids"));
-  const gateEvaluations = parseGateEvaluations(request.gate_evaluations);
+  const callerGateEvaluations = parseGateEvaluations(request.gate_evaluations);
+
+  let prerequisiteGateIds: string[] = callerPrereqIds;
+  let prerequisiteInventoryState: PrerequisiteInventoryState;
+  let treeDigest: string | null = null;
+  const treeDerivedEvaluations: NormalizedGateEvaluation[] = [];
+
+  if (request.acceptance_tree !== undefined && request.acceptance_tree !== null) {
+    const rawTree = requireJsonObject(request.acceptance_tree, "acceptance_tree");
+    const treeObj =
+      rawTree.tree !== undefined &&
+      rawTree.tree !== null &&
+      typeof rawTree.tree === "object" &&
+      !Array.isArray(rawTree.tree)
+        ? (rawTree.tree as JsonObject)
+        : rawTree;
+    treeDigest = optionalTrimmedString(
+      treeObj.digest ?? treeObj.basis_digest ?? null,
+      "acceptance_tree.digest",
+    );
+
+    let matchedMetricNode: JsonObject | null = null;
+    if (Array.isArray(treeObj.metrics)) {
+      for (const entry of treeObj.metrics) {
+        if (
+          entry !== null &&
+          typeof entry === "object" &&
+          !Array.isArray(entry) &&
+          (entry as JsonObject).id === metricNodeId
+        ) {
+          matchedMetricNode = entry as JsonObject;
+          break;
+        }
+      }
+    }
+
+    if (
+      matchedMetricNode !== null &&
+      Array.isArray(matchedMetricNode.prerequisite_gate_ids)
+    ) {
+      const treePrereqs = optionalStringArray(
+        matchedMetricNode.prerequisite_gate_ids,
+        "acceptance_tree.metrics[].prerequisite_gate_ids",
+      ).map((id) => validateCompactId(id, "prerequisite_gate_ids"));
+      if (confirmedEmptyPrereqs && treePrereqs.length > 0) {
+        throw new EffectRuntimeRequestError(
+          "no_prerequisite_gates contradicts non-empty AcceptanceTree prerequisite_gate_ids",
+        );
+      }
+      prerequisiteGateIds = Array.from(
+        new Set<string>([...treePrereqs, ...callerPrereqIds]),
+      );
+      prerequisiteInventoryState =
+        prerequisiteGateIds.length === 0 ? "verified_empty" : "verified_non_empty";
+    } else {
+      prerequisiteInventoryState = "unverified";
+    }
+
+    if (Array.isArray(treeObj.gates)) {
+      const callerEvaluatedIds = new Set(
+        callerGateEvaluations.map((ev) => ev.gate_id),
+      );
+      for (let idx = 0; idx < treeObj.gates.length; idx++) {
+        const gObj = requireJsonObject(
+          treeObj.gates[idx],
+          `acceptance_tree.gates[${idx}]`,
+        );
+        const gId = validateCompactId(
+          gObj.id,
+          `acceptance_tree.gates[${idx}].id`,
+        );
+        if (callerEvaluatedIds.has(gId)) {
+          continue;
+        }
+        const gVerdict = requireStringLiteral(
+          gObj.verdict ?? "unverified",
+          GATE_EVALUATION_VERDICTS,
+          `acceptance_tree.gates[${idx}].verdict`,
+        );
+        const verifiedCandidates = optionalStringArray(
+          gObj.verified_candidate_refs,
+          `acceptance_tree.gates[${idx}].verified_candidate_refs`,
+        );
+        const gCandidateRef = verifiedCandidates.includes(candidateRef)
+          ? candidateRef
+          : optionalTrimmedString(
+              gObj.verified_candidate_ref,
+              `acceptance_tree.gates[${idx}].verified_candidate_ref`,
+            );
+        const gBasisRef = optionalTrimmedString(
+          gObj.verified_basis_digest,
+          `acceptance_tree.gates[${idx}].verified_basis_digest`,
+        );
+        treeDerivedEvaluations.push({
+          gate_id: gId,
+          verdict: gVerdict,
+          candidate_ref: gCandidateRef,
+          acceptance_basis_ref: gBasisRef,
+        });
+      }
+    }
+  } else if (callerPrereqIds.length > 0) {
+    prerequisiteInventoryState = "verified_non_empty";
+  } else if (confirmedEmptyPrereqs) {
+    prerequisiteInventoryState = "verified_empty";
+  } else {
+    prerequisiteInventoryState = "unverified";
+  }
+
+  const acceptanceBasisRef = requestedBasisRef ?? treeDigest;
+  const gateEvaluations = [...treeDerivedEvaluations, ...callerGateEvaluations];
   const baselineValue =
     request.baseline_value === undefined || request.baseline_value === null
       ? null
@@ -596,8 +720,18 @@ export function buildAcceptanceMetricEfficiencyReceipt(value: unknown): JsonObje
   }
 
   const gateHoldReasons: string[] = [];
+  if (prerequisiteInventoryState === "unverified") {
+    gateHoldReasons.push("prerequisite_gate_inventory_unverified");
+  }
   if (acceptanceBasisRef === null) {
     gateHoldReasons.push("missing_acceptance_basis_ref");
+  }
+  if (
+    requestedBasisRef !== null &&
+    treeDigest !== null &&
+    requestedBasisRef !== treeDigest
+  ) {
+    gateHoldReasons.push("acceptance_basis_mismatch");
   }
   if (effectiveFailingGateIds.length > 0) {
     gateHoldReasons.push("prerequisite_gate_failed");
@@ -611,6 +745,7 @@ export function buildAcceptanceMetricEfficiencyReceipt(value: unknown): JsonObje
 
   const verifiedPassedSet = new Set(verifiedPassedGateIds);
   const prerequisiteGatesPassed =
+    prerequisiteInventoryState !== "unverified" &&
     gateHoldReasons.length === 0 &&
     prerequisiteGateIds.every((id) => verifiedPassedSet.has(id));
 
@@ -687,6 +822,7 @@ export function buildAcceptanceMetricEfficiencyReceipt(value: unknown): JsonObje
     unit,
     higher_is_better: higherIsBetter,
     acceptance_basis_ref: acceptanceBasisRef,
+    prerequisite_inventory_state: prerequisiteInventoryState,
     prerequisite_gate_ids: prerequisiteGateIds,
     verified_passed_gate_ids: verifiedPassedGateIds,
     missing_or_unverified_gate_ids: missingOrUnverifiedGateIds,

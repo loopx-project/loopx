@@ -495,6 +495,121 @@ class TestAcceptanceMetricEfficiencyReceipt:
         assert extracted["total_tokens"] == 23700
         assert extracted["duration_ms"] == pytest.approx(7500.0)
 
+    def test_distinguishes_absent_prerequisite_inventory_from_verified_empty_or_tree_inventory(
+        self, tmp_path: Path
+    ) -> None:
+        base_kwargs = {
+            "metric_node_id": "m_speedup",
+            "metric": "speedup",
+            "unit": "x",
+            "higher_is_better": True,
+            "turn_index": 1,
+            "candidate_ref": "commit:cand1",
+            "acceptance_basis_ref": "basis:digest1",
+            "value": 1.35,
+            "baseline_value": 1.0,
+            "previous_best_value": 1.1,
+            "recorded_at": "2026-12-10T21:00:00Z",
+            "efficiency": {
+                "cli_steps": 3,
+                "input_tokens": 5000,
+                "cached_input_tokens": 4000,
+                "output_tokens": 250,
+                "duration_ms": 1200.0,
+            },
+        }
+
+        # 1. Omitted prerequisite inventory stays diagnostic_only (never vacuously promoted):
+        absent = build_acceptance_metric_efficiency_receipt(**base_kwargs)
+        assert absent["prerequisite_inventory_state"] == "unverified"
+        assert "prerequisite_gate_inventory_unverified" in absent["gate_hold_reasons"]
+        assert absent["prerequisite_gates_passed"] is False
+        assert absent["ratchet_eligible"] is False
+        assert absent["metric_trajectory_point"]["status"] == "diagnostic_only"
+        assert (
+            absent["metric_trajectory_point"]["efficiency"][
+                "directional_gain_per_1k_tokens"
+            ]
+            is None
+        )
+
+        # 2. Explicitly attested empty prerequisite inventory promotes cleanly:
+        verified_empty = build_acceptance_metric_efficiency_receipt(
+            **base_kwargs,
+            no_prerequisite_gates=True,
+        )
+        assert verified_empty["prerequisite_inventory_state"] == "verified_empty"
+        assert verified_empty["prerequisite_gates_passed"] is True
+        assert verified_empty["ratchet_eligible"] is True
+        assert verified_empty["metric_trajectory_point"]["status"] == "promoted"
+
+        # 3. Contradictory no_prerequisite_gates + non-empty prerequisite_gate_ids fails closed:
+        with pytest.raises(ValueError, match="no_prerequisite_gates"):
+            build_acceptance_metric_efficiency_receipt(
+                **base_kwargs,
+                prerequisite_gate_ids=["gate.oracle"],
+                no_prerequisite_gates=True,
+            )
+
+        # 4. AcceptanceTree JSON supplies authoritative non-empty & empty prerequisite inventories:
+        tree_file = tmp_path / "acceptance_tree.json"
+        tree_doc = {
+            "schema_version": "loopx_goal_acceptance_tree_v0",
+            "goal_id": "g-bench",
+            "digest": "basis:digest1",
+            "gates": [
+                {
+                    "id": "gate.oracle",
+                    "kind": "gate",
+                    "verdict": "passed",
+                    "verified_candidate_ref": "commit:cand1",
+                    "verified_basis_digest": "basis:digest1",
+                }
+            ],
+            "metrics": [
+                {
+                    "id": "m_speedup",
+                    "kind": "metric",
+                    "prerequisite_gate_ids": ["gate.oracle"],
+                },
+                {
+                    "id": "m_raw_throughput",
+                    "kind": "metric",
+                    "prerequisite_gate_ids": [],
+                },
+            ],
+        }
+        tree_file.write_text(json.dumps(tree_doc), encoding="utf-8")
+
+        from_tree_promoted = build_acceptance_metric_efficiency_receipt(
+            **base_kwargs,
+            acceptance_tree_path=tree_file,
+        )
+        assert from_tree_promoted["prerequisite_inventory_state"] == "verified_non_empty"
+        assert from_tree_promoted["verified_passed_gate_ids"] == ["gate.oracle"]
+        assert from_tree_promoted["ratchet_eligible"] is True
+        assert from_tree_promoted["metric_trajectory_point"]["status"] == "promoted"
+
+        # Empty prerequisite_gate_ids confirmed directly by AcceptanceTree:
+        empty_in_tree_kwargs = {**base_kwargs, "metric_node_id": "m_raw_throughput"}
+        from_tree_empty = build_acceptance_metric_efficiency_receipt(
+            **empty_in_tree_kwargs,
+            acceptance_tree_path=tree_file,
+        )
+        assert from_tree_empty["prerequisite_inventory_state"] == "verified_empty"
+        assert from_tree_empty["ratchet_eligible"] is True
+        assert from_tree_empty["metric_trajectory_point"]["status"] == "promoted"
+
+        # Missing MetricNode in AcceptanceTree stays unverified / diagnostic_only:
+        unknown_node_kwargs = {**base_kwargs, "metric_node_id": "m_unlisted"}
+        from_tree_missing = build_acceptance_metric_efficiency_receipt(
+            **unknown_node_kwargs,
+            acceptance_tree_path=tree_file,
+        )
+        assert from_tree_missing["prerequisite_inventory_state"] == "unverified"
+        assert from_tree_missing["ratchet_eligible"] is False
+        assert from_tree_missing["metric_trajectory_point"]["status"] == "diagnostic_only"
+
 
 class TestStage2CleanSlateReadinessAudit:
     def test_blocks_when_runtime_lacks_stage1_primitives_while_reporting_workspace_clean(
@@ -663,7 +778,84 @@ class TestStage2CleanSlateReadinessAudit:
             assert no_effort_cli.returncode == 1
             assert json.loads(no_effort_cli.stdout)["rejection_code"] == "missing_frontier_reasoning_effort"
 
-        # 2. CLI metric-efficiency-receipt keeps unevaluated gate diagnostic_only and promotes only on full match:
+        # 2. CLI metric-efficiency-receipt keeps absent prerequisite inventory AND unevaluated gate diagnostic_only,
+        # while promoting verified empty (--no-prerequisite-gates) or complete passed gate match:
+        absent_inventory_cli = subprocess.run(
+            [
+                *cmd_base,
+                "metric-efficiency-receipt",
+                "--metric-node-id",
+                "m1",
+                "--metric",
+                "speedup",
+                "--unit",
+                "x",
+                "--higher-is-better",
+                "--turn-index",
+                "1",
+                "--candidate-ref",
+                "cand:1",
+                "--acceptance-basis-ref",
+                "basis:1",
+                "--value",
+                "1.5",
+                "--cli-steps",
+                "3",
+                "--input-tokens",
+                "1000",
+                "--output-tokens",
+                "200",
+                "--duration-ms",
+                "500",
+            ],
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        absent_payload = json.loads(absent_inventory_cli.stdout)
+        assert absent_payload["prerequisite_inventory_state"] == "unverified"
+        assert "prerequisite_gate_inventory_unverified" in absent_payload["gate_hold_reasons"]
+        assert absent_payload["ratchet_eligible"] is False
+        assert absent_payload["metric_trajectory_point"]["status"] == "diagnostic_only"
+
+        verified_empty_cli = subprocess.run(
+            [
+                *cmd_base,
+                "metric-efficiency-receipt",
+                "--metric-node-id",
+                "m1",
+                "--metric",
+                "speedup",
+                "--unit",
+                "x",
+                "--higher-is-better",
+                "--turn-index",
+                "1",
+                "--candidate-ref",
+                "cand:1",
+                "--acceptance-basis-ref",
+                "basis:1",
+                "--value",
+                "1.5",
+                "--no-prerequisite-gates",
+                "--cli-steps",
+                "3",
+                "--input-tokens",
+                "1000",
+                "--output-tokens",
+                "200",
+                "--duration-ms",
+                "500",
+            ],
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        verified_empty_payload = json.loads(verified_empty_cli.stdout)
+        assert verified_empty_payload["prerequisite_inventory_state"] == "verified_empty"
+        assert verified_empty_payload["ratchet_eligible"] is True
+        assert verified_empty_payload["metric_trajectory_point"]["status"] == "promoted"
+
         unevaluated_cli = subprocess.run(
             [
                 *cmd_base,

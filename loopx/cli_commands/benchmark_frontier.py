@@ -113,7 +113,18 @@ def register_benchmark_frontier_commands(
         default="single_shot",
     )
     receipt.add_argument("--relative-variance", type=float, default=None)
+    receipt.add_argument(
+        "--acceptance-tree-json",
+        type=Path,
+        default=None,
+        help="Optional AcceptanceTree JSON file providing the authoritative MetricNode prerequisite GateNode inventory and basis digest.",
+    )
     receipt.add_argument("--prerequisite-gate-id", action="append", default=[])
+    receipt.add_argument(
+        "--no-prerequisite-gates",
+        action="store_true",
+        help="Explicitly attest that the MetricNode has an empty prerequisite GateNode inventory (omitting prerequisite inventory stays diagnostic_only).",
+    )
     receipt.add_argument("--failing-gate-id", action="append", default=[])
     receipt.add_argument(
         "--passed-gate-id",
@@ -233,6 +244,8 @@ def handle_benchmark_frontier_command(
                 runner_strategy=args.runner_strategy,
                 relative_variance=args.relative_variance,
                 prerequisite_gate_ids=args.prerequisite_gate_id,
+                no_prerequisite_gates=args.no_prerequisite_gates,
+                acceptance_tree_path=args.acceptance_tree_json,
                 failing_gate_ids=args.failing_gate_id,
                 gate_evaluations=gate_evaluations,
                 baseline_value=args.baseline_value,
@@ -272,6 +285,8 @@ def handle_benchmark_frontier_command(
                 runner_strategy=args.runner_strategy,
                 relative_variance=args.relative_variance,
                 prerequisite_gate_ids=args.prerequisite_gate_id,
+                no_prerequisite_gates=args.no_prerequisite_gates,
+                acceptance_tree_path=args.acceptance_tree_json,
                 failing_gate_ids=args.failing_gate_id,
                 gate_evaluations=gate_evaluations,
                 baseline_value=args.baseline_value,
