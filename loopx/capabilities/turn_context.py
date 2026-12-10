@@ -80,16 +80,29 @@ def attach_turn_context(
     if anti_entropy.readback_slots:
         registrations.append(anti_entropy)
     resolved_runtime_root: Path | None = None
-    if resolved_strategy.get("mode") == "auto" or (
-        isinstance(resolved_research, Mapping) and resolved_research.get("enabled") is True
-    ):
-        resolved_runtime_root = (
-            runtime_root
-            if runtime_root is not None
-            else resolve_status_projection_cache_runtime_root(
+    if runtime_root is not None:
+        resolved_runtime_root = runtime_root
+    else:
+        try:
+            resolved_runtime_root = resolve_status_projection_cache_runtime_root(
                 registry_path=registry_path, runtime_root_override=None,
             )
+        except (OSError, ValueError):
+            resolved_runtime_root = None
+    if resolved_runtime_root is not None:
+        from ..extensions.openviking_managed_turn.turn_hooks import (
+            openviking_turn_context_registration,
         )
+
+        ov_hook = openviking_turn_context_registration(
+            payload,
+            runtime_root=resolved_runtime_root,
+            goal_id=goal_id,
+            agent_id=agent_id,
+            decision=decision,
+        )
+        if ov_hook.readback_slots:
+            registrations.append(ov_hook)
     if resolved_strategy.get("mode") == "auto" and resolved_runtime_root is not None:
         context_strategy = context_strategy_turn_registration(
             payload,
@@ -159,16 +172,28 @@ def configured_post_settlement(
     if memory_reg is not None:
         registrations.append(memory_reg)
     resolved_runtime_root: Path | None = None
-    if resolved_strategy.get("mode") == "auto" or (
-        isinstance(resolved_research, Mapping) and resolved_research.get("enabled") is True
-    ):
-        resolved_runtime_root = (
-            runtime_root
-            if runtime_root is not None
-            else resolve_status_projection_cache_runtime_root(
+    if runtime_root is not None:
+        resolved_runtime_root = runtime_root
+    else:
+        try:
+            resolved_runtime_root = resolve_status_projection_cache_runtime_root(
                 registry_path=registry_path, runtime_root_override=None,
             )
+        except (OSError, ValueError):
+            resolved_runtime_root = None
+    if resolved_runtime_root is not None:
+        from ..extensions.openviking_managed_turn.turn_hooks import (
+            openviking_settlement_registration,
         )
+
+        ov_reg = openviking_settlement_registration(
+            payload,
+            runtime_root=resolved_runtime_root,
+            goal_id=goal_id,
+            agent_id=agent_id,
+        )
+        if ov_reg is not None:
+            registrations.append(ov_reg)
     if resolved_strategy.get("mode") == "auto" and resolved_runtime_root is not None:
         strategy_reg = context_strategy_settlement_registration(
             payload,

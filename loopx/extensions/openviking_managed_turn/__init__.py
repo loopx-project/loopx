@@ -17,6 +17,10 @@ from .runtime import (
     scrub_openviking_environment,
     sync_managed_turn_memory,
 )
+from .turn_hooks import (
+    openviking_settlement_registration,
+    openviking_turn_context_registration,
+)
 
 __all__ = [
     "OPENVIKING_MANAGED_TURN_NAMESPACE",
@@ -28,6 +32,8 @@ __all__ = [
     "load_openviking_managed_turn_credentials",
     "normalize_openviking_managed_turn_configuration",
     "openviking_managed_turn_machine_configuration_namespace",
+    "openviking_settlement_registration",
+    "openviking_turn_context_registration",
     "recall_managed_turn_memory",
     "scrub_openviking_environment",
     "sync_managed_turn_memory",

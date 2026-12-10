@@ -306,6 +306,7 @@ def sync_managed_turn_memory(
                 "ov_session_id": ov_session_id,
                 "appended": appended,
                 "committed": committed,
+                "external_writes_performed": bool(appended > 0 or committed),
                 "memory_types": list(OV_MANAGED_TURN_MEMORY_TYPES),
             }
     except (OpenVikingTransportError, OSError, ValueError):

@@ -312,3 +312,148 @@ def test_openviking_managed_turn_loopback_vika_lifecycle_and_fail_open(tmp_path:
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_openviking_plugin_unifies_turn_context_post_settlement_and_quota_spend(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+    from loopx.capabilities.turn_context import attach_turn_context, configured_post_settlement
+    from loopx.cli_commands.quota_reward_memory import attach_reward_memory_ingest_after_spend
+
+    clear_managed_turn_memory_cache()
+    seen_sessions: list[str] = []
+    seen_messages: list[tuple[str, dict[str, Any]]] = []
+    seen_searches: list[dict[str, Any]] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+        def _json(self, code: int, payload: dict[str, Any]) -> None:
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self) -> None:  # noqa: N802
+            parsed = urlparse(self.path)
+            if parsed.path == "/health":
+                self._json(200, {"status": "ok", "account_id": "acct-unified", "user_id": "owner"})
+                return
+            if parsed.path == "/api/v1/fs/ls":
+                self._json(200, {"result": []})
+                return
+            self._json(404, {"error": "not found"})
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length") or "0")
+            body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+            parsed = urlparse(self.path)
+            if parsed.path == "/api/v1/sessions":
+                seen_sessions.append(str(body["session_id"]))
+                self._json(200, {"result": {"session_id": body["session_id"]}})
+                return
+            if parsed.path.endswith("/messages"):
+                seen_messages.append((parsed.path, body))
+                self._json(200, {"result": {"ok": True}})
+                return
+            if parsed.path == "/api/v1/search/search":
+                seen_searches.append(body)
+                self._json(
+                    200,
+                    {
+                        "result": {
+                            "entries": [
+                                {"uri": "viking://user/memories/events/q1.md", "abstract": "Unified memory hit."}
+                            ]
+                        }
+                    },
+                )
+                return
+            self._json(404, {"error": "not found"})
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    host, port = server.server_address
+    try:
+        _write_machine_config(tmp_path)
+        _write_credentials(tmp_path, service_url=f"http://{host}:{port}", account_id="acct-unified")
+        registry_path = tmp_path / "registry.json"
+        registry_path.write_text(json.dumps({"goals": {}}), encoding="utf-8")
+
+        # 1. Attached + quota spend syncs into the shared quota:<goal>:<agent> OV session.
+        spend_payload: dict[str, Any] = {"ok": True}
+        readback = SimpleNamespace(
+            identity=SimpleNamespace(
+                value=SimpleNamespace(
+                    goal_id="g-uni",
+                    agent_id="a-uni",
+                    todo_id="todo_1",
+                    turn_instance_id="turn_q1",
+                    effect_id="eff_q1",
+                )
+            ),
+            writeback_event={"summary": "Finished attached quota milestone.", "details": {}},
+            writeback=SimpleNamespace(failure=None),
+            spend=SimpleNamespace(failure=None),
+        )
+        attach_reward_memory_ingest_after_spend(
+            spend_payload,
+            execute=True,
+            runtime_root=tmp_path,
+            registry_path=registry_path,
+            readback=readback,  # type: ignore[arg-type]
+        )
+        assert spend_payload["openviking_memory_sync"]["status"] == "synced"
+        quota_ov_sid = spend_payload["openviking_memory_sync"]["ov_session_id"]
+        assert seen_sessions == [quota_ov_sid]
+
+        # 2. Attached + quota should-run / turn plan recalls from that exact OV session via attach_turn_context.
+        plan_payload: dict[str, Any] = {
+            "selected_todo": {"todo_id": "todo_2", "title": "Follow up on unified milestone"},
+        }
+        attach_turn_context(
+            plan_payload,
+            registry_path=registry_path,
+            goal_id="g-uni",
+            agent_id="a-uni",
+            decision=plan_payload,
+            turn_instance_id="turn_q2",
+            runtime_root=tmp_path,
+            context_strategy_config={"mode": "off"},
+            research_mode_config={"enabled": False},
+        )
+        assert seen_searches and seen_searches[-1]["session_id"] == quota_ov_sid
+        assert plan_payload.get("openviking_memory", {}).get("status") == "recalled"
+        assert "Unified memory hit." in str(plan_payload.get("openviking_memory", {}).get("advisory_recall") or "")
+
+        # 3. Managed turn run-once post-settlement syncs into its native_session_id OV epoch.
+        turn_plan = {
+            "turn_key": "tk-managed-1",
+            "session": {"native_session_id": "native-sess-99"},
+            "work_contract": {"primary_action": "Execute managed turn work"},
+        }
+        post = configured_post_settlement(
+            turn_plan,
+            registry_path=registry_path,
+            goal_id="g-uni",
+            agent_id="a-uni",
+            runtime_root=tmp_path,
+            context_strategy_config={"mode": "off"},
+            research_mode_config={"enabled": False},
+        )
+        assert post is not None
+        receipt = post(
+            turn_plan,
+            {"turn_key": "tk-managed-1", "result_kind": "validated_progress", "summary": "Managed turn complete."},
+            {},
+        )
+        ov_hook_receipt = receipt["results"]["openviking-managed-turn.settlement"]
+        assert ov_hook_receipt["status"] == "synced"
+        assert receipt["external_writes_performed"] is True
+        assert ov_hook_receipt["ov_session_id"] != quota_ov_sid
+    finally:
+        server.shutdown()
+        server.server_close()
