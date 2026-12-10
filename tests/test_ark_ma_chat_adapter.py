@@ -545,3 +545,79 @@ def test_managed_inbox_steering_queues_mentions_for_ark_managed_agent(
     assert len(delivered_receipts) == 1
     assert "队列" in delivered_receipts[0]["text"]
     assert delivered_receipts[0]["finalize_reactions"] is False
+
+
+def test_ark_ma_http_client_enforces_shared_monotonic_deadline_across_pagination(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from loopx.control_plane.turn_driver import ark_ma_http_transport as transport_mod
+
+    now = [0.0]
+    observed_timeouts: list[float] = []
+    post_calls: list[str] = []
+
+    class _FakeResponse:
+        def __init__(self, payload: dict[str, Any]) -> None:
+            self._raw = json.dumps(payload).encode("utf-8")
+
+        def read(self) -> bytes:
+            return self._raw
+
+        def __enter__(self) -> "_FakeResponse":
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+    pages = [
+        {"data": [{"id": "ev-3", "type": "agent.message"}], "next_page": "p2"},
+        {"data": [{"id": "ev-2", "type": "agent.message"}], "next_page": "p3"},
+        {"data": [{"id": "ev-1", "type": "agent.message"}], "next_page": None},
+    ]
+    page_idx = [0]
+
+    def fake_urlopen(req: Any, timeout: float = 0.0) -> _FakeResponse:
+        observed_timeouts.append(round(timeout, 2))
+        if req.get_method() == "POST":
+            post_calls.append(req.full_url)
+            return _FakeResponse({"data": [{"id": "sevt-anchor", "type": "user.message"}]})
+        now[0] += 0.45
+        idx = min(page_idx[0], len(pages) - 1)
+        page_idx[0] += 1
+        return _FakeResponse(pages[idx])
+
+    monkeypatch.setattr(transport_mod.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(transport_mod.urllib.request, "urlopen", fake_urlopen)
+
+    client = ArkMaHttpClient(
+        base_url="https://example.invalid",
+        api_key_env="ARK_API_KEY",
+        environ={"ARK_API_KEY": "plat-key-secret-abcdef"},
+    )
+
+    # Within budget: 3 pages take 1.35s total under a 2.0s deadline, with strictly decreasing budgets.
+    items = client._list_session_events("sesn-1", max_pages=10, timeout_seconds=2.0)
+    assert len(items) == 3
+    assert observed_timeouts == [2.0, 1.55, 1.1]
+
+    # Across-page deadline expiry: under 1.0s budget, page 1 (0.45s) + page 2 (0.45s) + page 3 (0.45s -> 1.35s)
+    # must pass strictly decreasing budgets (1.0, 0.55, 0.1) and expire before any further page or POST.
+    now[0] = 0.0
+    page_idx[0] = 0
+    observed_timeouts.clear()
+    pages[2]["next_page"] = "p4"
+    with pytest.raises(ArkMaClientError) as exc_info:
+        client._list_session_events("sesn-1", max_pages=10, timeout_seconds=1.0)
+    assert exc_info.value.failure_kind == "executor_timeout"
+    assert observed_timeouts == [1.0, 0.55, 0.1]
+    assert post_calls == []
+
+    # Full send_turn_events: if initial prior_events scan consumes the entire deadline, ZERO POSTs occur.
+    now[0] = 0.0
+    page_idx[0] = 0
+    observed_timeouts.clear()
+    with pytest.raises(ArkMaClientError) as send_exc:
+        client.send_turn_events(session_id="sesn-1", text="hello", timeout_seconds=0.4)
+    assert send_exc.value.failure_kind == "executor_timeout"
+    assert observed_timeouts == [0.4]
+    assert post_calls == []
