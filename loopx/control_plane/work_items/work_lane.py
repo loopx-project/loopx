@@ -1,9 +1,9 @@
 from __future__ import annotations
 
-import re
 from dataclasses import dataclass
 from typing import Any, TypeGuard
 
+from ..content_digest import ENVELOPED_SHA256_PATTERN
 from ..effect_program import ReceiptBoundMonitorPhase
 from ..todos.contract import TODO_TASK_CLASS_MONITOR, normalize_todo_id
 from ..todos.todo_semantics import todo_priority_label, todo_priority_rank
@@ -436,7 +436,7 @@ def operator_inbox_material_review_due_work_lane_contract(
     drain_command = str(inbox.get("drain_command") or "").strip()
     material_page = urgency.get("material_review_page_ref")
     if material_page is not None:
-        if not isinstance(material_page, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", material_page):
+        if not isinstance(material_page, str) or not ENVELOPED_SHA256_PATTERN.fullmatch(material_page):
             raise ValueError("invalid material review page reference")
         if drain_command:
             drain_command += f" --expect-material-page {material_page}"

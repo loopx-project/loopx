@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from html.parser import HTMLParser
 from typing import Any
 
+from ...control_plane.content_digest import ENVELOPED_SHA256_PATTERN
 from ...public_safe_text import (
     CATEGORY_LOCAL_PATH,
     TEXT_OWNER_CATEGORIES,
@@ -36,7 +37,6 @@ AUTHOR_OWNED_REQUEST_CHANGES_FALLBACK_TITLE = (
 )
 REVIEWER_DECLARATION_SOURCES = ("runtime_reported", "self_reported")
 REVIEW_PROFILE_DIGEST_MARKER = "Review profile digest:"
-_REVIEW_PROFILE_DIGEST_VALUE = re.compile(r"^sha256:[0-9a-f]{64}$")
 _REVIEW_PROFILE_DIGEST_LINE = re.compile(
     r"(?i)^(?:[-*]\s+)?(?:review\s+)?profile\s+digest\s*:\s*(.+?)\s*$"
 )
@@ -113,7 +113,7 @@ def parse_published_review_profile_digest(body: str) -> PublishedReviewProfileDi
     if len(values) > 1:
         return PublishedReviewProfileDigest(status="ambiguous", digest=None)
     candidate = values[0]
-    if not _REVIEW_PROFILE_DIGEST_VALUE.fullmatch(candidate):
+    if not ENVELOPED_SHA256_PATTERN.fullmatch(candidate):
         return PublishedReviewProfileDigest(status="invalid", digest=None)
     return PublishedReviewProfileDigest(status="bound", digest=candidate)
 
