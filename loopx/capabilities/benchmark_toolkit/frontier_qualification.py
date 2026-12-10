@@ -64,6 +64,9 @@ class FrontierModelQualificationError(ValueError):
 
 
 def _parse_iso_epoch_ms(value: object) -> float | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        num = float(value)
+        return num if num > 0 else None
     if not isinstance(value, str) or not value.strip():
         return None
     text = value.strip()
@@ -168,14 +171,18 @@ def extract_codex_rollout_efficiency_metrics(
     *,
     fallback_duration_ms: float | None = None,
 ) -> dict[str, Any]:
-    """Extract content-free CLI step count, token usage, and wall duration from a Codex JSONL rollout.
+    """Extract content-free CLI step count, token usage, and wall duration from a session rollout.
 
-    Supports both `codex exec --json` event streams (`item.completed` / `turn.completed`)
-    and persistent session rollouts (`response_item` / `event_msg` `token_count`).
+    Supports:
+    - `codex exec --json` event streams (`item.completed` / `turn.completed`)
+    - persistent Codex session rollouts (`response_item` / `event_msg` `token_count`)
+    - Pi session & RPC JSONL transcripts (`message` / `message_end` with `assistant` `toolCall`
+      blocks and `usage.{input, cacheRead, cacheWrite, output, reasoning, totalTokens}`,
+      normalizing `input_tokens = input + cacheRead + cacheWrite` identically to Workbench `piUsage`)
     """
     path = Path(rollout_path)
     if not path.is_file():
-        raise FileNotFoundError(f"Codex rollout file not found: {path}")
+        raise FileNotFoundError(f"Session rollout file not found: {path}")
 
     cli_steps = 0
     sum_exec_input = 0
@@ -185,9 +192,28 @@ def extract_codex_rollout_efficiency_metrics(
     sum_exec_reasoning = 0
     saw_exec_turn_completed = False
 
+    sum_pi_input = 0
+    sum_pi_cached = 0
+    sum_pi_cache_write = 0
+    sum_pi_output = 0
+    sum_pi_reasoning = 0
+    sum_pi_total = 0
+    sum_pi_duration_ms = 0.0
+    saw_pi_usage = False
+    seen_pi_reply_ids: set[str] = set()
+
     latest_cumulative: dict[str, int] | None = None
     first_ts_ms: float | None = None
     last_ts_ms: float | None = None
+
+    def _observe_ts(candidate: object) -> None:
+        nonlocal first_ts_ms, last_ts_ms
+        ts_ms = _parse_iso_epoch_ms(candidate)
+        if ts_ms is not None:
+            if first_ts_ms is None or ts_ms < first_ts_ms:
+                first_ts_ms = ts_ms
+            if last_ts_ms is None or ts_ms > last_ts_ms:
+                last_ts_ms = ts_ms
 
     with path.open("r", encoding="utf-8") as stream:
         for raw_line in stream:
@@ -198,12 +224,7 @@ def extract_codex_rollout_efficiency_metrics(
             if not isinstance(event, Mapping):
                 continue
 
-            ts_ms = _parse_iso_epoch_ms(event.get("timestamp"))
-            if ts_ms is not None:
-                if first_ts_ms is None or ts_ms < first_ts_ms:
-                    first_ts_ms = ts_ms
-                if last_ts_ms is None or ts_ms > last_ts_ms:
-                    last_ts_ms = ts_ms
+            _observe_ts(event.get("timestamp"))
 
             ev_type = event.get("type")
             if ev_type == "item.completed":
@@ -243,6 +264,43 @@ def extract_codex_rollout_efficiency_metrics(
                                 )
                             ),
                         }
+            elif ev_type in ("message", "message_end"):
+                msg = event.get("message")
+                if isinstance(msg, Mapping):
+                    _observe_ts(msg.get("timestamp"))
+                    if msg.get("role") == "assistant":
+                        reply_key = str(msg.get("responseId") or event.get("id") or "")
+                        if reply_key and reply_key in seen_pi_reply_ids:
+                            continue
+                        if reply_key:
+                            seen_pi_reply_ids.add(reply_key)
+                        content = msg.get("content")
+                        if isinstance(content, Sequence) and not isinstance(content, (str, bytes)):
+                            for block in content:
+                                if isinstance(block, Mapping) and block.get("type") == "toolCall":
+                                    cli_steps += 1
+                        dur = msg.get("durationMs")
+                        if isinstance(dur, (int, float)) and not isinstance(dur, bool) and dur > 0:
+                            sum_pi_duration_ms += float(dur)
+                        usage = msg.get("usage")
+                        if isinstance(usage, Mapping):
+                            saw_pi_usage = True
+                            raw_in = int(usage.get("input") or 0)
+                            cache_read = int(usage.get("cacheRead") or 0)
+                            cache_write = int(usage.get("cacheWrite") or 0)
+                            norm_in = raw_in + cache_read + cache_write
+                            out_tok = int(usage.get("output") or 0)
+                            reas_tok = int(usage.get("reasoning") or 0)
+                            tot_tok = max(
+                                norm_in + out_tok,
+                                int(usage.get("totalTokens") or 0),
+                            )
+                            sum_pi_input += norm_in
+                            sum_pi_cached += cache_read
+                            sum_pi_cache_write += cache_write
+                            sum_pi_output += out_tok
+                            sum_pi_reasoning += reas_tok
+                            sum_pi_total += tot_tok
 
     if latest_cumulative is not None:
         input_tokens = latest_cumulative["input_tokens"]
@@ -258,6 +316,13 @@ def extract_codex_rollout_efficiency_metrics(
         output_tokens = sum_exec_output
         reasoning_tokens = sum_exec_reasoning
         total_tokens = input_tokens + output_tokens
+    elif saw_pi_usage:
+        input_tokens = sum_pi_input
+        cached_tokens = min(input_tokens, sum_pi_cached)
+        cache_write_tokens = sum_pi_cache_write
+        output_tokens = sum_pi_output
+        reasoning_tokens = sum_pi_reasoning
+        total_tokens = max(input_tokens + output_tokens, sum_pi_total)
     else:
         input_tokens = 0
         cached_tokens = 0
@@ -266,7 +331,11 @@ def extract_codex_rollout_efficiency_metrics(
         reasoning_tokens = 0
         total_tokens = 0
 
-    if first_ts_ms is not None and last_ts_ms is not None and last_ts_ms >= first_ts_ms:
+    if first_ts_ms is not None and last_ts_ms is not None and last_ts_ms > first_ts_ms:
+        duration_ms = round(last_ts_ms - first_ts_ms, 3)
+    elif sum_pi_duration_ms > 0:
+        duration_ms = round(sum_pi_duration_ms, 3)
+    elif first_ts_ms is not None and last_ts_ms is not None and last_ts_ms >= first_ts_ms:
         duration_ms = round(last_ts_ms - first_ts_ms, 3)
     elif fallback_duration_ms is not None:
         duration_ms = float(fallback_duration_ms)

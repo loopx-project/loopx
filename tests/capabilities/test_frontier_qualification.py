@@ -100,6 +100,10 @@ class TestFrontierModelRoutingGuard:
             ("doubao-seed-2.1-turbo", "sub_frontier_tier_forbidden"),
             ("gpt-4o-mini", "sub_frontier_tier_forbidden"),
             ("claude-3-5-haiku", "sub_frontier_tier_forbidden"),
+            ("google-ai-ultra/gemini-3.5-flash-lite", "sub_frontier_tier_forbidden"),
+            ("google-ai-ultra/gemini-3.5-flash", "sub_frontier_tier_forbidden"),
+            ("google-ai-ultra/gemini-4-flash", "sub_frontier_tier_forbidden"),
+            ("gemini-2.5-flash", "sub_frontier_tier_forbidden"),
             ("deepseek-v4-pro", "regressed_v4_pro_model_forbidden"),
             ("deepseek-official/deepseek-v4-pro", "regressed_v4_pro_model_forbidden"),
             ("unlisted-custom-model-v1", "unrecognized_non_frontier_model"),
@@ -169,6 +173,9 @@ class TestFrontierModelRoutingGuard:
             ("doubao-seed-2.1-pro", "high", "doubao_frontier"),
             ("doubao-seed-evolving", "high", "doubao_frontier"),
             ("gemini-2.5-pro", "high", "google_frontier"),
+            ("google-ai-ultra/gemini-4-carbon", "high", "google_frontier"),
+            ("google-ai-ultra/gemini-4-hydrogen", "high", "google_frontier"),
+            ("google-ai-ultra/gemini-4-neon", "high", "google_frontier"),
         ],
     )
     def test_qualifies_frontier_reasoning_models(
@@ -408,6 +415,86 @@ class TestAcceptanceMetricEfficiencyReceipt:
         assert extracted["total_tokens"] == 15750
         assert extracted["duration_ms"] == pytest.approx(8500.0)
 
+    def test_extracts_pi_session_rollout_steps_normalized_cache_tokens_and_duration(
+        self, tmp_path: Path
+    ) -> None:
+        pi_rollout = tmp_path / "pi-session.jsonl"
+        events = [
+            {
+                "type": "session",
+                "id": "pi-sess-1",
+                "timestamp": "2026-12-10T15:00:00.000Z",
+                "cwd": "/tmp/clean",
+            },
+            {
+                "type": "message",
+                "id": "msg-user-1",
+                "timestamp": "2026-12-10T15:00:01.000Z",
+                "message": {"role": "user", "content": "Run benchmark probe"},
+            },
+            {
+                "type": "message",
+                "id": "msg-asst-1",
+                "timestamp": "2026-12-10T15:00:04.250Z",
+                "message": {
+                    "role": "assistant",
+                    "responseId": "resp-1",
+                    "provider": "google-ai-ultra",
+                    "model": "gemini-4-carbon",
+                    "durationMs": 3100,
+                    "content": [
+                        {"type": "thinking", "thinking": "Inspecting workspace"},
+                        {"type": "toolCall", "id": "tc-1", "name": "bash", "arguments": {}},
+                        {"type": "toolCall", "id": "tc-2", "name": "read", "arguments": {}},
+                    ],
+                    "usage": {
+                        "input": 2000,
+                        "cacheRead": 8000,
+                        "cacheWrite": 1000,
+                        "output": 400,
+                        "reasoning": 150,
+                        "totalTokens": 11400,
+                    },
+                },
+            },
+            {
+                "type": "message",
+                "id": "msg-asst-2",
+                "timestamp": "2026-12-10T15:00:07.500Z",
+                "message": {
+                    "role": "assistant",
+                    "responseId": "resp-2",
+                    "provider": "google-ai-ultra",
+                    "model": "gemini-4-carbon",
+                    "durationMs": 2800,
+                    "content": [
+                        {"type": "toolCall", "id": "tc-3", "name": "bash", "arguments": {}},
+                        {"type": "text", "text": "Done."},
+                    ],
+                    "usage": {
+                        "input": 1500,
+                        "cacheRead": 10500,
+                        "cacheWrite": 0,
+                        "output": 300,
+                        "reasoning": 100,
+                        "totalTokens": 12300,
+                    },
+                },
+            },
+        ]
+        pi_rollout.write_text("\n".join(json.dumps(e) for e in events) + "\n", encoding="utf-8")
+
+        extracted = extract_codex_rollout_efficiency_metrics(pi_rollout)
+        assert extracted["cli_steps"] == 3
+        # Normalized input = (2000+8000+1000) + (1500+10500+0) = 23000
+        assert extracted["input_tokens"] == 23000
+        assert extracted["cached_input_tokens"] == 18500
+        assert extracted["cache_write_input_tokens"] == 1000
+        assert extracted["output_tokens"] == 700
+        assert extracted["reasoning_output_tokens"] == 250
+        assert extracted["total_tokens"] == 23700
+        assert extracted["duration_ms"] == pytest.approx(7500.0)
+
 
 class TestStage2CleanSlateReadinessAudit:
     def test_blocks_when_runtime_lacks_stage1_primitives_while_reporting_workspace_clean(
@@ -473,6 +560,41 @@ class TestStage2CleanSlateReadinessAudit:
         assert ready_res["stage1_primitives_ready"] is True
         assert ready_res["ready"] is True
         assert ready_res["blocking_reasons"] == []
+
+        # Also accepts Stage-1C standalone leaf modules (`paired_abba.ts` + `out_of_tree_seal.ts`):
+        stage1c_cp = tmp_path / "stage1c_control_plane"
+        (stage1c_cp / "goals").mkdir(parents=True)
+        (stage1c_cp / "verify_tree").mkdir(parents=True)
+        (stage1c_cp / "capabilities").mkdir(parents=True)
+        (stage1c_cp / "goals" / "acceptance_tree.ts").write_text(
+            'export const GOAL_ACCEPTANCE_TREE_SCHEMA = "loopx_goal_acceptance_tree_v0";\n'
+            "export function normalizeGateNode(x: unknown): unknown { return x; }\n",
+            encoding="utf-8",
+        )
+        (stage1c_cp / "verify_tree" / "paired_abba.ts").write_text(
+            "export function runAdaptivePairedLeaf(x: unknown): unknown { return x; }\n",
+            encoding="utf-8",
+        )
+        (stage1c_cp / "verify_tree" / "out_of_tree_seal.ts").write_text(
+            "export function freezeOutOfTreeSeal(x: unknown): unknown { return x; }\n",
+            encoding="utf-8",
+        )
+        (stage1c_cp / "capabilities" / "benchmark_frontier_qualification.ts").write_text(
+            "export function buildAcceptanceMetricEfficiencyReceipt(x: unknown): unknown { return x; }\n",
+            encoding="utf-8",
+        )
+        stage1c_ready = audit_stage2_clean_slate_workspace(
+            workspace=clean_ws,
+            model_id="google-ai-ultra/gemini-4-carbon",
+            effort="high",
+            workload_class="multi_hop_cli",
+            goal_prompt="Deliver sub-15ms composable CLI trajectory search with exact provenance citations.",
+            runtime_control_plane_root=stage1c_cp,
+        )
+        assert stage1c_ready["workspace_clean"] is True
+        assert stage1c_ready["stage1_primitives_ready"] is True
+        assert stage1c_ready["ready"] is True
+        assert stage1c_ready["blocking_reasons"] == []
 
         # Dirty workspace with verified Stage-1 runtime -> workspace_clean=False, ready=False:
         (clean_ws / "triton_verify_pack.py").write_text("# forbidden prebaked\n", encoding="utf-8")

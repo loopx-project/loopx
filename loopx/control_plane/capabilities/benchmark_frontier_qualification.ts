@@ -105,6 +105,9 @@ const LEGACY_1017_PATTERNS: readonly RegExp[] = [
 const SUB_FRONTIER_TIER_PATTERN =
   /(?:^|[-_./:])(?:lite|mini|nano|turbo|haiku|small|free)(?:$|[-_./:])/i;
 
+const GEMINI_FLASH_SUB_FRONTIER_PATTERN =
+  /(?:^|\/)gemini-[a-z0-9.-]*-flash(?:$|[-_.])/i;
+
 const REGRESSED_V4_PRO_PATTERN =
   /(?:^|\/)deepseek-v4-pro(?:$|[-_.])/i;
 
@@ -149,7 +152,7 @@ const FRONTIER_FAMILY_MATCHERS: ReadonlyArray<{
     matches: (slug) =>
       /^gemini-(?:2\.5-pro|3(?:\.\d+)?-pro|4(?:[.-][a-z0-9]+)*)(?:$|[-_.])/.test(
         slug,
-      ),
+      ) && !/(?:^|[-_.])(?:flash|lite|nano)(?:$|[-_.])/.test(slug),
   },
 ];
 
@@ -320,10 +323,17 @@ export function qualifyFrontierModelRoute(value: unknown): JsonObject {
     );
   }
 
-  if (requireFrontier && inspectedTokens.some((tok) => SUB_FRONTIER_TIER_PATTERN.test(tok))) {
+  if (
+    requireFrontier &&
+    inspectedTokens.some(
+      (tok) =>
+        SUB_FRONTIER_TIER_PATTERN.test(tok) ||
+        GEMINI_FLASH_SUB_FRONTIER_PATTERN.test(tok),
+    )
+  ) {
     return deny(
       "sub_frontier_tier_forbidden",
-      "Sub-frontier lightweight tiers (lite/mini/nano/turbo/haiku/small/free) are forbidden on frontier evaluation workloads.",
+      "Sub-frontier lightweight tiers (lite/mini/nano/turbo/haiku/gemini-flash/small/free) are forbidden on frontier evaluation workloads.",
     );
   }
 
@@ -761,6 +771,43 @@ async function probeRuntimeStage1Primitives(
     } catch {
       pairedAbbaState = "unknown";
       outOfTreeSealState = "unknown";
+    }
+  }
+  if (pairedAbbaState !== "verified") {
+    const pairedAbbaPath = path.join(resolvedRoot, "verify_tree", "paired_abba.ts");
+    if (existsSync(pairedAbbaPath)) {
+      try {
+        const mod = (await import(pathToFileURL(pairedAbbaPath).href)) as Record<
+          string,
+          unknown
+        >;
+        pairedAbbaState =
+          typeof mod.runAdaptivePairedLeaf === "function" ||
+          typeof mod.runPairedAbbaRounds === "function"
+            ? "verified"
+            : "unknown";
+      } catch {
+        pairedAbbaState = "unknown";
+      }
+    }
+  }
+  if (outOfTreeSealState !== "verified") {
+    const outOfTreeSealPath = path.join(
+      resolvedRoot,
+      "verify_tree",
+      "out_of_tree_seal.ts",
+    );
+    if (existsSync(outOfTreeSealPath)) {
+      try {
+        const mod = (await import(pathToFileURL(outOfTreeSealPath).href)) as Record<
+          string,
+          unknown
+        >;
+        outOfTreeSealState =
+          typeof mod.freezeOutOfTreeSeal === "function" ? "verified" : "unknown";
+      } catch {
+        outOfTreeSealState = "unknown";
+      }
     }
   }
 

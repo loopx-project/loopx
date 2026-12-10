@@ -10,7 +10,7 @@ This guide defines the **Stage-2** zero-state validation protocol for Goal-scope
    - `audit-clean-slate` independently reports `workspace_clean` and probes the active runtime's Stage-1 `AcceptanceTree` and `LeafRunner` capabilities (`stage1_primitives_ready`); missing or unknown Stage-1 primitives fail closed (`ready: false`).
 2. **Frontier-Model Routing Discipline (`No Weak/1017 or Low-Effort Fallbacks`):**
    - All three frontier workload classes — multi-hop CLI composition (`multi_hop_cli`), systems/kernel optimization (`systems_reasoning`), and autonomous `AcceptanceTree` evolution (`autonomous_acceptance_evolution`) — enforce the **same** frontier model catalog and explicit **`high` / `xhigh` / `max`** reasoning-effort requirement.
-   - Legacy `1017` / `doubao-seed-1.6` snapshots, sub-frontier lightweight tiers (`lite`, `mini`, `nano`, `turbo`, `haiku`), regressed `deepseek-v4-pro`, `implicit_fallback` routes, and missing or sub-high reasoning effort (`low`, `minimal`, `medium`) are deterministically rejected before dispatch.
+   - Legacy `1017` / `doubao-seed-1.6` snapshots, sub-frontier lightweight tiers (`lite`, `mini`, `nano`, `turbo`, `haiku`, and Gemini `flash` / `flash-lite`), regressed `deepseek-v4-pro`, `implicit_fallback` routes, and missing or sub-high reasoning effort (`low`, `minimal`, `medium`) are deterministically rejected before dispatch.
 3. **Efficiency Accounting Under Global Meta-Invariant `M1` (`Current Candidate & Current Basis`):**
    - Every `MetricNode` evaluation records `cli_steps`, `total_tokens` (with prompt cache hit ratio), and `duration_ms` into a content-addressed `loopx_acceptance_metric_efficiency_receipt_v0`.
    - Promotion (`status: "promoted"`, `ratchet_eligible: true`) requires complete passing `GateNode` evidence bound to the **current `candidate_ref`** and **current `acceptance_basis_ref`**. If any prerequisite `GateNode` fails, has not yet returned (`missing` / `unverified`), or attests a stale candidate or acceptance basis, the reading stays `diagnostic_only` (`ratchet_eligible: false`, `directional_gain_per_1k_tokens: null`).
@@ -81,7 +81,7 @@ uv run --extra test loopx --format json benchmark metric-efficiency-receipt \
   --passed-gate-id tier0_reference_oracle \
   --gate-candidate-ref "<git-commit-or-artifact-sha>" \
   --gate-acceptance-basis-ref "<acceptance-tree-basis-digest>" \
-  --codex-rollout /path/to/rollout.jsonl
+  --session-rollout /path/to/codex-or-pi-session.jsonl
 ```
 
 ---

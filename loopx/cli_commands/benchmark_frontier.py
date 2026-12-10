@@ -142,9 +142,11 @@ def register_benchmark_frontier_commands(
     receipt.add_argument("--recorded-at", default=None)
     receipt.add_argument(
         "--codex-rollout",
+        "--session-rollout",
+        dest="codex_rollout",
         type=Path,
         default=None,
-        help="Extract CLI step count, token totals, and duration from a Codex rollout JSONL.",
+        help="Extract CLI step count, token totals, and duration from a Codex or Pi session rollout JSONL.",
     )
     receipt.add_argument("--cli-steps", type=int, default=None)
     receipt.add_argument("--input-tokens", type=int, default=None)
@@ -216,7 +218,7 @@ def handle_benchmark_frontier_command(
                 val is not None
                 for val in (args.cli_steps, args.input_tokens, args.output_tokens)
             ):
-                raise ValueError("--codex-rollout cannot be combined with manual --cli-steps/--input-tokens/--output-tokens")
+                raise ValueError("--codex-rollout/--session-rollout cannot be combined with manual --cli-steps/--input-tokens/--output-tokens")
             payload = build_acceptance_metric_efficiency_receipt(
                 metric_node_id=args.metric_node_id,
                 metric=args.metric,
@@ -245,7 +247,7 @@ def handle_benchmark_frontier_command(
                 or args.duration_ms is None
             ):
                 raise ValueError(
-                    "Provide --codex-rollout or explicit --cli-steps, --input-tokens, --output-tokens, and --duration-ms"
+                    "Provide --codex-rollout/--session-rollout or explicit --cli-steps, --input-tokens, --output-tokens, and --duration-ms"
                 )
             efficiency = {
                 "cli_steps": args.cli_steps,
