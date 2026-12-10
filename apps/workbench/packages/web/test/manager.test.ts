@@ -2,11 +2,12 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import {
-  applyManagerEvent, buildManagerTurnEventsPath, DEFAULT_MANAGER_HISTORY_LIMIT,
-  loadOlderManagerHistory, mergeManagerMessages, openManagerSession, parseManagerActiveTurn,
-  parseManagerHistory, parseManagerHistoryPage, parseSseFrame, prependOlderManagerMessages,
-  proxyPathOfCorePath, readManagerSessionSnapshot,
-  streamManagerEvents, switchManagerAgent, type ManagerTurn,
+  applyManagerEvent, applyOlderManagerHistoryPage, buildManagerTurnEventsPath,
+  DEFAULT_MANAGER_HISTORY_LIMIT, loadOlderManagerHistory, mergeManagerMessages,
+  openManagerSession, parseManagerActiveTurn, parseManagerHistory, parseManagerHistoryPage,
+  parseSseFrame, prependOlderManagerMessages, proxyPathOfCorePath, readManagerSessionSnapshot,
+  reconcileManagerSnapshot, streamManagerEvents, switchManagerAgent,
+  type ManagerMessage, type ManagerTurn,
 } from '../src/loopx/manager.js';
 
 test('the Steward requests terminal recovery only when resuming and stops at the first terminal', async t => {
@@ -312,4 +313,88 @@ test('readManagerSessionSnapshot requests tail-paged history, parses prevCursor,
   assert.deepEqual(fallback.messages.map(m => m.id), ['m3', 'm4']);
   assert.equal(seenUrls.at(-1), '/api/loopx/api/chat/sessions/mgr-legacy');
   assert.equal(parseManagerHistoryPage(null), null);
+});
+
+test('reconcileManagerSnapshot and applyOlderManagerHistoryPage bridge disjoint foreground jumps without losing expanded history', () => {
+  const makeRange = (start: number, end: number): ManagerMessage[] =>
+    Array.from({ length: end - start + 1 }, (_, idx) => {
+      const n = start + idx;
+      return { id: `m${n}`, role: n % 2 === 1 ? 'user' : 'agent', text: `msg-${n}`, createdAt: null, turnId: `t${n}` };
+    });
+
+  // Start with fully expanded messages #1-#45 (prevCursor null).
+  const expanded = makeRange(1, 45);
+  const exhaustedPage = { total: 45, offset: 0, prevCursor: null, nextCursor: null, order: 'tail' as const };
+
+  // Overlapping refresh (+18 messages -> #34-#63): contiguous #1-#63, no gap, prevCursor stays null.
+  const overlapping = reconcileManagerSnapshot({
+    existing: expanded,
+    currentHistoryPage: exhaustedPage,
+    gap: null,
+    expandedOlder: true,
+    snapshotMessages: makeRange(34, 63),
+    snapshotHistoryPage: { total: 63, offset: 33, prevCursor: 'cur-33', nextCursor: null, order: 'tail' },
+  });
+  assert.deepEqual(overlapping.messages.map(m => m.id), makeRange(1, 63).map(m => m.id));
+  assert.equal(overlapping.gap, null);
+  assert.equal(overlapping.historyPage?.prevCursor, null);
+
+  // Disjoint refresh (+31 messages -> #47-#76, missing #46): preserves #1-#45 AND exposes prevCursor 'cur-46'.
+  const disjoint = reconcileManagerSnapshot({
+    existing: expanded,
+    currentHistoryPage: exhaustedPage,
+    gap: null,
+    expandedOlder: true,
+    snapshotMessages: makeRange(47, 76),
+    snapshotHistoryPage: { total: 76, offset: 46, prevCursor: 'cur-46', nextCursor: null, order: 'tail' },
+  });
+  assert.deepEqual(
+    disjoint.messages.map(m => m.id),
+    [...makeRange(1, 45), ...makeRange(47, 76)].map(m => m.id),
+  );
+  assert.notEqual(disjoint.gap, null);
+  assert.equal(disjoint.historyPage?.prevCursor, 'cur-46');
+
+  // Loading older page from 'cur-46' (#17-#46) bridges into #1-#45, fills #46 in order, and restores exhaustedPage.
+  const bridged = applyOlderManagerHistoryPage({
+    current: disjoint.messages,
+    gap: disjoint.gap,
+    olderMessages: makeRange(17, 46),
+    olderHistoryPage: { total: 76, offset: 16, prevCursor: 'cur-16', nextCursor: null, order: 'tail' },
+  });
+  assert.deepEqual(bridged.messages.map(m => m.id), makeRange(1, 76).map(m => m.id));
+  assert.equal(bridged.gap, null);
+  assert.equal(bridged.historyPage?.prevCursor, null);
+
+  // Multi-page disjoint jump (+70 messages -> #86-#115): first older load (#56-#85) keeps gap & button active,
+  // second older load (#26-#55) closes the gap cleanly into contiguous #1-#115.
+  const multiDisjoint = reconcileManagerSnapshot({
+    existing: expanded,
+    currentHistoryPage: exhaustedPage,
+    gap: null,
+    expandedOlder: true,
+    snapshotMessages: makeRange(86, 115),
+    snapshotHistoryPage: { total: 115, offset: 85, prevCursor: 'cur-85', nextCursor: null, order: 'tail' },
+  });
+  const step1 = applyOlderManagerHistoryPage({
+    current: multiDisjoint.messages,
+    gap: multiDisjoint.gap,
+    olderMessages: makeRange(56, 85),
+    olderHistoryPage: { total: 115, offset: 55, prevCursor: 'cur-55', nextCursor: null, order: 'tail' },
+  });
+  assert.notEqual(step1.gap, null);
+  assert.equal(step1.historyPage?.prevCursor, 'cur-55');
+  assert.deepEqual(
+    step1.messages.map(m => m.id),
+    [...makeRange(1, 45), ...makeRange(56, 115)].map(m => m.id),
+  );
+  const step2 = applyOlderManagerHistoryPage({
+    current: step1.messages,
+    gap: step1.gap,
+    olderMessages: makeRange(26, 55),
+    olderHistoryPage: { total: 115, offset: 25, prevCursor: 'cur-25', nextCursor: null, order: 'tail' },
+  });
+  assert.equal(step2.gap, null);
+  assert.equal(step2.historyPage?.prevCursor, null);
+  assert.deepEqual(step2.messages.map(m => m.id), makeRange(1, 115).map(m => m.id));
 });

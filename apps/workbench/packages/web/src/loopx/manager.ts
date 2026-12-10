@@ -315,6 +315,20 @@ export function parseManagerHistoryPage(raw: unknown): ManagerHistoryPage | null
   return { total, offset, prevCursor, nextCursor, order };
 }
 
+export interface ManagerHistoryGap {
+  /** Contiguous older messages already expanded before a disjoint tail refresh. */
+  prefixMessages: ManagerMessage[];
+  /** Pagination state of `prefixMessages`, restored once the gap bridges back into it. */
+  prefixHistoryPage: ManagerHistoryPage | null;
+}
+
+export interface ManagerHistoryReconcileResult {
+  messages: ManagerMessage[];
+  historyPage: ManagerHistoryPage | null;
+  gap: ManagerHistoryGap | null;
+  expandedOlder: boolean;
+}
+
 /**
  * Merge a freshly fetched latest window into an already-expanded Steward history without
  * duplicating overlapping rows or losing older pages loaded earlier in this session.
@@ -328,7 +342,8 @@ export function mergeManagerMessages(
   const firstLatestId = latest[0]?.id;
   if (!firstLatestId) return [...latest];
   const overlapIdx = existing.findIndex(item => item.id === firstLatestId);
-  if (overlapIdx <= 0) return [...latest];
+  if (overlapIdx < 0) return [...latest];
+  if (overlapIdx === 0) return [...latest];
   const latestIds = new Set(latest.map(item => item.id).filter(Boolean));
   const preservedOlder = existing.slice(0, overlapIdx).filter(item => !item.id || !latestIds.has(item.id));
   return [...preservedOlder, ...latest];
@@ -344,6 +359,219 @@ export function prependOlderManagerMessages(
   const currentIds = new Set(current.map(item => item.id).filter(Boolean));
   const uniqueOlder = older.filter(item => !item.id || !currentIds.has(item.id));
   return [...uniqueOlder, ...current];
+}
+
+function appendUniqueMessages(
+  prefix: readonly ManagerMessage[],
+  suffix: readonly ManagerMessage[],
+): ManagerMessage[] {
+  if (prefix.length === 0) return [...suffix];
+  if (suffix.length === 0) return [...prefix];
+  const prefixIds = new Set(prefix.map(item => item.id).filter(Boolean));
+  const uniqueSuffix = suffix.filter(item => !item.id || !prefixIds.has(item.id));
+  return [...prefix, ...uniqueSuffix];
+}
+
+function findOverlapIndex(
+  haystack: readonly ManagerMessage[],
+  needleFirst: ManagerMessage | undefined,
+): number {
+  const id = needleFirst?.id;
+  if (!id) return -1;
+  return haystack.findIndex(item => item.id === id);
+}
+
+/**
+ * Reconcile a newly fetched latest tail snapshot against the currently displayed Steward history.
+ * - Overlapping windows preserve already-expanded older messages seamlessly.
+ * - Disjoint windows (more than one full page of new messages while away) retain the expanded
+ *   older prefix AND adopt the incoming tail's `prevCursor` so the user can backfill the gap
+ *   in exact chronological order without losing earlier messages or the load-earlier control.
+ */
+export function reconcileManagerSnapshot(state: {
+  existing: readonly ManagerMessage[] | null;
+  currentHistoryPage: ManagerHistoryPage | null;
+  gap: ManagerHistoryGap | null;
+  expandedOlder: boolean;
+  snapshotMessages: readonly ManagerMessage[];
+  snapshotHistoryPage: ManagerHistoryPage | null;
+}): ManagerHistoryReconcileResult {
+  const { existing, currentHistoryPage, gap, expandedOlder, snapshotMessages, snapshotHistoryPage } = state;
+  if (!expandedOlder || !existing || existing.length === 0) {
+    return {
+      messages: [...snapshotMessages],
+      historyPage: snapshotHistoryPage,
+      gap: null,
+      expandedOlder: false,
+    };
+  }
+  if (snapshotMessages.length === 0) {
+    return {
+      messages: [],
+      historyPage: snapshotHistoryPage,
+      gap: null,
+      expandedOlder: false,
+    };
+  }
+
+  if (gap) {
+    const prefix = gap.prefixMessages;
+    const currentTail = existing.slice(prefix.length);
+    const prefixOverlap = findOverlapIndex(prefix, snapshotMessages[0]);
+    if (prefixOverlap >= 0) {
+      return {
+        messages: mergeManagerMessages(prefix, snapshotMessages),
+        historyPage: gap.prefixHistoryPage,
+        gap: null,
+        expandedOlder: true,
+      };
+    }
+    const prefixStartInLatest = findOverlapIndex(snapshotMessages, prefix[0]);
+    if (prefixStartInLatest >= 0) {
+      return {
+        messages: [...snapshotMessages],
+        historyPage: snapshotHistoryPage,
+        gap: null,
+        expandedOlder: true,
+      };
+    }
+    const tailOverlap = findOverlapIndex(currentTail, snapshotMessages[0]);
+    if (tailOverlap >= 0) {
+      const mergedTail = mergeManagerMessages(currentTail, snapshotMessages);
+      return {
+        messages: appendUniqueMessages(prefix, mergedTail),
+        historyPage: currentHistoryPage,
+        gap,
+        expandedOlder: true,
+      };
+    }
+    const tailStartInLatest = findOverlapIndex(snapshotMessages, currentTail[0]);
+    if (tailStartInLatest >= 0) {
+      return {
+        messages: appendUniqueMessages(prefix, snapshotMessages),
+        historyPage: snapshotHistoryPage,
+        gap,
+        expandedOlder: true,
+      };
+    }
+    // Latest jumped ahead of the previous disjoint tail too: keep the original expanded prefix
+    // and adopt the newest window's prevCursor so one contiguous cursor chain backfills everything.
+    if (snapshotHistoryPage?.prevCursor) {
+      return {
+        messages: appendUniqueMessages(prefix, snapshotMessages),
+        historyPage: snapshotHistoryPage,
+        gap,
+        expandedOlder: true,
+      };
+    }
+    return {
+      messages: [...snapshotMessages],
+      historyPage: snapshotHistoryPage,
+      gap: null,
+      expandedOlder: false,
+    };
+  }
+
+  const overlapIdx = findOverlapIndex(existing, snapshotMessages[0]);
+  if (overlapIdx >= 0) {
+    return {
+      messages: mergeManagerMessages(existing, snapshotMessages),
+      historyPage: currentHistoryPage,
+      gap: null,
+      expandedOlder: true,
+    };
+  }
+  const existingStartInLatest = findOverlapIndex(snapshotMessages, existing[0]);
+  if (existingStartInLatest >= 0) {
+    return {
+      messages: [...snapshotMessages],
+      historyPage: snapshotHistoryPage,
+      gap: null,
+      expandedOlder: true,
+    };
+  }
+
+  // Disjoint tail window: preserve the expanded history prefix and expose the incoming prevCursor
+  // so the operator can bridge the gap without losing already-expanded messages.
+  if (snapshotHistoryPage?.prevCursor) {
+    const prefixMessages = [...existing];
+    return {
+      messages: appendUniqueMessages(prefixMessages, snapshotMessages),
+      historyPage: snapshotHistoryPage,
+      gap: { prefixMessages, prefixHistoryPage: currentHistoryPage },
+      expandedOlder: true,
+    };
+  }
+
+  return {
+    messages: [...snapshotMessages],
+    historyPage: snapshotHistoryPage,
+    gap: null,
+    expandedOlder: false,
+  };
+}
+
+/**
+ * Apply an older page fetched via `loadOlderManagerHistory`.
+ * When filling a disjoint gap created by a large foreground jump, splice the older page right
+ * before the disjoint tail and close the gap once it bridges back into `gap.prefixMessages`.
+ */
+export function applyOlderManagerHistoryPage(state: {
+  current: readonly ManagerMessage[] | null;
+  gap: ManagerHistoryGap | null;
+  olderMessages: readonly ManagerMessage[];
+  olderHistoryPage: ManagerHistoryPage | null;
+}): ManagerHistoryReconcileResult {
+  const { current, gap, olderMessages, olderHistoryPage } = state;
+  if (!gap) {
+    return {
+      messages: prependOlderManagerMessages(olderMessages, current),
+      historyPage: olderHistoryPage,
+      gap: null,
+      expandedOlder: true,
+    };
+  }
+
+  const prefix = gap.prefixMessages;
+  const currentTail = current ? current.slice(prefix.length) : [];
+  const prefixOverlap = findOverlapIndex(prefix, olderMessages[0]);
+  if (prefixOverlap >= 0) {
+    const bridgedPrefix = mergeManagerMessages(prefix, olderMessages);
+    return {
+      messages: prependOlderManagerMessages(bridgedPrefix, currentTail),
+      historyPage: gap.prefixHistoryPage,
+      gap: null,
+      expandedOlder: true,
+    };
+  }
+
+  const prefixStartInOlder = findOverlapIndex(olderMessages, prefix[0]);
+  if (prefixStartInOlder >= 0) {
+    return {
+      messages: prependOlderManagerMessages(olderMessages, currentTail),
+      historyPage: olderHistoryPage,
+      gap: null,
+      expandedOlder: true,
+    };
+  }
+
+  // Even if `olderMessages` reached offset 0 without overlapping (e.g. truncated prefix), close the gap.
+  if (!olderHistoryPage?.prevCursor) {
+    return {
+      messages: prependOlderManagerMessages(olderMessages, currentTail),
+      historyPage: olderHistoryPage,
+      gap: null,
+      expandedOlder: true,
+    };
+  }
+
+  const extendedTail = prependOlderManagerMessages(olderMessages, currentTail);
+  return {
+    messages: appendUniqueMessages(prefix, extendedTail),
+    historyPage: olderHistoryPage,
+    gap,
+    expandedOlder: true,
+  };
 }
 
 /** Read the stored conversation and any currently running turn from `GET /api/chat/sessions/:id`. */

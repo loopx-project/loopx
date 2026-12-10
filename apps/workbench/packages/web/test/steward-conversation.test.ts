@@ -1366,3 +1366,129 @@ test('StewardConversation loads earlier tail-paged messages on demand and preser
     if (oldLocation) Object.defineProperty(globalThis, 'location', oldLocation); else Reflect.deleteProperty(globalThis, 'location');
   }
 });
+
+test('StewardConversation foreground refresh preserves expanded history and re-enables load-earlier button on disjoint >1-page jump', async () => {
+  const saved = globalThis.fetch;
+  const oldLocation = Object.getOwnPropertyDescriptor(globalThis, 'location');
+  const oldDocument = Object.getOwnPropertyDescriptor(globalThis, 'document');
+  const oldWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  Object.defineProperty(globalThis, 'location', { configurable: true, value: { origin: 'http://localhost' } });
+  const docListeners = new Map<string, Set<() => void>>();
+  let visibilityState = 'visible';
+  Object.defineProperty(globalThis, 'document', {
+    configurable: true,
+    value: {
+      get visibilityState() { return visibilityState; },
+      addEventListener(type: string, fn: () => void) {
+        let set = docListeners.get(type);
+        if (!set) { set = new Set(); docListeners.set(type, set); }
+        set.add(fn);
+      },
+      removeEventListener(type: string, fn: () => void) { docListeners.get(type)?.delete(fn); },
+    },
+  });
+  Object.defineProperty(globalThis, 'window', {
+    configurable: true,
+    value: { addEventListener() {}, removeEventListener() {} },
+  });
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+
+  const makeRow = (n: number) => ({
+    message_id: `msg-${n}`,
+    role: n % 2 === 1 ? 'user' : 'agent',
+    text: `ROW_MARKER_${n}_END`,
+    turn_id: `t-${n}`,
+  });
+  let totalMessages = 45;
+  let renderer: ReactTestRenderer | undefined;
+
+  globalThis.fetch = async (input) => {
+    const u = new URL(String(input), 'http://localhost');
+    if (u.pathname.endsWith('/sessions')) return json({ session_id: 'disjoint-steward' });
+    if (u.pathname.endsWith('/sessions/disjoint-steward')) {
+      const limit = Number(u.searchParams.get('message_limit') || 30);
+      const cursor = u.searchParams.get('message_cursor');
+      const end = cursor ? Number(cursor) : totalMessages;
+      const offset = Math.max(0, end - limit);
+      const rows = Array.from({ length: end - offset }, (_, i) => makeRow(offset + i + 1));
+      return json({
+        messages: rows,
+        message_page: {
+          offset,
+          total: totalMessages,
+          prev_cursor: offset > 0 ? String(offset) : null,
+          next_cursor: null,
+          order: 'tail',
+        },
+      });
+    }
+    throw new Error(`unexpected request: ${u.pathname}${u.search}`);
+  };
+
+  try {
+    await act(async () => {
+      renderer = create(createElement(StewardConversation, { token: 'disjoint-tok', failure: null }), {
+        createNodeMock: () => ({
+          scrollIntoView() {},
+          scrollHeight: 400,
+          scrollTop: 0,
+          getBoundingClientRect: () => ({ top: 0, bottom: 0 }),
+          style: { setProperty() {}, getPropertyValue: () => '0' },
+        }),
+      });
+      await tick();
+      await tick();
+    });
+
+    // 1) Initial load shows #16-#45; expand all the way to #1-#45.
+    const firstBtn = renderer!.root.findByProps({ 'data-steward-load-earlier': 'true' });
+    await act(async () => {
+      firstBtn.props.onClick();
+      await tick();
+      await tick();
+    });
+    let rendered = JSON.stringify(renderer!.toJSON());
+    assert.match(rendered, /ROW_MARKER_1_END/);
+    assert.match(rendered, /ROW_MARKER_45_END/);
+    assert.equal(renderer!.root.findAllByProps({ 'data-steward-load-earlier': 'true' }).length, 0);
+
+    // 2) While away, 31 new messages arrive (total 76 -> tail window is #47-#76, disjoint from #1-#45).
+    totalMessages = 76;
+    visibilityState = 'visible';
+    await act(async () => {
+      for (const fn of docListeners.get('visibilitychange') ?? []) fn();
+      await tick();
+      await tick();
+    });
+
+    // Expanded #1-#45 MUST NOT vanish, #47-#76 MUST appear, and load-earlier button MUST reappear to fill #46.
+    rendered = JSON.stringify(renderer!.toJSON());
+    assert.match(rendered, /ROW_MARKER_1_END/, 'expanded earlier history remains visible');
+    assert.match(rendered, /ROW_MARKER_45_END/, 'expanded boundary message remains visible');
+    assert.match(rendered, /ROW_MARKER_47_END/, 'newest tail window start appears');
+    assert.match(rendered, /ROW_MARKER_76_END/, 'newest tail window end appears');
+    const gapBtn = renderer!.root.findByProps({ 'data-steward-load-earlier': 'true' });
+
+    // 3) Clicking load-earlier bridges #17-#46 cleanly into #1-#76 in order and hides button once closed.
+    await act(async () => {
+      gapBtn.props.onClick();
+      await tick();
+      await tick();
+    });
+    rendered = JSON.stringify(renderer!.toJSON());
+    assert.match(rendered, /ROW_MARKER_1_END/);
+    assert.match(rendered, /ROW_MARKER_45_END/);
+    assert.match(rendered, /ROW_MARKER_46_END/, 'missing gap message #46 backfilled');
+    assert.match(rendered, /ROW_MARKER_47_END/);
+    assert.match(rendered, /ROW_MARKER_76_END/);
+    assert.ok(rendered.indexOf('ROW_MARKER_45_END') < rendered.indexOf('ROW_MARKER_46_END'), '#45 precedes #46');
+    assert.ok(rendered.indexOf('ROW_MARKER_46_END') < rendered.indexOf('ROW_MARKER_47_END'), '#46 precedes #47');
+    assert.equal(renderer!.root.findAllByProps({ 'data-steward-load-earlier': 'true' }).length, 0, 'button hides once gap bridges into exhausted prefix');
+  } finally {
+    await act(async () => renderer?.unmount());
+    globalThis.fetch = saved;
+    if (oldLocation) Object.defineProperty(globalThis, 'location', oldLocation); else Reflect.deleteProperty(globalThis, 'location');
+    if (oldDocument) Object.defineProperty(globalThis, 'document', oldDocument); else Reflect.deleteProperty(globalThis, 'document');
+    if (oldWindow) Object.defineProperty(globalThis, 'window', oldWindow); else Reflect.deleteProperty(globalThis, 'window');
+  }
+});

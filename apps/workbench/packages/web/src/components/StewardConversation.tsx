@@ -26,12 +26,13 @@ import type {
 import { formatScopeFolderTail } from '../loopx/supervision';
 import { StewardWorkSteps } from './StewardWorkSteps';
 import {
-  applyManagerEvent, buildManagerTurnEventsPath, interruptManagerTurn, loadOlderManagerHistory,
-  mergeManagerMessages, openManagerSession, prependOlderManagerMessages,
-  readManagerCapabilities, readManagerSessionSnapshot,
+  applyManagerEvent, applyOlderManagerHistoryPage, buildManagerTurnEventsPath,
+  interruptManagerTurn, loadOlderManagerHistory, openManagerSession,
+  readManagerCapabilities, readManagerSessionSnapshot, reconcileManagerSnapshot,
   restoreTrustedOwnerProfile, sendManagerTurn, streamManagerEvents, switchManagerAgent,
   ManagerError, TRUSTED_OWNER_ENDPOINTS,
-  type ManagerActiveTurn, type ManagerCapabilities, type ManagerEvent, type ManagerHistoryPage,
+  type ManagerActiveTurn, type ManagerCapabilities, type ManagerEvent,
+  type ManagerHistoryGap, type ManagerHistoryPage,
   type ManagerMessage, type ManagerTurn,
 } from '../loopx/manager';
 import type { LoopxStatusFailure } from '../loopx/status';
@@ -288,6 +289,12 @@ export function StewardConversation({
   const surface = surfaceControlled ? controlledSurface : localSurface;
   const [escalationReceipts, setEscalationReceipts] = useState<EscalationResolvedReceipt[]>([]);
   const [historyPage, setHistoryPage] = useState<ManagerHistoryPage | null>(null);
+  const historyPageRef = useRef<ManagerHistoryPage | null>(null);
+  const historyGapRef = useRef<ManagerHistoryGap | null>(null);
+  const updateHistoryPage = React.useCallback((next: ManagerHistoryPage | null) => {
+    historyPageRef.current = next;
+    setHistoryPage(next);
+  }, []);
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [loadOlderError, setLoadOlderError] = useState<string | null>(null);
   const olderAbortRef = useRef<AbortController | null>(null);
@@ -429,11 +436,12 @@ export function StewardConversation({
       olderAbortRef.current?.abort();
       olderAbortRef.current = null;
       expandedOlderRef.current = false;
+      historyGapRef.current = null;
       lastForegroundSyncAt.current = 0;
       sessionRef.current = null;
       openedFor.current = null;
       setSessionId(null);
-      setHistoryPage(null);
+      updateHistoryPage(null);
       setLoadingOlder(false);
       setLoadOlderError(null);
       selectedAgentRef.current = undefined;
@@ -457,9 +465,10 @@ export function StewardConversation({
         sessionRef.current = id;
         openedFor.current = token;
         expandedOlderRef.current = false;
+        historyGapRef.current = null;
         setSessionId(id);
         setMessages(history);
-        setHistoryPage(page);
+        updateHistoryPage(page);
         setLoadOlderError(null);
         if (activeTurn) attachActiveTurnRef.current(id, activeTurn);
       })
@@ -546,18 +555,27 @@ export function StewardConversation({
           if (controller.signal.aborted || sessionRef.current !== id) return;
           const currentTurn = turnRef.current;
           if (currentTurn && currentTurn.state !== 'idle') return;
-          const merged = expandedOlderRef.current
-            ? mergeManagerMessages(messagesStateRef.current, snapshot.messages)
-            : snapshot.messages;
-          if (!sameManagerMessages(messagesStateRef.current, merged)) {
-            setMessages(merged);
-            if (!expandedOlderRef.current && snapshot.historyPage !== undefined) {
-              setHistoryPage(snapshot.historyPage);
-            }
+          const reconciled = reconcileManagerSnapshot({
+            existing: messagesStateRef.current,
+            currentHistoryPage: historyPageRef.current,
+            gap: historyGapRef.current,
+            expandedOlder: expandedOlderRef.current,
+            snapshotMessages: snapshot.messages,
+            snapshotHistoryPage: snapshot.historyPage,
+          });
+          const messagesChanged = !sameManagerMessages(messagesStateRef.current, reconciled.messages);
+          const pageChanged = historyPageRef.current?.prevCursor !== reconciled.historyPage?.prevCursor
+            || historyPageRef.current?.offset !== reconciled.historyPage?.offset
+            || historyPageRef.current?.total !== reconciled.historyPage?.total;
+          expandedOlderRef.current = reconciled.expandedOlder;
+          historyGapRef.current = reconciled.gap;
+          if (messagesChanged || pageChanged) {
+            if (messagesChanged) setMessages(reconciled.messages);
+            if (pageChanged) updateHistoryPage(reconciled.historyPage);
             if (!snapshot.activeTurn && currentTurn?.state === 'idle') {
               showTurn(null);
             }
-            refreshSurface();
+            if (messagesChanged) refreshSurface();
           }
           if (snapshot.activeTurn) {
             attachActiveTurnRef.current(id, snapshot.activeTurn);
@@ -694,9 +712,16 @@ export function StewardConversation({
         };
       }
       suppressNextBottomScrollRef.current = true;
-      expandedOlderRef.current = true;
-      setMessages(current => prependOlderManagerMessages(older.messages, current));
-      setHistoryPage(older.historyPage);
+      const applied = applyOlderManagerHistoryPage({
+        current: messagesStateRef.current,
+        gap: historyGapRef.current,
+        olderMessages: older.messages,
+        olderHistoryPage: older.historyPage,
+      });
+      expandedOlderRef.current = applied.expandedOlder;
+      historyGapRef.current = applied.gap;
+      setMessages(applied.messages);
+      updateHistoryPage(applied.historyPage);
     } catch (cause) {
       if (controller.signal.aborted || sessionRef.current !== id) return;
       setLoadOlderError(cause instanceof Error ? cause.message : t('loopx.stewardHistory.loadEarlierFailed'));
@@ -713,10 +738,18 @@ export function StewardConversation({
     readManagerSessionSnapshot(token, id)
       .then(snapshot => {
         if (stillCurrent()) {
-          setMessages(current => (expandedOlderRef.current ? mergeManagerMessages(current, snapshot.messages) : snapshot.messages));
-          if (!expandedOlderRef.current && snapshot.historyPage !== undefined) {
-            setHistoryPage(snapshot.historyPage);
-          }
+          const reconciled = reconcileManagerSnapshot({
+            existing: messagesStateRef.current,
+            currentHistoryPage: historyPageRef.current,
+            gap: historyGapRef.current,
+            expandedOlder: expandedOlderRef.current,
+            snapshotMessages: snapshot.messages,
+            snapshotHistoryPage: snapshot.historyPage,
+          });
+          expandedOlderRef.current = reconciled.expandedOlder;
+          historyGapRef.current = reconciled.gap;
+          setMessages(reconciled.messages);
+          updateHistoryPage(reconciled.historyPage);
           showTurn(null);
           refreshSurface();
         }
@@ -877,9 +910,10 @@ export function StewardConversation({
       sessionRef.current = opened.sessionId;
       openedFor.current = token;
       expandedOlderRef.current = false;
+      historyGapRef.current = null;
       setSessionId(opened.sessionId);
       setMessages(opened.messages);
-      setHistoryPage(opened.historyPage);
+      updateHistoryPage(opened.historyPage);
       setLoadOlderError(null);
       if (opened.activeTurn) {
         if (text.trim()) setDraft(text.trim());
@@ -945,9 +979,10 @@ export function StewardConversation({
               sessionRef.current = id;
               openedFor.current = token;
               expandedOlderRef.current = false;
+              historyGapRef.current = null;
               setSessionId(id);
               setMessages(history);
-              setHistoryPage(page);
+              updateHistoryPage(page);
               setLoadOlderError(null);
               if (activeTurn) attachActiveTurn(id, activeTurn);
             })
@@ -974,10 +1009,11 @@ export function StewardConversation({
                   sessionRef.current = id;
                   openedFor.current = token;
                   expandedOlderRef.current = false;
+                  historyGapRef.current = null;
                   setCapabilities(null);
                   setSessionId(id);
                   setMessages(history);
-                  setHistoryPage(page);
+                  updateHistoryPage(page);
                   setLoadOlderError(null);
                   if (activeTurn) attachActiveTurn(id, activeTurn);
                 })
