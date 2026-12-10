@@ -16,6 +16,7 @@ import { browserMain, notifyMain, previewNoteMain, referencesMain, help as tools
 const args = process.argv.slice(2);
 if (!args.length || (args[0] !== 'browser' && args.includes('--help'))) {
   console.log(`loopx-context agents | status | result ID | stop NAME
+loopx-context session locate|timeline|search|read-slice [MEMBER] [--request-id ID] [--session-ref REF] [--query TEXT] [--file PATH] [--tool NAME] [--exit-code N] [--event-ref REF] [--limit N] [--offset N] [--max-chars N] [--execute]
 loopx-context spawn --agent ID --name NAME [--cwd DIR] [--model ID] [--effort LEVEL] --message-file FILE [--handoff-file FILE] --request-id KEY
 loopx-context spawn --fork --name NAME [--worktree] --message-file FILE --request-id KEY
 loopx-context send NAME --message-file FILE [--handoff-file FILE] --request-id KEY
@@ -225,7 +226,45 @@ try {
     req.end(payload);
   };
 
-  if (args[0] === 'remote') {
+  if (args[0] === 'session') {
+    const [, operation, ...rest] = args;
+    if (!['locate', 'timeline', 'search', 'read-slice'].includes(operation)) {
+      throw new Error('Use loopx-context session locate|timeline|search|read-slice [MEMBER] [options].');
+    }
+    const input = { op: 'session', operation: operation === 'read-slice' ? 'read_slice' : operation };
+    if (rest[0] && !rest[0].startsWith('--')) input.target = rest.shift();
+    const valueFlags = {
+      '--request-id': 'requestId',
+      '--session-ref': 'sessionRef',
+      '--query': 'query',
+      '--file': 'file',
+      '--tool': 'tool',
+      '--exit-code': 'exitCode',
+      '--event-ref': 'eventRef',
+      '--limit': 'limit',
+      '--offset': 'offset',
+      '--max-chars': 'maxChars',
+    };
+    while (rest.length) {
+      const flag = rest.shift();
+      if (flag === '--execute') {
+        if (input.execute) throw new Error('Duplicate argument: --execute');
+        input.execute = true;
+        continue;
+      }
+      const key = valueFlags[flag];
+      const value = rest.shift();
+      if (!key || value === undefined || input[key] !== undefined) throw new Error(`Invalid argument: ${flag}`);
+      if (['exitCode', 'limit', 'offset', 'maxChars'].includes(key)) {
+        const parsed = Number(value);
+        if (!Number.isSafeInteger(parsed)) throw new Error(`Invalid integer for ${flag}: ${value}`);
+        input[key] = parsed;
+      } else {
+        input[key] = value;
+      }
+    }
+    send(input, false);
+  } else if (args[0] === 'remote') {
     const [, action, member, ...rest] = args;
     if (!['ls', 'read', 'write'].includes(action) || !member) throw new Error('Use loopx-context remote ls|read|write MEMBER [PATH] [options].');
     const input = { op: 'remote', action, target: member };
