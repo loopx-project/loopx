@@ -621,3 +621,179 @@ def test_ark_ma_http_client_enforces_shared_monotonic_deadline_across_pagination
     assert send_exc.value.failure_kind == "executor_timeout"
     assert observed_timeouts == [0.4]
     assert post_calls == []
+
+
+def test_ark_ma_http_client_rejects_late_terminal_response_after_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from loopx.control_plane.turn_driver import ark_ma_http_transport as transport_mod
+
+    now = [0.0]
+    post_count = [0]
+    poll_delay = [1.2]
+
+    class _ChunkedResponse:
+        def __init__(self, payload: dict[str, Any], *, advance: float = 0.0) -> None:
+            self._raw = json.dumps(payload).encode("utf-8")
+            self._done = False
+            self._advance = advance
+
+        def read(self, _n: int = -1) -> bytes:
+            if self._done:
+                return b""
+            self._done = True
+            now[0] += self._advance
+            return self._raw
+
+        def __enter__(self) -> "_ChunkedResponse":
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+    def fake_urlopen(req: Any, timeout: float = 0.0) -> _ChunkedResponse:
+        if req.get_method() == "POST":
+            post_count[0] += 1
+            now[0] += 0.1
+            return _ChunkedResponse({"data": [{"id": "sevt-u1", "type": "user.message"}]})
+        if "limit=5&" in req.full_url:
+            now[0] += 0.05
+            return _ChunkedResponse({"data": [], "next_page": None})
+        return _ChunkedResponse(
+            {
+                "data": [
+                    {"id": "sevt-idle-1", "type": "session.status_idle", "stop_reason": {"type": "end_turn"}},
+                    {"id": "sevt-msg-1", "type": "agent.message", "content": [{"type": "text", "text": "late"}]},
+                    {"id": "sevt-u1", "type": "user.message", "content": [{"type": "text", "text": "hi"}]},
+                ],
+                "next_page": None,
+            },
+            advance=poll_delay[0],
+        )
+
+    monkeypatch.setattr(transport_mod.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(transport_mod.urllib.request, "urlopen", fake_urlopen)
+
+    client = ArkMaHttpClient(
+        base_url="https://example.invalid",
+        api_key_env="ARK_API_KEY",
+        poll_interval_seconds=0.01,
+        environ={"ARK_API_KEY": "plat-key-secret-abcdef"},
+    )
+
+    # Late terminal body finishing at 1.35s under 1.0s budget must raise executor_timeout with exactly 1 POST.
+    with pytest.raises(ArkMaClientError) as exc_info:
+        client.send_turn_events(session_id="sesn-1", text="hi", timeout_seconds=1.0)
+    assert exc_info.value.failure_kind == "executor_timeout"
+    assert post_count[0] == 1
+
+    # Timely completion (0.3s total under 1.0s budget) succeeds with exactly 1 POST.
+    now[0] = 0.0
+    post_count[0] = 0
+    poll_delay[0] = 0.15
+    events = client.send_turn_events(session_id="sesn-1", text="hi", timeout_seconds=1.0)
+    assert post_count[0] == 1
+    assert any(ev.get("type") == "agent.message" for ev in events)
+
+
+def test_ark_ma_http_client_ignores_prior_history_when_post_omits_anchor_id() -> None:
+    prior_history = [
+        {"id": "ev-old-1", "type": "user.message", "content": [{"type": "text", "text": "old-1"}]},
+        {"id": "ev-old-2", "type": "agent.message", "content": [{"type": "text", "text": "OLD_REPLY"}]},
+        {"id": "ev-old-3", "type": "session.status_idle", "stop_reason": {"type": "end_turn"}},
+        {"id": "ev-old-4", "type": "span.model_request_start"},
+        {"id": "ev-old-5", "type": "span.model_request_end"},
+        {"id": "ev-old-6", "type": "session.usage"},
+        {"id": "ev-old-7", "type": "agent.tool_use", "name": "bash"},
+        {"id": "ev-old-8", "type": "agent.tool_result"},
+        {"id": "ev-old-9", "type": "session.status_idle", "stop_reason": {"type": "end_turn"}},
+    ]
+    all_events = list(prior_history)
+    poll_count = [0]
+    omit_post_id = [True]
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+        def _json(self, code: int, payload: dict[str, Any]) -> None:
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self) -> None:  # noqa: N802
+            from urllib.parse import parse_qs, urlparse
+
+            parsed = urlparse(self.path)
+            parts = [p for p in parsed.path.split("/") if p]
+            if len(parts) == 4 and parts[:3] == ["api", "v3", "sessions"]:
+                self._json(200, {"id": parts[3], "status": "running" if poll_count[0] < 2 else "idle"})
+                return
+            if len(parts) == 5 and parts[:3] == ["api", "v3", "sessions"] and parts[4] == "events":
+                qs = parse_qs(parsed.query)
+                limit = int(qs.get("limit", ["50"])[0])
+                if limit > 5:
+                    poll_count[0] += 1
+                    if poll_count[0] == 2:
+                        seq = len(all_events)
+                        all_events.extend(
+                            [
+                                {"id": f"ev-new-msg-{seq}", "type": "agent.message", "content": [{"type": "text", "text": "NEW_TURN_REPLY"}]},
+                                {"id": f"ev-new-idle-{seq}", "type": "session.status_idle", "stop_reason": {"type": "end_turn"}},
+                            ]
+                        )
+                data = list(reversed(all_events)) if qs.get("order", ["asc"])[0] == "desc" else list(all_events)
+                self._json(200, {"data": data[:limit], "next_page": None})
+                return
+            self._json(404, {"error": "not found"})
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length") or "0")
+            payload = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+            uid = f"ev-new-u-{len(all_events)}"
+            all_events.append({"id": uid, "type": "user.message", "content": payload["events"][0]["content"]})
+            if omit_post_id[0]:
+                self._json(200, {"data": []})
+            else:
+                self._json(200, {"data": [{"id": uid, "type": "user.message"}]})
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    host, port = server.server_address
+    try:
+        client = ArkMaHttpClient(
+            base_url=f"http://{host}:{port}",
+            api_key_env="ARK_API_KEY",
+            poll_interval_seconds=0.02,
+            environ={"ARK_API_KEY": "plat-key-secret-abcdef"},
+        )
+        # Case 1: POST omits anchor id with 9 prior events -> poll 1 has only user.message + 9 old events;
+        # must NOT return OLD_REPLY / old terminal event, must wait for poll 2's NEW_TURN_REPLY.
+        events = client.send_turn_events(session_id="sesn-hist", text="new question", timeout_seconds=5.0)
+        texts = [
+            block.get("text", "")
+            for ev in events
+            if ev.get("type") == "agent.message"
+            for block in (ev.get("content") or [])
+        ]
+        assert texts == ["NEW_TURN_REPLY"]
+        assert poll_count[0] >= 2
+
+        # Case 2: POST provides anchor id -> also returns only the new turn's reply.
+        omit_post_id[0] = False
+        poll_count[0] = 0
+        events2 = client.send_turn_events(session_id="sesn-hist", text="anchored question", timeout_seconds=5.0)
+        texts2 = [
+            block.get("text", "")
+            for ev in events2
+            if ev.get("type") == "agent.message"
+            for block in (ev.get("content") or [])
+        ]
+        assert texts2 == ["NEW_TURN_REPLY"]
+    finally:
+        server.shutdown()
+        server.server_close()

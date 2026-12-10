@@ -182,6 +182,11 @@ class ArkMaHttpClient:
             try:
                 with urllib.request.urlopen(req, timeout=max(0.1, socket_timeout)) as resp:
                     raw = resp.read().decode("utf-8", errors="replace")
+                if effective_deadline is not None and effective_deadline - time.monotonic() <= 0:
+                    raise ArkMaClientError(
+                        "Ark MA HTTP request exceeded timeout_seconds",
+                        failure_kind="executor_timeout",
+                    )
                 break
             except urllib.error.HTTPError as exc:
                 detail = _redact_secrets(
@@ -303,6 +308,7 @@ class ArkMaHttpClient:
         session_id: str,
         *,
         stop_ids: set[str] | None = None,
+        latest_prior_id: str | None = None,
         anchor_event_id: str | None = None,
         limit: int = 50,
         max_pages: int = 50,
@@ -377,11 +383,43 @@ class ArkMaHttpClient:
                         events.reverse()
                         idx_a = len(events) - 1 - idx_a
                     events = events[idx_a:]
+            elif latest_prior_id:
+                idx_p = next(
+                    (i for i, item in enumerate(events) if str(item.get("id") or "") == latest_prior_id),
+                    None,
+                )
+                if idx_p is None:
+                    # Could not locate the pre-send boundary in this scan; avoid misattributing older events.
+                    return []
+                # Determine ordering using another prior event if present, else timestamps, else assume desc.
+                other_prior_idx = next(
+                    (
+                        i
+                        for i, item in enumerate(events)
+                        if i != idx_p and str(item.get("id") or "") in stop_set
+                    ),
+                    None,
+                )
+                if other_prior_idx is not None:
+                    is_desc = idx_p < other_prior_idx
+                else:
+                    first_ts = str(events[0].get("created_at") or "")
+                    last_ts = str(events[-1].get("created_at") or "")
+                    if first_ts and last_ts and first_ts != last_ts:
+                        is_desc = first_ts > last_ts
+                    else:
+                        is_desc = True
+                if is_desc:
+                    events = list(reversed(events[:idx_p]))
+                else:
+                    events = events[idx_p + 1 :]
             else:
                 first_ts = str(events[0].get("created_at") or "")
                 last_ts = str(events[-1].get("created_at") or "")
                 if first_ts and last_ts and first_ts > last_ts:
                     events.reverse()
+        elif len(events) == 1 and latest_prior_id and str(events[0].get("id") or "") == latest_prior_id:
+            return []
         return events
 
     def send_turn_events(
@@ -422,6 +460,18 @@ class ArkMaHttpClient:
         seen_ids: set[str] = {
             str(item.get("id")) for item in prior_events if isinstance(item.get("id"), str) and item.get("id")
         }
+        latest_prior_id: str | None = None
+        if prior_events:
+            # prior_events was fetched with order=desc; if chronological reverse occurred, newest is last,
+            # otherwise newest is first (when timestamps were absent).
+            first_ts = str(prior_events[0].get("created_at") or "")
+            last_ts = str(prior_events[-1].get("created_at") or "")
+            if len(prior_events) >= 2 and first_ts and last_ts and first_ts <= last_ts:
+                raw_latest = prior_events[-1].get("id")
+            else:
+                raw_latest = prior_events[0].get("id")
+            if isinstance(raw_latest, str) and raw_latest.strip():
+                latest_prior_id = raw_latest.strip()
 
         request_id = f"loopx_{uuid.uuid4().hex[:16]}"
         extra_headers: dict[str, str] = {
@@ -451,7 +501,7 @@ class ArkMaHttpClient:
 
         collected: list[dict[str, Any]] = []
         emitted_ids: set[str] = set()
-        anchor_seen = anchor_event_id is None
+        anchor_seen = False
         terminal_seen = False
         poll_step = max(0.05, self.poll_interval_seconds)
 
@@ -461,15 +511,19 @@ class ArkMaHttpClient:
             recent_events = self._list_session_events(
                 session_id,
                 stop_ids=seen_ids,
+                latest_prior_id=latest_prior_id if anchor_event_id is None else None,
                 anchor_event_id=anchor_event_id,
                 limit=50,
                 deadline=deadline,
             )
+            remaining()
             for item in recent_events:
                 ev_id = str(item.get("id") or "")
                 if ev_id and ev_id in seen_ids:
                     continue
                 if anchor_event_id and ev_id == anchor_event_id:
+                    anchor_seen = True
+                elif anchor_event_id is None and str(item.get("type") or "").strip() == "user.message":
                     anchor_seen = True
                 if ev_id and ev_id in emitted_ids:
                     continue
@@ -483,6 +537,7 @@ class ArkMaHttpClient:
                 if str(item.get("type") or "").strip() in _TERMINAL_TURN_EVENT_TYPES:
                     terminal_seen = True
             if terminal_seen:
+                remaining()
                 return collected
             session_state = self._request_json(
                 "GET",
@@ -494,6 +549,7 @@ class ArkMaHttpClient:
                 str(ev.get("type") or "").strip() in {"agent.message", "assistant.message", "session.error"}
                 for ev in collected
             ):
+                remaining()
                 return collected
             if status in {"failed", "error", "terminated", "deleted"}:
                 raise ArkMaClientError(f"Ark MA session entered terminal status '{status}' during turn")
