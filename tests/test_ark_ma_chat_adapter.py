@@ -797,3 +797,26 @@ def test_ark_ma_http_client_ignores_prior_history_when_post_omits_anchor_id() ->
     finally:
         server.shutdown()
         server.server_close()
+def test_remote_ark_ma_prompt_uses_inline_provenance_without_local_host_capture_dependency() -> None:
+    from loopx.control_plane.turn_driver.ark_ma_turn_host import ARK_MA_REMOTE_DETAIL_READ_INSTRUCTION
+    from loopx.control_plane.turn_driver.host_candidate import render_prompt
+
+    authority = {
+        "primary_action": "Execute bounded remote work",
+        "_model_input": {
+            "schema_version": "loopx_turn_host_model_context_v1",
+            "turn_key": "sha256:abc",
+            "task_context": {"selected_todo": {"todo_id": "todo_1", "title": "Remote task"}},
+            "detail_ref": {"captured_decision": {"path": "/host/private/decision.json", "turn_key": "sha256:abc"}},
+        },
+    }
+    remote_prompt = render_prompt(
+        authority,
+        inline_provenance_note=True,
+        detail_read_instruction=ARK_MA_REMOTE_DETAIL_READ_INSTRUCTION,
+    )
+    local_prompt = render_prompt(authority)
+
+    assert "The private capture may be unreadable from sandboxed tools." in remote_prompt
+    assert "remote managed sandbox cannot access control-plane host files" in remote_prompt
+    assert "The private capture may be unreadable from sandboxed tools." not in local_prompt

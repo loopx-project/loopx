@@ -410,6 +410,7 @@ def render_dsh_host_prompt(request: Mapping[str, Any]) -> str | None:
 def render_prompt(
     authority: Mapping[str, Any], *, allow_completion: bool = False, detail_read_instruction: str | None = None,
     deliver_model_input: Callable[[str, Mapping[str, Any], str], str] | None = None,
+    inline_provenance_note: bool = False,
 ) -> str:
     """Wrap one signed Turn authority packet in a typed JSON result request.
 
@@ -481,7 +482,9 @@ def render_prompt(
             authority.get("_owner_blocker_guidance") is True
         )
         detail_boundary = detail_read_boundary_instruction(
-            detail, override_instruction=detail_read_instruction,
+            detail,
+            override_instruction=detail_read_instruction,
+            inline_provenance_note=inline_provenance_note,
         )
         # Keep static execution + JSON output-schema rules at the top as a 100%
         # deterministic cacheable prefix before any volatile per-turn payload.
