@@ -374,6 +374,59 @@ test("a settled run outside the rule window frees its hold", () => withRoot(asyn
     ["req-next"]);
 }));
 
+test("a Goal read releases a settled agent hold the Goal total counts", () => withRoot(async root => {
+  await manageSpendCeiling({
+    runtime_root: root, goal_id: goal, operation: "configure", execute: true,
+    unit: "tokens", mode: "hard", window: "24h", amount: 100,
+    owner_reference: "owner", expected_revision: 0,
+  });
+  await manageSpendCeiling({
+    runtime_root: root, goal_id: goal, agent_id: "agent-a", operation: "configure",
+    execute: true, unit: "tokens", mode: "hard", window: "24h", amount: 80,
+    owner_reference: "owner", expected_revision: 1,
+  });
+  const admitted = await manageSpendCeiling({
+    runtime_root: root, goal_id: goal, agent_id: "agent-a", operation: "admit",
+    request_id: "req-agent",
+    observations: {
+      "": {unit: "tokens", observed: 0, coverage: "complete"},
+      "agent-a": {unit: "tokens", observed: 0, coverage: "complete"},
+    },
+    launch_bound: {unit: "tokens", amount: 60, source: "host", readback_id: "r1"},
+  });
+  assert.equal((admitted.decision as Record<string, unknown>).decision, "admit");
+  const settled = await manageSpendCeiling({
+    runtime_root: root, goal_id: goal, agent_id: "agent-a", operation: "settle",
+    request_id: "req-agent", run_id: "run-agent", actual_amount: 60,
+    terminal_evidence: "host run captured",
+    observations: {
+      "": {unit: "tokens", observed: 0, coverage: "complete"},
+      "agent-a": {unit: "tokens", observed: 0, coverage: "complete"},
+    },
+  });
+  assert.equal((settled.reservation as Record<string, unknown>).usage_visible, false);
+  // The row lands after settlement. A Goal read measures the same 60 and the
+  // Goal observation covers every run, so it can release the agent's hold
+  // even though it never measured the agent rule itself.
+  const goalPreview = await manageSpendCeiling({
+    runtime_root: root, goal_id: goal, operation: "preview",
+    observations: {"": {unit: "tokens", observed: 60, coverage: "complete"}},
+    visible_run_usage: {"run-agent": {tokens: 60, windows: {"24h": true}}},
+  });
+  assert.equal((goalPreview.decision as Record<string, unknown>).headroom_before, 40);
+  const followUp = await manageSpendCeiling({
+    runtime_root: root, goal_id: goal, operation: "admit", request_id: "req-goal",
+    observations: {"": {unit: "tokens", observed: 60, coverage: "complete"}},
+    visible_run_usage: {"run-agent": {tokens: 60, windows: {"24h": true}}},
+    launch_bound: {unit: "tokens", amount: 30, source: "host", readback_id: "r2"},
+  });
+  assert.equal((followUp.decision as Record<string, unknown>).decision, "admit");
+  assert.equal((followUp.decision as Record<string, unknown>).headroom_before, 40);
+  const read = await manageSpendCeiling({runtime_root: root, goal_id: goal, operation: "read"});
+  assert.deepEqual((read.outstanding_reserved as Record<string, unknown>[]).map(r => r.request_id),
+    ["req-goal"]);
+}));
+
 test("a stale observation cannot pair with a hold another request released", () => withRoot(async root => {
   await manageSpendCeiling({
     runtime_root: root, goal_id: goal, operation: "configure", execute: true,

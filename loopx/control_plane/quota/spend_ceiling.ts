@@ -250,7 +250,11 @@ function settlementCovered(r: Reservation, usage: VisibleRunUsage,
   if (sameUnit.length === 0) return false;
   return sameUnit.every(rule => {
     if (windows[rule.window] === false) return true;
-    const scopeObservation = observations[rule.agent_id ?? ""];
+    // A rule this request did not measure is vouched for by the Goal
+    // observation of the same unit: it sees every run in the Goal. A caller
+    // that read before the row landed is fenced by settlement_revision, and
+    // a caller that read after it sees the run in its own scope total.
+    const scopeObservation = observations[rule.agent_id ?? ""] ?? observations[""];
     return scopeObservation !== undefined && scopeObservation !== null
       && scopeObservation.unit === r.unit
       && scopeObservation.coverage === "complete"

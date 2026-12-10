@@ -574,3 +574,50 @@ def test_settled_run_outside_the_rule_window_releases_its_hold(tmp_path: Path) -
     assert follow_up["decision"]["decision"] == "admit", follow_up["decision"]
     _, readback = _cli(tmp_path, root, ["spend-ceiling", "--goal-id", GOAL_ID])
     assert [r["request_id"] for r in readback["outstanding_reserved"]] == ["req-next"]
+
+def test_goal_read_releases_a_settled_agent_hold_the_goal_total_counts(
+    tmp_path: Path,
+) -> None:
+    rows = [_run("prior", ago=timedelta(hours=2), usage=_usage(input_tokens=0))]
+    root = _runtime(tmp_path, rows)
+    _configure(tmp_path, root, [{"amount": 100}, {"agent_id": "agent-a", "amount": 80}])
+
+    rc, admitted = _cli(tmp_path, root, [
+        "spend-ceiling", "--goal-id", GOAL_ID, "--agent-id", "agent-a",
+        "--admit", "--request-id", "req-agent",
+        "--launch-bound-amount", "60", "--launch-bound-unit", "tokens",
+        "--launch-bound-source", "host", "--launch-bound-readback-id", "rb-1",
+    ])
+    assert rc == 0, admitted
+    assert admitted["decision"]["decision"] == "admit", admitted["decision"]
+
+    rc, settled = _cli(tmp_path, root, [
+        "spend-ceiling", "--goal-id", GOAL_ID, "--agent-id", "agent-a",
+        "--settle", "--request-id", "req-agent", "--run-id", "run-agent",
+        "--actual-amount", "60", "--terminal-evidence", "host run captured",
+    ])
+    assert rc == 0, settled
+    assert settled["reservation"]["usage_visible"] is False
+
+    # The row lands after settlement. The Goal read measures the same 60 and
+    # its observation covers every run, so it releases the agent's hold even
+    # though this request never measured the agent rule itself.
+    index = root / "goals" / GOAL_ID / "runs" / "index.jsonl"
+    with index.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(_run(
+            "run-agent", ago=timedelta(0), agent_id="agent-a",
+            usage=_usage(input_tokens=60))) + "\n")
+
+    rc, preview = _cli(tmp_path, root, ["spend-ceiling", "--goal-id", GOAL_ID, "--preview"])
+    assert rc == 0, preview
+    assert preview["decision"]["headroom_before"] == 40
+
+    rc, follow_up = _cli(tmp_path, root, [
+        "spend-ceiling", "--goal-id", GOAL_ID, "--admit", "--request-id", "req-goal",
+        "--launch-bound-amount", "30", "--launch-bound-unit", "tokens",
+        "--launch-bound-source", "host", "--launch-bound-readback-id", "rb-2",
+    ])
+    assert rc == 0, follow_up
+    assert follow_up["decision"]["decision"] == "admit", follow_up["decision"]
+    _, readback = _cli(tmp_path, root, ["spend-ceiling", "--goal-id", GOAL_ID])
+    assert [r["request_id"] for r in readback["outstanding_reserved"]] == ["req-goal"]
