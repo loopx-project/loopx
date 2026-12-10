@@ -742,7 +742,7 @@ def test_agent_resume_rejects_changed_profile_before_launch(tmp_path, monkeypatc
     assert len(log.read_text().splitlines()) == 1
 
 
-@pytest.mark.parametrize("case", ["new", "nested", "foreign", "changed-setting", "explicit-trust", "read-only", "resume"])
+@pytest.mark.parametrize("case", ["new", "empty-table", "nested", "foreign", "changed-setting", "explicit-trust", "read-only", "resume"])
 def test_agent_turn_checks_the_codex_profile_loaded_at_native_open(tmp_path, monkeypatch, case):
     executable, log = _fake_codex(tmp_path)
     monkeypatch.setenv("FAKE_CODEX_LOG", str(log))
@@ -757,7 +757,12 @@ def test_agent_turn_checks_the_codex_profile_loaded_at_native_open(tmp_path, mon
     target = tmp_path / "other" if case == "foreign" else repo
     trust = "[projects." + json.dumps(str(target)) + "]\n"
     original = "disable_response_storage = true\n"
-    config.write_text(original + (trust + 'trust_level = "untrusted"\n' if case == "explicit-trust" else ""))
+    initial_project = (
+        trust + 'trust_level = "untrusted"\n' if case == "explicit-trust"
+        else trust if case == "empty-table"
+        else ""
+    )
+    config.write_text(original + initial_project)
     opened = ("disable_response_storage = 1\n" if case == "changed-setting" else original)
     opened += trust + 'trust_level = "trusted"\n'
     runtime = tmp_path / "runtime"
@@ -780,7 +785,7 @@ def test_agent_turn_checks_the_codex_profile_loaded_at_native_open(tmp_path, mon
         return
 
     monkeypatch.setenv("FAKE_CODEX_OPEN_CONFIG", opened)
-    if case in {"new", "nested"}:
+    if case in {"new", "empty-table", "nested"}:
         run_codex_cli_host(first, **options)
         assert config.read_text() == opened
         run_codex_cli_host(second, **options)

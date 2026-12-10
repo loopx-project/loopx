@@ -773,10 +773,12 @@ def codex_native_start_added_project_trust(
     previous_projects = original.get("projects", {})
     projects = opened.get("projects")
     if (not isinstance(previous_projects, dict) or not isinstance(projects, dict)
-            or target in previous_projects or projects.get(target) != {"trust_level": "trusted"}):
+            or (target in previous_projects and previous_projects[target] != {})
+            or projects.get(target) != {"trust_level": "trusted"}):
         return False
     if "projects" not in original:
         original["projects"] = {}
+    previous_projects.pop(target, None)
     del projects[target]
     return _same_toml_values(original, opened)
 
