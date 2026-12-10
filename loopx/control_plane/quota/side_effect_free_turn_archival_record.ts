@@ -30,3 +30,13 @@ export function isSideEffectFreeTurnArchival(
     && typeof record.original_receipt_event_id === "string" && !!record.original_receipt_event_id
     && /^[a-f0-9]{16}$/u.test(String(record.observation_fingerprint));
 }
+
+/** Validate a standalone archival record payload using its self-declared binding. */
+export function isSideEffectFreeTurnArchivalRecord(value: unknown): boolean {
+  const record = typeof value === "object" && value !== null && !Array.isArray(value)
+    ? value as JsonObject : null;
+  if (!record || typeof record.binding_kind !== "string" || typeof record.binding_id !== "string") {
+    return false;
+  }
+  return isSideEffectFreeTurnArchival(record, record.binding_kind, record.binding_id);
+}

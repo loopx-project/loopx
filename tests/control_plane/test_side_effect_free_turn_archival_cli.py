@@ -30,12 +30,27 @@ def _freeze_clock(monkeypatch, instant: datetime) -> None:
     monkeypatch.setattr(runtime_time, "datetime", FrozenDatetime)
 
 
-def _setup_cli_fixture(tmp_path, monkeypatch, capsys, provider: str):
+def _setup_cli_fixture(
+    tmp_path,
+    monkeypatch,
+    capsys,
+    provider: str,
+    *,
+    compute_slots: int | None = None,
+    replan_after_effective_turns: int | None = None,
+):
     isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = write_legacy_fixture(tmp_path)
     config = json.loads(registry.read_text(encoding="utf-8"))
     goal = config["goals"][0]
     goal["coordination"]["registered_agents"] = [OWNER, PEER]
+    if compute_slots is not None:
+        goal.setdefault("quota", {})["compute"] = float(compute_slots)
+        goal["quota"]["allowed_slots"] = compute_slots
+    if replan_after_effective_turns is not None:
+        goal.setdefault("execution_profile", {})["replan_after_effective_turns"] = (
+            replan_after_effective_turns
+        )
     registry.write_text(json.dumps(config), encoding="utf-8")
     goal_id = goal["id"]
     state = project / goal["state_file"]
@@ -284,3 +299,122 @@ def test_archival_cli_rejects_conflicting_flags_and_turns_with_side_effects(
     assert denied["ok"] is False
     assert denied.get("error_code") == "turn_has_side_effects"
     assert _spend_run_count(fx["runtime"], goal_id=fx["goal_id"]) == 0
+
+
+def test_six_archivals_do_not_trigger_periodic_replan_vs_real_work_control(
+    tmp_path, monkeypatch, capsys,
+):
+    # Six consecutive empty archival closeouts keep normal quota admission (0 debits, no periodic replan).
+    fx_arch = _setup_cli_fixture(
+        tmp_path / "archival",
+        monkeypatch,
+        capsys,
+        "sqlite",
+        compute_slots=12,
+        replan_after_effective_turns=6,
+    )
+    cli_arch = fx_arch["cli"]
+    code, arch_first = cli_arch(
+        "refresh-state",
+        "--archive-unsettled-turn",
+        "--goal-id", fx_arch["goal_id"],
+        "--agent-id", OWNER,
+        "--todo-id", fx_arch["todo_id"],
+        "--turn-instance-id", TURN,
+    )
+    assert code == 0 and arch_first["replay_phase"] == "settled", arch_first
+    for idx in range(2, 7):
+        turn_id = f"turn-archival-{idx}"
+        code, adm = cli_arch(
+            "quota", "should-run",
+            "--context-delivery", "off",
+            "--codex-app",
+            "--goal-id", fx_arch["goal_id"],
+            "--agent-id", OWNER,
+            "--turn-instance-id", turn_id,
+            "--available-capability", "network",
+        )
+        assert code == 0 and adm["normal_delivery_allowed"] is True, adm
+        code, arch = cli_arch(
+            "refresh-state",
+            "--archive-unsettled-turn",
+            "--goal-id", fx_arch["goal_id"],
+            "--agent-id", OWNER,
+            "--todo-id", fx_arch["todo_id"],
+            "--turn-instance-id", turn_id,
+        )
+        assert code == 0 and arch["replay_phase"] == "settled", arch
+    assert _spend_run_count(fx_arch["runtime"], goal_id=fx_arch["goal_id"]) == 0
+
+    code, seventh_adm = cli_arch(
+        "quota", "should-run",
+        "--context-delivery", "off",
+        "--codex-app",
+        "--goal-id", fx_arch["goal_id"],
+        "--agent-id", OWNER,
+        "--turn-instance-id", "turn-archival-7",
+        "--available-capability", "network",
+    )
+    assert code == 0, seventh_adm
+    assert seventh_adm["decision"] == "run", seventh_adm
+    assert seventh_adm["effective_action"] == "normal_run", seventh_adm
+    assert seventh_adm["normal_delivery_allowed"] is True, seventh_adm
+    assert seventh_adm.get("autonomous_replan_obligation") is None, seventh_adm
+
+    # Control: six genuine settled work Turns still trigger periodic_review_due.
+    fx_work = _setup_cli_fixture(
+        tmp_path / "real-work",
+        monkeypatch,
+        capsys,
+        "sqlite",
+        compute_slots=12,
+        replan_after_effective_turns=6,
+    )
+    cli_work = fx_work["cli"]
+    lease_proof = fx_work["lease_proof"]
+    for idx in range(1, 7):
+        turn_id = TURN if idx == 1 else f"turn-work-{idx}"
+        if idx > 1:
+            code, adm = cli_work(
+                "quota", "should-run",
+                "--context-delivery", "off",
+                "--codex-app",
+                "--goal-id", fx_work["goal_id"],
+                "--agent-id", OWNER,
+                "--turn-instance-id", turn_id,
+                "--available-capability", "network",
+            )
+            assert code == 0 and adm["normal_delivery_allowed"] is True, adm
+        code, settled = cli_work(
+            "refresh-state",
+            "--goal-id", fx_work["goal_id"],
+            "--agent-id", OWNER,
+            "--todo-id", fx_work["todo_id"],
+            "--turn-instance-id", turn_id,
+            "--classification", "validated_progress",
+            "--delivery-batch-scale", "single_surface",
+            "--delivery-outcome", "outcome_progress",
+            "--delivery-boundary", "in_flight_continuation",
+            "--progress-result-class", "advanced",
+            "--progress-evidence-id", f"evidence:work-{idx}",
+            "--task-lease-idempotency-key", lease_proof["idempotency_key"],
+            "--task-lease-expected-version", str(lease_proof["expected_version"]),
+            "--settle-turn",
+            "--settlement-receipt",
+        )
+        assert code == 0 and settled["settlement_progress"]["state"] == "settled", settled
+    assert _spend_run_count(fx_work["runtime"], goal_id=fx_work["goal_id"]) == 6
+
+    code, replan = cli_work(
+        "quota", "should-run",
+        "--context-delivery", "off",
+        "--codex-app",
+        "--goal-id", fx_work["goal_id"],
+        "--agent-id", OWNER,
+        "--turn-instance-id", "turn-work-7",
+        "--available-capability", "network",
+    )
+    assert code == 0, replan
+    assert replan["effective_action"] == "autonomous_replan_required", replan
+    assert replan["normal_delivery_allowed"] is False, replan
+    assert "periodic_review_due" in json.dumps(replan.get("autonomous_replan_obligation")), replan
