@@ -555,13 +555,20 @@ class ArkMaHttpClient:
             return False
 
     @staticmethod
-    def _latest_event_is_requires_action(events: Sequence[Mapping[str, Any]]) -> bool:
+    def _latest_event_needs_pre_interrupt(events: Sequence[Mapping[str, Any]]) -> bool:
         if not events:
             return False
         first_ts = str(events[0].get("created_at") or "")
         last_ts = str(events[-1].get("created_at") or "")
         latest = events[-1] if (len(events) >= 2 and first_ts and last_ts and first_ts <= last_ts) else events[0]
         ev_type = str(latest.get("type") or "").strip()
+        if ev_type in {
+            "session.status_running",
+            "session.thread_status_running",
+            "span.model_request_start",
+            "agent.tool_use",
+        }:
+            return True
         reason = latest.get("stop_reason")
         return (
             ev_type in {"session.status_idle", "session.thread_status_idle"}
@@ -601,7 +608,7 @@ class ArkMaHttpClient:
         clear_stale_requires_action: bool,
     ) -> tuple[set[str], str | None]:
         prior_events = self._list_session_events(session_id, limit=5, max_pages=1, deadline=deadline)
-        if clear_stale_requires_action and self._latest_event_is_requires_action(prior_events):
+        if clear_stale_requires_action and self._latest_event_needs_pre_interrupt(prior_events):
             rem = (deadline - time.monotonic()) if deadline is not None else 5.0
             if self.interrupt_session(session_id, session_thread_id=session_thread_id, timeout_seconds=min(5.0, max(1.0, rem))):
                 rem_wait = (deadline - time.monotonic()) if deadline is not None else None

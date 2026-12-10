@@ -667,3 +667,100 @@ def test_ark_ma_idle_stall_watchdog_resets_on_events_and_interrupts_on_stall() -
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_ark_ma_self_hosted_auto_interrupts_orphaned_running_turn_before_posting(tmp_path: Path) -> None:
+    posted_types: list[str] = []
+    events: list[dict[str, Any]] = [
+        {"id": "sevt-old-u", "type": "user.message", "created_at": "2026-12-10T15:10:00Z"},
+        {"id": "sevt-old-run", "type": "span.model_request_start", "created_at": "2026-12-10T15:10:01Z"},
+    ]
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+        def _json(self, code: int, payload: dict[str, Any]) -> None:
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self) -> None:  # noqa: N802
+            parsed = urlparse(self.path)
+            parts = [p for p in parsed.path.split("/") if p]
+            if len(parts) == 4 and parts[:3] == ["api", "v3", "sessions"]:
+                self._json(200, {"id": parts[3], "status": "idle"})
+                return
+            if len(parts) == 5 and parts[:3] == ["api", "v3", "sessions"] and parts[4] == "events":
+                qs = parse_qs(parsed.query)
+                data = list(reversed(events)) if qs.get("order", ["asc"])[0] == "desc" else list(events)
+                limit = int(qs.get("limit", ["50"])[0])
+                self._json(200, {"data": data[:limit], "next_page": None})
+                return
+            self._json(404, {"error": "not found"})
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length") or "0")
+            payload = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+            ev0 = payload["events"][0]
+            ev_type = ev0["type"]
+            posted_types.append(ev_type)
+            if ev_type == "user.interrupt":
+                events.extend(
+                    [
+                        {"id": "sevt-int-1", "type": "user.interrupt", "created_at": "2026-12-10T15:13:00Z"},
+                        {
+                            "id": "sevt-int-idle",
+                            "type": "session.status_idle",
+                            "stop_reason": {"type": "end_turn"},
+                            "created_at": "2026-12-10T15:13:01Z",
+                        },
+                    ]
+                )
+                self._json(200, {"data": [{"id": "sevt-int-1", "type": "user.interrupt"}]})
+                return
+            events.extend(
+                [
+                    {"id": "sevt-new-u", "type": "user.message", "content": ev0["content"], "created_at": "2026-12-10T15:13:02Z"},
+                    {
+                        "id": "sevt-new-msg",
+                        "type": "agent.message",
+                        "content": [{"type": "text", "text": "ORPHAN_CLEARED_OK"}],
+                        "created_at": "2026-12-10T15:13:03Z",
+                    },
+                    {
+                        "id": "sevt-new-idle",
+                        "type": "session.status_idle",
+                        "stop_reason": {"type": "end_turn"},
+                        "created_at": "2026-12-10T15:13:04Z",
+                    },
+                ]
+            )
+            self._json(200, {"data": [{"id": "sevt-new-u", "type": "user.message"}]})
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    host, port = server.server_address
+    try:
+        client = ArkMaHttpClient(
+            base_url=f"http://{host}:{port}",
+            api_key_env="ARK_API_KEY",
+            poll_interval_seconds=0.02,
+            environ={"ARK_API_KEY": "plat-secret-123456"},
+        )
+        executor = build_workspace_self_hosted_tool_executor(work_dir=tmp_path)
+        out = client.send_turn_events(
+            session_id="sesn-orphan-run",
+            text="fresh turn after restart",
+            timeout_seconds=5.0,
+            tool_executor=executor,
+        )
+        assert any(ev.get("type") == "agent.message" for ev in out)
+        assert posted_types == ["user.interrupt", "user.message"]
+    finally:
+        server.shutdown()
+        server.server_close()
