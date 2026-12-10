@@ -25,6 +25,8 @@ from typing import Any
 
 import pytest
 
+from loopx.chat_action_store import ChatActionStore
+from loopx.chat_actions import ChatActionService
 from loopx.control_plane.coordination.local_authority import (
     LocalCoordinationAuthorityRejection,
     read_canonical_todos_if_promoted,
@@ -156,6 +158,101 @@ def _canonical_records(registry: Path) -> dict[str, dict[str, Any]]:
         item["todo_id"]: item
         for item in list_goal_todos(registry_path=registry, goal_id="goal-verify")["todos"]
     }
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_verify_tree_metric_evidence_requires_the_current_owner_threshold(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    provider: str,
+) -> None:
+    registry, runtime, _ = _setup_canonical_todo_workspace(tmp_path, monkeypatch, provider=provider)
+    project = tmp_path / "project"
+    report = project / "metric.json"
+    report.write_text(json.dumps({"control_plane_tax_ratio": "0.04"}), encoding="utf-8")
+    declaration = tmp_path / "acceptance.json"
+
+    def cli(*args: str) -> tuple[int, dict[str, Any]]:
+        return run_json_cli_result(
+            "goal-acceptance", *args, "--goal-id", "goal-verify",
+            registry_path=registry, runtime_root=runtime,
+        )
+
+    def propose_limit(limit_percent: int) -> None:
+        checker = project / f"check_tax_{limit_percent}_percent.py"
+        checker.write_text(
+            "import json\n"
+            "from decimal import Decimal\n"
+            "from pathlib import Path\n"
+            "report = json.loads(Path('metric.json').read_text())\n"
+            "observed = Decimal(report['control_plane_tax_ratio'])\n"
+            f"maximum = Decimal({limit_percent}) / 100\n"
+            "raise SystemExit(0 if observed.is_finite() and 0 <= observed <= maximum else 1)\n",
+            encoding="utf-8",
+        )
+        declaration.write_text(json.dumps({
+            "scope": {"kind": "selected_work", "todo_ids": ["todo_target"]},
+            "objective": "Keep the control-plane tax within the accepted limit",
+            "non_goals": [],
+            "bindings": [{"todo_id": "todo_target", "criterion_ids": ["tax"]}],
+            "criteria": [{
+                "id": "tax", "description": "Check the measured control-plane tax",
+                "validation_argv": ["loopx:python", checker.name],
+                "validation_timeout_seconds": 5,
+                "validation_files": [{"path": checker.name, "sha256": hashlib.sha256(checker.read_bytes()).hexdigest()}],
+                "oracle": {"kind": "owner_pinned_oracle", "source_id": "verify-tree-tax",
+                           "input_refs": [], "output_refs": [report.name]},
+            }],
+        }), encoding="utf-8")
+
+    code, initial = cli("inspect")
+    assert code == 0, initial
+    propose_limit(5)
+    code, configured = cli("configure", "--document", str(declaration),
+                           "--expected-provider-revision", initial["provider_revision"], "--execute")
+    assert code == 0, configured
+    code, accepted = cli("verify", "--execute")
+    assert code == 0 and accepted["checks_passed"], accepted
+    first = accepted["goal_acceptance_contract"]
+    assert first["criteria"][0]["oracle"]["state"] == "current"
+    first_evidence = first["verification"]["results"][0]["oracle_evidence"]
+    assert first_evidence["output_versions"] == [{
+        "ref": report.name, "sha256": hashlib.sha256(report.read_bytes()).hexdigest(),
+    }]
+
+    propose_limit(3)
+    code, prepared = cli("prepare", "--document", str(declaration), "--agent-id", "agent-a",
+                         "--operation-id", "tighten-tax-limit", "--execute")
+    assert code == 0 and prepared["prepared"] and not prepared["executed"], prepared
+    assert cli("inspect")[1]["goal_acceptance_contract"] == first
+    service = ChatActionService(store=ChatActionStore(runtime / "chat" / "actions"), registry_path=registry)
+    applied = service.apply(prepared["proposal"]["proposal_id"])["proposal"]
+    assert applied["status"] == "applied" and applied["receipt"]["checks_passed"] is False
+    code, current = cli("inspect")
+    assert code == 0, current
+    contract = current["goal_acceptance_contract"]
+    assert contract["revision"] == first["revision"] + 1 and contract["digest"] != first["digest"]
+    assert contract["criteria"][0]["oracle"]["state"] == "failed"
+    assert contract["verification"]["contract_revision"] == contract["revision"]
+    assert contract["verification"]["results"][0]["passed"] is False
+
+    propose_limit(10)
+    code, denied = cli("configure", "--document", str(declaration), "--agent-id", "agent-a",
+                       "--expected-provider-revision", current["provider_revision"], "--execute")
+    assert code != 0, denied
+    assert cli("inspect")[1]["goal_acceptance_contract"] == contract
+
+    report.write_text(json.dumps({"control_plane_tax_ratio": "0.03"}), encoding="utf-8")
+    code, qualified = cli("verify", "--execute")
+    assert code == 0 and qualified["checks_passed"], qualified
+    latest = qualified["goal_acceptance_contract"]
+    evidence = latest["verification"]["results"][0]["oracle_evidence"]
+    assert latest["revision"] == latest["verification"]["contract_revision"] == contract["revision"]
+    assert latest["criteria"][0]["oracle"]["state"] == "current"
+    assert evidence["source_digest"] != first_evidence["source_digest"]
+    assert evidence["output_versions"] == [{
+        "ref": report.name, "sha256": hashlib.sha256(report.read_bytes()).hexdigest(),
+    }]
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
