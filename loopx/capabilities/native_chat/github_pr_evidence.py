@@ -245,8 +245,28 @@ def _summarize_checks(rollup: Any, *, truncated: bool = False) -> dict[str, Any]
     return result
 
 
+def _resolve_head_committed_at(row: Mapping[str, Any], *, head_oid: str) -> str | None:
+    direct = row.get("headCommitCommittedAt") or row.get("head_committed_at")
+    if isinstance(direct, str) and direct.strip():
+        return direct.strip()
+    commits = row.get("commits")
+    if isinstance(commits, list) and head_oid:
+        for commit in commits:
+            if not isinstance(commit, Mapping):
+                continue
+            oid = str(commit.get("oid") or "").strip()
+            committed = commit.get("committedDate")
+            if oid.casefold() == head_oid.casefold() and isinstance(committed, str) and committed.strip():
+                return committed.strip()
+    return None
+
+
 def _extract_review_record(
-    review: Mapping[str, Any], *, head_oid: str, pr_author: str
+    review: Mapping[str, Any],
+    *,
+    head_oid: str,
+    pr_author: str,
+    head_committed_at: str | None = None,
 ) -> dict[str, Any]:
     raw_author = review.get("author") or review.get("user") or {}
     author_login = str(
@@ -292,8 +312,9 @@ def _extract_review_record(
         and state == "COMMENTED"
         and author_owned_review_title_matches(body, verdict)
     )
+    body_check_behavior = check_review_body(body, head_oid=head_oid, behavior_bearing=True)
     bilingual_valid = bool(
-        check_review_body(body, head_oid=head_oid, behavior_bearing=True)["valid"]
+        body_check_behavior["valid"]
         or check_review_body(body, head_oid=head_oid, behavior_bearing=False)["valid"]
     )
     formal_matches_verdict = (
@@ -327,7 +348,17 @@ def _extract_review_record(
         )
     )
     decls = reviewer_declaration_lines(body)
-    return {
+    submitted_at = str(review.get("submittedAt") or review.get("submitted_at") or "").strip() or None
+    head_commit_ts = _parse_iso_timestamp(head_committed_at)
+    submitted_ts = _parse_iso_timestamp(submitted_at)
+    covers_head_commit = (
+        True
+        if head_commit_ts is None
+        else (submitted_ts is not None and submitted_ts[0] >= head_commit_ts[0])
+    )
+    head_binding = body_check_behavior["head_binding"]
+    body_mentions_head = head_binding["exact_head_mentioned"] is True
+    record: dict[str, Any] = {
         "id": str(review.get("id") or review.get("node_id") or "").strip() or None,
         "url": str(review.get("url") or review.get("html_url") or "").strip() or None,
         "author_login": author_login or None,
@@ -342,22 +373,39 @@ def _extract_review_record(
         "bilingual_valid": bilingual_valid,
         "valid_verdict_review": valid_verdict_review,
         "reviewer_declaration": decls[0] if decls else None,
-        "submitted_at": str(review.get("submittedAt") or review.get("submitted_at") or "").strip() or None,
+        "submitted_at": submitted_at,
     }
+    if not covers_head_commit:
+        record["covers_head_commit"] = False
+        record["head_binding"] = head_binding
+        if valid_verdict_review or body_mentions_head:
+            record["explicitly_binds_head"] = True
+    return record
 
 
 def _actor_actionable_verdict(record: Mapping[str, Any]) -> str | None:
-    if record.get("state") == "DISMISSED":
+    state = str(record.get("state") or "").strip().upper()
+    if state == "DISMISSED":
         return "DISMISSED"
+    verdict = record.get("verdict")
     if record.get("valid_verdict_review"):
-        verdict = record.get("verdict")
         return str(verdict) if verdict in {"APPROVE", "REQUEST_CHANGES"} else None
     formal = record.get("formal_github_verdict")
-    verdict = record.get("verdict")
     if formal and verdict and formal != verdict:
         return "CONFLICT"
     if formal in {"APPROVE", "REQUEST_CHANGES"}:
         return str(formal)
+    has_reviewer_declaration = bool(str(record.get("reviewer_declaration") or "").strip())
+    if (
+        state == "COMMENTED"
+        and verdict == "REQUEST_CHANGES"
+        and (record.get("author_is_pr_author") is not True or has_reviewer_declaration)
+        and not (
+            record.get("covers_head_commit") is False
+            and record.get("explicitly_binds_head") is not True
+        )
+    ):
+        return "REQUEST_CHANGES"
     return None
 
 
@@ -499,7 +547,14 @@ def _summarize_request_changes_stall(
         parsed_ts = _parse_iso_timestamp(review.get("submittedAt") or review.get("submitted_at"))
         if parsed_ts is None or parsed_ts[0] <= stalled_anchor_dt:
             continue
-        if _extract_review_record(review, head_oid=head_oid, pr_author=pr_author)["valid_verdict_review"]:
+        if _actor_actionable_verdict(
+            _extract_review_record(
+                review,
+                head_oid=head_oid,
+                pr_author=pr_author,
+                head_committed_at=_resolve_head_committed_at(row, head_oid=head_oid),
+            )
+        ) is not None:
             continue
         role_info = _post_reply_role(review, pr_author=pr_author, rc_reviewer_logins=rc_reviewer_logins)
         if role_info is not None:
@@ -521,6 +576,7 @@ def _summarize_request_changes_stall(
 def summarize_github_pr_signal(row: Mapping[str, Any]) -> dict[str, Any]:
     """Project compact, deterministic exact-head review, check, and gate facts."""
     head_oid = str(row.get("headRefOid") or "").strip()
+    head_committed_at = _resolve_head_committed_at(row, head_oid=head_oid)
     raw_author = row.get("author")
     pr_author = str(
         raw_author.get("login") if isinstance(raw_author, Mapping) else (raw_author or "")
@@ -536,7 +592,14 @@ def summarize_github_pr_signal(row: Mapping[str, Any]) -> dict[str, Any]:
         if not head_oid or commit_oid.casefold() != head_oid.casefold():
             stale_count += 1
             continue
-        exact_reviews.append(_extract_review_record(review, head_oid=head_oid, pr_author=pr_author))
+        exact_reviews.append(
+            _extract_review_record(
+                review,
+                head_oid=head_oid,
+                pr_author=pr_author,
+                head_committed_at=head_committed_at,
+            )
+        )
     timed_reviews = [(chronology_key(review["submitted_at"]), review) for review in exact_reviews]
     # An undated verdict could supersede a dated one. Preserve the legacy
     # decision order when the evidence cannot establish their chronology.
@@ -697,7 +760,15 @@ def summarize_github_pr_signal(row: Mapping[str, Any]) -> dict[str, Any]:
 _GITHUB_PR_LIST_PAGE_SIZE = 50
 _GITHUB_OPEN_PRS_PAGE_SIZES = (50, 25, 15, 10)
 _TRANSIENT_GITHUB_GATEWAY_RE = re.compile(
-    r"(?:HTTP\s+50[234]\b|502\s+Bad\s+Gateway|503\s+Service\s+Unavailable|504\s+Gateway\s+Timeout)",
+    r"(?:HTTP\s+50[234]\b"
+    r"|502\s+Bad\s+Gateway"
+    r"|503\s+Service\s+Unavailable"
+    r"|504\s+Gateway\s+Timeout"
+    r"|unexpected\s+EOF"
+    r"|\bEOF\b"
+    r"|connection\s+reset\s+by\s+peer"
+    r"|TLS\s+handshake\s+timeout"
+    r"|i/o\s+timeout)",
     re.IGNORECASE,
 )
 _GITHUB_PR_LIST_MAX_PAGES = 25

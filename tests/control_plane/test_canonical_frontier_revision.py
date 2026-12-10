@@ -9,7 +9,7 @@ import pytest
 from canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime
 from test_goal_amendment_proposal import _write_fixture, GOAL_ID
 from loopx.control_plane.goals.goal_frontier.long_todo_chain import evaluate_long_todo_chain
-from loopx.control_plane.goals.shared_goal_alignment import project_shared_goal_alignment
+from loopx.cli_commands.shared_goal_alignment import project_shared_goal_alignment
 from loopx.control_plane.testing.canary_harness import run_json_cli_result
 from loopx.control_plane.work_items.progress_observation import semantic_delta_from_writeback
 from loopx.status import active_state_todo_fields

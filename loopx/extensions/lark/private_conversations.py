@@ -28,10 +28,10 @@ from ...file_lock import exclusive_file_lock
 from . import private_mention_topics, private_steward_triage as triage
 from .cli_transport import CommandRunner
 from .conversation_identity import LarkOwnerIdentityUnavailable, identity_ref, lark_private_source
+from .conversation_interaction import emit_processing_feedback, emit_received_feedback
 from .event_inbox import acknowledge_lark_event_inbox, ingest_lark_event_inbox
 from .goal_channel_transport import record_event_timing
 from .identity_shapes import LARK_APP_ID_PATTERN
-from .inbox_reactions import mark_lark_event_inbox_processing, mark_lark_event_inbox_received
 from .inbox_reply import (
     SourceAuthorityVerifier, _message, reply_lark_event_inbox, update_lark_inbox_reply, verify_lark_inbox_reply,
 )
@@ -63,6 +63,7 @@ from .private_source_verification import (
     _req_dict, _str_field, _valid_user_sender as _valid_user_sender,
 )
 from .private_topic_lanes import expected_private_source, finalize_private_steward_lane, resolve_private_steward_lane
+from .private_voice import VoiceInputError, doubao_voice_enabled, download_steward_voice, recognize_doubao_voice, voice_file_key
 from .private_web_projection import (
     PrivateUnsupportedMediaHistory as PrivateUnsupportedMediaHistory, PrivateWebProjectionMixin,
     _command_text, _same_fields, _status_text as _status_text,
@@ -521,6 +522,52 @@ class LarkPrivateConversations(
             raise ValueError("private source could not be captured")
         return path
 
+    def _extract_steward_voice(
+        self, path: Path, record: Payload, binding: PayloadView, source_message: PayloadView,
+    ) -> tuple[str, dict[str, str] | None]:
+        event = _mapping(record["event"])
+        profile = _str_field(record, "profile")
+        if (binding.get("context_kind") != "steward" or binding.get("audience", "owner") != "owner"
+                or event.get("chat_type") != "p2p" or record.get("capture_origin") == "provider_history"):
+            return "", None
+        if _msg_type(source_message) != "audio":
+            return "", {"status": "source_conflict"}
+        if record.get("attachment_notice"):
+            return "", None
+        if not record.get("voice_started") and not doubao_voice_enabled(profile):
+            return "", None
+        try:
+            key = voice_file_key(source_message)
+            digest = hashlib.sha256(key.encode()).hexdigest()
+            if record.get("voice_resource_sha256", digest) != digest:
+                return "", {"status": "source_conflict"}
+            if record.get("voice_started"):
+                transcript = record.get("voice_transcript")
+                if isinstance(transcript, str) and transcript.strip():
+                    return transcript, None
+                # A prior process may have sent the request without receiving
+                # the response. Do not submit those bytes a second time.
+                raise VoiceInputError("上一笔语音转写结果未能确认，尚未提交执行。请核对后重新发送或改用文字。")
+            audio = download_steward_voice(
+                key=key, message_id=_str_field(event, "message_id"),
+                profile=profile, cli_bin=self.cli_bin, runner=self.runner,
+            )
+            fresh = self._source_message(record)
+            if fresh is None:
+                return "", {"status": "source_verification_failed"}
+            if _msg_type(fresh) != "audio" or voice_file_key(fresh) != key:
+                return "", {"status": "source_conflict"}
+            record.update(voice_started=True, voice_resource_sha256=digest)
+            _atomic_write_json(path, record)
+            transcript = recognize_doubao_voice(audio, request_ref=_str_field(record, "request_ref"))
+            record["voice_transcript"] = transcript
+            _atomic_write_json(path, record)
+            return transcript, None
+        except VoiceInputError as exc:
+            record["attachment_notice"] = str(exc)
+            _atomic_write_json(path, record)
+            return "", None
+
     def _extract_admit_input(
         self, path: Path, record: Payload, selected: Payload, source_message: PayloadView,
         message_type: str, *, history_review: bool,
@@ -533,6 +580,9 @@ class LarkPrivateConversations(
                 return "", [], {"status": "invalid_text" if text is None else "empty_text"}
             captured = triage.capture_message(self, path, record, selected, text, history_review=history_review)
             return text, [], dict(captured) if captured is not None else None
+        if message_type == "audio":
+            text, early = self._extract_steward_voice(path, record, _mapping(selected["binding"]), source_message)
+            return text, [], early
         if message_type in {"image", "post"}:
             if _msg_type(source_message) != message_type:
                 return "", [], {"status": "source_conflict"}
@@ -718,12 +768,21 @@ class LarkPrivateConversations(
             if binding.get("audience") == "group":
                 _atomic_write_json(path, record)
             message_type = str(event.get("message_type") or "")
+            if message_type == "audio" and record["status"] == "delivered" and not record.get("voice_started"):
+                # Old unsupported-audio receipts stay terminal after activation.
+                return {"status": "command_recorded"}
             text, attachments, early = self._extract_admit_input(
                 path, record, selected, source_message, message_type, history_review=history_review,
             )
             if early is not None:
                 return early
-            command_input = private_message_caption(_str_field(record, "source_content")) if attachments else text.strip()
+            if message_type == "audio" and record["status"] == "delivered":
+                return {"status": "durably_accepted" if record.get("turn_id") else "command_recorded"}
+            # An ASR transcript is conversation content. It can never select
+            # an exact chat control or resolve a protected command string.
+            command_input = "" if message_type == "audio" else (
+                private_message_caption(_str_field(record, "source_content")) if attachments else text.strip()
+            )
             if binding.get("audience") == "group" and message_type == "text":
                 command_input = _str_field(source_message, "_command_input")
             prefixes = (("/agent", "select_agent"), *(_STEWARD_PREFIX_COMMANDS if binding["context_kind"] == "steward" else ()))
@@ -732,7 +791,10 @@ class LarkPrivateConversations(
                 or {"/agents": "agents", "/project": "select_project"}.get(command_input)
                 or next((cmd for prefix, cmd in prefixes if command_input == prefix or command_input.startswith(prefix + " ")), None)
             )
-            if message_type not in {"text", "image", "post"} or record.get("attachment_notice"):
+            ordinary_input = message_type in {"text", "image", "post"} or (
+                message_type == "audio" and bool(text)
+            )
+            if not ordinary_input or record.get("attachment_notice"):
                 command = "unsupported"
             if command is None:
                 try:
@@ -752,7 +814,21 @@ class LarkPrivateConversations(
                         lambda fresh: self._source_message(record, selected=fresh))
                     if command is None else None
                 )
-                native_mention = command is None and source_message.get("_native_mention") is True
+                if command is None and message_type == "audio":
+                    def verify_voice_source(fresh: Payload) -> None:
+                        current = self._source_message(record, selected=fresh)
+                        if current is None or _msg_type(current) != "audio":
+                            raise PrivateSourceUnavailable("original Lark voice is unavailable")
+                        try:
+                            unchanged = voice_file_key(current) == voice_file_key(source_message)
+                        except VoiceInputError as exc:
+                            raise PrivateSourceUnavailable("original Lark voice resource is unavailable") from exc
+                        if not unchanged:
+                            raise PrivateSourceUnavailable("original Lark voice resource changed")
+
+                    preflight = verify_voice_source
+                native_mention = (command is None and message_type != "audio"
+                                  and source_message.get("_native_mention") is True)
                 source, selected = finalize_private_steward_lane(
                     transport=self, path=path, record=record, binding=binding, base_source=base_source,
                     current_source=source, selected=selected, event=event, request_ref=request,
@@ -849,11 +925,11 @@ class LarkPrivateConversations(
             return
         config, event = inbox(), _mapping(record["event"])
         result = (
-            mark_lark_event_inbox_processing(
+            emit_processing_feedback(
                 project=self.runtime_root, config_path=config,
-                message_id=_str_field(event, "message_id"), execute=True, runner=self._reply_runner,
-            ) if processing else mark_lark_event_inbox_received(
-                project=self.runtime_root, config_path=config, event=event, runner=self._reply_runner,
+                message_id=_str_field(event, "message_id"), runner=self._reply_runner, fail_open=False,
+            ) if processing else emit_received_feedback(
+                project=self.runtime_root, config_path=config, event=event, runner=self._reply_runner, fail_open=False,
             )
         )
         feedback[phase] = result

@@ -242,25 +242,67 @@ def test_runtime_started_by_smoke_is_stopped_before_fixture_cleanup(tmp_path, mo
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX process exit observation")
-@pytest.mark.parametrize("outcome", ["passed", "failed", "timed_out"])
-def test_smoke_retires_every_owned_runtime_revision(tmp_path, monkeypatch, outcome):
+@pytest.mark.parametrize(
+    ("outcome", "observe_group", "delay_first_retirement"),
+    [
+        pytest.param("passed", True, False, id="passed-True"),
+        pytest.param("failed", True, False, id="failed-True"),
+        pytest.param("timed_out", True, False, id="timed_out-True"),
+        pytest.param("timed_out", False, False, id="unconfirmed-group"),
+        pytest.param("timed_out", False, True, id="pending-shutdown-with-unconfirmed-group"),
+    ],
+)
+def test_smoke_retires_every_owned_runtime_revision(
+    tmp_path, monkeypatch, outcome, observe_group, delay_first_retirement,
+):
     from loopx.control_plane import effect_runtime
 
     marker = tmp_path / "owned-runtimes.json"
+    retirement_started = tmp_path / "first-retirement-started"
+    allow_retirement = tmp_path / "allow-first-retirement"
+    delay_setup = ""
+    delay_reset = ""
+    if delay_first_retirement:
+        preload = tmp_path / "delay-first-retirement.mjs"
+        preload.write_text(
+            "import { existsSync, writeFileSync } from 'node:fs';\n"
+            "const exit = process.exit.bind(process);\n"
+            f"process.exit = code => {{ writeFileSync({json.dumps(str(retirement_started))}, 'ready');\n"
+            f"const poll = setInterval(() => {{ if (existsSync({json.dumps(str(allow_retirement))})) {{\n"
+            "clearInterval(poll); exit(code); } }, 10); };\n",
+            encoding="utf-8",
+        )
+        option = "--import=" + preload.as_uri()
+        delay_setup = (
+            "original_options = os.environ.pop('NODE_OPTIONS', None)\n"
+            f"os.environ['NODE_OPTIONS'] = ((original_options or '') + ' ' + {option!r}).strip()\n"
+        )
+        delay_reset = (
+            "os.environ.pop('NODE_OPTIONS')\n"
+            "if original_options is not None: os.environ['NODE_OPTIONS'] = original_options\n"
+        )
     examples = tmp_path / "examples"
     examples.mkdir()
     script = examples / "revisions.py"
     script.write_text(
-        "import json,os,time\nfrom pathlib import Path\n"
+        "import json,os,tempfile,time\nfrom pathlib import Path\n"
+        "from loopx.canary.runner import smoke_runtime_fixture\n"
         "from loopx.control_plane import effect_runtime as r\n"
-        "infos=[]\n"
-        "for fingerprint in (r._runtime_fingerprint(), 'f'*64):\n"
-        " infos.append(r._start_runtime(fingerprint=fingerprint, info_path=r._runtime_info_path(fingerprint)))\n"
-        f"marker = Path({str(marker)!r})\n"
-        "staged = marker.with_suffix('.tmp')\n"
-        "staged.write_text(json.dumps({'root':os.environ['TMPDIR'],'infos':infos}), encoding='utf-8')\n"
-        "os.replace(staged, marker)\n"
-        + ("time.sleep(60)\n" if outcome == "timed_out" else "")
+        + delay_setup
+        + "fingerprint = r._runtime_fingerprint()\n"
+        "infos = [r._start_runtime(fingerprint=fingerprint, info_path=r._runtime_info_path(fingerprint))]\n"
+        + delay_reset
+        + "with smoke_runtime_fixture() as scope:\n"
+        " tempfile.tempdir = str(scope)\n"
+        " fingerprint = 'f'*64\n"
+        " locator = r._runtime_info_path(fingerprint)\n"
+        " assert locator.is_relative_to(scope)\n"
+        " infos.append(r._start_runtime(fingerprint=fingerprint, info_path=locator))\n"
+        f" marker = Path({str(marker)!r})\n"
+        " staged = marker.with_suffix('.tmp')\n"
+        " staged.write_text(json.dumps({'root':os.environ['TMPDIR'],'infos':infos}), encoding='utf-8')\n"
+        " os.replace(staged, marker)\n"
+        + (" time.sleep(60)\n" if outcome == "timed_out" else "")
         + f"raise SystemExit({3 if outcome == 'failed' else 0})\n",
         encoding="utf-8",
     )
@@ -277,6 +319,14 @@ def test_smoke_retires_every_owned_runtime_revision(tmp_path, monkeypatch, outco
         return process
 
     monkeypatch.setattr(subprocess, "Popen", spawn)
+    if not observe_group:
+        terminate = runner.force_terminate_process
+
+        def fail_group_observation(process, **kwargs):
+            terminate(process, **kwargs)
+            raise RuntimeError("owned POSIX process-group observation failed")
+
+        monkeypatch.setattr(runner, "force_terminate_process", fail_group_observation)
     try:
         result = runner._run_check(
             {"command": "python examples/revisions.py"},
@@ -284,15 +334,26 @@ def test_smoke_retires_every_owned_runtime_revision(tmp_path, monkeypatch, outco
         )
         assert result["status"] == outcome, result
         recorded = json.loads(marker.read_text())
-        assert not Path(recorded["root"]).exists()
-        for info in recorded["infos"]:
+        assert Path(recorded["root"]).exists() == (not observe_group)
+        if not observe_group:
+            assert "owned POSIX process-group observation failed" in result["reason"]
+        if delay_first_retirement:
+            assert retirement_started.exists(), "first runtime never entered shutdown"
+            assert "managed runtime still exiting" in result["reason"]
+        for index, info in enumerate(recorded["infos"]):
             status = subprocess.run(
                 ["ps", "-p", str(info["pid"]), "-o", "stat="],
                 capture_output=True, text=True, check=False,
             ).stdout.strip()
-            assert not status or status.startswith("Z"), "runtime survived its fixture"
+            exited = not status or status.startswith("Z")
+            if delay_first_retirement and index == 0:
+                assert not exited, "the first runtime exited before its barrier was released"
+            else:
+                assert exited, "another owned runtime survived its fixture"
     finally:
         # Baseline failures must not leave the regression's own daemons alive.
+        if delay_first_retirement:
+            allow_retirement.touch()
         if marker.exists():
             recorded = json.loads(marker.read_text())
             for info in recorded["infos"]:
@@ -356,6 +417,10 @@ def test_fixture_retirement_does_not_follow_runtime_namespace_links(tmp_path, mo
     namespace = root / "loopx-effect-runtime-local"
     namespace.mkdir()
     (namespace / locator.name).symlink_to(locator)
+    external_namespace = external / "loopx-effect-runtime-outside"
+    external_namespace.mkdir()
+    (external_namespace / locator.name).write_text("external nested runtime metadata")
+    (root / "loopx-smoke-runtime-linked").symlink_to(external, target_is_directory=True)
     monkeypatch.setattr(effect_runtime, "_read_info", lambda *a, **kw: pytest.fail("followed external locator"))
     runner._retire_fixture_runtimes(root)
     assert locator.read_text() == "external runtime metadata"

@@ -133,7 +133,11 @@ def refresh_turn_candidate(
     """Run refresh_state_run safely for preview or writeback settlement."""
     result_kind = str(result.get("result_kind") or "")
     if result_kind in {"repair_required", "replan_required"}:
-        if not str(selected_todo.get("todo_id") or "") and not settlement_identity.replan_obligation_id:
+        if (
+            not str(selected_todo.get("todo_id") or "")
+            and not settlement_identity.replan_obligation_id
+            and not settlement_identity.work_lane_obligation_id
+        ):
             raise ValueError(f"{result_kind} requires one selected todo for typed writeback")
     vision, explore_result = split_vision_fn(result)
     recovery_turn_id = (settlement_identity.turn_instance_id

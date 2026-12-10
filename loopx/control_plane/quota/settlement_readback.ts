@@ -67,6 +67,7 @@ import {
   heartbeatReceiptFactFromEvent,
   normalizeHeartbeatReplanObligationId as normalizeReplanObligationId,
   normalizeHeartbeatTodoId as normalizeTodoId,
+  normalizeHeartbeatWorkLaneObligationId as normalizeWorkLaneObligationId,
   optionalHeartbeatString as optionalString,
   selectAdmissionHeartbeatReceipt,
   selectEffectiveHeartbeatReceipt,
@@ -596,7 +597,7 @@ function spendCandidateRuns(
 function contradictsBinding(record: JsonObject | null, identity: SettlementIdentity): boolean {
   if (!record) return false;
   if (record.request_subject != null && !isDeepStrictEqual(record.request_subject, identity.request_subject)) return true;
-  const fields = ["goal_id", "agent_id", "turn_instance_id", "todo_id", "replan_obligation_id", "binding_kind", "binding_id"] as const;
+  const fields = ["goal_id", "agent_id", "turn_instance_id", "todo_id", "replan_obligation_id", "work_lane_obligation_id", "binding_kind", "binding_id"] as const;
   for (const field of fields) {
     const raw = record[field];
     if (raw == null) continue;
@@ -720,7 +721,9 @@ function requalifyHeartbeatReceipt(
 function runMatchesBinding(run: JsonObject, identity: SettlementIdentity): boolean {
   return normalizeTodoId(run.todo_id) === identity.todo_id &&
     normalizeReplanObligationId(run.replan_obligation_id) ===
-      identity.replan_obligation_id;
+      identity.replan_obligation_id &&
+    normalizeWorkLaneObligationId(run.work_lane_obligation_id) ===
+      (identity.work_lane_obligation_id ?? null);
 }
 
 function findWriteback(
@@ -736,7 +739,7 @@ function findWriteback(
     isTurnScopedSettlementOutcome(
       run.delivery_outcome,
       run.progress_observation,
-      identity.todo_id ?? identity.replan_obligation_id ?? (identity.request_subject ? identity.binding_id : null),
+      identity.todo_id ?? identity.replan_obligation_id ?? identity.work_lane_obligation_id ?? (identity.request_subject ? identity.binding_id : null),
     )
   ) ?? null;
 }
@@ -885,6 +888,76 @@ function spendResult(
     "quota_spend",
     eventId ? `rollout_event:${eventId}` : null,
   )]);
+}
+
+/** Historical completions recorded under a non-delivery successor_replan_required
+ * Turn (closeout_required=false) never owed writeback or quota spend receipts.
+ * Fail closed for any delivery-admitted, closeout-required, dispatched,
+ * partially accounted, or unverified Turn so normal spend gates stay strict. */
+export function isHistoricalNonCloseoutSuccessorReplanCompletion(
+  turnEvents: readonly JsonObject[],
+  identity: SettlementIdentity,
+  heartbeatReceipt: JsonObject | null,
+  completionEvent: JsonObject | null,
+  writebackEvent: JsonObject | null,
+  spendEvent: JsonObject | null,
+  writebackRun: JsonObject | null,
+  spendRun: JsonObject | null,
+): boolean {
+  if (identity.binding_kind !== "todo" || identity.todo_id === null) return false;
+  const hbDetails = jsonObject(heartbeatReceipt?.details);
+  if (
+    heartbeatReceipt === null ||
+    hbDetails === null ||
+    heartbeatReceipt.status !== "successor_replan_required" ||
+    (hbDetails.interaction_mode != null && hbDetails.interaction_mode !== "successor_replan_required") ||
+    hbDetails.delivery_allowed !== false ||
+    hbDetails.closeout_required === true ||
+    hbDetails.host_dispatch_turn_key != null
+  ) {
+    return false;
+  }
+  for (const ev of turnEvents) {
+    if (
+      ev.event_kind !== "quota_should_run" ||
+      optionalString(ev.goal_id) !== identity.goal_id ||
+      optionalString(ev.agent_id) !== identity.agent_id ||
+      optionalString(ev.run_id) !== identity.turn_instance_id
+    ) {
+      continue;
+    }
+    const evDetails = jsonObject(ev.details);
+    if (
+      evDetails === null ||
+      ev.status === "normal_run" ||
+      evDetails.delivery_allowed === true ||
+      evDetails.closeout_required === true ||
+      evDetails.host_dispatch_turn_key != null
+    ) {
+      return false;
+    }
+  }
+  if (
+    writebackEvent !== null ||
+    spendEvent !== null ||
+    writebackRun !== null ||
+    spendRun !== null
+  ) {
+    return false;
+  }
+  const completionDetails = jsonObject(completionEvent?.details);
+  const validCompletionStatus =
+    completionEvent?.status === "done" ||
+    (completionEvent?.status === "terminal_no_followup" && completionDetails?.no_followup === true);
+  return (
+    completionEvent !== null &&
+    completionEvent.event_kind === "todo_complete" &&
+    validCompletionStatus &&
+    optionalString(completionEvent.todo_id) === identity.todo_id &&
+    optionalString(completionEvent.agent_id) === identity.agent_id &&
+    optionalString(completionEvent.run_id) === identity.turn_instance_id &&
+    optionalString(completionDetails?.settlement_effect_id) === identity.effect_id
+  );
 }
 
 function terminalResult(
@@ -1062,10 +1135,13 @@ function resolveIdentity(
   );
   let turnInstanceId = request.turn_instance_id;
   let requestSubject = null;
+  let workLaneObligationId: string | null = null;
   if (!todoId && !replanObligationId && agentId && turnInstanceId) {
     try {
       const original = effectiveHeartbeatReceipt(events, {goal_id: request.goal_id, agent_id: agentId, turn_instance_id: turnInstanceId});
-      requestSubject = executionRequestSubject(original ? heartbeatReceiptFactFromEvent(original).request_subject : null);
+      const fact = original ? heartbeatReceiptFactFromEvent(original) : null;
+      requestSubject = executionRequestSubject(fact?.request_subject ?? null);
+      workLaneObligationId = normalizeWorkLaneObligationId(fact?.work_lane_obligation_id ?? null);
     } catch (error) {
       return failedIdentity((error as Error).message, "identity_mismatch");
     }
@@ -1112,10 +1188,11 @@ function resolveIdentity(
     const fact = heartbeatReceiptFactFromEvent(guard);
     const originalTodoId = normalizeTodoId(fact.todo_id);
     const originalReplanId = normalizeReplanObligationId(fact.replan_obligation_id);
+    const originalWorkLaneId = normalizeWorkLaneObligationId(fact.work_lane_obligation_id);
     const retainedTodoId = normalizeTodoId(
       details(guard).pending_action_selection_todo_id,
     );
-    if (!originalTodoId && !originalReplanId && !requestSubject) {
+    if (!originalTodoId && !originalReplanId && !requestSubject && !originalWorkLaneId) {
       if (todoId === null && replanObligationId === null) {
         return failedIdentity("the original Turn guard has no settlement binding", "receipt_unbound");
       }
@@ -1135,11 +1212,12 @@ function resolveIdentity(
       }
       todoId = originalTodoId;
       replanObligationId = originalReplanId;
+      workLaneObligationId = originalWorkLaneId;
     }
   }
-  if (!agentId || !turnInstanceId || [todoId, replanObligationId, requestSubject].filter(Boolean).length !== 1) {
+  if (!agentId || !turnInstanceId || [todoId, replanObligationId, requestSubject, workLaneObligationId].filter(Boolean).length !== 1) {
     return failedIdentity(
-      "turn-scoped settlement requires agent_id, turn_instance_id, and exactly one todo_id or replan_obligation_id",
+      "turn-scoped settlement requires agent_id, turn_instance_id, and exactly one todo_id, replan_obligation_id, request_subject, or work_lane_obligation_id",
       "invalid_identity",
     );
   }
@@ -1148,7 +1226,9 @@ function resolveIdentity(
     agent_id: agentId,
     todo_id: todoId,
     turn_instance_id: turnInstanceId,
-    replan_obligation_id: replanObligationId, request_subject: requestSubject,
+    replan_obligation_id: replanObligationId,
+    request_subject: requestSubject,
+    work_lane_obligation_id: workLaneObligationId,
   });
   let receiptEvent: JsonObject | null;
   try {
@@ -1167,7 +1247,10 @@ function resolveIdentity(
   const receiptReplanObligationId = normalizeReplanObligationId(
     receiptDetails.replan_obligation_id,
   );
-  if (receiptTodoId === null && receiptReplanObligationId === null && heartbeatReceiptFactFromEvent(receiptEvent).request_subject == null) {
+  const receiptWorkLaneObligationId = normalizeWorkLaneObligationId(
+    receiptDetails.work_lane_obligation_id,
+  );
+  if (receiptTodoId === null && receiptReplanObligationId === null && receiptWorkLaneObligationId === null && heartbeatReceiptFactFromEvent(receiptEvent).request_subject == null) {
     // A same-turn guard that ran before any work item was chosen commits a
     // receipt with no settlement binding, and the documented wake order (guard,
     // then select) produces exactly that state. This read model never binds --
@@ -1229,14 +1312,17 @@ function resolveIdentity(
   }
   if (
     receiptTodoId !== identity.todo_id ||
-    receiptReplanObligationId !== identity.replan_obligation_id
+    receiptReplanObligationId !== identity.replan_obligation_id ||
+    receiptWorkLaneObligationId !== (identity.work_lane_obligation_id ?? null)
   ) {
     return failedIdentity(
       "settlement binding does not match the original quota guard: " +
-        `receipt todo=${receiptTodoId ?? "missing"} and replan_obligation_id=` +
-        `${receiptReplanObligationId ?? "missing"}, requested todo=` +
-        `${identity.todo_id ?? "missing"} and replan_obligation_id=` +
-        `${identity.replan_obligation_id ?? "missing"}`,
+        `receipt todo=${receiptTodoId ?? "missing"}, replan_obligation_id=` +
+        `${receiptReplanObligationId ?? "missing"}, work_lane_obligation_id=` +
+        `${receiptWorkLaneObligationId ?? "missing"}, requested todo=` +
+        `${identity.todo_id ?? "missing"}, replan_obligation_id=` +
+        `${identity.replan_obligation_id ?? "missing"}, work_lane_obligation_id=` +
+        `${identity.work_lane_obligation_id ?? "missing"}`,
       "identity_mismatch",
     );
   }
@@ -1475,6 +1561,7 @@ function readQuotaSettlementFromRequest(
     turn_instance_id: String(identityResult.value.turn_instance_id),
     replan_obligation_id: optionalString(identityResult.value.replan_obligation_id),
     request_subject: executionRequestSubject(identityResult.value.request_subject),
+    work_lane_obligation_id: normalizeWorkLaneObligationId(identityResult.value.work_lane_obligation_id),
   });
   const events = indexedEvents(
     snapshot,
@@ -1613,7 +1700,19 @@ function readQuotaSettlementFromRequest(
   const terminalCloseout = terminalResult(identity, completionEvent);
   const withWriteback = settlementBindReduce(identityResult, writeback);
   const settled = noSpendKind ? withWriteback : settlementBindReduce(withWriteback, spend);
-  const terminalSettlement = settlementBindReduce(settled, terminalCloseout);
+  const historicalNonCloseoutSuccessorReplan = isHistoricalNonCloseoutSuccessorReplanCompletion(
+    events,
+    identity,
+    heartbeatReceipt,
+    completionEvent,
+    writebackEvent,
+    spendEvent,
+    writebackRun,
+    spendRun,
+  );
+  const terminalSettlement = historicalNonCloseoutSuccessorReplan
+    ? settlementBindReduce(identityResult, terminalCloseout)
+    : settlementBindReduce(settled, terminalCloseout);
   const monitorPoll = committedMonitorPollFromSnapshot(
     snapshot,
     identity,
@@ -1803,6 +1902,36 @@ export function settledTodoWritebackFromSnapshot(
       readback.replay_phase !== "settled" || readback.monitor_phase === "settled") return null;
   const run = jsonObject(readback.writeback_run);
   return jsonObject(run?.settlement_identity)?.effect_id === identity.effect_id ? run : null;
+}
+
+/**
+ * Project a legal no-spend replan closeout from the scheduler's fenced rollout view.
+ * The scope filters historical receipts and grants no accounting admission.
+ */
+export async function schedulerReplanHasBlockedCloseout(
+  rollout: GoalRolloutEventSnapshot,
+  owner: QuotaProjectionScope,
+  agentId: string,
+  turnInstanceId: string,
+): Promise<boolean> {
+  const request = decodeRequest({
+    schema_version: QUOTA_SETTLEMENT_READBACK_REQUEST_SCHEMA,
+    runtime_root: rollout.runtimeRoot,
+    goal_id: rollout.goalId,
+    agent_id: agentId,
+    turn_instance_id: turnInstanceId,
+    resolve_original_binding: true,
+    infer_turn_instance_id: false,
+    allow_unbound_binding: false,
+    include_record_bodies: false,
+    tolerate_malformed_history: true,
+  });
+  const snapshot = await readQuotaSettlementSnapshot(rollout.runtimeRoot, rollout.goalId, rollout, true);
+  const readback = readQuotaSettlementFromRequest({...request, owner}, snapshot, false);
+  const identity = jsonObject(jsonObject(jsonObject(readback.identity)?.result)?.value);
+  const progress = jsonObject(readback.progress);
+  return identity?.binding_kind === "autonomous_replan" && readback.replay_phase === "settled" &&
+    progress?.state === "settled" && progress.closeout_kind === "typed_blocked_writeback_no_spend";
 }
 
 /** Read under a source admission already adopted by the enclosing transaction. */

@@ -8,6 +8,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
+from ...registry import registry_goals
+from ...rollout_event_log import RolloutEventSnapshot
 from ..agents.execution_facts import collect_agent_execution_facts
 from ..coordination.local_authority import (
     CanonicalTodoSnapshot,
@@ -22,6 +24,7 @@ from ..goals.activation import (
     normalize_goal_activation_state,
 )
 from ..runtime.effect_client_errors import EffectRuntimeNodeProbeError, node_probe_diagnostic_fields
+from ..runtime.run_index_source import RunIndexSnapshot, RunIndexSourceRevision
 from ..runtime.runtime_projection_route import (
     collect_runtime_projection_route_diagnostics,
     resolve_goal_source_runtime_route,
@@ -30,8 +33,7 @@ from ..projection_envelope_facts import seal_projection_envelope, source_fact
 from ..quota.blocked_retry import overlay_status_turn_retries
 from ..runtime.time import now_utc_iso, parse_timestamp, utc_isoformat
 from ..todos.todo_index import MAX_TODO_INDEX_ROLLOUT_EVENTS_PER_GOAL
-from ...registry import registry_goals
-from ...rollout_event_log import RolloutEventSnapshot
+from ..work_items.replan_context_codec import BlockedReviewHistory, ReplanRunHistory
 
 
 StatusCallback = Callable[..., Any]
@@ -132,6 +134,17 @@ def collect_status(
     )
     global_registry_read_at = now_utc_iso()
     include_runtime_goals = bool(global_registry.get("current_registry_is_global"))
+    blocked_review_history: BlockedReviewHistory | None = None
+
+    def observe_goal_index(
+        current_goal_id: str, path: Path, revision: RunIndexSourceRevision, snapshot: RunIndexSnapshot,
+    ) -> None:
+        nonlocal blocked_review_history
+        if current_goal_id == goal_filter and agent_lane_id:
+            blocked_review_history = BlockedReviewHistory.from_index(
+                current_goal_id, agent_lane_id, path, revision, snapshot,
+            )
+
     history_collection = context.collect_status_history(
         registry_path=registry_path,
         runtime_root=runtime_root,
@@ -141,6 +154,8 @@ def collect_status(
         activation_state_filter=activation_filter,
         agent_lane_id=agent_lane_id,
         registry=registry,
+        **({"index_observer": observe_goal_index}
+           if goal_filter and agent_lane_id and not include_presentation_projections else {}),
     )
     history = history_collection.status_history
     history_read_at = now_utc_iso()
@@ -215,6 +230,10 @@ def collect_status(
         ),
         events_for_goal=rollout_events.events_for_goal,
     )
+    if blocked_review_history is not None:
+        runtime_summaries["run_history"] = ReplanRunHistory(
+            runtime_summaries["run_history"], blocked_review_history,
+        )
     promotion_gate = (
         context.build_promotion_gate(
             registry_path=registry_path,

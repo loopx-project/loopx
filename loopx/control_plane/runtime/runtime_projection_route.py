@@ -540,22 +540,17 @@ def _route_projection_is_current(
     source_generated_at: Any,
     marker_field: str,
 ) -> bool:
-    from ...history import load_index
+    from .runtime_projection_writer import has_complete_runtime_projection
 
-    rows, _ = load_index(
-        target_runtime_root / "goals" / goal_id / "runs" / "index.jsonl"
+    runs_dir = target_runtime_root / "goals" / goal_id / "runs"
+    return has_complete_runtime_projection(
+        runs_dir / "index.jsonl",
+        runs_dir=runs_dir,
+        goal_id=goal_id,
+        marker_field=marker_field,
+        identity_fields=("runtime_projection_route_id", "source_generated_at"),
+        identity=(route_id, source_generated_at),
     )
-    for row in rows:
-        marker = row.get(marker_field)
-        if (
-            isinstance(marker, dict)
-            and marker.get("runtime_projection_route_id") == route_id
-            and marker.get("source_generated_at") == source_generated_at
-            and row.get("json_exists") is True
-            and row.get("markdown_exists") is True
-        ):
-            return True
-    return False
 
 
 def _source_routes_for_registry(

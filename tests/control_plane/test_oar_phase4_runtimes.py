@@ -118,6 +118,44 @@ def test_turn_cli_registers_oar_host_and_preserves_claude_code_mode_gate() -> No
     assert run_once.oar_sandbox == "read-only"
     assert run_once.oar_executable == "/usr/local/bin/opencode"
 
+    default_run_once = parser.parse_args(
+        [
+            "turn",
+            "run-once",
+            "--goal-id",
+            "g-1",
+            "--agent-id",
+            "a-1",
+            "--project",
+            "/tmp/project",
+            "--host",
+            "oar",
+            "--oar-runtime",
+            "antigravity",
+        ]
+    )
+    assert default_run_once.oar_sandbox == "workspace-write"
+
+    unrestricted_run_once = parser.parse_args(
+        [
+            "turn",
+            "run-once",
+            "--goal-id",
+            "g-1",
+            "--agent-id",
+            "a-1",
+            "--project",
+            "/tmp/project",
+            "--host",
+            "oar",
+            "--oar-runtime",
+            "antigravity",
+            "--oar-sandbox",
+            "danger-full-access",
+        ]
+    )
+    assert unrestricted_run_once.oar_sandbox == "danger-full-access"
+
     assert len(OAR_TURN_RUNTIME_CHOICES) == 16
     assert normalize_oar_turn_runtime_id("agy") == "antigravity"
     assert normalize_oar_turn_runtime_id("cursor-cli") == "cursor"
@@ -182,6 +220,151 @@ def test_oar_runner_preserves_the_cli_deadline(tmp_path: Path, monkeypatch: pyte
     )
     runner({})
     assert calls[0]["timeout_seconds"] == deadline
+
+
+@pytest.mark.parametrize(
+    ("oar_sandbox", "expected_permission_mode"),
+    [
+        (None, "workspace_write"),
+        ("read-only", "read_only"),
+        ("workspace-write", "workspace_write"),
+        ("danger-full-access", "unrestricted_explicit"),
+    ],
+)
+def test_oar_runner_maps_sandbox_to_permission_mode(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    oar_sandbox: str | None,
+    expected_permission_mode: str,
+) -> None:
+    from loopx.control_plane.turn_driver import oar_turn_host
+
+    calls: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        oar_turn_host,
+        "run_oar_turn_host",
+        lambda request, **kwargs: calls.append(kwargs) or {},
+    )
+    runner = oar_turn_host.build_oar_turn_host_runner(
+        argparse.Namespace(oar_runtime="antigravity", oar_sandbox=oar_sandbox),
+        runtime_root=tmp_path,
+        registry_path=tmp_path / "registry.json",
+        project=tmp_path,
+    )
+    runner({})
+    assert calls[0]["permission_mode"] == expected_permission_mode
+
+
+def test_oar_runner_rejects_unknown_sandbox_value(tmp_path: Path) -> None:
+    from loopx.control_plane.turn_driver import oar_turn_host
+
+    with pytest.raises(ValueError, match="Unsupported --oar-sandbox"):
+        oar_turn_host.build_oar_turn_host_runner(
+            argparse.Namespace(oar_runtime="antigravity", oar_sandbox="allow-all"),
+            runtime_root=tmp_path,
+            registry_path=tmp_path / "registry.json",
+            project=tmp_path,
+        )
+
+
+def test_oar_turn_sandbox_wiring_preserves_fail_closed_default_and_passes_unrestricted_explicit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from loopx.control_plane.turn_driver import oar_turn_host
+    from loopx.hosts.oar_client import OarHostError
+
+    parser = argparse.ArgumentParser()
+    sub = parser.add_subparsers(dest="command", required=True)
+    register_turn_commands(sub, lambda p: p.add_argument("--format", default="json"))
+
+    seen_open_params: list[dict[str, Any]] = []
+
+    class _PolicyProbeClient:
+        def open_session(self, params: dict[str, Any], **_kwargs: Any) -> dict[str, Any]:
+            seen_open_params.append(dict(params))
+            if params["runtimeId"] == "antigravity" and params["permissionMode"] != "unrestricted_explicit":
+                raise OarHostError(
+                    "contract_rejected",
+                    "OAR runtime 'antigravity' has no verified native enforcement for "
+                    f"permissionMode '{params['permissionMode']}'; explicitly authorize 'unrestricted_explicit'",
+                    failure_kind="contract_rejected",
+                )
+            return {"session_key": "probe-session", "native_session_id": "probe-native-1"}
+
+        def prompt_stream(self, *_args: Any, **_kwargs: Any) -> dict[str, Any]:
+            return {
+                "kind": "ended",
+                "outcome": {"kind": "completed"},
+                "text": json.dumps({"result_kind": "wait", "summary": "Probed."}),
+            }
+
+        def close_session(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
+    probe_client = _PolicyProbeClient()
+    monkeypatch.setattr(oar_turn_host, "default_oar_client", lambda: probe_client)
+    request = _signed_request(todo_id="todo_oar_sandbox_wiring")
+
+    default_args = parser.parse_args(
+        [
+            "turn",
+            "run-once",
+            "--goal-id",
+            "g-1",
+            "--agent-id",
+            "a-1",
+            "--project",
+            str(tmp_path),
+            "--host",
+            "oar",
+            "--oar-runtime",
+            "antigravity",
+        ]
+    )
+    default_args_no_goal = argparse.Namespace(**{**vars(default_args), "goal_id": None})
+    default_runner = oar_turn_host.build_oar_turn_host_runner(
+        default_args_no_goal,
+        runtime_root=tmp_path / "runtime-default",
+        registry_path=tmp_path / "registry.json",
+        project=tmp_path,
+    )
+    with pytest.raises(BuiltInHostError) as exc_info:
+        default_runner(request)
+    assert exc_info.value.failure_kind == "contract_rejected"
+    assert "unrestricted_explicit" in str(exc_info.value)
+    assert seen_open_params[-1]["runtimeId"] == "antigravity"
+    assert seen_open_params[-1]["permissionMode"] == "workspace_write"
+
+    unrestricted_args = parser.parse_args(
+        [
+            "turn",
+            "run-once",
+            "--goal-id",
+            "g-1",
+            "--agent-id",
+            "a-1",
+            "--project",
+            str(tmp_path),
+            "--host",
+            "oar",
+            "--oar-runtime",
+            "antigravity",
+            "--oar-sandbox",
+            "danger-full-access",
+        ]
+    )
+    unrestricted_args_no_goal = argparse.Namespace(**{**vars(unrestricted_args), "goal_id": None})
+    unrestricted_runner = oar_turn_host.build_oar_turn_host_runner(
+        unrestricted_args_no_goal,
+        runtime_root=tmp_path / "runtime-unrestricted",
+        registry_path=tmp_path / "registry.json",
+        project=tmp_path,
+    )
+    result = unrestricted_runner(request)
+    assert result["result_kind"] == "wait"
+    assert seen_open_params[-1]["runtimeId"] == "antigravity"
+    assert seen_open_params[-1]["permissionMode"] == "unrestricted_explicit"
 
 
 def test_oar_complete_turn_resumes_through_the_public_plan(

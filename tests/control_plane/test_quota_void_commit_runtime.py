@@ -10,9 +10,9 @@ from typing import Any
 import pytest
 
 import loopx.quota as quota_facade
-from loopx.control_plane.quota import void_commit
+from loopx.control_plane.quota import slot_accounting as void_commit
 from loopx.control_plane.quota.decision_summary import compact_quota_decision
-from loopx.control_plane.quota.void_commit import (
+from loopx.control_plane.quota.slot_accounting import (
     QUOTA_VOID_COMMIT_REQUEST_SCHEMA,
     QUOTA_VOID_COMMIT_RESULT_SCHEMA,
     build_quota_slot_void_event,

@@ -9,7 +9,7 @@ import sys
 import tempfile
 import time
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import AbstractContextManager, ExitStack
+from contextlib import AbstractContextManager, ExitStack, nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -585,6 +585,7 @@ def run_generic_cli_host(
     timeout_seconds: float | None,
     launch_guard: Callable[[], AbstractContextManager[None]] | None = None,
     finalize_request: HostRequestFinalizer | None = None,
+    capture_dispatch: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     # Dispatch has checked the source and its internal effect adapter before
     # journal/cadence admission. External stdin gets the same single complete
@@ -598,15 +599,25 @@ def run_generic_cli_host(
         nonlocal stderr_chars
         stderr_chars += len(text)
 
+    def prepare_stdin() -> str:
+        final = request if finalize_request is None else finalize_request(request)
+        return serialize_generic_cli_host_input(final)
+
     try:
+        input_text: str | Callable[[], str]
+        if capture_dispatch is not None:
+            # The canonical journal writer takes artifact -> authority locks.
+            # Publish outside the launch fence, then recheck at actual spawn.
+            with launch_guard() if finalize_request is not None and launch_guard is not None else nullcontext():
+                wire = prepare_stdin()
+            capture_dispatch(wire)
+            input_text = wire
+        else:
+            input_text = prepare_stdin() if finalize_request is None else prepare_stdin
         observed = run_host_process(
             argv,
             project=project,
-            input_text=(
-                serialize_generic_cli_host_input(request)
-                if finalize_request is None
-                else lambda: serialize_generic_cli_host_input(finalize_request(request))
-            ),
+            input_text=input_text,
             timeout_seconds=timeout_seconds,
             stdout_limit_bytes=HOST_RESULT_MAX_BYTES,
             on_stdout=stdout.append,
@@ -627,6 +638,7 @@ def run_generic_cli_host(
         return {
             "ok": False,
             "reason": "host process " + observed["outcome"],
+            "process_outcome": observed["outcome"],
             "returncode": observed["returncode"],
         }
     if not observed["output_complete"]:

@@ -15,6 +15,13 @@ from .github_pr_evidence import (
 )
 
 
+def _normal_merge_ready(live: Mapping[str, Any]) -> bool:
+    return (
+        live.get("mergeStateStatus") in {"CLEAN", "HAS_HOOKS"}
+        and not live.get("bypassed_gates")
+    )
+
+
 def pr_merge_preview(
     normalized: Mapping[str, Any], *, digest_fn: Callable[[Any], str], runner: Any
 ) -> tuple[dict[str, Any], list[str], str]:
@@ -30,6 +37,9 @@ def pr_merge_preview(
         raise ValueError(f"PR #{pr_number} is still a Draft")
     if live.get("mergeable") == "CONFLICTING":
         raise ValueError(f"PR #{pr_number} has merge conflicts")
+    if live.get("mergeable") != "MERGEABLE":
+        raise ValueError(f"PR #{pr_number} mergeability could not be verified")
+    admin_bypass = normalized["admin_bypass"]
     review_summary = live.get("review_summary") or {}
     if review_summary.get("has_review_conflict"):
         raise ValueError(f"PR #{pr_number} has conflicting exact-head reviews")
@@ -46,12 +56,16 @@ def pr_merge_preview(
     )
     if best_review is None:
         raise ValueError(f"PR #{pr_number} has no identifiable exact-head APPROVE review")
+    if not admin_bypass and not _normal_merge_ready(live):
+        raise ValueError(f"PR #{pr_number} is not ready for a normal merge")
     head_oid = str(live.get("headRefOid") or "").strip()
     base_ref = str(live.get("baseRefName") or "").strip()
     if not head_oid or not base_ref:
         raise ValueError(f"PR #{pr_number} is missing head commit or base branch")
     pr_url = str(live.get("url") or f"https://github.com/{repository}/pull/{pr_number}")
-    bypassed_gates = [str(item) for item in (live.get("bypassed_gates") or []) if item]
+    bypassed_gates = list(live.get("bypassed_gates") or []) if admin_bypass else []
+    if admin_bypass and live.get("mergeStateStatus") == "BEHIND":
+        bypassed_gates.append("BEHIND")
     approval_review = {
         key: best_review.get(key)
         for key in (
@@ -67,7 +81,6 @@ def pr_merge_preview(
         "pr_url": pr_url,
         "approval_review": approval_review,
         "bypassed_gates": bypassed_gates,
-        "admin_bypass": bool(normalized.get("admin_bypass")) or bool(bypassed_gates),
     }
     fingerprint = digest_fn({
         "repository": repository,
@@ -75,6 +88,7 @@ def pr_merge_preview(
         "head_oid": head_oid,
         "base_ref": base_ref,
         "approval_review_id": approval_review.get("id"),
+        "admin_bypass": admin_bypass,
     })
     evidence = [
         f"GitHub PR {repository}#{pr_number} verified open and APPROVE-reviewed at exact head {head_oid[:10]}.",
@@ -167,7 +181,8 @@ def apply_pr_merge(
     still_matching = (
         live.get("state") == "OPEN"
         and live.get("isDraft") is not True
-        and live.get("mergeable") != "CONFLICTING"
+        and live.get("mergeable") == "MERGEABLE"
+        and (admin_bypass or _normal_merge_ready(live))
         and live.get("headRefOid") == parameters.get("head_oid")
         and live.get("baseRefName") == parameters.get("base_ref")
         and not review_summary.get("has_review_conflict")
@@ -284,7 +299,7 @@ def preview_reply_block(
                 "repository": repository,
                 "pr_number": pr_number,
                 "merge_method": "squash",
-                "admin_bypass": True,
+                "admin_bypass": protected.get("admin_bypass", False),
             },
         }
         conversations.bindings._core("collaboration.steward.authorize_creation", {
@@ -304,9 +319,11 @@ def preview_reply_block(
     )
     review_ref = str(review.get("url") or review.get("id") or "exact-head")
     gates = params.get("bypassed_gates") or []
-    gates_text = "、".join(gates) if gates else "无（常规门槛已满足）"
+    gates_text = "、".join(gates) if gates else "无"
+    mode = "管理员合并（admin bypass）" if params["admin_bypass"] else "常规合并"
     return (
         f"待确认受保护合并：{params['pr_url']}（目标分支 {params['base_ref']}，待合入提交 {params['head_oid']}）\n"
+        f"合并方式：{mode}\n"
         f"批准依据：{reviewer_label}（{review_ref}）\n"
         f"预计绕过门槛：{gates_text}\n"
         f"尚未执行合并。请在本私聊于预览生成后 15 分钟内发送 /confirm {proposal['proposal_id']}；"
@@ -365,18 +382,17 @@ def run_steward_pr_merge_command(
             )
             review_ref = str(review.get("url") or review.get("id") or "exact-head")
             gates = receipt.get("bypassed_gates") or []
-            gates_text = (
-                "、".join(gates)
-                if gates and receipt.get("admin_bypass_used")
-                else "无（常规合并）"
-            )
+            admin_bypass = receipt["admin_bypass_used"]
+            mode = "管理员合并（admin bypass）" if admin_bypass else "常规合并"
+            gates_text = "、".join(gates) if admin_bypass and gates else "无"
             row.update(
                 merge_receipt=receipt,
                 response=(
                     f"已核实合入 PR：{receipt.get('pr_url')}\n"
                     f"目标分支：{receipt.get('base_ref') or '-'}；合入提交：{resources.get('merge_commit_oid')}\n"
+                    f"合并方式：{mode}\n"
                     f"批准评审：{reviewer_label}（{review_ref}）\n"
-                    f"实际绕过门槛：{gates_text}"
+                    f"记录的绕过门槛：{gates_text}"
                 ),
             )
         row["status"] = "command_completed"

@@ -389,6 +389,11 @@ export class AgyAdapter extends AcpAdapter {
     if (cliCommand[0] !== 'agy') this.capabilities.cliInstall = agyCliInstallGuide(cliCommand[0]);
     const configuredIdle = Number(env.LOOPX_WORKBENCH_ACP_BACKGROUND_IDLE_MS ?? env.LOOCHAT_ACP_BACKGROUND_IDLE_MS ?? env.CALLI_ACP_BACKGROUND_IDLE_MS);
     this.backgroundIdleMs = Number.isFinite(configuredIdle) && configuredIdle > 0 ? configuredIdle : 1500;
+    const rawScheduleIdle = env.LOOPX_WORKBENCH_ACP_SCHEDULE_IDLE_MS;
+    const configuredScheduleIdle = rawScheduleIdle !== undefined ? Number(rawScheduleIdle) : NaN;
+    this.scheduleDetachIdleMs = rawScheduleIdle !== undefined && Number.isFinite(configuredScheduleIdle) && configuredScheduleIdle >= 0
+      ? configuredScheduleIdle
+      : this.backgroundIdleMs;
   }
 
   override async available(): Promise<boolean> {

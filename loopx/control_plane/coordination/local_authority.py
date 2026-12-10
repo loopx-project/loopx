@@ -10,7 +10,7 @@ from __future__ import annotations
 from typing import Any, NoReturn, cast
 
 from collections.abc import Callable, Mapping
-from copy import deepcopy
+from ..runtime.json_clone import clone_json_mapping, clone_json_value
 from pathlib import Path
 from uuid import uuid4
 
@@ -339,7 +339,7 @@ def read_canonical_todos_if_promoted(
     if include_contract_rows:
         if not include_summary or include_leases or projection_readback is not None:
             raise ValueError("compact Todo contract rows require a read-only canonical summary")
-        from ..todos.authoring_scope import TODO_CONTRACT_DIAGNOSTIC_FIELDS
+        from ..todos.contract import TODO_CONTRACT_DIAGNOSTIC_FIELDS
 
         # Status also needs the staged successor identity to decide whether it needs full rows.
         contract_fields = (*TODO_CONTRACT_DIAGNOSTIC_FIELDS, "resume_when", "replan_obligation_id")
@@ -405,7 +405,7 @@ class CanonicalTodoSnapshot:
             route = self._routes[goal_id]
             if isinstance(route, LocalCoordinationAuthorityUnavailable):
                 raise LocalCoordinationAuthorityUnavailable(
-                    str(route), code=route.code, payload=deepcopy(route.payload),
+                    str(route), code=route.code, payload=clone_json_value(route.payload),
                 )
             runtime_root = route
         key = (runtime_root.expanduser().resolve(strict=False), goal_id)
@@ -421,12 +421,12 @@ class CanonicalTodoSnapshot:
                 # A failed first read cannot become a successful attention view
                 # later in the same request, contradicting contract diagnostics.
                 self._reads[key] = LocalCoordinationAuthorityUnavailable(
-                    str(error), code=error.code, payload=deepcopy(error.payload),
+                    str(error), code=error.code, payload=clone_json_value(error.payload),
                 )
         result = self._reads[key]
         if isinstance(result, LocalCoordinationAuthorityUnavailable):
             raise LocalCoordinationAuthorityUnavailable(
-                str(result), code=result.code, payload=deepcopy(result.payload),
+                str(result), code=result.code, payload=clone_json_value(result.payload),
             )
         return result
 
@@ -434,14 +434,14 @@ class CanonicalTodoSnapshot:
         result = self._read_cached(runtime_root=runtime_root, goal_id=goal_id)
         # Summary enrichment mutates nested records. Never share those mutations
         # with contract checks, another role, or the retained snapshot itself.
-        return deepcopy(result)
+        return clone_json_mapping(result)
 
     def read_contract_rows(self, *, runtime_root: Path, goal_id: str) -> dict[str, Any]:
         result = self._read_cached(runtime_root=runtime_root, goal_id=goal_id)
         # Contract diagnostics only inspect diagnostic rows and never consume or
         # mutate _todo_fields, avoiding a redundant full-field deep copy.
         return {
-            key: deepcopy(value)
+            key: clone_json_value(value)
             for key, value in result.items()
             if key != "_todo_fields"
         }

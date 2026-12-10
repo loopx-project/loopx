@@ -57,6 +57,7 @@ def triage_todo_backlog_hygiene(
         ],
         input=json.dumps(payload, separators=(",", ":")),
         text=True,
+        encoding="utf-8",
         capture_output=True,
         check=False,
     )

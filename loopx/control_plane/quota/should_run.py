@@ -319,8 +319,13 @@ def _workspace_guard_stall_obligation(
         source_status=prepared.status_payload,
         explore_reader=replan_explore_reader,
         goal_acceptance_contract=summary.get("goal_acceptance_contract"),
-        todo_items=prepared.agent_todo_planning_source_items,
+        todo_items=(
+            prepared.agent_todo_terminal_source_items
+            if prepared.agent_todo_terminal_source_items is not None
+            else prepared.agent_todo_planning_source_items
+        ),
         preferred_todo_id=todo_id,
+        triaged_backlog_hygiene_digests=prepared.triaged_backlog_hygiene_digests,
     ) or obligation
 
 
@@ -838,6 +843,7 @@ def build_quota_should_run(
             receipt_bound_guard_turn_instance_id=receipt_bound_guard_turn_instance_id,
             receipt_bound_replan_review=receipt_bound_replan_review,
             reuse_fresh_canonical_snapshot=reuse_fresh_canonical_snapshot,
+            goal_ref=goal_ref,
         )
         if runtime_root is not None and turn_instance_id and prepared.agent_frontier_id:
             prepared.vision_initialization_context = {

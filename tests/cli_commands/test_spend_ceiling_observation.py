@@ -1,0 +1,623 @@
+from __future__ import annotations
+
+import json
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+import pytest
+
+from loopx.cli import build_parser
+from loopx.cli_commands.spend_ceiling import (
+    _observed_for_rules,
+    _observed_spend,
+    _rule_bindings,
+    handle_spend_ceiling_command,
+)
+from loopx.control_plane.effect_runtime import effect_runtime_result
+from loopx.control_plane.runtime.effect_client_errors import EffectRuntimeRejected
+
+GOAL_ID = "spend-goal"
+
+
+def _usage(*, input_tokens: int = 0, output_tokens: int = 0, cost_usd: float | None = None) -> dict:
+    row: dict[str, object] = {
+        "schema_version": "run_usage_v0",
+        "measurement_kind": "absolute",
+        "source_snapshot_id": "snapshot-fixture",
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+        "provider": "fixture",
+        "model": "fixture-model",
+    }
+    if cost_usd is not None:
+        row["cost_usd"] = cost_usd
+    return row
+
+
+def _run(run_id: str, *, ago: timedelta, agent_id: str | None = None,
+         usage: dict | None = None) -> dict:
+    record: dict[str, object] = {
+        "goal_id": GOAL_ID,
+        "run_id": run_id,
+        "generated_at": (datetime.now(UTC) - ago).isoformat(),
+    }
+    if agent_id is not None:
+        record["agent_id"] = agent_id
+    if usage is not None:
+        record["usage"] = usage
+    return record
+
+
+def _runtime(tmp_path: Path, rows: list[dict], *, bad_lines: tuple[str, ...] = ()) -> Path:
+    root = tmp_path / "runtime"
+    runs = root / "goals" / GOAL_ID / "runs"
+    runs.mkdir(parents=True)
+    body = "".join(json.dumps(row) + "\n" for row in rows) + "".join(f"{line}\n" for line in bad_lines)
+    (runs / "index.jsonl").write_text(body, encoding="utf-8")
+    return root
+
+
+def _registry(tmp_path: Path, root: Path) -> Path:
+    path = tmp_path / "registry.json"
+    path.write_text(json.dumps({
+        "schema_version": "0.1",
+        "common_runtime_root": str(root),
+        "goals": [{"id": GOAL_ID}],
+    }), encoding="utf-8")
+    return path
+
+
+def _configure(tmp_path: Path, root: Path, rules: list[dict]) -> dict:
+    """Write the policy through the same command the operator uses."""
+    _, readback = _cli(tmp_path, root, ["spend-ceiling", "--goal-id", GOAL_ID])
+    revision = int(readback["configuration_revision"])
+    result: dict = readback
+    for rule in rules:
+        scope = ["--agent-id", rule["agent_id"]] if rule.get("agent_id") else []
+        _, result = _cli(tmp_path, root, [
+            "spend-ceiling", "--goal-id", GOAL_ID, *scope,
+            "--unit", rule.get("unit", "tokens"),
+            "--mode", rule.get("mode", "hard"),
+            "--window", rule.get("window", "24h"),
+            "--amount", str(rule["amount"]),
+            "--owner-reference", "owner instruction",
+            "--expected-revision", str(revision),
+            "--execute",
+        ])
+        assert "configuration_revision" in result, result
+        revision = int(result["configuration_revision"])
+    return result
+
+
+def _cli(tmp_path: Path, root: Path, argv: list[str]) -> tuple[int | None, dict]:
+    args = build_parser().parse_args(["--format", "json", *argv])
+    printed: list[dict] = []
+    rc = handle_spend_ceiling_command(
+        args,
+        registry_path=_registry(tmp_path, root),
+        runtime_root_arg=str(root),
+        print_payload=lambda payload, *_rest: printed.append(payload),
+        output_format=lambda _args: "json",
+    )
+    assert printed, rc
+    return rc, printed[-1]
+
+
+def test_goal_window_reads_the_measured_bucket(tmp_path: Path) -> None:
+    rows = [
+        _run("recent", ago=timedelta(hours=2), usage=_usage(input_tokens=50, output_tokens=35)),
+        _run("old", ago=timedelta(days=3), usage=_usage(input_tokens=400, output_tokens=400)),
+    ]
+    root = _runtime(tmp_path, rows)
+    assert _observed_spend(root, GOAL_ID, "tokens", "24h") == {
+        "unit": "tokens", "observed": 85, "coverage": "complete"}
+    assert _observed_spend(root, GOAL_ID, "tokens", "7d") == {
+        "unit": "tokens", "observed": 885, "coverage": "complete"}
+
+
+def test_invalid_row_and_missing_usage_are_not_zero(tmp_path: Path) -> None:
+    rows = [_run("recent", ago=timedelta(hours=1), usage=_usage(input_tokens=20))]
+    root = _runtime(tmp_path, rows, bad_lines=("{not json",))
+    coverage = _observed_spend(root, GOAL_ID, "tokens", "24h")
+    assert coverage == {"unit": "tokens", "observed": 20, "coverage": "partial"}
+
+    bare = _runtime(tmp_path / "bare", [_run("silent", ago=timedelta(hours=1))])
+    assert _observed_spend(bare, GOAL_ID, "tokens", "24h")["coverage"] == "partial"
+
+    broken_usage = _runtime(tmp_path / "broken", [
+        _run("bad", ago=timedelta(hours=1), usage={"schema_version": "run_usage_v0"}),
+    ])
+    assert _observed_spend(broken_usage, GOAL_ID, "tokens", "24h")["coverage"] == "partial"
+
+
+def test_unpriced_window_has_no_usd_bound(tmp_path: Path) -> None:
+    rows = [_run("recent", ago=timedelta(hours=1), usage=_usage(input_tokens=10))]
+    root = _runtime(tmp_path, rows)
+    assert _observed_spend(root, GOAL_ID, "usd", "24h")["coverage"] == "partial"
+    priced = _runtime(tmp_path / "priced", [
+        _run("recent", ago=timedelta(hours=1), usage=_usage(input_tokens=10, cost_usd=0.25)),
+    ])
+    assert _observed_spend(priced, GOAL_ID, "usd", "24h") == {
+        "unit": "usd", "observed": 0.25, "coverage": "complete"}
+
+
+def test_mixed_usage_rows_are_partial_even_when_one_run_is_measured(tmp_path: Path) -> None:
+    rows = [
+        _run("measured", ago=timedelta(hours=1), usage=_usage(input_tokens=20)),
+        _run("silent", ago=timedelta(hours=2)),
+    ]
+    root = _runtime(tmp_path, rows)
+    assert _observed_spend(root, GOAL_ID, "tokens", "24h") == {
+        "unit": "tokens", "observed": 20, "coverage": "partial"}
+    assert _observed_spend(root, GOAL_ID, "usd", "24h") == {
+        "unit": "usd", "observed": 0, "coverage": "partial"}
+
+
+def test_mixed_prices_are_partial_even_when_one_run_is_priced(tmp_path: Path) -> None:
+    rows = [
+        _run("priced", ago=timedelta(hours=1), usage=_usage(input_tokens=20, cost_usd=0.25)),
+        _run("unpriced", ago=timedelta(hours=2), usage=_usage(input_tokens=20)),
+    ]
+    root = _runtime(tmp_path, rows)
+    assert _observed_spend(root, GOAL_ID, "usd", "24h") == {
+        "unit": "usd", "observed": 0.25, "coverage": "partial"}
+
+
+def _void_receipt(*, ago: timedelta = timedelta(hours=1), slots: int = 1) -> dict:
+    """A readable slot-void ledger receipt, not a run that carried usage."""
+    receipt = _run("voided", ago=ago)
+    receipt["classification"] = "quota_slot_voided"
+    receipt["quota_event"] = {
+        "event_type": "quota_slot_voided",
+        "voided_run_generated_at": (
+            datetime.now(UTC) - ago - timedelta(minutes=10)
+        ).isoformat(),
+        "slots": slots,
+    }
+    return receipt
+
+
+def test_slot_void_bookkeeping_rows_do_not_break_measured_coverage(tmp_path: Path) -> None:
+    voided = _void_receipt()
+    rows = [
+        _run("measured", ago=timedelta(hours=1), usage=_usage(input_tokens=30)),
+        voided,
+    ]
+    root = _runtime(tmp_path, rows)
+    assert _observed_spend(root, GOAL_ID, "tokens", "24h") == {
+        "unit": "tokens", "observed": 30, "coverage": "complete"}
+
+
+def test_preview_admits_when_only_bookkeeping_rows_join_measured_history(tmp_path: Path) -> None:
+    voided = _void_receipt()
+    rows = [
+        _run("measured", ago=timedelta(hours=1), usage=_usage(input_tokens=30)),
+        voided,
+    ]
+    root = _runtime(tmp_path, rows)
+    _configure(tmp_path, root, [
+        {"agent_id": None, "unit": "tokens", "mode": "hard", "window": "24h", "amount": 1000},
+    ])
+
+    rc, payload = _cli(tmp_path, root, [
+        "spend-ceiling", "--goal-id", GOAL_ID, "--preview",
+        "--launch-bound-amount", "10", "--launch-bound-unit", "tokens",
+        "--launch-bound-source", "host", "--launch-bound-readback-id", "readback-1",
+    ])
+
+    assert rc == 0, payload
+    assert payload["decision"]["decision"] == "admit", payload["decision"]
+    assert payload["decision"]["observed"] == 30, payload
+
+
+def test_each_rule_reads_its_own_scope_and_window(tmp_path: Path) -> None:
+    rows = [
+        _run("goal-old", ago=timedelta(days=3), usage=_usage(input_tokens=80)),
+        _run("agent-recent", ago=timedelta(hours=1), agent_id="agent-a",
+             usage=_usage(input_tokens=5)),
+        _run("other-recent", ago=timedelta(hours=1), agent_id="agent-b",
+             usage=_usage(input_tokens=60)),
+    ]
+    root = _runtime(tmp_path, rows)
+    rules = [
+        {"agent_id": None, "unit": "tokens", "window": "7d"},
+        {"agent_id": "agent-a", "unit": "tokens", "window": "24h"},
+    ]
+    assert _observed_for_rules(root, GOAL_ID, rules) == {
+        "": {"unit": "tokens", "observed": 145, "coverage": "complete"},
+        "agent-a": {"unit": "tokens", "observed": 5, "coverage": "complete"},
+    }
+
+
+def test_preview_denies_on_the_goal_window_and_rewrites_nothing(tmp_path: Path) -> None:
+    rows = [
+        _run("goal-old", ago=timedelta(days=3), usage=_usage(input_tokens=80)),
+        _run("agent-recent", ago=timedelta(hours=1), agent_id="agent-a",
+             usage=_usage(input_tokens=5)),
+    ]
+    root = _runtime(tmp_path, rows)
+    _configure(tmp_path, root, [
+        {"agent_id": None, "unit": "tokens", "mode": "hard", "window": "7d", "amount": 90},
+        {"agent_id": "agent-a", "unit": "tokens", "mode": "hard", "window": "24h", "amount": 50},
+    ])
+    def snapshot() -> dict[str, bytes]:
+        return {str(path.relative_to(root)): path.read_bytes()
+                for path in sorted(root.rglob("*")) if path.is_file()}
+
+    before = snapshot()
+
+    rc, payload = _cli(tmp_path, root, [
+        "spend-ceiling", "--goal-id", GOAL_ID, "--agent-id", "agent-a", "--preview",
+        "--launch-bound-amount", "10", "--launch-bound-unit", "tokens",
+        "--launch-bound-source", "host", "--launch-bound-readback-id", "readback-1",
+    ])
+
+    assert rc == 0, payload
+    decision = payload["decision"]
+    assert decision["decision"] == "deny", decision
+    assert decision["reason_code"] == "spend_ceiling_exceeded", decision
+    assert decision["window"] == "7d", decision
+    assert snapshot() == before
+
+
+def test_preview_fails_closed_on_mixed_token_history(tmp_path: Path) -> None:
+    rows = [
+        _run("measured", ago=timedelta(hours=1), usage=_usage(input_tokens=20)),
+        _run("silent", ago=timedelta(hours=2)),
+    ]
+    root = _runtime(tmp_path, rows)
+    _configure(tmp_path, root, [
+        {"agent_id": None, "unit": "tokens", "mode": "hard", "window": "24h", "amount": 1000},
+    ])
+
+    rc, payload = _cli(tmp_path, root, [
+        "spend-ceiling", "--goal-id", GOAL_ID, "--preview",
+        "--launch-bound-amount", "10", "--launch-bound-unit", "tokens",
+        "--launch-bound-source", "host", "--launch-bound-readback-id", "readback-1",
+    ])
+
+    assert rc == 0, payload
+    assert payload["decision"]["decision"] == "deny", payload["decision"]
+    assert payload["decision"]["reason_code"] == "spend_measurement_incomplete", payload["decision"]
+
+
+def test_preview_fails_closed_on_partial_history(tmp_path: Path) -> None:
+    rows = [_run("recent", ago=timedelta(hours=1), usage=_usage(input_tokens=20))]
+    root = _runtime(tmp_path, rows, bad_lines=("[]",))
+    _configure(tmp_path, root, [
+        {"agent_id": None, "unit": "tokens", "mode": "hard", "window": "24h", "amount": 1000},
+    ])
+
+    rc, payload = _cli(tmp_path, root, [
+        "spend-ceiling", "--goal-id", GOAL_ID, "--preview",
+        "--launch-bound-amount", "10", "--launch-bound-unit", "tokens",
+        "--launch-bound-source", "host", "--launch-bound-readback-id", "readback-1",
+    ])
+
+    assert rc == 0, payload
+    assert payload["decision"]["reason_code"] == "spend_measurement_incomplete", payload["decision"]
+
+
+def test_rule_bindings_pin_the_observed_policy(tmp_path: Path) -> None:
+    rows = [_run("recent", ago=timedelta(hours=2), usage=_usage(input_tokens=10))]
+    root = _runtime(tmp_path, rows)
+    _configure(tmp_path, root, [{"amount": 100}])
+    _, readback = _cli(tmp_path, root, ["spend-ceiling", "--goal-id", GOAL_ID])
+    rules = readback["contributing_rules"]
+    bindings = _rule_bindings(rules)
+    rule = rules[0]
+    assert bindings[""] == {
+        "revision": rule["revision"],
+        "window": rule["window"],
+        "unit": rule["unit"],
+        "amount": rule["amount"],
+        "mode": rule["mode"],
+    }
+
+
+def test_stale_rule_bindings_are_rejected_before_the_reservation_write(tmp_path: Path) -> None:
+    rows = [_run("recent", ago=timedelta(hours=2), usage=_usage(input_tokens=10))]
+    root = _runtime(tmp_path, rows)
+    _configure(tmp_path, root, [{"amount": 100}])
+    _, readback = _cli(tmp_path, root, ["spend-ceiling", "--goal-id", GOAL_ID])
+    stale = _rule_bindings(readback["contributing_rules"])
+    # The operator changes the window after the observation was read.
+    _configure(tmp_path, root, [{"amount": 100, "window": "7d"}])
+    with pytest.raises(EffectRuntimeRejected) as caught:
+        effect_runtime_result("quota.spend_ceiling.manage", {
+            "runtime_root": str(root),
+            "goal_id": GOAL_ID,
+            "operation": "admit",
+            "request_id": "stale-window",
+            "observations": {"": {"unit": "tokens", "observed": 10, "coverage": "complete"}},
+            "rule_bindings": stale,
+            "launch_bound": {"unit": "tokens", "amount": 20, "source": "host",
+                             "readback_id": "r1"},
+        })
+    assert "different ceiling policy" in str(caught.value)
+    _, after = _cli(tmp_path, root, ["spend-ceiling", "--goal-id", GOAL_ID])
+    assert after["outstanding_reserved"] == []
+    assert after["configuration_revision"] == readback["configuration_revision"] + 1
+
+
+def test_settle_keeps_headroom_until_the_run_usage_is_visible(tmp_path: Path) -> None:
+    rows = [_run("prior", ago=timedelta(hours=2), usage=_usage(input_tokens=20))]
+    root = _runtime(tmp_path, rows)
+    _configure(tmp_path, root, [{"amount": 100}])
+
+    rc, admitted = _cli(tmp_path, root, [
+        "spend-ceiling", "--goal-id", GOAL_ID, "--admit", "--request-id", "req-lag",
+        "--launch-bound-amount", "50", "--launch-bound-unit", "tokens",
+        "--launch-bound-source", "host", "--launch-bound-readback-id", "rb-1",
+    ])
+    assert rc == 0, admitted
+    assert admitted["decision"]["headroom_before"] == 80
+
+    rc, settled = _cli(tmp_path, root, [
+        "spend-ceiling", "--goal-id", GOAL_ID, "--settle", "--request-id", "req-lag",
+        "--run-id", "run-lag", "--actual-amount", "50",
+        "--terminal-evidence", "host run captured",
+    ])
+    assert rc == 0, settled
+    assert settled["reservation"]["usage_visible"] is False
+
+    rc, lagging = _cli(tmp_path, root, ["spend-ceiling", "--goal-id", GOAL_ID, "--preview"])
+    assert rc == 0, lagging
+    assert lagging["decision"]["headroom_before"] == 30
+
+    index = root / "goals" / GOAL_ID / "runs" / "index.jsonl"
+    with index.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(
+            _run("run-lag", ago=timedelta(0), usage=_usage(input_tokens=50))) + "\n")
+
+    rc, caught_up = _cli(tmp_path, root, ["spend-ceiling", "--goal-id", GOAL_ID, "--preview"])
+    assert rc == 0, caught_up
+    assert caught_up["decision"]["headroom_before"] == 30
+
+    rc, follow_up = _cli(tmp_path, root, [
+        "spend-ceiling", "--goal-id", GOAL_ID, "--admit", "--request-id", "req-next",
+        "--launch-bound-amount", "20", "--launch-bound-unit", "tokens",
+        "--launch-bound-source", "host", "--launch-bound-readback-id", "rb-2",
+    ])
+    assert rc == 0, follow_up
+    assert follow_up["decision"]["decision"] == "admit", follow_up["decision"]
+    _, readback = _cli(tmp_path, root, ["spend-ceiling", "--goal-id", GOAL_ID])
+    assert [r["request_id"] for r in readback["outstanding_reserved"]] == ["req-next"]
+
+
+def test_admission_reads_one_index_view_for_totals_and_settlements(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rows = [_run("prior", ago=timedelta(hours=2), usage=_usage(input_tokens=20))]
+    root = _runtime(tmp_path, rows)
+    _configure(tmp_path, root, [{"amount": 100}])
+
+    rc, admitted = _cli(tmp_path, root, [
+        "spend-ceiling", "--goal-id", GOAL_ID, "--admit", "--request-id", "req-lag",
+        "--launch-bound-amount", "50", "--launch-bound-unit", "tokens",
+        "--launch-bound-source", "host", "--launch-bound-readback-id", "rb-1",
+    ])
+    assert rc == 0, admitted
+    rc, settled = _cli(tmp_path, root, [
+        "spend-ceiling", "--goal-id", GOAL_ID, "--settle", "--request-id", "req-lag",
+        "--run-id", "run-lag", "--actual-amount", "50",
+        "--terminal-evidence", "host run captured",
+    ])
+    assert rc == 0, settled
+    assert settled["reservation"]["usage_visible"] is False
+
+    import loopx.cli_commands.spend_ceiling as spend_ceiling_module
+
+    real_loader = spend_ceiling_module.load_index_snapshot
+
+    def loader_that_races(index_path: Path, **kwargs: object) -> object:
+        loaded = real_loader(index_path, **kwargs)  # type: ignore[arg-type]
+        # The run's usage row lands only after this view was taken. Using a
+        # second read for visibility would release the hold even though the
+        # total above never counted that 50.
+        with index_path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(
+                _run("run-lag", ago=timedelta(0), usage=_usage(input_tokens=50))) + "\n")
+        return loaded
+
+    monkeypatch.setattr(spend_ceiling_module, "load_index_snapshot",
+                        loader_that_races)
+    rc, raced = _cli(tmp_path, root, ["spend-ceiling", "--goal-id", GOAL_ID, "--preview"])
+    assert rc == 0, raced
+    assert raced["decision"]["headroom_before"] == 30
+    monkeypatch.setattr(spend_ceiling_module, "load_index_snapshot", real_loader)
+
+    # A stable view counts the run once: the hold releases and the same 50 is
+    # already inside the observed total, so a further 50 still exceeds 100.
+    rc, stable = _cli(tmp_path, root, ["spend-ceiling", "--goal-id", GOAL_ID, "--preview"])
+    assert rc == 0, stable
+    assert stable["decision"]["headroom_before"] == 30
+    rc, denied = _cli(tmp_path, root, [
+        "spend-ceiling", "--goal-id", GOAL_ID, "--admit", "--request-id", "req-next",
+        "--launch-bound-amount", "50", "--launch-bound-unit", "tokens",
+        "--launch-bound-source", "host", "--launch-bound-readback-id", "rb-2",
+    ])
+    assert rc == 0, denied
+    assert denied["decision"]["decision"] == "deny", denied["decision"]
+    _, readback = _cli(tmp_path, root, ["spend-ceiling", "--goal-id", GOAL_ID])
+    assert [r["request_id"] for r in readback["outstanding_reserved"]] == ["req-lag"]
+
+
+def test_stale_observation_cannot_pair_with_a_released_settlement(tmp_path: Path) -> None:
+    rows = [_run("prior", ago=timedelta(hours=2), usage=_usage(input_tokens=20))]
+    root = _runtime(tmp_path, rows)
+    _configure(tmp_path, root, [{"amount": 100}])
+    _, readback = _cli(tmp_path, root, ["spend-ceiling", "--goal-id", GOAL_ID])
+    pinned = int(readback["settlement_revision"])
+
+    rc, admitted = _cli(tmp_path, root, [
+        "spend-ceiling", "--goal-id", GOAL_ID, "--admit", "--request-id", "req-lag",
+        "--launch-bound-amount", "50", "--launch-bound-unit", "tokens",
+        "--launch-bound-source", "host", "--launch-bound-readback-id", "rb-1",
+    ])
+    assert rc == 0, admitted
+    rc, settled = _cli(tmp_path, root, [
+        "spend-ceiling", "--goal-id", GOAL_ID, "--settle", "--request-id", "req-lag",
+        "--run-id", "run-lag", "--actual-amount", "50",
+        "--terminal-evidence", "host run captured",
+    ])
+    assert rc == 0, settled
+    assert settled["reservation"]["usage_visible"] is False
+
+    index = root / "goals" / GOAL_ID / "runs" / "index.jsonl"
+    with index.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(
+            _run("run-lag", ago=timedelta(0), usage=_usage(input_tokens=50))) + "\n")
+
+    # Another request sees the row, releases the settled hold and admits 10.
+    rc, other = _cli(tmp_path, root, [
+        "spend-ceiling", "--goal-id", GOAL_ID, "--admit", "--request-id", "req-b",
+        "--launch-bound-amount", "10", "--launch-bound-unit", "tokens",
+        "--launch-bound-source", "host", "--launch-bound-readback-id", "rb-2",
+    ])
+    assert rc == 0, other
+    assert other["decision"]["decision"] == "admit"
+    _, released = _cli(tmp_path, root, ["spend-ceiling", "--goal-id", GOAL_ID])
+    assert released["settlement_revision"] == pinned + 1
+
+    # The first request still holds its old observation (20). Pairing it with
+    # the released store would see 80 of headroom and admit 50 past the cap.
+    with pytest.raises(EffectRuntimeRejected) as caught:
+        effect_runtime_result("quota.spend_ceiling.manage", {
+            "runtime_root": str(root),
+            "goal_id": GOAL_ID,
+            "operation": "admit",
+            "request_id": "req-late",
+            "observations": {"": {"unit": "tokens", "observed": 20, "coverage": "complete"}},
+            "expected_settlement_revision": pinned,
+            "launch_bound": {"unit": "tokens", "amount": 50, "source": "host",
+                             "readback_id": "rb-late"},
+        })
+    assert "older settlement state" in str(caught.value)
+    _, after = _cli(tmp_path, root, ["spend-ceiling", "--goal-id", GOAL_ID])
+    assert [r["request_id"] for r in after["outstanding_reserved"]] == ["req-b"]
+
+    # A re-read grades the same launch against the total that counted the 50.
+    retried = effect_runtime_result("quota.spend_ceiling.manage", {
+        "runtime_root": str(root),
+        "goal_id": GOAL_ID,
+        "operation": "admit",
+        "request_id": "req-late",
+        "observations": {"": {"unit": "tokens", "observed": 70, "coverage": "complete"}},
+        "expected_settlement_revision": after["settlement_revision"],
+        "launch_bound": {"unit": "tokens", "amount": 50, "source": "host",
+                         "readback_id": "rb-late"},
+    })
+    assert retried["decision"]["decision"] == "deny", retried["decision"]
+    _, final = _cli(tmp_path, root, ["spend-ceiling", "--goal-id", GOAL_ID])
+    assert [r["request_id"] for r in final["outstanding_reserved"]] == ["req-b"]
+
+
+def test_settle_rejects_an_amount_the_run_usage_does_not_match(tmp_path: Path) -> None:
+    rows = [_run("run-mismatch", ago=timedelta(hours=1), usage=_usage(input_tokens=40))]
+    root = _runtime(tmp_path, rows)
+    _configure(tmp_path, root, [{"amount": 100}])
+    rc, admitted = _cli(tmp_path, root, [
+        "spend-ceiling", "--goal-id", GOAL_ID, "--admit", "--request-id", "req-mismatch",
+        "--launch-bound-amount", "50", "--launch-bound-unit", "tokens",
+        "--launch-bound-source", "host", "--launch-bound-readback-id", "rb-1",
+    ])
+    assert rc == 0, admitted
+    rc, settled = _cli(tmp_path, root, [
+        "spend-ceiling", "--goal-id", GOAL_ID, "--settle", "--request-id", "req-mismatch",
+        "--run-id", "run-mismatch", "--actual-amount", "50",
+        "--terminal-evidence", "host run captured",
+    ])
+    assert rc == 1, settled
+    assert "does not match the run's measured usage" in settled["error"]
+    _, readback = _cli(tmp_path, root, ["spend-ceiling", "--goal-id", GOAL_ID])
+    assert readback["outstanding_reserved"][0]["state"] == "reserved"
+
+def test_settled_run_outside_the_rule_window_releases_its_hold(tmp_path: Path) -> None:
+    rows = [_run("prior", ago=timedelta(hours=2), usage=_usage(input_tokens=10))]
+    root = _runtime(tmp_path, rows)
+    _configure(tmp_path, root, [{"amount": 100}])
+
+    rc, admitted = _cli(tmp_path, root, [
+        "spend-ceiling", "--goal-id", GOAL_ID, "--admit", "--request-id", "req-old",
+        "--launch-bound-amount", "50", "--launch-bound-unit", "tokens",
+        "--launch-bound-source", "host", "--launch-bound-readback-id", "rb-1",
+    ])
+    assert rc == 0, admitted
+    assert admitted["decision"]["headroom_before"] == 90
+
+    # The 50-token run lands only after its 24h window closed. The index holds
+    # the row, but no current rule window can ever count that spend.
+    index = root / "goals" / GOAL_ID / "runs" / "index.jsonl"
+    with index.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(_run(
+            "run-old", ago=timedelta(hours=25), usage=_usage(input_tokens=50))) + "\n")
+
+    rc, settled = _cli(tmp_path, root, [
+        "spend-ceiling", "--goal-id", GOAL_ID, "--settle", "--request-id", "req-old",
+        "--run-id", "run-old", "--actual-amount", "50",
+        "--terminal-evidence", "host run captured",
+    ])
+    assert rc == 0, settled
+    assert settled["reservation"]["usage_visible"] is True, settled
+
+    rc, preview = _cli(tmp_path, root, ["spend-ceiling", "--goal-id", GOAL_ID, "--preview"])
+    assert rc == 0, preview
+    assert preview["decision"]["headroom_before"] == 90
+
+    rc, follow_up = _cli(tmp_path, root, [
+        "spend-ceiling", "--goal-id", GOAL_ID, "--admit", "--request-id", "req-next",
+        "--launch-bound-amount", "70", "--launch-bound-unit", "tokens",
+        "--launch-bound-source", "host", "--launch-bound-readback-id", "rb-2",
+    ])
+    assert rc == 0, follow_up
+    assert follow_up["decision"]["decision"] == "admit", follow_up["decision"]
+    _, readback = _cli(tmp_path, root, ["spend-ceiling", "--goal-id", GOAL_ID])
+    assert [r["request_id"] for r in readback["outstanding_reserved"]] == ["req-next"]
+
+def test_goal_read_releases_a_settled_agent_hold_the_goal_total_counts(
+    tmp_path: Path,
+) -> None:
+    rows = [_run("prior", ago=timedelta(hours=2), usage=_usage(input_tokens=0))]
+    root = _runtime(tmp_path, rows)
+    _configure(tmp_path, root, [{"amount": 100}, {"agent_id": "agent-a", "amount": 80}])
+
+    rc, admitted = _cli(tmp_path, root, [
+        "spend-ceiling", "--goal-id", GOAL_ID, "--agent-id", "agent-a",
+        "--admit", "--request-id", "req-agent",
+        "--launch-bound-amount", "60", "--launch-bound-unit", "tokens",
+        "--launch-bound-source", "host", "--launch-bound-readback-id", "rb-1",
+    ])
+    assert rc == 0, admitted
+    assert admitted["decision"]["decision"] == "admit", admitted["decision"]
+
+    rc, settled = _cli(tmp_path, root, [
+        "spend-ceiling", "--goal-id", GOAL_ID, "--agent-id", "agent-a",
+        "--settle", "--request-id", "req-agent", "--run-id", "run-agent",
+        "--actual-amount", "60", "--terminal-evidence", "host run captured",
+    ])
+    assert rc == 0, settled
+    assert settled["reservation"]["usage_visible"] is False
+
+    # The row lands after settlement. The Goal read measures the same 60 and
+    # its observation covers every run, so it releases the agent's hold even
+    # though this request never measured the agent rule itself.
+    index = root / "goals" / GOAL_ID / "runs" / "index.jsonl"
+    with index.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(_run(
+            "run-agent", ago=timedelta(0), agent_id="agent-a",
+            usage=_usage(input_tokens=60))) + "\n")
+
+    rc, preview = _cli(tmp_path, root, ["spend-ceiling", "--goal-id", GOAL_ID, "--preview"])
+    assert rc == 0, preview
+    assert preview["decision"]["headroom_before"] == 40
+
+    rc, follow_up = _cli(tmp_path, root, [
+        "spend-ceiling", "--goal-id", GOAL_ID, "--admit", "--request-id", "req-goal",
+        "--launch-bound-amount", "30", "--launch-bound-unit", "tokens",
+        "--launch-bound-source", "host", "--launch-bound-readback-id", "rb-2",
+    ])
+    assert rc == 0, follow_up
+    assert follow_up["decision"]["decision"] == "admit", follow_up["decision"]
+    _, readback = _cli(tmp_path, root, ["spend-ceiling", "--goal-id", GOAL_ID])
+    assert [r["request_id"] for r in readback["outstanding_reserved"]] == ["req-goal"]

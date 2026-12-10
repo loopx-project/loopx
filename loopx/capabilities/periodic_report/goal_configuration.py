@@ -26,6 +26,16 @@ def managed_session_report_destination(configuration: Mapping[str, Any]) -> str 
     return None
 
 
+def uses_default_review_destination(configuration: Mapping[str, Any]) -> bool:
+    """An explicit review subscription can omit the report conversation."""
+    route = configuration.get("route_ref")
+    return (
+        configuration.get("review_required") is True
+        and configuration.get("profile_preset") == "weekly-progress"
+        and (route is None or isinstance(route, str) and not route.strip())
+    )
+
+
 def normalize_session_task(value: object) -> dict[str, Any]:
     """Codec for an existing native Task reference.
 
@@ -70,7 +80,8 @@ def normalize_configuration(value: Mapping[str, Any]) -> dict[str, Any]:
             raise ValueError("periodic_report.timezone is unknown") from exc
     profile_preset = str(value.get("profile_preset") or "").strip()
     route_ref = str(value.get("route_ref") or "").strip()
-    if enabled and (not profile_preset or not route_ref):
+    default_review = uses_default_review_destination({**value, "profile_preset": profile_preset})
+    if enabled and (not profile_preset or not route_ref and not default_review):
         raise ValueError(
             "enabled periodic_report requires profile_preset and route_ref"
         )
@@ -85,8 +96,10 @@ def normalize_configuration(value: Mapping[str, Any]) -> dict[str, Any]:
     if "review_required" in value:
         if type(value["review_required"]) is not bool:
             raise TypeError("periodic_report.review_required must be a boolean")
-        if value["review_required"] and (profile_preset != "weekly-progress" or managed_session_report_destination(value) is None):
-            raise ValueError("automatic report review requires the original managed Session weekly-progress report route")
+        if value["review_required"] and not default_review and (
+            profile_preset != "weekly-progress" or managed_session_report_destination(value) is None
+        ):
+            raise ValueError("automatic report review requires weekly-progress and its original or default review conversation")
         normalized["review_required"] = value["review_required"]
     if profile_preset == "session-task":
         if managed_session_report_destination(value) is None:
@@ -95,6 +108,8 @@ def normalize_configuration(value: Mapping[str, Any]) -> dict[str, Any]:
     elif "task" in value:
         raise ValueError("task instructions require the explicit session-task profile")
     schedule = normalize_report_cadence(value.get("schedule"))
+    if default_review and enabled and schedule is None:
+        raise ValueError("automatic review through the default Steward requires an explicit calendar schedule")
     if profile_preset == "session-task" and schedule is None:
         raise ValueError("session-task requires its explicit calendar schedule")
     if schedule is not None:

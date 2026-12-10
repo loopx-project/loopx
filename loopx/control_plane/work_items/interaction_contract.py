@@ -549,6 +549,7 @@ def _turn_scoped_cli_settlement_context(
         available_capabilities=available_capabilities,
     )
     raw_goal_ref = payload.get("goal_ref")
+    task_class = selected_todo.get("task_class")
     plan = build_accountable_work_item_settlement_plan(
         runtime_profile=scheduler_runtime_profile_for_execution_context(
             scheduler_execution_context
@@ -557,6 +558,10 @@ def _turn_scoped_cli_settlement_context(
         agent_id=agent_id,
         command_prefix=selection.render_cli_command_prefix(runtime_root=runtime_root, registry_path=registry_path),
         todo_id=todo_id,
+        todo_task_class=(
+            task_class if isinstance(task_class, str) and todo_id is not None
+            and todo_id == selected_todo_id and not replan_settlement_only else None
+        ),
         replan_obligation_id=replan_obligation_id,
         scoped_cli_args=scoped_cli_args,
         lifecycle_actor_args=f" --agent-id {shlex.quote(agent_id)}",

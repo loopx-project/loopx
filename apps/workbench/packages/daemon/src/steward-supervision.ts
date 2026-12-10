@@ -5,7 +5,7 @@ import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { HttpError } from './errors.js';
-import { replaceMessageTail, type StoredEvent } from './events.js';
+import { replaceMessageTail, toolText, type StoredEvent } from './events.js';
 import type { Store } from './store.js';
 import type { StewardDispatchService, StewardTaskRecord } from './steward-dispatch.js';
 import type { GeneralSettings, ThreadManager, ThreadView } from './threads.js';
@@ -19,6 +19,15 @@ export const TRANSIENT_RETRY_MAX_MS = 30 * 60_000;
 export const DEFAULT_NO_PROGRESS_THRESHOLD = 5;
 export const MAX_REVIEW_REWORK_ROUNDS = 2;
 export const DEFAULT_SUPERVISION_INTERVAL_MS = 30_000;
+export const MAX_BATCH_REVIEW_TASKS = 100;
+
+export interface StewardBatchReviewResult {
+  ok: true;
+  action: 'accept' | 'dismiss';
+  updated: string[];
+  skipped: Array<{ taskId: string; reason: string }>;
+  failed: Array<{ taskId: string; error: string }>;
+}
 
 export const STEWARD_CLOSEOUT_INSTRUCTION = [
   'When finishing a turn that edited files or ran commands, end your final reply with a structured closeout block (never edit repository AGENTS.md/CLAUDE.md for this):',
@@ -67,6 +76,8 @@ export interface NoProgressFinding {
 
 export interface VerifiedFreeTextQuestion {
   question: string;
+  /** Display-only summary; never substitutes for the verbatim question. */
+  headline: string;
   verbatimVerified: true;
   options: string[];
 }
@@ -116,6 +127,7 @@ export interface StewardFreeTextQuestionCard {
   threadTitle: string;
   turnId: string;
   question: string;
+  headline: string;
   options: string[];
   verbatimVerified: true;
   detectedAt: string;
@@ -478,22 +490,33 @@ export function computeTransientRetryDelayMs(
   return Math.min(raw, TRANSIENT_RETRY_MAX_MS);
 }
 
+function toolFingerprintValue(value: unknown): string {
+  if (value === undefined || value === null) return '';
+  if (typeof value === 'string') return value.trim();
+  if (typeof value === 'object' && Object.keys(value).length === 0) return '';
+  // Preserve full parameters/results: clipping or collapsing embedded whitespace causes collisions.
+  return JSON.stringify(value);
+}
+
+function isSpecificToolTitle(value: unknown): value is string {
+  return typeof value === 'string' && value.trim().length > 0 &&
+    !/^(?:terminal|bash|shell|read(?: file)?|write(?: file)?|edit(?: file)?|tool|other|execute|search|fetch|think|switch_mode)$/i.test(value.trim());
+}
+
 function normalizeToolSignature(ev: StoredEvent): { toolName: string; signature: string } {
   const title = typeof ev.data.title === 'string' ? ev.data.title.trim() : '';
   const kind = typeof ev.data.kind === 'string' ? ev.data.kind.trim() : '';
   const toolName = title || kind || 'tool';
-  let inputKey = '';
-  if (ev.data.input !== undefined && ev.data.input !== null) {
-    try {
-      inputKey = typeof ev.data.input === 'string' ? ev.data.input : JSON.stringify(ev.data.input);
-    } catch {
-      inputKey = String(ev.data.input);
-    }
-  }
-  const normalizedInput = inputKey.replace(/\s+/g, ' ').trim().slice(0, 180);
+  const input = toolFingerprintValue(ev.data.input);
+  const output = toolFingerprintValue(ev.data.output) || toolText(undefined, ev.data.content).trim();
+  const error = toolFingerprintValue(ev.data.error);
   return {
     toolName,
-    signature: `${toolName.toLowerCase()}::${normalizedInput}`,
+    signature: input
+      ? JSON.stringify([toolName.toLowerCase(), input])
+      : isSpecificToolTitle(title) && (output || error)
+        ? JSON.stringify([title, output, error])
+        : '',
   };
 }
 
@@ -506,6 +529,23 @@ export function detectNoProgressLoop(
   opts: { threshold?: number } = {},
 ): NoProgressFinding | null {
   const threshold = Math.max(2, Math.trunc(opts.threshold ?? DEFAULT_NO_PROGRESS_THRESHOLD));
+  const calls = new Map<string, StoredEvent>();
+  const starts = new Map<StoredEvent, StoredEvent>();
+  for (const ev of events) {
+    if (ev.type === 'tool.start') {
+      const call = { ...ev, data: { ...ev.data } };
+      starts.set(ev, call);
+      if (typeof ev.data.id === 'string' && ev.data.id) calls.set(JSON.stringify([ev.turnId, ev.data.id]), call);
+    } else if (ev.type === 'tool.update' || ev.type === 'tool.end') {
+      const call = typeof ev.data.id === 'string' ? calls.get(JSON.stringify([ev.turnId, ev.data.id])) : undefined;
+      if (!call) continue;
+      for (const [key, value] of Object.entries(ev.data)) {
+        if (key === 'title' && isSpecificToolTitle(call.data.title) && !isSpecificToolTitle(value)) continue;
+        if (toolFingerprintValue(value)) call.data[key] = value;
+      }
+      call.seq = ev.seq;
+    }
+  }
   let streakSignature = '';
   let streakTool = '';
   let streakCount = 0;
@@ -525,9 +565,12 @@ export function detectNoProgressLoop(
     if (ev.type !== 'tool.start') continue;
 
     textSinceLastTool = 0;
-    const { toolName, signature } = normalizeToolSignature(ev);
-    // Explicit polling/watch commands are allowed to repeat unless the caller lowers threshold.
-    if (/^(sleep|wait|poll|watch)\b/i.test(toolName)) {
+    const call = starts.get(ev)!;
+    const { toolName, signature } = normalizeToolSignature(call);
+    // Opaque calls and explicit polling/watch commands are not evidence of a loop.
+    if (!signature || /^(sleep|wait|poll|watch)\b/i.test(toolName)) {
+      streakCount = 0;
+      streakSignature = '';
       continue;
     }
     if (signature === streakSignature) {
@@ -537,18 +580,15 @@ export function detectNoProgressLoop(
       streakTool = toolName;
       streakCount = 1;
     }
-    lastSeq = ev.seq;
-    if (streakCount >= threshold) {
-      return {
-        signature: streakSignature,
-        toolName: streakTool,
-        repeatCount: streakCount,
-        lastSeq,
-        summary: `工具 ${streakTool} 已连续重复调用 ${streakCount} 次且无新进展，疑似陷入循环`,
-      };
-    }
+    lastSeq = call.seq;
   }
-  return null;
+  return streakCount >= threshold ? {
+    signature: streakSignature,
+    toolName: streakTool,
+    repeatCount: streakCount,
+    lastSeq,
+    summary: `工具 ${clip(streakTool, 80)} 已连续重复调用 ${streakCount} 次且无新进展，疑似陷入循环`,
+  } : null;
 }
 
 const OPTIONAL_OFFER_RE =
@@ -556,6 +596,89 @@ const OPTIONAL_OFFER_RE =
 
 const EXPLICIT_QUESTION_PROMPT_RE =
   /(?:[?？]\s*$|^(?:请问|请确认|请选择|需要你(?:确认|拍板|决定|提供|选择)|which (?:one|option)|should i|do you want|please confirm|please choose))/i;
+
+/** Mask code and protocol blocks in source order without joining adjacent prose. */
+function stripQuestionProtocolBlocks(text: string): string {
+  const tokens = /^ {0,3}(`{3,}|~{3,})[^\r\n]*|<\/?(loopx-context|system-reminder|system|developer|instructions|tool-output|tool-result)\b[^>]*>/gim;
+  const stack: string[] = [];
+  let fence: string | null = null;
+  let start = 0;
+  let cursor = 0;
+  let out = '';
+  for (const match of text.matchAll(tokens)) {
+    const marker = match[1];
+    if (fence) {
+      if (!marker || marker[0] !== fence[0] || marker.length < fence.length || match[0].trim() !== marker) continue;
+      fence = null;
+    } else if (marker) {
+      if (stack.length) continue;
+      fence = marker;
+      start = match.index!;
+      continue;
+    } else {
+      const tag = match[2]!.toLowerCase();
+      if (match[0].startsWith('</')) {
+        if (stack.at(-1) !== tag) continue;
+        stack.pop();
+        if (stack.length) continue;
+      } else if (match[0].endsWith('/>')) {
+        if (stack.length) continue;
+        start = match.index!;
+      } else {
+        if (!stack.length) start = match.index!;
+        stack.push(tag);
+        continue;
+      }
+    }
+    out += `${text.slice(cursor, start)}\n`;
+    cursor = match.index! + match[0].length;
+  }
+  return out + text.slice(cursor, fence || stack.length ? start : text.length);
+}
+
+/** Keep prose outside code, quoted instructions, and explicitly labelled help/tool output sections. */
+function freeTextQuestionLines(text: string): string[] {
+  let templateSection = false;
+  return stripQuestionProtocolBlocks(text).split(/\r?\n/).filter((line) => {
+    const clean = line.trim();
+    if (!clean) {
+      templateSection = false;
+      return false;
+    }
+    if (/^(?:#{1,6}\s*)?(?:system (?:instructions?|prompt)|developer (?:instructions?|prompt)|系统指令|开发者指令|tool (?:output|result)|工具(?:回显|输出)|CLI help|命令行帮助|usage|用法)(?:\s*[:：]|\s*$)/i.test(clean)) {
+      templateSection = true;
+      return false;
+    }
+    if (/^#{1,6}\s+/.test(clean)) templateSection = false;
+    return !templateSection && !/^\s{4}|^\t/.test(line) && !clean.startsWith('>');
+  }).map((line) => line.trim());
+}
+
+function isQuestionTemplateLine(line: string): boolean {
+  return /^(?:[$❯]\s|\/\/|\/\*|(?:loopx-context|loopx|npm|npx|git|node|python|uv)\s+[\w-]+|--?[\w-]+(?:\s|=|,)|(?:options|commands|examples|arguments)\s*:|(?:stdout|stderr|output|exit code|command|tool)\s*[:：]|[\{|]|\[\s*(?:["'{\d]|true\b|false\b|null\b)|["'][\w-]+["']\s*:|\d{4}-\d{2}-\d{2}[T\s])/i.test(line);
+}
+
+/** Deterministic display-only cleanup: preserve the original question separately as evidence. */
+function freeTextQuestionHeadline(question: string): string {
+  const clean = question
+    .replace(/^(?:#{1,6}\s+|[-*•]\s+|\d+[.)、]\s*)/, '')
+    .replace(/(?:用\s*|(?:using|via)\s+)?\bloopx-context(?:\s+[a-z][\w-]*)?/gi, '')
+    .replace(/--readonly\b/gi, '只读')
+    .replace(/(?<!\w)--?[a-z][\w-]*(?:=(?:"[^"]*"|'[^']*'|[^\s，。；！？、()（）`]+))?/gi, '')
+    .replace(/https?:\/\/[^\s，。；！？、()（）`]+/gi, '')
+    .replace(/\bcwd\s*(?:[:=]|指向)?\s*/gi, '')
+    .replace(/(?<![\p{L}\p{N}_:/])(?:[a-z]:[\\/]|\/)[^\s，。；！？、?()（）`"'<>]+/giu, '')
+    .replace(/[`*]/g, '')
+    .replace(/\([^()]*\)|（[^（）]*）/g, (clause) => {
+      const body = clause.slice(1, -1).replace(/^[\s,，;；]+|[\s,，;；]+$/g, '').trim();
+      return body ? clause[0] + body + clause.at(-1) : '';
+    })
+    .replace(/\s+([，。；！？、?])/g, '$1')
+    .replace(/([㐀-鿿])\s+(?=[㐀-鿿])/g, '$1')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return clean || '请确认下一步';
+}
 
 /**
  * Extract a free-text question from an Agent's final reply and enforce strict verbatim substring verification.
@@ -568,16 +691,7 @@ export function extractVerifiedFreeTextQuestion(
   if (!replyText || typeof replyText !== 'string') return null;
   if (closeoutWaitsOnNobody(closeout)) return null;
 
-  // If closeout explicitly says blocked on user with waiting/missing, check verbatim first.
-  const body = stripCloseoutFromText(replyText);
-  // Remove fenced code blocks so code comments/ternaries are never mistaken for questions.
-  const withoutCode = body.replace(/```[\s\S]*?```/g, '\n').trim();
-  if (!withoutCode) return null;
-
-  const lines = withoutCode
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter((line) => line.length > 0 && !line.startsWith('>'));
+  const lines = stripCloseoutFromText(freeTextQuestionLines(replyText).join('\n')).split(/\r?\n/).filter(Boolean);
   if (lines.length === 0) return null;
 
   // Inspect only the tail window (last 8 non-empty lines) so earlier rhetorical questions aren't resurfaced.
@@ -585,13 +699,18 @@ export function extractVerifiedFreeTextQuestion(
   let questionLine: string | null = null;
   let questionIdx = -1;
   for (let i = tailLines.length - 1; i >= 0; i--) {
-    const candidate = tailLines[i]!.replace(/^[-*•]\s*/, '').trim();
-    if (candidate.length < 4 || candidate.length > 260) continue;
+    const originalLine = tailLines[i]!;
+    const candidate = originalLine.replace(/^(?:#{1,6}\s+|[-*•]\s*|\d+[.)、]\s*)/, '').trim();
+    if (candidate.length < 4 || isQuestionTemplateLine(candidate)) continue;
+    if (/^#{1,6}\s+/.test(originalLine) && !EXPLICIT_QUESTION_PROMPT_RE.test(candidate.replace(/[?？]\s*$/, ''))) continue;
+    if (/^(?:[-*•]\s*)?\(?[A-D][.)、:]\s+/.test(originalLine)) continue;
+    if (/^(?:[-*•]\s*)?\(?[1-4][.)、:]\s+/.test(originalLine) && tailLines.slice(0, i).some((line) =>
+      !/^(?:[-*•]\s*)?\(?[A-D1-4][.)、:]\s+/.test(line) && EXPLICIT_QUESTION_PROMPT_RE.test(line))) continue;
     if (OPTIONAL_OFFER_RE.test(candidate)) continue;
     if (EXPLICIT_QUESTION_PROMPT_RE.test(candidate)) {
       // Strict verbatim substring verification against the raw original replyText.
       if (replyText.includes(candidate)) {
-        questionLine = candidate;
+        questionLine = originalLine;
         questionIdx = i;
         break;
       }
@@ -613,6 +732,7 @@ export function extractVerifiedFreeTextQuestion(
 
   return {
     question: questionLine,
+    headline: freeTextQuestionHeadline(questionLine),
     verbatimVerified: true,
     options,
   };
@@ -781,6 +901,8 @@ interface TaskSupervisionRow {
   last_summary: string | null;
   last_findings_json: string | null;
   escalated_at: string | null;
+  dismissed_at?: string | null;
+  dismiss_reason?: string | null;
   updated_at: string;
 }
 
@@ -1008,6 +1130,12 @@ export class StewardSupervisionService {
         last_reported_at TEXT NOT NULL
       );
     `);
+    const columns = new Set(
+      (this.opts.store.db.prepare('PRAGMA table_info(steward_task_supervision)').all() as Array<{ name: string }>).map(c => c.name),
+    );
+    for (const column of ['dismissed_at', 'dismiss_reason']) {
+      if (!columns.has(column)) this.opts.store.db.exec(`ALTER TABLE steward_task_supervision ADD COLUMN ${column} TEXT`);
+    }
   }
 
   private logEvent(
@@ -1151,7 +1279,7 @@ export class StewardSupervisionService {
   }
 
   /** Reconstruct assistant reply text and terminal error for a specific turn. */
-  private inspectTurn(threadId: string, turnId: string): {
+  private inspectTurn(threadId: string, turnId: string, startSeq?: number): {
     events: StoredEvent[];
     replyText: string;
     errorMessage: string | null;
@@ -1159,7 +1287,7 @@ export class StewardSupervisionService {
     doneStopReason: string | null;
     ended: boolean;
   } {
-    const events = this.opts.store.listTurnEvents(threadId, turnId);
+    const events = this.opts.store.listTurnEvents(threadId, turnId, startSeq);
     let replyText = '';
     let errorMessage: string | null = null;
     let errorCode: string | null = null;
@@ -1445,7 +1573,7 @@ export class StewardSupervisionService {
   private authorizedStewardTask(threadId: string): StewardTaskRecord | null {
     if (this.opts.dispatch.isThreadFenced(threadId)) return null;
     const task = this.opts.dispatch.latestTaskForThread(threadId);
-    if (!task) return null;
+    if (!task || this.isTaskReviewInactive(task.id)) return null;
     if (
       task.supervisionFenced ||
       task.promotedGoalId !== null ||
@@ -1502,9 +1630,8 @@ export class StewardSupervisionService {
     }
     const admitted = this.checkAutomaticEffectAdmission(thread, 'review');
     if (!admitted || admitted.task.id !== task.id) return false;
-    const latestTurnId = this.opts.store.listTurns(thread.id).at(-1)?.turnId ?? task.lastTurnId;
-    const state = this.getState(thread.id);
-    if (state && latestTurnId && state.question_turn_id === latestTurnId) return false;
+    const latestTurnId = this.opts.store.latestStartedTurn(thread.id)?.turnId ?? task.lastTurnId;
+    if (this.hasActiveFreeTextQuestion(thread.id, latestTurnId)) return false;
     const taskSup = this.getTaskSup(task.id);
     if (taskSup?.last_reviewed_turn_id === latestTurnId) return false;
     if (taskSup?.review_status === 'accepted' || taskSup?.review_status === 'escalated') return false;
@@ -1536,12 +1663,24 @@ export class StewardSupervisionService {
     return true;
   }
 
+  private effectiveFreeTextQuestion(state: SupervisionStateRow | null, turnId: string | null): boolean {
+    if (!state?.question_text || (turnId && state.question_turn_id && state.question_turn_id !== turnId)) return false;
+    if (state.question_dismissed_turn_id && state.question_dismissed_turn_id === state.question_turn_id) return false;
+    if (this.opts.dispatch.isThreadFenced(state.thread_id) || this.hasNativePendingInteraction(state.thread_id)) return false;
+    const thread = this.opts.store.getThread(state.thread_id);
+    if (!thread || thread.doneAt || thread.archivedAt || thread.status === 'running') return false;
+    if (!extractVerifiedFreeTextQuestion(state.question_text, null)) return false;
+    // Source events may be absent for legacy records; retain evidence rather than inventing a failure.
+    const source = state.question_turn_id ? this.inspectTurn(state.thread_id, state.question_turn_id) : null;
+    return !source?.replyText.includes(state.question_text) ||
+      (!closeoutWaitsOnNobody(parseWorkerCloseout(source.replyText)) &&
+       freeTextQuestionLines(source.replyText).some((line) => line.includes(state.question_text!)));
+  }
+
   hasActiveFreeTextQuestion(threadId: string, turnId: string | null): boolean {
-    const state = this.getState(threadId);
-    if (!state || !state.question_text || !state.question_turn_id) return false;
-    if (turnId && state.question_turn_id !== turnId) return false;
-    if (this.hasNativePendingInteraction(threadId)) return false;
-    return true;
+    const latestTurnId = this.opts.store.latestStartedTurn(threadId)?.turnId ?? null;
+    if (turnId && latestTurnId && turnId !== latestTurnId) return false;
+    return this.effectiveFreeTextQuestion(this.getState(threadId), turnId ?? latestTurnId);
   }
 
   isReviewEscalated(taskId: string, turnId: string | null): boolean {
@@ -1569,7 +1708,7 @@ export class StewardSupervisionService {
     if (liveThread.status === 'running' || liveThread.waiting || this.hasNativePendingInteraction(liveThread.id)) {
       return { ok: false, reason: 'thread_active_or_waiting' };
     }
-    const liveLatestTurnId = this.opts.store.listTurns(liveThread.id).at(-1)?.turnId ?? liveTask.lastTurnId;
+    const liveLatestTurnId = this.opts.store.latestStartedTurn(liveThread.id)?.turnId ?? liveTask.lastTurnId;
     if (liveLatestTurnId !== expectedTurnId) return { ok: false, reason: 'turn_superseded' };
     const admitted = this.checkAutomaticEffectAdmission(liveThread, 'review');
     if (!admitted) return { ok: false, reason: 'supervision_not_authorized' };
@@ -1616,7 +1755,7 @@ export class StewardSupervisionService {
           continue;
         }
         const authorizedTask = admitted.task;
-        const latestTurnId = this.opts.store.listTurns(thread.id).at(-1)?.turnId ?? null;
+        const latestTurnId = this.opts.store.latestStartedTurn(thread.id)?.turnId ?? null;
         if (
           thread.status === 'running' ||
           thread.waiting ||
@@ -1678,12 +1817,12 @@ export class StewardSupervisionService {
           }
           continue;
         }
-        const turns = this.opts.store.listTurns(thread.id);
-        const latestTurnId = turns.at(-1)?.turnId ?? null;
-        if (!latestTurnId) continue;
+        const latestTurn = this.opts.store.latestStartedTurn(thread.id);
+        if (!latestTurn?.turnId) continue;
+        const latestTurnId = latestTurn.turnId;
 
         const state = this.getState(thread.id) ?? this.emptyState(thread.id, checkedAt);
-        const turnInfo = this.inspectTurn(thread.id, latestTurnId);
+        const turnInfo = this.inspectTurn(thread.id, latestTurnId, latestTurn.seq);
 
         // 2a. Clear stale question/alert from older turns once a newer turn has landed.
         if (state.question_turn_id && state.question_turn_id !== latestTurnId) {
@@ -1691,22 +1830,30 @@ export class StewardSupervisionService {
           state.question_text = null;
           state.question_options_json = null;
         }
-        if (state.alert_turn_id && state.alert_turn_id !== latestTurnId) {
+        const loop = thread.status === 'running' && !turnInfo.ended
+          ? detectNoProgressLoop(turnInfo.events, { threshold: this.noProgressThreshold })
+          : null;
+        const loopDetail = loop ? `重复动作：${clip(loop.toolName, 80)}；连续 ${loop.repeatCount} 次` : null;
+        if (
+          (state.alert_turn_id && state.alert_turn_id !== latestTurnId) ||
+          (state.alert_kind === 'no_progress' && !loop)
+        ) {
           state.alert_kind = null;
           state.alert_turn_id = null;
           state.alert_summary = null;
           state.alert_detail = null;
+          state.updated_at = checkedAt;
+          this.upsertState(state);
         }
 
         // 2b. Check running turns for `no_progress` tool loops.
         if (thread.status === 'running') {
-          const loop = detectNoProgressLoop(turnInfo.events, { threshold: this.noProgressThreshold });
           if (loop && state.alert_dismissed_turn_id !== latestTurnId && state.alert_kind !== 'no_progress') {
             state.last_turn_id = latestTurnId;
             state.alert_kind = 'no_progress';
             state.alert_turn_id = latestTurnId;
             state.alert_summary = loop.summary;
-            state.alert_detail = `signature=${loop.signature}, repeat=${loop.repeatCount}`;
+            state.alert_detail = loopDetail;
             state.updated_at = checkedAt;
             this.upsertState(state);
             result.noProgressDetected += 1;
@@ -1719,6 +1866,12 @@ export class StewardSupervisionService {
                 detail: loop.summary,
               });
             }
+          }
+          if (loop && state.alert_kind === 'no_progress' && state.alert_detail !== loopDetail) {
+            state.alert_summary = loop.summary;
+            state.alert_detail = loopDetail;
+            state.updated_at = checkedAt;
+            this.upsertState(state);
           }
           continue;
         }
@@ -1854,7 +2007,7 @@ export class StewardSupervisionService {
           !thread.waiting &&
           !this.hasNativePendingInteraction(thread.id) &&
           state.question_dismissed_turn_id !== latestTurnId &&
-          state.question_turn_id !== latestTurnId &&
+          !this.effectiveFreeTextQuestion(state, latestTurnId) &&
           turnInfo.replyText
         ) {
           const verifiedQ = extractVerifiedFreeTextQuestion(turnInfo.replyText, closeout);
@@ -1900,7 +2053,7 @@ export class StewardSupervisionService {
             task.status === 'idle' &&
             !task.readonly &&
             task.doneWhen.length > 0 &&
-            state.question_turn_id !== latestTurnId
+            !this.effectiveFreeTextQuestion(state, latestTurnId)
           ) {
             const taskSup = this.getTaskSup(task.id);
             const alreadyReviewedTurn = taskSup?.last_reviewed_turn_id === latestTurnId;
@@ -1979,9 +2132,7 @@ export class StewardSupervisionService {
         const hasActiveAlert = Boolean(
           threadState?.alert_kind && threadState.alert_dismissed_turn_id !== threadState.alert_turn_id,
         );
-        const hasActiveQuestion = Boolean(
-          threadState?.question_turn_id && threadState.question_dismissed_turn_id !== threadState.question_turn_id,
-        );
+        const hasActiveQuestion = task.threadId ? this.hasActiveFreeTextQuestion(task.threadId, task.lastTurnId) : false;
         const isBlocked =
           task.status === 'failed' ||
           taskSup?.review_status === 'escalated' ||
@@ -1997,7 +2148,7 @@ export class StewardSupervisionService {
           continue;
         }
 
-        if (task.status === 'idle' && taskSup?.review_status !== 'accepted') {
+        if (task.status === 'idle' && !this.isTaskReviewInactive(task.id)) {
           pendingReview.push({
             task,
             sig: `review:${task.id}:${task.lastTurnId ?? ''}:${task.settledAt ?? task.updatedAt}:${taskSup?.review_status ?? ''}`,
@@ -2066,6 +2217,7 @@ export class StewardSupervisionService {
       forceEscalate?: boolean;
       recordMemory?: boolean;
       automatic?: boolean;
+      ownerBatch?: boolean;
     } = {},
   ): Promise<StewardTaskReviewRecord> {
     const taskId = (taskIdRaw ?? '').trim();
@@ -2084,12 +2236,10 @@ export class StewardSupervisionService {
 
     const nowIso = new Date(this.now()).toISOString();
     const threadId = task.threadId;
-    const latestTurnId = threadId ? (this.opts.store.listTurns(threadId).at(-1)?.turnId ?? task.lastTurnId) : task.lastTurnId;
+    const latestTurnId = threadId ? (this.opts.store.latestStartedTurn(threadId)?.turnId ?? task.lastTurnId) : task.lastTurnId;
     const turnInfo = threadId && latestTurnId ? this.inspectTurn(threadId, latestTurnId) : null;
     const replyText = turnInfo?.replyText ?? '';
     const closeout = replyText ? parseWorkerCloseout(replyText) : null;
-    const gitEvidence = await this.collectReadonlyGitEvidence(task.resolvedCwd);
-
     const existingSup = this.getTaskSup(task.id);
     const initialSupReviewStatus = existingSup?.review_status ?? null;
     const initialSupReviewedTurnId = existingSup?.last_reviewed_turn_id ?? null;
@@ -2105,6 +2255,9 @@ export class StewardSupervisionService {
       updated_at: nowIso,
     };
 
+    this.assertTaskReviewActive(task.id);
+    // Batch owner acceptance has no independent git verifier: retain closeout as agent_reported.
+    const gitEvidence = opts.ownerBatch ? null : await this.collectReadonlyGitEvidence(task.resolvedCwd);
     const round = sup.rework_count + 1;
     let verdict: 'accepted' | 'rework' | 'escalated' | 'pending_verification' = 'pending_verification';
     let findings: StewardReviewFinding[] = [];
@@ -2237,6 +2390,9 @@ export class StewardSupervisionService {
       }
     }
 
+    this.assertTaskReviewActive(task.id);
+
+    let commitOwnerAcceptance: (() => void) | null = null;
     if (verdict === 'rework') {
       if (opts.forceEscalate || sup.rework_count >= MAX_REVIEW_REWORK_ROUNDS || !threadId) {
         verdict = 'escalated';
@@ -2287,12 +2443,24 @@ export class StewardSupervisionService {
             findings,
           });
         } else {
+          const assertReworkActive = () => {
+            if (this.isTaskReviewInactive(task.id)) throw new HttpError(409, 'task_review_inactive');
+            this.assertTaskReviewActive(task.id);
+            if (opts.automatic === true) {
+              const admitted = this.checkAutomaticEffectAdmission(this.opts.manager.threadView(threadId), 'rework');
+              if (!admitted || admitted.task.id !== task.id ||
+                this.grantFingerprint(admitted.grant) !== initialGrantFingerprint) {
+                throw new HttpError(403, 'supervision_not_authorized');
+              }
+            }
+          };
           try {
             const sent = await this.opts.dispatch.agentSend({
               threadId,
               message: reworkPrompt,
               expectedLastTurnId: latestTurnId,
-            });
+            }, assertReworkActive);
+            assertReworkActive();
             this.opts.dispatch.markTaskReworkRunning(task.id, sent.turnId ?? latestTurnId);
             sup.rework_count = nextRound;
             sup.review_status = 'rework_requested';
@@ -2307,6 +2475,7 @@ export class StewardSupervisionService {
               turnId: sent.turnId ?? latestTurnId,
             });
           } catch (err) {
+            assertReworkActive();
             // 409 user_intervened: owner already replied; do not overwrite or escalate silently.
             const errMsg = err instanceof Error ? err.message : String(err);
             sup.last_reviewed_turn_id = latestTurnId;
@@ -2350,16 +2519,15 @@ export class StewardSupervisionService {
       sup.last_findings_json = JSON.stringify(findings);
       sup.escalated_at = null;
       sup.updated_at = nowIso;
-      this.upsertTaskSup(sup);
-      this.opts.dispatch.markTaskCompleted(task.id, { summary: acceptSummary });
-      this.logEvent('review_accepted', sup.last_summary, {
-        taskId: task.id,
-        threadId,
-        turnId: latestTurnId,
-      });
-
-      if (opts.recordMemory !== false) {
-        this.recordAcceptedTaskMemory(task, latestTurnId, closeout, summary);
+      const commitAcceptance = () => {
+        this.logEvent('review_accepted', acceptSummary, { taskId: task.id, threadId, turnId: latestTurnId });
+        this.upsertTaskSup(sup);
+        this.opts.dispatch.markTaskCompleted(task.id, { summary: acceptSummary });
+      };
+      if (opts.ownerBatch) commitOwnerAcceptance = commitAcceptance;
+      else {
+        commitAcceptance();
+        if (opts.recordMemory !== false) this.recordAcceptedTaskMemory(task, latestTurnId, closeout, summary);
       }
     }
 
@@ -2379,28 +2547,45 @@ export class StewardSupervisionService {
       createdAt: nowIso,
     };
 
-    this.opts.store.db
-      .prepare(
-        `INSERT INTO steward_task_reviews (
-          id, task_id, thread_id, turn_id, round, verdict, blocking_count,
-          findings_json, summary, git_evidence, closeout_json, reviewer_thread_id, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        reviewRecord.id,
-        reviewRecord.taskId,
-        reviewRecord.threadId,
-        reviewRecord.turnId,
-        reviewRecord.round,
-        reviewRecord.verdict,
-        reviewRecord.blockingCount,
-        JSON.stringify(reviewRecord.findings),
-        reviewRecord.summary,
-        reviewRecord.gitEvidence,
-        reviewRecord.closeout ? JSON.stringify(reviewRecord.closeout) : null,
-        reviewRecord.reviewerThreadId,
-        reviewRecord.createdAt,
-      );
+    const persistReviewRecord = () => {
+      this.opts.store.db
+        .prepare(
+          `INSERT INTO steward_task_reviews (
+            id, task_id, thread_id, turn_id, round, verdict, blocking_count,
+            findings_json, summary, git_evidence, closeout_json, reviewer_thread_id, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          reviewRecord.id,
+          reviewRecord.taskId,
+          reviewRecord.threadId,
+          reviewRecord.turnId,
+          reviewRecord.round,
+          reviewRecord.verdict,
+          reviewRecord.blockingCount,
+          JSON.stringify(reviewRecord.findings),
+          reviewRecord.summary,
+          reviewRecord.gitEvidence,
+          reviewRecord.closeout ? JSON.stringify(reviewRecord.closeout) : null,
+          reviewRecord.reviewerThreadId,
+          reviewRecord.createdAt,
+        );
+    };
+    if (commitOwnerAcceptance) {
+      this.opts.store.transaction(() => {
+        persistReviewRecord();
+        commitOwnerAcceptance!();
+      });
+      if (opts.recordMemory !== false) {
+        try {
+          this.recordAcceptedTaskMemory(task, latestTurnId, closeout, summary);
+        } catch {
+          // Acceptance is durable; a failed file projection cannot truthfully turn it into a failed decision.
+          try { this.logEvent('accepted_memory_projection_failed', 'Accepted task could not be projected to project memory', { taskId: task.id }); }
+          catch { console.warn('Steward accepted task memory projection failed', task.id); }
+        }
+      }
+    } else persistReviewRecord();
 
     return reviewRecord;
   }
@@ -2581,6 +2766,72 @@ export class StewardSupervisionService {
     return { threadId, dismissed: true };
   }
 
+  /** Shared read/automatic-effect exit rule; dismissal never means acceptance. */
+  isTaskReviewInactive(taskId: string): boolean {
+    const task = this.opts.dispatch.getTask(taskId);
+    const status = this.getTaskSup(taskId)?.review_status;
+    return status === 'dismissed_by_owner' || status === 'accepted' ||
+      Boolean(task && this.opts.dispatch.isTaskParentClosed(task));
+  }
+
+  private assertTaskReviewActive(taskId: string): void {
+    const task = this.opts.dispatch.getTask(taskId);
+    if (!task) throw new HttpError(404, 'task_not_found');
+    if (task.supervisionFenced || task.promotedGoalId !== null ||
+      (task.threadId && this.opts.dispatch.isThreadFenced(task.threadId))) throw new HttpError(409, 'task_supervision_fenced');
+    if (this.getTaskSup(taskId)?.review_status === 'dismissed_by_owner') throw new HttpError(409, 'task_review_dismissed');
+    if (this.isTaskReviewInactive(taskId)) throw new HttpError(409, 'task_review_inactive');
+  }
+
+  /** Owner-only bulk decisions, isolated per item and never inferred from Worker closeout prose. */
+  async reviewTasksBatch(input: { taskIds: unknown; action: unknown; reason?: unknown }): Promise<StewardBatchReviewResult> {
+    if (input.action !== 'accept' && input.action !== 'dismiss') throw new HttpError(400, 'invalid_review_action');
+    if (!Array.isArray(input.taskIds) || input.taskIds.length === 0 ||
+      input.taskIds.some(id => typeof id !== 'string' || !id.trim())) {
+      throw new HttpError(400, 'review_task_ids_required');
+    }
+    if (input.taskIds.length > MAX_BATCH_REVIEW_TASKS) throw new HttpError(400, 'review_batch_limit_exceeded');
+    if (input.reason !== undefined && typeof input.reason !== 'string') throw new HttpError(400, 'invalid_review_reason');
+    const taskIds = [...new Set((input.taskIds as string[]).map(id => id.trim()))];
+    const action = input.action;
+    const reason = typeof input.reason === 'string' ? input.reason.trim() : '';
+    const result: StewardBatchReviewResult = { ok: true, action, updated: [], skipped: [], failed: [] };
+    for (const taskId of taskIds) {
+      try {
+        const task = this.opts.dispatch.getTask(taskId);
+        if (!task) throw new HttpError(404, 'task_not_found');
+        this.assertTaskReviewActive(taskId);
+        if (task.status !== 'idle' || task.readonly || task.doneWhen.length === 0) {
+          throw new HttpError(409, `task_not_reviewable:${task.status}`);
+        }
+        const thread = task.threadId ? this.opts.manager.threadView(task.threadId) : null;
+        if (!thread || thread.doneAt || thread.archivedAt || thread.status === 'running' ||
+          thread.waiting || this.hasNativePendingInteraction(thread.id)) throw new HttpError(409, 'thread_not_reviewable');
+        if (action === 'dismiss') {
+          const nowIso = new Date(this.now()).toISOString();
+          this.opts.store.transaction(() => {
+            this.opts.store.db.prepare(`
+              INSERT INTO steward_task_supervision (task_id, review_status, dismissed_at, dismiss_reason, updated_at)
+              VALUES (?, 'dismissed_by_owner', ?, ?, ?)
+              ON CONFLICT(task_id) DO UPDATE SET review_status = 'dismissed_by_owner',
+                dismissed_at = excluded.dismissed_at, dismiss_reason = excluded.dismiss_reason, updated_at = excluded.updated_at
+            `).run(taskId, nowIso, reason || null, nowIso);
+            this.logEvent('review_dismissed_by_owner', reason || 'Owner archived pending review without acceptance', { taskId, threadId: task.threadId });
+          });
+        } else {
+          await this.reviewTask(taskId, { verdict: 'accepted', summary: reason || '老板显式验收通过', ownerBatch: true });
+        }
+        result.updated.push(taskId);
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        if (err instanceof HttpError && (err.status === 404 || err.status === 409)) {
+          result.skipped.push({ taskId, reason: message });
+        } else result.failed.push({ taskId, error: message });
+      }
+    }
+    return result;
+  }
+
   async resolveEscalatedReview(
     taskIdRaw: string,
     action: 'accept' | 'rework',
@@ -2596,6 +2847,8 @@ export class StewardSupervisionService {
         promotedGoalId: task.promotedGoalId,
       });
     }
+
+    this.assertTaskReviewActive(taskId);
 
     if (action === 'accept') {
       return this.reviewTask(taskId, {
@@ -2682,18 +2935,16 @@ export class StewardSupervisionService {
       .all() as unknown as SupervisionStateRow[];
     const out: StewardFreeTextQuestionCard[] = [];
     for (const row of rows) {
-      if (this.opts.dispatch.isThreadFenced(row.thread_id)) continue;
-      const thread = this.opts.store.getThread(row.thread_id);
-      if (!thread || thread.doneAt || thread.archivedAt || thread.status === 'running') continue;
-      if (this.hasNativePendingInteraction(row.thread_id)) continue;
-      const latestTurnId = this.opts.store.listTurns(row.thread_id).at(-1)?.turnId ?? null;
-      if (latestTurnId && row.question_turn_id && latestTurnId !== row.question_turn_id) continue;
+      const latestTurnId = this.opts.store.latestStartedTurn(row.thread_id)?.turnId ?? null;
+      if (!this.effectiveFreeTextQuestion(row, latestTurnId)) continue;
+      const thread = this.opts.store.getThread(row.thread_id)!;
       out.push({
         id: `ftq:${row.thread_id}:${row.question_turn_id ?? 'cur'}`,
         threadId: row.thread_id,
         threadTitle: thread.title,
         turnId: row.question_turn_id ?? '',
         question: row.question_text!,
+        headline: freeTextQuestionHeadline(row.question_text!),
         options: row.question_options_json ? (JSON.parse(row.question_options_json) as string[]) : [],
         verbatimVerified: true,
         detectedAt: row.updated_at,
@@ -2709,7 +2960,8 @@ export class StewardSupervisionService {
     const out: StewardReviewEscalationCard[] = [];
     for (const row of rows) {
       const task = this.opts.dispatch.getTask(row.task_id);
-      if (!task || task.status === 'completed' || task.status === 'cancelled' || task.supervisionFenced || task.promotedGoalId !== null) continue;
+      if (!task || task.status === 'completed' || task.status === 'cancelled' || task.supervisionFenced || task.promotedGoalId !== null ||
+        this.isTaskReviewInactive(task.id) || (task.threadId && this.opts.dispatch.isThreadFenced(task.threadId))) continue;
       out.push({
         id: `review_escalated:${task.id}`,
         taskId: task.id,
@@ -2741,6 +2993,8 @@ export class StewardSupervisionService {
     lastSummary: string | null;
     lastReviewedTurnId: string | null;
     reworkCount: number;
+    dismissedAt: string | null;
+    dismissReason: string | null;
   } | null {
     const sup = this.getTaskSup(taskId);
     if (!sup) return null;
@@ -2749,6 +3003,8 @@ export class StewardSupervisionService {
       lastSummary: sup.last_summary,
       lastReviewedTurnId: sup.last_reviewed_turn_id,
       reworkCount: sup.rework_count,
+      dismissedAt: sup.dismissed_at ?? null,
+      dismissReason: sup.dismiss_reason ?? null,
     };
   }
 

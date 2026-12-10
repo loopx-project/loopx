@@ -159,18 +159,30 @@ def _relative_to_runs_dir(path: Path, runs_real: Path) -> str | None:
         return None
 
 
-def _stays_inside_runs_dir(runs_dir: Path, stored_path: str) -> bool:
+def _resolve_runs_dir(runs_dir: Path) -> Path | None:
+    try:
+        return Path(runs_dir).expanduser().resolve(strict=True)
+    except (OSError, RuntimeError):
+        return None
+
+
+def _stays_inside_runs_dir(
+    runs_dir: Path,
+    stored_path: str,
+    *,
+    runs_real: Path | None = None,
+    expanded: Path | None = None,
+) -> bool:
     """True when the stored path is already lexically inside ``runs_dir``."""
 
-    try:
-        runs_real = Path(runs_dir).expanduser().resolve(strict=True)
-    except (OSError, RuntimeError):
+    resolved_runs = runs_real if runs_real is not None else _resolve_runs_dir(runs_dir)
+    if resolved_runs is None:
         return False
-    expanded = _expanded_stored_path(stored_path)
-    if expanded is None:
+    target = expanded if expanded is not None else _expanded_stored_path(stored_path)
+    if target is None:
         return False
-    resolved = _lexical_absolute(expanded)
-    relative = _relative_to_runs_dir(resolved, runs_real)
+    resolved = _lexical_absolute(target)
+    relative = _relative_to_runs_dir(resolved, resolved_runs)
     return bool(
         relative
         and relative != "."
@@ -192,11 +204,38 @@ def _exclusive_regular_file(path: Path) -> bool:
     return stat.S_ISREG(info.st_mode) and info.st_nlink == 1
 
 
+def _direct_child_inside_runs_dir(runs_real: Path, expanded: Path) -> Path | None:
+    """Fast path for a direct child of an already-resolved ``runs_real``.
+
+    When ``expanded`` is lexically ``<runs_real>/<single-name>``, an ``lstat``
+    proving it is an exclusive regular file (not a symlink) guarantees its real
+    path equals ``runs_real / child_name`` without re-resolving parent segments.
+    """
+
+    runs_real_text = str(runs_real)
+    prefix = runs_real_text if runs_real_text.endswith(os.sep) else runs_real_text + os.sep
+    expanded_text = str(expanded)
+    if not expanded_text.startswith(prefix):
+        return None
+    child_name = expanded_text[len(prefix) :]
+    if (
+        not child_name
+        or child_name in {".", ".."}
+        or os.sep in child_name
+        or (os.altsep is not None and os.altsep in child_name)
+    ):
+        return None
+    return runs_real / child_name
+
+
 def _relocated_run_artifact_path(
     runs_dir: Path,
     goal_id: str,
     stored_path: str,
     extension: str,
+    *,
+    runs_real: Path | None = None,
+    already_checked_outside: bool = False,
 ) -> Path | None:
     """Same-named exclusive regular file in the current runs directory, or None.
 
@@ -205,22 +244,25 @@ def _relocated_run_artifact_path(
     """
 
     file_name = _copied_goal_run_file_name(stored_path, goal_id, extension)
-    if file_name is None or _stays_inside_runs_dir(runs_dir, stored_path):
+    if file_name is None:
         return None
-    try:
-        runs_real = Path(runs_dir).expanduser().resolve(strict=True)
-    except (OSError, RuntimeError):
+    resolved_runs = runs_real if runs_real is not None else _resolve_runs_dir(runs_dir)
+    if resolved_runs is None:
         return None
-    if not runs_real.is_dir():
+    if not already_checked_outside and _stays_inside_runs_dir(
+        runs_dir, stored_path, runs_real=resolved_runs
+    ):
         return None
-    candidate = runs_real / file_name
+    if not resolved_runs.is_dir():
+        return None
+    candidate = resolved_runs / file_name
     try:
         if not _exclusive_regular_file(candidate):
             return None
         target = candidate.resolve(strict=True)
     except OSError:
         return None
-    relative = _relative_to_runs_dir(target, runs_real)
+    relative = _relative_to_runs_dir(target, resolved_runs)
     if relative != file_name:
         return None
     return target
@@ -243,7 +285,13 @@ def relocated_run_artifact_path(
     return _relocated_run_artifact_path(runs_dir, goal_id, stored_path, extension)
 
 
-def _regular_artifact_inside_runs_dir(runs_dir: Path, stored_path: str) -> str | None:
+def _regular_artifact_inside_runs_dir(
+    runs_dir: Path,
+    stored_path: str,
+    *,
+    runs_real: Path | None = None,
+    expanded: Path | None = None,
+) -> str | None:
     """Real path of an exclusive regular file that stays inside ``runs_dir``.
 
     Lexical containment is not enough. ``Path.read_bytes`` follows a symlink,
@@ -252,20 +300,19 @@ def _regular_artifact_inside_runs_dir(runs_dir: Path, stored_path: str) -> str |
     leaves the runs directory are not the stored artifact.
     """
 
-    try:
-        runs_real = Path(runs_dir).expanduser().resolve(strict=True)
-    except (OSError, RuntimeError):
+    resolved_runs = runs_real if runs_real is not None else _resolve_runs_dir(runs_dir)
+    if resolved_runs is None:
         return None
-    expanded = _expanded_stored_path(stored_path)
-    if expanded is None:
+    target_path = expanded if expanded is not None else _expanded_stored_path(stored_path)
+    if target_path is None:
         return None
     try:
-        if not _exclusive_regular_file(expanded):
+        if not _exclusive_regular_file(target_path):
             return None
-        target = expanded.resolve(strict=True)
+        target = target_path.resolve(strict=True)
     except OSError:
         return None
-    relative = _relative_to_runs_dir(target, runs_real)
+    relative = _relative_to_runs_dir(target, resolved_runs)
     if not (
         relative
         and relative != "."
@@ -293,9 +340,33 @@ def _quota_event_artifact_path(
 
     if runs_dir is None:
         return raw_json_path
-    if _stays_inside_runs_dir(runs_dir, raw_json_path):
-        return _regular_artifact_inside_runs_dir(runs_dir, raw_json_path)
-    relocated = _relocated_run_artifact_path(runs_dir, goal_id, raw_json_path, ".json")
+    runs_real = _resolve_runs_dir(runs_dir)
+    if runs_real is None:
+        return None
+    expanded = _expanded_stored_path(raw_json_path)
+    if expanded is not None:
+        direct_child = _direct_child_inside_runs_dir(runs_real, expanded)
+        if direct_child is not None:
+            try:
+                if not _exclusive_regular_file(direct_child):
+                    return None
+            except OSError:
+                return None
+            return str(direct_child)
+        if _stays_inside_runs_dir(
+            runs_dir, raw_json_path, runs_real=runs_real, expanded=expanded
+        ):
+            return _regular_artifact_inside_runs_dir(
+                runs_dir, raw_json_path, runs_real=runs_real, expanded=expanded
+            )
+    relocated = _relocated_run_artifact_path(
+        runs_dir,
+        goal_id,
+        raw_json_path,
+        ".json",
+        runs_real=runs_real,
+        already_checked_outside=True,
+    )
     if relocated is None:
         return None
     return str(relocated)

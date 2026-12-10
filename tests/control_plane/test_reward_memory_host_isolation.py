@@ -88,8 +88,17 @@ def test_recall_and_reflection_are_independently_opted_in(recall: bool, ingest: 
     prompt = _prompt(request)
     assert ("private, non-authoritative" in prompt) is recall
     assert ("reward_memory_reflection_json" in prompt) is ingest
-    # This proves instruction delivery, not model compliance or deduplication.
-    assert ("compare independent task evidence" in prompt) is (recall and ingest)
+    assert ("Inspect available evidence before matching decisions" in prompt) is recall
+    assert ("Apply only if it fits" in prompt) is recall
+    assert ("Cite scoped future instructions" in prompt) is ingest
+    assert ("One-offs need evidence to generalize" in prompt) is ingest
+    assert ("Never infer preference from duration alone" in prompt) is ingest
+    assert ("Require changed behavior and generalization limits" in prompt) is ingest
+    assert ("Only settlement may ingest after caller-declared Todo validator" in prompt) is ingest
+    # Compare only delivered comparable records. Neither branch grants record authority.
+    assert ("compare independent task evidence to comparable delivered experience" in prompt) is (recall and ingest)
+    assert ("else ordinary eligibility" in prompt) is (recall and ingest)
+    assert ("Record merge/update/retire/supersede: owners only, never claim" in prompt) is (recall and ingest)
     assert ("reward_memory_reflection_json" in codex_cli_result_schema(request)["properties"]) is ingest
     assert bool(request["reward_memory_recall"].get("context")) is recall
     if ingest:
