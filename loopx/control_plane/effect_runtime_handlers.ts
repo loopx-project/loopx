@@ -314,6 +314,7 @@ export function createEffectRuntimeHandlers(
     ["todo.user_completion.plan", lazyHandler(() => import("./todos/user_completion.ts"), ({evaluateUserCompletion}) => evaluateUserCompletion)],
     ["agent.capability_gate.evaluate", lazyHandler(() => import("./agents/capability_gate.ts"), ({evaluateCapabilityGate}) => evaluateCapabilityGate)],
     ["agent.capability_memory", lazyHandler(() => import("./agents/capability_memory.ts"), ({agentCapabilityMemory}) => agentCapabilityMemory)],
+    ["agent.supervisor.policy", lazyHandler(() => import("./agents/supervisor_policy.ts"), ({evaluateSupervisorPolicy}) => evaluateSupervisorPolicy)],
     ["benchmark.trajectory.codex-usage", lazyHandler(() => import("./capabilities/trajectory_codex_usage.ts"), ({summarizeTrajectoryCodexUsage}) => summarizeTrajectoryCodexUsage)],
     ["benchmark.trajectory.usage-comparison", lazyHandler(() => import("./capabilities/trajectory_usage_comparison.ts"), ({projectTrajectoryUsageComparison}) => projectTrajectoryUsageComparison)],
     ["benchmark.trajectory.prepare", lazyHandler(() => import("./capabilities/trajectory_assessment.ts"), ({prepareTrajectoryAssessment}) => prepareTrajectoryAssessment)],
