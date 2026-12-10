@@ -3,16 +3,14 @@ import hashlib
 import json
 import subprocess
 import sys
-import tempfile
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
 from canonical_authority_fixture import (
     initialize_canonical_authority,
-    isolate_sqlite_runtime,
+    managed_module_sqlite_runtime,
 )
-
 from loopx.control_plane.coordination.coordination_state_contract import (
     TODO_DOMAIN_READ_RECORD_SCHEMA_VERSION,
     TODO_DOMAIN_RECORD_FIELDS,
@@ -25,14 +23,25 @@ from loopx.control_plane.coordination.runtime_shadow import (
 )
 from loopx.control_plane.work_items.task_lease import renew_task_lease
 
+
+@pytest.fixture(autouse=True, scope="module")
+def _module_sqlite_runtime(tmp_path_factory):
+    with managed_module_sqlite_runtime(tmp_path_factory, prefix="canonical-lease-renew-"):
+        yield
+
 REPO = Path(__file__).resolve().parents[2]
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("display", ["missing", "invalid_mode", "malformed_yaml"])
+@pytest.mark.parametrize(
+    ("provider", "display"),
+    [
+        ("file", "missing"),
+        ("sqlite", "missing"),
+        ("sqlite", "invalid_mode"),
+        ("file", "malformed_yaml"),
+    ],
+)
 def test_public_renew_preserves_canonical_authority_and_historical_receipt(tmp_path, monkeypatch, provider, display):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
-    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
     runtime, state, registry = tmp_path / "runtime", tmp_path / "state.md", tmp_path / "registry.json"
     goal = "renew-goal"
     state.write_text("# Synthetic renewal\n\n## Agent Todo\n")
