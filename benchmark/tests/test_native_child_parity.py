@@ -179,18 +179,78 @@ def test_custom_provider_disables_multi_agent_namespace_tools_and_websockets_unl
     assert delegated["model_providers"]["harbor"]["supports_websockets"] is False
 
 
+@pytest.mark.parametrize("custom_route", [False, True], ids=["openai", "custom"])
+def test_rendered_codex_settings_loads_in_real_codex_cli_and_rejects_chat_wire_api(
+    tmp_path: Path,
+    custom_route: bool,
+) -> None:
+    import os
+    import shutil
+    import subprocess
+
+    codex_bin = shutil.which("codex")
+    if codex_bin is None:
+        pytest.skip("codex binary not installed on PATH")
+
+    rendered_toml = codex_settings(
+        execution=Execution(mode="plain", native_child_limit=None),
+        workspace=Path("/task"),
+        model="deepseek-v4-1-flash-260910" if custom_route else "gpt-5.4",
+        effort="high",
+        base_url="http://host.docker.internal:43123" if custom_route else "",
+        wire_api="responses",
+    )
+    codex_home = tmp_path / "codex_home_ok"
+    codex_home.mkdir()
+    (codex_home / "config.toml").write_text(rendered_toml, encoding="utf-8")
+    loaded = subprocess.run(
+        [codex_bin, "mcp", "list"],
+        env={**os.environ, "CODEX_HOME": str(codex_home)},
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert loaded.returncode == 0, loaded.stderr
+
+    if custom_route:
+        chat_toml = codex_settings(
+            execution=Execution(mode="plain", native_child_limit=None),
+            workspace=Path("/task"),
+            model="deepseek-v4-1-flash-260910",
+            effort="high",
+            base_url="http://host.docker.internal:43123",
+            wire_api="chat",
+        )
+        bad_home = tmp_path / "codex_home_chat"
+        bad_home.mkdir()
+        (bad_home / "config.toml").write_text(chat_toml, encoding="utf-8")
+        rejected = subprocess.run(
+            [codex_bin, "mcp", "list"],
+            env={**os.environ, "CODEX_HOME": str(bad_home)},
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        assert rejected.returncode != 0
+
+
 @pytest.mark.parametrize("profile", ["official", "single"])
 @pytest.mark.parametrize("custom_route", [False, True], ids=["openai", "custom"])
-@pytest.mark.parametrize("wire_api", [None, "", "responses", "chat", "invalid"])
-def test_sforge_official_and_single_wire_api_defaults_empty_and_scopes_to_custom_route(
+@pytest.mark.parametrize("wire_api", [None, "", "responses", "chat"])
+def test_sforge_official_and_single_retain_responses_wire_api_and_load_in_codex_cli(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     profile: str,
     custom_route: bool,
     wire_api: str | None,
 ) -> None:
+    import os
+    import shutil
+    import subprocess
+
     pytest.importorskip("sforge")
     pytest.importorskip("harbor")
+    codex_bin = shutil.which("codex")
     from types import SimpleNamespace
     from sforge.harness.agent.codex import CodexAgent
     from sforge.harness.config import SForgeConfig
@@ -232,21 +292,27 @@ def test_sforge_official_and_single_wire_api_defaults_empty_and_scopes_to_custom
         agent_api_key="synthetic-key" if custom_route else None,
     )
     worker = SForgeWorker(config, profile=profile, cwd="/task")
-
-    if custom_route and wire_api == "invalid":
-        with pytest.raises(ValueError, match="unsupported provider wire_api"):
-            worker.install_stop_hook(backend, None, tmp_path, None)
-        assert "/home/agent/.codex/config.toml" not in copied
-        return
-
     worker.install_stop_hook(backend, None, tmp_path, None)
-    staged = tomllib.loads(copied["/home/agent/.codex/config.toml"])
+    staged_raw = copied["/home/agent/.codex/config.toml"]
+    staged = tomllib.loads(staged_raw)
     if custom_route:
-        expected_wire = "chat" if wire_api == "chat" else "responses"
-        assert staged["model_providers"]["harbor"]["wire_api"] == expected_wire
+        assert staged["model_providers"]["harbor"]["wire_api"] == "responses"
         assert staged["model_providers"]["harbor"]["supports_websockets"] is False
         assert staged["features"]["multi_agent"] is False
         assert staged["features"]["multi_agent_v2"] is False
     else:
         assert "model_providers" not in staged
         assert "/home/agent/.codex/auth.json" in copied
+
+    if codex_bin is not None:
+        staged_home = tmp_path / "staged_codex_home"
+        staged_home.mkdir()
+        (staged_home / "config.toml").write_text(staged_raw, encoding="utf-8")
+        proc = subprocess.run(
+            [codex_bin, "mcp", "list"],
+            env={**os.environ, "CODEX_HOME": str(staged_home)},
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
