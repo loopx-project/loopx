@@ -469,21 +469,27 @@ def test_cross_entrypoint_parity_non_author_commented_request_changes(
 
 
 @pytest.mark.parametrize("reverse_order", [False, True])
+@pytest.mark.parametrize("same_declaration", [False, True])
 def test_cross_entrypoint_parity_declared_shared_account_commented_request_changes(
     monkeypatch: pytest.MonkeyPatch,
     reverse_order: bool,
+    same_declaration: bool,
 ) -> None:
+    objection_declaration = "model_agent · gpt-6.2-sol · OpenAI · runtime_reported · xhigh"
     declared_rc = (
-        "Reviewer: model_agent · gpt-6.2-sol · OpenAI · runtime_reported · xhigh\n\n"
+        f"Reviewer: {objection_declaration}\n\n"
         f"Blocking issue on {HEAD[:12]}.\n\n"
         "English verdict: REQUEST_CHANGES - missing closeout parity.\n"
+    )
+    approval_declaration = (
+        objection_declaration if same_declaration else "model_agent · Gemini-3.1-Pro · Google · runtime_reported"
     )
     approve_row = review(20, "COMMENTED", login="shared-agent", head=HEAD) | {
         "author_association": "MEMBER",
         "body": _valid_bilingual_body(
             HEAD,
             verdict="APPROVE",
-            reviewer_declaration="model_agent · Gemini-3.1-Pro · Google · runtime_reported",
+            reviewer_declaration=approval_declaration,
             author_owned_fallback=True,
         ),
         "submitted_at": "2026-12-08T05:10:00Z" if not reverse_order else "2026-12-08T05:20:00Z",

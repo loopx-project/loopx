@@ -33,6 +33,26 @@ function normalizedReviewerDeclaration(value: unknown): string {
   return typeof value === "string" ? value.trim().toLowerCase() : "";
 }
 
+export function declaredAuthorReviewDisposition(
+  state: unknown, verdict: unknown, isAuthor: boolean, declaration: unknown,
+): "preserve_objection" | "dismiss_record_only" | null {
+  if (!isAuthor || !normalizedReviewerDeclaration(declaration)) return null;
+  if (state === "DISMISSED") return "dismiss_record_only";
+  return state === "COMMENTED" && verdict === "REQUEST_CHANGES" ? "preserve_objection" : null;
+}
+
+export function projectDeclaredAuthorReviewDispositions(input: unknown): JsonObject {
+  const request = requireJsonObject(input, "declared author review dispositions");
+  if (!Array.isArray(request.reviews)) return fail("reviews must be an array");
+  const dispositions = request.reviews.map(value => {
+    const review = requireJsonObject(value, "qualified review");
+    return declaredAuthorReviewDisposition(
+      review.state, review.verdict, review.is_author === true, review.declaration,
+    );
+  });
+  return {dispositions};
+}
+
 export function parseHeadCommitTime(
   value: unknown,
   pullRequest?: JsonObject,
@@ -156,7 +176,9 @@ function isEffectiveCommentedOpinion(
 /** A submitted formal opinion retires only that reviewer's prior formal opinion
  * and matching actor opinion. Ordinary comments and pending reviews cannot
  * retire an earned conclusion, while qualified current-head COMMENTED
- * REQUEST_CHANGES objections remain active per (login, declaration) actor. */
+ * REQUEST_CHANGES objections remain active per reviewer. For a shared PR
+ * author account, a declaration identifies provenance rather than an
+ * individual reviewer, so keep each qualified objection by review record. */
 function effectiveOpinions<T extends Opinion>(reviews: readonly T[], author: string | null,
   conclusions: ReadonlyMap<number, JsonObject>, head: string, headCommitTime: number): T[] {
   const latest = new Map<string, T>();
@@ -167,10 +189,16 @@ function effectiveOpinions<T extends Opinion>(reviews: readonly T[], author: str
     const declaration = normalizedReviewerDeclaration(
       row.reviewerDeclaration || conclusion.reviewer_declaration,
     );
+    const disposition = declaredAuthorReviewDisposition(row.state, conclusion.verdict, login === author, declaration);
+    if (disposition === "dismiss_record_only") continue;
     const actorKey = `${login}\0${declaration}`;
     if (row.state === "COMMENTED") {
       const {effective} = isEffectiveCommentedOpinion(row, author, conclusion, head, headCommitTime);
       if (!effective) continue;
+      if (disposition === "preserve_objection") {
+        latest.set(`${actorKey}\0objection\0${row.id}`, row);
+        continue;
+      }
       // Preserve an active formal CHANGES_REQUESTED review by the same actor
       // so a later COMMENTED review cannot silently hide a dismissible GitHub blocker.
       if (latest.get(actorKey)?.state === "CHANGES_REQUESTED") {
