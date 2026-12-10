@@ -861,6 +861,10 @@ test('GoalDetails Overview first screen triggers one-click run-tree in place and
     }],
   };
 
+  let currentServerTree: Record<string, unknown> = initialTree;
+  let currentProviderRev = 'rev-1';
+  let changedCalls = 0;
+
   globalThis.fetch = async (input, init) => {
     const url = String(input);
     if (url.includes('status.json')) {
@@ -880,26 +884,36 @@ test('GoalDetails Overview first screen triggers one-click run-tree in place and
     if (init?.method === 'POST' && url.includes('goal-acceptance')) {
       const body = JSON.parse(String(init.body ?? '{}')) as Record<string, unknown>;
       posts.push(body);
+      const nextTree = posts.length === 1 ? updatedTree : {
+        ...updatedTree,
+        revision: 4,
+        metrics: [{
+          ...updatedTree.metrics[0],
+          ratchet: { ...updatedTree.metrics[0]!.ratchet, best_value: 240, best_candidate_ref: 'cand-4', best_turn_index: 3 },
+        }],
+      };
+      currentServerTree = nextTree;
+      currentProviderRev = `rev-${String(nextTree.revision)}`;
       return Response.json({
         ok: true,
         goal_id: 'g-ov',
-        provider_revision: 'rev-2',
-        goal_acceptance_contract: { acceptance_tree: updatedTree },
+        provider_revision: currentProviderRev,
+        goal_acceptance_contract: { acceptance_tree: nextTree },
       });
     }
     if (url.includes('goal-acceptance')) {
       return Response.json({
         ok: true,
         goal_id: 'g-ov',
-        provider_revision: 'rev-1',
-        goal_acceptance_contract: { acceptance_tree: initialTree },
+        provider_revision: currentProviderRev,
+        goal_acceptance_contract: { acceptance_tree: currentServerTree },
       });
     }
     return Response.json({ proposals: [] });
   };
 
   try {
-    const goal: LoopxGoal = {
+    const makeGoalWithTree = (treePayload: Record<string, unknown>): LoopxGoal => ({
       goalId: 'g-ov',
       title: 'Overview Run Goal',
       status: 'active',
@@ -913,19 +927,22 @@ test('GoalDetails Overview first screen triggers one-click run-tree in place and
         schema_version: 'goal_acceptance_observation_projection_v0',
         goal_id: 'g-ov',
         coverage: 'partial',
-        goal_acceptance_contract: { acceptance_tree: initialTree },
+        goal_acceptance_contract: { acceptance_tree: treePayload },
       }),
-    };
+    });
+    const goal = makeGoalWithTree(initialTree);
     const boundThread = { id: 'th-1', status: 'idle', loopxInfo: { goalId: 'g-ov', goalTitle: 'Overview Run Goal' } } as never;
+    const renderGoal = (nextGoal: LoopxGoal) => React.createElement(GoalDetails, {
+      token: 'tok',
+      goalId: 'g-ov',
+      goal: nextGoal,
+      threads: [boundThread],
+      section: 'overview',
+      onBrowseFiles() {},
+      onChanged() { changedCalls += 1; },
+    });
     await act(async () => {
-      renderer = create(React.createElement(GoalDetails, {
-        token: 'tok',
-        goalId: 'g-ov',
-        goal,
-        threads: [boundThread],
-        section: 'overview',
-        onBrowseFiles() {},
-      }));
+      renderer = create(renderGoal(goal));
       await tick();
     });
 
@@ -938,6 +955,62 @@ test('GoalDetails Overview first screen triggers one-click run-tree in place and
     assert.equal(posts.length, 1);
     assert.equal(posts[0]!.action, 'run-tree');
     assert.match(JSON.stringify(renderer!.toJSON()), /145 req\/s/);
+
+    // A stale parent re-render still carrying revision 1 must NOT clobber the newer local revision 2 snapshot
+    await act(async () => {
+      renderer!.update(renderGoal(makeGoalWithTree(initialTree)));
+      await tick();
+    });
+    assert.match(JSON.stringify(renderer!.toJSON()), /145 req\/s/);
+
+    // When the parent delivers a newer revision 3 (220 req/s) for the SAME Goal without changing goalId,
+    // Overview must reconcile immediately to 220 req/s instead of shadowing it behind revision 2.
+    const parentNewerTree = {
+      ...updatedTree,
+      revision: 3,
+      metrics: [{
+        ...updatedTree.metrics[0],
+        ratchet: { ...updatedTree.metrics[0]!.ratchet, best_value: 220, best_candidate_ref: 'cand-3', best_turn_index: 2 },
+      }],
+    };
+    currentServerTree = parentNewerTree;
+    currentProviderRev = 'rev-3';
+    await act(async () => {
+      renderer!.update(renderGoal(makeGoalWithTree(parentNewerTree)));
+      await tick();
+    });
+    const afterParentSvg = renderer!.root.findByProps({ className: 'acceptance-tree-curve' });
+    assert.equal(afterParentSvg.props['aria-label'], 'Requests/sec: 220 req/s');
+
+    // Run once more locally (advancing to revision 4, 240 req/s), then advance server to revision 5 (260 req/s)
+    // and verify clicking same-Goal Refresh updates Overview even before parent pushes a new goal prop.
+    const runBtn2 = renderer!.root.findByProps({ 'data-testid': 'run-acceptance-tree-btn' });
+    await act(async () => {
+      runBtn2.props.onClick();
+      await tick();
+      await tick();
+    });
+    assert.match(JSON.stringify(renderer!.toJSON()), /240 req\/s/);
+
+    currentServerTree = {
+      ...updatedTree,
+      revision: 5,
+      metrics: [{
+        ...updatedTree.metrics[0],
+        ratchet: { ...updatedTree.metrics[0]!.ratchet, best_value: 260, best_candidate_ref: 'cand-5', best_turn_index: 4 },
+      }],
+    };
+    currentProviderRev = 'rev-5';
+    const { t: tr } = await import('../src/i18n');
+    const refreshBtn = renderer!.root.find(node => node.type === 'button' && node.children.includes(tr('loopx.goal.refresh')));
+    const changedBeforeRefresh = changedCalls;
+    await act(async () => {
+      refreshBtn.props.onClick();
+      await tick();
+      await tick();
+    });
+    assert.ok(changedCalls > changedBeforeRefresh);
+    assert.match(JSON.stringify(renderer!.toJSON()), /260 req\/s/);
   } finally {
     await act(async () => renderer?.unmount());
     globalThis.fetch = saved;
