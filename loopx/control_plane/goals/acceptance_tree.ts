@@ -2414,13 +2414,23 @@ export function projectAcceptanceTreeTurnGuidance(
   }
 
   if (tree.milestone_status === "blocked_m1_prerequisite") {
+    const currentBasis = acceptanceBasisDigest({
+      goal_id: tree.goal_id,
+      gates: tree.gates,
+      metrics: tree.metrics,
+    });
     const latestFailingIds = new Set<string>();
     for (const g of tree.gates) {
-      if (g.verdict === "failed") latestFailingIds.add(g.id);
+      if (g.verdict === "failed" && isCurrentBasisGateObservation(g, currentBasis)) {
+        latestFailingIds.add(g.id);
+      }
     }
     for (const m of tree.metrics) {
       const last = m.history.at(-1);
-      if (last?.status === "diagnostic_only") {
+      if (
+        last?.status === "diagnostic_only" &&
+        (!last.basis_digest || last.basis_digest === currentBasis)
+      ) {
         for (const gid of last.failing_gate_ids) latestFailingIds.add(gid);
       }
     }

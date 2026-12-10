@@ -918,3 +918,82 @@ test('GoalAcceptance renders L4 stall turn guidance and dispatches run-tree for 
     globalThis.fetch = saved;
   }
 });
+
+test('GoalAcceptance surfaces visible pending-baseline status when a noisy single-arm run-tree reading awaits paired ABBA baseline', async () => {
+  const saved = globalThis.fetch;
+  let renderer: ReactTestRenderer | undefined;
+
+  const noisyPendingBaselineTree = {
+    ...rawQuantitativeTree,
+    pending_owner_gate: null,
+    milestone_status: 'gates_verified',
+    capability_profile: {
+      ...rawQuantitativeTree.capability_profile,
+      paired_abba_active: true,
+    },
+    metrics: [
+      {
+        ...rawQuantitativeTree.metrics[0]!,
+        measure_argv: ['node', 'measure.mjs'],
+        runner_strategy: 'paired_abba',
+        ratchet: {
+          baseline_value: null,
+          best_value: null,
+          best_candidate_ref: null,
+          best_turn_index: null,
+          consecutive_stall_count: 0,
+          l4_counterfactual_escalated: false,
+        },
+        history: [
+          {
+            turn_index: 0,
+            candidate_ref: 'cand-noisy-no-base',
+            value: 11.0,
+            status: 'diagnostic_only',
+            relative_variance: 0.18,
+            runner_strategy: 'single_shot',
+            recorded_at: '2026-12-10T12:00:00Z',
+            failing_gate_ids: [],
+          },
+        ],
+      },
+    ],
+  };
+
+  globalThis.fetch = async (input) => {
+    if (String(input).includes('goal-acceptance')) {
+      return Response.json({
+        ok: true,
+        goal_id: 'g-abba-pending',
+        provider_revision: 'rev-abba-1',
+        goal_acceptance_contract: { acceptance_tree: noisyPendingBaselineTree },
+      });
+    }
+    return Response.json({ proposals: [] });
+  };
+
+  try {
+    const goal: LoopxGoal = {
+      goalId: 'g-abba-pending',
+      title: 'Noisy Metric Goal',
+      status: 'active',
+      activationState: 'active',
+      objective: 'Optimize latency < 15ms',
+      parentId: null,
+      agents: [],
+      lifecyclePhase: null,
+      updatedAt: null,
+    };
+    await act(async () => {
+      renderer = create(React.createElement(GoalAcceptance, { token: 'tok', goal }));
+      await tick();
+    });
+
+    const abbaNeeded = renderer!.root.findByProps({ 'data-testid': 'acceptance-tree-abba-baseline-needed' });
+    assert.match(abbaNeeded.children.join(''), /--baseline-cwd/);
+    assert.equal(renderer!.root.findAllByProps({ 'data-testid': 'acceptance-tree-m1-voided' }).length, 0);
+  } finally {
+    await act(async () => renderer?.unmount());
+    globalThis.fetch = saved;
+  }
+});

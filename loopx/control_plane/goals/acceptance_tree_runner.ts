@@ -21,7 +21,7 @@
  */
 
 import { spawn } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -327,26 +327,56 @@ async function measureMetricOnce(
   return value;
 }
 
+export function resolveDistinctBaselineWorkspaceRoot(
+  workspaceRoot: string,
+  baselineWorkspaceRoot?: string | null,
+): string | null {
+  if (
+    baselineWorkspaceRoot === undefined ||
+    baselineWorkspaceRoot === null ||
+    baselineWorkspaceRoot.trim().length === 0
+  ) {
+    return null;
+  }
+  if (!existsSync(baselineWorkspaceRoot)) {
+    throw new Error("Explicit baseline_workspace_root does not exist");
+  }
+  let st;
+  try {
+    st = statSync(baselineWorkspaceRoot);
+  } catch {
+    throw new Error("Explicit baseline_workspace_root is unreadable");
+  }
+  if (!st.isDirectory()) {
+    throw new Error("Explicit baseline_workspace_root is not a directory");
+  }
+  const resolvedBaseline = realpathSync(baselineWorkspaceRoot);
+  const resolvedCandidate = realpathSync(workspaceRoot);
+  if (resolvedBaseline === resolvedCandidate) {
+    throw new Error(
+      "Explicit baseline_workspace_root must point to a distinct baseline workspace separate from candidate workspace_root",
+    );
+  }
+  return resolvedBaseline;
+}
+
 async function runSingleMetricLeaf(
   metric: MetricNode,
   options: RunAcceptanceTreeLeavesOptions,
+  distinctBaselineCwd: string | null,
 ): Promise<ExecutedMetricReceipt | null> {
   if (!metric.measure_argv || metric.measure_argv.length === 0) {
     return null;
   }
 
-  const baselineCwd =
-    options.baselineWorkspaceRoot && existsSync(options.baselineWorkspaceRoot)
-      ? options.baselineWorkspaceRoot
-      : options.workspaceRoot;
   const rounds = Math.max(1, Math.min(8, options.abbaRounds ?? 1));
 
-  // If already escalated to paired_abba or explicit baseline workspace supplied, run ABBA directly
-  if (metric.runner_strategy === "paired_abba" || Boolean(options.baselineWorkspaceRoot)) {
+  // Two-arm paired_abba requires a verified, distinct baseline workspace directory.
+  if (distinctBaselineCwd !== null && (metric.runner_strategy === "paired_abba" || Boolean(options.baselineWorkspaceRoot))) {
     const abba = await runPairedAbbaLeaf({
       higherIsBetter: metric.higher_is_better,
       rounds,
-      measureBaseline: () => measureMetricOnce(metric, baselineCwd),
+      measureBaseline: () => measureMetricOnce(metric, distinctBaselineCwd),
       measureCandidate: () => measureMetricOnce(metric, options.workspaceRoot),
     });
     return {
@@ -358,12 +388,12 @@ async function runSingleMetricLeaf(
     };
   }
 
-  // Turn-0 / initial variance probe on single_shot metrics
-  if (metric.history.length === 0) {
+  // Already escalated to paired_abba, or Turn-0 variance probe on single_shot metrics:
+  if (metric.runner_strategy === "paired_abba" || metric.history.length === 0) {
     const probe = await probeMetricVariance(() =>
       measureMetricOnce(metric, options.workspaceRoot),
     );
-    if (probe.relative_variance <= PAIRED_ABBA_VARIANCE_THRESHOLD) {
+    if (probe.relative_variance <= PAIRED_ABBA_VARIANCE_THRESHOLD && metric.runner_strategy !== "paired_abba") {
       return {
         metric_id: metric.id,
         candidate_ref: options.candidateRef,
@@ -372,19 +402,30 @@ async function runSingleMetricLeaf(
         runner_strategy: "single_shot",
       };
     }
-    // Auto-escalated >1% jitter: execute paired ABBA rounds immediately in the same run
-    const abba = await runPairedAbbaLeaf({
-      higherIsBetter: metric.higher_is_better,
-      rounds,
-      measureBaseline: () => measureMetricOnce(metric, baselineCwd),
-      measureCandidate: () => measureMetricOnce(metric, options.workspaceRoot),
-    });
+    if (distinctBaselineCwd !== null) {
+      const abba = await runPairedAbbaLeaf({
+        higherIsBetter: metric.higher_is_better,
+        rounds,
+        measureBaseline: () => measureMetricOnce(metric, distinctBaselineCwd),
+        measureCandidate: () => measureMetricOnce(metric, options.workspaceRoot),
+      });
+      return {
+        metric_id: metric.id,
+        candidate_ref: options.candidateRef,
+        value: abba.mean_b,
+        relative_variance: Math.max(probe.relative_variance, abba.pooled_relative_variance),
+        runner_strategy: "paired_abba",
+      };
+    }
+    // High-jitter (>1%) or paired_abba metric without a distinct baseline workspace:
+    // record truthful single_shot candidate evidence so evaluateAcceptanceTree escalates to
+    // paired_abba and holds this reading as diagnostic_only until a distinct baseline is supplied.
     return {
       metric_id: metric.id,
       candidate_ref: options.candidateRef,
-      value: abba.mean_b,
-      relative_variance: Math.max(probe.relative_variance, abba.pooled_relative_variance),
-      runner_strategy: "paired_abba",
+      value: probe.mean,
+      relative_variance: probe.relative_variance,
+      runner_strategy: "single_shot",
     };
   }
 
@@ -407,6 +448,10 @@ async function runSingleMetricLeaf(
 export async function runAcceptanceTreeLeaves(
   options: RunAcceptanceTreeLeavesOptions,
 ): Promise<RunAcceptanceTreeLeavesResult> {
+  const distinctBaselineCwd = resolveDistinctBaselineWorkspaceRoot(
+    options.workspaceRoot,
+    options.baselineWorkspaceRoot,
+  );
   const gateFilter = options.gateIds ? new Set(options.gateIds) : null;
   const metricFilter = options.metricIds ? new Set(options.metricIds) : null;
 
@@ -437,7 +482,7 @@ export async function runAcceptanceTreeLeaves(
       skippedMetricIds.push(metric.id);
       continue;
     }
-    const receipt = await runSingleMetricLeaf(metric, options);
+    const receipt = await runSingleMetricLeaf(metric, options, distinctBaselineCwd);
     if (receipt === null) {
       skippedMetricIds.push(metric.id);
     } else {

@@ -3891,6 +3891,7 @@ export const ja: Messages = {
   'loopx.accept.tree.historicalTag': '旧基準',
   'loopx.accept.tree.unmeasured': '初回計測待ち',
   'loopx.accept.tree.m1Voided': (count: number) => `${count} 件の計測は前提ゲート未達のため無効（診断のみ）`,
+  'loopx.accept.tree.abbaBaselineNeeded': (count: number) => `>1% の計測ジッターを検出（${count} 件の単腕計測は診断のみ）· --baseline-cwd で独立ベースラインを指定し ABBA ペア計測を実行してください。`,
   'loopx.accept.tree.badgeAbba': 'ABBA ペア計測',
   'loopx.accept.tree.badgeSealed': 'Tier-2 封印ホールドアウト',
   'loopx.accept.tree.badgeL4': 'L4 停滞分岐',

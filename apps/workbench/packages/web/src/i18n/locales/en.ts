@@ -3895,6 +3895,7 @@ export const en: Messages = {
   'loopx.accept.tree.historicalTag': 'prior basis',
   'loopx.accept.tree.unmeasured': 'Awaiting baseline',
   'loopx.accept.tree.m1Voided': (count: number) => `${count} reading(s) diagnostic-only (prerequisite gate failed)`,
+  'loopx.accept.tree.abbaBaselineNeeded': (count: number) => `>1% jitter detected (${count} single-arm reading(s) diagnostic-only) · Supply a distinct --baseline-cwd to run paired ABBA and advance the ratchet.`,
   'loopx.accept.tree.badgeAbba': 'ABBA paired',
   'loopx.accept.tree.badgeSealed': 'Tier-2 sealed',
   'loopx.accept.tree.badgeL4': 'L4 stall branching',

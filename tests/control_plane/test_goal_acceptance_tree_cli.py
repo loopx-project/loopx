@@ -935,3 +935,129 @@ def test_cli_run_tree_auto_bootstrap_executable_leaves_mounted_pack_attestation_
         {"goal_acceptance_contract": blocked["goal_acceptance_contract"]},
     )
     assert any(g["kind"] == "acceptance_tree_owner_gate" for g in obs_guarded["guards"])
+
+
+def test_cli_run_tree_high_jitter_baseline_preconditions_and_two_arm_abba(tmp_path: Path) -> None:
+    repo_root = Path(__file__).resolve().parents[2]
+    home = tmp_path / "home"
+    candidate_dir = tmp_path / "candidate_proj"
+    baseline_dir = tmp_path / "baseline_proj"
+    home.mkdir()
+    candidate_dir.mkdir()
+    baseline_dir.mkdir()
+    runtime = home / ".loopx"
+    registry = candidate_dir / ".loopx" / "registry.json"
+    base_opts = ("--registry", str(registry), "--runtime-root", str(runtime))
+
+    trace_file = tmp_path / "abba_cwds.log"
+    jitter_script = tmp_path / "measure_10_12.py"
+    jitter_script.write_text(
+        "\n".join(
+            [
+                "import json, os",
+                "from pathlib import Path",
+                f"p = Path({str(trace_file)!r})",
+                "lines = p.read_text(encoding='utf-8').splitlines() if p.exists() else []",
+                "n = len(lines) + 1",
+                "with p.open('a', encoding='utf-8') as fh:",
+                "    fh.write(os.getcwd() + '\\n')",
+                "val = 10.0 if n % 2 == 1 else 12.0",
+                "print(json.dumps({'value': val}))",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    code, boot = _run_cli(
+        repo_root, home, *base_opts, "bootstrap",
+        "--project", str(candidate_dir), "--goal-id", "abba-guard-goal",
+        "--objective", "Reduce query latency < 20ms",
+    )
+    assert code == 0, boot
+    code, reg = _run_cli(
+        repo_root, home, *base_opts, "register-agent",
+        "--goal-id", "abba-guard-goal", "--agent-id", "solver", "--execute",
+    )
+    assert code == 0, reg
+
+    code, insp0 = _run_cli(repo_root, home, *base_opts, "goal-acceptance", "inspect", "--goal-id", "abba-guard-goal")
+    assert code == 0, insp0
+    code, boot_tree = _run_cli(
+        repo_root, home, *base_opts, "goal-acceptance", "bootstrap-tree",
+        "--goal-id", "abba-guard-goal", "--agent-id", "solver",
+        "--expected-provider-revision", str(insp0["provider_revision"]),
+        "--operation-id", "op-abba-boot", "--execute",
+    )
+    assert code == 0, boot_tree
+    metric_id = boot_tree["goal_acceptance_contract"]["acceptance_tree"]["metrics"][0]["id"]  # type: ignore[index]
+
+    evolve_doc = tmp_path / "evolve_jitter.json"
+    evolve_doc.write_text(
+        json.dumps(
+            {
+                "update_gates": [
+                    {"id": "gate.correctness_invariants", "check_argv": [sys.executable, "-c", "raise SystemExit(0)"]},
+                    {"id": "gate.target_threshold", "check_argv": [sys.executable, "-c", "print(11.0)"]},
+                ],
+                "upsert_metrics": [
+                    {"id": metric_id, "higher_is_better": False, "measure_argv": [sys.executable, str(jitter_script)]}
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    code, evolved = _run_cli(
+        repo_root, home, *base_opts, "goal-acceptance", "evolve-tree",
+        "--goal-id", "abba-guard-goal", "--agent-id", "solver", "--document", str(evolve_doc),
+        "--expected-provider-revision", str(boot_tree["provider_revision"]),
+        "--operation-id", "op-abba-evolve", "--execute",
+    )
+    assert code == 0, evolved
+
+    # 1. Omitted --baseline-cwd with >1% jitter (10 vs 12): runs 2 candidate probe samples,
+    # saves runner_strategy="single_shot" + status="diagnostic_only" (best_value=None), and escalates metric to paired_abba!
+    code, no_base = _run_cli(
+        repo_root, home, *base_opts, "goal-acceptance", "run-tree",
+        "--goal-id", "abba-guard-goal", "--agent-id", "solver",
+        "--expected-provider-revision", str(evolved["provider_revision"]),
+        "--operation-id", "op-abba-no-base", "--candidate-ref", "cand-no-base", "--execute",
+    )
+    assert code == 0, no_base
+    m_no_base = no_base["goal_acceptance_contract"]["acceptance_tree"]["metrics"][0]  # type: ignore[index]
+    assert m_no_base["runner_strategy"] == "paired_abba"
+    assert m_no_base["history"][-1]["runner_strategy"] == "single_shot"
+    assert m_no_base["history"][-1]["status"] == "diagnostic_only"
+    assert m_no_base["ratchet"]["best_value"] is None
+    assert len(trace_file.read_text(encoding="utf-8").splitlines()) == 2
+
+    # 2. Explicit non-existent --baseline-cwd fails closed with a readable error and zero authority write!
+    code, bad_base = _run_cli(
+        repo_root, home, *base_opts, "goal-acceptance", "run-tree",
+        "--goal-id", "abba-guard-goal", "--agent-id", "solver",
+        "--expected-provider-revision", str(no_base["provider_revision"]),
+        "--operation-id", "op-abba-missing-base", "--candidate-ref", "cand-bad-base",
+        "--baseline-cwd", str(tmp_path / "missing_baseline_dir"), "--execute",
+    )
+    assert code == 1, bad_base
+    assert bad_base["ok"] is False
+    assert "does not exist" in str(bad_base["error"])
+
+    # 3. Valid distinct --baseline-cwd executes 2 baseline samples + 2 candidate samples and persists paired_abba promotion!
+    trace_file.write_text("", encoding="utf-8")
+    code, valid_base = _run_cli(
+        repo_root, home, *base_opts, "goal-acceptance", "run-tree",
+        "--goal-id", "abba-guard-goal", "--agent-id", "solver",
+        "--expected-provider-revision", str(no_base["provider_revision"]),
+        "--operation-id", "op-abba-valid-base", "--candidate-ref", "cand-valid-abba",
+        "--baseline-cwd", str(baseline_dir), "--execute",
+    )
+    assert code == 0, valid_base
+    cwds = trace_file.read_text(encoding="utf-8").splitlines()
+    assert len(cwds) == 4
+    assert sum(1 for p in cwds if Path(p).resolve() == baseline_dir.resolve()) == 2
+    assert sum(1 for p in cwds if Path(p).resolve() == candidate_dir.resolve()) == 2
+    m_valid = valid_base["goal_acceptance_contract"]["acceptance_tree"]["metrics"][0]  # type: ignore[index]
+    assert m_valid["history"][-1]["runner_strategy"] == "paired_abba"
+    assert m_valid["history"][-1]["status"] == "promoted"
+    assert m_valid["ratchet"]["best_value"] is not None

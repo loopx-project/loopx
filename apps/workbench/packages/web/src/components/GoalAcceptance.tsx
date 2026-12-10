@@ -36,7 +36,6 @@ function formatTreeValue(value: number | null, unit: string): string {
 /** Inline responsive SVG ratchet climbing curve: promoted step curve, muted regressions, and M1-voided diagnostic_only markers. */
 function MetricRatchetClimbingCurve({ metric }: { metric: MetricNodeView }) {
   const pts = metric.history;
-  const voidedCount = pts.filter(p => p.status === 'diagnostic_only').length;
   const width = 360;
   const height = 112;
   const padX = 16;
@@ -47,6 +46,16 @@ function MetricRatchetClimbingCurve({ metric }: { metric: MetricNodeView }) {
   const activeBasis = metric.bestBasisDigest ?? null;
   const isCurrentBasisPoint = (pt: MetricNodeView['history'][number]): boolean =>
     !activeBasis || !pt.basisDigest || pt.basisDigest === activeBasis;
+  const currentBasisPts = pts.filter(isCurrentBasisPoint);
+  const m1VoidedCount = currentBasisPts.filter(
+    p => p.status === 'diagnostic_only' && p.failingGateIds.length > 0,
+  ).length;
+  const abbaBaselinePendingCount = currentBasisPts.filter(
+    p =>
+      p.status === 'diagnostic_only' &&
+      p.failingGateIds.length === 0 &&
+      (metric.runnerStrategy === 'paired_abba' || p.runnerStrategy !== 'paired_abba'),
+  ).length;
   const values = [
     ...pts.map(p => p.value),
     ...(metric.baselineValue !== null ? [metric.baselineValue] : []),
@@ -164,9 +173,14 @@ function MetricRatchetClimbingCurve({ metric }: { metric: MetricNodeView }) {
         })}
       </svg>
 
-      {voidedCount > 0 && (
+      {m1VoidedCount > 0 && (
         <p className="acceptance-tree-m1-note" data-testid="acceptance-tree-m1-voided">
-          {t('loopx.accept.tree.m1Voided', voidedCount)}
+          {t('loopx.accept.tree.m1Voided', m1VoidedCount)}
+        </p>
+      )}
+      {abbaBaselinePendingCount > 0 && (
+        <p className="acceptance-tree-m1-note" role="status" data-testid="acceptance-tree-abba-baseline-needed">
+          {t('loopx.accept.tree.abbaBaselineNeeded', abbaBaselinePendingCount)}
         </p>
       )}
     </div>

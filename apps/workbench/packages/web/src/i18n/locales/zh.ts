@@ -3893,6 +3893,7 @@ export const zh = {
   'loopx.accept.tree.historicalTag': '历史旧口径',
   'loopx.accept.tree.unmeasured': '待首轮基线',
   'loopx.accept.tree.m1Voided': (count: number) => `${count} 次读数因前置门禁未过已作废（仅诊断）`,
+  'loopx.accept.tree.abbaBaselineNeeded': (count: number) => `检测到 >1% 采样抖动（${count} 次单臂采样仅作诊断）· 请通过 --baseline-cwd 指定独立基线目录完成 ABBA 配对后晋升棘轮。`,
   'loopx.accept.tree.badgeAbba': 'ABBA 同父配对',
   'loopx.accept.tree.badgeSealed': 'Tier-2 树外密封',
   'loopx.accept.tree.badgeL4': 'L4 停滞分叉',
