@@ -111,8 +111,15 @@ def repository_root(repo_path: str | Path) -> Path:
     return Path(git_text(requested, "rev-parse", "--show-toplevel")).resolve()
 
 
-def repository_common_dir(repo: Path) -> Path:
-    raw = Path(git_text(repo, "rev-parse", "--git-common-dir"))
+def repository_common_dir(repo: Path, *, require_commit: bool = False) -> Path:
+    if require_commit:
+        output = git_text(repo, "rev-parse", "--git-common-dir", "--verify", "HEAD^{commit}")
+        directory, separator, _head = output.rpartition("\n")
+        if not separator or not directory:
+            raise RepositoryChangeWindowError("git omitted the repository common directory")
+    else:
+        directory = git_text(repo, "rev-parse", "--git-common-dir")
+    raw = Path(directory.strip())
     return (raw if raw.is_absolute() else repo / raw).resolve()
 
 

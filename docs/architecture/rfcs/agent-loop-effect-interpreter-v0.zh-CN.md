@@ -708,7 +708,7 @@ delta 校验。包括恢复在内的全部分页仍属于成本边界；这些�
 `quota context-read`，不再自行编写文件切片。安装采用和自主成果保持未完成。
 
 既有 CLI rendezvous 还接受可选的 `native_input` 交叉校验，字段为 `trace_bundle`、
-`tool_call_id`、`capture_file`、`capture_sha256`。原生 Codex trace-v1 reader 核对
+`tool_call_id`、`capture_file`、`capture_sha256`。原生 Codex reader 核对
 产生当前仍在执行的、由模型发起的 `exec_command` 调用的那次推理输入，是否包含精确
 全量基线；要求 session 匹配、trace 顺序有效、已完成 response 包含该调用，并观察到
 完整工具结果或全部摘要绑定的 context 分页。更早的推理历史、部分分页、预览、其他
@@ -718,7 +718,11 @@ delta 校验。包括恢复在内的全部分页仍属于成本边界；这些�
 可以是正文或原生 exec 结果封装；私有子调用结果及未转发的输出不具备资格。观察缺失、
 格式错误、超限或不兼容时，丢弃保留声明并自动全量；普通调用方保持不变。
 Reader 只读取已经启用的私有 trace，复用既有传输大小上限；读取有界事件日志尾部，
-不读整份 session，当前推理已超出该窗口时自动全量。不启用诊断或改变原生 session。
+不读整份 session，当前推理已超出该窗口时自动全量。Reader 支持 trace v1 和在有界
+Zstandard 分片中保存的完整 trace v3 内联记录。活动分片可以读取已刷新的完整记录。
+出现后续分片时，较早的分片必须具有有效的帧尾。
+v3 记录分片引用、内容缺失或宿主缺少标准库 Zstandard 支持时，继续全量交付。校验沿用宿主的
+现有诊断配置和会话。
 Python 持有 provider 特有的 IO；基线身份、新鲜度和精确重建仍由共享 TS
 投影器校验。
 

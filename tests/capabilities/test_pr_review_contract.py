@@ -902,3 +902,28 @@ def test_mermaid_explanation_preserves_prose_floors_and_does_not_certify_evidenc
     rejected = check_review_body(diagram_only, head_oid=head, behavior_bearing=True)
     assert not rejected["valid"]
     assert any(reason.startswith("section_too_short:改动思路") for reason in rejected["invalid_reasons"])
+
+
+def test_review_contract_enforces_finding_proportionality_and_wont_fix_dispute_policy() -> None:
+    contract = build_agent_response_contract()["review_execution_contract"]
+    volume = next(
+        row for row in contract["evidence_requirements"] if row["evidence_id"] == "code_volume"
+    )
+    compat_rule = volume["compatibility_assessment"]["rule"]
+    assert "co_deployed" in compat_rule
+    assert "retired runtime's transient lock family" in compat_rule
+    assert "persisted data/journal format compatibility" in compat_rule
+
+    verdict = contract["verdict_policy"]
+    assert "Reproducible != blocking" in verdict["finding_proportionality"]
+    assert "established repository architecture convention" in verdict["finding_proportionality"]
+    assert "non-blocking residual risk and APPROVE" in verdict["finding_proportionality"]
+    assert "won't-fix disposition" in verdict["author_wont_fix_dispute"]
+    assert "maintainer decision" in verdict["author_wont_fix_dispute"]
+
+    repo_root = Path(__file__).resolve().parents[2]
+    lenses = (repo_root / "skills/loopx-pr-review/references/adversarial-review-lenses.md").read_text()
+    skill = (repo_root / "skills/loopx-pr-review/SKILL.md").read_text()
+    assert "Reproducible ≠" in lenses and "verdict_policy.finding_proportionality" in lenses
+    assert "verdict_policy.finding_proportionality" in skill
+    assert "verdict_policy.author_wont_fix_dispute" in skill

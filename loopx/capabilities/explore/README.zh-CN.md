@@ -715,3 +715,16 @@ profile、研究范围、spawn 权限、lease、quota 和宿主续跑仍由各�
 
 原生研究任务完成事务结束前保持图锁，继承时还保持设备配置锁。继承 planning
 与 Goal 显式选择 planning 一样，要求对应任务和输入的 typed experiment 证据。
+
+## 五阶段方法论与元决策算子内核
+
+Explore 在同一纯 TypeScript 五阶段算子内核（`loopx/control_plane/capabilities/stage_methodology_operator.ts`，详见 [`stage_methodology_operator_catalog_v0`](../../../docs/reference/protocols/stage-methodology-operator-contract-v0.md)）上提供只读定量规划与元决策诊断命令：
+
+- `loopx explore methodology-operators [--stage <stage>]`：查看已注册的 8 个方法论算子（`work_yardstick`、`stride_review`、`scoped_yardstick_fidelity`、`budgeted_continuation`、`counterfactual_continuation`、`evolutionary_population`、`trajectory_plateau`、`checkpoint_ratchet`）、静默策略与非提权不变量。
+- `loopx explore yardstick-fidelity --goal-id <goal>`：计算多候选配对 Kendall $\tau_b$ / Spearman $\rho$ 秩相关、头部 `frontier_bias_cliff` 标尺偏置断崖与未验证代理领先候选审计。
+- `loopx explore plateau-gate --goal-id <goal> [--theoretical-bound <B>]`：基于重复观测评测噪声、自身历史有效步长分布、剩余缺口削减率与边际 Token-ROI 的无魔数自校准停滞检测与单向保优棘轮诊断。
+- `loopx explore checkpoint-ratchet --goal-id <goal> --profiles-json <profiles.json> --checkpoint-id <id> [--execute]`：融合五阶段自校准算子内核的多文件 Git 工作树最佳检查点棘轮、死胡同排除账本与反事实干净会话分叉简报（默认只读预览，显式 `--execute` 执行快照/回滚，并由 `dsh-loopx-plugin` 的 `todoUnitMetaDecision` 原生消费）。
+- `loopx explore evolutionary-plan --goal-id <goal>`：按算法机制分岛保留精英冠军、生成正交交叉组合与瓶颈变异，并隔离触发标尺断崖的代理过拟合候选。
+- `loopx explore budgeted-plan --document <plan.json>` 与 `loopx explore counterfactual-eval --document <pairs.json>`：剩余预算确认截止线倒推（盈亏平衡概率 $p^*$）与同检查点反事实分叉配对因果评估（$\tau_B$ 与五维边际成本）。
+
+所有只读建议算子输出均由运行时强制校验 `advisory_only: true` 与 `grants_execution_authority: false`。

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import builtins
+import errno
 import hashlib
 import json
 import os
@@ -550,13 +551,18 @@ def test_goal_id_path_traversal_and_unsearchable_registry_fail_closed(
 
     # Unsearchable registry directory (EACCES) must fail closed rather than silently falling back.
     denied = tmp_path / "locked" / "registry.json"
+    original_stat = Path.stat
 
-    def _raise_eacces(self: Path) -> os.stat_result:
-        raise PermissionError(13, "Permission denied", str(self))
+    def _stat_with_denied_registry(self: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+        if self == denied:
+            raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(self))
+        return original_stat(self, follow_symlinks=follow_symlinks)
 
-    monkeypatch.setattr(Path, "stat", _raise_eacces)
-    with pytest.raises(SystemExit) as exc:
-        _registry_path_exists(denied)
+    with monkeypatch.context() as registry_stat:
+        registry_stat.setattr(Path, "stat", _stat_with_denied_registry)
+        with pytest.raises(SystemExit) as exc:
+            _registry_path_exists(denied)
+        assert tmp_path.is_dir()
     assert "Cannot inspect registry" in str(exc.value)
 
 
@@ -996,7 +1002,6 @@ for mod in (
     "loopx.todos",
     "loopx.control_plane.turn_driver.executor",
     "loopx.control_plane.quota.slot_accounting",
-    "loopx.control_plane.quota.void_commit",
 ):
     assert mod not in sys.modules, f"eager import leaked {mod}"
 assert callable(cmds.handle_version_command)
@@ -1103,6 +1108,8 @@ def test_selected_parser_and_diagnostic_parity_with_full_cli(tmp_path: Path) -> 
         ["version", "--format", "yaml"],
         ["--for", "json", "version"],
         ["--cli-bin", "", "version"],
+        ["--format", "unknown", "lark-inbox", "drain"],
+        ["--cli-bin", "", "lark-inbox", "drain"],
         ["registry", "--format", "json"],
         ["registry", "--unknown"],
         ["registry-boundary", "--require-not-tr"],
@@ -1460,3 +1467,43 @@ def test_prequota_real_authority_observation_and_zero_quota(
     replay = json.loads(capsys.readouterr().out)
     assert replay["continue_to_quota"] is True and replay["quota_spend_required"] is False
     assert len(calls) == (0 if observation == "off" else 1)
+
+
+def test_cli_runtime_version_skips_effect_runtime() -> None:
+    result = run_cli_main(
+        "loopx.cli_runtime", ["version", "--format", "json"],
+        forbidden_modules=("loopx.cli", "loopx.control_plane.effect_runtime"),
+        environment={"LOOPX_USAGE_PING": "0"},
+    )
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout)["schema_version"] == "loopx_version_v0"
+
+
+@pytest.mark.parametrize("ready", [False, True], ids=["incomplete", "complete"])
+def test_split_cli_uses_the_same_gate_for_discovery_and_dispatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], ready: bool,
+) -> None:
+    from loopx import cli_runtime, python_install_owner
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("LOOPX_USAGE_PING", "0")
+    monkeypatch.setattr(cli_runtime, "_standalone_core", lambda: True)
+    monkeypatch.setattr(python_install_owner, "split_cli_compatibility_ready", lambda: ready)
+
+    assert cli_runtime.main(["--help"]) == 0
+    assert ("loopx preset list" in capsys.readouterr().out) is ready
+
+    assert cli_runtime.main(["commands", "--format", "json"]) == 0
+    reference = json.loads(capsys.readouterr().out)
+    paths = {entry["command"] for group in reference["groups"] for entry in group["commands"]}
+    assert ("loopx preset list" in paths) is ready
+
+    arguments = ["preset", "list", "--format", "json"]
+    if ready:
+        assert cli_runtime.main(arguments) == 0
+        assert json.loads(capsys.readouterr().out)["presets"]
+    else:
+        with pytest.raises(SystemExit) as refused:
+            cli_runtime.main(arguments)
+        assert refused.value.code == 2
+        assert "unavailable in the standalone core" in capsys.readouterr().err

@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools==83.0.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "loopx-domain-pack-reference"
+version = "0.1.0"
+description = "Two offline Domain Pack references for LoopX"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+dependencies = ["loopx-core>=2.4.2,<3"]
+
+[project.scripts]
+loopx-domain-pack-reference = "loopx_domain_pack_reference.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+loopx_domain_pack_reference = ["extension.toml", "run.mjs", "cases.json", "examples/control_plane/*.py", "sample-source.json"]

@@ -8,7 +8,9 @@ import {
   LOOPX_VERIFY_TREE_PACK,
   TRANSITIONAL_PYTHON_VERIFY_TREE_ALLOWLIST,
 } from "./pack_loopx.ts";
+import { verifyTreeCheckNodes } from "./types.ts";
 import type {
+  BenchmarkNode,
   DomainVerifyTreePack,
   DriftFinding,
   DriftReport,
@@ -16,9 +18,11 @@ import type {
   ExternalPackBinding,
   ExternalPackBindingResult,
   ExternalPullRequestSummary,
+  JourneyNode,
   LeafBindingLifecycle,
   LedgerCheckpointBinding,
   OpenPrRadarEntry,
+  SubsystemBranchNode,
   VerifierLeafBinding,
 } from "./types.ts";
 
@@ -96,7 +100,7 @@ function addUniqueId(
 function validateEfficiencyGate(
   ownerId: string,
   gate: EfficiencyGateSpec | undefined,
-  knownNodeIds: ReadonlySet<string>,
+  checkNodeIds: ReadonlySet<string>,
   edges: Map<string, Set<string>>,
   findings: DriftFinding[],
 ): void {
@@ -114,24 +118,25 @@ function validateEfficiencyGate(
       message: `Node '${ownerId}' violates M1: EfficiencyGateSpec must declare non-empty hardPrerequisiteIds and degrade to diagnostic_only.`,
     });
   }
+  const maxTaxRatio = gate.maxControlPlaneTaxRatio;
   if (
-    gate.maxControlPlaneTaxRatio !== undefined &&
-    (gate.maxControlPlaneTaxRatio <= 0 || gate.maxControlPlaneTaxRatio > 0.25)
+    maxTaxRatio !== undefined &&
+    (!Number.isFinite(maxTaxRatio) || maxTaxRatio <= 0 || maxTaxRatio > 0.25)
   ) {
     findings.push({
       code: "INVALID_EFFICIENCY_GATE",
       severity: "error",
       subject: ownerId,
-      message: `Node '${ownerId}' declares out-of-range maxControlPlaneTaxRatio=${String(gate.maxControlPlaneTaxRatio)}.`,
+      message: `Node '${ownerId}' declares out-of-range maxControlPlaneTaxRatio=${String(maxTaxRatio)}.`,
     });
   }
   for (const prereqId of gate.hardPrerequisiteIds) {
-    if (!knownNodeIds.has(prereqId)) {
+    if (!checkNodeIds.has(prereqId)) {
       findings.push({
         code: "BROKEN_NODE_REF",
         severity: "error",
         subject: ownerId,
-        message: `EfficiencyGateSpec on '${ownerId}' references unknown hardPrerequisiteId '${prereqId}'.`,
+        message: `EfficiencyGateSpec on '${ownerId}' requires '${prereqId}' to identify a node that can qualify.`,
       });
     } else {
       let targets = edges.get(ownerId);
@@ -140,6 +145,41 @@ function validateEfficiencyGate(
         edges.set(ownerId, targets);
       }
       targets.add(prereqId);
+    }
+  }
+}
+
+/** Cross-check known subsystem relationships after the graph builder resolves IDs. */
+function validateSubsystemLinks(
+  branches: readonly SubsystemBranchNode[],
+  parents: readonly (JourneyNode | BenchmarkNode)[],
+  kind: JourneyNode["kind"] | BenchmarkNode["kind"],
+  findings: DriftFinding[],
+): void {
+  const branchesByParent = new Map(parents.map((parent) => [
+    parent.id, new Set(parent.subsystemBranchIds),
+  ]));
+  const parentsByBranch = new Map(branches.map((branch) => [
+    branch.id, new Set(kind === "journey" ? branch.parentJourneyIds : branch.parentBenchmarkIds),
+  ]));
+  const brokenLink = (subject: string, message: string): void => {
+    findings.push({ code: "BROKEN_NODE_REF", severity: "error", subject, message });
+  };
+
+  for (const [branchId, listedParents] of parentsByBranch) {
+    for (const parentId of listedParents) {
+      if (branchesByParent.get(parentId)?.has(branchId) === false) {
+        brokenLink(branchId,
+          `Subsystem branch '${branchId}' lists ${kind} '${parentId}' as a parent, but that node does not list the branch.`);
+      }
+    }
+  }
+  for (const [parentId, listedBranches] of branchesByParent) {
+    for (const branchId of listedBranches) {
+      if (parentsByBranch.get(branchId)?.has(parentId) === false) {
+        brokenLink(parentId,
+          `VerifyTree ${kind} '${parentId}' lists subsystem branch '${branchId}', but that branch does not list the parent.`);
+      }
     }
   }
 }
@@ -537,6 +577,16 @@ function evaluateSingleExternalPackBinding(
   };
 }
 
+/** Observe an explicit host-owned external checkout using the drift guard's mount checks. */
+export function observeExternalVerifyTreeBinding(
+  binding: ExternalPackBinding,
+  env: Readonly<Record<string, string | undefined>>,
+): { readonly result: ExternalPackBindingResult; readonly findings: readonly DriftFinding[] } {
+  const findings: DriftFinding[] = [];
+  const result = evaluateSingleExternalPackBinding(binding, true, env, findings);
+  return { result, findings };
+}
+
 /**
  * Validates any `DomainVerifyTreePack` (Pack 0 self-hosting or customer BYOC RSI pack)
  * and, when `checkRepoFilesystem` is enabled, enforces zero-orphan test/ledger/RFC parity
@@ -560,11 +610,12 @@ export function evaluateVerifyTreeDrift(
 
   const findings: DriftFinding[] = [];
   const allNodeIds = new Set<string>();
+  const checkNodeIds = new Set(verifyTreeCheckNodes(pack).map(node => node.id));
   const domainIds = new Set<string>();
   const sysIds = new Set<string>();
   const branchIds = new Set<string>();
-  const journeyIds = new Set<string>();
-  const benchmarkIds = new Set<string>();
+  const journeyDomains = new Map<string, string>();
+  const benchmarkDomains = new Map<string, string>();
   const edges = new Map<string, Set<string>>();
 
   const addEdge = (from: string, to: string): void => {
@@ -591,11 +642,11 @@ export function evaluateVerifyTreeDrift(
   }
   for (const journey of pack.journeys) {
     addUniqueId(journey.id, allNodeIds, findings, "journey");
-    journeyIds.add(journey.id);
+    journeyDomains.set(journey.id, journey.domainId);
   }
   for (const bench of pack.benchmarks) {
     addUniqueId(bench.id, allNodeIds, findings, "benchmark");
-    benchmarkIds.add(bench.id);
+    benchmarkDomains.set(bench.id, bench.domainId);
   }
 
   for (const domId of pack.rootOutcome.domainIds) {
@@ -611,26 +662,52 @@ export function evaluateVerifyTreeDrift(
     }
   }
 
+  // Record only domain edges that agree with the child's declared owner.
+  const rootDomainIds = new Set(pack.rootOutcome.domainIds);
   for (const domain of pack.domains) {
+    if (!rootDomainIds.has(domain.id)) {
+      findings.push({
+        code: "BROKEN_NODE_REF",
+        severity: "error",
+        subject: domain.id,
+        message: `Root outcome '${pack.rootOutcome.id}' does not list domain '${domain.id}'.`,
+      });
+    }
     for (const jId of domain.journeyIds) {
-      if (!journeyIds.has(jId)) {
+      const ownerId = journeyDomains.get(jId);
+      if (ownerId === undefined) {
         findings.push({
           code: "BROKEN_NODE_REF",
           severity: "error",
           subject: domain.id,
           message: `Domain '${domain.id}' references unknown journey '${jId}'.`,
         });
+      } else if (ownerId !== domain.id) {
+        findings.push({
+          code: "BROKEN_NODE_REF",
+          severity: "error",
+          subject: domain.id,
+          message: `Domain '${domain.id}' lists journey '${jId}', which declares domain '${ownerId}'.`,
+        });
       } else {
         addEdge(domain.id, jId);
       }
     }
     for (const bId of domain.benchmarkIds) {
-      if (!benchmarkIds.has(bId)) {
+      const ownerId = benchmarkDomains.get(bId);
+      if (ownerId === undefined) {
         findings.push({
           code: "BROKEN_NODE_REF",
           severity: "error",
           subject: domain.id,
           message: `Domain '${domain.id}' references unknown benchmark '${bId}'.`,
+        });
+      } else if (ownerId !== domain.id) {
+        findings.push({
+          code: "BROKEN_NODE_REF",
+          severity: "error",
+          subject: domain.id,
+          message: `Domain '${domain.id}' lists benchmark '${bId}', which declares domain '${ownerId}'.`,
         });
       } else {
         addEdge(domain.id, bId);
@@ -750,7 +827,7 @@ export function evaluateVerifyTreeDrift(
       branch.ledgerRefs,
     );
     for (const jId of branch.parentJourneyIds) {
-      if (!journeyIds.has(jId)) {
+      if (!journeyDomains.has(jId)) {
         findings.push({
           code: "BROKEN_NODE_REF",
           severity: "error",
@@ -760,7 +837,7 @@ export function evaluateVerifyTreeDrift(
       }
     }
     for (const bId of branch.parentBenchmarkIds) {
-      if (!benchmarkIds.has(bId)) {
+      if (!benchmarkDomains.has(bId)) {
         findings.push({
           code: "BROKEN_NODE_REF",
           severity: "error",
@@ -784,7 +861,7 @@ export function evaluateVerifyTreeDrift(
     validateEfficiencyGate(
       branch.id,
       branch.efficiencyGate,
-      allNodeIds,
+      checkNodeIds,
       edges,
       findings,
     );
@@ -797,6 +874,13 @@ export function evaluateVerifyTreeDrift(
         severity: "error",
         subject: journey.id,
         message: `Journey '${journey.id}' references unknown domain '${journey.domainId}'.`,
+      });
+    } else if (!edges.get(journey.domainId)?.has(journey.id)) {
+      findings.push({
+        code: "BROKEN_NODE_REF",
+        severity: "error",
+        subject: journey.id,
+        message: `Domain '${journey.domainId}' does not list its journey '${journey.id}'.`,
       });
     }
     inspectNodeEvidence(
@@ -832,7 +916,7 @@ export function evaluateVerifyTreeDrift(
     validateEfficiencyGate(
       journey.id,
       journey.efficiencyGate,
-      allNodeIds,
+      checkNodeIds,
       edges,
       findings,
     );
@@ -845,6 +929,13 @@ export function evaluateVerifyTreeDrift(
         severity: "error",
         subject: bench.id,
         message: `Benchmark '${bench.id}' references unknown domain '${bench.domainId}'.`,
+      });
+    } else if (!edges.get(bench.domainId)?.has(bench.id)) {
+      findings.push({
+        code: "BROKEN_NODE_REF",
+        severity: "error",
+        subject: bench.id,
+        message: `Domain '${bench.domainId}' does not list its benchmark '${bench.id}'.`,
       });
     }
     inspectNodeEvidence(bench.id, bench.counterexample, bench.leafBindings, undefined);
@@ -875,12 +966,14 @@ export function evaluateVerifyTreeDrift(
     validateEfficiencyGate(
       bench.id,
       bench.efficiencyGate,
-      allNodeIds,
+      checkNodeIds,
       edges,
       findings,
     );
   }
 
+  validateSubsystemLinks(pack.subsystemBranches, pack.journeys, "journey", findings);
+  validateSubsystemLinks(pack.subsystemBranches, pack.benchmarks, "benchmark", findings);
   detectGraphCycles(edges, findings);
 
   let activeLeafCount = 0;

@@ -218,9 +218,18 @@ def register_start_goal_command(subparsers: argparse._SubParsersAction[argparse.
         choices=("codex-cli", "generic-cli"),
         help="Executor for --execute. Select codex-cli to use the installed Codex CLI.",
     )
-    start_goal_parser.add_argument(
+    write_mode = start_goal_parser.add_mutually_exclusive_group()
+    write_mode.add_argument(
         "--write-dir",
         help="Project-relative directory the first Codex task may write. The check runs independently.",
+    )
+    write_mode.add_argument(
+        "--codex-controller-worker-preview", type=Path, metavar="WORKSPACE_SUBDIR",
+        help="Run the first checked Codex task with two fresh roles in this existing project subdirectory.",
+    )
+    start_goal_parser.add_argument(
+        "--timeout-seconds", type=float,
+        help="Required positive execution deadline for the opt-in two-role first task.",
     )
     start_goal_parser.add_argument(
         "--host-adapter-command-json",
@@ -423,6 +432,7 @@ def handle_start_goal_command(
         return 1
     if getattr(args, "retry_failed_turn", False) or any(getattr(args, name, None) is not None for name in (
         "execution_host", "host_adapter_command_json", "validation_command_json", "write_dir",
+        "codex_controller_worker_preview", "timeout_seconds",
     )):
         print_payload({"ok": False, "error": "Host, check and retry options require start-goal --execute."},
                       args.format, _render_start_goal_markdown)

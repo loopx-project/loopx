@@ -296,12 +296,26 @@ The original SHA-bound full recovery remains available; a selected page's EOF
 does not prove complete source delivery, model retention or fresh authority.
 
 If the local Effect runtime is unavailable during selection, the verified
-capture remains readable in full. The error returns a `recovery_command` that
-retries the original capture, selection and cursor after the runtime is
-restored. A native session can advance without changing the retry's source.
+capture remains readable in full. The `recovery_command` retries the original
+capture, selection and cursor after the runtime is restored, even if the native
+session advances. When a native session lookup produces a command too long
+for the budget, the reader tries a shorter command with a private reference
+to the verified original capture. If neither command fits, the shorter JSON
+diagnostic directs the reader to its already pinned original reference.
+
+JSON `context-read` requires enough output bytes for the smallest failure
+frame, `{"ok":false}` plus the platform newline. A smaller positive limit is
+rejected before reading the capture, with a diagnostic on stderr and empty
+stdout. At or above the minimum, failure frames stay within the limit.
 
 选读时若本地 Effect 运行时不可用，仍可按原摘要读取完整捕获。运行时恢复后，使用返回的
-`recovery_command` 从原捕获、原选读范围和游标重试。原生会话推进后，重试仍读取原捕获。
+`recovery_command` 从原捕获、原选读范围和游标重试。即使原生会话已推进，命令仍读取原捕获。
+原生会话查找生成的命令超出字节上限时，读取器尝试用指向已核验原捕获的私有引用缩短命令。
+如果命令仍放不下，简短 JSON 诊断会提示使用已有的原捕获固定引用。
+
+JSON `context-read` 的输出预算至少要容纳最小失败帧 `{"ok":false}` 和平台换行符。
+正数预算低于此下限时，命令会在读取捕获前拒绝请求，诊断写入 stderr，stdout 为空。
+预算达到下限后，失败帧也遵守字节上限。
 
 For an exact complete Turn bound to a Todo whose dated resume condition has
 fired, the starting selection puts the existing reopen and same-Turn guard

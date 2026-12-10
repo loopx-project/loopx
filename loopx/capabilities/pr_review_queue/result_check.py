@@ -17,6 +17,7 @@ from .review_contract import (
     build_review_execution_contract,
     build_review_plan,
 )
+from .repository_profile import check_profile_review_result
 from .review_body import (
     PUBLIC_REDACTION_REMEDIATION,
     author_owned_review_title_matches,
@@ -517,10 +518,20 @@ def check_review_result(
         evidence = {}
         errors.append("evidence_not_object")
     evidence_ids = list(plan["required_evidence_ids"])
+    handled_profile_ids = check_profile_review_result(
+        plan=plan,
+        result=result,
+        evidence=evidence,
+        valid_statuses=contract["evidence_status_values"],
+        blockers=blockers,
+        errors=errors,
+    )
     # Contract findings supplied for docs-only reviews still constrain approval.
     if "semantic_alignment" in evidence and "semantic_alignment" not in evidence_ids:
         evidence_ids.append("semantic_alignment")
     for key in evidence_ids:
+        if key in handled_profile_ids:
+            continue
         row = evidence.get(key)
         if not isinstance(row, Mapping):
             blockers.append(f"{key}:missing")

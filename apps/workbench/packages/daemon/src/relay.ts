@@ -7,13 +7,15 @@ import type { RemoteRun, RemoteRunOptions } from './remote-files.js';
 
 /**
  * The hub's end of machines that connect out to it, the way Mew's daemons reach their platform:
- * each machine keeps one WebSocket open to the hub, and that socket only ever carries a wakeup.
- * Work is claimed over plain HTTP (`poll`), a request body is fetched over HTTP, and the answer is
- * streamed back over HTTP. Nothing on the machine listens for the hub, so a laptop or a box behind
- * NAT works as well as a server, and neither side needs an inbound node connection.
+ * each machine keeps one WebSocket open to the hub. Capable nodes receive small task specs
+ * directly on that socket (`push: true` in `hello`) to avoid a `POST /api/relay/poll` round-trip,
+ * while `poll` remains the reconnect, oversized-task, and backwards-compatibility fallback. Request
+ * bodies are fetched over HTTP, and answers are streamed back over HTTP (reusing keep-alive).
+ * Nothing on the machine listens for the hub, so a laptop or a box behind NAT works as well as a
+ * server, and neither side needs an inbound node connection.
  *
- *   machine ──WebSocket──▶ hub   hello, then wakeups only
- *   machine ──POST poll──▶ hub   claims every task waiting for it
+ *   machine ──WebSocket──▶ hub   hello, direct task pushes (or wakeups)
+ *   machine ──POST poll──▶ hub   fallback / reconnect claim of unclaimed waiting tasks
  *   machine ──GET body───▶ hub   the page's request body, streamed
  *   machine ──POST result▶ hub   status, headers, then the answer streamed (SSE included)
  *   machine ──GET tunnel─▶ hub   upgraded to a raw byte pipe, for the desktop's WebSocket
@@ -53,6 +55,8 @@ const CLAIM_TIMEOUT_MS = 15_000;
 const ANSWER_TIMEOUT_MS = 60_000;
 /** The hub pings every machine this often; one that missed two is cut off. */
 const PING_MS = 20_000;
+/** Direct WebSocket task push cap (leaves headroom below RelayServer's 64 KiB frame limit). */
+export const MAX_WS_PUSH_BYTES = 48 * 1024;
 /** Headers that belong to one connection, not to the request. */
 const HOP_BY_HOP = new Set(['connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization', 'te', 'trailer', 'transfer-encoding', 'upgrade']);
 
@@ -90,6 +94,7 @@ export class RelayLink {
   /** What the machine calls itself, from its hello. */
   hostname?: string;
   private ws: WebSocket | null = null;
+  private pushEnabled = false;
   private ping: NodeJS.Timeout | null = null;
   private readonly tasks = new Map<string, Task>();
 
@@ -107,6 +112,7 @@ export class RelayLink {
   attach(ws: WebSocket): void {
     if (this.ws && this.ws !== ws) this.ws.terminate();
     this.ws = ws;
+    this.pushEnabled = false;
     let alive = true;
     ws.on('pong', () => (alive = true));
     if (this.ping) clearInterval(this.ping);
@@ -116,7 +122,7 @@ export class RelayLink {
       ws.ping();
     }, PING_MS);
     ws.on('message', (data) => {
-      let msg: { type?: string; version?: unknown; hostname?: unknown };
+      let msg: { type?: string; version?: unknown; hostname?: unknown; push?: unknown };
       try {
         msg = JSON.parse(String(data));
       } catch {
@@ -125,6 +131,7 @@ export class RelayLink {
       if (msg.type !== 'hello' || this.ws !== ws) return;
       this.version = typeof msg.version === 'string' ? msg.version.slice(0, 40) : undefined;
       this.hostname = typeof msg.hostname === 'string' ? msg.hostname.slice(0, 120) : undefined;
+      this.pushEnabled = msg.push === true;
       this.status = 'online';
       this.code = undefined;
       this.error = undefined;
@@ -135,17 +142,21 @@ export class RelayLink {
     ws.on('error', () => this.detach(ws));
   }
 
+  private claimTask(task: Task): RelayTaskSpec {
+    task.claimed = true;
+    // Claimed: the clock now runs until the answer starts.
+    clearTimeout(task.timer);
+    const limit = task.spec.kind === 'exec' ? task.spec.timeoutMs + 10_000 : ANSWER_TIMEOUT_MS;
+    task.timer = setTimeout(() => this.drop(task.spec.id, new HttpError(504, 'the machine did not answer in time', { code: 'unreachable' })), limit);
+    return task.spec;
+  }
+
   /** Every task not yet claimed, now claimed: the machine's `poll`. */
   claim(): RelayTaskSpec[] {
     const out: RelayTaskSpec[] = [];
     for (const task of this.tasks.values()) {
       if (task.claimed) continue;
-      task.claimed = true;
-      // Claimed: the clock now runs until the answer starts.
-      clearTimeout(task.timer);
-      const limit = task.spec.kind === 'exec' ? task.spec.timeoutMs + 10_000 : ANSWER_TIMEOUT_MS;
-      task.timer = setTimeout(() => this.drop(task.spec.id, new HttpError(504, 'the machine did not answer in time', { code: 'unreachable' })), limit);
-      out.push(task.spec);
+      out.push(this.claimTask(task));
     }
     return out;
   }
@@ -284,6 +295,7 @@ export class RelayLink {
   private detach(ws: WebSocket | null): void {
     if (ws !== this.ws) return;
     this.ws = null;
+    this.pushEnabled = false;
     if (this.ping) clearInterval(this.ping);
     this.ping = null;
     if (this.status === 'online') {
@@ -314,9 +326,49 @@ export class RelayLink {
     task.fail(err);
   }
 
-  /** Only a nudge: what to do is fetched by the machine, so a lost wakeup costs a delay, not a request. */
+  /**
+   * Pushes unclaimed small tasks directly over the open control WebSocket when the node advertised
+   * `push: true`, falling back to a `wakeup` nudge for legacy nodes or oversized task specs.
+   */
   private wake(): void {
-    if (this.ws?.readyState === 1) this.ws.send('{"type":"wakeup"}');
+    const ws = this.ws;
+    if (ws?.readyState !== 1) return;
+    if (!this.pushEnabled) {
+      ws.send('{"type":"wakeup"}');
+      return;
+    }
+    const unclaimed: Task[] = [];
+    for (const task of this.tasks.values()) {
+      if (!task.claimed) unclaimed.push(task);
+    }
+    if (!unclaimed.length) return;
+
+    const batch: Task[] = [];
+    let batchBytes = Buffer.byteLength('{"type":"tasks","tasks":[]}', 'utf8');
+    let hasDeferred = false;
+    for (const task of unclaimed) {
+      const specBytes = Buffer.byteLength(JSON.stringify(task.spec), 'utf8') + (batch.length ? 1 : 0);
+      if (batchBytes + specBytes <= MAX_WS_PUSH_BYTES) {
+        batch.push(task);
+        batchBytes += specBytes;
+      } else {
+        hasDeferred = true;
+      }
+    }
+
+    if (batch.length) {
+      const specs = batch.map((task) => this.claimTask(task));
+      const pushedIds = specs.map((spec) => spec.id);
+      ws.send(JSON.stringify({ type: 'tasks', tasks: specs }), (err) => {
+        if (!err) return;
+        for (const id of pushedIds) {
+          this.drop(id, new HttpError(502, 'this machine is not connected', { code: 'host_offline' }));
+        }
+      });
+    }
+    if (hasDeferred && ws.readyState === 1) {
+      ws.send('{"type":"wakeup"}');
+    }
   }
 }
 

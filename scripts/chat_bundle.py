@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 from collections.abc import Iterator
 from contextlib import AbstractContextManager, contextmanager
+import hashlib
 import importlib.util
 import json
 import os
@@ -32,11 +33,13 @@ spec.loader.exec_module(contract)
 OUTPUT = ROOT / "loopx/web/chat"
 
 
-def previous_assets(previous: Path | None) -> list[str]:
+def previous_assets(previous: Path | None) -> tuple[list[str], dict[str, str] | None]:
+    """Read the previous generation and any verified asset digests."""
     if previous is None:
-        return []
+        return [], None
     if (previous / contract.MANIFEST).is_file():
-        return contract.validate_bundle(previous)["current_assets"]
+        manifest = contract.validate_bundle(previous)
+        return manifest["current_assets"], manifest["files"]
     # Legacy release wheels predate provenance metadata. Include their bounded
     # asset directory for this one transition; never load history from Git.
     if not (previous / "index.html").is_file():
@@ -52,7 +55,7 @@ def previous_assets(previous: Path | None) -> list[str]:
     )
     if not entries or not set(entries) <= set(assets):
         raise RuntimeError("previous delivery has missing entry assets")
-    return assets
+    return assets, None
 
 
 def _build_lock() -> AbstractContextManager[Path]:
@@ -67,8 +70,10 @@ def build(previous: Path | None, *, install: bool = False) -> None:
         _build(previous, install=install)
 
 
-def _build(previous: Path | None, *, install: bool) -> None:
-    dashboard = ROOT / "apps/presentation/dashboard"
+def _build(
+    previous: Path | None, *, install: bool, source_revision: str | None = None
+) -> None:
+    dashboard = ROOT / contract.legacy_dashboard_relpath(ROOT)
     npm = shutil.which("npm.cmd" if os.name == "nt" else "npm")
     if not npm:
         raise RuntimeError(
@@ -86,7 +91,11 @@ def _build(previous: Path | None, *, install: bool) -> None:
         subprocess.run(
             [npm, "run", "build:chat:vite"],
             cwd=dashboard,
-            env={**os.environ, "LOOPX_CHAT_OUT_DIR": str(staged)},
+            env={
+                **os.environ,
+                "LOOPX_CHAT_OUT_DIR": str(staged),
+                "LOOPX_REPO_ROOT": str(ROOT),
+            },
             check=True,
         )
         current = sorted(
@@ -98,7 +107,13 @@ def _build(previous: Path | None, *, install: bool) -> None:
             raise RuntimeError(
                 "source changed while building; retry without concurrent edits"
             )
-        finish_delivery(staged, previous, current, before, _source_revision())
+        revision = _source_revision()
+        if source_revision is not None and revision != source_revision:
+            raise RuntimeError("Chat checkout revision changed during bundle preparation")
+        old_assets, _ = previous_assets(previous)
+        finish_delivery(
+            staged, previous, current, before, revision, old_assets=old_assets
+        )
     print(
         "Chat bundle built and verified; current and previous delivery assets retained."
     )
@@ -122,14 +137,30 @@ def _source_revision() -> str | None:
         return revision.stdout.strip()
     return os.environ.get("LOOPX_RESOLVED_SOURCE_GIT_COMMIT")
 
+def _retention_contents(current: list[str], previous: list[str]) -> str:
+    generations = [current]
+    if set(previous) - set(current):
+        generations.append(previous)
+    return json.dumps(
+        {
+            "schema_version": "loopx_chat_asset_retention_v1",
+            "generations": generations,
+        },
+        indent=2,
+    ) + "\n"
+
+
 def finish_delivery(
     staged: Path,
     previous: Path | None,
     current: list[str],
     inputs: dict,
     revision: str | None,
+    *,
+    old_assets: list[str] | None = None,
 ) -> None:
-    old_assets = previous_assets(previous)
+    if old_assets is None:
+        old_assets, _ = previous_assets(previous)
     for name in old_assets:
         source = previous / name
         if (
@@ -140,25 +171,16 @@ def finish_delivery(
         ):
             raise RuntimeError("invalid previous asset")
         target = staged / name
-        if target.exists() and contract.digest(source) != contract.digest(target):
-            raise RuntimeError(
-                "same asset name has different content across deliveries"
-            )
+        if target.exists():
+            if contract.digest(source) != contract.digest(target):
+                raise RuntimeError(
+                    "same asset name has different content across deliveries"
+                )
+            continue
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source, target)
-    generations = [current]
-    if set(old_assets) - set(current):
-        generations.append(old_assets)
     (staged / "asset-retention.json").write_text(
-        json.dumps(
-            {
-                "schema_version": "loopx_chat_asset_retention_v1",
-                "generations": generations,
-            },
-            indent=2,
-        )
-        + "\n",
-        encoding="utf-8",
+        _retention_contents(current, old_assets), encoding="utf-8"
     )
     manifest = {
         "schema_version": contract.CHAT_BUNDLE_SCHEMA_VERSION,
@@ -186,26 +208,45 @@ def finish_delivery(
         raise
 
 
-def ensure(previous: Path | None = None) -> None:
+def _validate_delivery(source_revision: str | None) -> dict:
+    manifest = contract.validate_bundle(OUTPUT, source_root=ROOT)
+    if source_revision is not None and manifest.get("source_revision") != source_revision:
+        raise RuntimeError("Chat bundle belongs to a different source revision")
+    return manifest
+
+
+def ensure(previous: Path | None = None, *, source_revision: str | None = None) -> None:
     # Keep a qualified, read-only archive usable without creating a lock directory.
     try:
-        contract.validate_bundle(OUTPUT, source_root=ROOT)
         if previous is None or previous.resolve() == OUTPUT.resolve():
+            _validate_delivery(source_revision)
             return
     except RuntimeError:
         pass
     with _build_lock():
-        _ensure(previous)
+        _ensure(previous, source_revision=source_revision)
 
 
-def _ensure(previous: Path | None) -> None:
+def _ensure(previous: Path | None, *, source_revision: str | None = None) -> None:
     try:
-        manifest = contract.validate_bundle(OUTPUT, source_root=ROOT)
+        manifest = _validate_delivery(source_revision)
     except RuntimeError:
-        _build(previous, install=True)
+        if source_revision is not None and _source_revision() != source_revision:
+            raise RuntimeError("Chat checkout revision does not match the requested source revision")
+        _build(previous, install=True, source_revision=source_revision)
         return
     if previous is None or previous.resolve() == OUTPUT.resolve():
         return
+    current_assets = manifest["current_assets"]
+    old_assets, old_hashes = previous_assets(previous)
+    if old_hashes is not None and all(
+        manifest["files"].get(name) == old_hashes[name] for name in old_assets
+    ):
+        retention = _retention_contents(current_assets, old_assets)
+        # Compare the bytes that write_text would serialize on this platform.
+        retention_bytes = retention.replace("\n", os.linesep).encode("utf-8")
+        if hashlib.sha256(retention_bytes).hexdigest() == manifest["files"]["asset-retention.json"]:
+            return
     # A bundled desktop/archive install must not need Node or network merely to
     # carry forward the currently installed delivery's assets.
     with tempfile.TemporaryDirectory(
@@ -213,7 +254,7 @@ def _ensure(previous: Path | None) -> None:
     ) as temporary:
         staged = Path(temporary) / "chat"
         for name in manifest["files"]:
-            if name.startswith("assets/") and name not in manifest["current_assets"]:
+            if name.startswith("assets/") and name not in current_assets:
                 continue
             target = staged / name
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -221,9 +262,10 @@ def _ensure(previous: Path | None) -> None:
         finish_delivery(
             staged,
             previous,
-            manifest["current_assets"],
+            current_assets,
             manifest["source_files"],
             manifest["source_revision"],
+            old_assets=old_assets,
         )
 
 
@@ -399,6 +441,7 @@ def main() -> None:
     b.add_argument("--install", action="store_true")
     a = commands.add_parser("ensure")
     a.add_argument("--previous", type=Path)
+    a.add_argument("--source-revision", help="Require assets built from this checkout revision")
     v = commands.add_parser("verify")
     v.add_argument("--bundle", type=Path, default=OUTPUT)
     v.add_argument("--source", action="store_true")
@@ -412,7 +455,7 @@ def main() -> None:
     if args.command == "build":
         build(args.previous, install=args.install)
     elif args.command == "ensure":
-        ensure(args.previous)
+        ensure(args.previous, source_revision=args.source_revision)
     elif args.command == "verify":
         contract.validate_bundle(args.bundle, source_root=ROOT if args.source else None)
         print("Chat bundle verified")

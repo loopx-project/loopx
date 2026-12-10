@@ -21,9 +21,25 @@ Use a two-agent exchange as the unit of acceptance. A requests an independent re
 
 An enabled local Host watchdog checks for work requiring assessment and unconsumed results before waking the bound Agent conversation. Within the bounded agenda scan, requests awaiting assessment stay discoverable behind already adopted work. When no wake signal is observed and coverage is incomplete, the watchdog preserves the previous wake receipt and checks again on a later tick. This covers a scan that reaches the end while a committed native child result has unreadable content. Restoring the content preserves the existing wake identity. The watchdog clears the receipt only after a complete, readable scan finds no wake signal.
 
+The scheduler routing candidate keeps the explicitly selected mailbox runtime when the local project registry has no runtime declaration. Linked source registries continue to supply their own runtime. In a Core 2.4.2 loopback rehearsal, current and legacy machine defaults both contained registries. The preceding wheel stopped at scheduler admission with committed mail pending. The repaired wheel woke the original conversation once with a confirmed response and once in a separate case with a lost response. Each original request reached one terminal SQLite receipt, and all three registries retained their bytes. [Selected runtime recovery](https://github.com/loopx-project/loopx/pull/10436)
+
 The watchdog, Goal Inbox and Turn-bound return list isolate a malformed outgoing peer request or result history from other requests. They report affected histories as unavailable and keep verified incoming requests and results on independent requests actionable. Only verified results receive a Turn-bound read token. After repairing a history, start a fresh result scan. Exact disposition checks still validate the original result and its receipt.
 
 The existing two-round review uses real CLI subprocesses and local conversation storage with scripted review responses. It qualifies transport semantics. Agent decision quality, automatic wake after absence and end-to-end latency require separate measurements. [Two-round review scenario](../../../tests/test_peer_collaboration.py)
+
+An installed Core 2.4.2 candidate ran two scripted review rounds with two Agents in linked Git worktrees. Inbox identified the stale artifact in the receiver's worktree in both rounds. The receiver returned one result through the CLI and one through MCP. After restarting the requester process, MCP returned the original Turn's read tokens and rejected both attempts to acknowledge from another Turn. SQLite retained one terminal receipt per result and passed integrity and foreign-key checks. [Installed comparison and worktree fix](https://github.com/loopx-project/loopx/pull/10430)
+
+The current combined installation verified the receiver's worktree while the Goal workspace held a matching copy. Changing only the receiver's file reported `changed` with the worktree as the source. Restoring the worktree file cleared the failure and the same request completed. This check depends on selecting the authorized receiver workspace before hashing the input. [Worktree selection](https://github.com/loopx-project/loopx/pull/10430)
+
+Two installed Core runs used a SQLite mailbox with File and SQLite Goal providers respectively. The original receiver adopted the request, acquired a 12-second lease, then its MCP process was killed. Takeover before expiry failed. After expiry, a replacement claimed the same Todo with a new lease and checked the original artifact. The old lease could no longer complete the Todo, and the replacement had to pass the artifact validator. The original receiver could report the handoff after reconnecting. The requester consumed the handoff and the replacement's finding in the original Turn, with one SQLite terminal receipt per result. [Lease takeover contract](https://github.com/loopx-project/loopx/pull/9918)
+
+The installed Antigravity watchdog also ran against a loopback Language Server with a registry declaring its isolated runtime. The request remained pending while the endpoint was offline. After the endpoint became available, the watchdog sent one wake to the bound conversation. With a lost send response, it waited for the original host receipt and issued no duplicate. In both cases, the original request was adopted and its result consumed once. A signed-in desktop Host and live model still need qualification. [Watchdog recovery proposal](https://github.com/loopx-project/loopx/pull/9920)
+
+A combined Core 2.4.2 installation used two stdio MCP sessions to publish, adopt, return and consume a request with a verified receiver-worktree artifact. The requester process was killed after SQLite committed the first terminal receipt and before the compatibility File projection. Reconnecting in the original Turn rebuilt the projection and replayed that receipt. A second result returned through the CLI. File export and SQLite reimport preserved its original read token and both terminal receipts. In a separate run, a damaged SQLite delivery receipt remained recoverable while a healthy result and incoming request stayed readable. Restoring the damaged receipt allowed the same Turn to consume the original result once.
+
+The composed Core source check offered 23 peer results through bound stdio MCP, with one SQLite mailbox and each Goal provider in turn. After the twentieth result's saved delivery receipt was damaged, a fresh MCP process showed 19 results and one unavailable receipt on the opening page. Both the ordinary Inbox and the dedicated result reader preserved the continuation and returned the three results on the next page. Restoring the saved receipt recovered the same result and read token in the original Turn. [Pagination](https://github.com/loopx-project/loopx/pull/9915) · [SQLite receipts](https://github.com/loopx-project/loopx/pull/9924) · [Receipt isolation](https://github.com/loopx-project/loopx/pull/9979)
+
+The same installation reconciled a malformed wake response by finding the exact receipt at step 290 in a growing loopback Antigravity trajectory. The next request triggered one further wake. A separate run of the installed watchdog verified scheduler admission through the real CLI and an explicit runtime. Desktop and model acceptance remains open. [Combined installation evidence](https://github.com/loopx-project/loopx/pull/10432)
 
 After reconnect, the ordinary Core CLI and MCP inbox recheck the input versions for outstanding adopted peer requests. A changed, unavailable or out-of-scope input switches the next action to evidence recovery. Inputs above the 4 MiB preflight limit remain visible as unchecked and keep the original work review action. The expected digest remains available for verification outside the inbox read. The original decision and work linkage remain visible. Restoring the expected input resumes review of that same commitment. For a new input version, the requester revises the request or sends a new request on profiles without revisions. This is a recovery prompt. Execution, claims and acceptance retain their existing authority rules. [Restart regression](../../../tests/test_collaboration_mcp.py)
 
@@ -72,7 +88,71 @@ Trusted Chat registration and original-conversation route readback use their Fil
 
 An adopted request keeps its original receiver and linked Todo after the Todo changes owners. Readback identifies confirmed handoffs on the linked Todo IDs and distinguishes open work from completed work without exposing the successor or private Todo text. When other linked work remains with the original receiver, the handoff action calls for a progress result with remaining work. Unavailable evidence keeps the recovery action. The original return obligation stays open until the receiver reports the final conclusion. The current assignee can take a newly addressed request linked to the same Todo. The Todo owner grants takeover after expiry and rejects the old lease's completion attempt. The successor validates the actual artifact before completion, while the requester reviews the result before consuming it. [File and SQLite Goal regression](../../../tests/control_plane/test_peer_lease_handoff.py)
 
+An installed macOS App rehearsal used the existing hard-lease Todo entry points
+with each of the File and SQLite Goal providers and a SQLite peer mailbox. The
+bound receiver accepted the request, linked the existing Todo and was terminated.
+The replacement's claim was rejected before the 18-second lease expired. After
+expiry, it took the same Todo at the next lease epoch. The old witness failed
+completion against a valid artifact while the new lease and open Todo remained
+intact. The replacement's own completion required the independent artifact
+validator to pass.
+
+On restart, the former receiver read the handoff on the original request and
+returned it through its own route. The replacement returned the verified artifact
+digest through its separately addressed request. The requester checked the
+artifact and consumed both results with the matching Turn tokens. It then reported
+to the original App Turn while the peer SQLite directory was suspended. The App
+was terminated between transcript append and receipt settlement. Both runs
+recovered one original message and two terminal peer receipts. The fixture used
+real CLI, Codex app-server, MCP and the App HTTP surface with synthetic local
+inference and a registry that supports the hard-lease commands.
+
+## Evolution of the team runtime
+
+The default local team uses SQLite for new Core peer mail. A peer exchange starts with an explicitly addressed request. Registered identity, current Goal authority and the original return destination govern the exchange. An idle Agent can pick up its pending request after reconnect. Work that needs an exclusive claim uses the existing Todo and lease owner. A result is evidence for the requester's acceptance decision. Reading, deferring or receiving it leaves that decision open.
+
+| Sequence | Default behavior to deliver | Evidence required |
+|---|---|---|
+| R3 · Keep a two-Agent exchange reachable | Page outstanding results from the ordinary Inbox. The cursor binds the runtime, exact Goal when present, requester, and current Turn when known. Continue without confirming earlier results. A new Turn starts a fresh scan so deferrals remain eligible. | With more than 20 results in the live backlog, the CLI and MCP can read the tail without consuming the head. The same Turn resumes its original cursor after the MCP process restarts. A foreign requester or a later Turn cannot reuse the old cursor. |
+| R2/R3 · Adopt, resume and return real work | Keep mailbox delivery, Todo ownership and independent acceptance separate. Bind adoption to the approved request revision and actual dependency artifacts. Continue the same commitment after reconnect. Recover an expired claim through the existing lease owner, with a stale holder fenced out. Wake only the registered bound receiver when its execution authority and scheduler budget permit. Coalesce duplicate wake signals and reconcile missed signals by readback. | Two Agents deliver dependent artifacts across a restart and a correction. Exercise a competing claim, a stale result, Stop, rejected or deferred work and original-route return. Show who independently accepted the artifact and whether manual restatement was needed. |
+| R7 · Qualify one runtime under load | Make both inbox queries advance in bounded batches, using the recipient and live work state to avoid scanning completed history. Remove compatibility I/O from hot paths once the corresponding read and restore paths qualify. Retain short SQLite transactions and meter wake and work admission at the existing scheduler. Shrink the Goal lock only where commit-time authority remains fenced. | Compare 2, 10, 30 and 100 active Agents under fixed and growing backlog. Record pending-to-adoption latency, result-to-acceptance latency, Goal-lock and SQLite writer waits, throughput, backlog growth, duplicate effects and human interventions. Keep limits per target device and workload. |
+| R5/R7 · Qualify additional hosts | Give each independent team or Goal ownership domain one authoritative runtime. Hosts submit to that authority using the original operation key. Bound retry during disconnect. Introduce shared storage or partition independent teams when the measured write or availability limit justifies it. Require fencing and an explicit recovery procedure before enabling failover. | Lose and restore a host during delegation and return. Prove that a stale claimant cannot write, the recovered owner can resume and a reconnect cannot produce a second protected side effect. Keep external delivery verification against the original frozen route. |
+
+The ordinary Core CLI and MCP use the existing adoption and consumption rules when paging. An ordinary read in a bound Turn records the receipt for `consume_peer_result`. If the focused result reader has already issued a read token for that result and Turn, an ordinary read returns the same token. Automatic work acceptance, broader backlog queries, host wake and fleet capacity have separate acceptance criteria. Packaged App and Lark journeys need their own readback and recovery evidence before promotion. [Core roadmap and milestones](loopx-overall-roadmap-v0.md#r7-hundred-agent-qualification)
+
+A receiver resuming a known request uses `read_context(request_id=<id>)` or
+the CLI's `manager-inbox read --request-id <id>`. Both select the same addressed
+entry and receipts after rechecking the current Goal and Agent. Use cursors to
+discover pending work. A known request can be read after an MCP restart even
+when it falls beyond the first page.
+
+In a local installed build with 120 pending SQLite requests, selecting the
+last request took one MCP call, with a 21.2 ms median across five warm reads.
+Reaching that same request through ordinary pagination took six calls and a
+276.6 ms median over five interleaved runs. The receiver recovered its original
+adoption after restarting the MCP process. A different Agent was denied that read.
+
+### Requester Inbox at 100,000 results
+
+A local rehearsal used the same 100,000 results and 99,900 terminal consumption receipts across File and SQLite. The 100 pending results followed the history in operation order. Both layouts retained the original routing and compatibility records. The ordinary requester Inbox on File reached its response deadline on three independent CLI reads. No File latency percentile was available. On SQLite, six warm CLI reads completed at 1.72/3.25 s p50/p95. Five pages returned all 100 expected result identities in order.
+
+On that SQLite store, three successive bound MCP stdio processes exercised restart and acknowledgement. The replayed read in the same Turn returned the original read token. A terminal acknowledgement added exactly one SQLite consumption receipt. After restarting again, the repeated acknowledgement replayed and the next page returned the first 20 remaining results in order.
+
 ## Failure acceptance
+
+The standalone Core distribution ships the Antigravity Language Server RPC, trajectory paging and host error contract used by the watchdog. Workspace uses the same transport and keeps the existing error import available.
+
+Where a bound Antigravity watchdog is active, it checks the addressed Agent's mailbox when the conversation is idle and asks Core for scheduler admission. With pending mail, a Language Server restart and an inbox wake use the same durable reservation. One wake may be in flight per conversation. A successful send response or an exact Host receipt resolves it against the original Goal and Agent. A lost or malformed response, an empty trajectory, and changes to pending mail leave the attempt open for verification. A connection refused before the request reaches the Host releases the reservation for a later admitted attempt. The ordinary Inbox remains readable on reconnect. [Antigravity watchdog](../../../loopx/hosts/agy/host_runtime.py)
+
+The watchdog resolves its registry and runtime through the same rules as the CLI, including `@host-global`. It uses the same project registry reader as Core collaboration, including `source_session_v1`. Every new wake, including restart and idle recovery, requires a current conversation binding to a registered Agent whose Goal permits continuation. Once admitted, re-read the Inbox under the conversation wake lock and recheck the binding before reserving the send. Pending mail that arrived during admission is covered by the same reservation. Existing in-flight attempts can still be reconciled against their saved scope after a binding changes.
+
+An ambiguous wake checks the latest Host steps and advances one historical page per tick. It saves the scan position with the original reservation and applies the observation only if that reservation is still current. Read failures leave the position unchanged. This lets the watchdog find an exact original receipt outside the latest 128 steps while the trajectory grows. The provider's lack of a matching receipt leaves the original attempt pending. A loopback Host test recovers a receipt behind multiple pages and sends the next wake once.
+
+A failed or unreadable scheduler observation leaves new mail pending and creates no wake reservation. A later tick can retry admission against the same Inbox. The `source_session_v1` registry supports lifecycle readback. Its generic governed scheduler continues to refuse execution for that profile.
+
+Two installed Core rehearsals used a real SQLite mailbox and scheduler with a loopback Antigravity Language Server. A committed the request while B's host was offline. Once the bound conversation was idle and reachable, the next watchdog tick woke it without a resend. One run received the send acknowledgement. In the other, a malformed acknowledgement left a pending wake until a new watchdog process read the exact Host receipt. Each run sent one wake, carried the original request through adoption and return, and recorded one terminal consumption in A's original Turn. The loopback exercises the Host protocol and scheduler. A live Antigravity client and model-driven follow-through still need qualification.
+
+The watchdog saves opaque, scoped signal keys with the original wake attempt and promotes them only on confirmed delivery. An Inbox observation covered by the retained wake receipts adds no new Inbox wake, even when some previously visible results are temporarily absent. Newly observed mail can still wake the Agent while another result is unavailable. A confirmed empty Inbox clears the matching deduplication keys, and older receipts without keys use the existing page digest. The existing eight-delivery history bounds this suppression window.
 
 | Injection | Required observation after restart |
 |---|---|
@@ -95,6 +175,8 @@ Inbox opens the existing SQLite database even when recording a read receipt. Pee
 
 When the database opens and SQLite fails during Inbox storage operations, the error directs the caller to check space and storage access. An installed Core rehearsal filled a disposable local volume containing only the mailbox database. Publication, result submission, recording two result-read receipts and terminal acknowledgement all failed without changing their durable rows. Freeing space let the same bound MCP session record both receipts. Replaying the original acknowledgement preserved its read token and produced one terminal receipt. Integrity and foreign-key checks passed.
 
+An installed Core 2.4.2 rehearsal gave two Goals separate SQLite mailbox directories on one host. The affected runtime had one committed result and a saved read token. With its entire mailbox directory parked and the initialization marker still present, fresh CLI publication and bound MCP read both required recovery. They created no replacement database. The other runtime completed publication, adoption, result return and terminal acknowledgement during the outage. Restoring the original directory let the affected requester reopen the same Turn, recover the same read token and acknowledge the original result once. Each database passed integrity and foreign-key checks and held one terminal receipt.
+
 ## Migration and rollback
 
 SQLite publication records the initialization marker before committing a request. The first Python write through the upgraded runtime also records it for existing SQLite stores, including a result returned for an already published request. Include that marker with a cold manager-context backup. A successful reverse export removes it from the File output. Recovery after loss of the entire runtime requires an independent backup that includes the database and its companion state.
@@ -107,6 +189,12 @@ Each identifiable local return route must match a sender operation in the conver
 Routes owned by an original conversation keep their File records when the persisted sender operation has the same conversation recipient.
 
 An offline macOS rehearsal of the composed local mailbox converted 10,140 synthetic requests and 10,040 results, including 40 unconsumed results. Import took 291 seconds and reverse export took 132 seconds. The upgraded reader resumed the File cursor, then recorded a new terminal consumption. The earlier File reader resumed the SQLite cursor after restoring the export. Canonical comparison covered 80,580 original File records and verified the new consumption and updated read receipts. Both source snapshots retained their original contents. A separate 268-request rehearsal exercised the new route audit in the composed converter.
+
+The SQLite cold-copy candidate restored 100,000 completed requests and 100 pending requests from a 509 MB synthetic database on a local memory-backed volume in 62.4 seconds. All 100,100 request rows, 100,000 results and their terminal receipts matched the source. The source database digest was unchanged. SQLite integrity and foreign-key checks passed. Five ordinary Core CLI invocations returned the original 100 pending IDs in order, at 335–422 ms per invocation. An exact read still returned a settled historical request. The fixture held most historical records only in SQLite. Disk-backed backup and production cutover still need qualification. [Cold-copy candidate](https://github.com/loopx-project/loopx/commit/15a2d62004d23d07c05c45bb70298cba4e1bdf02)
+
+On the restored copy, the receiver adopted one original pending request and returned a conclusion through the Core CLI. The requester read it over bound MCP, restarted the client, and recovered the same token in the original Turn. Another Turn could not consume the result. Acceptance and its replay left one terminal SQLite receipt, and the next pending-result read was empty.
+
+Four alternating cold copies of the same synthetic snapshot took 67.9 and 84.0 seconds before validating every request and retained receipt, and 75.4 and 95.1 seconds with that validation. All copies produced identical canonical rows and receipts. The median rose from 75.9 to 85.2 seconds in this two-pair test. These timings cover offline copy and reconstruction on the memory-backed volume. [Previous converter](https://github.com/loopx-project/loopx/commit/dc40e39772a4aec17ee56ed7eeb4ec41c10512b6)
 
 Before the first SQLite write, revert the selector directly. Afterwards, fence writers again and reverse-export changes, including unverified send attempts. Verify that the old reader can resume from those exact states before switching back. If export cannot represent a state or parity fails, stay paused and recover from the database. Restoring a stale backup would discard new mail.
 
@@ -209,7 +297,13 @@ Bound requester result reads also resolve the runtime revision before entering t
 
 Follow-up comparisons used bound MCP exchanges against the same 100,000 closed and 100 pending requests. The installed compositions used SQLite 3.54.1 in both drivers, FULL synchronization and a 5 ms Goal lock polling interval. The test driver added no retries.
 
-Preparing the runtime revision before the Goal guard for assessment, return and consumption reduced the instrumented hold p95 for those three operations from 48, 59 and 82 ms to 24, 33 and 44 ms. Two short rollback-journal pairs with six busy Agent pairs completed 24 quieter exchanges each. Quieter round-trip p95 went from 291 to 243 ms and from 246 to 258 ms. At 12 busy pairs, both rollback-journal arms completed 120 quieter exchanges, with p95 rising from 263 to 429 ms and hot-team completions falling from 7.66 to 5.92 per second during the quiet window. In the first WAL pair both arms completed 120, at 297 and 470 ms p95. In reverse order the preparation arm completed 120 at 481 ms p95 and the reference stopped at 50 on a hot Goal lock timeout. The default write paths resolve the runtime revision on demand within the logical request.
+Preparing the runtime revision before the Goal guard for assessment, return and consumption reduced the instrumented hold p95 for those three operations from 48, 59 and 82 ms to 24, 33 and 44 ms. Two short rollback-journal pairs with six busy Agent pairs completed 24 quieter exchanges each. Quieter round-trip p95 went from 291 to 243 ms and from 246 to 258 ms. At 12 busy pairs, both rollback-journal arms completed 120 quieter exchanges, with p95 rising from 263 to 429 ms and hot-team completions falling from 7.66 to 5.92 per second during the quiet window. In the first WAL pair both arms completed 120, at 297 and 470 ms p95. In reverse order the preparation arm completed 120 at 481 ms p95 and the reference stopped at 50 on a hot Goal lock timeout. Assessment and result submission resolve the runtime revision on demand within the logical request.
+
+For a peer result consumed through bound MCP in an exact Goal, prepare that revision before the Goal guard. The guarded path still checks the current Goal, result identity and Turn read token before recording consumption. Two alternating source comparisons on the indexed-receipt composition used 30 active Agents in one Goal, a quiet pair on the same SQLite database, and the same 23-second schedule with a peak of 14 hot requests per second. Moving only consumption preparation brought hot offer-to-consumption p95 from 7.45 to 4.01 seconds and from 6.78 to 3.70 seconds. Both variants completed all 182 hot and 23 quiet exchanges per trial with one verified terminal receipt per request.
+
+An instrumented Core 2.4.2 run used one SQLite v3 database with 100 parked requests, a 1,000-Agent hot Goal with 15 active pairs, and a second Goal with one quiet pair. Two independent callers completed all 182 hot and 23 quiet exchanges. Hot Goal acquisition p95 was 1,057 ms for publication, 847 ms for Inbox reads and 1,093 ms for result reporting. Marker-file sync was at most 0.07 ms p95. Inbox used two guarded calls per hot exchange, with 47.5 ms p95 per native call inside the guard. Result reporting resolved the runtime revision inside the guard at 29.6 ms p95.
+
+Four alternating trials on that snapshot moved only result reporting's revision lookup before the guard. The two paired hold p95 values fell from 69.9 to 65.4 ms and from 94.8 to 84.5 ms. The first pair completed every exchange, and hot offer-to-consume p95 rose from 25.60 to 29.31 seconds. In the reverse-order pair the baseline completed 182 hot exchanges. The prototype completed 173 after a Goal lock timeout on consumption stopped one lane. Quiet p95 rose from 615 to 681 ms and from 737 to 1,726 ms. A fresh bound client consumed the one committed outstanding result with its original request ID and Turn token. SQLite retained the preceding 212 terminal receipts and passed integrity and foreign-key checks in every trial. Qualify a repeatable full-cycle gain before enabling report preflight by default.
 
 A separate prototype skipped the synchronous receiver File view for newly published SQLite requests. The control and prototype completed all 24 quieter exchanges at six active pairs and all 120 at twelve pairs. The prototype created zero receiver File views for new requests and the completed runs verified the original pending IDs, history digest, foreign keys and one terminal consumption per result. Round-trip p95 went from 828 to 851 ms in the short pair and from 756 to 819 ms in the long pair. These runs qualify the exercised SQLite send, read, adopt, return and consume path with database-only receiver entries. The prototype needs an end-to-end capacity gain and compatibility coverage for request revision and cold downgrade before a default change.
 
@@ -314,9 +408,82 @@ Rates and percentiles are medians of the three trial summaries. The nine busy re
 
 A separate caller-side experiment admitted at most four of the eight pairs at once within a single Goal. Each run completed 128 exchanges. At eight active pairs, throughput was 7.59 and 8.12 exchanges per second. With the four-pair limit it was 6.53 and 7.33. End-to-end p99 including caller queue time moved from 1.95 to 2.92 seconds in the first comparison and from 2.39 to 1.60 seconds in reverse order. Every run verified one terminal consumption per original request. Keep the current default concurrency until an admission policy shows a repeatable benefit with queue time and total completion rate included.
 
+### Burst and drain with receipt-writer timing
+
+The same installed Core 2.4.2 candidate and SQLite snapshot backed one uninstrumented run and one run with timing probes. A Goal with 1,000 registered Agents used 15 active pairs, with a separate quiet pair on the shared SQLite file. Both retained 100 unrelated pending requests, rollback journaling and FULL synchronization. The hot arrival rate was 6 exchanges per second for 25 seconds and 14 per second for 15 seconds. The quiet pair offered one per second. Both runs completed all 360 hot and 40 quiet exchanges, with one matched terminal receipt per result and clean SQLite integrity and foreign-key checks.
+
+In the uninstrumented run the hot and quiet end-to-end p95 values were 28.7 seconds and 411 milliseconds. At the end of arrivals 169 hot exchanges remained outstanding, 15 of them already published. The backlog drained in 28.9 seconds. In the run with probes, hot Goal fence admission and protected work measured 1,193 and 42 milliseconds p95. The Python writer measured 0.01 milliseconds p95 for `BEGIN` and 4.01 for commit. The TypeScript result receipt writer measured 0.01 milliseconds p95 for `BEGIN IMMEDIATE`, 0.56 for commit, and 0.97 from successful begin through transaction end. One TypeScript commit returned SQLite busy, rolled back and was retried successfully. Under this load, the priority is caller queueing and Goal fence admission. Retain FULL synchronization while qualifying shared admission with end-to-end backlog age and drain time.
+
+An earlier diagnostic attempt recorded 13 Goal fence admission failures and lacked a usable end-to-end timing summary. Its database retained 109 committed requests beyond the 100-request seed, including 105 terminal receipts. Fresh installed MCP clients completed the four pending requests without publishing them again, reused the one previously issued read token and verified that all 105 earlier receipts stayed intact.
+
+### Admission across independent callers
+
+Two independent caller processes drove 12 and 3 active pairs in the same hot Goal. Each run used the same installed Core, SQLite snapshot, arrival schedule and separate quiet Goal as above. In the alternating comparison, each caller had four places with at most one publication, or both shared eight places with at most two publications. Two later trials admitted one hot mailbox call at a time. The permits covered individual mailbox calls, leaving Agent work outside admission.
+
+| Hot admission | Hot completions out of 360 per run | Hot p95 / drain, complete runs | Quiet p95 |
+|---|---:|---:|---:|
+| Four places per caller | 360 / 360 | 29.8–52.5 s / 30.5–54.3 s | 426–456 ms |
+| Eight shared places | 314 / 348 | — | 853–1,747 ms |
+| One shared place | 360 / 360 | 23.2–33.4 s / 24.0–33.9 s | 213–363 ms |
+
+All six runs completed the 40 quiet exchanges. Each terminal receipt matched its original Turn. The two eight-place runs hit two and three Goal fence deadlines. Fresh clients inspected the released holders and completed all five committed requests on their original identities, retaining one existing read token and every earlier receipt. Another 53 scheduled exchanges remained queued before publication.
+
+One shared place is a candidate for qualification. The two follow-up runs took place after the alternating comparison, and the hot latency ranges overlap. In a separate failure probe, killing the caller disconnected its socket and let the test gate issue a second permit while the original Core guard was still live. A production admission owner must keep the place until it can reconcile that underlying operation, including after restart. Qualification covers this failure case and the end-to-end latency budget.
+
+The receipt-writer candidate hands the Goal fence to the last native Inbox effect before it can write a read receipt. If the caller stops waiting, a live native claimant keeps the fence through its transaction. If the native writer dies before commit, the next owner can recover the abandoned fence and SQLite rolls back the incomplete receipt. Recovery must reuse the original Turn and leave exactly one terminal receipt. This change covers the fence inside Core. Shared admission across independent callers still requires end-to-end qualification.
+
+A rebuilt Core 2.4.2 candidate passed these fault checks over the real MCP entrypoint. The next Goal owner waited until commit when the caller was killed or timed out, and a fresh client reused the original Turn's read token. Killing the native writer at COMMIT left no partial receipt. A fresh client recovered the same request while the old MCP process remained alive. All three cases ended with one terminal receipt and clean SQLite integrity and foreign-key checks.
+
+One repeat of the same two-caller load with the rebuilt candidate and the experimental single place completed all 360 hot and 40 quiet exchanges. Hot p95 was 26.7 seconds, quiet p95 was 283 milliseconds, and the hot backlog drained in 27.4 seconds. Each completion had a matching terminal receipt, and all 100 unrelated pending requests remained intact.
+
+Another paired run held the installed Core and load schedule fixed, comparing ordinary Goal fence acquisition with a prototype kernel queue immediately before the same fence. Both arms called Core directly and completed 360 hot and 40 quiet exchanges. With the queue, hot p95 rose from 16.6 to 19.2 seconds, hot drain from 16.9 to 19.3 seconds, and quiet p95 from 303 to 340 milliseconds. The prototype also passed the caller-exit fence probe. With higher latency in this sequential pair, the added queue remains experimental.
+
+### Publication and acknowledgement across process exit
+
+A Core 2.4.2 wheel combining the receiver index, cold conversion and native receipt-fence candidates repeated the three receipt-fence fault checks. Two additional MCP trials stopped the sender before publication committed and after commit before its response. The receiver saw zero and one requests respectively after restart. Retrying with the original operation key left one request and one terminal receipt in each trial.
+
+Another trial stopped the requester after SQLite committed consumption, before it wrote the File view. A fresh MCP process in the original Turn replayed the acknowledgement and restored the File receipt. A different Turn and a wrong read token were each rejected. The worker returned its first finding through MCP and a later update through the CLI. The pending update kept its read token through a cold File rollback. After consuming it in File and importing back into SQLite, both acknowledgements replayed, the Inbox showed no pending returns, and both terminal receipts matched the original Turn. The cold export preserved the source SQLite bytes, and the upgraded mailbox passed integrity and foreign-key checks.
+
+### Acknowledging an addressed local result
+
+The local acknowledgement candidate opens the supplied request and result key directly. It checks the result identity, current Goal authority, requester, Turn and read token before acknowledging. Result updates still verify their publication chain. Terminal replay preserves the original receipt. [Addressed acknowledgement](https://github.com/loopx-project/loopx/pull/10466)
+
+Two alternating comparisons exercised bound stdio MCP against one local SQLite mailbox with rollback journaling and FULL synchronization. In each run, two agents published, adopted, returned and read one result before the test seeded the sibling keys. With 25,000 synthetic sibling keys in the same request, first consumption took 178–203 ms on the reference and 19–21 ms with the candidate. Warm replay p95 over 25 samples per run changed from 184–200 ms to 14–20 ms. With zero siblings, warm p95 was 12–16 ms on the reference and 13–19 ms with the candidate. Each run rejected a wrong token and preserved one byte-stable terminal receipt, with SQLite integrity and foreign-key checks passing. The timing covers acknowledgement of the first conclusion for one request. Sustained shared-store capacity requires its own comparison.
+
 ### Recovery after a local mailbox lock deadline
 
 The CLI and collaboration MCP tools surface the existing `lock_acquire_timeout` code and the lock owner's recovery mode. The local CLI includes the operator incident. The agent-facing MCP error carries the recovery action and retry mode. In a real CLI and stdio MCP run, a held Goal lifetime guard made both publication calls time out before any request was recorded. After release, the original operation key published one SQLite request and replayed the same ID.
+
+
+### Shared admission with 50 active pairs
+
+One installed Core 2.4.2 build included the receiver indexes, cold conversion, native receipt fence and [single-snapshot publication preflight](https://github.com/loopx-project/loopx/pull/10459). Two independent callers drove 40 and 10 active pairs in one hot Goal with 1,000 registered Agents. A separate quiet Goal shared the SQLite mailbox. Both trials scheduled 800 hot and 75 quiet exchanges over 75 seconds, with rollback journaling and FULL synchronization. The test-only shared policy allowed eight simultaneous hot mailbox calls and at most two new publications.
+
+| Hot admission | Hot consumed before recovery | Hot committed and pending | Quiet consumed |
+|---|---:|---:|---:|
+| Uncapped | 392 / 800 | 27 | 75 / 75 |
+| Eight shared places | 723 / 800 | 39 | 75 / 75 |
+
+Counts exclude warmup and 100 independently seeded pending requests. In the uncapped trial, 34 calls hit a Goal lifetime fence deadline. The affected pairs stopped offering further work. The shared-places trial reached the harness deadline while both callers were still waiting for admission. Its counts come from SQLite after shutdown. Both stores passed integrity and foreign-key checks. Fresh bound MCP clients recovered all 27 and 39 pending requests with their original operation keys. They reused three and five existing Turn read tokens and preserved all 518 and 849 earlier terminal receipts, including warmup. Each recovered request had one terminal receipt. The 100 independent pending requests remained intact in each store.
+
+In a later instrumented eight-place trial, startup and warmup finished before the arrival timer began. All 800 hot and 75 quiet exchanges completed with matching terminal receipts, and the 100 independently seeded requests remained intact. Hot offer-to-consumption p95 was 30.2 seconds and the backlog drained 29.4 seconds after arrivals ended. Quiet p95 was 235 milliseconds. Hot admission wait p95 was 1.31 seconds for new publication calls and 1.15 seconds for existing work. Inside Core, hot Goal fence acquisition p95 was 417 milliseconds, time holding the fence was 24.7 milliseconds, and the observed Python SQLite commit p95 was 0.88 milliseconds. That commit span does not cover the native read-receipt transaction.
+
+A later trial with runtime instrumentation disabled completed all 800 hot and 75 quiet exchanges. Hot p95 was 96.3 seconds, drain took 96.3 seconds, and quiet p95 was 1611 milliseconds. Both completed trials used the same wheel and arrival schedule.
+
+Prioritize queuing and the number of hot Goal fence acquisitions in the next comparison. Repeat without runtime instrumentation, track oldest work including prepublication waits, and retain the earlier incomplete trial. Keep eight shared places experimental and preserve the current SQLite durability profile and Goal fence while qualifying the next candidate.
+
+### One versus two shared admission places
+
+Two independent caller processes drove 15 active pairs in one 1,000-Agent Goal. A separate low-load Goal shared the same local SQLite mailbox. Four alternating runs used one installed Core 2.4.2 wheel, rollback journaling, FULL synchronization and the same 100 parked requests. Hot offers ran at six per second for 25 seconds, then 14 per second for 15 seconds. The quiet Goal offered one per second. The caller-side prototype allowed either one or two hot mailbox calls in flight across both callers. Both settings allowed at most one hot publication at a time.
+
+| Run order | Shared places | Hot end-to-end p95 | Quiet end-to-end p95 | Hot drain after arrivals | Hot offers pending before commit at arrival stop |
+|---|---:|---:|---:|---:|---:|
+| 1 | 1 | 22.0 s | 211 ms | 22.4 s | 115 of 127 outstanding |
+| 2 | 2 | 32.7 s | 1,018 ms | 33.2 s | 173 of 183 outstanding |
+| 3 | 2 | 13.5 s | 321 ms | 13.4 s | 102 of 114 outstanding |
+| 4 | 1 | 13.6 s | 199 ms | 14.7 s | 97 of 110 outstanding |
+
+Each run completed all 360 hot and 40 quiet exchanges without timeouts. The independent SQLite audit matched 416 unique terminal receipts including warmup, preserved all 100 parked requests, and passed integrity and foreign-key checks. Most unfinished hot offers had yet to commit when arrivals stopped. Two places gave similar hot latency in the reversed comparison and worse hot latency in the first. Quiet p95 rose in both comparisons. Keep shared admission experimental. Qualification still needs a production owner that reconciles in-flight operations after caller exit and a sustained workload that meets the quiet team's latency budget.
 
 ### Growth beyond a single runtime
 

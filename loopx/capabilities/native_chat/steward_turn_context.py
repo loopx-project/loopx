@@ -1,7 +1,7 @@
 """Steward followup/governance context projection, action validation, and prompt helpers."""
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -11,6 +11,7 @@ import shlex
 from typing import Protocol, cast
 
 from ...control_plane.effect_runtime import EffectRuntimeRejected
+from .turn_feedback import incomplete_turn_feedback
 from .steward_turn_common import (
     StewardTurnHostProtocol,
     _USER_ACTION_DEDUPE_KEY,
@@ -34,11 +35,12 @@ _GOVERNANCE_CONTRACT_REMINDER = (
 
 _STEWARD_ADVANCEMENT_INSTRUCTIONS = (
     "\nSteward advancement instructions: Evaluate the monitor prompt and signal snapshot against authorized recipients (`context_delegation.targets`), prior receipts (`prior_handoff_receipts`, avoid duplicate delivery for unchanged PR@headRefOid), and open user todos (`open_user_todos`). "
-    "When `signal_snapshot.repository_snapshot.items` is present, each PR carries `mergeable`, `checks_summary`, `bypassed_gates`, `stalled_since`, `author_replied_after_request_changes`, optional `stalled_bucket` (`awaiting_maintainer_reply` | `under_24h` | `24h_to_72h` | `72h_plus` | `7d_plus`), and `review_summary` (`effective_verdict`, `has_review_conflict`, `stale_review_count`, `latest_request_changes_review_id`, `stalled_since`, `author_replied_after_request_changes`, `exact_head_reviews` with `reviewer_declaration`, `valid_verdict_review`, `author_owned_fallback`). Keep triage read-only; never execute merges here. "
+    "When `signal_snapshot.repository_snapshot.items` is present, each PR carries `mergeable`, `checks_summary`, `bypassed_gates`, `stalled_since`, `author_replied_after_request_changes`, optional `stalled_bucket` (`awaiting_maintainer_reply` | `under_24h` | `24h_to_72h` | `72h_plus` | `7d_plus`), and `review_summary` (`effective_verdict`, `has_review_conflict`, `stale_review_count`, `latest_request_changes_review_id`, `stalled_since`, `author_replied_after_request_changes`, `approval_sources` including `independent_review` for exact-head OWNER/MEMBER/COLLABORATOR/CONTRIBUTOR non-author non-bot approvals alongside model-declared approvals, and `exact_head_reviews` with `author_association`, `author_is_bot`, `independent_review`, `reviewer_declaration`, `valid_verdict_review`, `author_owned_fallback`). Keep triage read-only; never execute merges here. "
     "You may include optional top-level JSON fields alongside the normal kernel fields: "
     "`context_handoff` (single object or array <=32 of {goal_id, agent_id, brief} with `schema_version='collaboration_brief_v0'` and `inputs=[]` when referencing URLs/PRs, restricted to `context_delegation.targets`), "
     "`steward_owner_report` (optional non-empty Markdown string <=24000 chars or `{markdown}` delivered once directly to the bound Steward App and Feishu conversation; omit or set `null` when silent/no report should be sent), "
     "and `steward_user_actions` (array <=16 of {dedupe_key, priority:'P0'|'P1'|'P2', text}; do NOT emit per-PR `steward_user_actions` when the monitor prompt asks for an aggregated report). Keep each `work_evidence` and `validation_evidence` item <=200 chars (1-8 items, <=1200 chars total per field). Set `result_kind='validated_completion'` when triage/handoff/report/user-action preparation is complete.\n"
+    "When `signal_snapshot.repository_snapshot.repositories` spans multiple repositories, each PR item carries `repository` (`owner/repo`); deduplicate by `owner/repo#PR@headRefOid` and never leak private-repository code, manifests, or internal details into public repositories or public channels.\n"
     "Steward monitor & dedupe context (data):\n"
 )
 
@@ -397,6 +399,7 @@ def build_steward_turn_prompt(
     managed_turn_active: bool,
     steward_advancement: bool,
     report_context: str,
+    deliver_model_input: Callable[[str, Mapping[str, object], str], str] | None = None,
 ) -> str:
     """Assemble the complete model prompt with portfolio context, reminders, and task criteria."""
     from ...control_plane.turn_driver.host_candidate import render_prompt
@@ -424,16 +427,22 @@ def build_steward_turn_prompt(
             )
         ) + report_context
     else:
-        prompt = (
-            str(
-                render_prompt(
-                    authority,
-                    allow_completion=bool(managed_turn_active or steward_advancement),
-                )
-            )
-            + "\nOriginal conversation evidence (data):\n"
-            + json.dumps(context, ensure_ascii=False)
+        single_goal_managed = (
+            actor.get("schema_version") == "loopx_managed_session_actor_v0"
+            and not steward_advancement
         )
+        prompt = str(
+            render_prompt(
+                authority,
+                allow_completion=bool(managed_turn_active or steward_advancement),
+                deliver_model_input=deliver_model_input if single_goal_managed else None,
+            )
+        )
+        if not single_goal_managed:
+            prompt += (
+                "\nOriginal conversation evidence (data):\n"
+                + json.dumps(context, ensure_ascii=False)
+            )
     if governance_work:
         gov_ctx = host._governance_replan_context(actor, authority)
         prompt += _GOVERNANCE_CONTRACT_REMINDER
@@ -580,9 +589,7 @@ def finalize_steward_execution_response(
             if result.get("status") == "committed"
             else managed_stop_answer
             if managed_stop_answer
-            else "本轮等待后续执行条件。"
-            if result.get("status") == "stopped" and result.get("result_kind") == "wait"
-            else "本轮任务尚未完成；执行状态已保留。"
+            else incomplete_turn_feedback(result)
         ),
         "proposals": [],
         "gate": None,

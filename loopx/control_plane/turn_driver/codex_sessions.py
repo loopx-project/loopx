@@ -44,7 +44,7 @@ class _SessionBindingChanged(ValueError):
 def _host_session_schema(host: str) -> str:
     if host == "codex-cli":
         return CODEX_CLI_SESSION_SCHEMA_VERSION
-    if host in {"dsh", "oar"}:
+    if host in {"dsh", "oar", "ark-managed-agent"}:
         return MANAGED_CLI_SESSION_SCHEMA_VERSION
     raise ValueError("unsupported managed session host")
 
@@ -748,10 +748,11 @@ def codex_session_profile_digest(
     ``config_bytes`` compares inert captured settings at their qualified guest
     paths. It does not install them or admit a changed active-session profile.
     """
+    home = home.expanduser().resolve()
     config = home / "config.toml"
     profile = {
         "workspace": str(project.resolve()),
-        "codex_home": str(home.expanduser().resolve()),
+        "codex_home": str(home),
         "codex_bin": str(Path(codex_bin).resolve()),
         "model": model,
         "reasoning_effort": reasoning_effort,

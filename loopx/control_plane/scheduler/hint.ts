@@ -462,8 +462,16 @@ function selectedProfile(request: JsonObject, arbitration: JsonObject): HintProf
     profile = {...profile, cli_limit: null, claude_limit: null};
   }
   if (disposition === "human_gate" || disposition === "monitor_wait") profile = boundedMonitorProfile(profile, payload, request);
-  if (disposition === "active_work") profile = {...profile, advance: arbitration.mode === "capability_bridge_repair"
-    && jsonObject(jsonObject(payload.interaction_contract)?.agent_channel)?.delivery_allowed === false};
+  if (disposition === "active_work") {
+    const agent = jsonObject(jsonObject(payload.interaction_contract)?.agent_channel);
+    if (agent?.delivery_allowed === false && agent.selection_required === true) {
+      // Keep this wake actionable, but slow future wakes while binding is unchanged.
+      profile = {...profile, advance: true, reset: {cadence_class: profile.cadence_class, selection_required: true},
+        reason: "the current wake requires an explicit choice; back off future wakes while delivery remains unbound"};
+    } else {
+      profile = {...profile, advance: arbitration.mode === "capability_bridge_repair" && agent?.delivery_allowed === false};
+    }
+  }
   if (disposition === "quiet_wait" && arbitration.reason_code === "blocked_wait") profile = {...profile,
     reason: "the receipt-owned retry is pending; recheck its original due time and current admission gates without waiting on the non-blocking user notice"};
   if (disposition === "agent_scope_wait" && arbitration.scheduled_recheck_after_seconds != null) {

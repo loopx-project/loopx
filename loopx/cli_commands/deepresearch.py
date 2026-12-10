@@ -91,7 +91,9 @@ def register_deepresearch_command(
         help="Bounded deep-research loop: packet-driven expeditions, evidence ledgers, "
         "citation-auditable report (/loopx-deepresearch).",
     )
-    actions = parser.add_subparsers(dest="deepresearch_action", metavar="{start,status,add-source,add-subquestion,resolve-question,report}")
+    actions = parser.add_subparsers(
+        dest="deepresearch_action", metavar="{" + ",".join(_ACTIONS) + "}", required=True,
+    )
 
     def action(name: str, help_text: str) -> argparse.ArgumentParser:
         sub = actions.add_parser(name, help=help_text)
