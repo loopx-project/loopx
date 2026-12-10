@@ -178,7 +178,8 @@ jobs:
   chat-bundle-browser:
     needs: [changes, chat-bundle]
     if: needs.changes.outputs.frontend_tests == 'true' && !cancelled() && needs.chat-bundle.result == 'success'
-    runs-on: ubuntu-latest
+    # Pin to Ubuntu 24.04 until Playwright supports Ubuntu 26.04 (resolute) apt font packages.
+    runs-on: ubuntu-24.04
     # The packaged scenario catalog outgrew one 15-minute runner, so the
     # catalog is partitioned like dashboard-browser and the companion smokes
     # are spread across the shards. The aggregate needs every shard to pass.
@@ -517,7 +518,8 @@ jobs:
   dashboard-browser:
     needs: [changes, chat-bundle]
     if: needs.changes.outputs.frontend_tests == 'true' && !cancelled() && needs.chat-bundle.result == 'success'
-    runs-on: ubuntu-latest
+    # Pin to Ubuntu 24.04 until Playwright supports Ubuntu 26.04 (resolute) apt font packages.
+    runs-on: ubuntu-24.04
     timeout-minutes: 25
     strategy:
       fail-fast: false
