@@ -3,6 +3,7 @@ import {isDeepStrictEqual} from "node:util";
 import {BARE_SHA256_PATTERN, ENVELOPED_SHA256_PATTERN} from "../content_digest.ts";
 import {canonicalAuthoritySha256} from "../coordination/authority_store_codec.ts";
 import {EXECUTION_LOSS_CLOSEOUT_SCHEMA, isExecutionLossCloseout} from "./execution_loss_closeout_record.ts";
+import {SIDE_EFFECT_FREE_TURN_ARCHIVAL_SCHEMA, isSideEffectFreeTurnArchival} from "./side_effect_free_turn_archival_record.ts";
 
 import {
   isDeeplyFrozenReceiptLogRecords,
@@ -535,7 +536,7 @@ export async function readQuotaSettlementSnapshot(
   );
 }
 
-function indexedEvents(
+export function indexedEvents(
   snapshot: QuotaSettlementReadbackSnapshot,
   goalId: string,
   agentId: string,
@@ -1666,6 +1667,43 @@ function readQuotaSettlementFromRequest(
         "malformed_settlement_state");
     }
   }
+  const sideEffectFreeArchival = writebackRun !== null && (
+    writebackRun.classification === "side_effect_free_turn_archived" ||
+    writebackRun.side_effect_free_turn_archival !== undefined ||
+    writebackRun.side_effect_free_archival_commit !== undefined ||
+    jsonObject(writebackRun.blocked_retry)?.schema_version === SIDE_EFFECT_FREE_TURN_ARCHIVAL_SCHEMA);
+  if (sideEffectFreeArchival && writebackRun !== null) {
+    const archival = jsonObject(writebackRun.side_effect_free_turn_archival);
+    const commit = jsonObject(writebackRun.side_effect_free_archival_commit);
+    const bindingField = identity.binding_kind === "todo" ? "todo_id" : "replan_obligation_id";
+    const permittedRunFields = ["generated_at", "goal_id", "agent_id", bindingField, "turn_instance_id",
+      "settlement_identity", "classification", "delivery_outcome", "delivery_batch_scale", "delivery_boundary",
+      "progress_observation", "blocked_retry", "side_effect_free_turn_archival", "json_path", "markdown_path",
+      "side_effect_free_archival_commit", ...(request.owner.kind === "exact_source" ? ["goal_ref"] : [])];
+    if (!archival || !isSideEffectFreeTurnArchival(archival, identity.binding_kind, identity.binding_id)
+        || Object.keys(writebackRun).sort().join("|") !== permittedRunFields.sort().join("|")
+        || writebackRun.classification !== "side_effect_free_turn_archived"
+        || writebackRun.delivery_outcome !== "outcome_gap" || writebackRun.delivery_boundary !== "semantic_closeout"
+        || writebackRun.delivery_batch_scale !== "single_surface" || writebackRun.generated_at !== archival.observed_at
+        || archival.effect_id !== identity.effect_id
+        || archival.original_receipt_event_id !== heartbeatReceipt.event_id
+        || archival.observation_fingerprint !== jsonObject(writebackRun.progress_observation)?.fingerprint
+        || !isTurnScopedSettlementOutcome(writebackRun.delivery_outcome, writebackRun.progress_observation, identity.binding_id)
+        || !isDeepStrictEqual(writebackRun.blocked_retry, archival)
+        || !commit || Object.keys(commit).sort().join("|") !== ["schema_version", "request_sha256",
+          "original_receipt_sha256", "event"].sort().join("|")
+        || commit.schema_version !== "quota_side_effect_free_turn_archival_commit_v0"
+        || commit.original_receipt_sha256 !== canonicalAuthoritySha256(heartbeatReceipt)
+        || commit.request_sha256 !== canonicalAuthoritySha256({identity: settlementIdentityPayload(identity),
+          goal_ref: quotaGoalRef(request.owner), trigger: archival.trigger,
+          progress_observation: writebackRun.progress_observation})
+        || !isDeepStrictEqual(jsonObject(commit.event)?.details,
+          {settlement_effect_id: identity.effect_id, side_effect_free_turn_archival: archival})
+        || (writebackEvent !== null && !isDeepStrictEqual(writebackEvent, commit.event))) {
+      throw new EffectRuntimeRequestError("administrative side-effect-free Turn archival receipt differs from original admission",
+        "malformed_settlement_state");
+    }
+  }
   const accountingStarted = [writebackRun, writebackEvent, spendRun, spendEvent, supersedeEvent]
     .some((receipt) => receipt !== null);
   const closeoutStarted = accountingStarted || completionEvent !== null;
@@ -1689,7 +1727,8 @@ function readQuotaSettlementFromRequest(
         writebackRun.delivery_outcome,
         writebackRun.progress_observation,
         identity.todo_id,
-      )) || isAcceptedBlockedReplanWriteback(
+      )) || (identity.binding_kind === "autonomous_replan" && sideEffectFreeArchival)
+      || isAcceptedBlockedReplanWriteback(
         writebackRun, identity, semanticReplanGuard.selected_obligation_id,
       ));
   const retiredNoSpend = writeback.failure === null &&
@@ -1823,7 +1862,7 @@ function readQuotaSettlementFromRequest(
     settlement: bundle(settled, includeRecords),
     terminal_closeout: bundle(terminalCloseout),
     terminal_settlement: bundle(terminalSettlement),
-    progress: executionLoss && noSpendKind ? {...progress, no_spend: true} : progress,
+    progress: (executionLoss || sideEffectFreeArchival) && noSpendKind ? {...progress, no_spend: true} : progress,
     workspace_causality: workspaceCausality,
     semantic_replan_guard: semanticReplanGuard,
     writeback_run: includeRecords ? writebackRun : null,

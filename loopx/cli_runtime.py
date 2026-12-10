@@ -794,7 +794,11 @@ def _dispatch_common_command(
 
 			try:
 				lifecycle_registry = None
-				if args.execution_loss_closeout and not args.runtime_root:
+				administrative_closeout = bool(
+					getattr(args, "execution_loss_closeout", False)
+					or getattr(args, "archive_unsettled_turn", False)
+				)
+				if administrative_closeout and not args.runtime_root:
 					from .control_plane.projects.registry_codec import load_project_registry
 
 					lifecycle_registry = load_project_registry(registry_path)
@@ -815,7 +819,11 @@ def _dispatch_common_command(
 					render_state_refresh_markdown,
 				)
 				return 1
-		if args.command != "refresh-state" or getattr(args, "execution_loss_closeout", False):
+		if (
+			args.command != "refresh-state"
+			or getattr(args, "execution_loss_closeout", False)
+			or getattr(args, "archive_unsettled_turn", False)
+		):
 			return handle_project_lifecycle_command(
 				args, registry_path=registry_path, print_payload=print_payload,
 				output_format=output_format, append_cli_rollout_event=append_cli_rollout_event,
