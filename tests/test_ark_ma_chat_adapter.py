@@ -877,6 +877,88 @@ def test_ark_ma_http_client_aborts_slow_streaming_body_at_wall_deadline() -> Non
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_ark_ma_http_client_aborts_slow_503_error_body_at_wall_deadline() -> None:
+    import time
+    from urllib.parse import parse_qs, urlparse
+
+    post_count = [0]
+    mode = ["slow_503"]
+    error_body = json.dumps({"error": "upstream temporarily unavailable", "detail": "x" * 120}).encode("utf-8")
+
+    class Error503Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+        def do_GET(self) -> None:  # noqa: N802
+            qs = parse_qs(urlparse(self.path).query)
+            limit = int(qs.get("limit", ["50"])[0])
+            if limit <= 5:
+                body = json.dumps({"data": [], "next_page": None}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(503)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(error_body)))
+            self.end_headers()
+            if mode[0] == "fast_503":
+                self.wfile.write(error_body)
+                return
+            step = max(1, len(error_body) // 7)
+            for idx in range(0, len(error_body), step):
+                try:
+                    self.wfile.write(error_body[idx : idx + step])
+                    self.wfile.flush()
+                except OSError:
+                    return
+                time.sleep(0.2)
+
+        def do_POST(self) -> None:  # noqa: N802
+            post_count[0] += 1
+            length = int(self.headers.get("Content-Length") or "0")
+            if length:
+                self.rfile.read(length)
+            body = json.dumps({"data": [{"id": "sevt-u-503", "type": "user.message"}]}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Error503Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    host, port = server.server_address
+    try:
+        client = ArkMaHttpClient(
+            base_url=f"http://{host}:{port}",
+            api_key_env="ARK_API_KEY",
+            poll_interval_seconds=0.02,
+            environ={"ARK_API_KEY": "plat-key-secret-abcdef"},
+        )
+        started = time.monotonic()
+        with pytest.raises(ArkMaClientError) as slow_exc:
+            client.send_turn_events(session_id="sesn-503", text="hi", timeout_seconds=0.45)
+        elapsed = time.monotonic() - started
+        assert slow_exc.value.failure_kind == "executor_timeout"
+        assert post_count[0] == 1
+        assert elapsed < 0.9, f"slow 503 body outlived deadline: {elapsed:.3f}s"
+
+        post_count[0] = 0
+        mode[0] = "fast_503"
+        with pytest.raises(ArkMaClientError) as fast_exc:
+            client.send_turn_events(session_id="sesn-503", text="hi", timeout_seconds=3.0)
+        assert fast_exc.value.failure_kind == "contract_rejected"
+        assert "503" in str(fast_exc.value)
+        assert post_count[0] == 1
+    finally:
+        server.shutdown()
+        server.server_close()
 def test_remote_ark_ma_prompt_uses_inline_provenance_without_local_host_capture_dependency() -> None:
     from loopx.control_plane.turn_driver.ark_ma_turn_host import ARK_MA_REMOTE_DETAIL_READ_INSTRUCTION
     from loopx.control_plane.turn_driver.host_candidate import render_prompt

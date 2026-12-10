@@ -90,6 +90,8 @@ def _redact_secrets(text: str, secrets: Sequence[str]) -> str:
 
 def _response_socket(resp: Any) -> Any:
     fp = getattr(resp, "fp", None)
+    if fp is not None and getattr(fp, "fp", None) is not None:
+        fp = getattr(fp, "fp", None)
     raw = getattr(fp, "raw", None)
     sock = getattr(raw, "_sock", None)
     if sock is not None and hasattr(sock, "settimeout"):
@@ -113,15 +115,26 @@ def _expected_content_length(resp: Any) -> int | None:
     return parsed if parsed >= 0 else None
 
 
-def _read_response_body_with_deadline(resp: Any, effective_deadline: float | None) -> str:
+def _read_response_body_with_deadline(
+    resp: Any,
+    effective_deadline: float | None,
+    *,
+    max_bytes: int | None = None,
+) -> str:
+    stream = resp.fp if isinstance(resp, urllib.error.HTTPError) and getattr(resp, "fp", None) is not None else resp
     if effective_deadline is None:
-        return resp.read().decode("utf-8", errors="replace")
+        data = stream.read(max_bytes) if max_bytes is not None else stream.read()
+        return data.decode("utf-8", errors="replace")
     sock = _response_socket(resp)
-    expected_length = _expected_content_length(resp)
+    expected_length = _expected_content_length(stream)
+    if expected_length is None:
+        expected_length = _expected_content_length(resp)
     chunks: list[bytes] = []
     total_bytes = 0
     while True:
-        if callable(getattr(resp, "isclosed", None)) and resp.isclosed():
+        if max_bytes is not None and total_bytes >= max_bytes:
+            break
+        if callable(getattr(stream, "isclosed", None)) and stream.isclosed():
             break
         rem = effective_deadline - time.monotonic()
         if rem <= 0:
@@ -134,18 +147,27 @@ def _read_response_body_with_deadline(resp: Any, effective_deadline: float | Non
                 sock.settimeout(max(0.01, rem))
             except OSError:
                 pass
-        read_one = getattr(resp, "read1", None)
-        if callable(read_one):
-            chunk = read_one(65536)
-        else:
-            try:
-                chunk = resp.read(65536)
-            except TypeError:
-                chunk = resp.read()
-                if chunk:
-                    chunks.append(chunk)
-                    total_bytes += len(chunk)
-                break
+        read_cap = min(65536, max_bytes - total_bytes) if max_bytes is not None else 65536
+        read_one = getattr(stream, "read1", None)
+        try:
+            if callable(read_one):
+                chunk = read_one(read_cap)
+            else:
+                try:
+                    chunk = stream.read(read_cap)
+                except TypeError:
+                    chunk = stream.read()
+                    if chunk:
+                        chunks.append(chunk[:read_cap] if max_bytes is not None else chunk)
+                        total_bytes += len(chunks[-1])
+                    break
+        except TimeoutError as exc:
+            if effective_deadline - time.monotonic() <= 0.05:
+                raise ArkMaClientError(
+                    "Ark MA HTTP request exceeded timeout_seconds",
+                    failure_kind="executor_timeout",
+                ) from exc
+            raise
         if not chunk:
             break
         chunks.append(chunk)
@@ -158,7 +180,7 @@ def _read_response_body_with_deadline(resp: Any, effective_deadline: float | Non
             "Ark MA HTTP request exceeded timeout_seconds",
             failure_kind="executor_timeout",
         )
-    if expected_length is not None and len(body) < expected_length:
+    if max_bytes is None and expected_length is not None and len(body) < expected_length:
         raise http.client.IncompleteRead(body, expected_length - len(body))
     return body.decode("utf-8", errors="replace")
 
@@ -317,15 +339,25 @@ class ArkMaHttpClient:
                     raw = _read_response_body_with_deadline(resp, effective_deadline)
                 break
             except urllib.error.HTTPError as exc:
-                detail = _redact_secrets(
-                    exc.read().decode("utf-8", errors="replace").strip()[:400],
-                    secrets,
-                )
+                try:
+                    raw_detail = _read_response_body_with_deadline(
+                        exc,
+                        effective_deadline,
+                        max_bytes=4096,
+                    )
+                finally:
+                    exc.close()
+                detail = _redact_secrets(raw_detail.strip()[:400], secrets)
                 if method.upper() == "GET" and exc.code in _RETRYABLE_GET_HTTP_STATUSES and attempt + 1 < max_attempts:
                     backoff = _GET_RETRY_BACKOFFS[attempt]
                     if effective_deadline is None or (effective_deadline - time.monotonic()) > backoff:
                         time.sleep(backoff)
                         continue
+                if effective_deadline is not None and effective_deadline - time.monotonic() <= 0:
+                    raise ArkMaClientError(
+                        "Ark MA HTTP request exceeded timeout_seconds",
+                        failure_kind="executor_timeout",
+                    ) from exc
                 raise ArkMaClientError(
                     f"Ark MA HTTP {method} {path} returned {exc.code}: {detail}",
                     failure_kind="contract_rejected",
