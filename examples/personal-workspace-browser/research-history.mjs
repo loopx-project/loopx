@@ -1980,6 +1980,7 @@ print(json.dumps([
       await emptyHistory.screenshot({path: resolve(outputDir, 'research-history-empty.png'), animations: 'disabled'});
       assert.equal(await page.locator("[data-testid='goal-research-mode']").count(), 0,
         'Manual research-mode switch is retired under adaptive AcceptanceTree');
+      await emptyHistory.getByTestId('open-goal-research-settings').waitFor();
 
       analysisFixture = true;
       await page.reload({waitUntil: "networkidle"});

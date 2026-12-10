@@ -14,17 +14,20 @@ export type VerifyVerdict =
   | "evidence_unavailable"
   | "not_applicable";
 
-export type LeafRunnerKind =
-  | "tsc"
-  | "lean4"
-  | "tla"
-  | "cli_blackbox"
-  | "pytest_release_invariant"
-  | "workbench_e2e"
-  | "paired_microbench"
-  | "paired_abba"
-  | "out_of_tree_oracle"
-  | "out_of_tree_seal";
+export const LEAF_RUNNER_KINDS = [
+  "tsc",
+  "lean4",
+  "tla",
+  "cli_blackbox",
+  "pytest_release_invariant",
+  "workbench_e2e",
+  "paired_microbench",
+  "paired_abba",
+  "out_of_tree_oracle",
+  "out_of_tree_seal",
+] as const;
+
+export type LeafRunnerKind = (typeof LEAF_RUNNER_KINDS)[number];
 
 export type LeafBindingLifecycle = "active" | "pending_pr_reservation";
 

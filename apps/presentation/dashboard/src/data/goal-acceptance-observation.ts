@@ -23,10 +23,28 @@ export const goalObjectiveSchema = z.object({revision: z.number().int().positive
   peer_adoption: z.array(z.object({agent_id: z.string(), revision: z.number().nullable(), current: z.boolean()})),
   acceptance_gaps: z.array(z.record(z.string(), z.unknown())),
 });
+export const goalAcceptanceTreeSummarySchema = z.object({
+  schema_version: z.string(),
+  revision: z.number().int().positive(),
+  objective: z.string(),
+  gates: z.array(z.record(z.string(), z.unknown())),
+  metrics: z.array(z.object({
+    id: z.string(),
+    title: z.string().optional(),
+    metric: z.string().optional(),
+    unit: z.string().optional(),
+    higher_is_better: z.boolean().optional(),
+    ratchet: z.record(z.string(), z.unknown()).optional(),
+    history: z.array(z.record(z.string(), z.unknown())).optional(),
+  }).passthrough()),
+}).passthrough();
+export type GoalAcceptanceTreeSummary = z.infer<typeof goalAcceptanceTreeSummarySchema>;
 // Both configured checks and the default outcome projection retain the native
 // lifetime identity. A cached editor must not follow a reused Goal id.
 const goalAcceptanceSource = {
   goal_objective: goalObjectiveSchema.optional(),
+  acceptance_tree: goalAcceptanceTreeSummarySchema.optional(),
+  first_screen_mode: z.enum(["climbing_curve", "compact_gates"]).optional(),
   lifecycle_state: z.string().optional(),
   goal_ref: z.object({goal_id: z.string(), goal_instance_id: z.string()}).nullable().optional(),
 };

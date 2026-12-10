@@ -23,8 +23,9 @@
 import { createHash, randomUUID } from "node:crypto";
 import {
   chmodSync,
+  constants as fsConstants,
+  copyFileSync,
   existsSync,
-  linkSync,
   lstatSync,
   mkdirSync,
   readFileSync,
@@ -176,10 +177,12 @@ export function freezeOutOfTreeSealedHoldout(
         }
       }
 
-      // Hardlink (`os.link`) without symlink traversal, then lock read-only (`0o444`).
-      linkSync(srcFile, dstFile);
+      // Clone with copy-on-write (`COPYFILE_FICLONE`, independent inode) without symlink traversal,
+      // then strip all write bits (`0o555` if executable, `0o444` otherwise) so caller source
+      // file permissions (`st_mode`) remain 100% untouched across both failure cleanup and success.
+      copyFileSync(srcFile, dstFile, fsConstants.COPYFILE_FICLONE);
       stagedFiles.push(dstFile);
-      chmodSync(dstFile, 0o444);
+      chmodSync(dstFile, (srcStat.mode & 0o111) !== 0 ? 0o555 : 0o444);
 
       const bytes = readFileSync(dstFile);
       const dstStat = lstatSync(dstFile);

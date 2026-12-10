@@ -41,10 +41,12 @@ function MetricRatchetClimbingCurve({ metric }: { metric: MetricNodeView }) {
   const padX = 16;
   const padY = 16;
 
+  const windowStartBest = metric.windowStartBestValue ?? null;
   const values = [
     ...pts.map(p => p.value),
     ...(metric.baselineValue !== null ? [metric.baselineValue] : []),
     ...(metric.bestValue !== null ? [metric.bestValue] : []),
+    ...(windowStartBest !== null ? [windowStartBest] : []),
   ];
   const hasValues = values.length > 0;
   const minVal = hasValues ? Math.min(...values) : 0;
@@ -61,16 +63,19 @@ function MetricRatchetClimbingCurve({ metric }: { metric: MetricNodeView }) {
     return height - padY - normalized * (height - padY * 2);
   };
 
-  // Build monotone ratchet step path across turns (skipping M1-voided diagnostic_only readings)
-  let runningBest: number | null = null;
+  // Build monotone ratchet step path across turns: anchor at window-start verified best
+  // (when earlier promotions rolled out of the 64-point window) or leave leading unpromoted
+  // span blank, and advance ONLY on verified `promoted` records (never on `regressed` or `diagnostic_only`).
+  let runningBest: number | null =
+    windowStartBest !== null
+      ? windowStartBest
+      : metric.bestValue !== null && !pts.some(pt => pt.status === 'promoted')
+        ? metric.bestValue
+        : null;
   const ratchetCoords: Array<{ x: number; y: number }> = [];
   pts.forEach((pt, idx) => {
-    if (pt.status !== 'diagnostic_only') {
-      if (runningBest === null) {
-        runningBest = pt.value;
-      } else if (metric.higherIsBetter ? pt.value > runningBest : pt.value < runningBest) {
-        runningBest = pt.value;
-      }
+    if (pt.status === 'promoted') {
+      runningBest = pt.value;
     }
     if (runningBest !== null) {
       ratchetCoords.push({ x: xOf(idx, pts.length), y: yOf(runningBest) });

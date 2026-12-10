@@ -492,3 +492,141 @@ def test_mounted_verify_tree_explorer_and_goal_pack_binding_redact_local_paths(t
         if g.get("external_pack_id")
     }
     assert bound_gate_packs == {"ext-core-deep", "ext-held-out-bench"}
+
+
+def test_cli_strict_inequality_batch_parity_and_metric_redefinition_fresh_history(tmp_path: Path) -> None:
+    repo_root = Path(__file__).resolve().parents[2]
+    home = tmp_path / "home"
+    project = tmp_path / "project"
+    home.mkdir()
+    project.mkdir()
+    runtime = home / ".loopx"
+    registry = project / ".loopx" / "registry.json"
+    base_opts = ("--registry", str(registry), "--runtime-root", str(runtime))
+
+    code, boot = _run_cli(
+        repo_root, home, *base_opts, "bootstrap",
+        "--project", str(project), "--goal-id", "strict-goal",
+        "--objective", "Reduce latency < 15ms",
+    )
+    assert code == 0, boot
+    code, reg = _run_cli(
+        repo_root, home, *base_opts, "register-agent",
+        "--goal-id", "strict-goal", "--agent-id", "antigravity-architect", "--execute",
+    )
+    assert code == 0, reg
+
+    code, insp0 = _run_cli(repo_root, home, *base_opts, "goal-acceptance", "inspect", "--goal-id", "strict-goal")
+    assert code == 0, insp0
+
+    code, bres = _run_cli(
+        repo_root, home, *base_opts, "goal-acceptance", "bootstrap-tree",
+        "--goal-id", "strict-goal", "--agent-id", "antigravity-architect",
+        "--expected-provider-revision", str(insp0["provider_revision"]),
+        "--operation-id", "strict-boot-1", "--execute",
+    )
+    assert code == 0, bres
+    tree0 = bres["goal_acceptance_contract"]["acceptance_tree"]  # type: ignore[index]
+    th_gate = next(g for g in tree0["gates"] if g["id"] == "gate.target_threshold")
+    assert th_gate["threshold"]["operator"] == "<"
+    metric_id = tree0["metrics"][0]["id"]
+
+    # 1. Exact 15.0 ms fails strict `< 15 ms` and stays diagnostic_only
+    eq_doc = tmp_path / "eval_eq_15.json"
+    eq_doc.write_text(
+        json.dumps({
+            "candidate_ref": "cand-eq-15",
+            "gate_results": [
+                {"gate_id": "gate.correctness_invariants", "passed": True},
+                {"gate_id": "gate.target_threshold", "passed": True, "observed_value": 15.0},
+            ],
+            "metric_readings": [{"metric_id": metric_id, "value": 15.0, "candidate_ref": "cand-eq-15", "turn_index": 0}],
+        }),
+        encoding="utf-8",
+    )
+    code, eq_res = _run_cli(
+        repo_root, home, *base_opts, "goal-acceptance", "evaluate-tree",
+        "--goal-id", "strict-goal", "--agent-id", "antigravity-architect",
+        "--expected-provider-revision", str(bres["provider_revision"]),
+        "--operation-id", "strict-eval-eq", "--document", str(eq_doc), "--execute",
+    )
+    assert code == 0, eq_res
+    tree_eq = eq_res["goal_acceptance_contract"]["acceptance_tree"]  # type: ignore[index]
+    assert tree_eq["metrics"][0]["history"][-1]["status"] == "diagnostic_only"
+    assert tree_eq["metrics"][0]["ratchet"]["best_value"] is None
+
+    # 2. Combined mixed-candidate batch (A=9ms, B=12ms) promotes A=9ms and marks B=12ms regressed
+    batch_doc = tmp_path / "eval_batch.json"
+    batch_doc.write_text(
+        json.dumps({
+            "gate_results": [
+                {"gate_id": "gate.correctness_invariants", "passed": True, "candidate_ref": "cand-A"},
+                {"gate_id": "gate.target_threshold", "passed": True, "observed_value": 9.0, "candidate_ref": "cand-A"},
+                {"gate_id": "gate.correctness_invariants", "passed": True, "candidate_ref": "cand-B"},
+                {"gate_id": "gate.target_threshold", "passed": True, "observed_value": 12.0, "candidate_ref": "cand-B"},
+            ],
+            "metric_readings": [
+                {"metric_id": metric_id, "value": 9.0, "candidate_ref": "cand-A", "turn_index": 1},
+                {"metric_id": metric_id, "value": 12.0, "candidate_ref": "cand-B", "turn_index": 2},
+            ],
+        }),
+        encoding="utf-8",
+    )
+    code, batch_res = _run_cli(
+        repo_root, home, *base_opts, "goal-acceptance", "evaluate-tree",
+        "--goal-id", "strict-goal", "--agent-id", "antigravity-architect",
+        "--expected-provider-revision", str(eq_res["provider_revision"]),
+        "--operation-id", "strict-eval-batch", "--document", str(batch_doc), "--execute",
+    )
+    assert code == 0, batch_res
+    tree_batch = batch_res["goal_acceptance_contract"]["acceptance_tree"]  # type: ignore[index]
+    assert [pt["status"] for pt in tree_batch["metrics"][0]["history"][-2:]] == ["promoted", "regressed"]
+    assert tree_batch["metrics"][0]["ratchet"]["best_value"] == 9.0
+    assert tree_batch["metrics"][0]["ratchet"]["best_candidate_ref"] == "cand-A"
+
+    # 3. Redefining latency_ms -> throughput (items/s, higher_is_better=True) via Agent proposal + Owner approve
+    # opens an unmeasured metric (`best_value is None`, `history == []`) and preserves old ms history in superseded_revisions!
+    redef_doc = tmp_path / "redef_metric.json"
+    redef_doc.write_text(
+        json.dumps({
+            "upsert_metrics": [{
+                "id": metric_id,
+                "title": "Sustained throughput",
+                "metric": "throughput",
+                "unit": "items/s",
+                "higher_is_better": True,
+            }],
+            "reason": "Switch primary metric to throughput",
+        }),
+        encoding="utf-8",
+    )
+    code, held_res = _run_cli(
+        repo_root, home, *base_opts, "goal-acceptance", "evolve-tree",
+        "--goal-id", "strict-goal", "--agent-id", "antigravity-architect",
+        "--expected-provider-revision", str(batch_res["provider_revision"]),
+        "--operation-id", "strict-redef-propose", "--document", str(redef_doc), "--execute",
+    )
+    assert code == 0, held_res
+    assert held_res["tree_evolution_status"] == "owner_gate_required"
+
+    approve_doc = tmp_path / "approve_redef.json"
+    approve_doc.write_text(json.dumps({"decision": "approve"}), encoding="utf-8")
+    code, approved_res = _run_cli(
+        repo_root, home, *base_opts, "goal-acceptance", "resolve-tree-gate",
+        "--goal-id", "strict-goal", "--document", str(approve_doc),
+        "--expected-provider-revision", str(held_res["provider_revision"]),
+        "--operation-id", "strict-redef-approve", "--execute",
+    )
+    assert code == 0, approved_res
+
+    code, insp_final = _run_cli(repo_root, home, *base_opts, "goal-acceptance", "inspect", "--goal-id", "strict-goal")
+    assert code == 0, insp_final
+    final_metric = insp_final["goal_acceptance_contract"]["acceptance_tree"]["metrics"][0]  # type: ignore[index]
+    assert final_metric["metric"] == "throughput"
+    assert final_metric["unit"] == "items/s"
+    assert final_metric["higher_is_better"] is True
+    assert final_metric["ratchet"]["best_value"] is None
+    assert final_metric["history"] == []
+    assert len(final_metric["superseded_revisions"]) == 1
+    assert final_metric["superseded_revisions"][0]["unit"] == "ms"
+    assert final_metric["superseded_revisions"][0]["ratchet"]["best_value"] == 9.0

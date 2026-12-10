@@ -560,3 +560,85 @@ test('GoalAcceptance renders UnifiedVerifyTreeExplorer for public L0/L1 + mounte
     globalThis.fetch = saved;
   }
 });
+
+test('MetricRatchetClimbingCurve anchors truncated 64-point regression window at window_start_best_value on the same Y axis', async () => {
+  const saved = globalThis.fetch;
+  let renderer: ReactTestRenderer | undefined;
+  const truncatedHistory = Array.from({ length: 64 }, (_, idx) => ({
+    turn_index: idx + 3,
+    candidate_ref: `cand-reg-${idx + 3}`,
+    value: 10,
+    status: 'regressed',
+    relative_variance: 0.002,
+    runner_strategy: 'single_shot',
+    recorded_at: '2026-12-10T10:00:00Z',
+    failing_gate_ids: [],
+  }));
+  const truncatedTree = {
+    ...rawQuantitativeTree,
+    pending_owner_gate: null,
+    metrics: [
+      {
+        id: 'metric.latency',
+        kind: 'metric',
+        title: 'Tail latency',
+        metric: 'latency_ms',
+        unit: 'ms',
+        higher_is_better: false,
+        primary: true,
+        prerequisite_gate_ids: ['gate.correctness_invariants'],
+        runner_strategy: 'single_shot',
+        sealed_holdout_ref: null,
+        ratchet: {
+          baseline_value: 10,
+          best_value: 1,
+          best_candidate_ref: 'cand-best-1',
+          best_turn_index: 0,
+          window_start_best_value: 1,
+          consecutive_stall_count: 64,
+          l4_counterfactual_escalated: true,
+        },
+        history: truncatedHistory,
+      },
+    ],
+  };
+
+  globalThis.fetch = async (input) => {
+    const url = String(input);
+    if (url.includes('goal-acceptance')) {
+      return Response.json({
+        ok: true,
+        goal_id: 'g-trunc',
+        provider_revision: 'rev-trunc-1',
+        goal_acceptance_contract: { acceptance_tree: truncatedTree },
+      });
+    }
+    return Response.json({ proposals: [] });
+  };
+
+  try {
+    const goal: LoopxGoal = {
+      goalId: 'g-trunc',
+      title: 'Truncated Window Goal',
+      status: 'active',
+      activationState: 'active',
+      objective: 'Minimize tail latency < 15ms',
+      parentId: null,
+      agents: [],
+      lifecyclePhase: null,
+      updatedAt: null,
+    };
+    await act(async () => {
+      renderer = create(React.createElement(GoalAcceptance, { token: 'tok', goal }));
+      await tick();
+    });
+    const ratchetPath = renderer!.root.findByProps({ className: 'curve-ratchet' });
+    const dAttr = String(ratchetPath.props.d);
+    // With minVal=1 (top y=16.0) and maxVal=10 (bottom y=96.0), best=1 sits at y=16.0 across the entire 64-point window!
+    assert.match(dAttr, /^M 16\.0 16\.0\b/);
+    assert.doesNotMatch(dAttr, /96\.0/);
+  } finally {
+    await act(async () => renderer?.unmount());
+    globalThis.fetch = saved;
+  }
+});

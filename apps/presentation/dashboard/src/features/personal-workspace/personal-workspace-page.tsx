@@ -3053,7 +3053,9 @@ export function PersonalWorkspacePage({
   ) : null;
   const researchPanel = selectedGoal && (!readOnly || researchReadSourceUrl)
     ? <GoalResearchWorkbench goalId={selectedGoal.goalId} goals={workspaceGoals} onSelectGoal={id => selectGoal(id, "research")}
-        onOpenTasks={() => setSelectedGoalTab("tasks")} active={!settingsOpen && selectedGoalTab === "research"}
+        onOpenTasks={() => setSelectedGoalTab("tasks")}
+        onOpenResearchSettings={!readOnly && !runtimeSourceUnavailable ? () => openSettings({goalId: selectedGoal.goalId, kind: "settings", tab: "capabilities"}) : undefined}
+        active={!settingsOpen && selectedGoalTab === "research"}
         zh={locale === "zh-CN"} refreshRevision={historyRefreshRevision} readSourceUrl={researchReadSourceUrl}
         directoryReadSourceUrl={directoryReadSourceUrl} statusNotice={goalStatusNotice}
         showVerification={verificationVisit?.scope === selectionScope ? verificationVisit.count : undefined}

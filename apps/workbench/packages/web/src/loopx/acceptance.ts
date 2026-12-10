@@ -73,9 +73,11 @@ export interface MetricNodeView {
   sealedHoldout: boolean;
   baselineValue: number | null;
   bestValue: number | null;
+  windowStartBestValue?: number | null;
   bestCandidateRef: string | null;
   l4Escalated: boolean;
   history: MetricPointView[];
+  supersededRevisionCount?: number;
 }
 
 export interface OwnerGateView {
@@ -237,9 +239,14 @@ function parseAcceptanceTree(raw: unknown): AcceptanceTreeView | null {
       sealedHoldout: Boolean(text(m.sealed_holdout_ref)),
       baselineValue: typeof ratchet.baseline_value === 'number' && Number.isFinite(ratchet.baseline_value) ? ratchet.baseline_value : null,
       bestValue: typeof ratchet.best_value === 'number' && Number.isFinite(ratchet.best_value) ? ratchet.best_value : null,
+      windowStartBestValue:
+        typeof ratchet.window_start_best_value === 'number' && Number.isFinite(ratchet.window_start_best_value)
+          ? ratchet.window_start_best_value
+          : null,
       bestCandidateRef: text(ratchet.best_candidate_ref),
       l4Escalated: ratchet.l4_counterfactual_escalated === true,
       history,
+      supersededRevisionCount: list(m.superseded_revisions).length,
     };
   }).filter(m => Boolean(m.id));
 

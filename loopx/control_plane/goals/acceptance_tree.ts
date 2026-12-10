@@ -48,7 +48,7 @@ export const ACCEPTANCE_TREE_TIERS = [
 ] as const;
 export type AcceptanceTreeTier = (typeof ACCEPTANCE_TREE_TIERS)[number];
 
-export const GATE_THRESHOLD_OPERATORS = ["<=", ">=", "=="] as const;
+export const GATE_THRESHOLD_OPERATORS = ["<", "<=", ">", ">=", "=="] as const;
 export type GateThresholdOperator = (typeof GATE_THRESHOLD_OPERATORS)[number];
 
 export const GATE_NODE_VERDICTS = ["unverified", "passed", "failed"] as const;
@@ -94,6 +94,7 @@ export interface GateNode extends JsonObject {
   external_pack_id: string | null;
   added_by: GateNodeOrigin;
   verified_candidate_ref: string | null;
+  verified_candidate_refs?: string[];
   verified_basis_digest: string | null;
 }
 
@@ -124,6 +125,7 @@ export interface MetricTrajectoryPoint extends JsonObject {
   runner_strategy: MetricRunnerStrategy;
   recorded_at: string;
   failing_gate_ids: string[];
+  basis_digest?: string | null;
 }
 
 export interface MetricRatchetState extends JsonObject {
@@ -132,8 +134,19 @@ export interface MetricRatchetState extends JsonObject {
   best_candidate_ref: string | null;
   best_turn_index: number | null;
   best_basis_digest?: string | null;
+  window_start_best_value?: number | null;
   consecutive_stall_count: number;
   l4_counterfactual_escalated: boolean;
+}
+
+export interface SupersededMetricRevision extends JsonObject {
+  revision: number;
+  title: string;
+  metric: string;
+  unit: string;
+  higher_is_better: boolean;
+  ratchet: MetricRatchetState;
+  history: MetricTrajectoryPoint[];
 }
 
 export interface MetricNode extends JsonObject {
@@ -149,6 +162,7 @@ export interface MetricNode extends JsonObject {
   sealed_holdout_ref: string | null;
   ratchet: MetricRatchetState;
   history: MetricTrajectoryPoint[];
+  superseded_revisions?: SupersededMetricRevision[];
 }
 
 export interface AcceptanceTreeRelaxationViolation extends JsonObject {
@@ -247,7 +261,7 @@ function normalizeThreshold(value: unknown): GateThreshold | null {
   treeRequire(
     typeof op === "string" &&
       (GATE_THRESHOLD_OPERATORS as readonly string[]).includes(op),
-    "gate threshold operator must be <=, >=, or ==",
+    "gate threshold operator must be <, <=, >, >=, or ==",
   );
   treeRequire(
     typeof obj.value === "number" && Number.isFinite(obj.value),
@@ -349,6 +363,22 @@ export function normalizeGateNode(
     raw.verified_basis_digest === ""
       ? null
       : boundedText(raw.verified_basis_digest, "GateNode verified_basis_digest", 128);
+  const rawCandidateRefs = Array.isArray(raw.verified_candidate_refs)
+    ? raw.verified_candidate_refs
+        .filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+        .map((item) => boundedText(item, "GateNode verified_candidate_refs", 160))
+    : [];
+  const mergedCandidateRefs =
+    verifiedBasisDigest !== null
+      ? [
+          ...new Set([
+            ...rawCandidateRefs,
+            ...(verdictRaw === "passed" && verifiedCandidateRef !== null
+              ? [verifiedCandidateRef]
+              : []),
+          ]),
+        ].slice(-64)
+      : [];
   return {
     id,
     kind: "gate",
@@ -363,7 +393,11 @@ export function normalizeGateNode(
     external_pack_id: externalPackId,
     added_by: originRaw as GateNodeOrigin,
     verified_candidate_ref: verdictRaw === "passed" ? verifiedCandidateRef : null,
-    verified_basis_digest: verdictRaw === "passed" ? verifiedBasisDigest : null,
+    verified_candidate_refs: mergedCandidateRefs,
+    verified_basis_digest:
+      verdictRaw === "passed" || mergedCandidateRefs.length > 0
+        ? verifiedBasisDigest
+        : null,
   };
 }
 
@@ -375,6 +409,7 @@ function normalizeRatchet(rawValue: unknown): MetricRatchetState {
       best_candidate_ref: null,
       best_turn_index: null,
       best_basis_digest: null,
+      window_start_best_value: null,
       consecutive_stall_count: 0,
       l4_counterfactual_escalated: false,
     };
@@ -408,6 +443,10 @@ function normalizeRatchet(rawValue: unknown): MetricRatchetState {
       raw.best_basis_digest == null || raw.best_basis_digest === ""
         ? null
         : boundedText(raw.best_basis_digest, "best_basis_digest", 128),
+    window_start_best_value: finiteOrNull(
+      raw.window_start_best_value,
+      "window_start_best_value",
+    ),
     consecutive_stall_count: stallCount,
     l4_counterfactual_escalated: raw.l4_counterfactual_escalated === true,
   };
@@ -447,6 +486,10 @@ function normalizeHistoryPoint(rawValue: unknown): MetricTrajectoryPoint {
   const failingGates = Array.isArray(raw.failing_gate_ids)
     ? raw.failing_gate_ids.map((id) => nodeId(id, "failing_gate_id"))
     : [];
+  const basisDigest =
+    raw.basis_digest === undefined || raw.basis_digest === null || raw.basis_digest === ""
+      ? null
+      : boundedText(raw.basis_digest, "basis_digest", 128);
   return {
     turn_index: raw.turn_index,
     candidate_ref: boundedText(raw.candidate_ref, "candidate_ref", 160),
@@ -456,6 +499,38 @@ function normalizeHistoryPoint(rawValue: unknown): MetricTrajectoryPoint {
     runner_strategy: strategy as MetricRunnerStrategy,
     recorded_at: boundedText(raw.recorded_at ?? new Date().toISOString(), "recorded_at", 64),
     failing_gate_ids: [...new Set(failingGates)].sort(authorityUnicodeCompare),
+    ...(basisDigest !== null ? { basis_digest: basisDigest } : {}),
+  };
+}
+
+function normalizeSupersededRevision(rawValue: unknown): SupersededMetricRevision {
+  const raw = canonicalAuthorityObject(rawValue, "SupersededMetricRevision");
+  const revision = raw.revision;
+  treeRequire(
+    typeof revision === "number" && Number.isSafeInteger(revision) && revision >= 1,
+    "SupersededMetricRevision revision must be a positive integer",
+  );
+  const metric = boundedText(raw.metric, "SupersededMetricRevision metric", 80);
+  const title = boundedText(raw.title ?? metric, "SupersededMetricRevision title", 256);
+  const unit =
+    raw.unit === undefined || raw.unit === null || raw.unit === ""
+      ? ""
+      : boundedText(raw.unit, "SupersededMetricRevision unit", 32);
+  treeRequire(
+    typeof raw.higher_is_better === "boolean",
+    "SupersededMetricRevision higher_is_better must be boolean",
+  );
+  const historyRaw = Array.isArray(raw.history) ? raw.history : [];
+  return {
+    revision,
+    title,
+    metric,
+    unit,
+    higher_is_better: raw.higher_is_better,
+    ratchet: normalizeRatchet(raw.ratchet),
+    history: historyRaw
+      .slice(-MAX_METRIC_HISTORY_POINTS)
+      .map((entry) => normalizeHistoryPoint(entry)),
   };
 }
 
@@ -509,6 +584,11 @@ export function normalizeMetricNode(
   const history = historyRaw
     .slice(-MAX_METRIC_HISTORY_POINTS)
     .map((entry) => normalizeHistoryPoint(entry));
+  const supersededRaw = Array.isArray(raw.superseded_revisions)
+    ? raw.superseded_revisions
+        .slice(-16)
+        .map((entry) => normalizeSupersededRevision(entry))
+    : [];
   return {
     id,
     kind: "metric",
@@ -522,6 +602,7 @@ export function normalizeMetricNode(
     sealed_holdout_ref: sealRef,
     ratchet: normalizeRatchet(raw.ratchet),
     history,
+    ...(supersededRaw.length > 0 ? { superseded_revisions: supersededRaw } : {}),
   };
 }
 
@@ -566,7 +647,9 @@ function computeMilestoneStatus(
     .filter((pt): pt is MetricTrajectoryPoint => pt !== undefined);
   if (
     gates.some((g) => g.verdict === "failed") ||
-    latestPoints.some((pt) => pt.status === "diagnostic_only")
+    latestPoints.some(
+      (pt) => pt.status === "diagnostic_only" && pt.failing_gate_ids.length > 0,
+    )
   ) {
     return "blocked_m1_prerequisite";
   }
@@ -757,7 +840,13 @@ export function extractColdStartNodesFromObjective(
   if (boundMatch) {
     const rawOp = boundMatch[1]!;
     const operator: GateThresholdOperator =
-      rawOp === "<" || rawOp === "<=" || rawOp === "≤" ? "<=" : ">=";
+      rawOp === "<"
+        ? "<"
+        : rawOp === "<=" || rawOp === "≤"
+          ? "<="
+          : rawOp === ">"
+            ? ">"
+            : ">=";
     const value = Number(boundMatch[2]);
     const unit = (boundMatch[3] ?? "").trim();
     if (Number.isFinite(value)) {
@@ -967,18 +1056,57 @@ export function bootstrapAcceptanceTree(
   });
 }
 
+function evaluateGateThresholdValue(
+  threshold: GateThreshold,
+  observedValue: number,
+): boolean {
+  switch (threshold.operator) {
+    case "<":
+      return observedValue < threshold.value;
+    case "<=":
+      return observedValue <= threshold.value;
+    case ">":
+      return observedValue > threshold.value;
+    case ">=":
+      return observedValue >= threshold.value;
+    case "==":
+      return Object.is(observedValue, threshold.value);
+  }
+}
+
 function isThresholdTightening(
   previous: GateThreshold | null,
   next: GateThreshold | null,
 ): boolean {
   if (previous === null) return true;
   if (next === null) return false;
-  if (previous.operator !== next.operator || previous.unit !== next.unit) {
+  if (previous.unit !== next.unit) return false;
+  if (next.operator === "==") {
+    return evaluateGateThresholdValue(previous, next.value);
+  }
+  if (previous.operator === "<=") {
+    if (next.operator === "<=" || next.operator === "<") {
+      return next.value <= previous.value;
+    }
     return false;
   }
-  if (previous.operator === "<=") return next.value <= previous.value;
-  if (previous.operator === ">=") return next.value >= previous.value;
-  return Object.is(next.value, previous.value);
+  if (previous.operator === "<") {
+    if (next.operator === "<") return next.value <= previous.value;
+    if (next.operator === "<=") return next.value < previous.value;
+    return false;
+  }
+  if (previous.operator === ">=") {
+    if (next.operator === ">=" || next.operator === ">") {
+      return next.value >= previous.value;
+    }
+    return false;
+  }
+  if (previous.operator === ">") {
+    if (next.operator === ">") return next.value >= previous.value;
+    if (next.operator === ">=") return next.value > previous.value;
+    return false;
+  }
+  return false;
 }
 
 function isMetricImprovement(
@@ -1079,12 +1207,13 @@ export function evolveAcceptanceTree(
         canonicalAuthoritySha256(mergedRaw.check_argv) ||
       existing.sealed_holdout_ref !== mergedRaw.sealed_holdout_ref ||
       existing.external_pack_id !== mergedRaw.external_pack_id;
-    const merged: GateNode = contractChanged
+      const merged: GateNode = contractChanged
       ? {
           ...mergedRaw,
           verdict: "unverified",
           counterexample_ref: null,
           verified_candidate_ref: null,
+          verified_candidate_refs: [],
           verified_basis_digest: null,
         }
       : mergedRaw;
@@ -1247,21 +1376,56 @@ export function evolveAcceptanceTree(
       }
       metricMap.set(mid, normalized);
     } else {
-      const merged = normalizeMetricNode(
+      const probeMerged = normalizeMetricNode(
         {
           ...existing,
           ...incomingObj,
           history: existing.history,
           ratchet: incomingObj.ratchet ?? existing.ratchet,
+          ...(existing.superseded_revisions !== undefined
+            ? { superseded_revisions: existing.superseded_revisions }
+            : {}),
         },
         knownGateIds,
       );
-      if (
-        merged.metric !== existing.metric ||
-        merged.unit !== existing.unit ||
-        merged.higher_is_better !== existing.higher_is_better ||
-        merged.primary !== existing.primary
-      ) {
+      const definitionChanged =
+        probeMerged.metric !== existing.metric ||
+        probeMerged.unit !== existing.unit ||
+        probeMerged.higher_is_better !== existing.higher_is_better;
+      const priorHadMeasurements =
+        existing.history.length > 0 ||
+        existing.ratchet.best_value !== null ||
+        existing.ratchet.baseline_value !== null;
+      const nextSupersededRevisions: SupersededMetricRevision[] = [
+        ...(existing.superseded_revisions ?? []),
+        ...(definitionChanged && priorHadMeasurements
+          ? [
+              {
+                revision: current.revision,
+                title: existing.title,
+                metric: existing.metric,
+                unit: existing.unit,
+                higher_is_better: existing.higher_is_better,
+                ratchet: existing.ratchet,
+                history: existing.history,
+              },
+            ]
+          : []),
+      ].slice(-16);
+      const merged = definitionChanged
+        ? normalizeMetricNode(
+            {
+              ...existing,
+              ...incomingObj,
+              runner_strategy: incomingObj.runner_strategy ?? "single_shot",
+              history: [],
+              ratchet: incomingObj.ratchet ?? null,
+              superseded_revisions: nextSupersededRevisions,
+            },
+            knownGateIds,
+          )
+        : probeMerged;
+      if (definitionChanged || merged.primary !== existing.primary) {
         violations.push({
           code: "primary_metric_redefined",
           subject: mid,
@@ -1280,6 +1444,7 @@ export function evolveAcceptanceTree(
         });
       }
       if (
+        !definitionChanged &&
         existing.runner_strategy === "paired_abba" &&
         merged.runner_strategy === "single_shot"
       ) {
@@ -1300,6 +1465,7 @@ export function evolveAcceptanceTree(
         });
       }
       if (
+        !definitionChanged &&
         existing.ratchet.best_value !== null &&
         (merged.ratchet.best_value === null ||
           (!Object.is(merged.ratchet.best_value, existing.ratchet.best_value) &&
@@ -1612,12 +1778,13 @@ export function evaluateAcceptanceTree(
     }
   };
   for (const g of current.gates) {
-    if (
-      g.verdict === "passed" &&
-      g.verified_candidate_ref !== null &&
-      g.verified_basis_digest === basisDigest
-    ) {
-      recordCandidateGateOutcome(g.verified_candidate_ref, g.id, true);
+    if (g.verified_basis_digest === basisDigest) {
+      for (const candRef of g.verified_candidate_refs ?? []) {
+        recordCandidateGateOutcome(candRef, g.id, true);
+      }
+      if (g.verdict === "passed" && g.verified_candidate_ref !== null) {
+        recordCandidateGateOutcome(g.verified_candidate_ref, g.id, true);
+      }
     }
   }
 
@@ -1635,13 +1802,7 @@ export function evaluateAcceptanceTree(
         typeof gr.observed_value === "number" && Number.isFinite(gr.observed_value),
         "GateEvaluationInput observed_value must be finite",
       );
-      if (gate.threshold.operator === "<=") {
-        thresholdPassed = gr.observed_value <= gate.threshold.value;
-      } else if (gate.threshold.operator === ">=") {
-        thresholdPassed = gr.observed_value >= gate.threshold.value;
-      } else {
-        thresholdPassed = Object.is(gr.observed_value, gate.threshold.value);
-      }
+      thresholdPassed = evaluateGateThresholdValue(gate.threshold, gr.observed_value);
     }
     const effectivePassed = gr.passed && thresholdPassed;
     const counterexample = effectivePassed
@@ -1653,13 +1814,31 @@ export function evaluateAcceptanceTree(
       typeof gr.candidate_ref === "string" && gr.candidate_ref.trim()
         ? boundedText(gr.candidate_ref, "candidate_ref", 160)
         : defaultGateCandidateRef;
+    treeRequire(
+      gateCandidateRef !== null || metricBatchCandidateRefs.size <= 1,
+      `Mixed-candidate evaluation batch requires explicit candidate_ref on gate_results entry for '${gid}'`,
+    );
     recordCandidateGateOutcome(gateCandidateRef, gid, effectivePassed);
+    const priorRefs =
+      gate.verified_basis_digest === basisDigest
+        ? [...(gate.verified_candidate_refs ?? [])]
+        : [];
+    const nextVerifiedRefs =
+      gateCandidateRef === null
+        ? effectivePassed
+          ? priorRefs
+          : []
+        : effectivePassed
+          ? [...new Set([...priorRefs, gateCandidateRef])].slice(-64)
+          : priorRefs.filter((ref) => ref !== gateCandidateRef);
     gateMap.set(gid, {
       ...gate,
       verdict: effectivePassed ? "passed" : "failed",
       counterexample_ref: counterexample,
       verified_candidate_ref: effectivePassed ? gateCandidateRef : null,
-      verified_basis_digest: effectivePassed ? basisDigest : null,
+      verified_candidate_refs: nextVerifiedRefs,
+      verified_basis_digest:
+        effectivePassed || nextVerifiedRefs.length > 0 ? basisDigest : null,
     });
   }
 
@@ -1682,6 +1861,13 @@ export function evaluateAcceptanceTree(
     const attestedCandidateRef = defaultGateCandidateRef ?? verified.candidate_core_sha;
     for (const gate of matchingGates) {
       recordCandidateGateOutcome(attestedCandidateRef, gate.id, passed);
+      const priorRefs =
+        gate.verified_basis_digest === basisDigest
+          ? [...(gate.verified_candidate_refs ?? [])]
+          : [];
+      const nextVerifiedRefs = passed
+        ? [...new Set([...priorRefs, attestedCandidateRef])].slice(-64)
+        : priorRefs.filter((ref) => ref !== attestedCandidateRef);
       gateMap.set(gate.id, {
         ...gate,
         verdict: passed ? "passed" : "failed",
@@ -1689,7 +1875,9 @@ export function evaluateAcceptanceTree(
           ? null
           : `attestation:${verified.pack_id}:${verified.attestation_sha256.slice(0, 16)}`,
         verified_candidate_ref: passed ? attestedCandidateRef : null,
-        verified_basis_digest: passed ? basisDigest : null,
+        verified_candidate_refs: nextVerifiedRefs,
+        verified_basis_digest:
+          passed || nextVerifiedRefs.length > 0 ? basisDigest : null,
       });
     }
   }
@@ -1724,14 +1912,27 @@ export function evaluateAcceptanceTree(
       "relative_variance must be non-negative finite or null",
     );
 
-    // Auto-escalate to paired_abba when observed jitter exceeds 1%
-    const autoAbba =
+    if (mr.runner_strategy !== undefined && mr.runner_strategy !== null) {
+      treeRequire(
+        typeof mr.runner_strategy === "string" &&
+          (METRIC_RUNNER_STRATEGIES as readonly string[]).includes(mr.runner_strategy),
+        "invalid MetricEvaluationInput runner_strategy",
+      );
+    }
+    const observedStrategy: MetricRunnerStrategy =
+      mr.runner_strategy === "paired_abba" ? "paired_abba" : "single_shot";
+    const highJitterObserved =
+      variance !== null && variance > PAIRED_ABBA_VARIANCE_THRESHOLD;
+    // Escalate future metric evaluations to paired_abba when observed jitter exceeds 1%,
+    // while keeping THIS trajectory point's runner_strategy truthful to what actually ran.
+    const nextMetricStrategy: MetricRunnerStrategy =
       metric.runner_strategy === "paired_abba" ||
-      mr.runner_strategy === "paired_abba" ||
-      (variance !== null && variance > PAIRED_ABBA_VARIANCE_THRESHOLD);
-    const effectiveStrategy: MetricRunnerStrategy = autoAbba
-      ? "paired_abba"
-      : "single_shot";
+      observedStrategy === "paired_abba" ||
+      highJitterObserved
+        ? "paired_abba"
+        : "single_shot";
+    const requiresPairedEvidence =
+      nextMetricStrategy === "paired_abba" && observedStrategy !== "paired_abba";
 
     // Meta-Invariant M1 check: EVERY prerequisite GateNode must be "passed"
     // FOR THIS EXACT CANDIDATE AND CURRENT ACCEPTANCE BASIS (same candidate & acceptance basis).
@@ -1747,8 +1948,8 @@ export function evaluateAcceptanceTree(
     let pointStatus: MetricPointStatus;
     let nextRatchet = metric.ratchet;
 
-    if (failingGateIds.length > 0) {
-      // M1 enforced: void metric promotion -> diagnostic_only
+    if (failingGateIds.length > 0 || requiresPairedEvidence) {
+      // M1 enforced or single-shot reading lacks required paired_abba cancellation -> diagnostic_only
       pointStatus = "diagnostic_only";
     } else {
       // Only compare against an incumbent verified under the SAME acceptance basis digest;
@@ -1772,6 +1973,7 @@ export function evaluateAcceptanceTree(
             ? metric.ratchet.consecutive_stall_count + 1
             : 0;
         nextRatchet = {
+          ...metric.ratchet,
           baseline_value: baseline,
           best_value: mr.value,
           best_candidate_ref: candidateRef,
@@ -1798,19 +2000,46 @@ export function evaluateAcceptanceTree(
       value: mr.value,
       status: pointStatus,
       relative_variance: variance,
-      runner_strategy: effectiveStrategy,
+      runner_strategy: observedStrategy,
       recorded_at:
         typeof mr.recorded_at === "string" && mr.recorded_at.trim()
           ? boundedText(mr.recorded_at, "recorded_at", 64)
           : nowIso,
       failing_gate_ids: failingGateIds,
+      basis_digest: basisDigest,
     };
+
+    const basisReanchored =
+      pointStatus === "promoted" &&
+      metric.ratchet.best_basis_digest !== undefined &&
+      metric.ratchet.best_basis_digest !== null &&
+      metric.ratchet.best_basis_digest !== basisDigest;
+    const fullHistory = [...metric.history, point];
+    let windowStartBest = basisReanchored
+      ? null
+      : (metric.ratchet.window_start_best_value ?? null);
+    if (fullHistory.length > MAX_METRIC_HISTORY_POINTS) {
+      const dropped = fullHistory.slice(0, fullHistory.length - MAX_METRIC_HISTORY_POINTS);
+      for (const droppedPt of dropped) {
+        if (
+          droppedPt.status === "promoted" &&
+          (!droppedPt.basis_digest ||
+            !nextRatchet.best_basis_digest ||
+            droppedPt.basis_digest === nextRatchet.best_basis_digest)
+        ) {
+          windowStartBest = droppedPt.value;
+        }
+      }
+    }
 
     metricMap.set(mid, {
       ...metric,
-      runner_strategy: effectiveStrategy,
-      ratchet: nextRatchet,
-      history: [...metric.history, point].slice(-MAX_METRIC_HISTORY_POINTS),
+      runner_strategy: nextMetricStrategy,
+      ratchet: {
+        ...nextRatchet,
+        window_start_best_value: windowStartBest,
+      },
+      history: fullHistory.slice(-MAX_METRIC_HISTORY_POINTS),
     });
   }
 

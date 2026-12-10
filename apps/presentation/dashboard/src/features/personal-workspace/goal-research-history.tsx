@@ -54,9 +54,10 @@ const viewFromUrl = (goal: string) => {
 
 /** An effect-free history consumer. Its source is Explore, not raw sessions or
  * a judge. All recorded updates survive; unsupported analysis stays unavailable. */
-export function GoalResearchHistory({goalId, originalGoalId = goalId, preferHistory = false, active, zh, refreshRevision = 0, readSourceUrl, onOpenSourceTasks, verification, showVerification}: {
+export function GoalResearchHistory({goalId, originalGoalId = goalId, preferHistory = false, active, zh, refreshRevision = 0, readSourceUrl, onOpenSourceTasks, onOpenResearchSettings, verification, showVerification}: {
   goalId: string; originalGoalId?: string; preferHistory?: boolean; active: boolean; zh: boolean; refreshRevision?: number; readSourceUrl?: string;
   onOpenSourceTasks?: () => void;
+  onOpenResearchSettings?: () => void;
   verification?: GoalVerificationSources;
   showVerification?: number;
 }) {
@@ -530,6 +531,14 @@ export function GoalResearchHistory({goalId, originalGoalId = goalId, preferHist
     <ResearchAnalysisPanel analysis={analysis} onHistory={showHistory}/><ResearchCitationPanel analysis={analysis}/>
   </Fragment> : null;
   const emptyHistoryMessage = zh ? "这个 Goal 尚无研究历程" : "No research history for this Goal yet";
+  const acceptanceTree = verification?.acceptance?.goal_id === goalId
+    ? verification.acceptance.goal_acceptance_contract?.acceptance_tree
+    : undefined;
+  const acceptanceMetricCount = acceptanceTree?.metrics.length ?? 0;
+  const acceptanceSampleCount = (acceptanceTree?.metrics ?? []).reduce(
+    (sum, item) => sum + (Array.isArray(item.history) ? item.history.length : 0),
+    0,
+  );
   const selectedStrategy = hasNativeSource && !emptySourceHistory ? strategies.selection : null;
   // An unaddressed local visit can open its saved case once its own history is confirmed empty.
   const readingCase = caseViewAvailable && (requestedCase === true
@@ -620,7 +629,22 @@ export function GoalResearchHistory({goalId, originalGoalId = goalId, preferHist
       <GoalSourceStrategies key={strategies.scope} goalId={goalId} originalGoalId={originalGoalId}
         sourceUrl={readSourceUrl} zh={zh} selection={strategies.selection ?? "all"} onSelect={strategies.choose} embedded/>
     </> : emptyHistory && !emptyWithAnalysis ? <div className="research-history-empty">
-      <div role="status"><strong>{emptyHistoryMessage}</strong><ContextHelp icon={FlaskConical} label={zh ? "研究历程来源" : "Research history source"}><p>{zh ? "当 Goal 的 AcceptanceTree 含定量 MetricNode 或产生研究问题与测量回执时，这里会自动形成可回读历程，无需手动开启研究模式。" : "When a Goal's AcceptanceTree defines a MetricNode or records research findings and measurements, readable history appears here automatically without a manual research-mode switch."}</p></ContextHelp></div>
+      <div role="status">
+        <strong>{emptyHistoryMessage}</strong>
+        <ContextHelp icon={FlaskConical} label={zh ? "研究历程来源" : "Research history source"}>
+          <p>{zh
+            ? "本视图读取 Explore 实验历程（问题、假设、尝试与结论），仅在该 Goal 能力设置中开启 Explore 研究采集后记录；AcceptanceTree 的定量指标棘轮与测量回执保存在目标验收与验证证据包中，两者分别存储。"
+            : "This view reads Explore history (questions, hypotheses, attempts, and findings), recorded only after Explore collection is enabled in this Goal's capability settings. AcceptanceTree metric ratchets and measurements are stored separately under Goal acceptance and verification."}</p>
+        </ContextHelp>
+        {acceptanceMetricCount > 0 ? <p className="research-history-note">{zh
+          ? `当前 Goal 的 AcceptanceTree 已定义 ${acceptanceMetricCount} 个定量指标并持久化 ${acceptanceSampleCount} 条测量记录（来自目标验收数据源）；尚未开启或产生 Explore 实验历程。`
+          : `This Goal's AcceptanceTree already defines ${acceptanceMetricCount} metric(s) with ${acceptanceSampleCount} persisted measurement(s) under Goal acceptance; Explore collection has no recorded history yet.`}</p> : null}
+      </div>
+      {onOpenResearchSettings ? <button type="button" data-testid="open-goal-research-settings" onClick={onOpenResearchSettings}>{zh ? "前往研究采集设置" : "Open research collection settings"}</button> : null}
+      {verification && acceptanceMetricCount > 0 && !verificationOpen ? <button type="button" onClick={() => {
+        setOpenVerificationSource(historySource);
+        window.requestAnimationFrame(() => verificationEntry.current?.querySelector("summary")?.focus());
+      }}>{zh ? "查看验证证据包" : "Open verification packet"}</button> : null}
     </div> : null}
     {!progressiveOverview ? <ResearchAnalysisStatus analysis={analysis}/> : null}
     {[
