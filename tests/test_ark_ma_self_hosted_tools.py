@@ -1,0 +1,207 @@
+from __future__ import annotations
+
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+from pathlib import Path
+import threading
+from typing import Any
+from urllib.parse import parse_qs, urlparse
+
+from loopx.chat.ark_ma_chat_adapter import ArkMaChatAdapter
+from loopx.control_plane.turn_driver.ark_ma_http_transport import ArkMaHttpClient
+from loopx.control_plane.turn_driver.ark_ma_self_hosted_tools import (
+    build_workspace_self_hosted_tool_executor,
+    self_hosted_tools_enabled,
+)
+
+
+def test_self_hosted_tools_flag_defaults_off_and_executes_six_builtins(tmp_path: Path) -> None:
+    assert self_hosted_tools_enabled({}) is False
+    assert self_hosted_tools_enabled({"LOOPX_ARK_MA_SELF_HOSTED_TOOLS": "1"}) is True
+
+    executor = build_workspace_self_hosted_tool_executor(work_dir=tmp_path, read_only=False)
+
+    # write + read + edit + glob + grep + bash
+    out, err = executor({"name": "write", "input": {"file_path": "sub/demo.txt", "content": "alpha\nbeta\n"}})
+    assert not err and "wrote" in out
+
+    out, err = executor({"name": "read", "input": {"file_path": "sub/demo.txt", "offset": 2, "limit": 1}})
+    assert not err and "2: beta" in out
+
+    out, err = executor(
+        {"name": "edit", "input": {"file_path": "sub/demo.txt", "old_string": "beta", "new_string": "gamma"}}
+    )
+    assert not err and "edited" in out
+    assert (tmp_path / "sub/demo.txt").read_text(encoding="utf-8") == "alpha\ngamma\n"
+
+    out, err = executor({"name": "glob", "input": {"pattern": "**/*.txt"}})
+    assert not err and "demo.txt" in out
+
+    out, err = executor({"name": "grep", "input": {"pattern": "gamma"}})
+    assert not err and "gamma" in out
+
+    out, err = executor({"name": "bash", "input": {"command": "echo LOCAL_HOST_BASH_OK"}})
+    assert not err and "LOCAL_HOST_BASH_OK" in out
+
+    # Fail-closed boundaries: workspace escape, unknown tool, read-only mode
+    out, err = executor({"name": "write", "input": {"file_path": "../escape.txt", "content": "nope"}})
+    assert err and "escapes workspace root" in out
+
+    out, err = executor({"name": "unknown_tool", "input": {}})
+    assert err and "unsupported" in out
+
+    ro_executor = build_workspace_self_hosted_tool_executor(work_dir=tmp_path, read_only=True)
+    out, err = ro_executor({"name": "bash", "input": {"command": "echo hi"}})
+    assert err and "read-only" in out
+    out, err = ro_executor({"name": "write", "input": {"file_path": "x.txt", "content": "x"}})
+    assert err and "read-only" in out
+    out, err = ro_executor({"name": "read", "input": {"file_path": "sub/demo.txt"}})
+    assert not err and "gamma" in out
+
+
+def test_ark_ma_http_client_self_hosted_requires_action_continuation_and_permission_gate(tmp_path: Path) -> None:
+    posted_batches: list[dict[str, Any]] = []
+    posted_headers: list[dict[str, str]] = []
+    events: list[dict[str, Any]] = []
+    permission_mode = ["allow"]
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+        def _json(self, code: int, payload: dict[str, Any]) -> None:
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self) -> None:  # noqa: N802
+            parsed = urlparse(self.path)
+            parts = [p for p in parsed.path.split("/") if p]
+            if len(parts) == 4 and parts[:3] == ["api", "v3", "sessions"]:
+                self._json(200, {"id": parts[3], "status": "idle"})
+                return
+            if len(parts) == 5 and parts[:3] == ["api", "v3", "sessions"] and parts[4] == "events":
+                qs = parse_qs(parsed.query)
+                data = list(reversed(events)) if qs.get("order", ["asc"])[0] == "desc" else list(events)
+                limit = int(qs.get("limit", ["50"])[0])
+                self._json(200, {"data": data[:limit], "next_page": None})
+                return
+            self._json(404, {"error": "not found"})
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length") or "0")
+            payload = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+            parts = [p for p in urlparse(self.path).path.split("/") if p]
+            if parts == ["api", "v3", "sessions"]:
+                self._json(200, {"id": "sesn-sh-1", "status": "idle"})
+                return
+            if len(parts) == 5 and parts[:3] == ["api", "v3", "sessions"] and parts[4] == "events":
+                posted_batches.append(payload)
+                posted_headers.append({k.lower(): v for k, v in self.headers.items()})
+                ev0 = payload["events"][0]
+                if ev0["type"] == "user.message":
+                    uid = f"sevt-u-{len(posted_batches)}"
+                    cid = f"call-{len(posted_batches)}"
+                    events.extend(
+                        [
+                            {"id": uid, "type": "user.message", "content": ev0["content"]},
+                            {
+                                "id": cid,
+                                "type": "agent.tool_use",
+                                "name": "bash",
+                                "evaluated_permission": permission_mode[0],
+                                "input": {"command": "echo RFC0049_HOST_DONE"},
+                            },
+                            {
+                                "id": f"sevt-idle-ra-{len(posted_batches)}",
+                                "type": "session.thread_status_idle",
+                                "stop_reason": {"type": "requires_action", "event_ids": [cid]},
+                            },
+                            {
+                                "id": f"sevt-idle-ra-sess-{len(posted_batches)}",
+                                "type": "session.status_idle",
+                                "stop_reason": {"type": "requires_action", "event_ids": [cid]},
+                            },
+                        ]
+                    )
+                    self._json(200, {"data": [{"id": uid, "type": "user.message"}]})
+                    return
+                if ev0["type"] == "user.tool_result":
+                    tr_id = f"sevt-tr-{len(posted_batches)}"
+                    tool_text = ev0["content"][0]["text"]
+                    events.extend(
+                        [
+                            {"id": tr_id, "type": "user.tool_result", "tool_use_id": ev0["tool_use_id"]},
+                            {
+                                "id": f"sevt-msg-{len(posted_batches)}",
+                                "type": "agent.message",
+                                "content": [{"type": "text", "text": f"GOT:{tool_text.strip()}"}],
+                            },
+                            {
+                                "id": f"sevt-end-{len(posted_batches)}",
+                                "type": "span.model_request_end",
+                                "provider": "byok",
+                                "model_id": "test-model-v1",
+                                "model_usage": {"input_tokens": 500, "output_tokens": 50, "cache_read_input_tokens": 200},
+                            },
+                            {
+                                "id": f"sevt-idle-done-{len(posted_batches)}",
+                                "type": "session.status_idle",
+                                "stop_reason": {"type": "end_turn"},
+                            },
+                        ]
+                    )
+                    self._json(200, {"data": [{"id": tr_id, "type": "user.tool_result"}]})
+                    return
+            self._json(404, {"error": "not found"})
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    host, port = server.server_address
+    base_url = f"http://{host}:{port}"
+    try:
+        env = {
+            "LOOPX_ARK_MA_AGENT_ID": "agent-sh-1",
+            "LOOPX_ARK_MA_BASE_URL": base_url,
+            "ARK_API_KEY": "plat-secret-123456",
+            "LOOPX_ARK_MA_MODEL_AUTH_ENV": "BYOK_KEY",
+            "BYOK_KEY": "byok-secret-654321",
+            "LOOPX_ARK_MA_SELF_HOSTED_TOOLS": "1",
+        }
+        client = ArkMaHttpClient(
+            base_url=base_url,
+            api_key_env="ARK_API_KEY",
+            model_auth_env="BYOK_KEY",
+            poll_interval_seconds=0.02,
+            environ=env,
+        )
+        adapter = ArkMaChatAdapter.start(work_dir=tmp_path, client=client, environ=env)
+        assert adapter.capabilities()["self_hosted_tools"] is True
+
+        resp = adapter.start_turn("run local bash", None)
+        assert "RFC0049_HOST_DONE" in str(resp.get("message") or "")
+        assert len(posted_batches) == 2
+        assert posted_batches[0]["events"][0]["type"] == "user.message"
+        assert posted_batches[1]["events"][0]["type"] == "user.tool_result"
+        assert posted_batches[1]["events"][0]["tool_use_id"] == "call-1"
+        assert len(posted_batches[1]["events"]) == 1
+        assert posted_headers[1]["x-user-model-header-authorization"] == "Bearer byok-secret-654321"
+
+        # Negative case: evaluated_permission == "ask" must fail closed without posting user.tool_result
+        permission_mode[0] = "ask"
+        posted_before = len(posted_batches)
+        raw_events = client.send_turn_events(
+            session_id="sesn-sh-1",
+            text="needs confirmation",
+            timeout_seconds=5.0,
+            tool_executor=build_workspace_self_hosted_tool_executor(work_dir=tmp_path),
+        )
+        assert len(posted_batches) == posted_before + 1
+        assert any(ev.get("type") == "agent.tool_use" and ev.get("evaluated_permission") == "ask" for ev in raw_events)
+    finally:
+        server.shutdown()
+        server.server_close()

@@ -38,6 +38,10 @@ from ..control_plane.turn_driver.ark_ma_turn_host import (
     reduce_ark_ma_turn_events,
     resolve_ark_ma_client_from_env,
 )
+from ..control_plane.turn_driver.ark_ma_self_hosted_tools import (
+    build_workspace_self_hosted_tool_executor,
+    self_hosted_tools_enabled,
+)
 
 EventSink = Callable[[str, dict[str, Any]], None]
 
@@ -130,6 +134,7 @@ class ArkMaChatAdapter:
     context_summary: str = ""
     timeout_sec: float | None = 600.0
     client: ArkMaClient | None = None
+    self_hosted_tools: bool = False
     adapter_kind: str = ARK_MA_CHAT_ADAPTER_KIND
     context_generation: str = field(default_factory=lambda: uuid.uuid4().hex, init=False, repr=False)
     resolved_model: str | None = field(default=None, init=False)
@@ -170,6 +175,7 @@ class ArkMaChatAdapter:
         vault_ids: Sequence[str] | None = None,
         timeout_sec: float | None = 600.0,
         client: ArkMaClient | None = None,
+        self_hosted_tools: bool | None = None,
         environ: Mapping[str, str] | None = None,
     ) -> "ArkMaChatAdapter":
         source = environ if environ is not None else os.environ
@@ -204,6 +210,11 @@ class ArkMaChatAdapter:
             context_summary=context_summary,
             timeout_sec=timeout_sec,
             client=resolved_client,
+            self_hosted_tools=(
+                bool(self_hosted_tools)
+                if self_hosted_tools is not None
+                else self_hosted_tools_enabled(source)
+            ),
         )
         if resume_thread_id and resume_thread_id.strip():
             adapter._primed = True
@@ -219,6 +230,7 @@ class ArkMaChatAdapter:
             "interrupt": True,
             "steering": False,
             "tool_calls": True,
+            "self_hosted_tools": self.self_hosted_tools,
         }
 
     def _ensure_session(self) -> str:
@@ -278,6 +290,7 @@ class ArkMaChatAdapter:
         event_sink: EventSink | None,
         *,
         raw_prompt: bool = False,
+        read_only_tools: bool = False,
         on_usage: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
         if self._closed:
@@ -313,6 +326,14 @@ class ArkMaChatAdapter:
             with guard_ctx:
                 assert self.client is not None
                 if isinstance(self.client, ArkMaHttpClient):
+                    executor = (
+                        build_workspace_self_hosted_tool_executor(
+                            work_dir=self.work_dir,
+                            read_only=read_only_tools,
+                        )
+                        if self.self_hosted_tools
+                        else None
+                    )
                     events = self.client.send_turn_events(
                         session_id=session_id,
                         text=prompt,
@@ -320,6 +341,7 @@ class ArkMaChatAdapter:
                         timeout_seconds=self.timeout_sec,
                         on_event=on_stream_event,
                         cancel_event=cancel_event,
+                        tool_executor=executor,
                     )
                 else:
                     events = self.client.send_turn_events(
@@ -406,11 +428,12 @@ class ArkMaChatAdapter:
         text = str(message or "")
         if not text.strip():
             raise ValueError("user message is required")
-        self._validate_native_task_policy(policy)
+        disclosure = self._validate_native_task_policy(policy)
         return self._run_turn(
             text,
             event_sink,
             raw_prompt=True,
+            read_only_tools=disclosure.get("admittedWriteScope") == "read_only_advisory",
             on_usage=on_usage or on_usage_observed,
         )
 
