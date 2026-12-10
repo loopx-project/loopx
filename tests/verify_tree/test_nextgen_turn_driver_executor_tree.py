@@ -20,6 +20,8 @@ Covers the five core Turn Driver & Executor invariants:
   turn identity conflict fencing, and stop-signal preemption.
 - VT-TURN-DRIVER-05: Multi-step executor continuation, semantic-unit fold
   (`FoldToReceipt`) / `KeepRaw` invariants, and File vs SQLite authority parity.
+- VT-TURN-DRIVER-06: Delegated `task-lease` renewal version advancement, stale
+  expected-version rejection, release invalidation, and un-transferred claim guard.
 
 Zero internal `loopx.*` imports, zero monkeypatches, and zero internal helper
 assertions so the exact suite can run unchanged against a next-gen rewrite
@@ -1403,3 +1405,206 @@ def test_vt_turn_driver_05_multi_step_continuation_fold_keepraw_and_storage_pari
         }
 
     assert observed["file"] == observed["sqlite"], observed
+
+
+def test_vt_turn_driver_06_delegated_task_lease_renewal_and_release_fencing(
+    tmp_path: Path,
+) -> None:
+    """VT-TURN-DRIVER-06: Delegated lease renewal advances version, rejects stale versions, and releases cleanly."""
+    goal_id = "vt-td-06"
+    worker_a = "vt-worker-a"
+    worker_b = "vt-worker-b"
+    lease_key = "vt-td-06-lease-key"
+    project_dir, home_dir, _registry, _runtime_root, base_args = _bootstrap_goal(
+        tmp_path,
+        goal_id=goal_id,
+        agents=(worker_a, worker_b),
+    )
+    todo_id, lease = _add_and_claim_todo(
+        base_args,
+        goal_id=goal_id,
+        agent_id=worker_a,
+        text="Verify delegated task-lease renewal and release fencing.",
+        lease_key=lease_key,
+        cwd=project_dir,
+        home_dir=home_dir,
+    )
+    assert lease["version"] == 1
+    assert lease["lease_epoch"] == 1
+
+    # 1. Inspect confirms active lease ownership.
+    rc_ins, insp, p_ins = _run_json(
+        *base_args,
+        "task-lease",
+        "inspect",
+        "--goal-id",
+        goal_id,
+        "--todo-id",
+        todo_id,
+        cwd=project_dir,
+        home_dir=home_dir,
+    )
+    assert rc_ins == 0 and insp["active"] is True, (insp, p_ins.stderr)
+    assert insp["lease"]["owner"] == worker_a
+    assert insp["lease"]["idempotency_key"] == lease_key
+
+    # 2. Renew advances version preserving lease_epoch and idempotency_key.
+    rc_ren, renewed, p_ren = _run_json(
+        *base_args,
+        "task-lease",
+        "renew",
+        "--goal-id",
+        goal_id,
+        "--todo-id",
+        todo_id,
+        "--owner",
+        worker_a,
+        "--idempotency-key",
+        lease_key,
+        "--expected-version",
+        "1",
+        "--ttl-seconds",
+        "600",
+        cwd=project_dir,
+        home_dir=home_dir,
+    )
+    assert rc_ren == 0 and renewed["ok"] is True, (renewed, p_ren.stderr)
+    assert renewed["lease"]["version"] == 2
+    assert renewed["lease"]["lease_epoch"] == 1
+    assert renewed["lease"]["idempotency_key"] == lease_key
+
+    # 3. Exact replay preserves idempotency (version stays 2); mismatched intent with stale version fails closed.
+    rc_rep, rep, _ = _run_json(
+        *base_args,
+        "task-lease",
+        "renew",
+        "--goal-id",
+        goal_id,
+        "--todo-id",
+        todo_id,
+        "--owner",
+        worker_a,
+        "--idempotency-key",
+        lease_key,
+        "--expected-version",
+        "1",
+        "--ttl-seconds",
+        "600",
+        cwd=project_dir,
+        home_dir=home_dir,
+    )
+    assert rc_rep == 0 and rep["ok"] is True and rep["status"] == "replayed", rep
+    assert rep["lease"]["version"] == 2
+
+    rc_stale, stale, _ = _run_json(
+        *base_args,
+        "task-lease",
+        "renew",
+        "--goal-id",
+        goal_id,
+        "--todo-id",
+        todo_id,
+        "--owner",
+        worker_a,
+        "--idempotency-key",
+        lease_key,
+        "--expected-version",
+        "1",
+        "--ttl-seconds",
+        "900",
+        cwd=project_dir,
+        home_dir=home_dir,
+    )
+    assert rc_stale != 0 or stale.get("ok") is False, stale
+
+    # 4. Release invalidates the active lease and rejects un-transferred foreign claim + post-release renew.
+    rc_rel, released, p_rel = _run_json(
+        *base_args,
+        "task-lease",
+        "release",
+        "--goal-id",
+        goal_id,
+        "--todo-id",
+        todo_id,
+        "--owner",
+        worker_a,
+        "--idempotency-key",
+        lease_key,
+        "--expected-version",
+        "2",
+        cwd=project_dir,
+        home_dir=home_dir,
+    )
+    assert rc_rel == 0 and released["ok"] is True, (released, p_rel.stderr)
+
+    rc_ins2, insp2, _ = _run_json(
+        *base_args,
+        "task-lease",
+        "inspect",
+        "--goal-id",
+        goal_id,
+        "--todo-id",
+        todo_id,
+        cwd=project_dir,
+        home_dir=home_dir,
+    )
+    assert rc_ins2 == 0 and insp2["active"] is False, insp2
+    assert insp2["lease"]["status"] == "released"
+
+    rc_post_ren, post_ren, _ = _run_json(
+        *base_args,
+        "task-lease",
+        "renew",
+        "--goal-id",
+        goal_id,
+        "--todo-id",
+        todo_id,
+        "--owner",
+        worker_a,
+        "--idempotency-key",
+        lease_key,
+        "--expected-version",
+        "3",
+        cwd=project_dir,
+        home_dir=home_dir,
+    )
+    assert rc_post_ren != 0 or post_ren.get("ok") is False, post_ren
+
+    rc_for_claim, for_claim, _ = _run_json(
+        *base_args,
+        "todo",
+        "claim",
+        "--goal-id",
+        goal_id,
+        "--todo-id",
+        todo_id,
+        "--agent-id",
+        worker_b,
+        "--claimed-by",
+        worker_b,
+        "--task-lease-idempotency-key",
+        "vt-td-06-foreign-claim",
+        cwd=project_dir,
+        home_dir=home_dir,
+    )
+    assert rc_for_claim != 0 or for_claim.get("ok") is False, for_claim
+
+    rc_plan, plan, _ = _run_json(
+        *base_args,
+        "turn",
+        "plan",
+        "--goal-id",
+        goal_id,
+        "--agent-id",
+        worker_a,
+        "--host",
+        "generic-cli",
+        "--available-capability",
+        "filesystem_read",
+        "--turn-instance-id",
+        "vt-td-06-post-release",
+        cwd=project_dir,
+        home_dir=home_dir,
+    )
+    assert rc_plan == 0, plan
+    assert plan["route"]["would_invoke_host"] is False, plan
