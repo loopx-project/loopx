@@ -7,7 +7,12 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 
 from ...boundary_authority import checkpointed_boundary_authority_summary
-from ...execution_profile import execution_profile_outcome_floor
+from ...execution_profile import (
+    FINE_GRAINED_TURN_RULE,
+    TURN_GRANULARITY_FINE,
+    execution_profile_is_fine_grained,
+    execution_profile_outcome_floor,
+)
 from ...explore_graph import compact_explore_graph_policy
 from ..projects.registry_codec import load_registry
 from ...orchestration import (
@@ -66,6 +71,8 @@ def quota_execution_profile_summary(value: Any) -> dict[str, Any] | None:
                 )[:2]
             ],
         }
+    if execution_profile_is_fine_grained(value):
+        compact["turn_granularity"] = TURN_GRANULARITY_FINE
     return compact or None
 
 
@@ -99,6 +106,10 @@ def quota_execution_profile_boundary_summary(value: Any) -> dict[str, Any] | Non
     compact = {}
     if summary.get("minimum_scale"):
         compact["minimum_scale"] = summary["minimum_scale"]
+    if execution_profile_is_fine_grained(value):
+        # goal_boundary reaches both full envelopes and initial context reads.
+        compact["turn_granularity"] = TURN_GRANULARITY_FINE
+        compact["turn_rule"] = FINE_GRAINED_TURN_RULE
     return compact or None
 
 

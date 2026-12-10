@@ -528,7 +528,8 @@ def register_todo_command(
     todo_parser.add_argument(
         "--execute",
         action="store_true",
-        help="For archive-completed, project-markdown, or plan-batch, write the active-state edit.",
+        help=("For archive-completed, project-markdown, or plan-batch, write the active-state edit. "
+              "For archive-completed, omit --execute to preview without writing."),
     )
     todo_parser.add_argument(
         "--provider-revision",

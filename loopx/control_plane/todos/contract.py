@@ -2,15 +2,15 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
+from enum import Enum
+from functools import lru_cache
+import json
+from pathlib import Path
 import re
+from typing import cast
 from urllib.parse import quote, unquote
 
-from .completion_state import (
-    normalize_todo_completion_continuation,
-    normalize_todo_completion_recovery,
-    normalize_todo_no_followup as normalize_todo_no_followup,
-    require_todo_completion_metadata,
-)
+from ..effect_runtime import EffectRuntimeRejected, effect_runtime_result
 from .resume_condition import (
     TODO_RESUME_KIND_CAPACITY_AVAILABLE as TODO_RESUME_KIND_CAPACITY_AVAILABLE,
     TODO_RESUME_KIND_MONITOR_CHANGED as TODO_RESUME_KIND_MONITOR_CHANGED,
@@ -108,6 +108,88 @@ from .text import (
     todo_task_class_for_text as todo_task_class_for_text,
     todo_terminal_for_status as todo_terminal_for_status,
 )
+
+# ---------------------------------------------------------------------------
+# Todo completion state facade (TypeScript-owned wire vocabulary)
+# ---------------------------------------------------------------------------
+
+TODO_COMPLETION_STATE_REQUEST_SCHEMA = "loopx_todo_completion_state_request_v0"
+TODO_COMPLETION_STATE_RESULT_SCHEMA = "loopx_todo_completion_state_result_v0"
+_COMPLETION_VALUE_CODEC = json.loads(
+    Path(__file__).with_name("completion_value_codec.json").read_text(encoding="utf-8")
+)
+
+
+class TodoCompletionContinuation(str, Enum):
+    """Stable Python import compatibility for the persisted wire values."""
+
+    ACTIVE_GOAL = "active_goal"
+    SUCCESSOR = "successor"
+    NO_FOLLOWUP = "no_followup"
+
+
+class TodoCompletionRecovery(str, Enum):
+    """Stable Python import compatibility for the persisted wire value."""
+
+    SAME_TURN_TERMINAL_CLOSEOUT = "same_turn_terminal_closeout"
+    LIFECYCLE_REENTRY_TERMINAL_CLOSEOUT = "lifecycle_reentry_terminal_closeout"
+
+
+def _completion_string_value(value: object) -> str:
+    return str(value or "")
+
+
+def _completion_no_followup_value(value: object) -> bool | str:
+    return value if isinstance(value, bool) else _completion_string_value(value)
+
+
+@lru_cache(maxsize=64)
+def _normalize_completion_cached(kind: str, value: bool | str) -> bool | str | None:
+    if kind == "no_followup":
+        if isinstance(value, bool):
+            return value
+        candidate = value.strip(_COMPLETION_VALUE_CODEC["ecmascript_trim"]).lower()
+        if candidate in _COMPLETION_VALUE_CODEC["true_tokens"]:
+            return True
+        if candidate in _COMPLETION_VALUE_CODEC["false_tokens"]:
+            return False
+        return None
+    candidate = str(value).strip(_COMPLETION_VALUE_CODEC["ecmascript_trim"]).lower()
+    vocabulary = TodoCompletionContinuation if kind == "continuation" else TodoCompletionRecovery
+    return candidate if candidate in {item.value for item in vocabulary} else None
+
+
+def normalize_todo_no_followup(value: object) -> bool | None:
+    normalized = _normalize_completion_cached("no_followup", _completion_no_followup_value(value))
+    return normalized if isinstance(normalized, bool) else None
+
+
+def normalize_todo_completion_continuation(value: object) -> str | None:
+    normalized = _normalize_completion_cached("continuation", _completion_string_value(value))
+    return normalized if isinstance(normalized, str) else None
+
+
+def normalize_todo_completion_recovery(value: object) -> str | None:
+    normalized = _normalize_completion_cached("recovery", _completion_string_value(value))
+    return normalized if isinstance(normalized, str) else None
+
+
+def require_todo_completion_metadata(key: str, value: object) -> str | None:
+    raw = _completion_string_value(value)
+    if key == "completion_continuation":
+        normalized = _normalize_completion_cached("continuation", raw)
+        if normalized is None:
+            raise ValueError(
+                "completion_continuation must be one of: active_goal, successor, no_followup"
+            )
+    else:
+        normalized = _normalize_completion_cached("recovery", raw)
+        if normalized is None and raw != "":
+            raise ValueError(
+                "completion_recovery must be same_turn_terminal_closeout "
+                "or lifecycle_reentry_terminal_closeout"
+            )
+    return cast(str | None, normalized)
 
 
 TODO_METADATA_PATTERN = re.compile(r"^\s*<!--\s*loopx:(?:todo\s+)?(?P<body>.*?)\s*-->\s*$")
@@ -862,3 +944,167 @@ def metadata_line_for_todo_block(
     if "status" not in metadata:
         metadata["status"] = TODO_STATUS_DONE if block.get("done") else TODO_STATUS_OPEN
     return _format_todo_metadata_values(metadata)
+
+
+# ---------------------------------------------------------------------------
+# Todo authoring scope transport (TypeScript-owned planning & diagnostics)
+# ---------------------------------------------------------------------------
+
+def todo_authoring_facts(source: Mapping[str, object]) -> dict[str, object]:
+    facts: dict[str, object] = {
+        key: source.get(key)
+        for key in ("status", "task_class", "resume_when", "excluded_agents")
+    }
+    facts.update(
+        {
+            "blocks_agent": normalize_todo_blocks_agent(source.get("blocks_agent")),
+            "bound_agent": normalize_todo_bound_agent(source.get("bound_agent")),
+            "global_gate": normalize_todo_global_gate(source.get("global_gate")),
+            "goal_bound": normalize_todo_goal_bound(source.get("goal_bound")),
+        }
+    )
+    return facts
+
+
+def plan_todo_authoring_scope(
+    *,
+    command: str,
+    role: str,
+    intent: Mapping[str, object],
+    registered_agents: list[str],
+    goal_id: str,
+    todo: Mapping[str, object] | None = None,
+) -> dict[str, object]:
+    facts = todo_authoring_facts(todo or {})
+    try:
+        result = effect_runtime_result(
+            "todo.authoring_scope.plan",
+            {
+                "schema_version": "todo_authoring_scope_request_v0",
+                "command": command,
+                "role": role,
+                "todo": facts,
+                "intent": dict(intent),
+                "registered_agents": registered_agents,
+                "goal_id": goal_id,
+            },
+        )
+    except EffectRuntimeRejected as exc:
+        raise ValueError(str(exc)) from None
+    if (
+        not isinstance(result, dict)
+        or result.get("schema_version") != "todo_authoring_scope_result_v0"
+    ):
+        raise RuntimeError("TypeScript Todo authoring scope result shape mismatch")
+    return cast(dict[str, object], result)
+
+
+def plan_todo_creation_scope(
+    *,
+    role: str,
+    intent: Mapping[str, object],
+    registered_agents: list[str],
+    goal_id: str,
+    unblocks_todo_id: str | None,
+    unblocks_todo_id_declared: bool,
+    monitor_metadata: Mapping[str, object] | None,
+) -> dict[str, object]:
+    """Transport one fresh draft; the existing typed owners compose admission."""
+    try:
+        result = effect_runtime_result(
+            "todo.creation_scope.plan",
+            {
+                "schema_version": "todo_creation_scope_request_v0",
+                "role": role,
+                "intent": dict(intent),
+                "registered_agents": registered_agents,
+                "goal_id": goal_id,
+                "unblocks_todo_id": unblocks_todo_id,
+                "unblocks_todo_id_declared": unblocks_todo_id_declared,
+                "monitor_metadata": dict(monitor_metadata) if monitor_metadata is not None else None,
+            },
+        )
+    except EffectRuntimeRejected as exc:
+        raise ValueError(str(exc)) from None
+    if (
+        not isinstance(result, dict)
+        or result.get("schema_version") != "todo_creation_scope_result_v0"
+        or not isinstance(result.get("monitor_metadata"), dict)
+    ):
+        raise RuntimeError("TypeScript Todo creation scope result shape mismatch")
+    return cast(dict[str, object], result)
+
+
+def require_user_todo_task_class(
+    *,
+    role: str,
+    task_class: str | None,
+    blocks_agent: str | None = None,
+    global_gate: bool | None = None,
+) -> None:
+    # Early syntactic check used by create and the Markdown import codec.
+    plan_todo_authoring_scope(
+        command="class",
+        role=role,
+        intent={
+            "task_class": task_class,
+            "blocks_agent": blocks_agent,
+            "global_gate": global_gate,
+        },
+        registered_agents=[],
+        goal_id="",
+    )
+
+
+# Status asks the canonical reader for these same facts. Keep the wire
+# projection and the standalone diagnostics adapter on one field inventory.
+TODO_CONTRACT_DIAGNOSTIC_FIELDS = (
+    "todo_id",
+    "role",
+    "status",
+    "task_class",
+    "blocks_agent",
+    "global_gate",
+    "bound_agent",
+    "goal_bound",
+    "claimed_by",
+    "excluded_agents",
+    "removed_continuation_policy",
+    "archive_state",
+)
+
+
+def todo_contract_diagnostics(
+    *,
+    todos: list[dict[str, object]],
+    registered_agents: list[str],
+    terminal_statuses: set[str] | frozenset[str],
+) -> dict[str, object]:
+    """Read-only canonical Todo diagnostics; the shared TS owner keeps the rule."""
+    # Transport only bounded semantic facts, never narrative text.
+    rows = [
+        {field: todo.get(field) for field in TODO_CONTRACT_DIAGNOSTIC_FIELDS}
+        for todo in todos
+    ]
+    diagnostics: list[dict[str, object]] = []
+    checked = 0
+    for offset in range(0, len(rows), 512):
+        result = effect_runtime_result(
+            "todo.contract_diagnostics.evaluate",
+            {
+                "schema_version": "todo_contract_diagnostics_request_v0",
+                "todos": rows[offset : offset + 512],
+                "registered_agents": registered_agents,
+                "terminal_statuses": sorted(terminal_statuses),
+            },
+        )
+        if (
+            not isinstance(result, dict)
+            or result.get("schema_version") != "todo_contract_diagnostics_result_v0"
+            or not isinstance(result.get("diagnostics"), list)
+            or not isinstance(result.get("checked"), int)
+        ):
+            raise RuntimeError("TypeScript Todo contract diagnostics result shape mismatch")
+        checked += result["checked"]
+        diagnostics.extend(result["diagnostics"])
+    return {"checked": checked, "diagnostics": diagnostics}

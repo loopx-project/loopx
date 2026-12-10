@@ -18,7 +18,7 @@ def observed_root_turn_workdir(
     stream: BinaryIO, records_start: int, end: int, event: Mapping[str, object],
 ) -> bool:
     """Prove a moved workspace for this wake from Codex's root Turn records."""
-    from .codex_context_history_replay import _mapping_field, _records
+    from .codex_context_history import _mapping_field, _records
 
     turn, workdir = event.get("turn_id"), event.get("cwd")
     if not isinstance(turn, str) or not turn or not isinstance(workdir, str) or not workdir:
@@ -68,8 +68,7 @@ def wake_output_anchor(
 def _presented(state: dict[str, Any], anchor: dict[str, Any]) -> bool:
     """Qualify a model-facing response item; an inner shell hook alone is insufficient."""
     from .codex_context import _context_pages
-    from .codex_context_history_replay import _records
-    from .codex_context_history import _snapshot
+    from .codex_context_history import _records, _snapshot
 
     workspace = state["cwd"]
     scoped = "workspace" in anchor or "context_epoch" in anchor

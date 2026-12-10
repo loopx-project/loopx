@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-from copy import deepcopy
-
 import pytest
 
 from loopx.capabilities.explore.resource_portfolio import (
@@ -230,43 +228,33 @@ def test_resource_count_cli_values_are_normalized_and_duplicates_fail() -> None:
         raise AssertionError("duplicate resource lane should fail closed")
 
 
-@pytest.mark.parametrize(
-    "planner", [build_explore_todo_branch_plan, build_explore_worker_branch_plan]
-)
-@pytest.mark.parametrize("field", ["resource_capacities", "resource_usage"])
 @pytest.mark.parametrize("alias", ["long-pool", "LONG_POOL", "long pool"])
 @pytest.mark.parametrize("reverse", [False, True])
-def test_resource_aliases_cannot_overwrite_capacity_or_usage(
-    planner, field, alias, reverse
-) -> None:
+def test_resource_aliases_cannot_overwrite_a_normalized_count(alias, reverse) -> None:
     entries = [("long_pool", 2), (alias, 0)]
     if reverse:
         entries.reverse()
-    arguments = {
-        "goal_id": "synthetic-resource-aliases",
-        "todos": TODOS,
-        "projection": PROJECTION,
-        "orchestration": ANALYSIS_ONLY,
-        "resource_capacities": CAPACITIES,
-        "resource_usage": USAGE,
-        field: dict(entries),
-    }
-    before = deepcopy(arguments)
+    counts = dict(entries)
 
-    with pytest.raises(ValueError, match=f"{field} repeats resource lane 'long_pool'"):
-        planner(**arguments)
+    with pytest.raises(ValueError, match="resource_capacities repeats resource lane 'long_pool'"):
+        normalize_resource_counts(counts, field_name="resource_capacities")
 
-    assert arguments == before
+    assert list(counts.items()) == entries
+
+
+@pytest.mark.parametrize(
+    "value", [True, False, 0.5, -0.5, -1, float("nan"), float("inf"), "1.5", None]
+)
+def test_normalizer_rejects_invalid_resource_count(value) -> None:
+    with pytest.raises(ValueError, match=r"resource_capacities\['long_pool'\].*non-negative integer"):
+        normalize_resource_counts({"long_pool": value}, field_name="resource_capacities")
 
 
 @pytest.mark.parametrize(
     "planner", [build_explore_todo_branch_plan, build_explore_worker_branch_plan]
 )
 @pytest.mark.parametrize("field", ["resource_capacities", "resource_usage"])
-@pytest.mark.parametrize(
-    "value", [True, False, 0.5, -0.5, -1, float("nan"), float("inf"), "1.5", None]
-)
-def test_invalid_resource_counts_fail_before_planning(planner, field, value) -> None:
+def test_invalid_resource_counts_fail_before_planning(planner, field) -> None:
     with pytest.raises(ValueError, match=rf"{field}\['long_pool'\].*non-negative integer"):
         planner(
             goal_id="synthetic-invalid-resource-counts",
@@ -275,7 +263,7 @@ def test_invalid_resource_counts_fail_before_planning(planner, field, value) -> 
             **{
                 "resource_capacities": CAPACITIES,
                 "resource_usage": USAGE,
-                field: {"long_pool": value},
+                field: {"long_pool": -1},
             },
         )
 

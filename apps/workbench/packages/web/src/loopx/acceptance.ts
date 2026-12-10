@@ -4,6 +4,7 @@
  * Everything here is readback. The core decides what is accepted; this module never infers more than it says.
  */
 import { ActionError } from './actions';
+import { loopxApiPath } from './host-url';
 
 export type AcceptanceStatus = 'unverified' | 'stale' | 'failed' | 'partial' | 'accepted' | 'held';
 export type OracleState = 'unverified' | 'recorded' | 'current' | 'stale' | 'failed' | 'unavailable';
@@ -164,7 +165,7 @@ export function displayStatus(checks: Checks): AcceptanceStatus {
 // ---------------------------------------------------------------- the core
 
 async function call<T>(token: string | undefined, path: string, init: RequestInit = {}): Promise<T> {
-  const res = await fetch(path, {
+  const res = await fetch(loopxApiPath(path), {
     ...init,
     headers: { Authorization: `Bearer ${token ?? ''}`, ...(init.body ? { 'Content-Type': 'application/json' } : {}) },
   });

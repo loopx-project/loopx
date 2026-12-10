@@ -156,6 +156,51 @@ def verify_conversation_provider(session, requested: str, observed: Mapping[str,
         raise session._runtime_error("Codex did not apply the requested conversation provider.")
 
 
+def verify_thread_open(
+    session, observed: Mapping[str, Any], *, method: str, root: Path, sandbox: str,
+    permissions_profile: str | None, resume_thread_id: str | None, fork_thread_id: str | None,
+    write_roots: list[str] | None,
+) -> Path | None:
+    """Verify the native thread and policy, then read any new rollout declaration."""
+    if permissions_profile:
+        active = observed.get("activePermissionProfile")
+        if not isinstance(active, dict) or active.get("id") != permissions_profile:
+            raise session._runtime_error("Codex did not apply the project filesystem permissions.")
+        roots = observed.get("runtimeWorkspaceRoots")
+        if not isinstance(roots, list) or roots != [str(root)]:
+            raise session._runtime_error("Codex did not apply the exact project workspace root.")
+    if write_roots is not None:
+        applied = observed.get("sandbox")
+        applied_roots = applied.get("writableRoots") if isinstance(applied, dict) else None
+        if (not isinstance(applied, dict) or applied.get("type") != "workspaceWrite"
+                or not isinstance(applied_roots, list)
+                or any(path not in applied_roots for path in write_roots)):
+            raise session._runtime_error("Codex did not apply the project Git write roots.")
+    if not session.thread_id:
+        raise session._runtime_error("Codex app-server did not return a thread id.")
+    if resume_thread_id and session.thread_id != resume_thread_id:
+        raise session._runtime_error("Codex app-server resumed an unexpected thread.")
+    thread = observed.get("thread")
+    if fork_thread_id:
+        sandbox_type = {
+            "read-only": "readOnly",
+            "workspace-write": "workspaceWrite",
+            "danger-full-access": "dangerFullAccess",
+        }.get(sandbox)
+        applied_sandbox = observed.get("sandbox")
+        if (session.thread_id == fork_thread_id or not isinstance(thread, dict)
+                or thread.get("forkedFromId") != fork_thread_id
+                or observed.get("cwd") != str(root) or observed.get("approvalPolicy") != "never"
+                or sandbox_type is None or not isinstance(applied_sandbox, dict)
+                or applied_sandbox.get("type") != sandbox_type):
+            raise session._runtime_error("Codex did not verify the original thread and policy of its history fork.")
+    if method == "thread/start" and isinstance(thread, dict) and thread.get("id") == session.thread_id:
+        rollout = thread.get("path")
+        if isinstance(rollout, str) and rollout:
+            return Path(rollout)
+    return None
+
+
 def disable_mcp_servers(config: Mapping[str, Any], host_config: Mapping[str, Any]) -> dict[str, Any]:
     """Disable private native tool sources, including project/managed layers.
 

@@ -25,7 +25,7 @@ from loopx.control_plane.quota.settlement import (
 )
 from loopx.control_plane.todos.active_state_todo_parser import parse_active_state_todos
 from loopx.control_plane.work_items import recommendation_source_io
-from loopx.control_plane.work_items.refresh_recommendation import (
+from loopx.control_plane.work_items.recommendation_source_io import (
     load_refresh_planning_source,
 )
 from loopx.history import load_registry as history_load_registry
@@ -100,7 +100,6 @@ STATE_REFRESH_MODIFIED_PYTHON_PATHS = (
     "loopx/refresh_state/post_commit.py",
     "loopx/presentation/renderers/state_refresh_markdown.py",
     "loopx/control_plane/work_items/recommendation_source_io.py",
-    "loopx/control_plane/work_items/refresh_recommendation.py",
     "loopx/control_plane/todos/provider_projection.py",
     "loopx/control_plane/goals/checkpoint_context_io.py",
     "tests/control_plane/test_state_refresh_equivalence.py",
@@ -676,7 +675,10 @@ def test_refresh_state_run_sqlite_next_action_eliminates_redundant_rereads(
             state_reads.append(self)
             caller = inspect.currentframe()
             if caller is not None and caller.f_back is not None:
-                if Path(caller.f_back.f_code.co_filename).name == "refresh_recommendation.py":
+                if (
+                    Path(caller.f_back.f_code.co_filename).name == "recommendation_source_io.py"
+                    and caller.f_back.f_code.co_name == "load_refresh_planning_source"
+                ):
                     planning_state_reads.append(self)
         return original_read_text(self, encoding=encoding, errors=errors)
 

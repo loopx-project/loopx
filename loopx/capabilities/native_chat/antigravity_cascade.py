@@ -24,7 +24,6 @@ from .antigravity_contracts import (
     IndexedStep,
     JsonDict,
     JsonMap,
-    JsonSeq,
 )
 from .antigravity_discovery import (
     DiscoverFn,
@@ -32,7 +31,9 @@ from .antigravity_discovery import (
     RpcPostFn,
     _is_dict,
     _is_strict_int,
+    _observed_turn_steps as _observed_turn_steps,
     _opt_dict,
+    _read_trajectory_steps as _read_trajectory_steps,
     _rpc_post,
     _start_cascade as _start_cascade,
     _subdict,
@@ -316,96 +317,6 @@ def _turn_steps_allow_completion(
                 ):
                     return False
     return True
-
-
-def _index_step_batch(
-    steps: JsonSeq,
-    requested_start: int,
-    total: int,
-) -> tuple[int, list[IndexedStep], int]:
-    """Decode absolute step indices for one LS trajectory step page."""
-    if requested_start < 0 or total < requested_start:
-        raise ValueError("Antigravity trajectory coverage is incomplete")
-    bases: set[int] = set()
-    validated: list[JsonDict] = []
-    for offset, step in enumerate(steps):
-        if not _is_dict(step):
-            raise ValueError("Antigravity returned an invalid trajectory step")
-        metadata = step.get("metadata")
-        if metadata is not None and not _is_dict(metadata):
-            raise ValueError("Antigravity returned invalid trajectory step metadata")
-        source = metadata.get("sourceTrajectoryStepInfo") if metadata else None
-        if source is not None and not _is_dict(source):
-            raise ValueError("Antigravity returned invalid trajectory step source metadata")
-        index = source.get("stepIndex") if source else None
-        if index is not None:
-            if not _is_strict_int(index) or index < 0:
-                raise ValueError("Antigravity returned an invalid trajectory index")
-            bases.add(index - offset)
-        validated.append(step)
-    if not validated and requested_start < total:
-        raise ValueError("Antigravity trajectory coverage is incomplete")
-    if len(bases) == 1:
-        base = bases.pop()
-    elif not bases and len(validated) == total - requested_start:
-        base = requested_start  # Older servers honor the requested range without metadata.
-    elif not bases and len(validated) == total:
-        base = 0
-    else:
-        raise ValueError("Antigravity trajectory coverage is unknown")
-    if base < 0:
-        raise ValueError("Antigravity trajectory coverage is incomplete")
-    indexed = [(base + offset, step) for offset, step in enumerate(validated)]
-    return base, indexed, base + len(validated)
-
-
-def _observed_turn_steps(
-    steps: JsonSeq,
-    start: int,
-    total: int,
-) -> tuple[list[IndexedStep], int]:
-    """Read absolute native indices; some LS versions ignore range arguments."""
-    _, indexed, covered = _index_step_batch(steps, start, total)
-    current = [(index, step) for index, step in indexed if start <= index < total]
-    if [index for index, _ in current] != list(range(start, total)):
-        raise ValueError("Antigravity trajectory coverage is incomplete")
-    return current, covered
-
-
-def _read_trajectory_steps(
-    fetch_page: Callable[[int, int], object],
-    *,
-    start: int,
-    total: int,
-) -> tuple[list[IndexedStep], int] | None:
-    """Fetch complete trajectory coverage across stepOffset-bounded LS pages."""
-    if start < 0 or total < start:
-        raise ValueError("Antigravity trajectory coverage is incomplete")
-    if start == total:
-        raw = fetch_page(start, total)
-        if raw is None:
-            return None
-        if not isinstance(raw, list):
-            raise ValueError("Antigravity returned no trajectory coverage")
-        return _observed_turn_steps(raw, start, total)
-    cursor = start
-    collected: list[IndexedStep] = []
-    max_covered = total
-    while cursor < total:
-        raw = fetch_page(cursor, total)
-        if raw is None:
-            return None
-        if not isinstance(raw, list):
-            raise ValueError("Antigravity returned no trajectory coverage")
-        base, indexed, batch_end = _index_step_batch(raw, cursor, total)
-        if base > cursor or batch_end <= cursor:
-            raise ValueError("Antigravity trajectory coverage is incomplete")
-        collected.extend((index, step) for index, step in indexed if cursor <= index < total)
-        max_covered = max(max_covered, batch_end)
-        cursor = min(batch_end, total)
-    if [index for index, _ in collected] != list(range(start, total)):
-        raise ValueError("Antigravity trajectory coverage is incomplete")
-    return collected, max_covered
 
 
 def _native_user_input_text(step: JsonMap) -> str | None:
@@ -837,13 +748,9 @@ def _process_turn_steps(
 
 
 def _verify_idle_terminal(
-    current_steps: list[IndexedStep],
-    *,
-    full_prompt: str,
-    read_only_review: bool,
-    idle_expired: bool,
-    timeout_fn: Callable[[str], None],
-    on_retire_active_turn: Callable[[], None],
+    current_steps: list[IndexedStep], *, full_prompt: str, read_only_review: bool,
+    idle_expired: bool, timeout_fn: Callable[[str], None],
+    on_retire_active_turn: Callable[[], None], cancel_grace_active: bool = False,
 ) -> bool:
     """Evaluate terminal idle status, tolerating cleared retries until answer settles."""
     final = current_steps[-1][1] if current_steps else {}
@@ -890,11 +797,12 @@ def _verify_idle_terminal(
             for _, step in current_steps
         )
     ):
+        if cancel_grace_active and not idle_expired:
+            return False
         on_retire_active_turn()
         raise CodexChatAgentError(
             "Antigravity ended with a cancelled step; execution may have occurred.",
-            gate=None,
-            error_code="upstream_transport_failure",
+            gate=None, error_code="upstream_transport_failure",
         )
     planner = _subdict(final, "plannerResponse")
     if cleared_retry or (

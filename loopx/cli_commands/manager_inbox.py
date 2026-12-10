@@ -129,7 +129,12 @@ def _markdown_with_first_page(opening: dict, *, path: Path, reader: Path, reader
     return _render_read_markdown(opening)
 
 
-def _read_markdown(result: dict, *, runtime_root: Path) -> tuple[str, bool]:
+def _read_markdown(
+    result: dict,
+    *,
+    runtime_root: Path,
+    max_inline_output_bytes: int | None = None,
+) -> tuple[str, bool]:
     """Deliver the already-recorded scoped read without repeating its effects."""
     from ..control_plane.turn_driver.native_context_profile import (
         NATIVE_CONTEXT_OUTPUT_ENV,
@@ -138,10 +143,15 @@ def _read_markdown(result: dict, *, runtime_root: Path) -> tuple[str, bool]:
     )
 
     limit = NATIVE_INBOX_MARKDOWN_OUTPUT_BYTES
+    page_bytes, output_bytes = native_context_page_budget()
+    if os.environ.get(NATIVE_CONTEXT_OUTPUT_ENV) != str(output_bytes):
+        page_bytes = output_bytes = limit
+
     view = _share_item_guidance(result)
     body = _render_read_markdown(view)
     size = len((body + os.linesep).encode("utf-8"))
-    if size <= limit:
+    inline_limit = limit if max_inline_output_bytes is None else max_inline_output_bytes
+    if size <= min(inline_limit, output_bytes):
         return body, True
 
     from ..command_invocation import current_loopx_cli_argv
@@ -160,11 +170,6 @@ def _read_markdown(result: dict, *, runtime_root: Path) -> tuple[str, bool]:
             path = Path(reference["path"])
             digest = reference["sha256"]
             reader_argv = current_loopx_cli_argv()
-            page_bytes, output_bytes = native_context_page_budget()
-            # Use the generated host declaration only for the captured reader.
-            # The Markdown opening also has to fit when no tool budget is known.
-            if os.environ.get(NATIVE_CONTEXT_OUTPUT_ENV) != str(output_bytes):
-                page_bytes = output_bytes = limit
             direct_command = context_capture_read_command(path, digest,
                 page_bytes=page_bytes, max_page_output_bytes=output_bytes, reader_argv=reader_argv)
             opening = {"ok": True, "read_complete": False, "sha256": digest, "command": direct_command,
@@ -176,7 +181,7 @@ def _read_markdown(result: dict, *, runtime_root: Path) -> tuple[str, bool]:
                     "--page-bytes and --max-page-output-bytes. "
                     + CONTEXT_CAPTURE_CODE_MODE_GUIDANCE
                     + "Apply any shared_item_guidance to the items on this page. After the page is complete, "
-                      "follow its next_cursor, operation_handoff_next_cursor, or native_child_results.next_cursor with the original Inbox command. "
+                      "follow its next_cursor, operation_handoff_next_cursor, peer_returns.next_cursor, or native_child_results.next_cursor with the original Inbox command. "
                       "A captured page is not request adoption, result consumption or completion."}
             if private_capture_supported():
                 try:
@@ -294,15 +299,22 @@ def register_manager_inbox(subparsers, add_format):
     parser.add_argument("--related-todo-id", action="append", default=[])
     parser.add_argument("--evidence-id", action="append", default=[])
     parser.add_argument("--escalate-after-seconds", type=int, help="For reconciliation: flag cases at or beyond this age in seconds.")
+    parser.add_argument(
+        "--max-inline-output-bytes",
+        type=int,
+        help="For Markdown read: verified per-call tool output budget for an inline page. "
+             "The host's native declaration also limits it.",
+    )
     parser.add_argument("--offset", type=int, default=0)
     parser.add_argument("--limit", type=int, default=8)
-    parser.add_argument("--cursor", help="For read: continue with the previous request, bound peer result or native child result cursor.")
+    parser.add_argument("--cursor", help="For read: continue with a request, peer result or native child result cursor.")
     parser.add_argument("--operation-cursor", help="For read: continue the independent original-operation page.")
     parser.add_argument("--decision", choices=("adopt", "defer", "reject", "no_change"))
     parser.add_argument("--reason")
 
 
 def handle_manager_inbox(args, registry_path, runtime_root):
+    fmt = getattr(args, "subcommand_format", None) or getattr(args, "format", None)
     try:
         context_directory = getattr(args, "codex_context_dir", None)
         context_root = getattr(args, "codex_context_root", None)
@@ -311,6 +323,12 @@ def handle_manager_inbox(args, registry_path, runtime_root):
         remainder = getattr(args, "remaining_work", None)
         resume = getattr(args, "resume_when", None)
         attention_only = getattr(args, "attention_only", False)
+        max_inline_output_bytes = getattr(args, "max_inline_output_bytes", None)
+        if max_inline_output_bytes is not None:
+            if args.manager_inbox_action != "read" or fmt != "markdown":
+                raise ValueError("--max-inline-output-bytes requires a Markdown read")
+            if max_inline_output_bytes <= 0:
+                raise ValueError("--max-inline-output-bytes must be positive")
         if getattr(args, "escalate_after_seconds", None) is not None and args.manager_inbox_action != "reconciliation":
             raise ValueError("--escalate-after-seconds requires reconciliation")
         if attention_only and (args.manager_inbox_action != "read" or getattr(args, "request_id", None) is not None):
@@ -520,16 +538,17 @@ def handle_manager_inbox(args, registry_path, runtime_root):
             )
         elif args.manager_inbox_action == "read":
             from ..control_plane.collaboration.peers import read_inbox
-            from ..control_plane.turn_driver.codex_context import native_inbox_read_turn
+            from ..control_plane.turn_driver.codex_context import native_inbox_read_scope
 
             request_id = getattr(args, "request_id", None)
-            turn_id = native_inbox_read_turn(
+            native_read = native_inbox_read_scope(
                 registry_path=registry_path, runtime_root=runtime_root,
                 goal_id=args.goal_id, agent_id=args.agent_id,
                 requested_turn_id=getattr(args, "turn_instance_id", None),
                 context_directory=context_directory, context_root=context_root,
             )
-            if turn_id is None and context_directory is None:
+            turn_id = native_read.turn_instance_id if native_read else None
+            if native_read is None and context_directory is None:
                 from ..hosts.agy.thread_activity import antigravity_inbox_read_turn
 
                 turn_id = antigravity_inbox_read_turn(
@@ -542,7 +561,8 @@ def handle_manager_inbox(args, registry_path, runtime_root):
                 )
             result = read_inbox(runtime_root, registry_path, args.goal_id, args.agent_id,
                                 workspace=Path.cwd(), cursor=cursor, operation_cursor=operation_cursor,
-                                request_id=request_id, attention_only=attention_only, turn_instance_id=turn_id)
+                                request_id=request_id, attention_only=attention_only, turn_instance_id=turn_id,
+                                summarize_assessed_requests=bool(native_read and native_read.summarize_assessed_requests))
             result["instruction"] += " " + collaboration_answer_instruction()
             if request_id is None:
                 result["followthrough"] += (
@@ -635,9 +655,12 @@ def handle_manager_inbox(args, registry_path, runtime_root):
         }
     except (OSError, ValueError) as exc:
         result = {"ok": False, "error": str(exc), **lock_timeout_error_fields(exc)}
-    fmt = getattr(args, "subcommand_format", None) or getattr(args, "format", None)
     if args.manager_inbox_action == "read" and fmt == "markdown" and result["ok"]:
-        body, ok = _read_markdown(result, runtime_root=runtime_root)
+        body, ok = _read_markdown(
+            result,
+            runtime_root=runtime_root,
+            max_inline_output_bytes=max_inline_output_bytes,
+        )
         print(body)
         return 0 if ok else 1
     print(json.dumps(result, ensure_ascii=False, indent=2))

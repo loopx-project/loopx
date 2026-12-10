@@ -56,11 +56,20 @@ struct RuntimeRetry {
 #[derive(Default)]
 struct ServiceRetry {
     failures: u32,
+    consecutive_same_code_failures: u32,
+    last_code: Option<&'static str>,
     next_attempt: Option<Instant>,
 }
 
 impl ServiceRetry {
-    fn failed(&mut self, now: Instant) {
+    fn failed(&mut self, now: Instant, code: &'static str) {
+        if self.last_code == Some(code) {
+            self.consecutive_same_code_failures =
+                self.consecutive_same_code_failures.saturating_add(1);
+        } else {
+            self.consecutive_same_code_failures = 1;
+            self.last_code = Some(code);
+        }
         let delay = Duration::from_secs((2_u64 << self.failures.min(5)).min(60));
         self.failures = self.failures.saturating_add(1);
         self.next_attempt = Some(now + delay);
@@ -467,16 +476,30 @@ impl Maintenance {
                     let code = crate::services::activation_error_code(&error)
                         .unwrap_or("service_start_failed");
                     let mut details = json!({"code":code});
-                    if crate::services::runtime_alignment_error(code) {
-                        let failed_at = now();
-                        let mut retry = self.service_retry.lock().unwrap();
-                        retry.failed(failed_at);
-                        details["retry_after_ms"] =
-                            json!(retry.remaining(failed_at).as_millis() as u64);
-                    } else {
+                    if crate::services::terminal_service_error(code) {
                         *self.service_retry.lock().unwrap() = ServiceRetry::default();
+                        self.publish("error", details);
+                    } else {
+                        if crate::services::runtime_alignment_error(code) {
+                            let failed_at = now();
+                            let mut retry = self.service_retry.lock().unwrap();
+                            retry.failed(failed_at, code);
+                            if retry.consecutive_same_code_failures >= 2
+                                && matches!(
+                                    code,
+                                    "service_runtime_alignment_unavailable"
+                                        | "service_runtime_route_unverified"
+                                )
+                            {
+                                details["show_runtime_recovery"] = true.into();
+                            }
+                            details["retry_after_ms"] =
+                                json!(retry.remaining(failed_at).as_millis() as u64);
+                        } else {
+                            *self.service_retry.lock().unwrap() = ServiceRetry::default();
+                        }
+                        self.publish("service_error", details);
                     }
-                    self.publish("service_error", details);
                 }
                 Err(error)
             }
@@ -1205,6 +1228,39 @@ fn runtime_state_publishes_own_phase(error: &str) -> bool {
     )
 }
 
+// Reopening a workspace can use a verified same-version service without an
+// install, provider restart or network ancestry lookup.
+fn ready_installer_default(
+    cached: &crate::services::SelectedRuntime,
+    endpoints: &crate::service_endpoints::ServiceEndpoints,
+) -> Option<crate::services::SelectedRuntime> {
+    use crate::services::{
+        discovered_loopx_executables, runtime_identity_for_executable, runtime_ready,
+        SelectedRuntime,
+    };
+    let old = cached.identity.as_ref()?;
+    let executable = discovered_loopx_executables().into_iter().next()?;
+    if executable == cached.executable {
+        return None;
+    }
+    let identity = runtime_identity_for_executable(&executable)?;
+    if old["package_version"].as_str()? != identity["package_version"].as_str()?
+        || !crate::runtime_selection::same_release_installation(
+            &cached.executable,
+            old,
+            &executable,
+            &identity,
+        )
+    {
+        return None;
+    }
+    let candidate = SelectedRuntime {
+        executable,
+        identity: Some(identity),
+    };
+    runtime_ready(&candidate, endpoints).then_some(candidate)
+}
+
 fn resume_runtime(
     app: &AppHandle,
     endpoints: &crate::service_endpoints::ServiceEndpoints,
@@ -1212,7 +1268,7 @@ fn resume_runtime(
     use crate::runtime_ancestry::compare_official_commits;
     use crate::runtime_selection::{
         is_private_runtime, prefer_current_bundle, prefer_discovered_runtime,
-        same_release_installation, Selection,
+        same_release_installation, should_adopt_default_cli, Selection,
     };
     let mut selection = crate::runtime_selection::selected(app)?;
     let mut installed = crate::services::runtime_identity_for_executable(&selection.executable);
@@ -1237,13 +1293,21 @@ fn resume_runtime(
     if !selection.environment_override
         && !endpoints.isolated
         && !state.upgrade_request.get().is_some_and(Option::is_some)
-        && crate::services::runtime_ready(&current, endpoints)
     {
-        state.separately_managed_runtime.store(
-            !is_private_runtime(&selection.executable, &private_executable),
-            Ordering::Release,
-        );
-        return Ok(current);
+        let ready = if crate::services::runtime_ready(&current, endpoints) {
+            Some(current.clone())
+        } else if selection.explicit {
+            ready_installer_default(&current, endpoints)
+        } else {
+            None
+        };
+        if let Some(ready) = ready {
+            state.separately_managed_runtime.store(
+                !is_private_runtime(&ready.executable, &private_executable),
+                Ordering::Release,
+            );
+            return Ok(ready);
+        }
     }
     let bundled = match bundled_runtime::identity(app) {
         Ok(identity) => identity,
@@ -1266,6 +1330,7 @@ fn resume_runtime(
     if !selection.environment_override {
         let mut candidates = crate::services::discovered_loopx_executables();
         let default_executable = candidates.first().cloned();
+        let cli_upgrade_in_progress = state.upgrade_request.get().is_some_and(Option::is_some);
         candidates.push(private_executable.to_string_lossy().into_owned());
         for executable in candidates {
             if executable == selection.executable {
@@ -1273,6 +1338,8 @@ fn resume_runtime(
             }
             if let Some(identity) = crate::services::runtime_identity_for_executable(&executable) {
                 let replace = installed.as_ref().is_none_or(|current| {
+                    let current_is_private =
+                        is_private_runtime(&selection.executable, &private_executable);
                     if is_private_runtime(&executable, &private_executable)
                         && identity["source_revision"] == bundled["source_revision"]
                     {
@@ -1280,21 +1347,38 @@ fn resume_runtime(
                             app.package_info(),
                             current,
                             &identity,
-                            is_private_runtime(&selection.executable, &private_executable),
+                            current_is_private,
                             compare_official_commits,
                         )
                     } else {
+                        let is_default = default_executable.as_ref() == Some(&executable);
+                        let same_install = is_default
+                            && same_release_installation(
+                                &selection.executable,
+                                current,
+                                &executable,
+                                &identity,
+                            );
+                        let default_serves_managed = is_default
+                            && current_is_private
+                            && !endpoints.isolated
+                            && crate::services::runtime_ready(
+                                &crate::services::SelectedRuntime {
+                                    executable: executable.clone(),
+                                    identity: Some(identity.clone()),
+                                },
+                                endpoints,
+                            );
                         prefer_discovered_runtime(
                             app.package_info(),
                             current,
                             &identity,
-                            default_executable.as_ref() == Some(&executable)
-                                && same_release_installation(
-                                    &selection.executable,
-                                    current,
-                                    &executable,
-                                    &identity,
-                                ),
+                            should_adopt_default_cli(
+                                current_is_private,
+                                same_install,
+                                default_serves_managed,
+                                is_default && cli_upgrade_in_progress,
+                            ),
                             compare_official_commits,
                         )
                     }
@@ -1641,12 +1725,45 @@ pub fn start_services(
                 return Err(error);
             }
         };
-        crate::services::ServiceSet::start(&runtime, endpoints, |pending| {
+        let connect_progress = |pending: &[crate::services::ServiceKind]| {
             let service = crate::services::ServiceKind::pending_label(pending);
             app.state::<Maintenance>()
                 .publish("connecting", json!({"service":service}));
-        })
-        .map_err(|e| e.to_string())
+        };
+        match crate::services::ServiceSet::start(&runtime, endpoints, connect_progress) {
+            Ok(services) => Ok(services),
+            Err(error)
+                if crate::services::terminal_service_error(&error.to_string())
+                    && endpoints.surface
+                        == crate::service_endpoints::WorkspaceSurface::Workbench =>
+            {
+                let prepared = if let Some(existing) = bundled_runtime::prepared_workbench_dir(app)
+                {
+                    Some(existing)
+                } else if bundled_runtime::repair_resources_available(app) {
+                    app.state::<Maintenance>()
+                        .publish("installing_runtime", json!({"component":"workbench"}));
+                    match bundled_runtime::prepare_bundled_workbench(app, &runtime.executable) {
+                        Ok(dir) => Some(dir),
+                        Err(prepare_error) => return Err(prepare_error),
+                    }
+                } else {
+                    None
+                };
+                if let Some(workbench_dir) = prepared {
+                    crate::services::ServiceSet::start_with_workbench(
+                        &runtime,
+                        endpoints,
+                        Some(&workbench_dir),
+                        connect_progress,
+                    )
+                    .map_err(|e| e.to_string())
+                } else {
+                    Err(error.to_string())
+                }
+            }
+            Err(error) => Err(error.to_string()),
+        }
     });
     if let Ok(Some(services)) = &result {
         // Discovery is not adoption. Failed starts must preserve the previous
@@ -2706,6 +2823,17 @@ mod tests {
                     state.snapshot.lock().unwrap()["details"]["retry_after_ms"],
                     delay * 1000
                 );
+                assert_eq!(
+                    state.snapshot.lock().unwrap()["details"]["show_runtime_recovery"]
+                        .as_bool()
+                        .unwrap_or(false),
+                    delay > 2
+                        && matches!(
+                            code,
+                            "service_runtime_alignment_unavailable"
+                                | "service_runtime_route_unverified"
+                        )
+                );
                 clock.set(clock.get() + Duration::from_secs(delay) - Duration::from_millis(1));
                 assert!(state
                     .reconcile_services_with_clock::<()>(
@@ -2725,6 +2853,38 @@ mod tests {
             );
             assert_eq!(state.startup_snapshot()["phase"], "ready");
             assert!(state.service_retry.lock().unwrap().next_attempt.is_none());
+        }
+    }
+
+    #[test]
+    fn alternating_alignment_errors_preserve_backoff() {
+        let state = Maintenance::default();
+        let clock = std::cell::Cell::new(Instant::now());
+        let unavailable = "service_runtime_alignment_unavailable";
+        let unverified = "service_runtime_route_unverified";
+
+        for (code, delay, show_recovery) in [
+            (unavailable, 2, false),
+            (unverified, 4, false),
+            (unavailable, 8, false),
+            (unverified, 16, false),
+            (unverified, 32, true),
+            (unavailable, 60, false),
+            (unavailable, 60, true),
+        ] {
+            assert_eq!(
+                state.reconcile_services_with_clock::<()>(|| clock.get(), || Err(code.into())),
+                Err(code.into())
+            );
+            let snapshot = state.snapshot.lock().unwrap();
+            assert_eq!(snapshot["details"]["retry_after_ms"], delay * 1000);
+            assert_eq!(
+                snapshot["details"]["show_runtime_recovery"]
+                    .as_bool()
+                    .unwrap_or(false),
+                show_recovery
+            );
+            clock.set(clock.get() + Duration::from_secs(delay));
         }
     }
 

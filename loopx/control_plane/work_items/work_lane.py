@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, TypeGuard
 
+from ..content_digest import ENVELOPED_SHA256_PATTERN
 from ..effect_program import ReceiptBoundMonitorPhase
 from ..todos.contract import TODO_TASK_CLASS_MONITOR, normalize_todo_id
 from ..todos.todo_semantics import todo_priority_label, todo_priority_rank
@@ -433,6 +434,12 @@ def operator_inbox_material_review_due_work_lane_contract(
         min(int(urgency.get("material_review_drain_limit") or 20), 100),
     )
     drain_command = str(inbox.get("drain_command") or "").strip()
+    material_page = urgency.get("material_review_page_ref")
+    if material_page is not None:
+        if not isinstance(material_page, str) or not ENVELOPED_SHA256_PATTERN.fullmatch(material_page):
+            raise ValueError("invalid material review page reference")
+        if drain_command:
+            drain_command += f" --expect-material-page {material_page}"
     if drain_command and " --limit " not in f" {drain_command} ":
         drain_command = f"{drain_command} --limit {drain_limit}"
     return {
@@ -459,6 +466,7 @@ def operator_inbox_material_review_due_work_lane_contract(
         ),
         "drain_limit": drain_limit,
         "drain_command": drain_command or None,
+        **({"material_review_page_ref": material_page} if material_page else {}),
         "semantic_triage_required": True,
         "allowed_dispositions": [
             "steer_current_turn",

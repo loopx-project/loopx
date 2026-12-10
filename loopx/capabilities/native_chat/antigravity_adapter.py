@@ -101,6 +101,8 @@ __all__ = [
     "resolve_antigravity_model_placeholder",
 ]
 
+ANTIGRAVITY_RECONNECT_CANCEL_GRACE_SEC = 15.0
+
 
 def _current_uid() -> int | None:
     uid = os.getuid() if hasattr(os, "getuid") else None
@@ -155,10 +157,6 @@ def probe_cascade_running(cascade_id: str, *, timeout: float = 1.5) -> bool:
     )
 
 
-def _discovered_model_configs(discovered: JsonMap) -> list[JsonDict]:
-    return _discovery._discovered_model_configs(discovered, rpc_post_fn=_rpc_post)
-
-
 def offered_antigravity_model_options(
     *, discovered: JsonMap | None = None,
 ) -> list[AntigravityModelOptionDict]:
@@ -170,15 +168,6 @@ def offered_antigravity_model_options(
 
 def _start_cascade(ls_url: str, csrf_token: str, work_dir: Path) -> str:
     return _cascade._start_cascade(ls_url, csrf_token, work_dir, rpc_post_fn=_rpc_post)
-
-
-def _parse_native_final_response(
-    raw: str, *, work_dir: Path, team_plan_context: JsonMap | None = None,
-) -> JsonDict:
-    return _cascade._parse_native_final_response(
-        raw, work_dir=work_dir, team_plan_context=team_plan_context,
-        parse_response_fn=parse_agent_response,
-    )
 
 
 class AntigravityAdapter:
@@ -410,7 +399,8 @@ class AntigravityAdapter:
             )
         ls_url, csrf_token = str(discovered["url"]), str(discovered["csrf_token"])
         model_id, model_placeholder = resolve_antigravity_model_placeholder(
-            req_model, req_effort, dynamic_configs=_discovered_model_configs(discovered),
+            req_model, req_effort,
+            dynamic_configs=_discovery.read_discovered_model_configs(discovered, rpc_post_fn=_rpc_post),
         )
 
         max_steps = _max_cascade_steps(env)
@@ -633,6 +623,7 @@ class AntigravityAdapter:
         last_progress_at = time.monotonic()
         idle_status_since: float | None = None
         transport_error_since: float | None = None
+        reconnected_at: float | None = None
         idle_grace = (
             effective_idle_timeout
             if effective_idle_timeout is not None
@@ -688,7 +679,7 @@ class AntigravityAdapter:
             method: str, args: JsonMap, final_read_deadline: float | None,
             *, include_cascade_id: bool = True,
         ) -> JsonMap | None:
-            nonlocal transport_error_since
+            nonlocal transport_error_since, reconnected_at
             remaining = _observe_budget(final_read_deadline)
             payload: JsonDict = (
                 {"cascadeId": target_cascade_id, **args} if include_cascade_id else dict(args)
@@ -708,6 +699,7 @@ class AntigravityAdapter:
                         failure_exc = retry_exc
                     else:
                         transport_error_since = None
+                        reconnected_at = time.monotonic()
                         if deadline is not None and time.monotonic() >= deadline:
                             timeout("hard")
                         return result
@@ -730,6 +722,8 @@ class AntigravityAdapter:
                 )
                 return None
             else:
+                if transport_error_since is not None:
+                    reconnected_at = time.monotonic()
                 transport_error_since = None
                 if deadline is not None and time.monotonic() >= deadline:
                     timeout("hard")
@@ -782,6 +776,7 @@ class AntigravityAdapter:
                     now = time.monotonic()
                     if s_status == "CASCADE_RUN_STATUS_RUNNING":
                         idle_status_since = None
+                        reconnected_at = None
                         if (
                             last_summary_key == mod_key
                             and saw_running_or_new_step
@@ -799,6 +794,9 @@ class AntigravityAdapter:
                 if traj is None:
                     continue
             status = str(traj.get("status") or "")
+            if status == "CASCADE_RUN_STATUS_RUNNING":
+                # A steps-page reconnect below invalidates this status sample.
+                reconnected_at = None
             total_steps = _as_int(traj.get("numTotalSteps"))
             if _obs._awaiting_transient_continuation(
                 retry_state, status=status, total_steps=total_steps, final_read_deadline=final_read_deadline,
@@ -901,6 +899,8 @@ class AntigravityAdapter:
                 if _cascade._verify_idle_terminal(
                     current_steps, full_prompt=full_prompt, read_only_review=self._read_only_review,
                     idle_expired=idle_expired, timeout_fn=timeout, on_retire_active_turn=self._retire_active_turn,
+                    cancel_grace_active=reconnected_at is not None
+                    and now - reconnected_at < ANTIGRAVITY_RECONNECT_CANCEL_GRACE_SEC,
                 ):
                     break
             elif idle_expired:
@@ -924,8 +924,9 @@ class AntigravityAdapter:
             )
         if self._read_only_review:
             _validate_review_envelope(latest_response_text)
-        parsed = _parse_native_final_response(
+        parsed = _cascade._parse_native_final_response(
             latest_response_text, work_dir=self.work_dir, team_plan_context=self.team_plan_context,
+            parse_response_fn=parse_agent_response,
         )
         if not isolated_cascade and not self._read_only_review:
             self._primed_turn_prompt_mode = self.runtime_profile

@@ -90,7 +90,6 @@ Compacted should-run verdict carried by status/should-run payloads and the Turn 
 Class of a proposed Goal amendment.
 
 - Tier / 层级: `cross_runtime`; status / 状态: `canonical`.
-- python: [`GOAL_AMENDMENT_CLASSES`](../../loopx/control_plane/goals/goal_amendment_proposal.py).
 - typescript: [`GOAL_AMENDMENT_CLASSES`](../../loopx/control_plane/goals/goal_amendment_proposal.ts).
 - Values / 值: `lane_route`, `shared_work_graph`, `shared_acceptance`, `protected_authority`.
 
@@ -99,7 +98,6 @@ Class of a proposed Goal amendment.
 Admission verdict for a Goal amendment proposal.
 
 - Tier / 层级: `cross_runtime`; status / 状态: `canonical`.
-- python: [`GOAL_AMENDMENT_PROPOSAL_ADMISSIONS`](../../loopx/control_plane/goals/goal_amendment_proposal.py).
 - typescript: [`GOAL_AMENDMENT_PROPOSAL_ADMISSIONS`](../../loopx/control_plane/goals/goal_amendment_proposal.ts).
 - Values / 值: `admitted`, `needs_rebase`.
 
@@ -108,7 +106,6 @@ Admission verdict for a Goal amendment proposal.
 Fact recorded with a Goal amendment admission verdict.
 
 - Tier / 层级: `cross_runtime`; status / 状态: `canonical`.
-- python: [`GOAL_AMENDMENT_PROPOSAL_ADMISSION_FACTS`](../../loopx/control_plane/goals/goal_amendment_proposal.py).
 - typescript: [`GOAL_AMENDMENT_PROPOSAL_ADMISSION_FACTS`](../../loopx/control_plane/goals/goal_amendment_proposal.ts).
 - Values / 值: `base_state_event_basis_sequence_behind_derived_head`, `base_source_basis_digest_mismatch`, `base_source_basis_unverifiable`, `base_revision_basis_superseded`.
 
@@ -162,7 +159,6 @@ Receipt-bound phase of a Turn journal replay settlement.
 Legal scheduler cadence state transition.
 
 - Tier / 层级: `cross_runtime`; status / 状态: `canonical`.
-- python: [`SchedulerCadenceTransition`](../../loopx/control_plane/scheduler/state_transition_rules.py).
 - typescript: [`SCHEDULER_CADENCE_TRANSITIONS`](../../loopx/control_plane/scheduler/state_transition_rules.ts).
 - Values / 值: `initial`, `identity_reset`, `retry_unacknowledged_failure`, `hold_active_initial`, `advance_after_interval`, `hold_until_interval`.
 
@@ -171,7 +167,6 @@ Legal scheduler cadence state transition.
 Legal scheduler host state transition.
 
 - Tier / 层级: `cross_runtime`; status / 状态: `canonical`.
-- python: [`SchedulerHostTransition`](../../loopx/control_plane/scheduler/state_transition_rules.py).
 - typescript: [`SCHEDULER_HOST_TRANSITIONS`](../../loopx/control_plane/scheduler/state_transition_rules.ts).
 - Values / 值: `apply_required`, `host_match_ack_required`, `recorded_failure_suppressed`, `settled`.
 
@@ -223,7 +218,7 @@ How a settlement step binds to its receipt.
 - Tier / 层级: `cross_runtime`; status / 状态: `canonical`.
 - python: [`SettlementBindingKind`](../../loopx/control_plane/effect_program.py).
 - typescript: [`SETTLEMENT_BINDING_KINDS`](../../loopx/control_plane/effect_program.ts).
-- Values / 值: `todo`, `autonomous_replan`, `request`, `unbound`.
+- Values / 值: `todo`, `autonomous_replan`, `request`, `work_lane`, `unbound`.
 
 ## settlement_failure_kind
 
@@ -265,7 +260,7 @@ Operation accepted by the shipped native lease lifecycle request decoder; acquis
 Continuation declared by a completing Todo.
 
 - Tier / 层级: `cross_runtime`; status / 状态: `canonical`.
-- python: [`TodoCompletionContinuation`](../../loopx/control_plane/todos/completion_state.py).
+- python: [`TodoCompletionContinuation`](../../loopx/control_plane/todos/contract.py).
 - typescript: [`TODO_COMPLETION_CONTINUATIONS`](../../loopx/control_plane/todos/completion_state.ts).
 - Values / 值: `active_goal`, `successor`, `no_followup`.
 
@@ -274,7 +269,7 @@ Continuation declared by a completing Todo.
 Recovery path when a Todo completion cannot continue.
 
 - Tier / 层级: `cross_runtime`; status / 状态: `canonical`.
-- python: [`TodoCompletionRecovery`](../../loopx/control_plane/todos/completion_state.py).
+- python: [`TodoCompletionRecovery`](../../loopx/control_plane/todos/contract.py).
 - typescript: [`TODO_COMPLETION_RECOVERIES`](../../loopx/control_plane/todos/completion_state.ts).
 - Values / 值: `same_turn_terminal_closeout`, `lifecycle_reentry_terminal_closeout`.
 

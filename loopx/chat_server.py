@@ -4,7 +4,6 @@ from .control_plane.goals.acceptance_http import GoalAcceptanceRequestMixin
 
 import json
 import mimetypes
-import re
 import time
 import uuid
 from collections.abc import Callable, Mapping
@@ -38,6 +37,7 @@ from .chat.goal_subagent_api import (
     add_goal_subagent_capability,
     add_goal_subagent_routes,
 )
+from .chat.ingress_common import ChatTurnAcceptanceReadError
 from .chat.result_files_api import ChatResultFilesRequestMixin
 from .capabilities.native_chat.model_settings_api import ChatModelSettingsRequestMixin
 from .capabilities.native_chat.queue_api import ChatQueueRequestMixin
@@ -57,6 +57,7 @@ from .chat_manager import (
 from .control_plane.collaboration import conversation_scope
 from .chat.session_open import open_chat_session
 from .chat.ssh_source_api import SshSourceRequestMixin
+from .capabilities.native_chat.turn_feedback import project_native_turn_feedback
 from .chat_store import TERMINAL_EVENT_BY_TURN_STATE, TERMINAL_EVENT_KINDS, ChatSessionStore
 from .capabilities.native_chat.model_settings import normalize_agent_reasoning_effort, normalize_agent_model_id
 from .extensions.lark.private_conversation_api import PrivateConversationRequestMixin, PRIVATE_CONVERSATIONS_PATH
@@ -137,6 +138,7 @@ from .status_server import (
     DisconnectSafeHTTPServer,
     is_client_disconnect_error,
     is_loopback_host,
+    loopback_authority,
     parse_strict_json_object,
     send_http_response,
 )
@@ -165,23 +167,8 @@ CHAT_ACTIONS_PATH = "/api/actions"
 CHAT_ACTION_PREVIEW_PATH = f"{CHAT_ACTIONS_PATH}/preview"
 
 
-_CHAT_HOST_AUTHORITY = re.compile(
-    r"(127\.0\.0\.1|localhost|\[::1\])(?::([0-9]{1,5}))?", re.ASCII | re.IGNORECASE
-)
-
-
-def _chat_authority(value: str) -> tuple[str, int] | None:
-    match = _CHAT_HOST_AUTHORITY.fullmatch(value)
-    if match is None:
-        return None
-    port = int(match.group(2) or 80)
-    if not 1 <= port <= 65535:
-        return None
-    return match.group(1).lower(), port
-
-
 def _chat_origin_allowed(origin: str, host: tuple[str, int]) -> bool:
-    return origin.startswith("http://") and _chat_authority(origin.removeprefix("http://")) == host
+    return origin.startswith("http://") and loopback_authority(origin.removeprefix("http://")) == host
 
 
 def chat_cors_response_headers(origin: str | None) -> dict[str, str]:
@@ -360,7 +347,7 @@ class ChatRequestHandler(
         self._cors_origin: str | None = None
         hosts = self.headers.get_all("Host", [])
         origins = self.headers.get_all("Origin", [])
-        host = _chat_authority(hosts[0]) if len(hosts) == 1 else None
+        host = loopback_authority(hosts[0]) if len(hosts) == 1 else None
         if host is None or len(origins) > 1 or (origins and not _chat_origin_allowed(origins[0], host)):
             self._send_error("LoopX Chat requires a loopback Host and an allowed browser origin.", status=403)
             return False
@@ -714,7 +701,7 @@ class ChatRequestHandler(
                              error_code="runtime_error" if exc.error_code == "resume_failed" else exc.error_code,
                              delivery_state="not_delivered", turn_replay_safe=True)
             return
-        except ChatTurnAcceptanceUnavailableError:
+        except (ChatTurnAcceptanceUnavailableError, ChatTurnAcceptanceReadError):
             self._send_error(
                 "Chat turn acceptance is temporarily unavailable.",
                 status=503,
@@ -784,7 +771,13 @@ class ChatRequestHandler(
                 registry=self.server.registry_path, selection=selection,
                 project_history_messages=(lambda messages: media.insert(messages, markers)) if markers else None,
                 project_provider=lambda rows: self._link_history_images(
-                    session_id, session, selection, project_private_reply_history(store, session, rows)))
+                    session_id, session, selection, project_private_reply_history(
+                        store, session, project_native_turn_feedback(
+                            rows, session_id,
+                            lambda sid, tid: (
+                                loader(sid, tid) if callable(loader := getattr(store, "load_turn", None)) else None
+                            ),
+                        ))))
             if markers and "session" in payload:
                 payload["session"] = media.summary(payload["session"], markers)
             self._send_json(payload)
@@ -1134,8 +1127,10 @@ class ChatRequestHandler(
     def _goal_channel_setup(self) -> None:
         try:
             body = self._read_json()
-            if set(body) - {"goal_id", "target", "execute"}:
+            if set(body) - {"goal_id", "target", "execute", "notifications_only"}:
                 raise ValueError("unknown Goal Channel setup field")
+            if "notifications_only" in body and not isinstance(body["notifications_only"], bool):
+                raise ValueError("notifications_only must be a boolean")
             goal_id = _compact_text(body.get("goal_id"), limit=160)
             target_name = _compact_text(body.get("target"), limit=120)
             execute = body.get("execute") is True
@@ -1160,6 +1155,7 @@ class ChatRequestHandler(
                 binding_path=binding_path,
                 target_name=target_name,
                 provider_target=provider_target,
+                notifications_only=body.get("notifications_only", False),
                 execute=execute,
             )
         except ValueError as exc:
@@ -1456,12 +1452,28 @@ class ChatRequestHandler(
                 return self._send_json(service.publish(body), status=202)
             if operation == "control" and set(body) == {"requester", "recipient", "request_id", "control", "parameters"}:
                 return self._send_json(service.control(body))
+            review_fields = {"requester", "todo_id", "bundle_sha256"}
+            if operation == "deliver_report_review" and set(body) in (review_fields, review_fields | {"cadence_window"}):
+                from .capabilities.periodic_report.review import deliver_report_review
+
+                if not is_loopback_host(str(self.server.server_address[0])):
+                    return self._send_error("Steward report delivery requires a loopback Chat server.", status=403)
+                controller = self.server.runtime_controller
+                try:
+                    return self._send_json(deliver_report_review(registry_path=controller.registry_path,
+                        runtime_root=service.root, session_store=controller.store,
+                        bindings=controller.project_contexts.conversation_bindings, **body))
+                except OSError:
+                    return self._send_error("The Steward report could not be published", status=409,
+                                            delivery_state="unresolved")
             raise ValueError("unsupported original conversation collaboration request")
         except (ValueError, KeyError, TypeError, OSError, RuntimeError) as exc:
             self._send_error(str(exc), status=409, delivery_state="unresolved")
 
     def do_GET(self) -> None:
         path = urlparse(self.path).path
+        if path == "/api/chat/report-review-destination":
+            return self._report_review_destination()
         parts = path.strip("/").split("/")
         if self._dispatch_result_file_read(path):
             return
@@ -1506,12 +1518,49 @@ class ChatRequestHandler(
             return
         if path == "/api/attached-sessions":
             # Read-only list of the external-session bindings the registry
-            # accepts (host, session id, Goal, Agent); it opens nothing.
+            # accepts (host, session id, Goal, Agent) plus Core-owned managed
+            # upstream session IDs so local session scanners suppress them from
+            # ordinary chat lists and never auto-import/dual-write them.
             try:
                 goals = registry_goals(load_registry(self.server.registry_path))
             except (OSError, ValueError):
                 goals = []
-            self._send_json({"ok": True, "bindings": list_attached_session_bindings(goals)})
+            managed_upstream: list[dict[str, str | None]] = []
+            managed_upstream_complete = True
+
+            def _mark_incomplete(_path: Path, _exc: Exception) -> None:
+                nonlocal managed_upstream_complete
+                managed_upstream_complete = False
+
+            try:
+                for _, row in self.server.chat_store.iter_session_metadata(on_error=_mark_incomplete):
+                    if row.get("status") == "closed":
+                        continue
+                    if row.get("session_mode") != "managed_runtime":
+                        continue
+                    upstream = str(row.get("upstream_thread_id") or "").strip()
+                    if not upstream:
+                        continue
+                    managed_upstream.append(
+                        {
+                            "session_id": upstream,
+                            "core_session_id": str(row.get("session_id") or ""),
+                            "goal_id": str(row.get("goal_id") or "") or None,
+                            "managed_agent_id": str(row.get("managed_agent_id") or "") or None,
+                            "adapter_kind": str(row.get("adapter_kind") or "") or None,
+                        }
+                    )
+            except (OSError, ValueError):
+                managed_upstream = []
+                managed_upstream_complete = False
+            self._send_json(
+                {
+                    "ok": True,
+                    "bindings": list_attached_session_bindings(goals),
+                    "managed_upstream_sessions": managed_upstream,
+                    "managed_upstream_complete": managed_upstream_complete,
+                }
+            )
             return
         if path == CHAT_READINESS_PATH:
             # Readiness pairs the frontend with this loaded service artifact.
@@ -1624,6 +1673,8 @@ class ChatRequestHandler(
         parts = path.strip("/").split("/")
         if path == "/api/chat/collaboration":
             return self._project_collaboration(apply=True)
+        if len(parts) == 5 and parts[:3] == ["api", "chat", "report-reviews"] and parts[4] == "feedback":
+            return self._send_report_feedback(parts[3])
         if self._dispatch_chat_queue(path, apply=True):
             return
         if len(parts) == 5 and parts[:3] == ["api", "chat", "sessions"] and parts[4] == "collaboration":

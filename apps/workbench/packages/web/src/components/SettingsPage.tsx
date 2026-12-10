@@ -1,6 +1,7 @@
 import { useLayoutEffect, useRef, type ReactNode } from 'react';
 import { useIsCompact } from '../hooks';
 import { t } from '../i18n';
+import { resolveSettingsParentPath, resolveSettingsRoute } from '../settings-routes';
 import { IconBack, IconChevron } from './icons';
 
 export type SettingsEntry = {
@@ -14,7 +15,8 @@ export function SettingsPage({ groups, path, onNavigate, onClose, detailTitle, c
 }) {
   const compact = useIsCompact();
   const entries = groups.flatMap(group => group.entries);
-  const selected = entries.find(entry => entry.id === path.split('/')[0]) ?? (!compact ? entries.find(entry => entry.render) : undefined);
+  const resolved = resolveSettingsRoute(path);
+  const selected = entries.find(entry => entry.id === resolved.entryId) ?? (!compact ? entries.find(entry => entry.render) : undefined);
   const showingDetail = Boolean(selected?.render && (!compact || path));
   const heading = useRef<HTMLHeadingElement>(null);
   const scroller = useRef<HTMLDivElement>(null);
@@ -23,11 +25,12 @@ export function SettingsPage({ groups, path, onNavigate, onClose, detailTitle, c
   useLayoutEffect(() => {
     heading.current?.focus({ preventScroll: true });
     const el = scroller.current;
-    if (el) el.scrollTop = positions.current.get(path) ?? 0;
+    if (el && !resolved.focusSection) el.scrollTop = positions.current.get(path) ?? 0;
     return () => { if (el) positions.current.set(path, el.scrollTop); };
-  }, [path]);
+  }, [path, resolved.focusSection]);
   const back = () => {
-    if (path.includes('/')) onNavigate(path.slice(0, path.lastIndexOf('/')));
+    const parent = resolveSettingsParentPath(path);
+    if (parent !== null) onNavigate(parent);
     else if (compact && showingDetail && !closeOnRoot) onNavigate('');
     else onClose();
   };

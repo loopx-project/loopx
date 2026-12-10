@@ -35,6 +35,7 @@ RESEARCH_MODULES = (
     "loopx.capabilities.explore.todo_branch_plan",
     "loopx.capabilities.explore.todo_evidence",
     "loopx.capabilities.explore.trace_runtime",
+    "loopx.capabilities.explore.turn_research_hooks",
     "loopx.capabilities.explore.worker_branch_plan",
     "loopx.capabilities.deep_research.runtime",
     "loopx.capabilities.external_research.cli",

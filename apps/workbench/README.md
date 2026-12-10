@@ -21,6 +21,8 @@ LoopX Workbench 不动 agent 本身的目录、配置和会话，装好即用。
 
 ## 使用方式
 
+已有 Goal 战报的每日／每周排程，可在「战报审阅」中预览并确认调整，见[排程使用说明](docs/report-schedule.md)。
+
 消息菜单中的复制为引用、整条回复引用、作为上下文和侧边追问，见[引用使用说明](docs/references.md)。
 
 实时语音：开启后输入框换成一个会随声音起伏的球，你说的话以浅蓝气泡记进线程；后台任务和待批准事项一行可见；结束后逐句对话折成一行，下面留一份文字总结。
@@ -40,6 +42,12 @@ LoopX Workbench 不动 agent 本身的目录、配置和会话，装好即用。
 ![桌面管家实时执行详情](docs/images/steward-work-steps-1280.png)
 
 <img src="docs/images/steward-work-steps-390.png" alt="手机上的执行详情、失败状态和退出码" width="390" />
+
+## 保存战报原文
+
+在管家中打开目标的「战报审阅」，选中报告后点击「下载 Markdown」，保存这一已读版本的原文。文件名包含报告标题和版本前缀。仅有 HTML、未读成功或正在切换版本时不提供可用的 Markdown 下载；下载失败可直接重试。下载不代表接受报告，也不会更新目标、重新生成报告或读取其他版本。
+
+验证此入口（仅临时合成 SQLite 数据）需先在仓库根目录运行 `uv sync --extra test` 和 `npm ci --ignore-scripts`，再在 `apps/workbench` 运行 `npm ci`、`npm run build` 与 `node scripts/report-download-smoke.mjs`。该检查使用真实 Core 报告读回和打包 Workbench；不依赖模型或用户配置。
 
 ## 已支持
 
@@ -344,6 +352,10 @@ packages/daemon   网关：HTTP/SSE API、鉴权、SQLite 存储、各 agent 的
 packages/web      界面：React + Vite，手机与桌面共用一套组件
 docs/             安装与 Core 连接指南
 ```
+
+## 研究捕获
+
+[查看单个 Goal 的逐 Turn 用量](docs/research-turn-usage.md)：按输入或观测耗时找到 Turn，再读取其限域计数证据。
 
 ## 开发
 

@@ -395,3 +395,247 @@ def test_managed_manager_workspace_deduplicates_instructions_and_primes_subseque
     )
     assert turn1_primed.endswith("Operator user message:\nFollow up" + CHAT_RESPONSE_EXAMPLE_SUFFIX)
     assert len(turn1_primed.encode()) < 1_200
+
+
+@pytest.mark.parametrize("mode", ["trusted_ordinary", "trusted_loopx_request", "env_off", "config_off", "restricted", "review"])
+def test_prepare_turn_context_slims_trusted_owner_antigravity_and_preserves_off_parity(
+    tmp_path, monkeypatch, mode,
+):
+    from types import SimpleNamespace
+
+    from loopx.capabilities.machine_configuration.builtins import build_builtin_machine_configuration_registry
+    from loopx.capabilities.machine_configuration.store import configure_machine_configuration
+    from loopx.capabilities.native_chat.manager_context import NATIVE_ON_DEMAND_MANAGER_GUIDANCE
+    from loopx.chat import coordination
+    from loopx.chat import manager_context as chat_manager_context
+
+    monkeypatch.delenv("LOOPX_CONTEXT_DELIVERY", raising=False)
+    if mode == "env_off":
+        monkeypatch.setenv("LOOPX_CONTEXT_DELIVERY", "off")
+    elif mode == "config_off":
+        registry = build_builtin_machine_configuration_registry()
+        configuration = {
+            "schema_version": "loopx_machine_configuration_v0",
+            "namespaces": {
+                "context_delivery": {
+                    "schema_version": "context_delivery_machine_defaults_v0",
+                    "mode": "on",
+                    "antigravity_mode": "off",
+                },
+            },
+        }
+        plan = configure_machine_configuration(
+            runtime_root=tmp_path, configuration=configuration, registry=registry, execute=False,
+        )
+        configure_machine_configuration(
+            runtime_root=tmp_path, configuration=configuration, registry=registry,
+            execute=True, expected_plan_revision=plan["plan_revision"],
+        )
+
+    adapter = _adapter("restricted" if mode == "restricted" else "trusted_owner")
+    if mode == "review":
+        adapter._read_only_review = True
+
+    captured_calls: list[dict[str, object]] = []
+
+    def fake_collect(registry_path, session, runtime_root, scope_resolver, **kwargs):
+        captured_calls.append(dict(kwargs))
+        return {
+            "schema_version": "manager_turn_context_v1",
+            "snapshot_id": "snap-1",
+            "coverage": {"complete": True},
+            "goals": [],
+            "context_delegation": {"source_id": "req-1", "targets": []},
+        }
+
+    monkeypatch.setattr(chat_manager_context, "collect_manager_turn_context", fake_collect)
+    turn_payload = (
+        {"message": "Run loopx request", "loopx_request": {"kind": "status"}}
+        if mode == "trusted_loopx_request"
+        else {"message": "Explain PR 10166"}
+    )
+    events: list[tuple[str, object]] = []
+    store = SimpleNamespace(
+        root=tmp_path / "chat",
+        load_turn=lambda _sid, _tid: turn_payload,
+        append_event=lambda _sid, _tid, *, kind, payload: events.append((kind, payload)),
+        load_session=lambda _sid: {"session_id": "s1", "status": "ready", "goal_id": "loopx-manager", "channel_id": "manager"},
+    )
+    store.root.mkdir(parents=True, exist_ok=True)
+    controller = SimpleNamespace(
+        store=store,
+        coordination_runtime_root=tmp_path,
+        registry_path=tmp_path / "registry.json",
+        manager_scope_resolver=None,
+        project_contexts=SimpleNamespace(conversation_bindings=SimpleNamespace()),
+    )
+    session = {"session_id": "s1", "goal_id": "loopx-manager", "channel_id": "manager"}
+    scope = {"kind": "owner_portfolio", "private_conversation": True, "bound_steward": True}
+
+    _, result = coordination.prepare_turn_context(
+        controller,
+        adapter,
+        session,
+        "t1",
+        lambda phase, payload: events.append((phase, payload)),
+        scope=scope,
+    )
+    assert len(captured_calls) == 1
+    call = captured_calls[0]
+    assert result["schema_version"] == "manager_turn_context_v1"
+    if mode == "trusted_ordinary":
+        assert call == {"include_details": False, "read_goal_status": False, "remote_evidence": False}
+        assert result["native_shell_read_guidance"] == NATIVE_ON_DEMAND_MANAGER_GUIDANCE
+    elif mode == "trusted_loopx_request":
+        assert call == {"include_details": False, "remote_evidence": False}
+        assert result["native_shell_read_guidance"] == NATIVE_ON_DEMAND_MANAGER_GUIDANCE
+    else:
+        assert call == {"remote_evidence": True}
+        assert "native_shell_read_guidance" not in result
+
+
+def test_primed_turn_elides_unchanged_subsections_inside_changed_goal(tmp_path, monkeypatch):
+    monkeypatch.delenv("LOOPX_CONTEXT_DELIVERY", raising=False)
+    monkeypatch.delenv("LOOPX_MANAGER_DELTA_DELIVERY", raising=False)
+
+    def _build_snapshot(snapshot_id: str, delivery_summary: str) -> dict:
+        return {
+            "schema_version": "manager_turn_context_v1",
+            "snapshot_id": snapshot_id,
+            "authorization_scope_id": "scope-subdelta-1",
+            "coverage": {"complete": True},
+            "context_delegation": {
+                "source_id": f"req-{snapshot_id}",
+                "mode": "context_only",
+                "targets": [{"goal_id": "active-goal", "agent_id": "worker-a"}],
+            },
+            "goals": [
+                {
+                    "goal_id": "active-goal",
+                    "description": "Short",
+                    "attention": {
+                        "status": "read",
+                        "source": "sqlite_v0",
+                        "authority_revision": "sqlite:rev:1",
+                        "coverage": {"known": 5, "included": 5, "omitted": 0},
+                        "items": [
+                            {
+                                "todo_id": f"att_{i}",
+                                "owner_must_act": i == 0,
+                                "blocker": {"cause": f"Blocker {i} " + ("细节说明" * 80)},
+                            }
+                            for i in range(5)
+                        ],
+                    },
+                    "current_todos": {
+                        "status": "read",
+                        "source": "sqlite_v0",
+                        "source_revision": "sha256:" + ("a" * 64),
+                        "observed_at": f"2026-12-08T00:0{0 if snapshot_id == 'snap-1' else 5}:00Z",
+                        "authority_revision": "sqlite:rev:1",
+                        "coverage": {"active": 8, "included": 8, "omitted": 0},
+                        "todos": [
+                            {
+                                "todo_id": f"todo_{i}",
+                                "priority": "P0" if i < 2 else "P1",
+                                "status": "open",
+                                "task_class": "advancement_task",
+                                "claimed_by": "worker-a",
+                                "title": f"Task {i}: " + ("详细验收标准与边界约束" * 30),
+                            }
+                            for i in range(8)
+                        ],
+                    },
+                    "agents": [
+                        {
+                            "agent_id": f"worker-{i}",
+                            "source_verified": True,
+                            "waiting_on": None,
+                            "todos": [
+                                {"todo_id": f"t_{i}_{j}", "title": "Agent todo detail " + ("x" * 120)}
+                                for j in range(4)
+                            ],
+                        }
+                        for i in range(4)
+                    ],
+                    "goal_lifecycle": {
+                        "schema_version": "goal_lifecycle_readback_v0",
+                        "status": "ready",
+                        "milestones": [
+                            {"id": f"m{i}", "title": f"Milestone {i} " + ("里程碑描述" * 40), "status": "open"}
+                            for i in range(4)
+                        ],
+                        "guards": [
+                            {"id": f"g{i}", "blocking": i == 0, "summary": "Guard condition " + ("y" * 120)}
+                            for i in range(3)
+                        ],
+                    },
+                    "recent_delivery_history": {
+                        "status": "read",
+                        "observed_at": f"2026-12-08T00:0{0 if snapshot_id == 'snap-1' else 5}:00Z",
+                        "deliveries": [
+                            {"todo_id": "todo_0", "summary": delivery_summary + (" 详情" * 200)},
+                        ],
+                    },
+                },
+            ],
+        }
+
+    adapter = _adapter()
+    adapter.cascade_id = "cascade-subdelta-1"
+    adapter._system_primed = False
+    adapter._manager_context_delta_baseline = None
+    adapter._pending_context_delta_state = None
+
+    snap1 = _build_snapshot("snap-1", "First delivery")
+    turn1 = native_manager_context(snap1, adapter, runtime_root=tmp_path, capture_root=tmp_path)
+    assert "context_delta" not in turn1
+    assert adapter._pending_context_delta_state is not None
+
+    # Simulate Turn 1 completion committing the delta baseline on the same cascade.
+    adapter._manager_context_delta_baseline = adapter._pending_context_delta_state.baseline
+    adapter._pending_context_delta_state = None
+    adapter._system_primed = True
+
+    # Turn 2: only recent_delivery_history changed; current_todos/attention/agents/goal_lifecycle
+    # are semantically unchanged (even though current_todos.observed_at ticked).
+    snap2 = _build_snapshot("snap-2", "Second newer delivery")
+    turn2 = native_manager_context(snap2, adapter, runtime_root=tmp_path, capture_root=tmp_path)
+    assert "context_delta" in turn2
+    delta = turn2["context_delta"]
+    assert delta["base_snapshot_id"] == "snap-1"
+    assert delta["changed_goal_ids"] == ["active-goal"]
+    elided = set(delta["unchanged_goal_subsections"]["active-goal"])
+    assert {"current_todos", "attention", "agents", "goal_lifecycle"} <= elided
+    assert "recent_delivery_history" not in elided
+    # Tiny description stays inline rather than being inflated by a stub.
+    assert turn2["goals"][0]["description"] == "Short"
+    assert "description" not in elided
+
+    goal2 = turn2["goals"][0]
+    for subkey in ("current_todos", "attention", "agents", "goal_lifecycle"):
+        assert goal2[subkey]["unchanged_since_snapshot"] == "snap-1"
+        assert goal2[subkey]["read_reference"]["pointer"] == f"/goals/0/{subkey}"
+    # Redundant agents_read_reference is removed when agents itself is elided.
+    assert "agents_read_reference" not in goal2
+    # Changed sub-section stays freshly projected (not marked unchanged).
+    assert "unchanged_since_snapshot" not in goal2["recent_delivery_history"]
+
+    # Sub-section delta meaningfully shrinks the changed active Goal vs full offloaded view.
+    full_offloaded = adapter._pending_context_delta_state.full_offloaded_context
+    assert len(json.dumps(turn2["goals"][0], ensure_ascii=False)) < len(
+        json.dumps(full_offloaded["goals"][0], ensure_ascii=False)
+    )
+    # Rollover fallback retains the complete un-elided Turn-1 offloaded view.
+    assert "unchanged_since_snapshot" not in full_offloaded["goals"][0]["current_todos"]
+    # Exact snapshot & pointer readbacks still work losslessly.
+    assert _read(goal2["current_todos"]["read_reference"]["command"])["selections"] == [
+        {"pointer": "/goals/0/current_todos", "value": snap2["goals"][0]["current_todos"]}
+    ]
+    assert _read(turn2["context_read"]["recovery_command"]) == snap2
+
+    # Negative case: when delta delivery is disabled or cascade_id changes, no sub-section elision occurs.
+    adapter.cascade_id = "cascade-different"
+    turn3 = native_manager_context(snap2, adapter, runtime_root=tmp_path, capture_root=tmp_path)
+    assert "context_delta" not in turn3
+    assert "unchanged_since_snapshot" not in turn3["goals"][0]["current_todos"]

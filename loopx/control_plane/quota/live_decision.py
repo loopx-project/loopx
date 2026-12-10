@@ -183,7 +183,11 @@ def _project_turn_start_required_reads(
     payload["required_reads"] = merge_turn_start_required_reads(
         payload.get("required_reads"), projected
     )
-    if _fresh_operator_inbox_read_required(dispatch):
+    # Admitted work already requires the Agent to read its durable local Inbox.
+    # Notify for fresh provider observations, or preserve the notice if no work can run.
+    if _fresh_operator_inbox_read_required(
+        dispatch, external_only=payload.get("normal_delivery_allowed") is True,
+    ):
         recommendation = dict(mapping_or_empty(payload.get("heartbeat_recommendation")))
         recommendation.update({"notify": "NOTIFY"})
         payload["heartbeat_recommendation"] = recommendation

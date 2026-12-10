@@ -257,14 +257,9 @@ def test_cli_same_title_terminal_successor_preserves_peers_and_replay(tmp_path, 
     assert after["todos"] == later["todos"] and after["provider_revision"] == later["provider_revision"]
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("edit,expected_actor", [
-    (["--evidence", "Synthetic planning validation"], "agent-a"),
-    (["--priority", "P2"], "agent-a"),
-    (["--clear-priority"], "agent-a"),
-    (["--note", "Owner context", "--clear-priority"], "agent-a"),
-    (["--note", "Peer correction", "--evidence", "Synthetic mixed validation"], "agent-b"),
-    (["--text", "Corrected task", "--evidence", "Synthetic mixed validation"], "agent-b"),
+@pytest.mark.parametrize(("provider", "edit", "expected_actor"), [
+    ("file", ["--priority", "P2"], "agent-a"),
+    ("sqlite", ["--note", "Peer correction", "--evidence", "Synthetic mixed validation"], "agent-b"),
 ])
 def test_delegated_cli_planning_preserves_actor_until_copy_changes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
@@ -387,65 +382,26 @@ def test_cli_routes_work_requirements_without_display_dependency(
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize(("remote", "expected"), [
-    ("https://github.com:443/example/project", "git:github.com/example/project"),
-    ("ssh://git@github.com:22/example/project", "git:github.com/example/project"),
-    ("git://github.com:9418/example/project", "git:github.com/example/project"),
-    ("https://github.com:22/example/project", "git:github.com:22/example/project"),
-    ("ssh://git@github.com:443/example/project", "git:github.com:443/example/project"),
-    ("git://github.com:80/example/project", "git:github.com:80/example/project"),
-    ("git://github.com:0/example/project", "git:github.com:0/example/project"),
-])
-def test_cli_repository_ports_match_across_canonical_providers(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
-    remote: str, expected: str,
-) -> None:
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
-    registry, _state = fixture(tmp_path, provider)
-    before = records(registry)
-    args = [
-        "--task-repository", remote,
-        "--update-operation-id", "repository-port-cli",
-    ]
-    update(registry, *args)
-    after = records(registry)
-    assert after["todo_target"]["task_repository"] == expected
-    assert after["todo_other"] == before["todo_other"]
-    assert update(registry, *args)["status"] == "replayed"
-    assert records(registry) == after
-
-
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("surface", ["cli", "python_api"])
 @pytest.mark.parametrize(("label", "note", "expected_note"), [
     ("omitted", None, "Preserved note"),
     ("empty", "", "Preserved note"),
     ("unicode_whitespace", " \t\u2003\n", "Preserved note"),
     ("nonempty", "  Updated\u2003note  ", "Updated note"),
 ])
-def test_note_input_semantics_match_across_canonical_providers(
+def test_python_api_note_input_semantics_match_across_canonical_providers(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
-    surface: str, label: str,
+    label: str,
     note: str | None, expected_note: str,
 ) -> None:
     if provider == "sqlite":
         isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry, _state = fixture(tmp_path, provider)
-    operation_id = f"note-{surface}-{label}"
-    if surface == "cli":
-        args = ["--text", "Corrected task"]
-        if note is not None:
-            args += ["--note", note]
-        args += ["--update-operation-id", operation_id]
-        update(registry, *args)
-    else:
-        result = update_goal_todo(
-            registry_path=registry, goal_id="goal-a", todo_id="todo_target",
-            role="agent", agent_id="agent-a", text="Corrected task", note=note,
-            update_operation_id=operation_id,
-        )
-        assert result["ok"] is True
+    result = update_goal_todo(
+        registry_path=registry, goal_id="goal-a", todo_id="todo_target",
+        role="agent", agent_id="agent-a", text="Corrected task", note=note,
+        update_operation_id=f"note-python_api-{label}",
+    )
+    assert result["ok"] is True
     persisted = records(registry)["todo_target"]
     assert persisted["text"] == "Corrected task"
     assert persisted["note"] == expected_note

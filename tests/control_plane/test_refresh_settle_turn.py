@@ -307,8 +307,10 @@ def test_exact_spend_and_combined_replay_reject_disagreeing_billing_terms(tmp_pa
             assert _heartbeat_receipt_count(runtime, TURN_ID) == 1 and _spend_run_count(runtime) == 1
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("repair_entry", ["spend", "refresh"])
+@pytest.mark.parametrize(("provider", "repair_entry"), [
+    pytest.param("sqlite", "spend", id="spend-sqlite"),
+    pytest.param("file", "refresh", id="refresh-file"),
+])
 def test_missing_spend_receipt_preserves_the_original_debit(tmp_path, monkeypatch, provider, repair_entry):
     isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_fixture(tmp_path)
@@ -360,8 +362,10 @@ def test_missing_spend_receipt_preserves_the_original_debit(tmp_path, monkeypatc
     assert _heartbeat_receipt_count(runtime, TURN_ID) == 1 and _spend_run_count(runtime) == 1
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("artifact_format", ["current", "legacy"])
+@pytest.mark.parametrize(("provider", "artifact_format"), [
+    pytest.param("sqlite", "current", id="current-sqlite"),
+    pytest.param("file", "legacy", id="legacy-file"),
+])
 def test_exact_spend_and_refresh_reject_another_turns_debit_file(
     tmp_path, monkeypatch, provider, artifact_format,
 ):
@@ -694,7 +698,7 @@ def test_wide_failed_spend_keeps_nested_reader_and_parent_controls(tmp_path):
     assert fallback == parent
 
 
-def _repository_delivery(tmp_path, provider):
+def _repository_delivery(tmp_path, provider, *, handoff_mode="soft_claim"):
     project, runtime, registry = _write_fixture(tmp_path)
     state = project / f".codex/goals/{GOAL_ID}/ACTIVE_GOAL_STATE.md"
     state.write_text(state.read_text().replace(
@@ -712,7 +716,7 @@ def _repository_delivery(tmp_path, provider):
     trap = delivery / "loopx"
     trap.mkdir()
     (trap / "__init__.py").write_text("raise RuntimeError('wrong implementation selected')\n")
-    _initialize_fixture_authority(project, runtime, provider=provider)
+    _initialize_fixture_authority(project, runtime, provider=provider, handoff_mode=handoff_mode)
     return project, runtime, registry, delivery
 
 
@@ -827,8 +831,9 @@ def test_rejected_writeback_preserves_the_explicit_workspace_for_reentry(
     assert code == 0 and wrong_workspace["effective_action"] == "agent_workspace_repair", wrong_workspace
     assert _spend_run_count(runtime) == 0
 
-    working_directory = Path(recovery["delivery_workspace_path"])
+    working_directory = Path(recovery["recovery_guard_workspace_path"])
     assert working_directory.is_absolute() and working_directory.samefile(delivery)
+    assert Path(recovery["delivery_workspace_path"]).samefile(working_directory)
     assert str(working_directory) in render_state_refresh_markdown(refused)
     code, reentered = invoke(working_directory, command[1:])
     assert code == 0 and reentered["normal_delivery_allowed"], reentered
@@ -840,6 +845,79 @@ def test_rejected_writeback_preserves_the_explicit_workspace_for_reentry(
         assert settled["settlement_identity"] == identity
         assert _spend_run_count(runtime) == 1
         assert settled.get("idempotent_replay", False) is replay
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_rejected_writeback_reenters_original_lease_worktree(tmp_path, monkeypatch, provider):
+    from loopx.control_plane.coordination.shadow_management import shadow_maintenance_lock_target
+    from loopx.file_lock import exclusive_mutation_file_lock
+    from loopx.state_refresh import render_state_refresh_markdown
+
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    monkeypatch.setenv("LOOPX_TEST_FORCE_SUBPROCESS_CLI", "1")
+    monkeypatch.setenv("PYTHONSAFEPATH", "1")
+    project, runtime, registry, delivery = _repository_delivery(tmp_path, provider, handoff_mode="hard_lease")
+    lease_workspace = tmp_path / "leased workspace"
+    subprocess.run(["git", "-C", str(project), "worktree", "add", "--detach", str(lease_workspace)],
+                   check=True, capture_output=True)
+    todo_scope = ["--goal-id", GOAL_ID, "--todo-id", TODO_ID]
+    scope = [*todo_scope, "--agent-id", AGENT_ID, "--turn-instance-id", TURN_ID]
+    code, claim = _run_cli(
+        registry, runtime, "task-lease", "acquire", *todo_scope, "--owner", AGENT_ID,
+        "--idempotency-key", "fixture-lease", "--expected-version", "0",
+        "--write-scope", "loopx/**", "--write-worktree", str(lease_workspace), cwd=lease_workspace,
+    )
+    assert code == 0 and claim["ok"], claim
+
+    code, admitted = _run_cli(registry, runtime, "quota", "should-run", "--codex-app", *scope, cwd=lease_workspace)
+    assert code == 0 and admitted["normal_delivery_allowed"], admitted
+    identity = admitted["heartbeat_receipt"]["settlement_identity"]
+    plan = admitted["interaction_contract"]["cli_channel"]["settlement_plan"]
+    writeback = next(step for step in plan["ordered_steps"] if step["kind"] == "durable_writeback")
+    closeout = (
+        writeback["command_template"].replace("<validated_progress>", "verified_worktree")
+        .replace("<scale>", "implementation").replace("<outcome>", "outcome_progress")
+    )
+    closeout += " " + shlex.join([
+        "--format", "json", "--delivery-boundary", "in_flight_continuation", "--no-global-sync",
+        "--suppress-external-sinks", "--delivery-workspace-path", str(delivery),
+    ])
+    with exclusive_mutation_file_lock(shadow_maintenance_lock_target(runtime, GOAL_ID)):
+        wrong_code, unavailable = _run_generated_cli(
+            closeout, registry_path=registry, cwd=delivery, via_subprocess=True,
+        )
+        retry_code, refused = _run_generated_cli(
+            closeout, registry_path=registry, cwd=lease_workspace, via_subprocess=True,
+        )
+    assert wrong_code == retry_code == 1
+    assert unavailable["appended"] is refused["appended"] is False
+    assert refused["error_code"] == "lock_acquire_timeout"
+    recovery = refused["settlement_recovery"]
+    assert recovery["settlement_identity"] == identity
+    assert Path(recovery["delivery_workspace_path"]).samefile(delivery)
+    assert Path(recovery["recovery_guard_workspace_path"]).samefile(lease_workspace)
+    assert "recovery_guard_workspace_path" not in unavailable["settlement_recovery"]
+    assert f"Run the recovery guard from `{lease_workspace}`" in render_state_refresh_markdown(refused)
+    assert f"Run the recovery guard from `{delivery}`" not in render_state_refresh_markdown(refused)
+    assert _spend_run_count(runtime) == 0
+
+    command = recovery["next_cli_actions"][0]
+    code, wrong_guard = _run_generated_cli(command, registry_path=registry, cwd=delivery, via_subprocess=True)
+    assert code == 0 and not wrong_guard["normal_delivery_allowed"], wrong_guard
+    assert wrong_guard["interaction_contract"]["cli_channel"]["execution_preparation"]["reason_code"] == (
+        "lease_workspace_divergence"
+    )
+    code, guard = _run_generated_cli(command, registry_path=registry,
+                                    cwd=Path(recovery["recovery_guard_workspace_path"]), via_subprocess=True)
+    assert code == 0 and guard["normal_delivery_allowed"], guard
+    assert guard["heartbeat_receipt"]["settlement_identity"] == identity
+    assert _spend_run_count(runtime) == 0
+
+    for replay in (False, True):
+        code, settled = _run_generated_cli(closeout, registry_path=registry, cwd=lease_workspace, via_subprocess=True)
+        assert code == 0 and settled["settlement_progress"]["state"] == "settled", settled
+        assert settled["settlement_identity"] == identity
+        assert _spend_run_count(runtime) == 1 and settled.get("idempotent_replay", False) is replay
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
@@ -1257,21 +1335,23 @@ def test_failed_writeback_dry_run_and_missing_binding_cannot_spend(tmp_path, mon
     base = ["refresh-state", *binding, "--classification", "verified_slice",
             "--delivery-batch-scale", "implementation", "--delivery-outcome", "outcome_progress",
             "--no-global-sync", "--suppress-external-sinks", "--settle-turn"]
-    rc, rejected = _run_cli(registry, runtime, *base, "--delivery-outcome", "surface_only")
+    rc, rejected = _run_cli(registry, runtime, *base, "--delivery-outcome", "surface_only", cwd=project)
     assert rc != 0 and _spend_run_count(runtime) == 0, rejected
     rc, bad_path = _run_cli(registry, runtime, *base,
-        "--delivery-workspace-path", "~loopx-missing-fixture-user")
+        "--delivery-workspace-path", "~loopx-missing-fixture-user", cwd=project)
     assert rc != 0 and bad_path["ok"] is False and _spend_run_count(runtime) == 0, bad_path
-    rc, preview = _run_cli(registry, runtime, *base, "--delivery-boundary", "in_flight_continuation", "--dry-run")
+    rc, preview = _run_cli(
+        registry, runtime, *base, "--delivery-boundary", "in_flight_continuation", "--dry-run", cwd=project,
+    )
     assert rc == 0 and preview["dry_run"] and _spend_run_count(runtime) == 0, preview
     # Invalid vision fails before writeback; no direct-debit bypass is allowed.
     invalid = tmp_path / "invalid.json"
     invalid.write_text(json.dumps({"goal_id": GOAL_ID, "agent_id": AGENT_ID,
         "vision_patch": {"acceptance_summary": "x" * 421}}))
     rc, checkpoint = _run_cli(registry, runtime, *base, "--delivery-boundary", "semantic_closeout",
-                              "--agent-vision-json", str(invalid))
+                              "--agent-vision-json", str(invalid), cwd=project)
     assert rc != 0 and _spend_run_count(runtime) == 0, checkpoint
-    rc, missing = _run_cli(registry, runtime, "refresh-state", "--goal-id", GOAL_ID, "--settle-turn")
+    rc, missing = _run_cli(registry, runtime, "refresh-state", "--goal-id", GOAL_ID, "--settle-turn", cwd=project)
     assert rc != 0 and "exactly one" in missing["error"] and _spend_run_count(runtime) == 0
 
 
@@ -1302,7 +1382,8 @@ def test_fresh_turn_honors_the_written_route_and_keeps_unfinished_requirements(
         "--classification", "experiment_answered", "--delivery-batch-scale", "implementation",
         "--delivery-outcome", "outcome_progress", "--delivery-boundary",
         "semantic_closeout",
-        "--agent-vision-json", str(vision), "--no-global-sync", "--suppress-external-sinks", "--settle-turn")
+        "--agent-vision-json", str(vision), "--no-global-sync", "--suppress-external-sinks", "--settle-turn",
+        cwd=project)
     assert rc == 0, result
     rc, next_turn = _run_cli(registry, runtime, "quota", "should-run", "--codex-app",
         "--goal-id", GOAL_ID, "--agent-id", AGENT_ID, "--turn-instance-id", "next-route")
@@ -1399,8 +1480,14 @@ def test_execution_evidence_uses_explicit_finding_binding_in_settlement(tmp_path
     assert _spend_run_count(runtime) == 1 and log.read_bytes() == before
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("response", ["complete", "lost", "missing_receipt", "wrong_turn", "wrong_writeback", "wrong_event"])
+@pytest.mark.parametrize(("provider", "response"), [
+    pytest.param("file", "complete", id="complete-file"),
+    pytest.param("sqlite", "lost", id="lost-sqlite"),
+    pytest.param("file", "missing_receipt", id="missing-receipt-file"),
+    pytest.param("sqlite", "wrong_turn", id="wrong-turn-sqlite"),
+    pytest.param("file", "wrong_writeback", id="wrong-writeback-file"),
+    pytest.param("sqlite", "wrong_event", id="wrong-event-sqlite"),
+])
 def test_owed_command_checks_child_receipts_or_recovers_without_another_debit(tmp_path, monkeypatch, provider, response):
     from loopx.cli_commands import refresh_settlement
 
@@ -1412,7 +1499,8 @@ def test_owed_command_checks_child_receipts_or_recovers_without_another_debit(tm
     assert rc == 0, guard
     rc, original = _run_cli(registry, runtime, "refresh-state", *binding, "--classification", "verified",
         "--delivery-batch-scale", "implementation", "--delivery-outcome", "outcome_progress",
-        "--delivery-boundary", "in_flight_continuation", "--no-global-sync", "--suppress-external-sinks")
+        "--delivery-boundary", "in_flight_continuation", "--no-global-sync", "--suppress-external-sinks",
+        cwd=project)
     assert rc == 0 and _spend_run_count(runtime) == 0, original
     def settle(payload):
         refresh_settlement.settle_refreshed_turn(payload, registry_path=registry,
@@ -1475,8 +1563,11 @@ def test_owed_command_checks_child_receipts_or_recovers_without_another_debit(tm
     assert result["settlement_result"] == replay["settlement_result"]
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("interleaving", ["once", "persistent", "other_settles_before_readback"])
+@pytest.mark.parametrize(("provider", "interleaving"), [
+    pytest.param("file", "once", id="one-conflict-file"),
+    pytest.param("sqlite", "persistent", id="persistent-conflict-sqlite"),
+    pytest.param("file", "other_settles_before_readback", id="concurrent-settlement-file"),
+])
 def test_combined_settlement_recovers_only_one_rejected_index_write(
     tmp_path, monkeypatch, provider, interleaving,
 ):

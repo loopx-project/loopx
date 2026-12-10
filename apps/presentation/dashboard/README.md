@@ -47,15 +47,15 @@ npm run dev:web
 ```
 
 `npm run dev:web` starts only the Vite UI at `http://127.0.0.1:5173/`. The
-workspace reads `/status.json` through the Vite proxy from `loopx serve-status`
-on port 8766 and the Chat APIs from `loopx chat` on port 8767, so without those
-services it opens on a status-load error. Start them locally, or use
-`npm run dev`, which also starts the loopback status and Chat services and
-therefore requires a Python 3.11+ interpreter; see the development section
-below. Browser requests to Chat must use the Vite proxy or the packaged
-same-origin `/chat/` workspace; Chat rejects direct requests from another
-local browser origin. Do not commit `status.local.json` or live status exports;
-they can contain local registry/runtime paths and private project summaries.
+workspace reads `/status.json` and the Chat APIs through the Vite proxy from
+`loopx chat` on port 8767, so without that service it opens on a status-load
+error. Start it locally, or use `npm run dev`, which also starts the loopback
+Chat service and therefore requires a Python 3.11+ interpreter; see the
+development section below. Browser requests to Chat must use the Vite proxy or
+the packaged same-origin `/chat/` workspace; Chat rejects direct requests from
+another local browser origin. Do not commit `status.local.json` or live status
+exports; they can contain local registry/runtime paths and private project
+summaries.
 
 Personal Workspace owns Goal, Task, Chat, output, and report workflows. Run
 `loopx dashboard` for the installed local workspace; see the
@@ -162,14 +162,13 @@ npm run build
 npm run dev
 ```
 
-`npm run dev` starts the Vite UI together with the loopback status and Chat
-services on ports `5173`, `8766`, and `8767`. Use `npm run dev:web` when those
-LoopX services are already running separately. Vite proxies the default
-`/status.json` request to port `8766`, so an SSH user only needs to forward port
-`5173` for the normal development page.
+`npm run dev` starts the Vite UI together with the single loopback Chat/status
+service on ports `5173` and `8767`. Use `npm run dev:web` when `loopx chat` is
+already running separately. Vite proxies `/status.json`, status-surface routes,
+and Chat APIs to port `8767`, so an SSH user only needs to forward port `5173`
+for the normal development page.
 
-The full-stack launcher needs a Python 3.11+ interpreter for the status and
-Chat services. It honors `LOOPX_PYTHON` first, then the Python recorded by the
+The full-stack launcher needs a Python 3.11+ interpreter for the Chat service. It honors `LOOPX_PYTHON` first, then the Python recorded by the
 LoopX installer in `.loopx-python`, then the repository `.venv`,
 versioned interpreters discovered on `PATH` in descending numeric order, the
 unversioned `python3`, and common Homebrew locations. Every discovered executable

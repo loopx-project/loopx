@@ -129,6 +129,7 @@ def _turn_start_dispatch(
     *,
     required: bool = True,
     observation_count: int = 1,
+    external_reads_performed: bool = True,
     commands: tuple[str, ...] = ("loopx inbox drain --goal-id fixture",),
 ) -> dict[str, object]:
     hooks: list[TurnStartHookRegistration] = []
@@ -146,7 +147,7 @@ def _turn_start_dispatch(
                 "status": "observed" if required else "empty",
                 "observation_count": observation_count if required else 0,
                 "agent_read_required": required,
-                "external_reads_performed": True,
+                "external_reads_performed": external_reads_performed,
                 "external_writes_performed": False,
                 "local_private_state_mutated": required,
                 "private_content_returned": False,
@@ -957,9 +958,11 @@ def test_turn_start_read_is_required_before_ordinary_work(tmp_path: Path) -> Non
     assert packet["effective_action"] == baseline["effective_action"] == "normal_run"
 
 
-def test_fresh_turn_start_read_notifies_without_preempting_selected_work(
+@pytest.mark.parametrize("external_read", [False, True], ids=["local", "provider"])
+def test_turn_start_read_preserves_selected_work_and_notifies_for_fresh_provider_evidence(
     tmp_path: Path,
     monkeypatch,
+    external_read: bool,
 ) -> None:
     monkeypatch.setattr(
         "loopx.control_plane.quota.goal_boundary.operator_inbox_binding",
@@ -988,14 +991,15 @@ def test_fresh_turn_start_read_notifies_without_preempting_selected_work(
         codex_app_current_rrule=None,
         registry_path=tmp_path / "registry.json",
         runtime_root=tmp_path / "runtime",
-        operator_inbox_urgency_projector=_material_review_urgency,
-        turn_start_hook_dispatch=_turn_start_dispatch(),
+        operator_inbox_urgency_projector=_material_review_urgency if external_read else None,
+        turn_start_hook_dispatch=_turn_start_dispatch(external_reads_performed=external_read),
     )
 
     assert packet["effective_action"] == baseline["effective_action"] == "normal_run"
     assert packet.get("selected_todo") == baseline.get("selected_todo")
     assert packet["recommended_action"] == baseline["recommended_action"]
-    assert packet["interaction_contract"]["user_channel"]["notify"] == "NOTIFY"
+    expected_notify = "NOTIFY" if external_read else "DONT_NOTIFY"
+    assert packet["interaction_contract"]["user_channel"]["notify"] == expected_notify
     assert packet["interaction_contract"]["user_channel"]["action_required"] is False
     assert packet["interaction_contract"]["agent_channel"]["required_reads"]
 
@@ -1094,9 +1098,16 @@ def test_fresh_read_does_not_hide_older_unsettled_material(
     assert packet["interaction_contract"]["agent_channel"]["required_reads"]
 
 
-def test_non_inbox_hook_observations_do_not_mask_unsettled_inbox_material(
+@pytest.mark.parametrize(
+    ("other_read_kind", "other_external_read"),
+    [("repository", True), ("operator_inbox", False)],
+    ids=["unrelated-external-read", "local-inbox-read"],
+)
+def test_local_and_unrelated_hook_observations_do_not_mask_unsettled_provider_inbox_material(
     tmp_path: Path,
     monkeypatch,
+    other_read_kind: str,
+    other_external_read: bool,
 ) -> None:
     monkeypatch.setattr(
         "loopx.control_plane.quota.goal_boundary.operator_inbox_binding",
@@ -1106,23 +1117,25 @@ def test_non_inbox_hook_observations_do_not_mask_unsettled_inbox_material(
         },
     )
     dispatch = _turn_start_dispatch(observation_count=1)
+    other_hook = "local.context_observer"
     dispatch["results"].append(
         {
-            "hook_id": "repository.turn_start_sync",
-            "capability_id": "repository",
+            "hook_id": other_hook,
+            "capability_id": "local-context",
             "agent_read_required": True,
             "observation_count": 10,
+            "external_reads_performed": other_external_read,
         }
     )
     dispatch["required_reads"].append(
         {
-            "kind": "repository",
-            "command": "git status --short",
-            "reason": "read repository state",
+            "kind": other_read_kind,
+            "command": "loopx manager-inbox read --goal-id fixture",
+            "reason": "read local context",
             "ordering": "before_work",
             "source": "turn_start_capability_hook",
-            "hook_id": "repository.turn_start_sync",
-            "capability_id": "repository",
+            "hook_id": other_hook,
+            "capability_id": "local-context",
         }
     )
 

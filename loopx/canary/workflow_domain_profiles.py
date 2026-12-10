@@ -494,7 +494,7 @@ WORKFLOW_DOMAIN_PROFILES: tuple[Mapping[str, object], ...] = (
             "agent_workspace_guard",
             "loopx/control_plane/quota/slot_accounting.py",
             "loopx/control_plane/agents",
-            "loopx/control_plane/todos/completion_policy.py",
+            "loopx/control_plane/todos/completion_policy.ts",
             "loopx/control_plane/quota/task_orchestration.py",
             "loopx/control_plane/goals/configure_goal_service.py",
             "loopx/heartbeat_prompt.py",

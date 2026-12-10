@@ -91,8 +91,8 @@ includes(viteSource, '"/status.json"', "status proxy");
 includes(viteSource, '"/ssh-hosts"', "local SSH Host discovery proxy");
 includes(viteSource, '"/api/actions"', "typed action proxy");
 includes(packageSource, '"dev": "bash ../../../scripts/dashboard-dev.sh"', "one-command dashboard launcher");
-includes(dashboardDevSource, "serve-status", "status service launcher");
 includes(dashboardDevSource, "loopx.cli chat", "Chat service launcher");
+excludes(dashboardDevSource, "serve-status", "legacy dual-upstream status launcher removed");
 includes(dashboardDevSource, "wait_for_service", "launcher readiness gate");
 
 includes(designSource, "## Business Object Mapping", "business object mapping");

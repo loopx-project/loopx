@@ -322,7 +322,12 @@ def native_failed_turn(env: dict[str, str], session_id: str, *, failure_kind: st
     return result
 
 
-def _guard_cli_arguments(command: str, guard: dict) -> list[str]:
+_RETIRED_GUARD_FLAGS = {"--turn-envelope": "turn_envelope", "--complete-turn": "complete_turn"}
+
+
+def _guard_cli_arguments(
+    command: str, guard: dict, parser: argparse.ArgumentParser,
+) -> tuple[list[str], dict[str, Any] | None]:
     """Parse the provider shell wrapper plus the renderer's optional Turn assignment and prequota."""
     outer = shlex.split(command)
     if len(outer) != 3 or Path(outer[0]).name not in {"bash", "zsh", "sh"} or outer[1] != "-lc":
@@ -349,17 +354,14 @@ def _guard_cli_arguments(command: str, guard: dict) -> list[str]:
     argv = shlex.split(script)
     if not argv or argv[0] != guard["cli"]:
         raise ValueError("native pending guard executable differs")
+    quota_parsed = None
     if prequota_line is not None:
-        from loopx.cli import build_parser
-
         if not re.fullmatch(r"[A-Za-z0-9_./:=+@ '\"-]+", prequota_line):
             raise ValueError("native pending guard contains unsupported shell syntax")
         pre_argv = shlex.split(prequota_line)
         if not pre_argv or pre_argv[0] != guard["cli"]:
             raise ValueError("native pending guard executable differs")
-        parser = build_parser()
-        retired = {"--turn-envelope", "--complete-turn"}
-        quota_clean = [word for word in argv[1:] if word not in retired]
+        quota_clean = [word for word in argv[1:] if word not in _RETIRED_GUARD_FLAGS]
         try:
             with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
                 pre_parsed = vars(parser.parse_args(pre_argv[1:]))
@@ -371,7 +373,7 @@ def _guard_cli_arguments(command: str, guard: dict) -> list[str]:
         for route_key in ("registry", "runtime_root", "goal_id", "agent_id", "control_cli_bin"):
             if pre_parsed.get(route_key) != quota_parsed.get(route_key):
                 raise ValueError("native pending guard prequota route differs from held guard")
-    return argv[1:]
+    return argv[1:], quota_parsed
 
 
 def _verify_interrupted_guard(turns: list[dict], guard: dict) -> None:
@@ -394,14 +396,13 @@ def _verify_interrupted_guard(turns: list[dict], guard: dict) -> None:
             item.get("cwd") != guard["workspace"]):
         raise ValueError("native checkpoint has output or work beyond its pending guard")
     parser = build_parser()
-    retired_flags = {"--turn-envelope": "turn_envelope", "--complete-turn": "complete_turn"}
 
-    def arguments(command):
-        argv = _guard_cli_arguments(command, guard)
+    def arguments(command: str) -> dict[str, Any]:
+        argv, parsed = _guard_cli_arguments(command, guard, parser)
         try:
             # Old sealed checkpoints attest these exact flags. The reader
             # compares their historical values without invoking the old CLI.
-            historical = [word for word in argv if word in retired_flags]
+            historical = [word for word in argv if word in _RETIRED_GUARD_FLAGS]
             if len(historical) > 1:
                 raise ValueError("native pending guard has ambiguous retired flags")
             if historical:
@@ -409,9 +410,12 @@ def _verify_interrupted_guard(turns: list[dict], guard: dict) -> None:
                 if index <= argv.index("quota") or "--" in argv[:index]:
                     raise ValueError("native pending guard has a misplaced retired flag")
                 del argv[index]
-            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
-                parsed = vars(parser.parse_args(argv))
-            parsed.update({field: flag in historical for flag, field in retired_flags.items()})
+            # The prequota check already parsed this same argv with the retired
+            # flag removed. A quota-only wrapper has no such parse to reuse.
+            if parsed is None:
+                with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                    parsed = vars(parser.parse_args(argv))
+            parsed.update({field: flag in historical for flag, field in _RETIRED_GUARD_FLAGS.items()})
             # A sealed command is independent of today's machine preference.
             # Legacy omitted transport flags mean off; explicit on stays distinct.
             if parsed.get("context_delivery") is None:

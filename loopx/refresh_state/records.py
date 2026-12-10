@@ -119,6 +119,10 @@ def build_state_refresh_record(
             record["replan_obligation_id"] = (
                 settlement_identity.replan_obligation_id
             )
+        if settlement_identity.work_lane_obligation_id:
+            record["work_lane_obligation_id"] = (
+                settlement_identity.work_lane_obligation_id
+            )
     if autonomous_replan_recorded:
         ack: dict[str, object] = {
             "schema_version": "autonomous_replan_ack_v0",

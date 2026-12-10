@@ -37,6 +37,7 @@ import { Workdirs } from './workdirs.js';
 import { BorrowingService } from './borrowing.js';
 import { borrowingServer } from './borrowing-server.js';
 import { StewardLedgerService, stewardServer } from './steward-ledger.js';
+import { parseMainWakeEnvEnabled } from './steward-main-wake.js';
 import { VoiceService } from './voice-service.js';
 import { displayForDesktop, PersonalBrowser } from './personal-browser.js';
 import { WorkerReports } from './worker-reports.js';
@@ -118,8 +119,13 @@ async function main(): Promise<void> {
     workdirs: () => manager.allowedWorkdirs,
     hidden: () => config.hiddenSessionDirs,
     importedSessions: () => store.agentSessionOwners(),
+    coreManagedSessions: () => loopx.coreManagedUpstreamIds(),
     instances: () => registry.list().map((instance) => ({ id: instance.id, hidden: !!instance.hidden, store: sessionStoreKey(instance) })),
-    enricher: new SessionEnricher({ bindings: () => loopx.lookup().bindings(), goal: (goalId) => loopx.lookup().goal(goalId) }),
+    enricher: new SessionEnricher({
+      bindings: () => loopx.lookup().bindings(),
+      managedUpstreamIds: () => loopx.coreManagedUpstreamIds(),
+      goal: (goalId) => loopx.lookup().goal(goalId),
+    }),
     listAll: () => manager.generalSettings().autoImportLocal,
     onScanned: (): Promise<void> => loopx.syncSoon(() => localSessions.all()),
   }, { enabled: localScan });
@@ -196,6 +202,7 @@ async function main(): Promise<void> {
     loopx,
     coreUrl: loopx.coreEndpoint,
     dataDir: config.dataDir,
+    wakeEnabled: parseMainWakeEnvEnabled(process.env),
     feishuBridge: feishu,
   });
   const stewardSocketServer = stewardServer(stewardLedger);
