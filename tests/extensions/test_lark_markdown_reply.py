@@ -265,3 +265,86 @@ def test_reply_transport_uses_the_provider_repair_and_checks_normalized_readback
         execute=True, runner=runner)
     assert result["reply_verified"] is True
     assert result["content_format"] == "markdown"
+
+
+def test_send_lark_inbox_message_supports_markdown_and_cli_defaults_to_markdown(tmp_path, monkeypatch):
+    from loopx.cli_commands import lark_inbox as cli_lark_inbox
+    from loopx.extensions.lark.inbox_reply import send_lark_inbox_message
+    import argparse
+
+    config, _, project = _fixture(tmp_path, lifecycle=False)
+    fallback = ReplyRunner()
+    sent_calls: list[list[str]] = []
+
+    def runner(args):
+        if "+messages-send" in args:
+            sent_calls.append(list(args))
+            content = args[args.index("--content") + 1]
+            result = {"api": [{"body": {"msg_type": "post", "content": content}}]} if "--dry-run" in args else {"message_id": "om_send_md"}
+            return {"returncode": 0, "stdout": json.dumps(result)}
+        if "+messages-mget" in args:
+            return {"returncode": 0, "stdout": json.dumps({"items": [{
+                "message_id": "om_send_md",
+                "chat_id": "oc_project_review",
+                "msg_type": "post",
+                "content": TEXT,
+            }]})}
+        return fallback(args)
+
+    sent = send_lark_inbox_message(
+        project=project,
+        config_path=config,
+        text=TEXT,
+        content_format="markdown",
+        execute=True,
+        runner=runner,
+    )
+    assert sent["reply_verified"] is True
+    assert sent["content_format"] == "markdown"
+    assert any("--msg-type" in call and "post" in call for call in sent_calls)
+
+    parser = argparse.ArgumentParser()
+    sub = parser.add_subparsers(dest="command")
+    cli_lark_inbox.register_lark_inbox_commands(sub, lambda _p: None)
+    parsed_reply = parser.parse_args(["lark-inbox", "reply", "--message-id", "om_1", "--text", "**hi**"])
+    parsed_reply_text = parser.parse_args(
+        ["lark-inbox", "reply", "--message-id", "om_1", "--text", "hi", "--content-format", "text"]
+    )
+    parsed_send = parser.parse_args(["lark-inbox", "send", "--text", "**hi**"])
+    assert parsed_reply.content_format == "markdown"
+    assert parsed_reply_text.content_format == "text"
+    assert parsed_send.content_format == "markdown"
+
+    seen_formats: list[tuple[str, str]] = []
+    monkeypatch.setattr(cli_lark_inbox, "_inbox_context", lambda *_a: (project, config))
+    monkeypatch.setattr(cli_lark_inbox, "_resolve_lark_activation", lambda *_a, **_kw: {"ok": True})
+    monkeypatch.setattr(cli_lark_inbox, "resolve_routed_lark_inbox_config", lambda **_kw: config)
+    monkeypatch.setattr(cli_lark_inbox, "resolve_routed_lark_inbox_route", lambda **_kw: config)
+    monkeypatch.setattr(
+        cli_lark_inbox,
+        "reply_lark_event_inbox",
+        lambda **kw: seen_formats.append(("reply_lark_event_inbox", str(kw.get("content_format"))))
+        or {"ok": True, "content_format": kw.get("content_format")},
+    )
+    monkeypatch.setattr(
+        cli_lark_inbox,
+        "send_lark_inbox_message",
+        lambda **kw: seen_formats.append(("send_lark_inbox_message", str(kw.get("content_format"))))
+        or {"ok": True, "content_format": kw.get("content_format")},
+    )
+    for parsed in (parsed_reply, parsed_reply_text, parsed_send):
+        assert (
+            cli_lark_inbox.handle_lark_inbox_command(
+                parsed,
+                registry_path=tmp_path / "registry.json",
+                runtime_root_arg=None,
+                output_format=lambda *_a: "json",
+                print_payload=lambda *_a: None,
+            )
+            == 0
+        )
+    assert seen_formats == [
+        ("reply_lark_event_inbox", "markdown"),
+        ("reply_lark_event_inbox", "text"),
+        ("send_lark_inbox_message", "markdown"),
+    ]

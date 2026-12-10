@@ -1519,6 +1519,7 @@ def send_lark_inbox_message(
     project: str | Path,
     config_path: str | Path,
     text: str,
+    content_format: str = "text",
     execute: bool = False,
     provider_preflight: bool = False,
     runner: CommandRunner = _default_runner,
@@ -1536,6 +1537,7 @@ def send_lark_inbox_message(
         config_path=config_path,
         message_id=None,
         text=text,
+        content_format=content_format,
         execute=execute,
         provider_preflight=provider_preflight,
         runner=runner,
@@ -1543,6 +1545,10 @@ def send_lark_inbox_message(
         short_message_limit=DEFAULT_LARK_TEXT_LIMIT,
     )
     result["schema_version"] = "lark_outbound_message_v0"
+    result.setdefault(
+        "content_format",
+        "markdown" if content_format == "markdown" and not expected_lark_mention_identities(text) else "text",
+    )
     blocker = result.get("blocker")
     if isinstance(blocker, str):
         result["blocker"] = blocker.replace(
