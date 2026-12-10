@@ -10,8 +10,8 @@ from __future__ import annotations
 
 import base64
 from collections.abc import Mapping
-from http.client import HTTPSConnection, HTTPException
 import hashlib
+from http.client import HTTPException
 import json
 import os
 from pathlib import Path
@@ -21,6 +21,7 @@ from typing import Any
 from uuid import NAMESPACE_URL, uuid5
 
 from .cli_transport import CommandRunner
+from .doubao_voice_transport import open_doubao_voice_response
 from .goal_channel_transport import call, json_payload, lark_args
 
 _MAX_AUDIO_BYTES = 8 * 1024 * 1024
@@ -131,26 +132,18 @@ def recognize_doubao_voice(audio: bytes, *, request_ref: str) -> str:
         "audio": {"data": base64.b64encode(audio).decode("ascii")},
         "request": {"model_name": "bigmodel"},
     }).encode()
-    conn = HTTPSConnection("openspeech.bytedance.com", timeout=20)
     try:
-        conn.request("POST", "/api/v3/auc/bigmodel/recognize/flash", body=body, headers={
-            "Content-Type": "application/json",
-            "X-Api-Key": api_key,
-            "X-Api-Resource-Id": "volc.bigasr.auc_turbo",
-            "X-Api-Request-Id": request_id,
-            "X-Api-Sequence": "-1",
-        })
-        response = conn.getresponse()
-        code = response.getheader("X-Api-Status-Code")
-        if code in {"20000003", "45000002", "45000151"}:
-            raise VoiceInputError("未识别到有效语音，尚未提交执行。请重新录制或改用文字。")
-        if response.status in {401, 403}:
-            raise VoiceInputError("豆包语音资源授权不可用，尚未提交执行。请改用文字。")
-        if response.status == 429 or code == "55000031":
-            raise VoiceInputError("豆包语音当前限流或繁忙，尚未提交执行。请稍后重新发送。")
-        if response.status != 200 or code != "20000000":
-            raise VoiceInputError("语音转写失败，尚未提交执行。请重新发送或改用文字。")
-        raw = response.read(_MAX_RESPONSE_BYTES + 1)
+        with open_doubao_voice_response(body, api_key=api_key, request_id=request_id) as response:
+            code = response.getheader("X-Api-Status-Code")
+            if code in {"20000003", "45000002", "45000151"}:
+                raise VoiceInputError("未识别到有效语音，尚未提交执行。请重新录制或改用文字。")
+            if response.status in {401, 403}:
+                raise VoiceInputError("豆包语音资源授权不可用，尚未提交执行。请改用文字。")
+            if response.status == 429 or code == "55000031":
+                raise VoiceInputError("豆包语音当前限流或繁忙，尚未提交执行。请稍后重新发送。")
+            if response.status != 200 or code != "20000000":
+                raise VoiceInputError("语音转写失败，尚未提交执行。请重新发送或改用文字。")
+            raw = response.read(_MAX_RESPONSE_BYTES + 1)
         if len(raw) > _MAX_RESPONSE_BYTES:
             raise VoiceInputError("语音转写结果过长，尚未提交执行。请分段发送。")
         result = json.loads(raw)["result"]["text"]
@@ -161,5 +154,3 @@ def recognize_doubao_voice(audio: bytes, *, request_ref: str) -> str:
         raise VoiceInputError("语音转写超时，尚未提交执行。请核对后重新发送或改用文字。") from exc
     except (OSError, HTTPException, KeyError, TypeError, json.JSONDecodeError, UnicodeError) as exc:
         raise VoiceInputError("语音服务未返回可用结果，尚未提交执行。请改用文字。") from exc
-    finally:
-        conn.close()
