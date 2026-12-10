@@ -318,7 +318,38 @@ def test_goal_acceptance_tree_cli_cold_start_m1_and_asymmetric_evolution(tmp_pat
     assert m_b["ratchet"]["best_candidate_ref"] == "cand-A"
     rev7 = str(res_b["provider_revision"])
 
-    # 6. Mixed-candidate batch parity & tightened-basis re-anchoring via real CLI
+    # 6. Prior-basis gate failure -> evolve-tree tightening -> zero-eval inspect -> true new-basis failure -> first new-basis promotion
+    prior_fail_doc = tmp_path / "prior_fail.json"
+    prior_fail_doc.write_text(
+        json.dumps(
+            {
+                "candidate_ref": "cand-old-fail",
+                "gate_results": [
+                    {
+                        "gate_id": "gate.correctness_invariants",
+                        "passed": False,
+                        "counterexample_ref": "old_basis_regression",
+                    },
+                    {"gate_id": "gate.target_threshold", "passed": True, "observed_value": 8.5},
+                ],
+                "metric_readings": [
+                    {"metric_id": metric_id, "value": 8.5, "candidate_ref": "cand-old-fail"},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    code, res_prior_fail = _run_cli(
+        repo_root, home, *base_opts, "goal-acceptance", "evaluate-tree",
+        "--goal-id", goal_id, "--agent-id", "solver", "--document", str(prior_fail_doc),
+        "--expected-provider-revision", rev7, "--operation-id", "op-eval-prior-fail", "--execute",
+    )
+    assert code == 0, res_prior_fail
+    tree_prior_fail = res_prior_fail["goal_acceptance_contract"]["acceptance_tree"]  # type: ignore[index]
+    assert tree_prior_fail["milestone_status"] == "blocked_m1_prerequisite"
+    assert next(g for g in tree_prior_fail["gates"] if g["id"] == "gate.correctness_invariants")["verdict"] == "failed"
+    rev7 = str(res_prior_fail["provider_revision"])
+
     tighten2_doc = tmp_path / "tighten2.json"
     tighten2_doc.write_text(
         json.dumps({"append_gates": [{"id": "gate.extra_invariant", "title": "Extra invariant"}]}),
@@ -332,14 +363,16 @@ def test_goal_acceptance_tree_cli_cold_start_m1_and_asymmetric_evolution(tmp_pat
     assert code == 0, tightened2
     rev8 = str(tightened2["provider_revision"])
 
-    # Immediately after evolve-tree, inspect must NOT report ratchet_promoted or old 12.0ms as current-basis best;
-    # 12.0ms is preserved under historical_best_value while current best_value is None (cold_start_ready).
+    # Immediately after evolve-tree (0 evaluations on tightened basis), inspect must NOT report
+    # blocked_m1_prerequisite from the old failure OR ratchet_promoted from old 12.0ms:
+    # all gates are unverified, milestone_status is cold_start_ready, and 12.0ms is under historical_best_value.
     code, insp_tight = _run_cli(
         repo_root, home, *base_opts, "goal-acceptance", "inspect", "--goal-id", goal_id,
     )
     assert code == 0, insp_tight
     tree_tight = insp_tight["goal_acceptance_contract"]["acceptance_tree"]  # type: ignore[index]
     assert tree_tight["milestone_status"] == "cold_start_ready"
+    assert all(g["verdict"] == "unverified" and g["counterexample_ref"] is None for g in tree_tight["gates"])
     assert tree_tight["metrics"][0]["ratchet"]["best_value"] is None
     assert tree_tight["metrics"][0]["ratchet"]["historical_best_value"] == 12.0
     assert tree_tight["metrics"][0]["ratchet"]["historical_best_candidate_ref"] == "cand-A"

@@ -665,7 +665,7 @@ test('MetricRatchetClimbingCurve separates prior-basis historical best from unve
     milestone_status: 'cold_start_ready',
     pending_owner_gate: null,
     gates: [
-      { id: 'gate.base', kind: 'gate', title: 'Base correctness', tier: 'default_on', verdict: 'passed', threshold: null, counterexample_ref: null, sealed_holdout_ref: null, external_pack_id: null, added_by: 'cold_start' },
+      { id: 'gate.base', kind: 'gate', title: 'Base correctness', tier: 'default_on', verdict: 'unverified', threshold: null, counterexample_ref: null, sealed_holdout_ref: null, external_pack_id: null, added_by: 'cold_start' },
       { id: 'gate.new_strict', kind: 'gate', title: 'Strict memory cap', tier: 'default_on', verdict: 'unverified', threshold: null, counterexample_ref: null, sealed_holdout_ref: null, external_pack_id: null, added_by: 'agent_tightening' },
     ],
     metrics: [
@@ -704,6 +704,16 @@ test('MetricRatchetClimbingCurve separates prior-basis historical best from unve
             failing_gate_ids: [],
             basis_digest: 'basis-old-v1',
           },
+          {
+            turn_index: 1,
+            candidate_ref: 'cand-old-fail',
+            value: 7.5,
+            status: 'diagnostic_only',
+            runner_strategy: 'single_shot',
+            recorded_at: '2026-12-10T10:01:00Z',
+            failing_gate_ids: ['gate.base'],
+            basis_digest: 'basis-old-v1',
+          },
         ],
       },
     ],
@@ -739,6 +749,8 @@ test('MetricRatchetClimbingCurve separates prior-basis historical best from unve
     });
     const svg = renderer!.root.findByProps({ className: 'acceptance-tree-curve' });
     assert.equal(svg.props['aria-label'], `Tail latency: ${t('loopx.accept.status.unverified')}`);
+    const barChip = renderer!.root.findByProps({ className: 'acceptance-tree-bar' }).findByType('span');
+    assert.match(String(barChip.props.className), /is-unverified/);
     assert.equal(renderer!.root.findAllByProps({ className: 'curve-ratchet' }).length, 0, 'no active current-basis ratchet step line before first new-basis qualification');
     const histSpan = renderer!.root.findByProps({ 'data-testid': 'acceptance-tree-historical-best' });
     assert.equal(histSpan.findByType('strong').children.join(''), '9 ms');

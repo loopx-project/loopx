@@ -96,6 +96,7 @@ export interface GateNode extends JsonObject {
   verified_candidate_ref: string | null;
   verified_candidate_refs?: string[];
   verified_basis_digest: string | null;
+  observed_basis_digest?: string | null;
 }
 
 export const HELD_OUT_VERIFY_TREE_ATTESTATION_SCHEMA =
@@ -367,6 +368,12 @@ export function normalizeGateNode(
     raw.verified_basis_digest === ""
       ? null
       : boundedText(raw.verified_basis_digest, "GateNode verified_basis_digest", 128);
+  const observedBasisDigest =
+    raw.observed_basis_digest === undefined ||
+    raw.observed_basis_digest === null ||
+    raw.observed_basis_digest === ""
+      ? null
+      : boundedText(raw.observed_basis_digest, "GateNode observed_basis_digest", 128);
   const rawCandidateRefs = Array.isArray(raw.verified_candidate_refs)
     ? raw.verified_candidate_refs
         .filter((item): item is string => typeof item === "string" && item.trim().length > 0)
@@ -401,6 +408,10 @@ export function normalizeGateNode(
     verified_basis_digest:
       verdictRaw === "passed" || mergedCandidateRefs.length > 0
         ? verifiedBasisDigest
+        : null,
+    observed_basis_digest:
+      verdictRaw !== "unverified"
+        ? (observedBasisDigest ?? verifiedBasisDigest)
         : null,
   };
 }
@@ -665,6 +676,14 @@ function computeCapabilityProfile(
   };
 }
 
+function isCurrentBasisGateObservation(
+  gate: GateNode,
+  currentBasisDigest: string,
+): boolean {
+  const basis = gate.observed_basis_digest ?? gate.verified_basis_digest ?? null;
+  return basis === null || basis === currentBasisDigest;
+}
+
 function computeMilestoneStatus(
   gates: readonly GateNode[],
   metrics: readonly MetricNode[],
@@ -679,7 +698,11 @@ function computeMilestoneStatus(
         pt !== undefined && (!pt.basis_digest || pt.basis_digest === currentBasisDigest),
     );
   if (
-    gates.some((g) => g.verdict === "failed") ||
+    gates.some(
+      (g) =>
+        g.verdict === "failed" &&
+        isCurrentBasisGateObservation(g, currentBasisDigest),
+    ) ||
     latestPoints.some(
       (pt) => pt.status === "diagnostic_only" && pt.failing_gate_ids.length > 0,
     )
@@ -700,7 +723,7 @@ function computeMilestoneStatus(
     gates.every(
       (g) =>
         g.verdict === "passed" &&
-        (g.verified_basis_digest == null || g.verified_basis_digest === currentBasisDigest),
+        isCurrentBasisGateObservation(g, currentBasisDigest),
     )
   ) {
     return "gates_verified";
@@ -805,19 +828,33 @@ function buildAcceptanceTreeState(params: {
   );
 
   const workspaceProvider = params.workspace_provider ?? "local_git_worktree";
-  const capabilityProfile = computeCapabilityProfile(
-    sortedGates,
-    sortedMetrics,
-    params.pending_owner_gate,
-    workspaceProvider,
-  );
   const currentBasisDigest = acceptanceBasisDigest({
     goal_id: params.goal_id,
     gates: sortedGates,
     metrics: sortedMetrics,
   });
+  const basisAlignedGates = sortedGates.map((g) => {
+    if (isCurrentBasisGateObservation(g, currentBasisDigest)) {
+      return g;
+    }
+    return {
+      ...g,
+      verdict: "unverified" as const,
+      counterexample_ref: null,
+      verified_candidate_ref: null,
+      verified_candidate_refs: [],
+      verified_basis_digest: null,
+      observed_basis_digest: null,
+    };
+  });
+  const capabilityProfile = computeCapabilityProfile(
+    basisAlignedGates,
+    sortedMetrics,
+    params.pending_owner_gate,
+    workspaceProvider,
+  );
   const milestoneStatus = computeMilestoneStatus(
-    sortedGates,
+    basisAlignedGates,
     sortedMetrics,
     params.pending_owner_gate,
     currentBasisDigest,
@@ -825,7 +862,7 @@ function buildAcceptanceTreeState(params: {
   const digest = treeContentDigest({
     goal_id: params.goal_id,
     objective: params.objective,
-    gates: sortedGates,
+    gates: basisAlignedGates,
     metrics: sortedMetrics,
     workspace_provider: workspaceProvider,
   });
@@ -837,7 +874,7 @@ function buildAcceptanceTreeState(params: {
     revision: params.revision,
     digest,
     objective: params.objective,
-    gates: sortedGates,
+    gates: basisAlignedGates,
     metrics: sortedMetrics,
     capability_profile: capabilityProfile,
     milestone_status: milestoneStatus,
@@ -1234,6 +1271,7 @@ export function evolveAcceptanceTree(
       verified_candidate_ref: null,
       verified_candidate_refs: [],
       verified_basis_digest: null,
+      observed_basis_digest: null,
     };
     treeRequire(
       !gateMap.has(gate.id),
@@ -1272,6 +1310,7 @@ export function evolveAcceptanceTree(
           verified_candidate_ref: null,
           verified_candidate_refs: [],
           verified_basis_digest: null,
+          observed_basis_digest: null,
         }
       : mergedRaw;
     if (!isThresholdTightening(existing.threshold, merged.threshold)) {
@@ -1605,6 +1644,26 @@ export function evolveAcceptanceTree(
     gates: nextGates,
     metrics: candidateMetrics,
   });
+  const rebasedGates =
+    nextBasisDigest !== priorBasisDigest
+      ? nextGates.map((g) => {
+          const activeGateBasis =
+            g.observed_basis_digest ?? g.verified_basis_digest ?? priorBasisDigest;
+          if (activeGateBasis === nextBasisDigest) {
+            return g;
+          }
+          return {
+            ...g,
+            verdict: "unverified" as const,
+            counterexample_ref: null,
+            verified_candidate_ref: null,
+            verified_candidate_refs: [],
+            verified_basis_digest: null,
+            observed_basis_digest: null,
+          };
+        })
+      : nextGates;
+
   const rebasedMetrics =
     nextBasisDigest !== priorBasisDigest
       ? candidateMetrics.map((m) => {
@@ -1643,7 +1702,7 @@ export function evolveAcceptanceTree(
     owner_goal_ref: current.owner_goal_ref,
     revision: current.revision + 1,
     objective: current.objective,
-    gates: nextGates,
+    gates: rebasedGates,
     metrics: rebasedMetrics,
     pending_owner_gate: isOwner ? null : current.pending_owner_gate,
     workspace_provider: current.capability_profile.workspace_provider,
@@ -1906,10 +1965,14 @@ export function evaluateAcceptanceTree(
       thresholdPassed = evaluateGateThresholdValue(gate.threshold, gr.observed_value);
     }
     const effectivePassed = gr.passed && thresholdPassed;
+    const priorSameBasisCounterexample =
+      (gate.observed_basis_digest ?? gate.verified_basis_digest) === basisDigest
+        ? gate.counterexample_ref
+        : null;
     const counterexample = effectivePassed
       ? null
       : gr.counterexample_ref === undefined || gr.counterexample_ref === null || gr.counterexample_ref === ""
-        ? gate.counterexample_ref ?? `counterexample:${gid}`
+        ? priorSameBasisCounterexample ?? `counterexample:${gid}`
         : boundedText(gr.counterexample_ref, "counterexample_ref", 512);
     const gateCandidateRef =
       typeof gr.candidate_ref === "string" && gr.candidate_ref.trim()
@@ -1940,6 +2003,7 @@ export function evaluateAcceptanceTree(
       verified_candidate_refs: nextVerifiedRefs,
       verified_basis_digest:
         effectivePassed || nextVerifiedRefs.length > 0 ? basisDigest : null,
+      observed_basis_digest: basisDigest,
     });
   }
 
@@ -1979,6 +2043,7 @@ export function evaluateAcceptanceTree(
         verified_candidate_refs: nextVerifiedRefs,
         verified_basis_digest:
           passed || nextVerifiedRefs.length > 0 ? basisDigest : null,
+        observed_basis_digest: basisDigest,
       });
     }
   }
