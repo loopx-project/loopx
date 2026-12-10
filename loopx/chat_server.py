@@ -4,7 +4,6 @@ from .control_plane.goals.acceptance_http import GoalAcceptanceRequestMixin
 
 import json
 import mimetypes
-import re
 import time
 import uuid
 from collections.abc import Callable, Mapping
@@ -139,6 +138,7 @@ from .status_server import (
     DisconnectSafeHTTPServer,
     is_client_disconnect_error,
     is_loopback_host,
+    loopback_authority,
     parse_strict_json_object,
     send_http_response,
 )
@@ -167,23 +167,8 @@ CHAT_ACTIONS_PATH = "/api/actions"
 CHAT_ACTION_PREVIEW_PATH = f"{CHAT_ACTIONS_PATH}/preview"
 
 
-_CHAT_HOST_AUTHORITY = re.compile(
-    r"(127\.0\.0\.1|localhost|\[::1\])(?::([0-9]{1,5}))?", re.ASCII | re.IGNORECASE
-)
-
-
-def _chat_authority(value: str) -> tuple[str, int] | None:
-    match = _CHAT_HOST_AUTHORITY.fullmatch(value)
-    if match is None:
-        return None
-    port = int(match.group(2) or 80)
-    if not 1 <= port <= 65535:
-        return None
-    return match.group(1).lower(), port
-
-
 def _chat_origin_allowed(origin: str, host: tuple[str, int]) -> bool:
-    return origin.startswith("http://") and _chat_authority(origin.removeprefix("http://")) == host
+    return origin.startswith("http://") and loopback_authority(origin.removeprefix("http://")) == host
 
 
 def chat_cors_response_headers(origin: str | None) -> dict[str, str]:
@@ -362,7 +347,7 @@ class ChatRequestHandler(
         self._cors_origin: str | None = None
         hosts = self.headers.get_all("Host", [])
         origins = self.headers.get_all("Origin", [])
-        host = _chat_authority(hosts[0]) if len(hosts) == 1 else None
+        host = loopback_authority(hosts[0]) if len(hosts) == 1 else None
         if host is None or len(origins) > 1 or (origins and not _chat_origin_allowed(origins[0], host)):
             self._send_error("LoopX Chat requires a loopback Host and an allowed browser origin.", status=403)
             return False
