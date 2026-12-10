@@ -39,9 +39,13 @@ test('every palette on offer has its colours in the stylesheet, light and dark',
   assert.deepEqual([...styled].sort(), PALETTES.map((p) => p.id).sort());
 });
 
-test('index.html reads the same storage key before the first paint', () => {
+test('index.html loads external bootstrap.js (no inline script) which reads the same storage key before first paint', () => {
   const html = readFileSync(new URL('../index.html', import.meta.url), 'utf8');
-  assert.ok(html.includes(`localStorage.getItem('${APPEARANCE_KEY}')`));
+  assert.ok(html.includes('<script src="/bootstrap.js"></script>'));
+  // Every <script> in index.html must be external so strict `script-src 'self'` CSP holds.
+  assert.doesNotMatch(html, /<script(?![^>]*\bsrc=)[^>]*>/i);
+  const bootstrap = readFileSync(new URL('../public/bootstrap.js', import.meta.url), 'utf8');
+  assert.ok(bootstrap.includes(`localStorage.getItem('${APPEARANCE_KEY}')`));
 });
 
 test('default light root uses neutral white codex tokens while explicit paper retains warm paper tones', () => {

@@ -44,7 +44,7 @@ import { PetService } from './pets.js';
 import { CoreError, coreJson } from './adapters/loopx/core.js';
 import { corePath, coreUrl, proxyToCore } from './adapters/loopx/proxy.js';
 import type { LoopxService } from './adapters/loopx/service.js';
-import { LinkTokens } from './link-tokens.js';
+import { isLinkTokenScope, linkTokenDenial, LinkTokens, type LinkTokenScope } from './link-tokens.js';
 import { todoStages } from './todo-stage.js';
 import { teamMessage } from './teams.js';
 import type { LoopDiscovery } from './loop-discovery.js';
@@ -216,8 +216,60 @@ function writeTerminalEvent(res: ServerResponse, ev: TerminalEvent): void {
   res.write(`event: ${ev.type}\ndata: ${JSON.stringify(ev)}\n\n`);
 }
 
-function serveStatic(res: ServerResponse, webDir: string, urlPath: string): void {
-  const rel = urlPath === '/' ? 'index.html' : decodeURIComponent(urlPath.slice(1));
+function parsePreviewHost(hostHeader: string | undefined): string | null {
+  if (!hostHeader) return null;
+  const trimmed = hostHeader.trim();
+  const ipv6 = /^(\[[0-9a-fA-F:]+\])(?::\d{1,5})?$/.exec(trimmed);
+  if (ipv6) return ipv6[1]!;
+  const host = /^([a-zA-Z0-9.-]+)(?::\d{1,5})?$/.exec(trimmed);
+  return host ? host[1]! : null;
+}
+
+/**
+ * Strict Content-Security-Policy for the Workbench SPA HTML shell: blocks inline/eval script
+ * execution and cross-origin embedding while permitting same-origin assets, blobs, WebSockets, and
+ * (when configured) the daemon's isolated preview-port origin in iframes.
+ */
+export function workbenchSpaCsp(hostHeader?: string, previewPort?: number | null): string {
+  const frameSources = ["'self'", 'blob:'];
+  if (typeof previewPort === 'number' && Number.isInteger(previewPort) && previewPort > 0 && previewPort <= 65535) {
+    const host = parsePreviewHost(hostHeader);
+    if (host) {
+      frameSources.push(`http://${host}:${previewPort}`);
+      frameSources.push(`https://${host}:${previewPort}`);
+    }
+  }
+  return [
+    "default-src 'self'",
+    "script-src 'self'",
+    "style-src 'self' 'unsafe-inline'",
+    "img-src 'self' data: blob:",
+    "media-src 'self' data: blob:",
+    "font-src 'self' data:",
+    "connect-src 'self' ws: wss:",
+    `frame-src ${frameSources.join(' ')}`,
+    "worker-src 'self' blob:",
+    "object-src 'none'",
+    "base-uri 'self'",
+    "form-action 'self'",
+    "frame-ancestors 'none'",
+  ].join('; ');
+}
+
+function serveStatic(
+  req: IncomingMessage,
+  res: ServerResponse,
+  webDir: string,
+  urlPath: string,
+  previewPort?: number | null,
+): void {
+  let rel: string;
+  try {
+    rel = urlPath === '/' ? 'index.html' : decodeURIComponent(urlPath.slice(1));
+  } catch {
+    res.writeHead(400).end();
+    return;
+  }
   let file = normalize(join(webDir, rel));
   if (!file.startsWith(webDir + sep) && file !== webDir) {
     res.writeHead(403).end();
@@ -232,10 +284,18 @@ function serveStatic(res: ServerResponse, webDir: string, urlPath: string): void
   // Everything else — index.html above all — must be revalidated, or a phone keeps running the
   // build it loaded and never even hears about a newer one.
   const immutable = file.startsWith(join(webDir, 'assets') + sep);
-  res.writeHead(200, {
-    'Content-Type': MIME[extname(file)] ?? 'application/octet-stream',
+  const ext = extname(file);
+  const headers: Record<string, string> = {
+    'Content-Type': MIME[ext] ?? 'application/octet-stream',
     'Cache-Control': immutable ? 'public, max-age=31536000, immutable' : 'no-cache',
-  });
+    'X-Content-Type-Options': 'nosniff',
+  };
+  if (ext === '.html') {
+    headers['Content-Security-Policy'] = workbenchSpaCsp(req.headers.host, previewPort);
+    headers['X-Frame-Options'] = 'DENY';
+    headers['Referrer-Policy'] = 'no-referrer';
+  }
+  res.writeHead(200, headers);
   createReadStream(file).pipe(res);
 }
 
@@ -330,7 +390,7 @@ export function createHttpServer(deps: HttpDeps): Server {
 
     if (path.startsWith('/pets/') && (method === 'GET' || method === 'HEAD') && pets.serve(path, res)) return;
     if (!path.startsWith('/api/')) {
-      if (webDir && (method === 'GET' || method === 'HEAD')) return serveStatic(res, webDir, path);
+      if (webDir && (method === 'GET' || method === 'HEAD')) return serveStatic(req, res, webDir, path, deps.previewPort);
       res.writeHead(404).end();
       return;
     }
@@ -348,40 +408,54 @@ export function createHttpServer(deps: HttpDeps): Server {
     const signedFileRoute = /^\/api\/threads\/[^/]+\/files\//.test(path);
     const signedReportPreviewRoute = method === 'GET' && /^\/api\/loopx\/report-preview\/[^/]+\/[^/]+$/.test(path);
     const signedDownloadRoute = /^\/api\/threads\/[^/]+\/download$/.test(path) && url.searchParams.has('sig');
-    // A link token (`wl_…`, see LinkTokens) opens the same Workbench the hub's own token does. It
-    // never grants more: the routes that manage links or reveal the login state check the permanent
-    // token themselves. When one is recognized but dead, the 401 says which, so the page can tell
-    // an expired link from a mistyped token.
-    const link = deps.linkTokens?.check(bearer) ?? null;
-    const authed = tokenMatches(bearer, token) || (link !== null && link.ok);
+    // A link token (`wl_…`, see LinkTokens) is a scoped temporary credential. It defaults to
+    // read-only access and is always barred from host exec/admin/proxy, terminals, desktop VNC,
+    // link management, and host home-directory browsing. When one is recognized but dead, the 401
+    // says which, so the page can tell an expired link from a mistyped token.
+    const isPermanentToken = tokenMatches(bearer, token);
+    const link = !isPermanentToken ? (deps.linkTokens?.check(bearer) ?? null) : null;
+    const activeLink = link?.ok ? link : null;
+    const authed = isPermanentToken || activeLink !== null;
     if (!trusted && !signedFileRoute && !signedReportPreviewRoute && !signedDownloadRoute && !authed) {
       const body: Record<string, string> = { error: 'unauthorized' };
       if (link !== null && !link.ok) body.auth_error = `link_${link.reason}`;
       return sendJson(res, 401, body);
     }
 
-    // What the bearer is: the hub's own token, or a link token with its expiry. Any valid token reads this.
+    // What the bearer is: the hub's own token, or a link token with its expiry and scope. Any valid token reads this.
     if (path === '/api/auth/kind' && method === 'GET') {
       if (!authed) return sendJson(res, 401, { error: 'unauthorized' });
-      if (tokenMatches(bearer, token)) return sendJson(res, 200, { kind: 'permanent' });
-      return sendJson(res, 200, link?.ok ? { kind: 'link', linkId: link.id, expiresAt: link.expiresAt } : { kind: 'link' });
+      if (isPermanentToken) return sendJson(res, 200, { kind: 'permanent' });
+      return sendJson(res, 200, activeLink
+        ? { kind: 'link', linkId: activeLink.id, expiresAt: activeLink.expiresAt, scope: activeLink.scope }
+        : { kind: 'link' });
     }
     // Issuing, listing and revoking link tokens is the permanent token's alone: a link must not
     // extend its own life or mint siblings.
     if (deps.linkTokens && path === '/api/auth/link-tokens') {
-      if (!tokenMatches(bearer, token)) return sendJson(res, 403, { error: 'link tokens cannot manage links' });
+      if (!isPermanentToken) return sendJson(res, 403, { error: 'link tokens cannot manage links' });
       if (method === 'POST') {
         const body = await readJson(req).catch(() => ({}));
         const ttlDays = Number((body as { ttlDays?: unknown }).ttlDays ?? 7);
-        const issued = await deps.linkTokens.issue(Number.isFinite(ttlDays) ? ttlDays : 7);
+        const rawScope = (body as { scope?: unknown }).scope;
+        if (rawScope !== undefined && !isLinkTokenScope(rawScope)) {
+          return sendJson(res, 400, { error: 'scope must be read or operator' });
+        }
+        const scope: LinkTokenScope = rawScope ?? 'read';
+        const issued = await deps.linkTokens.issue(Number.isFinite(ttlDays) ? ttlDays : 7, scope);
         return sendJson(res, 200, { token: issued.token, ...issued.record });
       }
       if (method === 'GET') return sendJson(res, 200, { links: deps.linkTokens.list() });
     }
     if (deps.linkTokens && /^\/api\/auth\/link-tokens\/[a-f0-9]+$/.test(path) && method === 'DELETE') {
-      if (!tokenMatches(bearer, token)) return sendJson(res, 403, { error: 'link tokens cannot manage links' });
+      if (!isPermanentToken) return sendJson(res, 403, { error: 'link tokens cannot manage links' });
       const revoked = await deps.linkTokens.revoke(path.split('/').pop() ?? '');
       return sendJson(res, 200, { revoked });
+    }
+
+    if (activeLink) {
+      const denial = linkTokenDenial(activeLink.scope, method, path);
+      if (denial) return sendJson(res, 403, { error: denial });
     }
 
 
@@ -410,7 +484,7 @@ export function createHttpServer(deps: HttpDeps): Server {
       return sendJson(res, 200, await registry.discoverAccounts());
     }
 
-    const route = () => dispatch(req, res, url, bearer, signedReportPreviewRoute);
+    const route = () => dispatch(req, res, url, { isPermanentToken, isLinkToken: activeLink !== null }, signedReportPreviewRoute);
     // Signed previews validate their own scope before touching files or Core.
     // Downloads acquire current project roots at the point their signature has been checked.
     const download = method === 'GET' && /^\/api\/threads\/[^/]+\/download$/.test(path);
@@ -419,10 +493,16 @@ export function createHttpServer(deps: HttpDeps): Server {
     return withCurrentRoots(route);
   };
 
-  const dispatch = async (req: IncomingMessage, res: ServerResponse, url: URL, bearer: string | undefined,
-    signedReportPreviewRoute: boolean): Promise<void> => {
+  const dispatch = async (
+    req: IncomingMessage,
+    res: ServerResponse,
+    url: URL,
+    authCtx: { isPermanentToken: boolean; isLinkToken: boolean },
+    signedReportPreviewRoute: boolean,
+  ): Promise<void> => {
     const path = url.pathname;
     const method = req.method ?? 'GET';
+    const browseOptions = authCtx.isLinkToken ? { includeHome: false } : undefined;
 
     // Local, read-only discovery works even when LoopX Core is unavailable.
     if (path === '/api/loopx/discover' || path === '/api/loopx/discover/dismiss') {
@@ -1156,7 +1236,7 @@ export function createHttpServer(deps: HttpDeps): Server {
     const escalationDecisionMatch = /^\/api\/steward\/escalations\/([^/]+)\/decide$/.exec(path);
     if (method === 'POST' && escalationDecisionMatch) {
       // Trusted local transport is not owner approval; require a valid owner login on this route.
-      if (!tokenMatches(bearer, token) && !deps.linkTokens?.check(bearer)?.ok) throw new HttpError(401, 'unauthorized');
+      if (!authCtx.isPermanentToken && !authCtx.isLinkToken) throw new HttpError(401, 'unauthorized');
       if (!deps.stewardLedger) throw new HttpError(404, 'steward escalations unavailable');
       const body = await readJson(req);
       if (body.decision !== 'approve' && body.decision !== 'reject') {
@@ -2087,7 +2167,7 @@ export function createHttpServer(deps: HttpDeps): Server {
       // GET /api/threads/:id/files?path=: an image the agent made or mentioned. (Without a
       // sub-path: /files/<path> below is the signed preview route of the same name.)
       if (method === 'GET' && sub === 'files' && !parts[4]) {
-        const file = manager.getThreadImage(threadId, url.searchParams.get('path'));
+        const file = manager.getThreadImage(threadId, url.searchParams.get('path'), browseOptions);
         res.writeHead(200, {
           'Content-Type': file.mimeType,
           'Content-Length': file.size,
@@ -2107,11 +2187,12 @@ export function createHttpServer(deps: HttpDeps): Server {
       // otherwise a type the browser knows (video, PDF) opens inline.
       if (method === 'GET' && sub === 'download') {
         const path = url.searchParams.get('path');
-        // Without a Bearer token (a <video> tag, a save link) the request must carry its own grant.
-        if (!tokenMatches(bearer, token)) {
+        // Without the permanent Bearer token (a <video> tag, a save link, or a link token) the
+        // request must carry its own signed grant.
+        if (!authCtx.isPermanentToken) {
           checkDownloadGrant(token, threadId, typeof path === 'string' ? path : '', url.searchParams.get('exp'), url.searchParams.get('sig'));
         }
-        const file = await withCurrentRoots(async () => manager.getThreadDownload(threadId, path));
+        const file = await withCurrentRoots(async () => manager.getThreadDownload(threadId, path, browseOptions));
         serveDownload(req, res, file, url.searchParams.get('dl') === '1');
         return;
       }
@@ -2121,7 +2202,7 @@ export function createHttpServer(deps: HttpDeps): Server {
       if (method === 'GET' && sub === 'download-link') {
         const path = url.searchParams.get('path');
         // Resolved once here, so the link is only ever made for a file the thread may read.
-        const file = manager.getThreadDownload(threadId, path);
+        const file = manager.getThreadDownload(threadId, path, browseOptions);
         const grant = makeDownloadGrant(token, threadId, file.path);
         const query = new URLSearchParams({ path: file.path, exp: String(grant.exp), sig: grant.sig });
         if (url.searchParams.get('dl') === '1') query.set('dl', '1');
@@ -2140,29 +2221,29 @@ export function createHttpServer(deps: HttpDeps): Server {
 
       // GET /api/threads/:id/roots: the folders the file browser can stand on, for the root switcher
       if (method === 'GET' && sub === 'roots') {
-        return sendJson(res, 200, manager.threadRoots(threadId));
+        return sendJson(res, 200, manager.threadRoots(threadId, browseOptions));
       }
 
       // POST /api/threads/:id/paths: what the paths a message names are, in one batch, for the page to link
       // the ones that are there (see ThreadManager.threadPaths).
       if (method === 'POST' && sub === 'paths') {
-        return sendJson(res, 200, manager.threadPaths(threadId, (await readJson(req)).paths));
+        return sendJson(res, 200, manager.threadPaths(threadId, (await readJson(req)).paths, browseOptions));
       }
 
       // GET /api/threads/:id/tree?path=: one folder of the thread's directory, for the file browser
       if (method === 'GET' && sub === 'tree') {
-        return sendJson(res, 200, await manager.listThreadDir(threadId, url.searchParams.get('path')));
+        return sendJson(res, 200, await manager.listThreadDir(threadId, url.searchParams.get('path'), browseOptions));
       }
 
       // GET /api/threads/:id/find?q=&path=: files under a browse root whose path matches, for the browser's filter
       if (method === 'GET' && sub === 'find') {
         const under = url.searchParams.get('path');
-        return sendJson(res, 200, await manager.findThreadFiles(threadId, url.searchParams.get('q') ?? '', under === null ? undefined : under));
+        return sendJson(res, 200, await manager.findThreadFiles(threadId, url.searchParams.get('q') ?? '', under === null ? undefined : under, browseOptions));
       }
 
       // GET /api/threads/:id/text?path=: a text file's contents, for the file viewer (read only)
       if (method === 'GET' && sub === 'text') {
-        return sendJson(res, 200, manager.readThreadText(threadId, url.searchParams.get('path')));
+        return sendJson(res, 200, manager.readThreadText(threadId, url.searchParams.get('path'), browseOptions));
       }
 
       // PUT /api/threads/:id/writing {stage}: start writing mode or change its stage; DELETE ends it
@@ -2181,7 +2262,7 @@ export function createHttpServer(deps: HttpDeps): Server {
       // short-lived cookie that opens it. The iframe loads from the preview port and the cookie
       // rides along on every request the page makes under its own path, signature or not.
       if (method === 'GET' && sub === 'preview-link') {
-        const { rel } = manager.threadFile(threadId, url.searchParams.get('path'));
+        const { rel } = manager.threadFile(threadId, url.searchParams.get('path'), browseOptions);
         if (!deps.previewPort) throw new HttpError(503, 'the preview port is not available on this daemon');
         const host = (req.headers.host ?? '').replace(/:\d+$/, '');
         if (!host) throw new HttpError(400, 'the request names no host');

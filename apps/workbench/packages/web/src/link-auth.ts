@@ -1,7 +1,7 @@
 /**
  * Login through a link (`?token=<token>` / `#token=<token>`): the link carries a temporary token the daemon
- * issued (see the daemon's LinkTokens). The page script in index.html runs `takeLinkToken` before
- * anything renders, keeps the token where the app keeps its credential, and scrubs the address bar
+ * issued (see the daemon's LinkTokens). The bootstrap script (`/bootstrap.js`, loaded from index.html)
+ * runs before anything renders, keeps the token where the app keeps its credential, and scrubs the address bar
  * at once — the token then never reaches history, bookmarks or a copied link.
  *
  * The rest of this module talks to the daemon about what the current credential is: the sidebar's
@@ -48,9 +48,11 @@ export function captureLinkToken(href: string = location.href): 'kept' | 'none' 
   return 'kept';
 }
 
+export type LinkTokenScope = 'read' | 'operator';
+
 export type AuthKind =
   | { kind: 'permanent' }
-  | { kind: 'link'; linkId: string; expiresAt: string };
+  | { kind: 'link'; linkId: string; expiresAt: string; scope?: LinkTokenScope };
 
 export class AuthKindError extends Error {
   constructor(readonly reason: 'link_expired' | 'link_revoked' | 'unauthorized' | 'unreachable') {
@@ -74,16 +76,18 @@ export async function fetchAuthKind(token: string | undefined, signal?: AbortSig
     throw new AuthKindError('unauthorized');
   }
   if (!res.ok) throw new AuthKindError('unreachable');
-  const body = await res.json().catch(() => ({})) as { kind?: string; linkId?: string; expiresAt?: string };
+  const body = await res.json().catch(() => ({})) as { kind?: string; linkId?: string; expiresAt?: string; scope?: unknown };
   if (body.kind === 'permanent') return { kind: 'permanent' };
   if (body.kind === 'link' && typeof body.linkId === 'string' && typeof body.expiresAt === 'string') {
-    return { kind: 'link', linkId: body.linkId, expiresAt: body.expiresAt };
+    const scope: LinkTokenScope = body.scope === 'operator' ? 'operator' : 'read';
+    return { kind: 'link', linkId: body.linkId, expiresAt: body.expiresAt, scope };
   }
   throw new AuthKindError('unreachable');
 }
 
 export interface IssuedLink {
   id: string;
+  scope?: LinkTokenScope;
   createdAt: string;
   expiresAt: string;
   revokedAt: string | null;
@@ -91,15 +95,39 @@ export interface IssuedLink {
 }
 
 /** Issues a login link. Only the permanent token may call this; the daemon enforces the same. */
-export async function createLoginLink(token: string, ttlDays?: number): Promise<{ token: string; record: IssuedLink }> {
+export async function createLoginLink(
+  token: string,
+  options?: number | { ttlDays?: number; scope?: LinkTokenScope },
+): Promise<{ token: string; record: IssuedLink }> {
+  const payload: { ttlDays?: number; scope?: LinkTokenScope } = typeof options === 'number'
+    ? { ttlDays: options }
+    : options ?? {};
   const res = await fetch('/api/auth/link-tokens', {
     method: 'POST',
     headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-    body: JSON.stringify(ttlDays ? { ttlDays } : {}),
+    body: JSON.stringify(payload),
   });
   if (!res.ok) throw new Error(`could not issue a login link (${res.status})`);
-  const body = await res.json() as { token: string; id: string; createdAt: string; expiresAt: string; revokedAt: null; lastUsedAt: null };
-  return { token: body.token, record: { id: body.id, createdAt: body.createdAt, expiresAt: body.expiresAt, revokedAt: null, lastUsedAt: null } };
+  const body = await res.json() as {
+    token: string;
+    id: string;
+    scope?: LinkTokenScope;
+    createdAt: string;
+    expiresAt: string;
+    revokedAt: null;
+    lastUsedAt: null;
+  };
+  return {
+    token: body.token,
+    record: {
+      id: body.id,
+      ...(body.scope ? { scope: body.scope } : {}),
+      createdAt: body.createdAt,
+      expiresAt: body.expiresAt,
+      revokedAt: null,
+      lastUsedAt: null,
+    },
+  };
 }
 
 export async function listLoginLinks(token: string): Promise<IssuedLink[]> {
