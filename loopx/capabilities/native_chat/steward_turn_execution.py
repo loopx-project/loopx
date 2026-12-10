@@ -108,10 +108,15 @@ def _finalize_candidate_and_build_result(
     from ...chat.oar_chat_adapter import OarChatAdapter
     from ...chat.ark_ma_chat_adapter import ArkMaChatAdapter
     from ...control_plane.turn_driver.host_candidate import build_result, parse_model_json
+    from ...control_plane.turn_driver.session_context import requires_remote_context_recovery
     from .antigravity_adapter import AntigravityAdapter
 
     candidate = parse_model_json(str(response.get("message") or ""))
     kernel_candidate = as_dict(candidate) if isinstance(candidate, Mapping) else None
+    if isinstance(adapter, ArkMaChatAdapter) and requires_remote_context_recovery(kernel_candidate):
+        import uuid
+
+        adapter.context_generation = uuid.uuid4().hex
     if steward_advancement and not governance_work and kernel_candidate is not None:
         steward_actions_state.update(host._normalize_steward_actions(kernel_candidate, context))
         kernel_candidate.pop("context_handoff", None)
@@ -349,7 +354,12 @@ def execute_steward_turn(
         nonlocal managed_lease, managed_lease_request, managed_answer, host_usage
         host_usage = None
         current(None)
-        authority = as_mapping(extract_turn_authority(native_request))
+        authority = as_mapping(
+            extract_turn_authority(
+                native_request,
+                allow_local_capture_reader=not isinstance(adapter, ArkMaChatAdapter),
+            )
+        )
         # The checked envelope can select governance even on an ordinary managed
         # submission. Only the core replan validator owns this Todo-less result.
         dispatch_governance = governance_work or bool(
@@ -464,6 +474,7 @@ def execute_steward_turn(
                 capture_id=str(native_request["turn_key"]),
                 epoch=adapter.context_generation,
                 prune_root=maybe_prune_for_capture_location,
+                remote_sandbox=isinstance(adapter, ArkMaChatAdapter),
             )
         prompt = build_steward_turn_prompt(
             host,

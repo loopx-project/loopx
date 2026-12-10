@@ -797,3 +797,148 @@ def test_ark_ma_http_client_ignores_prior_history_when_post_omits_anchor_id() ->
     finally:
         server.shutdown()
         server.server_close()
+def test_remote_ark_ma_prompt_uses_inline_provenance_without_local_host_capture_dependency() -> None:
+    from loopx.control_plane.turn_driver.ark_ma_turn_host import ARK_MA_REMOTE_DETAIL_READ_INSTRUCTION
+    from loopx.control_plane.turn_driver.host_candidate import render_prompt
+
+    authority = {
+        "primary_action": "Execute bounded remote work",
+        "_model_input": {
+            "schema_version": "loopx_turn_host_model_context_v1",
+            "turn_key": "sha256:abc",
+            "task_context": {"selected_todo": {"todo_id": "todo_1", "title": "Remote task"}},
+            "detail_ref": {"captured_decision": {"path": "/host/private/decision.json", "turn_key": "sha256:abc"}},
+        },
+    }
+    remote_prompt = render_prompt(
+        authority,
+        inline_provenance_note=True,
+        detail_read_instruction=ARK_MA_REMOTE_DETAIL_READ_INSTRUCTION,
+    )
+    local_prompt = render_prompt(authority)
+
+    assert "The private capture may be unreadable from sandboxed tools." in remote_prompt
+    assert "remote managed sandbox cannot access control-plane host files" in remote_prompt
+    assert "The private capture may be unreadable from sandboxed tools." not in local_prompt
+
+
+def test_native_chat_remote_ark_ma_cold_warm_and_compaction_prompts_vs_local_host(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+
+    from loopx.capabilities.native_chat.steward_turn_context import build_steward_turn_prompt
+    from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
+    from loopx.control_plane.todos.active_state_todo_parser import parse_active_state_todos
+    from loopx.control_plane.turn_driver.host_candidate import extract_turn_authority
+    from loopx.control_plane.turn_driver.session_context import managed_session_model_delivery
+    from tests.control_plane.canonical_authority_fixture import (
+        initialize_canonical_authority,
+        isolate_sqlite_runtime,
+    )
+    from tests.control_plane.test_ark_ma_turn_host import _build_captured_request, _fixture_module
+
+    if os.name != "posix" or not hasattr(os, "getuid"):
+        pytest.skip("private captures require POSIX")
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    fixture = _fixture_module()
+    project, runtime, _workspace, registry = fixture._write_fixture(tmp_path, turn_count=3)
+    state = project / ".codex/goals" / fixture.GOAL_ID / "ACTIVE_GOAL_STATE.md"
+    summary = parse_active_state_todos(state.read_text(encoding="utf-8"), state_path=state, item_limit=None)
+    initialize_canonical_authority(
+        runtime,
+        fixture.GOAL_ID,
+        build_todo_runtime_shadow_projection(
+            goal_id=fixture.GOAL_ID,
+            handoff_mode="soft_claim",
+            todos=summary["agent_todos"]["items"],
+        ),
+        state_path=state,
+        provider="sqlite",
+    )
+    actor = {
+        "schema_version": "loopx_managed_session_actor_v0",
+        "goal_id": fixture.GOAL_ID,
+        "agent_id": "codex-main-control",
+        "session_id": "sess-ma-chat",
+        "workspace_path": str(project),
+    }
+    remote_policy = {
+        "type": "remote_managed_sandbox",
+        "sandboxEnforced": True,
+        "readOnlyEnforced": False,
+        "workspacePath": str(project),
+        "admittedWriteScope": "workspace_write",
+    }
+
+    def render_native(req_tid: str, *, host: str, epoch: str, session_key: str) -> str:
+        captured = _build_captured_request(tmp_path, fixture, project, runtime, registry, tid=req_tid, action="resume")
+        is_remote = host == ARK_MA_CHAT_AGENT_ID
+        authority = extract_turn_authority(captured, allow_local_capture_reader=not is_remote)
+        deliver = managed_session_model_delivery(
+            root=runtime / "context-delivery",
+            host=host,
+            native_session=session_key,
+            session_id="sess-ma-chat",
+            identity=authority["_work_identity"],
+            policy=remote_policy,
+            capture_id=str(captured["turn_key"]),
+            epoch=epoch,
+            remote_sandbox=is_remote,
+        )
+        return build_steward_turn_prompt(
+            object(),
+            actor=actor,
+            session_id="sess-ma-chat",
+            request={"host": host, "work_kind": "native_turn"},
+            authority=authority,
+            context={},
+            report_work=False,
+            governance_work=False,
+            managed_turn_active=True,
+            steward_advancement=False,
+            report_context="",
+            deliver_model_input=deliver,
+        )
+
+    # Remote Ark MA: Turn 1 cold (inline sources) -> Turn 2 warm delta (remote recovery, no local commands) -> Turn 3 post-compaction cold
+    ma_t1 = render_native("chat-ma-1", host=ARK_MA_CHAT_AGENT_ID, epoch="ep-1", session_key="sesn-chat-1")
+    assert "Turn request:" in ma_t1
+    assert '"sources":[' in ma_t1
+    assert '"sources_offloaded":true' not in ma_t1
+    assert '"captured_decision":{' in ma_t1 and '"sha256":' in ma_t1
+    assert "remote managed sandbox cannot access control-plane host files" in ma_t1
+
+    ma_t2 = render_native("chat-ma-2", host=ARK_MA_CHAT_AGENT_ID, epoch="ep-1", session_key="sesn-chat-1")
+    assert '"continuity_basis":"captured_file"' in ma_t2
+    assert len(ma_t2.encode()) < len(ma_t1.encode())
+    assert "remote managed sandbox cannot access control-plane host files" in ma_t2
+    assert "remote_context_recovery_required" in ma_t2
+    assert "recovery.command" not in ma_t2
+    assert "detail_ref.context_read" not in ma_t2
+    assert '"recovery":{' not in ma_t2
+
+    from loopx.control_plane.turn_driver.session_context import requires_remote_context_recovery
+
+    assert requires_remote_context_recovery({"result_kind": "wait", "classification": "waiting_external_ci"}) is False
+    assert (
+        requires_remote_context_recovery(
+            {"result_kind": "wait", "classification": "remote_context_recovery_required"}
+        )
+        is True
+    )
+
+    ma_t3 = render_native("chat-ma-3", host=ARK_MA_CHAT_AGENT_ID, epoch="ep-2", session_key="sesn-chat-1")
+    assert "Turn request:" in ma_t3
+    assert '"sources":[' in ma_t3
+    assert '"sources_offloaded":true' not in ma_t3
+
+    # Local host parity: codex-app-server retains thin offloaded view + local recovery.command on warm delta
+    local_t1 = render_native("chat-local-1", host="codex-app-server", epoch="ep-1", session_key="thr-local-1")
+    assert '"sources_offloaded":true' in local_t1
+    assert "remote managed sandbox cannot access control-plane host files" not in local_t1
+
+    local_t2 = render_native("chat-local-2", host="codex-app-server", epoch="ep-1", session_key="thr-local-1")
+    assert '"continuity_basis":"captured_file"' in local_t2
+    assert "recovery.command" in local_t2
+    assert '"recovery":{"command":' in local_t2

@@ -53,6 +53,11 @@ from .ark_ma_http_transport import (
 )
 
 ARK_MA_HOST_KIND = "ark-managed-agent"
+ARK_MA_REMOTE_DETAIL_READ_INSTRUCTION = (
+    "The remote managed sandbox cannot access control-plane host files or local LoopX CLI binaries; "
+    "rely on the validated inline task_context supplied in this prompt for the admitted Turn and do not "
+    "block solely because host-local capture paths are unreachable. "
+)
 DEFAULT_ARK_MA_CLI_ENV = "LOOPX_ARK_MA_CLI"
 DEFAULT_ARK_MA_AGENT_ID_ENV = "LOOPX_ARK_MA_AGENT_ID"
 DEFAULT_ARK_MA_ENVIRONMENT_ID_ENV = "LOOPX_ARK_MA_ENVIRONMENT_ID"
@@ -491,7 +496,7 @@ def run_ark_ma_turn_host(
             )
         return remaining
 
-    authority = extract_turn_authority(request)
+    authority = extract_turn_authority(request, allow_local_capture_reader=False)
     lineage = turn_host_lineage(request)
     plan = request.get("session") or {}
     context_policy = plan.get("context_policy") or {}
@@ -624,8 +629,14 @@ def run_ark_ma_turn_host(
             policy=profile_payload,
             capture_id=str(request["turn_key"]),
             epoch=epoch,
+            remote_sandbox=True,
         )
-    prompt_text = render_prompt(authority, deliver_model_input=deliver_model_input)
+    prompt_text = render_prompt(
+        authority,
+        deliver_model_input=deliver_model_input,
+        inline_provenance_note=True,
+        detail_read_instruction=ARK_MA_REMOTE_DETAIL_READ_INSTRUCTION,
+    )
 
     send_timeout = remaining_timeout(active_session_id=session_id)
     try:
@@ -661,6 +672,11 @@ def run_ark_ma_turn_host(
         )
 
     parsed = parse_model_json(summary.assistant_text)
+    if parsed is not None:
+        from .session_context import requires_remote_context_recovery
+
+        if requires_remote_context_recovery(parsed):
+            _rotate_session_epoch(runtime_root, session_id)
     return build_host_result(
         request,
         parsed,

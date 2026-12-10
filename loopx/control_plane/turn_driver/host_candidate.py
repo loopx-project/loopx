@@ -250,13 +250,15 @@ def extract_turn_work_identity(request: Mapping[str, Any]) -> dict[str, Any]:
 
 def extract_turn_authority(
     request: Mapping[str, Any], *, include_session_lineage: bool = False,
+    allow_local_capture_reader: bool = True,
 ) -> dict[str, Any]:
     """Use the complete source; decode the old layout for historical input only."""
 
     try:
         checked = complete_turn_host_source(request, operation="host_dispatch_context",
                                         include_session_lineage=include_session_lineage,
-                                        include_model_context=True)
+                                        include_model_context=True,
+                                        allow_local_capture_reader=allow_local_capture_reader)
     except RuntimeError as exc:
         raise ValueError("complete Turn contract rejected") from exc
     if checked is not None:
@@ -410,6 +412,7 @@ def render_dsh_host_prompt(request: Mapping[str, Any]) -> str | None:
 def render_prompt(
     authority: Mapping[str, Any], *, allow_completion: bool = False, detail_read_instruction: str | None = None,
     deliver_model_input: Callable[[str, Mapping[str, Any], str], str] | None = None,
+    inline_provenance_note: bool = False,
 ) -> str:
     """Wrap one signed Turn authority packet in a typed JSON result request.
 
@@ -481,7 +484,9 @@ def render_prompt(
             authority.get("_owner_blocker_guidance") is True
         )
         detail_boundary = detail_read_boundary_instruction(
-            detail, override_instruction=detail_read_instruction,
+            detail,
+            override_instruction=detail_read_instruction,
+            inline_provenance_note=inline_provenance_note,
         )
         # Keep static execution + JSON output-schema rules at the top as a 100%
         # deterministic cacheable prefix before any volatile per-turn payload.
