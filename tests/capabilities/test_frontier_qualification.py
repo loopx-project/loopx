@@ -1239,3 +1239,135 @@ class TestStage2CleanSlateReadinessAudit:
         assert exp_payload["scanned_file_count"] == 5001
         assert exp_payload["workspace_clean"] is True
         assert exp_payload["ready"] is True
+
+    def test_audit_clean_slate_fails_closed_on_unreadable_goal_acceptance_tree_dirs(
+        self, tmp_path: Path
+    ) -> None:
+        import os
+
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            pytest.skip("POSIX chmod permission denial does not apply to root uid 0")
+
+        verified_cp = _create_verified_stage1_control_plane_fixture(tmp_path)
+        ws = tmp_path / "perm_target"
+        ws.mkdir()
+        (ws / "README.md").write_text("# Clean Corpus\n", encoding="utf-8")
+
+        # 1. Legitimately absent .loopx metadata passes cleanly:
+        cmd_base = [sys.executable, "-m", "loopx.cli", "--format", "json", "benchmark"]
+        clean_cli = subprocess.run(
+            [
+                *cmd_base,
+                "audit-clean-slate",
+                "--workspace",
+                str(ws),
+                "--model",
+                "gpt-6.2-sol",
+                "--effort",
+                "xhigh",
+                "--workload-class",
+                "systems_reasoning",
+                "--goal-prompt",
+                "Optimize the reference operator while preserving exact numerical equivalence.",
+                "--runtime-control-plane-root",
+                str(verified_cp),
+                "--require-ready",
+            ],
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        assert json.loads(clean_cli.stdout)["ready"] is True
+
+        # 2. Unreadable .loopx/goals/<goal> containing a hidden acceptance_tree.json fails closed via CLI:
+        g_hidden = ws / ".loopx" / "goals" / "g_hidden"
+        g_hidden.mkdir(parents=True)
+        (g_hidden / "acceptance_tree.json").write_text("{}\n", encoding="utf-8")
+        g_hidden.chmod(0o000)
+        try:
+            unreadable_goal_cli = subprocess.run(
+                [
+                    *cmd_base,
+                    "audit-clean-slate",
+                    "--workspace",
+                    str(ws),
+                    "--model",
+                    "gpt-6.2-sol",
+                    "--effort",
+                    "xhigh",
+                    "--workload-class",
+                    "systems_reasoning",
+                    "--goal-prompt",
+                    "Optimize the reference operator while preserving exact numerical equivalence.",
+                    "--runtime-control-plane-root",
+                    str(verified_cp),
+                    "--require-ready",
+                ],
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            assert unreadable_goal_cli.returncode == 1
+            unreadable_payload = json.loads(unreadable_goal_cli.stdout)
+            assert unreadable_payload["workspace_scan_complete"] is False
+            assert unreadable_payload["workspace_clean"] is False
+            assert unreadable_payload["ready"] is False
+            assert "workspace_scan_incomplete" in unreadable_payload["blocking_reasons"]
+
+            # 3. Readable sibling pre-seeded tree + unreadable sibling goal dir preserves BOTH blockers:
+            g_visible = ws / ".loopx" / "goals" / "a_visible"
+            g_visible.mkdir(parents=True)
+            (g_visible / "acceptance_tree.json").write_text("{}\n", encoding="utf-8")
+            both_res = audit_stage2_clean_slate_workspace(
+                workspace=ws,
+                model_id="gpt-6.2-sol",
+                effort="xhigh",
+                workload_class="systems_reasoning",
+                goal_prompt="Optimize the reference operator.",
+                runtime_control_plane_root=verified_cp,
+            )
+            assert both_res["workspace_scan_complete"] is False
+            assert both_res["preseeded_acceptance_tree_present"] is True
+            assert both_res["workspace_clean"] is False
+            assert both_res["ready"] is False
+            assert "preseeded_acceptance_tree_present" in both_res["blocking_reasons"]
+            assert "workspace_scan_incomplete" in both_res["blocking_reasons"]
+        finally:
+            g_hidden.chmod(0o755)
+
+        # 4. Unreadable .loopx/goals root directory itself also fails closed:
+        (g_visible / "acceptance_tree.json").unlink()
+        (g_hidden / "acceptance_tree.json").unlink()
+        goals_root = ws / ".loopx" / "goals"
+        goals_root.chmod(0o000)
+        try:
+            unreadable_goals_root = subprocess.run(
+                [
+                    *cmd_base,
+                    "audit-clean-slate",
+                    "--workspace",
+                    str(ws),
+                    "--model",
+                    "gpt-6.2-sol",
+                    "--effort",
+                    "xhigh",
+                    "--workload-class",
+                    "systems_reasoning",
+                    "--goal-prompt",
+                    "Optimize the reference operator.",
+                    "--runtime-control-plane-root",
+                    str(verified_cp),
+                    "--require-ready",
+                ],
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            assert unreadable_goals_root.returncode == 1
+            root_payload = json.loads(unreadable_goals_root.stdout)
+            assert root_payload["workspace_scan_complete"] is False
+            assert root_payload["workspace_clean"] is False
+            assert root_payload["ready"] is False
+            assert "workspace_scan_incomplete" in root_payload["blocking_reasons"]
+        finally:
+            goals_root.chmod(0o755)

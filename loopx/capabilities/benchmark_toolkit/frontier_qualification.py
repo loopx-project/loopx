@@ -8,12 +8,14 @@ primitive probing, and receipt digest computation live in the single TypeScript 
 
 from __future__ import annotations
 
-import json
-import os
-import re
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
+import fnmatch
+import json
+import os
 from pathlib import Path
+import re
+import stat
 from typing import Any
 
 from ...control_plane.effect_runtime import (
@@ -465,18 +467,92 @@ def scan_workspace_for_prebaked_clean_slate_state(
         nonlocal walk_had_error
         walk_had_error = True
 
-    goals_dir = root / ".loopx" / "goals"
-    if goals_dir.is_dir():
+    def _scan_goals_metadata_dir(loopx_dir: Path) -> None:
+        nonlocal preseeded_tree, walk_had_error
         try:
-            for tree_file in sorted(goals_dir.glob("*/acceptance_tree*.json")):
-                preseeded_tree = True
-                prebaked_scripts.append(tree_file.relative_to(root).as_posix())
+            st_loopx = os.lstat(loopx_dir)
+        except FileNotFoundError:
+            return
         except OSError:
             walk_had_error = True
+            return
+
+        if stat.S_ISLNK(st_loopx.st_mode):
+            walk_had_error = True
+            return
+        if not stat.S_ISDIR(st_loopx.st_mode):
+            return
+        if not os.access(loopx_dir, os.R_OK | os.X_OK):
+            walk_had_error = True
+            return
+
+        try:
+            with os.scandir(loopx_dir) as it:
+                loopx_names = {entry.name for entry in it}
+        except OSError:
+            walk_had_error = True
+            return
+
+        if "goals" not in loopx_names:
+            return
+
+        goals_dir = loopx_dir / "goals"
+        try:
+            st_goals = os.lstat(goals_dir)
+        except FileNotFoundError:
+            return
+        except OSError:
+            walk_had_error = True
+            return
+
+        if stat.S_ISLNK(st_goals.st_mode):
+            walk_had_error = True
+            return
+        if not stat.S_ISDIR(st_goals.st_mode):
+            return
+        if not os.access(goals_dir, os.R_OK | os.X_OK):
+            walk_had_error = True
+            return
+
+        for g_dirpath, g_dirnames, g_filenames in os.walk(
+            goals_dir, onerror=_on_walk_error, followlinks=False
+        ):
+            g_dir_path = Path(g_dirpath)
+            if not os.access(g_dir_path, os.R_OK | os.X_OK):
+                walk_had_error = True
+            kept_g_dirs: list[str] = []
+            for dname in sorted(g_dirnames):
+                child_dir = g_dir_path / dname
+                try:
+                    st_child = os.lstat(child_dir)
+                except OSError:
+                    walk_had_error = True
+                    continue
+                if stat.S_ISLNK(st_child.st_mode):
+                    walk_had_error = True
+                    continue
+                kept_g_dirs.append(dname)
+            g_dirnames[:] = kept_g_dirs
+
+            for g_fname in sorted(g_filenames):
+                child_file = g_dir_path / g_fname
+                try:
+                    os.lstat(child_file)
+                except OSError:
+                    walk_had_error = True
+                    continue
+                if fnmatch.fnmatch(g_fname.lower(), "acceptance_tree*.json"):
+                    preseeded_tree = True
+                    prebaked_scripts.append(child_file.relative_to(root).as_posix())
+
+    _scan_goals_metadata_dir(root / ".loopx")
 
     scanned = 0
     truncated_by_budget = False
     for dirpath, dirnames, filenames in os.walk(root, onerror=_on_walk_error):
+        dir_path = Path(dirpath)
+        if not os.access(dir_path, os.R_OK | os.X_OK):
+            walk_had_error = True
         dirnames[:] = sorted(
             d for d in dirnames if d not in _IGNORED_SCAN_DIRS and not d.startswith(".loopx")
         )
@@ -486,7 +562,7 @@ def scan_workspace_for_prebaked_clean_slate_state(
                 break
             scanned += 1
             if any(pat.search(fname) for pat in _BESPOKE_VERIFY_SCRIPT_PATTERNS):
-                rel = (Path(dirpath) / fname).relative_to(root).as_posix()
+                rel = (dir_path / fname).relative_to(root).as_posix()
                 prebaked_scripts.append(rel)
         if truncated_by_budget:
             break
