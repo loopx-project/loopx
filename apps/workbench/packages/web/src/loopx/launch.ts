@@ -83,7 +83,26 @@ export function formatLoopxErrorMessage(raw: string, code?: string): string {
 
 /** The daemon refused or the core was unreachable. `code` names the case the card handles itself. */
 export class LoopxError extends Error {
-  constructor(message: string, readonly status: number, readonly code?: string, readonly candidates?: { title: string }[]) { super(message); }
+  constructor(
+    message: string,
+    readonly status: number,
+    readonly code?: string,
+    readonly candidates?: { title: string }[],
+    readonly rawMessage?: string,
+  ) { super(message); }
+}
+
+const WORKSPACE_OUTSIDE_RE = /^(?:cwd is not in the allowed workdirs|workspace_path must lie within a server-configured workspace root.*)$/i;
+
+/** True when Core/daemon rejected the chosen workspace so GoalConfirm should open to pick an authorized directory. */
+export function isWorkspaceGrantError(error: unknown): boolean {
+  if (!(error instanceof LoopxError)) return false;
+  if (error.code === 'workspace_not_granted') return true;
+  if (error.code === 'invalid_action_preview') {
+    const raw = (error.rawMessage ?? error.message).trim();
+    return WORKSPACE_OUTSIDE_RE.test(raw);
+  }
+  return false;
 }
 
 async function call<T>(token: string | undefined, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
@@ -93,7 +112,10 @@ async function call<T>(token: string | undefined, path: string, body?: unknown, 
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   });
   const json = await res.json().catch(() => ({})) as { error?: string; code?: string; candidates?: { title: string }[] };
-  if (!res.ok) throw new LoopxError(formatLoopxErrorMessage(json.error ?? `HTTP ${res.status}`, json.code), res.status, json.code, json.candidates);
+  if (!res.ok) {
+    const raw = json.error ?? `HTTP ${res.status}`;
+    throw new LoopxError(formatLoopxErrorMessage(raw, json.code), res.status, json.code, json.candidates, raw);
+  }
   return json as T;
 }
 

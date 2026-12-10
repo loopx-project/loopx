@@ -1281,3 +1281,128 @@ test('managed continuation stays on the selected host during a compatibility ret
   await configureManagedContinuation(target, undefined, signal, { continueGoal: true, replyRoutes: ['updates', 'reports'] });
   assert.deepEqual(paths, Array(2).fill('/api/hosts/studio/proxy/loopx/api/chat/sessions/second/native-turn'));
 });
+
+test('isManagedExecutorAvailable and selectPreferredManagedExecutor admit managed-unrestricted runtimes like pi', async () => {
+  const { isManagedExecutorAvailable, selectPreferredManagedExecutor } = await import('../src/loopx/original-conversations.js');
+  const pi = { id: 'pi', label: 'Pi', available: false, steering: true, managedUnrestrictedAvailable: true, reason: 'oar_read_only_unavailable' };
+  const kimi = { id: 'kimi', label: 'Kimi', available: false, steering: false, managedUnrestrictedAvailable: false, reason: 'binary_missing' };
+  const codex = { id: 'codex', label: 'Codex', available: true, steering: true, managedUnrestrictedAvailable: true, reason: null };
+
+  assert.equal(isManagedExecutorAvailable(pi), true);
+  assert.equal(isManagedExecutorAvailable(kimi), false);
+  assert.equal(isManagedExecutorAvailable(codex), true);
+  assert.equal(selectPreferredManagedExecutor([kimi, pi])?.id, 'pi');
+  assert.equal(selectPreferredManagedExecutor([kimi, pi, codex])?.id, 'codex');
+  assert.equal(selectPreferredManagedExecutor([kimi])?.id, 'kimi');
+});
+
+test('OriginalConversations selects managed-unrestricted pi executor and arms auto-continue in one launch click', async ctx => {
+  const React = await import('react');
+  const { act, create } = await import('react-test-renderer');
+  const { OriginalConversations } = await import('../src/components/OriginalConversations');
+  const flush = () => new Promise<void>(resolve => setImmediate(resolve));
+  Object.assign(globalThis, { React });
+
+  const posts: Array<{ url: string; body: Record<string, unknown> }> = [];
+  const createdSession = {
+    session_id: 'sess-pi-1',
+    goal_id: 'goal-pi',
+    managed_agent_id: 'bench',
+    agent_id: 'pi',
+    executor_endpoint_id: 'pi',
+    goal_instance_id: null,
+    channel_id: 'agent.bench',
+    session_mode: 'managed_runtime',
+    status: 'active',
+    updated_at: '2026-12-10T15:00:00Z',
+    transcript_revision: 'rev-1',
+  };
+
+  ctx.mock.method(globalThis, 'fetch', async (input: string | URL, init?: RequestInit) => {
+    const url = String(input);
+    const method = (init?.method ?? 'GET').toUpperCase();
+    if (method === 'POST') {
+      const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+      posts.push({ url, body });
+      if (url.endsWith('/api/chat/sessions')) {
+        return Response.json({ ok: true, session: createdSession });
+      }
+      if (url.endsWith('/native-turn') && 'continue_goal' in body) {
+        return Response.json({ ok: true, continue_goal: body.continue_goal === true, reply_routes: [] });
+      }
+      if (url.endsWith('/native-turn')) {
+        return Response.json({
+          ok: true,
+          turn: { turn_id: 'turn-pi-1', session_id: 'sess-pi-1', status: 'queued' },
+        });
+      }
+    }
+    if (url.includes('/api/chat/capabilities')) {
+      return Response.json({
+        ok: true,
+        adapters: [
+          { agent_id: 'kimi', display_name: 'Kimi', available: false, managed_unrestricted_available: false, unavailable_reason: 'missing' },
+          { agent_id: 'pi', display_name: 'Pi', available: false, steering: true, managed_unrestricted_available: true, unavailable_reason: 'oar_read_only_unavailable' },
+        ],
+      });
+    }
+    if (url.includes('/api/chat/sessions?goal_id=goal-pi')) {
+      return Response.json({
+        ok: true,
+        schema_version: 'loopx_chat_session_list_v1',
+        goal_id: 'goal-pi',
+        managed_agent_id: 'bench',
+        goal_instance_id: null,
+        sessions: posts.some(p => p.url.endsWith('/api/chat/sessions')) ? [createdSession] : [],
+      });
+    }
+    if (url.includes('/api/chat/sessions/sess-pi-1/events')) {
+      return new Response('', { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+    }
+    if (url.includes('/api/chat/sessions/sess-pi-1/native-turn?')) {
+      return Response.json({ ok: true, session_id: 'sess-pi-1', available: true, continue_goal: true, reply_routes: [] });
+    }
+    if (url.includes('/api/chat/sessions/sess-pi-1')) {
+      return Response.json({ ok: true, schema_version: 'loopx_chat_store_v1', session: createdSession, messages: [] });
+    }
+    return Response.json({ ok: true, tasks: [], observation: null });
+  });
+
+  let ui!: ReturnType<typeof create>;
+  await act(async () => {
+    ui = create(React.createElement(OriginalConversations, {
+      goalId: 'goal-pi',
+      agents: ['bench'],
+      token: 'tok',
+      directReader: true,
+      active: true,
+    }));
+    await flush();
+    await flush();
+    await flush();
+  });
+  ctx.after(() => act(() => ui.unmount()));
+
+  const autoContinueSwitch = ui.root.findByProps({ 'data-managed-start-continue': 'true' });
+  assert.equal(autoContinueSwitch.props['aria-checked'], false, 'auto-continue must stay default-off until opted in');
+  await act(async () => { autoContinueSwitch.props.onClick(); });
+  assert.equal(ui.root.findByProps({ 'data-managed-start-continue': 'true' }).props['aria-checked'], true);
+  const startBtn = ui.root.findByProps({ 'data-managed-start': 'true' });
+  assert.equal(startBtn.props.disabled, false, 'managed-unrestricted pi executor must enable one-click launch');
+
+  await act(async () => {
+    startBtn.props.onClick();
+    await flush();
+    await flush();
+    await flush();
+  });
+
+  assert.equal(posts.length, 3);
+  assert.equal(posts[0]!.url, '/api/loopx/api/chat/sessions');
+  assert.equal(posts[0]!.body.agent_id, 'pi');
+  assert.equal(posts[1]!.url, '/api/loopx/api/chat/sessions/sess-pi-1/native-turn');
+  assert.deepEqual(posts[1]!.body, { agent_id: 'bench', continue_goal: true });
+  assert.equal(posts[2]!.url, '/api/loopx/api/chat/sessions/sess-pi-1/native-turn');
+  assert.equal(posts[2]!.body.agent_id, 'bench');
+  assert.equal(typeof posts[2]!.body.operation_id, 'string');
+});
