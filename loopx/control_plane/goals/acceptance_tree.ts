@@ -96,6 +96,7 @@ export interface GateNode extends JsonObject {
   verified_candidate_ref: string | null;
   verified_candidate_refs?: string[];
   verified_basis_digest: string | null;
+  observed_basis_digest?: string | null;
 }
 
 export const HELD_OUT_VERIFY_TREE_ATTESTATION_SCHEMA =
@@ -137,6 +138,10 @@ export interface MetricRatchetState extends JsonObject {
   window_start_best_value?: number | null;
   consecutive_stall_count: number;
   l4_counterfactual_escalated: boolean;
+  historical_best_value?: number | null;
+  historical_best_candidate_ref?: string | null;
+  historical_best_turn_index?: number | null;
+  historical_best_basis_digest?: string | null;
 }
 
 export interface SupersededMetricRevision extends JsonObject {
@@ -366,6 +371,12 @@ export function normalizeGateNode(
     raw.verified_basis_digest === ""
       ? null
       : boundedText(raw.verified_basis_digest, "GateNode verified_basis_digest", 128);
+  const observedBasisDigest =
+    raw.observed_basis_digest === undefined ||
+    raw.observed_basis_digest === null ||
+    raw.observed_basis_digest === ""
+      ? null
+      : boundedText(raw.observed_basis_digest, "GateNode observed_basis_digest", 128);
   const rawCandidateRefs = Array.isArray(raw.verified_candidate_refs)
     ? raw.verified_candidate_refs
         .filter((item): item is string => typeof item === "string" && item.trim().length > 0)
@@ -401,6 +412,10 @@ export function normalizeGateNode(
       verdictRaw === "passed" || mergedCandidateRefs.length > 0
         ? verifiedBasisDigest
         : null,
+    observed_basis_digest:
+      verdictRaw !== "unverified"
+        ? (observedBasisDigest ?? verifiedBasisDigest)
+        : null,
   };
 }
 
@@ -434,6 +449,23 @@ function normalizeRatchet(rawValue: unknown): MetricRatchetState {
       (typeof turnIdx === "number" && Number.isSafeInteger(turnIdx) && turnIdx >= 0),
     "best_turn_index must be null or a non-negative integer",
   );
+  const histBestVal = finiteOrNull(raw.historical_best_value, "historical_best_value");
+  const histBestCand =
+    raw.historical_best_candidate_ref == null || raw.historical_best_candidate_ref === ""
+      ? null
+      : boundedText(raw.historical_best_candidate_ref, "historical_best_candidate_ref", 160);
+  const histTurnIdx = raw.historical_best_turn_index ?? null;
+  treeRequire(
+    histTurnIdx === null ||
+      (typeof histTurnIdx === "number" && Number.isSafeInteger(histTurnIdx) && histTurnIdx >= 0),
+    "historical_best_turn_index must be null or a non-negative integer",
+  );
+  const histBasis =
+    raw.historical_best_basis_digest == null || raw.historical_best_basis_digest === ""
+      ? null
+      : boundedText(raw.historical_best_basis_digest, "historical_best_basis_digest", 128);
+  const hasHistoricalBest =
+    histBestVal !== null || histBestCand !== null || histTurnIdx !== null || histBasis !== null;
   return {
     baseline_value: finiteOrNull(raw.baseline_value, "baseline_value"),
     best_value: finiteOrNull(raw.best_value, "best_value"),
@@ -452,6 +484,14 @@ function normalizeRatchet(rawValue: unknown): MetricRatchetState {
     ),
     consecutive_stall_count: stallCount,
     l4_counterfactual_escalated: raw.l4_counterfactual_escalated === true,
+    ...(hasHistoricalBest
+      ? {
+          historical_best_value: histBestVal,
+          historical_best_candidate_ref: histBestCand,
+          historical_best_turn_index: histTurnIdx,
+          historical_best_basis_digest: histBasis,
+        }
+      : {}),
   };
 }
 
@@ -651,30 +691,56 @@ function computeCapabilityProfile(
   };
 }
 
+function isCurrentBasisGateObservation(
+  gate: GateNode,
+  currentBasisDigest: string,
+): boolean {
+  const basis = gate.observed_basis_digest ?? gate.verified_basis_digest ?? null;
+  return basis === null || basis === currentBasisDigest;
+}
+
 function computeMilestoneStatus(
   gates: readonly GateNode[],
   metrics: readonly MetricNode[],
   pendingOwnerGate: AcceptanceTreeOwnerGateRequest | null,
+  currentBasisDigest: string,
 ): AcceptanceTreeMilestoneStatus {
   if (pendingOwnerGate !== null) return "awaiting_owner_gate";
   const latestPoints = metrics
     .map((m) => m.history.at(-1))
-    .filter((pt): pt is MetricTrajectoryPoint => pt !== undefined);
+    .filter(
+      (pt): pt is MetricTrajectoryPoint =>
+        pt !== undefined && (!pt.basis_digest || pt.basis_digest === currentBasisDigest),
+    );
   if (
-    gates.some((g) => g.verdict === "failed") ||
+    gates.some(
+      (g) =>
+        g.verdict === "failed" &&
+        isCurrentBasisGateObservation(g, currentBasisDigest),
+    ) ||
     latestPoints.some(
       (pt) => pt.status === "diagnostic_only" && pt.failing_gate_ids.length > 0,
     )
   ) {
     return "blocked_m1_prerequisite";
   }
-  if (metrics.some((m) => m.ratchet.l4_counterfactual_escalated)) {
+  const hasCurrentBasisBest = (m: MetricNode): boolean =>
+    m.ratchet.best_value !== null &&
+    (m.ratchet.best_basis_digest == null || m.ratchet.best_basis_digest === currentBasisDigest);
+  if (metrics.some((m) => hasCurrentBasisBest(m) && m.ratchet.l4_counterfactual_escalated)) {
     return "stalled_l4_branching";
   }
-  if (metrics.some((m) => m.ratchet.best_value !== null)) {
+  if (metrics.some((m) => hasCurrentBasisBest(m))) {
     return "ratchet_promoted";
   }
-  if (gates.length > 0 && gates.every((g) => g.verdict === "passed")) {
+  if (
+    gates.length > 0 &&
+    gates.every(
+      (g) =>
+        g.verdict === "passed" &&
+        isCurrentBasisGateObservation(g, currentBasisDigest),
+    )
+  ) {
     return "gates_verified";
   }
   return "cold_start_ready";
@@ -783,21 +849,41 @@ function buildAcceptanceTreeState(params: {
   );
 
   const workspaceProvider = params.workspace_provider ?? "local_git_worktree";
+  const currentBasisDigest = acceptanceBasisDigest({
+    goal_id: params.goal_id,
+    gates: sortedGates,
+    metrics: sortedMetrics,
+  });
+  const basisAlignedGates = sortedGates.map((g) => {
+    if (isCurrentBasisGateObservation(g, currentBasisDigest)) {
+      return g;
+    }
+    return {
+      ...g,
+      verdict: "unverified" as const,
+      counterexample_ref: null,
+      verified_candidate_ref: null,
+      verified_candidate_refs: [],
+      verified_basis_digest: null,
+      observed_basis_digest: null,
+    };
+  });
   const capabilityProfile = computeCapabilityProfile(
-    sortedGates,
+    basisAlignedGates,
     sortedMetrics,
     params.pending_owner_gate,
     workspaceProvider,
   );
   const milestoneStatus = computeMilestoneStatus(
-    sortedGates,
+    basisAlignedGates,
     sortedMetrics,
     params.pending_owner_gate,
+    currentBasisDigest,
   );
   const digest = treeContentDigest({
     goal_id: params.goal_id,
     objective: params.objective,
-    gates: sortedGates,
+    gates: basisAlignedGates,
     metrics: sortedMetrics,
     workspace_provider: workspaceProvider,
   });
@@ -809,7 +895,7 @@ function buildAcceptanceTreeState(params: {
     revision: params.revision,
     digest,
     objective: params.objective,
-    gates: sortedGates,
+    gates: basisAlignedGates,
     metrics: sortedMetrics,
     capability_profile: capabilityProfile,
     milestone_status: milestoneStatus,
@@ -1198,7 +1284,16 @@ export function evolveAcceptanceTree(
 
   const appendGates = Array.isArray(patch.append_gates) ? patch.append_gates : [];
   for (const rawGate of appendGates) {
-    const gate = normalizeGateNode(rawGate, origin);
+    const normalizedGate = normalizeGateNode(rawGate, origin);
+    const gate: GateNode = {
+      ...normalizedGate,
+      verdict: "unverified",
+      counterexample_ref: null,
+      verified_candidate_ref: null,
+      verified_candidate_refs: [],
+      verified_basis_digest: null,
+      observed_basis_digest: null,
+    };
     treeRequire(
       !gateMap.has(gate.id),
       `append_gates cannot overwrite existing GateNode '${gate.id}'; use update_gates`,
@@ -1236,6 +1331,7 @@ export function evolveAcceptanceTree(
           verified_candidate_ref: null,
           verified_candidate_refs: [],
           verified_basis_digest: null,
+          observed_basis_digest: null,
         }
       : mergedRaw;
     if (!isThresholdTightening(existing.threshold, merged.threshold)) {
@@ -1571,13 +1667,77 @@ export function evolveAcceptanceTree(
     };
   }
 
+  const priorBasisDigest = acceptanceBasisDigest({
+    goal_id: current.goal_id,
+    gates: current.gates,
+    metrics: current.metrics,
+  });
+  const candidateMetrics = [...metricMap.values()];
+  const nextBasisDigest = acceptanceBasisDigest({
+    goal_id: current.goal_id,
+    gates: nextGates,
+    metrics: candidateMetrics,
+  });
+  const rebasedGates =
+    nextBasisDigest !== priorBasisDigest
+      ? nextGates.map((g) => {
+          const activeGateBasis =
+            g.observed_basis_digest ?? g.verified_basis_digest ?? priorBasisDigest;
+          if (activeGateBasis === nextBasisDigest) {
+            return g;
+          }
+          return {
+            ...g,
+            verdict: "unverified" as const,
+            counterexample_ref: null,
+            verified_candidate_ref: null,
+            verified_candidate_refs: [],
+            verified_basis_digest: null,
+            observed_basis_digest: null,
+          };
+        })
+      : nextGates;
+
+  const rebasedMetrics =
+    nextBasisDigest !== priorBasisDigest
+      ? candidateMetrics.map((m) => {
+          const activeBest = m.ratchet.best_value;
+          const activeBestBasis = m.ratchet.best_basis_digest ?? priorBasisDigest;
+          if (activeBestBasis === nextBasisDigest) {
+            return m;
+          }
+          if (activeBest === null) {
+            return m.ratchet.best_basis_digest != null
+              ? { ...m, ratchet: { ...m.ratchet, best_basis_digest: nextBasisDigest } }
+              : m;
+          }
+          return {
+            ...m,
+            ratchet: {
+              baseline_value: null,
+              best_value: null,
+              best_candidate_ref: null,
+              best_turn_index: null,
+              best_basis_digest: nextBasisDigest,
+              window_start_best_value: null,
+              consecutive_stall_count: 0,
+              l4_counterfactual_escalated: false,
+              historical_best_value: activeBest,
+              historical_best_candidate_ref: m.ratchet.best_candidate_ref,
+              historical_best_turn_index: m.ratchet.best_turn_index,
+              historical_best_basis_digest: activeBestBasis,
+            },
+          };
+        })
+      : candidateMetrics;
+
   const nextTree = buildAcceptanceTreeState({
     goal_id: current.goal_id,
     owner_goal_ref: current.owner_goal_ref,
     revision: current.revision + 1,
     objective: current.objective,
-    gates: nextGates,
-    metrics: [...metricMap.values()],
+    gates: rebasedGates,
+    metrics: rebasedMetrics,
     pending_owner_gate: isOwner ? null : current.pending_owner_gate,
     workspace_provider: current.capability_profile.workspace_provider,
   });
@@ -1839,10 +1999,14 @@ export function evaluateAcceptanceTree(
       thresholdPassed = evaluateGateThresholdValue(gate.threshold, gr.observed_value);
     }
     const effectivePassed = gr.passed && thresholdPassed;
+    const priorSameBasisCounterexample =
+      (gate.observed_basis_digest ?? gate.verified_basis_digest) === basisDigest
+        ? gate.counterexample_ref
+        : null;
     const counterexample = effectivePassed
       ? null
       : gr.counterexample_ref === undefined || gr.counterexample_ref === null || gr.counterexample_ref === ""
-        ? gate.counterexample_ref ?? `counterexample:${gid}`
+        ? priorSameBasisCounterexample ?? `counterexample:${gid}`
         : boundedText(gr.counterexample_ref, "counterexample_ref", 512);
     const gateCandidateRef =
       typeof gr.candidate_ref === "string" && gr.candidate_ref.trim()
@@ -1873,6 +2037,7 @@ export function evaluateAcceptanceTree(
       verified_candidate_refs: nextVerifiedRefs,
       verified_basis_digest:
         effectivePassed || nextVerifiedRefs.length > 0 ? basisDigest : null,
+      observed_basis_digest: basisDigest,
     });
   }
 
@@ -1912,6 +2077,7 @@ export function evaluateAcceptanceTree(
         verified_candidate_refs: nextVerifiedRefs,
         verified_basis_digest:
           passed || nextVerifiedRefs.length > 0 ? basisDigest : null,
+        observed_basis_digest: basisDigest,
       });
     }
   }
@@ -1993,7 +2159,12 @@ export function evaluateAcceptanceTree(
         metric.ratchet.best_basis_digest === basisDigest
           ? metric.ratchet.best_value
           : null;
-      const baseline = metric.ratchet.baseline_value ?? mr.value;
+      const sameBasisBaseline =
+        metric.ratchet.best_basis_digest == null ||
+        metric.ratchet.best_basis_digest === basisDigest
+          ? metric.ratchet.baseline_value
+          : null;
+      const baseline = sameBasisBaseline ?? mr.value;
       const improved = isMetricImprovement(metric.higher_is_better, mr.value, sameBasisBest);
 
       if (improved) {
@@ -2243,13 +2414,23 @@ export function projectAcceptanceTreeTurnGuidance(
   }
 
   if (tree.milestone_status === "blocked_m1_prerequisite") {
+    const currentBasis = acceptanceBasisDigest({
+      goal_id: tree.goal_id,
+      gates: tree.gates,
+      metrics: tree.metrics,
+    });
     const latestFailingIds = new Set<string>();
     for (const g of tree.gates) {
-      if (g.verdict === "failed") latestFailingIds.add(g.id);
+      if (g.verdict === "failed" && isCurrentBasisGateObservation(g, currentBasis)) {
+        latestFailingIds.add(g.id);
+      }
     }
     for (const m of tree.metrics) {
       const last = m.history.at(-1);
-      if (last?.status === "diagnostic_only") {
+      if (
+        last?.status === "diagnostic_only" &&
+        (!last.basis_digest || last.basis_digest === currentBasis)
+      ) {
         for (const gid of last.failing_gate_ids) latestFailingIds.add(gid);
       }
     }

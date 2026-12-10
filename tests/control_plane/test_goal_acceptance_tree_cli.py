@@ -319,7 +319,38 @@ def test_goal_acceptance_tree_cli_cold_start_m1_and_asymmetric_evolution(tmp_pat
     assert m_b["ratchet"]["best_candidate_ref"] == "cand-A"
     rev7 = str(res_b["provider_revision"])
 
-    # 6. Mixed-candidate batch parity & tightened-basis re-anchoring via real CLI
+    # 6. Prior-basis gate failure -> evolve-tree tightening -> zero-eval inspect -> true new-basis failure -> first new-basis promotion
+    prior_fail_doc = tmp_path / "prior_fail.json"
+    prior_fail_doc.write_text(
+        json.dumps(
+            {
+                "candidate_ref": "cand-old-fail",
+                "gate_results": [
+                    {
+                        "gate_id": "gate.correctness_invariants",
+                        "passed": False,
+                        "counterexample_ref": "old_basis_regression",
+                    },
+                    {"gate_id": "gate.target_threshold", "passed": True, "observed_value": 8.5},
+                ],
+                "metric_readings": [
+                    {"metric_id": metric_id, "value": 8.5, "candidate_ref": "cand-old-fail"},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    code, res_prior_fail = _run_cli(
+        repo_root, home, *base_opts, "goal-acceptance", "evaluate-tree",
+        "--goal-id", goal_id, "--agent-id", "solver", "--document", str(prior_fail_doc),
+        "--expected-provider-revision", rev7, "--operation-id", "op-eval-prior-fail", "--execute",
+    )
+    assert code == 0, res_prior_fail
+    tree_prior_fail = res_prior_fail["goal_acceptance_contract"]["acceptance_tree"]  # type: ignore[index]
+    assert tree_prior_fail["milestone_status"] == "blocked_m1_prerequisite"
+    assert next(g for g in tree_prior_fail["gates"] if g["id"] == "gate.correctness_invariants")["verdict"] == "failed"
+    rev7 = str(res_prior_fail["provider_revision"])
+
     tighten2_doc = tmp_path / "tighten2.json"
     tighten2_doc.write_text(
         json.dumps({"append_gates": [{"id": "gate.extra_invariant", "title": "Extra invariant"}]}),
@@ -332,6 +363,52 @@ def test_goal_acceptance_tree_cli_cold_start_m1_and_asymmetric_evolution(tmp_pat
     )
     assert code == 0, tightened2
     rev8 = str(tightened2["provider_revision"])
+
+    # Immediately after evolve-tree (0 evaluations on tightened basis), inspect must NOT report
+    # blocked_m1_prerequisite from the old failure OR ratchet_promoted from old 12.0ms:
+    # all gates are unverified, milestone_status is cold_start_ready, and 12.0ms is under historical_best_value.
+    code, insp_tight = _run_cli(
+        repo_root, home, *base_opts, "goal-acceptance", "inspect", "--goal-id", goal_id,
+    )
+    assert code == 0, insp_tight
+    tree_tight = insp_tight["goal_acceptance_contract"]["acceptance_tree"]  # type: ignore[index]
+    assert tree_tight["milestone_status"] == "cold_start_ready"
+    assert all(g["verdict"] == "unverified" and g["counterexample_ref"] is None for g in tree_tight["gates"])
+    assert tree_tight["metrics"][0]["ratchet"]["best_value"] is None
+    assert tree_tight["metrics"][0]["ratchet"]["historical_best_value"] == 12.0
+    assert tree_tight["metrics"][0]["ratchet"]["historical_best_candidate_ref"] == "cand-A"
+
+    # A candidate failing the new gate records diagnostic_only and still keeps current best_value == None!
+    fail_extra_doc = tmp_path / "fail_extra.json"
+    fail_extra_doc.write_text(
+        json.dumps(
+            {
+                "candidate_ref": "cand-fail-extra",
+                "gate_results": [
+                    {"gate_id": "gate.correctness_invariants", "passed": True},
+                    {"gate_id": "gate.target_threshold", "passed": True, "observed_value": 11.0},
+                    {"gate_id": "gate.l2_private", "passed": True},
+                    {"gate_id": "gate.extra_invariant", "passed": False, "counterexample_ref": "extra_failed"},
+                ],
+                "metric_readings": [
+                    {"metric_id": metric_id, "value": 11.0, "candidate_ref": "cand-fail-extra"},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    code, res_fail_extra = _run_cli(
+        repo_root, home, *base_opts, "goal-acceptance", "evaluate-tree",
+        "--goal-id", goal_id, "--agent-id", "solver", "--document", str(fail_extra_doc),
+        "--expected-provider-revision", rev8, "--operation-id", "op-eval-fail-extra", "--execute",
+    )
+    assert code == 0, res_fail_extra
+    tree_fail_extra = res_fail_extra["goal_acceptance_contract"]["acceptance_tree"]  # type: ignore[index]
+    assert tree_fail_extra["milestone_status"] == "blocked_m1_prerequisite"
+    assert tree_fail_extra["metrics"][0]["history"][-1]["status"] == "diagnostic_only"
+    assert tree_fail_extra["metrics"][0]["ratchet"]["best_value"] is None
+    assert tree_fail_extra["metrics"][0]["ratchet"]["historical_best_value"] == 12.0
+    rev8 = str(res_fail_extra["provider_revision"])
 
     # First candidate passing all gates under tightened basis (13.0ms > old 12.0ms) establishes new-basis best,
     # and a slower second candidate (14.0ms) in the same batch is regressed without clobbering the first!
@@ -858,3 +935,129 @@ def test_cli_run_tree_auto_bootstrap_executable_leaves_mounted_pack_attestation_
         {"goal_acceptance_contract": blocked["goal_acceptance_contract"]},
     )
     assert any(g["kind"] == "acceptance_tree_owner_gate" for g in obs_guarded["guards"])
+
+
+def test_cli_run_tree_high_jitter_baseline_preconditions_and_two_arm_abba(tmp_path: Path) -> None:
+    repo_root = Path(__file__).resolve().parents[2]
+    home = tmp_path / "home"
+    candidate_dir = tmp_path / "candidate_proj"
+    baseline_dir = tmp_path / "baseline_proj"
+    home.mkdir()
+    candidate_dir.mkdir()
+    baseline_dir.mkdir()
+    runtime = home / ".loopx"
+    registry = candidate_dir / ".loopx" / "registry.json"
+    base_opts = ("--registry", str(registry), "--runtime-root", str(runtime))
+
+    trace_file = tmp_path / "abba_cwds.log"
+    jitter_script = tmp_path / "measure_10_12.py"
+    jitter_script.write_text(
+        "\n".join(
+            [
+                "import json, os",
+                "from pathlib import Path",
+                f"p = Path({str(trace_file)!r})",
+                "lines = p.read_text(encoding='utf-8').splitlines() if p.exists() else []",
+                "n = len(lines) + 1",
+                "with p.open('a', encoding='utf-8') as fh:",
+                "    fh.write(os.getcwd() + '\\n')",
+                "val = 10.0 if n % 2 == 1 else 12.0",
+                "print(json.dumps({'value': val}))",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    code, boot = _run_cli(
+        repo_root, home, *base_opts, "bootstrap",
+        "--project", str(candidate_dir), "--goal-id", "abba-guard-goal",
+        "--objective", "Reduce query latency < 20ms",
+    )
+    assert code == 0, boot
+    code, reg = _run_cli(
+        repo_root, home, *base_opts, "register-agent",
+        "--goal-id", "abba-guard-goal", "--agent-id", "solver", "--execute",
+    )
+    assert code == 0, reg
+
+    code, insp0 = _run_cli(repo_root, home, *base_opts, "goal-acceptance", "inspect", "--goal-id", "abba-guard-goal")
+    assert code == 0, insp0
+    code, boot_tree = _run_cli(
+        repo_root, home, *base_opts, "goal-acceptance", "bootstrap-tree",
+        "--goal-id", "abba-guard-goal", "--agent-id", "solver",
+        "--expected-provider-revision", str(insp0["provider_revision"]),
+        "--operation-id", "op-abba-boot", "--execute",
+    )
+    assert code == 0, boot_tree
+    metric_id = boot_tree["goal_acceptance_contract"]["acceptance_tree"]["metrics"][0]["id"]  # type: ignore[index]
+
+    evolve_doc = tmp_path / "evolve_jitter.json"
+    evolve_doc.write_text(
+        json.dumps(
+            {
+                "update_gates": [
+                    {"id": "gate.correctness_invariants", "check_argv": [sys.executable, "-c", "raise SystemExit(0)"]},
+                    {"id": "gate.target_threshold", "check_argv": [sys.executable, "-c", "print(11.0)"]},
+                ],
+                "upsert_metrics": [
+                    {"id": metric_id, "higher_is_better": False, "measure_argv": [sys.executable, str(jitter_script)]}
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    code, evolved = _run_cli(
+        repo_root, home, *base_opts, "goal-acceptance", "evolve-tree",
+        "--goal-id", "abba-guard-goal", "--agent-id", "solver", "--document", str(evolve_doc),
+        "--expected-provider-revision", str(boot_tree["provider_revision"]),
+        "--operation-id", "op-abba-evolve", "--execute",
+    )
+    assert code == 0, evolved
+
+    # 1. Omitted --baseline-cwd with >1% jitter (10 vs 12): runs 2 candidate probe samples,
+    # saves runner_strategy="single_shot" + status="diagnostic_only" (best_value=None), and escalates metric to paired_abba!
+    code, no_base = _run_cli(
+        repo_root, home, *base_opts, "goal-acceptance", "run-tree",
+        "--goal-id", "abba-guard-goal", "--agent-id", "solver",
+        "--expected-provider-revision", str(evolved["provider_revision"]),
+        "--operation-id", "op-abba-no-base", "--candidate-ref", "cand-no-base", "--execute",
+    )
+    assert code == 0, no_base
+    m_no_base = no_base["goal_acceptance_contract"]["acceptance_tree"]["metrics"][0]  # type: ignore[index]
+    assert m_no_base["runner_strategy"] == "paired_abba"
+    assert m_no_base["history"][-1]["runner_strategy"] == "single_shot"
+    assert m_no_base["history"][-1]["status"] == "diagnostic_only"
+    assert m_no_base["ratchet"]["best_value"] is None
+    assert len(trace_file.read_text(encoding="utf-8").splitlines()) == 2
+
+    # 2. Explicit non-existent --baseline-cwd fails closed with a readable error and zero authority write!
+    code, bad_base = _run_cli(
+        repo_root, home, *base_opts, "goal-acceptance", "run-tree",
+        "--goal-id", "abba-guard-goal", "--agent-id", "solver",
+        "--expected-provider-revision", str(no_base["provider_revision"]),
+        "--operation-id", "op-abba-missing-base", "--candidate-ref", "cand-bad-base",
+        "--baseline-cwd", str(tmp_path / "missing_baseline_dir"), "--execute",
+    )
+    assert code == 1, bad_base
+    assert bad_base["ok"] is False
+    assert "does not exist" in str(bad_base["error"])
+
+    # 3. Valid distinct --baseline-cwd executes 2 baseline samples + 2 candidate samples and persists paired_abba promotion!
+    trace_file.write_text("", encoding="utf-8")
+    code, valid_base = _run_cli(
+        repo_root, home, *base_opts, "goal-acceptance", "run-tree",
+        "--goal-id", "abba-guard-goal", "--agent-id", "solver",
+        "--expected-provider-revision", str(no_base["provider_revision"]),
+        "--operation-id", "op-abba-valid-base", "--candidate-ref", "cand-valid-abba",
+        "--baseline-cwd", str(baseline_dir), "--execute",
+    )
+    assert code == 0, valid_base
+    cwds = trace_file.read_text(encoding="utf-8").splitlines()
+    assert len(cwds) == 4
+    assert sum(1 for p in cwds if Path(p).resolve() == baseline_dir.resolve()) == 2
+    assert sum(1 for p in cwds if Path(p).resolve() == candidate_dir.resolve()) == 2
+    m_valid = valid_base["goal_acceptance_contract"]["acceptance_tree"]["metrics"][0]  # type: ignore[index]
+    assert m_valid["history"][-1]["runner_strategy"] == "paired_abba"
+    assert m_valid["history"][-1]["status"] == "promoted"
+    assert m_valid["ratchet"]["best_value"] is not None

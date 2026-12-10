@@ -1214,6 +1214,23 @@ def run_goal_acceptance_tree(
         else []
     )
 
+    baseline_workspace_root: str | None = None
+    if "baseline_workspace_root" in opts and opts.get("baseline_workspace_root") is not None:
+        raw_baseline = str(opts["baseline_workspace_root"]).strip()
+        if not raw_baseline:
+            raise ValueError("Explicit --baseline-cwd / baseline_workspace_root cannot be empty")
+        candidate_baseline = Path(raw_baseline).expanduser()
+        if not candidate_baseline.exists() or not candidate_baseline.is_dir():
+            raise ValueError(
+                "Explicit --baseline-cwd / baseline_workspace_root does not exist or is not a directory"
+            )
+        resolved_baseline = candidate_baseline.resolve()
+        if resolved_baseline == workspace_root.resolve():
+            raise ValueError(
+                "Explicit --baseline-cwd / baseline_workspace_root must point to a distinct baseline directory separate from candidate workspace"
+            )
+        baseline_workspace_root = str(resolved_baseline)
+
     if not execute:
         planned_gates = [
             str(g["id"])
@@ -1249,11 +1266,7 @@ def run_goal_acceptance_tree(
     runner_input: dict[str, Any] = {
         "tree": dict(raw_tree),
         "workspace_root": str(workspace_root),
-        "baseline_workspace_root": (
-            str(Path(str(opts["baseline_workspace_root"])).expanduser().resolve())
-            if isinstance(opts.get("baseline_workspace_root"), str) and opts["baseline_workspace_root"].strip()
-            else None
-        ),
+        "baseline_workspace_root": baseline_workspace_root,
         "candidate_ref": candidate_ref,
         **({"gate_ids": gate_filter} if gate_filter is not None else {}),
         **({"metric_ids": metric_filter} if metric_filter is not None else {}),

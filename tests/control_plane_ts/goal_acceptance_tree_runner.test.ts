@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -134,24 +134,30 @@ test("No-Harm Gate projectAcceptanceTreeTurnGuidance stays silent during healthy
   assert.equal(l4Guidance!.stalled_metrics[0]!.best_candidate_ref, "cand-stall-2");
 });
 
-test("runAcceptanceTreeLeaves executes non-shell GateNode check_argv, parses strict threshold output, and auto-escalates >1% jitter MetricNode to paired_abba", async () => {
+test("runAcceptanceTreeLeaves enforces two-arm baseline preconditions before recording paired_abba and rejects invalid explicit baseline paths", async () => {
   const scratch = await mkdtemp(join(tmpdir(), "loopx-tree-runner-"));
   try {
     assert.equal(parseNumericStdoutValue('{"observed_value": 12.75}\n'), 12.75);
     assert.equal(parseNumericStdoutValue("benchmark completed: 9.5 ms\n"), 9.5);
     assert.equal(parseNumericStdoutValue("no numbers here"), null);
 
-    // Script emitting alternating values (10.0 vs 11.0 -> ~9.5% jitter > 1%) to trigger Turn-0 auto paired_abba
-    const counterFile = join(scratch, "counter.txt");
+    const candidateDir = join(scratch, "candidate");
+    const baselineDir = join(scratch, "baseline");
+    await mkdir(candidateDir, { recursive: true });
+    await mkdir(baselineDir, { recursive: true });
+
+    // Script logs process.cwd() to traceFile and alternates 10.0 vs 12.0 (~18% jitter > 1%)
+    const traceFile = join(scratch, "samples.log");
     const jitterScript = join(scratch, "measure_jitter.mjs");
     await writeFile(
       jitterScript,
       [
-        'import { readFileSync, writeFileSync, existsSync } from "node:fs";',
-        `const f = ${JSON.stringify(counterFile)};`,
-        'const n = existsSync(f) ? Number(readFileSync(f, "utf8")) + 1 : 1;',
-        "writeFileSync(f, String(n));",
-        "const val = n % 2 === 1 ? 10.0 : 11.0;",
+        'import { appendFileSync, existsSync, readFileSync } from "node:fs";',
+        `const f = ${JSON.stringify(traceFile)};`,
+        'const lines = existsSync(f) ? readFileSync(f, "utf8").trim().split("\\n").filter(Boolean) : [];',
+        "const n = lines.length + 1;",
+        'appendFileSync(f, process.cwd() + "\\n");',
+        "const val = n % 2 === 1 ? 10.0 : 12.0;",
         "console.log(JSON.stringify({ value: val }));",
       ].join("\n"),
     );
@@ -184,22 +190,68 @@ test("runAcceptanceTreeLeaves executes non-shell GateNode check_argv, parses str
       ],
     });
 
-    const receipts = await runAcceptanceTreeLeaves({
+    // 1. Omitted baselineWorkspaceRoot with >1% jitter (10 vs 12):
+    // Runs 2 probe samples in candidateDir, records truthful single_shot, and evaluateAcceptanceTree
+    // escalates metric.runner_strategy to paired_abba while holding this point as diagnostic_only (no fake promotion)!
+    const noBaselineReceipts = await runAcceptanceTreeLeaves({
       tree,
-      workspaceRoot: scratch,
-      candidateRef: "cand-run-1",
+      workspaceRoot: candidateDir,
+      candidateRef: "cand-no-baseline",
     });
-    assert.deepEqual(receipts.executed_gate_ids, ["gate.correctness", "gate.strict_bound"]);
-    assert.deepEqual(receipts.executed_metric_ids, ["metric.latency"]);
-    assert.equal(receipts.gate_results[1]!.observed_value, 10.5);
-    // Because Turn-0 probe saw >1% jitter (10 vs 11), runner automatically executed paired_abba in the same run!
-    assert.equal(receipts.metric_readings[0]!.runner_strategy, "paired_abba");
+    assert.deepEqual(noBaselineReceipts.executed_gate_ids, ["gate.correctness", "gate.strict_bound"]);
+    assert.deepEqual(noBaselineReceipts.executed_metric_ids, ["metric.latency"]);
+    assert.equal(noBaselineReceipts.gate_results[1]!.observed_value, 10.5);
+    assert.equal(noBaselineReceipts.metric_readings[0]!.runner_strategy, "single_shot");
+    const samplesAfterNoBase = (await readFile(traceFile, "utf8")).trim().split("\n");
+    assert.equal(samplesAfterNoBase.length, 2);
 
-    const evaluated = evaluateAcceptanceTree(tree, receipts);
+    const afterNoBase = evaluateAcceptanceTree(tree, noBaselineReceipts);
+    assert.equal(afterNoBase.metrics[0]!.runner_strategy, "paired_abba");
+    assert.equal(afterNoBase.metrics[0]!.history[0]!.runner_strategy, "single_shot");
+    assert.equal(afterNoBase.metrics[0]!.history[0]!.status, "diagnostic_only");
+    assert.equal(afterNoBase.metrics[0]!.ratchet.best_value, null);
+
+    // 2. Explicit non-existent baselineWorkspaceRoot OR identical directory fails closed with readable error
+    await assert.rejects(
+      () =>
+        runAcceptanceTreeLeaves({
+          tree: afterNoBase,
+          workspaceRoot: candidateDir,
+          baselineWorkspaceRoot: join(scratch, "does-not-exist"),
+          candidateRef: "cand-bad-base",
+        }),
+      /does not exist/,
+    );
+    await assert.rejects(
+      () =>
+        runAcceptanceTreeLeaves({
+          tree: afterNoBase,
+          workspaceRoot: candidateDir,
+          baselineWorkspaceRoot: candidateDir,
+          candidateRef: "cand-same-base",
+        }),
+      /distinct baseline workspace/,
+    );
+
+    // 3. Valid distinct baselineWorkspaceRoot executes genuine 2-arm ABBA (2 samples in baselineDir, 2 in candidateDir) and promotes!
+    await writeFile(traceFile, "");
+    const pairedReceipts = await runAcceptanceTreeLeaves({
+      tree: afterNoBase,
+      workspaceRoot: candidateDir,
+      baselineWorkspaceRoot: baselineDir,
+      candidateRef: "cand-paired-1",
+    });
+    assert.equal(pairedReceipts.metric_readings[0]!.runner_strategy, "paired_abba");
+    const pairedCwds = (await readFile(traceFile, "utf8")).trim().split("\n");
+    assert.equal(pairedCwds.length, 4);
+    assert.equal(pairedCwds.filter((p) => p.endsWith("baseline")).length, 2);
+    assert.equal(pairedCwds.filter((p) => p.endsWith("candidate")).length, 2);
+
+    const evaluated = evaluateAcceptanceTree(afterNoBase, pairedReceipts);
     assert.equal(evaluated.metrics[0]!.runner_strategy, "paired_abba");
-    assert.equal(evaluated.metrics[0]!.history[0]!.runner_strategy, "paired_abba");
-    assert.equal(evaluated.metrics[0]!.history[0]!.status, "promoted");
-    assert.equal(evaluated.metrics[0]!.ratchet.best_value, 10.5);
+    assert.equal(evaluated.metrics[0]!.history.at(-1)!.runner_strategy, "paired_abba");
+    assert.equal(evaluated.metrics[0]!.history.at(-1)!.status, "promoted");
+    assert.notEqual(evaluated.metrics[0]!.ratchet.best_value, null);
   } finally {
     await rm(scratch, { recursive: true, force: true });
   }

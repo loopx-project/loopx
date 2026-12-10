@@ -61,6 +61,7 @@ export interface MetricPointView {
   runnerStrategy: 'single_shot' | 'paired_abba';
   recordedAt: string;
   failingGateIds: string[];
+  basisDigest?: string | null;
 }
 
 export interface MetricNodeView {
@@ -74,6 +75,9 @@ export interface MetricNodeView {
   sealedHoldout: boolean;
   baselineValue: number | null;
   bestValue: number | null;
+  bestBasisDigest?: string | null;
+  historicalBestValue?: number | null;
+  historicalBestCandidateRef?: string | null;
   windowStartBestValue?: number | null;
   bestCandidateRef: string | null;
   l4Escalated: boolean;
@@ -235,7 +239,8 @@ function parseAcceptanceTree(raw: unknown): AcceptanceTreeView | null {
           runnerStrategy: pt.runner_strategy === 'paired_abba' ? 'paired_abba' : 'single_shot',
           recordedAt: text(pt.recorded_at) ?? '',
           failingGateIds: list(pt.failing_gate_ids).filter((id): id is string => typeof id === 'string'),
-        } satisfies MetricPointView;
+          basisDigest: text(pt.basis_digest),
+        } as MetricPointView;
       })
       .filter((pt): pt is MetricPointView => pt !== null);
 
@@ -250,6 +255,12 @@ function parseAcceptanceTree(raw: unknown): AcceptanceTreeView | null {
       sealedHoldout: Boolean(text(m.sealed_holdout_ref)),
       baselineValue: typeof ratchet.baseline_value === 'number' && Number.isFinite(ratchet.baseline_value) ? ratchet.baseline_value : null,
       bestValue: typeof ratchet.best_value === 'number' && Number.isFinite(ratchet.best_value) ? ratchet.best_value : null,
+      bestBasisDigest: text(ratchet.best_basis_digest),
+      historicalBestValue:
+        typeof ratchet.historical_best_value === 'number' && Number.isFinite(ratchet.historical_best_value)
+          ? ratchet.historical_best_value
+          : null,
+      historicalBestCandidateRef: text(ratchet.historical_best_candidate_ref),
       windowStartBestValue:
         typeof ratchet.window_start_best_value === 'number' && Number.isFinite(ratchet.window_start_best_value)
           ? ratchet.window_start_best_value
