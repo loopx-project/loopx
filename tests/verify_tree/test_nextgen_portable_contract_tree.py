@@ -767,3 +767,181 @@ def test_vt_turn_01_quota_admission_replay_and_settlement_binding(tmp_path: Path
     assert rec_payload["ok"] is True
     assert rec_payload["settlement_verified"] is True
     assert rec_payload["completion_receipt"] is not None
+
+
+def test_vt_handoff_01_mode_switch_obsolete_lease_ignore_and_transfer(tmp_path: Path) -> None:
+    """VT-HANDOFF-01: Canonical handoff-mode switch, obsolete lease/display isolation, transfer replay, and release."""
+    goal_id = "vt-handoff"
+    project_dir, home_dir, registry_path, runtime_root = _bootstrap_isolated_goal(
+        tmp_path,
+        goal_id=goal_id,
+        agents=("agent-a", "agent-b"),
+    )
+    base_args = ("--registry", str(registry_path), "--runtime-root", str(runtime_root))
+    reg_goal = json.loads(registry_path.read_text(encoding="utf-8"))["goals"][0]
+    raw_state = Path(str(reg_goal["state_file"]))
+    state_file = raw_state if raw_state.is_absolute() else (project_dir / raw_state)
+
+    rc_s0, show0, p_s0 = _run_json(
+        *base_args, "handoff-mode", "show", "--goal-id", goal_id, cwd=project_dir, home_dir=home_dir,
+    )
+    assert rc_s0 == 0 and show0["handoff_mode"] == "hard_lease", p_s0.stderr
+    assert show0["source"] == "canonical_provider"
+
+    rc_soft, set_soft, p_soft = _run_json(
+        *base_args,
+        "handoff-mode",
+        "set",
+        "--goal-id",
+        goal_id,
+        "--mode",
+        "soft_claim",
+        "--operation-id",
+        "vt-mode-soft",
+        cwd=project_dir,
+        home_dir=home_dir,
+    )
+    assert rc_soft == 0 and set_soft["changed"] is True, p_soft.stderr
+    rc_s1, show1, _ = _run_json(
+        *base_args, "handoff-mode", "show", "--goal-id", goal_id, cwd=project_dir, home_dir=home_dir,
+    )
+    assert rc_s1 == 0 and show1["handoff_mode"] == "soft_claim"
+
+    rc_hard, set_hard, p_hard = _run_json(
+        *base_args,
+        "handoff-mode",
+        "set",
+        "--goal-id",
+        goal_id,
+        "--mode",
+        "hard_lease",
+        "--operation-id",
+        "vt-mode-hard",
+        cwd=project_dir,
+        home_dir=home_dir,
+    )
+    assert rc_hard == 0 and set_hard["changed"] is True, p_hard.stderr
+
+    rc_add, added, p_add = _run_json(
+        *base_args,
+        "todo",
+        "add",
+        "--goal-id",
+        goal_id,
+        "--role",
+        "agent",
+        "--priority",
+        "P1",
+        "--text",
+        "Verify canonical handoff and lease inspection",
+        "--claimed-by",
+        "agent-a",
+        "--operation-id",
+        "vt-handoff-add",
+        "--execute",
+        cwd=project_dir,
+        home_dir=home_dir,
+    )
+    assert rc_add == 0 and added["ok"] is True, p_add.stderr
+    todo_id = str(added["todo_id"])
+
+    rc_acq, acq, p_acq = _run_json(
+        *base_args,
+        "task-lease",
+        "acquire",
+        "--goal-id",
+        goal_id,
+        "--todo-id",
+        todo_id,
+        "--owner",
+        "agent-a",
+        "--idempotency-key",
+        "vt-h-a1",
+        "--expected-version",
+        "0",
+        "--ttl-seconds",
+        "600",
+        cwd=project_dir,
+        home_dir=home_dir,
+    )
+    assert rc_acq == 0 and acq["acquired"] is True and acq["lease"]["version"] == 1, p_acq.stderr
+
+    obsolete_lease = runtime_root / "goals" / goal_id / "task-leases" / f"{todo_id}.json"
+    obsolete_lease.parent.mkdir(parents=True, exist_ok=True)
+    obsolete_bytes = json.dumps({"owner": "stale-agent", "version": 999}).encode("utf-8")
+    obsolete_lease.write_bytes(obsolete_bytes)
+    state_file.unlink()
+
+    rc_insp, insp, p_insp = _run_json(
+        *base_args,
+        "task-lease",
+        "inspect",
+        "--goal-id",
+        goal_id,
+        "--todo-id",
+        todo_id,
+        cwd=project_dir,
+        home_dir=home_dir,
+    )
+    assert rc_insp == 0 and insp["active"] is True, p_insp.stderr
+    assert insp["lease"]["owner"] == "agent-a" and insp["lease"]["version"] == 1
+    assert insp["lease_path"] is None and insp["legacy_fallback_used"] is False
+    assert obsolete_lease.read_bytes() == obsolete_bytes
+    assert not state_file.exists()
+
+    state_file.write_text("---\nhandoff_mode: soft_claim\n", encoding="utf-8")
+    rc_s2, show2, _ = _run_json(
+        *base_args, "handoff-mode", "show", "--goal-id", goal_id, cwd=project_dir, home_dir=home_dir,
+    )
+    assert rc_s2 == 0 and show2["handoff_mode"] == "hard_lease"
+
+    transfer_args = (
+        *base_args,
+        "task-lease",
+        "transfer",
+        "--goal-id",
+        goal_id,
+        "--todo-id",
+        todo_id,
+        "--owner",
+        "agent-a",
+        "--idempotency-key",
+        "vt-h-a1",
+        "--expected-version",
+        "1",
+        "--new-owner",
+        "agent-b",
+        "--new-idempotency-key",
+        "vt-h-b1",
+        "--transfer-claim",
+        "--ttl-seconds",
+        "600",
+    )
+    rc_tr, transferred, p_tr = _run_json(*transfer_args, cwd=project_dir, home_dir=home_dir)
+    assert rc_tr == 0 and transferred["transferred"] is True and transferred["transfer_claim"] is True, p_tr.stderr
+    assert transferred["claimed_by"] == "agent-b"
+    assert transferred["lease"]["version"] == 2 and transferred["lease"]["lease_epoch"] == 2
+
+    rc_rep, replayed, p_rep = _run_json(*transfer_args, cwd=project_dir, home_dir=home_dir)
+    assert rc_rep == 0 and replayed["status"] == "replayed", p_rep.stderr
+    assert replayed["original_receipt"] == transferred["original_receipt"]
+    assert replayed["lease"]["version"] == 2
+
+    rc_rel, released, p_rel = _run_json(
+        *base_args,
+        "task-lease",
+        "release",
+        "--goal-id",
+        goal_id,
+        "--todo-id",
+        todo_id,
+        "--owner",
+        "agent-b",
+        "--idempotency-key",
+        "vt-h-b1",
+        "--expected-version",
+        "2",
+        cwd=project_dir,
+        home_dir=home_dir,
+    )
+    assert rc_rel == 0 and released["released"] is True and released["lease"]["status"] == "released", p_rel.stderr

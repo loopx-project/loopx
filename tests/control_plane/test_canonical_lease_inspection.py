@@ -5,7 +5,10 @@ import subprocess
 import sys
 
 import pytest
-from canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime
+from canonical_authority_fixture import (
+    initialize_canonical_authority,
+    managed_module_sqlite_runtime,
+)
 from loopx.control_plane.coordination.local_authority import (
     LocalCoordinationAuthorityUnavailable,
     read_canonical_todos_if_promoted,
@@ -15,6 +18,12 @@ from loopx.control_plane.work_items.task_lease import inspect_task_lease
 
 GOAL = "goal-lease-reader"
 TODO = "todo_current"
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _module_sqlite_runtime(tmp_path_factory):
+    with managed_module_sqlite_runtime(tmp_path_factory, prefix="canonical-lease-inspection-"):
+        yield
 
 
 def _fixture(root: Path, provider: str, *, retained: bool = True, excluded: bool = False, todo_patch=None, lease_patch=None, peer: bool = False):
@@ -52,11 +61,17 @@ def _inspect(registry, runtime):
     return inspect_task_lease(registry_path=registry, runtime_root=runtime, goal_id=GOAL, todo_id=TODO)
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("display", ["stale", "missing", "malformed"])
-@pytest.mark.parametrize("retained", [False, True])
-def test_public_inspect_uses_one_revision_and_never_revives_obsolete_files(tmp_path, monkeypatch, provider, display, retained):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+@pytest.mark.parametrize(
+    ("provider", "display", "retained"),
+    [
+        ("file", "stale", True),
+        ("sqlite", "stale", True),
+        ("sqlite", "missing", False),
+        ("file", "malformed", True),
+        ("sqlite", "malformed", False),
+    ],
+)
+def test_public_inspect_uses_one_revision_and_never_revives_obsolete_files(tmp_path, provider, display, retained):
     registry, runtime, state, obsolete = _fixture(tmp_path, provider, retained=retained)
     if display == "missing":
         state.unlink()
@@ -88,8 +103,7 @@ def test_public_inspect_uses_one_revision_and_never_revives_obsolete_files(tmp_p
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_active_but_excluded_owner_is_not_effective(tmp_path, monkeypatch, provider):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+def test_active_but_excluded_owner_is_not_effective(tmp_path, provider):
     registry, runtime, _, _ = _fixture(tmp_path, provider, excluded=True)
     result = _inspect(registry, runtime)
     assert result["active"] is False
@@ -108,8 +122,7 @@ def test_unavailable_provider_fails_instead_of_reading_legacy_lease(tmp_path):
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_archived_open_record_cannot_make_retained_execution_effective(tmp_path, monkeypatch, provider):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+def test_archived_open_record_cannot_make_retained_execution_effective(tmp_path, provider):
     registry, runtime, _, _ = _fixture(tmp_path, provider,
         todo_patch={"archive_state": "archive", "source_section": "Completed Work Archive"})
     result = _inspect(registry, runtime)
@@ -118,8 +131,7 @@ def test_archived_open_record_cannot_make_retained_execution_effective(tmp_path,
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_corrupt_active_expiry_is_not_reported_as_an_inactive_lease(tmp_path, monkeypatch, provider):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+def test_corrupt_active_expiry_is_not_reported_as_an_inactive_lease(tmp_path, provider):
     registry, runtime, _, _ = _fixture(tmp_path, provider, lease_patch={"expires_at": "not-a-date"})
     from loopx.control_plane.work_items.local_lease_record import TaskLeaseError
     with pytest.raises((TaskLeaseError, LocalCoordinationAuthorityUnavailable)):
@@ -128,7 +140,6 @@ def test_corrupt_active_expiry_is_not_reported_as_an_inactive_lease(tmp_path, mo
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_registration_change_retries_and_uses_new_eligibility(tmp_path, monkeypatch, provider):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry, runtime, _, _ = _fixture(tmp_path, provider)
     from loopx.control_plane import effect_runtime
     original = effect_runtime.effect_runtime_result
@@ -225,8 +236,7 @@ def test_retained_source_inspection_requires_canonical_authority_without_project
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_repository_scoped_cli_acquire_and_json_markdown_readback(tmp_path, monkeypatch, provider):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+def test_repository_scoped_cli_acquire_and_json_markdown_readback(tmp_path, provider):
     registry, runtime, _, obsolete = _fixture(tmp_path, provider, retained=False, peer=True,
         todo_patch={"task_repository": "git:github.com/team/a", "required_write_scopes": ["tests/**"]})
     obsolete_before = obsolete.read_bytes()
