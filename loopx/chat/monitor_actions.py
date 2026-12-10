@@ -7,7 +7,8 @@ from pathlib import Path
 from typing import Any
 
 from ..control_plane.coordination.local_authority import check_canonical_todo_commit_current
-from ..control_plane.runtime.time import parse_timestamp
+from ..control_plane.runtime.time import now_utc, parse_timestamp
+from ..control_plane.todos.list_readback import list_goal_todos
 from ..control_plane.todos.mutation_api import complete_goal_todo, update_goal_todo
 from .todo_source import resolve_chat_todo_source
 
@@ -231,6 +232,134 @@ class ChatMonitorActionMixin:
             return None
         return None
 
+    def _read_monitor_todo_for_run_now(
+        self, goal_id: str, todo_id: str
+    ) -> dict[str, Any] | None:
+        if getattr(self, "registry_path", None) is None:
+            return None
+        source = resolve_chat_todo_source(self, goal_id)
+        snapshot = list_goal_todos(
+            registry_path=source.registry_path,
+            goal_id=goal_id,
+            runtime_root_arg=str(source.runtime_root),
+            limit=None,
+        )
+        todos = snapshot.get("todos")
+        if not isinstance(todos, list):
+            return None
+        for row in todos:
+            if (
+                isinstance(row, Mapping)
+                and row.get("todo_id") == todo_id
+                and row.get("task_class") == "continuous_monitor"
+                and row.get("status") == "open"
+            ):
+                return dict(row)
+        return None
+
+    def _steward_carrier_is_busy(self, background_session_id: str) -> bool:
+        store = self.chat_store
+        if store is None:
+            return False
+        load_session = getattr(store, "load_session", None)
+        if callable(load_session):
+            session = load_session(background_session_id)
+            if isinstance(session, Mapping) and (
+                session.get("status") == "busy" or bool(session.get("active_turn_id"))
+            ):
+                return True
+        queued_turns = getattr(store, "queued_turns", None)
+        if callable(queued_turns):
+            queued = queued_turns(background_session_id)
+            if isinstance(queued, list) and len(queued) > 0:
+                return True
+        return False
+
+    def _ensure_monitor_due_for_run_now(
+        self,
+        *,
+        proposal_id: str,
+        goal_id: str,
+        todo_id: str,
+        agent_id: str,
+        monitor_todo: Mapping[str, Any] | None = None,
+    ) -> tuple[str | None, str | None]:
+        """Advance a future next_due_at to now via canonical Todo update so monitor-poll admits run_now."""
+        current = (
+            dict(monitor_todo)
+            if isinstance(monitor_todo, Mapping)
+            else self._read_monitor_todo_for_run_now(goal_id, todo_id)
+        )
+        if current is None:
+            return None, None
+        raw_due = current.get("next_due_at")
+        raw_due_str = raw_due.strip() if isinstance(raw_due, str) and raw_due.strip() else None
+        if raw_due_str is None:
+            return None, None
+        parsed_due = parse_timestamp(raw_due_str)
+        now = now_utc()
+        if parsed_due is None or parsed_due <= now:
+            return raw_due_str, None
+        if getattr(self, "registry_path", None) is None:
+            return raw_due_str, None
+        due_now_iso = now.replace(microsecond=0).isoformat().replace("+00:00", "Z")
+        source = resolve_chat_todo_source(self, goal_id)
+        owner_id = str(current.get("claimed_by") or agent_id).strip()
+        updated = update_goal_todo(
+            **source.writer_scope(),
+            routing_registry_witness=source.routing_registry_witness,
+            goal_id=goal_id,
+            todo_id=todo_id,
+            agent_id=owner_id,
+            authority_reason="owner-confirmed typed Chat action",
+            monitor_metadata={"next_due_at": due_now_iso},
+            update_operation_id=f"action-{proposal_id}-due-now",
+            dry_run=False,
+        )
+        if updated.get("ok") is not True:
+            raise ValueError(
+                str(updated.get("error") or "failed to advance monitor next_due_at for run_now")
+            )
+        persisted_todo = updated.get("todo")
+        persisted_due = (
+            str(persisted_todo.get("next_due_at") or "").strip()
+            if isinstance(persisted_todo, Mapping)
+            else ""
+        )
+        return (persisted_due or due_now_iso), raw_due_str
+
+    def _restore_monitor_due_after_failed_run_now(
+        self,
+        *,
+        proposal_id: str,
+        goal_id: str,
+        todo_id: str,
+        agent_id: str,
+        previous_due: str | None,
+        monitor_todo: Mapping[str, Any] | None = None,
+    ) -> None:
+        if not previous_due or getattr(self, "registry_path", None) is None:
+            return
+        try:
+            source = resolve_chat_todo_source(self, goal_id)
+            owner_id = str(
+                (monitor_todo.get("claimed_by") if isinstance(monitor_todo, Mapping) else None)
+                or agent_id
+            ).strip()
+            update_goal_todo(
+                **source.writer_scope(),
+                routing_registry_witness=source.routing_registry_witness,
+                goal_id=goal_id,
+                todo_id=todo_id,
+                agent_id=owner_id,
+                authority_reason="owner-confirmed typed Chat action",
+                monitor_metadata={"next_due_at": previous_due},
+                update_operation_id=f"action-{proposal_id}-due-restore",
+                dry_run=False,
+            )
+        except Exception:
+            pass
+
     def _apply_monitor_update(
         self, proposal_id: str, proposal: dict[str, Any], parameters: dict[str, Any]
     ) -> dict[str, Any]:
@@ -283,21 +412,49 @@ class ChatMonitorActionMixin:
                 from ..capabilities.native_chat.steward_turn import StewardTurnHost
                 from ..control_plane.effect_runtime import EffectRuntimeRejected
 
+                bg_session_id = StewardTurnHost.background_session_id(binding_id)
                 recover_fn = getattr(
                     self.runtime_controller, "recover_exited_turn", None
                 )
                 if callable(recover_fn):
-                    recover_fn(StewardTurnHost.background_session_id(binding_id))
-                clear_steward_monitor_check_hints(self.runtime_controller, binding_id)
+                    recover_fn(bg_session_id)
+                if self._steward_carrier_is_busy(bg_session_id):
+                    raise ProtectedActionGate(
+                        "monitor.update",
+                        gate={
+                            "kind": "monitor_carrier_busy",
+                            "summary": "the steward background watch carrier is busy; retain its current observation",
+                            "next_action": "Wait for the active background monitor turn to finish, then retry.",
+                        },
+                    )
+                effective_deadline, previous_future_due = (
+                    self._ensure_monitor_due_for_run_now(
+                        proposal_id=proposal_id,
+                        goal_id=goal_id,
+                        todo_id=str(parameters["todo_id"]),
+                        agent_id=str(parameters["agent_id"]),
+                        monitor_todo=monitor_todo,
+                    )
+                )
                 try:
                     turn, created = StewardTurnHost(self.runtime_controller).submit(
                         binding_id,
                         turn_instance_id=f"manual-run-now.{proposal_id}",
                         todo_id=str(parameters["todo_id"]),
                         work_kind="monitor",
-                        monitor_deadline=str(monitor_todo["next_due_at"]),
+                        monitor_deadline=str(
+                            effective_deadline or monitor_todo["next_due_at"]
+                        ),
                     )
                 except (ValueError, EffectRuntimeRejected) as exc:
+                    self._restore_monitor_due_after_failed_run_now(
+                        proposal_id=proposal_id,
+                        goal_id=goal_id,
+                        todo_id=str(parameters["todo_id"]),
+                        agent_id=str(parameters["agent_id"]),
+                        previous_due=previous_future_due,
+                        monitor_todo=monitor_todo,
+                    )
                     raise ProtectedActionGate(
                         "monitor.update",
                         gate={
@@ -306,6 +463,7 @@ class ChatMonitorActionMixin:
                             "next_action": "Wait for the active background monitor turn to finish, then retry.",
                         },
                     ) from exc
+                clear_steward_monitor_check_hints(self.runtime_controller, binding_id)
                 session_id = _opaque(turn.get("session_id"), field="session_id")
             else:
                 goal = self._goal(goal_id)
@@ -328,16 +486,32 @@ class ChatMonitorActionMixin:
                         agent_goal_id=goal_id,
                     )
                     session_id = _opaque(session.get("session_id"), field="session_id")
-                turn, created = self.runtime_controller.submit_turn(
-                    session_id=session_id,
-                    client_turn_id=f"action-{proposal_id}",
-                    message=(
-                        f"Run continuous monitor Todo {parameters['todo_id']} now and "
-                        "write back only verified material change."
-                    ),
-                    work_dir=project,
-                    objective=str(goal.get("domain") or goal_id),
+                _, previous_future_due = self._ensure_monitor_due_for_run_now(
+                    proposal_id=proposal_id,
+                    goal_id=goal_id,
+                    todo_id=str(parameters["todo_id"]),
+                    agent_id=str(parameters["agent_id"]),
                 )
+                try:
+                    turn, created = self.runtime_controller.submit_turn(
+                        session_id=session_id,
+                        client_turn_id=f"action-{proposal_id}",
+                        message=(
+                            f"Run continuous monitor Todo {parameters['todo_id']} now and "
+                            "write back only verified material change."
+                        ),
+                        work_dir=project,
+                        objective=str(goal.get("domain") or goal_id),
+                    )
+                except Exception:
+                    self._restore_monitor_due_after_failed_run_now(
+                        proposal_id=proposal_id,
+                        goal_id=goal_id,
+                        todo_id=str(parameters["todo_id"]),
+                        agent_id=str(parameters["agent_id"]),
+                        previous_due=previous_future_due,
+                    )
+                    raise
             turn_id = _opaque(turn.get("turn_id"), field="turn_id")
             receipt = {
                 "receipt_id": _digest(

@@ -244,3 +244,594 @@ def test_monitor_update_run_now_routes_steward_native_and_preserves_non_steward(
         "status": "queued",
         "created": True,
     }
+
+
+def _seed_future_monitors_fixture(
+    tmp_path: Path,
+    *,
+    goal_id: str,
+    agent_id: str,
+    monitors: list[dict[str, object]],
+) -> tuple[Path, Path, Path]:
+    from canonical_authority_fixture import initialize_canonical_authority
+    from loopx.control_plane.coordination.authority_source_capture import (
+        build_todo_runtime_shadow_projection,
+    )
+    from loopx.control_plane.testing.canary_harness import write_fixture_registry
+
+    project = tmp_path / "project"
+    runtime = tmp_path / "runtime"
+    state = project / ".codex" / "goals" / goal_id / "ACTIVE_GOAL_STATE.md"
+    registry = project / ".loopx" / "registry.json"
+    state.parent.mkdir(parents=True, exist_ok=True)
+    state.write_text(
+        "---\nstatus: active\n---\n\n# Active Goal State\n\n## Agent Todo\n",
+        encoding="utf-8",
+    )
+    write_fixture_registry(
+        project=project,
+        runtime_root=runtime,
+        registry_path=registry,
+        goal_id=goal_id,
+        domain="loopx-platform",
+        adapter_kind="harness_self_improvement",
+        registered_agents=[agent_id],
+        quota_allowed_slots=None,
+    )
+    initialize_canonical_authority(
+        runtime,
+        goal_id,
+        build_todo_runtime_shadow_projection(
+            goal_id=goal_id,
+            todos=monitors,
+            handoff_mode="soft_claim",
+        ),
+        state_path=state,
+        provider="sqlite",
+    )
+    return project, runtime, registry
+
+
+def _native_adapter_monitor_poll(
+    *,
+    registry: Path,
+    runtime: Path,
+    goal_id: str,
+    agent_id: str,
+    turn_instance_id: str,
+    todo_id: str,
+    target_key: str,
+    result_hash: str,
+) -> dict[str, object]:
+    from loopx.cli_commands.lark_inbox import (
+        build_lark_operator_inbox_urgency_projector,
+    )
+    from loopx.cli_commands.quota_context import prepare_quota_command_context
+    from loopx.cli_runtime import _build_selected_parser
+    from loopx.quota import record_quota_monitor_poll
+
+    argv = [
+        "--format",
+        "json",
+        "quota",
+        "monitor-poll",
+        "--goal-id",
+        goal_id,
+        "--agent-id",
+        agent_id,
+        "--todo-id",
+        todo_id,
+        "--turn-instance-id",
+        turn_instance_id,
+        "--available-capability",
+        "filesystem",
+        "--available-capability",
+        "external_evidence_poll",
+        "--runtime-profile",
+        "codex_app_server",
+        "--target-key",
+        target_key,
+        "--result-hash",
+        result_hash,
+        "--execute",
+    ]
+    args = _build_selected_parser("quota").parse_args(argv)
+    admission = prepare_quota_command_context(
+        args,
+        registry_path=registry,
+        runtime_root_arg=str(runtime),
+        operator_inbox_urgency_projector_factory=(
+            build_lark_operator_inbox_urgency_projector
+        ),
+        force_projection_refresh=True,
+    )
+    return record_quota_monitor_poll(
+        admission.status_payload,
+        registry_path=registry,
+        goal_id=args.goal_id,
+        agent_id=args.agent_id,
+        available_capabilities=args.available_capabilities,
+        scheduler_execution_context=admission.scheduler_context,
+        todo_id=args.todo_id,
+        target_key=args.target_key,
+        turn_instance_id=args.turn_instance_id,
+        result_hash=args.result_hash,
+        material_change=False,
+        source="adapter",
+        execute=True,
+    )
+
+
+def test_run_now_advances_future_steward_monitor_for_real_monitor_poll_and_rejects_unauthorized(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from loopx.control_plane.runtime.time import now_utc, parse_timestamp
+    from loopx.control_plane.todos.list_readback import list_goal_todos
+
+    binding_id = "bindfuture01"
+    goal_id = f"steward-agent-{binding_id}"
+    agent_id = "steward"
+    future_due = "2099-01-01T06:00:00Z"
+    project, runtime, registry = _seed_future_monitors_fixture(
+        tmp_path,
+        goal_id=goal_id,
+        agent_id=agent_id,
+        monitors=[
+            {
+                "schema_version": "todo_item_v0",
+                "todo_id": "todo_adv_active_1",
+                "role": "agent",
+                "status": "open",
+                "done": False,
+                "text": "Keep steward follow-up queue moving",
+                "archive_state": "active",
+                "source_section": "Agent Todo",
+                "index": 1,
+                "task_class": "advancement_task",
+                "action_kind": "implement",
+                "claimed_by": agent_id,
+            },
+            {
+                "schema_version": "todo_item_v0",
+                "todo_id": "todo_mon_future_1",
+                "role": "agent",
+                "status": "open",
+                "done": False,
+                "text": "Watch mergeable PR candidates",
+                "archive_state": "active",
+                "source_section": "Agent Todo",
+                "index": 2,
+                "task_class": "continuous_monitor",
+                "claimed_by": agent_id,
+                "target_key": "steward-future-1",
+                "cadence": "6h",
+                "next_due_at": future_due,
+                "watch_only": "true",
+            },
+            {
+                "schema_version": "todo_item_v0",
+                "todo_id": "todo_mon_future_2",
+                "role": "agent",
+                "status": "open",
+                "done": False,
+                "text": "Watch sibling monitor",
+                "archive_state": "active",
+                "source_section": "Agent Todo",
+                "index": 3,
+                "task_class": "continuous_monitor",
+                "claimed_by": agent_id,
+                "target_key": "steward-future-2",
+                "cadence": "12h",
+                "next_due_at": future_due,
+                "watch_only": "true",
+            },
+        ],
+    )
+
+    def read_todo(todo_id: str) -> dict[str, object]:
+        rows = list_goal_todos(
+            registry_path=registry,
+            goal_id=goal_id,
+            runtime_root_arg=str(runtime),
+            limit=None,
+        )["todos"]
+        return next(row for row in rows if row["todo_id"] == todo_id)
+
+    # 1. Negative: unauthorized native poll before run_now must be rejected by TS monitor_poll_admission.
+    res_unauth = _native_adapter_monitor_poll(
+        registry=registry,
+        runtime=runtime,
+        goal_id=goal_id,
+        agent_id=agent_id,
+        turn_instance_id="unauth-turn-1",
+        todo_id="todo_mon_future_1",
+        target_key="steward-future-1",
+        result_hash="sha256:aaa",
+    )
+    assert res_unauth.get("ok") is False
+    assert res_unauth.get("error_code") == "monitor_poll_admission_rejected"
+
+    # Build a ChatMonitorActionMixin host backed by the real canonical registry/runtime.
+    steward_submissions: list[dict[str, object]] = []
+    carrier_busy = {"active": True}
+    submit_race_error = {"active": False}
+
+    class _FakeBindings:
+        def read(self) -> dict[str, object]:
+            return {
+                "bindings": [
+                    {
+                        "binding_id": binding_id,
+                        "enabled": True,
+                        "managed_actor": {
+                            "goal_id": goal_id,
+                            "agent_id": agent_id,
+                            "session_id": "steward-fg-1",
+                        },
+                    }
+                ]
+            }
+
+    class _FakeStore:
+        def load_session(self, session_id: str) -> dict[str, object] | None:
+            if session_id == f"steward.background.{binding_id}" and carrier_busy["active"]:
+                return {"session_id": session_id, "status": "busy", "active_turn_id": "turn-other"}
+            return {"session_id": session_id, "status": "ready", "active_turn_id": None}
+
+        def queued_turns(self, _session_id: str) -> list[dict[str, object]]:
+            return []
+
+    class _FakeController:
+        project_contexts = SimpleNamespace(conversation_bindings=_FakeBindings())
+
+        def recover_exited_turn(self, _session_id: str) -> None:
+            pass
+
+    class _RealTodoHost(ChatMonitorActionMixin):
+        def __init__(self) -> None:
+            self.registry_path = registry
+            self.runtime_root = runtime
+            self.runtime_controller = _FakeController()
+            self.chat_store = _FakeStore()
+            self.store = _StubActionStore()
+
+        def _goal_state_fingerprint(self, gid: str) -> str:
+            return f"fp-{gid}"
+
+        def _goal(self, gid: str) -> dict[str, object]:
+            return {"id": gid, "repo": str(project), "domain": "loopx-platform"}
+
+        def _agent_eligibility(self, _agent_id: str, *, project: Path) -> None:
+            _ = project
+
+    monkeypatch.setattr(
+        steward_turn_common,
+        "steward_monitor_for",
+        lambda _ctrl: SimpleNamespace(
+            todos=lambda _actor: list_goal_todos(
+                registry_path=registry,
+                goal_id=goal_id,
+                runtime_root_arg=str(runtime),
+                limit=None,
+            )["todos"]
+        ),
+    )
+    monkeypatch.setattr(
+        steward_monitor_pump,
+        "clear_steward_monitor_check_hints",
+        lambda _ctrl, _owner_key: None,
+    )
+
+    class _FakeStewardTurnHost:
+        def __init__(self, _ctrl: object) -> None:
+            pass
+
+        @staticmethod
+        def background_session_id(bid: str) -> str:
+            return f"steward.background.{bid}"
+
+        def submit(
+            self,
+            bid: str,
+            *,
+            turn_instance_id: str,
+            todo_id: str | None = None,
+            work_kind: str = "native_turn",
+            monitor_deadline: str | None = None,
+        ) -> tuple[dict[str, object], bool]:
+            if submit_race_error["active"]:
+                raise ValueError("steward background watch carrier raced to busy")
+            steward_submissions.append(
+                {
+                    "binding_id": bid,
+                    "turn_instance_id": turn_instance_id,
+                    "todo_id": todo_id,
+                    "work_kind": work_kind,
+                    "monitor_deadline": monitor_deadline,
+                }
+            )
+            return {
+                "session_id": f"steward.background.{bid}",
+                "turn_id": "turn-steward-future-1",
+                "status": "queued",
+            }, True
+
+    monkeypatch.setattr(steward_turn, "StewardTurnHost", _FakeStewardTurnHost)
+
+    host = _RealTodoHost()
+
+    # 2. Negative: busy Steward carrier rejects run_now WITHOUT mutating future next_due_at.
+    with pytest.raises(ProtectedActionGate) as busy_err:
+        host._apply_monitor_update(
+            "prop-busy-future",
+            {"expected_state_fingerprint": f"fp-{goal_id}"},
+            {
+                "goal_id": goal_id,
+                "todo_id": "todo_mon_future_1",
+                "agent_id": agent_id,
+                "operation": "run_now",
+            },
+        )
+    assert busy_err.value.gate["kind"] == "monitor_carrier_busy"
+    assert read_todo("todo_mon_future_1")["next_due_at"] == future_due
+
+    # 2b. Negative: race where carrier becomes busy during submit restores future next_due_at.
+    carrier_busy["active"] = False
+    submit_race_error["active"] = True
+    with pytest.raises(ProtectedActionGate) as race_err:
+        host._apply_monitor_update(
+            "prop-race-future",
+            {"expected_state_fingerprint": f"fp-{goal_id}"},
+            {
+                "goal_id": goal_id,
+                "todo_id": "todo_mon_future_1",
+                "agent_id": agent_id,
+                "operation": "run_now",
+            },
+        )
+    assert race_err.value.gate["kind"] == "monitor_carrier_busy"
+    assert read_todo("todo_mon_future_1")["next_due_at"] == future_due
+    submit_race_error["active"] = False
+
+    # 3. Positive: confirmed run_now advances todo_mon_future_1 next_due_at to <= now while preserving metadata.
+    applied = host._apply_monitor_update(
+        "prop-run-future-1",
+        {"expected_state_fingerprint": f"fp-{goal_id}"},
+        {
+            "goal_id": goal_id,
+            "todo_id": "todo_mon_future_1",
+            "agent_id": agent_id,
+            "operation": "run_now",
+        },
+    )
+    assert applied["turn"]["turn_id"] == "turn-steward-future-1"
+    updated_mon_1 = read_todo("todo_mon_future_1")
+    updated_due_1 = parse_timestamp(str(updated_mon_1["next_due_at"]))
+    assert updated_due_1 is not None and updated_due_1 <= now_utc()
+    assert updated_mon_1["cadence"] == "6h"
+    assert updated_mon_1["target_key"] == "steward-future-1"
+    assert str(updated_mon_1["watch_only"]).lower() == "true"
+    assert steward_submissions[0]["monitor_deadline"] == updated_mon_1["next_due_at"]
+    # Sibling monitor remains untouched in the future.
+    assert read_todo("todo_mon_future_2")["next_due_at"] == future_due
+
+    # 4. Negative: cross-Todo native poll on sibling future monitor is STILL rejected.
+    res_sibling = _native_adapter_monitor_poll(
+        registry=registry,
+        runtime=runtime,
+        goal_id=goal_id,
+        agent_id=agent_id,
+        turn_instance_id="manual-run-now.prop-run-future-1",
+        todo_id="todo_mon_future_2",
+        target_key="steward-future-2",
+        result_hash="sha256:bbb",
+    )
+    assert res_sibling.get("ok") is False
+    assert res_sibling.get("error_code") == "monitor_poll_admission_rejected"
+
+    # 5. Positive: real native monitor-poll for todo_mon_future_1 commits cleanly and reschedules next_due_at into future.
+    res_poll = _native_adapter_monitor_poll(
+        registry=registry,
+        runtime=runtime,
+        goal_id=goal_id,
+        agent_id=agent_id,
+        turn_instance_id="manual-run-now.prop-run-future-1",
+        todo_id="todo_mon_future_1",
+        target_key="steward-future-1",
+        result_hash="sha256:fresh-1",
+    )
+    assert res_poll.get("ok") is True, res_poll
+    rescheduled_due = parse_timestamp(str(read_todo("todo_mon_future_1")["next_due_at"]))
+    assert rescheduled_due is not None and rescheduled_due > now_utc()
+
+    # 6. Negative: subsequent fresh Turn cannot reuse prior run_now without a new run_now action.
+    res_reuse = _native_adapter_monitor_poll(
+        registry=registry,
+        runtime=runtime,
+        goal_id=goal_id,
+        agent_id=agent_id,
+        turn_instance_id="fresh-unauthorized-turn-2",
+        todo_id="todo_mon_future_1",
+        target_key="steward-future-1",
+        result_hash="sha256:fresh-2",
+    )
+    assert res_reuse.get("ok") is False
+    assert res_reuse.get("error_code") == "monitor_poll_admission_rejected"
+
+
+def test_run_now_advances_future_regular_goal_monitor_and_restores_on_submit_failure(
+    tmp_path: Path,
+) -> None:
+    from monitor_poll_canonical_fixture import _cli
+    from loopx.control_plane.runtime.time import now_utc, parse_timestamp
+    from loopx.control_plane.todos.list_readback import list_goal_todos
+
+    goal_id = "regular-monitor-goal"
+    agent_id = "codex"
+    future_due = "2099-01-01T06:00:00Z"
+    project, runtime, registry = _seed_future_monitors_fixture(
+        tmp_path,
+        goal_id=goal_id,
+        agent_id=agent_id,
+        monitors=[
+            {
+                "schema_version": "todo_item_v0",
+                "todo_id": "todo_reg_adv_1",
+                "role": "agent",
+                "status": "open",
+                "done": False,
+                "text": "Active regular goal advancement task",
+                "archive_state": "active",
+                "source_section": "Agent Todo",
+                "index": 1,
+                "task_class": "advancement_task",
+                "action_kind": "implement",
+                "claimed_by": agent_id,
+            },
+            {
+                "schema_version": "todo_item_v0",
+                "todo_id": "todo_reg_future_1",
+                "role": "agent",
+                "status": "open",
+                "done": False,
+                "text": "Watch regular goal CI signal",
+                "archive_state": "active",
+                "source_section": "Agent Todo",
+                "index": 2,
+                "task_class": "continuous_monitor",
+                "claimed_by": agent_id,
+                "target_key": "regular-future-1",
+                "cadence": "2h",
+                "next_due_at": future_due,
+                "watch_only": "true",
+            }
+        ],
+    )
+
+    fail_submit = {"fail": True}
+
+    class _RegularController:
+        project_contexts = SimpleNamespace(conversation_bindings=None)
+
+        def open_session(self, **_kwargs: object) -> tuple[dict[str, object], bool]:
+            return {"session_id": "sess-reg-1"}, True
+
+        def submit_turn(self, **_kwargs: object) -> tuple[dict[str, object], bool]:
+            if fail_submit["fail"]:
+                raise RuntimeError("transient submit error")
+            return {"turn_id": "turn-reg-future-1", "status": "queued"}, True
+
+    class _RegularHost(ChatMonitorActionMixin):
+        def __init__(self) -> None:
+            self.registry_path = registry
+            self.runtime_root = runtime
+            self.runtime_controller = _RegularController()
+            self.chat_store = object()
+            self.store = _StubActionStore()
+
+        def _goal_state_fingerprint(self, gid: str) -> str:
+            return f"fp-{gid}"
+
+        def _goal(self, gid: str) -> dict[str, object]:
+            return {"id": gid, "repo": str(project), "domain": "loopx-platform"}
+
+        def _agent_eligibility(self, _agent_id: str, *, project: Path) -> None:
+            _ = project
+
+    def read_due() -> str:
+        rows = list_goal_todos(
+            registry_path=registry,
+            goal_id=goal_id,
+            runtime_root_arg=str(runtime),
+            limit=None,
+        )["todos"]
+        return str(next(r for r in rows if r["todo_id"] == "todo_reg_future_1")["next_due_at"])
+
+    host = _RegularHost()
+
+    # 1. Submit failure restores future next_due_at cleanly.
+    with pytest.raises(RuntimeError, match="transient submit error"):
+        host._apply_monitor_update(
+            "prop-reg-fail",
+            {"expected_state_fingerprint": f"fp-{goal_id}"},
+            {
+                "goal_id": goal_id,
+                "todo_id": "todo_reg_future_1",
+                "agent_id": agent_id,
+                "operation": "run_now",
+            },
+        )
+    assert read_due() == future_due
+
+    # 2. Successful run_now advances next_due_at to <= now so real quota monitor-poll commits and reschedules.
+    fail_submit["fail"] = False
+    applied = host._apply_monitor_update(
+        "prop-reg-ok",
+        {"expected_state_fingerprint": f"fp-{goal_id}"},
+        {
+            "goal_id": goal_id,
+            "todo_id": "todo_reg_future_1",
+            "agent_id": agent_id,
+            "operation": "run_now",
+        },
+    )
+    assert applied["turn"]["turn_id"] == "turn-reg-future-1"
+    due_now = parse_timestamp(read_due())
+    assert due_now is not None and due_now <= now_utc()
+
+    code_poll, res_poll = _cli(
+        registry,
+        runtime,
+        "quota",
+        "monitor-poll",
+        "--goal-id",
+        goal_id,
+        "--agent-id",
+        agent_id,
+        "--runtime-profile",
+        "generic_cli",
+        "--available-capability",
+        "network",
+        "--available-capability",
+        "external_evidence_poll",
+        "--todo-id",
+        "todo_reg_future_1",
+        "--target-key",
+        "regular-future-1",
+        "--result-hash",
+        "sha256:reg-1",
+        "--execute",
+    )
+    assert code_poll == 0, res_poll
+    assert isinstance(res_poll, dict) and res_poll.get("ok") is True
+    rescheduled = parse_timestamp(read_due())
+    assert rescheduled is not None and rescheduled > now_utc()
+
+    # 3. Negative: subsequent CLI poll after rescheduling is rejected by monitor_poll_admission.
+    code_deny, res_deny = _cli(
+        registry,
+        runtime,
+        "quota",
+        "monitor-poll",
+        "--goal-id",
+        goal_id,
+        "--agent-id",
+        agent_id,
+        "--runtime-profile",
+        "generic_cli",
+        "--available-capability",
+        "network",
+        "--available-capability",
+        "external_evidence_poll",
+        "--todo-id",
+        "todo_reg_future_1",
+        "--target-key",
+        "regular-future-1",
+        "--result-hash",
+        "sha256:reg-2",
+        "--execute",
+    )
+    assert code_deny != 0
+    assert isinstance(res_deny, dict)
+    assert res_deny.get("error_code") == "monitor_poll_admission_rejected"
