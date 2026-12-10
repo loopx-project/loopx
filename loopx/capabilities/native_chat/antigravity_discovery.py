@@ -692,7 +692,7 @@ def resolve_antigravity_model_placeholder(
     return canonical, placeholder
 
 
-def _discovered_model_configs(
+def read_discovered_model_configs(
     discovered: JsonMap,
     *,
     rpc_post_fn: RpcPostFn = _rpc_post,
@@ -726,7 +726,7 @@ def offered_antigravity_model_options(
             gate=None,
             error_code="antigravity_unavailable",
         )
-    configs = _discovered_model_configs(discovered, rpc_post_fn=rpc_post_fn)
+    configs = read_discovered_model_configs(discovered, rpc_post_fn=rpc_post_fn)
     options: list[AntigravityModelOptionDict] = []
     for item in ANTIGRAVITY_MODEL_OPTIONS:
         try:
