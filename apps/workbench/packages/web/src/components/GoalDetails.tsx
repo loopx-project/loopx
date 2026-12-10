@@ -12,7 +12,7 @@ import { GoalControllerProfile } from './GoalControllerProfile';
 import { OriginalConversations } from './OriginalConversations';
 import { GoalFiles } from './GoalFiles';
 import { AcceptanceTreeAdaptiveCard, GoalAcceptance } from './GoalAcceptance';
-import { readAcceptance, resolveAcceptanceTreeView, resolveTreeOwnerGate } from '../loopx/acceptance';
+import { readAcceptance, resolveAcceptanceTreeView, resolveTreeOwnerGate, runGoalAcceptanceTree, type AcceptanceTreeView } from '../loopx/acceptance';
 import { GoalResearch } from './GoalResearch';
 import { GoalReports } from './GoalReports';
 import { GoalGovernance } from './GoalGovernance';
@@ -60,10 +60,13 @@ function GoalOverviewRead({
   const [read, setRead] = useState<{ detail: LoopxGoalDetail | null; error: string | null }>({ detail: null, error: null });
   const [revision, setRevision] = useState(0);
   const [gateBusy, setGateBusy] = useState(false);
+  const [treeRunning, setTreeRunning] = useState(false);
+  const [liveTree, setLiveTree] = useState<AcceptanceTreeView | null>(null);
   const [gateError, setGateError] = useState('');
   const gateFlight = useRef(false);
   useEffect(() => {
     setGateError('');
+    setLiveTree(null);
   }, [goalId]);
   useEffect(() => {
     let active = true;
@@ -88,7 +91,7 @@ function GoalOverviewRead({
     : t('loopx.monitors.unscheduled');
   const objective = goal?.objective && !isPlaceholderGoalText(goal.objective) ? goal.objective : null;
   const recommendation = detail.recommendedAction && !isPlaceholderGoalText(detail.recommendedAction) ? detail.recommendedAction : null;
-  const overviewTree = goal?.acceptance?.goalId === goalId ? resolveAcceptanceTreeView(goal.acceptance.contract) : null;
+  const overviewTree = liveTree ?? (goal?.acceptance?.goalId === goalId ? resolveAcceptanceTreeView(goal.acceptance.contract) : null);
   const handleOverviewOwnerGate = async (decision: 'approve' | 'reject') => {
     if (gateFlight.current || !writable || !overviewTree?.pendingOwnerGate) return;
     const expectedGateId = overviewTree.pendingOwnerGate.gateId;
@@ -101,7 +104,8 @@ function GoalOverviewRead({
       if (liveGateId !== expectedGateId) {
         throw new Error('stale_owner_gate');
       }
-      await resolveTreeOwnerGate(token, goalId, decision, readback.providerRevision);
+      const resolved = await resolveTreeOwnerGate(token, goalId, decision, readback.providerRevision);
+      if (resolved.contract?.acceptanceTree) setLiveTree(resolved.contract.acceptanceTree);
       setRevision(v => v + 1);
       onMutated?.();
     } catch {
@@ -109,6 +113,24 @@ function GoalOverviewRead({
     } finally {
       gateFlight.current = false;
       setGateBusy(false);
+    }
+  };
+  const handleOverviewRunTree = async () => {
+    if (gateFlight.current || !writable || !overviewTree) return;
+    gateFlight.current = true;
+    setTreeRunning(true);
+    setGateError('');
+    try {
+      const readback = await readAcceptance(token, goalId);
+      const ran = await runGoalAcceptanceTree(token, goalId, readback.providerRevision, { run_mounted_packs: true });
+      if (ran.contract?.acceptanceTree) setLiveTree(ran.contract.acceptanceTree);
+      setRevision(v => v + 1);
+      onMutated?.();
+    } catch {
+      setGateError(t('loopx.accept.unconfirmed'));
+    } finally {
+      gateFlight.current = false;
+      setTreeRunning(false);
     }
   };
   return <div className="goal-detail-overview">
@@ -119,7 +141,8 @@ function GoalOverviewRead({
         tree={overviewTree}
         compact
         writable={writable}
-        busy={gateBusy}
+        busy={gateBusy || treeRunning}
+        onRunTree={writable ? () => void handleOverviewRunTree() : undefined}
         onResolveOwnerGate={decision => void handleOverviewOwnerGate(decision)}
         onOpenAcceptance={onOpenAcceptance}
       />

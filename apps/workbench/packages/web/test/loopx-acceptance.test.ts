@@ -801,3 +801,325 @@ test('GoalAcceptance renders L4 stall turn guidance and dispatches run-tree for 
     globalThis.fetch = saved;
   }
 });
+
+test('GoalDetails Overview first screen triggers one-click run-tree in place and updates live ratchet state', async () => {
+  const { GoalDetails } = await import('../src/components/GoalDetails');
+  const { parseObservation } = await import('../src/loopx/acceptance');
+  const saved = globalThis.fetch;
+  const posts: Array<Record<string, unknown>> = [];
+  let renderer: ReactTestRenderer | undefined;
+
+  const initialTree = {
+    schema_version: 'loopx_goal_acceptance_tree_v0',
+    goal_id: 'g-ov',
+    revision: 1,
+    digest: 'a'.repeat(64),
+    objective: 'Optimize throughput',
+    capability_profile: {
+      active_tier: 'default_on',
+      first_screen_mode: 'climbing_curve',
+      paired_abba_active: false,
+      out_of_tree_seal_active: false,
+      l4_stall_branching_active: false,
+      workspace_provider: 'local_git_worktree',
+    },
+    milestone_status: 'cold_start_ready',
+    gates: [{ id: 'g-smoke', kind: 'gate', title: 'Unit smoke', tier: 'default_on', verdict: 'unverified', threshold: null, check_argv: ['pytest', '-q'], counterexample_ref: null, sealed_holdout_ref: null, external_pack_id: null, added_by: 'cold_start' }],
+    metrics: [{
+      id: 'm-rps',
+      kind: 'metric',
+      title: 'Requests/sec',
+      metric: 'rps',
+      unit: 'req/s',
+      higher_is_better: true,
+      primary: true,
+      prerequisite_gate_ids: ['g-smoke'],
+      runner_strategy: 'single_shot',
+      sealed_holdout_ref: null,
+      ratchet: { baseline_value: 100, best_value: 100, best_candidate_ref: 'base', best_turn_index: 0, consecutive_stall_count: 0, l4_counterfactual_escalated: false },
+      history: [],
+    }],
+    pending_owner_gate: null,
+  };
+  const updatedTree = {
+    ...initialTree,
+    revision: 2,
+    milestone_status: 'ratchet_promoted',
+    gates: [{ ...initialTree.gates[0], verdict: 'passed' }],
+    metrics: [{
+      ...initialTree.metrics[0],
+      ratchet: { baseline_value: 100, best_value: 145, best_candidate_ref: 'cand-2', best_turn_index: 1, consecutive_stall_count: 0, l4_counterfactual_escalated: false },
+      history: [{
+        turn_index: 1,
+        candidate_ref: 'cand-2',
+        value: 145,
+        status: 'promoted',
+        runner_strategy: 'single_shot',
+        recorded_at: '2026-12-10T16:00:00Z',
+        failing_gate_ids: [],
+      }],
+    }],
+  };
+
+  globalThis.fetch = async (input, init) => {
+    const url = String(input);
+    if (url.includes('status.json')) {
+      return Response.json({
+        goal_filter: 'g-ov',
+        attention_queue: {
+          items: [{
+            goal_id: 'g-ov',
+            status: 'active',
+            activation_state: 'active',
+            user_todos: { items: [], open_count: 0, done_count: 0, total_count: 0 },
+            agent_todos: { items: [], open_count: 0, done_count: 0, total_count: 0 },
+          }],
+        },
+      });
+    }
+    if (init?.method === 'POST' && url.includes('goal-acceptance')) {
+      const body = JSON.parse(String(init.body ?? '{}')) as Record<string, unknown>;
+      posts.push(body);
+      return Response.json({
+        ok: true,
+        goal_id: 'g-ov',
+        provider_revision: 'rev-2',
+        goal_acceptance_contract: { acceptance_tree: updatedTree },
+      });
+    }
+    if (url.includes('goal-acceptance')) {
+      return Response.json({
+        ok: true,
+        goal_id: 'g-ov',
+        provider_revision: 'rev-1',
+        goal_acceptance_contract: { acceptance_tree: initialTree },
+      });
+    }
+    return Response.json({ proposals: [] });
+  };
+
+  try {
+    const goal: LoopxGoal = {
+      goalId: 'g-ov',
+      title: 'Overview Run Goal',
+      status: 'active',
+      activationState: 'active',
+      objective: 'Optimize throughput',
+      parentId: null,
+      agents: [],
+      lifecyclePhase: null,
+      updatedAt: null,
+      acceptance: parseObservation({
+        schema_version: 'goal_acceptance_observation_projection_v0',
+        goal_id: 'g-ov',
+        coverage: 'partial',
+        goal_acceptance_contract: { acceptance_tree: initialTree },
+      }),
+    };
+    const boundThread = { id: 'th-1', status: 'idle', loopxInfo: { goalId: 'g-ov', goalTitle: 'Overview Run Goal' } } as never;
+    await act(async () => {
+      renderer = create(React.createElement(GoalDetails, {
+        token: 'tok',
+        goalId: 'g-ov',
+        goal,
+        threads: [boundThread],
+        section: 'overview',
+        onBrowseFiles() {},
+      }));
+      await tick();
+    });
+
+    const runBtn = renderer!.root.findByProps({ 'data-testid': 'run-acceptance-tree-btn' });
+    await act(async () => {
+      runBtn.props.onClick();
+      await tick();
+      await tick();
+    });
+    assert.equal(posts.length, 1);
+    assert.equal(posts[0]!.action, 'run-tree');
+    assert.match(JSON.stringify(renderer!.toJSON()), /145 req\/s/);
+  } finally {
+    await act(async () => renderer?.unmount());
+    globalThis.fetch = saved;
+  }
+});
+
+function nodeText(node: unknown): string {
+  if (typeof node === 'string' || typeof node === 'number') return String(node);
+  if (!node || typeof node !== 'object') return '';
+  if (Array.isArray(node)) return node.map(nodeText).join('');
+  const children = (node as { children?: unknown[] }).children;
+  return Array.isArray(children) ? children.map(nodeText).join('') : '';
+}
+
+test('GoalTodoInspector presents owner-language class/resume labels and collapses protocol diagnostics by default', async () => {
+  const { t } = await import('../src/i18n');
+  const { GoalTodoInspector, formatTaskClassLabel, formatResumeConditionSummary } = await import('../src/components/GoalTodoInspector');
+  const saved = globalThis.fetch;
+  let renderer: ReactTestRenderer | undefined;
+
+  assert.equal(formatTaskClassLabel('advancement_task'), t('loopx.tasks.classLabel.advancement_task'));
+  assert.equal(formatTaskClassLabel('continuous_monitor'), t('loopx.tasks.classLabel.continuous_monitor'));
+  assert.equal(formatTaskClassLabel('user_gate'), t('loopx.tasks.classLabel.user_gate'));
+  assert.equal(formatResumeConditionSummary('todo_done:todo_123'), t('loopx.tasks.resumeSummary.todoDone'));
+
+  globalThis.fetch = async () => Response.json({
+    ok: true,
+    goal_id: 'g-insp',
+    todo_id: 'todo_zero_concept_01',
+    role: 'agent',
+    status: 'deferred',
+    archive_state: 'archive',
+    priority: 'P1',
+    title: 'Deliver zero-concept onboarding',
+    text: 'Deliver zero-concept onboarding',
+    task_class: 'advancement_task',
+    claimed_by: 'antigravity-architect',
+    resume_when: 'todo_done:todo_prereq_99',
+    completion_validation_required: true,
+    completion_validation_revision: 'rev-val-7',
+    completion_validation_sha256: 'abcdef1234567890abcdef',
+  });
+
+  try {
+    await act(async () => {
+      renderer = create(React.createElement(GoalTodoInspector, {
+        token: 'tok',
+        goalId: 'g-insp',
+        todoId: 'todo_zero_concept_01',
+        readOnly: true,
+        availableAgents: ['antigravity-architect'],
+        knownTaskIds: [],
+        onClose() {},
+        onMutated() {},
+      }));
+      await tick();
+    });
+
+    const head = renderer!.root.findByProps({ className: 'goal-todo-inspector-head' });
+    assert.doesNotMatch(nodeText(head), /todo_zero_concept_01/, 'raw todoId token removed from primary header');
+
+    const meta = renderer!.root.findByProps({ className: 'goal-todo-inspector-meta' });
+    assert.match(nodeText(meta), new RegExp(t('loopx.tasks.classLabel.advancement_task')));
+    assert.doesNotMatch(nodeText(meta), /advancement_task/);
+
+    const diag = renderer!.root.findByProps({ 'data-testid': 'todo-protocol-diagnostics' });
+    assert.equal(diag.type, 'details');
+    assert.equal(Boolean(diag.props.open), false, 'protocol diagnostics start collapsed');
+    const diagText = nodeText(diag);
+    assert.match(diagText, /todo_zero_concept_01/);
+    assert.match(diagText, /todo_done:todo_prereq_99/);
+    assert.match(diagText, /rev-val-7/);
+  } finally {
+    await act(async () => renderer?.unmount());
+    globalThis.fetch = saved;
+  }
+});
+
+test('GoalResearch progressively discloses multi-point Yardstick fidelity, frontier-bias cliff protection, and counterfactual continuation', async () => {
+  const { GoalResearch, summarizeYardstickFidelity } = await import('../src/components/GoalResearch');
+  const { parseObservation } = await import('../src/loopx/acceptance');
+  const saved = globalThis.fetch;
+  let renderer: ReactTestRenderer | undefined;
+
+  globalThis.fetch = async () => Response.json({
+    ok: true,
+    goal_id: 'g-fid',
+    items: [],
+    total: 0,
+    next_cursor: null,
+  });
+
+  const treePayload = {
+    schema_version: 'loopx_goal_acceptance_tree_v0',
+    goal_id: 'g-fid',
+    revision: 4,
+    digest: 'b'.repeat(64),
+    objective: 'Reduce p99 latency without violating accuracy holdout',
+    capability_profile: {
+      active_tier: 'auto_escalated',
+      first_screen_mode: 'climbing_curve',
+      paired_abba_active: true,
+      out_of_tree_seal_active: true,
+      l4_stall_branching_active: true,
+      workspace_provider: 'local_git_worktree',
+    },
+    milestone_status: 'stalled_l4_branching',
+    gates: [
+      { id: 'g-holdout', kind: 'gate', title: 'Sealed accuracy holdout >= 98%', tier: 'auto_escalated', verdict: 'passed', threshold: null, counterexample_ref: null, sealed_holdout_ref: `sha256:${'c'.repeat(64)}`, external_pack_id: 'loopx-held-out-bench', added_by: 'cold_start' },
+    ],
+    metrics: [{
+      id: 'm-p99',
+      kind: 'metric',
+      title: 'P99 Latency',
+      metric: 'p99_ms',
+      unit: 'ms',
+      higher_is_better: false,
+      primary: true,
+      prerequisite_gate_ids: ['g-holdout'],
+      runner_strategy: 'paired_abba',
+      sealed_holdout_ref: null,
+      ratchet: { baseline_value: 42, best_value: 24.5, best_candidate_ref: 'cand-3', best_turn_index: 3, consecutive_stall_count: 3, l4_counterfactual_escalated: true },
+      history: [
+        { turn_index: 1, candidate_ref: 'cand-1', value: 31.0, status: 'promoted', runner_strategy: 'paired_abba', recorded_at: '2026-12-10T12:00:00Z', failing_gate_ids: [] },
+        { turn_index: 2, candidate_ref: 'cand-2-cheat', value: 12.0, status: 'diagnostic_only', runner_strategy: 'paired_abba', recorded_at: '2026-12-10T12:15:00Z', failing_gate_ids: ['g-holdout'] },
+        { turn_index: 3, candidate_ref: 'cand-3', value: 24.5, status: 'promoted', runner_strategy: 'paired_abba', recorded_at: '2026-12-10T12:30:00Z', failing_gate_ids: [] },
+      ],
+    }],
+    pending_owner_gate: null,
+    turn_guidance: {
+      schema_version: 'acceptance_tree_turn_guidance_v0',
+      kind: 'stalled_l4_branching',
+      recommended_action: 'Branch counterfactual architecture from cand-3.',
+      failing_gates: [],
+      stalled_metrics: [{ id: 'm-p99', metric: 'p99_ms', unit: 'ms', best_value: 24.5, best_candidate_ref: 'cand-3', consecutive_stall_count: 3 }],
+      pending_owner_gate: null,
+    },
+  };
+
+  const obs = parseObservation({
+    schema_version: 'goal_acceptance_observation_projection_v0',
+    goal_id: 'g-fid',
+    coverage: 'partial',
+    goal_acceptance_contract: { acceptance_tree: treePayload },
+  });
+  const treeView = obs!.contract!.acceptanceTree!;
+  const summary = summarizeYardstickFidelity(treeView);
+  assert.equal(summary.pairedAbbaActive, true);
+  assert.equal(summary.sealedHoldoutCount, 1);
+  assert.equal(summary.externalPackCount, 1);
+  assert.equal(summary.promotedPoints, 2);
+  assert.equal(summary.totalPoints, 3);
+  assert.deepEqual(summary.voidedDiagnosticRefs, ['cand-2-cheat']);
+  assert.equal(summary.bestCandidateRef, 'cand-3');
+  assert.equal(summary.branchingRecommended, true);
+
+  try {
+    const goal: LoopxGoal = {
+      goalId: 'g-fid',
+      title: 'Fidelity Research Goal',
+      status: 'active',
+      activationState: 'active',
+      objective: 'Reduce p99 latency',
+      parentId: null,
+      agents: [],
+      lifecyclePhase: null,
+      updatedAt: null,
+      acceptance: obs,
+    };
+    await act(async () => {
+      renderer = create(React.createElement(GoalResearch, { goalId: 'g-fid', machineAvailable: false, goal }));
+      await tick();
+    });
+
+    const fidelity = renderer!.root.findByProps({ 'data-testid': 'research-yardstick-fidelity' });
+    assert.equal(fidelity.type, 'details');
+    assert.equal(Boolean(fidelity.props.open), false, 'fidelity disclosure starts collapsed');
+    const fidelityText = nodeText(fidelity);
+    assert.match(fidelityText, /cand-2-cheat/);
+    assert.match(fidelityText, /cand-3/);
+  } finally {
+    await act(async () => renderer?.unmount());
+    globalThis.fetch = saved;
+  }
+});

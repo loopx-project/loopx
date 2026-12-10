@@ -4745,6 +4745,33 @@ export const zh = {
   'loopDiscovery.shortTitle': '帮我发现 loop',
   'loopDiscovery.createShort': '创建',
   'loopDiscovery.more': (count: number) => `展开其余 ${count} 条`,
+  'loopx.tasks.classLabel.advancement_task': '推进任务',
+  'loopx.tasks.classLabel.continuous_monitor': '持续盯防',
+  'loopx.tasks.classLabel.user_gate': '待拍板决定',
+  'loopx.tasks.classLabel.user_action': '待办事项',
+  'loopx.tasks.classLabel.blocker': '阻塞项',
+  'loopx.tasks.resumeSummary.todoDone': '前置任务完成后自动恢复',
+  'loopx.tasks.resumeSummary.scheduledAt': (when: string) => `定时唤醒：${when}`,
+  'loopx.tasks.resumeSummary.monitorChanged': '观察目标变化后自动唤醒',
+  'loopx.tasks.inspector.protocolDiagnostics': '协议与校验详情',
+  'loopx.tasks.inspector.taskIdLabel': '任务标识',
+  'loopx.tasks.inspector.rawClassLabel': '协议类别',
+  'loopx.research.fidelity.toggle': (sampling: string, promoted: number, total: number) =>
+    `标尺保真度与续跑证据 · ${sampling} · ${promoted}/${total} 个有效推进点`,
+  'loopx.research.fidelity.samplingSingle': '单次测量',
+  'loopx.research.fidelity.samplingAbba': 'ABBA 同父交替配对采样',
+  'loopx.research.fidelity.holdoutLabel': '评估隔离与盲测',
+  'loopx.research.fidelity.holdoutValue': (sealed: number, externalPacks: number) =>
+    `${sealed} 项树外只读密封集 · ${externalPacks} 个独立验证包`,
+  'loopx.research.fidelity.cliffLabel': '前沿偏置断崖防护',
+  'loopx.research.fidelity.cliffClean': '全部已记录测量均通过前置门禁，无作废虚高点',
+  'loopx.research.fidelity.cliffVoided': (count: number, refs: string) =>
+    `已拦截 ${count} 个前置门禁未过的虚高/诊断点（${refs}），未计入最优棘轮`,
+  'loopx.research.fidelity.checkpointLabel': '同检查点反事实续跑',
+  'loopx.research.fidelity.checkpointReady': (ref: string) => `当前已验证最优基点：${ref}`,
+  'loopx.research.fidelity.checkpointBranching': (ref: string) =>
+    `边际增益进入平台期，建议从已验证基点 ${ref} 分叉反事实路线对照探索`,
+  'loopx.research.fidelity.checkpointNone': '尚无已晋升基点（完成首轮门禁与测量后生成）',
 };
 
 export type Messages = typeof zh;
