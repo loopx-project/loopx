@@ -177,6 +177,7 @@ def manager_executor_model(
     return {
         "model": str(allocation["model"]),
         "reasoning_effort": str(allocation["reasoning_effort"]),
+        "model_source": str(allocation["model_source"]),
     }
 
 

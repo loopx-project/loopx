@@ -1141,6 +1141,7 @@ def test_manager_restart_uses_the_session_allocation_instead_of_new_defaults(
     assert starts[-1]["executor_model"] == {
         "model": "gpt-session-model",
         "reasoning_effort": "max",
+        "model_source": "machine_configuration",
     }
 
     restarted = runtime()
@@ -1158,6 +1159,7 @@ def test_manager_restart_uses_the_session_allocation_instead_of_new_defaults(
     assert starts[-1]["executor_model"] == {
         "model": "gpt-session-model",
         "reasoning_effort": "max",
+        "model_source": "machine_configuration",
     }
 
 

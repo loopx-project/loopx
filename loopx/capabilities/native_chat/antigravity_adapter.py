@@ -398,9 +398,11 @@ class AntigravityAdapter:
                 gate=None, error_code="antigravity_unavailable",
             )
         ls_url, csrf_token = str(discovered["url"]), str(discovered["csrf_token"])
-        model_id, model_placeholder = resolve_antigravity_model_placeholder(
-            req_model, req_effort,
-            dynamic_configs=_discovery.read_discovered_model_configs(discovered, rpc_post_fn=_rpc_post),
+        configs = _discovery.read_discovered_model_configs(discovered, rpc_post_fn=_rpc_post)
+        allow_fallback = (req_model is None and req_effort is None) or requested.get("model_source") == "vendor_default"
+        model_id, model_placeholder = (
+            _discovery.resolve_antigravity_default_model(configs, preferred_model=req_model, preferred_effort=req_effort)
+            if allow_fallback else resolve_antigravity_model_placeholder(req_model, req_effort, dynamic_configs=configs)
         )
 
         max_steps = _max_cascade_steps(env)

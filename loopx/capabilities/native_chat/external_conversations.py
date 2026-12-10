@@ -752,7 +752,10 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
                         probe_cascade_idle,
                         resolve_antigravity_model_placeholder,
                     )
-                    from .antigravity_discovery import read_discovered_model_configs
+                    from .antigravity_discovery import (
+                        read_discovered_model_configs,
+                        resolve_antigravity_default_model,
+                    )
                     from .model_settings import native_adapter_configuration
 
                     discovered = discover_antigravity_language_server(
@@ -789,11 +792,21 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
                         agent_config=agent_config or None,
                         execution_mode=str(session.get("channel_id") or "").startswith("task."),
                     )
-                    resolve_antigravity_model_placeholder(
-                        model_config.get("model"),
-                        model_config.get("reasoning_effort"),
-                        dynamic_configs=read_discovered_model_configs(discovered),
-                    )
+                    dynamic_configs = read_discovered_model_configs(discovered)
+                    req_model = str(model_config.get("model") or "").strip() or None
+                    req_effort = str(model_config.get("reasoning_effort") or "").strip() or None
+                    if (req_model is None and req_effort is None) or model_config.get("model_source") == "vendor_default":
+                        resolve_antigravity_default_model(
+                            dynamic_configs,
+                            preferred_model=req_model,
+                            preferred_effort=req_effort,
+                        )
+                    else:
+                        resolve_antigravity_model_placeholder(
+                            req_model,
+                            req_effort,
+                            dynamic_configs=dynamic_configs,
+                        )
                     cascade_id = str(session.get("upstream_thread_id") or "").strip()
                     if session.get("agent_id") == "antigravity" and cascade_id and not probe_cascade_idle(
                         str(discovered["url"]), str(discovered["csrf_token"]), cascade_id, timeout=2.5,

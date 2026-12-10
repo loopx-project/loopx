@@ -695,6 +695,17 @@ def resolve_antigravity_model_placeholder(
     return canonical, placeholder
 
 
+def resolve_antigravity_default_model(dynamic_configs: JsonSeq, *, preferred_model: object = None, preferred_effort: object = None) -> tuple[str, str]:
+    """Resolve the preferred default model, or fall back to the first offered model."""
+    for candidate, effort in ((preferred_model, preferred_effort), *((item.get("id"), None) for item in ANTIGRAVITY_MODEL_OPTIONS)):
+        try:
+            return resolve_antigravity_model_placeholder(candidate, effort, dynamic_configs=dynamic_configs)
+        except CodexChatAgentError as exc:
+            if exc.error_code != "unsupported_configuration":
+                raise
+    raise CodexChatAgentError("The local Antigravity account did not offer a supported model. Retry model discovery.", gate=None, error_code="unsupported_configuration")
+
+
 def read_discovered_model_configs(
     discovered: JsonMap,
     *,

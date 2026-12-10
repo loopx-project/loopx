@@ -22,9 +22,11 @@ def native_adapter_configuration(controller: ChatRuntimeController, *, agent_id:
     """Share native-provider selection; the existing manager owner decides policy."""
     from ...chat_manager import (
         MANAGER_AGENT_GOAL_ID,
+        MANAGER_MODEL_SOURCE_VENDOR_DEFAULT,
         is_private_global_manager_scope,
         manager_agent_objective,
         manager_model_config,
+        manager_model_resolution,
     )
     profile = (dict(manager_runtime or controller.manager_runtime_profile())
                if goal_id == MANAGER_AGENT_GOAL_ID else None)
@@ -36,12 +38,22 @@ def native_adapter_configuration(controller: ChatRuntimeController, *, agent_id:
                 raw_scope if isinstance(raw_scope, Mapping) else None
             ),
         )
-    model = (executor_model or manager_model_config(
-        endpoint=agent_id, machine_defaults=controller.steward_executor_defaults())
-        if goal_id == MANAGER_AGENT_GOAL_ID and not execution_mode else executor_model or {})
-    return profile, objective, {**model, **{
+    if goal_id == MANAGER_AGENT_GOAL_ID and not execution_mode and executor_model is None:
+        defaults = controller.steward_executor_defaults()
+        model: dict[str, Any] = dict(manager_model_config(endpoint=agent_id, machine_defaults=defaults))
+        _, model_source = manager_model_resolution(endpoint=agent_id, machine_defaults=defaults)
+        if agent_id == "antigravity" and model_source == MANAGER_MODEL_SOURCE_VENDOR_DEFAULT:
+            model["model_source"] = model_source
+    else:
+        model = dict(executor_model or {})
+    overrides = {
         key: agent_config[key] for key in ("model", "reasoning_effort", "service_tier")
-        if agent_config and agent_config.get(key)}}
+        if agent_config and agent_config.get(key)
+    }
+    merged = {**model, **overrides}
+    if overrides.get("model") or overrides.get("reasoning_effort"):
+        merged.pop("model_source", None)
+    return profile, objective, merged
 
 
 def session_model_settings_supported(session: dict[str, Any]) -> bool:

@@ -4871,3 +4871,186 @@ def test_same_execution_steering_input_completes_on_trusted_owner_and_fails_clos
     assert interrupted is not None
     assert interrupted["visible_results"] == [{"file_uri": target_uri, "content": "export interface VerifyTree {}"}]
     assert interrupted["end_step_index"] == 4
+
+
+def test_antigravity_default_model_falls_back_to_offered_account_model(tmp_path, language_server):
+    from loopx.capabilities.native_chat.model_settings import native_adapter_configuration
+    from loopx.chat_agent import CodexChatAgentError
+    from loopx.chat_manager import MANAGER_AGENT_GOAL_ID, manager_model_config
+    from loopx.chat_runtime import ChatRuntimeController
+    from loopx.chat_store import ChatSessionStore
+
+    # Account offers only Carbon (no Argon): default & Steward vendor_default fall back dynamically.
+    language_server["model_configs"] = [
+        {"modelId": "gemini-4-carbon-high", "modelOrAlias": {"model": "MODEL_PLACEHOLDER_M427"}},
+    ]
+    chat_adapter = adapter_for(tmp_path, executor_model=None)
+    assert chat_adapter.current_model_id == "gemini-4-carbon-high"
+    assert chat_adapter.reasoning_effort == "high"
+    chat_adapter.close_session()
+
+    steward_adapter = adapter_for(
+        tmp_path,
+        executor_model={
+            "model": ANTIGRAVITY_DEFAULT_MODEL,
+            "reasoning_effort": "high",
+            "model_source": MANAGER_MODEL_SOURCE_VENDOR_DEFAULT,
+        },
+    )
+    assert steward_adapter.current_model_id == "gemini-4-carbon-high"
+    steward_adapter.close_session()
+
+    # Account offers only Neon XHigh (placeholder-only row): falls back to Neon XHigh cleanly.
+    language_server["model_configs"] = [
+        {"label": "Gemini 4 Neon (XHigh)", "modelOrAlias": {"model": "MODEL_PLACEHOLDER_M535"}},
+    ]
+    neon_adapter = adapter_for(
+        tmp_path,
+        executor_model={
+            "model": ANTIGRAVITY_DEFAULT_MODEL,
+            "reasoning_effort": "high",
+            "model_source": MANAGER_MODEL_SOURCE_VENDOR_DEFAULT,
+        },
+    )
+    assert neon_adapter.current_model_id == "gemini-4-neon-xhigh"
+    assert neon_adapter.reasoning_effort == "xhigh"
+    neon_adapter.close_session()
+
+    # Explicit model pin still fails closed when not offered by the local account.
+    with pytest.raises(CodexChatAgentError) as exc:
+        adapter_for(tmp_path, executor_model={"model": ANTIGRAVITY_DEFAULT_MODEL, "reasoning_effort": "high"})
+    assert exc.value.error_code == "unsupported_configuration"
+
+    # native_adapter_configuration tags Steward vendor_default, but clears it on explicit agent_config override.
+    store = ChatSessionStore(tmp_path / "runtime")
+    controller = ChatRuntimeController(store=store, codex_bin="unused")
+    try:
+        _, _, default_cfg = native_adapter_configuration(
+            controller,
+            agent_id="antigravity",
+            goal_id=MANAGER_AGENT_GOAL_ID,
+            objective="Steward",
+            manager_runtime=None,
+            executor_model=None,
+            agent_config=None,
+            execution_mode=False,
+        )
+        assert default_cfg["model_source"] == MANAGER_MODEL_SOURCE_VENDOR_DEFAULT
+
+        _, _, explicit_cfg = native_adapter_configuration(
+            controller,
+            agent_id="antigravity",
+            goal_id=MANAGER_AGENT_GOAL_ID,
+            objective="Steward",
+            manager_runtime=None,
+            executor_model=None,
+            agent_config={"model": ANTIGRAVITY_DEFAULT_MODEL},
+            execution_mode=False,
+        )
+        assert "model_source" not in explicit_cfg
+    finally:
+        controller.close()
+
+    # manager_model_config preserves xhigh tier for Neon/Hydrogen models.
+    neon_cfg = manager_model_config(
+        {"LOOPX_MANAGER_MODEL": "gemini-4-neon-xhigh"},
+        endpoint="antigravity",
+    )
+    assert neon_cfg == {"model": "gemini-4-neon-xhigh", "reasoning_effort": "xhigh"}
+
+
+def test_open_manager_session_and_resume_preflight_fallback_on_carbon_only_account(
+    tmp_path, language_server, monkeypatch
+) -> None:
+    from loopx.capabilities.native_chat.external_conversations import ChatExternalConversations
+    from loopx.capabilities.steward_executor import allocation as alloc
+    from loopx.chat_agent import CodexChatAgentError
+    from loopx.chat_manager import MANAGER_AGENT_GOAL_ID, open_manager_session
+    from loopx.chat_runtime import ChatRuntimeController
+    from loopx.chat_store import ChatSessionStore
+
+    # Account offers only Carbon High (no Argon).
+    language_server["model_configs"] = [
+        {"modelId": "gemini-4-carbon-high", "modelOrAlias": {"model": "MODEL_PLACEHOLDER_M427"}},
+    ]
+
+    store = ChatSessionStore(tmp_path / "runtime")
+    registry_path = tmp_path / "registry.json"
+    registry_path.write_text("{}", encoding="utf-8")
+    controller = ChatRuntimeController(
+        store=store,
+        codex_bin="unused",
+        registry_path=registry_path,
+        manager_scope_resolver=lambda _session: [],
+    )
+    monkeypatch.setattr(
+        controller,
+        "capabilities",
+        lambda: [
+            {
+                "agent_id": "antigravity",
+                "available": True,
+                "adapter_kind": "antigravity_ls",
+                "trust_scope": "read_only",
+            }
+        ],
+    )
+    monkeypatch.setattr(
+        "loopx.chat.manager_context.manager_authorization_scope_id_for_registry",
+        lambda *_args, **_kwargs: "scope-ok",
+    )
+
+    try:
+        # 1. Ordinary Steward open path with Antigravity (no explicit model pin) falls back to Carbon High.
+        session, _ = open_manager_session(
+            controller=controller,
+            goal_id=MANAGER_AGENT_GOAL_ID,
+            work_dir=tmp_path,
+            executor_endpoint_id="antigravity",
+            provider="fixture",
+            audience="owner",
+        )
+        assert session["agent_model_id"] == "gemini-4-carbon-high"
+        assert session["agent_reasoning_effort"] == "high"
+        allocation = session["manager_executor_allocation"]
+        assert allocation["model_source"] == MANAGER_MODEL_SOURCE_VENDOR_DEFAULT
+        assert alloc.manager_executor_model(allocation)["model_source"] == MANAGER_MODEL_SOURCE_VENDOR_DEFAULT
+
+        # 2. Resume preflight routes vendor_default through resolve_antigravity_default_model(...)
+        #    even before agent_model_id is populated, while failing closed on explicit Argon pin.
+        monkeypatch.setattr(controller.project_contexts, "conversation_bindings", SimpleNamespace())
+        external = ChatExternalConversations(controller)
+        unpopulated_vendor_default_session = {
+            **session,
+            "agent_model_id": None,
+            "requested_agent_model_id": None,
+            "upstream_thread_id": None,
+        }
+        assert external._preparation_scope_available(
+            unpopulated_vendor_default_session, runtime_preparation=True
+        ) is True
+
+        explicit_argon_session = {
+            **unpopulated_vendor_default_session,
+            "requested_agent_model_id": ANTIGRAVITY_DEFAULT_MODEL,
+            "agent_model_id": ANTIGRAVITY_DEFAULT_MODEL,
+        }
+        assert external._preparation_scope_available(
+            explicit_argon_session, runtime_preparation=True
+        ) is False
+
+        # 3. Ordinary Steward open path with explicit Argon pin still fails closed.
+        with pytest.raises(CodexChatAgentError) as exc:
+            open_manager_session(
+                controller=controller,
+                goal_id=MANAGER_AGENT_GOAL_ID,
+                work_dir=tmp_path,
+                executor_endpoint_id="antigravity",
+                mode="new",
+                agent_model_id=ANTIGRAVITY_DEFAULT_MODEL,
+                provider="fixture",
+                audience="owner",
+            )
+        assert exc.value.error_code == "unsupported_configuration"
+    finally:
+        controller.close()

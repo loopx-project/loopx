@@ -308,6 +308,7 @@ def test_restored_executor_model_ignores_partial_pre_v0_and_validates_v0() -> No
     assert restored_executor_model({"manager_executor_allocation": valid_v0}) == {
         "model": "gpt-6-astra",
         "reasoning_effort": "high",
+        "model_source": "vendor_default",
     }
     with pytest.raises(ValueError, match="missing manager executor allocation fields"):
         restored_executor_model(
