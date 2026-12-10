@@ -14,6 +14,7 @@ if str(REPO_ROOT) not in sys.path:
 from loopx import status as status_module  # noqa: E402
 from loopx.boundary_authority import (  # noqa: E402
     CHECKPOINTED_BOUNDARY_AUTHORITY_SCHEMA_VERSION,
+    checkpointed_boundary_authority_display_summary,
     checkpointed_boundary_authority_summary,
 )
 from loopx.control_plane.runtime import run_history as run_history_read_model  # noqa: E402
@@ -220,7 +221,11 @@ def main() -> None:
         "inactive_count": 1,
         "active_write_scope": ["loopx/**"],
     }, meta
-    assert checkpointed_boundary_authority_summary(meta["coordination"]) == boundary_authority, meta
+    assert checkpointed_boundary_authority_summary(meta["coordination"]) is None, meta
+    assert (
+        checkpointed_boundary_authority_display_summary(meta["coordination"])
+        == boundary_authority
+    ), meta
     assert "entries" not in boundary_authority, meta
     assert "gate-approved" not in str(meta["coordination"]), meta
     assert meta["guards"] == [{"kind": "private_boundary"}], meta
