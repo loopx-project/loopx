@@ -9,9 +9,13 @@ import json
 import re
 import sqlite3
 import tempfile
+from collections.abc import Callable
 from contextlib import closing, contextmanager
 from os import fsencode
 from pathlib import Path
+from random import uniform
+from time import sleep
+from typing import TypeVar
 from urllib.parse import quote_from_bytes
 
 from ..content_digest import BARE_SHA256_PATTERN
@@ -19,6 +23,9 @@ from ..runtime.document_io import atomic_write_state_text, fsync_state_directory
 
 DATABASE = Path("peer-mailbox-v1/messages.sqlite3")
 PROVISIONED = DATABASE.parent.with_suffix(".initialized")
+# Callers may hold a Goal or request fence. Leave time for those other callers
+# when a different Goal owns the single SQLite writer.
+_LOCK_WAIT_SECONDS = 0.25
 _QUERIES = json.loads(Path(__file__).with_name("peer_message_queries.json").read_text(encoding="utf-8"))
 _SCHEMA = """
 CREATE TABLE requests (
@@ -44,6 +51,23 @@ CREATE TABLE results (
 );
 CREATE INDEX result_inbox ON results(recipient_scope, operation, result_key) WHERE consumed IS NULL;
 """
+
+
+class PeerMailboxBusyError(OSError):
+    """The local SQLite mailbox could not acquire a database lock."""
+
+
+_Result = TypeVar("_Result")
+
+
+def retry_busy(attempt: Callable[[], _Result]) -> _Result:
+    """Retry a complete attempt after its caller has released all fences."""
+    for delay in (0.02, 0.06, 0.12, 0.20):
+        try:
+            return attempt()
+        except PeerMailboxBusyError:
+            sleep(uniform(delay / 2, delay))
+    return attempt()
 
 
 def _mark_provisioned(provisioned: Path, *, sync_existing: bool = False) -> None:
@@ -89,7 +113,10 @@ def _connection(path: Path, *, write: bool = False):
     # the extended-length prefix as a host, which SQLite rejects.
     filename = quote_from_bytes(fsencode(path.absolute()), safe="")
     try:
-        with closing(sqlite3.connect(f"file:{filename}?mode={mode}", uri=True)) as db, db:
+        connection = sqlite3.connect(
+            f"file:{filename}?mode={mode}", uri=True, timeout=_LOCK_WAIT_SECONDS,
+        )
+        with closing(connection) as db, db:
             if write:
                 _mark_provisioned(path.parents[1] / PROVISIONED)
                 db.execute("PRAGMA foreign_keys=ON")
@@ -101,7 +128,12 @@ def _connection(path: Path, *, write: bool = False):
             raise OSError(
                 "peer mailbox database is damaged; restore the existing mailbox and retry the same operation"
             ) from exc
-        raise OSError("peer mailbox transaction failed") from exc
+        error_name = getattr(exc, "sqlite_errorname", None)
+        detail = f" ({error_name})" if error_name else ""
+        message = f"peer mailbox transaction failed{detail}"
+        if code == sqlite3.SQLITE_BUSY:
+            raise PeerMailboxBusyError(f"io_busy: {message}. Retry the same mailbox operation.") from exc
+        raise OSError(message) from exc
 
 
 def _body(value: dict) -> str:
