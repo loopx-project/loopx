@@ -661,11 +661,14 @@ def build_loopx_turn_plan(
     # Check the complete source before route/session/transaction planning. Reuse
     # the action-hash boundary rather than adding a separate identity call.
     if current:
-        projection = _turn_envelope_result("planning_facts", payload=supplied,
+        projection = _turn_envelope_result(
+            "planning_facts",
+            payload=supplied,
             turn_instance_id=turn_instance_id,
-            **({"inspect_plan": True} if inspect_plan else {}),
-            **({"inspect_material": True} if inspect_material else {}),
-            **({"include_selected_work_basis": True} if include_selected_work_basis else {}))
+            inspect_plan=inspect_plan,
+            inspect_material=inspect_material,
+            include_selected_work_basis=include_selected_work_basis,
+        )
         envelope = _mapping(projection["work"])
     else:
         projection = _turn_envelope_result("driver_lineage", envelope=envelope,
