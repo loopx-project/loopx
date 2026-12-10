@@ -40,7 +40,7 @@ uv run --extra test loopx --format json benchmark audit-clean-slate \
 
 Verify that the returned `loopx_stage2_clean_slate_readiness_v0` receipt reports:
 - `ready: true` and `blocking_reasons: []`
-- `workspace_clean: true` (`prebaked_bespoke_scripts: []`, `preseeded_acceptance_tree_present: false`)
+- `workspace_clean: true` and `workspace_scan_complete: true` (`prebaked_bespoke_scripts: []`, `preseeded_acceptance_tree_present: false`; truncated scans fail closed with `workspace_scan_incomplete`)
 - `stage1_primitives_ready: true` (all four Stage-1 runtime primitives `"verified"`)
 - `model_qualification.qualified: true` (`rejection_code: null`)
 

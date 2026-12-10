@@ -1018,7 +1018,30 @@ export async function auditStage2CleanSlateReadiness(value: unknown): Promise<Js
     workspaceObs.preseeded_acceptance_tree_present ?? false,
     "workspace_observation.preseeded_acceptance_tree_present",
   );
-  const workspaceClean = prebakedScripts.length === 0 && !preseededTreePresent;
+  const scanComplete =
+    workspaceObs.scan_complete === undefined || workspaceObs.scan_complete === null
+      ? false
+      : requireBoolean(
+          workspaceObs.scan_complete,
+          "workspace_observation.scan_complete",
+        );
+  const scannedFileCount =
+    workspaceObs.scanned_file_count === undefined ||
+    workspaceObs.scanned_file_count === null
+      ? null
+      : requireNonNegativeSafeInt(
+          workspaceObs.scanned_file_count,
+          "workspace_observation.scanned_file_count",
+        );
+  const maxScanFiles =
+    workspaceObs.max_files === undefined || workspaceObs.max_files === null
+      ? null
+      : requireNonNegativeSafeInt(
+          workspaceObs.max_files,
+          "workspace_observation.max_files",
+        );
+  const workspaceClean =
+    scanComplete && prebakedScripts.length === 0 && !preseededTreePresent;
 
   let primitiveStates: Record<Stage1PrimitiveKey, Stage1PrimitiveState>;
   let stage1PrimitivesSource: "runtime_probed" | "caller_declared";
@@ -1071,6 +1094,9 @@ export async function auditStage2CleanSlateReadiness(value: unknown): Promise<Js
   if (preseededTreePresent) {
     blockingReasons.push("preseeded_acceptance_tree_present");
   }
+  if (!scanComplete) {
+    blockingReasons.push("workspace_scan_incomplete");
+  }
   for (const key of STAGE1_PRIMITIVE_KEYS) {
     const state = primitiveStates[key];
     if (state !== "verified") {
@@ -1085,6 +1111,9 @@ export async function auditStage2CleanSlateReadiness(value: unknown): Promise<Js
     schema_version: STAGE2_CLEAN_SLATE_READINESS_SCHEMA,
     ready: blockingReasons.length === 0,
     workspace_clean: workspaceClean,
+    workspace_scan_complete: scanComplete,
+    scanned_file_count: scannedFileCount,
+    max_scan_files: maxScanFiles,
     stage1_primitives_ready: stage1PrimitivesReady,
     stage1_primitives_source: stage1PrimitivesSource,
     stage1_primitives: primitiveStates,

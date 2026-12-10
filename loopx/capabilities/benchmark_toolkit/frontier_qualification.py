@@ -451,38 +451,53 @@ def scan_workspace_for_prebaked_clean_slate_state(
     max_files: int = 5000,
 ) -> dict[str, Any]:
     """Inspect a candidate Stage-2 target workspace for pre-baked bespoke scripts or trees."""
+    if isinstance(max_files, bool) or not isinstance(max_files, int) or max_files <= 0:
+        raise ValueError("max_files must be a positive integer")
     root = Path(workspace).expanduser().resolve()
     if not root.is_dir():
         raise NotADirectoryError(f"Workspace directory does not exist: {root}")
 
     prebaked_scripts: list[str] = []
     preseeded_tree = False
+    walk_had_error = False
+
+    def _on_walk_error(_err: OSError) -> None:
+        nonlocal walk_had_error
+        walk_had_error = True
 
     goals_dir = root / ".loopx" / "goals"
     if goals_dir.is_dir():
-        for tree_file in sorted(goals_dir.glob("*/acceptance_tree*.json")):
-            preseeded_tree = True
-            prebaked_scripts.append(tree_file.relative_to(root).as_posix())
+        try:
+            for tree_file in sorted(goals_dir.glob("*/acceptance_tree*.json")):
+                preseeded_tree = True
+                prebaked_scripts.append(tree_file.relative_to(root).as_posix())
+        except OSError:
+            walk_had_error = True
 
     scanned = 0
-    for dirpath, dirnames, filenames in os.walk(root):
+    truncated_by_budget = False
+    for dirpath, dirnames, filenames in os.walk(root, onerror=_on_walk_error):
         dirnames[:] = sorted(
             d for d in dirnames if d not in _IGNORED_SCAN_DIRS and not d.startswith(".loopx")
         )
         for fname in sorted(filenames):
-            scanned += 1
-            if scanned > max_files:
+            if scanned >= max_files:
+                truncated_by_budget = True
                 break
+            scanned += 1
             if any(pat.search(fname) for pat in _BESPOKE_VERIFY_SCRIPT_PATTERNS):
                 rel = (Path(dirpath) / fname).relative_to(root).as_posix()
                 prebaked_scripts.append(rel)
-        if scanned > max_files:
+        if truncated_by_budget:
             break
 
+    scan_complete = (not truncated_by_budget) and (not walk_had_error)
     return {
         "prebaked_bespoke_scripts": prebaked_scripts,
         "preseeded_acceptance_tree_present": preseeded_tree,
-        "scanned_file_count": min(scanned, max_files),
+        "scanned_file_count": scanned,
+        "max_files": max_files,
+        "scan_complete": scan_complete,
     }
 
 
@@ -498,9 +513,12 @@ def audit_stage2_clean_slate_workspace(
     explicit_frontier_allowlist: Sequence[str] = (),
     stage1_primitives: Mapping[str, bool | str] | None = None,
     runtime_control_plane_root: str | Path | None = None,
+    max_scan_files: int = 5000,
 ) -> dict[str, Any]:
     """Audit a Stage-2 clean-slate cold-start workspace, frontier route, and live Stage-1 runtime."""
-    workspace_obs = scan_workspace_for_prebaked_clean_slate_state(workspace)
+    workspace_obs = scan_workspace_for_prebaked_clean_slate_state(
+        workspace, max_files=max_scan_files
+    )
     resolved_underlying = (
         underlying_model
         if underlying_model is not None
@@ -517,6 +535,9 @@ def audit_stage2_clean_slate_workspace(
         "workspace_observation": {
             "prebaked_bespoke_scripts": workspace_obs["prebaked_bespoke_scripts"],
             "preseeded_acceptance_tree_present": workspace_obs["preseeded_acceptance_tree_present"],
+            "scan_complete": workspace_obs["scan_complete"],
+            "scanned_file_count": workspace_obs["scanned_file_count"],
+            "max_files": workspace_obs["max_files"],
         },
     }
     if stage1_primitives is not None:
@@ -580,6 +601,7 @@ def render_stage2_clean_slate_markdown(payload: Mapping[str, Any]) -> str:
         "",
         f"- ready: `{payload.get('ready')}`",
         f"- workspace_clean: `{payload.get('workspace_clean')}`",
+        f"- workspace_scan_complete: `{payload.get('workspace_scan_complete')}`",
         f"- stage1_primitives_ready: `{payload.get('stage1_primitives_ready')}`",
         f"- workload_class: `{payload.get('workload_class')}`",
         f"- blocking_reasons: `{reasons}`",

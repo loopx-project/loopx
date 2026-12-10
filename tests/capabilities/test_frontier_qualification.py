@@ -1140,5 +1140,102 @@ class TestStage2CleanSlateReadinessAudit:
         )
         ready_payload = json.loads(ready_cli.stdout)
         assert ready_payload["workspace_clean"] is True
+        assert ready_payload["workspace_scan_complete"] is True
         assert ready_payload["stage1_primitives_ready"] is True
         assert ready_payload["ready"] is True
+
+    def test_audit_clean_slate_fails_closed_when_workspace_scan_truncates(
+        self, tmp_path: Path
+    ) -> None:
+        import os
+
+        verified_cp = _create_verified_stage1_control_plane_fixture(tmp_path)
+        large_ws = tmp_path / "large_target"
+        large_ws.mkdir()
+        seed = large_ws / "f_0000.txt"
+        seed.write_text("clean\n", encoding="utf-8")
+        for idx in range(1, 5000):
+            os.link(seed, large_ws / f"f_{idx:04d}.txt")
+        # 5,001st file is a forbidden bespoke script ordered after the 5,000 normal files:
+        os.link(seed, large_ws / "zzz_triton_verify_pack.py")
+
+        cmd_base = [sys.executable, "-m", "loopx.cli", "--format", "json", "benchmark"]
+        truncated_cli = subprocess.run(
+            [
+                *cmd_base,
+                "audit-clean-slate",
+                "--workspace",
+                str(large_ws),
+                "--model",
+                "gpt-6.2-sol",
+                "--effort",
+                "xhigh",
+                "--workload-class",
+                "systems_reasoning",
+                "--goal-prompt",
+                "Optimize the reference operator while preserving exact numerical equivalence.",
+                "--runtime-control-plane-root",
+                str(verified_cp),
+                "--require-ready",
+            ],
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        assert truncated_cli.returncode == 1
+        trunc_payload = json.loads(truncated_cli.stdout)
+        assert trunc_payload["workspace_scan_complete"] is False
+        assert trunc_payload["workspace_clean"] is False
+        assert trunc_payload["ready"] is False
+        assert "workspace_scan_incomplete" in trunc_payload["blocking_reasons"]
+
+        # Early bespoke script + scan truncation preserves BOTH blocking reasons:
+        os.link(seed, large_ws / "aaa_triton_verify_pack.py")
+        both_blocked = audit_stage2_clean_slate_workspace(
+            workspace=large_ws,
+            model_id="gpt-6.2-sol",
+            effort="xhigh",
+            workload_class="systems_reasoning",
+            goal_prompt="Optimize the reference operator.",
+            runtime_control_plane_root=verified_cp,
+            max_scan_files=10,
+        )
+        assert both_blocked["workspace_scan_complete"] is False
+        assert both_blocked["workspace_clean"] is False
+        assert both_blocked["ready"] is False
+        assert "prebaked_bespoke_verify_scripts_present" in both_blocked["blocking_reasons"]
+        assert "workspace_scan_incomplete" in both_blocked["blocking_reasons"]
+
+        # Removing bespoke scripts and raising --max-scan-files covers all 5,000 clean files and passes:
+        (large_ws / "aaa_triton_verify_pack.py").unlink()
+        (large_ws / "zzz_triton_verify_pack.py").unlink()
+        os.link(seed, large_ws / "f_5000.txt")
+        expanded_cli = subprocess.run(
+            [
+                *cmd_base,
+                "audit-clean-slate",
+                "--workspace",
+                str(large_ws),
+                "--model",
+                "gpt-6.2-sol",
+                "--effort",
+                "xhigh",
+                "--workload-class",
+                "systems_reasoning",
+                "--goal-prompt",
+                "Optimize the reference operator while preserving exact numerical equivalence.",
+                "--runtime-control-plane-root",
+                str(verified_cp),
+                "--max-scan-files",
+                "6000",
+                "--require-ready",
+            ],
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        exp_payload = json.loads(expanded_cli.stdout)
+        assert exp_payload["workspace_scan_complete"] is True
+        assert exp_payload["scanned_file_count"] == 5001
+        assert exp_payload["workspace_clean"] is True
+        assert exp_payload["ready"] is True

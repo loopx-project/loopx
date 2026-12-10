@@ -193,6 +193,12 @@ def register_benchmark_frontier_commands(
         help="Optional control-plane directory to probe for Stage-1 runtime modules (defaults to active checkout).",
     )
     clean.add_argument(
+        "--max-scan-files",
+        type=int,
+        default=5000,
+        help="Maximum workspace files to inspect before failing closed as workspace_scan_incomplete (default: 5000).",
+    )
+    clean.add_argument(
         "--require-ready",
         action="store_true",
         help="Exit non-zero when Stage-2 clean-slate readiness fails.",
@@ -306,6 +312,7 @@ def handle_benchmark_frontier_command(
         model_source=args.model_source,
         explicit_frontier_allowlist=args.allow_frontier_model,
         runtime_control_plane_root=args.runtime_control_plane_root,
+        max_scan_files=args.max_scan_files,
     )
     out = {"ok": True, **payload}
     print_payload(out, output_format(args), render_stage2_clean_slate_markdown)
