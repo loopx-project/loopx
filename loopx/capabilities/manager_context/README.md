@@ -771,6 +771,10 @@ Use the same registry, runtime root, Goal and Agent for every page. The scoped
 MCP equivalent is `read_context(cursor=<next_cursor>)`; a call without arguments
 still reads the first page. A cursor survives process restart and removal or
 completion of its anchor request. It is a navigation position, not a grant.
+When resuming from a known request identity, use `read_context(request_id=<id>)`
+or the CLI's `read --request-id <id>`. The same receiver scope checks apply.
+This returns the selected request and its current receipts. Use the request ID
+by itself to select an entry.
 When the MCP runs inside a managed work Turn, the host-bound Turn identity is
 used for result delivery and is never accepted from model tool arguments.
 Each call checks current registration and records reads only for returned requests.
@@ -1117,6 +1121,11 @@ marked `automatic_check` is still eligible for the delivery pump to inspect.
 A row marked `manual` needs operator review. For a valid provider attempt
 the report includes the intent and receipt digests and whether a locator
 exists. The provider locator and message body stay in private storage.
+
+When an unresolved return holds later queued conclusions in the same readable
+publication chain, its row includes `blocked_update_count`. This count describes
+the impact of reconciling that return. `open_count` still counts unresolved
+delivery effects. A missing or unreadable link ends the verified chain.
 
 `unverified_since` records the first possible dispatch or observed uncertainty
 in the current unresolved episode. Historical cases can have an unknown start.

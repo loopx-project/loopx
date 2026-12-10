@@ -371,6 +371,7 @@ export async function heartbeatReceiptStatus(params: {
   agentId: string;
   turnInstanceId: string;
   goalRef?: JsonObject | null;
+  observeMatchingReceipt?: (event: JsonObject, snapshot: GoalRolloutEventSnapshot) => void;
 }): Promise<HeartbeatReceiptStatus> {
   const goalRef = params.goalRef ?? null;
   const snapshot = await readGoalRolloutEventSnapshot(
@@ -398,12 +399,14 @@ export async function heartbeatReceiptStatus(params: {
     if (originatingLine === null) {
       if (event.run_id === params.turnInstanceId) {
         originatingLine = line;
+        params.observeMatchingReceipt?.(event, snapshot);
       }
       continue;
     }
     if (event.run_id !== params.turnInstanceId) {
       return "stale";
     }
+    params.observeMatchingReceipt?.(event, snapshot);
   }
   if (originatingLine === null) return "missing";
   const laterAdmission = snapshot.malformedLines.some((damaged) => {

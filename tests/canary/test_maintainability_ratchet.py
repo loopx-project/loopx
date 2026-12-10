@@ -143,6 +143,74 @@ def test_module_metric_ratchet_rejects_growth_above_checked_in_baseline(
     assert len(findings) == 1
     assert findings[0]["regressions"] == {"lines": 3}
     assert module_metrics(module_path)["any_count"] == 1
+    assert module_metrics(module_path)["dict_any_count"] == 1
+
+
+def test_module_metrics_counts_real_dict_str_any_forms_and_ignores_non_matches(
+    tmp_path: Path,
+) -> None:
+    module_path = tmp_path / "loopx" / "sample.py"
+    module_path.parent.mkdir(parents=True)
+    module_path.write_text(
+        "from __future__ import annotations\n"
+        "import typing\n"
+        "from typing import Any, Dict\n"
+        "a: dict[str, Any] = {}\n"
+        "b: Dict[str, Any] = {}\n"
+        "c: typing.Dict[str, typing.Any] = {}\n"
+        "d: dict['str', Any] = {}\n"
+        "e: dict[str, str] = {}\n"
+        "f: dict[int, Any] = {}\n"
+        "g: dict[str, object] = {}\n"
+        "h: list[Any] = []\n"
+        "lookup = e['str', g]\n",
+        encoding="utf-8",
+    )
+
+    metrics = module_metrics(module_path)
+    assert metrics["dict_any_count"] == 4
+    assert metrics["any_count"] == 6
+
+
+def test_module_metric_ratchet_catches_dict_str_any_regression_against_baseline(
+    tmp_path: Path,
+) -> None:
+    module_path = tmp_path / "loopx" / "sample.py"
+    module_path.parent.mkdir(parents=True)
+    module_path.write_text(
+        "from typing import Any\n"
+        "payload: dict[str, Any] = {}\n",
+        encoding="utf-8",
+    )
+    baseline_path = tmp_path / "baseline.json"
+    baseline_path.write_text(
+        json.dumps(
+            {
+                "schema_version": MODULE_METRIC_BASELINE_SCHEMA_VERSION,
+                "default_limits": {
+                    "lines": 2000,
+                    "any_count": 300,
+                    "dict_any_count": 300,
+                },
+                "module_metric_ceilings": {
+                    "loopx/sample.py": {
+                        "lines": 50,
+                        "any_count": 5,
+                        "dict_any_count": 0,
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    findings = collect_module_metric_findings(
+        tmp_path,
+        tracked_paths={module_path},
+        baseline_path=baseline_path,
+    )
+    assert len(findings) == 1
+    assert findings[0]["regressions"] == {"dict_any_count": 1}
 
 
 def test_module_metric_debt_names_the_reviewed_ledger_to_refresh(

@@ -181,7 +181,7 @@ def _read_markdown(
                     "--page-bytes and --max-page-output-bytes. "
                     + CONTEXT_CAPTURE_CODE_MODE_GUIDANCE
                     + "Apply any shared_item_guidance to the items on this page. After the page is complete, "
-                      "follow its next_cursor, operation_handoff_next_cursor, or native_child_results.next_cursor with the original Inbox command. "
+                      "follow its next_cursor, operation_handoff_next_cursor, peer_returns.next_cursor, or native_child_results.next_cursor with the original Inbox command. "
                       "A captured page is not request adoption, result consumption or completion."}
             if private_capture_supported():
                 try:
@@ -307,7 +307,7 @@ def register_manager_inbox(subparsers, add_format):
     )
     parser.add_argument("--offset", type=int, default=0)
     parser.add_argument("--limit", type=int, default=8)
-    parser.add_argument("--cursor", help="For read: continue with the previous request, bound peer result or native child result cursor.")
+    parser.add_argument("--cursor", help="For read: continue with a request, peer result or native child result cursor.")
     parser.add_argument("--operation-cursor", help="For read: continue the independent original-operation page.")
     parser.add_argument("--decision", choices=("adopt", "defer", "reject", "no_change"))
     parser.add_argument("--reason")
@@ -538,16 +538,17 @@ def handle_manager_inbox(args, registry_path, runtime_root):
             )
         elif args.manager_inbox_action == "read":
             from ..control_plane.collaboration.peers import read_inbox
-            from ..control_plane.turn_driver.codex_context import native_inbox_read_turn
+            from ..control_plane.turn_driver.codex_context import native_inbox_read_scope
 
             request_id = getattr(args, "request_id", None)
-            turn_id = native_inbox_read_turn(
+            native_read = native_inbox_read_scope(
                 registry_path=registry_path, runtime_root=runtime_root,
                 goal_id=args.goal_id, agent_id=args.agent_id,
                 requested_turn_id=getattr(args, "turn_instance_id", None),
                 context_directory=context_directory, context_root=context_root,
             )
-            if turn_id is None and context_directory is None:
+            turn_id = native_read.turn_instance_id if native_read else None
+            if native_read is None and context_directory is None:
                 from ..hosts.agy.thread_activity import antigravity_inbox_read_turn
 
                 turn_id = antigravity_inbox_read_turn(
@@ -560,7 +561,8 @@ def handle_manager_inbox(args, registry_path, runtime_root):
                 )
             result = read_inbox(runtime_root, registry_path, args.goal_id, args.agent_id,
                                 workspace=Path.cwd(), cursor=cursor, operation_cursor=operation_cursor,
-                                request_id=request_id, attention_only=attention_only, turn_instance_id=turn_id)
+                                request_id=request_id, attention_only=attention_only, turn_instance_id=turn_id,
+                                summarize_assessed_requests=bool(native_read and native_read.summarize_assessed_requests))
             result["instruction"] += " " + collaboration_answer_instruction()
             if request_id is None:
                 result["followthrough"] += (

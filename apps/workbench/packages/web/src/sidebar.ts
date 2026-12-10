@@ -789,16 +789,17 @@ export function buildActivity(
     { key: 'month', label: t('sidebar.group.month'), within: 30 },
     { key: 'older', label: t('sidebar.group.older'), within: Infinity },
   ];
+  const undated = { key: 'undated', label: t('common.unknown') };
   const byAge = new Map<string, Thread[]>();
   for (const thread of busy.filter((t) => meta.get(t.id)!.urgent === null).sort(newestActivity)) {
     // Rounded: a day that a clock change made 23 or 25 hours long is still one day.
     const days = Math.round((today - startOfDay(new Date(meta.get(thread.id)!.activityAt))) / DAY_MS);
-    const { key } = ages.find((a) => days <= a.within)!;
+    const { key } = ages.find((a) => days <= a.within) ?? undated;
     byAge.set(key, [...(byAge.get(key) ?? []), thread]);
   }
 
   return {
-    groups: [{ key: 'priority', label: t('sidebar.group.priority'), threads: priority }, ...ages.map((a) => ({ key: a.key, label: a.label, threads: byAge.get(a.key) ?? [] }))].filter(
+    groups: [{ key: 'priority', label: t('sidebar.group.priority'), threads: priority }, ...[...ages, undated].map((a) => ({ key: a.key, label: a.label, threads: byAge.get(a.key) ?? [] }))].filter(
       (g) => g.threads.length > 0,
     ),
     done: done.sort((a, b) => (a.doneAt! < b.doneAt! ? 1 : -1)),

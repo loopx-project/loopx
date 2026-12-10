@@ -133,13 +133,13 @@ function compareCodepoint(left: string, right: string): number {
   return left < right ? -1 : left > right ? 1 : 0;
 }
 
-/** Project one Host's optional contributions against its one governing source. */
-export function projectTurnContext(input: JsonObject): JsonObject {
+function acceptedTurnContext(input: JsonObject) {
   if (!Array.isArray(input.contributions)) throw new Error("context contributions must be an array");
   const readback = requireJsonObject(input.readback, "current context readback");
   const seenContextKeys = new Set<string>();
   const seenResultKeys = new Set<string>();
   const accepted: Array<{
+    index: number;
     hookId: string;
     capabilityId: string;
     basisDigest: string;
@@ -147,7 +147,7 @@ export function projectTurnContext(input: JsonObject): JsonObject {
     advice: string[];
     results: JsonObject;
   }> = [];
-  for (const value of input.contributions) {
+  for (const [index, value] of input.contributions.entries()) {
     try {
       const contribution = requireJsonObject(value, "context contribution");
       const slots = requireStringArray(contribution.readback_slots, "context readback slots");
@@ -163,6 +163,7 @@ export function projectTurnContext(input: JsonObject): JsonObject {
       for (const key of fieldKeys) seenContextKeys.add(key);
       for (const key of resultKeys) seenResultKeys.add(key);
       accepted.push({
+        index,
         hookId: String(projected.hook_id ?? ""),
         capabilityId: String(projected.capability_id ?? ""),
         basisDigest: String(projected.basis_digest ?? ""),
@@ -179,6 +180,28 @@ export function projectTurnContext(input: JsonObject): JsonObject {
     compareCodepoint(left.hookId, right.hookId)
     || compareCodepoint(left.capabilityId, right.capabilityId)
     || compareCodepoint(left.basisDigest, right.basisDigest));
+  return accepted;
+}
+
+/** Locate the exact, private input fields admitted by the Host projection. */
+export function quotaTurnContextInputPaths(source: JsonObject, agentId: string): (string | number)[][] {
+  if (!Array.isArray(source.turn_context_contributions) || !source.turn_context_contributions.length) return [];
+  return acceptedTurnContext({
+    contributions: source.turn_context_contributions,
+    source: {...source, agent_id: agentId},
+    readback: source,
+  }).flatMap(({index, fields, advice}) => {
+    const path = ["turn_context_contributions", index];
+    return [
+      ...(Object.keys(fields).length ? [[...path, "context_fields"]] : []),
+      ...(advice.length ? [[...path, "instructions"]] : []),
+    ];
+  });
+}
+
+/** Project one Host's optional contributions against its one governing source. */
+export function projectTurnContext(input: JsonObject): JsonObject {
+  const accepted = acceptedTurnContext(input);
   const rawContext: JsonObject = {}, rawResults: JsonObject = {};
   const instructions: string[] = [];
   for (const item of accepted) {

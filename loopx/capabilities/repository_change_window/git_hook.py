@@ -822,10 +822,13 @@ def git_hook_provider_status(
     repo_path: str | Path,
     now: datetime | None = None,
 ) -> dict[str, Any]:
-    context = resolve_repository_context(repo_path)
-    state_path = _state_path(context.common_dir)
+    # Status is repository-scoped and needs a valid HEAD without checkout identity.
+    root = repository_root(repo_path)
+    common_dir = repository_common_dir(root, require_commit=True)
+    identity = repository_identity(root, common_dir)
+    state_path = _state_path(common_dir)
     if not state_path.exists():
-        external_guard = _external_guard_diagnostic(repo=context.root)
+        external_guard = _external_guard_diagnostic(repo=root)
         return {
             "ok": True,
             "schema_version": PROVIDER_STATUS_SCHEMA_VERSION,
@@ -836,7 +839,7 @@ def git_hook_provider_status(
             ),
             "installed": False,
             "enabled": False,
-            "repository_id": context.repository_id,
+            "repository_id": identity,
             "provider_id": "git-hook",
             "default_enabled": False,
             "enforcement_level": None,
@@ -847,8 +850,8 @@ def git_hook_provider_status(
     state = _read_state(state_path)
     enforcement = _state_enforcement_level(state)
     checks = _provider_checks(
-        repo=context.root,
-        common_dir=context.common_dir,
+        repo=root,
+        common_dir=common_dir,
         state=state,
     )
     policy = ChangeWindowPolicy.from_dict(state["policy"])
@@ -860,7 +863,7 @@ def git_hook_provider_status(
         "status": "ready" if healthy else "drifted",
         "installed": True,
         "enabled": healthy,
-        "repository_id": context.repository_id,
+        "repository_id": identity,
         "provider_id": "git-hook",
         "enforcement_level": enforcement.value,
         "managed_hook_names": list(_managed_hook_names(enforcement)),

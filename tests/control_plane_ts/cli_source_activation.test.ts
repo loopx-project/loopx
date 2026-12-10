@@ -29,7 +29,7 @@ test("only an owned pause with the same settled identity and stable native idle 
   assert.equal(result.execution_authority_granted, false);
   assert.deepEqual(result.original_settlement_identity, {goal_id: scope.goal_id, agent_id: scope.agent_id,
     todo_id: scope.todo_id, turn_instance_id: scope.turn_instance_id, replan_obligation_id: null,
-    binding_kind: "todo", binding_id: scope.todo_id, effect_id: identity.effect_id});
+    work_lane_obligation_id: null, binding_kind: "todo", binding_id: scope.todo_id, effect_id: identity.effect_id});
 });
 for (const [name, mutation] of [
   ["Stop", {control: "stop"}], ["unknown control", {control: "unknown"}],

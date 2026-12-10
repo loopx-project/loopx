@@ -5,6 +5,8 @@
  * `applyLifecycle` 100% backward compatibility.
  */
 
+import { loopxApiPath } from './host-url';
+
 export const CORE_ACTION_KINDS = [
   'goal.acceptance.check',
   'goal.create',
@@ -439,7 +441,7 @@ function parseLifecycleProposal(raw: unknown): LifecycleProposal {
 }
 
 async function call<T>(token: string | undefined, path: string, init: RequestInit = {}): Promise<T> {
-  const res = await fetch(path, {
+  const res = await fetch(loopxApiPath(path), {
     ...init,
     headers: {
       Authorization: `Bearer ${token ?? ''}`,

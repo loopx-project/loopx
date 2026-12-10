@@ -1,0 +1,536 @@
+"""Offline qualification tests for Managed LoopX Turn -> Ark Managed Agent Host Adapter."""
+
+from __future__ import annotations
+
+import copy
+import importlib.util
+import json
+import os
+from pathlib import Path
+import stat
+import sys
+from typing import Any
+
+import pytest
+
+from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
+from loopx.control_plane.todos.active_state_todo_parser import parse_active_state_todos
+from loopx.control_plane.turn_driver.ark_ma_turn_host import (
+    ArkMaClientError,
+    reduce_ark_ma_turn_events,
+    run_ark_ma_turn_host,
+)
+from loopx.control_plane.turn_driver.decision_capture import prepare_turn_decision_capture
+from loopx.control_plane.turn_driver.executor import build_loopx_turn_host_request
+from loopx.control_plane.turn_driver.host_failure import BuiltInHostError
+from tests.control_plane.canonical_authority_fixture import (
+    initialize_canonical_authority,
+    isolate_sqlite_runtime,
+)
+
+
+def _fixture_module():
+    path = Path(__file__).resolve().parents[2] / "examples/loopx-turn-codex-cli-e2e-smoke.py"
+    spec = importlib.util.spec_from_file_location("ark_ma_turn_fixture", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class _FakeArkMaClient:
+    """Scripted MA client replaying structured NDJSON session event shapes."""
+
+    def __init__(self, scripted_events: list[list[dict[str, Any]]], *, session_id: str = "sesn-fixture-01") -> None:
+        self._scripted = list(scripted_events)
+        self._session_id = session_id
+        self.created_sessions: list[dict[str, Any]] = []
+        self.sent_turns: list[dict[str, Any]] = []
+
+    def create_session(
+        self,
+        *,
+        agent_id: str,
+        environment_id: str | None = None,
+        title: str,
+        vault_ids: tuple[str, ...] | list[str] = (),
+        timeout_seconds: float | None = None,
+    ) -> dict[str, Any]:
+        self.created_sessions.append({
+            "agent_id": agent_id,
+            "environment_id": environment_id,
+            "title": title,
+            "vault_ids": list(vault_ids),
+        })
+        return {"Result": {"Id": self._session_id}}
+
+    def send_turn_events(
+        self,
+        *,
+        session_id: str,
+        text: str,
+        session_thread_id: str | None = None,
+        timeout_seconds: float | None = None,
+    ) -> list[dict[str, Any]]:
+        self.sent_turns.append({
+            "session_id": session_id,
+            "text": text,
+            "session_thread_id": session_thread_id,
+            "timeout_seconds": timeout_seconds,
+        })
+        if not self._scripted:
+            raise ArkMaClientError("no scripted MA turn events remaining")
+        return self._scripted.pop(0)
+
+
+def _ok_turn_events(
+    candidate: dict[str, Any],
+    *,
+    turn_id: str = "turn-ma-001",
+    thread_id: str = "sthr-ma-001",
+    provider: str = "custom-provider",
+    compacted: bool = False,
+) -> list[dict[str, Any]]:
+    events: list[dict[str, Any]] = [
+        {"type": "user.message", "turn_id": turn_id, "session_thread_id": thread_id},
+        {"type": "span.model_request_start", "turn_id": turn_id, "session_thread_id": thread_id},
+    ]
+    if compacted:
+        events.append({"type": "session.context_compaction", "turn_id": turn_id, "session_thread_id": thread_id})
+    events.extend([
+        {
+            "type": "agent.message",
+            "turn_id": turn_id,
+            "session_thread_id": thread_id,
+            "content": [{"type": "text", "text": json.dumps(candidate)}],
+        },
+        {
+            "type": "span.model_request_end",
+            "turn_id": turn_id,
+            "session_thread_id": thread_id,
+            "provider": provider,
+            "model_usage": {
+                "input_tokens": 1200,
+                "output_tokens": 180,
+                "cache_read_input_tokens": 8000,
+                "cache_creation_input_tokens": 400,
+            },
+        },
+        {
+            "type": "session.thread_status_idle",
+            "turn_id": turn_id,
+            "session_thread_id": thread_id,
+            "stop_reason": {"type": "end_turn"},
+        },
+    ])
+    return events
+
+
+def _build_captured_request(tmp_path: Path, fixture, project: Path, runtime: Path, registry: Path, *, tid: str, action: str) -> dict[str, Any]:
+    code, plan = fixture._run_cli([
+        "--registry", str(registry), "--runtime-root", str(runtime),
+        "--format", "json", "turn", "plan",
+        "--goal-id", fixture.GOAL_ID, "--agent-id", fixture.AGENT_ID,
+        "--turn-instance-id", tid, "--host", "generic-cli",
+        "--iteration-context", "fresh", "--execution-mode", "isolated-headless",
+        "--include-transaction-detail",
+    ])
+    assert code == 0, plan
+    captured = prepare_turn_decision_capture(
+        copy.deepcopy(plan),
+        journal_path=tmp_path / tid / "journal.json",
+        decision=plan["work_contract"],
+        existing_journal=False,
+    )
+    req = build_loopx_turn_host_request(captured)
+    req["session"] = {
+        **(req.get("session") or {}),
+        "action": action,
+        "context_policy": {"mode": "fresh" if action == "start_new" else "resume", "binding_scope": "todo"},
+    }
+    return req
+
+
+def test_reduce_ark_ma_turn_events_parses_error_and_usage_shapes():
+    events = [
+        {"type": "user.message", "turn_id": "turn-1", "session_thread_id": "sthr-1"},
+        {"type": "span.model_request_start", "turn_id": "turn-1", "session_thread_id": "sthr-1"},
+        {
+            "type": "span.model_request_end",
+            "turn_id": "turn-1",
+            "session_thread_id": "sthr-1",
+            "provider": "ark",
+            "is_error": True,
+            "model_usage": {"input_tokens": 0, "output_tokens": 0, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0},
+        },
+        {
+            "type": "session.error",
+            "turn_id": "turn-1",
+            "error": {"type": "model_request_failed_error", "message": "AccessDenied"},
+        },
+        {
+            "type": "session.thread_status_idle",
+            "turn_id": "turn-1",
+            "session_thread_id": "sthr-1",
+            "stop_reason": {"type": "retries_exhausted"},
+        },
+    ]
+    summary = reduce_ark_ma_turn_events(events)
+    assert summary.session_thread_id == "sthr-1"
+    assert summary.upstream_turn_id == "turn-1"
+    assert summary.terminal_error_type == "model_request_failed_error"
+    assert summary.stop_reason == "retries_exhausted"
+    assert summary.providers == ("ark",)
+    assert summary.model_calls == 1
+
+
+def test_ark_ma_turn_host_lifecycle_delta_compaction_and_fail_closed_guards(tmp_path: Path, monkeypatch):
+    if os.name != "posix" or not hasattr(os, "getuid"):
+        pytest.skip("private capture context-read requires POSIX")
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    fixture = _fixture_module()
+    project, runtime, _workspace, registry = fixture._write_fixture(tmp_path, turn_count=3)
+    state = project / ".codex/goals" / fixture.GOAL_ID / "ACTIVE_GOAL_STATE.md"
+    summary = parse_active_state_todos(state.read_text(encoding="utf-8"), state_path=state, item_limit=None)
+    initialize_canonical_authority(
+        runtime,
+        fixture.GOAL_ID,
+        build_todo_runtime_shadow_projection(
+            goal_id=fixture.GOAL_ID,
+            handoff_mode="soft_claim",
+            todos=summary["agent_todos"]["items"],
+        ),
+        state_path=state,
+        provider="sqlite",
+    )
+
+    candidate = {
+        "result_kind": "validated_progress",
+        "classification": "ma_smoke_progress",
+        "summary": "Executed bounded work in Ark Managed Agent.",
+        "recommended_action": "Continue next turn.",
+        "next_action": "Run follow-up verification.",
+        "delivery_batch_scale": "focused_fix",
+        "delivery_outcome": "partial_progress",
+        "path_delta_mode": "unchanged",
+        "vision_unchanged_reason": "Goal trajectory unchanged.",
+        "work_evidence": ["Verified artifact in cloud sandbox"],
+        "validation_evidence": ["Unit check passed"],
+    }
+    client = _FakeArkMaClient([
+        _ok_turn_events(candidate, turn_id="turn-1", thread_id="sthr-1", compacted=False),
+        _ok_turn_events(candidate, turn_id="turn-2", thread_id="sthr-1", compacted=True),
+        _ok_turn_events(candidate, turn_id="turn-3", thread_id="sthr-1", compacted=False),
+    ])
+
+    req1 = _build_captured_request(tmp_path, fixture, project, runtime, registry, tid="ma-t1", action="start_new")
+    observed_summaries = []
+    res1 = run_ark_ma_turn_host(
+        req1,
+        ark_agent_id="agent-fixture-01",
+        runtime_root=runtime,
+        environment_id="env-fixture-default",
+        env="sandbox",
+        client=client,
+        on_event_summary=observed_summaries.append,
+    )
+    assert res1["result_kind"] == "validated_progress"
+    assert len(observed_summaries) == 1
+    assert observed_summaries[0].session_thread_id == "sthr-1"
+    assert observed_summaries[0].usage_payload() == {
+        "input_tokens": 1200,
+        "output_tokens": 180,
+        "cache_read_input_tokens": 8000,
+        "cache_creation_input_tokens": 400,
+        "model_calls": 1,
+        "providers": ["custom-provider"],
+    }
+    assert len(client.created_sessions) == 1
+    assert "Turn request:" in client.sent_turns[0]["text"]
+
+    # Turn 2 resumes the same MA session -> uses compact same-epoch delta AND observes compaction.
+    req2 = _build_captured_request(tmp_path, fixture, project, runtime, registry, tid="ma-t2", action="resume")
+    res2 = run_ark_ma_turn_host(
+        req2,
+        ark_agent_id="agent-fixture-01",
+        runtime_root=runtime,
+        environment_id="env-fixture-default",
+        env="sandbox",
+        client=client,
+    )
+    assert res2["result_kind"] == "validated_progress"
+    assert len(client.created_sessions) == 1
+    assert '"continuity_basis":"captured_file"' in client.sent_turns[1]["text"]
+    assert len(client.sent_turns[1]["text"].encode()) < len(client.sent_turns[0]["text"].encode())
+
+    # Turn 3 after compaction observed in Turn 2 -> resets cleanly to full cold opening.
+    req3 = _build_captured_request(tmp_path, fixture, project, runtime, registry, tid="ma-t3", action="resume")
+    res3 = run_ark_ma_turn_host(
+        req3,
+        ark_agent_id="agent-fixture-01",
+        runtime_root=runtime,
+        environment_id="env-fixture-default",
+        env="sandbox",
+        client=client,
+    )
+    assert res3["result_kind"] == "validated_progress"
+    assert "Turn request:" in client.sent_turns[2]["text"]
+
+    # Profile drift on resume must fail closed.
+    with pytest.raises(BuiltInHostError, match="profile changed"):
+        run_ark_ma_turn_host(
+            req3,
+            ark_agent_id="agent-fixture-01",
+            runtime_root=runtime,
+            environment_id="env-fixture-alt",
+            env="sandbox",
+            client=client,
+        )
+
+    # Session error event must fail closed without falsely committing.
+    err_client = _FakeArkMaClient([[
+        {"type": "session.error", "turn_id": "turn-err", "error": {"type": "model_request_failed_error", "message": "AccessDenied"}},
+        {"type": "session.thread_status_idle", "turn_id": "turn-err", "stop_reason": {"type": "retries_exhausted"}},
+    ]])
+    with pytest.raises(BuiltInHostError, match="model_request_failed_error"):
+        run_ark_ma_turn_host(
+            req3,
+            ark_agent_id="agent-fixture-01",
+            runtime_root=runtime,
+            environment_id="env-fixture-default",
+            env="sandbox",
+            client=err_client,
+        )
+
+
+def test_public_cli_turn_plan_and_run_once_end_to_end_for_ark_managed_agent(tmp_path: Path, monkeypatch):
+    """Public `loopx turn plan` and `turn run-once --host ark-managed-agent --execute` create, resume, validate, and settle once."""
+    if os.name != "posix" or not hasattr(os, "getuid"):
+        pytest.skip("executable fake CLI and private captures require POSIX")
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    fixture = _fixture_module()
+    project, runtime, workspace, registry = fixture._write_fixture(tmp_path, turn_count=3)
+    state = project / ".codex/goals" / fixture.GOAL_ID / "ACTIVE_GOAL_STATE.md"
+    summary = parse_active_state_todos(state.read_text(encoding="utf-8"), state_path=state, item_limit=None)
+    initialize_canonical_authority(
+        runtime,
+        fixture.GOAL_ID,
+        build_todo_runtime_shadow_projection(
+            goal_id=fixture.GOAL_ID,
+            handoff_mode="soft_claim",
+            todos=summary["agent_todos"]["items"],
+        ),
+        state_path=state,
+        provider="sqlite",
+    )
+
+    # Control check: generic-cli plans ready_for_host, unknown host is rejected.
+    g_code, g_plan = fixture._run_cli([
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "turn", "plan", "--goal-id", fixture.GOAL_ID, "--agent-id", fixture.AGENT_ID,
+        "--turn-instance-id", "cli-ctrl-1", "--host", "generic-cli",
+    ])
+    assert g_code == 0 and g_plan["route"]["kind"] == "ready_for_host", g_plan
+
+    with pytest.raises(SystemExit) as bad_exit:
+        fixture._run_cli([
+            "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+            "turn", "plan", "--goal-id", fixture.GOAL_ID, "--agent-id", fixture.AGENT_ID,
+            "--turn-instance-id", "cli-bad-1", "--host", "unknown-host",
+        ])
+    assert bad_exit.value.code == 2
+
+    # Executable fake MA CLI recording calls to a JSONL log and returning real NDJSON events.
+    call_log = tmp_path / "fake-ma-calls.jsonl"
+    fake_cli = tmp_path / "fake-ma-cli"
+    fake_cli.write_text(
+        f"#!{sys.executable}\n"
+        "import json, pathlib, sys\n"
+        f"log = pathlib.Path({str(call_log)!r})\n"
+        "argv = sys.argv[1:]\n"
+        "with log.open('a', encoding='utf-8') as fh:\n"
+        "    fh.write(json.dumps(argv) + '\\n')\n"
+        "if 'create' in argv:\n"
+        "    print(json.dumps({'Result': {'Id': 'sesn-cli-e2e-01'}}))\n"
+        "    raise SystemExit(0)\n"
+        "if 'send' in argv:\n"
+        "    send_count = sum(1 for row in log.read_text(encoding='utf-8').splitlines() if 'send' in json.loads(row))\n"
+        "    candidate = {\n"
+        "        'result_kind': 'validated_progress',\n"
+        "        'classification': 'cli_e2e_progress',\n"
+        "        'summary': 'Completed one bounded turn via fake MA CLI.',\n"
+        "        'recommended_action': 'Continue next step.',\n"
+        "        'next_action': 'Verify follow-up.',\n"
+        "        'delivery_batch_scale': 'implementation',\n"
+        "        'delivery_outcome': 'outcome_progress',\n"
+        "        'path_delta_mode': 'unchanged',\n"
+        "        'vision_unchanged_reason': 'Goal path unchanged.',\n"
+        "        'work_evidence': ['Executed fake MA CLI turn'],\n"
+        "        'validation_evidence': ['Core validation passed'],\n"
+        "    }\n"
+        "    events = [\n"
+        "        {'type': 'user.message', 'turn_id': 'turn-e2e', 'session_thread_id': 'sthr-e2e'},\n"
+        "        {'type': 'agent.message', 'turn_id': 'turn-e2e', 'session_thread_id': 'sthr-e2e', 'content': [{'type': 'text', 'text': json.dumps(candidate)}]},\n"
+        "        {'type': 'span.model_request_end', 'turn_id': 'turn-e2e', 'session_thread_id': 'sthr-e2e', 'provider': 'custom-provider', **({'model_id': 'model-fixture-01'} if send_count == 1 else {}), 'model_usage': {'input_tokens': 500, 'output_tokens': 80, 'cache_read_input_tokens': 300, 'cache_creation_input_tokens': 0}},\n"
+        "        {'type': 'session.thread_status_idle', 'turn_id': 'turn-e2e', 'session_thread_id': 'sthr-e2e', 'stop_reason': {'type': 'end_turn'}},\n"
+        "    ]\n"
+        "    for ev in events:\n"
+        "        print(json.dumps(ev))\n"
+        "    raise SystemExit(0)\n"
+        "raise SystemExit(2)\n",
+        encoding="utf-8",
+    )
+    fake_cli.chmod(fake_cli.stat().st_mode | stat.S_IXUSR)
+
+    # 1. Public `turn plan --host ark-managed-agent` returns ready_for_host.
+    p_code, ma_plan = fixture._run_cli([
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "turn", "plan", "--goal-id", fixture.GOAL_ID, "--agent-id", fixture.AGENT_ID,
+        "--turn-instance-id", "cli-ma-plan-1", "--host", "ark-managed-agent",
+        "--ark-ma-agent-id", "agent-fixture-01",
+    ])
+    assert p_code == 0 and ma_plan["route"]["kind"] == "ready_for_host", ma_plan
+
+    # 2. First `turn run-once --host ark-managed-agent --execute` creates session and settles once.
+    validator_json = json.dumps([sys.executable, "-c", "print('validated ok')"])
+    r1_code, r1 = fixture._run_cli([
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "turn", "run-once", "--project", str(project),
+        "--goal-id", fixture.GOAL_ID, "--agent-id", fixture.AGENT_ID,
+        "--turn-instance-id", "cli-ma-run-1", "--host", "ark-managed-agent",
+        "--iteration-context", "fresh",
+        "--ark-ma-agent-id", "agent-fixture-01",
+        "--ark-ma-environment-id", "env-fixture-default",
+        "--ark-ma-cli", str(fake_cli),
+        "--validation-command-json", validator_json,
+        "--execute",
+    ])
+    assert r1_code == 0 and r1["ok"] is True, r1
+    assert r1["status"] == "committed"
+    assert r1["effects"]["host_invoked"] is True
+    assert r1["effects"]["quota_spent"] is True
+    assert r1["quota_slot_spend_count"] == 1
+
+    # Replaying the exact settled Turn must not re-invoke the host or spend quota twice.
+    r1_replay_code, r1_replay = fixture._run_cli([
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "turn", "run-once", "--project", str(project),
+        "--goal-id", fixture.GOAL_ID, "--agent-id", fixture.AGENT_ID,
+        "--resume-turn-key", r1["resume_turn_key"], "--host", "ark-managed-agent",
+        "--iteration-context", "fresh",
+        "--ark-ma-agent-id", "agent-fixture-01",
+        "--ark-ma-environment-id", "env-fixture-default",
+        "--ark-ma-cli", str(fake_cli),
+        "--validation-command-json", validator_json,
+        "--execute",
+    ])
+    assert r1_replay_code == 0 and r1_replay["ok"] is True and r1_replay["replayed"] is True, r1_replay
+    assert r1_replay["quota_slot_spend_count"] == 1
+
+    # 3. Second `turn run-once --host ark-managed-agent --iteration-context resume --execute`
+    # reuses the persisted session without creating a new one and settles once.
+    r2_code, r2 = fixture._run_cli([
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "turn", "run-once", "--project", str(project),
+        "--goal-id", fixture.GOAL_ID, "--agent-id", fixture.AGENT_ID,
+        "--turn-instance-id", "cli-ma-run-2", "--host", "ark-managed-agent",
+        "--iteration-context", "resume",
+        "--ark-ma-agent-id", "agent-fixture-01",
+        "--ark-ma-environment-id", "env-fixture-default",
+        "--ark-ma-cli", str(fake_cli),
+        "--validation-command-json", validator_json,
+        "--execute",
+    ])
+    assert r2_code == 0 and r2["ok"] is True, r2
+    assert r2["status"] == "committed"
+    assert r2["effects"]["quota_spent"] is True
+    assert r2["quota_slot_spend_count"] == 1
+
+    calls = [json.loads(line) for line in call_log.read_text(encoding="utf-8").splitlines()]
+    create_calls = [c for c in calls if "create" in c]
+    send_calls = [c for c in calls if "send" in c]
+    assert len(create_calls) == 1
+    assert len(send_calls) == 2
+    assert "sesn-cli-e2e-01" in send_calls[0]
+    assert "sesn-cli-e2e-01" in send_calls[1]
+
+    # Verify both committed Turn journals persisted typed host_attempt_usage with Ark provenance,
+    # recording explicit model_id on Turn 1 and explicit "unknown" (never agent_id) when omitted on Turn 2.
+    for turn_result, expected_model in ((r1, "model-fixture-01"), (r2, "unknown")):
+        j_code, inspected = fixture._run_cli([
+            "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+            "turn", "inspect-journal", "--goal-id", fixture.GOAL_ID, "--agent-id", fixture.AGENT_ID,
+            "--turn-key", turn_result["resume_turn_key"],
+        ])
+        assert j_code == 0 and inspected["ok"] is True, inspected
+        usage = inspected.get("host_attempt_usage") or {}
+        assert usage.get("recorded_attempts") == 1, usage
+        assert usage.get("unobserved_attempts") == 0, usage
+        measurements = usage.get("measurements") or []
+        assert len(measurements) == 1, usage
+        row = measurements[0]["usage"]
+        assert row["provider"] == "ark-managed-agent"
+        assert row["model"] == expected_model
+        assert row["model"] != "agent-fixture-01"
+        assert row["input_tokens"] == 500
+        assert row["output_tokens"] == 80
+        assert row["cache_tokens"] == 300
+
+
+def test_public_cli_ark_managed_agent_enforces_explicit_timeout_seconds(tmp_path: Path, monkeypatch):
+    """An Ark Managed Agent Turn exceeding --timeout-seconds must fail closed without validating or spending quota."""
+    if os.name != "posix" or not hasattr(os, "getuid"):
+        pytest.skip("executable fake CLI and private captures require POSIX")
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    fixture = _fixture_module()
+    project, runtime, _workspace, registry = fixture._write_fixture(tmp_path, turn_count=2)
+    state = project / ".codex/goals" / fixture.GOAL_ID / "ACTIVE_GOAL_STATE.md"
+    summary = parse_active_state_todos(state.read_text(encoding="utf-8"), state_path=state, item_limit=None)
+    initialize_canonical_authority(
+        runtime,
+        fixture.GOAL_ID,
+        build_todo_runtime_shadow_projection(
+            goal_id=fixture.GOAL_ID,
+            handoff_mode="soft_claim",
+            todos=summary["agent_todos"]["items"],
+        ),
+        state_path=state,
+        provider="sqlite",
+    )
+
+    slow_cli = tmp_path / "slow-ma-cli"
+    slow_cli.write_text(
+        f"#!{sys.executable}\n"
+        "import json, sys, time\n"
+        "argv = sys.argv[1:]\n"
+        "if 'create' in argv:\n"
+        "    print(json.dumps({'Result': {'Id': 'sesn-cli-timeout-01'}}))\n"
+        "    raise SystemExit(0)\n"
+        "if 'send' in argv:\n"
+        "    time.sleep(2.5)\n"
+        "    print(json.dumps({'type': 'session.thread_status_idle', 'stop_reason': {'type': 'end_turn'}}))\n"
+        "    raise SystemExit(0)\n"
+        "raise SystemExit(2)\n",
+        encoding="utf-8",
+    )
+    slow_cli.chmod(slow_cli.stat().st_mode | stat.S_IXUSR)
+
+    validator_json = json.dumps([sys.executable, "-c", "print('validated ok')"])
+    code, res = fixture._run_cli([
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "turn", "run-once", "--project", str(project),
+        "--goal-id", fixture.GOAL_ID, "--agent-id", fixture.AGENT_ID,
+        "--turn-instance-id", "cli-ma-timeout-1", "--host", "ark-managed-agent",
+        "--iteration-context", "fresh",
+        "--timeout-seconds", "1",
+        "--ark-ma-agent-id", "agent-fixture-01",
+        "--ark-ma-environment-id", "env-fixture-default",
+        "--ark-ma-cli", str(slow_cli),
+        "--validation-command-json", validator_json,
+        "--execute",
+    ])
+    assert code != 0 and res["ok"] is False, res
+    assert res["status"] != "committed", res
+    assert res["effects"]["quota_spent"] is False, res
+    assert res["quota_slot_spend_count"] == 0, res
+    assert (res.get("host_failure") or {}).get("kind") == "executor_timeout", res

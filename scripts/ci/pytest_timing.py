@@ -810,6 +810,15 @@ class TimingObserver:
         with self._lock:
             self.in_flight.pop(test_id, None)
 
+    @pytest.hookimpl(optionalhook=True, tryfirst=True)
+    def pytest_handlecrashitem(self, crashitem: str) -> None:
+        # A crashed worker cannot send teardown or logfinish for this case.
+        test_id, _ = self._case_identity(crashitem)
+        with self._lock:
+            was_in_flight = self.in_flight.pop(test_id, None) is not None
+        if was_in_flight:
+            self._write_diagnostics()
+
     def pytest_runtest_logreport(self, report: Any) -> None:
         test_id, display = self._case_identity(report.nodeid)
         if report.failed:

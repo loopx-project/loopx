@@ -31,6 +31,15 @@ interface Monitor {
   todo: string | null;
   key: string | null;
 }
+const EMPTY_MONITOR: Monitor = Object.freeze({
+  target: null,
+  targetSchema: null,
+  mode: null,
+  material: null,
+  frontier: null,
+  todo: null,
+  key: null,
+});
 interface Run {
   retryFacts: JsonObject;
   agent: string | null;
@@ -52,6 +61,7 @@ interface MonitorTodo {
   targetKey: string | null | undefined;
   watchOnly: boolean;
   count: number;
+  lastCheckedAt: string | null;
   due: number | null;
   expiry: number | null;
 }
@@ -89,7 +99,7 @@ type Trigger = { run_count: number; threshold: number; agent_id: string | null }
   | { kind: "monitor_no_change_streak"; schema_version: string; section: "agent_todos";
       monitor_target_id: string; text: string }
   | { kind: "monitor_no_change_streak"; section: "agent_todo_summary.monitor_open_items";
-      todo_id: string | null; monitor_target_id: string; text: string }
+      todo_id: string | null; monitor_target_id: string; text: string; latest_generated_at?: string }
 );
 
 function text(value: unknown, label: string): string {
@@ -150,7 +160,9 @@ function decode(value: unknown): Request {
     streak: integer(raw.streak_threshold, "streak_threshold", 1),
     monitorSchema: requireNonEmptyString(raw.monitor_schema, "monitor_schema"),
     runs: rows(raw.runs, "runs", row => {
-      const monitor = requireJsonObject(row.monitor, "monitor");
+      const rawMonitor = row.monitor;
+      const monitorObj = rawMonitor === null || rawMonitor === undefined
+        ? null : requireJsonObject(rawMonitor, "monitor");
       return {
         retryFacts: {todo_id: row.todo_id, blocked_retry: row.blocked_retry,
           delivery_outcome: row.delivery_outcome, progress_observation: row.progress,
@@ -162,15 +174,15 @@ function decode(value: unknown): Request {
         generatedAt: text(row.generated_at, "generated_at"), observedAt: time(row.observed_at, "observed_at"),
         turn: optionalNonEmptyString(row.turn_id, "turn_id"), ack: requireBoolean(row.accepted_ack, "accepted_ack"),
         progress: decodeProgress(row.progress),
-        monitor: {
-          target: optionalNonEmptyString(monitor.target_id, "target_id"),
-          targetSchema: optionalNonEmptyString(monitor.target_schema, "target_schema"),
-          mode: optionalNonEmptyString(monitor.mode, "mode"),
-          material: monitor.material_change == null
-            ? null : requireBoolean(monitor.material_change, "material_change"),
-          frontier: optionalNonEmptyString(monitor.frontier, "frontier"),
-          todo: optionalNonEmptyString(monitor.todo_id, "todo_id"),
-          key: optionalNonEmptyString(monitor.target_key, "target_key"),
+        monitor: monitorObj === null ? EMPTY_MONITOR : {
+          target: optionalNonEmptyString(monitorObj.target_id, "target_id"),
+          targetSchema: optionalNonEmptyString(monitorObj.target_schema, "target_schema"),
+          mode: optionalNonEmptyString(monitorObj.mode, "mode"),
+          material: monitorObj.material_change == null
+            ? null : requireBoolean(monitorObj.material_change, "material_change"),
+          frontier: optionalNonEmptyString(monitorObj.frontier, "frontier"),
+          todo: optionalNonEmptyString(monitorObj.todo_id, "todo_id"),
+          key: optionalNonEmptyString(monitorObj.target_key, "target_key"),
         },
       };
     }),
@@ -183,6 +195,7 @@ function decode(value: unknown): Request {
         targetKey: row.target_key === undefined ? undefined : optionalNonEmptyString(row.target_key, "monitor.target_key"),
         watchOnly: row.watch_only === undefined ? false : requireBoolean(row.watch_only, "watch_only"),
         count: integer(row.no_change_count, "no_change_count", Number.MIN_SAFE_INTEGER),
+        lastCheckedAt: optionalNonEmptyString(row.last_checked_at, "monitor.last_checked_at"),
         due: time(row.due_at, "due_at"), expiry: time(row.expires_at, "expires_at"),
       })),
       advancements: rows(todo.advancements, "advancements", row => ({
@@ -375,6 +388,7 @@ function monitorStreak(request: Request): Trigger | null {
     text: `monitor ${stalled.target} recorded ${stalled.count} consecutive unchanged polls without selectable advancement`,
     todo_id: stalled.id, monitor_target_id: stalled.target, run_count: stalled.count,
     threshold: request.streak, agent_id: request.agent,
+    ...(stalled.lastCheckedAt ? { latest_generated_at: stalled.lastCheckedAt } : {}),
   };
   return {
     kind: "monitor_no_change_streak", schema_version: request.monitorSchema, section: "agent_todos",

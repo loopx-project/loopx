@@ -1222,3 +1222,73 @@ def test_handoff_recovery_accepts_managed_chat_contender_lock_and_rejects_foreig
     with pytest.raises(ValueError, match="native_observer_owner_unverified"):
         managed_runtime._recover_alignment(journal)
     assert journal.exists() and not calls
+
+
+def test_chat_alignment_ignores_stopped_status_while_full_service_still_verifies_it(
+    managed, monkeypatch,
+):
+    root, agents, target, loaded, calls, _ = managed
+    monkeypatch.setattr(activation.sys, "platform", "darwin")
+    status_plist = agents / "com.loopx.status.plist"
+    status_before = status_plist.read_bytes()
+    loaded.pop("com.loopx.status")
+
+    # Full-service alignment keeps requiring every installed standard service to be loaded.
+    full = activation.activate_runtime_services(service="all", runtime_executable=str(target))
+    assert full["ok"] is False
+    assert full["service"] == "all"
+    assert full["reason"] == "service_runtime_route_unverified"
+    assert not calls
+
+    # Desktop Core-only alignment succeeds even when optional Status plist exists but is stopped.
+    chat_only = activation.activate_runtime_services(service="chat", runtime_executable=str(target))
+    assert chat_only["ok"] is True
+    assert chat_only["service"] == "chat"
+    assert chat_only["status"] == "aligned"
+    assert chat_only["readiness_verified"] is True
+    assert chat_only["restarted_services"] == ["com.loopx.chat"]
+    assert calls == [("bootout", "com.loopx.chat"), ("bootstrap", "com.loopx.chat")]
+    assert "com.loopx.status" not in loaded
+    assert status_plist.read_bytes() == status_before
+    observed = json.loads(subprocess.check_output(loaded["com.loopx.chat"]["ProgramArguments"], text=True))
+    assert observed["home"] == "/original account"
+    assert observed["args"][observed["args"].index("--runtime-root") + 1] == str(root)
+
+
+def test_chat_alignment_does_not_restart_loaded_status_and_preserves_route_guards(
+    managed, monkeypatch,
+):
+    _, agents, target, loaded, calls, _ = managed
+    monkeypatch.setattr(activation.sys, "platform", "darwin")
+    status_plist = agents / "com.loopx.status.plist"
+    status_before = status_plist.read_bytes()
+
+    result = activation.activate_runtime_services(service="chat", runtime_executable=str(target))
+    assert result["ok"] is True
+    assert result["service"] == "chat"
+    assert result["status"] == "aligned"
+    assert result["readiness_verified"] is True
+    assert result["restarted_services"] == ["com.loopx.chat"]
+    assert calls == [("bootout", "com.loopx.chat"), ("bootstrap", "com.loopx.chat")]
+    assert status_plist.read_bytes() == status_before
+    assert "LoopXRuntimeBinding" not in loaded["com.loopx.status"]
+    assert loaded["com.loopx.chat"]["LoopXRuntimeBinding"]["schema_version"] == "loopx_managed_runtime_binding_v1"
+
+    # Idempotent when Chat is already aligned; loaded Status remains untouched.
+    calls.clear()
+    again = activation.activate_runtime_services(service="chat", runtime_executable=str(target))
+    assert again["ok"] is True
+    assert again["restarted_services"] == []
+    assert not calls
+
+    # Route verification and unknown service fail closed under Core-only alignment too.
+    with pytest.raises(ValueError, match="service_runtime_route_unverified"):
+        align_managed_runtime(str(target), service="status")
+    chat_plist = agents / "com.loopx.chat.plist"
+    tampered = plistlib.loads(chat_plist.read_bytes())
+    tampered["ProgramArguments"] = ["/some/other/loopx", "chat"]
+    chat_plist.write_bytes(plistlib.dumps(tampered))
+    rejected = activation.activate_runtime_services(service="chat", runtime_executable=str(target))
+    assert rejected["ok"] is False
+    assert rejected["reason"] == "service_runtime_route_unverified"
+    assert not calls

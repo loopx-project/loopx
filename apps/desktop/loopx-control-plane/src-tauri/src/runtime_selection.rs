@@ -214,8 +214,19 @@ pub(crate) fn same_release_installation(
             return None;
         }
         let release = scripts.parent()?;
-        if release.file_name()?.to_str()? != identity["release_id"].as_str()? {
-            return None;
+        let release_id = identity["release_id"].as_str()?;
+        if release.file_name()?.to_str()? != release_id {
+            // A repackaged snapshot may retain its artifact ID in release.json.
+            // Match both fields against Core's qualified executable identity.
+            let manifest: Value =
+                serde_json::from_slice(&fs::read(release.join("release.json")).ok()?).ok()?;
+            let revision = identity["source_revision"].as_str()?;
+            if revision.is_empty()
+                || manifest["source"]["git_commit"].as_str() != Some(revision)
+                || manifest["release_id"].as_str() != Some(release_id)
+            {
+                return None;
+            }
         }
         let releases = release.parent()?;
         (releases.file_name()? == "releases").then(|| releases.to_path_buf())
@@ -223,6 +234,22 @@ pub(crate) fn same_release_installation(
     installation(installed_executable, installed)
         .zip(installation(default_executable, default))
         .is_some_and(|(installed, default)| installed == default)
+}
+
+/// Decide whether the user's promoted default CLI may replace a cached release
+/// snapshot when commit ancestry cannot be ordered (offline, rebased, or local
+/// snapshot). An App-owned private snapshot is a discovery cache, not a
+/// developer pin: when the promoted default CLI is already serving healthy
+/// managed services or drove a CLI-initiated upgrade, let the owner advance it
+/// without allowing a lower package version or provably older commit.
+pub(crate) fn should_adopt_default_cli(
+    current_is_private: bool,
+    same_installation: bool,
+    default_serves_managed_services: bool,
+    cli_upgrade_in_progress: bool,
+) -> bool {
+    same_installation
+        || (current_is_private && (default_serves_managed_services || cli_upgrade_in_progress))
 }
 
 pub(crate) fn prefer_discovered_runtime(
@@ -615,6 +642,24 @@ mod tests {
             new.to_str().unwrap(),
             &json!({"release_id":"unrelated"})
         ));
+        let repacked = json!({"release_id":"artifact", "source_revision":"rev-a"});
+        let manifest = new.parent().unwrap().parent().unwrap().join("release.json");
+        for (revision, expected) in [("rev-b", false), ("rev-a", true)] {
+            fs::write(
+                &manifest,
+                json!({"release_id":"artifact","source":{"git_commit":revision}}).to_string(),
+            )
+            .unwrap();
+            assert_eq!(
+                same_release_installation(
+                    old.to_str().unwrap(),
+                    &old_identity,
+                    launcher.to_str().unwrap(),
+                    &repacked
+                ),
+                expected
+            );
+        }
         // Text beneath the first owner's releases cannot authorize another
         // installation after a symlink escapes the canonical ownership root.
         let escape = root.path().join("owner/releases/escape");
@@ -732,5 +777,13 @@ mod tests {
                 "runtime_selection_invalid"
             );
         }
+    }
+    #[test]
+    fn private_discovery_cache_yields_to_promoted_default_cli_on_managed_services_or_upgrade() {
+        assert!(should_adopt_default_cli(false, true, false, false));
+        assert!(should_adopt_default_cli(true, false, true, false));
+        assert!(should_adopt_default_cli(true, false, false, true));
+        assert!(!should_adopt_default_cli(true, false, false, false));
+        assert!(!should_adopt_default_cli(false, false, true, true));
     }
 }

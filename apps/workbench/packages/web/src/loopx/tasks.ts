@@ -4,6 +4,7 @@
  * (dry-run/apply creation, exact detail inspection, completed history pagination, delivery map and typed updates).
  */
 import { LoopxStatusError } from './status';
+import { loopxApiPath } from './host-url';
 import {
   buildTodoMutationPayload,
   classifyTodoScopeError,
@@ -239,8 +240,8 @@ export function parseGoalTasks(payload: unknown, goalId: string): GoalTasks {
   };
 }
 
-export async function fetchGoalTasks(token: string | undefined, goalId: string, signal?: AbortSignal): Promise<GoalTasks> {
-  const res = await fetch(`/api/loopx/status.json?goal_id=${encodeURIComponent(goalId)}`, { signal, headers: token ? { Authorization: `Bearer ${token}` } : {} });
+export async function fetchGoalTasks(token: string | undefined, goalId: string, signal?: AbortSignal, hostId?: string | null): Promise<GoalTasks> {
+  const res = await fetch(loopxApiPath(`/api/loopx/status.json?goal_id=${encodeURIComponent(goalId)}`, hostId), { signal, headers: token ? { Authorization: `Bearer ${token}` } : {} });
   if (res.status === 404) throw new LoopxStatusError('not-connected', 'the LoopX core is not proxied');
   if (res.status === 502) {
     const body = await res.json().catch(() => null);
@@ -257,7 +258,7 @@ async function requestJson<T>(token: string | undefined, path: string, init: Req
   const headers: Record<string, string> = {};
   if (token) headers.Authorization = `Bearer ${token}`;
   if (init.body) headers['Content-Type'] = 'application/json';
-  const res = await fetch(path, { ...init, headers: { ...headers, ...(init.headers as Record<string, string> | undefined) } });
+  const res = await fetch(loopxApiPath(path), { ...init, headers: { ...headers, ...(init.headers as Record<string, string> | undefined) } });
   const json = await res.json().catch(() => ({})) as Raw;
   if (!res.ok) {
     const code = str(json.error_code) ?? (str(json.error) === 'history_cursor_expired' ? 'history_cursor_expired' : `http_${res.status}`);

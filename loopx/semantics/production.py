@@ -635,6 +635,7 @@ def probe_settlement_binding_production(vocabulary: dict[str, Any]) -> list[Prod
             'request_id': 'a' * 64, 'request_revision': 1,
             'request_digest': 'b' * 64, 'execution_scope_sha256': 'c' * 64,
         }},
+        'work_lane': {'work_lane_obligation_id': 'work_lane-0123456789abcdef'},
         'unbound': {},
     }
     if set(expected) != set(vocabulary['values']):
@@ -643,9 +644,9 @@ def probe_settlement_binding_production(vocabulary: dict[str, Any]) -> list[Prod
     root = _Path(__file__).resolve().parents[2]
     probes = [expected[value] for value in vocabulary['values']]
     from itertools import combinations
-    bindings = [expected[key] for key in ('todo', 'autonomous_replan', 'request')]
+    bindings = [expected[key] for key in ('todo', 'autonomous_replan', 'request', 'work_lane')]
     conflicts = [dict(item for binding in group for item in binding.items())
-                 for count in (2, 3) for group in combinations(bindings, count)]
+                 for count in (2, 3, 4) for group in combinations(bindings, count)]
     probes.extend(conflicts)
     completed = subprocess.run(
         [_require_node_executable(), '--no-warnings', '--experimental-strip-types', *node_typescript_flags(),
@@ -669,6 +670,7 @@ def probe_settlement_binding_production(vocabulary: dict[str, Any]) -> list[Prod
             todo_id=expected[value].get('todo_id'),
             replan_obligation_id=expected[value].get('replan_obligation_id'),
             request_subject=expected[value].get('request_subject'),
+            work_lane_obligation_id=expected[value].get('work_lane_obligation_id'),
         )
         if bridged.binding_kind is not SettlementBindingKind(value):
             raise ValueError(

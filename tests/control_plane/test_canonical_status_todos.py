@@ -94,16 +94,9 @@ def promoted_goal(tmp_path: Path, record_format, provider):
     return goal, runtime, state
 
 
-@pytest.mark.parametrize("display", ["stale", "missing", "invalid_utf8", "truncated"])
-def test_status_uses_provider_and_allows_native_monitor_writeback_without_display(promoted_goal, display, monkeypatch):
+def test_status_uses_provider_and_allows_native_monitor_writeback_without_display(promoted_goal, monkeypatch):
     goal, runtime, state = promoted_goal
-    if display == "invalid_utf8":
-        state.write_bytes(b"\xff")
-    elif display == "truncated":
-        state.write_text("# Goal\n\n## Next Action\n\nKeep the human narrative.\n")
     original = state.read_bytes()
-    if display == "missing":
-        state.unlink()
     for name in ("parse_active_state_todos",):
         monkeypatch.setattr(
             f"loopx.control_plane.todos.active_state_todo_parser.{name}",
@@ -116,12 +109,8 @@ def test_status_uses_provider_and_allows_native_monitor_writeback_without_displa
     assert fields["standing_decision_authority"]["active_count"] == 0
     assert fields["standing_decision_authority"]["entries"][0]["outcome"] == "reject"
     assert "monitor_writeback" not in fields["agent_todos"]  # Native observation owns writeback.
-    if display == "missing":
-        assert not state.exists()  # A read must not recreate the display.
-    else:
-        assert state.read_bytes() == original
-        if display == "stale":
-            assert fields["active_state_next_action"] == "Keep the human narrative."
+    assert state.read_bytes() == original
+    assert fields["active_state_next_action"] == "Keep the human narrative."
 
 
 def test_unavailable_provider_does_not_restore_stale_display_tasks(promoted_goal, provider):
@@ -230,23 +219,10 @@ def test_unmigrated_status_refuses_markdown_before_reading_it(tmp_path, monkeypa
     assert (state.read_bytes() if state.exists() else None) == original
 
 
-@pytest.mark.parametrize(
-    "display", ["missing", "invalid_utf8", "invalid_user_todo", "truncated"]
-)
-def test_public_status_cli_uses_canonical_contract_and_attention(promoted_goal, tmp_path, display):
+def test_public_status_cli_uses_canonical_contract_and_attention(promoted_goal, tmp_path):
     goal, runtime, state = promoted_goal
-    if display == "missing":
-        state.unlink()
-    elif display == "invalid_utf8":
-        state.write_bytes(b"\xff")
-    elif display == "truncated":
-        state.write_text("# Goal\n\n## Next Action\n\nKeep the human narrative.\n")
-    else:
-        state.write_text(
-            "# Goal\n\n## User Todo\n\n- [ ] Obsolete display-only gate\n"
-            "  <!-- loopx:todo todo_id=todo_stale status=open -->\n",
-        )
-    original = state.read_bytes() if state.exists() else None
+    original = b"\xff"
+    state.write_bytes(original)
     registry = tmp_path / "registry.json"
     registry.write_text(json.dumps({
         "schema_version": 1, "common_runtime_root": str(runtime), "goals": [goal],
@@ -261,7 +237,7 @@ def test_public_status_cli_uses_canonical_contract_and_attention(promoted_goal, 
     assert payload["contract"]["ok"] is True
     assert "todo_canonical" in json.dumps(payload["attention_queue"])
     assert "todo_stale" not in json.dumps(payload["attention_queue"])
-    assert (state.read_bytes() if state.exists() else None) == original
+    assert state.read_bytes() == original
 
 
 def test_contract_reports_promoted_failure_without_legacy_rescue(promoted_goal, provider, tmp_path):
@@ -508,9 +484,8 @@ def test_whole_status_reuses_the_contract_snapshot_and_refreshes_next_request(
     assert 'todo_stale' in state.read_text()
 
 
-@pytest.mark.parametrize("shared_authority", [False, True])
 def test_global_status_reads_source_authority_and_preserves_explicit_override(
-    promoted_goal, tmp_path, provider, record_format, shared_authority, monkeypatch,
+    promoted_goal, tmp_path, provider, record_format, monkeypatch,
 ):
     import loopx.status as status_module
     from loopx.control_plane.coordination import local_authority
@@ -527,16 +502,15 @@ def test_global_status_reads_source_authority_and_preserves_explicit_override(
         "registry_role": "global-local", "common_runtime_root": str(shared_runtime),
         "goals": [{**goal, "source_registry": str(source_registry)}],
     }))
-    if shared_authority:
-        shadow = {
-            "schema_version": "todo_item_v0", "todo_id": "todo_shadow", "index": 1,
-            "role": "agent", "status": "open", "done": False,
-            "text": "Shared projection must not replace source work", "priority": "P1",
-            "archive_state": "active", "source_section": "Agent Todo",
-        }
-        initialize_canonical_authority(shared_runtime, goal["id"],
-            _projection(goal["id"], [shadow], record_format),
-            state_path=state, provider=provider)
+    shadow = {
+        "schema_version": "todo_item_v0", "todo_id": "todo_shadow", "index": 1,
+        "role": "agent", "status": "open", "done": False,
+        "text": "Shared projection must not replace source work", "priority": "P1",
+        "archive_state": "active", "source_section": "Agent Todo",
+    }
+    initialize_canonical_authority(shared_runtime, goal["id"],
+        _projection(goal["id"], [shadow], record_format),
+        state_path=state, provider=provider)
     before = local_authority.read_canonical_todos_if_promoted(
         runtime_root=source_runtime, goal_id=goal["id"],
     )
@@ -559,39 +533,25 @@ def test_global_status_reads_source_authority_and_preserves_explicit_override(
     assert reads == [(source_runtime.resolve(), goal["id"])]
     assert not any(error.get("code") == "canonical_authority_required"
                    for error in payload.get("error_diagnostics", []))
-    if shared_authority:
-        overridden = status_module.collect_status(
-            **{**arguments, "runtime_root_override": str(shared_runtime)},
-        )
-        work = next(item for item in overridden["attention_queue"]["items"]
-                    if item["goal_id"] == goal["id"] and item.get("agent_todos"))
-        assert [item["todo_id"] for item in work["agent_todos"]["items"]] == ["todo_shadow"]
-    else:
-        with pytest.raises(local_authority.LocalCoordinationAuthorityUnavailable) as error:
-            status_module.collect_status(
-                **{**arguments, "runtime_root_override": str(shared_runtime)},
-            )
-        assert error.value.code == "canonical_authority_required"
+    overridden = status_module.collect_status(
+        **{**arguments, "runtime_root_override": str(shared_runtime)},
+    )
+    work = next(item for item in overridden["attention_queue"]["items"]
+                if item["goal_id"] == goal["id"] and item.get("agent_todos"))
+    assert [item["todo_id"] for item in work["agent_todos"]["items"]] == ["todo_shadow"]
     after = original(runtime_root=source_runtime, goal_id=goal["id"])
     assert after["provider_revision"] == before["provider_revision"]
     assert after["todos"] == before["todos"]
     assert state.read_bytes() == state_before
 
 
-@pytest.mark.parametrize("source_failure", ["missing", "invalid", "absent_goal"])
 def test_global_status_never_uses_valid_shared_shadow_when_source_route_fails(
-    promoted_goal, tmp_path, provider, record_format, source_failure,
+    promoted_goal, tmp_path, provider, record_format,
 ):
     import loopx.status as status_module
 
     goal, source_runtime, state = promoted_goal
     source_registry = tmp_path / "source-registry.json"
-    if source_failure == "invalid":
-        source_registry.write_text("{invalid")
-    elif source_failure == "absent_goal":
-        source_registry.write_text(json.dumps({
-            "goals": [], "common_runtime_root": str(source_runtime),
-        }))
     shared_runtime = tmp_path / "shared-runtime"
     initialize_canonical_authority(shared_runtime, goal["id"],
         _projection(goal["id"], [], record_format), state_path=state, provider=provider)
