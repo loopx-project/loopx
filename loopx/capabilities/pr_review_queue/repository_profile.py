@@ -687,6 +687,38 @@ def load_repository_review_profile_from_github(
     )
 
 
+def _read_local_pinned_profile(
+    cwd: Path, trusted_ref: str,
+) -> tuple[bool, bytes | None]:
+    """Return whether an immutable local tree established the profile's contents or absence."""
+    from .github_source import _read_git
+
+    if re.fullmatch(r"[0-9a-f]{40}", trusted_ref) is None:
+        return False, None
+    try:
+        raw = _read_git(
+            ["ls-tree", "-z", "--full-tree", trusted_ref, "--", ".loopx", REPOSITORY_REVIEW_PROFILE_PATH],
+            cwd=cwd,
+        ).decode()
+        entries = {}
+        for item in raw.split("\0"):
+            if item:
+                fields, path = item.split("\t", 1)
+                entries[path] = fields.split()
+        parent = entries.get(".loopx")
+        if parent is not None and parent[1] != "tree":
+            return False, None
+        entry = entries.get(REPOSITORY_REVIEW_PROFILE_PATH)
+        if entry is None:
+            return True, None
+        mode, kind, blob = entry
+        if kind != "blob" or mode not in {"100644", "100755"}:
+            return False, None
+        return True, _read_git(["cat-file", "blob", blob], cwd=cwd)
+    except (OSError, subprocess.SubprocessError, UnicodeError, ValueError, IndexError):
+        return False, None
+
+
 def attach_base_review_profiles_from_github(
     pull_requests: Sequence[dict[str, Any]],
     *,
@@ -694,10 +726,10 @@ def attach_base_review_profiles_from_github(
     cwd: Path | None = None,
     run_gh_json: Callable[..., Any] | None = None,
 ) -> None:
-    """Attach Base-branch `.loopx/pr-review-profile.json` once per unique `(repo, base_ref)`."""
+    """Attach each trusted Base profile using a matching local tree or GitHub."""
     if not pull_requests:
         return
-    from .github_source import absent_base_profiles, run_gh_json as default_runner
+    from .github_source import _github_origin, absent_base_profiles, run_gh_json as default_runner
 
     repo = (repository or "").strip().casefold()
     pending: dict[tuple[str, str], list[dict[str, Any]]] = {}
@@ -708,6 +740,26 @@ def attach_base_review_profiles_from_github(
         trusted_ref = resolve_trusted_base_ref(row)
         if row_repo and trusted_ref:
             pending.setdefault((row_repo.casefold(), trusted_ref), []).append(row)
+
+    checkout = cwd if cwd is not None else Path.cwd()
+    try:
+        origin = _github_origin(checkout)
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        origin = None
+    # Only unresolved refs need the existing batched GitHub lookup.
+    for (key, ref), rows in list(pending.items()):
+        if key != origin or ref not in (rows[0].get("baseRefOid"), rows[0].get("base_oid")):
+            continue
+        proven, raw = _read_local_pinned_profile(checkout, ref)
+        if not proven:
+            continue
+        del pending[key, ref]
+        if raw is not None:
+            profile = parse_repository_review_profile(
+                raw, source_ref=ref, repository=str(rows[0].get("repository") or repository).strip(),
+            )
+            for row in rows:
+                row["base_review_profile"] = profile
 
     refs = [ref for (key, ref), rows in pending.items() if key == repo
             and ref in (rows[0].get("baseRefOid"), rows[0].get("base_oid"))]
