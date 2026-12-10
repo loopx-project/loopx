@@ -254,6 +254,7 @@ export interface CreateLoopInput {
 export type AttachLoopInput = CreateLoopInput & { goalId: string; reuse?: boolean };
 
 export interface UpdateLoopPatch {
+  repoPath?: string;
   name?: string;
   goalTitle?: string;
   goalKind?: string;
@@ -487,8 +488,8 @@ function normalizeLoop(raw: unknown): ProductLoopRecord | null {
   const cycleHistory = Array.isArray(raw.cycleHistory)
     ? raw.cycleHistory.map(normalizeCycle).filter((item): item is LoopCycle => item !== null).slice(0, MAX_HISTORY)
     : [];
-  const state = HEALTH.has(raw.state as LoopHealthState)
-    ? raw.state as LoopHealthState
+  const state = raw.state !== undefined
+    ? HEALTH.has(raw.state as LoopHealthState) ? raw.state as LoopHealthState : 'unknown'
     : HEALTH.has(raw.health as LoopHealthState) ? raw.health as LoopHealthState : 'unknown';
   const paused = raw.paused === true || state === 'paused';
   const memory = Array.isArray(raw.memory)
@@ -872,9 +873,31 @@ export class ProductLoopsService {
     return loop;
   }
 
-  updateLoop(loopId: string, patch: UpdateLoopPatch): ProductLoopRecord {
+  updateLoop(loopId: string, patch: UpdateLoopPatch & { repoPath: string }): Promise<ProductLoopRecord>;
+  updateLoop(loopId: string, patch: Omit<UpdateLoopPatch, 'repoPath'> & { repoPath?: undefined }): ProductLoopRecord;
+  updateLoop(loopId: string, patch: UpdateLoopPatch): ProductLoopRecord | Promise<ProductLoopRecord>;
+  updateLoop(loopId: string, patch: UpdateLoopPatch): ProductLoopRecord | Promise<ProductLoopRecord> {
     if (patch === null || typeof patch !== 'object' || Array.isArray(patch)) throw new HttpError(400, 'patch must be an object');
+    if (patch.state !== undefined && !HEALTH.has(patch.state)) throw new HttpError(400, `state must be one of: ${[...HEALTH].join(', ')}`);
+    if (patch.paused !== undefined && typeof patch.paused !== 'boolean') throw new HttpError(400, 'paused must be a boolean');
+    if (patch.repoPath !== undefined) {
+      return this.withLock(loopId, async () => {
+        const current = this.getLoop(loopId);
+        const repoPath = await this.resolveRepoPath(patch.repoPath);
+        if (current.repoPath && current.repoPath !== repoPath) throw new HttpError(409, 'An attached repository cannot be replaced');
+        if (!current.repoPath && (current.cycle?.build || current.cycleHistory.some(cycle => cycle.build))) {
+          throw new HttpError(409, 'Cannot attach a repository to an existing build');
+        }
+        return this.applyLoopPatch(loopId, patch, repoPath);
+      });
+    }
+    this.assertIdle(loopId);
+    return this.applyLoopPatch(loopId, patch);
+  }
+
+  private applyLoopPatch(loopId: string, patch: UpdateLoopPatch, repoPath?: string): ProductLoopRecord {
     return this.mutate(loopId, loop => {
+      if (repoPath !== undefined) loop.repoPath = repoPath;
       if (patch.name !== undefined) {
         const name = boundedString(patch.name, 120);
         if (!name) throw new HttpError(400, 'name must be a non-empty string');
@@ -925,7 +948,6 @@ export class ProductLoopsService {
       }
       if (patch.paused !== undefined || patch.state !== undefined) {
         const paused = patch.paused ?? patch.state === 'paused';
-        if (typeof paused !== 'boolean') throw new HttpError(400, 'paused must be a boolean');
         loop.paused = paused;
         if (paused) {
           loop.state = 'paused';
@@ -938,9 +960,6 @@ export class ProductLoopsService {
           loop.failureStreak = 0;
           delete loop.pausedReason;
         }
-      } else if (patch.state !== undefined) {
-        if (!HEALTH.has(patch.state)) throw new HttpError(400, `state must be one of: ${[...HEALTH].join(', ')}`);
-        loop.state = patch.state;
       }
       loop.health = loop.state;
       return loop;
@@ -1685,13 +1704,11 @@ export class ProductLoopsService {
       // Callers may echo a stale/zero metric alongside an unavailable status. Availability wins
       // over that number so it cannot enter memory, history, deltas, or after-values.
       if (freshness === 'unavailable') after = null;
-      const computedVerdict = classifyReflection(before, after, original.metric.direction, freshness);
-      const verdict = input.verdict && VERDICTS.has(input.verdict) && after === null && !probe
-        ? input.verdict
-        : computedVerdict;
+      const verdict = classifyReflection(before, after, original.metric.direction, freshness);
       const deltaText = computeDeltaText(before, after, original.metric.unit);
       const targetMet = freshness === 'fresh' && isTargetMet(after, original.metric.targetValue, original.metric.direction);
       const regression = verdict === 'regressed' || (freshness === 'fresh'
+        && verdict !== 'improved'
         && isRegressed(after, original.metric.regressionThreshold, original.metric.direction));
       const lesson = boundedString(input.lesson ?? input.note, 4000)
         ?? (verdict === 'improved'
@@ -1715,14 +1732,12 @@ export class ProductLoopsService {
           deltaText,
           verdict,
           lesson,
-          ...(probe || probeError ? {
-            probe: {
-              freshness,
-              observedAt: probe?.observedAt ?? timestamp,
-              ...(probeSummary ? { summary: probeSummary } : {}),
-              ...(probeError ? { error: probeError } : {}),
-            },
-          } : {}),
+          probe: {
+            freshness,
+            observedAt: probe?.observedAt ?? timestamp,
+            ...(probeSummary ? { summary: probeSummary } : {}),
+            ...(probeError ? { error: probeError } : {}),
+          },
         };
         cycle.updatedAt = timestamp;
         if (after !== null) {
@@ -1998,9 +2013,28 @@ function metricFromLoopOrDetail(loop: ProductLoopRecord | null, detail: ReturnTy
     // Fail closed for older/inconsistent persisted records too: unavailable telemetry must not
     // resurrect a numeric current/after value from another field.
     const unavailable = loop.metric.freshness === 'unavailable';
-    const current = unavailable ? null : loop.metric.currentValue;
-    const after = unavailable ? null : loop.metric.afterValue ?? cycle?.reflection?.afterValue ?? null;
-    const before = cycle?.reflection?.beforeValue ?? cycle?.beforeValue ?? null;
+    const current = unavailable ? null : finiteNumber(loop.metric.currentValue);
+    const reflection = cycle?.reflection;
+    let watch: GoalMetric['watch'];
+    if (cycle && reflection) {
+      const freshness = reflection.probe && FRESHNESS.has(reflection.probe.freshness)
+        ? reflection.probe.freshness : 'unavailable';
+      const beforeValue = finiteNumber(reflection.beforeValue);
+      const afterValue = freshness === 'unavailable' ? null : finiteNumber(reflection.afterValue);
+      const verdict = classifyReflection(beforeValue, afterValue, loop.metric.direction, freshness);
+      const memory = loop.memory.find(entry => entry.cycleId === cycle.id
+        && entry.beforeValue === beforeValue && entry.afterValue === afterValue && entry.verdict === verdict);
+      if (memory && reflection.verdict === verdict) {
+        watch = {
+          cycleId: cycle.id, beforeValue, afterValue, verdict, freshness,
+          ...(boundedString(reflection.probe?.observedAt, 80)
+            ? { observedAt: boundedString(reflection.probe?.observedAt, 80) } : {}),
+        };
+      }
+    }
+    const after = watch?.afterValue ?? null;
+    const before = finiteNumber(cycle?.reflection?.beforeValue ?? cycle?.beforeValue);
+    const reason = current === null ? 'Telemetry unavailable' : before === null ? 'No baseline yet' : undefined;
     return {
       label: loop.metric.label,
       current,
@@ -2008,11 +2042,13 @@ function metricFromLoopOrDetail(loop: ProductLoopRecord | null, detail: ReturnTy
       unit: loop.metric.unit,
       target: loop.metric.targetValue,
       direction: loop.metric.direction,
-      delta: before !== null && current !== null ? computeDeltaText(before, current, loop.metric.unit) : 'No baseline yet',
+      delta: before !== null && current !== null ? computeDeltaText(before, current, loop.metric.unit) : '',
+      ...(reason ? { reason } : {}),
       ...(before !== null && after !== null ? { afterDelta: computeDeltaText(before, after, loop.metric.unit) } : {}),
       freshness: loop.metric.freshness,
       history: loop.metric.history.map(point => point.value).filter(Number.isFinite).slice(-30),
-      ...(after !== null && after !== undefined ? { watchHistory: [...loop.metric.history.map(point => point.value), after].slice(-30) } : {}),
+      ...(watch ? { watch } : {}),
+      ...(watch?.beforeValue != null && after !== null ? { watchHistory: [watch.beforeValue, after] } : {}),
       ...(loop.metric.observedAt ? { observedAt: loop.metric.observedAt } : {}),
     };
   }
@@ -2020,19 +2056,22 @@ function metricFromLoopOrDetail(loop: ProductLoopRecord | null, detail: ReturnTy
     const raw = detail.metric;
     const freshness = FRESHNESS.has(raw.freshness as TelemetryFreshness) ? raw.freshness as TelemetryFreshness : 'unavailable';
     const current = freshness === 'unavailable' ? null : finiteNumber(raw.current ?? raw.value);
+    const after = freshness === 'unavailable' ? null : finiteNumber(raw.after);
+    const reason = boundedString(raw.reason, 200) ?? (current === null ? 'Telemetry unavailable' : undefined);
     const history = Array.isArray(raw.history) ? raw.history.filter((value): value is number => typeof value === 'number' && Number.isFinite(value)).slice(-30) : [];
     return {
       label: boundedString(raw.label, 200) ?? 'Goal metric',
       current,
-      ...(finiteNumber(raw.after) !== null ? { after: finiteNumber(raw.after) } : {}),
+      ...(after !== null ? { after } : {}),
       unit: boundedString(raw.unit, 40) ?? '',
       target: finiteNumber(raw.target),
       direction: raw.direction === 'higher_is_better' ? 'higher_is_better' : 'lower_is_better',
-      delta: boundedString(raw.delta, 200) ?? '',
-      ...(boundedString(raw.afterDelta, 200) ? { afterDelta: boundedString(raw.afterDelta, 200) } : {}),
+      delta: current !== null ? boundedString(raw.delta, 200) ?? '' : '',
+      ...(reason ? { reason } : {}),
+      ...(current !== null && after !== null && boundedString(raw.afterDelta, 200) ? { afterDelta: boundedString(raw.afterDelta, 200) } : {}),
       freshness,
       history,
-      ...(Array.isArray(raw.watchHistory) ? { watchHistory: raw.watchHistory.filter((value): value is number => typeof value === 'number' && Number.isFinite(value)).slice(-30) } : {}),
+      ...(after !== null && Array.isArray(raw.watchHistory) ? { watchHistory: raw.watchHistory.filter((value): value is number => typeof value === 'number' && Number.isFinite(value)).slice(-30) } : {}),
       ...(boundedString(raw.observedAt, 80) ? { observedAt: boundedString(raw.observedAt, 80) } : {}),
     };
   }
@@ -2042,7 +2081,8 @@ function metricFromLoopOrDetail(loop: ProductLoopRecord | null, detail: ReturnTy
     unit: '',
     target: null,
     direction: 'higher_is_better',
-    delta: 'No telemetry connected',
+    delta: '',
+    reason: 'No telemetry connected',
     freshness: 'unavailable',
     history: [],
   };
@@ -2052,13 +2092,16 @@ function secondaryFromDetail(detail: ReturnType<typeof normalizeGoalDetail>): Go
   if (!detail.secondaryMetric) return undefined;
   const raw = detail.secondaryMetric;
   const freshness = FRESHNESS.has(raw.freshness as TelemetryFreshness) ? raw.freshness as TelemetryFreshness : 'unavailable';
+  const current = freshness === 'unavailable' ? null : finiteNumber(raw.current ?? raw.value);
+  const reason = boundedString(raw.reason, 200) ?? (current === null ? 'Telemetry unavailable' : undefined);
   return {
     label: boundedString(raw.label, 200) ?? 'Secondary metric',
-    current: freshness === 'unavailable' ? null : finiteNumber(raw.current ?? raw.value),
+    current,
     unit: boundedString(raw.unit, 40) ?? '',
     target: finiteNumber(raw.target),
     direction: raw.direction === 'lower_is_better' ? 'lower_is_better' : 'higher_is_better',
-    delta: boundedString(raw.delta, 200),
+    delta: current !== null ? boundedString(raw.delta, 200) : '',
+    ...(reason ? { reason } : {}),
     freshness,
     history: Array.isArray(raw.history) ? raw.history.filter((value): value is number => typeof value === 'number' && Number.isFinite(value)).slice(-30) : [],
   };

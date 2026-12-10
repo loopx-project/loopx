@@ -2,7 +2,7 @@ import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile, execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -112,7 +112,7 @@ async function startApi(probeValue = { current: 3 }) {
     return payload;
   }
 
-  return { service, api, base, values: probeValue };
+  return { service, api, base, dataDir, repo, values: probeValue };
 }
 
 test('Goal surface HTTP roundtrip: synthesized, PUT/GET, actions, validation errors, and DELETE', async () => {
@@ -314,6 +314,256 @@ test('Stitch loop HTTP roundtrip covers CRUD, probe, ingest, decision, build, PR
   await api(`/api/loopx/stitch-loops/${loopId}/cycles/${cycleId}/dismiss`, {
     status: 400, body: { reason: '' },
   });
+});
+
+test('omitted stage PUT uses current decide only; explicit, stored watch, explore and legacy defaults stay distinct', async () => {
+  const { api, service, repo } = await startApi();
+  const created = await api('/api/loopx/stitch-loops', {
+    body: { goalId: 'goal-stage', template: 'security', repoPath: repo, runInitialProbe: false },
+  });
+  const loopId = created.loop.id;
+  const probed = await api(`/api/loopx/stitch-loops/${loopId}/probe`, { body: {} });
+  await api(`/api/loopx/stitch-loops/${loopId}/cycles/${probed.activeCycle.id}/select`, {
+    body: { solutionId: 'targeted-remediation' },
+  });
+  assert.equal((await api('/api/loopx/goal-surfaces/goal-stage')).stage, 'decide');
+  const saved = await api('/api/loopx/goal-surfaces/goal-stage', { method: 'PUT', body: { surface } });
+  assert.equal(saved.stage, 'decide');
+  assert.equal(saved.dataModel.goal.stage, 'decide');
+  assert.equal(service.surfaceStore.readOverride('goal-stage', 'decide').surface?.surfaceId, 'http-surface');
+  for (const stage of ['explore', 'review', 'watch']) {
+    const fetched = await api(`/api/loopx/goal-surfaces/goal-stage?stage=${stage}`);
+    assert.equal(fetched.stage, stage);
+    assert.equal(fetched.dataModel.goal.stage, stage);
+    assert.equal(fetched.source, 'synthesized', `${stage} must not reuse omitted-stage decide override`);
+    assert.equal(service.surfaceStore.readOverride('goal-stage', stage as any).surface, null);
+  }
+  const explicit = { ...surface, surfaceId: 'explicit-review' };
+  await api('/api/loopx/goal-surfaces/goal-stage', { method: 'PUT', body: { stage: 'review', surface: explicit } });
+  assert.equal((await api('/api/loopx/goal-surfaces/goal-stage?stage=review')).surface.surfaceId, 'explicit-review');
+  assert.equal((await api('/api/loopx/goal-surfaces/goal-stage?stage=decide')).surface.surfaceId, 'http-surface');
+
+  service.surfaceStore.setStoredStage('goal-no-loop-watch', 'watch');
+  const watch = await api('/api/loopx/goal-surfaces/goal-no-loop-watch', { method: 'PUT', body: { surface } });
+  assert.equal(watch.stage, 'watch');
+  assert.equal(watch.dataModel.goal.stage, 'watch');
+  assert.equal((await api('/api/loopx/goal-surfaces/goal-no-loop-watch')).surface.surfaceId, 'http-surface');
+  assert.equal((await api('/api/loopx/goal-surfaces/goal-no-loop-watch?stage=explore')).source, 'synthesized');
+  const initial = await api('/api/loopx/goal-surfaces/goal-no-loop-default');
+  assert.equal(initial.stage, 'explore');
+  const defaultSaved = await api('/api/loopx/goal-surfaces/goal-no-loop-default', { method: 'PUT', body: { surface } });
+  assert.equal(defaultSaved.stage, 'explore');
+  assert.equal((await api('/api/loopx/goal-surfaces/goal-no-loop-default?stage=watch')).source, 'synthesized');
+
+  service.surfaceStore.putOverride('goal-legacy-default', null, surface as any);
+  for (const stage of ['explore', 'decide', 'review', 'watch']) {
+    const legacy = await api(`/api/loopx/goal-surfaces/goal-legacy-default?stage=${stage}`);
+    assert.equal(legacy.source, 'agent_override');
+    assert.equal(legacy.surface.surfaceId, 'http-surface');
+  }
+});
+
+test('PATCH repository errors have no side effects; attach and same-root retry persist before HTTP readback', async () => {
+  const { api, repo, dataDir } = await startApi();
+  const created = await api('/api/loopx/stitch-loops', {
+    body: { goalId: 'goal-attach', template: 'custom', runInitialProbe: false },
+  });
+  const path = `/api/loopx/stitch-loops/${created.loop.id}`;
+  const before = (await api(path)).loop;
+  const beforeBytes = readFileSync(join(dataDir, 'stitch-loops.json'), 'utf8');
+  const notRepo = join(scratch, `not-repo-${++count}`);
+  mkdirSync(notRepo);
+  for (const repoPath of ['', null, 42, 'relative', join(scratch, 'absent-repo'), notRepo, join(repo, 'README.md')]) {
+    await api(path, { method: 'PATCH', status: 400, body: { repoPath, name: 'must not persist', paused: true } });
+    assert.deepEqual((await api(path)).loop, before, `invalid ${JSON.stringify(repoPath)} has no state side effects`);
+    assert.equal(readFileSync(join(dataDir, 'stitch-loops.json'), 'utf8'), beforeBytes, 'invalid PATCH does not write state');
+  }
+  const attached = await api(path, { method: 'PATCH', body: { repoPath: repo, name: 'Attached loop' } });
+  assert.equal(attached.loop.repoPath, repo);
+  assert.equal(attached.loop.name, 'Attached loop');
+  assert.deepEqual((await api(path)).loop, attached.loop, 'async attachment is complete before the response');
+  const subdir = join(repo, 'subdir');
+  mkdirSync(subdir);
+  const retry = await api(path, { method: 'PATCH', body: { repoPath: subdir } });
+  assert.equal(retry.loop.repoPath, repo, 'same Git root retry is idempotent');
+  assert.deepEqual((await api(path)).loop, retry.loop);
+  const otherRepo = makeRepo();
+  const attachedBytes = readFileSync(join(dataDir, 'stitch-loops.json'), 'utf8');
+  await api(path, { method: 'PATCH', status: 409, body: { repoPath: otherRepo, name: 'must not replace' } });
+  await api(path, { method: 'PATCH', status: 400, body: { repoPath: '', name: 'must not clear' } });
+  assert.deepEqual((await api(path)).loop, retry.loop);
+  assert.equal(readFileSync(join(dataDir, 'stitch-loops.json'), 'utf8'), attachedBytes);
+
+  for (const [actionId, paused] of [['pause_loop', true], ['resume_loop', false]] as const) {
+    const response = await api('/api/loopx/goal-surfaces/goal-attach/action', { body: { actionId } });
+    assert.equal(response.loop.paused, paused);
+    assert.equal((await api(path)).loop.paused, paused, `${actionId} persisted before readback`);
+  }
+});
+
+test('HTTP readback fails closed for an explicitly illegal persisted state despite healthy alias and fresh zero', async () => {
+  const { api, repo, dataDir } = await startApi();
+  const created = await api('/api/loopx/stitch-loops', {
+    body: { goalId: 'goal-illegal-state', template: 'security', repoPath: repo, runInitialProbe: false },
+  });
+  const path = `/api/loopx/stitch-loops/${created.loop.id}`;
+  const file = join(dataDir, 'stitch-loops.json');
+  const original = JSON.parse(readFileSync(file, 'utf8'));
+  for (const state of ['healthy-after-reflection', null, false, 42, {}, []]) {
+    const raw = structuredClone(original);
+    const record = (Array.isArray(raw) ? raw : raw.loops)[0];
+    Object.assign(record, { state, health: 'watching', circuitOpen: true, failureStreak: 3, pausedReason: 'Retain evidence' });
+    Object.assign(record.metric, { currentValue: 0, afterValue: 0, freshness: 'fresh' });
+    const bytes = JSON.stringify(raw);
+    writeFileSync(file, bytes);
+    const readback = await api(path);
+    assert.equal(readback.loop.state, 'unknown', `invalid ${JSON.stringify(state)} never borrows watching`);
+    assert.equal(readback.loop.health, 'unknown');
+    assert.equal(readback.loop.failureStreak, 3);
+    assert.equal(readback.loop.circuitOpen, true);
+    assert.equal(readback.loop.pausedReason, 'Retain evidence');
+    assert.equal(readback.loop.metric.currentValue, 0, 'real telemetry does not authorize a state alias');
+    const goal = await api('/api/loopx/goal-surfaces/goal-illegal-state');
+    assert.equal(goal.stage, 'explore');
+    assert.equal(goal.dataModel.loop.state, 'unknown');
+    assert.equal(readFileSync(file, 'utf8'), bytes, 'GET does not rewrite persisted evidence');
+  }
+});
+
+test('HTTP watch binds current reflection to matching memory instead of latest lesson or global after', async () => {
+  const { api, repo, dataDir } = await startApi();
+  const created = await api('/api/loopx/stitch-loops', {
+    body: { goalId: 'goal-watch-lineage', template: 'security', repoPath: repo, runInitialProbe: false },
+  });
+  const path = `/api/loopx/stitch-loops/${created.loop.id}`;
+  const observed = await api(`${path}/probe`, { body: {} });
+  const cycleId = observed.activeCycle.id;
+  const reflected = await api(`${path}/cycles/${cycleId}/reflect`, {
+    body: { afterValue: 2, freshness: 'fresh', skipProbe: true },
+  });
+  const file = join(dataDir, 'stitch-loops.json');
+  const original = JSON.parse(readFileSync(file, 'utf8'));
+  const recordOf = (raw: any) => (Array.isArray(raw) ? raw : raw.loops)[0];
+  const goalPath = '/api/loopx/goal-surfaces/goal-watch-lineage?stage=watch';
+  const raw = structuredClone(original);
+  const record = recordOf(raw);
+  record.memory.unshift({ ...record.memory[0], id: 'old-memory', cycleId: 'another-cycle', verdict: 'regressed', beforeValue: 1, afterValue: 9 });
+  Object.assign(record.metric, { freshness: 'stale', currentValue: 0, afterValue: 99, observedAt: '2000-01-01T00:00:00.000Z' });
+  writeFileSync(file, JSON.stringify(raw));
+  const current = await api(goalPath);
+  assert.equal(current.dataModel.memory[0].verdict, 'regressed');
+  assert.equal(current.dataModel.metric.freshness, 'stale', 'current keeps its global qualifier');
+  assert.equal(current.dataModel.metric.observedAt, '2000-01-01T00:00:00.000Z');
+  assert.equal(current.dataModel.metric.current, 0);
+  assert.deepEqual(current.dataModel.metric.watch, {
+    cycleId, beforeValue: 3, afterValue: 2, verdict: 'improved', freshness: 'fresh',
+    observedAt: reflected.activeCycle.reflection.probe.observedAt,
+  });
+  assert.equal(current.dataModel.metric.after, 2);
+  assert.deepEqual(current.dataModel.metric.watchHistory, [3, 2]);
+  assert.deepEqual(current.surface.components.find((c: any) => c.type === 'MetricCard').freshness, { $bind: '/metric/watch/freshness' });
+  assert.equal(current.surface.components.find((c: any) => c.type === 'StatusBanner').tone, 'positive');
+  const modifiers: Array<(record: any) => void> = [
+    record => { record.memory[0].cycleId = 'another-cycle'; },
+    record => { record.memory[0].afterValue = 0; },
+    record => { record.cycle.reflection.verdict = record.memory[0].verdict = 'regressed'; },
+    record => { delete record.cycle.reflection; },
+    record => { delete record.cycle.reflection.probe; },
+  ];
+  for (const modify of modifiers) {
+    const invalid = structuredClone(original);
+    modify(recordOf(invalid));
+    writeFileSync(file, JSON.stringify(invalid));
+    const goal = await api(goalPath);
+    assert.equal(goal.dataModel.metric.watch, undefined);
+    assert.equal(goal.dataModel.metric.after, undefined);
+    assert.equal(goal.dataModel.metric.afterDelta, undefined);
+    assert.equal(goal.surface.components.find((c: any) => c.type === 'StatusBanner').tone, 'neutral');
+  }
+  writeFileSync(file, JSON.stringify(original));
+  const regression = await api(`${path}/cycles/${cycleId}/reflect`, {
+    body: { afterValue: 9, freshness: 'fresh', skipProbe: true },
+  });
+  assert.notEqual(regression.activeCycle.id, cycleId);
+  const next = await api(goalPath);
+  assert.equal(next.dataModel.loop.cycleId, regression.activeCycle.id);
+  assert.equal(next.dataModel.memory[0].verdict, 'regressed');
+  assert.equal(next.dataModel.metric.watch, undefined, 'follow-up observation has not been reflected');
+  assert.equal(next.dataModel.metric.after, undefined);
+  assert.equal(next.surface.components.find((c: any) => c.type === 'StatusBanner').tone, 'neutral');
+});
+
+test('HTTP watch retains stale reflection freshness despite fresh global telemetry and an improved lesson', async () => {
+  const { api, repo, dataDir } = await startApi();
+  const created = await api('/api/loopx/stitch-loops', {
+    body: { goalId: 'goal-stale-watch', template: 'security', repoPath: repo, runInitialProbe: false },
+  });
+  const path = `/api/loopx/stitch-loops/${created.loop.id}`;
+  const observed = await api(`${path}/probe`, { body: {} });
+  const reflected = await api(`${path}/cycles/${observed.activeCycle.id}/reflect`, {
+    body: { afterValue: 2, freshness: 'stale', skipProbe: true },
+  });
+  const file = join(dataDir, 'stitch-loops.json');
+  const raw = JSON.parse(readFileSync(file, 'utf8'));
+  const record = (Array.isArray(raw) ? raw : raw.loops)[0];
+  record.memory.unshift({ ...record.memory[0], id: 'old-improved', cycleId: 'another-cycle', verdict: 'improved' });
+  Object.assign(record.metric, { freshness: 'fresh', currentValue: 0, afterValue: 0, observedAt: '2000-01-01T00:00:00.000Z' });
+  writeFileSync(file, JSON.stringify(raw));
+  const goal = await api('/api/loopx/goal-surfaces/goal-stale-watch?stage=watch');
+  assert.equal(goal.dataModel.metric.freshness, 'fresh');
+  assert.equal(goal.dataModel.metric.watch.freshness, 'stale');
+  assert.equal(goal.dataModel.metric.watch.verdict, 'inconclusive');
+  assert.equal(goal.dataModel.metric.watch.observedAt, reflected.activeCycle.reflection.probe.observedAt);
+  assert.equal(goal.dataModel.metric.after, 2);
+  const banner = goal.surface.components.find((c: any) => c.type === 'StatusBanner');
+  assert.equal(banner.tone, 'neutral');
+  assert.match(banner.title, /not verified by fresh telemetry/);
+});
+
+test('raw illegal persisted state and unavailable reflection cannot claim health or settlement', async () => {
+  const { api, repo, dataDir } = await startApi();
+  const created = await api('/api/loopx/stitch-loops', {
+    body: { goalId: 'goal-unavailable', template: 'security', repoPath: repo, runInitialProbe: false },
+  });
+  const path = `/api/loopx/stitch-loops/${created.loop.id}`;
+  const statePath = join(dataDir, 'stitch-loops.json');
+  const raw = JSON.parse(readFileSync(statePath, 'utf8'));
+  const records = Array.isArray(raw) ? raw : raw.loops;
+  records[0].state = 'healthy-after-reflection';
+  records[0].health = 'unknown';
+  records[0].metric.currentValue = 0;
+  records[0].metric.afterValue = 0;
+  records[0].metric.freshness = 'fresh-looking';
+  writeFileSync(statePath, JSON.stringify(raw));
+  const normalized = await api(path);
+  assert.equal(normalized.loop.state, 'unknown');
+  assert.equal(normalized.loop.health, 'unknown');
+  assert.equal(normalized.loop.metric.freshness, 'unavailable');
+  assert.equal(normalized.loop.metric.currentValue, null);
+  const probed = await api(`${path}/probe`, { body: {} });
+  const reflected = await api(`${path}/cycles/${probed.activeCycle.id}/reflect`, {
+    body: { afterValue: 0, freshness: 'unavailable', skipProbe: true, verdict: 'improved' },
+  });
+  assert.equal(reflected.memory.verdict, 'inconclusive', 'caller verdict cannot override missing telemetry');
+  assert.equal(reflected.memory.afterValue, null);
+  assert.equal(reflected.activeCycle.stage, 'reflecting');
+  assert.equal(reflected.loop.state, 'unknown');
+  assert.equal(reflected.loop.health, 'unknown');
+  const readback = await api(path);
+  assert.equal(readback.loop.state, 'unknown');
+  assert.equal(readback.loop.cycle.stage, 'reflecting');
+  assert.equal(readback.loop.metric.currentValue, null);
+  assert.equal(readback.loop.metric.afterValue, null);
+  assert.equal(readback.loop.memory[0].verdict, 'inconclusive');
+  const goal = await api('/api/loopx/goal-surfaces/goal-unavailable?stage=watch');
+  assert.equal(goal.dataModel.metric.current, null);
+  assert.equal(goal.dataModel.metric.after, undefined);
+  assert.equal(goal.dataModel.metric.delta, '');
+  assert.equal(goal.dataModel.metric.afterDelta, undefined);
+  assert.equal(goal.dataModel.metric.reason, 'Telemetry unavailable');
+  const banner = goal.surface.components.find((c: any) => c.type === 'StatusBanner');
+  assert.equal(banner.tone, 'neutral');
+  assert.match(banner.title, /not been measured/);
 });
 
 test('Stateless MCP JSON-RPC exposes the seven tools over HTTP and stdio and keeps writes gated by Goal', async () => {

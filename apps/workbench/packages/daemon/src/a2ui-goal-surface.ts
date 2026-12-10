@@ -84,10 +84,20 @@ export interface GoalMetric {
   direction: MetricDirection;
   delta?: string;
   afterDelta?: string;
+  reason?: string;
   freshness: TelemetryFreshness;
   history: number[];
   watchHistory?: number[];
   observedAt?: string;
+  /** Current reflection lineage, qualified by the canonical product-loop owner. */
+  watch?: {
+    cycleId: string;
+    beforeValue: number | null;
+    afterValue: number | null;
+    verdict: ReflectionVerdictKind;
+    freshness: TelemetryFreshness;
+    observedAt?: string;
+  };
 }
 
 export interface GoalEvidence {
@@ -115,12 +125,12 @@ export interface GoalVisual {
   beforeTitle: string;
   beforeTag: string;
   beforeTone: string;
-  beforeRows: [string, string][];
+  beforeRows: string[][];
   beforeCta: string;
   afterTitle: string;
   afterTag: string;
   afterTone: string;
-  afterRows: [string, string][];
+  afterRows: string[][];
   afterCta: string;
   beforeImageUrl?: string;
   afterImageUrl?: string;
@@ -210,6 +220,7 @@ export type A2UIValidationResult =
 
 const MAX_COMPONENTS = 128;
 const MAX_DEPTH = 12;
+const MAX_EXPANDED_NODES = 4096;
 const MAX_NESTED_OBJECT_DEPTH = 64;
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const COMPONENT_TYPES = new Set<string>(A2UI_COMPONENT_TYPES);
@@ -221,6 +232,65 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function isNonEmptyString(value: unknown): value is string {
   return typeof value === 'string' && value.trim().length > 0;
+}
+
+function stringFields(value: unknown, keys: string[]): value is Record<string, unknown> {
+  return isRecord(value) && !Object.hasOwn(value, '$bind')
+    && keys.every(key => typeof value[key] === 'string');
+}
+
+function optionalString(value: Record<string, unknown>, key: string, nullable = true): boolean {
+  return value[key] === undefined || typeof value[key] === 'string' || (nullable && value[key] === null);
+}
+
+function optionalBoolean(value: Record<string, unknown>, key: string): boolean {
+  return value[key] === undefined || typeof value[key] === 'boolean';
+}
+
+function arrayOf(value: unknown, check: (item: unknown) => boolean): boolean {
+  return Array.isArray(value) && value.every(check);
+}
+
+const stringArray = (value: unknown): boolean => arrayOf(value, item => typeof item === 'string');
+
+/** Rich fields bind as a whole; a literal must satisfy every nested catalog field. */
+function validRichLiteral(type: string, value: unknown): boolean {
+  switch (type) {
+    case 'EvidenceList':
+      return arrayOf(value, item => stringFields(item, ['source', 'severity', 'title', 'detail'])
+        && ['high', 'medium', 'low'].includes(item.severity as string)
+        && optionalString(item, 'id', false) && optionalString(item, 'observedAt') && optionalString(item, 'url'));
+    case 'SolutionCompare':
+      return arrayOf(value, item => stringFields(item, ['id', 'title', 'summary', 'risk', 'scope'])
+        && ['low', 'medium', 'high'].includes(item.risk as string) && stringArray(item.tradeoffs)
+        && optionalBoolean(item, 'recommended') && optionalString(item, 'visualPreviewPath'));
+    case 'VisualBeforeAfter':
+      return value === null || (stringFields(value, [
+        'beforeTitle', 'beforeTag', 'beforeTone', 'beforeCta', 'afterTitle', 'afterTag', 'afterTone', 'afterCta',
+      ]) && arrayOf(value.beforeRows, stringArray) && arrayOf(value.afterRows, stringArray)
+        && optionalString(value, 'beforeImageUrl') && optionalString(value, 'afterImageUrl'));
+    case 'DiffPreview':
+      return value === null || (stringFields(value, ['branch', 'stats', 'testReport'])
+        && (value.number === undefined || value.number === null || (typeof value.number === 'number' && Number.isFinite(value.number)))
+        && optionalString(value, 'url')
+        && (value.testStatus === undefined || value.testStatus === null || ['passed', 'failed', 'untested'].includes(value.testStatus as string))
+        && arrayOf(value.lines, line => stringFields(line, ['t', 's']) && ['hunk', 'add', 'del', 'ctx'].includes(line.t as string)));
+    case 'Checklist':
+      return arrayOf(value, item => stringFields(item, ['id', 'text', 'owner']) && typeof item.done === 'boolean');
+    case 'DataTable':
+      return value === null || (isRecord(value) && !Object.hasOwn(value, '$bind') && stringArray(value.headers)
+        && arrayOf(value.rows, row => isRecord(row) && !Object.hasOwn(row, '$bind')
+          && stringArray(row.cells) && optionalBoolean(row, 'hl')));
+    case 'HypothesisTree':
+      return arrayOf(value, item => stringFields(item, ['id', 'status', 'title', 'note'])
+        && ['supported', 'testing', 'refuted'].includes(item.status as string));
+    case 'MemoryList':
+      return arrayOf(value, item => stringFields(item, ['verdict', 'text'])
+        && ['improved', 'neutral', 'regressed', 'inconclusive'].includes(item.verdict as string)
+        && optionalString(item, 'id', false) && optionalString(item, 'createdAt'));
+    default:
+      return true;
+  }
 }
 
 /** Validates the closed catalog, graph, and action allowlist without executing anything. */
@@ -261,8 +331,8 @@ export function validateA2UISurface(spec: unknown): A2UIValidationResult {
     if (!isRecord(current.value)) continue;
     for (const [key, value] of Object.entries(current.value)) {
       if (FORBIDDEN_KEYS.has(key)) fail(`Forbidden object key: ${key}`);
-      if (key === '$bind' && !isSafeJsonPointer(value)) {
-        fail(`Unsafe or invalid JSON pointer: ${String(value)}`);
+      if (key === '$bind' && (!isSafeJsonPointer(value) || Object.keys(current.value).length !== 1)) {
+        fail(`Unsafe or invalid JSON pointer binding: ${String(value)}`);
       }
       stack.push({ value, depth: current.depth + 1 });
     }
@@ -273,7 +343,7 @@ export function validateA2UISurface(spec: unknown): A2UIValidationResult {
   const childrenById = new Map<string, string[]>();
 
   for (let index = 0; index < spec.components.length; index++) {
-    const component = spec.components[index];
+    const component: unknown = spec.components[index];
     if (!isRecord(component)) {
       fail(`components[${index}] must be an object`);
       continue;
@@ -291,6 +361,9 @@ export function validateA2UISurface(spec: unknown): A2UIValidationResult {
     }
 
     if (component.children !== undefined) {
+      if (component.type !== 'Stack' && component.type !== 'Grid' && component.type !== 'Section') {
+        fail(`Component "${component.id}" cannot have children`);
+      }
       if (!Array.isArray(component.children)) {
         fail(`Component "${component.id}" children must be an array of component ids`);
       } else {
@@ -306,6 +379,21 @@ export function validateA2UISurface(spec: unknown): A2UIValidationResult {
           children.push(child);
         }
         childrenById.set(component.id, children);
+      }
+    }
+
+    const richField = component.type === 'VisualBeforeAfter' ? 'data'
+      : component.type === 'DiffPreview' ? 'pr'
+        : component.type === 'DataTable' ? 'table'
+          : ['EvidenceList', 'SolutionCompare', 'Checklist', 'HypothesisTree', 'MemoryList'].includes(String(component.type)) ? 'items' : null;
+    if (richField) {
+      for (const fields of [component, component.props]) {
+        if (!isRecord(fields) || fields[richField] === undefined) continue;
+        const value = fields[richField];
+        const bound = isRecord(value) && Object.keys(value).length === 1 && isSafeJsonPointer(value.$bind);
+        if (!bound && !validRichLiteral(String(component.type), value)) {
+          fail(`Component "${component.id}" has invalid ${richField} literal`);
+        }
       }
     }
 
@@ -361,6 +449,7 @@ export function validateA2UISurface(spec: unknown): A2UIValidationResult {
   // converging paths costs O(nodes + edges), not one recursive walk per possible path.
   if (isNonEmptyString(spec.rootId) && ids.has(spec.rootId)) {
     const depthMemo = new Map<string, number>();
+    const expandedMemo = new Map<string, number>();
     const depthVisiting = new Set<string>();
     const depthWalk = (id: string): number => {
       const cached = depthMemo.get(id);
@@ -368,16 +457,23 @@ export function validateA2UISurface(spec: unknown): A2UIValidationResult {
       if (depthVisiting.has(id)) return 0; // The cyclic graph was already rejected above.
       depthVisiting.add(id);
       let deepestChild = 0;
+      let expanded = 1;
       for (const child of childrenById.get(id) ?? []) {
-        if (ids.has(child)) deepestChild = Math.max(deepestChild, depthWalk(child));
+        if (!ids.has(child)) continue;
+        deepestChild = Math.max(deepestChild, depthWalk(child));
+        expanded = Math.min(MAX_EXPANDED_NODES + 1, expanded + (expandedMemo.get(child) ?? 0));
       }
       depthVisiting.delete(id);
       const depth = 1 + deepestChild;
       depthMemo.set(id, depth);
+      expandedMemo.set(id, expanded);
       return depth;
     };
     if (depthWalk(spec.rootId) > MAX_DEPTH) {
       fail(`Component tree exceeds maximum depth of ${MAX_DEPTH}`);
+    }
+    if ((expandedMemo.get(spec.rootId) ?? 0) > MAX_EXPANDED_NODES) {
+      fail(`Rendered component graph exceeds ${MAX_EXPANDED_NODES} expanded nodes`);
     }
   }
 
@@ -430,7 +526,7 @@ export function resolveJsonPointer(data: unknown, pointer: string): unknown {
     if (Array.isArray(current)) {
       if (!/^(?:0|[1-9]\d*)$/.test(segment)) return undefined;
       const index = Number(segment);
-      if (!Number.isSafeInteger(index) || index >= current.length) return undefined;
+      if (!Number.isSafeInteger(index) || index >= current.length || !Object.hasOwn(current, index)) return undefined;
       current = current[index];
       continue;
     }
@@ -442,8 +538,10 @@ export function resolveJsonPointer(data: unknown, pointer: string): unknown {
 
 /** A2UI binding resolution is deliberately one level: `{ $bind }` replaces the whole value. */
 export function resolveBinding(value: unknown, data: unknown): unknown {
-  if (isRecord(value) && typeof value.$bind === 'string') {
-    return resolveJsonPointer(data, value.$bind);
+  if (isRecord(value) && Object.hasOwn(value, '$bind')) {
+    return Object.keys(value).length === 1 && isSafeJsonPointer(value.$bind)
+      ? resolveJsonPointer(data, value.$bind)
+      : undefined;
   }
   return value;
 }
@@ -486,14 +584,41 @@ export function synthesizeGoalSurface(
 
   const freshness = dataModel.metric?.freshness ?? 'unavailable';
   const highEvidence = dataModel.evidence?.some(item => item.severity === 'high') ?? false;
-  const bannerTone = stage === 'watch' ? 'positive' : freshness === 'unavailable' ? 'warn' : highEvidence ? 'danger' : 'info';
+  const hasAfter = typeof dataModel.metric.after === 'number' && Number.isFinite(dataModel.metric.after);
+  const watch = dataModel.metric.watch;
+  const cycleId = dataModel.loop?.cycleId;
+  const watchFreshness = watch?.freshness ?? 'unavailable';
+  const ownsAfter = hasAfter && watch !== undefined && !!cycleId
+    && watch.cycleId === cycleId
+    && typeof watch.afterValue === 'number' && Number.isFinite(watch.afterValue)
+    && watch.afterValue === dataModel.metric.after;
+  const showAfter = ownsAfter && (watchFreshness === 'fresh' || watchFreshness === 'stale');
+  // The owner qualifies reflection, matching memory, and verdict. This sink only checks lineage.
+  const watchVerdict = ownsAfter && watchFreshness === 'fresh'
+    && typeof watch?.beforeValue === 'number' && Number.isFinite(watch.beforeValue)
+    ? watch?.verdict : undefined;
+  const bannerTone = stage === 'watch'
+    ? watchVerdict === 'improved' ? 'positive' : watchVerdict === 'regressed' ? 'danger' : 'neutral'
+    : freshness === 'unavailable' ? 'warn' : highEvidence ? 'danger' : 'info';
   const bannerTitle = stage === 'explore'
     ? 'Grounded observations and open hypotheses'
     : stage === 'decide'
       ? 'Choose the direction; a human starts the sandbox build'
       : stage === 'review'
         ? 'Review the sandbox evidence and pull request'
-        : 'Watching for regressions after reflection';
+        : !hasAfter
+          ? 'Watch outcome has not been measured'
+          : !ownsAfter
+            ? 'Watch measurement is not attributed to the current cycle'
+            : watchFreshness !== 'fresh'
+              ? 'Watch outcome is not verified by fresh telemetry'
+              : watchVerdict === 'improved'
+                ? 'Watching a measured improvement'
+                : watchVerdict === 'regressed'
+                  ? 'Measured regression needs attention'
+                  : watchVerdict === 'neutral'
+                    ? 'Watching measured outcomes'
+                    : 'Watch outcome remains unverified';
 
   add(component('banner', 'StatusBanner', {
     tone: bannerTone,
@@ -502,8 +627,8 @@ export function synthesizeGoalSurface(
   }));
   rootChildren.push('banner');
 
-  const metricValuePointer = stage === 'watch' ? '/metric/after' : '/metric/current';
-  const metricDeltaPointer = stage === 'watch' ? '/metric/afterDelta' : '/metric/delta';
+  const metricValuePointer = stage === 'watch' && showAfter ? '/metric/after' : '/metric/current';
+  const metricDeltaPointer = stage === 'watch' && showAfter ? '/metric/afterDelta' : '/metric/delta';
   const metricIds: string[] = [];
   add(component('m1', 'MetricCard', {
     label: bind('/metric/label'),
@@ -511,8 +636,9 @@ export function synthesizeGoalSurface(
     unit: bind('/metric/unit'),
     target: bind('/metric/target'),
     delta: bind(metricDeltaPointer),
-    freshness: bind('/metric/freshness'),
-    sparkline: bind(stage === 'watch' ? '/metric/watchHistory' : '/metric/history'),
+    note: bind('/metric/reason'),
+    freshness: bind(stage === 'watch' && showAfter ? '/metric/watch/freshness' : '/metric/freshness'),
+    sparkline: bind(stage === 'watch' && showAfter ? '/metric/watchHistory' : '/metric/history'),
   }));
   metricIds.push('m1');
   if (dataModel.secondaryMetric) {
@@ -522,6 +648,7 @@ export function synthesizeGoalSurface(
       unit: bind('/secondaryMetric/unit'),
       target: bind('/secondaryMetric/target'),
       delta: bind('/secondaryMetric/delta'),
+      note: bind('/secondaryMetric/reason'),
       freshness: bind('/secondaryMetric/freshness'),
       sparkline: bind('/secondaryMetric/history'),
     }));
@@ -615,8 +742,8 @@ export function synthesizeGoalSurface(
   // watch
   rootChildren.push('kpis');
   add(component('trend', 'TrendChart', {
-    title: 'Watch window',
-    points: bind('/metric/watchHistory'),
+    title: showAfter ? 'Watch window' : 'Current metric history',
+    points: bind(showAfter ? '/metric/watchHistory' : '/metric/history'),
     target: bind('/metric/target'),
     unit: bind('/metric/unit'),
     direction: bind('/metric/direction'),

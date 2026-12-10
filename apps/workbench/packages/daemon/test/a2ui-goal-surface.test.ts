@@ -28,12 +28,13 @@ const dataModel: GoalSurfaceDataModel = {
   goal: { id: 'goal-1', title: 'Reduce risk', sinceDelta: '2 observations', stage: 'explore', kind: 'security' },
   metric: {
     label: 'Security findings', current: 3, after: 0, unit: '', target: 0,
-    direction: 'lower_is_better', delta: '+2', afterDelta: '-3', freshness: 'fresh',
+    direction: 'lower_is_better', delta: '+2', afterDelta: '-3', reason: '', freshness: 'fresh',
     history: [4, 3], watchHistory: [4, 3, 0], observedAt: '2026-12-10T00:00:00.000Z',
+    watch: { cycleId: 'cyc-1', beforeValue: 3, afterValue: 0, verdict: 'improved', freshness: 'fresh', observedAt: '2026-12-10T00:00:00.000Z' },
   },
   secondaryMetric: {
     label: 'Latency', current: 120, unit: 'ms', target: 300, direction: 'lower_is_better',
-    delta: '-10', freshness: 'fresh', history: [130, 120],
+    delta: '-10', reason: '', freshness: 'fresh', history: [130, 120],
   },
   evidence: [{ id: 'e1', source: 'local-probe', severity: 'high', title: 'TLS disabled', detail: 'src/client.ts:12' }],
   selectedSolutionId: 'sol-1',
@@ -145,9 +146,9 @@ test('validator rejects malformed envelopes, graph errors, unknown components, a
   }));
 });
 
-test('shared-child DAG validation is linear and still catches a deeper path through a shared node', () => {
+test('bounded shared-child DAG validates and still catches a deeper path through a shared node', () => {
   const layers = Array.from({ length: 11 }, (_, i) =>
-    Array.from({ length: 10 }, (_, j) => `n${i}-${j}`));
+    Array.from({ length: 2 }, (_, j) => `n${i}-${j}`));
   const components: any[] = [
     { id: 'root', type: 'Stack', children: layers[0] },
     ...layers.flatMap((layer, i) => layer.map(id => ({
@@ -164,6 +165,245 @@ test('shared-child DAG validation is linear and still catches a deeper path thro
   deepest.children = ['deep'];
   components.push({ id: 'deep', type: 'Stack' });
   assertRejected('deep path through shared node', valid);
+});
+
+test('DAG expansion accepts 4096 rendered nodes and rejects 4097 without expanding paths', () => {
+  const layers = Array.from({ length: 11 }, (_, i) => [`a${i}`, `b${i}`]);
+  const spec = {
+    version: A2UI_VERSION, rootId: 'root', components: [
+      { id: 'root', type: 'Stack', children: [...layers[0], 'extra'] },
+      ...layers.flatMap((layer, i) => layer.map(id => ({ id, type: 'Stack', children: layers[i + 1] ?? [] }))),
+      { id: 'extra', type: 'Stack', children: [] as string[] },
+    ],
+  };
+  assert.equal(validateA2UISurface(spec).ok, true, '4095 binary paths plus one leaf = 4096');
+  spec.components[0].children.push('overflow');
+  spec.components.push({ id: 'overflow', type: 'Stack', children: [] });
+  assertRejected('4097 expanded nodes', spec);
+
+  const wideLayers = Array.from({ length: 11 }, (_, i) => Array.from({ length: 10 }, (_, j) => `w${i}-${j}`));
+  assertRejected('exponential DAG within unique-node and depth limits', {
+    version: A2UI_VERSION, rootId: 'root', components: [
+      { id: 'root', type: 'Stack', children: wideLayers[0] },
+      ...wideLayers.flatMap((layer, i) => layer.map(id => ({ id, type: 'Stack', children: wideLayers[i + 1] ?? [] }))),
+    ],
+  });
+});
+
+test('validator preserves exact version, component, graph depth and JSON nesting boundaries', () => {
+  assertRejected('missing version', invalid(s => { delete s.version; }));
+  assertRejected('version suffix', invalid(s => { s.version = 'a2ui/0.9-extra'; }));
+  assertRejected('leaf children even when empty', invalid(s => { s.components[1].children = []; }));
+  const atLimit = baseSurface();
+  for (let i = 0; i < 126; i++) atLimit.components.push({ id: `unused-${i}`, type: 'Stack' });
+  assert.equal(validateA2UISurface(atLimit).ok, true, '128 unique components');
+  const chain = (depth: number) => ({
+    version: A2UI_VERSION, rootId: 'n0', components: Array.from({ length: depth }, (_, i) => ({
+      id: `n${i}`, type: 'Stack', children: i + 1 < depth ? [`n${i + 1}`] : [],
+    })),
+  });
+  assert.equal(validateA2UISurface(chain(12)).ok, true);
+  assertRejected('depth 13', chain(13));
+  const nested = (depth: number): unknown => {
+    let value: unknown = 'leaf';
+    for (let i = 0; i < depth - 1; i++) value = { nested: value };
+    return { ...baseSurface(), metadata: value };
+  };
+  assert.equal(validateA2UISurface(nested(64)).ok, true);
+  assertRejected('JSON nesting 65', nested(65));
+  assertRejected('binding with sibling literal', invalid(s => { s.components[1].title = { $bind: '', literal: 'ambiguous' }; }));
+  const rootBinding = baseSurface();
+  rootBinding.components[1].title = { $bind: '' };
+  assert.equal(validateA2UISurface(rootBinding).ok, true, 'RFC6901 document root');
+});
+
+const richCases: Array<{ type: string; field: string; pointer: string; literal: unknown; invalid: unknown[] }> = [
+  {
+    type: 'EvidenceList', field: 'items', pointer: '/evidence',
+    literal: [{ source: 'probe', severity: 'high', title: 'Finding', detail: 'Grounded', observedAt: null, url: null }],
+    invalid: [null, [{}], [{ ...dataModel.evidence[0], severity: 'critical' }],
+      [{ ...dataModel.evidence[0], detail: { $bind: '/goal/title' } }], [{ ...dataModel.evidence[0], id: null }]],
+  },
+  {
+    type: 'SolutionCompare', field: 'items', pointer: '/solutions',
+    literal: [{ ...dataModel.solutions[0], visualPreviewPath: null }],
+    invalid: [null, [{}], [{ ...dataModel.solutions[0], risk: 'safe' }],
+      [{ ...dataModel.solutions[0], tradeoffs: [{ text: 'Small diff' }] }], [{ ...dataModel.solutions[0], recommended: null }]],
+  },
+  {
+    type: 'VisualBeforeAfter', field: 'data', pointer: '/visual',
+    literal: { ...dataModel.visual, beforeRows: [['One cell'], ['A', 'B', 'C']], beforeImageUrl: null, afterImageUrl: null },
+    invalid: [{}, { ...dataModel.visual, beforeRows: [['A', 1]] }, { ...dataModel.visual, afterRows: ['not a row'] },
+      { ...dataModel.visual, afterTitle: { $bind: '/goal/title' } }, { ...dataModel.visual, beforeImageUrl: 7 }],
+  },
+  {
+    type: 'DiffPreview', field: 'pr', pointer: '/pr',
+    literal: { branch: 'proposed', stats: '1 file', testReport: 'Unrun', number: null, url: null, testStatus: null,
+      lines: [{ t: 'hunk', s: '@@' }, { t: 'add', s: '+safe' }, { t: 'del', s: '-unsafe' }, { t: 'ctx', s: ' context' }] },
+    invalid: [{}, { ...dataModel.pr, lines: [{ t: 'remove', s: 'bad' }] }, { ...dataModel.pr, lines: [{ t: 'add', s: 7 }] },
+      { ...dataModel.pr, testStatus: 'green' }, { ...dataModel.pr, number: Number.POSITIVE_INFINITY }],
+  },
+  {
+    type: 'Checklist', field: 'items', pointer: '/checklist', literal: dataModel.checklist,
+    invalid: [null, [{}], [{ ...dataModel.checklist[0], done: 'false' }], [{ ...dataModel.checklist[0], owner: null }],
+      [{ ...dataModel.checklist[0], text: { $bind: '/goal/title' } }]],
+  },
+  {
+    type: 'DataTable', field: 'table', pointer: '/table',
+    literal: { headers: ['Source', 'State'], rows: [{ cells: ['probe', 'fresh'], hl: true }] },
+    invalid: [{}, { headers: [7], rows: [] }, { headers: [], rows: [{ cells: ['A', 7] }] },
+      { headers: [], rows: [{ cells: [], hl: null }] }, { headers: [], rows: [{ $bind: '/table/rows/0' }] }],
+  },
+  {
+    type: 'HypothesisTree', field: 'items', pointer: '/hypotheses', literal: dataModel.hypotheses,
+    invalid: [null, [{}], [{ ...dataModel.hypotheses[0], status: 'confirmed' }], [{ ...dataModel.hypotheses[0], note: [] }],
+      [{ ...dataModel.hypotheses[0], title: { $bind: '/goal/title' } }]],
+  },
+  {
+    type: 'MemoryList', field: 'items', pointer: '/memory',
+    literal: [{ id: 'm1', verdict: 'inconclusive', text: 'No measurement', createdAt: null }],
+    invalid: [null, [{}], [{ verdict: 'healthy', text: 'Unsupported' }], [{ verdict: 'neutral', text: 7 }],
+      [{ verdict: 'neutral', text: 'Lesson', id: null }]],
+  },
+];
+
+for (const rich of richCases) {
+  test(`${rich.type} accepts populated literals and whole bindings; rejects malformed nested literals`, () => {
+    const surfaceWith = (value: unknown, wrapped = false) => ({
+      version: A2UI_VERSION, rootId: 'rich', components: [{
+        id: 'rich', type: rich.type, ...(wrapped ? { props: { [rich.field]: value } } : { [rich.field]: value }),
+      }],
+    });
+    for (const wrapped of [false, true]) {
+      assert.equal(validateA2UISurface(surfaceWith(rich.literal, wrapped)).ok, true, 'populated literal');
+      assert.equal(validateA2UISurface(surfaceWith({ $bind: rich.pointer }, wrapped)).ok, true, 'whole-field binding');
+      assert.equal(validateA2UISurface(surfaceWith({ $bind: '' }, wrapped)).ok, true, 'root binding');
+      assert.equal(validateA2UISurface(surfaceWith(undefined, wrapped)).ok, true, 'optional field');
+      const empty = ['data', 'pr', 'table'].includes(rich.field) ? null : [];
+      assert.equal(validateA2UISurface(surfaceWith(empty, wrapped)).ok, true, 'catalog empty value');
+      for (const [index, value] of rich.invalid.entries()) {
+        assertRejected(`${rich.type} malformed literal ${index}`, surfaceWith(value, wrapped));
+      }
+      assertRejected('nested binding is not a complete literal', surfaceWith(
+        rich.field === 'items' ? [{ $bind: rich.pointer + '/0' }] : { $bind: rich.pointer, extra: true }, wrapped,
+      ));
+      assertRejected('malformed RFC6901 binding', surfaceWith({ $bind: '/a~2b' }, wrapped));
+    }
+  });
+}
+
+test('watch qualifies measured outcomes and retains current readings and history when after is absent', () => {
+  for (const after of [undefined, null, Number.NaN, Number.POSITIVE_INFINITY]) {
+    const model = structuredClone(dataModel);
+    model.metric.after = after;
+    model.metric.reason = 'No baseline yet';
+    const surface = synthesizeGoalSurface('goal-1', 'watch', model);
+    const banner = surface.components.find(c => c.id === 'sb') ?? surface.components.find(c => c.type === 'StatusBanner')!;
+    assert.equal(banner.tone, 'neutral');
+    assert.match(String(banner.title), /not been measured/);
+    assert.doesNotMatch(String(banner.title), /after reflection/i);
+    const metric = surface.components.find(c => c.id === 'm1')!;
+    assert.deepEqual(metric.value, { $bind: '/metric/current' });
+    assert.deepEqual(metric.sparkline, { $bind: '/metric/history' });
+    assert.deepEqual(metric.note, { $bind: '/metric/reason' });
+    assert.equal(resolveBinding(metric.value, model), 3);
+    assert.deepEqual(resolveBinding(metric.sparkline, model), [4, 3]);
+    assert.equal(resolveBinding(metric.note, model), 'No baseline yet');
+    assert.deepEqual(surface.components.find(c => c.id === 'm2')!.note, { $bind: '/secondaryMetric/reason' });
+    assert.equal(surface.components.find(c => c.id === 'trend')!.title, 'Current metric history');
+  }
+  for (const freshness of ['stale', 'unavailable'] as const) {
+    const model = structuredClone(dataModel);
+    model.metric.watch!.freshness = freshness;
+    const banner = synthesizeGoalSurface('goal-1', 'watch', model).components.find(c => c.type === 'StatusBanner')!;
+    assert.equal(banner.tone, 'neutral');
+    assert.match(String(banner.title), /not verified by fresh telemetry/);
+  }
+  for (const [verdict, tone] of [['improved', 'positive'], ['regressed', 'danger'], ['neutral', 'neutral'], ['inconclusive', 'neutral']] as const) {
+    const model = structuredClone(dataModel);
+    model.metric.watch!.verdict = verdict;
+    model.memory[0].verdict = 'regressed'; // Historical memory is not the current decision owner.
+    const banner = synthesizeGoalSurface('goal-1', 'watch', model).components.find(c => c.type === 'StatusBanner')!;
+    assert.equal(banner.tone, tone, verdict);
+  }
+  const noReflection = structuredClone(dataModel);
+  delete noReflection.metric.watch;
+  const banner = synthesizeGoalSurface('goal-1', 'watch', noReflection).components.find(c => c.type === 'StatusBanner')!;
+  assert.equal(banner.tone, 'neutral', 'historical improved memory does not prove current reflection');
+  assert.match(String(banner.title), /not attributed to the current cycle/);
+});
+
+test('watch requires current cycle lineage and ignores historical memory order', () => {
+  const unowned: Array<[string, (model: GoalSurfaceDataModel) => void]> = [
+    ['missing reflection', model => { delete model.metric.watch; }],
+    ['other cycle', model => { model.metric.watch!.cycleId = 'old-cycle'; }],
+    ['missing loop', model => { model.loop = null; }],
+    ['missing current cycle', model => { model.loop!.cycleId = null; }],
+    ['different after reading', model => { model.metric.watch!.afterValue = 1; }],
+    ['missing reflection reading', model => { model.metric.watch!.afterValue = null; }],
+    ['non-finite reflection reading', model => { model.metric.watch!.afterValue = Number.NaN; }],
+  ];
+  for (const [label, mutate] of unowned) {
+    const model = structuredClone(dataModel);
+    mutate(model);
+    const surface = synthesizeGoalSurface('goal-1', 'watch', model);
+    const banner = surface.components.find(c => c.type === 'StatusBanner')!;
+    assert.equal(banner.tone, 'neutral', label);
+    assert.match(String(banner.title), /not attributed to the current cycle/, label);
+    assert.deepEqual(surface.components.find(c => c.id === 'm1')!.value, { $bind: '/metric/current' }, label);
+    assert.deepEqual(surface.components.find(c => c.id === 'trend')!.points, { $bind: '/metric/history' }, label);
+  }
+  for (const beforeValue of [null, Number.NaN, Number.POSITIVE_INFINITY]) {
+    const model = structuredClone(dataModel);
+    model.metric.watch!.beforeValue = beforeValue;
+    const banner = synthesizeGoalSurface('goal-1', 'watch', model).components.find(c => c.type === 'StatusBanner')!;
+    assert.equal(banner.tone, 'neutral', 'missing baseline cannot claim improvement');
+    assert.match(String(banner.title), /remains unverified/);
+  }
+  const conflictingHistory = [
+    { ...dataModel.memory[0], id: 'historical-regression', verdict: 'regressed' as const },
+    ...dataModel.memory,
+  ];
+  for (const memory of [[], conflictingHistory, [...conflictingHistory].reverse()]) {
+    const model = structuredClone(dataModel);
+    model.memory = structuredClone(memory);
+    const surface = synthesizeGoalSurface('goal-1', 'watch', model);
+    assert.equal(surface.components.find(c => c.type === 'StatusBanner')!.tone, 'positive');
+    assert.deepEqual(surface.components.find(c => c.id === 'm1')!.value, { $bind: '/metric/after' });
+  }
+  const unavailable = structuredClone(dataModel);
+  unavailable.metric.watch!.freshness = 'unavailable';
+  const surface = synthesizeGoalSurface('goal-1', 'watch', unavailable);
+  assert.equal(surface.components.find(c => c.type === 'StatusBanner')!.tone, 'neutral');
+  assert.deepEqual(surface.components.find(c => c.id === 'm1')!.value, { $bind: '/metric/current' });
+  assert.equal(surface.components.find(c => c.id === 'trend')!.title, 'Current metric history');
+});
+
+test('watch qualification uses reflection freshness independently of current metric freshness', () => {
+  for (const currentFreshness of ['fresh', 'stale', 'unavailable'] as const) {
+    for (const reflectionFreshness of ['fresh', 'stale', 'unavailable'] as const) {
+      const model = structuredClone(dataModel);
+      model.metric.freshness = currentFreshness;
+      model.metric.observedAt = '2026-12-11T00:00:00.000Z';
+      model.metric.watch!.freshness = reflectionFreshness;
+      model.metric.watch!.observedAt = '2026-12-10T00:00:00.000Z';
+      const surface = synthesizeGoalSurface('goal-1', 'watch', model);
+      const banner = surface.components.find(c => c.type === 'StatusBanner')!;
+      const card = surface.components.find(c => c.id === 'm1')!;
+      const label = `${currentFreshness} current / ${reflectionFreshness} reflection`;
+      assert.equal(banner.tone, reflectionFreshness === 'fresh' ? 'positive' : 'neutral', label);
+      assert.deepEqual(card.value, { $bind: reflectionFreshness === 'unavailable' ? '/metric/current' : '/metric/after' }, label);
+      assert.deepEqual(card.freshness, { $bind: reflectionFreshness === 'unavailable' ? '/metric/freshness' : '/metric/watch/freshness' }, label);
+      if (reflectionFreshness !== 'fresh') assert.match(String(banner.title), /not verified by fresh telemetry/, label);
+      assert.equal(resolveJsonPointer(model, '/metric/watch/observedAt'), '2026-12-10T00:00:00.000Z', label);
+      assert.equal(resolveJsonPointer(model, '/metric/observedAt'), '2026-12-11T00:00:00.000Z', label);
+    }
+  }
+  const legacy = structuredClone(dataModel);
+  delete (legacy.metric.watch as unknown as Record<string, unknown>).freshness;
+  const surface = synthesizeGoalSurface('goal-1', 'watch', legacy);
+  assert.equal(surface.components.find(c => c.type === 'StatusBanner')!.tone, 'neutral', 'missing reflection freshness fails closed');
+  assert.deepEqual(surface.components.find(c => c.id === 'm1')!.value, { $bind: '/metric/current' });
 });
 
 test('validator rejects disallowed actions and prototype-pollution keys/pointers', () => {
@@ -201,6 +441,13 @@ test('JSON Pointer follows RFC6901, own properties, arrays, and fails closed on 
   assert.equal(resolveJsonPointer(data, '/safe'), null);
   assert.equal(resolveJsonPointer(data, '/missing'), undefined);
   assert.equal(resolveJsonPointer(data, '/list/99'), undefined);
+  for (const index of ['length', '-1', '01', '1.0', '1e0', '+1', '9007199254740992']) {
+    assert.equal(resolveJsonPointer(data, `/list/${index}`), undefined, `non-canonical array index ${index}`);
+  }
+  assert.equal(resolveBinding({ $bind: '/list/1', extra: true }, data), undefined);
+  const sparse = new Array<string>(1);
+  Object.setPrototypeOf(sparse, { 0: 'inherited' });
+  assert.equal(resolveJsonPointer({ sparse }, '/sparse/0'), undefined, 'array holes never read inherited indices');
   assert.equal(resolveJsonPointer(data, '/__proto__/x'), undefined);
   assert.equal(resolveJsonPointer(data, '/constructor'), undefined);
   assert.equal(resolveJsonPointer(data, '/a~2b'), undefined);

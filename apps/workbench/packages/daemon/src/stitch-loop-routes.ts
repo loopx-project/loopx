@@ -94,6 +94,11 @@ function latestLoopForGoal(loops: ProductLoopsService, goalId: string): ProductL
   return matching[0] ?? null;
 }
 
+function currentStageForGoal(loops: ProductLoopsService, goalId: string): GoalSurfaceStage {
+  const loop = latestLoopForGoal(loops, goalId);
+  return loops.surfaceStore.getStoredStage(goalId) ?? stageForCycle(loop?.cycle?.stage, loop?.state);
+}
+
 function requireGoalLoop(loops: ProductLoopsService, goalId: string, loopId?: unknown): ProductLoopRecord {
   if (loopId !== undefined && loopId !== null && loopId !== '') {
     if (typeof loopId !== 'string') throw new HttpError(400, 'loopId must be a string');
@@ -170,11 +175,8 @@ export function createStitchLoopRouter(deps: StitchLoopRouterDeps) {
     requestedStage?: GoalSurfaceStage | null,
     toast?: string,
   ): Promise<GoalSurfaceEnvelope> {
-    const storedStage = loops.surfaceStore.getStoredStage(goalId);
     const loop = latestLoopForGoal(loops, goalId);
-    const stage = requestedStage
-      ?? storedStage
-      ?? stageForCycle(loop?.cycle?.stage, loop?.state);
+    const stage = requestedStage ?? currentStageForGoal(loops, goalId);
     const detail = await loadGoalDetail(goalId);
     const dataModel = loops.buildGoalSurfaceDataModel(goalId, detail, stage);
     const override = loops.surfaceStore.readOverride(goalId, stage);
@@ -215,10 +217,10 @@ export function createStitchLoopRouter(deps: StitchLoopRouterDeps) {
         if (!isObject(body)) throw new HttpError(400, 'request body must be an object');
         const validation = validateA2UISurface(body.surface);
         if (!validation.ok) throw new GoalSurfaceValidationError(validation.error, validation.errors);
-        const stage = parseStage(body.stage);
+        const stage = parseStage(body.stage) ?? currentStageForGoal(loops, goalId);
         const authoredBy = typeof body.authoredBy === 'string' ? body.authoredBy.slice(0, 120) : 'agent';
         loops.surfaceStore.putOverride(goalId, stage, body.surface as A2UISurfaceSpec, authoredBy);
-        if (stage) loops.surfaceStore.setStoredStage(goalId, stage);
+        loops.surfaceStore.setStoredStage(goalId, stage);
         deps.sendJson(res, 200, await envelope(loops, goalId, stage, 'Goal surface saved'));
         return;
       }
@@ -240,9 +242,7 @@ export function createStitchLoopRouter(deps: StitchLoopRouterDeps) {
     }
     const payload = isObject(body.payload) ? body.payload : {};
     const queryStage = parseStage(url.searchParams.get('stage'));
-    const currentStage = queryStage
-      ?? loops.surfaceStore.getStoredStage(goalId)
-      ?? stageForCycle(latestLoopForGoal(loops, goalId)?.cycle?.stage, latestLoopForGoal(loops, goalId)?.state);
+    const currentStage = queryStage ?? currentStageForGoal(loops, goalId);
     let responseStage: GoalSurfaceStage | null = queryStage;
     let toast = 'Action completed';
 
@@ -303,7 +303,7 @@ export function createStitchLoopRouter(deps: StitchLoopRouterDeps) {
       toast = `Reflection: ${result.memory?.verdict ?? 'inconclusive'}`;
     } else if (actionId === 'pause_loop' || actionId === 'resume_loop') {
       const loop = requireGoalLoop(loops, goalId, payload.loopId);
-      loops.updateLoop(loop.id, { paused: actionId === 'pause_loop' });
+      await loops.updateLoop(loop.id, { paused: actionId === 'pause_loop' });
       toast = actionId === 'pause_loop' ? 'Loop paused' : 'Loop resumed';
     }
 
@@ -346,7 +346,7 @@ export function createStitchLoopRouter(deps: StitchLoopRouterDeps) {
       if (method === 'PATCH') {
         const body = await deps.readJson(req);
         if (!isObject(body)) throw new HttpError(400, 'request body must be an object');
-        const updated = loops.updateLoop(loop.id, body as any);
+        const updated = await loops.updateLoop(loop.id, body as any);
         deps.sendJson(res, 200, { ok: true, loop: updated });
         return;
       }
