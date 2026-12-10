@@ -569,6 +569,221 @@ class ArkMaHttpClient:
             and str(reason.get("type") or "").strip() == "requires_action"
         )
 
+    @staticmethod
+    def _collect_requires_action_ids(
+        item: Mapping[str, Any],
+        *,
+        submitted_ids: set[str],
+        target_ids: list[str],
+    ) -> bool:
+        ev_type = str(item.get("type") or "").strip()
+        reason = item.get("stop_reason")
+        if (
+            ev_type not in {"session.status_idle", "session.thread_status_idle"}
+            or not isinstance(reason, Mapping)
+            or str(reason.get("type") or "").strip() != "requires_action"
+            or not isinstance(reason.get("event_ids"), list)
+        ):
+            return False
+        for raw_tid in reason["event_ids"]:
+            if isinstance(raw_tid, str):
+                clean_tid = raw_tid.strip()
+                if clean_tid and clean_tid not in submitted_ids and clean_tid not in target_ids:
+                    target_ids.append(clean_tid)
+        return True
+
+    def _prepare_prior_events(
+        self,
+        session_id: str,
+        *,
+        session_thread_id: str | None,
+        deadline: float | None,
+        clear_stale_requires_action: bool,
+    ) -> tuple[set[str], str | None]:
+        prior_events = self._list_session_events(session_id, limit=5, max_pages=1, deadline=deadline)
+        if clear_stale_requires_action and self._latest_event_is_requires_action(prior_events):
+            rem = (deadline - time.monotonic()) if deadline is not None else 5.0
+            if self.interrupt_session(session_id, session_thread_id=session_thread_id, timeout_seconds=min(5.0, max(1.0, rem))):
+                rem_wait = (deadline - time.monotonic()) if deadline is not None else None
+                if rem_wait is None or rem_wait > 0.2:
+                    time.sleep(min(0.25, rem_wait) if rem_wait is not None else 0.25)
+                prior_events = self._list_session_events(session_id, limit=5, max_pages=1, deadline=deadline)
+        seen_ids: set[str] = {
+            str(item.get("id")) for item in prior_events if isinstance(item.get("id"), str) and item.get("id")
+        }
+        latest_prior_id: str | None = None
+        if prior_events:
+            first_ts = str(prior_events[0].get("created_at") or "")
+            last_ts = str(prior_events[-1].get("created_at") or "")
+            raw_latest = (
+                prior_events[-1].get("id")
+                if len(prior_events) >= 2 and first_ts and last_ts and first_ts <= last_ts
+                else prior_events[0].get("id")
+            )
+            if isinstance(raw_latest, str) and raw_latest.strip():
+                latest_prior_id = raw_latest.strip()
+        return seen_ids, latest_prior_id
+
+    def _execute_requires_action_round(
+        self,
+        *,
+        session_id: str,
+        quoted: str,
+        session_thread_id: str | None,
+        requires_action_ids: Sequence[str],
+        tool_use_by_id: Mapping[str, dict[str, Any]],
+        submitted_tool_use_ids: set[str],
+        collected: Sequence[Mapping[str, Any]],
+        seen_ids: set[str],
+        tool_executor: Callable[[Mapping[str, Any], float | None], tuple[str, bool]],
+        cancel_event: threading.Event | None,
+        deadline: float | None,
+        remaining_fn: Callable[[], float | None],
+    ) -> tuple[bool, str | None]:
+        pending_uses: list[dict[str, Any]] = []
+        for tid in requires_action_ids:
+            ev = tool_use_by_id.get(tid)
+            if ev is None:
+                continue
+            if str(ev.get("evaluated_permission") or "").strip().lower() == "ask":
+                return False, None
+            pending_uses.append(ev)
+        if not pending_uses:
+            return False, None
+
+        tool_results: list[dict[str, Any]] = []
+        pending_ids: list[str] = []
+        for ev in pending_uses:
+            if cancel_event is not None and cancel_event.is_set():
+                self.interrupt_session(session_id, session_thread_id=session_thread_id)
+                return False, None
+            rem_for_tool = remaining_fn()
+            tid = str(ev["id"])
+            out_text, is_error = tool_executor(ev, rem_for_tool)
+            if cancel_event is not None and cancel_event.is_set():
+                self.interrupt_session(session_id, session_thread_id=session_thread_id)
+                return False, None
+            result_ev: dict[str, Any] = {
+                "type": "user.tool_result",
+                "tool_use_id": tid,
+                "content": [{"type": "text", "text": str(out_text)}],
+                "is_error": bool(is_error),
+            }
+            if session_thread_id and session_thread_id.strip():
+                result_ev["session_thread_id"] = session_thread_id.strip()
+            tool_results.append(result_ev)
+            pending_ids.append(tid)
+
+        if cancel_event is not None and cancel_event.is_set():
+            self.interrupt_session(session_id, session_thread_id=session_thread_id)
+            return False, None
+        remaining_fn()
+        for prev_ev in collected:
+            prev_id = str(prev_ev.get("id") or "")
+            if prev_id:
+                seen_ids.add(prev_id)
+        tr_req_id = f"loopx_tr_{uuid.uuid4().hex[:14]}"
+        tr_headers: dict[str, str] = {
+            "X-Client-Request-Id": tr_req_id,
+            "X-Request-Id": tr_req_id,
+            **self._model_auth_headers(),
+        }
+        tr_posted = self._request_json(
+            "POST",
+            f"/sessions/{quoted}/events",
+            body={"events": tool_results},
+            extra_headers=tr_headers,
+            deadline=deadline,
+        )
+        submitted_tool_use_ids.update(pending_ids)
+        tr_data = tr_posted.get("data")
+        new_anchor: str | None = None
+        if isinstance(tr_data, list) and tr_data and isinstance(tr_data[0], dict):
+            raw_tr_anchor = tr_data[0].get("id")
+            if isinstance(raw_tr_anchor, str) and raw_tr_anchor.strip():
+                new_anchor = raw_tr_anchor.strip()
+        return True, new_anchor
+
+    def _post_user_message(
+        self,
+        *,
+        quoted: str,
+        text: str,
+        session_thread_id: str | None,
+        deadline: float | None,
+    ) -> str | None:
+        request_id = f"loopx_{uuid.uuid4().hex[:16]}"
+        extra_headers: dict[str, str] = {
+            "X-Client-Request-Id": request_id,
+            "X-Request-Id": request_id,
+            **self._model_auth_headers(),
+        }
+        event_item: dict[str, Any] = {
+            "type": "user.message",
+            "content": [{"type": "text", "text": text}],
+        }
+        if session_thread_id and session_thread_id.strip():
+            event_item["session_thread_id"] = session_thread_id.strip()
+        posted = self._request_json(
+            "POST",
+            f"/sessions/{quoted}/events",
+            body={"events": [event_item]},
+            extra_headers=extra_headers,
+            deadline=deadline,
+        )
+        posted_data = posted.get("data")
+        if isinstance(posted_data, list) and posted_data and isinstance(posted_data[0], dict):
+            raw_anchor = posted_data[0].get("id")
+            if isinstance(raw_anchor, str) and raw_anchor.strip():
+                return raw_anchor.strip()
+        return None
+
+    def _consume_polled_events(
+        self,
+        recent_events: Sequence[dict[str, Any]],
+        *,
+        seen_ids: set[str],
+        emitted_ids: set[str],
+        anchor_event_id: str | None,
+        anchor_seen: bool,
+        collected: list[dict[str, Any]],
+        on_event: Callable[[dict[str, Any]], None] | None,
+        tool_use_by_id: dict[str, dict[str, Any]],
+        submitted_tool_use_ids: set[str],
+    ) -> tuple[bool, bool, list[str], bool]:
+        requires_action_ids: list[str] = []
+        saw_non_action_terminal = False
+        terminal_seen = False
+        for item in recent_events:
+            ev_id = str(item.get("id") or "")
+            if ev_id and ev_id in seen_ids:
+                continue
+            if anchor_event_id and ev_id == anchor_event_id:
+                anchor_seen = True
+            elif anchor_event_id is None and str(item.get("type") or "").strip() == "user.message":
+                anchor_seen = True
+            if ev_id and ev_id in emitted_ids:
+                continue
+            if ev_id:
+                emitted_ids.add(ev_id)
+            if not anchor_seen:
+                continue
+            collected.append(item)
+            if on_event is not None:
+                on_event(item)
+            ev_type = str(item.get("type") or "").strip()
+            if ev_type == "agent.tool_use" and ev_id:
+                tool_use_by_id[ev_id] = item
+            if ev_type in _TERMINAL_TURN_EVENT_TYPES:
+                terminal_seen = True
+                if not self._collect_requires_action_ids(
+                    item,
+                    submitted_ids=submitted_tool_use_ids,
+                    target_ids=requires_action_ids,
+                ):
+                    saw_non_action_terminal = True
+        return anchor_seen, terminal_seen, requires_action_ids, saw_non_action_terminal
+
     def send_turn_events(
         self,
         *,
@@ -594,74 +809,26 @@ class ArkMaHttpClient:
                 return None
             rem = deadline - time.monotonic()
             if rem <= 0:
+                if tool_executor is not None:
+                    self.interrupt_session(session_id, session_thread_id=session_thread_id)
                 raise ArkMaClientError(
                     "Ark MA HTTP session events send exceeded timeout_seconds",
                     failure_kind="executor_timeout",
                 )
             return rem
 
-        prior_events = self._list_session_events(
+        seen_ids, latest_prior_id = self._prepare_prior_events(
             session_id,
-            limit=5,
-            max_pages=1,
+            session_thread_id=session_thread_id,
+            deadline=deadline,
+            clear_stale_requires_action=tool_executor is not None,
+        )
+        anchor_event_id = self._post_user_message(
+            quoted=quoted,
+            text=text,
+            session_thread_id=session_thread_id,
             deadline=deadline,
         )
-        if tool_executor is not None and self._latest_event_is_requires_action(prior_events):
-            if self.interrupt_session(
-                session_id,
-                session_thread_id=session_thread_id,
-                timeout_seconds=min(5.0, remaining() or 5.0),
-            ):
-                rem_wait = remaining()
-                if rem_wait is None or rem_wait > 0.2:
-                    time.sleep(min(0.25, rem_wait) if rem_wait is not None else 0.25)
-                prior_events = self._list_session_events(
-                    session_id,
-                    limit=5,
-                    max_pages=1,
-                    deadline=deadline,
-                )
-        seen_ids: set[str] = {
-            str(item.get("id")) for item in prior_events if isinstance(item.get("id"), str) and item.get("id")
-        }
-        latest_prior_id: str | None = None
-        if prior_events:
-            # prior_events was fetched with order=desc; if chronological reverse occurred, newest is last,
-            # otherwise newest is first (when timestamps were absent).
-            first_ts = str(prior_events[0].get("created_at") or "")
-            last_ts = str(prior_events[-1].get("created_at") or "")
-            if len(prior_events) >= 2 and first_ts and last_ts and first_ts <= last_ts:
-                raw_latest = prior_events[-1].get("id")
-            else:
-                raw_latest = prior_events[0].get("id")
-            if isinstance(raw_latest, str) and raw_latest.strip():
-                latest_prior_id = raw_latest.strip()
-
-        request_id = f"loopx_{uuid.uuid4().hex[:16]}"
-        extra_headers: dict[str, str] = {
-            "X-Client-Request-Id": request_id,
-            "X-Request-Id": request_id,
-            **self._model_auth_headers(),
-        }
-        event_item: dict[str, Any] = {
-            "type": "user.message",
-            "content": [{"type": "text", "text": text}],
-        }
-        if session_thread_id and session_thread_id.strip():
-            event_item["session_thread_id"] = session_thread_id.strip()
-        posted = self._request_json(
-            "POST",
-            f"/sessions/{quoted}/events",
-            body={"events": [event_item]},
-            extra_headers=extra_headers,
-            deadline=deadline,
-        )
-        posted_data = posted.get("data")
-        anchor_event_id: str | None = None
-        if isinstance(posted_data, list) and posted_data and isinstance(posted_data[0], dict):
-            raw_anchor = posted_data[0].get("id")
-            if isinstance(raw_anchor, str) and raw_anchor.strip():
-                anchor_event_id = raw_anchor.strip()
 
         collected: list[dict[str, Any]] = []
         emitted_ids: set[str] = set()
@@ -691,118 +858,50 @@ class ArkMaHttpClient:
                 if tool_executor is not None and exc.failure_kind == "executor_timeout":
                     self.interrupt_session(session_id, session_thread_id=session_thread_id)
                 raise
-            requires_action_ids: list[str] = []
-            saw_non_action_terminal = False
-            for item in recent_events:
-                ev_id = str(item.get("id") or "")
-                if ev_id and ev_id in seen_ids:
-                    continue
-                if anchor_event_id and ev_id == anchor_event_id:
-                    anchor_seen = True
-                elif anchor_event_id is None and str(item.get("type") or "").strip() == "user.message":
-                    anchor_seen = True
-                if ev_id and ev_id in emitted_ids:
-                    continue
-                if ev_id:
-                    emitted_ids.add(ev_id)
-                if not anchor_seen:
-                    continue
-                collected.append(item)
-                if on_event is not None:
-                    on_event(item)
-                ev_type = str(item.get("type") or "").strip()
-                if ev_type == "agent.tool_use" and ev_id:
-                    tool_use_by_id[ev_id] = item
-                if ev_type in _TERMINAL_TURN_EVENT_TYPES:
-                    terminal_seen = True
-                    reason = item.get("stop_reason")
-                    if (
-                        ev_type in {"session.status_idle", "session.thread_status_idle"}
-                        and isinstance(reason, Mapping)
-                        and str(reason.get("type") or "").strip() == "requires_action"
-                        and isinstance(reason.get("event_ids"), list)
-                    ):
-                        for raw_tid in reason["event_ids"]:
-                            if isinstance(raw_tid, str):
-                                clean_tid = raw_tid.strip()
-                                if clean_tid and clean_tid not in submitted_tool_use_ids and clean_tid not in requires_action_ids:
-                                    requires_action_ids.append(clean_tid)
-                    else:
-                        saw_non_action_terminal = True
+            anchor_seen, batch_terminal, requires_action_ids, saw_non_action_terminal = (
+                self._consume_polled_events(
+                    recent_events,
+                    seen_ids=seen_ids,
+                    emitted_ids=emitted_ids,
+                    anchor_event_id=anchor_event_id,
+                    anchor_seen=anchor_seen,
+                    collected=collected,
+                    on_event=on_event,
+                    tool_use_by_id=tool_use_by_id,
+                    submitted_tool_use_ids=submitted_tool_use_ids,
+                )
+            )
+            terminal_seen = terminal_seen or batch_terminal
             if requires_action_ids and not saw_non_action_terminal and tool_executor is not None:
                 if tool_rounds >= max(1, max_tool_rounds):
                     raise ArkMaClientError(
                         f"Ark MA self-hosted tool continuation exceeded max_tool_rounds ({max_tool_rounds})",
                         failure_kind="contract_rejected",
                     )
-                pending_uses: list[dict[str, Any]] = []
-                blocked_by_permission = False
-                for tid in requires_action_ids:
-                    ev = tool_use_by_id.get(tid)
-                    if ev is None:
-                        continue
-                    if str(ev.get("evaluated_permission") or "").strip().lower() == "ask":
-                        blocked_by_permission = True
-                        break
-                    pending_uses.append(ev)
-                if blocked_by_permission or not pending_uses:
-                    return collected
-                tool_results: list[dict[str, Any]] = []
-                for ev in pending_uses:
-                    if cancel_event is not None and cancel_event.is_set():
-                        self.interrupt_session(session_id, session_thread_id=session_thread_id)
-                        return collected
-                    try:
-                        rem_for_tool = remaining()
-                    except ArkMaClientError as exc:
-                        if exc.failure_kind == "executor_timeout":
-                            self.interrupt_session(session_id, session_thread_id=session_thread_id)
-                        raise
-                    tid = str(ev["id"])
-                    out_text, is_error = tool_executor(ev, rem_for_tool)
-                    result_ev: dict[str, Any] = {
-                        "type": "user.tool_result",
-                        "tool_use_id": tid,
-                        "content": [{"type": "text", "text": str(out_text)}],
-                        "is_error": bool(is_error),
-                    }
-                    if session_thread_id and session_thread_id.strip():
-                        result_ev["session_thread_id"] = session_thread_id.strip()
-                    tool_results.append(result_ev)
-                    submitted_tool_use_ids.add(tid)
-                for prev_ev in collected:
-                    prev_id = str(prev_ev.get("id") or "")
-                    if prev_id:
-                        seen_ids.add(prev_id)
-                tr_req_id = f"loopx_tr_{uuid.uuid4().hex[:14]}"
-                tr_headers: dict[str, str] = {
-                    "X-Client-Request-Id": tr_req_id,
-                    "X-Request-Id": tr_req_id,
-                    **self._model_auth_headers(),
-                }
-                tr_posted = self._request_json(
-                    "POST",
-                    f"/sessions/{quoted}/events",
-                    body={"events": tool_results},
-                    extra_headers=tr_headers,
+                resumed, new_anchor = self._execute_requires_action_round(
+                    session_id=session_id,
+                    quoted=quoted,
+                    session_thread_id=session_thread_id,
+                    requires_action_ids=requires_action_ids,
+                    tool_use_by_id=tool_use_by_id,
+                    submitted_tool_use_ids=submitted_tool_use_ids,
+                    collected=collected,
+                    seen_ids=seen_ids,
+                    tool_executor=tool_executor,
+                    cancel_event=cancel_event,
                     deadline=deadline,
+                    remaining_fn=remaining,
                 )
-                tr_data = tr_posted.get("data")
-                if isinstance(tr_data, list) and tr_data and isinstance(tr_data[0], dict):
-                    raw_tr_anchor = tr_data[0].get("id")
-                    if isinstance(raw_tr_anchor, str) and raw_tr_anchor.strip():
-                        anchor_event_id = raw_tr_anchor.strip()
-                        anchor_seen = False
+                if not resumed:
+                    return collected
+                if new_anchor:
+                    anchor_event_id = new_anchor
+                    anchor_seen = False
                 tool_rounds += 1
                 terminal_seen = False
                 continue
             if terminal_seen:
-                try:
-                    remaining()
-                except ArkMaClientError as exc:
-                    if tool_executor is not None and exc.failure_kind == "executor_timeout":
-                        self.interrupt_session(session_id, session_thread_id=session_thread_id)
-                    raise
+                remaining()
                 return collected
             try:
                 session_state = self._request_json(
@@ -819,21 +918,11 @@ class ArkMaHttpClient:
                 str(ev.get("type") or "").strip() in {"agent.message", "assistant.message", "session.error"}
                 for ev in collected
             ):
-                try:
-                    remaining()
-                except ArkMaClientError as exc:
-                    if tool_executor is not None and exc.failure_kind == "executor_timeout":
-                        self.interrupt_session(session_id, session_thread_id=session_thread_id)
-                    raise
+                remaining()
                 return collected
             if status in {"failed", "error", "terminated", "deleted"}:
                 raise ArkMaClientError(f"Ark MA session entered terminal status '{status}' during turn")
-            try:
-                rem = remaining()
-            except ArkMaClientError as exc:
-                if tool_executor is not None and exc.failure_kind == "executor_timeout":
-                    self.interrupt_session(session_id, session_thread_id=session_thread_id)
-                raise
+            rem = remaining()
             wait_for = min(poll_step, rem) if rem is not None else poll_step
             if cancel_event is not None:
                 if cancel_event.wait(timeout=wait_for):

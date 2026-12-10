@@ -311,3 +311,134 @@ def test_ark_ma_http_client_clears_stale_requires_action_and_respects_timeout_en
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_ark_ma_self_hosted_cancel_during_tool_execution_skips_tool_result_post(tmp_path: Path) -> None:
+    posted_types: list[str] = []
+    events: list[dict[str, Any]] = []
+    post_counter = 0
+    (tmp_path / "sample.txt").write_text("hello-world\n", encoding="utf-8")
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+        def _json(self, code: int, payload: dict[str, Any]) -> None:
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self) -> None:  # noqa: N802
+            parsed = urlparse(self.path)
+            parts = [p for p in parsed.path.split("/") if p]
+            if len(parts) == 4 and parts[:3] == ["api", "v3", "sessions"]:
+                self._json(200, {"id": parts[3], "status": "idle"})
+                return
+            if len(parts) == 5 and parts[:3] == ["api", "v3", "sessions"] and parts[4] == "events":
+                qs = parse_qs(parsed.query)
+                data = list(reversed(events)) if qs.get("order", ["asc"])[0] == "desc" else list(events)
+                limit = int(qs.get("limit", ["50"])[0])
+                self._json(200, {"data": data[:limit], "next_page": None})
+                return
+            self._json(404, {"error": "not found"})
+
+        def do_POST(self) -> None:  # noqa: N802
+            nonlocal post_counter
+            length = int(self.headers.get("Content-Length") or "0")
+            payload = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+            ev0 = payload["events"][0]
+            ev_type = ev0["type"]
+            posted_types.append(ev_type)
+            post_counter += 1
+            seq = post_counter
+            if ev_type == "user.message":
+                uid = f"sevt-u-{seq}"
+                cid = f"call-read-{seq}"
+                events.extend(
+                    [
+                        {"id": uid, "type": "user.message", "content": ev0["content"]},
+                        {
+                            "id": cid,
+                            "type": "agent.tool_use",
+                            "name": "read",
+                            "evaluated_permission": "allow",
+                            "input": {"file_path": "sample.txt"},
+                        },
+                        {
+                            "id": f"sevt-ra-{seq}",
+                            "type": "session.status_idle",
+                            "stop_reason": {"type": "requires_action", "event_ids": [cid]},
+                        },
+                    ]
+                )
+                self._json(200, {"data": [{"id": uid, "type": "user.message"}]})
+                return
+            if ev_type == "user.tool_result":
+                tr_id = f"sevt-tr-{seq}"
+                events.extend(
+                    [
+                        {"id": tr_id, "type": "user.tool_result", "tool_use_id": ev0["tool_use_id"]},
+                        {"id": f"sevt-msg-{seq}", "type": "agent.message", "content": [{"type": "text", "text": "READ_OK"}]},
+                        {"id": f"sevt-done-{seq}", "type": "session.status_idle", "stop_reason": {"type": "end_turn"}},
+                    ]
+                )
+                self._json(200, {"data": [{"id": tr_id, "type": "user.tool_result"}]})
+                return
+            if ev_type == "user.interrupt":
+                int_id = f"sevt-int-{seq}"
+                events.extend(
+                    [
+                        {"id": int_id, "type": "user.interrupt"},
+                        {"id": f"sevt-int-idle-{seq}", "type": "session.status_idle", "stop_reason": {"type": "end_turn"}},
+                    ]
+                )
+                self._json(200, {"data": [{"id": int_id, "type": "user.interrupt"}]})
+                return
+            self._json(404, {"error": "not found"})
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    host, port = server.server_address
+    try:
+        client = ArkMaHttpClient(
+            base_url=f"http://{host}:{port}",
+            api_key_env="ARK_API_KEY",
+            poll_interval_seconds=0.02,
+            environ={"ARK_API_KEY": "plat-secret-123456"},
+        )
+        base_executor = build_workspace_self_hosted_tool_executor(work_dir=tmp_path)
+
+        # Control: normal authorized read submits user.message + user.tool_result once.
+        normal_events = client.send_turn_events(
+            session_id="sesn-cancel",
+            text="read file normally",
+            timeout_seconds=5.0,
+            tool_executor=base_executor,
+        )
+        assert any(ev.get("type") == "agent.message" for ev in normal_events)
+        assert posted_types == ["user.message", "user.tool_result"]
+
+        # Cancelled mid-tool: cancel_event fires while read is running -> ZERO user.tool_result POST, only user.interrupt.
+        posted_types.clear()
+        cancel_event = threading.Event()
+
+        def cancelling_executor(ev: Any, rem: float | None) -> tuple[str, bool]:
+            out = base_executor(ev, rem)
+            cancel_event.set()
+            return out
+
+        client.send_turn_events(
+            session_id="sesn-cancel",
+            text="read file then stop",
+            timeout_seconds=5.0,
+            cancel_event=cancel_event,
+            tool_executor=cancelling_executor,
+        )
+        assert posted_types == ["user.message", "user.interrupt"]
+    finally:
+        server.shutdown()
+        server.server_close()
