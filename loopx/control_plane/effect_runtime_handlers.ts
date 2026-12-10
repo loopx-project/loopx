@@ -598,6 +598,10 @@ export function createEffectRuntimeHandlers(
       lazyHandler(() => import("./goal_agent_context.ts"), ({evaluateGoalAgentContext}) => (params) => evaluateGoalAgentContext(params)),
     ],
     [
+      "handoff.project_agent_context.project",
+      lazyHandler(() => import("./handoff/project_agent_context_policy.ts"), ({dispatchProjectAgentContextPolicy}) => (params) => dispatchProjectAgentContextPolicy(params)),
+    ],
+    [
       "capability.improvement.inspect",
       lazyHandler(() => import("./capabilities/goal_capability_organization.ts"), ({inspectImprovementPolicy}) => (params) => inspectImprovementPolicy(params.policy)),
     ],
