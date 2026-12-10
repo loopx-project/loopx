@@ -797,6 +797,86 @@ def test_ark_ma_http_client_ignores_prior_history_when_post_omits_anchor_id() ->
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_ark_ma_http_client_aborts_slow_streaming_body_at_wall_deadline() -> None:
+    import time
+    from urllib.parse import parse_qs, urlparse
+
+    post_count = [0]
+    slow_body = json.dumps(
+        {
+            "data": [
+                {"id": "sevt-idle-1", "type": "session.status_idle", "stop_reason": {"type": "end_turn"}},
+                {"id": "sevt-msg-1", "type": "agent.message", "content": [{"type": "text", "text": "slow"}]},
+                {"id": "sevt-u-1", "type": "user.message", "content": [{"type": "text", "text": "hi"}]},
+            ],
+            "next_page": None,
+        }
+    ).encode("utf-8")
+
+    class SlowDripHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+        def do_GET(self) -> None:  # noqa: N802
+            qs = parse_qs(urlparse(self.path).query)
+            limit = int(qs.get("limit", ["50"])[0])
+            if limit <= 5:
+                body = json.dumps({"data": [], "next_page": None}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(slow_body)))
+            self.end_headers()
+            # Drip bytes over ~1.4s total so per-chunk recv is short but total exceeds 0.45s deadline.
+            step = max(1, len(slow_body) // 7)
+            for idx in range(0, len(slow_body), step):
+                try:
+                    self.wfile.write(slow_body[idx : idx + step])
+                    self.wfile.flush()
+                except OSError:
+                    return
+                time.sleep(0.2)
+
+        def do_POST(self) -> None:  # noqa: N802
+            post_count[0] += 1
+            length = int(self.headers.get("Content-Length") or "0")
+            if length:
+                self.rfile.read(length)
+            body = json.dumps({"data": [{"id": "sevt-u-1", "type": "user.message"}]}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), SlowDripHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    host, port = server.server_address
+    try:
+        client = ArkMaHttpClient(
+            base_url=f"http://{host}:{port}",
+            api_key_env="ARK_API_KEY",
+            poll_interval_seconds=0.02,
+            environ={"ARK_API_KEY": "plat-key-secret-abcdef"},
+        )
+        started = time.monotonic()
+        with pytest.raises(ArkMaClientError) as exc_info:
+            client.send_turn_events(session_id="sesn-slow", text="hi", timeout_seconds=0.45)
+        elapsed = time.monotonic() - started
+        assert exc_info.value.failure_kind == "executor_timeout"
+        assert post_count[0] == 1
+        assert elapsed < 0.9, f"slow body read outlived deadline: {elapsed:.3f}s"
+    finally:
+        server.shutdown()
+        server.server_close()
 def test_remote_ark_ma_prompt_uses_inline_provenance_without_local_host_capture_dependency() -> None:
     from loopx.control_plane.turn_driver.ark_ma_turn_host import ARK_MA_REMOTE_DETAIL_READ_INSTRUCTION
     from loopx.control_plane.turn_driver.host_candidate import render_prompt

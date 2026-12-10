@@ -88,6 +88,139 @@ def _redact_secrets(text: str, secrets: Sequence[str]) -> str:
     return cleaned
 
 
+def _response_socket(resp: Any) -> Any:
+    fp = getattr(resp, "fp", None)
+    raw = getattr(fp, "raw", None)
+    sock = getattr(raw, "_sock", None)
+    if sock is not None and hasattr(sock, "settimeout"):
+        return sock
+    if raw is not None and hasattr(raw, "settimeout"):
+        return raw
+    return None
+
+
+def _expected_content_length(resp: Any) -> int | None:
+    headers = getattr(resp, "headers", None)
+    if headers is None or not hasattr(headers, "get"):
+        return None
+    raw_len = headers.get("Content-Length")
+    if raw_len is None:
+        return None
+    try:
+        parsed = int(str(raw_len).strip())
+    except ValueError:
+        return None
+    return parsed if parsed >= 0 else None
+
+
+def _read_response_body_with_deadline(resp: Any, effective_deadline: float | None) -> str:
+    if effective_deadline is None:
+        return resp.read().decode("utf-8", errors="replace")
+    sock = _response_socket(resp)
+    expected_length = _expected_content_length(resp)
+    chunks: list[bytes] = []
+    total_bytes = 0
+    while True:
+        if callable(getattr(resp, "isclosed", None)) and resp.isclosed():
+            break
+        rem = effective_deadline - time.monotonic()
+        if rem <= 0:
+            raise ArkMaClientError(
+                "Ark MA HTTP request exceeded timeout_seconds",
+                failure_kind="executor_timeout",
+            )
+        if sock is not None and getattr(sock, "fileno", lambda: -1)() >= 0:
+            try:
+                sock.settimeout(max(0.01, rem))
+            except OSError:
+                pass
+        read_one = getattr(resp, "read1", None)
+        if callable(read_one):
+            chunk = read_one(65536)
+        else:
+            try:
+                chunk = resp.read(65536)
+            except TypeError:
+                chunk = resp.read()
+                if chunk:
+                    chunks.append(chunk)
+                    total_bytes += len(chunk)
+                break
+        if not chunk:
+            break
+        chunks.append(chunk)
+        total_bytes += len(chunk)
+        if expected_length is not None and total_bytes >= expected_length:
+            break
+    body = b"".join(chunks)
+    if effective_deadline - time.monotonic() <= 0:
+        raise ArkMaClientError(
+            "Ark MA HTTP request exceeded timeout_seconds",
+            failure_kind="executor_timeout",
+        )
+    if expected_length is not None and len(body) < expected_length:
+        raise http.client.IncompleteRead(body, expected_length - len(body))
+    return body.decode("utf-8", errors="replace")
+
+
+def _next_events_page_cursor(
+    page: Mapping[str, Any],
+    last_id: str | None,
+) -> tuple[str, str | None]:
+    next_page = page.get("next_page")
+    if isinstance(next_page, str) and next_page.strip():
+        return "page", next_page.strip()
+    if page.get("has_more"):
+        raw_next = page.get("next_cursor") or page.get("last_id") or last_id
+        if isinstance(raw_next, str) and raw_next.strip():
+            return "after", raw_next.strip()
+    return "page", None
+
+
+def _is_descending_by_timestamp(events: Sequence[Mapping[str, Any]], *, default: bool) -> bool:
+    first_ts = str(events[0].get("created_at") or "")
+    last_ts = str(events[-1].get("created_at") or "")
+    if first_ts and last_ts and first_ts != last_ts:
+        return first_ts > last_ts
+    return default
+
+
+def _slice_session_events_window(
+    events: list[dict[str, Any]],
+    *,
+    stop_set: set[str],
+    latest_prior_id: str | None,
+    anchor_event_id: str | None,
+) -> list[dict[str, Any]]:
+    if len(events) == 1 and latest_prior_id and str(events[0].get("id") or "") == latest_prior_id:
+        return []
+    if len(events) < 2:
+        return events
+    if anchor_event_id:
+        idx_a = next((i for i, item in enumerate(events) if str(item.get("id") or "") == anchor_event_id), None)
+        if idx_a is None:
+            return events
+        idx_s = next((i for i, item in enumerate(events) if str(item.get("id") or "") in stop_set), None)
+        is_desc = (idx_a < idx_s) if idx_s is not None else (idx_a > 0)
+        if is_desc:
+            events.reverse()
+            idx_a = len(events) - 1 - idx_a
+        return events[idx_a:]
+    if latest_prior_id:
+        idx_p = next((i for i, item in enumerate(events) if str(item.get("id") or "") == latest_prior_id), None)
+        if idx_p is None:
+            return []
+        other_prior = next(
+            (i for i, item in enumerate(events) if i != idx_p and str(item.get("id") or "") in stop_set),
+            None,
+        )
+        is_desc = (idx_p < other_prior) if other_prior is not None else _is_descending_by_timestamp(events, default=True)
+        return list(reversed(events[:idx_p])) if is_desc else events[idx_p + 1 :]
+    if _is_descending_by_timestamp(events, default=False):
+        events.reverse()
+    return events
+
+
 @dataclass(frozen=True)
 class ArkMaHttpClient:
     """Direct HTTPS client for Ark Managed Agent sessions with per-request BYOK header pass-through."""
@@ -181,12 +314,7 @@ class ArkMaHttpClient:
             req = urllib.request.Request(url, data=data, headers=headers, method=method)
             try:
                 with urllib.request.urlopen(req, timeout=max(0.1, socket_timeout)) as resp:
-                    raw = resp.read().decode("utf-8", errors="replace")
-                if effective_deadline is not None and effective_deadline - time.monotonic() <= 0:
-                    raise ArkMaClientError(
-                        "Ark MA HTTP request exceeded timeout_seconds",
-                        failure_kind="executor_timeout",
-                    )
+                    raw = _read_response_body_with_deadline(resp, effective_deadline)
                 break
             except urllib.error.HTTPError as exc:
                 detail = _redact_secrets(
@@ -353,74 +481,17 @@ class ArkMaHttpClient:
                             hit_boundary = True
             if hit_boundary:
                 break
-            next_page = page.get("next_page")
-            if isinstance(next_page, str) and next_page.strip():
-                cursor_param = "page"
-                next_cursor = next_page.strip()
-            elif page.get("has_more"):
-                cursor_param = "after"
-                raw_next = page.get("next_cursor") or page.get("last_id") or last_id
-                next_cursor = str(raw_next).strip() if isinstance(raw_next, str) and raw_next.strip() else None
-            else:
-                next_cursor = None
+            cursor_param, next_cursor = _next_events_page_cursor(page, last_id)
             if not next_cursor or added == 0 or next_cursor in seen_page_tokens:
                 break
             seen_page_tokens.add(next_cursor)
             cursor = next_cursor
-        if len(events) >= 2:
-            if anchor_event_id:
-                idx_a = next(
-                    (i for i, item in enumerate(events) if str(item.get("id") or "") == anchor_event_id),
-                    None,
-                )
-                idx_s = next(
-                    (i for i, item in enumerate(events) if str(item.get("id") or "") in stop_set),
-                    None,
-                )
-                if idx_a is not None:
-                    is_desc = (idx_a < idx_s) if idx_s is not None else (idx_a > 0)
-                    if is_desc:
-                        events.reverse()
-                        idx_a = len(events) - 1 - idx_a
-                    events = events[idx_a:]
-            elif latest_prior_id:
-                idx_p = next(
-                    (i for i, item in enumerate(events) if str(item.get("id") or "") == latest_prior_id),
-                    None,
-                )
-                if idx_p is None:
-                    # Could not locate the pre-send boundary in this scan; avoid misattributing older events.
-                    return []
-                # Determine ordering using another prior event if present, else timestamps, else assume desc.
-                other_prior_idx = next(
-                    (
-                        i
-                        for i, item in enumerate(events)
-                        if i != idx_p and str(item.get("id") or "") in stop_set
-                    ),
-                    None,
-                )
-                if other_prior_idx is not None:
-                    is_desc = idx_p < other_prior_idx
-                else:
-                    first_ts = str(events[0].get("created_at") or "")
-                    last_ts = str(events[-1].get("created_at") or "")
-                    if first_ts and last_ts and first_ts != last_ts:
-                        is_desc = first_ts > last_ts
-                    else:
-                        is_desc = True
-                if is_desc:
-                    events = list(reversed(events[:idx_p]))
-                else:
-                    events = events[idx_p + 1 :]
-            else:
-                first_ts = str(events[0].get("created_at") or "")
-                last_ts = str(events[-1].get("created_at") or "")
-                if first_ts and last_ts and first_ts > last_ts:
-                    events.reverse()
-        elif len(events) == 1 and latest_prior_id and str(events[0].get("id") or "") == latest_prior_id:
-            return []
-        return events
+        return _slice_session_events_window(
+            events,
+            stop_set=stop_set,
+            latest_prior_id=latest_prior_id,
+            anchor_event_id=anchor_event_id,
+        )
 
     def send_turn_events(
         self,
