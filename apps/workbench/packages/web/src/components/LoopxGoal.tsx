@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import '../loopx/loopx.css';
-import { defaultGoalPermission, fetchGoalBar, fetchGoalCapabilities, fetchGoalWorkspaces, LoopxError, permissionCopy, previewGoal, statusWord,
+import { defaultGoalPermission, fetchGoalBar, fetchGoalCapabilities, fetchGoalWorkspaces, LoopxError, permissionCopy, previewGoal, selectableGoalWorkspaces, statusWord,
   type GoalAgentCapability, type GoalBarRead, type GoalBinding, type GoalPermission, type GoalPreview, type GoalWorkspace } from '../loopx/launch';
 import { t } from '../i18n';
 import { Dialog } from './Dialog';
@@ -112,7 +112,8 @@ export function GoalConfirm({ api, token, agent: draftAgent, agentLabel, cwd: dr
     fetchGoalWorkspaces(token, controller.signal).then(list => {
       if (controller.signal.aborted) return;
       setWorkspaces(list);
-      if (!(prefill?.initialCwd ?? draftCwd)) setCwd(current => current || list.find(w => w.path)?.path || '');
+      const selectable = selectableGoalWorkspaces(list);
+      if (!(prefill?.initialCwd ?? draftCwd)) setCwd(current => current || selectable[0]?.path || '');
     }, () => undefined);
     return () => controller.abort();
   }, [token, draftCwd, prefill?.initialCwd]);
@@ -200,6 +201,7 @@ export function GoalConfirm({ api, token, agent: draftAgent, agentLabel, cwd: dr
     onCreated(done.threadId, done.scheduleError);
   };
   const error = currentReview?.error;
+  const selectableWorkspaces = selectableGoalWorkspaces(workspaces);
   const activeModelLabel = activeModelOption?.label ?? selectedModel ?? t('loopx.goal.modelDefault');
   const showModelRow = models.length > 0 || Boolean(selectedModel);
   return <Dialog title={t('loopx.goal.createTitle')} confirmLabel={creating ? t('loopx.goal.creating') : t('loopx.goal.createGo')}
@@ -246,8 +248,8 @@ export function GoalConfirm({ api, token, agent: draftAgent, agentLabel, cwd: dr
           </>}
           <dt>{t('loopx.goal.permission')}</dt><dd><GoalPermissionPicker disabled={creating} capability={capability} value={permission} onChange={setPermission} /></dd>
           <dt>{t('loopx.goal.workspace')}</dt><dd className="goal-confirm-workspace-row"><label className="goal-confirm-field"><span className="sr-only">{t('loopx.goal.workspace')}</span><input value={cwd} onChange={e => setCwd(e.target.value)} /></label>
-            {!!workspaces.filter(w => w.path).length && <Popover disabled={creating} label={t('loopx.goal.workspace')} triggerLabel={t('loopx.goal.chooseWorkspace')} trigger={t('loopx.goal.chooseWorkspace')} triggerClassName="goal-confirm-select">
-              {close => workspaces.filter(w => w.path).map(w => <button type="button" className="pop-item" role="menuitemradio" aria-checked={w.path === cwd} disabled={creating} key={w.ref} title={w.path!} onClick={() => { setCwd(w.path!); close(); }}>{w.title}</button>)}
+            {!!selectableWorkspaces.length && <Popover disabled={creating} label={t('loopx.goal.workspace')} triggerLabel={t('loopx.goal.chooseWorkspace')} trigger={t('loopx.goal.chooseWorkspace')} triggerClassName="goal-confirm-select">
+              {close => selectableWorkspaces.map(w => <button type="button" className="pop-item" role="menuitemradio" aria-checked={w.path === cwd} disabled={creating} key={w.ref} title={w.path!} onClick={() => { setCwd(w.path!); close(); }}>{w.title}</button>)}
             </Popover>}
           </dd>
         </dl>

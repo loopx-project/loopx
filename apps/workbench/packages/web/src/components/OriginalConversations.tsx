@@ -129,7 +129,7 @@ function AgentConversations({ goalId, agentId, token, binding, directReader, act
   const [controlError, setControlError] = useState<string | null>(null);
   const [executors, setExecutors] = useState<ManagedExecutorOption[]>([]);
   const [selectedExecutor, setSelectedExecutor] = useState('');
-  const [autoContinueOnStart, setAutoContinueOnStart] = useState(false);
+  const [autoContinueOnStart, setAutoContinueOnStart] = useState(true);
   const [launching, setLaunching] = useState(false);
   const [launchError, setLaunchError] = useState<string | null>(null);
 

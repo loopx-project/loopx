@@ -123,9 +123,16 @@ export const fetchGoalCapabilities = (token: string | undefined, signal?: AbortS
   call<{ agents: GoalAgentCapability[] }>(token, '/api/loopx/capabilities', undefined, signal).then((r) => r.agents);
 
 /** The directories the core lets a Goal be created in; `path` is where that is here, null when this machine cannot tell. */
-export interface GoalWorkspace { ref: string; title: string; path: string | null }
+export interface GoalWorkspace { ref: string; title: string; path: string | null; granted?: boolean }
 export const fetchGoalWorkspaces = (token: string | undefined, signal?: AbortSignal) =>
   call<{ workspaces: GoalWorkspace[] }>(token, '/api/loopx/workspaces', undefined, signal).then((r) => r.workspaces);
+
+/** Prefer Core-granted directories with a local path so the picker never offers ungranted local roots that preview rejects. */
+export function selectableGoalWorkspaces(workspaces: readonly GoalWorkspace[]): GoalWorkspace[] {
+  const withPath = workspaces.filter((w) => Boolean(w.path));
+  const coreGranted = withPath.filter((w) => w.granted === true);
+  return coreGranted.length > 0 ? coreGranted : withPath;
+}
 
 export interface LaunchInput { agent: string; cwd: string; permission: GoalPermission; objective: string; title?: string; completion?: string; boundary?: string }
 export const previewGoal = (token: string | undefined, input: LaunchInput, signal?: AbortSignal) =>

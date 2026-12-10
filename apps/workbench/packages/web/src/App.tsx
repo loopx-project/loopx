@@ -4884,7 +4884,13 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
                   <h2>{t('mainConv.emptyHeadingShort')}</h2>
                   <LoopStarters api={api} cwd={draftCwd} token={token} agent={draftAgent} model={draftModel} effort={draftEffort}
                     permissionFor={prefill => prefill.initialPermission && goalCap?.permissions.find(p => p.id === prefill.initialPermission)?.available ? prefill.initialPermission : draftGoalLevel}
-                    onCreated={created => { setCreatedLoop({ ...created, nonce: Date.now() }); goalsChanged(); }}
+                    onCreated={created => {
+                      setCreatedLoop({ ...created, nonce: Date.now() });
+                      setDraftMain(false);
+                      setSelectedId(created.threadId);
+                      setView('thread');
+                      goalsChanged();
+                    }}
                     onCustomize={prefill => setPendingGoal({ ...prefill, resolve: () => undefined, reject: () => undefined })} />
                 </>
               ) : (

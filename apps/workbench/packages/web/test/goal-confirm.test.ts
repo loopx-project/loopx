@@ -214,3 +214,19 @@ test('isWorkspaceGrantError treats Core invalid_action_preview workspace root re
     false,
   );
 });
+
+test('selectableGoalWorkspaces keeps only Core-granted directories when granted metadata is present', async () => {
+  const { selectableGoalWorkspaces } = await import('../src/loopx/launch.js');
+  const mixed = [
+    { ref: 'ws-core', title: 'loopx-core', path: '/workspace/loopx', granted: true },
+    { ref: 'ws-null', title: 'remote-only', path: null, granted: true },
+    { ref: 'ws-local', title: 'personal', path: '/workspace/personal', granted: false },
+  ];
+  assert.deepEqual(selectableGoalWorkspaces(mixed).map(w => w.ref), ['ws-core']);
+  // Legacy daemon without granted field preserves all path-bearing entries.
+  const legacy = [
+    { ref: 'ws-a', title: 'a', path: '/workspace/a' },
+    { ref: 'ws-b', title: 'b', path: null },
+  ];
+  assert.deepEqual(selectableGoalWorkspaces(legacy).map(w => w.ref), ['ws-a']);
+});
