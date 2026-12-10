@@ -92,6 +92,19 @@ test("managed OAR agy-cli sessions admit oar host and reject unsupported runtime
   assert.equal(admitted.host, "oar");
   assert.deepEqual(admitted.actor, actor);
   assert.equal(admitted.observation_only, false);
+  // Pi and OpenCode managed OAR sessions share the exact same fail-closed oar host admission.
+  for (const endpoint of ["pi", "opencode"]) {
+    const endpointSession = {...oarSession, agent_id: endpoint, executor_endpoint_id: endpoint};
+    assert.deepEqual(
+      admitManagedSessionIdentity({goal, goal_active: true, workspace_path: "/workspace", managed_agent_id: "writer", session: endpointSession}),
+      identity,
+    );
+    const endpointAdmitted = admitManagedSessionTurn({
+      goal, goal_active: true, session: endpointSession, request: oarRequest, queued_turn_count: 0,
+    });
+    assert.equal(endpointAdmitted.host, "oar");
+    assert.equal(endpointAdmitted.observation_only, false);
+  }
   // Fail-closed: OAR session rejects codex-app-server host and Codex session rejects oar host.
   assert.throws(() => admitManagedSessionTurn({
     goal, goal_active: true, session: oarSession, request: {...oarRequest, host: "codex-app-server"}, queued_turn_count: 0,

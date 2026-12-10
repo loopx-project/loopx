@@ -426,7 +426,8 @@ function admitReportSelectionRecovery(params: JsonObject, request: JsonObject, s
   }
 }
 
-const OAR_MANAGED_AGENT_ENDPOINTS = new Set(["agy-cli"]);
+const OAR_MANAGED_AGENT_ENDPOINTS = new Set(["agy-cli", "pi", "opencode"]);
+const OAR_MANAGED_RUNTIME_IDS = new Set(["antigravity", "pi", "opencode"]);
 
 function managedSessionHostForSession(session: JsonObject): "codex-app-server" | "oar" | "ark-managed-agent" | null {
   if (
@@ -1901,8 +1902,10 @@ export function canonicalNativeTaskSandboxPolicy(params: JsonObject): JsonObject
     // unrestricted_explicit and authority.normal_delivery_allowed === true, grant
     // workspace_write unless the Goal boundary explicitly sets write_scope: [] read-only
     // or the active lease restricts write_scopes to a narrower non-wildcard scope.
-    if (params.oar_runtime_id !== "antigravity") {
-      throw new EffectRuntimeRequestError("native OAR host policy requires antigravity unrestricted_explicit runtime");
+    if (typeof params.oar_runtime_id !== "string" || !OAR_MANAGED_RUNTIME_IDS.has(params.oar_runtime_id)) {
+      throw new EffectRuntimeRequestError(
+        "native OAR host policy requires an authorized unrestricted_explicit runtime (antigravity, pi, or opencode)",
+      );
     }
     const lease = requireJsonObject(params.task_lease, "current original Task write lease");
     if (lease.schema_version !== "task_lease_v0" || lease.status !== "active"
@@ -1922,7 +1925,7 @@ export function canonicalNativeTaskSandboxPolicy(params: JsonObject): JsonObject
     return {
       type: "unrestricted_explicit",
       permissionMode: "unrestricted_explicit",
-      oarRuntimeId: "antigravity",
+      oarRuntimeId: params.oar_runtime_id,
       sandboxEnforced: false,
       readOnlyEnforced: false,
       workspacePath: workspace,

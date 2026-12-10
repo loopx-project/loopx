@@ -107,7 +107,14 @@ export function isBinding(value: unknown): value is LoopxBinding {
  * catalog. The hub runs the conversation itself (open_session=false), so the core only needs the
  * endpoint registered, not live. Anything else cannot start a Goal conversation.
  */
-const GOAL_AGENTS: Record<string, string> = { codex: 'codex', claude: 'claude-code', agy: 'antigravity', dsh: 'dsh' };
+const GOAL_AGENTS: Record<string, string> = {
+  codex: 'codex',
+  claude: 'claude-code',
+  agy: 'antigravity',
+  dsh: 'dsh',
+  pi: 'pi',
+  opencode: 'opencode',
+};
 export function goalAgentFor(adapterId: string): string | null {
   return GOAL_AGENTS[adapterId] ?? null;
 }
