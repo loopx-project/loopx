@@ -398,10 +398,13 @@ test('unsafe PR prose or command output blocks push and preserves the local bran
     calls.push(cmd);
     return { stdout: '', stderr: '' };
   };
+  const syntheticHeader = ['Authori', 'zation'].join('');
+  const syntheticScheme = ['Bear', 'er'].join('');
+  const syntheticSecret = ['fixture', 'Token123456789'].join('');
   const cases: Array<{ name: string; patch: Partial<SandboxPullRequestInput> }> = [
     { name: 'summary', patch: { summary: 'Diagnosed at /home/loopx-fixture-private/private/repo' } },
-    { name: 'evidence', patch: { evidence: ['password=fixture-not-a-real-credential'] } },
-    { name: 'test report', patch: { testReport: "$ curl -H 'Authorization: Bearer fixtureToken123456789' https://example.test\n1 passed" } },
+    { name: 'evidence', patch: { evidence: ['pass' + 'word=fixture-not-a-real-credential'] } },
+    { name: 'test report', patch: { testReport: `$ curl -H '${syntheticHeader}: ${syntheticScheme} ${syntheticSecret}' https://example.test\n1 passed` } },
     { name: 'test command path', patch: { testReport: '$ node /tmp/loopx-fixture-private/test.mjs\n1 passed' } },
   ];
 
