@@ -18,6 +18,7 @@ def _run_cli(repo_root: Path, home_dir: Path, *args: str) -> tuple[int, dict[str
         text=True,
         check=False,
     )
+    assert proc.stdout.strip(), f"CLI emitted empty stdout (rc={proc.returncode}): {proc.stderr}"
     payload = json.loads(proc.stdout)
     return proc.returncode, payload
 
@@ -630,3 +631,230 @@ def test_cli_strict_inequality_batch_parity_and_metric_redefinition_fresh_histor
     assert len(final_metric["superseded_revisions"]) == 1
     assert final_metric["superseded_revisions"][0]["unit"] == "ms"
     assert final_metric["superseded_revisions"][0]["ratchet"]["best_value"] == 9.0
+
+
+def test_cli_run_tree_auto_bootstrap_executable_leaves_mounted_pack_attestation_and_no_harm_guidance(
+    tmp_path: Path,
+) -> None:
+    import sys
+
+    from loopx.control_plane.goals.acceptance_observation import build_goal_acceptance_observation
+
+    repo_root = Path(__file__).resolve().parents[2]
+    home = tmp_path / "home"
+    project = tmp_path / "project"
+    ext_repo = tmp_path / "private-verify-trees"
+    home.mkdir()
+    project.mkdir()
+    ext_repo.mkdir()
+    runtime = home / ".loopx"
+    registry = project / ".loopx" / "registry.json"
+    base_opts = ("--registry", str(registry), "--runtime-root", str(runtime))
+
+    # Build a synthetic mounted L2 external pack with a real scripts/run_verify_tree_pack.py emitting signed receipts
+    pack_dir = ext_repo / "packs" / "ext-core-deep" / "suites"
+    pack_dir.mkdir(parents=True)
+    suite_bytes = b"def test_ok():\n    assert True\n"
+    (pack_dir / "test_ok_tree.py").write_bytes(suite_bytes)
+    manifest_bytes = json.dumps(
+        {
+            "schema_version": "verify_tree_pack_manifest_v0",
+            "pack_id": "ext-core-deep",
+            "tier": "L2_private_deep",
+            "suites": [
+                {
+                    "id": "ok_invariants",
+                    "domain": "control_plane",
+                    "path": "suites/test_ok_tree.py",
+                    "sha256": hashlib.sha256(suite_bytes).hexdigest(),
+                    "lines": 2,
+                }
+            ],
+        }
+    ).encode("utf-8")
+    (ext_repo / "packs" / "ext-core-deep" / "manifest.json").write_bytes(manifest_bytes)
+    manifest_sha = hashlib.sha256(manifest_bytes).hexdigest()
+    scripts_dir = ext_repo / "scripts"
+    scripts_dir.mkdir()
+    (scripts_dir / "run_verify_tree_pack.py").write_text(
+        "\n".join(
+            [
+                "import argparse, hashlib, json",
+                "from pathlib import Path",
+                "p = argparse.ArgumentParser()",
+                "p.add_argument('--core-repo', required=True)",
+                "p.add_argument('--pack', required=True)",
+                "p.add_argument('--attestation-out', required=True)",
+                "p.add_argument('--suite')",
+                "a = p.parse_args()",
+                "payload = {",
+                "  'schema_version': 'held_out_verify_tree_attestation_v0',",
+                "  'pack_id': a.pack,",
+                "  'tier': 'L2_private_deep',",
+                "  'candidate_core_sha': 'a' * 40,",
+                "  'pinned_tree_sha': 'b' * 40,",
+                f"  'manifest_sha256': {manifest_sha!r},",
+                "  'passed_count': 3,",
+                "  'failed_count': 0,",
+                "  'skipped_count': 0,",
+                "  'exit_code': 0,",
+                "  'generated_at': '2026-12-10T12:00:00+00:00',",
+                "}",
+                "canon = json.dumps(payload, sort_keys=True, separators=(',', ':')).encode('utf-8')",
+                "payload['attestation_sha256'] = hashlib.sha256(canon).hexdigest()",
+                "Path(a.attestation_out).write_text(json.dumps(payload), encoding='utf-8')",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    code, boot = _run_cli(
+        repo_root, home, *base_opts, "bootstrap",
+        "--project", str(project), "--goal-id", "run-tree-goal",
+        "--objective", "Reduce query latency < 15ms",
+    )
+    assert code == 0, boot
+    code, reg = _run_cli(
+        repo_root, home, *base_opts, "register-agent",
+        "--goal-id", "run-tree-goal", "--agent-id", "solver", "--execute",
+    )
+    assert code == 0, reg
+
+    mc_doc = tmp_path / "mc_run.json"
+    mc_doc.write_text(
+        json.dumps(
+            {
+                "schema_version": "verify_tree_packs_machine_configuration_v0",
+                "packs": [
+                    {
+                        "pack_id": "ext-core-deep",
+                        "repository": "example-org/private-verify-trees",
+                        "local_path": str(ext_repo),
+                        "access_mode": "read_only",
+                        "tiers": ["L2_private_deep"],
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    code, prev = _run_cli(
+        repo_root, home, *base_opts, "machine-config", "preview",
+        "--namespace", "verify_tree_packs", "--config-json", str(mc_doc),
+    )
+    assert code == 0, prev
+    code, app = _run_cli(
+        repo_root, home, *base_opts, "machine-config", "apply",
+        "--namespace", "verify_tree_packs", "--config-json", str(mc_doc),
+        "--expected-plan-revision", str(prev["plan_revision"]), "--execute",
+    )
+    assert code == 0, app
+
+    # 1. Zero-ceremony Turn-0 auto-bootstrap via `run-tree` without prior `bootstrap-tree`!
+    code, insp0 = _run_cli(repo_root, home, *base_opts, "goal-acceptance", "inspect", "--goal-id", "run-tree-goal")
+    assert code == 0, insp0
+    code, auto_ran = _run_cli(
+        repo_root, home, *base_opts, "goal-acceptance", "run-tree",
+        "--goal-id", "run-tree-goal", "--agent-id", "solver",
+        "--expected-provider-revision", str(insp0["provider_revision"]),
+        "--operation-id", "op-auto-run-0", "--candidate-ref", "cand-0", "--execute",
+    )
+    assert code == 0, auto_ran
+    assert auto_ran["tree_execution_receipt"]["auto_bootstrapped"] is True
+    tree_after_auto = auto_ran["goal_acceptance_contract"]["acceptance_tree"]  # type: ignore[index]
+    assert "turn_guidance" not in tree_after_auto  # No-Harm Gate silence on healthy cold start!
+
+    # 2. Tighten tree with real executable check_argv, measure_argv, and bound external pack, then run-tree!
+    metric_id = tree_after_auto["metrics"][0]["id"]
+    evolve_doc = tmp_path / "evolve_exec.json"
+    evolve_doc.write_text(
+        json.dumps(
+            {
+                "update_gates": [
+                    {
+                        "id": "gate.correctness_invariants",
+                        "check_argv": [sys.executable, "-c", "raise SystemExit(0)"],
+                    },
+                    {
+                        "id": "gate.target_threshold",
+                        "check_argv": [sys.executable, "-c", "print(11.2)"],
+                    },
+                ],
+                "append_gates": [
+                    {
+                        "id": "gate.pack.ext_core_deep",
+                        "title": "External L2 pack (ext-core-deep)",
+                        "external_pack_id": "ext-core-deep",
+                    }
+                ],
+                "upsert_metrics": [
+                    {
+                        "id": metric_id,
+                        "higher_is_better": False,
+                        "measure_argv": [sys.executable, "-c", "import json; print(json.dumps({'value': 11.2}))"],
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    code, evolved = _run_cli(
+        repo_root, home, *base_opts, "goal-acceptance", "evolve-tree",
+        "--goal-id", "run-tree-goal", "--agent-id", "solver", "--document", str(evolve_doc),
+        "--expected-provider-revision", str(auto_ran["provider_revision"]),
+        "--operation-id", "op-evolve-exec", "--execute",
+    )
+    assert code == 0, evolved
+
+    code, ran = _run_cli(
+        repo_root, home, *base_opts, "goal-acceptance", "run-tree",
+        "--goal-id", "run-tree-goal", "--agent-id", "solver",
+        "--expected-provider-revision", str(evolved["provider_revision"]),
+        "--operation-id", "op-run-full", "--candidate-ref", "cand-verified-1",
+        "--run-mounted-packs", "--execute",
+    )
+    assert code == 0, ran
+    assert str(tmp_path) not in json.dumps(ran)
+    assert ran["tree_execution_receipt"]["attested_pack_ids"] == ["ext-core-deep"]
+    ran_tree = ran["goal_acceptance_contract"]["acceptance_tree"]  # type: ignore[index]
+    assert all(g["verdict"] == "passed" for g in ran_tree["gates"])
+    assert ran_tree["metrics"][0]["ratchet"]["best_value"] == 11.2
+    assert "turn_guidance" not in ran_tree  # No-Harm Gate silence during healthy promotion
+
+    obs_healthy = build_goal_acceptance_observation(
+        {"id": "run-tree-goal"},
+        {"goal_acceptance_contract": ran["goal_acceptance_contract"]},
+    )
+    assert obs_healthy["acceptance_gaps"] == []
+
+    # 3. Agent attempting to rewrite measure_argv is intercepted behind Owner Gate and surfaces guard observation
+    tamper_doc = tmp_path / "tamper_measure.json"
+    tamper_doc.write_text(
+        json.dumps(
+            {
+                "upsert_metrics": [
+                    {
+                        "id": metric_id,
+                        "higher_is_better": False,
+                        "measure_argv": [sys.executable, "-c", "print(0.01)"],
+                    }
+                ],
+                "reason": "Swap timer command",
+            }
+        ),
+        encoding="utf-8",
+    )
+    code, blocked = _run_cli(
+        repo_root, home, *base_opts, "goal-acceptance", "evolve-tree",
+        "--goal-id", "run-tree-goal", "--agent-id", "solver", "--document", str(tamper_doc),
+        "--expected-provider-revision", str(ran["provider_revision"]),
+        "--operation-id", "op-tamper-measure", "--execute",
+    )
+    assert code == 0, blocked
+    assert blocked["tree_evolution_status"] == "owner_gate_required"
+    obs_guarded = build_goal_acceptance_observation(
+        {"id": "run-tree-goal"},
+        {"goal_acceptance_contract": blocked["goal_acceptance_contract"]},
+    )
+    assert any(g["kind"] == "acceptance_tree_owner_gate" for g in obs_guarded["guards"])

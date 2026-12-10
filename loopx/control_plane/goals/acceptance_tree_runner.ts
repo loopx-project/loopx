@@ -1,0 +1,500 @@
+/**
+ * Domain-neutral lock-free executable runner for Goal `AcceptanceTree` nodes:
+ *
+ * 1. `GateNode` execution (`check_argv` + optional `OutOfTreeSealedHoldoutManifest` verification):
+ *    - Spawns `check_argv` directly without shell interpolation (`shell: false`),
+ *      bounded by `gate.timeout_seconds` inside `workspace_root`.
+ *    - When `gate.threshold !== null`, parses structured JSON (`{"observed_value": N}` /
+ *      `{"value": N}`) or the trailing finite numeric token from stdout; missing numeric
+ *      output fails closed (`missing_observed_value:<gate_id>`).
+ *    - Verifies out-of-tree sealed holdout manifests when supplied so any tampered or
+ *      writable holdout deterministically fails the gate before metric evaluation.
+ *
+ * 2. `MetricNode` execution (`measure_argv` + Turn-0 Dual-Probe Auto-`paired_abba` Escalation):
+ *    - Spawns `measure_argv` (`shell: false`, bounded by `metric.timeout_seconds`).
+ *    - On Turn-0 (`history.length === 0`, `runner_strategy === "single_shot"`), executes
+ *      a dual baseline variance probe (`probeMetricVariance`). If relative jitter `<= 1%`,
+ *      records a `single_shot` reading; if relative jitter `> 1%` (or when the metric
+ *      already escalated to `paired_abba`), executes interleaved `[A, B, B, A]` paired
+ *      rounds (`runPairedAbbaLeaf`) in the same run and emits genuine `paired_abba`
+ *      evidence without burning an extra diagnostic turn.
+ */
+
+import { spawn } from "node:child_process";
+import { existsSync, readFileSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import {
+  probeMetricVariance,
+  runPairedAbbaLeaf,
+  verifyOutOfTreeSealedHoldout,
+  type OutOfTreeSealedHoldoutManifest,
+} from "../verify_tree/leaf_runner.ts";
+import {
+  PAIRED_ABBA_VARIANCE_THRESHOLD,
+  type AcceptanceTreeState,
+  type GateNode,
+  type MetricNode,
+  type MetricRunnerStrategy,
+} from "./acceptance_tree.ts";
+
+const MAX_CAPTURE_BYTES = 65_536;
+
+export interface SpawnedCommandOutcome {
+  readonly exitCode: number | null;
+  readonly timedOut: boolean;
+  readonly stdout: string;
+  readonly stderr: string;
+  readonly spawnError: string | null;
+}
+
+export async function runBoundedArgv(options: {
+  readonly argv: readonly string[];
+  readonly cwd: string;
+  readonly timeoutSeconds: number;
+  readonly env?: NodeJS.ProcessEnv;
+}): Promise<SpawnedCommandOutcome> {
+  const [cmd, ...args] = options.argv;
+  if (!cmd) {
+    return {
+      exitCode: null,
+      timedOut: false,
+      stdout: "",
+      stderr: "",
+      spawnError: "empty_argv",
+    };
+  }
+  return new Promise<SpawnedCommandOutcome>((resolve) => {
+    let stdout = "";
+    let stderr = "";
+    let timedOut = false;
+    let settled = false;
+
+    const finish = (outcome: SpawnedCommandOutcome): void => {
+      if (settled) return;
+      settled = true;
+      resolve(outcome);
+    };
+
+    const child = spawn(cmd, args, {
+      cwd: options.cwd,
+      shell: false,
+      stdio: ["ignore", "pipe", "pipe"],
+      env: options.env ?? process.env,
+    });
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      child.kill("SIGKILL");
+    }, Math.max(1, options.timeoutSeconds) * 1000);
+
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", (chunk: string) => {
+      if (stdout.length < MAX_CAPTURE_BYTES) {
+        stdout += chunk.slice(0, MAX_CAPTURE_BYTES - stdout.length);
+      }
+    });
+
+    child.stderr.setEncoding("utf8");
+    child.stderr.on("data", (chunk: string) => {
+      if (stderr.length < MAX_CAPTURE_BYTES) {
+        stderr += chunk.slice(0, MAX_CAPTURE_BYTES - stderr.length);
+      }
+    });
+
+    child.on("error", (err: NodeJS.ErrnoException) => {
+      clearTimeout(timer);
+      finish({
+        exitCode: null,
+        timedOut,
+        stdout,
+        stderr,
+        spawnError: err.code ?? err.name ?? "spawn_error",
+      });
+    });
+
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      finish({
+        exitCode: timedOut ? null : code,
+        timedOut,
+        stdout,
+        stderr,
+        spawnError: null,
+      });
+    });
+  });
+}
+
+/**
+ * Extracts a numeric measurement from command stdout:
+ * 1. If stdout (or its last non-empty line) is JSON containing finite `observed_value` or `value`, uses it.
+ * 2. Otherwise parses the last finite numeric token on stdout.
+ */
+export function parseNumericStdoutValue(stdout: string): number | null {
+  const trimmed = stdout.trim();
+  if (!trimmed) return null;
+
+  const candidates = [trimmed];
+  const lines = trimmed
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  if (lines.length > 1) {
+    candidates.push(lines.at(-1)!);
+  }
+
+  for (const cand of candidates) {
+    if (cand.startsWith("{") && cand.endsWith("}")) {
+      try {
+        const parsed = JSON.parse(cand) as Record<string, unknown>;
+        for (const key of ["observed_value", "value", "metric_value", "score"]) {
+          const val = parsed[key];
+          if (typeof val === "number" && Number.isFinite(val)) {
+            return val;
+          }
+        }
+      } catch {
+        // Fall through to numeric token extraction
+      }
+    }
+  }
+
+  const numberMatches = [
+    ...trimmed.matchAll(/[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?/g),
+  ];
+  for (let idx = numberMatches.length - 1; idx >= 0; idx -= 1) {
+    const parsed = Number(numberMatches[idx]![0]);
+    if (Number.isFinite(parsed)) {
+      return parsed;
+    }
+  }
+  return null;
+}
+
+export interface RunAcceptanceTreeLeavesOptions {
+  readonly tree: AcceptanceTreeState;
+  readonly workspaceRoot: string;
+  readonly baselineWorkspaceRoot?: string | null;
+  readonly candidateRef: string;
+  readonly gateIds?: readonly string[];
+  readonly metricIds?: readonly string[];
+  readonly sealedHoldoutManifests?: Readonly<Record<string, OutOfTreeSealedHoldoutManifest>>;
+  readonly abbaRounds?: number;
+}
+
+export interface ExecutedGateReceipt {
+  readonly gate_id: string;
+  readonly passed: boolean;
+  readonly candidate_ref: string;
+  readonly observed_value?: number | null;
+  readonly counterexample_ref?: string | null;
+}
+
+export interface ExecutedMetricReceipt {
+  readonly metric_id: string;
+  readonly candidate_ref: string;
+  readonly value: number;
+  readonly relative_variance: number | null;
+  readonly runner_strategy: MetricRunnerStrategy;
+}
+
+export interface RunAcceptanceTreeLeavesResult {
+  readonly candidate_ref: string;
+  readonly gate_results: ExecutedGateReceipt[];
+  readonly metric_readings: ExecutedMetricReceipt[];
+  readonly executed_gate_ids: string[];
+  readonly executed_metric_ids: string[];
+  readonly skipped_gate_ids: string[];
+  readonly skipped_metric_ids: string[];
+}
+
+async function runSingleGateLeaf(
+  gate: GateNode,
+  options: RunAcceptanceTreeLeavesOptions,
+): Promise<ExecutedGateReceipt | null> {
+  // 1. Verify out-of-tree sealed holdout integrity when manifest is supplied
+  if (gate.sealed_holdout_ref !== null && options.sealedHoldoutManifests) {
+    const manifest =
+      options.sealedHoldoutManifests[gate.id] ??
+      options.sealedHoldoutManifests[gate.sealed_holdout_ref];
+    if (manifest) {
+      const check = verifyOutOfTreeSealedHoldout(manifest, options.workspaceRoot);
+      if (!check.ok || check.seal_digest !== gate.sealed_holdout_ref) {
+        return {
+          gate_id: gate.id,
+          passed: false,
+          candidate_ref: options.candidateRef,
+          counterexample_ref: `holdout_integrity_failed:${gate.id}`,
+        };
+      }
+      if (gate.check_argv === null) {
+        return {
+          gate_id: gate.id,
+          passed: true,
+          candidate_ref: options.candidateRef,
+        };
+      }
+    }
+  }
+
+  if (gate.check_argv === null) {
+    return null;
+  }
+
+  const outcome = await runBoundedArgv({
+    argv: gate.check_argv,
+    cwd: options.workspaceRoot,
+    timeoutSeconds: gate.timeout_seconds,
+  });
+
+  if (outcome.timedOut) {
+    return {
+      gate_id: gate.id,
+      passed: false,
+      candidate_ref: options.candidateRef,
+      counterexample_ref: `timeout_${gate.timeout_seconds}s:${gate.id}`,
+    };
+  }
+  if (outcome.spawnError !== null) {
+    return {
+      gate_id: gate.id,
+      passed: false,
+      candidate_ref: options.candidateRef,
+      counterexample_ref: `spawn_${outcome.spawnError}:${gate.id}`,
+    };
+  }
+  if (outcome.exitCode !== 0) {
+    return {
+      gate_id: gate.id,
+      passed: false,
+      candidate_ref: options.candidateRef,
+      counterexample_ref: `exit_${String(outcome.exitCode)}:${gate.id}`,
+    };
+  }
+
+  if (gate.threshold !== null) {
+    const observed = parseNumericStdoutValue(outcome.stdout);
+    if (observed === null) {
+      return {
+        gate_id: gate.id,
+        passed: false,
+        candidate_ref: options.candidateRef,
+        counterexample_ref: `missing_observed_value:${gate.id}`,
+      };
+    }
+    return {
+      gate_id: gate.id,
+      passed: true,
+      candidate_ref: options.candidateRef,
+      observed_value: observed,
+    };
+  }
+
+  return {
+    gate_id: gate.id,
+    passed: true,
+    candidate_ref: options.candidateRef,
+  };
+}
+
+async function measureMetricOnce(
+  metric: MetricNode,
+  cwd: string,
+): Promise<number> {
+  const argv = metric.measure_argv;
+  if (!argv || argv.length === 0) {
+    throw new Error(`MetricNode '${metric.id}' has no executable measure_argv`);
+  }
+  const outcome = await runBoundedArgv({
+    argv,
+    cwd,
+    timeoutSeconds: metric.timeout_seconds ?? 30,
+  });
+  if (outcome.timedOut) {
+    throw new Error(`MetricNode '${metric.id}' timed out after ${metric.timeout_seconds ?? 30}s`);
+  }
+  if (outcome.spawnError !== null) {
+    throw new Error(`MetricNode '${metric.id}' failed to spawn (${outcome.spawnError})`);
+  }
+  if (outcome.exitCode !== 0) {
+    throw new Error(`MetricNode '${metric.id}' exited with non-zero code ${String(outcome.exitCode)}`);
+  }
+  const value = parseNumericStdoutValue(outcome.stdout);
+  if (value === null) {
+    throw new Error(`MetricNode '${metric.id}' did not emit a finite numeric value on stdout`);
+  }
+  return value;
+}
+
+async function runSingleMetricLeaf(
+  metric: MetricNode,
+  options: RunAcceptanceTreeLeavesOptions,
+): Promise<ExecutedMetricReceipt | null> {
+  if (!metric.measure_argv || metric.measure_argv.length === 0) {
+    return null;
+  }
+
+  const baselineCwd =
+    options.baselineWorkspaceRoot && existsSync(options.baselineWorkspaceRoot)
+      ? options.baselineWorkspaceRoot
+      : options.workspaceRoot;
+  const rounds = Math.max(1, Math.min(8, options.abbaRounds ?? 1));
+
+  // If already escalated to paired_abba or explicit baseline workspace supplied, run ABBA directly
+  if (metric.runner_strategy === "paired_abba" || Boolean(options.baselineWorkspaceRoot)) {
+    const abba = await runPairedAbbaLeaf({
+      higherIsBetter: metric.higher_is_better,
+      rounds,
+      measureBaseline: () => measureMetricOnce(metric, baselineCwd),
+      measureCandidate: () => measureMetricOnce(metric, options.workspaceRoot),
+    });
+    return {
+      metric_id: metric.id,
+      candidate_ref: options.candidateRef,
+      value: abba.mean_b,
+      relative_variance: abba.pooled_relative_variance,
+      runner_strategy: "paired_abba",
+    };
+  }
+
+  // Turn-0 / initial variance probe on single_shot metrics
+  if (metric.history.length === 0) {
+    const probe = await probeMetricVariance(() =>
+      measureMetricOnce(metric, options.workspaceRoot),
+    );
+    if (probe.relative_variance <= PAIRED_ABBA_VARIANCE_THRESHOLD) {
+      return {
+        metric_id: metric.id,
+        candidate_ref: options.candidateRef,
+        value: probe.mean,
+        relative_variance: probe.relative_variance,
+        runner_strategy: "single_shot",
+      };
+    }
+    // Auto-escalated >1% jitter: execute paired ABBA rounds immediately in the same run
+    const abba = await runPairedAbbaLeaf({
+      higherIsBetter: metric.higher_is_better,
+      rounds,
+      measureBaseline: () => measureMetricOnce(metric, baselineCwd),
+      measureCandidate: () => measureMetricOnce(metric, options.workspaceRoot),
+    });
+    return {
+      metric_id: metric.id,
+      candidate_ref: options.candidateRef,
+      value: abba.mean_b,
+      relative_variance: Math.max(probe.relative_variance, abba.pooled_relative_variance),
+      runner_strategy: "paired_abba",
+    };
+  }
+
+  // Deterministic subsequent single_shot run
+  const value = await measureMetricOnce(metric, options.workspaceRoot);
+  return {
+    metric_id: metric.id,
+    candidate_ref: options.candidateRef,
+    value,
+    relative_variance: 0,
+    runner_strategy: "single_shot",
+  };
+}
+
+/**
+ * Executes all eligible `GateNode`s (`check_argv` / `sealed_holdout_ref`) followed
+ * by `MetricNode`s (`measure_argv`), returning structured evaluation receipts ready
+ * for atomic CAS commit via `evaluateAcceptanceTree`.
+ */
+export async function runAcceptanceTreeLeaves(
+  options: RunAcceptanceTreeLeavesOptions,
+): Promise<RunAcceptanceTreeLeavesResult> {
+  const gateFilter = options.gateIds ? new Set(options.gateIds) : null;
+  const metricFilter = options.metricIds ? new Set(options.metricIds) : null;
+
+  const gateResults: ExecutedGateReceipt[] = [];
+  const executedGateIds: string[] = [];
+  const skippedGateIds: string[] = [];
+
+  for (const gate of options.tree.gates) {
+    if (gateFilter && !gateFilter.has(gate.id)) {
+      skippedGateIds.push(gate.id);
+      continue;
+    }
+    const receipt = await runSingleGateLeaf(gate, options);
+    if (receipt === null) {
+      skippedGateIds.push(gate.id);
+    } else {
+      gateResults.push(receipt);
+      executedGateIds.push(gate.id);
+    }
+  }
+
+  const metricReadings: ExecutedMetricReceipt[] = [];
+  const executedMetricIds: string[] = [];
+  const skippedMetricIds: string[] = [];
+
+  for (const metric of options.tree.metrics) {
+    if (metricFilter && !metricFilter.has(metric.id)) {
+      skippedMetricIds.push(metric.id);
+      continue;
+    }
+    const receipt = await runSingleMetricLeaf(metric, options);
+    if (receipt === null) {
+      skippedMetricIds.push(metric.id);
+    } else {
+      metricReadings.push(receipt);
+      executedMetricIds.push(metric.id);
+    }
+  }
+
+  return {
+    candidate_ref: options.candidateRef,
+    gate_results: gateResults,
+    metric_readings: metricReadings,
+    executed_gate_ids: executedGateIds,
+    executed_metric_ids: executedMetricIds,
+    skipped_gate_ids: skippedGateIds,
+    skipped_metric_ids: skippedMetricIds,
+  };
+}
+
+async function runCliFromStdin(): Promise<void> {
+  const raw = readFileSync(0, "utf8");
+  const payload = JSON.parse(raw) as {
+    tree: AcceptanceTreeState;
+    workspace_root: string;
+    baseline_workspace_root?: string | null;
+    candidate_ref: string;
+    gate_ids?: string[];
+    metric_ids?: string[];
+    sealed_holdout_manifests?: Record<string, OutOfTreeSealedHoldoutManifest>;
+    abba_rounds?: number;
+  };
+  const res = await runAcceptanceTreeLeaves({
+    tree: payload.tree,
+    workspaceRoot: path.resolve(payload.workspace_root),
+    baselineWorkspaceRoot: payload.baseline_workspace_root
+      ? path.resolve(payload.baseline_workspace_root)
+      : null,
+    candidateRef: payload.candidate_ref,
+    gateIds: payload.gate_ids,
+    metricIds: payload.metric_ids,
+    sealedHoldoutManifests: payload.sealed_holdout_manifests,
+    abbaRounds: payload.abba_rounds,
+  });
+  process.stdout.write(`${JSON.stringify({ ok: true, ...res })}\n`);
+}
+
+if (
+  process.argv[1] &&
+  path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url))
+) {
+  runCliFromStdin().catch((err: unknown) => {
+    process.stdout.write(
+      `${JSON.stringify({
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      })}\n`,
+    );
+    process.exitCode = 1;
+  });
+}

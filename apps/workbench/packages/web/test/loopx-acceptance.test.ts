@@ -642,3 +642,162 @@ test('MetricRatchetClimbingCurve anchors truncated 64-point regression window at
     globalThis.fetch = saved;
   }
 });
+
+test('GoalAcceptance renders L4 stall turn guidance and dispatches run-tree for full tree and bound mounted pack', async () => {
+  const saved = globalThis.fetch;
+  const posts: Array<Record<string, unknown>> = [];
+  let renderer: ReactTestRenderer | undefined;
+
+  const runnableTree = {
+    ...rawQuantitativeTree,
+    pending_owner_gate: null,
+    milestone_status: 'stalled_l4_branching',
+    turn_guidance: {
+      schema_version: 'acceptance_tree_turn_guidance_v0',
+      kind: 'stalled_l4_branching',
+      recommended_action: 'branch_counterfactual_architecture_from_best_checkpoint',
+      failing_gates: [],
+      stalled_metrics: [
+        {
+          id: 'metric.latency',
+          metric: 'latency_ms',
+          unit: 'ms',
+          best_value: 11.6,
+          best_candidate_ref: 'cand-1',
+          consecutive_stall_count: 2,
+        },
+      ],
+      pending_owner_gate: null,
+    },
+    gates: [
+      {
+        id: 'gate.correctness_invariants',
+        kind: 'gate',
+        title: 'Functional & regression invariants pass',
+        tier: 'default_on',
+        check_argv: ['node', '-e', 'process.exit(0)'],
+        verdict: 'passed',
+        threshold: null,
+        counterexample_ref: null,
+        sealed_holdout_ref: null,
+        external_pack_id: null,
+        added_by: 'cold_start',
+      },
+      {
+        id: 'gate.pack.loopx_core_deep',
+        kind: 'gate',
+        title: 'External L2 pack (loopx-core-deep)',
+        tier: 'owner_gated',
+        check_argv: null,
+        verdict: 'unverified',
+        threshold: null,
+        counterexample_ref: null,
+        sealed_holdout_ref: null,
+        external_pack_id: 'loopx-core-deep',
+        added_by: 'owner',
+      },
+    ],
+  };
+
+  const mountedBound = {
+    schema_version: 'mounted_verify_tree_explorer_v0',
+    public_pack: null,
+    external_packs: [
+      {
+        pack_id: 'loopx-core-deep',
+        repository: 'loopx-project/loopx-verify-trees',
+        description: 'Private L2 deep suite pack',
+        mount_status: 'mounted_verified',
+        access_mode: 'read_write_pr',
+        tiers: ['L2_private_deep'],
+        git_head: 'a9ba096afb5af7b03eab16de92508fe20be343f8',
+        manifest_sha256: 'sha256:' + '9'.repeat(64),
+        suite_count: 37,
+        verified_suite_count: 37,
+        bound_gate_id: 'gate.pack.loopx_core_deep',
+        bound_gate_verdict: 'unverified',
+        suites: [
+          {
+            id: 'goal_acceptance_tree_invariants',
+            domain: 'goal_acceptance',
+            path: 'suites/test_nextgen_goal_acceptance_tree_tree.py',
+            sha256_short: '743749890c33',
+            lines: 383,
+            sha256_verified: true,
+          },
+        ],
+        local_path_redacted: true,
+      },
+    ],
+    total_external_packs: 1,
+    total_external_suites: 37,
+    unbound_external_pack_ids: [],
+  };
+
+  globalThis.fetch = async (input, init) => {
+    const url = String(input);
+    if (init?.method === 'POST' && url.includes('goal-acceptance')) {
+      const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+      posts.push(body);
+      return Response.json({
+        ok: true,
+        goal_id: 'g-run',
+        provider_revision: `rev-run-${posts.length + 1}`,
+        goal_acceptance_contract: { acceptance_tree: runnableTree },
+        mounted_verify_tree: mountedBound,
+      });
+    }
+    if (url.includes('goal-acceptance')) {
+      return Response.json({
+        ok: true,
+        goal_id: 'g-run',
+        provider_revision: 'rev-run-1',
+        goal_acceptance_contract: { acceptance_tree: runnableTree },
+        mounted_verify_tree: mountedBound,
+      });
+    }
+    return Response.json({ proposals: [] });
+  };
+
+  try {
+    const goal: LoopxGoal = {
+      goalId: 'g-run',
+      title: 'Executable AcceptanceTree Goal',
+      status: 'active',
+      activationState: 'active',
+      objective: 'Optimize latency < 15ms',
+      parentId: null,
+      agents: [],
+      lifecyclePhase: null,
+      updatedAt: null,
+    };
+    await act(async () => {
+      renderer = create(React.createElement(GoalAcceptance, { token: 'tok', goal }));
+      await tick();
+    });
+
+    const guidanceEl = renderer!.root.findByProps({ 'data-testid': 'acceptance-turn-guidance' });
+    assert.match(JSON.stringify(guidanceEl.children), /cand-1/);
+
+    const runTreeBtn = renderer!.root.findByProps({ 'data-testid': 'run-acceptance-tree-btn' });
+    await act(async () => {
+      runTreeBtn.props.onClick();
+      await tick();
+    });
+    assert.equal(posts.length, 1);
+    assert.equal(posts[0]!.action, 'run-tree');
+    assert.deepEqual(posts[0]!.document, { run_mounted_packs: true });
+
+    const runPackBtn = renderer!.root.findByProps({ 'data-testid': 'run-mounted-pack-loopx-core-deep' });
+    await act(async () => {
+      runPackBtn.props.onClick({ preventDefault() {}, stopPropagation() {} });
+      await tick();
+    });
+    assert.equal(posts.length, 2);
+    assert.equal(posts[1]!.action, 'run-tree');
+    assert.deepEqual(posts[1]!.document, { pack_ids: ['loopx-core-deep'] });
+  } finally {
+    await act(async () => renderer?.unmount());
+    globalThis.fetch = saved;
+  }
+});

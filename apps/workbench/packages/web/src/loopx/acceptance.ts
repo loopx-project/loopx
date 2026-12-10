@@ -50,6 +50,7 @@ export interface GateNodeView {
   sealedHoldout: boolean;
   externalPackId: string | null;
   addedBy: 'cold_start' | 'agent_tightening' | 'owner';
+  hasCheckArgv?: boolean;
 }
 
 export interface MetricPointView {
@@ -78,6 +79,14 @@ export interface MetricNodeView {
   l4Escalated: boolean;
   history: MetricPointView[];
   supersededRevisionCount?: number;
+  hasMeasureArgv?: boolean;
+}
+
+export interface TurnGuidanceView {
+  kind: 'blocked_m1_prerequisite' | 'stalled_l4_branching' | 'awaiting_owner_gate';
+  recommendedAction: string;
+  failingGateIds: string[];
+  bestCandidateRef: string | null;
 }
 
 export interface OwnerGateView {
@@ -100,6 +109,7 @@ export interface AcceptanceTreeView {
   gates: GateNodeView[];
   metrics: MetricNodeView[];
   pendingOwnerGate: OwnerGateView | null;
+  turnGuidance?: TurnGuidanceView | null;
 }
 
 export interface Gap { reason: string | null; resolutionHint: string | null; evidenceRequired: string | null; owner: string | null; failedChecks: number }
@@ -205,6 +215,7 @@ function parseAcceptanceTree(raw: unknown): AcceptanceTreeView | null {
       sealedHoldout: Boolean(text(g.sealed_holdout_ref)),
       externalPackId: text(g.external_pack_id),
       addedBy,
+      hasCheckArgv: Array.isArray(g.check_argv) && g.check_argv.length > 0,
     };
   }).filter(g => Boolean(g.id));
 
@@ -247,6 +258,7 @@ function parseAcceptanceTree(raw: unknown): AcceptanceTreeView | null {
       l4Escalated: ratchet.l4_counterfactual_escalated === true,
       history,
       supersededRevisionCount: list(m.superseded_revisions).length,
+      hasMeasureArgv: Array.isArray(m.measure_argv) && m.measure_argv.length > 0,
     };
   }).filter(m => Boolean(m.id));
 
@@ -271,6 +283,27 @@ function parseAcceptanceTree(raw: unknown): AcceptanceTreeView | null {
     }
   }
 
+  let turnGuidance: TurnGuidanceView | null = null;
+  if (tr.turn_guidance && typeof tr.turn_guidance === 'object') {
+    const tg = record(tr.turn_guidance);
+    const kind = tg.kind;
+    if (
+      kind === 'blocked_m1_prerequisite' ||
+      kind === 'stalled_l4_branching' ||
+      kind === 'awaiting_owner_gate'
+    ) {
+      const stalled = list(tg.stalled_metrics).map(record);
+      turnGuidance = {
+        kind,
+        recommendedAction: text(tg.recommended_action) ?? '',
+        failingGateIds: list(tg.failing_gates)
+          .map(item => text(record(item).id))
+          .filter((id): id is string => Boolean(id)),
+        bestCandidateRef: stalled.length > 0 ? text(stalled[0]!.best_candidate_ref) : null,
+      };
+    }
+  }
+
   return {
     revision: typeof tr.revision === 'number' ? tr.revision : 1,
     objective: text(tr.objective) ?? '',
@@ -283,6 +316,7 @@ function parseAcceptanceTree(raw: unknown): AcceptanceTreeView | null {
     gates,
     metrics,
     pendingOwnerGate,
+    turnGuidance,
   };
 }
 
@@ -578,6 +612,24 @@ export const bindMountedVerifyTreePacks = (
       action: 'bind-mounted-packs',
       expected_provider_revision: providerRevision,
       operation_id: `acceptance-bind-packs:${crypto.randomUUID?.() ?? `${Date.now()}-${Math.random()}`}`,
+    }),
+  }).then(raw => parseReadback(goalId, raw));
+
+/** Execute the Goal's AcceptanceTree leaves (`check_argv`, `measure_argv` with auto-ABBA escalation, and optional mounted external packs). */
+export const runGoalAcceptanceTree = (
+  token: string | undefined,
+  goalId: string,
+  providerRevision: string,
+  options: { run_mounted_packs?: boolean; pack_ids?: string[] } = {},
+): Promise<Readback> =>
+  call<Record<string, unknown>>(token, ACCEPTANCE, {
+    method: 'POST',
+    body: JSON.stringify({
+      goal_id: goalId,
+      action: 'run-tree',
+      expected_provider_revision: providerRevision,
+      operation_id: `acceptance-run-tree:${crypto.randomUUID?.() ?? `${Date.now()}-${Math.random()}`}`,
+      document: options,
     }),
   }).then(raw => parseReadback(goalId, raw));
 

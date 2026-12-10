@@ -159,6 +159,8 @@ export interface MetricNode extends JsonObject {
   primary: boolean;
   prerequisite_gate_ids: string[];
   runner_strategy: MetricRunnerStrategy;
+  measure_argv?: string[] | null;
+  timeout_seconds?: number;
   sealed_holdout_ref: string | null;
   ratchet: MetricRatchetState;
   history: MetricTrajectoryPoint[];
@@ -172,6 +174,7 @@ export interface AcceptanceTreeRelaxationViolation extends JsonObject {
     | "gate_check_rewritten"
     | "holdout_seal_broken"
     | "primary_metric_redefined"
+    | "metric_measure_rewritten"
     | "metric_prerequisite_dropped"
     | "metric_ratchet_lowered"
     | "runner_strategy_downgraded";
@@ -579,6 +582,15 @@ export function normalizeMetricNode(
       (METRIC_RUNNER_STRATEGIES as readonly string[]).includes(strategy),
     "invalid MetricNode runner_strategy",
   );
+  const measureArgv = normalizeCheckArgv(raw.measure_argv);
+  const timeoutRaw = raw.timeout_seconds ?? 30;
+  treeRequire(
+    typeof timeoutRaw === "number" &&
+      Number.isSafeInteger(timeoutRaw) &&
+      timeoutRaw >= 1 &&
+      timeoutRaw <= 300,
+    "MetricNode timeout_seconds must be an integer in 1..300",
+  );
   const sealRef = normalizeSealRef(raw.sealed_holdout_ref, "MetricNode sealed_holdout_ref");
   const historyRaw = Array.isArray(raw.history) ? raw.history : [];
   const history = historyRaw
@@ -599,6 +611,9 @@ export function normalizeMetricNode(
     primary: raw.primary !== false,
     prerequisite_gate_ids: prereqSet,
     runner_strategy: strategy as MetricRunnerStrategy,
+    ...(measureArgv !== null
+      ? { measure_argv: measureArgv, timeout_seconds: timeoutRaw }
+      : {}),
     sealed_holdout_ref: sealRef,
     ratchet: normalizeRatchet(raw.ratchet),
     history,
@@ -689,6 +704,9 @@ function acceptanceBasisDigest(fields: {
       primary: m.primary,
       prerequisite_gate_ids: m.prerequisite_gate_ids,
       sealed_holdout_ref: m.sealed_holdout_ref,
+      ...(m.measure_argv !== undefined && m.measure_argv !== null
+        ? { measure_argv: m.measure_argv, timeout_seconds: m.timeout_seconds ?? 30 }
+        : {}),
     })),
   });
 }
@@ -726,6 +744,9 @@ function treeContentDigest(fields: {
       prerequisite_gate_ids: m.prerequisite_gate_ids,
       runner_strategy: m.runner_strategy,
       sealed_holdout_ref: m.sealed_holdout_ref,
+      ...(m.measure_argv !== undefined && m.measure_argv !== null
+        ? { measure_argv: m.measure_argv, timeout_seconds: m.timeout_seconds ?? 30 }
+        : {}),
     })),
   });
 }
@@ -1430,6 +1451,19 @@ export function evolveAcceptanceTree(
           code: "primary_metric_redefined",
           subject: mid,
           detail: `Redefining metric formula, unit, direction, or primary status on '${mid}' requires an Owner Gate.`,
+        });
+      }
+      if (
+        !definitionChanged &&
+        existing.measure_argv !== undefined &&
+        existing.measure_argv !== null &&
+        canonicalAuthoritySha256(existing.measure_argv) !==
+          canonicalAuthoritySha256(merged.measure_argv ?? null)
+      ) {
+        violations.push({
+          code: "metric_measure_rewritten",
+          subject: mid,
+          detail: `Rewriting or clearing executable measure_argv on MetricNode '${mid}' requires an Owner Gate.`,
         });
       }
       if (
@@ -2150,6 +2184,116 @@ export function readGoalAcceptanceTree(
   return rebuilt;
 }
 
+export const ACCEPTANCE_TREE_TURN_GUIDANCE_SCHEMA =
+  "acceptance_tree_turn_guidance_v0" as const;
+
+export interface AcceptanceTreeTurnGuidance extends JsonObject {
+  schema_version: typeof ACCEPTANCE_TREE_TURN_GUIDANCE_SCHEMA;
+  kind:
+    | "blocked_m1_prerequisite"
+    | "stalled_l4_branching"
+    | "awaiting_owner_gate";
+  recommended_action:
+    | "repair_prerequisite_gates_before_metric_optimization"
+    | "branch_counterfactual_architecture_from_best_checkpoint"
+    | "continue_within_strict_bounds_pending_owner_gate";
+  failing_gates: Array<{
+    id: string;
+    title: string;
+    counterexample_ref: string | null;
+  }>;
+  stalled_metrics: Array<{
+    id: string;
+    metric: string;
+    unit: string;
+    best_value: number | null;
+    best_candidate_ref: string | null;
+    consecutive_stall_count: number;
+  }>;
+  pending_owner_gate: {
+    gate_id: string;
+    requested_by_agent_id: string;
+    violation_codes: string[];
+  } | null;
+}
+
+/**
+ * No-Harm Gate Turn Guidance Projection:
+ * - Returns `null` (zero prompt tokens / zero control-plane tax) whenever the Goal
+ *   is in healthy progress (`cold_start_ready`, `gates_verified`, `ratchet_promoted`).
+ * - Emits compact, domain-neutral guidance ONLY on actionable anomalies:
+ *   `awaiting_owner_gate`, `blocked_m1_prerequisite`, or `stalled_l4_branching`.
+ */
+export function projectAcceptanceTreeTurnGuidance(
+  tree: AcceptanceTreeState,
+): AcceptanceTreeTurnGuidance | null {
+  if (tree.pending_owner_gate !== null) {
+    return {
+      schema_version: ACCEPTANCE_TREE_TURN_GUIDANCE_SCHEMA,
+      kind: "awaiting_owner_gate",
+      recommended_action: "continue_within_strict_bounds_pending_owner_gate",
+      failing_gates: [],
+      stalled_metrics: [],
+      pending_owner_gate: {
+        gate_id: tree.pending_owner_gate.gate_id,
+        requested_by_agent_id: tree.pending_owner_gate.requested_by_agent_id,
+        violation_codes: tree.pending_owner_gate.violations.map((v) => v.code),
+      },
+    };
+  }
+
+  if (tree.milestone_status === "blocked_m1_prerequisite") {
+    const latestFailingIds = new Set<string>();
+    for (const g of tree.gates) {
+      if (g.verdict === "failed") latestFailingIds.add(g.id);
+    }
+    for (const m of tree.metrics) {
+      const last = m.history.at(-1);
+      if (last?.status === "diagnostic_only") {
+        for (const gid of last.failing_gate_ids) latestFailingIds.add(gid);
+      }
+    }
+    const failingGates = tree.gates
+      .filter((g) => latestFailingIds.has(g.id))
+      .map((g) => ({
+        id: g.id,
+        title: g.title,
+        counterexample_ref: g.counterexample_ref,
+      }));
+    return {
+      schema_version: ACCEPTANCE_TREE_TURN_GUIDANCE_SCHEMA,
+      kind: "blocked_m1_prerequisite",
+      recommended_action: "repair_prerequisite_gates_before_metric_optimization",
+      failing_gates: failingGates,
+      stalled_metrics: [],
+      pending_owner_gate: null,
+    };
+  }
+
+  if (tree.milestone_status === "stalled_l4_branching") {
+    const stalledMetrics = tree.metrics
+      .filter((m) => m.ratchet.l4_counterfactual_escalated)
+      .map((m) => ({
+        id: m.id,
+        metric: m.metric,
+        unit: m.unit,
+        best_value: m.ratchet.best_value,
+        best_candidate_ref: m.ratchet.best_candidate_ref,
+        consecutive_stall_count: m.ratchet.consecutive_stall_count,
+      }));
+    return {
+      schema_version: ACCEPTANCE_TREE_TURN_GUIDANCE_SCHEMA,
+      kind: "stalled_l4_branching",
+      recommended_action: "branch_counterfactual_architecture_from_best_checkpoint",
+      failing_gates: [],
+      stalled_metrics: stalledMetrics,
+      pending_owner_gate: null,
+    };
+  }
+
+  return null;
+}
+
 export function projectGoalAcceptanceTree(
   head: JsonObject,
   goalId: string,
@@ -2157,5 +2301,9 @@ export function projectGoalAcceptanceTree(
   const tree = readGoalAcceptanceTree(head, goalId);
   if (tree === null) return null;
   const { owner_goal_ref: _ownerRef, ...publicProjection } = tree;
-  return structuredClone(publicProjection);
+  const guidance = projectAcceptanceTreeTurnGuidance(tree);
+  return structuredClone({
+    ...publicProjection,
+    ...(guidance !== null ? { turn_guidance: guidance } : {}),
+  });
 }

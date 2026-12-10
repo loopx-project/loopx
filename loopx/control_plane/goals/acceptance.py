@@ -46,6 +46,7 @@ _PUBLIC_ACCEPTANCE_KEYS: tuple[str, ...] = (
     "status", "goal_id", "provider_revision", "source_authority", "changed", "dry_run",
     "operation_id", "goal_acceptance_contract", "objective_work_digest", "handoff",
     "goal_objective_guard", "reason_code", "tree_evolution_status", "violations",
+    "tree_execution_receipt",
 )
 
 

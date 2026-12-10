@@ -683,6 +683,7 @@ export async function mutateGoalAcceptanceTree(
     treeOp === "bootstrap" ||
       treeOp === "evolve" ||
       treeOp === "evaluate" ||
+      treeOp === "run_commit" ||
       treeOp === "resolve_owner_gate",
     "unsupported AcceptanceTree operation",
   );
@@ -721,17 +722,9 @@ export async function mutateGoalAcceptanceTree(
   let nextTree: AcceptanceTreeState;
   let evolutionStatus: "applied" | "owner_gate_required" = "applied";
   let violations: readonly JsonObject[] = [];
+  let executionReceipt: JsonObject | null = null;
 
-  if (treeOp === "bootstrap") {
-    if (existingTree !== null && actor !== null) {
-      return source(
-        store,
-        failure(
-          "acceptance_tree_already_initialized",
-          "AcceptanceTree is already initialized for this Goal; Agents must use evolve-tree (append-only tightening) rather than re-bootstrapping.",
-        ),
-      );
-    }
+  const resolveGoalObjectiveText = (): string => {
     const currentObj = currentGoalObjective(head.head)?.revisions.at(-1)?.objective;
     const rootIntentObj = (
       (head.head.shared_goal_intent as JsonObject | undefined)?.root_intent as
@@ -756,6 +749,20 @@ export async function mutateGoalAcceptanceTree(
       typeof resolvedObjective === "string" && resolvedObjective.trim().length > 0,
       "bootstrap-tree requires an objective string or existing Goal objective",
     );
+    return resolvedObjective;
+  };
+
+  if (treeOp === "bootstrap") {
+    if (existingTree !== null && actor !== null) {
+      return source(
+        store,
+        failure(
+          "acceptance_tree_already_initialized",
+          "AcceptanceTree is already initialized for this Goal; Agents must use evolve-tree (append-only tightening) rather than re-bootstrapping.",
+        ),
+      );
+    }
+    const resolvedObjective = resolveGoalObjectiveText();
     const bootstrapped = bootstrapAcceptanceTree({
       goal_id: goalId,
       objective: resolvedObjective,
@@ -797,6 +804,47 @@ export async function mutateGoalAcceptanceTree(
       existingTree,
       doc as AcceptanceTreeEvaluationInput,
     );
+  } else if (treeOp === "run_commit") {
+    let baseTree = existingTree;
+    let autoBootstrapped = false;
+    if (baseTree === null) {
+      acceptanceRequire(
+        doc.auto_bootstrap === true,
+        "AcceptanceTree is not initialized; pass auto_bootstrap or run bootstrap-tree first",
+      );
+      baseTree = bootstrapAcceptanceTree({
+        goal_id: goalId,
+        objective: resolveGoalObjectiveText(),
+        owner_goal_ref: goalRef,
+      });
+      autoBootstrapped = true;
+    } else if (
+      typeof doc.expected_tree_digest === "string" &&
+      doc.expected_tree_digest.length > 0 &&
+      baseTree.digest !== doc.expected_tree_digest
+    ) {
+      return source(
+        store,
+        failure(
+          "acceptance_tree_digest_mismatch",
+          "AcceptanceTree changed while verification leaves were running; reload and rerun.",
+        ),
+      );
+    }
+    const hasObservations =
+      (Array.isArray(doc.gate_results) && doc.gate_results.length > 0) ||
+      (Array.isArray(doc.metric_readings) && doc.metric_readings.length > 0) ||
+      (Array.isArray(doc.external_attestations) && doc.external_attestations.length > 0);
+    nextTree = hasObservations
+      ? evaluateAcceptanceTree(baseTree, doc as AcceptanceTreeEvaluationInput)
+      : baseTree;
+    executionReceipt = {
+      auto_bootstrapped: autoBootstrapped,
+      candidate_ref: typeof doc.candidate_ref === "string" ? doc.candidate_ref : null,
+      executed_gate_ids: Array.isArray(doc.executed_gate_ids) ? doc.executed_gate_ids : [],
+      executed_metric_ids: Array.isArray(doc.executed_metric_ids) ? doc.executed_metric_ids : [],
+      attested_pack_ids: Array.isArray(doc.attested_pack_ids) ? doc.attested_pack_ids : [],
+    };
   } else {
     acceptanceRequire(
       existingTree !== null,
@@ -830,6 +878,7 @@ export async function mutateGoalAcceptanceTree(
     goal_id: goalId,
     operation_id: request.operation_id,
     tree_evolution_status: evolutionStatus,
+    ...(executionReceipt !== null ? { tree_execution_receipt: executionReceipt } : {}),
     ...(evolutionStatus === "owner_gate_required"
       ? {
           reason_code: "acceptance_tree_relaxation_requires_owner_gate",
