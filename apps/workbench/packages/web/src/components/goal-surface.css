@@ -1,0 +1,433 @@
+/*
+ * A2UI Goal Surface.
+ *
+ * Everything is drawn from the tokens in styles.css: the surface follows the palette and the theme
+ * like any other page. The names below only repeat them, so a rule reads by role.
+ *
+ *   --gs-ink        primary text            --gs-panel  a card
+ *   --gs-ink-2      secondary text          --gs-well   a sunken field or a row inside a card
+ *   --gs-line       a divider               --gs-faint  a mark that is not text
+ *   --gs-line-2     a stronger divider
+ *
+ * Status colours (good, warning, serious) appear with an icon and a word, never on their own.
+ */
+.gs {
+  --gs-ink: var(--text);
+  --gs-ink-2: var(--muted);
+  --gs-faint: var(--faint);
+  --gs-line: var(--border);
+  --gs-line-2: var(--border-strong);
+  --gs-panel: var(--surface);
+  --gs-well: var(--surface-2);
+  /* A status colour as text: taken toward the text colour so it reads on its own tint. */
+  --gs-good-ink: color-mix(in srgb, var(--positive) 80%, var(--text));
+  --gs-warn-ink: color-mix(in srgb, var(--warn) 78%, var(--text));
+  --gs-serious-ink: color-mix(in srgb, var(--danger) 84%, var(--text));
+  --gs-note-ink: color-mix(in srgb, var(--chart-1) 78%, var(--text));
+  container: gs / inline-size;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+  color: var(--gs-ink);
+  font-size: 13px;
+}
+.gs p { margin: 0; }
+.gs svg { flex: none; }
+
+/* ---------- The bar: stages on the left, the loop and the tools on the right ---------- */
+.gs-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; min-width: 0; }
+.gs-stages { display: flex; flex-wrap: wrap; gap: 4px; margin: 0; padding: 0; list-style: none; }
+.gs-stage {
+  display: inline-flex; align-items: center; gap: 6px; height: 30px; padding: 0 10px 0 5px;
+  border: 1px solid transparent; border-radius: var(--radius-pill);
+  background: transparent; color: var(--gs-ink-2);
+  font: inherit; font-size: 13px; cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+.gs-stage:hover:not(:disabled) { background: var(--hover); color: var(--gs-ink); }
+.gs-stage[aria-pressed='true'] { background: var(--active); color: var(--gs-ink); font-weight: 600; }
+.gs-stage[data-current] { border-color: var(--gs-line-2); }
+.gs-stage-no {
+  display: inline-flex; align-items: center; justify-content: center; width: 20px; height: 20px;
+  border-radius: var(--radius-pill); background: var(--gs-well); color: var(--gs-ink-2);
+  font-size: 12px; font-variant-numeric: tabular-nums;
+}
+.gs-stage[aria-pressed='true'] .gs-stage-no { background: var(--gs-ink); color: var(--gs-panel); }
+.gs-bar-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-inline-start: auto; min-width: 0; }
+.gs-tool, .gs-outcome-close {
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px; height: 30px; padding: 0 10px;
+  border: 0; border-radius: var(--radius-pill); background: transparent; color: var(--gs-ink-2);
+  font: inherit; font-size: 13px; cursor: pointer;
+}
+.gs-tool:hover:not(:disabled), .gs-tool[aria-expanded='true'] { background: var(--hover); color: var(--gs-ink); }
+.gs-source {
+  padding: 3px 8px; border: 1px solid var(--gs-line); border-radius: var(--radius-pill);
+  color: var(--gs-ink-2); font-size: 12px; white-space: nowrap;
+}
+.gs-loop {
+  display: inline-flex; align-items: center; gap: 7px; max-width: 200px; height: 30px; padding: 0 10px 0 9px;
+  border: 1px solid var(--gs-line); border-radius: var(--radius-pill); background: var(--gs-panel);
+  color: var(--gs-ink); font: inherit; font-size: 13px; cursor: pointer;
+}
+.gs-loop:hover:not(:disabled) { background: var(--hover); }
+.gs-loop-dot { width: 7px; height: 7px; border-radius: var(--radius-pill); background: var(--gs-line-2); }
+.gs-loop[data-state='optimizing'] .gs-loop-dot { background: var(--positive); }
+.gs-loop[data-state='watching'] .gs-loop-dot { background: var(--chart-1); }
+.gs-loop[data-state='degraded'] .gs-loop-dot { background: var(--warn); }
+.gs-loop[data-state='paused'] .gs-loop-dot { background: var(--gs-faint); }
+.gs-loop-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.gs-loop-state { color: var(--gs-ink-2); font-size: 12px; white-space: nowrap; }
+
+/* What the last action did. A failure is said in full, with why. */
+.gs-outcome {
+  display: flex; align-items: center; gap: 8px; padding: 8px 8px 8px 12px;
+  border: 1px solid var(--gs-line); border-radius: var(--radius-sm); background: var(--gs-well);
+  color: var(--gs-ink-2); font-size: 13px; line-height: 1.45;
+}
+.gs-outcome[data-ok] > svg { color: var(--positive); }
+.gs-outcome:not([data-ok]) { border-color: color-mix(in srgb, var(--danger) 32%, var(--gs-line)); color: var(--gs-ink); }
+.gs-outcome:not([data-ok]) > svg { color: var(--danger); }
+.gs-outcome > span { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
+.gs-outcome-close { width: 28px; height: 28px; padding: 0; color: var(--gs-ink-2); }
+.gs-outcome-close:hover { background: var(--hover); color: var(--gs-ink); }
+
+.gs-notice {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 8px 8px 8px 12px; border: 1px solid color-mix(in srgb, var(--warn) 26%, var(--gs-line));
+  border-radius: var(--radius-sm); background: color-mix(in srgb, var(--warn) 7%, var(--gs-panel));
+  font-size: 13px; line-height: 1.45;
+}
+.gs-notice .ghost { width: auto; min-height: 30px; padding: 0 12px; font-size: 13px; }
+
+/* A refused layout: what was wrong, and two ways on. */
+.gs-refused {
+  display: flex; align-items: flex-start; gap: 10px; padding: 12px 14px;
+  border: 1px solid color-mix(in srgb, var(--danger) 30%, var(--gs-line)); border-radius: var(--radius);
+  background: color-mix(in srgb, var(--danger) 5%, var(--gs-panel));
+}
+.gs-refused-mark { display: inline-flex; margin-top: 1px; color: var(--danger); }
+.gs-refused-text { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 6px; }
+.gs-issues { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 5px; font-size: 13px; color: var(--gs-ink-2); }
+.gs-issues li { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; }
+.gs-issues code, .gs-tree-hint, .gs-pr-branch {
+  padding: 1px 6px; border-radius: var(--radius-xs); background: var(--code-bg);
+  color: var(--gs-ink); font-family: var(--mono); font-size: 12px; overflow-wrap: anywhere;
+}
+
+/* Loading, and a read that failed: both say what happened and offer the next step. */
+.gs-state {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 10px 12px; padding: 18px 20px;
+  border: 1px solid var(--gs-line); border-radius: var(--radius); background: var(--gs-panel);
+  color: var(--gs-ink-2); box-shadow: var(--shadow-card);
+}
+.gs-state > svg { color: var(--warn); }
+.gs-state p { flex: 1 1 200px; color: var(--gs-ink); line-height: 1.5; }
+.gs-state p.gs-meta { flex-basis: 100%; color: var(--gs-ink-2); font-size: 12.5px; }
+.gs-state .ghost { width: auto; }
+.gs-skeleton {
+  min-height: 240px; align-items: flex-start; color: var(--gs-ink-2);
+  background-color: var(--gs-panel);
+  background-image: linear-gradient(var(--gs-well), var(--gs-well)), linear-gradient(var(--gs-well), var(--gs-well));
+  background-repeat: no-repeat;
+  background-size: min(420px, 80%) 16px, 100% 110px;
+  background-position: 20px 52px, 0 94px;
+}
+
+/* ---------- The surface ---------- */
+.gs-canvas, .gs-stack { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
+.gs-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; min-width: 0; }
+.gs-grid[data-columns='1'] { grid-template-columns: minmax(0, 1fr); }
+.gs-grid[data-columns='3'] { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+
+.gs-card {
+  min-width: 0; padding: 14px 16px; border: 1px solid var(--gs-line); border-radius: var(--radius);
+  background: var(--gs-panel); box-shadow: var(--shadow-card);
+}
+.gs-card-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-block-end: 10px; min-width: 0; }
+.gs-card-head .gs-link { margin-inline-start: auto; }
+.gs-title {
+  display: inline-flex; align-items: center; gap: 6px; margin: 0;
+  font-size: 13.5px; font-weight: 600; line-height: 1.4; color: var(--gs-ink);
+}
+.gs-title svg { color: var(--gs-ink-2); }
+.gs-card > .gs-title { margin-block-end: 8px; }
+.gs-count { color: var(--gs-ink-2); font-size: 12px; font-variant-numeric: tabular-nums; }
+.gs-label { margin: 10px 0 4px; color: var(--gs-ink-2); font-size: 12px; font-weight: 600; }
+.gs-meta { margin-block-start: 4px; color: var(--gs-ink-2); font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
+.gs-note { margin-block-start: 8px; color: var(--gs-ink-2); font-size: 12.5px; line-height: 1.5; overflow-wrap: anywhere; }
+
+.gs-chip {
+  display: inline-flex; align-items: center; gap: 4px; height: 22px; padding: 0 8px;
+  border: 1px solid transparent; border-radius: var(--radius-pill); background: var(--gs-well);
+  color: var(--gs-ink-2); font-size: 12px; font-weight: 600; white-space: nowrap;
+}
+.gs-chip > svg { color: var(--gs-ink-2); }
+.gs-chip[data-tone='positive'] { background: var(--positive-bg); color: var(--gs-good-ink); }
+.gs-chip[data-tone='warn'] { background: color-mix(in srgb, var(--warn) 12%, var(--gs-panel)); color: var(--gs-warn-ink); }
+.gs-chip[data-tone='danger'] { background: var(--danger-bg); color: var(--gs-serious-ink); }
+.gs-chip[data-tone='info'] { background: color-mix(in srgb, var(--chart-1) 11%, var(--gs-panel)); color: var(--gs-note-ink); }
+.gs-chip[data-tone='positive'] > svg, .gs-verdict[data-tone='positive'] > svg { color: var(--positive); }
+.gs-chip[data-tone='warn'] > svg, .gs-verdict[data-tone='warn'] > svg { color: var(--warn); }
+.gs-chip[data-tone='danger'] > svg, .gs-verdict[data-tone='danger'] > svg { color: var(--danger); }
+
+.gs-empty {
+  display: flex; align-items: center; gap: 8px; padding: 12px 14px;
+  border: 1px dashed var(--gs-line-2); border-radius: var(--radius-sm); color: var(--gs-ink-2);
+}
+.gs-verdict { display: inline-flex; align-items: center; gap: 4px; font-size: 12.5px; font-weight: 600; color: var(--gs-ink-2); }
+
+.gs-row-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; min-width: 0; }
+.gs-row-title { min-width: 0; color: var(--gs-ink); font-size: 13.5px; font-weight: 600; line-height: 1.45; overflow-wrap: anywhere; }
+.gs-row-text { flex: 1 1 180px; min-width: 0; color: var(--gs-ink); font-size: 13px; line-height: 1.5; overflow-wrap: anywhere; }
+.gs-row-detail { margin-block-start: 4px; color: var(--gs-ink-2); font-size: 13px; line-height: 1.55; overflow-wrap: anywhere; }
+.gs-link {
+  display: inline-flex; align-items: center; gap: 4px; align-self: flex-start; margin-block-start: 2px;
+  border-bottom: 1px solid var(--gs-line-2); color: var(--gs-ink); font-size: 12.5px; text-decoration: none;
+}
+.gs-link:hover { border-color: var(--gs-ink); }
+
+/* Stack, Grid and Section place other components; a section with no heading only groups. */
+.gs-section { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.gs-section-toggle {
+  display: flex; align-items: center; gap: 6px; width: 100%; min-height: 32px; padding: 0;
+  border: 0; background: transparent; color: var(--gs-ink); font: inherit; font-size: 13.5px; font-weight: 600;
+  text-align: left; cursor: pointer;
+}
+.gs-section-toggle svg { color: var(--gs-ink-2); }
+.gs-section-body { display: flex; flex-direction: column; gap: 12px; padding-block: 2px 6px; }
+.gs-section-group { gap: 12px; }
+
+/* StatusBanner: the tone is a coloured edge and a mark; the words carry the meaning. */
+.gs-banner {
+  display: flex; align-items: flex-start; gap: 10px; padding: 12px 14px;
+  border: 1px solid var(--gs-line); border-inline-start: 3px solid var(--gs-line-2);
+  border-radius: var(--radius); background: var(--gs-well);
+}
+.gs-banner[data-tone='info'] { border-inline-start-color: var(--chart-1); background: color-mix(in srgb, var(--chart-1) 6%, var(--gs-panel)); }
+.gs-banner[data-tone='positive'] { border-inline-start-color: var(--positive); background: color-mix(in srgb, var(--positive) 5%, var(--gs-panel)); }
+.gs-banner[data-tone='warn'] { border-inline-start-color: var(--warn); background: color-mix(in srgb, var(--warn) 6%, var(--gs-panel)); }
+.gs-banner[data-tone='danger'] { border-inline-start-color: var(--danger); background: color-mix(in srgb, var(--danger) 5%, var(--gs-panel)); }
+.gs-banner-mark { display: inline-flex; margin-top: 1px; color: var(--gs-ink-2); }
+.gs-banner-mark svg { color: inherit; }
+.gs-banner[data-tone='info'] .gs-banner-mark { color: var(--chart-1); }
+.gs-banner[data-tone='positive'] .gs-banner-mark { color: var(--positive); }
+.gs-banner[data-tone='warn'] .gs-banner-mark { color: var(--warn); }
+.gs-banner[data-tone='danger'] .gs-banner-mark { color: var(--danger); }
+.gs-banner-text { flex: 1 1 auto; min-width: 0; }
+.gs-banner-title { color: var(--gs-ink); font-size: 14px; font-weight: 600; line-height: 1.45; overflow-wrap: anywhere; }
+.gs-banner-sub { margin-block-start: 2px; color: var(--gs-ink-2); font-size: 13px; line-height: 1.5; overflow-wrap: anywhere; }
+
+/* MetricCard: one reading, large, in proportional figures. */
+.gs-metric-value { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 5px; margin-block-start: 6px; }
+.gs-metric-num { color: var(--gs-ink); font-size: 30px; font-weight: 600; line-height: 1.15; letter-spacing: -0.01em; font-variant-numeric: proportional-nums; }
+.gs-metric-unit { color: var(--gs-ink-2); font-size: 15px; }
+.gs-metric-none { color: var(--gs-ink-2); font-size: 30px; font-weight: 600; line-height: 1.15; }
+.gs-metric-delta { margin-block-start: 4px; color: var(--gs-ink-2); font-size: 13px; }
+.gs-metric-target { display: flex; flex-wrap: wrap; align-items: center; margin-block-start: 8px; color: var(--gs-ink-2); font-size: 12.5px; }
+.gs-metric-target .gs-verdict { margin-inline-start: 8px; }
+.gs-metric-foot { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 12px; margin-block-start: 12px; }
+.gs-metric-last { color: var(--gs-ink-2); font-size: 12.5px; }
+.gs-metric-foot .gs-meta { margin: 0; margin-inline-start: auto; }
+.gs-spark { display: block; overflow: visible; }
+
+/* TrendChart: one line, a dashed target, hairline grid. Text in text colours, never in the series colour. */
+.gs-chart-card .gs-title { margin-block-end: 4px; }
+.gs-chart { position: relative; margin-block-start: 8px; max-width: 100%; border-radius: var(--radius-sm); cursor: crosshair; }
+.gs-chart:focus-visible { outline: 2px solid color-mix(in srgb, var(--text) 30%, transparent); outline-offset: 3px; }
+.gs-chart-svg { display: block; max-width: 100%; }
+.gs-chart-grid { stroke: var(--gs-line); stroke-width: 1; }
+.gs-chart-tick { fill: var(--gs-ink-2); font-family: var(--font); font-size: 12px; font-variant-numeric: tabular-nums; }
+.gs-chart-target { stroke: var(--gs-ink-2); stroke-width: 1; stroke-dasharray: 4 4; }
+.gs-chart-target-label { fill: var(--gs-ink-2); font-family: var(--font); font-size: 12px; }
+.gs-chart-line { fill: none; stroke: var(--chart-1); stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+.gs-chart-cursor { stroke: var(--gs-line-2); stroke-width: 1; }
+.gs-chart-dot { fill: var(--chart-1); stroke: var(--gs-panel); stroke-width: 2; }
+.gs-chart-tip {
+  position: absolute; top: 2px; transform: translateX(-50%); display: flex; flex-direction: column; gap: 1px;
+  padding: 6px 9px; border: 1px solid var(--gs-line); border-radius: var(--radius-sm);
+  background: var(--gs-panel); box-shadow: var(--shadow-card); pointer-events: none; white-space: nowrap;
+}
+.gs-chart-tip[data-align='start'] { transform: translateX(0); }
+.gs-chart-tip[data-align='end'] { transform: translateX(-100%); }
+.gs-tip-index { color: var(--gs-ink-2); font-size: 12px; font-variant-numeric: tabular-nums; }
+.gs-tip-value { color: var(--gs-ink); font-size: 13px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.gs-chart-note { display: flex; align-items: flex-start; gap: 8px; margin-block-start: 10px; color: var(--gs-ink-2); font-size: 12.5px; line-height: 1.5; }
+.gs-chart-note > svg { margin-top: 2px; }
+.gs-chart-note[data-tone='danger'] > svg { color: var(--danger); }
+.gs-chart-note[data-tone='warn'] > svg { color: var(--warn); }
+
+/* EvidenceList, HypothesisTree and MemoryList: rows divided by hairlines, each led by a labelled mark. */
+.gs-evidence, .gs-rows, .gs-checks { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; }
+.gs-evidence > li, .gs-rows > li { display: flex; flex-direction: column; gap: 4px; padding-block: 10px; border-top: 1px solid var(--gs-line); }
+.gs-evidence > li:first-child, .gs-rows > li:first-child { padding-block-start: 2px; border-top: 0; }
+.gs-evidence > li:last-child, .gs-rows > li:last-child { padding-block-end: 2px; }
+
+/* SolutionCompare: proposals side by side; the chosen one is the card with the strong edge. */
+.gs-solutions { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(240px, 100%), 1fr)); gap: 12px; }
+.gs-solution {
+  display: flex; flex-direction: column; gap: 8px; min-width: 0; padding: 12px 14px;
+  border: 1px solid var(--gs-line); border-radius: var(--radius-sm); background: var(--gs-well);
+}
+.gs-solution[data-selected] { border-color: var(--gs-ink); background: var(--gs-panel); }
+.gs-solution .gs-row-title { flex: 1 1 100%; }
+.gs-tradeoffs { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 3px; color: var(--gs-ink-2); font-size: 13px; line-height: 1.5; }
+.gs-tradeoffs li { position: relative; padding-inline-start: 12px; }
+.gs-tradeoffs li::before { content: ''; position: absolute; inset-inline-start: 0; top: 0.72em; width: 5px; height: 1px; background: var(--gs-ink-2); }
+.gs-solution .gs-actions-row { margin-block-start: 4px; }
+
+/* VisualBeforeAfter: two frames; each row is a line of what the screen says. */
+.gs-visual { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.gs-visual-pane {
+  display: flex; flex-direction: column; gap: 10px; min-width: 0; padding: 12px;
+  border: 1px solid var(--gs-line); border-radius: var(--radius-sm); background: var(--gs-well);
+}
+.gs-visual-pane[data-tone='positive'] { border-color: color-mix(in srgb, var(--positive) 34%, var(--gs-line)); }
+.gs-visual-pane[data-tone='warn'] { border-color: color-mix(in srgb, var(--warn) 34%, var(--gs-line)); }
+.gs-visual-pane[data-tone='danger'] { border-color: color-mix(in srgb, var(--danger) 34%, var(--gs-line)); }
+.gs-visual-tag { color: var(--gs-ink-2); font-size: 12px; font-weight: 600; }
+.gs-visual-pane[data-tone='positive'] .gs-visual-tag { color: var(--gs-good-ink); }
+.gs-visual-pane[data-tone='warn'] .gs-visual-tag { color: var(--gs-warn-ink); }
+.gs-visual-pane[data-tone='danger'] .gs-visual-tag { color: var(--gs-serious-ink); }
+.gs-visual-frame { display: flex; flex-direction: column; gap: 6px; padding: 10px; border: 1px dashed var(--gs-line-2); border-radius: var(--radius-sm); background: var(--gs-panel); }
+.gs-visual-row { display: flex; flex-wrap: wrap; gap: 4px; }
+.gs-visual-row > span {
+  min-width: 0; padding: 3px 8px; border: 1px solid var(--gs-line); border-radius: var(--radius-xs);
+  background: var(--gs-well); color: var(--gs-ink-2); font-size: 12px; line-height: 1.4; overflow-wrap: anywhere;
+}
+.gs-visual-cta { align-self: flex-start; margin-block-start: 4px; padding: 5px 12px; border-radius: var(--radius-pill); background: var(--accent); color: var(--accent-fg); font-size: 12px; font-weight: 600; }
+.gs-visual-image { display: block; width: 100%; height: auto; border: 1px solid var(--gs-line); border-radius: var(--radius-sm); background: var(--picture-bg); }
+
+/* DiffPreview: a bounded diff that scrolls sideways rather than widening the page. */
+.gs-pr-branch { padding: 2px 6px; }
+.gs-diff-lines {
+  margin: 0; padding-block: 8px; list-style: none; overflow-x: auto;
+  border: 1px solid var(--gs-line); border-radius: var(--radius-sm); background: var(--code-bg);
+  font-family: var(--mono); font-size: 12px; line-height: 1.75;
+}
+.gs-diff-lines > li { padding-inline: 12px; color: var(--gs-ink); white-space: pre; }
+.gs-diff-lines > li[data-kind='add'] { background: color-mix(in srgb, var(--positive) 14%, transparent); }
+.gs-diff-lines > li[data-kind='del'] { background: color-mix(in srgb, var(--danger) 12%, transparent); color: var(--gs-ink-2); }
+.gs-diff-lines > li[data-kind='hunk'] { background: var(--gs-well); color: var(--gs-ink-2); }
+.gs-show-all { width: auto; margin-block-start: 10px; min-height: 32px; padding: 0 14px; font-size: 13px; }
+
+/* Checklist */
+.gs-check { display: flex; align-items: flex-start; gap: 10px; padding-block: 8px; border-top: 1px solid var(--gs-line); }
+.gs-check:first-child { padding-block-start: 2px; border-top: 0; }
+.gs-check:last-child { padding-block-end: 2px; }
+.gs-check input { flex: none; width: 15px; height: 15px; margin: 3px 0 0; accent-color: var(--accent); }
+.gs-check input:disabled { cursor: default; }
+.gs-check-text { flex: 1 1 auto; min-width: 0; color: var(--gs-ink); font-size: 13px; line-height: 1.5; overflow-wrap: anywhere; }
+.gs-check[data-done] .gs-check-text { color: var(--gs-ink-2); text-decoration: line-through; text-decoration-color: var(--gs-faint); }
+.gs-owner { flex: none; padding-block-start: 2px; color: var(--gs-ink-2); font-size: 12px; }
+
+/* DataTable: tabular figures, because the rows are there to be compared. */
+.gs-table-wrap { overflow-x: auto; border: 1px solid var(--gs-line); border-radius: var(--radius-sm); }
+.gs-table-wrap:focus-visible { outline: 2px solid color-mix(in srgb, var(--text) 30%, transparent); outline-offset: 2px; }
+.gs-table { width: 100%; border-collapse: collapse; font-size: 13px; font-variant-numeric: tabular-nums; }
+.gs-table th, .gs-table td { padding: 8px 12px; border-top: 1px solid var(--gs-line); text-align: left; vertical-align: top; color: var(--gs-ink); overflow-wrap: anywhere; }
+.gs-table thead th { padding-block: 6px; border-top: 0; background: var(--gs-well); color: var(--gs-ink-2); font-size: 12px; font-weight: 600; white-space: nowrap; }
+.gs-table tbody th { font-weight: 600; }
+.gs-table tr[data-hl] > th, .gs-table tr[data-hl] > td { background: color-mix(in srgb, var(--accent) 6%, var(--gs-panel)); }
+.gs-table tr[data-hl] > th:first-child { box-shadow: inset 3px 0 0 var(--accent); }
+
+/* ActionBar: the one place with buttons that run something. */
+.gs-actionbar { display: flex; flex-direction: column; gap: 8px; }
+.gs-actions-hint { color: var(--gs-ink-2); font-size: 13px; line-height: 1.5; }
+.gs-actions-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.gs-actions-row > .primary, .gs-actions-row > .ghost { width: auto; min-height: 34px; padding: 0 14px; font-size: 13.5px; }
+.gs-actions-row > button[aria-busy] { opacity: 0.72; }
+
+/* ---------- The inspector ---------- */
+.gs-inspector {
+  display: flex; flex-direction: column; min-width: 0; overflow: hidden;
+  border: 1px solid var(--gs-line); border-radius: var(--radius); background: var(--gs-panel); box-shadow: var(--shadow-card);
+}
+.gs-tabs { display: flex; gap: 2px; padding: 6px 8px 0; border-bottom: 1px solid var(--gs-line); overflow-x: auto; }
+.gs-tab {
+  display: inline-flex; align-items: center; gap: 6px; height: 34px; padding: 0 10px;
+  border: 0; border-bottom: 2px solid transparent; background: transparent; color: var(--gs-ink-2);
+  font: inherit; font-size: 13px; white-space: nowrap; cursor: pointer;
+}
+.gs-tab:hover { color: var(--gs-ink); }
+.gs-tab[aria-selected='true'] { border-bottom-color: var(--gs-ink); color: var(--gs-ink); font-weight: 600; }
+.gs-tab:focus-visible { outline: 2px solid color-mix(in srgb, var(--text) 30%, transparent); outline-offset: -2px; border-radius: var(--radius-xs); }
+.gs-inspector-body { min-height: 132px; max-height: min(52vh, 460px); overflow: auto; padding: 12px; }
+.gs-editor { display: flex; flex-direction: column; gap: 8px; }
+.gs-json {
+  display: block; width: 100%; min-height: 240px; max-height: 320px; margin: 0; padding: 10px 12px;
+  border: 1px solid var(--gs-line-2); border-radius: var(--radius-sm); background: var(--code-bg);
+  color: var(--gs-ink); font-family: var(--mono); font-size: 12px; line-height: 1.6; tab-size: 2; resize: vertical;
+}
+textarea.gs-json:focus { outline: 2px solid color-mix(in srgb, var(--text) 30%, transparent); outline-offset: 1px; }
+.gs-json[readonly] { color: var(--gs-ink-2); }
+pre.gs-json { min-height: 0; max-height: none; border: 0; padding: 4px 0 8px 24px; background: transparent; white-space: pre-wrap; overflow-wrap: anywhere; }
+.gs-editor-status { font-size: 12.5px; }
+.gs-tree { display: flex; flex-direction: column; }
+.gs-tree-key { padding-block: 4px; border-top: 1px solid var(--gs-line); }
+.gs-tree-key:first-child { border-top: 0; }
+.gs-tree-key summary { display: flex; align-items: center; gap: 10px; padding-block: 4px; list-style: none; cursor: pointer; }
+.gs-tree-key summary::-webkit-details-marker { display: none; }
+.gs-tree-key summary::before { content: '+'; width: 12px; color: var(--gs-ink-2); font-family: var(--mono); }
+.gs-tree-key[open] > summary::before { content: '-'; }
+.gs-tree-key summary code { color: var(--gs-ink); font-family: var(--mono); font-size: 12.5px; }
+.gs-tree-hint { padding: 0; background: transparent; color: var(--gs-ink-2); }
+.gs-catalog { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; }
+.gs-catalog-item { display: flex; align-items: flex-start; gap: 12px; padding-block: 10px; border-top: 1px solid var(--gs-line); }
+.gs-catalog-item:first-child { padding-block-start: 2px; border-top: 0; }
+.gs-catalog-text { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.gs-catalog-text code { color: var(--gs-ink); font-family: var(--mono); font-size: 12.5px; }
+.gs-catalog-text .gs-meta { margin: 0; }
+.gs-catalog-item .ghost { flex: none; width: auto; min-height: 30px; padding: 0 12px; font-size: 13px; }
+.gs-inspector-foot { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 10px 12px; border-top: 1px solid var(--gs-line); background: var(--gs-well); }
+.gs-inspector-foot .gs-meta { flex: 1 1 140px; margin: 0; color: var(--gs-ink-2); }
+.gs-inspector-foot button { width: auto; min-height: 32px; padding: 0 14px; font-size: 13px; }
+
+/* ---------- The Stitch Loop dialog ---------- */
+.gs-loop-dialog .dialog-field > span { display: block; margin-block-end: 8px; color: var(--gs-ink-2); font-size: 13px; }
+.gs-picker { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-block-end: 14px; font-size: 13px; }
+.gs-picker-label { color: var(--gs-ink-2); }
+.gs-picker .ghost { width: auto; max-width: 240px; min-height: 34px; font-size: 13.5px; }
+.gs-picker-value { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.gs-field-hint {
+  margin: -6px 0 14px; padding: 8px 10px; border-inline-start: 3px solid var(--gs-line-2); border-radius: var(--radius-sm);
+  background: var(--gs-well); color: var(--gs-ink-2); font-size: 12.5px; line-height: 1.5;
+}
+.gs-field-hint[data-tone='positive'] { border-inline-start-color: var(--positive); }
+.gs-field-hint[data-tone='warn'] { border-inline-start-color: var(--warn); }
+.gs-field-hint[data-tone='danger'] { border-inline-start-color: var(--danger); }
+.gs-loop-facts { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin-block-end: 14px; color: var(--gs-ink-2); font-size: 13px; }
+.gs-loop-facts > svg { color: var(--gs-ink-2); }
+.gs-loop-facts .ghost { width: auto; min-height: 32px; padding: 0 12px; font-size: 13px; }
+.gs-loop-error { display: flex; align-items: flex-start; gap: 8px; margin-block-end: 12px; color: var(--gs-warn-ink); font-size: 13px; line-height: 1.5; }
+.gs-loop-error > svg { margin-top: 2px; color: var(--warn); }
+.gs-loop-dialog .dialog-actions button { width: auto; }
+
+/* ---------- Narrower: one column, then the bar in two rows ---------- */
+@container gs (max-width: 860px) {
+  .gs-grid[data-columns='3'] { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@container gs (max-width: 560px) {
+  .gs-grid, .gs-visual { grid-template-columns: minmax(0, 1fr); }
+}
+@container gs (max-width: 440px) {
+  .gs-stage-no { display: none; }
+  .gs-stage { padding-inline: 10px; }
+  .gs-bar-tools { width: 100%; margin-inline-start: 0; }
+  .gs-loop { flex: 1 1 auto; max-width: none; }
+  .gs-loop-state, .gs-tool span, .gs-source { display: none; }
+  .gs-tab { padding: 0 8px; }
+  .gs-tab svg { display: none; }
+  .gs-card { padding: 12px; }
+}
+
+/* ---------- The switch, on the reader's own navigation ---------- */
+.goal-details > .goal-surface-switch {
+  display: inline-flex; align-items: center; gap: 6px; height: 32px; margin-block-end: 10px; padding: 0 10px;
+  border: 1px solid var(--border); border-radius: var(--radius-pill); background: transparent; color: var(--muted);
+  font: inherit; font-size: 13px; cursor: pointer;
+}
+.goal-details > .goal-surface-switch:hover { background: var(--hover); color: var(--text); }
+.goal-details > .goal-surface-switch[aria-pressed='true'] { background: var(--hover); border-color: var(--border-strong); color: var(--text); font-weight: 600; }
+.managed-goal-sections > .goal-surface-switch { margin-inline-end: 6px; padding-inline-end: 12px; border-radius: 6px 0 0 6px; }
+.managed-goal-sections > .goal-surface-switch[aria-pressed='true'] { background: var(--hover); color: var(--text); font-weight: 600; }

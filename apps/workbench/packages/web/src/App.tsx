@@ -4747,6 +4747,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
                 : <GoalDetails machineAvailable={hostUp && (!hostId || hostsLoaded)} token={token} goalId={readerGoalId} goal={readerGoal} threads={threads}
                     section={goalRequest?.section ?? null}
                     directReader onChanged={goalsChanged}
+                    surfaceApi={api} hostId={hostId}
                     onSectionChange={view === 'goals' ? (nextSection) => {
                       setGoalRequest(prev => syncGoalReaderSection(prev, readerGoalId, nextSection));
                     } : undefined}
@@ -5351,6 +5352,8 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
           <GoalDetailPanel
             key={`${hostId ?? ''}:${activeGoalPanel.threadId ?? 'steward'}:${activeGoalPanel.goalId}`}
             token={token}
+            surfaceApi={api}
+            hostId={hostId}
             machineAvailable={hostUp && (!hostId || hostsLoaded)}
             goalId={activeGoalPanel.goalId}
             title={panelTitle}
