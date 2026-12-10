@@ -39,6 +39,7 @@ class _FakeMaServerState:
         self.turn_counter = 0
         self.fail_next_post_status: int | None = None
         self.fail_next_post_body: str = ""
+        self.drop_next_events_get: bool = False
         self.emit_error_on_next_turn: bool = False
         self.emit_compaction_on_next_turn: bool = False
 
@@ -67,9 +68,27 @@ def _start_fake_ma_server(state: _FakeMaServerState) -> tuple[ThreadingHTTPServe
                 return
             if len(parts) == 5 and parts[:3] == ["api", "v3", "sessions"] and parts[4] == "events":
                 sid = parts[3]
+                from urllib.parse import parse_qs, urlparse
+
+                qs = parse_qs(urlparse(self.path).query)
                 with state.lock:
+                    if state.drop_next_events_get:
+                        state.drop_next_events_get = False
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", "1024")
+                        self.end_headers()
+                        self.wfile.write(b'{"data":[')
+                        self.wfile.flush()
+                        return
                     events = list(state.events_by_session.get(sid, []))
-                self._send_json(200, {"data": events, "has_more": False})
+                if qs.get("order", ["asc"])[0] == "desc":
+                    events = list(reversed(events))
+                limit = int(qs.get("limit", ["100"])[0])
+                offset = int(qs.get("page", ["0"])[0])
+                page_slice = events[offset : offset + limit]
+                next_page = str(offset + limit) if offset + limit < len(events) else None
+                self._send_json(200, {"data": page_slice, "next_page": next_page})
                 return
             self._send_json(404, {"error": "not found"})
 
@@ -263,6 +282,11 @@ def test_ark_ma_http_client_and_chat_adapter_two_turns_byok_headers_and_redactio
         assert adapter.last_compaction_observed is True
         assert adapter.context_generation != gen_before
         assert seen_usage[-1]["cache_tokens"] == 600
+
+        # Transient truncated GET (IncompleteRead) on /events must retry and succeed transparently
+        state.drop_next_events_get = True
+        resp3 = adapter.start_turn("third question after drop", None)
+        assert "reply-3:" in str(resp3.get("message") or "")
 
         # Error turn must fail closed
         state.emit_error_on_next_turn = True

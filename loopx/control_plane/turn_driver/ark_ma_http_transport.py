@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+import http.client
 import json
 import os
 import re
@@ -31,6 +32,8 @@ _TERMINAL_TURN_EVENT_TYPES = frozenset({
     "session.thread_status_idle",
     "session.error",
 })
+_RETRYABLE_GET_HTTP_STATUSES = frozenset({429, 500, 502, 503, 504})
+_GET_RETRY_BACKOFFS = (0.3, 0.8, 1.5)
 
 
 class ArkMaClientError(RuntimeError):
@@ -157,32 +160,59 @@ class ArkMaHttpClient:
                             secrets.append(part)
         data = json.dumps(dict(body)).encode("utf-8") if body is not None else None
         url = self._api_path(path)
-        req = urllib.request.Request(url, data=data, headers=headers, method=method)
-        socket_timeout = min(60.0, timeout_seconds) if timeout_seconds is not None else 60.0
-        try:
-            with urllib.request.urlopen(req, timeout=max(0.1, socket_timeout)) as resp:
-                raw = resp.read().decode("utf-8", errors="replace")
-        except urllib.error.HTTPError as exc:
-            detail = _redact_secrets(
-                exc.read().decode("utf-8", errors="replace").strip()[:400],
-                secrets,
-            )
-            raise ArkMaClientError(
-                f"Ark MA HTTP {method} {path} returned {exc.code}: {detail}",
-                failure_kind="contract_rejected",
-            ) from exc
-        except TimeoutError as exc:
-            raise ArkMaClientError(
-                f"Ark MA HTTP {method} {path} timed out",
-                failure_kind="executor_timeout",
-            ) from exc
-        except urllib.error.URLError as exc:
-            reason = _redact_secrets(str(exc.reason), secrets)
-            failure_kind = "executor_timeout" if isinstance(exc.reason, TimeoutError) else "contract_rejected"
-            raise ArkMaClientError(
-                f"Ark MA HTTP {method} {path} failed: {reason}",
-                failure_kind=failure_kind,
-            ) from exc
+        deadline = time.monotonic() + timeout_seconds if timeout_seconds is not None else None
+        max_attempts = (1 + len(_GET_RETRY_BACKOFFS)) if method.upper() == "GET" else 1
+        raw = ""
+        for attempt in range(max_attempts):
+            rem = (deadline - time.monotonic()) if deadline is not None else None
+            if rem is not None and rem <= 0:
+                raise ArkMaClientError(
+                    "Ark MA HTTP request exceeded timeout_seconds",
+                    failure_kind="executor_timeout",
+                )
+            socket_timeout = min(60.0, rem) if rem is not None else 60.0
+            req = urllib.request.Request(url, data=data, headers=headers, method=method)
+            try:
+                with urllib.request.urlopen(req, timeout=max(0.1, socket_timeout)) as resp:
+                    raw = resp.read().decode("utf-8", errors="replace")
+                break
+            except urllib.error.HTTPError as exc:
+                detail = _redact_secrets(
+                    exc.read().decode("utf-8", errors="replace").strip()[:400],
+                    secrets,
+                )
+                if method.upper() == "GET" and exc.code in _RETRYABLE_GET_HTTP_STATUSES and attempt + 1 < max_attempts:
+                    backoff = _GET_RETRY_BACKOFFS[attempt]
+                    if deadline is None or (deadline - time.monotonic()) > backoff:
+                        time.sleep(backoff)
+                        continue
+                raise ArkMaClientError(
+                    f"Ark MA HTTP {method} {path} returned {exc.code}: {detail}",
+                    failure_kind="contract_rejected",
+                ) from exc
+            except TimeoutError as exc:
+                if method.upper() == "GET" and attempt + 1 < max_attempts:
+                    backoff = _GET_RETRY_BACKOFFS[attempt]
+                    if deadline is None or (deadline - time.monotonic()) > backoff:
+                        time.sleep(backoff)
+                        continue
+                raise ArkMaClientError(
+                    f"Ark MA HTTP {method} {path} timed out",
+                    failure_kind="executor_timeout",
+                ) from exc
+            except (urllib.error.URLError, http.client.HTTPException, OSError) as exc:
+                raw_reason = str(exc.reason) if isinstance(exc, urllib.error.URLError) else f"{type(exc).__name__}: {exc}"
+                reason = _redact_secrets(raw_reason, secrets)
+                is_timeout = isinstance(exc, urllib.error.URLError) and isinstance(exc.reason, TimeoutError)
+                if method.upper() == "GET" and attempt + 1 < max_attempts:
+                    backoff = _GET_RETRY_BACKOFFS[attempt]
+                    if deadline is None or (deadline - time.monotonic()) > backoff:
+                        time.sleep(backoff)
+                        continue
+                raise ArkMaClientError(
+                    f"Ark MA HTTP {method} {path} failed: {reason}",
+                    failure_kind="executor_timeout" if is_timeout else "contract_rejected",
+                ) from exc
         try:
             payload = json.loads(raw)
         except ValueError as exc:
@@ -265,15 +295,22 @@ class ArkMaHttpClient:
         self,
         session_id: str,
         *,
+        stop_ids: set[str] | None = None,
+        anchor_event_id: str | None = None,
+        limit: int = 50,
         timeout_seconds: float | None = None,
     ) -> list[dict[str, Any]]:
         quoted = urllib.parse.quote(session_id, safe="")
         events: list[dict[str, Any]] = []
         cursor: str | None = None
+        cursor_param = "page"
+        seen_page_tokens: set[str] = set()
+        stop_set = stop_ids or set()
+        hit_boundary = False
         for _ in range(50):
-            query = f"/sessions/{quoted}/events?limit=100"
+            query = f"/sessions/{quoted}/events?limit={limit}&order=desc"
             if cursor:
-                query += f"&after={urllib.parse.quote(cursor, safe='')}"
+                query += f"&{cursor_param}={urllib.parse.quote(cursor, safe='')}"
             page = self._request_json("GET", query, timeout_seconds=timeout_seconds)
             batch = page.get("data")
             if not isinstance(batch, list) or not batch:
@@ -287,11 +324,45 @@ class ArkMaHttpClient:
                     ev_id = item.get("id")
                     if isinstance(ev_id, str) and ev_id.strip():
                         last_id = ev_id.strip()
-            has_more = bool(page.get("has_more"))
-            next_cursor = page.get("next_cursor") or page.get("last_id") or last_id
-            if not has_more or added == 0 or not isinstance(next_cursor, str) or next_cursor == cursor:
+                        if (anchor_event_id and last_id == anchor_event_id) or (last_id in stop_set):
+                            hit_boundary = True
+            if hit_boundary:
                 break
+            next_page = page.get("next_page")
+            if isinstance(next_page, str) and next_page.strip():
+                cursor_param = "page"
+                next_cursor = next_page.strip()
+            elif page.get("has_more"):
+                cursor_param = "after"
+                raw_next = page.get("next_cursor") or page.get("last_id") or last_id
+                next_cursor = str(raw_next).strip() if isinstance(raw_next, str) and raw_next.strip() else None
+            else:
+                next_cursor = None
+            if not next_cursor or added == 0 or next_cursor in seen_page_tokens:
+                break
+            seen_page_tokens.add(next_cursor)
             cursor = next_cursor
+        if len(events) >= 2:
+            if anchor_event_id:
+                idx_a = next(
+                    (i for i, item in enumerate(events) if str(item.get("id") or "") == anchor_event_id),
+                    None,
+                )
+                idx_s = next(
+                    (i for i, item in enumerate(events) if str(item.get("id") or "") in stop_set),
+                    None,
+                )
+                if idx_a is not None:
+                    is_desc = (idx_a < idx_s) if idx_s is not None else (idx_a > 0)
+                    if is_desc:
+                        events.reverse()
+                        idx_a = len(events) - 1 - idx_a
+                    events = events[idx_a:]
+            else:
+                first_ts = str(events[0].get("created_at") or "")
+                last_ts = str(events[-1].get("created_at") or "")
+                if first_ts and last_ts and first_ts > last_ts:
+                    events.reverse()
         return events
 
     def send_turn_events(
@@ -323,11 +394,10 @@ class ArkMaHttpClient:
                 )
             return rem
 
-        prior_events = self._list_session_events(session_id, timeout_seconds=remaining())
+        prior_events = self._list_session_events(session_id, limit=5, timeout_seconds=remaining())
         seen_ids: set[str] = {
             str(item.get("id")) for item in prior_events if isinstance(item.get("id"), str) and item.get("id")
         }
-        prior_count = len(prior_events)
 
         request_id = f"loopx_{uuid.uuid4().hex[:16]}"
         extra_headers: dict[str, str] = {
@@ -364,9 +434,14 @@ class ArkMaHttpClient:
         while True:
             if cancel_event is not None and cancel_event.is_set():
                 return collected
-            all_events = self._list_session_events(session_id, timeout_seconds=remaining())
-            tail = all_events[prior_count:] if len(all_events) >= prior_count else all_events
-            for item in tail:
+            recent_events = self._list_session_events(
+                session_id,
+                stop_ids=seen_ids,
+                anchor_event_id=anchor_event_id,
+                limit=50,
+                timeout_seconds=remaining(),
+            )
+            for item in recent_events:
                 ev_id = str(item.get("id") or "")
                 if ev_id and ev_id in seen_ids:
                     continue
