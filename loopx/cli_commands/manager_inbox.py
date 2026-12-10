@@ -538,16 +538,17 @@ def handle_manager_inbox(args, registry_path, runtime_root):
             )
         elif args.manager_inbox_action == "read":
             from ..control_plane.collaboration.peers import read_inbox
-            from ..control_plane.turn_driver.codex_context import native_inbox_read_turn
+            from ..control_plane.turn_driver.codex_context import native_inbox_read_scope
 
             request_id = getattr(args, "request_id", None)
-            turn_id = native_inbox_read_turn(
+            native_read = native_inbox_read_scope(
                 registry_path=registry_path, runtime_root=runtime_root,
                 goal_id=args.goal_id, agent_id=args.agent_id,
                 requested_turn_id=getattr(args, "turn_instance_id", None),
                 context_directory=context_directory, context_root=context_root,
             )
-            if turn_id is None and context_directory is None:
+            turn_id = native_read.turn_instance_id if native_read else None
+            if native_read is None and context_directory is None:
                 from ..hosts.agy.thread_activity import antigravity_inbox_read_turn
 
                 turn_id = antigravity_inbox_read_turn(
@@ -560,7 +561,8 @@ def handle_manager_inbox(args, registry_path, runtime_root):
                 )
             result = read_inbox(runtime_root, registry_path, args.goal_id, args.agent_id,
                                 workspace=Path.cwd(), cursor=cursor, operation_cursor=operation_cursor,
-                                request_id=request_id, attention_only=attention_only, turn_instance_id=turn_id)
+                                request_id=request_id, attention_only=attention_only, turn_instance_id=turn_id,
+                                summarize_assessed_requests=bool(native_read and native_read.summarize_assessed_requests))
             result["instruction"] += " " + collaboration_answer_instruction()
             if request_id is None:
                 result["followthrough"] += (

@@ -415,6 +415,10 @@ async function pendingPage(source: InboxSource, params: JsonObject, boundReader:
   }
   const folder = join(source.root, "entries", digest(target(source)));
   const includeSettled = source.recipient ? params.include_settled === true : attentionOnly && boundReader;
+  // The replan reader can reuse incoming summaries without acquiring result
+  // offers or changing which settled requests belong to its attention list.
+  const summarizeAssessed = boundReader || params.operation === "receiver_read"
+    && params.summarize_assessed_requests === true;
   const entries: {item: JsonObject; summary: boolean}[] = [];
   for (const [index, name] of (source.turnStartCandidates?.incoming ?? names(folder)).entries()) {
     if (index > 0 && index % 128 === 0) await yieldToRuntime();
@@ -422,11 +426,11 @@ async function pendingPage(source: InboxSource, params: JsonObject, boundReader:
     const row = pendingEntry(source, join(folder, name));
     // Share immutable result records within this synchronous projection. The
     // next page or read observes the store again, including delivery state.
-    const reads: ResultReads | undefined = attentionOnly && boundReader ? {replies: new Map()} : undefined;
+    const reads: ResultReads | undefined = attentionOnly && summarizeAssessed ? {replies: new Map()} : undefined;
     const state = receiptState(source.root, row, reads);
     if (state.kind === "settled" && !includeSettled) continue;
     if (!lifecycle(source, "inbox_observe", row)) continue;
-    const projected = attentionOnly ? incomingAttentionEntry(source, row, state, boundReader, reads)
+    const projected = attentionOnly ? incomingAttentionEntry(source, row, state, summarizeAssessed, reads)
       : {item: inboxItem(row, state), summary: false};
     if (!projected) continue;
     entries.push(projected);
