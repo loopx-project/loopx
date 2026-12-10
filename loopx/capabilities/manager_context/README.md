@@ -1122,6 +1122,11 @@ A row marked `manual` needs operator review. For a valid provider attempt
 the report includes the intent and receipt digests and whether a locator
 exists. The provider locator and message body stay in private storage.
 
+When an unresolved return holds later queued conclusions in the same readable
+publication chain, its row includes `blocked_update_count`. This count describes
+the impact of reconciling that return. `open_count` still counts unresolved
+delivery effects. A missing or unreadable link ends the verified chain.
+
 `unverified_since` records the first possible dispatch or observed uncertainty
 in the current unresolved episode. Historical cases can have an unknown start.
 `age_seconds` is also unknown if the observation clock predates the start.
