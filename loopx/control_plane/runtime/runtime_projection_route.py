@@ -174,7 +174,11 @@ def resolve_goal_source_runtime_route(
         )
 
     default_global_root = _default_global_runtime_root(invoked_registry)
-    if default_global_root is not None and not registry_payload.get("common_runtime_root"):
+    if (
+        undeclared_runtime_root is not None
+        and default_global_root is not None
+        and not registry_payload.get("common_runtime_root")
+    ):
         invoked_runtime = default_global_root
     else:
         invoked_runtime = _registry_runtime_root(
