@@ -794,9 +794,9 @@ test("Mixed-candidate batch matches sequential evaluation parity, rejects missin
   assert.equal(rolling.metrics[0]!.ratchet.best_value, 1.0);
   assert.equal(rolling.metrics[0]!.ratchet.window_start_best_value, 1.0);
 
-  // 5. Tightening acceptance (evolve -> inspect -> diagnostic -> first qualified under new basis):
-  // Immediately separates prior-basis historical best (9 ms) from current-basis best (null / cold_start_ready)
-  // until the first candidate passes all current gates.
+  // 5. Tightening acceptance on one continuous chain (prior pass 9ms -> prior gate failure -> evolve -> inspect -> true new-basis failure -> first new-basis promotion 13ms):
+  // Immediately retires BOTH prior-basis best (9 ms -> historical_best_value) AND prior-basis failed gate observation
+  // so zero-evaluation inspect under the tightened basis reports cold_start_ready and all gates unverified!
   let transition = bootstrapAcceptanceTree({
     goal_id: "basis-transition",
     objective: "Reduce latency < 20ms",
@@ -811,6 +811,19 @@ test("Mixed-candidate batch matches sequential evaluation parity, rejects missin
     metric_readings: [{ metric_id: tMid, value: 9.0, candidate_ref: "cand-A", turn_index: 0 }],
   });
   assert.equal(transition.milestone_status, "ratchet_promoted");
+  assert.equal(transition.metrics[0]!.ratchet.best_value, 9.0);
+
+  // Subsequent candidate fails a gate under the OLD basis before tightening occurs
+  transition = evaluateAcceptanceTree(transition, {
+    candidate_ref: "cand-A2-old-fail",
+    gate_results: [
+      { gate_id: "gate.correctness_invariants", passed: false, counterexample_ref: "old_basis_fp16_nan" },
+      { gate_id: "gate.target_threshold", passed: true, observed_value: 7.5 },
+    ],
+    metric_readings: [{ metric_id: tMid, value: 7.5, candidate_ref: "cand-A2-old-fail", turn_index: 1 }],
+  });
+  assert.equal(transition.milestone_status, "blocked_m1_prerequisite");
+  assert.equal(transition.gates.find((g) => g.id === "gate.correctness_invariants")?.verdict, "failed");
   assert.equal(transition.metrics[0]!.ratchet.best_value, 9.0);
 
   const evolved = evolveAcceptanceTree(
@@ -828,13 +841,13 @@ test("Mixed-candidate batch matches sequential evaluation parity, rejects missin
   );
   assert.equal(evolved.status, "applied");
   const afterEvolve = evolved.tree;
-  assert.equal(afterEvolve.gates.find((g) => g.id === "gate.memory_ceiling")?.verdict, "unverified");
+  assert.ok(afterEvolve.gates.every((g) => g.verdict === "unverified" && g.counterexample_ref === null));
   assert.equal(afterEvolve.milestone_status, "cold_start_ready");
   assert.equal(afterEvolve.metrics[0]!.ratchet.best_value, null);
   assert.equal(afterEvolve.metrics[0]!.ratchet.best_candidate_ref, null);
   assert.equal(afterEvolve.metrics[0]!.ratchet.historical_best_value, 9.0);
   assert.equal(afterEvolve.metrics[0]!.ratchet.historical_best_candidate_ref, "cand-A");
-  assert.equal(afterEvolve.metrics[0]!.history.length, 1);
+  assert.equal(afterEvolve.metrics[0]!.history.length, 2);
 
   const afterDiag = evaluateAcceptanceTree(afterEvolve, {
     candidate_ref: "cand-B",
@@ -843,9 +856,10 @@ test("Mixed-candidate batch matches sequential evaluation parity, rejects missin
       { gate_id: "gate.target_threshold", passed: true, observed_value: 7.0 },
       { gate_id: "gate.memory_ceiling", passed: false, counterexample_ref: "rss=310MB" },
     ],
-    metric_readings: [{ metric_id: tMid, value: 7.0, candidate_ref: "cand-B", turn_index: 1 }],
+    metric_readings: [{ metric_id: tMid, value: 7.0, candidate_ref: "cand-B", turn_index: 2 }],
   });
   assert.equal(afterDiag.milestone_status, "blocked_m1_prerequisite");
+  assert.equal(afterDiag.gates.find((g) => g.id === "gate.memory_ceiling")?.verdict, "failed");
   assert.equal(afterDiag.metrics[0]!.history.at(-1)?.status, "diagnostic_only");
   assert.equal(afterDiag.metrics[0]!.ratchet.best_value, null);
   assert.equal(afterDiag.metrics[0]!.ratchet.historical_best_value, 9.0);
@@ -857,12 +871,13 @@ test("Mixed-candidate batch matches sequential evaluation parity, rejects missin
       { gate_id: "gate.target_threshold", passed: true, observed_value: 13.0 },
       { gate_id: "gate.memory_ceiling", passed: true },
     ],
-    metric_readings: [{ metric_id: tMid, value: 13.0, candidate_ref: "cand-C", turn_index: 2 }],
+    metric_readings: [{ metric_id: tMid, value: 13.0, candidate_ref: "cand-C", turn_index: 3 }],
   });
   assert.equal(afterQual.milestone_status, "ratchet_promoted");
+  assert.ok(afterQual.gates.every((g) => g.verdict === "passed"));
   assert.equal(afterQual.metrics[0]!.history.at(-1)?.status, "promoted");
   assert.equal(afterQual.metrics[0]!.ratchet.best_value, 13.0);
   assert.equal(afterQual.metrics[0]!.ratchet.best_candidate_ref, "cand-C");
   assert.equal(afterQual.metrics[0]!.ratchet.historical_best_value, 9.0);
-  assert.equal(afterQual.metrics[0]!.history.length, 3);
+  assert.equal(afterQual.metrics[0]!.history.length, 4);
 });
