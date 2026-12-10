@@ -488,6 +488,7 @@ def _publish_quota_result(
                 goal_id=args.goal_id,
                 agent_id=args.agent_id,
                 decision=pre_contract_decision,
+                runtime_root=context.runtime_root if context is not None else None,
             )
             additions = {
                 key: value

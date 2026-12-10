@@ -42,6 +42,11 @@ _BUILTIN_NAMESPACES = (
         "manager_runtime_machine_configuration_namespace",
     ),
     (
+        "openviking_managed_turn",
+        "loopx.extensions.openviking_managed_turn.config",
+        "openviking_managed_turn_machine_configuration_namespace",
+    ),
+    (
         "periodic_report",
         "loopx.capabilities.periodic_report.machine_defaults",
         "periodic_report_machine_configuration_namespace",

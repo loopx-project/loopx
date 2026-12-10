@@ -323,6 +323,97 @@ def capability_configuration_editor(
                 ),
             ],
         },
+        "openviking_managed_turn": {
+            "supported_scopes": ["machine"],
+            "writable_scopes": ["machine"],
+            "fields": [
+                _field(
+                    "enabled",
+                    "Enabled",
+                    "boolean",
+                    required=True,
+                    description=(
+                        "Enable opt-in host-owned OpenViking recall and epoch session "
+                        "sync for managed and quota turns."
+                    ),
+                ),
+                _field(
+                    "user_space",
+                    "User space",
+                    "text",
+                    required=True,
+                    description=(
+                        "OpenViking user space isolating turn-memory sessions on this machine."
+                    ),
+                ),
+                _field(
+                    "auto_recall",
+                    "Auto recall context",
+                    "boolean",
+                    required=True,
+                    description="Attach bounded advisory recall before turn execution.",
+                ),
+                _field(
+                    "auto_sync",
+                    "Auto sync summaries",
+                    "boolean",
+                    required=True,
+                    description="Mirror compact settled turn summaries into the epoch session.",
+                ),
+                _field(
+                    "commit_on_compaction",
+                    "Commit on compaction",
+                    "boolean",
+                    required=True,
+                    description="Finalize OpenViking session memory when context compaction is observed.",
+                ),
+                _field(
+                    "recall_timeout_seconds",
+                    "Recall timeout (seconds)",
+                    "number",
+                    minimum=1,
+                    maximum=15,
+                    required=True,
+                    description="Maximum wait for pre-turn recall before continuing fail-open.",
+                ),
+                _field(
+                    "sync_timeout_seconds",
+                    "Sync timeout (seconds)",
+                    "number",
+                    minimum=1,
+                    maximum=30,
+                    required=True,
+                    description="Maximum wait for post-settlement OpenViking session sync.",
+                ),
+                _field(
+                    "dedup_turns",
+                    "Deduplication window (turns)",
+                    "number",
+                    minimum=0,
+                    maximum=50,
+                    required=True,
+                    description="Recent turns deduplicated by session-bound context search.",
+                ),
+                _field(
+                    "recall_max_tokens",
+                    "Recall budget (tokens)",
+                    "number",
+                    minimum=100,
+                    maximum=4000,
+                    required=True,
+                    description="Token budget requested from OpenViking context search.",
+                ),
+                _field(
+                    "score_threshold_percent",
+                    "Score threshold (%)",
+                    "number",
+                    minimum=0,
+                    maximum=100,
+                    required=True,
+                    description="Minimum relevance threshold (0-100%) for recalled entries.",
+                ),
+            ],
+        },
         "multi_subagent": {
             "supported_scopes": ["goal"],
             "writable_scopes": ["goal"],

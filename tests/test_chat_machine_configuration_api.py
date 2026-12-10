@@ -253,6 +253,28 @@ def test_real_chat_http_catalog_and_machine_write_boundary(tmp_path: Path) -> No
             },
             "private/invalid/space",
         ),
+        (
+            "openviking_managed_turn",
+            {
+                "schema_version": "openviking_managed_turn_plugin_v0",
+                "enabled": True,
+                "user_space": "private/invalid/turn-space",
+            },
+            {
+                "schema_version": "openviking_managed_turn_plugin_v0",
+                "enabled": False,
+                "user_space": "managed_turn",
+                "auto_recall": True,
+                "auto_sync": True,
+                "commit_on_compaction": True,
+                "recall_timeout_seconds": 3,
+                "sync_timeout_seconds": 5,
+                "dedup_turns": 8,
+                "recall_max_tokens": 800,
+                "score_threshold_percent": 45,
+            },
+            "private/invalid/turn-space",
+        ),
     ],
 )
 def test_real_chat_http_invalid_namespace_has_safe_repair_path(
@@ -444,6 +466,7 @@ def test_inspection_lists_registered_namespaces_without_local_refs(
         "goal_closeout",
         "goal_storage",
         "manager_runtime",
+        "openviking_managed_turn",
         "periodic_report",
         "pull_request_review",
         "steward_executor",
@@ -557,6 +580,7 @@ def test_machine_catalog_discovers_goal_features_without_granting_machine_writes
     # manager profile, native host defaults, steward executor and storage target.
     machine_only = {
         "manager_runtime",
+        "openviking_managed_turn",
         "steward_executor",
         "steward_memory",
         "goal_storage",
