@@ -114,7 +114,45 @@ export interface Observation {
   contract: Contract | null;
 }
 
-export interface Readback { goalId: string; providerRevision: string; contract: Contract | null }
+export interface MountedSuiteView {
+  id: string;
+  domain: string;
+  path: string;
+  sha256Short: string | null;
+  lines: number | null;
+  sha256Verified: boolean;
+}
+
+export interface MountedPackView {
+  packId: string;
+  repository: string | null;
+  tiers: string[];
+  accessMode: string | null;
+  mountStatus: string;
+  gitHead: string | null;
+  manifestSha256: string | null;
+  description: string | null;
+  suiteCount: number;
+  verifiedSuiteCount: number;
+  boundGateId: string | null;
+  boundGateVerdict: 'unverified' | 'passed' | 'failed' | null;
+  suites: MountedSuiteView[];
+}
+
+export interface MountedVerifyTreeView {
+  publicPack: MountedPackView | null;
+  externalPacks: MountedPackView[];
+  totalExternalPacks: number;
+  totalExternalSuites: number;
+  unboundExternalPackIds: string[];
+}
+
+export interface Readback {
+  goalId: string;
+  providerRevision: string;
+  contract: Contract | null;
+  mountedVerifyTree?: MountedVerifyTreeView | null;
+}
 
 const record = (v: unknown): Record<string, unknown> => (typeof v === 'object' && v !== null && !Array.isArray(v) ? v as Record<string, unknown> : {});
 const list = (v: unknown): unknown[] => (Array.isArray(v) ? v : []);
@@ -397,9 +435,94 @@ async function call<T>(token: string | undefined, path: string, init: RequestIni
 
 const ACCEPTANCE = '/api/loopx/api/chat/goal-acceptance';
 
+function parseMountedSuites(raw: unknown): MountedSuiteView[] {
+  return list(raw)
+    .map(item => {
+      const s = record(item);
+      const id = text(s.id);
+      if (!id) return null;
+      return {
+        id,
+        domain: text(s.domain) ?? 'general',
+        path: text(s.path) ?? id,
+        sha256Short: text(s.sha256_short),
+        lines: typeof s.lines === 'number' && Number.isFinite(s.lines) ? s.lines : null,
+        sha256Verified: s.sha256_verified === true,
+      } satisfies MountedSuiteView;
+    })
+    .filter((s): s is MountedSuiteView => s !== null);
+}
+
+export function parseMountedVerifyTree(raw: unknown): MountedVerifyTreeView | null {
+  const m = record(raw);
+  if (m.schema_version !== 'mounted_verify_tree_explorer_v0') return null;
+  let publicPack: MountedPackView | null = null;
+  if (m.public_pack && typeof m.public_pack === 'object') {
+    const pp = record(m.public_pack);
+    const suites = parseMountedSuites(pp.suites);
+    if (text(pp.pack_id)) {
+      publicPack = {
+        packId: String(pp.pack_id),
+        repository: null,
+        tiers: [text(pp.tier) ?? 'L0_L1_public'],
+        accessMode: 'public',
+        mountStatus: 'mounted_verified',
+        gitHead: null,
+        manifestSha256: null,
+        description: null,
+        suiteCount: typeof pp.suite_count === 'number' ? pp.suite_count : suites.length,
+        verifiedSuiteCount: typeof pp.verified_suite_count === 'number' ? pp.verified_suite_count : suites.length,
+        boundGateId: null,
+        boundGateVerdict: null,
+        suites,
+      };
+    }
+  }
+  const externalPacks: MountedPackView[] = list(m.external_packs)
+    .map(item => {
+      const ep = record(item);
+      const packId = text(ep.pack_id);
+      if (!packId) return null;
+      const suites = parseMountedSuites(ep.suites);
+      const bv = ep.bound_gate_verdict;
+      const boundGateVerdict: MountedPackView['boundGateVerdict'] =
+        bv === 'passed' || bv === 'failed' || bv === 'unverified' ? bv : null;
+      return {
+        packId,
+        repository: text(ep.repository),
+        tiers: list(ep.tiers).filter((t): t is string => typeof t === 'string'),
+        accessMode: text(ep.access_mode),
+        mountStatus: text(ep.mount_status) ?? 'missing_checkout',
+        gitHead: text(ep.git_head),
+        manifestSha256: text(ep.manifest_sha256),
+        description: text(ep.description),
+        suiteCount: typeof ep.suite_count === 'number' ? ep.suite_count : suites.length,
+        verifiedSuiteCount: typeof ep.verified_suite_count === 'number' ? ep.verified_suite_count : 0,
+        boundGateId: text(ep.bound_gate_id),
+        boundGateVerdict,
+        suites,
+      } satisfies MountedPackView;
+    })
+    .filter((p): p is MountedPackView => p !== null);
+  if (!publicPack && externalPacks.length === 0) return null;
+  return {
+    publicPack,
+    externalPacks,
+    totalExternalPacks: typeof m.total_external_packs === 'number' ? m.total_external_packs : externalPacks.length,
+    totalExternalSuites: typeof m.total_external_suites === 'number' ? m.total_external_suites : externalPacks.reduce((acc, p) => acc + p.suiteCount, 0),
+    unboundExternalPackIds: list(m.unbound_external_pack_ids).filter((id): id is string => typeof id === 'string'),
+  };
+}
+
 function parseReadback(goalId: string, raw: Record<string, unknown>): Readback {
   if (raw.ok !== true || typeof raw.provider_revision !== 'string' || raw.goal_id !== goalId) throw new ActionError(502, 'acceptance_source_changed', 'Acceptance answered for another Goal');
-  return { goalId, providerRevision: raw.provider_revision, contract: parseContract(raw.goal_acceptance_contract) };
+  const mountedVerifyTree = parseMountedVerifyTree(raw.mounted_verify_tree);
+  return {
+    goalId,
+    providerRevision: raw.provider_revision,
+    contract: parseContract(raw.goal_acceptance_contract),
+    ...(mountedVerifyTree ? { mountedVerifyTree } : {}),
+  };
 }
 
 export const readAcceptance = (token: string | undefined, goalId: string, signal?: AbortSignal): Promise<Readback> =>
@@ -432,6 +555,22 @@ export const resolveTreeOwnerGate = (
       expected_provider_revision: providerRevision,
       operation_id: `acceptance-tree-gate:${decision}:${crypto.randomUUID?.() ?? `${Date.now()}-${Math.random()}`}`,
       document: { decision },
+    }),
+  }).then(raw => parseReadback(goalId, raw));
+
+/** Owner-only action binding all locally mounted external L2/L3 VerifyTree packs as Tier-3 GateNodes on this Goal's AcceptanceTree. */
+export const bindMountedVerifyTreePacks = (
+  token: string | undefined,
+  goalId: string,
+  providerRevision: string,
+): Promise<Readback> =>
+  call<Record<string, unknown>>(token, ACCEPTANCE, {
+    method: 'POST',
+    body: JSON.stringify({
+      goal_id: goalId,
+      action: 'bind-mounted-packs',
+      expected_provider_revision: providerRevision,
+      operation_id: `acceptance-bind-packs:${crypto.randomUUID?.() ?? `${Date.now()}-${Math.random()}`}`,
     }),
   }).then(raw => parseReadback(goalId, raw));
 

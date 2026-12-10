@@ -35,7 +35,8 @@ class GoalAcceptanceRequestMixin:
         raise NotImplementedError
 
     def _goal_acceptance_inspect(self) -> None:
-        from .acceptance import inspect_goal_acceptance, public_goal_acceptance, goal_acceptance_route
+        from .acceptance import inspect_goal_acceptance, load_goal_from_registry, public_goal_acceptance, goal_acceptance_route
+        from ...capabilities.machine_configuration.verify_tree_packs import build_mounted_verify_tree_explorer
 
         try:
             query = parse_qs(urlparse(self.path).query, keep_blank_values=True)
@@ -45,13 +46,17 @@ class GoalAcceptanceRequestMixin:
                 or not query["goal_id"][0].strip()
             ):
                 raise ValueError("one goal_id is required")
-            result = public_goal_acceptance(
-                inspect_goal_acceptance(
-                    **goal_acceptance_route(self.server.registry_path, query["goal_id"][0],
-                                            str(self.server.runtime_root)),
-                )
-            )
-            self._send_json({**result, "goal_id": query["goal_id"][0]})
+            gid = query["goal_id"][0]
+            route = goal_acceptance_route(self.server.registry_path, gid, str(self.server.runtime_root))
+            result = public_goal_acceptance(inspect_goal_acceptance(**route))
+            goal = load_goal_from_registry(route["registry_path"], gid) or {}
+            repo_val = goal.get("repo") or goal.get("project")
+            repo_root = Path(str(repo_val)) if isinstance(repo_val, str) and repo_val.strip() else None
+            explorer = build_mounted_verify_tree_explorer(
+                self.server.runtime_root, repo_root=repo_root,
+                acceptance_contract=result.get("goal_acceptance_contract"), include_local_suites=True)
+            extra = {"mounted_verify_tree": explorer} if (explorer["external_packs"] or explorer["public_pack"]) else {}
+            self._send_json({**result, "goal_id": gid, **extra})
         except (OSError, TypeError, ValueError, RuntimeError):
             self._send_error(
                 "Acceptance is unavailable for this Goal; reload after its local authority is available.",
@@ -117,6 +122,14 @@ class GoalAcceptanceRequestMixin:
                 result = verify_goal_acceptance(
                     **common, expected_provider_revision=revision
                 )
+            elif action == "bind-mounted-packs":
+                from ...capabilities.machine_configuration.verify_tree_packs import bind_mounted_verify_tree_packs_to_goal
+                op_id = body.get("operation_id")
+                if not isinstance(op_id, str) or not op_id:
+                    raise ValueError("bind-mounted-packs requires operation_id")
+                result = bind_mounted_verify_tree_packs_to_goal(
+                    registry_path=self.server.registry_path, runtime_root=self.server.runtime_root,
+                    goal_id=goal_id, expected_provider_revision=revision, operation_id=op_id)
             elif action in _TREE_ACTION_MAP:
                 document, operation_id = body.get("document"), body.get("operation_id")
                 if (document is not None and not isinstance(document, dict)) or not isinstance(operation_id, str) or not operation_id:

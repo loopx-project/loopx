@@ -131,6 +131,7 @@ export interface MetricRatchetState extends JsonObject {
   best_value: number | null;
   best_candidate_ref: string | null;
   best_turn_index: number | null;
+  best_basis_digest?: string | null;
   consecutive_stall_count: number;
   l4_counterfactual_escalated: boolean;
 }
@@ -373,6 +374,7 @@ function normalizeRatchet(rawValue: unknown): MetricRatchetState {
       best_value: null,
       best_candidate_ref: null,
       best_turn_index: null,
+      best_basis_digest: null,
       consecutive_stall_count: 0,
       l4_counterfactual_escalated: false,
     };
@@ -402,6 +404,10 @@ function normalizeRatchet(rawValue: unknown): MetricRatchetState {
         ? null
         : boundedText(raw.best_candidate_ref, "best_candidate_ref", 160),
     best_turn_index: turnIdx,
+    best_basis_digest:
+      raw.best_basis_digest == null || raw.best_basis_digest === ""
+        ? null
+        : boundedText(raw.best_basis_digest, "best_basis_digest", 128),
     consecutive_stall_count: stallCount,
     l4_counterfactual_escalated: raw.l4_counterfactual_escalated === true,
   };
@@ -1585,6 +1591,36 @@ export function evaluateAcceptanceTree(
   });
 
   const gateMap = new Map<string, GateNode>(current.gates.map((g) => [g.id, g]));
+  // Track per-candidate passed gate sets under `basisDigest` so mixed-candidate evaluation batches
+  // never overwrite an earlier candidate's passing gate evidence when a later candidate updates the same gate_id.
+  const candidatePassedGates = new Map<string, Set<string>>();
+  const recordCandidateGateOutcome = (
+    candRef: string | null,
+    gid: string,
+    passed: boolean,
+  ): void => {
+    if (!candRef) return;
+    let passedSet = candidatePassedGates.get(candRef);
+    if (!passedSet) {
+      passedSet = new Set<string>();
+      candidatePassedGates.set(candRef, passedSet);
+    }
+    if (passed) {
+      passedSet.add(gid);
+    } else {
+      passedSet.delete(gid);
+    }
+  };
+  for (const g of current.gates) {
+    if (
+      g.verdict === "passed" &&
+      g.verified_candidate_ref !== null &&
+      g.verified_basis_digest === basisDigest
+    ) {
+      recordCandidateGateOutcome(g.verified_candidate_ref, g.id, true);
+    }
+  }
+
   const gateResults = Array.isArray(input.gate_results) ? input.gate_results : [];
   for (const rawGateResult of gateResults) {
     const gr = canonicalAuthorityObject(rawGateResult, "GateEvaluationInput");
@@ -1617,6 +1653,7 @@ export function evaluateAcceptanceTree(
       typeof gr.candidate_ref === "string" && gr.candidate_ref.trim()
         ? boundedText(gr.candidate_ref, "candidate_ref", 160)
         : defaultGateCandidateRef;
+    recordCandidateGateOutcome(gateCandidateRef, gid, effectivePassed);
     gateMap.set(gid, {
       ...gate,
       verdict: effectivePassed ? "passed" : "failed",
@@ -1644,6 +1681,7 @@ export function evaluateAcceptanceTree(
       verified.passed_count > 0;
     const attestedCandidateRef = defaultGateCandidateRef ?? verified.candidate_core_sha;
     for (const gate of matchingGates) {
+      recordCandidateGateOutcome(attestedCandidateRef, gate.id, passed);
       gateMap.set(gate.id, {
         ...gate,
         verdict: passed ? "passed" : "failed",
@@ -1701,15 +1739,10 @@ export function evaluateAcceptanceTree(
       metric.prerequisite_gate_ids.length > 0
         ? metric.prerequisite_gate_ids
         : nextGates.map((g) => g.id);
-    const failingGateIds = requiredGateIds.filter((gid) => {
-      const gate = gateMap.get(gid);
-      return (
-        gate === undefined ||
-        gate.verdict !== "passed" ||
-        gate.verified_candidate_ref !== candidateRef ||
-        gate.verified_basis_digest !== basisDigest
-      );
-    });
+    const passedForCandidate = candidatePassedGates.get(candidateRef);
+    const failingGateIds = requiredGateIds.filter(
+      (gid) => !passedForCandidate?.has(gid),
+    );
 
     let pointStatus: MetricPointStatus;
     let nextRatchet = metric.ratchet;
@@ -1718,16 +1751,22 @@ export function evaluateAcceptanceTree(
       // M1 enforced: void metric promotion -> diagnostic_only
       pointStatus = "diagnostic_only";
     } else {
-      const priorBest = metric.ratchet.best_value;
+      // Only compare against an incumbent verified under the SAME acceptance basis digest;
+      // when acceptance rules tighten (new `basisDigest`), the first candidate passing all new gates
+      // establishes the current-basis best while `history` retains earlier readings.
+      const sameBasisBest =
+        metric.ratchet.best_basis_digest === basisDigest
+          ? metric.ratchet.best_value
+          : null;
       const baseline = metric.ratchet.baseline_value ?? mr.value;
-      const improved = isMetricImprovement(metric.higher_is_better, mr.value, priorBest);
+      const improved = isMetricImprovement(metric.higher_is_better, mr.value, sameBasisBest);
 
       if (improved) {
         pointStatus = "promoted";
         const relativeGain =
-          priorBest === null
+          sameBasisBest === null
             ? Infinity
-            : Math.abs(mr.value - priorBest) / Math.max(Math.abs(priorBest), 1e-9);
+            : Math.abs(mr.value - sameBasisBest) / Math.max(Math.abs(sameBasisBest), 1e-9);
         const stallCount =
           relativeGain < L4_RELATIVE_STALL_THRESHOLD
             ? metric.ratchet.consecutive_stall_count + 1
@@ -1737,6 +1776,7 @@ export function evaluateAcceptanceTree(
           best_value: mr.value,
           best_candidate_ref: candidateRef,
           best_turn_index: turnIndex,
+          best_basis_digest: basisDigest,
           consecutive_stall_count: stallCount,
           l4_counterfactual_escalated: stallCount >= L4_CONSECUTIVE_STALL_TRIGGER,
         };

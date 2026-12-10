@@ -155,6 +155,55 @@ test("Meta-Invariant M1 degrades MetricNode readings to diagnostic_only whenever
   assert.equal(tree5.metrics[0]!.ratchet.best_candidate_ref, "cand-breakthrough");
   assert.equal(tree5.metrics[0]!.ratchet.consecutive_stall_count, 0);
   assert.equal(tree5.metrics[0]!.ratchet.l4_counterfactual_escalated, false);
+
+  // Mixed-candidate single batch preserves earlier candidate's passing gates identically to sequential submission
+  const batchBase = bootstrapAcceptanceTree({
+    goal_id: "batch-parity",
+    objective: "Optimize kernel latency <= 15ms",
+  });
+  const batchMetricId = batchBase.metrics[0]!.id;
+  const batched = evaluateAcceptanceTree(batchBase, {
+    gate_results: [
+      { gate_id: "gate.correctness_invariants", passed: true, candidate_ref: "cand-fast-9" },
+      { gate_id: "gate.target_threshold", passed: true, observed_value: 9.0, candidate_ref: "cand-fast-9" },
+      { gate_id: "gate.correctness_invariants", passed: true, candidate_ref: "cand-slow-12" },
+      { gate_id: "gate.target_threshold", passed: true, observed_value: 12.0, candidate_ref: "cand-slow-12" },
+    ],
+    metric_readings: [
+      { metric_id: batchMetricId, value: 9.0, candidate_ref: "cand-fast-9", turn_index: 1 },
+      { metric_id: batchMetricId, value: 12.0, candidate_ref: "cand-slow-12", turn_index: 2 },
+    ],
+  });
+  assert.equal(batched.metrics[0]!.history[0]!.status, "promoted");
+  assert.equal(batched.metrics[0]!.history[1]!.status, "regressed");
+  assert.equal(batched.metrics[0]!.ratchet.best_value, 9.0);
+  assert.equal(batched.metrics[0]!.ratchet.best_candidate_ref, "cand-fast-9");
+
+  // Re-anchoring after acceptance basis tightening: first candidate passing ALL gates of the tightened basis
+  // becomes the current-basis best even if slower than an incumbent verified only under the old basis
+  const tightenedAfterBatch = evolveAcceptanceTree(
+    batched,
+    {
+      append_gates: [{ id: "gate.strict_tail_nan", title: "Strict tail NaN check" }],
+    },
+    "antigravity-architect",
+  );
+  assert.equal(tightenedAfterBatch.status, "applied");
+  const afterNewBasis = evaluateAcceptanceTree(tightenedAfterBatch.tree, {
+    gate_results: [
+      { gate_id: "gate.correctness_invariants", passed: true },
+      { gate_id: "gate.target_threshold", passed: true, observed_value: 11.0 },
+      { gate_id: "gate.strict_tail_nan", passed: true },
+    ],
+    metric_readings: [
+      { metric_id: batchMetricId, value: 11.0, candidate_ref: "cand-new-basis-11", turn_index: 3 },
+    ],
+  });
+  assert.equal(afterNewBasis.metrics[0]!.history.at(-1)!.status, "promoted");
+  assert.equal(afterNewBasis.metrics[0]!.ratchet.best_value, 11.0);
+  assert.equal(afterNewBasis.metrics[0]!.ratchet.best_candidate_ref, "cand-new-basis-11");
+  // Earlier 9.0ms reading remains preserved in trajectory history
+  assert.equal(afterNewBasis.metrics[0]!.history[0]!.value, 9.0);
 });
 
 test("Asymmetric Autonomous Evolution Law permits Agent rightward tightening and blocks leftward relaxation behind an Owner Gate", () => {

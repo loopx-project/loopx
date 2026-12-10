@@ -316,3 +316,179 @@ def test_goal_acceptance_tree_cli_cold_start_m1_and_asymmetric_evolution(tmp_pat
     assert m_b["history"][-1]["status"] == "diagnostic_only"
     assert m_b["ratchet"]["best_value"] == 12.0
     assert m_b["ratchet"]["best_candidate_ref"] == "cand-A"
+    rev7 = str(res_b["provider_revision"])
+
+    # 6. Mixed-candidate batch parity & tightened-basis re-anchoring via real CLI
+    tighten2_doc = tmp_path / "tighten2.json"
+    tighten2_doc.write_text(
+        json.dumps({"append_gates": [{"id": "gate.extra_invariant", "title": "Extra invariant"}]}),
+        encoding="utf-8",
+    )
+    code, tightened2 = _run_cli(
+        repo_root, home, *base_opts, "goal-acceptance", "evolve-tree",
+        "--goal-id", goal_id, "--agent-id", "solver", "--document", str(tighten2_doc),
+        "--expected-provider-revision", rev7, "--operation-id", "op-tighten-2", "--execute",
+    )
+    assert code == 0, tightened2
+    rev8 = str(tightened2["provider_revision"])
+
+    # First candidate passing all gates under tightened basis (13.0ms > old 12.0ms) establishes new-basis best,
+    # and a slower second candidate (14.0ms) in the same batch is regressed without clobbering the first!
+    batch_doc = tmp_path / "batch_new_basis.json"
+    batch_doc.write_text(
+        json.dumps(
+            {
+                "gate_results": [
+                    {"gate_id": "gate.correctness_invariants", "passed": True, "candidate_ref": "cand-B-13"},
+                    {"gate_id": "gate.target_threshold", "passed": True, "observed_value": 13.0, "candidate_ref": "cand-B-13"},
+                    {"gate_id": "gate.extra_invariant", "passed": True, "candidate_ref": "cand-B-13"},
+                    {"gate_id": "gate.correctness_invariants", "passed": True, "candidate_ref": "cand-C-14"},
+                    {"gate_id": "gate.target_threshold", "passed": True, "observed_value": 14.0, "candidate_ref": "cand-C-14"},
+                    {"gate_id": "gate.extra_invariant", "passed": True, "candidate_ref": "cand-C-14"},
+                ],
+                "external_attestations": [
+                    _build_signed_attestation(failed_count=0, exit_code=0),
+                ],
+                "metric_readings": [
+                    {"metric_id": metric_id, "value": 13.0, "candidate_ref": "cand-B-13"},
+                    {"metric_id": metric_id, "value": 14.0, "candidate_ref": "cand-C-14"},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    # Also pass external attestation explicitly per candidate via top-level or candidate_core_sha:
+    batch_payload = json.loads(batch_doc.read_text(encoding="utf-8"))
+    batch_payload["gate_results"].extend([
+        {"gate_id": "gate.l2_private", "passed": True, "candidate_ref": "cand-B-13"},
+        {"gate_id": "gate.l2_private", "passed": True, "candidate_ref": "cand-C-14"},
+    ])
+    del batch_payload["external_attestations"]
+    batch_doc.write_text(json.dumps(batch_payload), encoding="utf-8")
+
+    code, res_batch = _run_cli(
+        repo_root, home, *base_opts, "goal-acceptance", "evaluate-tree",
+        "--goal-id", goal_id, "--agent-id", "solver", "--document", str(batch_doc),
+        "--expected-provider-revision", rev8, "--operation-id", "op-eval-batch", "--execute",
+    )
+    assert code == 0, res_batch
+    m_batch = res_batch["goal_acceptance_contract"]["acceptance_tree"]["metrics"][0]  # type: ignore[index]
+    assert m_batch["history"][-2]["status"] == "promoted"
+    assert m_batch["history"][-1]["status"] == "regressed"
+    assert m_batch["ratchet"]["best_value"] == 13.0
+    assert m_batch["ratchet"]["best_candidate_ref"] == "cand-B-13"
+
+
+def test_mounted_verify_tree_explorer_and_goal_pack_binding_redact_local_paths(tmp_path: Path) -> None:
+    from loopx.capabilities.machine_configuration.verify_tree_packs import (
+        bind_mounted_verify_tree_packs_to_goal,
+        build_mounted_verify_tree_explorer,
+    )
+
+    repo_root = Path(__file__).resolve().parents[2]
+    home = tmp_path / "home"
+    home.mkdir()
+    project = tmp_path / "goal-proj"
+    (project / "tests" / "verify_tree").mkdir(parents=True)
+    pub_suite = project / "tests" / "verify_tree" / "test_nextgen_sample_tree.py"
+    pub_suite.write_text("def test_ok():\n    assert True\n", encoding="utf-8")
+
+    ext_repo = tmp_path / "secret-private-verify-trees"
+    for pack_id, tier, domain in [
+        ("ext-core-deep", "L2_private_deep", "control_plane"),
+        ("ext-held-out-bench", "L3_held_out", "benchmark"),
+    ]:
+        sdir = ext_repo / "packs" / pack_id / "suites"
+        sdir.mkdir(parents=True)
+        sfile = sdir / f"test_{domain}_tree.py"
+        sbytes = f"def test_{domain}():\n    assert 1 == 1\n".encode("utf-8")
+        sfile.write_bytes(sbytes)
+        (ext_repo / "packs" / pack_id / "manifest.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": "verify_tree_pack_manifest_v0",
+                    "pack_id": pack_id,
+                    "tier": tier,
+                    "description": f"Mounted {pack_id} verification pack",
+                    "suites": [
+                        {
+                            "id": f"{domain}_invariants",
+                            "domain": domain,
+                            "path": f"suites/test_{domain}_tree.py",
+                            "sha256": hashlib.sha256(sbytes).hexdigest(),
+                            "lines": 2,
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    runtime = home / ".loopx"
+    registry = project / ".loopx" / "registry.json"
+    base_opts = ("--registry", str(registry), "--runtime-root", str(runtime))
+    code, boot = _run_cli(
+        repo_root, home, *base_opts, "bootstrap",
+        "--project", str(project), "--goal-id", "mount-goal",
+        "--objective", "Verify mounted private packs in Workbench",
+    )
+    assert code == 0, boot
+
+    # Configure only ext-core-deep in machine-config; sibling ext-held-out-bench is auto-discovered from the mounted repo!
+    mc_doc = tmp_path / "mc.json"
+    mc_doc.write_text(
+        json.dumps(
+            {
+                "schema_version": "verify_tree_packs_machine_configuration_v0",
+                "packs": [
+                    {
+                        "pack_id": "ext-core-deep",
+                        "repository": "example-org/private-verify-trees",
+                        "local_path": str(ext_repo),
+                        "access_mode": "read_write_pr",
+                        "tiers": ["L2_private_deep"],
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    code, preview = _run_cli(
+        repo_root, home, *base_opts, "machine-config", "preview",
+        "--namespace", "verify_tree_packs", "--config-json", str(mc_doc),
+    )
+    assert code == 0, preview
+    code, applied = _run_cli(
+        repo_root, home, *base_opts, "machine-config", "apply",
+        "--namespace", "verify_tree_packs", "--config-json", str(mc_doc),
+        "--expected-plan-revision", str(preview["plan_revision"]), "--execute",
+    )
+    assert code == 0, applied
+
+    explorer = build_mounted_verify_tree_explorer(runtime, repo_root=project, include_local_suites=True)
+    serialized = json.dumps(explorer)
+    assert str(tmp_path) not in serialized, "local filesystem path must never leak into explorer payload"
+    assert explorer["public_pack"]["suite_count"] == 1
+    assert explorer["total_external_packs"] == 2
+    assert explorer["total_external_suites"] == 2
+    assert set(explorer["unbound_external_pack_ids"]) == {"ext-core-deep", "ext-held-out-bench"}
+    for ep in explorer["external_packs"]:
+        assert ep["verified_suite_count"] == 1
+        assert ep["suites"][0]["sha256_verified"] is True
+
+    code, insp = _run_cli(repo_root, home, *base_opts, "goal-acceptance", "inspect", "--goal-id", "mount-goal")
+    assert code == 0, insp
+    bound_res = bind_mounted_verify_tree_packs_to_goal(
+        registry_path=registry,
+        runtime_root=runtime,
+        goal_id="mount-goal",
+        expected_provider_revision=str(insp["provider_revision"]),
+        operation_id="bind-packs-1",
+    )
+    assert bound_res["mounted_verify_tree"]["unbound_external_pack_ids"] == []
+    bound_gate_packs = {
+        g["external_pack_id"]
+        for g in bound_res["goal_acceptance_contract"]["acceptance_tree"]["gates"]
+        if g.get("external_pack_id")
+    }
+    assert bound_gate_packs == {"ext-core-deep", "ext-held-out-bench"}

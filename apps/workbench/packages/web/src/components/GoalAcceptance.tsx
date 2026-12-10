@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { t } from '../i18n';
 import {
   adoptPlan,
+  bindMountedVerifyTreePacks,
   criterionStates,
   displayStatus,
   operateAcceptance,
@@ -14,6 +15,8 @@ import {
   type AcceptanceTreeView,
   type Contract,
   type MetricNodeView,
+  type MountedPackView,
+  type MountedVerifyTreeView,
   type Observation,
   type PreparedPlan,
   type Readback,
@@ -269,6 +272,125 @@ export function AcceptanceTreeAdaptiveCard({
   );
 }
 
+function PackSuiteTreeBranch({ pack, defaultOpen = false }: { pack: MountedPackView; defaultOpen?: boolean }) {
+  const byDomain = new Map<string, MountedPackView['suites']>();
+  for (const suite of pack.suites) {
+    const list = byDomain.get(suite.domain) ?? [];
+    list.push(suite);
+    byDomain.set(suite.domain, list);
+  }
+  const domains = [...byDomain.entries()].sort((a, b) => a[0].localeCompare(b[0]));
+  const gateChipState: AcceptanceStatus | null =
+    pack.boundGateVerdict === 'passed' ? 'accepted' : pack.boundGateVerdict === 'failed' ? 'failed' : pack.boundGateVerdict ? 'unverified' : null;
+
+  return (
+    <details className="verify-tree-pack-node" open={defaultOpen} data-testid={`verify-tree-pack-${pack.packId}`}>
+      <summary className="verify-tree-pack-summary">
+        <div className="verify-tree-pack-head">
+          <strong>{pack.packId}</strong>
+          <span className="goal-accept-chip">{pack.tiers.join(', ')}</span>
+          {pack.gitHead && <code>{pack.gitHead.slice(0, 8)}</code>}
+          {pack.suiteCount > 0 && (
+            <span className="goal-accept-chip is-accepted">
+              {t('loopx.accept.tree.shaVerified', pack.verifiedSuiteCount, pack.suiteCount)}
+            </span>
+          )}
+          {gateChipState ? (
+            <span className={`goal-accept-chip is-${gateChipState}`}>
+              {t(`loopx.accept.status.${gateChipState}`)}
+            </span>
+          ) : pack.repository ? (
+            <span className="goal-accept-chip">{t('loopx.accept.tree.notBound')}</span>
+          ) : null}
+        </div>
+        {pack.description && <small className="verify-tree-pack-desc">{pack.description}</small>}
+      </summary>
+      {domains.length > 0 && (
+        <div className="verify-tree-domain-list">
+          {domains.map(([domain, suites]) => (
+            <details key={domain} className="verify-tree-domain-node" open={domains.length <= 3}>
+              <summary>
+                <code>{domain}</code>
+                <span>{suites.length}</span>
+              </summary>
+              <ul className="verify-tree-suite-list">
+                {suites.map(suite => (
+                  <li key={`${pack.packId}-${suite.id}`}>
+                    <span className={`goal-accept-chip is-${suite.sha256Verified ? 'accepted' : 'unverified'}`}>
+                      {suite.sha256Short ?? 'sha256'}
+                    </span>
+                    <code>{suite.id}</code>
+                    {suite.lines !== null && <span className="verify-tree-suite-lines">{suite.lines}L</span>}
+                  </li>
+                ))}
+              </ul>
+            </details>
+          ))}
+        </div>
+      )}
+    </details>
+  );
+}
+
+/**
+ * Unified Public L0/L1 + Mounted Private L2/L3 (`loopx-verify-trees`) Explorer.
+ * Exposes the full Pack -> Domain -> Suite hierarchy to the local authenticated Owner
+ * with zero local path leakage, and omits private chrome entirely when unmounted.
+ */
+export function UnifiedVerifyTreeExplorer({
+  mounted,
+  writable = false,
+  busy = false,
+  onBindMountedPacks,
+}: {
+  mounted: MountedVerifyTreeView;
+  writable?: boolean;
+  busy?: boolean;
+  onBindMountedPacks?: () => void;
+}) {
+  const hasExternal = mounted.externalPacks.length > 0;
+  return (
+    <div className="acceptance-tree-card verify-tree-explorer" data-testid="unified-verify-tree-explorer">
+      <div className="acceptance-tree-bar">
+        <strong>{t('loopx.accept.tree.mountedTitle')}</strong>
+        <div className="acceptance-tree-escalations">
+          {mounted.publicPack && (
+            <span className="goal-accept-chip">
+              {t('loopx.accept.tree.publicTier', mounted.publicPack.suiteCount)}
+            </span>
+          )}
+          {hasExternal && (
+            <span className="goal-accept-chip is-accepted">
+              {t('loopx.accept.tree.privateSummary', mounted.totalExternalPacks, mounted.totalExternalSuites)}
+            </span>
+          )}
+        </div>
+      </div>
+
+      {writable && mounted.unboundExternalPackIds.length > 0 && onBindMountedPacks && (
+        <div className="goal-accept-actions">
+          <button
+            type="button"
+            className="primary"
+            disabled={busy}
+            data-testid="bind-mounted-packs-btn"
+            onClick={onBindMountedPacks}
+          >
+            {t('loopx.accept.tree.bindPacks')}
+          </button>
+        </div>
+      )}
+
+      <div className="verify-tree-packs">
+        {mounted.publicPack && <PackSuiteTreeBranch pack={mounted.publicPack} defaultOpen={!hasExternal} />}
+        {mounted.externalPacks.map((pack, idx) => (
+          <PackSuiteTreeBranch key={pack.packId} pack={pack} defaultOpen={idx === 0} />
+        ))}
+      </div>
+    </div>
+  );
+}
+
 /** The write basis and the prepared plan, read together and refreshed while the page is open. */
 function useAcceptance(token: string | undefined, goalId: string) {
   const [state, setState] = useState<{ readback: Readback | null; plan: PreparedPlan | null; failed: boolean }>({ readback: null, plan: null, failed: false });
@@ -346,6 +468,19 @@ export function GoalAcceptance({ token, goal, readOnly = false }: { token: strin
     }
   };
 
+  const handleBindMountedPacks = async () => {
+    if (flight.current || !writable || !readback) return;
+    flight.current = true; setBusy(true); setError(''); setNotice('');
+    try {
+      await bindMountedVerifyTreePacks(token, goal.goalId, readback.providerRevision);
+      setNotice(t('loopx.accept.tree.packsBound'));
+    } catch {
+      setError(t('loopx.accept.unconfirmed'));
+    } finally {
+      flight.current = false; setBusy(false); reload();
+    }
+  };
+
   const gaps = observation?.gaps ?? [], guards = observation?.guards ?? [];
   const confirmText = pending?.kind === 'clear-checks' ? t('loopx.accept.clearConfirm') : t('loopx.accept.runConfirm');
   return <section className="goal-acceptance" aria-label={t('loopx.accept.title')} aria-busy={busy}>
@@ -362,6 +497,15 @@ export function GoalAcceptance({ token, goal, readOnly = false }: { token: strin
         writable={writable}
         busy={busy}
         onResolveOwnerGate={decision => void handleResolveOwnerGate(decision)}
+      />
+    ) : null}
+
+    {readback?.mountedVerifyTree ? (
+      <UnifiedVerifyTreeExplorer
+        mounted={readback.mountedVerifyTree}
+        writable={writable}
+        busy={busy}
+        onBindMountedPacks={() => void handleBindMountedPacks()}
       />
     ) : null}
 

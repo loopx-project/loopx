@@ -438,3 +438,125 @@ test('GoalDetails Overview resolves pending Owner Gate in place when bound witho
     globalThis.fetch = saved;
   }
 });
+
+test('GoalAcceptance renders UnifiedVerifyTreeExplorer for public L0/L1 + mounted private L2/L3 packs and binds unbound packs', async () => {
+  const saved = globalThis.fetch;
+  const posts: Array<Record<string, unknown>> = [];
+  let renderer: ReactTestRenderer | undefined;
+  const mountedPayload = {
+    schema_version: 'mounted_verify_tree_explorer_v0',
+    public_pack: {
+      pack_id: 'loopx-self-host',
+      tier: 'L0_L1_public',
+      suite_count: 2,
+      verified_suite_count: 2,
+      suites: [
+        { id: 'portable_contract', domain: 'portable_cli', path: 'tests/verify_tree/test_nextgen_portable_contract_tree.py', sha256_short: '112233445566', lines: 180, sha256_verified: true },
+        { id: 'quota_settlement', domain: 'portable_cli', path: 'tests/verify_tree/test_nextgen_quota_settlement_tree.py', sha256_short: 'aabbccddeeff', lines: 240, sha256_verified: true },
+      ],
+    },
+    external_packs: [
+      {
+        pack_id: 'loopx-core-deep',
+        repository: 'loopx-project/loopx-verify-trees',
+        tiers: ['L2_private_deep'],
+        access_mode: 'read_write_pr',
+        mount_status: 'mounted_unverified',
+        git_head: '42b295c26b4cd169769b9115f52cbfbe2e5e1b9f',
+        manifest_sha256: `sha256:${'9'.repeat(64)}`,
+        description: 'Deep core state-machine black-box verification suites',
+        suite_count: 2,
+        verified_suite_count: 2,
+        bound_gate_id: null,
+        bound_gate_verdict: null,
+        suites: [
+          { id: 'goal_acceptance_tree_invariants', domain: 'control_plane', path: 'suites/test_nextgen_goal_acceptance_tree_tree.py', sha256_short: '0fb0cd417899', lines: 344, sha256_verified: true },
+          { id: 'steward_delivery_invariants', domain: 'steward', path: 'suites/test_nextgen_steward_tree.py', sha256_short: '778899aabbcc', lines: 210, sha256_verified: true },
+        ],
+      },
+      {
+        pack_id: 'loopx-held-out-bench',
+        repository: 'loopx-project/loopx-verify-trees',
+        tiers: ['L3_held_out'],
+        access_mode: 'read_write_pr',
+        mount_status: 'available_in_mounted_repo',
+        git_head: '42b295c26b4cd169769b9115f52cbfbe2e5e1b9f',
+        manifest_sha256: `sha256:${'8'.repeat(64)}`,
+        description: 'Held-out benchmark verification pack',
+        suite_count: 1,
+        verified_suite_count: 1,
+        bound_gate_id: null,
+        bound_gate_verdict: null,
+        suites: [
+          { id: 'held_out_bench_runner', domain: 'benchmark', path: 'suites/test_held_out_bench.py', sha256_short: '5566778899aa', lines: 120, sha256_verified: true },
+        ],
+      },
+    ],
+    total_external_packs: 2,
+    total_external_suites: 3,
+    unbound_external_pack_ids: ['loopx-core-deep', 'loopx-held-out-bench'],
+  };
+
+  globalThis.fetch = async (input, init) => {
+    const url = String(input);
+    if (init?.method === 'POST' && url.includes('goal-acceptance')) {
+      const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+      posts.push(body);
+      return Response.json({
+        ok: true,
+        goal_id: 'g-quant',
+        provider_revision: 'rev-bound-2',
+        goal_acceptance_contract: { acceptance_tree: rawQuantitativeTree },
+        mounted_verify_tree: { ...mountedPayload, unbound_external_pack_ids: [] },
+      });
+    }
+    if (url.includes('goal-acceptance')) {
+      return Response.json({
+        ok: true,
+        goal_id: 'g-quant',
+        provider_revision: 'rev-bound-1',
+        goal_acceptance_contract: { acceptance_tree: rawQuantitativeTree },
+        mounted_verify_tree: mountedPayload,
+      });
+    }
+    return Response.json({ proposals: [] });
+  };
+
+  try {
+    const quantGoal: LoopxGoal = {
+      goalId: 'g-quant',
+      title: 'LoopX Self-Host',
+      status: 'active',
+      activationState: 'active',
+      objective: 'Maintain LoopX core and private VerifyTree packs',
+      parentId: null,
+      agents: [],
+      lifecyclePhase: null,
+      updatedAt: null,
+    };
+    await act(async () => {
+      renderer = create(React.createElement(GoalAcceptance, { token: 'tok', goal: quantGoal }));
+      await tick();
+    });
+
+    renderer!.root.findByProps({ 'data-testid': 'unified-verify-tree-explorer' });
+    const textDump = JSON.stringify(renderer!.toJSON());
+    assert.match(textDump, /loopx-self-host/);
+    assert.match(textDump, /loopx-core-deep/);
+    assert.match(textDump, /loopx-held-out-bench/);
+    assert.match(textDump, /goal_acceptance_tree_invariants/);
+    assert.match(textDump, /42b295c2/);
+
+    const bindBtn = renderer!.root.findByProps({ 'data-testid': 'bind-mounted-packs-btn' });
+    await act(async () => {
+      bindBtn.props.onClick();
+      await tick();
+    });
+    assert.equal(posts.length, 1);
+    assert.equal(posts[0]!.action, 'bind-mounted-packs');
+    assert.equal(posts[0]!.expected_provider_revision, 'rev-bound-1');
+  } finally {
+    await act(async () => renderer?.unmount());
+    globalThis.fetch = saved;
+  }
+});
