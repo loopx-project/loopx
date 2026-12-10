@@ -235,6 +235,14 @@ def register_turn_commands(
         choices=[LOOPX_TURN_HOST_REQUEST_SCHEMA, COMPLETE_TURN_HOST_REQUEST_SCHEMA],
         help="Request schema supported by the generic CLI adapter. Required for a v1 Host invocation.",
     )
+    run_once.add_argument(
+        "--host-recovery-command-json",
+        help=(
+            "Trusted generic-cli argv prefix for read-only receipt lookup. LoopX appends "
+            "the original Turn key and sends the captured request on stdin. Supply the same "
+            "prefix at dispatch and explicit resume, with an independent validation command."
+        ),
+    )
     validation_source = run_once.add_mutually_exclusive_group()
     validation_source.add_argument(
         "--validation-command-json",

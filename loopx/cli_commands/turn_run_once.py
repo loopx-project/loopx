@@ -45,6 +45,7 @@ from ..control_plane.turn_driver import (
     run_loopx_turn_once,
 )
 from ..control_plane.turn_driver.host_input import resolve_host_input_renderer
+from ..control_plane.turn_driver.host_recovery import GenericHostRecoveryDescriptor
 from ..control_plane.turn_driver.recovery import CliStartReplay
 from ..control_plane.turn_driver.transaction import LoopXTurnResultKind
 from ..quota import spend_quota_slot
@@ -123,6 +124,7 @@ def execute_turn_run_once(
     cli_start_replay: CliStartReplay | None = None,
     turn_execution_config: Mapping[str, Any] | None = None,
     terminal_role_replay: bool = False,
+    host_recovery: GenericHostRecoveryDescriptor | None = None,
 ) -> dict[str, Any]:
     """Adapt one prepared CLI Turn plan to the bounded Turn driver."""
     execution_started = False
@@ -989,6 +991,7 @@ def execute_turn_run_once(
             require_decision_capture=True,
             host_argv=raw_argv,
             host_adapter_request_schema=getattr(args, "host_adapter_request_schema", None),
+            host_recovery=host_recovery,
             host_runner=wiring.host_runner,
             host_usage_readback=wiring.read_host_usage if wiring.observe_codex_usage else native_host_usage_readback,
             session_binding_resolver=wiring.session_binding_resolver,
