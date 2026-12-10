@@ -674,32 +674,26 @@ export function buildAcceptanceMetricEfficiencyReceipt(value: unknown): JsonObje
     }
   }
 
-  const failedGateSet = new Set<string>(explicitFailingGateIds);
-  for (const ev of gateEvaluations) {
-    if (ev.verdict === "failed") {
-      failedGateSet.add(ev.gate_id);
-    }
-  }
-
-  const allInspectedGateIds = Array.from(
-    new Set<string>([
-      ...prerequisiteGateIds,
-      ...explicitFailingGateIds,
-      ...gateEvaluations.map((ev) => ev.gate_id),
-    ]),
+  const explicitFailedGateSet = new Set<string>(explicitFailingGateIds);
+  const scopedBlockingGateIds = Array.from(
+    new Set<string>([...prerequisiteGateIds, ...explicitFailingGateIds]),
   );
+  const scopedBlockingGateSet = new Set<string>(scopedBlockingGateIds);
 
   const effectiveFailingGateIds: string[] = [];
   const missingOrUnverifiedGateIds: string[] = [];
   const mismatchedGateIds: string[] = [];
   const verifiedPassedGateIds: string[] = [];
 
-  for (const gateId of allInspectedGateIds) {
-    if (failedGateSet.has(gateId)) {
+  for (const gateId of scopedBlockingGateIds) {
+    const evals = evalsByGate.get(gateId) ?? [];
+    if (
+      explicitFailedGateSet.has(gateId) ||
+      evals.some((ev) => ev.verdict === "failed")
+    ) {
       effectiveFailingGateIds.push(gateId);
       continue;
     }
-    const evals = evalsByGate.get(gateId) ?? [];
     if (evals.length === 0 || evals.some((ev) => ev.verdict === "unverified")) {
       missingOrUnverifiedGateIds.push(gateId);
       continue;
@@ -718,6 +712,15 @@ export function buildAcceptanceMetricEfficiencyReceipt(value: unknown): JsonObje
     }
     verifiedPassedGateIds.push(gateId);
   }
+
+  const nonPrerequisiteGateDiagnostics: JsonObject[] = gateEvaluations
+    .filter((ev) => !scopedBlockingGateSet.has(ev.gate_id))
+    .map((ev) => ({
+      gate_id: ev.gate_id,
+      verdict: ev.verdict,
+      candidate_ref: ev.candidate_ref,
+      acceptance_basis_ref: ev.acceptance_basis_ref,
+    }));
 
   const gateHoldReasons: string[] = [];
   if (prerequisiteInventoryState === "unverified") {
@@ -827,6 +830,7 @@ export function buildAcceptanceMetricEfficiencyReceipt(value: unknown): JsonObje
     verified_passed_gate_ids: verifiedPassedGateIds,
     missing_or_unverified_gate_ids: missingOrUnverifiedGateIds,
     mismatched_gate_ids: mismatchedGateIds,
+    non_prerequisite_gate_diagnostics: nonPrerequisiteGateDiagnostics,
     gate_hold_reasons: gateHoldReasons,
     prerequisite_gates_passed: prerequisiteGatesPassed,
     ratchet_eligible: ratchetEligible,

@@ -551,7 +551,9 @@ class TestAcceptanceMetricEfficiencyReceipt:
                 no_prerequisite_gates=True,
             )
 
-        # 4. AcceptanceTree JSON supplies authoritative non-empty & empty prerequisite inventories:
+        # 4. AcceptanceTree JSON supplies authoritative non-empty & empty prerequisite inventories,
+        # and an unverified/failed GateNode belonging solely to another MetricNode does NOT suppress
+        # a MetricNode whose own prerequisite GateNodes have passed:
         tree_file = tmp_path / "acceptance_tree.json"
         tree_doc = {
             "schema_version": "loopx_goal_acceptance_tree_v0",
@@ -564,13 +566,25 @@ class TestAcceptanceMetricEfficiencyReceipt:
                     "verdict": "passed",
                     "verified_candidate_ref": "commit:cand1",
                     "verified_basis_digest": "basis:digest1",
-                }
+                },
+                {
+                    "id": "gate.memory_oracle",
+                    "kind": "gate",
+                    "verdict": "unverified",
+                    "verified_candidate_ref": None,
+                    "verified_basis_digest": None,
+                },
             ],
             "metrics": [
                 {
                     "id": "m_speedup",
                     "kind": "metric",
                     "prerequisite_gate_ids": ["gate.oracle"],
+                },
+                {
+                    "id": "m_memory",
+                    "kind": "metric",
+                    "prerequisite_gate_ids": ["gate.memory_oracle"],
                 },
                 {
                     "id": "m_raw_throughput",
@@ -587,10 +601,29 @@ class TestAcceptanceMetricEfficiencyReceipt:
         )
         assert from_tree_promoted["prerequisite_inventory_state"] == "verified_non_empty"
         assert from_tree_promoted["verified_passed_gate_ids"] == ["gate.oracle"]
+        assert from_tree_promoted["missing_or_unverified_gate_ids"] == []
+        assert from_tree_promoted["non_prerequisite_gate_diagnostics"] == [
+            {
+                "gate_id": "gate.memory_oracle",
+                "verdict": "unverified",
+                "candidate_ref": None,
+                "acceptance_basis_ref": None,
+            }
+        ]
         assert from_tree_promoted["ratchet_eligible"] is True
         assert from_tree_promoted["metric_trajectory_point"]["status"] == "promoted"
 
-        # Empty prerequisite_gate_ids confirmed directly by AcceptanceTree:
+        # Sibling MetricNode on the exact same AcceptanceTree stays diagnostic_only because its own gate is unverified:
+        sibling_memory = build_acceptance_metric_efficiency_receipt(
+            **{**base_kwargs, "metric_node_id": "m_memory"},
+            acceptance_tree_path=tree_file,
+        )
+        assert sibling_memory["prerequisite_inventory_state"] == "verified_non_empty"
+        assert sibling_memory["missing_or_unverified_gate_ids"] == ["gate.memory_oracle"]
+        assert sibling_memory["ratchet_eligible"] is False
+        assert sibling_memory["metric_trajectory_point"]["status"] == "diagnostic_only"
+
+        # Empty prerequisite_gate_ids confirmed directly by AcceptanceTree also promotes despite unverified sibling gate:
         empty_in_tree_kwargs = {**base_kwargs, "metric_node_id": "m_raw_throughput"}
         from_tree_empty = build_acceptance_metric_efficiency_receipt(
             **empty_in_tree_kwargs,
@@ -937,6 +970,122 @@ class TestStage2CleanSlateReadinessAudit:
         prom_payload = json.loads(promoted_cli.stdout)
         assert prom_payload["ratchet_eligible"] is True
         assert prom_payload["metric_trajectory_point"]["status"] == "promoted"
+
+        # Same multi-MetricNode AcceptanceTree via CLI: m_latency promotes while m_memory stays diagnostic_only:
+        shared_tree = tmp_path / "shared_cli_tree.json"
+        shared_tree.write_text(
+            json.dumps(
+                {
+                    "schema_version": "loopx_goal_acceptance_tree_v0",
+                    "goal_id": "g-cli",
+                    "digest": "basis:shared1",
+                    "gates": [
+                        {
+                            "id": "gate.oracle",
+                            "kind": "gate",
+                            "verdict": "passed",
+                            "verified_candidate_ref": "cand:1",
+                            "verified_basis_digest": "basis:shared1",
+                        },
+                        {
+                            "id": "gate.memory_oracle",
+                            "kind": "gate",
+                            "verdict": "unverified",
+                        },
+                    ],
+                    "metrics": [
+                        {
+                            "id": "m_latency",
+                            "kind": "metric",
+                            "prerequisite_gate_ids": ["gate.oracle"],
+                        },
+                        {
+                            "id": "m_memory",
+                            "kind": "metric",
+                            "prerequisite_gate_ids": ["gate.memory_oracle"],
+                        },
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        cli_latency = subprocess.run(
+            [
+                *cmd_base,
+                "metric-efficiency-receipt",
+                "--metric-node-id",
+                "m_latency",
+                "--metric",
+                "p95_ms",
+                "--unit",
+                "ms",
+                "--lower-is-better",
+                "--turn-index",
+                "1",
+                "--candidate-ref",
+                "cand:1",
+                "--value",
+                "11.2",
+                "--previous-best-value",
+                "14.0",
+                "--acceptance-tree-json",
+                str(shared_tree),
+                "--cli-steps",
+                "3",
+                "--input-tokens",
+                "1000",
+                "--output-tokens",
+                "200",
+                "--duration-ms",
+                "500",
+            ],
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        cli_latency_payload = json.loads(cli_latency.stdout)
+        assert cli_latency_payload["ratchet_eligible"] is True
+        assert cli_latency_payload["metric_trajectory_point"]["status"] == "promoted"
+        assert cli_latency_payload["missing_or_unverified_gate_ids"] == []
+
+        cli_memory = subprocess.run(
+            [
+                *cmd_base,
+                "metric-efficiency-receipt",
+                "--metric-node-id",
+                "m_memory",
+                "--metric",
+                "peak_rss_mb",
+                "--unit",
+                "MB",
+                "--lower-is-better",
+                "--turn-index",
+                "1",
+                "--candidate-ref",
+                "cand:1",
+                "--value",
+                "64.0",
+                "--previous-best-value",
+                "80.0",
+                "--acceptance-tree-json",
+                str(shared_tree),
+                "--cli-steps",
+                "3",
+                "--input-tokens",
+                "1000",
+                "--output-tokens",
+                "200",
+                "--duration-ms",
+                "500",
+            ],
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        cli_memory_payload = json.loads(cli_memory.stdout)
+        assert cli_memory_payload["ratchet_eligible"] is False
+        assert cli_memory_payload["metric_trajectory_point"]["status"] == "diagnostic_only"
+        assert cli_memory_payload["missing_or_unverified_gate_ids"] == ["gate.memory_oracle"]
 
         # 3. CLI audit-clean-slate fails closed without Stage-1 runtime and passes with verified Stage-1 runtime:
         no_stage1_cli = subprocess.run(
