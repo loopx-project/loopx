@@ -373,6 +373,8 @@ def test_real_cli_inline_validation_precedes_primary_commit(tmp_path, case):
     ("file", "file", True, True),
     ("sqlite", "file", True, True),
     ("file", "wide_path_delta", True, True),
+    ("sqlite", "wide_path_delta", True, True),
+    ("file", "linked_path_delta", True, True),
     ("sqlite", "linked_path_delta", True, True),
 ])
 def test_real_cli_normal_writeback_persists_attachment_and_rejects_conflicting_retry(
