@@ -58,6 +58,26 @@ def _resolved_source_registry(goal: dict[str, Any], *, registry_path: Path) -> P
     return path.resolve()
 
 
+def _default_global_runtime_root(registry_path: Path) -> Path | None:
+    for root in (paths.DEFAULT_RUNTIME_ROOT, paths.LEGACY_RUNTIME_ROOT):
+        if _same_path(registry_path, global_registry_path(root)):
+            return root.expanduser().resolve()
+    return None
+
+
+def _registry_is_global(
+    registry: dict[str, Any],
+    *,
+    registry_path: Path,
+    runtime_root: Path,
+) -> bool:
+    return (
+        registry.get("registry_role") == "global-local"
+        or _default_global_runtime_root(registry_path) is not None
+        or _same_path(registry_path, global_registry_path(runtime_root))
+    )
+
+
 def _registry_runtime_root(
     registry: dict[str, Any],
     *,
@@ -153,14 +173,19 @@ def resolve_goal_source_runtime_route(
             source_runtime=runtime_root,
         )
 
-    invoked_runtime = _registry_runtime_root(
+    default_global_root = _default_global_runtime_root(invoked_registry)
+    if default_global_root is not None and not registry_payload.get("common_runtime_root"):
+        invoked_runtime = default_global_root
+    else:
+        invoked_runtime = _registry_runtime_root(
+            registry_payload,
+            registry_path=invoked_registry,
+            undeclared_runtime_root=undeclared_runtime_root,
+        )
+    registry_is_global = _registry_is_global(
         registry_payload,
         registry_path=invoked_registry,
-        undeclared_runtime_root=undeclared_runtime_root,
-    )
-    registry_is_global = bool(registry_payload.get("registry_role") == "global-local") or _same_path(
-        invoked_registry,
-        global_registry_path(invoked_runtime),
+        runtime_root=invoked_runtime,
     )
     if not registry_is_global:
         return _goal_source_route_packet(
@@ -565,9 +590,10 @@ def _source_routes_for_registry(
 ) -> list[tuple[Path, Path, str, str | None]]:
     if registry is None:
         registry = load_registry(registry_path)
-    is_global = bool(registry.get("registry_role") == "global-local") or _same_path(
-        registry_path,
-        global_registry_path(runtime_root),
+    is_global = _registry_is_global(
+        registry,
+        registry_path=registry_path,
+        runtime_root=runtime_root,
     )
     routes: list[tuple[Path, Path, str, str | None]] = []
     source_reads: dict[str, tuple[dict[str, Any] | None, str | None]] = {}
@@ -683,9 +709,10 @@ def collect_runtime_projection_route_diagnostics(
     )
     if registry is None:
         registry = load_registry(registry_path)
-    registry_is_global = bool(registry.get("registry_role") == "global-local") or _same_path(
-        registry_path,
-        global_registry_path(runtime_root),
+    registry_is_global = _registry_is_global(
+        registry,
+        registry_path=registry_path,
+        runtime_root=runtime_root,
     )
     for source_registry, source_runtime, current_goal_id, source_error in source_routes:
         if source_error:

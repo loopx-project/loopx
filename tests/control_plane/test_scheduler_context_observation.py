@@ -173,3 +173,71 @@ def test_quota_uses_explicit_runtime_for_unbound_project(tmp_path, monkeypatch, 
     assert status == 0 and decision["should_run"], decision
     assert decision["selected_todo"]["todo_id"] == TODO_ID
     assert all(default.read_text(encoding="utf-8") == '{"goals": []}\n' for default in default_registries)
+
+
+@pytest.mark.parametrize("default_root_attr", ["DEFAULT_RUNTIME_ROOT", "LEGACY_RUNTIME_ROOT"])
+def test_legacy_default_global_registry_keeps_source_route_with_undeclared_runtime(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, default_root_attr: str,
+) -> None:
+    from loopx import paths
+    from loopx.control_plane.runtime.runtime_projection_route import (
+        _source_routes_for_registry,
+        collect_runtime_projection_route_diagnostics,
+        resolve_goal_source_runtime_route,
+    )
+    from loopx.control_plane.work_items.recommendation_source_io import load_recommendation_source_goal
+
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    project, project_runtime, project_registry = _write_fixture(tmp_path, provider="sqlite")
+    project_payload = json.loads(project_registry.read_text(encoding="utf-8"))
+    project_payload["goals"][0]["title"] = "canonical-project-goal"
+    project_registry.write_text(json.dumps(project_payload), encoding="utf-8")
+
+    default_root = getattr(paths, default_root_attr)
+    global_registry = paths.global_registry_path(default_root)
+    assert global_registry.is_relative_to(Path.home())
+    global_registry.parent.mkdir(parents=True, exist_ok=True)
+    global_registry.write_text(
+        json.dumps({
+            "schema_version": 1,
+            "goals": [{
+                "id": GOAL_ID,
+                "title": "stale-global-copy",
+                "repo": str(project),
+                "source_registry": str(project_registry),
+            }],
+        }),
+        encoding="utf-8",
+    )
+    other_runtime = tmp_path / "other-runtime"
+    other_runtime.mkdir()
+
+    route = resolve_goal_source_runtime_route(
+        registry_path=global_registry,
+        goal_id=GOAL_ID,
+        undeclared_runtime_root=other_runtime,
+    )
+    assert route["status"] == "source_registry"
+    assert route["routed_to_source_registry"] is True
+    assert Path(route["source_registry"]) == project_registry.resolve()
+    assert Path(route["invoked_runtime_root"]) == default_root.resolve()
+    assert Path(route["source_runtime_root"]) == project_runtime.resolve()
+
+    source_registry, source_goal = load_recommendation_source_goal(
+        global_registry, GOAL_ID, runtime_root=other_runtime,
+    )
+    assert source_registry == project_registry.resolve()
+    assert source_goal is not None
+    assert source_goal["title"] == "canonical-project-goal"
+
+    source_routes = _source_routes_for_registry(
+        registry_path=global_registry, runtime_root=other_runtime, goal_id=GOAL_ID,
+    )
+    assert source_routes == [
+        (project_registry.resolve(), project_runtime.resolve(), GOAL_ID, None)
+    ]
+    diagnostics = collect_runtime_projection_route_diagnostics(
+        registry_path=global_registry, runtime_root=other_runtime, goal_id=GOAL_ID,
+    )
+    assert diagnostics["goal_count"] == 1
+    assert diagnostics["items"][0]["goal_id"] == GOAL_ID
