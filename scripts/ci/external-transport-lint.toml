@@ -44,6 +44,8 @@ select = ["TID251"]
 "loopx/extensions/lark/goal_channel_operation.py" = ["TID251"]
 # Native Chat connection setup sends one bounded request to a literal loopback origin.
 "loopx/extensions/lark/native_chat_transport.py" = ["TID251"]
+# Opt-in OpenViking managed-turn HTTP client with bounded timeouts and secret redaction.
+"loopx/extensions/openviking_managed_turn/transport.py" = ["TID251"]
 "loopx/extensions/public_github_research.py" = ["TID251"]
 "loopx/extensions/public_source_reader.py" = ["TID251"]
 "loopx/hosts/managed_service_runtime.py" = ["TID251"]

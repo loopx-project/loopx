@@ -492,6 +492,19 @@ def execute_steward_turn(
             report_context=report_context,
             deliver_model_input=deliver_model_input,
         )
+        ov_epoch = str(getattr(adapter, "context_generation", "") or session_id)
+        if managed_turn is not None or steward_advancement:
+            from ...extensions.openviking_managed_turn.runtime import recall_managed_turn_memory
+
+            recalled_ov = recall_managed_turn_memory(
+                runtime_root=runtime_root,
+                goal_id=str(actor["goal_id"]),
+                agent_id=str(actor["agent_id"]),
+                epoch=ov_epoch,
+                query=str(authority.get("primary_action") or request.get("todo_id") or ""),
+            )
+            if isinstance(recalled_ov, Mapping) and recalled_ov.get("prompt_block"):
+                prompt += str(recalled_ov["prompt_block"])
         if observation_only:
             prompt += ("\nInspect available task evidence in this read-only turn. Return result_kind=wait "
                        "with your concrete observations in summary and the actionable next step in next_action. "
@@ -641,6 +654,33 @@ def execute_steward_turn(
             if kind == "user_action_required" and isinstance(next_action, str) and next_action != managed_answer:
                 stopped_answer = "\n\n".join(filter(None, (managed_answer, next_action)))
             stop_answers[(built["turn_key"], kind)] = stopped_answer
+        if managed_turn is not None or steward_advancement:
+            from ...extensions.openviking_managed_turn.runtime import sync_managed_turn_memory
+
+            inbound_desc = " ".join(
+                part for part in (
+                    str(request.get("todo_id") or "").strip(),
+                    str(authority.get("primary_action") or "").strip(),
+                )
+                if part
+            )
+            outbound_desc = " ".join(
+                part for part in (
+                    f"result_kind={built.get('result_kind')}",
+                    str(built.get("summary") or "").strip(),
+                )
+                if part
+            )
+            sync_managed_turn_memory(
+                runtime_root=runtime_root,
+                goal_id=str(actor["goal_id"]),
+                agent_id=str(actor["agent_id"]),
+                epoch=ov_epoch,
+                turn_key=str(built.get("turn_key") or native_request.get("turn_key") or ""),
+                inbound_summary=inbound_desc,
+                outbound_summary=outbound_desc,
+                compacted=bool(getattr(adapter, "last_compaction_observed", False)),
+            )
         return built
 
     argv = [
