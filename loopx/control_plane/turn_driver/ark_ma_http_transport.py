@@ -335,7 +335,7 @@ class ArkMaHttpClient:
             socket_timeout = min(60.0, rem) if rem is not None else 60.0
             req = urllib.request.Request(url, data=data, headers=headers, method=method)
             try:
-                with urllib.request.urlopen(req, timeout=max(0.1, socket_timeout)) as resp:
+                with urllib.request.urlopen(req, timeout=max(0.005, socket_timeout)) as resp:
                     raw = _read_response_body_with_deadline(resp, effective_deadline)
                 break
             except urllib.error.HTTPError as exc:
@@ -543,7 +543,7 @@ class ArkMaHttpClient:
         if session_thread_id and session_thread_id.strip():
             event_item["session_thread_id"] = session_thread_id.strip()
         req_id = f"loopx_int_{uuid.uuid4().hex[:14]}"
-        effective_timeout = max(0.05, timeout_seconds)
+        effective_timeout = max(0.005, timeout_seconds)
         if deadline is not None:
             rem = deadline - time.monotonic()
             if rem <= 0:
@@ -626,7 +626,7 @@ class ArkMaHttpClient:
             if self.interrupt_session(
                 session_id,
                 session_thread_id=session_thread_id,
-                timeout_seconds=min(5.0, max(0.05, rem)),
+                timeout_seconds=min(5.0, max(0.005, rem)),
                 deadline=deadline,
             ):
                 rem_wait = (deadline - time.monotonic()) if deadline is not None else None

@@ -841,3 +841,76 @@ def test_preflight_interrupt_respects_short_explicit_deadline(tmp_path: Path) ->
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_preflight_interrupt_honors_sub_100ms_remaining_budget_after_slow_history(
+    tmp_path: Path,
+) -> None:
+    """When history fetch consumes most of the deadline, preflight interrupt must not inflate socket timeout to 100ms."""
+    posted_types: list[str] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+        def _json(self, status: int, body: dict[str, object]) -> None:
+            raw = json.dumps(body).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            try:
+                self.wfile.write(raw)
+            except OSError:
+                pass
+
+        def do_GET(self) -> None:
+            time.sleep(0.39)
+            self._json(
+                200,
+                {
+                    "data": [
+                        {
+                            "id": "sevt-orphan-slow-hist",
+                            "type": "span.model_request_start",
+                            "created_at": "2026-12-10T15:10:00Z",
+                        }
+                    ]
+                },
+            )
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length") or "0")
+            payload = json.loads(self.rfile.read(length).decode("utf-8"))
+            ev_type = payload["events"][0]["type"]
+            posted_types.append(ev_type)
+            time.sleep(0.40)
+            self._json(200, {"data": [{"id": "sevt-int-late", "type": ev_type}]})
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    host, port = server.server_address
+    try:
+        client = ArkMaHttpClient(
+            base_url=f"http://{host}:{port}",
+            api_key_env="ARK_API_KEY",
+            poll_interval_seconds=0.02,
+            environ={"ARK_API_KEY": "plat-secret-123456"},
+        )
+        executor = build_workspace_self_hosted_tool_executor(work_dir=tmp_path)
+        started = time.monotonic()
+        with pytest.raises(ArkMaClientError) as exc_info:
+            client.send_turn_events(
+                session_id="sesn-sub-100ms",
+                text="tight remaining budget turn",
+                timeout_seconds=0.43,
+                tool_executor=executor,
+            )
+        elapsed = time.monotonic() - started
+        assert exc_info.value.failure_kind == "executor_timeout"
+        assert elapsed < 0.48, f"sub-100ms remaining budget inflated to {elapsed:.3f}s"
+        assert posted_types == ["user.interrupt"]
+    finally:
+        server.shutdown()
+        server.server_close()
