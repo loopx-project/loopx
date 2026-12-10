@@ -451,12 +451,26 @@ class ChatSessionLifecycleMixin:
                 work_dir=work_dir, agent_id=agent_id)
         if agent_id == "antigravity":
             from ..capabilities.native_chat.antigravity_adapter import AntigravityAdapter
-            if execution_mode or project_context is not None or read_only_review:
+            owner_project = (
+                project_context is not None
+                and project_context.get("audience") == "bound_owner"
+                and project_context.get("filesystem_scope") != "workspace_only"
+            )
+            if execution_mode or read_only_review or (project_context is not None and not owner_project):
                 raise CodexChatAgentError(
-                    "Antigravity supports Chat and Steward; use Codex for governed workspace execution.",
+                    "Antigravity supports Chat, Steward, and owner-private project Chat; use Codex for governed workspace execution.",
                     gate=None, error_code="unsupported_configuration")
+            antigravity_profile = (
+                "trusted_owner"
+                if owner_project and project_context is not None and project_context.get("grant") == "workspace_write"
+                else str(native_context["runtime_profile"])
+            )
             return AntigravityAdapter.start(
-                work_dir=work_dir, **native_context, resume_thread_id=resume_thread_id,
+                work_dir=work_dir,
+                objective=str(native_context["objective"]),
+                runtime_profile=antigravity_profile,
+                workspace_instructions_loaded=bool(native_context.get("workspace_instructions_loaded", False)),
+                resume_thread_id=resume_thread_id,
                 history=history, executor_model=model_config,
                 idle_timeout_sec=self.idle_timeout_sec, hard_timeout_sec=self.hard_timeout_sec)
         if agent_id == "codex":
@@ -959,7 +973,9 @@ class ChatSessionLifecycleMixin:
             else alloc.restored_executor_model(session)
         )
         last_model = session.get("agent_model_id")
-        requested_model = last_model
+        requested_model = last_model or (
+            session.get("requested_agent_model_id") if session["agent_id"] == "antigravity" else None
+        )
         if session["agent_id"] == "codex":
             # Codex resolves trusted project defaults on resume. Older private
             # project Sessions recorded an observed model without a model choice.
