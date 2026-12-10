@@ -672,6 +672,11 @@ def run_ark_ma_turn_host(
         )
 
     parsed = parse_model_json(summary.assistant_text)
+    if parsed is not None:
+        from .session_context import requires_remote_context_recovery
+
+        if requires_remote_context_recovery(parsed):
+            _rotate_session_epoch(runtime_root, session_id)
     return build_host_result(
         request,
         parsed,

@@ -12,6 +12,19 @@ from typing import Any
 from .codex_context import NativeContextPreparation, captured_file_context_directory, prepare_codex_context
 
 
+REMOTE_CONTEXT_RECOVERY_CLASSIFICATION = "remote_context_recovery_required"
+
+
+def requires_remote_context_recovery(candidate: Mapping[str, Any] | None) -> bool:
+    """Return True only for an explicit typed remote context-recovery wait/stop signal."""
+    if not isinstance(candidate, Mapping):
+        return False
+    return (
+        str(candidate.get("result_kind") or "").strip() in {"wait", "user_action_required"}
+        and str(candidate.get("classification") or "").strip() == REMOTE_CONTEXT_RECOVERY_CLASSIFICATION
+    )
+
+
 def prepare_session_file_context(
     payload: dict[str, Any], *, root: Path, host: str, session_scope: str,
     native_session: str, identity: Mapping[str, Any], surface: str, capture_id: str,
@@ -84,8 +97,9 @@ def managed_session_model_delivery(
                     "Current controls/deltas are in changes. "
                     "The remote managed sandbox cannot access control-plane host files or local LoopX CLI readers; "
                     "do not rely on host-local capture paths. If prior context was compacted or required evidence "
-                    "is missing, hold dependent work and return result_kind=wait or user_action_required so the "
-                    "control plane re-sends the full validated context. "
+                    "is missing, hold dependent work and return result_kind=\"wait\" with "
+                    f"classification=\"{REMOTE_CONTEXT_RECOVERY_CLASSIFICATION}\" so the control plane rotates "
+                    "continuity and re-sends the full validated context on the next Turn. "
                     "Return the required result JSON.\n"
                 )
             else:

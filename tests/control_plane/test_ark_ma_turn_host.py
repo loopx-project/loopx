@@ -217,10 +217,25 @@ def test_ark_ma_turn_host_lifecycle_delta_compaction_and_fail_closed_guards(tmp_
         "work_evidence": ["Verified artifact in cloud sandbox"],
         "validation_evidence": ["Unit check passed"],
     }
+    ordinary_wait = {
+        **candidate,
+        "result_kind": "wait",
+        "classification": "waiting_external_ci",
+        "summary": "Waiting on external CI.",
+    }
+    recovery_wait = {
+        **candidate,
+        "result_kind": "wait",
+        "classification": "remote_context_recovery_required",
+        "summary": "Required prior work_context sources are missing after unannounced truncation.",
+    }
     client = _FakeArkMaClient([
         _ok_turn_events(candidate, turn_id="turn-1", thread_id="sthr-1", compacted=False),
         _ok_turn_events(candidate, turn_id="turn-2", thread_id="sthr-1", compacted=True),
         _ok_turn_events(candidate, turn_id="turn-3", thread_id="sthr-1", compacted=False),
+        _ok_turn_events(ordinary_wait, turn_id="turn-4", thread_id="sthr-1", compacted=False),
+        _ok_turn_events(recovery_wait, turn_id="turn-5", thread_id="sthr-1", compacted=False),
+        _ok_turn_events(candidate, turn_id="turn-6", thread_id="sthr-1", compacted=False),
     ])
 
     req1 = _build_captured_request(tmp_path, fixture, project, runtime, registry, tid="ma-t1", action="start_new")
@@ -292,6 +307,38 @@ def test_ark_ma_turn_host_lifecycle_delta_compaction_and_fail_closed_guards(tmp_
     assert '"sources_offloaded":true' not in turn3_prompt
     assert '"sources":[' in turn3_prompt
     assert '"captured_decision":{' in turn3_prompt and '"sha256":' in turn3_prompt
+
+    # Turn 4 (warm delta): ordinary wait preserves continuity -> Turn 5 stays warm delta.
+    # Turn 5 (warm delta): typed remote_context_recovery_required wait rotates epoch (no provider compaction)
+    #   -> Turn 6 sends a single full validated cold prompt with inline work_context.sources.
+    req4 = _build_captured_request(tmp_path, fixture, project, runtime, registry, tid="ma-t4", action="resume")
+    res4 = run_ark_ma_turn_host(
+        req4, ark_agent_id="agent-fixture-01", runtime_root=runtime,
+        environment_id="env-fixture-default", env="sandbox", client=client,
+    )
+    assert res4["result_kind"] == "wait"
+    assert '"continuity_basis":"captured_file"' in client.sent_turns[3]["text"]
+    assert "remote_context_recovery_required" in client.sent_turns[3]["text"]
+
+    req5 = _build_captured_request(tmp_path, fixture, project, runtime, registry, tid="ma-t5", action="resume")
+    res5 = run_ark_ma_turn_host(
+        req5, ark_agent_id="agent-fixture-01", runtime_root=runtime,
+        environment_id="env-fixture-default", env="sandbox", client=client,
+    )
+    assert res5["result_kind"] == "wait"
+    assert '"continuity_basis":"captured_file"' in client.sent_turns[4]["text"]
+
+    req6 = _build_captured_request(tmp_path, fixture, project, runtime, registry, tid="ma-t6", action="resume")
+    res6 = run_ark_ma_turn_host(
+        req6, ark_agent_id="agent-fixture-01", runtime_root=runtime,
+        environment_id="env-fixture-default", env="sandbox", client=client,
+    )
+    assert res6["result_kind"] == "validated_progress"
+    turn6_prompt = client.sent_turns[5]["text"]
+    assert "Turn request:" in turn6_prompt
+    assert '"sources":[' in turn6_prompt
+    assert '"sources_offloaded":true' not in turn6_prompt
+    assert '"captured_decision":{' in turn6_prompt and '"sha256":' in turn6_prompt
 
     # Profile drift on resume must fail closed.
     with pytest.raises(BuiltInHostError, match="profile changed"):

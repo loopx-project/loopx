@@ -108,10 +108,15 @@ def _finalize_candidate_and_build_result(
     from ...chat.oar_chat_adapter import OarChatAdapter
     from ...chat.ark_ma_chat_adapter import ArkMaChatAdapter
     from ...control_plane.turn_driver.host_candidate import build_result, parse_model_json
+    from ...control_plane.turn_driver.session_context import requires_remote_context_recovery
     from .antigravity_adapter import AntigravityAdapter
 
     candidate = parse_model_json(str(response.get("message") or ""))
     kernel_candidate = as_dict(candidate) if isinstance(candidate, Mapping) else None
+    if isinstance(adapter, ArkMaChatAdapter) and requires_remote_context_recovery(kernel_candidate):
+        import uuid
+
+        adapter.context_generation = uuid.uuid4().hex
     if steward_advancement and not governance_work and kernel_candidate is not None:
         steward_actions_state.update(host._normalize_steward_actions(kernel_candidate, context))
         kernel_candidate.pop("context_handoff", None)

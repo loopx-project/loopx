@@ -913,9 +913,20 @@ def test_native_chat_remote_ark_ma_cold_warm_and_compaction_prompts_vs_local_hos
     assert '"continuity_basis":"captured_file"' in ma_t2
     assert len(ma_t2.encode()) < len(ma_t1.encode())
     assert "remote managed sandbox cannot access control-plane host files" in ma_t2
+    assert "remote_context_recovery_required" in ma_t2
     assert "recovery.command" not in ma_t2
     assert "detail_ref.context_read" not in ma_t2
     assert '"recovery":{' not in ma_t2
+
+    from loopx.control_plane.turn_driver.session_context import requires_remote_context_recovery
+
+    assert requires_remote_context_recovery({"result_kind": "wait", "classification": "waiting_external_ci"}) is False
+    assert (
+        requires_remote_context_recovery(
+            {"result_kind": "wait", "classification": "remote_context_recovery_required"}
+        )
+        is True
+    )
 
     ma_t3 = render_native("chat-ma-3", host=ARK_MA_CHAT_AGENT_ID, epoch="ep-2", session_key="sesn-chat-1")
     assert "Turn request:" in ma_t3
