@@ -643,6 +643,111 @@ test('MetricRatchetClimbingCurve anchors truncated 64-point regression window at
   }
 });
 
+test('MetricRatchetClimbingCurve separates prior-basis historical best from unverified current-basis state after gate tightening', async () => {
+  const { t } = await import('../src/i18n');
+  const saved = globalThis.fetch;
+  let renderer: ReactTestRenderer | undefined;
+
+  const tightenedTree = {
+    schema_version: 'loopx_goal_acceptance_tree_v0',
+    goal_id: 'g-tight',
+    revision: 3,
+    digest: '3'.repeat(64),
+    objective: 'Minimize latency < 20ms',
+    capability_profile: {
+      active_tier: 'default_on',
+      first_screen_mode: 'climbing_curve',
+      paired_abba_active: false,
+      out_of_tree_seal_active: false,
+      l4_stall_branching_active: false,
+      workspace_provider: 'local_git_worktree',
+    },
+    milestone_status: 'cold_start_ready',
+    pending_owner_gate: null,
+    gates: [
+      { id: 'gate.base', kind: 'gate', title: 'Base correctness', tier: 'default_on', verdict: 'passed', threshold: null, counterexample_ref: null, sealed_holdout_ref: null, external_pack_id: null, added_by: 'cold_start' },
+      { id: 'gate.new_strict', kind: 'gate', title: 'Strict memory cap', tier: 'default_on', verdict: 'unverified', threshold: null, counterexample_ref: null, sealed_holdout_ref: null, external_pack_id: null, added_by: 'agent_tightening' },
+    ],
+    metrics: [
+      {
+        id: 'metric.latency',
+        kind: 'metric',
+        title: 'Tail latency',
+        metric: 'latency_ms',
+        unit: 'ms',
+        higher_is_better: false,
+        primary: true,
+        prerequisite_gate_ids: ['gate.base', 'gate.new_strict'],
+        runner_strategy: 'single_shot',
+        sealed_holdout_ref: null,
+        ratchet: {
+          baseline_value: null,
+          best_value: null,
+          best_candidate_ref: null,
+          best_turn_index: null,
+          best_basis_digest: 'basis-new-v2',
+          historical_best_value: 9,
+          historical_best_candidate_ref: 'cand-A',
+          historical_best_turn_index: 0,
+          historical_best_basis_digest: 'basis-old-v1',
+          consecutive_stall_count: 0,
+          l4_counterfactual_escalated: false,
+        },
+        history: [
+          {
+            turn_index: 0,
+            candidate_ref: 'cand-A',
+            value: 9,
+            status: 'promoted',
+            runner_strategy: 'single_shot',
+            recorded_at: '2026-12-10T10:00:00Z',
+            failing_gate_ids: [],
+            basis_digest: 'basis-old-v1',
+          },
+        ],
+      },
+    ],
+  };
+
+  globalThis.fetch = async (input) => {
+    if (String(input).includes('goal-acceptance')) {
+      return Response.json({
+        ok: true,
+        goal_id: 'g-tight',
+        provider_revision: 'rev-tight-1',
+        goal_acceptance_contract: { acceptance_tree: tightenedTree },
+      });
+    }
+    return Response.json({ proposals: [] });
+  };
+
+  try {
+    const goal: LoopxGoal = {
+      goalId: 'g-tight',
+      title: 'Tightened Basis Goal',
+      status: 'active',
+      activationState: 'active',
+      objective: 'Minimize latency < 20ms',
+      parentId: null,
+      agents: [],
+      lifecyclePhase: null,
+      updatedAt: null,
+    };
+    await act(async () => {
+      renderer = create(React.createElement(GoalAcceptance, { token: 'tok', goal }));
+      await tick();
+    });
+    const svg = renderer!.root.findByProps({ className: 'acceptance-tree-curve' });
+    assert.equal(svg.props['aria-label'], `Tail latency: ${t('loopx.accept.status.unverified')}`);
+    assert.equal(renderer!.root.findAllByProps({ className: 'curve-ratchet' }).length, 0, 'no active current-basis ratchet step line before first new-basis qualification');
+    const histSpan = renderer!.root.findByProps({ 'data-testid': 'acceptance-tree-historical-best' });
+    assert.equal(histSpan.findByType('strong').children.join(''), '9 ms');
+  } finally {
+    await act(async () => renderer?.unmount());
+    globalThis.fetch = saved;
+  }
+});
+
 test('GoalAcceptance renders L4 stall turn guidance and dispatches run-tree for full tree and bound mounted pack', async () => {
   const saved = globalThis.fetch;
   const posts: Array<Record<string, unknown>> = [];

@@ -43,10 +43,15 @@ function MetricRatchetClimbingCurve({ metric }: { metric: MetricNodeView }) {
   const padY = 16;
 
   const windowStartBest = metric.windowStartBestValue ?? null;
+  const historicalBest = metric.historicalBestValue ?? null;
+  const activeBasis = metric.bestBasisDigest ?? null;
+  const isCurrentBasisPoint = (pt: MetricNodeView['history'][number]): boolean =>
+    !activeBasis || !pt.basisDigest || pt.basisDigest === activeBasis;
   const values = [
     ...pts.map(p => p.value),
     ...(metric.baselineValue !== null ? [metric.baselineValue] : []),
     ...(metric.bestValue !== null ? [metric.bestValue] : []),
+    ...(historicalBest !== null ? [historicalBest] : []),
     ...(windowStartBest !== null ? [windowStartBest] : []),
   ];
   const hasValues = values.length > 0;
@@ -70,18 +75,23 @@ function MetricRatchetClimbingCurve({ metric }: { metric: MetricNodeView }) {
   let runningBest: number | null =
     windowStartBest !== null
       ? windowStartBest
-      : metric.bestValue !== null && !pts.some(pt => pt.status === 'promoted')
+      : metric.bestValue !== null && !pts.some(pt => pt.status === 'promoted' && isCurrentBasisPoint(pt))
         ? metric.bestValue
         : null;
   const ratchetCoords: Array<{ x: number; y: number }> = [];
   pts.forEach((pt, idx) => {
-    if (pt.status === 'promoted') {
+    if (pt.status === 'promoted' && isCurrentBasisPoint(pt)) {
       runningBest = pt.value;
     }
     if (runningBest !== null) {
       ratchetCoords.push({ x: xOf(idx, pts.length), y: yOf(runningBest) });
     }
   });
+
+  const currentBestLabel =
+    metric.bestValue === null && historicalBest !== null
+      ? t('loopx.accept.status.unverified')
+      : formatTreeValue(metric.bestValue, metric.unit);
 
   const stepPath = ratchetCoords
     .map((coord, idx) => {
@@ -101,11 +111,18 @@ function MetricRatchetClimbingCurve({ metric }: { metric: MetricNodeView }) {
           </span>
         </div>
         <div className="acceptance-tree-metric-stats">
+          {metric.baselineValue !== null || historicalBest === null ? (
+            <span>
+              {t('loopx.accept.tree.baseline')}: <strong>{formatTreeValue(metric.baselineValue, metric.unit)}</strong>
+            </span>
+          ) : null}
+          {historicalBest !== null && (
+            <span data-testid="acceptance-tree-historical-best">
+              {t('loopx.accept.tree.historicalBest')}: <strong>{formatTreeValue(historicalBest, metric.unit)}</strong>
+            </span>
+          )}
           <span>
-            {t('loopx.accept.tree.baseline')}: <strong>{formatTreeValue(metric.baselineValue, metric.unit)}</strong>
-          </span>
-          <span>
-            {t('loopx.accept.tree.best')}: <strong>{formatTreeValue(metric.bestValue, metric.unit)}</strong>
+            {t('loopx.accept.tree.best')}: <strong>{currentBestLabel}</strong>
           </span>
         </div>
       </div>
@@ -114,7 +131,7 @@ function MetricRatchetClimbingCurve({ metric }: { metric: MetricNodeView }) {
         className="acceptance-tree-curve"
         viewBox={`0 0 ${width} ${height}`}
         role="img"
-        aria-label={`${metric.title}: ${formatTreeValue(metric.bestValue, metric.unit)}`}
+        aria-label={`${metric.title}: ${currentBestLabel}`}
       >
         <line x1={padX} y1={height - padY} x2={width - padX} y2={height - padY} className="curve-axis" />
         {metric.baselineValue !== null && (
@@ -130,15 +147,18 @@ function MetricRatchetClimbingCurve({ metric }: { metric: MetricNodeView }) {
         {pts.map((pt, idx) => {
           const cx = xOf(idx, pts.length);
           const cy = yOf(pt.value);
+          const currentBasis = isCurrentBasisPoint(pt);
+          const effectiveStatus = currentBasis ? pt.status : 'regressed';
+          const statusTag = currentBasis ? pt.status : t('loopx.accept.tree.historicalTag');
           return (
             <circle
               key={`${pt.turnIndex}-${pt.candidateRef}-${idx}`}
               cx={cx}
               cy={cy}
-              r={pt.status === 'promoted' ? 4 : 3}
-              className={`curve-point is-${pt.status}`}
+              r={effectiveStatus === 'promoted' ? 4 : 3}
+              className={`curve-point is-${effectiveStatus}`}
             >
-              <title>{`${pt.candidateRef}: ${formatTreeValue(pt.value, metric.unit)} (${pt.status})`}</title>
+              <title>{`${pt.candidateRef}: ${formatTreeValue(pt.value, metric.unit)} (${statusTag})`}</title>
             </circle>
           );
         })}

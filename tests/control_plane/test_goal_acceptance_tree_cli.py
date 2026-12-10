@@ -333,6 +333,50 @@ def test_goal_acceptance_tree_cli_cold_start_m1_and_asymmetric_evolution(tmp_pat
     assert code == 0, tightened2
     rev8 = str(tightened2["provider_revision"])
 
+    # Immediately after evolve-tree, inspect must NOT report ratchet_promoted or old 12.0ms as current-basis best;
+    # 12.0ms is preserved under historical_best_value while current best_value is None (cold_start_ready).
+    code, insp_tight = _run_cli(
+        repo_root, home, *base_opts, "goal-acceptance", "inspect", "--goal-id", goal_id,
+    )
+    assert code == 0, insp_tight
+    tree_tight = insp_tight["goal_acceptance_contract"]["acceptance_tree"]  # type: ignore[index]
+    assert tree_tight["milestone_status"] == "cold_start_ready"
+    assert tree_tight["metrics"][0]["ratchet"]["best_value"] is None
+    assert tree_tight["metrics"][0]["ratchet"]["historical_best_value"] == 12.0
+    assert tree_tight["metrics"][0]["ratchet"]["historical_best_candidate_ref"] == "cand-A"
+
+    # A candidate failing the new gate records diagnostic_only and still keeps current best_value == None!
+    fail_extra_doc = tmp_path / "fail_extra.json"
+    fail_extra_doc.write_text(
+        json.dumps(
+            {
+                "candidate_ref": "cand-fail-extra",
+                "gate_results": [
+                    {"gate_id": "gate.correctness_invariants", "passed": True},
+                    {"gate_id": "gate.target_threshold", "passed": True, "observed_value": 11.0},
+                    {"gate_id": "gate.l2_private", "passed": True},
+                    {"gate_id": "gate.extra_invariant", "passed": False, "counterexample_ref": "extra_failed"},
+                ],
+                "metric_readings": [
+                    {"metric_id": metric_id, "value": 11.0, "candidate_ref": "cand-fail-extra"},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    code, res_fail_extra = _run_cli(
+        repo_root, home, *base_opts, "goal-acceptance", "evaluate-tree",
+        "--goal-id", goal_id, "--agent-id", "solver", "--document", str(fail_extra_doc),
+        "--expected-provider-revision", rev8, "--operation-id", "op-eval-fail-extra", "--execute",
+    )
+    assert code == 0, res_fail_extra
+    tree_fail_extra = res_fail_extra["goal_acceptance_contract"]["acceptance_tree"]  # type: ignore[index]
+    assert tree_fail_extra["milestone_status"] == "blocked_m1_prerequisite"
+    assert tree_fail_extra["metrics"][0]["history"][-1]["status"] == "diagnostic_only"
+    assert tree_fail_extra["metrics"][0]["ratchet"]["best_value"] is None
+    assert tree_fail_extra["metrics"][0]["ratchet"]["historical_best_value"] == 12.0
+    rev8 = str(res_fail_extra["provider_revision"])
+
     # First candidate passing all gates under tightened basis (13.0ms > old 12.0ms) establishes new-basis best,
     # and a slower second candidate (14.0ms) in the same batch is regressed without clobbering the first!
     batch_doc = tmp_path / "batch_new_basis.json"
