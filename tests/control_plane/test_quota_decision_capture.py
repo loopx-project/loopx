@@ -75,6 +75,49 @@ def test_prepared_reference_rejects_incompatible_delivery_before_guard(tmp_path,
     assert list(tmp_path.iterdir()) == []
 
 
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_prepared_capture_verifies_the_same_complete_turn(
+    tmp_path, monkeypatch, provider,
+):
+    from tests.control_plane.test_quota_settlement_cli import _spend_run_count
+
+    _, runtime, registry = _write_fixture(tmp_path, provider=provider)
+    capture_dir = tmp_path / "capture"
+    context_dir = tmp_path / "context"
+    context_dir.mkdir(mode=0o700)
+    monkeypatch.setenv("CODEX_THREAD_ID", "fixture-prepared-capture")
+    context_args = ["--codex-context-dir", str(context_dir), "--defer-context-presentation"]
+    code, prepared = _run_cli(
+        registry, runtime, "quota", "should-run", "--goal-id", GOAL_ID, "--agent-id", AGENT_ID,
+        "--todo-id", TODO_ID, "--turn-instance-id", TURN_ID, "--codex-app",
+        "--context-delivery", "on", *context_args,
+        "--decision-output-dir", str(capture_dir), "--prepared-capture-reference",
+    )
+    assert code == 0, prepared
+    assert prepared["ok"] and prepared["normal_delivery_allowed"]
+    assert prepared["selected_todo"] == {"todo_id": TODO_ID}
+    assert prepared["heartbeat_receipt"] == {"turn_instance_id": TURN_ID}
+    saved = capture_dir / "decision.json"
+    original = saved.read_bytes()
+    digest = sha256(original).hexdigest()
+    assert prepared["capture_sha256"] == digest
+    source = json.loads(original)
+    assert source["schema_version"] == "loopx_turn_envelope_v1"
+    identity = source["heartbeat_receipt"]["settlement_identity"]
+    assert identity["turn_instance_id"] == TURN_ID and identity["todo_id"] == TODO_ID
+    identity_pointer = "/interaction_contract/cli_channel/settlement_plan/identity"
+    code, readback = _run_cli(
+        registry, runtime, "quota", "context-read", "--capture-file", str(saved),
+        "--capture-sha256", digest, "--select", identity_pointer,
+    )
+    assert code == 0 and readback["eof"]
+    assert json.loads(readback["content"])["selections"] == [{"pointer": identity_pointer, "value": identity}]
+    assert not context_dir.exists() or not list(context_dir.iterdir())
+    assert saved.read_bytes() == original
+    assert _heartbeat_receipt_count(runtime, TURN_ID) == 1
+    assert _spend_run_count(runtime) == 0
+
+
 def test_disabled_capture_does_not_touch_disk(tmp_path):
     assert prepare_decision_capture(request(None)) is None
     capture_decision(None, {'not_serializable': object()})
