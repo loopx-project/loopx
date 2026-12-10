@@ -1128,8 +1128,47 @@ def test_antigravity_macos_watchdog_autowired_across_slash_skill_start_goal_hear
 
     conv_id = "818ac7c0-0c86-4c4c-8828-e176b2622667"
     monkeypatch.setattr(sys, "platform", "darwin")
+    fake_bin = tmp_path / "fake-launchctl-bin"
+    fake_bin.mkdir(parents=True, exist_ok=True)
+    mode_file = tmp_path / "launchctl_mode.txt"
+    mode_file.write_text("unloaded\n", encoding="utf-8")
+    fake_launchctl = fake_bin / "launchctl"
+    fake_launchctl.write_text(
+        "\n".join(
+            [
+                f"#!{sys.executable}",
+                "from pathlib import Path",
+                "import sys",
+                f"mode = Path({str(mode_file)!r}).read_text(encoding='utf-8').strip()",
+                "cmd = sys.argv[1] if len(sys.argv) > 1 else ''",
+                "if cmd == 'bootout':",
+                "    sys.exit(0)",
+                "if cmd == 'bootstrap':",
+                "    if mode == 'bootstrap_fail':",
+                "        sys.stderr.write('Bootstrap failed: 5: Input/output error\\n')",
+                "        sys.exit(5)",
+                "    sys.exit(0)",
+                "if cmd == 'print':",
+                "    if mode == 'loaded':",
+                "        sys.stdout.write('gui/501/service = { state = running }\\n')",
+                "        sys.exit(0)",
+                "    if mode == 'unknown':",
+                "        sys.stderr.write('launchd ipc temporarily unavailable\\n')",
+                "        sys.exit(2)",
+                "    sys.stderr.write('Could not find service in domain\\n')",
+                "    sys.exit(113)",
+                "sys.exit(0)",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    fake_launchctl.chmod(0o755)
+    patched_path = f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}"
+    monkeypatch.setenv("PATH", patched_path)
     env = {
         **os.environ,
+        "PATH": patched_path,
         "HOME": str(home),
         "AGY_HOME": str(agy_cfg),
         ANTIGRAVITY_LAUNCH_AGENTS_DIR_ENV: str(launch_dir),
@@ -1250,7 +1289,122 @@ def test_antigravity_macos_watchdog_autowired_across_slash_skill_start_goal_hear
         assert "Missing macOS LaunchAgent watchdog" in hb_missing_payload["task_body"]
         assert "--with-agy-hooks --with-agy-watchdog --execute" in hb_missing_payload["task_body"]
 
-    # 2c. Install the watchdog plist (--no-load keeps test isolated from live launchctl) -> all 3 surfaces go clean!
+    # 2c. [P2] Regression: real installer writes plist on disk, then `launchctl bootstrap` FAILS (`written=True, loaded=False`).
+    # While `launchctl print` confirms the service is still unloaded (113), ALL THREE recovery surfaces must remain active!
+    mode_file.write_text("bootstrap_fail\n", encoding="utf-8")
+    failed_bind = run_cli(
+        "--registry", str(registry_path),
+        "--runtime-root", str(runtime_root),
+        "bind-agent-thread",
+        "--goal-id", "wd-autowire-goal",
+        "--thread-id", conv_id,
+        "--host-surface", "agy",
+        "--agent-id", "antigravity-architect",
+        "--with-agy-hooks",
+        "--with-agy-watchdog",
+        "--agy-home", str(agy_cfg),
+        "--launch-agents-dir", str(launch_dir),
+        "--watchdog-state-dir", str(watchdog_state),
+        "--cli-bin", str(fake_cli),
+        "--execute",
+        cwd=project,
+        env=env,
+    )
+    assert failed_bind.returncode == 1
+    failed_payload = json.loads(failed_bind.stdout)
+    assert failed_payload["antigravity_watchdog"]["written"] is True
+    assert failed_payload["antigravity_watchdog"]["loaded"] is False
+    assert failed_payload["antigravity_watchdog"]["error_kind"] == "launchctl_bootstrap_failed"
+    assert Path(str(failed_payload["antigravity_watchdog"]["plist_path"])).is_file()
+
+    assert antigravity_thread_missing_launchd_watchdog(
+        goal_id="wd-autowire-goal",
+        agent_id="antigravity-architect",
+        thread_id=conv_id,
+        host_surface="agy",
+        launch_agents_dir=launch_dir,
+        env=env,
+        platform="darwin",
+    ) is True
+
+    doc_unloaded = collect_doctor(agent_type="antigravity-app")
+    assert doc_unloaded["antigravity"]["written_watchdog_count"] == 1
+    assert doc_unloaded["antigravity"]["loaded_watchdog_count"] == 0
+    assert doc_unloaded["antigravity"]["unloaded_watchdog_count"] == 1
+    assert doc_unloaded["antigravity"]["installed_watchdog_count"] == 0
+    assert len(doc_unloaded["antigravity"]["missing_launchd_watchdogs"]) == 1
+    assert doc_unloaded["antigravity"]["missing_launchd_watchdogs"][0]["written"] is True
+    assert doc_unloaded["antigravity"]["missing_launchd_watchdogs"][0]["loaded"] is False
+    assert doc_unloaded["antigravity"]["missing_launchd_watchdogs"][0]["load_state"] == "unloaded"
+    assert any(
+        "--with-agy-hooks --with-agy-watchdog --execute" in cmd
+        for cmd in doc_unloaded["antigravity"]["repair_commands"]
+    )
+
+    if sys.platform == "darwin" and os.uname().sysname == "Darwin":
+        unloaded_start = run_cli(
+            "--registry", str(registry_path),
+            "--runtime-root", str(runtime_root),
+            "start-goal", "--guided",
+            "--project", str(project),
+            "--goal-id", "wd-autowire-goal",
+            "--host-surface", "agy",
+            "--goal-text", "recover unloaded watchdog",
+            "--include-command-pack-detail",
+            cwd=project,
+            env=env,
+        )
+        assert unloaded_start.returncode == 0, unloaded_start.stderr
+        assert "--with-agy-hooks --with-agy-watchdog --execute" in (
+            json.loads(unloaded_start.stdout)["command_pack"]["commands"]["goal_start_bind_thread"] or ""
+        )
+
+        hb_unloaded = run_cli(
+            "--registry", str(registry_path),
+            "--runtime-root", str(runtime_root),
+            "heartbeat-prompt", "--thin",
+            "--runtime-profile", "antigravity_app",
+            "--goal-id", "wd-autowire-goal",
+            "--agent-id", "antigravity-architect",
+            cwd=project,
+            env=env,
+        )
+        assert hb_unloaded.returncode == 0, hb_unloaded.stderr
+        hb_unloaded_payload = json.loads(hb_unloaded.stdout)
+        assert hb_unloaded_payload["interface_budget"]["within_budget"] is True
+        assert "Unloaded macOS LaunchAgent watchdog" in hb_unloaded_payload["task_body"]
+        assert "--with-agy-hooks --with-agy-watchdog --execute" in hb_unloaded_payload["task_body"]
+
+        hb_unloaded_compact = run_cli(
+            "--registry", str(registry_path),
+            "--runtime-root", str(runtime_root),
+            "heartbeat-prompt", "--compact",
+            "--runtime-profile", "antigravity_app",
+            "--goal-id", "wd-autowire-goal",
+            "--agent-id", "antigravity-architect",
+            cwd=project,
+            env=env,
+        )
+        assert hb_unloaded_compact.returncode == 0, hb_unloaded_compact.stderr
+        hb_unloaded_compact_payload = json.loads(hb_unloaded_compact.stdout)
+        assert hb_unloaded_compact_payload["antigravity_watchdog"]["missing"][0]["written"] is True
+        assert hb_unloaded_compact_payload["antigravity_watchdog"]["missing"][0]["load_state"] == "unloaded"
+
+    # 2d. When `launchctl` readback is temporarily unavailable/inconclusive (`readback_unknown`),
+    # diagnostics report `readback_unknown` without falsely claiming `loaded`!
+    mode_file.write_text("unknown\n", encoding="utf-8")
+    doc_unknown = collect_doctor(agent_type="antigravity-app")
+    assert doc_unknown["antigravity"]["written_watchdog_count"] == 1
+    assert doc_unknown["antigravity"]["loaded_watchdog_count"] == 0
+    assert doc_unknown["antigravity"]["unknown_watchdog_count"] == 1
+    assert doc_unknown["antigravity"]["watchdog_readback_status"] == "readback_unknown"
+    assert doc_unknown["antigravity"]["missing_launchd_watchdogs"] == []
+    assert len(doc_unknown["antigravity"]["unknown_launchd_watchdogs"]) == 1
+    assert doc_unknown["antigravity"]["unknown_launchd_watchdogs"][0]["load_state"] == "readback_unknown"
+    assert doc_unknown["antigravity"]["unknown_launchd_watchdogs"][0]["loaded"] is None
+
+    # 2e. Once `launchctl bootstrap` succeeds AND `launchctl print` confirms `loaded`, all 3 surfaces converge to quiet steady state!
+    mode_file.write_text("loaded\n", encoding="utf-8")
     full_bind = run_cli(
         "--registry", str(registry_path),
         "--runtime-root", str(runtime_root),
@@ -1265,16 +1419,22 @@ def test_antigravity_macos_watchdog_autowired_across_slash_skill_start_goal_hear
         "--launch-agents-dir", str(launch_dir),
         "--watchdog-state-dir", str(watchdog_state),
         "--cli-bin", str(fake_cli),
-        "--no-load",
         "--execute",
         cwd=project,
         env=env,
     )
     assert full_bind.returncode == 0, full_bind.stderr
+    assert json.loads(full_bind.stdout)["antigravity_watchdog"]["loaded"] is True
 
     doc_clean = collect_doctor(agent_type="antigravity-app")
+    assert doc_clean["antigravity"]["written_watchdog_count"] == 1
+    assert doc_clean["antigravity"]["loaded_watchdog_count"] == 1
+    assert doc_clean["antigravity"]["unloaded_watchdog_count"] == 0
+    assert doc_clean["antigravity"]["unknown_watchdog_count"] == 0
     assert doc_clean["antigravity"]["installed_watchdog_count"] == 1
+    assert doc_clean["antigravity"]["watchdog_readback_status"] == "verified"
     assert doc_clean["antigravity"]["missing_launchd_watchdogs"] == []
+    assert doc_clean["antigravity"]["unknown_launchd_watchdogs"] == []
 
     if sys.platform == "darwin" and os.uname().sysname == "Darwin":
         clean_start = run_cli(
@@ -1303,4 +1463,6 @@ def test_antigravity_macos_watchdog_autowired_across_slash_skill_start_goal_hear
             env=env,
         )
         assert hb_clean.returncode == 0, hb_clean.stderr
-        assert "Missing macOS LaunchAgent watchdog" not in json.loads(hb_clean.stdout)["task_body"]
+        hb_clean_payload = json.loads(hb_clean.stdout)
+        assert "LaunchAgent watchdog" not in hb_clean_payload["task_body"]
+        assert "antigravity_watchdog" not in hb_clean_payload

@@ -1383,8 +1383,9 @@ def collect_doctor(
             antigravity_config_home,
         )
         from .hosts.agy.thread_activity import (
-             inspect_hooks_missing_antigravity_watchdogs,
-            installed_antigravity_watchdogs,
+            inspect_antigravity_watchdog_states,
+            inspect_hooks_missing_antigravity_watchdogs,
+            inspect_hooks_unknown_antigravity_watchdogs,
         )
         from .slash_command_install import inspect_skill_facades
 
@@ -1413,8 +1414,26 @@ def collect_doctor(
             or legacy_loopx_exists
         )
         hooks_cfg_path = agy_cfg_home / ANTIGRAVITY_HOOKS_CONFIG_FILENAME
-        installed_wds = installed_antigravity_watchdogs()
-        missing_wds = inspect_hooks_missing_antigravity_watchdogs(hooks_cfg_path)
+        watchdog_states = inspect_antigravity_watchdog_states()
+        missing_wds = inspect_hooks_missing_antigravity_watchdogs(
+            hooks_cfg_path,
+            watchdog_states=watchdog_states,
+        )
+        unknown_wds = inspect_hooks_unknown_antigravity_watchdogs(
+            hooks_cfg_path,
+            watchdog_states=watchdog_states,
+        )
+        loaded_wd_count = sum(
+            1 for item in watchdog_states.values() if item.get("load_state") == "loaded"
+        )
+        unloaded_wd_count = sum(
+            1 for item in watchdog_states.values() if item.get("load_state") == "unloaded"
+        )
+        unknown_wd_count = sum(
+            1
+            for item in watchdog_states.values()
+            if item.get("load_state") == "readback_unknown"
+        )
         payload["antigravity"] = {
             "config_home": str(agy_cfg_home),
             "legacy_cli_home": str(legacy_agy_home),
@@ -1434,8 +1453,16 @@ def collect_doctor(
             "sidecar_config_exists": _path_is_file(
                 agy_cfg_home / "sidecars" / "loopx-antigravity-heartbeat" / ANTIGRAVITY_SIDECAR_FILENAME
             ),
-            "installed_watchdog_count": len(installed_wds),
+            "written_watchdog_count": len(watchdog_states),
+            "loaded_watchdog_count": loaded_wd_count,
+            "unloaded_watchdog_count": unloaded_wd_count,
+            "unknown_watchdog_count": unknown_wd_count,
+            "installed_watchdog_count": loaded_wd_count,
+            "watchdog_readback_status": (
+                "readback_unknown" if (unknown_wd_count > 0 or unknown_wds) else "verified"
+            ),
             "missing_launchd_watchdogs": missing_wds,
+            "unknown_launchd_watchdogs": unknown_wds,
             "repair_commands": [
                 "loopx workflow-skills --install --host-surface antigravity-app",
                 "loopx slash-commands --install --surface antigravity-app --with-agy-mcp --with-agy-hooks",
