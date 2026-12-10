@@ -364,15 +364,197 @@ def _resolve_pack_git_head(local_dir: Path) -> str | None:
     return head if _GIT_SHA_RE.fullmatch(head) else None
 
 
+_MANIFEST_V2_SCHEMA_VERSION = "domain_verify_tree_pack_manifest_v2"
+_DISCOVERY_PATTERN_RE = re.compile(r"^[A-Za-z0-9_.*-]+$")
+_BARE_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _is_safe_rel_subpath(raw_path: object) -> str | None:
+    if not isinstance(raw_path, str) or not raw_path:
+        return None
+    norm = raw_path.replace("\\", "/")
+    if norm.startswith("./"):
+        norm = norm[2:]
+    if not norm or norm.startswith("/"):
+        return None
+    parts = norm.split("/")
+    if any(part in {"", ".", ".."} for part in parts):
+        return None
+    return norm
+
+
+def _is_strictly_inside(child_real: Path, parent_real: Path) -> bool:
+    return child_real != parent_real and child_real.is_relative_to(parent_real)
+
+
+def _compile_discovery_pattern(pattern: object) -> re.Pattern[str] | None:
+    if (
+        not isinstance(pattern, str)
+        or not pattern
+        or ".." in pattern
+        or not pattern.endswith(".py")
+        or _DISCOVERY_PATTERN_RE.fullmatch(pattern) is None
+    ):
+        return None
+    escaped = re.sub(r"([.+^${}()|\[\]\\-])", r"\\\1", pattern).replace("*", ".*")
+    return re.compile(f"^{escaped}$")
+
+
+def _sha256_bytes_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(65536), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _compute_v2_manifest_sha256(
+    *,
+    pack_dir: Path,
+    raw_manifest_sha: str,
+    parsed: Mapping[str, Any],
+) -> str | None:
+    if "suites" in parsed:
+        return None
+    discovery = parsed.get("suite_discovery")
+    if not isinstance(discovery, Mapping):
+        return None
+    dir_rel = _is_safe_rel_subpath(discovery.get("dir"))
+    if dir_rel is None:
+        return None
+    allow_empty_raw = discovery.get("allow_empty", False)
+    if not isinstance(allow_empty_raw, bool):
+        return None
+    pattern_re = _compile_discovery_pattern(discovery.get("pattern"))
+    if pattern_re is None:
+        return None
+
+    try:
+        pack_dir_real = pack_dir.resolve(strict=True)
+        discovery_abs = pack_dir / dir_rel
+        discovery_real = discovery_abs.resolve(strict=True)
+    except OSError:
+        return None
+    if not discovery_abs.is_dir() or not _is_strictly_inside(discovery_real, pack_dir_real):
+        return None
+
+    suites: list[tuple[str, str]] = []
+    helpers: list[tuple[str, str]] = []
+    artifacts: list[tuple[str, str]] = []
+    visited_dirs: set[Path] = set()
+    stack: list[Path] = [discovery_abs]
+
+    while stack:
+        cur_dir = stack.pop()
+        try:
+            cur_real = cur_dir.resolve(strict=True)
+        except OSError:
+            return None
+        if not _is_strictly_inside(cur_real, pack_dir_real):
+            return None
+        if cur_real in visited_dirs:
+            continue
+        visited_dirs.add(cur_real)
+
+        try:
+            entries = sorted(cur_dir.iterdir(), key=lambda p: p.name)
+        except OSError:
+            return None
+        for entry in entries:
+            name = entry.name
+            is_sym = entry.is_symlink()
+            if not is_sym and entry.is_dir() and (name == "__pycache__" or name.startswith(".")):
+                continue
+            try:
+                entry_real = entry.resolve(strict=True)
+            except OSError:
+                return None
+            if not _is_strictly_inside(entry_real, pack_dir_real):
+                return None
+            if entry.is_dir():
+                if name == "__pycache__" or name.startswith("."):
+                    continue
+                stack.append(entry)
+                continue
+            if not entry.is_file():
+                return None
+            if name.endswith(".py"):
+                rel_posix = entry.relative_to(pack_dir).as_posix()
+                try:
+                    file_sha = _sha256_bytes_file(entry)
+                except OSError:
+                    return None
+                if name.startswith("_"):
+                    helpers.append((rel_posix, file_sha))
+                elif pattern_re.fullmatch(name) is not None:
+                    suites.append((rel_posix, file_sha))
+                else:
+                    return None
+
+    if not suites and not allow_empty_raw:
+        return None
+
+    raw_artifacts = parsed.get("artifacts")
+    if raw_artifacts is not None:
+        if not isinstance(raw_artifacts, list):
+            return None
+        seen_artifacts: set[str] = set()
+        for entry in raw_artifacts:
+            if not isinstance(entry, Mapping):
+                return None
+            art_rel = _is_safe_rel_subpath(entry.get("path"))
+            art_sha = entry.get("sha256")
+            if art_rel is None or art_rel in seen_artifacts:
+                return None
+            seen_artifacts.add(art_rel)
+            if not isinstance(art_sha, str) or _BARE_SHA256_RE.fullmatch(art_sha) is None:
+                return None
+            art_abs = pack_dir / art_rel
+            try:
+                art_real = art_abs.resolve(strict=True)
+            except OSError:
+                return None
+            if not art_abs.is_file() or not _is_strictly_inside(art_real, pack_dir_real):
+                return None
+            try:
+                actual_art_sha = _sha256_bytes_file(art_abs)
+            except OSError:
+                return None
+            if actual_art_sha != art_sha:
+                return None
+            artifacts.append((art_rel, actual_art_sha))
+
+    canonical_lines = [
+        _MANIFEST_V2_SCHEMA_VERSION,
+        f"manifest\t{raw_manifest_sha}",
+        *[f"suite\t{rel}\t{sha}" for rel, sha in sorted(suites, key=lambda item: item[0])],
+        *[f"helper\t{rel}\t{sha}" for rel, sha in sorted(helpers, key=lambda item: item[0])],
+        *[f"artifact\t{rel}\t{sha}" for rel, sha in sorted(artifacts, key=lambda item: item[0])],
+    ]
+    canonical_bytes = ("\n".join(canonical_lines) + "\n").encode("utf-8")
+    return hashlib.sha256(canonical_bytes).hexdigest()
+
+
 def _resolve_manifest_sha256(local_dir: Path, pack_id: str) -> str | None:
     manifest_path = local_dir / "packs" / pack_id / "manifest.json"
     if not manifest_path.is_file() or manifest_path.is_symlink():
         return None
     try:
-        digest = hashlib.sha256(manifest_path.read_bytes()).hexdigest()
-    except OSError:
+        manifest_bytes = manifest_path.read_bytes()
+        parsed = json.loads(manifest_bytes.decode("utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return None
-    return f"sha256:{digest}"
+    if not isinstance(parsed, Mapping) or parsed.get("schema_version") != _MANIFEST_V2_SCHEMA_VERSION:
+        return None
+    if parsed.get("pack_id") != pack_id or not isinstance(parsed.get("tier"), str) or not str(parsed.get("tier")).strip():
+        return None
+    raw_digest = hashlib.sha256(manifest_bytes).hexdigest()
+    v2_digest = _compute_v2_manifest_sha256(
+        pack_dir=manifest_path.parent,
+        raw_manifest_sha=raw_digest,
+        parsed=parsed,
+    )
+    return f"sha256:{v2_digest}" if v2_digest is not None else None
 
 
 def _pack_policy_fields(
