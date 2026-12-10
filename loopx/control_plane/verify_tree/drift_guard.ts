@@ -115,15 +115,16 @@ function validateEfficiencyGate(
       message: `Node '${ownerId}' violates M1: EfficiencyGateSpec must declare non-empty hardPrerequisiteIds and degrade to diagnostic_only.`,
     });
   }
+  const maxTaxRatio = gate.maxControlPlaneTaxRatio;
   if (
-    gate.maxControlPlaneTaxRatio !== undefined &&
-    (gate.maxControlPlaneTaxRatio <= 0 || gate.maxControlPlaneTaxRatio > 0.25)
+    maxTaxRatio !== undefined &&
+    (!Number.isFinite(maxTaxRatio) || maxTaxRatio <= 0 || maxTaxRatio > 0.25)
   ) {
     findings.push({
       code: "INVALID_EFFICIENCY_GATE",
       severity: "error",
       subject: ownerId,
-      message: `Node '${ownerId}' declares out-of-range maxControlPlaneTaxRatio=${String(gate.maxControlPlaneTaxRatio)}.`,
+      message: `Node '${ownerId}' declares out-of-range maxControlPlaneTaxRatio=${String(maxTaxRatio)}.`,
     });
   }
   for (const prereqId of gate.hardPrerequisiteIds) {
