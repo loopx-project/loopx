@@ -1,7 +1,7 @@
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { describe, expect, it, vi } from 'vitest'
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import type { Agent, AgentStatus } from '@deepseek-ai/dsh-agent'
 import type { MessageId, ToolCallId, UserMessage } from '@deepseek-ai/dsh-llm'
@@ -18,6 +18,20 @@ import type {
 } from '../src/driver.ts'
 import { deriveMessagesPrefixDigest } from '../src/todo-unit-fold.ts'
 import type { TodoUnitFoldOutcome } from '../src/todo-unit-fold.ts'
+
+let isolatedDshHome: string | undefined
+
+beforeAll(async () => {
+  isolatedDshHome = await mkdtemp(join(tmpdir(), 'dsh-fold-spec-home-'))
+  vi.stubEnv('DSH_HOME', isolatedDshHome)
+})
+
+afterAll(async () => {
+  vi.unstubAllEnvs()
+  if (isolatedDshHome !== undefined) {
+    await rm(isolatedDshHome, { recursive: true, force: true })
+  }
+})
 
 async function createRealSessionHarness(cwd: string) {
   const ctx = new Context()

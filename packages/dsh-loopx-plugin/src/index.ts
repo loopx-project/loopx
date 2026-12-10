@@ -66,6 +66,8 @@ export {
 } from './driver.ts'
 export type {
   DriverClock,
+  HostSessionController,
+  HostSessionQuery,
   LoopXDriverOptions,
   LoopXTodoFoldMessageSource,
   TodoUnitAnchor,
@@ -84,6 +86,8 @@ export type {
   TodoUnitReceiptMu,
   TodoUnitSourceRef,
 } from './driver.ts'
+export { resolveDshHome } from './driver-diagnostics.ts'
+export type { DriverDiagnosticsIo } from './driver-diagnostics.ts'
 export {
   initializeLoopX,
   LoopXInitError,

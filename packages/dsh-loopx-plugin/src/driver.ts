@@ -20,6 +20,14 @@ import {
 import type { FileRunner, JsonCommandOptions, LoopXCommand } from './cli.ts'
 import { resolvePluginLoopXCommand } from './managed-runtime.ts'
 import { goalBarCoordinator } from './goalbar/events.ts'
+import { readGoalBarActivation } from './goalbar/read-model.ts'
+import { DriverDiagnosticsWriter, resolveDshHome } from './driver-diagnostics.ts'
+import type { DriverDiagnosticsIo } from './driver-diagnostics.ts'
+import {
+  hasPersistedErrorPauseMarker,
+  sessionErrorPause as readPersistedSessionErrorPause,
+  writePersistedErrorPause,
+} from './driver-error-pause.ts'
 import type {
   GoalBarDriverActionReceipt,
   GoalBarSessionCapture,
@@ -75,8 +83,10 @@ import type {
 
 export {
   buildCounterfactualActivationMessage,
+  resolveDshHome,
 }
 export type {
+  DriverDiagnosticsIo,
   LoopXTodoFoldMessageSource,
   TodoUnitAnchor,
   TodoUnitAnchorInput,
@@ -106,6 +116,7 @@ const RECEIPT_READBACK_SCHEMA = 'quota_receipt_readback_v0'
 const DEFAULT_WAIT_MS = 5 * 60_000
 const MAX_WAIT_MS = 24 * 60 * 60_000
 const SELECTION_RECOVERY_COMPLETION_LIMIT = 2
+const RESUME_SESSION_LIMIT = 32
 
 type TimerHandle = unknown
 type ReservationPhase = 'queued' | 'claimed' | 'admitted' | 'retired'
@@ -171,10 +182,14 @@ const retainedHost = globalThis as typeof globalThis & {
 }
 const sessionRetention = retainedHost[retentionKey] ??= new WeakMap()
 
-function retainedState(agent: Agent, session: Agent['session']): SessionDriverRetention {
+function retainedState(
+  agent: Agent,
+  session: Agent['session'],
+  errorPauseHome?: string,
+): SessionDriverRetention {
   let retained = sessionRetention.get(session)
   if (retained?.agent !== agent) {
-    retained = { agent, paused: sessionErrorPause(session) }
+    retained = { agent, paused: sessionErrorPause(session, errorPauseHome) }
     sessionRetention.set(session, retained)
   }
   return retained
@@ -184,6 +199,7 @@ interface ActivationProjection {
   readonly session: Agent['session']
   readonly pendingModelCalls: Set<string>
   activated: boolean
+  nativeGoalActive: boolean
   hostTurn?: { turn: number; entered: boolean; selection?: SelectionTurn } | undefined
   pendingSelection?: SelectionRecovery | undefined
 }
@@ -230,6 +246,25 @@ interface WaitPlan {
 }
 
 type EvaluationPlan = QueuePlan | WaitPlan
+
+// Optional DSH 0.2.2-rc.3 host services. Older supported hosts still drive live Agents.
+export interface HostSessionQuery {
+  listSessions(signal: AbortSignal): Promise<readonly {
+    readonly header: Agent['session']['header']
+    readonly persisted: boolean
+  }[]>
+  inspectSession<T>(id: Agent['id'], read: (session: Agent['session']) => T, signal: AbortSignal): Promise<T>
+}
+
+export interface HostSessionController {
+  resolveAgent(id: Agent['id']): Promise<{ agent: Agent } | { error: unknown }>
+}
+
+interface PlanDiagnostics {
+  bindingStatus?: unknown
+  quota?: Record<string, unknown>
+}
+
 type AdmissionStage = 'resolve-command' | 'resolve-binding' | 'quota' | 'heartbeat'
   | 'pre-step-recheck' | 'maintenance-slot'
 
@@ -255,6 +290,11 @@ function coreRouteArgs(command: LoopXCommand): string[] {
 
 export interface LoopXDriverOptions {
   readonly isLiveAgent: (agent: Agent) => boolean
+  readonly diagnosticHome?: string | undefined
+  readonly errorPauseHome?: string | undefined
+  readonly diagnosticsIo?: DriverDiagnosticsIo | undefined
+  readonly diagnosticMaxBytes?: number | undefined
+  readonly diagnosticQueueMaxEntries?: number | undefined
   readonly runner?: FileRunner | undefined
   readonly resolveCommand?: (
     signal: AbortSignal,
@@ -482,20 +522,28 @@ function foldSelectionEvent(projection: ActivationProjection, event: SessionEven
   }
 }
 
+function nativeGoalChange(event: SessionEvent): boolean | undefined {
+  if (String(event.type) !== 'goal/change') return undefined
+  return record(record(event.data)?.goal)?.phase === 'active'
+}
+
 function foldSessionActivation(session: Agent['session']): ActivationProjection {
   const projection: ActivationProjection = {
     session,
     pendingModelCalls: new Set(),
     activated: false,
+    nativeGoalActive: false,
   }
   try {
     for (const event of session.snapshotEvents()) {
       foldActivationEvent(projection, event)
       foldSelectionEvent(projection, event)
+      projection.nativeGoalActive = nativeGoalChange(event) ?? projection.nativeGoalActive
     }
   } catch {
     projection.pendingModelCalls.clear()
     projection.activated = false
+    projection.nativeGoalActive = false
     projection.hostTurn = undefined
     projection.pendingSelection = undefined
   }
@@ -503,27 +551,8 @@ function foldSessionActivation(session: Agent['session']): ActivationProjection 
 }
 
 /** Reopening a Session must not erase its last typed failure boundary. */
-function sessionErrorPause(session: Agent['session']): boolean {
-  let paused = false
-  let driverTurn = false
-  try {
-    for (const event of session.snapshotEvents()) {
-      if (event.type === 'turn/start') driverTurn = false
-      if (event.type === 'user/message') {
-        if (event.data.source.kind === 'user') paused = false
-        if (continuationSource(event.data) !== undefined) driverTurn = true
-      }
-      if (event.type !== 'turn/end') continue
-      // A later admitted LoopX Turn records successful recovery. Completing
-      // unrelated automatic input is not permission to resume LoopX.
-      if (event.data.reason.kind === 'completed' && driverTurn) paused = false
-      if (event.data.reason.kind === 'aborted' || event.data.reason.kind === 'max-tokens') paused = true
-      driverTurn = false
-    }
-  } catch {
-    return true
-  }
-  return paused
+function sessionErrorPause(session: Agent['session'], home?: string): boolean {
+  return readPersistedSessionErrorPause(session, home, message => continuationSource(message) !== undefined)
 }
 
 /**
@@ -902,7 +931,9 @@ export class LoopXContinuationDriver {
   private readonly makeTurnInstanceId: () => string
   private readonly retryDelaysMs: readonly number[]
   private readonly runDetached: <T>(operation: () => Promise<T>) => Promise<T>
-  private readonly warn: (message: string) => void
+  private readonly warn: (message: string, sessionId?: string | null) => void
+  private readonly errorPauseHome: string | undefined
+  private readonly diagnostics: DriverDiagnosticsWriter
   private readonly onAdmissionChange: ((session: Agent['session']) => void) | undefined
   private readonly todoUnitFold: TodoUnitFoldPolicy | undefined
   private readonly todoUnitMetaDecision: TodoUnitMetaDecisionPolicy | undefined
@@ -921,7 +952,15 @@ export class LoopXContinuationDriver {
       ?? (() => `dsh-loopx-${randomUUID()}`)
     this.retryDelaysMs = options.retryDelaysMs ?? [200, 750]
     this.runDetached = options.runDetached ?? (operation => operation())
-    this.warn = message => {
+    this.errorPauseHome = options.errorPauseHome
+    this.diagnostics = new DriverDiagnosticsWriter({
+      home: options.diagnosticHome ?? options.errorPauseHome,
+      io: options.diagnosticsIo,
+      maxBytes: options.diagnosticMaxBytes,
+      maxQueueEntries: options.diagnosticQueueMaxEntries,
+    })
+    this.warn = (message, sessionId = null) => {
+      this.diagnostics.log('warn', sessionId, { message })
       try { options.warn?.(message) } catch {
         // Diagnostic exporters must not interrupt admission or message restoration.
       }
@@ -933,6 +972,12 @@ export class LoopXContinuationDriver {
       ?? (options.todoUnitFold?.enabled === true
         ? createDefaultDshObsRunner(options.runner ?? runFile)
         : undefined)
+    this.diagnostics.log('driver_start')
+  }
+
+  /** Wait for queued async JSONL diagnostic writes to settle (deterministic teardown/tests). */
+  flushDiagnostics(): Promise<void> {
+    return this.diagnostics.flush()
   }
 
   private get tracksSettledTodoUnits(): boolean {
@@ -944,7 +989,7 @@ export class LoopXContinuationDriver {
       policy: this.todoUnitMetaDecision,
       runner: this.runner,
       isDisposed: () => this.disposed,
-      warn: message => this.warn(message),
+      warn: message => this.warn(message, state.activation.session.id),
       ensureReady: (signal, session) => this.ensureReady(state, signal, session),
       nextForkIndex: (goalId, agentId) => {
         const key = `${goalId}:${agentId}`
@@ -961,7 +1006,7 @@ export class LoopXContinuationDriver {
       runObsCommand: this.runObsCommand,
       runner: this.runner,
       isDisposed: () => this.disposed,
-      warn: message => this.warn(message),
+      warn: message => this.warn(message, state.activation.session.id),
       ensureReady: (signal, session) => this.ensureReady(state, signal, session),
     }
   }
@@ -1001,7 +1046,83 @@ export class LoopXContinuationDriver {
   observeAgent(agent: Agent): void {
     const state = this.stateFor(agent)
     state.activation = foldSessionActivation(agent.session)
+    // Preserve the zero-I/O passive boundary for ordinary unactivated Sessions.
+    if (state.activation.activated) {
+      this.diagnostics.log('observe', agent.session.id, {
+        status: agent.status,
+        activated: true,
+      })
+    }
     if (agent.status === 'idle') this.requestEvaluation(state)
+  }
+
+  async resumePersistedSessions(
+    query: HostSessionQuery,
+    controller: HostSessionController,
+    isLoaded: (id: Agent['id']) => boolean,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const active = () => !this.disposed && !signal.aborted
+    try {
+      const sessions = await query.listSessions(signal)
+      const candidates = sessions
+        .filter(({ header, persisted }) => persisted
+          && header.origin !== 'subagent'
+          && typeof header.cwd === 'string'
+          && header.cwd.length > 0
+          && !isLoaded(header.id))
+        .slice(0, RESUME_SESSION_LIMIT)
+      for (const { header: { id } } of candidates) {
+        if (!active()) return
+        const skip = (reason: string) => this.diagnostics.log('resume_skipped', id, { reason })
+        try {
+          if (isLoaded(id)) { skip('already_live'); continue }
+          const observed = await query.inspectSession(id, session => {
+            const { cwd } = session.header
+            if (session.id !== id || session.header.id !== id || !cwd) return 'session_mismatch'
+            if (session.header.origin === 'subagent') return 'subagent'
+            const activation = foldSessionActivation(session)
+            if (!activation.activated) return 'not_activated'
+            if (activation.nativeGoalActive) return 'native_goal_active'
+            const retained = sessionRetention.get(session)
+            if (retained?.goalBarPaused) return 'goalbar_paused'
+            if (retained?.counterfactualSessionRetired) return 'counterfactual_retired'
+            if (retained?.paused || sessionErrorPause(session, this.errorPauseHome)) return 'error_paused'
+            return { cwd }
+          }, signal)
+          if (!active()) return
+          if (typeof observed === 'string') { skip(observed); continue }
+          this.diagnostics.log('resume_candidate', id)
+          const { cwd } = observed
+          const command = await this.loopXCommand(signal, id)
+          const payload = await this.resolveBinding(command, id, cwd, signal)
+          const binding = exactBinding(payload, id)
+          if (!active()) return
+          if (binding === undefined) { skip('no_exact_binding'); continue }
+          const lifecycle = await readGoalBarActivation({
+            command, cwd, signal, runner: this.runner, retryDelaysMs: this.retryDelaysMs,
+          }, binding.goalId)
+          if (!active()) return
+          if (lifecycle.kind !== 'value') { skip('lifecycle_unavailable'); continue }
+          if (lifecycle.goalActivation !== 'active') { skip('core_stopped'); continue }
+          const current = exactBinding(await this.resolveBinding(command, id, cwd, signal), id)
+          if (!active()) return
+          if (current?.goalId !== binding.goalId || current.agentId !== binding.agentId) {
+            skip('binding_changed')
+            continue
+          }
+          if (isLoaded(id)) { skip('already_live'); continue }
+          const loaded = await controller.resolveAgent(id)
+          if ('agent' in loaded) this.diagnostics.log('resume_loaded', id)
+          else skip('host_resume_failed')
+        } catch {
+          if (!active()) return
+          skip('candidate_read_failed')
+        }
+      }
+    } catch {
+      if (active()) this.diagnostics.log('resume_skipped', null, { reason: 'session_list_failed' })
+    }
   }
 
   onAgentDisposed(agent: Agent): void {
@@ -1009,6 +1130,7 @@ export class LoopXContinuationDriver {
     if (state === undefined) return
     this.stopState(state)
     this.states.delete(agent)
+    this.diagnostics.clearSession(state.activation.session.id)
   }
 
   onSessionStart(agent: Agent): void {
@@ -1155,6 +1277,15 @@ export class LoopXContinuationDriver {
     const wasActivated = state.activation.activated
     foldActivationEvent(state.activation, event)
     foldSelectionEvent(state.activation, event)
+    const nativeGoalActive = nativeGoalChange(event)
+    if (nativeGoalActive !== undefined && nativeGoalActive !== state.activation.nativeGoalActive) {
+      state.activation.nativeGoalActive = nativeGoalActive
+      if (nativeGoalActive) {
+        this.cancelPending(state)
+      } else if (agent.status === 'idle') {
+        this.requestEvaluation(state)
+      }
+    }
     if (!wasActivated && state.activation.activated
       && agent.status === 'idle' && !state.pauseAfterTurnError) {
       this.requestEvaluation(state)
@@ -1191,7 +1322,9 @@ export class LoopXContinuationDriver {
       return
     }
     if (event.type === 'turn/end') {
-      if (event.data.reason.kind === 'max-tokens' || event.data.reason.kind === 'aborted') {
+      if (event.data.reason.kind === 'max-tokens'
+        || event.data.reason.kind === 'aborted'
+        || event.data.reason.kind === 'error') {
         this.setErrorPause(state, true)
         this.cancelPending(state)
       }
@@ -1212,9 +1345,12 @@ export class LoopXContinuationDriver {
         ?? messages.find(message => isDriverMessage(message))
     if (submitted === undefined) return next()
     const startedAt = performance.now()
+    const warnRejection = (reason: string, batch = messages): void => {
+      this.warn(`dsh-loopx-driver: ${preStepRejection(reason, batch, submitted, startedAt)}`, state.activation.session.id)
+    }
     if (reservation === undefined || !sameReservation(submitted, reservation)
       || reservation.phase !== 'claimed') {
-      this.warn(`dsh-loopx-driver: ${preStepRejection(reservation === undefined ? 'missing-reservation' : !sameReservation(submitted, reservation) ? 'reservation-mismatch' : 'reservation-not-claimed', messages, submitted, startedAt)}`)
+      warnRejection(reservation === undefined ? 'missing-reservation' : !sameReservation(submitted, reservation) ? 'reservation-mismatch' : 'reservation-not-claimed')
       if (reservation !== undefined && submitted.id === reservation.messageId) {
         this.retireReservation(state)
       }
@@ -1222,14 +1358,14 @@ export class LoopXContinuationDriver {
       return { kind: 'reject' }
     }
     if (messages.some(message => message.id !== submitted.id && !isHostContextMessage(message))) {
-      this.warn(`dsh-loopx-driver: ${preStepRejection('competing-messages', messages, submitted, startedAt)}`)
+      warnRejection('competing-messages')
       this.retireReservation(state)
       this.restoreCompetingMessages(agent, otherStepInputs(messages, submitted))
       return { kind: 'reject' }
     }
 
     if (!(await this.authorityStillAllows(state, reservation, signal))) {
-      this.warn(`dsh-loopx-driver: ${preStepRejection('authority-before-next', messages, submitted, startedAt)}`)
+      warnRejection('authority-before-next')
       this.retireReservation(state)
       this.restoreCompetingMessages(agent, otherStepInputs(messages, submitted))
       this.requestEvaluation(state)
@@ -1250,7 +1386,7 @@ export class LoopXContinuationDriver {
       return decision
     }
     if (decision.kind === 'reject') {
-      this.warn(`dsh-loopx-driver: ${preStepRejection('downstream-reject', messages, submitted, startedAt)}`)
+      warnRejection('downstream-reject')
       this.setErrorPause(state, true)
       this.retireReservation(state)
       return decision
@@ -1259,7 +1395,7 @@ export class LoopXContinuationDriver {
     if (decision.messages.filter(message => !isHostContextMessage(message)).length !== 1
       || admitted === undefined
       || !sameReservation(admitted, reservation)) {
-      this.warn(`dsh-loopx-driver: ${preStepRejection('downstream-batch', decision.messages, submitted, startedAt)}`)
+      warnRejection('downstream-batch', decision.messages)
       this.retireReservation(state)
       const remaining = otherStepInputs(decision.messages, submitted)
       const acceptedInputs = remaining.filter(message => !inboxContains(agent.inbox, message.id))
@@ -1275,7 +1411,7 @@ export class LoopXContinuationDriver {
       return { kind: 'reject' }
     }
     if (!(await this.authorityStillAllows(state, reservation, signal))) {
-      this.warn(`dsh-loopx-driver: ${preStepRejection('authority-after-next', decision.messages, submitted, startedAt)}`)
+      warnRejection('authority-after-next', decision.messages)
       this.retireReservation(state)
       this.restoreCompetingMessages(agent, otherStepInputs(decision.messages, submitted))
       return { kind: 'reject' }
@@ -1299,6 +1435,7 @@ export class LoopXContinuationDriver {
   async dispose(cause: DriverDisposeCause = 'removal'): Promise<void> {
     if (this.disposed) return
     this.disposed = true
+    this.diagnostics.log('driver_dispose')
     const waits: Promise<void>[] = []
     for (const state of this.states.values()) {
       const activeAutomaticStep = state.reservation?.phase === 'claimed'
@@ -1310,7 +1447,7 @@ export class LoopXContinuationDriver {
             state.agent.cancel({ kind: 'parent' })
             waits.push(state.agent.whenIdle())
           } catch (error: unknown) {
-            this.warn(`dsh-loopx-driver: could not cancel active work: ${renderThrown(error)}`)
+            this.warn(`dsh-loopx-driver: could not cancel active work: ${renderThrown(error)}`, state.activation.session.id)
           }
         }
       }
@@ -1318,12 +1455,16 @@ export class LoopXContinuationDriver {
     }
     await Promise.allSettled(waits)
     this.states.clear()
+    this.diagnostics.clear()
+    await this.diagnostics.flush()
   }
 
   private stateFor(agent: Agent): DriverState {
+    retainedState(agent, agent.session, this.errorPauseHome)
     const existing = this.states.get(agent)
     if (existing !== undefined) {
       if (existing.activation.session !== agent.session) {
+        this.diagnostics.clearSession(existing.activation.session.id)
         this.resolveEvaluationWaiters(existing, false)
         this.cancelPending(existing)
         this.retireReservation(existing)
@@ -1364,30 +1505,57 @@ export class LoopXContinuationDriver {
       && capture.agent.id === capture.session.header.id
   }
 
-  private ready(state: DriverState): boolean {
-    return !this.disposed
-      && !state.stopping
-      && state.activation.session === state.agent.session
-      && state.activation.activated
-      && !retainedState(state.agent, state.activation.session).goalBarPaused
-      && !retainedState(state.agent, state.activation.session).counterfactualSessionRetired
-      && !state.pauseAfterTurnError
-      && !state.competing
-      && state.commands.size === 0
-      && state.reservation === undefined
-      && this.isLiveAgent(state.agent)
-      && state.agent.status === 'idle'
-      && !inboxHasPending(state.agent.inbox)
-      && state.agent.id === state.agent.session.id
-      && state.agent.id === state.agent.session.header.id
-      && typeof state.agent.session.header.cwd === 'string'
-      && state.agent.session.header.cwd.length > 0
+  private *readyBlockers(state: DriverState): Generator<string, void> {
+    const { agent } = state
+    const retained = retainedState(agent, state.activation.session)
+    if (this.disposed) yield 'disposed'
+    if (state.stopping) yield 'stopping'
+    if (state.activation.session !== agent.session) yield 'session_mismatch'
+    if (!state.activation.activated) yield 'activation'
+    if (state.activation.nativeGoalActive) yield 'native_goal_active'
+    if (retained.goalBarPaused) yield 'paused'
+    if (retained.counterfactualSessionRetired) yield 'counterfactual_retired'
+    if (state.pauseAfterTurnError) yield 'pauseAfterTurnError'
+    if (state.competing) yield 'competing'
+    if (state.commands.size !== 0) yield 'commands'
+    if (state.reservation !== undefined) yield 'reservation'
+    if (!this.isLiveAgent(agent)) yield 'not_live'
+    if (agent.status !== 'idle') yield `status:${agent.status}`
+    if (inboxHasPending(agent.inbox)) yield 'inbox_pending'
+    if (agent.id !== agent.session.id || agent.id !== agent.session.header.id) yield 'id_mismatch'
+    const cwd = agent.session.header.cwd
+    if (typeof cwd !== 'string' || cwd.length === 0) yield 'no_cwd'
+  }
+
+  private ready(state: DriverState, logNotReady = false): boolean {
+    const remaining = this.readyBlockers(state)
+    const first = remaining.next()
+    if (first.done) return true
+    if (logNotReady) {
+      this.diagnostics.log('not_ready', state.activation.session.id, () => {
+        const blockers = [first.value, ...remaining]
+        const inbox = state.agent.inbox
+        const inboxSourceKinds = blockers.includes('inbox_pending')
+          ? [...new Set([...inbox.nextTurn, ...inbox.nextStep]
+            .map(message => message.source?.kind ?? 'unknown'))].sort()
+          : undefined
+        return { blockers, ...(inboxSourceKinds !== undefined ? { inboxSourceKinds } : {}) }
+      })
+    }
+    return false
   }
 
   private requestEvaluation(state: DriverState): void {
-    if (state.stopping || this.disposed
-      || state.activation.session !== state.agent.session
-      || !state.activation.activated) return
+    // Ordinary unactivated Sessions must stay passive with zero diagnostic I/O.
+    if (!state.activation.activated) return
+    const reason = state.stopping ? 'stopping'
+      : this.disposed ? 'disposed'
+      : state.activation.session !== state.agent.session ? 'session_mismatch'
+      : undefined
+    if (reason !== undefined) {
+      this.diagnostics.log('request_skipped', state.activation.session.id, { reason })
+      return
+    }
     state.requested = true
     if (state.run !== undefined) return
     let run: Promise<void>
@@ -1408,7 +1576,7 @@ export class LoopXContinuationDriver {
     } catch (error: unknown) {
       state.requested = false
       this.resolveEvaluationWaiters(state, false)
-      this.warn(`dsh-loopx-driver: could not start evaluation: ${renderThrown(error)}`)
+      this.warn(`dsh-loopx-driver: could not start evaluation: ${renderThrown(error)}`, state.activation.session.id)
       return
     }
     state.run = run
@@ -1417,13 +1585,13 @@ export class LoopXContinuationDriver {
       if (state.requested && !state.stopping) this.requestEvaluation(state)
     }
     void run.then(retire, error => {
-      this.warn(`dsh-loopx-driver: evaluation failed: ${renderThrown(error)}`)
+      this.warn(`dsh-loopx-driver: evaluation failed: ${renderThrown(error)}`, state.activation.session.id)
       retire()
     })
   }
 
   private async evaluate(state: DriverState): Promise<boolean> {
-    if (!this.ready(state)) return false
+    if (!this.ready(state, true)) return false
     const session = state.agent.session
     const startedAt = performance.now()
     let stage: AdmissionStage = 'maintenance-slot'
@@ -1432,13 +1600,14 @@ export class LoopXContinuationDriver {
     state.controller = controller
     let evaluationStarted = false
     let waitingForIdle = false
+    const diagnostics: PlanDiagnostics = {}
     let plan: EvaluationPlan
     try {
       plan = await state.agent.runMaintenance(async maintenanceSignal => {
         evaluationStarted = true
         const signal = AbortSignal.any([controller.signal, maintenanceSignal])
         admissionSignal = signal
-        return this.buildPlan(state, signal, value => { stage = value })
+        return this.buildPlan(state, signal, value => { stage = value }, diagnostics)
       })
     } catch (error: unknown) {
       if (!evaluationStarted && !controller.signal.aborted
@@ -1451,7 +1620,7 @@ export class LoopXContinuationDriver {
           }
         }).catch((idleError: unknown) => {
           if (state.controller === controller && !controller.signal.aborted) {
-            this.warn(`dsh-loopx-driver: could not wait for idle: ${renderThrown(idleError)}`)
+            this.warn(`dsh-loopx-driver: could not wait for idle: ${renderThrown(idleError)}`, session.id)
           }
         }).finally(() => {
           if (state.controller === controller) state.controller = undefined
@@ -1463,7 +1632,7 @@ export class LoopXContinuationDriver {
         this.command = undefined
       }
       if (!controller.signal.aborted && !cancelled) {
-        this.warn(`dsh-loopx-driver: admission_failed stage=${stage} ${cliErrorFields(error)} signal_aborted=${admissionSignal?.aborted ?? controller.signal.aborted} elapsed_ms=${Math.round(performance.now() - startedAt)}`)
+        this.warn(`dsh-loopx-driver: admission_failed stage=${stage} ${cliErrorFields(error)} signal_aborted=${admissionSignal?.aborted ?? controller.signal.aborted} elapsed_ms=${Math.round(performance.now() - startedAt)}`, session.id)
         this.failAdmission(state, error)
       }
       return evaluationStarted
@@ -1471,6 +1640,14 @@ export class LoopXContinuationDriver {
       if (!waitingForIdle && state.controller === controller) state.controller = undefined
     }
 
+    this.diagnostics.log('plan', session.id, () => ({
+      planKind: plan.kind,
+      ...(plan.kind === 'wait' && plan.delayMs !== undefined ? { delayMs: plan.delayMs } : {}),
+      bindingStatus: diagnostics.bindingStatus,
+      effective_action: diagnostics.quota?.effective_action,
+      state: diagnostics.quota?.state,
+      reason: diagnostics.quota?.reason,
+    }))
     // Cancellation can land after the maintenance callback has built its plan.
     if (admissionSignal?.aborted || state.agent.session !== session) return false
     if (this.ready(state)) {
@@ -1487,7 +1664,7 @@ export class LoopXContinuationDriver {
     state.schedulerToken = ''
     state.unchangedPolls = 0
     this.clearAdmissionFailure(state)
-    if (!this.ready(state) || state.agent.session !== plan.session) return true
+    if (!this.ready(state, true) || state.agent.session !== plan.session) return true
     const message = automaticMessage(plan)
     anchorQueuedTodoUnit({
       agent: state.agent,
@@ -1513,12 +1690,13 @@ export class LoopXContinuationDriver {
     state.reservation = reservation
     try {
       state.agent.followup(message)
+      this.diagnostics.log('queued', plan.session.id, { turnInstanceId: plan.turnInstanceId })
     } catch (error: unknown) {
       if (this.tracksSettledTodoUnits) {
         rollbackQueuedTodoUnitAnchor(retainedState(state.agent, plan.session), plan.turnInstanceId)
       }
       this.retireReservation(state)
-      this.warn(`dsh-loopx-driver: could not queue same-session work: ${renderThrown(error)}`)
+      this.warn(`dsh-loopx-driver: could not queue same-session work: ${renderThrown(error)}`, plan.session.id)
     }
     return true
   }
@@ -1528,7 +1706,7 @@ export class LoopXContinuationDriver {
     signal: AbortSignal,
     session: Agent['session'],
   ): void {
-    if (signal.aborted || !this.ready(state) || state.agent.session !== session) {
+    if (signal.aborted || !this.ready(state, true) || state.agent.session !== session) {
       throw new LoopXCliError('aborted', 'automatic admission was fenced', false)
     }
   }
@@ -1537,14 +1715,16 @@ export class LoopXContinuationDriver {
     state: DriverState,
     signal: AbortSignal,
     setStage: (stage: AdmissionStage) => void,
+    diagnostics: PlanDiagnostics,
   ): Promise<EvaluationPlan> {
     const session = state.agent.session
     this.ensureReady(state, signal, session)
     setStage('resolve-command')
-    const command = await this.loopXCommand(signal)
+    const command = await this.loopXCommand(signal, session.id)
     this.ensureReady(state, signal, session)
     setStage('resolve-binding')
-    const bindingPayload = await this.resolveBinding(command, state.agent, signal)
+    const bindingPayload = await this.resolveBinding(command, session.id, session.header.cwd, signal)
+    diagnostics.bindingStatus = bindingPayload.status
     this.ensureReady(state, signal, session)
     if (bindingPayload.ok !== true) {
       throw new LoopXCliError(
@@ -1587,6 +1767,7 @@ export class LoopXContinuationDriver {
       turnInstanceId,
       { signal, includeSelectedTodo: this.tracksSettledTodoUnits },
     )
+    diagnostics.quota = quota
     this.ensureReady(state, signal, session)
     if (quota.ok !== true) {
       throw new LoopXCliError(
@@ -1680,8 +1861,8 @@ export class LoopXContinuationDriver {
     if (!this.reservationIsCurrent(state, reservation, signal)) return false
     const startedAt = performance.now()
     try {
-      const command = await this.loopXCommand(signal)
-      const bindingPayload = await this.resolveBinding(command, state.agent, signal)
+      const command = await this.loopXCommand(signal, reservation.session.id)
+      const bindingPayload = await this.resolveBinding(command, reservation.session.id, reservation.session.header.cwd, signal)
       if (bindingPayload.ok !== true) {
         throw new LoopXCliError('typed_failure', 'LoopX binding authority rejected automatic continuation', false)
       }
@@ -1711,7 +1892,7 @@ export class LoopXContinuationDriver {
         this.command = undefined
       }
       if (!(error instanceof LoopXCliError && error.kind === 'aborted')) {
-        this.warn(`dsh-loopx-driver: admission_failed stage=pre-step-recheck ${cliErrorFields(error)} elapsed_ms=${Math.round(performance.now() - startedAt)}`)
+        this.warn(`dsh-loopx-driver: admission_failed stage=pre-step-recheck ${cliErrorFields(error)} elapsed_ms=${Math.round(performance.now() - startedAt)}`, reservation.session.id)
         if (!reservation.preserveAcrossPause && this.reservationIsCurrent(state, reservation, signal)) {
           this.failAdmission(state, error)
         }
@@ -1731,6 +1912,7 @@ export class LoopXContinuationDriver {
       && !state.pauseAfterTurnError
       && !state.competing
       && state.activation.activated
+      && !state.activation.nativeGoalActive
       && state.activation.session === state.agent.session
       && state.agent.session === reservation.session
       && state.reservation === reservation
@@ -1739,7 +1921,7 @@ export class LoopXContinuationDriver {
       && state.agent.id === reservation.session.header.id
   }
 
-  private async loopXCommand(signal: AbortSignal): Promise<LoopXCommand> {
+  private async loopXCommand(signal: AbortSignal, sessionId: string | null = null): Promise<LoopXCommand> {
     if (this.command !== undefined) return this.command
     const resolved = await this.commandResolver(signal)
     if (!signal.aborted) {
@@ -1749,6 +1931,7 @@ export class LoopXContinuationDriver {
         this.warn(
           `dsh-loopx-driver: cli_route_unpinned candidate=${resolved.candidate ?? 'unknown'}`
           + ' hint=point LOOPX_BIN at one absolute loopx executable to pin continuation commands',
+          sessionId,
         )
       }
     }
@@ -1757,7 +1940,8 @@ export class LoopXContinuationDriver {
 
   private resolveBinding(
     command: LoopXCommand,
-    agent: Agent,
+    id: Agent['id'],
+    cwd: string | undefined,
     signal: AbortSignal,
   ): Promise<Record<string, unknown>> {
     return runJsonCommand(
@@ -1767,17 +1951,17 @@ export class LoopXContinuationDriver {
         '--format', 'json',
         'resolve-agent-thread',
         '--host-surface', HOST_SURFACE,
-        '--thread-id', String(agent.id),
+        '--thread-id', String(id),
       ],
       {
         runner: this.runner,
-        cwd: agent.session.header.cwd,
+        cwd,
         signal,
         attempts: 3,
         retryDelaysMs: this.retryDelaysMs,
         validate: payload => payload.schema_version === RESOLUTION_SCHEMA
           && payload.host_surface === HOST_SURFACE
-          && payload.thread_id === String(agent.id),
+          && payload.thread_id === String(id),
       },
     )
   }
@@ -2016,7 +2200,33 @@ export class LoopXContinuationDriver {
   }
 
   private setErrorPause(state: DriverState, paused: boolean): void {
-    retainedState(state.agent, state.activation.session).paused = paused
+    const { session, activated } = state.activation
+    const retained = retainedState(state.agent, session)
+    const shouldClearPersisted = !paused
+      && activated
+      && this.errorPauseHome !== undefined
+      && hasPersistedErrorPauseMarker(session, this.errorPauseHome)
+    if (retained.paused === paused && !shouldClearPersisted) return
+    retained.paused = paused
+    if (!activated || this.errorPauseHome === undefined) return
+    const result = writePersistedErrorPause(session, this.errorPauseHome, paused)
+    if (paused && !result.ok) {
+      this.diagnostics.log('resume_pause_write_failed', session.id, {
+        throughSeq: result.throughSeq,
+        updatedAt: result.updatedAt,
+        fallbackWritten: result.fallbackWritten,
+      })
+    } else if (!paused && result.ok) {
+      this.diagnostics.log('resume_pause_cleared', session.id, {
+        throughSeq: result.throughSeq,
+        updatedAt: result.updatedAt,
+      })
+    } else if (!paused && !result.ok) {
+      this.diagnostics.log('resume_pause_clear_failed', session.id, {
+        throughSeq: result.throughSeq,
+        updatedAt: result.updatedAt,
+      })
+    }
   }
 
   private resumeAfterError(state: DriverState): void {
@@ -2141,6 +2351,7 @@ export function apply(
 
   const driver = new LoopXContinuationDriver({
     isLiveAgent: agent => ctx.agents.get(agent.id) === agent,
+    errorPauseHome: resolveDshHome(),
     resolveCommand: signal => resolvePluginLoopXCommand({ signal }),
     runDetached: operation => ctx.agents.withoutInitiator(operation),
     warn: message => { ctx.logger.warn(message) },
@@ -2189,6 +2400,20 @@ export function apply(
       if (agent?.session === session) driver.onSessionEvent(agent, event)
     })
     for (const agent of ctx.agents.list()) driver.observeAgent(agent)
+    if (typeof ctx.inject === 'function') {
+      ctx.inject(['sessionQuery', 'sessionController'], resumeCtx => {
+        const query = resumeCtx.get('sessionQuery') as HostSessionQuery
+        const controller = resumeCtx.get('sessionController') as HostSessionController
+        if (typeof query?.inspectSession !== 'function' || typeof controller?.resolveAgent !== 'function') return
+        resumeCtx.effect(() => {
+          const abort = new AbortController()
+          const pending = ctx.agents.withoutInitiator(() => driver.resumePersistedSessions(
+            query, controller, id => ctx.agents.get(id) !== undefined, abort.signal,
+          ))
+          return async () => { abort.abort(); await pending }
+        }, 'resume persisted LoopX sessions')
+      })
+    }
     yield async () => {
       unregisterDriverBridge()
       await driver.dispose(replacementUnload() ? 'replacement' : 'removal')

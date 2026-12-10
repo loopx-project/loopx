@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url'
 
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { SessionEvent, UserMessage } from '@deepseek-ai/dsh-session'
-import { describe, expect, it, type TestContext } from 'vitest'
+import { afterAll, beforeAll, describe, expect, it, vi, type TestContext } from 'vitest'
 
 import { coreRouteBin, LoopXCliError, runFile, runJsonCommand } from '../src/cli.ts'
 import type { FileRunner } from '../src/cli.ts'
@@ -64,6 +64,20 @@ async function selectIntegrationPython(): Promise<string> {
 }
 
 const integrationPython = selectIntegrationPython()
+
+let isolatedDshHome: string | undefined
+
+beforeAll(async () => {
+  isolatedDshHome = await mkdtemp(join(tmpdir(), 'dsh-closeout-spec-home-'))
+  vi.stubEnv('DSH_HOME', isolatedDshHome)
+})
+
+afterAll(async () => {
+  vi.unstubAllEnvs()
+  if (isolatedDshHome !== undefined) {
+    await rm(isolatedDshHome, { recursive: true, force: true })
+  }
+})
 
 const readOnlySelection = `
 import sys
