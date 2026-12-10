@@ -541,21 +541,20 @@ def _resolve_manifest_sha256(local_dir: Path, pack_id: str) -> str | None:
         return None
     try:
         manifest_bytes = manifest_path.read_bytes()
-    except OSError:
+        parsed = json.loads(manifest_bytes.decode("utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(parsed, Mapping) or parsed.get("schema_version") != _MANIFEST_V2_SCHEMA_VERSION:
+        return None
+    if parsed.get("pack_id") != pack_id or not isinstance(parsed.get("tier"), str) or not str(parsed.get("tier")).strip():
         return None
     raw_digest = hashlib.sha256(manifest_bytes).hexdigest()
-    try:
-        parsed = json.loads(manifest_bytes.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
-        return f"sha256:{raw_digest}"
-    if isinstance(parsed, Mapping) and parsed.get("schema_version") == _MANIFEST_V2_SCHEMA_VERSION:
-        v2_digest = _compute_v2_manifest_sha256(
-            pack_dir=manifest_path.parent,
-            raw_manifest_sha=raw_digest,
-            parsed=parsed,
-        )
-        return f"sha256:{v2_digest}" if v2_digest is not None else None
-    return f"sha256:{raw_digest}"
+    v2_digest = _compute_v2_manifest_sha256(
+        pack_dir=manifest_path.parent,
+        raw_manifest_sha=raw_digest,
+        parsed=parsed,
+    )
+    return f"sha256:{v2_digest}" if v2_digest is not None else None
 
 
 def _pack_policy_fields(

@@ -344,57 +344,16 @@ def _validate_manifest_payload(
             f"!= binding ({expected_pack_id!r}/{expected_tier!r})",
         )
     raw_manifest_sha256 = _sha256_file(manifest_path)
-    if parsed.get("schema_version") == _V2_SCHEMA_VERSION:
-        return _validate_v2_manifest_payload(
-            manifest_path,
-            parsed,
-            raw_manifest_sha256=raw_manifest_sha256,
-        )
-    suites = parsed.get("suites")
-    if not isinstance(suites, list) or not suites:
+    if parsed.get("schema_version") != _V2_SCHEMA_VERSION:
         raise VerifyTreePackMountError(
-            "manifest_suites_invalid",
-            "manifest must declare a non-empty suites list",
+            "manifest_schema_invalid",
+            f"manifest must declare schema_version {_V2_SCHEMA_VERSION!r}",
         )
-
-    pack_dir_resolved = manifest_path.parent.resolve()
-    for raw_suite in suites:
-        if not isinstance(raw_suite, dict):
-            raise VerifyTreePackMountError(
-                "manifest_suite_invalid",
-                "manifest suite entry must be a JSON object",
-            )
-        suite_relpath = raw_suite.get("path")
-        if not isinstance(suite_relpath, str) or not suite_relpath.strip():
-            raise VerifyTreePackMountError(
-                "manifest_suite_invalid",
-                f"invalid suite path: {suite_relpath!r}",
-            )
-        suite_path = (pack_dir_resolved / suite_relpath).resolve()
-        if pack_dir_resolved not in suite_path.parents:
-            raise VerifyTreePackMountError(
-                "manifest_suite_invalid",
-                f"suite path escapes pack directory: {suite_relpath!r}",
-            )
-        if not suite_path.is_file():
-            raise VerifyTreePackMountError(
-                "manifest_suite_missing",
-                f"declared suite file missing: {suite_relpath!r}",
-            )
-        declared_sha = raw_suite.get("sha256")
-        if declared_sha is not None:
-            if not isinstance(declared_sha, str) or not _SHA256_RE.match(declared_sha):
-                raise VerifyTreePackMountError(
-                    "manifest_suite_invalid",
-                    f"invalid suite sha256 for {suite_relpath!r}",
-                )
-            actual_suite_sha = _sha256_file(suite_path)
-            if actual_suite_sha != declared_sha:
-                raise VerifyTreePackMountError(
-                    "manifest_suite_sha256_mismatch",
-                    f"suite {suite_relpath!r} sha256 {actual_suite_sha} != {declared_sha}",
-                )
-    return len(suites), raw_manifest_sha256
+    return _validate_v2_manifest_payload(
+        manifest_path,
+        parsed,
+        raw_manifest_sha256=raw_manifest_sha256,
+    )
 
 
 def resolve_pack_binding(
@@ -519,26 +478,20 @@ def _create_synthetic_pack_repo(
     manifest_file = repo_dir / manifest_relpath
     manifest_file.parent.mkdir(parents=True, exist_ok=True)
     suite_rel = "suites/test_synthetic_l2_suite.py"
-    suites_list: list[dict[str, Any]] = []
+    suite_sha: str | None = None
     if create_default_suite:
         suite_file = manifest_file.parent / suite_rel
         suite_file.parent.mkdir(parents=True, exist_ok=True)
         suite_file.write_text("# synthetic L2 suite\n", encoding="utf-8")
-        suites_list.append(
-            {
-                "id": "synthetic_l2",
-                "path": suite_rel,
-                "sha256": _sha256_file(suite_file),
-            }
-        )
+        suite_sha = _sha256_file(suite_file)
     if raw_manifest_text is not None:
         manifest_file.write_text(raw_manifest_text, encoding="utf-8")
     else:
         payload = manifest_payload if manifest_payload is not None else {
-            "schema_version": "domain_verify_tree_pack_manifest_v1",
+            "schema_version": _V2_SCHEMA_VERSION,
             "pack_id": "loopx-core-deep",
             "tier": "L2_private_deep",
-            "suites": suites_list,
+            "suite_discovery": {"dir": "suites", "pattern": "test_*.py"},
         }
         manifest_file.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     subprocess.run(["git", "-C", str(repo_dir), "add", "."], check=True, capture_output=True, text=True)
@@ -549,7 +502,18 @@ def _create_synthetic_pack_repo(
         text=True,
     )
     head_sha = _git_head_revision(repo_dir)
-    manifest_sha256 = _sha256_file(manifest_file)
+    raw_sha = _sha256_file(manifest_file)
+    if raw_manifest_text is None and manifest_payload is None and suite_sha is not None:
+        canonical_lines = [
+            _V2_SCHEMA_VERSION,
+            f"manifest\t{raw_sha}",
+            f"suite\t{suite_rel}\t{suite_sha}",
+        ]
+        manifest_sha256 = hashlib.sha256(
+            ("\n".join(canonical_lines) + "\n").encode("utf-8")
+        ).hexdigest()
+    else:
+        manifest_sha256 = raw_sha
     return head_sha, manifest_sha256
 
 
@@ -626,33 +590,22 @@ def test_mounted_unpinned_validates_manifest_and_suites_and_fails_closed_on_corr
     _create_synthetic_pack_repo(
         empty_suites_dir,
         manifest_relpath=manifest_relpath,
-        manifest_payload={
-            "schema_version": "domain_verify_tree_pack_manifest_v1",
-            "pack_id": "loopx-core-deep",
-            "tier": "L2_private_deep",
-            "suites": [],
-        },
         create_default_suite=False,
     )
+    (empty_suites_dir / "packs" / "loopx-core-deep" / "suites").mkdir(parents=True, exist_ok=True)
     with pytest.raises(VerifyTreePackMountError) as empty_exc:
         resolve_pack_binding(unpinned_binding, env={EXPECTED_MOUNT_ENV_VAR: str(empty_suites_dir)})
     assert empty_exc.value.code == "manifest_suites_invalid"
 
-    missing_suite_dir = tmp_path / "missing-suite-unpinned"
+    missing_dir = tmp_path / "missing-discovery-dir-unpinned"
     _create_synthetic_pack_repo(
-        missing_suite_dir,
+        missing_dir,
         manifest_relpath=manifest_relpath,
-        manifest_payload={
-            "schema_version": "domain_verify_tree_pack_manifest_v1",
-            "pack_id": "loopx-core-deep",
-            "tier": "L2_private_deep",
-            "suites": [{"id": "missing", "path": "suites/does_not_exist.py"}],
-        },
         create_default_suite=False,
     )
-    with pytest.raises(VerifyTreePackMountError) as missing_suite_exc:
-        resolve_pack_binding(unpinned_binding, env={EXPECTED_MOUNT_ENV_VAR: str(missing_suite_dir)})
-    assert missing_suite_exc.value.code == "manifest_suite_missing"
+    with pytest.raises(VerifyTreePackMountError) as missing_dir_exc:
+        resolve_pack_binding(unpinned_binding, env={EXPECTED_MOUNT_ENV_VAR: str(missing_dir)})
+    assert missing_dir_exc.value.code == "manifest_suite_missing"
 
 
 def test_synthetic_mount_verifies_explicit_pin_and_fails_closed_on_mismatch(tmp_path: Path) -> None:
@@ -695,80 +648,6 @@ def test_synthetic_mount_verifies_explicit_pin_and_fails_closed_on_mismatch(tmp_
     with pytest.raises(VerifyTreePackMountError) as missing_exc:
         resolve_pack_binding(binding, env={EXPECTED_MOUNT_ENV_VAR: str(tmp_path / "does-not-exist")})
     assert missing_exc.value.code == "mount_dir_missing"
-
-
-def test_suite_sha256_null_omitted_and_invalid_values_contract(tmp_path: Path) -> None:
-    manifest_relpath = "packs/loopx-core-deep/manifest.json"
-    suite_rel = "suites/test_synthetic_l2_suite.py"
-
-    # 1. Both unpinned and pinned manifests accept suite.sha256: null as omitted optional checksum.
-    null_sha_dir = tmp_path / "null-sha-pack"
-    head_sha, manifest_sha256 = _create_synthetic_pack_repo(
-        null_sha_dir,
-        manifest_relpath=manifest_relpath,
-        manifest_payload={
-            "schema_version": "domain_verify_tree_pack_manifest_v1",
-            "pack_id": "loopx-core-deep",
-            "tier": "L2_private_deep",
-            "suites": [{"id": "synthetic_l2", "path": suite_rel, "sha256": None}],
-        },
-        create_default_suite=True,
-    )
-    unpinned_binding = {
-        "pack_id": "loopx-core-deep",
-        "repository": "loopx-project/loopx-verify-trees",
-        "tier": "L2_private_deep",
-        "mount_env_var": EXPECTED_MOUNT_ENV_VAR,
-        "manifest_relpath": manifest_relpath,
-    }
-    unpinned_res = resolve_pack_binding(
-        unpinned_binding,
-        env={EXPECTED_MOUNT_ENV_VAR: str(null_sha_dir)},
-    )
-    assert unpinned_res.status == "mounted_verified"
-    assert unpinned_res.passed is True
-    assert unpinned_res.suite_count == 1
-
-    pinned_binding = {
-        **unpinned_binding,
-        "pinned_revision": head_sha,
-        "manifest_sha256": manifest_sha256,
-    }
-    pinned_res = resolve_pack_binding(
-        pinned_binding,
-        env={EXPECTED_MOUNT_ENV_VAR: str(null_sha_dir)},
-    )
-    assert pinned_res.status == "mounted_verified"
-    assert pinned_res.passed is True
-    assert pinned_res.suite_count == 1
-
-    # 2. Invalid non-null suite.sha256 values (including uppercase hex) fail closed.
-    suite_file = null_sha_dir / "packs/loopx-core-deep" / suite_rel
-    actual_suite_sha = _sha256_file(suite_file)
-    invalid_cases: list[tuple[str, Any, str]] = [
-        ("empty", "", "manifest_suite_invalid"),
-        ("int", 123, "manifest_suite_invalid"),
-        ("obj", {}, "manifest_suite_invalid"),
-        ("non-hex", "not-hex", "manifest_suite_invalid"),
-        ("uppercase-hex", actual_suite_sha.upper(), "manifest_suite_invalid"),
-        ("wrong-hash", "0" * 64, "manifest_suite_sha256_mismatch"),
-    ]
-    for label, bad_sha, expected_code in invalid_cases:
-        bad_dir = tmp_path / f"bad-sha-{label}"
-        _create_synthetic_pack_repo(
-            bad_dir,
-            manifest_relpath=manifest_relpath,
-            manifest_payload={
-                "schema_version": "domain_verify_tree_pack_manifest_v1",
-                "pack_id": "loopx-core-deep",
-                "tier": "L2_private_deep",
-                "suites": [{"id": "synthetic_l2", "path": suite_rel, "sha256": bad_sha}],
-            },
-            create_default_suite=True,
-        )
-        with pytest.raises(VerifyTreePackMountError) as exc:
-            resolve_pack_binding(unpinned_binding, env={EXPECTED_MOUNT_ENV_VAR: str(bad_dir)})
-        assert exc.value.code == expected_code, f"case={label}: got {exc.value.code}"
 
 
 def test_v2_directory_discovery_unpinned_pinned_and_negative_cases(tmp_path: Path) -> None:
@@ -882,6 +761,23 @@ def test_v2_directory_discovery_unpinned_pinned_and_negative_cases(tmp_path: Pat
     with pytest.raises(VerifyTreePackMountError) as escape_exc:
         resolve_pack_binding(unpinned_binding, env={EXPECTED_MOUNT_ENV_VAR: str(escape_dir)})
     assert escape_exc.value.code == "manifest_suite_invalid"
+
+    # 6. Legacy v1 manifests fail closed
+    legacy_v1_dir = tmp_path / "legacy-v1-rejected"
+    _create_synthetic_pack_repo(
+        legacy_v1_dir,
+        manifest_relpath=manifest_relpath,
+        manifest_payload={
+            "schema_version": "domain_verify_tree_pack_manifest_v1",
+            "pack_id": "loopx-core-deep",
+            "tier": "L2_private_deep",
+            "suites": [{"id": "s", "path": "suites/test_synthetic_l2_suite.py"}],
+        },
+        create_default_suite=True,
+    )
+    with pytest.raises(VerifyTreePackMountError) as v1_exc:
+        resolve_pack_binding(unpinned_binding, env={EXPECTED_MOUNT_ENV_VAR: str(legacy_v1_dir)})
+    assert v1_exc.value.code == "manifest_schema_invalid"
 
 
 def test_live_environment_mount_contract() -> None:

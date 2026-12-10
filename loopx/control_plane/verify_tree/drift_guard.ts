@@ -791,7 +791,16 @@ function evaluateSingleExternalPackBinding(
           });
         }
         const packDir = path.dirname(manifestAbs);
-        if (parsed.schema_version === MANIFEST_V2_SCHEMA_VERSION) {
+        if (parsed.schema_version !== MANIFEST_V2_SCHEMA_VERSION) {
+          failed = true;
+          actualManifestSha256 = undefined;
+          findings.push({
+            code: "EXTERNAL_PACK_MANIFEST_MISMATCH",
+            severity: "error",
+            subject: manifestRel,
+            message: `External pack '${binding.pack_id}' manifest '${manifestRel}' must declare schema_version '${MANIFEST_V2_SCHEMA_VERSION}'.`,
+          });
+        } else {
           const v2Result = evaluateV2ManifestAndDiscover(
             binding,
             manifestRel,
@@ -806,103 +815,6 @@ function evaluateSingleExternalPackBinding(
           } else {
             suiteCount = v2Result.suiteCount;
             actualManifestSha256 = v2Result.manifestSha256;
-          }
-        } else if (!Array.isArray(parsed.suites) || parsed.suites.length === 0) {
-          failed = true;
-          findings.push({
-            code: "EXTERNAL_PACK_MANIFEST_MISMATCH",
-            severity: "error",
-            subject: manifestRel,
-            message: `External pack '${binding.pack_id}' manifest '${manifestRel}' must declare a non-empty suites list.`,
-          });
-        } else {
-          suiteCount = parsed.suites.length;
-          for (const rawSuite of parsed.suites) {
-            if (!rawSuite || typeof rawSuite !== "object" || Array.isArray(rawSuite)) {
-              failed = true;
-              findings.push({
-                code: "EXTERNAL_PACK_MANIFEST_MISMATCH",
-                severity: "error",
-                subject: manifestRel,
-                message: `External pack '${binding.pack_id}' manifest '${manifestRel}' contains a non-object suite entry.`,
-              });
-              continue;
-            }
-            const suite = rawSuite as { path?: unknown; sha256?: unknown };
-            if (typeof suite.path !== "string" || !isSafeRelativeSubpath(suite.path)) {
-              failed = true;
-              findings.push({
-                code: "EXTERNAL_PACK_MANIFEST_MISMATCH",
-                severity: "error",
-                subject: manifestRel,
-                message: `External pack '${binding.pack_id}' manifest '${manifestRel}' contains invalid suite path '${String(suite.path)}'.`,
-              });
-              continue;
-            }
-            const declaredSuiteSha = suite.sha256;
-            if (
-              declaredSuiteSha !== undefined &&
-              declaredSuiteSha !== null &&
-              (typeof declaredSuiteSha !== "string" ||
-                !BARE_SHA256_PATTERN.test(declaredSuiteSha))
-            ) {
-              failed = true;
-              findings.push({
-                code: "EXTERNAL_PACK_MANIFEST_MISMATCH",
-                severity: "error",
-                subject: suite.path,
-                message: `External pack '${binding.pack_id}' suite '${suite.path}' declares an invalid sha256 value in '${manifestRel}'.`,
-              });
-              continue;
-            }
-            const suiteAbs = path.join(packDir, normalizeRelPath(suite.path));
-            let suiteBytes: Buffer | undefined;
-            try {
-              const suiteStat = statSync(suiteAbs);
-              if (!suiteStat.isFile()) {
-                failed = true;
-                findings.push({
-                  code: "EXTERNAL_PACK_MOUNT_ERROR",
-                  severity: "error",
-                  subject: suite.path,
-                  message: `External pack '${binding.pack_id}' suite '${suite.path}' declared in '${manifestRel}' is not a regular file.`,
-                });
-                continue;
-              }
-              if (typeof declaredSuiteSha === "string") {
-                suiteBytes = readFileSync(suiteAbs);
-              }
-            } catch (err) {
-              failed = true;
-              if (getErrnoCode(err) === "ENOENT") {
-                findings.push({
-                  code: "EXTERNAL_PACK_MANIFEST_MISMATCH",
-                  severity: "error",
-                  subject: suite.path,
-                  message: `External pack '${binding.pack_id}' suite '${suite.path}' declared in '${manifestRel}' is missing.`,
-                });
-              } else {
-                findings.push({
-                  code: "EXTERNAL_PACK_MOUNT_ERROR",
-                  severity: "error",
-                  subject: suite.path,
-                  message: `External pack '${binding.pack_id}' suite '${suite.path}' declared in '${manifestRel}' could not be read${formatErrnoSuffix(err)}.`,
-                });
-              }
-              continue;
-            }
-            if (suiteBytes !== undefined) {
-              const actualSuiteHash = sha256Hex(suiteBytes);
-              if (actualSuiteHash !== declaredSuiteSha) {
-                failed = true;
-                findings.push({
-                  code: "EXTERNAL_PACK_MANIFEST_MISMATCH",
-                  severity: "error",
-                  subject: suite.path,
-                  message: `External pack '${binding.pack_id}' suite '${suite.path}' SHA-256 '${actualSuiteHash}' mismatches manifest '${String(declaredSuiteSha)}'.`,
-                });
-              }
-            }
           }
         }
       }
