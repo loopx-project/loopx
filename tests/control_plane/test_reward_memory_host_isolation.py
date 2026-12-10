@@ -349,6 +349,7 @@ def test_shared_host_memory_keeps_binding_context_and_validation(recall, ingest,
     ("sqlite", "dsh", "recall_context"),
     ("file", "dsh", "oversized_recall"),
     ("file", "generic-cli", "both_off"),
+    ("file", "generic-cli", "ingest_only"),
     ("sqlite", "generic-cli", "both_on"),
     ("file", "generic-cli", "oversized_recall"),
 ])
@@ -360,7 +361,7 @@ def test_real_turn_cli_memory_projection_and_settlement(tmp_path: Path, monkeypa
 
     isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
-    ingest = mode in {"both_on", "oversized_recall"}
+    ingest = mode in {"ingest_only", "both_on", "oversized_recall"}
     if mode != "unconfigured":
         enable_live_memory(registry, recall=mode in {"recall_context", "oversized_recall", "both_on"}, ingest=ingest)
     if mode in {"recall_context", "oversized_recall"}:
