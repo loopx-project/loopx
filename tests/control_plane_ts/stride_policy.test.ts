@@ -537,6 +537,8 @@ test("all decision codecs reject non-string reference identities without coercio
   assert.equal(initialContract.explore_basis, null);
   assert.match(String(initialContract.rule), /Omit previous_review when stride_control\.previous_decision_ref is null/);
   assert.match(String(initialContract.rule), /When stride_control\.explore_basis is null, omit explore_review or report no_applicable_evidence or unavailable/);
-  assert.match(String(initialContract.rule), /decision_followthrough\.observations or decision_followthrough\.ordinary_work\.evidence/);
+  assert.match(String(initialContract.rule), /decision_followthrough\.observations and decision_followthrough\.ordinary_work\.evidence/);
+  assert.match(String(initialContract.rule), /resolved from the same Goal\/Agent history even when omitted from bounded summaries/);
   assert.match(String(initialContract.rule), /keep adoption, information_gain, and goal_gain set to "unknown"/);
+  assert.match(String(initialContract.rule), /earlier context\.evidence from before the decision cannot establish execution or outcome/);
 });
