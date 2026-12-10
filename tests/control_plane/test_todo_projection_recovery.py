@@ -116,30 +116,45 @@ def _run(registry: Path, revision: str, *options: str, via_subprocess: bool = Fa
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_long_committed_todo_keeps_exact_text_and_bounded_consumer_views(
+def test_long_committed_todo_rebuilds_from_the_fresh_head_without_a_second_create(
     tmp_path, monkeypatch, provider,
 ):
     isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry, runtime, state = promoted_create_fixture(tmp_path, provider=provider)
     title = "Independent evidence 审阅🙂 " * 50 + "retain the final obligation"
     text = "[P0] " + title
-    code, committed = _cli(
-        registry,
+    create = (
         "add", "--goal-id", "goal-a", "--role", "agent", "--claimed-by", "agent-a",
         "--text", text, "--operation-id", "long-text-create",
-        via_subprocess=True,
     )
+    code, committed = _cli(registry, *create, via_subprocess=True)
     assert code == 0 and committed["status"] == "applied", committed.get("error")
     assert committed["projection_delivery"] == "delivered", committed
     before = _read(runtime)
     record = before["todos"][0]
     assert record["text"] == text and record["title"] == title
-    rendered = state.read_text()
-    displayed = next(line for line in rendered.splitlines() if line.startswith("- [ ] " + text[:80]))
+    displayed = next(line for line in state.read_text().splitlines() if line.startswith("- [ ] " + text[:80]))
     if provider == "sqlite":
         assert displayed.endswith("...") and "retain the final obligation" not in displayed
     else:
         assert displayed == "- [ ] " + text
+
+    # A stale compatibility view must be repaired from the canonical head,
+    # not by editing the accepted Todo or repeating its committed mutation.
+    state.write_text("# Goal\n\nKeep this narrative.\n\n## Agent Todo\n\n- [ ] stale view\n")
+    code, delivered = _run(registry, before["provider_revision"], "--execute", via_subprocess=True)
+    assert code == 0 and delivered["status"] == "delivered", delivered
+    rendered = state.read_text()
+    assert displayed in rendered and "Keep this narrative." in rendered
+    assert delivered["omitted_active_records"] == ([
+        {"todo_id": record["todo_id"], "role": "agent", "omitted_fields": ["text"],
+         "query": f"loopx todo list --goal-id goal-a --todo-id {record['todo_id']}"},
+    ] if provider == "sqlite" else [])
+    assert delivered["parse_render_parity"] is True
+    assert _read(runtime) == before
+    code, replay = _run(registry, before["provider_revision"], "--execute")
+    assert code == 0 and replay["status"] == "current", replay
+    assert state.read_text() == rendered and _read(runtime) == before
 
     code, listed = _cli(registry, "list", "--goal-id", "goal-a", "--todo-id", record["todo_id"], via_subprocess=True)
     # Exact cold reads preserve the current request; attention views remain bounded.
@@ -167,7 +182,9 @@ def test_long_committed_todo_keeps_exact_text_and_bounded_consumer_views(
     assert len(manager["todos"][0]["title"]) == 420
     # The shared context projection counts its marker inside the text budget.
     assert manager["todos"][0]["title"] == listed["todo"]["title"][:417].rstrip() + "..."
-    assert _read(runtime) == before and state.read_text() == rendered
+    code, create_replay = _cli(registry, *create)
+    assert code == 0 and create_replay["status"] == "replayed", create_replay
+    assert _read(runtime) == before  # No new Todo, provider revision or business receipt.
 
 
 @pytest.mark.parametrize("canonical_display", ["conflicting_long_title"], indirect=True)
