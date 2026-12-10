@@ -11,6 +11,7 @@ import {
   type GateDecisionOutcome,
   type TaskRole,
   type TodoActionGate,
+  type TodoActionProposal,
   type TodoDetail,
   type TodoMutationKind,
 } from '../loopx/tasks';
@@ -46,6 +47,15 @@ export function formatResumeConditionSummary(resumeWhen: string | null | undefin
     return t('loopx.tasks.resumeSummary.monitorChanged');
   }
   return trimmed;
+}
+
+/** Format a verified Core `monitor.update` (`run_now`) apply receipt for inline feedback. */
+export function formatMonitorRunReceipt(proposal: Pick<TodoActionProposal, 'receiptOutcome' | 'turnId'>): string {
+  const shortTurn = proposal.turnId ? proposal.turnId.slice(0, 8) : undefined;
+  if (proposal.receiptOutcome === 'monitor_turn_already_exists') {
+    return t('loopx.monitors.runAlreadyActive', shortTurn);
+  }
+  return t('loopx.monitors.runReceipt', shortTurn);
 }
 
 /** Map raw Core Todo scope/owner rejections into actionable localized guidance naming valid actors. */
@@ -116,6 +126,7 @@ export function GoalTodoInspector({
   const [error, setError] = useState<string | null>(null);
   const [reloadNonce, setReloadNonce] = useState(0);
   const [pending, setPending] = useState<PendingActionState | null>(null);
+  const [runReceipt, setRunReceipt] = useState<string | null>(null);
 
   useEffect(() => {
     let alive = true;
@@ -123,6 +134,7 @@ export function GoalTodoInspector({
     setLoading(true);
     setError(null);
     setPending(null);
+    setRunReceipt(null);
     void fetchGoalTodoDetail(token, goalId, todoId, { role, signal: controller.signal }).then(
       data => {
         if (!alive) return;
@@ -187,6 +199,9 @@ export function GoalTodoInspector({
       if (applied.error || applied.status === 'failed') {
         setPending({ ...target, busy: false, error: localizeTodoMutationError(applied.error, errorCtx) ?? applied.status, gate: null });
         return;
+      }
+      if (target.kind === 'run_now') {
+        setRunReceipt(formatMonitorRunReceipt(applied));
       }
       setPending(null);
       setReloadNonce(n => n + 1);
@@ -402,8 +417,13 @@ export function GoalTodoInspector({
               <h5>{t('loopx.tasks.inspector.actions')}</h5>
               <div className="goal-task-action-row">
                 {canRunMonitorNow ? (
-                  <button type="button" className="goal-task-btn is-primary" onClick={() => startAction('run_now')}>
-                    {t('loopx.monitors.runNow')}
+                  <button
+                    type="button"
+                    className="goal-task-btn is-primary"
+                    disabled={pending?.kind === 'run_now' && pending.busy}
+                    onClick={() => startAction('run_now')}
+                  >
+                    {pending?.kind === 'run_now' && pending.busy ? t('loopx.stewardMonitors.triggering') : t('loopx.monitors.runNow')}
                   </button>
                 ) : null}
                 {!readOnly && detail.role === 'agent' && detail.state !== 'done' ? (
@@ -450,7 +470,13 @@ export function GoalTodoInspector({
                 ) : null}
               </div>
 
-              {pending ? (
+              {runReceipt && !pending ? (
+                <p className="goal-task-run-receipt" role="status" data-monitor-run-receipt={detail.todoId}>
+                  {runReceipt}
+                </p>
+              ) : null}
+
+              {pending && !(pending.kind === 'run_now' && pending.busy && Boolean(detail.owner)) ? (
                 <div className="goal-task-inline-confirm" data-inspector-action={pending.kind} data-inspector-decision={pending.decision ?? undefined}>
                   {(pending.kind === 'claim' || (pending.kind === 'run_now' && !detail.owner) || (detail.role === 'user' && pending.kind !== 'archive')) ? (
                     <label className="goal-task-field">
@@ -498,8 +524,17 @@ export function GoalTodoInspector({
 
                   {pending.gate ? (
                     <div role="alert" className="goal-task-gate" data-gate-kind={pending.gate.kind ?? 'protected_action'}>
-                      {pending.gate.summary ? <p><strong>{pending.gate.summary}</strong></p> : null}
-                      {pending.gate.nextAction ? <p className="goal-task-gate-next">{pending.gate.nextAction}</p> : null}
+                      {pending.gate.kind === 'monitor_carrier_busy' ? (
+                        <>
+                          <p><strong>{t('loopx.stewardMonitors.carrierBusy')}</strong></p>
+                          {pending.gate.summary ? <p className="goal-task-gate-next">{pending.gate.summary}</p> : null}
+                        </>
+                      ) : (
+                        <>
+                          {pending.gate.summary ? <p><strong>{pending.gate.summary}</strong></p> : null}
+                          {pending.gate.nextAction ? <p className="goal-task-gate-next">{pending.gate.nextAction}</p> : null}
+                        </>
+                      )}
                     </div>
                   ) : pending.error ? <p role="alert" className="goal-failure">{pending.error}</p> : null}
 

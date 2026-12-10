@@ -610,13 +610,22 @@ export interface TodoActionProposal {
   evidence: string[];
   stale: boolean;
   error: string | null;
+  receiptOutcome?: string | null;
+  turnId?: string | null;
+  turnStatus?: string | null;
 }
 
-function parseTodoActionProposal(raw: unknown): TodoActionProposal {
+function parseTodoActionProposal(raw: unknown, rawTurn?: unknown): TodoActionProposal {
   const p = rec(raw);
   const proposalId = str(p.proposal_id);
   if (!proposalId) throw new TodoApiError(502, 'bad_proposal', 'the core did not return a proposal');
   const errObj = rec(p.error);
+  const receipt = rec(p.receipt);
+  const resourceIds = rec(receipt.resource_ids);
+  const turn = rec(rawTurn);
+  const receiptOutcome = str(receipt.outcome);
+  const turnId = str(turn.turn_id) ?? str(resourceIds.turn_id);
+  const turnStatus = str(turn.status);
   return {
     proposalId,
     actionKind: str(p.action_kind) ?? 'todo.update',
@@ -625,6 +634,9 @@ function parseTodoActionProposal(raw: unknown): TodoActionProposal {
     evidence: strList(p.validation_evidence),
     stale: p.status === 'stale',
     error: str(errObj.message),
+    ...(receiptOutcome ? { receiptOutcome } : {}),
+    ...(turnId ? { turnId } : {}),
+    ...(turnStatus ? { turnStatus } : {}),
   };
 }
 
@@ -655,12 +667,12 @@ export async function applyTodoMutation(
   proposalId: string,
   signal?: AbortSignal,
 ): Promise<TodoActionProposal> {
-  const envelope = await requestJson<{ proposal?: unknown }>(token, `/api/loopx/api/actions/${encodeURIComponent(proposalId)}/apply`, {
+  const envelope = await requestJson<{ proposal?: unknown; turn?: unknown }>(token, `/api/loopx/api/actions/${encodeURIComponent(proposalId)}/apply`, {
     method: 'POST',
     signal,
     body: '{}',
   });
-  return parseTodoActionProposal(envelope.proposal);
+  return parseTodoActionProposal(envelope.proposal, envelope.turn);
 }
 
 /**
@@ -881,8 +893,8 @@ export async function fetchGoalDeliveryMap(
 
 // ---------------------------------------------------------------- browsing
 
-export type TaskFilter = 'all' | 'needsYou' | 'open' | 'blocked' | 'done';
-export const TASK_FILTERS: TaskFilter[] = ['all', 'needsYou', 'open', 'blocked', 'done'];
+export type TaskFilter = 'all' | 'needsYou' | 'open' | 'blocked' | 'monitors' | 'done';
+export const TASK_FILTERS: TaskFilter[] = ['all', 'needsYou', 'open', 'blocked', 'monitors', 'done'];
 export type TaskView = 'board' | 'list';
 
 export interface Browse { view: TaskView; query: string; filter: TaskFilter; /** 'all', '' for unassigned, or an agent id. */ owner: string }

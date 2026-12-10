@@ -17,6 +17,7 @@ import { executeTodoMutationOneClick, fetchGoalTasks, monitorTasks, TodoApiError
 import { formatScopeFolderTail, redactRawPathsInText } from '../loopx/supervision';
 import { GoalDetails } from './GoalDetails';
 import { GoalLifecycle } from './GoalLifecycle';
+import { formatMonitorRunReceipt } from './GoalTodoInspector';
 import { MatterSignals } from './MatterSignals';
 import { IconChevron, IconChevronRight, IconHand, IconPlay, IconRefresh, IconStop, IconCrab } from './icons';
 
@@ -708,7 +709,7 @@ function StewardMonitorGroup({
   const [rev, setRev] = useState(0);
   const [busyAction, setBusyAction] = useState<{ id: string; kind: 'run_now' | 'block' } | null>(null);
   const [rowError, setRowError] = useState<Record<string, string>>({});
-  const [triggered, setTriggered] = useState<Record<string, boolean>>({});
+  const [triggered, setTriggered] = useState<Record<string, string | null>>({});
   useEffect(() => {
     setMonitorState((prev) => (prev && prev.goalId === goal.goalId ? prev : null));
     setError(null);
@@ -771,9 +772,9 @@ function StewardMonitorGroup({
         if (latest.find((item) => item.id === task.id)?.state !== 'blocked') {
           throw new Error(t('loopx.stewardMonitors.pauseUnconfirmed'));
         }
-        setTriggered((prev) => ({ ...prev, [task.id]: false }));
+        setTriggered((prev) => ({ ...prev, [task.id]: null }));
       } else {
-        setTriggered((prev) => ({ ...prev, [task.id]: true }));
+        setTriggered((prev) => ({ ...prev, [task.id]: formatMonitorRunReceipt(res) }));
         setRev((v) => v + 1);
       }
       onChanged();
@@ -806,7 +807,7 @@ function StewardMonitorGroup({
         <div className="overview-goal-vitals">
           {task.cadence && <span>{task.cadence}</span>}
           <span>{task.state !== 'open' ? t(`loopx.tasks.state.${task.state}`) : nextText}</span>
-          {task.state === 'open' && triggered[task.id] && <span>{t('loopx.stewardMonitors.triggered')}</span>}
+          {task.state === 'open' && triggered[task.id] && <span data-monitor-run-receipt={task.id}>{triggered[task.id]}</span>}
         </div>
         <div className="overview-goal-actions">
           <button

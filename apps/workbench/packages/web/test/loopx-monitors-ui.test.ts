@@ -312,8 +312,12 @@ test('GoalTodoInspector exposes Run now for open continuous_monitor tasks, runs 
       await tick();
     });
 
-    // Non-monitor task must NOT show Run now.
+    // Non-monitor task must NOT show Run now on its card or inside its inspector.
     const workCard = renderer!.root.find(node => node.props['data-task-id'] === 'w1');
+    assert.equal(
+      workCard.findAllByType('button').some(b => textOf(b) === t('loopx.monitors.runNow')),
+      false,
+    );
     const workInspect = workCard.findAllByType('button').find(b => textOf(b) === t('loopx.tasks.action.inspect'));
     assert.ok(workInspect);
     await act(async () => {
@@ -321,8 +325,9 @@ test('GoalTodoInspector exposes Run now for open continuous_monitor tasks, runs 
       await tick();
       await tick();
     });
+    const workInspector = renderer!.root.find(node => node.props['data-inspector-todo'] === 'w1');
     assert.equal(
-      renderer!.root.findAllByType('button').some(b => textOf(b) === t('loopx.monitors.runNow')),
+      workInspector.findAllByType('button').some(b => textOf(b) === t('loopx.monitors.runNow')),
       false,
     );
 
@@ -336,7 +341,8 @@ test('GoalTodoInspector exposes Run now for open continuous_monitor tasks, runs 
       await tick();
     });
     rejectApplyBusy = true;
-    const runNowBtn = renderer!.root.findAllByType('button').find(b => textOf(b) === t('loopx.monitors.runNow'));
+    const monitorInspector = renderer!.root.find(node => node.props['data-inspector-todo'] === 'm1');
+    const runNowBtn = monitorInspector.findAllByType('button').find(b => textOf(b) === t('loopx.monitors.runNow'));
     assert.ok(runNowBtn);
     await act(async () => {
       runNowBtn.props.onClick();
@@ -1397,6 +1403,181 @@ test('StewardMonitorGroup shows in-flight triggering label and formats monitor_c
     const alerts = renderer!.root.findAllByProps({ role: 'alert' }).map(textOf);
     assert.ok(alerts.includes(t('loopx.stewardMonitors.carrierBusy')), `expected carrierBusy alert, got: ${JSON.stringify(alerts)}`);
     assert.ok(!alerts.some(msg => msg.includes('protected canonical LoopX transition')), 'must not leak raw protocol gate boilerplate');
+  } finally {
+    renderer?.unmount();
+    globalThis.fetch = saved;
+  }
+});
+
+test('GoalTasks exposes direct card Run now on read-only monitor Goals, shows turn receipt, filters monitors cleanly, and localizes carrier busy', async () => {
+  const saved = globalThis.fetch;
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  let renderer: ReactTestRenderer | undefined;
+  let applyMode: 'created' | 'already_exists' | 'busy' = 'created';
+  const requests: { url: string; body: Record<string, unknown> | null }[] = [];
+
+  globalThis.fetch = async (input, init) => {
+    const url = String(input);
+    const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : null;
+    requests.push({ url, body });
+    if (url.includes('/api/loopx/status.json')) {
+      return Response.json({
+        goal_filter: 'steward-goal-1',
+        served_at: '2026-12-11T01:40:00Z',
+        attention_queue: {
+          items: [{
+            goal_id: 'steward-goal-1',
+            status: 'ok',
+            user_todos: { items: [], open_count: 0, done_count: 0, total_count: 0 },
+            agent_todos: {
+              items: [
+                {
+                  todo_id: 'work-blocked',
+                  text: 'Legacy report window',
+                  status: 'blocked',
+                  done: false,
+                  blocked_reason: 'Superseded snapshot',
+                  task_class: 'advancement_task',
+                  claimed_by: 'steward',
+                },
+                {
+                  todo_id: 'mon-stalled',
+                  text: 'Stalled PR watch',
+                  status: 'open',
+                  done: false,
+                  priority: 'P1',
+                  task_class: 'continuous_monitor',
+                  claimed_by: 'steward',
+                  cadence: '6h',
+                  next_due_at: '2026-12-11T01:00:00Z',
+                  watch_only: true,
+                },
+                {
+                  todo_id: 'mon-paused',
+                  text: 'Paused watch',
+                  status: 'blocked',
+                  done: false,
+                  blocked_reason: 'Paused by owner',
+                  task_class: 'continuous_monitor',
+                  claimed_by: 'steward',
+                  cadence: '12h',
+                },
+              ],
+              open_count: 3,
+              done_count: 0,
+              total_count: 3,
+            },
+          }],
+        },
+      });
+    }
+    if (url.endsWith('/api/loopx/api/actions/preview')) {
+      return Response.json({
+        proposal: {
+          proposal_id: 'prop-card-run-1',
+          action_kind: 'monitor.update',
+          summary: 'Run monitor mon-stalled now',
+          status: 'preview_ready',
+          validation_evidence: ['bound'],
+        },
+      }, { status: 201 });
+    }
+    if (url.endsWith('/api/loopx/api/actions/prop-card-run-1/apply')) {
+      if (applyMode === 'busy') {
+        return Response.json({
+          ok: false,
+          error: 'This action requires a protected canonical LoopX transition.',
+          error_code: 'protected_action',
+          gate: {
+            kind: 'monitor_carrier_busy',
+            summary: 'background monitor carrier already busy',
+            next_action: 'Wait for the active background monitor turn to finish, then retry.',
+          },
+        }, { status: 409 });
+      }
+      return Response.json({
+        ok: true,
+        proposal: {
+          proposal_id: 'prop-card-run-1',
+          action_kind: 'monitor.update',
+          summary: 'Run monitor mon-stalled now',
+          status: 'applied',
+          receipt: {
+            outcome: applyMode === 'already_exists' ? 'monitor_turn_already_exists' : 'monitor_turn_created',
+            resource_ids: { turn_id: 'e17ed821f9a8449b80e28f6c00229e41' },
+          },
+        },
+        turn: {
+          turn_id: 'e17ed821f9a8449b80e28f6c00229e41',
+          status: 'queued',
+          created: applyMode === 'created',
+        },
+      }, { status: 202 });
+    }
+    throw new Error(`unexpected fetch: ${url}`);
+  };
+
+  try {
+    await act(async () => {
+      renderer = create(React.createElement(GoalTasks, {
+        token: 'tok',
+        goalId: 'steward-goal-1',
+        readOnly: true,
+        allowMonitorRunNow: true,
+      }));
+      await tick();
+      await tick();
+    });
+
+    // Dedicated Monitors filter pill isolates the Periodic monitors lane cleanly.
+    const monitorsFilterBtn = renderer!.root.findAllByType('button').find(b => textOf(b) === t('loopx.tasks.filter.monitors'));
+    assert.ok(monitorsFilterBtn, 'expected Monitors filter pill when continuous_monitor items exist');
+    await act(async () => { monitorsFilterBtn.props.onClick(); });
+    assert.equal(renderer!.root.findAll(n => n.props['data-task-id'] === 'work-blocked').length, 0);
+    assert.equal(renderer!.root.findAll(n => n.props['data-task-id'] === 'mon-stalled').length, 1);
+
+    // Search matching only a monitor must NOT falsely render the noMatch empty status.
+    const searchInput = renderer!.root.findByType('input');
+    await act(async () => { searchInput.props.onChange({ target: { value: 'Stalled PR' } }); });
+    assert.equal(textOf(renderer!.root).includes(t('loopx.tasks.noMatch')), false);
+
+    // Open monitor card exposes 1-click Run now; paused monitor card does not.
+    const stalledCard = renderer!.root.find(n => n.props['data-task-id'] === 'mon-stalled');
+    const cardRunBtn = stalledCard.find(n => n.props['data-monitor-run-now'] === 'mon-stalled');
+    assert.equal(textOf(cardRunBtn), t('loopx.monitors.runNow'));
+    assert.equal(renderer!.root.findAll(n => n.props['data-monitor-run-now'] === 'mon-paused').length, 0);
+
+    // 1. Direct click submits monitor.update run_now without opening inspector and renders turn receipt immediately.
+    await act(async () => {
+      cardRunBtn.props.onClick();
+      await tick();
+      await tick();
+    });
+    assert.equal(requests.filter(r => r.url.includes('/api/chat/todo/detail')).length, 0, 'card Run now must not require inspector detail fetch');
+    const receipt = stalledCard.find(n => n.props['data-monitor-run-receipt'] === 'mon-stalled');
+    assert.equal(textOf(receipt), t('loopx.monitors.runReceipt', 'e17ed821'));
+
+    // 2. Existing active turn receipt distinguishes already-active state.
+    applyMode = 'already_exists';
+    await act(async () => {
+      stalledCard.find(n => n.props['data-monitor-run-now'] === 'mon-stalled').props.onClick();
+      await tick();
+      await tick();
+    });
+    assert.equal(
+      textOf(stalledCard.find(n => n.props['data-monitor-run-receipt'] === 'mon-stalled')),
+      t('loopx.monitors.runAlreadyActive', 'e17ed821'),
+    );
+
+    // 3. monitor_carrier_busy renders localized guidance right on the card.
+    applyMode = 'busy';
+    await act(async () => {
+      stalledCard.find(n => n.props['data-monitor-run-now'] === 'mon-stalled').props.onClick();
+      await tick();
+      await tick();
+    });
+    const busyGate = stalledCard.find(n => n.props['data-gate-kind'] === 'monitor_carrier_busy');
+    assert.ok(textOf(busyGate).includes(t('loopx.stewardMonitors.carrierBusy')));
   } finally {
     renderer?.unmount();
     globalThis.fetch = saved;
