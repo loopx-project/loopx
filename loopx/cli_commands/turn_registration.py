@@ -23,8 +23,8 @@ from .turn_dsh_options import register_dsh_turn_options
 # Explicit host choices stay per-command: planning may name any host the Turn
 # driver routes, while run-once ships built-in adapters for codex-cli, dsh,
 # unified OAR runtimes, and generic-cli.
-PLANNED_TURN_HOST_CHOICES = ["codex-cli", "claude-code", "dsh", "oar", "generic-cli"]
-RUN_ONCE_TURN_HOST_CHOICES = ["codex-cli", "dsh", "oar", "generic-cli"]
+PLANNED_TURN_HOST_CHOICES = ["codex-cli", "claude-code", "dsh", "oar", "ark-managed-agent", "generic-cli"]
+RUN_ONCE_TURN_HOST_CHOICES = ["codex-cli", "dsh", "oar", "ark-managed-agent", "generic-cli"]
 
 AddFormat = Callable[[argparse.ArgumentParser], None]
 
@@ -32,7 +32,11 @@ AddFormat = Callable[[argparse.ArgumentParser], None]
 def turn_cli_execution_mode(host: str, requested: str | None) -> str:
     """Resolve the mode from the selected public host before planning."""
     if requested is None:
-        return "isolated-headless" if host in (MANAGED_TURN_HOST, "oar", "generic-cli") else "interactive-visible"
+        return (
+            "isolated-headless"
+            if host in (MANAGED_TURN_HOST, "oar", "ark-managed-agent", "generic-cli")
+            else "interactive-visible"
+        )
     if (requested == "isolated-headless" and host in PLANNED_TURN_HOST_CHOICES
             and host not in RUN_ONCE_TURN_HOST_CHOICES):
         raise ValueError(
@@ -419,8 +423,38 @@ def _add_turn_decision_arguments(
     parser.add_argument("--agent-id", required=True)
     parser.add_argument(
         "--host",
-        choices=host_choices or ["codex-cli", "claude-code", "oar", "generic-cli"],
+        choices=host_choices or ["codex-cli", "claude-code", "oar", "ark-managed-agent", "generic-cli"],
         default=default_host,
+    )
+    parser.add_argument(
+        "--ark-ma-agent-id",
+        help="Ark Managed Agent ID to execute when --host ark-managed-agent is selected.",
+    )
+    parser.add_argument(
+        "--ark-ma-environment-id",
+        help="Optional Ark Managed Agent environment ID.",
+    )
+    parser.add_argument(
+        "--ark-ma-env",
+        help="Optional Ark Managed Agent control-plane environment token.",
+    )
+    parser.add_argument(
+        "--ark-ma-profile",
+        help="Optional managed-agent CLI profile name for --host ark-managed-agent.",
+    )
+    parser.add_argument(
+        "--ark-ma-base-url",
+        help="Optional Ark Managed Agent data-plane base URL.",
+    )
+    parser.add_argument(
+        "--ark-ma-vault-id",
+        action="append",
+        default=[],
+        help="Optional Ark MA credential vault ID (repeatable).",
+    )
+    parser.add_argument(
+        "--ark-ma-cli",
+        help="Managed-agent CLI executable name/path for --host ark-managed-agent (or LOOPX_ARK_MA_CLI).",
     )
     parser.add_argument(
         "--oar-runtime",
