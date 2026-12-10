@@ -1,0 +1,669 @@
+"""Reviewed HTTPS transport owner for Ark Managed Agent sessions.
+
+Platform and BYOK model credentials are resolved strictly from environment
+variables in memory at request time, never written to disk, receipts, or logs,
+and redacted from any surfaced upstream error detail.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+import http.client
+import json
+import os
+import re
+import threading
+import time
+from typing import Any, Protocol
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+
+from .host_failure import BuiltInHostError
+
+DEFAULT_ARK_MA_DEFAULT_API_KEY_ENV = "ARK_API_KEY"
+DEFAULT_ARK_MA_BETA_HEADER = "agentic-2026-06-01"
+DEFAULT_ARK_MA_MODEL_AUTH_HEADER = "X-User-Model-Header-Authorization"
+_SAFE_HEADER_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,63}$")
+_TERMINAL_TURN_EVENT_TYPES = frozenset({
+    "session.status_idle",
+    "session.thread_status_idle",
+    "session.error",
+})
+_RETRYABLE_GET_HTTP_STATUSES = frozenset({429, 500, 502, 503, 504})
+_GET_RETRY_BACKOFFS = (0.3, 0.8, 1.5)
+
+
+class ArkMaClientError(RuntimeError):
+    """Typed transport or API failure from the Ark Managed Agent client."""
+
+    def __init__(self, message: str, *, failure_kind: str = "contract_rejected") -> None:
+        super().__init__(message)
+        self.failure_kind = failure_kind
+
+
+class ArkMaClient(Protocol):
+    """Minimal transport seam for creating MA sessions and streaming Turn events."""
+
+    def create_session(
+        self,
+        *,
+        agent_id: str,
+        environment_id: str | None = None,
+        title: str,
+        vault_ids: Sequence[str] = (),
+        timeout_seconds: float | None = None,
+    ) -> dict[str, Any]: ...
+
+    def send_turn_events(
+        self,
+        *,
+        session_id: str,
+        text: str,
+        session_thread_id: str | None = None,
+        timeout_seconds: float | None = None,
+    ) -> list[dict[str, Any]]: ...
+
+
+def extract_created_session_id(payload: Mapping[str, Any]) -> str:
+    for container in (payload, payload.get("Result"), payload.get("result"), payload.get("data")):
+        if isinstance(container, Mapping):
+            for key in ("Id", "id", "session_id", "SessionId"):
+                val = container.get(key)
+                if isinstance(val, str) and val.strip():
+                    return val.strip()
+    raise BuiltInHostError(
+        "Ark Managed Agent CreateSession response missing session id",
+        failure_kind="contract_rejected",
+    )
+
+
+def _redact_secrets(text: str, secrets: Sequence[str]) -> str:
+    cleaned = text
+    for secret in secrets:
+        if secret and len(secret) >= 6:
+            cleaned = cleaned.replace(secret, "[REDACTED]")
+    return cleaned
+
+
+def _response_socket(resp: Any) -> Any:
+    fp = getattr(resp, "fp", None)
+    if fp is not None and getattr(fp, "fp", None) is not None:
+        fp = getattr(fp, "fp", None)
+    raw = getattr(fp, "raw", None)
+    sock = getattr(raw, "_sock", None)
+    if sock is not None and hasattr(sock, "settimeout"):
+        return sock
+    if raw is not None and hasattr(raw, "settimeout"):
+        return raw
+    return None
+
+
+def _expected_content_length(resp: Any) -> int | None:
+    headers = getattr(resp, "headers", None)
+    if headers is None or not hasattr(headers, "get"):
+        return None
+    raw_len = headers.get("Content-Length")
+    if raw_len is None:
+        return None
+    try:
+        parsed = int(str(raw_len).strip())
+    except ValueError:
+        return None
+    return parsed if parsed >= 0 else None
+
+
+def _read_response_body_with_deadline(
+    resp: Any,
+    effective_deadline: float | None,
+    *,
+    max_bytes: int | None = None,
+) -> str:
+    stream = resp.fp if isinstance(resp, urllib.error.HTTPError) and getattr(resp, "fp", None) is not None else resp
+    if effective_deadline is None:
+        data = stream.read(max_bytes) if max_bytes is not None else stream.read()
+        return data.decode("utf-8", errors="replace")
+    sock = _response_socket(resp)
+    expected_length = _expected_content_length(stream)
+    if expected_length is None:
+        expected_length = _expected_content_length(resp)
+    chunks: list[bytes] = []
+    total_bytes = 0
+    while True:
+        if max_bytes is not None and total_bytes >= max_bytes:
+            break
+        if callable(getattr(stream, "isclosed", None)) and stream.isclosed():
+            break
+        rem = effective_deadline - time.monotonic()
+        if rem <= 0:
+            raise ArkMaClientError(
+                "Ark MA HTTP request exceeded timeout_seconds",
+                failure_kind="executor_timeout",
+            )
+        if sock is not None and getattr(sock, "fileno", lambda: -1)() >= 0:
+            try:
+                sock.settimeout(max(0.01, rem))
+            except OSError:
+                pass
+        read_cap = min(65536, max_bytes - total_bytes) if max_bytes is not None else 65536
+        read_one = getattr(stream, "read1", None)
+        try:
+            if callable(read_one):
+                chunk = read_one(read_cap)
+            else:
+                try:
+                    chunk = stream.read(read_cap)
+                except TypeError:
+                    chunk = stream.read()
+                    if chunk:
+                        chunks.append(chunk[:read_cap] if max_bytes is not None else chunk)
+                        total_bytes += len(chunks[-1])
+                    break
+        except TimeoutError as exc:
+            if effective_deadline - time.monotonic() <= 0.05:
+                raise ArkMaClientError(
+                    "Ark MA HTTP request exceeded timeout_seconds",
+                    failure_kind="executor_timeout",
+                ) from exc
+            raise
+        if not chunk:
+            break
+        chunks.append(chunk)
+        total_bytes += len(chunk)
+        if expected_length is not None and total_bytes >= expected_length:
+            break
+    body = b"".join(chunks)
+    if effective_deadline - time.monotonic() <= 0:
+        raise ArkMaClientError(
+            "Ark MA HTTP request exceeded timeout_seconds",
+            failure_kind="executor_timeout",
+        )
+    if max_bytes is None and expected_length is not None and len(body) < expected_length:
+        raise http.client.IncompleteRead(body, expected_length - len(body))
+    return body.decode("utf-8", errors="replace")
+
+
+def _next_events_page_cursor(
+    page: Mapping[str, Any],
+    last_id: str | None,
+) -> tuple[str, str | None]:
+    next_page = page.get("next_page")
+    if isinstance(next_page, str) and next_page.strip():
+        return "page", next_page.strip()
+    if page.get("has_more"):
+        raw_next = page.get("next_cursor") or page.get("last_id") or last_id
+        if isinstance(raw_next, str) and raw_next.strip():
+            return "after", raw_next.strip()
+    return "page", None
+
+
+def _is_descending_by_timestamp(events: Sequence[Mapping[str, Any]], *, default: bool) -> bool:
+    first_ts = str(events[0].get("created_at") or "")
+    last_ts = str(events[-1].get("created_at") or "")
+    if first_ts and last_ts and first_ts != last_ts:
+        return first_ts > last_ts
+    return default
+
+
+def _slice_session_events_window(
+    events: list[dict[str, Any]],
+    *,
+    stop_set: set[str],
+    latest_prior_id: str | None,
+    anchor_event_id: str | None,
+) -> list[dict[str, Any]]:
+    if len(events) == 1 and latest_prior_id and str(events[0].get("id") or "") == latest_prior_id:
+        return []
+    if len(events) < 2:
+        return events
+    if anchor_event_id:
+        idx_a = next((i for i, item in enumerate(events) if str(item.get("id") or "") == anchor_event_id), None)
+        if idx_a is None:
+            return events
+        idx_s = next((i for i, item in enumerate(events) if str(item.get("id") or "") in stop_set), None)
+        is_desc = (idx_a < idx_s) if idx_s is not None else (idx_a > 0)
+        if is_desc:
+            events.reverse()
+            idx_a = len(events) - 1 - idx_a
+        return events[idx_a:]
+    if latest_prior_id:
+        idx_p = next((i for i, item in enumerate(events) if str(item.get("id") or "") == latest_prior_id), None)
+        if idx_p is None:
+            return []
+        other_prior = next(
+            (i for i, item in enumerate(events) if i != idx_p and str(item.get("id") or "") in stop_set),
+            None,
+        )
+        is_desc = (idx_p < other_prior) if other_prior is not None else _is_descending_by_timestamp(events, default=True)
+        return list(reversed(events[:idx_p])) if is_desc else events[idx_p + 1 :]
+    if _is_descending_by_timestamp(events, default=False):
+        events.reverse()
+    return events
+
+
+@dataclass(frozen=True)
+class ArkMaHttpClient:
+    """Direct HTTPS client for Ark Managed Agent sessions with per-request BYOK header pass-through."""
+
+    base_url: str
+    api_key_env: str = DEFAULT_ARK_MA_DEFAULT_API_KEY_ENV
+    beta_header: str | None = DEFAULT_ARK_MA_BETA_HEADER
+    model_auth_header: str | None = DEFAULT_ARK_MA_MODEL_AUTH_HEADER
+    model_auth_env: str | None = None
+    model_auth_prefix: str = "Bearer "
+    poll_interval_seconds: float = 0.75
+    environ: Mapping[str, str] | None = None
+
+    def _env_value(self, var_name: str | None) -> str:
+        if not var_name or not var_name.strip():
+            return ""
+        source = self.environ if self.environ is not None else os.environ
+        return str(source.get(var_name.strip()) or "").strip()
+
+    def _normalized_base_url(self) -> str:
+        raw = self.base_url.strip().rstrip("/")
+        if not raw.startswith(("http://", "https://")):
+            raise ArkMaClientError("Ark MA HTTP client requires an http:// or https:// base_url")
+        return raw
+
+    def _api_path(self, suffix: str) -> str:
+        base = self._normalized_base_url()
+        clean_suffix = suffix if suffix.startswith("/") else f"/{suffix}"
+        if base.endswith("/api/v3"):
+            return f"{base}{clean_suffix}"
+        return f"{base}/api/v3{clean_suffix}"
+
+    def _request_json(
+        self,
+        method: str,
+        path: str,
+        *,
+        body: Mapping[str, Any] | None = None,
+        extra_headers: Mapping[str, str] | None = None,
+        timeout_seconds: float | None = None,
+        deadline: float | None = None,
+    ) -> dict[str, Any]:
+        api_key = self._env_value(self.api_key_env)
+        if not api_key:
+            raise ArkMaClientError(
+                f"Ark MA API key environment variable '{self.api_key_env}' is not set",
+                failure_kind="contract_rejected",
+            )
+        effective_deadline = (
+            deadline
+            if deadline is not None
+            else (time.monotonic() + timeout_seconds if timeout_seconds is not None else None)
+        )
+        if (timeout_seconds is not None and timeout_seconds <= 0) or (
+            effective_deadline is not None and effective_deadline - time.monotonic() <= 0
+        ):
+            raise ArkMaClientError(
+                "Ark MA HTTP request exceeded timeout_seconds",
+                failure_kind="executor_timeout",
+            )
+        headers: dict[str, str] = {
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        }
+        if self.beta_header and self.beta_header.strip():
+            headers["X-Ark-Beta"] = self.beta_header.strip()
+        secrets = [api_key]
+        raw_model_token = self._env_value(self.model_auth_env)
+        if raw_model_token:
+            secrets.append(raw_model_token)
+        if extra_headers:
+            for key, value in extra_headers.items():
+                headers[key] = value
+                if key.lower().startswith("x-user-model-header-") and value:
+                    secrets.append(value)
+                    for part in value.split():
+                        if len(part) >= 6:
+                            secrets.append(part)
+        data = json.dumps(dict(body)).encode("utf-8") if body is not None else None
+        url = self._api_path(path)
+        max_attempts = (1 + len(_GET_RETRY_BACKOFFS)) if method.upper() == "GET" else 1
+        raw = ""
+        for attempt in range(max_attempts):
+            rem = (effective_deadline - time.monotonic()) if effective_deadline is not None else None
+            if rem is not None and rem <= 0:
+                raise ArkMaClientError(
+                    "Ark MA HTTP request exceeded timeout_seconds",
+                    failure_kind="executor_timeout",
+                )
+            socket_timeout = min(60.0, rem) if rem is not None else 60.0
+            req = urllib.request.Request(url, data=data, headers=headers, method=method)
+            try:
+                with urllib.request.urlopen(req, timeout=max(0.1, socket_timeout)) as resp:
+                    raw = _read_response_body_with_deadline(resp, effective_deadline)
+                break
+            except urllib.error.HTTPError as exc:
+                try:
+                    raw_detail = _read_response_body_with_deadline(
+                        exc,
+                        effective_deadline,
+                        max_bytes=4096,
+                    )
+                except http.client.IncompleteRead as read_exc:
+                    raw_detail = (read_exc.partial or b"").decode("utf-8", errors="replace")
+                except (http.client.HTTPException, OSError):
+                    raw_detail = ""
+                finally:
+                    exc.close()
+                detail = _redact_secrets(raw_detail.strip()[:400], secrets)
+                if method.upper() == "GET" and exc.code in _RETRYABLE_GET_HTTP_STATUSES and attempt + 1 < max_attempts:
+                    backoff = _GET_RETRY_BACKOFFS[attempt]
+                    if effective_deadline is None or (effective_deadline - time.monotonic()) > backoff:
+                        time.sleep(backoff)
+                        continue
+                if effective_deadline is not None and effective_deadline - time.monotonic() <= 0:
+                    raise ArkMaClientError(
+                        "Ark MA HTTP request exceeded timeout_seconds",
+                        failure_kind="executor_timeout",
+                    ) from exc
+                raise ArkMaClientError(
+                    f"Ark MA HTTP {method} {path} returned {exc.code}: {detail}",
+                    failure_kind="contract_rejected",
+                ) from exc
+            except TimeoutError as exc:
+                if method.upper() == "GET" and attempt + 1 < max_attempts:
+                    backoff = _GET_RETRY_BACKOFFS[attempt]
+                    if effective_deadline is None or (effective_deadline - time.monotonic()) > backoff:
+                        time.sleep(backoff)
+                        continue
+                raise ArkMaClientError(
+                    f"Ark MA HTTP {method} {path} timed out",
+                    failure_kind="executor_timeout",
+                ) from exc
+            except (urllib.error.URLError, http.client.HTTPException, OSError) as exc:
+                raw_reason = str(exc.reason) if isinstance(exc, urllib.error.URLError) else f"{type(exc).__name__}: {exc}"
+                reason = _redact_secrets(raw_reason, secrets)
+                is_timeout = isinstance(exc, urllib.error.URLError) and isinstance(exc.reason, TimeoutError)
+                if method.upper() == "GET" and attempt + 1 < max_attempts:
+                    backoff = _GET_RETRY_BACKOFFS[attempt]
+                    if effective_deadline is None or (effective_deadline - time.monotonic()) > backoff:
+                        time.sleep(backoff)
+                        continue
+                raise ArkMaClientError(
+                    f"Ark MA HTTP {method} {path} failed: {reason}",
+                    failure_kind="executor_timeout" if is_timeout else "contract_rejected",
+                ) from exc
+        try:
+            payload = json.loads(raw)
+        except ValueError as exc:
+            raise ArkMaClientError(
+                f"Ark MA HTTP {method} {path} returned invalid JSON: {exc}",
+                failure_kind="contract_rejected",
+            ) from exc
+        if not isinstance(payload, dict):
+            raise ArkMaClientError(f"Ark MA HTTP {method} {path} returned a non-object payload")
+        return payload
+
+    def _model_auth_headers(self) -> dict[str, str]:
+        if not self.model_auth_env or not self.model_auth_env.strip():
+            return {}
+        token = self._env_value(self.model_auth_env)
+        if not token:
+            raise ArkMaClientError(
+                f"Ark MA BYOK model credential environment variable '{self.model_auth_env}' is not set",
+                failure_kind="contract_rejected",
+            )
+        header_name = (self.model_auth_header or DEFAULT_ARK_MA_MODEL_AUTH_HEADER).strip()
+        if not _SAFE_HEADER_NAME_RE.fullmatch(header_name) or not header_name.lower().startswith("x-user-model-header-"):
+            raise ArkMaClientError(
+                "Ark MA BYOK model auth header must use the X-User-Model-Header-* prefix",
+                failure_kind="contract_rejected",
+            )
+        prefix = self.model_auth_prefix
+        if prefix and not token.startswith(prefix):
+            header_value = f"{prefix}{token}"
+        else:
+            header_value = token
+        return {header_name: header_value}
+
+    def create_session(
+        self,
+        *,
+        agent_id: str,
+        environment_id: str | None = None,
+        title: str,
+        vault_ids: Sequence[str] = (),
+        timeout_seconds: float | None = None,
+    ) -> dict[str, Any]:
+        deadline = time.monotonic() + timeout_seconds if timeout_seconds is not None else None
+        payload: dict[str, Any] = {
+            "agent": {"type": "agent", "id": agent_id.strip()},
+            "title": title[:120],
+        }
+        if environment_id and environment_id.strip():
+            payload["environment_id"] = environment_id.strip()
+        clean_vaults = [v.strip() for v in vault_ids if isinstance(v, str) and v.strip()]
+        if clean_vaults:
+            payload["vault_ids"] = clean_vaults
+        created = self._request_json(
+            "POST",
+            "/sessions",
+            body=payload,
+            timeout_seconds=deadline - time.monotonic() if deadline is not None else None,
+        )
+        session_id = extract_created_session_id(created)
+        status = str(created.get("status") or "").strip().lower()
+        while status not in {"idle", "running"}:
+            remaining = (deadline - time.monotonic()) if deadline is not None else 30.0
+            if remaining <= 0:
+                raise ArkMaClientError(
+                    "Ark MA session did not become ready before timeout_seconds",
+                    failure_kind="executor_timeout",
+                )
+            time.sleep(min(max(0.05, self.poll_interval_seconds), remaining))
+            polled = self._request_json(
+                "GET",
+                f"/sessions/{urllib.parse.quote(session_id, safe='')}",
+                timeout_seconds=(deadline - time.monotonic()) if deadline is not None else 30.0,
+            )
+            status = str(polled.get("status") or "").strip().lower()
+            if status in {"failed", "error", "terminated", "deleted"}:
+                raise ArkMaClientError(f"Ark MA session entered terminal status '{status}' during creation")
+        return created
+
+    def _list_session_events(
+        self,
+        session_id: str,
+        *,
+        stop_ids: set[str] | None = None,
+        latest_prior_id: str | None = None,
+        anchor_event_id: str | None = None,
+        limit: int = 50,
+        max_pages: int = 50,
+        timeout_seconds: float | None = None,
+        deadline: float | None = None,
+    ) -> list[dict[str, Any]]:
+        effective_deadline = (
+            deadline
+            if deadline is not None
+            else (time.monotonic() + timeout_seconds if timeout_seconds is not None else None)
+        )
+        quoted = urllib.parse.quote(session_id, safe="")
+        events: list[dict[str, Any]] = []
+        cursor: str | None = None
+        cursor_param = "page"
+        seen_page_tokens: set[str] = set()
+        stop_set = stop_ids or set()
+        hit_boundary = False
+        for _ in range(max(1, max_pages)):
+            if effective_deadline is not None and effective_deadline - time.monotonic() <= 0:
+                raise ArkMaClientError(
+                    "Ark MA HTTP session events list exceeded timeout_seconds",
+                    failure_kind="executor_timeout",
+                )
+            query = f"/sessions/{quoted}/events?limit={limit}&order=desc"
+            if cursor:
+                query += f"&{cursor_param}={urllib.parse.quote(cursor, safe='')}"
+            page = self._request_json("GET", query, deadline=effective_deadline)
+            batch = page.get("data")
+            if not isinstance(batch, list) or not batch:
+                break
+            added = 0
+            last_id: str | None = None
+            for item in batch:
+                if isinstance(item, dict):
+                    events.append(item)
+                    added += 1
+                    ev_id = item.get("id")
+                    if isinstance(ev_id, str) and ev_id.strip():
+                        last_id = ev_id.strip()
+                        if (anchor_event_id and last_id == anchor_event_id) or (last_id in stop_set):
+                            hit_boundary = True
+            if hit_boundary:
+                break
+            cursor_param, next_cursor = _next_events_page_cursor(page, last_id)
+            if not next_cursor or added == 0 or next_cursor in seen_page_tokens:
+                break
+            seen_page_tokens.add(next_cursor)
+            cursor = next_cursor
+        return _slice_session_events_window(
+            events,
+            stop_set=stop_set,
+            latest_prior_id=latest_prior_id,
+            anchor_event_id=anchor_event_id,
+        )
+
+    def send_turn_events(
+        self,
+        *,
+        session_id: str,
+        text: str,
+        session_thread_id: str | None = None,
+        timeout_seconds: float | None = None,
+        on_event: Callable[[dict[str, Any]], None] | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> list[dict[str, Any]]:
+        if timeout_seconds is not None and timeout_seconds <= 0:
+            raise ArkMaClientError(
+                "Ark MA HTTP session events send exceeded timeout_seconds",
+                failure_kind="executor_timeout",
+            )
+        deadline = time.monotonic() + timeout_seconds if timeout_seconds is not None else None
+        quoted = urllib.parse.quote(session_id, safe="")
+
+        def remaining() -> float | None:
+            if deadline is None:
+                return None
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise ArkMaClientError(
+                    "Ark MA HTTP session events send exceeded timeout_seconds",
+                    failure_kind="executor_timeout",
+                )
+            return rem
+
+        prior_events = self._list_session_events(
+            session_id,
+            limit=5,
+            max_pages=1,
+            deadline=deadline,
+        )
+        seen_ids: set[str] = {
+            str(item.get("id")) for item in prior_events if isinstance(item.get("id"), str) and item.get("id")
+        }
+        latest_prior_id: str | None = None
+        if prior_events:
+            # prior_events was fetched with order=desc; if chronological reverse occurred, newest is last,
+            # otherwise newest is first (when timestamps were absent).
+            first_ts = str(prior_events[0].get("created_at") or "")
+            last_ts = str(prior_events[-1].get("created_at") or "")
+            if len(prior_events) >= 2 and first_ts and last_ts and first_ts <= last_ts:
+                raw_latest = prior_events[-1].get("id")
+            else:
+                raw_latest = prior_events[0].get("id")
+            if isinstance(raw_latest, str) and raw_latest.strip():
+                latest_prior_id = raw_latest.strip()
+
+        request_id = f"loopx_{uuid.uuid4().hex[:16]}"
+        extra_headers: dict[str, str] = {
+            "X-Client-Request-Id": request_id,
+            "X-Request-Id": request_id,
+            **self._model_auth_headers(),
+        }
+        event_item: dict[str, Any] = {
+            "type": "user.message",
+            "content": [{"type": "text", "text": text}],
+        }
+        if session_thread_id and session_thread_id.strip():
+            event_item["session_thread_id"] = session_thread_id.strip()
+        posted = self._request_json(
+            "POST",
+            f"/sessions/{quoted}/events",
+            body={"events": [event_item]},
+            extra_headers=extra_headers,
+            deadline=deadline,
+        )
+        posted_data = posted.get("data")
+        anchor_event_id: str | None = None
+        if isinstance(posted_data, list) and posted_data and isinstance(posted_data[0], dict):
+            raw_anchor = posted_data[0].get("id")
+            if isinstance(raw_anchor, str) and raw_anchor.strip():
+                anchor_event_id = raw_anchor.strip()
+
+        collected: list[dict[str, Any]] = []
+        emitted_ids: set[str] = set()
+        anchor_seen = False
+        terminal_seen = False
+        poll_step = max(0.05, self.poll_interval_seconds)
+
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                return collected
+            recent_events = self._list_session_events(
+                session_id,
+                stop_ids=seen_ids,
+                latest_prior_id=latest_prior_id if anchor_event_id is None else None,
+                anchor_event_id=anchor_event_id,
+                limit=50,
+                deadline=deadline,
+            )
+            remaining()
+            for item in recent_events:
+                ev_id = str(item.get("id") or "")
+                if ev_id and ev_id in seen_ids:
+                    continue
+                if anchor_event_id and ev_id == anchor_event_id:
+                    anchor_seen = True
+                elif anchor_event_id is None and str(item.get("type") or "").strip() == "user.message":
+                    anchor_seen = True
+                if ev_id and ev_id in emitted_ids:
+                    continue
+                if ev_id:
+                    emitted_ids.add(ev_id)
+                if not anchor_seen:
+                    continue
+                collected.append(item)
+                if on_event is not None:
+                    on_event(item)
+                if str(item.get("type") or "").strip() in _TERMINAL_TURN_EVENT_TYPES:
+                    terminal_seen = True
+            if terminal_seen:
+                remaining()
+                return collected
+            session_state = self._request_json(
+                "GET",
+                f"/sessions/{quoted}",
+                deadline=deadline,
+            )
+            status = str(session_state.get("status") or "").strip().lower()
+            if status == "idle" and any(
+                str(ev.get("type") or "").strip() in {"agent.message", "assistant.message", "session.error"}
+                for ev in collected
+            ):
+                remaining()
+                return collected
+            if status in {"failed", "error", "terminated", "deleted"}:
+                raise ArkMaClientError(f"Ark MA session entered terminal status '{status}' during turn")
+            rem = remaining()
+            wait_for = min(poll_step, rem) if rem is not None else poll_step
+            if cancel_event is not None:
+                if cancel_event.wait(timeout=wait_for):
+                    return collected
+            else:
+                time.sleep(wait_for)

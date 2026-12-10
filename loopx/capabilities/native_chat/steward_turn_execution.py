@@ -106,11 +106,17 @@ def _finalize_candidate_and_build_result(
     normalize_report: Callable[[Mapping[str, object]], dict[str, object]],
 ) -> dict[str, object]:
     from ...chat.oar_chat_adapter import OarChatAdapter
+    from ...chat.ark_ma_chat_adapter import ArkMaChatAdapter
     from ...control_plane.turn_driver.host_candidate import build_result, parse_model_json
+    from ...control_plane.turn_driver.session_context import requires_remote_context_recovery
     from .antigravity_adapter import AntigravityAdapter
 
     candidate = parse_model_json(str(response.get("message") or ""))
     kernel_candidate = as_dict(candidate) if isinstance(candidate, Mapping) else None
+    if isinstance(adapter, ArkMaChatAdapter) and requires_remote_context_recovery(kernel_candidate):
+        import uuid
+
+        adapter.context_generation = uuid.uuid4().hex
     if steward_advancement and not governance_work and kernel_candidate is not None:
         steward_actions_state.update(host._normalize_steward_actions(kernel_candidate, context))
         kernel_candidate.pop("context_handoff", None)
@@ -153,6 +159,8 @@ def _finalize_candidate_and_build_result(
         if isinstance(adapter, AntigravityAdapter)
         else f"OAR ({adapter.display_name})"
         if isinstance(adapter, OarChatAdapter)
+        else "Ark Managed Agent"
+        if isinstance(adapter, ArkMaChatAdapter)
         else "Codex app-server"
     )
     built = build_result(
@@ -199,6 +207,7 @@ def execute_steward_turn(
 ) -> dict[str, object]:
     """Run in the original Chat worker, through all native settlement owners."""
     from ...chat.oar_chat_adapter import OarChatAdapter
+    from ...chat.ark_ma_chat_adapter import ArkMaChatAdapter
     from ...cli_runtime import _build_selected_parser
     from ...cli_commands.turn import handle_turn_command
     from ...control_plane.turn_driver.host_candidate import build_result, extract_turn_authority
@@ -232,13 +241,15 @@ def execute_steward_turn(
         if todo is None:
             raise ValueError("the original steward monitor Todo is unavailable")
         return as_dict(monitor.observe(host=host, request=request, turn=turn, context=context, todo=todo))
-    if local_session and not isinstance(adapter, (CodexAppServerAdapter, OarChatAdapter)):
-        raise ValueError("native steward work requires the original Codex app-server or OAR adapter")
+    if local_session and not isinstance(adapter, (CodexAppServerAdapter, OarChatAdapter, ArkMaChatAdapter)):
+        raise ValueError("native steward work requires the original Codex app-server, OAR, or Ark Managed Agent adapter")
     if local_session and isinstance(adapter, OarChatAdapter):
         if request.get("host") != "oar" or adapter.permission_mode != "unrestricted_explicit":
             raise ValueError("native OAR managed work requires an explicitly authorized unrestricted OAR session")
     if local_session and isinstance(adapter, CodexAppServerAdapter) and request.get("host") != "codex-app-server":
         raise ValueError("native Codex managed work requires the codex-app-server host")
+    if local_session and isinstance(adapter, ArkMaChatAdapter) and request.get("host") != "ark-managed-agent":
+        raise ValueError("native Ark Managed Agent work requires the ark-managed-agent host")
     if not local_session and not isinstance(adapter, (CodexAppServerAdapter, AntigravityAdapter)):
         raise ValueError("native steward work requires the original Codex app-server or Antigravity adapter")
     registry_path, runtime_root = native_goal_source(host.controller, str(actor["goal_id"]))
@@ -263,7 +274,11 @@ def execute_steward_turn(
     def read_host_usage() -> Mapping[str, object] | None:
         return host_usage
 
-    usage_callback = {"on_usage_observed": record_host_usage} if isinstance(adapter, CodexAppServerAdapter) else {}
+    usage_callback = (
+        {"on_usage_observed": record_host_usage}
+        if isinstance(adapter, (CodexAppServerAdapter, ArkMaChatAdapter))
+        else {}
+    )
     usage_readback = read_host_usage if usage_callback else None
     preparation_status: str | None = None
     report_lease: dict[str, object] | None = None
@@ -339,7 +354,12 @@ def execute_steward_turn(
         nonlocal managed_lease, managed_lease_request, managed_answer, host_usage
         host_usage = None
         current(None)
-        authority = as_mapping(extract_turn_authority(native_request))
+        authority = as_mapping(
+            extract_turn_authority(
+                native_request,
+                allow_local_capture_reader=not isinstance(adapter, ArkMaChatAdapter),
+            )
+        )
         # The checked envelope can select governance even on an ordinary managed
         # submission. Only the core replan validator owns this Todo-less result.
         dispatch_governance = governance_work or bool(
@@ -382,7 +402,13 @@ def execute_steward_turn(
                             "summary": "The selected task has no usable independent argv validation declaration.",
                             "next_action": "Configure the original task's independent validation before executing it.",
                         },
-                        host_name=f"OAR ({adapter.display_name})" if isinstance(adapter, OarChatAdapter) else "Codex app-server",
+                        host_name=(
+                            f"OAR ({adapter.display_name})"
+                            if isinstance(adapter, OarChatAdapter)
+                            else "Ark Managed Agent"
+                            if isinstance(adapter, ArkMaChatAdapter)
+                            else "Codex app-server"
+                        ),
                     )
                 )
             validation_basis = as_mapping(managed_turn.validation_basis)
@@ -426,6 +452,10 @@ def execute_steward_turn(
                     managed_policy.get("type") == "unrestricted_explicit"
                     and managed_policy.get("admittedWriteScope") == "workspace_write"
                 )
+                or (
+                    managed_policy.get("type") == "remote_managed_sandbox"
+                    and managed_policy.get("admittedWriteScope") == "workspace_write"
+                )
             )
         )
         if managed_turn is not None:
@@ -433,7 +463,7 @@ def execute_steward_turn(
         observation_only = bool(undeclared_task and not write_authorized_undeclared)
         deliver_model_input = None
         if (managed_turn and managed_policy is not None and isinstance(original_thread, str) and original_thread
-                and isinstance(adapter, (CodexAppServerAdapter, OarChatAdapter))):
+                and isinstance(adapter, (CodexAppServerAdapter, OarChatAdapter, ArkMaChatAdapter))):
             from ...cli_commands.context_delivery_session_retention import maybe_prune_for_capture_location
             from ...control_plane.turn_driver.session_context import managed_session_model_delivery
 
@@ -444,6 +474,7 @@ def execute_steward_turn(
                 capture_id=str(native_request["turn_key"]),
                 epoch=adapter.context_generation,
                 prune_root=maybe_prune_for_capture_location,
+                remote_sandbox=isinstance(adapter, ArkMaChatAdapter),
             )
         prompt = build_steward_turn_prompt(
             host,
@@ -531,6 +562,14 @@ def execute_steward_turn(
                         "admittedWriteScope": "read_only_advisory",
                     }
                     if isinstance(adapter, OarChatAdapter)
+                    else {
+                        "type": "remote_managed_sandbox",
+                        "sandboxEnforced": True,
+                        "readOnlyEnforced": False,
+                        "workspacePath": str(admitted["workspace_path"]),
+                        "admittedWriteScope": "read_only_advisory",
+                    }
+                    if isinstance(adapter, ArkMaChatAdapter)
                     else {"type": "readOnly", "networkAccess": False}
                 )
                 response = as_mapping(typed_adapter.start_native_task_turn(
@@ -618,6 +657,18 @@ def execute_steward_turn(
     args.host, args.session_scope = str(request["host"]), "agent"
     if args.host == "oar":
         args.oar_runtime = "antigravity"
+    elif args.host == "ark-managed-agent":
+        import os
+        from ...control_plane.turn_driver.ark_ma_turn_host import (
+            DEFAULT_ARK_MA_AGENT_ID_ENV,
+            DEFAULT_ARK_MA_BASE_URL_ENV,
+            DEFAULT_ARK_MA_CLI_ENV,
+            DEFAULT_ARK_MA_ENVIRONMENT_ID_ENV,
+        )
+        args.ark_ma_agent_id = os.environ.get(DEFAULT_ARK_MA_AGENT_ID_ENV) or None
+        args.ark_ma_environment_id = os.environ.get(DEFAULT_ARK_MA_ENVIRONMENT_ID_ENV) or None
+        args.ark_ma_base_url = os.environ.get(DEFAULT_ARK_MA_BASE_URL_ENV) or None
+        args.ark_ma_cli = os.environ.get(DEFAULT_ARK_MA_CLI_ENV) or None
     if managed_native:
         args.validation_command_scope = "selected_todo"
     result: dict[str, object] = {}
