@@ -1130,3 +1130,80 @@ def test_canary_premerge_cli_preserves_registry_relative_runtime_root_from_other
         payload_trailing_corrupt_rel,
     ):
         assert trailing_payload["verify_tree_pack_advisory"] == advisory_abs
+
+
+def test_v2_directory_discovery_canonical_digest_pin_and_mutation(tmp_path: Path) -> None:
+    project, runtime, registry = _write_fixture(tmp_path)
+    pack_dir = tmp_path / "v2-pack"
+    manifest_obj = {
+        "schema_version": "domain_verify_tree_pack_manifest_v2",
+        "pack_id": "vt-pack",
+        "tier": "L2_private_deep",
+        "suite_discovery": {"dir": "suites", "pattern": "test_*.py"},
+    }
+    raw_manifest = json.dumps(manifest_obj, indent=2) + "\n"
+    suite_path_rel = "packs/vt-pack/suites/test_v2_sample.py"
+    helper_path_rel = "packs/vt-pack/suites/_v2_helper.py"
+    suite_bytes = b"def test_ok():\n    assert True\n"
+    helper_bytes = b"HELPER = 1\n"
+    pack_head = _init_git_repo(
+        pack_dir,
+        files={
+            "packs/vt-pack/manifest.json": raw_manifest,
+            suite_path_rel: suite_bytes.decode("utf-8"),
+            helper_path_rel: helper_bytes.decode("utf-8"),
+        },
+    )
+    canonical_lines = [
+        "domain_verify_tree_pack_manifest_v2",
+        f"manifest\t{hashlib.sha256(raw_manifest.encode('utf-8')).hexdigest()}",
+        f"suite\tsuites/test_v2_sample.py\t{hashlib.sha256(suite_bytes).hexdigest()}",
+        f"helper\tsuites/_v2_helper.py\t{hashlib.sha256(helper_bytes).hexdigest()}",
+    ]
+    expected_sha = "sha256:" + hashlib.sha256(
+        ("\n".join(canonical_lines) + "\n").encode("utf-8")
+    ).hexdigest()
+
+    bindings_path = project / "tests" / "verify_tree" / "external_pack_bindings.json"
+    bindings_path.parent.mkdir(parents=True, exist_ok=True)
+    bindings_path.write_text(
+        json.dumps(
+            {
+                "packs": [
+                    {
+                        "pack_id": "vt-pack",
+                        "repository": "loopx-project/loopx-private-verify",
+                        "pinned_revision": pack_head,
+                        "manifest_sha256": expected_sha,
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    _configure_verify_tree_packs(
+        registry,
+        runtime,
+        tmp_path,
+        [
+            {
+                "pack_id": "vt-pack",
+                "repository": "loopx-project/loopx-private-verify",
+                "local_path": str(pack_dir),
+                "access_mode": "read_write_pr",
+                "tiers": ["L2_private_deep"],
+            }
+        ],
+    )
+
+    verified = resolve_verify_tree_pack_statuses(runtime, repo_root=project)
+    assert len(verified) == 1
+    assert verified[0]["status"] == "mounted_verified"
+    assert verified[0]["manifest_sha256"] == expected_sha
+
+    # Mutating a discovered suite byte shifts the canonical v2 digest -> mounted_unverified
+    (pack_dir / suite_path_rel).write_text("def test_ok():\n    assert 1 == 1\n", encoding="utf-8")
+    mutated = resolve_verify_tree_pack_statuses(runtime, repo_root=project)
+    assert len(mutated) == 1
+    assert mutated[0]["status"] == "mounted_unverified"
+    assert mutated[0]["manifest_sha256"] != expected_sha

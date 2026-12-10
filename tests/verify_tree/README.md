@@ -40,5 +40,7 @@ LOOPX_PRIVATE_VERIFY_TREES_DIR=/path/to/loopx-verify-trees pytest -q tests/verif
 When `LOOPX_PRIVATE_VERIFY_TREES_DIR` is set, the mount contract fails closed unless:
 
 1. The directory exists and is a valid Git repository checkout (reporting observed `HEAD` for provenance).
-2. `packs/loopx-core-deep/manifest.json` exists, parses as a valid JSON object matching `pack_id` and `tier`, and declares a non-empty list of existing suite files (verifying any declared per-suite SHA-256 checksums and reporting observed manifest SHA-256).
+2. `packs/loopx-core-deep/manifest.json` exists, parses as a valid JSON object matching `pack_id` and `tier`, and validates either:
+   - **`domain_verify_tree_pack_manifest_v1`**: explicit non-empty `suites` list with existing suite files (verifying any declared per-suite SHA-256 checksums and reporting raw manifest SHA-256), or
+   - **`domain_verify_tree_pack_manifest_v2`** (zero-conflict directory discovery): declares `suite_discovery` (`dir`, `pattern`, optional `allow_empty`) instead of a central `suites` array, discovers `*.py` suites and `_*.py` helpers strictly inside the pack boundary (failing closed on symlink escapes, unmatched `.py` files, or empty discovery unless `allow_empty: true`), and reports the canonical SHA-256 over the manifest and discovered files.
 3. If `pinned_revision` and/or `manifest_sha256` are explicitly set on the binding (e.g., in a release lockfile), `git rev-parse HEAD` and/or the manifest SHA-256 digest match those pins exactly.
