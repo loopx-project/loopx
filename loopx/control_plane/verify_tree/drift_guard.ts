@@ -10,6 +10,7 @@ import {
 } from "./pack_loopx.ts";
 import { verifyTreeCheckNodes } from "./types.ts";
 import type {
+  BenchmarkNode,
   DomainVerifyTreePack,
   DriftFinding,
   DriftReport,
@@ -17,9 +18,11 @@ import type {
   ExternalPackBinding,
   ExternalPackBindingResult,
   ExternalPullRequestSummary,
+  JourneyNode,
   LeafBindingLifecycle,
   LedgerCheckpointBinding,
   OpenPrRadarEntry,
+  SubsystemBranchNode,
   VerifierLeafBinding,
 } from "./types.ts";
 
@@ -142,6 +145,41 @@ function validateEfficiencyGate(
         edges.set(ownerId, targets);
       }
       targets.add(prereqId);
+    }
+  }
+}
+
+/** Cross-check known subsystem relationships after the graph builder resolves IDs. */
+function validateSubsystemLinks(
+  branches: readonly SubsystemBranchNode[],
+  parents: readonly (JourneyNode | BenchmarkNode)[],
+  kind: JourneyNode["kind"] | BenchmarkNode["kind"],
+  findings: DriftFinding[],
+): void {
+  const branchesByParent = new Map(parents.map((parent) => [
+    parent.id, new Set(parent.subsystemBranchIds),
+  ]));
+  const parentsByBranch = new Map(branches.map((branch) => [
+    branch.id, new Set(kind === "journey" ? branch.parentJourneyIds : branch.parentBenchmarkIds),
+  ]));
+  const brokenLink = (subject: string, message: string): void => {
+    findings.push({ code: "BROKEN_NODE_REF", severity: "error", subject, message });
+  };
+
+  for (const [branchId, listedParents] of parentsByBranch) {
+    for (const parentId of listedParents) {
+      if (branchesByParent.get(parentId)?.has(branchId) === false) {
+        brokenLink(branchId,
+          `Subsystem branch '${branchId}' lists ${kind} '${parentId}' as a parent, but that node does not list the branch.`);
+      }
+    }
+  }
+  for (const [parentId, listedBranches] of branchesByParent) {
+    for (const branchId of listedBranches) {
+      if (parentsByBranch.get(branchId)?.has(parentId) === false) {
+        brokenLink(parentId,
+          `VerifyTree ${kind} '${parentId}' lists subsystem branch '${branchId}', but that branch does not list the parent.`);
+      }
     }
   }
 }
@@ -934,6 +972,8 @@ export function evaluateVerifyTreeDrift(
     );
   }
 
+  validateSubsystemLinks(pack.subsystemBranches, pack.journeys, "journey", findings);
+  validateSubsystemLinks(pack.subsystemBranches, pack.benchmarks, "benchmark", findings);
   detectGraphCycles(edges, findings);
 
   let activeLeafCount = 0;
