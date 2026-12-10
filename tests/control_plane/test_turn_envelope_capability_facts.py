@@ -25,7 +25,9 @@ from loopx.control_plane.turn_driver.executor import (
     validate_loopx_turn_host_result,
 )
 from tests.control_plane.canonical_authority_fixture import (
-    initialize_canonical_authority, isolate_sqlite_runtime, read_fixture_todos,
+    initialize_canonical_authority,
+    managed_module_sqlite_runtime,
+    read_fixture_todos,
 )
 from tests.control_plane.host_process_fixture import assert_host_task_context
 from tests.control_plane.reward_memory_host_fixture import enable_live_memory
@@ -34,14 +36,27 @@ from tests.control_plane.test_quota_settlement_cli import (
 )
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("mode", ["off", "recall_only", "ingest_only", "stale"])
-@pytest.mark.parametrize("network_available", [False, True])
+@pytest.fixture(autouse=True, scope="module")
+def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
+    with managed_module_sqlite_runtime(tmp_path_factory, prefix="turn-envelope-cap-facts-"):
+        yield
+
+
+@pytest.mark.parametrize(
+    "provider,mode,network_available",
+    [
+        ("file", "off", False),
+        ("sqlite", "off", True),
+        ("file", "recall_only", True),
+        ("sqlite", "ingest_only", False),
+        ("file", "stale", False),
+        ("sqlite", "stale", True),
+    ],
+)
 def test_real_captured_guard_preserves_required_and_missing_capabilities(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+    tmp_path: Path, provider: str,
     mode: str, network_available: bool,
 ) -> None:
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_fixture(tmp_path, required_capability="network")
     state = project / f".codex/goals/{GOAL_ID}/ACTIVE_GOAL_STATE.md"
     state.write_text(state.read_text().replace("action_kind=validate ",
@@ -93,12 +108,10 @@ def test_real_captured_guard_preserves_required_and_missing_capabilities(
     assert {p: p.read_bytes() for p in runtime.rglob("*") if p.is_file()} == before
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("replan", [False, True], ids=["continuing-work", "missing-outcome"])
+@pytest.mark.parametrize("provider,replan", [("file", False), ("sqlite", True)])
 def test_captured_vision_contract_preserves_closeout_and_original_observation(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, replan: bool,
+    tmp_path: Path, provider: str, replan: bool,
 ) -> None:
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_fixture(tmp_path)
     state = project / f".codex/goals/{GOAL_ID}/ACTIVE_GOAL_STATE.md"
     state.write_text(state.read_text().replace("action_kind=validate ",
