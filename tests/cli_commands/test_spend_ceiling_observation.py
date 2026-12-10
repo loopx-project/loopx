@@ -532,3 +532,45 @@ def test_settle_rejects_an_amount_the_run_usage_does_not_match(tmp_path: Path) -
     assert "does not match the run's measured usage" in settled["error"]
     _, readback = _cli(tmp_path, root, ["spend-ceiling", "--goal-id", GOAL_ID])
     assert readback["outstanding_reserved"][0]["state"] == "reserved"
+
+def test_settled_run_outside_the_rule_window_releases_its_hold(tmp_path: Path) -> None:
+    rows = [_run("prior", ago=timedelta(hours=2), usage=_usage(input_tokens=10))]
+    root = _runtime(tmp_path, rows)
+    _configure(tmp_path, root, [{"amount": 100}])
+
+    rc, admitted = _cli(tmp_path, root, [
+        "spend-ceiling", "--goal-id", GOAL_ID, "--admit", "--request-id", "req-old",
+        "--launch-bound-amount", "50", "--launch-bound-unit", "tokens",
+        "--launch-bound-source", "host", "--launch-bound-readback-id", "rb-1",
+    ])
+    assert rc == 0, admitted
+    assert admitted["decision"]["headroom_before"] == 90
+
+    # The 50-token run lands only after its 24h window closed. The index holds
+    # the row, but no current rule window can ever count that spend.
+    index = root / "goals" / GOAL_ID / "runs" / "index.jsonl"
+    with index.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(_run(
+            "run-old", ago=timedelta(hours=25), usage=_usage(input_tokens=50))) + "\n")
+
+    rc, settled = _cli(tmp_path, root, [
+        "spend-ceiling", "--goal-id", GOAL_ID, "--settle", "--request-id", "req-old",
+        "--run-id", "run-old", "--actual-amount", "50",
+        "--terminal-evidence", "host run captured",
+    ])
+    assert rc == 0, settled
+    assert settled["reservation"]["usage_visible"] is True, settled
+
+    rc, preview = _cli(tmp_path, root, ["spend-ceiling", "--goal-id", GOAL_ID, "--preview"])
+    assert rc == 0, preview
+    assert preview["decision"]["headroom_before"] == 90
+
+    rc, follow_up = _cli(tmp_path, root, [
+        "spend-ceiling", "--goal-id", GOAL_ID, "--admit", "--request-id", "req-next",
+        "--launch-bound-amount", "70", "--launch-bound-unit", "tokens",
+        "--launch-bound-source", "host", "--launch-bound-readback-id", "rb-2",
+    ])
+    assert rc == 0, follow_up
+    assert follow_up["decision"]["decision"] == "admit", follow_up["decision"]
+    _, readback = _cli(tmp_path, root, ["spend-ceiling", "--goal-id", GOAL_ID])
+    assert [r["request_id"] for r in readback["outstanding_reserved"]] == ["req-next"]

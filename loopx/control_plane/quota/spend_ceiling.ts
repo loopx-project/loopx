@@ -184,7 +184,13 @@ function storedDecision(value: unknown, goal: string, agentId: string | null): S
  * Only run ids of pending settlements are tracked, so the payload stays
  * bounded; this pins settlement occupancy to the same run instead of the
  * aggregate window total. */
-type VisibleRunUsage = Record<string, Partial<Record<SpendUnit, number>>>;
+type RunWindowMembership = Partial<Record<SpendWindow, boolean>>;
+
+type VisibleRunUsageEntry = Partial<Record<SpendUnit, number>> & {
+  windows?: RunWindowMembership;
+};
+
+type VisibleRunUsage = Record<string, VisibleRunUsageEntry>;
 
 function visibleRunUsage(value: unknown): VisibleRunUsage {
   if (value == null) return {};
@@ -193,12 +199,21 @@ function visibleRunUsage(value: unknown): VisibleRunUsage {
   for (const [key, raw] of Object.entries(p)) {
     const runId = text(key, "run_id");
     const entry = requireJsonObject(raw, "visible run usage");
-    const amounts: Partial<Record<SpendUnit, number>> = {};
+    const amounts: VisibleRunUsageEntry = {};
     if (entry.tokens != null) {
       amounts.tokens = nonNegativeSpend(entry.tokens, "tokens", "run token usage");
     }
     if (entry.usd != null) {
       amounts.usd = nonNegativeSpend(entry.usd, "usd", "run cost usage");
+    }
+    if (entry.windows != null) {
+      const windows = requireJsonObject(entry.windows, "run window membership");
+      amounts.windows = {};
+      for (const [name, inside] of Object.entries(windows)) {
+        const w = windowOf(name);
+        if (typeof inside !== "boolean") fail("run window membership must be boolean");
+        amounts.windows[w] = inside;
+      }
     }
     out[runId] = amounts;
   }
@@ -213,35 +228,46 @@ function measuredAmount(usage: VisibleRunUsage, runId: string | null,
 }
 
 /** A settled reservation may release its hold only when one index view both
- * shows the run's row and already counts that usage in the scope total. Two
- * separate reads could let a row land after the total was measured: the run
- * would look visible while the aggregate still excludes it, and a hard ceiling
- * would admit work that total plus holds already exceeds. The observation and
- * the per-run view must therefore describe the same snapshot. */
+ * shows the run's row and already counts that usage in every rule total that
+ * still contains it. Two separate reads could let a row land after the total
+ * was measured: the run would look visible while the aggregate still excludes
+ * it, and a hard ceiling would admit work that total plus holds already
+ * exceeds. The observation and the per-run view must therefore describe the
+ * same snapshot. A run outside a rule's window is not part of that rule's
+ * total at all, so that rule imposes no requirement; keeping its hold would
+ * double-count spend the next launch can never observe. */
 function settlementCovered(r: Reservation, usage: VisibleRunUsage,
-  observations: SpendObservations): boolean {
+  observations: SpendObservations, rules: Rule[]): boolean {
   if (r.actual == null) return false;
   if (r.actual === 0) return true;
   const measured = measuredAmount(usage, r.run_id, r.unit);
   if (measured === null || measured !== r.actual) return false;
-  // A removed agent rule leaves the Goal observation, which still covers
-  // every run in the Goal, including this agent's.
-  const scopeObservation = observations[r.agent_id ?? ""] ?? observations[""] ?? null;
-  return scopeObservation !== null && scopeObservation.unit === r.unit
-    && scopeObservation.coverage === "complete"
-    && scopeObservation.observed >= r.actual;
+  const windows = r.run_id === null ? {} : (usage[r.run_id].windows ?? {});
+  // A removed agent rule leaves the Goal rule, which still covers every run
+  // in the Goal, including this agent's.
+  const sameUnit = applicableSpendRules(rules, r.agent_id)
+    .filter(rule => rule.unit === r.unit);
+  if (sameUnit.length === 0) return false;
+  return sameUnit.every(rule => {
+    if (windows[rule.window] === false) return true;
+    const scopeObservation = observations[rule.agent_id ?? ""];
+    return scopeObservation !== undefined && scopeObservation !== null
+      && scopeObservation.unit === r.unit
+      && scopeObservation.coverage === "complete"
+      && scopeObservation.observed >= r.actual!;
+  });
 }
 
 /** Settlement is the measurement commit point; a settled reservation releases
  * its hold only once its run's usage is visible in the same observation that
  * grades the next launch. Until then it keeps occupying headroom. */
 function confirmSettlements(store: Store, usage: VisibleRunUsage,
-  observations: SpendObservations): void {
+  observations: SpendObservations, rules: Rule[]): void {
   let released = false;
   for (const r of store.reservations) {
     if (r.usage_visible || r.actual == null) continue;
     if (r.state !== "settled" && r.state !== "breached") continue;
-    if (settlementCovered(r, usage, observations)) {
+    if (settlementCovered(r, usage, observations, rules)) {
       r.usage_visible = true;
       released = true;
     }
@@ -718,7 +744,7 @@ export async function manageSpendCeiling(p: JsonObject): Promise<JsonObject> {
         fail("observed spend was measured against an older settlement state; re-read and retry");
       }
       const observed = observations(p.observations, rules);
-      confirmSettlements(store, visibleRunUsage(p.visible_run_usage), observed);
+      confirmSettlements(store, visibleRunUsage(p.visible_run_usage), observed, store.rules);
       const units = new Set(rules.map(r => r.unit));
       const bound = launchBound(p.launch_bound, units.size === 1 ? [...units][0] : null);
       const decision = evaluateSpendDecision({
@@ -775,11 +801,12 @@ export async function manageSpendCeiling(p: JsonObject): Promise<JsonObject> {
         reservation.run_id = runId;
         reservation.actual = actual;
         reservation.terminal_evidence = evidence;
-        reservation.usage_visible = settlementCovered(reservation, usage, settleObservations);
+        reservation.usage_visible = settlementCovered(
+          reservation, usage, settleObservations, store.rules);
         reservation.state = reservation.bounded && actual > reservation.amount
           ? "breached" : "settled";
         if (reservation.usage_visible && !wasVisible) store.settlement_revision++;
-        confirmSettlements(store, usage, settleObservations);
+        confirmSettlements(store, usage, settleObservations, store.rules);
         if (reservation.state === "breached") {
           await atomicWriteJson(path, store);
           return {...projection(store, s), reservation: reservationView(reservation),

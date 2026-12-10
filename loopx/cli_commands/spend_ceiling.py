@@ -82,7 +82,7 @@ def _spend_snapshot(runtime_root: Path, goal_id: str) -> Any:
 
 def _observe_scope(
     snapshot: Any, runtime_root: Path, goal_id: str, unit: str, window: str,
-    agent_id: str | None = None,
+    agent_id: str | None = None, now: Any = None,
 ) -> dict[str, Any] | None:
     """Read one rule's own measured spend from an already loaded snapshot.
 
@@ -111,7 +111,7 @@ def _observe_scope(
     try:
         summary = build_usage_summary(
             {"runs": records}, parse_timestamp=parse_timestamp,
-            runtime_root=runtime_root,
+            runtime_root=runtime_root, now=now,
         )
     except (OSError, ValueError, UsageRowError):
         # A present but illegal usage row is an unmeasured row, never zero.
@@ -167,6 +167,7 @@ def _observed_for_rules(
 
 def _observe_for_rules(
     snapshot: Any, runtime_root: Path, goal_id: str, rules: list[dict[str, Any]],
+    now: Any = None,
 ) -> dict[str, dict[str, Any] | None]:
     """Derive every scope observation from one snapshot."""
     observations: dict[str, dict[str, Any] | None] = {}
@@ -177,46 +178,67 @@ def _observe_for_rules(
             continue
         observations[key] = _observe_scope(
             snapshot, runtime_root, goal_id, str(rule.get("unit")), str(rule.get("window")),
-            agent_id=str(agent_id) if agent_id is not None else None,
+            agent_id=str(agent_id) if agent_id is not None else None, now=now,
         )
     return observations
 
 
 def _visible_run_usage(
     runtime_root: Path, goal_id: str, tracked: dict[str, set[str]],
-) -> dict[str, dict[str, float]]:
+) -> dict[str, dict[str, Any]]:
     """Usage rows a fresh index snapshot already holds for tracked runs."""
-    return _visible_from_snapshot(_spend_snapshot(runtime_root, goal_id), tracked)
+    return _visible_from_snapshot(
+        _spend_snapshot(runtime_root, goal_id), tracked, set()
+    )
 
 
 def _observe_admission(
     runtime_root: Path, goal_id: str, rules: list[dict[str, Any]],
     tracked: dict[str, set[str]],
-) -> tuple[dict[str, dict[str, Any] | None], dict[str, dict[str, float]]]:
+) -> tuple[dict[str, dict[str, Any] | None], dict[str, dict[str, Any]]]:
     """One index view for both the window totals and pending settlements.
 
-    Grade and release from the same snapshot; a usage row that lands later
-    simply leaves the hold in place until the next consistent read.
+    Grade and release from the same snapshot and the same clock; a usage row
+    that lands later simply leaves the hold in place until the next
+    consistent read. Each window flag below is derived from the instant the
+    totals used, so a run cannot be "inside" one view and "outside" another.
     """
     snapshot = _spend_snapshot(runtime_root, goal_id)
+    current = now_utc()
+    windows = {
+        str(rule.get("window")) for rule in rules if rule.get("window")
+    }
     return (
-        _observe_for_rules(snapshot, runtime_root, goal_id, rules),
-        _visible_from_snapshot(snapshot, tracked),
+        _observe_for_rules(snapshot, runtime_root, goal_id, rules, now=current),
+        _visible_from_snapshot(snapshot, tracked, windows, now=current),
     )
 
 
 def _visible_from_snapshot(
-    snapshot: Any, tracked: dict[str, set[str]],
-) -> dict[str, dict[str, float]]:
+    snapshot: Any, tracked: dict[str, set[str]], windows: set[str],
+    now: Any = None,
+) -> dict[str, dict[str, Any]]:
     """Usage rows the loaded snapshot holds for tracked runs.
 
     A settled reservation releases headroom only once the run's own row is
     visible with the settled amount; until then the caller keeps the hold.
-    Only pending settlement run ids are tracked, so the payload stays bounded.
+    Each row also records whether it is still inside the rule windows the
+    totals were measured in: a run older than the window is not part of that
+    rule's total, so its hold must not keep occupying headroom forever. Only
+    pending settlement run ids are tracked, so the payload stays bounded.
     """
     if not tracked or snapshot is None or snapshot is _UNREADABLE_SNAPSHOT:
         return {}
-    visible: dict[str, dict[str, float]] = {}
+    from datetime import timedelta
+
+    current = now if now is not None else now_utc()
+    cutoffs = {
+        window: current - (
+            timedelta(hours=24) if window == "24h" else timedelta(days=7)
+        )
+        for window in windows
+    }
+    visible: dict[str, dict[str, Any]] = {}
     for record in snapshot.records:
         run_id = record.get("run_id")
         if not isinstance(run_id, str) or run_id not in tracked:
@@ -227,11 +249,19 @@ def _visible_from_snapshot(
             continue
         if sample is None:
             continue
-        amounts = visible.setdefault(run_id, {})
+        amounts: dict[str, Any] = visible.setdefault(run_id, {})
         if "tokens" in tracked[run_id]:
             amounts["tokens"] = float(sample.input_tokens + sample.output_tokens)
         if "usd" in tracked[run_id] and sample.cost_usd is not None:
             amounts["usd"] = float(sample.cost_usd)
+        generated_at = parse_timestamp(record.get("generated_at"))
+        if cutoffs and generated_at is not None:
+            # An unparseable timestamp leaves the window unmarked; the store
+            # then keeps the hold instead of assuming the run is out.
+            amounts["windows"] = {
+                window: generated_at >= cutoff
+                for window, cutoff in cutoffs.items()
+            }
     return visible
 
 

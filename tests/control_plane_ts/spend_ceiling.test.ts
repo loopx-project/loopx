@@ -315,6 +315,65 @@ test("a settled reservation keeps headroom until its run usage is visible", () =
   assert.deepEqual(outstanding.map(r => r.request_id), ["req-next"]);
 }));
 
+test("a settled run outside the rule window frees its hold", () => withRoot(async root => {
+  await manageSpendCeiling({
+    runtime_root: root, goal_id: goal, operation: "configure", execute: true,
+    unit: "tokens", mode: "hard", window: "24h", amount: 100,
+    owner_reference: "owner", expected_revision: 0,
+  });
+  const admitted = await manageSpendCeiling({
+    runtime_root: root, goal_id: goal, operation: "admit", request_id: "req-old",
+    observations: {"": {unit: "tokens", observed: 10, coverage: "complete"}},
+    launch_bound: {unit: "tokens", amount: 50, source: "host", readback_id: "r1"},
+  });
+  assert.equal((admitted.decision as Record<string, unknown>).headroom_before, 90);
+  // The run's row is in the index but older than the rule window, so the
+  // window total can never count it: its hold must stop occupying headroom.
+  const settled = await manageSpendCeiling({
+    runtime_root: root, goal_id: goal, operation: "settle", request_id: "req-old",
+    run_id: "run-old", actual_amount: 50, terminal_evidence: "host run captured",
+    observations: {"": {unit: "tokens", observed: 10, coverage: "complete"}},
+    visible_run_usage: {"run-old": {tokens: 50, windows: {"24h": false}}},
+  });
+  assert.equal((settled.reservation as Record<string, unknown>).usage_visible, true);
+  const preview = await manageSpendCeiling({
+    runtime_root: root, goal_id: goal, operation: "preview",
+    observations: {"": {unit: "tokens", observed: 10, coverage: "complete"}},
+  });
+  assert.equal((preview.decision as Record<string, unknown>).headroom_before, 90);
+  const followUp = await manageSpendCeiling({
+    runtime_root: root, goal_id: goal, operation: "admit", request_id: "req-next",
+    observations: {"": {unit: "tokens", observed: 10, coverage: "complete"}},
+    launch_bound: {unit: "tokens", amount: 70, source: "host", readback_id: "r2"},
+  });
+  assert.equal((followUp.decision as Record<string, unknown>).decision, "admit");
+  assert.equal((followUp.decision as Record<string, unknown>).headroom_before, 90);
+  // A run still inside the window keeps its hold until the same view already
+  // counts it: the row alone is not proof the total includes its spend.
+  const stillInside = await manageSpendCeiling({
+    runtime_root: root, goal_id: goal, operation: "settle", request_id: "req-next",
+    run_id: "run-next", actual_amount: 60, terminal_evidence: "host run captured",
+    observations: {"": {unit: "tokens", observed: 10, coverage: "complete"}},
+    visible_run_usage: {"run-next": {tokens: 60, windows: {"24h": true}}},
+  });
+  assert.equal((stillInside.reservation as Record<string, unknown>).usage_visible, false);
+  const lagging = await manageSpendCeiling({
+    runtime_root: root, goal_id: goal, operation: "preview",
+    observations: {"": {unit: "tokens", observed: 10, coverage: "complete"}},
+  });
+  // A settled hold counts the settled 60, not the original 70 bound.
+  assert.equal((lagging.decision as Record<string, unknown>).headroom_before, 30);
+  const caughtUp = await manageSpendCeiling({
+    runtime_root: root, goal_id: goal, operation: "preview",
+    observations: {"": {unit: "tokens", observed: 70, coverage: "complete"}},
+    visible_run_usage: {"run-next": {tokens: 60, windows: {"24h": true}}},
+  });
+  assert.equal((caughtUp.decision as Record<string, unknown>).headroom_before, 30);
+  const read = await manageSpendCeiling({runtime_root: root, goal_id: goal, operation: "read"});
+  assert.deepEqual((read.outstanding_reserved as Record<string, unknown>[]).map(r => r.request_id),
+    ["req-next"]);
+}));
+
 test("a stale observation cannot pair with a hold another request released", () => withRoot(async root => {
   await manageSpendCeiling({
     runtime_root: root, goal_id: goal, operation: "configure", execute: true,
