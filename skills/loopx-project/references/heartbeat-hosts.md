@@ -13,8 +13,10 @@ Use the activation packet for the already registered Goal/Agent. Bind its native
 conversation id from the current host's `ANTIGRAVITY_CONVERSATION_ID` (or the
 `<user_information>` `Conversation ID`), never another chat's title or the only
 registered lane: run `bind-agent-thread --goal-id <goal-id> --thread-id <conversation-id>
---host-surface agy --agent-id <agent-id> --with-agy-hooks --execute` and `sync-global`
-so `~/.gemini/config/hooks.json` points to the active `loopx` CLI and `--conversation-id`.
+--host-surface agy --agent-id <agent-id> --with-agy-hooks --with-agy-watchdog --execute`
+on macOS (omit `--with-agy-watchdog` on non-macOS) and `sync-global` so
+`~/.gemini/config/hooks.json` and `~/Library/LaunchAgents/com.loopx.agy-watchdog.<digest>.plist`
+point to the active `loopx` CLI and `--conversation-id`.
 
 For a fixed resident in-session patrol (default when bound in an active
 Antigravity App conversation), do not create a `sidecar.json` (`agentapi new-conversation`).

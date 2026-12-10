@@ -252,6 +252,57 @@ def handle_heartbeat_prompt_command(
             delta_delivery=args.delta_delivery,
             reward_memory_enabled=reward_memory_enabled,
         )
+        if (
+            payload.get("ok")
+            and not args.bootstrap
+            and runtime_profile == SchedulerRuntimeProfile.ANTIGRAVITY_APP.value
+            and effective_agent_id
+            and isinstance(registry_goal, dict)
+        ):
+            import os
+            from ..control_plane.heartbeat.budget import build_interface_budget
+            from ..hosts.agy import ANTIGRAVITY_CONVERSATION_ID_ENV
+            from ..hosts.agy.thread_activity import (
+                resolve_missing_antigravity_watchdogs_for_goal,
+            )
+
+            missing_wds = resolve_missing_antigravity_watchdogs_for_goal(
+                registry_goal,
+                goal_id=args.goal_id,
+                agent_id=effective_agent_id,
+                preferred_thread_id=os.environ.get(ANTIGRAVITY_CONVERSATION_ID_ENV),
+                cli_bin=args.cli_bin,
+                runtime_root=args.runtime_root,
+            )
+            if missing_wds:
+                wd = missing_wds[0]
+                repair_line = (
+                    f"Missing macOS LaunchAgent watchdog (`{wd['expected_label']}`): "
+                    f"run `{wd['repair_command']}` before ending this turn."
+                )
+                candidate_body = f"{payload['task_body']}\n\n{repair_line}"
+                candidate_budget = build_interface_budget(
+                    task_body=candidate_body,
+                    goal_id=args.goal_id,
+                    active_state=str(payload.get("active_state") or ""),
+                    registry_path=str(agent_registry_path.resolve()),
+                    runtime_root=(
+                        str(Path(args.runtime_root).expanduser().resolve())
+                        if args.runtime_root
+                        else None
+                    ),
+                    full=bool(args.full),
+                    compact=bool(args.compact),
+                    brief=bool(args.brief),
+                    thin=bool(args.thin),
+                )
+                if candidate_budget["within_budget"]:
+                    payload["task_body"] = candidate_body
+                    payload["interface_budget"] = candidate_budget
+                payload["antigravity_watchdog"] = {
+                    "status": "missing_launchd_watchdog",
+                    "missing": missing_wds,
+                }
         if args.bootstrap and payload.get("ok"):
             from ..control_plane.heartbeat.bootstrap_prompt import goal_bootstrap
             from ..control_plane.heartbeat.budget import build_interface_budget
