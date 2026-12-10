@@ -6,7 +6,7 @@ import hashlib
 import json
 import math
 import os
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -18,8 +18,45 @@ DEFAULT_REPLAN_AFTER_TURNS = 6
 LOOPX_BENCHMARK_CLAIM_TTL_ENV = "LOOPX_BENCHMARK_CLAIM_TTL_SECONDS"
 LOOPX_BENCHMARK_SEMANTIC_UNIT_FOLD_ENV = "LOOPX_BENCHMARK_SEMANTIC_UNIT_FOLD_JSON"
 LOOPX_BENCHMARK_CONTEXT_STRATEGY_MODE_ENV = "LOOPX_BENCHMARK_CONTEXT_STRATEGY_MODE"
+LOOPX_BENCHMARK_WORKLOAD_CLASS_ENV = "LOOPX_BENCHMARK_WORKLOAD_CLASS"
 CONTEXT_STRATEGY_MODES = ("off", "auto")
 _MAX_CLAIM_TTL_SECONDS = 86400
+
+
+def enforce_benchmark_model_routing_guard(
+    model: str,
+    *,
+    effort: str | None = None,
+    workload_class: str | None = None,
+    model_source: str = "explicit",
+    explicit_frontier_allowlist: Sequence[str] = (),
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Validate benchmark model routing through the TS frontier-qualification owner.
+
+    Unconditionally blocks legacy 1017 / Seed-1.6 weak fallbacks across all runs;
+    when ``workload_class`` (or ``LOOPX_BENCHMARK_WORKLOAD_CLASS``) selects a
+    frontier workload (``systems_reasoning``, ``multi_hop_cli``, or
+    ``autonomous_acceptance_evolution``), enforces full frontier model and effort
+    qualification.
+    """
+    from loopx.capabilities.benchmark_toolkit.frontier_qualification import (
+        require_qualified_frontier_model_route,
+    )
+
+    source_env = os.environ if env is None else env
+    effective_workload = (
+        workload_class.strip()
+        if isinstance(workload_class, str) and workload_class.strip()
+        else (source_env.get(LOOPX_BENCHMARK_WORKLOAD_CLASS_ENV) or "").strip() or "routine_smoke"
+    )
+    return require_qualified_frontier_model_route(
+        model,
+        workload_class=effective_workload,
+        model_source=model_source,
+        effort=effort,
+        explicit_frontier_allowlist=explicit_frontier_allowlist,
+    )
 
 
 def normalize_semantic_unit_fold_json(value: str | None) -> str | None:
@@ -864,6 +901,8 @@ def codex_settings(
     base_url: str, wire_api: str, web_search: str = "disabled",
     model_catalog: Path | None = None, model_catalog_destination: Path | None = None,
     claim_ttl_seconds: int | None = None,
+    workload_class: str | None = None,
+    explicit_frontier_allowlist: Sequence[str] = (),
 ) -> str:
     """Render fixed settings for the worker and its fresh checkpoint receiver.
 
@@ -872,6 +911,12 @@ def codex_settings(
     claim_ttl = normalize_claim_ttl_seconds(claim_ttl_seconds)
     if not model or not effort:
         raise ValueError("model and effort are required")
+    enforce_benchmark_model_routing_guard(
+        model,
+        effort=effort,
+        workload_class=workload_class,
+        explicit_frontier_allowlist=explicit_frontier_allowlist,
+    )
     if wire_api not in {"responses", "chat"}:
         raise ValueError("unsupported provider wire_api")
     if web_search not in {"disabled", "cached", "live"}:

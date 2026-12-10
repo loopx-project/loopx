@@ -1,0 +1,481 @@
+"""Python transport adapter for Stage-1D frontier-model routing guard, AcceptanceTree
+MetricNode step/token/duration efficiency receipts, and Stage-2 clean-slate readiness.
+
+All policy classification, Global Meta-Invariant `M1` degradation, and receipt
+digest computation live in the single TypeScript authority
+(`loopx/control_plane/capabilities/benchmark_frontier_qualification.ts`).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+from collections.abc import Mapping, Sequence
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from ...control_plane.effect_runtime import (
+    EffectRuntimeRejected,
+    effect_runtime_result,
+)
+from .cost_attribution import (
+    BenchmarkCostAttributionError,
+    DEFAULT_BENCHMARK_PRICING_CATALOG,
+    resolve_benchmark_pricing_model,
+)
+
+BENCHMARK_FRONTIER_QUALIFICATION_SCHEMA_VERSION = (
+    "loopx_frontier_model_qualification_v0"
+)
+ACCEPTANCE_METRIC_EFFICIENCY_RECEIPT_SCHEMA_VERSION = (
+    "loopx_acceptance_metric_efficiency_receipt_v0"
+)
+STAGE2_CLEAN_SLATE_READINESS_SCHEMA_VERSION = (
+    "loopx_stage2_clean_slate_readiness_v0"
+)
+STAGE2_PRIMITIVE_FRICTION_TEMPLATE_SCHEMA_VERSION = (
+    "loopx_stage2_primitive_friction_v0"
+)
+
+_IGNORED_SCAN_DIRS = frozenset(
+    {".git", ".hg", ".svn", ".venv", "venv", "node_modules", "__pycache__", ".mypy_cache", ".pytest_cache", ".ruff_cache"}
+)
+_BESPOKE_VERIFY_SCRIPT_PATTERNS = (
+    re.compile(r"(?:^|[-_])verify[-_]?tree(?:[-_.]|$)", re.IGNORECASE),
+    re.compile(r"(?:^|[-_])acceptance[-_]?tree(?:[-_.]|$)", re.IGNORECASE),
+    re.compile(r"(?:^|[-_])bespoke[-_]?(?:eval|judge|oracle|verify)(?:[-_.]|$)", re.IGNORECASE),
+    re.compile(r"(?:^|[-_])longmemeval[-_]?(?:verify|oracle|pack)(?:[-_.]|$)", re.IGNORECASE),
+    re.compile(r"(?:^|[-_])(?:triton|kernelbench)[-_]?(?:verify|oracle|pack)(?:[-_.]|$)", re.IGNORECASE),
+)
+_CLI_STEP_ITEM_TYPES = frozenset(
+    {"command_execution", "local_shell_call", "function_call", "custom_tool_call"}
+)
+
+
+class FrontierModelQualificationError(ValueError):
+    """Raised when a model route fails frontier evaluation qualification."""
+
+    def __init__(self, message: str, *, rejection_code: str, receipt: dict[str, Any]) -> None:
+        super().__init__(message)
+        self.rejection_code = rejection_code
+        self.receipt = receipt
+
+
+def _parse_iso_epoch_ms(value: object) -> float | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return None
+    return dt.timestamp() * 1000.0
+
+
+def _lookup_optional_underlying_model(model_id: str) -> str | None:
+    try:
+        entry = resolve_benchmark_pricing_model(
+            model_id, catalog=DEFAULT_BENCHMARK_PRICING_CATALOG
+        )
+    except BenchmarkCostAttributionError:
+        return None
+    underlying = entry.get("underlying_model")
+    return str(underlying) if isinstance(underlying, str) and underlying.strip() else None
+
+
+def qualify_frontier_model_route(
+    model_id: str,
+    *,
+    workload_class: str = "systems_reasoning",
+    model_source: str = "explicit",
+    effort: str | None = None,
+    underlying_model: str | None = None,
+    require_frontier: bool | None = None,
+    require_high_effort: bool = False,
+    explicit_frontier_allowlist: Sequence[str] = (),
+) -> dict[str, Any]:
+    """Qualify one evaluation/evolution model route through the TS control-plane owner."""
+    resolved_underlying = (
+        underlying_model
+        if underlying_model is not None
+        else _lookup_optional_underlying_model(model_id)
+    )
+    payload: dict[str, Any] = {
+        "model_id": model_id,
+        "underlying_model": resolved_underlying,
+        "workload_class": workload_class,
+        "model_source": model_source,
+        "effort": effort,
+        "require_high_effort": bool(require_high_effort),
+        "explicit_frontier_allowlist": list(explicit_frontier_allowlist),
+    }
+    if require_frontier is not None:
+        payload["require_frontier"] = bool(require_frontier)
+    try:
+        result = effect_runtime_result(
+            "benchmark.frontier_qualification",
+            {"operation": "qualify_model_route", "payload": payload},
+        )
+    except EffectRuntimeRejected as exc:
+        raise ValueError(str(exc)) from exc
+    if not isinstance(result, dict):
+        raise TypeError("frontier qualification returned a non-object payload")
+    return result
+
+
+def require_qualified_frontier_model_route(
+    model_id: str,
+    *,
+    workload_class: str = "systems_reasoning",
+    model_source: str = "explicit",
+    effort: str | None = None,
+    underlying_model: str | None = None,
+    require_frontier: bool | None = None,
+    require_high_effort: bool = False,
+    explicit_frontier_allowlist: Sequence[str] = (),
+) -> dict[str, Any]:
+    """Assert that a model route passes frontier qualification or fail closed."""
+    receipt = qualify_frontier_model_route(
+        model_id,
+        workload_class=workload_class,
+        model_source=model_source,
+        effort=effort,
+        underlying_model=underlying_model,
+        require_frontier=require_frontier,
+        require_high_effort=require_high_effort,
+        explicit_frontier_allowlist=explicit_frontier_allowlist,
+    )
+    if receipt.get("qualified") is not True:
+        code = str(receipt.get("rejection_code") or "frontier_model_unqualified")
+        reason = str(receipt.get("reason") or "Model route rejected by frontier policy.")
+        raise FrontierModelQualificationError(
+            f"{code}: {reason}",
+            rejection_code=code,
+            receipt=receipt,
+        )
+    return receipt
+
+
+def extract_codex_rollout_efficiency_metrics(
+    rollout_path: str | Path,
+    *,
+    fallback_duration_ms: float | None = None,
+) -> dict[str, Any]:
+    """Extract content-free CLI step count, token usage, and wall duration from a Codex JSONL rollout.
+
+    Supports both `codex exec --json` event streams (`item.completed` / `turn.completed`)
+    and persistent session rollouts (`response_item` / `event_msg` `token_count`).
+    """
+    path = Path(rollout_path)
+    if not path.is_file():
+        raise FileNotFoundError(f"Codex rollout file not found: {path}")
+
+    cli_steps = 0
+    sum_exec_input = 0
+    sum_exec_cached = 0
+    sum_exec_cache_write = 0
+    sum_exec_output = 0
+    sum_exec_reasoning = 0
+    saw_exec_turn_completed = False
+
+    latest_cumulative: dict[str, int] | None = None
+    first_ts_ms: float | None = None
+    last_ts_ms: float | None = None
+
+    with path.open("r", encoding="utf-8") as stream:
+        for raw_line in stream:
+            line = raw_line.strip()
+            if not line:
+                continue
+            event = json.loads(line)
+            if not isinstance(event, Mapping):
+                continue
+
+            ts_ms = _parse_iso_epoch_ms(event.get("timestamp"))
+            if ts_ms is not None:
+                if first_ts_ms is None or ts_ms < first_ts_ms:
+                    first_ts_ms = ts_ms
+                if last_ts_ms is None or ts_ms > last_ts_ms:
+                    last_ts_ms = ts_ms
+
+            ev_type = event.get("type")
+            if ev_type == "item.completed":
+                item = event.get("item")
+                if isinstance(item, Mapping) and item.get("type") in _CLI_STEP_ITEM_TYPES:
+                    cli_steps += 1
+            elif ev_type == "turn.completed":
+                usage = event.get("usage")
+                if isinstance(usage, Mapping):
+                    saw_exec_turn_completed = True
+                    sum_exec_input += int(usage.get("input_tokens") or 0)
+                    sum_exec_cached += int(usage.get("cached_input_tokens") or 0)
+                    sum_exec_cache_write += int(usage.get("cache_write_input_tokens") or 0)
+                    sum_exec_output += int(usage.get("output_tokens") or 0)
+                    sum_exec_reasoning += int(usage.get("reasoning_output_tokens") or 0)
+            elif ev_type == "response_item":
+                payload = event.get("payload")
+                if isinstance(payload, Mapping) and payload.get("type") in _CLI_STEP_ITEM_TYPES:
+                    cli_steps += 1
+            elif ev_type == "event_msg":
+                payload = event.get("payload")
+                if isinstance(payload, Mapping) and payload.get("type") == "token_count":
+                    info = payload.get("info")
+                    total_usage = info.get("total_token_usage") if isinstance(info, Mapping) else None
+                    if isinstance(total_usage, Mapping):
+                        latest_cumulative = {
+                            "input_tokens": int(total_usage.get("input_tokens") or 0),
+                            "cached_input_tokens": int(total_usage.get("cached_input_tokens") or 0),
+                            "cache_write_input_tokens": int(total_usage.get("cache_write_input_tokens") or 0),
+                            "output_tokens": int(total_usage.get("output_tokens") or 0),
+                            "reasoning_output_tokens": int(total_usage.get("reasoning_output_tokens") or 0),
+                            "total_tokens": int(
+                                total_usage.get("total_tokens")
+                                or (
+                                    int(total_usage.get("input_tokens") or 0)
+                                    + int(total_usage.get("output_tokens") or 0)
+                                )
+                            ),
+                        }
+
+    if latest_cumulative is not None:
+        input_tokens = latest_cumulative["input_tokens"]
+        cached_tokens = min(input_tokens, latest_cumulative["cached_input_tokens"])
+        cache_write_tokens = latest_cumulative["cache_write_input_tokens"]
+        output_tokens = latest_cumulative["output_tokens"]
+        reasoning_tokens = latest_cumulative["reasoning_output_tokens"]
+        total_tokens = max(input_tokens + output_tokens, latest_cumulative["total_tokens"])
+    elif saw_exec_turn_completed:
+        input_tokens = sum_exec_input
+        cached_tokens = min(input_tokens, sum_exec_cached)
+        cache_write_tokens = sum_exec_cache_write
+        output_tokens = sum_exec_output
+        reasoning_tokens = sum_exec_reasoning
+        total_tokens = input_tokens + output_tokens
+    else:
+        input_tokens = 0
+        cached_tokens = 0
+        cache_write_tokens = 0
+        output_tokens = 0
+        reasoning_tokens = 0
+        total_tokens = 0
+
+    if first_ts_ms is not None and last_ts_ms is not None and last_ts_ms >= first_ts_ms:
+        duration_ms = round(last_ts_ms - first_ts_ms, 3)
+    elif fallback_duration_ms is not None:
+        duration_ms = float(fallback_duration_ms)
+    else:
+        duration_ms = 0.0
+
+    return {
+        "cli_steps": cli_steps,
+        "input_tokens": input_tokens,
+        "cached_input_tokens": cached_tokens,
+        "cache_write_input_tokens": cache_write_tokens,
+        "output_tokens": output_tokens,
+        "reasoning_output_tokens": reasoning_tokens,
+        "total_tokens": total_tokens,
+        "duration_ms": duration_ms,
+    }
+
+
+def build_acceptance_metric_efficiency_receipt(
+    *,
+    metric_node_id: str,
+    metric: str,
+    unit: str,
+    higher_is_better: bool,
+    turn_index: int,
+    candidate_ref: str,
+    value: float,
+    efficiency: Mapping[str, Any] | None = None,
+    codex_rollout_path: str | Path | None = None,
+    fallback_duration_ms: float | None = None,
+    runner_strategy: str = "single_shot",
+    relative_variance: float | None = None,
+    prerequisite_gate_ids: Sequence[str] = (),
+    failing_gate_ids: Sequence[str] = (),
+    baseline_value: float | None = None,
+    previous_best_value: float | None = None,
+    recorded_at: str | None = None,
+) -> dict[str, Any]:
+    """Build a content-addressed AcceptanceTree MetricNode efficiency receipt via TS owner."""
+    if (efficiency is None) == (codex_rollout_path is None):
+        raise ValueError("Provide exactly one of efficiency mapping or codex_rollout_path")
+    resolved_efficiency = (
+        dict(efficiency)
+        if efficiency is not None
+        else extract_codex_rollout_efficiency_metrics(
+            codex_rollout_path, fallback_duration_ms=fallback_duration_ms  # type: ignore[arg-type]
+        )
+    )
+    ts_text = (
+        recorded_at
+        if recorded_at is not None
+        else datetime.now(timezone.utc).isoformat()
+    )
+    payload: dict[str, Any] = {
+        "metric_node_id": metric_node_id,
+        "metric": metric,
+        "unit": unit,
+        "higher_is_better": bool(higher_is_better),
+        "turn_index": turn_index,
+        "candidate_ref": candidate_ref,
+        "value": float(value),
+        "runner_strategy": runner_strategy,
+        "relative_variance": relative_variance,
+        "prerequisite_gate_ids": list(prerequisite_gate_ids),
+        "failing_gate_ids": list(failing_gate_ids),
+        "baseline_value": baseline_value,
+        "previous_best_value": previous_best_value,
+        "recorded_at": ts_text,
+        "efficiency": resolved_efficiency,
+    }
+    try:
+        result = effect_runtime_result(
+            "benchmark.frontier_qualification",
+            {"operation": "build_metric_efficiency_receipt", "payload": payload},
+        )
+    except EffectRuntimeRejected as exc:
+        raise ValueError(str(exc)) from exc
+    if not isinstance(result, dict):
+        raise TypeError("MetricNode efficiency receipt builder returned a non-object payload")
+    return result
+
+
+def scan_workspace_for_prebaked_clean_slate_state(
+    workspace: str | Path,
+    *,
+    max_files: int = 5000,
+) -> dict[str, Any]:
+    """Inspect a candidate Stage-2 target workspace for pre-baked bespoke scripts or trees."""
+    root = Path(workspace).expanduser().resolve()
+    if not root.is_dir():
+        raise NotADirectoryError(f"Workspace directory does not exist: {root}")
+
+    prebaked_scripts: list[str] = []
+    preseeded_tree = False
+
+    goals_dir = root / ".loopx" / "goals"
+    if goals_dir.is_dir():
+        for tree_file in sorted(goals_dir.glob("*/acceptance_tree*.json")):
+            preseeded_tree = True
+            prebaked_scripts.append(tree_file.relative_to(root).as_posix())
+
+    scanned = 0
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(
+            d for d in dirnames if d not in _IGNORED_SCAN_DIRS and not d.startswith(".loopx")
+        )
+        for fname in sorted(filenames):
+            scanned += 1
+            if scanned > max_files:
+                break
+            if any(pat.search(fname) for pat in _BESPOKE_VERIFY_SCRIPT_PATTERNS):
+                rel = (Path(dirpath) / fname).relative_to(root).as_posix()
+                prebaked_scripts.append(rel)
+        if scanned > max_files:
+            break
+
+    return {
+        "prebaked_bespoke_scripts": prebaked_scripts,
+        "preseeded_acceptance_tree_present": preseeded_tree,
+        "scanned_file_count": min(scanned, max_files),
+    }
+
+
+def audit_stage2_clean_slate_workspace(
+    *,
+    workspace: str | Path,
+    model_id: str,
+    workload_class: str,
+    goal_prompt: str,
+    effort: str | None = None,
+    model_source: str = "explicit",
+    underlying_model: str | None = None,
+    explicit_frontier_allowlist: Sequence[str] = (),
+    stage1_primitives: Mapping[str, bool] | None = None,
+) -> dict[str, Any]:
+    """Audit a Stage-2 clean-slate cold-start workspace and frontier model route."""
+    workspace_obs = scan_workspace_for_prebaked_clean_slate_state(workspace)
+    resolved_underlying = (
+        underlying_model
+        if underlying_model is not None
+        else _lookup_optional_underlying_model(model_id)
+    )
+    payload: dict[str, Any] = {
+        "workload_class": workload_class,
+        "goal_prompt": goal_prompt,
+        "model_id": model_id,
+        "underlying_model": resolved_underlying,
+        "model_source": model_source,
+        "effort": effort,
+        "explicit_frontier_allowlist": list(explicit_frontier_allowlist),
+        "workspace_observation": {
+            "prebaked_bespoke_scripts": workspace_obs["prebaked_bespoke_scripts"],
+            "preseeded_acceptance_tree_present": workspace_obs["preseeded_acceptance_tree_present"],
+        },
+    }
+    if stage1_primitives is not None:
+        payload["stage1_primitives"] = dict(stage1_primitives)
+    try:
+        result = effect_runtime_result(
+            "benchmark.frontier_qualification",
+            {"operation": "audit_clean_slate_readiness", "payload": payload},
+        )
+    except EffectRuntimeRejected as exc:
+        raise ValueError(str(exc)) from exc
+    if not isinstance(result, dict):
+        raise TypeError("Stage-2 clean-slate audit returned a non-object payload")
+    return result
+
+
+def render_frontier_model_qualification_markdown(payload: Mapping[str, Any]) -> str:
+    lines = [
+        "# Frontier Model Route Qualification",
+        "",
+        f"- qualified: `{payload.get('qualified')}`",
+        f"- model_id: `{payload.get('model_id')}`",
+        f"- workload_class: `{payload.get('workload_class')}`",
+        f"- frontier_family: `{payload.get('frontier_family')}`",
+    ]
+    if payload.get("rejection_code"):
+        lines.append(f"- rejection_code: `{payload.get('rejection_code')}`")
+    if payload.get("reason"):
+        lines.append(f"- reason: {payload.get('reason')}")
+    return "\n".join(lines) + "\n"
+
+
+def render_acceptance_metric_efficiency_markdown(payload: Mapping[str, Any]) -> str:
+    point = payload.get("metric_trajectory_point")
+    point_map = point if isinstance(point, Mapping) else {}
+    eff = point_map.get("efficiency")
+    eff_map = eff if isinstance(eff, Mapping) else {}
+    return (
+        "# AcceptanceTree MetricNode Efficiency Receipt\n\n"
+        f"- metric_node_id: `{payload.get('metric_node_id')}`\n"
+        f"- status: `{point_map.get('status')}`\n"
+        f"- ratchet_eligible: `{payload.get('ratchet_eligible')}`\n"
+        f"- value: `{point_map.get('value')} {payload.get('unit')}`\n"
+        f"- cli_steps: `{eff_map.get('cli_steps')}`\n"
+        f"- total_tokens: `{eff_map.get('total_tokens')}`\n"
+        f"- duration_ms: `{eff_map.get('duration_ms')}`\n"
+        f"- receipt_sha256: `{payload.get('receipt_sha256')}`\n"
+    )
+
+
+def render_stage2_clean_slate_markdown(payload: Mapping[str, Any]) -> str:
+    reasons = payload.get("blocking_reasons") or []
+    lines = [
+        "# Stage-2 Clean-Slate Readiness Audit",
+        "",
+        f"- ready: `{payload.get('ready')}`",
+        f"- workload_class: `{payload.get('workload_class')}`",
+        f"- blocking_reasons: `{reasons}`",
+    ]
+    return "\n".join(lines) + "\n"

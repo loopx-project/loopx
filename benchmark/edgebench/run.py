@@ -149,6 +149,17 @@ def main(argv=None):
     # Preserve the existing unique abbreviation after adding --managed-run-json.
     parser.add_argument("--model", "--m", required=True)
     parser.add_argument("--effort", choices=REASONING_EFFORTS, required=True)
+    parser.add_argument(
+        "--workload-class",
+        default=None,
+        help="Optional frontier model routing enforcement class validated by TS owner (always blocks legacy 1017/Seed-1.6 fallbacks)",
+    )
+    parser.add_argument(
+        "--allow-frontier-model",
+        action="append",
+        default=[],
+        help="Explicitly allowlist an additional frontier model slug when --workload-class requires frontier qualification",
+    )
     parser.add_argument("--provider-rate-limit-retry-seconds", type=int, default=0,
                         help="Host API gateway HTTP 429 retry window for new trials; "
                              "0 keeps pass-through behavior, e.g. 900 tolerates transient limits")
@@ -213,6 +224,14 @@ def main(argv=None):
             native_child_limit=args.native_child_limit,
             semantic_unit_fold_json=args.semantic_unit_fold_json,
             context_strategy_mode=args.context_strategy_mode,
+        )
+        from benchmark.runtime.codex import enforce_benchmark_model_routing_guard
+
+        enforce_benchmark_model_routing_guard(
+            args.model,
+            effort=args.effort,
+            workload_class=args.workload_class,
+            explicit_frontier_allowlist=args.allow_frontier_model,
         )
     except ValueError as error:
         parser.error(str(error))
