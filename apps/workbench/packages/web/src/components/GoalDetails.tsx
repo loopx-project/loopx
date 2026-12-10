@@ -58,6 +58,33 @@ export function reconcileOverviewAcceptanceTree(
   return liveSnapshot.tree;
 }
 
+export function mergeOverviewLiveTreeSnapshot(
+  prev: OverviewLiveTreeSnapshot | null,
+  targetGoalId: string,
+  incoming: AcceptanceTreeView | null,
+  options?: { allowClear?: boolean; floorRevision?: number | null },
+): OverviewLiveTreeSnapshot | null {
+  if (!incoming) {
+    if (options?.allowClear && prev?.goalId === targetGoalId) {
+      return null;
+    }
+    return prev;
+  }
+  if (
+    options?.floorRevision !== undefined &&
+    options.floorRevision !== null &&
+    incoming.revision <= options.floorRevision
+  ) {
+    return prev && prev.goalId === targetGoalId && prev.tree.revision > options.floorRevision
+      ? prev
+      : null;
+  }
+  if (prev && prev.goalId === targetGoalId && prev.tree.revision > incoming.revision) {
+    return prev;
+  }
+  return { goalId: targetGoalId, tree: incoming };
+}
+
 function GoalOverviewRead({
   token,
   goalId,
@@ -88,6 +115,8 @@ function GoalOverviewRead({
   goalIdRef.current = goalId;
   const parentContract = goal?.acceptance?.goalId === goalId ? goal.acceptance.contract : null;
   const parentNativeRevision = parentContract?.acceptanceTree?.revision ?? null;
+  const parentNativeRevisionRef = useRef<number | null>(parentNativeRevision);
+  parentNativeRevisionRef.current = parentNativeRevision;
   const parentTree = parentContract ? resolveAcceptanceTreeView(parentContract) : null;
   useEffect(() => {
     setGateError('');
@@ -138,7 +167,14 @@ function GoalOverviewRead({
       }
       const resolved = await resolveTreeOwnerGate(token, targetGoalId, decision, readback.providerRevision);
       if (goalIdRef.current !== targetGoalId) return;
-      if (resolved.contract?.acceptanceTree) setLiveTree({ goalId: targetGoalId, tree: resolved.contract.acceptanceTree });
+      const nextTree = resolved.contract?.acceptanceTree ?? null;
+      if (nextTree) {
+        setLiveTree(prev =>
+          mergeOverviewLiveTreeSnapshot(prev, targetGoalId, nextTree, {
+            floorRevision: parentNativeRevisionRef.current,
+          }),
+        );
+      }
       setRevision(v => v + 1);
       onMutated?.();
     } catch {
@@ -158,7 +194,14 @@ function GoalOverviewRead({
       const readback = await readAcceptance(token, targetGoalId);
       const ran = await runGoalAcceptanceTree(token, targetGoalId, readback.providerRevision, { run_mounted_packs: true });
       if (goalIdRef.current !== targetGoalId) return;
-      if (ran.contract?.acceptanceTree) setLiveTree({ goalId: targetGoalId, tree: ran.contract.acceptanceTree });
+      const nextTree = ran.contract?.acceptanceTree ?? null;
+      if (nextTree) {
+        setLiveTree(prev =>
+          mergeOverviewLiveTreeSnapshot(prev, targetGoalId, nextTree, {
+            floorRevision: parentNativeRevisionRef.current,
+          }),
+        );
+      }
       setRevision(v => v + 1);
       onMutated?.();
     } catch {
@@ -171,19 +214,18 @@ function GoalOverviewRead({
   const handleManualRefresh = () => {
     setRevision(value => value + 1);
     onRefresh?.();
-    if (liveTree && liveTree.goalId === goalId && !gateFlight.current) {
+    if ((liveTree && liveTree.goalId === goalId) || overviewTree) {
       const targetGoalId = goalId;
       void readAcceptance(token, targetGoalId)
         .then(readback => {
           if (goalIdRef.current !== targetGoalId) return;
           const fresh = readback.contract?.acceptanceTree ?? null;
-          setLiveTree(prev => {
-            if (!fresh) return null;
-            if (prev && prev.goalId === targetGoalId && prev.tree.revision > fresh.revision) {
-              return prev;
-            }
-            return { goalId: targetGoalId, tree: fresh };
-          });
+          setLiveTree(prev =>
+            mergeOverviewLiveTreeSnapshot(prev, targetGoalId, fresh, {
+              allowClear: true,
+              floorRevision: parentNativeRevisionRef.current,
+            }),
+          );
         })
         .catch(() => {});
     }

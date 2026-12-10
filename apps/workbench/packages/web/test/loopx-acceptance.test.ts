@@ -1017,6 +1017,212 @@ test('GoalDetails Overview first screen triggers one-click run-tree in place and
   }
 });
 
+test('GoalDetails Overview reconciles interleaved Refresh and delayed Run Tree responses monotonically without regressing displayed revision', async () => {
+  const { GoalDetails } = await import('../src/components/GoalDetails');
+  const { parseObservation } = await import('../src/loopx/acceptance');
+  const { t: tr } = await import('../src/i18n');
+  const saved = globalThis.fetch;
+  let renderer: ReactTestRenderer | undefined;
+
+  const makeTree = (revision: number, bestValue: number, candRef: string) => ({
+    schema_version: 'loopx_goal_acceptance_tree_v0',
+    goal_id: 'g-interleave',
+    revision,
+    digest: String(revision).repeat(64).slice(0, 64),
+    objective: 'Optimize throughput',
+    capability_profile: {
+      active_tier: 'default_on',
+      first_screen_mode: 'climbing_curve',
+      paired_abba_active: false,
+      out_of_tree_seal_active: false,
+      l4_stall_branching_active: false,
+      workspace_provider: 'local_git_worktree',
+    },
+    milestone_status: 'ratchet_promoted',
+    gates: [{ id: 'g-smoke', kind: 'gate', title: 'Unit smoke', tier: 'default_on', verdict: 'passed', threshold: null, check_argv: ['pytest', '-q'], counterexample_ref: null, sealed_holdout_ref: null, external_pack_id: null, added_by: 'cold_start' }],
+    metrics: [{
+      id: 'm-rps',
+      kind: 'metric',
+      title: 'Requests/sec',
+      metric: 'rps',
+      unit: 'req/s',
+      higher_is_better: true,
+      primary: true,
+      prerequisite_gate_ids: ['g-smoke'],
+      runner_strategy: 'single_shot',
+      sealed_holdout_ref: null,
+      ratchet: { baseline_value: 100, best_value: bestValue, best_candidate_ref: candRef, best_turn_index: revision, consecutive_stall_count: 0, l4_counterfactual_escalated: false },
+      history: [{
+        turn_index: revision,
+        candidate_ref: candRef,
+        value: bestValue,
+        status: 'promoted',
+        runner_strategy: 'single_shot',
+        recorded_at: '2026-12-10T17:00:00Z',
+        failing_gate_ids: [],
+      }],
+    }],
+    pending_owner_gate: null,
+  });
+
+  let resolveRefreshGet: ((resp: Response) => void) | null = null;
+  let resolveDelayedRunPost: ((resp: Response) => void) | null = null;
+  let goalAcceptanceGetCount = 0;
+  let runPostCount = 0;
+
+  globalThis.fetch = async (input, init) => {
+    const url = String(input);
+    if (url.includes('status.json')) {
+      return Response.json({
+        goal_filter: 'g-interleave',
+        attention_queue: {
+          items: [{
+            goal_id: 'g-interleave',
+            status: 'active',
+            activation_state: 'active',
+            user_todos: { items: [], open_count: 0, done_count: 0, total_count: 0 },
+            agent_todos: { items: [], open_count: 0, done_count: 0, total_count: 0 },
+          }],
+        },
+      });
+    }
+    if (init?.method === 'POST' && url.includes('goal-acceptance')) {
+      runPostCount += 1;
+      if (runPostCount === 1) {
+        // Seed an uncaught-up local liveTree at revision 2 (145 req/s) while parent stays at revision 1
+        return Response.json({
+          ok: true,
+          goal_id: 'g-interleave',
+          provider_revision: 'rev-2',
+          goal_acceptance_contract: { acceptance_tree: makeTree(2, 145, 'cand-2') },
+        });
+      }
+      if (runPostCount === 2) {
+        // Delayed run-tree response carrying revision 4 (240 req/s)
+        return new Promise<Response>(resolve => {
+          resolveDelayedRunPost = resolve;
+        });
+      }
+      // Subsequent unconflicted run advancing to revision 6 (285 req/s)
+      return Response.json({
+        ok: true,
+        goal_id: 'g-interleave',
+        provider_revision: 'rev-6',
+        goal_acceptance_contract: { acceptance_tree: makeTree(6, 285, 'cand-6') },
+      });
+    }
+    if (url.includes('goal-acceptance')) {
+      goalAcceptanceGetCount += 1;
+      if (goalAcceptanceGetCount === 2) {
+        // This GET came from clicking Refresh first: hold it until Run Tree starts, then return newer revision 5 (260 req/s)!
+        return new Promise<Response>(resolve => {
+          resolveRefreshGet = resolve;
+        });
+      }
+      return Response.json({
+        ok: true,
+        goal_id: 'g-interleave',
+        provider_revision: `rev-${goalAcceptanceGetCount}`,
+        goal_acceptance_contract: { acceptance_tree: makeTree(2, 145, 'cand-2') },
+      });
+    }
+    return Response.json({ proposals: [] });
+  };
+
+  try {
+    const goal: LoopxGoal = {
+      goalId: 'g-interleave',
+      title: 'Interleaved Overview Goal',
+      status: 'active',
+      activationState: 'active',
+      objective: 'Optimize throughput',
+      parentId: null,
+      agents: [],
+      lifecyclePhase: null,
+      updatedAt: null,
+      acceptance: parseObservation({
+        schema_version: 'goal_acceptance_observation_projection_v0',
+        goal_id: 'g-interleave',
+        coverage: 'partial',
+        goal_acceptance_contract: { acceptance_tree: makeTree(1, 100, 'base') },
+      }),
+    };
+    const boundThread = { id: 'th-int', status: 'idle', loopxInfo: { goalId: 'g-interleave', goalTitle: 'Interleaved Overview Goal' } } as never;
+
+    await act(async () => {
+      renderer = create(React.createElement(GoalDetails, {
+        token: 'tok',
+        goalId: 'g-interleave',
+        goal,
+        threads: [boundThread],
+        section: 'overview',
+        onBrowseFiles() {},
+      }));
+      await tick();
+    });
+
+    // Establish local liveTree at revision 2 (145 req/s) while parent remains at revision 1 (100 req/s)
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-testid': 'run-acceptance-tree-btn' }).props.onClick();
+      await tick();
+      await tick();
+    });
+    assert.equal(renderer!.root.findByProps({ className: 'acceptance-tree-curve' }).props['aria-label'], 'Requests/sec: 145 req/s');
+
+    // Step 1: Click Refresh first (GET #2 pending), then click Run Tree (GET #3 resolves immediately -> POST #2 pending)
+    const refreshBtn = renderer!.root.find(node => node.type === 'button' && node.children.includes(tr('loopx.goal.refresh')));
+    await act(async () => {
+      refreshBtn.props.onClick();
+      await tick();
+    });
+    assert.ok(resolveRefreshGet !== null);
+
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-testid': 'run-acceptance-tree-btn' }).props.onClick();
+      await tick();
+      await tick();
+    });
+    assert.ok(resolveDelayedRunPost !== null);
+
+    // Step 2: Refresh response arrives FIRST with newer revision 5 (260 req/s)
+    await act(async () => {
+      resolveRefreshGet!(Response.json({
+        ok: true,
+        goal_id: 'g-interleave',
+        provider_revision: 'rev-5',
+        goal_acceptance_contract: { acceptance_tree: makeTree(5, 260, 'cand-5') },
+      }));
+      await tick();
+      await tick();
+    });
+    assert.equal(renderer!.root.findByProps({ className: 'acceptance-tree-curve' }).props['aria-label'], 'Requests/sec: 260 req/s');
+
+    // Step 3: Delayed Run Tree response arrives SECOND carrying older revision 4 (240 req/s) -> MUST NOT overwrite revision 5!
+    await act(async () => {
+      resolveDelayedRunPost!(Response.json({
+        ok: true,
+        goal_id: 'g-interleave',
+        provider_revision: 'rev-4',
+        goal_acceptance_contract: { acceptance_tree: makeTree(4, 240, 'cand-4') },
+      }));
+      await tick();
+      await tick();
+    });
+    assert.equal(renderer!.root.findByProps({ className: 'acceptance-tree-curve' }).props['aria-label'], 'Requests/sec: 260 req/s');
+
+    // Step 4: Follow-up unconflicted same-Goal Run Tree advancing to revision 6 (285 req/s) succeeds normally!
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-testid': 'run-acceptance-tree-btn' }).props.onClick();
+      await tick();
+      await tick();
+    });
+    assert.equal(renderer!.root.findByProps({ className: 'acceptance-tree-curve' }).props['aria-label'], 'Requests/sec: 285 req/s');
+  } finally {
+    await act(async () => renderer?.unmount());
+    globalThis.fetch = saved;
+  }
+});
+
 function nodeText(node: unknown): string {
   if (typeof node === 'string' || typeof node === 'number') return String(node);
   if (!node || typeof node !== 'object') return '';
