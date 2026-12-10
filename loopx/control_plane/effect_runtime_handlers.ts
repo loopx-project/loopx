@@ -403,6 +403,8 @@ export function createEffectRuntimeHandlers(
     ["goal.source_session.turn_effect.gate", lazyHandler(() => import("./goals/source_session_lifetime.ts"), ({decideSourceTurnEffectGate}) => decideSourceTurnEffectGate)],
     ["goal.first_party_host_runtime.decide", lazyHandler(() => import("./goals/first_party_host_runtime.ts"), ({decideFirstPartyHostRuntime}) => decideFirstPartyHostRuntime)],
     ["goal.chat_session.lifecycle.decide", lazyHandler(() => import("./goals/chat_session_lifecycle.ts"), ({decideChatSessionLifecycle}) => decideChatSessionLifecycle)],
+    ["goal.artifact_lifecycle.project", lazyHandler(() => import("./goals/artifact_lifecycle_policy.ts"), ({projectGoalArtifactLifecycle}) => projectGoalArtifactLifecycle)],
+    ["goal.lifecycle_board.project", lazyHandler(() => import("./goals/artifact_lifecycle_policy.ts"), ({projectGlobalGoalLifecycleBoard}) => projectGlobalGoalLifecycleBoard)],
     ["goal.task.validation_plan", lazyHandler(() => import("./goals/task_validation_plan.ts"), ({canonicalTaskValidationPlan}) => canonicalTaskValidationPlan)],
     ["goal.task.creation_selection", lazyHandler(() => import("./goals/task_validation_plan.ts"), ({originalCreationTaskSelection}) => originalCreationTaskSelection)],
     ["goal.creation.execution.normalize", lazyHandler(() => import("./goals/creation_execution_review.ts"), ({normalizeGoalCreationExecution}) => normalizeGoalCreationExecution)],
