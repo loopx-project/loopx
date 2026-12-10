@@ -16,10 +16,10 @@ from pathlib import Path
 from . import __version__, doctor_git
 from .command_invocation import resolve_command_path
 from .control_plane.runtime.promotion_readiness import (
-    PROMOTION_READINESS_CLASSIFICATION,
-    PROMOTION_READINESS_RUNTIME_INDEX,
+    PROMOTION_READINESS_CLASSIFICATIONS as PROMOTION_READINESS_CLASSIFICATIONS,
+    add_promotion_readiness_freshness,
+    latest_promotion_readiness_event,
 )
-from .control_plane.runtime.time import chronology_key
 from .install_contract import (
     NO_CLONE_INSTALL_URL,
     local_install_command,
@@ -49,10 +49,6 @@ from .skill_install_readback import (
 )
 
 
-PROMOTION_READINESS_CLASSIFICATIONS = {
-    PROMOTION_READINESS_CLASSIFICATION,
-}
-PROMOTION_READINESS_FRESHNESS_HOURS = 24
 INSTALL_FRESHNESS_STALE_HOURS = 168
 RELEASE_ID_TIMESTAMP_RE = re.compile(r"^\d{8}T\d{6}Z$")
 REQUIRED_INSTALLED_SKILL_PHRASES = {
@@ -518,72 +514,6 @@ def build_install_freshness(
     }
 
 
-def parse_event_time(value: Any) -> datetime | None:
-    if not value:
-        return None
-    text = str(value).strip()
-    if not text:
-        return None
-    if text.endswith("Z"):
-        text = text[:-1] + "+00:00"
-    try:
-        parsed = datetime.fromisoformat(text)
-    except ValueError:
-        return None
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=timezone.utc)
-    return parsed.astimezone(timezone.utc)
-
-
-def add_promotion_readiness_freshness(
-    event: dict[str, Any],
-    *,
-    now: datetime | None = None,
-    freshness_hours: int = PROMOTION_READINESS_FRESHNESS_HOURS,
-) -> dict[str, Any]:
-    result = dict(event)
-    result["freshness_window_hours"] = freshness_hours
-    if not result.get("available"):
-        result.update(
-            {
-                "freshness_status": "missing",
-                "is_fresh": False,
-                "requires_readiness_run": True,
-                "age_seconds": None,
-                "age_hours": None,
-            }
-        )
-        return result
-
-    reference = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
-    generated_at = parse_event_time(result.get("generated_at"))
-    if generated_at is None:
-        result.update(
-            {
-                "freshness_status": "unknown",
-                "is_fresh": False,
-                "requires_readiness_run": True,
-                "age_seconds": None,
-                "age_hours": None,
-            }
-        )
-        return result
-
-    age_seconds = max(0, int((reference - generated_at).total_seconds()))
-    is_fresh = age_seconds <= freshness_hours * 3600
-    result.update(
-        {
-            "freshness_status": "fresh" if is_fresh else "stale",
-            "is_fresh": is_fresh,
-            "requires_readiness_run": not is_fresh,
-            "age_seconds": age_seconds,
-            "age_hours": round(age_seconds / 3600, 2),
-            "freshness_reference_time": reference.isoformat(),
-        }
-    )
-    return result
-
-
 def skill_has_required_phrases(skill_path: Path, phrases: tuple[str, ...]) -> bool:
     try:
         text = " ".join(skill_path.read_text(encoding="utf-8").split())
@@ -663,221 +593,6 @@ def optional_installation_script_check(
             else "not applicable: Python package installs do not include release installer scripts"
         ),
     }
-
-
-def _promotion_goal_segment(goal_id: object) -> str | None:
-    segment = str(goal_id or "").strip()
-    if not segment or segment in {".", ".."} or "/" in segment or "\\" in segment:
-        return None
-    return segment
-
-
-def _promotion_artifact_exists(
-    raw_path: object,
-    *,
-    extension: str,
-    runtime_root: Path,
-    goal_id: str | None,
-) -> bool:
-    """Stored path, or the same-named regular file copied into this goal's runs."""
-
-    text = str(raw_path or "")
-    path = Path(text)
-    # Path("") is ".", so a missing path still probes the working directory.
-    # That matches the previous ``Path(stored).exists()`` check.
-    if str(path):
-        try:
-            if path.exists():
-                return True
-        except (OSError, RuntimeError):
-            # A historical path can name an account that does not exist here.
-            # It is evidence of missing promotion output, not a doctor failure.
-            pass
-    segment = _promotion_goal_segment(goal_id)
-    stored = text.strip()
-    if segment is None or not stored:
-        return False
-    from .control_plane.quota.ledger_readback import relocated_run_artifact_path
-
-    runs_dir = runtime_root / "goals" / segment / "runs"
-    return relocated_run_artifact_path(runs_dir, segment, stored, extension) is not None
-
-
-_JSON_ESCAPABLE_CHARS = frozenset('"\\/\b\f\n\r\t')
-_GLOB_METACHARS = frozenset("*?[")
-
-
-def _legacy_promotion_readiness_indexes(
-    goals_dir: Path,
-    goal_id: str | None,
-) -> list[tuple[Path, str | None, str]]:
-    if goal_id:
-        if any(ch in _GLOB_METACHARS for ch in goal_id) or Path(goal_id).is_absolute():
-            return [
-                (path, path.parent.parent.name, "goal_run_history_legacy")
-                for path in goals_dir.glob(f"{goal_id}/runs/index.jsonl")
-            ]
-        candidate = goals_dir / goal_id / "runs" / "index.jsonl"
-        if _path_exists(candidate):
-            return [(candidate, candidate.parent.parent.name, "goal_run_history_legacy")]
-        return []
-
-    indexes: list[tuple[Path, str | None, str]] = []
-    try:
-        entries = os.scandir(goals_dir)
-    except OSError:
-        return indexes
-    with entries:
-        for entry in entries:
-            try:
-                if not entry.is_dir(follow_symlinks=True):
-                    continue
-            except OSError:
-                continue
-            candidate = Path(entry.path) / "runs" / "index.jsonl"
-            if _path_exists(candidate):
-                indexes.append((candidate, entry.name, "goal_run_history_legacy"))
-    return indexes
-
-
-def _scan_promotion_readiness_index(
-    index_path: Path,
-    *,
-    current_goal_id: str | None,
-    source: str,
-    runtime_root: Path,
-    classifications: set[str],
-) -> list[dict[str, Any]]:
-    # Sound RFC 8259 prefilter: any JSON string matching an ASCII classification
-    # token containing no JSON-escapable punctuation/control characters must
-    # contain either the literal token or a `\u` escape.
-    prefilter_tokens: tuple[str, ...] | None = None
-    if classifications and all(
-        tok and tok.isascii() and not any(ch in _JSON_ESCAPABLE_CHARS for ch in tok)
-        for tok in classifications
-    ):
-        prefilter_tokens = tuple(classifications)
-
-    matches: list[dict[str, Any]] = []
-    single_token = (
-        prefilter_tokens[0]
-        if prefilter_tokens is not None and len(prefilter_tokens) == 1
-        else None
-    )
-    try:
-        with index_path.open("r", encoding="utf-8") as handle:
-            for line in handle:
-                if single_token is not None:
-                    if single_token not in line and "\\u" not in line:
-                        continue
-                elif prefilter_tokens is not None:
-                    if "\\u" not in line and not any(tok in line for tok in prefilter_tokens):
-                        continue
-                if not line.strip():
-                    continue
-                try:
-                    item = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if not isinstance(item, dict):
-                    continue
-                classification = str(item.get("classification") or "")
-                if classification not in classifications:
-                    continue
-                # Legacy indexes live under goals/<id>/runs. A release-ledger row
-                # remaps only when its own goal id and path use that same shape.
-                remap_goal_id = current_goal_id or _promotion_goal_segment(item.get("goal_id"))
-                matches.append(
-                    {
-                        "available": True,
-                        "source": source,
-                        "goal_id": str(item.get("goal_id") or current_goal_id or "") or None,
-                        "generated_at": item.get("generated_at"),
-                        "classification": classification,
-                        "evidence_scope": item.get("evidence_scope") or (
-                            "goal_run_history" if current_goal_id else "runtime_release"
-                        ),
-                        "dashboard_readiness": item.get("dashboard_readiness"),
-                        "delivery_batch_scale": item.get("delivery_batch_scale"),
-                        "delivery_outcome": item.get("delivery_outcome"),
-                        "recommended_action": item.get("recommended_action"),
-                        "json_exists": _promotion_artifact_exists(
-                            item.get("json_path"),
-                            extension=".json",
-                            runtime_root=runtime_root,
-                            goal_id=remap_goal_id,
-                        ),
-                        "markdown_exists": _promotion_artifact_exists(
-                            item.get("markdown_path"),
-                            extension=".md",
-                            runtime_root=runtime_root,
-                            goal_id=remap_goal_id,
-                        ),
-                    }
-                )
-    except OSError:
-        return []
-    return matches
-
-
-def latest_promotion_readiness_event(runtime_root: Path, goal_id: str | None = None) -> dict[str, Any]:
-    goals_dir = runtime_root / "goals"
-    runtime_index = runtime_root / PROMOTION_READINESS_RUNTIME_INDEX
-    goals_exists = _path_exists(goals_dir)
-    runtime_index_is_file = _path_is_file(runtime_index)
-    if not goals_exists and not runtime_index_is_file:
-        return {
-            "available": False,
-            "runtime_root": str(runtime_root),
-            "reason": "promotion readiness ledger does not exist",
-        }
-
-    classifications = set(PROMOTION_READINESS_CLASSIFICATIONS)
-    runtime_matches: list[dict[str, Any]] = []
-    if runtime_index_is_file:
-        runtime_matches = _scan_promotion_readiness_index(
-            runtime_index,
-            current_goal_id=None,
-            source="runtime_release_ledger",
-            runtime_root=runtime_root,
-            classifications=classifications,
-        )
-
-    legacy_matches: list[dict[str, Any]] = []
-    if not runtime_matches and goals_exists:
-        for index_path, current_goal_id, source in _legacy_promotion_readiness_indexes(
-            goals_dir,
-            goal_id,
-        ):
-            legacy_matches.extend(
-                _scan_promotion_readiness_index(
-                    index_path,
-                    current_goal_id=current_goal_id,
-                    source=source,
-                    runtime_root=runtime_root,
-                    classifications=classifications,
-                )
-            )
-
-    matches = runtime_matches or legacy_matches
-    if not matches:
-        return {
-            "available": False,
-            "runtime_root": str(runtime_root),
-            "goal_id": goal_id,
-            "reason": (
-                f"no canary promotion readiness run found for `{goal_id}`"
-                if goal_id
-                else "no canary promotion readiness run found"
-            ),
-        }
-    matches.sort(
-        key=lambda item: chronology_key(item.get("generated_at")),
-        reverse=True,
-    )
-    latest = matches[0]
-    latest["runtime_root"] = str(runtime_root)
-    return latest
 
 
 def _oar_runtime_from_effect_readiness(

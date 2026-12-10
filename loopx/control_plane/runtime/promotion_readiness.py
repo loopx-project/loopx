@@ -1,10 +1,17 @@
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from datetime import datetime, timezone
+import json
+import os
 from pathlib import Path
 from typing import Any
 
+from .time import chronology_key
+
 PROMOTION_READINESS_CLASSIFICATION = "canary_promotion_readiness_smoke_group"
+PROMOTION_READINESS_CLASSIFICATIONS = {PROMOTION_READINESS_CLASSIFICATION}
+PROMOTION_READINESS_FRESHNESS_HOURS = 24
 PROMOTION_READINESS_DELIVERY_BATCH_SCALE = "multi_surface"
 PROMOTION_READINESS_DELIVERY_OUTCOME = "surface_only"
 PROMOTION_READINESS_RUNTIME_DIR = Path("release") / "promotion-readiness" / "runs"
@@ -27,6 +34,275 @@ PROMOTION_READINESS_WRITEBACK_COMMAND = (
     "python3 examples/canary/canary-promotion-readiness-smoke.py"
 )
 PROMOTION_READINESS_WARNING_MESSAGE = PROMOTION_READINESS_WRITEBACK_COMMAND
+
+
+def parse_event_time(value: Any) -> datetime | None:
+    if not value:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def add_promotion_readiness_freshness(
+    event: dict[str, Any],
+    *,
+    now: datetime | None = None,
+    freshness_hours: int = PROMOTION_READINESS_FRESHNESS_HOURS,
+) -> dict[str, Any]:
+    result = dict(event)
+    result["freshness_window_hours"] = freshness_hours
+    if not result.get("available"):
+        result.update(
+            {
+                "freshness_status": "missing",
+                "is_fresh": False,
+                "requires_readiness_run": True,
+                "age_seconds": None,
+                "age_hours": None,
+            }
+        )
+        return result
+
+    reference = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    generated_at = parse_event_time(result.get("generated_at"))
+    if generated_at is None:
+        result.update(
+            {
+                "freshness_status": "unknown",
+                "is_fresh": False,
+                "requires_readiness_run": True,
+                "age_seconds": None,
+                "age_hours": None,
+            }
+        )
+        return result
+
+    age_seconds = max(0, int((reference - generated_at).total_seconds()))
+    is_fresh = age_seconds <= freshness_hours * 3600
+    result.update(
+        {
+            "freshness_status": "fresh" if is_fresh else "stale",
+            "is_fresh": is_fresh,
+            "requires_readiness_run": not is_fresh,
+            "age_seconds": age_seconds,
+            "age_hours": round(age_seconds / 3600, 2),
+            "freshness_reference_time": reference.isoformat(),
+        }
+    )
+    return result
+
+
+def _promotion_goal_segment(goal_id: object) -> str | None:
+    segment = str(goal_id or "").strip()
+    if not segment or segment in {".", ".."} or "/" in segment or "\\" in segment:
+        return None
+    return segment
+
+
+def _promotion_artifact_exists(
+    raw_path: object,
+    *,
+    extension: str,
+    runtime_root: Path,
+    goal_id: str | None,
+) -> bool:
+    """Read an artifact file at its stored path or in the relocated goal runs."""
+
+    text = str(raw_path or "")
+    stored = text.strip()
+    if not stored:
+        return False
+    try:
+        if Path(text).is_file():
+            return True
+    except (OSError, RuntimeError):
+        # Historical paths sometimes name an account unavailable on this machine.
+        pass
+    segment = _promotion_goal_segment(goal_id)
+    if segment is None:
+        return False
+    from ..quota.ledger_readback import relocated_run_artifact_path
+
+    runs_dir = runtime_root / "goals" / segment / "runs"
+    return relocated_run_artifact_path(runs_dir, segment, stored, extension) is not None
+
+
+_JSON_ESCAPABLE_CHARS = frozenset('"\\/\b\f\n\r\t')
+_GLOB_METACHARS = frozenset("*?[")
+
+
+def _legacy_promotion_readiness_indexes(
+    goals_dir: Path,
+    goal_id: str | None,
+) -> list[tuple[Path, str]]:
+    if goal_id:
+        if any(ch in _GLOB_METACHARS for ch in goal_id) or Path(goal_id).is_absolute():
+            return [
+                (path, path.parent.parent.name)
+                for path in goals_dir.glob(f"{goal_id}/runs/index.jsonl")
+            ]
+        candidate = goals_dir / goal_id / "runs" / "index.jsonl"
+        if os.path.exists(candidate):
+            return [(candidate, candidate.parent.parent.name)]
+        return []
+
+    indexes: list[tuple[Path, str]] = []
+    try:
+        entries = os.scandir(goals_dir)
+    except OSError:
+        return indexes
+    with entries:
+        for entry in entries:
+            try:
+                if not entry.is_dir(follow_symlinks=True):
+                    continue
+            except OSError:
+                continue
+            candidate = Path(entry.path) / "runs" / "index.jsonl"
+            if os.path.exists(candidate):
+                indexes.append((candidate, entry.name))
+    return indexes
+
+
+def _promotion_readiness_rows(
+    index_path: Path, classifications: set[str]
+) -> Iterator[dict[str, Any]]:
+    # ASCII classification tokens without JSON-escapable characters must
+    # appear literally or contain a Unicode escape.
+    prefilter_tokens = None
+    if classifications and all(
+        token and token.isascii() and not any(char in _JSON_ESCAPABLE_CHARS for char in token)
+        for token in classifications
+    ):
+        prefilter_tokens = tuple(classifications)
+
+    single_token = (
+        prefilter_tokens[0]
+        if prefilter_tokens is not None and len(prefilter_tokens) == 1
+        else None
+    )
+    with index_path.open("r", encoding="utf-8") as handle:
+        for line in handle:
+            if single_token is not None:
+                if single_token not in line and "\\u" not in line:
+                    continue
+            elif prefilter_tokens is not None:
+                if "\\u" not in line and not any(token in line for token in prefilter_tokens):
+                    continue
+            if not line.strip():
+                continue
+            try:
+                item = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(item, dict) and str(item.get("classification") or "") in classifications:
+                yield item
+
+
+def _latest_promotion_readiness_row(
+    index_path: Path, classifications: set[str]
+) -> dict[str, Any] | None:
+    try:
+        # max, like the former stable sort, keeps the first row among equal keys.
+        return max(
+            _promotion_readiness_rows(index_path, classifications),
+            key=lambda row: chronology_key(row.get("generated_at")),
+            default=None,
+        )
+    except OSError:
+        # Do not use partial results from a ledger that failed mid-read.
+        return None
+
+
+def latest_promotion_readiness_event(
+    runtime_root: Path, goal_id: str | None = None
+) -> dict[str, Any]:
+    goals_dir = runtime_root / "goals"
+    runtime_index = runtime_root / PROMOTION_READINESS_RUNTIME_INDEX
+    goals_exists = os.path.exists(goals_dir)
+    runtime_index_is_file = os.path.isfile(runtime_index)
+    if not goals_exists and not runtime_index_is_file:
+        return {
+            "available": False,
+            "runtime_root": str(runtime_root),
+            "reason": "promotion readiness ledger does not exist",
+        }
+
+    classifications = set(PROMOTION_READINESS_CLASSIFICATIONS)
+    latest = (
+        _latest_promotion_readiness_row(runtime_index, classifications)
+        if runtime_index_is_file
+        else None
+    )
+    source = "runtime_release_ledger"
+    legacy_goal_id = None
+    if latest is None and goals_exists:
+        candidates = (
+            (row, index_goal_id)
+            for index_path, index_goal_id in _legacy_promotion_readiness_indexes(goals_dir, goal_id)
+            if (row := _latest_promotion_readiness_row(index_path, classifications)) is not None
+        )
+        legacy_winner = max(
+            candidates,
+            key=lambda candidate: chronology_key(candidate[0].get("generated_at")),
+            default=None,
+        )
+        if legacy_winner is not None:
+            latest, legacy_goal_id = legacy_winner
+            source = "goal_run_history_legacy"
+
+    if latest is None:
+        return {
+            "available": False,
+            "runtime_root": str(runtime_root),
+            "goal_id": goal_id,
+            "reason": (
+                f"no canary promotion readiness run found for `{goal_id}`"
+                if goal_id
+                else "no canary promotion readiness run found"
+            ),
+        }
+
+    # Artifact presence is readback about the winner, independent of its rank.
+    remap_goal_id = legacy_goal_id or _promotion_goal_segment(latest.get("goal_id"))
+    return {
+        "available": True,
+        "source": source,
+        "goal_id": str(latest.get("goal_id") or legacy_goal_id or "") or None,
+        "generated_at": latest.get("generated_at"),
+        "classification": str(latest.get("classification") or ""),
+        "evidence_scope": latest.get("evidence_scope") or (
+            "goal_run_history" if legacy_goal_id else "runtime_release"
+        ),
+        "dashboard_readiness": latest.get("dashboard_readiness"),
+        "delivery_batch_scale": latest.get("delivery_batch_scale"),
+        "delivery_outcome": latest.get("delivery_outcome"),
+        "recommended_action": latest.get("recommended_action"),
+        "json_exists": _promotion_artifact_exists(
+            latest.get("json_path"),
+            extension=".json",
+            runtime_root=runtime_root,
+            goal_id=remap_goal_id,
+        ),
+        "markdown_exists": _promotion_artifact_exists(
+            latest.get("markdown_path"),
+            extension=".md",
+            runtime_root=runtime_root,
+            goal_id=remap_goal_id,
+        ),
+        "runtime_root": str(runtime_root),
+    }
+
 
 ParseTimestamp = Callable[[Any], Any]
 FreshnessBuilder = Callable[[dict[str, Any]], dict[str, Any]]
