@@ -576,8 +576,8 @@ export function evaluateVerifyTreeDrift(
   const domainIds = new Set<string>();
   const sysIds = new Set<string>();
   const branchIds = new Set<string>();
-  const journeyIds = new Set<string>();
-  const benchmarkIds = new Set<string>();
+  const journeyDomains = new Map<string, string>();
+  const benchmarkDomains = new Map<string, string>();
   const edges = new Map<string, Set<string>>();
 
   const addEdge = (from: string, to: string): void => {
@@ -604,11 +604,11 @@ export function evaluateVerifyTreeDrift(
   }
   for (const journey of pack.journeys) {
     addUniqueId(journey.id, allNodeIds, findings, "journey");
-    journeyIds.add(journey.id);
+    journeyDomains.set(journey.id, journey.domainId);
   }
   for (const bench of pack.benchmarks) {
     addUniqueId(bench.id, allNodeIds, findings, "benchmark");
-    benchmarkIds.add(bench.id);
+    benchmarkDomains.set(bench.id, bench.domainId);
   }
 
   for (const domId of pack.rootOutcome.domainIds) {
@@ -624,26 +624,52 @@ export function evaluateVerifyTreeDrift(
     }
   }
 
+  // Record only domain edges that agree with the child's declared owner.
+  const rootDomainIds = new Set(pack.rootOutcome.domainIds);
   for (const domain of pack.domains) {
+    if (!rootDomainIds.has(domain.id)) {
+      findings.push({
+        code: "BROKEN_NODE_REF",
+        severity: "error",
+        subject: domain.id,
+        message: `Root outcome '${pack.rootOutcome.id}' does not list domain '${domain.id}'.`,
+      });
+    }
     for (const jId of domain.journeyIds) {
-      if (!journeyIds.has(jId)) {
+      const ownerId = journeyDomains.get(jId);
+      if (ownerId === undefined) {
         findings.push({
           code: "BROKEN_NODE_REF",
           severity: "error",
           subject: domain.id,
           message: `Domain '${domain.id}' references unknown journey '${jId}'.`,
         });
+      } else if (ownerId !== domain.id) {
+        findings.push({
+          code: "BROKEN_NODE_REF",
+          severity: "error",
+          subject: domain.id,
+          message: `Domain '${domain.id}' lists journey '${jId}', which declares domain '${ownerId}'.`,
+        });
       } else {
         addEdge(domain.id, jId);
       }
     }
     for (const bId of domain.benchmarkIds) {
-      if (!benchmarkIds.has(bId)) {
+      const ownerId = benchmarkDomains.get(bId);
+      if (ownerId === undefined) {
         findings.push({
           code: "BROKEN_NODE_REF",
           severity: "error",
           subject: domain.id,
           message: `Domain '${domain.id}' references unknown benchmark '${bId}'.`,
+        });
+      } else if (ownerId !== domain.id) {
+        findings.push({
+          code: "BROKEN_NODE_REF",
+          severity: "error",
+          subject: domain.id,
+          message: `Domain '${domain.id}' lists benchmark '${bId}', which declares domain '${ownerId}'.`,
         });
       } else {
         addEdge(domain.id, bId);
@@ -763,7 +789,7 @@ export function evaluateVerifyTreeDrift(
       branch.ledgerRefs,
     );
     for (const jId of branch.parentJourneyIds) {
-      if (!journeyIds.has(jId)) {
+      if (!journeyDomains.has(jId)) {
         findings.push({
           code: "BROKEN_NODE_REF",
           severity: "error",
@@ -773,7 +799,7 @@ export function evaluateVerifyTreeDrift(
       }
     }
     for (const bId of branch.parentBenchmarkIds) {
-      if (!benchmarkIds.has(bId)) {
+      if (!benchmarkDomains.has(bId)) {
         findings.push({
           code: "BROKEN_NODE_REF",
           severity: "error",
@@ -810,6 +836,13 @@ export function evaluateVerifyTreeDrift(
         severity: "error",
         subject: journey.id,
         message: `Journey '${journey.id}' references unknown domain '${journey.domainId}'.`,
+      });
+    } else if (!edges.get(journey.domainId)?.has(journey.id)) {
+      findings.push({
+        code: "BROKEN_NODE_REF",
+        severity: "error",
+        subject: journey.id,
+        message: `Domain '${journey.domainId}' does not list its journey '${journey.id}'.`,
       });
     }
     inspectNodeEvidence(
@@ -858,6 +891,13 @@ export function evaluateVerifyTreeDrift(
         severity: "error",
         subject: bench.id,
         message: `Benchmark '${bench.id}' references unknown domain '${bench.domainId}'.`,
+      });
+    } else if (!edges.get(bench.domainId)?.has(bench.id)) {
+      findings.push({
+        code: "BROKEN_NODE_REF",
+        severity: "error",
+        subject: bench.id,
+        message: `Domain '${bench.domainId}' does not list its benchmark '${bench.id}'.`,
       });
     }
     inspectNodeEvidence(bench.id, bench.counterexample, bench.leafBindings, undefined);

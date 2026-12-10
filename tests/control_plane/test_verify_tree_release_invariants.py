@@ -1389,10 +1389,20 @@ def test_domain_pack_tree_checks_manifest_binding_without_running_leaves(
         packId: id, packVersion: "1.0.0", zeroEgressRequired: true,
         rfcPair: ["example.en.md", "example.zh.md"],
         rootOutcome: {{ kind: "root_outcome", id: "root", statement: invariant,
-          metaInvariants: [], domainIds: ["domain"] }},
+          metaInvariants: [], domainIds: ["domain", "other"] }},
         domains: [{{ kind: "domain", id: "domain", title: invariant,
-          journeyIds: ["journey"], benchmarkIds: [] }}],
-        systemInvariants: [], subsystemBranches: [], benchmarks: [],
+          journeyIds: ["journey"], benchmarkIds: ["bench"] }},
+          {{ kind: "domain", id: "other", title: "Other domain", journeyIds: [], benchmarkIds: [] }}],
+        systemInvariants: [], subsystemBranches: [],
+        benchmarks: [{{ kind: "benchmark", id: "bench", domainId: "domain",
+          title: "Sample throughput", tier: "tier0_tier1_microbench", maturity: "planned_gap",
+          failureModesCovered: ["Throughput falls"], requiresSystemInvariants: [],
+          counterexample: "The throughput falls while behavior holds",
+          leafBindings: [{{ id: "benchmark-oracle", runner: "out_of_tree_oracle",
+            lifecycle: "active", path: "intentionally-absent/bench.json",
+            writeBoundaryIsolated: true, summary: "Out-of-tree benchmark oracle" }}],
+          efficiencyGate: {{ metricSummary: "Sample throughput", hardPrerequisiteIds: ["journey"],
+            onPrerequisiteFailure: "diagnostic_only" }} }}],
         journeys: [{{ kind: "journey", id: "journey", domainId: "domain",
           title: invariant, maturity: "planned_gap", productInvariants: [invariant],
           requiresSystemInvariants: [], counterexample: "The invariant fails",
@@ -1574,6 +1584,13 @@ def test_domain_pack_tree_checks_manifest_binding_without_running_leaves(
       }});
       assert.equal(calls, 1);
       assert.ok(!existsSync(workspacePath));
+      const detachedDomain = await runDomainPackOperator({{
+        ...privateInput, tree: {{ ...tree, rootOutcome: {{ ...tree.rootOutcome, domainIds: ["other"] }} }},
+      }}, externalHost);
+      assert.equal(detachedDomain.ok, false);
+      assert.ok(detachedDomain.findings.some((finding) =>
+        finding.code === "BROKEN_NODE_REF" && finding.subject === "domain"));
+      assert.equal(calls, 1);
       const unavailable = await runDomainPackOperator(privateInput, {{
         ...externalHost,
         qualification: {{
@@ -1621,12 +1638,8 @@ def test_domain_pack_tree_checks_manifest_binding_without_running_leaves(
         },
         "tree": {**request["tree"], "zeroEgressRequired": False},
     }
-    for value, exit_code, error_code in (
-        (request, 0, None),
-        (ledger_only, 1, "domain_verify_tree_zero_egress_required"),
-        (wrong_binding, 1, "domain_verify_tree_pack_id_mismatch"),
-        (bad_tree, 2, "invalid_domain_pack_validation_input"),
-    ):
+
+    def validate(value: dict[str, Any], exit_code: int) -> dict[str, Any]:
         result = subprocess.run(
             ["node", "--no-warnings", "--experimental-strip-types", str(cli)],
             input=json.dumps(value),
@@ -1638,5 +1651,31 @@ def test_domain_pack_tree_checks_manifest_binding_without_running_leaves(
         assert result.returncode == exit_code, result.stderr
         response = json.loads(result.stdout)
         assert response["ok"] is (exit_code == 0)
+        return response
+
+    for value, exit_code, error_code in (
+        (request, 0, None),
+        (ledger_only, 1, "domain_verify_tree_zero_egress_required"),
+        (wrong_binding, 1, "domain_verify_tree_pack_id_mismatch"),
+        (bad_tree, 2, "invalid_domain_pack_validation_input"),
+    ):
+        response = validate(value, exit_code)
         if error_code is not None:
             assert response["violations"][0]["code"] == error_code
+
+    tree = request["tree"]
+    primary, other = tree["domains"]
+    broken_membership = [
+        ("domain", tree | {"rootOutcome": tree["rootOutcome"] | {"domainIds": ["other"]}}),
+    ]
+    for field, node_id in (("journeyIds", "journey"), ("benchmarkIds", "bench")):
+        broken_membership.extend([
+            (node_id, tree | {"domains": [primary | {field: []}, other]}),
+            ("other", tree | {"domains": [primary, other | {field: [node_id]}]}),
+        ])
+    for subject, invalid_tree in broken_membership:
+        response = validate(request | {"tree": invalid_tree}, 1)
+        assert any(
+            item["code"] == "BROKEN_NODE_REF" and item["subject"] == subject
+            for item in response["findings"]
+        )
