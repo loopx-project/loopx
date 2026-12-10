@@ -250,13 +250,15 @@ def extract_turn_work_identity(request: Mapping[str, Any]) -> dict[str, Any]:
 
 def extract_turn_authority(
     request: Mapping[str, Any], *, include_session_lineage: bool = False,
+    allow_local_capture_reader: bool = True,
 ) -> dict[str, Any]:
     """Use the complete source; decode the old layout for historical input only."""
 
     try:
         checked = complete_turn_host_source(request, operation="host_dispatch_context",
                                         include_session_lineage=include_session_lineage,
-                                        include_model_context=True)
+                                        include_model_context=True,
+                                        allow_local_capture_reader=allow_local_capture_reader)
     except RuntimeError as exc:
         raise ValueError("complete Turn contract rejected") from exc
     if checked is not None:

@@ -496,7 +496,7 @@ def run_ark_ma_turn_host(
             )
         return remaining
 
-    authority = extract_turn_authority(request)
+    authority = extract_turn_authority(request, allow_local_capture_reader=False)
     lineage = turn_host_lineage(request)
     plan = request.get("session") or {}
     context_policy = plan.get("context_policy") or {}
@@ -629,6 +629,7 @@ def run_ark_ma_turn_host(
             policy=profile_payload,
             capture_id=str(request["turn_key"]),
             epoch=epoch,
+            remote_sandbox=True,
         )
     prompt_text = render_prompt(
         authority,

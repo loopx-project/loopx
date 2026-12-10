@@ -349,7 +349,12 @@ def execute_steward_turn(
         nonlocal managed_lease, managed_lease_request, managed_answer, host_usage
         host_usage = None
         current(None)
-        authority = as_mapping(extract_turn_authority(native_request))
+        authority = as_mapping(
+            extract_turn_authority(
+                native_request,
+                allow_local_capture_reader=not isinstance(adapter, ArkMaChatAdapter),
+            )
+        )
         # The checked envelope can select governance even on an ordinary managed
         # submission. Only the core replan validator owns this Todo-less result.
         dispatch_governance = governance_work or bool(
@@ -464,6 +469,7 @@ def execute_steward_turn(
                 capture_id=str(native_request["turn_key"]),
                 epoch=adapter.context_generation,
                 prune_root=maybe_prune_for_capture_location,
+                remote_sandbox=isinstance(adapter, ArkMaChatAdapter),
             )
         prompt = build_steward_turn_prompt(
             host,

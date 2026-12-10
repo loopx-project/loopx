@@ -246,7 +246,14 @@ def test_ark_ma_turn_host_lifecycle_delta_compaction_and_fail_closed_guards(tmp_
         "providers": ["custom-provider"],
     }
     assert len(client.created_sessions) == 1
-    assert "Turn request:" in client.sent_turns[0]["text"]
+    turn1_prompt = client.sent_turns[0]["text"]
+    assert "Turn request:" in turn1_prompt
+    assert "The private capture may be unreadable from sandboxed tools." in turn1_prompt
+    assert "remote managed sandbox cannot access control-plane host files" in turn1_prompt
+    assert '"sources_offloaded":true' not in turn1_prompt
+    assert '"context_read"' not in turn1_prompt
+    assert '"sources":[' in turn1_prompt
+    assert '"captured_decision":{' in turn1_prompt and '"sha256":' in turn1_prompt
 
     # Turn 2 resumes the same MA session -> uses compact same-epoch delta AND observes compaction.
     req2 = _build_captured_request(tmp_path, fixture, project, runtime, registry, tid="ma-t2", action="resume")
@@ -260,8 +267,13 @@ def test_ark_ma_turn_host_lifecycle_delta_compaction_and_fail_closed_guards(tmp_
     )
     assert res2["result_kind"] == "validated_progress"
     assert len(client.created_sessions) == 1
-    assert '"continuity_basis":"captured_file"' in client.sent_turns[1]["text"]
-    assert len(client.sent_turns[1]["text"].encode()) < len(client.sent_turns[0]["text"].encode())
+    turn2_prompt = client.sent_turns[1]["text"]
+    assert '"continuity_basis":"captured_file"' in turn2_prompt
+    assert len(turn2_prompt.encode()) < len(turn1_prompt.encode())
+    assert "remote managed sandbox cannot access control-plane host files" in turn2_prompt
+    assert "recovery.command" not in turn2_prompt
+    assert "detail_ref.context_read" not in turn2_prompt
+    assert '"recovery":{' not in turn2_prompt
 
     # Turn 3 after compaction observed in Turn 2 -> resets cleanly to full cold opening.
     req3 = _build_captured_request(tmp_path, fixture, project, runtime, registry, tid="ma-t3", action="resume")
@@ -274,7 +286,12 @@ def test_ark_ma_turn_host_lifecycle_delta_compaction_and_fail_closed_guards(tmp_
         client=client,
     )
     assert res3["result_kind"] == "validated_progress"
-    assert "Turn request:" in client.sent_turns[2]["text"]
+    turn3_prompt = client.sent_turns[2]["text"]
+    assert "Turn request:" in turn3_prompt
+    assert "remote managed sandbox cannot access control-plane host files" in turn3_prompt
+    assert '"sources_offloaded":true' not in turn3_prompt
+    assert '"sources":[' in turn3_prompt
+    assert '"captured_decision":{' in turn3_prompt and '"sha256":' in turn3_prompt
 
     # Profile drift on resume must fail closed.
     with pytest.raises(BuiltInHostError, match="profile changed"):
