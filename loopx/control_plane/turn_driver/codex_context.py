@@ -658,6 +658,14 @@ def _resolve_codex_context_hook_output(
     from .semantic_unit_hook import merge_semantic_unit_hook_output
 
     if name == "SessionStart" and recovery_needed and isinstance(recovery, dict) and recovery.get("command"):
+        continuation_text = _context_continuation_instructions(recovery["command"])
+        raw_recovery_text = (
+            "LoopX model-context baseline invalidated. Saved files remain available. "
+            + continuation_text
+            + CONTEXT_CAPTURE_SELECTION_GUIDANCE
+            + _NATIVE_CONTEXT_OUTPUT_GUIDANCE
+            + "If you choose to read an entire file: " + CONTEXT_CAPTURE_PAGE_GUIDANCE
+        )
         try:
             prefetch_hook = resolve_codex_context_epoch_prefetch_hook(
                 directory=directory,
@@ -668,25 +676,15 @@ def _resolve_codex_context_hook_output(
                 lock_ctx=_locked,
                 read_state_fn=_state,
                 save_state_fn=_save,
-                continuation_text=_context_continuation_instructions(recovery["command"]),
-                raw_guidance_text=(
-                    CONTEXT_CAPTURE_SELECTION_GUIDANCE
-                    + _NATIVE_CONTEXT_OUTPUT_GUIDANCE
-                    + "If you choose to read an entire file: "
-                    + CONTEXT_CAPTURE_PAGE_GUIDANCE
-                ),
+                continuation_text=continuation_text,
+                raw_recovery_text=raw_recovery_text,
             )
         except EffectRuntimeRejected:
             # An invalid optional prefetch must leave raw recovery reachable.
             prefetch_hook = None
         if prefetch_hook is not None:
             return merge_semantic_unit_hook_output(prefetch_hook, semantic_unit_output)
-        fallback_out: dict[str, Any] = {"hookSpecificOutput": {"hookEventName": name, "additionalContext":
-            "LoopX model-context baseline invalidated. Saved files remain available. "
-            + _context_continuation_instructions(recovery["command"])
-            + CONTEXT_CAPTURE_SELECTION_GUIDANCE
-            + _NATIVE_CONTEXT_OUTPUT_GUIDANCE
-            + "If you choose to read an entire file: " + CONTEXT_CAPTURE_PAGE_GUIDANCE}}
+        fallback_out = {"hookSpecificOutput": {"hookEventName": name, "additionalContext": raw_recovery_text}}
         return merge_semantic_unit_hook_output(fallback_out, semantic_unit_output)
     if semantic_unit_output is not None:
         return semantic_unit_output
