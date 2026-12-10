@@ -29,7 +29,8 @@ import {
   applyManagerEvent, applyOlderManagerHistoryPage, buildManagerTurnEventsPath,
   interruptManagerTurn, loadOlderManagerHistory, openManagerSession,
   readManagerCapabilities, readManagerSessionSnapshot, reconcileManagerSnapshot,
-  restoreTrustedOwnerProfile, sendManagerTurn, streamManagerEvents, switchManagerAgent,
+  restoreTrustedOwnerProfile, selectUnconfiguredStewardAutoRecovery, sendManagerTurn,
+  streamManagerEvents, switchManagerAgent,
   ManagerError, TRUSTED_OWNER_ENDPOINTS,
   type ManagerActiveTurn, type ManagerCapabilities, type ManagerEvent,
   type ManagerHistoryGap, type ManagerHistoryPage,
@@ -407,6 +408,7 @@ export function StewardConversation({
   const busy = sessionOpening || turn?.state === 'sending' || turn?.state === 'streaming' || turn?.state === 'stopping';
   const stoppable = turn?.state === 'streaming' || turn?.state === 'stopping';
 
+  const autoRecoveredRef = useRef(false);
   const recordOpenFailure = (cause: unknown, signal?: AbortSignal) => {
     setError(managerErrorText(cause, null));
     const failedAgent = (cause instanceof ManagerError && (cause.code === 'agent_endpoint_unavailable' || cause.code === 'manager_runtime_endpoint_unsupported'))
@@ -414,6 +416,34 @@ export function StewardConversation({
       : null;
     void readManagerCapabilities(token, failedAgent, signal).then(caps => {
       if (signal?.aborted || !caps) return;
+      const autoTarget = !autoRecoveredRef.current
+        ? selectUnconfiguredStewardAutoRecovery(cause, caps, selectedAgentRef.current)
+        : null;
+      if (autoTarget) {
+        autoRecoveredRef.current = true;
+        setError(null);
+        setCapabilities(null);
+        void openManagerSession(token, signal, autoTarget.agentId)
+          .then(({ sessionId: id, messages: history, activeTurn, historyPage: page }) => {
+            if (signal?.aborted) return;
+            selectedAgentRef.current = autoTarget.agentId;
+            sessionRef.current = id;
+            openedFor.current = token;
+            expandedOlderRef.current = false;
+            historyGapRef.current = null;
+            setSessionId(id);
+            setMessages(history);
+            updateHistoryPage(page);
+            setLoadOlderError(null);
+            if (activeTurn) attachActiveTurnRef.current(id, activeTurn);
+          })
+          .catch(retryCause => {
+            if (signal?.aborted) return;
+            setCapabilities(caps);
+            setError(managerErrorText(retryCause, caps));
+          });
+        return;
+      }
       setCapabilities(caps);
       setError(managerErrorText(cause, caps));
     }).catch(() => undefined);
@@ -445,6 +475,7 @@ export function StewardConversation({
       setLoadingOlder(false);
       setLoadOlderError(null);
       selectedAgentRef.current = undefined;
+      autoRecoveredRef.current = false;
       setDraft(''); updateNotes([]); setSelectionSheetText(null); setContextMenu(null); setError(null); setCapabilities(null);
       setMessages(deferSessionOpen ? [] : null);
       showTurn(null);
@@ -1448,6 +1479,7 @@ function parseUnavailableEndpoint(cause: ManagerError): { agentId: string; reaso
 
 function defaultAgentLabel(agentId: string): string {
   if (agentId === 'codex') return 'Codex';
+  if (agentId === 'antigravity') return 'Antigravity';
   if (agentId === 'claude-code') return 'Claude Code';
   if (agentId === 'kiro-cli') return 'Kiro CLI';
   return agentId;
