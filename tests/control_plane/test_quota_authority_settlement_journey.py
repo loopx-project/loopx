@@ -1430,6 +1430,69 @@ def test_claim_required_turn_settles_after_its_own_completion(tmp_path, provider
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_legacy_claim_required_second_generation_turn_settles_without_claim_lease_epoch(tmp_path, provider):
+    project, runtime, registry, _, _ = _source(
+        tmp_path, provider=provider, handoff_mode="hard_lease",
+        extra=f"claimed_by={cli.AGENT_ID}",
+    )
+    scope = ("--goal-id", cli.GOAL_ID, "--todo-id", cli.TODO_ID, "--agent-id", cli.AGENT_ID)
+    code, claim = cli._run_cli(registry, runtime, "todo", "claim", *scope,
+                               "--claimed-by", cli.AGENT_ID, cwd=project)
+    assert code == 0 and claim["ok"], claim
+    lease_scope = ("--goal-id", cli.GOAL_ID, "--todo-id", cli.TODO_ID)
+    code, inspected = cli._run_cli(registry, runtime, "task-lease", "inspect", *lease_scope, cwd=project)
+    assert code == 0 and inspected["active"], inspected
+    lease = inspected["lease"]
+    code, released = cli._run_cli(
+        registry, runtime, "task-lease", "release", *lease_scope,
+        "--owner", cli.AGENT_ID, "--idempotency-key", lease["idempotency_key"],
+        "--expected-version", str(lease["version"]), cwd=project,
+    )
+    assert code == 0 and released["released"], released
+
+    code, pending = _guard(project, runtime, registry)
+    assert code == 0 and pending["execution_preparation"]["state"] == "claim_required", pending
+    assert pending["execution_preparation"]["claim_lease_epoch"] == lease["lease_epoch"] + 1
+    code, second_claim = cli._run_cli(registry, runtime, "todo", "claim", *scope,
+                                      "--claimed-by", cli.AGENT_ID, cwd=project)
+    assert code == 0 and second_claim["ok"], second_claim
+    code, completed = cli._run_cli(registry, runtime, "todo", "complete", *scope,
+                                   "--turn-instance-id", cli.TURN_ID,
+                                   "--claim-operation-id", second_claim["claim_operation_id"],
+                                   "--evidence", "evidence:fixture-complete", cwd=project)
+    assert code == 0 and completed["ok"], completed
+
+    # Simulate an older runtime admission receipt without claim_lease_epoch in the
+    # goal rollout log (rollout-event-log.jsonl backs both file and sqlite providers).
+    log_path = rollout_event_log_path(runtime, cli.GOAL_ID)
+    rows = [json.loads(line) for line in log_path.read_bytes().splitlines() if line.strip()]
+    stripped = 0
+    for row in rows:
+        if row.get("event_kind") == "quota_should_run" and isinstance(row.get("details"), dict):
+            if "claim_lease_epoch" in row["details"]:
+                del row["details"]["claim_lease_epoch"]
+                stripped += 1
+    assert stripped == 1
+    log_path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+
+    readback = read_heartbeat_settlement(runtime, goal_id=cli.GOAL_ID, agent_id=cli.AGENT_ID,
+        todo_id=cli.TODO_ID, turn_instance_id=cli.TURN_ID, registry_path=registry)
+    assert readback is not None and readback.prepared_lease_required and readback.prepared_lease is None
+    assert readback.claim_lease_epoch is None
+
+    closeout = ("--settle-turn", "--settlement-receipt")
+    code, settled = _refresh(project, runtime, registry, *closeout)
+    assert code == 0 and settled["settlement_result"]["ok"], settled
+    assert settled["settlement_progress"]["state"] == "settled"
+    code, replay = _refresh(project, runtime, registry, *closeout)
+    assert code == 0 and replay["idempotent_replay"] and not replay["appended"], replay
+    assert cli._classification_count(runtime, "validated_progress") == 1
+    assert cli._spend_run_count(runtime) == 1
+    code, after = _guard(project, runtime, registry)
+    assert code == 0 and after.get("effective_action") != "unsettled_host_turn_recovery", after
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_claim_required_turn_cannot_borrow_another_turns_completion(tmp_path, provider):
     project, runtime, registry, _, _ = _source(
         tmp_path, provider=provider, handoff_mode="hard_lease",

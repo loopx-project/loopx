@@ -613,7 +613,7 @@ test("explicit pending recovery requires admitted work or verified partial settl
   });
 });
 
-test("legacy claim-only receipts project first-lease settlement authority", async () => {
+test("legacy claim-only receipts leave claim_lease_epoch undefined", async () => {
   const root = await fixture();
   try {
     const log = join(root, "goals", goalId, "rollout-event-log.jsonl");
@@ -626,7 +626,7 @@ test("legacy claim-only receipts project first-lease settlement authority", asyn
     });
     await writeFile(log, JSON.stringify(admission) + "\n");
     const result = await readQuotaSettlement(request(root));
-    assert.equal(result.claim_lease_epoch, 1);
+    assert.equal(result.claim_lease_epoch, undefined);
     assert.equal(result.prepared_lease, undefined);
   } finally {await rm(root, {recursive: true, force: true});}
 });

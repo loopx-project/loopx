@@ -88,8 +88,6 @@ import {
 import { refreshExternalDelivery } from "./refresh_external_delivery.ts";
 import { BLOCKED_WAIT_REQUEST_SCHEMA, prepareBlockedWait, RECEIPT_BOUND_WAIT_REQUEST_SCHEMA, projectReceiptBoundWait, isMonitorUnavailableWait } from "./blocked_wait.ts";
 import {nativeChildReportAdmission} from "../capabilities/native_child_admission.ts";
-import {leaseEpoch} from "../work_items/task_lease_record.ts";
-import {EffectiveAction} from "./effective_action.generated.ts";
 import {
   projectSemanticReplanGuard,
   SEMANTIC_REPLAN_GUARD_SCHEMA,
@@ -830,11 +828,9 @@ function admittedClaimLeaseEpoch(receipt: JsonObject | null, todoId: string | nu
 
   const epoch = facts.claim_lease_epoch;
   if (epoch === undefined) {
-    // Older claim-only receipts did not capture the preceding lease. They can
-    // settle a first-generation completion, whose predecessor is unambiguous.
-    return receipt?.status === EffectiveAction.NORMAL_RUN && facts.quota_command === "should-run" &&
-        facts.interaction_mode === "skip"
-      ? leaseEpoch(null) + 1 : null;
+    // Older claim-only receipts did not record claim_lease_epoch; leave it
+    // unprojected rather than assuming generation 1.
+    return null;
   }
   if (typeof epoch !== "number" || !Number.isSafeInteger(epoch) || epoch < 1) {
     throw new EffectRuntimeRequestError("Task claim admission has a malformed lease epoch", "malformed_settlement_state");

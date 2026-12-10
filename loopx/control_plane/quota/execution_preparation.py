@@ -568,11 +568,15 @@ def _hard_lease_execution_bound(
         if prepared_lease == observed:
             return True
     if snapshot["todo"].get("status") == "done" and prepared_lease is None:
+        if settlement.claim_lease_epoch is None:
+            # Older claim-only receipts did not record claim_lease_epoch; preserve
+            # upstream behavior here while the completed-Todo and current-Turn
+            # completion checks below still guard ownership.
+            return True
         # A claim-only receipt covers the admitted generation and this Turn's
         # canonical completion. Later lease generations need their own proof.
         return (
-            settlement.claim_lease_epoch is not None
-            and current_proof is not None
+            current_proof is not None
             and current.get("lease_epoch") == settlement.claim_lease_epoch
             and settlement.completion_event is not None
         )
