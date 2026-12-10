@@ -627,7 +627,14 @@ test("legacy claim-only receipts leave claim_lease_epoch undefined", async () =>
     await writeFile(log, JSON.stringify(admission) + "\n");
     const result = await readQuotaSettlement(request(root));
     assert.equal(result.claim_lease_epoch, undefined);
+    assert.equal(result.legacy_claim_only_admission, true);
     assert.equal(result.prepared_lease, undefined);
+
+    admission.details.delivery_allowed = true;
+    await writeFile(log, JSON.stringify(admission) + "\n");
+    const nonClaimOnly = await readQuotaSettlement(request(root));
+    assert.equal(nonClaimOnly.claim_lease_epoch, undefined);
+    assert.equal(nonClaimOnly.legacy_claim_only_admission, undefined);
   } finally {await rm(root, {recursive: true, force: true});}
 });
 

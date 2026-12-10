@@ -1478,7 +1478,10 @@ def test_legacy_claim_required_second_generation_turn_settles_without_claim_leas
     readback = read_heartbeat_settlement(runtime, goal_id=cli.GOAL_ID, agent_id=cli.AGENT_ID,
         todo_id=cli.TODO_ID, turn_instance_id=cli.TURN_ID, registry_path=registry)
     assert readback is not None and readback.prepared_lease_required and readback.prepared_lease is None
-    assert readback.claim_lease_epoch is None
+    assert readback.claim_lease_epoch is None and readback.legacy_claim_only_admission is True
+
+    code, recovery = _guard(project, runtime, registry)
+    assert code == 0 and recovery["effective_action"] == "unsettled_host_turn_recovery", recovery
 
     closeout = ("--settle-turn", "--settlement-receipt")
     code, settled = _refresh(project, runtime, registry, *closeout)
@@ -1490,6 +1493,45 @@ def test_legacy_claim_required_second_generation_turn_settles_without_claim_leas
     assert cli._spend_run_count(runtime) == 1
     code, after = _guard(project, runtime, registry)
     assert code == 0 and after.get("effective_action") != "unsettled_host_turn_recovery", after
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_claim_required_turn_rejects_later_lease_generation(tmp_path, provider):
+    project, runtime, registry, _, _ = _source(
+        tmp_path, provider=provider, handoff_mode="hard_lease",
+        extra=f"claimed_by={cli.AGENT_ID}",
+    )
+    code, pending = _guard(project, runtime, registry)
+    assert code == 0 and pending["execution_preparation"]["state"] == "claim_required", pending
+    assert pending["execution_preparation"]["claim_lease_epoch"] == 1
+    scope = ("--goal-id", cli.GOAL_ID, "--todo-id", cli.TODO_ID, "--agent-id", cli.AGENT_ID)
+    code, claim = cli._run_cli(registry, runtime, "todo", "claim", *scope,
+                               "--claimed-by", cli.AGENT_ID, cwd=project)
+    assert code == 0 and claim["ok"], claim
+    lease_scope = ("--goal-id", cli.GOAL_ID, "--todo-id", cli.TODO_ID)
+    code, inspected = cli._run_cli(registry, runtime, "task-lease", "inspect", *lease_scope, cwd=project)
+    assert code == 0 and inspected["active"], inspected
+    lease = inspected["lease"]
+    code, released = cli._run_cli(
+        registry, runtime, "task-lease", "release", *lease_scope,
+        "--owner", cli.AGENT_ID, "--idempotency-key", lease["idempotency_key"],
+        "--expected-version", str(lease["version"]), cwd=project,
+    )
+    assert code == 0 and released["released"], released
+
+    code, second_claim = cli._run_cli(registry, runtime, "todo", "claim", *scope,
+                                      "--claimed-by", cli.AGENT_ID, cwd=project)
+    assert code == 0 and second_claim["ok"], second_claim
+    code, completed = cli._run_cli(registry, runtime, "todo", "complete", *scope,
+                                   "--turn-instance-id", cli.TURN_ID,
+                                   "--claim-operation-id", second_claim["claim_operation_id"],
+                                   "--evidence", "evidence:fixture-complete", cwd=project)
+    assert code == 0 and completed["ok"], completed
+
+    code, denied = _refresh(project, runtime, registry, "--settle-turn", "--settlement-receipt")
+    assert code == 1 and denied["error_code"] == "refresh_task_lease_unavailable", denied
+    assert not denied["appended"]
+    assert cli._spend_run_count(runtime) == 0
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
