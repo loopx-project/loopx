@@ -6,6 +6,7 @@ from collections.abc import Callable, Sequence
 from typing import Any
 
 from ...cli_commands.lark_inbox import build_lark_operator_inbox_urgency_projector
+from ...control_plane.quota.effective_action import EffectiveAction
 from ...control_plane.runtime.time import timestamp_age_at_least
 from .steward_commands import native_command, native_goal_source
 from .steward_monitor_turns import (
@@ -264,7 +265,10 @@ def _submit_idle_material_review(
     cadence = guard.get("automation_cadence_readback") or {}
     if (cadence.get("eligibility") or {}).get("eligible_now") is False:
         return None
-    if guard.get("should_run") is not True or guard.get("effective_action") != "operator_inbox_material_review_due":
+    if (
+        guard.get("should_run") is not True
+        or guard.get("effective_action") != EffectiveAction.OPERATOR_INBOX_MATERIAL_REVIEW_DUE.value
+    ):
         return None
     lane = guard.get("work_lane_contract") or {}
     page_ref = lane.get("material_review_page_ref")

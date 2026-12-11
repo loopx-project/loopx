@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Protocol, cast
 
 from ...control_plane.goals.first_party_host_admission import FirstPartyHostRuntimeRejected
+from ...control_plane.quota.effective_action import EffectiveAction
 from ...file_lock import exclusive_file_lock
 from .steward_turn_common import (
     StewardTurnHostProtocol,
@@ -342,7 +343,7 @@ def _managed_work_lane_validator(
         route = as_mapping(plan.get("route"))
         identity = as_mapping(as_mapping(as_mapping(plan.get("transaction")).get("settlement_plan")).get("identity"))
         if (
-            route.get("effective_action") == "operator_inbox_material_review_due"
+            route.get("effective_action") == EffectiveAction.OPERATOR_INBOX_MATERIAL_REVIEW_DUE.value
             and not identity.get("todo_id")
             and identity.get("work_lane_obligation_id")
         ):
@@ -564,7 +565,7 @@ def execute_steward_turn(
         dispatch_work_lane = bool(
             managed_native
             and request.get("todo_id") is None
-            and authority.get("effective_action") == "operator_inbox_material_review_due"
+            and authority.get("effective_action") == EffectiveAction.OPERATOR_INBOX_MATERIAL_REVIEW_DUE.value
             and as_mapping(authority.get("_work_identity")).get("todo_id") == ""
         )
         dispatch_governance = governance_work or bool(
