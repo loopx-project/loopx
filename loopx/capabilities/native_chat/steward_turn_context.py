@@ -400,6 +400,7 @@ def build_steward_turn_prompt(
     steward_advancement: bool,
     report_context: str,
     deliver_model_input: Callable[[str, Mapping[str, object], str], str] | None = None,
+    remote_only_sandbox: bool | None = None,
 ) -> str:
     """Assemble the complete model prompt with portfolio context, reminders, and task criteria."""
     from ...control_plane.turn_driver.host_candidate import render_prompt
@@ -436,7 +437,12 @@ def build_steward_turn_prompt(
             actor.get("schema_version") == "loopx_managed_session_actor_v0"
             and not steward_advancement
         )
-        remote_ma_host = str(request.get("host") or "") == ARK_MA_HOST_KIND
+        is_ark_ma_host = str(request.get("host") or "") == ARK_MA_HOST_KIND
+        remote_ma_host = (
+            remote_only_sandbox
+            if remote_only_sandbox is not None
+            else is_ark_ma_host
+        )
         from ...control_plane.turn_driver.workflow_skills import discover_turn_workflow_skills
 
         prompt = str(
@@ -446,7 +452,7 @@ def build_steward_turn_prompt(
                 deliver_model_input=deliver_model_input if single_goal_managed else None,
                 inline_provenance_note=remote_ma_host,
                 detail_read_instruction=ARK_MA_REMOTE_DETAIL_READ_INSTRUCTION if remote_ma_host else None,
-                workflow_skills=discover_turn_workflow_skills() if remote_ma_host else None,
+                workflow_skills=discover_turn_workflow_skills() if is_ark_ma_host else None,
             )
         )
         if not single_goal_managed:

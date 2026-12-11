@@ -13,8 +13,8 @@
 
 归属仍是现有 Dashboard 状态读取与展示边界：
 [chat/status_api.py](../../../loopx/chat/status_api.py)、
-[workspace-progressive-status.ts](../../../apps/presentation/dashboard/src/data/workspace-progressive-status.ts)
-和 [i18n.tsx](../../../apps/presentation/dashboard/src/features/personal-workspace/i18n.tsx)。
+[workspace-progressive-status.ts](../../../deprecated/dashboard/src/data/workspace-progressive-status.ts)
+和 [i18n.tsx](../../../deprecated/dashboard/src/features/personal-workspace/i18n.tsx)。
 复用 [Effect runtime](../../../loopx/control_plane/effect_runtime.py) 的类型及诊断码；
 没有新增 capability、provider、扩展、通用错误框架或第二套运行时规则。
 前瞻整理仅是该 API 边界内的私有分类函数，不顺带重构状态投影或重试机制。

@@ -280,3 +280,47 @@ test("decision history groups by declared question, never title, after time filt
   assert.deepEqual(groupExploreTimelineDecisions(timeline, 1), []);
   assert.equal(view.nodes.find(node => node.id === "a")!.latest.status, "open", "Presentation never changes the state owner");
 });
+
+test("cross-result_id explicit supersedes moves older refuted findings to node revisions and breaks cycles in append order", () => {
+  const nodeEvt = event({event_id: "n1", result_id: "node-a", title: "Kernel Node"});
+  const oldRefuted = event({
+    event_id: "ev-old-v1",
+    event_kind: "finding",
+    result_id: "finding-v1",
+    node_id: "node-a",
+    status: "refuted",
+    evidence_refs: ["artifact:v1-fail"],
+  });
+  const newConfirmed = event({
+    event_id: "ev-new-v2",
+    event_kind: "finding",
+    result_id: "finding-v2",
+    node_id: "node-a",
+    supersedes: "ev-old-v1",
+    status: "confirmed",
+    evidence_refs: ["artifact:v2-pass"],
+  });
+  const viewByEvent = projectExploreHistory([nodeEvt, oldRefuted, newConfirmed], goal);
+  assert.deepEqual(viewByEvent.findings.map(f => f.event_id), ["ev-new-v2"]);
+  assert.deepEqual(viewByEvent.nodes[0]!.findings.map(f => f.event_id), ["ev-new-v2"]);
+  assert.deepEqual(
+    viewByEvent.nodes[0]!.revisions.filter(r => r.event_kind === "finding").map(r => r.event_id),
+    ["ev-old-v1"],
+  );
+
+  // Explicit supersedes targeting result_id across multiple revisions of the old result_id
+  const oldRev2 = {...oldRefuted, event_id: "ev-old-v1b", evidence_refs: ["artifact:v1b-fail"]};
+  const newByResultId = {...newConfirmed, supersedes: "finding-v1"};
+  const viewByResult = projectExploreHistory([nodeEvt, oldRefuted, oldRev2, newByResultId], goal);
+  assert.deepEqual(viewByResult.findings.map(f => f.event_id), ["ev-new-v2"]);
+  assert.deepEqual(
+    viewByResult.nodes[0]!.revisions.filter(r => r.event_kind === "finding").map(r => r.event_id),
+    ["ev-old-v1", "ev-old-v1b"],
+  );
+
+  // Cycle safety: later appended finding remains unsuperseded survivor
+  const cycA = event({event_id: "cyc-a", event_kind: "finding", result_id: "ra", node_id: "node-a", supersedes: "cyc-b", status: "refuted"});
+  const cycB = event({event_id: "cyc-b", event_kind: "finding", result_id: "rb", node_id: "node-a", supersedes: "cyc-a", status: "confirmed"});
+  const viewCycle = projectExploreHistory([nodeEvt, cycA, cycB], goal);
+  assert.deepEqual(viewCycle.findings.map(f => f.event_id), ["cyc-b"]);
+});
