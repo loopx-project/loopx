@@ -6,6 +6,8 @@ from pathlib import Path
 import threading
 from typing import Any
 
+import pytest
+
 from loopx.extensions.lark.managed_session_reports import (
     LARK_DELIVERY_RECEIPT_FILENAME,
     deliver_managed_session_report_to_lark,
@@ -333,3 +335,142 @@ def test_managed_session_reports_publish_delivers_to_lark_outside_controller_loc
     # Subsequent replay reuses lark-delivery.json with ZERO extra Lark sends.
     assert reports.publish("s1", window) is True
     assert sender_calls["count"] == 2
+
+
+@pytest.mark.parametrize("work_kind", ["report", "scheduled_task"])
+def test_report_and_scheduled_turns_install_non_preempting_inbox_projector(
+    tmp_path: Path, monkeypatch, work_kind: str
+) -> None:
+    """Frozen periodic reports and scheduled tasks must not be preempted by blocking_work_lane inbox items."""
+    import inspect
+    from loopx.capabilities.native_chat import steward_turn_execution as ste
+
+    # Verify the execution wiring directly passes allowed_reply_routes=() and
+    # defer_material_review_preemption=True for report and scheduled_task work kinds.
+    captured_projector_kwargs: list[dict[str, Any]] = []
+    captured_turn_call_kwargs: list[dict[str, Any]] = []
+    sentinel_projector = object()
+
+    def fake_build_projector(**kwargs: Any):
+        captured_projector_kwargs.append(dict(kwargs))
+        return sentinel_projector
+
+    def fake_handle_turn_command(_args, **kwargs: Any):
+        captured_turn_call_kwargs.append(dict(kwargs))
+        kwargs["print_payload"](
+            {
+                "ok": True,
+                "status": "stopped",
+                "result_kind": "wait",
+                "effects": {"host_invoked": False, "state_written": False, "quota_spent": False},
+            }
+        )
+
+    monkeypatch.setattr(
+        "loopx.cli_commands.lark_inbox.build_lark_operator_inbox_urgency_projector",
+        fake_build_projector,
+    )
+    monkeypatch.setattr("loopx.cli_commands.turn.handle_turn_command", fake_handle_turn_command)
+    monkeypatch.setattr(
+        "loopx.capabilities.native_chat.steward_commands.native_goal_source",
+        lambda _ctrl, _gid: (tmp_path / "registry.json", tmp_path / "runtime"),
+    )
+    monkeypatch.setattr(
+        "loopx.capabilities.native_chat.steward_commands.native_command",
+        lambda *_a, **_kw: {"ok": True, "todo": {"todo_id": "todo_report_1", "status": "open"}},
+    )
+    monkeypatch.setattr(
+        "loopx.capabilities.native_chat.steward_reports.report_service",
+        lambda _ctrl, _actor: (
+            type(
+                "_Reports",
+                (),
+                {
+                    "prepare": lambda self, *_a, **_kw: "",
+                    "freeze": lambda self, *_a, **_kw: None,
+                    "current_window": lambda self, *_a, **_kw: (None, None),
+                    "publish": lambda self, *_a, **_kw: False,
+                },
+            )(),
+            "s1",
+        ),
+    )
+
+    from loopx.capabilities.native_chat.codex_adapter import CodexAppServerAdapter
+
+    class _FakeAdapter(CodexAppServerAdapter):
+        def __init__(self):
+            self.session = type(
+                "_Sess",
+                (),
+                {"thread_id": "th-1", "context_generation": "gen-1", "_launch_guard": None},
+            )()
+
+    req = {
+        "work_kind": work_kind,
+        "host": "codex-app-server",
+        "turn_instance_id": f"managed-session.{work_kind}.1",
+        "todo_id": "todo_report_1",
+        "actor": {
+            "schema_version": "loopx_managed_session_actor_v0",
+            "goal_id": "g1",
+            "agent_id": "worker-1",
+            "session_id": "s1",
+            "workspace_path": str(tmp_path),
+        },
+    }
+
+    class _FakeStore:
+        def load_turn(self, _sid: str, _tid: str):
+            return {"turn_id": "t1", "loopx_request": req}
+
+        def load_session(self, _sid: str):
+            return {"session_id": "s1", "continue_goal": False}
+
+        def append_event(self, *_a, **_kw):
+            pass
+
+        def turn_for_client(self, *_a, **_kw):
+            return None
+
+    class _FakeHost:
+        store = _FakeStore()
+        controller = type("_Ctrl", (), {"registry_path": tmp_path / "registry.json", "store": store})()
+        bindings = None
+
+        def _admit(self, *_a, **_kw):
+            return {"actor": req["actor"], "observation_only": False, "workspace_path": str(tmp_path)}
+
+        def _report_validator(self, *_a, **_kw):
+            return lambda *_va, **_vkw: {"status": "passed"}
+
+        def _task_execution_lease(self, *_a, **_kw):
+            from contextlib import nullcontext
+
+            return nullcontext({})
+
+        def _task_lease_proof(self, *_a, **_kw):
+            return {}
+
+    monkeypatch.setattr(
+        "loopx.capabilities.native_chat.steward_turn_context.finalize_steward_execution_response",
+        lambda *_a, **_kw: {"ok": True},
+    )
+
+    assert "work_kind" in inspect.getsource(ste.execute_steward_turn)
+    ste.execute_steward_turn(
+        _FakeHost(),  # type: ignore[arg-type]
+        session_id="s1",
+        turn_id="t1",
+        adapter=_FakeAdapter(),
+        event_sink=None,
+        context={},
+        normalize_advancement=lambda x: dict(x),
+        normalize_report=lambda x: dict(x),
+        is_replan_deferral=lambda _res: False,
+    )
+    assert len(captured_projector_kwargs) == 1
+    assert captured_projector_kwargs[0]["allowed_reply_routes"] == ()
+    assert captured_projector_kwargs[0]["defer_material_review_preemption"] is True
+    assert len(captured_turn_call_kwargs) == 1
+    assert captured_turn_call_kwargs[0]["native_operator_inbox_urgency_projector"] is sentinel_projector
