@@ -1281,3 +1281,298 @@ test('managed continuation stays on the selected host during a compatibility ret
   await configureManagedContinuation(target, undefined, signal, { continueGoal: true, replyRoutes: ['updates', 'reports'] });
   assert.deepEqual(paths, Array(2).fill('/api/hosts/studio/proxy/loopx/api/chat/sessions/second/native-turn'));
 });
+
+test('normalizeAgentIdDraft matches Core agent registration token rules', async () => {
+  const { normalizeAgentIdDraft } = await import('../src/loopx/original-conversations.js');
+  assert.equal(normalizeAgentIdDraft('  Bench Pi  '), 'bench-pi');
+  assert.equal(normalizeAgentIdDraft('worker_01:v2@host.local'), 'worker_01:v2@host.local');
+  assert.equal(normalizeAgentIdDraft('123-starts-digit'), null);
+  assert.equal(normalizeAgentIdDraft('../escape'), null);
+  assert.equal(normalizeAgentIdDraft('a,b'), null);
+  assert.equal(normalizeAgentIdDraft('   '), null);
+  assert.equal(normalizeAgentIdDraft('a' + 'b'.repeat(80)), null);
+});
+
+test('OriginalConversations registers a new named agent_id and launches its managed session in one click', async ctx => {
+  const React = await import('react');
+  const { act, create } = await import('react-test-renderer');
+  const { t: tr } = await import('../src/i18n');
+  const { OriginalConversations } = await import('../src/components/OriginalConversations');
+  Object.assign(globalThis, { React });
+
+  const oldLocation = Object.getOwnPropertyDescriptor(globalThis, 'location');
+  Object.defineProperty(globalThis, 'location', { configurable: true, value: new URL('http://127.0.0.1:8796/') });
+  ctx.after(() => {
+    if (oldLocation) Object.defineProperty(globalThis, 'location', oldLocation);
+    else Reflect.deleteProperty(globalThis, 'location');
+  });
+
+  const origSetTimeout = globalThis.setTimeout;
+  const flush = () => new Promise<void>(resolve => origSetTimeout(resolve, 0));
+  const posts: { url: string; body: Record<string, unknown> }[] = [];
+  let changedCalls = 0;
+
+  const newSession = {
+    ...session,
+    session_id: 'managed-bench-pi-1',
+    managed_agent_id: 'bench-pi',
+    channel_id: 'agent.bench-pi',
+    agent_id: 'agy-cli',
+    executor_endpoint_id: 'agy-cli',
+    transcript_revision: 'rev-bp-1',
+  };
+
+  ctx.mock.method(globalThis, 'fetch', async (input: string | URL, init?: RequestInit) => {
+    const url = String(input);
+    if (init?.method === 'POST') {
+      const body = JSON.parse(String(init.body ?? '{}')) as Record<string, unknown>;
+      posts.push({ url, body });
+      if (url === '/api/loopx/api/chat/goals/agents') {
+        return Response.json({
+          ok: true,
+          schema_version: 'loopx_chat_goal_agent_register_v1',
+          goal_id: 'goal',
+          agent_id: 'bench-pi',
+          registered_agents: ['writer', 'bench-pi'],
+          changed: true,
+          written: true,
+        }, { status: 201 });
+      }
+      if (url === '/api/loopx/api/chat/sessions') {
+        return Response.json({ ok: true, session: newSession }, { status: 201 });
+      }
+      if (url === '/api/loopx/api/chat/sessions/managed-bench-pi-1/native-turn') {
+        return Response.json({
+          ok: true,
+          session_id: 'managed-bench-pi-1',
+          created: true,
+          turn: { turn_id: 'turn-bp-1', session_id: 'managed-bench-pi-1', status: 'running' },
+        }, { status: 202 });
+      }
+    }
+    if (url === '/api/loopx/api/chat/capabilities') {
+      return Response.json({
+        ok: true,
+        adapters: [
+          { agent_id: 'codex', display_name: 'Codex', available: true, steering: true },
+          { agent_id: 'agy-cli', display_name: 'AGY CLI', available: true, steering: true },
+        ],
+      });
+    }
+    if (url.includes('/events')) {
+      const encoder = new TextEncoder();
+      const stream = new ReadableStream({
+        start(controller) {
+          controller.enqueue(encoder.encode('id: 1\nevent: turn.completed\ndata: {"payload":{"response":{"message":"Bench Pi booted"}}}\n\n'));
+          controller.close();
+        },
+      });
+      return new Response(stream, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+    }
+    if (url.endsWith('/oar-status')) {
+      return Response.json({ ok: true, session_id: 'managed-bench-pi-1', goal_id: 'goal', managed_agent_id: 'bench-pi', goal_instance_id: 'lifetime', observation: null });
+    }
+    if (url.includes('/native-turn?')) {
+      return Response.json({ ok: true, session_id: 'managed-bench-pi-1', managed_agent_id: 'bench-pi', available: true, continue_goal: false, reply_routes: [] });
+    }
+    if (url.includes('/api/loopx/api/chat/sessions/managed-bench-pi-1')) {
+      return Response.json({
+        ...snapshot,
+        session: newSession,
+        messages: [{ role: 'agent', text: 'Bench Pi booted', message_id: 'm-bp-1', turn_id: 'turn-bp-1' }],
+      });
+    }
+    if (url.includes('managed_agent_id=bench-pi')) {
+      return Response.json({ ...directory, managed_agent_id: 'bench-pi', sessions: [newSession] });
+    }
+    return Response.json({ ...directory, sessions: [] });
+  });
+
+  let ui!: ReturnType<typeof create>;
+  try {
+    await act(async () => {
+      ui = create(React.createElement(OriginalConversations, {
+        goalId: 'goal',
+        agents: ['writer'],
+        token: 'tok',
+        directReader: true,
+        onAgentsChanged: () => { changedCalls += 1; },
+      }));
+      await flush();
+      await flush();
+    });
+
+    // Open inline register form.
+    const openBtn = ui.root.findByProps({ 'data-register-agent-open': 'true' });
+    await act(async () => { openBtn.props.onClick(); await flush(); await flush(); });
+
+    // Type new agent_id and submit Register & start.
+    const input = ui.root.findByProps({ 'data-register-agent-input': 'true' });
+    await act(async () => { input.props.onChange({ target: { value: 'Bench Pi' } }); });
+
+    const form = ui.root.findByProps({ 'data-register-agent-form': 'true' });
+    await act(async () => {
+      await form.props.onSubmit({ preventDefault() {} });
+      await flush();
+      await flush();
+      await flush();
+    });
+
+    assert.equal(changedCalls, 1, 'onAgentsChanged fires after Core confirms registration');
+    assert.deepEqual(posts.map(p => p.url), [
+      '/api/loopx/api/chat/goals/agents',
+      '/api/loopx/api/chat/sessions',
+      '/api/loopx/api/chat/sessions/managed-bench-pi-1/native-turn',
+    ]);
+    assert.deepEqual(posts[0]!.body, { goal_id: 'goal', agent_id: 'bench-pi', require_new: true });
+    assert.equal(posts[1]!.body.managed_agent_id, 'bench-pi');
+    assert.equal(posts[1]!.body.agent_id, 'codex');
+
+    const rendered = JSON.stringify(ui.toJSON());
+    assert.ok(rendered.includes('bench-pi'), 'newly registered agent chip is visible');
+    assert.ok(rendered.includes('Bench Pi booted'), 'launched managed session history is visible');
+    assert.equal(ui.root.findAllByProps({ 'data-register-agent-form': 'true' }).length, 0, 'form closes after success');
+  } finally {
+    await act(async () => ui?.unmount());
+  }
+});
+
+test('OriginalConversations handles register validation, server 409, partial launch failure, empty Goal, and stopped/read-only hiding', async ctx => {
+  const React = await import('react');
+  const { act, create } = await import('react-test-renderer');
+  const { t: tr } = await import('../src/i18n');
+  const { OriginalConversations } = await import('../src/components/OriginalConversations');
+  Object.assign(globalThis, { React });
+
+  const oldLocation = Object.getOwnPropertyDescriptor(globalThis, 'location');
+  Object.defineProperty(globalThis, 'location', { configurable: true, value: new URL('http://127.0.0.1:8796/') });
+  ctx.after(() => {
+    if (oldLocation) Object.defineProperty(globalThis, 'location', oldLocation);
+    else Reflect.deleteProperty(globalThis, 'location');
+  });
+
+  const origSetTimeout = globalThis.setTimeout;
+  const flush = () => new Promise<void>(resolve => origSetTimeout(resolve, 0));
+  const posts: string[] = [];
+  let mode: 'conflict' | 'launch-fail' | 'empty-register-only' = 'conflict';
+  let changedCalls = 0;
+
+  ctx.mock.method(globalThis, 'fetch', async (input: string | URL, init?: RequestInit) => {
+    const url = String(input);
+    if (init?.method === 'POST') {
+      posts.push(url);
+      if (url === '/api/loopx/api/chat/goals/agents') {
+        if (mode === 'conflict') {
+          return Response.json({
+            ok: false,
+            schema_version: 'loopx_chat_goal_agent_register_v1',
+            goal_id: 'goal',
+            error_kind: 'agent_identity_already_registered',
+            error: 'already registered',
+            registered_agents: ['writer', 'taken-peer'],
+          }, { status: 409 });
+        }
+        const body = JSON.parse(String(init.body ?? '{}')) as { agent_id: string };
+        return Response.json({
+          ok: true,
+          schema_version: 'loopx_chat_goal_agent_register_v1',
+          goal_id: 'goal',
+          agent_id: body.agent_id,
+          registered_agents: mode === 'empty-register-only' ? [body.agent_id] : ['writer', body.agent_id],
+          changed: true,
+          written: true,
+        }, { status: 201 });
+      }
+      if (url === '/api/loopx/api/chat/sessions') {
+        return Response.json({ ok: false, error: 'Project root unavailable on host' }, { status: 424 });
+      }
+    }
+    if (url === '/api/loopx/api/chat/capabilities') {
+      return Response.json({ ok: true, adapters: [{ agent_id: 'codex', display_name: 'Codex', available: true }] });
+    }
+    const queriedAgent = new URL(url, 'http://127.0.0.1:8796').searchParams.get('managed_agent_id') ?? 'writer';
+    return Response.json({ ...directory, managed_agent_id: queriedAgent, sessions: [] });
+  });
+
+  let ui!: ReturnType<typeof create>;
+  try {
+    // 1. Stopped Goal and read-only viewer never show the register button.
+    await act(async () => {
+      ui = create(React.createElement(OriginalConversations, {
+        goalId: 'goal',
+        agents: ['writer'],
+        token: 'tok',
+        directReader: true,
+        goalStopped: true,
+      }));
+      await flush();
+    });
+    assert.equal(ui.root.findAllByProps({ 'data-register-agent-open': 'true' }).length, 0);
+
+    await act(async () => {
+      ui.unmount();
+      ui = create(React.createElement(OriginalConversations, {
+        goalId: 'goal',
+        agents: ['writer'],
+        token: 'tok',
+        directReader: false,
+      }));
+      await flush();
+    });
+    assert.equal(ui.root.findAllByProps({ 'data-register-agent-open': 'true' }).length, 0);
+
+    // 2. Server 409 conflict stays in form with duplicate alert and does NOT call /sessions.
+    await act(async () => {
+      ui.unmount();
+      ui = create(React.createElement(OriginalConversations, {
+        goalId: 'goal',
+        agents: ['writer'],
+        token: 'tok',
+        directReader: true,
+        onAgentsChanged: () => { changedCalls += 1; },
+      }));
+      await flush();
+      await flush();
+    });
+    await act(async () => { ui.root.findByProps({ 'data-register-agent-open': 'true' }).props.onClick(); await flush(); });
+    await act(async () => { ui.root.findByProps({ 'data-register-agent-input': 'true' }).props.onChange({ target: { value: 'taken-peer' } }); });
+    await act(async () => { await ui.root.findByProps({ 'data-register-agent-form': 'true' }).props.onSubmit({ preventDefault() {} }); await flush(); });
+    assert.deepEqual(posts, ['/api/loopx/api/chat/goals/agents']);
+    assert.equal(ui.root.findAllByProps({ 'data-register-agent-form': 'true' }).length, 1);
+    assert.ok(JSON.stringify(ui.toJSON()).includes(tr('loopx.original.registerAgentDuplicate')));
+
+    // 3. Register succeeds + startManagedSession fails (424) -> keeps newly registered agent selected and shows exact launch error.
+    mode = 'launch-fail';
+    posts.length = 0;
+    await act(async () => { ui.root.findByProps({ 'data-register-agent-input': 'true' }).props.onChange({ target: { value: 'fresh-peer' } }); });
+    await act(async () => { await ui.root.findByProps({ 'data-register-agent-form': 'true' }).props.onSubmit({ preventDefault() {} }); await flush(); await flush(); });
+    assert.equal(changedCalls, 1);
+    assert.equal(ui.root.findAllByProps({ 'data-register-agent-form': 'true' }).length, 0);
+    const partialJson = JSON.stringify(ui.toJSON());
+    assert.ok(partialJson.includes('fresh-peer'), 'newly registered agent stays visible even when session launch fails');
+    assert.ok(partialJson.includes('Project root unavailable on host'), 'launch failure is surfaced honestly');
+
+    // 4. Empty Goal (agents: []) supports Register-only flow cleanly.
+    mode = 'empty-register-only';
+    posts.length = 0;
+    await act(async () => {
+      ui.unmount();
+      ui = create(React.createElement(OriginalConversations, {
+        goalId: 'goal',
+        agents: [],
+        token: 'tok',
+        directReader: true,
+        onAgentsChanged: () => { changedCalls += 1; },
+      }));
+      await flush();
+    });
+    await act(async () => { ui.root.findByProps({ 'data-register-agent-open': 'true' }).props.onClick(); await flush(); });
+    await act(async () => { ui.root.findByProps({ 'data-register-agent-input': 'true' }).props.onChange({ target: { value: 'first-worker' } }); });
+    await act(async () => { await ui.root.findByProps({ 'data-register-agent-submit': 'register' }).props.onClick(); await flush(); await flush(); });
+    assert.deepEqual(posts, ['/api/loopx/api/chat/goals/agents']);
+    assert.equal(changedCalls, 2);
+    assert.ok(JSON.stringify(ui.toJSON()).includes('first-worker'));
+  } finally {
+    await act(async () => ui?.unmount());
+  }
+});

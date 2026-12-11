@@ -112,6 +112,7 @@ from .extensions.runtime import (
     resolve_extension_activation,
 )
 from .chat.completed_todos import CompletedTodoPages, CompletedTodoRequestMixin
+from .chat.goal_agent_api import CHAT_GOAL_AGENTS_PATH, handle_register_goal_agent
 from .presentation.explore_results_api import ExploreResultsRequestMixin
 from .presentation.research_analysis_api import RESEARCH_ANALYSIS_PATH, ResearchAnalysisRequestMixin
 from .presentation.goal_source_routing import (
@@ -1698,6 +1699,7 @@ class ChatRequestHandler(
             RESEARCH_ANALYSIS_PATH: self._research_analysis_write,
             RESEARCH_ANALYSIS_PATH + "/cancel": self._research_analysis_write,
             CHAT_SESSIONS_PATH: self._create_session,
+            CHAT_GOAL_AGENTS_PATH: lambda: handle_register_goal_agent(self),
             CHAT_AGENT_MODEL_OPTIONS_PATH: self._agent_model_options,
             CHAT_ATTACH_SESSION_PATH: self._attach_session,
             CHAT_PROJECTION_MESSAGES_PATH: self._record_projection_exchange,

@@ -41,6 +41,35 @@ export class OriginalSessionUnavailableError extends Error {}
 
 const base = '/api/loopx/api/chat/sessions';
 const capabilitiesPath = '/api/loopx/api/chat/capabilities';
+const goalAgentsPath = '/api/loopx/api/chat/goals/agents';
+
+export const AGENT_ID_PATTERN = /^[a-z][a-z0-9_.:@-]{0,79}$/;
+
+/** Normalize a drafted agent_id to match Core's canonical `normalize_todo_claimed_by` rule. */
+export function normalizeAgentIdDraft(raw: string): string | null {
+  const candidate = raw.trim().replace(/\s+/g, ' ').toLowerCase().replace(/ /g, '-');
+  return candidate && AGENT_ID_PATTERN.test(candidate) ? candidate : null;
+}
+
+export interface RegisterGoalAgentResult {
+  goalId: string;
+  agentId: string;
+  registeredAgents: string[];
+  changed: boolean;
+  written: boolean;
+}
+
+export class RegisterGoalAgentError extends Error {
+  readonly status: number;
+  readonly errorKind: string | null;
+
+  constructor(message: string, status: number, errorKind: string | null = null) {
+    super(message);
+    this.name = 'RegisterGoalAgentError';
+    this.status = status;
+    this.errorKind = errorKind;
+  }
+}
 type Row = Record<string, unknown>;
 
 function object(value: unknown): value is Row {
@@ -221,6 +250,58 @@ export async function fetchManagedExecutors(
     });
   }
   return options;
+}
+
+/** Register a new named `agent_id` onto an existing Goal via Core's canonical registry owner. */
+export async function registerGoalAgent(params: {
+  goalId: string;
+  agentId: string;
+  requireNew?: boolean;
+  token?: string;
+  signal: AbortSignal;
+}): Promise<RegisterGoalAgentResult> {
+  const res = await fetch(loopxApiPath(goalAgentsPath), {
+    method: 'POST',
+    signal: params.signal,
+    headers: {
+      Authorization: `Bearer ${params.token ?? ''}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      goal_id: params.goalId,
+      agent_id: params.agentId,
+      require_new: params.requireNew ?? true,
+    }),
+  });
+  const payload: unknown = await res.json().catch(() => null);
+  if (!res.ok || !object(payload) || payload.ok !== true) {
+    const errorKind = object(payload) && typeof payload.error_kind === 'string' && payload.error_kind.trim()
+      ? payload.error_kind.trim()
+      : null;
+    const message = object(payload) && typeof payload.error === 'string' && payload.error.trim()
+      ? payload.error.trim()
+      : 'Could not register agent';
+    throw new RegisterGoalAgentError(message, res.status, errorKind);
+  }
+  if (
+    payload.schema_version !== 'loopx_chat_goal_agent_register_v1'
+    || payload.goal_id !== params.goalId
+    || typeof payload.agent_id !== 'string'
+    || !payload.agent_id.trim()
+    || !Array.isArray(payload.registered_agents)
+  ) {
+    throw new RegisterGoalAgentError('Unverified agent registration response', res.status, 'unverified_response');
+  }
+  const registeredAgents = payload.registered_agents
+    .filter((item): item is string => typeof item === 'string' && item.trim() !== '')
+    .map(item => item.trim());
+  return {
+    goalId: params.goalId,
+    agentId: payload.agent_id.trim(),
+    registeredAgents,
+    changed: payload.changed === true,
+    written: payload.written === true,
+  };
 }
 
 /** Open or resume a Core `managed_runtime` session for a registered Goal employee. */
