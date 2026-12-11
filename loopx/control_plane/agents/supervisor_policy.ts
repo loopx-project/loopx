@@ -7,6 +7,33 @@ export const PEER_SUPERVISOR_SCHEMA_VERSION = "peer_supervisor_v0";
 export const SUPERVISOR_CONTRACT_SCHEMA_VERSION = "peer_supervisor_contract_v0";
 export const SUPERVISOR_DECISION_SCHEMA_VERSION = "supervisor_decision_v0";
 export const SUPERVISOR_OBSERVATION_SCHEMA_VERSION = "supervisor_observation_v0";
+export const SUPERVISED_PEER_ALERTS_SCHEMA_VERSION = "supervised_peer_alerts_v0";
+export const MAX_SUPERVISED_PEER_ALERTS = 3;
+export const SUPERVISED_PEER_CONSECUTIVE_FAILURE_THRESHOLD = 2;
+
+const NEUTRAL_PEER_RUN_CLASSIFICATIONS = new Set<string>([
+  "quota_slot_spent",
+  "heartbeat_quiet_skip",
+  "monitor_quiet_skip",
+]);
+const PEER_FAILURE_RESULT_KINDS = new Set<string>([
+  "writeback_failed",
+  "host_failure",
+  "execution_failed",
+  "todo_lease_conflict",
+]);
+const PEER_FAILURE_DELIVERY_OUTCOMES = new Set<string>([
+  "failed",
+  "writeback_failed",
+  "blocked_failure",
+]);
+const PEER_FAILURE_CLASSIFICATIONS = new Set<string>([
+  "writeback_failed",
+  "host_failure",
+  "turn_failed",
+  "todo_lease_conflict",
+  "blocked_writeback_failed",
+]);
 
 export const SUPERVISOR_DECISION_KINDS = ["observe", "inject", "handoff", "discard"] as const;
 export type SupervisorDecisionKind = (typeof SUPERVISOR_DECISION_KINDS)[number];
@@ -404,6 +431,97 @@ export function buildSupervisorObservationPacket(
   };
 }
 
+function peerRunFailureKind(run: JsonObject): string | null {
+  const resultKind = pythonStrOrEmpty(run.result_kind).trim().toLowerCase();
+  if (PEER_FAILURE_RESULT_KINDS.has(resultKind)) return resultKind;
+  const classification = pythonStrOrEmpty(run.classification).trim().toLowerCase();
+  if (PEER_FAILURE_CLASSIFICATIONS.has(classification)) return classification;
+  if (classification.includes("writeback_failed")) return "writeback_failed";
+  if (classification.includes("lease_conflict")) return "todo_lease_conflict";
+  const deliveryOutcome = pythonStrOrEmpty(run.delivery_outcome).trim().toLowerCase();
+  if (PEER_FAILURE_DELIVERY_OUTCOMES.has(deliveryOutcome)) return deliveryOutcome;
+  const status = pythonStrOrEmpty(run.status).trim().toLowerCase();
+  if (status === "failed") return "failed";
+  return null;
+}
+
+export function projectSupervisedPeerAlerts(
+  supervisor: JsonObject,
+  currentAgentId: string,
+  statusPayload: JsonObject,
+  latestRuns: unknown,
+): JsonObject | null {
+  const normalizedCurrent = normalizeTodoClaimedBy(currentAgentId);
+  const supervisorId = normalizeTodoClaimedBy(supervisor.agent_id);
+  if (!normalizedCurrent || !supervisorId || normalizedCurrent !== supervisorId) {
+    return null;
+  }
+  const supervisedAgents = normalizeRegisteredAgents(supervisor.supervised_agents);
+  if (supervisedAgents.length === 0) return null;
+  const runs = Array.isArray(latestRuns) ? latestRuns.filter(isPlainObject) : [];
+  const members = agentManagementItems(statusPayload);
+  const candidates: Array<{severity: number; consecutive: number; agentId: string; row: JsonObject}> = [];
+
+  for (const peerId of supervisedAgents) {
+    let consecutiveFailures = 0;
+    let latestFailureKind: string | null = null;
+    for (const run of runs) {
+      if (normalizeTodoClaimedBy(run.agent_id) !== peerId) continue;
+      const classification = pythonStrOrEmpty(run.classification).trim().toLowerCase();
+      if (NEUTRAL_PEER_RUN_CLASSIFICATIONS.has(classification)) continue;
+      const failureKind = peerRunFailureKind(run);
+      if (failureKind) {
+        if (latestFailureKind === null) latestFailureKind = failureKind;
+        consecutiveFailures += 1;
+        continue;
+      }
+      break;
+    }
+    const member = members.get(peerId) ?? {};
+    const staleClaim = isPythonTruthy(member.stale_claim_hint);
+    let reasonCode: string | null = null;
+    let severity = 0;
+    if (latestFailureKind === "writeback_failed") {
+      reasonCode = "peer_writeback_rejected";
+      severity = 3;
+    } else if (latestFailureKind === "todo_lease_conflict") {
+      reasonCode = "peer_lease_conflict";
+      severity = 3;
+    } else if (consecutiveFailures >= SUPERVISED_PEER_CONSECUTIVE_FAILURE_THRESHOLD) {
+      reasonCode = "peer_consecutive_failures";
+      severity = 2;
+    } else if (staleClaim) {
+      reasonCode = "peer_stale_claim";
+      severity = 1;
+    }
+    if (reasonCode === null) continue;
+    candidates.push({
+      severity,
+      consecutive: consecutiveFailures,
+      agentId: peerId,
+      row: {
+        agent_id: peerId,
+        reason_code: reasonCode,
+        consecutive_failures: consecutiveFailures,
+      },
+    });
+  }
+
+  if (candidates.length === 0) return null;
+  candidates.sort((left, right) => (
+    right.severity - left.severity
+    || right.consecutive - left.consecutive
+    || left.agentId.localeCompare(right.agentId)
+  ));
+  const alerts = candidates.slice(0, MAX_SUPERVISED_PEER_ALERTS).map((entry) => entry.row);
+  return {
+    schema_version: SUPERVISED_PEER_ALERTS_SCHEMA_VERSION,
+    alert_count: candidates.length,
+    truncated_count: Math.max(0, candidates.length - alerts.length),
+    alerts,
+  };
+}
+
 export function normalizeSupervisorDecision(
   raw: unknown,
   supervisor: JsonObject,
@@ -643,6 +761,15 @@ export function evaluateSupervisorPolicy(value: unknown): JsonObject {
           requireJsonObject(request.supervisor, "supervisor"),
           requireJsonObject(request.status_payload, "status_payload"),
           requireJsonObject(request.evidence_logs, "evidence_logs"),
+        ),
+      };
+    case "project_supervised_peer_alerts":
+      return {
+        result: projectSupervisedPeerAlerts(
+          requireJsonObject(request.supervisor, "supervisor"),
+          pythonStrOrEmpty(request.current_agent_id),
+          requireJsonObject(request.status_payload, "status_payload"),
+          request.latest_runs,
         ),
       };
     case "normalize_supervisor_decision":

@@ -12,6 +12,9 @@ PEER_SUPERVISOR_SCHEMA_VERSION = "peer_supervisor_v0"
 SUPERVISOR_CONTRACT_SCHEMA_VERSION = "peer_supervisor_contract_v0"
 SUPERVISOR_DECISION_SCHEMA_VERSION = "supervisor_decision_v0"
 SUPERVISOR_OBSERVATION_SCHEMA_VERSION = "supervisor_observation_v0"
+SUPERVISED_PEER_ALERTS_SCHEMA_VERSION = "supervised_peer_alerts_v0"
+MAX_SUPERVISED_PEER_ALERTS = 3
+SUPERVISED_PEER_CONSECUTIVE_FAILURE_THRESHOLD = 2
 
 
 class SupervisorDecisionKind(str, Enum):
@@ -110,6 +113,30 @@ def build_supervisor_observation_packet(
             evidence_logs={str(k): dict(v) for k, v in evidence_logs.items()},
         )["result"]
     )
+
+
+def project_supervised_peer_alerts(
+    *,
+    goal: Mapping[str, Any] | None,
+    current_agent_id: str | None,
+    status_payload: Mapping[str, Any],
+    latest_runs: list[dict[str, Any]] | tuple[dict[str, Any], ...],
+) -> dict[str, Any] | None:
+    """Project O(1)-bounded health alerts for supervised peers of the current supervisor."""
+
+    if not current_agent_id:
+        return None
+    supervisor = peer_supervisor_for_goal(goal)
+    if not isinstance(supervisor, Mapping):
+        return None
+    result = _call_policy(
+        "project_supervised_peer_alerts",
+        supervisor=dict(supervisor),
+        current_agent_id=str(current_agent_id),
+        status_payload=_status_slice(status_payload),
+        latest_runs=[dict(run) for run in latest_runs if isinstance(run, Mapping)],
+    ).get("result")
+    return dict(result) if isinstance(result, Mapping) else None
 
 
 def normalize_supervisor_decision(

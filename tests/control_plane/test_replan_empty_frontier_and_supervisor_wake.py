@@ -1,0 +1,228 @@
+"""Regression tests for empty-frontier replan rejection and bounded supervisor peer alerts."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+from canonical_authority_fixture import initialize_canonical_source_fixture
+
+from loopx.control_plane.agents.supervisor import (
+    MAX_SUPERVISED_PEER_ALERTS,
+    SUPERVISED_PEER_ALERTS_SCHEMA_VERSION,
+    project_supervised_peer_alerts,
+)
+from loopx.control_plane.status.autonomous_replan_projection import (
+    AUTONOMOUS_REPLAN_PERIODIC_RUN_THRESHOLD,
+)
+from loopx.control_plane.work_items.progress_observation import (
+    build_replan_action_packet,
+)
+from loopx.control_plane.work_items.semantic_replan_writeback import (
+    qualify_replan_writeback,
+)
+from loopx.quota import build_quota_should_run
+from loopx.status import collect_status
+
+GOAL_ID = "replan-supervisor-wake-fixture"
+SUPERVISOR_ID = "codex-supervisor-a"
+PEER_ID = "codex-worker-b"
+
+
+def _periodic_runs(agent_id: str) -> list[dict[str, Any]]:
+    return [
+        {
+            "goal_id": GOAL_ID,
+            "agent_id": agent_id,
+            "classification": "bounded_progress",
+            "delivery_outcome": "outcome_progress",
+            "generated_at": f"2026-12-11T10:{index:02d}:00+00:00",
+        }
+        for index in range(AUTONOMOUS_REPLAN_PERIODIC_RUN_THRESHOLD, 0, -1)
+    ]
+
+
+def _stride_decision(obligation: dict[str, Any]) -> dict[str, Any]:
+    packet = build_replan_action_packet(obligation, goal_id=GOAL_ID, agent_id=SUPERVISOR_ID)
+    return dict(packet["stride_control"]["minimal_example"])
+
+
+def test_watch_only_empty_advancement_frontier_rejects_prose_only_replan() -> None:
+    watch_only_state = f"""\
+## Agent Todo
+
+- [ ] [P2] Quietly watch open upstream reviews.
+  <!-- loopx:todo todo_id=todo_watch_only status=open task_class=continuous_monitor action_kind=monitor watch_only=true cadence=30m next_due_at=2099-01-01T00%3A00%3A00Z claimed_by={SUPERVISOR_ID} -->
+"""
+    runs = _periodic_runs(SUPERVISOR_ID)
+    obligation, _ = qualify_replan_writeback(
+        newest_first_runs=runs,
+        state_text=watch_only_state,
+        agent_id=SUPERVISOR_ID,
+        goal_id=GOAL_ID,
+    )
+    assert obligation is not None
+    vision_prose_only = {
+        "vision_patch": {"acceptance_summary": "Monitor remains quiet."},
+        "path_delta": {"outcome": "no_change", "evidence_refs": ["evidence:monitor-poll"]},
+        "todo_delta": [],
+        "stride_decision": _stride_decision(obligation),
+    }
+    _, rejected = qualify_replan_writeback(
+        newest_first_runs=runs,
+        state_text=watch_only_state,
+        agent_id=SUPERVISOR_ID,
+        goal_id=GOAL_ID,
+        agent_vision=vision_prose_only,
+    )
+    assert rejected is not None
+    assert rejected["accepted"] is False
+    assert rejected["reason_code"] == "replan_empty_frontier_requires_actionable_transition"
+
+    with_runnable_state = watch_only_state + f"""\
+- [ ] [P1] Deliver next bounded engineering slice.
+  <!-- loopx:todo todo_id=todo_adv_1 status=open task_class=advancement_task action_kind=implement claimed_by={SUPERVISOR_ID} -->
+"""
+    _, accepted = qualify_replan_writeback(
+        newest_first_runs=runs,
+        state_text=with_runnable_state,
+        agent_id=SUPERVISOR_ID,
+        goal_id=GOAL_ID,
+        agent_vision=vision_prose_only,
+    )
+    assert accepted is not None
+    assert accepted["accepted"] is True
+    assert accepted["satisfying_outcomes"] == ["fresh_vision_path_outcome"]
+
+
+def test_supervisor_peer_alerts_wake_quiet_monitor_and_stay_o1_bounded(tmp_path: Path) -> None:
+    project = tmp_path / "project"
+    runtime_root = tmp_path / "runtime"
+    state_file = project / ".codex" / "goals" / GOAL_ID / "ACTIVE_GOAL_STATE.md"
+    state_file.parent.mkdir(parents=True, exist_ok=True)
+    state_file.write_text(
+        f"""\
+---
+status: active-read-only
+owner_mode: goal
+objective: "Verify bounded supervisor peer-health wake."
+updated_at: 2026-12-11T00:00:00+00:00
+---
+
+# Active Goal State
+
+## Objective
+
+Verify bounded supervisor peer-health wake.
+
+## Next Action
+
+- Monitor open reviews quietly until material transition.
+
+## Agent Todo
+
+- [ ] [P2] Quietly watch open upstream reviews.
+  <!-- loopx:todo todo_id=todo_watch_only status=open task_class=continuous_monitor action_kind=monitor target_key=watch-open-reviews watch_only=true cadence=30m next_due_at=2099-01-01T00%3A00%3A00Z claimed_by={SUPERVISOR_ID} -->
+""",
+        encoding="utf-8",
+    )
+    registry_path = project / ".loopx" / "registry.json"
+    registry_path.parent.mkdir(parents=True, exist_ok=True)
+    goal_entry = {
+        "id": GOAL_ID,
+        "domain": GOAL_ID,
+        "status": "active-read-only",
+        "repo": str(project),
+        "state_file": f".codex/goals/{GOAL_ID}/ACTIVE_GOAL_STATE.md",
+        "adapter": {
+            "kind": "read_only_project_map_v0",
+            "status": "connected-read-only",
+        },
+        "coordination": {
+            "registered_agents": [SUPERVISOR_ID, PEER_ID],
+            "agent_model": "peer_v1",
+            "supervisor": {
+                "enabled": True,
+                "agent_id": SUPERVISOR_ID,
+                "supervised_agents": [PEER_ID],
+            },
+        },
+        "authority_sources": [],
+        "quota": {
+            "compute": 1.0,
+            "window_hours": 24,
+            "allowed_slots": 4,
+        },
+    }
+    registry_path.write_text(
+        json.dumps(
+            {
+                "schema_version": "0.1",
+                "updated_at": "2026-12-11T00:00:00+00:00",
+                "common_runtime_root": str(runtime_root),
+                "goals": [goal_entry],
+            }
+        ),
+        encoding="utf-8",
+    )
+    initialize_canonical_source_fixture(runtime_root, GOAL_ID, state_path=state_file, provider="sqlite")
+
+    status_payload = collect_status(
+        registry_path=registry_path,
+        runtime_root_override=str(runtime_root),
+        limit=20,
+        goal_id=GOAL_ID,
+    )
+    quiet_decision = build_quota_should_run(
+        status_payload, goal_id=GOAL_ID, agent_id=SUPERVISOR_ID
+    )
+    assert quiet_decision["should_run"] is False
+    assert quiet_decision["effective_action"] == "monitor_quiet_skip"
+    assert "supervised_peer_alerts" not in quiet_decision
+
+    degraded_status = json.loads(json.dumps(status_payload))
+    degraded_status["run_history"]["goals"][0]["latest_runs"] = [
+        {"agent_id": PEER_ID, "classification": "quota_slot_spent"},
+        {"agent_id": PEER_ID, "status": "failed", "result_kind": "host_failure"},
+        {"agent_id": PEER_ID, "status": "failed", "result_kind": "host_failure"},
+    ]
+    wake_decision = build_quota_should_run(
+        degraded_status, goal_id=GOAL_ID, agent_id=SUPERVISOR_ID
+    )
+    assert wake_decision["should_run"] is True
+    assert wake_decision["effective_action"] == "normal_run"
+    alerts = wake_decision.get("supervised_peer_alerts")
+    assert isinstance(alerts, dict)
+    assert alerts["schema_version"] == SUPERVISED_PEER_ALERTS_SCHEMA_VERSION
+    assert alerts["alert_count"] == 1
+    assert alerts["alerts"][0]["agent_id"] == PEER_ID
+    assert alerts["alerts"][0]["reason_code"] == "peer_consecutive_failures"
+
+    fifty_peers = [f"peer-{index:02d}" for index in range(1, 51)]
+    large_goal = {
+        "id": GOAL_ID,
+        "coordination": {
+            "registered_agents": [SUPERVISOR_ID, *fifty_peers],
+            "supervisor": {
+                "enabled": True,
+                "agent_id": SUPERVISOR_ID,
+                "supervised_agents": fifty_peers,
+            },
+        },
+    }
+    large_runs = [
+        {"agent_id": peer_id, "status": "failed", "result_kind": "writeback_failed"}
+        for peer_id in fifty_peers
+    ]
+    bounded = project_supervised_peer_alerts(
+        goal=large_goal,
+        current_agent_id=SUPERVISOR_ID,
+        status_payload={},
+        latest_runs=large_runs,
+    )
+    assert bounded is not None
+    assert bounded["alert_count"] == 50
+    assert len(bounded["alerts"]) == MAX_SUPERVISED_PEER_ALERTS
+    assert bounded["truncated_count"] == 50 - MAX_SUPERVISED_PEER_ALERTS
+    assert len(json.dumps(bounded, separators=(",", ":"))) < 400

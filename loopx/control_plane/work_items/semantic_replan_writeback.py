@@ -186,6 +186,38 @@ def _obligation_has_periodic_trigger(obligation: Mapping[str, Any] | None) -> bo
     )
 
 
+def _open_runnable_advancement_count(
+    agent_todos: Mapping[str, Any] | None,
+    agent_todo_source_items: list[dict[str, Any]],
+    *,
+    agent_id: str,
+) -> int | None:
+    total_count = int((agent_todos or {}).get("total_count") or 0)
+    if total_count == 0 and not agent_todo_source_items:
+        return None
+    count = 0
+    for item in agent_todo_source_items:
+        if not isinstance(item, Mapping):
+            continue
+        if item.get("done") is True:
+            continue
+        if str(item.get("status") or "open").strip().lower() != "open":
+            continue
+        if str(item.get("archive_state") or "active").strip().lower() == "archived":
+            continue
+        if not agent_scope_item_matches_agent_or_unclaimed(item, agent_id=agent_id):
+            continue
+        task_class = str(item.get("task_class") or "").strip().lower()
+        action_kind = str(item.get("action_kind") or "").strip().lower()
+        watch_only = item.get("watch_only") in (True, "true", "True")
+        if task_class == "continuous_monitor" or action_kind == "monitor" or watch_only:
+            continue
+        if item.get("resume_when") and item.get("resume_ready") is not True:
+            continue
+        count += 1
+    return count
+
+
 def _unaccounted_overdue_ready_deferred_todo_ids(
     hygiene_report: Mapping[str, Any] | None,
     *,
@@ -580,6 +612,11 @@ def qualify_replan_writeback(
         agent_vision=agent_vision,
         history_runs=newest_first_runs,
         recovering_writeback_path=recovering_writeback_path,
+        open_runnable_advancement_count=_open_runnable_advancement_count(
+            agent_todos,
+            agent_todo_source_items,
+            agent_id=safe_agent_id,
+        ),
     )
     qualify_todo_stride_meta_goal_writeback(
         agent_vision=agent_vision, semantic_delta=semantic_delta, status_payload=status_payload,

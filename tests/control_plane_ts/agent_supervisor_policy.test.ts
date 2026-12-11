@@ -2,7 +2,9 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
+  MAX_SUPERVISED_PEER_ALERTS,
   PEER_SUPERVISOR_SCHEMA_VERSION,
+  SUPERVISED_PEER_ALERTS_SCHEMA_VERSION,
   SUPERVISOR_CONTRACT_SCHEMA_VERSION,
   SUPERVISOR_DECISION_SCHEMA_VERSION,
   SUPERVISOR_OBSERVATION_SCHEMA_VERSION,
@@ -13,6 +15,7 @@ import {
   normalizePeerSupervisor,
   normalizeSupervisorDecision,
   peerSupervisorForGoal,
+  projectSupervisedPeerAlerts,
   renderSupervisorObservationMarkdown,
   renderSupervisorPromptMarkdown,
 } from "../../loopx/control_plane/agents/supervisor_policy.ts";
@@ -145,4 +148,59 @@ test("supervisor contract, observation packet, decision validation, prompt, and 
     supervisor,
   });
   assert.equal((routed.result as Record<string, unknown>).kind, "observe");
+});
+
+test("projectSupervisedPeerAlerts detects peer failure signals and enforces O(1) packet bounds at 50+ peers", () => {
+  const smallSupervisor = {
+    enabled: true,
+    agent_id: "supervisor-a",
+    supervised_agents: ["worker-1", "worker-2"],
+  };
+  assert.equal(
+    projectSupervisedPeerAlerts(smallSupervisor, "worker-1", {}, [
+      {agent_id: "worker-1", status: "failed", result_kind: "writeback_failed"},
+    ]),
+    null,
+  );
+  assert.equal(
+    projectSupervisedPeerAlerts(smallSupervisor, "supervisor-a", {}, [
+      {agent_id: "worker-1", classification: "bounded_progress", delivery_outcome: "outcome_progress"},
+    ]),
+    null,
+  );
+
+  const consecutive = projectSupervisedPeerAlerts(smallSupervisor, "supervisor-a", {}, [
+    {agent_id: "worker-1", classification: "quota_slot_spent"},
+    {agent_id: "worker-1", status: "failed", result_kind: "host_failure"},
+    {agent_id: "worker-1", classification: "quota_slot_spent"},
+    {agent_id: "worker-1", status: "failed", result_kind: "host_failure"},
+    {agent_id: "worker-1", classification: "bounded_progress", delivery_outcome: "outcome_progress"},
+  ]);
+  assert.ok(consecutive);
+  assert.equal(consecutive.schema_version, SUPERVISED_PEER_ALERTS_SCHEMA_VERSION);
+  assert.equal(consecutive.alert_count, 1);
+  assert.equal(consecutive.truncated_count, 0);
+  assert.deepEqual(consecutive.alerts, [
+    {agent_id: "worker-1", reason_code: "peer_consecutive_failures", consecutive_failures: 2},
+  ]);
+
+  const manyPeers = Array.from({length: 50}, (_, index) => `peer-${String(index + 1).padStart(2, "0")}`);
+  const largeSupervisor = {
+    enabled: true,
+    agent_id: "supervisor-a",
+    supervised_agents: manyPeers,
+  };
+  const failingRuns = manyPeers.flatMap((peerId) => [
+    {agent_id: peerId, status: "failed", result_kind: "writeback_failed"},
+    {agent_id: peerId, status: "failed", result_kind: "host_failure"},
+  ]);
+  const bounded = projectSupervisedPeerAlerts(largeSupervisor, "supervisor-a", {}, failingRuns);
+  assert.ok(bounded);
+  assert.equal(bounded.alert_count, 50);
+  assert.equal((bounded.alerts as unknown[]).length, MAX_SUPERVISED_PEER_ALERTS);
+  assert.equal(bounded.truncated_count, 50 - MAX_SUPERVISED_PEER_ALERTS);
+  assert.ok(
+    JSON.stringify(bounded).length < 400,
+    `expected O(1) compact payload < 400 bytes, got ${JSON.stringify(bounded).length}`,
+  );
 });

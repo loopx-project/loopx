@@ -33,12 +33,15 @@ from ..agents.agent_scope import (
     _attach_agent_identity_contracts,
 )
 from ..agents.capability_gate import missing_required_capabilities
+from ..agents.supervisor import project_supervised_peer_alerts
 from ..agents.agent_scope_frontier import (
     build_agent_scope_frontier_payload,
     read_frontier_action,
 )
 from ..goals.goal_frontier import AUTONOMOUS_REPLAN_REQUIRED_MODE
 from ..goals.peer_coordination_digest_source import attach_turn_peer_coordination_digest
+from ..quota.goal_boundary import registry_goal_by_id
+from ..quota.recent_runs import goal_latest_runs
 from ..quota.decision_summary import (
     quota_decision_agent_id,
     refine_quota_recommended_action,
@@ -721,6 +724,7 @@ class _QuotaDecisionRoute:
     goal_route_hint: dict[str, Any] | None
     payload_work_lane_contract: dict[str, Any] | None
     vision_baseline_initialization: bool = False
+    supervised_peer_alerts: dict[str, Any] | None = None
 
 
 def _vision_recheck_wait(
@@ -747,6 +751,154 @@ def _vision_recheck_wait(
         "reason": reason,
         "spend_policy": "no quota spend while waiting for a vision recheck",
     }
+
+
+def _supervised_peer_alerts_for_prepared(
+    prepared: _QuotaDecisionPreparation,
+) -> dict[str, Any] | None:
+    current_agent_id = str(
+        (prepared.agent_identity or {}).get("agent_id")
+        or prepared.requested_agent_id
+        or ""
+    ).strip()
+    if not current_agent_id:
+        return None
+    registry_goal = registry_goal_by_id(prepared.status_payload).get(prepared.safe_goal_id)
+    if not isinstance(registry_goal, Mapping):
+        return None
+    return project_supervised_peer_alerts(
+        goal=registry_goal,
+        current_agent_id=current_agent_id,
+        status_payload=prepared.status_payload,
+        latest_runs=goal_latest_runs(prepared.status_payload, goal_id=prepared.safe_goal_id),
+    )
+
+
+def _supervisor_peer_alert_wake_reason(alerts_payload: Mapping[str, Any]) -> str:
+    alerts = alerts_payload.get("alerts")
+    top = alerts[0] if isinstance(alerts, list) and alerts and isinstance(alerts[0], Mapping) else {}
+    top_agent = str(top.get("agent_id") or "peer")
+    top_reason = str(top.get("reason_code") or "peer_alert")
+    count = int(alerts_payload.get("alert_count") or 1)
+    return (
+        f"supervised peer health alert requires supervisor intervention "
+        f"({count} peer(s), top={top_agent}:{top_reason})"
+    )
+
+
+def _supervisor_alert_overrides_scope_frontier(
+    agent_scope_frontier: Mapping[str, Any] | None,
+    *,
+    supervised_peer_alerts: Mapping[str, Any] | None,
+    prepared: _QuotaDecisionPreparation,
+    state: str,
+    receipt_bound_deferred: bool,
+    receipt_bound_monitor_settled: bool,
+    normal_delivery_allowed: bool,
+    should_run: bool,
+    effective_action: str,
+    reason: str,
+    selected_recommended_action: Any,
+    heartbeat_recommendation: dict[str, Any],
+) -> tuple[dict[str, Any] | None, bool, bool, str, str, Any, dict[str, Any]]:
+    if (
+        not agent_scope_frontier
+        or not supervised_peer_alerts
+        or not prepared.goal_health_ok
+        or state != "eligible"
+        or receipt_bound_deferred
+        or receipt_bound_monitor_settled
+        or read_frontier_action(agent_scope_frontier)
+        not in {
+            AgentScopeFrontierAction.AGENT_SCOPE_EXHAUSTED.value,
+            AgentScopeFrontierAction.AGENT_SCOPE_WAIT.value,
+            EffectiveAction.MONITOR_QUIET_SKIP.value,
+        }
+    ):
+        return (
+            dict(agent_scope_frontier) if isinstance(agent_scope_frontier, Mapping) else None,
+            normal_delivery_allowed,
+            should_run,
+            effective_action,
+            reason,
+            selected_recommended_action,
+            heartbeat_recommendation,
+        )
+    wake_reason = _supervisor_peer_alert_wake_reason(supervised_peer_alerts)
+    wake_action = EffectiveAction.NORMAL_RUN.value
+    return (
+        None,
+        True,
+        True,
+        wake_action,
+        wake_reason,
+        wake_reason,
+        {**heartbeat_recommendation, "recommended_mode": wake_action, "reason": wake_reason},
+    )
+
+
+def _resolve_monitor_quiet_skip(
+    prepared: _QuotaDecisionPreparation,
+    *,
+    replan_decision_allowed: bool,
+    normal_delivery_allowed: bool,
+    recovery_allowed: bool,
+    self_repair_allowed: bool,
+    should_run: bool,
+    effective_action: str,
+    reason: str,
+    heartbeat_recommendation: dict[str, Any],
+    ready_deferred_resume_candidates: Any,
+    supervised_peer_alerts: dict[str, Any] | None,
+) -> tuple[bool, bool, bool, str, str, dict[str, Any]]:
+    would_skip = (
+        not replan_decision_allowed
+        and normal_delivery_allowed
+        and not recovery_allowed
+        and not self_repair_allowed
+        and isinstance(prepared.work_lane_contract, dict)
+        and prepared.work_lane_contract.get("obligation")
+        == "quiet_until_material_monitor_transition"
+        and prepared.work_lane_contract.get("must_attempt_work") is False
+        and heartbeat_recommendation.get("recommended_mode")
+        == "monitor_quiet_until_material_transition"
+        and heartbeat_recommendation.get("notify") == "DONT_NOTIFY"
+        and not ready_deferred_resume_candidates
+    )
+    if would_skip and not supervised_peer_alerts:
+        return (
+            True,
+            False,
+            False,
+            EffectiveAction.MONITOR_QUIET_SKIP.value,
+            str(
+                heartbeat_recommendation.get("reason")
+                or "monitor-only polling has no material transition; skip delivery compute"
+            ),
+            heartbeat_recommendation,
+        )
+    if would_skip and supervised_peer_alerts:
+        wake_reason = _supervisor_peer_alert_wake_reason(supervised_peer_alerts)
+        return (
+            False,
+            normal_delivery_allowed,
+            should_run,
+            effective_action,
+            wake_reason,
+            {
+                **heartbeat_recommendation,
+                "recommended_mode": EffectiveAction.NORMAL_RUN.value,
+                "reason": wake_reason,
+            },
+        )
+    return (
+        False,
+        normal_delivery_allowed,
+        should_run,
+        effective_action,
+        reason,
+        heartbeat_recommendation,
+    )
 
 
 def _resolve_quota_should_run_route(
@@ -936,27 +1088,18 @@ def _resolve_quota_should_run_route(
             heartbeat_recommendation,
         )
         effective_action = EffectiveAction.QUOTA_SKIP.value
-    monitor_quiet_skip = (
-        not replan_decision_allowed
-        and normal_delivery_allowed
-        and not recovery_allowed
-        and not self_repair_allowed
-        and isinstance(prepared.work_lane_contract, dict)
-        and prepared.work_lane_contract.get("obligation")
-        == "quiet_until_material_monitor_transition"
-        and prepared.work_lane_contract.get("must_attempt_work") is False
-        and heartbeat_recommendation.get("recommended_mode")
-        == "monitor_quiet_until_material_transition"
-        and heartbeat_recommendation.get("notify") == "DONT_NOTIFY"
-        and not ready_deferred_resume_candidates
-    )
-    if monitor_quiet_skip:
-        normal_delivery_allowed = should_run = False
-        effective_action = EffectiveAction.MONITOR_QUIET_SKIP.value
-        reason = str(
-            heartbeat_recommendation.get("reason")
-            or "monitor-only polling has no material transition; skip delivery compute"
+    supervised_peer_alerts = _supervised_peer_alerts_for_prepared(prepared)
+    monitor_quiet_skip, normal_delivery_allowed, should_run, effective_action, reason, heartbeat_recommendation = (
+        _resolve_monitor_quiet_skip(
+            prepared, replan_decision_allowed=replan_decision_allowed,
+            normal_delivery_allowed=normal_delivery_allowed, recovery_allowed=recovery_allowed,
+            self_repair_allowed=self_repair_allowed, should_run=should_run,
+            effective_action=effective_action, reason=reason,
+            heartbeat_recommendation=heartbeat_recommendation,
+            ready_deferred_resume_candidates=ready_deferred_resume_candidates,
+            supervised_peer_alerts=supervised_peer_alerts,
         )
+    )
     selected_recommended_action = selected_recommended_action_from_work_lane(
         item,
         agent_todo_summary=prepared.agent_todo_summary,
@@ -1061,6 +1204,17 @@ def _resolve_quota_should_run_route(
         )
         if agent_scope_frontier and agent_lane_frontier_hint:
             agent_scope_frontier["frontier_hint"] = agent_lane_frontier_hint
+        agent_scope_frontier, normal_delivery_allowed, should_run, effective_action, reason, selected_recommended_action, heartbeat_recommendation = (
+            _supervisor_alert_overrides_scope_frontier(
+                agent_scope_frontier, supervised_peer_alerts=supervised_peer_alerts, prepared=prepared,
+                state=state, receipt_bound_deferred=receipt_bound_deferred,
+                receipt_bound_monitor_settled=receipt_bound_monitor_settled,
+                normal_delivery_allowed=normal_delivery_allowed, should_run=should_run,
+                effective_action=effective_action, reason=reason,
+                selected_recommended_action=selected_recommended_action,
+                heartbeat_recommendation=heartbeat_recommendation,
+            )
+        )
         if agent_scope_frontier:
             frontier_action = read_frontier_action(agent_scope_frontier)
             successor_replan_required = (
@@ -1104,9 +1258,9 @@ def _resolve_quota_should_run_route(
                         "no quota spend while explicit peer coordination is blocked"
                     ),
                 }
-    if vision_wait := _vision_recheck_wait(
+    if not supervised_peer_alerts and (vision_wait := _vision_recheck_wait(
         prepared, effective_action, due_monitor_attempt, agent_lane_next_action, heartbeat_recommendation,
-    ):
+    )):
         normal_delivery_allowed = should_run = False
         effective_action, reason, heartbeat_recommendation = vision_wait
         selected_recommended_action = reason
@@ -1181,6 +1335,7 @@ def _resolve_quota_should_run_route(
         vision_baseline_initialization=(
             run_decision.vision_baseline_initialization and replan_decision_allowed and should_run
         ),
+        supervised_peer_alerts=supervised_peer_alerts,
     )
 
 
@@ -1597,6 +1752,8 @@ def _build_quota_should_run_payload(
         })
     attach_turn_peer_coordination_digest(payload, prepared=prepared, turn_instance_id=turn_instance_id,
         runtime_root=_interaction_runtime_root(runtime_root, prepared.status_payload))
+    if route.supervised_peer_alerts:
+        payload["supervised_peer_alerts"] = route.supervised_peer_alerts
     return payload
 
 
