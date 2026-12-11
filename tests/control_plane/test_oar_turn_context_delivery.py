@@ -499,3 +499,108 @@ def test_oar_compaction_epoch_write_failure_forces_full_baseline_or_fails_closed
             req4, runtime_id="codex", runtime_root=runtime, project=project, permission_mode="read_only", oar_client=client
         )
     assert closed == ["sk-oar-offline"]
+
+
+@pytest.mark.parametrize("clear_in_memory_taint", [False, True], ids=["same_process", "cross_process_restart"])
+def test_oar_double_invalidation_failure_with_readable_epoch_forces_full_baseline_on_reopen(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, clear_in_memory_taint: bool
+) -> None:
+    """When both epoch write and cursor unlink fail while the old epoch remains readable, reopening forces full baseline."""
+    if os.name != "posix" or not hasattr(os, "getuid"):
+        pytest.skip("private capture context-read requires POSIX")
+    import loopx.control_plane.turn_driver.oar_turn_host as oar_host_mod
+    from loopx.control_plane.turn_driver.host_candidate import extract_turn_authority, render_prompt
+    from loopx.control_plane.turn_driver.host_failure import BuiltInHostError
+    from loopx.control_plane.turn_driver.oar_turn_host import (
+        _oar_epoch_state_path,
+        run_oar_turn_host,
+    )
+
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    fixture = _fixture_module()
+    project, runtime, _workspace, registry = fixture._write_fixture(tmp_path, turn_count=6)
+    state = project / ".codex/goals" / fixture.GOAL_ID / "ACTIVE_GOAL_STATE.md"
+    summary = parse_active_state_todos(state.read_text(encoding="utf-8"), state_path=state, item_limit=None)
+    initialize_canonical_authority(
+        runtime,
+        fixture.GOAL_ID,
+        build_todo_runtime_shadow_projection(
+            goal_id=fixture.GOAL_ID,
+            handoff_mode="soft_claim",
+            todos=summary["agent_todos"]["items"],
+        ),
+        state_path=state,
+        provider="sqlite",
+    )
+    candidate = {
+        "result_kind": "validated_progress",
+        "classification": "offline_oar_double_fail_reopen",
+        "summary": "Verified double invalidation recovery rebuilds full baseline.",
+        "recommended_action": "Continue next work item.",
+        "next_action": "Proceed to next bounded step.",
+        "delivery_batch_scale": "single_surface",
+        "delivery_outcome": "outcome_progress",
+        "path_delta_mode": "unchanged",
+        "vision_unchanged_reason": "Double-failure reopen verification turn.",
+        "work_evidence": ["Verified offline artifact"],
+        "validation_evidence": ["Double-failure reopen check passed"],
+    }
+    monkeypatch.setattr(
+        "loopx.control_plane.turn_driver.native_context_profile.private_capture_supported",
+        lambda: True,
+    )
+    session_id = "oar-double-fail-readable-epoch"
+    client = _OfflineOarClient(native_session_id=session_id, candidate=candidate)
+
+    # Turn 1: normal compaction creates a real readable 0o600 epoch marker on disk.
+    client.emit_compaction_on_turns.add(1)
+    req1 = _build_sanitized_request(tmp_path, fixture, project, runtime, registry, tid="oar-df-t1", action="start_new")
+    run_oar_turn_host(
+        req1, runtime_id="codex", runtime_root=runtime, project=project, permission_mode="read_only", oar_client=client
+    )
+    epoch_path = _oar_epoch_state_path(runtime, "codex", session_id)
+    assert epoch_path.is_file()
+    initial_epoch_doc = epoch_path.read_text(encoding="utf-8")
+
+    # Turn 2: full baseline persisted against the readable epoch marker.
+    req2 = _build_sanitized_request(tmp_path, fixture, project, runtime, registry, tid="oar-df-t2", action="resume")
+    run_oar_turn_host(
+        req2, runtime_id="codex", runtime_root=runtime, project=project, permission_mode="read_only", oar_client=client
+    )
+    assert '"mode":"delta"' not in client.sent_prompts[1]
+
+    # Turn 3: hot delta observes compaction; BOTH epoch write AND cursor unlink fail while epoch stays readable.
+    client.emit_compaction_on_turns.add(3)
+    orig_write_text = Path.write_text
+
+    def _fail_epoch_write(self: Path, data: str, *args: Any, **kwargs: Any) -> int:
+        if self == epoch_path:
+            raise PermissionError("simulated read-only epoch marker")
+        return orig_write_text(self, data, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "write_text", _fail_epoch_write)
+    monkeypatch.setattr(oar_host_mod, "_invalidate_oar_context_baseline", lambda *_a, **_kw: False)
+
+    req3 = _build_sanitized_request(tmp_path, fixture, project, runtime, registry, tid="oar-df-t3", action="resume")
+    with pytest.raises(BuiltInHostError, match="compaction observed") as exc_info:
+        run_oar_turn_host(
+            req3, runtime_id="codex", runtime_root=runtime, project=project, permission_mode="read_only", oar_client=client
+        )
+    assert exc_info.value.native_session_sha256 is None
+    assert '"mode":"delta"' in client.sent_prompts[2]
+    # Old epoch marker is STILL readable on disk with its original content!
+    assert epoch_path.read_text(encoding="utf-8") == initial_epoch_doc
+
+    if clear_in_memory_taint:
+        with oar_host_mod._UNCONFIRMED_COMPACTION_LOCK:
+            oar_host_mod._UNCONFIRMED_COMPACTION_EPOCHS.clear()
+
+    # Turn 4: reopening the exact same OAR session_id MUST deliver a full baseline (never a stale delta).
+    monkeypatch.setattr(Path, "write_text", orig_write_text)
+    req4 = _build_sanitized_request(tmp_path, fixture, project, runtime, registry, tid="oar-df-t4", action="resume")
+    generic_prompt_4 = render_prompt(extract_turn_authority(req4))
+    run_oar_turn_host(
+        req4, runtime_id="codex", runtime_root=runtime, project=project, permission_mode="read_only", oar_client=client
+    )
+    assert '"mode":"delta"' not in client.sent_prompts[3]
+    assert len(client.sent_prompts[3].encode("utf-8")) == len(generic_prompt_4.encode("utf-8"))

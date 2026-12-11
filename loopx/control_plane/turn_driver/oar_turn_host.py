@@ -16,6 +16,7 @@ import hashlib
 import json
 import math
 from pathlib import Path
+import threading
 from typing import Any
 import uuid
 
@@ -185,12 +186,68 @@ def _observe_oar_terminal_compaction(
     return next_session_id, (compaction_observed or terminal_compacted)
 
 
+_UNCONFIRMED_COMPACTION_LOCK = threading.Lock()
+_UNCONFIRMED_COMPACTION_EPOCHS: set[tuple[str, str, str]] = set()
+
+
 def _oar_epoch_state_path(runtime_root: Path, runtime: str, session_id: str) -> Path:
     digest = hashlib.sha256(f"{runtime}:{session_id}".encode("utf-8")).hexdigest()[:24]
     return runtime_root / "context-delivery" / "oar-epochs" / f"{digest}.json"
 
 
+def _oar_compaction_taint_path(runtime_root: Path, runtime: str, session_id: str) -> Path:
+    digest = hashlib.sha256(f"{runtime}:{session_id}".encode("utf-8")).hexdigest()[:24]
+    return runtime_root / "context-delivery" / "oar-compaction-taints" / f"{digest}.taint"
+
+
+def _oar_compaction_taint_key(runtime_root: Path, runtime: str, session_id: str) -> tuple[str, str, str]:
+    return (str(runtime_root.expanduser().resolve(strict=False)), runtime, session_id)
+
+
+def _mark_oar_compaction_unconfirmed(runtime_root: Path, runtime: str, session_id: str) -> None:
+    key = _oar_compaction_taint_key(runtime_root, runtime, session_id)
+    with _UNCONFIRMED_COMPACTION_LOCK:
+        _UNCONFIRMED_COMPACTION_EPOCHS.add(key)
+    taint_path = _oar_compaction_taint_path(runtime_root, runtime, session_id)
+    try:
+        taint_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        taint_path.write_text(
+            json.dumps({"runtime": runtime, "session_id": session_id, "unconfirmed": True}),
+            encoding="utf-8",
+        )
+        taint_path.chmod(0o600)
+    except OSError:
+        pass
+
+
+def _clear_oar_compaction_unconfirmed(runtime_root: Path, runtime: str, session_id: str) -> None:
+    key = _oar_compaction_taint_key(runtime_root, runtime, session_id)
+    with _UNCONFIRMED_COMPACTION_LOCK:
+        _UNCONFIRMED_COMPACTION_EPOCHS.discard(key)
+    taint_path = _oar_compaction_taint_path(runtime_root, runtime, session_id)
+    try:
+        taint_path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _is_oar_compaction_unconfirmed(runtime_root: Path, runtime: str, session_id: str) -> bool:
+    key = _oar_compaction_taint_key(runtime_root, runtime, session_id)
+    with _UNCONFIRMED_COMPACTION_LOCK:
+        if key in _UNCONFIRMED_COMPACTION_EPOCHS:
+            return True
+    taint_path = _oar_compaction_taint_path(runtime_root, runtime, session_id)
+    try:
+        return taint_path.exists()
+    except OSError:
+        return True
+
+
 def _read_oar_session_epoch(runtime_root: Path, runtime: str, session_id: str) -> str:
+    if _is_oar_compaction_unconfirmed(runtime_root, runtime, session_id):
+        # Previous compaction invalidation was unconfirmed; ignore any stale
+        # readable epoch marker on disk and force a full baseline rebuild.
+        return f"unconfirmed-compaction:{uuid.uuid4().hex}"
     path = _oar_epoch_state_path(runtime_root, runtime, session_id)
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -255,15 +312,21 @@ def _rotate_oar_session_epoch(
             encoding="utf-8",
         )
         path.chmod(0o600)
+        _clear_oar_compaction_unconfirmed(runtime_root, runtime, session_id)
         return True
     except OSError:
-        return _invalidate_oar_context_baseline(
+        invalidated = _invalidate_oar_context_baseline(
             runtime_root,
             runtime,
             session_id,
             session_scope=session_scope,
             identity=identity,
         )
+        if invalidated:
+            _clear_oar_compaction_unconfirmed(runtime_root, runtime, session_id)
+            return True
+        _mark_oar_compaction_unconfirmed(runtime_root, runtime, session_id)
+        return False
 
 
 def _build_oar_model_delivery(
@@ -497,10 +560,19 @@ def run_oar_turn_host(
             pass
 
     if not epoch_invalidated:
+        if rotation_session_id:
+            _mark_oar_compaction_unconfirmed(runtime_root, resolved_runtime, rotation_session_id)
+        if session_file is not None:
+            try:
+                target = getattr(session_file, "path", session_file)
+                if isinstance(target, Path):
+                    target.unlink(missing_ok=True)
+            except OSError:
+                pass
         raise BuiltInHostError(
             "OAR compaction observed but context epoch could not be persisted or invalidated",
             failure_kind="unknown",
-            native_session_id=native_session_id or None,
+            native_session_id=None,
         )
 
     if goal_admission is not None:
