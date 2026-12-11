@@ -171,7 +171,7 @@ import { machineSummaries, threadMachine, parseThreadLink } from './extensions/p
 import { createThreadFeed } from './extensions/thread-feed';
 import { cachedAgentMarks, cachedThreads, rememberAgentMarks, rememberThreads } from './thread-cache';
 import { cachedAgents, cachedDraft, cachedModels, rememberAgents, rememberDraft, rememberModels } from './host-cache';
-import { clampSidebarWidth, defaultSidebarWidth, forkGroupsByRoot, ownRows, savedSidebarWidth, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, type HostSource } from './sidebar';
+import { clampSidebarWidth, defaultSidebarWidth, forkGroupsByRoot, initialDraftMain, ownRows, savedKindFilter, savedSidebarWidth, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, type HostSource } from './sidebar';
 import { enabledViews, extensionHash, looksLikeExtensionRoute, resolveExtensionRoute } from './extensions/routes';
 import { AgentPicker, type DiscoveredAccount, type DiscoveredAgent, effortsForModel, imagesBlocked, imagesNote, modelName, offeredAgent, resolveModel, speedsForModel, ModelPicker, PermissionPicker, UsageMeter, WorkspacePicker } from './components/Pickers';
 import { Sidebar, SIDEBAR_SHORTCUT } from './components/Sidebar';
@@ -648,6 +648,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
       .then((thread) => {
         setThreads((prev) => [thread, ...prev.filter((t) => t.id !== thread.id)]);
         setExternalSessions((prev) => prev.filter((s) => `${s.agent}:${s.sessionId}` !== key));
+        setDraftMain(false);
         setSelectedId(thread.id);
         setImportingExternal(null);
         // Importing a session from outside the project roots adds its directory there: show it.
@@ -736,7 +737,22 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   // A new thread may start in a git worktree of its directory; offered only when the directory is in a repository.
   const [draftWorktree, setDraftWorktree] = useState(false);
   // Starting a thing: enters Goal-backed Main Conversation mode directly without a manual LoopX toggle.
-  const [draftMain, setDraftMain] = useState(false);
+  const [draftMain, setDraftMain] = useState(() => {
+    const storagePrefix = showcase ? 'calli.showcase.sidebar' : 'calli.sidebar';
+    let storedKind = null;
+    try {
+      storedKind = savedKindFilter(window.localStorage.getItem(`${storagePrefix}.kindFilter`));
+    } catch {
+      storedKind = null;
+    }
+    return initialDraftMain({
+      demo,
+      showcase: Boolean(showcase),
+      hasStartThreadOrDraft: typeof start === 'object' && ('thread' in start || 'draft' in start),
+      hash: window.location.hash,
+      storedKind,
+    });
+  });
   const [goalCaps, setGoalCaps] = useState<GoalAgentCapability[]>([]);
   const [draftGoalPermission, setDraftGoalPermission] = useState<GoalPermission | null>(null);
   // The dialog a Goal is created from when the composer's settings cannot be used as they stand; the words, the pictures and the files travel with it.
@@ -1374,7 +1390,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     if (startupSettings.startupPage === 'recent-thread') {
       const recent = topLevelThreads.filter(thread => !thread.archivedAt)
         .reduce<Thread | null>((latest, thread) => !latest || thread.updatedAt > latest.updatedAt ? thread : latest, null);
-      if (recent) { setSelectedIdState(recent.id); setDrawer(false); }
+      if (recent) { setDraftMain(false); setSelectedIdState(recent.id); setDrawer(false); }
     }
   }, [startupSettings, observedAt, topLevelThreads]);
 
@@ -2390,6 +2406,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
         ? prev.map((t) => (t.id === thread.id ? thread : t))
         : [thread, ...prev],
     );
+    setDraftMain(false);
     setSelectedId(thread.id);
     setView('thread');
     setDrawer(false);
@@ -2721,6 +2738,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   };
 
   const pick = (id: string) => navigate(() => {
+    setDraftMain(false);
     setGoalOrigin(null);
     setGoalRequest(null);
     setView('thread'); setSelectedId(id); setDrawer(false);

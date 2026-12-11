@@ -337,7 +337,7 @@ export function Sidebar({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [coreDirectory?.active, coreDirectory?.selectedGoalId]);
   useEffect(() => {
-    if (mainDraftActive && !prevMainDraftRef.current) {
+    if (mainDraftActive && !prevMainDraftRef.current && storedKind === null) {
       chooseKindFilter('main');
     }
     prevMainDraftRef.current = mainDraftActive;
@@ -1215,21 +1215,21 @@ export function Sidebar({
             <div className={`sidebar-segment${onOpenSteward ? ' sidebar-segment-3' : ''}`} role="group" aria-label={t('sidebar.kindFilter.label')} data-testid="sidebar-segment">
               <button
                 type="button"
-                className={`sidebar-seg-btn${!stewardActive && effectiveKind === 'ordinary' ? ' active' : ''}`}
-                data-testid="sidebar-seg-chat"
-                aria-pressed={!stewardActive && effectiveKind === 'ordinary'}
-                onClick={() => selectTab('ordinary')}
-              >
-                <span>{t('sidebar.modeChat')}</span>
-              </button>
-              <button
-                type="button"
                 className={`sidebar-seg-btn${!stewardActive && effectiveKind === 'main' ? ' active' : ''}`}
                 data-testid="sidebar-seg-loop"
                 aria-pressed={!stewardActive && effectiveKind === 'main'}
                 onClick={() => selectTab('main')}
               >
                 <span>{t('sidebar.modeLoop')}</span>
+              </button>
+              <button
+                type="button"
+                className={`sidebar-seg-btn${!stewardActive && effectiveKind === 'ordinary' ? ' active' : ''}`}
+                data-testid="sidebar-seg-chat"
+                aria-pressed={!stewardActive && effectiveKind === 'ordinary'}
+                onClick={() => selectTab('ordinary')}
+              >
+                <span>{t('sidebar.modeChat')}</span>
               </button>
               {onOpenSteward && (
                 <button

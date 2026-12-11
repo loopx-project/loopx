@@ -231,8 +231,9 @@ export function threadSidebarKind(
 }
 
 /**
- * Resolves the active sidebar conversation tab (`ordinary` = Chat, `main` = loop) so the tabs stay
- * mutually exclusive without stranding a loop-only workspace on an empty Chat tab on first load.
+ * Resolves the active sidebar conversation tab (`main` = loop, `ordinary` = Chat) so the tabs stay
+ * mutually exclusive while prioritizing `loop` by default unless the user stored an explicit tab
+ * preference or opened an ordinary conversation.
  */
 export function resolveSidebarTabKind(opts: {
   stored: SidebarTabKind | null;
@@ -241,11 +242,26 @@ export function resolveSidebarTabKind(opts: {
   rows: Thread[];
 }): SidebarTabKind {
   if (opts.stored) return opts.stored;
-  if (opts.mainDraftActive) return 'main';
   if (opts.selectedKind) return opts.selectedKind;
-  if (opts.rows.some((row) => !isLoopxRow(row))) return 'ordinary';
-  if (opts.rows.some(isLoopxRow)) return 'main';
-  return 'ordinary';
+  if (opts.mainDraftActive) return 'main';
+  return 'main';
+}
+
+/**
+ * Resolves whether the initial blank new-conversation canvas should start in loop creation mode.
+ * Defaults to `true` on fresh root entry while preserving an explicit stored `'ordinary'` tab
+ * preference, thread/draft deep-links, and demo/showcase modes.
+ */
+export function initialDraftMain(opts: {
+  demo: boolean;
+  showcase: boolean;
+  hasStartThreadOrDraft: boolean;
+  hash: string;
+  storedKind: SidebarTabKind | null;
+}): boolean {
+  if (opts.demo || opts.showcase || opts.hasStartThreadOrDraft) return false;
+  if (opts.hash.startsWith('#/thread/')) return false;
+  return opts.storedKind !== 'ordinary';
 }
 
 export interface SidebarStatusPartition {
