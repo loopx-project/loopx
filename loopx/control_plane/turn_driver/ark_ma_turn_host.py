@@ -125,7 +125,15 @@ class ArkMaSubprocessClient:
                 failure_kind="executor_timeout",
             )
         try:
-            proc = subprocess.run(argv, text=True, capture_output=True, timeout=proc_timeout, check=False)
+            proc = subprocess.run(
+                argv,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                capture_output=True,
+                timeout=proc_timeout,
+                check=False,
+            )
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise ArkMaClientError(
                 f"managed-agent CLI session create failed: {exc}",
@@ -171,6 +179,8 @@ class ArkMaSubprocessClient:
             proc = subprocess.run(
                 argv,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 capture_output=True,
                 timeout=proc_timeout,
                 check=False,
