@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { mkdtempSync, mkdirSync, rmSync } from 'node:fs';
@@ -788,6 +789,89 @@ test('warm limit=1 CLI queries read 0 historical raw events and input event budg
       coord.dispose();
       await new Promise<void>((r) => localServer.close(() => r()));
     }
+  } finally {
+    await h.close();
+  }
+});
+
+test('high-frequency gram search orders candidates by turn_index DESC even when newest UUID turn_id sorts lexicographically first', async () => {
+  const h = makeStoreHarness();
+  try {
+    createThreadRow(h.store, 'lead-1', h.cwd, 'Lead');
+    createThreadRow(h.store, 'worker-uuid', h.cwd, 'uuid-worker');
+
+    // 160 older turns with lexicographically high UUIDs ("ffff...") + random UUIDs sharing a frequent token.
+    for (let i = 1; i <= 160; i++) {
+      const hex = i.toString(16).padStart(12, '0');
+      const oldTurnId = i % 2 === 0 ? `ffff0000-0000-4000-8000-${hex}` : `f${randomUUID().slice(1)}`;
+      appendTurnEvents(h.store, 'worker-uuid', oldTurnId, {
+        ts: `2026-12-10T14:${String(Math.floor(i / 60)).padStart(2, '0')}:${String(i % 60).padStart(2, '0')}.000Z`,
+        ask: `Check subsystem round ${i}`,
+        tools: [
+          {
+            name: 'run_command',
+            command: 'check --subsystem shared_high_freq_token',
+            file: 'src/subsystem.ts',
+            exitCode: 0,
+            output: `shared_high_freq_token round ${i} ok`,
+          },
+        ],
+        answer: `Round ${i} shared_high_freq_token healthy.`,
+      });
+    }
+
+    // Newest turn has lexicographically smallest UUID ("00000000-...") that would be dropped by lexicographical slice(-N).
+    const newestUuidTurnId = '00000000-0000-4000-8000-000000000001';
+    appendTurnEvents(h.store, 'worker-uuid', newestUuidTurnId, {
+      ts: '2026-12-10T15:00:00.000Z',
+      ask: 'Final subsystem check',
+      tools: [
+        {
+          name: 'run_command',
+          command: 'check --subsystem shared_high_freq_token',
+          file: 'src/subsystem.ts',
+          exitCode: 1,
+          output: 'shared_high_freq_token LatestZeroPrefixUuidFailure',
+        },
+      ],
+      answer: 'Latest turn failed with LatestZeroPrefixUuidFailure.',
+    });
+
+    const provider = new WorkbenchSessionRetrievalProvider(h.store, { maxEventsPerSync: 800, maxCandidateTurns: 16 });
+    const retrieval = new WorkerSessionRetrieval(provider);
+    const res = retrieval.execute(
+      {
+        operation: 'search',
+        scope: {
+          schema_version: WORKER_SESSION_SCOPE_SCHEMA,
+          unit_scope_id: 'lead-1',
+          caller_agent_id: 'lead-1',
+          target_agent_id: 'uuid-worker',
+        },
+        query: 'shared_high_freq_token',
+        limit: 3,
+        execute: true,
+      },
+      {
+        authorizedTargets: [
+          {
+            targetAgentId: 'worker-uuid',
+            targetName: 'uuid-worker',
+            threadId: 'worker-uuid',
+            sessionRef: opaqueSessionRef('worker-uuid'),
+            role: 'worker',
+            hostObservedState: 'idle',
+            requestIds: [],
+            todoIds: [],
+          },
+        ],
+      },
+    );
+
+    assert.equal(res.context.hits?.[0]?.turn_id, newestUuidTurnId);
+    assert.match(res.context.hits?.[0]?.snippet ?? '', /LatestZeroPrefixUuidFailure/);
+    assert.equal(res.receipt.coverage_state, 'partial');
+    assert.equal(res.receipt.truncated, true);
   } finally {
     await h.close();
   }

@@ -1111,90 +1111,62 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
       const facetClauses: string[] = [];
       const facetParams: Array<string | number> = [];
       if (facets?.exitCode !== undefined) {
-        facetClauses.push('max_exit_code = ?');
+        facetClauses.push('t.max_exit_code = ?');
         facetParams.push(facets.exitCode);
       }
       if (facets?.file) {
-        facetClauses.push("LOWER(touched_files) LIKE ? ESCAPE '\\'");
+        facetClauses.push("LOWER(t.touched_files) LIKE ? ESCAPE '\\'");
         facetParams.push(`%${escapeSqlLike(facets.file.toLowerCase())}%`);
       }
       if (facets?.toolName) {
-        facetClauses.push("LOWER(tool_names) LIKE ? ESCAPE '\\'");
+        facetClauses.push("LOWER(t.tool_names) LIKE ? ESCAPE '\\'");
         facetParams.push(`%${escapeSqlLike(facets.toolName.toLowerCase())}%`);
       }
       if (facets?.eventKinds?.length === 1 && facets.eventKinds[0] === 'tool_error') {
-        facetClauses.push('has_error = 1');
+        facetClauses.push('t.has_error = 1');
       }
       const facetWhere = facetClauses.length ? ` AND ${facetClauses.join(' AND ')}` : '';
 
       if (queryGrams.size > 0) {
-        // Intersect gram postings in SQLite BEFORE touching worker_session_retrieval_turns.
-        let allowedIndexedKeys: Set<string> | null = null;
-        const gramStmt = this.store.db.prepare(
-          `SELECT thread_id, turn_id FROM worker_session_retrieval_grams
-           WHERE gram = ? AND thread_id IN (${threadPlaceholders})`,
-        );
-        for (const gram of queryGrams) {
-          const rows = gramStmt.all(gram, ...threadIds) as Array<{ thread_id: string; turn_id: string }>;
-          const set = new Set(rows.map((r) => `${r.thread_id}\0${r.turn_id}`));
-          if (allowedIndexedKeys === null) {
-            allowedIndexedKeys = set;
-          } else {
-            for (const k of allowedIndexedKeys) {
-              if (!set.has(k)) allowedIndexedKeys.delete(k);
-            }
-          }
-          if (allowedIndexedKeys.size === 0) break;
-        }
-
-        if (allowedIndexedKeys && allowedIndexedKeys.size > 0) {
-          const turnIdsByThread = new Map<string, string[]>();
-          for (const key of allowedIndexedKeys) {
-            const sep = key.indexOf('\0');
-            const tid = key.slice(0, sep);
-            const turnId = key.slice(sep + 1);
-            let arr = turnIdsByThread.get(tid);
-            if (!arr) {
-              arr = [];
-              turnIdsByThread.set(tid, arr);
-            }
-            arr.push(turnId);
-          }
-
-          let remainingFetch = candidateCap + 1;
-          for (const [tid, turnIds] of turnIdsByThread) {
-            if (remainingFetch <= 0) break;
-            const batchIds = turnIds.slice(-Math.max(remainingFetch * 2, 64));
-            if (turnIds.length > batchIds.length) candidateCapHit = true;
-            const turnPlaceholders = batchIds.map(() => '?').join(', ');
-            const rows = this.store.db
-              .prepare(
-                `SELECT thread_id, turn_id, turn_index, ts, max_seq, turn_input, assistant_conclusion,
-                        tool_intent, error_signature, touched_files, tool_names, max_exit_code, has_error, last_event_ref, redaction_categories
-                 FROM worker_session_retrieval_turns
-                 WHERE thread_id = ? AND turn_id IN (${turnPlaceholders})${facetWhere}
-                 ORDER BY turn_index DESC
-                 LIMIT ?`,
-              )
-              .all(tid, ...batchIds, ...facetParams, remainingFetch) as unknown as StoredTurnRow[];
-            if (rows.length >= remainingFetch) candidateCapHit = true;
-            for (const r of rows.slice(0, candidateCap)) {
-              const rec = rowToExtractedRecord(r);
-              merged.set(`${rec.threadId}:${rec.turnId}`, rec);
-              remainingFetch -= 1;
-              if (remainingFetch <= 1 && merged.size >= candidateCap) break;
-            }
-          }
+        // Intersect gram postings and rank strictly by t.turn_index DESC in SQLite
+        // (never slicing turn_id strings lexicographically, since production turnIds are random UUIDs).
+        const gramList = [...queryGrams].slice(0, 64);
+        const gramPlaceholders = gramList.map(() => '?').join(', ');
+        const rows = this.store.db
+          .prepare(
+            `SELECT t.thread_id, t.turn_id, t.turn_index, t.ts, t.max_seq, t.turn_input, t.assistant_conclusion,
+                    t.tool_intent, t.error_signature, t.touched_files, t.tool_names, t.max_exit_code, t.has_error,
+                    t.last_event_ref, t.redaction_categories
+             FROM (
+               SELECT thread_id, turn_id
+               FROM worker_session_retrieval_grams
+               WHERE gram IN (${gramPlaceholders})
+                 AND thread_id IN (${threadPlaceholders})
+               GROUP BY thread_id, turn_id
+               HAVING COUNT(*) = ?
+             ) g
+             JOIN worker_session_retrieval_turns t
+               ON t.thread_id = g.thread_id AND t.turn_id = g.turn_id
+             WHERE 1 = 1${facetWhere}
+             ORDER BY t.turn_index DESC
+             LIMIT ?`,
+          )
+          .all(...gramList, ...threadIds, gramList.length, ...facetParams, candidateCap + 1) as unknown as StoredTurnRow[];
+        if (rows.length > candidateCap) candidateCapHit = true;
+        for (const r of rows.slice(0, candidateCap)) {
+          const rec = rowToExtractedRecord(r);
+          merged.set(`${rec.threadId}:${rec.turnId}`, rec);
         }
       } else {
         // Facet-only or short-term query without 3-char ASCII grams: push SQL facets + bounded LIMIT directly.
         const rows = this.store.db
           .prepare(
-            `SELECT thread_id, turn_id, turn_index, ts, max_seq, turn_input, assistant_conclusion,
-                    tool_intent, error_signature, touched_files, tool_names, max_exit_code, has_error, last_event_ref, redaction_categories
-             FROM worker_session_retrieval_turns
-             WHERE thread_id IN (${threadPlaceholders})${facetWhere}
-             ORDER BY turn_index DESC
+            `SELECT t.thread_id, t.turn_id, t.turn_index, t.ts, t.max_seq, t.turn_input, t.assistant_conclusion,
+                    t.tool_intent, t.error_signature, t.touched_files, t.tool_names, t.max_exit_code, t.has_error,
+                    t.last_event_ref, t.redaction_categories
+             FROM worker_session_retrieval_turns t
+             WHERE t.thread_id IN (${threadPlaceholders})${facetWhere}
+             ORDER BY t.turn_index DESC
              LIMIT ?`,
           )
           .all(...threadIds, ...facetParams, candidateCap + 1) as unknown as StoredTurnRow[];
