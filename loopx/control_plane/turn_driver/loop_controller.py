@@ -15,6 +15,7 @@ from ..effect_runtime import (
     effect_runtime_request_scope,
     source_number_tokens,
 )
+from ..quota.effective_action import EffectiveAction
 from .driver import _historical_route_text
 from .transaction import LoopXTurnResultKind
 from .turn_contract_generated import LoopDisposition as LoopDisposition
@@ -309,7 +310,7 @@ def resolve_validated_progress_continuation_step(
                     allow_host_execution_preparation
                     and disposition.get("disposition") == LoopDisposition.WAIT.value
                     and quota_decision.get("should_run") is True
-                    and quota_decision.get("effective_action") == "normal_run"
+                    and quota_decision.get("effective_action") == EffectiveAction.NORMAL_RUN.value
                 ):
                     return None
                 prep = compact_execution_preparation_request(quota_decision)
