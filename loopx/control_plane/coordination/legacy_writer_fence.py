@@ -24,6 +24,7 @@ from .shadow_management import (
     ShadowManagementError, read_shadow_bootstrap_source_path, read_shadow_management_state, require_shadow_primary_write_allowed,
 )
 from .coordination_state_contract_generated import (
+    COORDINATION_STATE_CONTRACT,
     LEGACY_COORDINATION_WRITE_CHECK_REQUEST_SCHEMA,
     LEGACY_COORDINATION_WRITE_CHECK_RESULT_SCHEMA,
 )
@@ -33,17 +34,13 @@ LEGACY_COORDINATION_WRITE_CHECK_METHOD = (
     "coordination.local_authority.legacy_write_check"
 )
 
+_FENCE_STORAGE = COORDINATION_STATE_CONTRACT["legacy_writer_fence_storage"]
 
 # Caller adapter: remediation is rendered here, never inside the TypeScript
 # write check, which owns only the stable typed reason and the fence binding
 # facts.  Tokens are substituted in one pass, so a data value is never
-# re-scanned for tokens.  Keep byte-identical with the TypeScript
-# LEGACY_WRITER_FENCED_REMEDIATION.
-LEGACY_WRITER_FENCED_REMEDIATION = (
-    "legacy coordination writer is fenced; use the promoted canonical authority "
-    "({authority_mode}) for goal {goal_id}; fence {fence_id}; "
-    "the primary record was not changed"
-)
+# re-scanned for tokens.  Single-sourced from coordination_state_contract_v0.json.
+LEGACY_WRITER_FENCED_REMEDIATION: str = _FENCE_STORAGE["fenced_remediation_template"]
 _REMEDIATION_TOKENS = re.compile(r"\{(authority_mode|goal_id|fence_id)\}")
 
 
@@ -77,26 +74,26 @@ class LegacyCoordinationWriterFenced(RuntimeError):
         self.payload = payload
 
 
+def _goal_digest(goal_id: str) -> str:
+    return hashlib.sha256(goal_id.encode("utf-8")).hexdigest()[: _FENCE_STORAGE["goal_digest_hex_length"]]
+
+
+def _file_store_root(runtime_root: Path) -> Path:
+    return runtime_root / _FENCE_STORAGE["authority_transition_dir"] / _FENCE_STORAGE["file_store_dir"]
+
+
 def legacy_coordination_writer_fence_path(
     *, runtime_root: Path, goal_id: str
 ) -> Path:
-    digest = hashlib.sha256(goal_id.encode("utf-8")).hexdigest()[:16]
-    return (
-        runtime_root
-        / "authority-transition"
-        / "file-v0"
-        / f"legacy-writer-fence-{digest}.json"
-    )
+    return _file_store_root(runtime_root) / f"{_FENCE_STORAGE['fence_file_prefix']}-{_goal_digest(goal_id)}.json"
 
 
 def legacy_coordination_todo_lock_path(*, runtime_root: Path, goal_id: str) -> Path:
-    digest = hashlib.sha256(goal_id.encode("utf-8")).hexdigest()[:16]
-    return (
-        runtime_root
-        / "authority-transition"
-        / "file-v0"
-        / f"legacy-todo-writer-{digest}"
-    )
+    return _file_store_root(runtime_root) / f"{_FENCE_STORAGE['todo_lock_key']}-{_goal_digest(goal_id)}"
+
+
+def legacy_coordination_lease_lock_path(*, runtime_root: Path, goal_id: str) -> Path:
+    return _file_store_root(runtime_root) / f"{_FENCE_STORAGE['lease_lock_key']}-{_goal_digest(goal_id)}"
 
 
 def _require_other_goal_source_write_allowed(

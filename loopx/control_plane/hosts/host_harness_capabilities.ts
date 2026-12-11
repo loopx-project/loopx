@@ -587,7 +587,7 @@ export const DEFAULT_HOST_CAPABILITIES_REGISTRY: HostCapabilitiesRegistry =
 
 // Scheduler surfaces and the visible Turn selector have existing public IDs.
 // Resolve only their exact aliases. A distinct surface needs its own facts.
-const RUNTIME_HOST_ALIASES: ReadonlyMap<string, string> = new Map([
+export const RUNTIME_HOST_ALIASES: ReadonlyMap<string, string> = new Map([
   ["antigravity_app", "antigravity-app"],
   ["ark_managed_agent", "ark-managed-agent"],
   ["claude-code", "claude"],
