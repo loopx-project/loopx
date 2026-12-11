@@ -388,7 +388,12 @@ def test_oar_turn_host_pre_prompt_failure_preserves_error_and_closes_session(
     assert prompt_calls == 0
 
 
+@pytest.mark.parametrize(
+    "signal_mode",
+    ["stream_event", "terminal_compacted", "terminal_compaction_observed"],
+)
 def test_oar_compaction_epoch_write_failure_forces_full_baseline_or_fails_closed(
+    signal_mode: str,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -434,19 +439,27 @@ def test_oar_compaction_epoch_write_failure_forces_full_baseline_or_fails_closed
 
     # Case 1: epoch path occupied by a directory -> write raises IsADirectoryError;
     # baseline invalidation + fail-closed epoch read guarantees Turn 3 sends full baseline.
-    client = _OfflineOarClient(native_session_id="oar-sess-dir-block", candidate=candidate)
-    client.emit_compaction_on_turns.add(2)
+    session_id = f"oar-sess-block-{signal_mode}"
+    client = _OfflineOarClient(native_session_id=session_id, candidate=candidate)
+    if signal_mode == "stream_event":
+        client.emit_compaction_on_turns.add(2)
     req1 = _build_sanitized_request(tmp_path, fixture, project, runtime, registry, tid="oar-dir-t1", action="start_new")
     run_oar_turn_host(
         req1, runtime_id="codex", runtime_root=runtime, project=project, permission_mode="read_only", oar_client=client
     )
-    epoch_path = _oar_epoch_state_path(runtime, "codex", "oar-sess-dir-block")
+    epoch_path = _oar_epoch_state_path(runtime, "codex", session_id)
     orig_prompt_stream = client.prompt_stream
 
     def _prompt_stream_block_epoch(params: dict[str, Any], *, on_event=None, **kwargs: Any) -> dict[str, Any]:
         res = orig_prompt_stream(params, on_event=on_event, **kwargs)
-        if len(client.sent_prompts) == 2:
-            epoch_path.mkdir(parents=True, exist_ok=True)
+        turn_num = len(client.sent_prompts)
+        if turn_num in {2, 4}:
+            if signal_mode == "terminal_compacted":
+                res = {**res, "compacted": True}
+            elif signal_mode == "terminal_compaction_observed":
+                res = {**res, "compaction_observed": True}
+            if turn_num == 2:
+                epoch_path.mkdir(parents=True, exist_ok=True)
         return res
 
     client.prompt_stream = _prompt_stream_block_epoch  # type: ignore[method-assign]
@@ -474,7 +487,8 @@ def test_oar_compaction_epoch_write_failure_forces_full_baseline_or_fails_closed
         orig_close(session_key, **kwargs)
 
     client.close_session = _track_close  # type: ignore[method-assign]
-    client.emit_compaction_on_turns.add(4)
+    if signal_mode == "stream_event":
+        client.emit_compaction_on_turns.add(4)
     monkeypatch.setattr(
         "loopx.control_plane.turn_driver.oar_turn_host._invalidate_oar_context_baseline",
         lambda *_a, **_kw: False,

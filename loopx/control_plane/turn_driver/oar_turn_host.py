@@ -166,6 +166,25 @@ def _oar_event_indicates_compaction(event: Mapping[str, Any] | object) -> bool:
     return False
 
 
+def _observe_oar_terminal_compaction(
+    prompt_result: Any,
+    current_session_id: str,
+    compaction_observed: bool,
+) -> tuple[str, bool]:
+    if not isinstance(prompt_result, Mapping):
+        return current_session_id, compaction_observed
+    observed_final_id = prompt_result.get("native_session_id")
+    next_session_id = (
+        observed_final_id
+        if isinstance(observed_final_id, str) and observed_final_id and not current_session_id
+        else current_session_id
+    )
+    terminal_compacted = (
+        prompt_result.get("compacted") is True or prompt_result.get("compaction_observed") is True
+    )
+    return next_session_id, (compaction_observed or terminal_compacted)
+
+
 def _oar_epoch_state_path(runtime_root: Path, runtime: str, session_id: str) -> Path:
     digest = hashlib.sha256(f"{runtime}:{session_id}".encode("utf-8")).hexdigest()[:24]
     return runtime_root / "context-delivery" / "oar-epochs" / f"{digest}.json"
@@ -406,6 +425,7 @@ def run_oar_turn_host(
 
     compaction_observed = False
     epoch_invalidated = True
+    rotation_session_id = native_session_id
     try:
         if resume_id and native_session_id != resume_id:
             raise BuiltInHostError("OAR did not resume the selected native session", failure_kind="contract_rejected")
@@ -451,6 +471,9 @@ def run_oar_turn_host(
                 check_interval=_RUNNING_GOAL_CHECK_SECONDS,
                 watcher_name=f"loopx-oar-turn-{resolved_runtime}-watch",
             )
+        rotation_session_id, compaction_observed = _observe_oar_terminal_compaction(
+            prompt_result, rotation_session_id, compaction_observed
+        )
     except FirstPartyHostRuntimeRejected:
         raise
     except OarHostError as exc:
@@ -460,11 +483,11 @@ def run_oar_turn_host(
             native_session_id=(native_session_id or None) if exc.failure_kind == "executor_timeout" else None,
         ) from exc
     finally:
-        if compaction_observed and native_session_id:
+        if compaction_observed and rotation_session_id:
             epoch_invalidated = _rotate_oar_session_epoch(
                 runtime_root,
                 resolved_runtime,
-                native_session_id,
+                rotation_session_id,
                 session_scope=session_scope,
                 identity=authority.get("_work_identity") if isinstance(authority.get("_work_identity"), Mapping) else None,
             )
@@ -487,10 +510,6 @@ def run_oar_turn_host(
     final_id = prompt_result.get("native_session_id")
     if final_id is not None and (not isinstance(final_id, str) or (native_session_id and final_id != native_session_id)):
         raise BuiltInHostError("OAR native session identity changed during Turn", failure_kind="contract_rejected")
-    if prompt_result.get("compacted") is True or prompt_result.get("compaction_observed") is True:
-        effective_id = final_id or native_session_id
-        if effective_id:
-            _rotate_oar_session_epoch(runtime_root, resolved_runtime, effective_id)
     store_session(final_id or native_session_id)
 
     raw_text = str(prompt_result.get("text") or "")
