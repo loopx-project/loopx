@@ -9,65 +9,80 @@ from collections.abc import Mapping
 from pathlib import Path
 from threading import Lock
 
-_spawned_runtime_pids: set[int] = set()
-_spawned_runtime_pids_lock = Lock()
+_spawned_runtime_children: dict[int, object] = {}
+_spawned_runtime_children_lock = Lock()
 
 
-def _reset_spawned_runtime_pids_after_fork() -> None:
-    global _spawned_runtime_pids_lock
-    _spawned_runtime_pids_lock = Lock()
-    _spawned_runtime_pids.clear()
+def _reset_spawned_runtime_children_after_fork() -> None:
+    global _spawned_runtime_children_lock
+    _spawned_runtime_children_lock = Lock()
+    _spawned_runtime_children.clear()
 
 
 if hasattr(os, "register_at_fork"):
-    os.register_at_fork(after_in_child=_reset_spawned_runtime_pids_after_fork)
+    os.register_at_fork(after_in_child=_reset_spawned_runtime_children_after_fork)
 
 
-def _try_reap_child_pid(pid: int) -> bool:
-    """Non-blockingly reap ``pid`` if it is an exited direct child.
+def _poll_tracked_child(process: object) -> bool:
+    """Non-blockingly reap a tracked ``Popen`` handle via its own ownership.
 
-    Returns True when ``pid`` is no longer a live direct child (reaped now or
-    ``ECHILD``), and False while it is still running.
+    Returns True when ``process`` has already exited (``returncode`` is set),
+    is reaped now by ``process.poll()``, or is no longer a valid pollable
+    handle. Never issues raw ``os.waitpid(pid, ...)`` directly, so a PID
+    reused by an unrelated child after the daemon was reaped cannot have its
+    exit status stolen.
     """
+    if getattr(process, "returncode", None) is not None:
+        return True
+    poll = getattr(process, "poll", None)
+    if not callable(poll):
+        return True
     try:
-        reaped_pid, _status = os.waitpid(pid, os.WNOHANG)
+        return poll() is not None
     except ChildProcessError:
         return True
     except OSError as exc:
         return exc.errno == errno.ECHILD
-    return reaped_pid != 0
 
 
 def track_spawned_runtime_pid(process: object) -> None:
-    """Record a detached runtime child PID spawned by ``_start_runtime``."""
+    """Record a detached runtime child handle spawned by ``_start_runtime``."""
     if os.name == "nt":
         return
     pid = getattr(process, "pid", None)
     if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
         return
-    with _spawned_runtime_pids_lock:
+    if (
+        getattr(process, "returncode", None) is not None
+        or not callable(getattr(process, "poll", None))
+    ):
+        return
+    with _spawned_runtime_children_lock:
         finished = [
-            tracked for tracked in _spawned_runtime_pids
-            if tracked != pid and _try_reap_child_pid(tracked)
+            tracked_pid
+            for tracked_pid, tracked_process in _spawned_runtime_children.items()
+            if tracked_process is not process and _poll_tracked_child(tracked_process)
         ]
-        if finished:
-            _spawned_runtime_pids.difference_update(finished)
-        _spawned_runtime_pids.add(pid)
+        for tracked_pid in finished:
+            _spawned_runtime_children.pop(tracked_pid, None)
+        _spawned_runtime_children[pid] = process
 
 
 def reap_tracked_runtime_pid(pid: int) -> None:
     """Reap a daemon previously spawned by ``_start_runtime`` if it exited.
 
-    Only tracks PIDs launched by this runtime manager so liveness probes never
-    steal exit status from unrelated ``subprocess.Popen`` children owned elsewhere.
+    Only consumes exit status through the originally tracked ``Popen`` handle
+    so liveness probes never steal exit status from unrelated ``subprocess.Popen``
+    children owned elsewhere, even after a daemon is reaped and its PID is reused.
     """
     if os.name == "nt":
         return
-    with _spawned_runtime_pids_lock:
-        if pid not in _spawned_runtime_pids:
+    with _spawned_runtime_children_lock:
+        tracked = _spawned_runtime_children.get(pid)
+        if tracked is None:
             return
-        if _try_reap_child_pid(pid):
-            _spawned_runtime_pids.discard(pid)
+        if _poll_tracked_child(tracked):
+            _spawned_runtime_children.pop(pid, None)
 
 
 def reap_exited_runtime_child(info: Mapping[str, object] | None) -> bool:
@@ -83,21 +98,20 @@ def reap_exited_runtime_child(info: Mapping[str, object] | None) -> bool:
     pid = info.get("pid")
     if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
         return False
+    with _spawned_runtime_children_lock:
+        tracked = _spawned_runtime_children.get(pid)
+        if tracked is not None:
+            already_reaped = getattr(tracked, "returncode", None) is not None
+            if _poll_tracked_child(tracked):
+                _spawned_runtime_children.pop(pid, None)
+                return already_reaped
+            return False
     try:
-        reaped_pid, _status = os.waitpid(pid, os.WNOHANG)
+        _reaped_pid, _status = os.waitpid(pid, os.WNOHANG)
     except ChildProcessError:
-        with _spawned_runtime_pids_lock:
-            _spawned_runtime_pids.discard(pid)
         return True
     except OSError as exc:
-        if exc.errno == errno.ECHILD:
-            with _spawned_runtime_pids_lock:
-                _spawned_runtime_pids.discard(pid)
-            return True
-        return False
-    if reaped_pid != 0:
-        with _spawned_runtime_pids_lock:
-            _spawned_runtime_pids.discard(pid)
+        return exc.errno == errno.ECHILD
     return False
 
 

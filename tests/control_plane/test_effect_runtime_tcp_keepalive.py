@@ -124,7 +124,7 @@ def test_non_retryable_request_refreshes_cached_endpoint_after_idle_exit(
                 time.sleep(0.02)
             assert not effect_runtime._pid_is_alive(first["pid"])
             if os.name != "nt":
-                assert first["pid"] not in child_reaper._spawned_runtime_pids
+                assert first["pid"] not in child_reaper._spawned_runtime_children
                 with pytest.raises(ChildProcessError):
                     os.waitpid(first["pid"], os.WNOHANG)
             second = effect_runtime.effect_runtime_result("runtime.ping", {}, retry_safe=False)
@@ -152,6 +152,55 @@ def test_pid_is_alive_does_not_reap_unrelated_child_processes() -> None:
         if child.poll() is None:
             child.terminate()
             child.wait(timeout=5)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX PID-reuse child reaping isolation")
+@pytest.mark.parametrize("trigger", ["liveness_probe", "next_daemon_sweep"])
+def test_reused_pid_after_old_daemon_reap_preserves_unrelated_child_exit_code(
+    trigger: str,
+) -> None:
+    # Simulate an earlier tracked daemon that was already reaped via its own
+    # Popen handle, after which the OS reassigned the same PID to a different
+    # child process in this Python process.
+    old_daemon = subprocess.Popen([sys.executable, "-c", "pass"])
+    assert old_daemon.wait(timeout=5) == 0
+
+    unrelated = subprocess.Popen(
+        [sys.executable, "-c", "import sys; sys.stdout.write('done'); sys.stdout.flush(); sys.exit(7)"],
+        stdout=subprocess.PIPE,
+    )
+    replacement: subprocess.Popen[bytes] | None = None
+    try:
+        assert unrelated.stdout is not None
+        assert unrelated.stdout.read() == b"done"
+        time.sleep(0.05)
+        with child_reaper._spawned_runtime_children_lock:
+            child_reaper._spawned_runtime_children[unrelated.pid] = old_daemon
+        if trigger == "liveness_probe":
+            effect_runtime._pid_is_alive(unrelated.pid)
+        else:
+            replacement = subprocess.Popen(
+                [sys.executable, "-c", "import sys; sys.stdin.read()"],
+                stdin=subprocess.PIPE,
+            )
+            child_reaper.track_spawned_runtime_pid(replacement)
+        with child_reaper._spawned_runtime_children_lock:
+            assert unrelated.pid not in child_reaper._spawned_runtime_children
+        assert unrelated.wait(timeout=5) == 7
+    finally:
+        with child_reaper._spawned_runtime_children_lock:
+            child_reaper._spawned_runtime_children.pop(unrelated.pid, None)
+            if replacement is not None:
+                child_reaper._spawned_runtime_children.pop(replacement.pid, None)
+        if unrelated.poll() is None:
+            unrelated.terminate()
+            unrelated.wait(timeout=5)
+        if replacement is not None:
+            if replacement.stdin is not None:
+                replacement.stdin.close()
+            if replacement.poll() is None:
+                replacement.terminate()
+            replacement.wait(timeout=5)
 
 
 @pytest.mark.parametrize("retry_safe", [False, True])
@@ -196,10 +245,10 @@ def test_forked_client_discards_parent_sockets_and_lock(
     try:
         first = effect_runtime.effect_runtime_result("runtime.ping", {})
         assert tcp_pool._idle_sockets
-        assert first["pid"] in child_reaper._spawned_runtime_pids
-        # A parent thread can own the pool and tracked-PID locks when another thread forks.
+        assert first["pid"] in child_reaper._spawned_runtime_children
+        # A parent thread can own the pool and tracked-child locks when another thread forks.
         parent_lock = tcp_pool._pool_lock
-        pid_lock = child_reaper._spawned_runtime_pids_lock
+        pid_lock = child_reaper._spawned_runtime_children_lock
         parent_lock.acquire()
         pid_lock.acquire()
         child_pid = -1
@@ -208,7 +257,7 @@ def test_forked_client_discards_parent_sockets_and_lock(
             if child_pid == 0:
                 signal.alarm(3)
                 try:
-                    inherited = bool(tcp_pool._idle_sockets) or bool(child_reaper._spawned_runtime_pids)
+                    inherited = bool(tcp_pool._idle_sockets) or bool(child_reaper._spawned_runtime_children)
                     result = effect_runtime.effect_runtime_result("runtime.ping", {})
                     os._exit(0 if not inherited and result["pid"] == first["pid"] else 1)
                 except BaseException:
