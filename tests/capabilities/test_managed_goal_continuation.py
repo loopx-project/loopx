@@ -514,6 +514,8 @@ def test_resolve_validated_progress_continuation_resumes_retained_todo_after_set
         todo_id: str = "todo_1",
         claimed_by: str = "worker",
         decision: str = "run",
+        delivery_allowed: bool = True,
+        turn_binding_required: bool = False,
     ) -> dict[str, object]:
         return {
             "ok": True,
@@ -538,10 +540,13 @@ def test_resolve_validated_progress_continuation_resumes_retained_todo_after_set
                 "user_channel": {"action_required": False, "notify": "DONT_NOTIFY"},
                 "agent_channel": {
                     "must_attempt": True,
-                    "delivery_allowed": True,
+                    "delivery_allowed": delivery_allowed,
                     "quiet_noop_allowed": False,
                 },
-                "cli_channel": {"spend_after_validation": True},
+                "cli_channel": {
+                    "spend_after_validation": True,
+                    "turn_binding_required": turn_binding_required,
+                },
             },
             "open_count": 0,
             "action_required": False,
@@ -617,6 +622,43 @@ def test_resolve_validated_progress_continuation_resumes_retained_todo_after_set
             lineage=lineage,
             max_turns=3,
             quota_decision=_envelope(),
+        )
+        is None
+    )
+    # Committed replan_required without durable settlement receipts fails closed in TS qualifyExecution.
+    unsettled_committed_replan = _qualified_progress_execution(
+        turn_key="sha256:" + "4" * 64,
+        effect_id="eff_4",
+        result_kind="replan_required",
+        include_settlement=False,
+    )
+    assert (
+        resolve_validated_progress_continuation_step(
+            prior_executions=[progress_exec, unsettled_committed_replan],
+            lineage=lineage,
+            max_turns=3,
+            quota_decision=_raw_decision(),
+        )
+        is None
+    )
+    # Fresh normal_run with delivery_allowed=False or turn_binding_required=True without host prep fails closed.
+    assert (
+        resolve_validated_progress_continuation_step(
+            prior_executions=[progress_exec, settled_replan],
+            lineage=lineage,
+            max_turns=3,
+            quota_decision=_raw_decision(delivery_allowed=False),
+            allow_host_execution_preparation=True,
+        )
+        is None
+    )
+    assert (
+        resolve_validated_progress_continuation_step(
+            prior_executions=[progress_exec, settled_replan],
+            lineage=lineage,
+            max_turns=3,
+            quota_decision=_raw_decision(turn_binding_required=True),
+            allow_host_execution_preparation=False,
         )
         is None
     )
