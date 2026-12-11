@@ -67,17 +67,15 @@ test("compact_monitor_poll bounds before/after decisions, interaction contract, 
   );
 });
 
-test("compact_should_run_fields compacts goal_boundary, deduplicates warnings, shadows durable actions, and strips content_revision", () => {
+test("compact_should_run_fields compacts boundary_authority, deduplicates warnings, shadows durable actions, and strips content_revision", () => {
   const result = evaluateQuotaCliProjectionPolicy({
     action: "compact_should_run_fields",
     include_todo_summary_detail: false,
-    include_goal_boundary_detail: false,
+    include_boundary_authority_detail: false,
     include_vision_detail: false,
-    goal_boundary: {
-      checkpointed_boundary_authority: {
-        active_count: 2,
-        entries: [{id: "a"}, {id: "b"}],
-      },
+    boundary_authority: {
+      active_count: 2,
+      entries: [{id: "a"}, {id: "b"}],
     },
     has_vision_audit: true,
     next_action_projection_warning: {
@@ -110,7 +108,7 @@ test("compact_should_run_fields compacts goal_boundary, deduplicates warnings, s
     "active_state_next_action",
     "latest_run_recommended_action",
   ]);
-  const authority = updates.goal_boundary!.checkpointed_boundary_authority as Record<string, unknown>;
+  const authority = result.boundary_authority_compacted as Record<string, unknown>;
   assert.equal("entries" in authority, false);
   assert.equal((authority.payload_compaction as Record<string, unknown>).omitted_entry_count, 2);
 
@@ -131,7 +129,7 @@ test("compact_should_run_fields still strips content_revision when include_todo_
   const result = evaluateQuotaCliProjectionPolicy({
     action: "compact_should_run_fields",
     include_todo_summary_detail: true,
-    include_goal_boundary_detail: true,
+    include_boundary_authority_detail: true,
     include_vision_detail: true,
     agent_lane_next_action: {
       todo_id: "t1",

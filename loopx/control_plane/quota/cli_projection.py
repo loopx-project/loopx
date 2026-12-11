@@ -215,6 +215,12 @@ def compact_quota_should_run_cli_payload(
 
     compact = payload
     goal_boundary = payload.get("goal_boundary")
+    boundary_authority = (
+        goal_boundary.get("checkpointed_boundary_authority")
+        if isinstance(goal_boundary, dict)
+        else None
+    )
+    compact_boundary = not include_goal_boundary_detail and isinstance(boundary_authority, dict)
     vision_audit = payload.get("vision_continuation_audit")
     share_audit = not include_vision_detail and isinstance(vision_audit, dict)
     replan_action = payload.get("replan_action_packet")
@@ -223,7 +229,7 @@ def compact_quota_should_run_cli_payload(
         and bool({"vision_authoring", "vision_authoring_ref"}.intersection(writeback)))
     agent_lane = payload.get("agent_lane_next_action")
     needs_field_policy = (
-        (not include_goal_boundary_detail and isinstance(goal_boundary, dict))
+        compact_boundary
         or share_audit
         or (
             not include_todo_summary_detail
@@ -243,12 +249,14 @@ def compact_quota_should_run_cli_payload(
         request: dict[str, Any] = {
             "action": "compact_should_run_fields",
             "include_todo_summary_detail": include_todo_summary_detail,
-            "include_goal_boundary_detail": include_goal_boundary_detail,
+            "include_boundary_authority_detail": include_goal_boundary_detail,
             "include_vision_detail": include_vision_detail,
             "has_vision_audit": share_audit,
         }
-        if not include_goal_boundary_detail and isinstance(goal_boundary, dict):
-            request["goal_boundary"] = goal_boundary
+        if compact_boundary:
+            request["boundary_authority"] = boundary_authority
+            request["boundary_compaction_schema"] = "quota_cli_goal_boundary_compaction_v0"
+            request["boundary_detail_command"] = "quota should-run --include-detail goal-boundary"
         if isinstance(agent_lane, dict):
             request["agent_lane_next_action"] = agent_lane
             request["has_agent_lane_next_action"] = True
@@ -272,11 +280,17 @@ def compact_quota_should_run_cli_payload(
         )
         updates = cast(dict[str, Any], field_result["updates"])
         remove_keys = cast(list[str], field_result["remove_keys"])
-        if updates or remove_keys:
+        compacted_authority = field_result.get("boundary_authority_compacted")
+        if updates or remove_keys or isinstance(compacted_authority, dict):
             compact = dict(compact)
             for key in remove_keys:
                 compact.pop(key, None)
             compact.update(updates)
+            if isinstance(compacted_authority, dict) and isinstance(goal_boundary, dict):
+                compact["goal_boundary"] = {
+                    **goal_boundary,
+                    "checkpointed_boundary_authority": compacted_authority,
+                }
         if share_audit and isinstance(field_result.get("vision_audit_compaction"), dict):
             vision_audit_compaction = cast(
                 dict[str, Any], field_result["vision_audit_compaction"]

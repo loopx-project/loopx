@@ -9,8 +9,8 @@ import {EffectRuntimeRequestError} from "../effect_runtime_errors.ts";
 import {requireJsonObject} from "../runtime_decode.ts";
 
 const todoSummaryDetailCommand = "quota should-run --include-detail agent-todos";
-const goalBoundaryCompactionSchema = "quota_cli_goal_boundary_compaction_v0";
-const goalBoundaryDetailCommand = "quota should-run --include-detail goal-boundary";
+const boundaryAuthorityCompactionSchema = "quota_cli_boundary_authority_compaction_v0";
+const boundaryAuthorityDetailCommand = "quota should-run --include-detail goal-boundary";
 const visionCompactionSchema = "quota_cli_vision_continuation_compaction_v0";
 const visionDetailCommand = "quota should-run --include-detail vision";
 const monitorPollDecisionCompactionSchema = "quota_cli_monitor_poll_decision_compaction_v0";
@@ -241,9 +241,12 @@ function evaluateCompactMonitorPoll(params: JsonObject): JsonObject {
   };
 }
 
-function compactGoalBoundary(boundary: JsonObject): JsonObject | null {
-  const authority = boundary.checkpointed_boundary_authority;
-  if (!isJsonObject(authority) || !Array.isArray(authority.entries)) {
+function compactBoundaryAuthority(
+  authority: JsonObject,
+  compactionSchema: string,
+  detailCommand: string,
+): JsonObject | null {
+  if (!Array.isArray(authority.entries)) {
     return null;
   }
   const compactAuthority: JsonObject = {};
@@ -253,14 +256,11 @@ function compactGoalBoundary(boundary: JsonObject): JsonObject | null {
     }
   }
   compactAuthority.payload_compaction = {
-    schema_version: goalBoundaryCompactionSchema,
+    schema_version: compactionSchema,
     omitted_entry_count: authority.entries.length,
-    full_detail_cold_path: goalBoundaryDetailCommand,
+    full_detail_cold_path: detailCommand,
   };
-  return {
-    ...boundary,
-    checkpointed_boundary_authority: compactAuthority,
-  };
+  return compactAuthority;
 }
 
 function compactVisionAuditPayloadCompaction(): JsonObject {
@@ -347,17 +347,27 @@ function compactGoalRouteHint(route: JsonObject): JsonObject {
 
 function evaluateCompactShouldRunFields(params: JsonObject): JsonObject {
   const includeTodoSummaryDetail = params.include_todo_summary_detail === true;
-  const includeGoalBoundaryDetail = params.include_goal_boundary_detail === true;
+  const includeBoundaryAuthorityDetail = params.include_boundary_authority_detail === true;
   const includeVisionDetail = params.include_vision_detail === true;
 
   const updates: JsonObject = {};
   const removeKeys: string[] = [];
+  let compactedBoundaryAuthority: JsonObject | null = null;
 
-  if (!includeGoalBoundaryDetail && isJsonObject(params.goal_boundary)) {
-    const compactedBoundary = compactGoalBoundary(params.goal_boundary);
-    if (compactedBoundary !== null) {
-      updates.goal_boundary = compactedBoundary;
-    }
+  if (!includeBoundaryAuthorityDetail && isJsonObject(params.boundary_authority)) {
+    const schemaVersion =
+      typeof params.boundary_compaction_schema === "string" && params.boundary_compaction_schema
+        ? params.boundary_compaction_schema
+        : boundaryAuthorityCompactionSchema;
+    const detailCommand =
+      typeof params.boundary_detail_command === "string" && params.boundary_detail_command
+        ? params.boundary_detail_command
+        : boundaryAuthorityDetailCommand;
+    compactedBoundaryAuthority = compactBoundaryAuthority(
+      params.boundary_authority,
+      schemaVersion,
+      detailCommand,
+    );
   }
 
   let warning: JsonObject | null = null;
@@ -448,6 +458,9 @@ function evaluateCompactShouldRunFields(params: JsonObject): JsonObject {
     updates,
     remove_keys: removeKeys,
   };
+  if (compactedBoundaryAuthority !== null) {
+    result.boundary_authority_compacted = compactedBoundaryAuthority;
+  }
   if (!includeVisionDetail && params.has_vision_audit === true) {
     result.vision_audit_compaction = compactVisionAuditPayloadCompaction();
   }
