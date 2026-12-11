@@ -762,7 +762,7 @@ def _supervisor_alert_overrides_scope_frontier(
     normal_delivery_allowed: bool, should_run: bool, effective_action: str, reason: str,
     selected_recommended_action: Any, heartbeat_recommendation: dict[str, Any],
 ) -> tuple[dict[str, Any] | None, bool, bool, str, str, Any, dict[str, Any]]:
-    overridable = {AgentScopeFrontierAction.AGENT_SCOPE_EXHAUSTED.value, AgentScopeFrontierAction.AGENT_SCOPE_WAIT.value, EffectiveAction.MONITOR_QUIET_SKIP.value}
+    overridable = {AgentScopeFrontierAction.AGENT_SCOPE_EXHAUSTED.value, AgentScopeFrontierAction.AGENT_SCOPE_WAIT.value, AgentScopeFrontierAction.REASSIGNMENT_REQUIRED.value, EffectiveAction.MONITOR_QUIET_SKIP.value}
     if not (agent_scope_frontier and supervised_peer_alerts and prepared.goal_health_ok and state == "eligible" and not receipt_bound_deferred and not receipt_bound_monitor_settled and read_frontier_action(agent_scope_frontier) in overridable):
         return (dict(agent_scope_frontier) if isinstance(agent_scope_frontier, Mapping) else None, normal_delivery_allowed, should_run, effective_action, reason, selected_recommended_action, heartbeat_recommendation)
     wake_reason, wake_action = _supervisor_wake_reason(supervised_peer_alerts), EffectiveAction.NORMAL_RUN.value
