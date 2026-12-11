@@ -4,7 +4,7 @@
  */
 
 import {compactPythonWhitespace} from "../coordination/python_whitespace.ts";
-import type {JsonObject, JsonValue} from "../effect_program.ts";
+import type {JsonObject} from "../effect_program.ts";
 import {EffectRuntimeRequestError} from "../effect_runtime_errors.ts";
 
 export const SUPERVISOR_EVENT_PROJECTION_SCHEMA_VERSION = "supervisor_event_projection_v0";
@@ -357,7 +357,7 @@ export function buildSupervisorEventProjection(params: JsonObject): JsonObject {
       ? asRecord(asRecord(latestReceiptEvent.payload).receipt)
       : null;
 
-    let executionStatus: JsonValue = "proposal_only";
+    let executionStatus: JsonObject[string] = "proposal_only";
     if (decision.kind === "observe") {
       executionStatus = "not_required";
     } else if (isPythonTruthy(latestReceipt)) {

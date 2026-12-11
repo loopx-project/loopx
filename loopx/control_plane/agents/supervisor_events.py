@@ -38,6 +38,7 @@ def _call_policy(operation: str, **params: object) -> dict[str, Any]:
         result = effect_runtime_result(
             "agent.supervisor_events.policy",
             {"operation": operation, **params},
+            large_local_snapshot=True,
         )
     except EffectRuntimeRejected as exc:
         raise ValueError(str(exc)) from None
