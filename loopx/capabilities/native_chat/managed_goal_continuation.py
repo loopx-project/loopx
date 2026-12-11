@@ -2,12 +2,31 @@
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 from ...cli_commands.lark_inbox import build_lark_operator_inbox_urgency_projector
+from ...control_plane.turn_driver.loop_controller import (
+    DEFAULT_BOUNDED_PROGRESS_MAX_TURNS,
+    resolve_validated_progress_continuation_step,
+)
 from .steward_commands import native_command, native_goal_source
-from .steward_monitor_turns import resolve_advancement_turn_id
+from .steward_monitor_turns import (
+    ADVANCEMENT_ADMISSION_RETRY_SUFFIX,
+    ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX,
+    advancement_turn_id,
+    resolve_advancement_turn_id,
+)
+from .steward_turn_common import native_steward_client_id
+
+ADVANCEMENT_PROGRESS_STEP_PREFIX = ".progress."
+_INITIAL_ADVANCEMENT_SUFFIXES = (
+    "",
+    ADVANCEMENT_ADMISSION_RETRY_SUFFIX,
+    ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX,
+    ADVANCEMENT_ADMISSION_RETRY_SUFFIX + ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX,
+    ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX + ADVANCEMENT_ADMISSION_RETRY_SUFFIX,
+)
 
 
 def _scoped_inbox_projector(
@@ -113,6 +132,63 @@ def _is_runnable_advancement_row(
     )
 
 
+def _completed_native_execution(turn: Any) -> Mapping[str, Any] | None:
+    if not isinstance(turn, Mapping) or turn.get("status") != "completed":
+        return None
+    response = turn.get("response")
+    if not isinstance(response, Mapping):
+        return None
+    native = response.get("native_loopx")
+    return native if isinstance(native, Mapping) else None
+
+
+def _resolve_managed_advancement_operation_id(
+    store: Any,
+    actor: dict[str, Any],
+    todo: dict[str, Any],
+    *,
+    quota_decision: Mapping[str, Any] | None = None,
+    max_turns: int = DEFAULT_BOUNDED_PROGRESS_MAX_TURNS,
+) -> str | None:
+    """Delegate bounded validated_progress continuation to control_plane.turn_driver.loop_controller."""
+    initial = resolve_advancement_turn_id(store, actor, todo)
+    if initial is not None:
+        return initial
+    session_id = str(actor["session_id"])
+    base = advancement_turn_id(todo)
+    latest_initial: Any = None
+    for suffix in _INITIAL_ADVANCEMENT_SUFFIXES:
+        found = store.turn_for_client(session_id, native_steward_client_id(actor, base + suffix))
+        if found is not None:
+            latest_initial = found
+    first_execution = _completed_native_execution(latest_initial)
+    if first_execution is None:
+        return None
+    prior_executions: list[Mapping[str, Any]] = [first_execution]
+    for step in range(1, max_turns):
+        candidate = f"{base}{ADVANCEMENT_PROGRESS_STEP_PREFIX}{step}"
+        existing = store.turn_for_client(session_id, native_steward_client_id(actor, candidate))
+        if existing is None:
+            break
+        execution = _completed_native_execution(existing)
+        if execution is None:
+            return None
+        prior_executions.append(execution)
+    next_step = resolve_validated_progress_continuation_step(
+        prior_executions=prior_executions,
+        lineage={
+            "goal_id": str(actor.get("goal_id") or ""),
+            "agent_id": str(actor.get("agent_id") or ""),
+            "todo_id": str(todo.get("todo_id") or ""),
+        },
+        max_turns=max_turns,
+        quota_decision=quota_decision,
+    )
+    if next_step is None:
+        return None
+    return f"{base}{ADVANCEMENT_PROGRESS_STEP_PREFIX}{next_step}"
+
+
 def advance_idle_session(service: Any, monitor: Any, actor: dict[str, Any]) -> dict[str, Any] | None:
     from ...extensions.lark.conversation_interaction import (
         authorized_continuation_reply_routes,
@@ -209,7 +285,19 @@ def advance_idle_session(service: Any, monitor: Any, actor: dict[str, Any]) -> d
         )
     )
     for todo in rows:
-        operation = resolve_advancement_turn_id(service.store, actor, todo)
+        decision_for_todo = (
+            guard
+            if todo["todo_id"] == selected_todo_id
+            and isinstance(guard, Mapping)
+            and ("contract_binding" in guard or "action_signature" in guard)
+            else None
+        )
+        operation = _resolve_managed_advancement_operation_id(
+            service.store,
+            actor,
+            todo,
+            quota_decision=decision_for_todo,
+        )
         if operation is None:
             continue
         accepted, created = service.submit(
