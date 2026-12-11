@@ -624,6 +624,7 @@ test('FeishuIntegrationsSettings renders 3 orthogonal groups: bridge status with
     await act(async () => {
       renderer = create(
         React.createElement(FeishuIntegrationsSettings, {
+          hostId: null,
           api: fakeApi,
           agents: [],
           token: 'tok',
