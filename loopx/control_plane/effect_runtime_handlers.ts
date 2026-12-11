@@ -945,6 +945,10 @@ export function createEffectRuntimeHandlers(
       lazyHandler(() => import("./work_items/replan_settlement.ts"), ({projectTodoLifecycleSettlementReentry}) => projectTodoLifecycleSettlementReentry),
     ],
     [
+      "work_item.external_progress_review.evaluate",
+      lazyHandler(() => import("./work_items/external_progress_review_policy.ts"), ({evaluateExternalProgressReviewPolicy}) => evaluateExternalProgressReviewPolicy),
+    ],
+    [
       "verify_tree.frontier.project",
       lazyHandler(() => import("./verify_tree/frontier.ts"), ({projectVerifyTreeFrontierFromRuntime}) => projectVerifyTreeFrontierFromRuntime),
     ],
