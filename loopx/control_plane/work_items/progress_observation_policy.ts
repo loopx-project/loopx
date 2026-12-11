@@ -31,6 +31,10 @@ function shellQuote(value: string): string {
   return `'${value.replaceAll("'", `'"'"'`)}'`;
 }
 
+function sliceCodePoints(value: string, maxCodePoints: number): string {
+  return Array.from(value).slice(0, maxCodePoints).join("");
+}
+
 function normalizeStableId(value: unknown, field: string): string | null {
   if (value === null || value === undefined || value === "" || value === false || value === 0) {
     return null;
@@ -100,9 +104,10 @@ function buildSuccessorWritebackContract(params: {
   taskDomain: string | null;
   priority: string;
 }): JsonObject | null {
-  const successorSummary = String(params.selectedGap.successor_summary ?? "")
-    .trim()
-    .slice(0, 240);
+  const successorSummary = sliceCodePoints(
+    String(params.selectedGap.successor_summary ?? "").trim(),
+    240,
+  );
   if (!successorSummary || params.successorBinding === null) {
     return null;
   }
