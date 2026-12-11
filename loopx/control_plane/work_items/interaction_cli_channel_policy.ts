@@ -5,7 +5,7 @@ import {
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import { EffectiveAction } from "../quota/effective_action.generated.ts";
 import { shellQuote } from "../quota/turn_envelope_codec.ts";
-import type { JsonObject, JsonValue } from "../json_types.ts";
+import type { JsonObject } from "../runtime_decode.ts";
 
 const EXTERNAL_EVIDENCE_OBSERVATION_MODE = EffectiveAction.EXTERNAL_EVIDENCE_OBSERVE.replace(
   "observe",
@@ -670,9 +670,9 @@ function buildVisionWaitStateCliView(visionWaitState: JsonObject | null): JsonOb
   if (!visionWaitState || visionWaitState.state !== "waiting") return null;
   return {
     state: "waiting",
-    reason_code: (visionWaitState.reason_code ?? null) as JsonValue,
-    selected_todo_id: (visionWaitState.selected_todo_id ?? null) as JsonValue,
-    resume_when: (visionWaitState.resume_when ?? null) as JsonValue,
+    reason_code: visionWaitState.reason_code ?? null,
+    selected_todo_id: visionWaitState.selected_todo_id ?? null,
+    resume_when: visionWaitState.resume_when ?? null,
     automatic_resume: visionWaitState.automatic_resume === true,
     spend_policy: "no spend while the exact resume condition is pending",
   };
@@ -812,7 +812,7 @@ export function projectInteractionCliChannel(value: unknown): JsonObject {
   if (spendAfterSelection && request.has_selected_todo_id === true) {
     channel.delivery_workspace_causality = {
       schema_version: "delivery_workspace_causality_v0",
-      refresh: (request.delivery_workspace_refresh_hint ?? null) as JsonValue,
+      refresh: request.delivery_workspace_refresh_hint ?? null,
       spend: "recorded_delivery_workspace",
       mismatch: "fail_closed",
     };
