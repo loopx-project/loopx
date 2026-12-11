@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { formatDateTime, t } from '../i18n';
 import {
   classifyTodoScopeError,
@@ -121,12 +121,21 @@ export function GoalTodoInspector({
   onMutated: () => void;
   onSelectTodo?: (nextTodoId: string, nextRole?: TaskRole) => void;
 }) {
+  const scopeKey = `${goalId}:${todoId}`;
+  const scopeKeyRef = useRef(scopeKey);
+  scopeKeyRef.current = scopeKey;
+  const actionTokenRef = useRef(0);
+
   const [detail, setDetail] = useState<TodoDetail | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [reloadNonce, setReloadNonce] = useState(0);
   const [pending, setPending] = useState<PendingActionState | null>(null);
-  const [runReceipt, setRunReceipt] = useState<string | null>(null);
+  const [runReceipt, setRunReceipt] = useState<{ scopeKey: string; message: string } | null>(null);
+
+  useEffect(() => {
+    setRunReceipt(prev => (prev && prev.scopeKey === scopeKey ? prev : null));
+  }, [scopeKey]);
 
   useEffect(() => {
     let alive = true;
@@ -134,7 +143,6 @@ export function GoalTodoInspector({
     setLoading(true);
     setError(null);
     setPending(null);
-    setRunReceipt(null);
     void fetchGoalTodoDetail(token, goalId, todoId, { role, signal: controller.signal }).then(
       data => {
         if (!alive) return;
@@ -177,6 +185,11 @@ export function GoalTodoInspector({
       setPending({ ...target, busy: false, error: t('loopx.tasks.validation.resumeWhenRequired'), gate: null });
       return;
     }
+    const actionScopeKey = scopeKey;
+    const actionToken = ++actionTokenRef.current;
+    const isCurrentAction = () =>
+      scopeKeyRef.current === actionScopeKey && actionTokenRef.current === actionToken;
+    setRunReceipt(prev => (prev?.scopeKey === actionScopeKey ? null : prev));
     setPending({ ...target, busy: true, error: null, gate: null });
     const errorCtx = { availableAgents, boundAgent: detail.boundAgent, owner: detail.owner };
     try {
@@ -192,6 +205,12 @@ export function GoalTodoInspector({
         note: target.note.trim() || undefined,
         resumeWhen: target.resumeWhen.trim() || undefined,
       });
+      if (!isCurrentAction()) {
+        if (!applied.stale && !applied.error && applied.status !== 'failed') {
+          onMutated();
+        }
+        return;
+      }
       if (applied.stale) {
         setPending({ ...target, busy: false, error: t('loopx.tasks.mutation.stale'), gate: null });
         return;
@@ -201,12 +220,13 @@ export function GoalTodoInspector({
         return;
       }
       if (target.kind === 'run_now') {
-        setRunReceipt(formatMonitorRunReceipt(applied));
+        setRunReceipt({ scopeKey: actionScopeKey, message: formatMonitorRunReceipt(applied) });
       }
       setPending(null);
       setReloadNonce(n => n + 1);
       onMutated();
     } catch (cause) {
+      if (!isCurrentAction()) return;
       if (cause instanceof TodoApiError && cause.code === 'action_stale') {
         setPending({ ...target, busy: false, error: t('loopx.tasks.mutation.stale'), gate: null });
         return;
@@ -218,7 +238,7 @@ export function GoalTodoInspector({
   };
 
   const startAction = (kind: TodoMutationKind, decision?: GateDecisionOutcome) => {
-    if (!detail) return;
+    if (!detail || pending?.busy) return;
     const next: PendingActionState = {
       kind,
       decision,
@@ -244,8 +264,11 @@ export function GoalTodoInspector({
   const isOpenMonitor = Boolean(
     detail && detail.role === 'agent' && detail.taskClass === 'continuous_monitor' && detail.state === 'open',
   );
+  const activeRunReceipt = runReceipt && runReceipt.scopeKey === scopeKey && detail?.todoId === todoId
+    ? runReceipt.message
+    : null;
   const canRunMonitorNow = (!readOnly || allowMonitorRunNow) && isOpenMonitor;
-  const showActions = !readOnly || canRunMonitorNow;
+  const showActions = !readOnly || canRunMonitorNow || Boolean(activeRunReceipt);
 
   return (
     <aside className="goal-todo-inspector" aria-label={t('loopx.tasks.inspector.title')} data-inspector-todo={todoId}>
@@ -253,7 +276,7 @@ export function GoalTodoInspector({
         <div className="goal-todo-inspector-title">
           <strong>{t('loopx.tasks.inspector.title')}</strong>
         </div>
-        <button type="button" className="goal-task-btn" onClick={onClose}>{t('loopx.tasks.inspector.close')}</button>
+        <button type="button" className="goal-task-btn" onClick={() => { setRunReceipt(null); onClose(); }}>{t('loopx.tasks.inspector.close')}</button>
       </header>
 
       {loading && !detail ? <p className="goal-task-empty" role="status">{t('common.loading')}</p> : null}
@@ -470,9 +493,9 @@ export function GoalTodoInspector({
                 ) : null}
               </div>
 
-              {runReceipt && !pending ? (
+              {activeRunReceipt && !pending ? (
                 <p className="goal-task-run-receipt" role="status" data-monitor-run-receipt={detail.todoId}>
-                  {runReceipt}
+                  {activeRunReceipt}
                 </p>
               ) : null}
 

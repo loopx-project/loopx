@@ -1982,3 +1982,377 @@ test('GoalTasks out-of-order parallel completion (B before A) clears only B and 
     globalThis.fetch = saved;
   }
 });
+
+test('GoalTodoInspector preserves confirmed Run now turn receipt across post-apply detail reload (success and failure) and clears on Todo switch or close', async () => {
+  const saved = globalThis.fetch;
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  let renderer: ReactTestRenderer | undefined;
+  const detailCalls: string[] = [];
+  let proposalSeq = 0;
+  let applySeq = 0;
+  let failNextDetail = false;
+  let monADetailVersion = 0;
+
+  globalThis.fetch = async (input, init) => {
+    const url = String(input);
+    const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : null;
+    if (url.includes('/api/loopx/status.json')) {
+      return Response.json({
+        goal_filter: 'g-inspector',
+        served_at: '2026-12-11T03:00:00Z',
+        attention_queue: {
+          items: [{
+            goal_id: 'g-inspector',
+            status: 'ok',
+            user_todos: { items: [], open_count: 0, done_count: 0, total_count: 0 },
+            agent_todos: {
+              items: [
+                {
+                  todo_id: 'mon-a',
+                  text: 'PR review monitor',
+                  status: 'open',
+                  done: false,
+                  task_class: 'continuous_monitor',
+                  claimed_by: 'steward',
+                  cadence: '6h',
+                  next_due_at: '2099-01-01T06:00:00Z',
+                  watch_only: true,
+                },
+                {
+                  todo_id: 'mon-b',
+                  text: 'Release readiness monitor',
+                  status: 'open',
+                  done: false,
+                  task_class: 'continuous_monitor',
+                  claimed_by: 'steward',
+                  cadence: '12h',
+                  next_due_at: '2099-01-01T12:00:00Z',
+                  watch_only: true,
+                },
+              ],
+              open_count: 2,
+              done_count: 0,
+              total_count: 2,
+            },
+          }],
+        },
+      });
+    }
+    if (url.includes('/api/loopx/api/chat/todo/detail')) {
+      const todoId = new URL(url, 'http://localhost').searchParams.get('todo_id') ?? '';
+      detailCalls.push(todoId);
+      if (failNextDetail) {
+        failNextDetail = false;
+        return Response.json({ ok: false, error: 'temporary detail backend failure' }, { status: 500 });
+      }
+      if (todoId === 'mon-a') {
+        monADetailVersion += 1;
+        return Response.json({
+          ok: true,
+          goal_id: 'g-inspector',
+          todo_id: 'mon-a',
+          role: 'agent',
+          text: 'PR review monitor',
+          status: 'open',
+          archive_state: 'active',
+          task_class: 'continuous_monitor',
+          claimed_by: 'steward',
+          cadence: '6h',
+          next_due_at: '2099-01-01T06:00:00Z',
+          target_key: `mon-a-v${monADetailVersion}`,
+          watch_only: true,
+        });
+      }
+      return Response.json({
+        ok: true,
+        goal_id: 'g-inspector',
+        todo_id: 'mon-b',
+        role: 'agent',
+        text: 'Release readiness monitor',
+        status: 'open',
+        archive_state: 'active',
+        task_class: 'continuous_monitor',
+        claimed_by: 'steward',
+        cadence: '12h',
+        next_due_at: '2099-01-01T12:00:00Z',
+        target_key: 'mon-b-v1',
+        watch_only: true,
+      });
+    }
+    if (url.endsWith('/api/loopx/api/actions/preview')) {
+      const params = (body?.normalized_parameters ?? {}) as Record<string, unknown>;
+      const proposalId = `prop-insp-${++proposalSeq}`;
+      return Response.json({
+        proposal: {
+          proposal_id: proposalId,
+          action_kind: 'monitor.update',
+          summary: `Run monitor ${String(params.todo_id ?? '')} now`,
+          status: 'preview_ready',
+          validation_evidence: ['bound'],
+        },
+      }, { status: 201 });
+    }
+    if (/\/api\/loopx\/api\/actions\/prop-insp-\d+\/apply$/.test(url)) {
+      applySeq += 1;
+      if (applySeq === 1) {
+        return Response.json({
+          ok: true,
+          proposal: {
+            proposal_id: 'prop-insp-1',
+            action_kind: 'monitor.update',
+            status: 'applied',
+            receipt: { outcome: 'monitor_turn_created', resource_ids: { turn_id: 'aaaa111199999999' } },
+          },
+          turn: { turn_id: 'aaaa111199999999', status: 'queued', created: true },
+        }, { status: 202 });
+      }
+      return Response.json({
+        ok: true,
+        proposal: {
+          proposal_id: `prop-insp-${applySeq}`,
+          action_kind: 'monitor.update',
+          status: 'applied',
+          receipt: { outcome: 'monitor_turn_already_exists', resource_ids: { turn_id: 'bbbb222288888888' } },
+        },
+        turn: { turn_id: 'bbbb222288888888', status: 'running', created: false },
+      }, { status: 200 });
+    }
+    throw new Error(`unexpected fetch: ${url}`);
+  };
+
+  try {
+    await act(async () => {
+      renderer = create(React.createElement(GoalTasks, {
+        token: 'tok',
+        goalId: 'g-inspector',
+        readOnly: true,
+        allowMonitorRunNow: true,
+      }));
+      await tick();
+      await tick();
+    });
+
+    // 1. Open mon-a in GoalTodoInspector and trigger Run now inside the inspector.
+    const monACard = renderer!.root.find(n => n.props['data-task-id'] === 'mon-a');
+    const inspectA = monACard.findAllByType('button').find(b => textOf(b) === t('loopx.tasks.action.inspect'));
+    assert.ok(inspectA);
+    await act(async () => {
+      inspectA.props.onClick();
+      await tick();
+      await tick();
+    });
+    assert.equal(detailCalls.filter(id => id === 'mon-a').length, 1);
+
+    const getInspector = (todoId: string) => renderer!.root.find(n => n.props['data-inspector-todo'] === todoId);
+    const runNowBtn1 = getInspector('mon-a').findAllByType('button').find(b => textOf(b) === t('loopx.monitors.runNow'));
+    assert.ok(runNowBtn1);
+    await act(async () => {
+      runNowBtn1.props.onClick();
+      await tick();
+      await tick();
+      await tick();
+    });
+
+    // Post-apply second detail reload completed AND confirmed turn receipt remains visible in the inspector.
+    assert.equal(detailCalls.filter(id => id === 'mon-a').length, 2, 'apply should trigger a second detail reload');
+    assert.ok(textOf(getInspector('mon-a')).includes('mon-a-v2'), 'reloaded detail should be rendered');
+    const receiptAfterReload = getInspector('mon-a').find(n => n.props['data-monitor-run-receipt'] === 'mon-a');
+    assert.equal(textOf(receiptAfterReload), t('loopx.monitors.runReceipt', 'aaaa1111'));
+
+    // 2. Run now again when the post-apply detail reload FAILS -> new confirmed receipt still remains visible.
+    failNextDetail = true;
+    const runNowBtn2 = getInspector('mon-a').findAllByType('button').find(b => textOf(b) === t('loopx.monitors.runNow'));
+    assert.ok(runNowBtn2);
+    await act(async () => {
+      runNowBtn2.props.onClick();
+      await tick();
+      await tick();
+      await tick();
+    });
+    assert.equal(detailCalls.filter(id => id === 'mon-a').length, 3);
+    const receiptAfterReloadFailure = getInspector('mon-a').find(n => n.props['data-monitor-run-receipt'] === 'mon-a');
+    assert.equal(
+      textOf(receiptAfterReloadFailure),
+      t('loopx.monitors.runAlreadyActive', 'bbbb2222'),
+      'confirmed turn receipt must be preserved even when the post-apply detail reload fails',
+    );
+
+    // 3. Switch inspector to mon-b -> mon-a receipt must be cleared and never leak onto mon-b.
+    const monBCard = renderer!.root.find(n => n.props['data-task-id'] === 'mon-b');
+    const inspectB = monBCard.findAllByType('button').find(b => textOf(b) === t('loopx.tasks.action.inspect'));
+    assert.ok(inspectB);
+    await act(async () => {
+      inspectB.props.onClick();
+      await tick();
+      await tick();
+    });
+    const inspectorB = getInspector('mon-b');
+    assert.equal(
+      inspectorB.findAll(n => Boolean(n.props['data-monitor-run-receipt'])).length,
+      0,
+      'switching to another Todo must clear the previous receipt',
+    );
+
+    // Switching back to mon-a must not resurrect the cleared receipt.
+    await act(async () => {
+      inspectA.props.onClick();
+      await tick();
+      await tick();
+    });
+    assert.equal(
+      getInspector('mon-a').findAll(n => Boolean(n.props['data-monitor-run-receipt'])).length,
+      0,
+      'returning to mon-a after switching away must not resurrect an old receipt',
+    );
+
+    // 4. Trigger Run now once more, then close and reopen inspector -> receipt is cleared on close.
+    const runNowBtn3 = getInspector('mon-a').findAllByType('button').find(b => textOf(b) === t('loopx.monitors.runNow'));
+    assert.ok(runNowBtn3);
+    await act(async () => {
+      runNowBtn3.props.onClick();
+      await tick();
+      await tick();
+      await tick();
+    });
+    assert.equal(
+      textOf(getInspector('mon-a').find(n => n.props['data-monitor-run-receipt'] === 'mon-a')),
+      t('loopx.monitors.runAlreadyActive', 'bbbb2222'),
+    );
+    const closeBtn = getInspector('mon-a').findAllByType('button').find(b => textOf(b) === t('loopx.tasks.inspector.close'));
+    assert.ok(closeBtn);
+    await act(async () => {
+      closeBtn.props.onClick();
+      await tick();
+    });
+    assert.equal(renderer!.root.findAll(n => Boolean(n.props['data-inspector-todo'])).length, 0);
+
+    await act(async () => {
+      inspectA.props.onClick();
+      await tick();
+      await tick();
+    });
+    assert.equal(
+      getInspector('mon-a').findAll(n => Boolean(n.props['data-monitor-run-receipt'])).length,
+      0,
+      'reopening inspector after closing must not retain the prior receipt',
+    );
+  } finally {
+    renderer?.unmount();
+    globalThis.fetch = saved;
+  }
+});
+
+test('GoalTodoInspector clears receipt on goalId switch and ignores late in-flight apply from prior scope', async () => {
+  const { GoalTodoInspector } = await import('../src/components/GoalTodoInspector.js');
+  const saved = globalThis.fetch;
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  let renderer: ReactTestRenderer | undefined;
+  let resolveLateApply: ((res: Response) => void) | undefined;
+
+  globalThis.fetch = async (input) => {
+    const url = String(input);
+    if (url.includes('/api/loopx/api/chat/todo/detail')) {
+      const parsed = new URL(url, 'http://localhost');
+      const gid = parsed.searchParams.get('goal_id') ?? 'g1';
+      const tid = parsed.searchParams.get('todo_id') ?? 'mon-shared';
+      return Response.json({
+        ok: true,
+        goal_id: gid,
+        todo_id: tid,
+        role: 'agent',
+        text: `${gid} monitor`,
+        status: 'open',
+        archive_state: 'active',
+        task_class: 'continuous_monitor',
+        claimed_by: 'steward',
+        cadence: '6h',
+      });
+    }
+    if (url.endsWith('/api/loopx/api/actions/preview')) {
+      return Response.json({
+        proposal: {
+          proposal_id: 'prop-late-1',
+          action_kind: 'monitor.update',
+          summary: 'Run monitor now',
+          status: 'preview_ready',
+        },
+      }, { status: 201 });
+    }
+    if (url.endsWith('/api/loopx/api/actions/prop-late-1/apply')) {
+      return new Promise<Response>(resolve => {
+        resolveLateApply = resolve;
+      });
+    }
+    throw new Error(`unexpected fetch: ${url}`);
+  };
+
+  try {
+    await act(async () => {
+      renderer = create(React.createElement(GoalTodoInspector, {
+        token: 'tok',
+        goalId: 'g1',
+        todoId: 'mon-shared',
+        role: 'agent',
+        readOnly: true,
+        allowMonitorRunNow: true,
+        availableAgents: ['steward'],
+        knownTaskIds: ['mon-shared'],
+        onClose: () => {},
+        onMutated: () => {},
+      }));
+      await tick();
+      await tick();
+    });
+
+    const runBtn = renderer!.root.findAllByType('button').find(b => textOf(b) === t('loopx.monitors.runNow'));
+    assert.ok(runBtn);
+    await act(async () => {
+      runBtn.props.onClick();
+      await tick();
+      await tick();
+    });
+    assert.ok(resolveLateApply, 'apply should be in flight');
+
+    // Switch goalId with identical todoId before g1 apply settles.
+    await act(async () => {
+      renderer!.update(React.createElement(GoalTodoInspector, {
+        token: 'tok',
+        goalId: 'g2',
+        todoId: 'mon-shared',
+        role: 'agent',
+        readOnly: true,
+        allowMonitorRunNow: true,
+        availableAgents: ['steward'],
+        knownTaskIds: ['mon-shared'],
+        onClose: () => {},
+        onMutated: () => {},
+      }));
+      await tick();
+      await tick();
+    });
+
+    await act(async () => {
+      resolveLateApply!(Response.json({
+        ok: true,
+        proposal: {
+          proposal_id: 'prop-late-1',
+          action_kind: 'monitor.update',
+          status: 'applied',
+          receipt: { outcome: 'monitor_turn_created', resource_ids: { turn_id: 'cccc333377777777' } },
+        },
+        turn: { turn_id: 'cccc333377777777', status: 'queued', created: true },
+      }, { status: 202 }));
+      await tick();
+      await tick();
+    });
+
+    assert.equal(
+      renderer!.root.findAll(n => Boolean(n.props['data-monitor-run-receipt'])).length,
+      0,
+      'late apply receipt from g1:mon-shared must not leak onto g2:mon-shared',
+    );
+  } finally {
+    renderer?.unmount();
+    globalThis.fetch = saved;
+  }
+});
