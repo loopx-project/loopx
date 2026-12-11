@@ -379,10 +379,10 @@ test('linked report errors retain the exact target through retry and never subst
     return Response.json({ available: true, items: mode === 'available' ? [target] : [], total: mode === 'available' ? 1 : 0, next_cursor: null });
   };
   try {
-    await act(async () => { renderer = create(React.createElement(GoalReports, { goalId: 'g', initialReportId: 'todo_older', readOnly: true })); await flush(); });
+    await act(async () => { renderer = create(React.createElement(GoalReports, { token: undefined, goalId: 'g', initialReportId: 'todo_older', readOnly: true })); await flush(); });
     assert.equal(renderer!.root.findAllByProps({ role: 'alert' }).length, 1);
     assert.equal(renderer!.root.findAll(n => Boolean(n.props['data-report-row'])).length, 0);
-    for (mode of ['failure', 'available']) {
+    for (mode of ['failure', 'available'] as const) {
       await act(async () => { renderer!.root.findAll(n => n.type === 'button' && n.children.includes(t('loopx.reports.refresh')))[0].props.onClick(); await flush(); });
       assert.equal(renderer!.root.findAllByProps({ role: 'alert' }).length, mode === 'failure' ? 1 : 0);
     }
@@ -402,8 +402,8 @@ test('linked reports ignore old reads after selecting another Goal or an unavail
     return Response.json({ available: true, items: [], total: 0, next_cursor: null });
   };
   try {
-    await act(async () => { renderer = create(React.createElement(GoalReports, { goalId: 'old', initialReportId: 'todo_old', readOnly: true })); await flush(); });
-    await act(async () => { renderer!.update(React.createElement(GoalReports, { goalId: 'new', initialReportId: 'todo_new', machineAvailable: false, readOnly: true })); await flush(); });
+    await act(async () => { renderer = create(React.createElement(GoalReports, { token: undefined, goalId: 'old', initialReportId: 'todo_old', readOnly: true })); await flush(); });
+    await act(async () => { renderer!.update(React.createElement(GoalReports, { token: undefined, goalId: 'new', initialReportId: 'todo_new', machineAvailable: false, readOnly: true })); await flush(); });
     await act(async () => { release(Response.json({ available: true, items: [{ todo_id: 'todo_old', title: 'Old', bundle_sha256: SHA }], total: 1, next_cursor: null })); await flush(); });
     assert.equal(reads.length, 1, 'unavailable machine does not issue a replacement read');
     assert.equal(renderer!.root.findAllByProps({ 'data-report-id': 'todo_old' }).length, 0);
@@ -422,8 +422,8 @@ test('an exact link stays busy across pages and ignores unrelated callback rende
     return Response.json({ available: true, items: [], total: 1, next_cursor: 'next' });
   };
   try {
-    await act(async () => { renderer = create(React.createElement(GoalReports, { goalId: 'g', initialReportId: 'todo_old', readOnly: true, onSelectReport: () => {} })); await flush(); });
-    await act(async () => { renderer!.update(React.createElement(GoalReports, { goalId: 'g', initialReportId: 'todo_old', readOnly: true, onSelectReport: () => {} })); await flush(); });
+    await act(async () => { renderer = create(React.createElement(GoalReports, { token: undefined, goalId: 'g', initialReportId: 'todo_old', readOnly: true, onSelectReport: () => {} })); await flush(); });
+    await act(async () => { renderer!.update(React.createElement(GoalReports, { token: undefined, goalId: 'g', initialReportId: 'todo_old', readOnly: true, onSelectReport: () => {} })); await flush(); });
     assert.equal(reads.length, 2, 'callback identity must not restart target lookup');
     assert.equal(renderer!.root.findByProps({ 'data-goal-reports': 'g' }).props['aria-busy'], true);
     assert.equal(renderer!.root.findAll(n => n.type === 'button' && n.children.includes(t('loopx.reports.refresh')))[0].props.disabled, true);
