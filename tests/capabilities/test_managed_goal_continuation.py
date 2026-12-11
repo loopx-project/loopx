@@ -660,3 +660,70 @@ def test_managed_continuation_delegates_validated_progress_chain_to_loop_control
     # Running turn in chain fails closed without launching a duplicate.
     turns[native_steward_client_id(actor, f"{base}.progress.2")] = {"status": "running"}
     assert continuation._resolve_managed_advancement_operation_id(store, actor, todo, max_turns=3) is None
+
+
+def test_material_review_exhausted_notice_acks_only_verified_receipts_and_omits_ack_when_none(
+    monkeypatch, tmp_path
+):
+    """Mixed pages ACK only verified unacked receipts; zero-receipt pages emit readback only."""
+    from loopx.cli_commands import lark_inbox as lark_inbox_mod
+
+    appended: list[dict[str, object]] = []
+
+    class _Store:
+        def messages(self, _sid):
+            return list(appended)
+
+        def append_message(self, _sid, *, role, text, origin, message_id):
+            appended.append({"role": role, "text": text, "origin": origin, "message_id": message_id})
+
+    class _Service:
+        store = _Store()
+        controller = type("_Ctrl", (), {"registry_path": tmp_path / "registry.json"})()
+
+    monkeypatch.setattr(
+        continuation,
+        "native_goal_source",
+        lambda _ctrl, _gid: (tmp_path / "registry.json", tmp_path / "runtime"),
+    )
+    monkeypatch.setattr(
+        lark_inbox_mod,
+        "resolve_goal_lark_inbox_scope",
+        lambda **_kw: (tmp_path, tmp_path / "inbox.json"),
+    )
+    monkeypatch.setattr(
+        lark_inbox_mod,
+        "material_review_page",
+        lambda **_kw: {"items": [{"message_id": "om_verified_1"}, {"message_id": "om_unreviewed_2"}]},
+    )
+
+    # Case 1: Mixed page (1 verified receipt + 1 unreviewed message).
+    monkeypatch.setattr(
+        lark_inbox_mod,
+        "material_review_page_existing_receipts",
+        lambda **_kw: [{"message_id": "om_verified_1", "receipt_kind": "reply", "acknowledged": False}],
+    )
+    actor = {"goal_id": "g1", "agent_id": "worker", "session_id": "s1"}
+    continuation._record_material_review_recovery_exhausted_notice(
+        _Service(), actor, session="s1", page_ref="page-mixed-1"
+    )
+    mixed_text = str(appended[-1]["text"])
+    assert "om_verified_1 (reply)" in mixed_text
+    assert "Remaining unreviewed message IDs on original page (review before ACK): om_unreviewed_2" in mixed_text
+    assert "--expect-material-page page-mixed-1" in mixed_text
+    assert "loopx lark-inbox ack --goal-id g1 --agent-id worker --message-id om_verified_1 --execute" in mixed_text
+    assert "--message-id om_unreviewed_2" not in mixed_text
+
+    # Case 2: Zero verified receipts on page -> readback only, no ACK command.
+    monkeypatch.setattr(
+        lark_inbox_mod,
+        "material_review_page_existing_receipts",
+        lambda **_kw: [],
+    )
+    continuation._record_material_review_recovery_exhausted_notice(
+        _Service(), actor, session="s1", page_ref="page-empty-receipts-2"
+    )
+    empty_text = str(appended[-1]["text"])
+    assert "--expect-material-page page-empty-receipts-2" in empty_text
+    assert "om_verified_1, om_unreviewed_2" in empty_text
+    assert "loopx lark-inbox ack" not in empty_text

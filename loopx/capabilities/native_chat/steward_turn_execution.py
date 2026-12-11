@@ -199,7 +199,7 @@ _MATERIAL_REVIEW_WORK_LANE_REMINDER = (
     "\nOperator inbox material review work lane: Your final JSON response in this turn "
     "is NOT auto-posted to any group—staying silent is the default unless you explicitly "
     "run `loopx lark-inbox reply` followed by `loopx lark-inbox ack`. Drain pending items using the inbox drain command in "
-    "`work_lane_contract`/`required_reads`, decide autonomously per message whether to "
+    "the inbox work lane / `required_reads`, decide autonomously per message whether to "
     "reply and ACK, create/update/replan canonical work, or settle silently "
     "via `loopx lark-inbox material-review` (every item on the drained page must have a verified "
     "disposition/reply receipt and ACK before committing), then return `result_kind='validated_progress'` "
@@ -219,13 +219,11 @@ def _capture_managed_material_review_page(
         material_review_page_existing_receipts,
         resolve_goal_lark_inbox_scope,
     )
+    from ...control_plane.work_items.work_lane import operator_inbox_material_review_lane_fields
 
-    lane = as_mapping(authority.get("work_lane_contract"))
-    page_ref = str(lane.get("material_review_page_ref") or "").strip()
+    page_ref, limit = operator_inbox_material_review_lane_fields(authority)
     if not page_ref:
         return {"error": "operator inbox material review turn is missing material_review_page_ref"}
-    raw_limit = lane.get("drain_limit")
-    limit = max(1, min(int(raw_limit) if isinstance(raw_limit, int) else 20, 100))
     try:
         inbox_project, inbox_config = resolve_goal_lark_inbox_scope(
             registry_path=registry_path,
@@ -356,11 +354,12 @@ def _managed_work_lane_validator(
                     "recovery_kind": "repair_required",
                     "summary": f"unsupported result_kind for operator inbox material review work lane: {result_kind}",
                 }
+            from ...control_plane.work_items.work_lane import operator_inbox_material_review_lane_fields
+
+            plan_page_ref, _ = operator_inbox_material_review_lane_fields(plan)
             expected_page_ref = str(
                 as_mapping(route.get("material_review_source")).get("material_review_page_ref")
-                or as_mapping(as_mapping(plan.get("work_contract")).get("work_lane_contract")).get(
-                    "material_review_page_ref"
-                )
+                or plan_page_ref
                 or ""
             ).strip()
             return _verify_captured_material_review_page(

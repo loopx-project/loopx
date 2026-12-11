@@ -197,6 +197,7 @@ def _record_material_review_recovery_exhausted_notice(
     goal_id = str(actor.get("goal_id") or "").strip()
     agent_id = str(actor.get("agent_id") or "").strip()
     receipt_rows: list[str] = []
+    verified_unacked_ids: list[str] = []
     pending_ids: list[str] = []
     controller = getattr(service, "controller", None)
     if controller is not None and getattr(controller, "registry_path", None) is not None and goal_id:
@@ -230,9 +231,13 @@ def _record_material_review_recovery_exhausted_notice(
                 )
                 for row in existing_receipts:
                     if isinstance(row, dict) and row.get("message_id") and not row.get("acknowledged"):
-                        receipt_rows.append(f"{row['message_id']} ({row.get('receipt_kind') or 'verified'})")
+                        mid = str(row["message_id"])
+                        verified_unacked_ids.append(mid)
+                        receipt_rows.append(f"{mid} ({row.get('receipt_kind') or 'verified'})")
         except (OSError, ValueError):
             pass
+    verified_set = set(verified_unacked_ids)
+    unreviewed_ids = [mid for mid in pending_ids if mid not in verified_set]
     lines = [
         f"Blocked (`{MATERIAL_REVIEW_RECOVERY_EXHAUSTED_ERROR_CODE}`): bounded operator-inbox material review "
         f"recovery exhausted ({MAX_MATERIAL_REVIEW_RECOVERY_ATTEMPTS} retries) without ACK settlement.",
@@ -243,19 +248,24 @@ def _record_material_review_recovery_exhausted_notice(
             "- Existing verified receipts awaiting ACK only (do NOT re-send duplicate replies): "
             + ", ".join(receipt_rows)
         )
-    elif pending_ids:
+    if unreviewed_ids:
+        lines.append(
+            "- Remaining unreviewed message IDs on original page (review before ACK): "
+            + ", ".join(unreviewed_ids)
+        )
+    elif not receipt_rows and pending_ids:
         lines.append("- Pending message IDs on original page: " + ", ".join(pending_ids))
     if goal_id and agent_id:
         lines.append(
             f"- Authorized readback: `loopx lark-inbox drain --goal-id {goal_id} --agent-id {agent_id} "
             f"--expect-material-page {page_ref}`"
         )
-        ack_ids = pending_ids or ["<message_id>"]
-        ack_flags = " ".join(f"--message-id {mid}" for mid in ack_ids)
-        lines.append(
-            f"- Authorized ACK after verifying existing receipts (no duplicate reply): "
-            f"`loopx lark-inbox ack --goal-id {goal_id} --agent-id {agent_id} {ack_flags} --execute`"
-        )
+        if verified_unacked_ids:
+            ack_flags = " ".join(f"--message-id {mid}" for mid in verified_unacked_ids)
+            lines.append(
+                f"- Authorized ACK for verified receipts only (no duplicate reply): "
+                f"`loopx lark-inbox ack --goal-id {goal_id} --agent-id {agent_id} {ack_flags} --execute`"
+            )
     store.append_message(
         session,
         role="agent",
@@ -288,12 +298,11 @@ def _submit_idle_material_review(
         or guard.get("effective_action") != EffectiveAction.OPERATOR_INBOX_MATERIAL_REVIEW_DUE.value
     ):
         return None
-    lane = guard.get("work_lane_contract") or {}
-    page_ref = lane.get("material_review_page_ref")
-    if not isinstance(page_ref, str) or not page_ref:
+    from ...control_plane.work_items.work_lane import operator_inbox_material_review_lane_fields
+
+    page_ref, drain_limit = operator_inbox_material_review_lane_fields(guard)
+    if not page_ref:
         return None
-    raw_limit = lane.get("drain_limit")
-    drain_limit = raw_limit if isinstance(raw_limit, int) else 20
     try:
         operation = _resolve_material_review_operation_id(service.store, session, page_ref)
     except MaterialReviewRecoveryExhaustedError as exc:
