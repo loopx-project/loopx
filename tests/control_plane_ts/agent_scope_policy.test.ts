@@ -337,3 +337,145 @@ test("agent_scope_no_candidate_frontier produces all 4 frontier actions with pre
   assert.equal(cleared.requires_replan, true);
   assert.match(String(cleared.reason), /todo_cleared_high for unblocked todo todo_target_1/);
 });
+
+test("candidate and handoff-gate selector actions share single TS owner semantics", async () => {
+  const summary = {
+    deferred_resume_candidates: [
+      todo({
+        todo_id: "todo_def_ready",
+        index: 2,
+        status: "deferred",
+        claimed_by: "peer-a",
+        resume_ready: true,
+        text: "  [P0] Ready deferred item  ",
+      }),
+      todo({
+        todo_id: "todo_def_ready",
+        index: 2,
+        status: "deferred",
+        claimed_by: "peer-a",
+        resume_ready: true,
+        text: "  [P0] Ready deferred item  ",
+      }),
+      todo({
+        todo_id: "todo_def_excluded",
+        index: 1,
+        status: "deferred",
+        excluded_agents: ["peer-a"],
+        resume_ready: true,
+        text: "[P0] Excluded deferred item",
+      }),
+      todo({
+        todo_id: "todo_def_not_ready",
+        index: 3,
+        status: "deferred",
+        claimed_by: "peer-a",
+        resume_ready: false,
+        text: "[P0] Not ready yet",
+      }),
+    ],
+    current_agent_monitor_blocked_resume_candidates: [
+      todo({
+        todo_id: "todo_mon_blocked",
+        index: 1,
+        status: "deferred",
+        resume_ready: false,
+        blocking_monitor_todo_id: "todo_mon_1",
+        text: "Blocked by monitor",
+      }),
+    ],
+    handoff_gates: [
+      todo({
+        todo_id: "todo_gate_1",
+        index: 1,
+        gate_state: "blocking",
+        excluded_agents: ["peer-a"],
+        claimed_by: "peer-b",
+        text: "  Peer B gate  ",
+      }),
+      todo({
+        todo_id: "todo_gate_cleared",
+        index: 2,
+        gate_state: "cleared_without_successor",
+        excluded_agents: ["peer-a"],
+        text: "Cleared gate",
+      }),
+    ],
+    route_continuation_replan_candidates: [
+      todo({
+        todo_id: "todo_route_1",
+        index: 1,
+        route_id: "route-a",
+        route_continuation_reason: "stale_handoff",
+        text: "Continue route A",
+      }),
+      todo({
+        todo_id: "todo_route_ignored",
+        index: 2,
+        route_continuation_replan_required: false,
+        text: "Not required",
+      }),
+    ],
+  };
+
+  const deferred = (await dispatchEffectRuntimeMethod(handlers, "agents.scope.evaluate", {
+    action: "deferred_resume_candidates",
+    agent_todo_summary: summary,
+    agent_id: "peer-a",
+  })) as {result: Record<string, unknown>[]};
+  assert.deepEqual(
+    deferred.result.map((row) => row.todo_id),
+    ["todo_def_ready"],
+  );
+  assert.equal(deferred.result[0]!.text, "[P0] Ready deferred item");
+
+  const monitorBlocked = evaluateAgentScopePolicy({
+    action: "monitor_blocked_resume_candidates",
+    agent_todo_summary: summary,
+    agent_id: "peer-a",
+  }).result as Record<string, unknown>[];
+  assert.deepEqual(
+    monitorBlocked.map((row) => row.todo_id),
+    ["todo_mon_blocked"],
+  );
+  assert.equal(monitorBlocked[0]!.blocking_monitor_todo_id, "todo_mon_1");
+  assert.deepEqual(
+    evaluateAgentScopePolicy({
+      action: "monitor_blocked_resume_candidates",
+      agent_todo_summary: null,
+      agent_id: "peer-a",
+    }).result,
+    [],
+  );
+
+  const blockingGates = evaluateAgentScopePolicy({
+    action: "blocking_handoff_gates",
+    agent_todo_summary: summary,
+    agent_id: "peer-a",
+  }).result as Record<string, unknown>[];
+  assert.deepEqual(
+    blockingGates.map((row) => row.todo_id),
+    ["todo_gate_1"],
+  );
+  assert.equal(blockingGates[0]!.text, "Peer B gate");
+  assert.deepEqual(
+    evaluateAgentScopePolicy({
+      action: "blocking_handoff_gates",
+      agent_todo_summary: summary,
+      agent_id: null,
+    }).result,
+    [],
+  );
+
+  const routeCandidates = evaluateAgentScopePolicy({
+    action: "route_continuation_replan_candidates",
+    agent_todo_summary: summary,
+    agent_id: "peer-a",
+  }).result as Record<string, unknown>[];
+  assert.deepEqual(
+    routeCandidates.map((row) => row.todo_id),
+    ["todo_route_1"],
+  );
+  assert.equal(routeCandidates[0]!.route_continuation_replan_required, true);
+  assert.equal(routeCandidates[0]!.route_id, "route-a");
+});

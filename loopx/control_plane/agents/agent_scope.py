@@ -23,26 +23,13 @@ from .agent_scope_frontier import (
     AGENT_LANE_FRONTIER_HINT_SCHEMA_VERSION as AGENT_LANE_FRONTIER_HINT_SCHEMA_VERSION,
     AgentLaneFrontierHintDecision as AgentLaneFrontierHintDecision,
     AgentScopeFrontierAction as AgentScopeFrontierAction,
-    _WAIT_HINT_CANDIDATE_KEYS as _WAIT_HINT_CANDIDATE_KEYS,
-    _AgentScopeNoCandidateContext as _AgentScopeNoCandidateContext,
     _agent_identity_has_scoped_lane as _agent_identity_has_scoped_lane,
     _agent_scope_deferred_resume_candidates as _agent_scope_deferred_resume_candidates,
-    _agent_scope_handoff_gates_by_state as _agent_scope_handoff_gates_by_state,
     _agent_scope_monitor_blocked_resume_candidates as _agent_scope_monitor_blocked_resume_candidates,
     _agent_scope_route_continuation_replan_candidates as _agent_scope_route_continuation_replan_candidates,
-    _as_dict as _as_dict,
-    _blocking_handoff_copy as _blocking_handoff_copy,
-    _build_frontier_hint as _build_frontier_hint,
-    _collect_lane_or_fallback as _collect_lane_or_fallback,
     _dict_items as _dict_items,
-    _first_compact_todo_id as _first_compact_todo_id,
-    _first_dict as _first_dict,
-    _int_value as _int_value,
-    _select_and_compact_candidates as _select_and_compact_candidates,
+    _mapping_for_wire as _mapping_for_wire,
     _selectable_unclaimed_advancement_count as _selectable_unclaimed_advancement_count,
-    _successor_replan_frontier_hint as _successor_replan_frontier_hint,
-    _todo_identity as _todo_identity,
-    _wait_frontier_hint as _wait_frontier_hint,
     agent_scope_blocking_handoff_gates as agent_scope_blocking_handoff_gates,
     agent_scope_count_advancement_items as agent_scope_count_advancement_items,
     agent_scope_frontier_action as _frontier_action,
@@ -82,14 +69,6 @@ def agent_scope_item_blocks_agent(item: Mapping[str, object]) -> str | None:
 
 def agent_scope_item_bound_agent(item: Mapping[str, object]) -> str | None:
     return normalize_todo_bound_agent(item.get("bound_agent"))
-
-
-def _mapping_for_wire(value: object) -> dict[str, object] | None:
-    if isinstance(value, dict):
-        return value
-    if isinstance(value, Mapping):
-        return {str(key): entry for key, entry in value.items()}
-    return None
 
 
 def _lane_context(work_lane_contract: dict[str, object] | None) -> dict[str, object]:

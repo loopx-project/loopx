@@ -827,7 +827,7 @@ function agentScopeBlockingHandoffGates(
 
 function agentScopeRouteContinuationReplanCandidates(
   summary: JsonObject,
-  agentId: string,
+  agentId: string | null,
 ): JsonObject[] {
   const candidates = collectLaneOrFallback(
     summary,
@@ -1663,6 +1663,38 @@ export function evaluateAgentScopeNoCandidateFrontier(
   return null;
 }
 
+function evaluateDeferredResumeCandidates(params: JsonObject): JsonObject[] {
+  if (!isPlainObject(params.agent_todo_summary)) {
+    return [];
+  }
+  const agentId = typeof params.agent_id === "string" ? params.agent_id : null;
+  return agentScopeDeferredResumeCandidates(params.agent_todo_summary, agentId);
+}
+
+function evaluateMonitorBlockedResumeCandidates(params: JsonObject): JsonObject[] {
+  if (!isPlainObject(params.agent_todo_summary)) {
+    return [];
+  }
+  const agentId = typeof params.agent_id === "string" ? params.agent_id : null;
+  return agentScopeMonitorBlockedResumeCandidates(params.agent_todo_summary, agentId);
+}
+
+function evaluateBlockingHandoffGates(params: JsonObject): JsonObject[] {
+  if (!isPlainObject(params.agent_todo_summary)) {
+    return [];
+  }
+  const agentId = typeof params.agent_id === "string" ? params.agent_id : null;
+  return agentScopeBlockingHandoffGates(params.agent_todo_summary, agentId);
+}
+
+function evaluateRouteContinuationReplanCandidates(params: JsonObject): JsonObject[] {
+  if (!isPlainObject(params.agent_todo_summary)) {
+    return [];
+  }
+  const agentId = typeof params.agent_id === "string" ? params.agent_id : null;
+  return agentScopeRouteContinuationReplanCandidates(params.agent_todo_summary, agentId);
+}
+
 export function evaluateAgentScopePolicy(value: unknown): JsonObject {
   const request = requireJsonObject(value, "agent scope policy request");
   const action = typeof request.action === "string" ? request.action : "";
@@ -1675,6 +1707,14 @@ export function evaluateAgentScopePolicy(value: unknown): JsonObject {
       return {result: evaluateAgentLaneFrontierHint(request)};
     case "agent_scope_no_candidate_frontier":
       return {result: evaluateAgentScopeNoCandidateFrontier(request)};
+    case "deferred_resume_candidates":
+      return {result: evaluateDeferredResumeCandidates(request)};
+    case "monitor_blocked_resume_candidates":
+      return {result: evaluateMonitorBlockedResumeCandidates(request)};
+    case "blocking_handoff_gates":
+      return {result: evaluateBlockingHandoffGates(request)};
+    case "route_continuation_replan_candidates":
+      return {result: evaluateRouteContinuationReplanCandidates(request)};
     default:
       throw new EffectRuntimeRequestError(`unsupported agent scope policy action: ${action}`);
   }
