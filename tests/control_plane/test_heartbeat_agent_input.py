@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import shlex
 import subprocess
 import sys
 
@@ -70,7 +71,25 @@ def test_thin_cli_preserves_readable_admission_and_authority_with_host_scope(tmp
     assert budget["within_budget"] is True
     body = packet["task_body"]
     assert "Equal peer `worker-a` (peer_v1)" in body
-    assert f"scope: {scope}" in body
+    assert "scope: see --heartbeat-guidance below" in body
+    assert scope in body
+    guard_line = next(line for line in body.splitlines() if "quota should-run" in line)
+    guard_words = shlex.split(guard_line)
+    encoded_guidance, = (
+        word.split("=", 1)[1] for word in guard_words if word.startswith("--heartbeat-guidance=")
+    )
+    assert json.loads(encoded_guidance) == {"agent_scopes": [scope]}
+
+    # Non-Codex-App thin prompts continue to render scope inline without --heartbeat-guidance.
+    generic = json.loads(subprocess.check_output([
+        sys.executable, "-m", "loopx.entrypoint", "--format", "json",
+        "--registry", str(registry), "heartbeat-prompt", "--goal-id",
+        "synthetic-goal-validationx", "--agent-id", "worker-a", "--runtime-profile",
+        "generic_cli", "--thin", "--agent-scope", scope,
+    ], text=True))
+    assert generic["ok"] is True
+    assert f"scope: {scope}" in generic["task_body"]
+    assert "--heartbeat-guidance" not in generic["task_body"]
     assert "DONT_NOTIFY: no chat text" in body
     assert "required host quiet result in full" in body
     assert "required_reads before work" in body

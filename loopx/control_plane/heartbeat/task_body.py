@@ -40,7 +40,13 @@ def _render_compact_policy_tail(
     *,
     material_queue_rule: str,
     permission_rule: str,
+    rules_in_guard: bool = False,
 ) -> str:
+    if rules_in_guard:
+        policy_tail = "Apply --heartbeat-guidance from the start of this wake."
+        if material_queue_rule == DEFAULT_MATERIAL_QUEUE_RULE:
+            policy_tail += " No learning queue unless asked."
+        return policy_tail
     parts = [
         "No learning queue unless asked."
         if material_queue_rule == DEFAULT_MATERIAL_QUEUE_RULE
@@ -273,6 +279,7 @@ def render_brief_heartbeat_task_body(
     thin_prompt_command: str,
     reward_memory_rule: str = REWARD_MEMORY_OUTCOME_COMPACT_RULE,
     antigravity_app: bool = False,
+    rules_in_guard: bool = False,
 ) -> str:
     scope_block = f"\n{agent_scope_instruction}\n" if agent_scope_instruction else ""
     pr_review_pre_quota_block = (
@@ -281,6 +288,7 @@ def render_brief_heartbeat_task_body(
     policy_tail = _render_compact_policy_tail(
         material_queue_rule=material_queue_rule,
         permission_rule=permission_rule,
+        rules_in_guard=rules_in_guard,
     )
     scheduler_rule = (
         ANTIGRAVITY_SCHEDULER_HINT_THIN_RULE
@@ -674,11 +682,8 @@ def render_thin_heartbeat_task_body(
     policy_tail = _render_compact_policy_tail(
         material_queue_rule=material_queue_rule,
         permission_rule=permission_rule,
+        rules_in_guard=rules_in_guard,
     )
-    if rules_in_guard:
-        policy_tail = "Apply --heartbeat-guidance from the start of this wake."
-        if material_queue_rule == DEFAULT_MATERIAL_QUEUE_RULE:
-            policy_tail += " No learning queue unless asked."
     scope_sentence = f"\n{agent_scope_instruction}" if agent_scope_instruction else ""
     pr_review_pre_quota_instruction = (
         f"{pr_review_pre_quota_command}\n"

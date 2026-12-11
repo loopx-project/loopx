@@ -5,12 +5,13 @@ import argparse
 import shlex
 from collections.abc import Callable, Mapping
 from pathlib import Path
+from typing import Any
 
 from ..control_plane.quota.turn_envelope import COMPLETE_TURN_DECISION_VERSION
 from ..control_plane.scheduler.execution_context import SchedulerExecutionContextResolution
 
 
-def _attach_heartbeat_guidance(payload: dict[str, object], guidance: dict) -> dict[str, object]:
+def _attach_heartbeat_guidance(payload: dict[str, object], guidance: dict[str, Any]) -> dict[str, object]:
     """Attach invocation-local guidance after admission, before private capture."""
     from ..control_plane.heartbeat.agent import heartbeat_guidance_argument
 

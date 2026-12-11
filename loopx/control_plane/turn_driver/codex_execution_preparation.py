@@ -68,6 +68,21 @@ def _original_claim_workspace(binding: object) -> Path:
     return workspace
 
 
+def _validated_caller_guidance(raw: object) -> dict[str, Any] | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, Mapping):
+        raise ValueError("caller_guidance must be a JSON object")
+    if not raw:
+        return None
+    from ..heartbeat.agent import parse_heartbeat_guidance
+
+    parsed = parse_heartbeat_guidance(
+        json.dumps(dict(raw), ensure_ascii=False, separators=(",", ":"))
+    )
+    return parsed or None
+
+
 def compact_execution_preparation_request(
     payload: Mapping[str, Any], *, claim_source_sha256: str | None = None,
 ) -> dict[str, Any] | None:
@@ -112,6 +127,14 @@ def compact_execution_preparation_request(
     runtime_capabilities = runtime_capabilities_for_cli_projection(
         identity.get("runtime_available_capabilities") if isinstance(identity, Mapping) else None
     )
+    interaction = payload.get("interaction_contract")
+    agent_channel = interaction.get("agent_channel") if isinstance(interaction, Mapping) else None
+    work_context = agent_channel.get("work_context") if isinstance(agent_channel, Mapping) else None
+    raw_guidance = work_context.get("caller_guidance") if isinstance(work_context, Mapping) else None
+    try:
+        caller_guidance = _validated_caller_guidance(raw_guidance)
+    except (TypeError, ValueError):
+        return None
     turn_instance_id = (
         str(receipt.get("turn_instance_id") or "").strip()
         if isinstance(receipt, Mapping)
@@ -137,6 +160,7 @@ def compact_execution_preparation_request(
         **({"turn_instance_id": turn_instance_id} if turn_instance_id else {}),
         **({"goal_ref": dict(goal_ref)} if isinstance(goal_ref, Mapping) else {}),
         "runtime_available_capabilities": runtime_capabilities,
+        **({"caller_guidance": caller_guidance} if caller_guidance else {}),
         **claim_binding,
     }
 
@@ -499,6 +523,7 @@ def _native_readiness_guard(
     goal: str, agent: str, todo: str, turn: str, *, context_argv: Sequence[str],
     goal_ref: Mapping[str, Any] | None = None,
     runtime_available_capabilities: Any = None,
+    caller_guidance: Any = None,
 ) -> list[str]:
     instance = []
     if goal_ref is not None:
@@ -506,6 +531,12 @@ def _native_readiness_guard(
         if goal_ref.get("goal_id") != goal or instance_id is None:
             raise ValueError("Native readiness requires the original Goal instance.")
         instance = ["--goal-instance-id", instance_id]
+    guidance_argv: list[str] = []
+    validated_guidance = _validated_caller_guidance(caller_guidance)
+    if validated_guidance:
+        from ..heartbeat.agent import heartbeat_guidance_argument
+
+        guidance_argv = [heartbeat_guidance_argument(validated_guidance)]
     return [
         "quota", "should-run", "--goal-id", goal, "--agent-id", agent,
         *[
@@ -516,6 +547,7 @@ def _native_readiness_guard(
         *context_argv, "--defer-context-presentation",
         "--todo-id", todo, "--turn-instance-id", turn,
         *instance,
+        *guidance_argv,
     ]
 
 
@@ -673,7 +705,8 @@ def codex_execution_preparation_readback_context(
         facts["readiness_command"] = shlex.join([
             *base, *_native_readiness_guard(goal, agent, todo, turn, context_argv=guard_context,
                 goal_ref=goal_ref if isinstance(goal_ref, Mapping) else None,
-                runtime_available_capabilities=request.get("runtime_available_capabilities")),
+                runtime_available_capabilities=request.get("runtime_available_capabilities"),
+                caller_guidance=request.get("caller_guidance")),
             "--decision-output-dir", str(staged), "--prepared-capture-reference",
         ])
         facts["ready_context_command_template"] = shlex.join([
@@ -816,6 +849,7 @@ def execute_codex_execution_preparation(
             context_argv=_native_context_argv(scenario, context_directory, progressive_enabled=progressive_enabled),
             goal_ref=goal_ref,
             runtime_available_capabilities=request.get("runtime_available_capabilities"),
+            caller_guidance=request.get("caller_guidance"),
         ),
         "--decision-output-dir", str(capture_directory), "--prepared-capture-reference",
     ]

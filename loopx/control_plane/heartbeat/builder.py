@@ -180,12 +180,15 @@ def _bind_caller_guidance(
         suffix = " " + shell_arg_for_host(heartbeat_guidance_argument(guidance))
         for key in ("quota_guard_command", "task_body_quota_guard_command"):
             commands[key] = str(commands[key]) + suffix
-    thin_guard = bool(guidance) and renderer is render_thin_heartbeat_task_body
+    in_guard = bool(guidance) and renderer in (
+        render_thin_heartbeat_task_body,
+        render_brief_heartbeat_task_body,
+    )
     scope = render_peer_agent_scope_instruction(
         goal_id=goal_id, agent_id=agent_id, agent_scopes=scopes, cli_bin=cli_bin,
-        thin=thin, compact=compact, scope_in_guard=thin_guard,
+        thin=thin, compact=compact, scope_in_guard=in_guard,
     )
-    return scope, {"rules_in_guard": True} if thin_guard and (permission or material) else {}
+    return scope, {"rules_in_guard": True} if in_guard and (permission or material) else {}
 
 
 def _heartbeat_prompt_commands(

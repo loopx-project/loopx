@@ -2146,3 +2146,91 @@ def test_execution_preparation_chains_share_one_effect_runtime_scope(
     assert run_guard(requested_proof=actual_proof, settlement=settlement) is True
     assert len(fingerprints) == 3
     assert len(rpc_methods) - before_guard_rpcs >= 2
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_caller_guidance_survives_native_claim_preparation_to_ready_capture(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+) -> None:
+    from loopx.control_plane.heartbeat.agent import heartbeat_guidance_argument
+    from loopx.control_plane.turn_driver import codex_context
+
+    tmp_path = tmp_path.resolve()
+    monkeypatch.chdir(tmp_path)
+    session_id = f"guidance-prep-{provider}"
+    monkeypatch.setenv("CODEX_THREAD_ID", session_id)
+    guidance = {
+        "agent_scopes": ["Only touch synthetic fixtures."],
+        "permission_rule": "Keep {todo_id} scoped to test output.",
+        "material_queue_rule": "Do not consume queued learning material.",
+    }
+    native = tmp_path / "native"
+    native.mkdir(mode=0o700)
+    event = {
+        "session_id": session_id,
+        "cwd": str(tmp_path),
+        "hook_event_name": "SessionStart",
+        "source": "startup",
+    }
+    assert codex_context.codex_context_hook(str(native), event) == {}
+
+    capture = tmp_path / "before-claim"
+    before = _run(
+        tmp_path, monkeypatch, provider, [],
+        "--runtime-profile", "codex_app_heartbeat",
+        "--turn-instance-id", "guidance-prep-turn",
+        "--todo-id", TODO,
+        heartbeat_guidance_argument(guidance),
+        "--defer-context-presentation",
+        "--codex-context-dir", str(native),
+        "--decision-output-dir", str(capture),
+        todos=[_todo()],
+        context_delivery="on",
+    )
+    assert before["execution_preparation"]["state"] == "claim_required"
+    assert before["interaction_contract"]["agent_channel"]["work_context"]["caller_guidance"] == guidance
+    initial_identity = before["heartbeat_receipt"]["settlement_identity"]
+
+    _present_saved_guard(tmp_path, native, capture, "codex_app_heartbeat", "guidance-prep-turn")
+
+    hook = [
+        sys.executable, "-m", "loopx.entrypoint",
+        "--registry", str(tmp_path / "registry.json"),
+        "--runtime-root", str(tmp_path / "runtime"),
+        "--format", "json",
+        "quota", "context-hook",
+        "--context-delivery", "on",
+        "--runtime-profile", "codex_app_heartbeat",
+        "--codex-context-dir", str(native),
+    ]
+    hook_env = os.environ.copy()
+    hook_env.pop("CODEX_THREAD_ID", None)
+    completed = subprocess.run(
+        hook,
+        input=json.dumps({**event, "hook_event_name": "PostToolUse"}),
+        env=hook_env, cwd=tmp_path, capture_output=True, text=True, timeout=30,
+    )
+    assert completed.returncode == 0, completed.stderr
+    additional = json.loads(completed.stdout)["hookSpecificOutput"]["additionalContext"]
+    receipt = json.loads(additional.rsplit("Receipt: ", 1)[1])
+    assert receipt["event"] == "host_execution_prepared"
+    assert receipt["execution_preparation"]["state"] == "ready"
+    ready = receipt["context"]
+    assert ready["ok"], ready.get("reason")
+
+    read = shlex.split(ready["recovery"]["command"])
+    for pointer in (
+        "/execution_preparation",
+        "/heartbeat_receipt",
+        "/interaction_contract/agent_channel/work_context",
+    ):
+        read.extend(("--select", pointer))
+    readback = subprocess.run(read, cwd=tmp_path, capture_output=True, text=True, timeout=30)
+    assert readback.returncode == 0, readback.stderr
+    selected = {
+        item["pointer"]: item["value"]
+        for item in json.loads(json.loads(readback.stdout)["content"])["selections"]
+    }
+    assert selected["/execution_preparation"]["state"] == "ready"
+    assert selected["/heartbeat_receipt"]["settlement_identity"] == initial_identity
+    assert selected["/interaction_contract/agent_channel/work_context"]["caller_guidance"] == guidance
