@@ -41,7 +41,6 @@ export function ChannelHeader({
   workspaceGrantLabel,
   originalConversationTitle,
   requestInventory,
-  researchControl,
   composerVisible = true,
 }: {
   agents: WorkspaceAgentOption[];
@@ -54,7 +53,6 @@ export function ChannelHeader({
   workspaceGrantLabel?: string | null;
   originalConversationTitle?: string;
   requestInventory?: ReactNode;
-  researchControl?: ReactNode;
   composerVisible?: boolean;
   managerChannelBinding?: ManagerChannelBinding | null;
   managerChatOpen?: boolean;
@@ -269,7 +267,6 @@ export function ChannelHeader({
           <button aria-current={selectedGoalTab === "chat" ? "page" : undefined} aria-label={t("header.chat")} onClick={() => onSelectGoalTab("chat")} type="button">{chatLabel}</button>
           <button aria-current={selectedGoalTab === "files" ? "page" : undefined} onClick={() => onSelectGoalTab("files")} type="button">{t("header.files")}</button>
         </nav>
-        {researchControl}
         {runtimeControl}
         </div>
       ) : !scopeUnavailable ? (

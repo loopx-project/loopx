@@ -871,8 +871,380 @@ def collect_verify_tree_pack_doctor_diagnostics(
     )
 
 
+def _safe_suite_relpath(raw_path: object) -> str | None:
+    if not isinstance(raw_path, str):
+        return None
+    norm = raw_path.strip().replace("\\", "/").lstrip("./")
+    if not norm or norm.startswith("/") or ".." in norm.split("/"):
+        return None
+    return norm
+
+
+def _read_pack_manifest_tree(
+    local_dir: Path,
+    pack_id: str,
+) -> tuple[str | None, list[dict[str, Any]], int]:
+    """Read public-safe pack->suite metadata from a mounted pack manifest without leaking local_dir."""
+    manifest_path = local_dir / "packs" / pack_id / "manifest.json"
+    if not manifest_path.is_file() or manifest_path.is_symlink():
+        return None, [], 0
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, ValueError):
+        return None, [], 0
+    if not isinstance(manifest, Mapping):
+        return None, [], 0
+    description = (
+        str(manifest["description"]).strip()[:240]
+        if isinstance(manifest.get("description"), str) and manifest["description"].strip()
+        else None
+    )
+    raw_suites = manifest.get("suites")
+    if not isinstance(raw_suites, list):
+        return description, [], 0
+    suites: list[dict[str, Any]] = []
+    verified_count = 0
+    pack_root = local_dir / "packs" / pack_id
+    for item in raw_suites[:128]:
+        if not isinstance(item, Mapping):
+            continue
+        suite_id = str(item.get("id") or "").strip()
+        rel = _safe_suite_relpath(item.get("path"))
+        if not suite_id and not rel:
+            continue
+        if not suite_id:
+            suite_id = Path(rel or "suite").stem
+        domain = str(item.get("domain") or "general").strip()[:64] or "general"
+        declared_sha = str(item.get("sha256") or "").strip().lower()
+        lines = item.get("lines") if isinstance(item.get("lines"), int) and item.get("lines", 0) >= 0 else None
+        sha_verified = False
+        if rel is not None:
+            suite_file = pack_root / rel
+            if suite_file.is_file() and not suite_file.is_symlink():
+                try:
+                    actual_sha = hashlib.sha256(suite_file.read_bytes()).hexdigest()
+                    sha_verified = bool(declared_sha and actual_sha == declared_sha) or not declared_sha
+                except OSError:
+                    sha_verified = False
+        if sha_verified:
+            verified_count += 1
+        suites.append(
+            {
+                "id": suite_id[:128],
+                "domain": domain,
+                "path": rel or f"suites/{suite_id}.py",
+                "sha256_short": declared_sha[:12] if len(declared_sha) >= 12 else None,
+                "lines": lines,
+                "sha256_verified": sha_verified,
+            }
+        )
+    return description, suites, verified_count
+
+
+def _build_public_repo_verify_tree(repo_root: Path | None) -> dict[str, Any] | None:
+    """Summarize public L0/L1 VerifyTree leaves from the core checkout without absolute paths."""
+    if repo_root is None or not repo_root.is_dir():
+        return None
+    vt_dir = repo_root / "tests" / "verify_tree"
+    candidates: list[tuple[str, str, Path]] = []
+    release_inv = repo_root / "tests" / "control_plane" / "test_verify_tree_release_invariants.py"
+    if release_inv.is_file():
+        candidates.append(
+            (
+                "release_invariants_file_sqlite",
+                "control_plane",
+                release_inv,
+            )
+        )
+    if vt_dir.is_dir():
+        for py in sorted(vt_dir.glob("test_*.py")):
+            if py.is_file() and not py.is_symlink():
+                stem = py.stem.removeprefix("test_nextgen_").removesuffix("_tree")
+                candidates.append((stem, "portable_cli", py))
+    if not candidates:
+        return None
+    suites: list[dict[str, Any]] = []
+    for sid, domain, fpath in candidates:
+        rel = fpath.relative_to(repo_root).as_posix()
+        try:
+            raw_bytes = fpath.read_bytes()
+            sha_short = hashlib.sha256(raw_bytes).hexdigest()[:12]
+            line_count = raw_bytes.count(b"\n") + 1
+        except OSError:
+            sha_short = None
+            line_count = None
+        suites.append(
+            {
+                "id": sid,
+                "domain": domain,
+                "path": rel,
+                "sha256_short": sha_short,
+                "lines": line_count,
+                "sha256_verified": sha_short is not None,
+            }
+        )
+    return {
+        "pack_id": "loopx-self-host",
+        "tier": "L0_L1_public",
+        "suites": suites,
+        "suite_count": len(suites),
+        "verified_suite_count": sum(1 for s in suites if s["sha256_verified"]),
+    }
+
+
+def build_mounted_verify_tree_explorer(
+    runtime_root: Path,
+    *,
+    repo_root: Path | None = None,
+    acceptance_contract: Mapping[str, Any] | None = None,
+    include_local_suites: bool = False,
+) -> dict[str, Any]:
+    """Build a unified Public L0/L1 + Mounted Private L2/L3 tree projection.
+
+    Never serializes ``local_path`` or suite source contents. Suite manifests are
+    included only when ``include_local_suites=True`` (loopback local Owner transport).
+    """
+    bound_gates: dict[str, dict[str, str]] = {}
+    if isinstance(acceptance_contract, Mapping):
+        raw_tree = acceptance_contract.get("acceptance_tree")
+        if isinstance(raw_tree, Mapping) and isinstance(raw_tree.get("gates"), list):
+            for gate in raw_tree["gates"]:
+                if isinstance(gate, Mapping) and isinstance(gate.get("external_pack_id"), str):
+                    ext_id = gate["external_pack_id"].strip()
+                    if ext_id:
+                        bound_gates[ext_id] = {
+                            "gate_id": str(gate.get("id") or ""),
+                            "verdict": str(gate.get("verdict") or "unverified"),
+                        }
+
+    public_pack = _build_public_repo_verify_tree(repo_root)
+    configured = read_configured_verify_tree_packs(runtime_root) or []
+    statuses_by_id = {
+        str(row["pack_id"]): row
+        for row in resolve_verify_tree_pack_statuses(runtime_root, repo_root=repo_root)
+    }
+    external_packs: list[dict[str, Any]] = []
+    seen_pack_ids: set[str] = set()
+    mounted_repos: list[tuple[Path, str, str]] = []
+
+    for entry in configured:
+        pack_id = str(entry["pack_id"])
+        seen_pack_ids.add(pack_id)
+        local_dir = Path(str(entry["local_path"]))
+        repository = str(entry["repository"])
+        access_mode = str(entry["access_mode"])
+        status_row = statuses_by_id.get(pack_id, {})
+        mount_status = str(status_row.get("status") or "missing_checkout")
+        if mount_status != "missing_checkout":
+            mounted_repos.append((local_dir, repository, access_mode))
+        desc, suites, verified_suites = (
+            _read_pack_manifest_tree(local_dir, pack_id)
+            if include_local_suites and mount_status != "missing_checkout"
+            else (None, [], 0)
+        )
+        bound = bound_gates.get(pack_id)
+        external_packs.append(
+            {
+                "pack_id": pack_id,
+                "repository": repository,
+                "tiers": list(entry["tiers"]),
+                "access_mode": access_mode,
+                "mount_status": mount_status,
+                "git_head": status_row.get("pinned_revision"),
+                "manifest_sha256": status_row.get("manifest_sha256"),
+                "description": desc,
+                "suite_count": len(suites),
+                "verified_suite_count": verified_suites,
+                "bound_gate_id": bound["gate_id"] if bound else None,
+                "bound_gate_verdict": bound["verdict"] if bound else None,
+                "suites": suites,
+                "local_path_redacted": True,
+            }
+        )
+
+    # Also surface any sibling packs inside an already-mounted private VerifyTree repository
+    # (e.g., `loopx-held-out-bench`) so the local Owner Workbench shows the complete private tree.
+    if include_local_suites:
+        seen_dirs: set[Path] = set()
+        for local_dir, repository, access_mode in mounted_repos:
+            if local_dir in seen_dirs:
+                continue
+            seen_dirs.add(local_dir)
+            packs_dir = local_dir / "packs"
+            if not packs_dir.is_dir():
+                continue
+            git_head = _resolve_pack_git_head(local_dir)
+            for manifest_file in sorted(packs_dir.glob("*/manifest.json")):
+                sibling_id = manifest_file.parent.name
+                if sibling_id in seen_pack_ids or not _PACK_ID_RE.fullmatch(sibling_id):
+                    continue
+                seen_pack_ids.add(sibling_id)
+                desc, suites, verified_suites = _read_pack_manifest_tree(local_dir, sibling_id)
+                try:
+                    raw_m = json.loads(manifest_file.read_text(encoding="utf-8"))
+                    raw_tier = str(raw_m.get("tier") or "L3_held_out").strip()
+                except (OSError, json.JSONDecodeError, ValueError):
+                    raw_tier = "L3_held_out"
+                tiers = [raw_tier] if raw_tier in VERIFY_TREE_PACK_TIERS else ["L3_held_out"]
+                bound = bound_gates.get(sibling_id)
+                external_packs.append(
+                    {
+                        "pack_id": sibling_id,
+                        "repository": repository,
+                        "tiers": tiers,
+                        "access_mode": access_mode,
+                        "mount_status": "available_in_mounted_repo",
+                        "git_head": git_head,
+                        "manifest_sha256": _resolve_manifest_sha256(local_dir, sibling_id),
+                        "description": desc,
+                        "suite_count": len(suites),
+                        "verified_suite_count": verified_suites,
+                        "bound_gate_id": bound["gate_id"] if bound else None,
+                        "bound_gate_verdict": bound["verdict"] if bound else None,
+                        "suites": suites,
+                        "local_path_redacted": True,
+                    }
+                )
+
+    return {
+        "schema_version": "mounted_verify_tree_explorer_v0",
+        "public_pack": public_pack,
+        "external_packs": external_packs,
+        "total_external_packs": len(external_packs),
+        "total_external_suites": sum(int(p["suite_count"]) for p in external_packs),
+        "unbound_external_pack_ids": [
+            str(p["pack_id"])
+            for p in external_packs
+            if p["mount_status"] != "missing_checkout" and not p["bound_gate_id"]
+        ],
+    }
+
+
+def bind_mounted_verify_tree_packs_to_goal(
+    *,
+    registry_path: Path,
+    runtime_root: Path,
+    goal_id: str,
+    expected_provider_revision: str,
+    operation_id: str,
+) -> dict[str, Any]:
+    """Bind all mounted external L2/L3 VerifyTree packs as Tier-3 GateNodes on the Goal's AcceptanceTree."""
+    from ...control_plane.goals.acceptance import (
+        goal_acceptance_route,
+        inspect_goal_acceptance,
+        load_goal_from_registry,
+        mutate_goal_acceptance_tree,
+        public_goal_acceptance,
+    )
+
+    route = goal_acceptance_route(registry_path, goal_id, str(runtime_root))
+    goal = load_goal_from_registry(route["registry_path"], goal_id) or {}
+    repo_val = goal.get("repo") or goal.get("project")
+    repo_root = Path(str(repo_val)) if isinstance(repo_val, str) and repo_val.strip() else None
+    basis = inspect_goal_acceptance(**route)
+    contract = basis.get("goal_acceptance_contract")
+    explorer = build_mounted_verify_tree_explorer(
+        runtime_root,
+        repo_root=repo_root,
+        acceptance_contract=contract if isinstance(contract, Mapping) else None,
+        include_local_suites=True,
+    )
+    mounted_packs = [
+        p for p in explorer["external_packs"] if p["mount_status"] != "missing_checkout"
+    ]
+    if not mounted_packs:
+        raise ValueError("No mounted external VerifyTree packs are configured on this machine")
+
+    has_tree = isinstance(contract, Mapping) and isinstance(contract.get("acceptance_tree"), Mapping)
+    new_gates = [
+        {
+            "id": f"gate.pack.{str(p['pack_id']).replace('-', '_')}",
+            "title": f"External {','.join(p['tiers'])} VerifyTree pack ({p['pack_id']})",
+            "tier": "owner_gated",
+            "external_pack_id": str(p["pack_id"]),
+        }
+        for p in mounted_packs
+        if not p["bound_gate_id"]
+    ]
+    if not has_tree:
+        boot_gates = [
+            {
+                "id": "gate.public.l0_l1",
+                "title": "Public L0/L1 repository VerifyTree contract suites pass",
+                "tier": "default_on",
+            },
+            *new_gates,
+        ]
+        result = public_goal_acceptance(
+            mutate_goal_acceptance_tree(
+                **route,
+                tree_operation="bootstrap",
+                document={"gates": boot_gates},
+                expected_provider_revision=expected_provider_revision,
+                operation_id=operation_id,
+                execute=True,
+            )
+        )
+    elif new_gates:
+        result = public_goal_acceptance(
+            mutate_goal_acceptance_tree(
+                **route,
+                tree_operation="evolve",
+                document={"append_gates": new_gates},
+                expected_provider_revision=expected_provider_revision,
+                operation_id=operation_id,
+                execute=True,
+            )
+        )
+    else:
+        result = public_goal_acceptance(basis)
+
+    updated_contract = result.get("goal_acceptance_contract")
+    result["mounted_verify_tree"] = build_mounted_verify_tree_explorer(
+        runtime_root,
+        repo_root=repo_root,
+        acceptance_contract=updated_contract if isinstance(updated_contract, Mapping) else None,
+        include_local_suites=True,
+    )
+    return result
+
+
+class VerifyTreePacksAcceptanceHttpMixin:
+    """Capability-layer HTTP extension for ``GoalAcceptanceRequestMixin``."""
+
+    server: Any
+
+    def _inspect_mounted_verify_tree(
+        self, *, runtime_root: Path, repo_root: Path | None, acceptance_contract: Any
+    ) -> dict[str, Any] | None:
+        explorer = build_mounted_verify_tree_explorer(
+            runtime_root,
+            repo_root=repo_root,
+            acceptance_contract=acceptance_contract if isinstance(acceptance_contract, Mapping) else None,
+            include_local_suites=True,
+        )
+        return explorer if (explorer["external_packs"] or explorer["public_pack"]) else None
+
+    def _dispatch_capability_acceptance_action(
+        self, *, action: str, goal_id: str, revision: str, body: dict[str, Any]
+    ) -> dict[str, Any] | None:
+        if action == "bind-mounted-packs":
+            op_id = body.get("operation_id")
+            if not isinstance(op_id, str) or not op_id:
+                raise ValueError("bind-mounted-packs requires operation_id")
+            return bind_mounted_verify_tree_packs_to_goal(
+                registry_path=self.server.registry_path,
+                runtime_root=self.server.runtime_root,
+                goal_id=goal_id,
+                expected_provider_revision=revision,
+                operation_id=op_id,
+            )
+        return None
+
+
 __all__ = [
     "EXTERNAL_PACK_BINDINGS_RELATIVE_PATH",
+    "VerifyTreePacksAcceptanceHttpMixin",
     "VERIFY_TREE_PACKS_CAPABILITY_ID",
     "VERIFY_TREE_PACKS_CONTEXT_KIND",
     "VERIFY_TREE_PACKS_HOOK_ID",
@@ -881,6 +1253,8 @@ __all__ = [
     "VERIFY_TREE_PACKS_TURN_CONTEXT_SCHEMA",
     "VERIFY_TREE_PACK_ACCESS_MODES",
     "VERIFY_TREE_PACK_TIERS",
+    "bind_mounted_verify_tree_packs_to_goal",
+    "build_mounted_verify_tree_explorer",
     "collect_verify_tree_pack_doctor_diagnostics",
     "extend_turn_start_dispatch",
     "normalize_verify_tree_packs_machine_configuration",

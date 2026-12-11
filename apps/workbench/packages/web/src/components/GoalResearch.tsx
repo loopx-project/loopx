@@ -1,4 +1,6 @@
 import { ResearchTurnCosts } from './ResearchTurnCosts';
+import { AcceptanceTreeAdaptiveCard } from './GoalAcceptance';
+import type { LoopxGoal } from '../loopx/status';
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { formatDateTime, t } from '../i18n';
 import { ActionError } from '../loopx/actions';
@@ -820,6 +822,21 @@ function ExploreResearch({
   );
 }
 
-export function GoalResearch(props: Parameters<typeof ExploreResearch>[0] & { machineAvailable?: boolean }) {
-  return <ExploreResearch {...props} secondaryAction={props.machineAvailable === false ? null : <ResearchTurnCosts key={`${props.goalId}:${props.token ?? ""}`} token={props.token} goalId={props.goalId} />} />;
+export function GoalResearch(props: Parameters<typeof ExploreResearch>[0] & { machineAvailable?: boolean; goal?: LoopxGoal }) {
+  const metricTree = props.goal?.acceptance?.goalId === props.goalId && props.goal.acceptance.contract?.acceptanceTree?.metrics.length
+    ? props.goal.acceptance.contract.acceptanceTree
+    : null;
+  return (
+    <>
+      {metricTree && <AcceptanceTreeAdaptiveCard tree={metricTree} compact />}
+      <ExploreResearch
+        {...props}
+        secondaryAction={
+          props.machineAvailable === false
+            ? null
+            : <ResearchTurnCosts key={`${props.goalId}:${props.token ?? ""}`} token={props.token} goalId={props.goalId} />
+        }
+      />
+    </>
+  );
 }

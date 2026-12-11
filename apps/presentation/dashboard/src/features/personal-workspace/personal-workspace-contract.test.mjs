@@ -743,3 +743,47 @@ assert.match(overviewCss, /@media\s*\(max-width:\s*640px\)\s*\{[\s\S]*?\.goal-ov
 assert.match(researchHistory, /execution_observation[\s\S]*?<ExecutionObservationReadback/, "Research history delegates execution_observation rendering to ExecutionObservationReadback");
 assert.match(yardstickReadback, /export function ExecutionObservationReadback[\s\S]*?<summary>[\s\S]*?<ContextHelp label=\{zh \? "执行观测说明"/, "Execution observation explanation is attached to summary ContextHelp");
 assert.match(researchHistoryCss, /margin-inline-start:\s*0;\s*margin-top:\s*8px;/, "Research history mobile action wraps cleanly on 390px");
+
+// Explore empty state with existing AcceptanceTree measurements:
+// preserves direct navigation to Goal capability settings (`tab: "capabilities"`) and distinguishes
+// Explore collection history from persisted AcceptanceTree metric measurements.
+const { goalAcceptanceObservationSchema } = await import("../../data/goal-acceptance-observation.ts");
+const parsedTreeObs = goalAcceptanceObservationSchema.parse({
+  schema_version: "goal_acceptance_observation_projection_v0",
+  goal_id: "goal-explore-off",
+  read_only: true,
+  acceptance_assessed: false,
+  coverage: "partial",
+  missing_sources: [],
+  truncated: false,
+  historical_progress: [],
+  acceptance_gaps: [],
+  guards: [],
+  next_action: null,
+  next_action_source: null,
+  goal_acceptance_contract: {
+    first_screen_mode: "climbing_curve",
+    acceptance_tree: {
+      schema_version: "loopx_goal_acceptance_tree_v0",
+      revision: 3,
+      objective: "Reduce latency < 15ms",
+      gates: [{ id: "gate.correctness_invariants", verdict: "passed" }],
+      metrics: [
+        {
+          id: "metric.latency",
+          metric: "latency_ms",
+          unit: "ms",
+          higher_is_better: false,
+          history: [
+            { turn_index: 1, candidate_ref: "cand-1", value: 14.2, status: "promoted" },
+            { turn_index: 2, candidate_ref: "cand-2", value: 12.6, status: "promoted" },
+          ],
+        },
+      ],
+    },
+  },
+});
+assert.equal(parsedTreeObs.goal_acceptance_contract?.acceptance_tree?.metrics[0]?.history?.length, 2);
+assert.match(page, /onOpenResearchSettings=\{!readOnly && !runtimeSourceUnavailable \? \(\) => openSettings\(\{goalId: selectedGoal\.goalId, kind: "settings", tab: "capabilities"\}\) : undefined\}/, "Research workbench wires empty-state action directly to Goal capability settings");
+assert.match(researchHistory, /data-testid="open-goal-research-settings"/, "Explore empty state exposes direct research collection settings button");
+assert.match(researchHistory, /acceptanceMetricCount > 0[\s\S]*?acceptanceSampleCount/, "Explore empty state discloses persisted AcceptanceTree measurement source when Explore is off");

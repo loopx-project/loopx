@@ -41,6 +41,7 @@ from .chat.ingress_common import ChatTurnAcceptanceReadError
 from .chat.result_files_api import ChatResultFilesRequestMixin
 from .capabilities.native_chat.model_settings_api import ChatModelSettingsRequestMixin
 from .capabilities.native_chat.queue_api import ChatQueueRequestMixin
+from .capabilities.machine_configuration.verify_tree_packs import VerifyTreePacksAcceptanceHttpMixin
 from .chat.status_api import ChatStatusRequestMixin
 from .chat.todo_source import review_todo_create
 from .chat_runtime import (
@@ -324,6 +325,7 @@ class ChatRequestHandler(
     ChatModelSettingsRequestMixin,
     ChatQueueRequestMixin,
     GoalSourceRequestMixin,
+    VerifyTreePacksAcceptanceHttpMixin,
     GoalAcceptanceRequestMixin,
     ZCodeGoalRequestMixin,
     PrivateConversationRequestMixin,
