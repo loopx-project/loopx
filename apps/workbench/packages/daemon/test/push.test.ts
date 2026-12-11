@@ -401,6 +401,69 @@ test('an interrupted directly held quiet-hours digest retries once with the same
   } finally { await h.close(); }
 });
 
+test('turning push off suppresses persisted in-flight digest recovery across restart and mid-retry while keeping manual test pushes working', async () => {
+  let h = await setup({ start: night(23, 30) });
+  try {
+    assert.equal((await h.api('settings', 'PUT', { enabled: true, recipient: 'night-recipient', cardEnabled: false, quietHours: { enabled: true, timeZone: 'UTC' } })).status, 200);
+    h.manager.notice(h.thread.id, '停用前中断的夜间摘要');
+    await h.push.settle();
+    const source = { dir: h.dir, threadId: h.thread.id };
+    const config = h.config;
+    await h.close(true);
+
+    // First dawn attempt times out mid-delivery, leaving an in-flight digest persisted in SQLite.
+    writeFileSync(config, JSON.stringify({ timeout: true }));
+    h = await setup({ start: night(8, 35, 9), timeoutMs: 250 }, source);
+    await wait(() => h.sent().length === 1);
+    const pendingBeforeDisable = h.store.hubSetting<{ deliveries: Array<{ payload: { key: string } }> } | null>('push.pendingDigests', null);
+    assert.equal(pendingBeforeDisable?.deliveries.length, 1, 'in-flight digest persisted before disable');
+
+    // User turns off push via HTTP settings API and reads back disabled from both HTTP and SQLite.
+    const saved = await h.api('settings', 'PUT', { enabled: false });
+    assert.equal(saved.status, 200);
+    assert.equal((await saved.json()).enabled, false);
+    assert.equal((await (await h.api('settings')).json()).enabled, false);
+    assert.equal(h.store.hubSetting<{ enabled: boolean }>('push', { enabled: true }).enabled, false);
+    await h.close(true);
+
+    // Restart with a healthy CLI while push remains disabled: zero retry deliveries and pending digest cleared.
+    writeFileSync(config, '{}');
+    h = await setup({ start: night(8, 40, 9) }, source);
+    await h.push.settle();
+    assert.equal(h.sent().length, 1, 'disabled master switch blocks recovered in-flight digest retry');
+    assert.equal(h.store.hubSetting('push.pendingDigests', null), null, 'dropped pending digest cleaned up from SQLite');
+    assert.deepEqual((await records(h)).slice(0, 1).map(({ result, reason }) => [result, reason]), [['dropped', 'push_disabled']]);
+
+    // Re-enabling push later and restarting does not resurrect the dropped digest.
+    assert.equal((await h.api('settings', 'PUT', { enabled: true })).status, 200);
+    await h.close(true);
+    h = await setup({ start: night(9, 0, 9) }, source);
+    await h.push.settle();
+    assert.equal(h.sent().length, 1, 're-enabling push does not replay a dropped digest');
+
+    // Manual test push still works when master switch is off.
+    assert.equal((await h.api('settings', 'PUT', { enabled: false })).status, 200);
+    const manual = h.push.test();
+    await wait(() => h.sent().length === 2);
+    await wait(() => manual.result === 'sent');
+    assert.equal(manual.result, 'sent');
+  } finally { await h.close(); }
+
+  // Disabling push between retry attempts halts subsequent retries immediately.
+  const midRetry = await setup({ retryMs: 80 });
+  try {
+    midRetry.push.putSettings({ enabled: true, recipient: 'night-recipient', cardEnabled: false, coalesceEnabled: false });
+    writeFileSync(midRetry.config, JSON.stringify({ fail: true }));
+    midRetry.manager.notice(midRetry.thread.id, '重试中途停用');
+    await wait(() => midRetry.sent().length === 1);
+    midRetry.push.putSettings({ enabled: false });
+    await midRetry.push.settle();
+    await pause(140);
+    assert.equal(midRetry.sent().length, 1, 'no second retry after master switch is disabled mid-backoff');
+    assert.deepEqual((await records(midRetry)).slice(0, 1).map(({ result, reason }) => [result, reason]), [['dropped', 'push_disabled']]);
+  } finally { await midRetry.close(); }
+});
+
 test('urgent pushes still go out once routine ones have used the whole hourly allowance', async () => {
   const h = await setup(); try {
     h.push.putSettings({ enabled: true });

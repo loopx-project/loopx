@@ -563,8 +563,11 @@ export class PushService {
           for (const record of item.marks) { record.result = result; record.reason = reason; }
           if (!this.stopped && result !== 'queued' && this.deliveries.delete(item.payload.key)) this.savePending();
         };
+        const isTest = item.marks.length > 0 && item.marks.every(record => record.kind === 'test');
+        if (!isTest && !this.settings().enabled) { mark('dropped', 'push_disabled'); continue; }
         const identity = item.identity ?? await this.identity();
         if (this.stopped) return;
+        if (!isTest && !this.settings().enabled) { mark('dropped', 'push_disabled'); continue; }
         const recipient = item.settings.recipient || identity.recipient;
         if (!identity.botReady || !recipient) { mark('failed', identity.reason ?? 'recipient_missing'); continue; }
         // Pin the resolved default recipient before an attempt with an uncertain remote outcome.
@@ -578,6 +581,7 @@ export class PushService {
         const plan: Array<'card' | 'markdown' | 'bare'> = item.settings.cardEnabled && await this.cards() ? ['card', 'markdown'] : ['markdown'];
         let faults = 0;
         for (let attempt = 0; attempt < 3 && !this.stopped; attempt++) {
+          if (!isTest && !this.settings().enabled) { mark('dropped', 'push_disabled'); break; }
           const step = plan[Math.min(attempt, plan.length - 1)];
           try {
             await this.deliver(recipient, item.payload, step);
