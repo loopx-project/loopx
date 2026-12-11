@@ -1053,7 +1053,7 @@
 .goal-task-btn { padding: 4px 10px; border: 1px solid var(--border); border-radius: 7px; background: var(--surface); color: var(--text); font-size: 12px; cursor: pointer; }
 .goal-task-btn:hover:not(:disabled) { background: var(--surface-2); }
 .goal-task-btn.is-primary { border-color: var(--text); background: var(--text); color: var(--surface); }
-.goal-task-btn.is-primary:hover:not(:disabled) { opacity: 0.92; }
+.goal-task-btn.is-primary:hover:not(:disabled) { background: var(--text); color: var(--surface); opacity: 0.9; }
 .goal-task-btn:disabled { opacity: 0.55; cursor: default; }
 .goal-task-action-row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
 .goal-task-dep-pill, .goal-task-chip { padding: 0 6px; border: 1px solid var(--border); border-radius: 999px; background: var(--surface-2); color: var(--muted); font-size: 11px; }
@@ -1128,6 +1128,8 @@
 .goal-task-gate { display: grid; gap: 4px; padding: 8px 10px; border: 1px solid var(--loopx-blue); border-radius: 8px; background: var(--loopx-blue-soft); color: var(--text); font-size: 12.5px; }
 .goal-task-gate p { margin: 0; }
 .goal-task-gate-next { color: var(--muted); font-size: 12px; }
+.goal-task-run-receipt { margin: 0 12px 10px; padding: 6px 10px; border: 1px solid var(--loopx-blue); border-radius: 8px; background: var(--loopx-blue-soft); color: var(--text); font-size: 12px; line-height: 1.4; }
+.goal-todo-inspector-actions .goal-task-run-receipt { margin: 8px 0 0; }
 
 .original-selection {
   display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 12px;

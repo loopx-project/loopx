@@ -415,6 +415,7 @@ export function createEffectRuntimeHandlers(
     ["goal.creation.execution.normalize", lazyHandler(() => import("./goals/creation_execution_review.ts"), ({normalizeGoalCreationExecution}) => normalizeGoalCreationExecution)],
     ["goal.creation.execution_request.prepare", lazyHandler(() => import("./goals/creation_execution.ts"), ({prepareGoalCreationExecutionRequest}) => prepareGoalCreationExecutionRequest)],
     ["goal.creation.execution_request", lazyHandler(() => import("./goals/creation_execution.ts"), ({projectGoalCreationExecutionRequest}) => projectGoalCreationExecutionRequest)],
+    ["goals.goal_channel_projection.policy", lazyHandler(() => import("./goals/goal_channel_projection_policy.ts"), ({evaluateGoalChannelProjectionPolicy}) => evaluateGoalChannelProjectionPolicy)],
     ["goal.acceptance.oracle.plan", lazyHandler(() => import("./goals/acceptance_oracle.ts"), ({planAcceptanceOracle}) => planAcceptanceOracle)],
     ["goal.acceptance.oracle.observe", lazyHandler(() => import("./goals/acceptance_oracle.ts"), ({observeAcceptanceOracles}) => observeAcceptanceOracles)],
     ["goal.acceptance.handoff", lazyHandler(() => import("./goals/acceptance_authority.ts"), ({handoffLocalGoalAcceptanceOutcomes}) => handoffLocalGoalAcceptanceOutcomes)],
@@ -429,6 +430,10 @@ export function createEffectRuntimeHandlers(
     [
       "quota.delivery_workspace_causality.evaluate",
       lazyHandler(() => import("./quota/settlement_workspace_causality.ts"), ({evaluateDeliveryWorkspaceCausality}) => evaluateDeliveryWorkspaceCausality),
+    ],
+    [
+      "quota.slot_preview.evaluate",
+      lazyHandler(() => import("./quota/slot_preview_policy.ts"), ({evaluateSlotPreviewPolicy}) => evaluateSlotPreviewPolicy),
     ],
     ["quota.spend.commit", lazyHandler(() => import("./quota/spend_commit.ts"), ({evaluateQuotaSpendCommit}) => evaluateQuotaSpendCommit)],
     ["quota.void.commit", lazyHandler(() => import("./quota/void_commit.ts"), ({evaluateQuotaVoidCommit}) => evaluateQuotaVoidCommit)],

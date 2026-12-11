@@ -1137,19 +1137,28 @@ async function readInbox(runtime: string, root: string, params: JsonObject, file
     source = {...source, turnStartCandidates: {incoming, outgoing, returning}};
   }
   if (operation === "record_read") return recordReads(source, params);
-  const peerContinuation = operation === "receiver_read"
+  const readOnlyPeerContinuation = operation === "turn_start" && params.attention_only === true
+    && typeof params.cursor === "string" && PEER_RETURN_CURSOR.test(params.cursor);
+  const peerContinuation = (operation === "receiver_read" || readOnlyPeerContinuation)
     && typeof params.cursor === "string" && PEER_RETURN_CURSOR.test(params.cursor);
   if (peerContinuation && (conversation || params.request_id != null || params.operation_cursor != null)) {
     fail("peer result continuation requires the same Goal inbox without other selectors");
   }
   if (operation === "returns" || peerContinuation) {
-    const query = peerContinuation ? {...params, operation: "returns", mark_read: true} : params;
+    const query = peerContinuation
+      ? {...params, operation: "returns", mark_read: !readOnlyPeerContinuation}
+      : params;
     const scoped = peerContinuation || query.turn_instance_id != null || query.cursor != null;
     if (!peerContinuation && scoped && (query.turn_instance_id == null || query.mark_read !== true)) {
       fail("a bound peer result read is required");
     }
     const page = scoped ? peerReturnPage(source, query.cursor, query.turn_instance_id) : null;
-    const offered = await collectReturns(source, page, query.mark_read === true);
+    const offered = await collectReturns(source, page, query.mark_read === true || readOnlyPeerContinuation);
+    if (readOnlyPeerContinuation) {
+      return {result: {ok: true, items: [], next_cursor: null,
+        has_more: false, peer_returns: offered.view, instruction: TRIAGE},
+        completed: true, peer_return_continuation: true};
+    }
     if (query.mark_read === true) {
       const recorded = await recordReads(source, {...query, items: [], deliveries: offered.deliveries});
       omitUnavailablePeerReads(offered.view, recorded);
@@ -1187,8 +1196,10 @@ async function readInbox(runtime: string, root: string, params: JsonObject, file
   // are offered on the opening page and continued by their own cursor above.
   const includeReturns = params.request_id == null && !nativeCursor
     && (params.attention_only !== true || params.cursor == null);
+  const paginateReturns = !conversation && (operation === "receiver_read"
+    || (operation === "turn_start" && params.attention_only === true));
   const returns = includeReturns ? await collectReturns(source,
-    operation === "receiver_read" && !conversation ? peerReturnPage(source, null, params.turn_instance_id) : null,
+    paginateReturns ? peerReturnPage(source, null, params.turn_instance_id) : null,
     allowPartialReturns) : {view: {items: []}, deliveries: []};
   if ((returns.view.items as unknown[]).length || returns.view.unavailable_count) page.peer_returns = returns.view;
   const nativeResults = params.request_id == null && !conversation
