@@ -357,6 +357,54 @@ def _build_oar_model_delivery(
     )
 
 
+def _execute_oar_guarded_prompt(
+    client: Any,
+    *,
+    session_key: str,
+    prompt: dict[str, object],
+    deadline: Any,
+    on_event: Callable[[Any], None],
+    launch_guard: Callable[[], Any] | None,
+    check_running: Callable[[], None] | None,
+    resolved_runtime: str,
+) -> dict[str, Any]:
+    watcher_name = f"loopx-oar-turn-{resolved_runtime}-watch"
+    if isinstance(client, OarSessionClient):
+        return client.run_guarded_turn(
+            session_key, prompt, deadline=deadline, on_event=on_event,
+            launch_guard=launch_guard, check_running=check_running,
+            check_interval=_RUNNING_GOAL_CHECK_SECONDS, watcher_name=watcher_name,
+        )
+    return run_guarded_oar_turn(
+        client, session_key, prompt, deadline=deadline, on_event=on_event,
+        launch_guard=launch_guard, check_running=check_running,
+        check_interval=_RUNNING_GOAL_CHECK_SECONDS, watcher_name=watcher_name,
+    )
+
+
+def _fail_unconfirmed_oar_compaction(
+    *,
+    runtime_root: Path,
+    resolved_runtime: str,
+    rotation_session_id: str,
+    session_file: Any,
+) -> None:
+    if rotation_session_id:
+        _mark_oar_compaction_unconfirmed(runtime_root, resolved_runtime, rotation_session_id)
+    if session_file is not None:
+        try:
+            target = getattr(session_file, "path", session_file)
+            if isinstance(target, Path):
+                target.unlink(missing_ok=True)
+        except OSError:
+            pass
+    raise BuiltInHostError(
+        "OAR compaction observed but context epoch could not be persisted or invalidated",
+        failure_kind="unknown",
+        native_session_id=None,
+    )
+
+
 def run_oar_turn_host(
     request: Mapping[str, Any],
     *,
@@ -511,29 +559,12 @@ def run_oar_turn_host(
         )
         prompt_text = render_prompt(authority, deliver_model_input=deliver_model_input)
         prompt: dict[str, object] = {"sessionKey": session_key, "input": prompt_text}
-        if isinstance(client, OarSessionClient):
-            prompt_result = client.run_guarded_turn(
-                session_key,
-                prompt,
-                deadline=deadline,
-                on_event=_observe_oar_event,
-                launch_guard=launch_ctx if goal_admission is not None else None,
-                check_running=check_running_cb,
-                check_interval=_RUNNING_GOAL_CHECK_SECONDS,
-                watcher_name=f"loopx-oar-turn-{resolved_runtime}-watch",
-            )
-        else:
-            prompt_result = run_guarded_oar_turn(
-                client,
-                session_key,
-                prompt,
-                deadline=deadline,
-                on_event=_observe_oar_event,
-                launch_guard=launch_ctx if goal_admission is not None else None,
-                check_running=check_running_cb,
-                check_interval=_RUNNING_GOAL_CHECK_SECONDS,
-                watcher_name=f"loopx-oar-turn-{resolved_runtime}-watch",
-            )
+        prompt_result = _execute_oar_guarded_prompt(
+            client, session_key=session_key, prompt=prompt, deadline=deadline,
+            on_event=_observe_oar_event,
+            launch_guard=launch_ctx if goal_admission is not None else None,
+            check_running=check_running_cb, resolved_runtime=resolved_runtime,
+        )
         rotation_session_id, compaction_observed = _observe_oar_terminal_compaction(
             prompt_result, rotation_session_id, compaction_observed
         )
@@ -560,19 +591,11 @@ def run_oar_turn_host(
             pass
 
     if not epoch_invalidated:
-        if rotation_session_id:
-            _mark_oar_compaction_unconfirmed(runtime_root, resolved_runtime, rotation_session_id)
-        if session_file is not None:
-            try:
-                target = getattr(session_file, "path", session_file)
-                if isinstance(target, Path):
-                    target.unlink(missing_ok=True)
-            except OSError:
-                pass
-        raise BuiltInHostError(
-            "OAR compaction observed but context epoch could not be persisted or invalidated",
-            failure_kind="unknown",
-            native_session_id=None,
+        _fail_unconfirmed_oar_compaction(
+            runtime_root=runtime_root,
+            resolved_runtime=resolved_runtime,
+            rotation_session_id=rotation_session_id,
+            session_file=session_file,
         )
 
     if goal_admission is not None:
