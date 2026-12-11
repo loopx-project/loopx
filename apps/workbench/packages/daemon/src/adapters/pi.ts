@@ -704,9 +704,16 @@ class PiSession implements AgentSession {
 
     if (record.type === 'agent_settled') {
       const stop = record.aborted ? 'cancelled' : this.turn?.error ? 'error' : 'end_turn';
-      // The turn is over for pi; ask how full the context is before reporting it done.
-      void this.reportUsage().finally(() => {
-        this.finishTurn(stop);
+      const settled = this.detachTurn(stop);
+      if (!settled) {
+        void this.refreshAndPushGoal();
+        return;
+      }
+      // The turn is over for pi; detach active ownership synchronously so an immediate
+      // native continuation (`agent_start`) gets its own turn and hooks, while late stats
+      // stay scoped to the settled turn before reporting it done.
+      void this.reportUsage(settled.hooks).finally(() => {
+        settled.resolve();
         void this.refreshAndPushGoal();
       });
       return;
@@ -732,24 +739,34 @@ class PiSession implements AgentSession {
     this.hooks.emit(ev);
   }
 
-  private async reportUsage(): Promise<void> {
-    if (!this.hooks || this.exited) return;
+  private async reportUsage(hooks: TurnHooks | null): Promise<void> {
+    if (!hooks || this.exited) return;
     try {
       const ev = mapPiStats(await this.request('get_session_stats', {}));
-      if (ev) this.hooks?.emit(ev);
+      if (ev) hooks.emit(ev);
     } catch {
       // A pi without this command: there is simply no usage to show.
     }
   }
 
-  private finishTurn(stopReason: string): void {
+  private detachTurn(stopReason: string): { hooks: TurnHooks | null; resolve(): void } | null {
     const turn = this.turn;
-    if (!turn) return;
+    if (!turn) return null;
+    const hooks = this.hooks;
     turn.plan?.finish(stopReason === 'end_turn');
     this.turn = null;
     this.activeCompaction = null;
     this.hooks = null;
-    turn.resolve({ stopReason, error: turn.error });
+    this.requestStarted = null;
+    this.firstTokenMs = undefined;
+    return {
+      hooks,
+      resolve: () => turn.resolve({ stopReason, error: turn.error }),
+    };
+  }
+
+  private finishTurn(stopReason: string): void {
+    this.detachTurn(stopReason)?.resolve();
   }
 
   private onExit(code: number | null, signal: string | null | NodeJS.Signals): void {

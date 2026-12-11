@@ -249,3 +249,68 @@ test('ThreadManager surfaces offline Pi pause state and persists unsolicited Pi 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('delayed get_session_stats does not bleed a native continuation into the settled Pi turn', { timeout: 10_000 }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pi-thread-delayed-stats-'));
+  const projectDir = join(dir, 'work');
+  const dataDir = join(dir, 'data');
+  mkdirSync(projectDir, { recursive: true });
+  mkdirSync(dataDir, { recursive: true });
+
+  const store = new Store(dataDir);
+  const adapter = new PiRpcAdapter([process.execPath, fixture], {
+    FAKE_PI_STATS_DELAY_MS: '175',
+  });
+  const manager = new ThreadManager(store, new Map([['pi', adapter]]), [projectDir], new AttachmentStore(dataDir));
+  const waitUntil = async (condition: () => boolean) => {
+    const deadline = Date.now() + 8000;
+    while (!condition()) {
+      if (Date.now() > deadline) throw new Error('timed out waiting for delayed-stats turns to finish');
+      await new Promise(resolve => setTimeout(resolve, 15));
+    }
+  };
+  try {
+    const thread = await manager.createThread({ agent: 'pi', cwd: projectDir });
+
+    await manager.startTurn(thread.id, { text: 'trigger-bg-turn' });
+    await waitUntil(() => {
+      const events = manager.listEvents(thread.id, 0);
+      const starts = events.filter(e => e.type === 'turn.started');
+      if (starts.length < 2) return false;
+      return starts.every(start => events.some(e => e.turnId === start.turnId && e.type === 'turn.done'))
+        && store.getThread(thread.id)?.status === 'idle';
+    });
+
+    const events = manager.listEvents(thread.id, 0);
+    const starts = events.filter(e => e.type === 'turn.started');
+    assert.equal(starts.length, 2);
+
+    const manualStart = starts.find(e => e.data.source !== 'background');
+    const bgStart = starts.find(e => e.data.source === 'background');
+    assert.ok(manualStart?.turnId, 'expected manual turn.started event');
+    assert.ok(bgStart?.turnId, 'expected background turn.started event');
+    assert.notEqual(manualStart.turnId, bgStart.turnId);
+
+    const textFor = (turnId: string) => events
+      .filter(e => e.turnId === turnId && e.type === 'message.delta')
+      .map(e => String(e.data.text ?? ''))
+      .join('');
+    assert.equal(textFor(manualStart.turnId), 'initial turn done');
+    assert.equal(textFor(bgStart.turnId), 'background auto-continuation update');
+
+    const manualDone = events.find(e => e.turnId === manualStart.turnId && e.type === 'turn.done');
+    const bgDone = events.find(e => e.turnId === bgStart.turnId && e.type === 'turn.done');
+    assert.equal(manualDone?.data.stopReason, 'end_turn');
+    assert.equal(bgDone?.data.stopReason, 'end_turn');
+
+    const manualUsage = events.find(e => e.turnId === manualStart.turnId && e.type === 'usage.updated');
+    const bgUsage = events.find(e => e.turnId === bgStart.turnId && e.type === 'usage.updated');
+    assert.deepEqual(manualUsage?.data, { used: 1200, size: 200000, cost: { amount: 0.02, currency: 'USD' } });
+    assert.deepEqual(bgUsage?.data, { used: 1200, size: 200000, cost: { amount: 0.02, currency: 'USD' } });
+    assert.equal(store.getThread(thread.id)?.status, 'idle');
+  } finally {
+    await manager.shutdown();
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

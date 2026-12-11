@@ -236,8 +236,8 @@ rl.on('line', (line) => {
         else complete();
       }, Number(process.env.FAKE_COMPACT_DELAY ?? 20));
       return;
-    case 'get_session_stats':
-      return reply({
+    case 'get_session_stats': {
+      const answer = () => reply({
         sessionId,
         userMessages: 2,
         assistantMessages: 2,
@@ -246,6 +246,9 @@ rl.on('line', (line) => {
         cost: 0.02,
         contextUsage: { tokens: contextUnknown ? null : 1200, contextWindow: 200000, percent: contextUnknown ? null : 0.6 },
       });
+      const delay = Number(process.env.FAKE_PI_STATS_DELAY_MS);
+      return delay ? setTimeout(answer, delay) : answer();
+    }
     case 'clone':
       if (sessionId === 'uncloneable') return reply({ cancelled: true });
       sessionId = `${sessionId}-clone`;
