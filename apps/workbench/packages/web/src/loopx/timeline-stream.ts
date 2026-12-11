@@ -136,6 +136,7 @@ export function formatPatrolEventDisplay(
       };
     case 'no_progress_detected':
     case 'transient_retry_exhausted':
+    case 'auth_expired':
     case 'usage_limit':
     case 'permanent_error':
       return {

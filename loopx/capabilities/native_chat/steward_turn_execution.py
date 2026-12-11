@@ -193,6 +193,25 @@ def _append_native_result_with_readback(
             raise
 
 
+def _is_remote_only_ma_adapter(
+    adapter: object,
+    *,
+    execution_policy: Mapping[str, object] | None = None,
+    read_only_turn: bool = False,
+) -> bool:
+    """Return True when Ark MA cannot invoke local context-read shell commands in this turn."""
+    from ...chat.ark_ma_chat_adapter import ArkMaChatAdapter
+
+    if not isinstance(adapter, ArkMaChatAdapter):
+        return False
+    if not adapter.self_hosted_tools or read_only_turn:
+        return True
+    return bool(
+        execution_policy is not None
+        and execution_policy.get("admittedWriteScope") == "read_only_advisory"
+    )
+
+
 def execute_steward_turn(
     host: StewardTurnHostProtocol,
     *,
@@ -354,10 +373,11 @@ def execute_steward_turn(
         nonlocal managed_lease, managed_lease_request, managed_answer, host_usage
         host_usage = None
         current(None)
+        remote_only_ma = _is_remote_only_ma_adapter(adapter)
         authority = as_mapping(
             extract_turn_authority(
                 native_request,
-                allow_local_capture_reader=not isinstance(adapter, ArkMaChatAdapter),
+                allow_local_capture_reader=not remote_only_ma,
             )
         )
         # The checked envelope can select governance even on an ordinary managed
@@ -463,6 +483,19 @@ def execute_steward_turn(
         if managed_turn is not None:
             managed_turn.allow_undeclared_progress = write_authorized_undeclared
         observation_only = bool(undeclared_task and not write_authorized_undeclared)
+        effective_remote_only_ma = _is_remote_only_ma_adapter(
+            adapter,
+            execution_policy=managed_policy,
+            read_only_turn=dispatch_governance or observation_only,
+        )
+        if effective_remote_only_ma and not remote_only_ma:
+            remote_only_ma = True
+            authority = as_mapping(
+                extract_turn_authority(
+                    native_request,
+                    allow_local_capture_reader=False,
+                )
+            )
         deliver_model_input = None
         if (managed_turn and managed_policy is not None and isinstance(original_thread, str) and original_thread
                 and isinstance(adapter, (CodexAppServerAdapter, OarChatAdapter, ArkMaChatAdapter))):
@@ -476,7 +509,7 @@ def execute_steward_turn(
                 capture_id=str(native_request["turn_key"]),
                 epoch=adapter.context_generation,
                 prune_root=maybe_prune_for_capture_location,
-                remote_sandbox=isinstance(adapter, ArkMaChatAdapter),
+                remote_sandbox=remote_only_ma,
             )
         prompt = build_steward_turn_prompt(
             host,
@@ -491,6 +524,7 @@ def execute_steward_turn(
             steward_advancement=steward_advancement,
             report_context=report_context,
             deliver_model_input=deliver_model_input,
+            remote_only_sandbox=remote_only_ma,
         )
         if observation_only:
             prompt += ("\nInspect available task evidence in this read-only turn. Return result_kind=wait "
@@ -848,6 +882,39 @@ def execute_steward_turn(
                     native_host_usage_readback=usage_readback,
                     native_operator_inbox_urgency_projector=managed_inbox_urgency_projector,
                 )
+                gov_receipt = as_mapping(adv_governance.get("receipt"))
+                gov_effects = as_mapping(adv_governance.get("effects"))
+                gov_validation = as_mapping(adv_governance.get("validation"))
+                gov_summary = str(gov_validation.get("summary") or adv_governance.get("reason") or "")
+                gov_resume_key = str(adv_governance.get("resume_turn_key") or "").strip()
+                if (
+                    adv_governance.get("status") == "failed"
+                    and adv_governance.get("result_kind") == "validation_failed"
+                    and gov_receipt.get("failed_phase") == "validation"
+                    and gov_resume_key
+                    and gov_effects.get("state_written") is False
+                    and gov_effects.get("quota_spent") is False
+                    and gov_effects.get("scheduler_acknowledged") is False
+                    and "different review context" not in gov_summary
+                ):
+                    retry_gov_args = type(governance_args)(**vars(governance_args))
+                    retry_gov_args.turn_instance_id = None
+                    retry_gov_args.resume_turn_key = gov_resume_key
+                    retry_gov_args.retry_failed_turn = True
+                    adv_governance_retry: dict[str, object] = {}
+                    handle_turn_command(
+                        retry_gov_args,
+                        registry_path=registry_path,
+                        runtime_root_arg=str(runtime_root),
+                        output_format=lambda *_a, **_kw: "json",
+                        print_payload=lambda value, *_a: adv_governance_retry.update(as_mapping(value)),
+                        native_host_runner=run,
+                        native_session_binding_resolver=session_binding,
+                        native_host_usage_readback=usage_readback,
+                        native_operator_inbox_urgency_projector=managed_inbox_urgency_projector,
+                    )
+                    if adv_governance_retry:
+                        adv_governance = adv_governance_retry
             finally:
                 governance_work = False
             host.store.append_event(session_id, turn_id, kind="native_loopx.replan_result", payload=adv_governance)

@@ -4,14 +4,15 @@ import { isCompaction, trackCompaction } from './compaction.js';
 import { PlanReply } from './plan-reply.js';
 import { sessionEnvironment } from './types.js';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
-import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, statSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, open, readdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { createHash, randomUUID } from 'node:crypto';
 import type { EmittedEvent } from '../events.js';
 import { imagePathNote } from '../attachments.js';
 import { commandExists, textOf } from '../util.js';
+import { sanitizeSessionTitle } from '../session-title.js';
 import { PI_ICON } from './icons.js';
 import { goalSummary, parseGoalCommand, type GoalControl, type GoalSnapshot } from './native-goal.js';
 import { configDirectory, findSessionFile, quoteArg } from './session-location.js';
@@ -139,7 +140,7 @@ export function summarisePiSession(headText: string, updatedAt: string | null): 
   return {
     id: String(header.id),
     cwd: String(header.cwd ?? ''),
-    title: (name || firstUserText.split('\n')[0] || '').slice(0, 80),
+    title: sanitizeSessionTitle(name || firstUserText.split('\n')[0] || ''),
     updatedAt,
   };
 }
@@ -1224,23 +1225,35 @@ export class PiRpcAdapter implements AgentAdapter {
    */
   async listSessions(): Promise<AgentSessionSummary[]> {
     const root = join(this.env.PI_CODING_AGENT_DIR || process.env.PI_CODING_AGENT_DIR || join(homedir(), '.pi', 'agent'), 'sessions');
-    if (!existsSync(root)) return [];
+    let dirs;
+    try {
+      dirs = await readdir(root, { withFileTypes: true });
+    } catch {
+      return [];
+    }
     const out: AgentSessionSummary[] = [];
-    for (const dir of readdirSync(root, { withFileTypes: true })) {
+    const buf = Buffer.alloc(SESSION_HEAD_BYTES);
+    for (const dir of dirs) {
       if (!dir.isDirectory()) continue;
-      for (const file of readdirSync(join(root, dir.name))) {
+      let files: string[];
+      try {
+        files = await readdir(join(root, dir.name));
+      } catch {
+        continue;
+      }
+      for (const file of files) {
         if (!file.endsWith('.jsonl')) continue;
         const path = join(root, dir.name, file);
         try {
-          const buf = Buffer.alloc(SESSION_HEAD_BYTES);
-          const fd = openSync(path, 'r');
-          let read: number;
+          const handle = await open(path, 'r');
+          let bytesRead = 0;
           try {
-            read = readSync(fd, buf, 0, SESSION_HEAD_BYTES, 0);
+            ({ bytesRead } = await handle.read(buf, 0, SESSION_HEAD_BYTES, 0));
           } finally {
-            closeSync(fd);
+            await handle.close();
           }
-          const summary = summarisePiSession(buf.subarray(0, read).toString('utf8'), statSync(path).mtime.toISOString());
+          const st = await stat(path);
+          const summary = summarisePiSession(buf.subarray(0, bytesRead).toString('utf8'), st.mtime.toISOString());
           if (summary) out.push(summary);
         } catch {
           // An unreadable or half-written file is skipped rather than failing the whole list.
@@ -1302,5 +1315,39 @@ export class PiRpcAdapter implements AgentAdapter {
 
   async start(opts: StartOptions): Promise<AgentSession> {
     return PiSession.open(this.command, opts, 'pi', this.env);
+  }
+
+  /**
+   * Build the interactive CLI login command inside this pi instance's own config directory.
+   * When an OAuth provider is already configured in `auth.json`, targets `pi auth login <provider>`
+   * directly; otherwise starts `pi` so the user can pick a provider via `/login`.
+   */
+  loginCommand(): string {
+    const configDir = configDirectory(this.env, 'PI_CODING_AGENT_DIR', ['.pi', 'agent'], process.cwd());
+    const authPath = join(configDir, 'auth.json');
+    let oauthProvider: string | null = null;
+    try {
+      if (existsSync(authPath)) {
+        const parsed = JSON.parse(readFileSync(authPath, 'utf8')) as Record<string, unknown>;
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          const oauthKeys = Object.entries(parsed)
+            .filter(([, value]) => value && typeof value === 'object' && (value as { type?: unknown }).type === 'oauth')
+            .map(([key]) => key.trim())
+            .filter((key) => /^[a-z0-9._-]+$/i.test(key));
+          if (oauthKeys.length === 1) {
+            oauthProvider = oauthKeys[0]!;
+          } else if (oauthKeys.includes('google-gemini-cli')) {
+            oauthProvider = 'google-gemini-cli';
+          } else if (oauthKeys.length > 0) {
+            oauthProvider = oauthKeys[0]!;
+          }
+        }
+      }
+    } catch {
+      oauthProvider = null;
+    }
+    const baseCmd = this.command.map((arg) => quoteArg(arg)).join(' ');
+    const sub = oauthProvider ? ` auth login ${quoteArg(oauthProvider)}` : '';
+    return `env PI_CODING_AGENT_DIR=${quoteArg(configDir)} ${baseCmd}${sub}`;
   }
 }

@@ -1332,7 +1332,7 @@ test('executeLoopSupervision persists loop pause on revoke and resumes on superv
     }),
     stewardTasks: async () => ({ tasks: [] }),
     stewardSupervisionGrants: async () => ({ grants: [] }),
-    stewardSetLoopSupervision: async (body: { goalId?: string; parentThreadId?: string; enabled: boolean; reason?: string }) => {
+    stewardSetLoopSupervision: async (body: { goalId?: string; parentThreadId?: string; enabled: boolean; reason?: string; source?: 'top_bar' | 'chat_input' }) => {
       loopPolicyCalls.push(body);
       return { scopeKey: `goal:${body.goalId}`, enabled: body.enabled, pausedReason: body.enabled ? null : (body.reason ?? 'paused'), updatedAt: '2026-12-06T00:00:00Z' };
     },
@@ -1342,7 +1342,7 @@ test('executeLoopSupervision persists loop pause on revoke and resumes on superv
   await executeLoopSupervision({ api, goalId: 'goal-1', parentThreadId: 'th-1', mode: 'supervise', source: 'top_bar' });
   assert.deepEqual(loopPolicyCalls, [
     { goalId: 'goal-1', parentThreadId: 'th-1', enabled: false, reason: 'owner_revoked_in_loop' },
-    { goalId: 'goal-1', parentThreadId: 'th-1', enabled: true },
+    { goalId: 'goal-1', parentThreadId: 'th-1', enabled: true, source: 'top_bar' },
   ]);
 });
 

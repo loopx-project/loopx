@@ -318,19 +318,6 @@ def collect_status(
             "registry_revision": registry_activation_revision(registry),
         }
     payload["runtime_projection_routes"] = runtime_projection_route_health
-    # Lane liveness, delegation worker locks and leases are what make a worker
-    # `executing` or `unknown`. Each row carries its facts as `execution`, so a
-    # re-projection such as the peer directory reads them from there.
-    execution_facts = collect_agent_execution_facts(
-        runtime_root=runtime_root, status_payload=payload
-    )
-    agent_management_projection = context.build_agent_management_projection(
-        payload,
-        available_capabilities=available_capabilities,
-        execution_facts=execution_facts,
-    )
-    if agent_management_projection.get("agents"):
-        payload["agent_management_projection"] = agent_management_projection
     try:
         goal_channel_notification_projection = (
             context.build_goal_channel_notification_projection(
@@ -400,6 +387,16 @@ def collect_status(
         activation_filter=activation_filter,
     )
     try:
+        execution_facts = collect_agent_execution_facts(
+            runtime_root=runtime_root, status_payload=payload
+        )
+        agent_management_projection = context.build_agent_management_projection(
+            payload,
+            available_capabilities=available_capabilities,
+            execution_facts=execution_facts,
+        )
+        if agent_management_projection.get("agents"):
+            payload["agent_management_projection"] = agent_management_projection
         payload["projection_envelope"] = seal_projection_envelope(
             projection="status", observed_at=now_utc_iso(), sources=sources, coverage=coverage,
         )
