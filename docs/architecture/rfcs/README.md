@@ -613,18 +613,17 @@ Paired diffs do not certify translation accuracy.
     per-request snapshot caching and prepared SQLite reads
     ([#10666](https://github.com/loopx-project/loopx/pull/10666)), session
     directory slimming ([#10255](https://github.com/loopx-project/loopx/pull/10255)),
-    incomplete-observation recovery
-    ([#10643](https://github.com/loopx-project/loopx/pull/10643)), and the
-    zero-schema 2 ms scan yield + bounded busy-retry slice
-    ([#10807](https://github.com/loopx-project/loopx/pull/10807), replacing
-    closed [#9924](https://github.com/loopx-project/loopx/pull/9924)).
+    and incomplete-observation recovery
+    ([#10643](https://github.com/loopx-project/loopx/pull/10643)). Pending
+    review in open PR [#10807](https://github.com/loopx-project/loopx/pull/10807)
+    (replacing closed [#9924](https://github.com/loopx-project/loopx/pull/9924)):
+    zero-schema 2 ms scan yield + Goal-scoped bounded busy retry.
   - **Current boundary:** Rejects Python-side SQLite `v1..v3` trigger state
     machines; any future open-item index belongs solely under the single
-    TypeScript Effect runtime read/write owner.
-  - **Current boundary:** Single-host Core peer requests and result returns
-    with rollback journaling and FULL synchronization remain proposed; live
-    admission fencing, production-scale migration, WAL concurrency
-    qualification, and default promotion remain open.
+    TypeScript Effect runtime read/write owner. Single-host Core peer requests
+    and result returns keep rollback journaling and FULL synchronization by
+    default; live admission fencing, production-scale migration, WAL
+    concurrency qualification, and multi-host fleet scaling remain open.
 
 ## Operator Experience And Observability
 

@@ -2,7 +2,7 @@
 
 - **RFC 状态：** 已接受
 - **替代 / 关闭：** 无
-- **交付成熟度：** `main` 已落地：Core peer mailbox SQLite 存储（[#9880](https://github.com/loopx-project/loopx/pull/9880)）、同机 peer 回程路由原子提交（[#9911](https://github.com/loopx-project/loopx/pull/9911)）、单次请求目录快照缓存与 SQLite prepared statement 复用（[#10666](https://github.com/loopx-project/loopx/pull/10666)）、会话目录瘦身（[#10255](https://github.com/loopx-project/loopx/pull/10255)）、不完整观测后的绑定 Turn 收件箱恢复（[#10643](https://github.com/loopx-project/loopx/pull/10643)），以及零 schema 2 ms 时间片让步 + Goal 作用域安全 `SQLITE_BUSY`/`io_busy` 有界重试切片（[#10807](https://github.com/loopx-project/loopx/pull/10807)，替代已关闭的 [#9924](https://github.com/loopx-project/loopx/pull/9924)）。**禁止**在 Python 侧继续扩写 `v1..v3` schema 迁移与 `CREATE TRIGGER` 状态机；若真实负载后续确实需要未结事项派生索引，读写两侧必须统一收归 TypeScript Effect 运行时单一 owner。
+- **交付成熟度：** `main` 已落地：Core peer mailbox SQLite 存储（[#9880](https://github.com/loopx-project/loopx/pull/9880)）、同机 peer 回程路由原子提交（[#9911](https://github.com/loopx-project/loopx/pull/9911)）、单次请求目录快照缓存与 SQLite prepared statement 复用（[#10666](https://github.com/loopx-project/loopx/pull/10666)）、会话目录瘦身（[#10255](https://github.com/loopx-project/loopx/pull/10255)）与不完整观测后的绑定 Turn 收件箱恢复（[#10643](https://github.com/loopx-project/loopx/pull/10643)）。待评审候选切片（尚未合入 `main`）：开放中的 [#10807](https://github.com/loopx-project/loopx/pull/10807)（替代已关闭的 [#9924](https://github.com/loopx-project/loopx/pull/9924)）提供零 schema 2 ms 时间片让步与 Goal 作用域安全 `SQLITE_BUSY`/`io_busy` 有界重试。**禁止**在 Python 侧继续扩写 `v1..v3` schema 迁移与 `CREATE TRIGGER` 状态机；若真实负载后续确实需要未结事项派生索引，读写两侧必须统一收归 TypeScript Effect 运行时单一 owner。
 - **语言镜像：** 本文与 [English](sqlite-collaboration-mailbox-v0.md) 互为语义镜像。
 
 文档开头记录设计决策与合入约束；下文定义与当前 `main` 对齐的持久契约、故障/迁移不变量与验收边界。
@@ -31,7 +31,7 @@ Inbox、watchdog 与 MCP 读路径的共同不变量：
 
 A 的 outbox 与 B 的 inbox 共享同一条请求，B 的 outbox 与 A 的 inbox 共享同一条结果，覆盖 CLI（`request`、`read`、`acknowledge`、`report`、`acknowledge-return`）和 MCP（`request_peer`、`read_context`、`return_result`、`read_peer_returns`、`consume_peer_result`）。
 
-Core 新发起的 peer 消息默认写入同机 runtime 私有目录 `peer-mailbox-v1` 的 SQLite（独立于 Goal provider，默认回滚日志与 `FULL` 同步）。单事务提交请求正文、发送方、接收方及时间戳；以 `(request_id, result_key)` 去重结果，并将终态确认与未消费状态更新原子提交。已有文件授权路由与轮次读取凭证对存量流量保持可读。`main` 已进一步通过 [#10666](https://github.com/loopx-project/loopx/pull/10666)、[#10255](https://github.com/loopx-project/loopx/pull/10255)、[#10643](https://github.com/loopx-project/loopx/pull/10643) 与 [#10807](https://github.com/loopx-project/loopx/pull/10807) 解决目录缓存、语句复用、不完整观测恢复、2 ms 时间片让步与忙锁有界重试，而无需在 Python 侧引入 SQLite 触发器或多代兼容矩阵。
+Core 新发起的 peer 消息默认写入同机 runtime 私有目录 `peer-mailbox-v1` 的 SQLite（独立于 Goal provider，默认回滚日志与 `FULL` 同步）。单事务提交请求正文、发送方、接收方及时间戳；以 `(request_id, result_key)` 去重结果，并将终态确认与未消费状态更新原子提交。已有文件授权路由与轮次读取凭证对存量流量保持可读。`main` 已通过 [#10666](https://github.com/loopx-project/loopx/pull/10666)、[#10255](https://github.com/loopx-project/loopx/pull/10255) 与 [#10643](https://github.com/loopx-project/loopx/pull/10643) 解决目录缓存、语句复用与不完整观测恢复，待评审候选 [#10807](https://github.com/loopx-project/loopx/pull/10807) 在其基础上补充 2 ms 时间片让步与忙锁有界重试，而不引入 Python 侧 SQLite 触发器或多代兼容矩阵。
 
 ### 同机 peer 回程路由
 
