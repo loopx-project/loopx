@@ -7,7 +7,7 @@ import sys
 from collections.abc import Callable
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 from . import __version__
 from .cli_commands.summary_all_registration import GLOBAL_READ_COMMANDS
@@ -119,7 +119,7 @@ class LoopXArgumentParser(argparse.ArgumentParser):
 		kwargs.setdefault("allow_abbrev", False)
 		super().__init__(*args, **kwargs)
 
-	def error(self, message: str) -> None:
+	def error(self, message: str) -> NoReturn:
 		usage = self.format_usage()
 		if len(usage) > _ERROR_USAGE_LIMIT:
 			usage = f"usage: {self.prog} [options]  (see: {self.prog} --help)\n"
@@ -225,10 +225,10 @@ def _module_invocation_prog() -> str | None:
 	module = getattr(spec, "name", None)
 	if not isinstance(module, str) or not module.startswith("loopx") or not sys.executable:
 		return None
-	import shlex
+	from .install_contract import render_host_cli_command
 
 	module = module.removesuffix(".__main__")
-	return f"{shlex.quote(sys.executable)} -m {module}"
+	return render_host_cli_command([sys.executable, "-m", module])
 
 
 def build_cli_parser(
@@ -1359,7 +1359,7 @@ def _registered_root_command_names() -> list[str]:
 
 		parser = build_parser()
 		for action in parser._actions:
-			if getattr(action, "_loopx_root_commands", False):
+			if getattr(action, "_loopx_root_commands", False) and action.choices is not None:
 				return sorted(str(name) for name in action.choices)
 	selected = set(_available_selected_commands())
 	if _workspace_installed():
