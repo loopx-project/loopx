@@ -436,6 +436,13 @@ entry continues to handle interactive hosts and connected projects.
 
 ### Responsibility and installation acceptance
 
+The reference Domain Pack consumes one supported Python module,
+`loopx.domain_packs.operator_runtime`. Core observes BYOC isolation in the
+calling process and supplies its supported Node command and operator module URI.
+That module exports `validateDomainPackManifest` and `runDomainPackOperator`.
+The extension owns the fixed samples, expected traces and JSON transport.
+Its doctor must refuse a Core build missing the operator interface before activation.
+
 Directory regrouping and distribution splitting have separate acceptance.
 For each move, show the rule's single owner and changed callers, import direction,
 remaining compatibility seams and the failure-to-owner diagnosis path. For each
