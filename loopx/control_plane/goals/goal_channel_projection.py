@@ -26,6 +26,14 @@ from .goal_channel_projection_contracts import (
 )
 
 
+_RUN_RENDERED_FIELDS: frozenset[str] = frozenset(
+    {"generated_at", "classification", "health_check", "recommended_action"}
+)
+_MAX_SCALAR_BYTES = 4096
+_MAX_RENDERED_TEXT_CHARS = 512
+_MAX_INLINE_CONTAINER_NODES = 64
+
+
 def _plain_json(value: object) -> object:
     if isinstance(value, Mapping):
         return {str(key): _plain_json(entry) for key, entry in value.items()}
@@ -34,6 +42,162 @@ def _plain_json(value: object) -> object:
     if value is None or isinstance(value, (bool, int, float, str)):
         return value
     return str(value)
+
+
+def _record_raw_summary(value: object, summary_keys: dict[str, object]) -> bool:
+    if isinstance(value, Mapping):
+        has_private = False
+        for key, child in value.items():
+            key_str = str(key)
+            if _record_raw_summary(child, summary_keys):
+                summary_keys[key_str] = "/private/"
+                has_private = True
+            else:
+                summary_keys.setdefault(key_str, 0)
+            if _private_value(key_str):
+                has_private = True
+        return has_private
+    if isinstance(value, (list, tuple)):
+        has_private = False
+        for child in value:
+            if _record_raw_summary(child, summary_keys):
+                has_private = True
+        return has_private
+    if isinstance(value, str):
+        return _private_value(value)
+    if value is None or isinstance(value, (bool, int, float)):
+        return False
+    return _private_value(str(value))
+
+
+def _container_within_inline_budget(value: object, remaining: list[int]) -> bool:
+    if remaining[0] <= 0:
+        return False
+    remaining[0] -= 1
+    if isinstance(value, Mapping):
+        for key, child in value.items():
+            if len(str(key)) > _MAX_SCALAR_BYTES or not _container_within_inline_budget(child, remaining):
+                return False
+        return True
+    if isinstance(value, (list, tuple)):
+        return all(_container_within_inline_budget(child, remaining) for child in value)
+    if isinstance(value, str):
+        return len(value) <= _MAX_SCALAR_BYTES
+    if value is None or isinstance(value, (bool, int, float)):
+        return True
+    return len(str(value)) <= _MAX_SCALAR_BYTES
+
+
+def _compact_rendered_value(value: object, summary_keys: dict[str, object] | None = None) -> object:
+    if isinstance(value, str):
+        if len(value) <= _MAX_SCALAR_BYTES:
+            return value
+        return "/private/" if _private_value(value) else " ".join(value.split())[:_MAX_RENDERED_TEXT_CHARS]
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    if isinstance(value, (Mapping, list, tuple)):
+        if _container_within_inline_budget(value, [_MAX_INLINE_CONTAINER_NODES]):
+            return _plain_json(value)
+        if summary_keys is not None and _record_raw_summary(value, summary_keys):
+            return "/private/"
+        return " ".join(str(_plain_json(value)).split())[:_MAX_RENDERED_TEXT_CHARS]
+    text_val = str(value)
+    if len(text_val) <= _MAX_SCALAR_BYTES:
+        return text_val
+    return "/private/" if _private_value(text_val) else " ".join(text_val.split())[:_MAX_RENDERED_TEXT_CHARS]
+
+
+def _compact_value_for_raw_keys(value: object) -> object:
+    if isinstance(value, str):
+        if len(value) <= _MAX_SCALAR_BYTES:
+            return value
+        return "/private/" if _private_value(value) else ""
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    if isinstance(value, Mapping):
+        if _container_within_inline_budget(value, [_MAX_INLINE_CONTAINER_NODES]):
+            return _plain_json(value)
+        summary: dict[str, object] = {}
+        _record_raw_summary(value, summary)
+        return summary
+    if isinstance(value, (list, tuple)):
+        if _container_within_inline_budget(value, [_MAX_INLINE_CONTAINER_NODES]):
+            return _plain_json(value)
+        summary = {}
+        has_private = _record_raw_summary(value, summary)
+        if summary:
+            return [summary]
+        return ["/private/"] if has_private else []
+    text_val = str(value)
+    if len(text_val) <= _MAX_SCALAR_BYTES:
+        return text_val
+    return "/private/" if _private_value(text_val) else ""
+
+
+def _project_run_history_goal(
+    run_history_goal: Mapping[str, object],
+    *,
+    max_runs: int | None = None,
+    include_tail_summary: bool = True,
+) -> dict[str, object]:
+    projected: dict[str, object] = {}
+    for key, value in run_history_goal.items():
+        key_str = str(key)
+        if key_str == "display_name":
+            projected[key_str] = _compact_rendered_value(value)
+        elif key_str == "latest_runs":
+            continue
+        elif include_tail_summary:
+            projected[key_str] = _compact_value_for_raw_keys(value)
+
+    raw_runs = run_history_goal.get("latest_runs")
+    if isinstance(raw_runs, Sequence) and not isinstance(raw_runs, (str, bytes, bytearray)):
+        head_limit = 5 if max_runs is None else max(0, max_runs)
+        head_runs = raw_runs[:head_limit]
+        tail_runs = raw_runs[head_limit:] if include_tail_summary else ()
+        allowed_fields = frozenset({"generated_at"}) if max_runs == 1 else _RUN_RENDERED_FIELDS
+        summary_keys: dict[str, object] = {}
+        projected_runs: list[object] = []
+        for entry in head_runs:
+            if isinstance(entry, Mapping):
+                projected_entry: dict[str, object] = {}
+                for run_key, run_value in entry.items():
+                    run_key_str = str(run_key)
+                    if run_key_str in allowed_fields:
+                        projected_entry[run_key_str] = _compact_rendered_value(run_value, summary_keys)
+                    elif include_tail_summary:
+                        if tail_runs:
+                            if _record_raw_summary(run_value, summary_keys):
+                                summary_keys[run_key_str] = "/private/"
+                            else:
+                                summary_keys.setdefault(run_key_str, 0)
+                        else:
+                            projected_entry[run_key_str] = _compact_value_for_raw_keys(run_value)
+                projected_runs.append(projected_entry)
+            elif include_tail_summary:
+                if tail_runs and isinstance(entry, (list, tuple)):
+                    projected_runs.append("/private/" if _record_raw_summary(entry, summary_keys) else None)
+                else:
+                    projected_runs.append(_compact_value_for_raw_keys(entry))
+            else:
+                projected_runs.append(None)
+
+        tail_bare_private = False
+        for entry in tail_runs:
+            if _record_raw_summary(entry, summary_keys) and not isinstance(entry, Mapping):
+                tail_bare_private = True
+
+        if include_tail_summary and (summary_keys or tail_bare_private):
+            while len(projected_runs) < 5:
+                projected_runs.append(None)
+            if summary_keys:
+                projected_runs.append(summary_keys)
+            if tail_bare_private:
+                projected_runs.append("/private/")
+        projected["latest_runs"] = projected_runs
+    elif "latest_runs" in run_history_goal and include_tail_summary:
+        projected["latest_runs"] = _compact_value_for_raw_keys(raw_runs)
+    return projected
 
 
 def _call_policy(operation: str, **params: object) -> object:
@@ -71,7 +235,9 @@ def _source_refs(
                 "source_refs",
                 status_payload=status_payload,
                 project_asset=project_asset,
-                run_history_goal=run_history_goal,
+                run_history_goal=_project_run_history_goal(
+                    run_history_goal, max_runs=1, include_tail_summary=False
+                ),
                 review_packet=review_packet,
             )
         ),
@@ -135,7 +301,14 @@ def _compact_artifacts(artifacts: Sequence[Mapping[str, object]] | None) -> list
 
 
 def _recent_events(run_history_goal: Mapping[str, object]) -> list[dict[str, object]]:
-    return _as_list_of_dicts(_call_policy("recent_events", run_history_goal=run_history_goal))
+    return _as_list_of_dicts(
+        _call_policy(
+            "recent_events",
+            run_history_goal=_project_run_history_goal(
+                run_history_goal, max_runs=5, include_tail_summary=False
+            ),
+        )
+    )
 
 
 def _source_warnings(raw_keys: Sequence[str]) -> list[GoalChannelSourceWarning]:
@@ -173,7 +346,7 @@ def build_goal_channel_projection(
             status_item=_mapping_or_empty(status_item),
             status_payload=_mapping_or_empty(status_payload),
             quota_payload=_mapping_or_empty(quota_payload),
-            run_history_goal=_mapping_or_empty(run_history_goal),
+            run_history_goal=_project_run_history_goal(_mapping_or_empty(run_history_goal)),
             review_packet=_mapping_or_empty(review_packet),
             artifacts=list(artifacts) if artifacts else [],
             active_leases=list(active_leases) if active_leases else [],

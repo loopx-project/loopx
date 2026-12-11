@@ -2,9 +2,13 @@
 from __future__ import annotations
 
 import ast
+import json
+import os
 from pathlib import Path
 import re
 import subprocess
+import sys
+import tempfile
 import types
 
 import pytest
@@ -325,6 +329,128 @@ def test_wide_history_projection_succeeds_via_snapshot_transport_with_limits(
         generated_at="2026-12-11T05:00:00+00:00",
         runtime_root=tmp_path,
     )
-    assert len(wide_out["recent_events"]) == 5
+    wide_events = wide_out["recent_events"]
+    assert isinstance(wide_events, list) and len(wide_events) == 5
     assert wide_out == small_out
-    assert any(w.get("kind") == "raw_or_private_material_omitted" for w in wide_out["source_warnings"])
+    wide_warnings = wide_out["source_warnings"]
+    assert isinstance(wide_warnings, list)
+    assert any(isinstance(w, dict) and w.get("kind") == "raw_or_private_material_omitted" for w in wide_warnings)
+
+
+def test_oversized_82k_run_history_compacts_input_and_preserves_tail_warnings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from loopx.control_plane.effect_runtime import effect_runtime_result as real_effect
+
+    padding = "wide-history-entry-" * 52  # ~988 bytes/run -> 82,000 runs > 64 MiB
+    wide_runs: list[dict[str, object]] = [
+        {
+            "run_id": f"run-{idx:05d}",
+            "generated_at": f"2026-12-11T{(idx // 3600) % 24:02d}:{(idx // 60) % 60:02d}:{idx % 60:02d}+00:00",
+            "classification": "ok",
+            "health_check": "green",
+            "recommended_action": f"Continue verification {idx}.",
+            "detail_blob": f"{padding}{idx:05d}",
+        }
+        for idx in range(82000)
+    ]
+    wide_runs[-1]["tail_token"] = "redact-tail-token"
+    wide_runs[-1]["tail_meta"] = {"path": "/" + "Users" + "/example/tail.txt"}
+    raw_bytes = len(json.dumps(wide_runs, separators=(",", ":")).encode("utf-8"))
+    assert raw_bytes > 64 * 1024 * 1024
+
+    sent_sizes: list[int] = []
+
+    def _spy_effect(
+        method: str, params: dict[str, object], *, large_local_snapshot: bool = False,
+    ) -> object:
+        sent_sizes.append(len(json.dumps(params, separators=(",", ":")).encode("utf-8")))
+        return real_effect(method, params, large_local_snapshot=large_local_snapshot)
+
+    monkeypatch.setattr(gcp, "effect_runtime_result", _spy_effect)
+    run_history_goal: dict[str, object] = {"display_name": "Wide 82k Goal", "latest_runs": wide_runs}
+    wide_out = gcp.build_goal_channel_projection(
+        goal_id="goal-82k-history",
+        run_history_goal=run_history_goal,
+        generated_at="2026-12-11T05:00:00+00:00",
+        runtime_root=tmp_path,
+    )
+    assert sent_sizes and max(sent_sizes) < 64 * 1024
+
+    head_with_tail_markers: list[dict[str, object]] = list(wide_runs[:5]) + [
+        {"tail_token": "redact-tail-token", "tail_meta": {"path": "/" + "Users" + "/example/tail.txt"}}
+    ]
+    small_out = gcp.build_goal_channel_projection(
+        goal_id="goal-82k-history",
+        run_history_goal={"display_name": "Wide 82k Goal", "latest_runs": head_with_tail_markers},
+        generated_at="2026-12-11T05:00:00+00:00",
+        runtime_root=tmp_path,
+    )
+    recent_events = wide_out["recent_events"]
+    assert isinstance(recent_events, list) and len(recent_events) == 5
+    assert wide_out == small_out
+    raw_warnings = wide_out["source_warnings"]
+    assert isinstance(raw_warnings, list)
+    warnings = [w for w in raw_warnings if isinstance(w, dict) and w.get("kind") == "raw_or_private_material_omitted"]
+    assert warnings
+    key_names = warnings[0]["key_names"]
+    assert isinstance(key_names, list) and {"latest_runs", "path", "tail_meta", "tail_token"}.issubset(key_names)
+    assert gcp._recent_events(run_history_goal) == recent_events
+    assert gcp._source_refs(
+        status_payload={}, project_asset={}, run_history_goal=run_history_goal, review_packet={},
+    )["latest_run_generated_at"] == wide_runs[0]["generated_at"]
+
+
+def test_real_status_cli_with_82k_runs_succeeds_without_snapshot_oversize(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from canonical_authority_fixture import initialize_canonical_authority
+    from loopx.control_plane.coordination.authority_source_capture import build_todo_runtime_shadow_projection
+    from test_goal_channel_hard_lease_visibility import GOAL_ID, _write_status_workspace
+
+    monkeypatch.setenv("NODE_OPTIONS", os.environ.get("NODE_OPTIONS", "") + " --experimental-sqlite")
+    for env_var in ("TMPDIR", "TEMP", "TMP"):
+        monkeypatch.setenv(env_var, str(tmp_path))
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    registry, repo, runtime = _write_status_workspace(tmp_path)
+    state = repo / "ACTIVE_GOAL_STATE.md"
+    initialize_canonical_authority(
+        runtime, GOAL_ID, build_todo_runtime_shadow_projection(goal_id=GOAL_ID, handoff_mode="legacy", todos=[]),
+        state_path=state, provider="sqlite",
+    )
+    index_path = runtime / "goals" / GOAL_ID / "runs" / "index.jsonl"
+    index_path.parent.mkdir(parents=True, exist_ok=True)
+    padding = "wide-status-run-" * 58  # > 64 MiB total across 82,000 lines
+    with index_path.open("w", encoding="utf-8") as handle:
+        for idx in range(82000):
+            ts = f"2026-12-11T{(idx // 3600) % 24:02d}:{(idx // 60) % 60:02d}:{idx % 60:02d}+00:00"
+            row: dict[str, object] = {
+                "run_id": f"run-{idx:05d}",
+                "goal_id": GOAL_ID,
+                "generated_at": ts,
+                "classification": "ok",
+                "health_check": "green",
+                "recommended_action": f"Step {idx}",
+                "detail_blob": padding,
+            }
+            if idx == 0:
+                row["tail_token"] = "redact-old-run-token"
+            handle.write(json.dumps(row, separators=(",", ":")) + "\n")
+    assert index_path.stat().st_size > 64 * 1024 * 1024
+
+    proc = subprocess.run(
+        [sys.executable, "-m", "loopx.cli", "--registry", str(registry), "--format", "json", "status", "--goal-id", GOAL_ID, "--limit", "82000"],
+        capture_output=True, text=True, timeout=120, check=False,
+    )
+    assert proc.returncode == 0, proc.stderr or proc.stdout
+    assert "local snapshot is oversized" not in proc.stdout
+    assert "local snapshot is oversized" not in proc.stderr
+    payload = json.loads(proc.stdout)
+    assert payload["ok"] is True
+    items = [row for row in payload["attention_queue"]["items"] if row.get("goal_id") == GOAL_ID]
+    assert len(items) == 1
+    projection = items[0]["goal_channel_projection"]
+    assert len(projection["recent_events"]) == 5
+    assert projection["truth_contract"]["write_authority"] == "none"
+    warnings = [w for w in projection["source_warnings"] if w.get("kind") == "raw_or_private_material_omitted"]
+    assert warnings and "tail_token" in warnings[0]["key_names"]
