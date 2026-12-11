@@ -258,6 +258,15 @@ def _load_state(path: Path | None, *, strict: bool = False) -> dict[str, Any]:
             retries = attempt["validation_retries"]
             if type(retries) is not int or retries < 0 or retries > MAX_REPLAN_VALIDATION_RETRIES:
                 raise ValueError("worker replan validation retry count is invalid")
+        if "not_before" in attempt and attempt["not_before"] is not None:
+            due = attempt["not_before"]
+            if (
+                isinstance(due, bool)
+                or not isinstance(due, (int, float))
+                or not math.isfinite(due)
+                or due < 0
+            ):
+                raise ValueError("worker replan retry deadline is invalid")
         for key_field in ("turn_key", "resume_turn_key"):
             if attempt.get(key_field) is not None:
                 key_value = attempt[key_field]
@@ -1189,6 +1198,19 @@ def _run_worker_locked(
                         _log("status=replan_outcome_unknown next=use_original_host_recovery "
                              "goal_complete=false new_wake=false")
                         return 2
+                    if not host_guard and retry_replan is not None:
+                        replan_delay = max(
+                            0.0, float(retry_replan.get("not_before") or 0.0) - clock()
+                        )
+                        if replan_delay > 0:
+                            _log(
+                                f"status=host_failure_backoff seconds={replan_delay:.3f} new_wake=false"
+                            )
+                            if once:
+                                return 2
+                            sleep(min(replan_delay, 60.0))
+                            retry_after_error = True
+                            break
                     attempt = retry_replan if retry_replan is not None else _replan_attempt(payload, args)
                     if attempt is not None:
                         attempts = state.setdefault("replan_attempts", [])
@@ -1204,6 +1226,7 @@ def _run_worker_locked(
                             return 0
                         attempt["status"] = "started"
                         attempt.pop("resume_turn_key", None)
+                        attempt.pop("not_before", None)
                         if retry_replan is None:
                             attempt.update(_worker_goal_observation_digests(args))
                             attempts.append(attempt)
@@ -1272,6 +1295,15 @@ def _run_worker_locked(
                         prior_retries = int(attempt.get("validation_retries") or 0)
                         if resumable is not None and prior_retries < MAX_REPLAN_VALIDATION_RETRIES:
                             turn_host_retry_backoff = resumable_info[1] if resumable_info is not None else None
+                            if turn_host_retry_backoff is not None:
+                                effective_host_backoff = max(
+                                    5,
+                                    int(args.error_backoff_seconds),
+                                    int(turn_host_retry_backoff),
+                                )
+                                attempt["not_before"] = clock() + effective_host_backoff
+                            else:
+                                attempt.pop("not_before", None)
                             attempt.update(
                                 status="unknown",
                                 wake_rc=wake_rc,
@@ -1283,6 +1315,7 @@ def _run_worker_locked(
                             _save_state(state_path, state)
                         else:
                             attempt.pop("resume_turn_key", None)
+                            attempt.pop("not_before", None)
                             attempt.update(status="returned" if expected_stop or not wake_failed else "unknown",
                                            wake_rc=wake_rc, failure_kind=wake_failure_kind)
                             _save_state(state_path, state)

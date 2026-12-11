@@ -68,7 +68,10 @@ def _minimal_request() -> dict[str, object]:
         ("badGateway", ("provider_overloaded", True)),
         ("responseStreamDisconnected", ("transport_lost", True)),
         ({"responseStreamDisconnected": {}}, ("transport_lost", True)),
+        ({"responseStreamDisconnected": {"httpStatusCode": None}}, ("transport_lost", True)),
+        ({"responseStreamDisconnected": {"httpStatusCode": 503}}, ("provider_overloaded", True)),
         ({"responseStreamDisconnected": {"httpStatusCode": 401}}, ("auth_failed", True)),
+        ({"responseStreamDisconnected": {"httpStatusCode": 418}}, (None, True)),
         ("unauthorized", ("auth_failed", True)),
         ({"httpConnectionFailed": {"httpStatusCode": 429}}, ("rate_limited", True)),
         ({"httpConnectionFailed": {"httpStatusCode": 500}}, ("provider_overloaded", True)),
@@ -84,7 +87,24 @@ def test_codex_error_info_category_classifies_rollout_recovery_codes(
     raw_info: object,
     expected: tuple[str | None, bool],
 ) -> None:
+    from loopx.control_plane.turn_driver.codex_cli import _event_failure_categories
+
     assert _codex_error_info_category(raw_info) == expected
+    if raw_info is not None:
+        event = {
+            "method": "turn/completed",
+            "params": {
+                "threadId": "thr-1",
+                "turn": {
+                    "id": "turn-1",
+                    "status": "failed",
+                    "items": [],
+                    "error": {"message": "stream fault", "codexErrorInfo": raw_info},
+                },
+            },
+        }
+        expected_cat = expected[0] if expected[0] is not None else "unknown"
+        assert _event_failure_categories(event) == (expected_cat, None)
 
 
 @pytest.mark.parametrize(

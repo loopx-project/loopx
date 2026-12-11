@@ -286,11 +286,8 @@ def _codex_error_info_category(value: Any) -> tuple[str | None, bool]:
     variant, details = next(iter(value.items()))
     detail = _mapping(details)
     for field in ("httpStatusCode", "http_status_code", "statusCode", "status_code"):
-        if field in detail:
-            status_category = _structured_http_status_category(detail.get(field))
-            if status_category is not None:
-                return status_category, True
-            return None, True
+        if field in detail and detail.get(field) is not None:
+            return _structured_http_status_category(detail.get(field)), True
     category = _structured_failure_category(variant)
     if category is not None:
         return category, True

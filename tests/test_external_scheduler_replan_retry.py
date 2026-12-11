@@ -551,6 +551,11 @@ def test_turn_replan_retryable_pre_writeback_host_failure_resumes_original_turn_
     calls: list[int] = []
     observed_statuses: list[str] = []
     delays: list[float] = []
+    now = [1000.0]
+
+    def sleep(seconds: float) -> None:
+        delays.append(seconds)
+        now[0] += seconds
 
     def fake_wake(*_a, **_kw):
         calls.append(1)
@@ -577,7 +582,7 @@ def test_turn_replan_retryable_pre_writeback_host_failure_resumes_original_turn_
         "_observe_worker_replan",
         lambda _p, _a, _att, status: observed_statuses.append(status) if status else None,
     )
-    rc = worker.run_worker(args, sleep=delays.append)
+    rc = worker.run_worker(args, sleep=sleep, clock=lambda: now[0])
     state = json.loads(Path(args.state_file).read_text())
     assert len(state["replan_attempts"]) == 1
     attempt = state["replan_attempts"][0]
@@ -587,6 +592,7 @@ def test_turn_replan_retryable_pre_writeback_host_failure_resumes_original_turn_
         assert len(calls) == 2
         assert attempt["status"] == "returned"
         assert "resume_turn_key" not in attempt
+        assert "not_before" not in attempt
         assert observed_statuses == []
         assert delays == [expected_first_backoff]
     else:
@@ -594,7 +600,129 @@ def test_turn_replan_retryable_pre_writeback_host_failure_resumes_original_turn_
         assert len(calls) == max_calls
         assert attempt["status"] == "unknown"
         assert "resume_turn_key" not in attempt
+        assert "not_before" not in attempt
         assert observed_statuses == ["replan_outcome_unknown", "replan_outcome_unknown"]
+
+
+def test_turn_replan_retryable_host_failure_preserves_backoff_deadline_across_restart(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from loopx.extensions.process_runtime import CappedProcessResult
+    from tests.test_external_scheduler_worker import _args
+
+    runtime_root = tmp_path / "runtime"
+    state_file = tmp_path / "state.json"
+    args = _args(fake_cli=tmp_path / "unused", state_file=state_file, wake_cmd="unused")
+    args.runtime_root = str(runtime_root)
+    args.wake_timeout_seconds = 15.0
+    args.error_backoff_seconds = 15
+    calls: list[int] = []
+    now = [1000.0]
+    delays: list[float] = []
+
+    def sleep(seconds: float) -> None:
+        delays.append(seconds)
+        now[0] += seconds
+
+    def fake_wake(*_a, **_kw):
+        calls.append(1)
+        if len(calls) >= 2:
+            (runtime_root / "benchmark-pending-turn.json").unlink(missing_ok=True)
+            return CappedProcessResult(returncode=0, stdout=b'{"mode":"turn","ok":true,"timed_out":false}', failure_kind=None)
+        stdout = _write_uncommitted_replan_host_failure_artifacts(
+            runtime_root,
+            failure_kind="provider_overloaded",
+            attempt=1,
+        )
+        return CappedProcessResult(returncode=1, stdout=stdout, failure_kind=None)
+
+    def quota(*_a, **_kw):
+        if len(calls) >= 2:
+            return _hint_payload(should_run=False, local_scheduler_directive="stop")
+        return _replan(runtime_root)
+
+    monkeypatch.setattr(worker, "_run_wake", fake_wake)
+    monkeypatch.setattr(worker, "run_quota_should_run", quota)
+
+    # 1. Process 1 fails on provider_overloaded (30s backoff) and exits before waiting (--once):
+    args.once = True
+    assert worker.run_worker(args, sleep=sleep, clock=lambda: now[0]) == 1
+    assert len(calls) == 1
+    assert delays == []
+    saved = json.loads(state_file.read_text(encoding="utf-8"))
+    assert saved["replan_attempts"][0]["not_before"] == 1030.0
+
+    # 2. Restarting immediately with --once at t=1000.0 refuses early dispatch:
+    assert worker.run_worker(args, sleep=sleep, clock=lambda: now[0]) == 2
+    assert len(calls) == 1
+    assert delays == []
+
+    # 3. Stop directive at t=1005.0 still exits 0 immediately without waiting on not_before:
+    now[0] = 1005.0
+    monkeypatch.setattr(
+        worker,
+        "run_quota_should_run",
+        lambda *_a, **_kw: _hint_payload(should_run=False, local_scheduler_directive="stop"),
+    )
+    args.once = False
+    assert worker.run_worker(args, sleep=sleep, clock=lambda: now[0]) == 0
+    assert len(calls) == 1
+    assert delays == []
+
+    # 4. Restarting continuous worker at t=1010.0 waits remaining 20s before resuming original Turn:
+    now[0] = 1010.0
+    monkeypatch.setattr(worker, "run_quota_should_run", quota)
+    assert worker.run_worker(args, sleep=sleep, clock=lambda: now[0]) == 0
+    assert len(calls) == 2
+    assert delays == [20.0]
+    assert now[0] == 1030.0
+    final_state = json.loads(state_file.read_text(encoding="utf-8"))
+    assert final_state["replan_attempts"][0]["status"] == "returned"
+    assert "not_before" not in final_state["replan_attempts"][0]
+    assert "resume_turn_key" not in final_state["replan_attempts"][0]
+
+
+def test_turn_replan_restart_during_backoff_still_fails_closed_on_tampered_journal(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from loopx.control_plane.turn_driver.journal_store import turn_journal_path
+    from loopx.extensions.process_runtime import CappedProcessResult
+    from tests.test_external_scheduler_worker import _args
+
+    runtime_root = tmp_path / "runtime"
+    state_file = tmp_path / "state.json"
+    turn_key = "sha256:" + "f" * 64
+    args = _args(fake_cli=tmp_path / "unused", state_file=state_file, wake_cmd="unused")
+    args.runtime_root = str(runtime_root)
+    args.once = True
+    now = [1000.0]
+    delays: list[float] = []
+
+    def first_wake(*_a, **_kw):
+        stdout = _write_uncommitted_replan_host_failure_artifacts(
+            runtime_root,
+            failure_kind="provider_overloaded",
+            attempt=1,
+            turn_key=turn_key,
+        )
+        return CappedProcessResult(returncode=1, stdout=stdout, failure_kind=None)
+
+    monkeypatch.setattr(worker, "_run_wake", first_wake)
+    monkeypatch.setattr(worker, "run_quota_should_run", lambda *_a, **_kw: _replan(runtime_root))
+    assert worker.run_worker(args, sleep=delays.append, clock=lambda: now[0]) == 1
+
+    # Exhaust retry budget in the persisted Turn journal before backoff expires:
+    jpath = turn_journal_path(runtime_root, goal_id="goal", turn_key=turn_key)
+    journal = json.loads(jpath.read_text(encoding="utf-8"))
+    journal["host_attempt_count"] = 3
+    journal["host_failure"]["attempt"] = 3
+    jpath.write_text(json.dumps(journal), encoding="utf-8")
+
+    args.once = False
+    assert worker.run_worker(args, sleep=delays.append, clock=lambda: now[0]) == 2
+    assert delays == []
 
 
 @pytest.mark.parametrize(
