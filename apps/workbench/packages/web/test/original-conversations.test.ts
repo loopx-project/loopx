@@ -935,6 +935,9 @@ test('OriginalConversations starts a managed session from empty state with chose
   assert.equal(posts[1]!.url, '/api/loopx/api/chat/sessions/managed-new-1/native-turn');
   assert.equal(posts[1]!.body.agent_id, 'writer');
   assert.equal(typeof posts[1]!.body.operation_id, 'string');
+  assert.equal(ui.root.findByProps({ 'data-managed-continue': 'true' }).props['aria-checked'], false);
+  assert.equal(ui.root.findByProps({ 'data-managed-controls': 'true' }).findAllByProps({ role: 'alert' }).length, 0);
+  assert.equal(ui.root.findAllByProps({ 'data-managed-start-continue-error': 'true' }).length, 0);
 });
 
 test('OriginalConversations streams active turns live via SSE, steers running turns, toggles auto-continue preserving reply_routes, and recovers from errors', async ctx => {
@@ -1411,4 +1414,502 @@ test('OriginalConversations selects managed-unrestricted pi executor and arms au
   assert.equal(posts[2]!.url, '/api/loopx/api/chat/sessions/sess-pi-1/native-turn');
   assert.equal(posts[2]!.body.agent_id, 'bench');
   assert.equal(typeof posts[2]!.body.operation_id, 'string');
+  assert.equal(ui.root.findByProps({ 'data-managed-continue': 'true' }).props['aria-checked'], true);
+  assert.equal(ui.root.findByProps({ 'data-managed-controls': 'true' }).findAllByProps({ role: 'alert' }).length, 0);
+  assert.equal(ui.root.findAllByProps({ 'data-managed-start-continue-error': 'true' }).length, 0);
+});
+
+test('OriginalConversations preserves start-phase 503 continuation error alongside running first turn and clears it on explicit retry', async ctx => {
+  const React = await import('react');
+  const { act, create } = await import('react-test-renderer');
+  const { OriginalConversations } = await import('../src/components/OriginalConversations');
+  const flush = () => new Promise<void>(resolve => setImmediate(resolve));
+  Object.assign(globalThis, { React });
+
+  const oldLocation = Object.getOwnPropertyDescriptor(globalThis, 'location');
+  Object.defineProperty(globalThis, 'location', { configurable: true, value: new URL('http://127.0.0.1:8796/') });
+  ctx.after(() => {
+    if (oldLocation) Object.defineProperty(globalThis, 'location', oldLocation);
+    else Reflect.deleteProperty(globalThis, 'location');
+  });
+
+  const encoder = new TextEncoder();
+  let streamControllerRef: ReadableStreamDefaultController<Uint8Array> | null = null;
+  let streamClosed = false;
+  let continueGoal = false;
+  let failStartContinue = true;
+  let created = false;
+  let turnCompleted = false;
+  const posts: Array<{ url: string; body: Record<string, unknown> }> = [];
+
+  const createdSession = {
+    session_id: 'sess-503-1',
+    goal_id: 'goal-503',
+    managed_agent_id: 'bench',
+    agent_id: 'pi',
+    executor_endpoint_id: 'pi',
+    goal_instance_id: null,
+    channel_id: 'agent.bench',
+    session_mode: 'managed_runtime',
+    status: 'active',
+    updated_at: '2026-12-11T07:00:00Z',
+    transcript_revision: 'rev-1',
+  };
+
+  ctx.mock.method(globalThis, 'fetch', async (input: string | URL, init?: RequestInit) => {
+    const url = String(input);
+    const method = (init?.method ?? 'GET').toUpperCase();
+    if (method === 'POST') {
+      const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+      posts.push({ url, body });
+      if (url.endsWith('/api/chat/sessions')) {
+        created = true;
+        return Response.json({ ok: true, session: createdSession }, { status: 201 });
+      }
+      if (url.endsWith('/api/chat/sessions/sess-503-1/native-turn') && 'continue_goal' in body) {
+        if (failStartContinue) {
+          failStartContinue = false;
+          return Response.json(
+            { ok: false, error: 'continuation_backend_unavailable_503' },
+            { status: 503 },
+          );
+        }
+        continueGoal = body.continue_goal === true;
+        return Response.json({ ok: true, continue_goal: continueGoal, reply_routes: [] }, { status: 200 });
+      }
+      if (url.endsWith('/api/chat/sessions/sess-503-1/native-turn')) {
+        return Response.json({
+          ok: true,
+          session_id: 'sess-503-1',
+          created: true,
+          turn: { turn_id: 'turn-503-1', session_id: 'sess-503-1', status: 'running' },
+        }, { status: 202 });
+      }
+    }
+    if (url.includes('/api/chat/capabilities')) {
+      return Response.json({
+        ok: true,
+        adapters: [
+          { agent_id: 'pi', display_name: 'Pi', available: false, steering: true, managed_unrestricted_available: true, unavailable_reason: 'oar_read_only_unavailable' },
+        ],
+      });
+    }
+    if (url.includes('/turns/turn-503-1/events')) {
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          streamControllerRef = controller;
+          controller.enqueue(encoder.encode('id: 1\nevent: agent.phase\ndata: {"payload":{"label":"Bootstrapping first turn"}}\n\n'));
+          controller.enqueue(encoder.encode('id: 2\nevent: answer.delta\ndata: {"payload":{"text":"First turn running"}}\n\n'));
+        },
+      });
+      return new Response(stream, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+    }
+    if (url.includes('/api/chat/sessions/sess-503-1/native-turn?')) {
+      return Response.json({
+        ok: true,
+        session_id: 'sess-503-1',
+        managed_agent_id: 'bench',
+        available: true,
+        continue_goal: continueGoal,
+        reply_routes: [],
+      });
+    }
+    if (url.includes('/api/chat/sessions?goal_id=goal-503')) {
+      return Response.json({
+        ok: true,
+        schema_version: 'loopx_chat_session_list_v1',
+        goal_id: 'goal-503',
+        managed_agent_id: 'bench',
+        goal_instance_id: null,
+        sessions: created
+          ? [{ ...createdSession, transcript_revision: turnCompleted ? 'rev-2' : 'rev-1', active_turn_id: turnCompleted ? null : 'turn-503-1' }]
+          : [],
+      });
+    }
+    if (url.includes('/api/chat/sessions/sess-503-1')) {
+      return Response.json({
+        ok: true,
+        schema_version: 'loopx_chat_store_v1',
+        session: { ...createdSession, transcript_revision: turnCompleted ? 'rev-2' : 'rev-1' },
+        messages: turnCompleted
+          ? [{ role: 'agent', text: 'First turn completed', message_id: 'm1', turn_id: 'turn-503-1' }]
+          : [],
+      });
+    }
+    return Response.json({ ok: true, tasks: [], observation: null });
+  });
+
+  const textOf = (node: unknown): string => {
+    if (typeof node === 'string' || typeof node === 'number') return String(node);
+    if (!node || typeof node !== 'object') return '';
+    const children = (node as { children?: unknown[] }).children;
+    return Array.isArray(children) ? children.map(textOf).join('') : '';
+  };
+
+  let ui!: ReturnType<typeof create>;
+  await act(async () => {
+    ui = create(React.createElement(OriginalConversations, {
+      goalId: 'goal-503',
+      agents: ['bench'],
+      token: 'tok',
+      directReader: true,
+      active: true,
+    }));
+    await flush();
+    await flush();
+    await flush();
+  });
+  ctx.after(() => act(() => {
+    if (streamControllerRef && !streamClosed) {
+      streamClosed = true;
+      streamControllerRef.close();
+    }
+    ui.unmount();
+  }));
+
+  // Default auto-continue is ON; clicking Start hits 503 on continue_goal and 202 on first turn.
+  assert.equal(ui.root.findByProps({ 'data-managed-start-continue': 'true' }).props['aria-checked'], true);
+  await act(async () => {
+    ui.root.findByProps({ 'data-managed-start': 'true' }).props.onClick();
+    await flush();
+    await flush();
+    await flush();
+    await flush();
+  });
+
+  // 1. Both running first turn state AND specific 503 continuation error survive select(opened) + inspectManagedTurn.
+  const liveBox = ui.root.findByProps({ 'data-live-turn': 'turn-503-1' });
+  assert.match(textOf(liveBox), /Bootstrapping first turn/);
+  assert.match(textOf(liveBox), /First turn running/);
+  assert.ok(ui.root.findByProps({ 'data-original-composer-mode': 'steer' }));
+  const continueToggle = ui.root.findByProps({ 'data-managed-continue': 'true' });
+  assert.equal(continueToggle.props['aria-checked'], false);
+  const startErrNode = ui.root.findByProps({ 'data-managed-start-continue-error': 'true' });
+  assert.equal(startErrNode.props.role, 'alert');
+  assert.match(textOf(startErrNode), /continuation_backend_unavailable_503/);
+
+  // 2. Completing the first turn triggers a control re-read with continue_goal=false; error stays visible.
+  turnCompleted = true;
+  await act(async () => {
+    streamControllerRef!.enqueue(encoder.encode('id: 3\nevent: turn.completed\ndata: {"payload":{"response":{"message":"First turn completed"}}}\n\n'));
+    streamClosed = true;
+    streamControllerRef!.close();
+    await flush();
+    await flush();
+    await flush();
+    await flush();
+  });
+  assert.equal(ui.root.findAllByProps({ 'data-live-turn': 'turn-503-1' }).length, 0);
+  assert.match(textOf(ui.root.findByProps({ 'data-managed-start-continue-error': 'true' })), /continuation_backend_unavailable_503/);
+  assert.equal(ui.root.findByProps({ 'data-managed-continue': 'true' }).props['aria-checked'], false);
+
+  // 3. Explicitly retrying/enabling continuation clears the error once continue_goal=true succeeds.
+  await act(async () => {
+    ui.root.findByProps({ 'data-managed-continue': 'true' }).props.onClick();
+    await flush();
+    await flush();
+  });
+  assert.equal(ui.root.findByProps({ 'data-managed-continue': 'true' }).props['aria-checked'], true);
+  assert.equal(ui.root.findAllByProps({ 'data-managed-start-continue-error': 'true' }).length, 0);
+  assert.equal(ui.root.findByProps({ 'data-managed-controls': 'true' }).findAllByProps({ role: 'alert' }).length, 0);
+  assert.equal(posts.length, 4);
+});
+
+test('OriginalConversations clears start-phase continuation error on session switch and when control readback confirms continue_goal=true', async ctx => {
+  const React = await import('react');
+  const { act, create } = await import('react-test-renderer');
+  const { OriginalConversations } = await import('../src/components/OriginalConversations');
+  const flush = () => new Promise<void>(resolve => setImmediate(resolve));
+  Object.assign(globalThis, { React });
+
+  const oldLocation = Object.getOwnPropertyDescriptor(globalThis, 'location');
+  Object.defineProperty(globalThis, 'location', { configurable: true, value: new URL('http://127.0.0.1:8796/') });
+  ctx.after(() => {
+    if (oldLocation) Object.defineProperty(globalThis, 'location', oldLocation);
+    else Reflect.deleteProperty(globalThis, 'location');
+  });
+
+  const encoder = new TextEncoder();
+  const textOf = (node: unknown): string => {
+    if (typeof node === 'string' || typeof node === 'number') return String(node);
+    if (!node || typeof node !== 'object') return '';
+    const children = (node as { children?: unknown[] }).children;
+    return Array.isArray(children) ? children.map(textOf).join('') : '';
+  };
+
+  // Part A: switching to another session clears/hides the start-phase continuation error.
+  {
+    let created = false;
+    const sessA = {
+      session_id: 'sess-fail-a',
+      goal_id: 'goal-switch-503',
+      managed_agent_id: 'bench',
+      agent_id: 'pi',
+      executor_endpoint_id: 'pi',
+      goal_instance_id: null,
+      channel_id: 'agent.bench',
+      session_mode: 'managed_runtime',
+      status: 'active',
+      updated_at: '2026-12-11T07:10:00Z',
+      transcript_revision: 'rev-a1',
+    };
+    const sessB = {
+      session_id: 'sess-other-b',
+      goal_id: 'goal-switch-503',
+      managed_agent_id: 'bench',
+      agent_id: 'pi',
+      executor_endpoint_id: 'pi',
+      goal_instance_id: null,
+      channel_id: 'agent.bench',
+      session_mode: 'managed_runtime',
+      status: 'idle',
+      updated_at: '2026-12-11T07:11:00Z',
+      transcript_revision: 'rev-b1',
+    };
+    let streamA: ReadableStreamDefaultController<Uint8Array> | null = null;
+    let streamAClosed = false;
+    const fetchMock = ctx.mock.method(globalThis, 'fetch', async (input: string | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (method === 'POST') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        if (url.endsWith('/api/chat/sessions')) {
+          created = true;
+          return Response.json({ ok: true, session: sessA }, { status: 201 });
+        }
+        if (url.endsWith('/api/chat/sessions/sess-fail-a/native-turn') && 'continue_goal' in body) {
+          return Response.json({ ok: false, error: 'continuation_write_rejected_503' }, { status: 503 });
+        }
+        if (url.endsWith('/api/chat/sessions/sess-fail-a/native-turn')) {
+          return Response.json({
+            ok: true,
+            turn: { turn_id: 'turn-fail-a', session_id: 'sess-fail-a', status: 'running' },
+          }, { status: 202 });
+        }
+      }
+      if (url.includes('/api/chat/capabilities')) {
+        return Response.json({
+          ok: true,
+          adapters: [{ agent_id: 'pi', display_name: 'Pi', available: false, steering: true, managed_unrestricted_available: true }],
+        });
+      }
+      if (url.includes('/turns/turn-fail-a/events')) {
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            streamA = controller;
+            controller.enqueue(encoder.encode('id: 1\nevent: agent.phase\ndata: {"payload":{"label":"Working"}}\n\n'));
+          },
+        });
+        return new Response(stream, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+      }
+      if (url.includes('/native-turn?')) {
+        const sid = url.includes('sess-other-b') ? 'sess-other-b' : 'sess-fail-a';
+        return Response.json({ ok: true, session_id: sid, available: true, continue_goal: false, reply_routes: [] });
+      }
+      if (url.includes('/api/chat/sessions?goal_id=goal-switch-503')) {
+        return Response.json({
+          ok: true,
+          schema_version: 'loopx_chat_session_list_v1',
+          goal_id: 'goal-switch-503',
+          managed_agent_id: 'bench',
+          goal_instance_id: null,
+          sessions: created ? [sessA, sessB] : [],
+        });
+      }
+      if (url.includes('/api/chat/sessions/sess-fail-a')) {
+        return Response.json({ ok: true, schema_version: 'loopx_chat_store_v1', session: sessA, messages: [] });
+      }
+      if (url.includes('/api/chat/sessions/sess-other-b')) {
+        return Response.json({
+          ok: true,
+          schema_version: 'loopx_chat_store_v1',
+          session: sessB,
+          messages: [{ role: 'agent', text: 'Other session output', message_id: 'mb1', turn_id: 'tb1' }],
+        });
+      }
+      return Response.json({ ok: true, tasks: [], observation: null });
+    });
+
+    let ui: ReturnType<typeof create> | null = null;
+    try {
+      await act(async () => {
+        ui = create(React.createElement(OriginalConversations, {
+          goalId: 'goal-switch-503',
+          agents: ['bench'],
+          token: 'tok',
+          directReader: true,
+          active: true,
+        }));
+        await flush();
+        await flush();
+        await flush();
+      });
+      await act(async () => {
+        ui!.root.findByProps({ 'data-managed-start': 'true' }).props.onClick();
+        await flush();
+        await flush();
+        await flush();
+        await flush();
+      });
+      assert.ok(ui!.root.findByProps({ 'data-live-turn': 'turn-fail-a' }));
+      assert.match(textOf(ui!.root.findByProps({ 'data-managed-start-continue-error': 'true' })), /continuation_write_rejected_503/);
+
+      // Switch back to list and open sess-other-b -> start-phase continuation error must clear and stay hidden.
+      const backBtn = ui!.root.findByProps({ className: 'original-selection' }).findByType('button');
+      await act(async () => {
+        backBtn.props.onClick();
+        await flush();
+        await flush();
+      });
+      assert.equal(ui!.root.findAllByProps({ 'data-managed-start-continue-error': 'true' }).length, 0);
+      const rows = ui!.root.findAllByProps({ className: 'goal-files-row' });
+      assert.equal(rows.length, 2);
+      await act(async () => {
+        rows[1]!.props.onClick();
+        await flush();
+        await flush();
+        await flush();
+      });
+      assert.equal(ui!.root.findByProps({ 'data-managed-continue': 'true' }).props['aria-checked'], false);
+      assert.equal(ui!.root.findAllByProps({ 'data-managed-start-continue-error': 'true' }).length, 0);
+      assert.equal(ui!.root.findByProps({ 'data-managed-controls': 'true' }).findAllByProps({ role: 'alert' }).length, 0);
+    } finally {
+      await act(async () => {
+        if (streamA && !streamAClosed) {
+          streamAClosed = true;
+          streamA.close();
+        }
+        ui?.unmount();
+      });
+      fetchMock.mock.restore();
+    }
+  }
+
+  // Part B: control readback confirming continue_goal=true clears the start-phase continuation error.
+  {
+    let created = false;
+    let continueGoalReadback = false;
+    let streamC: ReadableStreamDefaultController<Uint8Array> | null = null;
+    let streamCClosed = false;
+    const sessC = {
+      session_id: 'sess-readback-c',
+      goal_id: 'goal-readback-503',
+      managed_agent_id: 'bench',
+      agent_id: 'pi',
+      executor_endpoint_id: 'pi',
+      goal_instance_id: null,
+      channel_id: 'agent.bench',
+      session_mode: 'managed_runtime',
+      status: 'active',
+      updated_at: '2026-12-11T07:12:00Z',
+      transcript_revision: 'rev-c1',
+    };
+    const fetchMock = ctx.mock.method(globalThis, 'fetch', async (input: string | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (method === 'POST') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        if (url.endsWith('/api/chat/sessions')) {
+          created = true;
+          return Response.json({ ok: true, session: sessC }, { status: 201 });
+        }
+        if (url.endsWith('/api/chat/sessions/sess-readback-c/native-turn') && 'continue_goal' in body) {
+          return Response.json({ ok: false, error: 'continuation_delayed_503' }, { status: 503 });
+        }
+        if (url.endsWith('/api/chat/sessions/sess-readback-c/native-turn')) {
+          return Response.json({
+            ok: true,
+            turn: { turn_id: 'turn-readback-c', session_id: 'sess-readback-c', status: 'running' },
+          }, { status: 202 });
+        }
+      }
+      if (url.includes('/api/chat/capabilities')) {
+        return Response.json({
+          ok: true,
+          adapters: [{ agent_id: 'pi', display_name: 'Pi', available: false, steering: true, managed_unrestricted_available: true }],
+        });
+      }
+      if (url.includes('/turns/turn-readback-c/events')) {
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            streamC = controller;
+            controller.enqueue(encoder.encode('id: 1\nevent: agent.phase\ndata: {"payload":{"label":"Running"}}\n\n'));
+          },
+        });
+        return new Response(stream, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+      }
+      if (url.includes('/api/chat/sessions/sess-readback-c/native-turn?')) {
+        return Response.json({
+          ok: true,
+          session_id: 'sess-readback-c',
+          available: true,
+          continue_goal: continueGoalReadback,
+          reply_routes: [],
+        });
+      }
+      if (url.includes('/api/chat/sessions?goal_id=goal-readback-503')) {
+        return Response.json({
+          ok: true,
+          schema_version: 'loopx_chat_session_list_v1',
+          goal_id: 'goal-readback-503',
+          managed_agent_id: 'bench',
+          goal_instance_id: null,
+          sessions: created ? [sessC] : [],
+        });
+      }
+      if (url.includes('/api/chat/sessions/sess-readback-c')) {
+        return Response.json({ ok: true, schema_version: 'loopx_chat_store_v1', session: sessC, messages: [] });
+      }
+      return Response.json({ ok: true, tasks: [], observation: null });
+    });
+
+    let ui: ReturnType<typeof create> | null = null;
+    try {
+      await act(async () => {
+        ui = create(React.createElement(OriginalConversations, {
+          goalId: 'goal-readback-503',
+          agents: ['bench'],
+          token: 'tok',
+          directReader: true,
+          active: true,
+        }));
+        await flush();
+        await flush();
+        await flush();
+      });
+      await act(async () => {
+        ui!.root.findByProps({ 'data-managed-start': 'true' }).props.onClick();
+        await flush();
+        await flush();
+        await flush();
+        await flush();
+      });
+      assert.ok(ui!.root.findByProps({ 'data-live-turn': 'turn-readback-c' }));
+      assert.match(textOf(ui!.root.findByProps({ 'data-managed-start-continue-error': 'true' })), /continuation_delayed_503/);
+
+      // Subsequent control readback confirms continue_goal=true -> error clears automatically.
+      continueGoalReadback = true;
+      await act(async () => {
+        streamC!.enqueue(encoder.encode('id: 2\nevent: turn.completed\ndata: {"payload":{"response":{"message":"Done"}}}\n\n'));
+        streamCClosed = true;
+        streamC!.close();
+        await flush();
+        await flush();
+        await flush();
+        await flush();
+      });
+      assert.equal(ui!.root.findByProps({ 'data-managed-continue': 'true' }).props['aria-checked'], true);
+      assert.equal(ui!.root.findAllByProps({ 'data-managed-start-continue-error': 'true' }).length, 0);
+      assert.equal(ui!.root.findByProps({ 'data-managed-controls': 'true' }).findAllByProps({ role: 'alert' }).length, 0);
+    } finally {
+      await act(async () => {
+        if (streamC && !streamCClosed) {
+          streamCClosed = true;
+          streamC.close();
+        }
+        ui?.unmount();
+      });
+      fetchMock.mock.restore();
+    }
+  }
 });

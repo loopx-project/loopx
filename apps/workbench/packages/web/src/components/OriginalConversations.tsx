@@ -98,6 +98,11 @@ type LiveTurnView = {
   error: string | null;
 };
 
+type SessionScopedError = {
+  sessionId: string;
+  message: string;
+};
+
 function initialManagerTurn(turn: ManagerActiveTurn): ManagerTurn {
   return {
     turnId: turn.turnId,
@@ -126,7 +131,8 @@ function AgentConversations({ goalId, agentId, token, binding, directReader, act
   const [liveTurn, setLiveTurn] = useState<LiveTurnView | null>(null);
   const [control, setControl] = useState<ManagedTurnControlState | null>(null);
   const [controlBusyOp, setControlBusyOp] = useState<{ sessionId: string; gen: number } | null>(null);
-  const [controlError, setControlError] = useState<string | null>(null);
+  const [controlError, setControlError] = useState<SessionScopedError | null>(null);
+  const [startContinueError, setStartContinueError] = useState<SessionScopedError | null>(null);
   const [executors, setExecutors] = useState<ManagedExecutorOption[]>([]);
   const [selectedExecutor, setSelectedExecutor] = useState('');
   const [autoContinueOnStart, setAutoContinueOnStart] = useState(true);
@@ -139,6 +145,12 @@ function AgentConversations({ goalId, agentId, token, binding, directReader, act
   const actionControllerRef = useRef<AbortController | null>(null);
   const actionGenRef = useRef(0);
   const controlBusy = Boolean(selected && controlBusyOp && controlBusyOp.sessionId === selected.sessionId);
+  const activeControlError = selected && controlError && controlError.sessionId === selected.sessionId
+    ? controlError.message
+    : null;
+  const activeStartContinueError = selected && startContinueError && startContinueError.sessionId === selected.sessionId
+    ? startContinueError.message
+    : null;
   const activeRef = useRef(active);
   activeRef.current = active;
   const activeTurnRef = useRef<ManagerActiveTurn | null>(activeTurn);
@@ -345,17 +357,25 @@ function AgentConversations({ goalId, agentId, token, binding, directReader, act
       preservedRoutesSessionRef.current = nextSessionId;
       preservedRoutesRef.current = [];
     }
+    if (!nextSessionId || !canManage) {
+      setControlError(null);
+      setStartContinueError(null);
+    } else {
+      setControlError(curr => (curr && curr.sessionId === nextSessionId ? curr : null));
+      setStartContinueError(curr => (curr && curr.sessionId === nextSessionId ? curr : null));
+    }
     if (!selected || !canManage || !active) {
       setControl(null);
-      setControlError(null);
       return;
     }
     const ctrl = new AbortController();
-    setControlError(null);
     void inspectManagedTurn(selected, token, ctrl.signal)
       .then(next => {
         if (ctrl.signal.aborted) return;
         setControl(next);
+        if (next?.continueGoal) {
+          setStartContinueError(curr => (curr && curr.sessionId === selected.sessionId ? null : curr));
+        }
         if (next && next.replyRoutes.length > 0) preservedRoutesRef.current = next.replyRoutes;
       })
       .catch(() => {
@@ -401,6 +421,7 @@ function AgentConversations({ goalId, agentId, token, binding, directReader, act
     setControl(null);
     setControlBusyOp(null);
     setControlError(null);
+    setStartContinueError(curr => (curr && row && curr.sessionId === row.sessionId ? curr : null));
     setLaunching(false);
     setShowList(!row);
     select(row);
@@ -424,6 +445,8 @@ function AgentConversations({ goalId, agentId, token, binding, directReader, act
     const { signal, gen } = nextActionSignal();
     setLaunching(true);
     setLaunchError(null);
+    setControlError(null);
+    setStartContinueError(null);
     try {
       const opened = await startManagedSession({
         goalId,
@@ -434,13 +457,14 @@ function AgentConversations({ goalId, agentId, token, binding, directReader, act
       });
       if (signal.aborted || actionGenRef.current !== gen) return;
       let startedTurn: ManagerActiveTurn | null = null;
+      let startContinueErr: string | null = null;
       let turnError: string | null = null;
       if (autoContinueOnStart) {
         try {
           await configureManagedContinuation(opened, token, signal, { continueGoal: true });
         } catch (continueErr) {
           if (!signal.aborted && actionGenRef.current === gen) {
-            turnError = continueErr instanceof Error && continueErr.message.trim()
+            startContinueErr = continueErr instanceof Error && continueErr.message.trim()
               ? continueErr.message.trim()
               : t('loopx.original.controlError');
           }
@@ -464,7 +488,8 @@ function AgentConversations({ goalId, agentId, token, binding, directReader, act
       }
       if (signal.aborted || actionGenRef.current !== gen) return;
       if (startedTurn) pendingTurnRef.current = { sessionId: opened.sessionId, turn: startedTurn };
-      if (turnError) setControlError(turnError);
+      setStartContinueError(startContinueErr ? { sessionId: opened.sessionId, message: startContinueErr } : null);
+      setControlError(turnError ? { sessionId: opened.sessionId, message: turnError } : null);
       setShowList(false);
       select(opened);
     } catch (cause) {
@@ -482,6 +507,7 @@ function AgentConversations({ goalId, agentId, token, binding, directReader, act
     const { signal, gen } = nextActionSignal();
     setControlBusyOp({ sessionId, gen });
     setControlError(null);
+    setStartContinueError(curr => (curr && curr.sessionId === sessionId ? null : curr));
     try {
       const ack = await runManagedTurn(selected, token, signal, crypto.randomUUID());
       if (signal.aborted || actionGenRef.current !== gen) return;
@@ -493,7 +519,10 @@ function AgentConversations({ goalId, agentId, token, binding, directReader, act
       });
     } catch (cause) {
       if (!signal.aborted && actionGenRef.current === gen) {
-        setControlError(cause instanceof Error && cause.message.trim() ? cause.message.trim() : t('loopx.original.controlError'));
+        setControlError({
+          sessionId,
+          message: cause instanceof Error && cause.message.trim() ? cause.message.trim() : t('loopx.original.controlError'),
+        });
       }
     } finally {
       setControlBusyOp(curr => (curr && curr.gen === gen ? null : curr));
@@ -506,6 +535,7 @@ function AgentConversations({ goalId, agentId, token, binding, directReader, act
     const { signal, gen } = nextActionSignal();
     setControlBusyOp({ sessionId, gen });
     setControlError(null);
+    setStartContinueError(curr => (curr && curr.sessionId === sessionId ? null : curr));
     const nextContinue = !control.continueGoal;
     const routesToPreserve = control.replyRoutes.length > 0 ? control.replyRoutes : preservedRoutesRef.current;
     try {
@@ -515,6 +545,9 @@ function AgentConversations({ goalId, agentId, token, binding, directReader, act
       });
       if (signal.aborted || actionGenRef.current !== gen) return;
       if (updated.replyRoutes.length > 0) preservedRoutesRef.current = updated.replyRoutes;
+      if (updated.continueGoal) {
+        setStartContinueError(curr => (curr && curr.sessionId === sessionId ? null : curr));
+      }
       setControl(prev => ({
         available: prev?.available ?? updated.available,
         reason: prev?.reason ?? updated.reason,
@@ -524,7 +557,10 @@ function AgentConversations({ goalId, agentId, token, binding, directReader, act
       }));
     } catch (cause) {
       if (!signal.aborted && actionGenRef.current === gen) {
-        setControlError(cause instanceof Error && cause.message.trim() ? cause.message.trim() : t('loopx.original.controlError'));
+        setControlError({
+          sessionId,
+          message: cause instanceof Error && cause.message.trim() ? cause.message.trim() : t('loopx.original.controlError'),
+        });
       }
     } finally {
       setControlBusyOp(curr => (curr && curr.gen === gen ? null : curr));
@@ -537,11 +573,15 @@ function AgentConversations({ goalId, agentId, token, binding, directReader, act
     const { signal, gen } = nextActionSignal();
     setControlBusyOp({ sessionId, gen });
     setControlError(null);
+    setStartContinueError(curr => (curr && curr.sessionId === sessionId ? null : curr));
     try {
       await interruptManagerTurn(token, sessionId, activeTurn.turnId);
     } catch (cause) {
       if (!signal.aborted && actionGenRef.current === gen) {
-        setControlError(cause instanceof Error && cause.message.trim() ? cause.message.trim() : t('loopx.original.controlError'));
+        setControlError({
+          sessionId,
+          message: cause instanceof Error && cause.message.trim() ? cause.message.trim() : t('loopx.original.controlError'),
+        });
       }
     } finally {
       setControlBusyOp(curr => (curr && curr.gen === gen ? null : curr));
@@ -622,8 +662,19 @@ function AgentConversations({ goalId, agentId, token, binding, directReader, act
           )}
         </div>
         {!control.available && control.reason && <p className="original-control-reason">{control.reason}</p>}
-        {controlError && <p role="alert" className="goal-failure">{controlError}</p>}
+        {activeStartContinueError && (
+          <p role="alert" className="goal-failure" data-managed-start-continue-error="true">{activeStartContinueError}</p>
+        )}
+        {activeControlError && activeControlError !== activeStartContinueError && (
+          <p role="alert" className="goal-failure">{activeControlError}</p>
+        )}
       </div>
+    )}
+    {view.kind === 'history' && selected && canManage && !control && activeStartContinueError && (
+      <p role="alert" className="goal-failure" data-managed-start-continue-error="true">{activeStartContinueError}</p>
+    )}
+    {view.kind === 'history' && selected && canManage && !control && activeControlError && activeControlError !== activeStartContinueError && (
+      <p role="alert" className="goal-failure">{activeControlError}</p>
     )}
     {view.kind === 'loading' && <p role="status" className="goal-empty">{t('common.loading')}</p>}
     {view.kind === 'error' && <p role="alert" className="goal-failure">{t('loopx.original.error')} <button type="button" className="ghost" onClick={() => retry(n => n + 1)}>{t('common.retry')}</button></p>}
@@ -701,7 +752,7 @@ function AgentConversations({ goalId, agentId, token, binding, directReader, act
         target={selected}
         activeTurn={activeTurn}
         onHistory={messages => { setRefreshError(false); setView({ kind: 'history', messages }); }}
-        onTurnStarted={turn => { setRefreshError(false); attachTurn(turn); }}
+        onTurnStarted={turn => { setRefreshError(false); setControlError(null); attachTurn(turn); }}
         onSteered={msg => {
           setLiveTurn(prev => prev ? { ...prev, steered: [...prev.steered, msg] } : prev);
         }}
