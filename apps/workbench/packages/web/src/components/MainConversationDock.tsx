@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
   ApiError,
   type AgentInfo,
@@ -32,7 +32,8 @@ import {
   type EscalationApprovalCardData,
   type EscalationResolvedReceipt,
 } from './StewardInlineCards';
-import { AgentMark, IconCheck, IconClose, IconPlus, IconShield } from './icons';
+import { AgentMark, IconCheck, IconChevron, IconClose, IconPlus, IconShield } from './icons';
+import { resetPatrolSummaryScroll } from './TimelineLoopCards';
 
 export { filterMainDockApprovalCards };
 
@@ -2439,9 +2440,15 @@ export interface LoopPatrolCardProps {
 /** In-conversation collapsible supervision patrol summary card showing recent patrol events and grant scope. */
 export function LoopPatrolCard({ state }: LoopPatrolCardProps) {
   const [expanded, setExpanded] = useState(false);
+  const bodyId = useId();
+  const bodyRef = useRef<HTMLDivElement | null>(null);
   const events = state.loopRecentEvents;
   const receipt = state.supervisionUi.receipt;
   const activeGrantCount = state.activeGrantsByTaskId.size;
+
+  useEffect(() => {
+    if (!expanded) resetPatrolSummaryScroll(bodyRef.current);
+  }, [expanded]);
 
   const lines = useMemo(() => {
     const out: string[] = [];
@@ -2471,8 +2478,32 @@ export function LoopPatrolCard({ state }: LoopPatrolCardProps) {
   return (
     <div className="wb-patrol-wrap">
       <aside className="wb-patrol-card" data-testid="wb-patrol-card" aria-label={t('mainConv.patrol.tag')}>
-        <div className="wb-patrol-tag">{t('mainConv.patrol.tag')}</div>
-        <div className={`wb-patrol-body${expanded ? ' is-expanded' : ''}`}>
+        <div className="wb-patrol-head">
+          <div className="wb-patrol-head-meta">
+            <span className="wb-patrol-tag">{t('mainConv.patrol.tag')}</span>
+          </div>
+          <button
+            type="button"
+            className="wb-patrol-toggle"
+            data-testid="wb-patrol-toggle"
+            aria-expanded={expanded}
+            aria-controls={bodyId}
+            onClick={() => setExpanded((v) => !v)}
+          >
+            <span>{expanded ? t('mainConv.patrol.collapse') : t('mainConv.patrol.expand')}</span>
+            <span className={`wb-patrol-toggle-chev${expanded ? ' is-open' : ''}`} aria-hidden="true">
+              <IconChevron size={12} open />
+            </span>
+          </button>
+        </div>
+        <div
+          id={bodyId}
+          ref={bodyRef}
+          className={`wb-patrol-body${expanded ? ' is-expanded' : ''}`}
+          onBlur={() => {
+            if (!expanded) resetPatrolSummaryScroll(bodyRef.current);
+          }}
+        >
           {previewLines.map((line, idx) => (
             <p key={idx} className="wb-patrol-line">
               {`${idx + 1}. ${line}`}
@@ -2484,15 +2515,6 @@ export function LoopPatrolCard({ state }: LoopPatrolCardProps) {
             </p>
           )}
         </div>
-        <button
-          type="button"
-          className="wb-patrol-toggle"
-          data-testid="wb-patrol-toggle"
-          aria-expanded={expanded}
-          onClick={() => setExpanded((v) => !v)}
-        >
-          {expanded ? t('mainConv.patrol.collapse') : t('mainConv.patrol.expand')}
-        </button>
       </aside>
     </div>
   );

@@ -1744,3 +1744,125 @@ test('MainConversationDock cleans Markdown, collapses panel when opening a child
 
   renderer.unmount();
 });
+
+test('useLoopMatterState hydrates standingIntent from server loopStandingSupervision even with empty localStorage and LoopSupervisionBar renders auth/quota pause fence', async () => {
+  const prevStorage = (globalThis as unknown as { localStorage?: Storage }).localStorage;
+  const mem = new Map<string, string>();
+  const mockStorage: Storage = {
+    get length() { return mem.size; },
+    clear: () => mem.clear(),
+    getItem: (k: string) => mem.get(k) ?? null,
+    key: (i: number) => [...mem.keys()][i] ?? null,
+    removeItem: (k: string) => { mem.delete(k); },
+    setItem: (k: string, v: string) => { mem.set(k, String(v)); },
+  };
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: mockStorage });
+
+  try {
+    const mainThread = makeThread({ id: 'th-server-standing', title: 'Server Standing Loop' });
+    let surfacePayload: StewardSurfaceSnapshot = {
+      ...emptySurface(),
+      supervisionEnabled: true,
+      loopSupervisionPaused: false,
+      loopSupervisionPausedReason: null,
+      loopStandingSupervision: { armedAt: '2026-12-11T12:15:00.000Z', source: 'chat_input' },
+    };
+    const fakeApi = {
+      demo: false,
+      stewardSurface: async () => surfacePayload,
+      stewardTasks: async () => ({ tasks: [] }),
+      stewardSupervisionStatus: async () => ({
+        enabled: true,
+        intervalMs: 30_000,
+        maxTransientRetries: 4,
+        maxReviewReworkRounds: 2,
+        noProgressThreshold: 5,
+        activeGrants: [],
+        activeAlerts: [],
+        pendingQuestions: [],
+        escalatedReviews: [],
+        scheduledRetries: [],
+        recentEvents: [],
+      }),
+      stewardSupervisionGrants: async () => ({ grants: [] }),
+    } as unknown as Api;
+
+    const latestStateRef: { current: ReturnType<typeof useLoopMatterState> | null } = { current: null };
+    function Harness({ refreshTick }: { refreshTick: number }) {
+      const state = useLoopMatterState({
+        api: fakeApi,
+        thread: mainThread,
+        goalId: 'goal-server-standing',
+        threads: [mainThread],
+        refreshTick,
+        onChanged: () => {},
+      });
+      latestStateRef.current = state;
+      return createElement(LoopSupervisionBar, {
+        goalId: 'goal-server-standing',
+        state,
+        attention: undefined,
+        onOpenGeneralSettings: () => {},
+        onOpenApprovals: () => {},
+      });
+    }
+
+    let renderer!: ReactTestRenderer;
+    await act(async () => {
+      renderer = create(createElement(Harness, { refreshTick: 0 }));
+      await tick();
+      await tick();
+    });
+
+    // 1. Even with empty localStorage, standingIntent hydrates from server surface snapshot.
+    assert.deepEqual(latestStateRef.current?.standingIntent, {
+      armedAt: '2026-12-11T12:15:00.000Z',
+      source: 'chat_input',
+    });
+    const bar = renderer.root.findByProps({ 'data-testid': 'loop-supervise-bar' });
+    assert.equal(bar.props['data-standing-intent'], 'armed');
+    assert.equal(bar.props['data-supervision-active'], 'true');
+
+    // 2. When server reports auth_expired pause fence, LoopSupervisionBar surfaces auth-paused status.
+    surfacePayload = {
+      ...surfacePayload,
+      loopSupervisionPaused: true,
+      loopSupervisionPausedReason: 'auth_expired',
+    };
+    await act(async () => {
+      renderer.update(createElement(Harness, { refreshTick: 1 }));
+      await tick();
+      await tick();
+    });
+    assert.equal(latestStateRef.current?.loopSupervisionPausedReason, 'auth_expired');
+    const pausedBar = renderer.root.findByProps({ 'data-testid': 'loop-supervise-bar' });
+    assert.equal(pausedBar.props['data-supervision-active'], 'false');
+    assert.match(
+      pausedBar.findAllByType('span').map((s) => s.children.join('')).join(' '),
+      /认证失效/,
+    );
+
+    // 3. When server clears loopStandingSupervision (e.g., revoked on another device), stale localStorage is cleared.
+    surfacePayload = {
+      ...surfacePayload,
+      loopSupervisionPaused: true,
+      loopSupervisionPausedReason: 'owner_revoked_in_loop',
+      loopStandingSupervision: null,
+    };
+    await act(async () => {
+      renderer.update(createElement(Harness, { refreshTick: 2 }));
+      await tick();
+      await tick();
+    });
+    assert.equal(latestStateRef.current?.standingIntent, null);
+    assert.equal(mem.get('calli.loop.superviseIntent.v1:th-server-standing:goal-server-standing'), undefined);
+
+    renderer.unmount();
+  } finally {
+    if (prevStorage === undefined) {
+      delete (globalThis as unknown as { localStorage?: Storage }).localStorage;
+    } else {
+      Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: prevStorage });
+    }
+  }
+});

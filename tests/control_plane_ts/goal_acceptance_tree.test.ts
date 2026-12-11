@@ -170,15 +170,35 @@ test("Meta-Invariant M1 degrades MetricNode readings to diagnostic_only whenever
   assert.equal(treeUnverifiedNext.metrics[0]!.ratchet.best_value, 14.0);
   assert.equal(treeUnverifiedNext.metrics[0]!.ratchet.best_candidate_ref, "cand-baseline");
 
-  // Two <1.5% marginal stalls (with each candidate's own verified gates) trigger L4 counterfactual escalation; healthy >=1.5% gain resets stall count
-  const tree3 = evaluateAcceptanceTree(tree2, {
+  // Self-calibrating plateau (distinct_candidates >= 3): after a noise-cleared productive drop (14.0 -> 11.0),
+  // two consecutive tail-decayed micro-steps (10.98, 10.97) with zero residual jitter trigger L4 counterfactual escalation,
+  // while a subsequent breakthrough (8.5) resets stall state cleanly!
+  const tree2b = evaluateAcceptanceTree(tree2, {
     gate_results: passingGates,
     metric_readings: [
       {
         metric_id: metricId,
-        value: 13.9,
-        candidate_ref: "cand-tiny-1",
+        value: 11.0,
+        candidate_ref: "cand-step-1",
         turn_index: 3,
+        relative_variance: 0,
+        runner_strategy: "paired_abba",
+      },
+    ],
+  });
+  assert.equal(tree2b.metrics[0]!.ratchet.best_value, 11.0);
+  assert.equal(tree2b.metrics[0]!.ratchet.consecutive_stall_count, 0);
+  assert.equal(tree2b.metrics[0]!.ratchet.l4_counterfactual_escalated, false);
+
+  const tree3 = evaluateAcceptanceTree(tree2b, {
+    gate_results: passingGates,
+    metric_readings: [
+      {
+        metric_id: metricId,
+        value: 10.98,
+        candidate_ref: "cand-tiny-1",
+        turn_index: 4,
+        relative_variance: 0,
         runner_strategy: "paired_abba",
       },
     ],
@@ -191,9 +211,10 @@ test("Meta-Invariant M1 degrades MetricNode readings to diagnostic_only whenever
     metric_readings: [
       {
         metric_id: metricId,
-        value: 13.85,
+        value: 10.97,
         candidate_ref: "cand-tiny-2",
-        turn_index: 4,
+        turn_index: 5,
+        relative_variance: 0,
         runner_strategy: "paired_abba",
       },
     ],
@@ -207,14 +228,15 @@ test("Meta-Invariant M1 degrades MetricNode readings to diagnostic_only whenever
     metric_readings: [
       {
         metric_id: metricId,
-        value: 10.5,
+        value: 8.5,
         candidate_ref: "cand-breakthrough",
-        turn_index: 5,
+        turn_index: 6,
+        relative_variance: 0,
         runner_strategy: "paired_abba",
       },
     ],
   });
-  assert.equal(tree5.metrics[0]!.ratchet.best_value, 10.5);
+  assert.equal(tree5.metrics[0]!.ratchet.best_value, 8.5);
   assert.equal(tree5.metrics[0]!.ratchet.best_candidate_ref, "cand-breakthrough");
   assert.equal(tree5.metrics[0]!.ratchet.consecutive_stall_count, 0);
   assert.equal(tree5.metrics[0]!.ratchet.l4_counterfactual_escalated, false);
@@ -888,6 +910,481 @@ test("Mixed-candidate batch matches sequential evaluation parity, rejects missin
   assert.equal(afterQual.metrics[0]!.ratchet.best_candidate_ref, "cand-C");
   assert.equal(afterQual.metrics[0]!.ratchet.historical_best_value, 9.0);
   assert.equal(afterQual.metrics[0]!.history.length, 4);
+});
+
+test("AcceptanceTree converges onto self-calibrating plateau, theoretical_bound asymmetric protection, noise-limited ABBA de-noising, Token-ROI collapse, dead-end exclusions, and budget feasibility", async () => {
+  const { projectAcceptanceTreeTurnGuidance, readGoalAcceptanceTree } = await import(
+    "../../loopx/control_plane/goals/acceptance_tree.ts"
+  );
+
+  // 1. Canonical digest stability when theoretical_bound is omitted + asymmetric Owner Gate protection once bound
+  const unbound = bootstrapAcceptanceTree({
+    goal_id: "bounded-accuracy",
+    objective: "Improve retrieval accuracy",
+    gates: [{ id: "gate.correct", title: "Exact correctness" }],
+    metrics: [{ id: "metric.acc", metric: "accuracy", unit: "ratio", higher_is_better: true }],
+  });
+  assert.equal(Object.hasOwn(unbound.metrics[0]!, "theoretical_bound"), false);
+  const explicitNullBound = bootstrapAcceptanceTree({
+    goal_id: "bounded-accuracy",
+    objective: "Improve retrieval accuracy",
+    gates: [{ id: "gate.correct", title: "Exact correctness" }],
+    metrics: [
+      {
+        id: "metric.acc",
+        metric: "accuracy",
+        unit: "ratio",
+        higher_is_better: true,
+        theoretical_bound: null,
+      },
+    ],
+  });
+  assert.equal(unbound.digest, explicitNullBound.digest);
+
+  // Promote 0.980 baseline, then autonomously attach theoretical_bound = 1.0 WITHOUT resetting ratchet!
+  let accTree = evaluateAcceptanceTree(unbound, {
+    candidate_ref: "cand-acc-0",
+    gate_results: [{ gate_id: "gate.correct", passed: true }],
+    metric_readings: [{ metric_id: "metric.acc", value: 0.98, candidate_ref: "cand-acc-0", turn_index: 1 }],
+  });
+  const boundApplied = evolveAcceptanceTree(
+    accTree,
+    { upsert_metrics: [{ id: "metric.acc", theoretical_bound: 1.0 }] },
+    "antigravity-architect",
+  );
+  assert.equal(boundApplied.status, "applied");
+  accTree = boundApplied.tree;
+  assert.equal(accTree.metrics[0]!.theoretical_bound, 1.0);
+  assert.equal(accTree.metrics[0]!.ratchet.best_value, 0.98);
+  assert.equal(
+    readGoalAcceptanceTree({ goal_acceptance_tree: accTree }, "bounded-accuracy")?.digest,
+    accTree.digest,
+  );
+
+  // Agent attempting to modify (1.0 -> 0.99) or clear (1.0 -> null) theoretical_bound hits mandatory Owner Gate!
+  const mutateBound = evolveAcceptanceTree(
+    accTree,
+    { upsert_metrics: [{ id: "metric.acc", theoretical_bound: 0.99 }] },
+    "antigravity-architect",
+  );
+  assert.equal(mutateBound.status, "owner_gate_required");
+  assert.equal(mutateBound.violations[0]!.code, "primary_metric_redefined");
+
+  const clearBound = evolveAcceptanceTree(
+    accTree,
+    { upsert_metrics: [{ id: "metric.acc", theoretical_bound: null }] },
+    "antigravity-architect",
+  );
+  assert.equal(clearBound.status, "owner_gate_required");
+  assert.equal(clearBound.violations[0]!.code, "primary_metric_redefined");
+
+  // Bounded remaining-gap exemption: 0.980 -> 0.990 -> 0.995 (<1.5% raw percentage, -50% error gap each step) stays productive!
+  for (const [idx, val] of [
+    [2, 0.99],
+    [3, 0.995],
+  ] as const) {
+    accTree = evaluateAcceptanceTree(accTree, {
+      candidate_ref: `cand-acc-${String(idx)}`,
+      gate_results: [{ gate_id: "gate.correct", passed: true }],
+      metric_readings: [
+        { metric_id: "metric.acc", value: val, candidate_ref: `cand-acc-${String(idx)}`, turn_index: idx },
+      ],
+    });
+  }
+  assert.equal(accTree.milestone_status, "ratchet_promoted");
+  assert.equal(accTree.metrics[0]!.ratchet.l4_counterfactual_escalated, false);
+  assert.equal(projectAcceptanceTreeTurnGuidance(accTree), null);
+
+  // 2. First-step huge cold-start dividend (100 -> 1000 -> 1050 -> 1100) AND high-base narrow-band progression
+  // (49.59B -> 49.608B -> 49.621B -> 49.632B) remain healthy ratchet_promoted without false L4 stall!
+  for (const [gid, series] of [
+    ["cold-jump-tps", [100, 1000, 1050, 1100]],
+    ["high-base-rev", [49_590_000_000, 49_608_000_000, 49_621_000_000, 49_632_000_000]],
+  ] as const) {
+    let t = bootstrapAcceptanceTree({
+      goal_id: gid,
+      objective: "Maximize sustained throughput",
+      gates: [{ id: "gate.ok", title: "Invariants pass" }],
+      metrics: [{ id: "metric.tps", metric: "throughput", unit: "ops/s", higher_is_better: true }],
+    });
+    series.forEach((val, idx) => {
+      t = evaluateAcceptanceTree(t, {
+        candidate_ref: `cand-${String(idx)}`,
+        gate_results: [{ gate_id: "gate.ok", passed: true }],
+        metric_readings: [{ metric_id: "metric.tps", value: val, candidate_ref: `cand-${String(idx)}`, turn_index: idx }],
+      });
+    });
+    assert.equal(t.milestone_status, "ratchet_promoted");
+    assert.equal(t.metrics[0]!.ratchet.l4_counterfactual_escalated, false);
+    assert.equal(projectAcceptanceTreeTurnGuidance(t), null);
+  }
+
+  // 3. Noise-limited micro-gains: 0.8% jitter (<= 1% single_shot threshold) with +0.5% micro-gain inside 2*sigma
+  // auto-escalates to paired_abba and guides repeat de-noising WITHOUT triggering stalled_l4_branching!
+  let noisyTree = bootstrapAcceptanceTree({
+    goal_id: "noisy-micro",
+    objective: "Maximize kernel throughput",
+    gates: [{ id: "gate.ok", title: "Reference oracle" }],
+    metrics: [{ id: "metric.tps", metric: "throughput", unit: "ops/s", higher_is_better: true }],
+  });
+  noisyTree = evaluateAcceptanceTree(noisyTree, {
+    candidate_ref: "cand-n0",
+    gate_results: [{ gate_id: "gate.ok", passed: true }],
+    metric_readings: [
+      { metric_id: "metric.tps", value: 100.0, candidate_ref: "cand-n0", relative_variance: 0.008, turn_index: 1 },
+    ],
+  });
+  noisyTree = evaluateAcceptanceTree(noisyTree, {
+    candidate_ref: "cand-n1",
+    gate_results: [{ gate_id: "gate.ok", passed: true }],
+    metric_readings: [
+      { metric_id: "metric.tps", value: 120.0, candidate_ref: "cand-n1", relative_variance: 0.008, turn_index: 2 },
+    ],
+  });
+  assert.equal(noisyTree.metrics[0]!.runner_strategy, "single_shot");
+
+  // +0.6 gain on 120.0 is < 2 * (0.008 * 120.6) = 1.93 -> noise_limited_micro_gains!
+  const noiseHeld = evaluateAcceptanceTree(noisyTree, {
+    candidate_ref: "cand-n2",
+    gate_results: [{ gate_id: "gate.ok", passed: true }],
+    metric_readings: [
+      { metric_id: "metric.tps", value: 120.6, candidate_ref: "cand-n2", relative_variance: 0.008, turn_index: 3 },
+    ],
+  });
+  assert.equal(noiseHeld.milestone_status, "ratchet_promoted");
+  assert.equal(noiseHeld.metrics[0]!.runner_strategy, "paired_abba");
+  assert.equal(noiseHeld.metrics[0]!.ratchet.best_value, 120.0);
+  assert.equal(noiseHeld.metrics[0]!.ratchet.best_candidate_ref, "cand-n1");
+  assert.equal(noiseHeld.metrics[0]!.ratchet.l4_counterfactual_escalated, false);
+  const noiseGuidance = projectAcceptanceTreeTurnGuidance(noiseHeld);
+  assert.notEqual(noiseGuidance, null);
+  assert.equal(noiseGuidance!.kind, "noise_limited_micro_gains");
+  assert.equal(noiseGuidance!.recommended_action, "verify_micro_gain_with_paired_abba");
+  assert.equal(noiseGuidance!.noise_limited_metrics?.[0]!.probe_candidate_ref, "cand-n2");
+
+  // Re-running cand-n2 with multi-round paired_abba de-noising (relative_variance = 0.001 -> 2*sigma = 0.24 < 0.65)
+  // confirms the micro-gain and promotes the ratchet cleanly!
+  const denoised = evaluateAcceptanceTree(noiseHeld, {
+    candidate_ref: "cand-n2",
+    gate_results: [{ gate_id: "gate.ok", passed: true }],
+    metric_readings: [
+      {
+        metric_id: "metric.tps",
+        value: 120.65,
+        candidate_ref: "cand-n2",
+        relative_variance: 0.001,
+        runner_strategy: "paired_abba",
+        turn_index: 4,
+      },
+    ],
+  });
+  assert.equal(denoised.metrics[0]!.ratchet.best_value, 120.65);
+  assert.equal(denoised.metrics[0]!.ratchet.best_candidate_ref, "cand-n2");
+  assert.equal(projectAcceptanceTreeTurnGuidance(denoised), null);
+
+  // 4. Token-ROI collapse + post-checkpoint dead-end exclusions + budgeted_continuation feasibility check
+  let roiTree = bootstrapAcceptanceTree({
+    goal_id: "token-roi-stall",
+    objective: "Maximize solver score",
+    gates: [{ id: "gate.ok", title: "Valid certificate" }],
+    metrics: [{ id: "metric.score", metric: "score", unit: "pts", higher_is_better: true }],
+  });
+  for (const [idx, cand, val, tok] of [
+    [1, "cand-r0", 100, 1_000_000],
+    [2, "cand-r1", 200, 1_000_000], // +100 / Mtok
+    [3, "cand-dead-regress", 195, 2_000_000], // regressed dead-end
+    [4, "cand-burn-1", 235, 60_000_000], // +0.58 / Mtok (<< 15% of 100/Mtok)
+    [5, "cand-burn-2", 265, 60_000_000], // +0.50 / Mtok -> Token-ROI collapse!
+  ] as const) {
+    roiTree = evaluateAcceptanceTree(roiTree, {
+      candidate_ref: cand,
+      gate_results: [{ gate_id: "gate.ok", passed: true }],
+      metric_readings: [
+        { metric_id: "metric.score", value: val, candidate_ref: cand, token_cost: tok, turn_index: idx },
+      ],
+      ...(idx === 5
+        ? {
+            remaining_budget: {
+              wall_minutes: 45,
+              token_budget: 200_000_000,
+              authoritative_eval_slots: 3,
+              eval_duration_minutes: 5,
+            },
+          }
+        : {}),
+    });
+  }
+  assert.equal(roiTree.milestone_status, "stalled_l4_branching");
+  assert.equal(roiTree.metrics[0]!.ratchet.plateau_reason, "token_roi_collapsed");
+  const roiGuidance = projectAcceptanceTreeTurnGuidance(roiTree);
+  assert.notEqual(roiGuidance, null);
+  assert.equal(roiGuidance!.kind, "stalled_l4_branching");
+  assert.equal(
+    roiGuidance!.recommended_action,
+    "probe_counterfactual_mechanism_before_switching",
+  );
+  const stalledEntry = roiGuidance!.stalled_metrics[0]!;
+  assert.equal(stalledEntry.best_candidate_ref, "cand-burn-2");
+  assert.equal(stalledEntry.plateau_reason, "token_roi_collapsed");
+  assert.ok(stalledEntry.dead_end_exclusions.includes("cand-dead-regress"));
+  assert.ok(stalledEntry.dead_end_exclusions.includes("cand-burn-1"));
+  assert.ok(!stalledEntry.dead_end_exclusions.includes("cand-burn-2"));
+  assert.equal(stalledEntry.budget_feasibility.status, "feasible");
+  assert.equal(stalledEntry.budget_feasibility.remaining_work_window_minutes, 40);
+  assert.equal(stalledEntry.budget_feasibility.switch_mechanism_disposition, "probe_then_decide");
+  assert.equal(stalledEntry.budget_feasibility.reversible_probe_feasible, true);
+  assert.equal(
+    stalledEntry.budget_feasibility.recommended_action,
+    "probe_counterfactual_mechanism_before_switching",
+  );
+
+  // Intermediate deadline (14m wall, 5m eval -> 9m work window): full 20m switch is deadline_infeasible,
+  // but smaller 12.5m bounded diagnostic probe remains feasible -> downgrades to probe_counterfactual_mechanism_before_switching!
+  const midBudgetGuidance = projectAcceptanceTreeTurnGuidance(roiTree, {
+    remaining_budget: {
+      wall_minutes: 14,
+      token_budget: 200_000_000,
+      authoritative_eval_slots: 2,
+      eval_duration_minutes: 5,
+    },
+  });
+  assert.equal(midBudgetGuidance!.stalled_metrics[0]!.budget_feasibility.status, "deadline_infeasible");
+  assert.equal(
+    midBudgetGuidance!.stalled_metrics[0]!.budget_feasibility.switch_mechanism_disposition,
+    "reject_infeasible",
+  );
+  assert.equal(
+    midBudgetGuidance!.stalled_metrics[0]!.budget_feasibility.bounded_probe_status,
+    "feasible",
+  );
+  assert.equal(
+    midBudgetGuidance!.recommended_action,
+    "probe_counterfactual_mechanism_before_switching",
+  );
+
+  // Exhausted deadline (6m wall, 5m eval -> 1m work window): both full switch and bounded probe are deadline_infeasible
+  // -> stops unconfirmable branching and retains verified checkpoint!
+  const tightBudgetGuidance = projectAcceptanceTreeTurnGuidance(roiTree, {
+    remaining_budget: {
+      wall_minutes: 6,
+      token_budget: null,
+      authoritative_eval_slots: null,
+      eval_duration_minutes: 5,
+    },
+  });
+  assert.equal(tightBudgetGuidance!.stalled_metrics[0]!.budget_feasibility.status, "deadline_infeasible");
+  assert.equal(
+    tightBudgetGuidance!.stalled_metrics[0]!.budget_feasibility.switch_mechanism_disposition,
+    "reject_infeasible",
+  );
+  assert.equal(
+    tightBudgetGuidance!.stalled_metrics[0]!.budget_feasibility.bounded_probe_status,
+    "deadline_infeasible",
+  );
+  assert.equal(
+    tightBudgetGuidance!.stalled_metrics[0]!.budget_feasibility.reversible_probe_feasible,
+    false,
+  );
+  assert.equal(
+    tightBudgetGuidance!.recommended_action,
+    "retain_verified_checkpoint_budget_exhausted",
+  );
+
+  // Direct-switch budget without reversible fallback token slack (median observedEvalTokens = 2M:
+  // 6.5M budget fits 4M switch + 2M eval = 6M, but not 4M probe + 2M baseline + 2M eval = 8M)
+  // -> viable_direct_continuation -> branch_counterfactual_architecture_from_best_checkpoint!
+  const directSwitchGuidance = projectAcceptanceTreeTurnGuidance(roiTree, {
+    remaining_budget: {
+      wall_minutes: 25,
+      token_budget: 6_500_000,
+      authoritative_eval_slots: 1,
+      eval_duration_minutes: 5,
+    },
+  });
+  assert.equal(
+    directSwitchGuidance!.stalled_metrics[0]!.budget_feasibility.switch_mechanism_disposition,
+    "viable_direct_continuation",
+  );
+  assert.equal(
+    directSwitchGuidance!.recommended_action,
+    "branch_counterfactual_architecture_from_best_checkpoint",
+  );
+
+  // Unknown budget preserves nulls without coercing bounds to zero -> branch_counterfactual_architecture_from_best_checkpoint
+  const unknownBudgetGuidance = projectAcceptanceTreeTurnGuidance(roiTree, {
+    remaining_budget: null,
+  });
+  assert.equal(
+    unknownBudgetGuidance!.stalled_metrics[0]!.budget_feasibility.status,
+    "unknown_budget_bounds",
+  );
+  assert.equal(
+    unknownBudgetGuidance!.stalled_metrics[0]!.budget_feasibility.remaining_work_window_minutes,
+    null,
+  );
+  assert.equal(
+    unknownBudgetGuidance!.recommended_action,
+    "branch_counterfactual_architecture_from_best_checkpoint",
+  );
+
+  // 5. Multi-metric L4-ROUTE-SCOPE permutation control ([A, B] vs [B, A]):
+  // Metric A (checkpoint sample-1, 60M tokens/eval) is token_infeasible under a 15M token budget
+  // (both switch_mechanism and bounded_probe are reject_infeasible), whereas Metric B
+  // (checkpoint sample-2, 1M tokens/eval) has a feasible probe_then_decide route.
+  // Swapping declaration order [A, B] <-> [B, A] MUST select Metric B and sample-2 deterministically!
+  const buildTwoMetricStalledTree = (order: "AB" | "BA") => {
+    const metricA = {
+      id: "metric.a",
+      metric: "heavy_eval_score",
+      unit: "pts",
+      higher_is_better: true,
+      primary: true,
+    };
+    const metricB = {
+      id: "metric.b",
+      metric: "light_eval_score",
+      unit: "pts",
+      higher_is_better: true,
+      primary: false,
+    };
+    let tree = bootstrapAcceptanceTree({
+      goal_id: `multi-metric-${order}`,
+      objective: "Optimize dual metrics within shared token budget",
+      gates: [{ id: "gate.ok", title: "Oracle invariants hold" }],
+      metrics: order === "AB" ? [metricA, metricB] : [metricB, metricA],
+    });
+    for (const [idx, candA, valA] of [
+      [1, "a-base", 100],
+      [2, "sample-1", 200],
+      [3, "a-flat-1", 198],
+      [4, "a-flat-2", 199],
+    ] as const) {
+      tree = evaluateAcceptanceTree(tree, {
+        candidate_ref: candA,
+        gate_results: [{ gate_id: "gate.ok", passed: true }],
+        metric_readings: [
+          {
+            metric_id: "metric.a",
+            value: valA,
+            candidate_ref: candA,
+            token_cost: 60_000_000,
+            turn_index: idx,
+          },
+        ],
+      });
+    }
+    for (const [idx, candB, valB] of [
+      [5, "b-base", 100],
+      [6, "sample-2", 200],
+      [7, "b-flat-1", 198],
+      [8, "b-flat-2", 199],
+    ] as const) {
+      tree = evaluateAcceptanceTree(tree, {
+        candidate_ref: candB,
+        gate_results: [{ gate_id: "gate.ok", passed: true }],
+        metric_readings: [
+          {
+            metric_id: "metric.b",
+            value: valB,
+            candidate_ref: candB,
+            token_cost: 1_000_000,
+            turn_index: idx,
+          },
+        ],
+      });
+    }
+    return projectAcceptanceTreeTurnGuidance(tree, {
+      remaining_budget: {
+        wall_minutes: 45,
+        token_budget: 15_000_000,
+        authoritative_eval_slots: 4,
+        eval_duration_minutes: 5,
+      },
+    });
+  };
+
+  const guidanceAB = buildTwoMetricStalledTree("AB")!;
+  const guidanceBA = buildTwoMetricStalledTree("BA")!;
+  for (const g of [guidanceAB, guidanceBA]) {
+    assert.equal(g.kind, "stalled_l4_branching");
+    assert.equal(g.recommended_action, "probe_counterfactual_mechanism_before_switching");
+    assert.equal(g.selected_metric_id, "metric.b");
+    assert.equal(g.stalled_metrics[0]!.id, "metric.b");
+    assert.equal(g.stalled_metrics[0]!.best_candidate_ref, "sample-2");
+    assert.equal(g.stalled_metrics[0]!.budget_feasibility.status, "feasible");
+    assert.equal(g.stalled_metrics[1]!.id, "metric.a");
+    assert.equal(g.stalled_metrics[1]!.best_candidate_ref, "sample-1");
+    assert.equal(g.stalled_metrics[1]!.budget_feasibility.status, "token_infeasible");
+    assert.equal(
+      g.stalled_metrics[1]!.budget_feasibility.bounded_probe_disposition,
+      "reject_infeasible",
+    );
+  }
+  assert.deepEqual(guidanceAB, guidanceBA);
+
+  // 6. TRAJECTORY-UNIT-SCALE invariance through real evaluateAcceptanceTree with noisy readings (1 vs 1e-13):
+  // - Productive 5% step (20 -> 200 -> 210 at 0.8% relative_variance) promotes cand-u2 and keeps single_shot at BOTH scales.
+  // - Noise-submerged 0.5% step (100 -> 120 -> 120.6 at 0.8% relative_variance) holds cand-u2 as diagnostic_only and escalates paired_abba at BOTH scales.
+  // - Historical variance fallback (when latest point omits relative_variance) also scales proportionally without a fixed 1e-9 floor.
+  const runScaledNoisyTrajectory = (
+    baseValues: readonly [number, number, number],
+    scale: number,
+    omitLatestVariance = false,
+  ) => {
+    let t = bootstrapAcceptanceTree({
+      goal_id: `unit-scale-${String(scale)}-${String(baseValues[2])}-${String(omitLatestVariance)}`,
+      objective: "Preserve identical checkpoints and runner strategies across equivalent units",
+      gates: [{ id: "gate.ok", title: "Exactness oracle holds" }],
+      metrics: [{ id: "metric.m", metric: "signal", unit: "u", higher_is_better: true }],
+    });
+    baseValues.forEach((rawVal, idx) => {
+      const cand = `cand-u${String(idx)}`;
+      t = evaluateAcceptanceTree(t, {
+        candidate_ref: cand,
+        gate_results: [{ gate_id: "gate.ok", passed: true }],
+        metric_readings: [
+          {
+            metric_id: "metric.m",
+            value: rawVal * scale,
+            candidate_ref: cand,
+            ...(omitLatestVariance && idx === 2 ? {} : { relative_variance: 0.008 }),
+            turn_index: idx + 1,
+          },
+        ],
+      });
+    });
+    return t;
+  };
+
+  for (const omitLatest of [false, true] as const) {
+    const prodUnscaled = runScaledNoisyTrajectory([20, 200, 210], 1, omitLatest);
+    const prodSubNano = runScaledNoisyTrajectory([20, 200, 210], 1e-13, omitLatest);
+    assert.equal(prodUnscaled.metrics[0]!.ratchet.best_candidate_ref, "cand-u2");
+    assert.equal(prodSubNano.metrics[0]!.ratchet.best_candidate_ref, "cand-u2");
+    assert.equal(prodUnscaled.metrics[0]!.history.at(-1)?.status, "promoted");
+    assert.equal(prodSubNano.metrics[0]!.history.at(-1)?.status, "promoted");
+    assert.equal(prodUnscaled.metrics[0]!.runner_strategy, "single_shot");
+    assert.equal(prodSubNano.metrics[0]!.runner_strategy, "single_shot");
+    assert.equal(projectAcceptanceTreeTurnGuidance(prodUnscaled), null);
+    assert.equal(projectAcceptanceTreeTurnGuidance(prodSubNano), null);
+
+    const microUnscaled = runScaledNoisyTrajectory([100, 120, 120.6], 1, omitLatest);
+    const microSubNano = runScaledNoisyTrajectory([100, 120, 120.6], 1e-13, omitLatest);
+    assert.equal(microUnscaled.metrics[0]!.ratchet.best_candidate_ref, "cand-u1");
+    assert.equal(microSubNano.metrics[0]!.ratchet.best_candidate_ref, "cand-u1");
+    assert.equal(microUnscaled.metrics[0]!.history.at(-1)?.status, "diagnostic_only");
+    assert.equal(microSubNano.metrics[0]!.history.at(-1)?.status, "diagnostic_only");
+    assert.equal(microUnscaled.metrics[0]!.runner_strategy, "paired_abba");
+    assert.equal(microSubNano.metrics[0]!.runner_strategy, "paired_abba");
+    assert.equal(
+      projectAcceptanceTreeTurnGuidance(microUnscaled)?.recommended_action,
+      "verify_micro_gain_with_paired_abba",
+    );
+    assert.equal(
+      projectAcceptanceTreeTurnGuidance(microSubNano)?.recommended_action,
+      "verify_micro_gain_with_paired_abba",
+    );
+  }
 });
 
 test("benchmark_frontier_qualification reuses AcceptanceTree single-owner metric vocabularies", () => {

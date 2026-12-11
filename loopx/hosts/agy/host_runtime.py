@@ -14,6 +14,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import time
@@ -54,6 +55,31 @@ _STOP_REPLY_MARGIN_SECONDS = 2.0
 _RETRY_STATE_LOCK_TIMEOUT_SECONDS = 2.0
 _CONVERSATION_SERVICE_TIMEOUT_SECONDS = 2.5
 _CASCADE_SUMMARY_TIMEOUT_SECONDS = 5.0
+_MAX_STOP_ERROR_LOG_ENTRIES = 50
+_STOP_ERROR_SUMMARY_MAX_CHARS = 300
+_WAKE_BLOCKER_TAIL_WINDOW = 16
+_ERROR_TAIL_COOLDOWN_SECONDS = 300
+_RUNNING_STEP_STATUSES = frozenset({"CORTEX_STEP_STATUS_RUNNING", "RUNNING"})
+_ERROR_STEP_TYPES = frozenset({"CORTEX_STEP_TYPE_ERROR_MESSAGE", "ERROR_MESSAGE", "ERROR"})
+_ERROR_STEP_STATUSES = frozenset({"CORTEX_STEP_STATUS_ERROR", "ERROR"})
+_NOISE_TAIL_STEP_TYPES = frozenset({
+    "CORTEX_STEP_TYPE_SYSTEM_MESSAGE",
+    "SYSTEM_MESSAGE",
+    "CORTEX_STEP_TYPE_EPHEMERAL_MESSAGE",
+    "EPHEMERAL_MESSAGE",
+})
+_USER_INPUT_STEP_TYPES = frozenset({"CORTEX_STEP_TYPE_USER_INPUT", "USER_INPUT"})
+_TIMER_WAIT_STEP_TYPES = frozenset({
+    "CORTEX_STEP_TYPE_SCHEDULE",
+    "SCHEDULE",
+    "CORTEX_STEP_TYPE_SWARM_WAIT",
+    "SWARM_WAIT",
+})
+_LOOPX_WAKE_PREFIX = "LoopX managed heartbeat bootstrap"
+_SECRET_TOKEN_RE = re.compile(
+    r"(?i)(?:\bBearer\s+[A-Za-z0-9._~+/=-]{8,}|\b(?:sk|ghp|gho|ghu|ghs|ghr|xox[baprs])[-_][A-Za-z0-9_-]{8,}|\b(?:api[_-]?key|token|csrf[_-]?token|secret|password)\s*[=:]\s*[^\s,;\"']+)"
+)
+_LOCAL_HOME_PATH_RE = re.compile(r"(?:/Users/[^/\s\"']+|/home/[^/\s\"']+|[A-Za-z]:\\Users\\[^\\\s\"']+)")
 _CONVERSATION_RUN_STATE_TO_CASCADE_STATUS: dict[str, str] = {
     "RUN_STATE_IDLE": "CASCADE_RUN_STATUS_IDLE",
     "RUN_STATE_RUNNING": "CASCADE_RUN_STATUS_RUNNING",
@@ -220,6 +246,89 @@ def _state_path(args: argparse.Namespace) -> Path:
     return Path(str(args.state_dir)).expanduser().resolve() / f"{key}.json"
 
 
+def _stop_error_log_path(args: argparse.Namespace) -> Path:
+    key = hashlib.sha256(str(args.conversation_id).encode("utf-8")).hexdigest()
+    return Path(str(args.state_dir)).expanduser().resolve() / f"{key}.stop-errors.jsonl"
+
+
+def _sanitize_stop_error_summary(error: Any, *, max_chars: int = _STOP_ERROR_SUMMARY_MAX_CHARS) -> tuple[str, str]:
+    """Extract a bounded, redacted single-line diagnostic summary from a Stop hook error."""
+    error_type = type(error).__name__
+    raw = ""
+    if isinstance(error, Mapping):
+        for field in ("shortError", "modelErrorMessage", "userErrorMessage", "message", "error"):
+            candidate = error.get(field)
+            if isinstance(candidate, str) and candidate.strip():
+                raw = candidate
+                break
+            if isinstance(candidate, Mapping):
+                for nested in ("shortError", "modelErrorMessage", "userErrorMessage", "message"):
+                    nested_val = candidate.get(nested)
+                    if isinstance(nested_val, str) and nested_val.strip():
+                        raw = nested_val
+                        break
+                if raw:
+                    break
+        if not raw:
+            shallow = {
+                str(k): v
+                for k, v in error.items()
+                if str(k) != "fullError" and isinstance(v, (str, int, float, bool, type(None)))
+            }
+            raw = json.dumps(shallow, ensure_ascii=False, sort_keys=True) if shallow else "{}"
+    elif isinstance(error, str):
+        raw = error
+    elif error is not None:
+        raw = str(error)
+    compact = " ".join(raw.split())
+    redacted = _LOCAL_HOME_PATH_RE.sub("~", _SECRET_TOKEN_RE.sub("[REDACTED]", compact))
+    if len(redacted) > max_chars:
+        redacted = redacted[: max_chars - 3].rstrip() + "..."
+    return error_type, redacted
+
+
+def _record_unmatched_stop_error(
+    args: argparse.Namespace,
+    event: Mapping[str, Any],
+    *,
+    skip_reason: str,
+) -> None:
+    """Persist a bounded private diagnostic record for unmatched ERROR Stop hooks."""
+    try:
+        path = _stop_error_log_path(args)
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        error_type, error_summary = _sanitize_stop_error_summary(event.get("error"))
+        record = {
+            "recorded_at": datetime.fromtimestamp(time.time(), tz=timezone.utc).isoformat().replace("+00:00", "Z"),
+            "goal_id": str(getattr(args, "goal_id", "")),
+            "agent_id": str(getattr(args, "agent_id", "")),
+            "termination_reason": str(event.get("terminationReason") or ""),
+            "fully_idle": event.get("fullyIdle"),
+            "retryable_matched": retryable_native_error(event.get("error")),
+            "skip_reason": skip_reason,
+            "error_type": error_type,
+            "error_summary": error_summary,
+        }
+        with exclusive_file_lock(path, timeout_seconds=1.0):
+            existing: list[str] = []
+            if path.exists():
+                existing = [
+                    line for line in path.read_text(encoding="utf-8", errors="replace").splitlines() if line.strip()
+                ]
+            existing.append(json.dumps(record, ensure_ascii=False, separators=(",", ":")))
+            bounded = existing[-_MAX_STOP_ERROR_LOG_ENTRIES:]
+            temporary = path.with_suffix(".tmp")
+            with temporary.open("w", encoding="utf-8") as stream:
+                temporary.chmod(0o600)
+                stream.write("\n".join(bounded) + "\n")
+                stream.flush()
+                os.fsync(stream.fileno())
+            temporary.replace(path)
+            fsync_state_directory(path)
+    except (OSError, TimeoutError, ValueError):
+        return
+
+
 def _read_state(args: argparse.Namespace) -> dict[str, Any]:
     path = _state_path(args)
     if not path.exists():
@@ -359,12 +468,17 @@ def stop_hook(args: argparse.Namespace, event: dict[str, Any]) -> dict[str, Any]
     if (
         event.get("conversationId") != args.conversation_id
         or event.get("terminationReason") != "ERROR"
-        or event.get("fullyIdle") is not True
-        or not retryable_native_error(event.get("error"))
     ):
+        return {}
+    if event.get("fullyIdle") is not True:
+        _record_unmatched_stop_error(args, event, skip_reason="not_fully_idle")
+        return {}
+    if not retryable_native_error(event.get("error")):
+        _record_unmatched_stop_error(args, event, skip_reason="non_retryable_error")
         return {}
     text = event.get("lastUserInput")
     if not isinstance(text, str) or not text:
+        _record_unmatched_stop_error(args, event, skip_reason="missing_last_user_input")
         return {}
     deadline = time.monotonic() + AGY_STOP_HOOK_TIMEOUT_SECONDS - _STOP_REPLY_MARGIN_SECONDS
     recheck_deadline = deadline - _RETRY_STATE_LOCK_TIMEOUT_SECONDS
@@ -825,6 +939,184 @@ def _wake_reason(
     return None
 
 
+def _is_timer_wait_step(step: Mapping[str, Any]) -> bool:
+    """Return True for Antigravity schedule/swarm_wait timer steps that must not block wakes."""
+    step_type = str(step.get("type") or "")
+    if step_type in _TIMER_WAIT_STEP_TYPES:
+        return True
+    generic = step.get("generic")
+    if isinstance(generic, Mapping):
+        tool_name = str(generic.get("toolName") or generic.get("name") or "").strip().lower()
+        if tool_name in {"schedule", "swarm_wait"}:
+            return True
+        args_val = generic.get("args")
+        if isinstance(args_val, Mapping) and any(
+            key in args_val for key in ("DurationSeconds", "CronExpression", "TimerCondition")
+        ):
+            return True
+        if isinstance(args_val, str) and any(
+            token in args_val for token in ('"DurationSeconds"', '"CronExpression"', '"TimerCondition"')
+        ):
+            return True
+    task_details = step.get("taskDetails")
+    if isinstance(task_details, Mapping):
+        description = str(task_details.get("description") or "").lstrip()
+        title = str(task_details.get("title") or "").strip().lower()
+        if (
+            description.startswith(("Timer:", "Cron:"))
+            or title.endswith((" timer", " cron"))
+            or title in {"timer", "cron"}
+        ):
+            return True
+    return False
+
+
+def _step_user_input_text(step: Mapping[str, Any]) -> str | None:
+    user_input = step.get("userInput")
+    if isinstance(user_input, Mapping):
+        response = user_input.get("userResponse")
+        if isinstance(response, str) and response:
+            return response
+        items = user_input.get("items")
+        if isinstance(items, list):
+            for entry in items:
+                if isinstance(entry, Mapping) and isinstance(entry.get("text"), str) and entry["text"]:
+                    return entry["text"]
+    text = step.get("text")
+    return text if isinstance(text, str) and text else None
+
+
+def _is_cleared_non_user_visible_error_step(step: Mapping[str, Any]) -> bool:
+    """Match Antigravity's native cleared-retry error steps that need no user recovery."""
+    if step.get("status") != "CORTEX_STEP_STATUS_CLEARED":
+        return False
+    error_msg = step.get("errorMessage")
+    return not (isinstance(error_msg, Mapping) and error_msg.get("shouldShowUser") is True)
+
+
+def _step_error_anchor(index: int, step: Mapping[str, Any]) -> tuple[str, float | None]:
+    meta = step.get("metadata")
+    created_at = meta.get("createdAt") if isinstance(meta, Mapping) else step.get("created_at")
+    error_id = None
+    error_msg = step.get("errorMessage")
+    if isinstance(error_msg, Mapping):
+        nested = error_msg.get("error")
+        if isinstance(nested, Mapping) and isinstance(nested.get("errorId"), str):
+            error_id = nested["errorId"]
+    anchor = f"{index}:{error_id or created_at or ''}:{step.get('type') or ''}"
+    return anchor, _parse_iso_epoch(created_at)
+
+
+def _probe_wake_blockers(
+    args: argparse.Namespace,
+    *,
+    url: str,
+    csrf: str,
+    state: Mapping[str, Any],
+    now: float,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Inspect trajectory tail before waking to prevent Send-all stacking or active-task disruption."""
+    try:
+        local = _local_url(url)
+        payload = {"cascadeId": args.conversation_id}
+        resp = _rpc_post(
+            local, csrf, "GetCascadeTrajectory", payload, timeout=_CASCADE_SUMMARY_TIMEOUT_SECONDS,
+        )
+    except (ValueError, CodexChatAgentError, OSError):
+        return None, None
+    total, trajectory = resp.get("numTotalSteps"), resp.get("trajectory")
+    if (
+        type(total) is not int
+        or total <= 0
+        or not isinstance(trajectory, dict)
+        or trajectory.get("cascadeId") != args.conversation_id
+    ):
+        return None, None
+    start = max(0, total - _WAKE_BLOCKER_TAIL_WINDOW)
+    try:
+        steps = _rpc_post(
+            local,
+            csrf,
+            "GetCascadeTrajectorySteps",
+            {**payload, "stepOffset": start, "startIndex": start, "endIndex": total},
+            timeout=_CASCADE_SUMMARY_TIMEOUT_SECONDS,
+        ).get("steps")
+        if not isinstance(steps, list) or not steps:
+            return None, None
+        coverage_end = total if len(steps) == total - start else total
+        _, indexed, _ = _index_step_batch(steps, start, coverage_end)
+    except (ValueError, CodexChatAgentError, OSError):
+        return None, None
+    if not indexed:
+        return None, None
+
+    for idx, step in indexed:
+        step_type = step.get("type")
+        if (
+            step.get("status") in _RUNNING_STEP_STATUSES
+            and step_type not in _NOISE_TAIL_STEP_TYPES
+            and step_type not in _USER_INPUT_STEP_TYPES
+            and not _is_timer_wait_step(step)
+        ):
+            return {
+                "reason": "active_background_task",
+                "step_index": idx,
+                "step_type": str(step_type or ""),
+            }, None
+
+    tail_entry: tuple[int, Mapping[str, Any]] | None = None
+    for idx, step in reversed(indexed):
+        if step.get("type") in _NOISE_TAIL_STEP_TYPES:
+            continue
+        tail_entry = (idx, step)
+        break
+    if tail_entry is None:
+        return None, None
+
+    tail_idx, tail_step = tail_entry
+    tail_type = tail_step.get("type")
+    if tail_type in _USER_INPUT_STEP_TYPES:
+        text = _step_user_input_text(tail_step)
+        known_hashes: set[str] = set()
+        for candidate in (
+            state.get("last_woken_prompt_sha256"),
+            state.get("inflight_inbox_wake", {}).get("prompt_sha256")
+            if isinstance(state.get("inflight_inbox_wake"), Mapping)
+            else None,
+            state.get("last_confirmed_delivery", {}).get("prompt_sha256")
+            if isinstance(state.get("last_confirmed_delivery"), Mapping)
+            else None,
+        ):
+            if isinstance(candidate, str) and candidate:
+                known_hashes.add(candidate)
+        if isinstance(text, str) and (
+            text.lstrip().startswith(_LOOPX_WAKE_PREFIX)
+            or hashlib.sha256(text.encode("utf-8")).hexdigest() in known_hashes
+        ):
+            return {"reason": "queued_wake_pending", "step_index": tail_idx}, None
+
+    if (
+        (tail_type in _ERROR_STEP_TYPES or tail_step.get("status") in _ERROR_STEP_STATUSES)
+        and not _is_cleared_non_user_visible_error_step(tail_step)
+    ):
+        anchor, created_epoch = _step_error_anchor(tail_idx, tail_step)
+        if state.get("last_woken_error_anchor") == anchor:
+            return {
+                "reason": "error_tail_unrecovered",
+                "step_index": tail_idx,
+                "error_anchor": anchor,
+            }, anchor
+        if created_epoch is not None and 0.0 <= (now - created_epoch) < _ERROR_TAIL_COOLDOWN_SECONDS:
+            return {
+                "reason": "recent_error_cooldown",
+                "step_index": tail_idx,
+                "error_anchor": anchor,
+            }, anchor
+        return None, anchor
+
+    return None, None
+
+
 def heartbeat_tick(args: argparse.Namespace) -> dict[str, object]:
     """Wake an idle Antigravity conversation on LS restart, new Inbox attention, or stall."""
     endpoint = _discover_endpoint()
@@ -896,6 +1188,11 @@ def heartbeat_tick(args: argparse.Namespace) -> dict[str, object]:
 
     if route is None:
         return {"ok": True, "action": "skipped", "reason": "conversation_not_bound", "status": status}
+    blocker, tail_error_anchor = _probe_wake_blockers(
+        args, url=url, csrf=token, state=prior_state, now=now,
+    )
+    if blocker is not None:
+        return {"ok": True, "action": "skipped", "status": status, **blocker}
     pinned_args = argparse.Namespace(
         **{**vars(args), "registry": str(route.registry), "runtime_root": str(route.runtime_root)},
     )
@@ -926,7 +1223,10 @@ def heartbeat_tick(args: argparse.Namespace) -> dict[str, object]:
     wake_fields = (
         "last_woken_at", "last_wake_reason", "last_woken_modified_at",
         "last_woken_ls_pid", "last_woken_ls_start_epoch",
+        "last_woken_prompt_sha256", "last_woken_error_anchor",
+        "last_wake_reservation_id",
     )
+    wake_reservation_id = uuid4().hex
     with _state(args) as state:
         locked_now = time.time()
         # Mail can arrive while the scheduler admits an otherwise eligible restart wake.
@@ -953,11 +1253,17 @@ def heartbeat_tick(args: argparse.Namespace) -> dict[str, object]:
         state["last_woken_at"] = locked_now
         state["last_wake_reason"] = reserved_reason
         state["last_woken_modified_at"] = last_modified_epoch
+        state["last_wake_reservation_id"] = wake_reservation_id
         inbox_wake = locked_inbox_digest is not None
         if inbox_wake:
             # Exact transcript matching must distinguish consecutive bootstrap sends.
             prompt_text += f"\nHost wake attempt {uuid4().hex}\n"
         prompt_sha256 = hashlib.sha256(prompt_text.encode("utf-8")).hexdigest()
+        state["last_woken_prompt_sha256"] = prompt_sha256
+        if tail_error_anchor is not None:
+            state["last_woken_error_anchor"] = tail_error_anchor
+        else:
+            state.pop("last_woken_error_anchor", None)
         if inbox_wake:
             state["inflight_inbox_wake"] = {
                 "digest": locked_inbox_digest,
@@ -978,16 +1284,21 @@ def heartbeat_tick(args: argparse.Namespace) -> dict[str, object]:
         confirmed_unsent = _is_confirmed_unsent_error(exc)
         with _state(args) as state:
             current_inflight = state.get("inflight_inbox_wake")
-            if isinstance(current_inflight, dict) and current_inflight.get("prompt_sha256") == prompt_sha256:
-                if confirmed_unsent:
+            inflight_matches = (
+                isinstance(current_inflight, dict)
+                and current_inflight.get("prompt_sha256") == prompt_sha256
+            )
+            if confirmed_unsent:
+                if inflight_matches:
                     state.pop("inflight_inbox_wake", None)
+                if state.get("last_wake_reservation_id") == wake_reservation_id:
                     for key in wake_fields:
                         if key in prior_snapshot:
                             state[key] = prior_snapshot[key]
                         else:
                             state.pop(key, None)
-                else:
-                    current_inflight["state"] = "ambiguous"
+            elif inflight_matches:
+                current_inflight["state"] = "ambiguous"
         return {
             "ok": False,
             "action": "send_failed",

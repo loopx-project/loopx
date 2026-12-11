@@ -6,7 +6,7 @@ settlement effect is executed by this boundary.
 """
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from ..effect_program import SettlementIdentity
@@ -15,6 +15,7 @@ from ..effect_runtime import (
     effect_runtime_request_scope,
     source_number_tokens,
 )
+from ..quota.effective_action import EffectiveAction
 from .driver import _historical_route_text
 from .transaction import LoopXTurnResultKind
 from .turn_contract_generated import LoopDisposition as LoopDisposition
@@ -22,6 +23,7 @@ from .turn_contract_generated import LoopDisposition as LoopDisposition
 LOOP_CONTROLLER_DISPOSITION_SCHEMA_VERSION = "loop_turn_loop_disposition_v0"
 BOUNDED_TURN_BUDGET_SCHEMA_VERSION = "loop_bounded_turn_budget_v0"
 VALIDATED_TURN_RECEIPT_SCHEMA_VERSION = "loop_validated_turn_receipt_v0"
+DEFAULT_BOUNDED_PROGRESS_MAX_TURNS = 8
 
 
 def _controller_result(operation: str, **facts: Any) -> dict[str, Any]:
@@ -224,3 +226,99 @@ def decide_loop_disposition(
             decision=quota_decision, predecessor_turn_key=predecessor_turn_key,
             budget=budget,
         )
+
+
+def resolve_validated_progress_continuation_step(
+    *,
+    prior_executions: Sequence[Mapping[str, Any]],
+    lineage: Mapping[str, str],
+    max_turns: int = DEFAULT_BOUNDED_PROGRESS_MAX_TURNS,
+    quota_decision: Mapping[str, Any] | None = None,
+    allow_host_execution_preparation: bool = False,
+) -> int | None:
+    """Resolve the next bounded validated_progress step via the canonical TS controller.
+
+    Every prior Turn execution is qualified through ``ValidatedTurnReceipt.from_execution``
+    (TypeScript ``qualifyExecution``), bounded by ``BoundedTurnBudget``, and—when a full
+    ``quota_decision`` is supplied—checked via ``decide_loop_disposition``. Fails closed
+    (``None``) on any unqualified receipt, non-progress result, lineage mismatch, or
+    exhausted budget.
+    """
+    if not prior_executions or type(max_turns) is not int or max_turns <= 0:
+        return None
+    expected_goal = str(lineage.get("goal_id") or "")
+    expected_agent = str(lineage.get("agent_id") or "")
+    expected_todo = str(lineage.get("todo_id") or "")
+    if not (expected_goal and expected_agent and expected_todo):
+        return None
+    if len(prior_executions) >= max_turns:
+        return None
+    expected_lineage = {
+        "goal_id": expected_goal,
+        "agent_id": expected_agent,
+        "todo_id": expected_todo,
+    }
+    latest_receipt: ValidatedTurnReceipt | None = None
+    with effect_runtime_request_scope():
+        for execution in prior_executions:
+            if not isinstance(execution, Mapping):
+                return None
+            try:
+                receipt = ValidatedTurnReceipt.from_execution(execution)
+            except (ValueError, KeyError, TypeError):
+                return None
+            if receipt.result_kind is not LoopXTurnResultKind.VALIDATED_PROGRESS:
+                return None
+            if (
+                receipt.lineage.get("goal_id") != expected_goal
+                or receipt.lineage.get("agent_id") != expected_agent
+                or receipt.lineage.get("todo_id") != expected_todo
+            ):
+                return None
+            latest_receipt = receipt
+        budget = BoundedTurnBudget(
+            lineage=expected_lineage,
+            max_turns=max_turns,
+            completed_turns=len(prior_executions),
+        )
+        if budget.remaining <= 0:
+            return None
+        if quota_decision is not None and latest_receipt is not None:
+            from ..quota.turn_envelope import compose_turn_decision
+            from .codex_execution_preparation import compact_execution_preparation_request
+
+            decision_for_controller: Mapping[str, Any] = quota_decision
+            if (
+                quota_decision.get("schema_version") != "loopx_turn_envelope_v1"
+                and "contract_binding" not in quota_decision
+            ):
+                try:
+                    decision_for_controller = compose_turn_decision(dict(quota_decision))
+                except (ValueError, KeyError, TypeError):
+                    return None
+            try:
+                disposition = decide_loop_disposition(
+                    turn_receipt=latest_receipt,
+                    quota_decision=decision_for_controller,
+                    predecessor_turn_key=latest_receipt.turn_key,
+                    bounded_turn_budget=budget,
+                )
+            except (ValueError, KeyError, TypeError):
+                return None
+            if disposition.get("disposition") != LoopDisposition.RUN_NOW.value:
+                if not (
+                    allow_host_execution_preparation
+                    and disposition.get("disposition") == LoopDisposition.WAIT.value
+                    and quota_decision.get("should_run") is True
+                    and quota_decision.get("effective_action") == EffectiveAction.NORMAL_RUN.value
+                ):
+                    return None
+                prep = compact_execution_preparation_request(quota_decision)
+                if not (
+                    isinstance(prep, Mapping)
+                    and prep.get("goal_id") == expected_goal
+                    and prep.get("agent_id") == expected_agent
+                    and prep.get("todo_id") == expected_todo
+                ):
+                    return None
+    return len(prior_executions)

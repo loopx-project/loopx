@@ -18,6 +18,7 @@ import { basename, join } from 'node:path';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import type { EmittedEvent } from '../events.js';
 import { commandExists } from '../util.js';
+import { sanitizeSessionTitle } from '../session-title.js';
 import { titlePlan } from './plans.js';
 import { CODEX_ICON } from './icons.js';
 import { configDirectory, findSessionFile, quoteArg } from './session-location.js';
@@ -76,7 +77,7 @@ function codexSessionSummary(t: any): AgentSessionSummary {
   return {
     id: String(t?.id ?? ''),
     cwd: String(t?.cwd ?? ''),
-    title: (title ?? '').slice(0, 80),
+    title: sanitizeSessionTitle(title ?? ''),
     updatedAt: typeof t?.updatedAt === 'number' ? new Date(t.updatedAt * 1000).toISOString() : null,
   };
 }

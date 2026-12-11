@@ -349,3 +349,141 @@ def test_acquire_steward_task_lease_recovers_from_historical_identity_mismatch(m
             claim_args=None,
         )
     assert active_keys == ["managed-session.advancement.abc"]
+
+
+def _qualified_progress_execution(
+    *,
+    goal_id: str = "g1",
+    agent_id: str = "worker",
+    todo_id: str = "todo_1",
+    turn_key: str = "sha256:" + "a" * 64,
+    effect_id: str = "eff_1",
+    result_kind: str = "validated_progress",
+    replayed: bool = False,
+    include_settlement: bool = True,
+    scheduler_completed: bool = True,
+) -> dict[str, object]:
+    effects = (
+        {"host_invoked": False, "state_written": False, "quota_spent": False}
+        if replayed
+        else {"host_invoked": True, "state_written": True, "quota_spent": True}
+    )
+    payload: dict[str, object] = {
+        "schema_version": "loopx_turn_execution_v0",
+        "status": "committed",
+        "result_kind": result_kind,
+        "dry_run": False,
+        "replayed": replayed,
+        "quota_slot_spend_count": 1,
+        "effects": effects,
+        "scheduler": {"completed": scheduler_completed},
+        "receipt": {
+            "schema_version": "loopx_turn_receipt_validation_v0",
+            "ok": True,
+            "status": "committed",
+            "result_kind": result_kind,
+            "turn_key": turn_key,
+            "settlement_effect_id": effect_id,
+            "lineage": {
+                "goal_id": goal_id,
+                "agent_id": agent_id,
+                "todo_id": todo_id,
+            },
+        },
+    }
+    if include_settlement:
+        payload["settlement_result"] = {
+            "ok": True,
+            "receipts": [
+                {"step_kind": "validation", "effect_id": effect_id, "status": "committed"},
+                {"step_kind": "durable_writeback", "effect_id": effect_id, "status": "committed"},
+                {"step_kind": "quota_spend", "effect_id": effect_id, "status": "committed"},
+            ]
+        }
+    return payload
+
+
+def test_managed_continuation_delegates_validated_progress_chain_to_loop_controller():
+    from loopx.capabilities.native_chat.steward_monitor_turns import advancement_turn_id
+    from loopx.capabilities.native_chat.steward_turn_common import native_steward_client_id
+    from loopx.control_plane.turn_driver.loop_controller import (
+        resolve_validated_progress_continuation_step,
+    )
+
+    actor = {"goal_id": "g1", "agent_id": "worker", "session_id": "s1"}
+    todo = {"todo_id": "todo_1", "updated_at": "2026-01-01T00:00:00Z"}
+    base = advancement_turn_id(todo)
+    turns: dict[str, dict[str, object]] = {}
+
+    class _Store:
+        def turn_for_client(self, _sid, client_id):
+            return turns.get(client_id)
+
+    store = _Store()
+
+    # Initial attempt before any recorded Turn uses base operation id.
+    assert continuation._resolve_managed_advancement_operation_id(store, actor, todo, max_turns=3) == base
+
+    # After a TS-qualified committed validated_progress Turn, advances to .progress.1.
+    turns[native_steward_client_id(actor, base)] = {
+        "status": "completed",
+        "response": {"native_loopx": _qualified_progress_execution(turn_key="sha256:" + "1" * 64, effect_id="eff_1")},
+    }
+    assert continuation._resolve_managed_advancement_operation_id(store, actor, todo, max_turns=3) == f"{base}.progress.1"
+
+    # Replay-settled committed validated_progress Turn is also qualified by loop_controller.ts.
+    turns[native_steward_client_id(actor, f"{base}.progress.1")] = {
+        "status": "completed",
+        "response": {
+            "native_loopx": _qualified_progress_execution(
+                turn_key="sha256:" + "2" * 64, effect_id="eff_2", replayed=True
+            )
+        },
+    }
+    assert continuation._resolve_managed_advancement_operation_id(store, actor, todo, max_turns=3) == f"{base}.progress.2"
+
+    # Reaching bounded max_turns stops cleanly (fail-closed).
+    turns[native_steward_client_id(actor, f"{base}.progress.2")] = {
+        "status": "completed",
+        "response": {"native_loopx": _qualified_progress_execution(turn_key="sha256:" + "3" * 64, effect_id="eff_3")},
+    }
+    assert continuation._resolve_managed_advancement_operation_id(store, actor, todo, max_turns=3) is None
+
+    # Direct control-plane helper enforces TS qualifyExecution invariants (fail-closed).
+    lineage = {"goal_id": "g1", "agent_id": "worker", "todo_id": "todo_1"}
+    assert (
+        resolve_validated_progress_continuation_step(
+            prior_executions=[_qualified_progress_execution(include_settlement=False)],
+            lineage=lineage,
+            max_turns=3,
+        )
+        is None
+    )
+    assert (
+        resolve_validated_progress_continuation_step(
+            prior_executions=[_qualified_progress_execution(scheduler_completed=False)],
+            lineage=lineage,
+            max_turns=3,
+        )
+        is None
+    )
+    assert (
+        resolve_validated_progress_continuation_step(
+            prior_executions=[_qualified_progress_execution(todo_id="todo_other")],
+            lineage=lineage,
+            max_turns=3,
+        )
+        is None
+    )
+    assert (
+        resolve_validated_progress_continuation_step(
+            prior_executions=[_qualified_progress_execution(result_kind="wait")],
+            lineage=lineage,
+            max_turns=3,
+        )
+        is None
+    )
+
+    # Running turn in chain fails closed without launching a duplicate.
+    turns[native_steward_client_id(actor, f"{base}.progress.2")] = {"status": "running"}
+    assert continuation._resolve_managed_advancement_operation_id(store, actor, todo, max_turns=3) is None
