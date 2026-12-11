@@ -965,6 +965,10 @@ export function createEffectRuntimeHandlers(
       "domain_pack.external_event_ledger.verify",
       lazyHandler(() => import("./domain_pack/external_event_ledger.ts"), ({verifyExternalEventLedgerFromRuntime}) => verifyExternalEventLedgerFromRuntime),
     ],
+    [
+      "heartbeat.task_body.evaluate",
+      lazyHandler(() => import("./heartbeat/task_body_policy.ts"), ({evaluateHeartbeatTaskBody}) => evaluateHeartbeatTaskBody),
+    ],
   ]);
 }
 
