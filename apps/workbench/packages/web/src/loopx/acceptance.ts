@@ -102,6 +102,11 @@ export interface TurnGuidanceView {
   probeCandidateRef?: string | null;
   deadEndExclusions?: string[];
   budgetFeasibilityStatus?: string | null;
+  remainingWorkWindowMinutes?: number | null;
+  switchMechanismDisposition?: string | null;
+  boundedProbeStatus?: string | null;
+  boundedProbeDisposition?: string | null;
+  reversibleProbeFeasible?: boolean | null;
   plateauReason?: 'step_decay_or_non_advancing' | 'token_roi_collapsed' | null;
 }
 
@@ -333,7 +338,49 @@ function parseAcceptanceTree(raw: unknown): AcceptanceTreeView | null {
             .map(item => text(item))
             .filter((item): item is string => Boolean(item))
         : [];
-      const bfStatus = firstStalled ? text(record(firstStalled.budget_feasibility).status) : null;
+      const bf = firstStalled ? record(firstStalled.budget_feasibility) : {};
+      const bfStatus = text(bf.status);
+      const remainingWorkWindowMinutes =
+        typeof bf.remaining_work_window_minutes === 'number' && Number.isFinite(bf.remaining_work_window_minutes)
+          ? bf.remaining_work_window_minutes
+          : null;
+      const switchMechanismDisposition = text(bf.switch_mechanism_disposition);
+      const boundedProbeStatus = text(bf.bounded_probe_status);
+      const boundedProbeDisposition = text(bf.bounded_probe_disposition);
+      const reversibleProbeFeasible =
+        typeof bf.reversible_probe_feasible === 'boolean' ? bf.reversible_probe_feasible : null;
+      const rawRecommendedAction = text(tg.recommended_action) ?? '';
+      const isInfeasibleStatus =
+        bfStatus === 'deadline_infeasible' ||
+        bfStatus === 'token_infeasible' ||
+        bfStatus === 'eval_slot_infeasible';
+      const boundedProbeViable =
+        boundedProbeDisposition === 'probe_then_decide' ||
+        boundedProbeDisposition === 'viable_direct_continuation' ||
+        boundedProbeDisposition === 'upside_tail_only' ||
+        reversibleProbeFeasible === true;
+      let recommendedAction = rawRecommendedAction;
+      if (kind === 'stalled_l4_branching') {
+        if (
+          rawRecommendedAction !== 'probe_counterfactual_mechanism_before_switching' &&
+          rawRecommendedAction !== 'retain_verified_checkpoint_budget_exhausted'
+        ) {
+          if (switchMechanismDisposition === 'probe_then_decide') {
+            recommendedAction = 'probe_counterfactual_mechanism_before_switching';
+          } else if (
+            switchMechanismDisposition === 'reject_infeasible' ||
+            switchMechanismDisposition === 'dominated_by_baseline' ||
+            isInfeasibleStatus
+          ) {
+            recommendedAction = boundedProbeViable
+              ? 'probe_counterfactual_mechanism_before_switching'
+              : 'retain_verified_checkpoint_budget_exhausted';
+          } else {
+            recommendedAction =
+              rawRecommendedAction || 'branch_counterfactual_architecture_from_best_checkpoint';
+          }
+        }
+      }
       const prRaw = firstStalled?.plateau_reason;
       const plateauReason =
         prRaw === 'step_decay_or_non_advancing' || prRaw === 'token_roi_collapsed'
@@ -341,7 +388,7 @@ function parseAcceptanceTree(raw: unknown): AcceptanceTreeView | null {
           : null;
       turnGuidance = {
         kind,
-        recommendedAction: text(tg.recommended_action) ?? '',
+        recommendedAction,
         failingGateIds: list(tg.failing_gates)
           .map(item => text(record(item).id))
           .filter((id): id is string => Boolean(id)),
@@ -349,6 +396,11 @@ function parseAcceptanceTree(raw: unknown): AcceptanceTreeView | null {
         probeCandidateRef: noiseLimited.length > 0 ? text(noiseLimited[0]!.probe_candidate_ref) : null,
         deadEndExclusions,
         budgetFeasibilityStatus: bfStatus,
+        remainingWorkWindowMinutes,
+        switchMechanismDisposition,
+        boundedProbeStatus,
+        boundedProbeDisposition,
+        reversibleProbeFeasible,
         plateauReason,
       };
     }

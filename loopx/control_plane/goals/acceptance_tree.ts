@@ -2736,11 +2736,19 @@ export function readGoalAcceptanceTree(
 export const ACCEPTANCE_TREE_TURN_GUIDANCE_SCHEMA =
   "acceptance_tree_turn_guidance_v0" as const;
 
+export type StalledL4RecommendedAction =
+  | "branch_counterfactual_architecture_from_best_checkpoint"
+  | "probe_counterfactual_mechanism_before_switching"
+  | "retain_verified_checkpoint_budget_exhausted";
+
 export interface StalledMetricBudgetFeasibility extends JsonObject {
   status: RouteFeasibilityStatus | "unknown_budget_bounds";
   remaining_work_window_minutes: number | null;
   switch_mechanism_disposition: RouteDisposition | null;
+  bounded_probe_status: RouteFeasibilityStatus | "unknown_budget_bounds";
+  bounded_probe_disposition: RouteDisposition | null;
   reversible_probe_feasible: boolean | null;
+  recommended_action: StalledL4RecommendedAction;
 }
 
 export interface AcceptanceTreeTurnGuidance extends JsonObject {
@@ -2753,7 +2761,7 @@ export interface AcceptanceTreeTurnGuidance extends JsonObject {
   recommended_action:
     | "repair_prerequisite_gates_before_metric_optimization"
     | "verify_micro_gain_with_paired_abba"
-    | "branch_counterfactual_architecture_from_best_checkpoint"
+    | StalledL4RecommendedAction
     | "continue_within_strict_bounds_pending_owner_gate";
   failing_gates: Array<{
     id: string;
@@ -2888,6 +2896,38 @@ function collectPostCheckpointDeadEnds(
   };
 }
 
+const VIABLE_ROUTE_DISPOSITIONS: ReadonlySet<RouteDisposition> = new Set([
+  "probe_then_decide",
+  "viable_direct_continuation",
+  "upside_tail_only",
+]);
+
+function resolveStalledMetricBudgetAction(params: {
+  readonly status: RouteFeasibilityStatus | "unknown_budget_bounds";
+  readonly switchDisposition: RouteDisposition | null;
+  readonly boundedProbeDisposition: RouteDisposition | null;
+}): StalledL4RecommendedAction {
+  if (params.status === "unknown_budget_bounds" || params.switchDisposition === null) {
+    return "branch_counterfactual_architecture_from_best_checkpoint";
+  }
+  if (
+    params.switchDisposition === "viable_direct_continuation" ||
+    params.switchDisposition === "upside_tail_only"
+  ) {
+    return "branch_counterfactual_architecture_from_best_checkpoint";
+  }
+  if (params.switchDisposition === "probe_then_decide") {
+    return "probe_counterfactual_mechanism_before_switching";
+  }
+  if (
+    params.boundedProbeDisposition !== null &&
+    VIABLE_ROUTE_DISPOSITIONS.has(params.boundedProbeDisposition)
+  ) {
+    return "probe_counterfactual_mechanism_before_switching";
+  }
+  return "retain_verified_checkpoint_budget_exhausted";
+}
+
 function projectMetricBudgetFeasibility(
   metric: MetricNode,
   envelope: AcceptanceTreeBudgetEnvelope | null,
@@ -2902,7 +2942,10 @@ function projectMetricBudgetFeasibility(
       status: "unknown_budget_bounds",
       remaining_work_window_minutes: null,
       switch_mechanism_disposition: null,
+      bounded_probe_status: "unknown_budget_bounds",
+      bounded_probe_disposition: null,
       reversible_probe_feasible: null,
+      recommended_action: "branch_counterfactual_architecture_from_best_checkpoint",
     };
   }
   const evalDurationMinutes =
@@ -2914,6 +2957,7 @@ function projectMetricBudgetFeasibility(
   const evalTokens =
     envelope.eval_tokens !== undefined ? envelope.eval_tokens : stats.observedEvalTokens;
   const probeMinutes = Math.max(0.5, evalDurationMinutes);
+  const probeImplMinutes = Math.max(0.5, evalDurationMinutes * 0.5);
   const switchImplMinutes = Math.max(1, 2 * evalDurationMinutes);
   const stalledGain = Math.max(0, stats.latestPositiveStalledGain);
   const targetGain =
@@ -2970,7 +3014,7 @@ function projectMetricBudgetFeasibility(
         summary: "Run bounded reversible mechanism probe before full switch",
         kind: "bounded_probe",
         probe_minutes: probeMinutes,
-        implementation_minutes: evalDurationMinutes,
+        implementation_minutes: probeImplMinutes,
         expected_tokens: stats.observedEvalTokens,
         requires_authoritative_eval: true,
         expected_gain_min: 0,
@@ -2981,12 +3025,20 @@ function projectMetricBudgetFeasibility(
   });
   const switchRoute = plan.candidate_routes[0]!;
   const probeRoute = plan.candidate_routes[1]!;
+  const recommendedAction = resolveStalledMetricBudgetAction({
+    status: switchRoute.feasibility_status,
+    switchDisposition: switchRoute.recommended_disposition,
+    boundedProbeDisposition: probeRoute.recommended_disposition,
+  });
   return {
     status: switchRoute.feasibility_status,
     remaining_work_window_minutes: plan.confirmation.remaining_work_window_minutes,
     switch_mechanism_disposition: switchRoute.recommended_disposition,
+    bounded_probe_status: probeRoute.feasibility_status,
+    bounded_probe_disposition: probeRoute.recommended_disposition,
     reversible_probe_feasible:
       switchRoute.reversible_probe_window_feasible || probeRoute.reversible_probe_window_feasible,
+    recommended_action: recommendedAction,
   };
 }
 
@@ -3082,10 +3134,25 @@ export function projectAcceptanceTreeTurnGuidance(
           budget_feasibility: projectMetricBudgetFeasibility(m, budgetEnvelope, stats),
         };
       });
+    const recommendedAction: StalledL4RecommendedAction =
+      stalledMetrics.length === 0 ||
+      stalledMetrics.some(
+        (m) =>
+          m.budget_feasibility.recommended_action ===
+          "branch_counterfactual_architecture_from_best_checkpoint",
+      )
+        ? "branch_counterfactual_architecture_from_best_checkpoint"
+        : stalledMetrics.some(
+              (m) =>
+                m.budget_feasibility.recommended_action ===
+                "probe_counterfactual_mechanism_before_switching",
+            )
+          ? "probe_counterfactual_mechanism_before_switching"
+          : "retain_verified_checkpoint_budget_exhausted";
     return {
       schema_version: ACCEPTANCE_TREE_TURN_GUIDANCE_SCHEMA,
       kind: "stalled_l4_branching",
-      recommended_action: "branch_counterfactual_architecture_from_best_checkpoint",
+      recommended_action: recommendedAction,
       failing_gates: [],
       stalled_metrics: stalledMetrics,
       pending_owner_gate: null,

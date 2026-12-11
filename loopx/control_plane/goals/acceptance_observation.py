@@ -76,6 +76,40 @@ def _resolve_attached_contract(item: dict[str, Any], asset: dict[str, Any]) -> d
     return None
 
 
+_INFEASIBLE_BUDGET_STATUSES = frozenset(
+    {"deadline_infeasible", "token_infeasible", "eval_slot_infeasible"}
+)
+_VIABLE_ROUTE_DISPOSITIONS = frozenset(
+    {"probe_then_decide", "viable_direct_continuation", "upside_tail_only"}
+)
+
+
+def _resolve_l4_guidance_action(
+    guidance: dict[str, Any], budget_feasibility: dict[str, Any]
+) -> str:
+    rec = _text(guidance.get("recommended_action"))
+    if rec in {
+        "probe_counterfactual_mechanism_before_switching",
+        "retain_verified_checkpoint_budget_exhausted",
+    }:
+        return rec
+    status = _text(budget_feasibility.get("status"))
+    sw_disp = _text(budget_feasibility.get("switch_mechanism_disposition"))
+    probe_disp = _text(budget_feasibility.get("bounded_probe_disposition"))
+    if sw_disp == "probe_then_decide":
+        return "probe_counterfactual_mechanism_before_switching"
+    if sw_disp in {"reject_infeasible", "dominated_by_baseline"} or (
+        status in _INFEASIBLE_BUDGET_STATUSES
+    ):
+        if (
+            probe_disp in _VIABLE_ROUTE_DISPOSITIONS
+            or budget_feasibility.get("reversible_probe_feasible") is True
+        ):
+            return "probe_counterfactual_mechanism_before_switching"
+        return "retain_verified_checkpoint_budget_exhausted"
+    return "branch_counterfactual_architecture_from_best_checkpoint"
+
+
 def _append_tree_guidance_observations(
     acceptance_contract: dict[str, Any] | None,
     gaps: list[dict[str, Any]],
@@ -107,20 +141,54 @@ def _append_tree_guidance_observations(
         best_ref = _text(first_sm.get("best_candidate_ref")) or "best_checkpoint"
         plateau_reason = _text(first_sm.get("plateau_reason"))
         dead_ends = [d for d in (_text(x) for x in _strings(first_sm.get("dead_end_exclusions"))) if d]
-        bf_status = _text(_dict(first_sm.get("budget_feasibility")).get("status"))
+        bf = _dict(first_sm.get("budget_feasibility"))
+        bf_status = _text(bf.get("status"))
+        l4_action = _resolve_l4_guidance_action(guidance, bf)
         reason_text = (
             "Marginal Token-ROI collapsed below self-calibrated step floor"
             if plateau_reason == "token_roi_collapsed"
             else "Metric trajectory reached a noise-cleared self-calibrated plateau"
         )
-        hint_parts = [f"Branch a counterfactual architecture family from verified checkpoint {best_ref}"]
-        if dead_ends:
-            hint_parts.append(f"exclude dead-end candidates ({', '.join(dead_ends[:4])})")
-        if bf_status and bf_status != "unknown_budget_bounds":
-            hint_parts.append(f"budget feasibility: {bf_status}")
+        if l4_action == "retain_verified_checkpoint_budget_exhausted":
+            reason_code = "l4_branching_budget_infeasible"
+            hint_parts = [
+                f"Retain verified checkpoint {best_ref} and stop unconfirmable mechanism branching"
+            ]
+            if bf_status and bf_status != "unknown_budget_bounds":
+                hint_parts.append(f"budget feasibility: {bf_status}")
+            work_window = bf.get("remaining_work_window_minutes")
+            if isinstance(work_window, (int, float)) and not isinstance(work_window, bool):
+                hint_parts.append(f"remaining work window: {work_window:g}m")
+            if dead_ends:
+                hint_parts.append(f"recorded dead-ends ({', '.join(dead_ends[:4])})")
+        elif l4_action == "probe_counterfactual_mechanism_before_switching":
+            reason_code = "l4_bounded_probe_recommended"
+            if bf_status in _INFEASIBLE_BUDGET_STATUSES:
+                hint_parts = [
+                    f"Full mechanism switch exceeds remaining budget ({bf_status}); run a bounded diagnostic probe from verified checkpoint {best_ref}"
+                ]
+            else:
+                hint_parts = [
+                    f"Run a reversible diagnostic probe from verified checkpoint {best_ref} before committing to a counterfactual mechanism switch"
+                ]
+            if dead_ends:
+                hint_parts.append(f"exclude dead-end candidates ({', '.join(dead_ends[:4])})")
+            if (
+                bf_status
+                and bf_status != "unknown_budget_bounds"
+                and bf_status not in _INFEASIBLE_BUDGET_STATUSES
+            ):
+                hint_parts.append(f"budget feasibility: {bf_status}")
+        else:
+            reason_code = "l4_counterfactual_branching_recommended"
+            hint_parts = [f"Branch a counterfactual architecture family from verified checkpoint {best_ref}"]
+            if dead_ends:
+                hint_parts.append(f"exclude dead-end candidates ({', '.join(dead_ends[:4])})")
+            if bf_status and bf_status != "unknown_budget_bounds":
+                hint_parts.append(f"budget feasibility: {bf_status}")
         gaps.append({
             "kind": "acceptance_tree_l4_stall", "owner": None, "observed_at": None,
-            "source": "acceptance_tree", "reason_code": "l4_counterfactual_branching_recommended",
+            "source": "acceptance_tree", "reason_code": reason_code,
             "reason": _text(reason_text),
             "resolution_hint": _text("; ".join(hint_parts)),
             "evidence_required": None,

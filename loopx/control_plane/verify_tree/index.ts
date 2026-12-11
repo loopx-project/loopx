@@ -137,5 +137,6 @@ export {
   type MetricRatchetState,
   type MetricRunnerStrategy,
   type MetricTrajectoryPoint,
+  type StalledL4RecommendedAction,
   type StalledMetricBudgetFeasibility,
 } from "../goals/acceptance_tree.ts";

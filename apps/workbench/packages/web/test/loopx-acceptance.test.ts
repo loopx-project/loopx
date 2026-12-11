@@ -1881,3 +1881,143 @@ test('GoalAcceptance renders noise_limited_micro_gains paired ABBA repeat guidan
     globalThis.fetch = saved;
   }
 });
+
+test('GoalAcceptance honors L4 plateau budget dispositions across ample probe, fallback bounded probe, deadline-infeasible stop, and unknown budget branching', async () => {
+  const { t } = await import('../src/i18n/index.js');
+  const saved = globalThis.fetch;
+  let renderer: ReactTestRenderer | undefined;
+  let currentTree: Record<string, unknown> = {};
+
+  const buildStalledTree = (
+    recommendedAction: string,
+    budgetFeasibility: Record<string, unknown>,
+  ) => ({
+    ...rawQuantitativeTree,
+    pending_owner_gate: null,
+    milestone_status: 'stalled_l4_branching',
+    capability_profile: {
+      ...rawQuantitativeTree.capability_profile,
+      l4_stall_branching_active: true,
+    },
+    turn_guidance: {
+      schema_version: 'acceptance_tree_turn_guidance_v0',
+      kind: 'stalled_l4_branching',
+      recommended_action: recommendedAction,
+      failing_gates: [],
+      stalled_metrics: [
+        {
+          id: 'metric.latency',
+          metric: 'latency_ms',
+          unit: 'ms',
+          best_value: 11.6,
+          best_candidate_ref: 'cand-best-v3',
+          consecutive_stall_count: 2,
+          plateau_reason: 'step_decay_or_non_advancing',
+          dead_end_exclusions: ['cand-tweak-a', 'cand-tweak-b'],
+          budget_feasibility: budgetFeasibility,
+        },
+      ],
+      pending_owner_gate: null,
+    },
+  });
+
+  globalThis.fetch = async (input) => {
+    const url = String(input);
+    if (url.includes('goal-acceptance')) {
+      const gid = new URL(url, 'http://localhost').searchParams.get('goal_id') ?? 'g-budget';
+      return Response.json({
+        ok: true,
+        goal_id: gid,
+        provider_revision: 'rev-budget-1',
+        goal_acceptance_contract: { acceptance_tree: currentTree },
+      });
+    }
+    return Response.json({ proposals: [] });
+  };
+
+  const makeGoal = (id: string): LoopxGoal => ({
+    goalId: id,
+    title: 'Budgeted Plateau Goal',
+    status: 'active',
+    activationState: 'active',
+    objective: 'Optimize latency < 15ms',
+    parentId: null,
+    agents: [],
+    lifecyclePhase: null,
+    updatedAt: null,
+  });
+
+  try {
+    // 1. Ample 45m budget (probe_then_decide): recommends reversible probe before full switch
+    currentTree = buildStalledTree('probe_counterfactual_mechanism_before_switching', {
+      status: 'feasible',
+      remaining_work_window_minutes: 40,
+      switch_mechanism_disposition: 'probe_then_decide',
+      bounded_probe_status: 'feasible',
+      bounded_probe_disposition: 'probe_then_decide',
+      reversible_probe_feasible: true,
+    });
+    await act(async () => {
+      renderer = create(React.createElement(GoalAcceptance, { token: 'tok', goal: makeGoal('g-budget-ample') }));
+      await tick();
+    });
+    let cardText = JSON.stringify(renderer!.toJSON());
+    assert.ok(cardText.includes(t('loopx.accept.tree.badgeL4Probe')));
+    assert.ok(cardText.includes(t('loopx.accept.tree.guidanceL4Probe', 'cand-best-v3')));
+
+    // 2. Intermediate budget: full switch deadline_infeasible, smaller bounded probe feasible
+    currentTree = buildStalledTree('probe_counterfactual_mechanism_before_switching', {
+      status: 'deadline_infeasible',
+      remaining_work_window_minutes: 9,
+      switch_mechanism_disposition: 'reject_infeasible',
+      bounded_probe_status: 'feasible',
+      bounded_probe_disposition: 'viable_direct_continuation',
+      reversible_probe_feasible: false,
+    });
+    await act(async () => {
+      renderer!.update(React.createElement(GoalAcceptance, { token: 'tok', goal: makeGoal('g-budget-fallback') }));
+      await tick();
+    });
+    cardText = JSON.stringify(renderer!.toJSON());
+    assert.ok(cardText.includes(t('loopx.accept.tree.guidanceL4FallbackProbe', 'cand-best-v3', 'deadline_infeasible')));
+
+    // 3. Exhausted 6m budget with 5m eval (1m work window, probe=false): stops unconfirmable branching and retains checkpoint
+    // even if a legacy payload still carried recommended_action='branch_counterfactual_architecture_from_best_checkpoint'!
+    currentTree = buildStalledTree('branch_counterfactual_architecture_from_best_checkpoint', {
+      status: 'deadline_infeasible',
+      remaining_work_window_minutes: 1,
+      switch_mechanism_disposition: 'reject_infeasible',
+      bounded_probe_status: 'deadline_infeasible',
+      bounded_probe_disposition: 'reject_infeasible',
+      reversible_probe_feasible: false,
+    });
+    await act(async () => {
+      renderer!.update(React.createElement(GoalAcceptance, { token: 'tok', goal: makeGoal('g-budget-stop') }));
+      await tick();
+    });
+    cardText = JSON.stringify(renderer!.toJSON());
+    assert.ok(cardText.includes(t('loopx.accept.tree.badgeL4BudgetHold')));
+    assert.ok(cardText.includes(t('loopx.accept.tree.guidanceL4BudgetStop', 'cand-best-v3', 'deadline_infeasible')));
+    assert.equal(cardText.includes(t('loopx.accept.tree.guidanceL4', 'cand-best-v3')), false);
+
+    // 4. Unknown budget bounds: recommends counterfactual architecture branching
+    currentTree = buildStalledTree('branch_counterfactual_architecture_from_best_checkpoint', {
+      status: 'unknown_budget_bounds',
+      remaining_work_window_minutes: null,
+      switch_mechanism_disposition: null,
+      bounded_probe_status: 'unknown_budget_bounds',
+      bounded_probe_disposition: null,
+      reversible_probe_feasible: null,
+    });
+    await act(async () => {
+      renderer!.update(React.createElement(GoalAcceptance, { token: 'tok', goal: makeGoal('g-budget-unknown') }));
+      await tick();
+    });
+    cardText = JSON.stringify(renderer!.toJSON());
+    assert.ok(cardText.includes(t('loopx.accept.tree.badgeL4')));
+    assert.ok(cardText.includes(t('loopx.accept.tree.guidanceL4', 'cand-best-v3')));
+  } finally {
+    await act(async () => renderer?.unmount());
+    globalThis.fetch = saved;
+  }
+});
