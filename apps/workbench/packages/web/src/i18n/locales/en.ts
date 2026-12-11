@@ -3308,6 +3308,8 @@ export const en: Messages = {
   'loopx.reports.downloadMarkdown': 'Download Markdown',
   'loopx.reports.downloadFailed': 'The download could not start. Please retry.',
   'loopx.reports.title': 'Report reviews',
+  'loopx.reports.linkUnavailable': 'The linked report was not found in this source. Refresh to retry, or return to the list to choose another report.',
+  'loopx.reports.machineUnavailable': 'This machine is unavailable. Refresh after reconnecting to read this report.',
   'loopx.reports.refresh': 'Refresh',
   'loopx.reports.loading': 'Loading report review queue…',
   'loopx.reports.empty': 'No frozen report reviews for this Goal yet.',
