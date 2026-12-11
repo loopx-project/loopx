@@ -351,6 +351,88 @@ def test_acquire_steward_task_lease_recovers_from_historical_identity_mismatch(m
     assert active_keys == ["managed-session.advancement.abc"]
 
 
+def test_acquire_steward_task_lease_renews_same_agent_active_lease_and_rejects_peer(monkeypatch):
+    import pytest
+
+    from loopx.capabilities.native_chat import steward_commands
+
+    calls: list[list[str]] = []
+
+    def fake_same_owner(_controller, argv, **_kwargs):
+        calls.append(list(argv))
+        if argv[:2] == ["task-lease", "inspect"]:
+            return {
+                "ok": True,
+                "active": True,
+                "lease": {
+                    "version": 2,
+                    "lease_epoch": 2,
+                    "idempotency_key": "claim-6c8d6cca",
+                    "owner": "worker",
+                    "status": "active",
+                },
+            }
+        assert argv[:2] == ["task-lease", "renew"]
+        assert argv[argv.index("--owner") + 1] == "worker"
+        assert argv[argv.index("--idempotency-key") + 1] == "claim-6c8d6cca"
+        assert argv[argv.index("--expected-version") + 1] == "2"
+        return {
+            "ok": True,
+            "lease": {
+                "version": 3,
+                "lease_epoch": 2,
+                "idempotency_key": "claim-6c8d6cca",
+                "owner": "worker",
+                "status": "active",
+            },
+        }
+
+    monkeypatch.setattr(steward_commands, "native_command", fake_same_owner)
+    request = {
+        "actor": {"goal_id": "g1", "agent_id": "worker"},
+        "todo_id": "todo_1",
+        "turn_instance_id": "managed-session.advancement.next",
+    }
+    renewed = steward_commands.acquire_steward_task_lease(
+        Mock(),
+        request,
+        "turn-101",
+        recovery=False,
+        admission_retry=False,
+        claim_args=None,
+    )
+    assert renewed["version"] == 3
+    assert renewed["idempotency_key"] == "claim-6c8d6cca"
+    assert [c[:2] for c in calls] == [["task-lease", "inspect"], ["task-lease", "renew"]]
+
+    # Active lease owned by another peer must still attempt acquire and fail closed.
+    peer_calls: list[list[str]] = []
+
+    def fake_peer_owner(_controller, argv, **_kwargs):
+        peer_calls.append(list(argv))
+        if argv[:2] == ["task-lease", "inspect"]:
+            return {
+                "ok": True,
+                "active": True,
+                "lease": {"version": 2, "idempotency_key": "claim-peer", "owner": "peer-agent", "status": "active"},
+            }
+        raise steward_commands.NativeStewardCommandError(
+            {"ok": False, "error_code": "todo_lease_conflict", "error": "todo_lease_conflict"}
+        )
+
+    monkeypatch.setattr(steward_commands, "native_command", fake_peer_owner)
+    with pytest.raises(steward_commands.NativeStewardCommandError):
+        steward_commands.acquire_steward_task_lease(
+            Mock(),
+            request,
+            "turn-102",
+            recovery=False,
+            admission_retry=False,
+            claim_args=None,
+        )
+    assert [c[:2] for c in peer_calls] == [["task-lease", "inspect"], ["task-lease", "acquire"]]
+
+
 def _qualified_progress_execution(
     *,
     goal_id: str = "g1",

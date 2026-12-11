@@ -173,6 +173,38 @@ def native_command(
     return result
 
 
+def _renew_same_agent_active_lease(
+    controller: Any,
+    *,
+    todo_args: list[str],
+    owner: str,
+    retained: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Renew the calling agent's own active hard-lease instead of self-conflicting."""
+    existing_key = str(retained.get("idempotency_key") or "").strip()
+    if not existing_key:
+        raise ValueError("active task lease is missing its idempotency_key")
+    renewed = native_command(
+        controller,
+        [
+            "task-lease",
+            "renew",
+            *todo_args,
+            "--owner",
+            owner,
+            "--idempotency-key",
+            existing_key,
+            "--ttl-seconds",
+            "3600",
+            "--expected-version",
+            str(retained["version"]),
+        ],
+    ).get("lease")
+    if not isinstance(renewed, dict):
+        raise ValueError("native task lease renew did not return a lease")
+    return renewed
+
+
 def acquire_steward_task_lease(
     controller: Any,
     request: Mapping[str, Any],
@@ -206,6 +238,19 @@ def acquire_steward_task_lease(
                 or retained.get("idempotency_key") != request["turn_instance_id"]):
             raise ValueError("the original report launch lease is no longer active")
         return retained
+    if (
+        not recovery
+        and not request.get("resume_turn_key")
+        and observed.get("active") is True
+        and isinstance(retained, dict)
+        and retained.get("owner") == actor["agent_id"]
+    ):
+        return _renew_same_agent_active_lease(
+            controller,
+            todo_args=todo_args,
+            owner=str(actor["agent_id"]),
+            retained=retained,
+        )
 
     version = retained["version"] if retained else 0
     suffix = (".validation-recovery." + str(version) if recovery else
