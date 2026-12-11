@@ -1,6 +1,8 @@
 """Verify legacy dashboard path resolution across deprecation migration states."""
 from __future__ import annotations
 
+import json
+import re
 from pathlib import Path
 
 from tests.legacy_dashboard_paths import (
@@ -10,6 +12,12 @@ from tests.legacy_dashboard_paths import (
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+_SMOKE_SOURCE_RE = re.compile(
+    r"(?<![A-Za-z0-9_./-])(smoke/[A-Za-z0-9_./-]+\.(?:[mc]?js|tsx?|py|html))"
+)
+_EXAMPLE_SOURCE_RE = re.compile(
+    r"(?<![A-Za-z0-9_./-])(\.\./\.\./examples/[A-Za-z0-9_./-]+\.(?:[mc]?js|py))"
+)
 
 
 def test_legacy_dashboard_paths_prefers_deprecated_manifest(tmp_path: Path) -> None:
@@ -34,3 +42,31 @@ def test_legacy_dashboard_paths_falls_back_to_original_location(tmp_path: Path) 
 def test_legacy_dashboard_paths_resolves_current_checkout() -> None:
     resolved = legacy_dashboard_dir(REPO_ROOT)
     assert (resolved / "package.json").is_file()
+
+
+def test_legacy_dashboard_package_scripts_target_existing_files() -> None:
+    dashboard_dir = legacy_dashboard_dir(REPO_ROOT)
+    package_json = json.loads((dashboard_dir / "package.json").read_text(encoding="utf-8"))
+    scripts = package_json.get("scripts", {})
+    assert isinstance(scripts, dict) and scripts
+
+    missing: list[str] = []
+    for name, command in sorted(scripts.items()):
+        assert isinstance(command, str)
+        for rel in _SMOKE_SOURCE_RE.findall(command):
+            if not (dashboard_dir / rel).is_file():
+                missing.append(f"{name}: {rel}")
+        for rel in _EXAMPLE_SOURCE_RE.findall(command):
+            if not (dashboard_dir / rel).resolve().is_file():
+                missing.append(f"{name}: {rel}")
+
+    assert not missing, f"dangling legacy dashboard package scripts: {missing}"
+
+
+def test_legacy_dashboard_doc_referenced_smoke_assets_exist() -> None:
+    dashboard_dir = legacy_dashboard_dir(REPO_ROOT)
+    for rel in (
+        "smoke/assets/todo-lifecycle/before-deferred.png",
+        "smoke/assets/todo-lifecycle/after-deferred.png",
+    ):
+        assert (dashboard_dir / rel).is_file(), f"missing doc-referenced asset: {rel}"
