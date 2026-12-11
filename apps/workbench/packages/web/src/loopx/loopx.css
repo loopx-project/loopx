@@ -226,10 +226,53 @@
 .goal-accept-chip.is-stale, .goal-accept-chip.is-partial { background: #fbf0d8; color: #8a5a00; }
 .goal-accept-plan { margin: 14px 0; padding: 12px 14px; border: 1px solid var(--border); border-radius: 10px; }
 .goal-accept-plan h3 { margin-top: 0; }
-.goal-accept-actions { display: flex; gap: 8px; margin-top: 10px; }
+.goal-accept-actions { display: flex; gap: 8px; margin-top: 10px; flex-wrap: wrap; }
 .goal-accept-gap { padding: 8px 0; border-top: 1px solid var(--border); }
+.acceptance-tree-card { display: grid; gap: 10px; margin: 12px 0; padding: 12px 14px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); min-width: 0; }
+.acceptance-tree-card.is-compact { margin: 8px 0; padding: 10px 12px; }
+.acceptance-tree-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.acceptance-tree-escalations { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.acceptance-tree-metric { display: grid; gap: 6px; padding-top: 6px; border-top: 1px solid var(--border); min-width: 0; }
+.acceptance-tree-metric-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; flex-wrap: wrap; font-size: 12.5px; }
+.acceptance-tree-metric-title, .acceptance-tree-metric-stats { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.acceptance-tree-metric-stats { color: var(--muted); font-variant-numeric: tabular-nums; }
+.acceptance-tree-metric-stats strong { color: var(--text); }
+.acceptance-tree-curve { width: 100%; height: auto; max-height: 120px; display: block; overflow: visible; }
+.acceptance-tree-curve .curve-axis { stroke: var(--border); stroke-width: 1; }
+.acceptance-tree-curve .curve-baseline { stroke: var(--muted); stroke-width: 1; stroke-dasharray: 4 3; opacity: 0.65; }
+.acceptance-tree-curve .curve-ratchet { stroke: var(--text); stroke-width: 2; }
+.acceptance-tree-curve .curve-point.is-promoted { fill: var(--text); }
+.acceptance-tree-curve .curve-point.is-regressed { fill: var(--muted); opacity: 0.55; }
+.acceptance-tree-curve .curve-point.is-diagnostic_only { fill: var(--bg, #fff); stroke: #8a5a00; stroke-width: 1.8; }
+.acceptance-tree-m1-note { margin: 0; font-size: 12px; color: #8a5a00; }
+.acceptance-tree-gates { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; min-width: 0; }
+.acceptance-tree-gates li { display: flex; align-items: baseline; flex-wrap: wrap; gap: 6px 8px; font-size: 13px; padding: 3px 0; min-width: 0; overflow-wrap: anywhere; }
+.acceptance-tree-gates li small { flex-basis: 100%; color: #a1281f; font-family: var(--mono); font-size: 11.5px; }
+.acceptance-tree-owner-gate { display: grid; gap: 6px; padding: 10px 12px; border: 1px solid #d9a441; border-radius: var(--radius-sm); background: var(--bg); }
+.acceptance-tree-owner-gate ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; font-size: 12.5px; }
+.acceptance-tree-owner-gate li { display: flex; flex-wrap: wrap; gap: 6px; }
+.verify-tree-packs { display: grid; gap: 8px; min-width: 0; }
+.verify-tree-pack-node { border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 8px 10px; background: var(--bg); min-width: 0; }
+.verify-tree-pack-summary { cursor: pointer; display: grid; gap: 4px; min-width: 0; }
+.verify-tree-pack-head { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 6px 8px; min-width: 0; }
+.verify-tree-pack-desc { color: var(--muted); font-size: 12px; }
+.verify-tree-domain-list { display: grid; gap: 6px; margin-top: 8px; padding-inline-start: 10px; border-inline-start: 2px solid var(--border); min-width: 0; }
+.verify-tree-domain-node > summary { cursor: pointer; display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12.5px; padding: 2px 0; }
+.verify-tree-domain-node > summary span { color: var(--muted); font-variant-numeric: tabular-nums; }
+.verify-tree-suite-list { list-style: none; margin: 4px 0 0; padding: 0; display: grid; gap: 3px; min-width: 0; }
+.verify-tree-suite-list li { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; font-size: 12px; padding: 2px 0; min-width: 0; overflow-wrap: anywhere; }
+.verify-tree-suite-lines { color: var(--muted); font-size: 11.5px; font-variant-numeric: tabular-nums; margin-inline-start: auto; }
 .goal-accept-gap p { margin: 2px 0; }
 .goal-accept-objective { margin: 10px 0 2px; font-weight: 600; }
+.goal-protocol-diagnostics { margin-top: 6px; padding-top: 6px; border-top: 1px dashed var(--border); font-size: 12px; color: var(--muted); }
+.goal-protocol-diagnostics > summary { cursor: pointer; font-weight: 500; color: var(--muted); user-select: none; }
+.goal-protocol-diagnostics dl { margin: 6px 0 0; display: grid; gap: 4px; }
+.goal-protocol-diagnostics dl div { display: flex; flex-wrap: wrap; gap: 6px 8px; align-items: baseline; }
+.goal-protocol-diagnostics dt { color: var(--muted); }
+.goal-protocol-diagnostics dd { margin: 0; color: var(--text); overflow-wrap: anywhere; }
+.goal-research-fidelity { margin: 0 0 12px; padding: 8px 12px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); }
+.goal-research-fidelity > summary { cursor: pointer; font-size: 12.5px; color: var(--muted); font-weight: 500; }
+.goal-research-fidelity[open] > summary { margin-bottom: 8px; color: var(--text); }
 
 /* Goal files tab */
 .goal-files { display: grid; gap: 28px; }

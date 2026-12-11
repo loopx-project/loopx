@@ -72,6 +72,10 @@ function sqliteErrorCode(error: unknown): number | null {
   return code === "ERR_SQLITE_ERROR" && typeof errcode === "number" ? errcode : null;
 }
 
+export function isPeerMailboxBusy(error: unknown): boolean {
+  return ((sqliteErrorCode(error) ?? 0) & 0xff) === SQLITE_BUSY;
+}
+
 function rethrowMailboxError(error: unknown, opening = false): never {
   const code = (sqliteErrorCode(error) ?? 0) & 0xff;
   if (code === SQLITE_CORRUPT || code === SQLITE_NOTADB) {

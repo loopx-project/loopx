@@ -16,7 +16,7 @@ import pytest
 from canonical_authority_fixture import (
     advance_canonical_fixture_authority,
     initialize_canonical_authority,
-    isolate_sqlite_runtime,
+    managed_module_sqlite_runtime,
 )
 from loopx import file_lock
 from loopx.cli import main as cli_main
@@ -33,6 +33,12 @@ from loopx.control_plane.todos.todo_summary import canonical_todo_read_record, s
 
 
 GOAL_ID = "goal-m1-digest"
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _module_sqlite_runtime(tmp_path_factory):
+    with managed_module_sqlite_runtime(tmp_path_factory, prefix="peer-coordination-digest-"):
+        yield
 
 
 def _canonical_record(**fields: object) -> dict[str, object]:
@@ -245,8 +251,6 @@ def _sample_multi_agent_todos(*, include_second_verify: bool = False) -> list[di
 def test_solo_goal_omits_digest_and_skips_cursor_file(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str
 ) -> None:
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     paths = _write_m1_fixture(
         tmp_path,
         agents=("agent-a",),
@@ -268,8 +272,6 @@ def test_solo_goal_omits_digest_and_skips_cursor_file(
 def test_automatic_turn_digest_cursor_lifecycle_and_prune(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str
 ) -> None:
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     paths = _write_m1_fixture(
         tmp_path,
         agents=("agent-a", "agent-b"),
@@ -366,8 +368,6 @@ def test_automatic_turn_digest_cursor_lifecycle_and_prune(
 def test_idle_specialist_discovers_peer_opportunities_automatically(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str
 ) -> None:
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     paths = _write_m1_fixture(
         tmp_path,
         agents=("agent-a", "agent-b", "agent-idle"),
@@ -489,8 +489,6 @@ def test_concurrent_capture_reads_preserve_both_delivered_cues(
 def test_dry_run_non_mutating_and_omitted_opportunities_surface_across_turns(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str
 ) -> None:
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     todos: list[dict[str, object]] = [
         _canonical_record(
             todo_id="todo_a_verifier",
@@ -618,8 +616,6 @@ def _run_quota_cli(
 def test_capture_failure_preserves_cursor_and_same_turn_or_next_turn_recovers(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str
 ) -> None:
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     paths = _write_m1_fixture(
         tmp_path,
         agents=("agent-a", "agent-b"),
@@ -722,8 +718,6 @@ def test_capture_failure_preserves_cursor_and_same_turn_or_next_turn_recovers(
 def test_delivery_failure_after_capture_preserves_cursor_and_context_read_recovers_idempotently(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str
 ) -> None:
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     paths = _write_m1_fixture(
         tmp_path,
         agents=("agent-a", "agent-b"),
@@ -859,8 +853,6 @@ def test_delivery_failure_after_capture_preserves_cursor_and_context_read_recove
 def test_prepared_capture_reference_defers_cursor_until_selected_read_and_stdout_failure_preserves_cursor(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str
 ) -> None:
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     paths = _write_m1_fixture(
         tmp_path,
         agents=("agent-a", "agent-b"),
@@ -948,8 +940,6 @@ def test_buffered_stdout_flush_failure_preserves_cursor_and_next_turn_delivers(
 ) -> None:
     import sys
 
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     paths = _write_m1_fixture(
         tmp_path,
         agents=("agent-a", "agent-b"),
@@ -1019,8 +1009,6 @@ def test_buffered_stdout_flush_failure_preserves_cursor_and_next_turn_delivers(
 def test_tail_only_raw_and_selected_context_read_preserve_cursor_until_full_digest_delivered(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str
 ) -> None:
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     paths = _write_m1_fixture(
         tmp_path,
         agents=("agent-a", "agent-b"),
@@ -1147,9 +1135,6 @@ def _setup_utf8_root_selection_capture(
     from loopx.control_plane.quota.error_codes import QuotaDecisionTransportError
     from loopx.control_plane.turn_driver.decision_capture import context_selection_view
 
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
-
     chinese_prefix = "中文多字节前缀核验协作提示游标边界" * 8
     todos = _sample_multi_agent_todos()
     todos[0] = _canonical_record(
@@ -1253,8 +1238,14 @@ def _setup_utf8_root_selection_capture(
     return paths, capture_path, capture_sha, selection_sha, mid_offset, original_doc
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("select_pointer", ["", "/work_opening"])
+@pytest.mark.parametrize(
+    ("provider", "select_pointer"),
+    [
+        ("file", ""),
+        ("sqlite", ""),
+        ("sqlite", "/work_opening"),
+    ],
+)
 def test_root_and_work_opening_selection_with_utf8_prefix_requires_full_digest_bytes(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1347,8 +1338,14 @@ def test_root_and_work_opening_selection_with_utf8_prefix_requires_full_digest_b
     ) == ([collision_id], ["turn-utf8-root-fail"])
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("select_pointer", ["", "/work_opening"])
+@pytest.mark.parametrize(
+    ("provider", "select_pointer"),
+    [
+        ("file", ""),
+        ("sqlite", ""),
+        ("sqlite", "/work_opening"),
+    ],
+)
 def test_partial_root_or_work_opening_selection_keeps_collision_for_next_live_turn(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

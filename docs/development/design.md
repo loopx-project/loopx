@@ -573,7 +573,7 @@ must be defined on the surface that uses it — a bare `var(--font-mono)` with n
 fallback drops the whole declaration when the token is missing, and the element
 silently inherits the body face instead of failing visibly.
 
-Dashboard (`apps/presentation/dashboard/src/styles.css`):
+Dashboard (`deprecated/dashboard/src/styles.css`):
 
 ```css
 --font-sans:
@@ -590,8 +590,8 @@ Marketing site (`apps/presentation/site/src/styles.css`):
 
 `scripts/check-css-custom-properties.mjs` rejects Dashboard CSS bare references
 whose custom property has no definition in the surface inventory. Run `npm ci`
-at the repository root and `npm ci --prefix apps/presentation/dashboard`, then
-`npm run check:css-custom-properties --prefix apps/presentation/dashboard`.
+at the repository root and `npm ci --prefix deprecated/dashboard`, then
+`npm run check:css-custom-properties --prefix deprecated/dashboard`.
 The check uses the existing TypeScript parser for
 JSX style objects, `CSSProperties`-typed objects and literal
 `element.style.setProperty` calls. Comments, string examples and ordinary data
