@@ -4854,6 +4854,8 @@ export const en: Messages = {
   'loopx.research.timeline.focusTitle': 'Selected branch / attempt & decisive evidence',
   'loopx.research.timeline.focusTitleCount': (count: number) =>
     `Selected branch & decisive evidence (${count} ${count === 1 ? 'item' : 'items'})`,
+  'loopx.research.timeline.focusDecisionTitle': 'Selected decision record & source evidence',
+  'loopx.research.timeline.selectedDecisionBadge': 'Selected decision',
   'loopx.research.timeline.returnToWholeMap': 'Return to whole map',
   'loopx.research.timeline.inputRevisionBadge': (rev: string) => `Input ${rev}`,
   'loopx.research.timeline.observationLabel': 'Observation',

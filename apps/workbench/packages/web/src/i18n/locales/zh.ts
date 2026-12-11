@@ -4845,6 +4845,8 @@ export const zh = {
   'loopx.research.timeline.decisionAskHuman': '请求拍板',
   'loopx.research.timeline.focusTitle': '选中路线/尝试详情与决定性证据',
   'loopx.research.timeline.focusTitleCount': (count: number) => `选中探索分支与决定性证据（${count} 项）`,
+  'loopx.research.timeline.focusDecisionTitle': '选中决策记录与原始证据',
+  'loopx.research.timeline.selectedDecisionBadge': '已选决策记录',
   'loopx.research.timeline.returnToWholeMap': '回到全图',
   'loopx.research.timeline.inputRevisionBadge': (rev: string) => `输入版本 ${rev}`,
   'loopx.research.timeline.observationLabel': '原始观测',

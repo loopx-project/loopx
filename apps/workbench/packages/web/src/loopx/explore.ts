@@ -10,11 +10,13 @@ import {
   groupUnlinkedHistoryQuestions,
   parseExploreHistoryPage as parseCoreExploreHistoryPage,
   projectExploreHistory,
+  resolveExploreSupersession,
   type ExploreHistoryNode,
 } from '../../../../../../loopx/control_plane/presentation/explore_history.ts';
 export {
   groupUnlinkedHistoryQuestions,
   projectExploreHistory,
+  resolveExploreSupersession,
   type ExploreHistoryNode,
 };
 export {
@@ -354,32 +356,16 @@ function hasContradictoryExecutionObservation(
 function resolveSupersessionMap<T extends { eventId: string; resultId: string; supersedes: string }>(
   records: readonly T[],
 ): { supersededBy: Map<T, T>; supersededEventIds: Set<string> } {
-  const byEventId = new Map<string, T>();
-  const lastByResultId = new Map<string, T>();
-  const firstByResultId = new Map<string, T>();
+  const wrapped = records.map(item => ({
+    event_id: item.eventId,
+    result_id: item.resultId,
+    supersedes: item.supersedes,
+    item,
+  }));
+  const { supersededBy: coreMap, supersededEventIds } = resolveExploreSupersession(wrapped);
   const supersededBy = new Map<T, T>();
-  for (const record of records) {
-    byEventId.set(record.eventId, record);
-    if (record.resultId) {
-      const prevSameResult = lastByResultId.get(record.resultId);
-      if (prevSameResult && prevSameResult !== record) {
-        supersededBy.set(prevSameResult, record);
-      } else if (!firstByResultId.has(record.resultId)) {
-        firstByResultId.set(record.resultId, record);
-      }
-      lastByResultId.set(record.resultId, record);
-    }
-  }
-  for (const record of records) {
-    if (!record.supersedes) continue;
-    const prev = byEventId.get(record.supersedes) ?? firstByResultId.get(record.supersedes);
-    if (prev && prev !== record) {
-      supersededBy.set(prev, record);
-    }
-  }
-  const supersededEventIds = new Set<string>();
-  for (const prev of supersededBy.keys()) {
-    supersededEventIds.add(prev.eventId);
+  for (const [prev, next] of coreMap.entries()) {
+    supersededBy.set(prev.item, next.item);
   }
   return { supersededBy, supersededEventIds };
 }

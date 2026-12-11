@@ -204,13 +204,19 @@ export function GoalResearchTimeline({
     try {
       const full = projectExploreHistory(events as unknown as Parameters<typeof projectExploreHistory>[0], goalId);
       if (!visibleEventIds) return full;
-      const matchingNodes = full.nodes.filter(
-        node =>
-          visibleEventIds.has(node.latest.event_id) ||
-          node.updates.some(u => visibleEventIds.has(u.event_id)) ||
-          node.findings.some(f => visibleEventIds.has(f.event_id)) ||
-          node.revisions.some(r => visibleEventIds.has(r.event_id)),
-      );
+      const matchingNodes = full.nodes
+        .filter(
+          node =>
+            visibleEventIds.has(node.latest.event_id) ||
+            node.updates.some(u => visibleEventIds.has(u.event_id)) ||
+            node.findings.some(f => visibleEventIds.has(f.event_id)) ||
+            node.revisions.some(r => visibleEventIds.has(r.event_id)),
+        )
+        .map(node => ({
+          ...node,
+          findings: node.findings.filter(f => visibleEventIds.has(f.event_id)),
+          revisions: node.revisions.filter(r => visibleEventIds.has(r.event_id)),
+        }));
       const keepIds = new Set(matchingNodes.map(n => n.id));
       const matchingEdges = full.edges.filter(
         e => visibleEventIds.has(e.event_id) || (keepIds.has(e.from_node) && keepIds.has(e.to_node)),
@@ -270,14 +276,149 @@ export function GoalResearchTimeline({
     openerRef.current?.focus();
   }, []);
 
-  if (!history || !timeline || (history.nodes.length === 0 && history.findings.length === 0)) {
+  if (!history || !timeline || (history.nodes.length === 0 && history.events.length === 0)) {
     return null;
   }
 
   const { start, end } = timeline;
+  const activeFindingIds = new Set(history.findings.map(f => f.event_id));
   const selectedNodes = selectedIds
     .map(id => timeline.nodes.get(id)?.node ?? history.nodes.find(n => n.id === id))
     .filter((n): n is NonNullable<typeof n> => Boolean(n));
+  const selectedDecisionEvent = selectedEventId
+    ? ((history.events.find(ev => ev.event_id === selectedEventId) as ExploreHistoryEvent | undefined) ?? null)
+    : null;
+  const standaloneDecisionEvent =
+    selectedDecisionEvent && !selectedNodes.some(n => n.id === selectedDecisionEvent.node_id)
+      ? selectedDecisionEvent
+      : null;
+
+  const renderFindingDetail = (
+    finding: ExploreHistoryEvent,
+    options: { superseded?: boolean; selectedDecision?: boolean; standalone?: boolean } = {},
+  ) => {
+    const sections = parseExploreFindingSections(finding.summary);
+    const execObs = extractExecutionSummary(finding.execution_observation);
+    const wyNext = extractWorkYardstickNextAction(finding.work_yardstick);
+    const proxyMeasurements = (finding.measurements ?? []) as RawExploreMeasurement[];
+    const nativeMeasurements = (finding.yardstick_measurements ?? []) as RawExploreMeasurement[];
+
+    return (
+      <div
+        key={finding.event_id}
+        data-testid={options.selectedDecision ? 'goal-research-selected-decision' : undefined}
+        data-focused-event={options.selectedDecision ? finding.event_id : undefined}
+        className={`goal-research-focus-finding${options.selectedDecision ? ' is-selected' : ''}${options.superseded ? ' is-superseded' : ''}${options.standalone ? ' is-standalone' : ''}`}
+      >
+        <div className="goal-research-card-head">
+          <strong>{finding.title}</strong>
+          <div className="goal-research-card-meta">
+            {options.selectedDecision && (
+              <span className="goal-research-badge is-leader">
+                {t('loopx.research.timeline.selectedDecisionBadge')}
+              </span>
+            )}
+            <span className="goal-research-badge">{localizeFindingStatus(finding.status)}</span>
+            {options.superseded && (
+              <span className="goal-research-badge is-blocked">{t('loopx.research.superseded')}</span>
+            )}
+            {sections?.inputRevision && (
+              <span className="goal-research-badge">
+                {t('loopx.research.timeline.inputRevisionBadge', sections.inputRevision)}
+              </span>
+            )}
+            {finding.recorded_at && <time dateTime={finding.recorded_at}>{formatDateTime(finding.recorded_at)}</time>}
+          </div>
+        </div>
+
+        {sections ? (
+          <dl className="goal-research-provenance-grid">
+            <div>
+              <dt>{t('loopx.research.timeline.observationLabel')}</dt>
+              <dd>{sections.observation}</dd>
+            </div>
+            <div>
+              <dt>{t('loopx.research.timeline.applicabilityLabel')}</dt>
+              <dd>{sections.applicability}</dd>
+            </div>
+            <div>
+              <dt>{t('loopx.research.timeline.interpretationLabel')}</dt>
+              <dd>
+                {sections.decision
+                  ? `${localizeDecisionOutcome(sections.decision.outcome)}${
+                      sections.decision.changed.length
+                        ? ` · ${t('loopx.research.timeline.deltaChanged')}: ${sections.decision.changed.join('; ')}`
+                        : ''
+                    }${
+                      sections.decision.stopped.length
+                        ? ` · ${t('loopx.research.timeline.deltaStopped')}: ${sections.decision.stopped.join('; ')}`
+                        : ''
+                    }${
+                      sections.decision.retained.length
+                        ? ` · ${t('loopx.research.timeline.deltaRetained')}: ${sections.decision.retained.join('; ')}`
+                        : ''
+                    }`
+                  : sections.interpretation}
+              </dd>
+            </div>
+          </dl>
+        ) : (
+          finding.summary && <p className="goal-research-card-summary">{finding.summary}</p>
+        )}
+
+        {(proxyMeasurements.length > 0 || nativeMeasurements.length > 0 || execObs || wyNext) && (
+          <dl className="goal-research-provenance-grid" data-testid="goal-research-selecting-computations">
+            {proxyMeasurements.length > 0 && (
+              <div>
+                <dt>{t('loopx.research.timeline.proxySignalLabel')}</dt>
+                <dd>{proxyMeasurements.map(formatInlineMeasurement).join(' · ')}</dd>
+              </div>
+            )}
+            {nativeMeasurements.length > 0 && (
+              <div>
+                <dt>{t('loopx.research.timeline.nativeYardstickLabel')}</dt>
+                <dd>{nativeMeasurements.map(formatInlineMeasurement).join(' · ')}</dd>
+              </div>
+            )}
+            {execObs && (
+              <div>
+                <dt>{t('loopx.research.timeline.budgetShareLabel')}</dt>
+                <dd>
+                  {t(
+                    'loopx.research.timeline.budgetShareValue',
+                    execObs.elapsedSeconds,
+                    execObs.limitSeconds,
+                    execObs.budgetPct ?? 0,
+                    execObs.executedMethod,
+                    execObs.stopReason,
+                  )}
+                </dd>
+              </div>
+            )}
+            {wyNext && (
+              <div>
+                <dt>{t('loopx.research.timeline.nextDecisionLabel')}</dt>
+                <dd>
+                  {t(
+                    'loopx.research.timeline.nextDecisionValue',
+                    wyNext.methodId,
+                    wyNext.costBound,
+                    wyNext.reason,
+                  )}
+                </dd>
+              </div>
+            )}
+          </dl>
+        )}
+
+        {finding.evidence_refs.length > 0 && (
+          <p className="goal-research-focus-evidence">
+            <span>{t('loopx.research.evidenceLabel')}:</span> {finding.evidence_refs.join(', ')}
+          </p>
+        )}
+      </div>
+    );
+  };
 
   if (start === null || end === null) {
     return (
@@ -627,20 +768,31 @@ export function GoalResearchTimeline({
               group.items.map(item => {
                 const dec = item.sections!.decision!;
                 const preview = dec.changed[0] ?? dec.stopped[0] ?? dec.retained[0] ?? '';
+                const isDecisionSelected = selectedEventId === item.event.event_id;
+                const isSupersededDecision = !activeFindingIds.has(item.event.event_id);
                 return (
                   <li key={item.event.event_id}>
                     <button
                       type="button"
-                      className={`goal-research-tl-decision-btn${selectedEventId === item.event.event_id ? ' is-selected' : ''}`}
-                      onClick={e =>
-                        selectNodes(
-                          item.event.node_id ? [item.event.node_id] : [],
-                          e.currentTarget,
-                          item.event.event_id,
-                        )
-                      }
+                      aria-pressed={isDecisionSelected}
+                      data-decision-event={item.event.event_id}
+                      className={`goal-research-tl-decision-btn${isDecisionSelected ? ' is-selected' : ''}`}
+                      onClick={e => {
+                        if (isDecisionSelected) {
+                          selectNodes([], e.currentTarget, null);
+                          return;
+                        }
+                        const hasLinkedNode = Boolean(
+                          item.event.node_id &&
+                            (timeline.nodes.has(item.event.node_id) || history.nodes.some(n => n.id === item.event.node_id)),
+                        );
+                        selectNodes(hasLinkedNode ? [item.event.node_id] : [], e.currentTarget, item.event.event_id);
+                      }}
                     >
                       <span className="goal-research-badge">{localizeDecisionOutcome(dec.outcome)}</span>
+                      {isSupersededDecision && (
+                        <span className="goal-research-badge is-blocked">{t('loopx.research.superseded')}</span>
+                      )}
                       <strong>{group.title}</strong>
                       {preview && <span className="goal-research-tl-decision-preview">{preview}</span>}
                       {item.event.recorded_at && <time dateTime={item.event.recorded_at}>{formatDateTime(item.event.recorded_at)}</time>}
@@ -653,7 +805,7 @@ export function GoalResearchTimeline({
         </details>
       )}
 
-      {selectedNodes.length > 0 && (
+      {(selectedNodes.length > 0 || selectedDecisionEvent !== null) && (
         <section
           className="goal-research-branch-focus"
           data-testid="goal-research-branch-focus"
@@ -661,7 +813,11 @@ export function GoalResearchTimeline({
           aria-label={t('loopx.research.timeline.focusTitle')}
         >
           <header className="goal-research-branch-focus-head">
-            <strong>{t('loopx.research.timeline.focusTitleCount', selectedNodes.length)}</strong>
+            <strong>
+              {selectedNodes.length > 0
+                ? t('loopx.research.timeline.focusTitleCount', selectedNodes.length)
+                : t('loopx.research.timeline.focusDecisionTitle')}
+            </strong>
             <button
               type="button"
               className="ghost"
@@ -673,12 +829,32 @@ export function GoalResearchTimeline({
           </header>
 
           <div className="goal-research-branch-cards">
+            {standaloneDecisionEvent && (
+              <article
+                key={`decision:${standaloneDecisionEvent.event_id}`}
+                className="goal-research-card"
+                data-focused-decision={standaloneDecisionEvent.event_id}
+              >
+                {renderFindingDetail(standaloneDecisionEvent, {
+                  superseded: !activeFindingIds.has(standaloneDecisionEvent.event_id),
+                  selectedDecision: true,
+                  standalone: true,
+                })}
+              </article>
+            )}
+
             {selectedNodes.map(node => {
               const latestFindingIds = new Set(node.findings.map(f => f.event_id));
-              const supersededFindings = node.revisions.filter(
+              const supersededFindings = (node.revisions as unknown as ExploreHistoryEvent[]).filter(
                 ev => ev.event_kind === 'finding' && !latestFindingIds.has(ev.event_id),
               );
               const earlierNodeStates = node.updates.slice(0, -1);
+              const selectedHistoricalOnNode =
+                selectedDecisionEvent &&
+                selectedDecisionEvent.node_id === node.id &&
+                !latestFindingIds.has(selectedDecisionEvent.event_id)
+                  ? selectedDecisionEvent
+                  : null;
 
               return (
                 <article key={node.id} className="goal-research-card" data-focused-node={node.id}>
@@ -702,125 +878,34 @@ export function GoalResearchTimeline({
                     </p>
                   )}
 
-                  {node.findings.map(finding => {
-                    const sections = parseExploreFindingSections(finding.summary);
-                    const execObs = extractExecutionSummary(finding.execution_observation);
-                    const wyNext = extractWorkYardstickNextAction(finding.work_yardstick);
-                    const proxyMeasurements = (finding.measurements ?? []) as RawExploreMeasurement[];
-                    const nativeMeasurements = (finding.yardstick_measurements ?? []) as RawExploreMeasurement[];
+                  {selectedHistoricalOnNode &&
+                    renderFindingDetail(selectedHistoricalOnNode, {
+                      superseded: true,
+                      selectedDecision: true,
+                    })}
 
-                    return (
-                      <div key={finding.event_id} className="goal-research-focus-finding">
-                        <div className="goal-research-card-head">
-                          <strong>{finding.title}</strong>
-                          <div className="goal-research-card-meta">
-                            <span className="goal-research-badge">{localizeFindingStatus(finding.status)}</span>
-                            {sections?.inputRevision && (
-                              <span className="goal-research-badge">
-                                {t('loopx.research.timeline.inputRevisionBadge', sections.inputRevision)}
-                              </span>
-                            )}
-                            {finding.recorded_at && <time dateTime={finding.recorded_at}>{formatDateTime(finding.recorded_at)}</time>}
-                          </div>
-                        </div>
-
-                        {sections ? (
-                          <dl className="goal-research-provenance-grid">
-                            <div>
-                              <dt>{t('loopx.research.timeline.observationLabel')}</dt>
-                              <dd>{sections.observation}</dd>
-                            </div>
-                            <div>
-                              <dt>{t('loopx.research.timeline.applicabilityLabel')}</dt>
-                              <dd>{sections.applicability}</dd>
-                            </div>
-                            <div>
-                              <dt>{t('loopx.research.timeline.interpretationLabel')}</dt>
-                              <dd>
-                                {sections.decision
-                                  ? `${localizeDecisionOutcome(sections.decision.outcome)}${
-                                      sections.decision.changed.length
-                                        ? ` · ${t('loopx.research.timeline.deltaChanged')}: ${sections.decision.changed.join('; ')}`
-                                        : ''
-                                    }${
-                                      sections.decision.stopped.length
-                                        ? ` · ${t('loopx.research.timeline.deltaStopped')}: ${sections.decision.stopped.join('; ')}`
-                                        : ''
-                                    }${
-                                      sections.decision.retained.length
-                                        ? ` · ${t('loopx.research.timeline.deltaRetained')}: ${sections.decision.retained.join('; ')}`
-                                        : ''
-                                    }`
-                                  : sections.interpretation}
-                              </dd>
-                            </div>
-                          </dl>
-                        ) : (
-                          finding.summary && <p className="goal-research-card-summary">{finding.summary}</p>
-                        )}
-
-                        {(proxyMeasurements.length > 0 || nativeMeasurements.length > 0 || execObs || wyNext) && (
-                          <dl className="goal-research-provenance-grid" data-testid="goal-research-selecting-computations">
-                            {proxyMeasurements.length > 0 && (
-                              <div>
-                                <dt>{t('loopx.research.timeline.proxySignalLabel')}</dt>
-                                <dd>{proxyMeasurements.map(formatInlineMeasurement).join(' · ')}</dd>
-                              </div>
-                            )}
-                            {nativeMeasurements.length > 0 && (
-                              <div>
-                                <dt>{t('loopx.research.timeline.nativeYardstickLabel')}</dt>
-                                <dd>{nativeMeasurements.map(formatInlineMeasurement).join(' · ')}</dd>
-                              </div>
-                            )}
-                            {execObs && (
-                              <div>
-                                <dt>{t('loopx.research.timeline.budgetShareLabel')}</dt>
-                                <dd>
-                                  {t(
-                                    'loopx.research.timeline.budgetShareValue',
-                                    execObs.elapsedSeconds,
-                                    execObs.limitSeconds,
-                                    execObs.budgetPct ?? 0,
-                                    execObs.executedMethod,
-                                    execObs.stopReason,
-                                  )}
-                                </dd>
-                              </div>
-                            )}
-                            {wyNext && (
-                              <div>
-                                <dt>{t('loopx.research.timeline.nextDecisionLabel')}</dt>
-                                <dd>
-                                  {t(
-                                    'loopx.research.timeline.nextDecisionValue',
-                                    wyNext.methodId,
-                                    wyNext.costBound,
-                                    wyNext.reason,
-                                  )}
-                                </dd>
-                              </div>
-                            )}
-                          </dl>
-                        )}
-
-                        {finding.evidence_refs.length > 0 && (
-                          <p className="goal-research-focus-evidence">
-                            <span>{t('loopx.research.evidenceLabel')}:</span> {finding.evidence_refs.join(', ')}
-                          </p>
-                        )}
-                      </div>
-                    );
-                  })}
+                  {(node.findings as unknown as ExploreHistoryEvent[]).map(finding =>
+                    renderFindingDetail(finding, {
+                      superseded: false,
+                      selectedDecision: selectedDecisionEvent?.event_id === finding.event_id,
+                    }),
+                  )}
 
                   {(supersededFindings.length > 0 || earlierNodeStates.length > 0) && (
-                    <details className="goal-research-provenance" data-testid="goal-research-superseded-lineage">
+                    <details
+                      className="goal-research-provenance"
+                      data-testid="goal-research-superseded-lineage"
+                      open={Boolean(selectedHistoricalOnNode) || undefined}
+                    >
                       <summary>
                         {t('loopx.research.revisionsSummary', supersededFindings.length + earlierNodeStates.length)}
                       </summary>
                       <div className="goal-research-revisions">
                         {supersededFindings.map(rev => (
-                          <div key={rev.event_id} className="goal-research-card is-superseded">
+                          <div
+                            key={rev.event_id}
+                            className={`goal-research-card is-superseded${selectedDecisionEvent?.event_id === rev.event_id ? ' is-selected-revision' : ''}`}
+                          >
                             <div className="goal-research-card-head">
                               <strong>{rev.title}</strong>
                               <div className="goal-research-card-meta">

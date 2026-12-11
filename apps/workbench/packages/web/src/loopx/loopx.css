@@ -1879,6 +1879,12 @@
 .goal-research-focus-finding {
   display: grid; gap: 6px; padding-top: 6px; border-top: 1px dashed var(--border);
 }
+.goal-research-focus-finding.is-standalone { padding-top: 0; border-top: 0; }
+.goal-research-focus-finding.is-selected {
+  padding: 8px 10px; border: 1px solid var(--loopx-blue); border-radius: 7px; background: var(--loopx-blue-soft);
+}
+.goal-research-focus-finding.is-superseded { opacity: 0.92; }
+.goal-research-card.is-selected-revision { border-color: var(--loopx-blue); }
 .goal-research-focus-evidence { margin: 0; font-size: 11.5px; color: var(--muted); overflow-wrap: anywhere; }
 .goal-research-focus-evidence > span { font-weight: 600; }
 @media (max-width: 640px) {

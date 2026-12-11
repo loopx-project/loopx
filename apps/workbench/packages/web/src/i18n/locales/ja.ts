@@ -4843,6 +4843,8 @@ export const ja: Messages = {
   'loopx.research.timeline.decisionAskHuman': 'オーナー判断待ち',
   'loopx.research.timeline.focusTitle': '選択したルート/試行の詳細と決定的根拠',
   'loopx.research.timeline.focusTitleCount': (count: number) => `選択した探索分岐と決定的根拠（${count} 件）`,
+  'loopx.research.timeline.focusDecisionTitle': '選択した意思決定記録と元の根拠',
+  'loopx.research.timeline.selectedDecisionBadge': '選択中の意思決定',
   'loopx.research.timeline.returnToWholeMap': '全体マップに戻る',
   'loopx.research.timeline.inputRevisionBadge': (rev: string) => `入力版 ${rev}`,
   'loopx.research.timeline.observationLabel': '観測事実',

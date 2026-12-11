@@ -1400,3 +1400,171 @@ test('GoalResearch renders default 18h full-history route & decision map, honest
     globalThis.fetch = saved;
   }
 });
+
+test('GoalResearchTimeline separates cross-result_id superseded findings from current branch evidence and drills into historical & unlinked Goal decisions', async () => {
+  const saved = globalThis.fetch;
+  let renderer: ReactTestRenderer | undefined;
+  let decisionOpenerFocused = 0;
+
+  const items: ExploreHistoryEvent[] = [
+    makeFinding({
+      event_id: 'ev-node',
+      event_kind: 'node',
+      result_id: 'n-kernel',
+      node_id: '',
+      title: 'Kernel Vectorization Route',
+      summary: 'Active experiment node',
+      status: 'completed',
+      node_kind: 'experiment',
+      recorded_at: '2026-12-10T01:00:00Z',
+    }),
+    // 1. Cross-result_id superseded failure (`result_id: 'f-cross-v1'`, later superseded by `'f-cross-v2'` via `supersedes: 'ev-cross-v1'`)
+    makeFinding({
+      event_id: 'ev-cross-v1',
+      event_kind: 'finding',
+      result_id: 'f-cross-v1',
+      node_id: 'n-kernel',
+      title: 'Cross-ID Refuted Attempt v1',
+      summary: 'Input revision: rev-c1 Applicability: AVX2 Observation: NaN overflow on denormals Interpretation: Outcome: replan changed: - clamp denormal flush',
+      status: 'refuted',
+      recorded_at: '2026-12-10T02:00:00Z',
+      evidence_refs: ['artifact:cross-fail-v1'],
+    }),
+    makeFinding({
+      event_id: 'ev-cross-v2',
+      event_kind: 'finding',
+      result_id: 'f-cross-v2',
+      node_id: 'n-kernel',
+      supersedes: 'ev-cross-v1',
+      title: 'Cross-ID Confirmed Attempt v2',
+      summary: 'Input revision: rev-c2 Applicability: AVX2 Observation: Zero NaN across 1M vectors Interpretation: Outcome: continue retained: - FTZ guard',
+      status: 'confirmed',
+      recorded_at: '2026-12-10T03:00:00Z',
+      evidence_refs: ['artifact:cross-pass-v2'],
+    }),
+    // 2. Same-result_id revision pair (`result_id: 'f-same-id'`)
+    makeFinding({
+      event_id: 'ev-same-old',
+      event_kind: 'finding',
+      result_id: 'f-same-id',
+      node_id: 'n-kernel',
+      title: 'Same-ID Early Decision (v1)',
+      summary: 'Input revision: rev-s1 Applicability: batch=64 Observation: Thread contention at 16 cores Interpretation: Outcome: replan stopped: - global mutex queue',
+      status: 'refuted',
+      recorded_at: '2026-12-10T04:00:00Z',
+      evidence_refs: ['artifact:same-id-old-ref'],
+    }),
+    makeFinding({
+      event_id: 'ev-same-new',
+      event_kind: 'finding',
+      result_id: 'f-same-id',
+      node_id: 'n-kernel',
+      title: 'Same-ID Current Decision (v2)',
+      summary: 'Input revision: rev-s2 Applicability: batch=64 Observation: Per-thread ring eliminated lock wait Interpretation: Outcome: continue retained: - lock-free ring',
+      status: 'confirmed',
+      recorded_at: '2026-12-10T05:00:00Z',
+      evidence_refs: ['artifact:same-id-new-ref'],
+    }),
+    // 3. Unlinked Goal-level decision without any node_id
+    makeFinding({
+      event_id: 'ev-goal-level-decision',
+      event_kind: 'finding',
+      result_id: 'f-goal-budget',
+      node_id: '',
+      title: 'Goal-Level Evaluation Budget Reallocation',
+      summary: 'Input revision: rev-goal-1 Applicability: whole-goal Observation: Holdout noise < 0.2% Interpretation: Outcome: continue changed: - cap microbench at 60s',
+      status: 'confirmed',
+      recorded_at: '2026-12-10T06:00:00Z',
+      evidence_refs: ['artifact:goal-level-budget-ref'],
+    }),
+  ];
+
+  globalThis.fetch = async () =>
+    Response.json({ ok: true, goal_id: 'g-res', items, total: items.length, next_cursor: null });
+
+  try {
+    await act(async () => {
+      renderer = create(React.createElement(GoalResearch, { goalId: 'g-res' }));
+      await tick();
+    });
+
+    // A. Clicking the node marker shows ONLY the 2 current active findings (`Cross-ID Confirmed Attempt v2` & `Same-ID Current Decision (v2)`) in active `.goal-research-focus-finding`, while `Cross-ID Refuted Attempt v1` is moved into `goal-research-superseded-lineage`!
+    const nodeMarker = renderer!.root.find(
+      n => n.type === 'button' && n.props?.['data-research-nodes'] === 'n-kernel',
+    );
+    await act(async () => {
+      nodeMarker.props.onClick({ currentTarget: { focus() {} } });
+      await tick();
+    });
+
+    const activeFindingBlocks = renderer!.root.findAll(
+      n => n.type === 'div' && String(n.props?.className ?? '').split(' ').includes('goal-research-focus-finding'),
+    );
+    assert.equal(activeFindingBlocks.length, 2, 'explicitly superseded cross-ID v1 must not appear as a current active finding');
+    const textOf = (inst: unknown): string => {
+      if (typeof inst === 'string' || typeof inst === 'number') return String(inst);
+      if (!inst || typeof inst !== 'object') return '';
+      const children = (inst as { children?: unknown[] }).children;
+      return Array.isArray(children) ? children.map(textOf).join(' ') : '';
+    };
+    const activeText = activeFindingBlocks.map(textOf).join(' | ');
+    assert.doesNotMatch(activeText, /Cross-ID Refuted Attempt v1/);
+    assert.match(activeText, /Cross-ID Confirmed Attempt v2/);
+    assert.match(activeText, /Same-ID Current Decision \(v2\)/);
+
+    const lineageDetails = renderer!.root.findByProps({ 'data-testid': 'goal-research-superseded-lineage' });
+    assert.equal(Boolean(lineageDetails.props.open), false);
+    const fullPanelJson = JSON.stringify(renderer!.toJSON());
+    assert.match(fullPanelJson, /Cross-ID Refuted Attempt v1/);
+    assert.match(fullPanelJson, /artifact:cross-fail-v1/);
+
+    // B. Clicking the same-ID historical decision row (`ev-same-old`) directly surfaces that selected historical decision + its original `artifact:same-id-old-ref` evidence (badged Superseded) and opens superseded lineage!
+    const oldDecisionBtn = renderer!.root.find(
+      n => n.type === 'button' && n.props?.['data-decision-event'] === 'ev-same-old',
+    );
+    await act(async () => {
+      oldDecisionBtn.props.onClick({ currentTarget: { focus() {} } });
+      await tick();
+    });
+    const selectedHist = renderer!.root.findByProps({ 'data-testid': 'goal-research-selected-decision' });
+    assert.equal(selectedHist.props['data-focused-event'], 'ev-same-old');
+    assert.equal(
+      Boolean(renderer!.root.findByProps({ 'data-testid': 'goal-research-superseded-lineage' }).props.open),
+      true,
+    );
+    const histFocusJson = JSON.stringify(renderer!.toJSON());
+    assert.match(histFocusJson, /artifact:same-id-old-ref/);
+    assert.match(histFocusJson, new RegExp(t('loopx.research.timeline.selectedDecisionBadge')));
+
+    // C. Clicking the unlinked Goal-level decision row (`ev-goal-level-decision`, `node_id: ''`) opens the focus panel and shows its source decision & `artifact:goal-level-budget-ref`, and `[Return to whole map]` restores focus to that decision button!
+    const goalDecisionBtn = renderer!.root.find(
+      n => n.type === 'button' && n.props?.['data-decision-event'] === 'ev-goal-level-decision',
+    );
+    await act(async () => {
+      goalDecisionBtn.props.onClick({
+        currentTarget: {
+          focus() {
+            decisionOpenerFocused += 1;
+          },
+        },
+      });
+      await tick();
+    });
+    const selectedGoalDec = renderer!.root.findByProps({ 'data-testid': 'goal-research-selected-decision' });
+    assert.equal(selectedGoalDec.props['data-focused-event'], 'ev-goal-level-decision');
+    const goalDecJson = JSON.stringify(renderer!.toJSON());
+    assert.match(goalDecJson, /Goal-Level Evaluation Budget Reallocation/);
+    assert.match(goalDecJson, /artifact:goal-level-budget-ref/);
+
+    const returnBtn = renderer!.root.findByProps({ 'data-testid': 'goal-research-return-map' });
+    await act(async () => {
+      returnBtn.props.onClick();
+      await tick();
+    });
+    assert.equal(renderer!.root.findAllByProps({ 'data-testid': 'goal-research-branch-focus' }).length, 0);
+    assert.equal(decisionOpenerFocused, 1);
+  } finally {
+    await act(async () => renderer?.unmount());
+    globalThis.fetch = saved;
+  }
+});
