@@ -219,9 +219,39 @@ def acquire_steward_task_lease(
         and retained.get("idempotency_key") == idempotency_key
     ):
         idempotency_key = f"{request['turn_instance_id']}.admission-retry.{turn_id}"
-    acquired = native_command(controller, ["task-lease", "acquire", *todo_args, "--owner", actor["agent_id"],
-        "--idempotency-key", idempotency_key, "--ttl-seconds", "3600",
-        "--expected-version", str(version)]).get("lease")
+
+    def _acquire(key: str) -> Any:
+        return native_command(
+            controller,
+            [
+                "task-lease",
+                "acquire",
+                *todo_args,
+                "--owner",
+                actor["agent_id"],
+                "--idempotency-key",
+                key,
+                "--ttl-seconds",
+                "3600",
+                "--expected-version",
+                str(version),
+            ],
+        ).get("lease")
+
+    try:
+        acquired = _acquire(idempotency_key)
+    except NativeStewardCommandError as exc:
+        retry_key = f"{request['turn_instance_id']}.admission-retry.{turn_id}"
+        if (
+            exc.payload.get("error_code") == "coordination_operation_identity_mismatch"
+            and not suffix
+            and observed.get("active") is not True
+            and int(version) > 0
+            and idempotency_key != retry_key
+        ):
+            acquired = _acquire(retry_key)
+        else:
+            raise
     if not isinstance(acquired, dict):
         raise ValueError("native task lease unavailable")
     return acquired

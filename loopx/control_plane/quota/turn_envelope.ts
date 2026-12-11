@@ -63,6 +63,7 @@ import {
 } from "../effect_program.ts";
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import { projectEmptyTurnStartObservations, projectTurnStartUnavailableContext } from "../capability_hooks.ts";
+import { isCleanTodoBacklogHygieneProjection } from "../todos/backlog_hygiene.ts";
 import {
   jsonObject, pythonString, requireBoolean, requireJsonObject,
   requireNonEmptyString, requireStringLiteral, sourceNumberTokens,
@@ -1495,6 +1496,12 @@ function sealCompleteTurnDecision(
   return result;
 }
 
+function omitEmptyBacklogHygiene(source: JsonObject): JsonObject {
+  if (!isCleanTodoBacklogHygieneProjection(source.todo_backlog_hygiene)) return source;
+  const {todo_backlog_hygiene: _emptyReport, ...remaining} = source;
+  return remaining;
+}
+
 export function composeCompleteTurnDecision(value: unknown): JsonObject {
   const request = requireJsonObject(value, "complete Turn decision request");
   const payload = requireJsonObject(request.payload, "complete Turn decision source");
@@ -1596,6 +1603,15 @@ export function composeCompleteTurnDecision(value: unknown): JsonObject {
   source = referenceCurrentTaskTitle(source);
   source = referenceVisionContinuation(source, sourceIdentity, true);
   source = referenceQuotaSummaryLanes(source, sourceIdentity);
+  // The decision owners have already used the reports. An empty scan has no
+  // hygiene evidence to deliver in either the guard or its bound review.
+  source = omitEmptyBacklogHygiene(source);
+  const obligation = object(source.autonomous_replan_obligation);
+  const context = object(obligation.replan_context);
+  const review = omitEmptyBacklogHygiene(context);
+  if (review !== context) {
+    source = {...source, autonomous_replan_obligation: {...obligation, replan_context: review}};
+  }
   return sealCompleteTurnDecision(source, request.scheduler_execution_args, sourceIdentity, explicitVisionDetail);
 }
 
@@ -1686,9 +1702,10 @@ export function buildTurnEnvelope(value: unknown): JsonObject {
 function bindTurnDecisionCapture(request: JsonObject): JsonObject {
   const payload = requireJsonObject(request.payload, "captured decision");
   assertSupportedQuotaPacket(payload);
+  let completeDecision: JsonObject | undefined;
   if (payload.schema_version === COMPLETE_TURN_DECISION_VERSION) {
     try {
-      requireCompleteTurnDecision(payload, request.source_number_tokens);
+      completeDecision = requireCompleteTurnDecision(payload, request.source_number_tokens);
     } catch (error) {
       if (!(error instanceof EffectRuntimeRequestError)) throw error;
       throw new EffectRuntimeRequestError(
@@ -1698,10 +1715,17 @@ function bindTurnDecisionCapture(request: JsonObject): JsonObject {
   const sourceHash = decisionSourceHash(payload);
   const completeHeader = Object.hasOwn(request, "complete_host_request")
     ? requireJsonObject(request.complete_host_request, "complete capture header") : null;
-  const checked = completeHeader ? completeHostSource(request) : null;
-  const envelope = checked ? {goal_id: checked.decision.goal_id ?? null, ...checked.projection}
-    : requireJsonObject(request.envelope, "captured decision envelope");
-  if (!checked) assertSupportedQuotaPacket(envelope);
+  let envelope: JsonObject;
+  if (completeHeader) {
+    // The header binds to the source already checked above. Validate the
+    // source here only when the supplied header claims a complete source.
+    const decision = completeDecision ?? requireCompleteTurnDecision(payload, request.source_number_tokens);
+    requireCompleteHostHeader(request, decision);
+    envelope = {goal_id: decision.goal_id ?? null, ...turnActionProjection(decision)};
+  } else {
+    envelope = requireJsonObject(request.envelope, "captured decision envelope");
+    assertSupportedQuotaPacket(envelope);
+  }
   const path = scalarString(request.captured_decision_path, "capture path");
   const turnId = scalarString(request.turn_instance_id, "capture Turn identity");
   const turnKey = scalarString(request.turn_key, "capture Turn key");

@@ -90,6 +90,17 @@ def tmp_path(request, case_mktemp):
     return case_mktemp(name)
 
 
+@pytest.fixture
+def installed_oar_manifest(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Give a synthetic Doctor installation its package discovery input."""
+    from loopx.hosts import oar_client
+
+    manifest = tmp_path / "oar-package.json"
+    manifest.write_text('{"name":"@botiverse/oar","version":"1.0.0"}\n', encoding="utf-8")
+    monkeypatch.setattr(oar_client, "oar_package_manifest_path", lambda: manifest)
+    monkeypatch.delenv(oar_client.OAR_EXECUTION_ENGINE_ENV, raising=False)
+
+
 def _is_link_or_junction(path):
     is_junction = getattr(os.path, "isjunction", None)
     return os.path.islink(path) or bool(is_junction and is_junction(path))

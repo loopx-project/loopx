@@ -11,11 +11,12 @@ from types import SimpleNamespace
 import pytest
 
 from loopx.cli_commands.quota_capture import model_context_reference, native_context_capture_view, read_context_capture
-from loopx.cli_commands.quota_context_reader import _contains_complete_selection_rows
 from loopx.control_plane.turn_driver.codex_context import _context_pages, _verified_context_pages
 from loopx.control_plane.turn_driver.decision_capture import (
     capture_page_range, read_context_read_reference, write_context_read_reference, write_decision_capture,
+    write_initial_context_read_reference,
 )
+from loopx.control_plane.turn_driver.native_selection_layout import selection_prefix_has_pointers
 from tests.control_plane.codex_checkpoint_fixture import read_cli_policy_payload
 
 
@@ -28,9 +29,9 @@ def test_probe_advice_requires_complete_top_level_evidence_rows():
         sort_keys=True, separators=(",", ":"))
     first_sample_end = doc.index('{"pointer":"/example/qualified_probe"') + len(
         json.dumps(sample, sort_keys=True, separators=(",", ":")))
-    assert not _contains_complete_selection_rows(doc[:first_sample_end], required)
-    assert not _contains_complete_selection_rows(doc[:-3], required)
-    assert _contains_complete_selection_rows(doc[:-2], required)
+    assert not selection_prefix_has_pointers(doc[:first_sample_end], required)
+    assert not selection_prefix_has_pointers(doc[:-3], required)
+    assert selection_prefix_has_pointers(doc[:-2], required)
 
 
 def read(command, **overrides):
@@ -40,6 +41,45 @@ def read(command, **overrides):
     for key, value in overrides.items():
         setattr(args, key, value)
     return read_context_capture(args)
+
+
+def test_packed_native_reader_keeps_probe_advice_after_complete_evidence(tmp_path):
+    graph_path = ["interaction_contract", "agent_channel", "work_context", "evidence_for_next_work"]
+    graph_pointer = "/" + "/".join(graph_path)
+    evidence_pointer = graph_pointer + "/qualified"
+    advice = "Try the verified candidate within the existing limit."
+    graph = {f"other-{i}": i for i in range(12)}
+    graph["qualified"] = {"candidate": "fixture-probe", "verified": True}
+    payload = {"normal_delivery_allowed": True, "interaction_contract": {
+        "agent_channel": {"work_context": {
+            graph_path[-1]: graph,
+            "next_probe_instruction": {"source_pointer": evidence_pointer, "text": advice},
+        }},
+    }}
+    capture = tmp_path / "decision.json"
+    digest = write_decision_capture(capture, payload)
+    selections = [{"pointer": "/normal_delivery_allowed", "path": ["normal_delivery_allowed"]}]
+    selections.extend({"pointer": f"{graph_pointer}/{key}", "path": [*graph_path, key]} for key in graph)
+    reference, raw = write_initial_context_read_reference(
+        capture, digest, payload, selections, prefix_layout_minimum_bytes=1)
+    document = json.loads(raw)
+    assert document["schema_version"] == "context_capture_selection_v2"
+    index, suffix, value = document["selections"][-1]
+    assert document["pointer_prefixes"][index] + suffix == evidence_pointer
+    assert value == graph["qualified"]
+    command = shlex.join(["loopx", "--format", "json", "quota", "context-read",
+        "--reference-file", str(reference), "--page-bytes", "64000", "--max-page-output-bytes", "64000"])
+    page = read(command)
+    assert page["ok"] and page["content"].encode() == raw
+    assert page["next_probe_instruction"] == advice
+
+    last_row = json.dumps(document["selections"][-1], sort_keys=True, separators=(",", ":")).encode()
+    cutoff = raw.rindex(last_row) + len(last_row) - 1
+    clipped = read(command, page_bytes=cutoff)
+    assert clipped["ok"] and not clipped["eof"] and "next_probe_instruction" not in clipped
+    tail = read(clipped["next_command"])
+    assert tail["ok"] and "next_probe_instruction" not in tail
+    assert (clipped["content"] + tail["content"]).encode() == raw
 
 
 def pinned_initial_view(payload, directory):

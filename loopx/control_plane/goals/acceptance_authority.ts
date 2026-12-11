@@ -23,6 +23,17 @@ import {GOAL_ACCEPTANCE_LIFECYCLE_SCHEMA, GOAL_ACCEPTANCE_LIFECYCLE_OPERATION_SC
 
 import {validateOracleResults} from "./acceptance_oracle.ts";
 import {reviseGoalObjective, adoptGoalObjective, goalObjectiveWorkDigest, goalObjectiveWorkGuard, readGoalObjective, currentGoalObjective} from "./goal_objective.ts";
+import {
+  bindGoalAcceptanceTreeOwner,
+  bootstrapAcceptanceTree,
+  evaluateAcceptanceTree,
+  evolveAcceptanceTree,
+  readGoalAcceptanceTree,
+  resolveAcceptanceTreeOwnerGate,
+  type AcceptanceTreeEvaluationInput,
+  type AcceptanceTreeEvolutionPatch,
+  type AcceptanceTreeState,
+} from "./acceptance_tree.ts";
 import {projectCoreGoal} from "../work_items/replan_context.ts";
 
 const RESULT_SCHEMA = "loopx_goal_acceptance_result_v0";
@@ -59,7 +70,17 @@ function source(store: AuthorityStore, result: JsonObject): JsonObject {
 function failure(reason_code: string, reason: string): JsonObject & {schema_version: typeof RESULT_SCHEMA} {
   return {schema_version: RESULT_SCHEMA, status: "failed", changed: false, reason_code, reason};
 }
-function receiptFor(request: JsonObject, kind: "configure" | "verify" | "refine" | "handoff" | "revise-objective" | "adopt-objective") {
+function receiptFor(
+  request: JsonObject,
+  kind:
+    | "configure"
+    | "verify"
+    | "refine"
+    | "handoff"
+    | "revise-objective"
+    | "adopt-objective"
+    | "tree",
+) {
   // Transport location and dry-run are not operation content. Everything else,
   // including the exact supplied document/results and expected CAS, is bound.
   const content = Object.fromEntries(Object.entries(request).filter(([key]) => !LOCAL_FIELDS.includes(key)));
@@ -565,6 +586,8 @@ export async function transitionGoalAcceptanceLifecycle(
     if (initialOwner !== null) {
       const outcomes = bindGoalOutcomesStateOwner(observation.authority.head, goalId, initialOwner);
       if (outcomes !== null) next.goal_outcomes = serializeGoalOutcomes(outcomes);
+      const existingTree = readGoalAcceptanceTree(observation.authority.head, goalId);
+      if (existingTree !== null) next.goal_acceptance_tree = bindGoalAcceptanceTreeOwner(existingTree, initialOwner);
     }
   }
   const result = {
@@ -642,7 +665,271 @@ export async function inspectGoalAcceptance(
     goal_acceptance_contract: contract});
 }
 
-async function local(value: unknown, kind: "inspect" | "configure" | "verify" | "lifecycle" | "refine" | "handoff" | "objective"): Promise<JsonObject> {
+export async function mutateGoalAcceptanceTree(
+  store: AuthorityStore,
+  value: JsonObject,
+): Promise<JsonObject> {
+  const request = canonicalAuthorityObject(value, "acceptance tree mutation request");
+  acceptanceKeys(
+    request,
+    [...REQUEST_FIELDS, "tree_operation", "document"],
+    [...LOCAL_FIELDS, "goal_ref", "source_objective"],
+  );
+  for (const key of ["goal_id", "operation_id", "expected_provider_revision"]) {
+    requireAuthorityStoreId(request[key], key);
+  }
+  const treeOp = request.tree_operation;
+  acceptanceRequire(
+    treeOp === "bootstrap" ||
+      treeOp === "evolve" ||
+      treeOp === "evaluate" ||
+      treeOp === "run_commit" ||
+      treeOp === "resolve_owner_gate",
+    "unsupported AcceptanceTree operation",
+  );
+  const actor = request.actor_agent_id;
+  acceptanceRequire(
+    actor === null || (typeof actor === "string" && actor.trim().length > 0),
+    "AcceptanceTree actor must be null (local owner) or a registered Agent id",
+  );
+  if (treeOp === "resolve_owner_gate") {
+    acceptanceRequire(
+      actor === null,
+      "resolving an AcceptanceTree Owner Gate requires the local Goal owner",
+    );
+  }
+  acceptanceRequire(
+    request.dry_run === undefined || typeof request.dry_run === "boolean",
+    "dry_run must be boolean",
+  );
+
+  const { source_objective: _sourceObj, ...intent } = request;
+  const command = receiptFor(intent, "tree");
+  const replay = await command.receipt.read(store);
+  const goalId = String(request.goal_id);
+  if (replay) return replayWithCurrentProjection(store, replay, goalId);
+  const observation = await command.receipt.observe(store);
+  if (observation.kind === "receipt") {
+    return replayWithCurrentProjection(store, observation.result, goalId);
+  }
+  const head = current(observation.authority, request);
+  if (!loaded(head)) return source(store, head);
+
+  const goalRef = requestGoalRef(request);
+  const existingTree = readGoalAcceptanceTree(head.head, goalId);
+  const doc = canonicalAuthorityObject(request.document ?? {}, "acceptance tree document");
+
+  let nextTree: AcceptanceTreeState;
+  let evolutionStatus: "applied" | "owner_gate_required" = "applied";
+  let violations: readonly JsonObject[] = [];
+  let executionReceipt: JsonObject | null = null;
+
+  const resolveGoalObjectiveText = (): string => {
+    const currentObj = currentGoalObjective(head.head)?.revisions.at(-1)?.objective;
+    const rootIntentObj = (
+      (head.head.shared_goal_intent as JsonObject | undefined)?.root_intent as
+        | JsonObject
+        | undefined
+    )?.objective;
+    const fallbackObj =
+      typeof request.source_objective === "string" && request.source_objective.trim()
+        ? request.source_objective.trim()
+        : request.source_objective && typeof request.source_objective === "object"
+          ? projectCoreGoal(request.source_objective).objective
+          : null;
+    const resolvedObjective =
+      typeof doc.objective === "string" && doc.objective.trim()
+        ? doc.objective.trim()
+        : typeof currentObj === "string" && currentObj.trim()
+          ? currentObj.trim()
+          : typeof rootIntentObj === "string" && rootIntentObj.trim()
+            ? rootIntentObj.trim()
+            : fallbackObj;
+    acceptanceRequire(
+      typeof resolvedObjective === "string" && resolvedObjective.trim().length > 0,
+      "bootstrap-tree requires an objective string or existing Goal objective",
+    );
+    return resolvedObjective;
+  };
+
+  if (treeOp === "bootstrap") {
+    if (existingTree !== null && actor !== null) {
+      return source(
+        store,
+        failure(
+          "acceptance_tree_already_initialized",
+          "AcceptanceTree is already initialized for this Goal; Agents must use evolve-tree (append-only tightening) rather than re-bootstrapping.",
+        ),
+      );
+    }
+    const resolvedObjective = resolveGoalObjectiveText();
+    const bootstrapped = bootstrapAcceptanceTree({
+      goal_id: goalId,
+      objective: resolvedObjective,
+      owner_goal_ref: goalRef,
+      gates: Array.isArray(doc.gates) ? doc.gates : undefined,
+      metrics: Array.isArray(doc.metrics) ? doc.metrics : undefined,
+      sealed_holdout_ref:
+        doc.sealed_holdout_ref === undefined
+          ? undefined
+          : (doc.sealed_holdout_ref as string | null),
+      workspace_provider:
+        doc.workspace_provider === "explicit_opt_in_sandbox"
+          ? "explicit_opt_in_sandbox"
+          : "local_git_worktree",
+    });
+    nextTree =
+      existingTree === null
+        ? bootstrapped
+        : { ...bootstrapped, revision: existingTree.revision + 1 };
+  } else if (treeOp === "evolve") {
+    acceptanceRequire(
+      existingTree !== null,
+      "AcceptanceTree is not initialized; run bootstrap-tree first",
+    );
+    const outcome = evolveAcceptanceTree(
+      existingTree,
+      doc as AcceptanceTreeEvolutionPatch,
+      actor as string | null,
+    );
+    nextTree = outcome.tree;
+    evolutionStatus = outcome.status;
+    violations = outcome.violations;
+  } else if (treeOp === "evaluate") {
+    acceptanceRequire(
+      existingTree !== null,
+      "AcceptanceTree is not initialized; run bootstrap-tree first",
+    );
+    nextTree = evaluateAcceptanceTree(
+      existingTree,
+      doc as AcceptanceTreeEvaluationInput,
+    );
+  } else if (treeOp === "run_commit") {
+    let baseTree = existingTree;
+    let autoBootstrapped = false;
+    if (baseTree === null) {
+      acceptanceRequire(
+        doc.auto_bootstrap === true,
+        "AcceptanceTree is not initialized; pass auto_bootstrap or run bootstrap-tree first",
+      );
+      baseTree = bootstrapAcceptanceTree({
+        goal_id: goalId,
+        objective: resolveGoalObjectiveText(),
+        owner_goal_ref: goalRef,
+      });
+      autoBootstrapped = true;
+    } else if (
+      typeof doc.expected_tree_digest === "string" &&
+      doc.expected_tree_digest.length > 0 &&
+      baseTree.digest !== doc.expected_tree_digest
+    ) {
+      return source(
+        store,
+        failure(
+          "acceptance_tree_digest_mismatch",
+          "AcceptanceTree changed while verification leaves were running; reload and rerun.",
+        ),
+      );
+    }
+    const hasObservations =
+      (Array.isArray(doc.gate_results) && doc.gate_results.length > 0) ||
+      (Array.isArray(doc.metric_readings) && doc.metric_readings.length > 0) ||
+      (Array.isArray(doc.external_attestations) && doc.external_attestations.length > 0);
+    nextTree = hasObservations
+      ? evaluateAcceptanceTree(baseTree, doc as AcceptanceTreeEvaluationInput)
+      : baseTree;
+    executionReceipt = {
+      auto_bootstrapped: autoBootstrapped,
+      candidate_ref: typeof doc.candidate_ref === "string" ? doc.candidate_ref : null,
+      executed_gate_ids: Array.isArray(doc.executed_gate_ids) ? doc.executed_gate_ids : [],
+      executed_metric_ids: Array.isArray(doc.executed_metric_ids) ? doc.executed_metric_ids : [],
+      attested_pack_ids: Array.isArray(doc.attested_pack_ids) ? doc.attested_pack_ids : [],
+    };
+  } else {
+    acceptanceRequire(
+      existingTree !== null,
+      "AcceptanceTree is not initialized",
+    );
+    const decision = doc.decision;
+    acceptanceRequire(
+      decision === "approve" || decision === "reject",
+      "resolve_owner_gate requires decision: 'approve' | 'reject'",
+    );
+    nextTree = resolveAcceptanceTreeOwnerGate(existingTree, decision);
+  }
+
+  const next: JsonObject = { ...head.head, goal_acceptance_tree: nextTree };
+  if (goalRef !== null && readGoalAcceptanceLifecycle(head.head, goalId) === null) {
+    const plan = planLifecycleTransition(head.head, goalId, {
+      kind: "bind_existing",
+      goal_ref: goalRef,
+    });
+    if (plan.kind === "failure") {
+      return source(store, failure(plan.reason_code, plan.reason));
+    }
+    next.goal_acceptance_lifecycle = plan.lifecycle;
+    if (plan.kind === "commit" && plan.acceptance !== null) {
+      next.goal_acceptance = plan.acceptance;
+    }
+    next.goal_acceptance_tree = bindGoalAcceptanceTreeOwner(nextTree, goalRef);
+  }
+
+  const result: JsonObject = {
+    goal_id: goalId,
+    operation_id: request.operation_id,
+    tree_evolution_status: evolutionStatus,
+    ...(executionReceipt !== null ? { tree_execution_receipt: executionReceipt } : {}),
+    ...(evolutionStatus === "owner_gate_required"
+      ? {
+          reason_code: "acceptance_tree_relaxation_requires_owner_gate",
+          violations,
+        }
+      : {}),
+    goal_acceptance_contract: projectGoalAcceptance(next, goalId),
+  };
+
+  if (request.dry_run === true) {
+    return source(store, {
+      status: "planned",
+      changed: false,
+      dry_run: true,
+      provider_revision: head.provider_revision,
+      ...result,
+    });
+  }
+
+  const committed = await command.receipt.commit(store, {
+    operation_id: String(request.operation_id),
+    expected_provider_revision: head.provider_revision,
+    next_projection: next,
+    events: [
+      {
+        schema_version: RECEIPT_SCHEMA,
+        kind: `goal_acceptance_tree_${String(treeOp)}`,
+        goal_id: goalId,
+        operation_id: request.operation_id,
+        revision: nextTree.revision,
+        digest: nextTree.digest,
+        tree_evolution_status: evolutionStatus,
+      },
+    ],
+    receipts: [{ ...command.identity, result: { ...result, goal_acceptance_contract: {} } }],
+  });
+  return replayWithCurrentProjection(store, committed, goalId);
+}
+
+async function local(
+  value: unknown,
+  kind:
+    | "inspect"
+    | "configure"
+    | "verify"
+    | "lifecycle"
+    | "refine"
+    | "handoff"
+    | "objective"
+    | "tree",
+): Promise<JsonObject> {
   let store: AuthorityStore | undefined;
   try {
     const request = canonicalAuthorityObject(value, "local acceptance request");
@@ -666,6 +953,7 @@ async function local(value: unknown, kind: "inspect" | "configure" | "verify" | 
       if (kind === "refine") return refineGoalAcceptanceOutcome(store, request);
       if (kind === "handoff") return handoffGoalAcceptanceOutcomes(store, request);
       if (kind === "objective") return updateGoalObjective(store, request);
+      if (kind === "tree") return mutateGoalAcceptanceTree(store, request);
       return kind === "verify"
         ? commitGoalAcceptanceVerification(store, request)
         : transitionGoalAcceptanceLifecycle(store, request);
@@ -714,4 +1002,7 @@ export async function updateLocalGoalObjective(value: unknown): Promise<JsonObje
 
 export async function handoffLocalGoalAcceptanceOutcomes(value: unknown): Promise<JsonObject> {
   return local(value, "handoff");
+}
+export async function mutateLocalGoalAcceptanceTree(value: unknown): Promise<JsonObject> {
+  return local(value, "tree");
 }

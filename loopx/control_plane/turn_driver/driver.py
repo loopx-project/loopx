@@ -498,7 +498,7 @@ def resolve_turn_session_scope(
     native_in_process_host: bool = False,
 ) -> str:
     """Select conversation session scope shared between planning and launch recheck."""
-    if native_in_process_host and host == "oar":
+    if native_in_process_host and host in {"oar", "ark-managed-agent"}:
         return (
             requested_session_scope
             if requested_session_scope is not None
@@ -631,7 +631,7 @@ def build_loopx_turn_plan(
         )
     capabilities = get_builtin_host_capabilities(host)
     flags = capabilities.supported_capabilities if capabilities is not None else ()
-    native_in_process_oar = native_in_process_host and host == "oar"
+    native_in_process_oar = native_in_process_host and host in {"oar", "ark-managed-agent"}
     native_thread_resume = "managed_thread_resume" in flags or native_in_process_oar
     if session_scope is None:
         session_scope = "agent" if native_thread_resume else "todo"
@@ -661,11 +661,14 @@ def build_loopx_turn_plan(
     # Check the complete source before route/session/transaction planning. Reuse
     # the action-hash boundary rather than adding a separate identity call.
     if current:
-        projection = _turn_envelope_result("planning_facts", payload=supplied,
+        projection = _turn_envelope_result(
+            "planning_facts",
+            payload=supplied,
             turn_instance_id=turn_instance_id,
-            **({"inspect_plan": True} if inspect_plan else {}),
-            **({"inspect_material": True} if inspect_material else {}),
-            **({"include_selected_work_basis": True} if include_selected_work_basis else {}))
+            inspect_plan=inspect_plan,
+            inspect_material=inspect_material,
+            include_selected_work_basis=include_selected_work_basis,
+        )
         envelope = _mapping(projection["work"])
     else:
         projection = _turn_envelope_result("driver_lineage", envelope=envelope,

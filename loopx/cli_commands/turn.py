@@ -129,13 +129,20 @@ def _handle_turn_command_scoped(
         if preparation_state_written is not False and effects.get("state_written") is not True:
             effects["state_written"] = preparation_state_written
     try:
+        host_recovery = None
+        recovery_command = getattr(args, "host_recovery_command_json", None)
+        if recovery_command is not None:
+            from ..control_plane.turn_driver.host_recovery import GenericHostRecoveryDescriptor
+            if args.host != "generic-cli" or not getattr(args, "validation_command_json", None):
+                raise ValueError("--host-recovery-command-json requires generic-cli and --validation-command-json")
+            host_recovery = GenericHostRecoveryDescriptor.parse(recovery_command)
         args.execution_mode = turn_cli_execution_mode(args.host, args.execution_mode)
         if args.host == "oar":
             from ..control_plane.turn_driver.oar_turn_host import normalize_oar_turn_runtime_id
 
             args.oar_runtime = normalize_oar_turn_runtime_id(getattr(args, "oar_runtime", None))
         if (native_host_runner is not None or native_session_binding_resolver is not None) and (
-            args.host not in {"codex-app-server", "oar"}
+            args.host not in {"codex-app-server", "oar", "ark-managed-agent"}
             or native_host_runner is None
             or native_session_binding_resolver is None
         ):
@@ -579,7 +586,9 @@ def _handle_turn_command_scoped(
                     return 1
             # Operation-equipped app-server sessions retain their Todo-bound
             # approval/handoff contract; this option controls exec conversation reuse.
-            native_in_process_oar = bool(args.host == "oar" and native_host_runner is not None)
+            native_in_process_oar = bool(
+                args.host in {"oar", "ark-managed-agent"} and native_host_runner is not None
+            )
             session_scope = resolve_turn_session_scope(
                 host=args.host,
                 requested_session_scope=args.session_scope,
@@ -596,10 +605,7 @@ def _handle_turn_command_scoped(
                 prepare_planned_iteration_context_for_strategy,
                 resolve_context_strategy_config,
             )
-            from ..capabilities.explore.turn_research_hooks import (
-                prepare_planned_iteration_context_for_research_mode,
-                resolve_turn_execution_config_for_goal,
-            )
+            from ..capabilities.turn_execution_config import resolve_turn_execution_config_for_goal
 
             strategy_config = resolve_context_strategy_config(
                 cli_mode=getattr(args, "context_strategy_mode", None),
@@ -630,8 +636,13 @@ def _handle_turn_command_scoped(
                 resume_turn_key=getattr(args, "resume_turn_key", None),
                 persist_backup=False,
             )
-            effective_iteration_context, _research_fork_pending = (
-                prepare_planned_iteration_context_for_research_mode(
+            _research_fork_pending: dict[str, Any] | None = None
+            if turn_execution_config.get("research_mode_enabled") is True:
+                from ..capabilities.explore.turn_research_hooks import (
+                    prepare_planned_iteration_context_for_research_mode,
+                )
+
+                effective_iteration_context, _research_fork_pending = prepare_planned_iteration_context_for_research_mode(
                     runtime_root=runtime_root,
                     goal_id=args.goal_id,
                     agent_id=args.agent_id,
@@ -640,7 +651,6 @@ def _handle_turn_command_scoped(
                     resume_requested=resume_requested,
                     resume_turn_key=getattr(args, "resume_turn_key", None),
                 )
-            )
 
             inspect_codex_binding = (
                 args.turn_command == "plan"
@@ -767,7 +777,7 @@ def _handle_turn_command_scoped(
                         **strategy_config,
                         "finalize_auto_epoch_reset": auto_epoch_reset_candidate,
                     },
-                    research_mode_config=turn_execution_config.get("research_mode"),
+                    research_mode_config=turn_execution_config.get("research_mode") or {},
                 )
                 cs_readback = (
                     payload.get("context_strategy_state")
@@ -801,7 +811,7 @@ def _handle_turn_command_scoped(
                                 **strategy_config,
                                 "finalize_auto_epoch_reset": False,
                             },
-                            research_mode_config=turn_execution_config.get("research_mode"),
+                            research_mode_config=turn_execution_config.get("research_mode") or {},
                         )
             capability_action = payload.get("capability_action")
             if isinstance(capability_action, dict):
@@ -873,6 +883,7 @@ def _handle_turn_command_scoped(
                 cli_start_replay=cli_start_replay,
                 turn_execution_config=turn_execution_config,
                 terminal_role_replay=terminal_role_replay,
+                host_recovery=host_recovery,
             )
             if payload.get("status") == "preview" and role_launch_fingerprint is not None:
                 payload["role_launch_fingerprint"] = role_launch_fingerprint

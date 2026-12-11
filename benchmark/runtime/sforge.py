@@ -11,6 +11,7 @@ import tarfile
 import tempfile
 import time
 import uuid
+from collections.abc import Sequence
 from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
 
@@ -28,6 +29,7 @@ from .codex import (
     native_child_instructions,
     normalize_claim_ttl_seconds,
     prepare_codex_home,
+    resolve_benchmark_frontier_allowlist,
 )
 from .codex_offline import CodexOffline, MODEL_CATALOG_REMOTE, stage_portable_python
 from .codex_readiness import native_readiness_budget
@@ -154,9 +156,20 @@ class SForgeWorker(CodexAgent):
                  native_result_scope: dict | None = None, complete_turn: bool = False,
                  claim_ttl_seconds: int | None = None,
                  semantic_unit_fold_json: str | None = None,
-                 context_strategy_mode: str | None = None):
+                 context_strategy_mode: str | None = None,
+                 workload_class: str | None = None,
+                 allow_frontier_models: Sequence[str] = ()):
         super().__init__(config)
         self.claim_ttl_seconds = normalize_claim_ttl_seconds(claim_ttl_seconds)
+        self.workload_class = (
+            workload_class.strip()
+            if isinstance(workload_class, str) and workload_class.strip()
+            else None
+        )
+        self.allow_frontier_models = resolve_benchmark_frontier_allowlist(
+            allow_frontier_models,
+            env={},
+        )
         self.execution = profile_execution(
             profile, task_entry=task_entry,
             context_delivery=context_delivery, turn_envelope=turn_envelope,
@@ -422,6 +435,8 @@ class SForgeWorker(CodexAgent):
                     model_catalog=offline._model_catalog_source,
                     model_catalog_destination=(Path(MODEL_CATALOG_REMOTE)
                                                if offline._model_catalog_staged else None),
+                    workload_class=self.workload_class,
+                    explicit_frontier_allowlist=self.allow_frontier_models,
                 )
                 for name in ("auth.json", "config.toml"):
                     if not (home / name).exists():
@@ -463,6 +478,8 @@ class SForgeWorker(CodexAgent):
                 **({"semantic_unit_fold_json": self.execution.semantic_unit_fold_json}
                    if self.execution.semantic_unit_fold_json is not None else {}),
                 context_strategy_mode=self.execution.context_strategy_mode,
+                workload_class=self.workload_class,
+                allow_frontier_models=self.allow_frontier_models,
             )
             asyncio.run(self.runtime.install(self.environment))
             if self.feedback == "native" and (self.execution_observation is not None
@@ -489,6 +506,9 @@ class SForgeWorker(CodexAgent):
                             model_catalog_destination=(Path(MODEL_CATALOG_REMOTE)
                                 if self.runtime._model_catalog_staged else None),
                             claim_ttl_seconds=self.claim_ttl_seconds,
+                            workload_class=self.workload_class,
+                            explicit_frontier_allowlist=self.allow_frontier_models,
+                            env=worker_env,
                         ).encode("utf-8"),
                     }
                 research_paths = asyncio.run(self.warm_start.stage(

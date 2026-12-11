@@ -12,7 +12,7 @@ import json
 import os
 from pathlib import Path
 import threading
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 import uuid
 from weakref import WeakValueDictionary
 

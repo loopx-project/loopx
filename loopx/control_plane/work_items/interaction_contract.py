@@ -14,7 +14,7 @@ from ..effect_runtime import effect_runtime_request_scope, effect_runtime_result
 
 from ...install_contract import render_host_cli_command
 
-from ..agents.agent_scope_frontier import AgentScopeFrontierAction, agent_scope_frontier_action as _agent_scope_frontier_action
+from ..agents.agent_scope_frontier import AgentScopeFrontierAction
 from ..agents.capability_gate import runtime_capabilities_for_cli_projection
 from ..agents.workspace_guard import (
     delivery_workspace_refresh_hint,
@@ -463,30 +463,6 @@ def _primary_due_monitor(payload: Mapping[str, object], *, mode: str) -> Mapping
     return None
 
 
-def _due_monitor_cli_actions(
-    monitor: Mapping[str, object], *, goal_id: str, scoped_cli_args: str, scheduler_args: str,
-    goal_ref_arg: str, turn_instance_id: str | None, runtime_root: str | None, registry_path: str | None,
-) -> list[str]:
-    prefix = selection.render_cli_command_prefix(runtime_root=runtime_root, registry_path=registry_path, host_shell=True)
-    bound_args = f"--goal-id {goal_id}{scoped_cli_args}{scheduler_args}{goal_ref_arg}"
-    todo_arg = f"--todo-id {shlex.quote(str(monitor['todo_id']))}"
-    if turn_instance_id is None:
-        return [f"{prefix} --format json quota should-run {bound_args} {todo_arg} {turn_instance_arg()}"]
-    target_key = monitor.get("target_key")
-    target_arg = f" --target-key {shlex.quote(str(target_key))}" if target_key else ""
-    return [
-        "Check the selected Monitor once. A successful check with its condition unmet "
-        "(including an absent watched file) is an unchanged observation: record it below. "
-        f"{MONITOR_RESULT_HASH_INSTRUCTION} Add --material-change only for a verified change. "
-        "Only inability to obtain an observation uses typed blocked writeback.",
-        f"{prefix} quota monitor-poll {bound_args} {todo_arg}{target_arg} "
-        f"{turn_instance_arg(turn_instance_id)} --use-current-task-lease "
-        f"--result-hash {required_environment_arg(AUXILIARY_MONITOR_RESULT_HASH_ENV)} --execute",
-        "The poll advances next_due_at from cadence and settles this Monitor Turn without "
-        "refresh-state or quota spend. Yield; independent work requires a fresh guarded Turn.",
-    ]
-
-
 # Observation is evidence, never an owner decision: no completion command is projected.
 # Keep the text free of quote characters; consumers shlex-split every action.
 MONITOR_USER_GATE_NOTICE = (
@@ -596,52 +572,6 @@ def _turn_scoped_cli_settlement_context(
     return cast(dict[str, object], cli_plan), cast(dict[str, object] | None, replan_settlement_contract)
 
 
-def _terminal_cli_actions(
-    *,
-    mode: str,
-    goal_id: str,
-    scoped_cli_args: str,
-    settlement_plan: Mapping[str, object] | None,
-    quota_spend_action: str,
-    capability_resolution_actions: list[str],
-    capability_reentry_actions: list[str],
-    command_prefix: str,
-) -> list[str]:
-    if mode == "capability_bridge_repair":
-        return capability_reentry_actions or [
-            "perform the projected real task-facing capability check, then rerun "
-            "quota in this same turn"
-        ]
-    resolution_actions = [
-        *capability_resolution_actions,
-        *capability_reentry_actions,
-    ]
-    if mode in {
-        "bounded_delivery",
-        "outcome_floor_recovery",
-        "control_plane_self_repair",
-        "boundary_projection_repair",
-        "scoped_user_gate_fallback",
-        "bounded_delivery_with_user_notice",
-    }:
-        typed_writeback = settlement_step_command(
-            settlement_plan,
-            SettlementStepKind.DURABLE_WRITEBACK,
-        )
-        return [
-            *resolution_actions,
-            typed_writeback
-            or f"{command_prefix} refresh-state --goal-id {goal_id} --classification <validated_progress>{scoped_cli_args}",
-            quota_spend_action,
-        ]
-    if mode in {"user_gate", "user_todo_blocker_push", "user_action_required"}:
-        return [
-            *resolution_actions,
-            "no quota spend for blocker-push/gate-notification",
-        ]
-    return ["no quota spend without validated transition/blocker writeback"]
-
-
 def _selection_recovery_command(
     payload: Mapping[str, object], *, available_capabilities: object,
     scheduler_execution_context: _SchedulerExecutionContext,
@@ -676,42 +606,159 @@ def _render_replan_successor_closeout_guard(
     ])
 
 
-def _deferred_resume_continuation(
-    todo_id: str, settlement_plan: Mapping[str, object] | None,
-    scheduler_args: str, typed_quota_guard: str,
-) -> list[str] | None:
-    """Render the existing same-Todo admission path."""
-    identity = (settlement_plan or {}).get("identity")
-    binding_args = settlement_binding_args(settlement_plan)
-    if (not scheduler_args or not binding_args or not isinstance(identity, Mapping)
-            or identity.get("todo_id") != todo_id):
-        return None
-    return [
-        typed_quota_guard + binding_args,
-        "After reopening, read the original Turn's guard above before delivery. "
-        "Only if it admits this same Todo, acquire the required fresh execution "
-        "claim/lease and continue its authorized work in this Turn; then validate "
-        "and settle the original binding once. If it refuses, follow its current "
-        "recovery or stop condition. Reopening alone grants no execution authority "
-        "and does not require a separate settle-and-wake cycle.",
-    ]
+def _build_cli_actions_request(
+    payload: Mapping[str, object],
+    *,
+    mode: str,
+    available_capabilities: object = None,
+    scheduler_execution_context: _SchedulerExecutionContext = None,
+    capability_reentry: Mapping[str, object] | None = None,
+    capability_reentry_resolved: bool = False,
+    settlement_plan: Mapping[str, object] | None = None,
+    turn_instance_id: str | None = None,
+    runtime_root: str | None = None,
+    registry_path: str | None = None,
+    recovery_lease_proof: Mapping[str, object] | None = None,
+) -> dict[str, object]:
+    """Transport bounded CLI-action facts; TypeScript owns mode routing and policy."""
+    checkpoint_command = _as_mapping(payload.get("settlement_progress")).get("checkpoint_context_command")
+    if isinstance(checkpoint_command, str):
+        return {"mode": mode, "checkpoint_context_command": checkpoint_command}
 
-
-def _dependency_cycle_cli_actions(
-    frontier: Mapping[str, object], *, command_prefix: str, goal_id: str,
-    lifecycle_actor_args: str, typed_quota_guard: str,
-) -> list[str]:
-    """Render the typed cycle repair without adding selection policy here."""
-    candidates = frontier.get("dependency_cycle_candidates")
-    if not isinstance(candidates, list) or not candidates:
-        return []
-    todo_id = str(candidates[0]["todo_id"])
-    return [
-        f"{command_prefix} todo list --goal-id {goal_id} --todo-id {todo_id}{lifecycle_actor_args}",
-        str(frontier["recommended_action"]),
-        f"{command_prefix} task-lease inspect --goal-id {goal_id} --todo-id {todo_id}",
-        typed_quota_guard,
-    ]
+    goal_id = str(payload.get("goal_id") or "<GOAL_ID>")
+    command_prefix = selection.render_cli_command_prefix(runtime_root=runtime_root, registry_path=registry_path)
+    host_shell_command_prefix = selection.render_cli_command_prefix(
+        runtime_root=runtime_root, registry_path=registry_path, host_shell=True,
+    )
+    agent_identity = _as_mapping(payload.get("agent_identity"))
+    scoped_cli_args = _scoped_cli_args(agent_identity, available_capabilities=available_capabilities)
+    lifecycle_actor_args = (
+        f" --agent-id {shlex.quote(str(agent_identity.get('agent_id')).strip())}"
+        if agent_identity.get("agent_id")
+        else ""
+    )
+    if settlement_plan is None:
+        settlement_plan, _ = _turn_scoped_cli_settlement_context(
+            payload, available_capabilities=available_capabilities,
+            scheduler_execution_context=scheduler_execution_context,
+            turn_instance_id=turn_instance_id, runtime_root=runtime_root, registry_path=registry_path,
+        )
+    settlement_args = settlement_binding_args(settlement_plan)
+    scheduler_args = _optional_scheduler_args(scheduler_execution_context)
+    goal_ref_arg = _goal_ref_cli_arg(payload)
+    selection_template = selection.action_portfolio_selection_command_template(
+        payload, scoped_cli_args=scoped_cli_args, scheduler_args=scheduler_args,
+        turn_instance_id=turn_instance_id, runtime_root=runtime_root, registry_path=registry_path,
+    )
+    selection_command_with_args = (
+        selection_template + (host_goal_turn_start_args(scheduler_execution_context) if turn_instance_id is None else "") + goal_ref_arg
+        if selection_template
+        else None
+    )
+    typed_quota_guard = (
+        f"{command_prefix} --format json quota should-run --goal-id {goal_id}{scoped_cli_args}{scheduler_args}{goal_ref_arg}"
+        if scheduler_args
+        else "rerun the typed quota_guard from the current host packet"
+    )
+    turn_reentry_action = (
+        None
+        if selection_command_with_args
+        else host_goal_turn_reentry_action(
+            payload, settlement_plan, scheduler_execution_context, turn_instance_id, typed_quota_guard,
+        )
+    )
+    quota_spend_action = build_quota_spend_action(
+        goal_id, scoped_cli_args=scoped_cli_args, payload=payload, settlement_plan=settlement_plan,
+        scheduler_execution_context=scheduler_execution_context, command_prefix=command_prefix,
+    )
+    capability_resolution_actions = build_capability_resolution_writeback_actions(
+        payload.get("capability_gate"), goal_id=goal_id, agent_id=_optional_str(agent_identity.get("agent_id")),
+    )
+    if capability_reentry is None and not capability_reentry_resolved:
+        capability_reentry = capability_reentry_adapter.build_runtime_capability_reentry_packet(
+            payload, available_capabilities=available_capabilities,
+            scheduler_execution_context=scheduler_execution_context,
+            turn_instance_id=turn_instance_id, runtime_root=runtime_root,
+        )
+    raw_candidates = capability_reentry.get("candidates") if capability_reentry is not None else None
+    capability_reentry_actions = (
+        [str(c["command"]) for c in raw_candidates if isinstance(c, Mapping)]
+        if isinstance(raw_candidates, list)
+        else []
+    )
+    primary_due_monitor = _primary_due_monitor(payload, mode=mode)
+    recovery = _as_mapping(payload.get("unsettled_host_turn_recovery"))
+    override_actions: list[str] | None = None
+    if mode == "unsettled_host_turn_recovery" or recovery.get("repair") == "execution_loss_closeout":
+        override_actions = recovery_cli_actions(
+            payload, command_prefix=command_prefix, goal_id=goal_id, lifecycle_actor_args=lifecycle_actor_args,
+            typed_quota_guard=typed_quota_guard, turn_instance_id=turn_instance_id, lease_proof=recovery_lease_proof,
+        )
+    elif mode == "autonomous_replan":
+        override_actions = build_autonomous_replan_cli_actions(
+            payload, goal_id=goal_id, settlement_args=settlement_args, scoped_cli_args=scoped_cli_args,
+            quota_spend_action=quota_spend_action, settlement_chain_ready=settlement_plan is not None,
+            command_prefix=command_prefix, lifecycle_actor_args=lifecycle_actor_args, runtime_root=runtime_root,
+            quota_guard_action=(
+                f"{typed_quota_guard} --turn-instance-id {shlex.quote(turn_instance_id)}"
+                if scheduler_args and turn_instance_id else None
+            ),
+            successor_closeout_guard=_render_replan_successor_closeout_guard(
+                settlement_plan=settlement_plan, scheduler_args=scheduler_args, typed_quota_guard=typed_quota_guard,
+            ),
+        )
+    pending_intent = _as_mapping(payload.get("pending_capability_intent"))
+    selected_todo = _as_mapping(payload.get("selected_todo"))
+    identity = _as_mapping((settlement_plan or {}).get("identity"))
+    return {
+        "mode": mode, "goal_id": goal_id, "command_prefix": command_prefix,
+        "host_shell_command_prefix": host_shell_command_prefix,
+        "scoped_cli_args": scoped_cli_args, "lifecycle_actor_args": lifecycle_actor_args,
+        "settlement_args": settlement_args, "scheduler_args": scheduler_args,
+        "goal_ref_arg": goal_ref_arg, "typed_quota_guard": typed_quota_guard,
+        "turn_instance_id": turn_instance_id,
+        "turn_instance_arg_concrete": turn_instance_arg(turn_instance_id) if turn_instance_id is not None else None,
+        "turn_instance_arg_default": turn_instance_arg(),
+        "result_hash_env_arg": required_environment_arg(AUXILIARY_MONITOR_RESULT_HASH_ENV),
+        "heartbeat_turn_receipt_enabled": (
+            scheduler_runtime_profile_for_execution_context(scheduler_execution_context)
+            in APP_HEARTBEAT_SETTLEMENT_RUNTIME_PROFILES
+        ),
+        "selection_command_with_args": selection_command_with_args,
+        "turn_reentry_action": turn_reentry_action,
+        "pending_capability_intent_command": (
+            protocol_action_text(pending_intent.get("command"), limit=1200)
+            if mode == "governed_capability_intent" else None
+        ),
+        "quota_spend_action": quota_spend_action,
+        "capability_resolution_actions": capability_resolution_actions,
+        "capability_reentry_actions": capability_reentry_actions,
+        "typed_writeback_command": settlement_step_command(settlement_plan, SettlementStepKind.DURABLE_WRITEBACK),
+        "settlement_identity_todo_id": _optional_str(identity.get("todo_id")),
+        "primary_due_monitor": (
+            {"todo_id": primary_due_monitor.get("todo_id"), "target_key": primary_due_monitor.get("target_key")}
+            if primary_due_monitor is not None else None
+        ),
+        "automation_prompt_upgrade": (
+            dict(_as_mapping(payload.get("automation_prompt_upgrade")))
+            if mode == "automation_prompt_upgrade" else None
+        ),
+        "task_orchestration_adaptive": _as_mapping(payload.get("task_orchestration_contract")).get("mode") == "adaptive",
+        "agent_scope_frontier": (
+            dict(_as_mapping(payload.get("agent_scope_frontier")))
+            if mode == AgentScopeFrontierAction.SUCCESSOR_REPLAN_REQUIRED.value else None
+        ),
+        "blocked_successor_wait_observation_required": (
+            _blocked_successor_wait_observation_required(payload)
+            if mode == AgentScopeFrontierAction.AGENT_SCOPE_WAIT.value else False
+        ),
+        "workspace_guard_missing_task_repository": (
+            workspace_guard_missing_task_repository(_as_mapping(payload.get("workspace_guard")))
+            if mode == "agent_workspace_repair" else False
+        ),
+        "selected_todo_id": normalize_todo_id(selected_todo.get("todo_id")),
+        "override_actions": override_actions,
+    }
 
 
 def interaction_next_cli_actions(
@@ -735,366 +782,24 @@ def interaction_next_cli_actions(
             turn_instance_id=turn_instance_id, runtime_root=runtime_root,
             registry_path=registry_path,
         )]
-    return _admitted_interaction_next_cli_actions(
-        payload, mode=mode, available_capabilities=available_capabilities,
-        scheduler_execution_context=scheduler_execution_context, capability_reentry=capability_reentry,
-        capability_reentry_resolved=capability_reentry_resolved, settlement_plan=settlement_plan,
-        turn_instance_id=turn_instance_id, runtime_root=runtime_root, registry_path=registry_path,
-        recovery_lease_proof=recovery_lease_proof,
-    )
-
-
-def _automation_prompt_upgrade_cli_actions(
-    payload: Mapping[str, object], *, command_prefix: str, goal_id: str,
-) -> list[str]:
-    """Render the existing prompt-upgrade commands without selecting work."""
-    automation_prompt_upgrade = _as_mapping(payload.get("automation_prompt_upgrade"))
-    example_commands = automation_prompt_upgrade.get("agent_example_commands")
-    actions = [
-        str(item.get("command") or "").strip()
-        for item in (example_commands if isinstance(example_commands, list) else [])
-        if isinstance(item, dict)
-    ]
-    completion_command = str(
-        automation_prompt_upgrade.get("completion_command") or ""
-    ).strip()
-    if completion_command:
-        actions.append(completion_command)
-    return [action for action in actions if action] or [
-        f"{command_prefix} heartbeat-prompt --thin --goal-id {goal_id} --agent-id <registered-agent> --agent-scope '<scope>'",
-    ]
-
-
-def _successor_replan_required_cli_actions(
-    payload: Mapping[str, object],
-    *,
-    command_prefix: str,
-    goal_id: str,
-    lifecycle_actor_args: str,
-    settlement_args: str,
-    scoped_cli_args: str,
-    quota_spend_action: str,
-    settlement_plan: Mapping[str, object] | None,
-    scheduler_args: str,
-    typed_quota_guard: str,
-) -> list[str]:
-    """Render successor-replan CLI steps without owning Todo selection."""
-    agent_scope_frontier = _as_mapping(payload.get("agent_scope_frontier"))
-    if cycle_actions := _dependency_cycle_cli_actions(
-        agent_scope_frontier, command_prefix=command_prefix, goal_id=goal_id,
-        lifecycle_actor_args=lifecycle_actor_args, typed_quota_guard=typed_quota_guard,
-    ):
-        return cycle_actions
-
-    def _replan_refresh(classification: str) -> str:
-        return (
-            f"{command_prefix} refresh-state --goal-id {goal_id} --classification {classification} "
-            f"--delivery-batch-scale single_surface --delivery-outcome outcome_progress"
-            f"{settlement_args}{scoped_cli_args}"
-        )
-
-    monitor_candidates = agent_scope_frontier.get("monitor_blocked_resume_candidates")
-    if isinstance(monitor_candidates, list) and monitor_candidates:
-        first_candidate = _as_mapping(monitor_candidates[0])
-        monitor_todo_id = str(first_candidate.get("blocking_monitor_todo_id") or "<monitor_todo_id>")
-        gated_todo_id = str(first_candidate.get("todo_id") or "<gated_todo_id>")
-        return [
-            f"{command_prefix} todo complete --goal-id {goal_id} --todo-id {monitor_todo_id}{lifecycle_actor_args} --evidence '<validated gate evidence>'",
-            f"{command_prefix} todo update --goal-id {goal_id} --todo-id {gated_todo_id}{lifecycle_actor_args} --note '<public-safe gate repair reason>'",
-            _replan_refresh("standing_monitor_gate_repair_recorded"),
-            quota_spend_action,
-        ]
-    route_candidates = agent_scope_frontier.get("route_continuation_replan_candidates")
-    if isinstance(route_candidates, list) and route_candidates:
-        return [
-            f"{command_prefix} todo add --goal-id {goal_id} --role agent --text '<public-safe route continuation advancement todo>'",
-            _replan_refresh("route_continuation_replan_recorded"),
-            quota_spend_action,
-        ]
-    candidates = agent_scope_frontier.get("deferred_resume_candidates")
-    first_candidate = (
-        _as_mapping(candidates[0])
-        if isinstance(candidates, list) and candidates
-        else {}
-    )
-    todo_id = str(first_candidate.get("todo_id") or "<todo_id>")
-    reopen = (
-        f"{command_prefix} todo update --goal-id {goal_id} --todo-id {todo_id}"
-        f"{lifecycle_actor_args} --status open --clear-resume-when "
-        "--reason '<public-safe successor replan reason>'"
-    )
-    if continuation := _deferred_resume_continuation(
-        todo_id, settlement_plan, scheduler_args, typed_quota_guard,
-    ):
-        return [reopen, *continuation]
-    return [reopen, _replan_refresh("successor_replan_recorded"), quota_spend_action]
-
-
-def _agent_workspace_repair_cli_actions(
-    payload: Mapping[str, object],
-    *,
-    command_prefix: str,
-    goal_id: str,
-    lifecycle_actor_args: str,
-    typed_quota_guard: str,
-) -> list[str]:
-    """Render workspace-guard remediation steps without mutating Goal state."""
-    if workspace_guard_missing_task_repository(_as_mapping(payload.get("workspace_guard"))):
-        selected_todo = _as_mapping(payload.get("selected_todo"))
-        selected_todo_id = normalize_todo_id(selected_todo.get("todo_id"))
-        todo_arg = (
-            f" --todo-id {shlex.quote(selected_todo_id)}"
-            if selected_todo_id
-            else ""
-        )
-        return [
-            (
-                f"if this Todo targets the current repository: {command_prefix} todo update "
-                f"--goal-id {goal_id}{todo_arg}{lifecycle_actor_args} "
-                "--task-repository <credential-free-git-identity>; otherwise create or switch "
-                "to an independent worktree of the Goal repository"
-            ),
-            typed_quota_guard,
-        ]
-    return ["create or switch to an independent git worktree/branch", typed_quota_guard]
-
-
-def _admitted_interaction_next_cli_actions(
-    payload: Mapping[str, object],
-    *,
-    mode: str,
-    available_capabilities: object = None,
-    scheduler_execution_context: _SchedulerExecutionContext = None,
-    capability_reentry: Mapping[str, object] | None = None,
-    capability_reentry_resolved: bool = False,
-    settlement_plan: Mapping[str, object] | None = None,
-    turn_instance_id: str | None = None,
-    runtime_root: str | None = None,
-    registry_path: str | None = None,
-    recovery_lease_proof: Mapping[str, object] | None = None,
-) -> list[str]:
-    progress = _as_mapping(payload.get("settlement_progress"))
-    if isinstance(command := progress.get("checkpoint_context_command"), str):
-        return [command]
-    goal_id = str(payload.get("goal_id") or "<GOAL_ID>")
-    command_prefix = selection.render_cli_command_prefix(runtime_root=runtime_root, registry_path=registry_path)
-    agent_identity = _as_mapping(payload.get("agent_identity"))
-    scoped_cli_args = _scoped_cli_args(
-        agent_identity,
-        available_capabilities=available_capabilities,
-    )
-    lifecycle_actor_args = (
-        f" --agent-id {shlex.quote(str(agent_identity.get('agent_id')).strip())}"
-        if agent_identity.get("agent_id")
-        else ""
-    )
-    if settlement_plan is None:
-        settlement_plan, _replan_settlement_contract = _turn_scoped_cli_settlement_context(
-            payload,
-            available_capabilities=available_capabilities,
-            scheduler_execution_context=scheduler_execution_context,
-            turn_instance_id=turn_instance_id,
-            runtime_root=runtime_root,
-            registry_path=registry_path,
-        )
-    settlement_args = settlement_binding_args(settlement_plan)
-    scheduler_args = _optional_scheduler_args(scheduler_execution_context)
-    selection_command_template = selection.action_portfolio_selection_command_template(
+    request = _build_cli_actions_request(
         payload,
-        scoped_cli_args=scoped_cli_args,
-        scheduler_args=scheduler_args,
+        mode=mode,
+        available_capabilities=available_capabilities,
+        scheduler_execution_context=scheduler_execution_context,
+        capability_reentry=capability_reentry,
+        capability_reentry_resolved=capability_reentry_resolved,
+        settlement_plan=settlement_plan,
         turn_instance_id=turn_instance_id,
         runtime_root=runtime_root,
         registry_path=registry_path,
+        recovery_lease_proof=recovery_lease_proof,
     )
-    if selection_command_template:
-        if turn_instance_id is None:
-            selection_command_template += host_goal_turn_start_args(scheduler_execution_context)
-        return [selection_command_template + _goal_ref_cli_arg(payload)]
-    goal_ref_arg = _goal_ref_cli_arg(payload)
-    typed_quota_guard = (
-        f"{command_prefix} --format json quota should-run --goal-id {goal_id}"
-        f"{scoped_cli_args}{scheduler_args}{goal_ref_arg}"
-        if scheduler_args
-        else "rerun the typed quota_guard from the current host packet"
-    )
-    if turn_reentry_action := host_goal_turn_reentry_action(
-        payload, settlement_plan, scheduler_execution_context, turn_instance_id, typed_quota_guard
-    ):
-        return [turn_reentry_action]
-    typed_monitor_poll = (
-        f"{command_prefix} quota monitor-poll --goal-id {goal_id}{scoped_cli_args}"
-        f"{scheduler_args}{goal_ref_arg} --execute"
-        if scheduler_args
-        else "use the current host packet's typed monitor command"
-    )
-    typed_heartbeat_receipt_retry = (
-        f"on missing/write_failed heartbeat_receipt only: {typed_quota_guard} "
-        f"{turn_instance_arg()}"
-        if scheduler_args
-        else (
-            "on missing/write_failed heartbeat_receipt only: retry the current "
-            "host packet's typed quota guard with the same heartbeat turn id"
-        )
-    )
-    heartbeat_turn_receipt_enabled = (
-        scheduler_runtime_profile_for_execution_context(
-            scheduler_execution_context
-        )
-        in APP_HEARTBEAT_SETTLEMENT_RUNTIME_PROFILES
-    )
-    if mode == "governed_capability_intent":
-        projection = (
-            intent if isinstance(intent := payload.get("pending_capability_intent"), Mapping)
-            else {}
-        )
-        command = protocol_action_text(projection.get("command"), limit=1200)
-        return [command] if command else []
-    quota_spend_action = build_quota_spend_action(
-        goal_id,
-        scoped_cli_args=scoped_cli_args,
-        payload=payload,
-        settlement_plan=settlement_plan,
-        scheduler_execution_context=scheduler_execution_context,
-        command_prefix=command_prefix,
-    )
-    capability_resolution_actions = build_capability_resolution_writeback_actions(
-        payload.get("capability_gate"),
-        goal_id=goal_id,
-        agent_id=_optional_str(agent_identity.get("agent_id")),
-    )
-    if capability_reentry is None and not capability_reentry_resolved:
-        capability_reentry = capability_reentry_adapter.build_runtime_capability_reentry_packet(
-            payload,
-            available_capabilities=available_capabilities,
-            scheduler_execution_context=scheduler_execution_context,
-            turn_instance_id=turn_instance_id,
-            runtime_root=runtime_root,
-        )
-    raw_candidates = capability_reentry.get("candidates") if capability_reentry is not None else None
-    capability_reentry_actions = (
-        [str(candidate["command"]) for candidate in raw_candidates if isinstance(candidate, Mapping)]
-        if isinstance(raw_candidates, list)
-        else []
-    )
-    if mode == "terminal_no_followup":
-        return ["no quota spend until explicit goal resume or newly projected work"]
-    if mode == "agent_monitor_only":
-        return ["no quota spend until a due monitor, verified direct reply, or explicit work-mode change"]
-    if mode == "automation_prompt_upgrade":
-        return _automation_prompt_upgrade_cli_actions(
-            payload, command_prefix=command_prefix, goal_id=goal_id,
-        )
-    if mode == "monitor_quiet_skip":
-        return (
-            [typed_heartbeat_receipt_retry]
-            if heartbeat_turn_receipt_enabled
-            else [typed_monitor_poll, typed_quota_guard]
-        )
-    if mode == "heartbeat_settled_skip":
-        return [
-            "finish this heartbeat without another poll, writeback, or quota spend; "
-            "the next scheduler trigger must use a fresh turn identity"
-        ]
-    if monitor := _primary_due_monitor(payload, mode=mode):
-        return _due_monitor_cli_actions(
-            monitor, goal_id=goal_id, scoped_cli_args=scoped_cli_args, scheduler_args=scheduler_args,
-            goal_ref_arg=goal_ref_arg, turn_instance_id=turn_instance_id,
-            runtime_root=runtime_root, registry_path=registry_path,
-        )
-    if mode == "monitor_due":
-        return [typed_monitor_poll, typed_quota_guard]
-    task_orchestration_contract = payload.get("task_orchestration_contract")
-    if (
-        mode == "task_orchestration"
-        and isinstance(task_orchestration_contract, Mapping)
-        and task_orchestration_contract.get("mode") == "adaptive"
-    ):
-        return [typed_quota_guard]
-    if mode == AgentScopeFrontierAction.SUCCESSOR_REPLAN_REQUIRED.value:
-        return _successor_replan_required_cli_actions(
-            payload,
-            command_prefix=command_prefix,
-            goal_id=goal_id,
-            lifecycle_actor_args=lifecycle_actor_args,
-            settlement_args=settlement_args,
-            scoped_cli_args=scoped_cli_args,
-            quota_spend_action=quota_spend_action,
-            settlement_plan=settlement_plan,
-            scheduler_args=scheduler_args,
-            typed_quota_guard=typed_quota_guard,
-        )
-    if (
-        mode == AgentScopeFrontierAction.AGENT_SCOPE_WAIT.value
-        and _blocked_successor_wait_observation_required(payload)
-    ):
-        return [typed_monitor_poll, typed_quota_guard]
-    if _agent_scope_frontier_action(mode) is not None:
-        return ["no quota spend while this agent has no in-scope runnable candidate", typed_quota_guard]
-    if mode == "external_evidence_observation":
-        return [
-            "read approved controller/job/marker/writeback surfaces only",
-            (
-                "on a substantive transition or blocker only: "
-                f"{command_prefix} refresh-state --goal-id {goal_id} "
-                "--classification <compact_blocker_or_transition> "
-                "--delivery-batch-scale <scale> --delivery-outcome <outcome>"
-                f"{settlement_args}{scoped_cli_args}"
-            ),
-            (
-                "after that accountable writeback receipt only: "
-                f"{quota_spend_action}; otherwise do not spend for unchanged observation"
-            ),
-        ]
-    if mode == "agent_workspace_repair":
-        return _agent_workspace_repair_cli_actions(
-            payload,
-            command_prefix=command_prefix,
-            goal_id=goal_id,
-            lifecycle_actor_args=lifecycle_actor_args,
-            typed_quota_guard=typed_quota_guard,
-        )
-    recovery = _as_mapping(payload.get("unsettled_host_turn_recovery"))
-    if mode == "unsettled_host_turn_recovery" or recovery.get("repair") == "execution_loss_closeout":
-        return recovery_cli_actions(
-            payload,
-            command_prefix=command_prefix,
-            goal_id=goal_id,
-            lifecycle_actor_args=lifecycle_actor_args,
-            typed_quota_guard=typed_quota_guard,
-            turn_instance_id=turn_instance_id,
-            lease_proof=recovery_lease_proof,
-        )
-    if mode == "autonomous_replan":
-        return build_autonomous_replan_cli_actions(
-            payload,
-            goal_id=goal_id,
-            settlement_args=settlement_args,
-            scoped_cli_args=scoped_cli_args,
-            quota_spend_action=quota_spend_action,
-            settlement_chain_ready=settlement_plan is not None,
-            command_prefix=command_prefix,
-            lifecycle_actor_args=lifecycle_actor_args,
-            runtime_root=runtime_root,
-            quota_guard_action=(
-                f"{typed_quota_guard} --turn-instance-id {shlex.quote(turn_instance_id)}"
-                if scheduler_args and turn_instance_id else None
-            ),
-            successor_closeout_guard=_render_replan_successor_closeout_guard(
-                settlement_plan=settlement_plan, scheduler_args=scheduler_args,
-                typed_quota_guard=typed_quota_guard,
-            ),
-        )
-    return _terminal_cli_actions(
-        mode=mode,
-        goal_id=goal_id,
-        scoped_cli_args=scoped_cli_args,
-        settlement_plan=settlement_plan,
-        quota_spend_action=quota_spend_action,
-        capability_resolution_actions=capability_resolution_actions,
-        capability_reentry_actions=capability_reentry_actions,
-        command_prefix=command_prefix,
-    )
+    result = effect_runtime_result("work_item.interaction_cli_actions.project", request)
+    actions = result.get("next_cli_actions") if isinstance(result, dict) else None
+    if not isinstance(actions, list) or any(not isinstance(item, str) for item in actions):
+        raise RuntimeError("TypeScript interaction CLI actions projection is malformed")
+    return actions
 
 
 def _interaction_reads_and_arbitration(
@@ -1168,60 +873,6 @@ def _interaction_reads_and_arbitration(
     return cast(list[dict[str, object]], projected), SchedulerArbitration.from_projection(result.get("arbitration"))
 
 
-_MODE_SPEND_POLICIES: dict[str, str] = {
-    "governed_capability_intent": "the capability consumer persists its own idempotent receipt",
-    "terminal_no_followup": "no spend for terminal automation shutdown",
-    "agent_monitor_only": "no spend while advancement is paused and no monitor is due",
-    "user_gate": "no spend for gate or blocker push",
-    "user_todo_blocker_push": "no spend for gate or blocker push",
-    "user_action_required": "no spend for gate or blocker push",
-    "monitor_quiet_skip": "no spend for unchanged heartbeat stall receipt",
-    "heartbeat_settled_skip": "no spend for an already-settled heartbeat turn",
-    "monitor_due": (
-        "spend once only after a validated material monitor transition; "
-        "unchanged monitor polls are no-spend"
-    ),
-    AgentScopeFrontierAction.SUCCESSOR_REPLAN_REQUIRED.value: (
-        "spend once after validated successor replan/todo writeback"
-    ),
-    "agent_workspace_repair": "no spend for moving agent work into an independent worktree",
-    "unsettled_host_turn_recovery": "no spend for repairing the prior Turn closeout",
-    "automation_prompt_upgrade": "no spend until the host update is acknowledged and quota reruns",
-    "capability_bridge_repair": (
-        "no spend or advancement checkpoint for capability verification; rerun "
-        "quota in the same turn"
-    ),
-}
-
-
-def _interaction_spend_policy(
-    execution_obligation: Mapping[str, object],
-    heartbeat_recommendation: Mapping[str, object],
-    *,
-    mode: str,
-    spend_after_validation: bool,
-) -> str | None:
-    if policy := _MODE_SPEND_POLICIES.get(mode):
-        return policy
-    if _agent_scope_frontier_action(mode) is not None:
-        return "no spend while the current agent has no in-scope runnable candidate"
-    if mode == "autonomous_replan":
-        return (
-            "spend only after accountable replan delta; no spend for "
-            "surface_only watch-lane continuation"
-            if spend_after_validation
-            else "no spend for Todo lifecycle settlement; rerun quota after the transition"
-        )
-    if spend_after_validation:
-        return "spend once after validated writeback"
-    raw_policy = execution_obligation.get("spend_policy") or heartbeat_recommendation.get(
-        "spend_policy"
-    )
-    if isinstance(raw_policy, str) and len(raw_policy) <= 80:
-        return raw_policy
-    return "no spend without validated transition"
-
-
 def _blocked_priority_fallback_user_reason(payload: Mapping[str, object]) -> str | None:
     fallback = _as_mapping(payload.get("blocked_priority_fallback"))
     if not fallback:
@@ -1236,22 +887,6 @@ def _blocked_priority_fallback_user_reason(payload: Mapping[str, object]) -> str
     # condition and the next action — and it takes precedence over the generic
     # fallback prose. The rendering lives with the notice contract.
     return blocked_priority_fallback_owner_reason(fallback)
-
-
-def _interaction_spend_after_validation(mode: str) -> bool:
-    return mode in {
-        "bounded_delivery",
-        "outcome_floor_recovery",
-        "autonomous_replan",
-        "control_plane_self_repair",
-        "boundary_projection_repair",
-        "external_evidence_observation",
-        "monitor_due",
-        "task_orchestration",
-        AgentScopeFrontierAction.SUCCESSOR_REPLAN_REQUIRED.value,
-        "scoped_user_gate_fallback",
-        "bounded_delivery_with_user_notice",
-    }
 
 
 def _interaction_user_reason(payload: Mapping[str, object]) -> object:
@@ -1345,52 +980,7 @@ def _build_interaction_user_channel(
     return channel
 
 
-def _build_interaction_response_plan(
-    *,
-    user_channel: Mapping[str, object],
-    agent_channel: Mapping[str, object],
-) -> dict[str, object] | None:
-    """Project the exact host-visible response for a blocking user gate."""
-
-    if not (
-        user_channel.get("action_required") is True
-        and user_channel.get("non_gating_notice") is not True
-        and user_channel.get("notify") == "NOTIFY"
-        and agent_channel.get("must_attempt") is False
-        and agent_channel.get("delivery_allowed") is False
-        and agent_channel.get("quiet_noop_allowed") is False
-    ):
-        return None
-    return {
-        "schema_version": INTERACTION_RESPONSE_PLAN_SCHEMA_VERSION,
-        "kind": "surface_user_gate",
-        "decision": "ask_user",
-        "action_sequence": ["notify", "wait"],
-        "silent_wait_allowed": False,
-    }
-
-
-def _auxiliary_monitor_receipt_binding_required(payload: Mapping[str, object]) -> bool:
-    """Whether this Turn's own receipt is intentionally identity-less.
-
-    A guard whose portfolio requires an explicit turn binding commits a receipt
-    with no settlement identity, and the turn-scoped poll refuses to observe
-    through a receipt that binds nothing. Advertising `ready` for that Turn
-    would offer a command whose only possible outcome is an identity refusal, so
-    the projection has to say which binding is missing instead.
-    """
-
-    portfolio = payload.get("action_portfolio")
-    policy = (
-        portfolio.get("selection_policy") if isinstance(portfolio, Mapping) else None
-    )
-    return (
-        isinstance(policy, Mapping)
-        and policy.get("requires_explicit_turn_binding") is True
-    )
-
-
-def _build_interaction_cli_channel(
+def _project_interaction_cli_channel(
     payload: Mapping[str, object],
     execution_obligation: Mapping[str, object],
     heartbeat_recommendation: Mapping[str, object],
@@ -1398,7 +988,8 @@ def _build_interaction_cli_channel(
     mode: str,
     selection_recovery_required: bool,
     turn_binding_required: bool,
-    spend_after_validation: bool,
+    user_channel: Mapping[str, object],
+    agent_channel: Mapping[str, object],
     available_capabilities: object = None,
     scheduler_execution_context: _SchedulerExecutionContext = None,
     capability_reentry: Mapping[str, object] | None = None,
@@ -1406,235 +997,114 @@ def _build_interaction_cli_channel(
     runtime_root: str | None = None,
     registry_path: str | None = None,
     recovery_lease_proof: Mapping[str, object] | None = None,
-) -> dict[str, object]:
-    progress = _as_mapping(payload.get("settlement_progress"))
-    if isinstance(command := progress.get("checkpoint_context_command"), str):
-        return {
-            "next_cli_actions": [command],
-            "spend_allowed_now": False,
-            "spend_after_validation": False,
-            "spend_policy": "Recover the original blocked checkpoint before settlement.",
+) -> tuple[dict[str, object], dict[str, object] | None, dict[str, object] | None]:
+    """Transport bounded CLI-channel facts; TypeScript owns channel projection."""
+    checkpoint_command = _as_mapping(payload.get("settlement_progress")).get("checkpoint_context_command")
+    settlement_plan: dict[str, object] | None = None
+    replan_settlement_contract: dict[str, object] | None = None
+    if isinstance(checkpoint_command, str):
+        request: dict[str, object] = {"mode": mode, "checkpoint_context_command": checkpoint_command}
+    elif selection_recovery_required:
+        request = {
+            "mode": mode,
+            "selection_recovery_cli_channel": selection.action_selection_recovery_cli_channel(
+                _selection_recovery_command(
+                    payload, available_capabilities=available_capabilities,
+                    scheduler_execution_context=scheduler_execution_context,
+                    turn_instance_id=turn_instance_id, runtime_root=runtime_root, registry_path=registry_path,
+                )
+            ),
         }
-    if selection_recovery_required:
-        return selection.action_selection_recovery_cli_channel(_selection_recovery_command(
+    else:
+        settlement_plan, replan_settlement_contract = _turn_scoped_cli_settlement_context(
             payload, available_capabilities=available_capabilities,
             scheduler_execution_context=scheduler_execution_context,
-            turn_instance_id=turn_instance_id, runtime_root=runtime_root,
-            registry_path=registry_path,
-        ))
-    spend_after_selection = selection.delivery_spend_allowed(payload, spend_after_validation)
-    primary_monitor = _primary_due_monitor(payload, mode=mode)
-    if primary_monitor is not None:
-        spend_after_selection = False
-    settlement_plan, replan_settlement_contract = (
-        _turn_scoped_cli_settlement_context(
-            payload,
-            available_capabilities=available_capabilities,
-            scheduler_execution_context=scheduler_execution_context,
-            turn_instance_id=turn_instance_id,
-            runtime_root=runtime_root,
-            registry_path=registry_path,
+            turn_instance_id=turn_instance_id, runtime_root=runtime_root, registry_path=registry_path,
         )
-    )
-    next_cli_actions = _admitted_interaction_next_cli_actions(
-        payload,
-        mode=mode,
-        available_capabilities=available_capabilities,
-        scheduler_execution_context=scheduler_execution_context,
-        capability_reentry=capability_reentry,
-        capability_reentry_resolved=True,
-        settlement_plan=settlement_plan,
-        turn_instance_id=turn_instance_id,
-        runtime_root=runtime_root,
-        registry_path=registry_path,
-        recovery_lease_proof=recovery_lease_proof,
-    )
-    channel: dict[str, object] = {
-        "next_cli_actions": next_cli_actions,
-        "spend_allowed_now": False,
-        "spend_after_validation": spend_after_selection,
-        "spend_policy": _interaction_spend_policy(
-            execution_obligation,
-            heartbeat_recommendation,
-            mode=mode,
-            spend_after_validation=spend_after_selection,
-        ),
-    }
-    if primary_monitor is not None and settlement_plan is not None:
-        # Retain the unavailable-observation recovery route, never a poll debit.
-        channel["settlement_plan"] = settlement_plan
-        channel["spend_policy"] = (
-            "Record an obtained observation with next_cli_actions (unchanged is no-spend). "
-            "Use settlement_plan only if unable to observe, for typed blocked closeout without spend."
+        request = _build_cli_actions_request(
+            payload, mode=mode, available_capabilities=available_capabilities,
+            scheduler_execution_context=scheduler_execution_context, capability_reentry=capability_reentry,
+            capability_reentry_resolved=True, settlement_plan=settlement_plan, turn_instance_id=turn_instance_id,
+            runtime_root=runtime_root, registry_path=registry_path, recovery_lease_proof=recovery_lease_proof,
         )
-    if turn_binding_required:
-        return {
-            "turn_binding_required": True,
-            "next_cli_actions": next_cli_actions,
-            "spend_allowed_now": False,
-            "spend_after_validation": False,
-            "spend_policy": "bind this Goal's work Turn through the projected guard before work or settlement",
-        }
-    work_lane = _as_mapping(payload.get("work_lane_contract"))
-    if (
-        primary_monitor is not None
-        and turn_instance_id
-        and open_user_gate_todo_items(_optional_dict(payload.get("user_todo_summary")))
-    ):
-        # Keep the Monitor instruction first; the notice precedes the poll it qualifies.
-        channel["next_cli_actions"] = [
-            *next_cli_actions[:1],
-            MONITOR_USER_GATE_NOTICE,
-            *next_cli_actions[1:],
-        ]
-    auxiliary_monitor = work_lane.get("auxiliary_monitor_poll")
-    if isinstance(auxiliary_monitor, Mapping):
-        selected_monitor_id = normalize_todo_id(
-            auxiliary_monitor.get("selected_todo_id")
-        )
-        auxiliary_scheduler_args = _optional_scheduler_args(scheduler_execution_context)
-        if selected_monitor_id:
-            command_prefix = selection.render_cli_command_prefix(
-                runtime_root=runtime_root, registry_path=registry_path,
-                host_shell=True,
-            )
-            agent_identity = _as_mapping(payload.get("agent_identity"))
-            safe_turn_instance_id = str(turn_instance_id or "").strip()
-            auxiliary_projection: dict[str, object] = {
-                **dict(auxiliary_monitor),
-                "schema_version": AUXILIARY_MONITOR_POLL_CLI_SCHEMA_VERSION,
-                "input_contract": {
-                    "schema_version": (
-                        AUXILIARY_MONITOR_OBSERVATION_INPUT_SCHEMA_VERSION
-                    ),
-                    "result_hash": {
-                        "required": True,
-                        "environment_variable": AUXILIARY_MONITOR_RESULT_HASH_ENV,
-                        "source": "fresh_external_observation_digest",
-                    },
-                    "material_change": {
-                        "required": True,
-                        "unchanged_command_key": "command",
-                        "changed_command_key": "material_change_command",
-                    },
-                    "task_lease_proof": {
-                        "required_when": "canonical_hard_lease",
-                        "source": "canonical_lease_or_same_turn_receipt",
-                        "acquires_or_renews_lease": False,
-                    },
-                },
-            }
-            replan_binding = (
-                replan_settlement_contract.get("settlement_binding")
-                if isinstance(replan_settlement_contract, Mapping)
-                else None
-            )
-            gate_scope = _as_mapping(auxiliary_monitor.get("gate_scope"))
-            if _auxiliary_monitor_receipt_binding_required(payload):
-                auxiliary_projection.update(
-                    {
-                        "availability": "receipt_binding_required",
-                        "reason_code": "auxiliary_monitor_receipt_not_bound",
-                        "next_step": (
-                            "this Turn's own receipt binds no Todo, so a "
-                            "turn-scoped observation cannot be admitted for it; "
-                            "bind the Turn to a claimed Todo and observe from "
-                            "that Turn"
-                        ),
-                    }
-                )
-            elif not safe_turn_instance_id:
-                auxiliary_projection.update(
-                    {
-                        "availability": "turn_binding_required",
-                        "reason_code": "auxiliary_monitor_turn_instance_id_missing",
-                    }
-                )
-            elif isinstance(replan_binding, Mapping) and replan_binding.get("kind") == "autonomous_replan":
-                auxiliary_projection.update(
-                    {
-                        "availability": "receipt_binding_required",
-                        "reason_code": "auxiliary_monitor_replan_receipt_binding",
-                        "next_step": (
-                            "settle the current autonomous replan Turn, then "
-                            "observe the due monitor from a Todo-bound Turn"
-                        ),
-                    }
-                )
-            elif payload.get("requires_user_action") is True and gate_scope.get("state") != "independent":
-                auxiliary_projection.update(availability="gate_scope_blocked",
-                    reason_code="auxiliary_monitor_gate_scope_unqualified")
-            else:
-                due_items = auxiliary_monitor.get("monitor_due_items")
-                monitor: Mapping[str, object] = (
-                    next(
-                        (
-                            cast(Mapping[str, object], row)
-                            for row in due_items
-                            if isinstance(row, Mapping) and row.get("todo_id") == selected_monitor_id
-                        ),
-                        {},
-                    )
-                    if isinstance(due_items, list)
-                    else {}
-                )
-                target_args = (f" --target-key {shlex.quote(str(monitor['target_key']))}"
-                    if monitor.get("target_key") else "")
-                command = (
-                    f"{command_prefix} quota monitor-poll --goal-id "
-                    f"{shlex.quote(str(payload.get('goal_id') or '<GOAL_ID>'))}"
-                    f"{_scoped_cli_args(agent_identity, available_capabilities=available_capabilities)}"
-                    f"{auxiliary_scheduler_args} {turn_instance_arg(safe_turn_instance_id)} --todo-id "
-                    f"{shlex.quote(selected_monitor_id)}{target_args} --use-current-task-lease --result-hash "
-                    f"{required_environment_arg(AUXILIARY_MONITOR_RESULT_HASH_ENV)}"
-                    f"{_goal_ref_cli_arg(payload)}"
-                )
-                auxiliary_projection.update(
-                    {
-                        "availability": "ready",
-                        "next_step": MONITOR_RESULT_HASH_INSTRUCTION,
-                        "turn_instance_id": safe_turn_instance_id,
-                        "command": f"{command} --execute",
-                        "material_change_command": (
-                            f"{command} --material-change --execute"
-                        ),
-                    }
-                )
-            channel["auxiliary_monitor_poll"] = auxiliary_projection
-    selection.apply_action_selection_cli_gate(channel, payload)
-    if settlement_plan is not None and spend_after_selection:
-        channel["settlement_plan"] = settlement_plan
-        channel["quota_spend_source"] = quota_spend_source_for_execution_context(scheduler_execution_context)
-    if settlement_plan is not None and replan_settlement_contract is not None:
-        channel["replan_settlement_contract"] = replan_settlement_contract
-    if capability_reentry is not None:
-        capability_reentry_adapter.apply_cli_channel_projection(
-            channel,
-            capability_reentry,
-            selection_required=selection.action_portfolio_requires_explicit_selection(payload),
-        )
-    selected_todo = _as_mapping(payload.get("selected_todo"))
-    if spend_after_selection and selected_todo.get("todo_id"):
-        channel["delivery_workspace_causality"] = {
-            "schema_version": "delivery_workspace_causality_v0",
-            "refresh": delivery_workspace_refresh_hint(
+        auxiliary_monitor = _as_mapping(payload.get("work_lane_contract")).get("auxiliary_monitor_poll")
+        replan_binding = replan_settlement_contract.get("settlement_binding") if isinstance(replan_settlement_contract, Mapping) else None
+        portfolio = payload.get("action_portfolio")
+        policy = portfolio.get("selection_policy") if isinstance(portfolio, Mapping) else None
+        safe_turn_id = str(turn_instance_id or "").strip()
+        request.update({
+            "has_todo_lifecycle_settlement_obligation": todo_lifecycle_settlement_obligation(payload) is not None,
+            "explicit_selection_required": selection.action_portfolio_requires_explicit_selection(payload),
+            "fallback_spend_policy": execution_obligation.get("spend_policy") or heartbeat_recommendation.get("spend_policy"),
+            "has_settlement_plan": settlement_plan is not None,
+            "has_replan_settlement_contract": replan_settlement_contract is not None,
+            "has_open_user_gate_todos": bool(open_user_gate_todo_items(_optional_dict(payload.get("user_todo_summary")))),
+            "auxiliary_monitor": dict(auxiliary_monitor) if isinstance(auxiliary_monitor, Mapping) else None,
+            "auxiliary_monitor_selected_todo_id": (
+                normalize_todo_id(auxiliary_monitor.get("selected_todo_id")) if isinstance(auxiliary_monitor, Mapping) else None
+            ),
+            "auxiliary_monitor_receipt_binding_required": (
+                isinstance(policy, Mapping) and policy.get("requires_explicit_turn_binding") is True
+            ),
+            "auxiliary_turn_instance_arg": turn_instance_arg(safe_turn_id) if safe_turn_id else None,
+            "replan_binding_kind": replan_binding.get("kind") if isinstance(replan_binding, Mapping) else None,
+            "requires_user_action": payload.get("requires_user_action") is True,
+            "has_selected_todo_id": bool(_as_mapping(payload.get("selected_todo")).get("todo_id")),
+            "delivery_workspace_refresh_hint": delivery_workspace_refresh_hint(
                 dict(_as_mapping(payload.get("delivery_workspace_isolation")))
             ),
-            "spend": "recorded_delivery_workspace",
-            "mismatch": "fail_closed",
-        }
-    return channel
+        })
 
-
-def _attach_interaction_post_writeback_actions(
-    cli_channel: dict[str, object], payload: Mapping[str, object]
-) -> None:
     preparation = payload.get("execution_preparation")
-    if isinstance(preparation, Mapping) and preparation.get("state") != "ready":
-        return
-    actions = _as_mapping(payload.get("goal_boundary")).get("post_writeback_actions")
-    if isinstance(actions, list) and actions:
-        cli_channel["post_writeback_actions"] = actions
+    post_writeback_actions = _as_mapping(payload.get("goal_boundary")).get("post_writeback_actions")
+    vision_wait_state = _as_mapping(payload.get("vision_wait_state"))
+    request.update({
+        "turn_binding_required": turn_binding_required,
+        "user_channel_flags": {
+            "action_required": user_channel.get("action_required") is True,
+            "non_gating_notice": user_channel.get("non_gating_notice") is True,
+            "notify": user_channel.get("notify"),
+        },
+        "agent_channel_flags": {
+            "must_attempt": agent_channel.get("must_attempt") is True,
+            "delivery_allowed": agent_channel.get("delivery_allowed") is True,
+            "quiet_noop_allowed": agent_channel.get("quiet_noop_allowed") is True,
+        },
+        "has_blocked_priority_fallback": bool(payload.get("blocked_priority_fallback")),
+        "execution_preparation_present": isinstance(preparation, Mapping),
+        "execution_preparation_state": preparation.get("state") if isinstance(preparation, Mapping) else None,
+        "post_writeback_actions": list(post_writeback_actions) if isinstance(post_writeback_actions, list) else None,
+        "vision_wait_state": (
+            {k: vision_wait_state.get(k) for k in ("state", "reason_code", "selected_todo_id", "resume_when")}
+            | {"automatic_resume": vision_wait_state.get("automatic_resume") is True}
+            if vision_wait_state.get("state") == "waiting"
+            else None
+        ),
+    })
+
+    result = effect_runtime_result("work_item.interaction_cli_channel.project", request)
+    channel = result.get("cli_channel") if isinstance(result, dict) else None
+    if not isinstance(channel, dict):
+        raise RuntimeError("TypeScript interaction CLI channel projection is malformed")
+    if result.get("apply_post_gates") is True:
+        selection.apply_action_selection_cli_gate(channel, payload)
+        if result.get("attach_settlement_plan") is True and settlement_plan is not None:
+            channel["settlement_plan"] = settlement_plan
+        if result.get("attach_quota_spend_source") is True and settlement_plan is not None:
+            channel["quota_spend_source"] = quota_spend_source_for_execution_context(scheduler_execution_context)
+        if result.get("attach_replan_settlement_contract") is True and settlement_plan is not None and replan_settlement_contract is not None:
+            channel["replan_settlement_contract"] = replan_settlement_contract
+        if capability_reentry is not None:
+            capability_reentry_adapter.apply_cli_channel_projection(
+                channel, capability_reentry, selection_required=selection.action_portfolio_requires_explicit_selection(payload),
+            )
+    response_plan = result.get("response_plan")
+    fallback_policy = result.get("fallback_policy")
+    return (
+        cast(dict[str, object], channel),
+        cast(dict[str, object], response_plan) if isinstance(response_plan, dict) else None,
+        cast(dict[str, object], fallback_policy) if isinstance(fallback_policy, dict) else None,
+    )
 
 
 def _attach_interaction_vision_continuation_audit(
@@ -1647,37 +1117,6 @@ def _attach_interaction_vision_continuation_audit(
         return
     agent_channel["vision_continuation_audit"] = vision_continuation_audit
     cli_channel["vision_continuation_audit"] = cli_vision_audit_view(vision_continuation_audit)
-
-
-def _attach_interaction_vision_wait_state(
-    agent_channel: dict[str, object],
-    cli_channel: dict[str, object],
-    payload: Mapping[str, object],
-) -> None:
-    vision_wait_state = _as_mapping(payload.get("vision_wait_state"))
-    if vision_wait_state.get("state") != "waiting":
-        return
-    agent_channel["vision_wait_state"] = vision_wait_state
-    cli_channel["vision_wait_state"] = {
-        "state": "waiting",
-        "reason_code": vision_wait_state.get("reason_code"),
-        "selected_todo_id": vision_wait_state.get("selected_todo_id"),
-        "resume_when": vision_wait_state.get("resume_when"),
-        "automatic_resume": vision_wait_state.get("automatic_resume") is True,
-        "spend_policy": "no spend while the exact resume condition is pending",
-    }
-
-
-def _interaction_fallback_policy_required(payload: Mapping[str, object], *, mode: str) -> bool:
-    return mode in {
-        "user_gate",
-        "user_todo_blocker_push",
-        "user_action_required",
-        "outcome_floor_recovery",
-        "external_evidence_observation",
-        "scoped_user_gate_fallback",
-        "unsettled_host_turn_recovery",
-    } or bool(payload.get("blocked_priority_fallback"))
 
 
 @effect_runtime_request_scope()
@@ -1740,10 +1179,6 @@ def _build_interaction_contract_projection(
             payload, scheduler_execution_context, turn_instance_id,
         )
     )
-    spend_after_validation = (
-        _interaction_spend_after_validation(mode)
-        and todo_lifecycle_settlement_obligation(payload) is None
-    )
     capability_reentry = capability_reentry_adapter.build_runtime_capability_reentry_packet(
         payload,
         available_capabilities=available_capabilities,
@@ -1792,14 +1227,15 @@ def _build_interaction_contract_projection(
         agent_channel["wait"] = retry_wait
         agent_channel["primary_action"] = execution_obligation["reason"]
         user_channel["non_gating_notice"] = True
-    cli_channel = _build_interaction_cli_channel(
+    cli_channel, response_plan, fallback_policy = _project_interaction_cli_channel(
         payload,
         execution_obligation,
         heartbeat_recommendation,
         mode=mode,
-        spend_after_validation=spend_after_validation,
         selection_recovery_required=selection_recovery_required,
         turn_binding_required=turn_binding_required,
+        user_channel=user_channel,
+        agent_channel=agent_channel,
         available_capabilities=available_capabilities,
         scheduler_execution_context=scheduler_execution_context,
         capability_reentry=capability_reentry,
@@ -1821,10 +1257,6 @@ def _build_interaction_contract_projection(
         agent_channel.pop("next_task_action", None)
     else:
         attach_interaction_execution_preparation(contract, payload)
-    response_plan = _build_interaction_response_plan(
-        user_channel=user_channel,
-        agent_channel=agent_channel,
-    )
     if response_plan is not None:
         contract["response_plan"] = response_plan
     required_reads, arbitration = _interaction_reads_and_arbitration(
@@ -1832,12 +1264,12 @@ def _build_interaction_contract_projection(
         agent_scope_frontier_actions=agent_scope_frontier_actions)
     # One execution-fact carrier; CLI actions do not duplicate agent reads.
     agent_channel["required_reads"] = required_reads
-    if not turn_binding_required:
-        _attach_interaction_post_writeback_actions(cli_channel, payload)
     _attach_interaction_vision_continuation_audit(agent_channel, cli_channel, payload)
-    _attach_interaction_vision_wait_state(agent_channel, cli_channel, payload)
-    if _interaction_fallback_policy_required(payload, mode=mode):
-        contract["fallback_policy"] = {"do_not_cancel_on_block": True}
+    vision_wait_state = _as_mapping(payload.get("vision_wait_state"))
+    if vision_wait_state.get("state") == "waiting":
+        agent_channel["vision_wait_state"] = vision_wait_state
+    if fallback_policy is not None:
+        contract["fallback_policy"] = fallback_policy
     return cast(InteractionContractPacket, contract), arbitration
 
 

@@ -21,6 +21,10 @@ LoopX Workbench 不动 agent 本身的目录、配置和会话，装好即用。
 
 ## 使用方式
 
+已有管家私聊连接可在「配置 → 飞书集成」核对并准备受管身份，见[准备管家](docs/prepare-steward.md)。
+
+已有 Goal 战报的每日／每周排程，可在「战报审阅」中预览并确认调整，见[排程使用说明](docs/report-schedule.md)。
+
 消息菜单中的复制为引用、整条回复引用、作为上下文和侧边追问，见[引用使用说明](docs/references.md)。
 
 实时语音：开启后输入框换成一个会随声音起伏的球，你说的话以浅蓝气泡记进线程；后台任务和待批准事项一行可见；结束后逐句对话折成一行，下面留一份文字总结。
@@ -40,6 +44,8 @@ LoopX Workbench 不动 agent 本身的目录、配置和会话，装好即用。
 ![桌面管家实时执行详情](docs/images/steward-work-steps-1280.png)
 
 <img src="docs/images/steward-work-steps-390.png" alt="手机上的执行详情、失败状态和退出码" width="390" />
+
+通过应用内链接打开历史战报及处理失效链接，见[指定战报阅读说明](docs/report-links.md)。
 
 ## 保存战报原文
 

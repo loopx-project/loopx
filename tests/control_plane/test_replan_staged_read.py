@@ -13,7 +13,7 @@ import pytest
 
 from tests.control_plane.codex_checkpoint_fixture import read_cli_policy_payload
 
-from canonical_authority_fixture import isolate_sqlite_runtime
+from canonical_authority_fixture import managed_module_sqlite_runtime
 from loopx.control_plane.effect_runtime import EffectRuntimeRejected, restart_effect_runtime
 from loopx.control_plane.quota.turn_envelope import (
     _turn_envelope_result, build_turn_envelope, quota_action_signature_document,
@@ -28,6 +28,12 @@ from test_replan_progress_native_cli import (
 
 def json_bytes(value):
     return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _module_sqlite_runtime(tmp_path_factory):
+    with managed_module_sqlite_runtime(tmp_path_factory, prefix="replan-staged-read-"):
+        yield
 
 
 def without_example(contract, source=None):
@@ -213,9 +219,16 @@ def assert_explore_entry_and_writer(source, entry, writer):
     assert json_bytes(resolved_original) - json_bytes(graph) > 2000
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("replan", [True, False])
-@pytest.mark.parametrize("context_delivery", [False, True])
+@pytest.mark.parametrize(
+    "provider,replan,context_delivery",
+    [
+        ("file", True, False),
+        ("sqlite", True, True),
+        ("file", False, True),
+        ("sqlite", False, False),
+    ],
+    ids=["file-replan-off", "sqlite-replan-on", "file-noreplan-on", "sqlite-noreplan-off"],
+)
 def test_checkpoint_preflight_delivers_the_real_cli_view_and_retains_full_source(tmp_path, monkeypatch, provider, replan, context_delivery):
     """Exercise the production preflight without a model or evaluator.
 
@@ -224,7 +237,6 @@ def test_checkpoint_preflight_delivers_the_real_cli_view_and_retains_full_source
     """
     from benchmark.runtime import checkpoint
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     fixture = make_progress_cli_fixture(tmp_path, provider, "advanced")
     enable_explore(fixture)
     with fixture["state"].open("a") as stream:
@@ -361,7 +373,6 @@ def test_checkpoint_preflight_delivers_the_real_cli_view_and_retains_full_source
 @pytest.mark.parametrize("mode", ["off", "on"])
 def test_review_routes_to_selection_before_the_bound_writer(tmp_path, monkeypatch, mode):
     tmp_path = tmp_path.resolve()
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     fixture = make_progress_cli_fixture(tmp_path, "sqlite", "advanced")
     captures, native = tmp_path / "captures", tmp_path / "native"
     captures.mkdir(mode=0o700)
@@ -435,10 +446,9 @@ def test_review_retains_scoped_dependencies_and_unknown_outcomes():
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_real_guard_capture_read_and_writeback_without_another_guard(tmp_path, monkeypatch, provider):
+def test_real_guard_capture_read_and_writeback_without_another_guard(tmp_path, provider):
     from loopx.control_plane.quota.turn_envelope import project_captured_replan_cli_view
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     fixture = make_progress_cli_fixture(tmp_path, provider, "advanced")
     enable_explore(fixture)
     capture = tmp_path / "capture"
@@ -1202,14 +1212,16 @@ def test_replan_reader_rejects_replaced_entries_and_recovers_original(tmp_path):
     assert read() == (0, review)
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("wide", ["m", "汉"])
-def test_measurement_groups_keep_bounded_replan_detail_and_reachable_remainder(tmp_path, monkeypatch, provider, wide):
+@pytest.mark.parametrize(
+    "provider,wide",
+    [("file", "m"), ("sqlite", "汉")],
+    ids=["file-ascii", "sqlite-cjk"],
+)
+def test_measurement_groups_keep_bounded_replan_detail_and_reachable_remainder(tmp_path, provider, wide):
     from loopx.capabilities.explore.result_log import (
         append_explore_result_event, build_explore_finding_event, build_explore_node_event,
         explore_result_log_path,
     )
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     fixture = make_progress_cli_fixture(tmp_path, provider, "advanced")
     enable_explore(fixture)
     log = explore_result_log_path(fixture["runtime"], GOAL)

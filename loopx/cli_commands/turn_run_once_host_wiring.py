@@ -87,7 +87,9 @@ def resolve_turn_host_execution_binding(
     session_binding_resolver: Callable[[Mapping[str, Any]], dict[str, Any] | None] | None = None
     dispatch_operation: str | None = None
 
-    if args.host == "codex-app-server" or (args.host == "oar" and native_host_runner is not None):
+    if args.host == "codex-app-server" or (
+        args.host in {"oar", "ark-managed-agent"} and native_host_runner is not None
+    ):
         assert native_host_runner is not None
         native_admission = (goal_admission or FirstPartyHostGoalAdmission.for_plan(
             registry_path=registry_path, goal_id=args.goal_id, planned_goal_ref=goal_ref,

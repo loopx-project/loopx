@@ -201,16 +201,39 @@ def test_machine_config_cli_persists_privately_and_never_leaks_local_path(tmp_pa
     assert "local_path" not in projected["packs"][0]
 
 
+def _build_v2_pack_files(
+    pack_id: str,
+    *,
+    tier: str = "L2_private_deep",
+    suite_body: str = "def test_sample():\n    assert True\n",
+) -> tuple[dict[str, str], str]:
+    raw_manifest = json.dumps(
+        {
+            "schema_version": "domain_verify_tree_pack_manifest_v2",
+            "pack_id": pack_id,
+            "tier": tier,
+            "suite_discovery": {"dir": "suites", "pattern": "test_*.py"},
+        },
+        indent=2,
+    ) + "\n"
+    canonical_lines = [
+        "domain_verify_tree_pack_manifest_v2",
+        f"manifest\t{hashlib.sha256(raw_manifest.encode('utf-8')).hexdigest()}",
+        f"suite\tsuites/test_sample.py\t{hashlib.sha256(suite_body.encode('utf-8')).hexdigest()}",
+    ]
+    digest = "sha256:" + hashlib.sha256(("\n".join(canonical_lines) + "\n").encode("utf-8")).hexdigest()
+    return {
+        f"packs/{pack_id}/manifest.json": raw_manifest,
+        f"packs/{pack_id}/suites/test_sample.py": suite_body,
+    }, digest
+
+
 def test_mount_status_resolution_tracks_bindings_without_exposing_local_path(tmp_path: Path) -> None:
     runtime = tmp_path / "runtime"
     repo_root = tmp_path / "loopx-repo"
     pack_dir = tmp_path / "secret-external-pack"
-    manifest_text = '{"pack_id":"core-private","version":1}\n'
-    manifest_sha = "sha256:" + hashlib.sha256(manifest_text.encode("utf-8")).hexdigest()
-    pack_head = _init_git_repo(
-        pack_dir,
-        files={"packs/core-private/manifest.json": manifest_text},
-    )
+    pack_files, manifest_sha = _build_v2_pack_files("core-private")
+    pack_head = _init_git_repo(pack_dir, files=pack_files)
 
     registry = build_builtin_machine_configuration_registry()
     config = {
@@ -270,8 +293,10 @@ def test_mount_status_resolution_tracks_bindings_without_exposing_local_path(tmp
     assert verified[0]["status"] == "mounted_verified"
     assert str(pack_dir) not in json.dumps(verified)
 
-    # Commit a newer manifest in pack -> mismatches pinned binding -> mounted_unverified.
-    (pack_dir / "packs" / "core-private" / "manifest.json").write_text('{"pack_id":"core-private","version":2}\n', encoding="utf-8")
+    # Commit a newer suite in pack -> mismatches pinned binding -> mounted_unverified.
+    (pack_dir / "packs" / "core-private" / "suites" / "test_sample.py").write_text(
+        "def test_sample():\n    assert 1 == 1\n", encoding="utf-8"
+    )
     _git(pack_dir, "add", ".")
     _git(pack_dir, "commit", "-m", "bump manifest")
     new_head = _git(pack_dir, "rev-parse", "HEAD")
@@ -333,14 +358,10 @@ def test_quota_should_run_default_off_parity_and_delta_deduplication(
         == baseline_unconfigured.get("turn_start_capability_hook_dispatch")
     )
 
-    # 2. Configure a real mounted VerifyTree pack with matching binding in project.
+    # 2. Configure mounted VerifyTree pack with matching binding in project.
     pack_dir = tmp_path / "private-pack-checkout"
-    manifest_text = '{"pack_id":"private-pack","suite":"L2_private_deep"}\n'
-    manifest_sha = "sha256:" + hashlib.sha256(manifest_text.encode("utf-8")).hexdigest()
-    pack_head = _init_git_repo(
-        pack_dir,
-        files={"packs/private-pack/manifest.json": manifest_text},
-    )
+    pack_files, manifest_sha = _build_v2_pack_files("private-pack")
+    pack_head = _init_git_repo(pack_dir, files=pack_files)
     bindings_path = project / "tests" / "verify_tree" / "external_pack_bindings.json"
     bindings_path.parent.mkdir(parents=True, exist_ok=True)
     bindings_path.write_text(
@@ -484,10 +505,10 @@ def test_quota_should_run_default_off_parity_and_delta_deduplication(
     assert str(pack_dir) not in json.dumps(delta_doc)
     assert "contribution_rule" not in json.dumps(delta_doc)
 
-    # Change pack manifest/revision on disk (without touching machine/configuration.json)
+    # Change pack suite/revision on disk (without touching machine/configuration.json)
     # -> Turn N+2 delta stays in delta mode and immediately re-delivers changed status/revision/sha256.
-    (pack_dir / "packs" / "private-pack" / "manifest.json").write_text(
-        '{"pack_id":"private-pack","suite":"L2_private_deep","rev":2}\n',
+    (pack_dir / "packs" / "private-pack" / "suites" / "test_sample.py").write_text(
+        "def test_sample():\n    assert 2 == 2\n",
         encoding="utf-8",
     )
     _git(pack_dir, "add", ".")
@@ -597,8 +618,8 @@ def test_doctor_and_premerge_advisory_respect_default_off_and_private_boundary(
 
     # 2. Configure mounted read_only pack: doctor shows status, premerge stays silent.
     pack_dir = tmp_path / "secret-pack-checkout"
-    manifest_text = '{"pack_id":"vt-pack"}\n'
-    _init_git_repo(pack_dir, files={"packs/vt-pack/manifest.json": manifest_text})
+    pack_files, _ = _build_v2_pack_files("vt-pack")
+    _init_git_repo(pack_dir, files=pack_files)
     _configure_verify_tree_packs(
         registry_path,
         runtime,
@@ -867,11 +888,10 @@ def test_missing_checkout_vs_mounted_unpinned_vs_verified_across_surfaces(
     assert "Mounted read_write_pr pack" not in missing_json
     assert str(missing_dir) not in missing_json
 
-    # 2. Clone checkout locally without pinned_revision/manifest_sha256 (Plan A) ->
+    # 2. Clone checkout locally without pinned_revision/manifest_sha256 ->
     # delta invalidates missing_checkout -> mounted_unverified and emits mounted guidance.
-    manifest_text = '{"pack_id":"vt-pack","tier":"L2_private_deep"}\n'
-    manifest_sha = "sha256:" + hashlib.sha256(manifest_text.encode("utf-8")).hexdigest()
-    pack_head = _init_git_repo(missing_dir, files={"packs/vt-pack/manifest.json": manifest_text})
+    pack_files, manifest_sha = _build_v2_pack_files("vt-pack", tier="L2_private_deep")
+    pack_head = _init_git_repo(missing_dir, files=pack_files)
 
     code, wire_cloned = _run_cli(registry, runtime, *guard_args, cwd=project, raw_guard=False)
     assert code == 0 and wire_cloned["mode"] == "delta", wire_cloned
@@ -950,7 +970,8 @@ def test_canary_premerge_cli_fails_open_on_corrupt_registry_for_optional_advisor
         encoding="utf-8",
     )
     pack_dir = tmp_path / "mounted-pack"
-    _init_git_repo(pack_dir, files={"packs/vt-pack/manifest.json": '{"pack_id":"vt-pack"}\n'})
+    pack_files, _ = _build_v2_pack_files("vt-pack")
+    _init_git_repo(pack_dir, files=pack_files)
     _configure_verify_tree_packs(
         seed_registry,
         runtime,
@@ -1046,7 +1067,8 @@ def test_canary_premerge_cli_preserves_registry_relative_runtime_root_from_other
     )
 
     pack_dir = tmp_path / "mounted-pack"
-    _init_git_repo(pack_dir, files={"packs/vt-pack/manifest.json": '{"pack_id":"vt-pack"}\n'})
+    pack_files, _ = _build_v2_pack_files("vt-pack")
+    _init_git_repo(pack_dir, files=pack_files)
     _configure_verify_tree_packs(
         valid_registry,
         abs_runtime,
@@ -1130,3 +1152,80 @@ def test_canary_premerge_cli_preserves_registry_relative_runtime_root_from_other
         payload_trailing_corrupt_rel,
     ):
         assert trailing_payload["verify_tree_pack_advisory"] == advisory_abs
+
+
+def test_v2_directory_discovery_canonical_digest_pin_and_mutation(tmp_path: Path) -> None:
+    project, runtime, registry = _write_fixture(tmp_path)
+    pack_dir = tmp_path / "v2-pack"
+    manifest_obj = {
+        "schema_version": "domain_verify_tree_pack_manifest_v2",
+        "pack_id": "vt-pack",
+        "tier": "L2_private_deep",
+        "suite_discovery": {"dir": "suites", "pattern": "test_*.py"},
+    }
+    raw_manifest = json.dumps(manifest_obj, indent=2) + "\n"
+    suite_path_rel = "packs/vt-pack/suites/test_v2_sample.py"
+    helper_path_rel = "packs/vt-pack/suites/_v2_helper.py"
+    suite_bytes = b"def test_ok():\n    assert True\n"
+    helper_bytes = b"HELPER = 1\n"
+    pack_head = _init_git_repo(
+        pack_dir,
+        files={
+            "packs/vt-pack/manifest.json": raw_manifest,
+            suite_path_rel: suite_bytes.decode("utf-8"),
+            helper_path_rel: helper_bytes.decode("utf-8"),
+        },
+    )
+    canonical_lines = [
+        "domain_verify_tree_pack_manifest_v2",
+        f"manifest\t{hashlib.sha256(raw_manifest.encode('utf-8')).hexdigest()}",
+        f"suite\tsuites/test_v2_sample.py\t{hashlib.sha256(suite_bytes).hexdigest()}",
+        f"helper\tsuites/_v2_helper.py\t{hashlib.sha256(helper_bytes).hexdigest()}",
+    ]
+    expected_sha = "sha256:" + hashlib.sha256(
+        ("\n".join(canonical_lines) + "\n").encode("utf-8")
+    ).hexdigest()
+
+    bindings_path = project / "tests" / "verify_tree" / "external_pack_bindings.json"
+    bindings_path.parent.mkdir(parents=True, exist_ok=True)
+    bindings_path.write_text(
+        json.dumps(
+            {
+                "packs": [
+                    {
+                        "pack_id": "vt-pack",
+                        "repository": "loopx-project/loopx-private-verify",
+                        "pinned_revision": pack_head,
+                        "manifest_sha256": expected_sha,
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    _configure_verify_tree_packs(
+        registry,
+        runtime,
+        tmp_path,
+        [
+            {
+                "pack_id": "vt-pack",
+                "repository": "loopx-project/loopx-private-verify",
+                "local_path": str(pack_dir),
+                "access_mode": "read_write_pr",
+                "tiers": ["L2_private_deep"],
+            }
+        ],
+    )
+
+    verified = resolve_verify_tree_pack_statuses(runtime, repo_root=project)
+    assert len(verified) == 1
+    assert verified[0]["status"] == "mounted_verified"
+    assert verified[0]["manifest_sha256"] == expected_sha
+
+    # Mutating a discovered suite byte shifts the canonical v2 digest -> mounted_unverified
+    (pack_dir / suite_path_rel).write_text("def test_ok():\n    assert 1 == 1\n", encoding="utf-8")
+    mutated = resolve_verify_tree_pack_statuses(runtime, repo_root=project)
+    assert len(mutated) == 1
+    assert mutated[0]["status"] == "mounted_unverified"
+    assert mutated[0]["manifest_sha256"] != expected_sha

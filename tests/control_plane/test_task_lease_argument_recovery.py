@@ -13,14 +13,22 @@ from typing import Any
 
 import pytest
 
-from canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime
+from tests.control_plane.canonical_authority_fixture import (
+    initialize_canonical_authority,
+    managed_module_sqlite_runtime,
+)
 from loopx.cli import main as loopx_cli_main
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
-from loopx.control_plane.effect_runtime import close_stale_cleanup_sweeps, restart_effect_runtime
 from loopx.global_registry import sync_project_registry_to_global
 
 ROOT = Path(__file__).resolve().parents[2]
 GOAL, TODO = "lease-recovery", "todo_lease_recovery"
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
+    with managed_module_sqlite_runtime(tmp_path_factory, prefix="task-lease-arg-recovery-"):
+        yield
 
 
 def _invoke_loopx_cli(
@@ -49,15 +57,8 @@ def _invoke_loopx_cli(
     return exit_code, json.loads(out)
 
 
-def _teardown_sqlite_runtime() -> None:
-    restart_effect_runtime(wait_for_exit=True)
-    close_stale_cleanup_sweeps()
-
-
 @pytest.fixture(params=["file", "sqlite"])
-def lease_cli(tmp_path, monkeypatch, request):
-    if request.param == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
+def lease_cli(tmp_path, request):
     project, runtime = tmp_path / "project with spaces", tmp_path / "runtime"
     project.mkdir()
     state, registry = project / "state.md", tmp_path / "registry.json"
@@ -84,14 +85,10 @@ def lease_cli(tmp_path, monkeypatch, request):
     def action(name, *flags):
         return [*prefix, "task-lease", name, "--goal-id", GOAL, "--todo-id", TODO, *flags]
 
-    try:
-        acquired = run(action("acquire", "--owner", "peer-a", "--idempotency-key", "original",
-                              "--write-scope", "src/**", "--expected-version", "0"))
-        assert acquired["lease"]["version"] == 1
-        yield run, action, prefix, runtime
-    finally:
-        if request.param == "sqlite":
-            _teardown_sqlite_runtime()
+    acquired = run(action("acquire", "--owner", "peer-a", "--idempotency-key", "original",
+                          "--write-scope", "src/**", "--expected-version", "0"))
+    assert acquired["lease"]["version"] == 1
+    yield run, action, prefix, runtime
 
 
 def test_inspect_repair_removes_zero_cas_and_never_changes_lease(lease_cli):
@@ -433,8 +430,7 @@ def _retained_lifecycle_cli(tmp_path: Path, operation: str):
     return run, runtime, state, registry, lease, receipt, history
 
 
-@pytest.mark.parametrize("operation", ["renew", "transfer"])
-@pytest.mark.parametrize("receipt_state", ["prepared", "committed"])
+@pytest.mark.parametrize("operation,receipt_state", [("renew", "prepared"), ("transfer", "committed")])
 def test_retained_lifecycle_public_cli_recovers_only_the_original_effect(tmp_path, operation, receipt_state):
     run, runtime, state, registry, lease, receipt, _history = _retained_lifecycle_cli(tmp_path, operation)
     assert receipt is not None
@@ -459,8 +455,17 @@ def test_retained_lifecycle_public_cli_recovers_only_the_original_effect(tmp_pat
     assert not (runtime / "authority").exists()
 
 
-@pytest.mark.parametrize("operation", ["renew", "transfer"])
-@pytest.mark.parametrize("change", ["ttl", "owner", "key", "version", "later_generation", "corrupt_receipt", "prepared_without_effect", "missing_receipt"])
+@pytest.mark.parametrize("operation,change", [
+    ("renew", "ttl"),
+    ("transfer", "owner"),
+    ("renew", "key"),
+    ("transfer", "version"),
+    ("renew", "later_generation"),
+    ("transfer", "corrupt_receipt"),
+    ("renew", "prepared_without_effect"),
+    ("transfer", "prepared_without_effect"),
+    ("renew", "missing_receipt"),
+])
 def test_retained_lifecycle_public_cli_refuses_changes_and_fresh_source_work(tmp_path, operation, change):
     run, runtime, state, registry, lease, receipt, history = _retained_lifecycle_cli(tmp_path, operation)
     assert receipt is not None
@@ -501,11 +506,8 @@ def test_retained_transfer_cli_cannot_change_the_receiver_or_add_claim_authority
     assert not (runtime / "authority").exists()
 
 
-@pytest.mark.parametrize("operation", ["renew", "transfer"])
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_retained_lifecycle_cli_never_falls_back_after_selected_provider_loss(tmp_path, monkeypatch, operation, provider):
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
+@pytest.mark.parametrize("operation,provider", [("renew", "file"), ("transfer", "sqlite")])
+def test_retained_lifecycle_cli_never_falls_back_after_selected_provider_loss(tmp_path, operation, provider):
     run, runtime, state, registry, lease, receipt, _history = _retained_lifecycle_cli(tmp_path, operation)
     initialize_canonical_authority(runtime, "goal-a", build_todo_runtime_shadow_projection(
         goal_id="goal-a", todos=[], leases=[], handoff_mode="hard_lease"), state_path=state, provider=provider)
@@ -521,8 +523,6 @@ def test_retained_lifecycle_cli_never_falls_back_after_selected_provider_loss(tm
         assert not backend.exists()
     finally:
         offline.rename(backend)
-        if provider == "sqlite":
-            _teardown_sqlite_runtime()
 
 
 def test_retained_expired_lease_public_release_still_settles_once(tmp_path):

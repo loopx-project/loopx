@@ -26,6 +26,7 @@ from .session_recovery import (
     SessionBindingResolver,
     assess_failed_turn_retry_request,
 )
+from .transaction import TRANSACTION_PHASES
 from .turn_journal_runtime import interpret_turn_journal_projection
 
 
@@ -144,6 +145,23 @@ def assess_existing_turn_recovery(
         request=resolved_request,
         error=resolved_error,
     )
+
+
+def accept_recovered_host_result(
+    journal: dict[str, Any], plan: Mapping[str, Any], result: Mapping[str, Any] | None, *,
+    validator: Callable[..., dict[str, Any]], completion_lifecycle_configured: bool,
+    persist_journal: Callable[[Mapping[str, Any]], None],
+) -> bool:
+    if result is None:
+        return False
+    validation = validator(plan, result, completion_lifecycle_configured=completion_lifecycle_configured)
+    if not validation.get("ok"):
+        return False
+    accepted = validation["result"]
+    journal.update(host_result=accepted, result_kind=accepted["result_kind"],
+        completed_phases=list(TRANSACTION_PHASES[:2]))
+    persist_journal(journal)
+    return True
 
 
 def assess_locked_turn_recovery(
@@ -385,11 +403,20 @@ def host_result_contract_retry_remediation(
         )
         safe_summary = _redact_remediation_detail(raw_summary, limit=240)
         if autonomous_replan:
+            stride_hint = (
+                " For stride_review_basis_mismatch, cite only delivered evidence_ref IDs from "
+                "review.recent_evidence or decision_followthrough (never previous_decision.evidence_ref), "
+                "and set previous_review.adoption='unknown' and goal_gain='unknown' (plus "
+                "information_gain='unknown' when decision_followthrough.observations is empty) when "
+                "no subsequent observation links to planned_work."
+                if "stride_review_basis_mismatch" in str(raw_summary)
+                else ""
+            )
             return (
                 f"Prior autonomous_replan validation failed: {safe_summary}. "
                 "Fix the rejected fields (keep replan_successor_json.text <= 600 chars, and when "
                 "changing durable vision fields include path_delta with "
-                "schema_version='goal_path_delta_v0' and outcome='replan' or omit agent_vision_json)."
+                f"schema_version='goal_path_delta_v0' and outcome='replan' or omit agent_vision_json).{stride_hint}"
             )
         return (
             f"Prior task validation failed: {safe_summary}. "

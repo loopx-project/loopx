@@ -37,5 +37,6 @@
   "explore.counterfactual_continuation.evaluate",
   "explore.evolutionary_population.evaluate",
   "explore.trajectory_plateau.evaluate",
-  "explore.checkpoint_ratchet.evaluate"
+  "explore.checkpoint_ratchet.evaluate",
+  "goals.goal_channel_projection.policy"
 ]

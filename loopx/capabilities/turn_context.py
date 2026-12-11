@@ -24,15 +24,11 @@ from .context_strategy.turn_hooks import (
     context_strategy_turn_registration,
     resolve_context_strategy_config,
 )
-from .explore.turn_research_hooks import (
-    research_mode_settlement_registration,
-    research_mode_turn_registration,
-    resolve_turn_execution_config_for_goal,
-)
 from .reward_memory.turn_hooks import (
     memory_context_registration,
     memory_settlement_registration,
 )
+from .turn_execution_config import resolve_turn_execution_config_for_goal
 
 
 def attach_turn_context(
@@ -109,6 +105,8 @@ def attach_turn_context(
         and resolved_research.get("enabled") is True
         and resolved_runtime_root is not None
     ):
+        from .explore.turn_research_hooks import research_mode_turn_registration
+
         research_hook = research_mode_turn_registration(
             payload,
             runtime_root=resolved_runtime_root,
@@ -187,6 +185,8 @@ def configured_post_settlement(
         and resolved_research.get("enabled") is True
         and resolved_runtime_root is not None
     ):
+        from .explore.turn_research_hooks import research_mode_settlement_registration
+
         research_reg = research_mode_settlement_registration(
             payload,
             runtime_root=resolved_runtime_root,

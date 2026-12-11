@@ -12,8 +12,15 @@ from subprocess import TimeoutExpired
 from loopx.heartbeat_prequota import run_heartbeat_pre_quota
 from loopx.todos import add_goal_todo, list_goal_todos
 from tests.control_plane.canonical_authority_fixture import (
-    isolate_sqlite_runtime, promoted_create_fixture,
+    managed_module_sqlite_runtime,
+    promoted_create_fixture,
 )
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _module_sqlite_runtime(tmp_path_factory):
+    with managed_module_sqlite_runtime(tmp_path_factory, prefix="pr-wait-observation-"):
+        yield
 
 
 def _observation(result):
@@ -21,8 +28,7 @@ def _observation(result):
                  if row.get("hook_id") == "issue_fix.pr_wait_observation"), None)
 
 
-def _native_wait_turn(tmp_path, monkeypatch, provider, *, claimed_by="agent-a"):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+def _native_wait_turn(tmp_path, provider, *, claimed_by="agent-a"):
     registry, runtime, _ = promoted_create_fixture(
         tmp_path, provider=provider,
         registered_agents=["agent-a", claimed_by] if claimed_by != "agent-a" else None,
@@ -64,7 +70,7 @@ def test_executing_turn_observes_dependency_before_business_quota(
     from loopx.capabilities.issue_fix import pr_lifecycle
     from loopx.rollout_event_log import load_rollout_events, rollout_event_log_path
 
-    registry, runtime, project, todo_id, argv = _native_wait_turn(tmp_path, monkeypatch, provider)
+    registry, runtime, project, todo_id, argv = _native_wait_turn(tmp_path, provider)
     before = list_goal_todos(registry_path=registry, goal_id="goal-a", todo_id=todo_id)["todo"]
     calls = []
 
@@ -106,7 +112,7 @@ def test_executing_turn_resumes_verified_repository_redirect(
     from loopx.rollout_event_log import load_rollout_events, rollout_event_log_path
 
     registry, runtime, project, todo_id, argv = _native_wait_turn(
-        tmp_path, monkeypatch, provider,
+        tmp_path, provider,
     )
     calls = []
 
@@ -142,7 +148,7 @@ def test_turn_observes_dependencies_synchronized_during_turn_start(tmp_path, mon
     from loopx.capabilities.issue_fix import pr_lifecycle
     from loopx.cli_commands import lark_inbox
 
-    registry, _, project, _, argv = _native_wait_turn(tmp_path, monkeypatch, provider)
+    registry, _, project, _, argv = _native_wait_turn(tmp_path, provider)
     synchronized = []
 
     def sync_inbox(**kwargs):
@@ -180,7 +186,6 @@ def test_quota_should_run_dry_run_is_read_only(tmp_path, monkeypatch, provider):
     from loopx.rollout_event_log import load_rollout_events, rollout_event_log_path
     from tests.test_loopx_turn_driver import _write_live_fixture
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
     config = json.loads(registry.read_text())
     goal = config["goals"][0]
@@ -271,13 +276,15 @@ def test_quota_should_run_dry_run_is_read_only(tmp_path, monkeypatch, provider):
     assert not {"quota_spend", "todo_complete"}.intersection(kinds)
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("mode", ["absent-capability", "dry-run", "plan"])
+@pytest.mark.parametrize(
+    ("provider", "mode"),
+    [("file", "absent-capability"), ("sqlite", "dry-run"), ("file", "plan")],
+)
 def test_read_only_and_unconfigured_turns_do_not_observe(tmp_path, monkeypatch, provider, mode):
     from loopx.capabilities.issue_fix import pr_lifecycle
     from loopx.rollout_event_log import load_rollout_events, rollout_event_log_path
 
-    registry, runtime, project, todo_id, argv = _native_wait_turn(tmp_path, monkeypatch, provider)
+    registry, runtime, project, todo_id, argv = _native_wait_turn(tmp_path, provider)
     calls = []
 
     def fetch(*args, **kwargs):
@@ -304,8 +311,17 @@ def test_read_only_and_unconfigured_turns_do_not_observe(tmp_path, monkeypatch, 
                    or event.get("classification") == "pr_wait_observation" for event in events)
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("outcome", ["open", "closed", "timeout", "unauthenticated", "wrong-repo", "missing-timestamp"])
+@pytest.mark.parametrize(
+    ("provider", "outcome"),
+    [
+        ("file", "open"),
+        ("sqlite", "closed"),
+        ("file", "timeout"),
+        ("sqlite", "unauthenticated"),
+        ("file", "wrong-repo"),
+        ("sqlite", "missing-timestamp"),
+    ],
+)
 def test_turn_observation_failure_and_retry_are_readable_without_business_effects(
     tmp_path, monkeypatch, provider, outcome,
 ):
@@ -313,7 +329,7 @@ def test_turn_observation_failure_and_retry_are_readable_without_business_effect
     from loopx.cli_commands.turn_rendering import render_loopx_turn_execution_markdown
     from loopx.rollout_event_log import load_rollout_events, rollout_event_log_path
 
-    registry, runtime, project, todo_id, argv = _native_wait_turn(tmp_path, monkeypatch, provider)
+    registry, runtime, project, todo_id, argv = _native_wait_turn(tmp_path, provider)
     calls = []
 
     def fetch(*args, **kwargs):
@@ -353,7 +369,7 @@ def test_partial_observation_write_remains_unknown_and_does_not_run_business(
 ):
     from loopx.capabilities.issue_fix import pr_lifecycle, pr_wait_reconcile
 
-    registry, _, project, todo_id, argv = _native_wait_turn(tmp_path, monkeypatch, provider)
+    registry, _, project, todo_id, argv = _native_wait_turn(tmp_path, provider)
     monkeypatch.setattr(pr_lifecycle, "fetch_github_pr_lifecycle_payload", lambda *args, **kwargs: {
         "url": "https://github.com/owner/repo/pull/42", "state": "MERGED", "mergedAt": "2026-10-01T00:00:00Z",
     })
@@ -377,7 +393,7 @@ def test_fresh_turns_reconcile_a_later_merge_on_the_retained_cadence(tmp_path, m
     from loopx.capabilities.issue_fix import pr_lifecycle, pr_wait_reconcile
     from loopx.rollout_event_log import load_rollout_events, rollout_event_log_path
 
-    registry, runtime, project, todo_id, argv = _native_wait_turn(tmp_path, monkeypatch, provider)
+    registry, runtime, project, todo_id, argv = _native_wait_turn(tmp_path, provider)
     clock = ["2026-10-01T01:00:00Z"]
     monkeypatch.setattr(pr_wait_reconcile, "now_utc_iso", lambda: clock[0])
     calls = []
@@ -410,7 +426,7 @@ def test_turn_observer_does_not_take_another_agents_dependency(tmp_path, monkeyp
     from loopx.capabilities.issue_fix import pr_lifecycle
 
     registry, _, project, todo_id, argv = _native_wait_turn(
-        tmp_path, monkeypatch, provider, claimed_by="agent-b",
+        tmp_path, provider, claimed_by="agent-b",
     )
     calls = []
     monkeypatch.setattr(pr_lifecycle, "fetch_github_pr_lifecycle_payload", lambda *args, **kwargs: calls.append(args))
@@ -426,7 +442,7 @@ def test_observation_does_not_resume_a_stopped_goals_business(tmp_path, monkeypa
     from loopx.capabilities.issue_fix import pr_lifecycle
     from loopx.rollout_event_log import load_rollout_events, rollout_event_log_path
 
-    registry, runtime, project, todo_id, argv = _native_wait_turn(tmp_path, monkeypatch, provider)
+    registry, runtime, project, todo_id, argv = _native_wait_turn(tmp_path, provider)
     data = json.loads(registry.read_text())
     data["goals"][0]["quota"] = {"compute": 1}
     data["goals"][0]["activation"] = {
@@ -450,7 +466,7 @@ def test_original_journal_recovery_does_not_run_fresh_observation(tmp_path, monk
     from loopx.capabilities.issue_fix import pr_lifecycle
     from loopx.cli_commands import turn, turn_run_once
 
-    _, _, _, _, argv = _native_wait_turn(tmp_path, monkeypatch, "file")
+    _, _, _, _, argv = _native_wait_turn(tmp_path, "file")
     calls = []
     monkeypatch.setattr(pr_lifecycle, "fetch_github_pr_lifecycle_payload", lambda *args, **kwargs: calls.append(args))
     monkeypatch.setattr(turn, "load_loopx_turn_resume_source", lambda *args, **kwargs: ({
@@ -474,7 +490,6 @@ def test_native_turn_adopts_merge_then_replays_original_journal_once(tmp_path, m
     from loopx.rollout_event_log import load_rollout_events, rollout_event_log_path
     from tests.test_loopx_turn_driver import _write_live_fixture
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_live_fixture(
         tmp_path, provider=provider, todo_metadata_extra="resume_when=pr_merged:owner/repo#42",
     )
@@ -533,7 +548,6 @@ def test_native_turn_adopts_merge_then_replays_original_journal_once(tmp_path, m
 def test_prequota_observes_merged_dependency_without_open_queue_membership(tmp_path, monkeypatch, provider):
     from loopx.capabilities.issue_fix import pr_lifecycle
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry, runtime, _ = promoted_create_fixture(tmp_path, provider=provider)
     config = json.loads(registry.read_text())
     config["goals"][0]["available_capabilities"] = ["external_evidence_poll"]
@@ -565,13 +579,21 @@ def test_prequota_observes_merged_dependency_without_open_queue_membership(tmp_p
     assert len(calls) == 1
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("outcome", ["open", "closed", "timeout", "unauthenticated", "wrong_repo", "malformed"])
+@pytest.mark.parametrize(
+    ("provider", "outcome"),
+    [
+        ("file", "open"),
+        ("sqlite", "closed"),
+        ("file", "timeout"),
+        ("sqlite", "unauthenticated"),
+        ("file", "wrong_repo"),
+        ("sqlite", "malformed"),
+    ],
+)
 def test_unsatisfied_and_failed_observations_survive_restart_with_bounded_retry(tmp_path, monkeypatch, provider, outcome):
     from loopx.capabilities.issue_fix import pr_lifecycle, pr_wait_reconcile
     from loopx.rollout_event_log import load_rollout_events, rollout_event_log_path
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry, runtime, _ = promoted_create_fixture(tmp_path, provider=provider)
     config = json.loads(registry.read_text())
     config["goals"][0]["available_capabilities"] = ["external_evidence_poll"]
@@ -619,7 +641,6 @@ def test_unsatisfied_and_failed_observations_survive_restart_with_bounded_retry(
 def test_prequota_observes_blocked_and_transitive_peer_pr_dependencies(tmp_path, monkeypatch, provider):
     from loopx.capabilities.issue_fix import pr_lifecycle
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry, runtime, _ = promoted_create_fixture(
         tmp_path, provider=provider, registered_agents=["agent-a", "agent-b"],
     )

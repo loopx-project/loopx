@@ -1,11 +1,13 @@
 /**
  * Native Feishu/Lark Bridge client over LoopX Core's loopback HTTP APIs:
  * - `/api/loopx/api/chat/lark/private-conversations` (project & steward bridge connections)
+ * - `/api/loopx/api/chat/lark/private-conversations/owner-notifications` (steward auto notifications)
+ * - `/api/loopx/api/chat/lark/private-conversations/managed-steward/monitor` (steward periodic monitor)
+ * - `/api/loopx/api/chat/lark/private-conversations/managed-steward/report` (steward periodic report)
  * - `/api/loopx/api/chat/lark/connections` (Goal group/topic connections)
  * - `/api/loopx/api/chat/lark/apps?verify=false`, `/api/loopx/api/chat/projects`, `/api/loopx/api/chat/capabilities`
  *
- * Every mutation (`connect`, `disconnect`, `selectAppSteward`) confirms the outcome via readback
- * and never retries a failed write automatically.
+ * Every mutation confirms the outcome via Core readback and never retries a failed write automatically.
  */
 import { localeTag } from '../i18n';
 import { loopxApiPath } from './host-url';
@@ -19,14 +21,94 @@ export type LarkListenerStatus =
   | 'inactive'
   | 'unknown';
 
+export interface LarkOwnerAttentionSourceCoverage {
+  goalCount: number;
+  readGoalCount: number;
+  unavailableGoalCount: number;
+}
+
+export interface LarkOwnerAttentionSourceFailure {
+  goalId: string;
+  errorCode: string;
+}
+
+export interface LarkOwnerAttentionHealth {
+  available: boolean;
+  enabled: boolean;
+  revision: number;
+  lastCheckedAt: number | null;
+  errorCode: string | null;
+  pendingCount: number;
+  unconfirmedCount: number;
+  failedCount: number;
+  sourceCoverage: LarkOwnerAttentionSourceCoverage | null;
+  sourceFailures: LarkOwnerAttentionSourceFailure[];
+}
+
+export interface LarkStewardReportHealth {
+  available: boolean;
+  configured: boolean;
+  enabled: boolean;
+  schedule: Record<string, unknown> | null;
+  scheduleText: string | null;
+  nextDueAt: string | null;
+  retainedWindowDueAt: string | null;
+  generationId: string | null;
+  deliveryStatus: string | null;
+  executionFailed: boolean;
+  publicationVerified: boolean;
+  lastAttemptStatus: string | null;
+  errorCode: string | null;
+}
+
+const STEWARD_PRESET_DEFAULTS = {
+  'steward-portfolio-watch': 120,
+  'steward-delegation-followthrough': 720,
+  'steward-stalled-pr-followthrough': 1440,
+} as const;
+
+export type LarkStewardPresetId = keyof typeof STEWARD_PRESET_DEFAULTS;
+
+export interface LarkStewardPreset {
+  id: LarkStewardPresetId;
+  targetKey: string | null;
+  defaultEnabled: boolean | null;
+  defaultCadenceMinutes: number;
+  cadenceMinutes: number | null;
+  enabled: boolean | null;
+  available: boolean | null;
+  skippedReason: string | null;
+  todoId: string | null;
+  status: string | null;
+  nextDueAt: string | null;
+}
+
+export interface LarkStewardPresetSetting {
+  id: LarkStewardPresetId;
+  enabled: boolean;
+  cadenceMinutes?: number;
+}
+
+export function isStandardStewardMonitor(targetKey: string | null | undefined): targetKey is LarkStewardPresetId {
+  return !!targetKey && Object.hasOwn(STEWARD_PRESET_DEFAULTS, targetKey);
+}
+
+export function isStewardMonitorCadence(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 30 && value <= 10080;
+}
+
 export interface LarkManagedStewardHealth {
   available: boolean;
   prepared: boolean;
   schedulingEnabled: boolean;
+  executionAvailable: boolean;
+  executionErrorCode: string | null;
   goalActive: boolean;
   goalId: string | null;
   agentId: string | null;
+  sessionId: string | null;
   errorCode: string | null;
+  presets: LarkStewardPreset[] | null;
   monitor: {
     todoId: string;
     status: string;
@@ -34,13 +116,25 @@ export interface LarkManagedStewardHealth {
     nextDueAt: string | null;
     lastCheckedAt: string | null;
   } | null;
-  report: {
-    configured: boolean;
-    enabled: boolean;
-    scheduleText: string | null;
-    nextDueAt: string | null;
-    lastAttemptStatus: string | null;
-  } | null;
+  report: LarkStewardReportHealth | null;
+}
+
+export function summarizeStewardMonitorSchedule(steward: LarkManagedStewardHealth): {
+  runningPresetCount: number | null;
+  nextDueAt: number | null;
+} {
+  if (steward.presets === null) {
+    const due = steward.schedulingEnabled ? Date.parse(steward.monitor?.nextDueAt ?? '') : NaN;
+    return { runningPresetCount: null, nextDueAt: Number.isFinite(due) ? due : null };
+  }
+  const running = steward.goalActive
+    ? steward.presets.filter(preset => preset.available === true && preset.enabled === true && preset.status === 'open')
+    : [];
+  const earliest = running.reduce((soonest, preset) => {
+    const due = Date.parse(preset.nextDueAt ?? '');
+    return Number.isFinite(due) ? Math.min(soonest, due) : soonest;
+  }, Infinity);
+  return { runningPresetCount: running.length, nextDueAt: Number.isFinite(earliest) ? earliest : null };
 }
 
 export interface LarkBridgeConnection {
@@ -60,6 +154,7 @@ export interface LarkBridgeConnection {
   pendingCount: number;
   recoveryCount: number;
   ownerAttentionEnabled: boolean | null;
+  ownerAttention: LarkOwnerAttentionHealth | null;
   managedSteward: LarkManagedStewardHealth | null;
 }
 
@@ -147,7 +242,8 @@ export class LarkBridgeError extends Error {
 }
 
 type Raw = Record<string, unknown>;
-const rec = (v: unknown): Raw => (typeof v === 'object' && v !== null && !Array.isArray(v) ? (v as Raw) : {});
+const isRec = (v: unknown): v is Raw => typeof v === 'object' && v !== null && !Array.isArray(v);
+const rec = (v: unknown): Raw => (isRec(v) ? v : {});
 const str = (v: unknown): string | null => (typeof v === 'string' && v.trim() ? v.trim() : null);
 const num = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) ? v : null);
 const int = (v: unknown): number => (typeof v === 'number' && Number.isInteger(v) ? v : 0);
@@ -162,6 +258,8 @@ const LISTENER_STATES = new Set<LarkListenerStatus>([
   'unknown',
 ]);
 
+const PLAN_ID_RE = /^[a-f0-9]{64}$/;
+
 export function normalizeListenerStatus(value: unknown): LarkListenerStatus {
   const s = str(value);
   return s && LISTENER_STATES.has(s as LarkListenerStatus) ? (s as LarkListenerStatus) : 'unknown';
@@ -172,10 +270,223 @@ export function isBridgeListenerLive(status: LarkListenerStatus): boolean {
   return status === 'listening';
 }
 
+export type StewardReportFrequency = 'DAILY' | 'WEEKLY';
+export type StewardReportWeekday = 'MO' | 'TU' | 'WE' | 'TH' | 'FR' | 'SA' | 'SU';
+export const STEWARD_REPORT_WEEKDAYS: readonly StewardReportWeekday[] = ['MO', 'TU', 'WE', 'TH', 'FR', 'SA', 'SU'];
+
+export interface ParsedStewardReportSchedule {
+  frequency: StewardReportFrequency;
+  weekday: StewardReportWeekday;
+  hour: string;
+  minute: string;
+  timezone: string;
+  startDate: string;
+  scheduleId: string;
+  supported: boolean;
+}
+
+export function defaultLocalTimeZone(): string {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+  } catch {
+    return 'UTC';
+  }
+}
+
+export function buildStewardReportSchedule(opts: {
+  frequency: StewardReportFrequency;
+  weekday?: StewardReportWeekday;
+  hour: string;
+  minute: string;
+  timezone: string;
+  startDate?: string;
+  scheduleId?: string;
+}): Record<string, unknown> {
+  const hourNum = Math.min(23, Math.max(0, Number.parseInt(opts.hour, 10) || 0));
+  const minNum = Math.min(59, Math.max(0, Number.parseInt(opts.minute, 10) || 0));
+  const weekday = STEWARD_REPORT_WEEKDAYS.includes(opts.weekday as StewardReportWeekday)
+    ? (opts.weekday as StewardReportWeekday)
+    : 'MO';
+  const rrule = [
+    `FREQ=${opts.frequency}`,
+    ...(opts.frequency === 'WEEKLY' ? [`BYDAY=${weekday}`] : []),
+    `BYHOUR=${hourNum}`,
+    `BYMINUTE=${minNum}`,
+  ].join(';');
+  const startDate = opts.startDate?.trim();
+  return {
+    schema_version: 'periodic_report_schedule_v0',
+    schedule_id: opts.scheduleId?.trim() || 'steward-report',
+    timezone: opts.timezone.trim() || defaultLocalTimeZone(),
+    rrule,
+    ...(startDate && /^\d{4}-\d{2}-\d{2}$/.test(startDate) ? { start_date: startDate } : {}),
+  };
+}
+
+export function parseStewardReportSchedule(
+  schedule: Record<string, unknown> | null | undefined,
+  fallbackTz = defaultLocalTimeZone(),
+): ParsedStewardReportSchedule {
+  if (!schedule) {
+    let today = '';
+    try {
+      today = new Intl.DateTimeFormat('sv-SE', { timeZone: fallbackTz }).format(new Date());
+    } catch {
+      today = '';
+    }
+    return {
+      frequency: 'DAILY',
+      weekday: 'MO',
+      hour: '09',
+      minute: '00',
+      timezone: fallbackTz,
+      startDate: today,
+      scheduleId: 'steward-report',
+      supported: true,
+    };
+  }
+  const timezone = str(schedule.timezone) ?? fallbackTz;
+  const scheduleId = str(schedule.schedule_id) ?? 'steward-report';
+  const startDate = typeof schedule.start_date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(schedule.start_date)
+    ? schedule.start_date
+    : '';
+  const parts = String(schedule.rrule ?? '')
+    .split(';')
+    .map((part) => part.split('='));
+  const rule = Object.fromEntries(parts.filter((pair) => pair.length === 2));
+  const inRange = (val: string | undefined, max: number) => val !== undefined && /^\d+$/.test(val) && Number(val) <= max;
+  const freq = rule.FREQ === 'WEEKLY' ? 'WEEKLY' : 'DAILY';
+  const weekday = STEWARD_REPORT_WEEKDAYS.includes(rule.BYDAY as StewardReportWeekday)
+    ? (rule.BYDAY as StewardReportWeekday)
+    : 'MO';
+  const supported =
+    schedule.schema_version === 'periodic_report_schedule_v0' &&
+    ['DAILY', 'WEEKLY'].includes(rule.FREQ) &&
+    inRange(rule.BYHOUR, 23) &&
+    inRange(rule.BYMINUTE ?? '0', 59) &&
+    (rule.FREQ === 'WEEKLY' ? STEWARD_REPORT_WEEKDAYS.includes(rule.BYDAY as StewardReportWeekday) : !rule.BYDAY) &&
+    (!rule.INTERVAL || rule.INTERVAL === '1');
+  const hour = (inRange(rule.BYHOUR, 23) ? rule.BYHOUR : '9').padStart(2, '0');
+  const minute = (inRange(rule.BYMINUTE ?? '0', 59) ? (rule.BYMINUTE ?? '0') : '0').padStart(2, '0');
+  return { frequency: freq, weekday, hour, minute, timezone, startDate, scheduleId, supported };
+}
+
+/**
+ * The schedule as one line. Core names a weekday by its rule code (`MO`); `weekdayLabel` says it
+ * in the words on screen.
+ */
+export function formatStewardReportScheduleText(
+  schedule: Record<string, unknown> | null | undefined,
+  weekdayLabel?: (day: StewardReportWeekday) => string,
+): string | null {
+  if (!schedule) return null;
+  const parsed = parseStewardReportSchedule(schedule);
+  if (!parsed.supported) {
+    return str(schedule.rrule);
+  }
+  const time = `${parsed.hour}:${parsed.minute}`;
+  return parsed.frequency === 'WEEKLY'
+    ? `${weekdayLabel ? weekdayLabel(parsed.weekday) : parsed.weekday} ${time} (${parsed.timezone})`
+    : `${time} (${parsed.timezone})`;
+}
+
+/** Core's own words for the schedule when it sends them; otherwise the schedule as one line. */
+export function stewardReportScheduleText(
+  report: LarkStewardReportHealth,
+  weekdayLabel?: (day: StewardReportWeekday) => string,
+): string | null {
+  return report.scheduleText ?? formatStewardReportScheduleText(report.schedule, weekdayLabel);
+}
+
+export function isValidTimeZone(tz: string): boolean {
+  const trimmed = tz.trim();
+  if (!trimmed) return false;
+  try {
+    new Intl.DateTimeFormat('en', { timeZone: trimmed }).format();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function parseOwnerAttention(raw: unknown): LarkOwnerAttentionHealth | null {
+  if (!isRec(raw)) return null;
+  const errorCode = str(raw.error_code);
+  if (raw.available === false) {
+    return {
+      available: false,
+      enabled: false,
+      revision: 0,
+      lastCheckedAt: null,
+      errorCode,
+      pendingCount: 0,
+      unconfirmedCount: 0,
+      failedCount: 0,
+      sourceCoverage: null,
+      sourceFailures: [],
+    };
+  }
+  if (raw.available !== true && typeof raw.enabled !== 'boolean') return null;
+  const covRaw = isRec(raw.source_coverage) ? raw.source_coverage : null;
+  const sourceCoverage = covRaw
+    ? {
+        goalCount: int(covRaw.goal_count),
+        readGoalCount: int(covRaw.read_goal_count),
+        unavailableGoalCount: int(covRaw.unavailable_goal_count),
+      }
+    : null;
+  const rawFailures = Array.isArray(raw.source_failures) ? raw.source_failures : [];
+  const sourceFailures: LarkOwnerAttentionSourceFailure[] = rawFailures.flatMap((entry) => {
+    const f = rec(entry);
+    const goalId = str(f.goal_id);
+    const code = str(f.error_code);
+    return goalId && code ? [{ goalId, errorCode: code }] : [];
+  });
+  return {
+    available: raw.available !== false,
+    enabled: raw.enabled === true,
+    revision: int(raw.revision),
+    lastCheckedAt: num(raw.last_checked_at),
+    errorCode,
+    pendingCount: int(raw.pending_count),
+    unconfirmedCount: int(raw.unconfirmed_count),
+    failedCount: int(raw.failed_count),
+    sourceCoverage,
+    sourceFailures,
+  };
+}
+
+function parseStewardPresets(value: unknown): LarkStewardPreset[] | null {
+  if (!Array.isArray(value)) return null;
+  const presets = new Map<LarkStewardPresetId, LarkStewardPreset>();
+  const duplicated = new Set<LarkStewardPresetId>();
+  const reportedBoolean = (value: unknown): boolean | null => typeof value === 'boolean' ? value : null;
+  for (const item of value) {
+    const row = rec(item);
+    const presetId = str(row.preset_id);
+    if (!isStandardStewardMonitor(presetId)) continue;
+    if (presets.has(presetId)) duplicated.add(presetId);
+    presets.set(presetId, {
+      id: presetId,
+      targetKey: str(row.target_key),
+      defaultEnabled: reportedBoolean(row.default_enabled),
+      defaultCadenceMinutes: isStewardMonitorCadence(row.default_cadence_minutes)
+        ? row.default_cadence_minutes : STEWARD_PRESET_DEFAULTS[presetId],
+      cadenceMinutes: isStewardMonitorCadence(row.cadence_minutes) ? row.cadence_minutes : null,
+      enabled: reportedBoolean(row.enabled),
+      available: reportedBoolean(row.available),
+      skippedReason: str(row.skipped_reason),
+      todoId: str(row.todo_id),
+      status: str(row.status),
+      nextDueAt: str(row.next_due_at),
+    });
+  }
+  return [...presets.values()].filter(preset => !duplicated.has(preset.id));
+}
+
 function parseManagedSteward(raw: unknown): LarkManagedStewardHealth | null {
-  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return null;
-  const r = raw as Raw;
-  const monRaw = rec(r.monitor);
+  if (!isRec(raw)) return null;
+  const monRaw = rec(raw.monitor);
   const monitor = str(monRaw.todo_id)
     ? {
         todoId: str(monRaw.todo_id)!,
@@ -185,24 +496,38 @@ function parseManagedSteward(raw: unknown): LarkManagedStewardHealth | null {
         lastCheckedAt: str(monRaw.last_checked_at),
       }
     : null;
-  const repRaw = rec(r.report);
-  const report = Object.keys(repRaw).length > 0
+  const repRaw = rec(raw.report);
+  const hasReport = Object.keys(repRaw).length > 0;
+  const schedule = isRec(repRaw.schedule) ? repRaw.schedule : null;
+  const report: LarkStewardReportHealth | null = hasReport
     ? {
+        available: repRaw.available !== false,
         configured: repRaw.configured === true,
         enabled: repRaw.enabled === true,
+        schedule,
         scheduleText: str(repRaw.schedule_text) ?? str(repRaw.cadence),
         nextDueAt: str(repRaw.next_due_at),
-        lastAttemptStatus: str(repRaw.last_attempt_status),
+        retainedWindowDueAt: str(repRaw.retained_window_due_at),
+        generationId: str(repRaw.generation_id),
+        deliveryStatus: str(repRaw.delivery_status),
+        executionFailed: repRaw.execution_failed === true,
+        publicationVerified: repRaw.publication_verified === true,
+        lastAttemptStatus: str(repRaw.last_attempt_status) ?? str(repRaw.delivery_status),
+        errorCode: str(repRaw.error_code),
       }
     : null;
   return {
-    available: r.available === true,
-    prepared: r.prepared === true,
-    schedulingEnabled: r.scheduling_enabled === true,
-    goalActive: r.goal_active === true,
-    goalId: str(r.goal_id),
-    agentId: str(r.agent_id),
-    errorCode: str(r.error_code),
+    available: raw.available === true,
+    prepared: raw.prepared === true,
+    schedulingEnabled: raw.scheduling_enabled === true,
+    executionAvailable: raw.execution_available !== false,
+    executionErrorCode: str(raw.execution_error_code),
+    goalActive: raw.goal_active !== false,
+    goalId: str(raw.goal_id),
+    agentId: str(raw.agent_id),
+    sessionId: str(raw.session_id),
+    presets: parseStewardPresets(raw.presets),
+    errorCode: str(raw.error_code),
     monitor,
     report,
   };
@@ -214,14 +539,14 @@ export function parsePrivateConnections(payload: unknown): {
   connections: LarkBridgeConnection[];
   stopRecoveries: LarkStopRecovery[];
 } {
-  if (typeof payload !== 'object' || payload === null || Array.isArray(payload)) {
+  if (!isRec(payload)) {
     throw new LarkBridgeError(
       502,
       'bridge_invalid_readback',
       'Core returned an invalid Lark Bridge settings response; refresh before retrying.',
     );
   }
-  const p = payload as Raw;
+  const p = payload;
   if (typeof p.revision !== 'number' || !Number.isInteger(p.revision) || p.revision < 0 || !Array.isArray(p.connections)) {
     throw new LarkBridgeError(
       502,
@@ -238,7 +563,7 @@ export function parsePrivateConnections(payload: unknown): {
     const appRef = str(r.app_ref);
     const projectRef = str(r.project_ref);
     if (!bindingId || !appRef || !projectRef) return [];
-    const ownerAttn = rec(r.owner_attention);
+    const ownerAttention = parseOwnerAttention(r.owner_attention);
     return [{
       bindingId,
       appRef,
@@ -255,7 +580,8 @@ export function parsePrivateConnections(payload: unknown): {
       listenerStatus: normalizeListenerStatus(r.listener_status),
       pendingCount: int(r.pending_count),
       recoveryCount: int(r.recovery_count),
-      ownerAttentionEnabled: typeof ownerAttn.enabled === 'boolean' ? ownerAttn.enabled : null,
+      ownerAttentionEnabled: ownerAttention?.available ? ownerAttention.enabled : null,
+      ownerAttention,
       managedSteward: parseManagedSteward(r.managed_steward),
     }];
   });
@@ -310,17 +636,18 @@ export function parseGoalTopicConnections(payload: unknown): GoalTopicConnection
   });
 }
 
-async function callBridge<T>(
+export async function callBridge<T>(
   token: string | undefined,
   corePath: string,
   init: RequestInit = {},
+  hostId?: string | null,
 ): Promise<T> {
   const headers: Record<string, string> = {
     'Accept-Language': localeTag(),
   };
   if (token) headers.Authorization = `Bearer ${token}`;
   if (init.body !== undefined) headers['Content-Type'] = 'application/json';
-  const res = await fetch(loopxApiPath(`/api/loopx${corePath}`), {
+  const res = await fetch(loopxApiPath(`/api/loopx${corePath}`, hostId), {
     ...init,
     headers: { ...headers, ...(init.headers as Record<string, string> | undefined) },
   });
@@ -340,7 +667,7 @@ async function callBridge<T>(
       'Core returned an invalid or truncated JSON response; refresh before retrying.',
     );
   }
-  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+  if (!isRec(parsed)) {
     throw new LarkBridgeError(
       502,
       'bridge_invalid_response',
@@ -351,7 +678,93 @@ async function callBridge<T>(
 }
 
 const PRIVATE_CONVERSATIONS_PATH = '/api/chat/lark/private-conversations';
+const OWNER_NOTIFICATIONS_PATH = `${PRIVATE_CONVERSATIONS_PATH}/owner-notifications`;
+const STEWARD_MONITOR_PATH = `${PRIVATE_CONVERSATIONS_PATH}/managed-steward/monitor`;
+const STEWARD_REPORT_PATH = `${PRIVATE_CONVERSATIONS_PATH}/managed-steward/report`;
 const GOAL_CONNECTIONS_PATH = '/api/chat/lark/connections';
+
+async function fetchGoalTopicResult(
+  token: string | undefined,
+  signal?: AbortSignal,
+): Promise<{ goalConnections: GoalTopicConnection[]; goalConnectionsError: { code: string; message: string } | null }> {
+  try {
+    const raw = await callBridge<unknown>(token, GOAL_CONNECTIONS_PATH, { signal });
+    return {
+      goalConnections: parseGoalTopicConnections(raw),
+      goalConnectionsError: null,
+    };
+  } catch (err) {
+    const code = err instanceof LarkBridgeError ? err.code : 'goal_connections_unavailable';
+    const message = err instanceof Error ? err.message : String(err);
+    return {
+      goalConnections: [],
+      goalConnectionsError: { code, message },
+    };
+  }
+}
+
+/** Apply only the explicitly edited presets to their original Steward binding. */
+export async function configureLarkStewardPresets(
+  token: string | undefined,
+  input: { bindingId: string; goalId: string; settings: LarkStewardPresetSetting[] },
+): Promise<LarkBridgeSnapshot> {
+  const { bindingId, goalId, settings } = input;
+  const selectedIds = new Set(settings.map(setting => setting.id));
+  const path = `${PRIVATE_CONVERSATIONS_PATH}/managed-steward/monitor`;
+  const body = {
+    binding_id: bindingId,
+    operation: 'enable',
+    presets: settings.map(setting => ({
+      preset_id: setting.id,
+      enabled: setting.enabled,
+      ...(setting.enabled ? { cadence_minutes: setting.cadenceMinutes } : {}),
+    })),
+  };
+  if (!settings.length || selectedIds.size !== settings.length ||
+      settings.some(setting => !isStandardStewardMonitor(setting.id)
+        || (setting.enabled && !isStewardMonitorCadence(setting.cadenceMinutes)))) {
+    throw new LarkBridgeError(400, 'steward_preset_invalid_selection', 'Select valid monitor settings.');
+  }
+
+  const preview = await callBridge<Raw>(token, path, { method: 'POST', body: JSON.stringify(body) });
+  const plan = rec(preview.plan);
+  const planId = str(plan.plan_id);
+  const planned = Array.isArray(plan.presets) ? plan.presets.map(rec) : [];
+  const preservesOtherPresets = planned.every(row => {
+    const id = str(row.preset_id);
+    return row.planned_action === 'keep' || (isStandardStewardMonitor(id) && selectedIds.has(id));
+  });
+  const matches = settings.every(setting => {
+    const rows = planned.filter(row => row.preset_id === setting.id);
+    if (rows.length !== 1) return false;
+    const row = rows[0]!;
+    return setting.enabled
+      ? row.planned_action === 'enable' && row.cadence_minutes === setting.cadenceMinutes
+      : row.planned_action === 'pause' || row.planned_action === 'skip';
+  });
+  if (preview.ok !== true || preview.applied !== false || !planId
+      || rec(plan.actor).goal_id !== goalId || !matches || !preservesOtherPresets) {
+    throw new LarkBridgeError(409, 'steward_preset_preview_unconfirmed', 'Refresh the original Steward settings before saving.');
+  }
+
+  try {
+    const result = await callBridge<Raw>(token, path, {
+      method: 'POST', body: JSON.stringify({ ...body, plan_id: planId, execute: true }),
+    });
+    if (result.ok !== true || result.applied !== true) throw new Error('Core did not confirm the configuration.');
+    const snapshot = await fetchLarkBridgeSnapshot(token);
+    const steward = snapshot.connections.find(row => row.bindingId === bindingId)?.managedSteward;
+    const confirmed = steward?.goalId === goalId && settings.every(setting => {
+      const row = steward.presets?.find(preset => preset.id === setting.id);
+      return row?.enabled === setting.enabled && (!setting.enabled || row.cadenceMinutes === setting.cadenceMinutes);
+    });
+    if (!confirmed) throw new Error('Core did not confirm the saved settings on readback.');
+    return snapshot;
+  } catch (error) {
+    throw new LarkBridgeError(409, 'steward_preset_readback_unconfirmed',
+      error instanceof Error ? error.message : String(error), true);
+  }
+}
 
 export async function fetchLarkBridgeSnapshot(
   token: string | undefined,
@@ -564,6 +977,344 @@ export async function selectAppSteward(
     method: 'POST',
     body: JSON.stringify({ binding_id: bindingId, revision }),
   });
+}
+
+export interface SetStewardOwnerNotificationsInput {
+  bindingId: string;
+  bindingRevision: number;
+  revision: number;
+  enabled: boolean;
+}
+
+/**
+ * Toggle Core steward automatic owner notifications (`POST /api/chat/lark/private-conversations/owner-notifications`).
+ * Validates returned snapshot & owner_attention revision/enabled state; never auto-retries a write.
+ */
+export async function setStewardOwnerNotifications(
+  token: string | undefined,
+  input: SetStewardOwnerNotificationsInput,
+  currentGoalState?: { goalConnections: GoalTopicConnection[]; goalConnectionsError: { code: string; message: string } | null },
+): Promise<LarkBridgeSnapshot> {
+  let raw: unknown;
+  try {
+    raw = await callBridge<unknown>(token, OWNER_NOTIFICATIONS_PATH, {
+      method: 'POST',
+      body: JSON.stringify({
+        binding_id: input.bindingId,
+        binding_revision: input.bindingRevision,
+        revision: input.revision,
+        enabled: input.enabled,
+      }),
+    });
+  } catch (err) {
+    const status = err instanceof LarkBridgeError ? err.status : 502;
+    const code = err instanceof LarkBridgeError ? err.code : 'owner_notifications_update_failed';
+    const message = err instanceof Error ? err.message : String(err);
+    throw new LarkBridgeError(status, code, message, status >= 500);
+  }
+
+  let priv: ReturnType<typeof parsePrivateConnections>;
+  try {
+    priv = parsePrivateConnections(raw);
+  } catch (err) {
+    const status = err instanceof LarkBridgeError ? err.status : 502;
+    const code = err instanceof LarkBridgeError ? err.code : 'bridge_invalid_readback';
+    const message = err instanceof Error ? err.message : String(err);
+    throw new LarkBridgeError(status, code, message, true);
+  }
+
+  const updated = priv.connections.find((c) => c.bindingId === input.bindingId);
+  const attn = updated?.ownerAttention;
+  if (!attn || !attn.available || attn.enabled !== input.enabled || attn.revision <= input.revision) {
+    throw new LarkBridgeError(
+      409,
+      'owner_notifications_readback_unconfirmed',
+      'Owner notification change could not be confirmed in Core readback; refresh before retrying.',
+      true,
+    );
+  }
+
+  const goals = currentGoalState ?? (await fetchGoalTopicResult(token));
+  return {
+    ...priv,
+    goalConnections: goals.goalConnections,
+    goalConnectionsError: goals.goalConnectionsError,
+  };
+}
+
+export type StewardMonitorOperation = 'enable' | 'pause';
+
+export interface StewardMonitorPlanInput {
+  bindingId: string;
+  operation: StewardMonitorOperation;
+  cadenceMinutes: number;
+}
+
+export interface StewardMonitorPlanPreview {
+  planId: string;
+  operation: StewardMonitorOperation;
+  cadenceMinutes: number;
+  plan: Record<string, unknown>;
+}
+
+export interface ConfigureStewardMonitorResult {
+  applied: true;
+  planId: string;
+  snapshot: LarkBridgeSnapshot;
+}
+
+function parseMonitorPlanResponse(raw: unknown): { applied: boolean; planId: string; plan: Record<string, unknown> } {
+  const payload = rec(raw);
+  const plan = rec(payload.plan);
+  const planId = str(plan.plan_id);
+  if (
+    payload.ok !== true ||
+    typeof payload.applied !== 'boolean' ||
+    plan.schema_version !== 'loopx_steward_monitor_plan_v0' ||
+    !planId ||
+    !PLAN_ID_RE.test(planId)
+  ) {
+    throw new LarkBridgeError(
+      502,
+      'steward_monitor_invalid_plan',
+      'Core returned an invalid steward monitor plan response; refresh before retrying.',
+    );
+  }
+  return { applied: payload.applied, planId, plan };
+}
+
+/** Step 1 (preview, `execute: false`) of Core's steward monitor contract. */
+export async function previewStewardMonitor(
+  token: string | undefined,
+  input: StewardMonitorPlanInput,
+): Promise<StewardMonitorPlanPreview> {
+  if (!Number.isInteger(input.cadenceMinutes) || input.cadenceMinutes < 30 || input.cadenceMinutes > 1440) {
+    throw new LarkBridgeError(400, 'invalid_cadence_minutes', 'Monitor interval must be an integer between 30 and 1440 minutes.');
+  }
+  const raw = await callBridge<unknown>(token, STEWARD_MONITOR_PATH, {
+    method: 'POST',
+    body: JSON.stringify({
+      binding_id: input.bindingId,
+      operation: input.operation,
+      cadence_minutes: input.cadenceMinutes,
+      execute: false,
+    }),
+  });
+  const parsed = parseMonitorPlanResponse(raw);
+  return {
+    planId: parsed.planId,
+    operation: input.operation,
+    cadenceMinutes: input.cadenceMinutes,
+    plan: parsed.plan,
+  };
+}
+
+/** Step 2 (confirm/apply, `execute: true`) + Core snapshot readback. Never auto-retries. */
+export async function applyStewardMonitor(
+  token: string | undefined,
+  input: StewardMonitorPlanInput & { planId: string },
+): Promise<ConfigureStewardMonitorResult> {
+  if (!PLAN_ID_RE.test(input.planId)) {
+    throw new LarkBridgeError(400, 'invalid_plan_id', 'A verified monitor plan preview is required before applying.');
+  }
+  let raw: unknown;
+  try {
+    raw = await callBridge<unknown>(token, STEWARD_MONITOR_PATH, {
+      method: 'POST',
+      body: JSON.stringify({
+        binding_id: input.bindingId,
+        operation: input.operation,
+        cadence_minutes: input.cadenceMinutes,
+        plan_id: input.planId,
+        execute: true,
+      }),
+    });
+  } catch (err) {
+    const status = err instanceof LarkBridgeError ? err.status : 502;
+    const code = err instanceof LarkBridgeError ? err.code : 'managed_steward_monitor_unavailable';
+    const message = err instanceof Error ? err.message : String(err);
+    throw new LarkBridgeError(status, code, message, status >= 500);
+  }
+  const parsed = parseMonitorPlanResponse(raw);
+  if (!parsed.applied) {
+    throw new LarkBridgeError(
+      409,
+      'steward_monitor_not_applied',
+      'The original native monitor setting was not applied; refresh before retrying.',
+      true,
+    );
+  }
+  let snapshot: LarkBridgeSnapshot;
+  try {
+    snapshot = await fetchLarkBridgeSnapshot(token);
+  } catch (err) {
+    const status = err instanceof LarkBridgeError ? err.status : 502;
+    const code = err instanceof LarkBridgeError ? err.code : 'bridge_readback_failed';
+    const message = err instanceof Error ? err.message : String(err);
+    throw new LarkBridgeError(status, code, message, true);
+  }
+  const updated = snapshot.connections.find((c) => c.bindingId === input.bindingId);
+  const steward = updated?.managedSteward;
+  const expectedEnabled = input.operation === 'enable';
+  if (
+    !steward ||
+    !steward.available ||
+    steward.schedulingEnabled !== expectedEnabled ||
+    (expectedEnabled && steward.monitor?.cadenceMinutes != null && steward.monitor.cadenceMinutes !== input.cadenceMinutes)
+  ) {
+    throw new LarkBridgeError(
+      409,
+      'steward_monitor_readback_unconfirmed',
+      'Monitor change could not be confirmed in Core readback; refresh before retrying.',
+      true,
+    );
+  }
+  return { applied: true, planId: parsed.planId, snapshot };
+}
+
+export type StewardReportOperation = 'enable' | 'pause' | 'cancel';
+
+export interface StewardReportPlanInput {
+  bindingId: string;
+  operation: StewardReportOperation;
+  schedule?: Record<string, unknown>;
+}
+
+export interface StewardReportPlanPreview {
+  planId: string;
+  operation: StewardReportOperation;
+  schedule?: Record<string, unknown>;
+  plan: Record<string, unknown>;
+}
+
+export interface ConfigureStewardReportResult {
+  applied: true;
+  planId: string;
+  stopStatus: string | null;
+  /** A cancel took effect, but whether the run it interrupted has stopped is not known yet. */
+  stopUnconfirmed: boolean;
+  snapshot: LarkBridgeSnapshot;
+}
+
+function parseReportPlanResponse(raw: unknown): {
+  applied: boolean;
+  planId: string;
+  stopStatus: string | null;
+  plan: Record<string, unknown>;
+} {
+  const payload = rec(raw);
+  const plan = rec(payload.plan);
+  const planId = str(plan.plan_id);
+  if (
+    payload.ok !== true ||
+    typeof payload.applied !== 'boolean' ||
+    plan.schema_version !== 'loopx_steward_report_plan_v0' ||
+    !planId ||
+    !PLAN_ID_RE.test(planId)
+  ) {
+    throw new LarkBridgeError(
+      502,
+      'steward_report_invalid_plan',
+      'Core returned an invalid steward report plan response; refresh before retrying.',
+    );
+  }
+  return {
+    applied: payload.applied,
+    planId,
+    stopStatus: str(payload.stop_status),
+    plan,
+  };
+}
+
+/** Step 1 (preview, `execute: false`) of Core's steward periodic report contract. */
+export async function previewStewardReport(
+  token: string | undefined,
+  input: StewardReportPlanInput,
+): Promise<StewardReportPlanPreview> {
+  if (input.operation === 'enable' && !isRec(input.schedule)) {
+    throw new LarkBridgeError(400, 'invalid_report_schedule', 'A valid report schedule is required when enabling periodic reports.');
+  }
+  const raw = await callBridge<unknown>(token, STEWARD_REPORT_PATH, {
+    method: 'POST',
+    body: JSON.stringify({
+      binding_id: input.bindingId,
+      operation: input.operation,
+      ...(input.operation === 'enable' && input.schedule ? { schedule: input.schedule } : {}),
+      execute: false,
+    }),
+  });
+  const parsed = parseReportPlanResponse(raw);
+  return {
+    planId: parsed.planId,
+    operation: input.operation,
+    ...(input.operation === 'enable' ? { schedule: input.schedule } : {}),
+    plan: parsed.plan,
+  };
+}
+
+/** Step 2 (confirm/apply, `execute: true`) + Core snapshot readback. Explicitly surfaces 409 managed_steward_report_pending. */
+export async function applyStewardReport(
+  token: string | undefined,
+  input: StewardReportPlanInput & { planId: string },
+): Promise<ConfigureStewardReportResult> {
+  if (!PLAN_ID_RE.test(input.planId)) {
+    throw new LarkBridgeError(400, 'invalid_plan_id', 'A verified report plan preview is required before applying.');
+  }
+  let raw: unknown;
+  try {
+    raw = await callBridge<unknown>(token, STEWARD_REPORT_PATH, {
+      method: 'POST',
+      body: JSON.stringify({
+        binding_id: input.bindingId,
+        operation: input.operation,
+        ...(input.operation === 'enable' && input.schedule ? { schedule: input.schedule } : {}),
+        plan_id: input.planId,
+        execute: true,
+      }),
+    });
+  } catch (err) {
+    const status = err instanceof LarkBridgeError ? err.status : 502;
+    const code = err instanceof LarkBridgeError ? err.code : 'managed_steward_report_unavailable';
+    const message = err instanceof Error ? err.message : String(err);
+    throw new LarkBridgeError(status, code, message, status >= 500);
+  }
+  const parsed = parseReportPlanResponse(raw);
+  if (!parsed.applied) {
+    throw new LarkBridgeError(
+      409,
+      'steward_report_not_applied',
+      'The original report setting was not applied; refresh before retrying.',
+      true,
+    );
+  }
+  let snapshot: LarkBridgeSnapshot;
+  try {
+    snapshot = await fetchLarkBridgeSnapshot(token);
+  } catch (err) {
+    const status = err instanceof LarkBridgeError ? err.status : 502;
+    const code = err instanceof LarkBridgeError ? err.code : 'bridge_readback_failed';
+    const message = err instanceof Error ? err.message : String(err);
+    throw new LarkBridgeError(status, code, message, true);
+  }
+  const updated = snapshot.connections.find((c) => c.bindingId === input.bindingId);
+  const report = updated?.managedSteward?.report;
+  const expectedEnabled = input.operation === 'enable';
+  if (!report || !report.available || report.enabled !== expectedEnabled) {
+    throw new LarkBridgeError(
+      409,
+      'steward_report_readback_unconfirmed',
+      'Report setting change could not be confirmed in Core readback; refresh before retrying.',
+      true,
+    );
+  }
+  return {
+    applied: true,
+    planId: parsed.planId,
+    stopStatus: parsed.stopStatus,
+    // The setting did change and the snapshot below shows it; only the stop of the interrupted run is open.
+    stopUnconfirmed: parsed.stopStatus === 'unconfirmed',
+    snapshot,
+  };
 }
 
 /**

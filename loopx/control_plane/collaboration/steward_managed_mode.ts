@@ -426,9 +426,10 @@ function admitReportSelectionRecovery(params: JsonObject, request: JsonObject, s
   }
 }
 
-const OAR_MANAGED_AGENT_ENDPOINTS = new Set(["agy-cli"]);
+const OAR_MANAGED_AGENT_ENDPOINTS = new Set(["agy-cli", "pi", "opencode"]);
+const OAR_MANAGED_RUNTIME_IDS = new Set(["antigravity", "pi", "opencode"]);
 
-function managedSessionHostForSession(session: JsonObject): "codex-app-server" | "oar" | null {
+function managedSessionHostForSession(session: JsonObject): "codex-app-server" | "oar" | "ark-managed-agent" | null {
   if (
     session.agent_id === "codex"
     && session.executor_endpoint_id === "codex"
@@ -443,6 +444,13 @@ function managedSessionHostForSession(session: JsonObject): "codex-app-server" |
     && session.adapter_kind === "oar_runtime"
   ) {
     return "oar";
+  }
+  if (
+    session.agent_id === "ark-managed-agent"
+    && session.executor_endpoint_id === "ark-managed-agent"
+    && session.adapter_kind === "ark_managed_agent"
+  ) {
+    return "ark-managed-agent";
   }
   return null;
 }
@@ -1872,7 +1880,10 @@ export function canonicalNativeTaskSandboxPolicy(params: JsonObject): JsonObject
   const undeclaredTask = validation.state === "unbound" && validation.reason === "no_declaration"
     && validation.source === null && validation.canonical_done === false
     && Array.isArray(validation.effects) && validation.effects.length === 0;
-  const hostSupported = params.host === "codex-app-server" || params.host === "oar";
+  const hostSupported =
+    params.host === "codex-app-server"
+    || params.host === "oar"
+    || params.host === "ark-managed-agent";
   if (!(hostSupported && actor.schema_version === "loopx_managed_session_actor_v0"
     && typeof actor.workspace_path === "string" && actor.workspace_path.length > 0
     && identity.goal_id === actor.goal_id && identity.agent_id === actor.agent_id
@@ -1891,8 +1902,10 @@ export function canonicalNativeTaskSandboxPolicy(params: JsonObject): JsonObject
     // unrestricted_explicit and authority.normal_delivery_allowed === true, grant
     // workspace_write unless the Goal boundary explicitly sets write_scope: [] read-only
     // or the active lease restricts write_scopes to a narrower non-wildcard scope.
-    if (params.oar_runtime_id !== "antigravity") {
-      throw new EffectRuntimeRequestError("native OAR host policy requires antigravity unrestricted_explicit runtime");
+    if (typeof params.oar_runtime_id !== "string" || !OAR_MANAGED_RUNTIME_IDS.has(params.oar_runtime_id)) {
+      throw new EffectRuntimeRequestError(
+        "native OAR host policy requires an authorized unrestricted_explicit runtime (antigravity, pi, or opencode)",
+      );
     }
     const lease = requireJsonObject(params.task_lease, "current original Task write lease");
     if (lease.schema_version !== "task_lease_v0" || lease.status !== "active"
@@ -1912,8 +1925,32 @@ export function canonicalNativeTaskSandboxPolicy(params: JsonObject): JsonObject
     return {
       type: "unrestricted_explicit",
       permissionMode: "unrestricted_explicit",
-      oarRuntimeId: "antigravity",
+      oarRuntimeId: params.oar_runtime_id,
       sandboxEnforced: false,
+      readOnlyEnforced: false,
+      workspacePath: workspace,
+      admittedWriteScope: hasWorkspaceWriteGrant ? "workspace_write" : "read_only_advisory",
+    };
+  }
+  if (params.host === "ark-managed-agent") {
+    const lease = requireJsonObject(params.task_lease, "current original Task write lease");
+    if (lease.schema_version !== "task_lease_v0" || lease.status !== "active"
+        || lease.goal_id !== actor.goal_id || lease.todo_id !== validation.todo_id || lease.owner !== actor.agent_id
+        || !Number.isSafeInteger(lease.version) || Number(lease.version) < 1
+        || !Array.isArray(lease.write_scopes)) {
+      throw new EffectRuntimeRequestError("native Task writes require the same current execution lease");
+    }
+    const paths = actor.workspace_path.startsWith("/") ? posix : win32;
+    if (!paths.isAbsolute(actor.workspace_path)) {
+      throw new EffectRuntimeRequestError("native filesystem policy requires the original absolute workspace");
+    }
+    const workspace = paths.resolve(actor.workspace_path);
+    const explicitReadOnlyBoundary = Array.isArray(boundary.write_scope) && boundary.write_scope.length === 0;
+    const hasWorkspaceWriteGrant = !explicitReadOnlyBoundary
+      && (lease.write_scopes.length === 0 || lease.write_scopes.includes("**"));
+    return {
+      type: "remote_managed_sandbox",
+      sandboxEnforced: true,
       readOnlyEnforced: false,
       workspacePath: workspace,
       admittedWriteScope: hasWorkspaceWriteGrant ? "workspace_write" : "read_only_advisory",

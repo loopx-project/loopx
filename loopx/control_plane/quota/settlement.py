@@ -192,6 +192,8 @@ class QuotaSettlementReadback:
     admission_next_action_basis: str | None = None
     prepared_lease: dict[str, Any] | None = None
     prepared_lease_required: bool = False
+    claim_lease_epoch: int | None = None
+    legacy_claim_only_admission: bool = False
     native_inbox_directory_matches: bool | None = None
 
 
@@ -207,7 +209,7 @@ def _absolute_command_path(path: Path | None) -> Path | None:
 
 
 def receipt_bound_execution_preparation(
-    readback: QuotaSettlementReadback, *, runtime_root: Path | None,
+    readback: QuotaSettlementReadback, *, runtime_root: Path | None, workspace_path: Path | None = None,
 ) -> dict[str, Any] | None:
     """Resolve live proof only against the generation admitted by this receipt."""
     from .execution_preparation import matching_active_task_lease_preparation
@@ -218,7 +220,7 @@ def receipt_bound_execution_preparation(
     return matching_active_task_lease_preparation(
         runtime_root=runtime_root, goal_id=identity.goal_id,
         todo_id=identity.todo_id, agent_id=identity.agent_id,
-        prepared_lease=readback.prepared_lease,
+        prepared_lease=readback.prepared_lease, workspace_path=workspace_path,
     )
 
 
@@ -444,8 +446,11 @@ def render_settlement_progress_markdown(payload: dict[str, Any]) -> list[str]:
         identity = recovery["settlement_identity"]
         label = "Pending settlement" if recovery.get("settlement_progress") else "Settlement readback"
         lines = [f"- {label}: `{identity['turn_instance_id']}`", recovery["instruction"]]
-        if workspace := recovery.get("delivery_workspace_path"):
-            lines.append(f"- Run the recovery guard from `{workspace}`.")
+        if guard_workspace := recovery.get("recovery_guard_workspace_path"):
+            lines.append(f"- Run the recovery guard from `{guard_workspace}`.")
+        delivery_workspace = recovery.get("delivery_workspace_path")
+        if delivery_workspace and delivery_workspace != guard_workspace:
+            lines.append(f"- Delivery workspace for the retried writeback: `{delivery_workspace}`.")
         for command in recovery["next_cli_actions"]:
             lines.extend(["", "```sh", command, "```"])
         return lines
@@ -791,6 +796,8 @@ def read_heartbeat_settlement(
         admission_next_action_basis=_optional_readback_text(payload.get("admission_next_action_basis")),
         prepared_lease=_optional_readback_record(payload.get("prepared_lease")),
         prepared_lease_required=payload.get("prepared_lease_required") is True,
+        claim_lease_epoch=payload.get("claim_lease_epoch") if type(payload.get("claim_lease_epoch")) is int else None,
+        legacy_claim_only_admission=payload.get("legacy_claim_only_admission") is True,
         native_inbox_directory_matches=payload["native_inbox_directory_matches"] is True
         if "native_inbox_directory_matches" in payload else None,
     )

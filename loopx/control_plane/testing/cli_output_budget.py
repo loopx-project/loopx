@@ -150,9 +150,12 @@ CLI_OUTPUT_BUDGET_SPECS: tuple[CliOutputBudgetSpec, ...] = (
         # carries every source field. Retain the original 25k/51k/26.5k JSON
         # and 10k/17k/7k Markdown misses; this is a measured cost increase,
         # not model/outcome qualification. Line and other-route limits stay.
-        max_chars={"small": {"json": 26_000, "markdown": 26_000},
-            "crowded": {"json": 55_000, "markdown": 55_000},
-            "multi_agent": {"json": 31_000, "markdown": 31_000}},
+        # Backlog hygiene adds 1,250–1,252 characters in the normal guards
+        # and 2,497–2,498 in the crowded replan guard. Preserve the prior
+        # headroom using the largest measured increase per scenario.
+        max_chars={"small": {"json": 27_251, "markdown": 27_251},
+            "crowded": {"json": 57_498, "markdown": 57_498},
+            "multi_agent": {"json": 32_252, "markdown": 32_252}},
         max_lines={
             "small": {"json": 600, "markdown": 190},
             "crowded": {"json": 950, "markdown": 180},
@@ -422,7 +425,8 @@ CLI_OUTPUT_MODE_VARIANT_SPECS: tuple[CliOutputModeVariantSpec, ...] = (
         output_formats=("json", "markdown"),
         semantic_json_keys=("schema_version", "contract_binding", "interaction_contract", "scheduler_hint", "selected_todo"),
         markdown_anchor="# LoopX Turn Envelope",
-        max_chars={'json': 31000, 'markdown': 26000},
+        # The small inline Markdown variants carry the same hygiene report.
+        max_chars={"json": 31_000, "markdown": 27_251},
         max_lines={"json": 820, "markdown": 190},
         output_contract_version="loopx_turn_envelope_v1",
     ),
@@ -433,7 +437,7 @@ CLI_OUTPUT_MODE_VARIANT_SPECS: tuple[CliOutputModeVariantSpec, ...] = (
         output_formats=("json", "markdown"),
         semantic_json_keys=("schema_version", "contract_binding", "interaction_contract", "scheduler_hint", "selected_todo"),
         markdown_anchor="# LoopX Turn Envelope",
-        max_chars={'json': 55000, 'markdown': 27000},
+        max_chars={"json": 55_000, "markdown": 28_251},
         max_lines={"json": 1_350, "markdown": 190},
         output_contract_version="loopx_turn_envelope_v1",
     ),
@@ -455,7 +459,7 @@ CLI_OUTPUT_MODE_VARIANT_SPECS: tuple[CliOutputModeVariantSpec, ...] = (
         output_formats=("json", "markdown"),
         semantic_json_keys=("schema_version", "contract_binding", "interaction_contract", "scheduler_hint", "selected_todo"),
         markdown_anchor="# LoopX Turn Envelope",
-        max_chars={'json': 35000, 'markdown': 26000},
+        max_chars={"json": 35_000, "markdown": 27_251},
         max_lines={"json": 900, "markdown": 190},
         output_contract_version="loopx_turn_envelope_v1",
     ),
@@ -470,7 +474,7 @@ CLI_OUTPUT_MODE_VARIANT_SPECS: tuple[CliOutputModeVariantSpec, ...] = (
         # previous explicit C1 path and the new default. The old default
         # measured 50,549. Preserve the 55,000/59,000 misses and allow 274
         # characters of headroom without changing the wire or model budget.
-        max_chars={'json': 61100, 'markdown': 26000},
+        max_chars={"json": 61_100, "markdown": 27_251},
         max_lines={"json": 1_350, "markdown": 190},
         output_contract_version="loopx_turn_envelope_v1",
     ),
@@ -481,7 +485,7 @@ CLI_OUTPUT_MODE_VARIANT_SPECS: tuple[CliOutputModeVariantSpec, ...] = (
         output_formats=("json", "markdown"),
         semantic_json_keys=("schema_version", "contract_binding", "interaction_contract", "scheduler_hint", "selected_todo"),
         markdown_anchor="# LoopX Turn Envelope",
-        max_chars={'json': 85000, 'markdown': 27000},
+        max_chars={"json": 85_000, "markdown": 28_251},
         max_lines={"json": 2_100, "markdown": 190},
         output_contract_version="loopx_turn_envelope_v1",
     ),

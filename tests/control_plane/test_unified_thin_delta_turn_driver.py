@@ -188,14 +188,35 @@ def test_thin_static_prefix_and_delta_offload_on_heavy_multisource_goal(tmp_path
     assert len(warm.encode()) <= 6500 and len(warm.encode()) < len(prompt2.encode()) / 2, (
         f"expected compact warm delta <=6500B and <50% of cold {len(prompt2.encode())}B, got {len(warm.encode())}B"
     )
-    delta = json.loads(warm.split("\n", 1)[1])
+    recovery_guidance, warm_payload = warm.split("\n", 1)
+    delta = json.loads(warm_payload)
     assert delta["continuity_basis"] == "captured_file"
     assert delta["mode"] == "delta"
     # The same CLI resolves current context without the preceding model turn.
     command = shlex.split(delta["recovery"]["command"])
-    selection = subprocess.run([*command, "--select", "/request/turn_key"], capture_output=True,
-                               text=True, check=True)
-    assert req2["turn_key"] in selection.stdout
+    selection = subprocess.run(
+        [*command, "--select", "/instructions", "--select", "/request/task_context",
+         "--select", "/request/turn_key", "--select", "/request/detail_ref"],
+        capture_output=True, text=True, check=True,
+    )
+    page = json.loads(selection.stdout)
+    assert page["eof"]
+    selected = {row["pointer"]: row["value"] for row in json.loads(page["content"])["selections"]}
+    assert selected["/instructions"] == prompt2.split("Turn request:\n", 1)[0]
+    assert selected["/request/task_context"] == auth2["_model_input"]["task_context"]
+    assert selected["/request/turn_key"] == req2["turn_key"]
+    recovered = selected["/request/detail_ref"]
+    assert recovered == auth2["_model_input"]["detail_ref"]
+    original_command = shlex.split(recovered["context_read"])
+    original = subprocess.run([*original_command, "--select", "/selected_todo/todo_id"],
+                              capture_output=True, text=True, check=True)
+    original_page = json.loads(original.stdout)
+    assert original_page["eof"]
+    assert original_page["sha256"] == recovered["captured_decision"]["sha256"]
+    [todo] = json.loads(original_page["content"])["selections"]
+    assert todo["pointer"] == "/selected_todo/todo_id"
+    assert todo["value"] == captured_plan2["work_contract"]["selected_todo"]["todo_id"]
+    assert "/request/detail_ref" in recovery_guidance
     monkeypatch.setenv("LOOPX_CONTEXT_DELIVERY", "off")
     assert managed(auth2) == prompt2
     monkeypatch.delenv("LOOPX_CONTEXT_DELIVERY")

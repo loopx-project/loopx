@@ -965,6 +965,20 @@ export function projectTodoBacklogHygieneTriage(
   };
 }
 
+/** Omit only a completed scan with no blocked or deferred work or triage evidence. */
+export function isCleanTodoBacklogHygieneProjection(value: unknown): boolean {
+  if (!isRecord(value) || value.schema_version !== TODO_BACKLOG_HYGIENE_SCHEMA_VERSION
+      || !isRecord(value.totals) || !isRecord(value.replan_triage_hint)) return false;
+  const {totals, replan_triage_hint: hint} = value;
+  return totals.blocked_count === 0 && totals.deferred_count === 0
+    && totals.healthy_waiting_count === 0 && totals.high_severity_count === 0
+    && totals.actionable_hygiene_count === 0 && totals.requires_replan_triage === false
+    && hint.requires_replan_triage === false && hint.triage_recommended === false
+    && hint.suppressed_by_digest === false
+    && Array.isArray(value.findings) && value.findings.length === 0
+    && value.truncated_finding_count === 0;
+}
+
 /** Validate a projected `todo_backlog_hygiene_v0` report carried on `replan_context`. */
 export function validateTodoBacklogHygieneReport(value: unknown): JsonObject {
   if (!isRecord(value)) {

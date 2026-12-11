@@ -558,6 +558,68 @@ def steer_running_inbox(
                 agent_id=str(actor["agent_id"]),
                 agent_scoped=agent_scoped,
             )
+            adapter_map = getattr(service.controller, "adapters", None)
+            live_adapter = adapter_map.get(sid) if isinstance(adapter_map, Mapping) else None
+            adapter_caps = live_adapter.capabilities() if live_adapter is not None and hasattr(live_adapter, "capabilities") else None
+            live_steering_unsupported = (
+                str(current.get("adapter_kind") or "") == "ark_managed_agent"
+                or (isinstance(adapter_caps, Mapping) and adapter_caps.get("steering") is False)
+            )
+            if live_steering_unsupported:
+                try:
+                    queued_turn, created = service.controller.enqueue_turn(
+                        session_id=sid,
+                        client_turn_id=ingress,
+                        message=message,
+                        work_dir=Path(str(actor.get("workspace_path") or project)),
+                        objective="Handle a queued group mention on the bound Inbox route.",
+                        origin="lark",
+                    )
+                except Exception:
+                    finalize_feedback(
+                        project=project,
+                        config_path=ref,
+                        message_id=message_id,
+                        runner=runner,
+                        fail_open=True,
+                    )
+                    raise
+                target_turn_id = str(queued_turn.get("turn_id") or "") if isinstance(queued_turn, Mapping) else ""
+                if target_turn_id:
+                    _record_managed_delivery_binding(
+                        runtime_root=delivery_root,
+                        session_id=sid,
+                        turn_id=target_turn_id,
+                        goal_id=str(actor["goal_id"]),
+                        agent_id=str(actor["agent_id"]),
+                        kind="idle_mention",
+                        route=route,
+                        message_id=message_id,
+                        client_ingress_id=ingress,
+                        project=project,
+                        config_path=ref,
+                    )
+                if created:
+                    deliver_lark_markdown_reply(
+                        project=project,
+                        config_path=ref,
+                        message_id=message_id,
+                        text=format_steering_feedback_text(action="queued"),
+                        finalize_reactions=steering_feedback_finalizes_reactions(action="queued"),
+                        acknowledge=False,
+                        delivery_id=f"steer-receipt:{ingress}",
+                        runner=runner,
+                        fail_open=True,
+                    )
+                if target_turn_id:
+                    _reconcile_turn_binding_if_terminal(
+                        service.controller,
+                        session_id=sid,
+                        turn_id=target_turn_id,
+                        fallback_session=current,
+                        runner=runner,
+                    )
+                continue
             try:
                 steered = service.controller.steer_active_turn(
                     session_id=sid,

@@ -204,6 +204,75 @@ class RefreshTaskLeaseUnavailable(ValueError):
     code = "refresh_task_lease_unavailable"
 
 
+def _run_administrative_closeout_commit(
+    *, operation: str, method: str, result_schema: str, invalid_msg: str,
+    registry_path: Path, runtime_root_override: str | None, goal_id: str,
+    agent_id: str, todo_id: str | None, replan_obligation_id: str | None,
+    turn_instance_id: str, goal_ref: Mapping[str, Any] | None,
+    request_body: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Acquire closeout locks and transport one TS-owned administrative commit."""
+    from ...file_lock import cross_runtime_lock_witness
+    from ...paths import resolve_runtime_root
+    from ..effect_runtime import EffectRuntimeRejected
+    from ..goals.first_party_host_admission import FirstPartyHostGoalAdmission
+    from ..projects.registry_codec import load_project_registry
+    from ..runtime.time import now_local_iso
+    from .accounting_admission import quota_accounting_admission
+    from .settlement import SettlementIdentity
+
+    reg_path = registry_path.expanduser().resolve()
+    registry = load_project_registry(reg_path)
+    root = resolve_runtime_root(registry, runtime_root_override, registry_path=reg_path).resolve()
+    identity = SettlementIdentity(
+        goal_id=goal_id, agent_id=agent_id, todo_id=todo_id,
+        replan_obligation_id=replan_obligation_id, turn_instance_id=turn_instance_id,
+    ).as_dict()
+    admission = FirstPartyHostGoalAdmission.for_plan(
+        registry_path=reg_path, goal_id=goal_id, planned_goal_ref=goal_ref, agent_id=agent_id,
+    )
+    with quota_accounting_admission(
+        runtime_root=root, registry_path=reg_path, goal_id=goal_id,
+        goal_ref=goal_ref, operation=operation, handoff_legacy_index=True,
+    ) as source_admission:
+        lifetime = (nullcontext() if source_admission is not None
+                    else admission._legacy_lifetime(operation=operation, launch=False))
+        with lifetime, ExitStack() as locks:
+            targets = [shadow_maintenance_lock_target(root, goal_id), root / "goals" / goal_id / "rollout-event-log.jsonl"]
+            for target in targets:
+                locks.enter_context(exclusive_cross_runtime_file_lock(target, timeout_seconds=0, operation=operation))
+            raw = reg_path.read_bytes()
+            witnesses = [cross_runtime_lock_witness(target) for target in targets]
+            lifetime_sources: list[dict[str, Any]] = []
+            if source_admission is None:
+                witnesses.extend([cross_runtime_lock_witness(root / "goals" / goal_id / "runs" / "index.jsonl"),
+                                  cross_runtime_lock_witness(reg_path)])
+                upstream = admission.legacy_source_admission
+                while upstream is not None:
+                    src_path = upstream.registry_path
+                    lifetime_sources.append({"path": str(src_path), "sha256": hashlib.sha256(src_path.read_bytes()).hexdigest(),
+                                             "payload": load_project_registry(src_path)})
+                    witnesses.append(cross_runtime_lock_witness(src_path))
+                    upstream = upstream.legacy_source_admission
+            request = {
+                **dict(request_body), "runtime_root": str(root), "identity": identity,
+                **({"goal_ref": dict(goal_ref)} if goal_ref is not None else {}),
+                **({"source_admission": source_admission} if source_admission is not None else {}),
+                "registry_source": {"path": str(reg_path), "sha256": hashlib.sha256(raw).hexdigest(),
+                                    "payload": registry, "lifetime_sources": lifetime_sources},
+                "locks": witnesses, "observed_at": now_local_iso(timespec="microseconds"),
+            }
+            try:
+                result = effect_runtime_result(method, request, timeout=CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS)
+            except EffectRuntimeRejected as exc:
+                error = RefreshTaskLeaseUnavailable(str(exc))
+                error.code = exc.diagnostic_code
+                raise error from exc
+    if not isinstance(result, dict) or result.get("schema_version") != result_schema:
+        raise RuntimeError(invalid_msg)
+    return result
+
+
 def commit_execution_loss_closeout(
     *, registry_path: Path, runtime_root_override: str | None, goal_id: str, agent_id: str,
     todo_id: str, turn_instance_id: str, goal_ref: Mapping[str, Any] | None,
@@ -212,77 +281,42 @@ def commit_execution_loss_closeout(
     requested_effects: Mapping[str, Any], dry_run: bool,
 ) -> dict[str, Any]:
     """Transport one explicit administrative intent; TS owns every verdict/write."""
-    from ...file_lock import cross_runtime_lock_witness
-    from ...paths import resolve_runtime_root
-    from ..effect_runtime import EffectRuntimeRejected
-    from ..goals.first_party_host_admission import FirstPartyHostGoalAdmission
-    from ..projects.registry_codec import load_project_registry
-    from ..runtime.time import now_local_iso
     from ..work_items.progress_observation import normalize_progress_observation
-    from .accounting_admission import quota_accounting_admission
-    from .settlement import SettlementIdentity
 
-    registry_path = registry_path.expanduser().resolve()
-    registry = load_project_registry(registry_path)
-    # Cross-runtime lock witnesses carry the physical target paths.
-    root = resolve_runtime_root(
-        registry, runtime_root_override, registry_path=registry_path,
-    ).resolve()
-    identity = SettlementIdentity(goal_id=goal_id, agent_id=agent_id, todo_id=todo_id,
-        turn_instance_id=turn_instance_id).as_dict()
-    progress = (normalize_progress_observation(progress_observation, work_item_id=todo_id)
-        if progress_observation is not None else None)
-    admission = FirstPartyHostGoalAdmission.for_plan(registry_path=registry_path,
-        goal_id=goal_id, planned_goal_ref=goal_ref, agent_id=agent_id)
-    with quota_accounting_admission(runtime_root=root, registry_path=registry_path,
-            goal_id=goal_id, goal_ref=goal_ref, operation="execution-loss-closeout",
-            handoff_legacy_index=True) as source_admission:
-        lifetime = (nullcontext() if source_admission is not None
-            else admission._legacy_lifetime(operation="execution-loss-closeout", launch=False))
-        with lifetime, ExitStack() as locks:
-            targets = [shadow_maintenance_lock_target(root, goal_id),
-                root / "goals" / goal_id / "rollout-event-log.jsonl"]
-            for target in targets:
-                # Existing quota requalification can own the rollout lock
-                # before asking for index/source; do not wait in reverse order.
-                locks.enter_context(exclusive_cross_runtime_file_lock(target,
-                    timeout_seconds=0, operation="execution-loss-closeout"))
-            raw = registry_path.read_bytes()
-            witnesses = [cross_runtime_lock_witness(target) for target in targets]
-            lifetime_sources = []
-            if source_admission is None:
-                witnesses.append(cross_runtime_lock_witness(root / "goals" / goal_id / "runs" / "index.jsonl"))
-                witnesses.append(cross_runtime_lock_witness(registry_path))
-                upstream = admission.legacy_source_admission
-                while upstream is not None:
-                    source_path = upstream.registry_path
-                    source_bytes = source_path.read_bytes()
-                    lifetime_sources.append({"path": str(source_path), "sha256": hashlib.sha256(source_bytes).hexdigest(),
-                        "payload": load_project_registry(source_path)})
-                    witnesses.append(cross_runtime_lock_witness(source_path))
-                    upstream = upstream.legacy_source_admission
-            request = {"schema_version": "quota_execution_loss_closeout_commit_v0",
-                "execution_loss_closeout": True, "dry_run": dry_run, "runtime_root": str(root), "identity": identity,
-                **({"goal_ref": dict(goal_ref)} if goal_ref is not None else {}),
-                **({"source_admission": source_admission} if source_admission is not None else {}),
-                "registry_source": {"path": str(registry_path), "sha256": hashlib.sha256(raw).hexdigest(),
-                    "payload": load_project_registry(registry_path), "lifetime_sources": lifetime_sources}, "locks": witnesses,
-                "intent": {"delivery_outcome": delivery_outcome, "delivery_boundary": delivery_boundary,
-                    "progress_observation": progress}, "control_writer_proof": dict(requested_proof) if requested_proof else None,
-                "requested_effects": dict(requested_effects), "observed_at": now_local_iso(timespec="microseconds")}
-            try:
-                result = effect_runtime_result(
-                    "quota.execution_loss_closeout.commit",
-                    request,
-                    timeout=CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS,
-                )
-            except EffectRuntimeRejected as exc:
-                error = RefreshTaskLeaseUnavailable(str(exc))
-                error.code = exc.diagnostic_code
-                raise error from exc
-    if not isinstance(result, dict) or result.get("schema_version") != "quota_execution_loss_closeout_result_v0":
-        raise RuntimeError("typed execution-loss closeout returned an invalid result")
-    return result
+    progress = normalize_progress_observation(progress_observation, work_item_id=todo_id) if progress_observation is not None else None
+    return _run_administrative_closeout_commit(
+        operation="execution-loss-closeout", method="quota.execution_loss_closeout.commit",
+        result_schema="quota_execution_loss_closeout_result_v0",
+        invalid_msg="typed execution-loss closeout returned an invalid result",
+        registry_path=registry_path, runtime_root_override=runtime_root_override,
+        goal_id=goal_id, agent_id=agent_id, todo_id=todo_id, replan_obligation_id=None,
+        turn_instance_id=turn_instance_id, goal_ref=goal_ref,
+        request_body={
+            "schema_version": "quota_execution_loss_closeout_commit_v0", "execution_loss_closeout": True,
+            "dry_run": dry_run, "intent": {"delivery_outcome": delivery_outcome, "delivery_boundary": delivery_boundary, "progress_observation": progress},
+            "control_writer_proof": dict(requested_proof) if requested_proof else None, "requested_effects": dict(requested_effects),
+        },
+    )
+
+
+def commit_side_effect_free_turn_archival(
+    *, registry_path: Path, runtime_root_override: str | None, goal_id: str, agent_id: str,
+    turn_instance_id: str, goal_ref: Mapping[str, Any] | None, todo_id: str | None = None,
+    replan_obligation_id: str | None = None, trigger: str = "explicit_archive", dry_run: bool = False,
+) -> dict[str, Any]:
+    """Archive one side-effect-free historical unsettled Turn; TS owns qualification and write."""
+    return _run_administrative_closeout_commit(
+        operation="side-effect-free-archival", method="quota.side_effect_free_turn_archival.commit",
+        result_schema="quota_side_effect_free_turn_archival_result_v0",
+        invalid_msg="typed side-effect-free Turn archival returned an invalid result",
+        registry_path=registry_path, runtime_root_override=runtime_root_override,
+        goal_id=goal_id, agent_id=agent_id, todo_id=todo_id, replan_obligation_id=replan_obligation_id,
+        turn_instance_id=turn_instance_id, goal_ref=goal_ref,
+        request_body={
+            "schema_version": "quota_side_effect_free_turn_archival_commit_v0",
+            "archive_unsettled_turn": True, "trigger": trigger, "dry_run": dry_run,
+        },
+    )
 
 
 @effect_runtime_request_scope()
@@ -335,6 +369,9 @@ def quota_prepared_lease_receipt_fields(
         fields.update(prepared_lease_receipt_fields(
             preparation["lease_proof"], lease_epoch=preparation.get("lease_epoch"),
         ))
+    claim_epoch = preparation.get("claim_lease_epoch")
+    if preparation.get("state") == "claim_required" and type(claim_epoch) is int and claim_epoch > 0:
+        fields["claim_lease_epoch"] = claim_epoch
     return fields
 
 
@@ -482,28 +519,34 @@ def _recovery_lease_bound(
     return prepared_lease == admitted_fields
 
 
-def _autonomous_replan_guard_bound(
-    *,
-    settlement: QuotaSettlementReadback,
-    current: Mapping[str, Any],
-    current_proof: Mapping[str, Any] | None,
-    requested_proof: Mapping[str, Any] | None,
+_NON_NORMAL_REPAIR_INTERACTION_MODES = frozenset({
+    "control_plane_self_repair", "boundary_projection_repair",
+    "capability_bridge_repair", "outcome_floor_recovery",
+})
+
+
+def _non_delivery_guard_bound(
+    *, settlement: QuotaSettlementReadback, current: Mapping[str, Any],
+    current_proof: Mapping[str, Any] | None, requested_proof: Mapping[str, Any] | None,
 ) -> bool:
-    """Allow semantic writeback for a todo-bound autonomous replan guard without execution leases."""
-    guard = settlement.semantic_replan_guard
-    receipt = settlement.heartbeat_receipt
+    """Allow writeback for todo-bound replan or non-normal repair guards omitted from execution_preparation."""
+    if current.get("state") not in {"ready", "claim_required"}:
+        return False
+    if requested_proof is not None and (current_proof is None or requested_proof != current_proof):
+        return False
+    guard, receipt = settlement.semantic_replan_guard, settlement.heartbeat_receipt
     details = receipt.get("details") if isinstance(receipt, Mapping) else None
+    if not isinstance(receipt, Mapping) or not isinstance(details, Mapping):
+        return False
+    if (
+        isinstance(guard, Mapping) and guard.get("scope") == "turn_guard"
+        and isinstance(guard.get("selected_obligation_id"), str) and bool(guard.get("selected_obligation_id"))
+        and receipt.get("status") == "autonomous_replan_required" and details.get("delivery_allowed") is not True
+    ):
+        return True
     return (
-        isinstance(guard, Mapping)
-        and guard.get("scope") == "turn_guard"
-        and isinstance(guard.get("selected_obligation_id"), str)
-        and bool(guard.get("selected_obligation_id"))
-        and isinstance(receipt, Mapping)
-        and receipt.get("status") == "autonomous_replan_required"
-        and isinstance(details, Mapping)
-        and details.get("delivery_allowed") is not True
-        and current.get("state") in {"ready", "claim_required"}
-        and (requested_proof is None or (current_proof is not None and requested_proof == current_proof))
+        details.get("closeout_required") is True and details.get("delivery_allowed") is True
+        and details.get("interaction_mode") in _NON_NORMAL_REPAIR_INTERACTION_MODES
     )
 
 
@@ -565,21 +608,30 @@ def _hard_lease_execution_bound(
         if prepared_lease == observed:
             return True
     if snapshot["todo"].get("status") == "done" and prepared_lease is None:
-        # Admitted with claim_required, so there is no prepared generation to
-        # compare. The completed-Todo check below requires this Turn's own
-        # completion receipt, which needed the Todo's lease to be written.
-        return True
+        if settlement.claim_lease_epoch is not None:
+            # A claim-only receipt covers the admitted generation and this Turn's
+            # canonical completion. Later lease generations need their own proof.
+            return (
+                current_proof is not None
+                and current.get("lease_epoch") == settlement.claim_lease_epoch
+                and settlement.completion_event is not None
+            )
+        if settlement.legacy_claim_only_admission:
+            # Older claim-only receipts did not record claim_lease_epoch, but
+            # settlement still requires this agent's retired lease and this
+            # Turn's canonical completion event.
+            return (
+                current_proof is not None
+                and settlement.completion_event is not None
+            )
+        return False
     if not todo_open and _recovery_lease_bound(
-        prepared_lease=prepared_lease,
-        requested_proof=requested_proof,
-        current_proof=current_proof,
-        settlement=settlement,
-        todo_id=todo_id,
-        agent_id=agent_id,
+        prepared_lease=prepared_lease, requested_proof=requested_proof, current_proof=current_proof,
+        settlement=settlement, todo_id=todo_id, agent_id=agent_id,
         validation_recovery_turn_instance_id=validation_recovery_turn_instance_id,
     ):
         return True
-    return not prepared_required and prepared_lease is None and _autonomous_replan_guard_bound(
+    return not prepared_required and prepared_lease is None and _non_delivery_guard_bound(
         settlement=settlement, current=current, current_proof=current_proof, requested_proof=requested_proof,
     )
 
@@ -643,12 +695,8 @@ def guard_first_writeback_execution(
                     raise RefreshTaskLeaseUnavailable("The Todo's original hard-lease authority is unavailable.")
                 if snapshot.get("handoff_mode") == "hard_lease":
                     if not _hard_lease_execution_bound(
-                        snapshot=snapshot,
-                        goal_id=goal_id,
-                        todo_id=todo_id,
-                        agent_id=agent_id,
-                        requested_proof=requested_proof,
-                        settlement=settlement,
+                        snapshot=snapshot, goal_id=goal_id, todo_id=todo_id, agent_id=agent_id,
+                        requested_proof=requested_proof, settlement=settlement,
                         allow_same_generation_lease_renewal=allow_same_generation_lease_renewal,
                         validation_recovery_turn_instance_id=validation_recovery_turn_instance_id,
                     ):

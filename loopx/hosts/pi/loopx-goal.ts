@@ -36,6 +36,7 @@ import {
   PI_ACTIVATION_SCHEMA_VERSION,
   PI_SESSION_AUTHORITY_SCHEMA_VERSION,
   TASK_LEASE_CAPABILITY,
+  resolveQuotaDecisionEnvelope,
   runPiTaskLease,
   createBindingStore,
   createEphemeralSessionIdentity,
@@ -233,13 +234,10 @@ async function probeLoopxQuota(binding: Record<string, unknown>): Promise<Record
     const candidate = typeof failure?.stdout === "string" ? failure.stdout.trim() : "";
     const parsed = candidate ? parseJsonObject(candidate) : null;
     if (!parsed) throw error;
-    return parsed as Record<string, unknown>;
+    return await resolveQuotaDecisionEnvelope(parsed) as Record<string, unknown>;
   }
   const decision: unknown = JSON.parse(stdout || "{}");
-  if (!decision || typeof decision !== "object" || Array.isArray(decision)) {
-    throw new Error("loopx quota should-run returned a non-object payload");
-  }
-  return decision as Record<string, unknown>;
+  return await resolveQuotaDecisionEnvelope(decision) as Record<string, unknown>;
 }
 
 export default function (pi: ExtensionAPI) {
