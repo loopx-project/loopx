@@ -10,7 +10,7 @@ projecting private prompt/message text.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
@@ -20,6 +20,7 @@ import os
 from pathlib import Path
 import plistlib
 import sys
+import time
 from typing import Any, Literal, cast
 import urllib.error
 import urllib.request
@@ -44,6 +45,8 @@ ANTIGRAVITY_LAUNCH_AGENTS_DIR_ENV = "LOOPX_ANTIGRAVITY_LAUNCH_AGENTS_DIR"
 _TRANSCRIPT_TAIL_BYTES = 512 * 1024
 _EVIDENCE_TAIL_BYTES = 2 * 1024 * 1024
 _LS_PROBE_TIMEOUT_SECONDS = 1.5
+_WATCHDOG_PER_PROBE_TIMEOUT_SECONDS = 2.0
+_WATCHDOG_SCOPED_BUDGET_SECONDS = 2.0
 _HEARTBEAT_BOOTSTRAP_MARKER = "LoopX managed heartbeat bootstrap"
 _AGY_TURN_RECOVERY_FILENAME = "agy-inbox-turn.json"
 
@@ -715,20 +718,65 @@ def inspect_antigravity_watchdog_states(
     env: Mapping[str, str] | None = None,
     user_home: Path | None = None,
     platform: str | None = None,
+    target_keys: Collection[tuple[str, str, str]] | None = None,
+    per_probe_timeout_seconds: float = _WATCHDOG_PER_PROBE_TIMEOUT_SECONDS,
+    total_timeout_seconds: float | None = None,
 ) -> dict[tuple[str, str, str], dict[str, Any]]:
-    """Project written ``com.loopx.agy-watchdog.*.plist`` files with bounded ``launchd`` load readback."""
+    """Project written ``com.loopx.agy-watchdog.*.plist`` files with bounded ``launchd`` load readback.
+
+    When ``target_keys`` is supplied, only matching ``(goal_id, agent_id, thread_id)`` plists are
+    probed via ``launchctl`` in the caller's target order so Goal-scoped start/heartbeat paths
+    never block on unrelated LaunchAgents. When ``total_timeout_seconds`` is supplied, probes share
+    one monotonic deadline and any remaining matched entries stay ``readback_unknown`` once the
+    budget expires.
+    """
     from .launchd_watchdog import probe_launchd_agent_load_state
 
+    if target_keys is not None and len(target_keys) == 0:
+        return {}
     effective_platform = sys.platform if platform is None else platform
     watchdogs = installed_antigravity_watchdogs(
         launch_agents_dir=launch_agents_dir,
         env=env,
         user_home=user_home,
     )
+    if target_keys is None:
+        ordered_items = list(watchdogs.items())
+    else:
+        seen_targets: set[tuple[str, str, str]] = set()
+        ordered_items = []
+        for key in target_keys:
+            if key in seen_targets:
+                continue
+            seen_targets.add(key)
+            meta = watchdogs.get(key)
+            if meta is not None:
+                ordered_items.append((key, meta))
+
+    deadline = (
+        time.monotonic() + max(0.0, float(total_timeout_seconds))
+        if total_timeout_seconds is not None
+        else None
+    )
+    per_probe_cap = max(0.0, float(per_probe_timeout_seconds))
     states: dict[tuple[str, str, str], dict[str, Any]] = {}
-    for key, meta in watchdogs.items():
+    for key, meta in ordered_items:
+        probe_timeout = per_probe_cap
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                states[key] = {
+                    **meta,
+                    "written": True,
+                    "loaded": None,
+                    "load_state": "readback_unknown",
+                    "error_kind": "launchctl_timeout",
+                }
+                continue
+            probe_timeout = min(probe_timeout, remaining)
         load_state, error_kind = probe_launchd_agent_load_state(
             str(meta["label"]),
+            timeout_seconds=probe_timeout,
             platform=effective_platform,
             env=env,
         )
@@ -757,6 +805,8 @@ def antigravity_thread_missing_launchd_watchdog(
     env: Mapping[str, str] | None = None,
     user_home: Path | None = None,
     platform: str | None = None,
+    per_probe_timeout_seconds: float = _WATCHDOG_PER_PROBE_TIMEOUT_SECONDS,
+    total_timeout_seconds: float | None = _WATCHDOG_SCOPED_BUDGET_SECONDS,
 ) -> bool:
     """Return True when a bound macOS Antigravity thread lacks its plist or is confirmed unloaded in launchd."""
     effective_platform = sys.platform if platform is None else platform
@@ -765,13 +815,17 @@ def antigravity_thread_missing_launchd_watchdog(
     normalized_thread = normalize_thread_id(thread_id)
     if not goal_id.strip() or not agent_id.strip() or not normalized_thread:
         return False
+    target_key = (goal_id.strip(), agent_id.strip(), normalized_thread)
     states = inspect_antigravity_watchdog_states(
         launch_agents_dir=launch_agents_dir,
         env=env,
         user_home=user_home,
         platform=effective_platform,
+        target_keys=(target_key,),
+        per_probe_timeout_seconds=per_probe_timeout_seconds,
+        total_timeout_seconds=total_timeout_seconds,
     )
-    entry = states.get((goal_id.strip(), agent_id.strip(), normalized_thread))
+    entry = states.get(target_key)
     if entry is None:
         return True
     return entry.get("load_state") == "unloaded"
@@ -898,6 +952,8 @@ def inspect_goal_antigravity_watchdog_health(
     env: Mapping[str, str] | None = None,
     user_home: Path | None = None,
     platform: str | None = None,
+    per_probe_timeout_seconds: float = _WATCHDOG_PER_PROBE_TIMEOUT_SECONDS,
+    total_timeout_seconds: float | None = _WATCHDOG_SCOPED_BUDGET_SECONDS,
 ) -> dict[str, list[dict[str, Any]]]:
     """Classify bound macOS Antigravity sessions into missing/unloaded vs readback_unknown."""
     effective_platform = sys.platform if platform is None else platform
@@ -910,15 +966,8 @@ def inspect_goal_antigravity_watchdog_health(
     if not isinstance(raw_bindings, list):
         return {"missing": [], "unknown": []}
 
-    states = inspect_antigravity_watchdog_states(
-        launch_agents_dir=launch_agents_dir,
-        env=env,
-        user_home=user_home,
-        platform=effective_platform,
-    )
     normalized_preferred = normalize_thread_id(preferred_thread_id)
-    missing: list[dict[str, Any]] = []
-    unknown: list[dict[str, Any]] = []
+    matched_bindings: list[tuple[tuple[str, str, str], str, str, str]] = []
     seen: set[tuple[str, str, str]] = set()
     for raw in raw_bindings:
         if not isinstance(raw, Mapping):
@@ -936,6 +985,27 @@ def inspect_goal_antigravity_watchdog_health(
         if key in seen:
             continue
         seen.add(key)
+        matched_bindings.append((key, bound_agent, bound_thread, surface))
+
+    if not matched_bindings:
+        return {"missing": [], "unknown": []}
+
+    ordered_target_keys = sorted(
+        (item[0] for item in matched_bindings),
+        key=lambda k: 0 if normalized_preferred and k[2] == normalized_preferred else 1,
+    )
+    states = inspect_antigravity_watchdog_states(
+        launch_agents_dir=launch_agents_dir,
+        env=env,
+        user_home=user_home,
+        platform=effective_platform,
+        target_keys=ordered_target_keys,
+        per_probe_timeout_seconds=per_probe_timeout_seconds,
+        total_timeout_seconds=total_timeout_seconds,
+    )
+    missing: list[dict[str, Any]] = []
+    unknown: list[dict[str, Any]] = []
+    for key, bound_agent, bound_thread, surface in matched_bindings:
         entry = states.get(key)
         if entry is None:
             missing.append(
@@ -1046,18 +1116,7 @@ def _inspect_hooks_antigravity_watchdogs(
     if not is_loopx_managed_hooks_entry(loopx_entry):
         return [], []
 
-    states = (
-        watchdog_states
-        if watchdog_states is not None
-        else inspect_antigravity_watchdog_states(
-            launch_agents_dir=launch_agents_dir,
-            env=env,
-            user_home=user_home,
-            platform=effective_platform,
-        )
-    )
-    missing: list[dict[str, Any]] = []
-    unknown: list[dict[str, Any]] = []
+    hook_entries: list[tuple[tuple[str, str, str], str, str, str, str, str | None]] = []
     seen: set[tuple[str, str, str]] = set()
     for hook in cast(dict[str, Any], loopx_entry).get("Stop", []):
         if not isinstance(hook, Mapping):
@@ -1085,6 +1144,26 @@ def _inspect_hooks_antigravity_watchdogs(
         seen.add(key)
         hook_cli_bin = _extract_flag(tokens, "--cli-bin") or cli_bin
         hook_runtime_root = _extract_flag(tokens, "--runtime-root")
+        hook_entries.append((key, goal_id, agent_id, conv_id, hook_cli_bin, hook_runtime_root))
+
+    if not hook_entries:
+        return [], []
+
+    states = (
+        watchdog_states
+        if watchdog_states is not None
+        else inspect_antigravity_watchdog_states(
+            launch_agents_dir=launch_agents_dir,
+            env=env,
+            user_home=user_home,
+            platform=effective_platform,
+            target_keys=[item[0] for item in hook_entries],
+            total_timeout_seconds=_WATCHDOG_SCOPED_BUDGET_SECONDS,
+        )
+    )
+    missing: list[dict[str, Any]] = []
+    unknown: list[dict[str, Any]] = []
+    for key, goal_id, agent_id, conv_id, hook_cli_bin, hook_runtime_root in hook_entries:
         entry = states.get(key)
         if entry is None:
             missing.append(
