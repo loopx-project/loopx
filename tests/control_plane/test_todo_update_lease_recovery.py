@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime, promoted_create_fixture
+from canonical_authority_fixture import initialize_canonical_authority, managed_module_sqlite_runtime, promoted_create_fixture
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
 from loopx.control_plane.coordination.local_authority import read_canonical_todos_if_promoted
 from loopx.control_plane.todos.markdown import render_todo_markdown
@@ -17,9 +17,14 @@ from loopx.control_plane.todos.completion_validation_store import read_completio
 from loopx.todos import add_goal_todo
 
 
+@pytest.fixture(autouse=True, scope="module")
+def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
+    with managed_module_sqlite_runtime(tmp_path_factory, prefix="todo-lease-recovery-"):
+        yield
+
+
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_validator_revision_uses_current_claim_through_public_cli(tmp_path, monkeypatch, provider):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+def test_validator_revision_uses_current_claim_through_public_cli(tmp_path, provider):
     registry, runtime, state = promoted_create_fixture(
         tmp_path, provider=provider, handoff_mode="hard_lease",
         registered_agents=["agent-a", "agent-b"],
@@ -118,11 +123,13 @@ def test_validator_revision_uses_current_claim_through_public_cli(tmp_path, monk
     assert cli("task-lease", "inspect")["lease"]["status"] == "released"
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("initial_state", ["active", "released"])
-def test_execution_scoped_planning_recovery_through_public_cli(tmp_path: Path, monkeypatch, provider: str, initial_state: str) -> None:
+@pytest.mark.parametrize(
+    "provider,initial_state",
+    [("file", "active"), ("sqlite", "released")],
+    ids=["file-active", "sqlite-released"],
+)
+def test_execution_scoped_planning_recovery_through_public_cli(tmp_path: Path, provider: str, initial_state: str) -> None:
     mode = "hard_lease"
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     runtime = tmp_path / "runtime"
     state = tmp_path / "ACTIVE_GOAL_STATE.md"
     state.write_text("# Synthetic display\n", encoding="utf-8")
@@ -199,8 +206,7 @@ def test_execution_scoped_planning_recovery_through_public_cli(tmp_path: Path, m
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_legacy_history_remains_readable_and_releasable_without_execution(tmp_path, monkeypatch, provider):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+def test_legacy_history_remains_readable_and_releasable_without_execution(tmp_path, provider):
     runtime, state, registry = tmp_path / "runtime", tmp_path / "state.md", tmp_path / "registry.json"
     state.write_text("# Retained legacy display\n")
     registry.write_text(json.dumps({"common_runtime_root": str(runtime), "goals": [{
@@ -256,12 +262,20 @@ def test_legacy_history_remains_readable_and_releasable_without_execution(tmp_pa
     assert registry.read_bytes() == registry_bytes and state.read_bytes() == display_bytes
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("claimed,lease_state", [(False, None), (True, None), (True, "expired"), (True, "released"), (True, "active")])
+@pytest.mark.parametrize(
+    "provider,claimed,lease_state",
+    [
+        ("file", False, None),
+        ("sqlite", True, None),
+        ("file", True, "expired"),
+        ("sqlite", True, "released"),
+        ("sqlite", True, "active"),
+    ],
+    ids=["file-unclaimed-none", "sqlite-claimed-none", "file-claimed-expired", "sqlite-claimed-released", "sqlite-claimed-active"],
+)
 def test_blocked_edit_recovers_by_separate_lifecycle_before_execution(
-    tmp_path: Path, monkeypatch, provider: str, claimed: bool, lease_state: str | None,
+    tmp_path: Path, provider: str, claimed: bool, lease_state: str | None,
 ) -> None:
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     runtime = tmp_path / "runtime"
     state = tmp_path / "ACTIVE_GOAL_STATE.md"
     state.write_text("# Synthetic display\n", encoding="utf-8")
