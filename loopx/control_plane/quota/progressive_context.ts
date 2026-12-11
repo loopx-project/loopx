@@ -1622,7 +1622,7 @@ function initialContextReadGroups(context: JsonObject, decisionFields: readonly 
     if (inlineVision) {
       // An inline replan has no later writer read to supply these inputs.
       include("replan_action_packet", "writeback_contract");
-      for (const field of ["attachment", "required_fields", "minimal_example", "compact_authoring"])
+      for (const field of ["attachment", "compact_authoring"])
         include("replan_action_packet", "stride_control", field);
     }
     // The complete contract already carries the review facts: use its own

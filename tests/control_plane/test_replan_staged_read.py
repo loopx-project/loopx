@@ -1297,26 +1297,35 @@ def test_native_first_read_discovers_and_settles_compact_stride_v3_and_v2(
         )
         assert nav.get("schema_version") == "context_capture_navigation_v1", nav
         pages = bytearray()
+        page_count = 0
         cmd = shlex.split(nav["first_read_command"])
         while True:
             page = call_progress_cli(fixture, *cmd[cmd.index("quota"):])
             assert page["offset"] == len(pages)
             pages.extend(page["content"].encode("utf-8"))
+            page_count += 1
             if page["eof"]:
                 break
             cmd = shlex.split(page["next_command"])
         selected = {row["pointer"]: row["value"] for row in json.loads(pages)["selections"]}
         compact_authoring = selected["/replan_action_packet/stride_control/compact_authoring"]
-        v2_example = selected["/replan_action_packet/stride_control/minimal_example"]
+        assert "/replan_action_packet/stride_control/minimal_example" not in selected
+        assert "/replan_action_packet/stride_control/required_fields" not in selected
         assert compact_authoring["schema_version"] == "stride_decision_v3"
         assert "strategy_version" not in compact_authoring["required_fields"]
         assert compact_authoring["axis_limit"] == 160
         assert compact_authoring["required_probe_fields"] == ["scope", "minimum_evidence"]
-        assert v2_example["schema_version"] == "stride_decision_v2"
 
-        stride_decision = copy.deepcopy(
-            compact_authoring["minimal_example"] if stride_format == "v3" else v2_example
-        )
+        if stride_format == "v3":
+            stride_decision = copy.deepcopy(compact_authoring["minimal_example"])
+        else:
+            detail_cmd = shlex.split(
+                nav["recovery"]["command"] + " --select /replan_action_packet/stride_control/minimal_example"
+            )
+            detail_page = call_progress_cli(fixture, *detail_cmd[detail_cmd.index("quota"):])
+            v2_example = json.loads(detail_page["content"])["selections"][0]["value"]
+            assert v2_example["schema_version"] == "stride_decision_v2"
+            stride_decision = copy.deepcopy(v2_example)
         vision_file = tmp_path / "vision.json"
         vision_file.write_text(
             json.dumps({
