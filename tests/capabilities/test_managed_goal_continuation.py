@@ -349,3 +349,79 @@ def test_acquire_steward_task_lease_recovers_from_historical_identity_mismatch(m
             claim_args=None,
         )
     assert active_keys == ["managed-session.advancement.abc"]
+
+
+def test_idle_employee_chains_bounded_validated_progress_and_halts_on_non_progress(monkeypatch):
+    actor = {
+        "schema_version": "loopx_managed_session_actor_v0",
+        "goal_id": "example",
+        "agent_id": "worker",
+        "session_id": "original",
+    }
+    todo = {
+        "todo_id": "multi_turn_todo",
+        "claimed_by": "worker",
+        "task_class": "advancement_task",
+        "status": "open",
+        "priority": "P0",
+        "updated_at": "2030-01-01",
+    }
+    independent = {**todo, "todo_id": "next_independent_todo", "priority": "P1"}
+    guard = {"should_run": True, "effective_action": "normal_run", "selected_todo": todo}
+    monkeypatch.setattr(continuation, "native_command", lambda *_a, **_kw: guard)
+
+    def _committed_progress_turn():
+        return {
+            "status": "completed",
+            "response": {
+                "native_loopx": {
+                    "status": "committed",
+                    "result_kind": "validated_progress",
+                    "effects": {"state_written": True, "quota_spent": True},
+                }
+            },
+        }
+
+    base = advancement_turn_id(todo)
+    recorded: dict[str, dict[str, object]] = {"managed." + base: _committed_progress_turn()}
+    service, monitor = Mock(), Mock()
+    service.controller.registry_path = None
+    service.store.load_session.return_value = {"continue_goal": True, "continuation_reply_route": None}
+    service.store.turn_for_client.side_effect = lambda _sid, key: recorded.get(key)
+    service.submit.return_value = ({"turn_id": "next_turn"}, True)
+    monitor.todos.return_value = [todo]
+
+    # Committed quota-charged validated_progress advances deterministically to .progress.1, then .progress.2.
+    assert continuation.advance_idle_session(service, monitor, actor) == {"turn_id": "next_turn"}
+    service.submit.assert_called_with(
+        "original", agent_id="worker", operation_id=f"{base}.progress.1", todo_id="multi_turn_todo", _automatic=True
+    )
+    recorded[f"managed.{base}.progress.1"] = _committed_progress_turn()
+    assert continuation.advance_idle_session(service, monitor, actor) == {"turn_id": "next_turn"}
+    service.submit.assert_called_with(
+        "original", agent_id="worker", operation_id=f"{base}.progress.2", todo_id="multi_turn_todo", _automatic=True
+    )
+
+    # Any non-progress terminal turn (e.g. wait, failed, uncharged progress, or running) halts the chain immediately.
+    for stopper in (
+        {"status": "completed", "response": {"native_loopx": {"status": "stopped", "result_kind": "wait", "effects": {"state_written": False, "quota_spent": False}}}},
+        {"status": "completed", "response": {"native_loopx": {"status": "failed", "result_kind": "validation_failed", "effects": {"state_written": False, "quota_spent": False}}}},
+        {"status": "completed", "response": {"native_loopx": {"status": "committed", "result_kind": "validated_progress", "effects": {"state_written": True, "quota_spent": False}}}},
+        {"status": "running", "response": {}},
+    ):
+        recorded[f"managed.{base}.progress.2"] = stopper
+        assert continuation.advance_idle_session(service, monitor, actor) is None
+
+    # Bounded ceiling stops chaining after MAX_MANAGED_PROGRESS_CONTINUATIONS steps and falls through to independent Todo.
+    for step in range(1, continuation.MAX_MANAGED_PROGRESS_CONTINUATIONS + 1):
+        recorded[f"managed.{base}.progress.{step}"] = _committed_progress_turn()
+    assert continuation.advance_idle_session(service, monitor, actor) is None
+    monitor.todos.return_value = [todo, independent]
+    assert continuation.advance_idle_session(service, monitor, actor) == {"turn_id": "next_turn"}
+    service.submit.assert_called_with(
+        "original",
+        agent_id="worker",
+        operation_id=advancement_turn_id(independent),
+        todo_id="next_independent_todo",
+        _automatic=True,
+    )

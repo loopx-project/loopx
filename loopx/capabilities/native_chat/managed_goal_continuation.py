@@ -7,7 +7,23 @@ from typing import Any
 
 from ...cli_commands.lark_inbox import build_lark_operator_inbox_urgency_projector
 from .steward_commands import native_command, native_goal_source
-from .steward_monitor_turns import resolve_advancement_turn_id
+from .steward_monitor_turns import (
+    ADVANCEMENT_ADMISSION_RETRY_SUFFIX,
+    ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX,
+    advancement_turn_id,
+    resolve_advancement_turn_id,
+)
+from .steward_turn_common import native_steward_client_id
+
+MAX_MANAGED_PROGRESS_CONTINUATIONS = 8
+ADVANCEMENT_PROGRESS_STEP_PREFIX = ".progress."
+_INITIAL_ADVANCEMENT_SUFFIXES = (
+    "",
+    ADVANCEMENT_ADMISSION_RETRY_SUFFIX,
+    ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX,
+    ADVANCEMENT_ADMISSION_RETRY_SUFFIX + ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX,
+    ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX + ADVANCEMENT_ADMISSION_RETRY_SUFFIX,
+)
 
 
 def _scoped_inbox_projector(
@@ -113,6 +129,55 @@ def _is_runnable_advancement_row(
     )
 
 
+def _is_committed_validated_progress(turn: Any) -> bool:
+    """True only when a finished Turn committed quota-charged validated_progress."""
+    if not isinstance(turn, dict) or turn.get("status") != "completed":
+        return False
+    response = turn.get("response")
+    if not isinstance(response, dict):
+        return False
+    native = response.get("native_loopx")
+    if not isinstance(native, dict):
+        return False
+    effects = native.get("effects")
+    if not isinstance(effects, dict):
+        return False
+    return (
+        native.get("status") == "committed"
+        and native.get("result_kind") == "validated_progress"
+        and effects.get("state_written") is True
+        and effects.get("quota_spent") is True
+    )
+
+
+def _resolve_managed_advancement_operation_id(
+    store: Any,
+    actor: dict[str, Any],
+    todo: dict[str, Any],
+) -> str | None:
+    """Resolve initial/retry advancement token or next bounded validated_progress step."""
+    initial = resolve_advancement_turn_id(store, actor, todo)
+    if initial is not None:
+        return initial
+    session_id = str(actor["session_id"])
+    base = advancement_turn_id(todo)
+    latest_initial: Any = None
+    for suffix in _INITIAL_ADVANCEMENT_SUFFIXES:
+        found = store.turn_for_client(session_id, native_steward_client_id(actor, base + suffix))
+        if found is not None:
+            latest_initial = found
+    if not _is_committed_validated_progress(latest_initial):
+        return None
+    for step in range(1, MAX_MANAGED_PROGRESS_CONTINUATIONS + 1):
+        candidate = f"{base}{ADVANCEMENT_PROGRESS_STEP_PREFIX}{step}"
+        existing = store.turn_for_client(session_id, native_steward_client_id(actor, candidate))
+        if existing is None:
+            return candidate
+        if not _is_committed_validated_progress(existing):
+            return None
+    return None
+
+
 def advance_idle_session(service: Any, monitor: Any, actor: dict[str, Any]) -> dict[str, Any] | None:
     from ...extensions.lark.conversation_interaction import (
         authorized_continuation_reply_routes,
@@ -209,7 +274,7 @@ def advance_idle_session(service: Any, monitor: Any, actor: dict[str, Any]) -> d
         )
     )
     for todo in rows:
-        operation = resolve_advancement_turn_id(service.store, actor, todo)
+        operation = _resolve_managed_advancement_operation_id(service.store, actor, todo)
         if operation is None:
             continue
         accepted, created = service.submit(
