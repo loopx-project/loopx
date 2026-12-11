@@ -15,7 +15,10 @@ from typing import Any, Literal
 
 from ..effect_runtime import MAX_REQUEST_BYTES, EffectRuntimeRejected, effect_runtime_result
 from ..runtime.time import now_utc, parse_timestamp
-from ..goals.goal_vision_policy import normalize_effective_turn_replan_threshold
+from ..goals.goal_vision_policy import (
+    DEFAULT_EFFECTIVE_TURN_REPLAN_THRESHOLD,
+    normalize_effective_turn_replan_threshold,
+)
 from ..todos.contract import (
     normalize_todo_claimed_by, normalize_todo_id, normalize_todo_id_list,
     normalize_todo_watch_only,
@@ -280,7 +283,8 @@ def project_replan_history(
     agent_id: str | None = None, agent_todos: Any = None,
     ack_recorded: Callable[..., bool] | None = None,
     neutral_classifications: set[str] | None = None,
-    stall_threshold: int = 2, periodic_threshold: int = 20,
+    stall_threshold: int = 2,
+    periodic_threshold: int = DEFAULT_EFFECTIVE_TURN_REPLAN_THRESHOLD,
     monitor_threshold: int = 6, streak_threshold: int = 5,
     monitor_schema: str = "dead_monitor_repeat_v0",
     effective_turn_cadence: dict[str, Any] | None = None,
