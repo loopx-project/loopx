@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any, cast
 
-from .decision_summary import compact_quota_decision
+from ..effect_runtime import effect_runtime_projection_result
 from .should_run_packet import reference_duplicate_fallback_guidance
 from .turn_envelope import _apply_context_projection_changes
 
@@ -28,6 +28,7 @@ QUOTA_CLI_MONITOR_POLL_DECISION_COMPACTION_SCHEMA_VERSION = (
 QUOTA_CLI_MONITOR_POLL_DECISION_DETAIL_COMMAND = (
     "quota monitor-poll --include-detail decisions"
 )
+_CLI_PROJECTION_EFFECT = "quota.cli_projection.evaluate"
 _RUNTIME_CAPABILITY_PREFIX_FIELDS = (
     "ok",
     "status_health_ok",
@@ -36,102 +37,6 @@ _RUNTIME_CAPABILITY_PREFIX_FIELDS = (
     "decision",
     "should_run",
 )
-_RETAINED_MONITOR_POLL_SELECTED_TODO_FIELDS = (
-    "schema_version",
-    "source",
-    "todo_id",
-    "index",
-    "role",
-    "priority",
-    "status",
-    "task_class",
-    "action_kind",
-    "task_domain",
-    "task_repository",
-    "claimed_by",
-    "unblocks_todo_id",
-    "agent_id",
-    "selected_by",
-    "selection_binding",
-)
-_RETAINED_MONITOR_POLL_INTERACTION_FIELDS = {
-    "user_channel": (
-        "action_required",
-        "notify",
-        "max_items",
-        "actions",
-        "non_blocking",
-    ),
-    "agent_channel": (
-        "must_attempt",
-        "delivery_allowed",
-        "quiet_noop_allowed",
-        "primary_action",
-    ),
-    "cli_channel": (
-        "spend_allowed_now",
-        "spend_after_validation",
-        "spend_policy",
-        "delivery_workspace_causality",
-        "settlement_resume_ref",
-    ),
-}
-_RETAINED_MONITOR_POLL_RESPONSE_PLAN_FIELDS = (
-    "schema_version",
-    "kind",
-    "decision",
-    "action_sequence",
-    "silent_wait_allowed",
-)
-_RETAINED_MONITOR_POLL_FOLLOW_UP_SUMMARY_FIELDS = (
-    "should_run",
-    "effective_action",
-    "state",
-)
-
-
-def _compact_monitor_poll_interaction_contract(
-    contract: Any,
-) -> dict[str, Any] | None:
-    if not isinstance(contract, dict):
-        return None
-    compact = {
-        key: contract[key]
-        for key in ("schema_version", "mode")
-        if key in contract
-    }
-    for channel_name, retained_fields in (
-        _RETAINED_MONITOR_POLL_INTERACTION_FIELDS.items()
-    ):
-        channel = contract.get(channel_name)
-        if not isinstance(channel, dict):
-            continue
-        compact[channel_name] = {
-            key: channel[key] for key in retained_fields if key in channel
-        }
-    response_plan = contract.get("response_plan")
-    if isinstance(response_plan, dict):
-        compact["response_plan"] = {
-            key: response_plan[key]
-            for key in _RETAINED_MONITOR_POLL_RESPONSE_PLAN_FIELDS
-            if key in response_plan
-        }
-    repository_delivery = contract.get("repository_delivery")
-    if isinstance(repository_delivery, dict):
-        compact["repository_delivery"] = repository_delivery
-    return compact
-
-
-def _compact_monitor_poll_decision(decision: dict[str, Any]) -> dict[str, Any]:
-    compact = cast(dict[str, Any], compact_quota_decision(decision))
-    selected_todo = decision.get("selected_todo")
-    if isinstance(selected_todo, dict):
-        compact["selected_todo"] = {
-            key: selected_todo[key]
-            for key in _RETAINED_MONITOR_POLL_SELECTED_TODO_FIELDS
-            if key in selected_todo
-        }
-    return compact
 
 
 def compact_quota_monitor_poll_cli_payload(
@@ -143,237 +48,53 @@ def compact_quota_monitor_poll_cli_payload(
 
     if include_decision_detail:
         return payload
+    if not isinstance(payload.get("before"), dict) and not isinstance(
+        payload.get("after"), dict
+    ):
+        return payload
 
-    projected = dict(payload)
-    decision_summary = (
-        dict(payload["decision_summary"])
-        if isinstance(payload.get("decision_summary"), dict)
-        else {}
+    request: dict[str, Any] = {
+        "action": "compact_monitor_poll",
+        "has_monitor_event": isinstance(payload.get("monitor_event"), dict),
+    }
+    for key in ("before", "after", "decision_summary", "payload_compaction"):
+        if isinstance(payload.get(key), dict):
+            request[key] = payload[key]
+
+    result = cast(
+        dict[str, Any],
+        effect_runtime_projection_result(_CLI_PROJECTION_EFFECT, request),
     )
-    omitted_fields: dict[str, int] = {}
-    for phase in ("before", "after"):
-        full_decision = payload.get(phase)
-        if isinstance(full_decision, dict):
-            summary_decision = _compact_monitor_poll_decision(full_decision)
-            compact_decision = summary_decision
-            if phase == "after":
-                compact_decision = dict(summary_decision)
-                interaction_contract = _compact_monitor_poll_interaction_contract(
-                    full_decision.get("interaction_contract")
-                )
-                if interaction_contract is not None:
-                    compact_decision["interaction_contract"] = interaction_contract
-            projected[phase] = compact_decision
-            decision_summary[phase] = (
-                {
-                    key: summary_decision[key]
-                    for key in _RETAINED_MONITOR_POLL_FOLLOW_UP_SUMMARY_FIELDS
-                }
-                if phase == "after"
-                else summary_decision
-            )
-            omitted_fields[phase] = max(0, len(full_decision) - len(compact_decision))
-
-            if phase == "before" and isinstance(payload.get("monitor_event"), dict):
-                monitor_event = dict(payload["monitor_event"])
-                monitor_event["before"] = compact_decision
-                projected["monitor_event"] = monitor_event
-
-    if decision_summary:
-        projected["decision_summary"] = decision_summary
-    if omitted_fields:
-        payload_compaction = (
-            dict(payload["payload_compaction"])
-            if isinstance(payload.get("payload_compaction"), dict)
-            else {}
-        )
-        payload_compaction["decisions"] = {
-            "schema_version": QUOTA_CLI_MONITOR_POLL_DECISION_COMPACTION_SCHEMA_VERSION,
-            "omitted_top_level_fields": omitted_fields,
-            "detail_ref": {
-                "request": QUOTA_CLI_MONITOR_POLL_DECISION_DETAIL_COMMAND,
-            },
-        }
-        projected["payload_compaction"] = payload_compaction
+    updates = cast(dict[str, Any], result["updates"])
+    projected = {**payload, **updates}
+    if result.get("update_monitor_event_before") and isinstance(
+        payload.get("monitor_event"), dict
+    ):
+        monitor_event = dict(payload["monitor_event"])
+        monitor_event["before"] = updates["before"]
+        projected["monitor_event"] = monitor_event
     return projected
 
 
-def _compact_goal_boundary(boundary: dict[str, Any]) -> dict[str, Any]:
-    authority = boundary.get("checkpointed_boundary_authority")
-    if not isinstance(authority, dict) or not isinstance(
-        authority.get("entries"),
-        list,
-    ):
-        return boundary
-
-    compact_authority = dict(authority)
-    entries = compact_authority.pop("entries")
-    compact_authority["payload_compaction"] = {
-        "schema_version": QUOTA_CLI_GOAL_BOUNDARY_COMPACTION_SCHEMA_VERSION,
-        "omitted_entry_count": len(entries),
-        "full_detail_cold_path": QUOTA_CLI_GOAL_BOUNDARY_DETAIL_COMMAND,
-    }
-    compact = dict(boundary)
-    compact["checkpointed_boundary_authority"] = compact_authority
-    return compact
-
-
-def _compact_vision_continuation_audit(
-    audit: dict[str, Any],
-) -> dict[str, Any]:
-    # This is an executable decision contract, including the evidence and
-    # continuation rules in its prose. Keep it complete once; identical
-    # nested copies can reference this in-response owner below.
-    compact = dict(audit)
-    compact["payload_compaction"] = {
-        "schema_version": QUOTA_CLI_VISION_COMPACTION_SCHEMA_VERSION,
-        "mode": "compact_hot_path",
-        "omitted_fields": [],
-        "full_detail_cold_path": QUOTA_CLI_VISION_DETAIL_COMMAND,
-    }
-    return compact
-
-
-def _deduplicate_next_action_warning(
-    warning: dict[str, Any],
-    *,
-    payload: dict[str, Any],
-) -> dict[str, Any]:
-    projection_fields = (
-        "active_state_next_action",
-        "latest_run_recommended_action",
-        "agent_lane_next_action",
-    )
-    compact = dict(warning)
-    projection_refs: dict[str, str] = {}
-    for key in projection_fields:
-        if key not in compact or key not in payload:
-            continue
-        projected_value = payload[key]
-        if key == "agent_lane_next_action" and isinstance(projected_value, dict):
-            projected_value = projected_value.get("text")
-        if compact[key] != projected_value:
-            continue
-        compact.pop(key)
-        projection_refs[key] = f"$.{key}"
-    if projection_refs:
-        compact["projection_refs"] = projection_refs
-    return compact
-
-
-def _deduplicate_agent_lane_next_action(item: dict[str, Any]) -> dict[str, Any]:
-    # Display-only omission stays local; exact source sharing runs once below.
-    text = item.get("text")
-    title = item.get("title")
-    if isinstance(title, str) and isinstance(text, str) and (text == title or text.endswith(f" {title}")):
-        compact = dict(item)
-        compact.pop("title", None)
-        return compact
-    return item
-
-
-def _compact_goal_route_hint(route: dict[str, Any]) -> dict[str, Any]:
-    other_actions = route.get("other_agent_next_actions")
-    if not isinstance(other_actions, list) or not other_actions:
-        return route
-    compact = dict(route)
-    compact.pop("other_agent_next_actions", None)
-    compact["other_agent_next_action_count"] = len(other_actions)
-    compact["other_agent_next_actions_detail_ref"] = (
-        QUOTA_CLI_TODO_SUMMARY_DETAIL_COMMAND
-    )
-    return compact
-
-
-def _compact_shadowed_action_projections(
-    payload: dict[str, Any],
-) -> dict[str, Any]:
-    """Keep the selected Todo as the only executable action on the hot path."""
-
-    selected = payload.get("selected_todo")
-    route = payload.get("goal_route_hint")
-    if not isinstance(selected, dict) or not isinstance(route, dict):
-        return payload
-    current = route.get("current_agent_next_action")
-    if (
-        not route.get("selected_action_differs_from_durable")
-        or not isinstance(current, dict)
-        or current.get("todo_id") != selected.get("todo_id")
-    ):
-        return payload
-
-    shadowed_fields = [
-        key
-        for key in (
-            "active_state_next_action",
-            "latest_run_recommended_action",
-        )
-        if payload.get(key)
-    ]
-    if not shadowed_fields:
-        return payload
-
-    compact = dict(payload)
-    for key in shadowed_fields:
-        compact.pop(key, None)
-
-    warning = compact.get("next_action_projection_warning")
-    if isinstance(warning, dict):
-        compact_warning = dict(warning)
-        projection_refs = compact_warning.get("projection_refs")
-        if isinstance(projection_refs, dict):
-            compact_refs = dict(projection_refs)
-            for key in shadowed_fields:
-                compact_refs.pop(key, None)
-            if compact_refs:
-                compact_warning["projection_refs"] = compact_refs
-            else:
-                compact_warning.pop("projection_refs", None)
-        for key in shadowed_fields:
-            compact_warning.pop(key, None)
-        compact_warning["shadowed_by"] = "$.selected_todo"
-        compact["next_action_projection_warning"] = compact_warning
-
-    return compact
-
-
-def _promote_runtime_capability_reentry(
-    payload: dict[str, Any],
-) -> dict[str, Any]:
+def _promote_cli_top_level_fields(payload: dict[str, Any]) -> dict[str, Any]:
     interaction = payload.get("interaction_contract")
     if not isinstance(interaction, dict):
         return payload
     cli_channel = interaction.get("cli_channel")
-    if not isinstance(cli_channel, dict):
-        return payload
-    packet = cli_channel.get("runtime_capability_reentry")
-    if not isinstance(packet, dict):
-        return payload
-
+    packet = (
+        cli_channel.get("runtime_capability_reentry")
+        if isinstance(cli_channel, dict)
+        else None
+    )
     promoted = {
         key: payload[key] for key in _RUNTIME_CAPABILITY_PREFIX_FIELDS if key in payload
     }
-    promoted["runtime_capability_reentry"] = packet
-    promoted.update(
-        (key, value) for key, value in payload.items() if key not in promoted
-    )
-    return promoted
-
-
-def _promote_interaction_contract(payload: dict[str, Any]) -> dict[str, Any]:
-    interaction = payload.get("interaction_contract")
-    if not isinstance(interaction, dict):
-        return payload
-    promoted = {
-        key: payload[key]
-        for key in (
-            *_RUNTIME_CAPABILITY_PREFIX_FIELDS,
-            # Keep Turn receipt state ahead of potentially large guidance.
-            "heartbeat_receipt",
-            "runtime_capability_reentry",
-        )
-        if key in payload
-    }
+    if "heartbeat_receipt" in payload:
+        promoted["heartbeat_receipt"] = payload["heartbeat_receipt"]
+    if isinstance(packet, dict):
+        promoted["runtime_capability_reentry"] = packet
+    elif "runtime_capability_reentry" in payload:
+        promoted["runtime_capability_reentry"] = payload["runtime_capability_reentry"]
     promoted["interaction_contract"] = interaction
     promoted.update(
         (key, value) for key, value in payload.items() if key not in promoted
@@ -494,42 +215,74 @@ def compact_quota_should_run_cli_payload(
 
     compact = payload
     goal_boundary = payload.get("goal_boundary")
-    if not include_goal_boundary_detail and isinstance(goal_boundary, dict):
-        compact_goal_boundary = _compact_goal_boundary(goal_boundary)
-        if compact_goal_boundary is not goal_boundary:
-            compact = dict(compact)
-            compact["goal_boundary"] = compact_goal_boundary
     vision_audit = payload.get("vision_continuation_audit")
     share_audit = not include_vision_detail and isinstance(vision_audit, dict)
     replan_action = payload.get("replan_action_packet")
     writeback = replan_action.get("writeback_contract") if isinstance(replan_action, dict) else None
     share_authoring = (not include_vision_detail and isinstance(writeback, dict)
         and bool({"vision_authoring", "vision_authoring_ref"}.intersection(writeback)))
+    agent_lane = payload.get("agent_lane_next_action")
+    needs_field_policy = (
+        (not include_goal_boundary_detail and isinstance(goal_boundary, dict))
+        or share_audit
+        or (
+            not include_todo_summary_detail
+            and any(
+                isinstance(payload.get(key), dict)
+                for key in (
+                    "next_action_projection_warning",
+                    "agent_lane_next_action",
+                    "goal_route_hint",
+                )
+            )
+        )
+        or (isinstance(agent_lane, dict) and "content_revision" in agent_lane)
+    )
+    vision_audit_compaction: dict[str, Any] | None = None
+    if needs_field_policy:
+        request: dict[str, Any] = {
+            "action": "compact_should_run_fields",
+            "include_todo_summary_detail": include_todo_summary_detail,
+            "include_goal_boundary_detail": include_goal_boundary_detail,
+            "include_vision_detail": include_vision_detail,
+            "has_vision_audit": share_audit,
+        }
+        if not include_goal_boundary_detail and isinstance(goal_boundary, dict):
+            request["goal_boundary"] = goal_boundary
+        if isinstance(agent_lane, dict):
+            request["agent_lane_next_action"] = agent_lane
+            request["has_agent_lane_next_action"] = True
+        if not include_todo_summary_detail:
+            for key in ("next_action_projection_warning", "goal_route_hint"):
+                if isinstance(payload.get(key), dict):
+                    request[key] = payload[key]
+            selected_todo = payload.get("selected_todo")
+            if isinstance(selected_todo, dict):
+                request["has_selected_todo"] = True
+                request["selected_todo_id"] = selected_todo.get("todo_id")
+            if "active_state_next_action" in payload:
+                request["has_active_state_next_action"] = True
+                request["active_state_next_action"] = payload["active_state_next_action"]
+            if "latest_run_recommended_action" in payload:
+                request["has_latest_run_recommended_action"] = True
+                request["latest_run_recommended_action"] = payload["latest_run_recommended_action"]
+        field_result = cast(
+            dict[str, Any],
+            effect_runtime_projection_result(_CLI_PROJECTION_EFFECT, request),
+        )
+        updates = cast(dict[str, Any], field_result["updates"])
+        remove_keys = cast(list[str], field_result["remove_keys"])
+        if updates or remove_keys:
+            compact = dict(compact)
+            for key in remove_keys:
+                compact.pop(key, None)
+            compact.update(updates)
+        if share_audit and isinstance(field_result.get("vision_audit_compaction"), dict):
+            vision_audit_compaction = cast(
+                dict[str, Any], field_result["vision_audit_compaction"]
+            )
     if not include_todo_summary_detail:
-        warning = payload.get("next_action_projection_warning")
-        if isinstance(warning, dict):
-            compact = dict(compact)
-            compact["next_action_projection_warning"] = (
-                _deduplicate_next_action_warning(warning, payload=payload)
-            )
-        agent_lane_next_action = payload.get("agent_lane_next_action")
-        if isinstance(agent_lane_next_action, dict):
-            compact = dict(compact)
-            compact["agent_lane_next_action"] = _deduplicate_agent_lane_next_action(
-                agent_lane_next_action,
-            )
-        goal_route_hint = payload.get("goal_route_hint")
-        if isinstance(goal_route_hint, dict):
-            compact = dict(compact)
-            compact["goal_route_hint"] = _compact_goal_route_hint(goal_route_hint)
-        compact = _compact_shadowed_action_projections(compact)
         compact = reference_duplicate_fallback_guidance(compact)
-    agent_lane_next_action = compact.get("agent_lane_next_action")
-    if isinstance(agent_lane_next_action, dict) and "content_revision" in agent_lane_next_action:
-        compact = dict(compact)
-        agent_lane_next_action = dict(agent_lane_next_action)
-        agent_lane_next_action.pop("content_revision", None)
-        compact["agent_lane_next_action"] = agent_lane_next_action
     diagnostics = None
     if ((not include_todo_summary_detail and isinstance(payload.get("agent_todo_summary"), dict))
             or (not include_user_todo_summary_detail and isinstance(payload.get("user_todo_summary"), dict))):
@@ -538,11 +291,15 @@ def compact_quota_should_run_cli_payload(
     compact = _reference_context(compact, task_title=not include_todo_summary_detail,
         goal_acceptance=True, vision_audit=share_audit, replan_authoring=share_authoring,
         explore_guidance=not include_vision_detail, diagnostics=diagnostics)
-    if share_audit and isinstance(vision_audit, dict):
-        compact = {**compact, "vision_continuation_audit": _compact_vision_continuation_audit(vision_audit)}
-    return _promote_interaction_contract(
-        _promote_runtime_capability_reentry(compact)
-    )
+    if vision_audit_compaction is not None and isinstance(vision_audit, dict):
+        compact = {
+            **compact,
+            "vision_continuation_audit": {
+                **vision_audit,
+                "payload_compaction": vision_audit_compaction,
+            },
+        }
+    return _promote_cli_top_level_fields(compact)
 
 
 def compact_quota_plan_cli_payload(
