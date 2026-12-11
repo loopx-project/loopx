@@ -5,7 +5,7 @@
 - **Delivery maturity:** Proposal
 - **Authors / owners:** LoopX maintainers; collaboration and capability owners
 - **Created:** 2026-12-10
-- **Last normative revision:** 2026-12-10
+- **Last normative revision:** 2026-12-11
 - **Implementation baseline:** `195b69f19`
 - **Related contracts:** [Router–Controller–Worker contract](controller-executor-unified-contract-v0.md#worker-session-discovery), [Obelisk session evidence provider](obelisk-session-evidence-provider-v0.md), [SQLite collaboration mailbox](sqlite-collaboration-mailbox-v0.md), [Steward unified entry](steward-unified-entry-v0.md), [Agent turn recall](../../../loopx/capabilities/agent_turn_recall/README.md), [Session runtime projection](../../reference/protocols/session-runtime-loopx-projection-v0.md)
 - **Language mirror:** [中文版](worker-session-retrieval-v0.zh-CN.md)
@@ -106,23 +106,32 @@ flowchart LR
 
 ### State model and schema
 
-#### 1. Scope binding (`worker_session_scope_v0`)
+#### 1. Scope and work-attempt binding (`worker_session_scope_v0`)
 
-Every request must bind explicitly to one active LoopX unit or Goal scope:
+Every request must bind explicitly to one active LoopX unit or Goal lifetime and reuse existing session/binding, request/attempt, and host-observation owners (never creating a second lifecycle store):
 
 - `goal_id` (required when Goal-bound; otherwise explicit `unit_scope_id` in single-unit non-Goal contexts — at least one authoritative scope root is required);
 - `caller_agent_id` (required): registered peer, controller lane, or explicit operator caller identity;
 - Target selector (at least one required, and all provided selectors must reconcile consistently under the scope root):
   - `target_agent_id`: worker or peer lane identifier;
-  - `request_id`: collaboration mailbox request identifier;
-  - `todo_id`: linked LoopX Todo identifier;
-  - `session_ref`: opaque public-safe session handle from a projection or local binding.
+  - `binding_ref`: verified opaque work-binding handle emitted by `locate`, pinning `(target_agent_id, session_ref, session_generation, request_id, request_revision, turn_id, attempt_id)` across subsequent reads and receipts;
+  - `session_ref`: opaque public-safe session handle from a projection or local binding;
+  - `session_generation`: integer or opaque generation marker distinguishing native session restarts/handovers for the same logical worker;
+  - `request_id` and optional `request_revision`: collaboration request identifier and revision;
+  - `turn_id` and optional `attempt_id`: governed LoopX Turn and execution attempt identifiers;
+  - `todo_id`: linked LoopX Todo identifier.
+
+Verified binding continuity across `locate`, continuation reads, and receipts:
+
+1. `locate` resolves existing host/Core session and attempt bindings under the exact Goal lifetime and `target_agent_id`, returning one `binding_ref` per distinct `(session_ref, session_generation, request_revision/turn_id/attempt_id)` lineage together with host-observed runtime facts (`provider_id`, `model`, `workspace_ref`, `observed_at`, `host_observed_state`).
+2. Subsequent `timeline`, `search`, `read_slice`, and continuation-cursor calls must carry (or resolve uniquely to) that verified `binding_ref` (or matching `session_ref` + `session_generation`), and both `worker_session_retrieval_context_v0` and `worker_session_retrieval_receipt_v0` must echo the same verified work-binding fields so callers and validators can attribute evidence to the exact original `request_revision`, `turn_id`, `attempt_id`, and `session_generation` even after the worker restarts into a newer session generation.
+3. When an optional or legacy provider cannot recover full `request_revision` or `attempt_id` lineage for historical records, it must preserve available fields, leave unverified fields null/omitted rather than guessing from names or timestamps, and degrade `coverage_state` (`partial` or `stale_index`) with an explicit `RetrievalReasonCode`.
 
 Typed boundary validation rules (fail closed with `status=scope_rejected`):
 
 - Missing scope root, missing `caller_agent_id`, or empty target selectors fails closed (`reason_code=missing_scope`).
-- Cross-goal or cross-unit mismatch between selectors fails closed (`reason_code=cross_scope_mismatch`) before invoking any provider.
-- Path-shaped or secret-shaped `session_ref` inputs (path separators, `..` traversal segments, credential-bearing URLs, or inline secret patterns) are rejected structurally (`reason_code=invalid_session_ref`).
+- Cross-goal, cross-unit, or cross-generation mismatch—including a continuation cursor whose embedded `binding_ref` or `session_generation` disagrees with the request scope—fails closed (`reason_code=cross_scope_mismatch`) before invoking any provider.
+- Path-shaped or secret-shaped `session_ref` / `binding_ref` inputs (path separators, `..` traversal segments, credential-bearing URLs, or inline secret patterns) are rejected structurally (`reason_code=invalid_session_ref`).
 
 #### 2. Closed typed enums
 
@@ -140,10 +149,10 @@ State classification, source provenance, coverage, and redaction must use closed
 
 | Operation | Purpose | Key inputs | Bounded output shape |
 | --- | --- | --- | --- |
-| `locate` | Discover bindings, generation, source class, and host-observed liveness before reading bodies | Scope | Candidate binding descriptors (`session_ref`, `role`, `source_class`, `host_observed_state`, `coverage_state`, `uncertainty_reason`) |
-| `timeline` | Inspect turn/step skeleton before pulling detail | Scope + `limit` (capped) + optional `since`/`until` | Ordered compact items: `turn_index`, `event_ref`, `event_kind`, `status`, `duration_ms`, `compact_summary` |
-| `search` | Locate matching tool failures, artifacts, or findings within scope | Scope + `query` + optional `event_kinds[]` + `limit` + `max_chars_per_hit` | Bounded snippets: `event_ref`, `turn_index`, `event_kind`, `source_class`, `snippet`, `score_bucket` |
-| `read_slice` | Expand a bounded window around one located event | Scope + `event_ref` (or bounded `turn_range`) + `window_before`/`window_after` + `max_chars` | Ordered, redacted slice strictly capped at `max_chars` + continuation cursor |
+| `locate` | Discover verified work bindings, session generation, work lineage, source class, and host-observed liveness before reading bodies | Scope (`goal_id`/`unit_scope_id`, `caller_agent_id`, target selector) | Candidate binding descriptors (`binding_ref`, `session_ref`, `session_generation`, `request_id`, `request_revision`, `turn_id`, `attempt_id`, `role`, `provider_model`, `workspace_ref`, `observed_at`, `source_class`, `host_observed_state`, `coverage_state`, `uncertainty_reason`) |
+| `timeline` | Inspect turn/step skeleton for a verified binding before pulling detail | Scope (pinned via `binding_ref` or `session_ref` + `session_generation`) + `limit` (capped) + optional `cursor`/`since`/`until` | Echoed `work_binding` + ordered compact items (`turn_index`, `turn_id`, `event_ref`, `event_kind`, `status`, `duration_ms`, `compact_summary`) + binding-fenced `next_cursor` |
+| `search` | Locate matching tool failures, artifacts, or findings within a verified binding or scoped worker | Scope + `query` + optional facets/`event_kinds[]` + `limit` + `max_chars_per_hit` | Echoed `work_binding` + bounded snippets (`binding_ref`, `event_ref`, `turn_index`, `turn_id`, `event_kind`, `source_class`, `snippet`, `score_bucket`) |
+| `read_slice` | Expand a bounded window around one located event and page deterministically | Scope (pinned via `binding_ref`) + `event_ref` + `offset`/`cursor` + `max_chars` | Echoed `work_binding` + ordered, redacted slice strictly capped at `max_chars` + binding-fenced continuation cursor (`next_offset` / `next_cursor`) |
 
 #### 4. Dual-surface output contract
 
@@ -165,12 +174,20 @@ Aligned with `ContextProviderRetrieval.public_packet()` in [`loopx/capabilities/
     "caller_agent_id": "peer-coordinator",
     "target_agent_id": "worker-alpha",
     "todo_id": "todo_123",
-    "session_ref": "sess_opaque_9f2a"
+    "binding_ref": "bind_opaque_4c1e",
+    "session_ref": "sess_opaque_9f2a",
+    "session_generation": 2,
+    "request_id": "req_07",
+    "request_revision": 1,
+    "turn_id": "turn_04",
+    "attempt_id": "att_02"
   },
   "hits": [
     {
+      "binding_ref": "bind_opaque_4c1e",
       "event_ref": "evt_0042",
       "turn_index": 4,
+      "turn_id": "turn_04",
       "event_kind": "tool_error",
       "snippet": "Validation command exited with code 2 while parsing fixture header.",
       "truncated": false
@@ -196,7 +213,13 @@ Aligned with `ContextProviderRetrieval.public_packet()` in [`loopx/capabilities/
   "target_refs": {
     "target_agent_id": "worker-alpha",
     "todo_id": "todo_123",
-    "session_ref": "sess_opaque_9f2a"
+    "binding_ref": "bind_opaque_4c1e",
+    "session_ref": "sess_opaque_9f2a",
+    "session_generation": 2,
+    "request_id": "req_07",
+    "request_revision": 1,
+    "turn_id": "turn_04",
+    "attempt_id": "att_02"
   },
   "result_count": 1,
   "truncated": false,
@@ -271,11 +294,11 @@ A backend implements a read-only `SessionRetrievalProvider` SPI receiving a vali
 - **Scope and authorization failures fail closed** before provider access.
 - **Transient provider outage, missing index, or timeout fails open** (`status=degraded` or `provider_unavailable`, `coverage_state=provider_unavailable` or `stale_index`, empty hits) so basic coordination and admitted execution never wait on historical indexing.
 
-Three candidate provider profiles (none privileged in the core contract):
+Three candidate provider profiles (none privileged in the core contract, and **at most one historical-index provider active per `(scope, source_class)` route** so competing index rules never execute concurrently on one query):
 
-1. **Workbench daemon / SQLite FTS profile**: wraps the daemon's unit-scoped session store and `loopx-context history` / SQLite FTS index (`local_indexed_history` + `live_host_observation`), keeping socket credentials out of LoopX state.
-2. **Host session-adapter profile**: resolves host-local `(goal_id, agent_id, todo_id)` session bindings and returns bounded, redacted excerpts (`live_host_observation`) without exposing local filesystem paths.
-3. **Optional historical-recall profile (e.g., Obelisk / OpenViking)**: runs strictly under `external_historical_recall` with independent opt-in and authorization per [`obelisk-session-evidence-provider-v0.md`](obelisk-session-evidence-provider-v0.md) and [`openviking_session_memory_adapter_v0`](../../reference/protocols/openviking-session-memory-adapter-v0.md).
+1. **Workbench daemon / SQLite profile**: wraps the daemon's opt-in unit-scoped session store, incremental sequence watermark, and CJK/ASCII gram index (`local_indexed_history` + `live_host_observation`), keeping socket credentials out of LoopX state and preserving the baseline SQLite schema untouched until explicitly enabled.
+2. **Host session-adapter profile**: resolves host-local `(goal_id, agent_id, todo_id, binding_ref)` session bindings and returns bounded, redacted excerpts (`live_host_observation`) without exposing local filesystem paths.
+3. **Out-of-process historical-recall profile (e.g., `packages/loopx-obelisk` / OpenViking)**: may implement `SessionRetrievalProvider` for `local_indexed_history` or `external_historical_recall` strictly across an **out-of-process CLI/protocol boundary** (never vendoring AGPL-3.0 code into LoopX, per [`obelisk-session-evidence-provider-v0.md`](obelisk-session-evidence-provider-v0.md) §3 and [`openviking_session_memory_adapter_v0`](../../reference/protocols/openviking-session-memory-adapter-v0.md)), enforcing the same `worker_session_scope_v0` work-binding checks and output character caps before returning hits to the caller.
 
 ## 6. Alternatives and design choices
 
@@ -304,6 +327,7 @@ This proposal is purely additive and default-off. No existing schema, file store
 | Preview-first guard | CLI/unit test invoking `search` without `--execute` | `status=preview`, `reason_code=preview_only`, `provider_call_count=0` | Does not verify real host daemon formatting |
 | Fail-closed scope & handle check | Negative tests with cross-goal `todo_id`, missing scope, and path/secret-shaped `session_ref` | `status=scope_rejected` with exact `RetrievalReasonCode`, zero provider calls | Scope membership comes from LoopX/unit registry fixtures |
 | Explicit `locate` uncertainty | Negative tests with `multiple_bindings`, missing, or unreadable targets | Exact typed uncertainty (`multiple_bindings` / `target_not_found` / `target_unreadable`), no timestamp guessing | Does not prove host liveness across unintegrated hosts |
+| Cross-generation work-binding continuity | Worker restarts from `session_generation=1` (`request_revision=1`, `turn_01`, `att_01`) to `session_generation=2` (`att_02`); caller runs `locate` -> paginated `read_slice`/`timeline` on generation 1 and checks `receipt.target_refs` | `locate` emits distinct `binding_ref` values preserving `request_revision`/`turn_id`/`attempt_id`/`session_generation`; continuation reads stay pinned to generation 1; cross-generation cursor mismatch fails closed (`cross_scope_mismatch`); missing legacy lineage degrades to `coverage_state=partial` | Relies on host/Core binding owners recording attempt/generation metadata |
 | Fail-open provider outage | Simulated provider timeout / unavailable error | `status=degraded` or `provider_unavailable`, explicit `coverage_state`, `spends_quota=false`, no user gate | Does not measure production tail latency |
 | Redaction & budget caps | Mutation/negative tests with oversized payloads, secrets, and absolute paths | Output capped at `max_chars`, sensitive tokens redacted, `redaction_categories` populated, receipt clean | Regex/structured redaction depends on provider honoring raw boundary |
 | Non-authoritative advisory guard | Integration test checking `replaces_independent_validator=false` and M7 settlement | Retrieval never satisfies Turn validation or Todo completion | Measured cost/benefit uplift requires §11 M2 qualification |
@@ -311,8 +335,9 @@ This proposal is purely additive and default-off. No existing schema, file store
 
 ## 10. Operational contract
 
-- **Bounded cost & latency:** Retrieval must never trigger full-history scans on every Turn; providers report `latency_ms` and enforce `limit`, `max_chars`, and hard call deadlines.
-- **Explicit coverage degradation:** Stale indexes or revoked sources surface `coverage_state=stale_index` or `unauthorized_source` rather than pretending `no_matches` means no work occurred.
+- **Bounded input scan & output budgets:** Retrieval must never scan full raw event history on warm queries or inject unbounded full-message hits (empirical session-recall evaluations such as Obelisk `#39`/`#46` show 25–51k-char full-message search responses degrade retry accuracy to a no-memory baseline). Providers must push `after_seq` watermarks and per-call event budgets down to storage, filter indexed candidates before materializing records, surface `coverage_state=partial` with continuation hints when input scan caps are hit, exclude oversized raw dumps / collapse retry storms, and enforce tight output caps (e.g., ~420 chars/hit, ~3.4k chars/search, 2k default / 8k max `read_slice`).
+- **Default-off storage hygiene:** Disabled providers must not create derived index tables, mutate existing host/Workbench SQLite schemas, or inject prompt hints until explicitly opted in.
+- **Explicit coverage degradation & uptake measurement:** Stale indexes, unindexed backlogs, or missing lineage fields surface `coverage_state=partial`, `stale_index`, or `unauthorized_source` rather than pretending `no_matches` means no work occurred. Milestone M2 evaluations must track caller **uptake rate** alongside dead-end repetition and token/call cost.
 - **Read-only diagnostics:** Future Milestone M1 providers must expose a side-effect-free `doctor` check verifying provider reachability and scope enforcement without modifying sessions or spending quota.
 
 ## 11. Normative delivery plan

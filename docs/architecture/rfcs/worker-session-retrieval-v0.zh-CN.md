@@ -5,7 +5,7 @@
 - **交付成熟度：** Proposal
 - **作者 / 责任人：** LoopX 维护者、协作与 Capability 负责人
 - **创建：** 2026-12-10
-- **最近规范修订：** 2026-12-10
+- **最近规范修订：** 2026-12-11
 - **实现基线：** `195b69f19`
 - **相关契约：** [Router–Controller–Worker 统一契约](controller-executor-unified-contract-v0.zh-CN.md#worker-session-discovery)、[Obelisk Session 证据 Provider](obelisk-session-evidence-provider-v0.zh-CN.md)、[SQLite 多 Agent 协作收发信箱](sqlite-collaboration-mailbox-v0.zh-CN.md)、[管家统一入口](steward-unified-entry-v0.zh-CN.md)、[Agent Turn Recall](../../../loopx/capabilities/agent_turn_recall/README.md)、[Session Runtime 投影契约](../../reference/protocols/session-runtime-loopx-projection-v0.md)
 - **语言镜像：** [English](worker-session-retrieval-v0.md)
@@ -106,23 +106,32 @@ flowchart LR
 
 ### 状态模型与 Schema
 
-#### 1. 作用域绑定（`worker_session_scope_v0`）
+#### 1. 作用域与精确工作尝试绑定（`worker_session_scope_v0`）
 
-每次请求都必须显式绑定到一个活跃的 LoopX 单元或 Goal 作用域：
+每次请求都必须显式绑定到一个活跃的 LoopX 单元或 Goal 生命周期，并直接复用既有的 session/binding、request/attempt 与 host-observation owner（绝不新建第二套生命周期台账）：
 
 - `goal_id`（Goal 场景必填；单单元非 Goal 场景则填显式 `unit_scope_id`——必须至少具备一个权威作用域根）；
 - `caller_agent_id`（必填）：已注册的 peer、controller lane 或显式 operator 调用身份；
 - 目标选择器（至少提供一项，且所有提供的字段必须在作用域根下校验一致）：
   - `target_agent_id`：worker 或 peer lane 标识；
-  - `request_id`：协作 mailbox 请求标识；
-  - `todo_id`：关联的 LoopX Todo 标识；
-  - `session_ref`：从投影或本地绑定中取得的不透明公共安全会话句柄。
+  - `binding_ref`：由 `locate` 返回的经核验不透明工作绑定句柄，用于在后续读取与回执之间锁定同一份 `(target_agent_id, session_ref, session_generation, request_id, request_revision, turn_id, attempt_id)` 关联关系；
+  - `session_ref`：从投影或本地绑定中取得的不透明公共安全会话句柄；
+  - `session_generation`：区分同一逻辑 worker 在重启或会话交接前后的原生会话代次（整数或不透明代次标记）；
+  - `request_id` 与可选 `request_revision`：协作请求标识及其修订版本；
+  - `turn_id` 与可选 `attempt_id`：受管 LoopX Turn 与具体执行尝试标识；
+  - `todo_id`：关联的 LoopX Todo 标识。
+
+贯穿 `locate`、续读请求与 `receipt` 的精确工作绑定一致性：
+
+1. `locate` 在精确的 Goal 生命周期与 `target_agent_id` 下解析既有 host/Core 会话与工作尝试绑定，按每一条独立的 `(session_ref, session_generation, request_revision/turn_id/attempt_id)` 谱系返回对应的 `binding_ref` 以及 host 实测运行事实（`provider_id`、`model`、`workspace_ref`、`observed_at`、`host_observed_state`）。
+2. 后续的 `timeline`、`search`、`read_slice` 及分页续读调用必须携带（或唯一解析到）该经核验的 `binding_ref`（或匹配的 `session_ref` + `session_generation`）；`worker_session_retrieval_context_v0` 与 `worker_session_retrieval_receipt_v0` 都必须回显同一组经核验的工作绑定字段，使调用方与验收方在 worker 重启进入新代次后仍能将证据精确归因到原始 `request_revision`、`turn_id`、`attempt_id` 与 `session_generation`。
+3. 当可选或旧版 provider 对历史记录无法恢复完整的 `request_revision` 或 `attempt_id` 谱系时，必须保留已知字段并将未核验字段留空/省略（严禁凭名称或最近时间戳猜测），同时将 `coverage_state` 降级为 `partial` 或 `stale_index` 并附带明确的 `RetrievalReasonCode`。
 
 类型化边界校验规则（失败即封闭拒绝，返回 `status=scope_rejected`）：
 
 - 缺少作用域根、缺少 `caller_agent_id` 或目标选择器全为空时，封闭拒绝（`reason_code=missing_scope`）。
-- 选择器之间存在跨 Goal 或跨单元不一致时，在调用任何 provider 之前封闭拒绝（`reason_code=cross_scope_mismatch`）。
-- 路径形态或凭据形态的 `session_ref`（含路径分隔符、`..` 目录穿越段、带敏感参数的 URL 或内联凭据特征）在结构校验阶段直接拒绝（`reason_code=invalid_session_ref`）。
+- 选择器之间存在跨 Goal、跨单元或跨会话代次不一致（包括续读游标内嵌的 `binding_ref` 或 `session_generation` 与当前请求作用域不一致）时，在调用任何 provider 之前封闭拒绝（`reason_code=cross_scope_mismatch`）。
+- 路径形态或凭据形态的 `session_ref` / `binding_ref`（含路径分隔符、`..` 目录穿越段、带敏感参数的 URL 或内联凭据特征）在结构校验阶段直接拒绝（`reason_code=invalid_session_ref`）。
 
 #### 2. 封闭类型化枚举
 
@@ -140,10 +149,10 @@ flowchart LR
 
 | 操作 | 用途 | 关键输入 | 有界输出形态 |
 | --- | --- | --- | --- |
-| `locate` | 在读取正文前先发现绑定、代次、来源类别与 host 实测状态 | 作用域 | 候选绑定描述符（`session_ref`、`role`、`source_class`、`host_observed_state`、`coverage_state`、`uncertainty_reason`） |
-| `timeline` | 在展开细节前先查看 Turn 与步骤骨架 | 作用域 + `limit`（封顶）+ 可选 `since`/`until` | 有序紧凑条目：`turn_index`、`event_ref`、`event_kind`、`status`、`duration_ms`、`compact_summary` |
-| `search` | 在作用域内定位工具报错、产物或结论片段 | 作用域 + `query` + 可选 `event_kinds[]` + `limit` + `max_chars_per_hit` | 有界摘要：`event_ref`、`turn_index`、`event_kind`、`source_class`、`snippet`、`score_bucket` |
-| `read_slice` | 围绕已定位事件展开有界上下文窗口 | 作用域 + `event_ref`（或有界 `turn_range`）+ `window_before`/`window_after` + `max_chars` | 严格受 `max_chars` 封顶并已脱敏的有序窗口切片 + 续读游标 |
+| `locate` | 在读取正文前先发现经核验的工作绑定、会话代次、工作谱系、来源类别与 host 实测状态 | 作用域（`goal_id`/`unit_scope_id`、`caller_agent_id`、目标选择器） | 候选绑定描述符（`binding_ref`、`session_ref`、`session_generation`、`request_id`、`request_revision`、`turn_id`、`attempt_id`、`role`、`provider_model`、`workspace_ref`、`observed_at`、`source_class`、`host_observed_state`、`coverage_state`、`uncertainty_reason`） |
+| `timeline` | 在展开细节前先查看指定经核验绑定的 Turn 与步骤骨架 | 作用域（由 `binding_ref` 或 `session_ref` + `session_generation` 锁定）+ `limit`（封顶）+ 可选 `cursor`/`since`/`until` | 回显 `work_binding` + 有序紧凑条目（`turn_index`、`turn_id`、`event_ref`、`event_kind`、`status`、`duration_ms`、`compact_summary`）+ 绑定锁定的 `next_cursor` |
+| `search` | 在经核验绑定或受限 worker 范围内定位工具报错、产物或结论片段 | 作用域 + `query` + 可选 facets/`event_kinds[]` + `limit` + `max_chars_per_hit` | 回显 `work_binding` + 有界摘要（`binding_ref`、`event_ref`、`turn_index`、`turn_id`、`event_kind`、`source_class`、`snippet`、`score_bucket`） |
+| `read_slice` | 围绕已定位事件展开有界上下文窗口并确定性翻页 | 作用域（由 `binding_ref` 锁定）+ `event_ref` + `offset`/`cursor` + `max_chars` | 回显 `work_binding` + 严格受 `max_chars` 封顶并已脱敏的有序窗口切片 + 绑定锁定的续读游标（`next_offset` / `next_cursor`） |
 
 #### 4. 双输出面契约
 
@@ -165,12 +174,20 @@ flowchart LR
     "caller_agent_id": "peer-coordinator",
     "target_agent_id": "worker-alpha",
     "todo_id": "todo_123",
-    "session_ref": "sess_opaque_9f2a"
+    "binding_ref": "bind_opaque_4c1e",
+    "session_ref": "sess_opaque_9f2a",
+    "session_generation": 2,
+    "request_id": "req_07",
+    "request_revision": 1,
+    "turn_id": "turn_04",
+    "attempt_id": "att_02"
   },
   "hits": [
     {
+      "binding_ref": "bind_opaque_4c1e",
       "event_ref": "evt_0042",
       "turn_index": 4,
+      "turn_id": "turn_04",
       "event_kind": "tool_error",
       "snippet": "Validation command exited with code 2 while parsing fixture header.",
       "truncated": false
@@ -196,7 +213,13 @@ flowchart LR
   "target_refs": {
     "target_agent_id": "worker-alpha",
     "todo_id": "todo_123",
-    "session_ref": "sess_opaque_9f2a"
+    "binding_ref": "bind_opaque_4c1e",
+    "session_ref": "sess_opaque_9f2a",
+    "session_generation": 2,
+    "request_id": "req_07",
+    "request_revision": 1,
+    "turn_id": "turn_04",
+    "attempt_id": "att_02"
   },
   "result_count": 1,
   "truncated": false,
@@ -271,11 +294,11 @@ loopx --format json worker-session-retrieval read-slice \
 - **作用域与权限校验失败必须封闭拒绝**，严禁进入 provider。
 - **Provider 临时故障、索引缺失或超时必须开放降级**（`status=degraded` 或 `provider_unavailable`，`coverage_state=provider_unavailable` 或 `stale_index`，空命中），确保基础协作与已准入执行永不等待历史索引。
 
-三种候选 provider profile（核心契约不对任一实现设特权）：
+三种候选 provider profile（核心契约不对任一实现设特权，且**同一 `(scope, source_class)` 路由下至多激活一个历史索引 provider**，避免两套检索规则在同一查询上并行竞争）：
 
-1. **Workbench daemon / SQLite FTS profile**：封装 daemon 的单元作用域会话存储与 `loopx-context history` / SQLite FTS 索引（`local_indexed_history` + `live_host_observation`），且不将 socket 凭据写入 LoopX 状态。
-2. **Host session 适配器 profile**：解析按 `(goal_id, agent_id, todo_id)` 键控的本地会话绑定，返回有界、脱敏片段（`live_host_observation`），不在公开输出中暴露本地路径。
-3. **可选历史召回 profile（如 Obelisk / OpenViking）**：严格归入 `external_historical_recall`，并遵守 [`obelisk-session-evidence-provider-v0.zh-CN.md`](obelisk-session-evidence-provider-v0.zh-CN.md) 与 [`openviking_session_memory_adapter_v0`](../../reference/protocols/openviking-session-memory-adapter-v0.md) 的独立开关与鉴权边界。
+1. **Workbench daemon / SQLite profile**：封装 daemon 显式 opt-in 的单元作用域会话存储、增量序号水位与中英文 gram 索引（`local_indexed_history` + `live_host_observation`），不将 socket 凭据写入 LoopX 状态，且在未显式启用前保持既有 SQLite schema 原样不变。
+2. **Host session 适配器 profile**：解析按 `(goal_id, agent_id, todo_id, binding_ref)` 键控的本地会话绑定，返回有界、脱敏片段（`live_host_observation`），不在公开输出中暴露本地路径。
+3. **独立进程历史召回 profile（如 `packages/loopx-obelisk` / OpenViking）**：可作为 `local_indexed_history` 或 `external_historical_recall` 来源类的 `SessionRetrievalProvider` 接入，但必须严格通过**独立进程 CLI/协议边界**调用（严禁将 AGPL-3.0 代码 vendor 进 LoopX，遵守 [`obelisk-session-evidence-provider-v0.zh-CN.md`](obelisk-session-evidence-provider-v0.zh-CN.md) §3 与 [`openviking_session_memory_adapter_v0`](../../reference/protocols/openviking-session-memory-adapter-v0.md)），并在返回命中前执行相同的 `worker_session_scope_v0` 工作绑定校验与输出字符预算封顶。
 
 ## 6. 备选方案与设计取舍
 
@@ -304,6 +327,7 @@ loopx --format json worker-session-retrieval read-slice \
 | Preview-first 门禁 | 未带 `--execute` 调用 `search` 的 CLI/单元测试 | `status=preview`、`reason_code=preview_only`、`provider_call_count=0` | 不验证真实 host daemon 输出格式 |
 | 封闭拒绝作用域与句柄校验 | 跨 Goal `todo_id`、缺失 scope、路径/凭据形态 `session_ref` 的负向测试 | 返回精确 `RetrievalReasonCode` 的 `scope_rejected`，零 provider 调用 | 作用域成员关系来自测试 fixture |
 | 显式 `locate` 不确定性 | `multiple_bindings`、目标缺失、目标不可读负向测试 | 返回精确类型化不确定性，禁止按时间戳猜测 | 不证明未接入 host 的活性探测 |
+| 跨会话代次精确工作绑定接续 | Worker 从 `session_generation=1`（`request_revision=1`、`turn_01`、`att_01`）重启至 `session_generation=2`（`att_02`）；调用方执行 `locate` 后对代次 1 分页执行 `read_slice`/`timeline` 并核对 `receipt.target_refs` | `locate` 返回区分代次的 `binding_ref` 并保留 `request_revision`/`turn_id`/`attempt_id`/`session_generation`；续读稳定锁定代次 1；跨代游标混用封闭拒绝（`cross_scope_mismatch`）；旧数据源缺失谱系字段时显式降级为 `coverage_state=partial` | 依赖 host/Core binding owner 记录尝试与代次元数据 |
 | Provider 故障开放降级 | 模拟 provider 超时 / 不可用错误 | `status=degraded` 或 `provider_unavailable`，显式 `coverage_state`，`spends_quota=false`，不产生 user gate | 不测量生产环境长尾延迟 |
 | 脱敏与预算封顶 | 超大输出、含凭据与绝对路径的变异/负向测试 | 严格截断至 `max_chars`，敏感内容剥离，填充 `redaction_categories`，回执干净 | 结构化脱敏依赖 provider 按原始边界提交 |
 | 非权威建议性边界 | 校验 `replaces_independent_validator=false` 与 M7 结算测试 | 检索结果绝不能满足 Turn 验证或 Todo 完成 | 端到端收益需在 §11 M2 独立验证 |
@@ -311,8 +335,9 @@ loopx --format json worker-session-retrieval read-slice \
 
 ## 10. 运行契约
 
-- **受控成本与延迟：** 检索绝不在每轮 Turn 触发全历史扫描；provider 上报 `latency_ms`，并强制执行 `limit`、`max_chars` 与硬超时。
-- **显式覆盖度降级：** 索引过期或来源被撤销时必须上报 `coverage_state=stale_index` 或 `unauthorized_source`，禁止用 `no_matches` 掩盖未覆盖事实。
+- **受控输入扫描与输出预算：** 检索在 warm 查询上绝不能全量重扫历史原始事件，也不得注入无上限的整条消息命中（例如 Obelisk `#39`/`#46` 的公开会话检索评测表明，单次返回 25–51k 字符的整条原始消息会使重试表现退化回无记忆基线）。Provider 必须将 `after_seq` 水位与单次事件扫描预算下推至存储层，在物化记录前先按索引候选集过滤，触及输入扫描上限时显式返回 `coverage_state=partial` 与续读信息，排除超大原始输出转储并折叠重复报错风暴，同时强制执行紧凑输出上限（如单条命中约 420 字符、单次搜索约 3.4k 字符、`read_slice` 默认 2k / 上限 8k 字符）。
+- **默认关闭的存储零侵入：** 未显式启用前，provider 不得创建派生索引表、修改既有 host/Workbench SQLite schema，也不得注入主控提示词。
+- **显式覆盖度降级与调用采纳率（uptake）度量：** 索引过期、积压未索引或历史谱系字段缺失时，必须上报 `coverage_state=partial`、`stale_index` 或 `unauthorized_source`，禁止用 `no_matches` 掩盖未覆盖事实。Milestone M2 端到端评估除重复死路率与 token/调用成本外，还须度量调用方的**主动检索率（uptake rate）**。
 - **只读诊断：** 未来 Milestone M1 provider 必须提供无副作用的 `doctor` 检查，验证连通性与作用域隔离而不修改会话或消耗 quota。
 
 ## 11. 规范性交付计划
