@@ -2,6 +2,7 @@ import { lstat, open } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, normalize } from 'node:path';
 import type { AgentAdapter } from './adapters/types.js';
 import { goalClues, lastGoal, readSessionEnds } from './session-classify.js';
+import { sanitizeSessionTitle } from './session-title.js';
 
 /** What makes a native session a LoopX Goal session, and how that was found out. */
 export interface SessionLoopx {
@@ -19,6 +20,7 @@ export interface SessionLoopx {
 }
 
 const LOOPX_CLEARED = Symbol('sessionLoopxCleared');
+const INTERNAL_MANAGER_SESSION = Symbol('internalManagerSession');
 
 /** Whether a scan positively established that `session` carries no LoopX Goal clue (full transcript read or manager workspace). */
 export function isSessionLoopxCleared(session: object): boolean {
@@ -33,8 +35,21 @@ function setSessionLoopxCleared(session: object, cleared: boolean): void {
   }
 }
 
+/** Whether `session` originated inside a verified Core internal `manager-workspaces` directory. */
+export function isInternalManagerSession(session: object): boolean {
+  return Boolean((session as Record<symbol, unknown>)[INTERNAL_MANAGER_SESSION]);
+}
+
+export function setInternalManagerSession(session: object, internal: boolean): void {
+  if (internal) {
+    Object.defineProperty(session, INTERNAL_MANAGER_SESSION, { value: true, configurable: true, enumerable: false });
+  } else {
+    delete (session as Record<symbol, unknown>)[INTERNAL_MANAGER_SESSION];
+  }
+}
+
 /** Match the workspace created by Core's manager_workspace, including its generated ownership marker. */
-async function managedManagerWorkspace(cwd: string): Promise<boolean> {
+export async function isManagedManagerWorkspace(cwd: string): Promise<boolean> {
   if (!isAbsolute(cwd)) return false;
   const workspace = normalize(cwd).replace(/[\\/]$/, '');
   const parent = dirname(workspace);
@@ -75,6 +90,7 @@ interface Read {
   clue: { goalId: string; kind: 'bootstrap' | 'activation'; all: string[] } | null;
   coreSessionIds: string[];
   cleared: boolean;
+  managerWorkspace: boolean;
 }
 
 /**
@@ -87,7 +103,7 @@ export class SessionEnricher {
 
   constructor(private readonly loopx: LoopxLookup | null, private readonly concurrency = 4) {}
 
-  async enrich(agent: string, adapter: AgentAdapter, sessions: Array<{ sessionId: string; cwd: string; updatedAt: string | null; origin?: 'app' | 'cli' | null; loopx?: SessionLoopx }>): Promise<void> {
+  async enrich(agent: string, adapter: AgentAdapter, sessions: Array<{ sessionId: string; cwd: string; title?: string; updatedAt: string | null; origin?: 'app' | 'cli' | null; loopx?: SessionLoopx }>): Promise<void> {
     const pending = sessions.filter((s) => this.reads.get(`${agent}/${s.sessionId}`)?.updatedAt !== s.updatedAt || !this.reads.has(`${agent}/${s.sessionId}`));
     const queue = [...pending];
     await Promise.all(Array.from({ length: Math.min(this.concurrency, queue.length) }, async () => {
@@ -112,7 +128,11 @@ export class SessionEnricher {
       session.origin = read?.origin ?? null;
       delete session.loopx;
       setSessionLoopxCleared(session, false);
-      if (!this.loopx) continue;
+      setInternalManagerSession(session, Boolean(read?.managerWorkspace));
+      if (!this.loopx) {
+        if (typeof session.title === 'string') session.title = sanitizeSessionTitle(session.title);
+        continue;
+      }
       // Core-owned managed_runtime upstream sessions belong exclusively to Core;
       // never tag them for Workbench auto-import (would create a dual writer).
       const lookupIds = [session.sessionId, ...(read?.coreSessionIds ?? [])];
@@ -126,11 +146,15 @@ export class SessionEnricher {
       const goalId = bound?.goalId ?? clue?.goalId;
       if (!goalId) {
         if (read?.cleared) setSessionLoopxCleared(session, true);
+        if (typeof session.title === 'string') session.title = sanitizeSessionTitle(session.title);
         continue;
       }
       const found = await goal(goalId);
       // A core that cannot be asked proves nothing about the Goal, so the session is left plain until it can.
-      if (found === null && !bound) continue;
+      if (found === null && !bound) {
+        if (typeof session.title === 'string') session.title = sanitizeSessionTitle(session.title, { goalId });
+        continue;
+      }
       const missing = found === 'missing';
       session.loopx = {
         goalId,
@@ -140,6 +164,12 @@ export class SessionEnricher {
         source: bound ? bound.hostSurface : clue!.kind,
         ...(!bound && clue!.all.length > 1 ? { goals: clue!.all } : {}),
       };
+      if (typeof session.title === 'string') {
+        session.title = sanitizeSessionTitle(session.title, {
+          goalTitle: session.loopx.goalTitle,
+          goalId: session.loopx.goalId,
+        });
+      }
     }
     // A session that is no longer listed would be read again if it came back; one that is gone is forgotten.
     const listed = new Set(sessions.map((s) => `${agent}/${s.sessionId}`));
@@ -147,22 +177,23 @@ export class SessionEnricher {
   }
 
   private async read(adapter: AgentAdapter, session: { sessionId: string; cwd: string; updatedAt: string | null }): Promise<Read> {
-    const managerWorkspace = await managedManagerWorkspace(session.cwd);
-    const none: Read = { updatedAt: session.updatedAt, origin: null, clue: null, coreSessionIds: [], cleared: managerWorkspace };
+    const managerWorkspace = await isManagedManagerWorkspace(session.cwd);
+    const none: Read = { updatedAt: session.updatedAt, origin: null, clue: null, coreSessionIds: [], cleared: managerWorkspace, managerWorkspace };
     try {
       const location = await adapter.sessionLocation?.(session.sessionId, session.cwd);
       const coreSessionIds = Array.isArray(location?.coreSessionIds)
         ? location.coreSessionIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
         : [];
+      const locationOrigin = location?.origin ?? null;
       const bridgeHint = location?.loopxGoalHint && !managerWorkspace
         ? { goalId: location.loopxGoalHint.goalId, kind: location.loopxGoalHint.kind, all: [location.loopxGoalHint.goalId] }
         : null;
       if (!location?.sessionPath) {
-        return { ...none, coreSessionIds, clue: bridgeHint, cleared: managerWorkspace && !bridgeHint };
+        return { ...none, origin: locationOrigin, coreSessionIds, clue: bridgeHint, cleared: managerWorkspace && !bridgeHint };
       }
       const ends = await readSessionEnds(location.sessionPath);
-      if (!ends) return { ...none, coreSessionIds, clue: bridgeHint, cleared: false };
-      const origin = adapter.sessionOrigin?.(ends.firstLine) ?? null;
+      if (!ends) return { ...none, origin: locationOrigin, coreSessionIds, clue: bridgeHint, cleared: false };
+      const origin = adapter.sessionOrigin?.(ends.firstLine) ?? locationOrigin;
       if (managerWorkspace) return { ...none, origin, coreSessionIds };
       const { clues, understood } = goalClues(ends.text);
       const clue = lastGoal(clues) ?? bridgeHint;

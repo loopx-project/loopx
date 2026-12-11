@@ -1,16 +1,10 @@
 import { execFile } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { pathToFileURL } from "node:url";
 
-const { runtime, python, repository, commit, manifest, guard, sample, input } =
+const { operatorModule, python, repository, commit, manifest, guard, sample, input } =
   JSON.parse(readFileSync(0, "utf8"));
-const { runDomainPackOperator } = await import(
-  pathToFileURL(join(runtime, "control_plane/verify_tree/domain_pack_validation.ts")).href
-);
-const { validateDomainPackManifest } = await import(
-  pathToFileURL(join(runtime, "control_plane/domain_pack/manifest.ts")).href
-);
+const { runDomainPackOperator, validateDomainPackManifest } = await import(operatorModule);
 
 const invariant = manifest.title;
 const tree = {
