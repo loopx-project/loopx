@@ -73,7 +73,7 @@ The same contract is reachable at three layers, and the layers must agree:
 
 | Layer | LoopX surface | What it may answer |
 | --- | --- | --- |
-| Typed state and commands | `shared-goal-alignment`, `agent-context`, `agent-capabilities`, `manager-inbox`, `todo`, `chat` | the durable facts, and the governed writes |
+| Typed state and commands | `shared-goal-alignment` (incl. opt-in `--include-titles`), `agent-context`, `agent-capabilities`, `manager-inbox` (with read-only `sibling_peer_signal`), `todo`, `chat` | the durable facts, work-overlap / sibling-lease awareness, and the governed writes |
 | In-space skill | the shipped manager and peer guidance an Agent loads while it runs | how an Agent inside the space asks |
 | Provider surface | a host integration or extension that owns live presence | live presence and bounded output, and nothing else |
 

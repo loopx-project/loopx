@@ -133,6 +133,27 @@ After independently handling the request, the receiver uses the existing
 [context delivery](../../loopx/capabilities/manager_context/README.md).
 These commands do not themselves prove the research or engineering result.
 
+### Multi-LoopX layered peer awareness and optional pull
+
+When `>= 2` registered Agents share a Goal, LoopX avoids both blind duplicate edits
+and per-Turn context bloat by separating thin existence signals from on-demand pull
+([coordination RFC](../architecture/rfcs/goal-oriented-multi-agent-coordination-v0.md)):
+
+- **Canonical optional pull (`loopx shared-goal-alignment --goal-id GOAL --agent-id AGENT [--include-titles]`):**
+  computes `peer_frontiers` (adding path-redacted `compact_title` only when `--include-titles`
+  is requested, keeping default output at `0 B` extra) and `collaboration_opportunities`
+  (`shared_target_collision_risk`, `peer_verification_needed`, `peer_unleased_lane_attention`,
+  `shared_domain_synergy`) from one TypeScript canonical snapshot.
+- **Recurring heartbeat delta (`loopx quota should-run` -> `peer_digest_v0`, `<= 300 B`):**
+  surfaces only unseen `opportunity_id`s relative to the recipient's cursor (`0 B` when unchanged).
+- **Direct steering ingress (`<= 600 B`) vs. Peer Inbox 1-line signal (`<= 240 B`):**
+  unstructured steering routes that bypass `quota should-run` (Lark `@mention` steering and bound
+  Goal Topic worker sessions) inline Top-4 active-leased/high-priority sibling Todos (deduplicated
+  by `basis_digest` within the same active Turn and degrading fail-open on Todo authority outages),
+  whereas `manager-inbox read` attaches only a compact `sibling_peer_signal` count and signpost so
+  receivers pull `--include-titles` on demand before claiming or creating overlapping work. Single-agent
+  Goals incur `0 B` across all three layers.
+
 ### Compatibility and limits
 
 This intentionally adds scoped evidence and handoff to ordinary local Goal Chat;
