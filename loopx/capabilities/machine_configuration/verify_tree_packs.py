@@ -408,12 +408,23 @@ def _sha256_bytes_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _compute_v2_manifest_sha256(
+def _derive_v2_suite_id(path: Path) -> str:
+    stem = path.stem
+    derived = stem
+    if derived.startswith("test_nextgen_"):
+        derived = derived[len("test_nextgen_") :]
+    elif derived.startswith("test_"):
+        derived = derived[len("test_") :]
+    if derived.endswith("_tree") and len(derived) > len("_tree"):
+        derived = derived[: -len("_tree")]
+    return derived or stem
+
+
+def _discover_v2_pack_tree(
     *,
     pack_dir: Path,
-    raw_manifest_sha: str,
     parsed: Mapping[str, Any],
-) -> str | None:
+) -> tuple[str, list[tuple[str, str, int]], list[tuple[str, str]], list[tuple[str, str]]] | None:
     if "suites" in parsed:
         return None
     discovery = parsed.get("suite_discovery")
@@ -438,7 +449,7 @@ def _compute_v2_manifest_sha256(
     if not discovery_abs.is_dir() or not _is_strictly_inside(discovery_real, pack_dir_real):
         return None
 
-    suites: list[tuple[str, str]] = []
+    suites: list[tuple[str, str, int]] = []
     helpers: list[tuple[str, str]] = []
     artifacts: list[tuple[str, str]] = []
     visited_dirs: set[Path] = set()
@@ -481,13 +492,15 @@ def _compute_v2_manifest_sha256(
             if name.endswith(".py"):
                 rel_posix = entry.relative_to(pack_dir).as_posix()
                 try:
-                    file_sha = _sha256_bytes_file(entry)
+                    raw_bytes = entry.read_bytes()
                 except OSError:
                     return None
+                file_sha = hashlib.sha256(raw_bytes).hexdigest()
                 if name.startswith("_"):
                     helpers.append((rel_posix, file_sha))
                 elif pattern_re.fullmatch(name) is not None:
-                    suites.append((rel_posix, file_sha))
+                    line_count = raw_bytes.count(b"\n") + (1 if raw_bytes and not raw_bytes.endswith(b"\n") else 0)
+                    suites.append((rel_posix, file_sha, line_count))
                 else:
                     return None
 
@@ -524,10 +537,23 @@ def _compute_v2_manifest_sha256(
                 return None
             artifacts.append((art_rel, actual_art_sha))
 
+    return dir_rel, suites, helpers, artifacts
+
+
+def _compute_v2_manifest_sha256(
+    *,
+    pack_dir: Path,
+    raw_manifest_sha: str,
+    parsed: Mapping[str, Any],
+) -> str | None:
+    discovered = _discover_v2_pack_tree(pack_dir=pack_dir, parsed=parsed)
+    if discovered is None:
+        return None
+    _dir_rel, suites, helpers, artifacts = discovered
     canonical_lines = [
         _MANIFEST_V2_SCHEMA_VERSION,
         f"manifest\t{raw_manifest_sha}",
-        *[f"suite\t{rel}\t{sha}" for rel, sha in sorted(suites, key=lambda item: item[0])],
+        *[f"suite\t{rel}\t{sha}" for rel, sha, _lines in sorted(suites, key=lambda item: item[0])],
         *[f"helper\t{rel}\t{sha}" for rel, sha in sorted(helpers, key=lambda item: item[0])],
         *[f"artifact\t{rel}\t{sha}" for rel, sha in sorted(artifacts, key=lambda item: item[0])],
     ]
@@ -899,12 +925,45 @@ def _read_pack_manifest_tree(
         if isinstance(manifest.get("description"), str) and manifest["description"].strip()
         else None
     )
+    pack_root = local_dir / "packs" / pack_id
+    if manifest.get("schema_version") == _MANIFEST_V2_SCHEMA_VERSION:
+        if manifest.get("pack_id") != pack_id:
+            return description, [], 0
+        raw_tier = str(manifest.get("tier") or "").strip()
+        if not raw_tier:
+            return description, [], 0
+        discovered = _discover_v2_pack_tree(pack_dir=pack_root, parsed=manifest)
+        if discovered is None:
+            return description, [], 0
+        dir_rel, v2_suites, _helpers, _artifacts = discovered
+        dir_prefix = f"{dir_rel}/"
+        suites_v2: list[dict[str, Any]] = []
+        for rel_posix, file_sha, line_count in sorted(v2_suites, key=lambda item: item[0])[:256]:
+            sub_rel = rel_posix[len(dir_prefix) :] if rel_posix.startswith(dir_prefix) else rel_posix
+            sub_parts = sub_rel.split("/")
+            domain = (
+                "/".join(sub_parts[:-1])[:64]
+                if len(sub_parts) > 1 and sub_parts[0]
+                else (raw_tier[:64] or "general")
+            )
+            suite_id = _derive_v2_suite_id(Path(rel_posix))
+            suites_v2.append(
+                {
+                    "id": suite_id[:128],
+                    "domain": domain,
+                    "path": rel_posix,
+                    "sha256_short": file_sha[:12],
+                    "lines": line_count,
+                    "sha256_verified": True,
+                }
+            )
+        return description, suites_v2, len(suites_v2)
+
     raw_suites = manifest.get("suites")
     if not isinstance(raw_suites, list):
         return description, [], 0
     suites: list[dict[str, Any]] = []
     verified_count = 0
-    pack_root = local_dir / "packs" / pack_id
     for item in raw_suites[:128]:
         if not isinstance(item, Mapping):
             continue
@@ -1129,10 +1188,10 @@ def bind_mounted_verify_tree_packs_to_goal(
     operation_id: str,
 ) -> dict[str, Any]:
     """Bind all mounted external L2/L3 VerifyTree packs as Tier-3 GateNodes on the Goal's AcceptanceTree."""
+    from ...agent_registry import load_goal_from_registry
     from ...control_plane.goals.acceptance import (
         goal_acceptance_route,
         inspect_goal_acceptance,
-        load_goal_from_registry,
         mutate_goal_acceptance_tree,
         public_goal_acceptance,
     )
@@ -1242,7 +1301,7 @@ def _run_mounted_external_pack_attestation(
     pack_id: str,
     core_repo_root: Path,
     suite: str | None = None,
-    timeout_seconds: float = 180.0,
+    timeout_seconds: float = 1200.0,
 ) -> dict[str, Any]:
     """Invoke ``scripts/run_verify_tree_pack.py`` and return its public-safe attestation receipt."""
     import sys
@@ -1305,10 +1364,10 @@ def run_goal_acceptance_tree(
     """
     import shutil
 
+    from ...agent_registry import load_goal_from_registry
     from ...control_plane.goals.acceptance import (
         goal_acceptance_route,
         inspect_goal_acceptance,
-        load_goal_from_registry,
         mutate_goal_acceptance_tree,
         public_goal_acceptance,
     )
@@ -1351,10 +1410,11 @@ def run_goal_acceptance_tree(
         raise ValueError("Acceptance changed; reload the current provider_revision before running run-tree")
 
     contract = basis.get("goal_acceptance_contract")
-    raw_tree = contract.get("acceptance_tree") if isinstance(contract, Mapping) else None
-    auto_bootstrap = not isinstance(raw_tree, Mapping)
+    basis_tree = contract.get("acceptance_tree") if isinstance(contract, Mapping) else None
+    auto_bootstrap = not isinstance(basis_tree, Mapping)
+    resolved_tree: Mapping[str, Any]
 
-    if auto_bootstrap:
+    if not isinstance(basis_tree, Mapping):
         planned = mutate_goal_acceptance_tree(
             **route,
             agent_id=agent_id,
@@ -1365,12 +1425,14 @@ def run_goal_acceptance_tree(
             execute=False,
         )
         planned_contract = planned.get("goal_acceptance_contract")
-        raw_tree = planned_contract.get("acceptance_tree") if isinstance(planned_contract, Mapping) else None
-        if not isinstance(raw_tree, Mapping):
+        planned_tree = planned_contract.get("acceptance_tree") if isinstance(planned_contract, Mapping) else None
+        if not isinstance(planned_tree, Mapping):
             raise RuntimeError("Failed to materialize cold-start AcceptanceTree plan")
+        resolved_tree = planned_tree
         expected_tree_digest = None
     else:
-        expected_tree_digest = str(raw_tree.get("digest") or "")
+        resolved_tree = basis_tree
+        expected_tree_digest = str(resolved_tree.get("digest") or "")
 
     raw_cand = opts.get("candidate_ref")
     if isinstance(raw_cand, str) and raw_cand.strip():
@@ -1384,7 +1446,7 @@ def run_goal_acceptance_tree(
     run_mounted = bool(opts.get("run_mounted_packs")) or bool(req_pack_ids)
     suite_filter = str(opts["suite"]).strip() if isinstance(opts.get("suite"), str) and opts["suite"].strip() else None
 
-    tree_gates = [g for g in (raw_tree.get("gates") or []) if isinstance(g, Mapping)]
+    tree_gates = [g for g in (resolved_tree.get("gates") or []) if isinstance(g, Mapping)]
     bound_pack_ids = [
         str(g["external_pack_id"])
         for g in tree_gates
@@ -1422,7 +1484,7 @@ def run_goal_acceptance_tree(
         ]
         planned_metrics = [
             str(m["id"])
-            for m in (raw_tree.get("metrics") or [])
+            for m in (resolved_tree.get("metrics") or [])
             if isinstance(m, Mapping)
             and (metric_filter is None or str(m.get("id")) in metric_filter)
             and m.get("measure_argv") is not None
@@ -1446,7 +1508,7 @@ def run_goal_acceptance_tree(
         raise RuntimeError("Node.js runtime is required to execute AcceptanceTree leaves")
     runner_ts = Path(__file__).resolve().parents[2] / "control_plane" / "goals" / "acceptance_tree_runner.ts"
     runner_input: dict[str, Any] = {
-        "tree": dict(raw_tree),
+        "tree": dict(resolved_tree),
         "workspace_root": str(workspace_root),
         "baseline_workspace_root": baseline_workspace_root,
         "candidate_ref": candidate_ref,

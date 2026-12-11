@@ -571,6 +571,103 @@ def test_mounted_verify_tree_explorer_and_goal_pack_binding_redact_local_paths(t
     }
     assert bound_gate_packs == {"ext-core-deep", "ext-held-out-bench"}
 
+    # Verify v2 directory-discovery (`domain_verify_tree_pack_manifest_v2`) pack explorer parity & boundary safety
+    v2_repo = tmp_path / "private-v2-trees"
+    for pid, tier, sub_dir, s_name in (
+        ("v2-core-deep", "L2_private_deep", "suites/control_plane", "test_nextgen_lease_fencing_tree.py"),
+        ("v2-held-out-eval", "L3_held_out", "suites", "test_held_out_eval_tree.py"),
+        ("v2-held-out-bench", "L3_held_out", "suites", "test_held_out_bench_tree.py"),
+    ):
+        p_root = v2_repo / "packs" / pid
+        s_dir = p_root / sub_dir
+        s_dir.mkdir(parents=True)
+        (s_dir / "_helpers.py").write_text("HELPER = 1\n", encoding="utf-8")
+        (s_dir / s_name).write_text("def test_v2_leaf():\n    assert True\n", encoding="utf-8")
+        (p_root / "manifest.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": "domain_verify_tree_pack_manifest_v2",
+                    "pack_id": pid,
+                    "tier": tier,
+                    "description": f"{pid} v2 directory pack",
+                    "suite_discovery": {"dir": "suites", "pattern": "test_*.py"},
+                }
+            ),
+            encoding="utf-8",
+        )
+    subprocess.run(["git", "init", "-q"], cwd=v2_repo, check=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=v2_repo, check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=v2_repo, check=True)
+    subprocess.run(["git", "add", "."], cwd=v2_repo, check=True)
+    subprocess.run(["git", "commit", "-qm", "init v2 packs"], cwd=v2_repo, check=True)
+
+    mc_v2 = tmp_path / "mc_v2.json"
+    mc_v2.write_text(
+        json.dumps(
+            {
+                "schema_version": "verify_tree_packs_machine_configuration_v0",
+                "packs": [
+                    {
+                        "pack_id": "v2-core-deep",
+                        "repository": "example-org/private-v2-trees",
+                        "local_path": str(v2_repo),
+                        "access_mode": "read_write_pr",
+                        "tiers": ["L2_private_deep"],
+                    },
+                    {
+                        "pack_id": "v2-held-out-eval",
+                        "repository": "example-org/private-v2-trees",
+                        "local_path": str(v2_repo),
+                        "access_mode": "read_write_pr",
+                        "tiers": ["L3_held_out"],
+                    },
+                    {
+                        "pack_id": "v2-held-out-bench",
+                        "repository": "example-org/private-v2-trees",
+                        "local_path": str(v2_repo),
+                        "access_mode": "read_write_pr",
+                        "tiers": ["L3_held_out"],
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    code, prev_v2 = _run_cli(
+        repo_root, home, *base_opts, "machine-config", "preview",
+        "--namespace", "verify_tree_packs", "--config-json", str(mc_v2),
+    )
+    assert code == 0, prev_v2
+    code, app_v2 = _run_cli(
+        repo_root, home, *base_opts, "machine-config", "apply",
+        "--namespace", "verify_tree_packs", "--config-json", str(mc_v2),
+        "--expected-plan-revision", str(prev_v2["plan_revision"]), "--execute",
+    )
+    assert code == 0, app_v2
+
+    exp_v2 = build_mounted_verify_tree_explorer(runtime, repo_root=project, include_local_suites=True)
+    assert str(tmp_path) not in json.dumps(exp_v2)
+    assert exp_v2["total_external_packs"] == 3
+    assert exp_v2["total_external_suites"] == 3
+    by_pid = {p["pack_id"]: p for p in exp_v2["external_packs"]}
+    assert by_pid["v2-core-deep"]["suite_count"] == 1
+    assert by_pid["v2-core-deep"]["verified_suite_count"] == 1
+    assert by_pid["v2-core-deep"]["suites"][0]["id"] == "lease_fencing"
+    assert by_pid["v2-core-deep"]["suites"][0]["domain"] == "control_plane"
+    assert by_pid["v2-core-deep"]["suites"][0]["lines"] == 2
+    assert by_pid["v2-core-deep"]["suites"][0]["sha256_verified"] is True
+    assert by_pid["v2-held-out-eval"]["suites"][0]["id"] == "held_out_eval"
+    assert by_pid["v2-held-out-eval"]["suites"][0]["domain"] == "L3_held_out"
+    assert by_pid["v2-held-out-bench"]["suites"][0]["id"] == "held_out_bench"
+
+    # Corrupting v2 discovery directory with an unmatched .py file fails closed to 0 suites
+    (v2_repo / "packs" / "v2-held-out-bench" / "suites" / "unmatched_orphan.py").write_text(
+        "X = 1\n", encoding="utf-8"
+    )
+    exp_corrupt = build_mounted_verify_tree_explorer(runtime, repo_root=project, include_local_suites=True)
+    by_pid_corrupt = {p["pack_id"]: p for p in exp_corrupt["external_packs"]}
+    assert by_pid_corrupt["v2-held-out-bench"]["suite_count"] == 0
+
 
 def test_cli_strict_inequality_batch_parity_and_metric_redefinition_fresh_history(tmp_path: Path) -> None:
     repo_root = Path(__file__).resolve().parents[2]
