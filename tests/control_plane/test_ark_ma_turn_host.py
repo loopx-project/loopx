@@ -626,8 +626,8 @@ def test_ark_ma_subprocess_client_tolerates_bad_stderr_but_rejects_corrupt_stdou
     )
     bad_stderr_cli.chmod(bad_stderr_cli.stat().st_mode | stat.S_IXUSR)
 
-    ok_client = ArkMaSubprocessClient(cli_path=str(bad_stderr_cli))
-    created = ok_client.create_session(agent_id="a1", environment_id="e1")
+    ok_client = ArkMaSubprocessClient(cli_executable=str(bad_stderr_cli))
+    created = ok_client.create_session(agent_id="a1", environment_id="e1", title="test")
     assert created["Result"]["Id"] == "sesn-clean-01"
     events = ok_client.send_turn_events(session_id="sesn-clean-01", text="hi")
     assert len(events) == 1
@@ -647,9 +647,9 @@ def test_ark_ma_subprocess_client_tolerates_bad_stderr_but_rejects_corrupt_stdou
     )
     corrupt_stdout_cli.chmod(corrupt_stdout_cli.stat().st_mode | stat.S_IXUSR)
 
-    bad_client = ArkMaSubprocessClient(cli_path=str(corrupt_stdout_cli))
+    bad_client = ArkMaSubprocessClient(cli_executable=str(corrupt_stdout_cli))
     with pytest.raises(ArkMaClientError) as create_exc:
-        bad_client.create_session(agent_id="a1", environment_id="e1")
+        bad_client.create_session(agent_id="a1", environment_id="e1", title="test")
     assert create_exc.value.failure_kind == "contract_rejected"
     assert "non-UTF-8 stdout" in str(create_exc.value)
 
