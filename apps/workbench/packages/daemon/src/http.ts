@@ -1416,10 +1416,20 @@ export function createHttpServer(deps: HttpDeps): Server {
       );
     }
 
+    if (method === 'GET' && path === '/api/steward/supervision/loop') {
+      if (!deps.stewardLedger) throw new HttpError(404, 'steward supervision unavailable');
+      const goalId = url.searchParams.get('goalId')?.trim() || null;
+      const parentThreadId = url.searchParams.get('parentThreadId')?.trim() || null;
+      const policy = deps.stewardLedger.supervision.getLoopSupervisionPolicy({ goalId, parentThreadId });
+      if (!policy) throw new HttpError(400, 'loop_scope_required');
+      return sendJson(res, 200, policy);
+    }
+
     if (method === 'POST' && path === '/api/steward/supervision/loop') {
       if (!deps.stewardLedger) throw new HttpError(404, 'steward supervision unavailable');
       const body = await readJson(req);
       if (typeof body.enabled !== 'boolean') throw new HttpError(400, 'invalid_loop_supervision_enabled');
+      const source = body.source === 'chat_input' ? 'chat_input' : body.source === 'top_bar' ? 'top_bar' : undefined;
       return sendJson(
         res,
         200,
@@ -1428,6 +1438,7 @@ export function createHttpServer(deps: HttpDeps): Server {
           parentThreadId: typeof body.parentThreadId === 'string' ? body.parentThreadId : null,
           enabled: body.enabled,
           reason: typeof body.reason === 'string' ? body.reason : undefined,
+          source,
         }),
       );
     }
@@ -1459,7 +1470,14 @@ export function createHttpServer(deps: HttpDeps): Server {
     if (method === 'POST' && stewardAlertMatch) {
       if (!deps.stewardLedger) throw new HttpError(404, 'steward supervision unavailable');
       const threadId = decodeURIComponent(stewardAlertMatch[1]!);
-      return sendJson(res, 200, deps.stewardLedger.supervision.dismissAlert(threadId));
+      const body = await readJson(req).catch(() => ({} as Record<string, unknown>));
+      return sendJson(
+        res,
+        200,
+        deps.stewardLedger.supervision.dismissAlert(threadId, {
+          resumeAuthFence: body.resumeAuthFence === true,
+        }),
+      );
     }
 
     const stewardCoreActionDismissMatch = /^\/api\/steward\/core-actions\/([^/]+)\/dismiss$/.exec(path);

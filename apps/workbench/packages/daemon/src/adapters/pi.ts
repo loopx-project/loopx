@@ -1303,4 +1303,38 @@ export class PiRpcAdapter implements AgentAdapter {
   async start(opts: StartOptions): Promise<AgentSession> {
     return PiSession.open(this.command, opts, 'pi', this.env);
   }
+
+  /**
+   * Build the interactive CLI login command inside this pi instance's own config directory.
+   * When an OAuth provider is already configured in `auth.json`, targets `pi auth login <provider>`
+   * directly; otherwise starts `pi` so the user can pick a provider via `/login`.
+   */
+  loginCommand(): string {
+    const configDir = configDirectory(this.env, 'PI_CODING_AGENT_DIR', ['.pi', 'agent'], process.cwd());
+    const authPath = join(configDir, 'auth.json');
+    let oauthProvider: string | null = null;
+    try {
+      if (existsSync(authPath)) {
+        const parsed = JSON.parse(readFileSync(authPath, 'utf8')) as Record<string, unknown>;
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          const oauthKeys = Object.entries(parsed)
+            .filter(([, value]) => value && typeof value === 'object' && (value as { type?: unknown }).type === 'oauth')
+            .map(([key]) => key.trim())
+            .filter((key) => /^[a-z0-9._-]+$/i.test(key));
+          if (oauthKeys.length === 1) {
+            oauthProvider = oauthKeys[0]!;
+          } else if (oauthKeys.includes('google-gemini-cli')) {
+            oauthProvider = 'google-gemini-cli';
+          } else if (oauthKeys.length > 0) {
+            oauthProvider = oauthKeys[0]!;
+          }
+        }
+      }
+    } catch {
+      oauthProvider = null;
+    }
+    const baseCmd = this.command.map((arg) => quoteArg(arg)).join(' ');
+    const sub = oauthProvider ? ` auth login ${quoteArg(oauthProvider)}` : '';
+    return `env PI_CODING_AGENT_DIR=${quoteArg(configDir)} ${baseCmd}${sub}`;
+  }
 }
