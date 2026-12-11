@@ -1658,16 +1658,13 @@ test('GoalResearch Yardstick fidelity distinguishes unpaired single-arm diagnost
     });
 
   try {
-    // 1. Candidate-only diagnostic (single_shot + diagnostic_only, failing_gate_ids=[], future strategy=paired_abba):
-    // MUST NOT claim paired ABBA already executed and MUST NOT claim a gate failed!
-    const obsUnpaired = buildObs([
-      { turn_index: 0, candidate_ref: 'cand-no-base', value: 11.0, status: 'diagnostic_only', runner_strategy: 'single_shot', recorded_at: '2026-12-10T12:00:00Z', failing_gate_ids: [] },
-    ], null, null);
-    const sumUnpaired = summarizeYardstickFidelity(obsUnpaired!.contract!.acceptanceTree!);
-    assert.equal(sumUnpaired.pairedAbbaActive, false);
-    assert.equal(sumUnpaired.pairedAbbaRequired, true);
-    assert.deepEqual(sumUnpaired.voidedDiagnosticRefs, []);
-    assert.deepEqual(sumUnpaired.unpairedDiagnosticRefs, ['cand-no-base']);
+    // 0. Empty history (zero observations): shows pending first sample + planned baseline requirement without claiming single-arm sampling already ran
+    const obsEmptyAbba = buildObs([], null, null);
+    const sumEmptyAbba = summarizeYardstickFidelity(obsEmptyAbba!.contract!.acceptanceTree!);
+    assert.equal(sumEmptyAbba.totalPoints, 0);
+    assert.equal(sumEmptyAbba.pairedAbbaActive, false);
+    assert.equal(sumEmptyAbba.pairedAbbaRequired, true);
+    assert.deepEqual(sumEmptyAbba.unpairedDiagnosticRefs, []);
 
     const makeGoal = (obs: ReturnType<typeof parseObservation>): LoopxGoal => ({
       goalId: 'g-fid-3way',
@@ -1683,13 +1680,61 @@ test('GoalResearch Yardstick fidelity distinguishes unpaired single-arm diagnost
     });
 
     await act(async () => {
-      renderer = create(React.createElement(GoalResearch, { goalId: 'g-fid-3way', machineAvailable: false, goal: makeGoal(obsUnpaired) }));
+      renderer = create(React.createElement(GoalResearch, { goalId: 'g-fid-3way', machineAvailable: false, goal: makeGoal(obsEmptyAbba) }));
+      await tick();
+    });
+    const textEmptyAbba = nodeText(renderer!.root.findByProps({ 'data-testid': 'research-yardstick-fidelity' }));
+    assert.ok(textEmptyAbba.includes(t('loopx.research.fidelity.samplingUnmeasuredAbbaPlan')));
+    assert.ok(!textEmptyAbba.includes(t('loopx.research.fidelity.samplingPendingAbba')));
+    assert.ok(!textEmptyAbba.includes(t('loopx.research.fidelity.samplingSingle')));
+    assert.ok(!textEmptyAbba.includes(t('loopx.research.fidelity.samplingAbba')));
+    assert.ok(textEmptyAbba.includes(t('loopx.research.fidelity.cliffUnmeasuredAbbaPlan')));
+    assert.ok(!textEmptyAbba.includes(t('loopx.research.fidelity.cliffClean')));
+
+    // 1a. Zero-variance persisted single-arm diagnostic (configured paired_abba, 2 candidate samples without --baseline-cwd -> relative_variance: 0):
+    // Objectively reports single-arm diagnostic awaiting --baseline-cwd, NEVER claims high jitter or >1% jitter!
+    const obsZeroVarUnpaired = buildObs([
+      { turn_index: 0, candidate_ref: 'cand-zero-var', value: 11.0, status: 'diagnostic_only', relative_variance: 0, runner_strategy: 'single_shot', recorded_at: '2026-12-10T11:55:00Z', failing_gate_ids: [] },
+    ], null, null);
+    const sumZeroVar = summarizeYardstickFidelity(obsZeroVarUnpaired!.contract!.acceptanceTree!);
+    assert.equal(sumZeroVar.pairedAbbaActive, false);
+    assert.equal(sumZeroVar.pairedAbbaRequired, true);
+    assert.deepEqual(sumZeroVar.voidedDiagnosticRefs, []);
+    assert.deepEqual(sumZeroVar.plainUnpairedDiagnosticRefs, ['cand-zero-var']);
+    assert.deepEqual(sumZeroVar.highJitterDiagnosticRefs, []);
+
+    await act(async () => {
+      renderer!.update(React.createElement(GoalResearch, { goalId: 'g-fid-3way', machineAvailable: false, goal: makeGoal(obsZeroVarUnpaired) }));
+      await tick();
+    });
+    const fullResearchZeroVar = nodeText(renderer!.root);
+    const textZeroVar = nodeText(renderer!.root.findByProps({ 'data-testid': 'research-yardstick-fidelity' }));
+    assert.ok(textZeroVar.includes(t('loopx.research.fidelity.samplingPendingAbba')));
+    assert.ok(textZeroVar.includes(t('loopx.research.fidelity.unpairedDiagnostic', 1, 'cand-zero-var')));
+    assert.ok(!textZeroVar.includes(t('loopx.research.fidelity.highJitterDiagnostic', 1, 'cand-zero-var')));
+    assert.doesNotMatch(fullResearchZeroVar, /高抖动|high-jitter|>1%/i);
+
+    // 1b. High-jitter candidate-only diagnostic (relative_variance: 0.18 > 0.01, failing_gate_ids=[]):
+    // Reports observed high-jitter single-arm diagnostic while still not claiming paired ABBA executed or gate failed!
+    const obsUnpaired = buildObs([
+      { turn_index: 0, candidate_ref: 'cand-no-base', value: 11.0, status: 'diagnostic_only', relative_variance: 0.18, runner_strategy: 'single_shot', recorded_at: '2026-12-10T12:00:00Z', failing_gate_ids: [] },
+    ], null, null);
+    const sumUnpaired = summarizeYardstickFidelity(obsUnpaired!.contract!.acceptanceTree!);
+    assert.equal(sumUnpaired.pairedAbbaActive, false);
+    assert.equal(sumUnpaired.pairedAbbaRequired, true);
+    assert.deepEqual(sumUnpaired.voidedDiagnosticRefs, []);
+    assert.deepEqual(sumUnpaired.plainUnpairedDiagnosticRefs, []);
+    assert.deepEqual(sumUnpaired.highJitterDiagnosticRefs, ['cand-no-base']);
+
+    await act(async () => {
+      renderer!.update(React.createElement(GoalResearch, { goalId: 'g-fid-3way', machineAvailable: false, goal: makeGoal(obsUnpaired) }));
       await tick();
     });
     const textUnpaired = nodeText(renderer!.root.findByProps({ 'data-testid': 'research-yardstick-fidelity' }));
     assert.ok(textUnpaired.includes(t('loopx.research.fidelity.samplingPendingAbba')));
     assert.ok(!textUnpaired.includes(t('loopx.research.fidelity.samplingAbba')));
     assert.ok(textUnpaired.includes(t('loopx.research.fidelity.cliffClean')));
+    assert.ok(textUnpaired.includes(t('loopx.research.fidelity.highJitterDiagnostic', 1, 'cand-no-base')));
     assert.match(textUnpaired, /cand-no-base/);
     assert.match(textUnpaired, /--baseline-cwd/);
 

@@ -1,6 +1,6 @@
 import { ResearchTurnCosts } from './ResearchTurnCosts';
 import { AcceptanceTreeAdaptiveCard } from './GoalAcceptance';
-import type { AcceptanceTreeView } from '../loopx/acceptance';
+import { PAIRED_ABBA_VARIANCE_THRESHOLD, type AcceptanceTreeView } from '../loopx/acceptance';
 import type { LoopxGoal } from '../loopx/status';
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { formatDateTime, t } from '../i18n';
@@ -832,6 +832,8 @@ export interface YardstickFidelitySummary {
   totalPoints: number;
   voidedDiagnosticRefs: string[];
   unpairedDiagnosticRefs: string[];
+  plainUnpairedDiagnosticRefs: string[];
+  highJitterDiagnosticRefs: string[];
   bestCandidateRef: string | null;
   branchingRecommended: boolean;
 }
@@ -850,6 +852,7 @@ export function summarizeYardstickFidelity(tree: AcceptanceTreeView): YardstickF
   let totalPoints = 0;
   const voidedSet = new Set<string>();
   const unpairedSet = new Set<string>();
+  const highJitterSet = new Set<string>();
   for (const metric of tree.metrics) {
     for (const pt of metric.history) {
       totalPoints += 1;
@@ -859,10 +862,16 @@ export function summarizeYardstickFidelity(tree: AcceptanceTreeView): YardstickF
           voidedSet.add(pt.candidateRef);
         } else {
           unpairedSet.add(pt.candidateRef);
+          if (typeof pt.relativeVariance === 'number' && pt.relativeVariance > PAIRED_ABBA_VARIANCE_THRESHOLD) {
+            highJitterSet.add(pt.candidateRef);
+          }
         }
       }
     }
   }
+  const unpairedDiagnosticRefs = [...unpairedSet];
+  const highJitterDiagnosticRefs = unpairedDiagnosticRefs.filter(ref => highJitterSet.has(ref));
+  const plainUnpairedDiagnosticRefs = unpairedDiagnosticRefs.filter(ref => !highJitterSet.has(ref));
   const primary = tree.metrics.find(m => m.primary) ?? tree.metrics[0] ?? null;
   const bestCandidateRef = tree.turnGuidance?.bestCandidateRef ?? primary?.bestCandidateRef ?? null;
   const branchingRecommended =
@@ -878,7 +887,9 @@ export function summarizeYardstickFidelity(tree: AcceptanceTreeView): YardstickF
     promotedPoints,
     totalPoints,
     voidedDiagnosticRefs: [...voidedSet],
-    unpairedDiagnosticRefs: [...unpairedSet],
+    unpairedDiagnosticRefs,
+    plainUnpairedDiagnosticRefs,
+    highJitterDiagnosticRefs,
     bestCandidateRef,
     branchingRecommended,
   };
@@ -886,11 +897,15 @@ export function summarizeYardstickFidelity(tree: AcceptanceTreeView): YardstickF
 
 function ResearchYardstickFidelity({ tree }: { tree: AcceptanceTreeView }) {
   const summary = useMemo(() => summarizeYardstickFidelity(tree), [tree]);
-  const samplingLabel = summary.pairedAbbaActive
-    ? t('loopx.research.fidelity.samplingAbba')
-    : summary.pairedAbbaRequired
-      ? t('loopx.research.fidelity.samplingPendingAbba')
-      : t('loopx.research.fidelity.samplingSingle');
+  const samplingLabel = summary.totalPoints === 0
+    ? (summary.pairedAbbaRequired
+        ? t('loopx.research.fidelity.samplingUnmeasuredAbbaPlan')
+        : t('loopx.research.fidelity.samplingUnmeasured'))
+    : summary.pairedAbbaActive
+      ? t('loopx.research.fidelity.samplingAbba')
+      : summary.pairedAbbaRequired
+        ? t('loopx.research.fidelity.samplingPendingAbba')
+        : t('loopx.research.fidelity.samplingSingle');
   return (
     <details className="goal-research-provenance goal-research-fidelity" data-testid="research-yardstick-fidelity">
       <summary>
@@ -904,12 +919,23 @@ function ResearchYardstickFidelity({ tree }: { tree: AcceptanceTreeView }) {
         <div>
           <dt>{t('loopx.research.fidelity.cliffLabel')}</dt>
           <dd>
-            {summary.voidedDiagnosticRefs.length > 0
-              ? t('loopx.research.fidelity.cliffVoided', summary.voidedDiagnosticRefs.length, summary.voidedDiagnosticRefs.join(', '))
-              : t('loopx.research.fidelity.cliffClean')}
-            {summary.unpairedDiagnosticRefs.length > 0
-              ? ` · ${t('loopx.research.fidelity.unpairedDiagnostic', summary.unpairedDiagnosticRefs.length, summary.unpairedDiagnosticRefs.join(', '))}`
-              : ''}
+            {summary.totalPoints === 0
+              ? (summary.pairedAbbaRequired
+                  ? t('loopx.research.fidelity.cliffUnmeasuredAbbaPlan')
+                  : t('loopx.research.fidelity.cliffUnmeasured'))
+              : (
+                  <>
+                    {summary.voidedDiagnosticRefs.length > 0
+                      ? t('loopx.research.fidelity.cliffVoided', summary.voidedDiagnosticRefs.length, summary.voidedDiagnosticRefs.join(', '))
+                      : t('loopx.research.fidelity.cliffClean')}
+                    {summary.plainUnpairedDiagnosticRefs.length > 0
+                      ? ` · ${t('loopx.research.fidelity.unpairedDiagnostic', summary.plainUnpairedDiagnosticRefs.length, summary.plainUnpairedDiagnosticRefs.join(', '))}`
+                      : ''}
+                    {summary.highJitterDiagnosticRefs.length > 0
+                      ? ` · ${t('loopx.research.fidelity.highJitterDiagnostic', summary.highJitterDiagnosticRefs.length, summary.highJitterDiagnosticRefs.join(', '))}`
+                      : ''}
+                  </>
+                )}
           </dd>
         </div>
         <div>

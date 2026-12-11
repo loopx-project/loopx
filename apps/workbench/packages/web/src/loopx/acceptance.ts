@@ -53,6 +53,8 @@ export interface GateNodeView {
   hasCheckArgv?: boolean;
 }
 
+export const PAIRED_ABBA_VARIANCE_THRESHOLD = 0.01;
+
 export interface MetricPointView {
   turnIndex: number;
   candidateRef: string;
@@ -62,6 +64,7 @@ export interface MetricPointView {
   recordedAt: string;
   failingGateIds: string[];
   basisDigest?: string | null;
+  relativeVariance?: number | null;
 }
 
 export interface MetricNodeView {
@@ -231,6 +234,10 @@ function parseAcceptanceTree(raw: unknown): AcceptanceTreeView | null {
         const pt = record(ptRaw);
         if (typeof pt.value !== 'number' || !Number.isFinite(pt.value)) return null;
         const ptStatus = pt.status === 'promoted' || pt.status === 'diagnostic_only' ? pt.status : 'regressed';
+        const relativeVariance =
+          typeof pt.relative_variance === 'number' && Number.isFinite(pt.relative_variance) && pt.relative_variance >= 0
+            ? pt.relative_variance
+            : null;
         return {
           turnIndex: typeof pt.turn_index === 'number' ? pt.turn_index : 0,
           candidateRef: text(pt.candidate_ref) ?? 'candidate',
@@ -240,6 +247,7 @@ function parseAcceptanceTree(raw: unknown): AcceptanceTreeView | null {
           recordedAt: text(pt.recorded_at) ?? '',
           failingGateIds: list(pt.failing_gate_ids).filter((id): id is string => typeof id === 'string'),
           basisDigest: text(pt.basis_digest),
+          relativeVariance,
         } as MetricPointView;
       })
       .filter((pt): pt is MetricPointView => pt !== null);

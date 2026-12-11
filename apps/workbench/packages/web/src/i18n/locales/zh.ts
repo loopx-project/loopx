@@ -3894,6 +3894,7 @@ export const zh = {
   'loopx.accept.tree.unmeasured': '待首轮基线',
   'loopx.accept.tree.m1Voided': (count: number) => `${count} 次读数因前置门禁未过已作废（仅诊断）`,
   'loopx.accept.tree.abbaBaselineNeeded': (count: number) => `检测到 >1% 采样抖动（${count} 次单臂采样仅作诊断）· 请通过 --baseline-cwd 指定独立基线目录完成 ABBA 配对后晋升棘轮。`,
+  'loopx.accept.tree.abbaConfiguredBaselineNeeded': (count: number) => `${count} 次单臂采样仅作诊断（当前指标计划 ABBA 配对）· 请通过 --baseline-cwd 指定独立基线目录完成配对后晋升棘轮。`,
   'loopx.accept.tree.badgeAbba': 'ABBA 同父配对',
   'loopx.accept.tree.badgeSealed': 'Tier-2 树外密封',
   'loopx.accept.tree.badgeL4': 'L4 停滞分叉',
@@ -4761,6 +4762,8 @@ export const zh = {
   'loopx.tasks.inspector.rawClassLabel': '协议类别',
   'loopx.research.fidelity.toggle': (sampling: string, promoted: number, total: number) =>
     `标尺保真度与续跑证据 · ${sampling} · ${promoted}/${total} 个有效推进点`,
+  'loopx.research.fidelity.samplingUnmeasured': '待首次采样',
+  'loopx.research.fidelity.samplingUnmeasuredAbbaPlan': '待首次采样（计划需 ABBA 配对基线）',
   'loopx.research.fidelity.samplingSingle': '单次测量',
   'loopx.research.fidelity.samplingPendingAbba': '单臂诊断采样（后续晋升需 ABBA 配对基线）',
   'loopx.research.fidelity.samplingAbba': 'ABBA 同父交替配对采样',
@@ -4768,10 +4771,14 @@ export const zh = {
   'loopx.research.fidelity.holdoutValue': (sealed: number, externalPacks: number) =>
     `${sealed} 项树外只读密封集 · ${externalPacks} 个独立验证包`,
   'loopx.research.fidelity.cliffLabel': '前沿偏置断崖防护',
+  'loopx.research.fidelity.cliffUnmeasured': '尚无实测样本（首轮采样前先校验前置门禁）',
+  'loopx.research.fidelity.cliffUnmeasuredAbbaPlan': '尚无实测样本；后续采样需提供独立 --baseline-cwd 基线以执行 ABBA 配对',
   'loopx.research.fidelity.cliffClean': '全部已记录测量均通过前置门禁，无作废虚高点',
   'loopx.research.fidelity.cliffVoided': (count: number, refs: string) =>
     `已拦截 ${count} 个前置门禁未过的虚高/诊断点（${refs}），未计入最优棘轮`,
   'loopx.research.fidelity.unpairedDiagnostic': (count: number, refs: string) =>
+    `另有 ${count} 次单臂诊断采样（${refs}）未提供 --baseline-cwd 独立基线，仅作诊断不推进棘轮`,
+  'loopx.research.fidelity.highJitterDiagnostic': (count: number, refs: string) =>
     `另有 ${count} 次高抖动单臂采样（${refs}）未提供 --baseline-cwd 独立基线，仅作诊断不推进棘轮`,
   'loopx.research.fidelity.checkpointLabel': '同检查点反事实续跑',
   'loopx.research.fidelity.checkpointReady': (ref: string) => `当前已验证最优基点：${ref}`,

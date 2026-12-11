@@ -3892,6 +3892,7 @@ export const ja: Messages = {
   'loopx.accept.tree.unmeasured': '初回計測待ち',
   'loopx.accept.tree.m1Voided': (count: number) => `${count} 件の計測は前提ゲート未達のため無効（診断のみ）`,
   'loopx.accept.tree.abbaBaselineNeeded': (count: number) => `>1% の計測ジッターを検出（${count} 件の単腕計測は診断のみ）· --baseline-cwd で独立ベースラインを指定し ABBA ペア計測を実行してください。`,
+  'loopx.accept.tree.abbaConfiguredBaselineNeeded': (count: number) => `${count} 件の単腕計測は診断のみ（ABBA ペア計測予定）· --baseline-cwd で独立ベースラインを指定しペア計測を実行してください。`,
   'loopx.accept.tree.badgeAbba': 'ABBA ペア計測',
   'loopx.accept.tree.badgeSealed': 'Tier-2 封印ホールドアウト',
   'loopx.accept.tree.badgeL4': 'L4 停滞分岐',
@@ -4759,6 +4760,8 @@ export const ja: Messages = {
   'loopx.tasks.inspector.rawClassLabel': 'プロトコル種別',
   'loopx.research.fidelity.toggle': (sampling: string, promoted: number, total: number) =>
     `尺度忠実度と反事実継続 · ${sampling} · 有効推進 ${promoted}/${total}`,
+  'loopx.research.fidelity.samplingUnmeasured': '初回計測待ち',
+  'loopx.research.fidelity.samplingUnmeasuredAbbaPlan': '初回計測待ち（ABBA ペアベースライン予定）',
   'loopx.research.fidelity.samplingSingle': '単発計測',
   'loopx.research.fidelity.samplingPendingAbba': '単腕診断計測（昇格には ABBA ペアベースラインが必要）',
   'loopx.research.fidelity.samplingAbba': 'ABBA ペア交互サンプリング',
@@ -4766,10 +4769,14 @@ export const ja: Messages = {
   'loopx.research.fidelity.holdoutValue': (sealed: number, externalPacks: number) =>
     `ツリー外封印セット ${sealed} 件 · 独立検証パック ${externalPacks} 件`,
   'loopx.research.fidelity.cliffLabel': 'フロンティア偏り断崖ガード',
+  'loopx.research.fidelity.cliffUnmeasured': '実測サンプルなし（初回計測前に前提ゲートを検証）',
+  'loopx.research.fidelity.cliffUnmeasuredAbbaPlan': '実測サンプルなし（ABBA ペア計測時は独立 --baseline-cwd ベースラインが必要）',
   'loopx.research.fidelity.cliffClean': '全計測が前提ゲートを通過（無効化されたスパイクなし）',
   'loopx.research.fidelity.cliffVoided': (count: number, refs: string) =>
     `前提ゲート未通過の診断点 ${count} 件（${refs}）を最良ラチェットから除外`,
   'loopx.research.fidelity.unpairedDiagnostic': (count: number, refs: string) =>
+    `ほか単腕診断計測 ${count} 件（${refs}）は独立 --baseline-cwd 未指定のため診断のみ`,
+  'loopx.research.fidelity.highJitterDiagnostic': (count: number, refs: string) =>
     `ほか高ジッター単腕計測 ${count} 件（${refs}）は独立 --baseline-cwd 未指定のため診断のみ`,
   'loopx.research.fidelity.checkpointLabel': '同一チェックポイント反事実継続',
   'loopx.research.fidelity.checkpointReady': (ref: string) => `検証済み最良チェックポイント：${ref}`,

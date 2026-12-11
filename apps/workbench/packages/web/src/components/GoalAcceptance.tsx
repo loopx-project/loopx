@@ -6,6 +6,7 @@ import {
   criterionStates,
   displayStatus,
   operateAcceptance,
+  PAIRED_ABBA_VARIANCE_THRESHOLD,
   readAcceptance,
   readPreparedPlan,
   resolveAcceptanceTreeView,
@@ -50,12 +51,16 @@ function MetricRatchetClimbingCurve({ metric }: { metric: MetricNodeView }) {
   const m1VoidedCount = currentBasisPts.filter(
     p => p.status === 'diagnostic_only' && p.failingGateIds.length > 0,
   ).length;
-  const abbaBaselinePendingCount = currentBasisPts.filter(
+  const abbaBaselinePendingPts = currentBasisPts.filter(
     p =>
       p.status === 'diagnostic_only' &&
       p.failingGateIds.length === 0 &&
       (metric.runnerStrategy === 'paired_abba' || p.runnerStrategy !== 'paired_abba'),
-  ).length;
+  );
+  const abbaBaselinePendingCount = abbaBaselinePendingPts.length;
+  const abbaHighJitterObserved = abbaBaselinePendingPts.some(
+    p => typeof p.relativeVariance === 'number' && p.relativeVariance > PAIRED_ABBA_VARIANCE_THRESHOLD,
+  );
   const values = [
     ...pts.map(p => p.value),
     ...(metric.baselineValue !== null ? [metric.baselineValue] : []),
@@ -180,7 +185,9 @@ function MetricRatchetClimbingCurve({ metric }: { metric: MetricNodeView }) {
       )}
       {abbaBaselinePendingCount > 0 && (
         <p className="acceptance-tree-m1-note" role="status" data-testid="acceptance-tree-abba-baseline-needed">
-          {t('loopx.accept.tree.abbaBaselineNeeded', abbaBaselinePendingCount)}
+          {abbaHighJitterObserved
+            ? t('loopx.accept.tree.abbaBaselineNeeded', abbaBaselinePendingCount)
+            : t('loopx.accept.tree.abbaConfiguredBaselineNeeded', abbaBaselinePendingCount)}
         </p>
       )}
     </div>
