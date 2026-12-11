@@ -9,6 +9,14 @@ import { SqliteAuthorityStore } from "../../loopx/control_plane/coordination/sql
 import { mutateGoalAcceptanceTree } from "../../loopx/control_plane/goals/acceptance_authority.ts";
 import { projectGoalAcceptance } from "../../loopx/control_plane/goals/acceptance_contract.ts";
 import {
+  METRIC_POINT_STATUSES as BFQ_METRIC_POINT_STATUSES,
+  METRIC_RUNNER_STRATEGIES as BFQ_METRIC_RUNNER_STRATEGIES,
+} from "../../loopx/control_plane/capabilities/benchmark_frontier_qualification.ts";
+import {
+  METRIC_POINT_STATUSES,
+  METRIC_RUNNER_STRATEGIES,
+} from "../../loopx/control_plane/goals/acceptance_tree.ts";
+import {
   bootstrapAcceptanceTree,
   evaluateAcceptanceTree,
   evolveAcceptanceTree,
@@ -880,4 +888,9 @@ test("Mixed-candidate batch matches sequential evaluation parity, rejects missin
   assert.equal(afterQual.metrics[0]!.ratchet.best_candidate_ref, "cand-C");
   assert.equal(afterQual.metrics[0]!.ratchet.historical_best_value, 9.0);
   assert.equal(afterQual.metrics[0]!.history.length, 4);
+});
+
+test("benchmark_frontier_qualification reuses AcceptanceTree single-owner metric vocabularies", () => {
+  assert.strictEqual(BFQ_METRIC_RUNNER_STRATEGIES, METRIC_RUNNER_STRATEGIES);
+  assert.strictEqual(BFQ_METRIC_POINT_STATUSES, METRIC_POINT_STATUSES);
 });

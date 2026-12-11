@@ -32,13 +32,15 @@ import {
   requireNonEmptyString,
   requireStringLiteral,
 } from "../runtime_decode.ts";
-import { parseTodoTimestampMicros } from "../runtime_timestamp.ts";
 import {
+  GATE_NODE_VERDICTS,
   METRIC_POINT_STATUSES,
   METRIC_RUNNER_STRATEGIES,
+  type GateNodeVerdict,
   type MetricPointStatus,
   type MetricRunnerStrategy,
 } from "../goals/acceptance_tree.ts";
+import { parseTodoTimestampMicros } from "../runtime_timestamp.ts";
 
 export {
   METRIC_POINT_STATUSES,
@@ -70,9 +72,6 @@ export const MODEL_ROUTE_SOURCES = [
   "implicit_fallback",
 ] as const;
 export type ModelRouteSource = (typeof MODEL_ROUTE_SOURCES)[number];
-
-const GATE_EVALUATION_VERDICTS = ["passed", "failed", "unverified"] as const;
-type GateEvaluationVerdict = (typeof GATE_EVALUATION_VERDICTS)[number];
 
 type PrerequisiteInventoryState =
   | "unverified"
@@ -415,7 +414,7 @@ export function qualifyFrontierModelRoute(value: unknown): JsonObject {
 
 interface NormalizedGateEvaluation {
   readonly gate_id: string;
-  readonly verdict: GateEvaluationVerdict;
+  readonly verdict: GateNodeVerdict;
   readonly candidate_ref: string | null;
   readonly acceptance_basis_ref: string | null;
 }
@@ -430,7 +429,7 @@ function parseGateEvaluations(value: unknown): NormalizedGateEvaluation[] {
     const gateId = validateCompactId(obj.gate_id, `gate_evaluations[${idx}].gate_id`);
     const verdict = requireStringLiteral(
       obj.verdict,
-      GATE_EVALUATION_VERDICTS,
+      GATE_NODE_VERDICTS,
       `gate_evaluations[${idx}].verdict`,
     );
     const candidateRef = optionalTrimmedString(
@@ -565,7 +564,7 @@ export function buildAcceptanceMetricEfficiencyReceipt(value: unknown): JsonObje
         }
         const gVerdict = requireStringLiteral(
           gObj.verdict ?? "unverified",
-          GATE_EVALUATION_VERDICTS,
+          GATE_NODE_VERDICTS,
           `acceptance_tree.gates[${idx}].verdict`,
         );
         const verifiedCandidates = optionalStringArray(
