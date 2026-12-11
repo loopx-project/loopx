@@ -1515,7 +1515,30 @@ def test_vt_turn_driver_06_delegated_task_lease_renewal_and_release_fencing(
         cwd=project_dir,
         home_dir=home_dir,
     )
-    assert rc_stale != 0 or stale.get("ok") is False, stale
+    assert rc_stale != 0 and stale.get("ok") is False, stale
+    assert stale.get("error_code") == "coordination_operation_identity_mismatch", stale
+
+    rc_stale_ver, stale_ver, _ = _run_json(
+        *base_args,
+        "task-lease",
+        "renew",
+        "--goal-id",
+        goal_id,
+        "--todo-id",
+        todo_id,
+        "--owner",
+        worker_a,
+        "--idempotency-key",
+        lease_key,
+        "--expected-version",
+        "0",
+        "--ttl-seconds",
+        "900",
+        cwd=project_dir,
+        home_dir=home_dir,
+    )
+    assert rc_stale_ver != 0 and stale_ver.get("ok") is False, stale_ver
+    assert stale_ver.get("error_code") == "version_mismatch", stale_ver
 
     # 4. Release invalidates the active lease and rejects un-transferred foreign claim + post-release renew.
     rc_rel, released, p_rel = _run_json(
@@ -1550,6 +1573,7 @@ def test_vt_turn_driver_06_delegated_task_lease_renewal_and_release_fencing(
     )
     assert rc_ins2 == 0 and insp2["active"] is False, insp2
     assert insp2["lease"]["status"] == "released"
+    released_version = str(insp2["lease"]["version"])
 
     rc_post_ren, post_ren, _ = _run_json(
         *base_args,
@@ -1564,11 +1588,47 @@ def test_vt_turn_driver_06_delegated_task_lease_renewal_and_release_fencing(
         "--idempotency-key",
         lease_key,
         "--expected-version",
-        "3",
+        released_version,
         cwd=project_dir,
         home_dir=home_dir,
     )
-    assert rc_post_ren != 0 or post_ren.get("ok") is False, post_ren
+    assert rc_post_ren != 0 and post_ren.get("ok") is False, post_ren
+    assert post_ren.get("error_code") == "lease_not_active", post_ren
+
+    rc_post_wrong, post_wrong, _ = _run_json(
+        *base_args,
+        "task-lease",
+        "renew",
+        "--goal-id",
+        goal_id,
+        "--todo-id",
+        todo_id,
+        "--owner",
+        worker_a,
+        "--idempotency-key",
+        lease_key,
+        "--expected-version",
+        "999",
+        cwd=project_dir,
+        home_dir=home_dir,
+    )
+    assert rc_post_wrong != 0 and post_wrong.get("ok") is False, post_wrong
+    assert post_wrong.get("error_code") == "version_mismatch", post_wrong
+
+    rc_ins3, insp3, _ = _run_json(
+        *base_args,
+        "task-lease",
+        "inspect",
+        "--goal-id",
+        goal_id,
+        "--todo-id",
+        todo_id,
+        cwd=project_dir,
+        home_dir=home_dir,
+    )
+    assert rc_ins3 == 0 and insp3["active"] is False, insp3
+    assert insp3["lease"]["status"] == "released"
+    assert str(insp3["lease"]["version"]) == released_version
 
     rc_for_claim, for_claim, _ = _run_json(
         *base_args,
