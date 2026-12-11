@@ -419,92 +419,191 @@ function parseToolCommand(data: Record<string, unknown>): string {
   return '';
 }
 
-function extractTurnRecord(
+interface FoldedTurnAccumulator {
+  turnId: string;
+  turnIndex: number;
+  startSeq: number;
+  maxSeq: number;
+  ts: string;
+  userText: string;
+  assistantText: string;
+  turnErrorMessage: string;
+  lastToolRef: string;
+  toolIntents: string[];
+  errorSigs: string[];
+  touchedFiles: string[];
+  toolNames: string[];
+  maxExitCode: number;
+  hasError: boolean;
+  pendingTool: StoredEvent | null;
+  isClosed: boolean;
+}
+
+function createTurnAccumulator(turnId: string, turnIndex: number, startSeq: number, ts: string): FoldedTurnAccumulator {
+  return {
+    turnId,
+    turnIndex,
+    startSeq,
+    maxSeq: startSeq,
+    ts,
+    userText: '',
+    assistantText: '',
+    turnErrorMessage: '',
+    lastToolRef: '',
+    toolIntents: [],
+    errorSigs: [],
+    touchedFiles: [],
+    toolNames: [],
+    maxExitCode: 0,
+    hasError: false,
+    pendingTool: null,
+    isClosed: false,
+  };
+}
+
+function capPendingToolSnapshot(ev: StoredEvent): StoredEvent {
+  const output = toolText(ev.data.output, ev.data.content);
+  if (output.length <= TIER3_RAW_DUMP_THRESHOLD + 512 && !Array.isArray(ev.data.content)) {
+    return ev;
+  }
+  const files = parseToolFilePaths(ev.data);
+  const ec = parseExitCode(ev.data, output);
+  const isFailure = ec !== 0 || ERROR_TEXT_HINT_RE.test(output);
+  const isTier3Dump = Boolean(ev.data.is_tier3_dump) || (!isFailure && output.length > TIER3_RAW_DUMP_THRESHOLD);
+  const nextData: Record<string, unknown> = {
+    ...ev.data,
+    output: output.slice(0, TIER3_RAW_DUMP_THRESHOLD + 256),
+    ...(isTier3Dump ? { is_tier3_dump: true } : {}),
+    ...(files.length && !ev.data.file ? { file: files[0], _extractedFiles: files } : {}),
+  };
+  delete nextData.content;
+  return { ...ev, data: nextData };
+}
+
+function flushToolEventIntoAccumulator(acc: FoldedTurnAccumulator, ev: StoredEvent): void {
+  const toolId = typeof ev.data.id === 'string' && ev.data.id ? ev.data.id : `seq_${ev.seq}`;
+  acc.lastToolRef = `${acc.turnId}:tool:${toolId}`;
+  const toolName = String(ev.data.name ?? ev.data.kind ?? ev.data.title ?? 'tool').trim();
+  if (toolName && !acc.toolNames.includes(toolName) && acc.toolNames.length < 32) {
+    acc.toolNames.push(toolName);
+  }
+  const extraFiles = Array.isArray(ev.data._extractedFiles)
+    ? (ev.data._extractedFiles as unknown[]).filter((x): x is string => typeof x === 'string')
+    : [];
+  const files = [...new Set([...parseToolFilePaths(ev.data), ...extraFiles])];
+  for (const f of files) {
+    if (!acc.touchedFiles.includes(f) && acc.touchedFiles.length < 48) acc.touchedFiles.push(f);
+  }
+  const cmd = parseToolCommand(ev.data);
+  const output = toolText(ev.data.output, ev.data.content);
+  const ec = parseExitCode(ev.data, output);
+  if (ec > acc.maxExitCode) acc.maxExitCode = ec;
+  const isFailure = ec !== 0 || ERROR_TEXT_HINT_RE.test(output);
+  if (isFailure) acc.hasError = true;
+
+  if (acc.toolIntents.length < 32) {
+    acc.toolIntents.push([toolName, cmd, files.join(' '), `exit_code=${ec}`].filter(Boolean).join(' '));
+  }
+
+  const isTier3Dump = Boolean(ev.data.is_tier3_dump) || (!isFailure && output.length > TIER3_RAW_DUMP_THRESHOLD);
+  if (isFailure) {
+    const lines = output
+      .split('\n')
+      .map((line) => line.trim())
+      .filter(Boolean)
+      .slice(0, 4);
+    if (acc.errorSigs.length < 32) {
+      acc.errorSigs.push(`exit=${ec} ${lines.join(' | ').slice(0, 360)}`.trim());
+    }
+  } else if (!isTier3Dump && output.trim() && acc.errorSigs.length < 24) {
+    acc.errorSigs.push(output.trim().split('\n')[0]!.slice(0, 180));
+  }
+}
+
+function foldEventIntoAccumulator(acc: FoldedTurnAccumulator, ev: StoredEvent): void {
+  acc.ts = ev.ts || acc.ts;
+  acc.maxSeq = Math.max(acc.maxSeq, ev.seq);
+
+  const isCoalescedTool = ev.type === 'tool.update' || ev.type === 'tool.end';
+  const continues =
+    isCoalescedTool &&
+    acc.pendingTool !== null &&
+    acc.pendingTool.turnId === ev.turnId &&
+    acc.pendingTool.data.id === ev.data.id;
+
+  if (continues) {
+    const merged = coalesceToolEvents([acc.pendingTool!, ev])[0]!;
+    acc.pendingTool = capPendingToolSnapshot(merged);
+    return;
+  }
+  if (acc.pendingTool !== null) {
+    flushToolEventIntoAccumulator(acc, acc.pendingTool);
+    acc.pendingTool = null;
+  }
+  if (isCoalescedTool) {
+    acc.pendingTool = capPendingToolSnapshot(ev);
+    return;
+  }
+
+  // Explicitly skip private internal reasoning (`reasoning.delta`).
+  if (ev.type === 'reasoning.delta') return;
+
+  if (ev.type === 'turn.started') {
+    acc.userText = userRequest(ev.data).slice(0, 1200);
+    return;
+  }
+  if (ev.type === 'message.delta') {
+    acc.assistantText += typeof ev.data.text === 'string' ? ev.data.text : '';
+    if (acc.assistantText.length > 16000) {
+      acc.assistantText = acc.assistantText.slice(0, 4000) + acc.assistantText.slice(-8000);
+    }
+    return;
+  }
+  if (ev.type === 'message.replace') {
+    acc.assistantText = replaceMessageTail(acc.assistantText, ev.data);
+    return;
+  }
+  if (ev.type === 'turn.error') {
+    acc.isClosed = true;
+    acc.hasError = true;
+    acc.maxExitCode = Math.max(acc.maxExitCode, 1);
+    const msg = typeof ev.data.message === 'string' ? ev.data.message : 'turn.error';
+    acc.turnErrorMessage = msg.slice(0, 1000);
+    if (acc.errorSigs.length < 32) acc.errorSigs.push(msg.slice(0, 300));
+    return;
+  }
+  if (ev.type === 'turn.done') {
+    acc.isClosed = true;
+    const end = turnOutcome(ev);
+    if (end && end.outcome !== 'ok') {
+      acc.hasError = true;
+      acc.maxExitCode = Math.max(acc.maxExitCode, 1);
+      if (end.message && acc.errorSigs.length < 32) acc.errorSigs.push(end.message.slice(0, 300));
+    }
+    return;
+  }
+  if (ev.type.startsWith('tool.')) {
+    flushToolEventIntoAccumulator(acc, capPendingToolSnapshot(ev));
+  }
+}
+
+function finalizeTurnAccumulator(
   threadId: string,
-  turnId: string,
-  turnIndex: number,
-  events: StoredEvent[],
+  sourceAcc: FoldedTurnAccumulator,
   sourceClass: SessionSourceClass,
   isHotTail: boolean,
 ): ExtractedTurnRecord {
-  const coalesced = coalesceToolEvents(events);
-  let ts = events.at(-1)?.ts ?? '';
-  let maxSeq = events.at(-1)?.seq ?? 0;
-  let userText = '';
-  let assistantText = '';
-  let turnErrorMessage = '';
-  let lastToolRef = '';
-
-  const toolIntents: string[] = [];
-  const errorSigs: string[] = [];
-  const touchedFiles = new Set<string>();
-  const toolNames = new Set<string>();
-  let maxExitCode = 0;
-  let hasError = false;
-
-  for (const ev of coalesced) {
-    ts = ev.ts || ts;
-    maxSeq = Math.max(maxSeq, ev.seq);
-    // Explicitly skip private internal reasoning (`reasoning.delta`).
-    if (ev.type === 'reasoning.delta') continue;
-
-    if (ev.type === 'turn.started') {
-      userText = userRequest(ev.data);
-      continue;
-    }
-    if (ev.type === 'message.delta') {
-      assistantText += typeof ev.data.text === 'string' ? ev.data.text : '';
-      continue;
-    }
-    if (ev.type === 'message.replace') {
-      assistantText = replaceMessageTail(assistantText, ev.data);
-      continue;
-    }
-    if (ev.type === 'turn.error') {
-      hasError = true;
-      maxExitCode = Math.max(maxExitCode, 1);
-      const msg = typeof ev.data.message === 'string' ? ev.data.message : 'turn.error';
-      turnErrorMessage = msg;
-      errorSigs.push(msg.slice(0, 300));
-      continue;
-    }
-    if (ev.type === 'turn.done') {
-      const end = turnOutcome(ev);
-      if (end && end.outcome !== 'ok') {
-        hasError = true;
-        maxExitCode = Math.max(maxExitCode, 1);
-        if (end.message) errorSigs.push(end.message.slice(0, 300));
-      }
-      continue;
-    }
-    if (ev.type.startsWith('tool.')) {
-      const toolId = typeof ev.data.id === 'string' && ev.data.id ? ev.data.id : `seq_${ev.seq}`;
-      lastToolRef = `${turnId}:tool:${toolId}`;
-      const toolName = String(ev.data.name ?? ev.data.kind ?? ev.data.title ?? 'tool').trim();
-      if (toolName) toolNames.add(toolName);
-      const files = parseToolFilePaths(ev.data);
-      for (const f of files) touchedFiles.add(f);
-      const cmd = parseToolCommand(ev.data);
-      const output = toolText(ev.data.output, ev.data.content);
-      const ec = parseExitCode(ev.data, output);
-      if (ec > maxExitCode) maxExitCode = ec;
-      const isFailure = ec !== 0 || ERROR_TEXT_HINT_RE.test(output);
-      if (isFailure) hasError = true;
-
-      toolIntents.push([toolName, cmd, files.join(' '), `exit_code=${ec}`].filter(Boolean).join(' '));
-
-      const isTier3Dump = Boolean(ev.data.is_tier3_dump) || (!isFailure && output.length > TIER3_RAW_DUMP_THRESHOLD);
-      if (isFailure) {
-        const lines = output
-          .split('\n')
-          .map((line) => line.trim())
-          .filter(Boolean)
-          .slice(0, 4);
-        errorSigs.push(`exit=${ec} ${lines.join(' | ').slice(0, 360)}`.trim());
-      } else if (!isTier3Dump && output.trim()) {
-        errorSigs.push(output.trim().split('\n')[0]!.slice(0, 180));
-      }
-    }
+  const acc: FoldedTurnAccumulator = {
+    ...sourceAcc,
+    toolIntents: [...sourceAcc.toolIntents],
+    errorSigs: [...sourceAcc.errorSigs],
+    touchedFiles: [...sourceAcc.touchedFiles],
+    toolNames: [...sourceAcc.toolNames],
+    pendingTool: sourceAcc.pendingTool,
+  };
+  if (acc.pendingTool !== null) {
+    flushToolEventIntoAccumulator(acc, acc.pendingTool);
+    acc.pendingTool = null;
   }
 
   const redactionSet = new Set<RedactionCategory>();
@@ -512,27 +611,29 @@ function extractTurnRecord(
     for (const cat of r.redactions) redactionSet.add(cat);
     return r.text;
   };
-  const redactedInput = collectRedaction(redactRetrievalText(userText.trim(), 400));
-  const redactedAssistant = collectRedaction(redactRetrievalText((assistantText.trim() || turnErrorMessage).trim(), 500));
-  const redactedTools = collectRedaction(redactRetrievalText(toolIntents.join(' ; '), 500));
-  const redactedErrors = collectRedaction(redactRetrievalText(errorSigs.join(' ; '), 600));
-  const redactedFiles = [...touchedFiles].map((f) => collectRedaction(redactRetrievalText(f)));
+  const redactedInput = collectRedaction(redactRetrievalText(acc.userText.trim(), 400));
+  const redactedAssistant = collectRedaction(
+    redactRetrievalText((acc.assistantText.trim() || acc.turnErrorMessage).trim(), 500),
+  );
+  const redactedTools = collectRedaction(redactRetrievalText(acc.toolIntents.join(' ; '), 500));
+  const redactedErrors = collectRedaction(redactRetrievalText(acc.errorSigs.join(' ; '), 600));
+  const redactedFiles = acc.touchedFiles.map((f) => collectRedaction(redactRetrievalText(f)));
 
   return {
     threadId,
-    turnId,
-    turnIndex,
-    ts,
-    maxSeq,
+    turnId: acc.turnId,
+    turnIndex: acc.turnIndex,
+    ts: acc.ts,
+    maxSeq: acc.maxSeq,
     turnInput: redactedInput,
     assistantConclusion: redactedAssistant,
     toolIntent: redactedTools,
     errorSignature: redactedErrors,
     touchedFiles: redactedFiles,
-    toolNames: [...toolNames],
-    maxExitCode,
-    hasError,
-    lastEventRef: lastToolRef || `${turnId}:turn`,
+    toolNames: acc.toolNames,
+    maxExitCode: acc.maxExitCode,
+    hasError: acc.hasError,
+    lastEventRef: acc.lastToolRef || `${acc.turnId}:turn`,
     sourceClass,
     isHotTail,
     redactionCategories: [...redactionSet],
@@ -673,6 +774,8 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
       CREATE TABLE IF NOT EXISTS worker_session_retrieval_watermarks (
         thread_id TEXT PRIMARY KEY REFERENCES threads(id) ON DELETE CASCADE,
         indexed_seq INTEGER NOT NULL,
+        scan_seq INTEGER NOT NULL DEFAULT 0,
+        open_turns_json TEXT NOT NULL DEFAULT '[]',
         updated_at TEXT NOT NULL
       );
       CREATE TABLE IF NOT EXISTS worker_session_retrieval_turns (
@@ -709,13 +812,21 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
     if (!cols.some((c) => c.name === 'redaction_categories')) {
       db.exec(`ALTER TABLE worker_session_retrieval_turns ADD COLUMN redaction_categories TEXT NOT NULL DEFAULT '[]'`);
     }
+    const wmCols = db.prepare('PRAGMA table_info(worker_session_retrieval_watermarks)').all() as Array<{ name: string }>;
+    if (!wmCols.some((c) => c.name === 'scan_seq')) {
+      db.exec(`ALTER TABLE worker_session_retrieval_watermarks ADD COLUMN scan_seq INTEGER NOT NULL DEFAULT 0`);
+    }
+    if (!wmCols.some((c) => c.name === 'open_turns_json')) {
+      db.exec(`ALTER TABLE worker_session_retrieval_watermarks ADD COLUMN open_turns_json TEXT NOT NULL DEFAULT '[]'`);
+    }
     this.schemaReady = true;
   }
 
   /**
-   * Sync completed turns per thread starting strictly after `indexed_seq` up to `maxEventsPerSync`.
-   * Warm queries with no new events read 0 rows from `events`. When new events exceed `maxEventsPerSync`,
-   * completed turns within the budget advance the watermark and `backlogRemaining` signals `partial` coverage.
+   * Sync events per thread starting strictly after `scan_seq` up to `maxEventsPerSync`.
+   * Separates `scan_seq` (bounded incremental event cursor + folded open-turn accumulators)
+   * from `indexed_seq` (completed turn watermark), so a single completed turn spanning multiple
+   * event-budget pages advances `scan_seq` on every page without livelocking or hiding later turns.
    */
   private syncThread(threadId: string): {
     watermarkSeq: number;
@@ -724,75 +835,84 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
   } {
     this.ensureSchema();
     const row = this.store.db
-      .prepare('SELECT indexed_seq FROM worker_session_retrieval_watermarks WHERE thread_id = ?')
-      .get(threadId) as { indexed_seq: number } | undefined;
-    let watermarkSeq = row?.indexed_seq ?? 0;
+      .prepare('SELECT indexed_seq, scan_seq, open_turns_json FROM worker_session_retrieval_watermarks WHERE thread_id = ?')
+      .get(threadId) as { indexed_seq: number; scan_seq: number; open_turns_json: string } | undefined;
+    let indexedSeq = row?.indexed_seq ?? 0;
+    let scanSeq = Math.max(indexedSeq, row?.scan_seq ?? 0);
 
-    const fetched = this.store.listEvents(threadId, watermarkSeq, this.maxEventsPerSync + 1);
-    if (!fetched.length) return { watermarkSeq, hotTail: [], backlogRemaining: false };
+    const openTurns = new Map<string, FoldedTurnAccumulator>();
+    if (row?.open_turns_json) {
+      try {
+        const parsed = JSON.parse(row.open_turns_json);
+        if (Array.isArray(parsed)) {
+          for (const item of parsed) {
+            if (item && typeof item === 'object' && typeof (item as { turnId?: unknown }).turnId === 'string') {
+              const acc = item as FoldedTurnAccumulator;
+              openTurns.set(acc.turnId, acc);
+            }
+          }
+        }
+      } catch {
+        openTurns.clear();
+      }
+    }
+
+    const fetched = this.store.listEvents(threadId, scanSeq, this.maxEventsPerSync + 1);
+    if (!fetched.length) {
+      const hotTail = [...openTurns.values()].map((acc) =>
+        finalizeTurnAccumulator(threadId, acc, 'live_host_observation', true),
+      );
+      return { watermarkSeq: indexedSeq, hotTail, backlogRemaining: false };
+    }
 
     const scanBudgetReached = fetched.length > this.maxEventsPerSync;
     const events = scanBudgetReached ? fetched.slice(0, this.maxEventsPerSync) : fetched;
 
-    const existingCountRow = this.store.db
-      .prepare('SELECT COUNT(*) AS count FROM worker_session_retrieval_turns WHERE thread_id = ?')
-      .get(threadId) as { count: number };
-    let nextTurnIndex = existingCountRow.count;
-
-    const byTurn = new Map<string, StoredEvent[]>();
-    const turnOrder: string[] = [];
-    for (const ev of events) {
-      if (!ev.turnId) continue;
-      let list = byTurn.get(ev.turnId);
-      if (!list) {
-        list = [];
-        byTurn.set(ev.turnId, list);
-        turnOrder.push(ev.turnId);
-      }
-      list.push(ev);
+    const maxIdxRow = this.store.db
+      .prepare('SELECT COALESCE(MAX(turn_index), -1) AS max_idx FROM worker_session_retrieval_turns WHERE thread_id = ?')
+      .get(threadId) as { max_idx: number };
+    let maxAssignedIdx = maxIdxRow.max_idx;
+    for (const acc of openTurns.values()) {
+      if (acc.turnIndex > maxAssignedIdx) maxAssignedIdx = acc.turnIndex;
     }
+    let nextTurnIndex = maxAssignedIdx + 1;
 
     const completedRecords: ExtractedTurnRecord[] = [];
-    const hotTail: ExtractedTurnRecord[] = [];
-    let newWatermark = watermarkSeq;
-    let sawOpenTurn = false;
 
-    for (const turnId of turnOrder) {
-      const turnEvents = byTurn.get(turnId)!;
-      const isClosed = turnEvents.some((ev) => ev.type === 'turn.done' || ev.type === 'turn.error');
-      const existingIdxRow = this.store.db
-        .prepare('SELECT turn_index FROM worker_session_retrieval_turns WHERE thread_id = ? AND turn_id = ?')
-        .get(threadId, turnId) as { turn_index: number } | undefined;
-      const turnIdx = existingIdxRow ? existingIdxRow.turn_index : nextTurnIndex++;
-
-      if (!sawOpenTurn && isClosed) {
-        const completeEvents =
-          turnEvents[0]?.type === 'turn.started'
-            ? turnEvents
-            : this.store.listTurnEvents(threadId, turnId, Math.max(0, (turnEvents[0]?.seq ?? 1) - this.maxEventsPerSync)).slice(0, this.maxEventsPerSync);
-        const rec = extractTurnRecord(threadId, turnId, turnIdx, completeEvents, 'local_indexed_history', false);
-        completedRecords.push(rec);
-        newWatermark = Math.max(newWatermark, rec.maxSeq);
-      } else {
-        sawOpenTurn = true;
-        const tailEvents =
-          turnEvents[0]?.type === 'turn.started'
-            ? turnEvents
-            : this.store.listTurnEvents(threadId, turnId, Math.max(0, (turnEvents[0]?.seq ?? 1) - this.maxEventsPerSync)).slice(0, this.maxEventsPerSync);
-        const rec = extractTurnRecord(
-          threadId,
-          turnId,
-          turnIdx,
-          tailEvents.length ? tailEvents : turnEvents,
-          'live_host_observation',
-          true,
-        );
-        hotTail.push(rec);
+    for (const ev of events) {
+      scanSeq = Math.max(scanSeq, ev.seq);
+      if (!ev.turnId) continue;
+      let acc = openTurns.get(ev.turnId);
+      if (!acc) {
+        const existingIdxRow = this.store.db
+          .prepare('SELECT turn_index FROM worker_session_retrieval_turns WHERE thread_id = ? AND turn_id = ?')
+          .get(threadId, ev.turnId) as { turn_index: number } | undefined;
+        const turnIdx = existingIdxRow ? existingIdxRow.turn_index : nextTurnIndex++;
+        acc = createTurnAccumulator(ev.turnId, turnIdx, ev.seq, ev.ts);
+        openTurns.set(ev.turnId, acc);
+      }
+      foldEventIntoAccumulator(acc, ev);
+      if (acc.isClosed) {
+        completedRecords.push(finalizeTurnAccumulator(threadId, acc, 'local_indexed_history', false));
+        openTurns.delete(ev.turnId);
       }
     }
 
-    if (completedRecords.length) {
-      this.store.transaction(() => {
+    if (openTurns.size === 0) {
+      indexedSeq = scanSeq;
+    } else {
+      let minOpenStartSeq = Infinity;
+      for (const acc of openTurns.values()) {
+        if (acc.startSeq < minOpenStartSeq) minOpenStartSeq = acc.startSeq;
+      }
+      if (Number.isFinite(minOpenStartSeq)) {
+        indexedSeq = Math.max(indexedSeq, minOpenStartSeq - 1);
+      }
+    }
+
+    const serializedOpenTurns = JSON.stringify([...openTurns.values()]);
+    this.store.transaction(() => {
+      if (completedRecords.length) {
         const insertTurn = this.store.db.prepare(
           `INSERT INTO worker_session_retrieval_turns
            (thread_id, turn_id, turn_index, ts, max_seq, turn_input, assistant_conclusion, tool_intent, error_signature, touched_files, tool_names, max_exit_code, has_error, last_event_ref, redaction_categories)
@@ -841,18 +961,25 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
             insertGram.run(gram, rec.threadId, rec.turnId);
           }
         }
-        this.store.db
-          .prepare(
-            `INSERT INTO worker_session_retrieval_watermarks (thread_id, indexed_seq, updated_at)
-             VALUES (?, ?, ?)
-             ON CONFLICT(thread_id) DO UPDATE SET indexed_seq=excluded.indexed_seq, updated_at=excluded.updated_at`,
-          )
-          .run(threadId, newWatermark, new Date().toISOString());
-      });
-      watermarkSeq = newWatermark;
-    }
+      }
+      this.store.db
+        .prepare(
+          `INSERT INTO worker_session_retrieval_watermarks (thread_id, indexed_seq, scan_seq, open_turns_json, updated_at)
+           VALUES (?, ?, ?, ?, ?)
+           ON CONFLICT(thread_id) DO UPDATE SET
+             indexed_seq=excluded.indexed_seq,
+             scan_seq=excluded.scan_seq,
+             open_turns_json=excluded.open_turns_json,
+             updated_at=excluded.updated_at`,
+        )
+        .run(threadId, indexedSeq, scanSeq, serializedOpenTurns, new Date().toISOString());
+    });
 
-    return { watermarkSeq, hotTail, backlogRemaining: scanBudgetReached };
+    const hotTail = [...openTurns.values()].map((acc) =>
+      finalizeTurnAccumulator(threadId, acc, 'live_host_observation', true),
+    );
+
+    return { watermarkSeq: indexedSeq, hotTail, backlogRemaining: scanBudgetReached };
   }
 
   private syncTargets(targets: readonly WorkerSessionBindingTarget[]): {

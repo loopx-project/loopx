@@ -876,3 +876,100 @@ test('high-frequency gram search orders candidates by turn_index DESC even when 
     await h.close();
   }
 });
+
+test('a single completed turn spanning >600 events advances scan_seq across pages and reveals subsequent short turns via CLI', async () => {
+  const h = makeStoreHarness();
+  try {
+    createThreadRow(h.store, 'lead-1', h.cwd, 'Lead');
+    createThreadRow(h.store, 'worker-alpha', h.cwd, 'alpha');
+
+    // Turn 1: 606 raw events in `events` (1 turn.started + 603 streaming message.delta chunks + 1 tool.end + 1 turn.done)
+    // exceeding the default 600-event single-call sync budget.
+    h.store.appendEvent('worker-alpha', 'turn-long-606', 'turn.started', { text: 'Run verbose build', userOrigin: 'person' });
+    for (let i = 1; i <= 603; i++) {
+      h.store.appendEvent('worker-alpha', 'turn-long-606', 'message.delta', { text: `step_${i} ` });
+    }
+    h.store.appendEvent('worker-alpha', 'turn-long-606', 'tool.end', {
+      id: 'tool-verbose-1',
+      name: 'run_command',
+      command: 'npm run verbose-build',
+      file: 'src/verbose.ts',
+      exit_code: 0,
+      status: 'completed',
+      output: 'LongSpanningTurnCompletedMarker ok',
+    });
+    h.store.appendEvent('worker-alpha', 'turn-long-606', 'turn.done', { stopReason: 'end_turn' });
+
+    // Turn 2: 3-event short turn returning final conclusion right after the 606-event turn (total 609 events).
+    h.store.appendEvent('worker-alpha', 'turn-short-2', 'turn.started', { text: 'Return concise verdict', userOrigin: 'person' });
+    h.store.appendEvent('worker-alpha', 'turn-short-2', 'message.delta', {
+      text: 'ShortFollowupConclusion_609 delivered cleanly.',
+    });
+    h.store.appendEvent('worker-alpha', 'turn-short-2', 'turn.done', { stopReason: 'end_turn' });
+
+    h.store.saveHubSetting(WORKER_SESSION_RETRIEVAL_SETTING_KEY, { enabled: true });
+    h.store.saveCoordination(
+      'lead-1',
+      JSON.stringify({
+        rootId: 'lead-1',
+        paused: false,
+        directories: [h.cwd],
+        agents: ['pi'],
+        members: [{ id: 'worker-alpha', name: 'alpha' }],
+        deliveries: [],
+      }),
+    );
+
+    const coord = new CoordinationManager(h.store, h.manager, h.socket);
+    const localServer = coordinationServer(coord);
+    const cliSocket = join(h.dir, 'ipc', 'spanning-cli.sock');
+    await listenPrivate(localServer, cliSocket);
+
+    const origListEvents = h.store.listEvents.bind(h.store);
+    const listEventsCalls: Array<{ afterSeq: number; limit: number; returned: number }> = [];
+    h.store.listEvents = ((threadId: string, afterSeq = 0, limit = 5000) => {
+      const out = origListEvents(threadId, afterSeq, limit);
+      if (threadId === 'worker-alpha') {
+        listEventsCalls.push({ afterSeq, limit, returned: out.length });
+      }
+      return out;
+    }) as typeof h.store.listEvents;
+
+    try {
+      const env = { ...process.env, ...coord.environment('lead-1'), LOOPX_WORKBENCH_TEAM_SOCKET: cliSocket, LOOPX_NODE_BIN: process.execPath };
+      const runCli = async (args: string[]) => {
+        const { stdout } = await execFileAsync(cliBin, args, { env, encoding: 'utf8' });
+        return JSON.parse(stdout) as WorkerSessionRetrievalResponse;
+      };
+
+      // Query 1 scans events 1..600 (partial coverage, scan_seq advances to 600 while indexed_seq stays 0).
+      const page1 = await runCli(['session', 'timeline', 'alpha', '--limit', '5', '--execute']);
+      assert.equal(page1.receipt.coverage_state, 'partial');
+      assert.equal(page1.receipt.status, 'degraded');
+      assert.equal(listEventsCalls[0]?.afterSeq, 0);
+
+      // Query 2 scans strictly after scan_seq=600 (only the remaining 9 events!), finishes Turn 1 & Turn 2, and reaches complete coverage.
+      const page2 = await runCli(['session', 'search', 'alpha', '--query', 'ShortFollowupConclusion_609', '--execute']);
+      assert.equal(listEventsCalls[1]?.afterSeq, 600);
+      assert.equal(listEventsCalls[1]?.returned, 9);
+      assert.equal(page2.receipt.coverage_state, 'complete');
+      assert.equal(page2.receipt.status, 'completed');
+      assert.equal(page2.context.hits?.[0]?.turn_id, 'turn-short-2');
+
+      // Both turns are now permanently indexed; Query 3 reads 0 raw events.
+      const timeline = await runCli(['session', 'timeline', 'alpha', '--limit', '5', '--execute']);
+      assert.equal(listEventsCalls[2]?.afterSeq, 609);
+      assert.equal(listEventsCalls[2]?.returned, 0);
+      assert.deepEqual(
+        timeline.context.timeline?.map((item) => item.turn_id),
+        ['turn-short-2', 'turn-long-606'],
+      );
+    } finally {
+      h.store.listEvents = origListEvents;
+      coord.dispose();
+      await new Promise<void>((r) => localServer.close(() => r()));
+    }
+  } finally {
+    await h.close();
+  }
+});
