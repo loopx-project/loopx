@@ -546,13 +546,6 @@ test("stride_decision_v3 provides lightweight always-on default stride without w
     proposal.reference_obligation_id,
   )!;
   assert.equal(contract.compact_schema, "stride_decision_v3");
-  const compactExample = contract.compact_example as Record<string, unknown>;
-  assert.equal(compactExample.schema_version, "stride_decision_v3");
-  assert.equal(Object.hasOwn(compactExample, "strategy_version"), false);
-  assert.ok(
-    JSON.stringify(compactExample).length < JSON.stringify(contract.minimal_example).length,
-    "compact_example must be materially lighter than stride_decision_v2 minimal_example",
-  );
 
   const compactDecision = {
     schema_version: "stride_decision_v3",
@@ -570,6 +563,10 @@ test("stride_decision_v3 provides lightweight always-on default stride without w
       minimum_evidence: "Passing parity tests and verified writeback receipt.",
     },
   };
+  assert.ok(
+    JSON.stringify(compactDecision).length < JSON.stringify(contract.minimal_example).length,
+    "stride_decision_v3 must be materially lighter than stride_decision_v2 minimal_example",
+  );
 
   const [normalized, usage] = normalizeStrideDecision(compactDecision);
   assert.ok(normalized);

@@ -477,24 +477,6 @@ export function strideControlContract(context: JsonObject, obligationId: unknown
     evidence_refs: [], lesson: "Example only: inspect subsequent work and evidence before replacing these unknowns."};
   if (basis) example.explore_review = {revision: basis.revision, disposition: basis.availability === "unavailable" ? "unavailable" : "deferred",
     considered_refs: [], reason: "Example only: inspect applicable findings, counterexamples and alternatives, then replace."};
-  const compactExample: JsonObject = {
-    schema_version: COMPACT_STRIDE_DECISION_SCHEMA,
-    reference_context_id: context.context_id ?? null,
-    reference_obligation_id: obligationId,
-    basis: "uncertain_evidence",
-    action: "verify",
-    axes: {
-      work_slice: "Complete the bounded slice and checks needed for the adoption decision.",
-      route_distance: "Test only the unresolved assumption before changing method.",
-      validation_scope: "Verify disputed outcome and failure case under identical constraints.",
-    },
-    next_probe: {
-      scope: "One complete decision-relevant check.",
-      minimum_evidence: "Verified outcome and relevant failure evidence.",
-    },
-    ...(previous ? {previous_review: example.previous_review} : {}),
-    ...(basis ? {explore_review: example.explore_review} : {}),
-  };
   return {schema_version: decisionSchema.schema_version, strategy_version: LIVE_STRIDE_STRATEGY,
     compact_schema: COMPACT_STRIDE_DECISION_SCHEMA,
     reference_context_id: context.context_id ?? null, reference_obligation_id: obligationId,
@@ -502,11 +484,7 @@ export function strideControlContract(context: JsonObject, obligationId: unknown
     basis_options: decisionSchema.basis_options,
     required_fields: ["schema_version", "strategy_version", "reference_context_id", "reference_obligation_id",
       "basis", "action", "axes", "next_probe", ...(previous ? ["previous_review"] : []), ...(basis ? ["explore_review"] : [])],
-    compact_required_fields: ["schema_version", "reference_context_id", "reference_obligation_id",
-      "basis", "action", "axes", "next_probe", ...(previous ? ["previous_review"] : []), ...(basis ? ["explore_review"] : [])],
     axis_plan_limit: decisionSchema.axis_plan_limit,
-    compact_axis_limit: STRIDE_COMPACT_AXIS_LIMIT,
-    compact_required_probe_fields: [...STRIDE_COMPACT_REQUIRED_PROBE_FIELDS],
     axis_reason_limit: decisionSchema.axis_reason_limit, probe_field_limits: STRIDE_PROBE_LIMITS,
     decision_value_review: {...decisionValueReview},
     review_text_limit: decisionSchema.review_text_limit,
@@ -545,7 +523,6 @@ export function strideControlContract(context: JsonObject, obligationId: unknown
       },
     } : {}),
     minimal_example: example,
-    compact_example: compactExample,
     attachment: "agent_vision.stride_decision", requires_evidence_linked_path: true,
     required_on_periodic_review: true,
     rule: "Enabled periodic and observed-stall reviews require a current evidence-linked Vision path and stride decision before any settlement, including progress/successor/blocker/terminal exits. " +
