@@ -430,6 +430,10 @@ export function createEffectRuntimeHandlers(
       "quota.delivery_workspace_causality.evaluate",
       lazyHandler(() => import("./quota/settlement_workspace_causality.ts"), ({evaluateDeliveryWorkspaceCausality}) => evaluateDeliveryWorkspaceCausality),
     ],
+    [
+      "quota.slot_preview.evaluate",
+      lazyHandler(() => import("./quota/slot_preview_policy.ts"), ({evaluateSlotPreviewPolicy}) => evaluateSlotPreviewPolicy),
+    ],
     ["quota.spend.commit", lazyHandler(() => import("./quota/spend_commit.ts"), ({evaluateQuotaSpendCommit}) => evaluateQuotaSpendCommit)],
     ["quota.void.commit", lazyHandler(() => import("./quota/void_commit.ts"), ({evaluateQuotaVoidCommit}) => evaluateQuotaVoidCommit)],
     ["quota.settlement.read", lazyHandler(() => import("./quota/settlement_readback.ts"), ({readQuotaSettlement}) => readQuotaSettlement)],
