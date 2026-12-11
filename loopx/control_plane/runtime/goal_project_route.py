@@ -15,6 +15,7 @@ def resolve_goal_project_route(
     registry_path: Path,
     goal_id: str,
     project_override: str | Path | None = None,
+    undeclared_runtime_root: Path | None = None,
 ) -> tuple[dict[str, Any], Path, dict[str, Any]]:
     """Resolve a goal-scoped control-plane command to its canonical project.
 
@@ -27,6 +28,7 @@ def resolve_goal_project_route(
     route = resolve_goal_source_runtime_route(
         registry_path=registry_path,
         goal_id=goal_id,
+        undeclared_runtime_root=undeclared_runtime_root,
     )
     source_registry = Path(str(route["source_registry"])).expanduser().resolve()
 
@@ -50,6 +52,7 @@ def resolve_goal_project_route(
             route = resolve_goal_source_runtime_route(
                 registry_path=project_registry,
                 goal_id=goal_id,
+                undeclared_runtime_root=undeclared_runtime_root,
             )
             source_registry = Path(str(route["source_registry"])).expanduser().resolve()
             _, goal = load_goal(source_registry)
