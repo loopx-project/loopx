@@ -285,3 +285,104 @@ def test_oar_turn_context_delivery_offline_parity_with_generic_cli(tmp_path: Pat
     )
     assert '"mode":"delta"' not in client.sent_prompts[5]
     assert len(client.sent_prompts[5].encode("utf-8")) == len(generic_prompt_6.encode("utf-8"))
+
+
+def test_oar_turn_host_pre_prompt_failure_preserves_error_and_closes_session(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pre-prompt resume mismatch or binding write failure must not raise UnboundLocalError or leak the OAR session."""
+    from loopx.control_plane.turn_driver.host_failure import BuiltInHostError
+
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    fixture = _fixture_module()
+    project, runtime, _workspace, registry = fixture._write_fixture(tmp_path, turn_count=2)
+    state = project / ".codex/goals" / fixture.GOAL_ID / "ACTIVE_GOAL_STATE.md"
+    summary = parse_active_state_todos(state.read_text(encoding="utf-8"), state_path=state, item_limit=None)
+    initialize_canonical_authority(
+        runtime,
+        fixture.GOAL_ID,
+        build_todo_runtime_shadow_projection(
+            goal_id=fixture.GOAL_ID,
+            handoff_mode="soft_claim",
+            todos=summary["agent_todos"]["items"],
+        ),
+        state_path=state,
+        provider="sqlite",
+    )
+    closed_sessions: list[str] = []
+    prompt_calls = 0
+
+    candidate = {
+        "result_kind": "validated_progress",
+        "classification": "seed_session",
+        "summary": "Seeded OAR native session binding.",
+        "recommended_action": "Continue next turn.",
+        "next_action": "Resume seeded session.",
+        "delivery_batch_scale": "single_surface",
+        "delivery_outcome": "outcome_progress",
+        "path_delta_mode": "unchanged",
+        "vision_unchanged_reason": "Seed turn.",
+        "work_evidence": ["Seeded session"],
+        "validation_evidence": ["Seed check"],
+    }
+    seed_req = _build_sanitized_request(
+        tmp_path, fixture, project, runtime, registry, tid="oar-pre-fail-seed", action="start_new"
+    )
+    run_oar_turn_host(
+        seed_req,
+        runtime_id="codex",
+        runtime_root=runtime,
+        project=project,
+        permission_mode="read_only",
+        oar_client=_OfflineOarClient(native_session_id="expected-native-id", candidate=candidate),
+    )
+
+    class _FakeOarClient:
+        def __init__(self, returned_native_id: str) -> None:
+            self._returned_native_id = returned_native_id
+
+        def open_session(self, _params: dict[str, Any], **_kwargs: Any) -> dict[str, Any]:
+            return {"session_key": "sess-key-1", "native_session_id": self._returned_native_id}
+
+        def prompt_stream(self, _params: dict[str, Any], **_kwargs: Any) -> dict[str, Any]:
+            nonlocal prompt_calls
+            prompt_calls += 1
+            raise AssertionError("prompt_stream must not run on pre-prompt failure")
+
+        def close_session(self, session_key: str, **_kwargs: Any) -> None:
+            closed_sessions.append(session_key)
+
+    req_resume = _build_sanitized_request(
+        tmp_path, fixture, project, runtime, registry, tid="oar-pre-fail-1", action="resume"
+    )
+    with pytest.raises(BuiltInHostError) as exc_info:
+        run_oar_turn_host(
+            req_resume,
+            runtime_id="codex",
+            runtime_root=runtime,
+            project=project,
+            permission_mode="read_only",
+            oar_client=_FakeOarClient("different-native-id"),
+        )
+    assert exc_info.value.failure_kind == "contract_rejected"
+    assert "did not resume" in str(exc_info.value)
+    assert closed_sessions == ["sess-key-1"]
+
+    closed_sessions.clear()
+    req_fresh = _build_sanitized_request(
+        tmp_path, fixture, project, runtime, registry, tid="oar-pre-fail-2", action="start_new"
+    )
+    blocked_runtime = tmp_path / "blocked-runtime"
+    blocked_runtime.write_text("not-a-directory", encoding="utf-8")
+    with pytest.raises(OSError):
+        run_oar_turn_host(
+            req_fresh,
+            runtime_id="codex",
+            runtime_root=blocked_runtime,
+            project=project,
+            permission_mode="read_only",
+            oar_client=_FakeOarClient("native-fresh-1"),
+        )
+    assert closed_sessions == ["sess-key-1"]
+    assert prompt_calls == 0

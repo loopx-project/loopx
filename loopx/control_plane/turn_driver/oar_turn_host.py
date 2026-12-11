@@ -197,6 +197,34 @@ def _rotate_oar_session_epoch(runtime_root: Path, runtime: str, session_id: str)
     return next_epoch
 
 
+def _build_oar_model_delivery(
+    *,
+    runtime_root: Path,
+    resolved_runtime: str,
+    native_session_id: str,
+    session_scope: str,
+    authority: Mapping[str, Any],
+    permission_mode: str,
+    profile_digest: str,
+    turn_key: str,
+) -> Any:
+    if not native_session_id or not isinstance(authority.get("_work_identity"), Mapping):
+        return None
+    from .session_context import managed_session_model_delivery
+
+    epoch = _read_oar_session_epoch(runtime_root, resolved_runtime, native_session_id)
+    return managed_session_model_delivery(
+        root=runtime_root / "context-delivery",
+        host=f"oar:{resolved_runtime}",
+        native_session=native_session_id,
+        session_id=session_scope,
+        identity=authority["_work_identity"],
+        policy={"permission_mode": permission_mode, "profile_digest": profile_digest},
+        capture_id=turn_key,
+        epoch=epoch,
+    )
+
+
 def run_oar_turn_host(
     request: Mapping[str, Any],
     *,
@@ -326,32 +354,27 @@ def run_oar_turn_host(
         else None
     )
 
+    compaction_observed = False
     try:
         if resume_id and native_session_id != resume_id:
             raise BuiltInHostError("OAR did not resume the selected native session", failure_kind="contract_rejected")
         store_session(native_session_id)
-        compaction_observed = False
 
         def _observe_oar_event(event: Any) -> None:
             nonlocal compaction_observed
             if _oar_event_indicates_compaction(event):
                 compaction_observed = True
 
-        deliver_model_input = None
-        if native_session_id and isinstance(authority.get("_work_identity"), Mapping):
-            from .session_context import managed_session_model_delivery
-
-            epoch = _read_oar_session_epoch(runtime_root, resolved_runtime, native_session_id)
-            deliver_model_input = managed_session_model_delivery(
-                root=runtime_root / "context-delivery",
-                host=f"oar:{resolved_runtime}",
-                native_session=native_session_id,
-                session_id=session_scope,
-                identity=authority["_work_identity"],
-                policy={"permission_mode": permission_mode, "profile_digest": profile_digest},
-                capture_id=str(request["turn_key"]),
-                epoch=epoch,
-            )
+        deliver_model_input = _build_oar_model_delivery(
+            runtime_root=runtime_root,
+            resolved_runtime=resolved_runtime,
+            native_session_id=native_session_id,
+            session_scope=session_scope,
+            authority=authority,
+            permission_mode=permission_mode,
+            profile_digest=profile_digest,
+            turn_key=str(request["turn_key"]),
+        )
         prompt_text = render_prompt(authority, deliver_model_input=deliver_model_input)
         prompt: dict[str, object] = {"sessionKey": session_key, "input": prompt_text}
         if isinstance(client, OarSessionClient):
