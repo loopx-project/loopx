@@ -135,12 +135,22 @@ function recommendation(...parts: JsonObject[]): JsonObject {
   return payload;
 }
 
-function followWorkLaneRecommendation(parts: JsonObject[], reason: string): JsonObject {
+function followWorkLaneRecommendation(
+  labels: JsonObject,
+  parts: JsonObject[],
+  reason: string,
+): JsonObject {
+  const recommendedMode =
+    typeof labels.recommended_mode === "string" && labels.recommended_mode
+      ? labels.recommended_mode
+      : "follow_lane_policy";
+  const spendPolicy =
+    typeof labels.spend_policy === "string" && labels.spend_policy
+      ? labels.spend_policy
+      : "follow active lane obligation; spend only after validated advancement, concrete blocker writeback, or a material monitor transition";
   return recommendation(...parts, {
-    recommended_mode: "follow_work_lane_contract",
-    spend_policy:
-      "follow work_lane_contract.obligation; spend only after validated " +
-      "advancement, concrete blocker writeback, or a material monitor transition",
+    recommended_mode: recommendedMode,
+    spend_policy: spendPolicy,
     reason,
   });
 }
@@ -224,7 +234,8 @@ interface RecommendationFacts {
   readonly waiting_notify_reason: string;
   readonly has_user_todos: boolean;
   readonly has_agent_todos: boolean;
-  readonly work_lane_contract: JsonObject;
+  readonly lane_state: JsonObject;
+  readonly lane_guidance_labels: JsonObject;
   readonly stall_self_repair: JsonObject | null;
   readonly self_repair_enabled: boolean;
   readonly handoff_readiness: JsonObject;
@@ -255,7 +266,8 @@ function decodeFacts(params: JsonObject): RecommendationFacts {
     waiting_notify_reason: typeof request.waiting_notify_reason === "string" ? request.waiting_notify_reason : "",
     has_user_todos: requireBoolean(request.has_user_todos, "has_user_todos"),
     has_agent_todos: requireBoolean(request.has_agent_todos, "has_agent_todos"),
-    work_lane_contract: asObject(request.work_lane_contract),
+    lane_state: asObject(request.lane_state),
+    lane_guidance_labels: asObject(request.lane_guidance_labels),
     stall_self_repair: optionalObject(request.stall_self_repair),
     self_repair_enabled: requireBoolean(request.self_repair_enabled, "self_repair_enabled"),
     handoff_readiness: asObject(request.handoff_readiness),
@@ -413,7 +425,7 @@ export function buildHeartbeatRecommendationPolicy(params: JsonObject): JsonObje
   }
 
   // 8. Monitor lane
-  const lane = facts.work_lane_contract;
+  const lane = facts.lane_state;
   if (lane.lane === "continuous_monitor") {
     const mustAttempt = lane.must_attempt_work;
     if (mustAttempt === false) {
@@ -447,9 +459,15 @@ export function buildHeartbeatRecommendationPolicy(params: JsonObject): JsonObje
       });
     }
     if (mustAttempt === true && !facts.has_user_todos) {
+      const monitorReason =
+        typeof facts.lane_guidance_labels.monitor_reason === "string" &&
+        facts.lane_guidance_labels.monitor_reason
+          ? facts.lane_guidance_labels.monitor_reason
+          : "active lane policy governs monitor-vs-advancement routing";
       const payload = followWorkLaneRecommendation(
+        facts.lane_guidance_labels,
         [],
-        "work_lane_contract is the machine contract for monitor-vs-advancement routing",
+        monitorReason,
       );
       if (Object.keys(facts.post_handoff_latest_run).length > 0) {
         const latestRun = compactLatestRun(facts.post_handoff_latest_run);
@@ -508,6 +526,7 @@ export function buildHeartbeatRecommendationPolicy(params: JsonObject): JsonObje
     }
     if (facts.has_agent_todos && progressScope === "dependency_observation") {
       return followWorkLaneRecommendation(
+        facts.lane_guidance_labels,
         [activeObservation],
         "latest post-handoff run was dependency observation; the work " +
           "lane contract decides whether to advance backlog or record a " +

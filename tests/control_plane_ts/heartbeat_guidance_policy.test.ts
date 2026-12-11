@@ -21,7 +21,15 @@ function baseFacts(overrides: Record<string, unknown> = {}): Record<string, unkn
     waiting_notify_reason: "",
     has_user_todos: false,
     has_agent_todos: false,
-    work_lane_contract: {lane: "advancement", must_attempt_work: true},
+    lane_state: {lane: "advancement", must_attempt_work: true},
+    lane_guidance_labels: {
+      recommended_mode: "follow_work_lane_contract",
+      spend_policy:
+        "follow work_lane_contract.obligation; spend only after validated " +
+        "advancement, concrete blocker writeback, or a material monitor transition",
+      monitor_reason:
+        "work_lane_contract is the machine contract for monitor-vs-advancement routing",
+    },
     stall_self_repair: null,
     self_repair_enabled: false,
     handoff_readiness: {},
@@ -92,13 +100,13 @@ test("heartbeat recommendation policy enforces ordered precedence across all 12 
 
   const cmd = buildHeartbeatRecommendationPolicy(baseFacts({
     agent_command: "loopx run",
-    work_lane_contract: {lane: "continuous_monitor", must_attempt_work: false},
+    lane_state: {lane: "continuous_monitor", must_attempt_work: false},
   }));
   assert.equal(cmd.recommended_mode, "run_agent_command");
   assert.equal(cmd.command, "loopx run");
 
   const quietMonitorNonRunnable = buildHeartbeatRecommendationPolicy(baseFacts({
-    work_lane_contract: {
+    lane_state: {
       lane: "continuous_monitor",
       must_attempt_work: false,
       non_runnable_non_monitor_count: 3,
@@ -108,7 +116,7 @@ test("heartbeat recommendation policy enforces ordered precedence across all 12 
   assert.match(String(quietMonitorNonRunnable.reason), /3 non-monitor todo/);
 
   const dueMonitor = buildHeartbeatRecommendationPolicy(baseFacts({
-    work_lane_contract: {lane: "continuous_monitor", must_attempt_work: true},
+    lane_state: {lane: "continuous_monitor", must_attempt_work: true},
     post_handoff_latest_run: {classification: "ok", extra: "ignored"},
     latest_run_progress_scope_raw: "dependency_observation",
   }));

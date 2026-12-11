@@ -189,7 +189,21 @@ def build_heartbeat_recommendation(
             "waiting_notify_reason": waiting_notify_reason,
             "has_user_todos": has_user_todos,
             "has_agent_todos": has_agent_todos,
-            "work_lane_contract": resolved_work_lane,
+            "lane_state": {
+                "lane": resolved_work_lane.get("lane"),
+                "must_attempt_work": resolved_work_lane.get("must_attempt_work"),
+                "non_runnable_non_monitor_count": resolved_work_lane.get("non_runnable_non_monitor_count"),
+            },
+            "lane_guidance_labels": {
+                "recommended_mode": "follow_work_lane_contract",
+                "spend_policy": (
+                    "follow work_lane_contract.obligation; spend only after validated "
+                    "advancement, concrete blocker writeback, or a material monitor transition"
+                ),
+                "monitor_reason": (
+                    "work_lane_contract is the machine contract for monitor-vs-advancement routing"
+                ),
+            },
             "stall_self_repair": _as_payload(stall_self_repair) if stall_self_repair is not None else None,
             "self_repair_enabled": self_repair_enabled,
             "handoff_readiness": handoff_readiness,
