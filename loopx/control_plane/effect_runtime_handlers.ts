@@ -950,6 +950,10 @@ export function createEffectRuntimeHandlers(
       lazyHandler(() => import("./work_items/replan_settlement.ts"), ({projectTodoLifecycleSettlementReentry}) => projectTodoLifecycleSettlementReentry),
     ],
     [
+      "work_item.autonomous_replan_ack.evaluate",
+      lazyHandler(() => import("./work_items/autonomous_replan_ack_policy.ts"), ({evaluateAutonomousReplanAckPolicy}) => evaluateAutonomousReplanAckPolicy),
+    ],
+    [
       "verify_tree.frontier.project",
       lazyHandler(() => import("./verify_tree/frontier.ts"), ({projectVerifyTreeFrontierFromRuntime}) => projectVerifyTreeFrontierFromRuntime),
     ],
