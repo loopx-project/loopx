@@ -593,6 +593,17 @@ export class ThreadManager {
     this.diagnosticCache.delete(agent);
   }
 
+  /** Lightweight synchronous lookup of an agent instance's label and interactive login capability. */
+  agentLoginInfo(agent: string): { id: string; label: string; login: 'wizard' | 'terminal' | null } | null {
+    const adapter = this.adapters.get(agent);
+    if (!adapter) return null;
+    return {
+      id: agent,
+      label: adapter.label,
+      login: adapter.startLogin ? 'wizard' : adapter.loginCommand ? 'terminal' : null,
+    };
+  }
+
   /** Commands for an agent. `cwd` selects project-level commands and must be an allowed workdir. */
   async listCommands(agent: string, cwd?: string): Promise<SlashCommand[]> {
     const adapter = this.adapters.get(agent);

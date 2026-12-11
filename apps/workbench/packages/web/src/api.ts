@@ -347,7 +347,7 @@ export type StewardInlineCard =
   | {
       id: string;
       kind: 'supervision_alert';
-      alertKind: 'no_progress' | 'transient_exhausted' | 'permanent_error' | 'usage_limit';
+      alertKind: 'no_progress' | 'transient_exhausted' | 'permanent_error' | 'usage_limit' | 'auth_expired';
       threadId: string;
       threadTitle: string;
       turnId: string | null;
@@ -355,6 +355,9 @@ export type StewardInlineCard =
       detail: string | null;
       retryCount: number;
       detectedAt: string;
+      agentId?: string | null;
+      agentLabel?: string | null;
+      reloginMode?: 'wizard' | 'terminal' | null;
     }
   | {
       id: string;
@@ -426,7 +429,7 @@ export interface StewardSupervisionStatus {
   activeGrants: StewardSupervisionGrant[];
   activeAlerts: Array<{
     id: string;
-    alertKind: 'no_progress' | 'transient_exhausted' | 'permanent_error' | 'usage_limit';
+    alertKind: 'no_progress' | 'transient_exhausted' | 'permanent_error' | 'usage_limit' | 'auth_expired';
     threadId: string;
     threadTitle: string;
     turnId: string | null;
@@ -434,6 +437,9 @@ export interface StewardSupervisionStatus {
     detail: string | null;
     retryCount: number;
     detectedAt: string;
+    agentId?: string | null;
+    agentLabel?: string | null;
+    reloginMode?: 'wizard' | 'terminal' | null;
   }>;
   pendingQuestions: Array<{
     id: string;
@@ -687,6 +693,11 @@ export interface StewardSurfaceSnapshot {
   generatedAt: string;
   supervisionEnabled?: boolean;
   loopSupervisionPaused?: boolean;
+  loopSupervisionPausedReason?: string | null;
+  loopStandingSupervision?: {
+    armedAt: string;
+    source: 'top_bar' | 'chat_input';
+  } | null;
   counts: {
     needsYou: number;
     coreActions?: number;
@@ -2186,8 +2197,15 @@ export class Api {
   stewardDismissFreeTextQuestion(threadId: string): Promise<{ threadId: string; dismissed: boolean }> {
     return this.request('POST', `/api/steward/supervision/questions/${encodeURIComponent(threadId)}/dismiss`, {});
   }
-  stewardDismissAlert(threadId: string): Promise<{ threadId: string; dismissed: boolean }> {
-    return this.request('POST', `/api/steward/supervision/alerts/${encodeURIComponent(threadId)}/dismiss`, {});
+  stewardDismissAlert(
+    threadId: string,
+    opts?: { resumeAuthFence?: boolean },
+  ): Promise<{ threadId: string; dismissed: boolean; resumedLoopScopeKey?: string | null }> {
+    return this.request(
+      'POST',
+      `/api/steward/supervision/alerts/${encodeURIComponent(threadId)}/dismiss`,
+      opts?.resumeAuthFence ? { resumeAuthFence: true } : {},
+    );
   }
   stewardDismissCoreAction(proposalId: string): Promise<{ proposalId: string; dismissed: boolean; dismissedAt: string }> {
     return this.request('POST', `/api/steward/core-actions/${encodeURIComponent(proposalId)}/dismiss`, {});
@@ -2247,7 +2265,14 @@ export class Api {
     parentThreadId?: string;
     enabled: boolean;
     reason?: string;
-  }): Promise<{ scopeKey: string; enabled: boolean; pausedReason: string | null; updatedAt: string }> {
+    source?: 'top_bar' | 'chat_input';
+  }): Promise<{
+    scopeKey: string;
+    enabled: boolean;
+    pausedReason: string | null;
+    standingIntent?: { armedAt: string; source: 'top_bar' | 'chat_input' } | null;
+    updatedAt: string;
+  }> {
     return this.request('POST', '/api/steward/supervision/loop', body);
   }
   exploreSources(): Promise<ExploreSource[]> { return this.request('GET', '/api/personal/explore/sources'); }
