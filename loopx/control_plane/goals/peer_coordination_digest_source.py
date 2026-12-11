@@ -1259,3 +1259,56 @@ def resolve_steering_sibling_peer_work_guidance(
         return None, None
     basis_digest = str(projection.get("basis_digest") or "").strip() or None
     return rendered, basis_digest
+
+
+def resolve_controller_topic_sibling_peer_guidance(
+    runtime_controller: Any,
+    *,
+    manager: bool,
+    goal_id: str,
+    agent_id: str,
+    session_id: str | None,
+    ingress_id: str,
+) -> tuple[str | None, Any]:
+    """Resolve optional bounded sibling guidance and a no-arg commit callback for Goal Topic turns."""
+    raw_reg_path = getattr(runtime_controller, "registry_path", None)
+    if manager or raw_reg_path is None:
+        return None, lambda: None
+    raw_coord_root = getattr(runtime_controller, "coordination_runtime_root", None)
+    if raw_coord_root is None and hasattr(getattr(runtime_controller, "store", None), "root"):
+        raw_coord_root = runtime_controller.store.root.parent
+    if raw_coord_root is None:
+        return None, lambda: None
+    runtime_root = Path(raw_coord_root)
+    loaded_session = (
+        runtime_controller.store.load_session(session_id)
+        if session_id and hasattr(runtime_controller, "store")
+        else None
+    ) or {}
+    active_tid = str(loaded_session.get("active_turn_id") or "").strip()
+    dedup_scope = (
+        f"lark-topic:{session_id}:{active_tid}"
+        if session_id and active_tid
+        else (f"lark-topic-session:{session_id}" if session_id else None)
+    )
+    guidance, basis = resolve_steering_sibling_peer_work_guidance(
+        registry_path=Path(raw_reg_path),
+        runtime_root=runtime_root,
+        goal_id=goal_id,
+        agent_id=agent_id,
+        dedup_scope_key=dedup_scope,
+        ingress_id=ingress_id,
+    )
+
+    def _commit() -> None:
+        if dedup_scope and basis:
+            commit_sibling_peer_work_dedup_basis(
+                runtime_root=runtime_root,
+                goal_id=goal_id,
+                agent_id=agent_id,
+                dedup_scope_key=dedup_scope,
+                basis_digest=basis,
+                ingress_id=ingress_id,
+            )
+
+    return guidance, _commit
