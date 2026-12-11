@@ -12,6 +12,8 @@ import { evaluateVerifyTreeDrift, observeExternalVerifyTreeBinding } from "./dri
 import { type LocalVerifyTreeWorkspace, withLocalVerifyTreeWorkspace } from "./local_workspace.ts";
 import type { DomainVerifyTreePack, DriftFinding, ExternalPackBinding } from "./types.ts";
 
+export { validateDomainPackManifest };
+
 export interface DomainPackTreeValidationResult {
   readonly ok: boolean;
   readonly violations: readonly DomainPackViolation[];
