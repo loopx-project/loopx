@@ -114,19 +114,10 @@ def test_generation_schema_enforces_episode_evidence_before_provider_output(prep
 
 def _write_synthetic_codex(directory: Path, stem: str, script_body: str) -> str:
     """Create a directly spawnable synthetic codex executable on POSIX and Windows."""
-    if os.name == "nt":
-        py_path = directory / f"{stem}.py"
-        py_path.write_text(script_body, encoding="utf-8")
-        launcher = directory / f"{stem}.cmd"
-        launcher.write_text(
-            f'@echo off\r\n"{sys.executable}" -I "{py_path}" %*\r\n',
-            encoding="utf-8",
-        )
-        return str(launcher)
-    script = directory / stem
-    script.write_text(f"#!{sys.executable}\n{script_body}", encoding="utf-8")
-    script.chmod(0o700)
-    return str(script)
+    from tests.control_plane.host_process_fixture import write_python_host_fixture
+
+    shebang = "#!python" if os.name == "nt" else f"#!{sys.executable}"
+    return str(write_python_host_fixture(directory / stem, f"{shebang}\n{script_body}"))
 
 
 def _rmtree_extended(path: Path) -> None:
@@ -138,7 +129,7 @@ def _rmtree_extended(path: Path) -> None:
 
 def provider(
     tmp_path: Path, *, delay=0, code=0, invalid=False, invalid_utf8=False,
-    expected_home=None,
+    expected_home=None, stem: str = "codex-fixture",
 ) -> str:
     output = {
         "assessments": [
@@ -182,7 +173,7 @@ Path(sys.argv[sys.argv.index('-o')+1]).write_bytes({payload!r})
 sys.stderr.buffer.write("\\u5408\\u6210\\u8bca\\u65ad".encode("utf-8"))
 sys.stdout.buffer.write((json.dumps({{'type':'turn.completed','message':'\\u5206\\u6790\\u5b8c\\u6210','usage':{{'input_tokens':12,'output_tokens':3}}}},ensure_ascii=False)+'\\n').encode("utf-8"))
 """
-    return _write_synthetic_codex(tmp_path, "codex-fixture", body)
+    return _write_synthetic_codex(tmp_path, stem, body)
 
 
 @pytest.mark.parametrize("chat_home", [None, "", "selected-chat-home"])
@@ -580,7 +571,8 @@ def test_execute_with_staged_provider_process_paths_runs_real_child_and_cleans_u
         return original_provider_paths(directory, platform_name="nt")
 
     monkeypatch.setattr(tempfile, "tempdir", str(short_temp))
-    monkeypatch.setattr(ta, "_provider_process_paths", forced_windows_paths)
+    if os.name != "nt":
+        monkeypatch.setattr(ta, "_provider_process_paths", forced_windows_paths)
 
     deep_root = tmp_path / "goal-sources"
     try:
@@ -642,7 +634,7 @@ sys.stdout.buffer.write((json.dumps({{"type": "turn.completed", "usage": {{"inpu
             execute(
                 prepared,
                 deep_jobs_root,
-                codex=provider(short_temp, invalid_utf8=True),
+                codex=provider(short_temp, invalid_utf8=True, stem="codex-invalid"),
             )
         assert (
             windows_extended_path(deep_job_dir / "model-output.json").read_bytes()
@@ -653,13 +645,14 @@ sys.stdout.buffer.write((json.dumps({{"type": "turn.completed", "usage": {{"inpu
 
         # 2. Cancellation terminates child before removing staged cwd.
         cancel_results: list[dict] = []
+        cancel_codex = provider(short_temp, delay=30, stem="codex-cancel")
         worker = threading.Thread(
             target=lambda: cancel_results.append(
                 execute(
                     prepared,
                     deep_jobs_root,
                     retry=True,
-                    codex=provider(short_temp, delay=30),
+                    codex=cancel_codex,
                 )
             )
         )

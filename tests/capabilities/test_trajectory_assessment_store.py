@@ -30,19 +30,10 @@ from loopx.capabilities.benchmark_toolkit.trajectory_assessment_store import (
 
 def _write_synthetic_codex(directory, stem: str, script_body: str) -> str:
     """Create a directly spawnable synthetic codex executable on POSIX and Windows."""
-    if os.name == "nt":
-        py_path = directory / f"{stem}.py"
-        py_path.write_text(script_body, encoding="utf-8")
-        launcher = directory / f"{stem}.cmd"
-        launcher.write_text(
-            f'@echo off\r\n"{sys.executable}" -I "{py_path}" %*\r\n',
-            encoding="utf-8",
-        )
-        return str(launcher)
-    launcher = directory / stem
-    launcher.write_text(f"#!{sys.executable}\n{script_body}", encoding="utf-8")
-    launcher.chmod(0o700)
-    return str(launcher)
+    from tests.control_plane.host_process_fixture import write_python_host_fixture
+
+    shebang = "#!python" if os.name == "nt" else f"#!{sys.executable}"
+    return str(write_python_host_fixture(directory / stem, f"{shebang}\n{script_body}"))
 
 
 @pytest.fixture
@@ -2040,9 +2031,11 @@ def test_source_scoped_deep_namespace_uses_windows_extended_path_without_shorten
 def test_source_scoped_deep_namespace_register_execute_and_readback_end_to_end(
     tmp_path, monkeypatch
 ):
-    """Issue #7363 end-to-end: register deep source pack, execute synthetic provider, read back paths & hashes."""
+    """Issue #7363 end-to-end: register deep source pack, cancel/reject controls, execute synthetic provider, read back raw output & hashes."""
     import shutil
     import tempfile
+    import threading
+    import time
     from pathlib import Path
     from loopx.capabilities.benchmark_toolkit import (
         trajectory_assessment as ta,
@@ -2057,10 +2050,12 @@ def test_source_scoped_deep_namespace_register_execute_and_readback_end_to_end(
         return original_provider_paths(directory, platform_name="nt")
 
     monkeypatch.setattr(tempfile, "tempdir", str(short_temp))
-    monkeypatch.setattr(ta, "_provider_process_paths", forced_windows_paths)
+    if os.name != "nt":
+        monkeypatch.setattr(ta, "_provider_process_paths", forced_windows_paths)
 
     analysis_anchor = tmp_path / "source-analysis"
     source_anchor = tmp_path / "deep-evidence"
+    overlong_temp_anchor = tmp_path / ("t" * 80)
     try:
         namespace = "c" * 64
         deep_runtime_root = analysis_anchor / "goal-sources" / namespace
@@ -2119,7 +2114,7 @@ def test_source_scoped_deep_namespace_register_execute_and_readback_end_to_end(
             encoding="utf-8",
         )
 
-        # Register using plain long paths (production API owns extended-path IO).
+        # 1. Register using plain long paths (production API owns extended-path IO).
         registered = register_pack(
             runtime_root=deep_runtime_root,
             owner_goal_id="owner-goal",
@@ -2148,6 +2143,87 @@ def test_source_scoped_deep_namespace_register_execute_and_readback_end_to_end(
             == evidence_sha256
         )
 
+        operation = dict(
+            runtime_root=deep_runtime_root,
+            owner_goal_id="owner-goal",
+            pack_id=registered["pack_id"],
+            analysis_key=registered["analysis_key"],
+        )
+        deep_job_dir = owner_dir / "jobs" / registered["analysis_key"]
+        assert len(str(deep_job_dir)) > 260
+
+        # 2. Cancel control via store entrypoints: child launches in short staged cwd,
+        # cancel_pack stops it, receipt persists cancelled state, and staging dir is removed.
+        cancel_cwd_log = short_temp / "cancel-cwd.txt"
+        cancel_codex = _write_synthetic_codex(
+            short_temp,
+            "codex-e2e-cancel",
+            f"""import os, time
+from pathlib import Path
+cwd = os.getcwd()
+assert len(cwd) <= 240, f"cwd too long: {{len(cwd)}}"
+Path({str(cancel_cwd_log)!r}).write_text(cwd, encoding="utf-8")
+time.sleep(30)
+""",
+        )
+        cancel_results: list[dict] = []
+        cancel_errors: list[BaseException] = []
+
+        def run_cancel_job() -> None:
+            try:
+                cancel_results.append(execute_pack(**operation, codex=cancel_codex))
+            except BaseException as exc:  # pragma: no cover - surfaced by assertion below
+                cancel_errors.append(exc)
+
+        worker = threading.Thread(target=run_cancel_job)
+        worker.start()
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            if (
+                cancel_cwd_log.is_file()
+                and windows_extended_path(deep_job_dir / "receipt.json").is_file()
+                and ta.read_job(deep_job_dir)["status"] == "running"
+            ):
+                break
+            time.sleep(0.02)
+        try:
+            cancel_ack = cancel_pack(**operation)
+            assert cancel_ack["cancel_requested"] is True
+        finally:
+            windows_extended_path(deep_job_dir / "cancel.request").touch()
+            worker.join(15)
+        assert not worker.is_alive()
+        assert cancel_errors == []
+        assert cancel_results[0]["status"] == "cancelled"
+        assert ta.read_job(deep_job_dir)["status"] == "cancelled"
+        assert not windows_extended_path(deep_job_dir / "assessment.json").exists()
+        cancel_cwd = Path(cancel_cwd_log.read_text(encoding="utf-8"))
+        assert len(str(cancel_cwd)) <= 240
+        assert not str(cancel_cwd).startswith("\\\\?\\")
+        assert not cancel_cwd.exists(), "cancelled staged provider cwd must be removed"
+        assert [p for p in short_temp.iterdir() if p.name.startswith("lxta-")] == []
+
+        # 3. Reject control via store entrypoint: overlong TEMP fails closed before staging
+        # and persists terminal failed status without leaving any staging directory behind.
+        overlong_temp = overlong_temp_anchor / ("u" * 80) / ("v" * 85)
+        windows_extended_path(overlong_temp).mkdir(parents=True)
+        monkeypatch.setattr(tempfile, "tempdir", str(overlong_temp))
+        with pytest.raises(OSError, match="Windows process path limit"):
+            execute_pack(**operation, retry=True, codex=cancel_codex)
+        rejected_receipt = ta.read_job(deep_job_dir)
+        assert rejected_receipt["status"] == "failed"
+        assert "Windows process path limit" in rejected_receipt["error"]
+        assert not windows_extended_path(deep_job_dir / "assessment.json").exists()
+        assert [
+            p
+            for p in windows_extended_path(overlong_temp).iterdir()
+            if p.name.startswith("lxta-")
+        ] == []
+        assert [p for p in short_temp.iterdir() if p.name.startswith("lxta-")] == []
+        monkeypatch.setattr(tempfile, "tempdir", str(short_temp))
+
+        # 4. Succeeding retry: synthetic provider runs in short staging dir, raw output bytes
+        # and terminal receipt persist in canonical >260-char job dir, and staging dir is cleaned.
         cwd_log = short_temp / "child-cwd.txt"
         output_payload = json.dumps(
             {
@@ -2187,23 +2263,22 @@ sys.stdout.buffer.write((json.dumps({{"type": "turn.completed", "usage": {{"inpu
 """
         codex_bin = _write_synthetic_codex(short_temp, "codex-e2e", script_body)
 
-        operation = dict(
-            runtime_root=deep_runtime_root,
-            owner_goal_id="owner-goal",
-            pack_id=registered["pack_id"],
-            analysis_key=registered["analysis_key"],
-        )
-        job = execute_pack(**operation, codex=codex_bin)
+        job = execute_pack(**operation, retry=True, codex=codex_bin)
         assert job["status"] == "succeeded"
+        assert job["attempt"] == 3
         assert job["analysis_key"] == registered["analysis_key"]
 
         child_cwd = Path(cwd_log.read_text(encoding="utf-8"))
         assert len(str(child_cwd)) <= 240
         assert not str(child_cwd).startswith("\\\\?\\")
         assert not child_cwd.exists(), "staged provider cwd must be removed after exit"
+        assert [p for p in short_temp.iterdir() if p.name.startswith("lxta-")] == []
 
-        deep_job_dir = owner_dir / "jobs" / registered["analysis_key"]
-        assert len(str(deep_job_dir)) > 260
+        raw_model_output = windows_extended_path(
+            deep_job_dir / "model-output.json"
+        ).read_bytes()
+        assert raw_model_output == output_payload.encode("utf-8")
+
         persisted_receipt = json.loads(
             windows_extended_path(deep_job_dir / "receipt.json").read_text(
                 encoding="utf-8"
@@ -2228,7 +2303,9 @@ sys.stdout.buffer.write((json.dumps({{"type": "turn.completed", "usage": {{"inpu
             **operation, source_id="facts", first_line=2, last_line=2
         )
         assert citation["text"] == evidence_line
+        assert windows_extended_path(deep_source_root / "facts.txt").read_bytes() == evidence
     finally:
         shutil.rmtree(windows_extended_path(analysis_anchor), ignore_errors=True)
         shutil.rmtree(windows_extended_path(source_anchor), ignore_errors=True)
+        shutil.rmtree(windows_extended_path(overlong_temp_anchor), ignore_errors=True)
         shutil.rmtree(windows_extended_path(short_temp), ignore_errors=True)

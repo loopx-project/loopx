@@ -18,7 +18,10 @@ import time
 from typing import Any, Iterator
 
 from ...control_plane.effect_runtime import effect_runtime_result
-from ...control_plane.runtime.file_paths import windows_extended_path
+from ...control_plane.runtime.file_paths import (
+    open_binary_read_sharing_delete,
+    windows_extended_path,
+)
 from ...control_plane.runtime.private_permissions import protect_private_path
 from ..native_chat.codex_context import shared_chatgpt_transport
 
@@ -59,11 +62,28 @@ def _terminate_process(process: subprocess.Popen[str]) -> None:
         process.wait()
 
 
+def _replace_with_windows_retry(temporary: Path, target: Path) -> None:
+    deadline = time.monotonic() + 0.5
+    while True:
+        try:
+            temporary.replace(target)
+            return
+        except OSError as error:
+            remaining = deadline - time.monotonic()
+            if (
+                os.name != "nt"
+                or getattr(error, "winerror", None) != 5
+                or remaining <= 0
+            ):
+                raise
+            time.sleep(min(0.05, remaining))
+
+
 def _write_bytes(path: Path, data: bytes) -> None:
     target = windows_extended_path(path)
     temporary = windows_extended_path(path.with_suffix(".tmp"))
     temporary.write_bytes(data)
-    temporary.replace(target)
+    _replace_with_windows_retry(temporary, target)
 
 
 @dataclass(frozen=True)
@@ -187,7 +207,7 @@ def _write(path: Path, value: Any) -> None:
     temporary.write_text(
         json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )
-    temporary.replace(target)
+    _replace_with_windows_retry(temporary, target)
 
 
 def prepare(
@@ -208,9 +228,10 @@ def prepare(
 
 
 def read_job(directory: Path) -> dict[str, Any]:
-    receipt = json.loads(
-        (windows_extended_path(directory) / "receipt.json").read_text(encoding="utf-8")
-    )
+    with open_binary_read_sharing_delete(
+        windows_extended_path(directory) / "receipt.json"
+    ) as stream:
+        receipt = json.loads(stream.read().decode("utf-8"))
     if receipt.get("schema_version") != "trajectory_assessment_job_v1":
         raise ValueError("Unsupported trajectory assessment receipt")
     return receipt
