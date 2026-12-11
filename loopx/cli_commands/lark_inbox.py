@@ -349,6 +349,37 @@ def register_lark_inbox_commands(
     collector_run.add_argument("--config", required=True)
     collector_run.add_argument("--lark-cli-executable", required=True)
     collector_run.add_argument("--node-executable")
+    card_templates = sub.add_parser(
+        "card-templates",
+        help="List, describe, or render built-in preset Lark interactive card templates.",
+    )
+    add_subcommand_format(card_templates)
+    card_templates.add_argument(
+        "card_template_action",
+        choices=("list", "describe", "render"),
+        help="Preset card template catalog action.",
+    )
+    card_templates.add_argument(
+        "--template",
+        help="Preset template id (required for describe and render).",
+    )
+    card_templates.add_argument(
+        "--include-examples",
+        action="store_true",
+        help="Include example payloads when listing preset templates.",
+    )
+    card_templates.add_argument(
+        "--payload-file",
+        help="Path to a JSON payload file for rendering (use '-' to read stdin).",
+    )
+    card_templates.add_argument(
+        "--payload-json",
+        help="Inline JSON payload object for rendering.",
+    )
+    card_templates.add_argument(
+        "--out",
+        help="Optional file path to write the rendered Feishu card JSON.",
+    )
 
 
 def _read_stdin_events() -> list[object]:
@@ -671,6 +702,40 @@ def _render(payload: dict[str, object]) -> str:
         if isinstance(receipt, dict):
             lines.extend(f"- {key}: {value}" for key, value in receipt.items())
         return "\n".join(lines) + "\n"
+    if payload.get("schema_version") == "loopx_lark_card_template_v0":
+        action = payload.get("action")
+        if action == "list":
+            lines = ["# LoopX Built-in Lark Card Templates", ""]
+            for spec in payload.get("templates") or []:
+                if isinstance(spec, dict):
+                    lines.append(
+                        f"- `{spec.get('template_id')}` ({spec.get('header_template')}): {spec.get('title')} — {spec.get('summary')}"
+                    )
+            return "\n".join(lines) + "\n"
+        if action == "describe":
+            spec = payload.get("template") or {}
+            lines = [
+                f"# {spec.get('title')} (`{spec.get('template_id')}`)",
+                "",
+                str(spec.get("summary") or ""),
+                "",
+                "## Fields",
+            ]
+            for field in spec.get("fields") or []:
+                if isinstance(field, dict):
+                    req = "required" if field.get("required") else "optional"
+                    lines.append(f"- `{field.get('name')}` ({req}): {field.get('summary')}")
+            return "\n".join(lines) + "\n"
+        if action == "render":
+            lines = [
+                f"# Rendered Lark Card (`{payload.get('template_id')}`)",
+                "",
+                f"- ok: {payload.get('ok')}",
+            ]
+            if payload.get("output_path"):
+                lines.append(f"- output_path: `{payload.get('output_path')}`")
+            lines.extend(["", "```json", json.dumps(payload.get("card") or {}, ensure_ascii=False, indent=2), "```"])
+            return "\n".join(lines) + "\n"
     lines = [
         "# Lark Event Inbox",
         "",
@@ -744,6 +809,66 @@ def handle_lark_inbox_command(
         goal_runtime_root: str | None = None
         project: Path | None = None
         config_path: str | None = None
+        if args.lark_inbox_command == "card-templates":
+            from ..extensions.lark.presentation.card_templates import (
+                PRESET_CARD_TEMPLATE_SCHEMA_VERSION,
+                get_preset_card_template,
+                list_preset_card_templates,
+                render_preset_card_template,
+            )
+
+            action = str(args.card_template_action)
+            if action == "list":
+                payload = {
+                    "ok": True,
+                    "schema_version": PRESET_CARD_TEMPLATE_SCHEMA_VERSION,
+                    "action": "list",
+                    "templates": list_preset_card_templates(
+                        include_examples=bool(args.include_examples)
+                    ),
+                }
+            elif action == "describe":
+                if not args.template:
+                    raise ValueError("card-templates describe requires --template")
+                spec = get_preset_card_template(str(args.template))
+                payload = {
+                    "ok": True,
+                    "schema_version": PRESET_CARD_TEMPLATE_SCHEMA_VERSION,
+                    "action": "describe",
+                    "template": spec.to_dict(include_example=True),
+                }
+            else:
+                if not args.template:
+                    raise ValueError("card-templates render requires --template")
+                if args.payload_file and args.payload_json:
+                    raise ValueError("pass only one of --payload-file or --payload-json")
+                if args.payload_file:
+                    if str(args.payload_file) == "-":
+                        raw_payload = sys.stdin.read()
+                    else:
+                        raw_payload = Path(str(args.payload_file)).expanduser().read_text(encoding="utf-8")
+                elif args.payload_json:
+                    raw_payload = str(args.payload_json)
+                else:
+                    raise ValueError("card-templates render requires --payload-file or --payload-json")
+                parsed_payload = json.loads(raw_payload)
+                card = render_preset_card_template(str(args.template), parsed_payload)
+                output_path: str | None = None
+                if args.out:
+                    target = Path(str(args.out)).expanduser()
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_text(json.dumps(card, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                    output_path = str(target)
+                payload = {
+                    "ok": True,
+                    "schema_version": PRESET_CARD_TEMPLATE_SCHEMA_VERSION,
+                    "action": "render",
+                    "template_id": str(args.template),
+                    "card": card,
+                    "output_path": output_path,
+                }
+            print_payload(payload, output_format(args), _render)
+            return 0
         if args.lark_inbox_command in inbox_commands:
             if _inbox_context is _DEFAULT_INBOX_CONTEXT:
                 project, config_path, goal_runtime_root = _inbox_context_and_runtime(
