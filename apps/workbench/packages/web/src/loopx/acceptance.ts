@@ -73,6 +73,7 @@ export interface MetricNodeView {
   metric: string;
   unit: string;
   higherIsBetter: boolean;
+  theoreticalBound?: number | null;
   primary: boolean;
   runnerStrategy: 'single_shot' | 'paired_abba';
   sealedHoldout: boolean;
@@ -90,10 +91,18 @@ export interface MetricNodeView {
 }
 
 export interface TurnGuidanceView {
-  kind: 'blocked_m1_prerequisite' | 'stalled_l4_branching' | 'awaiting_owner_gate';
+  kind:
+    | 'blocked_m1_prerequisite'
+    | 'noise_limited_micro_gains'
+    | 'stalled_l4_branching'
+    | 'awaiting_owner_gate';
   recommendedAction: string;
   failingGateIds: string[];
   bestCandidateRef: string | null;
+  probeCandidateRef?: string | null;
+  deadEndExclusions?: string[];
+  budgetFeasibilityStatus?: string | null;
+  plateauReason?: 'step_decay_or_non_advancing' | 'token_roi_collapsed' | null;
 }
 
 export interface OwnerGateView {
@@ -258,6 +267,10 @@ function parseAcceptanceTree(raw: unknown): AcceptanceTreeView | null {
       metric: text(m.metric) ?? String(m.id ?? ''),
       unit: typeof m.unit === 'string' ? m.unit : '',
       higherIsBetter: m.higher_is_better === true,
+      theoreticalBound:
+        typeof m.theoretical_bound === 'number' && Number.isFinite(m.theoretical_bound)
+          ? m.theoretical_bound
+          : null,
       primary: m.primary !== false,
       runnerStrategy: (m.runner_strategy === 'paired_abba' ? 'paired_abba' : 'single_shot') as MetricNodeView['runnerStrategy'],
       sealedHoldout: Boolean(text(m.sealed_holdout_ref)),
@@ -308,17 +321,35 @@ function parseAcceptanceTree(raw: unknown): AcceptanceTreeView | null {
     const kind = tg.kind;
     if (
       kind === 'blocked_m1_prerequisite' ||
+      kind === 'noise_limited_micro_gains' ||
       kind === 'stalled_l4_branching' ||
       kind === 'awaiting_owner_gate'
     ) {
       const stalled = list(tg.stalled_metrics).map(record);
+      const firstStalled = stalled[0];
+      const noiseLimited = list(tg.noise_limited_metrics).map(record);
+      const deadEndExclusions = firstStalled
+        ? list(firstStalled.dead_end_exclusions)
+            .map(item => text(item))
+            .filter((item): item is string => Boolean(item))
+        : [];
+      const bfStatus = firstStalled ? text(record(firstStalled.budget_feasibility).status) : null;
+      const prRaw = firstStalled?.plateau_reason;
+      const plateauReason =
+        prRaw === 'step_decay_or_non_advancing' || prRaw === 'token_roi_collapsed'
+          ? prRaw
+          : null;
       turnGuidance = {
         kind,
         recommendedAction: text(tg.recommended_action) ?? '',
         failingGateIds: list(tg.failing_gates)
           .map(item => text(record(item).id))
           .filter((id): id is string => Boolean(id)),
-        bestCandidateRef: stalled.length > 0 ? text(stalled[0]!.best_candidate_ref) : null,
+        bestCandidateRef: firstStalled ? text(firstStalled.best_candidate_ref) : null,
+        probeCandidateRef: noiseLimited.length > 0 ? text(noiseLimited[0]!.probe_candidate_ref) : null,
+        deadEndExclusions,
+        budgetFeasibilityStatus: bfStatus,
+        plateauReason,
       };
     }
   }

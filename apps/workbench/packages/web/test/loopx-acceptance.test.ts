@@ -136,6 +136,7 @@ const rawQuantitativeTree = {
       metric: 'latency_ms',
       unit: 'ms',
       higher_is_better: false,
+      theoretical_bound: 0,
       primary: true,
       prerequisite_gate_ids: ['gate.correctness', 'gate.crash_replay'],
       runner_strategy: 'paired_abba',
@@ -782,6 +783,14 @@ test('GoalAcceptance renders L4 stall turn guidance and dispatches run-tree for 
           best_value: 11.6,
           best_candidate_ref: 'cand-1',
           consecutive_stall_count: 2,
+          plateau_reason: 'step_decay_or_non_advancing',
+          dead_end_exclusions: ['cand-tweak-a', 'cand-tweak-b'],
+          budget_feasibility: {
+            status: 'feasible',
+            remaining_work_window_minutes: 35,
+            switch_mechanism_disposition: 'probe_then_decide',
+            reversible_probe_feasible: true,
+          },
         },
       ],
       pending_owner_gate: null,
@@ -894,7 +903,10 @@ test('GoalAcceptance renders L4 stall turn guidance and dispatches run-tree for 
     });
 
     const guidanceEl = renderer!.root.findByProps({ 'data-testid': 'acceptance-turn-guidance' });
-    assert.match(JSON.stringify(guidanceEl.children), /cand-1/);
+    const guidanceText = JSON.stringify(guidanceEl.children);
+    assert.match(guidanceText, /cand-1/);
+    assert.match(guidanceText, /cand-tweak-a, cand-tweak-b/);
+    assert.doesNotMatch(guidanceText, /1\.5%/);
 
     const runTreeBtn = renderer!.root.findByProps({ 'data-testid': 'run-acceptance-tree-btn' });
     await act(async () => {
@@ -1530,6 +1542,7 @@ test('GoalResearch progressively discloses multi-point Yardstick fidelity, front
       metric: 'p99_ms',
       unit: 'ms',
       higher_is_better: false,
+      theoretical_bound: 0,
       primary: true,
       prerequisite_gate_ids: ['g-holdout'],
       runner_strategy: 'paired_abba',
@@ -1559,6 +1572,7 @@ test('GoalResearch progressively discloses multi-point Yardstick fidelity, front
     goal_acceptance_contract: { acceptance_tree: treePayload },
   });
   const treeView = obs!.contract!.acceptanceTree!;
+  assert.equal(treeView.metrics[0]!.theoreticalBound, 0);
   const summary = summarizeYardstickFidelity(treeView);
   assert.equal(summary.pairedAbbaActive, true);
   assert.equal(summary.sealedHoldoutCount, 1);
@@ -1791,6 +1805,77 @@ test('GoalResearch Yardstick fidelity distinguishes unpaired single-arm diagnost
     assert.ok(textMixed.includes(t('loopx.research.fidelity.samplingAbba')));
     assert.ok(textMixed.includes(t('loopx.research.fidelity.cliffVoided', 1, 'cand-gate-broken')));
     assert.ok(textMixed.includes(t('loopx.research.fidelity.unpairedDiagnostic', 1, 'cand-no-base')));
+  } finally {
+    await act(async () => renderer?.unmount());
+    globalThis.fetch = saved;
+  }
+});
+
+test('GoalAcceptance renders noise_limited_micro_gains paired ABBA repeat guidance without L4 stall badge', async () => {
+  const saved = globalThis.fetch;
+  let renderer: ReactTestRenderer | undefined;
+  const noisyTree = {
+    ...rawQuantitativeTree,
+    pending_owner_gate: null,
+    milestone_status: 'ratchet_promoted',
+    capability_profile: {
+      ...rawQuantitativeTree.capability_profile,
+      paired_abba_active: true,
+      l4_stall_branching_active: false,
+    },
+    turn_guidance: {
+      schema_version: 'acceptance_tree_turn_guidance_v0',
+      kind: 'noise_limited_micro_gains',
+      recommended_action: 'verify_micro_gain_with_paired_abba',
+      failing_gates: [],
+      stalled_metrics: [],
+      noise_limited_metrics: [
+        {
+          id: 'metric.latency',
+          metric: 'latency_ms',
+          unit: 'ms',
+          incumbent_value: 11.6,
+          incumbent_candidate_ref: 'cand-1',
+          probe_candidate_ref: 'cand-noise-probe',
+          runner_strategy: 'paired_abba',
+        },
+      ],
+      pending_owner_gate: null,
+    },
+  };
+  globalThis.fetch = async (input) => {
+    if (String(input).includes('goal-acceptance')) {
+      return Response.json({
+        ok: true,
+        goal_id: 'g-noise',
+        provider_revision: 'rev-noise-1',
+        goal_acceptance_contract: { acceptance_tree: noisyTree },
+      });
+    }
+    return Response.json({ proposals: [] });
+  };
+
+  try {
+    const goal: LoopxGoal = {
+      goalId: 'g-noise',
+      title: 'Noisy Kernel Goal',
+      status: 'active',
+      activationState: 'active',
+      objective: 'Optimize latency < 15ms',
+      parentId: null,
+      agents: [],
+      lifecyclePhase: null,
+      updatedAt: null,
+    };
+    await act(async () => {
+      renderer = create(React.createElement(GoalAcceptance, { token: 'tok', goal }));
+      await tick();
+    });
+    const guidanceEl = renderer!.root.findByProps({ 'data-testid': 'acceptance-turn-guidance' });
+    const textContent = JSON.stringify(guidanceEl.children);
+    assert.match(textContent, /cand-noise-probe/);
+    assert.match(textContent, /ABBA/);
+    assert.doesNotMatch(textContent, /1\.5%/);
   } finally {
     await act(async () => renderer?.unmount());
     globalThis.fetch = saved;

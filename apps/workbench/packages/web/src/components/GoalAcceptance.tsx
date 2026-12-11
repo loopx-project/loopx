@@ -262,8 +262,14 @@ export function AcceptanceTreeAdaptiveCard({
       {tree.turnGuidance && tree.turnGuidance.kind !== 'awaiting_owner_gate' && (
         <p className="acceptance-tree-m1-note" role="status" data-testid="acceptance-turn-guidance">
           {tree.turnGuidance.kind === 'stalled_l4_branching'
-            ? t('loopx.accept.tree.guidanceL4', tree.turnGuidance.bestCandidateRef ?? 'best')
-            : t('loopx.accept.tree.guidanceM1', tree.turnGuidance.failingGateIds.join(', ') || 'gate')}
+            ? `${t('loopx.accept.tree.guidanceL4', tree.turnGuidance.bestCandidateRef ?? 'best')}${
+                tree.turnGuidance.deadEndExclusions && tree.turnGuidance.deadEndExclusions.length > 0
+                  ? ` · ${t('loopx.accept.tree.guidanceL4Exclusions', tree.turnGuidance.deadEndExclusions.join(', '))}`
+                  : ''
+              }`
+            : tree.turnGuidance.kind === 'noise_limited_micro_gains'
+              ? t('loopx.accept.tree.guidanceNoiseAbba', tree.turnGuidance.probeCandidateRef ?? 'candidate')
+              : t('loopx.accept.tree.guidanceM1', tree.turnGuidance.failingGateIds.join(', ') || 'gate')}
         </p>
       )}
 

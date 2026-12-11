@@ -27,6 +27,12 @@ import { canonicalAuthoritySha256 } from "../coordination/authority_store_codec.
 import type { JsonObject } from "../effect_program.ts";
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import {
+  METRIC_POINT_STATUSES,
+  METRIC_RUNNER_STRATEGIES,
+  type MetricPointStatus,
+  type MetricRunnerStrategy,
+} from "../goals/acceptance_tree.ts";
+import {
   requireBoolean,
   requireJsonObject,
   requireNonEmptyString,

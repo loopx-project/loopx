@@ -170,15 +170,35 @@ test("Meta-Invariant M1 degrades MetricNode readings to diagnostic_only whenever
   assert.equal(treeUnverifiedNext.metrics[0]!.ratchet.best_value, 14.0);
   assert.equal(treeUnverifiedNext.metrics[0]!.ratchet.best_candidate_ref, "cand-baseline");
 
-  // Two <1.5% marginal stalls (with each candidate's own verified gates) trigger L4 counterfactual escalation; healthy >=1.5% gain resets stall count
-  const tree3 = evaluateAcceptanceTree(tree2, {
+  // Self-calibrating plateau (distinct_candidates >= 3): after a noise-cleared productive drop (14.0 -> 11.0),
+  // two consecutive tail-decayed micro-steps (10.98, 10.97) with zero residual jitter trigger L4 counterfactual escalation,
+  // while a subsequent breakthrough (8.5) resets stall state cleanly!
+  const tree2b = evaluateAcceptanceTree(tree2, {
     gate_results: passingGates,
     metric_readings: [
       {
         metric_id: metricId,
-        value: 13.9,
-        candidate_ref: "cand-tiny-1",
+        value: 11.0,
+        candidate_ref: "cand-step-1",
         turn_index: 3,
+        relative_variance: 0,
+        runner_strategy: "paired_abba",
+      },
+    ],
+  });
+  assert.equal(tree2b.metrics[0]!.ratchet.best_value, 11.0);
+  assert.equal(tree2b.metrics[0]!.ratchet.consecutive_stall_count, 0);
+  assert.equal(tree2b.metrics[0]!.ratchet.l4_counterfactual_escalated, false);
+
+  const tree3 = evaluateAcceptanceTree(tree2b, {
+    gate_results: passingGates,
+    metric_readings: [
+      {
+        metric_id: metricId,
+        value: 10.98,
+        candidate_ref: "cand-tiny-1",
+        turn_index: 4,
+        relative_variance: 0,
         runner_strategy: "paired_abba",
       },
     ],
@@ -191,9 +211,10 @@ test("Meta-Invariant M1 degrades MetricNode readings to diagnostic_only whenever
     metric_readings: [
       {
         metric_id: metricId,
-        value: 13.85,
+        value: 10.97,
         candidate_ref: "cand-tiny-2",
-        turn_index: 4,
+        turn_index: 5,
+        relative_variance: 0,
         runner_strategy: "paired_abba",
       },
     ],
@@ -207,14 +228,15 @@ test("Meta-Invariant M1 degrades MetricNode readings to diagnostic_only whenever
     metric_readings: [
       {
         metric_id: metricId,
-        value: 10.5,
+        value: 8.5,
         candidate_ref: "cand-breakthrough",
-        turn_index: 5,
+        turn_index: 6,
+        relative_variance: 0,
         runner_strategy: "paired_abba",
       },
     ],
   });
-  assert.equal(tree5.metrics[0]!.ratchet.best_value, 10.5);
+  assert.equal(tree5.metrics[0]!.ratchet.best_value, 8.5);
   assert.equal(tree5.metrics[0]!.ratchet.best_candidate_ref, "cand-breakthrough");
   assert.equal(tree5.metrics[0]!.ratchet.consecutive_stall_count, 0);
   assert.equal(tree5.metrics[0]!.ratchet.l4_counterfactual_escalated, false);

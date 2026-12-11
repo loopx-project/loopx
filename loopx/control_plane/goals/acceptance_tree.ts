@@ -26,6 +26,16 @@
 
 import type { JsonObject } from "../effect_program.ts";
 import {
+  evaluateBudgetedContinuationPlan,
+  type RouteDisposition,
+  type RouteFeasibilityStatus,
+} from "../capabilities/budgeted_continuation.ts";
+import { isExploreEvidenceRef } from "../capabilities/explore_evidence_ref.ts";
+import {
+  evaluateTrajectoryPlateau,
+  type TrajectoryPlateauEvaluation,
+} from "../capabilities/trajectory_plateau.ts";
+import {
   AuthorityStoreProtocolError,
   authorityUnicodeCompare,
   canonicalAuthorityObject,
@@ -69,8 +79,7 @@ export type MetricPointStatus = (typeof METRIC_POINT_STATUSES)[number];
 
 /** Relative jitter > 1% auto-escalates `single_shot` to `paired_abba`. */
 export const PAIRED_ABBA_VARIANCE_THRESHOLD = 0.01;
-/** Relative marginal improvement < 1.5% across consecutive turns triggers L4 stall branching. */
-export const L4_RELATIVE_STALL_THRESHOLD = 0.015;
+/** Minimum consecutive self-calibrated stall steps (`distinct_candidates >= 3`) before L4 branching. */
 export const L4_CONSECUTIVE_STALL_TRIGGER = 2;
 export const MAX_METRIC_HISTORY_POINTS = 64;
 
@@ -127,7 +136,12 @@ export interface MetricTrajectoryPoint extends JsonObject {
   recorded_at: string;
   failing_gate_ids: string[];
   basis_digest?: string | null;
+  token_cost?: number | null;
 }
+
+export type MetricPlateauReason =
+  | "step_decay_or_non_advancing"
+  | "token_roi_collapsed";
 
 export interface MetricRatchetState extends JsonObject {
   baseline_value: number | null;
@@ -138,6 +152,8 @@ export interface MetricRatchetState extends JsonObject {
   window_start_best_value?: number | null;
   consecutive_stall_count: number;
   l4_counterfactual_escalated: boolean;
+  noise_limited_candidate_ref?: string | null;
+  plateau_reason?: MetricPlateauReason | null;
   historical_best_value?: number | null;
   historical_best_candidate_ref?: string | null;
   historical_best_turn_index?: number | null;
@@ -150,6 +166,7 @@ export interface SupersededMetricRevision extends JsonObject {
   metric: string;
   unit: string;
   higher_is_better: boolean;
+  theoretical_bound?: number | null;
   ratchet: MetricRatchetState;
   history: MetricTrajectoryPoint[];
 }
@@ -161,6 +178,7 @@ export interface MetricNode extends JsonObject {
   metric: string;
   unit: string;
   higher_is_better: boolean;
+  theoretical_bound?: number | null;
   primary: boolean;
   prerequisite_gate_ids: string[];
   runner_strategy: MetricRunnerStrategy;
@@ -213,6 +231,15 @@ export type AcceptanceTreeMilestoneStatus =
   | "stalled_l4_branching"
   | "awaiting_owner_gate";
 
+export interface AcceptanceTreeBudgetEnvelope extends JsonObject {
+  wall_minutes: number;
+  token_budget: number | null;
+  authoritative_eval_slots: number | null;
+  eval_duration_minutes?: number | null;
+  cooldown_minutes?: number | null;
+  eval_tokens?: number | null;
+}
+
 export interface AcceptanceTreeState extends JsonObject {
   schema_version: typeof GOAL_ACCEPTANCE_TREE_SCHEMA;
   goal_id: string;
@@ -225,6 +252,7 @@ export interface AcceptanceTreeState extends JsonObject {
   capability_profile: AcceptanceTreeCapabilityProfile;
   milestone_status: AcceptanceTreeMilestoneStatus;
   pending_owner_gate: AcceptanceTreeOwnerGateRequest | null;
+  remaining_budget?: AcceptanceTreeBudgetEnvelope;
 }
 
 function treeRequire(condition: unknown, message: string): asserts condition {
@@ -466,6 +494,16 @@ function normalizeRatchet(rawValue: unknown): MetricRatchetState {
       : boundedText(raw.historical_best_basis_digest, "historical_best_basis_digest", 128);
   const hasHistoricalBest =
     histBestVal !== null || histBestCand !== null || histTurnIdx !== null || histBasis !== null;
+  const noiseLimitedCand =
+    raw.noise_limited_candidate_ref == null || raw.noise_limited_candidate_ref === ""
+      ? null
+      : boundedText(raw.noise_limited_candidate_ref, "noise_limited_candidate_ref", 160);
+  const plateauReasonRaw = raw.plateau_reason;
+  const plateauReason: MetricPlateauReason | null =
+    plateauReasonRaw === "step_decay_or_non_advancing" ||
+    plateauReasonRaw === "token_roi_collapsed"
+      ? plateauReasonRaw
+      : null;
   return {
     baseline_value: finiteOrNull(raw.baseline_value, "baseline_value"),
     best_value: finiteOrNull(raw.best_value, "best_value"),
@@ -484,6 +522,10 @@ function normalizeRatchet(rawValue: unknown): MetricRatchetState {
     ),
     consecutive_stall_count: stallCount,
     l4_counterfactual_escalated: raw.l4_counterfactual_escalated === true,
+    ...(noiseLimitedCand !== null
+      ? { noise_limited_candidate_ref: noiseLimitedCand }
+      : {}),
+    ...(plateauReason !== null ? { plateau_reason: plateauReason } : {}),
     ...(hasHistoricalBest
       ? {
           historical_best_value: histBestVal,
@@ -533,6 +575,14 @@ function normalizeHistoryPoint(rawValue: unknown): MetricTrajectoryPoint {
     raw.basis_digest === undefined || raw.basis_digest === null || raw.basis_digest === ""
       ? null
       : boundedText(raw.basis_digest, "basis_digest", 128);
+  const tokenCost =
+    raw.token_cost === undefined || raw.token_cost === null
+      ? null
+      : Number(raw.token_cost);
+  treeRequire(
+    tokenCost === null || (Number.isFinite(tokenCost) && tokenCost >= 0),
+    "MetricTrajectoryPoint token_cost must be non-negative finite or null",
+  );
   return {
     turn_index: raw.turn_index,
     candidate_ref: boundedText(raw.candidate_ref, "candidate_ref", 160),
@@ -543,6 +593,44 @@ function normalizeHistoryPoint(rawValue: unknown): MetricTrajectoryPoint {
     recorded_at: boundedText(raw.recorded_at ?? new Date().toISOString(), "recorded_at", 64),
     failing_gate_ids: [...new Set(failingGates)].sort(authorityUnicodeCompare),
     ...(basisDigest !== null ? { basis_digest: basisDigest } : {}),
+    ...(tokenCost !== null ? { token_cost: tokenCost } : {}),
+  };
+}
+
+function normalizeBudgetEnvelope(rawValue: unknown): AcceptanceTreeBudgetEnvelope | null {
+  if (rawValue === undefined || rawValue === null) return null;
+  const raw = canonicalAuthorityObject(rawValue, "AcceptanceTree remaining_budget");
+  const wallMinutes = Number(raw.wall_minutes);
+  treeRequire(
+    Number.isFinite(wallMinutes) && wallMinutes > 0,
+    "remaining_budget.wall_minutes must be a positive finite number",
+  );
+  const optNonNeg = (v: unknown, label: string): number | null => {
+    if (v === undefined || v === null) return null;
+    const n = Number(v);
+    treeRequire(Number.isFinite(n) && n >= 0, `${label} must be non-negative finite or null`);
+    return n;
+  };
+  const tokenBudget = optNonNeg(raw.token_budget, "remaining_budget.token_budget");
+  const slotsRaw = raw.authoritative_eval_slots;
+  let evalSlots: number | null = null;
+  if (slotsRaw !== undefined && slotsRaw !== null) {
+    treeRequire(
+      typeof slotsRaw === "number" && Number.isSafeInteger(slotsRaw) && slotsRaw >= 0,
+      "remaining_budget.authoritative_eval_slots must be a non-negative integer or null",
+    );
+    evalSlots = slotsRaw;
+  }
+  const evalDur = optNonNeg(raw.eval_duration_minutes, "remaining_budget.eval_duration_minutes");
+  const cooldown = optNonNeg(raw.cooldown_minutes, "remaining_budget.cooldown_minutes");
+  const evalTokens = optNonNeg(raw.eval_tokens, "remaining_budget.eval_tokens");
+  return {
+    wall_minutes: wallMinutes,
+    token_budget: tokenBudget,
+    authoritative_eval_slots: evalSlots,
+    ...(evalDur !== null ? { eval_duration_minutes: evalDur } : {}),
+    ...(cooldown !== null ? { cooldown_minutes: cooldown } : {}),
+    ...(evalTokens !== null ? { eval_tokens: evalTokens } : {}),
   };
 }
 
@@ -563,6 +651,14 @@ function normalizeSupersededRevision(rawValue: unknown): SupersededMetricRevisio
     typeof raw.higher_is_better === "boolean",
     "SupersededMetricRevision higher_is_better must be boolean",
   );
+  const theoreticalBound =
+    raw.theoretical_bound === undefined || raw.theoretical_bound === null
+      ? null
+      : Number(raw.theoretical_bound);
+  treeRequire(
+    theoreticalBound === null || Number.isFinite(theoreticalBound),
+    "SupersededMetricRevision theoretical_bound must be finite or null",
+  );
   const historyRaw = Array.isArray(raw.history) ? raw.history : [];
   return {
     revision,
@@ -570,6 +666,7 @@ function normalizeSupersededRevision(rawValue: unknown): SupersededMetricRevisio
     metric,
     unit,
     higher_is_better: raw.higher_is_better,
+    ...(theoreticalBound !== null ? { theoretical_bound: theoreticalBound } : {}),
     ratchet: normalizeRatchet(raw.ratchet),
     history: historyRaw
       .slice(-MAX_METRIC_HISTORY_POINTS)
@@ -592,6 +689,14 @@ export function normalizeMetricNode(
   treeRequire(
     typeof raw.higher_is_better === "boolean",
     "MetricNode higher_is_better must be boolean",
+  );
+  const theoreticalBound =
+    raw.theoretical_bound === undefined || raw.theoretical_bound === null
+      ? null
+      : Number(raw.theoretical_bound);
+  treeRequire(
+    theoreticalBound === null || Number.isFinite(theoreticalBound),
+    `MetricNode ${id} theoretical_bound must be a finite number or null`,
   );
   const prereqRaw =
     raw.prerequisite_gate_ids === undefined
@@ -641,6 +746,22 @@ export function normalizeMetricNode(
         .slice(-16)
         .map((entry) => normalizeSupersededRevision(entry))
     : [];
+  const ratchet = normalizeRatchet(raw.ratchet);
+  if (theoreticalBound !== null) {
+    for (const [label, observedVal] of [
+      ["best_value", ratchet.best_value],
+      ["baseline_value", ratchet.baseline_value],
+    ] as const) {
+      if (observedVal !== null) {
+        treeRequire(
+          raw.higher_is_better
+            ? observedVal <= theoreticalBound
+            : observedVal >= theoreticalBound,
+          `MetricNode ${id} ${label} (${String(observedVal)}) violates declared theoretical_bound (${String(theoreticalBound)})`,
+        );
+      }
+    }
+  }
   return {
     id,
     kind: "metric",
@@ -648,6 +769,7 @@ export function normalizeMetricNode(
     metric,
     unit,
     higher_is_better: raw.higher_is_better,
+    ...(theoreticalBound !== null ? { theoretical_bound: theoreticalBound } : {}),
     primary: raw.primary !== false,
     prerequisite_gate_ids: prereqSet,
     runner_strategy: strategy as MetricRunnerStrategy,
@@ -655,7 +777,7 @@ export function normalizeMetricNode(
       ? { measure_argv: measureArgv, timeout_seconds: timeoutRaw }
       : {}),
     sealed_holdout_ref: sealRef,
-    ratchet: normalizeRatchet(raw.ratchet),
+    ratchet,
     history,
     ...(supersededRaw.length > 0 ? { superseded_revisions: supersededRaw } : {}),
   };
@@ -783,12 +905,16 @@ function treeContentDigest(fields: {
   gates: readonly GateNode[];
   metrics: readonly MetricNode[];
   workspace_provider: "local_git_worktree" | "explicit_opt_in_sandbox";
+  remaining_budget?: AcceptanceTreeBudgetEnvelope | null;
 }): string {
   return canonicalAuthoritySha256({
     schema_version: GOAL_ACCEPTANCE_TREE_SCHEMA,
     goal_id: fields.goal_id,
     objective: fields.objective,
     workspace_provider: fields.workspace_provider,
+    ...(fields.remaining_budget !== undefined && fields.remaining_budget !== null
+      ? { remaining_budget: fields.remaining_budget }
+      : {}),
     gates: fields.gates.map((g) => ({
       id: g.id,
       title: g.title,
@@ -806,6 +932,9 @@ function treeContentDigest(fields: {
       metric: m.metric,
       unit: m.unit,
       higher_is_better: m.higher_is_better,
+      ...(m.theoretical_bound !== undefined && m.theoretical_bound !== null
+        ? { theoretical_bound: m.theoretical_bound }
+        : {}),
       primary: m.primary,
       prerequisite_gate_ids: m.prerequisite_gate_ids,
       runner_strategy: m.runner_strategy,
@@ -826,6 +955,7 @@ function buildAcceptanceTreeState(params: {
   metrics: readonly MetricNode[];
   pending_owner_gate: AcceptanceTreeOwnerGateRequest | null;
   workspace_provider?: "local_git_worktree" | "explicit_opt_in_sandbox";
+  remaining_budget?: AcceptanceTreeBudgetEnvelope | null;
 }): AcceptanceTreeState {
   const sortedGates = [...params.gates];
   const gateIds = sortedGates.map((g) => g.id);
@@ -880,12 +1010,14 @@ function buildAcceptanceTreeState(params: {
     params.pending_owner_gate,
     currentBasisDigest,
   );
+  const remainingBudget = params.remaining_budget ?? null;
   const digest = treeContentDigest({
     goal_id: params.goal_id,
     objective: params.objective,
     gates: basisAlignedGates,
     metrics: sortedMetrics,
     workspace_provider: workspaceProvider,
+    ...(remainingBudget !== null ? { remaining_budget: remainingBudget } : {}),
   });
 
   return {
@@ -900,6 +1032,7 @@ function buildAcceptanceTreeState(params: {
     capability_profile: capabilityProfile,
     milestone_status: milestoneStatus,
     pending_owner_gate: params.pending_owner_gate,
+    ...(remainingBudget !== null ? { remaining_budget: remainingBudget } : {}),
   };
 }
 
@@ -1523,6 +1656,10 @@ export function evolveAcceptanceTree(
                 metric: existing.metric,
                 unit: existing.unit,
                 higher_is_better: existing.higher_is_better,
+                ...(existing.theoretical_bound !== undefined &&
+                existing.theoretical_bound !== null
+                  ? { theoretical_bound: existing.theoretical_bound }
+                  : {}),
                 ratchet: existing.ratchet,
                 history: existing.history,
               },
@@ -1547,6 +1684,18 @@ export function evolveAcceptanceTree(
           code: "primary_metric_redefined",
           subject: mid,
           detail: `Redefining metric formula, unit, direction, or primary status on '${mid}' requires an Owner Gate.`,
+        });
+      }
+      if (
+        !definitionChanged &&
+        existing.theoretical_bound !== undefined &&
+        existing.theoretical_bound !== null &&
+        (merged.theoretical_bound ?? null) !== existing.theoretical_bound
+      ) {
+        violations.push({
+          code: "primary_metric_redefined",
+          subject: mid,
+          detail: `Modifying or clearing declared theoretical_bound on MetricNode '${mid}' alters plateau gap calibration and requires an Owner Gate.`,
         });
       }
       if (
@@ -1658,6 +1807,7 @@ export function evolveAcceptanceTree(
       metrics: current.metrics,
       pending_owner_gate: gateRequest,
       workspace_provider: current.capability_profile.workspace_provider,
+      remaining_budget: current.remaining_budget ?? null,
     });
     return {
       status: "owner_gate_required",
@@ -1740,6 +1890,7 @@ export function evolveAcceptanceTree(
     metrics: rebasedMetrics,
     pending_owner_gate: isOwner ? null : current.pending_owner_gate,
     workspace_provider: current.capability_profile.workspace_provider,
+    remaining_budget: current.remaining_budget ?? null,
   });
 
   return {
@@ -1767,6 +1918,7 @@ export function resolveAcceptanceTreeOwnerGate(
       metrics: current.metrics,
       pending_owner_gate: null,
       workspace_provider: current.capability_profile.workspace_provider,
+      remaining_budget: current.remaining_budget ?? null,
     });
   }
   const applied = evolveAcceptanceTree(
@@ -1792,6 +1944,7 @@ export interface MetricEvaluationInput {
   readonly turn_index?: number;
   readonly relative_variance?: number | null;
   readonly runner_strategy?: MetricRunnerStrategy;
+  readonly token_cost?: number | null;
   readonly recorded_at?: string;
 }
 
@@ -1800,6 +1953,7 @@ export interface AcceptanceTreeEvaluationInput {
   readonly gate_results?: readonly (GateEvaluationInput & { readonly candidate_ref?: string })[];
   readonly external_attestations?: readonly unknown[];
   readonly metric_readings?: readonly MetricEvaluationInput[];
+  readonly remaining_budget?: AcceptanceTreeBudgetEnvelope | null;
   readonly recorded_at?: string;
 }
 
@@ -1911,6 +2065,114 @@ export function verifyHeldOutVerifyTreeAttestation(
   };
 }
 
+function toSafeOpaqueMethodologyRef(rawRef: string, prefix = "cand"): string {
+  const trimmed = rawRef.trim();
+  if (
+    trimmed.length > 0 &&
+    trimmed.length <= 120 &&
+    isExploreEvidenceRef(trimmed) &&
+    !trimmed.toLowerCase().startsWith("file:") &&
+    !trimmed.split("/").includes("..")
+  ) {
+    return trimmed;
+  }
+  return `${prefix}:${canonicalAuthoritySha256({ ref: trimmed }).slice(0, 24)}`;
+}
+
+function medianNumbers(values: readonly number[]): number {
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 === 1
+    ? sorted[mid]!
+    : (sorted[mid - 1]! + sorted[mid]!) / 2;
+}
+
+function evaluateMetricPlateauForBasis(params: {
+  readonly goalId: string;
+  readonly basisDigest: string;
+  readonly metric: MetricNode;
+  readonly qualifiedPoints: readonly MetricTrajectoryPoint[];
+}): {
+  readonly plateau: TrajectoryPlateauEvaluation;
+  readonly opaqueToRawCandidateRef: ReadonlyMap<string, string>;
+} {
+  const { goalId, basisDigest, metric, qualifiedPoints } = params;
+  const nodeKey = toSafeOpaqueMethodologyRef(metric.id, "metric");
+  const authoritative = {
+    metric: metric.metric,
+    unit: metric.unit || "unit",
+    higher_is_better: metric.higher_is_better,
+    comparison_scope: toSafeOpaqueMethodologyRef(goalId, "goal"),
+    input_revision: basisDigest,
+    evaluation_ref: `metric:${nodeKey}`,
+  };
+  const opaqueToRawCandidateRef = new Map<string, string>();
+  const tokenCostsByCandidate: Record<string, number> = {};
+  const findings: JsonObject[] = qualifiedPoints.map((pt, idx) => {
+    const candKey = toSafeOpaqueMethodologyRef(pt.candidate_ref, "cand");
+    opaqueToRawCandidateRef.set(candKey, pt.candidate_ref);
+    if (pt.token_cost !== undefined && pt.token_cost !== null && pt.token_cost > 0) {
+      tokenCostsByCandidate[candKey] = (tokenCostsByCandidate[candKey] ?? 0) + pt.token_cost;
+    }
+    return {
+      finding_id: `pt-${String(idx)}`,
+      node_id: nodeKey,
+      status: "confirmed",
+      recorded_order: idx,
+      measurements: [
+        {
+          ...authoritative,
+          candidate_ref: candKey,
+          evidence_ref: `ev:${String(idx)}`,
+          value: pt.value,
+        },
+      ],
+    };
+  });
+
+  // Derive empirical noise floor from paired_abba / probe relative_variance when present.
+  const strategyPoints = qualifiedPoints.filter(
+    (pt) => pt.runner_strategy === metric.runner_strategy,
+  );
+  const varianceCarrierPool = strategyPoints.length > 0 ? strategyPoints : qualifiedPoints;
+  const latestPt = qualifiedPoints.at(-1);
+  let unitSigma: number | null = null;
+  if (latestPt && latestPt.relative_variance !== null) {
+    unitSigma = latestPt.relative_variance * Math.max(Math.abs(latestPt.value), 1e-9);
+  } else {
+    const reportedSigmas = varianceCarrierPool
+      .filter((pt) => pt.relative_variance !== null)
+      .map((pt) => (pt.relative_variance ?? 0) * Math.max(Math.abs(pt.value), 1e-9));
+    if (reportedSigmas.length > 0) {
+      unitSigma = medianNumbers(reportedSigmas);
+    }
+  }
+  let calibrationRepeats: number[] | undefined;
+  if (unitSigma !== null && unitSigma > 0 && latestPt) {
+    const sameCandCount = varianceCarrierPool.filter(
+      (pt) => pt.candidate_ref === latestPt.candidate_ref,
+    ).length;
+    const effectiveSigma =
+      sameCandCount >= 2 ? unitSigma / Math.sqrt(sameCandCount) : unitSigma;
+    calibrationRepeats = [0, effectiveSigma * Math.SQRT2];
+  }
+
+  const plateau = evaluateTrajectoryPlateau({
+    node_id: nodeKey,
+    authoritative,
+    min_stall_steps: L4_CONSECUTIVE_STALL_TRIGGER,
+    theoretical_bound: metric.theoretical_bound ?? null,
+    ...(calibrationRepeats !== undefined
+      ? { calibration_repeats: calibrationRepeats }
+      : {}),
+    ...(Object.keys(tokenCostsByCandidate).length > 0
+      ? { token_costs_by_candidate: tokenCostsByCandidate }
+      : {}),
+    findings,
+  });
+  return { plateau, opaqueToRawCandidateRef };
+}
+
 /**
  * Evaluates `GateNode` verdicts and `MetricNode` readings in strict M1 order:
  * 1. Applies `gate_results` (checking optional numeric thresholds automatically).
@@ -1918,9 +2180,13 @@ export function verifyHeldOutVerifyTreeAttestation(
  *    has `verdict === "passed"`. If any prerequisite gate failed or remains
  *    unverified, the metric reading is recorded as `diagnostic_only` and NEVER
  *    promotes `ratchet.best_value`.
- * 3. Auto-escalates `runner_strategy` to `paired_abba` when `relative_variance > 1%`,
- *    and tracks `< 1.5%` relative-gain stalls for `L4` counterfactual branching
- *    while staying silent (`No-Harm Gate`) during healthy upward/downward slope.
+ * 3. Integrates `evaluateTrajectoryPlateau` over same-`basis_digest` M1-verified
+ *    points, empirical `paired_abba` / repeat noise floor, optional `theoretical_bound`,
+ *    and optional candidate `token_cost`:
+ *    - Micro-gains inside `2 * noise_sigma` (`noise_limited_micro_gains`) auto-escalate
+ *      or guide repeat `paired_abba` verification without triggering `stalled_l4_branching`;
+ *    - Noise-cleared self-calibrated step decay, non-advancing plateaus, or Token-ROI
+ *      collapse (`distinct_candidates >= 3`) trigger `stalled_l4_branching`.
  */
 export function evaluateAcceptanceTree(
   current: AcceptanceTreeState,
@@ -2111,6 +2377,14 @@ export function evaluateAcceptanceTree(
       variance === null || (Number.isFinite(variance) && variance >= 0),
       "relative_variance must be non-negative finite or null",
     );
+    const tokenCost =
+      mr.token_cost === undefined || mr.token_cost === null
+        ? null
+        : Number(mr.token_cost);
+    treeRequire(
+      tokenCost === null || (Number.isFinite(tokenCost) && tokenCost >= 0),
+      "token_cost must be non-negative finite or null",
+    );
 
     if (mr.runner_strategy !== undefined && mr.runner_strategy !== null) {
       treeRequire(
@@ -2123,9 +2397,10 @@ export function evaluateAcceptanceTree(
       mr.runner_strategy === "paired_abba" ? "paired_abba" : "single_shot";
     const highJitterObserved =
       variance !== null && variance > PAIRED_ABBA_VARIANCE_THRESHOLD;
-    // Escalate future metric evaluations to paired_abba when observed jitter exceeds 1%,
+    // Escalate future metric evaluations to paired_abba when observed jitter exceeds 1%
+    // (or when a micro-gain falls inside the empirical noise floor below),
     // while keeping THIS trajectory point's runner_strategy truthful to what actually ran.
-    const nextMetricStrategy: MetricRunnerStrategy =
+    let nextMetricStrategy: MetricRunnerStrategy =
       metric.runner_strategy === "paired_abba" ||
       observedStrategy === "paired_abba" ||
       highJitterObserved
@@ -2145,6 +2420,11 @@ export function evaluateAcceptanceTree(
       (gid) => !passedForCandidate?.has(gid),
     );
 
+    const pointRecordedAt =
+      typeof mr.recorded_at === "string" && mr.recorded_at.trim()
+        ? boundedText(mr.recorded_at, "recorded_at", 64)
+        : nowIso;
+
     let pointStatus: MetricPointStatus;
     let nextRatchet = metric.ratchet;
 
@@ -2152,6 +2432,15 @@ export function evaluateAcceptanceTree(
       // M1 enforced or single-shot reading lacks required paired_abba cancellation -> diagnostic_only
       pointStatus = "diagnostic_only";
     } else {
+      if (metric.theoretical_bound !== undefined && metric.theoretical_bound !== null) {
+        treeRequire(
+          metric.higher_is_better
+            ? mr.value <= metric.theoretical_bound
+            : mr.value >= metric.theoretical_bound,
+          `Metric reading (${String(mr.value)}) for '${mid}' violates declared theoretical_bound (${String(metric.theoretical_bound)})`,
+        );
+      }
+
       // Only compare against an incumbent verified under the SAME acceptance basis digest;
       // when acceptance rules tighten (new `basisDigest`), the first candidate passing all new gates
       // establishes the current-basis best while `history` retains earlier readings.
@@ -2165,37 +2454,117 @@ export function evaluateAcceptanceTree(
           ? metric.ratchet.baseline_value
           : null;
       const baseline = sameBasisBaseline ?? mr.value;
-      const improved = isMetricImprovement(metric.higher_is_better, mr.value, sameBasisBest);
 
-      if (improved) {
+      if (sameBasisBest === null) {
         pointStatus = "promoted";
-        const relativeGain =
-          sameBasisBest === null
-            ? Infinity
-            : Math.abs(mr.value - sameBasisBest) / Math.max(Math.abs(sameBasisBest), 1e-9);
-        const stallCount =
-          relativeGain < L4_RELATIVE_STALL_THRESHOLD
-            ? metric.ratchet.consecutive_stall_count + 1
-            : 0;
-        nextRatchet = {
+        nextRatchet = normalizeRatchet({
           ...metric.ratchet,
           baseline_value: baseline,
           best_value: mr.value,
           best_candidate_ref: candidateRef,
           best_turn_index: turnIndex,
           best_basis_digest: basisDigest,
-          consecutive_stall_count: stallCount,
-          l4_counterfactual_escalated: stallCount >= L4_CONSECUTIVE_STALL_TRIGGER,
-        };
+          consecutive_stall_count: 0,
+          l4_counterfactual_escalated: false,
+          noise_limited_candidate_ref: null,
+          plateau_reason: null,
+        });
       } else {
-        pointStatus = "regressed";
-        const stallCount = metric.ratchet.consecutive_stall_count + 1;
-        nextRatchet = {
-          ...metric.ratchet,
-          baseline_value: baseline,
-          consecutive_stall_count: stallCount,
-          l4_counterfactual_escalated: stallCount >= L4_CONSECUTIVE_STALL_TRIGGER,
+        const priorQualified = metric.history.filter(
+          (pt) =>
+            pt.failing_gate_ids.length === 0 &&
+            (!pt.basis_digest || pt.basis_digest === basisDigest) &&
+            (nextMetricStrategy !== "paired_abba" || pt.runner_strategy === "paired_abba") &&
+            (metric.theoretical_bound === undefined ||
+              metric.theoretical_bound === null ||
+              (metric.higher_is_better
+                ? pt.value <= metric.theoretical_bound
+                : pt.value >= metric.theoretical_bound)),
+        );
+        const previewPt: MetricTrajectoryPoint = {
+          turn_index: turnIndex,
+          candidate_ref: candidateRef,
+          value: mr.value,
+          status: "promoted",
+          relative_variance: variance,
+          runner_strategy: observedStrategy,
+          recorded_at: pointRecordedAt,
+          failing_gate_ids: [],
+          basis_digest: basisDigest,
+          ...(tokenCost !== null ? { token_cost: tokenCost } : {}),
         };
+        const { plateau } = evaluateMetricPlateauForBasis({
+          goalId: current.goal_id,
+          basisDigest,
+          metric: { ...metric, runner_strategy: nextMetricStrategy },
+          qualifiedPoints: [...priorQualified, previewPt],
+        });
+        const rawImproved = isMetricImprovement(metric.higher_is_better, mr.value, sameBasisBest);
+        const latestStep = plateau.recent_steps.at(-1);
+        const microGainInsideNoise =
+          rawImproved &&
+          (plateau.plateau_status === "noise_limited_micro_gains" ||
+            (latestStep !== undefined &&
+              !latestStep.advanced_incumbent &&
+              plateau.calibration.noise_clearance > 0));
+
+        if (microGainInsideNoise) {
+          // Micro-gain fell inside 2 * noise_sigma: auto-escalate/guide paired_abba repeat de-noising,
+          // keep verified ratchet at incumbent, and NEVER trigger stalled_l4_branching!
+          nextMetricStrategy = "paired_abba";
+          pointStatus = "diagnostic_only";
+          nextRatchet = normalizeRatchet({
+            ...metric.ratchet,
+            baseline_value: baseline,
+            l4_counterfactual_escalated: false,
+            noise_limited_candidate_ref: candidateRef,
+            plateau_reason: null,
+          });
+        } else if (rawImproved) {
+          pointStatus = "promoted";
+          const isPlateau = plateau.plateau_status === "self_calibrated_plateau";
+          const stallCount = isPlateau
+            ? Math.max(L4_CONSECUTIVE_STALL_TRIGGER, plateau.counts.effective_stall_steps)
+            : plateau.counts.distinct_candidates >= 3
+              ? plateau.counts.effective_stall_steps
+              : 0;
+          const plateauReason: MetricPlateauReason | null = isPlateau
+            ? plateau.calibration.token_roi_collapsed === true
+              ? "token_roi_collapsed"
+              : "step_decay_or_non_advancing"
+            : null;
+          nextRatchet = normalizeRatchet({
+            ...metric.ratchet,
+            baseline_value: baseline,
+            best_value: mr.value,
+            best_candidate_ref: candidateRef,
+            best_turn_index: turnIndex,
+            best_basis_digest: basisDigest,
+            consecutive_stall_count: stallCount,
+            l4_counterfactual_escalated: isPlateau,
+            noise_limited_candidate_ref: null,
+            plateau_reason: plateauReason,
+          });
+        } else {
+          pointStatus = "regressed";
+          const isPlateau = plateau.plateau_status === "self_calibrated_plateau";
+          const stallCount = isPlateau
+            ? Math.max(L4_CONSECUTIVE_STALL_TRIGGER, plateau.counts.effective_stall_steps)
+            : Math.max(1, plateau.counts.consecutive_non_advancing_steps);
+          const plateauReason: MetricPlateauReason | null = isPlateau
+            ? plateau.calibration.token_roi_collapsed === true
+              ? "token_roi_collapsed"
+              : "step_decay_or_non_advancing"
+            : null;
+          nextRatchet = normalizeRatchet({
+            ...metric.ratchet,
+            baseline_value: baseline,
+            consecutive_stall_count: stallCount,
+            l4_counterfactual_escalated: isPlateau,
+            noise_limited_candidate_ref: null,
+            plateau_reason: plateauReason,
+          });
+        }
       }
     }
 
@@ -2206,12 +2575,10 @@ export function evaluateAcceptanceTree(
       status: pointStatus,
       relative_variance: variance,
       runner_strategy: observedStrategy,
-      recorded_at:
-        typeof mr.recorded_at === "string" && mr.recorded_at.trim()
-          ? boundedText(mr.recorded_at, "recorded_at", 64)
-          : nowIso,
+      recorded_at: pointRecordedAt,
       failing_gate_ids: failingGateIds,
       basis_digest: basisDigest,
+      ...(tokenCost !== null ? { token_cost: tokenCost } : {}),
     };
 
     const basisReanchored =
@@ -2248,6 +2615,10 @@ export function evaluateAcceptanceTree(
     });
   }
 
+  const nextRemainingBudget = Object.hasOwn(input, "remaining_budget")
+    ? normalizeBudgetEnvelope(input.remaining_budget)
+    : (current.remaining_budget ?? null);
+
   return buildAcceptanceTreeState({
     goal_id: current.goal_id,
     owner_goal_ref: current.owner_goal_ref,
@@ -2257,6 +2628,7 @@ export function evaluateAcceptanceTree(
     metrics: [...metricMap.values()],
     pending_owner_gate: current.pending_owner_gate,
     workspace_provider: current.capability_profile.workspace_provider,
+    remaining_budget: nextRemainingBudget,
   });
 }
 
@@ -2338,6 +2710,11 @@ export function readGoalAcceptanceTree(
       ? "explicit_opt_in_sandbox"
       : "local_git_worktree";
 
+  const remainingBudget =
+    raw.remaining_budget !== undefined && raw.remaining_budget !== null
+      ? normalizeBudgetEnvelope(raw.remaining_budget)
+      : null;
+
   const rebuilt = buildAcceptanceTreeState({
     goal_id: goalId,
     owner_goal_ref: ownerGoalRef,
@@ -2347,6 +2724,7 @@ export function readGoalAcceptanceTree(
     metrics,
     pending_owner_gate: pendingOwnerGate,
     workspace_provider: workspaceProvider,
+    remaining_budget: remainingBudget,
   });
   treeRequire(
     typeof raw.digest === "string" && raw.digest === rebuilt.digest,
@@ -2358,14 +2736,23 @@ export function readGoalAcceptanceTree(
 export const ACCEPTANCE_TREE_TURN_GUIDANCE_SCHEMA =
   "acceptance_tree_turn_guidance_v0" as const;
 
+export interface StalledMetricBudgetFeasibility extends JsonObject {
+  status: RouteFeasibilityStatus | "unknown_budget_bounds";
+  remaining_work_window_minutes: number | null;
+  switch_mechanism_disposition: RouteDisposition | null;
+  reversible_probe_feasible: boolean | null;
+}
+
 export interface AcceptanceTreeTurnGuidance extends JsonObject {
   schema_version: typeof ACCEPTANCE_TREE_TURN_GUIDANCE_SCHEMA;
   kind:
     | "blocked_m1_prerequisite"
+    | "noise_limited_micro_gains"
     | "stalled_l4_branching"
     | "awaiting_owner_gate";
   recommended_action:
     | "repair_prerequisite_gates_before_metric_optimization"
+    | "verify_micro_gain_with_paired_abba"
     | "branch_counterfactual_architecture_from_best_checkpoint"
     | "continue_within_strict_bounds_pending_owner_gate";
   failing_gates: Array<{
@@ -2380,6 +2767,18 @@ export interface AcceptanceTreeTurnGuidance extends JsonObject {
     best_value: number | null;
     best_candidate_ref: string | null;
     consecutive_stall_count: number;
+    plateau_reason?: MetricPlateauReason;
+    dead_end_exclusions: string[];
+    budget_feasibility: StalledMetricBudgetFeasibility;
+  }>;
+  noise_limited_metrics?: Array<{
+    id: string;
+    metric: string;
+    unit: string;
+    incumbent_value: number | null;
+    incumbent_candidate_ref: string | null;
+    probe_candidate_ref: string;
+    runner_strategy: MetricRunnerStrategy;
   }>;
   pending_owner_gate: {
     gate_id: string;
@@ -2388,15 +2787,221 @@ export interface AcceptanceTreeTurnGuidance extends JsonObject {
   } | null;
 }
 
+const DEAD_END_EXCLUSION_CAP = 8;
+
+function collectPostCheckpointDeadEnds(
+  metric: MetricNode,
+  currentBasis: string,
+  goalId: string,
+): {
+  readonly deadEnds: string[];
+  readonly medianGain: number | null;
+  readonly latestPositiveStalledGain: number;
+  readonly observedEvalTokens: number | null;
+} {
+  const bestRef = metric.ratchet.best_candidate_ref;
+  const sameBasisHistory = metric.history.filter(
+    (pt) => !pt.basis_digest || pt.basis_digest === currentBasis,
+  );
+  let bestIdx = -1;
+  for (let i = sameBasisHistory.length - 1; i >= 0; i--) {
+    if (
+      sameBasisHistory[i]!.status === "promoted" &&
+      sameBasisHistory[i]!.candidate_ref === bestRef
+    ) {
+      bestIdx = i;
+      break;
+    }
+  }
+  const exclusions: string[] = [];
+  const pushUnique = (ref: string): void => {
+    if (ref && ref !== bestRef && !exclusions.includes(ref)) {
+      exclusions.push(ref);
+    }
+  };
+  // 1. All candidates attempted after the best verified checkpoint that failed to beat it.
+  if (bestIdx >= 0) {
+    for (let i = bestIdx + 1; i < sameBasisHistory.length; i++) {
+      pushUnique(sameBasisHistory[i]!.candidate_ref);
+    }
+  }
+  // 2. Earlier regressed or M1-failed candidates on the current basis.
+  for (const pt of sameBasisHistory) {
+    if (
+      pt.status === "regressed" ||
+      (pt.status === "diagnostic_only" && pt.failing_gate_ids.length > 0)
+    ) {
+      pushUnique(pt.candidate_ref);
+    }
+  }
+
+  const qualified = sameBasisHistory.filter(
+    (pt) =>
+      pt.failing_gate_ids.length === 0 &&
+      (metric.runner_strategy !== "paired_abba" || pt.runner_strategy === "paired_abba") &&
+      (metric.theoretical_bound === undefined ||
+        metric.theoretical_bound === null ||
+        (metric.higher_is_better
+          ? pt.value <= metric.theoretical_bound
+          : pt.value >= metric.theoretical_bound)),
+  );
+  let medianGain: number | null = null;
+  let latestPositiveStalledGain = 0;
+  if (qualified.length >= 2) {
+    const { plateau, opaqueToRawCandidateRef } = evaluateMetricPlateauForBasis({
+      goalId,
+      basisDigest: currentBasis,
+      metric,
+      qualifiedPoints: qualified,
+    });
+    medianGain = plateau.calibration.median_productive_gain;
+    const lastStep = plateau.recent_steps.at(-1);
+    if (
+      lastStep &&
+      lastStep.utility_delta_vs_incumbent !== null &&
+      lastStep.utility_delta_vs_incumbent > 0
+    ) {
+      latestPositiveStalledGain = lastStep.utility_delta_vs_incumbent;
+    }
+    // 3. On a tail-decay plateau where tiny steps bumped bestRef, exclude intermediate tail-stalled tweaks.
+    const stallWindow = Math.max(0, plateau.counts.effective_stall_steps);
+    if (stallWindow > 0 && plateau.recent_steps.length >= stallWindow) {
+      const tailSlice = plateau.recent_steps.slice(-stallWindow);
+      for (const step of tailSlice) {
+        const rawRef = opaqueToRawCandidateRef.get(step.candidate_ref) ?? step.candidate_ref;
+        pushUnique(rawRef);
+      }
+    }
+  }
+
+  const positiveTokenSamples = sameBasisHistory
+    .map((pt) => pt.token_cost)
+    .filter((cost): cost is number => typeof cost === "number" && Number.isFinite(cost) && cost > 0);
+  const observedEvalTokens =
+    positiveTokenSamples.length > 0 ? medianNumbers(positiveTokenSamples) : null;
+
+  return {
+    deadEnds: exclusions.slice(-DEAD_END_EXCLUSION_CAP),
+    medianGain,
+    latestPositiveStalledGain,
+    observedEvalTokens,
+  };
+}
+
+function projectMetricBudgetFeasibility(
+  metric: MetricNode,
+  envelope: AcceptanceTreeBudgetEnvelope | null,
+  stats: {
+    readonly medianGain: number | null;
+    readonly latestPositiveStalledGain: number;
+    readonly observedEvalTokens: number | null;
+  },
+): StalledMetricBudgetFeasibility {
+  if (envelope === null) {
+    return {
+      status: "unknown_budget_bounds",
+      remaining_work_window_minutes: null,
+      switch_mechanism_disposition: null,
+      reversible_probe_feasible: null,
+    };
+  }
+  const evalDurationMinutes =
+    envelope.eval_duration_minutes ??
+    Math.max(
+      0.5,
+      ((metric.timeout_seconds ?? 30) * (metric.runner_strategy === "paired_abba" ? 4 : 1)) / 60,
+    );
+  const evalTokens =
+    envelope.eval_tokens !== undefined ? envelope.eval_tokens : stats.observedEvalTokens;
+  const probeMinutes = Math.max(0.5, evalDurationMinutes);
+  const switchImplMinutes = Math.max(1, 2 * evalDurationMinutes);
+  const stalledGain = Math.max(0, stats.latestPositiveStalledGain);
+  const targetGain =
+    stats.medianGain !== null && stats.medianGain > stalledGain ? stats.medianGain : null;
+
+  const plan = evaluateBudgetedContinuationPlan({
+    remaining_budget: {
+      wall_minutes: envelope.wall_minutes,
+      token_budget: envelope.token_budget ?? null,
+      authoritative_eval_slots: envelope.authoritative_eval_slots ?? null,
+    },
+    confirmation: {
+      eval_duration_minutes: evalDurationMinutes,
+      cooldown_minutes: envelope.cooldown_minutes ?? 0,
+      eval_tokens: evalTokens ?? null,
+    },
+    incumbent: {
+      candidate_ref:
+        metric.ratchet.best_candidate_ref === null
+          ? null
+          : toSafeOpaqueMethodologyRef(metric.ratchet.best_candidate_ref, "cand"),
+      value: metric.ratchet.best_value,
+      higher_is_better: metric.higher_is_better,
+      metric: metric.metric,
+      unit: metric.unit || "unit",
+    },
+    baseline_route: {
+      route_id: "continue_stalled_mechanism",
+      summary: "Continue local micro-tweaks on stalled mechanism",
+      kind: "continue_current",
+      probe_minutes: 0,
+      implementation_minutes: evalDurationMinutes,
+      expected_tokens: stats.observedEvalTokens,
+      requires_authoritative_eval: true,
+      expected_gain_min: 0,
+      expected_gain_expected: stalledGain,
+      expected_gain_max: stalledGain,
+    },
+    candidate_routes: [
+      {
+        route_id: "fork_counterfactual_mechanism",
+        summary: "Fork counterfactual architecture from verified incumbent checkpoint",
+        kind: "switch_mechanism",
+        probe_minutes: probeMinutes,
+        implementation_minutes: switchImplMinutes,
+        expected_tokens: stats.observedEvalTokens !== null ? stats.observedEvalTokens * 2 : null,
+        requires_authoritative_eval: true,
+        expected_gain_min: 0,
+        expected_gain_expected: targetGain,
+        expected_gain_max: targetGain !== null ? targetGain * 2 : null,
+      },
+      {
+        route_id: "bounded_diagnostic_probe",
+        summary: "Run bounded reversible mechanism probe before full switch",
+        kind: "bounded_probe",
+        probe_minutes: probeMinutes,
+        implementation_minutes: evalDurationMinutes,
+        expected_tokens: stats.observedEvalTokens,
+        requires_authoritative_eval: true,
+        expected_gain_min: 0,
+        expected_gain_expected: targetGain,
+        expected_gain_max: targetGain,
+      },
+    ],
+  });
+  const switchRoute = plan.candidate_routes[0]!;
+  const probeRoute = plan.candidate_routes[1]!;
+  return {
+    status: switchRoute.feasibility_status,
+    remaining_work_window_minutes: plan.confirmation.remaining_work_window_minutes,
+    switch_mechanism_disposition: switchRoute.recommended_disposition,
+    reversible_probe_feasible:
+      switchRoute.reversible_probe_window_feasible || probeRoute.reversible_probe_window_feasible,
+  };
+}
+
 /**
  * No-Harm Gate Turn Guidance Projection:
  * - Returns `null` (zero prompt tokens / zero control-plane tax) whenever the Goal
- *   is in healthy progress (`cold_start_ready`, `gates_verified`, `ratchet_promoted`).
- * - Emits compact, domain-neutral guidance ONLY on actionable anomalies:
- *   `awaiting_owner_gate`, `blocked_m1_prerequisite`, or `stalled_l4_branching`.
+ *   is in healthy progress (`cold_start_ready`, `gates_verified`, `ratchet_promoted`
+ *   without noise-submerged micro-gains).
+ * - Emits compact, domain-neutral guidance ONLY on actionable states:
+ *   `awaiting_owner_gate`, `blocked_m1_prerequisite`, `stalled_l4_branching`,
+ *   or `noise_limited_micro_gains` (`paired_abba` repeat de-noising).
  */
 export function projectAcceptanceTreeTurnGuidance(
   tree: AcceptanceTreeState,
+  options?: { readonly remaining_budget?: AcceptanceTreeBudgetEnvelope | null },
 ): AcceptanceTreeTurnGuidance | null {
   if (tree.pending_owner_gate !== null) {
     return {
@@ -2452,22 +3057,60 @@ export function projectAcceptanceTreeTurnGuidance(
   }
 
   if (tree.milestone_status === "stalled_l4_branching") {
+    const currentBasis = acceptanceBasisDigest({
+      goal_id: tree.goal_id,
+      gates: tree.gates,
+      metrics: tree.metrics,
+    });
+    const budgetEnvelope =
+      options?.remaining_budget !== undefined
+        ? normalizeBudgetEnvelope(options.remaining_budget)
+        : (tree.remaining_budget ?? null);
     const stalledMetrics = tree.metrics
       .filter((m) => m.ratchet.l4_counterfactual_escalated)
-      .map((m) => ({
-        id: m.id,
-        metric: m.metric,
-        unit: m.unit,
-        best_value: m.ratchet.best_value,
-        best_candidate_ref: m.ratchet.best_candidate_ref,
-        consecutive_stall_count: m.ratchet.consecutive_stall_count,
-      }));
+      .map((m) => {
+        const stats = collectPostCheckpointDeadEnds(m, currentBasis, tree.goal_id);
+        return {
+          id: m.id,
+          metric: m.metric,
+          unit: m.unit,
+          best_value: m.ratchet.best_value,
+          best_candidate_ref: m.ratchet.best_candidate_ref,
+          consecutive_stall_count: m.ratchet.consecutive_stall_count,
+          ...(m.ratchet.plateau_reason ? { plateau_reason: m.ratchet.plateau_reason } : {}),
+          dead_end_exclusions: stats.deadEnds,
+          budget_feasibility: projectMetricBudgetFeasibility(m, budgetEnvelope, stats),
+        };
+      });
     return {
       schema_version: ACCEPTANCE_TREE_TURN_GUIDANCE_SCHEMA,
       kind: "stalled_l4_branching",
       recommended_action: "branch_counterfactual_architecture_from_best_checkpoint",
       failing_gates: [],
       stalled_metrics: stalledMetrics,
+      pending_owner_gate: null,
+    };
+  }
+
+  const noiseLimited = tree.metrics.filter((m) =>
+    Boolean(m.ratchet.noise_limited_candidate_ref),
+  );
+  if (noiseLimited.length > 0) {
+    return {
+      schema_version: ACCEPTANCE_TREE_TURN_GUIDANCE_SCHEMA,
+      kind: "noise_limited_micro_gains",
+      recommended_action: "verify_micro_gain_with_paired_abba",
+      failing_gates: [],
+      stalled_metrics: [],
+      noise_limited_metrics: noiseLimited.map((m) => ({
+        id: m.id,
+        metric: m.metric,
+        unit: m.unit,
+        incumbent_value: m.ratchet.best_value,
+        incumbent_candidate_ref: m.ratchet.best_candidate_ref,
+        probe_candidate_ref: m.ratchet.noise_limited_candidate_ref!,
+        runner_strategy: m.runner_strategy,
+      })),
       pending_owner_gate: null,
     };
   }

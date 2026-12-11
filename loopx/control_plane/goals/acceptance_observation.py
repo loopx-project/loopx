@@ -91,14 +91,38 @@ def _append_tree_guidance_observations(
             "reason": _text(f"Prerequisite GateNode failed ({fg_ids or 'unverified'}); metric ratchet promotion is voided"),
             "evidence_required": "Repair failing prerequisite GateNodes and rerun `loopx goal-acceptance run-tree`",
         })
+    elif g_kind == "noise_limited_micro_gains":
+        nm = _rows(guidance.get("noise_limited_metrics"))
+        probe_ref = _text((nm[0] if nm else {}).get("probe_candidate_ref")) or "candidate"
+        gaps.append({
+            "kind": "acceptance_tree_noise_limited_gain", "owner": None, "observed_at": None,
+            "source": "acceptance_tree", "reason_code": "paired_abba_repeat_verification_recommended",
+            "reason": _text(f"Micro-gain on {probe_ref} fell within empirical noise floor; L4 branching held"),
+            "resolution_hint": _text("Re-verify candidate with paired_abba (--baseline-cwd) or repeat measurements before advancing ratchet"),
+            "evidence_required": None,
+        })
     elif g_kind == "stalled_l4_branching":
         sm = _rows(guidance.get("stalled_metrics"))
-        best_ref = _text((sm[0] if sm else {}).get("best_candidate_ref")) or "best_checkpoint"
+        first_sm = sm[0] if sm else {}
+        best_ref = _text(first_sm.get("best_candidate_ref")) or "best_checkpoint"
+        plateau_reason = _text(first_sm.get("plateau_reason"))
+        dead_ends = [d for d in (_text(x) for x in _strings(first_sm.get("dead_end_exclusions"))) if d]
+        bf_status = _text(_dict(first_sm.get("budget_feasibility")).get("status"))
+        reason_text = (
+            "Marginal Token-ROI collapsed below self-calibrated step floor"
+            if plateau_reason == "token_roi_collapsed"
+            else "Metric trajectory reached a noise-cleared self-calibrated plateau"
+        )
+        hint_parts = [f"Branch a counterfactual architecture family from verified checkpoint {best_ref}"]
+        if dead_ends:
+            hint_parts.append(f"exclude dead-end candidates ({', '.join(dead_ends[:4])})")
+        if bf_status and bf_status != "unknown_budget_bounds":
+            hint_parts.append(f"budget feasibility: {bf_status}")
         gaps.append({
             "kind": "acceptance_tree_l4_stall", "owner": None, "observed_at": None,
             "source": "acceptance_tree", "reason_code": "l4_counterfactual_branching_recommended",
-            "reason": _text("Marginal metric gain remained < 1.5% across consecutive turns"),
-            "resolution_hint": _text(f"Branch a counterfactual architecture family from verified checkpoint {best_ref}"),
+            "reason": _text(reason_text),
+            "resolution_hint": _text("; ".join(hint_parts)),
             "evidence_required": None,
         })
     elif g_kind == "awaiting_owner_gate":
