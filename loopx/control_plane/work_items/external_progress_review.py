@@ -38,6 +38,7 @@ def index_progress_review_receipts(
     result = effect_runtime_result(
         "work_item.external_progress_review.evaluate",
         {"operation": "index_receipts", "receipts": [_plain(r) for r in receipts]},
+        large_local_snapshot=True,
     )
     by_turn: dict[str, Mapping[str, Any] | None] = dict(result["by_turn"])
     by_key: dict[RunKey, Mapping[str, Any] | None] = {
@@ -78,6 +79,7 @@ def external_progress_review_trigger(
             "allowed_signals": list(EXTERNAL_PROGRESS_REVIEW_SIGNALS),
             "pending_reason": EXTERNAL_PROGRESS_REVIEW_PENDING_REASON,
         },
+        large_local_snapshot=True,
     )
     trigger = result.get("trigger") if isinstance(result, Mapping) else None
     return dict(trigger) if isinstance(trigger, Mapping) else None

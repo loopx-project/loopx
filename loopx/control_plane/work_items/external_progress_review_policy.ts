@@ -1,4 +1,4 @@
-import type {JsonObject, JsonValue} from "../effect_program.ts";
+import type {JsonObject} from "../effect_program.ts";
 import {EffectRuntimeRequestError} from "../effect_runtime_errors.ts";
 import {requireJsonObject} from "../runtime_decode.ts";
 
@@ -400,7 +400,7 @@ export function evaluateExternalProgressReview(value: unknown): JsonObject {
     case "index_receipts": {
       const receipts = Array.isArray(request.receipts) ? request.receipts : [];
       const {byTurn, byKey} = indexProgressReviewReceipts(receipts);
-      const byTurnObj: Record<string, JsonValue> = {};
+      const byTurnObj: Record<string, JsonObject | null> = {};
       for (const [k, v] of byTurn.entries()) byTurnObj[k] = v;
       const byKeyEntries = [...byKey.values()].map(({key, receipt}) => ({
         key,
