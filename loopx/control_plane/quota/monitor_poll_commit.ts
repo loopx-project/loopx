@@ -150,6 +150,7 @@ function indexRecords(content: string | null): JsonObject[] {
 interface MonitorIndexScanOptions {
   effectId: string;
   prefixCheckBytes?: number;
+  deferParseError?: boolean;
 }
 
 interface MonitorIndexScanResult {
@@ -160,6 +161,7 @@ interface MonitorIndexScanResult {
   prefixDigestAtCheckBytes: string | null;
   hasher: Hash | null;
   matchedRecord: JsonObject | null;
+  parseError: unknown;
 }
 
 async function scanMonitorIndex(
@@ -178,6 +180,7 @@ async function scanMonitorIndex(
         prefixDigestAtCheckBytes: null,
         hasher: null,
         matchedRecord: null,
+        parseError: null,
       };
     }
     throw error;
@@ -192,8 +195,10 @@ async function scanMonitorIndex(
   let prefixDigestAtCheckBytes: string | null =
     checkBytes === 0 ? `sha256:${hasher.copy().digest("hex")}` : null;
   let pending: Buffer[] = [];
+  let parseError: unknown = null;
 
   const processLine = (lineBuf: Buffer): void => {
+    if (parseError !== null) return;
     lineNumber += 1;
     const trimmedBuf =
       lineBuf.length > 0 && lineBuf[lineBuf.length - 1] === 0x0d
@@ -204,8 +209,23 @@ async function scanMonitorIndex(
     if (!lineText.trim()) return;
     let value: unknown;
     try { value = JSON.parse(lineText); }
-    catch { throw new EffectRuntimeRequestError(`quota run index line ${lineNumber} is malformed`, "malformed_run_index"); }
-    const record = requiredObject(value, `quota run index line ${lineNumber}`);
+    catch {
+      const error = new EffectRuntimeRequestError(`quota run index line ${lineNumber} is malformed`, "malformed_run_index");
+      if (options.deferParseError) {
+        parseError = error;
+        return;
+      }
+      throw error;
+    }
+    let record: JsonObject;
+    try { record = requiredObject(value, `quota run index line ${lineNumber}`); }
+    catch (error) {
+      if (options.deferParseError) {
+        parseError = error;
+        return;
+      }
+      throw error;
+    }
     if (jsonObject(record.quota_monitor_poll_commit)?.effect_id === options.effectId) {
       matchedRecord = record;
     }
@@ -232,6 +252,10 @@ async function scanMonitorIndex(
       } else {
         hasher.update(slice);
       }
+      if (parseError !== null) {
+        pending = [];
+        continue;
+      }
       let cursor = 0;
       while (cursor < bytesRead) {
         const nl = slice.indexOf(0x0a, cursor);
@@ -247,10 +271,14 @@ async function scanMonitorIndex(
           processLine(Buffer.concat(pending));
           pending = [];
         }
+        if (parseError !== null) {
+          pending = [];
+          break;
+        }
         cursor = nl + 1;
       }
     }
-    if (pending.length > 0) {
+    if (parseError === null && pending.length > 0) {
       processLine(pending.length === 1 ? pending[0]! : Buffer.concat(pending));
       pending = [];
     }
@@ -265,6 +293,7 @@ async function scanMonitorIndex(
     prefixDigestAtCheckBytes,
     hasher,
     matchedRecord,
+    parseError,
   };
 }
 
@@ -666,10 +695,14 @@ async function evaluateQuotaMonitorPollRequest(
     const scan = await scanMonitorIndex(indexPath, {
       effectId: request.effect_id,
       prefixCheckBytes: existing?.status === "provider_pending" ? existing.expected_index_bytes : undefined,
+      deferParseError: !existing,
     });
     const currentDigest = scan.indexDigest;
     if (!existing && request.expected_index_digest !== currentDigest) {
       return conflictResult(request, fingerprint, "quota run index compare-and-swap precondition failed", currentDigest, "index_digest_conflict");
+    }
+    if (scan.parseError !== null) {
+      throw scan.parseError;
     }
     if (scan.matchedRecord !== null) {
       const reason = existing?.status === "provider_pending"

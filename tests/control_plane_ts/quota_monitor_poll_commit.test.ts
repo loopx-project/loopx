@@ -1682,3 +1682,55 @@ test("streaming pending prefix check honors exact chunk boundaries and rejects m
   assert.equal(conflict.status, "conflict");
   assert.equal(conflict.reason_code, "index_digest_conflict");
 });
+
+test("stale CAS digest returns index_digest_conflict before malformed_run_index on partial trailing row", async (t) => {
+  const runtimeRoot = await tempRuntime(t);
+  const runs = join(runtimeRoot, "goals", goalId, "runs");
+  await mkdir(runs, { recursive: true });
+  const indexPath = join(runs, "index.jsonl");
+  const validRow = JSON.stringify({
+    generated_at: "2026-12-08T00:00:00Z",
+    goal_id: goalId,
+    classification: "refresh_state",
+    agent_id: "codex-main-control",
+  });
+  const staleDigest = sha256(Buffer.from(`${validRow}\n`, "utf8"));
+  const truncatedContent = `${validRow}\n{"generated_at":"2026-12-08T00:01:00Z","partial":`;
+  await writeFile(indexPath, truncatedContent, "utf8");
+  const beforeBytes = await readFile(indexPath);
+  const currentDigest = sha256(beforeBytes);
+  assert.notEqual(staleDigest, currentDigest);
+
+  // Stale expected_index_digest without pending receipt must return structured CAS conflict.
+  const staleConflict = await evaluateQuotaMonitorPollCommit(request({
+    phase: "commit",
+    runtime_root: runtimeRoot,
+    execute: true,
+    expected_index_digest: staleDigest,
+    effect_id: "quota-monitor-poll:stale-cas-truncated-tail",
+    turn_instance_id: "stale-cas-truncated-turn-1",
+  }));
+  assert.equal(staleConflict.status, "conflict");
+  assert.equal(staleConflict.reason_code, "index_digest_conflict");
+  assert.equal(staleConflict.index_digest, currentDigest);
+  assert.deepEqual(await readFile(indexPath), beforeBytes);
+
+  // Matching expected_index_digest must still reject the malformed trailing row.
+  await assert.rejects(
+    () => evaluateQuotaMonitorPollCommit(request({
+      phase: "commit",
+      runtime_root: runtimeRoot,
+      execute: true,
+      expected_index_digest: currentDigest,
+      effect_id: "quota-monitor-poll:matching-cas-truncated-tail",
+      turn_instance_id: "matching-cas-truncated-turn-2",
+    })),
+    (error: unknown) => {
+      assert.ok(error instanceof EffectRuntimeRequestError);
+      assert.equal(error.code, "malformed_run_index");
+      assert.match(error.message, /line 2 is malformed/);
+      return true;
+    },
+  );
+  assert.deepEqual(await readFile(indexPath), beforeBytes);
+});
