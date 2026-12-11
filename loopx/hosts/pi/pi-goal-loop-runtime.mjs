@@ -390,6 +390,53 @@ export function buildQuotaArgs(binding) {
   return args
 }
 
+// Large Goals emit a compact context_capture_navigation_v1 wrapper pointing at
+// a context_capture_read_reference_v1 file and its digest-verified payload file.
+// Unwrap up to two hops fail-closed so shouldRunNow() and waitPlan() inspect the
+// authoritative quota decision instead of stopping on the navigation wrapper.
+export async function resolveQuotaDecisionEnvelope(payload) {
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+    throw new Error("loopx quota should-run returned a non-object payload")
+  }
+  let current = payload
+  for (let hop = 0; hop < 2; hop += 1) {
+    if (
+      current.schema_version === "context_capture_navigation_v1" &&
+      typeof current.reference_file === "string" &&
+      current.reference_file.trim()
+    ) {
+      const rawRef = await fs.readFile(current.reference_file.trim(), "utf8")
+      const parsedRef = JSON.parse(rawRef)
+      if (!parsedRef || typeof parsedRef !== "object" || Array.isArray(parsedRef)) {
+        throw new Error("quota context reference file did not contain a JSON object")
+      }
+      current = parsedRef
+      continue
+    }
+    if (
+      current.schema_version === "context_capture_read_reference_v1" &&
+      typeof current.path === "string" &&
+      current.path.trim()
+    ) {
+      const rawPayload = await fs.readFile(current.path.trim(), "utf8")
+      if (typeof current.sha256 === "string" && current.sha256.trim()) {
+        const digest = createHash("sha256").update(rawPayload, "utf8").digest("hex")
+        if (digest !== current.sha256.trim()) {
+          throw new Error("quota context capture sha256 mismatch")
+        }
+      }
+      const parsedPayload = JSON.parse(rawPayload)
+      if (!parsedPayload || typeof parsedPayload !== "object" || Array.isArray(parsedPayload)) {
+        throw new Error("quota context capture payload did not contain a JSON object")
+      }
+      current = parsedPayload
+      continue
+    }
+    break
+  }
+  return current
+}
+
 function taskLeaseFailure(action, errorCode, message) {
   return {
     ok: false,
