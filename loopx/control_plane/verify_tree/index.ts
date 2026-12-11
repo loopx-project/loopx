@@ -139,4 +139,5 @@ export {
   type MetricTrajectoryPoint,
   type StalledL4RecommendedAction,
   type StalledMetricBudgetFeasibility,
+  type StalledMetricGuidanceEntry,
 } from "../goals/acceptance_tree.ts";

@@ -84,11 +84,12 @@ _VIABLE_ROUTE_DISPOSITIONS = frozenset(
 )
 
 
-def _resolve_l4_guidance_action(
-    guidance: dict[str, Any], budget_feasibility: dict[str, Any]
+def _resolve_metric_budget_action(
+    budget_feasibility: dict[str, Any], fallback_action: str | None = None
 ) -> str:
-    rec = _text(guidance.get("recommended_action"))
+    rec = _text(budget_feasibility.get("recommended_action"))
     if rec in {
+        "branch_counterfactual_architecture_from_best_checkpoint",
         "probe_counterfactual_mechanism_before_switching",
         "retain_verified_checkpoint_budget_exhausted",
     }:
@@ -107,7 +108,57 @@ def _resolve_l4_guidance_action(
         ):
             return "probe_counterfactual_mechanism_before_switching"
         return "retain_verified_checkpoint_budget_exhausted"
+    if fallback_action in {
+        "probe_counterfactual_mechanism_before_switching",
+        "retain_verified_checkpoint_budget_exhausted",
+    }:
+        return fallback_action
     return "branch_counterfactual_architecture_from_best_checkpoint"
+
+
+def _select_stalled_metric_and_action(
+    guidance: dict[str, Any], stalled_rows: list[dict[str, Any]]
+) -> tuple[dict[str, Any], str]:
+    top_rec = _text(guidance.get("recommended_action"))
+    if not stalled_rows:
+        return {}, _resolve_metric_budget_action({}, top_rec)
+    action_rank = {
+        "branch_counterfactual_architecture_from_best_checkpoint": 0,
+        "probe_counterfactual_mechanism_before_switching": 1,
+        "retain_verified_checkpoint_budget_exhausted": 2,
+    }
+    status_rank = {
+        "feasible": 0,
+        "feasible_with_unknown_bounds": 1,
+        "unknown_budget_bounds": 2,
+    }
+    scored: list[tuple[tuple[int, int, int, str], dict[str, Any], str]] = []
+    for idx, row in enumerate(stalled_rows):
+        bf = _dict(row.get("budget_feasibility"))
+        act = _resolve_metric_budget_action(
+            bf, top_rec if len(stalled_rows) == 1 else None
+        )
+        st = _text(bf.get("status")) or ""
+        pst = _text(bf.get("bounded_probe_status")) or ""
+        feas_r = status_rank.get(
+            st,
+            3 if pst == "feasible" else 4 if pst == "feasible_with_unknown_bounds" else 5,
+        )
+        key = (
+            action_rank.get(act, 2),
+            0 if row.get("primary") is True else 1,
+            feas_r,
+            _text(row.get("id")) or f"~{idx:04d}",
+        )
+        scored.append((key, row, act))
+    scored.sort(key=lambda item: item[0])
+    best_action = scored[0][2]
+    selected_id = _text(guidance.get("selected_metric_id"))
+    if selected_id:
+        for _key, row, act in scored:
+            if _text(row.get("id")) == selected_id and act == best_action:
+                return row, act
+    return scored[0][1], best_action
 
 
 def _append_tree_guidance_observations(
@@ -137,13 +188,12 @@ def _append_tree_guidance_observations(
         })
     elif g_kind == "stalled_l4_branching":
         sm = _rows(guidance.get("stalled_metrics"))
-        first_sm = sm[0] if sm else {}
-        best_ref = _text(first_sm.get("best_candidate_ref")) or "best_checkpoint"
-        plateau_reason = _text(first_sm.get("plateau_reason"))
-        dead_ends = [d for d in (_text(x) for x in _strings(first_sm.get("dead_end_exclusions"))) if d]
-        bf = _dict(first_sm.get("budget_feasibility"))
+        selected_sm, l4_action = _select_stalled_metric_and_action(guidance, sm)
+        best_ref = _text(selected_sm.get("best_candidate_ref")) or "best_checkpoint"
+        plateau_reason = _text(selected_sm.get("plateau_reason"))
+        dead_ends = [d for d in (_text(x) for x in _strings(selected_sm.get("dead_end_exclusions"))) if d]
+        bf = _dict(selected_sm.get("budget_feasibility"))
         bf_status = _text(bf.get("status"))
-        l4_action = _resolve_l4_guidance_action(guidance, bf)
         reason_text = (
             "Marginal Token-ROI collapsed below self-calibrated step floor"
             if plateau_reason == "token_roi_collapsed"

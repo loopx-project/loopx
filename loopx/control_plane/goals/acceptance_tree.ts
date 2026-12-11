@@ -2751,6 +2751,19 @@ export interface StalledMetricBudgetFeasibility extends JsonObject {
   recommended_action: StalledL4RecommendedAction;
 }
 
+export interface StalledMetricGuidanceEntry extends JsonObject {
+  id: string;
+  metric: string;
+  unit: string;
+  primary?: boolean;
+  best_value: number | null;
+  best_candidate_ref: string | null;
+  consecutive_stall_count: number;
+  plateau_reason?: MetricPlateauReason;
+  dead_end_exclusions: string[];
+  budget_feasibility: StalledMetricBudgetFeasibility;
+}
+
 export interface AcceptanceTreeTurnGuidance extends JsonObject {
   schema_version: typeof ACCEPTANCE_TREE_TURN_GUIDANCE_SCHEMA;
   kind:
@@ -2763,22 +2776,13 @@ export interface AcceptanceTreeTurnGuidance extends JsonObject {
     | "verify_micro_gain_with_paired_abba"
     | StalledL4RecommendedAction
     | "continue_within_strict_bounds_pending_owner_gate";
+  selected_metric_id?: string | null;
   failing_gates: Array<{
     id: string;
     title: string;
     counterexample_ref: string | null;
   }>;
-  stalled_metrics: Array<{
-    id: string;
-    metric: string;
-    unit: string;
-    best_value: number | null;
-    best_candidate_ref: string | null;
-    consecutive_stall_count: number;
-    plateau_reason?: MetricPlateauReason;
-    dead_end_exclusions: string[];
-    budget_feasibility: StalledMetricBudgetFeasibility;
-  }>;
+  stalled_metrics: StalledMetricGuidanceEntry[];
   noise_limited_metrics?: Array<{
     id: string;
     metric: string;
@@ -3118,14 +3122,47 @@ export function projectAcceptanceTreeTurnGuidance(
       options?.remaining_budget !== undefined
         ? normalizeBudgetEnvelope(options.remaining_budget)
         : (tree.remaining_budget ?? null);
+function stalledActionPriorityRank(action: StalledL4RecommendedAction): number {
+  if (action === "branch_counterfactual_architecture_from_best_checkpoint") return 0;
+  if (action === "probe_counterfactual_mechanism_before_switching") return 1;
+  return 2;
+}
+
+function stalledFeasibilityRank(bf: StalledMetricBudgetFeasibility): number {
+  if (bf.status === "feasible") return 0;
+  if (bf.status === "feasible_with_unknown_bounds") return 1;
+  if (bf.status === "unknown_budget_bounds") return 2;
+  if (bf.bounded_probe_status === "feasible") return 3;
+  if (bf.bounded_probe_status === "feasible_with_unknown_bounds") return 4;
+  return 5;
+}
+
+function compareStalledMetricGuidanceEntries(
+  a: StalledMetricGuidanceEntry,
+  b: StalledMetricGuidanceEntry,
+): number {
+  const actionDiff =
+    stalledActionPriorityRank(a.budget_feasibility.recommended_action) -
+    stalledActionPriorityRank(b.budget_feasibility.recommended_action);
+  if (actionDiff !== 0) return actionDiff;
+  const primaryDiff = (a.primary ? 0 : 1) - (b.primary ? 0 : 1);
+  if (primaryDiff !== 0) return primaryDiff;
+  const feasDiff =
+    stalledFeasibilityRank(a.budget_feasibility) -
+    stalledFeasibilityRank(b.budget_feasibility);
+  if (feasDiff !== 0) return feasDiff;
+  return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+}
+
     const stalledMetrics = tree.metrics
       .filter((m) => m.ratchet.l4_counterfactual_escalated)
-      .map((m) => {
+      .map((m): StalledMetricGuidanceEntry => {
         const stats = collectPostCheckpointDeadEnds(m, currentBasis, tree.goal_id);
         return {
           id: m.id,
           metric: m.metric,
           unit: m.unit,
+          primary: m.primary,
           best_value: m.ratchet.best_value,
           best_candidate_ref: m.ratchet.best_candidate_ref,
           consecutive_stall_count: m.ratchet.consecutive_stall_count,
@@ -3133,26 +3170,17 @@ export function projectAcceptanceTreeTurnGuidance(
           dead_end_exclusions: stats.deadEnds,
           budget_feasibility: projectMetricBudgetFeasibility(m, budgetEnvelope, stats),
         };
-      });
+      })
+      .sort(compareStalledMetricGuidanceEntries);
+    const selectedMetric = stalledMetrics[0] ?? null;
     const recommendedAction: StalledL4RecommendedAction =
-      stalledMetrics.length === 0 ||
-      stalledMetrics.some(
-        (m) =>
-          m.budget_feasibility.recommended_action ===
-          "branch_counterfactual_architecture_from_best_checkpoint",
-      )
-        ? "branch_counterfactual_architecture_from_best_checkpoint"
-        : stalledMetrics.some(
-              (m) =>
-                m.budget_feasibility.recommended_action ===
-                "probe_counterfactual_mechanism_before_switching",
-            )
-          ? "probe_counterfactual_mechanism_before_switching"
-          : "retain_verified_checkpoint_budget_exhausted";
+      selectedMetric?.budget_feasibility.recommended_action ??
+      "branch_counterfactual_architecture_from_best_checkpoint";
     return {
       schema_version: ACCEPTANCE_TREE_TURN_GUIDANCE_SCHEMA,
       kind: "stalled_l4_branching",
       recommended_action: recommendedAction,
+      selected_metric_id: selectedMetric?.id ?? null,
       failing_gates: [],
       stalled_metrics: stalledMetrics,
       pending_owner_gate: null,

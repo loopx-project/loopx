@@ -2016,6 +2016,80 @@ test('GoalAcceptance honors L4 plateau budget dispositions across ample probe, f
     cardText = JSON.stringify(renderer!.toJSON());
     assert.ok(cardText.includes(t('loopx.accept.tree.badgeL4')));
     assert.ok(cardText.includes(t('loopx.accept.tree.guidanceL4', 'cand-best-v3')));
+
+    // 5. Multi-metric L4-ROUTE-SCOPE permutation control ([A, B] vs [B, A]):
+    // Metric A (sample-1) is token_infeasible with bounded_probe reject_infeasible; Metric B (sample-2)
+    // has a feasible probe_then_decide route. Both [A, B] and [B, A] MUST render sample-2 and never sample-1!
+    const metricA = {
+      id: 'metric.a',
+      metric: 'heavy_eval',
+      unit: 'pts',
+      primary: true,
+      best_value: 200,
+      best_candidate_ref: 'sample-1',
+      consecutive_stall_count: 2,
+      dead_end_exclusions: ['a-flat-1'],
+      budget_feasibility: {
+        status: 'token_infeasible',
+        remaining_work_window_minutes: 40,
+        switch_mechanism_disposition: 'reject_infeasible',
+        bounded_probe_status: 'token_infeasible',
+        bounded_probe_disposition: 'reject_infeasible',
+        reversible_probe_feasible: false,
+        recommended_action: 'retain_verified_checkpoint_budget_exhausted',
+      },
+    };
+    const metricB = {
+      id: 'metric.b',
+      metric: 'light_eval',
+      unit: 'pts',
+      primary: false,
+      best_value: 200,
+      best_candidate_ref: 'sample-2',
+      consecutive_stall_count: 2,
+      dead_end_exclusions: ['b-flat-1'],
+      budget_feasibility: {
+        status: 'feasible',
+        remaining_work_window_minutes: 40,
+        switch_mechanism_disposition: 'probe_then_decide',
+        bounded_probe_status: 'feasible',
+        bounded_probe_disposition: 'probe_then_decide',
+        reversible_probe_feasible: true,
+        recommended_action: 'probe_counterfactual_mechanism_before_switching',
+      },
+    };
+    for (const [tag, rows] of [
+      ['ab', [metricA, metricB]],
+      ['ba', [metricB, metricA]],
+    ] as const) {
+      currentTree = {
+        ...rawQuantitativeTree,
+        pending_owner_gate: null,
+        milestone_status: 'stalled_l4_branching',
+        capability_profile: {
+          ...rawQuantitativeTree.capability_profile,
+          l4_stall_branching_active: true,
+        },
+        turn_guidance: {
+          schema_version: 'acceptance_tree_turn_guidance_v0',
+          kind: 'stalled_l4_branching',
+          recommended_action: 'probe_counterfactual_mechanism_before_switching',
+          failing_gates: [],
+          stalled_metrics: rows,
+          pending_owner_gate: null,
+        },
+      };
+      await act(async () => {
+        renderer!.update(React.createElement(GoalAcceptance, { token: 'tok', goal: makeGoal(`g-budget-${tag}`) }));
+        await tick();
+      });
+      cardText = JSON.stringify(renderer!.toJSON());
+      assert.ok(cardText.includes(t('loopx.accept.tree.badgeL4Probe')));
+      assert.ok(cardText.includes(t('loopx.accept.tree.guidanceL4Probe', 'sample-2')));
+      assert.ok(cardText.includes('b-flat-1'));
+      assert.equal(cardText.includes(t('loopx.accept.tree.guidanceL4Probe', 'sample-1')), false);
+      assert.equal(cardText.includes('a-flat-1'), false);
+    }
   } finally {
     await act(async () => renderer?.unmount());
     globalThis.fetch = saved;

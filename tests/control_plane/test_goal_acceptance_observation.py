@@ -790,3 +790,61 @@ def test_tree_guidance_observations_preserve_budget_dispositions_and_noise_abba(
     assert noise_gap["reason_code"] == "paired_abba_repeat_verification_recommended"
     assert "cand-n2" in noise_gap["reason"]
     assert "paired_abba" in noise_gap["resolution_hint"]
+
+    # 5. Multi-metric L4-ROUTE-SCOPE permutation control ([A, B] vs [B, A]):
+    # Metric A (sample-1) has token_infeasible + bounded_probe reject_infeasible, while Metric B (sample-2)
+    # has a feasible probe. Regardless of stalled_metrics ordering, observation MUST bind sample-2 (never sample-1)!
+    metric_a = {
+        "id": "metric.a",
+        "metric": "heavy_eval_score",
+        "unit": "pts",
+        "primary": True,
+        "best_value": 200.0,
+        "best_candidate_ref": "sample-1",
+        "consecutive_stall_count": 2,
+        "dead_end_exclusions": ["a-flat-1", "a-flat-2"],
+        "budget_feasibility": {
+            "status": "token_infeasible",
+            "remaining_work_window_minutes": 40,
+            "switch_mechanism_disposition": "reject_infeasible",
+            "bounded_probe_status": "token_infeasible",
+            "bounded_probe_disposition": "reject_infeasible",
+            "reversible_probe_feasible": False,
+            "recommended_action": "retain_verified_checkpoint_budget_exhausted",
+        },
+    }
+    metric_b = {
+        "id": "metric.b",
+        "metric": "light_eval_score",
+        "unit": "pts",
+        "primary": False,
+        "best_value": 200.0,
+        "best_candidate_ref": "sample-2",
+        "consecutive_stall_count": 2,
+        "dead_end_exclusions": ["b-flat-1", "b-flat-2"],
+        "budget_feasibility": {
+            "status": "feasible",
+            "remaining_work_window_minutes": 40,
+            "switch_mechanism_disposition": "probe_then_decide",
+            "bounded_probe_status": "feasible",
+            "bounded_probe_disposition": "probe_then_decide",
+            "reversible_probe_feasible": True,
+            "recommended_action": "probe_counterfactual_mechanism_before_switching",
+        },
+    }
+    for rows in ([metric_a, metric_b], [metric_b, metric_a]):
+        mixed_obs = _observe(
+            {
+                "schema_version": "acceptance_tree_turn_guidance_v0",
+                "kind": "stalled_l4_branching",
+                "recommended_action": "probe_counterfactual_mechanism_before_switching",
+                "failing_gates": [],
+                "stalled_metrics": rows,
+                "pending_owner_gate": None,
+            }
+        )
+        mixed_gap = mixed_obs["acceptance_gaps"][0]
+        assert mixed_gap["reason_code"] == "l4_bounded_probe_recommended"
+        assert "sample-2" in mixed_gap["resolution_hint"]
+        assert "b-flat-1, b-flat-2" in mixed_gap["resolution_hint"]
+        assert "sample-1" not in mixed_gap["resolution_hint"]
