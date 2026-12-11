@@ -609,6 +609,46 @@ def test_ensure_turn_codex_workflow_skills_preserves_customized_directories_on_b
     assert not (custom_skill_dir / "companion.md").exists()
 
 
+def test_ensure_turn_codex_workflow_skills_repairs_half_installed_dir_and_surfaces_unsafe_incomplete(
+    tmp_path,
+):
+    """An existing regular skill dir missing SKILL.md is safely backfilled while companion files survive."""
+    from loopx.control_plane.turn_driver.workflow_skills import ensure_turn_codex_workflow_skills
+    from loopx.skill_install_readback import PACKAGED_HOST_SKILL_IDS
+
+    codex_home = tmp_path / ".codex-partial"
+    codex_home.mkdir()
+    assert ensure_turn_codex_workflow_skills(codex_home)["ok"] is True
+
+    # Simulate a half-installed directory: directory + companion file exist, SKILL.md is missing.
+    partial_id = next(sid for sid in PACKAGED_HOST_SKILL_IDS if sid != "loopx-project")
+    partial_dir = codex_home / "skills" / partial_id
+    (partial_dir / "SKILL.md").unlink()
+    companion_bytes = b"keep this local companion file\n"
+    (partial_dir / "companion.md").write_bytes(companion_bytes)
+    assert partial_dir.is_dir() and not (partial_dir / "SKILL.md").exists()
+
+    repaired = ensure_turn_codex_workflow_skills(codex_home)
+    assert repaired["ok"] is True, repaired
+    assert repaired["status"] == "installed"
+    assert (partial_dir / "SKILL.md").is_file()
+    assert (partial_dir / "companion.md").read_bytes() == companion_bytes
+
+    resumed = ensure_turn_codex_workflow_skills(codex_home)
+    assert resumed["ok"] is True
+    assert resumed["status"] == "already_loaded"
+    assert (partial_dir / "companion.md").read_bytes() == companion_bytes
+
+    # Unsafe half-installed directory (SKILL.md is a directory) must fail visibly without overwriting it.
+    (partial_dir / "SKILL.md").unlink()
+    (partial_dir / "SKILL.md").mkdir()
+    unsafe = ensure_turn_codex_workflow_skills(codex_home)
+    assert unsafe["ok"] is False
+    assert unsafe["status"] == "repair_required"
+    assert partial_id in unsafe["incomplete_skill_ids"]
+    assert (partial_dir / "SKILL.md").is_dir()
+
+
 def test_turn_render_prompt_includes_workflow_skills_and_inline_autonomy():
     from loopx.control_plane.quota.execution_prompt_rules import (
         OUTER_EXECUTOR_EFFECT_BOUNDARY_RULE,

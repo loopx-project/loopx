@@ -7,6 +7,7 @@ from importlib.metadata import PackageNotFoundError, distribution
 import json
 import os
 from pathlib import Path, PurePosixPath
+import re
 import shutil
 import sys
 import tempfile
@@ -23,6 +24,7 @@ from .skill_install_readback import (
     SKILL_INSTALL_OWNERS,
     SKILL_INSTALL_READBACK_FILENAME,
     SKILL_VERSION_MARKER_FILENAME,
+    configured_host_skills_dir,
     hash_skill_tree,
     inspect_skill_install_readback,
     retire_duplicate_managed_skills,
@@ -178,6 +180,30 @@ def _exclusive_install_lock(skills_dir: Path) -> Iterator[None]:
         operation="workflow_skill_install",
     ):
         yield
+
+
+def _backfill_missing_skill_md(source_dir: Path, target_dir: Path) -> str:
+    """Safely backfill only a missing SKILL.md inside an existing regular writable skill directory."""
+    if target_dir.is_symlink() or not target_dir.is_dir():
+        return "preserved_incomplete"
+    skill_md = target_dir / "SKILL.md"
+    if skill_md.is_file() and not skill_md.is_symlink():
+        return "preserved_existing"
+    if skill_md.exists() or skill_md.is_symlink():
+        return "preserved_incomplete"
+    source_md = source_dir / "SKILL.md"
+    if not source_md.is_file() or not os.access(target_dir, os.W_OK):
+        return "preserved_incomplete"
+    fd, tmp_name = tempfile.mkstemp(prefix=".SKILL.md.tmp.", dir=target_dir)
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(source_md.read_bytes())
+        tmp_path.replace(skill_md)
+    except OSError:
+        tmp_path.unlink(missing_ok=True)
+        return "preserved_incomplete"
+    return "backfilled_skill_md"
 
 
 def _install_one_skill(source: Path, target: Path) -> str:
@@ -492,7 +518,10 @@ def workflow_skill_install(
         for skill_id in PACKAGED_HOST_SKILL_IDS:
             target = target_root / skill_id
             if preserve_existing and (target.exists() or target.is_symlink()):
-                installed[skill_id] = "preserved_existing"
+                installed[skill_id] = _backfill_missing_skill_md(
+                    Path(source["skills_root"]) / skill_id,
+                    target,
+                )
                 preserved_any = True
                 continue
             installed[skill_id] = _install_one_skill(
@@ -500,8 +529,22 @@ def workflow_skill_install(
                 target,
             )
         entry_target = target_root / "loopx"
-        if preserve_existing and (entry_target.exists() or entry_target.is_symlink()):
+        entry_has_skill_md = (
+            entry_target.is_dir()
+            and not entry_target.is_symlink()
+            and (entry_target / "SKILL.md").is_file()
+            and not (entry_target / "SKILL.md").is_symlink()
+        )
+        entry_unsafe_incomplete = (
+            entry_target.is_symlink()
+            or (entry_target.exists() and not entry_target.is_dir())
+            or (entry_target.is_dir() and ((entry_target / "SKILL.md").is_symlink() or (entry_target / "SKILL.md").is_dir()))
+        )
+        if preserve_existing and entry_has_skill_md:
             entry = {"status": "preserved_existing", "skill_path": str(entry_target / "SKILL.md")}
+            preserved_any = True
+        elif preserve_existing and entry_unsafe_incomplete:
+            entry = {"status": "preserved_incomplete", "skill_path": str(entry_target / "SKILL.md")}
             preserved_any = True
         else:
             entry = materialize_loopx_entry_skill(
@@ -536,10 +579,13 @@ def workflow_skill_install(
             )
 
     if preserve_existing and preserved_any:
-        all_present = all(
-            (target_root / skill_id / "SKILL.md").is_file()
+        incomplete_skill_ids = [
+            skill_id
             for skill_id in PACKAGED_HOST_SKILL_IDS
-        )
+            if installed.get(skill_id) == "preserved_incomplete"
+            or not (target_root / skill_id / "SKILL.md").is_file()
+        ]
+        all_present = not incomplete_skill_ids and entry.get("status") != "preserved_incomplete"
         return {
             "ok": all_present,
             "schema_version": WORKFLOW_SKILL_INSTALL_SCHEMA_VERSION,
@@ -550,6 +596,14 @@ def workflow_skill_install(
             "host_surface": host_surface,
             "installed": installed,
             "entry": entry,
+            **(
+                {
+                    "incomplete_skill_ids": incomplete_skill_ids,
+                    "reason": "incomplete skill directories could not be safely repaired",
+                }
+                if not all_present
+                else {}
+            ),
         }
 
     reconciliation = retire_duplicate_managed_skills(target_root, execute=True)
@@ -628,3 +682,151 @@ def render_workflow_skill_install_markdown(payload: Mapping[str, Any]) -> str:
     if payload.get("reason"):
         lines.append(f"- reason: {payload['reason']}")
     return "\n".join(lines) + "\n"
+
+
+_TURN_SKILL_FRONTMATTER_RE = re.compile(r"\A---\s*\n(.*?)\n---(?:\s*\n|\Z)", re.DOTALL)
+_TURN_SKILL_DESC_RE = re.compile(r"^description\s*:\s*(.+)$", re.MULTILINE)
+_TURN_SKILL_DESC_MAX_CHARS = 180
+
+
+def _extract_skill_description(skill_md: Path) -> str:
+    try:
+        text = skill_md.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    front = _TURN_SKILL_FRONTMATTER_RE.match(text)
+    if not front:
+        return ""
+    match = _TURN_SKILL_DESC_RE.search(front.group(1))
+    if not match:
+        return ""
+    raw = match.group(1).strip()
+    if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in {'"', "'"}:
+        raw = raw[1:-1]
+    collapsed = " ".join(raw.split())
+    if len(collapsed) > _TURN_SKILL_DESC_MAX_CHARS:
+        return collapsed[: _TURN_SKILL_DESC_MAX_CHARS - 3].rstrip() + "..."
+    return collapsed
+
+
+def _installed_skill_md(skills_dir: Path | None, skill_id: str) -> Path | None:
+    if skills_dir is None:
+        return None
+    candidate = skills_dir / skill_id / "SKILL.md"
+    return candidate if candidate.is_file() else None
+
+
+def discover_turn_workflow_skills(
+    *,
+    project: Path | None = None,
+    skills_dir: Path | None = None,
+) -> list[dict[str, str]]:
+    """Return public-safe LoopX workflow skill descriptors aligned with `loopx quota`."""
+    installed_root = skills_dir
+    if installed_root is None:
+        try:
+            installed_root = configured_host_skills_dir(os.environ)
+        except OSError:
+            installed_root = None
+    packaged_root: Path | None = None
+    try:
+        source = resolve_workflow_skill_source()
+        if source.get("available") and source.get("skills_root"):
+            packaged_root = Path(source["skills_root"])
+    except Exception:
+        packaged_root = None
+    discovered: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for skill_id in PACKAGED_HOST_SKILL_IDS:
+        installed_md = _installed_skill_md(installed_root, skill_id)
+        packaged_md = _installed_skill_md(packaged_root, skill_id)
+        skill_md = installed_md or packaged_md
+        if skill_md is None:
+            continue
+        discovered.append({
+            "skill_id": skill_id,
+            "source_scope": "installed" if installed_md is not None else "packaged",
+            "description": _extract_skill_description(skill_md),
+        })
+        seen.add(skill_id)
+    if project is not None:
+        project_skills_root = Path(project) / ".agents" / "skills"
+        if project_skills_root.is_dir() and not project_skills_root.is_symlink():
+            for entry in sorted(project_skills_root.iterdir(), key=lambda p: p.name):
+                skill_id = entry.name
+                if skill_id in seen or not skill_id.startswith("loopx-"):
+                    continue
+                if entry.is_symlink() or not entry.is_dir():
+                    continue
+                skill_md = entry / "SKILL.md"
+                if not skill_md.is_file():
+                    continue
+                discovered.append({
+                    "skill_id": skill_id,
+                    "source_scope": "project",
+                    "description": _extract_skill_description(skill_md),
+                })
+                seen.add(skill_id)
+    return discovered
+
+
+def ensure_turn_codex_workflow_skills(codex_home: Path) -> dict[str, Any]:
+    """Ensure packaged LoopX workflow skills are loaded in `CODEX_HOME/skills` without overwriting user files."""
+    home = codex_home.expanduser()
+    if not home.is_dir() or home.is_symlink():
+        return {"ok": True, "status": "skipped_missing_home", "installed_skill_ids": []}
+    skills_dir = home / "skills"
+    if skills_dir.is_symlink():
+        return {"ok": False, "status": "skipped_symlink_skills_dir", "installed_skill_ids": []}
+    missing = [
+        skill_id
+        for skill_id in PACKAGED_HOST_SKILL_IDS
+        if not (skills_dir / skill_id / "SKILL.md").is_file()
+    ]
+    if not missing:
+        return {"ok": True, "status": "already_loaded", "installed_skill_ids": list(PACKAGED_HOST_SKILL_IDS)}
+    if not os.access(home, os.W_OK) or (skills_dir.exists() and not os.access(skills_dir, os.W_OK)):
+        return {
+            "ok": False,
+            "status": "repair_required",
+            "missing_skill_ids": missing,
+            "incomplete_skill_ids": missing,
+            "installed_skill_ids": [sid for sid in PACKAGED_HOST_SKILL_IDS if sid not in missing],
+            "reason": "skills directory is not writable for automatic workflow skill backfill",
+        }
+    source = resolve_workflow_skill_source()
+    if not source.get("available"):
+        return {
+            "ok": True,
+            "status": "skipped_source_unavailable",
+            "missing_skill_ids": missing,
+            "installed_skill_ids": [],
+        }
+    try:
+        result = workflow_skill_install(skills_dir=skills_dir, execute=True, preserve_existing=True)
+    except OSError as exc:
+        return {
+            "ok": False,
+            "status": "repair_required",
+            "missing_skill_ids": missing,
+            "incomplete_skill_ids": missing,
+            "installed_skill_ids": [],
+            "reason": str(exc),
+        }
+    present = [sid for sid in PACKAGED_HOST_SKILL_IDS if (skills_dir / sid / "SKILL.md").is_file()]
+    incomplete = list(result.get("incomplete_skill_ids") or [sid for sid in PACKAGED_HOST_SKILL_IDS if sid not in present])
+    if result.get("ok") and not incomplete:
+        return {
+            "ok": True,
+            "status": "installed",
+            "missing_skill_ids": missing,
+            "installed_skill_ids": present,
+        }
+    return {
+        "ok": False,
+        "status": "repair_required",
+        "missing_skill_ids": missing,
+        "incomplete_skill_ids": incomplete,
+        "installed_skill_ids": present,
+        "reason": str(result.get("reason") or "one or more workflow skill directories could not be safely repaired"),
+    }
