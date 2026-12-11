@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 from ..effect_runtime import effect_runtime_result as effect_runtime_result
+from ..goals.goal_vision_policy import DEFAULT_EFFECTIVE_TURN_REPLAN_THRESHOLD
 from ..runtime.time import parse_timestamp
 from .autonomous_replan_ack_history import (
     AckMapping,
@@ -28,7 +29,7 @@ from .autonomous_replan_ack_history import (
 )
 from .progress_observation import FRESH_VISION_PATH_DISPOSITIONS
 
-AUTONOMOUS_REPLAN_ACK_MATERIAL_RUN_WINDOW = 20
+AUTONOMOUS_REPLAN_ACK_MATERIAL_RUN_WINDOW = DEFAULT_EFFECTIVE_TURN_REPLAN_THRESHOLD
 AUTONOMOUS_REPLAN_ACK_RECOVERY_CANDIDATE_LIMIT = 8
 # A normal delivery appends both a durable run record and a neutral quota-spend
 # record. Keep enough internal history to observe the full material-run

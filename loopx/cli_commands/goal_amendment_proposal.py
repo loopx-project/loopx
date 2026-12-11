@@ -122,6 +122,7 @@ def admit_goal_amendment_proposal(
         goal_id=proposal_goal_id,
         goal=goal,
         state_text="",
+        registry_path=effective_registry_path,
     )
     open_replan_obligations = open_replan_obligation_inventory(
         goal_id=proposal_goal_id,

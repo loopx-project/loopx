@@ -76,6 +76,91 @@ def _resolve_attached_contract(item: dict[str, Any], asset: dict[str, Any]) -> d
     return None
 
 
+_INFEASIBLE_BUDGET_STATUSES = frozenset(
+    {"deadline_infeasible", "token_infeasible", "eval_slot_infeasible"}
+)
+_VIABLE_ROUTE_DISPOSITIONS = frozenset(
+    {"probe_then_decide", "viable_direct_continuation", "upside_tail_only"}
+)
+
+
+def _resolve_metric_budget_action(
+    budget_feasibility: dict[str, Any], fallback_action: str | None = None
+) -> str:
+    rec = _text(budget_feasibility.get("recommended_action"))
+    if rec in {
+        "branch_counterfactual_architecture_from_best_checkpoint",
+        "probe_counterfactual_mechanism_before_switching",
+        "retain_verified_checkpoint_budget_exhausted",
+    }:
+        return rec
+    status = _text(budget_feasibility.get("status"))
+    sw_disp = _text(budget_feasibility.get("switch_mechanism_disposition"))
+    probe_disp = _text(budget_feasibility.get("bounded_probe_disposition"))
+    if sw_disp == "probe_then_decide":
+        return "probe_counterfactual_mechanism_before_switching"
+    if sw_disp in {"reject_infeasible", "dominated_by_baseline"} or (
+        status in _INFEASIBLE_BUDGET_STATUSES
+    ):
+        if (
+            probe_disp in _VIABLE_ROUTE_DISPOSITIONS
+            or budget_feasibility.get("reversible_probe_feasible") is True
+        ):
+            return "probe_counterfactual_mechanism_before_switching"
+        return "retain_verified_checkpoint_budget_exhausted"
+    if fallback_action in {
+        "probe_counterfactual_mechanism_before_switching",
+        "retain_verified_checkpoint_budget_exhausted",
+    }:
+        return fallback_action
+    return "branch_counterfactual_architecture_from_best_checkpoint"
+
+
+def _select_stalled_metric_and_action(
+    guidance: dict[str, Any], stalled_rows: list[dict[str, Any]]
+) -> tuple[dict[str, Any], str]:
+    top_rec = _text(guidance.get("recommended_action"))
+    if not stalled_rows:
+        return {}, _resolve_metric_budget_action({}, top_rec)
+    action_rank = {
+        "branch_counterfactual_architecture_from_best_checkpoint": 0,
+        "probe_counterfactual_mechanism_before_switching": 1,
+        "retain_verified_checkpoint_budget_exhausted": 2,
+    }
+    status_rank = {
+        "feasible": 0,
+        "feasible_with_unknown_bounds": 1,
+        "unknown_budget_bounds": 2,
+    }
+    scored: list[tuple[tuple[int, int, int, str], dict[str, Any], str]] = []
+    for idx, row in enumerate(stalled_rows):
+        bf = _dict(row.get("budget_feasibility"))
+        act = _resolve_metric_budget_action(
+            bf, top_rec if len(stalled_rows) == 1 else None
+        )
+        st = _text(bf.get("status")) or ""
+        pst = _text(bf.get("bounded_probe_status")) or ""
+        feas_r = status_rank.get(
+            st,
+            3 if pst == "feasible" else 4 if pst == "feasible_with_unknown_bounds" else 5,
+        )
+        key = (
+            action_rank.get(act, 2),
+            0 if row.get("primary") is True else 1,
+            feas_r,
+            _text(row.get("id")) or f"~{idx:04d}",
+        )
+        scored.append((key, row, act))
+    scored.sort(key=lambda item: item[0])
+    best_action = scored[0][2]
+    selected_id = _text(guidance.get("selected_metric_id"))
+    if selected_id:
+        for _key, row, act in scored:
+            if _text(row.get("id")) == selected_id and act == best_action:
+                return row, act
+    return scored[0][1], best_action
+
+
 def _append_tree_guidance_observations(
     acceptance_contract: dict[str, Any] | None,
     gaps: list[dict[str, Any]],
@@ -91,14 +176,71 @@ def _append_tree_guidance_observations(
             "reason": _text(f"Prerequisite GateNode failed ({fg_ids or 'unverified'}); metric ratchet promotion is voided"),
             "evidence_required": "Repair failing prerequisite GateNodes and rerun `loopx goal-acceptance run-tree`",
         })
+    elif g_kind == "noise_limited_micro_gains":
+        nm = _rows(guidance.get("noise_limited_metrics"))
+        probe_ref = _text((nm[0] if nm else {}).get("probe_candidate_ref")) or "candidate"
+        gaps.append({
+            "kind": "acceptance_tree_noise_limited_gain", "owner": None, "observed_at": None,
+            "source": "acceptance_tree", "reason_code": "paired_abba_repeat_verification_recommended",
+            "reason": _text(f"Micro-gain on {probe_ref} fell within empirical noise floor; L4 branching held"),
+            "resolution_hint": _text("Re-verify candidate with paired_abba (--baseline-cwd) or repeat measurements before advancing ratchet"),
+            "evidence_required": None,
+        })
     elif g_kind == "stalled_l4_branching":
         sm = _rows(guidance.get("stalled_metrics"))
-        best_ref = _text((sm[0] if sm else {}).get("best_candidate_ref")) or "best_checkpoint"
+        selected_sm, l4_action = _select_stalled_metric_and_action(guidance, sm)
+        best_ref = _text(selected_sm.get("best_candidate_ref")) or "best_checkpoint"
+        plateau_reason = _text(selected_sm.get("plateau_reason"))
+        dead_ends = [d for d in (_text(x) for x in _strings(selected_sm.get("dead_end_exclusions"))) if d]
+        bf = _dict(selected_sm.get("budget_feasibility"))
+        bf_status = _text(bf.get("status"))
+        reason_text = (
+            "Marginal Token-ROI collapsed below self-calibrated step floor"
+            if plateau_reason == "token_roi_collapsed"
+            else "Metric trajectory reached a noise-cleared self-calibrated plateau"
+        )
+        if l4_action == "retain_verified_checkpoint_budget_exhausted":
+            reason_code = "l4_branching_budget_infeasible"
+            hint_parts = [
+                f"Retain verified checkpoint {best_ref} and stop unconfirmable mechanism branching"
+            ]
+            if bf_status and bf_status != "unknown_budget_bounds":
+                hint_parts.append(f"budget feasibility: {bf_status}")
+            work_window = bf.get("remaining_work_window_minutes")
+            if isinstance(work_window, (int, float)) and not isinstance(work_window, bool):
+                hint_parts.append(f"remaining work window: {work_window:g}m")
+            if dead_ends:
+                hint_parts.append(f"recorded dead-ends ({', '.join(dead_ends[:4])})")
+        elif l4_action == "probe_counterfactual_mechanism_before_switching":
+            reason_code = "l4_bounded_probe_recommended"
+            if bf_status in _INFEASIBLE_BUDGET_STATUSES:
+                hint_parts = [
+                    f"Full mechanism switch exceeds remaining budget ({bf_status}); run a bounded diagnostic probe from verified checkpoint {best_ref}"
+                ]
+            else:
+                hint_parts = [
+                    f"Run a reversible diagnostic probe from verified checkpoint {best_ref} before committing to a counterfactual mechanism switch"
+                ]
+            if dead_ends:
+                hint_parts.append(f"exclude dead-end candidates ({', '.join(dead_ends[:4])})")
+            if (
+                bf_status
+                and bf_status != "unknown_budget_bounds"
+                and bf_status not in _INFEASIBLE_BUDGET_STATUSES
+            ):
+                hint_parts.append(f"budget feasibility: {bf_status}")
+        else:
+            reason_code = "l4_counterfactual_branching_recommended"
+            hint_parts = [f"Branch a counterfactual architecture family from verified checkpoint {best_ref}"]
+            if dead_ends:
+                hint_parts.append(f"exclude dead-end candidates ({', '.join(dead_ends[:4])})")
+            if bf_status and bf_status != "unknown_budget_bounds":
+                hint_parts.append(f"budget feasibility: {bf_status}")
         gaps.append({
             "kind": "acceptance_tree_l4_stall", "owner": None, "observed_at": None,
-            "source": "acceptance_tree", "reason_code": "l4_counterfactual_branching_recommended",
-            "reason": _text("Marginal metric gain remained < 1.5% across consecutive turns"),
-            "resolution_hint": _text(f"Branch a counterfactual architecture family from verified checkpoint {best_ref}"),
+            "source": "acceptance_tree", "reason_code": reason_code,
+            "reason": _text(reason_text),
+            "resolution_hint": _text("; ".join(hint_parts)),
             "evidence_required": None,
         })
     elif g_kind == "awaiting_owner_gate":
