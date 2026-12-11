@@ -240,6 +240,167 @@ for (const clear of [true, false]) test(`an overdue digest resumes through quiet
   } finally { await h.close(); }
 });
 
+for (const mode of ['explicit-recipient', 'signed-in-recipient'] as const) {
+  test(`directly held quiet-hours notice survives daemon restart and delivers exactly once at release (${mode})`, async () => {
+    let alarm: { ms: number; fire: () => void } | undefined;
+    const timer = (fire: () => void, ms: number) => { alarm = { ms, fire }; return () => { alarm = undefined; }; };
+    let h = await setup({ start: night(23, 30), timer });
+    try {
+      const expectedRecipient = mode === 'explicit-recipient' ? 'night-recipient' : 'accepted-recipient';
+      if (mode === 'signed-in-recipient') writeFileSync(h.config, JSON.stringify({ openId: 'accepted-recipient' }));
+      h.push.putSettings({
+        enabled: true,
+        ...(mode === 'explicit-recipient' ? { recipient: 'night-recipient' } : { recipient: '' }),
+        baseUrl: 'https://example.invalid',
+        quietHours: { enabled: true, start: '23:00', end: '08:30', timeZone: 'UTC' },
+      });
+      const ev = h.manager.notice(h.thread.id, '夜间直接暂存通知');
+      const key = `${h.thread.id}:${ev.seq}`;
+      await h.push.settle();
+      assert.equal(h.sent().length, 0, 'not sent during quiet hours');
+      assert.equal(h.push.listHeld().count, 1);
+      assert.equal(h.push.listHeld().held[0].key, key);
+      assert.equal(h.push.listHeld().held[0].released, false);
+      assert.equal((await records(h))[0].reason, 'held_quiet_hours');
+      const persistedBeforeRestart = h.store.hubSetting<{ held: Array<{ record: { key: string }; delivery: { recipient: string; dedupeKey: string } }> } | null>('push.pendingDigests', null);
+      assert.equal(persistedBeforeRestart?.held.length, 1, 'persisted to SQLite');
+      assert.equal(persistedBeforeRestart?.held[0].record.key, key);
+      assert.equal(persistedBeforeRestart?.held[0].delivery.recipient, expectedRecipient);
+      const stableDedupeKey = persistedBeforeRestart?.held[0].delivery.dedupeKey;
+      assert.ok(stableDedupeKey && stableDedupeKey.startsWith('digest-'));
+
+      // Change configured/signed-in recipient before restart to verify original target route is retained.
+      const source = { dir: h.dir, threadId: h.thread.id };
+      const config = h.config;
+      if (mode === 'explicit-recipient') h.push.putSettings({ recipient: 'later-recipient' });
+      await h.close(true);
+      if (mode === 'signed-in-recipient') writeFileSync(config, JSON.stringify({ openId: 'later-recipient' }));
+
+      // First daemon restart still inside quiet hours: held notification remains queued and unsent.
+      h = await setup({ start: night(23, 45), timer }, source);
+      await h.push.settle();
+      assert.equal(h.sent().length, 0, 'still unsent during quiet hours after restart');
+      assert.equal(h.push.listHeld().count, 1, 'held item survives restart');
+      assert.equal(h.push.listHeld().held[0].key, key);
+      assert.equal(h.push.listHeld().held[0].released, false);
+      assert.equal(h.at() + alarm!.ms, night(8, 30, 9), 'release timer re-armed for quiet hours end');
+
+      // Advance clock past quiet hours end and drain: delivered exactly once with intact payload and route.
+      h.advance(night(8, 30, 9) - h.at());
+      alarm!.fire();
+      await wait(() => h.sent().length === 1);
+      await h.push.settle();
+      assert.equal(h.sent().length, 1);
+      assert.match(h.sent()[0].input, /^\[LoopX\] 免打扰期间暂存 · 1 条\n/);
+      assert.match(h.sent()[0].input, /夜间直接暂存通知/);
+      assert.match(h.sent()[0].input, new RegExp(`打开：https://example\\.invalid/#/thread/${h.thread.id}$`));
+      assert.equal(h.sent()[0].args[h.sent()[0].args.indexOf('--user-id') + 1], expectedRecipient);
+      assert.equal(h.sent()[0].args.at(-1), stableDedupeKey);
+      assert.equal(h.push.listHeld().held[0].released, true);
+      assert.equal(h.store.hubSetting('push.pendingDigests', null), null, 'durable pending state cleared after delivery');
+
+      // Second daemon restart after delivery: draining again produces zero duplicate deliveries.
+      await h.close(true);
+      h = await setup({ start: night(9, 15, 9), timer }, source);
+      await h.push.settle();
+      assert.equal(h.sent().length, 1, 'zero duplicate deliveries after second restart');
+      assert.equal(h.push.listHeld().count, 0);
+    } finally { await h.close(); }
+  });
+}
+
+test('directly held quiet-hours queue honors dedup, urgent bypass, clearHeld and multi-notice accumulation across restarts', async () => {
+  let h = await setup({ start: night(23, 10) });
+  try {
+    h.push.putSettings({ enabled: true, recipient: 'night-recipient', quietHours: { enabled: true, start: '23:00', end: '08:30', timeZone: 'UTC', allowP0: true } });
+    // First routine notice is held; immediate burst on same thread is rate-limited (not duplicated in held list).
+    h.manager.notice(h.thread.id, '夜间第一条');
+    h.manager.notice(h.thread.id, '夜间重复突发');
+    // Urgent push still bypasses quiet hours immediately while routine notice stays persisted.
+    h.emit('turn.started', {}, 'urgent-night');
+    h.emit('approval.request', { approvalId: 'app-night', title: 'private' }, 'urgent-night');
+    await wait(() => h.sent().length === 1);
+    await h.push.settle();
+    assert.match(h.sent()[0].input, /等你批准/);
+    assert.equal(h.push.listHeld().count, 1);
+
+    // Restart still in quiet hours, enqueue a second routine notice, then restart again past dawn.
+    const source = { dir: h.dir, threadId: h.thread.id };
+    await h.close(true);
+    h = await setup({ start: night(23, 25) }, source);
+    await h.push.settle();
+    assert.equal(h.push.listHeld().count, 1);
+    h.manager.notice(h.thread.id, '重启后夜间第二条');
+    await h.push.settle();
+    assert.equal(h.push.listHeld().count, 2);
+
+    await h.close(true);
+    h = await setup({ start: night(8, 35, 9) }, source);
+    await h.push.settle();
+    assert.equal(h.sent().length, 2, '1 urgent during night + 1 combined digest at dawn');
+    assert.match(h.sent()[1].input, /^\[LoopX\] 免打扰期间暂存 · 2 条\n/);
+    assert.match(h.sent()[1].input, /夜间第一条/);
+    assert.match(h.sent()[1].input, /重启后夜间第二条/);
+    assert.doesNotMatch(h.sent()[1].input, /夜间重复突发/);
+
+    // Final restart produces zero duplicate deliveries.
+    await h.close(true);
+    h = await setup({ start: night(9, 0, 9) }, source);
+    await h.push.settle();
+    assert.equal(h.sent().length, 2);
+  } finally { await h.close(); }
+
+  // Clearing a persisted directly held notification before dawn prevents delivery after restart.
+  let cleared = await setup({ start: night(23, 30) });
+  try {
+    cleared.push.putSettings({ enabled: true, recipient: 'night-recipient', quietHours: { enabled: true, timeZone: 'UTC' } });
+    cleared.manager.notice(cleared.thread.id, '待清除的夜间通知');
+    await cleared.push.settle();
+    const source = { dir: cleared.dir, threadId: cleared.thread.id };
+    await cleared.close(true);
+    cleared = await setup({ start: night(23, 45) }, source);
+    assert.equal(cleared.push.listHeld().count, 1);
+    cleared.push.clearHeld();
+    assert.equal(cleared.store.hubSetting('push.pendingDigests', null), null);
+    await cleared.close(true);
+    cleared = await setup({ start: night(9, 0, 9) }, source);
+    await cleared.push.settle();
+    assert.equal(cleared.sent().length, 0);
+  } finally { await cleared.close(); }
+});
+
+test('an interrupted directly held quiet-hours digest retries once with the same key and recipient across restart', async () => {
+  let h = await setup({ start: night(23, 30) });
+  try {
+    h.push.putSettings({ enabled: true, recipient: 'night-recipient', cardEnabled: false, quietHours: { enabled: true, timeZone: 'UTC' } });
+    h.manager.notice(h.thread.id, '清晨中断重试通知');
+    await h.push.settle();
+    const source = { dir: h.dir, threadId: h.thread.id };
+    const config = h.config;
+    await h.close(true);
+
+    // Dawn restart encounters timeout mid-delivery; restart again with healthy CLI.
+    writeFileSync(config, JSON.stringify({ timeout: true }));
+    h = await setup({ start: night(8, 35, 9), timeoutMs: 250 }, source);
+    await wait(() => h.sent().length === 1);
+    await h.close(true);
+
+    writeFileSync(config, JSON.stringify({ openId: 'other-recipient' }));
+    h = await setup({ start: night(8, 40, 9) }, source);
+    await h.push.settle();
+    const sent = h.sent();
+    assert.equal(sent.length, 2);
+    assert.deepEqual(sent[1], sent[0], 'exact same payload, recipient and idempotency key retried');
+    assert.match(sent[1].input, /清晨中断重试通知/);
+    assert.equal(sent[1].args[sent[1].args.indexOf('--user-id') + 1], 'night-recipient');
+
+    await h.close(true);
+    h = await setup({ start: night(9, 0, 9) }, source);
+    await h.push.settle();
+    assert.equal(h.sent().length, 2, 'zero duplicate deliveries after recovery completed');
+  } finally { await h.close(); }
+});
+
 test('urgent pushes still go out once routine ones have used the whole hourly allowance', async () => {
   const h = await setup(); try {
     h.push.putSettings({ enabled: true });

@@ -2159,7 +2159,7 @@ async function pair(config: Record<string, unknown> = {}, pushOpenId = 'ou_owner
   const chat = new FeishuChat(store, manager, { executable: resolve('test/fixtures/fake-lark-feishu.mjs'), timeoutMs: 1000, retryMs: 20, setupTimeoutMs: 3000,
     env: { ...process.env, FAKE_LARK_LOG: chatLog, FAKE_LARK_CONFIG: chatConfig, FAKE_LARK_EVENTS: script }, onCarryFailed: event => push.coverFailed(event) });
   const chatCalls = (): Call[] => readFileSync(chatLog, 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line));
-  const replies = () => chatCalls().filter(call => call.args[3] === '+messages-reply');
+  const replies = () => chatCalls().filter(call => sentOf(call) !== null);
   const pushes = () => readFileSync(pushLog, 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line)).filter((call: Call) => call.args[0] === 'im');
   const settings = (extra: Record<string, unknown> = {}) => chat.putSettings({ enabled: true, agent: 'claude', cwd: dir, owner: 'ou_owner', ...extra });
   const deliver = (...events: unknown[]) => appendFileSync(script, events.map(row => typeof row === 'string' ? row : JSON.stringify(row)).join('\n') + '\n');
@@ -2178,7 +2178,7 @@ test('while the chat is live and carries a turn, the push stands back for its wa
     h.settings(); await h.live(); h.push.putSettings({ enabled: true, baseUrl: 'https://example.invalid' });
     // A turn started from Feishu: the chat answers in the conversation itself.
     h.deliver(event('om_ask', 'approve this')); await wait(() => h.replies().length === 1, 'the waiting notice');
-    assert.match(h.replies()[0].input, /等你批准/); await pause(150);
+    assert.match(replyText(h.replies()[0]), /等你批准/); await pause(150);
     assert.deepEqual(outcome((await h.push.status()).records[0]), ['approval', 'dropped', 'covered_by_feishu_chat']);
     assert.equal((await h.push.status()).dropped, 0, 'nothing was lost, so nothing counts as dropped');
     assert.equal(h.pushes().length, 0, 'and nothing was pushed');
@@ -2189,14 +2189,15 @@ test('while the chat is live and carries a turn, the push stands back for its wa
     await wait(() => h.pushes().length === 1, 'the push for the uncarried turn');
     assert.match(h.pushes()[0].input, /等你批准 · From the web/); assert.match(h.pushes()[0].input, new RegExp(`/#/thread/${alone.id}`));
     assert.equal(h.chat.coveringRecipient({ threadId: alone.id, turnId: null, news: 'waiting', quiet: false }), null);
+    // While the carried turn is still active, the chat covers both its waiting and failure news.
+    assert.equal(h.chat.coveringRecipient({ threadId, turnId: String(approval.turnId), news: 'waiting', quiet: false }), 'ou_owner');
+    assert.equal(h.chat.coveringRecipient({ threadId, turnId: String(approval.turnId), news: 'failure', quiet: false }), 'ou_owner', 'a failure is always answered');
     // A failure of a carried turn is answered in the chat too.
-    h.deliver(event('om_flaky', 'flaky')); await wait(() => h.replies().length === 2, 'the failure notice');
-    assert.match(h.replies()[1].input, /这一轮没跑完/); await pause(150);
+    h.deliver(event('om_new', '/new')); await wait(() => h.replies().length === 2, 'the new conversation hint');
+    h.deliver(event('om_flaky', 'flaky')); await wait(() => h.replies().length === 3, 'the failure notice');
+    assert.match(replyText(h.replies()[2]), /这一轮没跑完/); await pause(150);
     assert.deepEqual(outcome((await h.push.status()).records[0]), ['failure', 'dropped', 'covered_by_feishu_chat']);
     assert.equal(h.pushes().length, 1);
-    // The carried turn was already told once: a later wait of it is not the chat's to announce.
-    assert.equal(h.chat.coveringRecipient({ threadId, turnId: String(approval.turnId), news: 'waiting', quiet: false }), null);
-    assert.equal(h.chat.coveringRecipient({ threadId, turnId: String(approval.turnId), news: 'failure', quiet: false }), 'ou_owner', 'a failure is always answered');
   } finally { await h.close(); }
 });
 
@@ -2212,7 +2213,7 @@ for (const [setting, identity, sends, result, reason] of [
       h.settings(); await h.live(); h.push.putSettings({ enabled: true, recipient: setting });
       h.deliver(event('om_route', 'approve this'));
       await wait(() => h.replies().length === 1, 'the chat approval');
-      assert.equal(flag(h.replies()[0], '--message-id'), 'om_route');
+      assert.equal(to(h.replies()[0]), 'om_route');
       await h.push.settle();
       assert.deepEqual((await h.push.status()).records.map(outcome), [['approval', result, reason]]);
       assert.deepEqual(h.pushes().map((call: Call) => flag(call, '--user-id')), sends);
@@ -2232,7 +2233,7 @@ test('after an owner change, an echoed failure still replies to the original con
       h.push.putSettings({ enabled: true, recipient });
       await h.manager.startTurn(threadId, { text: 'flaky' });
       await wait(async () => (await h.chat.status()).records.filter(row => row.direction === 'out' && row.result === 'sent').length === index + 2);
-      assert.equal(flag(h.replies()[index + 1], '--message-id'), target);
+      assert.equal(to(h.replies()[index + 1]), target);
       await h.push.settle();
       assert.deepEqual(outcome((await h.push.status()).records[0]), ['failure', index ? 'sent' : 'dropped', index ? null : 'covered_by_feishu_chat']);
       assert.deepEqual(h.pushes().map((call: Call) => flag(call, '--user-id')), index ? ['ou_new'] : []);
@@ -2248,7 +2249,7 @@ test('a reply to a legacy Feishu link with unknown recipient leaves the push ena
     h.settings({ echoWeb: true }); await h.live(); h.push.putSettings({ enabled: true });
     await h.manager.startTurn(thread.id, { text: 'approve this' });
     await wait(() => h.replies().length === 1, 'the chat approval');
-    assert.equal(flag(h.replies()[0], '--message-id'), 'om_legacy');
+    assert.equal(to(h.replies()[0]), 'om_legacy');
     await h.push.settle();
     assert.deepEqual((await h.push.status()).records.map(outcome), [['approval', 'sent', null]]);
     assert.deepEqual(h.pushes().map((call: Call) => flag(call, '--user-id')), ['ou_owner']);
@@ -2325,6 +2326,6 @@ test('a turn is told once in the chat; a later question of the same turn is the 
     assert.match(h.pushes()[0].input, /等你回答/);
     assert.deepEqual(outcome((await h.push.status()).records[0]), ['question', 'sent', null]);
     await pause(150);
-    assert.equal(h.replies().filter(call => call.input.includes('等你')).length, 1, 'the chat does not say a turn twice');
+    assert.equal(h.replies().filter(call => /等你批准|等你回答/.test(replyText(call))).length, 1, 'the chat does not announce a wait after the turn ended');
   } finally { await h.close(); }
 });

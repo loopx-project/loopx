@@ -45,9 +45,9 @@ type Identity = { cli: boolean; botReady: boolean; recipient: string; reason: st
 interface Payload { key: string; markdown: string; bare: string; card: PushCardInput }
 /** One push waiting for the digest that will carry it: routine ones that crowded together, or what quiet hours kept back. */
 interface DigestRoute { recipient: string; dedupeKey: string }
-interface Waiting { record: PushRecord; kind: PushKind; threadId: string | null; summary: string; delivery?: DigestRoute }
+interface Waiting { record: PushRecord; kind: PushKind; threadId: string | null; summary: string }
 interface MergedPush extends Waiting { delivery: DigestRoute }
-interface Held extends Waiting { at: number; released: boolean }
+interface Held extends MergedPush { at: number; released: boolean }
 interface Item { marks: PushRecord[]; payload: Payload; settings: Resolved; identity?: Identity; brief?: { kind: BriefKind; text: string } }
 interface PendingDigests {
   windows: ReturnType<KeyedCoalescer<MergedPush>['pendingWindows']>;
@@ -57,10 +57,10 @@ interface PendingDigests {
 }
 const PENDING_DIGESTS = 'push.pendingDigests';
 
-function byRecipient<T extends Waiting>(items: T[], fallback: string): Map<string, T[]> {
+function byRecipient<T extends MergedPush>(items: T[], fallback: string): Map<string, T[]> {
   const groups = new Map<string, T[]>();
   for (const item of items) {
-    const recipient = item.delivery?.recipient ?? fallback;
+    const recipient = item.delivery.recipient || fallback;
     const group = groups.get(recipient);
     if (group) group.push(item);
     else groups.set(recipient, [item]);
@@ -157,6 +157,16 @@ export class PushService {
         ...pending.deliveries.flatMap(item => item.marks),
       ];
       this.records.push(...records.sort((a, b) => b.at.localeCompare(a.at)).slice(0, 20));
+      if (!this.settings().recipient) {
+        for (const [, window] of pending.windows) {
+          for (const entry of [...window.leftOut, ...window.entries]) {
+            if (!entry.value.delivery.recipient) this.bindSignedInRecipient(entry.value);
+          }
+        }
+        for (const item of this.held) {
+          if (!item.delivery.recipient) this.bindSignedInRecipient(item);
+        }
+      }
       void this.settle();
     }
   }
@@ -281,7 +291,8 @@ export class PushService {
     const waiting = this.held.filter(item => !item.released);
     if (waiting.length && !isQuietAt(now, settings.quietHours)) {
       for (const [recipient, group] of byRecipient(waiting, settings.recipient)) {
-        if (this.digest(group, group.length, 'held', recipient)) for (const item of group) item.released = true;
+        const dedupeKey = group.length === 1 ? group[0].delivery.dedupeKey : undefined;
+        if (this.digest(group, group.length, 'held', recipient, [], dedupeKey)) for (const item of group) item.released = true;
         else for (const item of group) this.held.splice(this.held.indexOf(item), 1);
       }
     }
@@ -395,12 +406,18 @@ export class PushService {
     const item: Waiting = { record, kind, threadId, summary: redactEmails(oneLine(`${time} ${labels[kind]} · ${record.title}${firstLine ? `：${firstLine}` : ''}`)) };
     // A notice counts from here, whether it goes out now, waits for a digest or for the night: a minute of quiet is not got around by either.
     if (kind === 'notice' && threadId) this.notices.set(threadId, now);
-    if (this.quiet(now, settings, urgent)) { this.hold(item); this.dispatch(); return; }
+    const recipient = settings.recipient || identity?.recipient || '';
+    if (this.quiet(now, settings, urgent)) {
+      const value: MergedPush = { ...item, delivery: { recipient: recipient || this.signedInRecipient, dedupeKey: digestKey([record.key]) } };
+      const held = this.hold(value);
+      if (!recipient) this.bindSignedInRecipient(held);
+      this.dispatch();
+      return;
+    }
     if (!urgent && settings.coalesceEnabled) {
       const bucket = kind === 'scheduled' ? 'scheduled' : threadId ? `thread:${threadId}` : null;
       if (bucket) {
-        const recipient = settings.recipient || identity?.recipient || '';
-        const value = { ...item, delivery: { recipient: recipient || this.signedInRecipient, dedupeKey: digestKey([record.key]) } };
+        const value: MergedPush = { ...item, delivery: { recipient: recipient || this.signedInRecipient, dedupeKey: digestKey([record.key]) } };
         const { action, flushes } = this.coalescer.offer(JSON.stringify([recipient, bucket]), { at: now, summary: item.summary, value }, now);
         for (const flush of flushes) this.release(flush);
         if (action === 'merge') {
@@ -453,7 +470,7 @@ export class PushService {
    * what quiet hours kept back. `counted` are those it counts without a line of their own. True once
    * the message is queued; false when it is not to be, every push of it dropped or held instead.
    */
-  private digest(items: Waiting[], total: number, source: 'merged' | 'held', recipient: string, counted: Waiting[] = [], dedupeKey?: string): boolean {
+  private digest(items: MergedPush[], total: number, source: 'merged' | 'held', recipient: string, counted: MergedPush[] = [], dedupeKey?: string): boolean {
     if (!items.length) return false;
     const all = [...counted, ...items], marks = all.map(item => item.record), now = this.now(), settings = this.view();
     const urgent = all.some(item => tierOf(item.kind) === 'p0');
@@ -477,7 +494,7 @@ export class PushService {
     // Short, and unique to this set of pushes: a retry cannot post the same digest twice.
     const key = dedupeKey ?? digestKey(marks.map(record => record.key));
     const message = { marks, settings: { ...settings, recipient }, payload: { key, markdown: redactEmails(markdown), bare: redactEmails(bare), card } };
-    if (all.some(item => item.delivery)) this.deliveries.set(key, message);
+    this.deliveries.set(key, message);
     this.queue.push(message);
     return true;
   }
@@ -486,9 +503,10 @@ export class PushService {
   }
   /** Forgets the sends of more than an hour ago: the limit is on what went out this hour, not on what once did. */
   private pruneHourly(now: number): void { this.hourly = this.hourly.filter(t => now - t < 3_600_000); }
-  private hold(item: Waiting): void {
+  private hold(item: MergedPush): Held {
     item.record.result = 'queued'; item.record.reason = 'held_quiet_hours';
-    this.held.push({ ...item, at: this.now(), released: false });
+    const held: Held = { ...item, at: this.now(), released: false };
+    this.held.push(held);
     // The list is fifty long. A push a digest already carried makes room first, then the oldest
     // routine one; an urgent one only when there is nothing else.
     while (this.held.length > HELD_KEEP) {
@@ -497,11 +515,12 @@ export class PushService {
       const gone = this.held.splice(Math.max(index, 0), 1)[0];
       if (!gone.released) { gone.record.result = 'dropped'; gone.record.reason = 'held_overflow'; this.dropped++; }
     }
+    return held;
   }
   /** Replace the pending windows, quiet holds and in-flight digests in one SQLite statement. */
   private savePending(): void {
     const windows = this.coalescer.pendingWindows();
-    const held = this.held.filter(item => item.delivery && !item.released);
+    const held = this.held.filter(item => !item.released);
     if (windows.length || held.length || this.deliveries.size) {
       const pending: PendingDigests = { windows, held, deliveries: [...this.deliveries.values()], hourly: this.hourly.slice(-HOURLY_LIMIT) };
       this.store.saveHubSetting(PENDING_DIGESTS, pending);
