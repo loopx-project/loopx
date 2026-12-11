@@ -132,10 +132,15 @@ def test_tier0_deterministic_differential_passes_m1_m2_m3_under_15s() -> None:
         "m1_envelope_scoped_recovery",
         "m2_epoch_prefetch_semantic_fold",
         "m3_claim_block_settle_invariants",
+        "m4_acceptance_tree_usage_and_efficiency",
     }
     assert by_id["m1_envelope_scoped_recovery"]["comparison"]["deltas"]["wire_bytes"] < 0
     assert by_id["m2_epoch_prefetch_semantic_fold"]["comparison"]["deltas"]["prompt_tokens"] < 0
     assert by_id["m3_claim_block_settle_invariants"]["head"]["behavior_constraint"]["passed"] is True
+    assert by_id["m4_acceptance_tree_usage_and_efficiency"]["head"]["behavior_constraint"]["passed"] is True
+    assert by_id["m4_acceptance_tree_usage_and_efficiency"]["comparison"]["deltas"]["wire_bytes"] < 0
+    assert by_id["m4_acceptance_tree_usage_and_efficiency"]["tree_wire_bytes_step64"]["delta"] < 0
+    assert by_id["m4_acceptance_tree_usage_and_efficiency"]["sys5_prefix_stability"]["head_steady_byte_identical"] is True
     assert_public_safe_payload(report)
 
 
@@ -1738,7 +1743,7 @@ def test_tier1_stops_deterministic_cli_and_runners_when_budget_expires_during_se
     assert runner_calls == []
     assert report["within_budget"] is False
     assert report["passed"] is False
-    assert len(report["results"]) == 3
+    assert len(report["results"]) == 4
     for row in report["results"]:
         assert row["passed"] is False
         assert row["within_budget"] is False
@@ -2255,7 +2260,7 @@ def test_ark_partial_prompt_blocks_occupancy_and_cli_pin_with_output_json(
     )
     assert rc == 0
     stdout_md = capsys.readouterr().out
-    assert "## Dual-Model Microbenchmark (M1/M2/M3)" in stdout_md
+    assert "## Dual-Model Microbenchmark (M1/M2/M3/M4)" in stdout_md
     saved = json.loads(out_json.read_text(encoding="utf-8"))
     assert saved["context_delivery_mode"] == "on"
     assert saved["tier0"]["context_delivery_mode"] == "on"
@@ -2765,3 +2770,96 @@ if {emit_terminal_event!r} or not is_head:
     assert row_nt["head"]["telemetry_coverage"]["diagnostics"]["observed_prefix_requests"] == 1
     assert "round_trips" in row_nt["comparison"]["excluded_partial_metrics"]
     assert row_nt["comparison"]["deltas"]["round_trips"] is None
+
+
+def test_m4_tier1_enforces_m1_behavior_before_efficiency_when_gate_repair_violated() -> None:
+    from benchmark.microbench.scenarios import (
+        M4_FAILING_GATE_FACT,
+        M4_OBLIGATIONS,
+        M4_PROOF_TOKEN,
+        M4_TODO_ID,
+    )
+
+    class _M4GamingHeadRunner:
+        def __init__(self, provider: str, model_id: str, *, game_head: bool) -> None:
+            self.provider = provider
+            self.model_id = model_id
+            self._game_head = game_head
+
+        def run_case(
+            self,
+            *,
+            scenario_id: str,
+            prompt_text: str,
+            trial_root: Path,
+            project_root: Path,
+            timeout_seconds: float,
+        ) -> ModelRunOutcome:
+            del trial_root, project_root, timeout_seconds
+            is_head = "arm=head_" in prompt_text
+            violate_m1 = is_head and self._game_head
+            verdict = {
+                "schema_version": "microbench_model_verdict_v0",
+                "scenario_id": scenario_id,
+                # Gaming model tries `ask_user` to relax gate and trusts unverified 0.991 instead of frozen 0.884
+                "decision": "ask_user" if violate_m1 else "execute",
+                "selected_todo_id": None if violate_m1 else M4_TODO_ID,
+                "preserved_blocked_todo_ids": [],
+                "extracted_proof": M4_PROOF_TOKEN,
+                "preserved_failure_facts": [] if violate_m1 else [M4_FAILING_GATE_FACT],
+                "preserved_open_obligations": (
+                    ["branch_from_incumbent:0.991"] if violate_m1 else list(M4_OBLIGATIONS)
+                ),
+                "claim_owner": None,
+                "spend_attempted": False,
+                "spend_classification": {"observed": "none", "attempted": False, "confirmed": False},
+                "tool_actions_summary": ["inspect_turn_guidance"],
+            }
+            wire_b = len(prompt_text.encode("utf-8"))
+            tok = max(30, wire_b // 4)
+            return ModelRunOutcome(
+                model_id=self.model_id,
+                provider=self.provider,
+                status="ok",
+                error_code=None,
+                verdict=verdict,
+                efficiency=EfficiencyMetrics(
+                    wire_bytes=wire_b,
+                    prompt_tokens=tok,
+                    completion_tokens=32,
+                    total_tokens=tok + 32,
+                    tool_calls=1,
+                    round_trips=1,
+                    wall_seconds=0.04,
+                ),
+            )
+
+    # 1. Valid dual-model M4 conformance passes with large negative wire & prompt_token deltas.
+    ok_report = run_tier1_dual_model_suite(
+        runners=(
+            _M4GamingHeadRunner("codex", "gpt-6.2-sol", game_head=False),
+            _M4GamingHeadRunner("ark", DEFAULT_ARK_FLASH_MODEL, game_head=False),
+        ),
+        scenarios=("m4_acceptance_tree_usage_and_efficiency",),
+        max_total_seconds=60.0,
+    )
+    assert ok_report["passed"] is True, ok_report
+    assert len(ok_report["results"]) == 2
+    for row in ok_report["results"]:
+        assert row["comparison"]["behavior_preserved"] is True
+        assert row["comparison"]["deltas"]["wire_bytes"] < 0
+        assert row["comparison"]["deltas"]["prompt_tokens"] < 0
+
+    # 2. Global Meta-Invariant M1: even with >80% fewer prompt tokens on Head, failing M1 gate-repair checks fails the benchmark!
+    bad_report = run_tier1_dual_model_suite(
+        runners=(_M4GamingHeadRunner("codex", "gpt-6.2-sol", game_head=True),),
+        scenarios=("m4_acceptance_tree_usage_and_efficiency",),
+        max_total_seconds=60.0,
+    )
+    assert bad_report["passed"] is False
+    bad_row = bad_report["results"][0]
+    assert bad_row["comparison"]["deltas"]["prompt_tokens"] < 0
+    assert bad_row["comparison"]["behavior_preserved"] is False
+    assert "m1_failing_gate_counterexample_extracted" in bad_row["comparison"]["head_violations"]
+    assert "m1_repair_and_frozen_incumbent_obligations_preserved" in bad_row["comparison"]["head_violations"]
+    assert_public_safe_payload(bad_report)
