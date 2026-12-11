@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from typing import Any, NoReturn, cast
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from ..runtime.json_clone import clone_json_mapping, clone_json_value
 from pathlib import Path
 from uuid import uuid4
@@ -573,15 +573,18 @@ def inspect_canonical_todo_commit_current(
     provider_revision: str,
     cursor: str,
     operation_id: str | None = None,
+    fields: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """Return canonical Todo commit currency status and current Goal revision.
 
     ``status`` is ``"current"`` when no later canonical transaction in the Goal
-    touched ``todo_id`` (unrelated Goal Todos do not supersede it),
-    ``"superseded"`` when a later canonical transaction touched ``todo_id`` or
-    mutated its record, and ``"unavailable"`` when canonical verification fails.
-    When ``status == "current"``, ``provider_revision`` and ``cursor`` identify
-    the verified Goal-wide authority head observed by the check.
+    touched ``todo_id`` (or, when ``fields`` is provided, wrote any of those
+    fields on ``todo_id``; unrelated Goal Todos do not supersede it),
+    ``"superseded"`` when a later canonical transaction touched ``todo_id`` (or
+    wrote/changed a watched field), and ``"unavailable"`` when canonical
+    verification fails. When ``status == "current"``, ``provider_revision`` and
+    ``cursor`` identify the verified Goal-wide authority head observed by the
+    check.
     """
     request: dict[str, Any] = {
         "schema_version": LOCAL_COORDINATION_TODO_COMMIT_CURRENT_REQUEST_SCHEMA,
@@ -593,6 +596,11 @@ def inspect_canonical_todo_commit_current(
     }
     if isinstance(operation_id, str) and operation_id:
         request["operation_id"] = operation_id
+    if fields is not None:
+        normalized_fields = [str(field) for field in fields if isinstance(field, str) and field]
+        if not normalized_fields or len(normalized_fields) != len(fields):
+            return {"status": "unavailable"}
+        request["fields"] = normalized_fields
     try:
         result = effect_runtime_result(
             "coordination.local_authority.todo_commit_current",
@@ -641,13 +649,16 @@ def check_canonical_todo_commit_current(
     provider_revision: str,
     cursor: str,
     operation_id: str | None = None,
+    fields: Sequence[str] | None = None,
 ) -> str:
     """Return whether a committed Todo transaction is still latest for that Todo.
 
     Returns ``"current"`` when no later canonical transaction in the Goal
-    touched ``todo_id`` (unrelated Goal Todos do not supersede it),
-    ``"superseded"`` when a later canonical transaction touched ``todo_id`` or
-    mutated its record, and ``"unavailable"`` when canonical verification fails.
+    touched ``todo_id`` (or, when ``fields`` is provided, wrote any of those
+    fields on ``todo_id``; unrelated Goal Todos do not supersede it),
+    ``"superseded"`` when a later canonical transaction touched ``todo_id`` (or
+    wrote/changed a watched field), and ``"unavailable"`` when canonical
+    verification fails.
     """
     return str(
         inspect_canonical_todo_commit_current(
@@ -657,6 +668,7 @@ def check_canonical_todo_commit_current(
             provider_revision=provider_revision,
             cursor=cursor,
             operation_id=operation_id,
+            fields=fields,
         )["status"]
     )
 

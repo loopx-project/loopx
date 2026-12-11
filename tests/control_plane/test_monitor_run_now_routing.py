@@ -253,6 +253,7 @@ def _seed_future_monitors_fixture(
     agent_id: str,
     monitors: list[dict[str, object]],
     handoff_mode: str = "soft_claim",
+    provider: str = "sqlite",
 ) -> tuple[Path, Path, Path]:
     from canonical_authority_fixture import initialize_canonical_authority
     from loopx.control_plane.coordination.authority_source_capture import (
@@ -288,7 +289,7 @@ def _seed_future_monitors_fixture(
             handoff_mode=handoff_mode,
         ),
         state_path=state,
-        provider="sqlite",
+        provider=provider,
     )
     return project, runtime, registry
 
@@ -1591,13 +1592,15 @@ def test_run_now_advances_and_rolls_back_hard_lease_monitor_todo(
         expected_version=int(seeded["lease"]["version"]),
     )
 
-    def read_due() -> str:
+    def read_todo() -> dict[str, Any]:
         snap = list_goal_todos(registry_path=registry, goal_id=goal_id, runtime_root_arg=str(runtime), limit=None)
-        row = next(t for t in snap["todos"] if t["todo_id"] == "todo_hl_mon_1")
-        return str(row["next_due_at"])
+        return dict(next(t for t in snap["todos"] if t["todo_id"] == "todo_hl_mon_1"))
+
+    def read_due() -> str:
+        return str(read_todo()["next_due_at"])
 
     submit_calls: list[dict[str, Any]] = []
-    fail_submit = {"flag": False}
+    fail_submit: dict[str, Any] = {"flag": False, "hook": None}
 
     class _FakeStewardTurnHost:
         def __init__(self, _controller: Any) -> None:
@@ -1609,6 +1612,9 @@ def test_run_now_advances_and_rolls_back_hard_lease_monitor_todo(
 
         def submit(self, binding_id: str, **kwargs: Any):
             submit_calls.append({"binding_id": binding_id, **kwargs})
+            hook = fail_submit["hook"]
+            if callable(hook):
+                hook()
             if fail_submit["flag"]:
                 raise ValueError("transient hard_lease submit busy")
             return {"turn_id": "turn-hl-1", "session_id": f"steward.background.{binding_id}"}, True
@@ -1682,6 +1688,40 @@ def test_run_now_advances_and_rolls_back_hard_lease_monitor_todo(
     assert read_due() == initial_due
     assert inspect_task_lease(registry_path=registry, runtime_root=runtime, goal_id=goal_id, todo_id="todo_hl_mon_1")["active"] is False
 
+    # 1b. Concurrent note-only edit under hard_lease + failed submit rolls back next_due_at AND preserves note.
+    from loopx.control_plane.todos.mutation_api import update_goal_todo
+
+    def _hard_lease_note_only_edit() -> None:
+        snap = list_goal_todos(registry_path=registry, goal_id=goal_id, runtime_root_arg=str(runtime), limit=None)
+        rev = str(snap["authority_read"]["provider_revision"])
+        note_res = update_goal_todo(
+            registry_path=registry,
+            runtime_root_arg=str(runtime),
+            goal_id=goal_id,
+            todo_id="todo_hl_mon_1",
+            agent_id=agent_id,
+            authority_reason="owner-confirmed typed Chat action",
+            note="Hard lease owner note preserved",
+            update_operation_id="hl-concurrent-note-only",
+            update_expected_provider_revision=rev,
+            dry_run=False,
+        )
+        assert note_res.get("ok") is True
+
+    fail_submit["hook"] = _hard_lease_note_only_edit
+    with pytest.raises(ProtectedActionGate) as note_err:
+        host._apply_monitor_update(
+            "prop-hl-note-fail",
+            {"expected_state_fingerprint": f"fp-{goal_id}"},
+            {"goal_id": goal_id, "todo_id": "todo_hl_mon_1", "agent_id": agent_id, "operation": "run_now"},
+        )
+    fail_submit["hook"] = None
+    assert note_err.value.gate["kind"] == "monitor_carrier_busy"
+    after_hl_note = read_todo()
+    assert after_hl_note["next_due_at"] == initial_due
+    assert after_hl_note.get("note") == "Hard lease owner note preserved"
+    assert inspect_task_lease(registry_path=registry, runtime_root=runtime, goal_id=goal_id, todo_id="todo_hl_mon_1")["active"] is False
+
     # 2. Successful submit advances next_due_at to now under hard_lease and leaves lease released for the poll turn.
     fail_submit["flag"] = False
     applied = host._apply_monitor_update(
@@ -1693,3 +1733,383 @@ def test_run_now_advances_and_rolls_back_hard_lease_monitor_todo(
     assert read_due() != initial_due
     assert submit_calls[-1]["monitor_deadline"] == read_due()
     assert inspect_task_lease(registry_path=registry, runtime_root=runtime, goal_id=goal_id, todo_id="todo_hl_mon_1")["active"] is False
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_http_run_now_scoped_compensation_for_file_and_sqlite(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    provider: str,
+) -> None:
+    import json
+    from http.client import HTTPConnection
+    from threading import Thread
+
+    from canonical_authority_fixture import isolate_sqlite_runtime
+    from loopx.chat_action_store import ChatActionStore
+    from loopx.chat_actions import ChatActionService
+    from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+    from loopx.chat_store import ChatSessionStore
+    from loopx.control_plane.runtime.time import now_utc, parse_timestamp
+    from loopx.control_plane.todos.list_readback import list_goal_todos
+    from loopx.control_plane.todos.mutation_api import update_goal_todo
+
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    goal_id = f"http-run-now-scoped-{provider}"
+    agent_id = "codex"
+    initial_due = "2099-02-01T06:00:00Z"
+    rescheduled_due = "2099-06-15T12:00:00Z"
+    sibling_initial_due = "2099-03-01T06:00:00Z"
+    sibling_rescheduled_due = "2099-07-20T15:00:00Z"
+    project, runtime, registry = _seed_future_monitors_fixture(
+        tmp_path,
+        goal_id=goal_id,
+        agent_id=agent_id,
+        monitors=[
+            {
+                "schema_version": "todo_item_v0",
+                "todo_id": "todo_http_adv_1",
+                "role": "agent",
+                "status": "open",
+                "done": False,
+                "text": "Active advancement work alongside monitor",
+                "archive_state": "active",
+                "source_section": "Agent Todo",
+                "index": 1,
+                "task_class": "advancement_task",
+                "action_kind": "implement",
+                "claimed_by": agent_id,
+            },
+            {
+                "schema_version": "todo_item_v0",
+                "todo_id": "todo_http_mon_a",
+                "role": "agent",
+                "status": "open",
+                "done": False,
+                "text": "Watch release gate signal A",
+                "archive_state": "active",
+                "source_section": "Agent Todo",
+                "index": 2,
+                "task_class": "continuous_monitor",
+                "claimed_by": agent_id,
+                "target_key": "http-mon-a",
+                "cadence": "6h",
+                "next_due_at": initial_due,
+                "watch_only": "true",
+            },
+            {
+                "schema_version": "todo_item_v0",
+                "todo_id": "todo_http_mon_b",
+                "role": "agent",
+                "status": "open",
+                "done": False,
+                "text": "Watch unrelated sibling signal B",
+                "archive_state": "active",
+                "source_section": "Agent Todo",
+                "index": 3,
+                "task_class": "continuous_monitor",
+                "claimed_by": agent_id,
+                "target_key": "http-mon-b",
+                "cadence": "12h",
+                "next_due_at": sibling_initial_due,
+                "watch_only": "true",
+            },
+        ],
+        provider=provider,
+    )
+
+    chat_store = ChatSessionStore(runtime / "chat")
+    action_store = ChatActionStore(runtime / "chat" / "actions")
+    session = chat_store.create_session(
+        goal_id=goal_id,
+        agent_id=agent_id,
+        adapter_kind="codex",
+        upstream_thread_id="thread-http-mon-a",
+        channel_id="task.todo_http_mon_a",
+    )
+    session_id = str(session["session_id"])
+
+    submit_hook: dict[str, object] = {"fn": None}
+    hook_state: dict[str, object] = {"completed": False, "error": None}
+
+    class _RejectingController:
+        project_contexts = SimpleNamespace(conversation_bindings=None)
+
+        def open_session(self, **_kwargs: object) -> tuple[dict[str, object], bool]:
+            return {"session_id": session_id}, True
+
+        def submit_turn(self, **_kwargs: object) -> tuple[dict[str, object], bool]:
+            hook_state["completed"] = False
+            hook_state["error"] = None
+            hook = submit_hook["fn"]
+            if callable(hook):
+                try:
+                    hook()
+                    hook_state["completed"] = True
+                except BaseException as exc:
+                    hook_state["error"] = exc
+                    raise
+            raise RuntimeError("carrier rejected monitor run_now submission")
+
+    action_service = ChatActionService(
+        store=action_store,
+        registry_path=registry,
+        runtime_root_override=str(runtime),
+        chat_store=chat_store,
+        runtime_controller=_RejectingController(),
+    )
+    monkeypatch.setattr(action_service, "_agent_eligibility", lambda *_a, **_kw: None)
+
+    server = ChatHTTPServer(("127.0.0.1", 0), ChatRequestHandler)
+    server.registry_path = registry
+    server.runtime_root_override = str(runtime)
+    server.verbose = False
+    server.chat_store = chat_store
+    server.action_store = action_store
+    server.action_service = action_service
+    worker = Thread(target=server.serve_forever, daemon=True)
+    worker.start()
+    conn = HTTPConnection(*server.server_address, timeout=30)
+
+    def http_json(method: str, path: str, body: dict[str, object] | None = None) -> tuple[int, dict[str, object]]:
+        conn.request(
+            method,
+            path,
+            None if body is None else json.dumps(body),
+            {"Content-Type": "application/json"},
+        )
+        resp = conn.getresponse()
+        return resp.status, json.loads(resp.read())
+
+    def read_todo_and_rev(todo_id: str = "todo_http_mon_a") -> tuple[dict[str, object], str]:
+        snap = list_goal_todos(
+            registry_path=registry,
+            goal_id=goal_id,
+            runtime_root_arg=str(runtime),
+            limit=None,
+        )
+        assert snap["authority_read"]["source_authority"] == f"{provider}_v0"
+        row = dict(next(t for t in snap["todos"] if t["todo_id"] == todo_id))
+        return row, str(snap["authority_read"]["provider_revision"])
+
+    def trigger_rejected_run_now(key: str) -> dict[str, object]:
+        code, preview = http_json(
+            "POST",
+            "/api/actions/preview",
+            {
+                "action_kind": "monitor.update",
+                "summary": "Run monitor now",
+                "normalized_parameters": {
+                    "goal_id": goal_id,
+                    "todo_id": "todo_http_mon_a",
+                    "agent_id": agent_id,
+                    "operation": "run_now",
+                    "session_id": session_id,
+                },
+                "context": {"kind": "goal", "goal_id": goal_id},
+                "idempotency_key": key,
+            },
+        )
+        assert code == 201, preview
+        proposal_id = str(preview["proposal"]["proposal_id"])
+        apply_code, apply_payload = http_json("POST", f"/api/actions/{proposal_id}/apply", {})
+        assert hook_state["error"] is None, f"interleaving hook raised: {hook_state['error']!r}"
+        assert hook_state["completed"] is True
+        assert apply_code == 424, apply_payload
+        assert apply_payload.get("error_code") == "canonical_action_failed", apply_payload
+        stored = action_store.load(proposal_id)
+        assert stored["status"] == "failed", stored
+        loaded_session = chat_store.load_session(session_id)
+        assert loaded_session is not None
+        assert loaded_session.get("active_turn_id") is None
+        assert loaded_session.get("latest_turn_id") is None
+        return stored
+
+    try:
+        # 1. Concurrent note-only edit on the SAME monitor + carrier 424 rejection:
+        #    next_due_at MUST roll back to initial_due AND the new note MUST be preserved.
+        def _concurrent_note_only_edit() -> None:
+            advanced_todo, _ = read_todo_and_rev("todo_http_mon_a")
+            parsed_due = parse_timestamp(str(advanced_todo["next_due_at"]))
+            assert parsed_due is not None and parsed_due <= now_utc()
+            note_preview = action_service.preview(
+                {
+                    "action_kind": "todo.update",
+                    "summary": "Save monitor note",
+                    "normalized_parameters": {
+                        "goal_id": goal_id,
+                        "todo_id": "todo_http_mon_a",
+                        "agent_id": agent_id,
+                        "operation": "edit",
+                        "note": "Operator noted release window details",
+                    },
+                    "context": {"kind": "goal", "goal_id": goal_id},
+                    "idempotency_key": f"note-only-{provider}",
+                }
+            )
+            note_applied = action_service.apply(str(note_preview["proposal_id"]))
+            assert note_applied["proposal"]["status"] == "applied", note_applied
+
+        submit_hook["fn"] = _concurrent_note_only_edit
+        trigger_rejected_run_now(f"run-now-note-only-{provider}")
+        after_note_a, rev_after_note = read_todo_and_rev("todo_http_mon_a")
+        assert after_note_a["next_due_at"] == initial_due
+        assert after_note_a.get("note") == "Operator noted release window details"
+
+        # 2. Concurrent explicit reschedule (next_due_at changed) on the SAME monitor + 424:
+        #    new schedule MUST be preserved (rollback skipped).
+        recorded: dict[str, str] = {}
+
+        def _concurrent_explicit_reschedule() -> None:
+            _, advanced_rev = read_todo_and_rev("todo_http_mon_a")
+            res = update_goal_todo(
+                registry_path=registry,
+                runtime_root_arg=str(runtime),
+                goal_id=goal_id,
+                todo_id="todo_http_mon_a",
+                agent_id=agent_id,
+                authority_reason="owner-confirmed typed Chat action",
+                monitor_metadata={"next_due_at": rescheduled_due},
+                update_operation_id=f"http-explicit-resched-{provider}",
+                update_expected_provider_revision=advanced_rev,
+                dry_run=False,
+            )
+            assert res.get("ok") is True
+            _, after_rev = read_todo_and_rev("todo_http_mon_a")
+            recorded["resched_rev"] = after_rev
+
+        submit_hook["fn"] = _concurrent_explicit_reschedule
+        trigger_rejected_run_now(f"run-now-resched-{provider}")
+        after_resched_a, rev_after_resched = read_todo_and_rev("todo_http_mon_a")
+        assert after_resched_a["next_due_at"] == rescheduled_due
+        assert rev_after_resched == recorded["resched_rev"]
+
+        # 3a. Concurrent single-commit same-timestamp explicit next_due_at rewrite on SAME monitor + 424:
+        #     explicit schedule takeover MUST be preserved (rollback skipped).
+        reset_1 = update_goal_todo(
+            registry_path=registry,
+            runtime_root_arg=str(runtime),
+            goal_id=goal_id,
+            todo_id="todo_http_mon_a",
+            agent_id=agent_id,
+            authority_reason="owner-confirmed typed Chat action",
+            monitor_metadata={"next_due_at": initial_due},
+            update_operation_id=f"http-reset-same-ts-{provider}",
+            update_expected_provider_revision=rev_after_resched,
+            dry_run=False,
+        )
+        assert reset_1.get("ok") is True
+
+        def _concurrent_same_timestamp_rewrite() -> None:
+            advanced_todo, advanced_rev = read_todo_and_rev("todo_http_mon_a")
+            same_ts = str(advanced_todo["next_due_at"])
+            rewrite = update_goal_todo(
+                registry_path=registry,
+                runtime_root_arg=str(runtime),
+                goal_id=goal_id,
+                todo_id="todo_http_mon_a",
+                agent_id=agent_id,
+                authority_reason="owner-confirmed typed Chat action",
+                monitor_metadata={"next_due_at": same_ts},
+                update_operation_id=f"http-same-ts-rewrite-{provider}",
+                update_expected_provider_revision=advanced_rev,
+                dry_run=False,
+            )
+            assert rewrite.get("ok") is True
+            _, after_rev = read_todo_and_rev("todo_http_mon_a")
+            assert after_rev != advanced_rev
+            recorded["same_ts_due"] = same_ts
+            recorded["same_ts_rev"] = after_rev
+
+        submit_hook["fn"] = _concurrent_same_timestamp_rewrite
+        trigger_rejected_run_now(f"run-now-same-ts-{provider}")
+        after_same_ts_a, rev_after_same_ts = read_todo_and_rev("todo_http_mon_a")
+        assert after_same_ts_a["next_due_at"] == recorded["same_ts_due"]
+        assert rev_after_same_ts == recorded["same_ts_rev"]
+
+        # 3b. Combined note edit + same-timestamp explicit next_due_at rewrite in one commit + 424:
+        #     explicit schedule takeover AND new note MUST both be preserved.
+        reset_2 = update_goal_todo(
+            registry_path=registry,
+            runtime_root_arg=str(runtime),
+            goal_id=goal_id,
+            todo_id="todo_http_mon_a",
+            agent_id=agent_id,
+            authority_reason="owner-confirmed typed Chat action",
+            monitor_metadata={"next_due_at": initial_due},
+            update_operation_id=f"http-reset-note-same-ts-{provider}",
+            update_expected_provider_revision=rev_after_same_ts,
+            dry_run=False,
+        )
+        assert reset_2.get("ok") is True
+
+        def _concurrent_note_plus_same_timestamp_rewrite() -> None:
+            advanced_todo, advanced_rev = read_todo_and_rev("todo_http_mon_a")
+            same_ts = str(advanced_todo["next_due_at"])
+            rewrite = update_goal_todo(
+                registry_path=registry,
+                runtime_root_arg=str(runtime),
+                goal_id=goal_id,
+                todo_id="todo_http_mon_a",
+                agent_id=agent_id,
+                authority_reason="owner-confirmed typed Chat action",
+                note="Explicit due takeover with note",
+                monitor_metadata={"next_due_at": same_ts},
+                update_operation_id=f"http-note-and-same-ts-rewrite-{provider}",
+                update_expected_provider_revision=advanced_rev,
+                dry_run=False,
+            )
+            assert rewrite.get("ok") is True
+            _, after_rev = read_todo_and_rev("todo_http_mon_a")
+            recorded["note_same_ts_due"] = same_ts
+            recorded["note_same_ts_rev"] = after_rev
+
+        submit_hook["fn"] = _concurrent_note_plus_same_timestamp_rewrite
+        trigger_rejected_run_now(f"run-now-note-same-ts-{provider}")
+        after_note_same_ts_a, rev_after_note_same_ts = read_todo_and_rev("todo_http_mon_a")
+        assert after_note_same_ts_a["next_due_at"] == recorded["note_same_ts_due"]
+        assert after_note_same_ts_a.get("note") == "Explicit due takeover with note"
+        assert rev_after_note_same_ts == recorded["note_same_ts_rev"]
+
+        # 4. Concurrent reschedule on ANOTHER monitor (todo_http_mon_b) + 424:
+        #    THIS monitor's next_due_at MUST roll back to initial_due while sibling keeps new schedule.
+        reset_3 = update_goal_todo(
+            registry_path=registry,
+            runtime_root_arg=str(runtime),
+            goal_id=goal_id,
+            todo_id="todo_http_mon_a",
+            agent_id=agent_id,
+            authority_reason="owner-confirmed typed Chat action",
+            monitor_metadata={"next_due_at": initial_due},
+            update_operation_id=f"http-reset-sibling-{provider}",
+            update_expected_provider_revision=rev_after_note_same_ts,
+            dry_run=False,
+        )
+        assert reset_3.get("ok") is True
+
+        def _concurrent_sibling_reschedule() -> None:
+            _, advanced_rev = read_todo_and_rev("todo_http_mon_a")
+            sib = update_goal_todo(
+                registry_path=registry,
+                runtime_root_arg=str(runtime),
+                goal_id=goal_id,
+                todo_id="todo_http_mon_b",
+                agent_id=agent_id,
+                authority_reason="owner-confirmed typed Chat action",
+                monitor_metadata={"next_due_at": sibling_rescheduled_due},
+                update_operation_id=f"http-sibling-resched-{provider}",
+                update_expected_provider_revision=advanced_rev,
+                dry_run=False,
+            )
+            assert sib.get("ok") is True
+
+        submit_hook["fn"] = _concurrent_sibling_reschedule
+        trigger_rejected_run_now(f"run-now-sibling-{provider}")
+        after_sib_a, _ = read_todo_and_rev("todo_http_mon_a")
+        after_sib_b, _ = read_todo_and_rev("todo_http_mon_b")
+        assert after_sib_a["next_due_at"] == initial_due
+        assert after_sib_b["next_due_at"] == sibling_rescheduled_due
+    finally:
+        conn.close()
+        server.shutdown()
+        server.server_close()
