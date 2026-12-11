@@ -8,6 +8,7 @@ import { IconAlertTriangle, IconChevron, IconShield } from './icons';
 import {
   adoptPlan,
   bindMountedVerifyTreePacks,
+  bootstrapGoalAcceptanceTree,
   createAcceptanceTreeReadArbiter,
   criterionStates,
   gateCounts,
@@ -1118,6 +1119,22 @@ export function GoalAcceptance({ token, goal, readOnly = false, focus, onAskStew
     }
   };
 
+  const handleBootstrapTree = async () => {
+    if (flight.current || !writable || !readback) return;
+    const providerRevision = readback.providerRevision;
+    const write = beginWrite();
+    try {
+      const updated = await bootstrapGoalAcceptanceTree(token, goal.goalId, providerRevision);
+      if (!write.current()) return;
+      applyReadback(updated);
+      setNotice(t('loopx.accept.tree.treeBootstrapped'));
+    } catch {
+      if (write.current()) setError(t('loopx.accept.unconfirmed'));
+    } finally {
+      endWrite(write);
+    }
+  };
+
   const gaps = observation?.gaps ?? [], guards = observation?.guards ?? [];
   const hasObservationContent = Boolean(gaps.length || guards.length || observation?.nextAction);
   const loading = !readback && !failed;
@@ -1137,6 +1154,17 @@ export function GoalAcceptance({ token, goal, readOnly = false, focus, onAskStew
     <div className="goal-acceptance-head">
       <h2>{t('loopx.accept.title')}</h2>
       {checks ? <span className={`goal-accept-chip is-${displayStatus(checks)}`}>{statusWord(displayStatus(checks))}</span> : null}
+      {writable && !contract?.acceptanceTree ? (
+        <button
+          type="button"
+          className="ghost"
+          data-testid="bootstrap-acceptance-tree-btn"
+          disabled={busy}
+          onClick={() => void handleBootstrapTree()}
+        >
+          {t('loopx.accept.tree.bootstrapTree')}
+        </button>
+      ) : null}
     </div>
     {failed && treeView ? <p className="goal-failure" role="alert">
       {t('loopx.accept.unavailable')} <button type="button" className="ghost" onClick={() => reload({ allowEmptyTree: true })}>{t('common.retry')}</button>
