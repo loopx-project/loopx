@@ -40,6 +40,7 @@ def _call_policy(operation: str, **params: object) -> object:
     response = effect_runtime_result(
         "goals.goal_channel_projection.policy",
         {"operation": operation, **{key: _plain_json(value) for key, value in params.items()}},
+        large_local_snapshot=True,
     )
     if not isinstance(response, Mapping) or "result" not in response:
         raise RuntimeError("TypeScript goals.goal_channel_projection.policy returned invalid payload")

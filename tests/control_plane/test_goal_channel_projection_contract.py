@@ -294,3 +294,37 @@ def test_paired_origin_main_behavioral_parity(tmp_path: Path, monkeypatch: pytes
     )
     assert unicode_head["display_name"] == ("a" * 118) + "\U00020BB7..."
     assert unicode_head == unicode_base
+
+
+def test_wide_history_projection_succeeds_via_snapshot_transport_with_limits(
+    tmp_path: Path,
+) -> None:
+    padding = "wide-history-entry " * 32
+    wide_runs = [
+        {
+            "generated_at": f"2026-12-11T00:{idx // 60:02d}:{idx % 60:02d}+00:00",
+            "classification": "ok",
+            "health_check": "green",
+            "recommended_action": "Continue verification.",
+            "detail_blob": padding,
+        }
+        for idx in range(14000)
+    ]
+    review_packet = {"generated_at": "2026-12-11T05:00:00+00:00", "token": "redact-me"}
+    wide_out = gcp.build_goal_channel_projection(
+        goal_id="goal-wide-history",
+        run_history_goal={"latest_runs": wide_runs},
+        review_packet=review_packet,
+        generated_at="2026-12-11T05:00:00+00:00",
+        runtime_root=tmp_path,
+    )
+    small_out = gcp.build_goal_channel_projection(
+        goal_id="goal-wide-history",
+        run_history_goal={"latest_runs": wide_runs[:5]},
+        review_packet=review_packet,
+        generated_at="2026-12-11T05:00:00+00:00",
+        runtime_root=tmp_path,
+    )
+    assert len(wide_out["recent_events"]) == 5
+    assert wide_out == small_out
+    assert any(w.get("kind") == "raw_or_private_material_omitted" for w in wide_out["source_warnings"])
