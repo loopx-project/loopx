@@ -2,11 +2,11 @@
 
 - **RFC status:** Accepted
 - **Supersedes / closes:** none
-- **Delivery maturity:** Partial implementation; bounded Turn settlement recovery is implemented, while full M2 cross-domain composition and Verify Tree runtime gating remain staged proposals
+- **Delivery maturity:** Partial implementation; TypeScript `verify_tree` spine, bounded Turn settlement recovery, and Stage-1 Goal-scoped `AcceptanceTree` core (`#10775`, `#10779`, `#10815`, `#10825`) are implemented on `main`, while `GateNode` non-vacuity mutation self-checks, Stage-1B zero-ceremony unsettled-turn recovery, full M2 cross-domain composition, and Verify Tree fold-gate cutover remain staged (`planned_gap`)
 - **Authors / owners:** Control-plane domain maintainers and testing maintainers
 - **Created:** 2026-10-01
-- **Last normative revision:** 2026-12-10
-- **Implementation baseline:** `82edec25e82fbf50781721f9334918117e578a99`
+- **Last normative revision:** 2026-12-11
+- **Implementation baseline:** `8933a3340ed9680f071d3b51295f9a519e22a04a`
 - **Related contracts:** [Effect Interpreter](agent-loop-effect-interpreter-v0.md), [Verifier Hook](verifier-hook-co-design-v0.md), [History Working Set](history-working-set-context-policy-v0.md), [Mechanism Convergence](mechanism-convergence-and-learning-loop-v0.md), [Target/Yardstick/Stride](target-yardstick-stride-decisions-v0.md), [Long-Horizon Benchmark Program](long-horizon-harness-benchmark-research-program-v0.md), [TS migration](typescript-control-plane-migration-v0.md), [shared authority](shared-goal-authority-state-provider-v0.md), [quality layers](../../development/testing-and-quality.md), [overall roadmap](loopx-overall-roadmap-v0.md)
 - **Language mirror:** [中文版](verify-tree-v0.zh-CN.md)
 
@@ -315,8 +315,15 @@ To prevent Goal acceptance criteria (`GoalAcceptance`), repository-static
 verification trees (`DomainVerifyTreePack`), and metric-climbing research views
 (`GoalResearch`) from diverging into three separate silos—and to let a brand-new
 session bootstrap verification from zero without pre-authored TypeScript pack
-boilerplate—LoopX specifies a unified Goal-scoped **`AcceptanceTree`** target
-architecture (`planned_gap` until Stage-1 runtime and Workbench cutover lands):
+boilerplate—LoopX unifies them into a single Goal-scoped **`AcceptanceTree`**
+architecture (Stage-1 core runtime, lock-free `run-tree` runner, Stage-2 clean-slate
+preflight audit, and Workbench three-tier adaptive views are `qualified_on_main`
+via [#10775](https://github.com/loopx-project/loopx/pull/10775),
+[#10779](https://github.com/loopx-project/loopx/pull/10779),
+[#10815](https://github.com/loopx-project/loopx/pull/10815), and
+[#10825](https://github.com/loopx-project/loopx/pull/10825); runtime `GateNode`
+non-vacuity mutation self-checks, Stage-1B zero-ceremony unsettled-turn recovery,
+and Stage-2 clean-slate domain campaigns remain `planned_gap`):
 
 - **Single Goal-scoped object (`AcceptanceTree = GateNode + MetricNode`):**
   Every Goal owns one live `AcceptanceTree` built from two orthogonal node
@@ -332,24 +339,36 @@ architecture (`planned_gap` until Stage-1 runtime and Workbench cutover lands):
      `MetricNode` declares its prerequisite `GateNode` set; if any prerequisite
      `GateNode` fails, the turn's quantitative reading automatically degrades to
      `diagnostic_only` and cannot advance the ratchet.
-- **Asymmetric autonomous evolution law (preventing exam self-relaxation):**
+- **Asymmetric autonomous evolution law and `GateNode` non-vacuity (`Statement Gap` defense):**
   When an agent evolves its Goal `AcceptanceTree` autonomously from a clean
   session:
   - **Monotonic tightening (`Append-Only Tightening`) is autonomous by default:**
-    upon discovering a new regression, edge-case shape, or Goodhart loophole
-    during execution, the agent may directly append new counterexample
-    `GateNode`s or stricter sub-cases without pausing for human approval.
+     upon discovering a new regression, edge-case shape, or Goodhart loophole
+     during execution, the agent may directly append new counterexample
+     `GateNode`s or stricter sub-cases without pausing for human approval.
   - **Relaxation or metric redefinition (`Tree Relaxation`) requires a mandatory
     `Owner Gate`:** deleting an existing `GateNode`, lowering a verified floor,
     unsealing a held-out `Tier-2` split, or changing the primary `MetricNode`
-    formula is blocked deterministically at the control-plane authority boundary
-    until approved by the human owner.
+    formula or `measure_argv` command is blocked deterministically at the
+    control-plane authority boundary until approved by the human owner.
+  - **`GateNode` non-vacuity / synthetic negative-control check (`Mutation Check`,
+    runtime primitive `planned_gap`, Stage-2 protocol required):** `M1` blocks
+    metric promotion when a `GateNode` fails, and `Owner Gate` blocks loosening
+    an existing `GateNode`, yet neither stops a cold-start agent from minting a
+    vacuous `GateNode` that always exits `0` on broken or cheating candidates.
+    Whenever a critical `GateNode` is minted at Turn 1 or promoted/tightened, it
+    must prove sensitivity against a deliberate negative control (a synthetic
+    mutant patch or known-bad counterexample fixture): the `GateNode` is
+    admitted only when the candidate **passes** and the negative control
+    **deterministically fails**. Running negative controls only on newly added
+    or modified `GateNode`s blocks hollow specifications at Turn 0 without
+    adding per-turn benchmark tax.
 - **Three-tier progressive capability activation (zero Day-1 ceremony with
   automatic deep-water escalation):**
 
 | Activation tier | Included capabilities | Trigger & product surface behavior |
 | --- | --- | --- |
-| **1. `Default-On`**<br/>*(Zero-config baseline for every Goal)* | • Turn-1 extraction of lightweight `GateNode`s (`1–3`) plus an optional `MetricNode` from the natural-language goal<br/>• Single-way best-so-far ratchet (`L1`) and autonomous append-only counterexample tightening<br/>• **Adaptive first-screen Workbench surface** (retiring manual "Research Mode" toggles: Goals with a `MetricNode` automatically render the ratchet climbing curve; Goals with only `GateNode`s render a compact gate checklist)<br/>• `L2` high-watermark memory-tax-free context governance and semantic-milestone progress reports (promotion, stall, or blocker events) | Any `/loopx <goal>` starts immediately without pack files or internal lease/settlement jargon; simple bug-fix goals pay zero benchmark overhead while quantitative goals automatically surface climbing trajectories. |
+| **1. `Default-On`**<br/>*(Zero-config baseline for every Goal)* | • Turn-1 extraction of lightweight `GateNode`s (`1–3`), explicit Turn-0 non-guarantees (`scope-cut` boundaries), and an optional `MetricNode` from the natural-language goal (`qualified_on_main`)<br/>• Lightweight `GateNode` non-vacuity negative-control check on newly minted/modified `GateNode`s (`planned_gap` runtime enforcement)<br/>• Single-way best-so-far ratchet (`L1`), `basis_digest` re-anchoring, and autonomous append-only counterexample tightening (`qualified_on_main`)<br/>• **Adaptive first-screen Workbench surface** (`qualified_on_main`: retiring manual "Research Mode" toggles so Goals with a `MetricNode` automatically render the ratchet climbing curve & Yardstick fidelity card while Goals with only `GateNode`s render a compact gate checklist and zero-concept Todo inspector)<br/>• `L2` high-watermark memory-tax-free context governance and semantic-milestone progress reports (promotion, stall, or blocker events) | Any `/loopx <goal>` starts immediately without pack files or internal lease/settlement jargon; simple bug-fix goals pay zero benchmark overhead while quantitative goals automatically surface climbing trajectories. |
 | **2. `Auto-Escalated`**<br/>*(Activated by observed objective or variance signals)* | • **Turn-0 verifier-owned `Tier-2` immutable holdout sealing (`L3 out_of_tree_seal`):** when multi-turn `MetricNode` optimization begins, materializes a verifier-owned read-only snapshot outside the solver's write scope (using an independent `0444` inode copy for solver-writable workspace files and permitting `os.link` only for inputs already independently write-protected), verifying write isolation and SHA-256 integrity before admitting held-out readings; if write isolation cannot be established or verified, the verifier fails closed (or downgrades readings to `diagnostic_only`) and must never advance the ratchet<br/>• **`ABBA` same-parent paired runner:** auto-enabled when dual baseline probes show measurement noise variance `> 1%` (e.g., wall-clock latency/throughput), while deterministic metrics keep single-run speed<br/>• **`L4` relative-stall counterfactual branching:** silent during healthy slope (`No-Harm Gate`), activating 5-tuple quiescent branching only after consecutive marginal gains fall below `< 1.5%` | Avoids double-run benchmark tax and branching overhead on routine tasks while automatically arming anti-overfitting, noise cancellation, and cross-family search on hard optimization plateaus. |
 | **3. `Explicit Opt-In / Owner-Gated`**<br/>*(Human-approved or pluggable heavy capabilities)* | • Gate relaxation or primary metric redefinition (mandatory `Owner Gate`)<br/>• Heavy isolated or remote-compute `WorkspaceProvider`s (local unprivileged Git worktrees remain first-class `L0/L1` by default; Docker `--network none` zero-egress qualification, locked-clock remote GPU queues, or cluster runners are opt-in plugins)<br/>• Heavy formal-proof leaves (`Lean 4 / TLA+ / Quint`) and independent dual-session `Verifier-Critic` seats | Keeps high-authority exam changes under human control and keeps heavy IaaS/formal toolchains decoupled from core startup. |
 
@@ -406,6 +425,41 @@ its model-to-code mapping.
 | Does a stable pure rule hold across all inputs? | Small Lean 4 proofs establish pure predicates across their full domain (such as lease deadline arithmetic, UTC review ordering or pagination invariants). Adapters supplying clocks, identities and IO still require implementation tests. |
 | Does the production code honor the modeled rule? | Stateful generation, deterministic replay and fault injection map model events onto real commands and durable state owners, reading back effects and retained state on each claimed backend or host. |
 | Is an open-ended deliverable acceptable or an optimization net-positive? | Domain-independent verifiers or declared human review decide acceptance; matched A/B and base/head runs measure full cost and effectiveness only after required behaviors pass. |
+
+**Three verification gaps and Turn-0 explicit non-guarantees (`Scope-Cut`).** A
+green proof checker or model checker never automatically closes three distinct
+engineering gaps: (1) **Statement Gap**—the formalized or scripted gate is
+vacuous, tautological, or overly strong relative to real product intent (closed
+by pairing explicit Turn-0 **non-guarantee / scope-cut declarations**—stating
+upfront which properties are intentionally dropped, such as multi-writer
+linearizability or cross-GPU bitwise identity—with `GateNode` non-vacuity
+mutant checks); (2) **Extraction Gap**—a hand-transcribed formal model silently
+drifts from production source (closed by banning unverified manual mirrors from
+claiming source equivalence without differential or trace checks); and (3)
+**Refinement Gap**—runtime IO, crash windows, clock/identity adapters, or
+cross-language serialization violate modeled assumptions.
+
+**Control-plane formalization Go/No-Go and three-layer intermediate state.**
+Because LoopX's control plane is a rapidly converging **TypeScript + Python**
+stack without an automated verified code-extraction chain (such as Rust
+`Aeneas -> Lean`), **whole-module Lean extraction over production runtime code
+is an explicit No-Go**. Lean 4 remains strictly `Opt-In` for small, frozen pure
+predicates—audited mechanically via `#print axioms` and fresh kernel replay
+banning `sorry`, custom `axiom`, and `native_decide`—while stateful multi-actor
+control-plane kernels target a **three-layer intermediate verification stack**:
+1. **Small-constant protocol state-machine specs (`TLA+ / Quint`):** ~100–200-line
+   specs over 1–2 frozen high-blast-radius kernels (such as `Todo Claim/Lease +
+   Fencing Epoch + Owner Gate` concurrent seat contention / `update_owner_mismatch`
+   and `operation_id` idempotency) exhaustively checked over small bounds (e.g.,
+   2 agents, 1 Todo, 1 lease expiry or delayed writeback).
+2. **Deterministic seam fault injection:** production-entrypoint fault harnesses
+   targeting real runtime failure seams—mid-turn worker kill/cancel before lease
+   release, `CommitUnknown` crash/timeout readback reconciliation without blind
+   re-dispatch, out-of-order inbox/projection replay convergence, and `authz`
+   denial zero side-effect.
+3. **TypeScript owner <-> Python adapter differential conformance:** schema
+   snapshot parity and differential trace checks across TS decision owners and
+   remaining Python adapters until dual-runtime twins are deleted under `#9852`.
 
 Wherever irreversible commit, receipt observation and downstream publication can
 interleave, model them as separate transitions rather than one atomic step. An
@@ -830,14 +884,17 @@ quality and intervention retain their dedicated RFC owners.
    black-box probes are absorbed cleanly via `LOOPX_VERIFY_BIN` without
    creating duplicate CI maintenance.
 5. **Two-stage `AcceptanceTree` cutover and clean-slate zero-session qualification:**
-   Complete **Stage-1** foundational convergence first—fusing `GoalAcceptance`,
-   autonomous `AcceptanceTree` evolution (`GateNode` + `MetricNode`), adaptive
-   first-screen metric rendering, zero-ceremony turn recovery, and domain-neutral
-   `paired_abba` / `out_of_tree_seal` leaf runners—before launching **Stage-2**
-   external domain validation from brand-new zero-state sessions (without
-   pre-baking task-specific VerifyTree scripts in maintenance branches), using
-   frontier reasoning models on multi-hop CLI retrieval and systems/kernel
-   workloads while feeding exposed friction back into general LoopX primitives.
+   With the **Stage-1** core (`AcceptanceTree` `GateNode` + `MetricNode` state
+   machine `#10775`, Stage-2 route/clean-slate audit `#10779`, lock-free
+   `run-tree` runner & `LeafRunner` `paired_abba` / `out_of_tree_seal` `#10815`,
+   and adaptive Workbench surfaces `#10825`) landed on `main`, close the
+   remaining Stage-1 runtime items—Stage-1B zero-ceremony unsettled-turn
+   recovery and lightweight `GateNode` non-vacuity negative-control checks—while
+   executing **Stage-2** external domain validation from brand-new zero-state
+   sessions (without pre-baking task-specific VerifyTree scripts in maintenance
+   branches), using frontier reasoning models on multi-hop CLI retrieval and
+   systems/kernel workloads with explicit Turn-0 scope-cut declarations and
+   feeding exposed friction back into general LoopX primitives.
 
 ## Appendix A: Execution ledger
 

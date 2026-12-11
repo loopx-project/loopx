@@ -2,11 +2,11 @@
 
 - **RFC 状态：** 已接受
 - **替代 / 关闭：** 无
-- **交付成熟度：** 部分实现；有界 Turn 结算恢复已落地，跨领域 M2 组合与 Verify Tree 运行时门禁仍按阶段推进
+- **交付成熟度：** 部分实现；TypeScript `verify_tree` 主干、有界 Turn 结算恢复与 Stage-1 Goal 作用域 `AcceptanceTree` 核心（`#10775`、`#10779`、`#10815`、`#10825`）已在 `main` 落地，而 `GateNode` 非空洞变异自检、Stage-1B 未结算 Turn 零仪式感恢复、跨领域 M2 完整组合与 Verify Tree 折叠门禁默认切换仍按阶段推进（`planned_gap`）
 - **作者 / 负责人：** 控制面领域维护者与测试维护者
 - **创建：** 2026-10-01
-- **最近规范修订：** 2026-12-10
-- **实现基线：** `82edec25e82fbf50781721f9334918117e578a99`
+- **最近规范修订：** 2026-12-11
+- **实现基线：** `8933a3340ed9680f071d3b51295f9a519e22a04a`
 - **相关契约：** [Effect Interpreter](agent-loop-effect-interpreter-v0.zh-CN.md)、[Verifier Hook](verifier-hook-co-design-v0.zh-CN.md)、[历史工作集策略](history-working-set-context-policy-v0.zh-CN.md)、[机制收敛与学习闭环](mechanism-convergence-and-learning-loop-v0.zh-CN.md)、[Target/Yardstick/Stride 决策](target-yardstick-stride-decisions-v0.zh-CN.md)、[长程评测研究计划](long-horizon-harness-benchmark-research-program-v0.zh-CN.md)、[TS 迁移](typescript-control-plane-migration-v0.zh-CN.md)、[共享权威](shared-goal-authority-state-provider-v0.zh-CN.md)、[质量分层](../../development/testing-and-quality.md)、[总路线](loopx-overall-roadmap-v0.zh-CN.md)
 - **语言镜像：** [English](verify-tree-v0.md)
 
@@ -95,21 +95,22 @@ Verify Tree 将产品用户旅程、内核状态机不变量与长程递归自�
 
 ### Goal 作用域 AcceptanceTree 三合一融合、不对称自主演化与三层渐进开启边界
 
-为消除静态目标验收清单（`GoalAcceptance`）、仓库级静态治理树（`DomainVerifyTreePack`）与独立研究模式指标视图（`GoalResearch`）三套孤岛的割裂，使任意全新会话无需预先手写 TypeScript 领域包样板即可从零冷启动并演化防刷分验收树，LoopX 定义统一的 Goal 作用域 **`AcceptanceTree`** 目标架构（在 Stage-1 运行时与 Workbench 切换合入前显式标为 `planned_gap`）：
+为消除静态目标验收清单（`GoalAcceptance`）、仓库级静态治理树（`DomainVerifyTreePack`）与独立研究模式指标视图（`GoalResearch`）三套孤岛的割裂，使任意全新会话无需预先手写 TypeScript 领域包样板即可从零冷启动并演化防刷分验收树，LoopX 将三者统一收敛为 Goal 作用域 **`AcceptanceTree`** 架构（Stage-1 核心状态机、无锁 `run-tree` 运行器、Stage-2 冷启动预检与 Workbench 三层自适应视图已通过 [#10775](https://github.com/loopx-project/loopx/pull/10775)、[#10779](https://github.com/loopx-project/loopx/pull/10779)、[#10815](https://github.com/loopx-project/loopx/pull/10815) 与 [#10825](https://github.com/loopx-project/loopx/pull/10825) 合入 `main` 并标为 `qualified_on_main`；运行时 `GateNode` 非空洞变异自检、Stage-1B 未结算 Turn 零仪式感恢复与 Stage-2 从零外部战役保持为 `planned_gap`）：
 
 - **单一 Goal 作用域对象（`AcceptanceTree = GateNode + MetricNode`）：**
   每个 Goal 统一维护一棵动态 `AcceptanceTree`，仅由两类正交原语节点构成：
   1. **`GateNode`（布尔不变量门禁）：** 产出确定性通过／失败裁决与反例回执（如编译通过、参考真值 `assert_close` 等价、崩溃恢复零脏读、延迟／内存硬上限或补丁行数极简预算）。
   2. **`MetricNode`（连续标尺与保优棘轮）：** 声明定量指标、优化方向（`maximize` / `minimize`）、测量协议（`single_run` | `paired_abba` | `held_out_seal`）及单向历史最优棘轮指针。严格执行全局元不变量 **`M1`**：每个 `MetricNode` 显式绑定前置 `GateNode` 集合；任一前置 `GateNode` 未通过时，当轮定量读数自动降级为 `diagnostic_only`，严禁推进保优棘轮。
-- **不对称自主演化铁律（防止模型放宽试卷自我判过）：**
-  在新会话从零面向目标自主演化 `AcceptanceTree` 时，执行严格的权限不对称约束：
+- **不对称自主演化铁律与 `GateNode` 非空洞变异自检（防“改试卷”与防“空壳门禁 / 陈述缺口”）：**
+  在新会话从零面向目标自主演化 `AcceptanceTree` 时，执行严格的权限不对称与非空洞准入约束：
   - **向右单调加严（`Append-Only Tightening`）默认全自动：** 执行中一旦发现新回归反例、漏测边界工况或刷分空子，Agent 默认有权直接向树中追加新的反例 `GateNode` 或更严子用例，无需停机等待人工审批。
-  - **向左放宽或改写主指标（`Tree Relaxation`）强制触发 `Owner Gate`：** 凡涉及删除既有 `GateNode`、调低已验证基线门槛、解封 `Tier-2` 留出密封集或改写主 `MetricNode` 计算公式，控制面权威边界一律确定性拦截，必须经人类 Owner 显式拍板确认。
+  - **向左放宽或改写主指标（`Tree Relaxation`）强制触发 `Owner Gate`：** 凡涉及删除既有 `GateNode`、调低已验证基线门槛、解封 `Tier-2` 留出密封集，或改写主 `MetricNode` 计算公式及 `measure_argv` 测量命令，控制面权威边界一律确定性拦截，必须经人类 Owner 显式拍板确认。
+  - **`GateNode` 非空洞／合成反例变异自检（`Mutation Check`，运行时原语 `planned_gap`，Stage-2 协议必选）：** `M1` 防止失败的 `GateNode` 放行指标晋升，`Owner Gate` 防止删改已有 `GateNode`，但二者都无法阻止冷启动 Agent 在首轮或加严时造出一个对作弊／退化代码永远返回 `0` 的“空壳 `GateNode`”（陈述缺口）。每当新建关键 `GateNode` 或将规则升格为正式门禁时，须配套一个故意退化或作弊的合成反例补丁／负例夹具（Mutant / Negative Control）核验敏感性——仅当“当前候选实现通过 **且** 合成坏变异体必挂”时，该 `GateNode` 才算有效入树；仅在新增或修改 `GateNode` 时触发该校验，可在零日常评测税的前提下把空壳门禁挡在冷启动第 0 轮。
 - **三层渐进式能力开启边界（首日零礼仪税 × 深水区自动满血升级）：**
 
 | 开启层级 | 纳入能力清单 | 触发机制与产品界面表现 |
 | --- | --- | --- |
-| **1. `Default-On`**<br/>*（所有 Goal 零配置默认具备）* | • 首轮从一句自然语言目标自动提炼 `1–3` 个基础 `GateNode` 及可选 `1` 个主 `MetricNode`<br/>• 单向保优棘轮（`L1`）与单向追加反例加严<br/>• **Workbench 首屏自适应产品化视图**（废除手动开启“研究模式”开关：树中含 `MetricNode` 时首屏自动渲染保优棘轮攀升曲线；仅含 `GateNode` 时自动展示极简门禁绿灯）<br/>• `L2` 高水位免记忆税上下文治理与语义里程碑阶段汇报（晋升、撞墙或受阻时主动汇总，日常静默） | 任意 `/loopx <目标>` 零配置文件即刻开跑，彻底隐藏租约／幂等键等内部治理术语；普通修 Bug 任务零评测税，定量优化任务自动长出指标攀升看板。 |
+| **1. `Default-On`**<br/>*（所有 Goal 零配置默认具备）* | • 首轮从一句自然语言目标自动提炼 `1–3` 个基础 `GateNode`、显式 `Turn-0` 弃保边界（`Scope-Cut` 不保证项声明）及可选 `1` 个主 `MetricNode`（`qualified_on_main`）<br/>• 针对新增／修改 `GateNode` 的轻量合成反例变异自检（“好实现通过且坏变异必挂”，运行时强制原语为 `planned_gap`）<br/>• 单向保优棘轮（`L1`）、`basis_digest` 自动重定基与单向追加反例加严（`qualified_on_main`）<br/>• **Workbench 首屏自适应产品化视图**（`qualified_on_main`：废除手动开启“研究模式”开关，含 `MetricNode` 时首屏自动渲染攀升棘轮曲线与快尺保真卡片，仅含 `GateNode` 时展示极简门禁绿灯与零协议黑话 Todo 抽屉）<br/>• `L2` 高水位免记忆税上下文治理与语义里程碑阶段汇报（晋升、撞墙或受阻时主动汇总，日常静默） | 任意 `/loopx <目标>` 零配置文件即刻开跑，彻底隐藏租约／幂等键等内部治理术语；普通修 Bug 任务零评测税，定量优化任务自动长出指标攀升看板。 |
 | **2. `Auto-Escalated`**<br/>*（按目标特征与物理观测自动升级）* | • **`Turn-0` 验证器独占 `Tier-2` 不可变留出集封存（`L3 out_of_tree_seal`）：** 检测到多轮 `MetricNode` 定量优化时，首轮建尺阶段在求解器写权限边界外生成由验证器持有的只读不可变快照（对求解器可写工作区文件执行独立 `0444` inode 拷贝，硬链接 `os.link` 仅允许用于已独立受写保护的只读材料），经验证器核实写隔离与 SHA-256 完整性后方才接纳留出读数；若无法建立或证实写隔离，则确定性受阻（或降级为 `diagnostic_only`），严禁推进保优棘轮<br/>• **`ABBA` 同父抗噪配对运行器：** 首轮双次基线探针检出指标抖动方差 `> 1%`（如墙钟延迟／吞吐）时自动启用；纯确定性指标保持单次运行省时<br/>• **`L4` 相对停滞检测与五元组反事实分叉：** 斜率健康期（`No-Harm Gate`）保持静默，仅在连续边际增益 `< 1.5%` 撞上局部平台时激活跨族分叉 | 不给简单任务强加双倍测速与分叉开销；一旦进入长程深水区，防过拟合、抗硬件噪声与跨族破局三大机制自动就位。 |
 | **3. `Explicit Opt-In / Owner-Gated`**<br/>*（人审拍板或显式插件挂载）* | • 门禁放宽或主指标重定义（强制 `Owner Gate` 人审）<br/>• 重隔离或外部算力 `WorkspaceProvider`（本地无特权 Git Worktree 默认作为一等 `L0/L1` 路径；Docker `--network none` 零出域认证、锁频远程 GPU 队列或集群执行器作为可选插件挂载）<br/>• 重型形式化证明叶节点（`Lean 4 / TLA+ / Quint`）与独立双会话 `Verifier-Critic` 裁判席 | 将高权限试卷修改权锁在人类手中，并将重型 IaaS／形式化工具链与核心微内核启动彻底解耦。 |
 
@@ -142,6 +143,13 @@ Verify Tree 将产品用户旅程、内核状态机不变量与长程递归自�
 | 稳定的纯规则是否在全输入域成立？ | 谓词与输入明确时使用小型 Lean 4 证明（如租约截止时间算术、UTC 评审排序与分页不变量）；提供时钟、身份与 IO 的适配层仍需实现测试。 |
 | 候选代码是否忠实实现了规则？ | 将模型事件与观测映射到真实命令与持久状态 owner，通过状态序列生成、确定性回放与故障注入按独立预期核验，并在声称支持的各后端或宿主读回效果与保留状态。 |
 | 开放式产物是否合格，或某项优化是否净收益为正？ | 由领域独立 verifier 或已声明的人工评审裁决验收；在必需行为全部通过后，用配对测量评估可观察范围内的完整成本与收益。 |
+
+**三重验证缺口边界与 `Turn-0` 显式弃保声明（`Scope-Cut`）。** 证明器或模型检验器绿灯绝不自动消弭三道正交工程鸿沟：（1）**陈述缺口（Statement Gap）**——形式命题或门禁脚本相对真实意图属于空真恒等、循环复述或过度严苛（通过 **`Turn-0` 显式弃保声明**——事先写清主动放弃保证的边界，如放弃多写者线性一致或跨 GPU 逐比特一致——配合 `GateNode` 合成反例变异自检收口）；（2）**提取缺口（Extraction Gap）**——手写转录的形式模型与真实源码脱节（禁止未经差分或轨迹对拍的纯手写镜像宣称等价于生产代码）；以及（3）**精化缺口（Refinement Gap）**——真实运行时 IO、崩溃窗口、时钟／身份适配层或跨语言序列化违背了抽象模型假设。
+
+**控制面形式化 Go/No-Go 裁决与三层“推荐中间状态”。** 由于 LoopX 控制面是仍在快速收敛的 **TypeScript + Python** 混合栈，缺乏类似 Rust `Aeneas -> Lean` 的成熟自动源码提取链，**对控制面业务运行时代码强上全量 Lean 提取证明属于明确 No-Go**。Lean 4 严格保持 `Opt-In`，仅用于语义已冻结的小型纯函数谓词（并通过 `#print axioms` 与独立内核复验机械封禁 `sorry`、自定义 `axiom` 与 `native_decide`）；面向跨进程有状态控制面内核，则统一落地性价比最高的**三层中间验证架构**：
+1. **小常量核心协议状态机建模（`TLA+ / Quint`）：** 仅挑 1–2 个语义彻底稳定且一旦失守后果致命的内核（如 `Todo Claim/Lease + Fencing Epoch + Owner Gate` 多席位并发抢单／`update_owner_mismatch` 与 `operation_id` 幂等防重入），以约 100–200 行轻量规格在小常量边界（如 2 个 Agent、1 个 Todo、1 次租约过期或迟到写回）下穷举清扫并发与过期回写死角。
+2. **真实运行接缝确定性故障注入：** 对准最易出事故的生产运行边界——子 Agent 中途被 kill／取消而租约未释放、`CommitUnknown` 提交超时／崩溃后的权威读回对账（严禁换新身份盲目重派）、乱序消息与投影回放最终一致、以及权限／租户拒绝零副作用（`authz` denial zero side-effect）——构建确定性故障仿真测试。
+3. **TypeScript 权威层 <-> Python 适配层双端差分对拍：** 在 `#9852` 彻底硬删双语栈双胞胎之前，对 TS 决策 owner 与残留 Python 适配层执行双端 schema 快照对齐与差分轨迹对拍，防止跨语言精化缺口。
 
 只要不可逆提交、回执观测与下游发布可能交错，就必须建模为分立转换而非单步原子操作。原子模型可用于厘清纯规则本身；崩溃恢复与并发安全则必须展开真实存在的中间间隙，并在对应实现接缝注入故障。同时保留最短失败序列与正常对照，并借助定向语义变异确认缺少护栏时回归用例确实报错。[Resonate 规格](https://github.com/resonatehq/resonate-specification/blob/6b120adc47a45f5b2e796fede1ae6b245e1a6d66/README.md#layout)展示了抽象规则模型、展开交错模型与实现轨迹检查器的分层配合。
 
@@ -311,7 +319,7 @@ Verify Tree 将 **Tier-0 / Tier-1 微基准**与 **Tier-2 / Tier-3 长程效果 
 2. **生产折叠入口的 `VerifiedClose` 切换条件：** 明确生产上下文折叠从消费普通完成回执切换为默认强制核验 Verify Tree 叶节点回执所需的持久索引路径与延迟预算。
 3. **跨领域代理 verifier 校准门槛：** 界定外部领域中低成本代理指标相对独立强检查所需的最小留出样本量与排序一致性下界。
 4. **`@loopx/verify-tree` 包与四路投影切换顺序：** 规划声明式 TypeScript `@loopx/verify-tree` 注册表与 `DomainVerifyTreePack` 加载器的分步落地顺序，经 `LOOPX_VERIFY_BIN` 平滑吸收过渡期 `tests/verify_tree/*.py` 黑盒探针而不产生双份 CI 维护负担。
-5. **`AcceptanceTree` 两阶段切换与从零新会话（Clean-Slate Session）实战验收顺序：** 先完成 **Stage-1** 基础融合与减法收敛——打通 `GoalAcceptance`、自主演化 `AcceptanceTree`（`GateNode` + `MetricNode`）、首屏自适应指标视图、零仪式感 Turn 自动恢复及领域无关的 `paired_abba`／`out_of_tree_seal` 通用叶节点执行器；达标后再启动 **Stage-2**，从全新零状态会话（禁止在维护分支预先手搓特化任务验收脚本）依托前沿强推理模型在可组合 `CLI` 轨迹检索与推理算子／调度等硬核场景自主完成指标定义与 `VerifyTree` 演化，并将实战暴露的摩擦反向沉淀为 LoopX 通用原语。
+5. **`AcceptanceTree` 两阶段切换与从零新会话（Clean-Slate Session）实战验收顺序：** 在 **Stage-1** 核心主干（`AcceptanceTree` `GateNode` + `MetricNode` 状态机 `#10775`、Stage-2 路由与冷启动预检 `#10779`、无锁 `run-tree` 与 `paired_abba`／`out_of_tree_seal` 通用叶节点执行器 `#10815`、以及 Workbench 三层自适应视图 `#10825`）已合入 `main` 的基础上，继续收口剩余 Stage-1B 未结算 Turn 零仪式感自动恢复与轻量 `GateNode` 非空洞变异自检原语；同时在 **Stage-2** 从全新零状态会话（禁止在维护分支预先手搓特化任务验收脚本）依托前沿强推理模型，结合显式 `Turn-0` 弃保边界声明（`Scope-Cut`），在可组合 `CLI` 轨迹检索与推理算子／调度等硬核场景自主完成指标定义与 `VerifyTree` 演化，并将实战暴露的摩擦反向沉淀为 LoopX 通用原语。
 
 ## Appendix A: Execution ledger / 执行记录
 
