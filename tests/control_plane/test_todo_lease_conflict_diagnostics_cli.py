@@ -204,3 +204,202 @@ def test_cli_positive_same_owner_and_negative_foreign_and_stale_cas_diagnostics(
     assert missing_reason["lease_version"] == 3
     assert "--status deferred" in missing_reason["next_action_command"]
     assert "--reason" in missing_reason["next_action_command"]
+
+
+@pytest.mark.skipif(
+    sys.platform not in {"darwin", "linux"},
+    reason="worktree lease fixture requires symlinks; Windows needs Developer Mode",
+)
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_cli_scoped_acquire_version_mismatch_preserves_write_scopes_worktree_and_ttl(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+) -> None:
+    if provider == "sqlite":
+        isolate_sqlite_runtime(tmp_path, monkeypatch)
+    project = (tmp_path / "project").resolve()
+    worktree = (tmp_path / "worker a").resolve()
+    runtime, registry = tmp_path / "runtime", tmp_path / "registry.json"
+
+    def git(*args: object) -> None:
+        subprocess.run(["git", *map(str, args)], capture_output=True, check=True)
+
+    git("init", project)
+    git(
+        "-C", project, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.com",
+        "commit", "--allow-empty", "-m", "fixture",
+    )
+    git("-C", project, "config", "remote.origin.url", "https://github.com/example/project.git")
+    git("-C", project, "worktree", "add", "-b", "worker-a", worktree)
+    (worktree / "src").mkdir(parents=True, exist_ok=True)
+    (worktree / "docs").mkdir(parents=True, exist_ok=True)
+
+    state = project / "state.md"
+    state.write_text("# Synthetic scoped lease retry\n\n## Agent Todo\n", encoding="utf-8")
+    registry.write_text(
+        json.dumps(
+            {
+                "common_runtime_root": str(runtime),
+                "goals": [
+                    {
+                        "id": "goal-scoped",
+                        "repo": str(project),
+                        "state_file": state.name,
+                        "coordination": {"registered_agents": ["agent-a", "agent-b"]},
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    from canonical_authority_fixture import initialize_canonical_authority
+    from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
+
+    todo_id = "todo_scoped_retry"
+    projection = build_todo_runtime_shadow_projection(
+        goal_id="goal-scoped",
+        handoff_mode="hard_lease",
+        leases=[],
+        todos=[
+            {
+                "schema_version": "todo_item_v0",
+                "todo_id": todo_id,
+                "role": "agent",
+                "status": "open",
+                "done": False,
+                "text": "Scoped worktree lease retry",
+                "archive_state": "active",
+                "source_section": "Agent Todo",
+                "index": 1,
+                "task_class": "advancement_task",
+                "claimed_by": "agent-a",
+                "task_repository": "git:github.com/example/project",
+                "required_write_scopes": ["src/**"],
+            }
+        ],
+    )
+    initialize_canonical_authority(runtime, "goal-scoped", projection, state_path=state, provider=provider)
+    state.unlink()
+
+    def cli(*args: str, ok: bool = True) -> dict:
+        completed = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "loopx.cli",
+                "--format",
+                "json",
+                "--registry",
+                str(registry),
+                "--runtime-root",
+                str(runtime),
+                *args,
+            ],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            timeout=45,
+        )
+        payload = json.loads(completed.stdout)
+        assert (completed.returncode == 0) is ok, (payload, completed.stderr)
+        return payload
+
+    def run_next_action(command: str) -> dict:
+        tokens = shlex.split(command)
+        assert tokens, command
+        completed = subprocess.run(
+            [sys.executable, "-m", "loopx.cli", *tokens[1:]],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            timeout=45,
+        )
+        assert completed.returncode == 0, completed.stdout + completed.stderr
+        return json.loads(completed.stdout)
+
+    # 1. Acquire a scoped + worktree-bound lease, then release it at version 1.
+    first = cli(
+        "task-lease", "acquire", "--goal-id", "goal-scoped", "--todo-id", todo_id,
+        "--owner", "agent-a", "--idempotency-key", "scoped-key-1",
+        "--write-scope", "src/**", "--write-scope", "docs/**",
+        "--write-worktree", str(worktree), "--ttl-seconds", "1200",
+        "--expected-version", "0",
+    )
+    assert first["lease"]["version"] == 1
+    assert first["lease"]["write_scopes"] == ["src/**", "docs/**"]
+    initial_workspace = first["lease"]["write_workspace"]
+
+    released = cli(
+        "task-lease", "release", "--goal-id", "goal-scoped", "--todo-id", todo_id,
+        "--owner", "agent-a", "--idempotency-key", "scoped-key-1",
+        "--expected-version", "1",
+    )
+    assert released["lease"]["status"] == "released"
+    assert released["lease"]["version"] == 1
+
+    # 2. Re-acquire with stale --expected-version 0, explicit scopes, worktree, and TTL.
+    stale_scoped = cli(
+        "task-lease", "acquire", "--goal-id", "goal-scoped", "--todo-id", todo_id,
+        "--owner", "agent-a", "--idempotency-key", "scoped-key-2",
+        "--write-scope", "src/**", "--write-scope", "docs/**",
+        "--write-worktree", str(worktree), "--ttl-seconds", "900",
+        "--expected-version", "0",
+        ok=False,
+    )
+    assert stale_scoped["ok"] is False
+    assert stale_scoped["error_code"] == "version_mismatch"
+    assert stale_scoped["lease_version"] == 1
+    assert stale_scoped["current_status"] == "open"
+    assert "scoped-key-1" not in json.dumps(stale_scoped)
+
+    # Readback before retry confirms the lease record was not mutated.
+    before_retry = cli("task-lease", "inspect", "--goal-id", "goal-scoped", "--todo-id", todo_id)
+    assert before_retry["lease"]["status"] == "released"
+    assert before_retry["lease"]["version"] == 1
+
+    retry_tokens = shlex.split(stale_scoped["next_action_command"])
+    assert "task-lease" in retry_tokens and "acquire" in retry_tokens
+    scopes = [
+        retry_tokens[idx + 1]
+        for idx, tok in enumerate(retry_tokens)
+        if tok == "--write-scope" and idx + 1 < len(retry_tokens)
+    ]
+    assert scopes == ["src/**", "docs/**"]
+    assert retry_tokens[retry_tokens.index("--write-worktree") + 1] == str(worktree)
+    assert retry_tokens[retry_tokens.index("--expected-version") + 1] == "1"
+    assert retry_tokens[retry_tokens.index("--ttl-seconds") + 1] == "900"
+    assert retry_tokens[retry_tokens.index("--idempotency-key") + 1] == "scoped-key-2"
+
+    # Executing the emitted next_action_command acquires version 2 with identical scopes, worktree, and TTL.
+    retried = run_next_action(stale_scoped["next_action_command"])
+    assert retried["ok"] is True
+    assert retried["lease"]["version"] == 2
+    assert retried["lease"]["write_scopes"] == ["src/**", "docs/**"]
+    assert retried["lease"]["acquire_ttl_seconds"] == 900
+    assert retried["lease"]["write_workspace"] == initial_workspace
+
+    # 3. Release version 2 and verify scoped acquire without --write-worktree preserves --write-scope too.
+    released2 = cli(
+        "task-lease", "release", "--goal-id", "goal-scoped", "--todo-id", todo_id,
+        "--owner", "agent-a", "--idempotency-key", "scoped-key-2",
+        "--expected-version", "2",
+    )
+    assert released2["lease"]["status"] == "released"
+
+    stale_no_wt = cli(
+        "task-lease", "acquire", "--goal-id", "goal-scoped", "--todo-id", todo_id,
+        "--owner", "agent-a", "--idempotency-key", "scoped-key-3",
+        "--write-scope", "src/**", "--expected-version", "0",
+        ok=False,
+    )
+    assert stale_no_wt["error_code"] == "version_mismatch"
+    assert stale_no_wt["lease_version"] == 2
+    retry_no_wt_tokens = shlex.split(stale_no_wt["next_action_command"])
+    assert "--write-worktree" not in retry_no_wt_tokens
+    assert retry_no_wt_tokens[retry_no_wt_tokens.index("--write-scope") + 1] == "src/**"
+    assert retry_no_wt_tokens[retry_no_wt_tokens.index("--expected-version") + 1] == "2"
+
+    retried_no_wt = run_next_action(stale_no_wt["next_action_command"])
+    assert retried_no_wt["ok"] is True
+    assert retried_no_wt["lease"]["version"] == 3
+    assert retried_no_wt["lease"]["write_scopes"] == ["src/**"]
+    assert "write_workspace" not in retried_no_wt["lease"]

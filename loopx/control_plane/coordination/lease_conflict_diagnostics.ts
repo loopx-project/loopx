@@ -12,6 +12,13 @@ export interface AuthoritativeLeaseConflictDiagnostics extends JsonObject {
   next_action_command: string;
 }
 
+export interface TaskLeaseAcquireRequestContext {
+  write_scopes: readonly string[];
+  write_worktree?: string | null;
+  write_workspace_bound?: boolean;
+  ttl_seconds?: number | null;
+}
+
 export interface LeaseConflictDiagnosticsInput {
   command: "todo_update" | "todo_claim" | "task_lease_acquire" | "task_lease_lifecycle";
   goal_id: string;
@@ -33,6 +40,7 @@ export interface LeaseConflictDiagnosticsInput {
   new_idempotency_key?: string | null;
   transfer_claim?: boolean;
   ttl_seconds?: number | null;
+  acquire_request_context?: TaskLeaseAcquireRequestContext | null;
   own_conflicting_todo_id?: string | null;
 }
 
@@ -43,6 +51,14 @@ function shellQuote(value: string): string {
 
 function shellJoin(args: readonly string[]): string {
   return args.map(shellQuote).join(" ");
+}
+
+function pushCliOption(args: string[], flag: string, value: string): void {
+  if (value.startsWith("-")) {
+    args.push(`${flag}=${value}`);
+  } else {
+    args.push(flag, value);
+  }
 }
 
 function nonEmptyString(value: unknown): string | null {
@@ -96,12 +112,41 @@ function buildNextActionCommand(
   }
 
   if (input.command === "task_lease_acquire") {
+    const requestContext = input.acquire_request_context;
+    const owner = nonEmptyString(input.owner);
+    const idempotencyKey = nonEmptyString(input.idempotency_key);
+    const writeScopes = requestContext && Array.isArray(requestContext.write_scopes)
+      && requestContext.write_scopes.every(
+        scope => typeof scope === "string" && scope.trim().length > 0 && scope.trim() === scope,
+      )
+      ? requestContext.write_scopes
+      : null;
+    const rawWorktreeProvided =
+      requestContext?.write_worktree !== undefined && requestContext?.write_worktree !== null;
+    const writeWorktree = requestContext ? nonEmptyString(requestContext.write_worktree) : null;
+    const invalidWorktreeValue = rawWorktreeProvided && writeWorktree === null;
+    const missingBoundWorktree = requestContext?.write_workspace_bound === true && writeWorktree === null;
+    const invalidWorktreeWithoutScopes =
+      writeWorktree !== null && (writeScopes === null || writeScopes.length === 0);
+    const ttlSeconds = requestContext?.ttl_seconds !== undefined
+      ? requestContext.ttl_seconds
+      : input.ttl_seconds;
+    const validTtl = ttlSeconds == null
+      || (typeof ttlSeconds === "number" && Number.isSafeInteger(ttlSeconds) && ttlSeconds > 0);
     if (reason_code === "version_mismatch" && leaseVersion !== null && !active &&
-        todo?.status === "open" && input.owner && input.idempotency_key) {
+        todo?.status === "open" && owner && idempotencyKey &&
+        writeScopes !== null && !invalidWorktreeValue && !missingBoundWorktree &&
+        !invalidWorktreeWithoutScopes && validTtl) {
       const args = ["loopx", "task-lease", "acquire", "--goal-id", goal_id, "--todo-id", todo_id,
-        "--owner", input.owner, "--idempotency-key", input.idempotency_key,
-        "--expected-version", String(leaseVersion)];
-      if (input.ttl_seconds != null) args.push("--ttl-seconds", String(input.ttl_seconds));
+        "--owner", owner, "--idempotency-key", idempotencyKey];
+      for (const scope of writeScopes) {
+        pushCliOption(args, "--write-scope", scope);
+      }
+      if (writeWorktree !== null) {
+        pushCliOption(args, "--write-worktree", writeWorktree);
+      }
+      args.push("--expected-version", String(leaseVersion));
+      if (ttlSeconds != null) args.push("--ttl-seconds", String(ttlSeconds));
       return shellJoin(args);
     }
     if (input.own_conflicting_todo_id) {

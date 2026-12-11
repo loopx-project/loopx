@@ -21,6 +21,7 @@ export interface CanonicalTaskLeaseAcquireInput {
   goal_id: string; todo_id: string; owner: string; idempotency_key: string;
   expected_version: number | null; ttl_seconds: number | null;
   write_workspace?: LeaseWorkspace | null;
+  write_worktree?: string | null;
   write_scopes: readonly string[]; registered_agents: readonly string[]; now: Date;
 }
 
@@ -85,6 +86,9 @@ export async function executeCanonicalTaskLeaseAcquire(store: AuthorityStore, ra
       "canonical lease authority is unavailable; restore the selected provider before retrying", {...head});
     const rawCurrentLease = indexCoordinationProjection(head.head, input.goal_id).leases.get(input.todo_id) ?? null;
     const rawTodo = indexCoordinationProjection(head.head, input.goal_id).todos.get(input.todo_id) ?? null;
+    const writeWorktree = typeof input.write_worktree === "string" && input.write_worktree.trim().length > 0
+      ? input.write_worktree
+      : null;
     const diagnostics = (code: string, ownConflictingTodoId?: string | null) =>
       authoritativeLeaseConflictDiagnostics({
         command: "task_lease_acquire",
@@ -98,6 +102,12 @@ export async function executeCanonicalTaskLeaseAcquire(store: AuthorityStore, ra
         owner: input.owner,
         idempotency_key: input.idempotency_key,
         ttl_seconds: input.ttl_seconds,
+        acquire_request_context: {
+          write_scopes: input.write_scopes,
+          write_worktree: writeWorktree,
+          write_workspace_bound: input.write_workspace != null,
+          ttl_seconds: input.ttl_seconds,
+        },
         own_conflicting_todo_id: ownConflictingTodoId,
       });
     const decision = decideTaskLeaseAcquire({handoff_mode: mode!, registered_agents: input.registered_agents,

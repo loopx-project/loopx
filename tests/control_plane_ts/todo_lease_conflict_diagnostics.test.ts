@@ -14,6 +14,7 @@ import {executeCoordinationTodoUpdate, type CoordinationTodoUpdateInput} from ".
 import {executeCoordinationTodoClaim} from "../../loopx/control_plane/coordination/todo_claim.ts";
 import {executeCanonicalTaskLeaseLifecycle} from "../../loopx/control_plane/coordination/task_lease_lifecycle.ts";
 import {executeCanonicalTaskLeaseAcquire} from "../../loopx/control_plane/coordination/task_lease_acquire.ts";
+import {authoritativeLeaseConflictDiagnostics} from "../../loopx/control_plane/coordination/lease_conflict_diagnostics.ts";
 import type {JsonObject} from "../../loopx/control_plane/effect_program.ts";
 
 const GOAL = "conflict-diagnostics";
@@ -244,4 +245,137 @@ for (const provider of ["file", "sqlite"] as const) {
     assert.ok(String(statusUnsupported.next_action_command).includes("--status deferred"));
     assert.ok(String(statusUnsupported.next_action_command).includes("--reason"));
   });
+
+  providerTest(`${provider}: stale scoped task-lease acquire preserves scopes/worktree/ttl or falls back to inspect when bound worktree path is unavailable`, async t => {
+    const {store, head} = await seedFixture(t, provider, {owner: "agent-a", leaseStatus: "released"});
+    const workspace = {
+      host: "a".repeat(64),
+      common_directory: "b".repeat(64),
+      worktree: "c".repeat(64),
+      repository: "git:github.com/example/project",
+    };
+
+    const scopedStale = await executeCanonicalTaskLeaseAcquire(store, {
+      goal_id: GOAL,
+      todo_id: TODO,
+      owner: "agent-a",
+      idempotency_key: "scoped-retry-key",
+      expected_version: 2,
+      ttl_seconds: 900,
+      write_scopes: ["loopx/control_plane/**", "tests/control_plane/**"],
+      write_worktree: "/tmp/loopx worker a",
+      write_workspace: workspace,
+      registered_agents: ["agent-a", "agent-b"],
+      now: NOW,
+    });
+    assert.equal(scopedStale.status, "failed");
+    assert.equal(scopedStale.reason_code, "version_mismatch");
+    assert.equal(scopedStale.lease_version, 4);
+    assert.equal(scopedStale.provider_revision, head.provider_revision);
+    assert.equal(
+      scopedStale.next_action_command,
+      "loopx task-lease acquire --goal-id conflict-diagnostics --todo-id todo_work "
+        + "--owner agent-a --idempotency-key scoped-retry-key "
+        + "--write-scope 'loopx/control_plane/**' --write-scope 'tests/control_plane/**' "
+        + "--write-worktree '/tmp/loopx worker a' --expected-version 4 --ttl-seconds 900",
+    );
+    assert.equal(JSON.stringify(scopedStale).includes("secret-holder-key"), false);
+
+    // When a bound write_workspace lacks its original CLI --write-worktree path,
+    // fail closed to read-only inspect instead of emitting an incomplete acquire.
+    const missingWorktreePath = await executeCanonicalTaskLeaseAcquire(store, {
+      goal_id: GOAL,
+      todo_id: TODO,
+      owner: "agent-a",
+      idempotency_key: "scoped-retry-key-no-path",
+      expected_version: 2,
+      ttl_seconds: 900,
+      write_scopes: ["loopx/control_plane/**"],
+      write_workspace: workspace,
+      registered_agents: ["agent-a", "agent-b"],
+      now: NOW,
+    });
+    assert.equal(missingWorktreePath.status, "failed");
+    assert.equal(missingWorktreePath.reason_code, "version_mismatch");
+    assert.equal(missingWorktreePath.lease_version, 4);
+    assert.equal(
+      missingWorktreePath.next_action_command,
+      "loopx task-lease inspect --goal-id conflict-diagnostics --todo-id todo_work",
+    );
+  });
 }
+
+test("authoritativeLeaseConflictDiagnostics falls back to read-only inspect when acquire request context is incomplete", () => {
+  const baseInput = {
+    command: "task_lease_acquire" as const,
+    goal_id: GOAL,
+    todo_id: TODO,
+    reason_code: "version_mismatch",
+    todo: {status: "open"},
+    lease: {
+      owner: "agent-a",
+      idempotency_key: "secret-holder-key",
+      version: 4,
+      status: "released",
+      expires_at: EXPIRES,
+    },
+    provider_revision: "rev-4",
+    now: NOW,
+    owner: "agent-a",
+    idempotency_key: "new-key",
+    ttl_seconds: 900,
+  };
+
+  // Omitted acquire_request_context must never synthesize an unscoped acquire.
+  const omitted = authoritativeLeaseConflictDiagnostics(baseInput);
+  assert.equal(
+    omitted.next_action_command,
+    "loopx task-lease inspect --goal-id conflict-diagnostics --todo-id todo_work",
+  );
+
+  // Bound worktree without path must also fall back to read-only inspect.
+  const boundWithoutPath = authoritativeLeaseConflictDiagnostics({
+    ...baseInput,
+    acquire_request_context: {
+      write_scopes: ["loopx/**"],
+      write_workspace_bound: true,
+      write_worktree: null,
+      ttl_seconds: 900,
+    },
+  });
+  assert.equal(
+    boundWithoutPath.next_action_command,
+    "loopx task-lease inspect --goal-id conflict-diagnostics --todo-id todo_work",
+  );
+
+  // Worktree path without scopes must fall back to read-only inspect.
+  const worktreeWithoutScopes = authoritativeLeaseConflictDiagnostics({
+    ...baseInput,
+    acquire_request_context: {
+      write_scopes: [],
+      write_worktree: "/tmp/worker-a",
+      ttl_seconds: 900,
+    },
+  });
+  assert.equal(
+    worktreeWithoutScopes.next_action_command,
+    "loopx task-lease inspect --goal-id conflict-diagnostics --todo-id todo_work",
+  );
+
+  // Dash-prefixed scope uses --write-scope=<value> so argparse does not misread it as a flag.
+  const dashPrefixed = authoritativeLeaseConflictDiagnostics({
+    ...baseInput,
+    acquire_request_context: {
+      write_scopes: ["-docs/**", "src/**"],
+      write_worktree: "/tmp/worker-a",
+      ttl_seconds: 900,
+    },
+  });
+  assert.equal(
+    dashPrefixed.next_action_command,
+    "loopx task-lease acquire --goal-id conflict-diagnostics --todo-id todo_work "
+      + "--owner agent-a --idempotency-key new-key "
+      + "'--write-scope=-docs/**' --write-scope 'src/**' "
+      + "--write-worktree /tmp/worker-a --expected-version 4 --ttl-seconds 900",
+  );
+});
