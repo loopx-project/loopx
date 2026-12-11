@@ -187,36 +187,22 @@ def _obligation_has_periodic_trigger(obligation: Mapping[str, Any] | None) -> bo
 
 
 def _open_runnable_advancement_count(
-    agent_todos: Mapping[str, Any] | None,
-    agent_todo_source_items: list[dict[str, Any]],
-    *,
-    agent_id: str,
-    authoritative_empty_known: bool = False,
+    agent_todos: Mapping[str, Any] | None, agent_todo_source_items: list[dict[str, Any]],
+    *, agent_id: str, authoritative_empty_known: bool = False,
 ) -> int | None:
-    total_count = int((agent_todos or {}).get("total_count") or 0)
-    if total_count == 0 and not agent_todo_source_items:
+    if int((agent_todos or {}).get("total_count") or 0) == 0 and not agent_todo_source_items:
         return 0 if authoritative_empty_known else None
-    count = 0
-    for item in agent_todo_source_items:
-        if not isinstance(item, Mapping):
-            continue
-        if item.get("done") is True:
-            continue
-        if str(item.get("status") or "open").strip().lower() != "open":
-            continue
-        if str(item.get("archive_state") or "active").strip().lower() == "archived":
-            continue
-        if not agent_scope_item_matches_agent_or_unclaimed(item, agent_id=agent_id):
-            continue
-        task_class = str(item.get("task_class") or "").strip().lower()
-        action_kind = str(item.get("action_kind") or "").strip().lower()
-        watch_only = item.get("watch_only") in (True, "true", "True")
-        if task_class == "continuous_monitor" or action_kind == "monitor" or watch_only:
-            continue
-        if item.get("resume_when") and item.get("resume_ready") is not True:
-            continue
-        count += 1
-    return count
+    return sum(
+        1 for item in agent_todo_source_items
+        if isinstance(item, Mapping) and item.get("done") is not True
+        and str(item.get("status") or "open").strip().lower() == "open"
+        and str(item.get("archive_state") or "active").strip().lower() != "archived"
+        and agent_scope_item_matches_agent_or_unclaimed(item, agent_id=agent_id)
+        and str(item.get("task_class") or "").strip().lower() != "continuous_monitor"
+        and str(item.get("action_kind") or "").strip().lower() != "monitor"
+        and item.get("watch_only") not in (True, "true", "True")
+        and not (item.get("resume_when") and item.get("resume_ready") is not True)
+    )
 
 
 def _unaccounted_overdue_ready_deferred_todo_ids(

@@ -224,6 +224,23 @@ Verify bounded supervisor peer-health wake.
     assert quiet_decision["effective_action"] == "monitor_quiet_skip"
     assert "supervised_peer_alerts" not in quiet_decision
 
+    # A successful peer writeback whose free-form classification mentions "writeback_failed"
+    # must NOT wake the supervisor out of monitor_quiet_skip.
+    recovered_status = json.loads(json.dumps(status_payload))
+    recovered_status["run_history"]["goals"][0]["latest_runs"] = [
+        {
+            "agent_id": PEER_ID,
+            "classification": "recovered_from_writeback_failed",
+            "delivery_outcome": "outcome_progress",
+        },
+    ]
+    still_quiet = build_quota_should_run(
+        recovered_status, goal_id=GOAL_ID, agent_id=SUPERVISOR_ID
+    )
+    assert still_quiet["should_run"] is False
+    assert still_quiet["effective_action"] == "monitor_quiet_skip"
+    assert "supervised_peer_alerts" not in still_quiet
+
     degraded_status = json.loads(json.dumps(status_payload))
     degraded_status["run_history"]["goals"][0]["latest_runs"] = [
         {"agent_id": PEER_ID, "classification": "quota_slot_spent"},

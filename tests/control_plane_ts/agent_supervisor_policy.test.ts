@@ -168,6 +168,14 @@ test("projectSupervisedPeerAlerts detects peer failure signals and enforces O(1)
     ]),
     null,
   );
+  // Free-form classification text on a successful writeback must never trigger failure alerts.
+  assert.equal(
+    projectSupervisedPeerAlerts(smallSupervisor, "supervisor-a", {}, [
+      {agent_id: "worker-1", classification: "recovered_from_writeback_failed", delivery_outcome: "outcome_progress"},
+      {agent_id: "worker-1", classification: "resolved_todo_lease_conflict", delivery_outcome: "outcome_progress"},
+    ]),
+    null,
+  );
 
   const consecutive = projectSupervisedPeerAlerts(smallSupervisor, "supervisor-a", {}, [
     {agent_id: "worker-1", classification: "quota_slot_spent"},

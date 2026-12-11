@@ -116,24 +116,16 @@ def build_supervisor_observation_packet(
 
 
 def project_supervised_peer_alerts(
-    *,
-    goal: Mapping[str, Any] | None,
-    current_agent_id: str | None,
-    status_payload: Mapping[str, Any],
-    latest_runs: list[dict[str, Any]] | tuple[dict[str, Any], ...],
+    *, goal: Mapping[str, Any] | None, current_agent_id: str | None,
+    status_payload: Mapping[str, Any], latest_runs: list[dict[str, Any]] | tuple[dict[str, Any], ...],
 ) -> dict[str, Any] | None:
     """Project O(1)-bounded health alerts for supervised peers of the current supervisor."""
-
-    if not current_agent_id:
-        return None
-    supervisor = peer_supervisor_for_goal(goal)
+    supervisor = peer_supervisor_for_goal(goal) if current_agent_id else None
     if not isinstance(supervisor, Mapping):
         return None
     result = _call_policy(
-        "project_supervised_peer_alerts",
-        supervisor=dict(supervisor),
-        current_agent_id=str(current_agent_id),
-        status_payload=_status_slice(status_payload),
+        "project_supervised_peer_alerts", supervisor=dict(supervisor),
+        current_agent_id=str(current_agent_id), status_payload=_status_slice(status_payload),
         latest_runs=[dict(run) for run in latest_runs if isinstance(run, Mapping)],
     ).get("result")
     return dict(result) if isinstance(result, Mapping) else None

@@ -27,13 +27,6 @@ const PEER_FAILURE_DELIVERY_OUTCOMES = new Set<string>([
   "writeback_failed",
   "blocked_failure",
 ]);
-const PEER_FAILURE_CLASSIFICATIONS = new Set<string>([
-  "writeback_failed",
-  "host_failure",
-  "turn_failed",
-  "todo_lease_conflict",
-  "blocked_writeback_failed",
-]);
 
 export const SUPERVISOR_DECISION_KINDS = ["observe", "inject", "handoff", "discard"] as const;
 export type SupervisorDecisionKind = (typeof SUPERVISOR_DECISION_KINDS)[number];
@@ -434,10 +427,6 @@ export function buildSupervisorObservationPacket(
 function peerRunFailureKind(run: JsonObject): string | null {
   const resultKind = pythonStrOrEmpty(run.result_kind).trim().toLowerCase();
   if (PEER_FAILURE_RESULT_KINDS.has(resultKind)) return resultKind;
-  const classification = pythonStrOrEmpty(run.classification).trim().toLowerCase();
-  if (PEER_FAILURE_CLASSIFICATIONS.has(classification)) return classification;
-  if (classification.includes("writeback_failed")) return "writeback_failed";
-  if (classification.includes("lease_conflict")) return "todo_lease_conflict";
   const deliveryOutcome = pythonStrOrEmpty(run.delivery_outcome).trim().toLowerCase();
   if (PEER_FAILURE_DELIVERY_OUTCOMES.has(deliveryOutcome)) return deliveryOutcome;
   const status = pythonStrOrEmpty(run.status).trim().toLowerCase();
