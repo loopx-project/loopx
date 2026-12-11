@@ -334,6 +334,37 @@ def heartbeat_admission_next_action_details(
     return {"admission_next_action_basis": basis}
 
 
+def _turn_admission_workspace_causality_update(
+    *,
+    todo_id: str | None,
+    selected_todo_at_admission: Mapping[str, object] | None,
+    observed_bound: bool,
+    effective_details: Mapping[str, object],
+) -> dict[str, object]:
+    """Resolve delivery-workspace causality fields to persist on Turn admission or non-delivery backfill."""
+    if (
+        todo_id is None
+        or not isinstance(selected_todo_at_admission, Mapping)
+        or selected_todo_at_admission.get("todo_id") != todo_id
+    ):
+        return {}
+    causality = build_delivery_workspace_causality(
+        selected_todo_at_admission,
+        source="selected_todo_contract",
+    )
+    if causality is None:
+        return {}
+    fields = delivery_workspace_causality_event_fields(causality)
+    if not observed_bound:
+        return fields
+    if (
+        fields.get("delivery_workspace_requirement") == "not_required"
+        and "delivery_workspace_requirement" not in effective_details
+    ):
+        return fields
+    return {}
+
+
 def ensure_turn_heartbeat_settlement_receipt(
     runtime_root: Path,
     identity: SettlementIdentity,
@@ -422,23 +453,11 @@ def ensure_turn_heartbeat_settlement_receipt(
         else:
             rebound_lease_fields = None
         preserved_details: dict[str, object] = {}
-        workspace_causality_fields: dict[str, object] = {}
-        if (
-            identity.todo_id is not None
-            and isinstance(selected_todo_at_admission, Mapping)
-            and selected_todo_at_admission.get("todo_id") == identity.todo_id
-        ):
-            admitted_causality = build_delivery_workspace_causality(
-                selected_todo_at_admission,
-                source="selected_todo_contract",
-            )
-            if admitted_causality is not None:
-                workspace_causality_fields = delivery_workspace_causality_event_fields(
-                    admitted_causality
-                )
-        causality_backfill_needed = bool(
-            workspace_causality_fields.get("delivery_workspace_requirement") == "not_required"
-            and "delivery_workspace_requirement" not in effective_details
+        causality_fields = _turn_admission_workspace_causality_update(
+            todo_id=identity.todo_id,
+            selected_todo_at_admission=selected_todo_at_admission,
+            observed_bound=observed is not None,
+            effective_details=effective_details,
         )
         if effective is not None:
             if observed is not None:
@@ -450,7 +469,7 @@ def ensure_turn_heartbeat_settlement_receipt(
                 binding_unchanged = (
                     lease_unchanged
                     and not dispatch_fields
-                    and not causality_backfill_needed
+                    and not causality_fields
                 )
                 if not semantic_replan_guard_scoped:
                     if binding_unchanged:
@@ -490,6 +509,7 @@ def ensure_turn_heartbeat_settlement_receipt(
         details = {
             **preserved_details,
             **dispatch_fields,
+            **causality_fields,
             "turn_instance_id": identity.turn_instance_id,
             "todo_id": str(identity.todo_id or ""),
             "replan_obligation_id": str(identity.replan_obligation_id or ""),
@@ -511,10 +531,6 @@ def ensure_turn_heartbeat_settlement_receipt(
             details.update(heartbeat_admission_next_action_details(
                 todo_id=identity.todo_id, agent_id=identity.agent_id, lane=agent_lane_at_admission,
             ))
-            if workspace_causality_fields:
-                details.update(workspace_causality_fields)
-        elif causality_backfill_needed:
-            details.update(workspace_causality_fields)
         if identity.todo_id is not None and (prepared_lease_required or task_lease_proof is not None):
             details["prepared_lease_required"] = True
         if rebound_lease_fields is not None:
