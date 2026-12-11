@@ -87,16 +87,78 @@ export interface SidebarModel {
   count: number;
 }
 
+const BARE_BRACE_TITLE_RE = /^[\s"'`]*[{}\[\]]+[\s"'`]*$/;
+const PROTOCOL_JSON_TITLE_RE = /^\s*\{\s*"(?:ok|schema_version|goal_id|goal|turn_instance_id|activation_token|registry_path|runtime_root|request_id|event_type|type)"\s*:/;
+
+function extractReadableProtocolTitle(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith('{')) return null;
+  try {
+    const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      const goal = parsed.goal && typeof parsed.goal === 'object' && !Array.isArray(parsed.goal)
+        ? (parsed.goal as Record<string, unknown>)
+        : null;
+      for (const candidate of [goal?.display_name, goal?.title, parsed.goal_title, parsed.display_name, parsed.title, parsed.objective, parsed.goal_id, goal?.id]) {
+        if (typeof candidate === 'string' && candidate.trim() && !/^loopx_[a-z0-9_]+_v\d+$/i.test(candidate.trim())) {
+          return candidate.replace(/\s+/g, ' ').trim().slice(0, 80);
+        }
+      }
+    }
+  } catch {
+    // Truncated JSON preview: fall back to targeted field extraction.
+  }
+  for (const key of ['goal_title', 'display_name', 'title', 'objective', 'goal_id', 'id']) {
+    const match = new RegExp(`"${key}"\\s*:\\s*"((?:\\\\.|[^"\\\\])+)"`).exec(trimmed);
+    if (!match) continue;
+    const rawVal = match[1]!;
+    if (/^loopx_[a-z0-9_]+_v\d+$/i.test(rawVal.trim())) continue;
+    try {
+      const decoded = (JSON.parse(`"${rawVal}"`) as string).replace(/\s+/g, ' ').trim();
+      if (decoded) return decoded.slice(0, 80);
+    } catch {
+      const clean = rawVal.replace(/\s+/g, ' ').trim();
+      if (clean) return clean.slice(0, 80);
+    }
+  }
+  return null;
+}
+
+/** Sanitize raw protocol JSON envelopes or lone `{` titles for sidebar display without losing normal user titles. */
+export function sanitizeSidebarTitle(
+  rawTitle: string,
+  opts?: { goalTitle?: string | null; goalId?: string | null; fallback?: string | null },
+): string {
+  const trimmed = (rawTitle ?? '').trim();
+  const dirty = !trimmed
+    || BARE_BRACE_TITLE_RE.test(trimmed)
+    || (trimmed.startsWith('{') && trimmed.includes('loopx_start_goal_guided_v0'))
+    || PROTOCOL_JSON_TITLE_RE.test(trimmed);
+  if (!dirty) return trimmed;
+  const goalTitle = opts?.goalTitle?.trim();
+  if (goalTitle && !BARE_BRACE_TITLE_RE.test(goalTitle) && !PROTOCOL_JSON_TITLE_RE.test(goalTitle)) return goalTitle;
+  const extracted = extractReadableProtocolTitle(trimmed);
+  if (extracted) return extracted;
+  const goalId = opts?.goalId?.trim();
+  if (goalId) return goalId;
+  return opts?.fallback?.trim() || trimmed;
+}
+
 /** A session that is not a thread yet, shaped as the list's rows: it mixes in by its time and
  *  its directory, and the row it becomes carries the session for importing on click. */
 export function externalThreadRow(session: ExternalSession): Thread {
   const at = session.updatedAt ?? '';
+  const folderFallback = session.cwd.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || session.cwd;
   return {
     id: `ext:${session.agent}:${session.sessionId}`,
     agent: session.agent,
     cwd: session.cwd,
     cwdReal: session.cwd,
-    title: session.title || session.cwd,
+    title: sanitizeSidebarTitle(session.title, {
+      goalTitle: session.loopx?.goalTitle,
+      goalId: session.loopx?.goalId,
+      fallback: folderFallback,
+    }),
     agentSessionId: null,
     status: 'idle',
     pinned: false,

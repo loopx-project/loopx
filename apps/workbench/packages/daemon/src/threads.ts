@@ -321,6 +321,8 @@ export interface AgentInfo {
   /** The account this instance runs as, when it is a linked second login (an email). */
   account?: string | null;
   available: boolean;
+  /** True when a companion desktop app is installed on this host even though the CLI binary is absent. */
+  externalApp?: boolean;
   unavailableReason?: string;
   streamBridgeEnabled?: boolean;
   /** How it can be signed in from the hub, when its adapter can start the CLI's login. */
@@ -570,6 +572,9 @@ export class ThreadManager {
         // adapter's own name, or the picker could not tell the two apart.
         const m = meta.get(id);
         const available = await a.available();
+        const externalApp = !available && typeof a.externalAppAvailable === 'function'
+          ? await a.externalAppAvailable().catch(() => false)
+          : false;
         return {
           id,
           label: a.label,
@@ -578,6 +583,7 @@ export class ThreadManager {
           ...(m?.account !== undefined ? { account: m.account } : {}),
           ...(m?.hidden !== undefined ? { hidden: m.hidden } : {}),
           available,
+          ...(externalApp ? { externalApp: true } : {}),
           ...(a.unavailableReason ? { unavailableReason: a.unavailableReason } : {}),
           ...(a.startLogin ? { login: 'wizard' as const } : a.loginCommand ? { login: 'terminal' as const } : {}),
           ...(m?.activeLogin ? { activeLogin: m.activeLogin } : {}),

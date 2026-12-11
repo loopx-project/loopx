@@ -1,5 +1,5 @@
 import { AgentLoginRecovery, needsAgentLogin } from './components/AgentLoginRecovery';
-import { AgentInstallRecovery } from './components/AgentInstallRecovery';
+import { AgentInstallRecovery, ExternalAppNotice, isExternalAppDrivenSession } from './components/AgentInstallRecovery';
 import { createPortal } from 'react-dom';
 import { GitPanel } from './components/GitPanel';
 import { SettingsPage, type SettingsGroup } from './components/SettingsPage';
@@ -1900,9 +1900,10 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   const activeAgentInfo = agents.find(agent => agent.id === activeAgent);
   const activeCliMissing = Boolean(activeAgentInfo?.capabilities.cliInstall &&
     (!activeAgentInfo.available || (missingCli?.api === api && missingCli.agent === activeAgent)));
+  const externalAppDriven = isExternalAppDrivenSession(selected, activeAgentInfo, activeInstallDraft);
   const installAgent = activeInstallDraft
     ? agents.find(agent => agent.id === activeInstallDraft.agent)
-    : activeCliMissing ? activeAgentInfo : undefined;
+    : activeCliMissing && !externalAppDriven ? activeAgentInfo : undefined;
   const commandsKey = `${activeAgent}\n${activeCwd}`;
   const activeCatalog = useRef({ api, agent: activeAgent, view });
   activeCatalog.current = { api, agent: activeAgent, view };
@@ -4559,6 +4560,10 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
 
         {demo && (showcase ? showcase.notice(selectedId, extWant) : <DemoBar compact={compact} onConnect={askToConnect} />)}
 
+        {view === 'thread' && externalAppDriven && activeAgentInfo?.capabilities.cliInstall && !('configuredExecutable' in activeAgentInfo.capabilities.cliInstall) && (
+          <ExternalAppNotice guide={activeAgentInfo.capabilities.cliInstall} />
+        )}
+
         {view === 'thread' && installAgent?.capabilities.cliInstall && <AgentInstallRecovery
           key={`${installAgent.id}:${hostId ?? 'local'}`} guide={installAgent.capabilities.cliInstall}
           prepared={Boolean(activeInstallDraft)} canSend={Boolean(activeAgent && activeAgentInfo?.available)}
@@ -4967,7 +4972,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
           sendDisabled={activeCliMissing || (activeInstallDraft !== null && !activeAgentInfo?.available) || controller.discovering || controller.unavailable || (controller.turn ? !controller.canSend : !selected && ((!draftCwd && (!draftScratch || draftMain)) || modelPreferences.status !== 'ready'))}
           sendLabel={controller.turn ? () => t('loopx.controller.send') : undefined}
           delivery={controller.delivery}
-          placeholder={controller.turn ? t(controller.canSend ? 'loopx.controller.placeholder' : 'loopx.controller.readOnly') : voice.state.active ? t('app.placeholder.continue') : onRouterThread && !running ? t('pet.threadPlaceholder') : demo ? t('app.placeholder.demo') : workMode === 'plan' && !running ? t('composerMenu.planOn') : writing && !running ? t('writing.placeholder') : selected ? (running ? t('sideChat.queuePlaceholder') : selectedMainGoalId ? t('mainConv.continueLoop') : t('app.placeholder.continue')) : draftMain ? t('mainConv.draftPlaceholder') : draftScratch ? t('app.placeholder.scratch') : t('app.placeholder.startIn', folderName(draftCwd))}
+          placeholder={controller.turn ? t(controller.canSend ? 'loopx.controller.placeholder' : 'loopx.controller.readOnly') : externalAppDriven && activeAgentInfo?.capabilities.cliInstall && !('configuredExecutable' in activeAgentInfo.capabilities.cliInstall) ? t('agentInstall.externalAppPlaceholder', activeAgentInfo.capabilities.cliInstall.name) : voice.state.active ? t('app.placeholder.continue') : onRouterThread && !running ? t('pet.threadPlaceholder') : demo ? t('app.placeholder.demo') : workMode === 'plan' && !running ? t('composerMenu.planOn') : writing && !running ? t('writing.placeholder') : selected ? (running ? t('sideChat.queuePlaceholder') : selectedMainGoalId ? t('mainConv.continueLoop') : t('app.placeholder.continue')) : draftMain ? t('mainConv.draftPlaceholder') : draftScratch ? t('app.placeholder.scratch') : t('app.placeholder.startIn', folderName(draftCwd))}
           onSend={controller.turn ? async (text, images, mentions, videos = [], _created, refs, identity) => {
             try {
               if (images.length || mentions?.length || videos.length || refs?.length) throw new Error(t('loopx.controller.textOnly'));

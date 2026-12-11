@@ -483,6 +483,8 @@ export interface AgentAdapter {
   sessionLocation?(agentSessionId: string | null, cwd: string): Promise<{
     configDir: string;
     sessionPath: string | null;
+    /** Which front end owns the store where this session lives (`app` vs `cli`), when known. */
+    origin?: 'app' | 'cli' | null;
     /** Account-scoped command, to run in the thread's working directory. */
     resumeCommand?: string;
     /** Alternate host session ids this adapter registers in Core bindings (e.g. path-digested keys). */
@@ -490,6 +492,8 @@ export interface AgentAdapter {
     /** Durable host-bridge Goal clue discovered alongside the session file. */
     loopxGoalHint?: { goalId: string; kind: 'bootstrap' | 'activation' } | null;
   }>;
+  /** True when a companion desktop app is installed on this host even if the CLI binary is absent. */
+  externalAppAvailable?(): Promise<boolean>;
   /**
    * Copies a session file of another instance of the same agent (another account) into this
    * instance's own store, under a new id, and returns that id. The copy resumes here with the whole

@@ -1231,6 +1231,8 @@ export const ja: Messages = {
   'agentLogin.noModels': '利用可能なモデルがまだありません。ネイティブクライアントを確認してから再試行してください。',
   'agentInstall.missing': (name: string) => `このホストに ${name} が見つかりません`,
   'agentInstall.history': '履歴は引き続き閲覧できます。会話を続けるには CLI をインストールしてください。',
+  'agentInstall.externalAppDriven': (name: string) => `外部 Antigravity App によって実行中 — 履歴をリアルタイム同期しています。Workbench から直接返信するには ${name} CLI をインストールしてください。`,
+  'agentInstall.externalAppPlaceholder': (name: string) => `外部 Antigravity App で実行中（履歴同期のみ）。直接送信するには ${name} CLI をインストールしてください`,
   'agentInstall.prepared': '送信前に下書きのインストール依頼を確認できます。',
   'agentInstall.noAgent': '利用できるエージェントがありません。コマンドをこのホストのターミナルにコピーしてください。',
   'agentInstall.fill': '入力欄に入れる',

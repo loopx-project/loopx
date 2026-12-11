@@ -1,8 +1,37 @@
 import { useState } from 'react';
-import type { AgentInfo } from '../api';
+import type { AgentInfo, Thread } from '../api';
 import { t } from '../i18n';
 
 export type CliInstall = NonNullable<AgentInfo['capabilities']['cliInstall']>;
+
+/**
+ * True when the currently open conversation is driven externally by Antigravity desktop App
+ * (for example via its built-in language_server + Core binding on macOS) rather than failing to
+ * find a required local CLI binary. New drafts and broken custom executable paths keep the full
+ * CLI installation/recovery banner so real CLI-missing limits are never hidden.
+ */
+export function isExternalAppDrivenSession(
+  thread: Pick<Thread, 'agent' | 'origin' | 'loopx' | 'loopxInfo'> | null | undefined,
+  agent: Pick<AgentInfo, 'id' | 'adapter' | 'available' | 'externalApp' | 'capabilities'> | undefined,
+  activeInstallDraft: unknown,
+): boolean {
+  if (!thread || activeInstallDraft || !agent || agent.available) return false;
+  const guide = agent.capabilities.cliInstall;
+  if (!guide || 'configuredExecutable' in guide) return false;
+  const isAgy = agent.adapter === 'agy' || agent.id === 'agy' || thread.agent === 'agy';
+  if (!isAgy) return false;
+  if (thread.origin === 'app') return true;
+  if (agent.externalApp) return true;
+  const basis = thread.loopx?.basis ?? thread.loopxInfo?.basis;
+  return basis === 'core';
+}
+
+export function ExternalAppNotice({ guide }: { guide: Extract<CliInstall, { docs: string }> }) {
+  return <div className="notice-row" role="status">
+    <span>{t('agentInstall.externalAppDriven', guide.name)}</span>
+    <a className="notice-act" href={guide.docs} target="_blank" rel="noreferrer">{t('agentInstall.guide')}</a>
+  </div>;
+}
 
 export function AgentInstallRecovery({ guide, prepared, canSend, onFill, onRetry }: {
   guide: CliInstall;

@@ -1558,6 +1558,8 @@ export interface AgentInfo {
   /** The login this instance runs as, when it is a linked account (an email). */
   account?: string | null;
   available: boolean;
+  /** True when a companion desktop app is installed on this host even though the CLI binary is absent. */
+  externalApp?: boolean;
   unavailableReason?: string;
   /** How it can be signed in from the hub, when its adapter can start the CLI's login. */
   login?: 'terminal' | 'wizard';

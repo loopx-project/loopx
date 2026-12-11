@@ -1233,6 +1233,8 @@ export const en: Messages = {
   'agentLogin.noModels': 'No models are available yet. Check the native client and retry.',
   'agentInstall.missing': (name: string) => `${name} is missing on this host`,
   'agentInstall.history': 'History is still available. Install the CLI to continue the conversation.',
+  'agentInstall.externalAppDriven': (name: string) => `Driven by external Antigravity App — history syncs live here. Install the ${name} CLI to reply directly from Workbench.`,
+  'agentInstall.externalAppPlaceholder': (name: string) => `Driven by external Antigravity App (live history sync); install the ${name} CLI to send from here`,
   'agentInstall.prepared': 'Review the installation request in the draft before sending it.',
   'agentInstall.noAgent': 'No agent is available. Copy the commands into a terminal on this host.',
   'agentInstall.fill': 'Fill composer',
