@@ -1438,7 +1438,8 @@ async function fenceClose(
 function canonicalLifecycleEnvelope(request: CanonicalLifecycleRequest, result: JsonObject): JsonObject {
   const evidence = Object.fromEntries(["source_authority", "decision_read_from_provider", "legacy_fallback_used",
     "provider_revision", "cursor", "current_provider_revision", "current_cursor", "handoff_mode",
-    "operation_id", "recovery", "commit_status", "receipt_status", "expected_version", "actual_version", "todo_status", "claimed_by", "excluded_agents"].filter(key => result[key] !== undefined)
+    "operation_id", "recovery", "commit_status", "receipt_status", "expected_version", "actual_version", "todo_status", "claimed_by", "excluded_agents",
+    "todo_id", "current_status", "lease_owner", "lease_version", "lease_expires_at", "next_action_command"].filter(key => result[key] !== undefined)
     .map(key => [key, result[key]]));
   if (result.status === "applied" || result.status === "no_change" || result.status === "replayed" || result.status === "recovered") {
     const replayed = result.status === "replayed" || result.status === "recovered";

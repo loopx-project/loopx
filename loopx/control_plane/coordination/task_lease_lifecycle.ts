@@ -1,3 +1,4 @@
+import {authoritativeLeaseConflictDiagnostics} from "./lease_conflict_diagnostics.ts";
 import {canonicalTaskLease, canonicalLeaseTodoFact} from "./task_lease_state.ts";
 /** Lease mutations share one canonical revision, decision and durable receipt.
  * Providers own persistence only; replay never grants current execution rights. */
@@ -47,8 +48,8 @@ export async function executeCanonicalTaskLeaseLifecycle(store: AuthorityStore, 
   beforeCommit?: (lease: JsonObject | null) => Promise<void>): Promise<JsonObject> {
   const contract = CONTRACTS[raw.operation];
   if (!contract) throw new AuthorityStoreProtocolError("unsupported canonical lease operation");
-  const failed = (code: string, reason: string): JsonObject & {schema_version: string} =>
-    ({schema_version: contract.result, status: "failed", changed: false, reason_code: code, reason, failure_stage: "validation"});
+  const failed = (code: string, reason: string, detail: JsonObject = {}): JsonObject & {schema_version: string} =>
+    ({schema_version: contract.result, status: "failed", changed: false, reason_code: code, reason, failure_stage: "validation", ...detail});
   let input: CanonicalTaskLeaseLifecycleInput;
   let command: TaskLeaseLifecycleDecisionCommand;
   try {
@@ -151,13 +152,31 @@ export async function executeCanonicalTaskLeaseLifecycle(store: AuthorityStore, 
     const excluded = todo?.excluded_agents ?? [];
     if (!Array.isArray(excluded) || excluded.some(value => typeof value !== "string")) return failed("invalid_coordination_projection", "Todo exclusions must be strings");
     const mode = requireStringLiteral(head.head.handoff_mode ?? "legacy", HANDOFF_MODES, "canonical handoff_mode");
+    const diagnostics = (code: string) => authoritativeLeaseConflictDiagnostics({
+      command: "task_lease_lifecycle",
+      goal_id: input.goal_id,
+      todo_id: input.todo_id,
+      reason_code: code,
+      todo,
+      lease: rawLease,
+      provider_revision: head.provider_revision,
+      now: input.now,
+      lifecycle_operation: input.operation,
+      owner: input.owner,
+      idempotency_key: input.idempotency_key,
+      new_owner: command.new_owner,
+      new_idempotency_key: command.new_idempotency_key,
+      transfer_claim: input.transfer_claim,
+      ttl_seconds: input.ttl_seconds,
+    });
     if (input.required_handoff_mode !== undefined && mode !== input.required_handoff_mode) {
-      return failed("lease_handoff_mode_mismatch", "Current handoff mode does not satisfy the lease's admission constraint");
+      return failed("lease_handoff_mode_mismatch", "Current handoff mode does not satisfy the lease's admission constraint",
+        diagnostics("lease_handoff_mode_mismatch"));
     }
     const claim = planLeaseClaimTransfer({requested: input.transfer_claim === true, handoff_mode: mode,
       todo, owner: input.owner, new_owner: command.new_owner, registered_agents: input.registered_agents,
       updated_at: utcIsoformat(input.now)});
-    if (claim.status === "rejected") return failed(claim.code, `canonical claim transfer rejected: ${claim.code}`);
+    if (claim.status === "rejected") return failed(claim.code, `canonical claim transfer rejected: ${claim.code}`, diagnostics(claim.code));
     const decision = decideTaskLeaseLifecycle({handoff_mode: mode, registered_agents: input.registered_agents,
       todo: canonicalLeaseTodoFact(claim.todo),
       lease: lease ? {present: true, active: leaseIsActive(lease, input.now), status: String(lease.status),
@@ -166,17 +185,23 @@ export async function executeCanonicalTaskLeaseLifecycle(store: AuthorityStore, 
         ...(lease.write_repository == null ? {} : {write_repository: String(lease.write_repository)}), acquire_ttl_seconds: null} : null,
       command});
     if (decision.outcome === "rejected" || decision.outcome === "conflict") {
-      return {...failed(decision.code, decision.code === "handoff_mode_retired"
+      const actualVersion = leaseVersion(lease);
+      const reason = decision.code === "handoff_mode_retired"
         ? "Legacy ownership cannot renew or transfer execution; release retained leases and review handoff-mode plan-migration/migrate."
+        : decision.code === "version_mismatch"
+          ? `Lease version mismatch: expected ${input.expected_version}, actual authoritative version is ${actualVersion}${lease ? ` (holder=${lease.owner}, expires_at=${lease.expires_at})` : ""}`
         : decision.code === "lease_cas_mismatch"
-          ? "lease owner or idempotency key mismatch; retain the original execution owner and key for this lease generation"
-        : `canonical task lease ${input.operation} rejected: ${decision.code}`),
-        handoff_mode: mode, expected_version: input.expected_version, actual_version: leaseVersion(lease),
+          ? `lease owner or idempotency key mismatch${lease ? ` (holder=${lease.owner}, version=${actualVersion}, expires_at=${lease.expires_at})` : ""}; retain the original execution owner and key for this lease generation`
+        : decision.code === "owner_conflicts_with_claim" && lease
+          ? `canonical task lease ${input.operation} rejected: ${decision.code} (active holder=${lease.owner}, version=${actualVersion}, expires_at=${lease.expires_at})`
+        : `canonical task lease ${input.operation} rejected: ${decision.code}`;
+      return {...failed(decision.code, reason, diagnostics(decision.code)),
+        handoff_mode: mode, expected_version: input.expected_version, actual_version: actualVersion,
         ...(todo ? {todo_status: todo.status, claimed_by: todo.claimed_by ?? null, excluded_agents: excluded} : {})};
     }
     if (input.operation !== "release") {
       const dependency = todoExecutionDependencyRejection(index.todos, input.todo_id, input.now);
-      if (dependency !== null) return failed(dependency.code, dependency.reason);
+      if (dependency !== null) return failed(dependency.code, dependency.reason, diagnostics(dependency.code));
     }
     const changed = decision.outcome === "apply";
     const next = changed && lease ? materializeTaskLeaseLifecycle(lease, command, decision, input.now) : lease;
@@ -202,8 +227,38 @@ export async function executeCanonicalTaskLeaseLifecycle(store: AuthorityStore, 
   }
   try {
     const result = await receipt.commit(store, commit);
-    return ["applied", "no_change", "replayed", "recovered"].includes(String(result.status))
-      ? currentDependencyProof(result) : {...result, failure_stage: "durable_writeback"};
+    if (["applied", "no_change", "replayed", "recovered"].includes(String(result.status))) {
+      return currentDependencyProof(result);
+    }
+    let conflictDiagnostics: JsonObject = {};
+    if (result.status === "conflict") {
+      try {
+        const reloaded = await store.loadAuthority();
+        if (reloaded.status === "loaded") {
+          const reloadedIndex = indexCoordinationProjection(reloaded.head, input.goal_id);
+          conflictDiagnostics = authoritativeLeaseConflictDiagnostics({
+            command: "task_lease_lifecycle",
+            goal_id: input.goal_id,
+            todo_id: input.todo_id,
+            reason_code: String(result.reason_code ?? result.conflict_kind ?? "version_mismatch"),
+            todo: reloadedIndex.todos.get(input.todo_id),
+            lease: reloadedIndex.leases.get(input.todo_id),
+            provider_revision: reloaded.provider_revision,
+            now: input.now,
+            lifecycle_operation: input.operation,
+            owner: input.owner,
+            idempotency_key: input.idempotency_key,
+            new_owner: command.new_owner,
+            new_idempotency_key: command.new_idempotency_key,
+            transfer_claim: input.transfer_claim,
+            ttl_seconds: input.ttl_seconds,
+          });
+        }
+      } catch {
+        // Keep the conflict result even if reload fails.
+      }
+    }
+    return {...result, ...conflictDiagnostics, failure_stage: "durable_writeback"};
   } catch {
     return {schema_version: contract.result, status: "ambiguous", changed: false,
       reason_code: "canonical_lease_recovery_required", reason: "lease response is uncertain; recover the same operation",

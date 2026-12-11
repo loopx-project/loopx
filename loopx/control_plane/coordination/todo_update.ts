@@ -1,3 +1,4 @@
+import {authoritativeLeaseConflictDiagnostics} from "./lease_conflict_diagnostics.ts";
 import {withFileMutationLock} from "../effect_runtime_io.ts";
 import {isRegistryGoalActive} from "../scheduler/heartbeat_commit.ts";
 import {ClaimWorkspaceMismatch, claimExecutionProof, maintainClaimExecution, type ClaimWorkspaceObserver} from "./claim_execution.ts";
@@ -218,27 +219,104 @@ export async function executeCoordinationTodoUpdate(
   }
   if (input.expected_provider_revision !== undefined &&
       input.expected_provider_revision !== head.provider_revision) {
-    return rejection("provider_revision_mismatch", "Current revision changed; inspect again before continuing");
+    let todo: JsonObject | undefined;
+    let lease: JsonObject | undefined;
+    try {
+      const projection = indexCoordinationProjection(head.head, input.goal_id);
+      todo = projection.todos.get(input.todo_id);
+      lease = projection.leases.get(input.todo_id);
+    } catch {
+      // Malformed projections still report the revision mismatch cleanly.
+    }
+    return {
+      ...rejection(
+        "provider_revision_mismatch",
+        `Current revision changed (expected ${input.expected_provider_revision}, current ${head.provider_revision}); inspect or retry with current provider_revision`,
+      ),
+      ...authoritativeLeaseConflictDiagnostics({
+        command: "todo_update",
+        goal_id: input.goal_id,
+        todo_id: input.todo_id,
+        reason_code: "provider_revision_mismatch",
+        todo,
+        lease,
+        provider_revision: head.provider_revision,
+        now: input.now,
+        actor_agent_id: input.actor_agent_id,
+        lease_idempotency_key: input.lease_idempotency_key,
+        planning_intent: input.planning_intent,
+      }),
+    };
   }
 
   const target = loadUpdateTarget(head.head, input);
   if (isFailure(target)) return target;
+  const currentLease = target.leases.get(input.todo_id);
   const claimReference = input.claim_operation_id;
   if (claimReference !== undefined) {
     try { input = {...input, ...await claimExecutionProof(store, head.head, input, claimReference, observeWorkspace), claim_operation_id: undefined}; }
     catch (error) {
-      if (error instanceof ClaimWorkspaceMismatch) return rejection(LEASE_WORKSPACE_DIVERGENCE.code, error.message);
+      if (error instanceof ClaimWorkspaceMismatch) {
+        return {
+          ...rejection(LEASE_WORKSPACE_DIVERGENCE.code, error.message),
+          ...authoritativeLeaseConflictDiagnostics({
+            command: "todo_update",
+            goal_id: input.goal_id,
+            todo_id: input.todo_id,
+            reason_code: LEASE_WORKSPACE_DIVERGENCE.code,
+            todo: target.todo,
+            lease: currentLease,
+            provider_revision: head.provider_revision,
+            now: input.now,
+            actor_agent_id: input.actor_agent_id,
+            planning_intent: input.planning_intent,
+          }),
+        };
+      }
       const recovery = await claimExecutionRecovery(store, {...input, claim_operation_id: claimReference,
         caller_expected_provider_revision: input.expected_provider_revision,
         expected_provider_revision: head.provider_revision}, "update", error, authoritySourcesCurrent, observeWorkspace);
-      return {...rejection("claim_execution_unavailable", error instanceof Error ? error.message : "Original task claim unavailable"),
-        ...(recovery === undefined ? {} : {handoff_mode: head.head.handoff_mode, recovery})};
+      return {
+        ...rejection("claim_execution_unavailable", error instanceof Error ? error.message : "Original task claim unavailable"),
+        ...(recovery === undefined ? {} : {handoff_mode: head.head.handoff_mode, recovery}),
+        ...authoritativeLeaseConflictDiagnostics({
+          command: "todo_update",
+          goal_id: input.goal_id,
+          todo_id: input.todo_id,
+          reason_code: "claim_execution_unavailable",
+          todo: target.todo,
+          lease: currentLease,
+          provider_revision: head.provider_revision,
+          now: input.now,
+          actor_agent_id: input.actor_agent_id,
+          planning_intent: input.planning_intent,
+          recovery,
+        }),
+      };
     }
   }
   const rejected = todoUpdateAdmissionRejection(head.head, target.todo, target.leases, input);
-  if (rejected !== null) return {...rejection(rejected.code, rejected.reason),
-    ...(rejected.handoff_mode === undefined ? {} : {handoff_mode: rejected.handoff_mode}),
-    ...(rejected.recovery === undefined ? {} : {recovery: rejected.recovery})};
+  if (rejected !== null) {
+    return {
+      ...rejection(rejected.code, rejected.reason),
+      ...(rejected.handoff_mode === undefined ? {} : {handoff_mode: rejected.handoff_mode}),
+      ...(rejected.recovery === undefined ? {} : {recovery: rejected.recovery}),
+      ...authoritativeLeaseConflictDiagnostics({
+        command: "todo_update",
+        goal_id: input.goal_id,
+        todo_id: input.todo_id,
+        reason_code: rejected.code,
+        todo: target.todo,
+        lease: currentLease,
+        provider_revision: head.provider_revision,
+        now: input.now,
+        actor_agent_id: input.actor_agent_id,
+        lease_idempotency_key: input.lease_idempotency_key,
+        planning_intent: input.planning_intent,
+        recovery: rejected.recovery,
+      }),
+    };
+  }
   let normalizedInput: NormalizedCoordinationTodoUpdateInput;
   let prepared: ReturnType<typeof prepareUpdatedTodo>;
   try {
@@ -378,8 +456,42 @@ export async function executeCoordinationTodoUpdate(
     ...deferredTransition,
     ...workRequirementsTransition,
     ...(blockedCycle?.transition == null ? {} : {blocked_lifecycle_transition: blockedCycle.transition})}];
+  const commitResult = async (): Promise<CoordinationTodoUpdateResult> => {
+    const result = await receipt.commit(store, commit);
+    if (result.status !== "conflict") return result;
+    let latestTodo: JsonObject | undefined = target.todo;
+    let latestLease: JsonObject | undefined = currentLease;
+    let latestRevision: string = head.provider_revision;
+    try {
+      const reloaded = await store.loadAuthority();
+      if (reloaded.status === "loaded") {
+        latestRevision = reloaded.provider_revision;
+        const projection = indexCoordinationProjection(reloaded.head, input.goal_id);
+        latestTodo = projection.todos.get(input.todo_id);
+        latestLease = projection.leases.get(input.todo_id);
+      }
+    } catch {
+      // Keep the conflict result even if reload fails.
+    }
+    return {
+      ...result,
+      ...authoritativeLeaseConflictDiagnostics({
+        command: "todo_update",
+        goal_id: input.goal_id,
+        todo_id: input.todo_id,
+        reason_code: String(result.reason_code ?? result.conflict_kind ?? "provider_revision_mismatch"),
+        todo: latestTodo,
+        lease: latestLease,
+        provider_revision: latestRevision,
+        now: input.now,
+        actor_agent_id: input.actor_agent_id,
+        lease_idempotency_key: input.lease_idempotency_key,
+        planning_intent: input.planning_intent,
+      }),
+    };
+  };
   if (input.active_goal_registry_path === undefined) {
-    return receipt.commit(store, commit);
+    return await commitResult();
   }
   const activeGoalRegistryPath = input.active_goal_registry_path;
   return await withFileMutationLock(activeGoalRegistryPath, async () => {
@@ -387,6 +499,6 @@ export async function executeCoordinationTodoUpdate(
     if (!(await isRegistryGoalActive(activeGoalRegistryPath, input.goal_id))) {
       return rejection("goal_stopped", "Goal is stopped; cannot mutate Todo");
     }
-    return await receipt.commit(store, commit);
+    return await commitResult();
   });
 }

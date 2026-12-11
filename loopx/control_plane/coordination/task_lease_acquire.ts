@@ -1,3 +1,4 @@
+import {authoritativeLeaseConflictDiagnostics} from "./lease_conflict_diagnostics.ts";
 import {leaseWorkspace, sameLeaseWorkspace, type LeaseWorkspace} from "../work_items/task_lease_workspace.ts";
 /** A lease acquisition is one full-head admission/CAS with a retained receipt.
  * Unlike historical maintenance replay, success here must supply current proof. */
@@ -82,6 +83,23 @@ export async function executeCanonicalTaskLeaseAcquire(store: AuthorityStore, ra
     const {head, facts, mode} = acquisitionFacts(observation.authority, input);
     if (head.status !== "loaded" || facts === null) return failed("canonical_lease_authority_unavailable",
       "canonical lease authority is unavailable; restore the selected provider before retrying", {...head});
+    const rawCurrentLease = indexCoordinationProjection(head.head, input.goal_id).leases.get(input.todo_id) ?? null;
+    const rawTodo = indexCoordinationProjection(head.head, input.goal_id).todos.get(input.todo_id) ?? null;
+    const diagnostics = (code: string, ownConflictingTodoId?: string | null) =>
+      authoritativeLeaseConflictDiagnostics({
+        command: "task_lease_acquire",
+        goal_id: input.goal_id,
+        todo_id: input.todo_id,
+        reason_code: code,
+        todo: rawTodo,
+        lease: rawCurrentLease,
+        provider_revision: head.provider_revision,
+        now: input.now,
+        owner: input.owner,
+        idempotency_key: input.idempotency_key,
+        ttl_seconds: input.ttl_seconds,
+        own_conflicting_todo_id: ownConflictingTodoId,
+      });
     const decision = decideTaskLeaseAcquire({handoff_mode: mode!, registered_agents: input.registered_agents,
       ...facts, command: input});
     if (decision.outcome === "rejected" || decision.outcome === "conflict") {
@@ -114,27 +132,35 @@ export async function executeCanonicalTaskLeaseAcquire(store: AuthorityStore, ra
         },
         ...(foreignConflictCount > 0 ? {foreign_conflict_count: foreignConflictCount} : {}),
       };
-      return failed(decision.code, decision.code === "handoff_mode_retired"
+      const actualVersion = leaseVersion(facts.current);
+      const conflictReason = decision.code === "handoff_mode_retired"
         ? "Legacy ownership cannot grant new execution; release retained leases and review handoff-mode plan-migration/migrate before acquiring again."
-        : `canonical task lease acquire rejected: ${decision.code}`, {
+        : decision.code === "version_mismatch"
+          ? `Lease version mismatch: expected ${input.expected_version}, current authoritative version is ${actualVersion}`
+          : decision.code === "todo_lease_conflict" && facts.current
+            ? `Todo ${input.todo_id} is actively leased by '${facts.current.owner}' (v${actualVersion}, expires_at=${facts.current.expires_at})`
+            : `canonical task lease acquire rejected: ${decision.code}`;
+      return failed(decision.code, conflictReason, {
         ...(decision.code === "workspace_lease_conflict" ? {recommended_action:
           "Use an independent Git worktree and acquire with --write-worktree, or release your conflicting lease; two active leases cannot share one physical checkout. Never take over a foreign lease."} : {}),
-        handoff_mode: mode, expected_version: input.expected_version, actual_version: leaseVersion(facts.current),
+        handoff_mode: mode, expected_version: input.expected_version, actual_version: actualVersion,
         ...(facts.todo ? {todo_status: facts.todo.status, claimed_by: facts.todo.claimed_by, excluded_agents: [...facts.todo.excluded_agents]} : {}),
         ...ownConflictRecovery,
-        ...(conflictLeases.length ? {conflicts: conflictLeases} : {})});
+        ...(conflictLeases.length ? {conflicts: conflictLeases} : {}),
+        ...diagnostics(decision.code, ownConflict ? String(ownConflict.todo_id) : null)});
     }
     const objective = decision.outcome === "apply" ? goalObjectiveWorkGuard(head.head, input.owner) : null;
-    if (objective !== null) return failed(String(objective.reason_code), String(objective.reason), {goal_objective_guard: objective});
+    if (objective !== null) return failed(String(objective.reason_code), String(objective.reason),
+      {goal_objective_guard: objective, ...diagnostics(String(objective.reason_code))});
     const acceptance = acceptanceWorkGuard(head.head, input.goal_id, input.todo_id);
     if (acceptance !== null && !acceptance.allowed) {
       return failed(String(acceptance.reason_code), `${String(acceptance.reason)} Inspect Goal acceptance and ask the owner to configure or rebind this Todo.`,
-        {goal_acceptance_guard: acceptance});
+        {goal_acceptance_guard: acceptance, ...diagnostics(String(acceptance.reason_code))});
     }
     const dependency = todoExecutionDependencyRejection(
       indexCoordinationProjection(head.head, input.goal_id).todos, input.todo_id, input.now);
     if (dependency !== null) return failed(dependency.code, dependency.reason,
-      {resume_condition: dependency.condition});
+      {resume_condition: dependency.condition, ...diagnostics(dependency.code)});
     const changed = decision.outcome === "apply";
     const lease = changed ? materializeTaskLeaseAcquire(input, input, decision, input.now) : facts.current;
     if (!lease) throw new AuthorityStoreProtocolError("accepted acquire lacks a lease");
