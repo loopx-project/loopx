@@ -1,13 +1,15 @@
-import type { JsonObject, JsonValue } from "../../effect_program.ts";
+import type { JsonObject } from "../../runtime_decode.ts";
 import { EffectRuntimeRequestError } from "../../effect_runtime_errors.ts";
 import { jsonObject, requireJsonObject } from "../../runtime_decode.ts";
+
+type JsonValue = unknown;
 
 export const AUTONOMOUS_REPLAN_OBLIGATION_SCHEMA_VERSION = "autonomous_replan_obligation_v0";
 export const FRONTIER_EXHAUSTED_MONITOR_TRIGGER = "frontier_exhausted_monitor_lane";
 export const TODO_SUCCESSION_GAP_TRIGGER = "completed_advancement_without_successor";
 export const VISION_ACCEPTANCE_GAP_TRIGGER = "vision_acceptance_gap";
 export const LONG_TODO_CHAIN_TRIGGER = "long_todo_chain";
-export const MONITOR_NO_CHANGE_STREAK_THRESHOLD = 2;
+export const MONITOR_NO_CHANGE_STREAK_THRESHOLD = 5;
 export const TODO_LIFECYCLE_SETTLEMENT_RESOLUTION_MODE = "todo_lifecycle_settlement";
 
 const GOAL_ACCEPTANCE_HOLD_TRIGGERS: ReadonlySet<string> = new Set([
@@ -472,12 +474,18 @@ export function buildGoalFrontierRuleObligationSpec(value: unknown): JsonObject 
       input.monitor_no_change_trigger,
       "monitor_no_change_trigger",
     );
+    const triggerThreshold =
+      typeof trigger.threshold === "number" &&
+      Number.isInteger(trigger.threshold) &&
+      trigger.threshold >= 1
+        ? trigger.threshold
+        : MONITOR_NO_CHANGE_STREAK_THRESHOLD;
     return {
       kind: "spec",
       spec: buildFrontierObligationSpec({
         agent_id: agentId,
         include_agent_id: true,
-        stall_threshold: MONITOR_NO_CHANGE_STREAK_THRESHOLD,
+        stall_threshold: triggerThreshold,
         trigger_count: 1,
         triggers: [trigger],
         guidance_actions: [

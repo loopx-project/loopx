@@ -84,4 +84,18 @@ test("buildGoalFrontierRuleObligationSpec builds typed specs for deriving rules 
     () => buildGoalFrontierRuleObligationSpec({ rule: "not_monitor_only" }),
     EffectRuntimeRequestError,
   );
+
+  const monitorStreak = buildGoalFrontierRuleObligationSpec({
+    rule: "monitor_no_change_streak",
+    agent_id: "worker",
+    monitor_no_change_trigger: {
+      kind: "monitor_no_change_streak",
+      todo_id: "mon_1",
+      threshold: 5,
+      no_change_streak: 5,
+    },
+  });
+  const mSpec = monitorStreak.spec as Record<string, unknown>;
+  assert.equal(mSpec.stall_threshold, 5);
+  assert.equal((mSpec.triggers as Record<string, unknown>[])[0].threshold, 5);
 });

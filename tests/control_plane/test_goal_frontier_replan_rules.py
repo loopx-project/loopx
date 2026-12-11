@@ -1094,3 +1094,38 @@ def test_lifecycle_review_identity_binds_todo_and_original_completion_not_displa
     assert original == identity("todo_original", "original-completion", "Changed display wording")
     assert original != identity("todo_other", "original-completion")
     assert original != identity("todo_original", "later-completion")
+
+
+def test_monitor_no_change_streak_uses_consistent_threshold_five() -> None:
+    monitor = {
+        "todo_id": "todo_mon_streak",
+        "status": "open",
+        "task_class": "continuous_monitor",
+        "claimed_by": "current-agent",
+        "target_key": "bounded-monitor",
+        "consecutive_no_change": 5,
+    }
+    obligation = derive_goal_frontier_replan_obligation_from_summaries(
+        user_todo_summary={"open_count": 0},
+        agent_todo_summary={
+            "open_count": 1,
+            "claimed_advancement_open_count": 0,
+            "current_agent_claimed_advancement_count": 0,
+            "unclaimed_priority_open_items": [],
+            "executable_backlog_items": [],
+            "claim_scope": {"other_agent_claimed_items": []},
+            "monitor_open_items": [monitor],
+            "monitor_due_count": 0,
+            "monitor_schedule_gap_count": 0,
+        },
+        work_lane_contract={
+            "lane": "continuous_monitor",
+            "must_attempt_work": False,
+        },
+        agent_id="current-agent",
+        existing_replan_obligation=None,
+    )
+    assert obligation is not None
+    assert obligation["triggers"][0]["kind"] == "monitor_no_change_streak"
+    assert obligation["triggers"][0]["threshold"] == 5
+    assert obligation["stall_threshold"] == 5
