@@ -431,14 +431,18 @@ function parseLastOutputExitCode(outputText: string): number {
 
 const TERMINAL_SUCCESS_TOOL_STATUSES = new Set(['completed', 'succeeded', 'ok', 'success']);
 const TERMINAL_FAILURE_TOOL_STATUSES = new Set(['failed', 'error', 'cancelled', 'canceled', 'timed_out', 'timeout']);
+const IN_PROGRESS_TOOL_STATUSES = new Set(['in_progress', 'running', 'pending', 'scheduled']);
 
 /**
  * Outcome-first tool classification shared across `timeline`, `locate`, `search`, and `readSlice`.
  * Authoritative structured execution outcomes (`explicitExitCode` or terminal `status` such as
- * `'completed'` / `'failed'`) always determine `exitCode` and `isFailure`; stdout diagnostic/exit
- * hints are used to infer failure ONLY when structured execution outcome is absent/non-terminal.
+ * `'completed'` / `'failed'`) always determine `exitCode` and `isFailure`. Still-running tools
+ * (`!ended` with `in_progress`/`running`/`pending`) defer failure attribution until their matching
+ * terminal event; stdout diagnostic/exit hints infer failure ONLY when structured execution outcome
+ * is absent on a finalized/untyped tool event.
  */
 function classifyToolOutcome(params: {
+  ended?: boolean;
   explicitExitCode?: number;
   status?: string;
   parsedOutputExitCode: number;
@@ -481,6 +485,14 @@ function classifyToolOutcome(params: {
       exitCode: 0,
       isFailure: false,
       hasAuthoritativeOutcome: true,
+    };
+  }
+
+  if (!params.ended && IN_PROGRESS_TOOL_STATUSES.has(normStatus)) {
+    return {
+      exitCode: 0,
+      isFailure: false,
+      hasAuthoritativeOutcome: false,
     };
   }
 
@@ -530,6 +542,7 @@ function parseToolCommand(data: Record<string, unknown>): string {
 const ASSISTANT_STREAM_BLOCK_SIZE = 4096;
 const ASSISTANT_TRIMMED_PREVIEW_CAP = 2048;
 const MAX_SAVED_ANCHOR_BLOCKS = 16;
+const MAX_OPEN_TOOLS_PER_TURN = 64;
 
 interface SavedAssistantBlock {
   index: number;
@@ -596,7 +609,7 @@ interface FoldedTurnAccumulator {
   toolNames: string[];
   maxExitCode: number;
   hasError: boolean;
-  pendingTool: PendingToolState | null;
+  openTools: PendingToolState[];
   isClosed: boolean;
 }
 
@@ -852,7 +865,7 @@ function createTurnAccumulator(turnId: string, turnIndex: number, startSeq: numb
     toolNames: [],
     maxExitCode: 0,
     hasError: false,
-    pendingTool: null,
+    openTools: [],
     isClosed: false,
   };
 }
@@ -1003,7 +1016,7 @@ function flushPendingToolIntoAccumulator(acc: FoldedTurnAccumulator, state: Pend
 
 function normalizeDeserializedAccumulator(raw: Record<string, unknown>): FoldedTurnAccumulator | null {
   if (typeof raw.turnId !== 'string' || typeof raw.turnIndex !== 'number') return null;
-  const acc = raw as unknown as FoldedTurnAccumulator;
+  const acc = raw as unknown as FoldedTurnAccumulator & { pendingTool?: PendingToolState | StoredEvent | null };
   if (!acc.assistant || typeof acc.assistant !== 'object') {
     acc.assistant = createAssistantStreamState();
     if (typeof raw.assistantText === 'string' && raw.assistantText) {
@@ -1015,10 +1028,26 @@ function normalizeDeserializedAccumulator(raw: Record<string, unknown>): FoldedT
     acc.assistant.pendingAnchorBlockIndex ??= null;
   }
   acc.pendingReplay ??= null;
-  if (acc.pendingTool && typeof acc.pendingTool === 'object' && 'data' in (acc.pendingTool as unknown as Record<string, unknown>)) {
-    acc.pendingTool = mergeToolEventIntoPendingState(null, acc.pendingTool as unknown as StoredEvent);
+  if (!Array.isArray(acc.openTools)) {
+    acc.openTools = [];
+    if (acc.pendingTool && typeof acc.pendingTool === 'object') {
+      const legacy =
+        'data' in (acc.pendingTool as unknown as Record<string, unknown>)
+          ? mergeToolEventIntoPendingState(null, acc.pendingTool as StoredEvent)
+          : (acc.pendingTool as PendingToolState);
+      acc.openTools.push(legacy);
+    }
   }
+  delete acc.pendingTool;
   return acc;
+}
+
+function pushOpenToolBounded(acc: FoldedTurnAccumulator, state: PendingToolState): void {
+  acc.openTools.push(state);
+  while (acc.openTools.length > MAX_OPEN_TOOLS_PER_TURN) {
+    const evicted = acc.openTools.shift()!;
+    flushPendingToolIntoAccumulator(acc, evicted);
+  }
 }
 
 function foldEventIntoAccumulator(acc: FoldedTurnAccumulator, ev: StoredEvent): void {
@@ -1030,26 +1059,39 @@ function foldEventIntoAccumulator(acc: FoldedTurnAccumulator, ev: StoredEvent): 
   }
 
   const isToolLifecycle = ev.type === 'tool.start' || ev.type === 'tool.update' || ev.type === 'tool.end';
-  const continues =
-    isToolLifecycle &&
-    ev.type !== 'tool.start' &&
-    acc.pendingTool !== null &&
-    !acc.pendingTool.ended &&
-    acc.pendingTool.turnId === ev.turnId &&
-    typeof ev.data.id === 'string' &&
-    ev.data.id.length > 0 &&
-    acc.pendingTool.id === ev.data.id;
-
-  if (continues) {
-    acc.pendingTool = mergeToolEventIntoPendingState(acc.pendingTool, ev);
-    return;
-  }
-  if (acc.pendingTool !== null) {
-    flushPendingToolIntoAccumulator(acc, acc.pendingTool);
-    acc.pendingTool = null;
-  }
   if (isToolLifecycle) {
-    acc.pendingTool = mergeToolEventIntoPendingState(null, ev);
+    const toolId = typeof ev.data.id === 'string' && ev.data.id ? ev.data.id : null;
+    if (toolId !== null) {
+      const idx = acc.openTools.findIndex((t) => !t.ended && t.id === toolId);
+      if (ev.type === 'tool.start') {
+        if (idx >= 0) {
+          const [prev] = acc.openTools.splice(idx, 1);
+          if (prev) flushPendingToolIntoAccumulator(acc, prev);
+        }
+        pushOpenToolBounded(acc, mergeToolEventIntoPendingState(null, ev));
+        acc.lastToolRef = `${acc.turnId}:tool:${toolId}`;
+        return;
+      }
+      if (ev.type === 'tool.update') {
+        if (idx >= 0) {
+          acc.openTools[idx] = mergeToolEventIntoPendingState(acc.openTools[idx]!, ev);
+        } else {
+          pushOpenToolBounded(acc, mergeToolEventIntoPendingState(null, ev));
+        }
+        acc.lastToolRef = `${acc.turnId}:tool:${toolId}`;
+        return;
+      }
+      // ev.type === 'tool.end': merge with matching open tool (if any) and finalize now.
+      if (idx >= 0) {
+        const [prev] = acc.openTools.splice(idx, 1);
+        flushPendingToolIntoAccumulator(acc, mergeToolEventIntoPendingState(prev!, ev));
+      } else {
+        flushPendingToolIntoAccumulator(acc, mergeToolEventIntoPendingState(null, ev));
+      }
+      return;
+    }
+
+    flushPendingToolIntoAccumulator(acc, mergeToolEventIntoPendingState(null, ev));
     return;
   }
 
@@ -1104,12 +1146,12 @@ function finalizeTurnAccumulator(
     errorSigs: [...sourceAcc.errorSigs],
     touchedFiles: [...sourceAcc.touchedFiles],
     toolNames: [...sourceAcc.toolNames],
-    pendingTool: sourceAcc.pendingTool,
+    openTools: [...sourceAcc.openTools],
   };
-  if (acc.pendingTool !== null) {
-    flushPendingToolIntoAccumulator(acc, acc.pendingTool);
-    acc.pendingTool = null;
+  for (const openTool of acc.openTools) {
+    flushPendingToolIntoAccumulator(acc, openTool);
   }
+  acc.openTools = [];
 
   const redactionSet = new Set<RedactionCategory>();
   const collectRedaction = (r: { text: string; redactions: RedactionCategory[] }) => {
@@ -1485,10 +1527,6 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
 
       if (ev.type === 'message.replace') {
         markAssistantAnchorBoundary(acc.assistant);
-        if (acc.pendingTool !== null) {
-          flushPendingToolIntoAccumulator(acc, acc.pendingTool);
-          acc.pendingTool = null;
-        }
         const replaceOutcome = tryReplaceAssistantStream(acc.assistant, ev.data, ev.seq);
         if (replaceOutcome.kind === 'needs_replay') {
           const resolved = this.resolveMidBlockReplace(threadId, acc, ev, replaceOutcome.firstBlockIdx);
@@ -2155,55 +2193,80 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
       };
     }
 
-    const rawEntries: Array<{ event_kind: SessionEventKind; text: string }> = [];
+    const rawEntries: Array<{ event_kind: SessionEventKind; text: string } | null> = [];
     let assistantText = '';
     const redactions = new Set<RedactionCategory>();
 
     const toolTargetId = opts.eventRef.includes(':tool:') ? opts.eventRef.split(':tool:')[1] : null;
     let isClosed = false;
-    let pendingSliceTool: { state: PendingToolState; output: string } | null = null;
-    const flushSliceTool = () => {
-      if (!pendingSliceTool) return;
-      const { state, output } = pendingSliceTool;
-      pendingSliceTool = null;
+    const openSliceTools = new Map<string, { state: PendingToolState; output: string; entryIndex: number }>();
+
+    const materializeSliceTool = (
+      state: PendingToolState,
+      output: string,
+    ): { event_kind: SessionEventKind; text: string } | null => {
       const tid = state.id || `seq_${state.seq}`;
-      if (toolTargetId && tid !== toolTargetId) return;
+      if (toolTargetId && tid !== toolTargetId) return null;
       const name = String(state.name ?? state.kind ?? state.title ?? 'tool').trim();
       const cmd = state.command ?? '';
       const outcome = classifyToolOutcome(state);
       const kind: SessionEventKind = outcome.isFailure ? 'tool_error' : 'tool_call';
-      rawEntries.push({
+      return {
         event_kind: kind,
         text: [`[${name}${cmd ? ` ${cmd}` : ''} exit=${outcome.exitCode}]`, output].filter(Boolean).join('\n'),
-      });
+      };
     };
 
     for (const ev of rawEvents) {
       if (ev.type === 'reasoning.delta') continue; // Never expose internal reasoning deltas.
 
       const isToolLifecycle = ev.type === 'tool.start' || ev.type === 'tool.update' || ev.type === 'tool.end';
-      const continues =
-        isToolLifecycle &&
-        ev.type !== 'tool.start' &&
-        pendingSliceTool !== null &&
-        !pendingSliceTool.state.ended &&
-        pendingSliceTool.state.turnId === ev.turnId &&
-        typeof ev.data.id === 'string' &&
-        ev.data.id.length > 0 &&
-        pendingSliceTool.state.id === ev.data.id;
-
-      if (continues) {
-        pendingSliceTool!.state = mergeToolEventIntoPendingState(pendingSliceTool!.state, ev);
-        const said = toolText(ev.data.output, ev.data.content);
-        if (said) pendingSliceTool!.output = said;
-        continue;
-      }
-      flushSliceTool();
       if (isToolLifecycle) {
-        pendingSliceTool = {
-          state: mergeToolEventIntoPendingState(null, ev),
-          output: toolText(ev.data.output, ev.data.content),
-        };
+        const toolId = typeof ev.data.id === 'string' && ev.data.id ? ev.data.id : null;
+        if (toolId !== null) {
+          const existing = openSliceTools.get(toolId);
+          if (ev.type === 'tool.start') {
+            if (existing) {
+              rawEntries[existing.entryIndex] = materializeSliceTool(existing.state, existing.output);
+              openSliceTools.delete(toolId);
+            }
+            const entryIndex = rawEntries.length;
+            rawEntries.push(null);
+            openSliceTools.set(toolId, {
+              state: mergeToolEventIntoPendingState(null, ev),
+              output: toolText(ev.data.output, ev.data.content),
+              entryIndex,
+            });
+            continue;
+          }
+          if (ev.type === 'tool.update') {
+            if (existing) {
+              existing.state = mergeToolEventIntoPendingState(existing.state, ev);
+              const said = toolText(ev.data.output, ev.data.content);
+              if (said) existing.output = said;
+            } else {
+              const entryIndex = rawEntries.length;
+              rawEntries.push(null);
+              openSliceTools.set(toolId, {
+                state: mergeToolEventIntoPendingState(null, ev),
+                output: toolText(ev.data.output, ev.data.content),
+                entryIndex,
+              });
+            }
+            continue;
+          }
+          // ev.type === 'tool.end'
+          if (existing) {
+            const finalState = mergeToolEventIntoPendingState(existing.state, ev);
+            const said = toolText(ev.data.output, ev.data.content);
+            rawEntries[existing.entryIndex] = materializeSliceTool(finalState, said || existing.output);
+            openSliceTools.delete(toolId);
+          } else {
+            rawEntries.push(materializeSliceTool(mergeToolEventIntoPendingState(null, ev), toolText(ev.data.output, ev.data.content)));
+          }
+          continue;
+        }
+        rawEntries.push(materializeSliceTool(mergeToolEventIntoPendingState(null, ev), toolText(ev.data.output, ev.data.content)));
         continue;
       }
 
@@ -2218,24 +2281,24 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
       } else if (ev.type === 'turn.error') {
         rawEntries.push({ event_kind: 'tool_error', text: String(ev.data.message ?? 'turn.error') });
       } else if (ev.type.startsWith('tool.')) {
-        pendingSliceTool = {
-          state: mergeToolEventIntoPendingState(null, ev),
-          output: toolText(ev.data.output, ev.data.content),
-        };
-        flushSliceTool();
+        rawEntries.push(materializeSliceTool(mergeToolEventIntoPendingState(null, ev), toolText(ev.data.output, ev.data.content)));
       }
     }
-    flushSliceTool();
+    for (const open of openSliceTools.values()) {
+      rawEntries[open.entryIndex] = materializeSliceTool(open.state, open.output);
+    }
     if (assistantText.trim()) {
       rawEntries.push({ event_kind: 'assistant_summary', text: assistantText.trim() });
     }
 
     // Flatten with per-entry redaction, then apply bounded window [offset, offset + maxChars).
-    const redactedEntries = rawEntries.map((entry) => {
-      const safe = redactRetrievalText(entry.text);
-      for (const r of safe.redactions) redactions.add(r);
-      return { event_kind: entry.event_kind, text: safe.text };
-    });
+    const redactedEntries = rawEntries
+      .filter((entry): entry is { event_kind: SessionEventKind; text: string } => entry !== null)
+      .map((entry) => {
+        const safe = redactRetrievalText(entry.text);
+        for (const r of safe.redactions) redactions.add(r);
+        return { event_kind: entry.event_kind, text: safe.text };
+      });
     const totalChars = redactedEntries.reduce((acc, e) => acc + e.text.length, 0);
     const offset = Math.max(0, Math.min(opts.offset, totalChars));
     let remaining = opts.maxChars;

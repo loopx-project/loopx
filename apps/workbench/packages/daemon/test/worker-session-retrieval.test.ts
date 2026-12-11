@@ -1584,3 +1584,223 @@ test('Codex commandExecution mapping keeps successful *Error source-code searche
     await h.close();
   }
 });
+
+test('live timeline queries during interleaved Codex tool lifecycles match cold rebuild after terminal tool.end events', async () => {
+  const h = makeStoreHarness();
+  try {
+    createThreadRow(h.store, 'lead-1', h.cwd, 'Lead');
+    createThreadRow(h.store, 'worker-interleaved', h.cwd, 'interleaved-worker');
+
+    const histLogPath = join(h.cwd, 'interleaved-prev.log');
+    writeFileSync(
+      histLogPath,
+      [
+        '[1/3] checking artifacts ... ok',
+        'ERROR: InterleavedHistoricalError_901 from prior run',
+        'Process exited with code 2',
+        '(exit 2)',
+      ].join('\n') + '\n',
+      'utf8',
+    );
+    const { stdout: catStdout } = await execFileAsync('cat', [histLogPath], { encoding: 'utf8' });
+    const { stdout: echoStdout } = await execFileAsync('echo', ['ready_901'], { encoding: 'utf8' });
+
+    h.store.saveHubSetting(WORKER_SESSION_RETRIEVAL_SETTING_KEY, { enabled: true });
+    h.store.saveCoordination(
+      'lead-1',
+      JSON.stringify({
+        rootId: 'lead-1',
+        paused: false,
+        directories: [h.cwd],
+        agents: ['pi'],
+        members: [{ id: 'worker-interleaved', name: 'interleaved-worker' }],
+        deliveries: [],
+      }),
+    );
+
+    const coord = new CoordinationManager(h.store, h.manager, h.socket);
+    const localServer = coordinationServer(coord);
+    const cliSocket = join(h.dir, 'ipc', 'interleaved-cli.sock');
+    await listenPrivate(localServer, cliSocket);
+
+    try {
+      const env = { ...process.env, ...coord.environment('lead-1'), LOOPX_WORKBENCH_TEAM_SOCKET: cliSocket, LOOPX_NODE_BIN: process.execPath };
+      const runCli = async (args: string[]) => {
+        const { stdout } = await execFileAsync(cliBin, args, { env, encoding: 'utf8' });
+        return JSON.parse(stdout) as WorkerSessionRetrievalResponse;
+      };
+
+      // Turn 1: Two concurrent successful tools (`cat` streaming historical error + `echo` starting before `cat` finishes).
+      h.store.appendEvent('worker-interleaved', 'turn-interleaved-ok', 'turn.started', {
+        text: 'Read saved log and run echo in parallel',
+        userOrigin: 'person',
+      });
+      const catStart = mapCodexItemStart({ type: 'commandExecution', id: 'cmd-cat-1', command: 'cat interleaved-prev.log', cwd: h.cwd })!;
+      const echoStart = mapCodexItemStart({ type: 'commandExecution', id: 'cmd-echo-1', command: 'echo ready_901', cwd: h.cwd })!;
+      h.store.appendEvent('worker-interleaved', 'turn-interleaved-ok', catStart.type, catStart.data);
+      h.store.appendEvent('worker-interleaved', 'turn-interleaved-ok', 'tool.update', {
+        id: 'cmd-cat-1',
+        status: 'in_progress',
+        output: catStdout,
+      });
+      h.store.appendEvent('worker-interleaved', 'turn-interleaved-ok', echoStart.type, echoStart.data);
+
+      // Mid-turn live query while BOTH tools are still `in_progress`!
+      const liveTimeline = await runCli(['session', 'timeline', 'interleaved-worker', '--limit', '10', '--execute']);
+      assert.equal(liveTimeline.context.timeline?.[0]?.turn_id, 'turn-interleaved-ok');
+      assert.equal(liveTimeline.context.timeline?.[0]?.status, 'running');
+      assert.equal(liveTimeline.context.timeline?.[0]?.has_error, false);
+      assert.equal(liveTimeline.context.timeline?.[0]?.event_kind, 'tool_call');
+
+      // Provisional diagnostic lines are searchable mid-turn without attributing a failure or exit_code=2.
+      const liveTextHit = await runCli(['session', 'search', 'interleaved-worker', '--query', 'InterleavedHistoricalError_901', '--execute']);
+      assert.equal(liveTextHit.context.hits?.[0]?.turn_id, 'turn-interleaved-ok');
+      assert.equal(liveTextHit.context.hits?.[0]?.event_kind, 'tool_call');
+
+      const liveExit2 = await runCli(['session', 'search', 'interleaved-worker', '--exit-code', '2', '--execute']);
+      assert.equal(liveExit2.receipt.status, 'empty');
+      assert.equal(liveExit2.receipt.result_count, 0);
+
+      // Now both tools complete cleanly (out-of-order: `echo` finishes first, then `cat`), followed by `turn.done`.
+      const echoEnd = mapCodexItemEnd({
+        type: 'commandExecution',
+        id: 'cmd-echo-1',
+        status: 'completed',
+        exitCode: 0,
+        aggregatedOutput: echoStdout,
+      })!;
+      const catEnd = mapCodexItemEnd({
+        type: 'commandExecution',
+        id: 'cmd-cat-1',
+        status: 'completed',
+        exitCode: 0,
+        aggregatedOutput: catStdout,
+      })!;
+      h.store.appendEvent('worker-interleaved', 'turn-interleaved-ok', echoEnd.type, echoEnd.data);
+      h.store.appendEvent('worker-interleaved', 'turn-interleaved-ok', catEnd.type, catEnd.data);
+      h.store.appendEvent('worker-interleaved', 'turn-interleaved-ok', 'message.delta', {
+        text: 'Read saved build log and confirmed echo ready_901.',
+      });
+      h.store.appendEvent('worker-interleaved', 'turn-interleaved-ok', 'turn.done', { stopReason: 'end_turn' });
+
+      // Turn 2: Mixed interleaved tools (`cat` succeeds with historical error, sibling `npm test` fails with exitCode=2).
+      h.store.appendEvent('worker-interleaved', 'turn-interleaved-mixed', 'turn.started', {
+        text: 'Inspect log while running integration check',
+        userOrigin: 'person',
+      });
+      const catStart2 = mapCodexItemStart({ type: 'commandExecution', id: 'cmd-cat-2', command: 'cat interleaved-prev.log', cwd: h.cwd })!;
+      const failStart2 = mapCodexItemStart({ type: 'commandExecution', id: 'cmd-fail-2', command: 'npm test', cwd: h.cwd })!;
+      h.store.appendEvent('worker-interleaved', 'turn-interleaved-mixed', catStart2.type, catStart2.data);
+      h.store.appendEvent('worker-interleaved', 'turn-interleaved-mixed', 'tool.update', {
+        id: 'cmd-cat-2',
+        status: 'in_progress',
+        output: catStdout,
+      });
+      h.store.appendEvent('worker-interleaved', 'turn-interleaved-mixed', failStart2.type, failStart2.data);
+
+      // Mid-turn live query on Turn 2 as well.
+      const liveTimeline2 = await runCli(['session', 'timeline', 'interleaved-worker', '--limit', '10', '--execute']);
+      const liveByTurn2 = new Map((liveTimeline2.context.timeline ?? []).map((item) => [item.turn_id, item]));
+      assert.equal(liveByTurn2.get('turn-interleaved-ok')?.status, 'completed');
+      assert.equal(liveByTurn2.get('turn-interleaved-ok')?.has_error, false);
+      assert.equal(liveByTurn2.get('turn-interleaved-mixed')?.status, 'running');
+      assert.equal(liveByTurn2.get('turn-interleaved-mixed')?.has_error, false);
+
+      const catEnd2 = mapCodexItemEnd({
+        type: 'commandExecution',
+        id: 'cmd-cat-2',
+        status: 'completed',
+        exitCode: 0,
+        aggregatedOutput: catStdout,
+      })!;
+      const failEnd2 = mapCodexItemEnd({
+        type: 'commandExecution',
+        id: 'cmd-fail-2',
+        status: 'failed',
+        exitCode: 2,
+        aggregatedOutput: 'AssertionError: InterleavedRealFailure_902',
+      })!;
+      h.store.appendEvent('worker-interleaved', 'turn-interleaved-mixed', catEnd2.type, catEnd2.data);
+      h.store.appendEvent('worker-interleaved', 'turn-interleaved-mixed', failEnd2.type, failEnd2.data);
+      h.store.appendEvent('worker-interleaved', 'turn-interleaved-mixed', 'message.delta', {
+        text: 'Integration check failed with InterleavedRealFailure_902.',
+      });
+      h.store.appendEvent('worker-interleaved', 'turn-interleaved-mixed', 'turn.done', { stopReason: 'end_turn' });
+
+      // Snapshot post-completion incremental outputs + SQLite rows.
+      const captureSnapshot = async () => {
+        const timeline = await runCli(['session', 'timeline', 'interleaved-worker', '--limit', '10', '--execute']);
+        const exit2 = await runCli(['session', 'search', 'interleaved-worker', '--exit-code', '2', '--execute']);
+        const histText = await runCli(['session', 'search', 'interleaved-worker', '--query', 'InterleavedHistoricalError_901', '--execute']);
+        const catSlice = await runCli([
+          'session',
+          'read-slice',
+          'interleaved-worker',
+          '--event-ref',
+          'turn-interleaved-ok:tool:cmd-cat-1',
+          '--execute',
+        ]);
+        const failSlice = await runCli([
+          'session',
+          'read-slice',
+          'interleaved-worker',
+          '--event-ref',
+          'turn-interleaved-mixed:tool:cmd-fail-2',
+          '--execute',
+        ]);
+        const dbRows = h.store.db
+          .prepare(
+            `SELECT turn_id, has_error, max_exit_code, tool_names, assistant_conclusion, error_signature
+             FROM worker_session_retrieval_turns
+             WHERE thread_id = ?
+             ORDER BY turn_index ASC`,
+          )
+          .all('worker-interleaved');
+        return { timeline: timeline.context.timeline, exit2: exit2.context.hits, histText: histText.context.hits, catSlice: catSlice.context.slice, failSlice: failSlice.context.slice, dbRows };
+      };
+
+      const incremental = await captureSnapshot();
+
+      const incByTurn = new Map((incremental.timeline ?? []).map((item) => [item.turn_id, item]));
+      assert.equal(incByTurn.get('turn-interleaved-ok')?.status, 'completed');
+      assert.equal(incByTurn.get('turn-interleaved-ok')?.has_error, false);
+      assert.equal(incByTurn.get('turn-interleaved-ok')?.event_kind, 'tool_call');
+      assert.equal(incByTurn.get('turn-interleaved-mixed')?.status, 'error');
+      assert.equal(incByTurn.get('turn-interleaved-mixed')?.has_error, true);
+      assert.equal(incByTurn.get('turn-interleaved-mixed')?.event_kind, 'tool_error');
+
+      assert.deepEqual(
+        (incremental.exit2 ?? []).map((item) => item.turn_id),
+        ['turn-interleaved-mixed'],
+      );
+      assert.ok((incremental.histText ?? []).some((item) => item.turn_id === 'turn-interleaved-ok' && item.event_kind === 'tool_call'));
+      const incCatEntry = incremental.catSlice?.entries.find((e) => e.text.includes('InterleavedHistoricalError_901'));
+      assert.ok(incCatEntry);
+      assert.equal(incCatEntry.event_kind, 'tool_call');
+      assert.match(incCatEntry.text, /exit=0\]/);
+
+      const incFailEntry = incremental.failSlice?.entries.find((e) => e.event_kind === 'tool_error');
+      assert.ok(incFailEntry);
+      assert.match(incFailEntry.text, /exit=2\]/);
+
+      // Clear rebuildable derived retrieval tables and verify cold rebuild matches incremental 1:1.
+      h.store.db.exec(`
+        DELETE FROM worker_session_retrieval_grams;
+        DELETE FROM worker_session_retrieval_turns;
+        DELETE FROM worker_session_retrieval_watermarks;
+      `);
+
+      const coldRebuild = await captureSnapshot();
+      assert.deepEqual(incremental.dbRows, coldRebuild.dbRows);
+      assert.deepEqual(incremental.timeline, coldRebuild.timeline);
+      assert.deepEqual(incremental.exit2, coldRebuild.exit2);
+      assert.deepEqual(incremental.catSlice, coldRebuild.catSlice);
+      assert.deepEqual(incremental.failSlice, coldRebuild.failSlice);
+    } finally {
+      coord.dispose();
+      await new Promise<void>((r) => localServer.close(() => r()));
+    }
+  } finally {
+    await h.close();
+  }
+});
