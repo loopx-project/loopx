@@ -58,12 +58,13 @@ test("integration tiers and capability flags define the closed contract vocabula
 });
 
 test("canonical flagship descriptors cover all three integration tiers truthfully", () => {
-  assert.equal(CANONICAL_HOST_HARNESS_CAPABILITIES.length, 10);
+  assert.equal(CANONICAL_HOST_HARNESS_CAPABILITIES.length, 11);
   assert.deepEqual(
     listHostCapabilities().map((item) => item.host_id),
     [
       "agy",
       "antigravity-app",
+      "ark-managed-agent",
       "claude",
       "codex-app",
       "codex-app-server",
@@ -209,7 +210,7 @@ test("capability lookup and tier/capability list filters behave deterministicall
 
   assert.deepEqual(
     listHostCapabilities({ tier: "boundary_cli" }).map((item) => item.host_id),
-    ["claude", "codex-cli", "codex-cli-hooks", "oar"],
+    ["ark-managed-agent", "claude", "codex-cli", "codex-cli-hooks", "oar"],
   );
   assert.deepEqual(
     listHostCapabilities({ tier: "orchestrated_app" }).map((item) => item.host_id),

@@ -615,6 +615,15 @@ Paired diffs do not certify translation accuracy.
     with rollback journaling and FULL synchronization remain proposed; live
     admission fencing, production-scale migration, WAL concurrency
     qualification, and default promotion remain open.
+- [Provider-Neutral Worker Session Retrieval v0](worker-session-retrieval-v0.md)
+  ([中文版](worker-session-retrieval-v0.zh-CN.md))
+  - **Delivery on `main`:** Proposal only.
+  - **Current boundary:** Defines the caller-agnostic, provider-neutral,
+    read-only, default-off `worker-session-retrieval` capability contract and
+    SPI (`locate` / `timeline` / `search` / `read-slice`) aligned with
+    `controller-executor-unified-contract-v0.md#worker-session-discovery`; no
+    runtime CLI, provider implementation, or default behavior change has
+    shipped.
 
 ## Operator Experience And Observability
 

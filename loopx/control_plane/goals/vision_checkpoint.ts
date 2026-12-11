@@ -1,3 +1,4 @@
+import {compactPythonWhitespace} from "../coordination/python_whitespace.ts";
 import {settlementIdentityPayload, type JsonObject, type SettlementIdentity} from "../effect_program.ts";
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import {jsonObject} from "../runtime_decode.ts";
@@ -206,6 +207,21 @@ const LOCAL_PATH_SHAPE = new RegExp("(?<![:/A-Za-z0-9])(?:/{1,}(?:Users|home|Vol
 const HTTP_URL_SURFACE = /\bhttps?:\/\/[^\s`'"<>]+/giu;
 const maskHttpUrlPaths = (value: string): string =>
   value.replace(HTTP_URL_SURFACE, match => " ".repeat(match.length));
+export function publicSafeCompactText(value: unknown, limit = 220): string | null {
+  if (!pythonTruthyJsonValue(value)) return null;
+  const raw = typeof value === "string" ? value : pythonJsonRepr(value);
+  const compact = compactPythonWhitespace(raw);
+  if (!compact) return null;
+  const chars = Array.from(compact);
+  const text = chars.length <= limit
+    ? compact
+    : `${chars.slice(0, Math.max(0, limit - 1)).join("").replace(/[\s\u0085\u001c-\u001f]+$/u, "")}…`;
+  if (!text) return null;
+  if (LOCAL_PATH_SHAPE.test(maskHttpUrlPaths(text)) || SECRET_LIKE_SHAPE.test(text)) {
+    return null;
+  }
+  return text;
+}
 export const CREDENTIAL_WORD_PATTERNS: RegExp[] = [/\bBearer\b/i, /\bpassword\b/i, /\bsecret\b/i];
 const HOME_DIRECTORY_TEXT_PATTERN = /\/Users\//;
 export const PRIVATE_TEXT_PATTERNS: RegExp[] = [

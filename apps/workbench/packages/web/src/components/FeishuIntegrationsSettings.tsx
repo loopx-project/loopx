@@ -17,6 +17,7 @@ export function FeishuIntegrationsSettings({
   api,
   agents,
   token,
+  hostId,
   failed,
   focusSection,
   subview,
@@ -25,6 +26,7 @@ export function FeishuIntegrationsSettings({
   api: Api;
   agents: AgentInfo[];
   token: string | undefined;
+  hostId: string | null;
   failed: boolean;
   focusSection: FeishuIntegrationsSectionId | null;
   subview: 'assistant-lark' | null;
@@ -63,7 +65,7 @@ export function FeishuIntegrationsSettings({
           <div className="settings-group-head">
             <h3 className="settings-group-title">{t('feishuIntegrations.group.bridge')}</h3>
           </div>
-          <LoopxLarkBridgeSettings token={token} failed={failed} onManageNotify={() => onNavigate('notifications/steward')} />
+          <LoopxLarkBridgeSettings key={`${hostId}:${token}`} hostId={hostId} token={token} failed={failed} onManageNotify={() => onNavigate('notifications/steward')} />
         </section>
 
         <div

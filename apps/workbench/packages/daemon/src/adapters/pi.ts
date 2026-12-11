@@ -6,13 +6,14 @@ import { sessionEnvironment } from './types.js';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, dirname, join } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type { EmittedEvent } from '../events.js';
 import { imagePathNote } from '../attachments.js';
 import { commandExists, textOf } from '../util.js';
 import { PI_ICON } from './icons.js';
+import { goalSummary, parseGoalCommand, type GoalControl, type GoalSnapshot } from './native-goal.js';
 import { configDirectory, findSessionFile, quoteArg } from './session-location.js';
 import { piSystemPromptLine, scanJsonl } from './system-prompt.js';
 import { installJsonMcpServer, jsonMcpServers, removeJsonMcpServer } from '../mcp-format.js';
@@ -24,6 +25,7 @@ import type {
   HistoryTurn,
   McpServerInfo,
   ModelOption,
+  SessionHooks,
   SkillDir,
   SlashCommand,
   StartOptions,
@@ -393,8 +395,100 @@ function mcpToolNames(command: string[], env: Record<string, string>): Promise<s
   });
 }
 
+const PI_BRIDGE_SCHEMA_VERSION = 'loopx_pi_goal_bridge_v0';
+const PI_SESSION_KEY_LABEL_MAX = 48;
+const PI_SESSION_KEY_DIGEST_LENGTH = 16;
+
+export interface PiGoalBridgeState {
+  schemaVersion: string;
+  goalId: string;
+  agentId?: string;
+  autoResume?: boolean;
+  terminal?: boolean;
+  pauseReason?: string;
+  sessionKey?: string;
+}
+
+function sanitizedPiKey(value: string): string {
+  const cleaned = String(value || '')
+    .replace(/[^A-Za-z0-9_-]/g, '_')
+    .slice(0, 160);
+  return cleaned || 'session';
+}
+
+/** Matches loopx/hosts/pi/pi-goal-loop-runtime.mjs sessionKey(sessionFile) exactly. */
+export function piSessionKey(sessionFile: string): string {
+  const digest = createHash('sha256')
+    .update(sessionFile)
+    .digest('hex')
+    .slice(0, PI_SESSION_KEY_DIGEST_LENGTH);
+  const label = sanitizedPiKey(basename(sessionFile)).slice(0, PI_SESSION_KEY_LABEL_MAX);
+  return label ? `${label}-${digest}` : `session-${digest}`;
+}
+
+function piBridgeStateDir(cwd: string, env: Record<string, string> = {}): string {
+  const override = env.LOOPX_PI_STATE_DIR ?? process.env.LOOPX_PI_STATE_DIR;
+  if (typeof override === 'string' && override.trim()) return resolve(override.trim());
+  return join(cwd, '.loopx', 'pi');
+}
+
+function piCoreSessionIds(sessionPath: string | null, env: Record<string, string> = {}): string[] {
+  const ids: string[] = [];
+  const override = env.LOOPX_PI_THREAD_ID ?? process.env.LOOPX_PI_THREAD_ID;
+  if (typeof override === 'string' && override.trim()) ids.push(override.trim());
+  if (sessionPath && sessionPath.trim()) {
+    const key = piSessionKey(sessionPath);
+    if (!ids.includes(key)) ids.push(key);
+  }
+  return ids;
+}
+
+export async function readPiGoalBridgeState(
+  sessionPath: string | null,
+  cwd: string,
+  env: Record<string, string> = {},
+): Promise<PiGoalBridgeState | null> {
+  if (!cwd) return null;
+  const keys = piCoreSessionIds(sessionPath, env);
+  if (keys.length === 0) return null;
+  const dir = piBridgeStateDir(cwd, env);
+  for (const key of keys) {
+    const file = join(dir, `${sanitizedPiKey(key)}.json`);
+    try {
+      const parsed = JSON.parse(await readFile(file, 'utf8')) as Partial<PiGoalBridgeState>;
+      if (parsed?.schemaVersion !== PI_BRIDGE_SCHEMA_VERSION) continue;
+      if (typeof parsed.goalId !== 'string' || !parsed.goalId.trim()) continue;
+      return parsed as PiGoalBridgeState;
+    } catch {
+      // Missing or unreadable bridge state means no active Pi goal loop for this key.
+    }
+  }
+  return null;
+}
+
+export function piGoalSnapshot(bridge: PiGoalBridgeState | null): GoalSnapshot | null {
+  if (!bridge || bridge.terminal === true) return null;
+  const paused = bridge.autoResume === false;
+  let objective = bridge.goalId;
+  if (paused) {
+    if (bridge.pauseReason === 'user_prompt') objective = `${bridge.goalId}（因用户输入已暂停自动续跑）`;
+    else if (bridge.pauseReason === 'aborted') objective = `${bridge.goalId}（已中断并暂停自动续跑）`;
+    else objective = `${bridge.goalId}（自动续跑已暂停）`;
+  }
+  return {
+    objective,
+    status: paused ? 'paused' : 'active',
+  };
+}
+
 class PiSession implements AgentSession {
   agentSessionId = '';
+  onGoal?: (goal: GoalSnapshot | null) => void;
+  private cwd = '';
+  private env: Record<string, string> = {};
+  private sessionFile: string | null = null;
+  private sessionHooks: SessionHooks | null = null;
+  private backgroundTurnSeq = 0;
   private workMode: WorkMode = 'execute';
   private clearPlanInstruction = false;
   private nextId = 1;
@@ -403,7 +497,7 @@ class PiSession implements AgentSession {
   private firstTokenMs: number | undefined;
   private readonly pending = new Map<string, { resolve(v: any): void; reject(e: Error): void }>();
   private hooks: TurnHooks | null = null;
-  private turn: { resolve(r: TurnResult): void; error?: string; plan?: PlanReply; submitted?: boolean } | null = null;
+  private turn: { resolve(r: TurnResult): void; error?: string; plan?: PlanReply; submitted?: boolean; started?: boolean; background?: boolean } | null = null;
   private buffer = '';
   private exited = false;
   private closing: Promise<void> | null = null;
@@ -459,11 +553,16 @@ class PiSession implements AgentSession {
       const sessionId = String(state?.sessionId ?? '');
       if (!sessionId) throw new Error('pi did not report a session id');
       session.agentSessionId = sessionId;
+      session.cwd = opts.cwd;
+      session.env = env;
+      session.onGoal = opts.onGoal;
+      session.sessionFile = typeof state?.sessionFile === 'string' && state.sessionFile.trim() ? state.sessionFile : null;
       session.workMode = opts.workMode ?? 'execute';
       // A resumed conversation may still contain a previous planning instruction.
       session.clearPlanInstruction = !!opts.resumeId && session.workMode === 'execute';
       if (opts.model) await session.setModel(opts.model);
       if (opts.effort) await session.setEffort(opts.effort);
+      void session.refreshAndPushGoal();
       return session;
     } catch (err) {
       await session.close();
@@ -531,9 +630,55 @@ class PiSession implements AgentSession {
         this.turn.error = record.error ?? 'pi command failed';
       }
       if (record.command === 'prompt' && record.success && record.data?.disposition === 'handled' && this.turn) {
-        // Handled by an extension or input hook: no run starts, so there is no agent_settled.
-        this.finishTurn('end_turn');
+        // An extension command (such as `/loopx <goal>` or `/loopx resume`) can reply
+        // `disposition: "handled"` and still trigger an agent run via `pi.sendUserMessage(..., { triggerTurn: true })`.
+        // Probe `get_state` on the ordered RPC stream before closing the turn so extension-driven
+        // runs stay attached until `agent_settled`, while no-op handled commands finish promptly.
+        const activeTurn = this.turn;
+        if (!activeTurn.started) {
+          void this.request('get_state', {}).then(
+            state => {
+              if (this.turn !== activeTurn || activeTurn.started) return;
+              const busy = state?.isStreaming === true
+                || (typeof state?.pendingMessageCount === 'number' && state.pendingMessageCount > 0);
+              if (!busy) {
+                this.finishTurn('end_turn');
+                void this.refreshAndPushGoal();
+              }
+            },
+            () => {
+              if (this.turn === activeTurn && !activeTurn.started) {
+                this.finishTurn('end_turn');
+                void this.refreshAndPushGoal();
+              }
+            },
+          );
+        }
       }
+      return;
+    }
+
+    if (record.type === 'agent_start') {
+      if (this.turn) {
+        this.turn.started = true;
+      } else if (this.sessionHooks) {
+        // Extension-driven auto-continuation turn (e.g. LoopX Pi goal loop timer) starts without
+        // a hub prompt. Attach a background turn so its stream and messages persist live.
+        const id = `pi-bg-${++this.backgroundTurnSeq}`;
+        const hooks = this.sessionHooks.turnStarted(id, { background: true });
+        this.hooks = hooks;
+        this.turn = {
+          resolve: (result) => this.sessionHooks?.turnFinished(id, result),
+          submitted: true,
+          started: true,
+          background: true,
+        };
+      }
+      return;
+    }
+
+    if (record.type === 'extension_ui_request' && record.method === 'notify' && typeof record.message === 'string') {
+      if (/loopx/i.test(record.message)) void this.refreshAndPushGoal();
       return;
     }
 
@@ -559,8 +704,18 @@ class PiSession implements AgentSession {
 
     if (record.type === 'agent_settled') {
       const stop = record.aborted ? 'cancelled' : this.turn?.error ? 'error' : 'end_turn';
-      // The turn is over for pi; ask how full the context is before reporting it done.
-      void this.reportUsage().finally(() => this.finishTurn(stop));
+      const settled = this.detachTurn(stop);
+      if (!settled) {
+        void this.refreshAndPushGoal();
+        return;
+      }
+      // The turn is over for pi; detach active ownership synchronously so an immediate
+      // native continuation (`agent_start`) gets its own turn and hooks, while late stats
+      // stay scoped to the settled turn before reporting it done.
+      void this.reportUsage(settled.hooks).finally(() => {
+        settled.resolve();
+        void this.refreshAndPushGoal();
+      });
       return;
     }
 
@@ -584,24 +739,34 @@ class PiSession implements AgentSession {
     this.hooks.emit(ev);
   }
 
-  private async reportUsage(): Promise<void> {
-    if (!this.hooks || this.exited) return;
+  private async reportUsage(hooks: TurnHooks | null): Promise<void> {
+    if (!hooks || this.exited) return;
     try {
       const ev = mapPiStats(await this.request('get_session_stats', {}));
-      if (ev) this.hooks?.emit(ev);
+      if (ev) hooks.emit(ev);
     } catch {
       // A pi without this command: there is simply no usage to show.
     }
   }
 
-  private finishTurn(stopReason: string): void {
+  private detachTurn(stopReason: string): { hooks: TurnHooks | null; resolve(): void } | null {
     const turn = this.turn;
-    if (!turn) return;
+    if (!turn) return null;
+    const hooks = this.hooks;
     turn.plan?.finish(stopReason === 'end_turn');
     this.turn = null;
     this.activeCompaction = null;
     this.hooks = null;
-    turn.resolve({ stopReason, error: turn.error });
+    this.requestStarted = null;
+    this.firstTokenMs = undefined;
+    return {
+      hooks,
+      resolve: () => turn.resolve({ stopReason, error: turn.error }),
+    };
+  }
+
+  private finishTurn(stopReason: string): void {
+    this.detachTurn(stopReason)?.resolve();
   }
 
   private onExit(code: number | null, signal: string | null | NodeJS.Signals): void {
@@ -640,8 +805,45 @@ class PiSession implements AgentSession {
   private compacting = false;
   private compactCancelRequested = false;
 
+  setSessionHooks(hooks: SessionHooks): void {
+    this.sessionHooks = hooks;
+  }
+
+  private async resolveSessionFile(): Promise<string | null> {
+    if (this.sessionFile) return this.sessionFile;
+    if (!this.agentSessionId || !this.cwd) return null;
+    const configDir = configDirectory(this.env, 'PI_CODING_AGENT_DIR', ['.pi', 'agent'], this.cwd);
+    const found = await findSessionFile(join(configDir, 'sessions'), this.agentSessionId, 1, (name, id) => name.endsWith(`_${id}.jsonl`));
+    if (found) this.sessionFile = found;
+    return found;
+  }
+
+  async goalState(): Promise<GoalSnapshot | null> {
+    const file = await this.resolveSessionFile();
+    const bridge = await readPiGoalBridgeState(file, this.cwd, this.env);
+    return piGoalSnapshot(bridge);
+  }
+
+  private async refreshAndPushGoal(): Promise<void> {
+    if (!this.onGoal) return;
+    try {
+      this.onGoal(await this.goalState());
+    } catch {
+      // Best-effort goal card update.
+    }
+  }
+
+  async controlGoal(action: GoalControl): Promise<string> {
+    if (action === 'show') return goalSummary(await this.goalState());
+    const command = action === 'pause' ? '/loopx pause' : '/loopx stop';
+    await this.request('prompt', { message: command });
+    await this.refreshAndPushGoal();
+    return action === 'pause' ? '目标自动续跑已暂停。' : '已停止当前目标循环。';
+  }
+
   async prompt(input: TurnInput, hooks: TurnHooks): Promise<TurnResult> {
     if (this.turn || this.compacting) throw new Error('a turn is already running');
+    let effectiveText = input.text;
     if (input.images.length === 0) {
       if (isCompaction(input.text)) {
         this.compacting = true;
@@ -652,6 +854,14 @@ class PiSession implements AgentSession {
       // Ordinary prompts must register their turn before yielding, so an immediate
       // stop cannot fall between mode application and the prompt being sent.
       if (/^\/session(?:\s|$)/.test(input.text.trim())) return (await this.local(input.text, hooks))!;
+      const goalCommand = parseGoalCommand(input.text);
+      if (goalCommand?.action === 'show') {
+        hooks.emit({ type: 'message.delta', data: { text: goalSummary(await this.goalState()) } });
+        return { stopReason: 'end_turn' };
+      }
+      if (goalCommand?.action === 'resume') effectiveText = '/loopx resume';
+      else if (goalCommand?.action === 'pause') effectiveText = '/loopx pause';
+      else if (goalCommand?.action === 'clear') effectiveText = '/loopx stop';
     }
     this.hooks = hooks;
     let resolveTurn!: (r: TurnResult) => void;
@@ -672,10 +882,10 @@ class PiSession implements AgentSession {
         native = !Array.isArray(state?.model?.input) || state.model.input.includes('image');
         hooks.emit({ type: 'turn.phase', data: { phase: 'image_ready', native } });
       }
-      let message = native ? input.text : input.text + imagePathNote(input.images);
+      let message = native ? effectiveText : effectiveText + imagePathNote(input.images);
       // Keep extension commands and prompt templates at the start of the message.
       // This is a conversational instruction, not a tool permission boundary.
-      if (!input.text.trimStart().startsWith('/')) {
+      if (!effectiveText.trimStart().startsWith('/')) {
         if (this.workMode === 'plan') {
           // pi has no plan of its own: what it answers with is the plan.
           this.turn.plan = new PlanReply((ev) => hooks.emit(ev), 'plan');
@@ -692,7 +902,7 @@ class PiSession implements AgentSession {
           ? { images: input.images.map((img) => ({ type: 'image', data: img.data, mimeType: img.mimeType })) }
           : {}),
       });
-      if (!input.text.trimStart().startsWith('/')) this.clearPlanInstruction = false;
+      if (!effectiveText.trimStart().startsWith('/')) this.clearPlanInstruction = false;
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       if (this.turn === turn) {
@@ -760,6 +970,7 @@ export class PiRpcAdapter implements AgentAdapter {
   // pi has no approval flow, so there is nothing to choose.
   readonly capabilities = {
     workModes: ['execute', 'plan'] as const,
+    goal: { controls: ['show', 'pause', 'clear'] as const, actions: ['show', 'pause', 'resume', 'clear'] as const, live: true },
     coordination: true,
     resume: true,
     modelSwitch: true,
@@ -925,10 +1136,27 @@ export class PiRpcAdapter implements AgentAdapter {
     return `pi --session ${agentSessionId}`;
   }
 
+  async goalState(agentSessionId: string, cwd: string): Promise<GoalSnapshot | null> {
+    const { sessionPath } = await this.sessionLocation(agentSessionId, cwd);
+    const bridge = await readPiGoalBridgeState(sessionPath, cwd, this.env);
+    return piGoalSnapshot(bridge);
+  }
+
   async sessionLocation(agentSessionId: string | null, cwd: string) {
     const configDir = configDirectory(this.env, 'PI_CODING_AGENT_DIR', ['.pi', 'agent'], cwd);
     const sessionPath = await findSessionFile(join(configDir, 'sessions'), agentSessionId, 1, (name, id) => name.endsWith(`_${id}.jsonl`));
-    return { configDir, sessionPath, ...(agentSessionId ? { resumeCommand: `env PI_CODING_AGENT_DIR=${quoteArg(configDir)} pi --session ${quoteArg(sessionPath ?? agentSessionId)}` } : {}) };
+    const coreSessionIds = piCoreSessionIds(sessionPath, this.env);
+    const bridge = sessionPath && cwd ? await readPiGoalBridgeState(sessionPath, cwd, this.env) : null;
+    const loopxGoalHint = bridge && bridge.terminal !== true
+      ? { goalId: bridge.goalId, kind: 'activation' as const }
+      : null;
+    return {
+      configDir,
+      sessionPath,
+      ...(coreSessionIds.length ? { coreSessionIds } : {}),
+      ...(loopxGoalHint ? { loopxGoalHint } : {}),
+      ...(agentSessionId ? { resumeCommand: `env PI_CODING_AGENT_DIR=${quoteArg(configDir)} pi --session ${quoteArg(sessionPath ?? agentSessionId)}` } : {}),
+    };
   }
 
   /**

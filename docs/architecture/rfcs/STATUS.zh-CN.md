@@ -15,7 +15,7 @@
 
 [English](STATUS.md) 与本文互为语义镜像。
 
-## 已接受 (59)
+## 已接受 (60)
 
 | RFC | 头部状态 | 替代 / 关闭 | Ledger |
 | --- | --- | --- | --- |
@@ -78,6 +78,7 @@
 | [RFC：LoopX 控制面 TypeScript 渐进迁移方向 v0](typescript-control-plane-migration-v0.zh-CN.md) | 已接受 | 无 | [27 条](ledger/typescript-control-plane-migration-v0/) |
 | [RFC：面向独立验证的 Hook 协同契约（v0）](verifier-hook-co-design-v0.zh-CN.md) | 已接受 | 无 | — |
 | [RFC：Verify Tree：面向语义状态机与系统演化的分层验证（v0）](verify-tree-v0.zh-CN.md) | 已接受 | 无 | [4 条](ledger/verify-tree-v0/) |
+| [RFC：Provider-Neutral 的 Worker Session 检索能力（v0）](worker-session-retrieval-v0.zh-CN.md) | 已接受 | none | — |
 
 ## 已被替代 (2)
 

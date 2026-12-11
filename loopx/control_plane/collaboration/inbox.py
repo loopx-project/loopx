@@ -84,7 +84,8 @@ def read_inbox_transaction(root: Path, request: dict, *, scope=None, protect_rec
         # The native owner reports filesystem failures as typed runtime errors.
         # Callers and the CLI still classify them as IO failures; keep the
         # retryable/permanent diagnostic instead of leaking a runtime traceback.
-        raise OSError(f"{exc.diagnostic_code}: {exc}") from exc
+        error_type = peer_mailbox.PeerMailboxBusyError if exc.diagnostic_code == "io_busy" else OSError
+        raise error_type(f"{exc.diagnostic_code}: {exc}") from exc
     if not isinstance(result, dict):
         raise RuntimeError("native Inbox read must return an object")
     return result
@@ -406,15 +407,10 @@ def acknowledge(
     request_revision_digest: str | None = None,
 ) -> dict:
     if scope is None and registry is not None:
-        from .goal_instance_scope import collaboration_goal_scope
+        from .goal_instance_scope import retry_mailbox_operation
 
-        with collaboration_goal_scope(
-            registry,
-            goal_id=goal_id,
-            agents=(agent_id,),
-            caller_goal_ref=caller_goal_ref,
-        ) as goal_scope:
-            return acknowledge(
+        return retry_mailbox_operation(
+            lambda goal_scope: acknowledge(
                 runtime_root,
                 goal_id,
                 agent_id,
@@ -424,7 +420,12 @@ def acknowledge(
                 scope=goal_scope,
                 request_revision=request_revision,
                 request_revision_digest=request_revision_digest,
-            )
+            ),
+            registry,
+            goal_id=goal_id,
+            agents=(agent_id,),
+            caller_goal_ref=caller_goal_ref,
+        )
     target = _record_identity(goal_id, agent_id, scope)
     route = _registered_chat_route(runtime_root, request_id)
     include_peer = route is None

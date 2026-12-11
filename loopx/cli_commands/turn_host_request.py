@@ -35,7 +35,7 @@ def prepare_turn_host_arguments(
         native_host_runner is None or native_session_binding_resolver is None
     ):
         raise ValueError("app-server execution requires its original in-process Chat connection")
-    if args.host not in {"codex-app-server", "oar"} and (
+    if args.host not in {"codex-app-server", "oar", "ark-managed-agent"} and (
         native_host_runner is not None or native_session_binding_resolver is not None
     ):
         raise ValueError("a native Chat connection cannot replace a selected CLI host")
@@ -60,7 +60,7 @@ def prepare_turn_host_arguments(
         if getattr(args, "host_adapter_request_schema", None):
             raise ValueError("--host-adapter-request-schema is only for generic-cli")
     if native_task_validator is not None and (
-        args.host not in {"codex-app-server", "oar"} or native_host_runner is None
+        args.host not in {"codex-app-server", "oar", "ark-managed-agent"} or native_host_runner is None
     ):
         raise ValueError("a native task validator cannot replace a selected CLI validator")
     task_validator = native_task_validator

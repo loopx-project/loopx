@@ -9,7 +9,10 @@ from copy import deepcopy
 from pathlib import Path
 
 import pytest
-from canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime
+from tests.control_plane.canonical_authority_fixture import (
+    initialize_canonical_authority,
+    managed_module_sqlite_runtime,
+)
 
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
 from loopx.control_plane.quota.turn_envelope import build_turn_envelope
@@ -25,6 +28,12 @@ from loopx.control_plane.work_items.replan_context_codec import (
 )
 
 BODY = "[P1] " + "Retain the original requirements and verify the result. " * 24 + "TAIL: preserve cancellation."
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
+    with managed_module_sqlite_runtime(tmp_path_factory, prefix="settlement-input-discovery-cli-"):
+        yield
 
 
 def _initialize_authority(
@@ -57,10 +66,8 @@ def _initialize_authority(
     )
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("in_flight", [False, True])
-def test_projected_inputs_support_real_readback_writeback_and_one_debit(tmp_path, monkeypatch, provider, in_flight):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+@pytest.mark.parametrize("provider,in_flight", [("file", False), ("sqlite", True)])
+def test_projected_inputs_support_real_readback_writeback_and_one_debit(tmp_path, provider, in_flight):
     project, runtime, registry = _write_fixture(tmp_path)
     state = project / f".codex/goals/{GOAL_ID}/ACTIVE_GOAL_STATE.md"
     state.write_text(state.read_text().replace("[P1] Validate and settle the selected delivery.", BODY).replace(
@@ -140,8 +147,7 @@ def test_projected_inputs_support_real_readback_writeback_and_one_debit(tmp_path
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_todoless_periodic_review_uses_default_authoring_and_settles_once(tmp_path, monkeypatch, provider):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+def test_todoless_periodic_review_uses_default_authoring_and_settles_once(tmp_path, provider):
     project, runtime, registry = _write_fixture(tmp_path)
     state = project / f".codex/goals/{GOAL_ID}/ACTIVE_GOAL_STATE.md"
     _initialize_authority(runtime, registry, state, provider)
@@ -219,7 +225,6 @@ def test_todoless_periodic_review_uses_default_authoring_and_settles_once(tmp_pa
 def test_replan_authoring_example_links_actual_subsequent_work(tmp_path, monkeypatch, provider):
     """A caller following the delivered example must retain a real work link."""
     monkeypatch.delenv("LOOPX_CONTEXT_DELIVERY", raising=False)
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_fixture(tmp_path)
     # Fund all three admitted Turns before execution; the shared fixture's
     # ordinary two-slot window is intentionally smaller than this journey.

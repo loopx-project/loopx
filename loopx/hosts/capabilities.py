@@ -127,7 +127,7 @@ BUILTIN_HOST_ADAPTER_MODULES: Mapping[str, str] = {
     "trae-app": "loopx.hosts.trae_capabilities",
 }
 # Only existing scheduler and Turn identities normalize to built-in descriptors.
-_RUNTIME_HOST_ALIASES: Mapping[str, str] = {
+RUNTIME_HOST_ALIASES: Mapping[str, str] = {
     "antigravity_app": "antigravity-app",
     "claude-code": "claude",
     "claude_code": "claude",
@@ -136,6 +136,7 @@ _RUNTIME_HOST_ALIASES: Mapping[str, str] = {
     "codex_cli": "codex-cli",
     "trae_app": "trae-app",
 }
+_RUNTIME_HOST_ALIASES: Mapping[str, str] = RUNTIME_HOST_ALIASES
 _BUILTIN_DESCRIPTORS_LOCK = threading.Lock()
 _BUILTIN_DESCRIPTORS: dict[str, HostHarnessCapabilities] = {}
 

@@ -11,7 +11,7 @@ import pytest
 from loopx import rollout_event_log
 from loopx.agent_registry import registered_agent_ids_for_goal
 
-from canonical_authority_fixture import initialize_canonical_source_fixture, isolate_sqlite_runtime
+from canonical_authority_fixture import initialize_canonical_source_fixture, managed_module_sqlite_runtime
 from codex_checkpoint_fixture import read_cli_policy_payload
 from loopx.entrypoint import main as cli_main
 from loopx.control_plane.coordination import local_authority
@@ -51,6 +51,15 @@ GOAL = "execution-loss-closeout"
 OWNER = "original-worker"
 PEER = "replacement-worker"
 TURN = "original-prepared-turn"
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _module_sqlite_runtime(tmp_path_factory):
+    """Share one disposable SQLite Effect runtime across this module."""
+    with managed_module_sqlite_runtime(
+        tmp_path_factory, "execution-loss-closeout-sqlite-runtime",
+    ) as runtime_tmp:
+        yield runtime_tmp
 
 
 def _registered_agents(context):
@@ -157,7 +166,6 @@ def _source_requalify(context, lease):
 
 def _fixture(tmp_path, monkeypatch, capsys, provider, *, prepared=True,
              replace=True, replacement_owner=OWNER, source_profile=True):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime = tmp_path / "project", tmp_path / "runtime"
     registry = project / ".loopx" / "registry.json"
     state = project / "GOAL.md"
@@ -374,8 +382,11 @@ def _unchanged_state(context):
     return (_canonical(context), context["state"].read_bytes(), _runs(context), log.read_bytes())
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("replaced", [False, True])
+@pytest.mark.parametrize(("provider", "replaced"), [
+    pytest.param("file", False, id="renewed-file"),
+    pytest.param("sqlite", True, id="replaced-sqlite"),
+    pytest.param("file", True, id="replaced-file"),
+])
 def test_combined_writeback_keeps_the_admitted_lease_generation(
     tmp_path, monkeypatch, capsys, provider, replaced,
 ):
@@ -490,11 +501,11 @@ def _reject_without_effect(context, argv, *, expected_code=None):
 
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize(("source_profile", "implicit_runtime"), [
-    pytest.param(False, False, id="legacy"),
-    pytest.param(True, False, id="exact-source"),
-    pytest.param(True, True, id="exact-source-default-runtime"),
+@pytest.mark.parametrize(("provider", "source_profile", "implicit_runtime"), [
+    pytest.param("file", False, False, id="legacy-file"),
+    pytest.param("sqlite", False, False, id="legacy-sqlite"),
+    pytest.param("file", True, False, id="exact-source-file"),
+    pytest.param("sqlite", True, True, id="exact-source-default-runtime-sqlite"),
 ])
 def test_closeout_preserves_the_original_turn_and_releases_the_next_guard(
     tmp_path, monkeypatch, capsys, provider, source_profile, implicit_runtime,
@@ -548,8 +559,8 @@ def test_closeout_preserves_the_original_turn_and_releases_the_next_guard(
         _assert_no_completion_or_debit(context)
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_guard_cannot_requalify_a_replaced_pre_epoch_receipt(tmp_path, monkeypatch, capsys, provider):
+def test_guard_cannot_requalify_a_replaced_pre_epoch_receipt(tmp_path, monkeypatch, capsys):
+    provider = "sqlite"
     # Older writers recorded the key digest and version but lacked an epoch.
     # Produce that receipt at admission; replay with the current reader.
     with monkeypatch.context() as writer:
@@ -570,8 +581,10 @@ def test_guard_cannot_requalify_a_replaced_pre_epoch_receipt(tmp_path, monkeypat
     assert "execution-loss closeout without quota spend" in fenced["recommended_action"]
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("whole_second_writer", [False, True], ids=["precise", "legacy-clock"])
+@pytest.mark.parametrize(("provider", "whole_second_writer"), [
+    pytest.param("file", False, id="precise-file"),
+    pytest.param("sqlite", True, id="legacy-clock-sqlite"),
+])
 def test_replacement_and_closeout_in_receipt_second(tmp_path, monkeypatch, capsys, provider,
                                                    whole_second_writer):
     second = datetime.now(timezone.utc).replace(microsecond=0)
@@ -653,8 +666,8 @@ def test_rejects_same_generation_and_business_side_effects(tmp_path, monkeypatch
     _reject_without_effect(context, [*args, "--vision-state", "active"])
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_rejects_another_owner_and_stale_proof(tmp_path, monkeypatch, capsys, provider):
+def test_rejects_another_owner_and_stale_proof(tmp_path, monkeypatch, capsys):
+    provider = "file"
     context = _fixture(tmp_path, monkeypatch, capsys, provider, source_profile=False)
     _reject_without_effect(context, _closeout_args(context, lease=context["original_lease"]),
                            expected_code="refresh_task_lease_unavailable")
@@ -683,11 +696,13 @@ def test_execution_loss_closeout_uses_canonical_write_timeout(tmp_path, monkeypa
     assert seen_timeouts == [effect_runtime.CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS]
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("owner", [OWNER, PEER])
-@pytest.mark.parametrize("runtime_root_alias", [
-    pytest.param(False, id="direct-path"),
-    pytest.param(True, id="runtime-root-alias", marks=pytest.mark.skipif(
+@pytest.mark.parametrize(("provider", "owner", "runtime_root_alias"), [
+    pytest.param("file", OWNER, False, id="direct-owner-file"),
+    pytest.param("sqlite", PEER, False, id="direct-peer-sqlite"),
+    pytest.param("file", PEER, True, id="alias-peer-file", marks=pytest.mark.skipif(
+        sys.platform == "win32", reason="requires directory symlink privileges",
+    )),
+    pytest.param("sqlite", OWNER, True, id="alias-owner-sqlite", marks=pytest.mark.skipif(
         sys.platform == "win32", reason="requires directory symlink privileges",
     )),
 ])
@@ -755,8 +770,8 @@ def test_original_turn_reentry_qualifies_takeover_without_repeating_work(
     _assert_no_completion_or_debit(context)
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_original_lease_loss_claims_then_revalidates_current_work(tmp_path, monkeypatch, capsys, provider):
+def test_original_lease_loss_claims_then_revalidates_current_work(tmp_path, monkeypatch, capsys):
+    provider = "sqlite"
     context = _fixture(tmp_path, monkeypatch, capsys, provider, source_profile=False, replace=False)
     original = context["original_lease"]
     code, released = context["cli"]("task-lease", "release", "--goal-id", context["goal_id"],

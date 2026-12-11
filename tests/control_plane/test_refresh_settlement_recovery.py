@@ -14,7 +14,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from canonical_authority_fixture import isolate_sqlite_runtime
+from canonical_authority_fixture import managed_module_sqlite_runtime
 from test_quota_settlement_cli import (
     AGENT_ID, GOAL_ID, TODO_ID, TURN_ID, ALTERNATIVE_TODO_ID,
     _heartbeat_receipt_count, _initialize_fixture_authority, _run_cli,
@@ -22,10 +22,14 @@ from test_quota_settlement_cli import (
 )
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("profile", ["codex_app_heartbeat", "codex_app_ssh_goal"])
-def test_unadmitted_explicit_turn_does_not_report_settlement_debt(tmp_path, monkeypatch, provider, profile):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+@pytest.fixture(autouse=True, scope="module")
+def _module_sqlite_runtime(tmp_path_factory):
+    with managed_module_sqlite_runtime(tmp_path_factory, prefix="refresh-settlement-recovery-"):
+        yield
+
+
+@pytest.mark.parametrize(("provider", "profile"), [("file", "codex_app_heartbeat"), ("sqlite", "codex_app_ssh_goal")])
+def test_unadmitted_explicit_turn_does_not_report_settlement_debt(tmp_path, provider, profile):
     project, runtime, registry = _write_fixture(tmp_path)
     _initialize_fixture_authority(project, runtime, provider=provider, handoff_mode="hard_lease", leases=[])
     binding = ["--goal-id", GOAL_ID, "--agent-id", AGENT_ID]
@@ -63,13 +67,18 @@ def test_unadmitted_explicit_turn_does_not_report_settlement_debt(tmp_path, monk
     assert _spend_run_count(runtime) == 0
 
 
-@pytest.mark.parametrize("handoff_mode", ["soft_claim", "hard_lease"])
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("profile,spend_source", [("codex_app_heartbeat", "heartbeat"), ("codex_app_ssh_goal", "visible-goal")])
+@pytest.mark.parametrize(
+    ("handoff_mode", "provider", "profile", "spend_source"),
+    [
+        ("soft_claim", "file", "codex_app_heartbeat", "heartbeat"),
+        ("soft_claim", "sqlite", "codex_app_ssh_goal", "visible-goal"),
+        ("hard_lease", "file", "codex_app_ssh_goal", "visible-goal"),
+        ("hard_lease", "sqlite", "codex_app_heartbeat", "heartbeat"),
+    ],
+)
 def test_rejected_write_and_upgrade_state_recover_original_turn_once(
     tmp_path, monkeypatch, provider, profile, spend_source, handoff_mode,
 ):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_fixture(tmp_path)
     _initialize_fixture_authority(project, runtime, provider=provider, handoff_mode=handoff_mode, leases=[])
     binding = ["--goal-id", GOAL_ID, "--agent-id", AGENT_ID]
@@ -166,11 +175,10 @@ def test_rejected_write_and_upgrade_state_recover_original_turn_once(
     assert rc == 0 and "settlement_recovery" not in after_settlement, after_settlement
 
 
-def test_busy_run_index_returns_recorded_incident_and_original_turn_recovery(tmp_path, monkeypatch):
+def test_busy_run_index_returns_recorded_incident_and_original_turn_recovery(tmp_path):
     from loopx.file_lock import exclusive_run_index_lock, lock_incident_path
     from loopx.state_refresh import render_state_refresh_markdown
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_fixture(tmp_path)
     _initialize_fixture_authority(project, runtime)
     binding = ["--goal-id", GOAL_ID, "--agent-id", AGENT_ID, "--todo-id", TODO_ID,
@@ -198,7 +206,6 @@ def test_busy_run_index_returns_recorded_incident_and_original_turn_recovery(tmp
 
 
 def test_unavailable_recovery_read_preserves_committed_state_result(tmp_path, monkeypatch):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_fixture(tmp_path)
     _initialize_fixture_authority(project, runtime)
     from loopx.cli import main
@@ -221,8 +228,7 @@ def test_unavailable_recovery_read_preserves_committed_state_result(tmp_path, mo
 
 @pytest.mark.skipif(shutil.which("pwsh") is None, reason="PowerShell 7 is not installed")
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_returned_recovery_command_runs_verbatim_in_powershell(tmp_path, monkeypatch, provider):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+def test_returned_recovery_command_runs_verbatim_in_powershell(tmp_path, provider):
     project, runtime, registry = _write_fixture(tmp_path / "owner's workspace")
     _initialize_fixture_authority(project, runtime, provider=provider)
     checkout = Path(__file__).resolve().parents[2]

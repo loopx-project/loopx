@@ -171,6 +171,8 @@ class ChatConversationBindings:
         available_group_refs: list[str] | None = None,
         expected_provider_ref: str | None = None,
         expected_operator_ref: str | None = None,
+        executor_model: str | None = None,
+        executor_reasoning_effort: str | None = None,
     ) -> BindingRowDict:
         return configure_binding_flow(
             bindings_path=self.path,
@@ -186,6 +188,8 @@ class ChatConversationBindings:
             available_group_refs=available_group_refs,
             expected_provider_ref=expected_provider_ref,
             expected_operator_ref=expected_operator_ref,
+            executor_model=executor_model,
+            executor_reasoning_effort=executor_reasoning_effort,
             read_fn=self.read,
             observe_fn=self.observe,
             core_fn=self._core,

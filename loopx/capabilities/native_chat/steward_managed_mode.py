@@ -459,16 +459,27 @@ def registered_managed_session_identity(*, registry_path: Path, goal_id: str, ag
 MANAGED_SESSION_EXECUTOR_HOSTS: dict[str, str] = {
     "codex": "codex-app-server",
     "agy-cli": "oar",
+    "pi": "oar",
+    "opencode": "oar",
+    "ark-managed-agent": "ark-managed-agent",
 }
 
 
 def managed_session_host_for_session(session: Mapping[str, Any]) -> str:
     """Resolve the managed Turn host for a local managed Agent session."""
+    from ...chat.endpoint_catalog import OAR_MANAGED_UNRESTRICTED_AGENT_IDS
+
     agent_id = str(session.get("agent_id") or "")
     executor_id = str(session.get("executor_endpoint_id") or "")
     adapter_kind = str(session.get("adapter_kind") or "")
-    if agent_id == "agy-cli" and executor_id == "agy-cli" and adapter_kind == "oar_runtime":
+    if (
+        agent_id in OAR_MANAGED_UNRESTRICTED_AGENT_IDS
+        and executor_id == agent_id
+        and adapter_kind == "oar_runtime"
+    ):
         return "oar"
+    if agent_id == "ark-managed-agent" and executor_id == "ark-managed-agent" and adapter_kind == "ark_managed_agent":
+        return "ark-managed-agent"
     return "codex-app-server"
 
 
@@ -482,7 +493,7 @@ def prepare_managed_session_route(controller: Any, *, goal_id: str | None, execu
         return route
     if (controller.closed.is_set() or project_context is not None or steward_context is not None
             or is_manager_channel(channel_id) or executor not in MANAGED_SESSION_EXECUTOR_HOSTS or goal_id is None):
-        raise ValueError("registered managed Agents require a supported local Goal managed host (codex or agy-cli)")
+        raise ValueError("registered managed Agents require a supported Goal managed host (codex, agy-cli, pi, opencode, or ark-managed-agent)")
     identity = managed_session_identity(controller, goal_id=goal_id, agent_id=managed_agent_id, workspace=workspace)
     if channel_id not in (f"goal.{goal_id}", identity["channel_id"]):
         raise ValueError("the managed Agent channel cannot be substituted")

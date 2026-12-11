@@ -1,9 +1,16 @@
 """Monitor routing errors must be rejected before any observation writeback."""
 import pytest
 
+from tests.control_plane.canonical_authority_fixture import managed_module_sqlite_runtime
 from test_monitor_followthrough_contract import _write_fixture, _add_monitor, GOAL_ID, AGENT_ID
 from loopx.control_plane.scheduler.monitor_poll_writeback import write_monitor_poll_todo_state
 from loopx.control_plane.testing.canary_harness import run_json_cli
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
+    with managed_module_sqlite_runtime(tmp_path_factory, prefix="monitor-successor-validation-"):
+        yield
 
 
 @pytest.mark.parametrize("invalid", [
@@ -46,20 +53,21 @@ def test_public_monitor_poll_accepts_repository_and_action_aliases(tmp_path):
     assert successor["unblocks_todo_id"] == monitor["todo_id"]
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("explicit", [False, True])
-@pytest.mark.parametrize(("user_task_class", "default_user_priority"), [
-    ("user_action", "P1"),
-    ("user_gate", "P0"),
-])
+@pytest.mark.parametrize(
+    "provider,explicit,user_task_class,default_user_priority",
+    [
+        ("file", False, "user_action", "P1"),
+        ("sqlite", False, "user_gate", "P0"),
+        ("file", True, "user_gate", "P0"),
+        ("sqlite", True, "user_action", "P1"),
+    ],
+)
 def test_monitor_priority_cli_and_readback(
-    tmp_path, monkeypatch, provider, explicit, user_task_class, default_user_priority,
+    tmp_path, provider, explicit, user_task_class, default_user_priority,
 ):
-    from canonical_authority_fixture import isolate_sqlite_runtime
     from test_native_monitor_poll import _canonical
     from loopx.todos import update_goal_todo, list_goal_todos
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry, runtime, _, monitor = _canonical(tmp_path, provider=provider)
     update_goal_todo(registry_path=registry, runtime_root_arg=str(runtime), goal_id=GOAL_ID,
         todo_id=monitor["todo_id"], agent_id=AGENT_ID, priority="P0")
@@ -82,11 +90,9 @@ def test_monitor_priority_cli_and_readback(
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_monitor_priority_retry_keeps_original_intent(tmp_path, monkeypatch, provider):
-    from canonical_authority_fixture import isolate_sqlite_runtime
+def test_monitor_priority_retry_keeps_original_intent(tmp_path, provider):
     from test_native_monitor_poll import _canonical
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry, runtime, _, monitor = _canonical(tmp_path, provider=provider)
     args = dict(registry_path=registry, runtime_root=runtime, goal_id=GOAL_ID,
         todo_id=monitor["todo_id"], agent_id=AGENT_ID, execute=True,

@@ -21,6 +21,9 @@ Covers the five core quota-settlement invariants:
 - VT-QUOTA-SETTLE-05: Exact cadence / accounting transitions
   (`scheduler-ack-current`, `void-slot`), blocked/deferred no-spend pause
   settlement, and File vs SQLite authority parity.
+- VT-QUOTA-SETTLE-06: Execution-loss closeout (`refresh-state --execution-loss-closeout`)
+  after peer lease takeover commits no-spend settlement (`settled`, `no_spend=True`)
+  and unblocks clean next-Turn admission without duplicate debit.
 
 Zero internal `loopx.*` imports, zero monkeypatches, and zero internal helper
 assertions so the exact suite can run unchanged against a next-gen rewrite
@@ -35,6 +38,7 @@ from pathlib import Path
 import shlex
 import subprocess
 import sys
+import time
 from typing import Any
 
 
@@ -1415,3 +1419,247 @@ def test_vt_quota_settle_05_cadence_void_slot_blocked_pause_and_file_sqlite_pari
         p_good_ack.stderr,
     )
     assert len(_spend_run_rows(p_rt, pause_goal)) == 0
+
+
+def test_vt_quota_settle_06_execution_loss_closeout_and_clean_next_admission(
+    tmp_path: Path,
+) -> None:
+    """VT-QUOTA-SETTLE-06: peer lease replacement triggers zero-spend execution-loss closeout and clears next admission."""
+    goal_id = "vt-quota-loss-06"
+    owner_a = "vt-owner-a"
+    peer_b = "vt-peer-b"
+    project_dir, home_dir, _, runtime_root, base_args = _bootstrap_goal(
+        tmp_path,
+        goal_id=goal_id,
+        agents=(owner_a, peer_b),
+        provider="sqlite",
+    )
+    todo_id, lease_a, _ = _add_and_claim_todo(
+        base_args,
+        goal_id=goal_id,
+        agent_id=owner_a,
+        text="Validate portable execution-loss closeout contract",
+        lease_key="vt-loss-lease-a",
+        cwd=project_dir,
+        home_dir=home_dir,
+    )
+    turn_id = "vt-qs-06-turn-1"
+    rc_adm, admitted, p_adm = _run_json(
+        *base_args,
+        "quota",
+        "should-run",
+        "--codex-app",
+        "--context-delivery",
+        "off",
+        "--goal-id",
+        goal_id,
+        "--agent-id",
+        owner_a,
+        "--todo-id",
+        todo_id,
+        "--turn-instance-id",
+        turn_id,
+        "--available-capability",
+        "filesystem_read",
+        cwd=project_dir,
+        home_dir=home_dir,
+    )
+    assert rc_adm == 0 and admitted["normal_delivery_allowed"] is True, (admitted, p_adm.stderr)
+    time.sleep(1.1)
+
+    # Transfer owner_a's lease + claim to peer_b atomically, forcing an epoch change.
+    rc_xfer, xfer, p_xfer = _run_json(
+        *base_args,
+        "task-lease",
+        "transfer",
+        "--goal-id",
+        goal_id,
+        "--todo-id",
+        todo_id,
+        "--owner",
+        owner_a,
+        "--idempotency-key",
+        str(lease_a["idempotency_key"]),
+        "--expected-version",
+        str(lease_a["version"]),
+        "--new-owner",
+        peer_b,
+        "--new-idempotency-key",
+        "vt-loss-lease-b",
+        "--ttl-seconds",
+        "2700",
+        "--transfer-claim",
+        cwd=project_dir,
+        home_dir=home_dir,
+    )
+    assert rc_xfer == 0 and xfer["ok"] is True, (xfer, p_xfer.stderr)
+    lease_b = xfer["lease"]
+
+    # Next Turn for owner_a sees execution_loss_closeout without silent lease self-claim.
+    rc_rec, rec, p_rec = _run_json(
+        *base_args,
+        "quota",
+        "should-run",
+        "--codex-app",
+        "--context-delivery",
+        "off",
+        "--goal-id",
+        goal_id,
+        "--agent-id",
+        owner_a,
+        "--turn-instance-id",
+        "vt-qs-06-turn-2",
+        cwd=project_dir,
+        home_dir=home_dir,
+    )
+    assert rc_rec == 0 and rec["decision"] == "blocked_wait", (rec, p_rec.stderr)
+    assert rec["unsettled_host_turn_recovery"]["repair"] == "execution_loss_closeout", rec
+    assert rec["unsettled_host_turn_recovery"]["reason_code"] == "execution_loss_control_writer_required", rec
+    assert rec["interaction_contract"]["agent_channel"]["must_attempt"] is False
+    assert len(_spend_run_rows(runtime_root, goal_id)) == 0
+
+    # While peer_b holds the lease, owner_a cannot close out Turn 1.
+    def _closeout_cmd(lease: dict[str, Any]) -> tuple[str, ...]:
+        return (
+            *base_args,
+            "refresh-state",
+            "--execution-loss-closeout",
+            "--goal-id",
+            goal_id,
+            "--agent-id",
+            owner_a,
+            "--todo-id",
+            todo_id,
+            "--turn-instance-id",
+            turn_id,
+            "--task-lease-idempotency-key",
+            str(lease["idempotency_key"]),
+            "--task-lease-expected-version",
+            str(lease["version"]),
+            "--classification",
+            "execution_loss_closeout",
+            "--delivery-batch-scale",
+            "single_surface",
+            "--delivery-outcome",
+            "outcome_gap",
+            "--delivery-boundary",
+            "semantic_closeout",
+            "--progress-result-class",
+            "blocked",
+            "--progress-work-item-id",
+            todo_id,
+            "--progress-blocker-id",
+            "blocker:vt-loss",
+            "--progress-evidence-id",
+            "evidence:vt-loss",
+            "--no-global-sync",
+            "--suppress-external-sinks",
+        )
+
+    rc_foreign, foreign_closed, _ = _run_json(*_closeout_cmd(lease_b), cwd=project_dir, home_dir=home_dir)
+    assert rc_foreign != 0 and foreign_closed["ok"] is False
+    assert len(_spend_run_rows(runtime_root, goal_id)) == 0
+
+    # Transfer control back to owner_a, release, and re-claim so acquired_at > admitted_at.
+    rc_back, back, p_back = _run_json(
+        *base_args,
+        "task-lease",
+        "transfer",
+        "--goal-id",
+        goal_id,
+        "--todo-id",
+        todo_id,
+        "--owner",
+        peer_b,
+        "--idempotency-key",
+        str(lease_b["idempotency_key"]),
+        "--expected-version",
+        str(lease_b["version"]),
+        "--new-owner",
+        owner_a,
+        "--new-idempotency-key",
+        "vt-loss-lease-a2",
+        "--ttl-seconds",
+        "2700",
+        "--transfer-claim",
+        cwd=project_dir,
+        home_dir=home_dir,
+    )
+    assert rc_back == 0 and back["ok"] is True, (back, p_back.stderr)
+    lease_a2 = back["lease"]
+    rc_rel2, rel2, p_rel2 = _run_json(
+        *base_args,
+        "task-lease",
+        "release",
+        "--goal-id",
+        goal_id,
+        "--todo-id",
+        todo_id,
+        "--owner",
+        owner_a,
+        "--idempotency-key",
+        str(lease_a2["idempotency_key"]),
+        "--expected-version",
+        str(lease_a2["version"]),
+        cwd=project_dir,
+        home_dir=home_dir,
+    )
+    assert rc_rel2 == 0 and rel2["ok"] is True, (rel2, p_rel2.stderr)
+    rc_claim_a3, claim_a3, p_ca3 = _run_json(
+        *base_args,
+        "todo",
+        "claim",
+        "--goal-id",
+        goal_id,
+        "--todo-id",
+        todo_id,
+        "--agent-id",
+        owner_a,
+        "--claimed-by",
+        owner_a,
+        "--task-lease-idempotency-key",
+        "vt-loss-lease-a3",
+        cwd=project_dir,
+        home_dir=home_dir,
+    )
+    assert rc_claim_a3 == 0 and claim_a3["ok"] is True, (claim_a3, p_ca3.stderr)
+    lease_a3 = claim_a3["lease"]
+    assert int(lease_a3["lease_epoch"]) > int(lease_a["lease_epoch"])
+
+    closeout_args = _closeout_cmd(lease_a3)
+    rc_pre, pre, p_pre = _run_json(*closeout_args, "--dry-run", cwd=project_dir, home_dir=home_dir)
+    assert rc_pre == 0 and pre["would_close_without_spend"] is True and pre["appended"] is False, (pre, p_pre.stderr)
+    rc_cl, closed, p_cl = _run_json(*closeout_args, cwd=project_dir, home_dir=home_dir)
+    assert rc_cl == 0 and closed["ok"] is True and closed["appended"] is True, (closed, p_cl.stderr)
+    assert closed["settlement_progress"]["state"] == "settled", closed
+    assert closed["settlement_progress"]["no_spend"] is True, closed
+
+    rc_rep, replay, p_rep = _run_json(*closeout_args, cwd=project_dir, home_dir=home_dir)
+    assert rc_rep == 0 and replay["idempotent_replay"] is True and replay["appended"] is False, (
+        replay,
+        p_rep.stderr,
+    )
+
+    rc_next, next_guard, p_next = _run_json(
+        *base_args,
+        "quota",
+        "should-run",
+        "--codex-app",
+        "--context-delivery",
+        "off",
+        "--goal-id",
+        goal_id,
+        "--agent-id",
+        owner_a,
+        "--todo-id",
+        todo_id,
+        "--turn-instance-id",
+        "vt-qs-06-turn-3",
+        "--available-capability",
+        "filesystem_read",
+        cwd=project_dir,
+        home_dir=home_dir,
+    )
+    assert rc_next == 0 and next_guard["normal_delivery_allowed"] is True, (next_guard, p_next.stderr)
+    assert next_guard.get("unsettled_host_turn_recovery") is None
+    assert len(_spend_run_rows(runtime_root, goal_id)) == 0
