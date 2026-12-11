@@ -559,6 +559,74 @@ test("user guidance during an in-flight probe defers mid-turn injection while ke
 })
 
 
+test("owner guidance invalidates a pre-guidance in-flight probe so settle obtains fresh admission", async () => {
+  let releaseOldProbe
+  const oldProbe = new Promise((resolve) => {
+    releaseOldProbe = resolve
+  })
+  const probeCalls = []
+  let resolveFreshCalled
+  const freshCalled = new Promise((resolve) => {
+    resolveFreshCalled = resolve
+  })
+  const fixture = harness(null)
+  const store = fixture.store
+  const calls = fixture.calls
+  let freshProbeResolver
+  const loop = createGoalLoop({
+    quotaProbe: async (binding) => {
+      calls.quota += 1
+      probeCalls.push(calls.quota)
+      if (calls.quota === 1) return oldProbe
+      resolveFreshCalled()
+      return new Promise((resolve) => {
+        freshProbeResolver = resolve
+      })
+    },
+    sendPrompt: async (prompt) => {
+      calls.send += 1
+      calls.prompts.push(prompt)
+    },
+    setTimer: fixture.setTimer,
+    clearTimer: fixture.clearTimer,
+  })
+  loop.bind("session-stale-guidance-probe", fixture.services)
+  await activateWithAuthority(loop, "session-stale-guidance-probe", {
+    goalId: "goal-stale-guidance",
+    taskBody: "LoopX task body",
+  })
+
+  // Start pre-guidance evaluation whose quota probe remains pending.
+  const preGuidanceSettle = loop.settle("session-stale-guidance-probe")
+  for (let index = 0; index < 5 && calls.quota === 0; index += 1) {
+    await Promise.resolve()
+  }
+  assert.equal(calls.quota, 1)
+
+  // Owner sends in-band guidance and the guidance turn settles BEFORE the old probe resolves.
+  await loop.ownerInput("session-stale-guidance-probe")
+  const postGuidanceSettle = loop.settle("session-stale-guidance-probe")
+  await freshCalled
+  assert.equal(calls.quota, 2, "settle after owner guidance must obtain fresh admission instead of coalescing")
+
+  // Stale pre-guidance probe returns run_now AFTER settle lifted guidanceFence: must be ignored!
+  releaseOldProbe({ should_run: true, scheduler_hint: { action: "run_now" } })
+  await preGuidanceSettle
+  assert.equal(calls.send, 0, "stale pre-guidance run_now must never dispatch after guidance settles")
+
+  // Fresh post-guidance probe returns Core pause: must be honored.
+  freshProbeResolver({
+    should_run: false,
+    scheduler_hint: { action: "stop_until_explicit_resume", reason: "core_paused" },
+  })
+  await postGuidanceSettle
+
+  assert.equal(calls.quota, 2)
+  assert.equal(calls.send, 0)
+  assert.equal((await store.read("session-stale-guidance-probe")).autoResume, false)
+})
+
+
 test("abort during an in-flight probe fences the pending continuation", async () => {
   let releaseDecision
   const pendingDecision = new Promise((resolve) => {

@@ -877,6 +877,10 @@ export function createGoalLoop(options) {
   // prevents an already in-flight quota probe from injecting mid-turn without
   // permanently pausing autoResume once the guidance turn finishes normally.
   const guidanceFences = new Map()
+  // Monotonic per-session evaluation generation bumped whenever owner guidance
+  // starts, so an evaluation that began before guidance is invalidated forever
+  // and settle() always takes fresh quota admission once guidance finishes.
+  const evaluationEpochs = new Map()
   const pendingRearms = new Map()
   let disposed = false
   let epoch = 0
@@ -928,9 +932,10 @@ export function createGoalLoop(options) {
     if (disposed) return
     const instanceEpoch = epoch
     const inputFence = inputFences.get(key)
+    const evalEpoch = evaluationEpochs.get(key) || 0
     const isCurrent = () => !disposed && epoch === instanceEpoch &&
       inputFences.get(key) === inputFence && !inputFence?.blocked &&
-      !guidanceFences.get(key)
+      !guidanceFences.get(key) && (evaluationEpochs.get(key) || 0) === evalEpoch
     if (!isCurrent()) return
     const services = contexts.get(key)
     if (!services) {
@@ -1125,6 +1130,8 @@ export function createGoalLoop(options) {
       }
     }
     guidanceFences.set(key, true)
+    evaluationEpochs.set(key, (evaluationEpochs.get(key) || 0) + 1)
+    evaluations.delete(key)
     cancelScheduled(key)
   }
 
