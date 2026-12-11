@@ -698,10 +698,8 @@ def test_chat_bundle_resolves_deprecated_dashboard_location(tmp_path, monkeypatc
 
 
 def test_repo_root_anchor_resolves_shared_modules_across_dashboard_depths(tmp_path):
-    anchor_src = (
-        Path(__file__).resolve().parents[2]
-        / "apps/presentation/dashboard/repo-root-anchor.mjs"
-    )
+    repo = Path(__file__).resolve().parents[2]
+    anchor_src = repo / legacy_dashboard_relpath(repo) / "repo-root-anchor.mjs"
     # Place a decoy sibling checkout one directory above repo_root so naive
     # relative traversal from deprecated/dashboard would escape into it.
     decoy = tmp_path / "loopx/control_plane"
