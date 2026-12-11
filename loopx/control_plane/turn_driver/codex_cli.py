@@ -115,7 +115,11 @@ OUTPUT_DRAIN_TIMEOUT_SECONDS = 2.0
 _STRUCTURED_FAILURE_CATEGORIES = {
     "-32001": "provider_overloaded",
     "authentication_failed": "auth_failed",
+    "bad_gateway": "provider_overloaded",
+    "badgateway": "provider_overloaded",
     "insufficient_quota": "quota_exhausted",
+    "internal_server_error": "provider_overloaded",
+    "internalservererror": "provider_overloaded",
     "invalid_api_key": "auth_failed",
     "invalid_json_schema": "output_schema_rejected",
     "model_at_capacity": "provider_capacity",
@@ -123,6 +127,8 @@ _STRUCTURED_FAILURE_CATEGORIES = {
     "quota_exceeded": "quota_exhausted",
     "rate_limit_exceeded": "rate_limited",
     "rate_limited": "rate_limited",
+    "response_stream_disconnected": "transport_lost",
+    "responsestreamdisconnected": "transport_lost",
     "server_is_overloaded": "provider_overloaded",
     "server_overloaded": "provider_overloaded",
     "serveroverloaded": "provider_overloaded",
@@ -137,7 +143,10 @@ _STRUCTURED_FAILURE_CATEGORIES = {
 _STRUCTURED_HTTP_STATUS_CATEGORIES = {
     401: "auth_failed",
     429: "rate_limited",
+    500: "provider_overloaded",
+    502: "provider_overloaded",
     503: "provider_overloaded",
+    504: "provider_overloaded",
 }
 _FAILURE_KINDS = {
     "auth_failed": "auth_failed",
@@ -148,6 +157,7 @@ _FAILURE_KINDS = {
     "quota_exhausted": "quota_exhausted",
     "rate_limited": "rate_limited",
     "session_missing": "session_missing",
+    "transport_lost": "transport_lost",
     "unknown": "unknown",
 }
 _FAILURE_CATEGORY_PRIORITY = {
@@ -160,6 +170,7 @@ _FAILURE_CATEGORY_PRIORITY = {
     "rate_limited": 2,
     "provider_capacity": 3,
     "provider_overloaded": 3,
+    "transport_lost": 3,
 }
 
 
@@ -273,13 +284,16 @@ def _codex_error_info_category(value: Any) -> tuple[str | None, bool]:
     if len(value) != 1:
         return None, True
     variant, details = next(iter(value.items()))
-    category = _structured_failure_category(variant)
-    if category is not None:
-        return category, True
     detail = _mapping(details)
     for field in ("httpStatusCode", "http_status_code", "statusCode", "status_code"):
         if field in detail:
-            return _structured_http_status_category(detail.get(field)), True
+            status_category = _structured_http_status_category(detail.get(field))
+            if status_category is not None:
+                return status_category, True
+            return None, True
+    category = _structured_failure_category(variant)
+    if category is not None:
+        return category, True
     return None, True
 
 
