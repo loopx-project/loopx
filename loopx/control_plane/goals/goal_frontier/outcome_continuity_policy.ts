@@ -1,9 +1,8 @@
 import {compactPythonWhitespace} from "../../coordination/python_whitespace.ts";
-import type {JsonObject} from "../../effect_program.ts";
 import {EffectRuntimeRequestError} from "../../effect_runtime_errors.ts";
 import lifecycle from "../../goal_vision_lifecycle.json" with {type: "json"};
-import {requireJsonObject} from "../../runtime_decode.ts";
-import {parseIsoTimestamp} from "../../runtime_timestamp.ts";
+import {type JsonObject, requireJsonObject} from "../../runtime_decode.ts";
+import {parseTodoTimestampMicros} from "../../runtime_timestamp.ts";
 
 export const VISION_OUTCOME_CHECKPOINT_REQUIRED_TRIGGER = "vision_outcome_checkpoint_required";
 export const VISION_CHECKPOINT_MISSING_TRIGGER = "vision_checkpoint_missing";
@@ -82,11 +81,10 @@ function agentScopeItemClaimedBy(item: JsonObject): string | null {
   return candidate && TODO_AGENT_CLAIM_PATTERN.test(candidate) ? candidate : null;
 }
 
-function isoTimestampSeconds(value: unknown): number | null {
+function isoTimestampMicros(value: unknown): bigint | null {
   const text = pythonStrOrEmpty(value).trim();
   if (!text) return null;
-  const parsed = parseIsoTimestamp(text);
-  return parsed !== null ? parsed.getTime() / 1000 : null;
+  return parseTodoTimestampMicros(text);
 }
 
 export function outcomeVisionCheckpointFromRun(
@@ -320,21 +318,21 @@ export function acceptanceGapsFromTodoCompletionCheckpoint(
   const rawRecent = Array.isArray(summary.recent_completed_advancement_items)
     ? summary.recent_completed_advancement_items
     : [];
-  const completedWithTs: Array<{item: JsonObject; ts: number}> = [];
+  const completedWithTs: Array<{item: JsonObject; ts: bigint}> = [];
   for (const rawItem of rawRecent) {
     if (!isPlainObject(rawItem)) continue;
     if (agentScopeItemClaimedBy(rawItem) !== agentId) continue;
-    const ts = isoTimestampSeconds(rawItem.completed_at);
+    const ts = isoTimestampMicros(rawItem.completed_at);
     if (ts !== null) {
       completedWithTs.push({item: rawItem, ts});
     }
   }
-  completedWithTs.sort((a, b) => b.ts - a.ts);
+  completedWithTs.sort((a, b) => (b.ts > a.ts ? 1 : b.ts < a.ts ? -1 : 0));
   if (completedWithTs.length === 0) return [];
   const latest = completedWithTs[0]!;
 
   const checkpointObj = isPlainObject(checkpoint) ? checkpoint : null;
-  const checkpointGeneratedAt = checkpointObj !== null ? isoTimestampSeconds(checkpointObj.generated_at) : null;
+  const checkpointGeneratedAt = checkpointObj !== null ? isoTimestampMicros(checkpointObj.generated_at) : null;
   const visionObj: JsonObject = visionPresent ? agentVision : {};
   if (
     checkpointObj !== null

@@ -103,3 +103,38 @@ test("todo completion checkpoint enforces threshold and closed vision short-circ
   });
   assert.equal((routed.gaps as unknown[]).length, 1);
 });
+
+test("todo completion checkpoint preserves microsecond ordering across sub-millisecond boundary", () => {
+  const checkpoint = {
+    agent_id: "agent-a",
+    satisfied: true,
+    generated_at: "2026-10-12T00:10:00.123050Z",
+    triggers: [{kind: "material_delivery_outcome", delivery_outcome: "outcome_progress"}],
+  };
+  const agentVision = {
+    agent_id: "agent-a",
+    state: "vision_patch_proposed",
+    vision_patch: {acceptance_summary: "Ship clean."},
+  };
+  const summary = {
+    recent_completed_advancement_items: [
+      {todo_id: "todo_invalid", claimed_by: "agent-a", completed_at: "not-a-timestamp"},
+      {todo_id: "todo_1", claimed_by: "agent-a", completed_at: "2026-10-12T00:10:00.123100Z"},
+      {todo_id: "todo_2", claimed_by: "agent-a", completed_at: "2026-10-12T00:11:00Z"},
+      {todo_id: "todo_3", claimed_by: "agent-a", completed_at: "2026-10-12T00:12:00Z"},
+      {todo_id: "todo_4", claimed_by: "agent-a", completed_at: "2026-10-12T00:13:00Z"},
+      {todo_id: "todo_5", claimed_by: "agent-a", completed_at: "2026-10-12T00:14:00Z"},
+    ],
+  };
+
+  const gaps = acceptanceGapsFromTodoCompletionCheckpoint(
+    agentVision,
+    checkpoint,
+    summary,
+    "agent-a",
+    5,
+  );
+  assert.equal(gaps.length, 1);
+  assert.equal(gaps[0]!.kind, VISION_OUTCOME_CHECKPOINT_REQUIRED_TRIGGER);
+  assert.equal(gaps[0]!.completed_todo_count, 5);
+});
