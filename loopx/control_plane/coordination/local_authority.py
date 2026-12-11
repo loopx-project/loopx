@@ -565,7 +565,7 @@ LOCAL_COORDINATION_TODO_COMMIT_CURRENT_RESULT_SCHEMA = (
 )
 
 
-def check_canonical_todo_commit_current(
+def inspect_canonical_todo_commit_current(
     *,
     runtime_root: Path,
     goal_id: str,
@@ -573,13 +573,15 @@ def check_canonical_todo_commit_current(
     provider_revision: str,
     cursor: str,
     operation_id: str | None = None,
-) -> str:
-    """Return whether a committed Todo transaction is still latest for that Todo.
+) -> dict[str, Any]:
+    """Return canonical Todo commit currency status and current Goal revision.
 
-    Returns ``"current"`` when no later canonical transaction in the Goal
+    ``status`` is ``"current"`` when no later canonical transaction in the Goal
     touched ``todo_id`` (unrelated Goal Todos do not supersede it),
     ``"superseded"`` when a later canonical transaction touched ``todo_id`` or
     mutated its record, and ``"unavailable"`` when canonical verification fails.
+    When ``status == "current"``, ``provider_revision`` and ``cursor`` identify
+    the verified Goal-wide authority head observed by the check.
     """
     request: dict[str, Any] = {
         "schema_version": LOCAL_COORDINATION_TODO_COMMIT_CURRENT_REQUEST_SCHEMA,
@@ -598,7 +600,7 @@ def check_canonical_todo_commit_current(
             timeout=LOCAL_COORDINATION_TODO_LIST_TIMEOUT_SECONDS,
         )
     except Exception:
-        return "unavailable"
+        return {"status": "unavailable"}
     if (
         not isinstance(result, Mapping)
         or result.get("schema_version") != LOCAL_COORDINATION_TODO_COMMIT_CURRENT_RESULT_SCHEMA
@@ -606,11 +608,57 @@ def check_canonical_todo_commit_current(
         or result.get("decision_read_from_provider") is not True
         or result.get("legacy_fallback_used") is not False
     ):
-        return "unavailable"
+        return {"status": "unavailable"}
     status = result.get("status")
-    if status in {"current", "superseded"}:
-        return str(status)
-    return "unavailable"
+    if status not in {"current", "superseded"}:
+        return {"status": "unavailable"}
+    raw_revision = result.get("provider_revision")
+    raw_cursor = result.get("cursor")
+    current_revision = (
+        raw_revision.strip()
+        if isinstance(raw_revision, str) and raw_revision.strip()
+        else None
+    )
+    current_cursor = (
+        raw_cursor.strip()
+        if isinstance(raw_cursor, str) and raw_cursor.strip()
+        else None
+    )
+    if status == "current" and (not current_revision or not current_cursor):
+        return {"status": "unavailable"}
+    return {
+        "status": str(status),
+        "provider_revision": current_revision,
+        "cursor": current_cursor,
+    }
+
+
+def check_canonical_todo_commit_current(
+    *,
+    runtime_root: Path,
+    goal_id: str,
+    todo_id: str,
+    provider_revision: str,
+    cursor: str,
+    operation_id: str | None = None,
+) -> str:
+    """Return whether a committed Todo transaction is still latest for that Todo.
+
+    Returns ``"current"`` when no later canonical transaction in the Goal
+    touched ``todo_id`` (unrelated Goal Todos do not supersede it),
+    ``"superseded"`` when a later canonical transaction touched ``todo_id`` or
+    mutated its record, and ``"unavailable"`` when canonical verification fails.
+    """
+    return str(
+        inspect_canonical_todo_commit_current(
+            runtime_root=runtime_root,
+            goal_id=goal_id,
+            todo_id=todo_id,
+            provider_revision=provider_revision,
+            cursor=cursor,
+            operation_id=operation_id,
+        )["status"]
+    )
 
 
 def canonical_todo_items(todos: list[dict[str, Any]]) -> list[dict[str, Any]]:

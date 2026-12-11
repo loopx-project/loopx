@@ -8,8 +8,9 @@ from pathlib import Path
 from typing import Any
 
 from ..control_plane.coordination.local_authority import (
-    LocalCoordinationAuthorityRejection,
+    LocalCoordinationAuthorityUnavailable,
     check_canonical_todo_commit_current,
+    inspect_canonical_todo_commit_current,
 )
 from ..control_plane.runtime.time import now_utc, parse_timestamp
 from ..control_plane.todos.list_readback import list_goal_todos
@@ -17,11 +18,16 @@ from ..control_plane.todos.mutation_api import complete_goal_todo, update_goal_t
 from .todo_source import resolve_chat_todo_source
 
 
+_MAX_RUN_NOW_DUE_RESTORE_ATTEMPTS = 4
+
+
 @dataclass(frozen=True)
 class _MonitorRunNowDueAdvance:
     effective_due: str | None
     previous_due: str | None = None
     expected_provider_revision: str | None = None
+    commit_cursor: str | None = None
+    commit_operation_id: str | None = None
     owner_id: str | None = None
 
 
@@ -359,12 +365,30 @@ class ChatMonitorActionMixin:
             if isinstance(raw_advanced_revision, str) and raw_advanced_revision.strip()
             else None
         )
+        raw_advanced_cursor = updated.get("cursor")
+        advanced_cursor = (
+            raw_advanced_cursor.strip()
+            if isinstance(raw_advanced_cursor, str) and raw_advanced_cursor.strip()
+            else None
+        )
+        raw_original = updated.get("original_receipt")
+        commit_operation_id = (
+            raw_original.get("operation_id")
+            if isinstance(raw_original, Mapping) and isinstance(raw_original.get("operation_id"), str)
+            else (
+                updated.get("operation_id")
+                if isinstance(updated.get("operation_id"), str)
+                else f"action-{proposal_id}-due-now"
+            )
+        )
         if updated.get("changed") is not True or not advanced_revision:
             return _MonitorRunNowDueAdvance(effective_due=persisted_due or due_now_iso)
         return _MonitorRunNowDueAdvance(
             effective_due=persisted_due or due_now_iso,
             previous_due=raw_due_str,
             expected_provider_revision=advanced_revision,
+            commit_cursor=advanced_cursor,
+            commit_operation_id=commit_operation_id,
             owner_id=owner_id,
         )
 
@@ -391,22 +415,51 @@ class ChatMonitorActionMixin:
                 or (monitor_todo.get("claimed_by") if isinstance(monitor_todo, Mapping) else None)
                 or agent_id
             ).strip()
-            update_goal_todo(
-                **source.writer_scope(),
-                routing_registry_witness=source.routing_registry_witness,
-                goal_id=goal_id,
-                todo_id=todo_id,
-                agent_id=owner_id,
-                authority_reason="owner-confirmed typed Chat action",
-                monitor_metadata={"next_due_at": due_advance.previous_due},
-                update_operation_id=f"action-{proposal_id}-due-restore",
-                update_expected_provider_revision=due_advance.expected_provider_revision,
-                dry_run=False,
-            )
-        except LocalCoordinationAuthorityRejection:
-            # A newer canonical revision already superseded our temporary advance;
-            # skip rollback so concurrent reschedules or edits are preserved.
-            pass
+            expected_revision = due_advance.expected_provider_revision
+            for attempt in range(_MAX_RUN_NOW_DUE_RESTORE_ATTEMPTS):
+                try:
+                    update_goal_todo(
+                        **source.writer_scope(),
+                        routing_registry_witness=source.routing_registry_witness,
+                        goal_id=goal_id,
+                        todo_id=todo_id,
+                        agent_id=owner_id,
+                        authority_reason="owner-confirmed typed Chat action",
+                        monitor_metadata={"next_due_at": due_advance.previous_due},
+                        update_operation_id=f"action-{proposal_id}-due-restore",
+                        update_expected_provider_revision=expected_revision,
+                        dry_run=False,
+                    )
+                    return
+                except LocalCoordinationAuthorityUnavailable as exc:
+                    if exc.code != "provider_revision_mismatch":
+                        return
+                    if (
+                        attempt + 1 >= _MAX_RUN_NOW_DUE_RESTORE_ATTEMPTS
+                        or not due_advance.commit_cursor
+                    ):
+                        return
+                    commit_check = inspect_canonical_todo_commit_current(
+                        runtime_root=source.runtime_root,
+                        goal_id=goal_id,
+                        todo_id=todo_id,
+                        provider_revision=due_advance.expected_provider_revision,
+                        cursor=due_advance.commit_cursor,
+                        operation_id=due_advance.commit_operation_id,
+                    )
+                    if commit_check.get("status") != "current":
+                        # Target Todo was touched by a newer canonical commit (even
+                        # if it landed on the same date) or currency could not be
+                        # verified; stop and preserve its current canonical state.
+                        return
+                    fresh_revision = commit_check.get("provider_revision")
+                    if (
+                        not isinstance(fresh_revision, str)
+                        or not fresh_revision
+                        or fresh_revision == expected_revision
+                    ):
+                        return
+                    expected_revision = fresh_revision
         except Exception:
             pass
 

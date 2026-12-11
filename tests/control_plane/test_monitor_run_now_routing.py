@@ -850,6 +850,8 @@ def test_run_now_failed_submit_preserves_concurrent_reschedule_and_same_date_rev
     agent_id = "steward"
     initial_due = "2099-02-01T06:00:00Z"
     rescheduled_due = "2099-01-01T09:00:00Z"
+    sibling_initial_due = "2099-03-01T06:00:00Z"
+    sibling_rescheduled_due = "2099-04-01T12:00:00Z"
     project, runtime, registry = _seed_future_monitors_fixture(
         tmp_path,
         goal_id=goal_id,
@@ -886,19 +888,36 @@ def test_run_now_failed_submit_preserves_concurrent_reschedule_and_same_date_rev
                 "next_due_at": initial_due,
                 "watch_only": "true",
             },
+            {
+                "schema_version": "todo_item_v0",
+                "todo_id": "todo_mon_interleave_2",
+                "role": "agent",
+                "status": "open",
+                "done": False,
+                "text": "Watch unrelated sibling monitor in same Goal",
+                "archive_state": "active",
+                "source_section": "Agent Todo",
+                "index": 3,
+                "task_class": "continuous_monitor",
+                "claimed_by": agent_id,
+                "target_key": "steward-interleave-2",
+                "cadence": "12h",
+                "next_due_at": sibling_initial_due,
+                "watch_only": "true",
+            },
         ],
     )
 
-    def read_monitor_and_revision() -> tuple[dict[str, object], str]:
+    def read_monitor_and_revision(
+        todo_id: str = "todo_mon_interleave_1",
+    ) -> tuple[dict[str, object], str]:
         snapshot = list_goal_todos(
             registry_path=registry,
             goal_id=goal_id,
             runtime_root_arg=str(runtime),
             limit=None,
         )
-        todo = next(
-            row for row in snapshot["todos"] if row["todo_id"] == "todo_mon_interleave_1"
-        )
+        todo = next(row for row in snapshot["todos"] if row["todo_id"] == todo_id)
         revision = str(snapshot["authority_read"]["provider_revision"])
         return todo, revision
 
@@ -1109,8 +1128,10 @@ def test_run_now_failed_submit_preserves_concurrent_reschedule_and_same_date_rev
     assert after_same_date_todo["next_due_at"] == recorded["same_date_due"]
     assert after_same_date_rev == recorded["same_date_rev"]
 
-    # 3. Control: without any concurrent edit after advance, rollback still restores initial_due.
-    reset_control = update_goal_todo(
+    # 3. Unrelated sibling monitor reschedule in the same Goal: Goal-wide provider_revision
+    #    advances, but A still holds our exact temporary advance commit so rollback MUST
+    #    restore A to initial_due (rejecting later native monitor-poll) while preserving B.
+    reset_for_sibling = update_goal_todo(
         registry_path=registry,
         runtime_root_arg=str(runtime),
         goal_id=goal_id,
@@ -1118,12 +1139,64 @@ def test_run_now_failed_submit_preserves_concurrent_reschedule_and_same_date_rev
         agent_id=agent_id,
         authority_reason="owner-confirmed typed Chat action",
         monitor_metadata={"next_due_at": initial_due},
-        update_operation_id="reset-before-control-rollback",
+        update_operation_id="reset-before-unrelated-sibling",
         update_expected_provider_revision=after_same_date_rev,
         dry_run=False,
     )
-    assert reset_control.get("ok") is True
+    assert reset_for_sibling.get("ok") is True
 
+    def _unrelated_sibling_reschedule_then_fail(monitor_deadline: str | None) -> None:
+        advanced_todo, advanced_rev = read_monitor_and_revision("todo_mon_interleave_1")
+        assert monitor_deadline == advanced_todo["next_due_at"]
+        sibling_update = update_goal_todo(
+            registry_path=registry,
+            runtime_root_arg=str(runtime),
+            goal_id=goal_id,
+            todo_id="todo_mon_interleave_2",
+            agent_id=agent_id,
+            authority_reason="owner-confirmed typed Chat action",
+            monitor_metadata={"next_due_at": sibling_rescheduled_due},
+            update_operation_id="concurrent-sibling-reschedule-1",
+            update_expected_provider_revision=advanced_rev,
+            dry_run=False,
+        )
+        assert sibling_update.get("ok") is True
+        sibling_after, after_sibling_rev = read_monitor_and_revision("todo_mon_interleave_2")
+        assert sibling_after["next_due_at"] == sibling_rescheduled_due
+        assert after_sibling_rev != advanced_rev
+        raise EffectRuntimeRejected("steward background watch carrier raced to busy")
+
+    submit_hook["fn"] = _unrelated_sibling_reschedule_then_fail
+    with pytest.raises(ProtectedActionGate) as sibling_err:
+        host._apply_monitor_update(
+            "prop-interleave-unrelated-sibling",
+            {"expected_state_fingerprint": f"fp-{goal_id}"},
+            {
+                "goal_id": goal_id,
+                "todo_id": "todo_mon_interleave_1",
+                "agent_id": agent_id,
+                "operation": "run_now",
+            },
+        )
+    assert sibling_err.value.gate["kind"] == "monitor_carrier_busy"
+    after_sibling_a, _ = read_monitor_and_revision("todo_mon_interleave_1")
+    after_sibling_b, _ = read_monitor_and_revision("todo_mon_interleave_2")
+    assert after_sibling_a["next_due_at"] == initial_due
+    assert after_sibling_b["next_due_at"] == sibling_rescheduled_due
+    rejected_after_rollback = _native_adapter_monitor_poll(
+        registry=registry,
+        runtime=runtime,
+        goal_id=goal_id,
+        agent_id=agent_id,
+        turn_instance_id="manual-run-now.prop-interleave-unrelated-sibling",
+        todo_id="todo_mon_interleave_1",
+        target_key="steward-interleave-1",
+        result_hash="sha256:after-sibling-rollback",
+    )
+    assert rejected_after_rollback.get("ok") is False
+    assert rejected_after_rollback.get("error_code") == "monitor_poll_admission_rejected"
+
+    # 4. Control: without any concurrent edit after advance, rollback still restores initial_due.
     def _plain_submit_failure(_monitor_deadline: str | None) -> None:
         raise EffectRuntimeRejected("carrier busy without concurrent edit")
 
@@ -1140,13 +1213,14 @@ def test_run_now_failed_submit_preserves_concurrent_reschedule_and_same_date_rev
             },
         )
     assert control_err.value.gate["kind"] == "monitor_carrier_busy"
-    restored_todo, _ = read_monitor_and_revision()
+    restored_todo, _ = read_monitor_and_revision("todo_mon_interleave_1")
     assert restored_todo["next_due_at"] == initial_due
 
 
 def test_run_now_regular_goal_failed_submit_preserves_concurrent_reschedule(
     tmp_path: Path,
 ) -> None:
+    from monitor_poll_canonical_fixture import _cli
     from loopx.control_plane.todos.list_readback import list_goal_todos
     from loopx.control_plane.todos.mutation_api import update_goal_todo
 
@@ -1154,6 +1228,8 @@ def test_run_now_regular_goal_failed_submit_preserves_concurrent_reschedule(
     agent_id = "codex"
     initial_due = "2099-02-01T06:00:00Z"
     rescheduled_due = "2099-01-01T09:00:00Z"
+    sibling_initial_due = "2099-03-01T06:00:00Z"
+    sibling_rescheduled_due = "2099-04-01T12:00:00Z"
     project, runtime, registry = _seed_future_monitors_fixture(
         tmp_path,
         goal_id=goal_id,
@@ -1190,23 +1266,40 @@ def test_run_now_regular_goal_failed_submit_preserves_concurrent_reschedule(
                 "next_due_at": initial_due,
                 "watch_only": "true",
             },
+            {
+                "schema_version": "todo_item_v0",
+                "todo_id": "todo_reg_interleave_2",
+                "role": "agent",
+                "status": "open",
+                "done": False,
+                "text": "Watch unrelated regular goal sibling monitor",
+                "archive_state": "active",
+                "source_section": "Agent Todo",
+                "index": 3,
+                "task_class": "continuous_monitor",
+                "claimed_by": agent_id,
+                "target_key": "regular-interleave-2",
+                "cadence": "4h",
+                "next_due_at": sibling_initial_due,
+                "watch_only": "true",
+            },
         ],
     )
 
-    def read_monitor_and_revision() -> tuple[dict[str, object], str]:
+    def read_monitor_and_revision(
+        todo_id: str = "todo_reg_interleave_1",
+    ) -> tuple[dict[str, object], str]:
         snapshot = list_goal_todos(
             registry_path=registry,
             goal_id=goal_id,
             runtime_root_arg=str(runtime),
             limit=None,
         )
-        todo = next(
-            row for row in snapshot["todos"] if row["todo_id"] == "todo_reg_interleave_1"
-        )
+        todo = next(row for row in snapshot["todos"] if row["todo_id"] == todo_id)
         return todo, str(snapshot["authority_read"]["provider_revision"])
 
     recorded: dict[str, str] = {}
-    interleave = {"enabled": True}
+    submit_hook: dict[str, object] = {"fn": None}
 
     class _RegularInterleavingController:
         project_contexts = SimpleNamespace(conversation_bindings=None)
@@ -1215,23 +1308,9 @@ def test_run_now_regular_goal_failed_submit_preserves_concurrent_reschedule(
             return {"session_id": "sess-reg-interleave"}, True
 
         def submit_turn(self, **_kwargs: object) -> tuple[dict[str, object], bool]:
-            if interleave["enabled"]:
-                _, advanced_rev = read_monitor_and_revision()
-                rescheduled = update_goal_todo(
-                    registry_path=registry,
-                    runtime_root_arg=str(runtime),
-                    goal_id=goal_id,
-                    todo_id="todo_reg_interleave_1",
-                    agent_id=agent_id,
-                    authority_reason="owner-confirmed typed Chat action",
-                    monitor_metadata={"next_due_at": rescheduled_due},
-                    update_operation_id="reg-concurrent-reschedule-1",
-                    update_expected_provider_revision=advanced_rev,
-                    dry_run=False,
-                )
-                assert rescheduled.get("ok") is True
-                _, after_rev = read_monitor_and_revision()
-                recorded["rescheduled_rev"] = after_rev
+            hook = submit_hook["fn"]
+            if callable(hook):
+                hook()
             raise RuntimeError("transient submit error")
 
     class _RegularHost(ChatMonitorActionMixin):
@@ -1253,7 +1332,26 @@ def test_run_now_regular_goal_failed_submit_preserves_concurrent_reschedule(
 
     host = _RegularHost()
 
-    # 1. Concurrent reschedule between advance and failed submit_turn is preserved.
+    # 1. Concurrent reschedule of target A between advance and failed submit_turn is preserved.
+    def _reg_reschedule_a() -> None:
+        _, advanced_rev = read_monitor_and_revision("todo_reg_interleave_1")
+        rescheduled = update_goal_todo(
+            registry_path=registry,
+            runtime_root_arg=str(runtime),
+            goal_id=goal_id,
+            todo_id="todo_reg_interleave_1",
+            agent_id=agent_id,
+            authority_reason="owner-confirmed typed Chat action",
+            monitor_metadata={"next_due_at": rescheduled_due},
+            update_operation_id="reg-concurrent-reschedule-1",
+            update_expected_provider_revision=advanced_rev,
+            dry_run=False,
+        )
+        assert rescheduled.get("ok") is True
+        _, after_rev = read_monitor_and_revision("todo_reg_interleave_1")
+        recorded["rescheduled_rev"] = after_rev
+
+    submit_hook["fn"] = _reg_reschedule_a
     with pytest.raises(RuntimeError, match="transient submit error"):
         host._apply_monitor_update(
             "prop-reg-interleave-1",
@@ -1265,12 +1363,153 @@ def test_run_now_regular_goal_failed_submit_preserves_concurrent_reschedule(
                 "operation": "run_now",
             },
         )
-    after_todo, after_rev = read_monitor_and_revision()
+    after_todo, after_rev = read_monitor_and_revision("todo_reg_interleave_1")
     assert after_todo["next_due_at"] == rescheduled_due
     assert after_rev == recorded["rescheduled_rev"]
 
-    # 2. Control: without a concurrent edit, failed submit_turn restores rescheduled_due.
-    interleave["enabled"] = False
+    # 2. Same-date newer write to target A is also preserved (never rolled back).
+    reset_reg = update_goal_todo(
+        registry_path=registry,
+        runtime_root_arg=str(runtime),
+        goal_id=goal_id,
+        todo_id="todo_reg_interleave_1",
+        agent_id=agent_id,
+        authority_reason="owner-confirmed typed Chat action",
+        monitor_metadata={"next_due_at": initial_due},
+        update_operation_id="reg-reset-before-same-date",
+        update_expected_provider_revision=after_rev,
+        dry_run=False,
+    )
+    assert reset_reg.get("ok") is True
+
+    def _reg_same_date_newer_write_a() -> None:
+        advanced_todo, advanced_rev = read_monitor_and_revision("todo_reg_interleave_1")
+        advanced_due = str(advanced_todo["next_due_at"])
+        step_one = update_goal_todo(
+            registry_path=registry,
+            runtime_root_arg=str(runtime),
+            goal_id=goal_id,
+            todo_id="todo_reg_interleave_1",
+            agent_id=agent_id,
+            authority_reason="owner-confirmed typed Chat action",
+            monitor_metadata={"next_due_at": rescheduled_due},
+            update_operation_id="reg-same-date-step-1",
+            update_expected_provider_revision=advanced_rev,
+            dry_run=False,
+        )
+        assert step_one.get("ok") is True
+        step_two = update_goal_todo(
+            registry_path=registry,
+            runtime_root_arg=str(runtime),
+            goal_id=goal_id,
+            todo_id="todo_reg_interleave_1",
+            agent_id=agent_id,
+            authority_reason="owner-confirmed typed Chat action",
+            monitor_metadata={"next_due_at": advanced_due},
+            update_operation_id="reg-same-date-step-2",
+            update_expected_provider_revision=str(step_one["provider_revision"]),
+            dry_run=False,
+        )
+        assert step_two.get("ok") is True
+        same_date_todo, same_date_rev = read_monitor_and_revision("todo_reg_interleave_1")
+        assert same_date_todo["next_due_at"] == advanced_due
+        assert same_date_rev != advanced_rev
+        recorded["reg_same_date_due"] = advanced_due
+        recorded["reg_same_date_rev"] = same_date_rev
+
+    submit_hook["fn"] = _reg_same_date_newer_write_a
+    with pytest.raises(RuntimeError, match="transient submit error"):
+        host._apply_monitor_update(
+            "prop-reg-interleave-same-date",
+            {"expected_state_fingerprint": f"fp-{goal_id}"},
+            {
+                "goal_id": goal_id,
+                "todo_id": "todo_reg_interleave_1",
+                "agent_id": agent_id,
+                "operation": "run_now",
+            },
+        )
+    after_same_date_a, after_same_date_rev = read_monitor_and_revision("todo_reg_interleave_1")
+    assert after_same_date_a["next_due_at"] == recorded["reg_same_date_due"]
+    assert after_same_date_rev == recorded["reg_same_date_rev"]
+
+    # 3. Unrelated monitor B reschedule in same Goal: A still rolls back to initial_due
+    #    (and real monitor-poll on A is rejected), while B keeps its new schedule.
+    reset_for_sibling = update_goal_todo(
+        registry_path=registry,
+        runtime_root_arg=str(runtime),
+        goal_id=goal_id,
+        todo_id="todo_reg_interleave_1",
+        agent_id=agent_id,
+        authority_reason="owner-confirmed typed Chat action",
+        monitor_metadata={"next_due_at": initial_due},
+        update_operation_id="reg-reset-before-sibling",
+        update_expected_provider_revision=after_same_date_rev,
+        dry_run=False,
+    )
+    assert reset_for_sibling.get("ok") is True
+
+    def _reg_unrelated_sibling_reschedule() -> None:
+        _, advanced_rev = read_monitor_and_revision("todo_reg_interleave_1")
+        sibling_res = update_goal_todo(
+            registry_path=registry,
+            runtime_root_arg=str(runtime),
+            goal_id=goal_id,
+            todo_id="todo_reg_interleave_2",
+            agent_id=agent_id,
+            authority_reason="owner-confirmed typed Chat action",
+            monitor_metadata={"next_due_at": sibling_rescheduled_due},
+            update_operation_id="reg-unrelated-sibling-reschedule-1",
+            update_expected_provider_revision=advanced_rev,
+            dry_run=False,
+        )
+        assert sibling_res.get("ok") is True
+
+    submit_hook["fn"] = _reg_unrelated_sibling_reschedule
+    with pytest.raises(RuntimeError, match="transient submit error"):
+        host._apply_monitor_update(
+            "prop-reg-interleave-sibling",
+            {"expected_state_fingerprint": f"fp-{goal_id}"},
+            {
+                "goal_id": goal_id,
+                "todo_id": "todo_reg_interleave_1",
+                "agent_id": agent_id,
+                "operation": "run_now",
+            },
+        )
+    after_sibling_a, _ = read_monitor_and_revision("todo_reg_interleave_1")
+    after_sibling_b, _ = read_monitor_and_revision("todo_reg_interleave_2")
+    assert after_sibling_a["next_due_at"] == initial_due
+    assert after_sibling_b["next_due_at"] == sibling_rescheduled_due
+    code_deny, res_deny = _cli(
+        registry,
+        runtime,
+        "quota",
+        "monitor-poll",
+        "--goal-id",
+        goal_id,
+        "--agent-id",
+        agent_id,
+        "--runtime-profile",
+        "generic_cli",
+        "--available-capability",
+        "network",
+        "--available-capability",
+        "external_evidence_poll",
+        "--todo-id",
+        "todo_reg_interleave_1",
+        "--target-key",
+        "regular-interleave-1",
+        "--result-hash",
+        "sha256:reg-after-sibling-rollback",
+        "--execute",
+    )
+    assert code_deny != 0
+    assert isinstance(res_deny, dict)
+    assert res_deny.get("error_code") == "monitor_poll_admission_rejected"
+
+    # 4. Control: without a concurrent edit, failed submit_turn restores initial_due cleanly.
+    submit_hook["fn"] = None
     with pytest.raises(RuntimeError, match="transient submit error"):
         host._apply_monitor_update(
             "prop-reg-interleave-2",
@@ -1282,5 +1521,5 @@ def test_run_now_regular_goal_failed_submit_preserves_concurrent_reschedule(
                 "operation": "run_now",
             },
         )
-    restored_todo, _ = read_monitor_and_revision()
-    assert restored_todo["next_due_at"] == rescheduled_due
+    restored_todo, _ = read_monitor_and_revision("todo_reg_interleave_1")
+    assert restored_todo["next_due_at"] == initial_due
