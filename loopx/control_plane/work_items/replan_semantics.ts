@@ -875,12 +875,19 @@ export function projectReplanSemantics(value: unknown): JsonObject {
     && Number.isFinite(request.open_runnable_advancement_count)
     ? Math.trunc(request.open_runnable_advancement_count)
     : null;
-  const hasTodoDelta = Array.isArray(vision.todo_delta) && vision.todo_delta.length > 0;
+  const rawTodoDelta = Array.isArray(vision.todo_delta) ? vision.todo_delta : [];
+  const hasActionableTodoDelta = rawTodoDelta.some(item => {
+    const row = object(item);
+    const text = typeof item === "string"
+      ? item.trim()
+      : String(row.action ?? row.op ?? row.kind ?? row.text ?? "").trim();
+    return Boolean(text) && !/^retain(?::|\s|$)/i.test(text);
+  });
   const obligationKinds = triggerKinds(obligation);
   const isVisionOnlyTrigger = obligationKinds.length > 0 && obligationKinds.every(kind => VISION_TRIGGERS.has(kind));
   const emptyFrontierProseOnly = openRunnableAdvancementCount === 0
     && freshPath
-    && !hasTodoDelta
+    && !hasActionableTodoDelta
     && (!isVisionOnlyTrigger || pathOutcome !== "replan");
   const independentStride = strideDecision?.schema_version === STRIDE_DECISION_SCHEMA;
   const missingStride = (freshPath || requiredStrideReview) &&
@@ -957,7 +964,7 @@ export function projectReplanSemantics(value: unknown): JsonObject {
       : staleStride ? "stride decision must reference the admitted replan obligation; reassess against its evidence"
       : reviewMismatch ? reviewMismatch
       : repeatsClosedStage ? "The previous stage is already closed. Establish the next bounded vision or record an evidenced lane disposition."
-      : emptyFrontierRefused ? "fresh_vision_path_outcome with empty todo_delta cannot close a replan on an empty runnable advancement frontier; create a concrete runnable successor Todo, record a new concrete blocker, or submit coverage-backed terminal stop."
+      : emptyFrontierRefused ? "fresh_vision_path_outcome without an actionable Todo transition (empty or retain-only todo_delta) cannot close a replan on an empty runnable advancement frontier; create a concrete runnable successor Todo, record a new concrete blocker, or submit coverage-backed terminal stop."
       : inconsistentTerminal ? "coverage-backed no-follow-up requires agent_vision.state=no_followup and path_delta.outcome=stop"
       : replayRefused ? (knownBlocker
         ? "replan does not accept a blocker already recorded in its baseline, window or coverage ledger"

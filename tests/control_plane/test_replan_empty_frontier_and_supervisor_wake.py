@@ -293,3 +293,80 @@ Verify bounded supervisor peer-health wake.
     assert len(bounded["alerts"]) == MAX_SUPERVISED_PEER_ALERTS
     assert bounded["truncated_count"] == 50 - MAX_SUPERVISED_PEER_ALERTS
     assert len(json.dumps(bounded, separators=(",", ":"))) < 400
+
+
+def test_supervisor_peer_alerts_truncate_stale_turn_journal_after_newer_recovery_and_rewake_on_new_failure(
+    tmp_path: Path,
+) -> None:
+    import os
+    from datetime import UTC, datetime, timedelta
+    from loopx.control_plane.agents.supervisor import project_supervised_peer_alerts
+
+    turns_dir = tmp_path / "goals" / GOAL_ID / "turns"
+    turns_dir.mkdir(parents=True)
+    t_fail_1 = datetime(2026, 12, 11, 10, 0, 0, tzinfo=UTC)
+    t_recover = t_fail_1 + timedelta(minutes=5)
+    t_fail_2 = t_fail_1 + timedelta(minutes=10)
+
+    j1 = turns_dir / "turn-fail-1.json"
+    j1.write_text(
+        json.dumps({
+            "turn_key": "sha256:" + "1" * 64,
+            "status": "failed",
+            "result_kind": "writeback_failed",
+            "receipt": {"lineage": {"goal_id": GOAL_ID, "agent_id": PEER_ID, "todo_id": "todo_1"}},
+        }),
+        encoding="utf-8",
+    )
+    os.utime(j1, (t_fail_1.timestamp(), t_fail_1.timestamp()))
+
+    goal = {
+        "id": GOAL_ID,
+        "coordination": {
+            "registered_agents": [SUPERVISOR_ID, PEER_ID],
+            "supervisor": {
+                "enabled": True,
+                "agent_id": SUPERVISOR_ID,
+                "supervised_agents": [PEER_ID],
+            },
+        },
+    }
+    status_payload = {"runtime_root": str(tmp_path)}
+
+    # Before recovery, writeback_failed Turn journal wakes supervisor.
+    woken = project_supervised_peer_alerts(
+        goal=goal, current_agent_id=SUPERVISOR_ID, status_payload=status_payload, latest_runs=[],
+    )
+    assert woken is not None and woken["alerts"][0]["reason_code"] == "peer_writeback_rejected"
+
+    # Newer durable outcome_progress recovery truncates older failed Turn journal -> quiet.
+    recovered_runs = [{
+        "agent_id": PEER_ID,
+        "classification": "bounded_progress",
+        "delivery_outcome": "outcome_progress",
+        "generated_at": t_recover.isoformat().replace("+00:00", "Z"),
+    }]
+    quiet = project_supervised_peer_alerts(
+        goal=goal, current_agent_id=SUPERVISOR_ID, status_payload=status_payload, latest_runs=recovered_runs,
+    )
+    assert quiet is None
+
+    # Subsequent newer Turn journal failure after recovery re-wakes supervisor with consecutive_failures=1.
+    j2 = turns_dir / "turn-fail-2.json"
+    j2.write_text(
+        json.dumps({
+            "turn_key": "sha256:" + "2" * 64,
+            "status": "failed",
+            "result_kind": "writeback_failed",
+            "receipt": {"lineage": {"goal_id": GOAL_ID, "agent_id": PEER_ID, "todo_id": "todo_2"}},
+        }),
+        encoding="utf-8",
+    )
+    os.utime(j2, (t_fail_2.timestamp(), t_fail_2.timestamp()))
+    rewoken = project_supervised_peer_alerts(
+        goal=goal, current_agent_id=SUPERVISOR_ID, status_payload=status_payload, latest_runs=recovered_runs,
+    )
+    assert rewoken is not None
+    assert rewoken["alerts"] == [
+        {"agent_id": PEER_ID, "reason_code": "peer_writeback_rejected", "consecutive_failures": 1}
+    ]

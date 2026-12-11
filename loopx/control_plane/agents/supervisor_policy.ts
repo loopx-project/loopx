@@ -434,6 +434,70 @@ function peerRunFailureKind(run: JsonObject): string | null {
   return null;
 }
 
+function runTimestampMs(run: JsonObject, authorityMtimeMs: number | null): number | null {
+  if (typeof run._recorded_at_ms === "number" && Number.isFinite(run._recorded_at_ms)) {
+    return run._recorded_at_ms;
+  }
+  for (const key of ["generated_at", "recorded_at", "updated_at", "completed_at", "timestamp"]) {
+    const raw = run[key];
+    if (typeof raw === "string" && raw.trim()) {
+      const parsed = Date.parse(raw);
+      if (!Number.isNaN(parsed)) {
+        if (
+          authorityMtimeMs !== null
+          && run._source !== "turn_journal"
+          && Math.floor(authorityMtimeMs / 1000) === Math.floor(parsed / 1000)
+        ) {
+          return authorityMtimeMs;
+        }
+        return parsed;
+      }
+    }
+  }
+  return null;
+}
+
+function orderedPeerRuns(runs: JsonObject[], peerId: string): JsonObject[] {
+  const authorityMtime = runs.reduce<number | null>((acc, run) => {
+    const value = run._authority_mtime_ms;
+    if (typeof value === "number" && Number.isFinite(value)) {
+      return acc === null ? value : Math.max(acc, value);
+    }
+    return acc;
+  }, null);
+  const peerEntries = runs
+    .map((run, index) => ({run, index, isJournal: run._source === "turn_journal"}))
+    .filter((entry) => normalizeTodoClaimedBy(entry.run.agent_id) === peerId);
+  const durableKeys = new Set<string>();
+  for (const entry of peerEntries) {
+    if (entry.isJournal) continue;
+    for (const key of ["turn_key", "settlement_effect_id"]) {
+      const value = pythonStrOrEmpty(entry.run[key]).trim();
+      if (value) durableKeys.add(`${key}:${value}`);
+    }
+  }
+  const deduped = peerEntries.filter((entry) => {
+    if (!entry.isJournal) return true;
+    for (const key of ["turn_key", "settlement_effect_id"]) {
+      const value = pythonStrOrEmpty(entry.run[key]).trim();
+      if (value && durableKeys.has(`${key}:${value}`)) return false;
+    }
+    return true;
+  });
+  const withTs = deduped.map((entry) => ({...entry, ts: runTimestampMs(entry.run, authorityMtime)}));
+  const hasMixedTimestamps = withTs.some((entry) => entry.isJournal && entry.ts !== null)
+    && withTs.some((entry) => !entry.isJournal && entry.ts !== null);
+  if (!hasMixedTimestamps) return deduped.map((entry) => entry.run);
+  withTs.sort((left, right) => {
+    if (left.ts !== null && right.ts !== null && left.ts !== right.ts) return right.ts - left.ts;
+    if (left.ts !== null && right.ts === null) return -1;
+    if (left.ts === null && right.ts !== null) return 1;
+    if (left.isJournal !== right.isJournal) return left.isJournal ? 1 : -1;
+    return left.index - right.index;
+  });
+  return withTs.map((entry) => entry.run);
+}
+
 export function projectSupervisedPeerAlerts(
   supervisor: JsonObject,
   currentAgentId: string,
@@ -454,8 +518,7 @@ export function projectSupervisedPeerAlerts(
   for (const peerId of supervisedAgents) {
     let consecutiveFailures = 0;
     let latestFailureKind: string | null = null;
-    for (const run of runs) {
-      if (normalizeTodoClaimedBy(run.agent_id) !== peerId) continue;
+    for (const run of orderedPeerRuns(runs, peerId)) {
       const classification = pythonStrOrEmpty(run.classification).trim().toLowerCase();
       if (NEUTRAL_PEER_RUN_CLASSIFICATIONS.has(classification)) continue;
       const failureKind = peerRunFailureKind(run);

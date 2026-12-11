@@ -124,13 +124,15 @@ def _recent_peer_turn_journal_runs(status_payload: Mapping[str, Any], goal_id: s
     rows: list[dict[str, Any]] = []
     for path in sorted(turns_dir.glob("*.json"), key=lambda item: item.stat().st_mtime, reverse=True)[:12]:
         try:
+            mtime_ms = int(path.stat().st_mtime * 1000)
             doc = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             continue
-        lineage = (doc.get("receipt") or {}).get("lineage") if isinstance(doc, Mapping) and isinstance(doc.get("receipt"), Mapping) else None
+        receipt = doc.get("receipt") if isinstance(doc, Mapping) and isinstance(doc.get("receipt"), Mapping) else {}
+        lineage = receipt.get("lineage") if isinstance(receipt.get("lineage"), Mapping) else None
         agent_id = lineage.get("agent_id") if isinstance(lineage, Mapping) else None
         if isinstance(doc, Mapping) and doc.get("status") != "in_progress" and isinstance(agent_id, str) and agent_id.strip():
-            rows.append({"agent_id": agent_id.strip(), "status": doc.get("status"), "result_kind": doc.get("result_kind")})
+            rows.append({"agent_id": agent_id.strip(), "status": doc.get("status"), "result_kind": doc.get("result_kind"), "turn_key": doc.get("turn_key") or receipt.get("turn_key"), "settlement_effect_id": receipt.get("settlement_effect_id"), "_source": "turn_journal", "_recorded_at_ms": mtime_ms})
     return rows
 
 
@@ -143,7 +145,12 @@ def project_supervised_peer_alerts(
     if not isinstance(supervisor, Mapping):
         return None
     goal_id = str((goal or {}).get("id") or "").strip() if isinstance(goal, Mapping) else ""
-    combined = [*_recent_peer_turn_journal_runs(status_payload, goal_id), *(dict(r) for r in latest_runs if isinstance(r, Mapping))]
+    durable = [dict(r) for r in latest_runs if isinstance(r, Mapping)]
+    raw_rt = str(status_payload.get("runtime_root") or "").strip()
+    db_mtimes = [int(p.stat().st_mtime * 1000) for p in (Path(raw_rt).expanduser() / "authority" / "sqlite-v0").glob("*.sqlite")] if raw_rt and (Path(raw_rt).expanduser() / "authority" / "sqlite-v0").is_dir() else []
+    if durable and db_mtimes:
+        durable[0].setdefault("_authority_mtime_ms", max(db_mtimes))
+    combined = [*_recent_peer_turn_journal_runs(status_payload, goal_id), *durable]
     result = _call_policy("project_supervised_peer_alerts", supervisor=dict(supervisor), current_agent_id=str(current_agent_id), status_payload=_status_slice(status_payload), latest_runs=combined).get("result")
     return dict(result) if isinstance(result, Mapping) else None
 

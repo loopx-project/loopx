@@ -176,6 +176,23 @@ test("projectSupervisedPeerAlerts detects peer failure signals and enforces O(1)
     ]),
     null,
   );
+  // Newer durable recovery truncates an earlier writeback_failed Turn journal; a later failure re-wakes.
+  assert.equal(
+    projectSupervisedPeerAlerts(smallSupervisor, "supervisor-a", {}, [
+      {agent_id: "worker-1", status: "failed", result_kind: "writeback_failed", _source: "turn_journal", _recorded_at_ms: Date.parse("2026-12-11T10:00:00Z")},
+      {agent_id: "worker-1", classification: "bounded_progress", delivery_outcome: "outcome_progress", generated_at: "2026-12-11T10:05:00Z"},
+    ]),
+    null,
+  );
+  const failedAgain = projectSupervisedPeerAlerts(smallSupervisor, "supervisor-a", {}, [
+    {agent_id: "worker-1", status: "failed", result_kind: "writeback_failed", _source: "turn_journal", _recorded_at_ms: Date.parse("2026-12-11T10:10:00Z")},
+    {agent_id: "worker-1", status: "failed", result_kind: "writeback_failed", _source: "turn_journal", _recorded_at_ms: Date.parse("2026-12-11T10:00:00Z")},
+    {agent_id: "worker-1", classification: "bounded_progress", delivery_outcome: "outcome_progress", generated_at: "2026-12-11T10:05:00Z"},
+  ]);
+  assert.ok(failedAgain);
+  assert.deepEqual(failedAgain.alerts, [
+    {agent_id: "worker-1", reason_code: "peer_writeback_rejected", consecutive_failures: 1},
+  ]);
 
   const consecutive = projectSupervisedPeerAlerts(smallSupervisor, "supervisor-a", {}, [
     {agent_id: "worker-1", classification: "quota_slot_spent"},

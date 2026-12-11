@@ -1407,6 +1407,20 @@ test("empty runnable advancement frontier rejects prose-only fresh_vision_path_o
   assert.equal(rejected.reason_code, "replan_empty_frontier_requires_actionable_transition");
   assert.deepEqual(rejected.satisfying_outcomes, []);
 
+  // Retaining an existing watch-only monitor on an empty runnable advancement frontier must also fail closed.
+  const rejectedRetainMonitor = projectReplanSemantics({
+    operation: "qualify",
+    obligation: periodicObligation,
+    agent_vision: {
+      ...proseOnlyVision,
+      todo_delta: ["retain:todo_watch_monitor_1"],
+    },
+    open_runnable_advancement_count: 0,
+  });
+  assert.equal(rejectedRetainMonitor.accepted, false);
+  assert.equal(rejectedRetainMonitor.reason_code, "replan_empty_frontier_requires_actionable_transition");
+  assert.deepEqual(rejectedRetainMonitor.satisfying_outcomes, []);
+
   const retained = projectReplanSemantics({
     operation: "qualify",
     obligation: periodicObligation,
