@@ -11,8 +11,15 @@ import {
   SCOPED_OUTCOME_PROJECTION_MODE,
   compactRoutineSettlementPlan,
   capturedHostExploreGuidanceReadCommand,
+  scopeTurnAcceptanceTree,
   scopeTurnGoalAcceptance,
 } from "../../loopx/control_plane/quota/turn_envelope_scoping.ts";
+import {
+  bootstrapAcceptanceTree,
+  evaluateAcceptanceTree,
+  projectGoalAcceptanceTree,
+} from "../../loopx/control_plane/goals/acceptance_tree.ts";
+import {initialContextReadPointers} from "../../loopx/control_plane/quota/progressive_context.ts";
 
 function routineWritebackStep(agentId = "a1", todoId = "todo-current"): JsonObject {
   return {
@@ -1014,5 +1021,140 @@ test("compactRoutineSettlementPlan keeps explore graph cold_read_command scoped 
   assert.equal(
     scopedGraph.result_writeback_guidance_cold_read_command,
     "loopx --format json explore turn-context --goal-id g1 --agent-id a1 --todo-id todo-current",
+  );
+});
+
+test("scopeTurnAcceptanceTree compacts 64-point history with SYS-5 prefix stability and surfaces actionable turn_guidance in first_read while preserving No-Harm Gate", () => {
+  let treeState = bootstrapAcceptanceTree({
+    goal_id: "g1",
+    objective: "Maximize recall under P99 <= 15ms",
+    gates: [
+      {id: "gate.correctness", title: "Tests pass", check_argv: ["pytest", "-q"]},
+      {id: "gate.p99", title: "P99 <= 15ms", threshold: {operator: "<=", value: 15, unit: "ms"}},
+    ],
+    metrics: [
+      {
+        id: "metric.recall",
+        title: "Recall",
+        metric: "recall",
+        unit: "ratio",
+        higher_is_better: true,
+        primary: true,
+        measure_argv: ["python3", "measure.py"],
+      },
+    ],
+  });
+
+  for (let step = 1; step <= 64; step++) {
+    treeState = evaluateAcceptanceTree(treeState, {
+      candidate_ref: `cand-${step}`,
+      turn_index: step,
+      gate_results: [
+        {id: "gate.correctness", passed: true},
+        {id: "gate.p99", passed: true, observed_value: 11.2},
+      ],
+      metric_readings: [{id: "metric.recall", value: Number((0.5 + step * 0.005).toFixed(4))}],
+      recorded_at: "2026-12-11T10:00:00Z",
+    });
+  }
+
+  const projected64 = projectGoalAcceptanceTree({goal_acceptance_tree: treeState}, "g1")!;
+  assert.equal(((projected64.metrics as JsonObject[])[0]!.history as unknown[]).length, 64);
+
+  const makePayloadWithTree = (tree: JsonObject): JsonObject => {
+    const p = baseNormalPayload(3);
+    for (const holder of [
+      ((((p.interaction_contract as JsonObject).agent_channel as JsonObject)
+        .work_context as JsonObject).sources as JsonObject[])[1].content as JsonObject,
+      (p.planning_horizon as JsonObject).core_goal as JsonObject,
+      p.agent_todo_summary as JsonObject,
+    ]) {
+      const c = (holder.goal_acceptance_contract ?? holder.acceptance_contract) as JsonObject;
+      c.acceptance_tree = structuredClone(tree);
+    }
+    return p;
+  };
+
+  const composed64 = evaluateTurnEnvelope({
+    operation: "compose_complete",
+    payload: makePayloadWithTree(projected64),
+    scheduler_execution_args: "--codex-app",
+    composed_settlement: true,
+    include_goal_acceptance_detail: true,
+    explicit_goal_acceptance_detail: false,
+    cli_argv: ["loopx"],
+  });
+  const scopedTree64 = ((((((composed64.interaction_contract as JsonObject).agent_channel as JsonObject)
+    .work_context as JsonObject).sources as JsonObject[])[1].content as JsonObject)
+    .goal_acceptance_contract as JsonObject).acceptance_tree as JsonObject;
+  assert.equal(scopedTree64.projection_mode, SCOPED_OUTCOME_PROJECTION_MODE);
+  assert.equal(Object.hasOwn(scopedTree64, "revision"), false);
+  assert.equal(Object.hasOwn(scopedTree64, "digest"), false);
+  assert.equal(typeof scopedTree64.basis_digest, "string");
+  assert.equal(Object.hasOwn((scopedTree64.metrics as JsonObject[])[0]!, "history"), false);
+  assert.ok(Buffer.byteLength(JSON.stringify(scopedTree64)) < 2500);
+
+  // Healthy No-Harm Gate: zero turn_guidance pointers in initialContextReadPointers.
+  const healthyPointers = initialContextReadPointers(composed64, ["ok", "schema_version", "goal_id", "should_run", "effective_action", "normal_delivery_allowed"]);
+  assert.equal(healthyPointers.some(ptr => ptr.endsWith("/turn_guidance")), false);
+
+  // Steady-incumbent step 65 (non-promoting probe 0.810 < 0.820) produces 100% byte-identical scoped AcceptanceTree!
+  const treeState65 = evaluateAcceptanceTree(treeState, {
+    candidate_ref: "cand-65-probe",
+    turn_index: 65,
+    gate_results: [
+      {id: "gate.correctness", passed: true},
+      {id: "gate.p99", passed: true, observed_value: 11.4},
+    ],
+    metric_readings: [{id: "metric.recall", value: 0.81}],
+    recorded_at: "2026-12-11T10:01:00Z",
+  });
+  const projected65 = projectGoalAcceptanceTree({goal_acceptance_tree: treeState65}, "g1")!;
+  const scoped65Payload = scopeTurnAcceptanceTree(makePayloadWithTree(projected65), {cliArgv: ["loopx"]});
+  const scopedTree65 = ((((((scoped65Payload.interaction_contract as JsonObject).agent_channel as JsonObject)
+    .work_context as JsonObject).sources as JsonObject[])[1].content as JsonObject)
+    .goal_acceptance_contract as JsonObject).acceptance_tree as JsonObject;
+  assert.equal(JSON.stringify(scopedTree65), JSON.stringify(scopedTree64));
+
+  // Explicit --include-detail goal_acceptance preserves full 64-point history inline.
+  const detailComposed = evaluateTurnEnvelope({
+    operation: "compose_complete",
+    payload: makePayloadWithTree(projected64),
+    scheduler_execution_args: "--codex-app",
+    composed_settlement: true,
+    include_goal_acceptance_detail: true,
+    explicit_goal_acceptance_detail: true,
+    cli_argv: ["loopx"],
+  });
+  const detailTree = ((((((detailComposed.interaction_contract as JsonObject).agent_channel as JsonObject)
+    .work_context as JsonObject).sources as JsonObject[])[1].content as JsonObject)
+    .goal_acceptance_contract as JsonObject).acceptance_tree as JsonObject;
+  assert.equal(((detailTree.metrics as JsonObject[])[0]!.history as unknown[]).length, 64);
+
+  // Actionable M1 gate failure surfaces turn_guidance pointer directly in initialContextReadPointers!
+  const blockedState = evaluateAcceptanceTree(treeState65, {
+    candidate_ref: "cand-66-spike",
+    turn_index: 66,
+    gate_results: [
+      {id: "gate.correctness", passed: true},
+      {id: "gate.p99", passed: false, observed_value: 21.0, counterexample_ref: "p99_spike_21ms"},
+    ],
+    metric_readings: [{id: "metric.recall", value: 0.99}],
+    recorded_at: "2026-12-11T10:02:00Z",
+  });
+  const projectedBlocked = projectGoalAcceptanceTree({goal_acceptance_tree: blockedState}, "g1")!;
+  const blockedComposed = evaluateTurnEnvelope({
+    operation: "compose_complete",
+    payload: makePayloadWithTree(projectedBlocked),
+    scheduler_execution_args: "--codex-app",
+    composed_settlement: true,
+    include_goal_acceptance_detail: false,
+    explicit_goal_acceptance_detail: false,
+    cli_argv: ["loopx"],
+  });
+  const blockedPointers = initialContextReadPointers(blockedComposed, ["ok", "schema_version", "goal_id", "should_run", "effective_action", "normal_delivery_allowed"]);
+  assert.equal(
+    blockedPointers.includes("/interaction_contract/agent_channel/work_context/sources/1/content/goal_acceptance_contract/acceptance_tree/turn_guidance"),
+    true,
   );
 });

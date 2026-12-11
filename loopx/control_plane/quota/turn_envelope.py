@@ -469,6 +469,7 @@ def compose_turn_decision(
     include_vision_detail: bool = False,
     explicit_vision_detail: bool = False,
     include_goal_acceptance_detail: bool = False,
+    explicit_goal_acceptance_detail: bool | None = None,
     cli_argv: tuple[str, ...] | list[str] | None = None,
     capture_reference_file: str | None = None,
     cli_registry: str | None = None,
@@ -484,6 +485,8 @@ def compose_turn_decision(
         **({"include_vision_detail": True} if include_vision_detail else {}),
         **({"explicit_vision_detail": True} if explicit_vision_detail else {}),
         **({"include_goal_acceptance_detail": True} if include_goal_acceptance_detail else {}),
+        **({"explicit_goal_acceptance_detail": explicit_goal_acceptance_detail}
+           if explicit_goal_acceptance_detail is not None else {}),
         **({"cli_argv": list(cli_argv)} if cli_argv is not None else {}),
         **({"capture_reference_file": capture_reference_file} if capture_reference_file is not None else {}),
         **({"cli_registry": cli_registry} if cli_registry is not None else {}),
