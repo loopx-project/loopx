@@ -487,3 +487,62 @@ def test_managed_continuation_delegates_validated_progress_chain_to_loop_control
     # Running turn in chain fails closed without launching a duplicate.
     turns[native_steward_client_id(actor, f"{base}.progress.2")] = {"status": "running"}
     assert continuation._resolve_managed_advancement_operation_id(store, actor, todo, max_turns=3) is None
+def test_task_lease_proof_allows_exact_generation_self_release_only_for_settled_todo(monkeypatch):
+    """Post-model lease check accepts exact-generation self-release when the Todo became blocked/done, and rejects drift or open drops."""
+    import pytest
+    from loopx.capabilities.native_chat import steward_commands
+    from loopx.capabilities.native_chat.steward_turn import StewardTurnHost
+
+    host = object.__new__(StewardTurnHost)
+    host.controller = object()
+    request = {
+        "actor": {"goal_id": "goal-1", "agent_id": "worker"},
+        "todo_id": "todo_1",
+    }
+    original_lease = {
+        "owner": "worker",
+        "idempotency_key": "managed-session.advancement.abc",
+        "lease_epoch": 3,
+        "version": 3,
+        "status": "active",
+    }
+
+    def _patch_native(observed_lease, todo_status):
+        def _fake(_ctl, argv, **_kw):
+            if argv[:2] == ["task-lease", "inspect"]:
+                return {"ok": True, "lease": observed_lease}
+            if argv[:2] == ["todo", "list"]:
+                return {"ok": True, "todo": {"todo_id": "todo_1", "status": todo_status}}
+            raise AssertionError(f"unexpected command: {argv}")
+        monkeypatch.setattr(steward_commands, "native_command", _fake)
+
+    # 1. Exact generation released after Todo transitioned to blocked or done -> accepted when flag enabled.
+    released_same = {**original_lease, "status": "released"}
+    for settled_status in ("blocked", "done", "deferred", "superseded"):
+        _patch_native(released_same, settled_status)
+        proof = host._task_lease_proof(request, original_lease, allow_settled_self_release=True)
+        assert proof == {
+            "task_lease_idempotency_key": "managed-session.advancement.abc",
+            "task_lease_expected_version": 3,
+        }
+
+    # 2. Default pre-model / report check (allow_settled_self_release=False) still rejects released lease.
+    _patch_native(released_same, "blocked")
+    with pytest.raises(ValueError, match="lease changed"):
+        host._task_lease_proof(request, original_lease)
+
+    # 3. Released lease while Todo is still open -> rejected even with allow_settled_self_release=True.
+    _patch_native(released_same, "open")
+    with pytest.raises(ValueError, match="lease changed"):
+        host._task_lease_proof(request, original_lease, allow_settled_self_release=True)
+
+    # 4. Different owner, epoch, version, or key -> always rejected.
+    for mutated in (
+        {**released_same, "owner": "peer-2"},
+        {**released_same, "lease_epoch": 4},
+        {**released_same, "version": 4},
+        {**released_same, "idempotency_key": "other-key"},
+    ):
+        _patch_native(mutated, "blocked")
+        with pytest.raises(ValueError, match="lease changed"):
+            host._task_lease_proof(request, original_lease, allow_settled_self_release=True)
