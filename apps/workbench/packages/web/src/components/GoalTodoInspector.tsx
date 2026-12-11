@@ -58,6 +58,57 @@ export function formatMonitorRunReceipt(proposal: Pick<TodoActionProposal, 'rece
   return t('loopx.monitors.runReceipt', shortTurn);
 }
 
+/** Format a shared monitor `Run now` error or structured gate into a concise alert line. */
+export function formatMonitorRunFailure(failure: { error: string | null; gate: TodoActionGate | null }): string | null {
+  if (failure.gate) {
+    if (failure.gate.kind === 'monitor_carrier_busy') {
+      return failure.gate.summary
+        ? `${t('loopx.stewardMonitors.carrierBusy')} · ${failure.gate.summary}`
+        : t('loopx.stewardMonitors.carrierBusy');
+    }
+    const parts = [failure.gate.summary, failure.gate.nextAction].filter((part): part is string => Boolean(part));
+    if (parts.length > 0) return parts.join(' ');
+  }
+  return failure.error;
+}
+
+export type SharedMonitorRunSource = 'card' | 'inspector';
+
+export interface SharedMonitorRunReceipt {
+  seq: number;
+  message: string;
+  source: SharedMonitorRunSource;
+}
+
+export interface SharedMonitorRunFailure {
+  seq: number;
+  error: string | null;
+  gate: TodoActionGate | null;
+  source: SharedMonitorRunSource;
+}
+
+export type SharedMonitorRunOutcome =
+  | { status: 'applied'; seq: number; message: string }
+  | { status: 'stale'; seq: number; error: string }
+  | { status: 'failed'; seq: number; error: string }
+  | { status: 'error'; seq: number; error: string | null; gate: TodoActionGate | null }
+  | { status: 'ignored' };
+
+export interface SharedMonitorRunProps {
+  busy: boolean;
+  receipt: SharedMonitorRunReceipt | null;
+  failure: SharedMonitorRunFailure | null;
+  runNow: (params: {
+    goalId: string;
+    todoId: string;
+    role: TaskRole;
+    taskClass: string | null;
+    agentId: string;
+    boundAgent?: string | null;
+    owner?: string | null;
+  }) => Promise<SharedMonitorRunOutcome>;
+}
+
 /** Map raw Core Todo scope/owner rejections into actionable localized guidance naming valid actors. */
 export function localizeTodoMutationError(
   message: string | null,
@@ -104,6 +155,7 @@ export function GoalTodoInspector({
   availableAgents,
   hasExplicitRegisteredAgents = false,
   knownTaskIds,
+  sharedMonitorRun,
   onClose,
   onMutated,
   onSelectTodo,
@@ -117,6 +169,7 @@ export function GoalTodoInspector({
   availableAgents: string[];
   hasExplicitRegisteredAgents?: boolean;
   knownTaskIds: string[];
+  sharedMonitorRun?: SharedMonitorRunProps;
   onClose: () => void;
   onMutated: () => void;
   onSelectTodo?: (nextTodoId: string, nextRole?: TaskRole) => void;
@@ -124,25 +177,35 @@ export function GoalTodoInspector({
   const scopeKey = `${goalId}:${todoId}:${role ?? ''}`;
   const scopeKeyRef = useRef(scopeKey);
   const selectionEpochRef = useRef(1);
+  const currentSharedOutcomeSeq = Math.max(
+    sharedMonitorRun?.receipt?.seq ?? 0,
+    sharedMonitorRun?.failure?.seq ?? 0,
+  );
+  const sharedOutcomeBaselineRef = useRef(currentSharedOutcomeSeq);
   if (scopeKeyRef.current !== scopeKey) {
     scopeKeyRef.current = scopeKey;
     selectionEpochRef.current += 1;
+    sharedOutcomeBaselineRef.current = currentSharedOutcomeSeq;
   }
   const selectionEpoch = selectionEpochRef.current;
   const actionTokenRef = useRef(0);
   const mountedRef = useRef(true);
+  const mountAbortRef = useRef<AbortController | null>(null);
 
   const [detailState, setDetailState] = useState<{ scopeKey: string; selectionEpoch: number; data: TodoDetail } | null>(null);
   const [loading, setLoading] = useState(true);
   const [errorState, setErrorState] = useState<{ scopeKey: string; selectionEpoch: number; message: string } | null>(null);
   const [reloadNonce, setReloadNonce] = useState(0);
   const [pendingState, setPendingState] = useState<{ scopeKey: string; selectionEpoch: number; action: PendingActionState } | null>(null);
-  const [runReceipt, setRunReceipt] = useState<{ scopeKey: string; selectionEpoch: number; message: string } | null>(null);
+  const [runReceipt, setRunReceipt] = useState<{ scopeKey: string; selectionEpoch: number; seq: number; message: string } | null>(null);
 
   useEffect(() => {
     mountedRef.current = true;
+    const controller = new AbortController();
+    mountAbortRef.current = controller;
     return () => {
       mountedRef.current = false;
+      controller.abort();
     };
   }, []);
 
@@ -152,6 +215,19 @@ export function GoalTodoInspector({
     setPendingState(prev => (prev && prev.scopeKey === scopeKey && prev.selectionEpoch === selectionEpoch ? prev : null));
     setRunReceipt(prev => (prev && prev.scopeKey === scopeKey && prev.selectionEpoch === selectionEpoch ? prev : null));
   }, [scopeKey, selectionEpoch]);
+
+  useEffect(() => {
+    if (!sharedMonitorRun?.busy) return;
+    setPendingState(prev => (
+      prev
+      && prev.scopeKey === scopeKey
+      && prev.selectionEpoch === selectionEpoch
+      && prev.action.kind === 'run_now'
+      && !prev.action.busy
+        ? null
+        : prev
+    ));
+  }, [sharedMonitorRun?.busy, scopeKey, selectionEpoch]);
 
   useEffect(() => {
     let alive = true;
@@ -244,6 +320,46 @@ export function GoalTodoInspector({
       setPendingForSession(actionScopeKey, actionSelectionEpoch, { ...target, busy: false, error: t('loopx.tasks.validation.resumeWhenRequired'), gate: null });
       return;
     }
+    if (target.kind === 'run_now' && sharedMonitorRun) {
+      if (sharedMonitorRun.busy) return;
+      const actionToken = ++actionTokenRef.current;
+      const isCurrentAction = () =>
+        mountedRef.current
+        && scopeKeyRef.current === actionScopeKey
+        && selectionEpochRef.current === actionSelectionEpoch
+        && actionTokenRef.current === actionToken;
+      setRunReceipt(prev => (prev && prev.scopeKey === actionScopeKey && prev.selectionEpoch === actionSelectionEpoch ? null : prev));
+      setPendingForSession(actionScopeKey, actionSelectionEpoch, { ...target, busy: true, error: null, gate: null });
+      const outcome = await sharedMonitorRun.runNow({
+        goalId: actionGoalId,
+        todoId: targetDetail.todoId,
+        role: targetDetail.role,
+        taskClass: targetDetail.taskClass,
+        agentId: target.agentId.trim(),
+        boundAgent: targetDetail.boundAgent,
+        owner: targetDetail.owner,
+      });
+      if (!isCurrentAction()) return;
+      if (outcome.status === 'ignored') {
+        setPendingForSession(actionScopeKey, actionSelectionEpoch, prev => (
+          prev && prev.kind === 'run_now' && prev.busy ? null : prev
+        ));
+        return;
+      }
+      if (outcome.status === 'applied') {
+        setRunReceipt({ scopeKey: actionScopeKey, selectionEpoch: actionSelectionEpoch, seq: outcome.seq, message: outcome.message });
+        setPendingForSession(actionScopeKey, actionSelectionEpoch, null);
+        setReloadNonce(n => n + 1);
+        return;
+      }
+      if (outcome.status === 'stale' || outcome.status === 'failed') {
+        setPendingForSession(actionScopeKey, actionSelectionEpoch, { ...target, busy: false, error: outcome.error, gate: null });
+        return;
+      }
+      setPendingForSession(actionScopeKey, actionSelectionEpoch, { ...target, busy: false, error: outcome.error, gate: outcome.gate });
+      return;
+    }
+
     const actionToken = ++actionTokenRef.current;
     const isCurrentAction = () =>
       mountedRef.current
@@ -265,7 +381,7 @@ export function GoalTodoInspector({
         agentId: target.agentId.trim() || undefined,
         note: target.note.trim() || undefined,
         resumeWhen: target.resumeWhen.trim() || undefined,
-      });
+      }, mountAbortRef.current?.signal);
       if (!isCurrentAction()) {
         if (!applied.stale && !applied.error && applied.status !== 'failed') {
           onMutated();
@@ -281,13 +397,17 @@ export function GoalTodoInspector({
         return;
       }
       if (target.kind === 'run_now') {
-        setRunReceipt({ scopeKey: actionScopeKey, selectionEpoch: actionSelectionEpoch, message: formatMonitorRunReceipt(applied) });
+        setRunReceipt({ scopeKey: actionScopeKey, selectionEpoch: actionSelectionEpoch, seq: actionToken, message: formatMonitorRunReceipt(applied) });
       }
       setPendingForSession(actionScopeKey, actionSelectionEpoch, null);
       setReloadNonce(n => n + 1);
       onMutated();
     } catch (cause) {
       if (!isCurrentAction()) return;
+      if (cause instanceof TodoApiError && cause.code === 'action_cancelled') {
+        setPendingForSession(actionScopeKey, actionSelectionEpoch, null);
+        return;
+      }
       if (cause instanceof TodoApiError && cause.code === 'action_stale') {
         setPendingForSession(actionScopeKey, actionSelectionEpoch, { ...target, busy: false, error: t('loopx.tasks.mutation.stale'), gate: null });
         return;
@@ -300,6 +420,7 @@ export function GoalTodoInspector({
 
   const startAction = (kind: TodoMutationKind, decision?: GateDecisionOutcome) => {
     if (!detail || detail.todoId !== todoId || pending?.busy) return;
+    if (kind === 'run_now' && sharedMonitorRun?.busy) return;
     const next: PendingActionState = {
       kind,
       decision,
@@ -320,6 +441,7 @@ export function GoalTodoInspector({
 
   const handleClose = () => {
     selectionEpochRef.current += 1;
+    sharedOutcomeBaselineRef.current = currentSharedOutcomeSeq;
     setPendingState(null);
     setRunReceipt(null);
     onClose();
@@ -332,14 +454,41 @@ export function GoalTodoInspector({
   const isOpenMonitor = Boolean(
     detail && detail.role === 'agent' && detail.taskClass === 'continuous_monitor' && detail.state === 'open',
   );
-  const activeRunReceipt = runReceipt
+  const isRunNowBusy = Boolean((pending?.kind === 'run_now' && pending.busy) || sharedMonitorRun?.busy);
+  const localRunReceipt = runReceipt
     && runReceipt.scopeKey === scopeKey
     && runReceipt.selectionEpoch === selectionEpoch
     && detail?.todoId === todoId
-    ? runReceipt.message
+    ? runReceipt
     : null;
+  const sharedCardReceipt = sharedMonitorRun?.receipt
+    && sharedMonitorRun.receipt.source === 'card'
+    && sharedMonitorRun.receipt.seq > sharedOutcomeBaselineRef.current
+    && detail?.todoId === todoId
+    ? sharedMonitorRun.receipt
+    : null;
+  const sharedCardFailure = sharedMonitorRun?.failure
+    && sharedMonitorRun.failure.source === 'card'
+    && sharedMonitorRun.failure.seq > sharedOutcomeBaselineRef.current
+    && detail?.todoId === todoId
+    ? sharedMonitorRun.failure
+    : null;
+  const showSharedCardFailure = Boolean(
+    !isRunNowBusy
+    && sharedCardFailure
+    && sharedCardFailure.seq > (localRunReceipt?.seq ?? 0)
+    && sharedCardFailure.seq > (sharedCardReceipt?.seq ?? 0),
+  );
+  const activeSharedRunError = showSharedCardFailure && sharedCardFailure
+    ? formatMonitorRunFailure(sharedCardFailure)
+    : null;
+  const activeRunReceipt = isRunNowBusy || showSharedCardFailure
+    ? null
+    : (sharedCardReceipt && sharedCardReceipt.seq >= (localRunReceipt?.seq ?? 0)
+        ? sharedCardReceipt.message
+        : localRunReceipt?.message ?? null);
   const canRunMonitorNow = (!readOnly || allowMonitorRunNow) && isOpenMonitor;
-  const showActions = !readOnly || canRunMonitorNow || Boolean(activeRunReceipt);
+  const showActions = !readOnly || canRunMonitorNow || Boolean(activeRunReceipt) || Boolean(activeSharedRunError);
   const showLoading = !detail && (loading || !error);
 
   return (
@@ -515,10 +664,10 @@ export function GoalTodoInspector({
                   <button
                     type="button"
                     className="goal-task-btn is-primary"
-                    disabled={pending?.kind === 'run_now' && pending.busy}
+                    disabled={isRunNowBusy}
                     onClick={() => startAction('run_now')}
                   >
-                    {pending?.kind === 'run_now' && pending.busy ? t('loopx.stewardMonitors.triggering') : t('loopx.monitors.runNow')}
+                    {isRunNowBusy ? t('loopx.stewardMonitors.triggering') : t('loopx.monitors.runNow')}
                   </button>
                 ) : null}
                 {!readOnly && detail.role === 'agent' && detail.state !== 'done' ? (
@@ -568,6 +717,12 @@ export function GoalTodoInspector({
               {activeRunReceipt && !pending ? (
                 <p className="goal-task-run-receipt" role="status" data-monitor-run-receipt={detail.todoId}>
                   {activeRunReceipt}
+                </p>
+              ) : null}
+
+              {activeSharedRunError && !pending ? (
+                <p className="goal-failure" role="alert" data-monitor-run-error={detail.todoId}>
+                  {activeSharedRunError}
                 </p>
               ) : null}
 
@@ -634,8 +789,15 @@ export function GoalTodoInspector({
                   ) : pending.error ? <p role="alert" className="goal-failure">{pending.error}</p> : null}
 
                   <div className="goal-task-action-row">
-                    <button type="button" className="goal-task-btn is-primary" disabled={pending.busy} onClick={() => void submitAction(pending)}>
-                      {pending.busy ? t('common.loading') : (pending.kind === 'run_now' ? t('loopx.monitors.runNow') : t('loopx.tasks.preview.confirm'))}
+                    <button
+                      type="button"
+                      className="goal-task-btn is-primary"
+                      disabled={pending.busy || (pending.kind === 'run_now' && Boolean(sharedMonitorRun?.busy))}
+                      onClick={() => void submitAction(pending)}
+                    >
+                      {pending.busy || (pending.kind === 'run_now' && Boolean(sharedMonitorRun?.busy))
+                        ? t('common.loading')
+                        : (pending.kind === 'run_now' ? t('loopx.monitors.runNow') : t('loopx.tasks.preview.confirm'))}
                     </button>
                     <button type="button" className="goal-task-btn" disabled={pending.busy} onClick={() => setPendingForSession(scopeKey, selectionEpoch, null)}>
                       {t('common.cancel')}
