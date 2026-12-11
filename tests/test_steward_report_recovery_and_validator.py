@@ -1650,9 +1650,9 @@ def test_advancement_followup_recovers_after_failed_inline_replan_and_pre_dispat
 
     actor = {
         "schema_version": "loopx_steward_managed_actor_v0",
-        "goal_id": "steward-agent-e0e2226022a24adf9209cbe7",
+        "goal_id": "steward-agent-fixture00000000000000000000",
         "agent_id": "steward",
-        "session_id": "19fc2a50410c4ee387d14d40053cae0d",
+        "session_id": "session-fixture-0001",
     }
     todo = {
         "todo_id": "todo_followup_1",
@@ -1836,3 +1836,315 @@ def test_acquire_steward_task_lease_rotates_idempotency_key_when_expired_lease_c
     assert lease["idempotency_key"] == "advancement.same-instance.admission-retry.turn-retry-42"
     acquire_argv = calls[1]
     assert acquire_argv[acquire_argv.index("--expected-version") + 1] == "1"
+
+
+def test_followup_rearm_unblocks_wait_interrupted_and_uncertain_timeout_on_material_change_or_manual_run() -> None:
+    from types import SimpleNamespace
+
+    from loopx.capabilities.native_chat.steward_monitor_signals import rearm_exhausted_followup_if_needed
+    from loopx.capabilities.native_chat.steward_monitor_turns import (
+        ADVANCEMENT_PRECOMMIT_RETRY_COOLDOWN_SECONDS,
+        advancement_turn_id,
+        is_exhausted_zero_write_followup_todo,
+        is_terminal_rearmable_followup_todo,
+        resolve_advancement_turn_id,
+    )
+    from loopx.capabilities.native_chat.steward_turn import native_steward_client_id
+
+    actor = {
+        "schema_version": "loopx_steward_managed_actor_v0",
+        "goal_id": "steward-agent-fixture00000000000000000000",
+        "agent_id": "steward",
+        "session_id": "session-fixture-0001",
+    }
+    monitor_todo = {"todo_id": "todo_mon_1"}
+    todo = {
+        "todo_id": "todo_followup_1",
+        "status": "open",
+        "task_class": "advancement_task",
+        "target_key": "steward-monitor-followup:todo_mon_1",
+        "updated_at": "2026-12-08T10:45:43Z",
+        "note": "",
+    }
+    base = advancement_turn_id(todo)
+    base_client = native_steward_client_id(actor, base)
+    completed_iso = "2026-12-08T10:46:00Z"
+    after_cooldown = (
+        datetime.fromisoformat(completed_iso.replace("Z", "+00:00")).timestamp()
+        + ADVANCEMENT_PRECOMMIT_RETRY_COOLDOWN_SECONDS
+        + 10
+    )
+
+    class FakeStore:
+        def __init__(self, turn: dict[str, object]) -> None:
+            self._turn = turn
+
+        def turn_for_client(self, session_id: str, client_turn_id: str):
+            assert session_id == actor["session_id"]
+            return self._turn if client_turn_id == base_client else None
+
+    wait_turn = {
+        "status": "completed",
+        "completed_at": completed_iso,
+        "response": {
+            "schema_version": "loopx_chat_agent_response_v0",
+            "message": "waiting",
+            "native_loopx": {
+                "ok": True,
+                "status": "stopped",
+                "result_kind": "wait",
+                "effects": {
+                    "host_invoked": True,
+                    "state_written": False,
+                    "quota_spent": False,
+                    "scheduler_acknowledged": False,
+                },
+                "schema_version": "loopx_turn_execution_v0",
+            },
+        },
+    }
+    wait_store = FakeStore(wait_turn)
+    assert resolve_advancement_turn_id(wait_store, actor, todo, now=after_cooldown) is None
+    assert is_exhausted_zero_write_followup_todo(wait_store, actor, todo, now=after_cooldown) is True
+    assert is_terminal_rearmable_followup_todo(wait_store, actor, todo, now=after_cooldown) is True
+
+    interrupted_turn = {"status": "interrupted", "completed_at": None, "response": None}
+    uncertain_timeout_turn = {
+        "status": "completed",
+        "completed_at": completed_iso,
+        "response": {
+            "schema_version": "loopx_chat_agent_response_v0",
+            "message": "timeout",
+            "native_loopx": {
+                "ok": False,
+                "error": "TypeScript Effect runtime returned no verifiable response for turn_journal.write",
+                "effects": {
+                    "host_invoked": None,
+                    "state_written": None,
+                    "scheduler_acknowledged": None,
+                    "quota_spent": None,
+                },
+                "schema_version": "loopx_turn_execution_v0",
+            },
+        },
+    }
+    for stranded in (interrupted_turn, uncertain_timeout_turn):
+        stranded_store = FakeStore(stranded)
+        assert resolve_advancement_turn_id(stranded_store, actor, todo, now=after_cooldown) is None
+        assert is_exhausted_zero_write_followup_todo(stranded_store, actor, todo, now=after_cooldown) is False
+        assert is_terminal_rearmable_followup_todo(stranded_store, actor, todo, now=after_cooldown) is True
+
+        updates: list[list[str]] = []
+        controller = SimpleNamespace(store=stranded_store)
+        rearmed_default = rearm_exhausted_followup_if_needed(
+            controller,
+            actor=actor,
+            monitor_todo=monitor_todo,
+            poll_turn_instance_id="monitor.poll1",
+            read_todos=lambda _a: [todo],
+            acquire_lease=lambda _a, _t, _k: {"lease": {"version": 3}},
+            release_lease=lambda _a, _t, _l: {},
+            run_command=lambda _c, argv: updates.append(list(argv)) or {"ok": True},
+        )
+        assert rearmed_default is False
+        assert updates == []
+
+        rearmed_material = rearm_exhausted_followup_if_needed(
+            controller,
+            actor=actor,
+            monitor_todo=monitor_todo,
+            poll_turn_instance_id="manual-run-now.prop1",
+            read_todos=lambda _a: [todo],
+            acquire_lease=lambda _a, _t, _k: {"lease": {"version": 3}},
+            release_lease=lambda _a, _t, _l: {},
+            run_command=lambda _c, argv: updates.append(list(argv)) or {"ok": True},
+            allow_terminal_rearm=True,
+        )
+        assert rearmed_material is True
+        assert len(updates) == 1
+        assert "rearm-followup:manual-run-now.prop1" in updates[0]
+
+    for blocked_turn in (
+        {"status": "running", "response": None},
+        {"status": "queued", "response": None},
+        {
+            "status": "completed",
+            "completed_at": completed_iso,
+            "response": {"steward_owner_report_queued": True, "native_loopx": {"ok": True}},
+        },
+    ):
+        assert is_terminal_rearmable_followup_todo(FakeStore(blocked_turn), actor, todo, now=after_cooldown) is False
+
+
+def test_render_prompt_preserves_retry_remediation_with_model_input_and_stride_hint() -> None:
+    from loopx.capabilities.native_chat.steward_turn_context import _GOVERNANCE_CONTRACT_REMINDER
+    from loopx.control_plane.turn_driver.host_candidate import render_prompt
+    from loopx.control_plane.turn_driver.recovery import host_result_contract_retry_remediation
+
+    assert "previous_decision.evidence_ref" in _GOVERNANCE_CONTRACT_REMINDER
+    assert "adoption='unknown'" in _GOVERNANCE_CONTRACT_REMINDER
+
+    remediation = host_result_contract_retry_remediation({
+        "plan": {
+            "transaction": {
+                "settlement_plan": {"identity": {"binding_kind": "autonomous_replan", "todo_id": None}}
+            }
+        },
+        "validation_stage": "task_postcondition",
+        "receipt": {"failed_phase": "validation"},
+        "task_validation": {
+            "ok": False,
+            "summary": "independent native semantic replan preview rejected (stride_review_basis_mismatch): Execution and goal-gain claims require subsequent evidence",
+        },
+    })
+    assert remediation is not None
+    assert "stride_review_basis_mismatch" in remediation
+    assert "previous_review.adoption='unknown'" in remediation
+
+    rendered = render_prompt(
+        {
+            "primary_action": "Settle periodic autonomous replan.",
+            "retry_remediation": remediation,
+            "_model_input": {
+                "task_context": {"goal_id": "steward-agent-test", "mode": "autonomous_replan"},
+                "detail_ref": {},
+            },
+        },
+        allow_completion=False,
+    )
+    assert remediation in rendered
+
+
+def test_steward_advancement_retries_governance_replan_validation_failure_once(monkeypatch, tmp_path) -> None:
+    from types import SimpleNamespace
+
+    import loopx.cli_commands.turn as turn_cmd
+    from loopx.capabilities.native_chat.codex_adapter import CodexAppServerAdapter
+    from loopx.capabilities.native_chat.steward_turn_execution import execute_steward_turn
+
+    reg_path = tmp_path / "reg.json"
+    rt_path = tmp_path / "rt"
+    calls: list[dict[str, object]] = []
+
+    def fake_handle_turn_command(args, **kwargs) -> None:
+        calls.append({
+            "todo_id": args.todo_id,
+            "turn_instance_id": args.turn_instance_id,
+            "resume_turn_key": getattr(args, "resume_turn_key", None),
+            "retry_failed_turn": getattr(args, "retry_failed_turn", False),
+        })
+        idx = len(calls)
+        print_payload = kwargs["print_payload"]
+        if idx == 1:
+            print_payload({
+                "ok": False,
+                "error_code": "turn_todo_selection_deferred",
+                "selection_rejection": {
+                    "state": "deferred",
+                    "reason_code": "autonomous_replan",
+                    "recovery_action": "reenter_guard_without_selection",
+                },
+                "effects": {"host_invoked": False, "state_written": False, "quota_spent": False, "scheduler_acknowledged": False},
+            })
+        elif idx == 2:
+            print_payload({
+                "ok": False,
+                "status": "failed",
+                "result_kind": "validation_failed",
+                "resume_turn_key": "sha256:gov-retry-key-1",
+                "receipt": {"failed_phase": "validation"},
+                "validation": {"status": "failed", "summary": "rejected (stride_review_basis_mismatch)"},
+                "effects": {"host_invoked": True, "state_written": False, "quota_spent": False, "scheduler_acknowledged": False},
+            })
+        elif idx == 3:
+            print_payload({
+                "ok": True,
+                "status": "committed",
+                "result_kind": "replan_required",
+                "effects": {"host_invoked": True, "state_written": True, "quota_spent": True, "scheduler_acknowledged": True},
+            })
+        else:
+            print_payload({
+                "ok": True,
+                "status": "committed",
+                "result_kind": "validated_completion",
+                "effects": {"host_invoked": True, "state_written": True, "quota_spent": True, "scheduler_acknowledged": True},
+            })
+
+    monkeypatch.setattr(turn_cmd, "handle_turn_command", fake_handle_turn_command)
+    import loopx.capabilities.native_chat.steward_commands as sc
+
+    monkeypatch.setattr(sc, "native_goal_source", lambda _c, _g: (reg_path, rt_path))
+    monkeypatch.setattr(sc, "native_command", lambda _c, _argv: {"matched": False})
+
+    events: list[tuple[str, dict[str, object]]] = []
+
+    class DummyAdapter(CodexAppServerAdapter):
+        def __init__(self) -> None:
+            self.session = SimpleNamespace(_launch_guard=None, thread_id="thread-1")
+
+        @property
+        def upstream_thread_id(self) -> str:
+            return "thread-1"
+
+    actor = {
+        "schema_version": "loopx_steward_managed_actor_v0",
+        "goal_id": "steward-agent-test",
+        "agent_id": "steward",
+        "session_id": "s1",
+    }
+
+    class DummyStore:
+        def load_turn(self, _sid: str, _tid: str):
+            return {
+                "turn_id": "t1",
+                "session_id": "s1",
+                "loopx_request": {
+                    "actor": actor,
+                    "host": "codex-app-server",
+                    "todo_id": "todo_followup_1",
+                    "turn_instance_id": "advancement.abc",
+                    "work_kind": "native_turn",
+                },
+            }
+
+        def append_event(self, _sid: str, _tid: str, *, kind: str, payload: dict[str, object]) -> None:
+            events.append((kind, dict(payload)))
+
+        def events_after(self, _sid: str, _tid: str, _after):
+            return [{"kind": k, "payload": p} for k, p in events]
+
+    host = SimpleNamespace(
+        store=DummyStore(),
+        controller=SimpleNamespace(registry_path=reg_path, coordination_runtime_root=rt_path),
+        bindings=None,
+        _admit=lambda _req, **_kw: {
+            "actor": actor,
+            "observation_only": False,
+            "workspace_path": str(tmp_path),
+        },
+        _task_lease_proof=lambda _req, _lease: {},
+        _cleared_replan_guard=lambda _actor: None,
+    )
+    out = execute_steward_turn(
+        host,
+        session_id="s1",
+        turn_id="t1",
+        adapter=DummyAdapter(),
+        event_sink=None,
+        context={},
+        normalize_advancement=lambda x: dict(x),
+        normalize_report=lambda x: dict(x),
+        is_replan_deferral=lambda res: res.get("error_code") == "turn_todo_selection_deferred",
+    )
+    assert len(calls) == 4
+    assert calls[1]["turn_instance_id"] == "advancement.abc.replan"
+    assert calls[2] == {
+        "todo_id": None,
+        "turn_instance_id": None,
+        "resume_turn_key": "sha256:gov-retry-key-1",
+        "retry_failed_turn": True,
+    }
+    assert calls[3]["todo_id"] == "todo_followup_1"
+    assert out["native_loopx"]["status"] == "committed"
+    assert out["native_loopx"]["result_kind"] == "validated_completion"

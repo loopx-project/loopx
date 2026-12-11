@@ -449,20 +449,39 @@ def _past_precommit_cooldown(turn: Mapping[str, object], now: float | None) -> b
     )
 
 
+def _has_steward_delivery_output(turn: Mapping[str, object]) -> bool:
+    resp = turn.get("response")
+    return isinstance(resp, Mapping) and bool(
+        resp.get("steward_owner_report_queued") or resp.get("context_handoff") or resp.get("steward_user_action_receipts")
+    )
+
+
 def _zero_write_advancement_response(
     turn: Mapping[str, object], *, now: float | None = None,
 ) -> Mapping[str, object] | None:
     """Return native_loopx payload only when a completed Turn wrote zero Steward outputs and passed cooldown."""
     resp = turn.get("response")
-    if turn.get("status") != "completed" or not isinstance(resp, Mapping):
-        return None
-    if resp.get("steward_owner_report_queued") or resp.get("context_handoff") or resp.get("steward_user_action_receipts"):
+    if turn.get("status") != "completed" or not isinstance(resp, Mapping) or _has_steward_delivery_output(turn):
         return None
     nl = resp.get("native_loopx")
     if not isinstance(nl, Mapping) or nl.get("ok") is not False:
         return None
     version = nl.get("schema_version", LOOPX_TURN_EXECUTION_SCHEMA_VERSION)
     return nl if version == LOOPX_TURN_EXECUTION_SCHEMA_VERSION and _past_precommit_cooldown(turn, now) else None
+
+
+def _is_zero_write_wait_advancement_turn(
+    turn: Mapping[str, object], *, now: float | None = None,
+) -> bool:
+    """Return True when a completed follow-up Turn returned result_kind='wait' with zero writes."""
+    resp = turn.get("response")
+    nl = resp.get("native_loopx") if turn.get("status") == "completed" and isinstance(resp, Mapping) and not _has_steward_delivery_output(turn) else None
+    effects = nl.get("effects") if isinstance(nl, Mapping) else None
+    return (
+        isinstance(nl, Mapping) and nl.get("schema_version", LOOPX_TURN_EXECUTION_SCHEMA_VERSION) == LOOPX_TURN_EXECUTION_SCHEMA_VERSION
+        and _past_precommit_cooldown(turn, now) and nl.get("ok") is True and nl.get("status") == "stopped"
+        and nl.get("result_kind") == "wait" and isinstance(effects, Mapping) and _has_no_turn_delivery_effects(effects)
+    )
 
 
 def _is_zero_effect_pre_model_runtime_error_turn(turn: Mapping[str, object]) -> bool:
@@ -616,52 +635,49 @@ def resolve_advancement_turn_id(
     )
 
 
-def is_exhausted_zero_write_followup_todo(
-    store: StewardSessionStoreProtocol,
-    actor: Mapping[str, object],
-    todo: Mapping[str, object],
-    *,
-    now: float | None = None,
-) -> bool:
-    """Return True when an open monitor follow-up exhausted its per-revision retries with zero writes."""
+_FOLLOWUP_ATTEMPT_SUFFIXES = (
+    "",
+    ADVANCEMENT_ADMISSION_RETRY_SUFFIX,
+    ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX,
+    ADVANCEMENT_ADMISSION_RETRY_SUFFIX + ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX,
+    ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX + ADVANCEMENT_ADMISSION_RETRY_SUFFIX,
+)
+
+
+def _open_monitor_followup_turns(
+    store: StewardSessionStoreProtocol, actor: Mapping[str, object], todo: Mapping[str, object], *, now: float | None = None,
+) -> list[Mapping[str, object]] | None:
     from .steward_turn import native_steward_client_id
 
-    if (
-        todo.get("status") != "open"
-        or todo.get("task_class") != "advancement_task"
-        or not str(todo.get("target_key") or "").startswith(FOLLOWUP_TARGET_PREFIX)
-    ):
-        return False
+    if todo.get("status") != "open" or todo.get("task_class") != "advancement_task" or not str(todo.get("target_key") or "").startswith(FOLLOWUP_TARGET_PREFIX):
+        return None
     cache: dict[str, Mapping[str, object] | None] = {}
-    if (
-        _resolve_advancement_turn_id_with_cache(
-            store, actor, todo, now=now, cache=cache
-        )
-        is not None
-    ):
-        return False
+    if _resolve_advancement_turn_id_with_cache(store, actor, todo, now=now, cache=cache) is not None:
+        return None
     base = advancement_turn_id(todo)
-    suffixes = (
-        "",
-        ADVANCEMENT_ADMISSION_RETRY_SUFFIX,
-        ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX,
-        ADVANCEMENT_ADMISSION_RETRY_SUFFIX + ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX,
-        ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX + ADVANCEMENT_ADMISSION_RETRY_SUFFIX,
+    turns = [t for s in _FOLLOWUP_ATTEMPT_SUFFIXES if (t := _cached_turn_lookup(store, actor, base + s, cache, native_steward_client_id)) is not None]
+    return turns or None
+
+
+def is_exhausted_zero_write_followup_todo(
+    store: StewardSessionStoreProtocol, actor: Mapping[str, object], todo: Mapping[str, object], *, now: float | None = None,
+) -> bool:
+    """Return True when an open monitor follow-up exhausted its per-revision retries with zero writes."""
+    turns = _open_monitor_followup_turns(store, actor, todo, now=now)
+    return turns is not None and all(
+        _is_precommit_retryable_advancement_turn(t, now=now)
+        or _is_zero_effect_selection_deferred_advancement_turn(t, now=now)
+        or _is_zero_write_wait_advancement_turn(t, now=now)
+        for t in turns
     )
-    found_any = False
-    for suffix in suffixes:
-        turn = _cached_turn_lookup(
-            store, actor, base + suffix, cache, native_steward_client_id
-        )
-        if turn is None:
-            continue
-        found_any = True
-        if not (
-            _is_precommit_retryable_advancement_turn(turn, now=now)
-            or _is_zero_effect_selection_deferred_advancement_turn(turn, now=now)
-        ):
-            return False
-    return found_any
+
+
+def is_terminal_rearmable_followup_todo(
+    store: StewardSessionStoreProtocol, actor: Mapping[str, object], todo: Mapping[str, object], *, now: float | None = None,
+) -> bool:
+    """Return True when an open follow-up has only terminal zero-delivery prior turns (for fresh signal/manual rearm)."""
+    turns = _open_monitor_followup_turns(store, actor, todo, now=now)
+    return turns is not None and all(t.get("status") in {"completed", "failed", "interrupted"} and not _has_steward_delivery_output(t) for t in turns)
 
 
 def steward_monitor_snapshot_path(

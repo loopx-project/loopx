@@ -470,8 +470,11 @@ def render_prompt(
         has_execution_profile=bool(authority.get("execution_profile")),
         include_replan_rules=is_replan_turn,
     )
-    retry_source = model_input if model_input is not None else authority
-    raw_retry = retry_source.get("retry_remediation")
+    raw_retry = (
+        model_input.get("retry_remediation")
+        if model_input is not None and model_input.get("retry_remediation")
+        else authority.get("retry_remediation")
+    )
     retry_text = f"{raw_retry.strip()}\n" if isinstance(raw_retry, str) and raw_retry.strip() else ""
     if model_input is not None:
         from ..todos.write_hint import worker_owner_blocker_instruction

@@ -572,8 +572,11 @@ def rearm_exhausted_followup_if_needed(
     acquire_lease: StewardAcquireLeaseFn,
     release_lease: StewardReleaseLeaseFn,
     run_command: StewardNativeCommandFn = native_command,
+    allow_terminal_rearm: bool = False,
 ) -> bool:
-    """Touch an exhausted zero-write follow-up Todo so later monitor ticks re-dispatch."""
+    """Touch an exhausted zero-write (or stale terminal on new signal/manual run) follow-up Todo so later monitor ticks re-dispatch."""
+    from .steward_monitor_turns import is_terminal_rearmable_followup_todo
+
     followup_key = f"{FOLLOWUP_TARGET_PREFIX}{monitor_todo['todo_id']}"
     followup = next(
         (
@@ -583,9 +586,13 @@ def rearm_exhausted_followup_if_needed(
         ),
         None,
     )
-    if followup is None or not is_exhausted_zero_write_followup_todo(
-        controller.store, actor, followup
-    ):
+    if followup is None:
+        return False
+    eligible = is_exhausted_zero_write_followup_todo(controller.store, actor, followup) or (
+        allow_terminal_rearm
+        and is_terminal_rearmable_followup_todo(controller.store, actor, followup)
+    )
+    if not eligible:
         return False
     rearm_key = f"rearm-followup.{poll_turn_instance_id}"
     rearm_note = f"rearm-followup:{poll_turn_instance_id}"
