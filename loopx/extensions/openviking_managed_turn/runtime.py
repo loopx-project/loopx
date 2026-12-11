@@ -203,6 +203,16 @@ def _load_owner_preferences(
     return snippets
 
 
+def _extract_entry_text(item: Mapping[str, Any]) -> str:
+    for key in ("abstract", "text", "overview", "content", "summary"):
+        raw = item.get(key)
+        if isinstance(raw, str):
+            stripped = raw.strip()
+            if stripped:
+                return stripped
+    return ""
+
+
 def _format_recall_block(*, owner_preferences: list[str], entries: list[dict[str, Any]]) -> str:
     if not owner_preferences and not entries:
         return ""
@@ -217,15 +227,11 @@ def _format_recall_block(*, owner_preferences: list[str], entries: list[dict[str
         lines.append("Owner standing preferences:")
         lines.extend(owner_preferences)
     rendered_entries: list[str] = []
-    for item in entries[:_TURN_MEMORY_MAX_ENTRIES]:
-        text = (
-            item.get("abstract")
-            or item.get("overview")
-            or item.get("content")
-            or item.get("summary")
-            or ""
-        )
-        compact = public_safe_compact_text(str(text), limit=_TURN_MEMORY_ENTRY_CHAR_LIMIT) or ""
+    for item in entries:
+        if len(rendered_entries) >= _TURN_MEMORY_MAX_ENTRIES:
+            break
+        text = _extract_entry_text(item)
+        compact = public_safe_compact_text(text, limit=_TURN_MEMORY_ENTRY_CHAR_LIMIT) or ""
         if not compact:
             continue
         uri = str(item.get("uri") or "").strip()

@@ -236,10 +236,10 @@ def test_openviking_managed_turn_loopback_lifecycle_and_fail_open(tmp_path: Path
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
-    host, port = server.server_address
+    service_url = f"http://127.0.0.1:{server.server_port}"
     try:
         _write_machine_config(tmp_path, recall_timeout_seconds=1)
-        _write_credentials(tmp_path, service_url=f"http://{host}:{port}")
+        _write_credentials(tmp_path, service_url=service_url)
 
         # 1. Sync Turn 1: creates OpenViking epoch session restricted to factual work categories.
         s1 = sync_managed_turn_memory(
@@ -452,10 +452,10 @@ def test_openviking_plugin_unifies_turn_context_post_settlement_and_quota_spend(
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
-    host, port = server.server_address
+    service_url = f"http://127.0.0.1:{server.server_port}"
     try:
         _write_machine_config(tmp_path)
-        _write_credentials(tmp_path, service_url=f"http://{host}:{port}", account_id="acct-unified")
+        _write_credentials(tmp_path, service_url=service_url, account_id="acct-unified")
         registry_path = tmp_path / "registry.json"
         registry_path.write_text(json.dumps({"goals": {}}), encoding="utf-8")
 
@@ -605,10 +605,10 @@ def test_openviking_sync_partial_503_recovery_commit_failure_and_lost_response_h
     server = ThreadingHTTPServer(("127.0.0.1", 0), PartialFaultHandler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
-    host, port = server.server_address
+    service_url = f"http://127.0.0.1:{server.server_port}"
     try:
         _write_machine_config(tmp_path)
-        _write_credentials(tmp_path, service_url=f"http://{host}:{port}", account_id="acct-fault")
+        _write_credentials(tmp_path, service_url=service_url, account_id="acct-fault")
         registry_path = tmp_path / "registry.json"
         registry_path.write_text(json.dumps({"goals": {}}), encoding="utf-8")
 
@@ -1100,6 +1100,263 @@ def test_openviking_sync_enforces_single_shared_deadline_and_partial_recovery(
         assert locked_res["committed"] is False
         assert locked_res["external_writes_performed"] is False
         assert not any(kind in {"/api/v1/sessions", "messages", "commit"} for _, kind, _ in request_log)
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_openviking_sync_503_slow_error_body_respects_single_deadline(tmp_path: Path) -> None:
+    """HTTP 503 with slow headers + slow error body stays within sync_timeout_seconds and stays retryable."""
+    clear_managed_turn_memory_cache()
+    request_log: list[tuple[str, str]] = []
+    mode = ["slow_503"]
+    log_lock = threading.Lock()
+
+    class Slow503Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+        def _json(self, code: int, payload: dict[str, Any]) -> None:
+            body = json.dumps(payload).encode("utf-8")
+            try:
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                return
+
+        def do_GET(self) -> None:  # noqa: N802
+            parsed = urlparse(self.path)
+            with log_lock:
+                request_log.append(("GET", parsed.path))
+            if parsed.path == "/health":
+                self._json(200, {"status": "ok", "account_id": "acct-503", "user_id": "owner"})
+                return
+            self._json(404, {"error": "not found"})
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length") or "0")
+            body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+            parsed = urlparse(self.path)
+            with log_lock:
+                request_log.append(("POST", parsed.path))
+            if parsed.path == "/api/v1/sessions":
+                if mode[0] == "slow_503":
+                    time.sleep(0.70)
+                    err_body = json.dumps({"error": "upstream overloaded"}).encode("utf-8")
+                    try:
+                        self.send_response(503)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(err_body)))
+                        self.end_headers()
+                        self.wfile.flush()
+                        time.sleep(0.75)
+                        self.wfile.write(err_body)
+                        self.wfile.flush()
+                    except (BrokenPipeError, ConnectionResetError, OSError):
+                        return
+                    return
+                if mode[0] == "fast_503_secret":
+                    self._json(503, {"error": "backend failed ov-secret-key-987654"})
+                    return
+                self._json(200, {"result": {"session_id": body["session_id"]}})
+                return
+            if parsed.path.endswith("/messages"):
+                self._json(200, {"result": {"ok": True}})
+                return
+            if parsed.path.endswith("/commit"):
+                self._json(200, {"result": {"committed": True}})
+                return
+            self._json(404, {"error": "not found"})
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Slow503Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    service_url = f"http://127.0.0.1:{server.server_port}"
+    try:
+        _write_machine_config(tmp_path, enabled=True, sync_timeout_seconds=1)
+        _write_credentials(tmp_path, service_url=service_url, account_id="acct-503")
+        registry_path = tmp_path / "registry.json"
+        registry_path.write_text(json.dumps({"goals": {}}), encoding="utf-8")
+
+        # 1. Direct transport call preserves HTTP 503 status and outcome_uncertain=False within 1s.
+        direct_client = OpenVikingManagedTurnClient(
+            service_url=service_url,
+            api_key="ov-secret-key-987654",
+            account_id="acct-503",
+            user_id="owner",
+        )
+        started = time.monotonic()
+        with pytest.raises(OpenVikingTransportError) as exc_info:
+            direct_client.create_session("sess-slow-503", timeout_seconds=1.0)
+        elapsed_direct = time.monotonic() - started
+        assert elapsed_direct < 1.25, f"direct 503 exceeded 1s budget: {elapsed_direct:.3f}s"
+        assert exc_info.value.status_code == 503
+        assert exc_info.value.outcome_uncertain is False
+
+        # 2. Fast 503 still reads and redacts error detail cleanly.
+        mode[0] = "fast_503_secret"
+        with pytest.raises(OpenVikingTransportError) as fast_exc:
+            direct_client.create_session("sess-fast-503", timeout_seconds=1.0)
+        assert fast_exc.value.status_code == 503
+        assert fast_exc.value.outcome_uncertain is False
+        assert "[REDACTED]" in str(fast_exc.value)
+        assert "ov-secret-key-987654" not in str(fast_exc.value)
+
+        # 3. Exact reviewer counterexample via real post-settlement hook:
+        #    sync_timeout_seconds=1 with 0.70s 503 headers + 0.75s 503 error body
+        #    finishes within < 1.25s, returns provider_unavailable, makes zero follow-up requests,
+        #    and remains cleanly retryable on recovery.
+        mode[0] = "slow_503"
+        request_log.clear()
+        plan = {
+            "turn_key": "tk-slow-503",
+            "session": {"native_session_id": "ep-slow-503"},
+            "work_contract": {"primary_action": "Verify 503 error body deadline"},
+        }
+        host_result = {
+            "turn_key": "tk-slow-503",
+            "result_kind": "validated_progress",
+            "summary": "Settled summary for slow 503 test",
+        }
+        post = configured_post_settlement(
+            plan,
+            registry_path=registry_path,
+            goal_id="g-503",
+            agent_id="a-503",
+            runtime_root=tmp_path,
+            context_strategy_config={"mode": "off"},
+            research_mode_config={"enabled": False},
+        )
+        assert post is not None
+        started = time.monotonic()
+        first_dispatch = post(plan, host_result, {})
+        elapsed_hook = time.monotonic() - started
+        ov_receipt = first_dispatch["results"]["openviking-managed-turn.settlement"]
+        assert elapsed_hook < 1.25, f"post-settlement 503 exceeded 1s budget: {elapsed_hook:.3f}s"
+        assert ov_receipt["status"] == "provider_unavailable"
+        assert ov_receipt["appended"] == 0
+        assert ov_receipt["committed"] is False
+        assert ov_receipt["external_writes_performed"] is False
+        assert request_log == [("GET", "/health"), ("POST", "/api/v1/sessions")]
+
+        # Retry succeeds once upstream 503 clears (confirming retryability was preserved).
+        mode[0] = "ok"
+        recovered = recover_post_settlement(
+            plan=plan,
+            post_settlement=post,
+            journal={
+                "status": "committed",
+                "host_result": host_result,
+                "post_settlement": first_dispatch,
+            },
+        )
+        retry_receipt = recovered["post_settlement_recovery"]["results"][
+            "openviking-managed-turn.settlement"
+        ]
+        assert retry_receipt["status"] == "synced"
+        assert retry_receipt["appended"] == 2
+        assert retry_receipt["external_writes_performed"] is True
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_openviking_recall_supports_openviking_058_text_only_entries(tmp_path: Path) -> None:
+    """OpenViking 0.5.8 context search entries carrying `text` without `abstract` recall as `recalled`."""
+    clear_managed_turn_memory_cache()
+    entries_payload: list[dict[str, Any]] = [
+        {
+            "uri": "viking://user/memories/events/ov058.md",
+            "text": "OpenViking 0.5.8 text-only context hit.",
+        }
+    ]
+
+    class Ov058Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+        def _json(self, code: int, payload: dict[str, Any]) -> None:
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self) -> None:  # noqa: N802
+            parsed = urlparse(self.path)
+            if parsed.path == "/health":
+                self._json(200, {"status": "ok", "account_id": "acct-058", "user_id": "owner"})
+                return
+            if parsed.path == "/api/v1/fs/ls":
+                self._json(200, {"result": []})
+                return
+            self._json(404, {"error": "not found"})
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length") or "0")
+            if length:
+                self.rfile.read(length)
+            parsed = urlparse(self.path)
+            if parsed.path == "/api/v1/search/search":
+                self._json(200, {"result": {"entries": entries_payload}})
+                return
+            self._json(404, {"error": "not found"})
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Ov058Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    service_url = f"http://127.0.0.1:{server.server_port}"
+    try:
+        _write_machine_config(tmp_path)
+        _write_credentials(tmp_path, service_url=service_url, account_id="acct-058")
+        registry_path = tmp_path / "registry.json"
+        registry_path.write_text(json.dumps({"goals": {}}), encoding="utf-8")
+
+        recalled = recall_managed_turn_memory(
+            runtime_root=tmp_path,
+            goal_id="g-058",
+            agent_id="a-058",
+            epoch="ep-058",
+            query="Recall OpenViking 0.5.8 text-only hit",
+        )
+        assert recalled is not None
+        assert recalled["status"] == "recalled"
+        assert recalled["entry_count"] == 1
+        assert "viking://user/memories/events/ov058.md" in recalled["prompt_block"]
+        assert "OpenViking 0.5.8 text-only context hit." in recalled["prompt_block"]
+
+        # Whitespace-only abstract must still fall back to non-empty `text`, and turn context attaches it.
+        entries_payload[:] = [
+            {
+                "uri": "viking://user/memories/events/ov058-fallback.md",
+                "abstract": "   ",
+                "text": "Fallback to text when abstract is blank.",
+            }
+        ]
+        plan_payload: dict[str, Any] = {
+            "selected_todo": {"todo_id": "todo_058", "title": "Verify 0.5.8 turn context recall"},
+        }
+        attach_turn_context(
+            plan_payload,
+            registry_path=registry_path,
+            goal_id="g-058",
+            agent_id="a-058",
+            decision=plan_payload,
+            turn_instance_id="turn_058",
+            runtime_root=tmp_path,
+            context_strategy_config={"mode": "off"},
+            research_mode_config={"enabled": False},
+        )
+        ov_mem = plan_payload.get("openviking_memory", {})
+        assert ov_mem.get("status") == "recalled"
+        assert ov_mem.get("entry_count") == 1
+        assert "Fallback to text when abstract is blank." in str(
+            ov_mem.get("advisory_recall") or ""
+        )
     finally:
         server.shutdown()
         server.server_close()
