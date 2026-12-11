@@ -39,6 +39,9 @@ const decisionValueReview = {
 };
 
 export const STRIDE_DECISION_SCHEMA = decisionSchema.schema_version;
+export const COMPACT_STRIDE_DECISION_SCHEMA = decisionSchema.compact_schema_version;
+export const STRIDE_COMPACT_AXIS_LIMIT = decisionSchema.compact_axis_limit;
+export const STRIDE_COMPACT_REQUIRED_PROBE_FIELDS = decisionSchema.compact_required_probe_fields;
 export const STRIDE_PROBE_LIMITS = decisionSchema.probe_field_limits;
 export const STRIDE_META_GOAL_LIMITS = decisionSchema.meta_goal_field_limits;
 export const STRIDE_AXIS_NAMES = decisionSchema.axis_names;
@@ -49,6 +52,13 @@ export const STRIDE_REVIEW_REFERENCE_LIMIT = decisionSchema.review_reference_lim
 // Persisted v1 records retain their original meaning; never offered for new reviews.
 export const RECORDED_STRIDE_SCHEMA = "stride_decision_v1";
 const recordedAdjustments = ["grow", "hold", "shrink"] as const;
+const COMPACT_BARE_AXIS_TOKENS = new Set<string>([
+  "grow", "hold", "shrink", "continue", "switch", "verify", "replan", "stop", "no_change",
+]);
+
+export function isLiveStrideDecisionSchema(value: unknown): boolean {
+  return value === STRIDE_DECISION_SCHEMA || value === COMPACT_STRIDE_DECISION_SCHEMA;
+}
 type BoundedText = (field: string, value: unknown, limit: number) => string;
 function text(field: string, value: unknown, limit: number): string {
   const result = requireNonEmptyString(value, field).trim();
@@ -133,11 +143,15 @@ export function normalizeStrideDecision(value: unknown, bounded: BoundedText = t
   // Off-mode transport and historical readback retain both earlier v1 shapes.
   // An enabled fresh review requires the current concrete-plan schema.
   const historical = input.schema_version === RECORDED_STRIDE_SCHEMA;
+  const compact = input.schema_version === COMPACT_STRIDE_DECISION_SCHEMA;
   if (historical && input.axis_reasons === undefined) return normalizeHistoricalStrideDecision(input, bounded);
   exactFields(input, ["schema_version", "strategy_version", "reference_context_id", "reference_obligation_id", "basis",
     "axes", ...(historical ? ["axis_reasons"] : ["action", "meta_goal"]), "next_probe", "previous_review", "explore_review"], "stride_decision");
-  if ((!historical && input.schema_version !== decisionSchema.schema_version) || normalizeStrideStrategy(input.strategy_version) !== "evidence_conditioned_v1") {
-    throw new EffectRuntimeRequestError("stride_decision requires stride_decision_v2 and evidence_conditioned_v1; v1 is historical only");
+  const strategyVersion = compact && input.strategy_version === undefined
+    ? LIVE_STRIDE_STRATEGY
+    : input.strategy_version;
+  if ((!historical && !isLiveStrideDecisionSchema(input.schema_version)) || normalizeStrideStrategy(strategyVersion) !== "evidence_conditioned_v1") {
+    throw new EffectRuntimeRequestError("stride_decision requires stride_decision_v2 or stride_decision_v3 and evidence_conditioned_v1; v1 is historical only");
   }
   if (!/^replan-context-[a-f0-9]{24}$/.test(requireNonEmptyString(input.reference_context_id, "stride_decision.reference_context_id")) ||
       !/^replan-[a-f0-9]{16}$/.test(requireNonEmptyString(input.reference_obligation_id, "stride_decision.reference_obligation_id"))) {
@@ -166,6 +180,12 @@ export function normalizeStrideDecision(value: unknown, bounded: BoundedText = t
       requireStringLiteral(axes[axis], recordedAdjustments, `stride_decision.axes.${axis}`);
       usage[`stride_decision.axes.${axis}`] = String(axes[axis]).length;
       axisReasons[axis] = checked(`axis_reasons.${axis}`, reasons[axis], decisionSchema.axis_reason_limit);
+    } else if (compact && typeof axes[axis] === "string") {
+      const summary = checked(`axes.${axis}`, axes[axis], STRIDE_COMPACT_AXIS_LIMIT);
+      if (COMPACT_BARE_AXIS_TOKENS.has(summary.toLowerCase())) {
+        throw new EffectRuntimeRequestError(`stride_decision.axes.${axis} requires a concrete plan, not a bare direction token`);
+      }
+      axisPlans[axis] = summary;
     } else {
       const plan = requireJsonObject(axes[axis], `stride_decision.axes.${axis}`);
       exactFields(plan, ["plan", "reason"], `stride_decision.axes.${axis}`);
@@ -178,12 +198,18 @@ export function normalizeStrideDecision(value: unknown, bounded: BoundedText = t
   const probe = requireJsonObject(input.next_probe, "stride_decision.next_probe");
   exactFields(probe, Object.keys(STRIDE_PROBE_LIMITS), "stride_decision.next_probe");
   const normalized: JsonObject = {};
-  for (const [field, limit] of Object.entries(STRIDE_PROBE_LIMITS)) normalized[field] = checked(`next_probe.${field}`, probe[field], limit);
-  const output: JsonObject = {schema_version: input.schema_version, strategy_version: input.strategy_version,
+  for (const [field, limit] of Object.entries(STRIDE_PROBE_LIMITS)) {
+    if (compact && !STRIDE_COMPACT_REQUIRED_PROBE_FIELDS.includes(field) && !Object.hasOwn(probe, field)) {
+      continue;
+    }
+    normalized[field] = checked(`next_probe.${field}`, probe[field], limit);
+  }
+  const output: JsonObject = {schema_version: input.schema_version, strategy_version: strategyVersion,
     reference_context_id: input.reference_context_id, reference_obligation_id: input.reference_obligation_id,
     basis: input.basis, ...(historical ? {axes: {...axes}, axis_reasons: axisReasons}
       : {action: input.action, axes: axisPlans}), next_probe: normalized};
-  for (const key of ["strategy_version", "reference_context_id", "reference_obligation_id", "basis"]) usage[`stride_decision.${key}`] = String(input[key]).length;
+  usage["stride_decision.strategy_version"] = String(strategyVersion).length;
+  for (const key of ["reference_context_id", "reference_obligation_id", "basis"]) usage[`stride_decision.${key}`] = String(input[key]).length;
   if (Object.hasOwn(input, "meta_goal")) output.meta_goal = normalizeMetaGoal(input.meta_goal, checked, usage);
   if (input.previous_review != null) {
     const review = requireJsonObject(input.previous_review, "stride_decision.previous_review");
@@ -451,13 +477,36 @@ export function strideControlContract(context: JsonObject, obligationId: unknown
     evidence_refs: [], lesson: "Example only: inspect subsequent work and evidence before replacing these unknowns."};
   if (basis) example.explore_review = {revision: basis.revision, disposition: basis.availability === "unavailable" ? "unavailable" : "deferred",
     considered_refs: [], reason: "Example only: inspect applicable findings, counterexamples and alternatives, then replace."};
+  const compactExample: JsonObject = {
+    schema_version: COMPACT_STRIDE_DECISION_SCHEMA,
+    reference_context_id: context.context_id ?? null,
+    reference_obligation_id: obligationId,
+    basis: "uncertain_evidence",
+    action: "verify",
+    axes: {
+      work_slice: "Complete the bounded slice and checks needed for the adoption decision.",
+      route_distance: "Test only the unresolved assumption before changing method.",
+      validation_scope: "Verify disputed outcome and failure case under identical constraints.",
+    },
+    next_probe: {
+      scope: "One complete decision-relevant check.",
+      minimum_evidence: "Verified outcome and relevant failure evidence.",
+    },
+    ...(previous ? {previous_review: example.previous_review} : {}),
+    ...(basis ? {explore_review: example.explore_review} : {}),
+  };
   return {schema_version: decisionSchema.schema_version, strategy_version: LIVE_STRIDE_STRATEGY,
+    compact_schema: COMPACT_STRIDE_DECISION_SCHEMA,
     reference_context_id: context.context_id ?? null, reference_obligation_id: obligationId,
     axis_names: decisionSchema.axis_names, actions: decisionSchema.actions,
     basis_options: decisionSchema.basis_options,
     required_fields: ["schema_version", "strategy_version", "reference_context_id", "reference_obligation_id",
       "basis", "action", "axes", "next_probe", ...(previous ? ["previous_review"] : []), ...(basis ? ["explore_review"] : [])],
+    compact_required_fields: ["schema_version", "reference_context_id", "reference_obligation_id",
+      "basis", "action", "axes", "next_probe", ...(previous ? ["previous_review"] : []), ...(basis ? ["explore_review"] : [])],
     axis_plan_limit: decisionSchema.axis_plan_limit,
+    compact_axis_limit: STRIDE_COMPACT_AXIS_LIMIT,
+    compact_required_probe_fields: [...STRIDE_COMPACT_REQUIRED_PROBE_FIELDS],
     axis_reason_limit: decisionSchema.axis_reason_limit, probe_field_limits: STRIDE_PROBE_LIMITS,
     decision_value_review: {...decisionValueReview},
     review_text_limit: decisionSchema.review_text_limit,
@@ -496,6 +545,7 @@ export function strideControlContract(context: JsonObject, obligationId: unknown
       },
     } : {}),
     minimal_example: example,
+    compact_example: compactExample,
     attachment: "agent_vision.stride_decision", requires_evidence_linked_path: true,
     required_on_periodic_review: true,
     rule: "Enabled periodic and observed-stall reviews require a current evidence-linked Vision path and stride decision before any settlement, including progress/successor/blocker/terminal exits. " +

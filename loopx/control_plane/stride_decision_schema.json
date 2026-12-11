@@ -1,10 +1,13 @@
 {
   "schema_version": "stride_decision_v2",
+  "compact_schema_version": "stride_decision_v3",
   "basis_options": ["supported_progress", "unexplained_gap", "uncertain_evidence", "useful_new_route", "decision_failure"],
   "axis_names": ["work_slice", "route_distance", "validation_scope"],
   "actions": ["grow", "switch", "verify"],
   "axis_plan_limit": 120,
+  "compact_axis_limit": 160,
   "probe_field_limits": {"scope": 120, "prediction": 120, "adoption_criterion": 120, "cost_bound": 100, "minimum_evidence": 120},
+  "compact_required_probe_fields": ["scope", "minimum_evidence"],
   "meta_goal_field_limits": {"objective": 144, "resolution_criterion": 144, "resolution": 120},
   "axis_reason_limit": 96,
   "review_text_limit": 120,

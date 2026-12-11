@@ -9,7 +9,7 @@ import { TODO_COMPLETION_RECOVERIES } from "../todos/completion_state.ts";
 import { id as todoId, readResume, taskClass } from "../todos/read_codec.ts";
 import { indexInferredSuccessors } from "../todos/succession.ts";
 import { readBlockedReviewRevision, UNCONDITIONED_BLOCKED_BACKLOG } from "../todos/backlog_hygiene.ts";
-import {normalizeStrideDecision, STRIDE_DECISION_SCHEMA, strideControlContract, strideReviewMismatch} from "./stride_policy.ts";
+import {isLiveStrideDecisionSchema, normalizeStrideDecision, strideControlContract, strideReviewMismatch} from "./stride_policy.ts";
 import { projectProgressDelta } from "./progress_delta.ts";
 
 const PROGRESS_OUTCOMES = [
@@ -871,7 +871,7 @@ export function projectReplanSemantics(value: unknown): JsonObject {
   // can finish its original review, but cannot by itself establish its successor.
   const repeatsClosedStage = vision.state === "vision_closed" && triggerKinds(obligation).includes("vision_successor_required");
   const freshPath = !repeatsClosedStage && evidenceLinkedPath && FRESH_PATH_DISPOSITIONS.has(pathOutcome);
-  const independentStride = strideDecision?.schema_version === STRIDE_DECISION_SCHEMA;
+  const independentStride = isLiveStrideDecisionSchema(strideDecision?.schema_version);
   const missingStride = (freshPath || requiredStrideReview) &&
     (!strideDecision || !independentStride);
   const missingStridePath = (requiredStrideReview && !evidenceLinkedPath) || (hasMetaGoal && !freshPath);

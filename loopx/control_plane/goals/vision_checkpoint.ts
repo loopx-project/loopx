@@ -13,7 +13,7 @@ import {
   type DeliveryOutcome,
 } from "../work_items/delivery_outcome.ts";
 
-import {normalizeStrideDecision, STRIDE_DECISION_SCHEMA, RECORDED_STRIDE_SCHEMA, STRIDE_PROBE_LIMITS, STRIDE_META_GOAL_LIMITS, STRIDE_AXIS_NAMES, STRIDE_PLAN_LIMIT, STRIDE_REASON_LIMIT, STRIDE_REVIEW_LIMIT} from "../work_items/stride_policy.ts";
+import {normalizeStrideDecision, STRIDE_DECISION_SCHEMA, COMPACT_STRIDE_DECISION_SCHEMA, RECORDED_STRIDE_SCHEMA, STRIDE_PROBE_LIMITS, STRIDE_META_GOAL_LIMITS, STRIDE_AXIS_NAMES, STRIDE_PLAN_LIMIT, STRIDE_COMPACT_AXIS_LIMIT, STRIDE_REASON_LIMIT, STRIDE_REVIEW_LIMIT} from "../work_items/stride_policy.ts";
 import lifecycle from "../goal_vision_lifecycle.json" with {type: "json"};
 
 export const VISION_REFRESH_REQUEST_SCHEMA = "loopx_vision_refresh_request_v0";
@@ -709,10 +709,10 @@ function prepareVisionRefresh(request: VisionRefreshPrepareRequest): JsonObject 
     for (const [field, value] of Object.entries(container)) {
       if (prefix === "agent_vision" && field === "path_delta") continue;
       if (prefix === "agent_vision" && field === "stride_decision") continue;
-      if (field === STRIDE_DECISION_SCHEMA || field === RECORDED_STRIDE_SCHEMA ||
+      if (field === STRIDE_DECISION_SCHEMA || field === COMPACT_STRIDE_DECISION_SCHEMA || field === RECORDED_STRIDE_SCHEMA ||
           (prefix === "agent_vision.vision_patch" && field === "stride_decision") ||
           (typeof value === "object" && value !== null && !Array.isArray(value) &&
-           [STRIDE_DECISION_SCHEMA, RECORDED_STRIDE_SCHEMA].includes(String((value as JsonObject).schema_version)))) {
+           [STRIDE_DECISION_SCHEMA, COMPACT_STRIDE_DECISION_SCHEMA, RECORDED_STRIDE_SCHEMA].includes(String((value as JsonObject).schema_version)))) {
         throw new EffectRuntimeRequestError(`${prefix}.${field} must be supplied as agent_vision.stride_decision`);
       }
       if (field === GOAL_PATH_DELTA_SCHEMA_VERSION ||
@@ -849,6 +849,17 @@ function prepareVisionRefresh(request: VisionRefreshPrepareRequest): JsonObject 
     if (strideDecision.schema_version === STRIDE_DECISION_SCHEMA) for (const axis of STRIDE_AXIS_NAMES) {
       fieldLimits[`stride_decision.axes.${axis}.plan`] = STRIDE_PLAN_LIMIT;
       fieldLimits[`stride_decision.axes.${axis}.reason`] = STRIDE_REASON_LIMIT;
+    }
+    if (strideDecision.schema_version === COMPACT_STRIDE_DECISION_SCHEMA) {
+      const axesObj = (strideDecision.axes ?? {}) as JsonObject;
+      for (const axis of STRIDE_AXIS_NAMES) {
+        if (typeof axesObj[axis] === "string") {
+          fieldLimits[`stride_decision.axes.${axis}`] = STRIDE_COMPACT_AXIS_LIMIT;
+        } else {
+          fieldLimits[`stride_decision.axes.${axis}.plan`] = STRIDE_PLAN_LIMIT;
+          fieldLimits[`stride_decision.axes.${axis}.reason`] = STRIDE_REASON_LIMIT;
+        }
+      }
     }
     if (strideDecision.previous_review) fieldLimits["stride_decision.previous_review.lesson"] = STRIDE_REVIEW_LIMIT;
     if (strideDecision.meta_goal) for (const [field, limit] of Object.entries(STRIDE_META_GOAL_LIMITS)) {

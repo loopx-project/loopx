@@ -539,3 +539,98 @@ test("all decision codecs reject non-string reference identities without coercio
   assert.match(String(initialContract.rule), /When stride_control\.explore_basis is null, omit explore_review or report no_applicable_evidence or unavailable/);
   assert.match(String(initialContract.rule), /post-decision evidence \(decision_followthrough or scoped history; else unknown, not pre-decision evidence\)/);
 });
+
+test("stride_decision_v3 provides lightweight always-on default stride without weakening governance", () => {
+  const contract = strideControlContract(
+    {stride_strategy: "evidence_conditioned_v1", context_id: contextId},
+    proposal.reference_obligation_id,
+  )!;
+  assert.equal(contract.compact_schema, "stride_decision_v3");
+  const compactExample = contract.compact_example as Record<string, unknown>;
+  assert.equal(compactExample.schema_version, "stride_decision_v3");
+  assert.equal(Object.hasOwn(compactExample, "strategy_version"), false);
+  assert.ok(
+    JSON.stringify(compactExample).length < JSON.stringify(contract.minimal_example).length,
+    "compact_example must be materially lighter than stride_decision_v2 minimal_example",
+  );
+
+  const compactDecision = {
+    schema_version: "stride_decision_v3",
+    reference_context_id: contextId,
+    reference_obligation_id: proposal.reference_obligation_id,
+    basis: "supported_progress",
+    action: "grow",
+    axes: {
+      work_slice: "Ship implementation and parity tests in one bounded slice.",
+      route_distance: "Keep current control-plane owner; no competing bottleneck.",
+      validation_scope: "Run unit, parity, and maintainability ratchet checks.",
+    },
+    next_probe: {
+      scope: "Verify end-to-end delivery under real canonical state.",
+      minimum_evidence: "Passing parity tests and verified writeback receipt.",
+    },
+  };
+
+  const [normalized, usage] = normalizeStrideDecision(compactDecision);
+  assert.ok(normalized);
+  assert.equal(normalized.schema_version, "stride_decision_v3");
+  assert.equal(normalized.strategy_version, "evidence_conditioned_v1");
+  assert.equal(Object.keys(normalized.next_probe as object).length, 2);
+  assert.ok(usage["stride_decision.axes.work_slice"] > 0);
+
+  const checkpoint = buildVisionCheckpoint({
+    ...request,
+    agent_vision_packet: {...packet, stride_decision: compactDecision},
+  });
+  const vision = checkpoint.agent_vision as Record<string, unknown>;
+  const budget = vision.vision_budget as Record<string, unknown>;
+  const limits = budget.field_limits as Record<string, number>;
+  assert.equal(limits["stride_decision.axes.work_slice"], 160);
+  assert.equal(limits["stride_decision.next_probe.scope"], 120);
+  assert.equal(limits["stride_decision.next_probe.minimum_evidence"], 120);
+  assert.equal(Object.hasOwn(limits, "stride_decision.next_probe.cost_bound"), false);
+
+  const qualified = projectReplanSemantics({
+    operation: "qualify",
+    obligation: {
+      obligation_id: proposal.reference_obligation_id,
+      replan_context: {context_id: contextId},
+      triggers: [{kind: "periodic_review_due"}],
+    },
+    agent_vision: vision,
+  });
+  assert.equal(qualified.accepted, true);
+  assert.deepEqual(qualified.satisfying_outcomes, ["fresh_vision_path_outcome"]);
+
+  // Optional next_probe fields remain supported and validated when provided.
+  const enriched = normalizeStrideDecision({
+    ...compactDecision,
+    next_probe: {...compactDecision.next_probe, cost_bound: "One bounded run."},
+  })[0]!;
+  assert.equal((enriched.next_probe as Record<string, unknown>).cost_bound, "One bounded run.");
+
+  // Rubber-stamp direction tokens, missing minimum_evidence, invalid strategy_version,
+  // private text, and misplaced stride_decision_v3 all fail closed.
+  for (const invalid of [
+    {axes: {...compactDecision.axes, work_slice: "grow"}},
+    {axes: {...compactDecision.axes, route_distance: "hold"}},
+    {axes: {...compactDecision.axes, validation_scope: "shrink"}},
+    {axes: {...compactDecision.axes, work_slice: "x".repeat(161)}},
+    {next_probe: {scope: "Only scope without evidence."}},
+    {strategy_version: "off"},
+    {next_probe: {...compactDecision.next_probe, scope: "/Users/private-owner/file"}},
+  ]) {
+    assert.throws(() => buildVisionCheckpoint({
+      ...request,
+      agent_vision_packet: {...packet, stride_decision: {...compactDecision, ...invalid}},
+    }));
+  }
+  assert.throws(() => buildVisionCheckpoint({
+    ...request,
+    agent_vision_packet: {
+      ...packet,
+      vision_patch: {...packet.vision_patch, stride_decision: compactDecision},
+      stride_decision: undefined,
+    },
+  }), /agent_vision\.stride_decision/);
+});
