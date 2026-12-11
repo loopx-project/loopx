@@ -3910,6 +3910,7 @@ export const en: Messages = {
   'loopx.accept.tree.unmeasured': 'Awaiting baseline',
   'loopx.accept.tree.m1Voided': (count: number) => `${count} reading(s) diagnostic-only (prerequisite gate failed)`,
   'loopx.accept.tree.abbaBaselineNeeded': (count: number) => `>1% jitter detected (${count} single-arm reading(s) diagnostic-only) · Supply a distinct --baseline-cwd to run paired ABBA and advance the ratchet.`,
+  'loopx.accept.tree.abbaConfiguredBaselineNeeded': (count: number) => `${count} single-arm reading(s) diagnostic-only (paired ABBA planned) · Supply a distinct --baseline-cwd to run paired ABBA and advance the ratchet.`,
   'loopx.accept.tree.badgeAbba': 'ABBA paired',
   'loopx.accept.tree.badgeSealed': 'Tier-2 sealed',
   'loopx.accept.tree.badgeL4': 'L4 stall branching',
@@ -4771,4 +4772,40 @@ export const en: Messages = {
   'loopDiscovery.shortTitle': 'Discover loops',
   'loopDiscovery.createShort': 'Create',
   'loopDiscovery.more': (count: number) => `Show ${count} more`,
+  'loopx.tasks.classLabel.advancement_task': 'Advancement task',
+  'loopx.tasks.classLabel.continuous_monitor': 'Continuous watch',
+  'loopx.tasks.classLabel.user_gate': 'Owner decision',
+  'loopx.tasks.classLabel.user_action': 'Action item',
+  'loopx.tasks.classLabel.blocker': 'Blocker',
+  'loopx.tasks.resumeSummary.todoDone': 'Resumes automatically when prerequisite finishes',
+  'loopx.tasks.resumeSummary.scheduledAt': (when: string) => `Scheduled wakeup: ${when}`,
+  'loopx.tasks.resumeSummary.monitorChanged': 'Resumes when watched state changes',
+  'loopx.tasks.inspector.protocolDiagnostics': 'Protocol & validation details',
+  'loopx.tasks.inspector.taskIdLabel': 'Task ID',
+  'loopx.tasks.inspector.rawClassLabel': 'Protocol class',
+  'loopx.research.fidelity.toggle': (sampling: string, promoted: number, total: number) =>
+    `Yardstick fidelity & continuation · ${sampling} · ${promoted}/${total} promoted checkpoints`,
+  'loopx.research.fidelity.samplingUnmeasured': 'Pending first sample',
+  'loopx.research.fidelity.samplingUnmeasuredAbbaPlan': 'Pending first sample (paired ABBA baseline planned)',
+  'loopx.research.fidelity.samplingSingle': 'Single-shot measurement',
+  'loopx.research.fidelity.samplingPendingAbba': 'Single-arm diagnostic (paired ABBA baseline required next)',
+  'loopx.research.fidelity.samplingAbba': 'Paired ABBA anti-jitter sampling',
+  'loopx.research.fidelity.holdoutLabel': 'Holdout & isolation',
+  'loopx.research.fidelity.holdoutValue': (sealed: number, externalPacks: number) =>
+    `${sealed} out-of-tree sealed ${sealed === 1 ? 'set' : 'sets'} · ${externalPacks} independent ${externalPacks === 1 ? 'pack' : 'packs'}`,
+  'loopx.research.fidelity.cliffLabel': 'Frontier bias cliff guard',
+  'loopx.research.fidelity.cliffUnmeasured': 'No samples recorded yet (prerequisite gates are checked before the first measurement)',
+  'loopx.research.fidelity.cliffUnmeasuredAbbaPlan': 'No samples recorded yet; supply a distinct --baseline-cwd baseline when running paired ABBA',
+  'loopx.research.fidelity.cliffClean': 'All recorded measurements passed prerequisite gates; zero voided spikes',
+  'loopx.research.fidelity.cliffVoided': (count: number, refs: string) =>
+    `Withheld ${count} gate-failed diagnostic ${count === 1 ? 'point' : 'points'} (${refs}) from advancing the best-so-far frontier`,
+  'loopx.research.fidelity.unpairedDiagnostic': (count: number, refs: string) =>
+    `${count} single-arm diagnostic ${count === 1 ? 'reading' : 'readings'} (${refs}) lacked a distinct --baseline-cwd baseline and stayed diagnostic-only`,
+  'loopx.research.fidelity.highJitterDiagnostic': (count: number, refs: string) =>
+    `${count} high-jitter single-arm ${count === 1 ? 'reading' : 'readings'} (${refs}) lacked a distinct --baseline-cwd baseline and stayed diagnostic-only`,
+  'loopx.research.fidelity.checkpointLabel': 'Same-checkpoint counterfactual continuation',
+  'loopx.research.fidelity.checkpointReady': (ref: string) => `Verified best checkpoint anchor: ${ref}`,
+  'loopx.research.fidelity.checkpointBranching': (ref: string) =>
+    `Marginal gain plateaued; branch a counterfactual route from verified checkpoint ${ref}`,
+  'loopx.research.fidelity.checkpointNone': 'No promoted checkpoint yet (recorded after first passing measurement)',
 };
