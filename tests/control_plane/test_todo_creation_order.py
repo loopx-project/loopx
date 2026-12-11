@@ -1,15 +1,20 @@
 from __future__ import annotations
 
+from collections.abc import Sequence
 import hashlib
 import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 STEPS = [f"step {number} of the export" for number in range(1, 7)]
+_POWERSHELL_SINGLE_QUOTES = "'\u2018\u2019\u201a\u201b"
 
 # Runs the real CLI with only the Todo creation clock pinned, so several Todos
 # can be created at distinct microseconds inside one millisecond.
@@ -39,7 +44,7 @@ def _loopx(runtime: Path, project: Path, *arguments: str, created_at: str | None
 
 def _goal(
     tmp_path: Path,
-    created_at: list[str | None],
+    created_at: Sequence[str | None],
     *,
     steps: list[str] | None = None,
     operation_ids: list[str] | None = None,
@@ -64,11 +69,79 @@ def _goal(
     return project, runtime, chosen
 
 
-def _reader_argv(command: str) -> list[str]:
-    # The quota reader is a host shell command. POSIX quoting (shlex.join) keeps
-    # a runtime path that contains spaces as one argument; str.split does not.
-    argv = shlex.split(command) if os.name == "posix" else command.split()
+def _split_powershell_command(command: str) -> list[str]:
+    """Decode argv rendered by loopx.install_contract.render_host_cli_command."""
+    text = command.strip()
+    if text.startswith("&") and len(text) > 1 and text[1].isspace():
+        text = text[1:].lstrip()
+    tokens: list[str] = []
+    index = 0
+    length = len(text)
+    while index < length:
+        while index < length and text[index].isspace():
+            index += 1
+        if index >= length:
+            break
+        if text[index] == "'":
+            index += 1
+            chars: list[str] = []
+            closed = False
+            while index < length:
+                ch = text[index]
+                if ch in _POWERSHELL_SINGLE_QUOTES:
+                    if index + 1 < length and text[index + 1] == ch:
+                        chars.append(ch)
+                        index += 2
+                        continue
+                    if ch == "'":
+                        index += 1
+                        closed = True
+                        break
+                    raise ValueError(f"unescaped PowerShell single quote {ch!r} in {command!r}")
+                chars.append(ch)
+                index += 1
+            if not closed:
+                raise ValueError(f"unterminated PowerShell literal in {command!r}")
+            if index < length and not text[index].isspace():
+                raise ValueError(f"unexpected character after PowerShell literal in {command!r}")
+            tokens.append("".join(chars))
+        else:
+            start = index
+            while index < length and not text[index].isspace():
+                index += 1
+            tokens.append(text[start:index])
+    return tokens
+
+
+def _reader_argv(command: str, *, host_os: str | None = None) -> list[str]:
+    # The quota reader is a host shell command: POSIX uses shlex.join while
+    # Windows uses render_host_cli_command's PowerShell syntax (& '...' '...').
+    platform_name = os.name if host_os is None else host_os
+    argv = shlex.split(command) if platform_name == "posix" else _split_powershell_command(command)
+    if not argv:
+        raise AssertionError(f"empty quota reader command: {command!r}")
     return [sys.executable, *argv[1:]]
+
+
+def _read_quota_selected_step(command: str, project: Path, *, host_os: str | None = None) -> str:
+    if host_os is None and sys.platform == "win32":
+        shell = shutil.which("pwsh") or shutil.which("powershell")
+        invocation = (
+            [shell, "-NoProfile", "-Command", f"{command}; exit $LASTEXITCODE"]
+            if shell is not None
+            else _reader_argv(command, host_os="nt")
+        )
+    else:
+        invocation = _reader_argv(command, host_os=host_os)
+    reader = subprocess.run(
+        invocation,
+        cwd=project, capture_output=True, text=True, timeout=120,
+        env={**os.environ, "LOOPX_USAGE_PING": "0"},
+    )
+    assert reader.returncode == 0, reader.stderr
+    selected = re.search(r'quota_selected_todo_v0.{0,400}?\[P1\] (step \d of the export)', reader.stdout)
+    assert selected is not None, reader.stdout[:2000]
+    return selected.group(1)
 
 
 def _orders(project: Path, runtime: Path, steps: list[str]) -> tuple[list[str], list[str], str, list[str]]:
@@ -79,19 +152,12 @@ def _orders(project: Path, runtime: Path, steps: list[str]) -> tuple[list[str], 
 
     quota = json.loads(_loopx(runtime, project, "--format", "json", "quota", "should-run",
                               "--goal-id", "order-goal", "--agent-id", "dev-a", "--runtime-profile", "codex_cli"))
-    reader = subprocess.run(
-        _reader_argv(quota["first_read_command"]),
-        cwd=project, capture_output=True, text=True, timeout=120,
-        env={**os.environ, "LOOPX_USAGE_PING": "0"},
-    )
-    assert reader.returncode == 0, reader.stderr
-    selected = re.search(r'quota_selected_todo_v0.{0,400}?\[P1\] (step \d of the export)', reader.stdout)
-    assert selected is not None, reader.stdout[:2000]
+    selected = _read_quota_selected_step(quota["first_read_command"], project)
 
     _loopx(runtime, project, "refresh-state", "--goal-id", "order-goal", "--project", ".")
     state = (project / ".loopx" / "goals" / "order-goal" / "ACTIVE_GOAL_STATE.md").read_text(encoding="utf-8")
     projected = sorted(steps, key=lambda step: state.index(f"[P1] {step}"))
-    return titles, ids, selected.group(1), projected
+    return titles, ids, selected, projected
 
 
 def test_equal_priority_todos_keep_the_order_they_were_written(tmp_path: Path) -> None:
@@ -133,9 +199,6 @@ def test_same_millisecond_creation_order_beats_reversed_todo_ids(tmp_path: Path)
 
 
 def test_quota_reader_keeps_a_path_that_contains_spaces(tmp_path: Path) -> None:
-    if os.name != "posix":
-        import pytest
-        pytest.skip("POSIX shell quoting")
     spaced = tmp_path / "goal root"
     spaced.mkdir()
     titles, _, selected, projected = _orders(*_goal(spaced, [None] * len(STEPS)))
@@ -144,13 +207,53 @@ def test_quota_reader_keeps_a_path_that_contains_spaces(tmp_path: Path) -> None:
     assert projected == STEPS
 
 
+def test_windows_rendered_quota_reader_reads_back_reversed_todo_ids(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Exercise the real PowerShell renderer (loopx.install_contract.render_host_cli_command)
+    # against a real SQLite capture with reversed Todo IDs plus spaces and an apostrophe in
+    # the path, ensuring the Windows branch never leaks literal single quotes into Python argv.
+    from loopx import install_contract
+
+    spaced = tmp_path / "goal's root"
+    spaced.mkdir()
+    steps = ["step 1 of the export", "step 2 of the export"]
+    operation_ids = ["op-7101", "op-10529"]
+    instants = ["2026-12-03T16:48:27.000100+08:00", "2026-12-03T16:48:27.000900+08:00"]
+    expected = ["todo_" + hashlib.sha256(operation.encode()).hexdigest()[:24] for operation in operation_ids]
+    assert expected == sorted(expected, reverse=True)
+
+    project, runtime, _ = _goal(spaced, instants, steps=steps, operation_ids=operation_ids)
+    quota = json.loads(_loopx(runtime, project, "--format", "json", "quota", "should-run",
+                              "--goal-id", "order-goal", "--agent-id", "dev-a", "--runtime-profile", "codex_cli"))
+    base_argv = _reader_argv(quota["first_read_command"])
+    assert base_argv[1:3] == ["-m", "loopx.entrypoint"]
+
+    monkeypatch.setattr(install_contract, "_is_windows_host", lambda: True)
+    quoted_exec = install_contract.render_host_cli_command([r"C:\Program Files\Python\python.exe", *base_argv[1:]])
+    bare_exec = install_contract.render_host_cli_command(["python", *base_argv[1:]])
+    assert quoted_exec.startswith("& 'C:\\Program Files\\Python\\python.exe' '-m' 'loopx.entrypoint'")
+    assert bare_exec.startswith("python '-m' 'loopx.entrypoint'")
+    assert "goal''s root" in quoted_exec
+
+    for windows_command in (quoted_exec, bare_exec):
+        with monkeypatch.context() as win_env:
+            win_env.setattr(os, "name", "nt")
+            parsed = _reader_argv(windows_command)
+        assert parsed == base_argv
+        assert "'-m'" not in parsed
+        reference_path = Path(parsed[parsed.index("--reference-file") + 1])
+        assert reference_path.is_file()
+        assert _read_quota_selected_step(windows_command, project, host_os="nt") == steps[0]
+
+
 def test_creation_time_fallbacks_match_the_read_codec() -> None:
     # Same fixture the TypeScript read assigns positions for: one instant in two
     # spellings, then missing, blank, invalid, and non-string values. Markdown
     # orders that as time, then todo_id.
     from loopx.control_plane.todos.machine_section_projection import _record_sort_key
 
-    records = [
+    records: list[dict[str, object]] = [
         {"todo_id": "todo_f", "created_at": 123},
         {"todo_id": "todo_e", "created_at": "   "},
         {"todo_id": "todo_d", "created_at": "not a time"},
