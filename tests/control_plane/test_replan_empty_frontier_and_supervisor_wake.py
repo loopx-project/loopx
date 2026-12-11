@@ -222,6 +222,8 @@ Verify bounded supervisor peer-health wake.
     )
     assert quiet_decision["should_run"] is False
     assert quiet_decision["effective_action"] == "monitor_quiet_skip"
+    assert quiet_decision["execution_obligation"]["must_attempt_work"] is False
+    assert quiet_decision["interaction_contract"]["agent_channel"]["must_attempt"] is False
     assert "supervised_peer_alerts" not in quiet_decision
 
     # A successful peer writeback whose free-form classification mentions "writeback_failed"
@@ -252,6 +254,11 @@ Verify bounded supervisor peer-health wake.
     )
     assert wake_decision["should_run"] is True
     assert wake_decision["effective_action"] == "normal_run"
+    assert wake_decision["execution_obligation"]["must_attempt_work"] is True
+    assert wake_decision["execution_obligation"]["contract_obligation"] == "attempt_due_monitor"
+    assert wake_decision["work_lane_contract"]["must_attempt_work"] is True
+    assert wake_decision["work_lane_contract"]["obligation"] == "attempt_due_monitor"
+    assert wake_decision["interaction_contract"]["agent_channel"]["must_attempt"] is True
     alerts = wake_decision.get("supervised_peer_alerts")
     assert isinstance(alerts, dict)
     assert alerts["schema_version"] == SUPERVISED_PEER_ALERTS_SCHEMA_VERSION

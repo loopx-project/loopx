@@ -790,6 +790,14 @@ def _resolve_monitor_quiet_skip(
     return (False, normal_delivery_allowed, should_run, effective_action, reason, heartbeat_recommendation)
 
 
+def _wake_work_lane_for_supervisor_alerts(
+    contract: dict[str, Any] | None, *, alerts: Mapping[str, Any] | None, should_run: bool, effective_action: str,
+) -> dict[str, Any] | None:
+    if alerts and should_run and effective_action == EffectiveAction.NORMAL_RUN.value and isinstance(contract, dict) and contract.get("obligation") == "quiet_until_material_monitor_transition" and contract.get("must_attempt_work") is False:
+        return {**contract, "obligation": "attempt_due_monitor", "must_attempt_work": True, "action": _supervisor_wake_reason(alerts), "reason_codes": [*list(contract.get("reason_codes") or []), "supervised_peer_health_alert"]}
+    return contract
+
+
 def _resolve_quota_should_run_route(
     prepared: _QuotaDecisionPreparation,
 ) -> _QuotaDecisionRoute:
@@ -1189,11 +1197,12 @@ def _resolve_quota_should_run_route(
         selected_recommended_action=selected_recommended_action,
     )
     goal_route_hint = apply_task_route_hint_override(goal_route_hint, route_hint_override)
-    payload_work_lane_contract = _payload_work_lane_contract(
-        routed_work_lane_contract,
-        effective_action=effective_action,
-        recovery_allowed=recovery_allowed,
-        agent_scope_frontier=agent_scope_frontier,
+    payload_work_lane_contract = _wake_work_lane_for_supervisor_alerts(
+        _payload_work_lane_contract(
+            routed_work_lane_contract, effective_action=effective_action,
+            recovery_allowed=recovery_allowed, agent_scope_frontier=agent_scope_frontier,
+        ),
+        alerts=supervised_peer_alerts, should_run=should_run, effective_action=effective_action,
     )
     return _QuotaDecisionRoute(
         normal_delivery_allowed=normal_delivery_allowed,

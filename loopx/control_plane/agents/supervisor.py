@@ -118,8 +118,7 @@ def build_supervisor_observation_packet(
 
 
 def _recent_peer_turn_journal_runs(status_payload: Mapping[str, Any], goal_id: str) -> list[dict[str, Any]]:
-    raw_root = str(status_payload.get("runtime_root") or "").strip()
-    turns_dir = (Path(raw_root).expanduser() / "goals" / goal_id / "turns") if raw_root and goal_id else None
+    turns_dir = (Path(raw).expanduser() / "goals" / goal_id / "turns") if (raw := str(status_payload.get("runtime_root") or "").strip()) and goal_id else None
     if turns_dir is None or not turns_dir.is_dir():
         return []
     rows: list[dict[str, Any]] = []
@@ -128,12 +127,9 @@ def _recent_peer_turn_journal_runs(status_payload: Mapping[str, Any], goal_id: s
             doc = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             continue
-        if not isinstance(doc, Mapping) or doc.get("status") == "in_progress":
-            continue
-        receipt = doc.get("receipt")
-        lineage = receipt.get("lineage") if isinstance(receipt, Mapping) else None
+        lineage = (doc.get("receipt") or {}).get("lineage") if isinstance(doc, Mapping) and isinstance(doc.get("receipt"), Mapping) else None
         agent_id = lineage.get("agent_id") if isinstance(lineage, Mapping) else None
-        if isinstance(agent_id, str) and agent_id.strip():
+        if isinstance(doc, Mapping) and doc.get("status") != "in_progress" and isinstance(agent_id, str) and agent_id.strip():
             rows.append({"agent_id": agent_id.strip(), "status": doc.get("status"), "result_kind": doc.get("result_kind")})
     return rows
 
@@ -147,15 +143,8 @@ def project_supervised_peer_alerts(
     if not isinstance(supervisor, Mapping):
         return None
     goal_id = str((goal or {}).get("id") or "").strip() if isinstance(goal, Mapping) else ""
-    combined_runs = [
-        *_recent_peer_turn_journal_runs(status_payload, goal_id),
-        *(dict(run) for run in latest_runs if isinstance(run, Mapping)),
-    ]
-    result = _call_policy(
-        "project_supervised_peer_alerts", supervisor=dict(supervisor),
-        current_agent_id=str(current_agent_id), status_payload=_status_slice(status_payload),
-        latest_runs=combined_runs,
-    ).get("result")
+    combined = [*_recent_peer_turn_journal_runs(status_payload, goal_id), *(dict(r) for r in latest_runs if isinstance(r, Mapping))]
+    result = _call_policy("project_supervised_peer_alerts", supervisor=dict(supervisor), current_agent_id=str(current_agent_id), status_payload=_status_slice(status_payload), latest_runs=combined).get("result")
     return dict(result) if isinstance(result, Mapping) else None
 
 
