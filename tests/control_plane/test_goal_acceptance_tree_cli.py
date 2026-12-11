@@ -18,6 +18,7 @@ def _run_cli(repo_root: Path, home_dir: Path, *args: str) -> tuple[int, dict[str
         text=True,
         check=False,
     )
+    assert proc.stdout.strip(), f"CLI emitted empty stdout (rc={proc.returncode}): {proc.stderr}"
     payload = json.loads(proc.stdout)
     return proc.returncode, payload
 
@@ -707,3 +708,356 @@ def test_cli_strict_inequality_batch_parity_and_metric_redefinition_fresh_histor
     assert len(final_metric["superseded_revisions"]) == 1
     assert final_metric["superseded_revisions"][0]["unit"] == "ms"
     assert final_metric["superseded_revisions"][0]["ratchet"]["best_value"] == 9.0
+
+
+def test_cli_run_tree_auto_bootstrap_executable_leaves_mounted_pack_attestation_and_no_harm_guidance(
+    tmp_path: Path,
+) -> None:
+    import sys
+
+    from loopx.control_plane.goals.acceptance_observation import build_goal_acceptance_observation
+
+    repo_root = Path(__file__).resolve().parents[2]
+    home = tmp_path / "home"
+    project = tmp_path / "project"
+    ext_repo = tmp_path / "private-verify-trees"
+    home.mkdir()
+    project.mkdir()
+    ext_repo.mkdir()
+    runtime = home / ".loopx"
+    registry = project / ".loopx" / "registry.json"
+    base_opts = ("--registry", str(registry), "--runtime-root", str(runtime))
+
+    # Build a synthetic mounted L2 external pack with a real scripts/run_verify_tree_pack.py emitting signed receipts
+    pack_dir = ext_repo / "packs" / "ext-core-deep" / "suites"
+    pack_dir.mkdir(parents=True)
+    suite_bytes = b"def test_ok():\n    assert True\n"
+    (pack_dir / "test_ok_tree.py").write_bytes(suite_bytes)
+    manifest_bytes = json.dumps(
+        {
+            "schema_version": "verify_tree_pack_manifest_v0",
+            "pack_id": "ext-core-deep",
+            "tier": "L2_private_deep",
+            "suites": [
+                {
+                    "id": "ok_invariants",
+                    "domain": "control_plane",
+                    "path": "suites/test_ok_tree.py",
+                    "sha256": hashlib.sha256(suite_bytes).hexdigest(),
+                    "lines": 2,
+                }
+            ],
+        }
+    ).encode("utf-8")
+    (ext_repo / "packs" / "ext-core-deep" / "manifest.json").write_bytes(manifest_bytes)
+    manifest_sha = hashlib.sha256(manifest_bytes).hexdigest()
+    scripts_dir = ext_repo / "scripts"
+    scripts_dir.mkdir()
+    (scripts_dir / "run_verify_tree_pack.py").write_text(
+        "\n".join(
+            [
+                "import argparse, hashlib, json",
+                "from pathlib import Path",
+                "p = argparse.ArgumentParser()",
+                "p.add_argument('--core-repo', required=True)",
+                "p.add_argument('--pack', required=True)",
+                "p.add_argument('--attestation-out', required=True)",
+                "p.add_argument('--suite')",
+                "a = p.parse_args()",
+                "payload = {",
+                "  'schema_version': 'held_out_verify_tree_attestation_v0',",
+                "  'pack_id': a.pack,",
+                "  'tier': 'L2_private_deep',",
+                "  'candidate_core_sha': 'a' * 40,",
+                "  'pinned_tree_sha': 'b' * 40,",
+                f"  'manifest_sha256': {manifest_sha!r},",
+                "  'passed_count': 3,",
+                "  'failed_count': 0,",
+                "  'skipped_count': 0,",
+                "  'exit_code': 0,",
+                "  'generated_at': '2026-12-10T12:00:00+00:00',",
+                "}",
+                "canon = json.dumps(payload, sort_keys=True, separators=(',', ':')).encode('utf-8')",
+                "payload['attestation_sha256'] = hashlib.sha256(canon).hexdigest()",
+                "Path(a.attestation_out).write_text(json.dumps(payload), encoding='utf-8')",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    code, boot = _run_cli(
+        repo_root, home, *base_opts, "bootstrap",
+        "--project", str(project), "--goal-id", "run-tree-goal",
+        "--objective", "Reduce query latency < 15ms",
+    )
+    assert code == 0, boot
+    code, reg = _run_cli(
+        repo_root, home, *base_opts, "register-agent",
+        "--goal-id", "run-tree-goal", "--agent-id", "solver", "--execute",
+    )
+    assert code == 0, reg
+
+    mc_doc = tmp_path / "mc_run.json"
+    mc_doc.write_text(
+        json.dumps(
+            {
+                "schema_version": "verify_tree_packs_machine_configuration_v0",
+                "packs": [
+                    {
+                        "pack_id": "ext-core-deep",
+                        "repository": "example-org/private-verify-trees",
+                        "local_path": str(ext_repo),
+                        "access_mode": "read_only",
+                        "tiers": ["L2_private_deep"],
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    code, prev = _run_cli(
+        repo_root, home, *base_opts, "machine-config", "preview",
+        "--namespace", "verify_tree_packs", "--config-json", str(mc_doc),
+    )
+    assert code == 0, prev
+    code, app = _run_cli(
+        repo_root, home, *base_opts, "machine-config", "apply",
+        "--namespace", "verify_tree_packs", "--config-json", str(mc_doc),
+        "--expected-plan-revision", str(prev["plan_revision"]), "--execute",
+    )
+    assert code == 0, app
+
+    # 1. Zero-ceremony Turn-0 auto-bootstrap via `run-tree` without prior `bootstrap-tree`!
+    code, insp0 = _run_cli(repo_root, home, *base_opts, "goal-acceptance", "inspect", "--goal-id", "run-tree-goal")
+    assert code == 0, insp0
+    code, auto_ran = _run_cli(
+        repo_root, home, *base_opts, "goal-acceptance", "run-tree",
+        "--goal-id", "run-tree-goal", "--agent-id", "solver",
+        "--expected-provider-revision", str(insp0["provider_revision"]),
+        "--operation-id", "op-auto-run-0", "--candidate-ref", "cand-0", "--execute",
+    )
+    assert code == 0, auto_ran
+    assert auto_ran["tree_execution_receipt"]["auto_bootstrapped"] is True
+    tree_after_auto = auto_ran["goal_acceptance_contract"]["acceptance_tree"]  # type: ignore[index]
+    assert "turn_guidance" not in tree_after_auto  # No-Harm Gate silence on healthy cold start!
+
+    # 2. Tighten tree with real executable check_argv, measure_argv, and bound external pack, then run-tree!
+    metric_id = tree_after_auto["metrics"][0]["id"]
+    evolve_doc = tmp_path / "evolve_exec.json"
+    evolve_doc.write_text(
+        json.dumps(
+            {
+                "update_gates": [
+                    {
+                        "id": "gate.correctness_invariants",
+                        "check_argv": [sys.executable, "-c", "raise SystemExit(0)"],
+                    },
+                    {
+                        "id": "gate.target_threshold",
+                        "check_argv": [sys.executable, "-c", "print(11.2)"],
+                    },
+                ],
+                "append_gates": [
+                    {
+                        "id": "gate.pack.ext_core_deep",
+                        "title": "External L2 pack (ext-core-deep)",
+                        "external_pack_id": "ext-core-deep",
+                    }
+                ],
+                "upsert_metrics": [
+                    {
+                        "id": metric_id,
+                        "higher_is_better": False,
+                        "measure_argv": [sys.executable, "-c", "import json; print(json.dumps({'value': 11.2}))"],
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    code, evolved = _run_cli(
+        repo_root, home, *base_opts, "goal-acceptance", "evolve-tree",
+        "--goal-id", "run-tree-goal", "--agent-id", "solver", "--document", str(evolve_doc),
+        "--expected-provider-revision", str(auto_ran["provider_revision"]),
+        "--operation-id", "op-evolve-exec", "--execute",
+    )
+    assert code == 0, evolved
+
+    code, ran = _run_cli(
+        repo_root, home, *base_opts, "goal-acceptance", "run-tree",
+        "--goal-id", "run-tree-goal", "--agent-id", "solver",
+        "--expected-provider-revision", str(evolved["provider_revision"]),
+        "--operation-id", "op-run-full", "--candidate-ref", "cand-verified-1",
+        "--run-mounted-packs", "--execute",
+    )
+    assert code == 0, ran
+    assert str(tmp_path) not in json.dumps(ran)
+    assert ran["tree_execution_receipt"]["attested_pack_ids"] == ["ext-core-deep"]
+    ran_tree = ran["goal_acceptance_contract"]["acceptance_tree"]  # type: ignore[index]
+    assert all(g["verdict"] == "passed" for g in ran_tree["gates"])
+    assert ran_tree["metrics"][0]["ratchet"]["best_value"] == 11.2
+    assert "turn_guidance" not in ran_tree  # No-Harm Gate silence during healthy promotion
+
+    obs_healthy = build_goal_acceptance_observation(
+        {"id": "run-tree-goal"},
+        {"goal_acceptance_contract": ran["goal_acceptance_contract"]},
+    )
+    assert obs_healthy["acceptance_gaps"] == []
+
+    # 3. Agent attempting to rewrite measure_argv is intercepted behind Owner Gate and surfaces guard observation
+    tamper_doc = tmp_path / "tamper_measure.json"
+    tamper_doc.write_text(
+        json.dumps(
+            {
+                "upsert_metrics": [
+                    {
+                        "id": metric_id,
+                        "higher_is_better": False,
+                        "measure_argv": [sys.executable, "-c", "print(0.01)"],
+                    }
+                ],
+                "reason": "Swap timer command",
+            }
+        ),
+        encoding="utf-8",
+    )
+    code, blocked = _run_cli(
+        repo_root, home, *base_opts, "goal-acceptance", "evolve-tree",
+        "--goal-id", "run-tree-goal", "--agent-id", "solver", "--document", str(tamper_doc),
+        "--expected-provider-revision", str(ran["provider_revision"]),
+        "--operation-id", "op-tamper-measure", "--execute",
+    )
+    assert code == 0, blocked
+    assert blocked["tree_evolution_status"] == "owner_gate_required"
+    obs_guarded = build_goal_acceptance_observation(
+        {"id": "run-tree-goal"},
+        {"goal_acceptance_contract": blocked["goal_acceptance_contract"]},
+    )
+    assert any(g["kind"] == "acceptance_tree_owner_gate" for g in obs_guarded["guards"])
+
+
+def test_cli_run_tree_high_jitter_baseline_preconditions_and_two_arm_abba(tmp_path: Path) -> None:
+    repo_root = Path(__file__).resolve().parents[2]
+    home = tmp_path / "home"
+    candidate_dir = tmp_path / "candidate_proj"
+    baseline_dir = tmp_path / "baseline_proj"
+    home.mkdir()
+    candidate_dir.mkdir()
+    baseline_dir.mkdir()
+    runtime = home / ".loopx"
+    registry = candidate_dir / ".loopx" / "registry.json"
+    base_opts = ("--registry", str(registry), "--runtime-root", str(runtime))
+
+    trace_file = tmp_path / "abba_cwds.log"
+    jitter_script = tmp_path / "measure_10_12.py"
+    jitter_script.write_text(
+        "\n".join(
+            [
+                "import json, os",
+                "from pathlib import Path",
+                f"p = Path({str(trace_file)!r})",
+                "lines = p.read_text(encoding='utf-8').splitlines() if p.exists() else []",
+                "n = len(lines) + 1",
+                "with p.open('a', encoding='utf-8') as fh:",
+                "    fh.write(os.getcwd() + '\\n')",
+                "val = 10.0 if n % 2 == 1 else 12.0",
+                "print(json.dumps({'value': val}))",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    code, boot = _run_cli(
+        repo_root, home, *base_opts, "bootstrap",
+        "--project", str(candidate_dir), "--goal-id", "abba-guard-goal",
+        "--objective", "Reduce query latency < 20ms",
+    )
+    assert code == 0, boot
+    code, reg = _run_cli(
+        repo_root, home, *base_opts, "register-agent",
+        "--goal-id", "abba-guard-goal", "--agent-id", "solver", "--execute",
+    )
+    assert code == 0, reg
+
+    code, insp0 = _run_cli(repo_root, home, *base_opts, "goal-acceptance", "inspect", "--goal-id", "abba-guard-goal")
+    assert code == 0, insp0
+    code, boot_tree = _run_cli(
+        repo_root, home, *base_opts, "goal-acceptance", "bootstrap-tree",
+        "--goal-id", "abba-guard-goal", "--agent-id", "solver",
+        "--expected-provider-revision", str(insp0["provider_revision"]),
+        "--operation-id", "op-abba-boot", "--execute",
+    )
+    assert code == 0, boot_tree
+    metric_id = boot_tree["goal_acceptance_contract"]["acceptance_tree"]["metrics"][0]["id"]  # type: ignore[index]
+
+    evolve_doc = tmp_path / "evolve_jitter.json"
+    evolve_doc.write_text(
+        json.dumps(
+            {
+                "update_gates": [
+                    {"id": "gate.correctness_invariants", "check_argv": [sys.executable, "-c", "raise SystemExit(0)"]},
+                    {"id": "gate.target_threshold", "check_argv": [sys.executable, "-c", "print(11.0)"]},
+                ],
+                "upsert_metrics": [
+                    {"id": metric_id, "higher_is_better": False, "measure_argv": [sys.executable, str(jitter_script)]}
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    code, evolved = _run_cli(
+        repo_root, home, *base_opts, "goal-acceptance", "evolve-tree",
+        "--goal-id", "abba-guard-goal", "--agent-id", "solver", "--document", str(evolve_doc),
+        "--expected-provider-revision", str(boot_tree["provider_revision"]),
+        "--operation-id", "op-abba-evolve", "--execute",
+    )
+    assert code == 0, evolved
+
+    # 1. Omitted --baseline-cwd with >1% jitter (10 vs 12): runs 2 candidate probe samples,
+    # saves runner_strategy="single_shot" + status="diagnostic_only" (best_value=None), and escalates metric to paired_abba!
+    code, no_base = _run_cli(
+        repo_root, home, *base_opts, "goal-acceptance", "run-tree",
+        "--goal-id", "abba-guard-goal", "--agent-id", "solver",
+        "--expected-provider-revision", str(evolved["provider_revision"]),
+        "--operation-id", "op-abba-no-base", "--candidate-ref", "cand-no-base", "--execute",
+    )
+    assert code == 0, no_base
+    m_no_base = no_base["goal_acceptance_contract"]["acceptance_tree"]["metrics"][0]  # type: ignore[index]
+    assert m_no_base["runner_strategy"] == "paired_abba"
+    assert m_no_base["history"][-1]["runner_strategy"] == "single_shot"
+    assert m_no_base["history"][-1]["status"] == "diagnostic_only"
+    assert m_no_base["ratchet"]["best_value"] is None
+    assert len(trace_file.read_text(encoding="utf-8").splitlines()) == 2
+
+    # 2. Explicit non-existent --baseline-cwd fails closed with a readable error and zero authority write!
+    code, bad_base = _run_cli(
+        repo_root, home, *base_opts, "goal-acceptance", "run-tree",
+        "--goal-id", "abba-guard-goal", "--agent-id", "solver",
+        "--expected-provider-revision", str(no_base["provider_revision"]),
+        "--operation-id", "op-abba-missing-base", "--candidate-ref", "cand-bad-base",
+        "--baseline-cwd", str(tmp_path / "missing_baseline_dir"), "--execute",
+    )
+    assert code == 1, bad_base
+    assert bad_base["ok"] is False
+    assert "does not exist" in str(bad_base["error"])
+
+    # 3. Valid distinct --baseline-cwd executes 2 baseline samples + 2 candidate samples and persists paired_abba promotion!
+    trace_file.write_text("", encoding="utf-8")
+    code, valid_base = _run_cli(
+        repo_root, home, *base_opts, "goal-acceptance", "run-tree",
+        "--goal-id", "abba-guard-goal", "--agent-id", "solver",
+        "--expected-provider-revision", str(no_base["provider_revision"]),
+        "--operation-id", "op-abba-valid-base", "--candidate-ref", "cand-valid-abba",
+        "--baseline-cwd", str(baseline_dir), "--execute",
+    )
+    assert code == 0, valid_base
+    cwds = trace_file.read_text(encoding="utf-8").splitlines()
+    assert len(cwds) == 4
+    assert sum(1 for p in cwds if Path(p).resolve() == baseline_dir.resolve()) == 2
+    assert sum(1 for p in cwds if Path(p).resolve() == candidate_dir.resolve()) == 2
+    m_valid = valid_base["goal_acceptance_contract"]["acceptance_tree"]["metrics"][0]  # type: ignore[index]
+    assert m_valid["history"][-1]["runner_strategy"] == "paired_abba"
+    assert m_valid["history"][-1]["status"] == "promoted"
+    assert m_valid["ratchet"]["best_value"] is not None

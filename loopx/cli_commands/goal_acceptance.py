@@ -107,6 +107,7 @@ Owner check-scope reconciliation (configure without --agent-id):
             "bootstrap-tree",
             "evolve-tree",
             "evaluate-tree",
+            "run-tree",
             "resolve-tree-gate",
         ),
     )
@@ -134,6 +135,30 @@ Owner check-scope reconciliation (configure without --agent-id):
         "--execute",
         action="store_true",
         help="With prepare or prepare-objective, save a reviewable proposal only. For other mutations, apply the named operation. Otherwise preview only.",
+    )
+    parser.add_argument(
+        "--candidate-ref",
+        help="For run-tree, explicit candidate revision/label (defaults to current Git HEAD).",
+    )
+    parser.add_argument(
+        "--baseline-cwd",
+        type=Path,
+        help="For run-tree, optional baseline worktree directory for paired_abba comparison.",
+    )
+    parser.add_argument(
+        "--run-mounted-packs",
+        action="store_true",
+        help="For run-tree, also execute bound machine-mounted external L2/L3 VerifyTree packs.",
+    )
+    parser.add_argument(
+        "--pack-id",
+        action="append",
+        dest="pack_ids",
+        help="For run-tree, execute specific bound external VerifyTree pack id(s).",
+    )
+    parser.add_argument(
+        "--suite",
+        help="For run-tree with mounted packs, optional single suite filename filter.",
     )
 
 
@@ -299,6 +324,36 @@ def handle_goal_acceptance_command(
                 raise ValueError("acceptance document must be a JSON object")
             payload = prepare_acceptance_check(**common, document=document,
                 operation_id=args.operation_id, execute=args.execute)
+        elif args.action == "run-tree":
+            from ..capabilities.machine_configuration.verify_tree_packs import run_goal_acceptance_tree
+            if not args.expected_provider_revision or not args.operation_id:
+                raise ValueError(
+                    "run-tree requires --expected-provider-revision from inspect and a stable --operation-id"
+                )
+            run_opts: dict[str, Any] = (
+                json.loads(args.document.read_text(encoding="utf-8"))
+                if args.document is not None
+                else {}
+            )
+            if not isinstance(run_opts, dict):
+                raise ValueError("run-tree --document must be a JSON object")
+            if args.candidate_ref:
+                run_opts["candidate_ref"] = args.candidate_ref
+            if args.baseline_cwd is not None:
+                run_opts["baseline_workspace_root"] = str(args.baseline_cwd)
+            if args.run_mounted_packs:
+                run_opts["run_mounted_packs"] = True
+            if args.pack_ids:
+                run_opts["pack_ids"] = list(args.pack_ids)
+            if args.suite:
+                run_opts["suite"] = args.suite
+            payload = run_goal_acceptance_tree(
+                **common,
+                expected_provider_revision=args.expected_provider_revision,
+                operation_id=args.operation_id,
+                options=run_opts,
+                execute=args.execute,
+            )
         elif args.action in {
             "bootstrap-tree",
             "evolve-tree",

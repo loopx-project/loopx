@@ -34,10 +34,23 @@ class GoalAcceptanceRequestMixin:
     def _send_error(self, message: str, *, status: int, error_code: str) -> None:
         raise NotImplementedError
 
-    def _inspect_mounted_verify_tree(self, *, runtime_root: Path, repo_root: Path | None, acceptance_contract: Any) -> dict[str, Any] | None:
+    def _inspect_mounted_verify_tree(
+        self,
+        *,
+        runtime_root: Path,
+        repo_root: Path | None,
+        acceptance_contract: Any,
+    ) -> dict[str, Any] | None:
         return None
 
-    def _dispatch_capability_acceptance_action(self, *, action: str, goal_id: str, revision: str, body: dict[str, Any]) -> dict[str, Any] | None:
+    def _dispatch_capability_acceptance_action(
+        self,
+        *,
+        action: str,
+        goal_id: str,
+        revision: str,
+        body: dict[str, Any],
+    ) -> dict[str, Any] | None:
         return None
 
     def _goal_acceptance_inspect(self) -> None:
@@ -58,8 +71,10 @@ class GoalAcceptanceRequestMixin:
             repo_val = goal.get("repo") or goal.get("project")
             repo_root = Path(str(repo_val)) if isinstance(repo_val, str) and repo_val.strip() else None
             explorer = self._inspect_mounted_verify_tree(
-                runtime_root=self.server.runtime_root, repo_root=repo_root,
-                acceptance_contract=result.get("goal_acceptance_contract"))
+                runtime_root=self.server.runtime_root,
+                repo_root=repo_root,
+                acceptance_contract=result.get("goal_acceptance_contract"),
+            )
             extra = {"mounted_verify_tree": explorer} if explorer else {}
             self._send_json({**result, "goal_id": gid, **extra})
         except (OSError, TypeError, ValueError, RuntimeError):
@@ -127,9 +142,13 @@ class GoalAcceptanceRequestMixin:
                 result = verify_goal_acceptance(
                     **common, expected_provider_revision=revision
                 )
-            elif action == "bind-mounted-packs":
+            elif action in {"bind-mounted-packs", "run-tree"}:
                 dispatched = self._dispatch_capability_acceptance_action(
-                    action=str(action), goal_id=goal_id, revision=revision, body=body)
+                    action=str(action),
+                    goal_id=goal_id,
+                    revision=revision,
+                    body=body,
+                )
                 if dispatched is None:
                     raise ValueError("unknown acceptance operation")
                 result = dispatched

@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+from .capabilities.machine_configuration.verify_tree_packs import (
+    VerifyTreePacksAcceptanceHttpMixin,
+)
 from .control_plane.goals.acceptance_http import GoalAcceptanceRequestMixin
 
 import json

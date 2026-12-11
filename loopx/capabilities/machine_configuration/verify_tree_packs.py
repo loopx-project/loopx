@@ -1123,7 +1123,7 @@ def build_mounted_verify_tree_explorer(
 def bind_mounted_verify_tree_packs_to_goal(
     *,
     registry_path: Path,
-    runtime_root: Path,
+    runtime_root: Path | str | None,
     goal_id: str,
     expected_provider_revision: str,
     operation_id: str,
@@ -1137,14 +1137,19 @@ def bind_mounted_verify_tree_packs_to_goal(
         public_goal_acceptance,
     )
 
-    route = goal_acceptance_route(registry_path, goal_id, str(runtime_root))
+    route = goal_acceptance_route(
+        registry_path,
+        goal_id,
+        str(runtime_root) if runtime_root is not None else None,
+    )
+    resolved_runtime_root = Path(route["runtime_root"])
     goal = load_goal_from_registry(route["registry_path"], goal_id) or {}
     repo_val = goal.get("repo") or goal.get("project")
     repo_root = Path(str(repo_val)) if isinstance(repo_val, str) and repo_val.strip() else None
     basis = inspect_goal_acceptance(**route)
     contract = basis.get("goal_acceptance_contract")
     explorer = build_mounted_verify_tree_explorer(
-        runtime_root,
+        resolved_runtime_root,
         repo_root=repo_root,
         acceptance_contract=contract if isinstance(contract, Mapping) else None,
         include_local_suites=True,
@@ -1201,12 +1206,327 @@ def bind_mounted_verify_tree_packs_to_goal(
 
     updated_contract = result.get("goal_acceptance_contract")
     result["mounted_verify_tree"] = build_mounted_verify_tree_explorer(
-        runtime_root,
+        resolved_runtime_root,
         repo_root=repo_root,
         acceptance_contract=updated_contract if isinstance(updated_contract, Mapping) else None,
         include_local_suites=True,
     )
     return result
+
+
+def _resolve_mounted_pack_checkouts(runtime_root: Path) -> dict[str, Path]:
+    """Map ``pack_id -> local_repo_root`` privately (including sibling packs) without exposing paths."""
+    configured = read_configured_verify_tree_packs(runtime_root) or []
+    mapping: dict[str, Path] = {}
+    roots: list[Path] = []
+    for entry in configured:
+        pid = str(entry["pack_id"])
+        local_dir = Path(str(entry["local_path"])).expanduser()
+        if local_dir.is_dir():
+            mapping[pid] = local_dir
+            if local_dir not in roots:
+                roots.append(local_dir)
+    for local_dir in roots:
+        packs_dir = local_dir / "packs"
+        if packs_dir.is_dir():
+            for child in sorted(packs_dir.iterdir()):
+                if child.is_dir() and not child.is_symlink() and (child / "manifest.json").is_file():
+                    if child.name not in mapping and _PACK_ID_RE.fullmatch(child.name):
+                        mapping[child.name] = local_dir
+    return mapping
+
+
+def _run_mounted_external_pack_attestation(
+    *,
+    pack_repo_root: Path,
+    pack_id: str,
+    core_repo_root: Path,
+    suite: str | None = None,
+    timeout_seconds: float = 180.0,
+) -> dict[str, Any]:
+    """Invoke ``scripts/run_verify_tree_pack.py`` and return its public-safe attestation receipt."""
+    import sys
+    import tempfile
+
+    runner_script = pack_repo_root / "scripts" / "run_verify_tree_pack.py"
+    if not runner_script.is_file() or runner_script.is_symlink():
+        raise ValueError(f"Mounted pack '{pack_id}' is missing executable scripts/run_verify_tree_pack.py")
+
+    with tempfile.TemporaryDirectory(prefix="loopx-pack-attest-") as tmpdir:
+        attest_file = Path(tmpdir) / "attestation.json"
+        cmd = [
+            sys.executable,
+            str(runner_script),
+            "--core-repo",
+            str(core_repo_root),
+            "--pack",
+            pack_id,
+            "--attestation-out",
+            str(attest_file),
+        ]
+        if suite:
+            cmd.extend(["--suite", suite])
+        subprocess.run(
+            cmd,
+            cwd=tmpdir,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=timeout_seconds,
+            check=False,
+        )
+        if not attest_file.is_file():
+            raise RuntimeError(f"Mounted pack '{pack_id}' execution did not produce a signed attestation receipt")
+        receipt = json.loads(attest_file.read_text(encoding="utf-8"))
+    if not isinstance(receipt, dict) or receipt.get("schema_version") != "held_out_verify_tree_attestation_v0":
+        raise ValueError(f"Mounted pack '{pack_id}' emitted an invalid attestation schema")
+    return receipt
+
+
+def run_goal_acceptance_tree(
+    *,
+    registry_path: Path,
+    runtime_root: Path | str | None = None,
+    goal_id: str,
+    expected_provider_revision: str,
+    operation_id: str,
+    agent_id: str | None = None,
+    options: Mapping[str, Any] | None = None,
+    execute: bool = True,
+) -> dict[str, Any]:
+    """Execute a Goal's ``AcceptanceTree`` outside the canonical writer lock and commit atomically.
+
+    - Auto-bootstraps a cold-start ``AcceptanceTree`` from the Goal objective if none exists yet.
+    - Executes ``GateNode.check_argv`` and ``MetricNode.measure_argv`` (with automatic Turn-0
+      dual-probe variance detection and same-run ``paired_abba`` escalation) via the TypeScript
+      ``acceptance_tree_runner.ts`` module.
+    - Optionally runs bound machine-mounted external ``L2/L3`` ``VerifyTree`` packs and commits
+      their cryptographic ``held_out_verify_tree_attestation_v0`` receipts.
+    """
+    import shutil
+
+    from ...control_plane.goals.acceptance import (
+        goal_acceptance_route,
+        inspect_goal_acceptance,
+        load_goal_from_registry,
+        mutate_goal_acceptance_tree,
+        public_goal_acceptance,
+    )
+
+    opts = dict(options or {})
+    allowed_keys = {
+        "candidate_ref",
+        "workspace_root",
+        "baseline_workspace_root",
+        "gate_ids",
+        "metric_ids",
+        "sealed_holdout_manifests",
+        "abba_rounds",
+        "run_mounted_packs",
+        "pack_ids",
+        "suite",
+    }
+    unknown = set(opts) - allowed_keys
+    if unknown:
+        raise ValueError(f"Unsupported run-tree options: {', '.join(sorted(unknown))}")
+
+    route = goal_acceptance_route(
+        registry_path,
+        goal_id,
+        str(runtime_root) if runtime_root is not None else None,
+    )
+    resolved_runtime_root = Path(route["runtime_root"])
+    goal = load_goal_from_registry(route["registry_path"], goal_id) or {}
+    repo_val = opts.get("workspace_root") or goal.get("repo") or goal.get("project")
+    workspace_root = (
+        Path(str(repo_val)).expanduser().resolve()
+        if isinstance(repo_val, str) and repo_val.strip()
+        else Path.cwd().resolve()
+    )
+    if not workspace_root.is_dir():
+        raise ValueError("Goal workspace directory is unavailable for run-tree execution")
+
+    basis = inspect_goal_acceptance(**route, agent_id=agent_id)
+    if str(basis.get("provider_revision")) != expected_provider_revision:
+        raise ValueError("Acceptance changed; reload the current provider_revision before running run-tree")
+
+    contract = basis.get("goal_acceptance_contract")
+    raw_tree = contract.get("acceptance_tree") if isinstance(contract, Mapping) else None
+    auto_bootstrap = not isinstance(raw_tree, Mapping)
+
+    if auto_bootstrap:
+        planned = mutate_goal_acceptance_tree(
+            **route,
+            agent_id=agent_id,
+            tree_operation="bootstrap",
+            document={},
+            expected_provider_revision=expected_provider_revision,
+            operation_id=f"{operation_id}:plan",
+            execute=False,
+        )
+        planned_contract = planned.get("goal_acceptance_contract")
+        raw_tree = planned_contract.get("acceptance_tree") if isinstance(planned_contract, Mapping) else None
+        if not isinstance(raw_tree, Mapping):
+            raise RuntimeError("Failed to materialize cold-start AcceptanceTree plan")
+        expected_tree_digest = None
+    else:
+        expected_tree_digest = str(raw_tree.get("digest") or "")
+
+    raw_cand = opts.get("candidate_ref")
+    if isinstance(raw_cand, str) and raw_cand.strip():
+        candidate_ref = raw_cand.strip()
+    else:
+        candidate_ref = _resolve_pack_git_head(workspace_root) or "worktree-head"
+
+    gate_filter = [str(g) for g in opts["gate_ids"]] if isinstance(opts.get("gate_ids"), list) else None
+    metric_filter = [str(m) for m in opts["metric_ids"]] if isinstance(opts.get("metric_ids"), list) else None
+    req_pack_ids = [str(p) for p in opts["pack_ids"]] if isinstance(opts.get("pack_ids"), list) else []
+    run_mounted = bool(opts.get("run_mounted_packs")) or bool(req_pack_ids)
+    suite_filter = str(opts["suite"]).strip() if isinstance(opts.get("suite"), str) and opts["suite"].strip() else None
+
+    tree_gates = [g for g in (raw_tree.get("gates") or []) if isinstance(g, Mapping)]
+    bound_pack_ids = [
+        str(g["external_pack_id"])
+        for g in tree_gates
+        if isinstance(g.get("external_pack_id"), str) and g["external_pack_id"].strip()
+    ]
+    target_pack_ids = (
+        [pid for pid in bound_pack_ids if not req_pack_ids or pid in req_pack_ids]
+        if run_mounted
+        else []
+    )
+
+    baseline_workspace_root: str | None = None
+    if "baseline_workspace_root" in opts and opts.get("baseline_workspace_root") is not None:
+        raw_baseline = str(opts["baseline_workspace_root"]).strip()
+        if not raw_baseline:
+            raise ValueError("Explicit --baseline-cwd / baseline_workspace_root cannot be empty")
+        candidate_baseline = Path(raw_baseline).expanduser()
+        if not candidate_baseline.exists() or not candidate_baseline.is_dir():
+            raise ValueError(
+                "Explicit --baseline-cwd / baseline_workspace_root does not exist or is not a directory"
+            )
+        resolved_baseline = candidate_baseline.resolve()
+        if resolved_baseline == workspace_root.resolve():
+            raise ValueError(
+                "Explicit --baseline-cwd / baseline_workspace_root must point to a distinct baseline directory separate from candidate workspace"
+            )
+        baseline_workspace_root = str(resolved_baseline)
+
+    if not execute:
+        planned_gates = [
+            str(g["id"])
+            for g in tree_gates
+            if (gate_filter is None or str(g.get("id")) in gate_filter)
+            and (g.get("check_argv") is not None or g.get("sealed_holdout_ref") is not None)
+        ]
+        planned_metrics = [
+            str(m["id"])
+            for m in (raw_tree.get("metrics") or [])
+            if isinstance(m, Mapping)
+            and (metric_filter is None or str(m.get("id")) in metric_filter)
+            and m.get("measure_argv") is not None
+        ]
+        return {
+            **public_goal_acceptance(basis),
+            "status": "planned",
+            "executed": False,
+            "tree_execution_receipt": {
+                "auto_bootstrapped": auto_bootstrap,
+                "candidate_ref": candidate_ref,
+                "executed_gate_ids": planned_gates,
+                "executed_metric_ids": planned_metrics,
+                "attested_pack_ids": target_pack_ids,
+            },
+        }
+
+    # Execute TypeScript leaf runner outside the canonical authority writer lock
+    node_bin = shutil.which("node")
+    if not node_bin:
+        raise RuntimeError("Node.js runtime is required to execute AcceptanceTree leaves")
+    runner_ts = Path(__file__).resolve().parents[2] / "control_plane" / "goals" / "acceptance_tree_runner.ts"
+    runner_input: dict[str, Any] = {
+        "tree": dict(raw_tree),
+        "workspace_root": str(workspace_root),
+        "baseline_workspace_root": baseline_workspace_root,
+        "candidate_ref": candidate_ref,
+        **({"gate_ids": gate_filter} if gate_filter is not None else {}),
+        **({"metric_ids": metric_filter} if metric_filter is not None else {}),
+        **(
+            {"sealed_holdout_manifests": opts["sealed_holdout_manifests"]}
+            if isinstance(opts.get("sealed_holdout_manifests"), Mapping)
+            else {}
+        ),
+        **({"abba_rounds": int(opts["abba_rounds"])} if isinstance(opts.get("abba_rounds"), int) else {}),
+    }
+    proc = subprocess.run(
+        [node_bin, "--no-warnings", "--experimental-strip-types", str(runner_ts)],
+        input=json.dumps(runner_input),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=300.0,
+        check=False,
+    )
+    try:
+        runner_out = json.loads(proc.stdout) if proc.stdout.strip() else {}
+    except json.JSONDecodeError as exc:
+        raise RuntimeError("AcceptanceTree leaf runner returned malformed JSON output") from exc
+    if proc.returncode != 0 or not runner_out.get("ok"):
+        raise RuntimeError(str(runner_out.get("error") or "AcceptanceTree leaf runner execution failed"))
+
+    external_attestations: list[dict[str, Any]] = []
+    attested_pack_ids: list[str] = []
+    if target_pack_ids:
+        mounted_map = _resolve_mounted_pack_checkouts(resolved_runtime_root)
+        for pid in target_pack_ids:
+            pack_dir = mounted_map.get(pid)
+            if pack_dir is None:
+                raise ValueError(f"External VerifyTree pack '{pid}' is not mounted in machine-config")
+            receipt = _run_mounted_external_pack_attestation(
+                pack_repo_root=pack_dir,
+                pack_id=pid,
+                core_repo_root=workspace_root,
+                suite=suite_filter,
+            )
+            external_attestations.append(receipt)
+            attested_pack_ids.append(pid)
+
+    commit_doc: dict[str, Any] = {
+        "auto_bootstrap": auto_bootstrap,
+        "candidate_ref": candidate_ref,
+        "gate_results": runner_out.get("gate_results") or [],
+        "metric_readings": runner_out.get("metric_readings") or [],
+        "external_attestations": external_attestations,
+        "executed_gate_ids": runner_out.get("executed_gate_ids") or [],
+        "executed_metric_ids": runner_out.get("executed_metric_ids") or [],
+        "attested_pack_ids": attested_pack_ids,
+    }
+    if expected_tree_digest:
+        commit_doc["expected_tree_digest"] = expected_tree_digest
+
+    committed = public_goal_acceptance(
+        mutate_goal_acceptance_tree(
+            **route,
+            agent_id=agent_id,
+            tree_operation="run_commit",
+            document=commit_doc,
+            expected_provider_revision=expected_provider_revision,
+            operation_id=operation_id,
+            execute=True,
+        )
+    )
+    committed["executed"] = True
+    updated_contract = committed.get("goal_acceptance_contract")
+    explorer = build_mounted_verify_tree_explorer(
+        resolved_runtime_root,
+        repo_root=workspace_root,
+        acceptance_contract=updated_contract if isinstance(updated_contract, Mapping) else None,
+        include_local_suites=True,
+    )
+    if explorer["external_packs"] or explorer["public_pack"]:
+        committed["mounted_verify_tree"] = explorer
+    return committed
 
 
 class VerifyTreePacksAcceptanceHttpMixin:
@@ -1215,7 +1535,11 @@ class VerifyTreePacksAcceptanceHttpMixin:
     server: Any
 
     def _inspect_mounted_verify_tree(
-        self, *, runtime_root: Path, repo_root: Path | None, acceptance_contract: Any
+        self,
+        *,
+        runtime_root: Path,
+        repo_root: Path | None,
+        acceptance_contract: Any,
     ) -> dict[str, Any] | None:
         explorer = build_mounted_verify_tree_explorer(
             runtime_root,
@@ -1226,7 +1550,12 @@ class VerifyTreePacksAcceptanceHttpMixin:
         return explorer if (explorer["external_packs"] or explorer["public_pack"]) else None
 
     def _dispatch_capability_acceptance_action(
-        self, *, action: str, goal_id: str, revision: str, body: dict[str, Any]
+        self,
+        *,
+        action: str,
+        goal_id: str,
+        revision: str,
+        body: dict[str, Any],
     ) -> dict[str, Any] | None:
         if action == "bind-mounted-packs":
             op_id = body.get("operation_id")
@@ -1239,12 +1568,24 @@ class VerifyTreePacksAcceptanceHttpMixin:
                 expected_provider_revision=revision,
                 operation_id=op_id,
             )
+        if action == "run-tree":
+            doc, op_id = body.get("document") or {}, body.get("operation_id")
+            if not isinstance(doc, dict) or not isinstance(op_id, str) or not op_id:
+                raise ValueError("run-tree requires operation_id and optional JSON document")
+            return run_goal_acceptance_tree(
+                registry_path=self.server.registry_path,
+                runtime_root=self.server.runtime_root,
+                goal_id=goal_id,
+                expected_provider_revision=revision,
+                operation_id=op_id,
+                options=doc,
+                execute=True,
+            )
         return None
 
 
 __all__ = [
     "EXTERNAL_PACK_BINDINGS_RELATIVE_PATH",
-    "VerifyTreePacksAcceptanceHttpMixin",
     "VERIFY_TREE_PACKS_CAPABILITY_ID",
     "VERIFY_TREE_PACKS_CONTEXT_KIND",
     "VERIFY_TREE_PACKS_HOOK_ID",
@@ -1253,6 +1594,7 @@ __all__ = [
     "VERIFY_TREE_PACKS_TURN_CONTEXT_SCHEMA",
     "VERIFY_TREE_PACK_ACCESS_MODES",
     "VERIFY_TREE_PACK_TIERS",
+    "VerifyTreePacksAcceptanceHttpMixin",
     "bind_mounted_verify_tree_packs_to_goal",
     "build_mounted_verify_tree_explorer",
     "collect_verify_tree_pack_doctor_diagnostics",
@@ -1262,5 +1604,6 @@ __all__ = [
     "read_configured_verify_tree_packs",
     "read_external_verify_tree_packs_turn_context",
     "resolve_verify_tree_pack_statuses",
+    "run_goal_acceptance_tree",
     "verify_tree_packs_machine_configuration_namespace",
 ]
