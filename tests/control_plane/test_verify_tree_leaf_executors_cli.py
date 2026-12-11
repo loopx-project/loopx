@@ -219,3 +219,47 @@ def test_leaf_executor_cli_cancels_asymmetric_duration_linear_drift(
     assert receipt["verdict"] == "inconclusive_noise"
     assert receipt["abba_summary"]["timestamps_comparable"] is True
     assert abs(receipt["signed_improvement"]) < 1.5
+
+
+@pytest.mark.parametrize(("sleep_a", "sleep_b"), [(0.02, 0.24), (0.24, 0.02)])
+def test_leaf_executor_cli_auto_low_snr_escalates_asymmetric_linear_drift(
+    tmp_path: Path, sleep_a: float, sleep_b: float
+) -> None:
+    t0_file = tmp_path / "t0_auto.txt"
+    # Identical pure linear wall-clock drift on a large baseline (2-sample spread << 1%)
+    # with 1:12 asymmetric arm durations and supported low minSignalToNoise = 0.5.
+    drift_script = (
+        "import json, pathlib, sys, time; "
+        "delay = float(sys.argv[1]); "
+        f"p = pathlib.Path({str(t0_file)!r}); "
+        "t0 = float(p.read_text()) if p.exists() else time.monotonic(); "
+        "p.write_text(str(t0)); "
+        "time.sleep(delay); "
+        "print(json.dumps({'score': 10000.0 + (time.monotonic() - t0) * 20.0}))"
+    )
+    proc = _run_leaf_cli(
+        "run-paired-abba",
+        {
+            "strategy": "auto",
+            "higherIsBetter": True,
+            "rounds": 2,
+            "minSignalToNoise": 0.5,
+            "baselineCommand": {
+                "argv": [sys.executable, "-c", drift_script, str(sleep_a)],
+                "metricExtractor": {"kind": "json_field", "path": "score"},
+            },
+            "candidateCommand": {
+                "argv": [sys.executable, "-c", drift_script, str(sleep_b)],
+                "metricExtractor": {"kind": "json_field", "path": "score"},
+            },
+        },
+    )
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    receipt = json.loads(proc.stdout)
+    assert receipt["ok"] is False
+    assert receipt["variance_probe"]["exceeded_threshold"] is False
+    assert receipt["executed_strategy"] == "paired_abba"
+    assert receipt["escalated_from_single_shot"] is True
+    assert receipt["verdict"] == "inconclusive_noise"
+    assert receipt["abba_summary"]["timestamps_comparable"] is True
+    assert abs(receipt["signed_improvement"]) < 1.0

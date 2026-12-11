@@ -578,6 +578,9 @@ export async function runAdaptivePairedLeaf(
   }
   const varianceThreshold = options.varianceThreshold ?? DEFAULT_PAIRED_ABBA_VARIANCE_THRESHOLD;
   const minSnr = options.minSignalToNoise ?? 1.5;
+  if (!Number.isFinite(minSnr) || minSnr < 0) {
+    throw new Error("minSignalToNoise must be a non-negative finite number");
+  }
   const nowMs = options.nowMs ?? defaultNowMs;
   const anchor = options.sampleTimestampAnchor ?? "completion";
 
@@ -693,17 +696,24 @@ export async function runAdaptivePairedLeaf(
           const elapsedMs = Math.max(0, singleCandidateSample.sampleMs - probeMidMs);
           projectedRelativeDrift = (driftRatePerMs * elapsedMs) / probeDenom;
         }
-        const effectiveNoiseFloor = Math.max(varianceProbe.relative_spread, projectedRelativeDrift);
+        // Never scale projected linear drift down by minSignalToNoise (< 1.0): drift is a
+        // systematic bias ceiling that must remain unscaled (at least 1x), while minSignalToNoise
+        // scales the stochastic baseline jitter floor (and scales drift upward only when >= 1.0).
+        const driftFloor = projectedRelativeDrift * Math.max(1, minSnr);
+        const stochasticNoiseFloor = varianceProbe.relative_spread * minSnr;
+        const driftTolerance =
+          projectedRelativeDrift > 0 ? Math.max(1e-12, projectedRelativeDrift * 1e-12) : 0;
+        const escalationFloor = driftFloor + stochasticNoiseFloor;
 
         if (
           !probeTimingValid ||
-          (effectiveNoiseFloor > 0 && singleRelative <= effectiveNoiseFloor * minSnr)
+          (escalationFloor > 0 && singleRelative <= escalationFloor + driftTolerance)
         ) {
           executedStrategy = "paired_abba";
           escalatedFromSingleShot = true;
           escalationReason = !probeTimingValid
             ? "non_monotonic_probe_timestamps"
-            : `single_shot_delta (${singleRelative.toFixed(4)}) within baseline jitter/drift floor (${(effectiveNoiseFloor * minSnr).toFixed(4)})`;
+            : `single_shot_delta (${singleRelative.toFixed(4)}) within baseline drift/jitter floor (${escalationFloor.toFixed(4)}; drift=${driftFloor.toFixed(4)}, jitter=${stochasticNoiseFloor.toFixed(4)})`;
           abbaSummary = await runPairedAbbaRounds({
             measureBaseline: options.measureBaseline,
             measureCandidate: options.measureCandidate,

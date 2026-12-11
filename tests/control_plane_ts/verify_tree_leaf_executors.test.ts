@@ -388,6 +388,57 @@ test("paired_abba cancels pure linear time drift identically under both equal an
   assert.equal(startSummary.verdict, "inconclusive_noise");
 });
 
+test("auto mode with minSignalToNoise < 1 never shrinks projected drift floor into false-positive improved", async () => {
+  // Both arms measure the exact same pure linear time-drift function y(t) = 1000 + 0.3 * t
+  // (baseline 2-sample relative spread stays well below 1% varianceThreshold) under 1:12
+  // asymmetric durations in both directions and low supported minSignalToNoise values (< 1.0).
+  const cases: ReadonlyArray<{
+    readonly durA: number;
+    readonly durB: number;
+    readonly minSignalToNoise: number;
+    readonly higherIsBetter: boolean;
+    readonly slope: number;
+  }> = [
+    { durA: 1, durB: 12, minSignalToNoise: 0.5, higherIsBetter: true, slope: 0.3 },
+    { durA: 12, durB: 1, minSignalToNoise: 0.5, higherIsBetter: true, slope: 0.3 },
+    { durA: 1, durB: 12, minSignalToNoise: 0.5, higherIsBetter: false, slope: -0.3 },
+    { durA: 1, durB: 12, minSignalToNoise: 0, higherIsBetter: true, slope: 0.3 },
+  ];
+
+  for (const tc of cases) {
+    let clock = 0;
+    const receipt = await runAdaptivePairedLeaf({
+      strategy: "auto",
+      higherIsBetter: tc.higherIsBetter,
+      rounds: 2,
+      minSignalToNoise: tc.minSignalToNoise,
+      nowMs: () => clock,
+      measureBaseline: async () => {
+        clock += tc.durA;
+        return 1000 + tc.slope * clock;
+      },
+      measureCandidate: async () => {
+        clock += tc.durB;
+        return 1000 + tc.slope * clock;
+      },
+    });
+    assert.ok(receipt.variance_probe !== null);
+    assert.equal(
+      receipt.variance_probe.exceeded_threshold,
+      false,
+      "regression test must exercise the auto single-shot drift escalation branch (spread < 1%)",
+    );
+    assert.equal(receipt.executed_strategy, "paired_abba");
+    assert.equal(receipt.escalated_from_single_shot, true);
+    assert.equal(receipt.verdict, "inconclusive_noise");
+    assert.equal(receipt.ok, false);
+    assert.ok(
+      Math.abs(receipt.signed_improvement ?? 1) < 1e-9,
+      `expected ~0 drift-cancelled delta for durA=${tc.durA}, durB=${tc.durB}, minSnr=${tc.minSignalToNoise}: got ${receipt.signed_improvement}`,
+    );
+  }
+});
+
 test("paired_abba handles degenerate equal timestamps cleanly and fails closed on non-monotonic timestamps", async () => {
   // Equal timestamps (frozen clock): falls back to plain difference cleanly.
   const frozenImproved = await runPairedAbbaRounds({
