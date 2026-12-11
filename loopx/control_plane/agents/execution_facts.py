@@ -226,12 +226,12 @@ def _managed_chat_session_facts(
     try:
         if sessions_dir.is_symlink() or not sessions_dir.is_dir():
             return {}
-        entries = sorted(sessions_dir.iterdir(), key=lambda p: p.name)
+        entries = list(sessions_dir.iterdir())
     except OSError:
         return {}
 
-    observed: dict[str, dict[str, Any]] = {}
-    for session_dir in entries[:256]:
+    matched: list[tuple[bool, float, str, Path, dict[str, Any], str, datetime | None, str | None]] = []
+    for session_dir in entries:
         if session_dir.is_symlink() or not session_dir.is_dir():
             continue
         session = _read_managed_session_json(session_dir / "session.json")
@@ -249,7 +249,21 @@ def _managed_chat_session_facts(
         raw_activity = str(session.get("last_activity_at") or session.get("updated_at") or "").strip()
         activity_dt = parse_timestamp(raw_activity) if raw_activity else None
         activity_iso = raw_activity if activity_dt is not None else None
+        is_busy = session.get("status") == "busy" and isinstance(session.get("active_turn_id"), str)
+        matched.append((
+            is_busy,
+            activity_dt.timestamp() if activity_dt is not None else 0.0,
+            session_id,
+            session_dir,
+            session,
+            agent_id,
+            activity_dt,
+            activity_iso,
+        ))
 
+    matched.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
+    observed: dict[str, dict[str, Any]] = {}
+    for _is_busy, _ts, session_id, session_dir, session, agent_id, activity_dt, activity_iso in matched[:256]:
         active = False
         active_turn_id = session.get("active_turn_id")
         if (

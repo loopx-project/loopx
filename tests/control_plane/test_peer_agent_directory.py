@@ -735,3 +735,52 @@ def test_collect_agent_execution_facts_reads_live_core_managed_session_and_ignor
     stale_facts = collect_agent_execution_facts(runtime_root=tmp_path, status_payload=payload)
     assert stale_facts is not None
     assert stale_facts[WORKING_AGENT].get("managed_session_active") is not True
+
+
+def test_collect_agent_execution_facts_filters_by_goal_before_capping_unrelated_sessions(tmp_path) -> None:
+    from datetime import UTC, datetime
+    import json
+    from loopx.control_plane.agents.execution_facts import collect_agent_execution_facts
+    from loopx.control_plane.agents.management_projection import build_agent_management_projection
+
+    payload = _status_payload([WORKING_AGENT])
+    for item in payload["todo_index"]["items"]:
+        item["status"] = "open"
+        item["task_class"] = "advancement_task"
+    now_iso = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+    sessions_root = tmp_path / "chat" / "sessions"
+    for idx in range(260):
+        other_dir = sessions_root / f"0000-other-{idx:04d}"
+        other_dir.mkdir(parents=True)
+        (other_dir / "session.json").write_text(
+            json.dumps({
+                "session_id": f"0000-other-{idx:04d}",
+                "goal_id": "unrelated-goal",
+                "managed_agent_id": "other-agent",
+                "status": "closed",
+                "last_activity_at": now_iso,
+            }),
+            encoding="utf-8",
+        )
+    live_dir = sessions_root / "zzzz-live-session"
+    (live_dir / "turns").mkdir(parents=True)
+    (live_dir / "turns" / "turn_live_1.json").write_text(json.dumps({"status": "running"}), encoding="utf-8")
+    (live_dir / "session.json").write_text(
+        json.dumps({
+            "session_id": "zzzz-live-session",
+            "goal_id": GOAL_ID,
+            "managed_agent_id": WORKING_AGENT,
+            "status": "busy",
+            "active_turn_id": "turn_live_1",
+            "last_activity_at": now_iso,
+        }),
+        encoding="utf-8",
+    )
+    facts = collect_agent_execution_facts(runtime_root=tmp_path, status_payload=payload)
+    assert facts is not None
+    assert facts[WORKING_AGENT]["managed_session_active"] is True
+    assert facts[WORKING_AGENT]["managed_session_id"] == "zzzz-live-session"
+    projection = build_agent_management_projection(payload, execution_facts=facts)
+    row = next(item for item in projection["agents"] if item["agent_id"] == WORKING_AGENT)
+    assert row["state"] == "executing"
+    assert "stale_claim_hint" not in row
