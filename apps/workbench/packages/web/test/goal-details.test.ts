@@ -956,7 +956,7 @@ test('directReader keeps an empty External runs in More only when Core can start
   }
 });
 
-test('GoalDetails exposes controller-profile entry for bound Codex and OAR (pi, opencode, agy) threads while hiding unsupported adapters', async () => {
+test('GoalDetails restricts Codex dual-role controller-profile entry to Codex while hiding OAR and unsupported adapters', async () => {
   const saved = globalThis.fetch;
   let renderer: ReactTestRenderer | undefined;
   globalThis.fetch = async input => {
@@ -980,33 +980,11 @@ test('GoalDetails exposes controller-profile entry for bound Codex and OAR (pi, 
     },
   } as Thread);
   try {
-    for (const supported of ['codex', 'pi', 'opencode', 'agy']) {
-      await act(async () => {
-        renderer = create(React.createElement(GoalDetails, {
-          goalId: 'g-oar',
-          goal: { ...goal, goalId: 'g-oar', registeredAgents: [`named-${supported}`] },
-          threads: [makeBound(supported)],
-          section: 'overview',
-          directReader: true,
-          onBrowseFiles() {},
-        }));
-        await tick();
-        await tick();
-      });
-      await act(async () => { renderer!.root.findByProps({ 'data-testid': 'managed-goal-more' }).props.onClick(); });
-      assert.equal(
-        renderer!.root.findAllByProps({ 'data-testid': 'managed-goal-more-controller-profile' }).length,
-        1,
-        `${supported} bound Goal must expose controller-profile entry`,
-      );
-      await act(async () => renderer?.unmount());
-    }
-
     await act(async () => {
       renderer = create(React.createElement(GoalDetails, {
         goalId: 'g-oar',
-        goal: { ...goal, goalId: 'g-oar', registeredAgents: ['named-claude'] },
-        threads: [makeBound('claude')],
+        goal: { ...goal, goalId: 'g-oar', registeredAgents: ['named-codex'] },
+        threads: [makeBound('codex')],
         section: 'overview',
         directReader: true,
         onBrowseFiles() {},
@@ -1017,9 +995,32 @@ test('GoalDetails exposes controller-profile entry for bound Codex and OAR (pi, 
     await act(async () => { renderer!.root.findByProps({ 'data-testid': 'managed-goal-more' }).props.onClick(); });
     assert.equal(
       renderer!.root.findAllByProps({ 'data-testid': 'managed-goal-more-controller-profile' }).length,
-      0,
-      'unsupported adapter must keep controller-profile hidden',
+      1,
+      'codex bound Goal exposes Codex dual-role controller-profile entry',
     );
+    await act(async () => renderer?.unmount());
+
+    for (const nonDualRole of ['pi', 'opencode', 'agy', 'claude']) {
+      await act(async () => {
+        renderer = create(React.createElement(GoalDetails, {
+          goalId: 'g-oar',
+          goal: { ...goal, goalId: 'g-oar', registeredAgents: [`named-${nonDualRole}`] },
+          threads: [makeBound(nonDualRole)],
+          section: 'overview',
+          directReader: true,
+          onBrowseFiles() {},
+        }));
+        await tick();
+        await tick();
+      });
+      await act(async () => { renderer!.root.findByProps({ 'data-testid': 'managed-goal-more' }).props.onClick(); });
+      assert.equal(
+        renderer!.root.findAllByProps({ 'data-testid': 'managed-goal-more-controller-profile' }).length,
+        0,
+        `${nonDualRole} bound Goal must keep Codex dual-role controller-profile hidden`,
+      );
+      await act(async () => renderer?.unmount());
+    }
   } finally {
     globalThis.fetch = saved;
     await act(async () => renderer?.unmount());

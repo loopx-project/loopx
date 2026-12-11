@@ -135,17 +135,6 @@ export interface ControllerProfilePreview {
   workerWorkspace?: string;
 }
 
-const CONTROLLER_PROFILE_AGENTS = new Set(['codex', 'pi', 'opencode', 'agy']);
-
-/** Whether a bound Goal thread supports Controller/Worker profile configuration (Codex or OAR-managed runtimes). */
-export function supportsControllerProfile(
-  bound: { agent?: string; loopx?: { goalAgentId?: string | null } } | null | undefined,
-): boolean {
-  if (!bound?.loopx) return false;
-  return CONTROLLER_PROFILE_AGENTS.has(bound.agent ?? '')
-    || CONTROLLER_PROFILE_AGENTS.has(bound.loopx.goalAgentId ?? '');
-}
-
 export const previewControllerProfile = (token: string | undefined, threadId: string,
   input: { workspace: string; todoId: string; deadline: number; contextStrategy?: 'off' }, signal?: AbortSignal) =>
   call<ControllerProfilePreview>(token, `/api/loopx/controller-profile/${encodeURIComponent(threadId)}`, input, signal);

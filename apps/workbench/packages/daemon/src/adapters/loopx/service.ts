@@ -12,7 +12,7 @@ import { imagePathNote } from '../../attachments.js';
 import { goalContextBlock } from './context.js';
 import { applyProposal, boundedVisibleText, CoreError, coreJson, goalLocale, grantedWorkspaces, loadProposal, previewGoalCreate, registeredGoalRoot, workspaceRef, type GoalDraft } from './core.js';
 import { coreUrl } from './proxy.js';
-import { cliFromEnv, ControllerProfileContextConflict, GoalStateCache, GoalStatusUnavailable, oarRuntimeForAdapter, previewControllerProfile, readControllerLaunch, readControllerTurn, readGoalState, startControllerRole, submitControllerInput, type ControllerProfileInput, type ControllerTurnSubject, type GoalState, type LoopxCli } from './status.js';
+import { cliFromEnv, ControllerProfileContextConflict, GoalStateCache, GoalStatusUnavailable, previewControllerProfile, readControllerLaunch, readControllerTurn, readGoalState, startControllerRole, submitControllerInput, type ControllerProfileInput, type ControllerTurnSubject, type GoalState, type LoopxCli } from './status.js';
 import { isSessionLoopxCleared, type LoopxLookup, type SessionLoopx } from '../../session-enrich.js';
 
 export interface LoopxDeps {
@@ -1006,8 +1006,9 @@ export class LoopxService implements LoopxHooks {
     const binding = this.bindings.get(threadId);
     const thread = binding && this.manager?.threadView(threadId);
     const adapter = binding && thread ? this.deps.adapters.get(thread.agent) : undefined;
-    const oarRuntime = adapter ? oarRuntimeForAdapter(adapter.id) : null;
-    if (!binding || !thread || (adapter?.id !== 'codex' && !oarRuntime)) {
+    // Scoped Controller/Worker confirmation binds a Codex worker subdirectory and launch fingerprint.
+    // Keep it restricted to Codex until Core exposes a matching OAR-scoped write & fingerprint contract.
+    if (!binding || !thread || adapter?.id !== 'codex') {
       throw new HttpError(404, 'controller_profile_unavailable', { code: 'controller_profile_unavailable' });
     }
     if (binding.permission !== 'workspace_auto') {
@@ -1044,7 +1045,6 @@ export class LoopxService implements LoopxHooks {
     const instance = randomUUID();
     const profile: ControllerProfileInput = { goalId: binding.goalId,
       agentId: binding.managedAgentId ?? binding.goalAgentId, project, workspace, deadline, contextStrategy,
-      ...(oarRuntime ? { oarRuntime } : {}),
       ...(todoId === undefined ? { validator: validator! } : { todoId, instance }) };
     const configDir = todoId === undefined ? undefined
       : (await this.deps.adapters.get(thread.agent)?.sessionLocation?.(null, thread.cwd))?.configDir;
@@ -1054,10 +1054,10 @@ export class LoopxService implements LoopxHooks {
           ? ControllerProfileContextConflict.code : 'controller_profile_unavailable';
         throw new HttpError(409, code, { code });
       });
-    if (!fingerprint && !(oarRuntime && preview.workSelected)) return preview;
+    if (!fingerprint) return preview;
     const dir = join(this.deps.dataDir, 'loopx-controller-launches');
     mkdirSync(dir, { recursive: true, mode: 0o700 });
-    const reviewed: ReviewedControllerLaunch = { threadId, goalInstanceId: binding.goalInstanceId, profile, fingerprint: fingerprint ?? '', configDir };
+    const reviewed: ReviewedControllerLaunch = { threadId, goalInstanceId: binding.goalInstanceId, profile, fingerprint, configDir };
     writeFileSync(join(dir, instance + '.json'), JSON.stringify(reviewed), { flag: 'wx', mode: 0o600, flush: true });
     return { ...preview, launchId: instance, workerWorkspace: relative(profile.project, profile.workspace) };
   }
@@ -1083,11 +1083,8 @@ export class LoopxService implements LoopxHooks {
     const reviewChanged = file + '.review-changed';
     if (execute && !existsSync(started)) {
       const adapter = this.deps.adapters.get(thread.agent);
-      const oarRuntime = adapter ? oarRuntimeForAdapter(adapter.id) : null;
       const configDir = (await adapter?.sessionLocation?.(null, thread.cwd))?.configDir;
-      if ((adapter?.id !== 'codex' && oarRuntime !== reviewed.profile.oarRuntime)
-        || (!oarRuntime && adapter?.id !== 'codex')
-        || configDir !== reviewed.configDir
+      if (adapter?.id !== 'codex' || configDir !== reviewed.configDir
         || await this.resolveGoalWorkspace(binding.goalId, [binding.workspace]) !== reviewed.profile.project
         || this.bindings.get(threadId) !== binding) throw new HttpError(409, 'The reviewed Goal conversation changed');
       try {
