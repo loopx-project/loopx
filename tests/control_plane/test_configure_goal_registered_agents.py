@@ -92,3 +92,47 @@ def test_explicit_clear_write_scope_keeps_working(tmp_path: Path) -> None:
     assert _write_scope(registry) == ["src/"]
     configure_goal(registry_path=registry, goal_id="selected", clear_write_scope=True, execute=True)
     assert _write_scope(registry) == []
+
+
+@pytest.mark.parametrize(
+    "kwarg",
+    ["clear_agent_profiles", "clear_agent_work_modes", "clear_todo_lifecycle_authority"],
+)
+def test_delimiter_only_clear_agent_lists_are_rejected(
+    tmp_path: Path, kwarg: str
+) -> None:
+    registry = _registry(tmp_path)
+    before = registry.read_bytes()
+    with pytest.raises(ValueError, match="delimiter-only"):
+        configure_goal(registry_path=registry, goal_id="selected", execute=True, **{kwarg: [","]})
+    assert registry.read_bytes() == before
+
+
+def test_delimiter_only_clear_agent_list_is_rejected_without_execute(tmp_path: Path) -> None:
+    registry = _registry(tmp_path)
+    before = registry.read_bytes()
+    with pytest.raises(ValueError, match="delimiter-only"):
+        configure_goal(
+            registry_path=registry, goal_id="selected", execute=False, clear_agent_profiles=[","]
+        )
+    assert registry.read_bytes() == before
+
+
+@pytest.mark.parametrize("execute", [False, True])
+def test_delimiter_only_append_write_scope_is_rejected(
+    tmp_path: Path, execute: bool
+) -> None:
+    registry = _registry(tmp_path)
+    configure_goal(
+        registry_path=registry, goal_id="selected",
+        write_scope=["src/"], replace_write_scope=True, execute=True,
+    )
+    assert _write_scope(registry) == ["src/"]
+    before = registry.read_bytes()
+    with pytest.raises(ValueError, match="--write-scope contained only empty"):
+        configure_goal(
+            registry_path=registry, goal_id="selected",
+            write_scope=[","], replace_write_scope=False, execute=execute,
+        )
+    assert registry.read_bytes() == before
+    assert _write_scope(registry) == ["src/"]
