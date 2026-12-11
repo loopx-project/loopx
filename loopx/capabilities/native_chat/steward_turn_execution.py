@@ -193,6 +193,13 @@ def _append_native_result_with_readback(
             raise
 
 
+def _is_remote_only_ma_adapter(adapter: object) -> bool:
+    """Return True when an Ark MA adapter runs in a remote-only sandbox without local self-hosted tools."""
+    from ...chat.ark_ma_chat_adapter import ArkMaChatAdapter
+
+    return isinstance(adapter, ArkMaChatAdapter) and not adapter.self_hosted_tools
+
+
 def execute_steward_turn(
     host: StewardTurnHostProtocol,
     *,
@@ -354,10 +361,11 @@ def execute_steward_turn(
         nonlocal managed_lease, managed_lease_request, managed_answer, host_usage
         host_usage = None
         current(None)
+        remote_only_ma = _is_remote_only_ma_adapter(adapter)
         authority = as_mapping(
             extract_turn_authority(
                 native_request,
-                allow_local_capture_reader=not isinstance(adapter, ArkMaChatAdapter),
+                allow_local_capture_reader=not remote_only_ma,
             )
         )
         # The checked envelope can select governance even on an ordinary managed
@@ -474,7 +482,7 @@ def execute_steward_turn(
                 capture_id=str(native_request["turn_key"]),
                 epoch=adapter.context_generation,
                 prune_root=maybe_prune_for_capture_location,
-                remote_sandbox=isinstance(adapter, ArkMaChatAdapter),
+                remote_sandbox=remote_only_ma,
             )
         prompt = build_steward_turn_prompt(
             host,
@@ -489,6 +497,7 @@ def execute_steward_turn(
             steward_advancement=steward_advancement,
             report_context=report_context,
             deliver_model_input=deliver_model_input,
+            remote_only_sandbox=remote_only_ma,
         )
         if observation_only:
             prompt += ("\nInspect available task evidence in this read-only turn. Return result_kind=wait "
