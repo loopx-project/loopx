@@ -1583,3 +1583,402 @@ test('GoalTasks exposes direct card Run now on read-only monitor Goals, shows tu
     globalThis.fetch = saved;
   }
 });
+
+test('GoalTasks isolates parallel monitor card Run now in-flight state per goal:todo and blocks duplicate apply when A finishes before B', async () => {
+  const saved = globalThis.fetch;
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  let renderer: ReactTestRenderer | undefined;
+  let proposalSeq = 0;
+  const proposalTodo = new Map<string, string>();
+  const previewCounts: Record<string, number> = {};
+  const applyCounts: Record<string, number> = {};
+  const pendingApplies = new Map<string, (res: Response) => void>();
+
+  globalThis.fetch = async (input, init) => {
+    const url = String(input);
+    const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : null;
+    if (url.includes('/api/loopx/status.json')) {
+      return Response.json({
+        goal_filter: 'steward-goal-parallel',
+        served_at: '2026-12-11T02:00:00Z',
+        attention_queue: {
+          items: [{
+            goal_id: 'steward-goal-parallel',
+            status: 'ok',
+            user_todos: { items: [], open_count: 0, done_count: 0, total_count: 0 },
+            agent_todos: {
+              items: [
+                {
+                  todo_id: 'mon-a',
+                  text: 'Monitor A',
+                  status: 'open',
+                  done: false,
+                  priority: 'P1',
+                  task_class: 'continuous_monitor',
+                  claimed_by: 'agent-a',
+                  cadence: '6h',
+                  next_due_at: '2026-12-11T01:00:00Z',
+                },
+                {
+                  todo_id: 'mon-b',
+                  text: 'Monitor B',
+                  status: 'open',
+                  done: false,
+                  priority: 'P1',
+                  task_class: 'continuous_monitor',
+                  claimed_by: 'agent-b',
+                  cadence: '6h',
+                  next_due_at: '2026-12-11T01:30:00Z',
+                },
+              ],
+              open_count: 2,
+              done_count: 0,
+              total_count: 2,
+            },
+          }],
+        },
+      });
+    }
+    if (url.endsWith('/api/loopx/api/actions/preview')) {
+      const params = (body?.normalized_parameters ?? {}) as Record<string, unknown>;
+      const todoId = String(params.todo_id ?? '');
+      previewCounts[todoId] = (previewCounts[todoId] ?? 0) + 1;
+      const proposalId = `prop-${todoId}-${++proposalSeq}`;
+      proposalTodo.set(proposalId, todoId);
+      return Response.json({
+        proposal: {
+          proposal_id: proposalId,
+          action_kind: 'monitor.update',
+          summary: `Run monitor ${todoId} now`,
+          status: 'preview_ready',
+          validation_evidence: ['bound'],
+        },
+      }, { status: 201 });
+    }
+    const applyMatch = url.match(/\/api\/loopx\/api\/actions\/([^/]+)\/apply$/);
+    if (applyMatch) {
+      const proposalId = applyMatch[1];
+      const todoId = proposalTodo.get(proposalId) ?? '';
+      applyCounts[todoId] = (applyCounts[todoId] ?? 0) + 1;
+      return new Promise<Response>(resolve => {
+        pendingApplies.set(proposalId, resolve);
+      });
+    }
+    throw new Error(`unexpected fetch: ${url}`);
+  };
+
+  try {
+    await act(async () => {
+      renderer = create(React.createElement(GoalTasks, {
+        token: 'tok',
+        goalId: 'steward-goal-parallel',
+        readOnly: true,
+        allowMonitorRunNow: true,
+      }));
+      await tick();
+      await tick();
+    });
+
+    const getBtn = (id: string) => renderer!.root.find(n => n.props['data-monitor-run-now'] === id);
+
+    // 1. Trigger A, then trigger B while A is still pending -> both A and B stay disabled.
+    await act(async () => {
+      getBtn('mon-a').props.onClick();
+      await tick();
+      await tick();
+    });
+    assert.equal(getBtn('mon-a').props.disabled, true);
+    assert.equal(textOf(getBtn('mon-a')), t('loopx.stewardMonitors.triggering'));
+    assert.equal(getBtn('mon-b').props.disabled, false);
+
+    await act(async () => {
+      getBtn('mon-b').props.onClick();
+      await tick();
+      await tick();
+    });
+    assert.equal(getBtn('mon-a').props.disabled, true, 'starting B must not unlock still-pending A');
+    assert.equal(textOf(getBtn('mon-a')), t('loopx.stewardMonitors.triggering'));
+    assert.equal(getBtn('mon-b').props.disabled, true, 'B must stay disabled while pending');
+    assert.equal(textOf(getBtn('mon-b')), t('loopx.stewardMonitors.triggering'));
+    assert.equal(applyCounts['mon-a'], 1);
+    assert.equal(applyCounts['mon-b'], 1);
+
+    // 2. A finishes first while B is still pending -> A unlocks, B REMAINS disabled and ignores repeat click.
+    const resolveA = pendingApplies.get('prop-mon-a-1');
+    assert.ok(resolveA);
+    await act(async () => {
+      resolveA(Response.json({
+        ok: true,
+        proposal: {
+          proposal_id: 'prop-mon-a-1',
+          action_kind: 'monitor.update',
+          status: 'applied',
+          receipt: { outcome: 'monitor_turn_created', resource_ids: { turn_id: 'aaaaaaaa11111111' } },
+        },
+        turn: { turn_id: 'aaaaaaaa11111111', status: 'queued', created: true },
+      }, { status: 202 }));
+      await tick();
+      await tick();
+    });
+
+    assert.equal(getBtn('mon-a').props.disabled, false);
+    assert.equal(textOf(getBtn('mon-a')), t('loopx.monitors.runNow'));
+    assert.equal(
+      textOf(renderer!.root.find(n => n.props['data-monitor-run-receipt'] === 'mon-a')),
+      t('loopx.monitors.runReceipt', 'aaaaaaaa'),
+    );
+    assert.equal(getBtn('mon-b').props.disabled, true, 'completing A must not unlock still-pending B');
+    assert.equal(textOf(getBtn('mon-b')), t('loopx.stewardMonitors.triggering'));
+    assert.equal(renderer!.root.findAll(n => n.props['data-monitor-run-receipt'] === 'mon-b').length, 0);
+
+    // Repeat click on still-pending B must NOT submit a second proposal/apply.
+    await act(async () => {
+      getBtn('mon-b').props.onClick();
+      await tick();
+      await tick();
+    });
+    assert.equal(previewCounts['mon-b'], 1);
+    assert.equal(applyCounts['mon-b'], 1);
+
+    // Now B settles cleanly and both receipts coexist.
+    const resolveB = pendingApplies.get('prop-mon-b-2');
+    assert.ok(resolveB);
+    await act(async () => {
+      resolveB(Response.json({
+        ok: true,
+        proposal: {
+          proposal_id: 'prop-mon-b-2',
+          action_kind: 'monitor.update',
+          status: 'applied',
+          receipt: { outcome: 'monitor_turn_created', resource_ids: { turn_id: 'bbbbbbbb22222222' } },
+        },
+        turn: { turn_id: 'bbbbbbbb22222222', status: 'queued', created: true },
+      }, { status: 202 }));
+      await tick();
+      await tick();
+    });
+
+    assert.equal(getBtn('mon-b').props.disabled, false);
+    assert.equal(textOf(getBtn('mon-b')), t('loopx.monitors.runNow'));
+    assert.equal(
+      textOf(renderer!.root.find(n => n.props['data-monitor-run-receipt'] === 'mon-a')),
+      t('loopx.monitors.runReceipt', 'aaaaaaaa'),
+    );
+    assert.equal(
+      textOf(renderer!.root.find(n => n.props['data-monitor-run-receipt'] === 'mon-b')),
+      t('loopx.monitors.runReceipt', 'bbbbbbbb'),
+    );
+  } finally {
+    renderer?.unmount();
+    globalThis.fetch = saved;
+  }
+});
+
+test('GoalTasks out-of-order parallel completion (B before A) clears only B and scopes state/receipts to goalId:todoId', async () => {
+  const saved = globalThis.fetch;
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  let renderer: ReactTestRenderer | undefined;
+  let proposalSeq = 0;
+  const proposalTodo = new Map<string, string>();
+  const applyCounts: Record<string, number> = {};
+  const pendingApplies = new Map<string, (res: Response) => void>();
+
+  globalThis.fetch = async (input, init) => {
+    const url = String(input);
+    const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : null;
+    if (url.includes('/api/loopx/status.json')) {
+      const gid = new URL(url, 'http://localhost').searchParams.get('goal_id') ?? 'goal-1';
+      return Response.json({
+        goal_filter: gid,
+        served_at: '2026-12-11T02:10:00Z',
+        attention_queue: {
+          items: [{
+            goal_id: gid,
+            status: 'ok',
+            user_todos: { items: [], open_count: 0, done_count: 0, total_count: 0 },
+            agent_todos: {
+              items: [
+                {
+                  todo_id: 'mon-a',
+                  text: `${gid} Monitor A`,
+                  status: 'open',
+                  done: false,
+                  task_class: 'continuous_monitor',
+                  claimed_by: 'agent-a',
+                  cadence: '6h',
+                },
+                {
+                  todo_id: 'mon-b',
+                  text: `${gid} Monitor B`,
+                  status: 'open',
+                  done: false,
+                  task_class: 'continuous_monitor',
+                  claimed_by: 'agent-b',
+                  cadence: '6h',
+                },
+              ],
+              open_count: 2,
+              done_count: 0,
+              total_count: 2,
+            },
+          }],
+        },
+      });
+    }
+    if (url.endsWith('/api/loopx/api/actions/preview')) {
+      const params = (body?.normalized_parameters ?? {}) as Record<string, unknown>;
+      const todoId = String(params.todo_id ?? '');
+      const goalId = String(params.goal_id ?? '');
+      const key = `${goalId}:${todoId}`;
+      const proposalId = `prop-${goalId}-${todoId}-${++proposalSeq}`;
+      proposalTodo.set(proposalId, key);
+      return Response.json({
+        proposal: {
+          proposal_id: proposalId,
+          action_kind: 'monitor.update',
+          summary: `Run monitor ${todoId} now`,
+          status: 'preview_ready',
+          validation_evidence: ['bound'],
+        },
+      }, { status: 201 });
+    }
+    const applyMatch = url.match(/\/api\/loopx\/api\/actions\/([^/]+)\/apply$/);
+    if (applyMatch) {
+      const proposalId = applyMatch[1];
+      const key = proposalTodo.get(proposalId) ?? '';
+      applyCounts[key] = (applyCounts[key] ?? 0) + 1;
+      return new Promise<Response>(resolve => {
+        pendingApplies.set(proposalId, resolve);
+      });
+    }
+    throw new Error(`unexpected fetch: ${url}`);
+  };
+
+  try {
+    await act(async () => {
+      renderer = create(React.createElement(GoalTasks, {
+        token: 'tok',
+        goalId: 'goal-1',
+        readOnly: true,
+        allowMonitorRunNow: true,
+      }));
+      await tick();
+      await tick();
+    });
+
+    const getBtn = (id: string) => renderer!.root.find(n => n.props['data-monitor-run-now'] === id);
+
+    // Trigger A first, then B.
+    await act(async () => {
+      getBtn('mon-a').props.onClick();
+      await tick();
+      await tick();
+      getBtn('mon-b').props.onClick();
+      await tick();
+      await tick();
+    });
+    assert.equal(getBtn('mon-a').props.disabled, true);
+    assert.equal(getBtn('mon-b').props.disabled, true);
+
+    // Out-of-order: B finishes BEFORE A -> only B cleans up; A stays busy until A settles.
+    const resolveB = pendingApplies.get('prop-goal-1-mon-b-2');
+    assert.ok(resolveB);
+    await act(async () => {
+      resolveB(Response.json({
+        ok: true,
+        proposal: {
+          proposal_id: 'prop-goal-1-mon-b-2',
+          action_kind: 'monitor.update',
+          status: 'applied',
+          receipt: { outcome: 'monitor_turn_created', resource_ids: { turn_id: '22222222bbbbbbbb' } },
+        },
+        turn: { turn_id: '22222222bbbbbbbb', status: 'queued', created: true },
+      }, { status: 202 }));
+      await tick();
+      await tick();
+    });
+
+    assert.equal(getBtn('mon-b').props.disabled, false);
+    assert.equal(textOf(getBtn('mon-b')), t('loopx.monitors.runNow'));
+    assert.equal(
+      textOf(renderer!.root.find(n => n.props['data-monitor-run-receipt'] === 'mon-b')),
+      t('loopx.monitors.runReceipt', '22222222'),
+    );
+    assert.equal(getBtn('mon-a').props.disabled, true, 'B finishing first must leave A busy');
+    assert.equal(textOf(getBtn('mon-a')), t('loopx.stewardMonitors.triggering'));
+
+    // Repeat click on still-busy A must not send a duplicate apply.
+    await act(async () => {
+      getBtn('mon-a').props.onClick();
+      await tick();
+      await tick();
+    });
+    assert.equal(applyCounts['goal-1:mon-a'], 1);
+
+    // A settles -> A unlocks and renders its receipt.
+    const resolveA = pendingApplies.get('prop-goal-1-mon-a-1');
+    assert.ok(resolveA);
+    await act(async () => {
+      resolveA(Response.json({
+        ok: true,
+        proposal: {
+          proposal_id: 'prop-goal-1-mon-a-1',
+          action_kind: 'monitor.update',
+          status: 'applied',
+          receipt: { outcome: 'monitor_turn_created', resource_ids: { turn_id: '11111111aaaaaaaa' } },
+        },
+        turn: { turn_id: '11111111aaaaaaaa', status: 'queued', created: true },
+      }, { status: 202 }));
+      await tick();
+      await tick();
+    });
+    assert.equal(getBtn('mon-a').props.disabled, false);
+    assert.equal(
+      textOf(renderer!.root.find(n => n.props['data-monitor-run-receipt'] === 'mon-a')),
+      t('loopx.monitors.runReceipt', '11111111'),
+    );
+
+    // Start goal-1:mon-a again, switch to goal-2 (which also has mon-a), and settle goal-1:mon-a:
+    // goal-2:mon-a must stay enabled and must never receive goal-1's late receipt.
+    await act(async () => {
+      getBtn('mon-a').props.onClick();
+      await tick();
+      await tick();
+    });
+    assert.equal(getBtn('mon-a').props.disabled, true);
+
+    await act(async () => {
+      renderer!.update(React.createElement(GoalTasks, {
+        token: 'tok',
+        goalId: 'goal-2',
+        readOnly: true,
+        allowMonitorRunNow: true,
+      }));
+      await tick();
+      await tick();
+    });
+    assert.equal(getBtn('mon-a').props.disabled, false, 'goal-1 in-flight state must not lock goal-2:mon-a');
+    assert.equal(renderer!.root.findAll(n => n.props['data-monitor-run-receipt'] === 'mon-a').length, 0);
+
+    const resolveGoal1Late = pendingApplies.get('prop-goal-1-mon-a-3');
+    assert.ok(resolveGoal1Late);
+    await act(async () => {
+      resolveGoal1Late(Response.json({
+        ok: true,
+        proposal: {
+          proposal_id: 'prop-goal-1-mon-a-3',
+          action_kind: 'monitor.update',
+          status: 'applied',
+          receipt: { outcome: 'monitor_turn_created', resource_ids: { turn_id: '33333333cccccccc' } },
+        },
+        turn: { turn_id: '33333333cccccccc', status: 'queued', created: true },
+      }, { status: 202 }));
+      await tick();
+      await tick();
+    });
+    assert.equal(renderer!.root.findAll(n => n.props['data-monitor-run-receipt'] === 'mon-a').length, 0, 'late goal-1 receipt must not leak onto goal-2');
+  } finally {
+    renderer?.unmount();
+    globalThis.fetch = saved;
+  }
+});
