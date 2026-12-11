@@ -193,11 +193,23 @@ def _append_native_result_with_readback(
             raise
 
 
-def _is_remote_only_ma_adapter(adapter: object) -> bool:
-    """Return True when an Ark MA adapter runs in a remote-only sandbox without local self-hosted tools."""
+def _is_remote_only_ma_adapter(
+    adapter: object,
+    *,
+    execution_policy: Mapping[str, object] | None = None,
+    read_only_turn: bool = False,
+) -> bool:
+    """Return True when Ark MA cannot invoke local context-read shell commands in this turn."""
     from ...chat.ark_ma_chat_adapter import ArkMaChatAdapter
 
-    return isinstance(adapter, ArkMaChatAdapter) and not adapter.self_hosted_tools
+    if not isinstance(adapter, ArkMaChatAdapter):
+        return False
+    if not adapter.self_hosted_tools or read_only_turn:
+        return True
+    return bool(
+        execution_policy is not None
+        and execution_policy.get("admittedWriteScope") == "read_only_advisory"
+    )
 
 
 def execute_steward_turn(
@@ -469,6 +481,19 @@ def execute_steward_turn(
         if managed_turn is not None:
             managed_turn.allow_undeclared_progress = write_authorized_undeclared
         observation_only = bool(undeclared_task and not write_authorized_undeclared)
+        effective_remote_only_ma = _is_remote_only_ma_adapter(
+            adapter,
+            execution_policy=managed_policy,
+            read_only_turn=dispatch_governance or observation_only,
+        )
+        if effective_remote_only_ma and not remote_only_ma:
+            remote_only_ma = True
+            authority = as_mapping(
+                extract_turn_authority(
+                    native_request,
+                    allow_local_capture_reader=False,
+                )
+            )
         deliver_model_input = None
         if (managed_turn and managed_policy is not None and isinstance(original_thread, str) and original_thread
                 and isinstance(adapter, (CodexAppServerAdapter, OarChatAdapter, ArkMaChatAdapter))):

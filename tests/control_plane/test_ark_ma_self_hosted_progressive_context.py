@@ -93,8 +93,17 @@ def _render_ma_prompt(
     session_id: str,
     goal_id: str,
     agent_id: str,
+    execution_policy: Mapping[str, Any] | None = None,
 ) -> str:
-    remote_only_ma = _is_remote_only_ma_adapter(adapter)
+    policy = dict(
+        execution_policy
+        or {
+            "type": "remote_managed_sandbox",
+            "admittedWriteScope": "workspace_write",
+            "self_hosted_tools": adapter.self_hosted_tools,
+        }
+    )
+    remote_only_ma = _is_remote_only_ma_adapter(adapter, execution_policy=policy)
     authority = extract_turn_authority(
         native_request,
         allow_local_capture_reader=not remote_only_ma,
@@ -105,7 +114,7 @@ def _render_ma_prompt(
         native_session=adapter.upstream_thread_id,
         session_id=session_id,
         identity=authority["_work_identity"],
-        policy={"type": "remote_managed_sandbox", "self_hosted_tools": adapter.self_hosted_tools},
+        policy=policy,
         capture_id=str(native_request["turn_key"]),
         epoch=adapter.context_generation,
         remote_sandbox=remote_only_ma,
@@ -230,3 +239,35 @@ def test_self_hosted_ark_ma_enables_progressive_and_delta_context_with_remote_on
     assert '"mode":"delta"' not in local_rebased
     assert "context-read" in local_rebased
     assert len(local_rebased.encode("utf-8")) < len(remote_cold.encode("utf-8"))
+
+    # Read-only self-hosted MA policy disables general bash -> must keep verified inline context
+    # rather than handing the model an unexecutable context-read command.
+    from loopx.control_plane.turn_driver.ark_ma_self_hosted_tools import (
+        build_workspace_self_hosted_tool_executor,
+    )
+
+    read_only_policy = {
+        "type": "remote_managed_sandbox",
+        "sandboxEnforced": True,
+        "readOnlyEnforced": False,
+        "workspacePath": str(project),
+        "admittedWriteScope": "read_only_advisory",
+    }
+    assert _is_remote_only_ma_adapter(self_hosted_adapter, execution_policy=read_only_policy) is True
+    assert _is_remote_only_ma_adapter(self_hosted_adapter, read_only_turn=True) is True
+    read_only_prompt = _render_ma_prompt(
+        adapter=self_hosted_adapter,
+        native_request=req1,
+        runtime=runtime,
+        session_id="chat-local-ro",
+        goal_id=fixture.GOAL_ID,
+        agent_id=fixture.AGENT_ID,
+        execution_policy=read_only_policy,
+    )
+    assert ARK_MA_REMOTE_DETAIL_READ_INSTRUCTION in read_only_prompt
+    assert len(read_only_prompt.encode("utf-8")) == len(remote_cold.encode("utf-8"))
+
+    ro_executor = build_workspace_self_hosted_tool_executor(work_dir=project, read_only=True)
+    bash_output, is_error = ro_executor({"name": "bash", "input": {"command": "loopx quota context-read --help"}})
+    assert is_error is True
+    assert "disabled" in bash_output.lower() or "read-only" in bash_output.lower() or "read_only" in bash_output.lower()
