@@ -3304,6 +3304,8 @@ export const ja: Messages = {
   'loopx.reports.downloadMarkdown': 'Markdown をダウンロード',
   'loopx.reports.downloadFailed': 'ダウンロードを開始できませんでした。再試行してください。',
   'loopx.reports.title': 'レポートレビュー',
+  'loopx.reports.linkUnavailable': 'この参照元にリンク先のレポートが見つかりません。更新して再試行するか、一覧に戻って別のレポートを選択してください。',
+  'loopx.reports.machineUnavailable': 'このマシンは利用できません。再接続後に更新して、このレポートを読み直してください。',
   'loopx.reports.refresh': '更新',
   'loopx.reports.loading': 'レポートレビュー一覧を読み込み中…',
   'loopx.reports.empty': 'この Goal にはまだ凍結されたレポートレビューがありません。',

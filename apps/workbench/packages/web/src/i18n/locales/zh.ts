@@ -3306,6 +3306,8 @@ export const zh = {
   'loopx.reports.downloadMarkdown': '下载 Markdown',
   'loopx.reports.downloadFailed': '下载未能开始，请重试。',
   'loopx.reports.title': '战报审阅',
+  'loopx.reports.linkUnavailable': '无法在当前来源找到链接中的战报。请刷新重试，或返回列表选择其他战报。',
+  'loopx.reports.machineUnavailable': '当前机器不可用。连接恢复后请刷新，重新读取这份战报。',
   'loopx.reports.refresh': '刷新',
   'loopx.reports.loading': '正在读取战报审阅队列…',
   'loopx.reports.empty': '当前 Goal 暂无待审阅或已冻结战报。',
