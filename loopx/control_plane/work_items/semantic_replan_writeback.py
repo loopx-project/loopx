@@ -191,10 +191,11 @@ def _open_runnable_advancement_count(
     agent_todo_source_items: list[dict[str, Any]],
     *,
     agent_id: str,
+    authoritative_empty_known: bool = False,
 ) -> int | None:
     total_count = int((agent_todos or {}).get("total_count") or 0)
     if total_count == 0 and not agent_todo_source_items:
-        return None
+        return 0 if authoritative_empty_known else None
     count = 0
     for item in agent_todo_source_items:
         if not isinstance(item, Mapping):
@@ -616,6 +617,9 @@ def qualify_replan_writeback(
             agent_todos,
             agent_todo_source_items,
             agent_id=safe_agent_id,
+            authoritative_empty_known=(
+                todo_fields is not None or "## Agent Todo" in str(state_text or "")
+            ),
         ),
     )
     qualify_todo_stride_meta_goal_writeback(

@@ -33,15 +33,12 @@ from ..agents.agent_scope import (
     _attach_agent_identity_contracts,
 )
 from ..agents.capability_gate import missing_required_capabilities
-from ..agents.supervisor import project_supervised_peer_alerts
 from ..agents.agent_scope_frontier import (
     build_agent_scope_frontier_payload,
     read_frontier_action,
 )
 from ..goals.goal_frontier import AUTONOMOUS_REPLAN_REQUIRED_MODE
 from ..goals.peer_coordination_digest_source import attach_turn_peer_coordination_digest
-from ..quota.goal_boundary import registry_goal_by_id
-from ..quota.recent_runs import goal_latest_runs
 from ..quota.decision_summary import (
     quota_decision_agent_id,
     refine_quota_recommended_action,
@@ -753,27 +750,6 @@ def _vision_recheck_wait(
     }
 
 
-def _supervised_peer_alerts_for_prepared(
-    prepared: _QuotaDecisionPreparation,
-) -> dict[str, Any] | None:
-    current_agent_id = str(
-        (prepared.agent_identity or {}).get("agent_id")
-        or prepared.requested_agent_id
-        or ""
-    ).strip()
-    if not current_agent_id:
-        return None
-    registry_goal = registry_goal_by_id(prepared.status_payload).get(prepared.safe_goal_id)
-    if not isinstance(registry_goal, Mapping):
-        return None
-    return project_supervised_peer_alerts(
-        goal=registry_goal,
-        current_agent_id=current_agent_id,
-        status_payload=prepared.status_payload,
-        latest_runs=goal_latest_runs(prepared.status_payload, goal_id=prepared.safe_goal_id),
-    )
-
-
 def _supervisor_peer_alert_wake_reason(alerts_payload: Mapping[str, Any]) -> str:
     alerts = alerts_payload.get("alerts")
     top = alerts[0] if isinstance(alerts, list) and alerts and isinstance(alerts[0], Mapping) else {}
@@ -1088,7 +1064,7 @@ def _resolve_quota_should_run_route(
             heartbeat_recommendation,
         )
         effective_action = EffectiveAction.QUOTA_SKIP.value
-    supervised_peer_alerts = _supervised_peer_alerts_for_prepared(prepared)
+    supervised_peer_alerts = prepared.supervised_peer_alerts
     monitor_quiet_skip, normal_delivery_allowed, should_run, effective_action, reason, heartbeat_recommendation = (
         _resolve_monitor_quiet_skip(
             prepared, replan_decision_allowed=replan_decision_allowed,

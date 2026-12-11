@@ -96,6 +96,49 @@ def test_watch_only_empty_advancement_frontier_rejects_prose_only_replan() -> No
     assert accepted["satisfying_outcomes"] == ["fresh_vision_path_outcome"]
 
 
+def test_authoritative_zero_todo_frontier_also_rejects_prose_only_replan() -> None:
+    empty_section_state = "# Active Goal State\n\n## Agent Todo\n"
+    runs = _periodic_runs(SUPERVISOR_ID)
+    obligation, _ = qualify_replan_writeback(
+        newest_first_runs=runs,
+        state_text=empty_section_state,
+        agent_id=SUPERVISOR_ID,
+        goal_id=GOAL_ID,
+    )
+    assert obligation is not None
+    vision_prose_only = {
+        "vision_patch": {"acceptance_summary": "No todos remain open."},
+        "path_delta": {"outcome": "no_change", "evidence_refs": ["evidence:zero-todo"]},
+        "todo_delta": [],
+        "stride_decision": _stride_decision(obligation),
+    }
+    _, rejected_section = qualify_replan_writeback(
+        newest_first_runs=runs,
+        state_text=empty_section_state,
+        agent_id=SUPERVISOR_ID,
+        goal_id=GOAL_ID,
+        agent_vision=vision_prose_only,
+    )
+    assert rejected_section is not None
+    assert rejected_section["accepted"] is False
+    assert rejected_section["reason_code"] == "replan_empty_frontier_requires_actionable_transition"
+
+    _, rejected_canonical_empty = qualify_replan_writeback(
+        newest_first_runs=runs,
+        state_text="# Active Goal State\n",
+        agent_id=SUPERVISOR_ID,
+        goal_id=GOAL_ID,
+        todo_fields={
+            "user_todos": {"open_count": 0, "total_count": 0, "items": []},
+            "agent_todos": {"open_count": 0, "total_count": 0, "items": []},
+        },
+        agent_vision=vision_prose_only,
+    )
+    assert rejected_canonical_empty is not None
+    assert rejected_canonical_empty["accepted"] is False
+    assert rejected_canonical_empty["reason_code"] == "replan_empty_frontier_requires_actionable_transition"
+
+
 def test_supervisor_peer_alerts_wake_quiet_monitor_and_stay_o1_bounded(tmp_path: Path) -> None:
     project = tmp_path / "project"
     runtime_root = tmp_path / "runtime"
