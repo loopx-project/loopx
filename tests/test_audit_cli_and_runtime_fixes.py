@@ -300,7 +300,11 @@ def test_explore_results_api_skips_double_validation_matches_goal_and_returns_40
     )
     import loopx.control_plane.work_items.yardstick_decision as ydec
 
-    monkeypatch.setattr(ydec, "project_work_yardstick_presentations", lambda rows, goal_id: [])
+    monkeypatch.setattr(
+        ydec,
+        "project_work_yardstick_presentations",
+        lambda rows, goal_id, findings=None: [],
+    )
 
     mod._finding_rows([{"x": 1}], None, goal_id="g1", validated=True)
     assert calls == []

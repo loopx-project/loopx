@@ -148,6 +148,9 @@ def test_quota_uses_explicit_runtime_for_unbound_project(tmp_path, monkeypatch, 
     from loopx import paths
 
     isolate_sqlite_runtime(tmp_path, monkeypatch)
+    fake_home = Path.home()
+    monkeypatch.setattr(paths, "DEFAULT_RUNTIME_ROOT", fake_home / ".loopx")
+    monkeypatch.setattr(paths, "LEGACY_RUNTIME_ROOT", fake_home / ".codex" / "loopx")
     project, runtime, registry = _write_fixture(tmp_path, provider="sqlite")
     payload = json.loads(registry.read_text())
     payload.pop("common_runtime_root", None)

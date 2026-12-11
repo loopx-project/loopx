@@ -94,7 +94,11 @@ def test_timeout_preserves_fixture_when_windows_leader_exited_but_pipes_are_open
     script.parent.mkdir()
     script.touch()
     monkeypatch.setattr(runner.tempfile, "tempdir", str(tmp_path))
-    monkeypatch.setattr(process_runtime, "os", SimpleNamespace(name="nt"))
+    monkeypatch.setattr(
+        process_runtime,
+        "os",
+        SimpleNamespace(name="nt", path=os.path, lstat=os.lstat),
+    )
 
     def close():
         pytest.fail("a descendant can still own the output pipe")
