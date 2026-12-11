@@ -1651,3 +1651,108 @@ test('PiRpcAdapter.loginCommand targets configured OAuth provider or falls back 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('tick fences sibling due retry on same tick when another thread of the same agent fails with auth_expired or usage_limit', async () => {
+  for (const [label, errorText, expectedKind] of [
+    ['auth_expired', 'OAuth token expired: invalid_grant, please re-authenticate', 'auth_expired'],
+    ['usage_limit', 'usage_limit reached: quota exceeded for current subscription', 'usage_limit'],
+  ] as const) {
+    const h = await createSupervisionHarness();
+    try {
+      const mainThread = await h.manager.createThread({
+        agent: 'codex',
+        cwd: h.workdir,
+        title: `Main (${label})`,
+        worktree: false,
+      });
+      h.ledger.supervision.setLoopAutoSupervision({
+        goalId: `goal-same-tick-${label}`,
+        parentThreadId: mainThread.id,
+        enabled: true,
+        source: 'top_bar',
+      });
+
+      // Thread B hits a transient error first and gets a retry scheduled.
+      h.adapter.enqueue(async () => {
+        throw new Error('503 service temporarily unavailable');
+      });
+      const planB = await h.ledger.dispatch.taskPlan({
+        returnRoute: { channel: 'main_conversation', goalId: `goal-same-tick-${label}`, parentThreadId: mainThread.id, originId: mainThread.id },
+        tasks: [{ title: `Sibling B ${label}`, objective: 'work b', cwd: h.workdir, readonly: true }],
+      });
+      const threadBId = planB.tasks[0]!.threadId!;
+      await waitFor(() => h.store.getThread(threadBId)?.status === 'error');
+      const tick1 = await h.ledger.supervision.tick(h.now());
+      assert.equal(tick1.retriesScheduled, 1);
+      assert.equal(h.ledger.supervision.status().scheduledRetries.length, 1);
+
+      // Advance past Thread B's retry due time; simultaneously Thread A (same agent) exits with
+      // auth_expired/usage_limit BEFORE its alert has been persisted by a prior tick.
+      h.advanceMs(60_000);
+      h.adapter.enqueue(async () => {
+        throw new Error(errorText);
+      });
+      const planA = await h.ledger.dispatch.taskPlan({
+        returnRoute: { channel: 'main_conversation', goalId: `goal-same-tick-${label}`, parentThreadId: mainThread.id, originId: mainThread.id },
+        tasks: [{ title: `Sibling A ${label}`, objective: 'work a', cwd: h.workdir, readonly: true }],
+      });
+      const threadAId = planA.tasks[0]!.threadId!;
+      await waitFor(() => h.store.getThread(threadAId)?.status === 'error');
+
+      const tick2 = await h.ledger.supervision.tick(h.now());
+      assert.equal(tick2.retriesTriggered, 0, `${label}: sibling due retry must not fire before fencing`);
+      assert.equal(h.ledger.supervision.status().scheduledRetries.length, 0);
+      const alerts = h.ledger.supervision.getActiveAlerts();
+      assert.ok(alerts.some((a) => a.threadId === threadAId && a.alertKind === expectedKind));
+    } finally {
+      await h.cleanup();
+    }
+  }
+});
+
+test('outer steward supervision never retries or continues LoopX Goal-bound threads', async () => {
+  const h = await createSupervisionHarness();
+  try {
+    const mainThread = await h.manager.createThread({
+      agent: 'codex',
+      cwd: h.workdir,
+      title: 'Main Goal Boundary',
+      worktree: false,
+    });
+    h.adapter.enqueue(async () => {
+      throw new Error('503 service temporarily unavailable');
+    });
+    const plan = await h.ledger.dispatch.taskPlan({
+      returnRoute: { channel: 'main_conversation', goalId: 'goal-boundary-check', parentThreadId: mainThread.id, originId: mainThread.id },
+      tasks: [{ title: 'Goal Thread', objective: 'work goal', cwd: h.workdir, readonly: true }],
+    });
+    const goalThreadId = plan.tasks[0]!.threadId!;
+    await waitFor(() => h.store.getThread(goalThreadId)?.status === 'error');
+    h.ledger.supervision.grantTaskSupervision(plan.tasks[0]!.id, { actions: ['retry', 'continue'], scopeCwd: h.workdir });
+
+    const origListThreads = h.manager.listThreads.bind(h.manager);
+    h.manager.listThreads = (opts?: any) =>
+      origListThreads(opts).map((t) =>
+        t.id === goalThreadId
+          ? {
+              ...t,
+              loopx: {
+                goalId: 'personal-loopx-maintenance',
+                goalAgentId: 'pi',
+                managedAgentId: 'edgebench-analysis-20261004',
+                goalInstanceId: null,
+                workspace: t.cwd,
+                permission: 'workspace_auto' as const,
+              },
+            }
+          : t,
+      );
+
+    const tick = await h.ledger.supervision.tick(h.now());
+    assert.equal(tick.retriesScheduled, 0);
+    assert.equal(tick.retriesTriggered, 0);
+    assert.equal(h.ledger.supervision.status().scheduledRetries.length, 0);
+  } finally {
+    await h.cleanup();
+  }
+});

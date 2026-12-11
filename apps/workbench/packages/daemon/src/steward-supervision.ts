@@ -1771,12 +1771,19 @@ export class StewardSupervisionService {
    * 3. Active non-terminal bound Steward task.
    * 4. Active, non-revoked per-task SupervisionGrant covering the exact action and scope.
    */
+  private isGoalManagedThread(thread: ThreadView): boolean {
+    return Boolean(thread.loopx?.goalId || thread.loopxInfo?.goalId);
+  }
+
   private checkAutomaticEffectAdmission(
     thread: ThreadView,
     action: StewardSupervisionAction,
   ): { task: StewardTaskRecord; grant: StewardSupervisionGrant } | null {
     if (!this.isEnabled()) return null;
     if (thread.doneAt || thread.archivedAt) return null;
+    // LoopX Goal-bound threads are driven exclusively by LoopX Goal / managed loopx turn
+    // schedulers, never by outer Steward LLM retry/continuation loops.
+    if (this.isGoalManagedThread(thread)) return null;
     if (!isWithinWorkdirs(thread.cwd, this.opts.manager.allowedWorkdirs)) return null;
     const task = this.authorizedStewardTask(thread.id);
     if (!task) return null;
@@ -1928,6 +1935,30 @@ export class StewardSupervisionService {
           activeAlert.agentId
         ) {
           fencedAgents.add(activeAlert.agentId);
+        }
+      }
+      // Pre-scan newly failed turns on this tick BEFORE dispatching any due sibling retry so a
+      // sibling thread on the same agent never fires a retry ahead of persisting an auth/quota fence.
+      for (const thread of threads) {
+        if (thread.doneAt || thread.archivedAt || thread.status === 'running') continue;
+        if (fencedAgents.has(thread.agent)) continue;
+        if (this.opts.dispatch.isThreadFenced(thread.id)) continue;
+        const latestTurn = this.opts.store.latestStartedTurn(thread.id);
+        if (!latestTurn?.turnId) continue;
+        const state = this.getState(thread.id);
+        if (state?.alert_dismissed_turn_id === latestTurn.turnId) continue;
+        const turnInfo = this.inspectTurn(thread.id, latestTurn.turnId, latestTurn.seq);
+        if (
+          !turnInfo.ended ||
+          !turnInfo.errorMessage ||
+          turnInfo.doneStopReason === 'cancelled' ||
+          turnInfo.errorCode === 'interrupted'
+        ) {
+          continue;
+        }
+        const cls = classifyTurnError(turnInfo.errorMessage);
+        if (cls.kind === 'auth_expired' || cls.kind === 'usage_limit') {
+          fencedAgents.add(thread.agent);
         }
       }
 
