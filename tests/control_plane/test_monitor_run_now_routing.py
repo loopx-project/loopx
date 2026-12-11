@@ -252,6 +252,7 @@ def _seed_future_monitors_fixture(
     goal_id: str,
     agent_id: str,
     monitors: list[dict[str, object]],
+    handoff_mode: str = "soft_claim",
 ) -> tuple[Path, Path, Path]:
     from canonical_authority_fixture import initialize_canonical_authority
     from loopx.control_plane.coordination.authority_source_capture import (
@@ -284,7 +285,7 @@ def _seed_future_monitors_fixture(
         build_todo_runtime_shadow_projection(
             goal_id=goal_id,
             todos=monitors,
-            handoff_mode="soft_claim",
+            handoff_mode=handoff_mode,
         ),
         state_path=state,
         provider="sqlite",
@@ -1523,3 +1524,172 @@ def test_run_now_regular_goal_failed_submit_preserves_concurrent_reschedule(
         )
     restored_todo, _ = read_monitor_and_revision("todo_reg_interleave_1")
     assert restored_todo["next_due_at"] == initial_due
+
+
+def test_run_now_advances_and_rolls_back_hard_lease_monitor_todo(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from typing import Any
+
+    from loopx.capabilities.native_chat import (
+        steward_monitor_pump,
+        steward_turn,
+        steward_turn_common,
+    )
+    from loopx.control_plane.todos.list_readback import list_goal_todos
+    from loopx.control_plane.work_items.task_lease import (
+        acquire_task_lease,
+        inspect_task_lease,
+        release_task_lease,
+    )
+
+    goal_id = "steward-hard-lease-run-now"
+    agent_id = "steward"
+    initial_due = "2099-02-01T06:00:00Z"
+    project, runtime, registry = _seed_future_monitors_fixture(
+        tmp_path,
+        goal_id=goal_id,
+        agent_id=agent_id,
+        monitors=[
+            {
+                "schema_version": "todo_item_v0",
+                "todo_id": "todo_hl_mon_1",
+                "role": "agent",
+                "status": "open",
+                "done": False,
+                "text": "Watch hard-lease Steward monitor",
+                "archive_state": "active",
+                "source_section": "Agent Todo",
+                "index": 1,
+                "task_class": "continuous_monitor",
+                "claimed_by": agent_id,
+                "target_key": "steward-hl-watch-1",
+                "cadence": "6h",
+                "next_due_at": initial_due,
+                "watch_only": "true",
+            },
+        ],
+        handoff_mode="hard_lease",
+    )
+
+    seeded = acquire_task_lease(
+        registry_path=registry,
+        runtime_root=runtime,
+        goal_id=goal_id,
+        todo_id="todo_hl_mon_1",
+        owner=agent_id,
+        idempotency_key="prior-poll-1",
+        expected_version=0,
+    )
+    release_task_lease(
+        registry_path=registry,
+        runtime_root=runtime,
+        goal_id=goal_id,
+        todo_id="todo_hl_mon_1",
+        owner=agent_id,
+        idempotency_key="prior-poll-1",
+        expected_version=int(seeded["lease"]["version"]),
+    )
+
+    def read_due() -> str:
+        snap = list_goal_todos(registry_path=registry, goal_id=goal_id, runtime_root_arg=str(runtime), limit=None)
+        row = next(t for t in snap["todos"] if t["todo_id"] == "todo_hl_mon_1")
+        return str(row["next_due_at"])
+
+    submit_calls: list[dict[str, Any]] = []
+    fail_submit = {"flag": False}
+
+    class _FakeStewardTurnHost:
+        def __init__(self, _controller: Any) -> None:
+            pass
+
+        @staticmethod
+        def background_session_id(binding_id: str) -> str:
+            return f"steward.background.{binding_id}"
+
+        def submit(self, binding_id: str, **kwargs: Any):
+            submit_calls.append({"binding_id": binding_id, **kwargs})
+            if fail_submit["flag"]:
+                raise ValueError("transient hard_lease submit busy")
+            return {"turn_id": "turn-hl-1", "session_id": f"steward.background.{binding_id}"}, True
+
+    class _FakeStore:
+        def load_session(self, _sid: str) -> dict[str, object]:
+            return {"status": "ready", "active_turn_id": None}
+
+        def queued_turns(self, _sid: str) -> list[object]:
+            return []
+
+    class _FakeController:
+        def __init__(self) -> None:
+            self.project_contexts = SimpleNamespace(
+                conversation_bindings=SimpleNamespace(
+                    read=lambda: {
+                        "bindings": [
+                            {
+                                "binding_id": "bind-hl",
+                                "enabled": True,
+                                "managed_actor": {"goal_id": goal_id, "agent_id": agent_id},
+                            }
+                        ]
+                    }
+                )
+            )
+
+        def recover_exited_turn(self, _sid: str) -> None:
+            return None
+
+    class _HardLeaseHost(ChatMonitorActionMixin):
+        def __init__(self) -> None:
+            self.registry_path = registry
+            self.runtime_root = runtime
+            self.runtime_controller = _FakeController()
+            self.chat_store = _FakeStore()
+            self.store = _StubActionStore()
+
+        def _goal_state_fingerprint(self, gid: str) -> str:
+            return f"fp-{gid}"
+
+        def _goal(self, gid: str) -> dict[str, object]:
+            return {"id": gid, "repo": str(project), "domain": "loopx-platform"}
+
+        def _agent_eligibility(self, _agent_id: str, *, project: Path) -> None:
+            _ = project
+
+    monkeypatch.setattr(steward_turn, "StewardTurnHost", _FakeStewardTurnHost)
+    monkeypatch.setattr(steward_monitor_pump, "clear_steward_monitor_check_hints", lambda *_a, **_kw: None)
+    monkeypatch.setattr(
+        steward_turn_common,
+        "steward_monitor_for",
+        lambda _ctrl: SimpleNamespace(
+            todos=lambda _actor: list_goal_todos(
+                registry_path=registry, goal_id=goal_id, runtime_root_arg=str(runtime), limit=None
+            )["todos"]
+        ),
+    )
+
+    host = _HardLeaseHost()
+
+    # 1. Failed submit advances due under hard_lease, then cleanly restores initial_due & releases lease.
+    fail_submit["flag"] = True
+    with pytest.raises(ProtectedActionGate) as err:
+        host._apply_monitor_update(
+            "prop-hl-fail",
+            {"expected_state_fingerprint": f"fp-{goal_id}"},
+            {"goal_id": goal_id, "todo_id": "todo_hl_mon_1", "agent_id": agent_id, "operation": "run_now"},
+        )
+    assert err.value.gate["kind"] == "monitor_carrier_busy"
+    assert read_due() == initial_due
+    assert inspect_task_lease(registry_path=registry, runtime_root=runtime, goal_id=goal_id, todo_id="todo_hl_mon_1")["active"] is False
+
+    # 2. Successful submit advances next_due_at to now under hard_lease and leaves lease released for the poll turn.
+    fail_submit["flag"] = False
+    applied = host._apply_monitor_update(
+        "prop-hl-ok",
+        {"expected_state_fingerprint": f"fp-{goal_id}"},
+        {"goal_id": goal_id, "todo_id": "todo_hl_mon_1", "agent_id": agent_id, "operation": "run_now"},
+    )
+    assert applied["proposal"]["status"] == "applied"
+    assert read_due() != initial_due
+    assert submit_calls[-1]["monitor_deadline"] == read_due()
+    assert inspect_task_lease(registry_path=registry, runtime_root=runtime, goal_id=goal_id, todo_id="todo_hl_mon_1")["active"] is False

@@ -15,6 +15,11 @@ from ..control_plane.coordination.local_authority import (
 from ..control_plane.runtime.time import now_utc, parse_timestamp
 from ..control_plane.todos.list_readback import list_goal_todos
 from ..control_plane.todos.mutation_api import complete_goal_todo, update_goal_todo
+from ..control_plane.work_items.task_lease import (
+    acquire_task_lease,
+    inspect_task_lease,
+    release_task_lease,
+)
 from .todo_source import resolve_chat_todo_source
 
 
@@ -304,6 +309,120 @@ class ChatMonitorActionMixin:
                 return True
         return False
 
+    def _update_monitor_due_with_optional_lease(
+        self,
+        *,
+        source: Any,
+        goal_id: str,
+        todo_id: str,
+        owner_id: str,
+        next_due_at: str,
+        operation_id: str,
+        expected_revision: str,
+        expected_current_due: str | None = None,
+        require_commit_current: tuple[str, str, str | None] | None = None,
+    ) -> dict[str, Any]:
+        """Update monitor next_due_at, acquiring/releasing a task lease on hard_lease or leased Todos."""
+        inspected = inspect_task_lease(
+            registry_path=source.registry_path,
+            runtime_root=source.runtime_root,
+            goal_id=goal_id,
+            todo_id=todo_id,
+        )
+        retained = inspected.get("lease") if isinstance(inspected, Mapping) else None
+        needs_lease = bool(
+            isinstance(inspected, Mapping)
+            and (inspected.get("handoff_mode") == "hard_lease" or retained is not None)
+        )
+        if not needs_lease:
+            return update_goal_todo(
+                **source.writer_scope(),
+                routing_registry_witness=source.routing_registry_witness,
+                goal_id=goal_id,
+                todo_id=todo_id,
+                agent_id=owner_id,
+                authority_reason="owner-confirmed typed Chat action",
+                monitor_metadata={"next_due_at": next_due_at},
+                update_operation_id=operation_id,
+                update_expected_provider_revision=expected_revision,
+                dry_run=False,
+            )
+        if inspected.get("active") is True:
+            raise ValueError("monitor task lease is currently active; wait and retry")
+        expected_version = (
+            int(retained["version"])
+            if isinstance(retained, Mapping) and isinstance(retained.get("version"), int)
+            else 0
+        )
+        acquired = acquire_task_lease(
+            registry_path=source.registry_path,
+            runtime_root=source.runtime_root,
+            goal_id=goal_id,
+            todo_id=todo_id,
+            owner=owner_id,
+            idempotency_key=operation_id,
+            expected_version=expected_version,
+        )
+        lease_row = acquired.get("lease") if isinstance(acquired, Mapping) else None
+        if not isinstance(lease_row, Mapping) or not isinstance(lease_row.get("version"), int):
+            raise ValueError("monitor task lease unavailable for run_now due update")
+        lease_version = int(lease_row["version"])
+        try:
+            if require_commit_current is not None:
+                req_rev, req_cursor, req_op = require_commit_current
+                commit_check = inspect_canonical_todo_commit_current(
+                    runtime_root=source.runtime_root,
+                    goal_id=goal_id,
+                    todo_id=todo_id,
+                    provider_revision=req_rev,
+                    cursor=req_cursor,
+                    operation_id=req_op,
+                )
+                if commit_check.get("status") != "current":
+                    raise LocalCoordinationAuthorityUnavailable(
+                        "monitor Todo was modified by a newer canonical commit",
+                        code="todo_commit_superseded",
+                        payload={"ok": False, "error_code": "todo_commit_superseded"},
+                    )
+            fresh_todo, post_acquire_revision = self._read_monitor_todo_for_run_now(goal_id, todo_id)
+            if expected_current_due is not None and (
+                not isinstance(fresh_todo, Mapping)
+                or str(fresh_todo.get("next_due_at") or "").strip() != expected_current_due
+            ):
+                raise LocalCoordinationAuthorityUnavailable(
+                    "monitor next_due_at changed concurrently before run_now due update",
+                    code="provider_revision_mismatch",
+                    payload={"ok": False, "error_code": "provider_revision_mismatch"},
+                )
+            effective_revision = post_acquire_revision or expected_revision
+            return update_goal_todo(
+                **source.writer_scope(),
+                routing_registry_witness=source.routing_registry_witness,
+                goal_id=goal_id,
+                todo_id=todo_id,
+                agent_id=owner_id,
+                authority_reason="owner-confirmed typed Chat action",
+                monitor_metadata={"next_due_at": next_due_at},
+                update_operation_id=operation_id,
+                update_expected_provider_revision=effective_revision,
+                task_lease_idempotency_key=operation_id,
+                task_lease_expected_version=lease_version,
+                dry_run=False,
+            )
+        finally:
+            try:
+                release_task_lease(
+                    registry_path=source.registry_path,
+                    runtime_root=source.runtime_root,
+                    goal_id=goal_id,
+                    todo_id=todo_id,
+                    owner=owner_id,
+                    idempotency_key=operation_id,
+                    expected_version=lease_version,
+                )
+            except Exception:
+                pass
+
     def _ensure_monitor_due_for_run_now(
         self,
         *,
@@ -337,17 +456,15 @@ class ChatMonitorActionMixin:
         due_now_iso = now.replace(microsecond=0).isoformat().replace("+00:00", "Z")
         source = resolve_chat_todo_source(self, goal_id)
         owner_id = str(current.get("claimed_by") or agent_id).strip()
-        updated = update_goal_todo(
-            **source.writer_scope(),
-            routing_registry_witness=source.routing_registry_witness,
+        updated = self._update_monitor_due_with_optional_lease(
+            source=source,
             goal_id=goal_id,
             todo_id=todo_id,
-            agent_id=owner_id,
-            authority_reason="owner-confirmed typed Chat action",
-            monitor_metadata={"next_due_at": due_now_iso},
-            update_operation_id=f"action-{proposal_id}-due-now",
-            update_expected_provider_revision=observed_revision,
-            dry_run=False,
+            owner_id=owner_id,
+            next_due_at=due_now_iso,
+            operation_id=f"action-{proposal_id}-due-now",
+            expected_revision=observed_revision,
+            expected_current_due=raw_due_str,
         )
         if updated.get("ok") is not True:
             raise ValueError(
@@ -416,19 +533,26 @@ class ChatMonitorActionMixin:
                 or agent_id
             ).strip()
             expected_revision = due_advance.expected_provider_revision
+            commit_guard = (
+                (
+                    due_advance.expected_provider_revision,
+                    due_advance.commit_cursor,
+                    due_advance.commit_operation_id,
+                )
+                if due_advance.commit_cursor
+                else None
+            )
             for attempt in range(_MAX_RUN_NOW_DUE_RESTORE_ATTEMPTS):
                 try:
-                    update_goal_todo(
-                        **source.writer_scope(),
-                        routing_registry_witness=source.routing_registry_witness,
+                    self._update_monitor_due_with_optional_lease(
+                        source=source,
                         goal_id=goal_id,
                         todo_id=todo_id,
-                        agent_id=owner_id,
-                        authority_reason="owner-confirmed typed Chat action",
-                        monitor_metadata={"next_due_at": due_advance.previous_due},
-                        update_operation_id=f"action-{proposal_id}-due-restore",
-                        update_expected_provider_revision=expected_revision,
-                        dry_run=False,
+                        owner_id=owner_id,
+                        next_due_at=due_advance.previous_due,
+                        operation_id=f"action-{proposal_id}-due-restore",
+                        expected_revision=expected_revision,
+                        require_commit_current=commit_guard,
                     )
                     return
                 except LocalCoordinationAuthorityUnavailable as exc:
