@@ -1224,7 +1224,9 @@ def heartbeat_tick(args: argparse.Namespace) -> dict[str, object]:
         "last_woken_at", "last_wake_reason", "last_woken_modified_at",
         "last_woken_ls_pid", "last_woken_ls_start_epoch",
         "last_woken_prompt_sha256", "last_woken_error_anchor",
+        "last_wake_reservation_id",
     )
+    wake_reservation_id = uuid4().hex
     with _state(args) as state:
         locked_now = time.time()
         # Mail can arrive while the scheduler admits an otherwise eligible restart wake.
@@ -1251,6 +1253,7 @@ def heartbeat_tick(args: argparse.Namespace) -> dict[str, object]:
         state["last_woken_at"] = locked_now
         state["last_wake_reason"] = reserved_reason
         state["last_woken_modified_at"] = last_modified_epoch
+        state["last_wake_reservation_id"] = wake_reservation_id
         inbox_wake = locked_inbox_digest is not None
         if inbox_wake:
             # Exact transcript matching must distinguish consecutive bootstrap sends.
@@ -1288,7 +1291,7 @@ def heartbeat_tick(args: argparse.Namespace) -> dict[str, object]:
             if confirmed_unsent:
                 if inflight_matches:
                     state.pop("inflight_inbox_wake", None)
-                if state.get("last_woken_prompt_sha256") == prompt_sha256:
+                if state.get("last_wake_reservation_id") == wake_reservation_id:
                     for key in wake_fields:
                         if key in prior_snapshot:
                             state[key] = prior_snapshot[key]

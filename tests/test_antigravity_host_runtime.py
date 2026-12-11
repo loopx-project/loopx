@@ -912,3 +912,54 @@ def test_hooks_multi_session_upsert_legacy_upgrade_and_per_session_uninstall(
         == "skipped_user_owned_hooks_entry"
     )
     assert json.loads(path.read_text(encoding="utf-8")) == custom
+
+
+def test_confirmed_unsent_rollback_fenced_by_unique_wake_reservation_id(tmp_path, monkeypatch):
+    args = bound(tmp_path)
+    args.registry = str(tmp_path / "registry.json")
+    args.runtime_root = str(tmp_path / "runtime")
+    route = runtime._WatchdogRoute(
+        registry=Path(args.registry),
+        runtime_root=Path(args.runtime_root),
+        goal_instance_id="ginst_overlap",
+    )
+    now = [1_800_000_000.0]
+    last_mod = now[0] - 5000.0
+    endpoint = [("http://127.0.0.1:4242", "tok1", 101)]
+    ls_start = [last_mod - 100.0]
+    monkeypatch.setattr(runtime.time, "time", lambda: now[0])
+    monkeypatch.setattr(runtime, "_watchdog_route", lambda _a: route)
+    monkeypatch.setattr(
+        runtime,
+        "_probe_pending_inbox_attention",
+        lambda _a, _r: Namespace(status="empty", digest=None, signal_keys=()),
+    )
+    monkeypatch.setattr(runtime, "_discover_endpoint", lambda: endpoint[0])
+    monkeypatch.setattr(runtime, "_probe_cascade_summary", lambda *_: ("CASCADE_RUN_STATUS_IDLE", last_mod))
+    monkeypatch.setattr(runtime, "_process_start_epoch", lambda _pid: ls_start[0])
+    monkeypatch.setattr(runtime, "_admitted", lambda _a: True)
+    monkeypatch.setattr(runtime, "_probe_wake_blockers", lambda *_a, **_k: (None, None))
+
+    calls = {"n": 0}
+    nested_result: dict[str, object] = {}
+
+    def overlapping_send(_url: str, _token: str, _cid: str, _prompt: str) -> None:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            # While the first long_idle_fallback send is failing against the old LS,
+            # a newer LS restart wake with identical prompt text succeeds.
+            endpoint[0] = ("http://127.0.0.1:4343", "tok2", 202)
+            ls_start[0] = last_mod + 500.0
+            nested_result.update(runtime.heartbeat_tick(args))
+            raise ConnectionRefusedError("old language server exited")
+
+    monkeypatch.setattr(runtime, "_send_wake_message", overlapping_send)
+
+    outer = runtime.heartbeat_tick(args)
+    assert outer["action"] == "send_failed" and outer["reason"] == "long_idle_fallback"
+    assert nested_result["action"] == "woken" and nested_result["reason"] == "ls_restarted_since_last_turn"
+
+    saved = runtime._read_state(args)
+    assert saved["last_wake_reason"] == "ls_restarted_since_last_turn"
+    assert saved["last_woken_ls_pid"] == 202
+    assert saved["last_woken_ls_start_epoch"] == last_mod + 500.0
