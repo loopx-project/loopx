@@ -13,6 +13,7 @@ export type EntityTarget =
 
 export const EntityJump = createContext<{ open: (target: EntityTarget) => void } | null>(null);
 export const StewardThreadJump = createContext<{ open: (threadId: string) => void } | null>(null);
+const LinkTabIndex = createContext<number | undefined>(undefined);
 
 export const keepMarkdownUrl = (url: string) => url;
 
@@ -33,17 +34,18 @@ function SharedEntityLink({
 }) {
   const entityJump = useContext(EntityJump);
   const threadJump = useContext(StewardThreadJump);
+  const linkTabIndex = useContext(LinkTabIndex);
   const target = linkTarget(href ?? '');
 
   if (target.kind === 'web') {
     return (
-      <a href={target.url} title={title} target="_blank" rel="noopener noreferrer">
+      <a href={target.url} title={title} target="_blank" rel="noopener noreferrer" tabIndex={linkTabIndex}>
         {children}
       </a>
     );
   }
   if (target.kind === 'anchor') {
-    return <a href={href}>{children}</a>;
+    return <a href={href} tabIndex={linkTabIndex}>{children}</a>;
   }
   if (target.kind === 'thread') {
     if (!threadJump) return <>{children}</>;
@@ -54,7 +56,7 @@ function SharedEntityLink({
         data-entity-kind="thread"
         data-entity-id={target.id}
         role="button"
-        tabIndex={0}
+        tabIndex={linkTabIndex ?? 0}
         title={title ?? t('view.openThread')}
         onClick={(e) => {
           e.preventDefault();
@@ -80,7 +82,7 @@ function SharedEntityLink({
         data-entity-kind={target.kind}
         data-entity-id={target.id}
         role="button"
-        tabIndex={0}
+        tabIndex={linkTabIndex ?? 0}
         title={title ?? entityLinkLabel(target.kind)}
         onClick={(e) => {
           e.preventDefault();
@@ -113,12 +115,14 @@ export function EntityMarkdown({
   onOpenEntity,
   onOpenThread,
   className,
+  linkTabIndex,
 }: {
   text: string;
   entityIndex?: EntityLinkIndex | null;
   onOpenEntity?: (target: EntityTarget) => void;
   onOpenThread?: (threadId: string) => void;
   className?: string;
+  linkTabIndex?: number;
 }) {
   const inheritedEntity = useContext(EntityJump);
   const inheritedThread = useContext(StewardThreadJump);
@@ -147,9 +151,11 @@ export function EntityMarkdown({
   );
 
   const body = (
-    <StewardThreadJump.Provider value={threadValue}>
-      <EntityJump.Provider value={entityValue}>{rendered}</EntityJump.Provider>
-    </StewardThreadJump.Provider>
+    <LinkTabIndex.Provider value={linkTabIndex}>
+      <StewardThreadJump.Provider value={threadValue}>
+        <EntityJump.Provider value={entityValue}>{rendered}</EntityJump.Provider>
+      </StewardThreadJump.Provider>
+    </LinkTabIndex.Provider>
   );
 
   if (className) {

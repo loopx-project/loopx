@@ -6,6 +6,7 @@ import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import { buildTimeline, groupByTurn, type StoredEvent } from '../src/timeline.js';
 import { classifyPatrolEvent, formatPatrolEventDisplay, interleaveTimelineOverlays } from '../src/loopx/timeline-stream.js';
 import {
+  resetPatrolSummaryScroll,
   TimelineDispatchCard,
   TimelinePatrolCard,
   TimelinePatrolRoutineRow,
@@ -336,15 +337,157 @@ test('TimelinePatrolCard places toggle in header across all patrol tones and pre
 
   const taskLink = linkRenderer.root.findByProps({ 'data-entity-id': 'task_lightbox' });
   const threadLink = linkRenderer.root.findByProps({ 'data-entity-id': 'th-worker-9' });
+  // While collapsed, inline links stay out of sequential Tab order (tabIndex=-1) so wrapped
+  // narrow-viewport links cannot trap focus or scroll the 1-line clipped summary mid-sentence,
+  // while pointer clicks on visible first-line links continue to work directly.
+  assert.equal(taskLink.props.tabIndex, -1);
+  assert.equal(threadLink.props.tabIndex, -1);
   await act(async () => {
     taskLink.props.onClick({ preventDefault() {}, currentTarget: { focus() {} } });
-    taskLink.props.onKeyDown({ key: 'Enter', preventDefault() {} });
     threadLink.props.onClick({ preventDefault() {}, currentTarget: { focus() {} } });
-    threadLink.props.onKeyDown({ key: ' ', preventDefault() {} });
+  });
+  assert.deepEqual(openedEntities, ['task:task_lightbox']);
+  assert.deepEqual(openedThreads, ['th-worker-9']);
+
+  // Expanding restores sequential keyboard tabbability (tabIndex=0) and Enter/Space activation.
+  await act(async () => {
+    linkRenderer.root.findByProps({ 'data-testid': 'wb-patrol-toggle' }).props.onClick();
+  });
+  const expandedTaskLink = linkRenderer.root.findByProps({ 'data-entity-id': 'task_lightbox' });
+  const expandedThreadLink = linkRenderer.root.findByProps({ 'data-entity-id': 'th-worker-9' });
+  assert.equal(expandedTaskLink.props.tabIndex, 0);
+  assert.equal(expandedThreadLink.props.tabIndex, 0);
+  await act(async () => {
+    expandedTaskLink.props.onKeyDown({ key: 'Enter', preventDefault() {} });
+    expandedThreadLink.props.onKeyDown({ key: ' ', preventDefault() {} });
   });
   assert.deepEqual(openedEntities, ['task:task_lightbox', 'task:task_lightbox']);
   assert.deepEqual(openedThreads, ['th-worker-9', 'th-worker-9']);
   linkRenderer.unmount();
+});
+
+test('TimelinePatrolCard keeps collapsed 1-line summary anchored at scrollTop=0 across blur and expand-collapse cycles', async () => {
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  const entityIndex = buildEntityLinkIndex([
+    { kind: 'task', id: 'task_gallery', title: 'Gallery verification task' },
+    { kind: 'thread', id: 'th-gallery', title: 'Gallery review thread' },
+  ]);
+
+  const mockMdNode = { scrollTop: 0, scrollLeft: 0 };
+  const mockLinkTarget = { tagName: 'A' };
+  let focusContainedInBody = false;
+  let toggleFocusCalls = 0;
+  let togglePreventScrollValues: boolean[] = [];
+
+  const mockBodyDom = {
+    scrollTop: 0,
+    scrollLeft: 0,
+    contains: (node: unknown) => focusContainedInBody && node === mockLinkTarget,
+    querySelectorAll: (selector: string) => (selector.includes('.wb-patrol-md') ? [mockMdNode] : []),
+  };
+  const mockToggleDom = {
+    focus: (opts?: { preventScroll?: boolean }) => {
+      toggleFocusCalls += 1;
+      togglePreventScrollValues.push(Boolean(opts?.preventScroll));
+    },
+  };
+
+  const prevDocument = (globalThis as { document?: unknown }).document;
+  (globalThis as { document?: unknown }).document = { activeElement: mockLinkTarget };
+
+  try {
+    let renderer!: ReactTestRenderer;
+    await act(async () => {
+      renderer = create(
+        createElement(TimelinePatrolCard, {
+          event: makePatrol({
+            id: 301,
+            kind: 'review_rework_sent',
+            detail:
+              'Please check the updated screenshots and the acceptance criteria. Gallery verification task, Gallery review thread, and https://example.com/spec .',
+            createdAt: '2026-12-11T08:00:00Z',
+          }),
+          entityIndex,
+          onOpenEntity: () => {},
+          onOpenThread: () => {},
+        }),
+        {
+          createNodeMock: (element) => {
+            if (element.type === 'button' && (element.props as Record<string, unknown>)['data-testid'] === 'wb-patrol-toggle') {
+              return mockToggleDom;
+            }
+            if (
+              element.type === 'div' &&
+              typeof (element.props as Record<string, unknown>).className === 'string' &&
+              String((element.props as Record<string, unknown>).className).startsWith('wb-patrol-body')
+            ) {
+              return mockBodyDom;
+            }
+            return null;
+          },
+        },
+      );
+    });
+
+    // Collapsed: task, thread, and web links all carry tabIndex=-1 so wrapped second-line links stay out of Tab order.
+    const collapsedAnchors = renderer.root.findAllByType('a');
+    assert.equal(collapsedAnchors.length, 3);
+    for (const anchor of collapsedAnchors) {
+      assert.equal(anchor.props.tabIndex, -1);
+    }
+
+    // If a fallback engine ever scrolled the collapsed body/markdown node, blur immediately resets scrollTop/scrollLeft to 0.
+    mockBodyDom.scrollTop = 19.5;
+    mockBodyDom.scrollLeft = 6;
+    mockMdNode.scrollTop = 19.5;
+    mockMdNode.scrollLeft = 4;
+    const collapsedBody = renderer.root.find(
+      (node) => typeof node.props?.className === 'string' && node.props.className.startsWith('wb-patrol-body'),
+    );
+    await act(async () => {
+      collapsedBody.props.onBlur();
+    });
+    assert.equal(mockBodyDom.scrollTop, 0);
+    assert.equal(mockBodyDom.scrollLeft, 0);
+    assert.equal(mockMdNode.scrollTop, 0);
+    assert.equal(mockMdNode.scrollLeft, 0);
+
+    // Expand: entity/thread links become tabIndex=0 and web links revert to native tabbability (tabIndex=undefined).
+    await act(async () => {
+      renderer.root.findByProps({ 'data-testid': 'wb-patrol-toggle' }).props.onClick();
+    });
+    const expandedTask = renderer.root.findByProps({ 'data-entity-id': 'task_gallery' });
+    const expandedThread = renderer.root.findByProps({ 'data-entity-id': 'th-gallery' });
+    const expandedWeb = renderer.root.find((node) => node.type === 'a' && node.props.href === 'https://example.com/spec');
+    assert.equal(expandedTask.props.tabIndex, 0);
+    assert.equal(expandedThread.props.tabIndex, 0);
+    assert.equal(expandedWeb.props.tabIndex, undefined);
+
+    // Simulate non-zero scroll + active focus inside body while expanded, then re-collapse:
+    // focus returns to header toggle with preventScroll=true and scrollTop resets to 0.
+    mockBodyDom.scrollTop = 19.5;
+    mockMdNode.scrollTop = 19.5;
+    focusContainedInBody = true;
+    await act(async () => {
+      renderer.root.findByProps({ 'data-testid': 'wb-patrol-toggle' }).props.onClick();
+    });
+    assert.equal(mockBodyDom.scrollTop, 0);
+    assert.equal(mockMdNode.scrollTop, 0);
+    assert.equal(toggleFocusCalls, 1);
+    assert.deepEqual(togglePreventScrollValues, [true]);
+    for (const anchor of renderer.root.findAllByType('a')) {
+      assert.equal(anchor.props.tabIndex, -1);
+    }
+
+    resetPatrolSummaryScroll(null);
+    renderer.unmount();
+  } finally {
+    if (prevDocument === undefined) {
+      delete (globalThis as { document?: unknown }).document;
+    } else {
+      (globalThis as { document?: unknown }).document = prevDocument;
+    }
+  }
 });
 
 test('workbench-surface.css keeps patrol cards full-width, neutral-tokenized, and free of bright blue link clutter', () => {
@@ -364,4 +507,10 @@ test('workbench-surface.css keeps patrol cards full-width, neutral-tokenized, an
   assert.ok(linkBlock, 'expected restrained .markdown.wb-patrol-md a rule');
   assert.match(linkBlock, /color:\s*var\(--text\)/);
   assert.match(linkBlock, /text-decoration:\s*none/);
+
+  const clampBlock =
+    css.match(/\.wb-patrol-body:not\(\.is-expanded\)\s+\.wb-patrol-line,\s*\.wb-patrol-body:not\(\.is-expanded\)\s+\.wb-patrol-md\s*\{[^}]+\}/)?.[0] ?? '';
+  assert.ok(clampBlock, 'expected collapsed 1-line clamp rule for .wb-patrol-line and .wb-patrol-md');
+  assert.match(clampBlock, /-webkit-line-clamp:\s*1/);
+  assert.match(clampBlock, /overflow:\s*clip/);
 });

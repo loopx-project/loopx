@@ -33,6 +33,7 @@ import {
   type EscalationResolvedReceipt,
 } from './StewardInlineCards';
 import { AgentMark, IconCheck, IconChevron, IconClose, IconPlus, IconShield } from './icons';
+import { resetPatrolSummaryScroll } from './TimelineLoopCards';
 
 export { filterMainDockApprovalCards };
 
@@ -2440,9 +2441,14 @@ export interface LoopPatrolCardProps {
 export function LoopPatrolCard({ state }: LoopPatrolCardProps) {
   const [expanded, setExpanded] = useState(false);
   const bodyId = useId();
+  const bodyRef = useRef<HTMLDivElement | null>(null);
   const events = state.loopRecentEvents;
   const receipt = state.supervisionUi.receipt;
   const activeGrantCount = state.activeGrantsByTaskId.size;
+
+  useEffect(() => {
+    if (!expanded) resetPatrolSummaryScroll(bodyRef.current);
+  }, [expanded]);
 
   const lines = useMemo(() => {
     const out: string[] = [];
@@ -2490,7 +2496,14 @@ export function LoopPatrolCard({ state }: LoopPatrolCardProps) {
             </span>
           </button>
         </div>
-        <div id={bodyId} className={`wb-patrol-body${expanded ? ' is-expanded' : ''}`}>
+        <div
+          id={bodyId}
+          ref={bodyRef}
+          className={`wb-patrol-body${expanded ? ' is-expanded' : ''}`}
+          onBlur={() => {
+            if (!expanded) resetPatrolSummaryScroll(bodyRef.current);
+          }}
+        >
           {previewLines.map((line, idx) => (
             <p key={idx} className="wb-patrol-line">
               {`${idx + 1}. ${line}`}

@@ -1328,6 +1328,23 @@ export function TimelineDispatchCard({
   );
 }
 
+export function resetPatrolSummaryScroll(container: HTMLElement | null): void {
+  if (!container) return;
+  if (typeof container.scrollTop === 'number' && container.scrollTop !== 0) {
+    container.scrollTop = 0;
+  }
+  if (typeof container.scrollLeft === 'number' && container.scrollLeft !== 0) {
+    container.scrollLeft = 0;
+  }
+  if (typeof container.querySelectorAll === 'function') {
+    const clampedNodes = container.querySelectorAll<HTMLElement>('.wb-patrol-md, .wb-patrol-line');
+    for (const node of clampedNodes) {
+      if (typeof node.scrollTop === 'number' && node.scrollTop !== 0) node.scrollTop = 0;
+      if (typeof node.scrollLeft === 'number' && node.scrollLeft !== 0) node.scrollLeft = 0;
+    }
+  }
+}
+
 export function TimelinePatrolCard({
   event,
   taskTitle,
@@ -1343,6 +1360,23 @@ export function TimelinePatrolCard({
 }) {
   const [expanded, setExpanded] = useState(false);
   const bodyId = useId();
+  const toggleRef = useRef<HTMLButtonElement | null>(null);
+  const bodyRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!expanded) {
+      if (
+        typeof document !== 'undefined' &&
+        document.activeElement &&
+        typeof bodyRef.current?.contains === 'function' &&
+        bodyRef.current.contains(document.activeElement)
+      ) {
+        toggleRef.current?.focus({ preventScroll: true });
+      }
+      resetPatrolSummaryScroll(bodyRef.current);
+    }
+  }, [expanded]);
+
   const formatted = formatPatrolEventDisplay(event, taskTitle);
   if (!formatted.summary) return null;
   const timeStr = event.createdAt ? clockLabel(event.createdAt) : '';
@@ -1368,6 +1402,7 @@ export function TimelinePatrolCard({
             )}
           </div>
           <button
+            ref={toggleRef}
             type="button"
             className="wb-patrol-toggle"
             data-testid="wb-patrol-toggle"
@@ -1381,13 +1416,21 @@ export function TimelinePatrolCard({
             </span>
           </button>
         </div>
-        <div id={bodyId} className={`wb-patrol-body${expanded ? ' is-expanded' : ''}`}>
+        <div
+          id={bodyId}
+          ref={bodyRef}
+          className={`wb-patrol-body${expanded ? ' is-expanded' : ''}`}
+          onBlur={() => {
+            if (!expanded) resetPatrolSummaryScroll(bodyRef.current);
+          }}
+        >
           <EntityMarkdown
             text={formatted.summary}
             entityIndex={entityIndex}
             onOpenEntity={onOpenEntity}
             onOpenThread={onOpenThread}
             className="markdown wb-patrol-md"
+            linkTabIndex={expanded ? undefined : -1}
           />
           {expanded && formatted.technicalDetail && (
             <div className="wb-patrol-tech" data-testid="wb-patrol-tech-detail">

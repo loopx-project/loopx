@@ -3619,6 +3619,7 @@
   -webkit-line-clamp: 1;
   -webkit-box-orient: vertical;
   overflow: hidden;
+  overflow: clip;
 }
 
 .wb-patrol-body:not(.is-expanded) .wb-patrol-md > :not(:first-child) {
