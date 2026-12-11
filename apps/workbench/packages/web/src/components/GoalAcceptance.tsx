@@ -244,7 +244,15 @@ export function AcceptanceTreeAdaptiveCard({
         <div className="acceptance-tree-escalations">
           {tree.pairedAbbaActive && <span className="goal-accept-chip">{t('loopx.accept.tree.badgeAbba')}</span>}
           {tree.outOfTreeSealActive && <span className="goal-accept-chip">{t('loopx.accept.tree.badgeSealed')}</span>}
-          {tree.l4BranchingActive && <span className="goal-accept-chip is-stale">{t('loopx.accept.tree.badgeL4')}</span>}
+          {tree.l4BranchingActive && (
+            <span className="goal-accept-chip is-stale">
+              {tree.turnGuidance?.recommendedAction === 'retain_verified_checkpoint_budget_exhausted'
+                ? t('loopx.accept.tree.badgeL4BudgetHold')
+                : tree.turnGuidance?.recommendedAction === 'probe_counterfactual_mechanism_before_switching'
+                  ? t('loopx.accept.tree.badgeL4Probe')
+                  : t('loopx.accept.tree.badgeL4')}
+            </span>
+          )}
           {writable && hasRunnableNodes && onRunTree && (
             <button
               type="button"
@@ -262,8 +270,32 @@ export function AcceptanceTreeAdaptiveCard({
       {tree.turnGuidance && tree.turnGuidance.kind !== 'awaiting_owner_gate' && (
         <p className="acceptance-tree-m1-note" role="status" data-testid="acceptance-turn-guidance">
           {tree.turnGuidance.kind === 'stalled_l4_branching'
-            ? t('loopx.accept.tree.guidanceL4', tree.turnGuidance.bestCandidateRef ?? 'best')
-            : t('loopx.accept.tree.guidanceM1', tree.turnGuidance.failingGateIds.join(', ') || 'gate')}
+            ? `${
+                tree.turnGuidance.recommendedAction === 'retain_verified_checkpoint_budget_exhausted'
+                  ? t(
+                      'loopx.accept.tree.guidanceL4BudgetStop',
+                      tree.turnGuidance.bestCandidateRef ?? 'best',
+                      tree.turnGuidance.budgetFeasibilityStatus ?? 'deadline_infeasible',
+                    )
+                  : tree.turnGuidance.recommendedAction === 'probe_counterfactual_mechanism_before_switching'
+                    ? tree.turnGuidance.budgetFeasibilityStatus === 'deadline_infeasible' ||
+                      tree.turnGuidance.budgetFeasibilityStatus === 'token_infeasible' ||
+                      tree.turnGuidance.budgetFeasibilityStatus === 'eval_slot_infeasible'
+                      ? t(
+                          'loopx.accept.tree.guidanceL4FallbackProbe',
+                          tree.turnGuidance.bestCandidateRef ?? 'best',
+                          tree.turnGuidance.budgetFeasibilityStatus,
+                        )
+                      : t('loopx.accept.tree.guidanceL4Probe', tree.turnGuidance.bestCandidateRef ?? 'best')
+                    : t('loopx.accept.tree.guidanceL4', tree.turnGuidance.bestCandidateRef ?? 'best')
+              }${
+                tree.turnGuidance.deadEndExclusions && tree.turnGuidance.deadEndExclusions.length > 0
+                  ? ` · ${t('loopx.accept.tree.guidanceL4Exclusions', tree.turnGuidance.deadEndExclusions.join(', '))}`
+                  : ''
+              }`
+            : tree.turnGuidance.kind === 'noise_limited_micro_gains'
+              ? t('loopx.accept.tree.guidanceNoiseAbba', tree.turnGuidance.probeCandidateRef ?? 'candidate')
+              : t('loopx.accept.tree.guidanceM1', tree.turnGuidance.failingGateIds.join(', ') || 'gate')}
         </p>
       )}
 
