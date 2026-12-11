@@ -724,7 +724,9 @@ def _dispatch_common_command(
 			args, output_format=output_format, print_payload=print_payload,
 		)
 	if args.command in {"agent-context", "agent-directory", "agent-capabilities"}:
-		from .paths import effective_runtime_root
+		from .control_plane.projects.registry_codec import load_registry
+		from .paths import resolve_runtime_root
+		from .registry import validated_registry_goals
 
 		if args.command == "agent-context":
 			from .cli_commands.agent_context import handle_agent_context as handle
@@ -733,7 +735,10 @@ def _dispatch_common_command(
 		else:
 			from .cli_commands.agent_capabilities import handle_agent_capabilities as handle
 		try:
-			runtime_root = effective_runtime_root(registry_path, args.runtime_root)
+			registry = load_registry(registry_path)
+			validated_registry_goals(registry)
+			override = str(args.runtime_root) if args.runtime_root is not None else None
+			runtime_root = resolve_runtime_root(registry, override, registry_path=registry_path)
 		except (OSError, ValueError) as exc:
 			# An unreadable or undecodable registry; report it the way registry resolution does.
 			raise SystemExit(str(exc)) from exc

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any, cast
 
 import json
@@ -67,6 +68,16 @@ def stable_path_key(path: Path) -> str:
         return str(path.expanduser().resolve())
     except OSError:
         return str(path.expanduser())
+
+
+def validated_registry_goals(payload: Mapping[str, Any]) -> list[Any]:
+    """Return the validated ``goals`` list or raise on a non-list ``goals`` field."""
+    if "goals" not in payload:
+        return []
+    goals = payload["goals"]
+    if not isinstance(goals, list):
+        raise ValueError("goals must be a list")
+    return goals
 
 
 def registry_goals(registry: dict[str, Any]) -> list[dict[str, Any]]:
@@ -378,9 +389,7 @@ def inspect_registry(path: Path) -> dict[str, Any]:
         }
 
     payload = load_registry(path)
-    goals = payload.get("goals") or []
-    if not isinstance(goals, list):
-        raise ValueError("goals must be a list")
+    goals = validated_registry_goals(payload)
 
     inspected_goals: list[dict[str, Any]] = []
     status_counts: dict[str, int] = {}

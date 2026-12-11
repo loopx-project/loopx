@@ -212,24 +212,146 @@ def test_global_registry_selection_does_not_follow_source_and_keeps_duplicate_di
     assert selected["goal_count"] == 32
 
 
-@pytest.mark.parametrize("content", ["[]", '"registry"', "{not json", '{"goals": {"g": {}}}'])
+def _run_agent_command(
+    path: Path, runtime_root: Path, *arguments: str
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "loopx.entrypoint",
+            "--registry",
+            str(path),
+            "--runtime-root",
+            str(runtime_root),
+            "--format",
+            "json",
+            *arguments,
+        ],
+        text=True,
+        capture_output=True,
+        timeout=60,
+        env={**os.environ, "LOOPX_USAGE_PING": "0"},
+    )
+
+
+@pytest.mark.parametrize(
+    "content",
+    ["[]", '"registry"', "{not json", '{"goals": {"g": {}}}', '{"goals": {}}', '{"goals": null}'],
+)
 def test_undecodable_registry_is_reported_without_a_traceback(tmp_path, content):
     path = tmp_path / "registry.json"
+    runtime_root = tmp_path / "runtime"
     path.write_text(content, encoding="utf-8")
     result, payload = read_registry(path)
     assert result.returncode == 1 and payload["ok"] is False and payload["error"]
     assert "Traceback" not in result.stderr
-    directory = subprocess.run(
-        [sys.executable, "-m", "loopx.entrypoint", "--registry", str(path), "--format", "json",
-         "agent-directory", "--goal-id", "g"],
-        text=True, capture_output=True, timeout=60, env={**os.environ, "LOOPX_USAGE_PING": "0"},
+    for arguments in (
+        ("agent-directory", "--goal-id", "g"),
+        ("agent-context", "--goal-id", "g", "--agent-id", "coord", "--phase", "before_plan"),
+        ("agent-capabilities", "--goal-id", "g", "--agent-id", "coord"),
+    ):
+        outcome = _run_agent_command(path, runtime_root, *arguments)
+        assert outcome.returncode == 1
+        assert outcome.stdout == ""
+        assert payload["error"] in outcome.stderr
+        assert "Traceback" not in outcome.stderr
+
+
+def test_malformed_goals_is_distinct_from_empty_registry_across_registry_and_agent_commands(
+    tmp_path,
+):
+    malformed = tmp_path / "malformed-registry.json"
+    empty = tmp_path / "empty-registry.json"
+    runtime_root = tmp_path / "runtime"
+    malformed.write_text('{"goals": {"fixture": {}}}', encoding="utf-8")
+    empty.write_text('{"goals": []}', encoding="utf-8")
+
+    malformed_reg, malformed_reg_payload = read_registry(malformed)
+    empty_reg, empty_reg_payload = read_registry(empty)
+    assert malformed_reg.returncode == 1
+    assert malformed_reg_payload["ok"] is False
+    assert malformed_reg_payload["error"] == "goals must be a list"
+    assert empty_reg.returncode == 0
+    assert empty_reg_payload["ok"] is True
+    assert empty_reg_payload["goals"] == []
+
+    malformed_dir = _run_agent_command(malformed, runtime_root, "agent-directory", "--goal-id", "fixture")
+    empty_dir = _run_agent_command(empty, runtime_root, "agent-directory", "--goal-id", "fixture")
+    assert malformed_dir.returncode == 1
+    assert malformed_dir.stdout == ""
+    assert malformed_dir.stderr.strip() == "goals must be a list"
+    assert "goal_not_registered" not in malformed_dir.stderr
+    assert empty_dir.returncode == 1 and empty_dir.stderr == ""
+    empty_dir_payload = json.loads(empty_dir.stdout)
+    assert empty_dir_payload["ok"] is False
+    assert empty_dir_payload["error_code"] == "goal_not_registered"
+    assert empty_dir_payload["goal_id"] == "fixture"
+
+    malformed_ctx = _run_agent_command(
+        malformed,
+        runtime_root,
+        "agent-context",
+        "--goal-id",
+        "fixture",
+        "--agent-id",
+        "coord",
+        "--phase",
+        "before_plan",
     )
-    assert directory.returncode != 0 and "Traceback" not in directory.stderr
+    empty_ctx = _run_agent_command(
+        empty,
+        runtime_root,
+        "agent-context",
+        "--goal-id",
+        "fixture",
+        "--agent-id",
+        "coord",
+        "--phase",
+        "before_plan",
+    )
+    assert malformed_ctx.returncode == 1
+    assert malformed_ctx.stdout == ""
+    assert malformed_ctx.stderr.strip() == "goals must be a list"
+    assert "coordinator is not registered" not in malformed_ctx.stderr
+    assert empty_ctx.returncode == 1 and empty_ctx.stderr == ""
+    empty_ctx_payload = json.loads(empty_ctx.stdout)
+    assert empty_ctx_payload == {
+        "ok": False,
+        "error": "coordinator is not registered for this Goal",
+    }
+
+    malformed_cap = _run_agent_command(
+        malformed,
+        runtime_root,
+        "agent-capabilities",
+        "--goal-id",
+        "fixture",
+        "--agent-id",
+        "coord",
+    )
+    empty_cap = _run_agent_command(
+        empty,
+        runtime_root,
+        "agent-capabilities",
+        "--goal-id",
+        "fixture",
+        "--agent-id",
+        "coord",
+    )
+    assert malformed_cap.returncode == 1
+    assert malformed_cap.stdout == ""
+    assert malformed_cap.stderr.strip() == "goals must be a list"
+    assert empty_cap.returncode == 1 and empty_cap.stderr == ""
+    empty_cap_payload = json.loads(empty_cap.stdout)
+    assert empty_cap_payload["ok"] is False
+    assert empty_cap_payload["error"] != "goals must be a list"
 
 
 @pytest.mark.skipif(os.name == "nt" or os.geteuid() == 0, reason="needs POSIX permission bits")
 def test_unreadable_registry_is_reported_without_a_traceback(tmp_path):
     path = tmp_path / "registry.json"
+    runtime_root = tmp_path / "runtime"
     path.write_text('{"goals": []}', encoding="utf-8")
     path.chmod(0o000)
     try:
@@ -237,8 +359,13 @@ def test_unreadable_registry_is_reported_without_a_traceback(tmp_path):
             [sys.executable, "-m", "loopx.entrypoint", "--registry", str(path), "--format", "json", "registry"],
             text=True, capture_output=True, timeout=60, env={**os.environ, "LOOPX_USAGE_PING": "0"},
         )
+        directory = _run_agent_command(path, runtime_root, "agent-directory", "--goal-id", "g")
     finally:
         path.chmod(0o600)
     payload = json.loads(result.stdout)
     assert result.returncode == 1 and payload["ok"] is False and payload["error"]
     assert "Traceback" not in result.stderr
+    assert directory.returncode == 1
+    assert directory.stdout == ""
+    assert payload["error"] in directory.stderr
+    assert "Traceback" not in directory.stderr
