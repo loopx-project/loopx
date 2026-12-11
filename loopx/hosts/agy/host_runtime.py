@@ -986,6 +986,14 @@ def _step_user_input_text(step: Mapping[str, Any]) -> str | None:
     return text if isinstance(text, str) and text else None
 
 
+def _is_cleared_non_user_visible_error_step(step: Mapping[str, Any]) -> bool:
+    """Match Antigravity's native cleared-retry error steps that need no user recovery."""
+    if step.get("status") != "CORTEX_STEP_STATUS_CLEARED":
+        return False
+    error_msg = step.get("errorMessage")
+    return not (isinstance(error_msg, Mapping) and error_msg.get("shouldShowUser") is True)
+
+
 def _step_error_anchor(index: int, step: Mapping[str, Any]) -> tuple[str, float | None]:
     meta = step.get("metadata")
     created_at = meta.get("createdAt") if isinstance(meta, Mapping) else step.get("created_at")
@@ -1087,7 +1095,10 @@ def _probe_wake_blockers(
         ):
             return {"reason": "queued_wake_pending", "step_index": tail_idx}, None
 
-    if tail_type in _ERROR_STEP_TYPES or tail_step.get("status") in _ERROR_STEP_STATUSES:
+    if (
+        (tail_type in _ERROR_STEP_TYPES or tail_step.get("status") in _ERROR_STEP_STATUSES)
+        and not _is_cleared_non_user_visible_error_step(tail_step)
+    ):
         anchor, created_epoch = _step_error_anchor(tail_idx, tail_step)
         if state.get("last_woken_error_anchor") == anchor:
             return {
@@ -1270,16 +1281,21 @@ def heartbeat_tick(args: argparse.Namespace) -> dict[str, object]:
         confirmed_unsent = _is_confirmed_unsent_error(exc)
         with _state(args) as state:
             current_inflight = state.get("inflight_inbox_wake")
-            if isinstance(current_inflight, dict) and current_inflight.get("prompt_sha256") == prompt_sha256:
-                if confirmed_unsent:
+            inflight_matches = (
+                isinstance(current_inflight, dict)
+                and current_inflight.get("prompt_sha256") == prompt_sha256
+            )
+            if confirmed_unsent:
+                if inflight_matches:
                     state.pop("inflight_inbox_wake", None)
+                if state.get("last_woken_prompt_sha256") == prompt_sha256:
                     for key in wake_fields:
                         if key in prior_snapshot:
                             state[key] = prior_snapshot[key]
                         else:
                             state.pop(key, None)
-                else:
-                    current_inflight["state"] = "ambiguous"
+            elif inflight_matches:
+                current_inflight["state"] = "ambiguous"
         return {
             "ok": False,
             "action": "send_failed",

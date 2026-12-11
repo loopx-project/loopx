@@ -270,9 +270,92 @@ def test_watchdog_skips_active_background_task_queued_wake_and_error_tail(
             ]
             res = runtime.heartbeat_tick(args)
             assert res["action"] == "woken" and len(sent) == 2
+
+            # 6. Cleared non-user-visible error step must NOT block waking (including with new inbox signal).
+            cleared_iso = datetime.fromtimestamp(now[0] - 60, tz=timezone.utc).isoformat()
+            steps[:] = [
+                {
+                    "type": "CORTEX_STEP_TYPE_ERROR_MESSAGE",
+                    "status": "CORTEX_STEP_STATUS_CLEARED",
+                    "metadata": {"createdAt": cleared_iso},
+                    "errorMessage": {"shouldShowUser": False, "error": {"errorId": "err-cleared-1"}},
+                }
+            ]
+            now[0] += runtime.DEFAULT_STALL_COOLDOWN_SECONDS + 30
+            res = runtime.heartbeat_tick(args)
+            assert res["action"] == "woken" and len(sent) == 3
         finally:
             server.shutdown()
             runner.join(timeout=5)
+
+
+def test_watchdog_rolls_back_error_anchor_on_conclusively_unsent_long_idle_wake(
+    tmp_path, monkeypatch
+):
+    from datetime import datetime, timezone
+
+    args = bound(tmp_path)
+    args.registry = str(tmp_path / "registry.json")
+    args.runtime_root = str(tmp_path / "runtime")
+    route = runtime._WatchdogRoute(
+        registry=Path(args.registry),
+        runtime_root=Path(args.runtime_root),
+        goal_instance_id="ginst_fixture",
+    )
+    now = [1_800_000_000.0]
+    last_mod = now[0] - 5000.0
+    aged_iso = datetime.fromtimestamp(now[0] - 600, tz=timezone.utc).isoformat()
+    error_step = {
+        "type": "CORTEX_STEP_TYPE_ERROR_MESSAGE",
+        "status": "CORTEX_STEP_STATUS_DONE",
+        "metadata": {"createdAt": aged_iso},
+        "errorMessage": {"error": {"errorId": "err-refused-1", "shortError": "plan model not specified"}},
+    }
+    monkeypatch.setattr(runtime.time, "time", lambda: now[0])
+    monkeypatch.setattr(runtime, "_watchdog_route", lambda _a: route)
+    monkeypatch.setattr(
+        runtime,
+        "_probe_pending_inbox_attention",
+        lambda _a, _r: Namespace(status="empty", digest=None, signal_keys=()),
+    )
+    monkeypatch.setattr(runtime, "_discover_endpoint", lambda: ("http://127.0.0.1:4242", "tok", 42))
+    monkeypatch.setattr(runtime, "_probe_cascade_summary", lambda *_: ("CASCADE_RUN_STATUS_IDLE", last_mod))
+    monkeypatch.setattr(runtime, "_process_start_epoch", lambda _pid: last_mod - 100.0)
+    monkeypatch.setattr(runtime, "_admitted", lambda _a: True)
+
+    def fake_rpc(_url: str, _token: str, method: str, _payload: dict[str, object], **_k: object) -> dict[str, object]:
+        if method == "GetCascadeTrajectory":
+            return {"numTotalSteps": 1, "trajectory": {"cascadeId": args.conversation_id}}
+        if method == "GetCascadeTrajectorySteps":
+            return {"steps": [error_step]}
+        raise AssertionError(f"unexpected rpc: {method}")
+
+    monkeypatch.setattr(runtime, "_rpc_post", fake_rpc)
+
+    attempts: list[str] = []
+
+    def flaky_send(_url: str, _token: str, _cid: str, prompt: str) -> None:
+        attempts.append(prompt)
+        if len(attempts) == 1:
+            raise ConnectionRefusedError("ls restarting")
+
+    monkeypatch.setattr(runtime, "_send_wake_message", flaky_send)
+
+    # First attempt fails conclusively before reaching server -> error anchor rolled back.
+    first = runtime.heartbeat_tick(args)
+    assert first["action"] == "send_failed" and first["reason"] == "long_idle_fallback"
+    assert "last_woken_error_anchor" not in runtime._read_state(args)
+
+    # Next attempt on healthy transport succeeds instead of hitting error_tail_unrecovered.
+    second = runtime.heartbeat_tick(args)
+    assert second["action"] == "woken" and second["reason"] == "long_idle_fallback"
+    assert len(attempts) == 2
+
+    # Once delivered, repeat wake on the same unrecovered error anchor stays blocked.
+    now[0] += runtime.DEFAULT_STALL_COOLDOWN_SECONDS + 30
+    third = runtime.heartbeat_tick(args)
+    assert third["action"] == "skipped" and third["reason"] == "error_tail_unrecovered"
+    assert len(attempts) == 2
 
 
 def test_native_retry_requires_fresh_admission_and_is_bounded_per_input(
