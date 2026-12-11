@@ -369,6 +369,9 @@ def quota_prepared_lease_receipt_fields(
         fields.update(prepared_lease_receipt_fields(
             preparation["lease_proof"], lease_epoch=preparation.get("lease_epoch"),
         ))
+    claim_epoch = preparation.get("claim_lease_epoch")
+    if preparation.get("state") == "claim_required" and type(claim_epoch) is int and claim_epoch > 0:
+        fields["claim_lease_epoch"] = claim_epoch
     return fields
 
 
@@ -605,10 +608,23 @@ def _hard_lease_execution_bound(
         if prepared_lease == observed:
             return True
     if snapshot["todo"].get("status") == "done" and prepared_lease is None:
-        # Admitted with claim_required, so there is no prepared generation to
-        # compare. The completed-Todo check below requires this Turn's own
-        # completion receipt, which needed the Todo's lease to be written.
-        return True
+        if settlement.claim_lease_epoch is not None:
+            # A claim-only receipt covers the admitted generation and this Turn's
+            # canonical completion. Later lease generations need their own proof.
+            return (
+                current_proof is not None
+                and current.get("lease_epoch") == settlement.claim_lease_epoch
+                and settlement.completion_event is not None
+            )
+        if settlement.legacy_claim_only_admission:
+            # Older claim-only receipts did not record claim_lease_epoch, but
+            # settlement still requires this agent's retired lease and this
+            # Turn's canonical completion event.
+            return (
+                current_proof is not None
+                and settlement.completion_event is not None
+            )
+        return False
     if not todo_open and _recovery_lease_bound(
         prepared_lease=prepared_lease, requested_proof=requested_proof, current_proof=current_proof,
         settlement=settlement, todo_id=todo_id, agent_id=agent_id,

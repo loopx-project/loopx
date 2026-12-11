@@ -11,6 +11,7 @@ from typing import Any
 
 import pytest
 
+from canonical_authority_fixture import managed_module_sqlite_runtime, promoted_create_fixture
 from tests.control_plane.test_explore_result_writeback import fixture, payload
 from loopx.entrypoint import main as loopx_cli_main
 from loopx.capabilities.explore.result_log import (
@@ -104,6 +105,15 @@ def _teardown_sqlite_runtime() -> None:
     close_stale_cleanup_sweeps()
 
 
+@pytest.fixture(autouse=True, scope="module")
+def _module_sqlite_runtime(tmp_path_factory):
+    with managed_module_sqlite_runtime(tmp_path_factory, prefix="explore-measurements-"):
+        try:
+            yield
+        finally:
+            _teardown_sqlite_runtime()
+
+
 def measurement(candidate, value, **changes):
     return dict(metric="quality", value=value, unit="points", higher_is_better=True,
                 comparison_scope="validation:fixed-budget-v1", input_revision="fixture-v1",
@@ -118,9 +128,8 @@ def context(args):
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_paired_cli_refresh_rejects_duplicates_then_replays_and_reads_both_candidates(
-    tmp_path, monkeypatch, request, provider,
+    tmp_path, provider,
 ):
-    from canonical_authority_fixture import isolate_sqlite_runtime
     from tests.control_plane.test_quota_settlement_cli import (
         _write_fixture, GOAL_ID, AGENT_ID, TODO_ID, TURN_ID,
     )
@@ -129,9 +138,6 @@ def test_paired_cli_refresh_rejects_duplicates_then_replays_and_reads_both_candi
     from urllib.request import urlopen
 
     _run_cli = _invoke_loopx_cli
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
-        request.addfinalizer(_teardown_sqlite_runtime)
     project, runtime, registry = _write_fixture(tmp_path, provider=provider)
     config = json.loads(registry.read_text())
     config["goals"][0]["explore_graph"] = {"enabled": True}
@@ -234,12 +240,7 @@ def test_tied_finding_times_bound_latest_appends_and_corrections(measured):
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_cli_reuses_explicit_context_and_preserves_normalized_history(tmp_path, monkeypatch, request, provider):
-    from canonical_authority_fixture import isolate_sqlite_runtime, promoted_create_fixture
-
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
-        request.addfinalizer(_teardown_sqlite_runtime)
+def test_cli_reuses_explicit_context_and_preserves_normalized_history(tmp_path, provider):
     source, runtime, _state = promoted_create_fixture(tmp_path, provider=provider)
     config = json.loads(source.read_text())
     config["goals"][0]["explore_graph"] = {"enabled": True}
@@ -336,14 +337,10 @@ def test_context_attachment_replays_as_the_equivalent_complete_measurement(tmp_p
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_published_example_compares_candidates_but_isolates_changed_conditions(
-    tmp_path, monkeypatch, request, provider,
+    tmp_path, provider,
 ):
-    from canonical_authority_fixture import isolate_sqlite_runtime, promoted_create_fixture
     from loopx.todos import add_goal_todo
 
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
-        request.addfinalizer(_teardown_sqlite_runtime)
     source, runtime, _state = promoted_create_fixture(tmp_path, provider=provider)
     config = json.loads(source.read_text())
     config["goals"][0]["explore_graph"] = {"enabled": True}

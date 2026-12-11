@@ -169,16 +169,26 @@ export async function observeFencedExecution(root: string, identity: ReturnType<
     && createHash("sha256").update(lease.idempotency_key).digest("hex") === prepared.prepared_lease_key_sha256
     && !leaseIsActive(lease, now);
   if (!originalLost && !fencesPreparedGeneration(prepared, lease)) return null;
-  const writerMatches = todo.claimed_by === identity.agent_id && lease.owner === identity.agent_id
-    && todo.done !== true && leaseRepositoryRejection(todo, lease) === null
+  const writerEligible = todo.done !== true && leaseRepositoryRejection(todo, lease) === null
     && canonicalLeaseTodoFact(todo)?.excluded_agents.includes(identity.agent_id) === false;
+  const writerMatches = todo.claimed_by === identity.agent_id && lease.owner === identity.agent_id
+    && writerEligible;
   // Same-owner recovery can re-enter the original guard. That path records a
   // fenced takeover before any new validation/writeback; this observation alone
   // never admits work or accepts a result. Competing ownership still holds.
   if (writerMatches) return null;
+  // A binding Todo that never recorded its claim holder still closes out once
+  // that holder is recorded: the original agent's ACTIVE lease already satisfies
+  // the writer identity, and the thin managed claim only fills the missing
+  // Todo field without touching the fenced lease generation. Competing owners
+  // and recorded claims must not receive this step.
+  const unclaimedOriginalActiveLease = !todo.claimed_by
+    && lease.owner === identity.agent_id && leaseIsActive(lease, now) && writerEligible;
   return {original_prepared_epoch: prepared.prepared_lease_epoch, current_lease_epoch: lease.lease_epoch,
     current_lease_version: lease.version, current_owner: lease.owner,
-    current_control_writer_active: false, can_reclaim_control_writer: false};
+    current_lease_idempotency_key: lease.idempotency_key,
+    current_control_writer_active: false, can_reclaim_control_writer: false,
+    unclaimed_original_active_lease: unclaimedOriginalActiveLease};
 }
 
 function optionalAssignedReplan(receipt: JsonObject): boolean {

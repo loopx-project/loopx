@@ -45,12 +45,20 @@ from loopx.todos import (
 )
 from tests.control_plane.canonical_authority_fixture import (
     initialize_canonical_authority,
-    isolate_sqlite_runtime,
+    managed_module_sqlite_runtime,
 )
 
 GOAL_ID = "handoff-mode-gate"
 AGENT_A, AGENT_B, ORCHESTRATOR = "agent-a", "agent-b", "agent-orchestrator"
 DECISION_SCOPE = "direction:action:approve_handoff"
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _module_sqlite_runtime(tmp_path_factory):
+    with managed_module_sqlite_runtime(
+        tmp_path_factory, prefix="canonical-handoff-invariants-",
+    ):
+        yield
 
 
 
@@ -242,8 +250,6 @@ def _force_bootstrap(
 
 @pytest.fixture(params=["file", "sqlite"])
 def canonical_workspace(request, tmp_path, monkeypatch):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
-
     def create(root, *, handoff_mode="soft_claim", retained=None, **kwargs):
         registry, state = _write_workspace(root, handoff_mode=handoff_mode, **kwargs)
         todos, leases = [], []

@@ -3,7 +3,6 @@ from __future__ import annotations
 import copy
 from contextlib import ExitStack
 import json
-import hashlib
 import shutil
 from datetime import datetime, timezone
 from pathlib import Path
@@ -19,7 +18,11 @@ from .control_plane.projects.registry_codec import (
     require_runtime_compatible_project_registry,
 )
 from .control_plane.runtime.document_io import atomic_write_state_text
-from .control_plane.coordination.legacy_writer_fence import legacy_coordination_todo_lock_path, require_legacy_state_replacement_allowed
+from .control_plane.coordination.legacy_writer_fence import (
+    legacy_coordination_lease_lock_path,
+    legacy_coordination_todo_lock_path,
+    require_legacy_state_replacement_allowed,
+)
 from .control_plane.work_items.task_lease import task_lease_lock_path
 from .registry import registry_goals
 from .control_plane.coordination.coordination_state_contract_generated import (
@@ -440,8 +443,7 @@ def migrate_legacy_state(
                 locks.enter_context(exclusive_cross_runtime_file_lock(state_path, operation="state_migration_state"))
             if copy_runtime:
                 for root, identity, _goal, _state in ordered:
-                    digest = hashlib.sha256(identity.encode()).hexdigest()[:16]
-                    target = root / "authority-transition" / "file-v0" / f"legacy-task-lease-writer-{digest}"
+                    target = legacy_coordination_lease_lock_path(runtime_root=root, goal_id=identity)
                     locks.enter_context(exclusive_cross_runtime_file_lock(target, operation="state_migration_leases"))
                 for root, identity, _goal, _state in ordered:
                     locks.enter_context(exclusive_cross_runtime_file_lock(task_lease_lock_path(runtime_root=root, goal_id=identity), operation="state_migration_leases"))

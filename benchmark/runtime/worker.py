@@ -894,6 +894,7 @@ def run_once(env: dict[str, str], *, codex_controller_worker_preview: str | None
                 Path(env["LOOPX_MODEL_CATALOG"]) if env.get("LOOPX_MODEL_CATALOG") else None
             ),
             claim_ttl_seconds=claim_ttl_seconds,
+            env=env,
         )
         native_hook_args = ()
         if execution.official_stop_hook:

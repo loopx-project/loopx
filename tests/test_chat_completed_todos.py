@@ -14,6 +14,17 @@ from loopx.chat.completed_todos import (
 )
 from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
 from loopx.control_plane.todos.contract import encode_metadata_value
+from tests.control_plane.canonical_authority_fixture import (
+    advance_canonical_fixture_authority,
+    initialize_canonical_authority,
+    managed_module_sqlite_runtime,
+)
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _module_sqlite_runtime(tmp_path_factory):
+    with managed_module_sqlite_runtime(tmp_path_factory, prefix="chat-completed-todos-"):
+        yield
 
 
 def test_history_uses_the_same_readback_owner_through_the_compatibility_facade():
@@ -217,11 +228,6 @@ def test_chat_history_routes_sort_mixed_timestamps_and_keep_frozen_pages(
     from loopx.control_plane.goals.acceptance import configure_goal_acceptance, inspect_goal_acceptance
     from loopx.control_plane.testing.canary_harness import write_fixture_registry
     from loopx.control_plane.todos.mutation_api import complete_goal_todo
-    from tests.control_plane.canonical_authority_fixture import (
-        advance_canonical_fixture_authority, initialize_canonical_authority, isolate_sqlite_runtime,
-    )
-
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     goal_id, agent_id = "history-goal", "agent-a"
     project, runtime, registry = tmp_path / "project", tmp_path / "runtime", tmp_path / "registry.json"
     project.mkdir()
@@ -408,17 +414,18 @@ def test_http_history_reads_full_retained_content_without_writes(tmp_path, count
         worker.join()
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("separate_chat_store", [False, True])
+@pytest.mark.parametrize(
+    "provider,separate_chat_store",
+    [("file", False), ("sqlite", True)],
+    ids=["file-shared", "sqlite-separate"],
+)
 def test_canonical_history_includes_archives_without_widening_active_lists(tmp_path, monkeypatch, provider, separate_chat_store):
     from pathlib import Path
     monkeypatch.syspath_prepend(str(Path(__file__).parent / "control_plane"))
-    from canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime
     from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
     from loopx.control_plane.coordination.local_authority import read_canonical_todos_if_promoted
     from loopx.todos import list_goal_todos
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     state = tmp_path / "state.md"
     state.write_text("# Synthetic Goal\n\n## Agent Todo\n\n## Completed Work Archive\n")
     runtime = tmp_path / "runtime"

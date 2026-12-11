@@ -73,6 +73,7 @@ interface Read {
   updatedAt: string | null;
   origin: 'app' | 'cli' | null;
   clue: { goalId: string; kind: 'bootstrap' | 'activation'; all: string[] } | null;
+  coreSessionIds: string[];
   cleared: boolean;
 }
 
@@ -114,8 +115,13 @@ export class SessionEnricher {
       if (!this.loopx) continue;
       // Core-owned managed_runtime upstream sessions belong exclusively to Core;
       // never tag them for Workbench auto-import (would create a dual writer).
-      if (managedUpstream.has(session.sessionId)) continue;
-      const bound = core?.get(session.sessionId);
+      const lookupIds = [session.sessionId, ...(read?.coreSessionIds ?? [])];
+      if (lookupIds.some((id) => managedUpstream.has(id))) continue;
+      let bound: { goalId: string; goalTitle: string | null; hostSurface: string } | undefined;
+      for (const id of lookupIds) {
+        bound = core?.get(id);
+        if (bound) break;
+      }
       const clue = read?.clue ?? null;
       const goalId = bound?.goalId ?? clue?.goalId;
       if (!goalId) {
@@ -142,17 +148,25 @@ export class SessionEnricher {
 
   private async read(adapter: AgentAdapter, session: { sessionId: string; cwd: string; updatedAt: string | null }): Promise<Read> {
     const managerWorkspace = await managedManagerWorkspace(session.cwd);
-    const none: Read = { updatedAt: session.updatedAt, origin: null, clue: null, cleared: managerWorkspace };
+    const none: Read = { updatedAt: session.updatedAt, origin: null, clue: null, coreSessionIds: [], cleared: managerWorkspace };
     try {
-      const { sessionPath } = (await adapter.sessionLocation?.(session.sessionId, session.cwd)) ?? { sessionPath: null };
-      if (!sessionPath) return none;
-      const ends = await readSessionEnds(sessionPath);
-      if (!ends) return none;
+      const location = await adapter.sessionLocation?.(session.sessionId, session.cwd);
+      const coreSessionIds = Array.isArray(location?.coreSessionIds)
+        ? location.coreSessionIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+        : [];
+      const bridgeHint = location?.loopxGoalHint && !managerWorkspace
+        ? { goalId: location.loopxGoalHint.goalId, kind: location.loopxGoalHint.kind, all: [location.loopxGoalHint.goalId] }
+        : null;
+      if (!location?.sessionPath) {
+        return { ...none, coreSessionIds, clue: bridgeHint, cleared: managerWorkspace && !bridgeHint };
+      }
+      const ends = await readSessionEnds(location.sessionPath);
+      if (!ends) return { ...none, coreSessionIds, clue: bridgeHint, cleared: false };
       const origin = adapter.sessionOrigin?.(ends.firstLine) ?? null;
-      if (managerWorkspace) return { ...none, origin };
+      if (managerWorkspace) return { ...none, origin, coreSessionIds };
       const { clues, understood } = goalClues(ends.text);
-      const clue = lastGoal(clues);
-      return { ...none, origin, clue, cleared: ends.complete && understood && clue === null };
+      const clue = lastGoal(clues) ?? bridgeHint;
+      return { ...none, origin, coreSessionIds, clue, cleared: ends.complete && understood && clue === null };
     } catch {
       return none;
     }

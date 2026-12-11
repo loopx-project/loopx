@@ -1,4 +1,7 @@
 import { ResearchTurnCosts } from './ResearchTurnCosts';
+import { AcceptanceTreeAdaptiveCard } from './GoalAcceptance';
+import { PAIRED_ABBA_VARIANCE_THRESHOLD, type AcceptanceTreeView } from '../loopx/acceptance';
+import type { LoopxGoal } from '../loopx/status';
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { formatDateTime, t } from '../i18n';
 import { ActionError } from '../loopx/actions';
@@ -820,6 +823,170 @@ function ExploreResearch({
   );
 }
 
-export function GoalResearch(props: Parameters<typeof ExploreResearch>[0] & { machineAvailable?: boolean }) {
-  return <ExploreResearch {...props} secondaryAction={props.machineAvailable === false ? null : <ResearchTurnCosts key={`${props.goalId}:${props.token ?? ""}`} token={props.token} goalId={props.goalId} />} />;
+export interface YardstickFidelitySummary {
+  pairedAbbaActive: boolean;
+  pairedAbbaRequired: boolean;
+  sealedHoldoutCount: number;
+  externalPackCount: number;
+  promotedPoints: number;
+  totalPoints: number;
+  voidedDiagnosticCount: number;
+  voidedDiagnosticRefs: string[];
+  unpairedDiagnosticCount: number;
+  unpairedDiagnosticRefs: string[];
+  plainUnpairedDiagnosticCount: number;
+  plainUnpairedDiagnosticRefs: string[];
+  highJitterDiagnosticCount: number;
+  highJitterDiagnosticRefs: string[];
+  bestCandidateRef: string | null;
+  branchingRecommended: boolean;
+}
+
+/** Pure projection of multi-point Yardstick fidelity, M1 frontier-bias cliff protection, and counterfactual continuation anchor. */
+export function summarizeYardstickFidelity(tree: AcceptanceTreeView): YardstickFidelitySummary {
+  const pairedAbbaObserved = tree.metrics.some(m =>
+    m.history.some(pt => pt.runnerStrategy === 'paired_abba'),
+  );
+  const pairedAbbaRequired =
+    tree.pairedAbbaActive || tree.metrics.some(m => m.runnerStrategy === 'paired_abba');
+  const sealedHoldoutCount =
+    tree.gates.filter(g => g.sealedHoldout).length + tree.metrics.filter(m => m.sealedHoldout).length;
+  const externalPackIds = new Set(tree.gates.map(g => g.externalPackId).filter((id): id is string => Boolean(id)));
+  let promotedPoints = 0;
+  let totalPoints = 0;
+  let voidedDiagnosticCount = 0;
+  let plainUnpairedDiagnosticCount = 0;
+  let highJitterDiagnosticCount = 0;
+  const voidedSet = new Set<string>();
+  const unpairedSet = new Set<string>();
+  const plainUnpairedSet = new Set<string>();
+  const highJitterSet = new Set<string>();
+  for (const metric of tree.metrics) {
+    for (const pt of metric.history) {
+      totalPoints += 1;
+      if (pt.status === 'promoted') promotedPoints += 1;
+      if (pt.status === 'diagnostic_only') {
+        if (pt.failingGateIds.length > 0) {
+          voidedDiagnosticCount += 1;
+          voidedSet.add(pt.candidateRef);
+        } else {
+          unpairedSet.add(pt.candidateRef);
+          if (typeof pt.relativeVariance === 'number' && pt.relativeVariance > PAIRED_ABBA_VARIANCE_THRESHOLD) {
+            highJitterDiagnosticCount += 1;
+            highJitterSet.add(pt.candidateRef);
+          } else {
+            plainUnpairedDiagnosticCount += 1;
+            plainUnpairedSet.add(pt.candidateRef);
+          }
+        }
+      }
+    }
+  }
+  const primary = tree.metrics.find(m => m.primary) ?? tree.metrics[0] ?? null;
+  const bestCandidateRef = tree.turnGuidance?.bestCandidateRef ?? primary?.bestCandidateRef ?? null;
+  const branchingRecommended =
+    tree.l4BranchingActive
+    || tree.milestoneStatus === 'stalled_l4_branching'
+    || tree.turnGuidance?.kind === 'stalled_l4_branching'
+    || tree.metrics.some(m => m.l4Escalated);
+  return {
+    pairedAbbaActive: pairedAbbaObserved,
+    pairedAbbaRequired,
+    sealedHoldoutCount,
+    externalPackCount: externalPackIds.size,
+    promotedPoints,
+    totalPoints,
+    voidedDiagnosticCount,
+    voidedDiagnosticRefs: [...voidedSet],
+    unpairedDiagnosticCount: plainUnpairedDiagnosticCount + highJitterDiagnosticCount,
+    unpairedDiagnosticRefs: [...unpairedSet],
+    plainUnpairedDiagnosticCount,
+    plainUnpairedDiagnosticRefs: [...plainUnpairedSet],
+    highJitterDiagnosticCount,
+    highJitterDiagnosticRefs: [...highJitterSet],
+    bestCandidateRef,
+    branchingRecommended,
+  };
+}
+
+function ResearchYardstickFidelity({ tree }: { tree: AcceptanceTreeView }) {
+  const summary = useMemo(() => summarizeYardstickFidelity(tree), [tree]);
+  const samplingLabel = summary.totalPoints === 0
+    ? (summary.pairedAbbaRequired
+        ? t('loopx.research.fidelity.samplingUnmeasuredAbbaPlan')
+        : t('loopx.research.fidelity.samplingUnmeasured'))
+    : summary.pairedAbbaActive
+      ? t('loopx.research.fidelity.samplingAbba')
+      : summary.pairedAbbaRequired
+        ? t('loopx.research.fidelity.samplingPendingAbba')
+        : t('loopx.research.fidelity.samplingSingle');
+  return (
+    <details className="goal-research-provenance goal-research-fidelity" data-testid="research-yardstick-fidelity">
+      <summary>
+        {t('loopx.research.fidelity.toggle', samplingLabel, summary.promotedPoints, summary.totalPoints)}
+      </summary>
+      <dl className="goal-research-provenance-grid">
+        <div>
+          <dt>{t('loopx.research.fidelity.holdoutLabel')}</dt>
+          <dd>{t('loopx.research.fidelity.holdoutValue', summary.sealedHoldoutCount, summary.externalPackCount)}</dd>
+        </div>
+        <div>
+          <dt>{t('loopx.research.fidelity.cliffLabel')}</dt>
+          <dd>
+            {summary.totalPoints === 0
+              ? (summary.pairedAbbaRequired
+                  ? t('loopx.research.fidelity.cliffUnmeasuredAbbaPlan')
+                  : t('loopx.research.fidelity.cliffUnmeasured'))
+              : (
+                  <>
+                    {summary.voidedDiagnosticCount > 0
+                      ? t('loopx.research.fidelity.cliffVoided', summary.voidedDiagnosticCount, summary.voidedDiagnosticRefs.join(', '))
+                      : t('loopx.research.fidelity.cliffClean')}
+                    {summary.plainUnpairedDiagnosticCount > 0
+                      ? ` · ${t('loopx.research.fidelity.unpairedDiagnostic', summary.plainUnpairedDiagnosticCount, summary.plainUnpairedDiagnosticRefs.join(', '))}`
+                      : ''}
+                    {summary.highJitterDiagnosticCount > 0
+                      ? ` · ${t('loopx.research.fidelity.highJitterDiagnostic', summary.highJitterDiagnosticCount, summary.highJitterDiagnosticRefs.join(', '))}`
+                      : ''}
+                  </>
+                )}
+          </dd>
+        </div>
+        <div>
+          <dt>{t('loopx.research.fidelity.checkpointLabel')}</dt>
+          <dd>
+            {summary.bestCandidateRef
+              ? (summary.branchingRecommended
+                  ? t('loopx.research.fidelity.checkpointBranching', summary.bestCandidateRef)
+                  : t('loopx.research.fidelity.checkpointReady', summary.bestCandidateRef))
+              : t('loopx.research.fidelity.checkpointNone')}
+          </dd>
+        </div>
+      </dl>
+    </details>
+  );
+}
+
+export function GoalResearch(props: Parameters<typeof ExploreResearch>[0] & { machineAvailable?: boolean; goal?: LoopxGoal }) {
+  const metricTree = props.goal?.acceptance?.goalId === props.goalId && props.goal.acceptance.contract?.acceptanceTree?.metrics.length
+    ? props.goal.acceptance.contract.acceptanceTree
+    : null;
+  return (
+    <>
+      {metricTree && (
+        <>
+          <AcceptanceTreeAdaptiveCard tree={metricTree} compact />
+          <ResearchYardstickFidelity tree={metricTree} />
+        </>
+      )}
+      <ExploreResearch
+        {...props}
+        secondaryAction={
+          props.machineAvailable === false
+            ? null
+            : <ResearchTurnCosts key={`${props.goalId}:${props.token ?? ""}`} token={props.token} goalId={props.goalId} />
+        }
+      />
+    </>
+  );
 }
