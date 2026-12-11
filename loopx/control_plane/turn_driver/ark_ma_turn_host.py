@@ -127,9 +127,6 @@ class ArkMaSubprocessClient:
         try:
             proc = subprocess.run(
                 argv,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
                 capture_output=True,
                 timeout=proc_timeout,
                 check=False,
@@ -139,11 +136,20 @@ class ArkMaSubprocessClient:
                 f"managed-agent CLI session create failed: {exc}",
                 failure_kind="executor_timeout" if isinstance(exc, subprocess.TimeoutExpired) else "contract_rejected",
             ) from exc
+        stderr_text = (proc.stderr or b"").decode("utf-8", errors="replace")
         if proc.returncode != 0:
-            detail = (proc.stderr or proc.stdout or "").strip()[:400]
+            stdout_diag = (proc.stdout or b"").decode("utf-8", errors="replace")
+            detail = (stderr_text or stdout_diag).strip()[:400]
             raise ArkMaClientError(f"managed-agent CLI session create returned {proc.returncode}: {detail}")
         try:
-            payload = json.loads(proc.stdout)
+            stdout_text = (proc.stdout or b"").decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ArkMaClientError(
+                f"managed-agent CLI session create returned non-UTF-8 stdout: {exc}",
+                failure_kind="contract_rejected",
+            ) from exc
+        try:
+            payload = json.loads(stdout_text)
         except ValueError as exc:
             raise ArkMaClientError(f"managed-agent CLI session create returned invalid JSON: {exc}") from exc
         if not isinstance(payload, dict):
@@ -178,9 +184,6 @@ class ArkMaSubprocessClient:
         try:
             proc = subprocess.run(
                 argv,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
                 capture_output=True,
                 timeout=proc_timeout,
                 check=False,
@@ -192,11 +195,20 @@ class ArkMaSubprocessClient:
             ) from exc
         except OSError as exc:
             raise ArkMaClientError(f"managed-agent CLI session events send failed: {exc}") from exc
+        stderr_text = (proc.stderr or b"").decode("utf-8", errors="replace")
         if proc.returncode != 0:
-            detail = (proc.stderr or proc.stdout or "").strip()[:400]
+            stdout_diag = (proc.stdout or b"").decode("utf-8", errors="replace")
+            detail = (stderr_text or stdout_diag).strip()[:400]
             raise ArkMaClientError(f"managed-agent CLI session events send returned {proc.returncode}: {detail}")
+        try:
+            stdout_text = (proc.stdout or b"").decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ArkMaClientError(
+                f"managed-agent CLI session events send returned non-UTF-8 stdout: {exc}",
+                failure_kind="contract_rejected",
+            ) from exc
         events: list[dict[str, Any]] = []
-        for raw_line in proc.stdout.splitlines():
+        for raw_line in stdout_text.splitlines():
             line = raw_line.strip()
             if not line:
                 continue
