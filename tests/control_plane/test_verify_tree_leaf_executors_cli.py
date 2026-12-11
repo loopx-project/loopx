@@ -81,15 +81,20 @@ def test_leaf_executor_cli_seal_verify_and_run_paired_abba_end_to_end(tmp_path: 
         # 3. Run auto-escalated paired_abba subprocess evaluation via CLI with seal bound.
         counter_file = tmp_path / "drift_counter.txt"
         counter_file.write_text("0", encoding="utf-8")
-        # Baseline has >1% jitter on probe (100 vs 104), then linear drift +3 per step;
-        # candidate improves by -10 relative to baseline at every step.
+        # Baseline has >1% jitter on probe (100 vs 104), then real monotonic wall-time
+        # linear drift (+20/sec) with asymmetric arm durations (A sleeps 120ms, B sleeps 10ms);
+        # candidate improves by -10 relative to baseline at every wall-clock timestamp.
         measure_script = (
-            "import json, pathlib, sys; "
+            "import json, pathlib, sys, time; "
             "role = sys.argv[1]; "
             f"p = pathlib.Path({str(counter_file)!r}); "
-            "n = int(p.read_text()); "
-            "p.write_text(str(n + 1)); "
-            "val = (100.0 if n == 0 else 104.0) if n < 2 else ((100.0 if role == 'A' else 90.0) + n * 3.0); "
+            "raw = p.read_text().strip().split(','); "
+            "n = int(raw[0]); "
+            "t0 = float(raw[1]) if len(raw) > 1 else time.monotonic(); "
+            "p.write_text(f'{n + 1},{t0}'); "
+            "time.sleep(0.12 if role == 'A' else 0.01); "
+            "elapsed = time.monotonic() - t0; "
+            "val = (100.0 if n == 0 else 104.0) if n < 2 else ((100.0 if role == 'A' else 90.0) + elapsed * 20.0); "
             "print(json.dumps({'latency_ms': val}))"
         )
         run_proc = _run_leaf_cli(
@@ -119,7 +124,8 @@ def test_leaf_executor_cli_seal_verify_and_run_paired_abba_end_to_end(tmp_path: 
         assert receipt["escalated_from_single_shot"] is True
         assert receipt["verdict"] == "improved"
         assert receipt["seal_verified"] is True
-        assert abs(receipt["signed_improvement"] - 10.0) < 1e-6
+        assert receipt["abba_summary"]["timestamps_comparable"] is True
+        assert abs(receipt["signed_improvement"] - 10.0) < 1.0
 
         # 4. Tamper with sealed directory -> verify-seal exits 1 with violations.
         sealed_root = Path(manifest["sealed_root"])
@@ -155,3 +161,61 @@ def test_leaf_executor_cli_rejects_malformed_inputs_with_exit_code_2(
     assert proc.returncode == 2
     out = json.loads(proc.stdout)
     assert out["ok"] is False
+
+
+@pytest.mark.parametrize("strategy", [None, "auto", "single_shot", "paired_abba"])
+def test_leaf_executor_cli_rejects_candidate_only_without_baseline(
+    strategy: str | None,
+) -> None:
+    payload: dict[str, object] = {
+        "higherIsBetter": True,
+        "candidateCommand": {
+            "argv": [sys.executable, "-c", "print(42.0)"],
+        },
+    }
+    if strategy is not None:
+        payload["strategy"] = strategy
+    proc = _run_leaf_cli("run-paired-abba", payload)
+    assert proc.returncode != 0
+    out = json.loads(proc.stdout)
+    assert out["ok"] is False
+    assert out.get("verdict") != "improved"
+
+
+@pytest.mark.parametrize(("sleep_a", "sleep_b"), [(0.12, 0.01), (0.01, 0.12)])
+def test_leaf_executor_cli_cancels_asymmetric_duration_linear_drift(
+    tmp_path: Path, sleep_a: float, sleep_b: float
+) -> None:
+    t0_file = tmp_path / "t0.txt"
+    # Pure linear wall-clock drift identical for both arms (true delta == 0).
+    drift_script = (
+        "import json, pathlib, sys, time; "
+        "delay = float(sys.argv[1]); "
+        f"p = pathlib.Path({str(t0_file)!r}); "
+        "t0 = float(p.read_text()) if p.exists() else time.monotonic(); "
+        "p.write_text(str(t0)); "
+        "time.sleep(delay); "
+        "print(json.dumps({'score': 100.0 + (time.monotonic() - t0) * 50.0}))"
+    )
+    proc = _run_leaf_cli(
+        "run-paired-abba",
+        {
+            "strategy": "paired_abba",
+            "higherIsBetter": True,
+            "rounds": 2,
+            "baselineCommand": {
+                "argv": [sys.executable, "-c", drift_script, str(sleep_a)],
+                "metricExtractor": {"kind": "json_field", "path": "score"},
+            },
+            "candidateCommand": {
+                "argv": [sys.executable, "-c", drift_script, str(sleep_b)],
+                "metricExtractor": {"kind": "json_field", "path": "score"},
+            },
+        },
+    )
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    receipt = json.loads(proc.stdout)
+    assert receipt["ok"] is False
+    assert receipt["verdict"] == "inconclusive_noise"
+    assert receipt["abba_summary"]["timestamps_comparable"] is True
+    assert abs(receipt["signed_improvement"]) < 1.5

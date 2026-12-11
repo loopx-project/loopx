@@ -223,24 +223,27 @@ test("paired_abba stays fast single_shot for deterministic metrics and auto-esca
 
   // 3. Noisy baseline (>1% jitter) auto-escalates to interleaved [A, B, B, A] and cancels linear thermal drift!
   const callOrder: string[] = [];
-  let step = 0;
+  let simClock = 0;
   const probeSamples = [100.0, 103.5]; // 3.44% jitter > 1% threshold
   let probeIdx = 0;
   const driftedReceipt = await runAdaptivePairedLeaf({
     strategy: "auto",
     higherIsBetter: false, // lower latency is better
     rounds: 3,
+    nowMs: () => simClock,
     measureBaseline: async () => {
+      simClock += 1;
       if (probeIdx < probeSamples.length) {
         return probeSamples[probeIdx++]!;
       }
       callOrder.push("A");
-      const linearDrift = step++ * 4.0; // Huge +4ms/step linear thermal drift!
+      const linearDrift = simClock * 4.0; // Huge +4ms/ms linear thermal drift!
       return 100.0 + linearDrift;
     },
     measureCandidate: async () => {
+      simClock += 1;
       callOrder.push("B");
-      const linearDrift = step++ * 4.0;
+      const linearDrift = simClock * 4.0;
       return 92.0 + linearDrift; // True -8ms improvement completely masked without ABBA!
     },
   });
@@ -251,20 +254,182 @@ test("paired_abba stays fast single_shot for deterministic metrics and auto-esca
   assert.equal(driftedReceipt.verdict, "improved");
   assert.equal(driftedReceipt.ok, true);
   assert.ok(driftedReceipt.abba_summary !== null);
+  assert.equal(driftedReceipt.abba_summary.timestamps_comparable, true);
   for (const r of driftedReceipt.abba_summary.rounds) {
     assert.ok(Math.abs(r.signed_improvement - 8.0) < 1e-9, `linear drift must cancel identically: got ${r.signed_improvement}`);
   }
 
   // 4. Zero-signal alternating noise returns inconclusive_noise (never false-positive improvement).
   let noiseStep = 0;
+  let noiseClock = 0;
   const noiseDeltas = [1.5, -1.2, 0.9, -1.4];
   const noisySummary = await runPairedAbbaRounds({
     higherIsBetter: true,
     rounds: 2,
-    measureBaseline: async () => 100 + noiseDeltas[noiseStep++ % noiseDeltas.length]!,
-    measureCandidate: async () => 100 + noiseDeltas[noiseStep++ % noiseDeltas.length]!,
+    nowMs: () => noiseClock,
+    measureBaseline: async () => {
+      noiseClock += 1;
+      return 100 + noiseDeltas[noiseStep++ % noiseDeltas.length]!;
+    },
+    measureCandidate: async () => {
+      noiseClock += 1;
+      return 100 + noiseDeltas[noiseStep++ % noiseDeltas.length]!;
+    },
   });
   assert.equal(noisySummary.verdict, "inconclusive_noise");
+});
+
+test("paired_abba cancels pure linear time drift identically under both equal and asymmetric arm durations", async () => {
+  const runLinearDriftCase = async (durA: number, durB: number, trueDelta: number) => {
+    let clock = 0;
+    const summary = await runPairedAbbaRounds({
+      higherIsBetter: true,
+      rounds: 2,
+      nowMs: () => clock,
+      measureBaseline: async () => {
+        clock += durA;
+        return 100 + clock;
+      },
+      measureCandidate: async () => {
+        clock += durB;
+        return 100 + clock + trueDelta;
+      },
+    });
+    return summary;
+  };
+
+  // 1. Equal durations (durA=1, durB=1), zero true effect -> ~0 delta, inconclusive_noise.
+  const equalDrift = await runLinearDriftCase(1, 1, 0);
+  assert.equal(equalDrift.timestamps_comparable, true);
+  assert.ok(Math.abs(equalDrift.mean_improvement) < 1e-9, `expected ~0 delta, got ${equalDrift.mean_improvement}`);
+  assert.equal(equalDrift.verdict, "inconclusive_noise");
+
+  // 2. Asymmetric durations (durA=12, durB=1), zero true effect -> ~0 delta, NOT regressed!
+  const slowADrift = await runLinearDriftCase(12, 1, 0);
+  assert.equal(slowADrift.timestamps_comparable, true);
+  assert.ok(Math.abs(slowADrift.mean_improvement) < 1e-9, `expected ~0 delta, got ${slowADrift.mean_improvement}`);
+  assert.equal(slowADrift.verdict, "inconclusive_noise");
+
+  // 3. Swapped asymmetric durations (durA=1, durB=12), zero true effect -> ~0 delta, NOT improved!
+  const slowBDrift = await runLinearDriftCase(1, 12, 0);
+  assert.equal(slowBDrift.timestamps_comparable, true);
+  assert.ok(Math.abs(slowBDrift.mean_improvement) < 1e-9, `expected ~0 delta, got ${slowBDrift.mean_improvement}`);
+  assert.equal(slowBDrift.verdict, "inconclusive_noise");
+
+  // 4. Adaptive auto mode with asymmetric durations (durA=1, durB=12) also auto-escalates & cancels drift.
+  let autoClock = 0;
+  const autoSlowB = await runAdaptivePairedLeaf({
+    strategy: "auto",
+    higherIsBetter: true,
+    rounds: 2,
+    nowMs: () => autoClock,
+    measureBaseline: async () => {
+      autoClock += 1;
+      return 100 + autoClock;
+    },
+    measureCandidate: async () => {
+      autoClock += 12;
+      return 100 + autoClock;
+    },
+  });
+  assert.equal(autoSlowB.executed_strategy, "paired_abba");
+  assert.equal(autoSlowB.verdict, "inconclusive_noise");
+  assert.equal(autoSlowB.ok, false);
+  assert.ok(Math.abs(autoSlowB.signed_improvement ?? 1) < 1e-9);
+
+  // 5. Real constant effect delta=+10 on top of linear drift 100+t with asymmetric durations (durA=12, durB=1).
+  const realEffect = await runLinearDriftCase(12, 1, 10);
+  assert.equal(realEffect.timestamps_comparable, true);
+  assert.ok(
+    Math.abs(realEffect.mean_improvement - 10) < 1e-9,
+    `expected +10 delta, got ${realEffect.mean_improvement}`,
+  );
+  assert.equal(realEffect.verdict, "improved");
+
+  // 6. Midpoint and start timestamp anchors also cancel linear drift under asymmetric durations.
+  let midClock = 0;
+  const midSummary = await runPairedAbbaRounds({
+    higherIsBetter: true,
+    rounds: 2,
+    nowMs: () => midClock,
+    sampleTimestampAnchor: "midpoint",
+    measureBaseline: async () => {
+      const start = midClock;
+      midClock += 12;
+      return 100 + (start + midClock) / 2;
+    },
+    measureCandidate: async () => {
+      const start = midClock;
+      midClock += 1;
+      return 100 + (start + midClock) / 2;
+    },
+  });
+  assert.ok(Math.abs(midSummary.mean_improvement) < 1e-9);
+  assert.equal(midSummary.verdict, "inconclusive_noise");
+
+  let startClock = 0;
+  const startSummary = await runPairedAbbaRounds({
+    higherIsBetter: true,
+    rounds: 2,
+    nowMs: () => startClock,
+    sampleTimestampAnchor: "start",
+    measureBaseline: async () => {
+      const start = startClock;
+      startClock += 12;
+      return 100 + start;
+    },
+    measureCandidate: async () => {
+      const start = startClock;
+      startClock += 1;
+      return 100 + start;
+    },
+  });
+  assert.ok(Math.abs(startSummary.mean_improvement) < 1e-9);
+  assert.equal(startSummary.verdict, "inconclusive_noise");
+});
+
+test("paired_abba handles degenerate equal timestamps cleanly and fails closed on non-monotonic timestamps", async () => {
+  // Equal timestamps (frozen clock): falls back to plain difference cleanly.
+  const frozenImproved = await runPairedAbbaRounds({
+    higherIsBetter: true,
+    rounds: 2,
+    nowMs: () => 42,
+    measureBaseline: async () => 100,
+    measureCandidate: async () => 110,
+  });
+  assert.equal(frozenImproved.timestamps_comparable, true);
+  assert.equal(frozenImproved.mean_improvement, 10);
+  assert.equal(frozenImproved.verdict, "improved");
+
+  // Non-monotonic clock (jumps backwards): fails closed to inconclusive_noise.
+  const backwardsTicks = [10, 20, 20, 15, 15, 25, 25, 30];
+  let idx = 0;
+  const nonMonotonic = await runPairedAbbaRounds({
+    higherIsBetter: true,
+    rounds: 1,
+    nowMs: () => backwardsTicks[idx++] ?? 30,
+    measureBaseline: async () => 100,
+    measureCandidate: async () => 120,
+  });
+  assert.equal(nonMonotonic.timestamps_comparable, false);
+  assert.ok(nonMonotonic.incomparability_reason !== null);
+  assert.equal(nonMonotonic.verdict, "inconclusive_noise");
+});
+
+test("runAdaptivePairedLeaf never marks candidate-only measurements without a baseline as improved", async () => {
+  for (const strategy of ["auto", "single_shot"] as const) {
+    const receipt = await runAdaptivePairedLeaf({
+      strategy,
+      higherIsBetter: true,
+      measureCandidate: async () => 42,
+    });
+    assert.equal(receipt.baseline_value, null);
+    assert.equal(receipt.signed_improvement, null);
+    assert.equal(receipt.relative_improvement, null);
+    assert.equal(receipt.verdict, "inconclusive_noise");
+    assert.equal(receipt.ok, false);
+    assert.ok(receipt.escalation_reason?.includes("baseline_missing"));
+  }
 });
 
 test("paired_abba subprocess command sampler extracts metrics and enforces pre/post out_of_tree_seal", async () => {

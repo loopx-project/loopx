@@ -77,9 +77,12 @@ export {
   type ExecutedLeafStrategy,
   type LeafExecutionStrategy,
   type MetricExtractorSpec,
+  type MonotonicClockMs,
   type PairedAbbaRound,
   type PairedAbbaSummary,
   type PairedAbbaVerdict,
+  type RoundSampleTimings,
+  type SampleTimestampAnchor,
   type VarianceProbeResult as PairedAbbaVarianceProbeResult,
 } from "./paired_abba.ts";
 

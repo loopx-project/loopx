@@ -20,6 +20,7 @@ import {
 import {
   type CommandMeasurementSpec,
   type LeafExecutionStrategy,
+  type SampleTimestampAnchor,
   createCommandMetricSampler,
   runAdaptivePairedLeaf,
 } from "./paired_abba.ts";
@@ -121,11 +122,29 @@ async function main(): Promise<void> {
       writeError("invalid_paired_abba_input", "Expected boolean 'higherIsBetter'", 2);
       return;
     }
+    if (input.baselineCommand === undefined || input.baselineCommand === null) {
+      writeError(
+        "invalid_paired_abba_input",
+        "Comparative run-paired-abba requires 'baselineCommand'",
+        2,
+      );
+      return;
+    }
+    if (
+      input.sampleTimestampAnchor !== undefined &&
+      input.sampleTimestampAnchor !== "completion" &&
+      input.sampleTimestampAnchor !== "midpoint" &&
+      input.sampleTimestampAnchor !== "start"
+    ) {
+      writeError(
+        "invalid_paired_abba_input",
+        "Expected 'sampleTimestampAnchor' to be 'completion', 'midpoint', or 'start'",
+        2,
+      );
+      return;
+    }
     const candidateSpec = parseCommandSpec(input.candidateCommand, "candidateCommand");
-    const baselineSpec =
-      input.baselineCommand !== undefined
-        ? parseCommandSpec(input.baselineCommand, "baselineCommand")
-        : undefined;
+    const baselineSpec = parseCommandSpec(input.baselineCommand, "baselineCommand");
 
     const sealedHoldout = isRecord(input.sealedHoldout) && isRecord(input.sealedHoldout.manifest)
       ? {
@@ -140,13 +159,16 @@ async function main(): Promise<void> {
       strategy: input.strategy as LeafExecutionStrategy | undefined,
       higherIsBetter: input.higherIsBetter,
       measureCandidate: createCommandMetricSampler(candidateSpec),
-      ...(baselineSpec ? { measureBaseline: createCommandMetricSampler(baselineSpec) } : {}),
+      measureBaseline: createCommandMetricSampler(baselineSpec),
       ...(typeof input.varianceThreshold === "number"
         ? { varianceThreshold: input.varianceThreshold }
         : {}),
       ...(typeof input.rounds === "number" ? { rounds: input.rounds } : {}),
       ...(typeof input.minSignalToNoise === "number"
         ? { minSignalToNoise: input.minSignalToNoise }
+        : {}),
+      ...(input.sampleTimestampAnchor !== undefined
+        ? { sampleTimestampAnchor: input.sampleTimestampAnchor as SampleTimestampAnchor }
         : {}),
       ...(sealedHoldout ? { sealedHoldout } : {}),
     });

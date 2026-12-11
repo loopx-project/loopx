@@ -8,13 +8,16 @@
  * threshold (default 1%) or swamps a single-shot improvement delta.
  *
  * Interleaving `[A, B, B, A]` cancels linear thermal / background-load drift identically
- * within every round (`(B1 + B2)/2 - (A1 + A2)/2`), emitting truthful `requested_strategy`
- * vs `executed_strategy` receipts, round-level paired deltas, and a confidence verdict
- * (`improved` | `regressed` | `inconclusive_noise`). Optionally enforces pre- and
- * post-execution `out_of_tree_seal` holdout integrity.
+ * within every round by recording monotonic sample timestamps and interpolating the outer
+ * baseline bracket `(A1, t_A1) -- (A2, t_A2)` onto each candidate sample timestamp `(t_B1, t_B2)`,
+ * eliminating duration-asymmetry bias when A and B take different wall-clock durations.
+ * Emits truthful `requested_strategy` vs `executed_strategy` receipts, round-level paired deltas,
+ * and a confidence verdict (`improved` | `regressed` | `inconclusive_noise`). Optionally enforces
+ * pre- and post-execution `out_of_tree_seal` holdout integrity.
  */
 
 import { execFile } from "node:child_process";
+import { performance } from "node:perf_hooks";
 import { promisify } from "node:util";
 import {
   type OutOfTreeSealManifest,
@@ -37,6 +40,16 @@ export type ExecutedLeafStrategy = (typeof EXECUTED_LEAF_STRATEGIES)[number];
 
 export const PAIRED_ABBA_VERDICTS = ["improved", "regressed", "inconclusive_noise"] as const;
 export type PairedAbbaVerdict = (typeof PAIRED_ABBA_VERDICTS)[number];
+
+export type MonotonicClockMs = () => number;
+export type SampleTimestampAnchor = "completion" | "midpoint" | "start";
+
+export interface RoundSampleTimings {
+  readonly a1: number;
+  readonly b1: number;
+  readonly b2: number;
+  readonly a2: number;
+}
 
 export type MetricExtractorSpec =
   | { readonly kind: "json_field"; readonly path: string }
@@ -68,22 +81,31 @@ export interface PairedAbbaRound {
   readonly b2: number;
   readonly a2: number;
   readonly mean_a: number;
+  /** Baseline value linearly interpolated to the candidate sample timestamps `(t_B1, t_B2)`. */
+  readonly aligned_mean_a: number;
   readonly mean_b: number;
-  /** Signed improvement (`higherIsBetter ? mean_b - mean_a : mean_a - mean_b`). */
+  readonly timestamps_ms: RoundSampleTimings;
+  readonly durations_ms: RoundSampleTimings;
+  readonly timestamps_comparable: boolean;
+  /** Time-aligned signed improvement (`higherIsBetter ? mean_b - aligned_mean_a : aligned_mean_a - mean_b`). */
   readonly signed_improvement: number;
 }
 
 export interface PairedAbbaSummary {
   readonly rounds: readonly PairedAbbaRound[];
   readonly mean_a: number;
+  /** Mean time-aligned baseline reference across rounds at candidate sample timestamps. */
+  readonly aligned_mean_a: number;
   readonly mean_b: number;
-  /** Mean signed improvement across all rounds (> 0 means candidate improved over baseline). */
+  /** Mean time-aligned signed improvement across all rounds (> 0 means candidate improved over baseline). */
   readonly mean_improvement: number;
   readonly relative_improvement: number;
   readonly round_stddev: number;
   readonly confidence_margin: number;
   readonly pooled_relative_variance: number;
   readonly all_rounds_agree_direction: boolean;
+  readonly timestamps_comparable: boolean;
+  readonly incomparability_reason: string | null;
   readonly verdict: PairedAbbaVerdict;
 }
 
@@ -96,6 +118,10 @@ export interface AdaptivePairedLeafOptions {
   readonly rounds?: number;
   /** Minimum signal-to-noise ratio required before declaring a confident verdict (default 1.5). */
   readonly minSignalToNoise?: number;
+  /** Injectable monotonic clock in milliseconds (defaults to `performance.now()`). */
+  readonly nowMs?: MonotonicClockMs;
+  /** Reference timestamp within each sample window used for linear drift alignment (default `"completion"`). */
+  readonly sampleTimestampAnchor?: SampleTimestampAnchor;
   /** Optional Turn-0 out-of-tree seal verified before AND after execution. */
   readonly sealedHoldout?: {
     readonly manifest: OutOfTreeSealManifest;
@@ -250,6 +276,98 @@ function tCritical95(df: number): number {
   return 2.093;
 }
 
+function defaultNowMs(): number {
+  return performance.now();
+}
+
+function anchorTimestampMs(
+  startMs: number,
+  endMs: number,
+  anchor: SampleTimestampAnchor,
+): number {
+  if (anchor === "start") return startMs;
+  if (anchor === "midpoint") return (startMs + endMs) / 2;
+  return endMs;
+}
+
+interface TimedSample {
+  readonly value: number;
+  readonly startMs: number;
+  readonly endMs: number;
+  readonly sampleMs: number;
+  readonly durationMs: number;
+}
+
+async function measureTimedSample(
+  measure: () => Promise<number>,
+  label: string,
+  nowMs: MonotonicClockMs,
+  anchor: SampleTimestampAnchor,
+): Promise<TimedSample> {
+  const startMs = nowMs();
+  const value = assertFiniteSample(await measure(), label);
+  const endMs = nowMs();
+  const sampleMs = anchorTimestampMs(startMs, endMs, anchor);
+  return {
+    value,
+    startMs,
+    endMs,
+    sampleMs,
+    durationMs: endMs - startMs,
+  };
+}
+
+function areSequentialSamplesMonotonic(samples: readonly TimedSample[]): boolean {
+  for (let i = 0; i < samples.length; i++) {
+    const cur = samples[i]!;
+    if (
+      typeof cur.startMs !== "number" ||
+      typeof cur.endMs !== "number" ||
+      typeof cur.sampleMs !== "number" ||
+      !Number.isFinite(cur.startMs) ||
+      !Number.isFinite(cur.endMs) ||
+      !Number.isFinite(cur.sampleMs) ||
+      cur.endMs < cur.startMs
+    ) {
+      return false;
+    }
+    if (i > 0) {
+      const prev = samples[i - 1]!;
+      if (cur.startMs < prev.endMs || cur.sampleMs < prev.sampleMs) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+async function probeBaselineVarianceTimed(
+  measureBaseline: () => Promise<number>,
+  varianceThreshold: number,
+  nowMs: MonotonicClockMs,
+  anchor: SampleTimestampAnchor,
+): Promise<{ readonly probe: VarianceProbeResult; readonly samples: readonly [TimedSample, TimedSample] }> {
+  if (!Number.isFinite(varianceThreshold) || varianceThreshold < 0) {
+    throw new Error("varianceThreshold must be a non-negative finite number");
+  }
+  const t1 = await measureTimedSample(measureBaseline, "baseline variance probe #1", nowMs, anchor);
+  const t2 = await measureTimedSample(measureBaseline, "baseline variance probe #2", nowMs, anchor);
+  const mean = (t1.value + t2.value) / 2;
+  const relativeSpread = Math.abs(t1.value - t2.value) / relativeDenominator(mean);
+  const exceeded = relativeSpread > varianceThreshold;
+  return {
+    samples: [t1, t2],
+    probe: {
+      samples: [t1.value, t2.value],
+      mean,
+      relative_spread: relativeSpread,
+      variance_threshold: varianceThreshold,
+      exceeded_threshold: exceeded,
+      recommended_strategy: exceeded ? "paired_abba" : "single_shot",
+    },
+  };
+}
+
 /**
  * Dual Turn-0 variance probe on the baseline evaluator. Escalates to `paired_abba`
  * whenever relative spread `|s1 - s2| / max(|mean|, 1e-12)` exceeds `varianceThreshold`.
@@ -257,28 +375,23 @@ function tCritical95(df: number): number {
 export async function probeBaselineVariance(
   measureBaseline: () => Promise<number>,
   varianceThreshold = DEFAULT_PAIRED_ABBA_VARIANCE_THRESHOLD,
+  options?: {
+    readonly nowMs?: MonotonicClockMs;
+    readonly sampleTimestampAnchor?: SampleTimestampAnchor;
+  },
 ): Promise<VarianceProbeResult> {
-  if (!Number.isFinite(varianceThreshold) || varianceThreshold < 0) {
-    throw new Error("varianceThreshold must be a non-negative finite number");
-  }
-  const s1 = assertFiniteSample(await measureBaseline(), "baseline variance probe #1");
-  const s2 = assertFiniteSample(await measureBaseline(), "baseline variance probe #2");
-  const mean = (s1 + s2) / 2;
-  const relativeSpread = Math.abs(s1 - s2) / relativeDenominator(mean);
-  const exceeded = relativeSpread > varianceThreshold;
-  return {
-    samples: [s1, s2],
-    mean,
-    relative_spread: relativeSpread,
-    variance_threshold: varianceThreshold,
-    exceeded_threshold: exceeded,
-    recommended_strategy: exceeded ? "paired_abba" : "single_shot",
-  };
+  const { probe } = await probeBaselineVarianceTimed(
+    measureBaseline,
+    varianceThreshold,
+    options?.nowMs ?? defaultNowMs,
+    options?.sampleTimestampAnchor ?? "completion",
+  );
+  return probe;
 }
 
 /**
  * Executes `rounds` interleaved same-environment `[A, B, B, A]` rounds and computes
- * drift-cancelled paired deltas and a conservative confidence verdict.
+ * time-aligned, linear-drift-cancelled paired deltas and a conservative confidence verdict.
  */
 export async function runPairedAbbaRounds(options: {
   readonly measureBaseline: () => Promise<number>;
@@ -286,6 +399,8 @@ export async function runPairedAbbaRounds(options: {
   readonly higherIsBetter: boolean;
   readonly rounds?: number;
   readonly minSignalToNoise?: number;
+  readonly nowMs?: MonotonicClockMs;
+  readonly sampleTimestampAnchor?: SampleTimestampAnchor;
 }): Promise<PairedAbbaSummary> {
   const roundCount = options.rounds ?? DEFAULT_PAIRED_ABBA_ROUNDS;
   if (!Number.isInteger(roundCount) || roundCount < 1 || roundCount > MAX_PAIRED_ABBA_ROUNDS) {
@@ -295,24 +410,68 @@ export async function runPairedAbbaRounds(options: {
   if (!Number.isFinite(minSnr) || minSnr < 0) {
     throw new Error("minSignalToNoise must be a non-negative finite number");
   }
+  const nowMs = options.nowMs ?? defaultNowMs;
+  const anchor = options.sampleTimestampAnchor ?? "completion";
 
   const rounds: PairedAbbaRound[] = [];
   const allA: number[] = [];
+  const allAlignedA: number[] = [];
   const allB: number[] = [];
   const signedDeltas: number[] = [];
+  const withinRoundNoises: number[] = [];
+  let allTimestampsComparable = true;
 
   for (let i = 0; i < roundCount; i++) {
-    const a1 = assertFiniteSample(await options.measureBaseline(), `ABBA round ${i + 1} A1`);
-    const b1 = assertFiniteSample(await options.measureCandidate(), `ABBA round ${i + 1} B1`);
-    const b2 = assertFiniteSample(await options.measureCandidate(), `ABBA round ${i + 1} B2`);
-    const a2 = assertFiniteSample(await options.measureBaseline(), `ABBA round ${i + 1} A2`);
+    const sA1 = await measureTimedSample(options.measureBaseline, `ABBA round ${i + 1} A1`, nowMs, anchor);
+    const sB1 = await measureTimedSample(options.measureCandidate, `ABBA round ${i + 1} B1`, nowMs, anchor);
+    const sB2 = await measureTimedSample(options.measureCandidate, `ABBA round ${i + 1} B2`, nowMs, anchor);
+    const sA2 = await measureTimedSample(options.measureBaseline, `ABBA round ${i + 1} A2`, nowMs, anchor);
+
+    const a1 = sA1.value;
+    const b1 = sB1.value;
+    const b2 = sB2.value;
+    const a2 = sA2.value;
     const meanA = (a1 + a2) / 2;
     const meanB = (b1 + b2) / 2;
-    const rawDelta = meanB - meanA;
+
+    const roundComparable = areSequentialSamplesMonotonic([sA1, sB1, sB2, sA2]);
+    if (!roundComparable) {
+      allTimestampsComparable = false;
+    }
+
+    let alignedMeanA: number;
+    let rawDelta: number;
+    let roundWithinNoise: number;
+
+    if (roundComparable && sA2.sampleMs > sA1.sampleMs) {
+      // Linearly interpolate the outer baseline bracket (A1, t_A1) -- (A2, t_A2) to each
+      // candidate sample timestamp (t_B1, t_B2), cancelling pure linear time drift identically
+      // regardless of duration asymmetry between A and B.
+      const spanA = sA2.sampleMs - sA1.sampleMs;
+      const w1 = (sB1.sampleMs - sA1.sampleMs) / spanA;
+      const w2 = (sB2.sampleMs - sA1.sampleMs) / spanA;
+      const aHat1 = a1 + (a2 - a1) * w1;
+      const aHat2 = a1 + (a2 - a1) * w2;
+      alignedMeanA = (aHat1 + aHat2) / 2;
+      const d1 = b1 - aHat1;
+      const d2 = b2 - aHat2;
+      rawDelta = (d1 + d2) / 2;
+      roundWithinNoise = Math.abs(d2 - d1) / Math.SQRT2;
+    } else {
+      // Degenerate zero-span equal timestamps (t_A1 == t_B1 == t_B2 == t_A2) or invalid clock:
+      // fall back to plain equal-weight difference, treating any intra-arm spread as pure noise.
+      alignedMeanA = meanA;
+      rawDelta = meanB - meanA;
+      roundWithinNoise = Math.max(Math.abs(b2 - b1), Math.abs(a2 - a1)) / Math.SQRT2;
+    }
+
     const signedImprovement = options.higherIsBetter ? rawDelta : -rawDelta;
     allA.push(a1, a2);
+    allAlignedA.push(alignedMeanA);
     allB.push(b1, b2);
     signedDeltas.push(signedImprovement);
+    withinRoundNoises.push(roundWithinNoise);
+
     rounds.push({
       round_index: i,
       order: ["A", "B", "B", "A"],
@@ -321,21 +480,36 @@ export async function runPairedAbbaRounds(options: {
       b2,
       a2,
       mean_a: meanA,
+      aligned_mean_a: alignedMeanA,
       mean_b: meanB,
+      timestamps_ms: {
+        a1: sA1.sampleMs,
+        b1: sB1.sampleMs,
+        b2: sB2.sampleMs,
+        a2: sA2.sampleMs,
+      },
+      durations_ms: {
+        a1: sA1.durationMs,
+        b1: sB1.durationMs,
+        b2: sB2.durationMs,
+        a2: sA2.durationMs,
+      },
+      timestamps_comparable: roundComparable,
       signed_improvement: signedImprovement,
     });
   }
 
   const meanA = allA.reduce((acc, v) => acc + v, 0) / allA.length;
+  const alignedMeanA = allAlignedA.reduce((acc, v) => acc + v, 0) / allAlignedA.length;
   const meanB = allB.reduce((acc, v) => acc + v, 0) / allB.length;
   const meanImprovement = signedDeltas.reduce((acc, v) => acc + v, 0) / signedDeltas.length;
-  const denom = relativeDenominator(meanA);
+  const denom = relativeDenominator(alignedMeanA);
   const relativeImprovement = meanImprovement / denom;
   const roundStddev = sampleStddev(signedDeltas);
 
-  // Within-pair symmetric spread estimates uncancelled non-linear jitter inside each ABBA block.
+  // Time-aligned within-pair residual estimates uncancelled non-linear / random jitter inside each ABBA block.
   const withinPairNoise =
-    rounds.reduce((acc, r) => acc + Math.abs((r.b1 - r.b2) - (r.a1 - r.a2)) / 2, 0) / rounds.length;
+    withinRoundNoises.reduce((acc, v) => acc + v, 0) / withinRoundNoises.length;
   const pooledRelativeVariance = Math.max(roundStddev, withinPairNoise) / denom;
 
   let confidenceMargin: number;
@@ -349,9 +523,14 @@ export async function runPairedAbbaRounds(options: {
   const positiveRounds = signedDeltas.filter((d) => d > 0).length;
   const negativeRounds = signedDeltas.filter((d) => d < 0).length;
   const allAgree = positiveRounds === roundCount || negativeRounds === roundCount;
+  const incomparabilityReason = allTimestampsComparable
+    ? null
+    : "non_monotonic_or_invalid_sample_timestamps";
 
   let verdict: PairedAbbaVerdict;
-  if (Math.abs(meanImprovement) <= 1e-12) {
+  if (!allTimestampsComparable) {
+    verdict = "inconclusive_noise";
+  } else if (Math.abs(meanImprovement) <= 1e-12) {
     verdict = "inconclusive_noise";
   } else if (
     meanImprovement > 0 &&
@@ -372,6 +551,7 @@ export async function runPairedAbbaRounds(options: {
   return {
     rounds,
     mean_a: meanA,
+    aligned_mean_a: alignedMeanA,
     mean_b: meanB,
     mean_improvement: meanImprovement,
     relative_improvement: relativeImprovement,
@@ -379,6 +559,8 @@ export async function runPairedAbbaRounds(options: {
     confidence_margin: confidenceMargin,
     pooled_relative_variance: pooledRelativeVariance,
     all_rounds_agree_direction: allAgree,
+    timestamps_comparable: allTimestampsComparable,
+    incomparability_reason: incomparabilityReason,
     verdict,
   };
 }
@@ -396,6 +578,8 @@ export async function runAdaptivePairedLeaf(
   }
   const varianceThreshold = options.varianceThreshold ?? DEFAULT_PAIRED_ABBA_VARIANCE_THRESHOLD;
   const minSnr = options.minSignalToNoise ?? 1.5;
+  const nowMs = options.nowMs ?? defaultNowMs;
+  const anchor = options.sampleTimestampAnchor ?? "completion";
 
   if (options.sealedHoldout) {
     const pre = verifyOutOfTreeSeal(options.sealedHoldout.manifest, {
@@ -428,9 +612,11 @@ export async function runAdaptivePairedLeaf(
       higherIsBetter: options.higherIsBetter,
       rounds: options.rounds,
       minSignalToNoise: minSnr,
+      nowMs,
+      sampleTimestampAnchor: anchor,
     });
     candidateValue = abbaSummary.mean_b;
-    baselineValue = abbaSummary.mean_a;
+    baselineValue = abbaSummary.aligned_mean_a;
     signedImprovement = abbaSummary.mean_improvement;
     relativeImprovement = abbaSummary.relative_improvement;
     verdict = abbaSummary.verdict;
@@ -451,12 +637,20 @@ export async function runAdaptivePairedLeaf(
             ? "improved"
             : "regressed";
     } else {
-      verdict = "improved";
+      // Never certify an uncompared standalone measurement as "improved".
+      escalationReason = "baseline_missing: cannot adjudicate improvement without measureBaseline";
+      verdict = "inconclusive_noise";
     }
   } else {
     // Auto-escalated mode: probe baseline jitter when baseline is supplied.
     if (options.measureBaseline) {
-      varianceProbe = await probeBaselineVariance(options.measureBaseline, varianceThreshold);
+      const timedProbe = await probeBaselineVarianceTimed(
+        options.measureBaseline,
+        varianceThreshold,
+        nowMs,
+        anchor,
+      );
+      varianceProbe = timedProbe.probe;
       if (varianceProbe.exceeded_threshold) {
         executedStrategy = "paired_abba";
         escalatedFromSingleShot = true;
@@ -467,38 +661,60 @@ export async function runAdaptivePairedLeaf(
           higherIsBetter: options.higherIsBetter,
           rounds: options.rounds,
           minSignalToNoise: minSnr,
+          nowMs,
+          sampleTimestampAnchor: anchor,
         });
         candidateValue = abbaSummary.mean_b;
-        baselineValue = abbaSummary.mean_a;
+        baselineValue = abbaSummary.aligned_mean_a;
         signedImprovement = abbaSummary.mean_improvement;
         relativeImprovement = abbaSummary.relative_improvement;
         verdict = abbaSummary.verdict;
       } else {
         // Low baseline jitter: try fast single-shot candidate first; if delta sits inside
-        // observed baseline jitter noise floor, auto-escalate to paired_abba!
-        const singleCandidate = assertFiniteSample(
-          await options.measureCandidate(),
+        // observed baseline jitter OR drift projected across elapsed time, auto-escalate to paired_abba!
+        const singleCandidateSample = await measureTimedSample(
+          options.measureCandidate,
           "auto single_shot candidate",
+          nowMs,
+          anchor,
         );
+        const singleCandidate = singleCandidateSample.value;
         const rawDelta = singleCandidate - varianceProbe.mean;
         const singleSigned = options.higherIsBetter ? rawDelta : -rawDelta;
-        const singleRelative = Math.abs(singleSigned) / relativeDenominator(varianceProbe.mean);
+        const probeDenom = relativeDenominator(varianceProbe.mean);
+        const singleRelative = Math.abs(singleSigned) / probeDenom;
+
+        const [p1, p2] = timedProbe.samples;
+        const probeTimingValid = areSequentialSamplesMonotonic([p1, p2, singleCandidateSample]);
+        let projectedRelativeDrift = 0;
+        if (probeTimingValid && p2.sampleMs > p1.sampleMs) {
+          const driftRatePerMs = Math.abs(p2.value - p1.value) / (p2.sampleMs - p1.sampleMs);
+          const probeMidMs = (p1.sampleMs + p2.sampleMs) / 2;
+          const elapsedMs = Math.max(0, singleCandidateSample.sampleMs - probeMidMs);
+          projectedRelativeDrift = (driftRatePerMs * elapsedMs) / probeDenom;
+        }
+        const effectiveNoiseFloor = Math.max(varianceProbe.relative_spread, projectedRelativeDrift);
+
         if (
-          varianceProbe.relative_spread > 0 &&
-          singleRelative <= varianceProbe.relative_spread * minSnr
+          !probeTimingValid ||
+          (effectiveNoiseFloor > 0 && singleRelative <= effectiveNoiseFloor * minSnr)
         ) {
           executedStrategy = "paired_abba";
           escalatedFromSingleShot = true;
-          escalationReason = `single_shot_delta (${singleRelative.toFixed(4)}) within baseline jitter noise floor (${(varianceProbe.relative_spread * minSnr).toFixed(4)})`;
+          escalationReason = !probeTimingValid
+            ? "non_monotonic_probe_timestamps"
+            : `single_shot_delta (${singleRelative.toFixed(4)}) within baseline jitter/drift floor (${(effectiveNoiseFloor * minSnr).toFixed(4)})`;
           abbaSummary = await runPairedAbbaRounds({
             measureBaseline: options.measureBaseline,
             measureCandidate: options.measureCandidate,
             higherIsBetter: options.higherIsBetter,
             rounds: options.rounds,
             minSignalToNoise: minSnr,
+            nowMs,
+            sampleTimestampAnchor: anchor,
           });
           candidateValue = abbaSummary.mean_b;
-          baselineValue = abbaSummary.mean_a;
+          baselineValue = abbaSummary.aligned_mean_a;
           signedImprovement = abbaSummary.mean_improvement;
           relativeImprovement = abbaSummary.relative_improvement;
           verdict = abbaSummary.verdict;
@@ -507,7 +723,7 @@ export async function runAdaptivePairedLeaf(
           candidateValue = singleCandidate;
           baselineValue = varianceProbe.mean;
           signedImprovement = singleSigned;
-          relativeImprovement = singleSigned / relativeDenominator(varianceProbe.mean);
+          relativeImprovement = singleSigned / probeDenom;
           verdict =
             Math.abs(singleSigned) <= 1e-12
               ? "inconclusive_noise"
@@ -517,12 +733,14 @@ export async function runAdaptivePairedLeaf(
         }
       }
     } else {
+      // Never certify an uncompared standalone measurement as "improved".
       executedStrategy = "single_shot";
       candidateValue = assertFiniteSample(
         await options.measureCandidate(),
         "auto single_shot candidate",
       );
-      verdict = "improved";
+      escalationReason = "baseline_missing: cannot adjudicate improvement without measureBaseline";
+      verdict = "inconclusive_noise";
     }
   }
 
