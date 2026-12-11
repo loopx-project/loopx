@@ -232,9 +232,9 @@ def test_ark_ma_http_client_and_chat_adapter_two_turns_byok_headers_and_redactio
             "LOOPX_ARK_MA_AGENT_ID": "agent-test-001",
             "LOOPX_ARK_MA_ENVIRONMENT_ID": "env-test-001",
             "LOOPX_ARK_MA_BASE_URL": base_url,
-            "ARK_API_KEY": "plat-key-secret-abcdef",
+            "ARK_API_KEY": "dummy-plat-key-abcdef",
             "LOOPX_ARK_MA_MODEL_AUTH_ENV": "TEST_BYOK_TOKEN",
-            "TEST_BYOK_TOKEN": "byok-token-secret-xyz123",
+            "TEST_BYOK_TOKEN": "dummy-byok-token-xyz123",
         }
         client = ArkMaHttpClient(
             base_url=base_url,
@@ -268,9 +268,9 @@ def test_ark_ma_http_client_and_chat_adapter_two_turns_byok_headers_and_redactio
 
         # Verify per-request BYOK header & beta header were sent
         sent_headers = state.received_headers[0]
-        assert sent_headers["authorization"] == "Bearer plat-key-secret-abcdef"
+        assert sent_headers["authorization"] == "Bearer dummy-plat-key-abcdef"
         assert sent_headers["x-ark-beta"] == "agentic-2026-06-01"
-        assert sent_headers["x-user-model-header-authorization"] == "Bearer byok-token-secret-xyz123"
+        assert sent_headers["x-user-model-header-authorization"] == "Bearer dummy-byok-token-xyz123"
         assert sent_headers["x-client-request-id"] == sent_headers["x-request-id"]
 
         # Turn 2 with compaction signal: must not replay Turn 1 assistant text, must rotate context_generation
@@ -296,10 +296,10 @@ def test_ark_ma_http_client_and_chat_adapter_two_turns_byok_headers_and_redactio
 
         # Upstream HTTP error echoing secret must be redacted
         state.fail_next_post_status = 401
-        state.fail_next_post_body = "invalid credential: byok-token-secret-xyz123"
+        state.fail_next_post_body = "invalid credential: dummy-byok-token-xyz123"
         with pytest.raises(ArkMaClientError) as http_exc:
             client.send_turn_events(session_id="sesn-fake-1", text="hi", timeout_seconds=5.0)
-        assert "byok-token-secret-xyz123" not in str(http_exc.value)
+        assert "dummy-byok-token-xyz123" not in str(http_exc.value)
         assert "[REDACTED]" in str(http_exc.value)
 
         # Expired deadline fails with timeout
