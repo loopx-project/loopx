@@ -281,8 +281,9 @@ export class LoopxService implements LoopxHooks {
   async context(threadId: string): Promise<string> {
     const binding = this.bindings.get(threadId);
     if (!binding) return '';
-    try { return goalContextBlock(binding, await this.states.get(binding.goalId)); }
-    catch (err) { return goalContextBlock(binding, null, err instanceof Error ? err.message : String(err)); }
+    const sessionRetrievalEnabled = this.manager?.references.isSessionRetrievalEnabled() === true;
+    try { return goalContextBlock(binding, await this.states.get(binding.goalId), undefined, { sessionRetrievalEnabled }); }
+    catch (err) { return goalContextBlock(binding, null, err instanceof Error ? err.message : String(err), { sessionRetrievalEnabled }); }
   }
 
   refuse(threadId: string, request: ApprovalRequest): { optionId: string } | { cancelled: true } | null {

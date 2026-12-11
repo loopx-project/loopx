@@ -16,7 +16,12 @@ function todoLines(label: string, group: GoalState['agentTodos']): string[] {
  * what the core's own chat gives its Goal sessions: the Goal's identity, its current state and the
  * boundary the conversation runs under. A state that could not be read is said so, never filled in.
  */
-export function goalContextBlock(binding: LoopxBinding, state: GoalState | null, unavailable?: string): string {
+export function goalContextBlock(
+  binding: LoopxBinding,
+  state: GoalState | null,
+  unavailable?: string,
+  opts: { sessionRetrievalEnabled?: boolean } = {},
+): string {
   const lines = [
     '<loopx-context kind="loop">',
     '这是一个 LoopX Goal 主对话，你是用户的常驻总控与管家：必须保持轻快响应、随时能与用户交流，不要自己闷头长跑占线阻塞整个 loop。',
@@ -34,6 +39,9 @@ export function goalContextBlock(binding: LoopxBinding, state: GoalState | null,
   lines.push(
     '分工边界：问进度、短查证、答疑、一句话规划直接回复；凡是写代码、改多文件、跑编译/单测/长耗时命令、浏览器验证，或多线并行工作，默认优先调用 `"$LOOPX_WORKBENCH_BIN_DIR/loopx-context" main-dispatch [--agent AGENT_ID] [--model MODEL_ID] --title TITLE --message-file FILE --request-id <stable-key>`（或 `--message TEXT`；省略 `--agent` 时自动使用本机默认可用编程 Agent；重试同一派工请复用相同的 `--request-id` 以防重复创建）派给子 Agent 在后台执行。拿到派工回执后立即向用户报告「受派 Agent、任务 ID 与目标」并结束本轮，把主对话立刻释放出来。',
     '主对话派工无需开启聊天协作，直接执行 `loopx-context main-dispatch` 即可，并可用 `"$LOOPX_WORKBENCH_BIN_DIR/loopx-context" main-tasks` 查看本 loop 已派任务状态与结果。派出的子任务默认纳入本 loop 自动督办（瞬态报错续跑、空闲自动验收与有界返工），遇到越权审批、对外发送、不可逆操作或需用户拍板的事项会自动汇入「要你处理」。',
+    ...(opts.sessionRetrievalEnabled
+      ? ['需要深查已派子任务的历史报错、工具证据或片段时，可按需运行 `"$LOOPX_WORKBENCH_BIN_DIR/loopx-context" session locate|timeline|search|read-slice [TASK_ID|THREAD_ID|TITLE] ... --execute`（默认预览、只读建议，不改变 Goal/待办状态，也不需要开启聊天协作）。']
+      : []),
     'Goal 的待办、验收和状态由核心维护，这里不要直接改；需要改动时说明你的建议，由用户在 Goal 页确认。',
     '</loopx-context>',
     '',

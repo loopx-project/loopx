@@ -121,6 +121,8 @@ export interface WorkerSessionBindingTarget {
   hostObservedState: string;
   requestIds: string[];
   todoIds: string[];
+  /** Optional inclusive event-sequence ceiling (e.g. handover/fork segment upperSeq boundary). */
+  maxSeq?: number;
 }
 
 export interface WorkerSessionScope {
@@ -1651,10 +1653,40 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
       }
       localTargets.push(target);
       const sync = this.syncThread(target.threadId);
-      hotTail.push(...sync.hotTail);
+      for (const rec of sync.hotTail) {
+        if (target.maxSeq === undefined || rec.maxSeq <= target.maxSeq) {
+          hotTail.push(rec);
+        }
+      }
       if (sync.backlogRemaining) anyBacklog = true;
     }
     return { localTargets, hotTail, hasUnreadable, anyBacklog };
+  }
+
+  private buildTargetBoundClause(
+    targets: readonly WorkerSessionBindingTarget[],
+    colPrefix: string,
+  ): { clause: string; params: Array<string | number> } {
+    const hasBound = targets.some((t) => t.maxSeq !== undefined);
+    if (!hasBound) {
+      const ids = targets.map((t) => t.threadId!);
+      return {
+        clause: `${colPrefix}thread_id IN (${ids.map(() => '?').join(', ')})`,
+        params: ids,
+      };
+    }
+    const parts: string[] = [];
+    const params: Array<string | number> = [];
+    for (const target of targets) {
+      if (target.maxSeq !== undefined) {
+        parts.push(`(${colPrefix}thread_id = ? AND ${colPrefix}max_seq <= ?)`);
+        params.push(target.threadId!, target.maxSeq);
+      } else {
+        parts.push(`(${colPrefix}thread_id = ?)`);
+        params.push(target.threadId!);
+      }
+    }
+    return { clause: `(${parts.join(' OR ')})`, params };
   }
 
   locate(targets: readonly WorkerSessionBindingTarget[]): {
@@ -1687,31 +1719,38 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
       }
 
       const sync = this.syncThread(target.threadId);
+      const visibleHotTail = target.maxSeq !== undefined
+        ? sync.hotTail.filter((r) => r.maxSeq <= target.maxSeq!)
+        : sync.hotTail;
       if (sync.backlogRemaining) anyPartial = true;
-      if (sync.hotTail.length || target.hostObservedState === 'running') anyLive = true;
+      if (visibleHotTail.length || (target.maxSeq === undefined && target.hostObservedState === 'running')) anyLive = true;
+
+      const maxSeqClause = target.maxSeq !== undefined ? ' AND max_seq <= ?' : '';
+      const baseParams: Array<string | number> =
+        target.maxSeq !== undefined ? [target.threadId, target.maxSeq] : [target.threadId];
 
       const latestRow = this.store.db
         .prepare(
           `SELECT turn_id, turn_index FROM worker_session_retrieval_turns
-           WHERE thread_id = ? ORDER BY turn_index DESC LIMIT 1`,
+           WHERE thread_id = ?${maxSeqClause} ORDER BY turn_index DESC LIMIT 1`,
         )
-        .get(target.threadId) as { turn_id: string; turn_index: number } | undefined;
+        .get(...baseParams) as { turn_id: string; turn_index: number } | undefined;
 
       const lastErrRow = this.store.db
         .prepare(
           `SELECT last_event_ref, turn_index FROM worker_session_retrieval_turns
-           WHERE thread_id = ? AND has_error = 1 ORDER BY turn_index DESC LIMIT 1`,
+           WHERE thread_id = ?${maxSeqClause} AND has_error = 1 ORDER BY turn_index DESC LIMIT 1`,
         )
-        .get(target.threadId) as { last_event_ref: string; turn_index: number } | undefined;
+        .get(...baseParams) as { last_event_ref: string; turn_index: number } | undefined;
 
       const recentFileRows = this.store.db
         .prepare(
           `SELECT touched_files FROM worker_session_retrieval_turns
-           WHERE thread_id = ? ORDER BY turn_index DESC LIMIT 3`,
+           WHERE thread_id = ?${maxSeqClause} ORDER BY turn_index DESC LIMIT 3`,
         )
-        .all(target.threadId) as Array<{ touched_files: string }>;
+        .all(...baseParams) as Array<{ touched_files: string }>;
 
-      const orderedTail = [...sync.hotTail].sort((a, b) => a.turnIndex - b.turnIndex);
+      const orderedTail = [...visibleHotTail].sort((a, b) => a.turnIndex - b.turnIndex);
       const latestTail = orderedTail.at(-1);
       const latestTurnId =
         latestTail && (!latestRow || latestTail.turnIndex >= latestRow.turn_index)
@@ -1741,7 +1780,7 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
         target_agent_id: target.targetAgentId,
         target_name: target.targetName,
         role: target.role,
-        source_class: sync.hotTail.length || target.hostObservedState === 'running' ? 'live_host_observation' : 'local_indexed_history',
+        source_class: visibleHotTail.length || (target.maxSeq === undefined && target.hostObservedState === 'running') ? 'live_host_observation' : 'local_indexed_history',
         host_observed_state: target.hostObservedState,
         coverage_state: sync.backlogRemaining ? 'partial' : 'complete',
         latest_turn_id: latestTurnId,
@@ -1781,18 +1820,17 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
     let sqlMoreAvailable = false;
 
     if (localTargets.length > 0) {
-      const threadIds = localTargets.map((t) => t.threadId!);
-      const placeholders = threadIds.map(() => '?').join(', ');
+      const bound = this.buildTargetBoundClause(localTargets, '');
       const rows = this.store.db
         .prepare(
           `SELECT thread_id, turn_id, turn_index, ts, max_seq, turn_input, assistant_conclusion,
                   tool_intent, error_signature, touched_files, tool_names, max_exit_code, has_error, last_event_ref, redaction_categories
            FROM worker_session_retrieval_turns
-           WHERE thread_id IN (${placeholders})
+           WHERE ${bound.clause}
            ORDER BY ts DESC, turn_index DESC
            LIMIT ?`,
         )
-        .all(...threadIds, opts.limit + 1) as unknown as StoredTurnRow[];
+        .all(...bound.params, opts.limit + 1) as unknown as StoredTurnRow[];
       if (rows.length > opts.limit) sqlMoreAvailable = true;
       for (const r of rows.slice(0, opts.limit + 1)) {
         const rec = rowToExtractedRecord(r);
@@ -1885,6 +1923,7 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
     if (localTargets.length > 0) {
       const threadIds = localTargets.map((t) => t.threadId!);
       const threadPlaceholders = threadIds.map(() => '?').join(', ');
+      const bound = this.buildTargetBoundClause(localTargets, 't.');
 
       const facetClauses: string[] = [];
       const facetParams: Array<string | number> = [];
@@ -1925,11 +1964,11 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
              ) g
              JOIN worker_session_retrieval_turns t
                ON t.thread_id = g.thread_id AND t.turn_id = g.turn_id
-             WHERE 1 = 1${facetWhere}
+             WHERE ${bound.clause}${facetWhere}
              ORDER BY t.turn_index DESC
              LIMIT ?`,
           )
-          .all(...gramList, ...threadIds, gramList.length, ...facetParams, candidateCap + 1) as unknown as StoredTurnRow[];
+          .all(...gramList, ...threadIds, gramList.length, ...bound.params, ...facetParams, candidateCap + 1) as unknown as StoredTurnRow[];
         if (rows.length > candidateCap) candidateCapHit = true;
         for (const r of rows.slice(0, candidateCap)) {
           const rec = rowToExtractedRecord(r);
@@ -1943,11 +1982,11 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
                     t.tool_intent, t.error_signature, t.touched_files, t.tool_names, t.max_exit_code, t.has_error,
                     t.last_event_ref, t.redaction_categories
              FROM worker_session_retrieval_turns t
-             WHERE t.thread_id IN (${threadPlaceholders})${facetWhere}
+             WHERE ${bound.clause}${facetWhere}
              ORDER BY t.turn_index DESC
              LIMIT ?`,
           )
-          .all(...threadIds, ...facetParams, candidateCap + 1) as unknown as StoredTurnRow[];
+          .all(...bound.params, ...facetParams, candidateCap + 1) as unknown as StoredTurnRow[];
         if (rows.length > candidateCap) candidateCapHit = true;
         for (const r of rows.slice(0, candidateCap)) {
           const rec = rowToExtractedRecord(r);
@@ -2020,16 +2059,20 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
     }
 
     const findResolutionTurn = (rec: ExtractedTurnRecord): ExtractedTurnRecord | undefined => {
+      const boundTarget = targetByThread.get(rec.threadId);
+      const maxSeqClause = boundTarget?.maxSeq !== undefined ? ' AND max_seq <= ?' : '';
+      const params: Array<string | number> =
+        boundTarget?.maxSeq !== undefined ? [rec.threadId, rec.turnIndex, boundTarget.maxSeq] : [rec.threadId, rec.turnIndex];
       const cleanIndexedRows = this.store.db
         .prepare(
           `SELECT thread_id, turn_id, turn_index, ts, max_seq, turn_input, assistant_conclusion,
                   tool_intent, error_signature, touched_files, tool_names, max_exit_code, has_error, last_event_ref, redaction_categories
            FROM worker_session_retrieval_turns
-           WHERE thread_id = ? AND turn_index > ? AND has_error = 0
+           WHERE thread_id = ? AND turn_index > ? AND has_error = 0${maxSeqClause}
            ORDER BY turn_index ASC
            LIMIT 8`,
         )
-        .all(rec.threadId, rec.turnIndex) as unknown as StoredTurnRow[];
+        .all(...params) as unknown as StoredTurnRow[];
       const candidates = [
         ...cleanIndexedRows.map(rowToExtractedRecord),
         ...(hotTailByThread.get(rec.threadId) ?? []).filter((cand) => cand.turnIndex > rec.turnIndex && !cand.hasError),
@@ -2182,7 +2225,11 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
 
     const colon = opts.eventRef.indexOf(':');
     const turnId = colon > 0 ? opts.eventRef.slice(0, colon) : opts.eventRef;
-    const rawEvents = this.store.listTurnEvents(target.threadId, turnId);
+    const allTurnEvents = this.store.listTurnEvents(target.threadId, turnId);
+    const rawEvents =
+      target.maxSeq !== undefined
+        ? allTurnEvents.filter((ev) => ev.seq <= target.maxSeq!)
+        : allTurnEvents;
     if (!rawEvents.length) {
       return {
         slice: null,
@@ -2673,4 +2720,145 @@ export class WorkerSessionRetrieval {
       });
     }
   }
+}
+
+/**
+ * Single-authority default-off opt-in check shared by Controller->Worker (`StewardLedgerService`),
+ * LoopX Goal context (`LoopxService`), and Agent Handoff (`ContextReferences`).
+ */
+export function isWorkerSessionRetrievalEnabled(store: Store, explicitOverride?: boolean): boolean {
+  if (explicitOverride !== undefined) return explicitOverride;
+  if (process.env.LOOPX_WORKBENCH_SESSION_RETRIEVAL === '1') return true;
+  if (process.env.LOOPX_WORKBENCH_SESSION_RETRIEVAL === '0') return false;
+  const setting = store.hubSetting<WorkerSessionRetrievalSettings>(WORKER_SESSION_RETRIEVAL_SETTING_KEY, {});
+  return setting?.enabled === true;
+}
+
+export interface ParsedSessionRetrievalInput {
+  operation: SessionRetrievalOperation;
+  execute: boolean;
+  target?: string;
+  sessionRef?: string;
+  requestId?: string;
+  todoId?: string;
+  query?: string;
+  eventRef?: string;
+  facets?: WorkerSessionRetrievalRequest['facets'];
+  limit?: number;
+  offset?: number;
+  maxChars?: number;
+}
+
+/** Parse and normalize raw RPC / socket / CLI session retrieval parameters. */
+export function parseSessionRetrievalInput(input: Record<string, unknown>): ParsedSessionRetrievalInput {
+  const rawOp = String(input.operation ?? input.action ?? 'locate').replace(/-/g, '_');
+  const operation = (
+    SESSION_RETRIEVAL_OPERATIONS.includes(rawOp as SessionRetrievalOperation) ? rawOp : 'locate'
+  ) as SessionRetrievalOperation;
+
+  const str = (...keys: string[]): string | undefined => {
+    for (const k of keys) {
+      const v = input[k];
+      if (typeof v === 'string' && v.trim()) return v.trim();
+    }
+    return undefined;
+  };
+  const num = (...keys: string[]): number | undefined => {
+    for (const k of keys) {
+      const v = input[k];
+      if (typeof v === 'number' && Number.isFinite(v)) return Math.trunc(v);
+      if (typeof v === 'string' && v.trim() && Number.isFinite(Number(v))) return Math.trunc(Number(v));
+    }
+    return undefined;
+  };
+
+  const rawKinds = input.eventKinds ?? input.event_kinds;
+  const eventKinds = Array.isArray(rawKinds)
+    ? rawKinds.filter((k): k is SessionEventKind => typeof k === 'string' && SESSION_EVENT_KINDS.includes(k as SessionEventKind))
+    : undefined;
+  const file = str('file');
+  const toolName = str('tool', 'toolName', 'tool_name');
+  const exitCode = num('exitCode', 'exit_code');
+  const facets =
+    file || toolName || exitCode !== undefined || eventKinds?.length
+      ? {
+          ...(file ? { file } : {}),
+          ...(toolName ? { toolName } : {}),
+          ...(exitCode !== undefined ? { exitCode } : {}),
+          ...(eventKinds?.length ? { eventKinds } : {}),
+        }
+      : undefined;
+
+  return {
+    operation,
+    execute: input.execute === true,
+    target: str('target', 'targetAgentId', 'target_agent_id'),
+    sessionRef: str('sessionRef', 'session_ref'),
+    requestId: str('requestId', 'request_id'),
+    todoId: str('todoId', 'todo_id'),
+    query: str('query'),
+    eventRef: str('eventRef', 'event_ref'),
+    facets,
+    limit: num('limit'),
+    offset: num('offset'),
+    maxChars: num('maxChars', 'max_chars'),
+  };
+}
+
+/**
+ * Role-neutral target filter shared by Controller->Worker, Agent Handoff, and future same-Goal
+ * multi-agent peer retrieval. Enforces fail-closed `cross_scope_mismatch` whenever an explicit
+ * `sessionRef` (or an existing thread ID outside the caller's authorized scope) is requested.
+ */
+export function resolveScopedSessionTargets(
+  allTargets: readonly WorkerSessionBindingTarget[],
+  selector: {
+    target?: string;
+    sessionRef?: string;
+    requestId?: string;
+    todoId?: string;
+  },
+  isKnownOutOfScopeThread?: (threadId: string) => boolean,
+): {
+  authorizedTargets: WorkerSessionBindingTarget[];
+  scopeRejectedReason?: RetrievalReasonCode;
+} {
+  let authorized = [...allTargets];
+
+  if (selector.sessionRef) {
+    if (!isValidOpaqueSessionRef(selector.sessionRef)) {
+      return { authorizedTargets: [], scopeRejectedReason: 'invalid_session_ref' };
+    }
+    authorized = authorized.filter((t) => t.sessionRef === selector.sessionRef);
+    if (!authorized.length) {
+      return { authorizedTargets: [], scopeRejectedReason: 'cross_scope_mismatch' };
+    }
+  }
+
+  if (selector.target) {
+    const needle = selector.target;
+    const needleLower = needle.toLowerCase();
+    const matched = authorized.filter(
+      (t) =>
+        t.targetAgentId === needle ||
+        t.threadId === needle ||
+        t.sessionRef === needle ||
+        t.targetName.toLowerCase() === needleLower ||
+        t.requestIds.includes(needle),
+    );
+    if (!matched.length && isKnownOutOfScopeThread?.(needle)) {
+      return { authorizedTargets: [], scopeRejectedReason: 'cross_scope_mismatch' };
+    }
+    authorized = matched;
+  }
+
+  if (selector.requestId) {
+    authorized = authorized.filter((t) => t.requestIds.includes(selector.requestId!));
+  }
+
+  if (selector.todoId) {
+    authorized = authorized.filter((t) => t.todoIds.includes(selector.todoId!));
+  }
+
+  return { authorizedTargets: authorized };
 }
