@@ -66,6 +66,7 @@
 - 不把 I/O、模型调用或 session 解析放进纯函数 `loop_turn_loop_disposition_v0` 内核（[`turn-loop-controller-v0.md`](../../reference/protocols/turn-loop-controller-v0.md)）。
 - 不替代或改动 `agent-turn-recall` / [`obelisk-session-evidence-provider-v0.zh-CN.md`](obelisk-session-evidence-provider-v0.zh-CN.md) 面向同 Agent Replan 冷路径的记忆召回。
 - 不建立第二套任务库、第二套会话库或强制常驻索引器。
+- 不吸收外部跨宿主会话索引器（如 Obelisk）的能力：LoopX 内置基础版（`WorkbenchSessionRetrievalProvider`）仅索引 LoopX 自身管理的 Workbench `events`（成员线程、热会话与未结束的热尾 Turn），**不解析** Claude Code、Codex、Kimi、Pi 等外部原生 JSONL 日志，**不直接读取**外部 `.obelisk` SQLite 文件或复用其表结构/AGPL 代码，也**不复刻**跨宿主记忆、周报或 CodeAct 查询面。
 - 不在本能力中实现 `fork`、实时消息 `inject`、`interrupt` 或 `takeover`（仍属于独立的 host 能力门禁操作）。
 - 不允许未鉴权或跨 Goal 的全局 transcript 检索。
 
@@ -298,7 +299,7 @@ loopx --format json worker-session-retrieval read-slice \
 
 1. **Workbench daemon / SQLite profile**：封装 daemon 显式 opt-in 的单元作用域会话存储、增量序号水位与中英文 gram 索引（`local_indexed_history` + `live_host_observation`），不将 socket 凭据写入 LoopX 状态，且在未显式启用前保持既有 SQLite schema 原样不变。
 2. **Host session 适配器 profile**：解析按 `(goal_id, agent_id, todo_id, binding_ref)` 键控的本地会话绑定，返回有界、脱敏片段（`live_host_observation`），不在公开输出中暴露本地路径。
-3. **独立进程历史召回 profile（如 `packages/loopx-obelisk` / OpenViking）**：可作为 `local_indexed_history` 或 `external_historical_recall` 来源类的 `SessionRetrievalProvider` 接入，但必须严格通过**独立进程 CLI/协议边界**调用（严禁将 AGPL-3.0 代码 vendor 进 LoopX，遵守 [`obelisk-session-evidence-provider-v0.zh-CN.md`](obelisk-session-evidence-provider-v0.zh-CN.md) §3 与 [`openviking_session_memory_adapter_v0`](../../reference/protocols/openviking-session-memory-adapter-v0.md)），并在返回命中前执行相同的 `worker_session_scope_v0` 工作绑定校验与输出字符预算封顶。
+3. **独立进程外部历史索引 profile（如 `packages/loopx-obelisk` / OpenViking，默认关闭）**：后续可通过**独立进程 CLI JSON / 协议边界**作为 `local_indexed_history` 或 `external_historical_recall` 来源类的 `SessionRetrievalProvider` 接入（绝不直接读取外部 `.obelisk` SQLite 文件，不共享表结构，也不将 AGPL-3.0 代码 vendor 进 LoopX，遵守 [`obelisk-session-evidence-provider-v0.zh-CN.md`](obelisk-session-evidence-provider-v0.zh-CN.md) §3 与 [`openviking_session_memory_adapter_v0`](../../reference/protocols/openviking-session-memory-adapter-v0.md)）。双方各自维护独立的 SQLite，仅统一 SPI 输入输出契约。无论接入哪一 provider，均由 LoopX 策略层统一强制把关 `worker_session_scope_v0`（Lead 查看 teammate 的权限绝不扩大为读取对方完整历史归档）、默认 preview-first、输出预算封顶（单条 420 字符、单次搜索 3.4k 字符、`read_slice` 上限 8k 字符）、脱敏、回执、基于 `session_ref` 的重复会话识别以及每种来源单一 provider 选路。
 
 ## 6. 备选方案与设计取舍
 
