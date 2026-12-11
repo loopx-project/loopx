@@ -6,6 +6,7 @@ Arguments are constructed by the host, never accepted from a model or HTTP body.
 from __future__ import annotations
 
 import argparse
+import re
 from collections.abc import Callable, Mapping
 from datetime import timedelta, timezone
 from pathlib import Path
@@ -205,6 +206,28 @@ def _renew_same_agent_active_lease(
     return renewed
 
 
+_CLAIM_PREPARATION_LEASE_KEY_RE = re.compile(r"^claim-[0-9a-f]{64}$")
+
+
+def _is_adoptable_same_agent_claim_lease(
+    request: Mapping[str, Any],
+    observed: Mapping[str, Any],
+    retained: Any,
+    *,
+    owner: str,
+) -> bool:
+    """Return True only for the same agent's canonical `todo claim` preparation lease."""
+    if request.get("work_kind") == "report":
+        return False
+    if observed.get("active") is not True or not isinstance(retained, dict):
+        return False
+    if retained.get("owner") != owner:
+        return False
+    return _CLAIM_PREPARATION_LEASE_KEY_RE.fullmatch(
+        str(retained.get("idempotency_key") or "").strip()
+    ) is not None
+
+
 def acquire_steward_task_lease(
     controller: Any,
     request: Mapping[str, Any],
@@ -241,9 +264,12 @@ def acquire_steward_task_lease(
     if (
         not recovery
         and not request.get("resume_turn_key")
-        and observed.get("active") is True
-        and isinstance(retained, dict)
-        and retained.get("owner") == actor["agent_id"]
+        and _is_adoptable_same_agent_claim_lease(
+            request,
+            observed,
+            retained,
+            owner=str(actor["agent_id"]),
+        )
     ):
         return _renew_same_agent_active_lease(
             controller,

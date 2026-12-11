@@ -356,6 +356,7 @@ def test_acquire_steward_task_lease_renews_same_agent_active_lease_and_rejects_p
 
     from loopx.capabilities.native_chat import steward_commands
 
+    claim_key = "claim-" + "a" * 64
     calls: list[list[str]] = []
 
     def fake_same_owner(_controller, argv, **_kwargs):
@@ -367,21 +368,21 @@ def test_acquire_steward_task_lease_renews_same_agent_active_lease_and_rejects_p
                 "lease": {
                     "version": 2,
                     "lease_epoch": 2,
-                    "idempotency_key": "claim-6c8d6cca",
+                    "idempotency_key": claim_key,
                     "owner": "worker",
                     "status": "active",
                 },
             }
         assert argv[:2] == ["task-lease", "renew"]
         assert argv[argv.index("--owner") + 1] == "worker"
-        assert argv[argv.index("--idempotency-key") + 1] == "claim-6c8d6cca"
+        assert argv[argv.index("--idempotency-key") + 1] == claim_key
         assert argv[argv.index("--expected-version") + 1] == "2"
         return {
             "ok": True,
             "lease": {
                 "version": 3,
                 "lease_epoch": 2,
-                "idempotency_key": "claim-6c8d6cca",
+                "idempotency_key": claim_key,
                 "owner": "worker",
                 "status": "active",
             },
@@ -402,8 +403,41 @@ def test_acquire_steward_task_lease_renews_same_agent_active_lease_and_rejects_p
         claim_args=None,
     )
     assert renewed["version"] == 3
-    assert renewed["idempotency_key"] == "claim-6c8d6cca"
+    assert renewed["idempotency_key"] == claim_key
     assert [c[:2] for c in calls] == [["task-lease", "inspect"], ["task-lease", "renew"]]
+
+    # Another concurrent execution lease owned by the same agent (non-claim-* key)
+    # and periodic-report work must still go through acquire fencing.
+    for extra_key, extra_work_kind in (("another-execution", "native_turn"), (claim_key, "report")):
+        fenced_calls: list[list[str]] = []
+
+        def fake_fenced(_controller, argv, _k=extra_key, **_kwargs):
+            fenced_calls.append(list(argv))
+            if argv[:2] == ["task-lease", "inspect"]:
+                return {
+                    "ok": True,
+                    "active": True,
+                    "lease": {
+                        "version": 2,
+                        "lease_epoch": 2,
+                        "idempotency_key": _k,
+                        "owner": "worker",
+                        "status": "active",
+                    },
+                }
+            raise steward_commands.NativeStewardCommandError({"ok": False, "error_code": "todo_lease_conflict"})
+
+        monkeypatch.setattr(steward_commands, "native_command", fake_fenced)
+        with pytest.raises(steward_commands.NativeStewardCommandError):
+            steward_commands.acquire_steward_task_lease(
+                Mock(),
+                {**request, "work_kind": extra_work_kind},
+                "turn-102",
+                recovery=False,
+                admission_retry=False,
+                claim_args=None,
+            )
+        assert [c[:2] for c in fenced_calls] == [["task-lease", "inspect"], ["task-lease", "acquire"]]
 
     # Active lease owned by another peer must still attempt acquire and fail closed.
     peer_calls: list[list[str]] = []
