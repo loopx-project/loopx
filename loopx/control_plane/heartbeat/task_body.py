@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from ...project_prompt import render_turn_bootstrap
@@ -34,6 +35,27 @@ from .rules import (
     SCOPE_BOUNDED_WORK_RULE,
     USER_TODO_FINAL_MESSAGE_RULE,
 )
+
+
+def markdown_code_span(value: object) -> str:
+    """Wrap *value* in a CommonMark inline code span without splitting on backticks."""
+    text = str(value)
+    longest_run = max((len(match.group(0)) for match in re.finditer(r"`+", text)), default=0)
+    fence = "`" * (longest_run + 1)
+    if (
+        text.startswith("`")
+        or text.endswith("`")
+        or (len(text) > 1 and text.startswith(" ") and text.endswith(" ") and text.strip())
+    ):
+        return f"{fence} {text} {fence}"
+    return f"{fence}{text}{fence}"
+
+
+def _markdown_fenced_block(content: str, *, language: str = "text", min_fence: int = 4) -> str:
+    """Wrap *content* in a CommonMark backtick fence wider than any inner backtick run."""
+    longest_run = max((len(match.group(0)) for match in re.finditer(r"`+", content)), default=0)
+    fence = "`" * max(min_fence, longest_run + 1)
+    return f"{fence}{language}\n{content}\n{fence}"
 
 
 def _render_compact_policy_tail(
@@ -290,7 +312,7 @@ def render_brief_heartbeat_task_body(
     return f"""Advance `{goal_id}` from `{active_state}`.
 
 Brief detail:
-`{compact_prompt_command}`.
+{markdown_code_span(compact_prompt_command)}.
 {scope_block}
 
 {HEARTBEAT_TURN_BOOTSTRAP_RULE}
@@ -364,7 +386,7 @@ def render_compact_heartbeat_task_body(
     )
     return f"""Advance `{goal_id}` using `{active_state}`.
 
-Detail: `{expanded_prompt_command}`.
+Detail: {markdown_code_span(expanded_prompt_command)}.
 {scope_block}
 
 {HEARTBEAT_TURN_BOOTSTRAP_RULE}
@@ -754,19 +776,19 @@ def render_heartbeat_generator_inputs_markdown(payload: dict[str, Any]) -> str:
     lines.append(f"- agent_scopes: `{payload.get('agent_scopes')}`")
     if payload.get("thin") is True:
         lines.append(
-            f"- thin_prompt_command: `{payload.get('thin_prompt_command')}`"
+            f"- thin_prompt_command: {markdown_code_span(payload.get('thin_prompt_command'))}"
         )
     elif payload.get("brief") is True:
         lines.append(
-            f"- brief_prompt_command: `{payload.get('brief_prompt_command')}`"
+            f"- brief_prompt_command: {markdown_code_span(payload.get('brief_prompt_command'))}"
         )
     else:
         lines.extend(
             [
-                f"- expanded_prompt_command: `{payload.get('expanded_prompt_command')}`",
-                f"- compact_prompt_command: `{payload.get('compact_prompt_command')}`",
-                f"- brief_prompt_command: `{payload.get('brief_prompt_command')}`",
-                f"- thin_prompt_command: `{payload.get('thin_prompt_command')}`",
+                f"- expanded_prompt_command: {markdown_code_span(payload.get('expanded_prompt_command'))}",
+                f"- compact_prompt_command: {markdown_code_span(payload.get('compact_prompt_command'))}",
+                f"- brief_prompt_command: {markdown_code_span(payload.get('brief_prompt_command'))}",
+                f"- thin_prompt_command: {markdown_code_span(payload.get('thin_prompt_command'))}",
             ]
         )
     task_body = payload.get("task_body")
@@ -784,10 +806,10 @@ def render_heartbeat_generator_inputs_markdown(payload: dict[str, Any]) -> str:
         if isinstance(command, str) and command.strip() and command in body_lines:
             lines.append(f"- {key}: in task body")
         else:
-            lines.append(f"- {key}: `{command}`")
+            lines.append(f"- {key}: {markdown_code_span(command)}")
     lines.extend(
         [
-            f"- quota_spend_command: `{payload.get('quota_spend_command')}`",
+            f"- quota_spend_command: {markdown_code_span(payload.get('quota_spend_command'))}",
             f"- cli_preflight: `{payload.get('cli_preflight')}`",
             "- interface_budget: "
             f"mode=`{interface_budget.get('mode')}` "
@@ -799,28 +821,34 @@ def render_heartbeat_generator_inputs_markdown(payload: dict[str, Any]) -> str:
     )
     return "\n".join(lines)
 def render_heartbeat_prompt_error_markdown(payload: dict[str, Any]) -> str:
+    error_block = _markdown_fenced_block(
+        str(payload.get("error") or "unknown heartbeat-prompt generation error"),
+        language="text",
+        min_fence=3,
+    )
     return f"""# Heartbeat Automation Prompt Error
 
 No heartbeat task body was generated.
 
 ## Error
 
-```text
-{payload.get("error") or "unknown heartbeat-prompt generation error"}
-```
+{error_block}
 
 {render_heartbeat_generator_inputs_markdown(payload)}"""
 def render_heartbeat_prompt_markdown(payload: dict[str, Any]) -> str:
     if payload.get("ok") is False:
         return render_heartbeat_prompt_error_markdown(payload)
+    task_body_block = _markdown_fenced_block(
+        str(payload.get("task_body", "")),
+        language="text",
+        min_fence=4,
+    )
     if payload.get("visible_goal_host") == "traex-cli":
         return f"""# Visible TraeX Goal Prompt
 
 Paste this task body into the visible TraeX `/goal` task.
 
-````text
-{payload.get("task_body", "")}
-````
+{task_body_block}
 
 {render_heartbeat_generator_inputs_markdown(payload)}"""
     if payload.get("thin"):
@@ -843,8 +871,6 @@ Paste this task body into the visible TraeX `/goal` task.
 
 Copy this {style}task body into a {host_label} heartbeat automation.
 
-````text
-{payload.get("task_body", "")}
-````
+{task_body_block}
 
 {render_heartbeat_generator_inputs_markdown(payload)}"""

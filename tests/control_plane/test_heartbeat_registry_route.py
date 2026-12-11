@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -12,7 +13,11 @@ import pytest
 import test_quota_settlement_cli as cli
 import test_quota_authority_settlement_journey as journey
 
-from loopx.heartbeat_prompt import build_heartbeat_prompt, build_heartbeat_prompt_error_payload
+from loopx.heartbeat_prompt import (
+    build_heartbeat_prompt,
+    build_heartbeat_prompt_error_payload,
+    render_heartbeat_prompt_markdown,
+)
 from loopx.control_plane.heartbeat.budget import build_interface_budget
 from loopx.control_plane.quota.settlement import read_heartbeat_settlement
 from loopx import project_prompt
@@ -103,6 +108,186 @@ def test_regeneration_replays_explicit_rules_as_literal_arguments(tmp_path, monk
     default = build_heartbeat_prompt(goal_id="route-fixture", full=True)
     assert "--permission-rule" not in default["thin_prompt_command"]
     assert "--material-rule" not in default["thin_prompt_command"]
+
+
+def _extract_commonmark_code_spans(text: str) -> list[str]:
+    """Parse CommonMark inline code spans (spec section 6.1) from a single line."""
+    spans: list[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        if text[i] != "`":
+            i += 1
+            continue
+        open_end = i
+        while open_end < n and text[open_end] == "`":
+            open_end += 1
+        tick_len = open_end - i
+        j = open_end
+        closing_start = -1
+        while j < n:
+            if text[j] == "`":
+                close_end = j
+                while close_end < n and text[close_end] == "`":
+                    close_end += 1
+                if close_end - j == tick_len:
+                    closing_start = j
+                    break
+                j = close_end
+            else:
+                j += 1
+        if closing_start == -1:
+            i = open_end
+            continue
+        content = text[open_end:closing_start]
+        if len(content) >= 2 and content.startswith(" ") and content.endswith(" ") and content.strip():
+            content = content[1:-1]
+        spans.append(content)
+        i = closing_start + tick_len
+    return spans
+
+
+@pytest.mark.parametrize("mode", ["full", "compact", "brief", "thin"])
+def test_markdown_regeneration_commands_do_not_split_on_backticks(tmp_path, mode):
+    permission = "Only read `public` input files."
+    material = "Keep ``code`` and ````fence```` intact."
+    registry = tmp_path / "registry.json"
+    runtime = tmp_path / "runtime"
+    payload = build_heartbeat_prompt(
+        goal_id="route-fixture",
+        registry_path=registry,
+        runtime_root=runtime,
+        permission_rule=permission,
+        material_queue_rule=material,
+        **{mode: True},
+    )
+    rendered = render_heartbeat_prompt_markdown(payload)
+
+    # Outer task-body fence must be wider than any inner backtick run (including ````).
+    fence_match = re.search(r"^(`{4,})text\n(.*?)\n\1$", rendered, flags=re.MULTILINE | re.DOTALL)
+    assert fence_match is not None
+    assert len(fence_match.group(1)) >= 5
+    assert fence_match.group(2) == payload["task_body"]
+
+    # Every Generator Inputs regeneration command line must parse as a single code span.
+    expected_key = (
+        "thin_prompt_command"
+        if mode == "thin"
+        else "brief_prompt_command"
+        if mode == "brief"
+        else "expanded_prompt_command"
+    )
+    command_lines = [
+        line for line in rendered.splitlines() if line.startswith(f"- {expected_key}: ")
+    ]
+    assert len(command_lines) == 1
+    spans = _extract_commonmark_code_spans(command_lines[0].split(": ", 1)[1])
+    assert len(spans) == 1, command_lines[0]
+    copied_command = spans[0]
+    assert copied_command == payload[expected_key]
+
+    # Replaying the copied command through argv must preserve both rules literally.
+    argv = shlex.split(copied_command)
+    assert f"--permission-rule={permission}" in argv
+    assert f"--material-rule={material}" in argv
+
+    # Brief and compact bodies embed an inline detail regeneration command too.
+    if mode == "brief":
+        detail_line = next(
+            line for line in payload["task_body"].splitlines() if "heartbeat-prompt --compact" in line
+        )
+        detail_spans = _extract_commonmark_code_spans(detail_line)
+        assert len(detail_spans) == 1, detail_line
+        detail_argv = shlex.split(detail_spans[0])
+        assert "--compact" in detail_argv
+        assert f"--permission-rule={permission}" in detail_argv
+        assert f"--material-rule={material}" in detail_argv
+    elif mode == "compact":
+        detail_line = next(
+            line for line in payload["task_body"].splitlines() if line.startswith("Detail: ")
+        )
+        detail_spans = _extract_commonmark_code_spans(detail_line)
+        assert detail_spans == [payload["expanded_prompt_command"]]
+
+    # Error-recovery Markdown must also keep single code spans for backtick rules.
+    error_payload = build_heartbeat_prompt_error_payload(
+        goal_id="route-fixture",
+        error="missing identity",
+        registry_path=registry,
+        runtime_root=runtime,
+        permission_rule=permission,
+        material_queue_rule=material,
+        **{mode: True},
+    )
+    error_md = render_heartbeat_prompt_markdown(error_payload)
+    error_keys = (
+        ("thin_prompt_command",)
+        if mode == "thin"
+        else ("brief_prompt_command",)
+        if mode == "brief"
+        else ("expanded_prompt_command", "compact_prompt_command", "brief_prompt_command", "thin_prompt_command")
+    )
+    for key in error_keys:
+        line = next(ln for ln in error_md.splitlines() if ln.startswith(f"- {key}: "))
+        assert _extract_commonmark_code_spans(line.split(": ", 1)[1]) == [error_payload[key]]
+
+    # Default rules without backticks preserve standard single-backtick spans.
+    plain = render_heartbeat_prompt_markdown(
+        build_heartbeat_prompt(goal_id="route-fixture", registry_path=registry, **{mode: True})
+    )
+    plain_line = next(ln for ln in plain.splitlines() if ln.startswith(f"- {expected_key}: "))
+    assert plain_line.split(": ", 1)[1].startswith("`loopx ")
+    assert not plain_line.split(": ", 1)[1].startswith("``")
+
+
+@pytest.mark.parametrize("mode", ["full", "compact", "brief", "thin"])
+def test_cli_markdown_copy_replay_preserves_backtick_rules_verbatim(tmp_path, mode):
+    state = tmp_path / "STATE.md"
+    state.write_text("# Fixture Goal\n", encoding="utf-8")
+    runtime = tmp_path / "runtime"
+    registry = tmp_path / "registry.json"
+    registry.write_text(
+        json.dumps({
+            "common_runtime_root": str(runtime),
+            "goals": [{"id": "route-fixture", "repo": str(tmp_path), "state_file": "STATE.md"}],
+        }),
+        encoding="utf-8",
+    )
+    permission = "Only read `public` input files."
+    env = dict(os.environ, PYTHONPATH=str(cli.REPO_ROOT), HOME=str(tmp_path / "home"))
+    first = subprocess.run(
+        [
+            sys.executable, "-m", "loopx.entrypoint",
+            "--registry", str(registry), "--runtime-root", str(runtime),
+            "heartbeat-prompt", f"--{mode}", "--goal-id", "route-fixture",
+            "--permission-rule", permission,
+        ],
+        cwd=tmp_path, env=env, text=True, capture_output=True, check=False,
+    )
+    assert first.returncode == 0, first.stdout + first.stderr
+    expected_key = (
+        "thin_prompt_command"
+        if mode == "thin"
+        else "brief_prompt_command"
+        if mode == "brief"
+        else "compact_prompt_command"
+        if mode == "compact"
+        else "expanded_prompt_command"
+    )
+    cmd_line = next(
+        ln for ln in first.stdout.splitlines() if ln.startswith(f"- {expected_key}: ")
+    )
+    spans = _extract_commonmark_code_spans(cmd_line.split(": ", 1)[1])
+    assert len(spans) == 1, cmd_line
+    copied_argv = shlex.split(spans[0])
+    assert copied_argv[0] == "loopx"
+    assert f"--permission-rule={permission}" in copied_argv
+    replayed = subprocess.run(
+        [sys.executable, "-m", "loopx.entrypoint", *copied_argv[1:]],
+        cwd=tmp_path, env=env, text=True, capture_output=True, check=False,
+    )
+    assert replayed.returncode == 0, replayed.stdout + replayed.stderr
+    assert replayed.stdout == first.stdout
 
 
 @pytest.mark.parametrize("mode", ["full", "compact", "brief", "thin"])
