@@ -241,7 +241,13 @@ def _fetch_complete_pr_files(
                 observed.append(row | {"status": item.get("status"), "line_counts_known": line_counts_known,
                                        "previous_filename": item.get("previous_filename")})
         if len(paths) != len(files):
-            if len(paths) != expected_count or (not recover and not verified_snapshot()):
+            capped_split = recover or len(files) >= 3000
+            if len(paths) > expected_count if capped_split else len(paths) != expected_count:
+                return None
+            if not recover and (
+                not verified_snapshot()
+                or (capped_split and not all(row["line_counts_known"] for row in observed))
+            ):
                 return None
         elif len(files) == expected_count:
             # REST pages are not pinned to the GraphQL detail's revision. Even
