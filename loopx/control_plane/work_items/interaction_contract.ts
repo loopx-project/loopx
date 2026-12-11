@@ -1,6 +1,6 @@
 import {completeGoalNarrative} from "./goal_context_source.ts";
 import {actionSelectionNeedsRecovery} from "./action_selection_admission.ts";
-import {configuredGoalChecks} from "../goals/acceptance_contract.ts";
+import {configuredGoalChecks, hasGoalAcceptanceContent} from "../goals/acceptance_contract.ts";
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import {projectTurnStartUnavailableContext} from "../capability_hooks.ts";
 import { createHash } from "node:crypto";
@@ -1026,7 +1026,7 @@ export function projectInteractionWorkContext(request: JsonObject): JsonObject {
         && sourceMatchesSelection;
     }
     if (valid && read.source === "goal_acceptance") {
-      valid = (!!configuredGoalChecks(jsonObject(content!.goal_acceptance_contract)) || !!jsonObject(content!.goal_acceptance_contract)?.outcome_requirements || !!jsonObject(content!.goal_acceptance_contract)?.goal_objective);
+      valid = hasGoalAcceptanceContent(jsonObject(content!.goal_acceptance_contract));
     }
     if (valid && read.source === "selected_todo") {
       content = compactTodoContextSource(content!);

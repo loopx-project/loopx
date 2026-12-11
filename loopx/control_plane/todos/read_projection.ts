@@ -16,7 +16,7 @@ import {projectTodoSummary} from "./summary_projection.ts";
 import {projectTodoHandoffContext} from "./handoff_projection.ts";
 import {projectStandingDecisions} from "./standing_decision.ts";
 import {observeOutcomePrWaits} from "../goals/outcome_requirements.ts";
-import {configuredGoalChecks} from "../goals/acceptance_contract.ts";
+import {configuredGoalChecks, hasGoalAcceptanceContent} from "../goals/acceptance_contract.ts";
 import {normalizeTodoRepository} from "./work_requirements.ts";
 import codec from "./read_legacy_codec.json" with {type: "json"};
 
@@ -425,7 +425,7 @@ export async function projectCanonicalTodoFields(
   for (const role of targetRoles) {
     const section = role === "agent" ? "Agent Todo" : "User Todo / Owner Review Reading Queue";
     const projectAcceptance = role === "agent" && input.retained !== true && includeAcceptance &&
-      (checksConfigured || Object.keys(object(acceptance.outcome_requirements)).length || acceptance.goal_objective);
+      (checksConfigured || hasGoalAcceptanceContent(acceptance));
     const narrowForDetail = canNarrowDetail &&
       (!projectAcceptance || object(acceptance.outcome_requirements).current_lifetime !== true);
     const roleRows = all.filter(row =>

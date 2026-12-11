@@ -1,17 +1,30 @@
 import { useEffect, useRef, useState } from 'react';
+import {
+  readAcceptance,
+  resolveAcceptanceTreeView,
+  resolveTreeOwnerGate,
+  runGoalAcceptanceTree,
+  type AcceptanceTreeView,
+} from '../loopx/acceptance';
 import { fetchGoalBar, goalOf, type GoalBarRead } from '../loopx/launch';
 import { goalStatusInfo, goalTodoProgress, selectGoalSummary } from '../loopx/goal-summary';
 import type { LoopxAttention, LoopxGoal } from '../loopx/status';
 import type { Thread } from '../api';
 import { t } from '../i18n';
+import { AcceptanceTreeAdaptiveCard } from './GoalAcceptance';
+import {
+  mergeOverviewLiveTreeSnapshot,
+  reconcileOverviewAcceptanceTree,
+  type OverviewLiveTreeSnapshot,
+} from './GoalDetails';
 import { GoalLifecycle } from './GoalLifecycle';
 import { IconCrab, IconPanelRight } from './icons';
 
 /**
  * The current Goal summary inside the overview panel: clean two-line title, compact semantic
- * status pill, deduplicated next-step hint, hairline todo progress meter, and lightweight
- * manage/open-sidebar controls. Full `<GoalDetails>` opens in the docked right sidebar instead
- * of crowding the 340px overview popover.
+ * status pill, deduplicated next-step hint, hairline todo progress meter, adaptive first-screen
+ * `AcceptanceTree` card (only when configured; silent on `{}` legacy Goals), and one-click
+ * drilldown controls into full Goal details, Acceptance, or Research comparison.
  */
 export function LoopxGoalGroup({
   token,
@@ -21,6 +34,9 @@ export function LoopxGoalGroup({
   onChanged,
   detailOpen = false,
   onOpenDetail,
+  onOpenSection,
+  prefetchedTree,
+  onLiveTreeResolved,
 }: {
   token: string | undefined;
   thread: Thread;
@@ -31,11 +47,56 @@ export function LoopxGoalGroup({
   detailOpen?: boolean;
   /** Opens (or toggles) the right-side Goal detail sidebar. */
   onOpenDetail?: () => void;
+  /** Opens the right-side Goal detail sidebar directly on a targeted section (`acceptance` or `research`). */
+  onOpenSection?: (section: 'acceptance' | 'research') => void;
+  /** Optional prefetched live `AcceptanceTreeView` resolved by parent first-screen probe. */
+  prefetchedTree?: AcceptanceTreeView | null;
+  /** Reports live `AcceptanceTreeView` readback so parent desktop dock open-state stays synchronized. */
+  onLiveTreeResolved?: (goalId: string, tree: AcceptanceTreeView | null) => void;
 }) {
   const info = thread.loopxInfo;
+  const goalId = info?.goalId ?? '';
   const bound = Boolean(goalOf(thread));
   const [read, setRead] = useState<GoalBarRead | null>(null);
   const [revision, setRevision] = useState(0);
+  const [liveTree, setLiveTree] = useState<OverviewLiveTreeSnapshot | null>(null);
+  const [gateBusy, setGateBusy] = useState(false);
+  const [treeRunning, setTreeRunning] = useState(false);
+  const [gateError, setGateError] = useState('');
+  const gateFlight = useRef(false);
+  const goalIdRef = useRef(goalId);
+  goalIdRef.current = goalId;
+  const onLiveTreeResolvedRef = useRef(onLiveTreeResolved);
+  onLiveTreeResolvedRef.current = onLiveTreeResolved;
+
+  const parentContract = goalId && goal?.acceptance?.goalId === goalId ? goal.acceptance.contract : null;
+  const parentNativeRevision = parentContract?.acceptanceTree?.revision ?? null;
+  const parentNativeRevisionRef = useRef<number | null>(parentNativeRevision);
+  parentNativeRevisionRef.current = parentNativeRevision;
+  const parentTree = parentContract ? resolveAcceptanceTreeView(parentContract) : null;
+  const hasParentNativeTree = Boolean(parentContract?.acceptanceTree);
+
+  useEffect(() => {
+    setGateError('');
+    setLiveTree(null);
+  }, [goalId]);
+
+  useEffect(() => {
+    if (!goalId || !prefetchedTree) return;
+    setLiveTree(prev =>
+      mergeOverviewLiveTreeSnapshot(prev, goalId, prefetchedTree, {
+        floorRevision: parentNativeRevisionRef.current,
+      }),
+    );
+  }, [goalId, prefetchedTree]);
+
+  useEffect(() => {
+    if (!liveTree) return;
+    if (liveTree.goalId !== goalId || (parentNativeRevision !== null && parentNativeRevision >= liveTree.tree.revision)) {
+      setLiveTree(null);
+    }
+  }, [goalId, liveTree, parentNativeRevision]);
+
   // A scoped effect rejects late reads from a previous conversation or lifecycle refresh.
   useEffect(() => {
     setRead(null);
@@ -51,6 +112,33 @@ export function LoopxGoalGroup({
     const timer = setInterval(load, 20000);
     return () => { active = false; clearInterval(timer); };
   }, [thread.id, token, info?.goalId, info?.missing, bound, revision]);
+
+  useEffect(() => {
+    if (!token || !goalId || info?.missing || !bound) return;
+    if (hasParentNativeTree && revision === 0) return;
+    if (prefetchedTree !== undefined && revision === 0) return;
+    let active = true;
+    const controller = new AbortController();
+    const targetGoalId = goalId;
+    void readAcceptance(token, targetGoalId, controller.signal)
+      .then(readback => {
+        if (!active || controller.signal.aborted || goalIdRef.current !== targetGoalId) return;
+        const fallbackView = readback.contract ? resolveAcceptanceTreeView(readback.contract) : null;
+        setLiveTree(prev =>
+          mergeOverviewLiveTreeSnapshot(prev, targetGoalId, fallbackView, {
+            allowClear: true,
+            floorRevision: parentNativeRevisionRef.current,
+          }),
+        );
+        onLiveTreeResolvedRef.current?.(targetGoalId, fallbackView);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, [token, goalId, info?.missing, bound, hasParentNativeTree, prefetchedTree, revision]);
+
   const wasRunning = useRef({ id: thread.id, running: thread.status === 'running' });
   useEffect(() => {
     if (wasRunning.current.id === thread.id && wasRunning.current.running && thread.status !== 'running' && bound && !info?.missing) {
@@ -71,7 +159,70 @@ export function LoopxGoalGroup({
   });
   const hint = selectGoalSummary(title, [state?.summary, attention?.topTodo?.text, attention?.nextAction]);
   const progress = goalTodoProgress(state, attention);
+  const cardTree = reconcileOverviewAcceptanceTree(info.goalId, parentTree, parentNativeRevision, liveTree);
+  const writable = Boolean(token) && goal?.activationState !== 'stopped';
   const changed = () => { setRevision((value) => value + 1); onChanged(); };
+
+  const handleOwnerGate = async (decision: 'approve' | 'reject') => {
+    if (gateFlight.current || !writable || !cardTree?.pendingOwnerGate) return;
+    const targetGoalId = info.goalId;
+    const expectedGateId = cardTree.pendingOwnerGate.gateId;
+    gateFlight.current = true;
+    setGateBusy(true);
+    setGateError('');
+    try {
+      const readback = await readAcceptance(token, targetGoalId);
+      const liveGateId = readback.contract?.acceptanceTree?.pendingOwnerGate?.gateId ?? null;
+      if (liveGateId !== expectedGateId) {
+        throw new Error('stale_owner_gate');
+      }
+      const resolved = await resolveTreeOwnerGate(token, targetGoalId, decision, readback.providerRevision);
+      if (goalIdRef.current !== targetGoalId) return;
+      const nextTree = resolved.contract?.acceptanceTree ?? null;
+      if (nextTree) {
+        setLiveTree(prev =>
+          mergeOverviewLiveTreeSnapshot(prev, targetGoalId, nextTree, {
+            floorRevision: parentNativeRevisionRef.current,
+          }),
+        );
+        onLiveTreeResolvedRef.current?.(targetGoalId, nextTree);
+      }
+      changed();
+    } catch {
+      if (goalIdRef.current === targetGoalId) setGateError(t('loopx.accept.unconfirmed'));
+    } finally {
+      gateFlight.current = false;
+      setGateBusy(false);
+    }
+  };
+
+  const handleRunTree = async () => {
+    if (gateFlight.current || !writable || !cardTree) return;
+    const targetGoalId = info.goalId;
+    gateFlight.current = true;
+    setTreeRunning(true);
+    setGateError('');
+    try {
+      const readback = await readAcceptance(token, targetGoalId);
+      const ran = await runGoalAcceptanceTree(token, targetGoalId, readback.providerRevision, { run_mounted_packs: true });
+      if (goalIdRef.current !== targetGoalId) return;
+      const nextTree = ran.contract?.acceptanceTree ?? null;
+      if (nextTree) {
+        setLiveTree(prev =>
+          mergeOverviewLiveTreeSnapshot(prev, targetGoalId, nextTree, {
+            floorRevision: parentNativeRevisionRef.current,
+          }),
+        );
+        onLiveTreeResolvedRef.current?.(targetGoalId, nextTree);
+      }
+      changed();
+    } catch {
+      if (goalIdRef.current === targetGoalId) setGateError(t('loopx.accept.unconfirmed'));
+    } finally {
+      gateFlight.current = false;
+      setTreeRunning(false);
+    }
+  };
 
   return (
     <section className="overview-group open loopx-group" aria-label={t('loopx.panel.title')}>
@@ -110,11 +261,42 @@ export function LoopxGoalGroup({
                 <span className="loopx-card-progress-count">{progress.done}/{progress.total}</span>
               </div>
             )}
+            {cardTree && (
+              <AcceptanceTreeAdaptiveCard
+                tree={cardTree}
+                compact
+                writable={writable}
+                busy={gateBusy || treeRunning}
+                error={gateError}
+                onResolveOwnerGate={handleOwnerGate}
+                onRunTree={handleRunTree}
+              />
+            )}
             {bound && !read && !goal && <p className="loopx-group-note" role="status">{t('loopx.goal.reading')}</p>}
             {read?.freshness === 'unavailable' && <p className="loopx-group-note" role="status">{t('loopx.goal.stateUnavailable')}</p>}
             <div className="overview-goal-actions loopx-card-actions">
               {goal && (goal.activationState === 'active' || goal.activationState === 'stopped') && (
                 <GoalLifecycle token={token} goal={goal} onChanged={changed} />
+              )}
+              {cardTree && onOpenSection && (
+                <button
+                  type="button"
+                  className="overview-more loopx-group-open"
+                  data-testid="goal-overview-open-acceptance"
+                  onClick={() => onOpenSection('acceptance')}
+                >
+                  <span>{t('loopx.accept.title')}</span>
+                </button>
+              )}
+              {cardTree && cardTree.metrics.length > 0 && onOpenSection && (
+                <button
+                  type="button"
+                  className="overview-more loopx-group-open"
+                  data-testid="goal-overview-open-research"
+                  onClick={() => onOpenSection('research')}
+                >
+                  <span>{t('loopx.tabResearch')}</span>
+                </button>
               )}
               <button
                 type="button"

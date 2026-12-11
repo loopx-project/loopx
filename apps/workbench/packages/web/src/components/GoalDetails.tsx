@@ -140,8 +140,9 @@ function GoalOverviewRead({
     );
     return () => { active = false; controller.abort(); };
   }, [token, goalId, revision]);
+  const hasParentNativeTree = Boolean(parentContract?.acceptanceTree);
   useEffect(() => {
-    if (!token || !machineAvailable || parentContract !== null) return;
+    if (!token || !machineAvailable || hasParentNativeTree) return;
     let active = true;
     const controller = new AbortController();
     const targetGoalId = goalId;
@@ -161,7 +162,7 @@ function GoalOverviewRead({
       active = false;
       controller.abort();
     };
-  }, [token, machineAvailable, goalId, parentContract]);
+  }, [token, machineAvailable, goalId, hasParentNativeTree]);
   if (read.error) return <p className="goal-failure" role="alert">{read.error} <button type="button" className="ghost" onClick={() => { setRevision(value => value + 1); onRefresh?.(); }}>{t('common.retry')}</button></p>;
   if (!read.detail) return <p className="goal-empty" role="status">{t('common.loading')}</p>;
   const detail = read.detail;

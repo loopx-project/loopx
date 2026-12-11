@@ -544,6 +544,41 @@ export function resolveAcceptanceTreeView(contract: Contract | null | undefined)
   };
 }
 
+/** True when a Goal carries an `AcceptanceTree` (or pending `Owner Gate`) that should appear directly on the first screen; `{}` legacy Goals and non-Goal sessions return `false`. */
+export function goalHasFirstScreenAcceptanceTree(
+  goal: { goalId: string; acceptance?: Observation | null } | null | undefined,
+  goalId?: string | null,
+  liveTreeByGoalId?: ReadonlyMap<string, AcceptanceTreeView | null>,
+): boolean {
+  const targetGoalId = goalId ?? goal?.goalId ?? null;
+  if (!targetGoalId) return false;
+  if (liveTreeByGoalId?.has(targetGoalId) && (liveTreeByGoalId.get(targetGoalId) ?? null) !== null) {
+    return true;
+  }
+  const obs = goal?.acceptance?.goalId === targetGoalId ? goal.acceptance : null;
+  if (obs?.contract && resolveAcceptanceTreeView(obs.contract) !== null) return true;
+  if (obs?.guards.some(g => g.scope === 'acceptance_tree:owner_gate')) return true;
+  return false;
+}
+
+/**
+ * Resolves whether a desktop conversation overview dock should be open:
+ * - auto-opens on desktop when the selected bound Goal has an `AcceptanceTree` / `Owner Gate` (`autoEligible`)
+ *   without mutating the global `storedOpen` preference for ordinary chats or `{}` legacy Goals;
+ * - respects a manual collapse on `threadKey` (`dismissedKeys`) for the rest of the session until explicitly reopened.
+ */
+export function resolveThreadOverviewOpenState(opts: {
+  storedOpen: boolean;
+  autoEligible: boolean;
+  threadKey: string | null;
+  dismissedKeys: ReadonlySet<string>;
+}): boolean {
+  if (opts.threadKey !== null && opts.dismissedKeys.has(opts.threadKey)) {
+    return false;
+  }
+  return opts.storedOpen || (opts.autoEligible && opts.threadKey !== null);
+}
+
 /** The contract as the owner supplies it; `{}` (nothing declared) is a contract with nothing in it, not an error. */
 export function parseContract(raw: unknown): Contract | null {
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return null;
