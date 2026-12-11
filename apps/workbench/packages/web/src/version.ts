@@ -6,12 +6,21 @@
 
 /** The entry script an index.html names. Pure, so it can be tested directly. */
 export function entryScriptIn(html: string): string | null {
-  return /<script\b[^>]*\bsrc="([^"]+)"/.exec(html)?.[1] ?? null;
+  return (
+    /<script\b[^>]*\btype="module"[^>]*\bsrc="([^"]+)"/.exec(html)?.[1]
+    ?? /<script\b[^>]*\bsrc="([^"]+)"[^>]*\btype="module"/.exec(html)?.[1]
+    ?? /<script\b[^>]*\bsrc="([^"]+)"/.exec(html)?.[1]
+    ?? null
+  );
 }
 
 /** The entry script this page was loaded with. */
 function loadedEntryScript(): string | null {
-  return document.querySelector('script[src]')?.getAttribute('src') ?? null;
+  return (
+    document.querySelector('script[type="module"][src]')?.getAttribute('src')
+    ?? document.querySelector('script[src]')?.getAttribute('src')
+    ?? null
+  );
 }
 
 /** True when index.html, fetched fresh, names another entry script than the one running. */

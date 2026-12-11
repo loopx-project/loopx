@@ -54,6 +54,11 @@ import { buildForkAnchor, handoverBrief, synthesizeBrief, type ChainSegment } fr
 import { McpManager } from './mcp.js';
 import { SkillsManager } from './skills.js';
 import { isWithinWorkdirs, Workdirs } from './workdirs.js';
+
+export interface BrowseRootOptions {
+  /** Include the host user's home directory and personal notes as browse roots (disabled for link tokens). */
+  includeHome?: boolean;
+}
 import {
   coalesceToolEvents,
   compactDeltas,
@@ -1816,18 +1821,23 @@ export class ThreadManager {
 
   /**
    * The folders the file browser may stand on, most specific first: the thread's own directory,
-   * the agent's folders for this session, this machine's project directories, and the home
-   * directory. Read only, like every file the hub shows. Gone folders are left out.
+   * the agent's folders for this session, this machine's project directories, and (for permanent
+   * local sessions) the home directory. Read only, like every file the hub shows. Gone folders are
+   * left out.
    */
-  private browseRoots(thread: ThreadRecord): Array<{ path: string; kind: 'thread' | 'session' | 'project' | 'home' }> {
+  private browseRoots(
+    thread: ThreadRecord,
+    options?: BrowseRootOptions,
+  ): Array<{ path: string; kind: 'thread' | 'session' | 'project' | 'home' }> {
     const adapter = this.adapters.get(thread.agent);
+    const includeHome = options?.includeHome !== false;
     const named: Array<[string, 'thread' | 'session' | 'project' | 'home']> = [
       [thread.cwd, 'thread'],
       ...(thread.agentSessionId
         ? (adapter?.artifactDirs?.(thread.agentSessionId) ?? []).map((path): [string, 'session'] => [path, 'session'])
         : []),
       ...this.dirs.roots().map((path): [string, 'project'] => [path, 'project']),
-      [homedir(), 'home'],
+      ...(includeHome ? [[homedir(), 'home'] as [string, 'home']] : []),
     ];
     const roots: Array<{ path: string; kind: 'thread' | 'session' | 'project' | 'home' }> = [];
     const seen = new Set<string>();
@@ -1881,12 +1891,18 @@ export class ThreadManager {
    * link inside cannot point the way out. Anything else is "not found", whether it exists or not.
    * `root` is the real path of the folder it was found in, which the file browser counts from.
    */
-  resolveInThread(threadId: string, rawPath: unknown, notFound: HttpError, scope: 'browse' | 'task' = 'browse'): { real: string; root: string; rootIndex: number } {
+  resolveInThread(
+    threadId: string,
+    rawPath: unknown,
+    notFound: HttpError,
+    scope: 'browse' | 'task' = 'browse',
+    options?: BrowseRootOptions,
+  ): { real: string; root: string; rootIndex: number } {
     const thread = this.getThread(threadId);
     if (rawPath !== undefined && rawPath !== null && typeof rawPath !== 'string') throw new HttpError(400, 'path must be a string');
     if (typeof rawPath === 'string' && rawPath.length > 4096) throw new HttpError(400, 'path is too long');
     const given = !rawPath ? thread.cwd : expandHome(stripFileUrl(rawPath));
-    const roots = scope === 'browse' ? this.browseRoots(thread) : this.taskRoots(thread);
+    const roots = scope === 'browse' ? this.browseRoots(thread, options) : this.taskRoots(thread);
 
     const resolveCandidate = (candidate: string): { real: string; root: string; rootIndex: number } | null => {
       let real: string;
@@ -1921,8 +1937,11 @@ export class ThreadManager {
   }
 
   /** The folders the file browser can stand on, for the page's root switcher. */
-  threadRoots(threadId: string): { roots: Array<{ path: string; kind: 'thread' | 'session' | 'project' | 'home' }> } {
-    return { roots: this.browseRoots(this.getThread(threadId)) };
+  threadRoots(
+    threadId: string,
+    options?: BrowseRootOptions,
+  ): { roots: Array<{ path: string; kind: 'thread' | 'session' | 'project' | 'home' }> } {
+    return { roots: this.browseRoots(this.getThread(threadId), options) };
   }
 
   /** At most this many paths are asked about at once: a message's worth, and not a way to walk a disk. */
@@ -1933,14 +1952,14 @@ export class ThreadManager {
    * file, a folder, or missing. One that is there but not this thread's to read (see
    * resolveReadableFile) is `denied`, so the page can tell it from a missing one.
    */
-  threadPaths(threadId: string, rawPaths: unknown): { paths: AskedPath[] } {
+  threadPaths(threadId: string, rawPaths: unknown, options?: BrowseRootOptions): { paths: AskedPath[] } {
     if (!Array.isArray(rawPaths) || rawPaths.length > ThreadManager.MAX_ASKED_PATHS) throw new HttpError(400, `paths must be a list of at most ${ThreadManager.MAX_ASKED_PATHS}`);
     const notFound = new HttpError(404, 'no such file in this thread');
     const kind = (rawPath: string): AskedPath['kind'] => {
       if (rawPath.length > 4096) throw new HttpError(400, 'each path must be a non-empty string of at most 4096 characters');
       let real: string;
       try {
-        real = this.resolveReadableFile(threadId, rawPath, notFound).real;
+        real = this.resolveReadableFile(threadId, rawPath, notFound, options).real;
       } catch (error) {
         if (error === notFound) return 'missing';
         if (error instanceof HttpError && error.status === 403) return 'denied';
@@ -1967,10 +1986,10 @@ export class ThreadManager {
    * An image file the agent made or mentioned, for showing it in the thread. Only files the thread
    * may show (see resolveReadableFile), and only real images: one of the four bitmap formats, or an SVG.
    */
-  getThreadImage(threadId: string, rawPath: unknown): { path: string; mimeType: string; size: number } {
+  getThreadImage(threadId: string, rawPath: unknown, options?: BrowseRootOptions): { path: string; mimeType: string; size: number } {
     const notFound = new HttpError(404, 'no such image in this thread');
     if (typeof rawPath !== 'string' || !rawPath) throw new HttpError(400, 'path is required');
-    const { real } = this.resolveReadableFile(threadId, rawPath, notFound);
+    const { real } = this.resolveReadableFile(threadId, rawPath, notFound, options);
 
     const stat = statSync(real);
     if (!stat.isFile()) throw notFound;
@@ -1994,26 +2013,26 @@ export class ThreadManager {
    * real path, size and the name to save it under. Unlike the image route this puts no ceiling on
    * size and does not care what kind of file it is — a download is a download, a video streams.
    */
-  getThreadDownload(threadId: string, rawPath: unknown): { path: string; mimeType: string; size: number; name: string } {
+  getThreadDownload(threadId: string, rawPath: unknown, options?: BrowseRootOptions): { path: string; mimeType: string; size: number; name: string } {
     const notFound = new HttpError(404, 'no such file in this thread');
     if (typeof rawPath !== 'string' || !rawPath) throw new HttpError(400, 'path is required');
-    const { real } = this.resolveReadableFile(threadId, rawPath, notFound);
+    const { real } = this.resolveReadableFile(threadId, rawPath, notFound, options);
     const stat = statSync(real);
     if (!stat.isFile()) throw notFound;
     return { path: real, mimeType: downloadType(real), size: stat.size, name: basename(real) };
   }
 
   /** One folder of the thread's directory, for the file browser. No path: the thread's directory itself. */
-  async listThreadDir(threadId: string, rawPath: unknown): Promise<{ root: string; path: string } & Listing> {
-    const { real, root } = this.resolveInThread(threadId, rawPath, new HttpError(404, 'no such folder in this thread'));
+  async listThreadDir(threadId: string, rawPath: unknown, options?: BrowseRootOptions): Promise<{ root: string; path: string } & Listing> {
+    const { real, root } = this.resolveInThread(threadId, rawPath, new HttpError(404, 'no such folder in this thread'), 'browse', options);
     if (!statSync(real).isDirectory()) throw new HttpError(404, 'no such folder in this thread');
     return { root, path: real, ...(await listDir(real)) };
   }
 
   /** Files under the thread's directory (or another browse root, when `rawPath` names one) whose path matches a search, relative to it. */
-  async findThreadFiles(threadId: string, query: unknown, rawPath?: unknown): Promise<{ root: string; paths: string[]; truncated: boolean }> {
+  async findThreadFiles(threadId: string, query: unknown, rawPath?: unknown, options?: BrowseRootOptions): Promise<{ root: string; paths: string[]; truncated: boolean }> {
     if (typeof query !== 'string' || query.length > 200) throw new HttpError(400, 'q must be a short string');
-    const { real } = this.resolveInThread(threadId, rawPath ?? null, new HttpError(404, 'the thread directory is gone'));
+    const { real } = this.resolveInThread(threadId, rawPath ?? null, new HttpError(404, 'the thread directory is gone'), 'browse', options);
     return { root: real, ...(await findFiles(real, query)) };
   }
 
@@ -2021,7 +2040,7 @@ export class ThreadManager {
    * One file of the thread's directory (or another browse root, or a single referenced HTML/SVG file),
    * resolved and checked for sandbox previews.
    */
-  threadFile(threadId: string, rawPath: unknown): { real: string; rel: string } {
+  threadFile(threadId: string, rawPath: unknown, options?: BrowseRootOptions): { real: string; rel: string } {
     const notFound = new HttpError(404, 'no such file in this thread');
     if (typeof rawPath === 'string') {
       // Single-file grant for an explicitly referenced HTML/SVG outside browseRoots:
@@ -2043,7 +2062,7 @@ export class ThreadManager {
       if (rootMatch) {
         const idx = Number(rootMatch[1]);
         const subPath = rootMatch[2]!;
-        const roots = this.browseRoots(this.getThread(threadId));
+        const roots = this.browseRoots(this.getThread(threadId), options);
         const root = idx > 0 && idx < roots.length ? roots[idx] : undefined;
         if (!root) throw notFound;
         let real: string;
@@ -2060,7 +2079,7 @@ export class ThreadManager {
     }
 
     try {
-      const { real, root, rootIndex } = this.resolveInThread(threadId, rawPath, notFound);
+      const { real, root, rootIndex } = this.resolveInThread(threadId, rawPath, notFound, 'browse', options);
       if (!statSync(real).isFile()) throw notFound;
       const relPath = real === root ? '' : real.slice(root.length + 1).split(sep).join('/');
       return { real, rel: rootIndex > 0 ? `__root/${rootIndex}/${relPath}` : relPath };
@@ -2073,7 +2092,7 @@ export class ThreadManager {
     if (typeof rawPath !== 'string' || !rawPath || !/\.(?:html?|svg)$/i.test(stripFileUrl(rawPath))) throw notFound;
     let real: string;
     try {
-      real = this.resolveReadableFile(threadId, rawPath, notFound).real;
+      real = this.resolveReadableFile(threadId, rawPath, notFound, options).real;
     } catch {
       throw notFound;
     }
@@ -2089,18 +2108,19 @@ export class ThreadManager {
     return { real, rel: `__ref/${refId}/${basename(real)}` };
   }
 
-  readThreadText(threadId: string, rawPath: unknown): { root: string; path: string; hash: string | null; editable: boolean } & TextFile {
+  readThreadText(threadId: string, rawPath: unknown, options?: BrowseRootOptions): { root: string; path: string; hash: string | null; editable: boolean } & TextFile {
     const notFound = new HttpError(404, 'no such file in this thread');
     if (typeof rawPath !== 'string' || !rawPath) throw new HttpError(400, 'path is required');
     // The person's notes open from any thread, editable; anything else as the file viewer allows.
-    const note = isAbsolute(rawPath) || rawPath.startsWith('file://') ? noteFile(rawPath) : null;
+    const includeHome = options?.includeHome !== false;
+    const note = includeHome && (isAbsolute(rawPath) || rawPath.startsWith('file://')) ? noteFile(rawPath) : null;
     if (note) {
       this.getThread(threadId);
       const file = readText(note);
       const whole = file.text !== null && !file.truncated;
       return { root: this.threadView(threadId).cwdReal, path: note, ...file, editable: whole };
     }
-    const { real, root } = this.resolveReadableFile(threadId, rawPath, notFound);
+    const { real, root } = this.resolveReadableFile(threadId, rawPath, notFound, options);
     if (!statSync(real).isFile()) throw notFound;
     const file = readText(real);
     // A whole text file gets a hash, so an edit can tell whether the file moved on under it.
@@ -2158,11 +2178,17 @@ export class ThreadManager {
    * is readable on its own. A file that is not there is 404; one that is but was never named, 403,
    * so the page can tell a missing file from one it may not show.
    */
-  private resolveReadableFile(threadId: string, rawPath: string, notFound: HttpError): { real: string; root: string } {
-    const note = isAbsolute(rawPath) || rawPath.startsWith('file://') ? noteFile(rawPath) : null;
+  private resolveReadableFile(
+    threadId: string,
+    rawPath: string,
+    notFound: HttpError,
+    options?: BrowseRootOptions,
+  ): { real: string; root: string } {
+    const includeHome = options?.includeHome !== false;
+    const note = includeHome && (isAbsolute(rawPath) || rawPath.startsWith('file://')) ? noteFile(rawPath) : null;
     if (note) return { real: note, root: this.threadView(threadId).cwdReal };
     try {
-      return this.resolveInThread(threadId, rawPath, notFound);
+      return this.resolveInThread(threadId, rawPath, notFound, 'browse', options);
     } catch (error) {
       if (error !== notFound) throw error;
     }

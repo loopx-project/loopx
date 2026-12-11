@@ -9,12 +9,58 @@ export interface PreviewNote extends PreviewPick {
   comment: string;
   receipt: { turnId: string } | { queued: true; id: string } | null;
 }
+export interface PreviewPolicy {
+  loopback: boolean;
+  previewPort: number | null;
+  allowedOrigins: string[];
+}
+
 /** A development server stays on its own origin, just like file previews. */
 export function externalPreview(path: string, appOrigin: string): string | null {
   if (!/^https?:\/\//i.test(path)) return null;
   const url = new URL(path);
   if (url.username || url.password || url.origin === appOrigin) throw new Error('Preview must use a separate origin without credentials');
   return url.href;
+}
+
+/** Matches the daemon SPA CSP frame-src loopback allowlist (`127.0.0.1:*` and `localhost:*`). */
+export function isLoopbackPreviewOrigin(rawUrl: string): boolean {
+  try {
+    const url = new URL(rawUrl);
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return false;
+    const host = url.hostname.toLowerCase();
+    return host === '127.0.0.1' || host === 'localhost';
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Mirrors the daemon SPA CSP frame-src authorization so PreviewPanel never mounts an iframe
+ * that the browser will silently block as an opaque CSP error page.
+ */
+export function isApprovedExternalPreview(
+  rawUrl: string,
+  appOrigin: string,
+  policy?: PreviewPolicy | null,
+): boolean {
+  const href = externalPreview(rawUrl, appOrigin);
+  if (!href) return false;
+  const target = new URL(href);
+  if ((policy?.loopback ?? true) && isLoopbackPreviewOrigin(href)) return true;
+  if (policy?.previewPort && appOrigin) {
+    try {
+      const appUrl = new URL(appOrigin);
+      const expectedPort = String(policy.previewPort);
+      const targetPort = target.port || (target.protocol === 'https:' ? '443' : '80');
+      if (target.hostname.toLowerCase() === appUrl.hostname.toLowerCase() && targetPort === expectedPort) {
+        return true;
+      }
+    } catch {
+      // ignore invalid appOrigin
+    }
+  }
+  return Boolean(policy?.allowedOrigins?.includes(target.origin));
 }
 export function isPreviewPick(value: unknown): value is PreviewPick {
   const v = value as PreviewPick | null;

@@ -52,8 +52,8 @@ test('a stream that keeps talking, pings included, is left alone', async () => {
   }
 });
 
-test('entryScriptIn reads the script a built index.html loads', () => {
-  const html = '<!doctype html><html><head><script type="module" crossorigin src="/assets/index-AbC_12-x.js"></script><link rel="stylesheet" href="/assets/index-Zz.css"></head></html>';
+test('entryScriptIn reads the module entry script a built index.html loads even after bootstrap.js', () => {
+  const html = '<!doctype html><html><head><script src="/bootstrap.js"></script><script type="module" crossorigin src="/assets/index-AbC_12-x.js"></script><link rel="stylesheet" href="/assets/index-Zz.css"></head></html>';
   assert.equal(entryScriptIn(html), '/assets/index-AbC_12-x.js');
   assert.equal(entryScriptIn('<html><body>no scripts</body></html>'), null);
 });

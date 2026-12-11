@@ -1362,6 +1362,7 @@ export const en: Messages = {
   'preview.newTab': 'New tab',
   'preview.close': 'Close preview',
   'preview.opening': 'Opening…',
+  'preview.blockedOrigin': (origin: string) => `Embedded preview is blocked for ${origin}. Only local loopback dev servers and origins in LOOPX_WORKBENCH_PREVIEW_ORIGINS can load inside the panel.`,
 
   // Selected text
   'selection.commentPlaceholder': 'Add an optional comment…',
