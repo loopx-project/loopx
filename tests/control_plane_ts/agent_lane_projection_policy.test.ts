@@ -92,3 +92,31 @@ test("compacts attention items, run history, and agent management projection for
 test("returns applied=false when agent_id is blank", () => {
   assert.deepEqual(compactAgentLaneStatusPayload({agent_id: "   "}), {applied: false});
 });
+
+test("counts and truncates recommended_action by Unicode code points without splitting surrogates", () => {
+  const belowLimitWithEmoji = `${"😀".repeat(120)}abcd`; // 124 code points, 244 UTF-16 code units
+  const boundaryTruncated = `${"a".repeat(236)}😀${"b".repeat(10)}`; // 😀 at code point 237 (index 236)
+
+  const keepRes = compactAgentLaneStatusPayload({
+    agent_id: "agent-u",
+    run_history: {
+      recent_runs: [{goal_id: "g-u", agent_id: "agent-u", recommended_action: belowLimitWithEmoji}],
+    },
+  });
+  assert.equal(keepRes.applied, true);
+  assert.equal(
+    (keepRes.updates as Record<string, any>).run_history.latest_agent_run.recommended_action,
+    belowLimitWithEmoji,
+  );
+
+  const truncRes = compactAgentLaneStatusPayload({
+    agent_id: "agent-u",
+    run_history: {
+      recent_runs: [{goal_id: "g-u", agent_id: "agent-u", recommended_action: boundaryTruncated}],
+    },
+  });
+  const compactedAction = (truncRes.updates as Record<string, any>).run_history.latest_agent_run
+    .recommended_action as string;
+  assert.equal(compactedAction, `${"a".repeat(236)}😀...`);
+  assert.equal(Buffer.from(compactedAction, "utf8").toString("utf8"), compactedAction);
+});

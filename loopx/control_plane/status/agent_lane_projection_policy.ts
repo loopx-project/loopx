@@ -2,7 +2,8 @@
  * TypeScript single-authority owner for agent-lane status payload compaction
  * inside the `status` bounded context.
  */
-import type {JsonObject, JsonValue} from "../effect_program.ts";
+import type {JsonObject} from "../runtime_decode.ts";
+import {isPythonWhitespaceCode, stripPythonWhitespace} from "../coordination/python_whitespace.ts";
 
 const PAYLOAD_COMPACTION_SCHEMA_VERSION = "agent_lane_status_payload_compaction_v0";
 const FRONTIER_COMPACTION_SCHEMA_VERSION = "agent_lane_goal_frontier_compaction_v0";
@@ -71,7 +72,23 @@ function trimmedStr(value: unknown): string {
   if (value === null || value === undefined || value === false || value === 0 || value === "") {
     return "";
   }
-  return String(value).trim();
+  return stripPythonWhitespace(String(value));
+}
+
+function truncateCodePoints(value: string, maxCodePoints: number): string {
+  const codePoints = Array.from(value);
+  if (codePoints.length <= maxCodePoints) {
+    return value;
+  }
+  let end = Math.max(0, maxCodePoints - 3);
+  while (end > 0) {
+    const code = codePoints[end - 1]?.codePointAt(0);
+    if (code === undefined || !isPythonWhitespaceCode(code)) {
+      break;
+    }
+    end -= 1;
+  }
+  return `${codePoints.slice(0, end).join("")}...`;
 }
 
 function pickNonNull(source: JsonObject, keys: readonly string[]): JsonObject {
@@ -96,10 +113,7 @@ function compactRun(value: unknown): JsonObject | null {
   ]);
   const recommendation = trimmedStr(value.recommended_action);
   if (recommendation) {
-    compact.recommended_action =
-      recommendation.length <= 240
-        ? recommendation
-        : `${recommendation.slice(0, 237).trimEnd()}...`;
+    compact.recommended_action = truncateCodePoints(recommendation, 240);
   }
   return Object.keys(compact).length > 0 ? compact : null;
 }
@@ -225,8 +239,8 @@ function compactVisionAudit(value: unknown): JsonObject | null {
     "authoritative_evidence_kinds",
     "required_before_closeout",
   ] as const) {
-    if (Array.isArray(value[key])) {
-      compact[`${key}_count`] = (value[key] as JsonValue[]).length;
+      if (Array.isArray(value[key])) {
+      compact[`${key}_count`] = (value[key] as unknown[]).length;
     }
   }
   return compact;
@@ -300,7 +314,7 @@ function compactGoalChannel(value: unknown): JsonObject | null {
       : isRecord(raw)
         ? Object.keys(raw).length
         : typeof raw === "string"
-          ? raw.length
+          ? Array.from(raw).length
           : 0;
     const singular = key.endsWith("s") ? key.slice(0, -1) : key;
     payloadCompaction[`omitted_${singular}_count`] = count;
@@ -374,7 +388,7 @@ export function compactAgentLaneStatusPayload(params: JsonObject): JsonObject {
 
   const queue = params.attention_queue;
   if (isRecord(queue) && Array.isArray(queue.items)) {
-    const nextItems: JsonValue[] = [];
+    const nextItems: unknown[] = [];
     for (const entry of queue.items) {
       if (!isRecord(entry)) {
         nextItems.push(entry);
