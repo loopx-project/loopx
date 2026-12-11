@@ -127,6 +127,7 @@ export interface SharedGoalAlignmentRequest extends JsonObject {
   unclaimed_eligible: UnclaimedEligibleFacts[];
   peer_claimed_bound_todo_ids: string[];
   open_lane_replan_obligation_required: boolean;
+  include_titles?: boolean;
   caller_lanes?: CallerLaneSummary[];
   peer_frontiers?: PeerFrontierItem[];
 }
@@ -536,11 +537,17 @@ export function decodeSharedGoalAlignmentRequest(
     );
   }
   const agentIdValue = agentId(request.agent_id, "shared_goal_alignment.agent_id");
+  const includeTitles = request.include_titles === undefined
+    ? false
+    : requireBoolean(request.include_titles, "shared_goal_alignment.include_titles");
   if (request.work_items !== undefined) {
     for (const key of ["claims", "frontier_counts", "unclaimed_eligible", "peer_claimed_bound_todo_ids", "caller_lanes", "peer_frontiers"]) {
       if (request[key] !== undefined) throw new EffectRuntimeRequestError("work_items cannot mix with preselected alignment facts");
     }
-    request = {...request, ...sharedGoalWorkFacts(request.work_items, agentIdValue, request.observed_at)};
+    request = {
+      ...request,
+      ...sharedGoalWorkFacts(request.work_items, agentIdValue, request.observed_at, { includeTitles }),
+    };
   }
   const sourceBasis = decodeSourceBasis(request.source_basis);
   const frontier = decodeFrontierBasis(request.frontier_basis, sourceBasis);
@@ -567,6 +574,7 @@ export function decodeSharedGoalAlignmentRequest(
       claimedTodoIds,
     ),
     open_lane_replan_obligation_required: openLaneReplanObligationRequired,
+    include_titles: includeTitles,
     caller_lanes: decodeCallerLanes(request.caller_lanes),
     peer_frontiers: decodePeerFrontiers(request.peer_frontiers),
   };

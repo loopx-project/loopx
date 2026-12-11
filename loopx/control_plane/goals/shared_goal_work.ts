@@ -16,12 +16,45 @@ import { AuthorityStoreProtocolError } from "../coordination/authority_store_cod
 import { normalizeWriteScopes } from "../work_items/write_scope_codec.ts";
 import { normalizeTodoRepository } from "../todos/work_requirements.ts";
 
-function laneFields(item: JsonObject, leaseActive: boolean | null): JsonObject {
+const UNIX_ABS_PATH_RE = /(?<![A-Za-z0-9_:/.-])(?:\/[A-Za-z0-9._-]+){2,}\/?/gu;
+const HOME_REL_PATH_RE = /(?<![A-Za-z0-9_])~\/[A-Za-z0-9._/-]+/gu;
+const WIN_ABS_PATH_RE = /\b[A-Za-z]:\\[A-Za-z0-9._\\/-]+/gu;
+
+export const MAX_COMPACT_WORK_TITLE_CHARS = 80;
+
+/**
+ * Normalize a Todo title/text into a single-line public-safe excerpt with
+ * local filesystem paths redacted to `<path>`.
+ */
+export function compactPublicWorkTitle(
+  rawText: unknown,
+  maxChars: number = MAX_COMPACT_WORK_TITLE_CHARS,
+): string | null {
+  if (typeof rawText !== "string") return null;
+  const collapsed = rawText.replace(/\s+/gu, " ").trim();
+  if (!collapsed) return null;
+  const redacted = collapsed
+    .replace(HOME_REL_PATH_RE, "<path>")
+    .replace(WIN_ABS_PATH_RE, "<path>")
+    .replace(UNIX_ABS_PATH_RE, "<path>");
+  const effectiveMax = Math.max(16, Math.trunc(maxChars));
+  const codePoints = Array.from(redacted);
+  if (codePoints.length <= effectiveMax) {
+    return redacted;
+  }
+  return codePoints.slice(0, Math.max(1, effectiveMax - 1)).join("").trimEnd() + "…";
+}
+
+function laneFields(
+  item: JsonObject,
+  leaseActive: boolean | null,
+  includeTitle: boolean = false,
+): JsonObject {
   const priority = optionalNonEmptyString(item.priority, "priority");
   const normalizedPriority = priority && /^p[0-4]$/iu.test(priority.trim()) ? priority.trim().toUpperCase() : null;
   const actionKind = optionalNonEmptyString(item.action_kind, "action_kind");
   const taskDomain = optionalNonEmptyString(item.task_domain, "task_domain");
-  return {
+  const base: JsonObject = {
     todo_id: String(item.todo_id),
     priority: normalizedPriority,
     action_kind: actionKind ? actionKind.trim().toLowerCase() : null,
@@ -32,6 +65,10 @@ function laneFields(item: JsonObject, leaseActive: boolean | null): JsonObject {
     completion_validation_required: item.completion_validation_required === true,
     lease_active: leaseActive,
   };
+  if (includeTitle) {
+    base.compact_title = compactPublicWorkTitle(item.title ?? item.text);
+  }
+  return base;
 }
 
 /** Validate active lease credentials symmetrically for callers and peers. */
@@ -70,7 +107,7 @@ function parseKnownTaskLease(lease: JsonObject): LeaseRecord {
   return lease as LeaseRecord;
 }
 
-function peerLeaseActive(item: JsonObject, now: Date): boolean | null {
+export function evaluatePeerItemLeaseActive(item: JsonObject, now: Date): boolean | null {
   if (item.lease_read_error != null) return null;
   if (item.lease == null) return false;
   try {
@@ -81,7 +118,13 @@ function peerLeaseActive(item: JsonObject, now: Date): boolean | null {
   }
 }
 
-export function sharedGoalWorkFacts(value: unknown, agent: string, observedAt: unknown): JsonObject {
+export function sharedGoalWorkFacts(
+  value: unknown,
+  agent: string,
+  observedAt: unknown,
+  options?: { includeTitles?: boolean },
+): JsonObject {
+  const includeTitles = options?.includeTitles === true;
   if (typeof observedAt !== "string" || !Number.isFinite(Date.parse(observedAt))) {
     throw new EffectRuntimeRequestError("shared goal work requires a valid observed_at");
   }
@@ -143,7 +186,10 @@ export function sharedGoalWorkFacts(value: unknown, agent: string, observedAt: u
       unclaimed_advancement_count: unclaimed.length, other_agent_claimed_advancement_count: peers.length},
     claims,
     caller_lanes: current.map((item) => laneFields(item, activeCallerLease.get(String(item.todo_id)) ?? false)),
-    peer_frontiers: peers.map((item) => ({agent_id: item.claimed_by, ...laneFields(item, peerLeaseActive(item, now))})),
+    peer_frontiers: peers.map((item) => ({
+      agent_id: item.claimed_by,
+      ...laneFields(item, evaluatePeerItemLeaseActive(item, now), includeTitles),
+    })),
     unclaimed_eligible: unclaimed.map((item) => ({todo_id: item.todo_id, task_class: "advancement_task"})),
     peer_claimed_bound_todo_ids: peers.filter((item) => item.bound_agent === agent).map((item) => item.todo_id),
     goal_todo_inventory: inventory,

@@ -6,6 +6,7 @@ import json
 import os
 import re
 import tempfile
+from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -29,6 +30,15 @@ PEER_COORDINATION_DIGEST_PROJECTION_SCHEMA = "peer_coordination_digest_projectio
 PEER_COORDINATION_DIGEST_SCHEMA = "peer_digest_v0"
 PEER_COORDINATION_CURSOR_SCHEMA = "peer_coordination_cursor_v0"
 PEER_COORDINATION_DIGEST_DISABLE_ENV = "LOOPX_PEER_COORDINATION_DIGEST"
+SHARED_GOAL_SIBLING_PEER_WORK_EFFECT_METHOD = "goal.shared_goal_sibling_peer_work.project"
+SHARED_GOAL_SIBLING_PEER_WORK_SCHEMA = "shared_goal_sibling_peer_work_v0"
+SHARED_GOAL_SIBLING_PEER_WORK_MAX_ITEMS = 4
+SHARED_GOAL_SIBLING_PEER_WORK_MAX_TITLE_CHARS = 80
+SHARED_GOAL_SIBLING_PEER_WORK_MAX_BYTES = 600
+SHARED_GOAL_SIBLING_PEER_SIGNAL_MAX_BYTES = 240
+_MAX_SESSION_SIBLING_BASIS_ENTRIES = 256
+# Key: (runtime_root, goal_id, agent_id, scope_key) -> (basis_digest, origin_ingress_id)
+_SESSION_SIBLING_BASIS_CACHE: OrderedDict[tuple[str, str, str, str], tuple[str, str]] = OrderedDict()
 
 _SAFE_SEGMENT_RE = re.compile(r"^[^\\/\s]+$")
 _DISABLED_TOKENS = frozenset({"0", "false", "off", "disabled", "no"})
@@ -945,3 +955,307 @@ def maybe_commit_captured_peer_coordination_cursor(
         displayed_opportunity_ids=displayed_opportunity_ids_from_digest(digest),
         turn_instance_id=turn_id,
     )
+
+
+def clear_sibling_peer_work_dedup_cache() -> None:
+    """Clear in-process session basis deduplication entries (for deterministic tests)."""
+    _SESSION_SIBLING_BASIS_CACHE.clear()
+
+
+def _seen_sibling_basis_for_scope(
+    *,
+    runtime_root: Path,
+    goal_id: str,
+    agent_id: str,
+    dedup_scope_key: str | None,
+    ingress_id: str | None,
+) -> str | None:
+    scope = str(dedup_scope_key or "").strip()
+    if not scope:
+        return None
+    cache_key = (str(runtime_root.expanduser()), goal_id, agent_id, scope)
+    cached = _SESSION_SIBLING_BASIS_CACHE.get(cache_key)
+    if cached is None:
+        return None
+    basis_digest, first_ingress_id = cached
+    current_ingress = str(ingress_id or "").strip()
+    # A retry of the exact same ingress_id must observe the same message bytes as its
+    # initial attempt; only subsequent distinct ingress events suppress unchanged basis.
+    if current_ingress and first_ingress_id and current_ingress == first_ingress_id:
+        return None
+    return basis_digest
+
+
+def commit_sibling_peer_work_dedup_basis(
+    *,
+    runtime_root: Path,
+    goal_id: str,
+    agent_id: str,
+    dedup_scope_key: str | None,
+    basis_digest: str | None,
+    ingress_id: str | None = None,
+) -> None:
+    """Record delivered sibling-peer snapshot basis for one active session/turn scope."""
+    scope = str(dedup_scope_key or "").strip()
+    digest = str(basis_digest or "").strip()
+    normalized_agent = normalize_todo_claimed_by(agent_id)
+    if not scope or not digest or not goal_id or not normalized_agent:
+        return
+    cache_key = (str(runtime_root.expanduser()), str(goal_id).strip(), normalized_agent, scope)
+    existing = _SESSION_SIBLING_BASIS_CACHE.get(cache_key)
+    recorded_ingress = str(ingress_id or "").strip()
+    if existing is not None and existing[0] == digest and existing[1]:
+        recorded_ingress = existing[1]
+    _SESSION_SIBLING_BASIS_CACHE[cache_key] = (digest, recorded_ingress)
+    _SESSION_SIBLING_BASIS_CACHE.move_to_end(cache_key)
+    while len(_SESSION_SIBLING_BASIS_CACHE) > _MAX_SESSION_SIBLING_BASIS_ENTRIES:
+        _SESSION_SIBLING_BASIS_CACHE.popitem(last=False)
+
+
+def _truncate_utf8_safe(text: str, max_bytes: int) -> str:
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text
+    if max_bytes <= 3:
+        return encoded[:max_bytes].decode("utf-8", errors="ignore")
+    trimmed = encoded[: max_bytes - 3].decode("utf-8", errors="ignore").rstrip()
+    return trimmed + "..."
+
+
+def project_shared_goal_sibling_peer_work(
+    *,
+    registry_path: Path,
+    runtime_root: Path,
+    goal_id: str,
+    agent_id: str,
+    max_items: int = SHARED_GOAL_SIBLING_PEER_WORK_MAX_ITEMS,
+    max_title_chars: int = SHARED_GOAL_SIBLING_PEER_WORK_MAX_TITLE_CHARS,
+    max_bytes: int = SHARED_GOAL_SIBLING_PEER_WORK_MAX_BYTES,
+    seen_basis_digest: str | None = None,
+    respect_digest_disable: bool = True,
+) -> dict[str, Any] | None:
+    """Project an O(1)-bounded read-only snapshot via the TypeScript control-plane owner.
+
+    Returns ``None`` (0 bytes overhead) for single-agent Goals, when no sibling peer
+    holds an open claimed Todo, when ``seen_basis_digest`` matches the live snapshot,
+    or when canonical Todo authority is temporarily unavailable (fail-open so optional
+    peer awareness never blocks message admission or steering delivery).
+    """
+    normalized_goal_id = str(goal_id or "").strip()
+    normalized_agent_id = normalize_todo_claimed_by(agent_id)
+    if not normalized_goal_id or not normalized_agent_id or max_items <= 0:
+        return None
+    if respect_digest_disable and peer_coordination_digest_disabled():
+        return None
+    try:
+        from ..coordination.local_authority import (
+            CanonicalAuthorityRequired,
+            LocalCoordinationAuthorityUnavailable,
+        )
+
+        request: dict[str, Any] = {
+            "goal_id": normalized_goal_id,
+            "agent_id": normalized_agent_id,
+            "registry_path": str(Path(registry_path).expanduser()),
+            "runtime_root": str(Path(runtime_root).expanduser()),
+            "max_items": int(max_items),
+            "max_title_chars": max(16, int(max_title_chars)),
+            "max_bytes": max(160, int(max_bytes)),
+            "respect_digest_disable": bool(respect_digest_disable),
+        }
+        if isinstance(seen_basis_digest, str) and seen_basis_digest.strip():
+            request["seen_basis_digest"] = seen_basis_digest.strip()
+        raw_result = effect_runtime_result(
+            SHARED_GOAL_SIBLING_PEER_WORK_EFFECT_METHOD,
+            request,
+        )
+    except (
+        CanonicalAuthorityRequired,
+        LocalCoordinationAuthorityUnavailable,
+        EffectRuntimeRejected,
+        OSError,
+        ValueError,
+        RuntimeError,
+    ):
+        return None
+    if not isinstance(raw_result, Mapping) or raw_result.get("ok") is not True:
+        return None
+    projection = raw_result.get("projection")
+    if not isinstance(projection, Mapping):
+        return None
+    if (
+        projection.get("schema_version") != SHARED_GOAL_SIBLING_PEER_WORK_SCHEMA
+        or projection.get("read_only") is not True
+        or projection.get("grants_authority") is not False
+    ):
+        return None
+    return dict(projection)
+
+
+def format_shared_goal_sibling_peer_work_guidance(
+    projection: Mapping[str, Any] | None,
+    *,
+    max_bytes: int = SHARED_GOAL_SIBLING_PEER_WORK_MAX_BYTES,
+) -> str:
+    """Render a strictly byte-bounded sibling-peer ownership block with pull-on-demand hint."""
+    if not isinstance(projection, Mapping) or max_bytes < 160:
+        return ""
+    pre_rendered = projection.get("rendered_guidance")
+    if (
+        max_bytes == SHARED_GOAL_SIBLING_PEER_WORK_MAX_BYTES
+        and isinstance(pre_rendered, str)
+        and pre_rendered
+        and len(pre_rendered.encode("utf-8")) <= max_bytes
+    ):
+        return pre_rendered
+    items = projection.get("items")
+    if not isinstance(items, Sequence) or isinstance(items, (str, bytes)) or not items:
+        return ""
+    goal_id = str(projection.get("goal_id") or "").strip()
+    agent_id = str(projection.get("agent_id") or "").strip()
+    total_open = int(projection.get("total_sibling_open_todos") or len(items))
+    peer_count = int(projection.get("sibling_peer_count") or 1)
+    pull_command = str(projection.get("pull_command") or "").strip()
+    if not pull_command and goal_id:
+        pull_command = (
+            f"loopx shared-goal-alignment --goal-id {goal_id} --agent-id {agent_id} --include-titles"
+            if agent_id
+            else f"loopx todo list --goal-id {goal_id} --role agent --status open"
+        )
+    header = (
+        "Shared-Goal sibling peers own open Todos (read-only; avoid duplicating sibling-claimed "
+        "work—coordinate via Todo notes/handoff):"
+    )
+
+    def _footer(omitted: int, *, compact: bool = False) -> str:
+        if omitted <= 0:
+            return ""
+        if not compact and pull_command:
+            return f"- (+{omitted} more across {peer_count} peers; inspect via `{pull_command}`)"
+        return f"- (+{omitted} more across {peer_count} peers)"
+
+    lines: list[str] = [header]
+    included = 0
+    for row in items:
+        if not isinstance(row, Mapping):
+            continue
+        todo_id = str(row.get("todo_id") or "").strip()
+        owner = str(row.get("claimed_by") or "").strip()
+        priority = str(row.get("priority") or "P2").strip() or "P2"
+        title = str(row.get("title") or "").strip()
+        if not todo_id or not owner:
+            continue
+        lease_tag = " leased" if row.get("lease_active") is True else ""
+        bullet = (
+            f"- `{todo_id}` [{priority}] {owner}{lease_tag}: {title}"
+            if title
+            else f"- `{todo_id}` [{priority}] {owner}{lease_tag}"
+        )
+        remaining = max(0, total_open - (included + 1))
+        candidate_lines = [*lines, bullet]
+        short_foot = _footer(remaining, compact=True)
+        if short_foot:
+            candidate_lines.append(short_foot)
+        if len("\n".join(candidate_lines).encode("utf-8")) > max_bytes:
+            if included == 0:
+                reserve = len((header + "\n").encode("utf-8")) + (
+                    len(("\n" + short_foot).encode("utf-8")) if short_foot else 0
+                )
+                if max_bytes - reserve >= 32:
+                    lines.append(_truncate_utf8_safe(bullet, max_bytes - reserve))
+                    included += 1
+            break
+        lines.append(bullet)
+        included += 1
+    if included == 0:
+        return ""
+    final_omitted = max(0, total_open - included)
+    full_foot = _footer(final_omitted, compact=False)
+    if full_foot:
+        if len("\n".join([*lines, full_foot]).encode("utf-8")) <= max_bytes:
+            lines.append(full_foot)
+        else:
+            short_foot = _footer(final_omitted, compact=True)
+            if short_foot and len("\n".join([*lines, short_foot]).encode("utf-8")) <= max_bytes:
+                lines.append(short_foot)
+    return _truncate_utf8_safe("\n".join(lines), max_bytes)
+
+
+def format_shared_goal_sibling_peer_work_signal(
+    projection: Mapping[str, Any] | None,
+    *,
+    max_bytes: int = SHARED_GOAL_SIBLING_PEER_SIGNAL_MAX_BYTES,
+) -> str:
+    """Render an ultra-thin 1-line existence signpost pointing peers to optional pull."""
+    if not isinstance(projection, Mapping) or max_bytes < 80:
+        return ""
+    pre_rendered = projection.get("rendered_signal")
+    if (
+        max_bytes == SHARED_GOAL_SIBLING_PEER_SIGNAL_MAX_BYTES
+        and isinstance(pre_rendered, str)
+        and pre_rendered
+        and len(pre_rendered.encode("utf-8")) <= max_bytes
+    ):
+        return pre_rendered
+    total_open = int(projection.get("total_sibling_open_todos") or 0)
+    if total_open <= 0:
+        return ""
+    peer_count = max(1, int(projection.get("sibling_peer_count") or 1))
+    leased_count = max(0, int(projection.get("leased_sibling_todo_count") or 0))
+    goal_id = str(projection.get("goal_id") or "").strip()
+    agent_id = str(projection.get("agent_id") or "").strip()
+    pull_command = str(projection.get("pull_command") or "").strip() or (
+        f"loopx shared-goal-alignment --goal-id {goal_id} --agent-id {agent_id} --include-titles"
+        if goal_id and agent_id
+        else "loopx shared-goal-alignment --include-titles"
+    )
+    full = (
+        f"Shared-Goal peer activity: {total_open} open Todo(s) across {peer_count} peer(s) "
+        f"({leased_count} leased); pull `{pull_command}` before duplicating."
+    )
+    if len(full.encode("utf-8")) <= max_bytes:
+        return full
+    compact = (
+        f"Shared-Goal peer activity: {total_open} open Todo(s) ({leased_count} leased); "
+        "pull `loopx shared-goal-alignment --include-titles` before duplicating."
+    )
+    return _truncate_utf8_safe(compact, max_bytes)
+
+
+def resolve_steering_sibling_peer_work_guidance(
+    *,
+    registry_path: Path,
+    runtime_root: Path,
+    goal_id: str,
+    agent_id: str,
+    dedup_scope_key: str | None = None,
+    ingress_id: str | None = None,
+    max_bytes: int = SHARED_GOAL_SIBLING_PEER_WORK_MAX_BYTES,
+) -> tuple[str | None, str | None]:
+    """Resolve optional bounded steering guidance plus its ``basis_digest`` for post-delivery dedup."""
+    normalized_goal = str(goal_id or "").strip()
+    normalized_agent = normalize_todo_claimed_by(agent_id)
+    if not normalized_goal or not normalized_agent:
+        return None, None
+    seen_basis = _seen_sibling_basis_for_scope(
+        runtime_root=runtime_root,
+        goal_id=normalized_goal,
+        agent_id=normalized_agent,
+        dedup_scope_key=dedup_scope_key,
+        ingress_id=ingress_id,
+    )
+    projection = project_shared_goal_sibling_peer_work(
+        registry_path=registry_path,
+        runtime_root=runtime_root,
+        goal_id=normalized_goal,
+        agent_id=normalized_agent,
+        max_bytes=max_bytes,
+        seen_basis_digest=seen_basis,
+    )
+    if projection is None:
+        return None, None
+    rendered = format_shared_goal_sibling_peer_work_guidance(projection, max_bytes=max_bytes)
+    if not rendered:
+        return None, None
+    basis_digest = str(projection.get("basis_digest") or "").strip() or None
+    return rendered, basis_digest

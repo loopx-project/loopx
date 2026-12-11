@@ -827,16 +827,68 @@ def answer_lark_goal_topic(
         str(conversation_reply_context(dict(route))["context_text"])
         if route.get("parent_id") or route.get("thread_context") else ""
     )
+    client_turn_id = "lark." + _opaque_digest(route.get("message_id"), route.get("topic_root_message_id"))
+    topic_peer_guidance: str | None = None
+    topic_peer_basis: str | None = None
+    topic_dedup_scope: str | None = None
+    topic_runtime_root: Path | None = None
+    raw_reg_path = getattr(runtime_controller, "registry_path", None)
+    if not manager and raw_reg_path is not None:
+        raw_coord_root = getattr(runtime_controller, "coordination_runtime_root", None)
+        if raw_coord_root is None and hasattr(getattr(runtime_controller, "store", None), "root"):
+            raw_coord_root = runtime_controller.store.root.parent
+        if raw_coord_root is not None:
+            from ...control_plane.goals.peer_coordination_digest_source import (
+                resolve_steering_sibling_peer_work_guidance,
+            )
+
+            topic_runtime_root = Path(raw_coord_root)
+            loaded_topic_session = (
+                runtime_controller.store.load_session(session_id)
+                if session_id and hasattr(runtime_controller, "store")
+                else None
+            ) or {}
+            active_topic_tid = str(loaded_topic_session.get("active_turn_id") or "").strip()
+            topic_dedup_scope = (
+                f"lark-topic:{session_id}:{active_topic_tid}"
+                if session_id and active_topic_tid
+                else (f"lark-topic-session:{session_id}" if session_id else None)
+            )
+            topic_peer_guidance, topic_peer_basis = resolve_steering_sibling_peer_work_guidance(
+                registry_path=Path(raw_reg_path),
+                runtime_root=topic_runtime_root,
+                goal_id=goal_id,
+                agent_id=agent_id,
+                dedup_scope_key=topic_dedup_scope,
+                ingress_id=client_turn_id,
+            )
+
+    def _commit_topic_peer_basis() -> None:
+        if not topic_dedup_scope or not topic_peer_basis or topic_runtime_root is None:
+            return
+        from ...control_plane.goals.peer_coordination_digest_source import (
+            commit_sibling_peer_work_dedup_basis,
+        )
+
+        commit_sibling_peer_work_dedup_basis(
+            runtime_root=topic_runtime_root,
+            goal_id=goal_id,
+            agent_id=agent_id,
+            dedup_scope_key=topic_dedup_scope,
+            basis_digest=topic_peer_basis,
+            ingress_id=client_turn_id,
+        )
+
     if manager:
         message = manager_message(text, route.get("context_materials"), reply_context=reply_context)
     else:
         message = (
             "这是来自已绑定 Lark Goal Topic 的用户消息。请直接回答当前问题；"
             "任何 Goal、Todo 或其他持久状态修改只生成预览，等待用户在 LoopX 明确确认后应用。"
+            + ("\n\n" + topic_peer_guidance if topic_peer_guidance else "")
             + ("\n\n" + reply_context if reply_context else "")
             + "\n\n用户消息：" + str(text or "").strip()
         )
-    client_turn_id = "lark." + _opaque_digest(route.get("message_id"), route.get("topic_root_message_id"))
     native_mention = route.get("native_mention") is True
     if native_mention:
         from ...capabilities.native_chat.queued_admission import deliver_native_mention
@@ -866,16 +918,19 @@ def answer_lark_goal_topic(
         if isinstance(payload, Mapping) and isinstance(payload.get("text"), str):
             body = payload["text"]
         target_turn_id = capture.get("target_turn_id")
+        steering_prefix_parts = [p for p in (topic_peer_guidance, reply_context) if p]
         decision = deliver_native_mention(
             runtime_controller, session_id=session_id, ingress_id=client_turn_id,
             target_turn_id=str(target_turn_id) if isinstance(target_turn_id, str) and target_turn_id else None,
             binding_matches=binding_matches,
             text_only=route.get("native_mention_text_only") is True,
             may_deliver_new=route.get("native_mention_fresh") is True,
-            steering_text=(reply_context + "\n\n" if reply_context else "") + body,
+            steering_text=("\n\n".join(steering_prefix_parts) + "\n\n" if steering_prefix_parts else "") + body,
             queued_text=message, origin="lark",
         )
         if decision["action"] != "enqueue":
+            if decision["action"] == "complete":
+                _commit_topic_peer_basis()
             return _steering_reply(route, decision)
         ingress_mode = "session_queue"
 
@@ -902,6 +957,7 @@ def answer_lark_goal_topic(
                         session_id=session_id, client_ingress_id=client_turn_id,
                         message=message, expected_turn_id=target_turn_id, origin="lark",
                     )
+                    _commit_topic_peer_basis()
                 except Exception:
                     # A lost provider response may follow a successful send.
                     # Read the Chat owner's receipt without sending again.
@@ -919,6 +975,7 @@ def answer_lark_goal_topic(
                 turn, _created = runtime_controller.steer_active_turn(
                     session_id=session_id, client_ingress_id=client_turn_id, message=message,
                 )
+                _commit_topic_peer_basis()
         else:
             if manager and route.get("source_sender_id") and hasattr(runtime_controller.store, "root"):
                 from ...capabilities.manager_context import register_ingress
@@ -936,6 +993,7 @@ def answer_lark_goal_topic(
                 session_id=session_id, client_turn_id=client_turn_id, message=message,
                 work_dir=resolved_work_dir, objective=str(objective or goal_id), origin="lark",
             )
+            _commit_topic_peer_basis()
             if native_mention:
                 runtime_controller.store.update_ingress_receipt(session_id, client_turn_id, status="delivered")
     else:
