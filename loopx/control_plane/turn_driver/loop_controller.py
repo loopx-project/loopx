@@ -233,6 +233,7 @@ def resolve_validated_progress_continuation_step(
     lineage: Mapping[str, str],
     max_turns: int = DEFAULT_BOUNDED_PROGRESS_MAX_TURNS,
     quota_decision: Mapping[str, Any] | None = None,
+    allow_host_execution_preparation: bool = False,
 ) -> int | None:
     """Resolve the next bounded validated_progress step via the canonical TS controller.
 
@@ -282,15 +283,41 @@ def resolve_validated_progress_continuation_step(
         if budget.remaining <= 0:
             return None
         if quota_decision is not None and latest_receipt is not None:
+            from ..quota.turn_envelope import compose_turn_decision
+            from .codex_execution_preparation import compact_execution_preparation_request
+
+            decision_for_controller: Mapping[str, Any] = quota_decision
+            if (
+                quota_decision.get("schema_version") != "loopx_turn_envelope_v1"
+                and "contract_binding" not in quota_decision
+            ):
+                try:
+                    decision_for_controller = compose_turn_decision(dict(quota_decision))
+                except (ValueError, KeyError, TypeError):
+                    return None
             try:
                 disposition = decide_loop_disposition(
                     turn_receipt=latest_receipt,
-                    quota_decision=quota_decision,
+                    quota_decision=decision_for_controller,
                     predecessor_turn_key=latest_receipt.turn_key,
                     bounded_turn_budget=budget,
                 )
             except (ValueError, KeyError, TypeError):
                 return None
             if disposition.get("disposition") != LoopDisposition.RUN_NOW.value:
-                return None
+                if not (
+                    allow_host_execution_preparation
+                    and disposition.get("disposition") == LoopDisposition.WAIT.value
+                    and quota_decision.get("should_run") is True
+                    and quota_decision.get("effective_action") == "normal_run"
+                ):
+                    return None
+                prep = compact_execution_preparation_request(quota_decision)
+                if not (
+                    isinstance(prep, Mapping)
+                    and prep.get("goal_id") == expected_goal
+                    and prep.get("agent_id") == expected_agent
+                    and prep.get("todo_id") == expected_todo
+                ):
+                    return None
     return len(prior_executions)
