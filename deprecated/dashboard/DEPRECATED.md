@@ -16,7 +16,7 @@ Do not add new product features to `deprecated/dashboard/`. Build new UI and cap
 | `/frontstage` (`src/views/frontstage-developer-page.tsx`) | **Legacy-only** | Pending absorption or retirement | Wave 2 |
 | Answer report print/share route (`answer-report-page.tsx`) | **Partial** | `GoalReports.tsx` covers in-app report review; standalone share route pending | Wave 2 |
 | Packaged `loopx chat` bundle (`vite.chat.config.ts`, `loopx/presentation/chat_bundle.py`, `scripts/chat_bundle.py`, `setup.py`) | **Active coupling** | Must switch `loopx chat` / packaging contract before moving directory to `deprecated/` | Wave 3 |
-| Legacy browser smokes & CI impact rules (`apps/presentation/dashboard/smoke/`, `scripts/ci/impact_plan.py`, `tests/presentation/*`, `examples/dashboard-*`) | **Active coupling** | Migrate durable contract coverage to `apps/workbench` / black-box VerifyTree, then retire legacy smokes | Wave 4 |
+| Legacy browser smokes & CI impact rules (`deprecated/dashboard/smoke/`, `scripts/ci/impact_plan.py`, `tests/presentation/*`, `examples/dashboard-*`) | **Active coupling** | Migrate durable contract coverage to `apps/workbench` / black-box VerifyTree, then retire legacy smokes | Wave 4 |
 
 ## Sequenced Retirement Waves
 

@@ -237,7 +237,7 @@ export const sampleGoalChannelProjection: GoalChannelProjection = {
       status: "hard_lease",
       todo_id: "todo_primary_route",
       lease_until: "2026-06-20T09:00:00Z",
-      write_scope: ["apps/presentation/dashboard/src/views/frontstage-page.tsx"],
+      write_scope: ["deprecated/dashboard/src/views/frontstage-page.tsx"],
     },
     {
       owner_agent: "codex-capability",

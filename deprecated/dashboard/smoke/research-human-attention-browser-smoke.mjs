@@ -17,7 +17,7 @@ const at = m => new Date(Date.UTC(2026, 0, 1, 0, m)).toISOString();
 const source = (id, artifact, text) => ({id, artifact, text, first_line: 1,
   artifact_sha256: createHash('sha256').update(text).digest('hex')});
 async function fixture(mode) {
-  const base = JSON.parse(await readFile(resolve(repo, 'apps/presentation/dashboard/src/data/fixtures/research-native-readback.json'), 'utf8'));
+  const base = JSON.parse(await readFile(resolve(repo, 'deprecated/dashboard/src/data/fixtures/research-native-readback.json'), 'utf8'));
   const a = base.analyses[0], input = a.input;
   a.outputs = {};
   a.config = {model: 'fixture', effort: 'max', service_tier: 'fast', research_synthesis: false};

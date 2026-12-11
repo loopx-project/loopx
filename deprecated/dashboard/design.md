@@ -6,7 +6,7 @@
 - Primary interaction: cross-Goal Manager and direct Goal workspace views
 - Default Agent: Codex when healthy and compatible
 - Audience: one owner managing personal Goals, Todos, Agent work, and recurring execution
-- Implementation target: `apps/presentation/dashboard`
+- Implementation target: `deprecated/dashboard`
 - Design reference: [final desktop mockup](public/showcase/loopx-personal-agent-control-plane-final.png)
 - Review state: owner approved the first-screen direction on 2026-08-12
 

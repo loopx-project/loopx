@@ -13,7 +13,7 @@ type Context = {repoRoot: string; outputDir: string; startOwner(path: string): P
 
 export async function readRealUsage(browser: Browser, context: Context) {
   const source = JSON.parse(await readFile(resolve(context.repoRoot,
-    'apps/presentation/dashboard/src/data/fixtures/research-usage-real-captures.json'), 'utf8'));
+    'deprecated/dashboard/src/data/fixtures/research-usage-real-captures.json'), 'utf8'));
   const directory = await mkdtemp(resolve(tmpdir(), 'loopx-usage-display-'));
   const path = resolve(directory, 'readbacks.json');
   const records: Record<string, unknown> = {};

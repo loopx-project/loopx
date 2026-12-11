@@ -13,7 +13,7 @@ const missing = process.env.LOOPX_FEEDBACK_EXPECT_MISSING === "1";
 const browser = await launchBrowser(loadPlaywright().chromium);
 try {
   for (const provider of ["file", "sqlite"]) {
-    const owner = await startHistoryOwner(resolve(root, "apps/presentation/dashboard/src/data/fixtures/execution-feedback-readback.json"),
+    const owner = await startHistoryOwner(resolve(root, "deprecated/dashboard/src/data/fixtures/execution-feedback-readback.json"),
       {provider, assetsDir: process.env.LOOPX_FEEDBACK_ASSETS});
     const page = await browser.newPage({viewport: {width: 1280, height: 900}, locale: "zh-CN"});
     let corrupt = false;

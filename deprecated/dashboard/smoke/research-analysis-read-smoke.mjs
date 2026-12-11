@@ -197,7 +197,7 @@ try {
   const directory = await mkdtemp(resolve(tmpdir(), "loopx-original-analysis-read-"));
   let child, lines;
   try {
-    const capture = JSON.parse(await readFile(resolve(repoRoot, "apps/presentation/dashboard/src/data/fixtures/research-native-readback.json"), "utf8"));
+    const capture = JSON.parse(await readFile(resolve(repoRoot, "deprecated/dashboard/src/data/fixtures/research-native-readback.json"), "utf8"));
     const analysis = capture.analyses[0];
     analysis.config = {model: "fixture", effort: "max", service_tier: "fast", research_synthesis: false};
     analysis.outputs = {original: {assessments: [{episode_id: analysis.input.episodes[0].id, metric: "benefit_test",

@@ -22,12 +22,12 @@ type CockpitPanelProps = {
 const contractFields = [
   {
     label: "status payload",
-    source: "apps/presentation/dashboard/src/data/status.ts",
+    source: "deprecated/dashboard/src/data/status.ts",
     detail: "status_contract, attention_queue, local_dashboard_api, run_history",
   },
   {
     label: "channel projection",
-    source: "apps/presentation/dashboard/src/data/goal-channel-frontstage.ts",
+    source: "deprecated/dashboard/src/data/goal-channel-frontstage.ts",
     detail: "decision_frame, todos, gates, leases, artifacts, truth_contract",
   },
   {
@@ -37,7 +37,7 @@ const contractFields = [
   },
   {
     label: "route smoke",
-    source: "apps/presentation/dashboard/smoke/frontstage-route-smoke.ts",
+    source: "deprecated/dashboard/smoke/frontstage-route-smoke.ts",
     detail: "static route contract, source guards, component expectations",
   },
 ];
@@ -85,11 +85,11 @@ const fixtureRules = [
 ];
 
 const smokeChecklist = [
-  "npm --prefix apps/presentation/dashboard run smoke:frontstage-route",
-  "npm --prefix apps/presentation/dashboard run smoke:frontstage-browser",
-  "npm --prefix apps/presentation/dashboard run smoke:frontstage-share-bundle",
-  "npm --prefix apps/presentation/dashboard run build",
-  "loopx check --scan-path apps/presentation/dashboard --scan-path docs/status-data-contract.md",
+  "npm --prefix deprecated/dashboard run smoke:frontstage-route",
+  "npm --prefix deprecated/dashboard run smoke:frontstage-browser",
+  "npm --prefix deprecated/dashboard run smoke:frontstage-share-bundle",
+  "npm --prefix deprecated/dashboard run build",
+  "loopx check --scan-path deprecated/dashboard --scan-path docs/status-data-contract.md",
 ];
 
 const componentExamples = [

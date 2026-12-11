@@ -40,7 +40,7 @@ No private LoopX state is required to validate the dashboard. The app bundles
 `smoke:demo-readiness` checks it without a local status server:
 
 ```bash
-cd apps/presentation/dashboard
+cd deprecated/dashboard
 npm ci
 npm run smoke:demo-readiness -- --skip-browser
 npm run dev:web
@@ -86,7 +86,7 @@ To create a public-safe static bundle for demos, Lark shares, or future GitHub
 Pages hosting, export the frontstage with the sanitized fixture:
 
 ```bash
-cd apps/presentation/dashboard
+cd deprecated/dashboard
 npm run export:frontstage-share
 ```
 
@@ -356,8 +356,8 @@ reward draft but cannot append feedback.
 Use a local static export:
 
 ```bash
-python3 -m loopx.cli --format json status > apps/presentation/dashboard/public/status.local.json
-cd apps/presentation/dashboard
+python3 -m loopx.cli --format json status > deprecated/dashboard/public/status.local.json
+cd deprecated/dashboard
 npm run dev
 ```
 
