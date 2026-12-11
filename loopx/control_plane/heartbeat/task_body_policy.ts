@@ -1,7 +1,8 @@
 /**
- * TypeScript single-authority policy for heartbeat task-body assembly,
- * profile/mode selection, exact-turn settlement binding, markdown rendering,
- * and Unicode code-point-safe budget/truncation helpers.
+ * TypeScript single-authority renderer for heartbeat task-body assembly,
+ * exact-turn settlement binding, and heartbeat-prompt markdown formatting.
+ * Mode selection and interface budget calculation remain owned by
+ * `builder.py` and `budget.py`.
  */
 
 import {hasPythonNonWhitespaceText} from "../coordination/python_whitespace.ts";
@@ -12,28 +13,8 @@ import templateBundle from "./task_body_templates.json" with {type: "json"};
 const rules = templateBundle.rules;
 const templates = templateBundle.templates;
 
-const interfaceBudgetMaxChars: Readonly<Record<string, number>> = {
-  full: 13_100,
-  compact: 8_000,
-  brief: 5_800,
-  thin: 5_100,
-  visible_goal: 4_000,
-};
-
-const rewardMemoryOutcomePromptHeadroomChars = 640;
-const rewardMemoryPromptMarker = "--reward-memory-reflection-json";
-
 export const fineGrainedTurnRulePointer: string =
   templateBundle.fine_grained_turn_rule_pointer;
-
-export type HeartbeatTaskBodyMode =
-  | "full"
-  | "compact"
-  | "brief"
-  | "thin"
-  | "visible_goal"
-  | "traex_visible_goal"
-  | "ark_managed_agent_goal";
 
 export interface TaskBodyRenderParams {
   readonly goal_id: string;
@@ -75,62 +56,8 @@ export interface GoalTaskBodyRenderParams {
   readonly captured_context?: boolean;
 }
 
-export interface SelectAndRenderTaskBodyParams extends TaskBodyRenderParams {
-  readonly mode?: string;
-  readonly runtime_profile?: string | null;
-  readonly scheduler_execution_context?: JsonObject | null;
-  readonly visible_goal_host?: string | null;
-  readonly full?: boolean;
-  readonly compact?: boolean;
-  readonly brief?: boolean;
-  readonly thin?: boolean;
-  readonly turn_instance_id?: string | null;
-  readonly turn_bootstrap_bound?: string | null;
-  readonly fine_grained?: boolean;
-  readonly fine_grained_turn_rule?: string;
-  readonly max_scope_code_points?: number;
-  readonly max_chars?: number;
-}
-
 function isPlainObject(value: unknown): value is JsonObject {
   return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-/** Count Unicode code points to match Python `len(str)` without surrogate drift. */
-export function unicodeCodePointLength(value: string): number {
-  return Array.from(value).length;
-}
-
-/** Slice by Unicode code points to match Python `s[start:end]` without splitting surrogates. */
-export function unicodeCodePointSlice(
-  value: string,
-  start?: number,
-  end?: number,
-): string {
-  return Array.from(value).slice(start, end).join("");
-}
-
-/** Truncate by Unicode code points to match Python `s[:max_code_points]`. */
-export function truncateByCodePoints(
-  value: string,
-  maxCodePoints: number,
-  suffix = "",
-): string {
-  if (maxCodePoints <= 0) {
-    return suffix;
-  }
-  const points = Array.from(value);
-  if (points.length <= maxCodePoints) {
-    return value;
-  }
-  const suffixPoints = Array.from(suffix);
-  if (suffixPoints.length === 0) {
-    return points.slice(0, maxCodePoints).join("");
-  }
-  if (maxCodePoints <= suffixPoints.length) {
-    return suffixPoints.slice(0, maxCodePoints).join("");
-  }
-  return points.slice(0, maxCodePoints - suffixPoints.length).join("") + suffix;
 }
 
 function replaceAllLiteral(
@@ -815,189 +742,6 @@ ${taskBodyText}
 ${renderHeartbeatGeneratorInputsMarkdown(payload)}`;
 }
 
-const nativeGoalRuntimeProfiles = new Set([
-  "codex_cli",
-  "codex_ide",
-  "codex_app_ssh_goal",
-  "claude_code",
-  "kiro_cli",
-  "opencode",
-  "opencode2",
-  "pi",
-  "zcode",
-  "kunluncode",
-  "ark_managed_agent_goal",
-]);
-
-export function selectTaskBodyMode(params: {
-  readonly mode?: string;
-  readonly runtime_profile?: string | null;
-  readonly scheduler_execution_context?: JsonObject | null;
-  readonly visible_goal_host?: string | null;
-  readonly full?: boolean;
-  readonly compact?: boolean;
-  readonly brief?: boolean;
-  readonly thin?: boolean;
-}): {
-  readonly mode: HeartbeatTaskBodyMode;
-  readonly antigravity_app: boolean;
-  readonly native_goal_host: boolean;
-} {
-  const runtimeProfile = params.runtime_profile ?? "";
-  const hostSurface = isPlainObject(params.scheduler_execution_context)
-    ? strParam(params.scheduler_execution_context.host_surface)
-    : "";
-  const antigravityApp =
-    runtimeProfile === "antigravity_app" || hostSurface === "antigravity_app";
-
-  if (params.mode) {
-    const explicit = params.mode;
-    if (
-      explicit === "full"
-      || explicit === "compact"
-      || explicit === "brief"
-      || explicit === "thin"
-      || explicit === "visible_goal"
-      || explicit === "traex_visible_goal"
-      || explicit === "ark_managed_agent_goal"
-    ) {
-      const nativeGoalHost =
-        explicit === "visible_goal"
-        || explicit === "traex_visible_goal"
-        || explicit === "ark_managed_agent_goal";
-      return {
-        mode: explicit,
-        antigravity_app: antigravityApp && !nativeGoalHost,
-        native_goal_host: nativeGoalHost,
-      };
-    }
-    throw new EffectRuntimeRequestError(
-      `unsupported heartbeat task body mode: ${explicit}`,
-      "invalid_request",
-    );
-  }
-
-  if (params.visible_goal_host === "traex-cli") {
-    return {
-      mode: "traex_visible_goal",
-      antigravity_app: false,
-      native_goal_host: true,
-    };
-  }
-  if (runtimeProfile === "ark_managed_agent_goal") {
-    return {
-      mode: "ark_managed_agent_goal",
-      antigravity_app: false,
-      native_goal_host: true,
-    };
-  }
-  if (nativeGoalRuntimeProfiles.has(runtimeProfile)) {
-    return {
-      mode: "visible_goal",
-      antigravity_app: false,
-      native_goal_host: true,
-    };
-  }
-  if (params.full) {
-    return {mode: "full", antigravity_app: antigravityApp, native_goal_host: false};
-  }
-  if (params.thin) {
-    return {mode: "thin", antigravity_app: antigravityApp, native_goal_host: false};
-  }
-  if (params.brief) {
-    return {mode: "brief", antigravity_app: antigravityApp, native_goal_host: false};
-  }
-  if (params.compact) {
-    return {mode: "compact", antigravity_app: antigravityApp, native_goal_host: false};
-  }
-  return {mode: "thin", antigravity_app: antigravityApp, native_goal_host: false};
-}
-
-export function selectAndRenderTaskBody(params: SelectAndRenderTaskBodyParams): JsonObject {
-  const selection = selectTaskBodyMode(params);
-  const scopeRaw = params.agent_scope_instruction ?? "";
-  const agentScopeInstruction =
-    typeof params.max_scope_code_points === "number"
-    && Number.isInteger(params.max_scope_code_points)
-    && params.max_scope_code_points >= 0
-      ? truncateByCodePoints(scopeRaw, params.max_scope_code_points)
-      : scopeRaw;
-
-  const renderParams: TaskBodyRenderParams = {
-    ...params,
-    agent_scope_instruction: agentScopeInstruction,
-    antigravity_app:
-      params.antigravity_app !== undefined
-        ? params.antigravity_app
-        : selection.antigravity_app,
-    resumed_codex_session:
-      params.resumed_codex_session === true
-      && (params.turn_instance_id === undefined || Boolean(params.turn_instance_id)),
-  };
-
-  let taskBody: string;
-  switch (selection.mode) {
-    case "traex_visible_goal":
-      taskBody = renderTraexVisibleGoalTaskBody(renderParams);
-      break;
-    case "ark_managed_agent_goal":
-      taskBody = renderArkManagedAgentGoalTaskBody(renderParams);
-      break;
-    case "visible_goal":
-      taskBody = renderVisibleGoalTaskBody(renderParams);
-      break;
-    case "full":
-      taskBody = renderHeartbeatTaskBody(renderParams);
-      break;
-    case "compact":
-      taskBody = renderCompactHeartbeatTaskBody(renderParams);
-      break;
-    case "brief":
-      taskBody = renderBriefHeartbeatTaskBody(renderParams);
-      break;
-    case "thin":
-      taskBody = renderThinHeartbeatTaskBody(renderParams);
-      break;
-  }
-
-  if (params.turn_instance_id !== undefined && params.turn_instance_id !== null) {
-    taskBody = bindExactTurnSettlementTaskBody(taskBody, params.turn_instance_id, {
-      turnBootstrapBound: params.turn_bootstrap_bound,
-      windowsHost: params.windows_host,
-    });
-  }
-  if (params.fine_grained === true) {
-    const fineRule = selection.native_goal_host
-      ? fineGrainedTurnRulePointer
-      : (params.fine_grained_turn_rule ?? fineGrainedTurnRulePointer);
-    taskBody = `${taskBody}\n\n${fineRule}`;
-  }
-
-  const budgetMode = selection.native_goal_host ? "visible_goal" : selection.mode;
-  const charCount = unicodeCodePointLength(taskBody);
-  const rewardMemoryHeadroom =
-    budgetMode !== "visible_goal" && taskBody.includes(rewardMemoryPromptMarker)
-      ? rewardMemoryOutcomePromptHeadroomChars
-      : 0;
-  const maxChars =
-    typeof params.max_chars === "number" && Number.isInteger(params.max_chars)
-      ? params.max_chars
-      : (interfaceBudgetMaxChars[budgetMode] ?? interfaceBudgetMaxChars.thin)
-        + rewardMemoryHeadroom;
-
-  return {
-    mode: selection.mode,
-    budget_mode: budgetMode,
-    antigravity_app: renderParams.antigravity_app === true,
-    native_goal_host: selection.native_goal_host,
-    task_body: taskBody,
-    char_count: charCount,
-    line_count: pythonSplitLines(taskBody).length,
-    max_chars: maxChars,
-    within_budget: charCount <= maxChars,
-  };
-}
-
 function decodeTaskBodyRenderParams(request: JsonObject): TaskBodyRenderParams {
   return {
     goal_id: strParam(request.goal_id),
@@ -1114,66 +858,6 @@ export function evaluateHeartbeatTaskBody(params: JsonObject): JsonObject {
       const payload = requireJsonObject(request.payload, "payload");
       return {result: renderHeartbeatPromptMarkdown(payload)};
     }
-    case "select_and_render_task_body": {
-      const base = decodeTaskBodyRenderParams(request);
-      return selectAndRenderTaskBody({
-        ...base,
-        mode: optionalStrParam(request.mode),
-        runtime_profile:
-          request.runtime_profile === null || request.runtime_profile === undefined
-            ? null
-            : strParam(request.runtime_profile),
-        scheduler_execution_context: isPlainObject(request.scheduler_execution_context)
-          ? request.scheduler_execution_context
-          : null,
-        visible_goal_host:
-          request.visible_goal_host === null || request.visible_goal_host === undefined
-            ? null
-            : strParam(request.visible_goal_host),
-        full: request.full === true,
-        compact: request.compact === true,
-        brief: request.brief === true,
-        thin: request.thin === true,
-        antigravity_app:
-          typeof request.antigravity_app === "boolean"
-            ? request.antigravity_app
-            : undefined,
-        turn_instance_id:
-          request.turn_instance_id === null || request.turn_instance_id === undefined
-            ? null
-            : strParam(request.turn_instance_id),
-        turn_bootstrap_bound:
-          request.turn_bootstrap_bound === null || request.turn_bootstrap_bound === undefined
-            ? null
-            : strParam(request.turn_bootstrap_bound),
-        fine_grained: request.fine_grained === true,
-        fine_grained_turn_rule: optionalStrParam(request.fine_grained_turn_rule),
-        max_scope_code_points:
-          typeof request.max_scope_code_points === "number"
-            ? request.max_scope_code_points
-            : undefined,
-        max_chars:
-          typeof request.max_chars === "number" ? request.max_chars : undefined,
-      });
-    }
-    case "measure_code_points":
-      return {result: unicodeCodePointLength(strParam(request.text))};
-    case "slice_code_points":
-      return {
-        result: unicodeCodePointSlice(
-          strParam(request.text),
-          typeof request.start === "number" ? request.start : undefined,
-          typeof request.end === "number" ? request.end : undefined,
-        ),
-      };
-    case "truncate_code_points":
-      return {
-        result: truncateByCodePoints(
-          strParam(request.text),
-          typeof request.max_code_points === "number" ? request.max_code_points : 0,
-          strParam(request.suffix),
-        ),
-      };
     default:
       throw new EffectRuntimeRequestError(
         `unsupported heartbeat.task_body.evaluate action: ${action}`,

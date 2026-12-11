@@ -22,11 +22,6 @@ import {
   renderThinHeartbeatTaskBody,
   renderTraexVisibleGoalTaskBody,
   renderVisibleGoalTaskBody,
-  selectAndRenderTaskBody,
-  selectTaskBodyMode,
-  truncateByCodePoints,
-  unicodeCodePointLength,
-  unicodeCodePointSlice,
 } from "../../loopx/control_plane/heartbeat/task_body_policy.ts";
 
 const handlers = createEffectRuntimeHandlers({
@@ -94,55 +89,7 @@ test("renders all heartbeat and visible-goal modes cleanly", () => {
   const ark = renderArkManagedAgentGoalTaskBody(baseRenderParams);
   assert.ok(ark.includes("in one Goal activation."));
   assert.ok(ark.includes("Complete Goal only on"));
-});
-
-test("selectTaskBodyMode and selectAndRenderTaskBody route all runtime profiles", () => {
-  assert.deepEqual(selectTaskBodyMode({runtime_profile: "antigravity_app", thin: true}), {
-    mode: "thin",
-    antigravity_app: true,
-    native_goal_host: false,
-  });
-  assert.deepEqual(selectTaskBodyMode({runtime_profile: "codex_app_heartbeat", compact: true}), {
-    mode: "compact",
-    antigravity_app: false,
-    native_goal_host: false,
-  });
-  assert.deepEqual(selectTaskBodyMode({runtime_profile: "claude_code", thin: true}), {
-    mode: "visible_goal",
-    antigravity_app: false,
-    native_goal_host: true,
-  });
-  assert.deepEqual(selectTaskBodyMode({runtime_profile: "ark_managed_agent_goal"}), {
-    mode: "ark_managed_agent_goal",
-    antigravity_app: false,
-    native_goal_host: true,
-  });
-  assert.deepEqual(selectTaskBodyMode({visible_goal_host: "traex-cli"}), {
-    mode: "traex_visible_goal",
-    antigravity_app: false,
-    native_goal_host: true,
-  });
-
-  const claudeResult = selectAndRenderTaskBody({
-    ...baseRenderParams,
-    runtime_profile: "claude_code",
-    fine_grained: true,
-  });
-  assert.equal(claudeResult.mode, "visible_goal");
-  assert.equal(claudeResult.budget_mode, "visible_goal");
-  assert.equal(claudeResult.native_goal_host, true);
-  assert.ok(String(claudeResult.task_body).endsWith(`\n\n${fineGrainedTurnRulePointer}`));
-
-  const agyResult = selectAndRenderTaskBody({
-    ...baseRenderParams,
-    runtime_profile: "antigravity_app",
-    full: true,
-    turn_instance_id: "2026-12-11T16:00:00Z",
-  });
-  assert.equal(agyResult.mode, "full");
-  assert.equal(agyResult.antigravity_app, true);
-  assert.ok(String(agyResult.task_body).includes("LOOPX_TURN=2026-12-11T16:00:00Z"));
-  assert.ok(String(agyResult.task_body).includes("For accountable delivery, execute"));
+  assert.ok(fineGrainedTurnRulePointer.includes("Fine-grained mode:"));
 });
 
 test("exact turn settlement binding preserves literal replacement on POSIX and Windows", () => {
@@ -160,27 +107,27 @@ test("exact turn settlement binding preserves literal replacement on POSIX and W
   assert.equal(bindExactTurnSettlementTaskBody(winBody, null), winBody);
 });
 
-test("Unicode code-point counting and slicing never split supplementary-plane surrogates", () => {
+test("supplementary-plane Unicode characters render without surrogate corruption", () => {
   const emojiCjk = "推进🚀目标𠮷验证";
   // UTF-16 length is 10 because 🚀 and 𠮷 are surrogate pairs; Python len() is 8.
   assert.equal(emojiCjk.length, 10);
-  assert.equal(unicodeCodePointLength(emojiCjk), 8);
-  assert.equal(unicodeCodePointSlice(emojiCjk, 0, 3), "推进🚀");
-  assert.equal(unicodeCodePointSlice(emojiCjk, 0, 6), "推进🚀目标𠮷");
-  assert.equal(truncateByCodePoints(emojiCjk, 6), "推进🚀目标𠮷");
-  assert.equal(truncateByCodePoints(emojiCjk, 5, "…"), "推进🚀目…");
-  assert.equal(truncateByCodePoints("a\u{20BB7}b", 2), "a\u{20BB7}");
+  assert.equal(Array.from(emojiCjk).length, 8);
 
-  const rendered = selectAndRenderTaskBody({
+  const rendered = renderThinHeartbeatTaskBody({
     ...baseRenderParams,
-    runtime_profile: "codex_app_heartbeat",
-    thin: true,
     agent_scope_instruction: `Scope: ${emojiCjk}`,
-    max_scope_code_points: 13,
   });
-  assert.ok(String(rendered.task_body).includes("Scope: 推进🚀目标𠮷"));
-  assert.ok(!String(rendered.task_body).includes("验证"));
-  assert.equal(rendered.char_count, Array.from(String(rendered.task_body)).length);
+  assert.ok(rendered.includes(`Scope: ${emojiCjk}`));
+
+  const wake = renderObservedAppWake({
+    goal_id: "g-unicode-🚀",
+    agent_id: "peer-𠮷",
+    agent_scopes: [`${emojiCjk}!.?`],
+    quota_guard_command: "loopx quota should-run --goal-id g-unicode",
+    material_queue_rule: "Custom queue rule.",
+    permission_rule: "Custom permission rule.",
+  });
+  assert.ok(wake.includes(`scope: ${emojiCjk}.`));
 });
 
 test("observed app wake and markdown renderers match Python formatting", () => {
@@ -242,10 +189,14 @@ test("observed app wake and markdown renderers match Python formatting", () => {
   assert.equal(renderCompactPolicyTail("Custom", "CustomPerm"), "Custom CustomPerm");
 });
 
-test("heartbeat.task_body.evaluate fails closed on unsupported or missing action", async () => {
+test("heartbeat.task_body.evaluate fails closed on unsupported, retired, or missing action", async () => {
   assert.throws(
     () => evaluateHeartbeatTaskBody({action: "unknown_action"}),
     /unsupported heartbeat\.task_body\.evaluate action: unknown_action/,
+  );
+  assert.throws(
+    () => evaluateHeartbeatTaskBody({action: "select_and_render_task_body"}),
+    /unsupported heartbeat\.task_body\.evaluate action: select_and_render_task_body/,
   );
   assert.throws(
     () => evaluateHeartbeatTaskBody({}),
@@ -257,9 +208,16 @@ test("heartbeat.task_body.evaluate fails closed on unsupported or missing action
     }),
     /unsupported heartbeat\.task_body\.evaluate action/,
   );
+  await assert.rejects(
+    dispatchEffectRuntimeMethod(handlers, "heartbeat.task_body.evaluate", {
+      action: "select_and_render_task_body",
+    }),
+    /unsupported heartbeat\.task_body\.evaluate action: select_and_render_task_body/,
+  );
   const ok = await dispatchEffectRuntimeMethod(handlers, "heartbeat.task_body.evaluate", {
-    action: "measure_code_points",
-    text: "a🚀𠮷b",
+    action: "render_compact_policy_tail",
+    material_queue_rule: "Custom queue.",
+    permission_rule: "Custom perm.",
   }) as Record<string, unknown>;
-  assert.equal(ok.result, 4);
+  assert.equal(ok.result, "Custom queue. Custom perm.");
 });

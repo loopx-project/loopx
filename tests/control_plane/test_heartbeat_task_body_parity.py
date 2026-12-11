@@ -68,6 +68,24 @@ def test_task_body_adapter_zero_any_and_compact_size() -> None:
     assert any_refs == 0, f"task_body.py has {any_refs} Any references"
 
 
+def test_task_body_ts_actions_match_python_adapter_exactly() -> None:
+    repo_root = Path(__file__).resolve().parents[2]
+    py_source = (repo_root / "loopx/control_plane/heartbeat/task_body.py").read_text(encoding="utf-8")
+    ts_source = (repo_root / "loopx/control_plane/heartbeat/task_body_policy.ts").read_text(
+        encoding="utf-8"
+    )
+    py_actions = set(re.findall(r'_evaluate_str\(\s*"([^"]+)"', py_source))
+    ts_actions = set(re.findall(r'case "([^"]+)":', ts_source))
+    assert py_actions == ts_actions, (
+        f"task_body.py and task_body_policy.ts actions diverged: "
+        f"only_in_py={sorted(py_actions - ts_actions)}, "
+        f"only_in_ts={sorted(ts_actions - py_actions)}"
+    )
+    assert "select_and_render_task_body" not in ts_actions
+    assert "selectTaskBodyMode" not in ts_source
+    assert "selectAndRenderTaskBody" not in ts_source
+
+
 def test_exact_byte_for_byte_parity_against_origin_main(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
