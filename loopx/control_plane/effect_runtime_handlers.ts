@@ -882,6 +882,8 @@ export function createEffectRuntimeHandlers(
     ["turn.settlement.reduce", lazyHandler(() => import("./turn_driver/settlement.ts"), ({reduceTurnSettlementTransaction}) => reduceTurnSettlementTransaction)],
     ["turn.host_todo_completion.evaluate", lazyHandler(() => import("./turn_driver/host_todo_completion.ts"), ({evaluateHostTodoCompletion}) => evaluateHostTodoCompletion)],
     ["work_item.interaction_execution.project", lazyHandler(() => import("./work_items/interaction_contract.ts"), ({projectInteractionExecution}) => projectInteractionExecution)],
+    ["work_item.interaction_cli_actions.project", lazyHandler(() => import("./work_items/interaction_cli_channel_policy.ts"), ({projectInteractionNextCliActions}) => projectInteractionNextCliActions)],
+    ["work_item.interaction_cli_channel.project", lazyHandler(() => import("./work_items/interaction_cli_channel_policy.ts"), ({projectInteractionCliChannel}) => projectInteractionCliChannel)],
     ["work_item.execution_preparation.project", lazyHandler(() => import("./work_items/execution_preparation.ts"), ({projectExecutionPreparation}) => projectExecutionPreparation)],
     ["work_item.interaction_reads.project", lazyHandler(() => import("./quota/turn_envelope.ts"), ({projectInteractionReadsAndGuidance}) => projectInteractionReadsAndGuidance)],
     ["work_item.blocked_wait_observation.project", lazyHandler(() => import("./work_items/interaction_contract.ts"), ({projectBlockedSuccessorWaitObservation}) => projectBlockedSuccessorWaitObservation)],
