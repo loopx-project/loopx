@@ -12,6 +12,7 @@ import { CoordinationManager, coordinationServer } from '../src/coordination.js'
 import { listenPrivate } from '../src/http.js';
 import { Store } from '../src/store.js';
 import { ThreadManager } from '../src/threads.js';
+import { mapCodexItemEnd, mapCodexItemStart } from '../src/adapters/codex.js';
 import { PiRpcAdapter } from '../src/adapters/pi.js';
 import type { AgentAdapter } from '../src/adapters/types.js';
 import {
@@ -1274,6 +1275,202 @@ test('long tool outputs preserve tail-only failure status and diagnostics in CLI
       const cleanDumpMiss = await runCli(['session', 'search', 'alpha', '--query', 'CleanTier3InteriorDecoy_773', '--execute']);
       assert.equal(cleanDumpMiss.receipt.status, 'empty');
       assert.equal(cleanDumpMiss.receipt.result_count, 0);
+    } finally {
+      coord.dispose();
+      await new Promise<void>((r) => localServer.close(() => r()));
+    }
+  } finally {
+    await h.close();
+  }
+});
+
+test('Codex commandExecution mapping keeps successful *Error source-code searches completed while indexing real failures as error', async () => {
+  const h = makeStoreHarness();
+  try {
+    createThreadRow(h.store, 'lead-1', h.cwd, 'Lead');
+    createThreadRow(h.store, 'worker-codex', h.cwd, 'codex-worker');
+
+    const emitCodexCommandTurn = (
+      turnId: string,
+      ask: string,
+      item: { id: string; command: string; cwd: string; status: string; exitCode: number; aggregatedOutput: string },
+      answer: string,
+    ) => {
+      h.store.appendEvent('worker-codex', turnId, 'turn.started', { text: ask, userOrigin: 'person' });
+      const startEv = mapCodexItemStart({ type: 'commandExecution', ...item });
+      const endEv = mapCodexItemEnd({ type: 'commandExecution', ...item });
+      assert.ok(startEv && endEv);
+      h.store.appendEvent('worker-codex', turnId, startEv.type, startEv.data);
+      h.store.appendEvent('worker-codex', turnId, endEv.type, endEv.data);
+      h.store.appendEvent('worker-codex', turnId, 'message.delta', { text: answer });
+      h.store.appendEvent('worker-codex', turnId, 'turn.done', { stopReason: 'end_turn' });
+    };
+
+    // Control 1A: Successful Codex source-code search printing `WorkerServiceError` class definition & TS signatures (short stdout)
+    emitCodexCommandTurn(
+      'turn-codex-src-search',
+      'Search WorkerServiceError definition',
+      {
+        id: 'cmd-src-1',
+        command: 'rg -n WorkerServiceError src/',
+        cwd: h.cwd,
+        status: 'completed',
+        exitCode: 0,
+        aggregatedOutput: [
+          'export class WorkerServiceError extends Error {',
+          '  // ERROR: preserve structured code on retry',
+          '  error?: string;',
+          "  throw new WorkerServiceError('transient');",
+          '}',
+          'type ErrorRegistry = {',
+          '  WorkerServiceError: typeof WorkerServiceError;',
+          '};',
+        ].join('\n'),
+      },
+      'Located WorkerServiceError class definition in src/service.ts.',
+    );
+
+    // Control 1B: Successful Codex source-code search >12,000 chars printing many `*Error` class definitions
+    const longSourceMatches = Array.from(
+      { length: 220 },
+      (_, idx) => `src/errors/mod_${idx}.ts:14:export class DomainModule${idx}Error extends WorkerServiceError {}`,
+    ).join('\n');
+    assert.ok(longSourceMatches.length > 12000);
+    emitCodexCommandTurn(
+      'turn-codex-long-src-search',
+      'List all *Error subclasses',
+      {
+        id: 'cmd-src-2',
+        command: 'rg -n "extends WorkerServiceError" src/',
+        cwd: h.cwd,
+        status: 'completed',
+        exitCode: 0,
+        aggregatedOutput: longSourceMatches,
+      },
+      'Found 220 subclasses.',
+    );
+
+    // Control 2: Ordinary successful Codex command
+    emitCodexCommandTurn(
+      'turn-codex-ordinary-ok',
+      'Run sanity check',
+      {
+        id: 'cmd-ok-1',
+        command: 'npm run check:quick',
+        cwd: h.cwd,
+        status: 'completed',
+        exitCode: 0,
+        aggregatedOutput: 'Quick check passed (0 issues).\n',
+      },
+      'Sanity check passed.',
+    );
+
+    // Control 3: Real failed Codex command + diagnostic headline
+    emitCodexCommandTurn(
+      'turn-codex-real-fail',
+      'Run service integration test',
+      {
+        id: 'cmd-fail-1',
+        command: 'npm run test:service',
+        cwd: h.cwd,
+        status: 'failed',
+        exitCode: 1,
+        aggregatedOutput: 'Running service suite...\nWorkerServiceError: upstream socket closed_881',
+      },
+      'Service test failed with WorkerServiceError.',
+    );
+
+    h.store.saveHubSetting(WORKER_SESSION_RETRIEVAL_SETTING_KEY, { enabled: true });
+    h.store.saveCoordination(
+      'lead-1',
+      JSON.stringify({
+        rootId: 'lead-1',
+        paused: false,
+        directories: [h.cwd],
+        agents: ['pi'],
+        members: [{ id: 'worker-codex', name: 'codex-worker' }],
+        deliveries: [],
+      }),
+    );
+
+    const coord = new CoordinationManager(h.store, h.manager, h.socket);
+    const localServer = coordinationServer(coord);
+    const cliSocket = join(h.dir, 'ipc', 'codex-control-cli.sock');
+    await listenPrivate(localServer, cliSocket);
+
+    try {
+      const env = { ...process.env, ...coord.environment('lead-1'), LOOPX_WORKBENCH_TEAM_SOCKET: cliSocket, LOOPX_NODE_BIN: process.execPath };
+      const runCli = async (args: string[]) => {
+        const { stdout } = await execFileAsync(cliBin, args, { env, encoding: 'utf8' });
+        return JSON.parse(stdout) as WorkerSessionRetrievalResponse;
+      };
+
+      const timeline = await runCli(['session', 'timeline', 'codex-worker', '--limit', '10', '--execute']);
+      assert.equal(timeline.receipt.coverage_state, 'complete');
+      assert.equal(timeline.receipt.status, 'completed');
+
+      const byTurn = new Map((timeline.context.timeline ?? []).map((item) => [item.turn_id, item]));
+
+      // Successful source-code searches printing `WorkerServiceError` MUST remain completed/tool_call, never error.
+      assert.equal(byTurn.get('turn-codex-src-search')?.status, 'completed');
+      assert.equal(byTurn.get('turn-codex-src-search')?.has_error, false);
+      assert.equal(byTurn.get('turn-codex-src-search')?.event_kind, 'tool_call');
+
+      assert.equal(byTurn.get('turn-codex-long-src-search')?.status, 'completed');
+      assert.equal(byTurn.get('turn-codex-long-src-search')?.has_error, false);
+      assert.equal(byTurn.get('turn-codex-long-src-search')?.event_kind, 'tool_call');
+
+      // Ordinary success remains completed/tool_call.
+      assert.equal(byTurn.get('turn-codex-ordinary-ok')?.status, 'completed');
+      assert.equal(byTurn.get('turn-codex-ordinary-ok')?.has_error, false);
+      assert.equal(byTurn.get('turn-codex-ordinary-ok')?.event_kind, 'tool_call');
+
+      // Real failure is classified as error/tool_error.
+      assert.equal(byTurn.get('turn-codex-real-fail')?.status, 'error');
+      assert.equal(byTurn.get('turn-codex-real-fail')?.has_error, true);
+      assert.equal(byTurn.get('turn-codex-real-fail')?.event_kind, 'tool_error');
+
+      // `read-slice` shares the exact same classification rule (`tool_call` on source search vs `tool_error` on real failure).
+      const searchSlice = await runCli([
+        'session',
+        'read-slice',
+        'codex-worker',
+        '--event-ref',
+        'turn-codex-src-search:tool:cmd-src-1',
+        '--execute',
+      ]);
+      assert.ok(searchSlice.context.slice?.entries.every((e) => e.event_kind !== 'tool_error'));
+
+      const failSlice = await runCli([
+        'session',
+        'read-slice',
+        'codex-worker',
+        '--event-ref',
+        'turn-codex-real-fail:tool:cmd-fail-1',
+        '--execute',
+      ]);
+      assert.ok(failSlice.context.slice?.entries.some((e) => e.event_kind === 'tool_error'));
+
+      // Identifier remains searchable as text without polluting failure facets (`--exit-code 1` returns only the real failure).
+      const textHits = await runCli(['session', 'search', 'codex-worker', '--query', 'WorkerServiceError', '--execute']);
+      const hitByTurn = new Map((textHits.context.hits ?? []).map((item) => [item.turn_id, item]));
+      assert.equal(hitByTurn.get('turn-codex-src-search')?.event_kind, 'tool_call');
+      assert.equal(hitByTurn.get('turn-codex-real-fail')?.event_kind, 'tool_error');
+
+      const failureOnly = await runCli([
+        'session',
+        'search',
+        'codex-worker',
+        '--query',
+        'WorkerServiceError',
+        '--exit-code',
+        '1',
+        '--execute',
+      ]);
+      assert.deepEqual(
+        (failureOnly.context.hits ?? []).map((item) => item.turn_id),
+        ['turn-codex-real-fail'],
+      );
     } finally {
       coord.dispose();
       await new Promise<void>((r) => localServer.close(() => r()));

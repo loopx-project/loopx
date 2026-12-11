@@ -373,15 +373,58 @@ interface ExtractedTurnRecord {
   redactionCategories: RedactionCategory[];
 }
 
-const ERROR_TEXT_HINT_RE =
-  /(?:[A-Za-z0-9_]*(?:Error|Exception)\b|\b(?:ERROR|FAILED|FATAL|ETIMEDOUT|ECONNREFUSED|ERR_[A-Z0-9_]+|[A-Z0-9_]+_ERROR|Traceback)\b|\b(?:error|fatal|panic)(?:\s+TS\d+)?:\s|npm ERR!)/;
+const OUTPUT_EXIT_CODE_RE =
+  /(?:\(exit\s+(\d+)\)|\b(?:process\s+)?exited\s+with(?:\s+(?:code|status))?\s+(\d+)\b|(?:^|\n)\s*exit(?:\s+(?:code|status))?\s*[:=]\s*(\d+)\b)/gi;
+
+const DIAGNOSTIC_EXCEPTION_HEADLINE_RE =
+  /^(?:Uncaught\s+)?(?:[A-Z][A-Za-z0-9_]*(?:Error|Exception)|Error|Exception)(?:\s+\[[A-Z0-9_]+\])?:\s+(.+)$/;
+const DIAGNOSTIC_BANNER_LINE_RE =
+  /^(?:\[\d{4}[^\]]*\]\s+|\d{4}-\d{2}-\d{2}[T\s]\S+\s+)?(?:\[(?:ERROR|FATAL|CRITICAL)\]\s+\S|(?:ERROR|FATAL|CRITICAL)(?:\s+\[[A-Z0-9_]+\])?:\s+\S)/;
+const DIAGNOSTIC_TOOLCHAIN_LINE_RE =
+  /^(?:Traceback \(most recent call last\):|(?:FAILED|FAIL)(?::|\s+\S)|---\s*FAIL:\s+\S|(?:fatal|panic):\s+\S|npm ERR!\b|error\[E\d+\]:\s+\S|[^\s:]+:\d+:\d+:\s*(?:fatal\s+)?error:\s+\S|(?:ETIMEDOUT|ECONNREFUSED|EACCES|EPERM|ENOENT|ERR_[A-Z0-9_]+|[A-Z0-9_]+_ERROR)(?::\s+\S|\s+\S))/;
+const DIAGNOSTIC_TS_ERROR_RE = /\berror\s+TS\d+:\s+\S/;
+
+/**
+ * Shared diagnostic-context predicate used by both incremental indexing (`syncThread`)
+ * and `readSlice`. Requires an explicit line-anchored diagnostic headline (exception colon +
+ * message, structured `[ERROR]`/`ERROR:`/`FATAL:` banner, stack-trace header, or compiler/test
+ * runner failure header) so successful source-code searches/inspections printing identifiers
+ * like `class WorkerServiceError extends Error` or TS property lines never misclassify as errors.
+ */
+function isDiagnosticFailureLine(trimmedLine: string): boolean {
+  if (!trimmedLine || /^(?:\/\/|\/\*|\*|#\s)/.test(trimmedLine)) return false;
+  if (
+    DIAGNOSTIC_BANNER_LINE_RE.test(trimmedLine) ||
+    DIAGNOSTIC_TOOLCHAIN_LINE_RE.test(trimmedLine) ||
+    DIAGNOSTIC_TS_ERROR_RE.test(trimmedLine)
+  ) {
+    return true;
+  }
+  const exc = DIAGNOSTIC_EXCEPTION_HEADLINE_RE.exec(trimmedLine);
+  if (!exc) return false;
+  const detail = exc[1]!.trim();
+  if (!detail) return false;
+  if (/^[{\[]|^typeof\b/.test(detail)) return false;
+  if (/[;{]$/.test(detail)) return false;
+  if (/^['"`].*['"`],$/.test(detail)) return false;
+  return true;
+}
+
+function hasDiagnosticFailureHint(outputText: string): boolean {
+  if (!outputText) return false;
+  for (const rawLine of outputText.split('\n')) {
+    if (isDiagnosticFailureLine(rawLine.trim())) return true;
+  }
+  return false;
+}
 
 function parseLastOutputExitCode(outputText: string): number {
-  const re = /\bexit(?:ed)?(?:\s+with)?(?:\s+code)?\s*=?\s*(\d+)\b/gi;
+  OUTPUT_EXIT_CODE_RE.lastIndex = 0;
   let last = 0;
   let match: RegExpExecArray | null;
-  while ((match = re.exec(outputText)) !== null) {
-    last = Number(match[1]);
+  while ((match = OUTPUT_EXIT_CODE_RE.exec(outputText)) !== null) {
+    const rawNum = match[1] ?? match[2] ?? match[3];
+    if (rawNum !== undefined) last = Number(rawNum);
   }
   return Number.isFinite(last) ? Math.trunc(last) : 0;
 }
@@ -761,22 +804,26 @@ function createTurnAccumulator(turnId: string, turnIndex: number, startSeq: numb
   };
 }
 
-function extractToolDiagnosticLines(output: string): { headLines: string[]; diagnosticLines: string[] } {
+function extractToolDiagnosticLines(output: string): {
+  hasErrorHint: boolean;
+  headLines: string[];
+  diagnosticLines: string[];
+} {
   const nonEmpty = output
     .split('\n')
     .map((line) => line.trim())
     .filter(Boolean);
   if (!nonEmpty.length) {
-    return { headLines: [], diagnosticLines: [] };
+    return { hasErrorHint: false, headLines: [], diagnosticLines: [] };
   }
-  const headLines = nonEmpty.slice(0, 4).map((line) => line.slice(0, 240));
-  if (nonEmpty.length <= 4) {
-    return { headLines, diagnosticLines: headLines };
-  }
-
   const matchingIndices: number[] = [];
   for (let i = 0; i < nonEmpty.length; i++) {
-    if (ERROR_TEXT_HINT_RE.test(nonEmpty[i]!)) matchingIndices.push(i);
+    if (isDiagnosticFailureLine(nonEmpty[i]!)) matchingIndices.push(i);
+  }
+  const hasErrorHint = matchingIndices.length > 0;
+  const headLines = nonEmpty.slice(0, 4).map((line) => line.slice(0, 240));
+  if (nonEmpty.length <= 4) {
+    return { hasErrorHint, headLines, diagnosticLines: headLines };
   }
 
   const picked = new Set<number>();
@@ -802,7 +849,7 @@ function extractToolDiagnosticLines(output: string): { headLines: string[]; diag
     const perLineCap = Math.max(80, Math.floor(348 / lines.length));
     lines = ordered.map((i) => nonEmpty[i]!.slice(0, perLineCap));
   }
-  return { headLines, diagnosticLines: lines };
+  return { hasErrorHint, headLines, diagnosticLines: lines };
 }
 
 function mergeToolEventIntoPendingState(prev: PendingToolState | null, ev: StoredEvent): PendingToolState {
@@ -857,8 +904,8 @@ function mergeToolEventIntoPendingState(prev: PendingToolState | null, ev: Store
   if (said) {
     state.outputLength = said.length;
     state.parsedOutputExitCode = parseLastOutputExitCode(said);
-    state.outputHasErrorHint = ERROR_TEXT_HINT_RE.test(said);
     const extracted = extractToolDiagnosticLines(said);
+    state.outputHasErrorHint = extracted.hasErrorHint;
     state.headLines = extracted.headLines;
     state.diagnosticLines = extracted.diagnosticLines;
   }
@@ -2087,7 +2134,7 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
         const output = toolText(ev.data.output, ev.data.content);
         const ec = parseExitCode(ev.data, output);
         const kind: SessionEventKind =
-          ec !== 0 || (!Boolean(ev.data.is_tier3_dump) && ERROR_TEXT_HINT_RE.test(output)) ? 'tool_error' : 'tool_call';
+          ec !== 0 || (!Boolean(ev.data.is_tier3_dump) && hasDiagnosticFailureHint(output)) ? 'tool_error' : 'tool_call';
         rawEntries.push({
           event_kind: kind,
           text: [`[${name}${cmd ? ` ${cmd}` : ''} exit=${ec}]`, output].filter(Boolean).join('\n'),
