@@ -551,12 +551,14 @@ def test_resolve_validated_progress_continuation_resumes_retained_todo_after_set
         return compose_turn_decision(_raw_decision(**kw))
 
     # Committed replan_required resumes once canonical quota confirms normal_run for the same retained Todo.
+    live_raw = _raw_decision()
+    live_raw.pop("agent_id")
     assert (
         resolve_validated_progress_continuation_step(
             prior_executions=[progress_exec, settled_replan],
             lineage=lineage,
             max_turns=3,
-            quota_decision=_raw_decision(),
+            quota_decision=live_raw,
         )
         == 2
     )

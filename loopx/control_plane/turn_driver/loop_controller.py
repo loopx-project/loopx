@@ -326,6 +326,7 @@ def resolve_validated_progress_continuation_step(
                     if isinstance(action_block, Mapping)
                     else None
                 )
+                disp_lineage = disposition.get("lineage")
                 settled_replan_resumed = (
                     latest_receipt.result_kind is LoopXTurnResultKind.REPLAN_REQUIRED
                     and disposition.get("disposition") == LoopDisposition.REPLAN.value
@@ -334,8 +335,10 @@ def resolve_validated_progress_continuation_step(
                         or quota_decision.get("decision") == "run"
                     )
                     and quota_decision.get("effective_action") == EffectiveAction.NORMAL_RUN.value
-                    and quota_decision.get("goal_id") == expected_goal
-                    and quota_decision.get("agent_id") == expected_agent
+                    and isinstance(disp_lineage, Mapping)
+                    and disp_lineage.get("goal_id") == expected_goal
+                    and disp_lineage.get("agent_id") == expected_agent
+                    and disp_lineage.get("todo_id") == expected_todo
                     and isinstance(selected_todo, Mapping)
                     and selected_todo.get("todo_id") == expected_todo
                     and selected_todo.get("claimed_by") in (None, expected_agent)
