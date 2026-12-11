@@ -1251,10 +1251,26 @@ test("progressiveContextPlan handles agent_review basis_digest, defers large man
   assert.ok(cue >= 0 && cue < first.indexOf(agendaPath + "/incoming_count"));
   assert.ok(first.includes("/interaction_contract/agent_channel/required_reads") && !first.includes(agendaPath));
   assert.ok(opening(compact, null).includes(agendaPath));
+  const incomingAttention = {count: 2, omitted_count: 1, items: [{
+    request_id: "incoming-1", request_revision: 1, step: "assess_request", decision: null, source_agent_id: "steward",
+  }]};
+  const incomingOnly = opening({
+    ...summary, supporting_material_pointer: agendaPath,
+    incoming_attention: incomingAttention,
+    return_attention: {count: 0, items: [], omitted_count: 0},
+  });
+  const incomingCue = incomingOnly.indexOf(agendaPath + "/incoming_attention");
+  assert.ok(incomingCue >= 0 && incomingCue < incomingOnly.indexOf(agendaPath + "/incoming_count"));
+  assert.ok(!incomingOnly.includes(agendaPath + "/return_attention") && !incomingOnly.includes(agendaPath));
+  const bothCues = opening({...compact, incoming_attention: incomingAttention});
+  assert.ok(bothCues.indexOf(agendaPath + "/incoming_attention") >= 0);
+  assert.ok(bothCues.indexOf(agendaPath + "/return_attention") >= 0);
   for (const changed of [
     {...compact, supporting_material_pointer: agendaPath + "/other"},
     {...compact, incoming_count: -1}, {...compact, future_gate: true},
     {...compact, return_attention: {...attention, future_gate: true}},
+    {...compact, incoming_attention: {...incomingAttention, future_gate: true}},
+    {...compact, incoming_attention: {...incomingAttention, count: 99}},
   ]) assert.ok(opening(changed).includes(agendaPath));
   assert.ok(opening(compact, {...details, sha256: "other-source"}).includes(agendaPath));
   assert.ok(opening(compact, {...details, unread_context_index: {

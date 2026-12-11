@@ -1456,7 +1456,13 @@ export function scopedReplanYardstickComparison(decision: JsonObject) {
 }
 
 const MANAGER_AGENDA_FIELDS = ["count_unit", "incoming_count", "outgoing_count", "omitted_count",
-  "return_attention", "planning_request", "scan_complete", "unavailable_count", "observed_at", "read_command", "instruction"];
+  "incoming_attention", "return_attention", "planning_request", "scan_complete", "unavailable_count", "observed_at", "read_command", "instruction"];
+const INCOMING_ATTENTION_STEPS = new Set([
+  "assess_request", "recover_evidence", "reconcile_reservation", "return_answer", "review_request_work",
+]);
+const INCOMING_ATTENTION_ITEM_FIELDS = [
+  "request_id", "request_revision", "step", "decision", "source_agent_id", "agent_id", "goal_ref", "todo_ids",
+];
 
 function requiredManagerAgenda(value: unknown, requiredReads: unknown[], deferredAgendaPointer?: string): JsonObject | undefined {
   const {content, ...read} = jsonObject(value) ?? {};
@@ -1477,6 +1483,8 @@ function requiredManagerAgenda(value: unknown, requiredReads: unknown[], deferre
 /** A pending Manager Inbox read already delivers these scoped request rows. */
 function managerAgendaOpeningFields(agenda: JsonObject | undefined): string[] | undefined {
   if (!agenda) return undefined;
+  if (agenda.incoming_attention !== undefined && !managerIncomingAttention(agenda)
+      && !isDeepStrictEqual(agenda.incoming_attention, {count: 0, items: [], omitted_count: 0})) return undefined;
   if (agenda.return_attention !== undefined && !managerReturnAttention(agenda)
       && !isDeepStrictEqual(agenda.return_attention, {count: 0, items: [], omitted_count: 0})) return undefined;
   const {incoming_count: incoming, outgoing_count: outgoing, omitted_count: omitted, items} = agenda;
@@ -1495,6 +1503,28 @@ function managerAgendaOpeningFields(agenda: JsonObject | undefined): string[] | 
     return [...fields, "omitted_count", "instruction"];
   }
   return undefined;
+}
+
+/** Keep only bounded unfinished incoming-request identities in the first page; full Inbox text stays on its owner read. */
+function managerIncomingAttention(agenda: JsonObject | undefined): JsonObject | undefined {
+  const attention = jsonObject(agenda?.incoming_attention);
+  if (!attention || !known(attention, ["count", "items", "omitted_count"])
+      || typeof attention.count !== "number" || !Number.isSafeInteger(attention.count) || attention.count <= 0
+      || typeof attention.omitted_count !== "number" || !Number.isSafeInteger(attention.omitted_count)
+      || attention.omitted_count < 0 || !Array.isArray(attention.items) || attention.items.length > 4
+      || attention.count !== attention.items.length + attention.omitted_count) return undefined;
+  for (const value of attention.items) {
+    const item = jsonObject(value);
+    if (!item || !known(item, INCOMING_ATTENTION_ITEM_FIELDS)
+        || typeof item.request_id !== "string" || !item.request_id
+        || typeof item.request_revision !== "number" || !Number.isSafeInteger(item.request_revision)
+        || item.request_revision < 1
+        || typeof item.step !== "string" || !INCOMING_ATTENTION_STEPS.has(item.step)
+        || (item.decision !== null && typeof item.decision !== "string")) {
+      return undefined;
+    }
+  }
+  return attention;
 }
 
 /** Keep only returned-result identities in the first page; full Inbox text stays on its owner read. */
@@ -1647,7 +1677,7 @@ function initialContextReadGroups(context: JsonObject, decisionFields: readonly 
     const agenda = requiredManagerAgenda(source, requiredInboxReads, deferred?.has(path + "/items") ? path : undefined);
     return {source, index, agenda};
   }) : [];
-  const attentionSources = sourceRows.filter(({agenda}) => managerReturnAttention(agenda));
+  const attentionSources = sourceRows.filter(({agenda}) => Boolean(managerIncomingAttention(agenda) || managerReturnAttention(agenda)));
   const requiredReadsPath = ["interaction_contract", "agent_channel", "required_reads"];
   if (!attentionSources.length) include(...requiredReadsPath);
   const workQuestion = object(object(channel?.work_context)?.stride_meta_goal);
@@ -1661,13 +1691,18 @@ function initialContextReadGroups(context: JsonObject, decisionFields: readonly 
     for (const field of admissionFields) include("interaction_contract", "cli_channel", field);
   }
   // A long Manager Inbox agenda stays behind its required read. Surface only
-  // the bounded returned-result identities before work so paging or context
-  // recovery cannot hide that the requester has a result to consume.
+  // bounded incoming and returned-result identities before work so paging or
+  // context recovery cannot hide pending requests or results waiting on this agent.
   const cueStart = pointers.length;
   if (attentionSources.length) {
     include(...requiredReadsPath);
-    for (const {index} of attentionSources) {
-      include(...work, "sources", index, "content", "unfinished_delegations", "return_attention");
+    for (const {index, agenda} of attentionSources) {
+      if (managerIncomingAttention(agenda)) {
+        include(...work, "sources", index, "content", "unfinished_delegations", "incoming_attention");
+      }
+      if (managerReturnAttention(agenda)) {
+        include(...work, "sources", index, "content", "unfinished_delegations", "return_attention");
+      }
     }
   }
   if (normalWork && measuredQuestion) include(...work, "stride_meta_goal");
