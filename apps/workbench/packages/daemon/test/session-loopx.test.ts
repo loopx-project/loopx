@@ -512,16 +512,51 @@ for (const available of [true, false]) {
   });
 }
 
-test('session-classify recognises Pi loopx_goal_activate tool calls and guided packets while rejecting temp fixtures', () => {
-  const piToolCall = JSON.stringify({
+function piActivateCall(id: string, args: Record<string, unknown>): string {
+  return JSON.stringify({
     type: 'message',
     message: {
       role: 'assistant',
-      content: [
-        { type: 'toolCall', id: 'c1', name: 'loopx_goal_activate', arguments: { goal_id: 'g-pi-tool', registry_path: '/work/proj/.loopx/registry.json' } },
-      ],
+      content: [{ type: 'toolCall', id, name: 'loopx_goal_activate', arguments: args }],
     },
   });
+}
+
+function piActivateResult(
+  toolCallId: string,
+  payload: unknown,
+  opts: { isError?: boolean; includeToolName?: boolean; rawText?: string } = {},
+): string {
+  const text = opts.rawText ?? JSON.stringify(payload);
+  return JSON.stringify({
+    type: 'message',
+    message: {
+      role: 'toolResult',
+      toolCallId,
+      ...(opts.includeToolName === false ? {} : { toolName: 'loopx_goal_activate' }),
+      content: [{ type: 'text', text }],
+      details: {},
+      isError: opts.isError ?? false,
+    },
+  });
+}
+
+test('session-classify requires paired ok:true toolResult for Pi loopx_goal_activate while rejecting failures and temp fixtures', () => {
+  const piConfirmed = [
+    piActivateCall('c1', { goal_id: 'g-pi-tool', registry_path: '/work/proj/.loopx/registry.json' }),
+    piActivateResult('c1', {
+      version: 1,
+      schema_version: 'loopx_pi_goal_activation_v0',
+      operation: 'loopx_activate',
+      ok: true,
+      message: 'LoopX-backed Pi goal activated.',
+      goalId: 'g-pi-tool',
+    }),
+  ].join('\n');
+  const piConfirmedWithoutToolName = [
+    piActivateCall('c-noname', { activationToken: 'tok-1', objective: 'work' }),
+    piActivateResult('c-noname', { ok: true, operation: 'loopx_activate', goalId: 'g-from-result' }, { includeToolName: false }),
+  ].join('\n');
   const piGuided = JSON.stringify({
     type: 'message',
     message: {
@@ -531,18 +566,194 @@ test('session-classify recognises Pi loopx_goal_activate tool calls and guided p
       ],
     },
   });
-  const piTemp = JSON.stringify({
-    type: 'message',
-    message: {
-      role: 'assistant',
-      content: [
-        { type: 'toolCall', id: 'c2', name: 'loopx_goal_activate', arguments: { goal_id: 'g-tmp', registry_path: '/tmp/test/.loopx/registry.json' } },
+  const piTemp = [
+    piActivateCall('c2', { goal_id: 'g-tmp', registry_path: '/tmp/test/.loopx/registry.json' }),
+    piActivateResult('c2', { ok: true, operation: 'loopx_activate', goalId: 'g-tmp' }),
+  ].join('\n');
+  const piTempCamel = [
+    piActivateCall('c2b', { goalId: 'g-tmp-camel', registryPath: '/tmp/test/.loopx/registry.json' }),
+    piActivateResult('c2b', { ok: true, operation: 'loopx_activate', goalId: 'g-tmp-camel' }),
+  ].join('\n');
+  const piErrorFlag = [
+    piActivateCall('c3', { goalId: 'g-pi-err', registryPath: '/work/proj/.loopx/registry.json' }),
+    piActivateResult('c3', { ok: true, operation: 'loopx_activate', goalId: 'g-pi-err' }, { isError: true }),
+  ].join('\n');
+  const piMalformed = [
+    piActivateCall('c4', { goalId: 'g-pi-bad', registryPath: '/work/proj/.loopx/registry.json' }),
+    piActivateResult('c4', null, { rawText: '{"ok": true' }),
+  ].join('\n');
+  const piMismatchedId = [
+    piActivateCall('c5', { goalId: 'g-pi-mismatch', registryPath: '/work/proj/.loopx/registry.json' }),
+    piActivateResult('c-other', { ok: true, operation: 'loopx_activate', goalId: 'g-pi-mismatch' }),
+  ].join('\n');
+
+  assert.deepEqual(goalClues(piConfirmed), { clues: [{ goalId: 'g-pi-tool', kind: 'activation' }], understood: true });
+  assert.deepEqual(goalClues(piConfirmedWithoutToolName), { clues: [{ goalId: 'g-from-result', kind: 'activation' }], understood: true });
+  assert.deepEqual(clues(piGuided), [{ goalId: 'g-pi-guided', kind: 'activation' }]);
+  assert.deepEqual(goalClues(piTemp), { clues: [], understood: true });
+  assert.deepEqual(goalClues(piTempCamel), { clues: [], understood: true });
+  assert.deepEqual(goalClues(piErrorFlag), { clues: [], understood: true });
+  assert.deepEqual(goalClues(piMalformed), { clues: [], understood: false });
+  assert.deepEqual(goalClues(piMismatchedId), { clues: [], understood: false });
+});
+
+function createPiEnrichWorld(sessions: Array<{ uuid: string; lines: string[]; timestamp?: string }>) {
+  const piBase = mkdtempSync(join(tmpdir(), 'pi-loopx-activate-'));
+  const piConfigDir = join(piBase, 'pi-agent');
+  const piSessionDir = join(piConfigDir, 'sessions', '--goal-work--');
+  mkdirSync(piSessionDir, { recursive: true });
+  const keys = new Map<string, string>();
+  for (const s of sessions) {
+    const stamp = s.timestamp ?? '2026-12-11T02-00-00-000Z';
+    const file = join(piSessionDir, `${stamp}_${s.uuid}.jsonl`);
+    const header = JSON.stringify({ type: 'session', version: 3, id: s.uuid, cwd: goalRoot });
+    writeFileSync(file, `${[header, ...s.lines].join('\n')}\n`);
+    keys.set(s.uuid, piSessionKey(file));
+  }
+  const piAdapter = new PiRpcAdapter(['pi'], { PI_CODING_AGENT_DIR: piConfigDir });
+  const adapters = new Map([['pi', piAdapter]]);
+  const registry = join(mkdtempSync(join(tmpdir(), 'pi-loopx-activate-reg-')), 'registry.json');
+  writeFileSync(registry, JSON.stringify({ goals: [{ id: 'g-core', repo: goalRoot }, { id: 'g-text', repo: goalRoot }] }));
+  const fake = fileURLToPath(new URL('./fixtures/fake-loopx.mjs', import.meta.url));
+  const service = new LoopxService({
+    dataDir: mkdtempSync(join(tmpdir(), 'pi-loopx-activate-data-')),
+    core,
+    adapters: adapters as never,
+    dirs: { all: () => [root] } as never,
+    cli: { command: [process.execPath, fake], registry },
+  });
+  const local = new LocalSessions({
+    adapters: adapters as never,
+    workdirs: () => [root],
+    importedSessions: () => new Map(),
+    coreManagedSessions: () => service.coreManagedUpstreamIds(),
+    instances: () => [{ id: 'pi', hidden: false, store: 'pi:' }],
+    enricher: new SessionEnricher(service.lookup()),
+  });
+  return { local, service, keys };
+}
+
+test('Pi loopx_goal_activate with paired structured ok: true toolResult classifies as Loop (basis: content, source: activation)', async () => {
+  coreBindings.length = 0;
+  const uuid = '01a2608e-dc8e-7067-b37e-222222222221';
+  const { local } = createPiEnrichWorld([
+    {
+      uuid,
+      lines: [
+        piActivateCall('call-ok-1', { goalId: 'g-text', registryPath: '/work/proj/.loopx/registry.json', activationToken: 'tok', objective: 'run' }),
+        piActivateResult('call-ok-1', {
+          version: 1,
+          schema_version: 'loopx_pi_goal_activation_v0',
+          operation: 'loopx_activate',
+          ok: true,
+          message: 'LoopX-backed Pi goal activated.',
+          goalId: 'g-text',
+        }),
       ],
     },
+  ]);
+
+  await local.scan();
+  const row = local.find(uuid)!;
+  assert.ok(row);
+  assert.equal(row.loopx?.goalId, 'g-text');
+  assert.equal(row.loopx?.basis, 'content');
+  assert.equal(row.loopx?.source, 'activation');
+});
+
+test('Pi loopx_goal_activate with paired structured ok: false toolResult stays an ordinary session even for a registered Goal', async () => {
+  coreBindings.length = 0;
+  const uuidRejected = '01a2608e-dc8e-7067-b37e-222222222222';
+  const uuidError = '01a2608e-dc8e-7067-b37e-222222222223';
+  const { local } = createPiEnrichWorld([
+    {
+      uuid: uuidRejected,
+      timestamp: '2026-12-11T02-01-00-000Z',
+      lines: [
+        piActivateCall('call-reject-1', { goalId: 'g-text', registryPath: '/work/proj/.loopx/registry.json', activationToken: 'bad-tok', objective: 'run' }),
+        piActivateResult('call-reject-1', {
+          version: 1,
+          schema_version: 'loopx_pi_goal_activation_v0',
+          operation: 'loopx_activate',
+          ok: false,
+          error: 'Pi session authority rejected',
+          error_code: 'authority_mismatch',
+        }),
+      ],
+    },
+    {
+      uuid: uuidError,
+      timestamp: '2026-12-11T02-02-00-000Z',
+      lines: [
+        piActivateCall('call-err-1', { goalId: 'g-text', registryPath: '/work/proj/.loopx/registry.json', activationToken: 'tok', objective: 'run' }),
+        piActivateResult('call-err-1', { ok: true, operation: 'loopx_activate', goalId: 'g-text' }, { isError: true }),
+      ],
+    },
+  ]);
+
+  await local.scan();
+  for (const id of [uuidRejected, uuidError]) {
+    const row = local.find(id)!;
+    assert.ok(row);
+    assert.equal(row.loopx, undefined);
+    assert.equal(isSessionLoopxCleared(row), true);
+  }
+});
+
+test('Pi loopx_goal_activate with missing or truncated toolResult stays ordinary unless an authoritative Core binding is present', async () => {
+  coreBindings.length = 0;
+  const uuidMissing = '01a2608e-dc8e-7067-b37e-222222222224';
+  const uuidTruncated = '01a2608e-dc8e-7067-b37e-222222222225';
+  const uuidCoreWins = '01a2608e-dc8e-7067-b37e-222222222226';
+  const { local, keys } = createPiEnrichWorld([
+    {
+      uuid: uuidMissing,
+      timestamp: '2026-12-11T02-03-00-000Z',
+      lines: [
+        piActivateCall('call-missing-1', { goalId: 'g-text', registryPath: '/work/proj/.loopx/registry.json', activationToken: 'tok', objective: 'run' }),
+      ],
+    },
+    {
+      uuid: uuidTruncated,
+      timestamp: '2026-12-11T02-04-00-000Z',
+      lines: [
+        piActivateCall('call-trunc-1', { goalId: 'g-text', registryPath: '/work/proj/.loopx/registry.json', activationToken: 'tok', objective: 'run' }),
+        '{"type":"message","message":{"role":"toolResult","toolCallId":"call-trunc-1","content":[{"type":"text","text":"{\\"ok\\":tr',
+      ],
+    },
+    {
+      uuid: uuidCoreWins,
+      timestamp: '2026-12-11T02-05-00-000Z',
+      lines: [
+        piActivateCall('call-core-1', { goalId: 'g-text', registryPath: '/work/proj/.loopx/registry.json', activationToken: 'tok', objective: 'run' }),
+      ],
+    },
+  ]);
+
+  coreBindings.push({
+    host_surface: 'pi',
+    session_id: keys.get(uuidCoreWins)!,
+    goal_id: 'g-core',
+    goal_title: 'Authoritative Core Goal',
+    agent_id: 'pi',
   });
-  assert.deepEqual(clues(piToolCall), [{ goalId: 'g-pi-tool', kind: 'activation' }]);
-  assert.deepEqual(clues(piGuided), [{ goalId: 'g-pi-guided', kind: 'activation' }]);
-  assert.deepEqual(clues(piTemp), []);
+
+  try {
+    await local.scan();
+    for (const id of [uuidMissing, uuidTruncated]) {
+      const row = local.find(id)!;
+      assert.ok(row);
+      assert.equal(row.loopx, undefined);
+      assert.equal(isSessionLoopxCleared(row), false);
+    }
+    const coreRow = local.find(uuidCoreWins)!;
+    assert.ok(coreRow);
+    assert.equal(coreRow.loopx?.basis, 'core');
+    assert.equal(coreRow.loopx?.source, 'pi');
+    assert.equal(coreRow.loopx?.goalId, 'g-core');
+  } finally {
+    coreBindings.length = 0;
+  }
 });
 
 test('Pi sessions match Core path-digested bindings and .loopx/pi bridge state to bind existing Workbench threads into Loop', async () => {

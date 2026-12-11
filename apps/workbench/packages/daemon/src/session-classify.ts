@@ -68,46 +68,132 @@ function userText(content: unknown): string[] {
   });
 }
 
-function piToolActivationClues(content: unknown): GoalClue[] {
-  if (!Array.isArray(content)) return [];
-  const clues: GoalClue[] = [];
+interface PendingPiActivation {
+  toolCallId: string;
+  goalId: string;
+}
+
+type PiActivationResult =
+  | { status: 'confirmed'; clue: GoalClue }
+  | { status: 'rejected' }
+  | { status: 'unknown' };
+
+interface DecodedNativeRow {
+  texts: string[];
+  piActivationCalls?: PendingPiActivation[];
+  piActivationMissingId?: boolean;
+  piToolResult?: { toolCallId: string; message: Record<string, unknown> };
+}
+
+function parseJsonObjectText(text: string): Record<string, unknown> | undefined {
+  const trimmed = text.trim();
+  if (!trimmed.startsWith('{') || !trimmed.endsWith('}')) return undefined;
+  try {
+    return record(JSON.parse(trimmed));
+  } catch {
+    return undefined;
+  }
+}
+
+function piToolActivationClues(content: unknown): { calls: PendingPiActivation[]; missingId: boolean } {
+  if (!Array.isArray(content)) return { calls: [], missingId: false };
+  const calls: PendingPiActivation[] = [];
+  let missingId = false;
   for (const item of content) {
     const block = record(item);
     if (block?.type !== 'toolCall' || block.name !== 'loopx_goal_activate') continue;
     const args = record(block.arguments);
-    if (!args || isTempPath(args.registry_path) || isTempPath(args.directory)) continue;
-    const goalId = typeof args.goal_id === 'string'
+    if (args && (isTempPath(args.registry_path) || isTempPath(args.registryPath) || isTempPath(args.directory))) continue;
+    const toolCallId = typeof block.id === 'string' ? block.id.trim() : '';
+    if (!toolCallId) {
+      missingId = true;
+      continue;
+    }
+    const rawGoalId = typeof args?.goal_id === 'string'
       ? args.goal_id.trim()
-      : typeof args.goalId === 'string'
+      : typeof args?.goalId === 'string'
         ? args.goalId.trim()
         : '';
-    if (GOAL_ID.test(goalId)) clues.push({ goalId, kind: 'activation' });
+    calls.push({ toolCallId, goalId: GOAL_ID.test(rawGoalId) ? rawGoalId : '' });
   }
-  return clues;
+  return { calls, missingId };
+}
+
+function piToolActivationResult(
+  message: Record<string, unknown>,
+  pending: PendingPiActivation,
+): PiActivationResult {
+  if (message.isError === true) return { status: 'rejected' };
+  const details = record(message.details);
+  if (details?.ok === false) return { status: 'rejected' };
+
+  const payloads: Record<string, unknown>[] = [];
+  for (const text of userText(message.content)) {
+    const parsed = parseJsonObjectText(text);
+    if (parsed) payloads.push(parsed);
+  }
+  if (payloads.length === 0 && details && typeof details.ok === 'boolean') {
+    payloads.push(details);
+  }
+  if (payloads.length === 0) return { status: 'unknown' };
+
+  for (const payload of payloads) {
+    if (payload.operation !== undefined && payload.operation !== 'loopx_activate') continue;
+    if (payload.ok === false) return { status: 'rejected' };
+    if (payload.ok !== true) continue;
+    if (isTempPath(payload.registry_path) || isTempPath(payload.registryPath) || isTempPath(payload.directory)) {
+      return { status: 'rejected' };
+    }
+    const rawResultGoalId = typeof payload.goalId === 'string'
+      ? payload.goalId.trim()
+      : typeof payload.goal_id === 'string'
+        ? payload.goal_id.trim()
+        : '';
+    if (rawResultGoalId && !GOAL_ID.test(rawResultGoalId)) return { status: 'unknown' };
+    const goalId = rawResultGoalId || pending.goalId;
+    if (!GOAL_ID.test(goalId)) return { status: 'unknown' };
+    return { status: 'confirmed', clue: { goalId, kind: 'activation' } };
+  }
+  return { status: 'unknown' };
 }
 
 /** A missing decoder cannot establish that an existing binding is stale. */
-function nativePromptTexts(row: Record<string, unknown>): { texts: string[]; clues: GoalClue[] } | undefined {
-  if (row.type === 'USER_INPUT' && typeof row.content === 'string') return { texts: [row.content], clues: [] };
+function nativePromptTexts(row: Record<string, unknown>): DecodedNativeRow | undefined {
+  if (row.type === 'USER_INPUT' && typeof row.content === 'string') return { texts: [row.content] };
   if (row.type === 'SYSTEM_MESSAGE' && typeof row.content === 'string') {
     const message = row.content.trim().replace(/^<SYSTEM_MESSAGE>\s*/, '').replace(/\s*<\/SYSTEM_MESSAGE>$/, '');
     const scheduled = message.replace(SCHEDULED_MESSAGE, '');
-    return { texts: BOOTSTRAP.test(scheduled) ? [scheduled] : [], clues: [] };
+    return { texts: BOOTSTRAP.test(scheduled) ? [scheduled] : [] };
   }
   // Antigravity tool/assistant records also carry a step index and source.
   if (typeof row.step_index === 'number' && typeof row.source === 'string' &&
-      row.source !== 'USER' && row.source !== 'USER_EXPLICIT') return { texts: [], clues: [] };
+      row.source !== 'USER' && row.source !== 'USER_EXPLICIT') return { texts: [] };
   if (row.type === 'response_item' || row.type === 'event_msg') {
     const payload = record(row.payload);
     if (typeof payload?.type !== 'string') return undefined;
-    if (payload.type === 'message' && payload.role === 'user') return { texts: userText(payload.content), clues: [] };
-    return { texts: payload.type === 'user_message' && typeof payload.message === 'string' ? [payload.message] : [], clues: [] };
+    if (payload.type === 'message' && payload.role === 'user') return { texts: userText(payload.content) };
+    return { texts: payload.type === 'user_message' && typeof payload.message === 'string' ? [payload.message] : [] };
   }
   if (row.type === 'user' || row.type === 'message') {
     const message = record(row.message);
     if (typeof message?.role !== 'string') return undefined;
-    if (message.role === 'assistant') return { texts: [], clues: piToolActivationClues(message.content) };
-    return { texts: !row.isMeta && message.role === 'user' ? userText(message.content) : [], clues: [] };
+    if (message.role === 'assistant') {
+      const { calls, missingId } = piToolActivationClues(message.content);
+      return {
+        texts: [],
+        ...(calls.length ? { piActivationCalls: calls } : {}),
+        ...(missingId ? { piActivationMissingId: true } : {}),
+      };
+    }
+    if (message.role === 'toolResult') {
+      const toolCallId = typeof message.toolCallId === 'string' ? message.toolCallId.trim() : '';
+      const toolName = typeof message.toolName === 'string' ? message.toolName : undefined;
+      if (toolCallId && (toolName === undefined || toolName === 'loopx_goal_activate')) {
+        return { texts: [], piToolResult: { toolCallId, message } };
+      }
+      return { texts: [] };
+    }
+    return { texts: !row.isMeta && message.role === 'user' ? userText(message.content) : [] };
   }
   return undefined;
 }
@@ -115,6 +201,7 @@ function nativePromptTexts(row: Record<string, unknown>): { texts: string[]; clu
 /** Only complete native JSONL records can contribute an activation. */
 export function goalClues(text: string): { clues: GoalClue[]; understood: boolean } {
   const clues: GoalClue[] = [];
+  const pendingPiActivations = new Map<string, PendingPiActivation>();
   let sawNativeRecord = false;
   let undecodedClue = false;
   for (const raw of text.split('\n')) {
@@ -127,7 +214,8 @@ export function goalClues(text: string): { clues: GoalClue[]; understood: boolea
     const mayNameGoal = line.includes('heartbeat-prompt')
       || line.includes('loopx_goal_activate')
       || line.includes('loopx_start_goal_guided_v0')
-      || line.includes('\\u');
+      || line.includes('\\u')
+      || (pendingPiActivations.size > 0 && line.includes('toolResult'));
     if (!mayNameGoal && sawNativeRecord) continue;
     try {
       const row = record(JSON.parse(line));
@@ -137,12 +225,25 @@ export function goalClues(text: string): { clues: GoalClue[]; understood: boolea
         continue;
       }
       sawNativeRecord = true;
-      clues.push(...decoded.clues);
+      if (decoded.piActivationMissingId) undecodedClue = true;
+      for (const call of decoded.piActivationCalls ?? []) {
+        pendingPiActivations.set(call.toolCallId, call);
+      }
+      if (decoded.piToolResult) {
+        const pending = pendingPiActivations.get(decoded.piToolResult.toolCallId);
+        if (pending) {
+          pendingPiActivations.delete(decoded.piToolResult.toolCallId);
+          const result = piToolActivationResult(decoded.piToolResult.message, pending);
+          if (result.status === 'confirmed') clues.push(result.clue);
+          else if (result.status === 'unknown') undecodedClue = true;
+        }
+      }
       for (const prompt of decoded.texts) clues.push(...promptClues(prompt));
     } catch {
       undecodedClue = true;
     }
   }
+  if (pendingPiActivations.size > 0) undecodedClue = true;
   return { clues, understood: sawNativeRecord && !undecodedClue };
 }
 
