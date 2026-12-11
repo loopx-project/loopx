@@ -7,6 +7,7 @@ import {
   authorityMaterialSummary,
   buildQuotaShouldRunCommand,
   compactLastBashCommandBlock,
+  compactPacketText,
   connectedDeliveryHandoff,
   dispatchProjectAgentContextPolicy,
   handoffFollowthroughSummary,
@@ -113,4 +114,14 @@ test("compacts last bash command block and rejects unknown dispatch ops", () => 
     () => dispatchProjectAgentContextPolicy({op: "assemble", status_payload: {}, goal_id: "missing"}),
     /goal not found in status payload: missing/,
   );
+});
+
+test("compactPacketText truncates by Unicode code points without splitting surrogates", () => {
+  const belowLimit = `${"😀".repeat(88)}abcd`; // 92 code points, 180 UTF-16 code units
+  assert.equal(compactPacketText(belowLimit, 180), belowLimit);
+
+  const boundary = `${"a".repeat(178)}😀${"b".repeat(12)}`; // 😀 at code point 179 (index 178)
+  const compacted = compactPacketText(boundary, 180);
+  assert.equal(compacted, `${"a".repeat(178)}😀…`);
+  assert.equal(Buffer.from(compacted, "utf8").toString("utf8"), compacted);
 });

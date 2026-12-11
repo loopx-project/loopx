@@ -2,8 +2,9 @@
  * TypeScript single-authority owner for read-only project-agent handoff context
  * and review-packet handoff context projections.
  */
+import {isPythonWhitespaceCode} from "../coordination/python_whitespace.ts";
 import {compactPythonWhitespace} from "../coordination/todo_agents.ts";
-import type {JsonObject} from "../effect_program.ts";
+import type {JsonObject} from "../runtime_decode.ts";
 import {EffectRuntimeRequestError} from "../effect_runtime_errors.ts";
 import {legacyTodoPriority, todoPriorityRank} from "../todos/priority.ts";
 
@@ -73,8 +74,17 @@ export function redactLocalAbsolutePaths(value: string): string {
 
 export function compactPacketText(value: unknown, limit = 180): string {
   const compact = compactPythonWhitespace(pyStr(value));
-  if (compact.length <= limit) return compact;
-  return `${compact.slice(0, limit - 1).trimEnd()}…`;
+  const codePoints = Array.from(compact);
+  if (codePoints.length <= limit) return compact;
+  let end = Math.max(0, limit - 1);
+  while (end > 0) {
+    const code = codePoints[end - 1]?.codePointAt(0);
+    if (code === undefined || !isPythonWhitespaceCode(code)) {
+      break;
+    }
+    end -= 1;
+  }
+  return `${codePoints.slice(0, end).join("")}…`;
 }
 
 export function compactShellCommand(command: string): string {
