@@ -223,3 +223,56 @@ def test_open_chat_session_and_capabilities_projection_use_host_container(tmp_pa
     )
     assert projection["channel_binding"]["executor_endpoint"] == "antigravity"
     assert projection["model"] == "gemini-4-argon-high"
+
+
+def test_persisted_codex_session_keeps_consistent_model_in_capabilities_under_agy_hint(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    import loopx.chat_manager as chat_manager
+    from loopx.chat_store import ChatSessionStore
+
+    caps = [
+        {"agent_id": "codex", "available": True},
+        {"agent_id": "antigravity", "available": True},
+    ]
+    ctrl = _controller(caps)
+    monkeypatch.setattr(chat_manager, "steward_machine_defaults", lambda _ctrl: {})
+    monkeypatch.setattr(
+        chat_manager,
+        "operator_credential_resolution",
+        lambda _ctrl: {"environ": {}, "source": "none"},
+    )
+
+    store = ChatSessionStore(tmp_path / "sessions")
+    persisted_alloc = manager_executor_allocation(
+        ctrl,
+        machine_defaults={},
+        environ={},
+        endpoint_capabilities=caps,
+        host_container=None,
+    )
+    assert persisted_alloc["executor_endpoint"] == "codex"
+    store.create_session(
+        session_id="mgr-existing-codex",
+        goal_id="loopx-manager",
+        channel_id="manager",
+        agent_id="codex",
+        adapter_kind="codex",
+        upstream_thread_id="thread-existing-codex",
+    )
+    store.update_session(
+        "mgr-existing-codex",
+        manager_executor_allocation=persisted_alloc,
+    )
+
+    projection = manager_capabilities_projection(
+        ctrl,
+        store,
+        endpoint_capabilities=caps,
+        host_container="antigravity",
+    )
+    binding = projection["channel_binding"]
+    assert binding["executor_endpoint"] == "codex"
+    assert binding["executor_endpoint_source"] == "session_binding"
+    assert projection["model"] == binding["model"] == "gpt-6.1-sol"
+    assert projection["reasoning_effort"] == binding["reasoning_effort"]

@@ -409,44 +409,55 @@ export function StewardConversation({
   const stoppable = turn?.state === 'streaming' || turn?.state === 'stopping';
 
   const autoRecoveredRef = useRef(false);
-  const recordOpenFailure = (cause: unknown, signal?: AbortSignal) => {
+  const recordOpenFailure = async (
+    cause: unknown,
+    signal?: AbortSignal,
+    options?: { deferActiveTurnAttach?: boolean },
+  ): Promise<Awaited<ReturnType<typeof openManagerSession>> | null> => {
     setError(managerErrorText(cause, null));
     const failedAgent = (cause instanceof ManagerError && (cause.code === 'agent_endpoint_unavailable' || cause.code === 'manager_runtime_endpoint_unsupported'))
       ? parseUnavailableEndpoint(cause)?.agentId ?? null
       : null;
-    void readManagerCapabilities(token, failedAgent, signal).then(caps => {
-      if (signal?.aborted || !caps) return;
-      const autoTarget = !autoRecoveredRef.current
-        ? selectUnconfiguredStewardAutoRecovery(cause, caps, selectedAgentRef.current)
-        : null;
-      if (autoTarget) {
-        autoRecoveredRef.current = true;
-        setError(null);
-        setCapabilities(null);
-        void openManagerSession(token, signal, autoTarget.agentId)
-          .then(({ sessionId: id, messages: history, activeTurn, historyPage: page }) => {
-            if (signal?.aborted) return;
-            selectedAgentRef.current = autoTarget.agentId;
-            sessionRef.current = id;
-            openedFor.current = token;
-            expandedOlderRef.current = false;
-            historyGapRef.current = null;
-            setSessionId(id);
-            setMessages(history);
-            updateHistoryPage(page);
-            setLoadOlderError(null);
-            if (activeTurn) attachActiveTurnRef.current(id, activeTurn);
-          })
-          .catch(retryCause => {
-            if (signal?.aborted) return;
-            setCapabilities(caps);
-            setError(managerErrorText(retryCause, caps));
-          });
-        return;
+    let caps: ManagerCapabilities | null = null;
+    try {
+      caps = await readManagerCapabilities(token, failedAgent, signal);
+    } catch {
+      return null;
+    }
+    if (signal?.aborted || !caps) return null;
+    const autoTarget = !autoRecoveredRef.current
+      ? selectUnconfiguredStewardAutoRecovery(cause, caps, selectedAgentRef.current)
+      : null;
+    if (autoTarget) {
+      autoRecoveredRef.current = true;
+      setError(null);
+      setCapabilities(null);
+      try {
+        const opened = await openManagerSession(token, signal, autoTarget.agentId);
+        if (signal?.aborted) return null;
+        selectedAgentRef.current = autoTarget.agentId;
+        sessionRef.current = opened.sessionId;
+        openedFor.current = token;
+        expandedOlderRef.current = false;
+        historyGapRef.current = null;
+        setSessionId(opened.sessionId);
+        setMessages(opened.messages);
+        updateHistoryPage(opened.historyPage);
+        setLoadOlderError(null);
+        if (opened.activeTurn && !options?.deferActiveTurnAttach) {
+          attachActiveTurnRef.current(opened.sessionId, opened.activeTurn);
+        }
+        return opened;
+      } catch (retryCause) {
+        if (signal?.aborted) return null;
+        setCapabilities(caps);
+        setError(managerErrorText(retryCause, caps));
+        return null;
       }
-      setCapabilities(caps);
-      setError(managerErrorText(cause, caps));
-    }).catch(() => undefined);
+    }
+    setCapabilities(caps);
+    setError(managerErrorText(cause, caps));
+    return null;
   };
 
   const openedFor = useRef<string | undefined | null>(null);
@@ -936,7 +947,18 @@ export function StewardConversation({
     setSessionOpening(true);
     setError(null);
     try {
-      const opened = await openManagerSession(token, controller.signal, selectedAgentRef.current);
+      let opened: Awaited<ReturnType<typeof openManagerSession>>;
+      try {
+        opened = await openManagerSession(token, controller.signal, selectedAgentRef.current);
+      } catch (cause) {
+        if (controller.signal.aborted) return;
+        const recovered = await recordOpenFailure(cause, controller.signal, { deferActiveTurnAttach: true });
+        if (!recovered || controller.signal.aborted) {
+          if (!controller.signal.aborted && text.trim()) setDraft(text.trim());
+          return;
+        }
+        opened = recovered;
+      }
       if (controller.signal.aborted) return;
       sessionRef.current = opened.sessionId;
       openedFor.current = token;
@@ -952,8 +974,6 @@ export function StewardConversation({
         return;
       }
       await sendInSession(text);
-    } catch (cause) {
-      if (!controller.signal.aborted) recordOpenFailure(cause, controller.signal);
     } finally {
       if (openingSession.current === controller) { openingSession.current = null; setSessionOpening(false); }
     }

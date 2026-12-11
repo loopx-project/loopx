@@ -1689,3 +1689,166 @@ test('StewardConversation never silently overrides an explicitly configured miss
     if (oldWindow) Object.defineProperty(globalThis, 'window', oldWindow); else Reflect.deleteProperty(globalThis, 'window');
   }
 });
+
+test('StewardConversation deferred open sends the first prompt once after auto-recovery to Antigravity', async () => {
+  const saved = globalThis.fetch;
+  const oldLocation = Object.getOwnPropertyDescriptor(globalThis, 'location');
+  const oldWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  Object.defineProperty(globalThis, 'location', { configurable: true, value: { origin: 'http://localhost', search: '?host=antigravity', hash: '' } });
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: { location: { origin: 'http://localhost', search: '?host=antigravity', hash: '' }, addEventListener() {}, removeEventListener() {} } });
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+
+  const turnPosts: Array<{ session: string; prompt: string }> = [];
+  let streamCtrl: ReadableStreamDefaultController<Uint8Array> | undefined;
+  globalThis.fetch = async (input, init) => {
+    const path = new URL(String(input), 'http://localhost').pathname;
+    if (path.endsWith('/api/chat/sessions')) {
+      const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+      if (!body.agent_id) {
+        return new Response(JSON.stringify({
+          error: "The Agent endpoint 'codex' cannot serve this request: executable_not_found.",
+          error_code: 'agent_endpoint_unavailable',
+        }), { status: 503 });
+      }
+      assert.equal(body.agent_id, 'antigravity');
+      return json({ session_id: 'mgr-deferred-agy' });
+    }
+    if (path.endsWith('/api/chat/capabilities')) {
+      return json({
+        manager: {
+          runtime: { runtime_profile: 'trusted_owner' },
+          channel_binding: {
+            executor_endpoint: 'codex',
+            executor_endpoint_source: 'product_default',
+            configured_endpoint: null,
+            selection_policy: 'preferred',
+            eligible_endpoints: ['codex', 'antigravity'],
+          },
+        },
+        adapters: [
+          { agent_id: 'codex', display_name: 'Codex', available: false, unavailable_reason: 'executable_not_found', executable: 'codex' },
+          { agent_id: 'antigravity', display_name: 'Antigravity', available: true, unavailable_reason: null, executable: 'agy' },
+        ],
+      });
+    }
+    if (path.endsWith('/api/chat/sessions/mgr-deferred-agy')) {
+      return json({ messages: [] });
+    }
+    if (path.endsWith('/api/chat/sessions/mgr-deferred-agy/turns')) {
+      const body = JSON.parse(String(init?.body ?? '{}')) as { prompt?: string; message?: string };
+      turnPosts.push({ session: 'mgr-deferred-agy', prompt: String(body.message ?? body.prompt ?? '') });
+      return json({ turn_id: 't-rec-1', events_url: '/api/chat/sessions/mgr-deferred-agy/turns/t-rec-1/events' });
+    }
+    if (path.endsWith('/events')) {
+      return new Response(new ReadableStream({ start(c) { streamCtrl = c; } }));
+    }
+    throw new Error(`unexpected request: ${path}`);
+  };
+
+  let renderer: ReactTestRenderer | undefined;
+  try {
+    await act(async () => {
+      renderer = create(createElement(StewardConversation, { token: 'agy-deferred-tok', failure: null, deferSessionOpen: true }));
+      await tick();
+    });
+    const askBtn = renderer!.root.findAllByProps({ className: 'steward-ask' })[0]!;
+    await act(async () => {
+      askBtn.props.onClick();
+      await tick();
+      await tick();
+      await tick();
+      await tick();
+      await tick();
+    });
+    assert.equal(turnPosts.length, 1, 'deferred quick-ask must submit exactly once after auto-recovery');
+    assert.match(turnPosts[0]!.prompt, /现在有什么要我看的/);
+    streamCtrl?.close();
+  } finally {
+    await act(async () => renderer?.unmount());
+    globalThis.fetch = saved;
+    if (oldLocation) Object.defineProperty(globalThis, 'location', oldLocation); else Reflect.deleteProperty(globalThis, 'location');
+    if (oldWindow) Object.defineProperty(globalThis, 'window', oldWindow); else Reflect.deleteProperty(globalThis, 'window');
+  }
+});
+
+test('StewardConversation deferred open preserves prompt in draft when auto-recovered session already has an active turn', async () => {
+  const saved = globalThis.fetch;
+  const oldLocation = Object.getOwnPropertyDescriptor(globalThis, 'location');
+  const oldWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  Object.defineProperty(globalThis, 'location', { configurable: true, value: { origin: 'http://localhost', search: '?host=antigravity', hash: '' } });
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: { location: { origin: 'http://localhost', search: '?host=antigravity', hash: '' }, addEventListener() {}, removeEventListener() {} } });
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+
+  let turnPosts = 0;
+  let streamCtrl: ReadableStreamDefaultController<Uint8Array> | undefined;
+  globalThis.fetch = async (input, init) => {
+    const path = new URL(String(input), 'http://localhost').pathname;
+    if (path.endsWith('/api/chat/sessions')) {
+      const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+      if (!body.agent_id) {
+        return new Response(JSON.stringify({
+          error: "The Agent endpoint 'codex' cannot serve this request: executable_not_found.",
+          error_code: 'agent_endpoint_unavailable',
+        }), { status: 503 });
+      }
+      return json({ session_id: 'mgr-deferred-busy' });
+    }
+    if (path.endsWith('/api/chat/capabilities')) {
+      return json({
+        manager: {
+          runtime: { runtime_profile: 'trusted_owner' },
+          channel_binding: {
+            executor_endpoint: 'codex',
+            executor_endpoint_source: 'product_default',
+            configured_endpoint: null,
+            selection_policy: 'preferred',
+            eligible_endpoints: ['codex', 'antigravity'],
+          },
+        },
+        adapters: [
+          { agent_id: 'codex', display_name: 'Codex', available: false, unavailable_reason: 'executable_not_found', executable: 'codex' },
+          { agent_id: 'antigravity', display_name: 'Antigravity', available: true, unavailable_reason: null, executable: 'agy' },
+        ],
+      });
+    }
+    if (path.endsWith('/api/chat/sessions/mgr-deferred-busy')) {
+      return json({
+        messages: [],
+        active_turn: { turn_id: 't-existing', status: 'running', events_url: '/api/chat/sessions/mgr-deferred-busy/turns/t-existing/events' },
+      });
+    }
+    if (path.endsWith('/turns')) {
+      turnPosts++;
+      return json({ turn_id: 'unexpected', events_url: '/unexpected' });
+    }
+    if (path.endsWith('/events')) {
+      return new Response(new ReadableStream({ start(c) { streamCtrl = c; } }));
+    }
+    throw new Error(`unexpected request: ${path}`);
+  };
+
+  let renderer: ReactTestRenderer | undefined;
+  try {
+    await act(async () => {
+      renderer = create(createElement(StewardConversation, { token: 'agy-busy-tok', failure: null, deferSessionOpen: true }));
+      await tick();
+    });
+    const askBtn = renderer!.root.findAllByProps({ className: 'steward-ask' })[0]!;
+    await act(async () => {
+      askBtn.props.onClick();
+      await tick();
+      await tick();
+      await tick();
+      await tick();
+    });
+    assert.equal(turnPosts, 0, 'must not post over an already-running turn on the recovered session');
+    const textarea = renderer!.root.findByType('textarea');
+    assert.match(String(textarea.props.value), /现在有什么要我看的/, 'prompt must stay preserved in draft for retry');
+    streamCtrl?.close();
+  } finally {
+    await act(async () => renderer?.unmount());
+    globalThis.fetch = saved;
+    if (oldLocation) Object.defineProperty(globalThis, 'location', oldLocation); else Reflect.deleteProperty(globalThis, 'location');
+    if (oldWindow) Object.defineProperty(globalThis, 'window', oldWindow); else Reflect.deleteProperty(globalThis, 'window');
+  }
+});

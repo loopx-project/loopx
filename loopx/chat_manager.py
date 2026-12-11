@@ -391,27 +391,33 @@ def manager_capabilities_projection(
 
     machine_defaults = steward_machine_defaults(controller)
     credential = operator_credential_resolution(controller)
+    session = manager_channel_session(store)
+    has_persisted_allocation = (
+        isinstance(session, Mapping)
+        and isinstance(session.get("manager_executor_allocation"), Mapping)
+    )
     allocation = manager_executor_allocation(
         controller,
         machine_defaults=machine_defaults,
         environ=credential["environ"],
         endpoint_capabilities=endpoint_capabilities,
-        host_container=host_container,
+        host_container=None if has_persisted_allocation else host_container,
+    )
+    channel_binding = manager_channel_binding(
+        environ=credential["environ"],
+        machine_defaults=machine_defaults,
+        credential_source=credential["source"],
+        session=session,
+        allocation=allocation,
     )
     return manager_runtime_capability_projection(
         controller,
         manager_model_config(
             credential["environ"],
-            endpoint=str(allocation["executor_endpoint"]),
+            endpoint=str(channel_binding["executor_endpoint"]),
             machine_defaults=machine_defaults,
         ),
-        channel_binding=manager_channel_binding(
-            environ=credential["environ"],
-            machine_defaults=machine_defaults,
-            credential_source=credential["source"],
-            session=manager_channel_session(store),
-            allocation=allocation,
-        ),
+        channel_binding=channel_binding,
     )
 
 
