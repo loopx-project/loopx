@@ -582,3 +582,15 @@ def test_oversized_9mib_handoff_payload_uses_local_snapshot_transport() -> None:
     manifest = build_handoff_shard_manifest(oversized_text, shards)
     assert manifest["original_char_count"] == len(oversized_text)
     assert manifest["total"] == len(shards)
+
+
+def test_root_pyproject_packages_handoff_typescript_owner() -> None:
+    from pathlib import Path
+    import tomllib
+
+    repo_root = Path(__file__).resolve().parents[1]
+    package_data = tomllib.loads((repo_root / "pyproject.toml").read_text(encoding="utf-8"))[
+        "tool"
+    ]["setuptools"]["package-data"]
+    assert "*.ts" in package_data.get("loopx.control_plane.handoff", [])
+    assert (repo_root / "loopx/control_plane/handoff/handoff_fragments_policy.ts").is_file()
