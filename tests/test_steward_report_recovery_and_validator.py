@@ -2535,3 +2535,312 @@ def test_steward_advancement_retries_governance_replan_validation_failure_once(m
     assert calls[3]["todo_id"] == "todo_followup_1"
     assert out["native_loopx"]["status"] == "committed"
     assert out["native_loopx"]["result_kind"] == "validated_completion"
+
+
+def test_followup_rearm_fails_closed_on_transient_goal_route_failure_with_separate_runtimes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from loopx.capabilities.native_chat import steward_commands
+    from loopx.capabilities.native_chat.steward_monitor_signals import (
+        rearm_exhausted_followup_if_needed,
+    )
+    from loopx.capabilities.native_chat.steward_monitor_turns import advancement_turn_id
+    from loopx.capabilities.native_chat.steward_turn import native_steward_client_id
+    from loopx.chat_store import ChatSessionStore
+    from loopx.control_plane.effect_program import SettlementIdentity
+
+    goal_id = "steward-agent-splitroute0000000000000000"
+    chat_runtime_root = tmp_path / "chat_runtime"
+    goal_runtime_root = tmp_path / "goal_runtime"
+    chat_runtime_root.mkdir(parents=True, exist_ok=True)
+    goal_runtime_root.mkdir(parents=True, exist_ok=True)
+
+    project_registry = tmp_path / "project" / "registry.json"
+    project_registry.parent.mkdir(parents=True, exist_ok=True)
+    project_registry_payload = json.dumps(
+        {
+            "common_runtime_root": str(goal_runtime_root),
+            "goals": [{"id": goal_id, "repo": str(project_registry.parent)}],
+        },
+        indent=2,
+    )
+    project_registry.write_text(project_registry_payload, encoding="utf-8")
+
+    global_registry = tmp_path / "global" / "registry.json"
+    global_registry.parent.mkdir(parents=True, exist_ok=True)
+    global_registry.write_text(
+        json.dumps(
+            {
+                "registry_role": "global-local",
+                "common_runtime_root": str(chat_runtime_root),
+                "goals": [
+                    {
+                        "id": goal_id,
+                        "repo": str(project_registry.parent),
+                        "source_registry": str(project_registry),
+                    }
+                ],
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+    store = ChatSessionStore(chat_runtime_root / "chat")
+    session = store.create_session(
+        session_id="session-split-route-1",
+        goal_id=goal_id,
+        agent_id="steward",
+        adapter_kind="codex",
+        upstream_thread_id="thread-split-route-1",
+    )
+    actor = {
+        "schema_version": "loopx_steward_managed_actor_v0",
+        "goal_id": goal_id,
+        "agent_id": "steward",
+        "session_id": session["session_id"],
+    }
+    monitor_todo = {"todo_id": "todo_mon_split_1"}
+    todo = {
+        "todo_id": "todo_followup_split_1",
+        "status": "open",
+        "task_class": "advancement_task",
+        "target_key": "steward-monitor-followup:todo_mon_split_1",
+        "updated_at": "2026-12-08T10:45:43Z",
+        "note": "",
+    }
+    base = advancement_turn_id(todo)
+    base_client = native_steward_client_id(actor, base)
+
+    chat_turn, _ = store.create_turn(
+        session["session_id"],
+        client_turn_id=base_client,
+        message="Follow up on monitor signal",
+    )
+    store.update_turn(
+        session["session_id"],
+        chat_turn["turn_id"],
+        status="completed",
+        completed_at="2026-12-08T10:46:00Z",
+        response={
+            "schema_version": "loopx_chat_agent_response_v0",
+            "message": "waiting",
+            "native_loopx": {
+                "ok": True,
+                "status": "stopped",
+                "result_kind": "wait",
+                "effects": {
+                    "host_invoked": True,
+                    "state_written": False,
+                    "quota_spent": False,
+                    "scheduler_acknowledged": False,
+                },
+                "schema_version": "loopx_turn_execution_v0",
+            },
+        },
+    )
+
+    def _write_journal(
+        *,
+        digest_char: str,
+        status: str,
+        completed_phases: list[str],
+        extra: dict[str, object],
+    ) -> Path:
+        turns_dir = goal_runtime_root / "goals" / goal_id / "turns"
+        if turns_dir.exists():
+            for existing in turns_dir.glob("*.json"):
+                existing.unlink()
+        turn_key = f"sha256:{digest_char * 64}"
+        identity = SettlementIdentity(
+            goal_id=goal_id,
+            agent_id="steward",
+            todo_id=str(todo["todo_id"]),
+            turn_instance_id=base,
+        )
+        journal: dict[str, object] = {
+            "schema_version": "loopx_turn_journal_v0",
+            "goal_id": goal_id,
+            "turn_key": turn_key,
+            "status": status,
+            "completed_phases": completed_phases,
+            "plan": {
+                "turn_envelope": {
+                    "goal_id": goal_id,
+                    "agent_id": "steward",
+                    "action": {"selected_todo": {"todo_id": str(todo["todo_id"])}},
+                },
+                "transaction": {
+                    "turn_key": turn_key,
+                    "turn_instance_id": base,
+                    "settlement_plan": {
+                        "schema_version": "quota_settlement_plan_v1",
+                        "identity": identity.as_dict(),
+                    },
+                },
+            },
+            **extra,
+        }
+        path = turns_dir / f"{digest_char * 64}.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(journal, indent=2) + "\n", encoding="utf-8")
+        return path
+
+    _write_journal(
+        digest_char="e",
+        status="committed",
+        completed_phases=[
+            "host_execute",
+            "typed_result",
+            "validation",
+            "durable_writeback",
+            "quota_spend",
+            "scheduler_apply",
+            "scheduler_ack",
+        ],
+        extra={
+            "result_kind": "validated_progress",
+            "settlement_result": {"ok": True},
+            "scheduler": {"acknowledged": True},
+        },
+    )
+
+    controller = SimpleNamespace(
+        store=store,
+        registry_path=global_registry,
+        coordination_runtime_root=chat_runtime_root,
+    )
+    resolved_registry, resolved_goal_root = steward_commands.native_goal_source(controller, goal_id)
+    assert resolved_registry == project_registry.resolve()
+    assert resolved_goal_root == goal_runtime_root.resolve()
+    assert resolved_goal_root != chat_runtime_root.resolve()
+
+    def _run_rearm(
+        ctrl: object,
+        *,
+        allow_terminal_rearm: bool,
+        poll_turn_instance_id: str,
+    ) -> tuple[bool, list[str], list[list[str]]]:
+        leases: list[str] = []
+        updates: list[list[str]] = []
+
+        def _acquire(_a: object, _t: object, key: str) -> dict[str, object]:
+            leases.append(str(key))
+            return {"lease": {"version": 3}}
+
+        rearmed = rearm_exhausted_followup_if_needed(
+            ctrl,  # type: ignore[arg-type]
+            actor=actor,
+            monitor_todo=monitor_todo,
+            poll_turn_instance_id=poll_turn_instance_id,
+            read_todos=lambda _a: [todo],
+            acquire_lease=_acquire,
+            release_lease=lambda _a, _t, _l: {},
+            run_command=lambda _c, argv: updates.append(list(argv)) or {"ok": True},
+            allow_terminal_rearm=allow_terminal_rearm,
+        )
+        return rearmed, leases, updates
+
+    # 1. Transient native_goal_source failure on the first read (even though it would recover
+    #    before acquire_lease runs) MUST fail closed in both normal poll and Run now paths.
+    real_native_goal_source = steward_commands.native_goal_source
+    for allow_fallback, poll_id in (
+        (False, "monitor.poll-transient-oserror"),
+        (True, "manual-run-now.transient-oserror"),
+    ):
+        route_attempts = 0
+
+        def _transient_fail_once(ctrl: object, gid: str) -> tuple[Path, Path]:
+            nonlocal route_attempts
+            route_attempts += 1
+            if route_attempts == 1:
+                raise OSError("transient goal registry read failure")
+            return real_native_goal_source(ctrl, gid)  # type: ignore[arg-type]
+
+        with monkeypatch.context() as patch:
+            patch.setattr(steward_commands, "native_goal_source", _transient_fail_once)
+            rearmed, leases, updates = _run_rearm(
+                controller,
+                allow_terminal_rearm=allow_fallback,
+                poll_turn_instance_id=poll_id,
+            )
+        assert rearmed is False
+        assert leases == []
+        assert updates == []
+        assert route_attempts == 1
+
+    # 2. Missing source_registry on disk (real native_goal_source ValueError) MUST also fail closed.
+    project_registry.unlink()
+    try:
+        for allow_fallback, poll_id in (
+            (False, "monitor.poll-missing-source"),
+            (True, "manual-run-now.missing-source"),
+        ):
+            rearmed, leases, updates = _run_rearm(
+                controller,
+                allow_terminal_rearm=allow_fallback,
+                poll_turn_instance_id=poll_id,
+            )
+            assert rearmed is False
+            assert leases == []
+            assert updates == []
+    finally:
+        project_registry.write_text(project_registry_payload, encoding="utf-8")
+
+    # 3. Once the canonical Goal route recovers, both paths reconcile against goal_runtime_root
+    #    and STILL block the committed Turn with 0 lease acquires and 0 Todo updates.
+    for allow_fallback, poll_id in (
+        (False, "monitor.poll-recovered-committed"),
+        (True, "manual-run-now.recovered-committed"),
+    ):
+        rearmed, leases, updates = _run_rearm(
+            controller,
+            allow_terminal_rearm=allow_fallback,
+            poll_turn_instance_id=poll_id,
+        )
+        assert rearmed is False
+        assert leases == []
+        assert updates == []
+
+    # 4. A genuinely zero-write Turn journal in goal_runtime_root still re-arms cleanly once healthy.
+    zero_key = f"sha256:{'f' * 64}"
+    _write_journal(
+        digest_char="f",
+        status="failed",
+        completed_phases=["host_execute", "typed_result"],
+        extra={
+            "result_kind": "validation_failed",
+            "receipt": {"turn_key": zero_key, "failed_phase": "validation"},
+        },
+    )
+    for allow_fallback, poll_id in (
+        (False, "monitor.poll-recovered-zero-write"),
+        (True, "manual-run-now.recovered-zero-write"),
+    ):
+        rearmed, leases, updates = _run_rearm(
+            controller,
+            allow_terminal_rearm=allow_fallback,
+            poll_turn_instance_id=poll_id,
+        )
+        assert rearmed is True
+        assert len(leases) == 1
+        assert len(updates) == 1
+        assert f"rearm-followup:{poll_id}" in updates[0]
+
+    # 5. Without a declared registry_path, the legal default coordination_runtime_root is preserved.
+    default_root_controller = SimpleNamespace(
+        store=store,
+        coordination_runtime_root=goal_runtime_root,
+    )
+    rearmed, leases, updates = _run_rearm(
+        default_root_controller,
+        allow_terminal_rearm=False,
+        poll_turn_instance_id="monitor.poll-default-runtime",
+    )
+    assert rearmed is True
+    assert len(leases) == 1
+    assert len(updates) == 1
+    assert "rearm-followup:monitor.poll-default-runtime" in updates[0]
