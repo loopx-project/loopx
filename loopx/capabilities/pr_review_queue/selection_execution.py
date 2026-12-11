@@ -100,6 +100,7 @@ def materialize_review_execution(
     item: Mapping[str, Any],
     *,
     fresh_audit_exact_heads: set[str],
+    rebase_comparison: Mapping[str, Any] | None = None,
     readiness_observations: Mapping[str, Mapping[str, Any]] | None = None,
     repository: str | None = None,
     review_threads: Mapping[str, Any] | None = None,
@@ -216,6 +217,24 @@ def materialize_review_execution(
             "Refresh the exact target with the same review settings before publication and use the "
             "integration evidence only while the merge comparison matches."
         )
+    plan = build_review_plan(actionable_item, private_verify_tree_mount=private_verify_tree_mount)
+    patch_command = f"gh pr diff {number}{repo_flag} --patch"
+    evidence_read = patch_command
+    comparison_guidance = ""
+    readback_fields = "headRefOid,updatedAt"
+    if rebase_comparison and action_kind == "review_pull_request_exact_head" and not fresh_audit_requested:
+        plan["rebase_boundary_check"] = dict(rebase_comparison) | {"full_diff_command": patch_command}
+        review_id = rebase_comparison["prior_review_id"]
+        repo_path = item_repository if item_repository else "{owner}/{repo}"
+        evidence_read = f"gh api 'repos/{repo_path}/pulls/{number}/reviews/{review_id}'"
+        readback_fields = "headRefOid,baseRefOid,reviewDecision,updatedAt"
+        comparison_guidance = (
+            " Read the previous approval and confirm its ID, approved state and commit. "
+            "Verify the original and current target, intent, outstanding threads, "
+            "commit-sensitive behavior and environment. Reuse only corroborated evidence; "
+            "if it is missing or any boundary changed, execute rebase_boundary_check.full_diff_command "
+            "and the ordinary full review. Publish a fresh independent verdict on this head."
+        )
     return result | {
         "review_goal": (
             "Run a fresh exact-head audit despite the valid prior conclusion. "
@@ -225,14 +244,15 @@ def materialize_review_execution(
             else ""
         ) + "Follow review_execution_contract.decision_procedure: establish the goal and "
         "specification first, then execute this exact-head review_plan and its evidence commands."
-        + merge_guidance,
+        + merge_guidance
+        + comparison_guidance,
         "evidence_commands": [
             f"gh pr view {number}{repo_flag} --json title,body,files,commits,headRefOid,updatedAt" + (",statusCheckRollup" if item.get("wait_for_ci", True) else ""),
             f"gh pr diff {number}{repo_flag} --name-only",
-            f"gh pr diff {number}{repo_flag} --patch",
+            evidence_read,
             *merge_evidence,
-            f"gh pr view {number}{repo_flag} --json headRefOid,updatedAt",
+            f"gh pr view {number}{repo_flag} --json {readback_fields}",
         ],
-        "review_plan": build_review_plan(actionable_item, private_verify_tree_mount=private_verify_tree_mount),
+        "review_plan": plan,
         "review_template": build_review_template(actionable_item),
     }
