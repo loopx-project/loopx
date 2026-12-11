@@ -38,6 +38,7 @@ import {
 
 
 import type {TurnJournalInspectionRequest} from "./turn_driver/turn_journal.ts";
+import { BUILTIN_DOMAIN_CAPABILITY_RUNTIME_METHODS } from "./domain_pack/capability_contract.ts";
 
 export type EffectRuntimeHandler = (params: JsonObject) => unknown | Promise<unknown>;
 
@@ -304,8 +305,6 @@ export function createEffectRuntimeHandlers(
     ["todo.priority.plan", lazyHandler(() => import("./todos/priority.ts"), ({evaluateTodoPriority}) => evaluateTodoPriority)],
     ["todo.read", lazyHandler(() => import("./todos/read_transport.ts"), ({readTodoRuntime}) => readTodoRuntime)],
     ["todo.authority_head.verify", lazyHandler(() => import("./todos/read_transaction.ts"), ({verifyCanonicalTodoAuthorityWitness}) => verifyCanonicalTodoAuthorityWitness)],
-    ["capabilities.periodic_report.progress.select", lazyHandler(() => import("./capabilities/periodic_report_progress.ts"), ({selectPeriodicReportProgress}) => selectPeriodicReportProgress)],
-    ["capabilities.periodic_report.approval_retry.select", lazyHandler(() => import("./capabilities/periodic_report_progress.ts"), ({selectPeriodicReportApprovalRetry}) => selectPeriodicReportApprovalRetry)],
     ["todo.succession.project", lazyHandler(() => import("./todos/succession.ts"), ({projectTodoSuccession}) => projectTodoSuccession)],
     ["todo.work_counts.project", lazyHandler(() => import("./todos/summary_lanes.ts"), ({projectLegacyTodoWorkCounts}) => projectLegacyTodoWorkCounts)],
     ["projection.envelope.seal", lazyHandler(() => import("./projection_envelope.ts"), ({sealProjectionEnvelope}) => sealProjectionEnvelope)],
@@ -541,14 +540,8 @@ export function createEffectRuntimeHandlers(
     ["operation.agent_handoff.inbox", lazyHandler(() => import("./work_items/operation_agent_handoff.ts"), ({projectAgentOperationInbox}) => projectAgentOperationInbox)],
     ["scheduler.monitor_batch.replay", lazyHandler(() => import("./scheduler/monitor_batch.ts"), ({replayLegacyMonitorBatch}) => replayLegacyMonitorBatch)],
     ["scheduler.monitor_target.select", lazyHandler(() => import("./scheduler/monitor_successor.ts"), ({selectMonitorTodoRequest}) => selectMonitorTodoRequest)],
-    ["capabilities.issue_fix.monitor_reconciliation.plan", lazyHandler(() => import("./capabilities/issue_fix_monitor_reconciliation.ts"), ({planIssueFixMonitorReconciliation}) => planIssueFixMonitorReconciliation)],
     ["capabilities.change_scope_budget.assess", lazyHandler(() => import("./capabilities/change_scope_budget.ts"), ({assessChangeScopeBudget}) => assessChangeScopeBudget)],
     ["capabilities.change_quality.validation_gate", lazyHandler(() => import("./capabilities/change_quality_validation.ts"), ({qualifyChangeQualityValidation}) => qualifyChangeQualityValidation)],
-    ["capabilities.pr_review.approval_closeout.plan", lazyHandler(() => import("./capabilities/pr_review_approval_closeout.ts"), ({planPrReviewApprovalCloseout}) => planPrReviewApprovalCloseout)],
-    ["capabilities.pr_review.conclusion.select", lazyHandler(() => import("./capabilities/pr_review_approval_closeout.ts"), ({selectPrReviewConclusion}) => selectPrReviewConclusion)],
-    ["capabilities.pr_review.configuration", lazyHandler(() => import("./capabilities/pr_review_order.ts"), ({prReviewConfiguration}) => prReviewConfiguration)],
-    ["capabilities.pr_review.order", lazyHandler(() => import("./capabilities/pr_review_order.ts"), ({orderPrReviewQueue}) => orderPrReviewQueue)],
-    ["material_lifecycle.plan_wave_rerank", lazyHandler(() => import("./capabilities/material_wave_ranking.ts"), ({planMaterialWaveRerank}) => planMaterialWaveRerank)],
     ["coordination.runtime_shadow.outbox_read", lazyHandler(() => import("./coordination/local_authority_shadow.ts"), ({readLocalAuthorityShadow}) => readLocalAuthorityShadow)],
     ["coordination.runtime_shadow.drain", lazyHandler(() => import("./coordination/shadow_drain.ts"), ({drainShadowOutbox}) => drainShadowOutbox)],
     ["coordination.cold_source.import", lazyHandler(() => Promise.all([import("./coordination/cold_source_import.ts"), import("./coordination/source_transfer.ts")]), ([{executeColdSourceImport}, {withCoordinationSourceTransfer}]) => withCoordinationSourceTransfer("coordination.cold_source.import", executeColdSourceImport))],
@@ -932,16 +925,8 @@ export function createEffectRuntimeHandlers(
     ["explore.research.composition_successor", lazyHandler(() => import("./capabilities/explore_research_execution.ts"), ({validateResearchCompositionSuccessor}) => validateResearchCompositionSuccessor)],
     ["explore.research.completion", lazyHandler(() => import("./capabilities/explore_research_execution.ts"), ({qualifyResearchCompletion}) => qualifyResearchCompletion)],
     ["explore.research.frontier", lazyHandler(() => import("./capabilities/explore_research.ts"), ({projectResearchFrontier}) => projectResearchFrontier)],
-    ["explore.yardstick_fidelity.evaluate", lazyHandler(() => import("./capabilities/yardstick_fidelity.ts"), ({evaluateScopedYardstickFidelity}) => evaluateScopedYardstickFidelity)],
-    ["explore.budgeted_continuation.evaluate", lazyHandler(() => import("./capabilities/budgeted_continuation.ts"), ({evaluateBudgetedContinuationPlan}) => evaluateBudgetedContinuationPlan)],
-    ["explore.counterfactual_continuation.evaluate", lazyHandler(() => import("./capabilities/counterfactual_continuation.ts"), ({evaluateCounterfactualContinuations}) => evaluateCounterfactualContinuations)],
-    ["explore.evolutionary_population.evaluate", lazyHandler(() => import("./capabilities/evolutionary_search.ts"), ({evaluateEvolutionaryPopulation}) => evaluateEvolutionaryPopulation)],
-    ["explore.trajectory_plateau.evaluate", lazyHandler(() => import("./capabilities/trajectory_plateau.ts"), ({evaluateTrajectoryPlateau}) => evaluateTrajectoryPlateau)],
-    ["explore.checkpoint_ratchet.evaluate", lazyHandler(() => import("./capabilities/checkpoint_ratchet.ts"), ({evaluateCheckpointRatchetDecision}) => evaluateCheckpointRatchetDecision)],
     ["turn_driver.execution_config.resolve", lazyHandler(() => import("./turn_driver/turn_execution_config.ts"), ({resolveTurnExecutionConfig}) => resolveTurnExecutionConfig)],
     ["turn_driver.research_mode.project_context", lazyHandler(() => import("./turn_driver/turn_execution_config.ts"), ({projectResearchModeContextSlot}) => projectResearchModeContextSlot)],
-    ["methodology.operators.catalog", lazyHandler(() => import("./capabilities/stage_methodology_operator.ts"), ({listStageMethodologyOperators}) => listStageMethodologyOperators)],
-    ["methodology.operator.verify_output", lazyHandler(() => import("./capabilities/stage_methodology_operator.ts"), ({verifyMethodologyOperatorOutputHandler}) => verifyMethodologyOperatorOutputHandler)],
   ["work_item.replan_history.project", lazyHandler(() => import("./work_items/replan_history_settlement.ts"), ({projectSettledReplanHistory}) => projectSettledReplanHistory)],
   ["work_item.replan_history.project_snapshot", lazyHandler(() => import("./work_items/replan_history_snapshot.ts"), ({projectReplanHistorySnapshot}) => projectReplanHistorySnapshot)],
 
@@ -965,6 +950,16 @@ export function createEffectRuntimeHandlers(
       "domain_pack.external_event_ledger.verify",
       lazyHandler(() => import("./domain_pack/external_event_ledger.ts"), ({verifyExternalEventLedgerFromRuntime}) => verifyExternalEventLedgerFromRuntime),
     ],
+    ...BUILTIN_DOMAIN_CAPABILITY_RUNTIME_METHODS.map(
+      (method): [string, EffectRuntimeHandler] => [
+        method,
+        lazyHandler(
+          () => import("./domain_pack/builtin_capabilities.ts"),
+          ({ dispatchBuiltinDomainCapabilityMethod }) =>
+            (params) => dispatchBuiltinDomainCapabilityMethod(method, params),
+        ),
+      ],
+    ),
   ]);
 }
 

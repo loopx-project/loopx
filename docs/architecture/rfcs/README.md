@@ -157,6 +157,24 @@ Paired diffs do not certify translation accuracy.
     governing task improvement, tree evolution and subtractive refactoring
     without adding a second runtime or state writer.
 
+- [Unified TypeScript DomainCapability Contract and DSH/Cordis Ecosystem Interoperability over the 10% State Microkernel v0](domain-capability-typescript-contract-v0.md)
+  ([中文版](domain-capability-typescript-contract-v0.zh-CN.md))
+  - **Delivery on `main`:** Unified TypeScript `DomainCapability` contract,
+    `DomainPackManifest` convergence, persistent `effect_runtime` manifest
+    validation/qualification bridge, and registry-driven convergence of six
+    built-in capabilities (`issue_fix`, `pr_review_queue`,
+    `material_lifecycle`, `explore_scientific` with the four
+    non-neuroscientific operators, `periodic_report`, and
+    `goal_capability_organization`) are implemented; incremental Python
+    catalog cross-checking and third-party BYOC worker isolation remain open.
+  - **Current boundary:** Unifies compact `DomainState` specs, non-escalating
+    `KernelTransitionProposal` translations, `AcceptanceTree` & scientific
+    operator mounting, and read-only frontstage projections inside
+    `loopx/control_plane/domain_pack/` while keeping `Goal`/`Todo`/`lease`/
+    `quota`/`Owner Gate` authority exclusively inside the 10% State
+    Microkernel and keeping `@deepseek-ai/*` isolated in
+    `packages/dsh-loopx-plugin`.
+
 - [Monorepo Distribution and Small-Kernel Runtime Composition v0](monorepo-distribution-split-v0.md)
   ([中文版](monorepo-distribution-split-v0.zh-CN.md))
   - **Delivery on `main`:** Proposal only; tracking [#5072](https://github.com/loopx-project/loopx/issues/5072) (paired with `#9852` P2-1 physical split & slim CLI proposal).
