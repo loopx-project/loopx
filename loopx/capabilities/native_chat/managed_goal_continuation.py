@@ -7,7 +7,7 @@ from typing import Any
 
 from ...cli_commands.lark_inbox import build_lark_operator_inbox_urgency_projector
 from .steward_commands import native_command, native_goal_source
-from .steward_monitor_turns import resolve_advancement_turn_id
+from .steward_monitor_turns import _past_precommit_cooldown, resolve_advancement_turn_id
 
 
 def _scoped_inbox_projector(
@@ -64,6 +64,44 @@ def _should_run_guard(
     )
 
 
+def _is_recoverable_material_review_failure(
+    turn: Any,
+    *,
+    now: float | None = None,
+) -> bool:
+    if not isinstance(turn, dict) or turn.get("status") != "completed":
+        return False
+    response = turn.get("response")
+    if not isinstance(response, dict):
+        return False
+    native = response.get("native_loopx")
+    if not isinstance(native, dict) or native.get("status") != "failed":
+        return False
+    effects = native.get("effects")
+    if isinstance(effects, dict) and (effects.get("state_written") is True or effects.get("quota_spent") is True):
+        return False
+    return _past_precommit_cooldown(turn, now)
+
+
+def _resolve_material_review_operation_id(
+    store: Any,
+    session: str,
+    page_ref: str,
+    *,
+    now: float | None = None,
+) -> str | None:
+    base_op = "material-review." + hashlib.sha256(page_ref.encode()).hexdigest()[:40]
+    first = store.turn_for_client(session, "managed." + base_op)
+    if first is None:
+        return base_op
+    if not _is_recoverable_material_review_failure(first, now=now):
+        return None
+    recovery_op = f"{base_op}.recovery"
+    if store.turn_for_client(session, "managed." + recovery_op) is not None:
+        return None
+    return recovery_op
+
+
 def _submit_idle_material_review(
     service: Any,
     actor: dict[str, Any],
@@ -86,8 +124,8 @@ def _submit_idle_material_review(
     page_ref = (guard.get("work_lane_contract") or {}).get("material_review_page_ref")
     if not isinstance(page_ref, str) or not page_ref:
         return None
-    operation = "material-review." + hashlib.sha256(page_ref.encode()).hexdigest()[:40]
-    if service.store.turn_for_client(session, "managed." + operation) is not None:
+    operation = _resolve_material_review_operation_id(service.store, session, page_ref)
+    if operation is None:
         return None
     turn, created = service.submit(session, agent_id=agent, operation_id=operation, _automatic=True)
     return turn if created else None

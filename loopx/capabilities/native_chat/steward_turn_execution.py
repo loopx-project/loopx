@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 import json
+from pathlib import Path
 from typing import Protocol, cast
 
 from ...control_plane.goals.first_party_host_admission import FirstPartyHostRuntimeRejected
@@ -196,12 +197,131 @@ def _append_native_result_with_readback(
 _MATERIAL_REVIEW_WORK_LANE_REMINDER = (
     "\nOperator inbox material review work lane: Your final JSON response in this turn "
     "is NOT auto-posted to any group—staying silent is the default unless you explicitly "
-    "run `loopx lark-inbox reply`. Drain pending items using the inbox drain command in "
+    "run `loopx lark-inbox reply` followed by `loopx lark-inbox ack`. Drain pending items using the inbox drain command in "
     "`work_lane_contract`/`required_reads`, decide autonomously per message whether to "
-    "reply in thread and ACK, create/update/replan canonical work, or settle silently "
-    "via `loopx lark-inbox material-review`, then return `result_kind='validated_progress'` "
+    "reply and ACK, create/update/replan canonical work, or settle silently "
+    "via `loopx lark-inbox material-review` (every item on the drained page must have a verified "
+    "disposition/reply receipt and ACK before committing), then return `result_kind='validated_progress'` "
     "(or `'replan_required'`/`'wait'`; never `'validated_completion'`)."
 )
+
+
+def _capture_managed_material_review_page(
+    *,
+    registry_path: Path,
+    goal_id: str,
+    agent_id: str,
+    authority: Mapping[str, object],
+) -> dict[str, object]:
+    from ...cli_commands.lark_inbox import (
+        material_review_page,
+        material_review_page_existing_receipts,
+        resolve_goal_lark_inbox_scope,
+    )
+
+    lane = as_mapping(authority.get("work_lane_contract"))
+    page_ref = str(lane.get("material_review_page_ref") or "").strip()
+    if not page_ref:
+        return {"error": "operator inbox material review turn is missing material_review_page_ref"}
+    raw_limit = lane.get("drain_limit")
+    limit = max(1, min(int(raw_limit) if isinstance(raw_limit, int) else 20, 100))
+    try:
+        inbox_project, inbox_config = resolve_goal_lark_inbox_scope(
+            registry_path=registry_path,
+            goal_id=goal_id,
+            agent_id=agent_id,
+        )
+        if not inbox_config:
+            return {"error": "goal does not configure a Lark event inbox for material review verification"}
+        page = material_review_page(
+            project=inbox_project,
+            config_path=inbox_config,
+            limit=limit,
+            expected=page_ref,
+        )
+        existing = material_review_page_existing_receipts(
+            project=inbox_project,
+            config_path=inbox_config,
+            page=page,
+        )
+    except (OSError, ValueError) as exc:
+        return {"error": f"could not capture original material review page: {exc}"}
+    unacked = [row for row in existing if not row.get("acknowledged")]
+    recovery_note = ""
+    if unacked:
+        summary = ", ".join(f"{row['message_id']} ({row['receipt_kind']})" for row in unacked)
+        recovery_note = (
+            f"\nRecovery check: prior verified event receipts already exist without ACK for [{summary}]. "
+            "Verify and run `loopx lark-inbox ack` for those message_ids without re-sending duplicate replies."
+        )
+    return {
+        "project": inbox_project,
+        "config_path": inbox_config,
+        "expected": page_ref,
+        "page": page,
+        "recovery_note": recovery_note,
+    }
+
+
+def _verify_captured_material_review_page(
+    captured_page_state: Mapping[str, object],
+    *,
+    expected_page_ref: str,
+) -> dict[str, object]:
+    from ...cli_commands.lark_inbox import verify_material_review_page
+
+    if not expected_page_ref:
+        return {
+            "status": "failed",
+            "validator_kind": "work_lane",
+            "recovery_kind": "repair_required",
+            "summary": "operator inbox material review plan is missing material_review_page_ref",
+        }
+    if captured_page_state.get("error"):
+        return {
+            "status": "failed",
+            "validator_kind": "work_lane",
+            "recovery_kind": "repair_required",
+            "summary": str(captured_page_state["error"]),
+        }
+    if captured_page_state.get("expected") != expected_page_ref or not isinstance(captured_page_state.get("page"), dict):
+        return {
+            "status": "failed",
+            "validator_kind": "work_lane",
+            "recovery_kind": "repair_required",
+            "summary": "original material review page capture is missing or does not match the planned page",
+        }
+    try:
+        verification = verify_material_review_page(
+            project=cast(Path, captured_page_state["project"]),
+            config_path=cast(str | Path, captured_page_state["config_path"]),
+            page=captured_page_state["page"],
+            expected=expected_page_ref,
+        )
+    except (OSError, ValueError) as exc:
+        return {
+            "status": "failed",
+            "validator_kind": "work_lane",
+            "recovery_kind": "repair_required",
+            "summary": f"operator inbox material review page verification failed: {exc}",
+        }
+    settled = int(verification.get("settled_count") or 0)
+    total = int(verification.get("item_count") or 0)
+    if verification.get("ok") is True:
+        return {
+            "status": "passed",
+            "validator_kind": "work_lane",
+            "summary": f"operator inbox material review page verified ({settled}/{total} settled)",
+        }
+    return {
+        "status": "failed",
+        "validator_kind": "work_lane",
+        "recovery_kind": "repair_required",
+        "summary": (
+            f"operator inbox material review page unsettled ({settled}/{total} items have "
+            "verified disposition/reply receipts and ACK)"
+        ),
+    }
 
 
 def _managed_work_lane_validator(
@@ -211,6 +331,7 @@ def _managed_work_lane_validator(
     *,
     session_id: str,
     turn_id: str,
+    captured_page_state: Mapping[str, object],
 ) -> Callable[[Mapping[str, object], Mapping[str, object]], Mapping[str, object]]:
     todo_validator = cast(
         Callable[[Mapping[str, object], Mapping[str, object]], Mapping[str, object]],
@@ -227,17 +348,24 @@ def _managed_work_lane_validator(
         ):
             getattr(managed_turn, "admit")(dict(request), turn=host.store.load_turn(session_id, turn_id))
             result_kind = str(result.get("result_kind") or "")
-            if result_kind in {"validated_progress", "replan_required", "repair_required"}:
+            if result_kind not in {"validated_progress", "replan_required", "repair_required"}:
                 return {
-                    "status": "passed",
+                    "status": "failed",
                     "validator_kind": "work_lane",
-                    "summary": "operator inbox material review work lane completed",
+                    "recovery_kind": "repair_required",
+                    "summary": f"unsupported result_kind for operator inbox material review work lane: {result_kind}",
                 }
-            return {
-                "status": "failed",
-                "validator_kind": "work_lane",
-                "summary": f"unsupported result_kind for operator inbox material review work lane: {result_kind}",
-            }
+            expected_page_ref = str(
+                as_mapping(route.get("material_review_source")).get("material_review_page_ref")
+                or as_mapping(as_mapping(plan.get("work_contract")).get("work_lane_contract")).get(
+                    "material_review_page_ref"
+                )
+                or ""
+            ).strip()
+            return _verify_captured_material_review_page(
+                captured_page_state,
+                expected_page_ref=expected_page_ref,
+            )
         return todo_validator(plan, result)
 
     return validate
@@ -316,6 +444,7 @@ def execute_steward_turn(
     managed_lease: dict[str, object] | None = None
     managed_lease_request: dict[str, object] | None = None
     host_usage: Mapping[str, object] | None = None
+    captured_material_page_state: dict[str, object] = {}
 
     def record_host_usage(usage: Mapping[str, object]) -> None:
         nonlocal host_usage
@@ -552,7 +681,18 @@ def execute_steward_turn(
             deliver_model_input=deliver_model_input,
         )
         if dispatch_work_lane:
+            captured_material_page_state.clear()
+            captured_material_page_state.update(
+                _capture_managed_material_review_page(
+                    registry_path=registry_path,
+                    goal_id=str(actor["goal_id"]),
+                    agent_id=str(actor["agent_id"]),
+                    authority=authority,
+                )
+            )
             prompt += _MATERIAL_REVIEW_WORK_LANE_REMINDER
+            if captured_material_page_state.get("recovery_note"):
+                prompt += str(captured_material_page_state["recovery_note"])
         if observation_only:
             prompt += ("\nInspect available task evidence in this read-only turn. Return result_kind=wait "
                        "with your concrete observations in summary and the actionable next step in next_action. "
@@ -854,7 +994,12 @@ def execute_steward_turn(
         elif managed_turn is not None:
             task_validator = (
                 _managed_work_lane_validator(
-                    host, managed_turn, request, session_id=session_id, turn_id=turn_id
+                    host,
+                    managed_turn,
+                    request,
+                    session_id=session_id,
+                    turn_id=turn_id,
+                    captured_page_state=captured_material_page_state,
                 )
                 if dispatch_material_review
                 else managed_turn.validator(dict(request), turn_id=turn_id)

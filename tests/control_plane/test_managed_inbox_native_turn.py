@@ -481,9 +481,46 @@ def test_idle_managed_employee_runs_native_material_review_work_lane_and_dedupli
 
     captured_prompts: list[str] = []
     adapter = controller.adapters[sid]
+    phase = {"step": "unsettled_with_unacked_reply"}
+
+    from loopx.extensions.lark.event_inbox import (
+        acknowledge_lark_event_inbox,
+        inspect_lark_event_inbox,
+        load_lark_event_inbox_config,
+        settle_lark_event_inbox_material_review,
+    )
+    from loopx.extensions.lark.inbox_reply import record_verified_reply_receipt
 
     def fake_start_turn(prompt, event_sink=None, **_kwargs):
         captured_prompts.append(prompt)
+        step = phase["step"]
+        if step == "unsettled_with_unacked_reply":
+            # Simulate a partial turn: verified reply recorded, but ACK forgotten.
+            inbox_cfg = load_lark_event_inbox_config(project=project, config_path=config)
+            assert record_verified_reply_receipt(
+                inbox_cfg,
+                "om_idle_plain_1",
+                event_id="evt_idle_plain_1",
+                provider_receipt="sha256:" + "a" * 64,
+                reply_message_id="om_reply_1",
+            )
+        elif step == "recover_ack_only":
+            # Recovery sees prior verified reply receipt and ONLY ACKs without re-sending.
+            assert "Recovery check:" in prompt and "om_idle_plain_1 (reply)" in prompt
+            assert acknowledge_lark_event_inbox(
+                project=project,
+                config_path=config,
+                message_ids=["om_idle_plain_1"],
+                execute=True,
+            )["ok"]
+        elif step == "silent_material_review":
+            assert settle_lark_event_inbox_material_review(
+                project=project,
+                config_path=config,
+                message_id="om_idle_plain_2",
+                no_follow_up_reason="Reviewed silently; no group reply needed.",
+                execute=True,
+            )["ok"]
         return {
             "message": json.dumps(
                 {
@@ -502,6 +539,7 @@ def test_idle_managed_employee_runs_native_material_review_work_lane_and_dedupli
 
     monkeypatch.setattr(adapter, "start_turn", fake_start_turn)
 
+    # 1. Negative case: un-ACKed page MUST NOT commit or spend quota even with validated_progress.
     turn = advance_idle_session(employee, StewardMonitor(controller), actor)
     assert turn is not None
     assert turn["origin"] == "native_loopx" and turn["loopx_execution"] is True
@@ -510,23 +548,46 @@ def test_idle_managed_employee_runs_native_material_review_work_lane_and_dedupli
     finished = controller.wait_for_turn(session_id=sid, turn_id=turn["turn_id"], timeout_sec=20)
     assert finished["status"] == "completed", finished.get("error")
     native_result = finished["response"]["native_loopx"]
-    assert native_result.get("status") == "committed", native_result
-    assert native_result["effects"]["quota_spent"] is True
-    assert native_result["effects"]["state_written"] is True
-    assert native_result["receipt"]["lineage"]["work_lane_obligation_id"].startswith("work_lane-")
+    assert native_result.get("status") == "failed", native_result
+    assert native_result.get("result_kind") == "validation_failed"
+    assert native_result["validation"]["status"] == "failed", native_result["validation"]
+    assert "unsettled" in native_result["validation"]["summary"]
+    assert native_result["effects"]["quota_spent"] is False
+    assert native_result["effects"]["state_written"] is False
+    assert inspect_lark_event_inbox(project=project, config_path=config, limit=10)["pending_count"] == 1
     assert len(captured_prompts) == 1
     assert "operator_inbox_material_review_due" in captured_prompts[0]
     assert "lark-inbox drain" in captured_prompts[0]
     assert "NOT auto-posted" in captured_prompts[0]
 
-    # Unchanged unsettled page must not loop (drain any replan turn triggered by committed state writeback).
+    # 2. Recovery case: after precommit cooldown, unsettled page stays recoverable and checks prior receipts first.
+    monkeypatch.setattr(
+        "loopx.capabilities.native_chat.managed_goal_continuation._past_precommit_cooldown",
+        lambda _turn, _now=None: True,
+    )
+    phase["step"] = "recover_ack_only"
+    recovery_turn = advance_idle_session(employee, StewardMonitor(controller), actor)
+    assert recovery_turn is not None
+    assert recovery_turn["client_turn_id"] == f"{turn['client_turn_id']}.recovery"
+    finished_recovery = controller.wait_for_turn(
+        session_id=sid, turn_id=recovery_turn["turn_id"], timeout_sec=20
+    )
+    assert finished_recovery["status"] == "completed", finished_recovery.get("error")
+    recovery_native = finished_recovery["response"]["native_loopx"]
+    assert recovery_native.get("status") == "committed", recovery_native
+    assert recovery_native["effects"]["quota_spent"] is True
+    assert recovery_native["effects"]["state_written"] is True
+    assert recovery_native["receipt"]["lineage"]["work_lane_obligation_id"].startswith("work_lane-")
+    assert inspect_lark_event_inbox(project=project, config_path=config, limit=10)["pending_count"] == 0
+
+    # Settled inbox stays quiet (drain any replan turn triggered by committed state writeback).
     post_replan = advance_idle_session(employee, StewardMonitor(controller), actor)
     if post_replan is not None:
         assert post_replan["client_turn_id"].startswith("managed.replan.")
         controller.wait_for_turn(session_id=sid, turn_id=post_replan["turn_id"], timeout_sec=20)
     assert advance_idle_session(employee, StewardMonitor(controller), actor) is None
 
-    # A new ordinary message changes material_review_page_ref and wakes the idle agent again.
+    # 3. Positive silent branch: a new ordinary message wakes the idle agent and commits after material-review + ACK.
     assert (
         ingest_lark_event_inbox(
             project=project,
@@ -544,6 +605,7 @@ def test_idle_managed_employee_runs_native_material_review_work_lane_and_dedupli
         )["accepted_count"]
         == 1
     )
+    phase["step"] = "silent_material_review"
     second_turn = advance_idle_session(employee, StewardMonitor(controller), actor)
     assert second_turn is not None
     assert second_turn["client_turn_id"].startswith("managed.material-review.")
@@ -552,7 +614,11 @@ def test_idle_managed_employee_runs_native_material_review_work_lane_and_dedupli
         session_id=sid, turn_id=second_turn["turn_id"], timeout_sec=20
     )
     assert finished_second["status"] == "completed", finished_second.get("error")
-    assert finished_second["response"]["native_loopx"]["status"] == "committed"
+    second_native = finished_second["response"]["native_loopx"]
+    assert second_native["status"] == "committed", second_native
+    assert second_native["effects"]["quota_spent"] is True
+    assert second_native["effects"]["state_written"] is True
+    assert inspect_lark_event_inbox(project=project, config_path=config, limit=10)["pending_count"] == 0
 
 
 def test_original_native_plan_observes_manager_inbox(cart_host):

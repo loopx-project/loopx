@@ -56,6 +56,7 @@ _LAZY_HOST_EXPORTS = {
     "read_routed_material_review": "loopx.extensions.lark.routed_inbox",
     "verify_material_review_page": "loopx.extensions.lark.routed_inbox",
     "material_review_page": "loopx.extensions.lark.routed_inbox",
+    "material_review_page_existing_receipts": "loopx.extensions.lark.routed_inbox",
     "inspect_routed_lark_event_inbox": "loopx.extensions.lark.routed_inbox",
     "project_routed_lark_event_inbox_urgency": "loopx.extensions.lark.routed_inbox",
     "resolve_routed_lark_inbox_config": "loopx.extensions.lark.routed_inbox",
@@ -115,6 +116,20 @@ def _inbox_context(
 ) -> tuple[Path, str | None]:
     project, config_path, _ = _inbox_context_and_runtime(args, registry_path)
     return project, config_path
+
+
+def resolve_goal_lark_inbox_scope(
+    *,
+    registry_path: Path,
+    goal_id: str,
+    agent_id: str | None = None,
+) -> tuple[Path, str | None]:
+    """Resolve the local-private Lark inbox config path for a registered Goal/Agent."""
+    goal, project, _ = resolve_goal_project_route(
+        registry_path=registry_path,
+        goal_id=goal_id,
+    )
+    return project, _goal_inbox_config(goal, agent_id=agent_id)
 
 
 _DEFAULT_INBOX_CONTEXT = _inbox_context

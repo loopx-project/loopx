@@ -931,3 +931,46 @@ def test_verify_original_material_page_requires_matching_captures_receipts_and_a
     item_path.write_text(json.dumps({**captured, "content": "Edited after review."}))
     assert verify()["settled_count"] == 1
     assert not verify()["ok"]
+
+
+def test_verify_original_material_page_accepts_verified_reply_receipt_and_ack(tmp_path: Path) -> None:
+    from loopx.extensions.lark.event_inbox import acknowledge_lark_event_inbox, load_lark_event_inbox_config
+    from loopx.extensions.lark.inbox_reply import record_verified_reply_receipt
+    from loopx.extensions.lark.routed_inbox import (
+        material_review_page,
+        material_review_page_existing_receipts,
+        verify_material_review_page,
+    )
+
+    config = _config(tmp_path)
+    _ingest(tmp_path, config)
+    scope = {"project": tmp_path, "config_path": config}
+    page = material_review_page(**scope, limit=2)
+    reference = page["material_review_page_ref"]
+    inbox_cfg = load_lark_event_inbox_config(**scope)
+
+    # Verified reply without ACK is reported for recovery, not yet settled.
+    first = page["items"][0]
+    assert record_verified_reply_receipt(
+        inbox_cfg,
+        first["message_id"],
+        event_id=first["event_id"],
+        provider_receipt="sha256:" + "1" * 64,
+        reply_message_id="om_reply_verified_1",
+    )
+    assert not verify_material_review_page(**scope, page=page, expected=reference)["ok"]
+    assert material_review_page_existing_receipts(**scope, page=page) == [
+        {"message_id": first["message_id"], "receipt_kind": "reply", "acknowledged": False}
+    ]
+
+    # ACK completes reply-branch settlement; second item settles silently via material-review.
+    assert acknowledge_lark_event_inbox(**scope, message_ids=[first["message_id"]], execute=True)["ok"]
+    partial = verify_material_review_page(**scope, page=page, expected=reference)
+    assert partial["settled_count"] == 1 and not partial["ok"]
+
+    second = page["items"][1]
+    assert settle_lark_event_inbox_material_review(
+        **scope, message_id=second["message_id"], no_follow_up_reason="Noted silently.", execute=True
+    )["ok"]
+    final = verify_material_review_page(**scope, page=page, expected=reference)
+    assert final["settled_count"] == 2 and final["ok"] is True
