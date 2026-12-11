@@ -1,10 +1,10 @@
 # RFC：Monorepo 发行拆分与小内核运行时装配（v0）
 
-- **RFC 状态：** 已接受（仅提案；第 12 节 D1–D7 未决，合并不等于批准）
-- **交付成熟度：** Proposal
+- **RFC 状态：** 已接受（D1–D7 仍未决）
+- **交付成熟度：** Partial。源码构建的 Core 与同版伴包支持已验证的本地旅程。M3 公开拆包发行仍待完成。
 - **作者 / 负责人：** LoopX maintainers
 - **创建：** 2026-09-26
-- **最近规范性修订：** 2026-11-19
+- **最近规范性修订：** 2026-12-11
 - **实现基线：** 发行盘点 `2f3d13ae9`；运行时装配审计 `9cae3b28939f72fa4aadab5cfe49e19bcbdab372`
 - **相关契约：** [TypeScript 控制面迁移 v0](typescript-control-plane-migration-v0.zh-CN.md)、[Extensions 参考](../../reference/extensions.md)、[Capability 目录](../../../loopx/capabilities/README.md)、[总体路线图 v0](loopx-overall-roadmap-v0.zh-CN.md)（S2、S8、S12）、[import 边界测试](../../../tests/architecture/test_control_plane_import_boundaries.py)
 - **跟踪 issue：** [#5072](https://github.com/loopx-project/loopx/issues/5072)
@@ -26,7 +26,7 @@
 1. **仓库保持单一 monorepo。** 一条 PR 流程、一套 CI、一个发布列车。拆成多个 Git 仓库是本 RFC 的非目标。
 2. **安装物拆成多个发行物。** 单一 `loopx` wheel 逐步替换为 `loopx-core`、`loopx-workspace` 以及 `packages/` 下的按 capability 打包；`loopx` 保留为依赖全部子包的 meta-package。
 3. **按独立打包所需重组所选依赖闭包。** `loopx/chat_*` 迁入 `loopx/chat/`，`loopx/*_goal_mode/` 迁入 `loopx/hosts/`，已建立的公开 import 保留至少一个 minor 版本的兼容 re-export；内部调用方一起迁移并删除旧内部入口。
-4. **新增一条架构测试钉住顶层增长。** `loopx/*.py` 的文件数只能减少，与现有零例外 import 边界测试并列。
+4. **架构测试约束顶层模块增长。** `loopx/*.py` 的文件数只能减少，与现有零例外 import 边界测试并列。
 5. **仅内核安装不得在 import 阶段要求 Node.js。** TS effect runtime 对有副作用的命令仍是必需的；缺失时必须以现有的类型化 `node_unavailable` 诊断呈现，而不是安装或 import 失败。
 6. **不变：** 内核权威、CLI 兼容基线、extension 生命周期规则、公开/私有边界、全部稳定协议。
 7. **本 RFC 不批准：** 任何子包"毕业"到独立仓库、按发行物改许可证、任何 schema 缩减。
@@ -39,10 +39,10 @@ Minimal 必须执行并恢复真实的受治理任务；standard 围绕同一内
 发行表定义可安装内容，不代表每条命令都必须加载。安装 standard 不授予服务激活或权限。
 现有默认值与机器强制工作义务持续生效，直到合格且明确披露的迁移改变它们。
 
-当前优先结果是可独立安装、执行任务、恢复原结果并返回证据的 core。无关目录移动、
-workspace 打包或额外模型会话不阻塞这一 core 发行物切片；完整 M3 仍保留全部发行
-验收。普通调用者提供任务与关键约束，不必先学 Vision、Quota、Lease 或方法名称。
-Host 承担记账；必要的权限、预算、不确定性与恢复决策仍在相关时可见。
+[独立 Core](../../../packages/loopx-core/README.md) 能在 File 或 SQLite 上执行带独立检查的任务，
+恢复原 Turn 并回读原回执。每次将可选代码移出 Core，都要在独立安装中保住这条路径，
+验证独立检查、租约围栏和重放时效应不重复。调用者只需提供任务和约束，宿主负责记账，
+在相关时呈现权限、预算、不确定性和恢复决策。
 
 **10% 复杂度／90% 当前功能覆盖率**仍是未验证假设。固定版本化用户旅程分母，比较
 必要概念、必经步骤、加载／启用代码、模型读取、完整成本和已验收成果。分别报告
@@ -50,7 +50,7 @@ Host 承担记账；必要的权限、预算、不确定性与恢复决策仍在
 
 ## 2. 问题与动机
 
-只想要 CLI 或内核的开发者，安装的和运行桌面工作台、Lark 管家、全部内置 capability 的人是同一个 wheel。`2f3d13ae9` 上的历史发行盘点：
+在 `2f3d13ae9`，只用 CLI 与运行桌面工作台的用户安装同一个 wheel，包含 Lark 管家和全部内置 capability。该版本的发行盘点如下。
 
 | 事实 | 基线值 |
 | --- | --- |
@@ -228,12 +228,10 @@ Minimal 是可执行装配，不是在 standard 完成全部初始化后加开�
 不带宿主的只读 kernel library 不构成可执行预设资格。
 精确内容与首个受支持宿主/authority 组合由 D2/D5 决定。
 
-首批 **Standard** 选型提案为：`agent-turn-recall` 取回相关既有指导，`issue-fix`
-交付已验证仓库变更，`pull-request-review` 执行交付审查。保留各自既有 owner 和默认
-关闭设置；安装不授予来源访问、不启动 watcher，也不授权发布或合并。仅加载所选
-任务实现；可选指导召回缺席时，Minimal 仍保有基本恢复。Yardstick、Stride、研究／
-benchmark 机制与管家路由继续独立可选。这选定 R2 的目标，现有单体和 core 候选 wheel
-尚未实现该隔离分包组合。
+从源码构建的 `loopx-core[standard]` 可安装同版的召回、Issue 修复、PR 审查三个 CLI wheel，
+安装不授予来源访问权、不启动 watcher，也不授权发布或合并。未安装召回包时，基本恢复仍可用。Yardstick、Stride、
+研究、benchmark 与管家路由继续独立可选。详见[安装与加载](#按需加载与上下文)和
+[Standard 实装回归](../../../tests/test_core_standard_distribution.py)。
 
 装配、managed/attached 模式、宿主 provider、一个/两个模型 Session、存储 provider、benchmark arm
 保持独立。Minimal 不意味着 attached，standard 不要求双模型 Session，research 不等于不受治理。
@@ -346,7 +344,10 @@ tests/architecture/top_level_module_budget.json
 
 ### Provider 或 extension 契约
 
-capability 包直接采用现有 `extension.toml` 契约，不做扩展。唯一新规则：**`loopx/capabilities/` 下在 `main` 上没有内核调用方的 capability，在接受新特性前必须先迁到 `packages/`。** 内核调用方清单即第 2 节的 52 处 import；每处要么改为 registry 查询，要么被记录为保留的核心 capability（D2）。
+没有内核调用方的 capability，在增加特性前先将实现打包为 `packages/` 下的发行物。
+按目标版本复核调用方，可选依赖经过 registry，记录留在 Core 的必需调用方，包括补读和校验（D2）。
+独立注册的 provider 沿用[扩展契约](../../reference/extensions.md#placement-decision-for-agents)。
+同版 CLI wheel 复用内置 capability ID 和发现入口。
 
 ### 按需加载与上下文
 
@@ -429,11 +430,11 @@ Operation provider 必须说明某个 effect 能否核对、能否安全重试�
 
 ### 产品与 benchmark 执行
 
-在独立 Core 中，`loopx-capability-research` 以 **Explore** 为主工作流（将
-Explore 重编排、多分支/前沿规划、harness 与回放运行时、来源对账及 `explore` CLI 移出
-Core），并与独立 `deepresearch` 证据账本和 `external-evidence` 取证命令一并发行。Core
-仅保留 Explore 的结果事件契约、轻量投影、机器/Goal 配置适配与既有 Goal 权限和结算校验
-（裸 Core 常规 Turn 保持惰性加载、不依赖该包），且研究包不增加新的 Goal 写入权限。已获父级
+同版 `loopx-capability-research` wheel 负责 Explore 编排、分支规划、回放、来源对账和记录，
+以及 `deepresearch` 账本和 `external-evidence` 命令。Core 保留结果事件契约、配置、
+作用域与结算校验，以及只读的 `explore turn-context`。卸载研究包后，历史与新建 Turn
+仍可分页补读授权范围内的证据，遇到过期修订须从首页重读。[卸载与恢复实装回归](../../../tests/test_core_research_distribution.py)。
+安装研究包不增加 Goal 写入权限。已获父级
 明确采纳的 `external-evidence` 可通过显式证据插件入口向已启用的同 Goal Explore 节点写入
 经净化的公共安全引用（不自动执行外部 provider）；`deepresearch` 引用报告提供单向、幂等、
 只读导出（`explore import-citations`），已保存的本地路径、私有来源与报告正文留在
@@ -523,16 +524,19 @@ parsing、global options、输出、错误与 exit code 合格；不兼容版本
 | --- | --- | --- | --- |
 | 顶层模块数量不增长 | `tests/architecture/test_top_level_module_budget.py` | `len(loopx/*.py) > max_top_level_modules` 时失败 | 不评判模块质量 |
 | 迁移后旧 import 仍可用 | 对每个迁移公开名字的 import 测试 | 通过并发出一次 `DeprecationWarning` | 仅一个 minor 版本 |
-| 无 Node 的仅内核安装 | 只安装 Core wheel。Node 不可用且无运行中的 Effect runtime 时，在新项目和有效空 registry 下执行 `loopx --help` 和 `loopx status --format json` | 退出码 0，报告零个 Goal，并提示投影签封不可用 | 完整 Goal 状态和投影缓存操作仍需 Effect runtime |
+| 无 Node 的仅内核安装 | 只安装 Core wheel。Node 不可用且无运行中的 Effect runtime 时，在新项目和有效空 registry 下执行 `loopx --help` 和 `loopx status --format json` | help 和 status 均以 0 退出。status 报告零个 Goal、`node_unavailable`，没有投影签封 | 完整 Goal 状态和投影缓存操作仍需 Effect runtime |
 | 无 Node 的有副作用命令类型化失败 | 在同样的运行时条件下，对干净项目运行 `loopx --format json connect --project . --no-global-sync` | 返回 `node_unavailable` 诊断，非零退出，且未创建 registry | 只生成提示词的命令可以在无需 Effect runtime 的情况下完成 |
 | 缺失 capability 包 = off state | 仅安装 `loopx-core`；`loopx capability list` | capability 报告不可用，核心命令不受影响 | — |
 | 无内核真相重复 | import 边界测试 + 审查 `packages/*/src` 是否 import 内核私有模块；过渡守卫：`tests/architecture/test_package_kernel_import_ratchet.py` 钉住每一个 `loopx.*` import，未经评审的新边失败，退役的边必须在同一 PR 降低 pin | 零内核私有违规 | 仅静态 import。Ark 和 MemT 使用受支持的公开宿主接口。Finance 和 JEV 仍有已记录的迁移积压。验收要求清理私有依赖，并通过 import ratchet |
 | meta-package 一致性 | `pip install loopx` 后跑现有完整 smoke | 与拆分前 smoke 一致 | — |
 
-以上七条结构性验收继续约束对应迁移/打包里程碑。运行时与旅程资格增加以下条目。
+在 `3ddee5c862` 上，从重建的 Core wheel 运行[实装回归](../../../tests/test_core_distribution.py)，
+移除 Node 后，无过滤条件的 status 在新项目和显式配置的有效空 registry 中均以 1 退出。
+两者都在构造 Agent 管理投影时请求了 Effect。上表的空状态验收仍待通过。完整 Goal 状态、
+投影缓存操作和写操作仍需运行时。
+同一版本中，`loopx-domain-pack-reference` 新增的四个未登记 import 也使包依赖检查失败，零新增依赖边仍待验收。
 
-以下是拟定验收条件，不是已通过声明。确定性 fixture 根据语义独立设计，不能从当前实现输出反推期望。
-Live、性能和晋级证据分别记录。
+以下运行时与旅程验收补充上表的结构性门禁。这些条目仅规定验收条件。确定性 fixture 根据语义独立设计，不能从当前实现输出反推期望。实机、性能与晋级证据分别报告。
 
 | Id / 声明 | 测试或证据 | 必须得到的结果 | 边界 |
 | --- | --- | --- | --- |
@@ -581,9 +585,9 @@ Live、性能和晋级证据分别记录。
 | R3 | 匹配的产品路径 benchmark 及长程/peer 旅程 | 所选界面的 R1 或 R2；冻结设计与单独运行授权 | V7/V8、完整成本、隐私与既有 C0–C4 资格 | 停用实验 overlay，保留有界证据 |
 | R4 | 一个真实外部操作 provider，含核对与停止回读 | D7；具名操作 owner 和显式操作授权 | V9 加继承的治理门槛 | 停用前先静止/核对 |
 
-M0–M5 保留原发行里程碑；R0–R4 是同一计划中的运行时和旅程资格切片。
-R0 可以先于目录移动交付，但不代表内核合格。R3/R4 可选，不阻塞已合格的 CLI 或 managed 任务。
-真实调用者出现前不增加闲置 provider、字段或框架。每个 PR 记录应用/推迟的相邻重构。
+M0 已由 [#5191](https://github.com/loopx-project/loopx/pull/5191) 交付。M3 之前可以通过本地构建、
+干净安装和恢复验证单个拆包边界。M3 仍须公开预发布并完成干净安装旅程。R0 验证单条路由，可先于目录迁移。
+R3/R4 可选。仅为真实调用方增加 provider、字段或框架，每个 PR 记录应用或推迟的相邻重构。
 
 - 检查点已移至执行台账：[Core 发现入口检查点（2026-11-19）](ledger/monorepo-distribution-split-v0/2026-11-19-core-discovery-checkpoint.zh-CN.md)。
 
@@ -632,18 +636,13 @@ R0 可以先于目录移动交付，但不代表内核合格。R3/R4 可选，�
 
 #### 3. 具名退役清单与棘轮规则
 
-1. **退役 Turn 前置 pilot CLI。** [#8884](https://github.com/loopx-project/loopx/pull/8884)
-   已退役 15 个被替代的试验命令和四个顶层 `loopx/codex_cli_*.py` 模块，顶层预算从 127 降至 124。
-   `codex-cli-bootstrap-message` 与 `turn_driver/codex_cli.py` 仍有现役调用方。
-2. **迁移剩余顶层 `chat_*` 和 `*_goal_mode`。** M1 将动作规范化和 Goal 生命周期动作两个内部模块
-   放入 `loopx/chat/`，移除两个顶层名字，预算由 124 降至 122。M1 剩余 Chat 模块仍按 I3 迁移，
-   M2 继续把宿主模式包迁入 `loopx/hosts/`。每次净减少都在同一 PR 中等量调低
-   [`top_level_module_budget.json`](../../../tests/architecture/top_level_module_budget.json)。
-   Core wheel 原已排除这两类 Chat 路径，这次减少的是源码顶层模块数量。
-3. **清理无引用 `examples/` 与源码文本绑定式 smoke。** 清理 `examples/` 中无引用脚本（`main@f15ebdd16b`
-   实测 `200` 个无引用 `.py` / `45,504` 行；按 `.py/.sh/.mjs/.js/.ts` 计为 `209` 个 / `47,325` 行），
-   并依 [good-smokes](../../development/good-smokes.md) 退役 `14` 个绑定内部 Python 符号而非已交付
-   CLI 不变量的 `examples/cli-*-command-modularization-smoke.py`。
+1. **Turn 前置 pilot CLI。** [#8884](https://github.com/loopx-project/loopx/pull/8884) 已退役被替代的试验命令。
+   首次使用流程仍调用 `codex-cli-bootstrap-message`。
+2. **顶层 Chat 与宿主模块。** M1/M2 按 I3 一并迁移剩余调用方。在同一 PR 中按计入预算的模块净减少数
+   调低[当前预算](../../../tests/architecture/top_level_module_budget.json)。声称发行物变小时，须单独度量实装 wheel。
+3. **示例与 smoke 退役。** [#8883](https://github.com/loopx-project/loopx/pull/8883) 已删除无用示例，
+   [#9073](https://github.com/loopx-project/loopx/pull/9073) 已退役重复检查。删除剩余 smoke 前先查明调用方，
+   并按[保留规则](../../development/good-smokes.md)保住对实际行为的独立检查。
 4. **约束 RFC 与台账体量。** 下方附录 A 仅作历史冻结保留；后续规范修订与 `ledger/` 条目须使用
    紧凑的边界、不变量、退役与实证表，不再写入数千行按日流水账。
 5. **兼容视图与 I3 shim 强制设退出门禁。** 在 I3 约定的单个 minor 版本公开 import 窗口之外，
@@ -666,7 +665,7 @@ R0 可以先于目录移动交付，但不代表内核合格。R3/R4 可选，�
    [公开发布流程](../../../.github/workflows/release-artifacts.yml)、
    [制品校验](../../../scripts/release_artifacts.py)
 
-2. **D2 — 哪些 capability 留在 core。** 负责人：内核 + capability maintainers。输入：52 处内核侧 import。建议：只保留 Turn driver、quota 或 heartbeat prompt 在运行时需要的 capability，其余全部成包。偶然的 eager import 应经 registry 解耦，不能把其存在直接当作 core 必需性的证据。记录 minimal/standard 的精确安装/加载/激活闭包。截止：所选装配在 R1/M3 前，全量盘点在 M4 前。
+2. **D2 — 哪些 capability 留在 core。** 负责人：内核 + capability maintainers。在目标版本上重新核对第 2 节的 import 清单。建议：只保留 Turn driver、quota 或 heartbeat prompt 在运行时需要的 capability，其余全部成包。偶然的 eager import 应经 registry 解耦，不能把其存在直接当作 core 必需性的证据。记录 minimal/standard 的精确安装/加载/激活闭包。截止：所选装配在 R1/M3 前，全量盘点在 M4 前。
 3. **D3 — shim 存活期。** 负责人：发布负责人。选项：一个 minor 版本（建议）或两个。截止：M1。
 4. **D4 — 索引位置。** 本 RFC 列在"控制面内核、状态与迁移"还是"运行时、Capability 与协作集成"。建议：内核章节，因为预算测试与 `loopx-core` 边界由内核负责。
 
