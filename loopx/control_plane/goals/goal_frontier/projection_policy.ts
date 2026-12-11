@@ -3,8 +3,10 @@
  * and vision-audit payload builders.
  */
 import {compactPythonWhitespace} from "../../coordination/todo_agents.ts";
-import type {JsonObject, JsonValue} from "../../effect_program.ts";
+import type {JsonObject} from "../../runtime_decode.ts";
 import {EffectRuntimeRequestError} from "../../effect_runtime_errors.ts";
+
+type JsonValue = unknown;
 
 const GOAL_FRONTIER_PROJECTION_SCHEMA_VERSION = "goal_frontier_projection_v0";
 const VISION_CONTINUATION_AUDIT_SCHEMA_VERSION = "vision_continuation_audit_v0";
@@ -29,7 +31,8 @@ function compactProjectionText(value: unknown, limit = 360): string | null {
   if (!pyTruthy(value)) return null;
   const text = compactPythonWhitespace(String(value));
   if (!text) return null;
-  return text.slice(0, limit);
+  const chars = Array.from(text);
+  return chars.length <= limit ? text : chars.slice(0, limit).join("");
 }
 
 function safeNonNegativeInt(value: unknown): number {

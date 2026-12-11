@@ -85,4 +85,23 @@ test("builds vision continuation audit and full goal frontier projection", () =>
     () => dispatchGoalFrontierProjectionPolicy({op: "bad_op"}),
     /unsupported goal\.frontier_projection\.project op/,
   );
+
+  const reqSummary = `${"a".repeat(179)}\u{1F600}tail`;
+  const triggerSummary = `${"b".repeat(219)}\u{1F600}tail`;
+  const unicodeAudit = buildVisionContinuationAudit({
+    goalId: "g-unicode",
+    agentId: "agent-a",
+    acceptanceGaps: [
+      {
+        kind: "vision_gap",
+        acceptance_summary: reqSummary,
+        replan_trigger_summary: triggerSummary,
+        reason_code: "missing_evidence",
+      },
+    ],
+  });
+  assert.ok(unicodeAudit);
+  assert.deepEqual(unicodeAudit.acceptance_requirements, [`${"a".repeat(179)}\u{1F600}`]);
+  const judge = unicodeAudit.vision_gap_judge as Record<string, unknown>;
+  assert.equal(judge.reason, `${"b".repeat(219)}\u{1F600}`);
 });
