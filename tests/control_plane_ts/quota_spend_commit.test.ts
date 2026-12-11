@@ -1634,8 +1634,8 @@ test("verify_committed fails closed on absent, prepared-only, incomplete, or con
   const conflicting = await evaluateQuotaSpendCommit({
     ...request(runtimeRoot, {
       effect_id: "quota-spend-verify-committed-cases",
-      preview: { ...params.preview, slots: 2 },
-      after: { ...params.after, spent_slots: 2 },
+      preview: preview({ slots: 2 }),
+      after: decision(2),
     }),
     operation: "verify_committed",
   });
@@ -1663,4 +1663,53 @@ test("verify_committed fails closed on absent, prepared-only, incomplete, or con
   const preparedOnly = await evaluateQuotaSpendCommit({ ...params, operation: "verify_committed" });
   assert.equal(preparedOnly.status, "preview");
   assert.equal(preparedOnly.payload.replay_found, false);
+});
+
+test("stale CAS digest returns index_digest_conflict before malformed_run_index on partial trailing row", async (t) => {
+  const runtimeRoot = await tempRuntime(t);
+  const runsDir = spendRunsDir(runtimeRoot);
+  await mkdir(runsDir, { recursive: true });
+  const indexPath = join(runsDir, "index.jsonl");
+  const validRow = JSON.stringify({
+    generated_at: "2026-12-08T00:00:00Z",
+    goal_id: goalId,
+    classification: "refresh_state",
+    agent_id: "codex-main-control",
+  });
+  const staleDigest = `sha256:${createHash("sha256").update(`${validRow}\n`, "utf8").digest("hex")}`;
+  const truncatedContent = `${validRow}\n{"generated_at":"2026-12-08T00:01:00Z","partial":`;
+  await writeFile(indexPath, truncatedContent, "utf8");
+  const beforeBytes = await readFile(indexPath);
+  const currentDigest = `sha256:${createHash("sha256").update(beforeBytes).digest("hex")}`;
+  assert.notEqual(staleDigest, currentDigest);
+
+  // Stale expected_index_digest must preserve structured CAS conflict with current digest.
+  const staleConflict = await evaluateQuotaSpendCommit(
+    request(runtimeRoot, {
+      effect_id: "quota-spend-stale-cas-truncated-tail",
+      expected_index_digest: staleDigest,
+    }),
+  );
+  assert.equal(staleConflict.status, "conflict");
+  assert.equal(staleConflict.reason_code, "index_digest_conflict");
+  assert.equal(staleConflict.index_digest, currentDigest);
+  assert.deepEqual(await readFile(indexPath), beforeBytes);
+
+  // Matching expected_index_digest must still reject the malformed trailing row.
+  await assert.rejects(
+    () =>
+      evaluateQuotaSpendCommit(
+        request(runtimeRoot, {
+          effect_id: "quota-spend-matching-cas-truncated-tail",
+          expected_index_digest: currentDigest,
+        }),
+      ),
+    (error: unknown) => {
+      assert.ok(error instanceof EffectRuntimeRequestError);
+      assert.equal(error.code, "malformed_run_index");
+      assert.match(error.message, /line 2 is malformed/);
+      return true;
+    },
+  );
+  assert.deepEqual(await readFile(indexPath), beforeBytes);
 });

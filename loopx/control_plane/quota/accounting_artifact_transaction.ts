@@ -335,6 +335,7 @@ interface QuotaIndexScanOptions {
   goalRef?: JsonObject | null;
   retainRecords: boolean;
   prefixCheckBytes?: number;
+  deferParseError?: boolean;
 }
 
 interface QuotaIndexScanResult {
@@ -346,6 +347,7 @@ interface QuotaIndexScanResult {
   hasher: Hash | null;
   records: JsonObject[];
   resolution: QuotaAccountingEffectResolution;
+  parseError: unknown;
 }
 
 async function scanQuotaAccountingIndex(
@@ -366,6 +368,7 @@ async function scanQuotaAccountingIndex(
         hasher: null,
         records: [],
         resolution: { kind: "absent" },
+        parseError: null,
       };
     }
     throw error;
@@ -382,8 +385,10 @@ async function scanQuotaAccountingIndex(
   let prefixDigestAtCheckBytes: string | null =
     checkBytes === 0 ? `sha256:${hasher.copy().digest("hex")}` : null;
   let pending: Buffer[] = [];
+  let parseError: unknown = null;
 
   const processLine = (lineBuf: Buffer): void => {
+    if (parseError !== null) return;
     lineNumber += 1;
     const trimmedBuf =
       lineBuf.length > 0 && lineBuf[lineBuf.length - 1] === 0x0d
@@ -396,12 +401,26 @@ async function scanQuotaAccountingIndex(
     try {
       value = JSON.parse(lineText);
     } catch {
-      throw new EffectRuntimeRequestError(
+      const error = new EffectRuntimeRequestError(
         `quota run index line ${lineNumber} is malformed`,
         "malformed_run_index",
       );
+      if (options.deferParseError) {
+        parseError = error;
+        return;
+      }
+      throw error;
     }
-    const record = requiredObject(value, `quota run index line ${lineNumber}`);
+    let record: JsonObject;
+    try {
+      record = requiredObject(value, `quota run index line ${lineNumber}`);
+    } catch (error) {
+      if (options.deferParseError) {
+        parseError = error;
+        return;
+      }
+      throw error;
+    }
     if (options.retainRecords) records.push(record);
     if (
       contract !== null &&
@@ -439,6 +458,10 @@ async function scanQuotaAccountingIndex(
       } else {
         hasher.update(slice);
       }
+      if (parseError !== null) {
+        pending = [];
+        continue;
+      }
       let cursor = 0;
       while (cursor < bytesRead) {
         const nl = slice.indexOf(0x0a, cursor);
@@ -454,10 +477,14 @@ async function scanQuotaAccountingIndex(
           processLine(Buffer.concat(pending));
           pending = [];
         }
+        if (parseError !== null) {
+          pending = [];
+          break;
+        }
         cursor = nl + 1;
       }
     }
-    if (pending.length > 0) {
+    if (parseError === null && pending.length > 0) {
       processLine(pending.length === 1 ? pending[0]! : Buffer.concat(pending));
       pending = [];
     }
@@ -473,6 +500,7 @@ async function scanQuotaAccountingIndex(
     hasher,
     records,
     resolution,
+    parseError,
   };
 }
 
@@ -1615,6 +1643,7 @@ export async function commitQuotaAccountingArtifactTransaction(
       effectId: request.effectId,
       goalRef: requestedGoalRef,
       retainRecords: request.kind === "void",
+      deferParseError: true,
     });
     const currentDigest = scan.indexDigest;
     if (request.expectedIndexDigest !== currentDigest) {
@@ -1624,6 +1653,9 @@ export async function commitQuotaAccountingArtifactTransaction(
         reasonCode: "index_digest_conflict",
         indexDigest: currentDigest,
       };
+    }
+    if (scan.parseError !== null) {
+      throw scan.parseError;
     }
     const duplicateResolution = scan.resolution;
     if (duplicateResolution.kind === "conflict") {
