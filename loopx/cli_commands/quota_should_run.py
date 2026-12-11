@@ -312,7 +312,7 @@ def _append_quota_heartbeat_receipt(
 
     try:
         with ExitStack() as guards:
-            guards.enter_context(guard_prepared_heartbeat_lease(
+            lease_precondition = guards.enter_context(guard_prepared_heartbeat_lease(
                 runtime_root=runtime_root, goal_id=args.goal_id, todo_id=rollout_todo_id,
                 agent_id=args.agent_id, receipt_details=rollout_details,
             ))
@@ -325,7 +325,20 @@ def _append_quota_heartbeat_receipt(
                 turn_instance_id=turn_instance_id,
                 goal_ref=goal_ref,
             ))
-            precondition = check_baseline_commit if baseline_admission else recovery_precondition
+            base_precondition = check_baseline_commit if baseline_admission else recovery_precondition
+            precondition: Callable[[], None] | None
+            if lease_precondition is not None:
+                def check_prepared_lease_commit() -> None:
+                    try:
+                        lease_precondition()
+                    except RefreshTaskLeaseUnavailable as exc:
+                        raise RolloutAppendPreconditionChanged(str(exc)) from exc
+                    if base_precondition is not None:
+                        base_precondition()
+
+                precondition = check_prepared_lease_commit
+            else:
+                precondition = base_precondition
             append_cli_rollout_event(
                 payload,
                 registry_path=registry_path,

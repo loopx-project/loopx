@@ -773,6 +773,79 @@ def test_heartbeat_rechecks_lease_retired_before_receipt_append(hard_lease_todo_
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_heartbeat_rechecks_lease_expired_while_waiting_for_rollout_lock(hard_lease_todo_cli, monkeypatch):
+    from contextlib import contextmanager, redirect_stderr, redirect_stdout
+    from datetime import datetime, timedelta, timezone
+    from io import StringIO
+    import time
+    from loopx import rollout_event_log
+
+    project, runtime, registry, run = hard_lease_todo_cli
+    code, claim = run("todo", "claim", "--agent-id", cli.AGENT_ID, "--claimed-by", cli.AGENT_ID)
+    assert code == 0 and claim["execution_managed"], claim
+    code, inspected = run("task-lease", "inspect")
+    assert code == 0 and inspected["active"], inspected
+    lease = inspected["lease"]
+    code, renewed = run(
+        "task-lease", "renew", "--owner", cli.AGENT_ID,
+        "--idempotency-key", lease["idempotency_key"],
+        "--expected-version", str(lease["version"]),
+        "--ttl-seconds", "2",
+    )
+    assert code == 0 and renewed["renewed"], renewed
+    short_lease = renewed["lease"]
+    expires_at = datetime.fromisoformat(short_lease["expires_at"].replace("Z", "+00:00"))
+    journal = rollout_event_log_path(runtime, cli.GOAL_ID)
+    original_lock = rollout_event_log.exclusive_cross_runtime_file_lock
+    waited = False
+
+    def delivery_admissions():
+        return [
+            row["details"] for row in iter_rollout_events(journal)
+            if row["event_kind"] == "quota_should_run" and row["run_id"] == cli.TURN_ID
+            and row["details"].get("closeout_required") is True
+        ]
+
+    @contextmanager
+    def contend_until_expiry(lock_target, *args, **kwargs):
+        nonlocal waited
+        if not waited and Path(lock_target) == journal:
+            waited = True
+            deadline = expires_at + timedelta(milliseconds=150)
+            while datetime.now(timezone.utc) < deadline:
+                time.sleep(0.05)
+        with original_lock(lock_target, *args, **kwargs):
+            yield
+
+    monkeypatch.setattr(rollout_event_log, "exclusive_cross_runtime_file_lock", contend_until_expiry)
+    monkeypatch.chdir(project)
+    stdout = StringIO()
+    with redirect_stdout(stdout), redirect_stderr(StringIO()):
+        code = cli_main([
+            "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json", "quota",
+            "should-run", "--codex-app", "--context-delivery", "off", "--goal-id", cli.GOAL_ID,
+            "--agent-id", cli.AGENT_ID, "--todo-id", cli.TODO_ID, "--turn-instance-id", cli.TURN_ID,
+        ])
+    decision = json.loads(stdout.getvalue())
+    assert waited and code == 0, decision
+    assert decision["normal_delivery_allowed"] is False
+    assert decision["execution_preparation"]["state"] == "claim_required"
+    assert not delivery_admissions()
+    assert cli._spend_run_count(runtime) == 0
+    code, after_expiry = run("task-lease", "inspect")
+    assert code == 0 and not after_expiry["active"], after_expiry
+
+    code, replacement = run("todo", "claim", "--agent-id", cli.AGENT_ID, "--claimed-by", cli.AGENT_ID)
+    assert code == 0 and replacement["execution_managed"], replacement
+    code, ready = _guard(project, runtime, registry)
+    assert code == 0 and ready["normal_delivery_allowed"], ready
+    assert ready["execution_preparation"]["lease_epoch"] > short_lease["lease_epoch"]
+    assert [row["prepared_lease_epoch"] for row in delivery_admissions()] == [
+        ready["execution_preparation"]["lease_epoch"],
+    ]
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
 @pytest.mark.parametrize("case", ["completion", "monitor", "outstanding", "dependency_completed", "lease_renewed"])
 def test_settled_causal_wait_retires_its_workspace_lease(hard_lease_todo_cli, tmp_path, case):
     project, runtime, registry, _ = hard_lease_todo_cli
