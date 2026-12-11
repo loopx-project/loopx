@@ -22,6 +22,7 @@ import uuid
 from collections.abc import Callable
 from http.client import HTTPException
 
+from ..capabilities.issue_fix.github_public import _REPO_PATTERN
 from ..desktop_installation import desktop_installation_status
 from ..self_update import UpdateAction, build_update_plan, collect_doctor
 from .update_artifact import read_update_bytes
@@ -416,7 +417,7 @@ def _sync_workbench_for_upgrade(
             "reason": "git, node, and npm are required to install or update standalone Workbench",
         }
     repo = payload.get("source", {}).get("repo") or "loopx-project/loopx"
-    if not isinstance(repo, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
+    if not isinstance(repo, str) or not _REPO_PATTERN.fullmatch(repo):
         repo = "loopx-project/loopx"
     installer_url = f"https://raw.githubusercontent.com/{repo}/{revision}/apps/workbench/install.sh"
     progress("Installing or updating LoopX Workbench for Desktop App")
