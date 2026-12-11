@@ -1,13 +1,14 @@
 import { readFileSync } from "node:fs";
 import { validateDomainPackTree } from "./domain_pack_validation.ts";
-import type {
-  BenchmarkNode,
-  DomainVerifyTreePack,
-  ExternalVerifyTreeTier,
-  LeafBindingLifecycle,
-  LeafRunnerKind,
-  MetaInvariantSpec,
-  VerifyTreeMaturity,
+import {
+  LEAF_RUNNER_KINDS,
+  type BenchmarkNode,
+  type DomainVerifyTreePack,
+  type ExternalVerifyTreeTier,
+  type LeafBindingLifecycle,
+  type LeafRunnerKind,
+  type MetaInvariantSpec,
+  type VerifyTreeMaturity,
 } from "./types.ts";
 
 type FieldCheck = (value: unknown) => boolean;
@@ -32,10 +33,12 @@ const oneOf = (allowed: Record<string, true>): FieldCheck =>
 const strings = array(text);
 const lifecycle = oneOf({ active: true, pending_pr_reservation: true } satisfies Record<LeafBindingLifecycle, true>);
 const maturity = oneOf({ qualified_on_main: true, candidate_in_review: true, planned_gap: true } satisfies Record<VerifyTreeMaturity, true>);
-const runner = oneOf({
-  tsc: true, lean4: true, tla: true, cli_blackbox: true, pytest_release_invariant: true,
-  workbench_e2e: true, paired_microbench: true, out_of_tree_oracle: true,
-} satisfies Record<LeafRunnerKind, true>);
+const runner = oneOf(
+  Object.fromEntries(LEAF_RUNNER_KINDS.map((kind) => [kind, true])) as Record<
+    LeafRunnerKind,
+    true
+  >,
+);
 const metaInvariant = oneOf({ M1: true, M2: true, M3: true } satisfies Record<MetaInvariantSpec["id"], true>);
 const externalTier = oneOf({ L2_private_deep: true, L3_private_eval: true } satisfies Record<ExternalVerifyTreeTier, true>);
 const benchmarkTier = oneOf({ tier0_tier1_microbench: true, tier2_tier3_long_horizon_rsi: true } satisfies Record<BenchmarkNode["tier"], true>);

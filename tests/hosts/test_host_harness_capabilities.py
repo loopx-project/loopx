@@ -23,6 +23,7 @@ from loopx.hosts.capabilities import (
     HOST_HARNESS_CAPABILITIES_SCHEMA_VERSION,
     HOST_HARNESS_CAPABILITY_FLAG_VALUES,
     HOST_INTEGRATION_TIER_VALUES,
+    RUNTIME_HOST_ALIASES,
     HostCapabilitiesRegistry,
     HostHarnessCapabilities,
     HostHarnessCapabilityFlag,
@@ -52,6 +53,7 @@ def _load_ts_contract_snapshot() -> dict[str, object]:
         "  tiers: contract.HOST_INTEGRATION_TIERS,\n"
         "  flags: contract.HOST_HARNESS_CAPABILITY_FLAGS,\n"
         "  canonical: contract.listHostCapabilities(),\n"
+        "  aliases: Object.fromEntries(contract.RUNTIME_HOST_ALIASES),\n"
         "}));\n"
     )
     completed = subprocess.run(
@@ -103,6 +105,7 @@ def test_python_and_typescript_vocabulary_and_canonical_descriptors_match() -> N
 
     py_descriptors = [entry.to_dict() for entry in list_host_capabilities()]
     assert snapshot["canonical"] == py_descriptors
+    assert snapshot["aliases"] == dict(RUNTIME_HOST_ALIASES)
 
 
 def test_only_the_builtin_adapter_selects_the_ordinary_session_file(monkeypatch):

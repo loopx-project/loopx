@@ -5,7 +5,10 @@ import json
 from pathlib import Path
 
 import pytest
-from canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime
+from tests.control_plane.canonical_authority_fixture import (
+    initialize_canonical_authority,
+    managed_module_sqlite_runtime,
+)
 
 from loopx.capabilities.explore.research_evidence import (
     ResearchTransportCapacityError, _research_result, append_research_observation,
@@ -25,6 +28,12 @@ GOAL, AGENT = "research-history-fixture", "fixture-agent"
 HARNESS = {"enabled": True, "composition_mode": "explicit_only", "composition_scope_id": "scope-joint"}
 # Large enough that the unbounded Todo facts alone exceed the 2 MiB request.
 HISTORY = 20_000
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
+    with managed_module_sqlite_runtime(tmp_path_factory, prefix="research-history-capacity-"):
+        yield
 
 
 def observation(node: str) -> dict:
@@ -98,9 +107,8 @@ def complete(registry: Path, runtime: Path, todo_id: str, key: str, **fields) ->
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_retained_history_does_not_block_research_or_ordinary_closeout(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+    tmp_path: Path, provider: str,
 ) -> None:
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     try:
         state, runtime, registry = goal_fixture(tmp_path, HARNESS)
         log = explore_result_log_path(runtime, GOAL)
@@ -160,8 +168,7 @@ def test_retained_history_does_not_block_research_or_ordinary_closeout(
         restart_effect_runtime()
 
 
-def test_feature_off_closeout_never_reads_the_research_graph(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+def test_feature_off_closeout_never_reads_the_research_graph(tmp_path: Path) -> None:
     try:
         state, runtime, registry = goal_fixture(tmp_path, {**HARNESS, "composition_mode": "disabled"})
         log = explore_result_log_path(runtime, GOAL)
@@ -177,8 +184,7 @@ def test_feature_off_closeout_never_reads_the_research_graph(tmp_path: Path, mon
         restart_effect_runtime()
 
 
-def test_bounded_lineage_transport_preserves_the_typed_join(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+def test_bounded_lineage_transport_preserves_the_typed_join(tmp_path: Path) -> None:
     try:
         log = explore_result_log_path(tmp_path / "runtime", GOAL)
         gap = research_graph(log)
@@ -239,7 +245,6 @@ def test_original_client_capacity_refusal_is_not_an_invalid_graph(
             return original(method, params)
 
     monkeypatch.setattr(research_evidence, "effect_runtime_result", original_request_budget)
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     try:
         state, runtime, registry = goal_fixture(tmp_path, HARNESS)
         log = explore_result_log_path(runtime, GOAL)

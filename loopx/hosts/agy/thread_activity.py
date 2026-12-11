@@ -10,7 +10,7 @@ projecting private prompt/message text.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
@@ -20,6 +20,7 @@ import os
 from pathlib import Path
 import plistlib
 import sys
+import time
 from typing import Any, Literal, cast
 import urllib.error
 import urllib.request
@@ -44,6 +45,8 @@ ANTIGRAVITY_LAUNCH_AGENTS_DIR_ENV = "LOOPX_ANTIGRAVITY_LAUNCH_AGENTS_DIR"
 _TRANSCRIPT_TAIL_BYTES = 512 * 1024
 _EVIDENCE_TAIL_BYTES = 2 * 1024 * 1024
 _LS_PROBE_TIMEOUT_SECONDS = 1.5
+_WATCHDOG_PER_PROBE_TIMEOUT_SECONDS = 2.0
+_WATCHDOG_SCOPED_BUDGET_SECONDS = 2.0
 _HEARTBEAT_BOOTSTRAP_MARKER = "LoopX managed heartbeat bootstrap"
 _AGY_TURN_RECOVERY_FILENAME = "agy-inbox-turn.json"
 
@@ -693,6 +696,566 @@ def installed_antigravity_watchdogs(
             "state_dir": resolved_state_dir,
         }
     return placements
+
+
+def antigravity_resident_bind_flags(
+    host_surface: str | None,
+    *,
+    platform: str | None = None,
+) -> str:
+    """Return ``bind-agent-thread`` persistence flags for an Antigravity resident session."""
+    if host_surface not in ANTIGRAVITY_THREAD_HOST_SURFACES:
+        return ""
+    effective_platform = sys.platform if platform is None else platform
+    if effective_platform == "darwin":
+        return " --with-agy-hooks --with-agy-watchdog"
+    return " --with-agy-hooks"
+
+
+def inspect_antigravity_watchdog_states(
+    *,
+    launch_agents_dir: Path | None = None,
+    env: Mapping[str, str] | None = None,
+    user_home: Path | None = None,
+    platform: str | None = None,
+    target_keys: Collection[tuple[str, str, str]] | None = None,
+    per_probe_timeout_seconds: float = _WATCHDOG_PER_PROBE_TIMEOUT_SECONDS,
+    total_timeout_seconds: float | None = None,
+) -> dict[tuple[str, str, str], dict[str, Any]]:
+    """Project written ``com.loopx.agy-watchdog.*.plist`` files with bounded ``launchd`` load readback.
+
+    When ``target_keys`` is supplied, only matching ``(goal_id, agent_id, thread_id)`` plists are
+    probed via ``launchctl`` in the caller's target order so Goal-scoped start/heartbeat paths
+    never block on unrelated LaunchAgents. When ``total_timeout_seconds`` is supplied, probes share
+    one monotonic deadline and any remaining matched entries stay ``readback_unknown`` once the
+    budget expires.
+    """
+    from .launchd_watchdog import probe_launchd_agent_load_state
+
+    if target_keys is not None and len(target_keys) == 0:
+        return {}
+    effective_platform = sys.platform if platform is None else platform
+    watchdogs = installed_antigravity_watchdogs(
+        launch_agents_dir=launch_agents_dir,
+        env=env,
+        user_home=user_home,
+    )
+    if target_keys is None:
+        ordered_items = list(watchdogs.items())
+    else:
+        seen_targets: set[tuple[str, str, str]] = set()
+        ordered_items = []
+        for key in target_keys:
+            if key in seen_targets:
+                continue
+            seen_targets.add(key)
+            meta = watchdogs.get(key)
+            if meta is not None:
+                ordered_items.append((key, meta))
+
+    deadline = (
+        time.monotonic() + max(0.0, float(total_timeout_seconds))
+        if total_timeout_seconds is not None
+        else None
+    )
+    per_probe_cap = max(0.0, float(per_probe_timeout_seconds))
+    states: dict[tuple[str, str, str], dict[str, Any]] = {}
+    for key, meta in ordered_items:
+        probe_timeout = per_probe_cap
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                states[key] = {
+                    **meta,
+                    "written": True,
+                    "loaded": None,
+                    "load_state": "readback_unknown",
+                    "error_kind": "launchctl_timeout",
+                }
+                continue
+            probe_timeout = min(probe_timeout, remaining)
+        load_state, error_kind = probe_launchd_agent_load_state(
+            str(meta["label"]),
+            timeout_seconds=probe_timeout,
+            platform=effective_platform,
+            env=env,
+        )
+        loaded: bool | None = (
+            True
+            if load_state == "loaded"
+            else (False if load_state == "unloaded" else None)
+        )
+        states[key] = {
+            **meta,
+            "written": True,
+            "loaded": loaded,
+            "load_state": load_state,
+            "error_kind": error_kind,
+        }
+    return states
+
+
+def antigravity_thread_missing_launchd_watchdog(
+    *,
+    goal_id: str,
+    agent_id: str,
+    thread_id: str | None,
+    host_surface: str | None,
+    launch_agents_dir: Path | None = None,
+    env: Mapping[str, str] | None = None,
+    user_home: Path | None = None,
+    platform: str | None = None,
+    per_probe_timeout_seconds: float = _WATCHDOG_PER_PROBE_TIMEOUT_SECONDS,
+    total_timeout_seconds: float | None = _WATCHDOG_SCOPED_BUDGET_SECONDS,
+) -> bool:
+    """Return True when a bound macOS Antigravity thread lacks its plist or is confirmed unloaded in launchd."""
+    effective_platform = sys.platform if platform is None else platform
+    if effective_platform != "darwin" or host_surface not in ANTIGRAVITY_THREAD_HOST_SURFACES:
+        return False
+    normalized_thread = normalize_thread_id(thread_id)
+    if not goal_id.strip() or not agent_id.strip() or not normalized_thread:
+        return False
+    target_key = (goal_id.strip(), agent_id.strip(), normalized_thread)
+    states = inspect_antigravity_watchdog_states(
+        launch_agents_dir=launch_agents_dir,
+        env=env,
+        user_home=user_home,
+        platform=effective_platform,
+        target_keys=(target_key,),
+        per_probe_timeout_seconds=per_probe_timeout_seconds,
+        total_timeout_seconds=total_timeout_seconds,
+    )
+    entry = states.get(target_key)
+    if entry is None:
+        return True
+    return entry.get("load_state") == "unloaded"
+
+
+def render_goal_start_bind_thread_command(
+    *,
+    cli_bin: str,
+    identity_runtime_root: str | None,
+    goal_id: str,
+    thread_id: str | None,
+    host_surface: str | None,
+    agent_id: object,
+    binding_status: object,
+) -> str | None:
+    """Render ``goal_start_bind_thread`` when unbound or missing a macOS ``agy-watchdog`` plist."""
+    from ...project_prompt import render_cli_command_prefix, shell_arg_for_host
+
+    if not thread_id or not agent_id or not host_surface:
+        return None
+    agent_text = str(agent_id)
+    needs_bind = binding_status == "missing" or (
+        binding_status == "bound"
+        and antigravity_thread_missing_launchd_watchdog(
+            goal_id=goal_id,
+            agent_id=agent_text,
+            thread_id=thread_id,
+            host_surface=host_surface,
+        )
+    )
+    if not needs_bind:
+        return None
+    flags = antigravity_resident_bind_flags(host_surface)
+    return (
+        f"{render_cli_command_prefix(cli_bin=cli_bin, runtime_root=identity_runtime_root)} "
+        f"bind-agent-thread --goal-id {shell_arg_for_host(goal_id)} "
+        f"--thread-id {shell_arg_for_host(thread_id)} --host-surface {shell_arg_for_host(host_surface)} "
+        f"--agent-id {shell_arg_for_host(agent_text)}{flags} --execute"
+    )
+
+
+def build_goal_start_bind_thread_steps(bind_command: object) -> list[dict[str, Any]]:
+    """Build the ``bind_thread_identity`` ordered step and its required readback contract."""
+    if not isinstance(bind_command, str) or not bind_command:
+        return []
+    required_result: dict[str, Any] = {
+        "ok": True,
+        "global_sync": {"ok": True},
+        "registration_readback": {"verified": True},
+    }
+    if "--with-agy-watchdog" in bind_command:
+        required_result["antigravity_watchdog"] = {"ok": True}
+    return [
+        {
+            "id": "bind_thread_identity",
+            "kind": "identity_mutation",
+            "command": bind_command,
+            "purpose": "bind thread; verify readback before Todo writeback",
+            "must_stop_on_failure": True,
+            "result_contract": {
+                "schema_version": "loopx_thread_agent_binding_continuation_v0",
+                "required_result": required_result,
+            },
+        }
+    ]
+
+
+def _build_missing_watchdog_record(
+    *,
+    goal_id: str,
+    agent_id: str,
+    conversation_id: str,
+    host_surface: str = "agy",
+    cli_bin: str = "loopx",
+    runtime_root: str | None = None,
+    written: bool = False,
+    loaded: bool | None = False,
+    load_state: str = "missing",
+    error_kind: str | None = None,
+    expected_label: str | None = None,
+) -> dict[str, Any]:
+    import shlex
+
+    from .launchd_watchdog import default_launchd_label
+
+    resolved_label = expected_label or default_launchd_label(goal_id, agent_id, conversation_id)
+    prefix_parts = [shlex.quote(cli_bin or "loopx")]
+    if runtime_root:
+        prefix_parts.extend(["--runtime-root", shlex.quote(runtime_root)])
+    prefix = " ".join(prefix_parts)
+    repair_cmd = (
+        f"{prefix} bind-agent-thread"
+        f" --goal-id {shlex.quote(goal_id)}"
+        f" --thread-id {shlex.quote(conversation_id)}"
+        f" --host-surface {shlex.quote(host_surface)}"
+        f" --agent-id {shlex.quote(agent_id)}"
+        " --with-agy-hooks --with-agy-watchdog --execute"
+    )
+    record: dict[str, Any] = {
+        "goal_id": goal_id,
+        "agent_id": agent_id,
+        "conversation_id": conversation_id,
+        "host_surface": host_surface,
+        "expected_label": resolved_label,
+        "written": written,
+        "loaded": loaded,
+        "load_state": load_state,
+        "repair_command": repair_cmd,
+    }
+    if error_kind:
+        record["error_kind"] = error_kind
+    return record
+
+
+def inspect_goal_antigravity_watchdog_health(
+    registry_goal: Mapping[str, Any] | None,
+    *,
+    goal_id: str,
+    agent_id: str | None = None,
+    preferred_thread_id: str | None = None,
+    cli_bin: str = "loopx",
+    runtime_root: str | None = None,
+    launch_agents_dir: Path | None = None,
+    env: Mapping[str, str] | None = None,
+    user_home: Path | None = None,
+    platform: str | None = None,
+    per_probe_timeout_seconds: float = _WATCHDOG_PER_PROBE_TIMEOUT_SECONDS,
+    total_timeout_seconds: float | None = _WATCHDOG_SCOPED_BUDGET_SECONDS,
+) -> dict[str, list[dict[str, Any]]]:
+    """Classify bound macOS Antigravity sessions into missing/unloaded vs readback_unknown."""
+    effective_platform = sys.platform if platform is None else platform
+    if effective_platform != "darwin" or not isinstance(registry_goal, Mapping):
+        return {"missing": [], "unknown": []}
+    coordination = registry_goal.get("coordination")
+    if not isinstance(coordination, Mapping):
+        return {"missing": [], "unknown": []}
+    raw_bindings = coordination.get("thread_agent_bindings")
+    if not isinstance(raw_bindings, list):
+        return {"missing": [], "unknown": []}
+
+    normalized_preferred = normalize_thread_id(preferred_thread_id)
+    matched_bindings: list[tuple[tuple[str, str, str], str, str, str]] = []
+    seen: set[tuple[str, str, str]] = set()
+    for raw in raw_bindings:
+        if not isinstance(raw, Mapping):
+            continue
+        surface = str(raw.get("host_surface") or "").strip()
+        if surface not in ANTIGRAVITY_THREAD_HOST_SURFACES:
+            continue
+        bound_agent = str(raw.get("agent_id") or "").strip()
+        bound_thread = normalize_thread_id(raw.get("thread_id"))
+        if not bound_agent or not bound_thread:
+            continue
+        if agent_id is not None and bound_agent != agent_id:
+            continue
+        key = (goal_id, bound_agent, bound_thread)
+        if key in seen:
+            continue
+        seen.add(key)
+        matched_bindings.append((key, bound_agent, bound_thread, surface))
+
+    if not matched_bindings:
+        return {"missing": [], "unknown": []}
+
+    ordered_target_keys = sorted(
+        (item[0] for item in matched_bindings),
+        key=lambda k: 0 if normalized_preferred and k[2] == normalized_preferred else 1,
+    )
+    states = inspect_antigravity_watchdog_states(
+        launch_agents_dir=launch_agents_dir,
+        env=env,
+        user_home=user_home,
+        platform=effective_platform,
+        target_keys=ordered_target_keys,
+        per_probe_timeout_seconds=per_probe_timeout_seconds,
+        total_timeout_seconds=total_timeout_seconds,
+    )
+    missing: list[dict[str, Any]] = []
+    unknown: list[dict[str, Any]] = []
+    for key, bound_agent, bound_thread, surface in matched_bindings:
+        entry = states.get(key)
+        if entry is None:
+            missing.append(
+                _build_missing_watchdog_record(
+                    goal_id=goal_id,
+                    agent_id=bound_agent,
+                    conversation_id=bound_thread,
+                    host_surface=surface,
+                    cli_bin=cli_bin,
+                    runtime_root=runtime_root,
+                    written=False,
+                    loaded=False,
+                    load_state="missing",
+                )
+            )
+        elif entry.get("load_state") == "unloaded":
+            missing.append(
+                _build_missing_watchdog_record(
+                    goal_id=goal_id,
+                    agent_id=bound_agent,
+                    conversation_id=bound_thread,
+                    host_surface=surface,
+                    cli_bin=cli_bin,
+                    runtime_root=runtime_root,
+                    written=True,
+                    loaded=False,
+                    load_state="unloaded",
+                    error_kind=cast(str | None, entry.get("error_kind")),
+                    expected_label=str(entry.get("label") or ""),
+                )
+            )
+        elif entry.get("load_state") == "readback_unknown":
+            unknown.append(
+                _build_missing_watchdog_record(
+                    goal_id=goal_id,
+                    agent_id=bound_agent,
+                    conversation_id=bound_thread,
+                    host_surface=surface,
+                    cli_bin=cli_bin,
+                    runtime_root=runtime_root,
+                    written=True,
+                    loaded=None,
+                    load_state="readback_unknown",
+                    error_kind=cast(str | None, entry.get("error_kind")),
+                    expected_label=str(entry.get("label") or ""),
+                )
+            )
+    if normalized_preferred:
+        preferred_missing = [m for m in missing if m["conversation_id"] == normalized_preferred]
+        preferred_unknown = [u for u in unknown if u["conversation_id"] == normalized_preferred]
+        if preferred_missing or preferred_unknown:
+            return {"missing": preferred_missing, "unknown": preferred_unknown}
+    return {"missing": missing, "unknown": unknown}
+
+
+def resolve_missing_antigravity_watchdogs_for_goal(
+    registry_goal: Mapping[str, Any] | None,
+    *,
+    goal_id: str,
+    agent_id: str | None = None,
+    preferred_thread_id: str | None = None,
+    cli_bin: str = "loopx",
+    runtime_root: str | None = None,
+    launch_agents_dir: Path | None = None,
+    env: Mapping[str, str] | None = None,
+    user_home: Path | None = None,
+    platform: str | None = None,
+) -> list[dict[str, Any]]:
+    """Return bound macOS Antigravity sessions missing their plist or confirmed unloaded in launchd."""
+    return inspect_goal_antigravity_watchdog_health(
+        registry_goal,
+        goal_id=goal_id,
+        agent_id=agent_id,
+        preferred_thread_id=preferred_thread_id,
+        cli_bin=cli_bin,
+        runtime_root=runtime_root,
+        launch_agents_dir=launch_agents_dir,
+        env=env,
+        user_home=user_home,
+        platform=platform,
+    )["missing"]
+
+
+def _inspect_hooks_antigravity_watchdogs(
+    hooks_config_path: Path,
+    *,
+    cli_bin: str = "loopx",
+    launch_agents_dir: Path | None = None,
+    env: Mapping[str, str] | None = None,
+    user_home: Path | None = None,
+    platform: str | None = None,
+    watchdog_states: Mapping[tuple[str, str, str], Mapping[str, Any]] | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    import shlex
+
+    from .hooks_sync import _PLACEHOLDER_CONVERSATION_ID, is_loopx_managed_hooks_entry
+
+    effective_platform = sys.platform if platform is None else platform
+    if effective_platform != "darwin" or not hooks_config_path.is_file() or hooks_config_path.is_symlink():
+        return [], []
+    try:
+        raw = json.loads(hooks_config_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return [], []
+    if not isinstance(raw, Mapping):
+        return [], []
+    loopx_entry = raw.get("loopx")
+    if not is_loopx_managed_hooks_entry(loopx_entry):
+        return [], []
+
+    hook_entries: list[tuple[tuple[str, str, str], str, str, str, str, str | None]] = []
+    seen: set[tuple[str, str, str]] = set()
+    for hook in cast(dict[str, Any], loopx_entry).get("Stop", []):
+        if not isinstance(hook, Mapping):
+            continue
+        command = str(hook.get("command") or "").strip()
+        if not command:
+            continue
+        try:
+            tokens = shlex.split(command)
+        except ValueError:
+            continue
+        goal_id = _extract_flag(tokens, "--goal-id")
+        agent_id = _extract_flag(tokens, "--agent-id")
+        conv_id = _extract_flag(tokens, "--conversation-id")
+        if (
+            not goal_id
+            or not agent_id
+            or not conv_id
+            or conv_id == _PLACEHOLDER_CONVERSATION_ID
+        ):
+            continue
+        key = (goal_id, agent_id, conv_id)
+        if key in seen:
+            continue
+        seen.add(key)
+        hook_cli_bin = _extract_flag(tokens, "--cli-bin") or cli_bin
+        hook_runtime_root = _extract_flag(tokens, "--runtime-root")
+        hook_entries.append((key, goal_id, agent_id, conv_id, hook_cli_bin, hook_runtime_root))
+
+    if not hook_entries:
+        return [], []
+
+    states = (
+        watchdog_states
+        if watchdog_states is not None
+        else inspect_antigravity_watchdog_states(
+            launch_agents_dir=launch_agents_dir,
+            env=env,
+            user_home=user_home,
+            platform=effective_platform,
+            target_keys=[item[0] for item in hook_entries],
+            total_timeout_seconds=_WATCHDOG_SCOPED_BUDGET_SECONDS,
+        )
+    )
+    missing: list[dict[str, Any]] = []
+    unknown: list[dict[str, Any]] = []
+    for key, goal_id, agent_id, conv_id, hook_cli_bin, hook_runtime_root in hook_entries:
+        entry = states.get(key)
+        if entry is None:
+            missing.append(
+                _build_missing_watchdog_record(
+                    goal_id=goal_id,
+                    agent_id=agent_id,
+                    conversation_id=conv_id,
+                    host_surface="agy",
+                    cli_bin=hook_cli_bin,
+                    runtime_root=hook_runtime_root,
+                    written=False,
+                    loaded=False,
+                    load_state="missing",
+                )
+            )
+        elif entry.get("load_state") == "unloaded":
+            missing.append(
+                _build_missing_watchdog_record(
+                    goal_id=goal_id,
+                    agent_id=agent_id,
+                    conversation_id=conv_id,
+                    host_surface="agy",
+                    cli_bin=hook_cli_bin,
+                    runtime_root=hook_runtime_root,
+                    written=True,
+                    loaded=False,
+                    load_state="unloaded",
+                    error_kind=cast(str | None, entry.get("error_kind")),
+                    expected_label=str(entry.get("label") or ""),
+                )
+            )
+        elif entry.get("load_state") == "readback_unknown":
+            unknown.append(
+                _build_missing_watchdog_record(
+                    goal_id=goal_id,
+                    agent_id=agent_id,
+                    conversation_id=conv_id,
+                    host_surface="agy",
+                    cli_bin=hook_cli_bin,
+                    runtime_root=hook_runtime_root,
+                    written=True,
+                    loaded=None,
+                    load_state="readback_unknown",
+                    error_kind=cast(str | None, entry.get("error_kind")),
+                    expected_label=str(entry.get("label") or ""),
+                )
+            )
+    return missing, unknown
+
+
+def inspect_hooks_missing_antigravity_watchdogs(
+    hooks_config_path: Path,
+    *,
+    cli_bin: str = "loopx",
+    launch_agents_dir: Path | None = None,
+    env: Mapping[str, str] | None = None,
+    user_home: Path | None = None,
+    platform: str | None = None,
+    watchdog_states: Mapping[tuple[str, str, str], Mapping[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """Inspect ``hooks.json`` bound ``Stop`` entries for missing or confirmed-unloaded ``agy-watchdog`` services."""
+    return _inspect_hooks_antigravity_watchdogs(
+        hooks_config_path,
+        cli_bin=cli_bin,
+        launch_agents_dir=launch_agents_dir,
+        env=env,
+        user_home=user_home,
+        platform=platform,
+        watchdog_states=watchdog_states,
+    )[0]
+
+
+def inspect_hooks_unknown_antigravity_watchdogs(
+    hooks_config_path: Path,
+    *,
+    cli_bin: str = "loopx",
+    launch_agents_dir: Path | None = None,
+    env: Mapping[str, str] | None = None,
+    user_home: Path | None = None,
+    platform: str | None = None,
+    watchdog_states: Mapping[tuple[str, str, str], Mapping[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """Inspect ``hooks.json`` bound ``Stop`` entries whose ``launchctl`` load readback was inconclusive."""
+    return _inspect_hooks_antigravity_watchdogs(
+        hooks_config_path,
+        cli_bin=cli_bin,
+        launch_agents_dir=launch_agents_dir,
+        env=env,
+        user_home=user_home,
+        platform=platform,
+        watchdog_states=watchdog_states,
+    )[1]
 
 
 def antigravity_delivery_expectations(

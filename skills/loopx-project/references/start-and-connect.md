@@ -49,8 +49,9 @@ session). TraeX CLI also reads `TRAECLI_THREAD_ID`, with its own
 `traex-cli` binding scope; it never reuses a `trae_app` binding merely because
 the opaque thread id matches. Other hosts that expose a stable opaque thread id should
 pass it as `--thread-id <HOST_THREAD_ID>` on every `/loopx`
-invocation (and Antigravity fixed sessions may pass `--with-agy-hooks` on
-`bind-agent-thread` to sync bound `Stop` recovery in `~/.gemini/config/hooks.json`).
+invocation (and Antigravity fixed sessions pass `--with-agy-hooks --with-agy-watchdog`
+on macOS, or `--with-agy-hooks` elsewhere, on `bind-agent-thread` to sync bound `Stop`
+recovery in `~/.gemini/config/hooks.json` and the per-session macOS LaunchAgent watchdog).
 If that thread is already bound, reuse the returned
 `--agent-id <REGISTERED_AGENT_ID>` on start, heartbeat, quota, refresh-state,
 and Todo commands. Include `--agent-id <REGISTERED_AGENT_ID>` only when the

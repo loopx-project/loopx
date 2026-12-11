@@ -5,7 +5,7 @@ if (process.argv.includes('--version')) { process.stdout.write('fixture 1.2.3\n'
 import { personalFixture } from './personal.mjs';
 import { coordinationFixture } from './coordination.mjs';
 import { contextReaderFixture } from './context-reader.mjs';
-import { existsSync, appendFileSync, readFileSync, watchFile, unwatchFile } from 'node:fs';
+import { existsSync, appendFileSync, readFileSync, writeFileSync, watchFile, unwatchFile } from 'node:fs';
 import { basename } from 'node:path';
 import { createInterface } from 'node:readline';
 
@@ -236,8 +236,8 @@ rl.on('line', (line) => {
         else complete();
       }, Number(process.env.FAKE_COMPACT_DELAY ?? 20));
       return;
-    case 'get_session_stats':
-      return reply({
+    case 'get_session_stats': {
+      const answer = () => reply({
         sessionId,
         userMessages: 2,
         assistantMessages: 2,
@@ -246,6 +246,9 @@ rl.on('line', (line) => {
         cost: 0.02,
         contextUsage: { tokens: contextUnknown ? null : 1200, contextWindow: 200000, percent: contextUnknown ? null : 0.6 },
       });
+      const delay = Number(process.env.FAKE_PI_STATS_DELAY_MS);
+      return delay ? setTimeout(answer, delay) : answer();
+    }
     case 'clone':
       if (sessionId === 'uncloneable') return reply({ cancelled: true });
       sessionId = `${sessionId}-clone`;
@@ -255,11 +258,13 @@ rl.on('line', (line) => {
         const delay = Number(process.env.FAKE_PI_FORK_DELAY_MS);
         return delay ? setTimeout(answer, delay) : answer();
       }
-    case 'get_state':
+    case 'get_state': {
+      const extra = process.env.FAKE_PI_SESSION_FILE ? { sessionFile: process.env.FAKE_PI_SESSION_FILE } : {};
       if (++stateReads > 1 && process.env.FAKE_PI_IMAGE_CHECK_DELAY_MS) {
-        return setTimeout(() => reply({ sessionId, isStreaming: running, model: currentModel }), Number(process.env.FAKE_PI_IMAGE_CHECK_DELAY_MS));
+        return setTimeout(() => reply({ sessionId, isStreaming: running, model: currentModel, ...extra }), Number(process.env.FAKE_PI_IMAGE_CHECK_DELAY_MS));
       }
-      return reply({ sessionId, isStreaming: running, model: currentModel });
+      return reply({ sessionId, isStreaming: running, model: currentModel, ...extra });
+    }
     case 'prompt': {
       if (process.env.FAKE_PI_INBOUND_RECEIPTS && (cmd.message.includes('<loopx-context kind="lark-signals">') || cmd.message.includes('<loochat-lark-signals>'))) {
         const lines = cmd.message.split('\n').filter(line => line.startsWith('{"summary":'));
@@ -283,6 +288,49 @@ rl.on('line', (line) => {
       const askBody = cmd.message
         .replace(/<loopx-context kind="(?:fork-anchor|forks)">[\s\S]*?<\/loopx-context>/g, '')
         .replace(/<loochat-(?:fork-anchor|forks)>[\s\S]*?<\/loochat-(?:fork-anchor|forks)>/g, '');
+      if (cmd.message === '/handled-noop') {
+        return reply({ disposition: 'handled' });
+      }
+      if (cmd.message === '/handled-followup' || cmd.message === '/loopx resume') {
+        if (cmd.message === '/loopx resume' && process.env.FAKE_PI_BRIDGE_FILE && existsSync(process.env.FAKE_PI_BRIDGE_FILE)) {
+          const bridge = JSON.parse(readFileSync(process.env.FAKE_PI_BRIDGE_FILE, 'utf8'));
+          writeFileSync(process.env.FAKE_PI_BRIDGE_FILE, JSON.stringify({ ...bridge, autoResume: true, pauseReason: '' }, null, 2));
+        }
+        running = true;
+        reply({ disposition: 'handled' });
+        setTimeout(() => {
+          out({ type: 'agent_start' });
+          out({ type: 'message_start', message: { role: 'assistant', timestamp: Date.now() } });
+          out({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', contentIndex: 0, delta: cmd.message === '/loopx resume' ? 'loopx resumed' : 'extension follow-up reply' } });
+          running = false;
+          out({ type: 'agent_settled', aborted: false });
+        }, 20);
+        return;
+      }
+      if (cmd.message === '/loopx pause') {
+        if (process.env.FAKE_PI_BRIDGE_FILE && existsSync(process.env.FAKE_PI_BRIDGE_FILE)) {
+          const bridge = JSON.parse(readFileSync(process.env.FAKE_PI_BRIDGE_FILE, 'utf8'));
+          writeFileSync(process.env.FAKE_PI_BRIDGE_FILE, JSON.stringify({ ...bridge, autoResume: false, pauseReason: 'user_prompt' }, null, 2));
+        }
+        return reply({ disposition: 'handled' });
+      }
+      if (askBody.trim().endsWith('trigger-bg-turn')) {
+        running = true;
+        reply({ disposition: 'started' });
+        out({ type: 'agent_start' });
+        out({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', contentIndex: 0, delta: 'initial turn done' } });
+        running = false;
+        out({ type: 'agent_settled', aborted: false });
+        setTimeout(() => {
+          running = true;
+          out({ type: 'agent_start' });
+          out({ type: 'message_start', message: { role: 'assistant', timestamp: Date.now() } });
+          out({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', contentIndex: 0, delta: 'background auto-continuation update' } });
+          running = false;
+          out({ type: 'agent_settled', aborted: false });
+        }, 25);
+        return;
+      }
       if (cmd.message.startsWith('auto-compact')) {
         reply({ disposition: 'started' });
         const prefix = cmd.message.includes('legacy') ? 'auto_' : '';

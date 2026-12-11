@@ -1374,14 +1374,32 @@ def test_unprepared_turn_does_not_become_admitted_after_deferral(tmp_path, provi
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 @pytest.mark.parametrize("recover_execution", [False, True])
-def test_claim_required_turn_settles_after_its_own_completion(tmp_path, provider, recover_execution):
+@pytest.mark.parametrize("previous_lease", [False, True])
+def test_claim_required_turn_settles_after_its_own_completion(tmp_path, provider, recover_execution, previous_lease):
     project, runtime, registry, _, _ = _source(
         tmp_path, provider=provider, handoff_mode="hard_lease",
         extra=f"claimed_by={cli.AGENT_ID}",
     )
+    scope = ("--goal-id", cli.GOAL_ID, "--todo-id", cli.TODO_ID, "--agent-id", cli.AGENT_ID)
+    expected_epoch = 1
+    if previous_lease:
+        code, claim = cli._run_cli(registry, runtime, "todo", "claim", *scope,
+                                   "--claimed-by", cli.AGENT_ID, cwd=project)
+        assert code == 0 and claim["ok"], claim
+        lease_scope = ("--goal-id", cli.GOAL_ID, "--todo-id", cli.TODO_ID)
+        code, inspected = cli._run_cli(registry, runtime, "task-lease", "inspect", *lease_scope, cwd=project)
+        assert code == 0 and inspected["active"], inspected
+        lease = inspected["lease"]
+        code, released = cli._run_cli(
+            registry, runtime, "task-lease", "release", *lease_scope,
+            "--owner", cli.AGENT_ID, "--idempotency-key", lease["idempotency_key"],
+            "--expected-version", str(lease["version"]), cwd=project,
+        )
+        assert code == 0 and released["released"], released
+        expected_epoch = lease["lease_epoch"] + 1
     code, pending = _guard(project, runtime, registry)
     assert code == 0 and pending["execution_preparation"]["state"] == "claim_required", pending
-    scope = ("--goal-id", cli.GOAL_ID, "--todo-id", cli.TODO_ID, "--agent-id", cli.AGENT_ID)
+    assert pending["execution_preparation"]["claim_lease_epoch"] == expected_epoch
     if recover_execution:
         execution = ("--recover-execution",)
     else:
@@ -1397,6 +1415,7 @@ def test_claim_required_turn_settles_after_its_own_completion(tmp_path, provider
     readback = read_heartbeat_settlement(runtime, goal_id=cli.GOAL_ID, agent_id=cli.AGENT_ID,
         todo_id=cli.TODO_ID, turn_instance_id=cli.TURN_ID, registry_path=registry)
     assert readback is not None and readback.prepared_lease_required and readback.prepared_lease is None
+    assert readback.claim_lease_epoch == expected_epoch
 
     closeout = ("--settle-turn", "--settlement-receipt")
     code, settled = _refresh(project, runtime, registry, *closeout)
@@ -1408,6 +1427,111 @@ def test_claim_required_turn_settles_after_its_own_completion(tmp_path, provider
     assert cli._spend_run_count(runtime) == 1
     code, after = _guard(project, runtime, registry)
     assert code == 0 and after.get("effective_action") != "unsettled_host_turn_recovery", after
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_legacy_claim_required_second_generation_turn_settles_without_claim_lease_epoch(tmp_path, provider):
+    project, runtime, registry, _, _ = _source(
+        tmp_path, provider=provider, handoff_mode="hard_lease",
+        extra=f"claimed_by={cli.AGENT_ID}",
+    )
+    scope = ("--goal-id", cli.GOAL_ID, "--todo-id", cli.TODO_ID, "--agent-id", cli.AGENT_ID)
+    code, claim = cli._run_cli(registry, runtime, "todo", "claim", *scope,
+                               "--claimed-by", cli.AGENT_ID, cwd=project)
+    assert code == 0 and claim["ok"], claim
+    lease_scope = ("--goal-id", cli.GOAL_ID, "--todo-id", cli.TODO_ID)
+    code, inspected = cli._run_cli(registry, runtime, "task-lease", "inspect", *lease_scope, cwd=project)
+    assert code == 0 and inspected["active"], inspected
+    lease = inspected["lease"]
+    code, released = cli._run_cli(
+        registry, runtime, "task-lease", "release", *lease_scope,
+        "--owner", cli.AGENT_ID, "--idempotency-key", lease["idempotency_key"],
+        "--expected-version", str(lease["version"]), cwd=project,
+    )
+    assert code == 0 and released["released"], released
+
+    code, pending = _guard(project, runtime, registry)
+    assert code == 0 and pending["execution_preparation"]["state"] == "claim_required", pending
+    assert pending["execution_preparation"]["claim_lease_epoch"] == lease["lease_epoch"] + 1
+    code, second_claim = cli._run_cli(registry, runtime, "todo", "claim", *scope,
+                                      "--claimed-by", cli.AGENT_ID, cwd=project)
+    assert code == 0 and second_claim["ok"], second_claim
+    code, completed = cli._run_cli(registry, runtime, "todo", "complete", *scope,
+                                   "--turn-instance-id", cli.TURN_ID,
+                                   "--claim-operation-id", second_claim["claim_operation_id"],
+                                   "--evidence", "evidence:fixture-complete", cwd=project)
+    assert code == 0 and completed["ok"], completed
+
+    # Simulate an older runtime admission receipt without claim_lease_epoch in the
+    # goal rollout log (rollout-event-log.jsonl backs both file and sqlite providers).
+    log_path = rollout_event_log_path(runtime, cli.GOAL_ID)
+    rows = [json.loads(line) for line in log_path.read_bytes().splitlines() if line.strip()]
+    stripped = 0
+    for row in rows:
+        if row.get("event_kind") == "quota_should_run" and isinstance(row.get("details"), dict):
+            if "claim_lease_epoch" in row["details"]:
+                del row["details"]["claim_lease_epoch"]
+                stripped += 1
+    assert stripped == 1
+    log_path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+
+    readback = read_heartbeat_settlement(runtime, goal_id=cli.GOAL_ID, agent_id=cli.AGENT_ID,
+        todo_id=cli.TODO_ID, turn_instance_id=cli.TURN_ID, registry_path=registry)
+    assert readback is not None and readback.prepared_lease_required and readback.prepared_lease is None
+    assert readback.claim_lease_epoch is None and readback.legacy_claim_only_admission is True
+
+    code, recovery = _guard(project, runtime, registry)
+    assert code == 0 and recovery["effective_action"] == "unsettled_host_turn_recovery", recovery
+
+    closeout = ("--settle-turn", "--settlement-receipt")
+    code, settled = _refresh(project, runtime, registry, *closeout)
+    assert code == 0 and settled["settlement_result"]["ok"], settled
+    assert settled["settlement_progress"]["state"] == "settled"
+    code, replay = _refresh(project, runtime, registry, *closeout)
+    assert code == 0 and replay["idempotent_replay"] and not replay["appended"], replay
+    assert cli._classification_count(runtime, "validated_progress") == 1
+    assert cli._spend_run_count(runtime) == 1
+    code, after = _guard(project, runtime, registry)
+    assert code == 0 and after.get("effective_action") != "unsettled_host_turn_recovery", after
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_claim_required_turn_rejects_later_lease_generation(tmp_path, provider):
+    project, runtime, registry, _, _ = _source(
+        tmp_path, provider=provider, handoff_mode="hard_lease",
+        extra=f"claimed_by={cli.AGENT_ID}",
+    )
+    code, pending = _guard(project, runtime, registry)
+    assert code == 0 and pending["execution_preparation"]["state"] == "claim_required", pending
+    assert pending["execution_preparation"]["claim_lease_epoch"] == 1
+    scope = ("--goal-id", cli.GOAL_ID, "--todo-id", cli.TODO_ID, "--agent-id", cli.AGENT_ID)
+    code, claim = cli._run_cli(registry, runtime, "todo", "claim", *scope,
+                               "--claimed-by", cli.AGENT_ID, cwd=project)
+    assert code == 0 and claim["ok"], claim
+    lease_scope = ("--goal-id", cli.GOAL_ID, "--todo-id", cli.TODO_ID)
+    code, inspected = cli._run_cli(registry, runtime, "task-lease", "inspect", *lease_scope, cwd=project)
+    assert code == 0 and inspected["active"], inspected
+    lease = inspected["lease"]
+    code, released = cli._run_cli(
+        registry, runtime, "task-lease", "release", *lease_scope,
+        "--owner", cli.AGENT_ID, "--idempotency-key", lease["idempotency_key"],
+        "--expected-version", str(lease["version"]), cwd=project,
+    )
+    assert code == 0 and released["released"], released
+
+    code, second_claim = cli._run_cli(registry, runtime, "todo", "claim", *scope,
+                                      "--claimed-by", cli.AGENT_ID, cwd=project)
+    assert code == 0 and second_claim["ok"], second_claim
+    code, completed = cli._run_cli(registry, runtime, "todo", "complete", *scope,
+                                   "--turn-instance-id", cli.TURN_ID,
+                                   "--claim-operation-id", second_claim["claim_operation_id"],
+                                   "--evidence", "evidence:fixture-complete", cwd=project)
+    assert code == 0 and completed["ok"], completed
+
+    code, denied = _refresh(project, runtime, registry, "--settle-turn", "--settlement-receipt")
+    assert code == 1 and denied["error_code"] == "refresh_task_lease_unavailable", denied
+    assert not denied["appended"]
+    assert cli._spend_run_count(runtime) == 0
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
@@ -1710,3 +1834,146 @@ def test_default_refresh_spend_conflict_recovers_across_profiles_and_remote_wait
 
     code, next_turn = _guard(project, runtime, registry, turn_id=f"{cli.TURN_ID}-next")
     assert code == 0 and next_turn["effective_action"] != "unsettled_host_turn_recovery", next_turn
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("claim_before_writeback", [False, True])
+def test_hard_lease_control_plane_self_repair_turn_settles_without_prepared_lease(
+    tmp_path, provider, claim_before_writeback,
+):
+    project, runtime, registry = cli._write_fixture(tmp_path)
+    reg_data = json.loads(registry.read_text(encoding="utf-8"))
+    goal = reg_data["goals"][0]
+    goal.setdefault("coordination", {})["registered_agents"] = [cli.AGENT_ID]
+    goal["control_plane"] = {
+        "self_repair": {
+            "enabled": True,
+            "allow_health_blocker_repair": True,
+            "allow_waiting_projection_repair": True,
+        }
+    }
+    registry.write_text(json.dumps(reg_data, indent=2), encoding="utf-8")
+    (project / "README.md").write_text("# Fixture\n", encoding="utf-8")
+
+    state_path = project / goal["state_file"]
+    prefix = (
+        state_path.read_text(encoding="utf-8").split("## Agent Todo")[0]
+        + "## User Todo / Owner Review Reading Queue\n\n"
+        + "- [ ] User reminder bound to a not-yet-registered peer.\n"
+        + "  <!-- loopx:todo todo_id=todo_bad_user_01 role=user status=open "
+        + "task_class=user_action bound_agent=missing-peer -->\n\n"
+        + "## Agent Todo\n\n"
+    )
+    rows = (
+        f"- [ ] [P1] Validate {cli.TODO_ID}.\n"
+        f"  <!-- loopx:todo todo_id={cli.TODO_ID} status=open "
+        f"task_class=advancement_task action_kind=validate claimed_by={cli.AGENT_ID} -->\n"
+    )
+    state_path.write_text(prefix + rows, encoding="utf-8")
+    fields = parse_active_state_todos(state_path.read_text(encoding="utf-8"), goal=goal, item_limit=None)
+    initialize_canonical_authority(
+        runtime, cli.GOAL_ID,
+        build_todo_runtime_shadow_projection(
+            goal_id=cli.GOAL_ID,
+            todos=fields["agent_todos"]["items"] + fields.get("user_todos", {}).get("items", []),
+            handoff_mode="hard_lease",
+        ),
+        state_path=state_path, provider=provider,
+    )
+
+    code, repair_guard = cli._run_cli(
+        registry, runtime, "quota", "should-run", "--codex-app",
+        "--goal-id", cli.GOAL_ID, "--agent-id", cli.AGENT_ID,
+        "--turn-instance-id", cli.TURN_ID, cwd=project,
+    )
+    assert code == 0, repair_guard
+    assert repair_guard["decision"] == "self_repair", repair_guard
+    assert repair_guard["effective_action"] == "control_plane_health_repair", repair_guard
+    assert "execution_preparation" not in repair_guard
+    assert repair_guard["selected_todo"]["todo_id"] == cli.TODO_ID
+
+    if claim_before_writeback:
+        c_code, claimed = cli._run_cli(
+            registry, runtime, "todo", "claim",
+            "--goal-id", cli.GOAL_ID, "--todo-id", cli.TODO_ID,
+            "--agent-id", cli.AGENT_ID, "--claimed-by", cli.AGENT_ID, cwd=project,
+        )
+        assert c_code == 0 and claimed["ok"], claimed
+
+    goal["coordination"]["registered_agents"] = [cli.AGENT_ID, "missing-peer"]
+    registry.write_text(json.dumps(reg_data, indent=2), encoding="utf-8")
+
+    readback = read_heartbeat_settlement(
+        runtime, goal_id=cli.GOAL_ID, agent_id=cli.AGENT_ID,
+        todo_id=cli.TODO_ID, turn_instance_id=cli.TURN_ID, registry_path=registry,
+    )
+    assert readback is not None and readback.prepared_lease is None and not readback.prepared_lease_required
+
+    r_code, refreshed = _refresh(project, runtime, registry, "--vision-unchanged-reason", "Health blocker archived.")
+    assert r_code == 0 and refreshed["appended"] is True, refreshed
+    assert refreshed["settlement_progress"]["state"] == "spend_required", refreshed
+
+    s_code, spent = _execute(refreshed["settlement_owed"]["command"], project, runtime, registry)
+    assert s_code == 0 and spent["appended"] is True, spent
+    assert spent["settlement_progress"]["state"] == "settled", spent
+
+
+@pytest.mark.parametrize(
+    "interaction_mode",
+    [
+        "control_plane_self_repair",
+        "boundary_projection_repair",
+        "capability_bridge_repair",
+        "outcome_floor_recovery",
+    ],
+)
+def test_non_delivery_guard_bound_modes_and_competing_lease_rejection(interaction_mode):
+    from types import SimpleNamespace
+    from loopx.control_plane.quota.execution_preparation import _non_delivery_guard_bound
+
+    proof = {"idempotency_key": "claim-self", "expected_version": 1}
+    settlement = SimpleNamespace(
+        semantic_replan_guard=None,
+        heartbeat_receipt={
+            "status": "control_plane_health_repair",
+            "details": {
+                "closeout_required": True,
+                "delivery_allowed": True,
+                "interaction_mode": interaction_mode,
+            },
+        },
+    )
+    for state in ("claim_required", "ready"):
+        assert _non_delivery_guard_bound(
+            settlement=settlement, current={"state": state},
+            current_proof=proof if state == "ready" else None, requested_proof=None,
+        ) is True
+
+    # Competing peer lease must fail closed even during repair/recovery modes.
+    assert _non_delivery_guard_bound(
+        settlement=settlement, current={"state": "lease_held_by_other"},
+        current_proof=None, requested_proof=None,
+    ) is False
+
+    # Mismatched explicit proof must fail closed.
+    assert _non_delivery_guard_bound(
+        settlement=settlement, current={"state": "ready"},
+        current_proof=proof, requested_proof={"idempotency_key": "forged", "expected_version": 1},
+    ) is False
+
+    # Ordinary bounded_delivery without a prepared lease must never bypass via repair guard.
+    normal_settlement = SimpleNamespace(
+        semantic_replan_guard=None,
+        heartbeat_receipt={
+            "status": "normal_run",
+            "details": {
+                "closeout_required": True,
+                "delivery_allowed": True,
+                "interaction_mode": "bounded_delivery",
+            },
+        },
+    )
+    assert _non_delivery_guard_bound(
+        settlement=normal_settlement, current={"state": "ready"},
+        current_proof=proof, requested_proof=None,
+    ) is False

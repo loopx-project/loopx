@@ -1114,6 +1114,22 @@ export async function claimLocalCoordinationTodo(
             ttl_seconds: normalizeTtl(request.ttl_seconds),
           };
         })();
+      const requiredActiveLeaseValue = input.required_active_lease;
+      const requiredActiveLease = requiredActiveLeaseValue === null || requiredActiveLeaseValue === undefined
+        ? null
+        : (() => {
+          const binding = requireJsonObject(requiredActiveLeaseValue, "required_active_lease");
+          const expectedVersion = binding.expected_version;
+          if (!Number.isSafeInteger(expectedVersion) || Number(expectedVersion) < 0) {
+            throw new Error(
+              "required_active_lease.expected_version must be a non-negative safe integer",
+            );
+          }
+          return {
+            idempotency_key: normalizeIdempotencyKey(binding.idempotency_key),
+            expected_version: expectedVersion as number,
+          };
+        })();
       const result = await executeCoordinationTodoClaim(store, {
         goal_id: goalId,
         todo_id: requireAuthorityStoreId(input.todo_id, "todo id"),
@@ -1127,6 +1143,7 @@ export async function claimLocalCoordinationTodo(
         registered_agents: registeredAgents,
         operation_id: requireAuthorityStoreId(input.operation_id, "operation id"),
         lease_request: leaseRequest,
+        ...(requiredActiveLease === null ? {} : {required_active_lease: requiredActiveLease}),
         ...(input.manage_execution === undefined ? {} : {manage_execution: input.manage_execution as boolean}),
         ...(topLevelTtl === undefined ? {} : {ttl_seconds: topLevelTtl}),
         ...(expectedRevision === undefined ? {} : {expected_provider_revision: expectedRevision}),

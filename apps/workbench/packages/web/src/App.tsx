@@ -4003,10 +4003,11 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
           icon: IconGlobe,
           render: () => (
             <FeishuIntegrationsSettings
+              hostId={hostId}
               api={api}
               agents={agents}
               token={token}
-              failed={loopxRead.failure !== null}
+              failed={!hostUp || loopxRead.failure !== null}
               focusSection={resolvedSettings.entryId === 'feishu-integrations' ? (resolvedSettings.focusSection as FeishuIntegrationsSectionId | null) : null}
               subview={resolvedSettings.entryId === 'feishu-integrations' ? resolvedSettings.subview : null}
               onNavigate={openSettings}

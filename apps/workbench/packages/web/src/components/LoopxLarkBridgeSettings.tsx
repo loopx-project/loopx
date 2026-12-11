@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
+import { StewardPreparation } from './StewardPreparation';
+import { getLoopxHostId } from '../loopx/host-url';
 import { formatDateTime, t } from '../i18n';
 import {
   connectLarkBridge,
@@ -39,25 +41,30 @@ function ListenerStatusGlyph({ status }: { status: LarkListenerStatus }) {
 
 function PrivateConnectionRow({
   conn,
+  hostId,
   revision,
   isPrimarySteward,
   token,
   busy,
   onBusy,
   onSnapshot,
+  onConnection,
   onError,
   onManageNotify,
 }: {
   conn: LarkBridgeConnection;
+  hostId: string | null;
   revision: number;
   isPrimarySteward: boolean;
   token: string | undefined;
   busy: boolean;
   onBusy: (v: boolean) => void;
   onSnapshot: (snap: LarkBridgeSnapshot) => void;
+  onConnection: (connection: LarkBridgeConnection) => void;
   onError: (msg: string | null) => void;
   onManageNotify: () => void;
 }) {
+  const [prepareOpen, setPrepareOpen] = useState(false);
   const [confirmDisconnect, setConfirmDisconnect] = useState(false);
   const steward = conn.managedSteward;
   const report = steward?.report ?? null;
@@ -140,6 +147,8 @@ function PrivateConnectionRow({
         </p>
       )}
 
+      {prepareOpen && <StewardPreparation key={`${revision}:${token}`} token={token} hostId={hostId} connection={conn}
+        onClose={(updated) => { setPrepareOpen(false); if (updated) onConnection(updated); }} />}
       {confirmDisconnect ? (
         <div className="loopx-notify-confirm" role="region" aria-label={t('loopx.bridge.disconnect')}>
           <p>{t('loopx.bridge.disconnectConfirm', conn.appRef, conn.projectTitle)}</p>
@@ -154,6 +163,12 @@ function PrivateConnectionRow({
         </div>
       ) : (
         <div className="loopx-bridge-actions">
+          {isOwnerSteward && conn.grant === 'portfolio_read' && (
+            <button type="button" className="ghost" disabled={busy}
+              data-testid={`steward-prepare-${conn.bindingId}`} onClick={() => setPrepareOpen(true)}>
+              {steward?.prepared ? t('loopx.prepare.inspect') : t('loopx.prepare.title')}
+            </button>
+          )}
           {isOwnerSteward && (
             <button type="button" className="ghost" data-testid={`steward-manage-notify-${conn.bindingId}`} onClick={onManageNotify}>
               {t('loopx.bridge.manageNotify')}
@@ -225,10 +240,12 @@ function GoalConnectionRow({ conn }: { conn: GoalTopicConnection }) {
  */
 export function LoopxLarkBridgeSettings({
   token,
+  hostId = getLoopxHostId(),
   failed,
   onManageNotify,
 }: {
   token: string | undefined;
+  hostId?: string | null;
   failed: boolean;
   onManageNotify: () => void;
 }) {
@@ -365,7 +382,8 @@ export function LoopxLarkBridgeSettings({
             <ul className="loopx-bridge-list">
               {snapshot.connections.map((conn) => (
                 <PrivateConnectionRow
-                  key={conn.bindingId}
+                  key={`${hostId}:${conn.bindingId}`}
+                  hostId={hostId}
                   conn={conn}
                   revision={snapshot.revision}
                   isPrimarySteward={snapshot.appStewardBindingId === conn.bindingId}
@@ -373,6 +391,9 @@ export function LoopxLarkBridgeSettings({
                   busy={busy}
                   onBusy={setBusy}
                   onSnapshot={setSnapshot}
+                  onConnection={(updated) => setSnapshot(prev => prev ? {
+                    ...prev, connections: prev.connections.map(item => item.bindingId === updated.bindingId ? updated : item),
+                  } : prev)}
                   onError={setActionError}
                   onManageNotify={onManageNotify}
                 />

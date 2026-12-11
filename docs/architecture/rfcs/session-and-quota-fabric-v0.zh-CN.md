@@ -83,12 +83,12 @@ Calli/LooChat 系列 PR（#8778、#8782–#8784、#8843）反映出统一接入�
 
 - **改动前基线（`45c015ffd9`）：**
   - [`ssh_host_catalog.py`](../../../loopx/control_plane/status/ssh_host_catalog.py) 在 `/ssh-hosts` 返回 `{ ok: true, schema_version: "ssh_host_catalog_v0", hosts: [{ alias }] }`。
-  - [`ssh-host-catalog.ts`](../../../apps/presentation/dashboard/src/data/ssh-host-catalog.ts) 解析 `ssh_host_catalog_v0` 安全别名（`^[A-Za-z0-9][A-Za-z0-9._-]{0,254}$`），并调用 `/api/ssh-source/ensure`、`/api/ssh-source/goal-lifecycle`。
-  - [`codex_attached_api.py`](../../../loopx/presentation/codex_attached_api.py) 在 `bound_conversations()` 过滤 `host_surface == "codex-app"`；[`attached-agent-conversations.tsx`](../../../apps/presentation/dashboard/src/features/personal-workspace/attached-agent-conversations.tsx) 与 [`goal-agent-work-page.tsx`](../../../apps/presentation/dashboard/src/features/personal-workspace/goal-agent-work-page.tsx) 在同一 Goal 视图下承接挂接会话与托管会话。
+  - [`ssh-host-catalog.ts`](../../../deprecated/dashboard/src/data/ssh-host-catalog.ts) 解析 `ssh_host_catalog_v0` 安全别名（`^[A-Za-z0-9][A-Za-z0-9._-]{0,254}$`），并调用 `/api/ssh-source/ensure`、`/api/ssh-source/goal-lifecycle`。
+  - [`codex_attached_api.py`](../../../loopx/presentation/codex_attached_api.py) 在 `bound_conversations()` 过滤 `host_surface == "codex-app"`；[`attached-agent-conversations.tsx`](../../../deprecated/dashboard/src/features/personal-workspace/attached-agent-conversations.tsx) 与 [`goal-agent-work-page.tsx`](../../../deprecated/dashboard/src/features/personal-workspace/goal-agent-work-page.tsx) 在同一 Goal 视图下承接挂接会话与托管会话。
   - [`chat_store.py`](../../../loopx/chat_store.py) 拥有权威的 `managed_runtime` 与 `attached_host` 会话执行模式。
 - **M0 L0 契约增量（由本 RFC 切片新增引入）：**
   - 新增 [`session_quota_fabric_contract.ts`](../../../loopx/control_plane/collaboration/session_quota_fabric_contract.ts) 与 [`session_quota_fabric.ts`](../../../loopx/control_plane/collaboration/session_quota_fabric.ts)，提供严格解码、增量目录合并与交接守卫判断，注册至 `effect_runtime_handlers.ts`（`collaboration.session_fabric.project_ssh_host_catalog`、`collaboration.session_fabric.evaluate_governed_session_handover`）并纳入 [`vocabulary_v0.json`](../../../loopx/semantics/vocabulary_v0.json)（复用 `loopx/chat_store.py` 拥有的权威 `CHAT_SESSION_MODES`）。
-  - 扩展 [`ssh_host_catalog.py`](../../../loopx/control_plane/status/ssh_host_catalog.py)（`project_ssh_host_catalog` / 可选 `observations`）与 [`ssh-host-catalog.ts`](../../../apps/presentation/dashboard/src/data/ssh-host-catalog.ts)（`isSafeHostAlias`、`decodeSshHostObservationWith`），在存在观测时保留经校验的 `observation`，在默认无观测传入时保持 `/ssh-hosts` 输出与合法别名接受范围与基线 `45c015ffd9` 逐字节一致。
+  - 扩展 [`ssh_host_catalog.py`](../../../loopx/control_plane/status/ssh_host_catalog.py)（`project_ssh_host_catalog` / 可选 `observations`）与 [`ssh-host-catalog.ts`](../../../deprecated/dashboard/src/data/ssh-host-catalog.ts)（`isSafeHostAlias`、`decodeSshHostObservationWith`），在存在观测时保留经校验的 `observation`，在默认无观测传入时保持 `/ssh-hosts` 输出与合法别名接受范围与基线 `45c015ffd9` 逐字节一致。
 
 ## 5. 目标架构
 

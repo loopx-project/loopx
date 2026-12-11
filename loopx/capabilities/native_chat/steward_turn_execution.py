@@ -371,6 +371,25 @@ def _managed_work_lane_validator(
     return validate
 
 
+def _is_remote_only_ma_adapter(
+    adapter: object,
+    *,
+    execution_policy: Mapping[str, object] | None = None,
+    read_only_turn: bool = False,
+) -> bool:
+    """Return True when Ark MA cannot invoke local context-read shell commands in this turn."""
+    from ...chat.ark_ma_chat_adapter import ArkMaChatAdapter
+
+    if not isinstance(adapter, ArkMaChatAdapter):
+        return False
+    if not adapter.self_hosted_tools or read_only_turn:
+        return True
+    return bool(
+        execution_policy is not None
+        and execution_policy.get("admittedWriteScope") == "read_only_advisory"
+    )
+
+
 def execute_steward_turn(
     host: StewardTurnHostProtocol,
     *,
@@ -533,10 +552,11 @@ def execute_steward_turn(
         nonlocal managed_lease, managed_lease_request, managed_answer, host_usage
         host_usage = None
         current(None)
+        remote_only_ma = _is_remote_only_ma_adapter(adapter)
         authority = as_mapping(
             extract_turn_authority(
                 native_request,
-                allow_local_capture_reader=not isinstance(adapter, ArkMaChatAdapter),
+                allow_local_capture_reader=not remote_only_ma,
             )
         )
         # The checked envelope can select governance even on an ordinary managed
@@ -651,6 +671,19 @@ def execute_steward_turn(
         if managed_turn is not None:
             managed_turn.allow_undeclared_progress = write_authorized_undeclared
         observation_only = bool(undeclared_task and not write_authorized_undeclared)
+        effective_remote_only_ma = _is_remote_only_ma_adapter(
+            adapter,
+            execution_policy=managed_policy,
+            read_only_turn=dispatch_governance or observation_only,
+        )
+        if effective_remote_only_ma and not remote_only_ma:
+            remote_only_ma = True
+            authority = as_mapping(
+                extract_turn_authority(
+                    native_request,
+                    allow_local_capture_reader=False,
+                )
+            )
         deliver_model_input = None
         if (managed_turn and managed_policy is not None and isinstance(original_thread, str) and original_thread
                 and isinstance(adapter, (CodexAppServerAdapter, OarChatAdapter, ArkMaChatAdapter))):
@@ -664,7 +697,7 @@ def execute_steward_turn(
                 capture_id=str(native_request["turn_key"]),
                 epoch=adapter.context_generation,
                 prune_root=maybe_prune_for_capture_location,
-                remote_sandbox=isinstance(adapter, ArkMaChatAdapter),
+                remote_sandbox=remote_only_ma,
             )
         prompt = build_steward_turn_prompt(
             host,
@@ -679,6 +712,7 @@ def execute_steward_turn(
             steward_advancement=steward_advancement,
             report_context=report_context,
             deliver_model_input=deliver_model_input,
+            remote_only_sandbox=remote_only_ma,
         )
         if dispatch_work_lane:
             captured_material_page_state.clear()

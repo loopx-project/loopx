@@ -4270,6 +4270,7 @@ export class ThreadManager {
           this.emitThreadEvent(thread.id, null, 'thread.updated', {});
           // Same end-of-turn refresh as a hub turn: a setting changed mid-turn waits for this moment.
           if (this.refreshAfterTurn.delete(thread.id)) await this.dropSession(thread.id).catch(() => undefined);
+          void this.refreshGoal(thread.id);
           this.startNextQueued(thread.id);
         }
       },
@@ -4369,15 +4370,27 @@ export class ThreadManager {
     return this.goals.get(threadId) ?? null;
   }
 
-  /** Asks the live session what its goal is; the last known state stands when it cannot say. */
+  /** Asks the live session (or read-only adapter fallback) what its goal is; the last known state stands when it cannot say. */
   private async refreshGoal(threadId: string): Promise<void> {
     const session = this.sessions.get(threadId);
-    if (!session?.goalState) return;
+    let readGoal: (() => Promise<GoalSnapshot | null>) | null = null;
+    if (session?.goalState) {
+      readGoal = () => session.goalState!();
+    } else {
+      const thread = this.store.getThread(threadId);
+      const adapter = thread ? this.adapters.get(thread.agent) : undefined;
+      if (thread?.agentSessionId && adapter?.goalState) {
+        const agentSessionId = thread.agentSessionId;
+        const cwd = thread.cwd;
+        readGoal = () => adapter.goalState!(agentSessionId, cwd);
+      }
+    }
+    if (!readGoal) return;
     const timeout = Symbol('goal timeout');
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       const goal = await Promise.race([
-        session.goalState().catch(() => timeout),
+        readGoal().catch(() => timeout),
         new Promise<typeof timeout>(resolve => { timer = setTimeout(() => resolve(timeout), 5000); timer.unref?.(); }),
       ]);
       if (goal !== timeout) this.applyGoal(threadId, goal as GoalSnapshot | null);

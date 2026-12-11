@@ -64,6 +64,54 @@ def _text(value: Any) -> str | None:
     return public_safe_compact_text(value, limit=420)
 
 
+def _resolve_attached_contract(item: dict[str, Any], asset: dict[str, Any]) -> dict[str, Any] | None:
+    keys = {"outcome_requirements", "goal_objective", "acceptance_tree"}
+    for candidate in (
+        item.get("goal_acceptance_contract"), asset.get("goal_acceptance_contract"),
+        _dict(item.get("agent_todos")).get("goal_acceptance_contract"),
+        _dict(asset.get("agent_todos")).get("goal_acceptance_contract"),
+    ):
+        if isinstance(candidate, dict) and (configured_checks(candidate) is not None or any(candidate.get(k) for k in keys)):
+            return candidate
+    return None
+
+
+def _append_tree_guidance_observations(
+    acceptance_contract: dict[str, Any] | None,
+    gaps: list[dict[str, Any]],
+    guards: list[dict[str, Any]],
+) -> None:
+    guidance = _dict(_dict(_dict(acceptance_contract).get("acceptance_tree")).get("turn_guidance"))
+    g_kind = guidance.get("kind")
+    if g_kind == "blocked_m1_prerequisite":
+        fg_ids = ", ".join(str(g.get("id")) for g in _rows(guidance.get("failing_gates")) if g.get("id"))
+        gaps.append({
+            "kind": "acceptance_tree_m1_gate_failed", "owner": None, "observed_at": None,
+            "source": "acceptance_tree", "reason_code": "prerequisite_gate_failed",
+            "reason": _text(f"Prerequisite GateNode failed ({fg_ids or 'unverified'}); metric ratchet promotion is voided"),
+            "evidence_required": "Repair failing prerequisite GateNodes and rerun `loopx goal-acceptance run-tree`",
+        })
+    elif g_kind == "stalled_l4_branching":
+        sm = _rows(guidance.get("stalled_metrics"))
+        best_ref = _text((sm[0] if sm else {}).get("best_candidate_ref")) or "best_checkpoint"
+        gaps.append({
+            "kind": "acceptance_tree_l4_stall", "owner": None, "observed_at": None,
+            "source": "acceptance_tree", "reason_code": "l4_counterfactual_branching_recommended",
+            "reason": _text("Marginal metric gain remained < 1.5% across consecutive turns"),
+            "resolution_hint": _text(f"Branch a counterfactual architecture family from verified checkpoint {best_ref}"),
+            "evidence_required": None,
+        })
+    elif g_kind == "awaiting_owner_gate":
+        pog = _dict(guidance.get("pending_owner_gate"))
+        guards.append({
+            "kind": "acceptance_tree_owner_gate", "todo_id": None, "owner": None,
+            "blocks_agent": _text(pog.get("requested_by_agent_id")),
+            "reason": _text(f"Pending Owner Gate ({pog.get('gate_id') or 'relaxation'}) requires local Owner approval"),
+            "evidence_required": "Resolve pending AcceptanceTree Owner Gate via Workbench or `resolve-tree-gate`",
+            "decision_scope": "acceptance_tree:owner_gate",
+        })
+
+
 def build_goal_acceptance_observation(
     goal: dict[str, Any], item: dict[str, Any] | None
 ) -> dict[str, Any]:
@@ -205,20 +253,15 @@ def build_goal_acceptance_observation(
                 "decision_scope": None,
             }
         )
-    sources_missing = []
-    if not item:
-        sources_missing.append("attention_queue")
-    if not agents:
-        sources_missing.append("agent_vision")
-    if item.get("todo_projection_gap") or asset.get("todo_projection_gap"):
-        sources_missing.append("todo_projection")
-    if item.get("stale_latest_run_warning"):
-        sources_missing.append("current_run")
-    acceptance_contract = next((candidate for candidate in (
-        item.get("goal_acceptance_contract"), asset.get("goal_acceptance_contract"),
-        _dict(item.get("agent_todos")).get("goal_acceptance_contract"),
-        _dict(asset.get("agent_todos")).get("goal_acceptance_contract"),
-    ) if isinstance(candidate, dict) and (configured_checks(candidate) is not None or candidate.get("outcome_requirements") or candidate.get("goal_objective"))), None)
+    sources_missing = [
+        name for cond, name in (
+            (not item, "attention_queue"), (not agents, "agent_vision"),
+            (bool(item.get("todo_projection_gap") or asset.get("todo_projection_gap")), "todo_projection"),
+            (bool(item.get("stale_latest_run_warning")), "current_run"),
+        ) if cond
+    ]
+    acceptance_contract = _resolve_attached_contract(item, asset)
+    _append_tree_guidance_observations(acceptance_contract, gaps, guards)
     return {
         "schema_version": GOAL_ACCEPTANCE_OBSERVATION_SCHEMA_VERSION,
         "goal_id": goal_id,

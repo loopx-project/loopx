@@ -65,7 +65,8 @@ automation contract.
 Antigravity App (`--runtime-profile antigravity_app` or `--antigravity_app`)
 keeps a fixed resident session patrolling in place rather than relying on
 Codex's `automation_update`: bind the conversation's `Conversation ID` /
-`ANTIGRAVITY_CONVERSATION_ID` with `bind-agent-thread --with-agy-hooks --execute`
+`ANTIGRAVITY_CONVERSATION_ID` with `bind-agent-thread --with-agy-hooks --with-agy-watchdog --execute`
+on macOS (`--with-agy-hooks --execute` elsewhere)
 and `sync-global`, perform repository work and `quota should-run` in an isolated
 `.worktrees/` git worktree (leaving the primary checkout clean for
 `workspace_guard`), and suspend between wakes via in-session
