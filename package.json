@@ -19,7 +19,8 @@
     "test:remote-authority": "node --no-warnings --experimental-sqlite --experimental-strip-types --test tests/control_plane_ts/remote_authority_client.test.ts",
     "test:control-plane:coverage": "c8 --all --include=loopx/control_plane/**/*.ts --exclude=loopx/control_plane/**/*.generated.ts --reporter=lcov --reporter=text --reports-dir=coverage/control-plane node scripts/run_control_plane_ts_tests.mjs",
     "test:dashboard:coverage": "node scripts/ci/run-dashboard-coverage.mjs",
-    "typecheck:control-plane": "tsc --project tsconfig.control-plane.json --noEmit"
+    "typecheck:control-plane": "tsc --project tsconfig.control-plane.json --noEmit",
+    "personal-follow-through": "node --no-warnings --experimental-sqlite --experimental-strip-types loopx/control_plane/work_items/personal_follow_through/cli.ts"
   },
   "devDependencies": {
     "@types/node": "^24.3.0",
