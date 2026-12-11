@@ -23,7 +23,17 @@ import {
   type SampleTimestampAnchor,
   createCommandMetricSampler,
   runAdaptivePairedLeaf,
+  validateMetricExtractorSpec,
 } from "./paired_abba.ts";
+
+class InvalidCliInputError extends Error {
+  readonly code: string;
+
+  constructor(code: string, message: string) {
+    super(message);
+    this.code = code;
+  }
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -44,8 +54,52 @@ function readJsonInput(args: readonly string[]): unknown {
 }
 
 function parseCommandSpec(raw: unknown, field: string): CommandMeasurementSpec {
-  if (!isRecord(raw) || !Array.isArray(raw.argv) || raw.argv.some((item) => typeof item !== "string")) {
-    throw new Error(`Invalid ${field}: expected object with string[] argv`);
+  if (
+    !isRecord(raw) ||
+    !Array.isArray(raw.argv) ||
+    raw.argv.length === 0 ||
+    raw.argv.some((item) => typeof item !== "string") ||
+    !raw.argv[0]?.trim()
+  ) {
+    throw new InvalidCliInputError(
+      "invalid_paired_abba_input",
+      `Invalid ${field}: expected object with non-empty string[] argv`,
+    );
+  }
+  if (raw.cwd !== undefined && typeof raw.cwd !== "string") {
+    throw new InvalidCliInputError(
+      "invalid_paired_abba_input",
+      `Invalid ${field}.cwd: expected string`,
+    );
+  }
+  if (raw.env !== undefined && !isRecord(raw.env)) {
+    throw new InvalidCliInputError(
+      "invalid_paired_abba_input",
+      `Invalid ${field}.env: expected object`,
+    );
+  }
+  if (
+    raw.timeoutMs !== undefined &&
+    (typeof raw.timeoutMs !== "number" || !Number.isFinite(raw.timeoutMs) || raw.timeoutMs <= 0)
+  ) {
+    throw new InvalidCliInputError(
+      "invalid_paired_abba_input",
+      `Invalid ${field}.timeoutMs: expected a positive finite number`,
+    );
+  }
+  let metricExtractor: CommandMeasurementSpec["metricExtractor"];
+  if (raw.metricExtractor !== undefined) {
+    try {
+      metricExtractor = validateMetricExtractorSpec(
+        raw.metricExtractor,
+        `${field}.metricExtractor`,
+      );
+    } catch (err) {
+      throw new InvalidCliInputError(
+        "invalid_paired_abba_input",
+        err instanceof Error ? err.message : String(err),
+      );
+    }
   }
   const spec: CommandMeasurementSpec = {
     argv: raw.argv as string[],
@@ -54,9 +108,7 @@ function parseCommandSpec(raw: unknown, field: string): CommandMeasurementSpec {
       ? { env: Object.fromEntries(Object.entries(raw.env).map(([k, v]) => [k, String(v)])) }
       : {}),
     ...(typeof raw.timeoutMs === "number" ? { timeoutMs: raw.timeoutMs } : {}),
-    ...(isRecord(raw.metricExtractor)
-      ? { metricExtractor: raw.metricExtractor as CommandMeasurementSpec["metricExtractor"] }
-      : {}),
+    ...(metricExtractor !== undefined ? { metricExtractor } : {}),
   };
   return spec;
 }
@@ -175,6 +227,10 @@ async function main(): Promise<void> {
     process.stdout.write(`${JSON.stringify(receipt)}\n`);
     process.exitCode = receipt.ok ? 0 : 1;
   } catch (err) {
+    if (err instanceof InvalidCliInputError) {
+      writeError(err.code, err.message, 2);
+      return;
+    }
     writeError("leaf_executor_error", err instanceof Error ? err.message : String(err), 1);
   }
 }

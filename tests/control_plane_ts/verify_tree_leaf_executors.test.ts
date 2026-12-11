@@ -26,6 +26,7 @@ import {
   releaseOutOfTreeSeal,
   runAdaptivePairedLeaf,
   runPairedAbbaRounds,
+  validateMetricExtractorSpec,
   verifyOutOfTreeSeal,
 } from "../../loopx/control_plane/verify_tree/index.ts";
 
@@ -547,10 +548,54 @@ test("extractNumericMetric and probeBaselineVariance reject non-finite or missin
     /finite number/,
   );
   assert.equal(extractNumericMetric("log line\nmetric=12.5\n"), 12.5);
+  assert.equal(extractNumericMetric('{"score": 10, "samples": 30}', { kind: "json_field", path: "score" }), 10);
+  assert.equal(extractNumericMetric("score=10 samples=30", { kind: "regex", pattern: "score=([0-9.]+)", group: 1 }), 10);
+  assert.equal(extractNumericMetric('{"score": 10, "samples": 30}', { kind: "last_number" }), 30);
+  assert.equal(extractNumericMetric('{"score": 10, "samples": 30}'), 30);
   await assert.rejects(
     () => probeBaselineVariance(async () => Number.NaN),
     /non-finite/,
   );
+});
+
+test("metric extractor validation fails closed on unrecognized kinds and malformed specs instead of falling back to last_number", () => {
+  // Exact reviewer counterexample: unrecognized kind must NEVER fall back to last_number (30/50).
+  const invalidExtractors: ReadonlyArray<{ readonly raw: unknown; readonly pattern: RegExp }> = [
+    { raw: { kind: "json_key", path: "score" }, pattern: /Unsupported metric extractor kind 'json_key'/ },
+    { raw: { kind: "regexp", pattern: "score=([0-9]+)" }, pattern: /Unsupported metric extractor kind 'regexp'/ },
+    { raw: {}, pattern: /Invalid .*kind/ },
+    { raw: { kind: 42 }, pattern: /Invalid .*kind/ },
+    { raw: null, pattern: /Invalid .*expected an object/ },
+    { raw: "json_field", pattern: /Invalid .*expected an object/ },
+    { raw: ["last_number"], pattern: /Invalid .*expected an object/ },
+    { raw: { kind: "json_field" }, pattern: /Invalid .*path/ },
+    { raw: { kind: "json_field", field: "score" }, pattern: /Invalid .*path/ },
+    { raw: { kind: "json_field", path: "   " }, pattern: /Invalid .*path/ },
+    { raw: { kind: "json_field", path: "..." }, pattern: /Invalid .*path/ },
+    { raw: { kind: "json_field", path: 123 }, pattern: /Invalid .*path/ },
+    { raw: { kind: "regex" }, pattern: /Invalid .*pattern/ },
+    { raw: { kind: "regex", pattern: "" }, pattern: /Invalid .*pattern/ },
+    { raw: { kind: "regex", pattern: "[unclosed" }, pattern: /Invalid .*pattern/ },
+    { raw: { kind: "regex", pattern: "score=([0-9]+)", group: -1 }, pattern: /Invalid .*group/ },
+    { raw: { kind: "regex", pattern: "score=([0-9]+)", group: 1.5 }, pattern: /Invalid .*group/ },
+    { raw: { kind: "regex", pattern: "score=([0-9]+)", group: "1" }, pattern: /Invalid .*group/ },
+  ];
+
+  for (const { raw, pattern } of invalidExtractors) {
+    assert.throws(() => validateMetricExtractorSpec(raw), pattern);
+    assert.throws(
+      () => extractNumericMetric('{"score": 9, "samples": 50}', raw as never),
+      pattern,
+    );
+    assert.throws(
+      () =>
+        createCommandMetricSampler({
+          argv: [process.execPath, "-e", 'console.log(\'{"score": 9, "samples": 50}\')'],
+          metricExtractor: raw as never,
+        }),
+      pattern,
+    );
+  }
 });
 
 test("LEAF_RUNNER_KINDS includes paired_abba and out_of_tree_seal and domain_pack_validate_cli accepts them", () => {

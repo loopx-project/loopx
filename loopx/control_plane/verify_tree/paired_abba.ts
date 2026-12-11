@@ -148,18 +148,79 @@ export interface AdaptivePairedLeafReceipt {
 }
 
 /**
+ * Validates and normalizes an explicit `MetricExtractorSpec` fail-closed.
+ * Only `"last_number"`, `"json_field"`, and `"regex"` are accepted; any unknown or
+ * malformed extractor throws instead of silently falling back to `"last_number"`.
+ */
+export function validateMetricExtractorSpec(
+  raw: unknown,
+  label = "metricExtractor",
+): MetricExtractorSpec {
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new Error(
+      `Invalid ${label}: expected an object with kind 'last_number' | 'json_field' | 'regex'`,
+    );
+  }
+  const obj = raw as Record<string, unknown>;
+  const kind = obj.kind;
+  if (typeof kind !== "string") {
+    throw new Error(`Invalid ${label}.kind: expected 'last_number' | 'json_field' | 'regex'`);
+  }
+  if (kind === "last_number") {
+    return { kind: "last_number" };
+  }
+  if (kind === "json_field") {
+    if (
+      typeof obj.path !== "string" ||
+      obj.path.trim().length === 0 ||
+      obj.path.split(".").filter((seg) => seg.trim().length > 0).length === 0
+    ) {
+      throw new Error(
+        `Invalid ${label}.path: json_field extractor requires a non-empty dotted path string`,
+      );
+    }
+    return { kind: "json_field", path: obj.path };
+  }
+  if (kind === "regex") {
+    if (typeof obj.pattern !== "string" || obj.pattern.length === 0) {
+      throw new Error(
+        `Invalid ${label}.pattern: regex extractor requires a non-empty pattern string`,
+      );
+    }
+    try {
+      new RegExp(obj.pattern);
+    } catch (err) {
+      throw new Error(
+        `Invalid ${label}.pattern: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+    if (obj.group !== undefined) {
+      if (typeof obj.group !== "number" || !Number.isInteger(obj.group) || obj.group < 0) {
+        throw new Error(`Invalid ${label}.group: expected a non-negative integer`);
+      }
+      return { kind: "regex", pattern: obj.pattern, group: obj.group };
+    }
+    return { kind: "regex", pattern: obj.pattern };
+  }
+  throw new Error(
+    `Unsupported metric extractor kind '${kind}': expected 'last_number' | 'json_field' | 'regex'`,
+  );
+}
+
+/**
  * Extracts a finite numeric metric from raw subprocess stdout according to `extractor`.
  */
 export function extractNumericMetric(
   stdout: string,
   extractor: MetricExtractorSpec = { kind: "last_number" },
 ): number {
+  const validated = validateMetricExtractorSpec(extractor);
   const trimmed = stdout.trim();
   if (!trimmed) {
     throw new Error("Metric command produced empty stdout");
   }
 
-  if (extractor.kind === "json_field") {
+  if (validated.kind === "json_field") {
     let parsed: unknown;
     try {
       parsed = JSON.parse(trimmed);
@@ -169,30 +230,30 @@ export function extractNumericMetric(
       const lastLine = lines.at(-1) ?? "";
       parsed = JSON.parse(lastLine);
     }
-    const segments = extractor.path.split(".").filter(Boolean);
+    const segments = validated.path.split(".").filter(Boolean);
     if (segments.length === 0) {
       throw new Error("json_field extractor requires a non-empty dotted path");
     }
     let cursor: unknown = parsed;
     for (const seg of segments) {
       if (cursor === null || typeof cursor !== "object" || Array.isArray(cursor)) {
-        throw new Error(`json_field path '${extractor.path}' could not traverse segment '${seg}'`);
+        throw new Error(`json_field path '${validated.path}' could not traverse segment '${seg}'`);
       }
       cursor = (cursor as Record<string, unknown>)[seg];
     }
     if (typeof cursor !== "number" || !Number.isFinite(cursor)) {
-      throw new Error(`json_field '${extractor.path}' did not resolve to a finite number`);
+      throw new Error(`json_field '${validated.path}' did not resolve to a finite number`);
     }
     return cursor;
   }
 
-  if (extractor.kind === "regex") {
-    const regex = new RegExp(extractor.pattern);
+  if (validated.kind === "regex") {
+    const regex = new RegExp(validated.pattern);
     const match = regex.exec(trimmed);
-    const groupIdx = extractor.group ?? 1;
+    const groupIdx = validated.group ?? 1;
     const raw = match?.[groupIdx];
     if (raw === undefined) {
-      throw new Error(`regex extractor '${extractor.pattern}' did not match group ${groupIdx}`);
+      throw new Error(`regex extractor '${validated.pattern}' did not match group ${groupIdx}`);
     }
     const num = Number(raw);
     if (!Number.isFinite(num)) {
@@ -201,15 +262,22 @@ export function extractNumericMetric(
     return num;
   }
 
-  const matches = trimmed.match(/[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?/g);
-  if (!matches || matches.length === 0) {
-    throw new Error("last_number extractor found no numeric value in stdout");
+  if (validated.kind === "last_number") {
+    const matches = trimmed.match(/[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?/g);
+    if (!matches || matches.length === 0) {
+      throw new Error("last_number extractor found no numeric value in stdout");
+    }
+    const num = Number(matches.at(-1));
+    if (!Number.isFinite(num)) {
+      throw new Error("last_number extractor parsed a non-finite number");
+    }
+    return num;
   }
-  const num = Number(matches.at(-1));
-  if (!Number.isFinite(num)) {
-    throw new Error("last_number extractor parsed a non-finite number");
-  }
-  return num;
+
+  const _exhaustive: never = validated;
+  throw new Error(
+    `Unsupported metric extractor kind '${String((_exhaustive as { kind?: unknown })?.kind)}'`,
+  );
 }
 
 /**
@@ -224,6 +292,10 @@ export function createCommandMetricSampler(spec: CommandMeasurementSpec): () => 
   if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
     throw new Error("CommandMeasurementSpec.timeoutMs must be a positive number");
   }
+  const metricExtractor =
+    spec.metricExtractor !== undefined
+      ? validateMetricExtractorSpec(spec.metricExtractor)
+      : undefined;
   return async () => {
     const { stdout } = await execFileAsync(executable, args, {
       cwd: spec.cwd,
@@ -231,7 +303,7 @@ export function createCommandMetricSampler(spec: CommandMeasurementSpec): () => 
       timeout: timeoutMs,
       maxBuffer: 4 * 1024 * 1024,
     });
-    return extractNumericMetric(String(stdout), spec.metricExtractor);
+    return extractNumericMetric(String(stdout), metricExtractor);
   };
 }
 

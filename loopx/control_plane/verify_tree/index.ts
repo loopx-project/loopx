@@ -71,6 +71,7 @@ export {
   probeBaselineVariance,
   runAdaptivePairedLeaf,
   runPairedAbbaRounds,
+  validateMetricExtractorSpec,
   type AdaptivePairedLeafOptions,
   type AdaptivePairedLeafReceipt,
   type CommandMeasurementSpec,
