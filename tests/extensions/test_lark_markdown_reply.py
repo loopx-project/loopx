@@ -267,12 +267,15 @@ def test_reply_transport_uses_the_provider_repair_and_checks_normalized_readback
     assert result["content_format"] == "markdown"
 
 
-def test_send_lark_inbox_message_supports_markdown_and_cli_defaults_to_markdown(tmp_path, monkeypatch):
+def test_send_lark_inbox_message_supports_markdown_and_cli_preserves_upgrade_retry_idempotency(
+    tmp_path, monkeypatch
+):
     from loopx.cli_commands import lark_inbox as cli_lark_inbox
-    from loopx.extensions.lark.inbox_reply import send_lark_inbox_message
+    from loopx.extensions.lark.inbox_reply import reply_lark_event_inbox, send_lark_inbox_message
     import argparse
 
     config, _, project = _fixture(tmp_path, lifecycle=False)
+    source_id = "om_reaction_fixture"
     fallback = ReplyRunner()
     sent_calls: list[list[str]] = []
 
@@ -306,14 +309,82 @@ def test_send_lark_inbox_message_supports_markdown_and_cli_defaults_to_markdown(
     parser = argparse.ArgumentParser()
     sub = parser.add_subparsers(dest="command")
     cli_lark_inbox.register_lark_inbox_commands(sub, lambda _p: None)
-    parsed_reply = parser.parse_args(["lark-inbox", "reply", "--message-id", "om_1", "--text", "**hi**"])
-    parsed_reply_text = parser.parse_args(
-        ["lark-inbox", "reply", "--message-id", "om_1", "--text", "hi", "--content-format", "text"]
+    parsed_reply_default = parser.parse_args(["lark-inbox", "reply", "--message-id", "om_1", "--text", "hi"])
+    parsed_reply_md = parser.parse_args(
+        ["lark-inbox", "reply", "--message-id", "om_1", "--text", "**hi**", "--content-format", "markdown"]
     )
-    parsed_send = parser.parse_args(["lark-inbox", "send", "--text", "**hi**"])
-    assert parsed_reply.content_format == "markdown"
-    assert parsed_reply_text.content_format == "text"
-    assert parsed_send.content_format == "markdown"
+    parsed_send_default = parser.parse_args(["lark-inbox", "send", "--text", "hi"])
+    parsed_send_md = parser.parse_args(
+        ["lark-inbox", "send", "--text", "**hi**", "--content-format", "markdown"]
+    )
+    assert parsed_reply_default.content_format == "text"
+    assert parsed_reply_md.content_format == "markdown"
+    assert parsed_send_default.content_format == "text"
+    assert parsed_send_md.content_format == "markdown"
+
+    # Cross-upgrade retry check: omitting --content-format keeps the exact legacy text
+    # provider idempotency key so a lost-response retry persists only 1 message.
+    for is_reply in (False, True):
+        persisted_by_key: dict[str, dict[str, str]] = {}
+        attempt_count = 0
+
+        def dedup_runner(args):
+            nonlocal attempt_count
+            if "+messages-send" in args or "+messages-reply" in args:
+                if "--dry-run" in args:
+                    text_val = args[args.index("--text") + 1]
+                    return {
+                        "returncode": 0,
+                        "stdout": json.dumps({"api": [{"body": {"msg_type": "text", "content": json.dumps({"text": text_val})}}]}),
+                    }
+                key = args[args.index("--idempotency-key") + 1]
+                attempt_count += 1
+                if key not in persisted_by_key:
+                    persisted_by_key[key] = {
+                        "message_id": f"om_dedup_{len(persisted_by_key) + 1}",
+                        "msg_type": "text",
+                        "text": args[args.index("--text") + 1],
+                    }
+                if attempt_count == 1:
+                    # Simulate lost response after provider persisted the pre-upgrade text send.
+                    return {"returncode": 1, "stdout": "", "stderr": "connection reset by peer"}
+                return {"returncode": 0, "stdout": json.dumps({"message_id": persisted_by_key[key]["message_id"]})}
+            if "+messages-mget" in args:
+                mid = args[args.index("--message-ids") + 1]
+                stored = next(item for item in persisted_by_key.values() if item["message_id"] == mid)
+                item_payload = {
+                    "message_id": mid,
+                    "chat_id": "oc_project_review",
+                    "msg_type": "text",
+                    "content": stored["text"],
+                }
+                if is_reply:
+                    item_payload["parent_id"] = source_id
+                    item_payload["root_id"] = source_id
+                return {"returncode": 0, "stdout": json.dumps({"items": [item_payload]})}
+            return fallback(args)
+
+        if is_reply:
+            first = reply_lark_event_inbox(
+                project=project, config_path=config, message_id=source_id, text="Retry-safe reply",
+                content_format="text", execute=True, runner=dedup_runner,
+            )
+            second = reply_lark_event_inbox(
+                project=project, config_path=config, message_id=source_id, text="Retry-safe reply",
+                content_format=parsed_reply_default.content_format, execute=True, runner=dedup_runner,
+            )
+        else:
+            first = send_lark_inbox_message(
+                project=project, config_path=config, text="Retry-safe send",
+                content_format="text", execute=True, runner=dedup_runner,
+            )
+            second = send_lark_inbox_message(
+                project=project, config_path=config, text="Retry-safe send",
+                content_format=parsed_send_default.content_format, execute=True, runner=dedup_runner,
+            )
+        assert first["ok"] is False
+        assert second["status"] == "sent_verified"
+        assert len(persisted_by_key) == 1
 
     seen_formats: list[tuple[str, str]] = []
     monkeypatch.setattr(cli_lark_inbox, "_inbox_context", lambda *_a: (project, config))
@@ -332,7 +403,7 @@ def test_send_lark_inbox_message_supports_markdown_and_cli_defaults_to_markdown(
         lambda **kw: seen_formats.append(("send_lark_inbox_message", str(kw.get("content_format"))))
         or {"ok": True, "content_format": kw.get("content_format")},
     )
-    for parsed in (parsed_reply, parsed_reply_text, parsed_send):
+    for parsed in (parsed_reply_default, parsed_reply_md, parsed_send_default, parsed_send_md):
         assert (
             cli_lark_inbox.handle_lark_inbox_command(
                 parsed,
@@ -344,7 +415,8 @@ def test_send_lark_inbox_message_supports_markdown_and_cli_defaults_to_markdown(
             == 0
         )
     assert seen_formats == [
-        ("reply_lark_event_inbox", "markdown"),
         ("reply_lark_event_inbox", "text"),
+        ("reply_lark_event_inbox", "markdown"),
+        ("send_lark_inbox_message", "text"),
         ("send_lark_inbox_message", "markdown"),
     ]

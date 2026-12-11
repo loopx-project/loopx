@@ -227,9 +227,13 @@ def register_lark_inbox_commands(
     for outbound in (send, reply):
         outbound.add_argument(
             "--content-format",
-            choices=("markdown", "text"),
-            default="markdown",
-            help="Outbound Lark message format (default: markdown; falls back to text when mentions require plain text).",
+            choices=("text", "markdown"),
+            default="text",
+            help=(
+                "Outbound Lark message format (default: text to preserve legacy provider idempotency keys "
+                "across CLI upgrades; pass markdown for Lark post rendering, falling back to text when "
+                "mentions require plain text)."
+            ),
         )
         outbound.add_argument(
             "--message-purpose",
