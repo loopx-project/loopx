@@ -1360,6 +1360,7 @@ export const zh = {
   'preview.newTab': '新标签页',
   'preview.close': '关闭预览',
   'preview.opening': '正在打开…',
+  'preview.blockedOrigin': (origin: string) => `页面安全策略禁止在面板内嵌 ${origin}。仅允许本机回环开发服务及 LOOPX_WORKBENCH_PREVIEW_ORIGINS 配置的来源。`,
 
   // Selected text
   'selection.commentPlaceholder': '添加可选评论…',

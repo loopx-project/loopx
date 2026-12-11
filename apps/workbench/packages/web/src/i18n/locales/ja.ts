@@ -1358,6 +1358,7 @@ export const ja: Messages = {
   'preview.newTab': '新しいタブ',
   'preview.close': 'プレビューを閉じる',
   'preview.opening': '開いています…',
+  'preview.blockedOrigin': (origin: string) => `コンテンツセキュリティポリシーにより ${origin} のパネル内プレビューはブロックされています。ローカルのループバック開発サーバー、または LOOPX_WORKBENCH_PREVIEW_ORIGINS で許可されたオリジンのみ埋め込めます。`,
 
   // Selected text
   'selection.commentPlaceholder': 'コメントを追加（任意）…',

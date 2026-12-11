@@ -9,7 +9,7 @@ import type { AddressInfo } from 'node:net';
 import { ClaudeAcpAdapter } from '../src/adapters/claude.js';
 import type { AgentAdapter } from '../src/adapters/types.js';
 import { AttachmentStore } from '../src/attachments.js';
-import { createHttpServer, workbenchSpaCsp } from '../src/http.js';
+import { createHttpServer, normalizePreviewOrigins, workbenchSpaCsp } from '../src/http.js';
 import { LinkTokens } from '../src/link-tokens.js';
 import { Store } from '../src/store.js';
 import { ThreadManager } from '../src/threads.js';
@@ -76,6 +76,13 @@ before(async () => {
     webDir,
     version: 'test',
     previewPort: 8799,
+    previewAllowedOrigins: [
+      'https://preview.dev.example:8443',
+      'https://bad.example/with-path',
+      'http://user:pass@cred.example:8080',
+      'https://*.wildcard.example',
+      'javascript:alert(1)',
+    ],
   });
   await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()));
   const { port } = server.address() as AddressInfo;
@@ -203,11 +210,38 @@ test('SPA HTML static responses enforce strict CSP and security headers without 
     assert.ok(csp.includes("object-src 'none'"), csp);
     assert.ok(csp.includes("base-uri 'self'"), csp);
     assert.ok(csp.includes("frame-ancestors 'none'"), csp);
-    assert.ok(csp.includes("frame-src 'self' blob: http://127.0.0.1:8799 https://127.0.0.1:8799"), csp);
+    assert.ok(csp.includes("frame-src 'self' blob: http://127.0.0.1:* https://127.0.0.1:* http://localhost:* https://localhost:* http://127.0.0.1:8799 https://127.0.0.1:8799 https://preview.dev.example:8443"), csp);
+    assert.ok(!csp.includes('bad.example'), csp);
+    assert.ok(!csp.includes('cred.example'), csp);
+    assert.ok(!csp.includes('wildcard.example'), csp);
+    assert.ok(!csp.includes('javascript:'), csp);
     assert.equal(res.headers.get('x-content-type-options'), 'nosniff');
     assert.equal(res.headers.get('x-frame-options'), 'DENY');
     assert.equal(res.headers.get('referrer-policy'), 'no-referrer');
   }
+
+  // /api/preview-policy mirrors the daemon CSP allowlist for both permanent and read-only link tokens.
+  const policyPerm = await req('/api/preview-policy', TOKEN);
+  assert.equal(policyPerm.status, 200);
+  assert.deepEqual(await policyPerm.json(), {
+    loopback: true,
+    previewPort: 8799,
+    allowedOrigins: ['https://preview.dev.example:8443'],
+  });
+  const issued = await (await req('/api/auth/link-tokens', TOKEN, { method: 'POST', body: JSON.stringify({}) })).json() as { token: string };
+  const policyLink = await req('/api/preview-policy', issued.token);
+  assert.equal(policyLink.status, 200);
+  assert.deepEqual(await policyLink.json(), {
+    loopback: true,
+    previewPort: 8799,
+    allowedOrigins: ['https://preview.dev.example:8443'],
+  });
+  assert.equal((await req('/api/preview-policy', undefined)).status, 401);
+
+  assert.deepEqual(
+    normalizePreviewOrigins('https://a.example:3000, https://b.example https://bad.example/p http://u:p@c.example'),
+    ['https://a.example:3000', 'https://b.example'],
+  );
 
   const assetRes = await fetch(base + '/bootstrap.js');
   assert.equal(assetRes.status, 200);

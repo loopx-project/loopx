@@ -82,5 +82,12 @@ test('a standalone playground uses the same picker and Hub storage', { timeout: 
     await page.unroute(`**/api/threads/${thread.id}/preview-notes`);
     await page.getByRole('button', { name: '保存注释', exact: true }).click();
     await page.getByRole('button', { name: '发送批注 2', exact: true }).waitFor();
+
+    // An unapproved non-loopback origin renders an actionable alert instead of a CSP-blocked iframe.
+    await page.goto(`${daemon.base}/#/thread/${thread.id}?preview=${encodeURIComponent('https://unapproved.example/app')}`);
+    const alert = page.locator('.preview .panel-error[role="alert"]');
+    await alert.waitFor();
+    assert.ok((await alert.innerText()).includes('https://unapproved.example'));
+    assert.equal(await page.locator('.preview-frame').count(), 0);
   } finally { await context.close(); await new Promise(resolve => server.close(resolve)); }
 });

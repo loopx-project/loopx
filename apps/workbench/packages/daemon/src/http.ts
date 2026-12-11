@@ -99,6 +99,11 @@ export interface HttpDeps {
    * the app (and its pages could reach into it). Null when no preview port could be opened.
    */
   previewPort?: number | null;
+  /**
+   * Optional explicitly approved external origins (e.g. from LOOPX_WORKBENCH_PREVIEW_ORIGINS)
+   * permitted in Workbench preview iframes alongside local loopback dev servers and previewPort.
+   */
+  previewAllowedOrigins?: readonly string[];
 }
 
 const MAX_BODY = 1024 * 1024;
@@ -225,19 +230,64 @@ function parsePreviewHost(hostHeader: string | undefined): string | null {
   return host ? host[1]! : null;
 }
 
+const LOOPBACK_PREVIEW_FRAME_SOURCES = [
+  'http://127.0.0.1:*',
+  'https://127.0.0.1:*',
+  'http://localhost:*',
+  'https://localhost:*',
+] as const;
+
+export function normalizePreviewOrigin(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed || /[\s;,'"]/u.test(trimmed)) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+  if (parsed.username || parsed.password || parsed.search || parsed.hash) return null;
+  if (parsed.pathname !== '/' && parsed.pathname !== '') return null;
+  if (!parsed.hostname || parsed.hostname.includes('*')) return null;
+  return parsed.origin;
+}
+
+export function normalizePreviewOrigins(raw: readonly string[] | string | undefined): string[] {
+  const entries = typeof raw === 'string'
+    ? raw.split(/[\s,]+/u)
+    : Array.isArray(raw)
+      ? raw
+      : [];
+  const seen = new Set<string>();
+  for (const entry of entries) {
+    const normalized = normalizePreviewOrigin(entry);
+    if (normalized) seen.add(normalized);
+  }
+  return [...seen].sort();
+}
+
 /**
  * Strict Content-Security-Policy for the Workbench SPA HTML shell: blocks inline/eval script
- * execution and cross-origin embedding while permitting same-origin assets, blobs, WebSockets, and
- * (when configured) the daemon's isolated preview-port origin in iframes.
+ * execution and cross-origin embedding while permitting same-origin assets, blobs, WebSockets,
+ * standalone local loopback development previews, the daemon's isolated preview-port origin, and
+ * any explicitly configured preview origins in iframes.
  */
-export function workbenchSpaCsp(hostHeader?: string, previewPort?: number | null): string {
-  const frameSources = ["'self'", 'blob:'];
+export function workbenchSpaCsp(
+  hostHeader?: string,
+  previewPort?: number | null,
+  allowedOrigins?: readonly string[],
+): string {
+  const frameSources = new Set<string>(["'self'", 'blob:', ...LOOPBACK_PREVIEW_FRAME_SOURCES]);
   if (typeof previewPort === 'number' && Number.isInteger(previewPort) && previewPort > 0 && previewPort <= 65535) {
     const host = parsePreviewHost(hostHeader);
     if (host) {
-      frameSources.push(`http://${host}:${previewPort}`);
-      frameSources.push(`https://${host}:${previewPort}`);
+      frameSources.add(`http://${host}:${previewPort}`);
+      frameSources.add(`https://${host}:${previewPort}`);
     }
+  }
+  for (const origin of normalizePreviewOrigins(allowedOrigins)) {
+    frameSources.add(origin);
   }
   return [
     "default-src 'self'",
@@ -247,7 +297,7 @@ export function workbenchSpaCsp(hostHeader?: string, previewPort?: number | null
     "media-src 'self' data: blob:",
     "font-src 'self' data:",
     "connect-src 'self' ws: wss:",
-    `frame-src ${frameSources.join(' ')}`,
+    `frame-src ${[...frameSources].join(' ')}`,
     "worker-src 'self' blob:",
     "object-src 'none'",
     "base-uri 'self'",
@@ -262,6 +312,7 @@ function serveStatic(
   webDir: string,
   urlPath: string,
   previewPort?: number | null,
+  previewAllowedOrigins?: readonly string[],
 ): void {
   let rel: string;
   try {
@@ -291,7 +342,7 @@ function serveStatic(
     'X-Content-Type-Options': 'nosniff',
   };
   if (ext === '.html') {
-    headers['Content-Security-Policy'] = workbenchSpaCsp(req.headers.host, previewPort);
+    headers['Content-Security-Policy'] = workbenchSpaCsp(req.headers.host, previewPort, previewAllowedOrigins);
     headers['X-Frame-Options'] = 'DENY';
     headers['Referrer-Policy'] = 'no-referrer';
   }
@@ -379,6 +430,7 @@ function serveDownload(
 
 export function createHttpServer(deps: HttpDeps): Server {
   const { manager, registry, terminals, desktop, hosts, scheduler, extensions, voice, trusted, token, webDir, version, autotitle, localSessions, machineUsage } = deps;
+  const previewAllowedOrigins = normalizePreviewOrigins(deps.previewAllowedOrigins);
   const pets = deps.pets ?? new PetService();
   const withCurrentRoots = <T>(operation: () => Promise<T>) =>
     manager.dirs ? manager.dirs.withCurrentRoots(operation) : operation();
@@ -390,7 +442,9 @@ export function createHttpServer(deps: HttpDeps): Server {
 
     if (path.startsWith('/pets/') && (method === 'GET' || method === 'HEAD') && pets.serve(path, res)) return;
     if (!path.startsWith('/api/')) {
-      if (webDir && (method === 'GET' || method === 'HEAD')) return serveStatic(req, res, webDir, path, deps.previewPort);
+      if (webDir && (method === 'GET' || method === 'HEAD')) {
+        return serveStatic(req, res, webDir, path, deps.previewPort, previewAllowedOrigins);
+      }
       res.writeHead(404).end();
       return;
     }
@@ -429,6 +483,16 @@ export function createHttpServer(deps: HttpDeps): Server {
       return sendJson(res, 200, activeLink
         ? { kind: 'link', linkId: activeLink.id, expiresAt: activeLink.expiresAt, scope: activeLink.scope }
         : { kind: 'link' });
+    }
+    // Single-source preview origin policy matching the SPA Content-Security-Policy frame-src list.
+    if (path === '/api/preview-policy' && method === 'GET') {
+      return sendJson(res, 200, {
+        loopback: true,
+        previewPort: typeof deps.previewPort === 'number' && Number.isInteger(deps.previewPort) && deps.previewPort > 0 && deps.previewPort <= 65535
+          ? deps.previewPort
+          : null,
+        allowedOrigins: previewAllowedOrigins,
+      });
     }
     // Issuing, listing and revoking link tokens is the permanent token's alone: a link must not
     // extend its own life or mint siblings.

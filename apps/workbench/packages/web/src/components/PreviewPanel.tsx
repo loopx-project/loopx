@@ -4,7 +4,7 @@ import type { Api, TextFile } from '../api';
 import { PREVIEWABLE_FILE } from '../paths';
 import { IconBack, IconClose, IconExternal, IconRefresh } from './icons';
 import { DockPanel } from './DockPanel';
-import { externalPreview } from '../preview-notes';
+import { externalPreview, isApprovedExternalPreview, isLoopbackPreviewOrigin } from '../preview-notes';
 import { PreviewAnnotations } from './PreviewAnnotations';
 import { t } from '../i18n';
 
@@ -33,25 +33,50 @@ export function PreviewPanel({ api, threadId, path, onClose, docked = false, onB
   const frame = useRef<HTMLIFrameElement>(null);
   const [error, setError] = useState<string | null>(null);
   const [url, setUrl] = useState<string | null>(null);
+  const [blockedExternalUrl, setBlockedExternalUrl] = useState<string | null>(null);
   const [refreshedAt, setRefreshedAt] = useState(0);
   const [mode, setMode] = useState<'preview' | 'source'>('preview');
   const [sourceFile, setSourceFile] = useState<TextFile | null>(null);
   const [sourceLoading, setSourceLoading] = useState(false);
   const [sourceError, setSourceError] = useState<string | null>(null);
   const alive = useRef(true);
-  const external = externalPreview(path, typeof window !== 'undefined' ? window.location.origin : '');
-  const canToggleSource = !external && PREVIEWABLE_FILE.test(path);
+  const isExternalPath = /^https?:\/\//i.test(path);
+  const canToggleSource = !isExternalPath && PREVIEWABLE_FILE.test(path);
 
   const load = useCallback(async () => {
     setError(null);
+    setBlockedExternalUrl(null);
     try {
-      const ext = externalPreview(path, typeof window !== 'undefined' ? window.location.origin : '');
-      const signed = ext ?? (await api.previewLink(threadId, path)).url;
+      const appOrigin = typeof window !== 'undefined' ? window.location.origin : '';
+      const ext = externalPreview(path, appOrigin);
+      if (ext) {
+        let approved = isLoopbackPreviewOrigin(ext);
+        if (!approved) {
+          const policy = typeof api.previewPolicy === 'function'
+            ? await api.previewPolicy().catch(() => null)
+            : null;
+          approved = isApprovedExternalPreview(ext, appOrigin, policy);
+        }
+        if (!alive.current) return;
+        if (!approved) {
+          setUrl(null);
+          setBlockedExternalUrl(ext);
+          setError(t('preview.blockedOrigin', new URL(ext).origin));
+          return;
+        }
+        setUrl(ext);
+        setRefreshedAt(Date.now());
+        return;
+      }
+      const signed = (await api.previewLink(threadId, path)).url;
       if (!alive.current) return;
       setUrl(signed);
       setRefreshedAt(Date.now());
     } catch (e) {
-      if (alive.current) setError(e instanceof Error ? e.message : String(e));
+      if (alive.current) {
+        setUrl(null);
+        setError(e instanceof Error ? e.message : String(e));
+      }
     }
   }, [api, threadId, path]);
 
@@ -124,7 +149,13 @@ export function PreviewPanel({ api, threadId, path, onClose, docked = false, onB
           <IconRefresh size={14} /> {t('preview.refresh')}
         </button>
         {mode === 'preview' && (
-          <button className="ghost" onClick={() => url && window.open(url, '_blank', 'noopener,noreferrer')}>
+          <button
+            className="ghost"
+            onClick={() => {
+              const target = url ?? blockedExternalUrl;
+              if (target) window.open(target, '_blank', 'noopener,noreferrer');
+            }}
+          >
             <IconExternal size={14} /> {t('preview.newTab')}
           </button>
         )}
@@ -146,7 +177,18 @@ export function PreviewPanel({ api, threadId, path, onClose, docked = false, onB
       ) : null}
     </div>
   ) : <>
-    {error && <p className="panel-error" role="alert">{error} <button className="text-btn" onClick={() => void load()}>{t('common.retry')}</button></p>}
+    {error && (
+      <p className="panel-error" role="alert">
+        {error}{' '}
+        {blockedExternalUrl ? (
+          <button className="text-btn" onClick={() => window.open(blockedExternalUrl, '_blank', 'noopener,noreferrer')}>
+            {t('preview.newTab')}
+          </button>
+        ) : (
+          <button className="text-btn" onClick={() => void load()}>{t('common.retry')}</button>
+        )}
+      </p>
+    )}
     {url ? (
       <iframe
         ref={frame}
