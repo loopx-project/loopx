@@ -860,6 +860,61 @@ def _handle_turn_command_scoped(
                 print_payload(payload, output_format(args), _render_loopx_turn_plan_markdown)
                 return 0
 
+            spend_admission: dict[str, Any] | None = None
+            spend_turn_instance_id = ""
+            if (
+                getattr(args, "spend_ceiling_guard", False)
+                and args.execute
+                and (payload.get("route") or {}).get("would_invoke_host") is True
+            ):
+                transaction = payload.get("transaction")
+                transaction = transaction if isinstance(transaction, Mapping) else {}
+                spend_turn_instance_id = str(
+                    transaction.get("turn_instance_id")
+                    or transaction.get("turn_key")
+                    or ""
+                )
+                from .spend_ceiling_turn import admit_turn_spend, launch_bound_from_args
+
+                try:
+                    spend_admission = admit_turn_spend(
+                        runtime_root=runtime_root,
+                        goal_id=args.goal_id,
+                        agent_id=args.agent_id,
+                        turn_instance_id=spend_turn_instance_id,
+                        launch_bound=launch_bound_from_args(args),
+                    )
+                except (OSError, ValueError, RuntimeError) as exc:
+                    payload.update(
+                        mode="run_once", status="spend_ceiling_unavailable",
+                        execute=bool(args.execute), executed=False,
+                        spend_ceiling={"error": str(exc)},
+                    )
+                    from ..capabilities.turn_start import attach_turn_start_effects
+
+                    attach_turn_start_effects(payload, turn_start_hook_dispatch)
+                    project_preparation_effects(payload)
+                    print_payload(
+                        payload, output_format(args),
+                        _render_loopx_turn_execution_markdown,
+                    )
+                    return 1
+                if spend_admission.get("admitted") is not True:
+                    payload.update(
+                        mode="run_once", status="spend_ceiling_denied",
+                        execute=bool(args.execute), executed=False,
+                        spend_ceiling=spend_admission.get("decision") or {},
+                    )
+                    from ..capabilities.turn_start import attach_turn_start_effects
+
+                    attach_turn_start_effects(payload, turn_start_hook_dispatch)
+                    project_preparation_effects(payload)
+                    print_payload(
+                        payload, output_format(args),
+                        _render_loopx_turn_execution_markdown,
+                    )
+                    return 1
+
             from .turn_run_once import execute_turn_run_once
 
             payload = execute_turn_run_once(
@@ -887,6 +942,24 @@ def _handle_turn_command_scoped(
             )
             if payload.get("status") == "preview" and role_launch_fingerprint is not None:
                 payload["role_launch_fingerprint"] = role_launch_fingerprint
+            if spend_admission is not None and spend_admission.get("admitted") is True:
+                from .spend_ceiling_turn import (
+                    host_started_from_payload,
+                    settle_or_release_turn_spend,
+                )
+
+                try:
+                    settlement = settle_or_release_turn_spend(
+                        runtime_root=runtime_root,
+                        goal_id=args.goal_id,
+                        agent_id=args.agent_id,
+                        turn_instance_id=spend_turn_instance_id,
+                        host_started=host_started_from_payload(payload),
+                    )
+                except (OSError, ValueError, RuntimeError) as exc:
+                    settlement = {"settled": False, "error": str(exc)}
+                if settlement is not None:
+                    payload["spend_ceiling_settlement"] = settlement
         else:
             raise ValueError("turn requires the `plan` or `run-once` subcommand")
     except Exception as exc:  # noqa: BLE001 - CLI boundary renders typed JSON failure

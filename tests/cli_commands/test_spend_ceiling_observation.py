@@ -7,11 +7,11 @@ from pathlib import Path
 import pytest
 
 from loopx.cli import build_parser
-from loopx.cli_commands.spend_ceiling import (
+from loopx.cli_commands.spend_ceiling import handle_spend_ceiling_command
+from loopx.control_plane.quota.spend_observation import (
     _observed_for_rules,
     _observed_spend,
     _rule_bindings,
-    handle_spend_ceiling_command,
 )
 from loopx.control_plane.effect_runtime import effect_runtime_result
 from loopx.control_plane.runtime.effect_client_errors import EffectRuntimeRejected

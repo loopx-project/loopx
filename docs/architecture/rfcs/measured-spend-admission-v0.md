@@ -306,8 +306,8 @@ All rows must pass on File and SQLite with real CLI entrypoints, not mocks.
   observed spend, headroom, window, coverage and the last denial reason.
 - Typed reason codes: `spend_ceiling_exceeded`,
   `spend_measurement_unreadable`, `spend_price_unknown`,
-  `spend_launch_bound_unavailable`, `spend_reservation_breach`,
-  `spend_ceiling_conflict`.
+  `spend_launch_bound_unit_mismatch`, `spend_launch_bound_unavailable`,
+  `spend_reservation_breach`, `spend_ceiling_conflict`.
 - Operator actions: configure, preview, read, and release a reservation with a
   recorded cannot-spend attestation. No action releases a reservation by age.
 - Denials are idempotent and visible in the existing decision projection so

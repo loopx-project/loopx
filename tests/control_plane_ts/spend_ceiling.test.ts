@@ -105,6 +105,54 @@ test("hard mode denies when observed plus bound exceeds the ceiling", () => {
   assert.equal(fit.headroom_before, 600);
 });
 
+test("a bound in another unit is a typed mismatch, not a rejection", () => {
+  const pairs = [["tokens", "usd"], ["usd", "tokens"]] as const;
+  for (const [ruleUnit, boundUnit] of pairs) {
+    const decision = evaluateSpendDecision({
+      goalId: goal, agentId: null,
+      rules: [ruleUnit === "usd"
+        ? rule({ unit: "usd", amount: 5 })
+        : rule()],
+      observations: {"": { unit: ruleUnit, observed: 0, coverage: "complete" }},
+      launchBound: { unit: boundUnit, amount: 1, source: "host", readback_id: "r1" },
+    });
+    assert.equal(decision.decision, "deny", `${ruleUnit} rule with ${boundUnit} bound`);
+    assert.equal(decision.reason_code, "spend_launch_bound_unit_mismatch");
+  }
+});
+
+test("a soft rule also rejects a bound in another unit", () => {
+  const decision = evaluateSpendDecision({
+    goalId: goal, agentId: null,
+    rules: [rule({ unit: "usd", amount: 5, mode: "soft" })],
+    observations: {"": { unit: "usd", observed: 1, coverage: "complete" }},
+    launchBound: { unit: "tokens", amount: 100, source: "host", readback_id: "r1" },
+  });
+  assert.equal(decision.decision, "deny");
+  assert.equal(decision.reason_code, "spend_launch_bound_unit_mismatch");
+});
+
+test("a cross-unit bound writes no reservation on a soft rule", () => withRoot(async root => {
+  await manageSpendCeiling({
+    runtime_root: root, goal_id: goal, operation: "configure", execute: true,
+    unit: "usd", mode: "soft", window: "24h", amount: 5,
+    owner_reference: "owner", expected_revision: 0,
+  });
+  const soft = await manageSpendCeiling({
+    runtime_root: root, goal_id: goal, operation: "admit", request_id: "req-soft",
+    observations: {"": { unit: "usd", observed: 1, coverage: "complete" }},
+    launch_bound: { unit: "tokens", amount: 100, source: "host", readback_id: "r1" },
+  });
+  assert.equal((soft.decision as Record<string, unknown>).decision, "deny");
+  assert.equal((soft.decision as Record<string, unknown>).reason_code,
+    "spend_launch_bound_unit_mismatch");
+  assert.equal(soft.reservation, undefined);
+  const read = await manageSpendCeiling({
+    runtime_root: root, goal_id: goal, operation: "read", agent_id: null,
+  });
+  assert.deepEqual(read.outstanding_reserved, []);
+}));
+
 test("soft mode admits without a bound but never claims a hard stop", () => {
   const decision = evaluateSpendDecision({
     goalId: goal, agentId: null, rules: [rule({ mode: "soft" })],
@@ -817,7 +865,7 @@ test("stacked rules in different units cannot hold one bound", () => {
     launchBound: { unit: "tokens", amount: 10, source: "host", readback_id: "r1" },
   });
   assert.equal(decision.decision, "deny");
-  assert.equal(decision.reason_code, "spend_launch_bound_unavailable");
+  assert.equal(decision.reason_code, "spend_launch_bound_unit_mismatch");
 });
 
 test("a policy change between observation and reservation is rejected", () => withRoot(async root => {

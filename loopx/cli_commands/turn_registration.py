@@ -224,6 +224,38 @@ def register_turn_commands(
         "--manual-interval-bypass-reason",
         help="Explicit manual intent; bypass only the interval and record this start.",
     )
+    run_once.add_argument(
+        "--spend-ceiling-guard",
+        action="store_true",
+        default=False,
+        help=(
+            "Opt this Turn into the managed spend-ceiling admission gate. "
+            "Inactive by default; a hard rule also needs an explicit "
+            "provider-enforced launch bound."
+        ),
+    )
+    run_once.add_argument(
+        "--spend-launch-bound-amount",
+        type=float,
+        default=None,
+        help="Provider-enforced upper bound for this launch, in the rule's unit.",
+    )
+    run_once.add_argument(
+        "--spend-launch-bound-unit",
+        choices=["tokens", "usd"],
+        default=None,
+        help="Unit of --spend-launch-bound-amount.",
+    )
+    run_once.add_argument(
+        "--spend-launch-bound-source",
+        default=None,
+        help="Who enforces the bound, for example a host profile or provider.",
+    )
+    run_once.add_argument(
+        "--spend-launch-bound-readback-id",
+        default=None,
+        help="Stable id of the readback that proves the bound.",
+    )
     adapters.add_argument(
         "--host-command-json",
         "--host-adapter-command-json",
