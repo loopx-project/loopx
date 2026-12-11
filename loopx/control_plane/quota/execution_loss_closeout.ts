@@ -186,6 +186,7 @@ export async function observeFencedExecution(root: string, identity: ReturnType<
     && lease.owner === identity.agent_id && leaseIsActive(lease, now) && writerEligible;
   return {original_prepared_epoch: prepared.prepared_lease_epoch, current_lease_epoch: lease.lease_epoch,
     current_lease_version: lease.version, current_owner: lease.owner,
+    current_lease_idempotency_key: lease.idempotency_key,
     current_control_writer_active: false, can_reclaim_control_writer: false,
     unclaimed_original_active_lease: unclaimedOriginalActiveLease};
 }

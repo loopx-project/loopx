@@ -65,6 +65,15 @@ export interface CoordinationTodoClaimInput {
   /** Optional causal binding materialized atomically with an actual runnable claim. */
   readonly replan_obligation_id?: string;
   readonly lease_request?: CoordinationTodoClaimLeaseRequest | null;
+  /** Admission constraint binding this claim to one observed active lease
+   * generation, not a new business intent. The claim commits only while the
+   * canonical lease is still active, owned by the claiming agent, and carries
+   * exactly this key and version; anything else fails closed without touching
+   * the Todo or the lease. */
+  readonly required_active_lease?: {
+    readonly idempotency_key: string;
+    readonly expected_version: number;
+  } | null;
   readonly manage_execution?: boolean;
   readonly ttl_seconds?: number;
   /** Admission constraint on every attempt and replay, not a new business intent. */
@@ -327,6 +336,22 @@ function normalizeLeaseRequest(value: unknown): CoordinationTodoClaimLeaseReques
   };
 }
 
+function normalizeRequiredActiveLease(value: unknown):
+    { idempotency_key: string; expected_version: number } | null {
+  if (value === undefined || value === null) return null;
+  const binding = canonicalAuthorityObject(value, "required_active_lease");
+  const expectedVersion = binding.expected_version;
+  if (!Number.isSafeInteger(expectedVersion) || Number(expectedVersion) < 0) {
+    throw new AuthorityStoreProtocolError(
+      "required_active_lease.expected_version must be a non-negative safe integer",
+    );
+  }
+  return {
+    idempotency_key: normalizeIdempotencyKey(binding.idempotency_key),
+    expected_version: expectedVersion as number,
+  };
+}
+
 function activeLeaseForOwner(
   lease: JsonObject | undefined,
   owner: string,
@@ -390,6 +415,7 @@ async function executeClaimAttempt(
         ? null : normalizeTodoAgent(rawInput.actor_agent_id, "actor_agent_id"),
       registered_agents: normalizeRegisteredTodoAgents(rawInput.registered_agents),
       lease_request: normalizeLeaseRequest(rawInput.lease_request),
+      required_active_lease: normalizeRequiredActiveLease(rawInput.required_active_lease),
       ttl_seconds: rawInput.ttl_seconds === undefined || rawInput.ttl_seconds === null
         ? undefined : normalizeTtl(rawInput.ttl_seconds),
     };
@@ -399,6 +425,13 @@ async function executeClaimAttempt(
     }
     if (input.manage_execution && (input.lease_request != null || input.actor_agent_id !== input.claimed_by)) {
       throw new AuthorityStoreProtocolError("Managed execution requires the claiming actor and no explicit lease request");
+    }
+    if (input.required_active_lease != null &&
+        (input.lease_request != null || input.manage_execution === true ||
+         input.actor_agent_id !== input.claimed_by)) {
+      throw new AuthorityStoreProtocolError(
+        "A bound recovery claim requires the claiming actor, no explicit lease request, and no managed execution",
+      );
     }
     if (input.ttl_seconds !== undefined && !input.manage_execution) {
       throw new AuthorityStoreProtocolError("Managed execution TTL requires manage_execution and no explicit lease request");
@@ -600,6 +633,30 @@ async function executeClaimAttempt(
   }
   if (authority.status === "rejected") {
     return rejectClaim(authority.reason_code, authority.reason, authority);
+  }
+
+  // A bound recovery claim commits only while the canonical lease is still the
+  // exact active generation the recovery packet observed. Anything else —
+  // expired, released, taken over, or advanced — fails closed here: the
+  // execution-loss closeout this recovery names requires that generation to
+  // stay put, and silently allocating a new lease would break its proof. The
+  // caller must re-read the original Turn recovery packet instead.
+  const requiredLease = input.required_active_lease ?? null;
+  if (requiredLease !== null) {
+    const observedLease = projection.leases.get(input.todo_id);
+    const boundLease = observedLease !== undefined
+      && activeLeaseForOwner(observedLease, input.claimed_by, input.now)
+      && observedLease.idempotency_key === requiredLease.idempotency_key
+      && observedLease.version === requiredLease.expected_version;
+    if (!boundLease) return rejectClaim("required_active_lease_mismatch",
+      "The observed active task lease generation changed or expired, so this bound claim did not run; keep the Todo and lease state and re-run the guard for the original Turn to read a fresh recovery packet.",
+      {todo_id: input.todo_id,
+       required_lease_idempotency_key: requiredLease.idempotency_key,
+       required_lease_expected_version: requiredLease.expected_version,
+       ...(observedLease === undefined ? {} : {
+         observed_lease_status: typeof observedLease.status === "string" ? observedLease.status : null,
+         observed_lease_owner: typeof observedLease.owner === "string" ? observedLease.owner : null,
+         observed_lease_version: typeof observedLease.version === "number" ? observedLease.version : null})});
   }
 
   const handoffMode = typeof head.head.handoff_mode === "string"

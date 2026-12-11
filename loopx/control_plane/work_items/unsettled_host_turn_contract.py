@@ -106,9 +106,16 @@ def recovery_cli_actions(
             ])
         if proof.get("unclaimed_original_active_lease") is True and lifecycle_actor_args:
             writer = shlex.quote(str(proof["current_owner"]))
+            lease_key = proof.get("current_lease_idempotency_key")
+            lease_version = proof.get("current_lease_version")
+            if (not isinstance(lease_key, str) or not lease_key.strip()
+                    or not isinstance(lease_version, int) or isinstance(lease_version, bool)):
+                raise RuntimeError("execution-loss claim recovery is missing its observed active lease identity")
+            binding = (f" --require-lease-idempotency-key {shlex.quote(lease_key.strip())}"
+                       f" --require-lease-expected-version {lease_version}")
             actions.extend([
-                "The binding Todo records no claim holder while the active task lease already belongs to the original Agent. Run the thin managed claim below to record that claim holder; it must leave the lease unchanged, so reuse the inspected lease key and version for the closeout.",
-                f"{command_prefix} todo claim {scope}{lifecycle_actor_args} --claimed-by {writer} --thin",
+                "The binding Todo records no claim holder while the active task lease already belongs to the original Agent. Run the thin managed claim below to record that claim holder; it is bound to the observed lease generation and allocates no lease. If it fails because that lease expired or changed, keep the Todo and lease state and re-run the guard for the original Turn to read a fresh recovery packet; never retry with a newly acquired lease.",
+                f"{command_prefix} todo claim {scope}{lifecycle_actor_args} --claimed-by {writer} --thin{binding}",
                 inspect_lease,
             ])
         actions.extend([

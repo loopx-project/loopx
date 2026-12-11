@@ -304,8 +304,12 @@ The preview checks the same fences as commit. Execute the same command without
 and the Todo remains open for a separately admitted Turn. When the binding
 Todo records no claim holder while the active task lease already belongs to
 the original Agent, the packet also projects the thin managed
-`todo claim --claimed-by <agent>` step; execute it first, verify the lease
-key and version are unchanged, then close out with that same proof. Any other
+`todo claim --claimed-by <agent>` step bound to the observed lease key and
+version; the claim allocates no lease. Execute it first, verify the lease
+key and version are unchanged, then close out with that same proof. If the
+bound claim fails because that lease expired or changed, it leaves the Todo
+and lease state untouched; re-run the guard for the original Turn and use
+its fresh recovery packet instead of a newly acquired lease. Any other
 absent or foreign control-writer proof holds settlement.
 
 原 Turn 尚未开始写回或扣额，且 File 或 SQLite 权威源确认准入租约已换代时，
@@ -320,8 +324,11 @@ Todo 与 Turn 身份及当前控制写入凭据运行投影的
 `--dry-run` 提交，读回 `typed_blocked_writeback_no_spend`。原准入回执保留，
 Todo 仍可由新 Turn 依法接续。当绑定的 Todo 尚未记录认领人、而当前活跃任务租约
 已属于原 Agent 时，恢复投影还会给出轻量托管的
-`todo claim --claimed-by <agent>` 步骤；先执行该步骤，确认租约 key 与 version
-未变，再用同一凭据收尾。其余缺失或归属其他 Agent 的控制写入凭据仍保持等待。
+`todo claim --claimed-by <agent>` 步骤，并绑定观测到的租约 key 与 version；
+该认领不分配租约。先执行该步骤，确认租约 key 与 version 未变，再用同一凭据收尾。
+若绑定认领因租约到期或变更而失败，Todo 与租约状态保持不变；应重跑原 Turn 的
+guard 并使用其新的恢复包，而不是换用新取得的租约。其余缺失或归属其他 Agent 的
+控制写入凭据仍保持等待。
 
 An admitted advancement Todo can also become persistently `blocked` through
 its ordinary owner-authorized lifecycle. Its original Turn then offers the
