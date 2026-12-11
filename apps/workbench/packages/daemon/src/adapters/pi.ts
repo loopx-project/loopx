@@ -497,7 +497,7 @@ class PiSession implements AgentSession {
   private firstTokenMs: number | undefined;
   private readonly pending = new Map<string, { resolve(v: any): void; reject(e: Error): void }>();
   private hooks: TurnHooks | null = null;
-  private turn: { resolve(r: TurnResult): void; error?: string; plan?: PlanReply; submitted?: boolean; started?: boolean; background?: boolean } | null = null;
+  private turn: { resolve(r: TurnResult): void; error?: string; plan?: PlanReply; submitted?: boolean; started?: boolean; background?: boolean; awaitingHandledState?: boolean; cancelRequested?: boolean } | null = null;
   private buffer = '';
   private exited = false;
   private closing: Promise<void> | null = null;
@@ -636,9 +636,21 @@ class PiSession implements AgentSession {
         // runs stay attached until `agent_settled`, while no-op handled commands finish promptly.
         const activeTurn = this.turn;
         if (!activeTurn.started) {
+          if (activeTurn.cancelRequested) {
+            this.finishTurn('cancelled');
+            void this.refreshAndPushGoal();
+            return;
+          }
+          activeTurn.awaitingHandledState = true;
           void this.request('get_state', {}).then(
             state => {
               if (this.turn !== activeTurn || activeTurn.started) return;
+              activeTurn.awaitingHandledState = false;
+              if (activeTurn.cancelRequested) {
+                this.finishTurn('cancelled');
+                void this.refreshAndPushGoal();
+                return;
+              }
               const busy = state?.isStreaming === true
                 || (typeof state?.pendingMessageCount === 'number' && state.pendingMessageCount > 0);
               if (!busy) {
@@ -647,10 +659,10 @@ class PiSession implements AgentSession {
               }
             },
             () => {
-              if (this.turn === activeTurn && !activeTurn.started) {
-                this.finishTurn('end_turn');
-                void this.refreshAndPushGoal();
-              }
+              if (this.turn !== activeTurn || activeTurn.started) return;
+              activeTurn.awaitingHandledState = false;
+              this.finishTurn(activeTurn.cancelRequested ? 'cancelled' : 'end_turn');
+              void this.refreshAndPushGoal();
             },
           );
         }
@@ -661,6 +673,7 @@ class PiSession implements AgentSession {
     if (record.type === 'agent_start') {
       if (this.turn) {
         this.turn.started = true;
+        this.turn.awaitingHandledState = false;
       } else if (this.sessionHooks) {
         // Extension-driven auto-continuation turn (e.g. LoopX Pi goal loop timer) starts without
         // a hub prompt. Attach a background turn so its stream and messages persist live.
@@ -934,9 +947,15 @@ class PiSession implements AgentSession {
 
   async cancel(): Promise<void> {
     if (!this.turn && !this.compacting) return;
+    if (this.turn) this.turn.cancelRequested = true;
     if (this.turn && !this.turn.submitted) { this.finishTurn('cancelled'); return; }
     if (this.compacting) this.compactCancelRequested = true;
+    const turn = this.turn;
     await this.request('abort', {}).catch(() => undefined);
+    if (turn && this.turn === turn && turn.awaitingHandledState && !turn.started) {
+      this.finishTurn('cancelled');
+      void this.refreshAndPushGoal();
+    }
   }
 
   async close(): Promise<void> {

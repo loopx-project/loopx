@@ -259,9 +259,14 @@ rl.on('line', (line) => {
         return delay ? setTimeout(answer, delay) : answer();
       }
     case 'get_state': {
+      stateReads += 1;
       const extra = process.env.FAKE_PI_SESSION_FILE ? { sessionFile: process.env.FAKE_PI_SESSION_FILE } : {};
-      if (++stateReads > 1 && process.env.FAKE_PI_IMAGE_CHECK_DELAY_MS) {
-        return setTimeout(() => reply({ sessionId, isStreaming: running, model: currentModel, ...extra }), Number(process.env.FAKE_PI_IMAGE_CHECK_DELAY_MS));
+      const delayHandled = globalThis.__fakePiDelayHandledGetState ? Number(process.env.FAKE_PI_GET_STATE_DELAY_MS || 0) : 0;
+      if (delayHandled) globalThis.__fakePiDelayHandledGetState = false;
+      const delay = delayHandled
+        || (stateReads > 1 && process.env.FAKE_PI_IMAGE_CHECK_DELAY_MS ? Number(process.env.FAKE_PI_IMAGE_CHECK_DELAY_MS) : 0);
+      if (delay) {
+        return setTimeout(() => reply({ sessionId, isStreaming: running, model: currentModel, ...extra }), delay);
       }
       return reply({ sessionId, isStreaming: running, model: currentModel, ...extra });
     }
@@ -289,6 +294,7 @@ rl.on('line', (line) => {
         .replace(/<loopx-context kind="(?:fork-anchor|forks)">[\s\S]*?<\/loopx-context>/g, '')
         .replace(/<loochat-(?:fork-anchor|forks)>[\s\S]*?<\/loochat-(?:fork-anchor|forks)>/g, '');
       if (cmd.message === '/handled-noop') {
+        if (process.env.FAKE_PI_GET_STATE_DELAY_MS) globalThis.__fakePiDelayHandledGetState = true;
         return reply({ disposition: 'handled' });
       }
       if (cmd.message === '/handled-followup' || cmd.message === '/loopx resume') {
@@ -329,6 +335,38 @@ rl.on('line', (line) => {
           running = false;
           out({ type: 'agent_settled', aborted: false });
         }, 25);
+        return;
+      }
+      if (askBody.trim().endsWith('trigger-double-bg-turn')) {
+        running = true;
+        reply({ disposition: 'started' });
+        out({ type: 'agent_start' });
+        out({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', contentIndex: 0, delta: 'initial turn done' } });
+        running = false;
+        out({ type: 'agent_settled', aborted: false });
+        const delayMs = Number(process.env.FAKE_PI_STATS_DELAY_MS || 0);
+        setTimeout(() => {
+          running = true;
+          out({ type: 'agent_start' });
+          out({ type: 'message_start', message: { role: 'assistant', timestamp: Date.now() } });
+          out({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', contentIndex: 0, delta: 'bg turn 1 update' } });
+          running = false;
+          out({ type: 'agent_settled', aborted: false });
+          setTimeout(() => {
+            running = true;
+            out({ type: 'agent_start' });
+            out({ type: 'message_start', message: { role: 'assistant', timestamp: Date.now() } });
+            out({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', contentIndex: 0, delta: 'bg turn 2 in flight' } });
+            const releaseFile = 'bg-turn2-release';
+            const poll = setInterval(() => {
+              if (!existsSync(releaseFile)) return;
+              clearInterval(poll);
+              running = false;
+              out({ type: 'agent_settled', aborted: false });
+            }, 15);
+            poll.unref();
+          }, 25);
+        }, delayMs + 40);
         return;
       }
       if (cmd.message.startsWith('auto-compact')) {
