@@ -3,7 +3,13 @@
  * redaction, compaction, gate projection, and frontstage payload assembly.
  */
 
-import type {JsonObject, JsonValue} from "../effect_program.ts";
+import {
+  compactPythonWhitespace,
+  isPythonWhitespaceCode,
+} from "../coordination/python_whitespace.ts";
+import type {JsonObject} from "../runtime_decode.ts";
+
+type JsonValue = unknown;
 import {EffectRuntimeRequestError} from "../effect_runtime_errors.ts";
 
 export const CHANNEL_PROJECTION_SCHEMA = "goal_channel_projection_v0";
@@ -120,18 +126,28 @@ export function isPrivateChannelValue(value: unknown): boolean {
   return CHANNEL_PRIVATE_TEXT_MARKERS.some((marker) => lowered.includes(marker));
 }
 
+function rstripPythonWhitespace(value: string): string {
+  let end = value.length;
+  while (end > 0 && isPythonWhitespaceCode(value.charCodeAt(end - 1))) {
+    end -= 1;
+  }
+  return end === value.length ? value : value.slice(0, end);
+}
+
 export function compactChannelText(value: unknown, limit = 180): string | null {
   if (value === null || value === undefined || isPrivateChannelValue(value)) {
     return null;
   }
-  const text = pyStr(value).trim().split(/\s+/).filter(Boolean).join(" ");
+  const text = compactPythonWhitespace(pyStr(value));
   if (!text) {
     return null;
   }
-  if (text.length <= limit) {
+  const chars = Array.from(text);
+  if (chars.length <= limit) {
     return text;
   }
-  return `${text.slice(0, Math.max(0, limit - 1)).trimEnd()}...`;
+  const prefix = rstripPythonWhitespace(chars.slice(0, Math.max(0, limit - 1)).join(""));
+  return `${prefix}...`;
 }
 
 function firstText(values: readonly unknown[], limit = 180): string | null {

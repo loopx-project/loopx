@@ -95,4 +95,14 @@ test("buildGoalChannelProjection assembles read-only frontstage projection with 
     item: {title: "Check", goal_bound: false, priority: ""},
   });
   assert.deepEqual(dispatch.result, {title: "Check", status: "open", goal_bound: "False"});
+
+  const supplementaryName = `${"a".repeat(118)}\u{20BB7}xy`;
+  const truncated = compactChannelText(supplementaryName, 120);
+  assert.equal(truncated, `${"a".repeat(118)}\u{20BB7}...`);
+  const built = buildGoalChannelProjection({
+    goal_id: "goal-unicode",
+    status_item: {display_name: supplementaryName},
+    generated_at: "2026-12-11T00:00:00Z",
+  });
+  assert.equal(built.display_name, `${"a".repeat(118)}\u{20BB7}...`);
 });

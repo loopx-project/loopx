@@ -278,3 +278,19 @@ def test_paired_origin_main_behavioral_parity(tmp_path: Path, monkeypatch: pytes
             runtime_root=tmp_path,
         )
         assert head_out == base_out
+
+    supplementary_name = ("a" * 118) + "\U00020BB7xy"
+    unicode_head = gcp.build_goal_channel_projection(
+        goal_id="goal-unicode",
+        status_item={"display_name": supplementary_name},
+        generated_at="2026-12-11T00:00:00+00:00",
+        runtime_root=tmp_path,
+    )
+    unicode_base = baseline.build_goal_channel_projection(
+        goal_id="goal-unicode",
+        status_item={"display_name": supplementary_name},
+        generated_at="2026-12-11T00:00:00+00:00",
+        runtime_root=tmp_path,
+    )
+    assert unicode_head["display_name"] == ("a" * 118) + "\U00020BB7..."
+    assert unicode_head == unicode_base
