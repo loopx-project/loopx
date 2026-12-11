@@ -277,7 +277,7 @@ class ArkMaChatAdapter:
             assert self.client is not None
             title = f"loopx-chat-{self.work_dir.name}"[:120]
             try:
-                if isinstance(self.client, ArkMaHttpClient):
+                if isinstance(self.client, (ArkMaHttpClient, ArkMaSubprocessClient)):
                     created = self.client.create_session(
                         agent_id=self.ark_agent_id,
                         environment_id=self.environment_id,

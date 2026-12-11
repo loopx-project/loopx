@@ -1426,3 +1426,88 @@ def test_ark_ma_subprocess_client_releases_launch_guard_before_waiting_for_outpu
         launch_guard=file_lock_guard,
     )
     assert events[0]["content"][0]["text"] == "unlocked"
+
+
+def test_ark_ma_subprocess_create_session_releases_launch_guard_before_exit(tmp_path: Path) -> None:
+    from contextlib import contextmanager
+    import sys
+    fcntl = pytest.importorskip("fcntl")
+    from loopx.control_plane.turn_driver.ark_ma_turn_host import ArkMaSubprocessClient
+
+    lock_file = tmp_path / "create-dispatch.lock"
+    lock_file.write_text("", encoding="utf-8")
+    fake_cli = tmp_path / "fake-create-cli.py"
+    fake_cli.write_text(
+        "import fcntl, json, sys, time\n"
+        f"lock_path = {str(lock_file)!r}\n"
+        "acquired = False\n"
+        "for _ in range(50):\n"
+        "    with open(lock_path, 'r+') as fh:\n"
+        "        try:\n"
+        "            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+        "            acquired = True\n"
+        "            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)\n"
+        "            break\n"
+        "        except BlockingIOError:\n"
+        "            time.sleep(0.02)\n"
+        "if 'create' in sys.argv:\n"
+        "    print(json.dumps({'id': 'sesn-unlocked' if acquired else 'sesn-locked'}))\n"
+        "else:\n"
+        "    print(json.dumps({'type': 'agent.message', 'content': [{'type': 'text', 'text': 'ok' if acquired else 'locked'}]}))\n"
+        "    print(json.dumps({'type': 'session.status_idle', 'stop_reason': {'type': 'end_turn'}}))\n",
+        encoding="utf-8",
+    )
+    wrapper = tmp_path / "fake-create-cli"
+    wrapper.write_text(f"#!/bin/sh\nexec {sys.executable} {fake_cli} \"$@\"\n", encoding="utf-8")
+    wrapper.chmod(0o755)
+
+    @contextmanager
+    def file_lock_guard():
+        with open(lock_file, "r+", encoding="utf-8") as fh:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+    client = ArkMaSubprocessClient(cli_executable=str(wrapper))
+    created = client.create_session(
+        agent_id="agent-test",
+        title="fresh-session",
+        timeout_seconds=10.0,
+        launch_guard=file_lock_guard,
+    )
+    assert created["id"] == "sesn-unlocked"
+
+    adapter = ArkMaChatAdapter(
+        work_dir=tmp_path,
+        ark_agent_id="agent-test",
+        client=client,
+    )
+    adapter._launch_guard = file_lock_guard
+    assert adapter._ensure_session() == "sesn-unlocked"
+
+
+def test_ark_ma_subprocess_timeout_does_not_wait_for_helper_holding_pipes(tmp_path: Path) -> None:
+    import sys
+    import time
+    from loopx.control_plane.turn_driver.ark_ma_turn_host import ArkMaSubprocessClient
+
+    fake_cli = tmp_path / "fake-hang-cli.py"
+    fake_cli.write_text(
+        "import subprocess, sys, time\n"
+        "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(4.0)'], close_fds=False)\n"
+        "time.sleep(10.0)\n",
+        encoding="utf-8",
+    )
+    wrapper = tmp_path / "fake-hang-cli"
+    wrapper.write_text(f"#!/bin/sh\nexec {sys.executable} {fake_cli} \"$@\"\n", encoding="utf-8")
+    wrapper.chmod(0o755)
+
+    client = ArkMaSubprocessClient(cli_executable=str(wrapper))
+    started = time.monotonic()
+    with pytest.raises(ArkMaClientError) as exc_info:
+        client.send_turn_events(session_id="sesn-hang", text="hi", timeout_seconds=0.5)
+    elapsed = time.monotonic() - started
+    assert exc_info.value.failure_kind == "executor_timeout"
+    assert elapsed < 1.8, f"timeout cleanup hung waiting on inherited pipes: {elapsed:.2f}s"

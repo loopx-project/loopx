@@ -98,6 +98,47 @@ class ArkMaSubprocessClient:
             argv.extend(["--base-url", self.base_url])
         return argv
 
+    def _run_subprocess(
+        self,
+        argv: list[str],
+        *,
+        timeout_seconds: float,
+        launch_guard: Callable[[], AbstractContextManager[None]] | None,
+        operation: str,
+    ) -> tuple[int, str, str]:
+        try:
+            with (launch_guard() if launch_guard is not None else nullcontext()):
+                proc = subprocess.Popen(
+                    argv,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+        except OSError as exc:
+            raise ArkMaClientError(
+                f"managed-agent CLI {operation} failed: {exc}",
+                failure_kind="contract_rejected",
+            ) from exc
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout_seconds)
+        except subprocess.TimeoutExpired as exc:
+            proc.kill()
+            for stream in (proc.stdout, proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+            try:
+                proc.wait(timeout=0.5)
+            except subprocess.TimeoutExpired:
+                pass
+            raise ArkMaClientError(
+                f"managed-agent CLI {operation} timed out: {exc}",
+                failure_kind="executor_timeout",
+            ) from exc
+        return int(proc.returncode or 0), stdout, stderr
+
     def create_session(
         self,
         *,
@@ -106,6 +147,7 @@ class ArkMaSubprocessClient:
         title: str,
         vault_ids: Sequence[str] = (),
         timeout_seconds: float | None = None,
+        launch_guard: Callable[[], AbstractContextManager[None]] | None = None,
     ) -> dict[str, Any]:
         argv = [
             *self._base_argv(),
@@ -124,18 +166,17 @@ class ArkMaSubprocessClient:
                 "managed-agent CLI session create exceeded timeout_seconds",
                 failure_kind="executor_timeout",
             )
+        returncode, stdout, stderr = self._run_subprocess(
+            argv,
+            timeout_seconds=proc_timeout,
+            launch_guard=launch_guard,
+            operation="session create",
+        )
+        if returncode != 0:
+            detail = (stderr or stdout or "").strip()[:400]
+            raise ArkMaClientError(f"managed-agent CLI session create returned {returncode}: {detail}")
         try:
-            proc = subprocess.run(argv, text=True, capture_output=True, timeout=proc_timeout, check=False)
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            raise ArkMaClientError(
-                f"managed-agent CLI session create failed: {exc}",
-                failure_kind="executor_timeout" if isinstance(exc, subprocess.TimeoutExpired) else "contract_rejected",
-            ) from exc
-        if proc.returncode != 0:
-            detail = (proc.stderr or proc.stdout or "").strip()[:400]
-            raise ArkMaClientError(f"managed-agent CLI session create returned {proc.returncode}: {detail}")
-        try:
-            payload = json.loads(proc.stdout)
+            payload = json.loads(stdout)
         except ValueError as exc:
             raise ArkMaClientError(f"managed-agent CLI session create returned invalid JSON: {exc}") from exc
         if not isinstance(payload, dict):
@@ -168,28 +209,15 @@ class ArkMaSubprocessClient:
         ]
         if session_thread_id:
             argv.extend(["--session-thread-id", session_thread_id])
-        try:
-            with (launch_guard() if launch_guard is not None else nullcontext()):
-                proc = subprocess.Popen(
-                    argv,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                )
-        except OSError as exc:
-            raise ArkMaClientError(f"managed-agent CLI session events send failed: {exc}") from exc
-        try:
-            stdout, stderr = proc.communicate(timeout=proc_timeout)
-        except subprocess.TimeoutExpired as exc:
-            proc.kill()
-            proc.communicate()
-            raise ArkMaClientError(
-                f"managed-agent CLI session events send timed out: {exc}",
-                failure_kind="executor_timeout",
-            ) from exc
-        if proc.returncode != 0:
+        returncode, stdout, stderr = self._run_subprocess(
+            argv,
+            timeout_seconds=proc_timeout,
+            launch_guard=launch_guard,
+            operation="session events send",
+        )
+        if returncode != 0:
             detail = (stderr or stdout or "").strip()[:400]
-            raise ArkMaClientError(f"managed-agent CLI session events send returned {proc.returncode}: {detail}")
+            raise ArkMaClientError(f"managed-agent CLI session events send returned {returncode}: {detail}")
         events: list[dict[str, Any]] = []
         for raw_line in stdout.splitlines():
             line = raw_line.strip()
@@ -586,7 +614,7 @@ def run_ark_ma_turn_host(
             }
             if create_timeout is not None:
                 create_kwargs["timeout_seconds"] = create_timeout
-            if isinstance(ma_client, ArkMaHttpClient):
+            if isinstance(ma_client, (ArkMaHttpClient, ArkMaSubprocessClient)):
                 created = ma_client.create_session(
                     **create_kwargs,
                     launch_guard=launch_ctx if goal_admission is not None else None,
